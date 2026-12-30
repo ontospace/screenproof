@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Check tarball without publishing
+        description: Check tarball and run npm publish --dry-run without publishing
         required: true
         default: true
         type: boolean
@@ -22,27 +22,66 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: true
+      id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun run build
-      - run: bun test
-      - run: bun run pack:check
-      - name: Verify tag matches package version
+      - name: Verify npm version for OIDC trusted publishing
+        run: |
+          npm_ver="$(npm --version)"
+          echo "Detected npm $npm_ver"
+          node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) {
+              console.error(`npm >= 11.5.1 required for OIDC trusted publishing, got ${process.argv[1]}`);
+              process.exit(1);
+            }
+          ' "$npm_ver"
+      - name: Verify tag matches package version and is on origin/main
         if: github.event_name == 'push'
         run: |
           pkg_ver="$(node -p "require('./package.json').version")"
           tag_ver="${GITHUB_REF_NAME#v}"
+          echo "Tag version: $tag_ver, package.json version: $pkg_ver"
           test "$pkg_ver" = "$tag_ver"
-      - name: Publish to npm (trusted publishing)
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run pack:check
+      - name: Pack tarball and generate SHA256SUMS
+        id: pack
+        run: |
+          mkdir -p dist-release
+          bun pm pack --destination dist-release
+          tgz="$(find dist-release -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$tgz"
+          (cd dist-release && sha256sum "$(basename "$tgz")" > SHA256SUMS)
+          echo "tgz=$tgz" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release tarball SHA-256"
+            echo ""
+            echo '```'
+            cat dist-release/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball-checksums
+          path: dist-release/SHA256SUMS
+          if-no-files-found: error
+      - name: Dry-run publish to npm
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm publish "${{ steps.pack.outputs.tgz }}" --dry-run --access public
+      - name: Publish to npm (OIDC trusted publishing)
         if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
-        run: npm publish --access public --provenance
+        run: npm publish "${{ steps.pack.outputs.tgz }}" --provenance --access public

@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -18,9 +22,44 @@ jobs:
           bun-version: "1.4.4"
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
+      - name: Install Z3
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y z3
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install z3
+          fi
+          z3 --version
+      - name: Detect optional native bayleaf
+        id: bayleaf
+        run: |
+          bayleaf_bin="${BAYLEAF_PATH:-$(command -v bayleaf || true)}"
+          if [ -n "$bayleaf_bin" ] && [ -x "$bayleaf_bin" ]; then
+            mkdir -p .cache/bayleaf-bin
+            ln -sf "$bayleaf_bin" .cache/bayleaf-bin/dafny
+            echo "$PWD/.cache/bayleaf-bin" >> "$GITHUB_PATH"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Found native bayleaf at $bayleaf_bin"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Native bayleaf binary not installed; skipping verify and proof:mutation steps on ${{ matrix.os }}."
+          fi
       - run: bun install --frozen-lockfile
+      - run: bun run format:check
+      - run: bun run lint
       - run: bun run typecheck
+      - run: bun run loc:check
+      - run: bun run check:ts-lemmascript
+      - run: bun run proof:check
+      - name: Verify LemmaScript proofs (native bayleaf)
+        if: steps.bayleaf.outputs.available == 'true'
+        run: bun run verify
+      - name: Run proof mutation check (native bayleaf)
+        if: steps.bayleaf.outputs.available == 'true'
+        run: bun run proof:mutation
+      - run: bun run check:docs
       - run: bun run build
-      - run: bun test
+      - run: bun run test
       - run: bun run pack:check
