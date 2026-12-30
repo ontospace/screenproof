@@ -1,0 +1,194 @@
+// lemmascript-exempt(io-adapter): Core verification facade wiring EngineProviders and zero-lsc proveUiMachineSource pipeline.
+import type { EngineProviders } from "../kernel/runner"
+import type { EngineReceipt, ProofLevel } from "../receipt"
+import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"
+import { createVcCache, type VcCache } from "./cache"
+import { emitDafnyFromHir } from "./emitter"
+import { lowerTypeScriptToHir, type HirModule } from "./hir"
+import { getZ3Version, runZ3Smt2 } from "./smt"
+import { checkDafnyVacuity } from "./vacuity"
+
+export interface VerifyProvidersOptions {
+  readonly cache?: VcCache
+  readonly cacheDir?: string
+  readonly z3Path?: string
+  readonly bayleafPath?: string
+  readonly bayleafBackend?: BayleafBackend
+  readonly signal?: AbortSignal
+}
+
+/** Build `EngineProviders` backed by real standalone `z3` and dual native/WASM `bayleaf`. */
+export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): EngineProviders => {
+  const cache = opts.cache ?? (opts.cacheDir !== undefined ? createVcCache({ diskDir: opts.cacheDir }) : createVcCache())
+  const z3Ver = getZ3Version(opts.z3Path)
+  const bayleafVer = getBayleafVersion(opts.bayleafPath)
+  return {
+    solverVersionTag: `${z3Ver}|${bayleafVer}`,
+    smtCheck: async (smt2, smtOpts) => {
+      const res = await runZ3Smt2(smt2, {
+        logic: smtOpts.logic,
+        timeoutMs: smtOpts.timeoutMs,
+        seed: smtOpts.seed,
+        cache,
+        ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      })
+      return {
+        status: res.status,
+        ...(res.model !== undefined ? { model: res.model } : {}),
+        ...(res.reason !== undefined ? { reason: res.reason } : {}),
+      }
+    },
+    bayleafProve: async (dfySource, blOpts) => {
+      const res = await proveDafnyWithBayleaf(dfySource, {
+        timeoutMs: blOpts.timeoutMs,
+        cache,
+        backend: opts.bayleafBackend ?? "auto",
+        ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),
+        ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      })
+      return {
+        status: res.status,
+        ...(res.counterexample !== undefined ? { model: res.counterexample } : {}),
+        ...(res.reason !== undefined ? { reason: res.reason } : {}),
+      }
+    },
+  }
+}
+
+export interface ProveUiMachineOptions {
+  readonly fileName?: string
+  readonly ruleId?: string
+  readonly timeoutMs?: number
+  readonly seed?: number
+  readonly backend?: BayleafBackend
+  readonly bayleafPath?: string
+  readonly z3Path?: string
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+}
+
+export interface ProveUiMachineResult {
+  readonly ok: boolean
+  readonly status: "proved" | "refuted" | "unsupported" | "vacuous" | "timeout" | "unknown" | "unavailable"
+  readonly level: ProofLevel | "unverified"
+  readonly hir: HirModule
+  readonly dfy: string
+  readonly counterexample?: string
+  readonly reason?: string
+  readonly receipt?: EngineReceipt
+  readonly backendUsed?: "native" | "wasm"
+  readonly cached?: boolean
+  readonly unsupported: readonly string[]
+}
+
+/**
+ * Prove a flat-export UI machine directly from TypeScript source with ZERO `lsc` dependency:
+ * TypeScript AST -> SSA-HIR -> Dafny `.dfy` -> vacuity check -> Bayleaf proof + receipt.
+ */
+export const proveUiMachineSource = async (source: string, opts: ProveUiMachineOptions = {}): Promise<ProveUiMachineResult> => {
+  const fileName = opts.fileName ?? "machine.ts"
+  const ruleId = opts.ruleId ?? `screenproof/ui-machine/${fileName}`
+  const hir = await lowerTypeScriptToHir(source, fileName)
+  if (hir.unsupported.length > 0) {
+    return {
+      ok: false,
+      status: "unsupported",
+      level: "unverified",
+      hir,
+      dfy: "",
+      reason: `HIR lowering failed closed: ${hir.unsupported[0]}`,
+      unsupported: hir.unsupported,
+    }
+  }
+  if (hir.machine === undefined) {
+    return {
+      ok: false,
+      status: "unsupported",
+      level: "unverified",
+      hir,
+      dfy: "",
+      reason: "source does not export flat UI machine functions (init, update, invariant)",
+      unsupported: ["missing exported init/update/invariant"],
+    }
+  }
+  const emitted = emitDafnyFromHir(hir, { emitPreservationLemmas: true, emitLawLemmas: true })
+  if (!emitted.ok) {
+    return {
+      ok: false,
+      status: "unsupported",
+      level: "unverified",
+      hir,
+      dfy: emitted.dfy,
+      reason: `Dafny emission failed closed: ${emitted.unsupported[0] ?? "unsupported construct"}`,
+      unsupported: emitted.unsupported,
+    }
+  }
+  const vacuity = checkDafnyVacuity(emitted.dfy)
+  if (vacuity.vacuous) {
+    return {
+      ok: false,
+      status: "vacuous",
+      level: "unverified",
+      hir,
+      dfy: emitted.dfy,
+      reason: `vacuous proof obligation rejected: ${vacuity.reasons.join("; ")}`,
+      unsupported: [],
+    }
+  }
+  const proof = await proveDafnyWithBayleaf(emitted.dfy, {
+    fileName: fileName.replace(/\.(?:tsx|ts|jsx|js)$/, ".dfy"),
+    ruleId,
+    timeoutMs: opts.timeoutMs ?? 10_000,
+    seed: opts.seed ?? 0,
+    backend: opts.backend ?? "auto",
+    ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),
+    ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  })
+  if (proof.status === "verified") {
+    return {
+      ok: true,
+      status: "proved",
+      level: "smt-proved",
+      hir,
+      dfy: emitted.dfy,
+      ...(proof.receipt !== undefined ? { receipt: proof.receipt } : {}),
+      ...(proof.backendUsed !== undefined ? { backendUsed: proof.backendUsed } : {}),
+      cached: proof.cached ?? false,
+      unsupported: [],
+    }
+  }
+  const mappedStatus = proof.status === "sat" ? "refuted" : proof.status === "timeout" ? "timeout" : proof.status === "unavailable" ? "unavailable" : "unknown"
+  return {
+    ok: false,
+    status: mappedStatus,
+    level: "unverified",
+    hir,
+    dfy: emitted.dfy,
+    ...(proof.counterexample !== undefined ? { counterexample: proof.counterexample } : {}),
+    ...(proof.reason !== undefined ? { reason: proof.reason } : {}),
+    ...(proof.backendUsed !== undefined ? { backendUsed: proof.backendUsed } : {}),
+    cached: proof.cached ?? false,
+    unsupported: [],
+  }
+}
+
+export { proveDafnyWithBayleaf, findBayleafBinary, getBayleafVersion, loadBayleafWasm, formatCounterexample, getActiveBayleafChildCount } from "./bayleaf"
+export type { BayleafBackend, BayleafMemberOutcome, BayleafRunOptions, BayleafRunResult } from "./bayleaf"
+export { computeVcCacheKey, createVcCache } from "./cache"
+export type { VcCache, VcCacheEntry, VcCacheKey, VcCacheOptions } from "./cache"
+export { emitDafnyFromHir } from "./emitter"
+export type { EmitDafnyOptions, EmitDafnyResult } from "./emitter"
+export { isHirLoweringSupported, loadTypeScript, lowerTypeScriptToHir } from "./hir"
+export type { HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl } from "./hir"
+export { solveLinearSpec } from "./linear"
+export type { LinearSolverBackend, SolveLinearOptions, SolveLinearResult } from "./linear"
+export { createWorkerPool, PoolAbortedError, resolvePoolConcurrency, runPool } from "./pool"
+export type { WorkerPool, WorkerPoolOptions } from "./pool"
+export { findZ3Binary, getActiveSmtChildCount, getZ3Version, runZ3Smt2 } from "./smt"
+export type { SmtRunOptions, SmtRunResult } from "./smt"
+export { buildSmtPreconditionProbe, checkDafnyVacuity, checkSmtPreconditionsSatisfiable, checkSmtVacuity, stripDafnyComments, stripSmtCommentsAndStrings } from "./vacuity"
+export type { VacuityReport } from "./vacuity"
