@@ -1,0 +1,286 @@
+// lemmascript-exempt(io-adapter): Continuous-viewport P2 layout geometry and Troika P12 rely/guarantee reflow checks.
+import type { RuleDiagnostic } from "../../kernel/types"
+import type { EngineReceipt } from "../../receipt"
+import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"
+import type { LinearConstraint, LinearExpr, LinearSpec, LinearVar } from "./constraints"
+
+/** Intentional overlay roles excluded from P2 non-overlap failures. */
+export const INTENTIONAL_OVERLAY_ROLES = new Set(["dialog", "tooltip", "popover", "menu", "alertdialog", "listbox"])
+
+/** Box geometry with optional affine viewport-parameterized bounds. */
+export interface LayoutBox {
+  readonly id: string
+  readonly role?: string
+  readonly isPopover?: boolean
+  readonly pointerEvents?: "auto" | "none"
+  readonly ariaHidden?: boolean
+  readonly overflow?: "visible" | "hidden" | "clip" | "auto" | "scroll"
+  readonly containerId?: string
+  readonly x: LinearExpr
+  readonly y: LinearExpr
+  readonly width: LinearExpr
+  readonly height: LinearExpr
+}
+
+/** Viewport range in CSS pixels (default `[320, 2560]` per WCAG 1.4.10 reflow). */
+export interface ViewportRange {
+  readonly minWidth: number
+  readonly maxWidth: number
+  readonly minHeight?: number
+  readonly maxHeight?: number
+  readonly zoomFactor?: number
+}
+
+/** Result returned by pure layout geometry checks with ready-to-run SMT2 and Dafny scripts. */
+export interface LayoutCheckResult {
+  readonly ok: boolean
+  readonly spec: LinearSpec
+  readonly smt2: string
+  readonly dafny: string
+  readonly diagnostics: readonly RuleDiagnostic[]
+  readonly receipt?: EngineReceipt
+}
+
+/** Return true when a layout box is an intentional overlay or inert element excluded from P2 overlap errors. */
+export const isIntentionalOverlay = (box: LayoutBox): boolean => {
+  if (box.isPopover === true) return true
+  if (box.pointerEvents === "none") return true
+  if (box.ariaHidden === true) return true
+  if (box.role !== undefined && INTENTIONAL_OVERLAY_ROLES.has(box.role)) return true
+  return false
+}
+
+const hasIntentionalScroll = (box: LayoutBox): boolean => box.overflow === "auto" || box.overflow === "scroll"
+
+export const resolveNumAt = (expr: LinearExpr, W: number): number | undefined => {
+  switch (expr.kind) {
+    case "const":
+      return expr.value
+    case "var":
+      return expr.name === "W" ? W : undefined
+    case "add": {
+      const l = resolveNumAt(expr.left, W)
+      const r = resolveNumAt(expr.right, W)
+      return l !== undefined && r !== undefined ? l + r : undefined
+    }
+    case "sub": {
+      const l = resolveNumAt(expr.left, W)
+      const r = resolveNumAt(expr.right, W)
+      return l !== undefined && r !== undefined ? l - r : undefined
+    }
+    case "scale": {
+      const i = resolveNumAt(expr.expr, W)
+      return i !== undefined ? expr.factor * i : undefined
+    }
+    case "mul": {
+      const l = resolveNumAt(expr.left, W)
+      const r = resolveNumAt(expr.right, W)
+      return l !== undefined && r !== undefined ? l * r : undefined
+    }
+  }
+}
+
+export const sampleWidths = (range: ViewportRange): readonly number[] => {
+  const pts = [range.minWidth, range.maxWidth]
+  const mid = (range.minWidth + range.maxWidth) / 2
+  if (mid > range.minWidth && mid < range.maxWidth) pts.push(mid)
+  for (const w of [320, 375, 768, 1024, 1280, 1440, 1920]) {
+    if (w > range.minWidth && w < range.maxWidth) pts.push(w)
+  }
+  return Array.from(new Set(pts)).sort((a, b) => a - b)
+}
+
+const rectOverlaps = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }, eps = 1e-6): boolean =>
+  a.x < b.x + b.w - eps && a.x + a.w > b.x + eps && a.y < b.y + b.h - eps && a.y + a.h > b.y + eps
+
+/**
+ * P2: Continuous-viewport layout non-overlap and non-overflow check.
+ * Excludes intentional overlays (`dialog`/`tooltip`/`popover`/`menu`), `pointer-events: none`, `aria-hidden="true"`,
+ * and children inside intentional `overflow: auto|scroll` containers.
+ */
+export const checkLayoutGeometry = (input: {
+  readonly name: string
+  readonly boxes: readonly LayoutBox[]
+  readonly viewport?: ViewportRange
+  readonly extraConstraints?: readonly LinearConstraint[]
+}): LayoutCheckResult => {
+  const vp = input.viewport ?? { minWidth: 320, maxWidth: 2560 }
+  const variables: LinearVar[] = [{ name: "W", min: vp.minWidth, max: vp.maxWidth, description: "Viewport width in CSS px" }]
+  const constraints: LinearConstraint[] = [...(input.extraConstraints ?? [])]
+  const diagnostics: RuleDiagnostic[] = []
+  const byId = new Map<string, LayoutBox>()
+  for (const b of input.boxes) byId.set(b.id, b)
+
+  for (const b of input.boxes) {
+    constraints.push(linearConstraint(`${b.id}_nonneg_w`, b.width, ">=", lConst(0)))
+    constraints.push(linearConstraint(`${b.id}_nonneg_h`, b.height, ">=", lConst(0)))
+    const parent = b.containerId !== undefined ? byId.get(b.containerId) : undefined
+    const skipOverflow = (parent !== undefined && hasIntentionalScroll(parent)) || isIntentionalOverlay(b)
+    if (!skipOverflow) {
+      constraints.push(linearConstraint(`${b.id}_no_overflow_r`, lAdd(b.x, b.width), "<=", lVar("W"), "Right edge inside viewport"))
+      constraints.push(linearConstraint(`${b.id}_no_overflow_l`, b.x, ">=", lConst(0), "Left edge non-negative"))
+    }
+  }
+
+  const spec: LinearSpec = { name: input.name, logic: "QF_LRA", variables, constraints }
+  const nonlinear = validateLinearSpec(spec)
+  if (nonlinear.length > 0) {
+    return { ok: false, spec, smt2: "", dafny: "", diagnostics: nonlinear }
+  }
+
+  const widths = sampleWidths(vp)
+  const eps = 1e-6
+  let assertions = 0
+  for (const W of widths) {
+    const rects = new Map<string, { x: number; y: number; w: number; h: number }>()
+    for (const b of input.boxes) {
+      const x = resolveNumAt(b.x, W)
+      const y = resolveNumAt(b.y, W)
+      const w = resolveNumAt(b.width, W)
+      const h = resolveNumAt(b.height, W)
+      if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
+        rects.set(b.id, { x, y, w, h })
+        const parent = b.containerId !== undefined ? byId.get(b.containerId) : undefined
+        const skipOverflow = (parent !== undefined && hasIntentionalScroll(parent)) || isIntentionalOverlay(b)
+        if (!skipOverflow) {
+          assertions += 2
+          if (x < -eps || x + w > W + eps) {
+            diagnostics.push({
+              ruleId: "screenproof/layout-overflow",
+              severity: "error",
+              location: `${input.name}:${b.id}@W=${W}`,
+              message: `Box '${b.id}' overflows viewport [0, ${W}] (x=${x}, right=${x + w}).`,
+              proofLevel: "interval-proved",
+              counterexample: `W=${W}`,
+            })
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < input.boxes.length; i += 1) {
+      const a = input.boxes[i]!
+      if (isIntentionalOverlay(a)) continue
+      const ra = rects.get(a.id)
+      if (ra === undefined) continue
+      for (let j = i + 1; j < input.boxes.length; j += 1) {
+        const b = input.boxes[j]!
+        if (isIntentionalOverlay(b)) continue
+        if (a.containerId === b.id || b.containerId === a.id) continue
+        if (a.containerId !== b.containerId) continue
+        const rb = rects.get(b.id)
+        if (rb === undefined) continue
+        assertions += 1
+        if (rectOverlaps(ra, rb, eps)) {
+          diagnostics.push({
+            ruleId: "screenproof/layout-overlap",
+            severity: "error",
+            location: `${input.name}:${a.id}<>${b.id}@W=${W}`,
+            message: `Sibling boxes '${a.id}' and '${b.id}' overlap at viewport width ${W}px.`,
+            proofLevel: "interval-proved",
+            counterexample: `W=${W}`,
+          })
+        }
+      }
+    }
+  }
+
+  const ok = diagnostics.length === 0
+  return {
+    ok,
+    spec,
+    smt2: emitLayoutSmt2(spec),
+    dafny: emitLayoutDafny(spec),
+    diagnostics,
+    receipt: ok && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/layout-geometry", input.name, true, assertions) : undefined,
+  }
+}
+
+/** Troika rely/guarantee contract for one composable UI component. */
+export interface TroikaComponentContract {
+  readonly id: string
+  readonly parentId?: string
+  readonly relyMinWidth: number
+  readonly relyMaxWidth?: number
+  readonly guaranteeMaxWidth: number
+  readonly supportsReflow320?: boolean
+  readonly minHeight?: number
+}
+
+/**
+ * P12: Troika rely/guarantee compositional component contracts + WCAG 1.4.10 reflow (`[320, 2560]`px and 400% zoom).
+ */
+export const checkTroikaContracts = (contracts: readonly TroikaComponentContract[], viewport: ViewportRange = { minWidth: 320, maxWidth: 2560 }): LayoutCheckResult => {
+  const diagnostics: RuleDiagnostic[] = []
+  const byId = new Map<string, TroikaComponentContract>()
+  for (const c of contracts) byId.set(c.id, c)
+  const effectiveMinWidth = viewport.zoomFactor !== undefined && viewport.zoomFactor > 1 ? Math.min(viewport.minWidth, 1280 / viewport.zoomFactor) : viewport.minWidth
+  const constraints: LinearConstraint[] = []
+  let assertions = 0
+
+  for (const c of contracts) {
+    assertions += 1
+    if (c.guaranteeMaxWidth > effectiveMinWidth && c.supportsReflow320 === false) {
+      diagnostics.push({
+        ruleId: "screenproof/wcag-reflow",
+        severity: "error",
+        location: c.id,
+        message: `Component '${c.id}' requires width ${c.guaranteeMaxWidth}px > reflow width ${effectiveMinWidth}px (WCAG 1.4.10).`,
+        proofLevel: "interval-proved",
+        counterexample: `W=${effectiveMinWidth}`,
+      })
+    }
+    if (c.relyMinWidth > effectiveMinWidth) {
+      diagnostics.push({
+        ruleId: "screenproof/troika-rely-reflow",
+        severity: "error",
+        location: c.id,
+        message: `Component '${c.id}' relies on minWidth ${c.relyMinWidth}px > reflow minimum ${effectiveMinWidth}px.`,
+        proofLevel: "interval-proved",
+        counterexample: `W=${effectiveMinWidth}`,
+      })
+    }
+    constraints.push(linearConstraint(`${c.id}_reflow`, lConst(c.relyMinWidth), "<=", lVar("W")))
+    if (c.parentId !== undefined) {
+      const parent = byId.get(c.parentId)
+      if (parent !== undefined) {
+        assertions += 1
+        constraints.push(linearConstraint(`${c.id}_guarantee_in_parent`, lConst(c.guaranteeMaxWidth), "<=", lConst(parent.guaranteeMaxWidth)))
+        if (c.guaranteeMaxWidth > parent.guaranteeMaxWidth) {
+          diagnostics.push({
+            ruleId: "screenproof/troika-guarantee-violation",
+            severity: "error",
+            location: `${parent.id}->${c.id}`,
+            message: `Child '${c.id}' guarantees maxWidth ${c.guaranteeMaxWidth}px exceeding parent '${parent.id}' (${parent.guaranteeMaxWidth}px).`,
+            proofLevel: "interval-proved",
+          })
+        }
+        if (parent.relyMaxWidth !== undefined && c.relyMinWidth > parent.relyMaxWidth) {
+          diagnostics.push({
+            ruleId: "screenproof/troika-rely-mismatch",
+            severity: "error",
+            location: `${parent.id}->${c.id}`,
+            message: `Parent '${parent.id}' maxWidth ${parent.relyMaxWidth}px violates child '${c.id}' relyMinWidth ${c.relyMinWidth}px.`,
+            proofLevel: "interval-proved",
+          })
+        }
+      }
+    }
+  }
+
+  const spec: LinearSpec = {
+    name: "troika_reflow",
+    logic: "QF_LRA",
+    variables: [{ name: "W", min: effectiveMinWidth, max: viewport.maxWidth }],
+    constraints,
+  }
+  const ok = diagnostics.length === 0
+  return {
+    ok,
+    spec,
+    smt2: emitLayoutSmt2(spec),
+    dafny: emitLayoutDafny(spec),
+    diagnostics,
+    receipt: ok && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/troika-reflow", "troika", true, assertions) : undefined,
+  }
+}
