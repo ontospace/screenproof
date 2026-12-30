@@ -1,0 +1,375 @@
+// lemmascript-exempt(test-harness): Bounded DPOR async race interleaving explorer over HTTP x WS x Timers x MultiTab.
+import { decodeReplayToken, encodeReplayToken } from "./replay-token"
+import { nextPrngState, normalizeSeed, prngIndex } from "./prng"
+
+/** Async event channels modeled by the bounded DPOR race explorer. */
+export type RaceChannel = "http" | "ws" | "timer" | "tab"
+
+/** Cap kind that stopped exhaustive race exploration. */
+export type RaceCapKind = "maxDepth" | "maxInterleavings" | "maxConcurrency"
+
+/** One atomic step in a race interleaving trace. */
+export interface RaceTraceStep {
+  readonly id: string
+  readonly channel: RaceChannel
+  readonly label: string
+}
+
+/** One schedulable operation across HTTP, WebSocket, Timer, or MultiTab channels. */
+export interface RaceOperation<S> {
+  readonly id: string
+  readonly channel: RaceChannel
+  readonly label?: string
+  /** Shared keys read by this operation (used for DPOR independence checks). */
+  readonly reads?: readonly string[]
+  /** Shared keys written by this operation (used for DPOR independence checks). */
+  readonly writes?: readonly string[]
+  /** Operation IDs that must finish before this operation becomes enabled. */
+  readonly dependsOn?: readonly string[]
+  /** Optional concurrency lane identifier (for example tab id or request slot). */
+  readonly lane?: string
+  /** Optional state guard enabling or disabling the operation. */
+  readonly enabled?: (state: S) => boolean
+  /** Optional custom conflict relation extending read/write overlap checks. */
+  readonly conflictsWith?: (other: RaceOperation<S>) => boolean
+  /** Pure state transition executed when this operation runs. */
+  readonly apply: (state: S) => S
+}
+
+/** Configuration for `exploreRaces`. */
+export interface RaceExplorerOptions<S> {
+  readonly init: () => S
+  readonly operations: readonly RaceOperation<S>[]
+  readonly invariant: (state: S) => boolean
+  /** Maximum execution depth per interleaving (default `12`). */
+  readonly maxDepth?: number
+  /** Maximum completed interleavings to explore (default `500`). */
+  readonly maxInterleavings?: number
+  /** Maximum simultaneously schedulable operations per step (default `4`). */
+  readonly maxConcurrency?: number
+  /** Deterministic seed ordering initial operation selection (default `1337`). */
+  readonly seed?: number
+  /** Optional `sp1_...` race token to replay an exact counterexample trace. */
+  readonly replayToken?: string
+}
+
+/** Outcome returned by the bounded DPOR race explorer. */
+export interface RaceReport<S> {
+  readonly status: "ok" | "violated" | "inconclusive"
+  readonly explored: number
+  readonly pruned: number
+  readonly capHit?: RaceCapKind
+  readonly trace?: readonly RaceTraceStep[]
+  readonly finalState?: S
+  readonly reason?: string
+  readonly replayToken?: string
+}
+
+interface Frame<S> {
+  readonly state: S
+  readonly executedIds: readonly string[]
+  readonly executedSet: ReadonlySet<string>
+  readonly trace: readonly RaceTraceStep[]
+  readonly readyIds: readonly string[]
+  readonly sleep: Set<string>
+  readonly backtrack: Set<string>
+  readonly done: Set<string>
+}
+
+const hasOverlap = (a: readonly string[], b: readonly string[]): boolean => {
+  for (const item of a) {
+    if (b.includes(item)) return true
+  }
+  return false
+}
+
+const opsDependent = <S>(a: RaceOperation<S>, b: RaceOperation<S>): boolean => {
+  if (a.id === b.id) return false
+  if (a.conflictsWith?.(b) === true || b.conflictsWith?.(a) === true) return true
+  if ((a.dependsOn ?? []).includes(b.id) || (b.dependsOn ?? []).includes(a.id)) return true
+  const aReads = a.reads
+  const aWrites = a.writes
+  const bReads = b.reads
+  const bWrites = b.writes
+  const hasAnnotations =
+    aReads !== undefined || aWrites !== undefined || bReads !== undefined || bWrites !== undefined
+  if (!hasAnnotations) return true
+  const aw = aWrites ?? []
+  const bw = bWrites ?? []
+  const ar = aReads ?? []
+  const br = bReads ?? []
+  return hasOverlap(aw, bw) || hasOverlap(aw, br) || hasOverlap(ar, bw)
+}
+
+const isCausallyAfter = <S>(
+  opMap: ReadonlyMap<string, RaceOperation<S>>,
+  laterId: string,
+  earlierId: string
+): boolean => {
+  const stack = [...(opMap.get(laterId)?.dependsOn ?? [])]
+  const seen = new Set<string>()
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined || seen.has(cur)) continue
+    if (cur === earlierId) return true
+    seen.add(cur)
+    const deps = opMap.get(cur)?.dependsOn ?? []
+    for (const dep of deps) stack.push(dep)
+  }
+  return false
+}
+
+const seededOrder = <S>(ops: readonly RaceOperation<S>[], seed: number): RaceOperation<S>[] => {
+  const pool = [...ops]
+  const ordered: RaceOperation<S>[] = []
+  let rng = normalizeSeed(Math.trunc(seed))
+  while (pool.length > 0) {
+    rng = nextPrngState(rng)
+    const idx = prngIndex(rng, pool.length)
+    const picked = pool.splice(idx, 1)[0]
+    if (picked !== undefined) ordered.push(picked)
+  }
+  return ordered
+}
+
+const toStep = <S>(op: RaceOperation<S>): RaceTraceStep => ({
+  id: op.id,
+  channel: op.channel,
+  label: op.label ?? `${op.channel}:${op.id}`,
+})
+
+const replayTrace = <S>(
+  opMap: ReadonlyMap<string, RaceOperation<S>>,
+  options: RaceExplorerOptions<S>,
+  token: string
+): RaceReport<S> => {
+  const decoded = decodeReplayToken(token)
+  if (decoded.kind !== "race") {
+    throw new Error(`Expected "race" replay token, received "${decoded.kind}".`)
+  }
+  const traceIds = (decoded.trace ?? []).filter((entry): entry is string => typeof entry === "string")
+  let state = options.init()
+  const steps: RaceTraceStep[] = []
+  if (!options.invariant(state)) {
+    return {
+      status: "violated",
+      explored: 1,
+      pruned: 0,
+      trace: steps,
+      finalState: state,
+      reason: "Invariant violated on initial state.",
+      replayToken: token,
+    }
+  }
+  for (const id of traceIds) {
+    const op = opMap.get(id)
+    if (op === undefined) {
+      return {
+        status: "inconclusive",
+        explored: 1,
+        pruned: 0,
+        trace: steps,
+        finalState: state,
+        reason: `Replay token references unknown operation "${id}".`,
+        replayToken: token,
+      }
+    }
+    state = op.apply(state)
+    steps.push(toStep(op))
+    if (!options.invariant(state)) {
+      return {
+        status: "violated",
+        explored: 1,
+        pruned: 0,
+        trace: steps,
+        finalState: state,
+        reason: `Invariant violated after "${op.channel}:${op.id}".`,
+        replayToken: token,
+      }
+    }
+  }
+  return { status: "ok", explored: 1, pruned: 0, trace: steps, finalState: state, replayToken: token }
+}
+
+/**
+ * Explore async interleavings across `HTTP x WS x Timers x MultiTab` operations
+ * using bounded Dynamic Partial-Order Reduction (DPOR) with sleep sets.
+ */
+export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> => {
+  const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? 12))
+  const maxInterleavings = Math.max(1, Math.trunc(options.maxInterleavings ?? 500))
+  const maxConcurrency = Math.max(1, Math.trunc(options.maxConcurrency ?? 4))
+  const seed = normalizeSeed(Math.trunc(options.seed ?? 1337))
+
+  const orderedOps = seededOrder(options.operations, seed)
+  const opMap = new Map<string, RaceOperation<S>>()
+  for (const op of orderedOps) {
+    if (opMap.has(op.id)) throw new Error(`Duplicate race operation id "${op.id}".`)
+    opMap.set(op.id, op)
+  }
+
+  if (options.replayToken !== undefined) {
+    return replayTrace(opMap, options, options.replayToken)
+  }
+
+  let explored = 0
+  let pruned = 0
+  let capHit: RaceCapKind | undefined
+  let violation: RaceReport<S> | undefined
+
+  const recordCap = (kind: RaceCapKind): void => {
+    if (capHit === undefined) capHit = kind
+  }
+
+  const computeReady = (state: S, executedSet: ReadonlySet<string>): string[] => {
+    const enabled: string[] = []
+    for (const op of orderedOps) {
+      if (executedSet.has(op.id)) continue
+      const deps = op.dependsOn ?? []
+      let depsReady = true
+      for (const dep of deps) {
+        if (!executedSet.has(dep)) {
+          depsReady = false
+          break
+        }
+      }
+      if (!depsReady) continue
+      if (op.enabled !== undefined && !op.enabled(state)) continue
+      enabled.push(op.id)
+    }
+    if (enabled.length > maxConcurrency) {
+      recordCap("maxConcurrency")
+      return enabled.slice(0, maxConcurrency)
+    }
+    return enabled
+  }
+
+  const stack: Frame<S>[] = []
+
+  const updateBacktrackSets = (pickedOp: RaceOperation<S>): void => {
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const frame = stack[i]
+      if (frame === undefined) continue
+      const earlierId = frame.executedIds[frame.executedIds.length - 1]
+      if (earlierId === undefined) continue
+      const earlierOp = opMap.get(earlierId)
+      if (earlierOp === undefined) continue
+      if (!opsDependent(earlierOp, pickedOp)) continue
+      if (isCausallyAfter(opMap, pickedOp.id, earlierOp.id)) continue
+      // Classic DPOR: enqueue `pickedOp` at the ancestor frame if enabled there,
+      // otherwise enqueue all currently enabled non-done ops at that frame.
+      if (frame.readyIds.includes(pickedOp.id)) {
+        if (!frame.done.has(pickedOp.id) && !frame.sleep.has(pickedOp.id)) {
+          frame.backtrack.add(pickedOp.id)
+        }
+      } else {
+        for (const candId of frame.readyIds) {
+          if (!frame.done.has(candId) && !frame.sleep.has(candId)) {
+            frame.backtrack.add(candId)
+          }
+        }
+      }
+      break
+    }
+  }
+
+  const dfs = (state: S, executedIds: readonly string[], trace: readonly RaceTraceStep[], sleepIn: Set<string>): void => {
+    if (violation !== undefined) return
+    if (!options.invariant(state)) {
+      explored += 1
+      const token = encodeReplayToken({ v: 1, kind: "race", seed, trace: executedIds })
+      const last = trace[trace.length - 1]
+      violation = {
+        status: "violated",
+        explored,
+        pruned,
+        trace,
+        finalState: state,
+        reason: last !== undefined ? `Invariant violated after "${last.label}".` : "Invariant violated on initial state.",
+        replayToken: token,
+      }
+      return
+    }
+
+    const executedSet = new Set<string>(executedIds)
+    const readyIds = computeReady(state, executedSet)
+    if (readyIds.length === 0) {
+      explored += 1
+      return
+    }
+
+    if (executedIds.length >= maxDepth) {
+      recordCap("maxDepth")
+      explored += 1
+      return
+    }
+
+    const firstCandidate = readyIds.find((id) => !sleepIn.has(id))
+    if (firstCandidate === undefined) {
+      pruned += readyIds.length
+      return
+    }
+
+    const frame: Frame<S> = {
+      state,
+      executedIds,
+      executedSet,
+      trace,
+      readyIds,
+      sleep: new Set(sleepIn),
+      backtrack: new Set([firstCandidate]),
+      done: new Set(),
+    }
+    stack.push(frame)
+
+    while (violation === undefined) {
+      const nextId = [...frame.backtrack].find((id) => !frame.done.has(id) && !frame.sleep.has(id))
+      if (nextId === undefined) break
+      if (explored >= maxInterleavings) {
+        recordCap("maxInterleavings")
+        break
+      }
+      frame.backtrack.delete(nextId)
+      frame.done.add(nextId)
+      const op = opMap.get(nextId)
+      if (op === undefined) continue
+
+      updateBacktrackSets(op)
+
+      const nextSleep = new Set<string>()
+      for (const sId of frame.sleep) {
+        const sOp = opMap.get(sId)
+        if (sOp !== undefined && !opsDependent(sOp, op)) {
+          nextSleep.add(sId)
+        }
+      }
+
+      const nextState = op.apply(state)
+      const nextExecuted = [...executedIds, op.id]
+      const nextTrace = [...trace, toStep(op)]
+      dfs(nextState, nextExecuted, nextTrace, nextSleep)
+
+      frame.sleep.add(nextId)
+    }
+
+    const unvisited = readyIds.length - frame.done.size
+    if (unvisited > 0 && violation === undefined && capHit === undefined) {
+      pruned += unvisited
+    }
+    stack.pop()
+  }
+
+  dfs(options.init(), [], [], new Set())
+
+  if (violation !== undefined) return violation
+  if (capHit !== undefined) {
+    return {
+      status: "inconclusive",
+      explored,
+      pruned,
+      capHit,
+      reason: `Exploration stopped at ${capHit} cap after ${explored} interleaving(s).`,
+    }
+  }
+  return { status: "ok", explored, pruned }
+}
