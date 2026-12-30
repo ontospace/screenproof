@@ -9,9 +9,9 @@ export const isFocusTrap = (isScoped: boolean, canEscape: boolean): boolean => {
 }
 
 /** Return true when a modal/dialog return target is declared, present, focusable, and not body. */
-export const isValidReturnTarget = (exists: boolean, isFocusable: boolean, isBodyFallback: boolean): boolean => {
-  //@ ensures \result == (exists && isFocusable && !isBodyFallback)
-  return exists && isFocusable && !isBodyFallback
+export const isValidReturnTarget = (present: boolean, isFocusable: boolean, isBodyFallback: boolean): boolean => {
+  //@ ensures \result == (present && isFocusable && !isBodyFallback)
+  return present && isFocusable && !isBodyFallback
 }
 
 /** Return true when unmounting the currently focused element drops focus to <body>. */
