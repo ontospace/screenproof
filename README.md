@@ -6,10 +6,10 @@
   </picture>
 </p>
 
-<h3 align="center">Catch the frontend bugs your tests miss.</h3>
+<h3 align="center">Formal verification for TypeScript UIs.</h3>
 
 <p align="center">
-  Find correctness, layout, security, and accessibility bugs in React, Expo, Effect UI, Exact, and plain TypeScript UIs before you ship.
+  Prove UI invariants with SMT solving, model checking, and static analysis, and catch the correctness, layout, security, and accessibility bugs your tests miss across React, Expo, Effect UI, Exact, and plain TypeScript.
 </p>
 
 ```sh
@@ -48,7 +48,7 @@ bunx screenproof check src/
 # Crawl a running dev server for live layout, contrast, occlusion, and focus bugs
 bunx screenproof crawl http://localhost:3000
 
-# Verify pure state machines (flat init/update/invariant exports)
+# Formally verify pure UI state machines with Bayleaf and Z3
 bunx screenproof prove src/
 
 # Fuzz a UI machine with random message sequences
