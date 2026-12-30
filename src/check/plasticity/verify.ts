@@ -121,13 +121,7 @@ const buildWeakModel = (lts: PlasticityLts, offset: number): WeakModel => {
   }
 }
 
-const findDistinguishingTrace = (
-  modelA: WeakModel,
-  modelB: WeakModel,
-  partition: Int32Array,
-  alphabet: readonly string[],
-  maxDepth: number
-): string[] | undefined => {
+const findDistinguishingTrace = (modelA: WeakModel, modelB: WeakModel, partition: Int32Array, alphabet: readonly string[], maxDepth: number): string[] | undefined => {
   const getWeak = (globalState: number, action: string): number[] => {
     if (globalState < modelA.count) return modelA.weakSteps.get(action)?.[globalState] ?? []
     return modelB.weakSteps.get(action)?.[globalState - modelA.count] ?? []
@@ -170,11 +164,7 @@ const findDistinguishingTrace = (
 }
 
 /** Check P10 weak (observational) bisimulation via partition refinement between two LTS models. */
-export const checkWeakBisimulation = (
-  surfaceA: PlasticityLts,
-  surfaceB: PlasticityLts,
-  options?: PlasticityOptions
-): PlasticityReport => {
+export const checkWeakBisimulation = (surfaceA: PlasticityLts, surfaceB: PlasticityLts, options?: PlasticityOptions): PlasticityReport => {
   const preserveRecovery = options?.preserveRecoveryTargets ?? true
   const maxWitnessDepth = options?.maxWitnessDepth ?? 12
 
@@ -186,10 +176,7 @@ export const checkWeakBisimulation = (
   const missingInB = [...modelA.observableActions].filter((a) => !modelB.observableActions.has(a)).sort()
   const missingInA = [...modelB.observableActions].filter((a) => !modelA.observableActions.has(a)).sort()
   const recoveryMismatch = [
-    ...new Set([
-      ...[...modelA.recoveryActions].filter((a) => !modelB.recoveryActions.has(a)),
-      ...[...modelB.recoveryActions].filter((a) => !modelA.recoveryActions.has(a)),
-    ]),
+    ...new Set([...[...modelA.recoveryActions].filter((a) => !modelB.recoveryActions.has(a)), ...[...modelB.recoveryActions].filter((a) => !modelA.recoveryActions.has(a))]),
   ].sort()
 
   // Initial partition: optionally separate recovery targets from non-recovery states.
@@ -199,10 +186,8 @@ export const checkWeakBisimulation = (
     for (let i = 0; i < modelB.count; i += 1) partition[modelA.count + i] = modelB.recoveryFlag[i] ?? 0
   }
 
-  const getWeak = (s: number, action: string): number[] =>
-    s < modelA.count ? modelA.weakSteps.get(action)?.[s] ?? [] : modelB.weakSteps.get(action)?.[s - modelA.count] ?? []
-  const getTau = (s: number): number[] =>
-    s < modelA.count ? modelA.tauClosure[s] ?? [] : modelB.tauClosure[s - modelA.count] ?? []
+  const getWeak = (s: number, action: string): number[] => (s < modelA.count ? (modelA.weakSteps.get(action)?.[s] ?? []) : (modelB.weakSteps.get(action)?.[s - modelA.count] ?? []))
+  const getTau = (s: number): number[] => (s < modelA.count ? (modelA.tauClosure[s] ?? []) : (modelB.tauClosure[s - modelA.count] ?? []))
 
   // Iterative partition refinement until fixed point.
   const initialBlocks = new Set<number>()
@@ -246,8 +231,7 @@ export const checkWeakBisimulation = (
     partition.set(nextPartition)
   }
 
-  const equiv =
-    total === 0 || (isSameBlock(partition[modelA.initial] ?? -1, partition[modelB.initial] ?? -2) && isPlasticityClean(recoveryMismatch.length))
+  const equiv = total === 0 || (isSameBlock(partition[modelA.initial] ?? -1, partition[modelB.initial] ?? -2) && isPlasticityClean(recoveryMismatch.length))
 
   const distinguishingTrace = equiv ? undefined : findDistinguishingTrace(modelA, modelB, partition, alphabet, maxWitnessDepth)
   const reason = equiv
@@ -273,18 +257,11 @@ export const checkWeakBisimulation = (
 }
 
 /** Check plasticity equivalence directly between two `Statechart` models using weak bisimulation. */
-export const checkPlasticityEquivalence = (
-  surfaceA: Statechart,
-  surfaceB: Statechart,
-  options?: PlasticityOptions
-): PlasticityReport => checkWeakBisimulation(statechartToPlasticityLts(surfaceA), statechartToPlasticityLts(surfaceB), options)
+export const checkPlasticityEquivalence = (surfaceA: Statechart, surfaceB: Statechart, options?: PlasticityOptions): PlasticityReport =>
+  checkWeakBisimulation(statechartToPlasticityLts(surfaceA), statechartToPlasticityLts(surfaceB), options)
 
 /** Check weak bisimulation equivalence for multiple platform surfaces (e.g. mobile, narrow) against a reference surface (e.g. web). */
-export const checkMultiSurfacePlasticity = (
-  reference: PlasticityLts,
-  variants: readonly PlasticityLts[],
-  options?: PlasticityOptions
-): MultiSurfacePlasticityReport => {
+export const checkMultiSurfacePlasticity = (reference: PlasticityLts, variants: readonly PlasticityLts[], options?: PlasticityOptions): MultiSurfacePlasticityReport => {
   const pairs = variants.map((v) => checkWeakBisimulation(reference, v, options))
   return {
     ok: pairs.every((p) => p.ok),

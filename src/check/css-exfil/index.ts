@@ -57,14 +57,19 @@ const SENSITIVE_NAME_RE = /(?:secret|token|csrf|nonce|password|api[-_]?key|ssn|p
 
 /** Decode CSS backslash hex escapes (e.g. `\75 rl(` -> `url(`) to block obfuscated exfiltration. */
 const decodeCssEscapes = (css: string): string =>
-  css.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex: string) => {
-    const code = Number.parseInt(hex, 16)
-    if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return ""
-    return String.fromCodePoint(code)
-  }).replace(/\\([^0-9a-fA-F\n])/g, "$1")
+  css
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16)
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return ""
+      return String.fromCodePoint(code)
+    })
+    .replace(/\\([^0-9a-fA-F\n])/g, "$1")
 
 const isSafeUrl = (rawTarget: string, policy: CssExfilPolicy): boolean => {
-  const target = rawTarget.trim().replace(/^['"]|['"]$/g, "").trim()
+  const target = rawTarget
+    .trim()
+    .replace(/^['"]|['"]$/g, "")
+    .trim()
   if (target.length === 0) return true
   if (policy.allowLocalFragmentUrls !== false && target.startsWith("#")) return true
   if (policy.allowSafeDataImages === true && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(target)) {

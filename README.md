@@ -34,13 +34,9 @@ export type Msg = { type: "inc" } | { type: "reset" }
 
 export const init = (): State => ({ count: 0, max: 5 })
 
-export const update = (state: State, msg: Msg) =>
-  msg.type === "inc"
-    ? { state: { ...state, count: Math.min(state.max, state.count + 1) } }
-    : { state: { ...state, count: 0 } }
+export const update = (state: State, msg: Msg) => (msg.type === "inc" ? { state: { ...state, count: Math.min(state.max, state.count + 1) } } : { state: { ...state, count: 0 } })
 
-export const invariant = (state: State): boolean =>
-  state.count >= 0 && state.count <= state.max
+export const invariant = (state: State): boolean => state.count >= 0 && state.count <= state.max
 
 const ui = bindUiMachine({ init, update, invariant }, { throwOnViolation: true })
 ui.dispatch({ type: "inc" })
@@ -59,50 +55,50 @@ Read [Getting started](./docs/getting-started.md) for a full setup with `screenp
 
 Screenproof never upgrades an unbacked claim. Rules claiming `smt-proved` must attach an unforgeable `EngineReceipt` minted by `ctx.bayleaf` or `ctx.smt` with `assertionCount >= 1`, or the kernel downgrades them to `static-ir-proved` and records the downgrade in `trustBoundary`.
 
-| `ProofLevel` | Meaning | Typical engine |
-| --- | --- | --- |
-| `smt-proved` | Discharged by an SMT solver or Dafny/Bayleaf verifier with a non-vacuous receipt | `bayleaf`, `z3` |
-| `interval-proved` | Proved over real/numeric intervals such as contrast bounds or touch targets | `interval` |
-| `model-checked` | Exhaustive exploration over the finite state space or automaton | `model-checker`, `dfa` |
-| `bounded-model-checked` | Finite-depth exploration such as DPOR race interleavings | `model-checker` |
-| `static-ir-proved` | Proved over extracted AST, HIR, or ViewIR without calling an external solver | Static analyzer |
-| `certifying-runtime` | Output verified at runtime by a certifying predicate (`withCertifyingCheck`) | Runtime wrapper |
-| `property-checked` | Tested with seeded random sequences and delta-shrinking | `fuzzUiMachine` |
-| `runtime-monitored` | Asserted on live state transitions in dev or test | `bindUiMachine` |
-| `oracle-checked` | Checked by a static audit or browser geometry oracle | `auditJsxDirectory`, `auditPageGeometry` |
+| `ProofLevel`            | Meaning                                                                          | Typical engine                           |
+| ----------------------- | -------------------------------------------------------------------------------- | ---------------------------------------- |
+| `smt-proved`            | Discharged by an SMT solver or Dafny/Bayleaf verifier with a non-vacuous receipt | `bayleaf`, `z3`                          |
+| `interval-proved`       | Proved over real/numeric intervals such as contrast bounds or touch targets      | `interval`                               |
+| `model-checked`         | Exhaustive exploration over the finite state space or automaton                  | `model-checker`, `dfa`                   |
+| `bounded-model-checked` | Finite-depth exploration such as DPOR race interleavings                         | `model-checker`                          |
+| `static-ir-proved`      | Proved over extracted AST, HIR, or ViewIR without calling an external solver     | Static analyzer                          |
+| `certifying-runtime`    | Output verified at runtime by a certifying predicate (`withCertifyingCheck`)     | Runtime wrapper                          |
+| `property-checked`      | Tested with seeded random sequences and delta-shrinking                          | `fuzzUiMachine`                          |
+| `runtime-monitored`     | Asserted on live state transitions in dev or test                                | `bindUiMachine`                          |
+| `oracle-checked`        | Checked by a static audit or browser geometry oracle                             | `auditJsxDirectory`, `auditPageGeometry` |
 
 See [Proof levels](./docs/proof-levels.md) for trust boundary rules and capability tokens.
 
 ## Correctness vs opt-in policy
 
-| Preset | Category | Default in `recommended` | Focus |
-| --- | --- | --- | --- |
-| `recommended` | Correctness | Yes | Universal correctness rules |
-| `a11yStrict` | Policy | No | Accessibility contrast, focus, motion, and aria-live rules |
-| `securityStrict` | Policy | No | Taint, postMessage, sanitizer, headers, CSS exfil, and oCap rules |
-| `compliance` | Policy | No | Anti-dark-pattern symmetry and consent checks |
-| `agentic` | Policy | No | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries |
-| `performance` | Policy | No | DOM cardinality and render-cost budget rules |
-| `all` | Combined | No | Enables all built-in presets |
+| Preset           | Category    | Default in `recommended` | Focus                                                             |
+| ---------------- | ----------- | ------------------------ | ----------------------------------------------------------------- |
+| `recommended`    | Correctness | Yes                      | Universal correctness rules                                       |
+| `a11yStrict`     | Policy      | No                       | Accessibility contrast, focus, motion, and aria-live rules        |
+| `securityStrict` | Policy      | No                       | Taint, postMessage, sanitizer, headers, CSS exfil, and oCap rules |
+| `compliance`     | Policy      | No                       | Anti-dark-pattern symmetry and consent checks                     |
+| `agentic`        | Policy      | No                       | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries    |
+| `performance`    | Policy      | No                       | DOM cardinality and render-cost budget rules                      |
+| `all`            | Combined    | No                       | Enables all built-in presets                                      |
 
 See [Config and presets](./docs/config-and-presets.md) for `screenproof.config.{json,mjs,ts}` examples.
 
 ## Subpaths (12)
 
-| Subpath | Runtime | Purpose |
-| --- | --- | --- |
-| `@ontoapp/screenproof` | Browser / Worker / Bun / Node | `bindUiMachine`, `withCertifyingCheck`, `defineConfig`, `definePlugin`, `defineRule`, `presets`, `runRules`, receipts |
-| `@ontoapp/screenproof/check` | Browser / Worker / Bun / Node | 22 domain checkers (`statechart`, `focus`, `layout`, `color`, `i18n`, `routing`, `protocol`, `timing`, `sanitizer`, `headers`, `signals`, `lenses`, `agent`, and more) |
-| `@ontoapp/screenproof/testing` | Browser / Worker / Bun / Node | `fuzzUiMachine`, `exploreRaces`, fault doubles, boundary witnesses, projection oracle, `expect*` matchers |
-| `@ontoapp/screenproof/verify` | Bun / Node >= 22.5 | `proveUiMachineSource`, `createVerifyProviders`, Z3/Bayleaf runners, React/taint/hydration/ocap/lens/render-cost verifiers, JSX audit |
-| `@ontoapp/screenproof/browser` | Bun / Node >= 22.5 | Dual-engine pure-CDP launcher (`blood-browser` and Chromium), `auditPageGeometry`, `crawlStatechart`, `renderHtmlReport` |
-| `@ontoapp/screenproof/plugins` | Browser / Worker / Bun / Node | Built-in rule plugin packs wired into `defineConfig` and `runRules` |
-| `@ontoapp/screenproof/eslint` | Bun / Node >= 22.5 | ESLint 9 flat plugin and Oxlint `jsPlugins` presets (`recommended`, `a11yStrict`, `securityStrict`, `typeAware`) |
-| `@ontoapp/screenproof/react` | Browser / React 18+ | `useScreenproofMachine`, `createReactSnapshotSource`, `createScreenproofProvider`, `createReactProjectionAdapter` |
-| `@ontoapp/screenproof/expo` | React Native / Expo | `useExpoScreenproofMachine`, `createExpoAppStateAdapter`, `verifyExpoSurfaceGeometry`, `createMobileSurfaceDriver` |
-| `@ontoapp/screenproof/effect` | Browser / Bun / Node | `verifyEffectMachine` (Effect 3.x/4.x), `verifyEffectUi` (Effect 4.2 `effect/ui`), `fromEffectUiComponent`, `createTestHostBridge` |
-| `@ontoapp/screenproof/exact` | Browser / Bun / Node | Exact `0.x` `.contract` parser and compiler (`compileExactContract`), `createExactDriver`, `createExactAdapter` |
-| `@ontoapp/screenproof/bundler` | Bun / Node >= 22.5 | Zero-overlay build-time hooks: `viteScreenproof`, `nextScreenproof`, `withExpoScreenproof` |
+| Subpath                        | Runtime                       | Purpose                                                                                                                                                                |
+| ------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ontoapp/screenproof`         | Browser / Worker / Bun / Node | `bindUiMachine`, `withCertifyingCheck`, `defineConfig`, `definePlugin`, `defineRule`, `presets`, `runRules`, receipts                                                  |
+| `@ontoapp/screenproof/check`   | Browser / Worker / Bun / Node | 22 domain checkers (`statechart`, `focus`, `layout`, `color`, `i18n`, `routing`, `protocol`, `timing`, `sanitizer`, `headers`, `signals`, `lenses`, `agent`, and more) |
+| `@ontoapp/screenproof/testing` | Browser / Worker / Bun / Node | `fuzzUiMachine`, `exploreRaces`, fault doubles, boundary witnesses, projection oracle, `expect*` matchers                                                              |
+| `@ontoapp/screenproof/verify`  | Bun / Node >= 22.5            | `proveUiMachineSource`, `createVerifyProviders`, Z3/Bayleaf runners, React/taint/hydration/ocap/lens/render-cost verifiers, JSX audit                                  |
+| `@ontoapp/screenproof/browser` | Bun / Node >= 22.5            | Dual-engine pure-CDP launcher (`blood-browser` and Chromium), `auditPageGeometry`, `crawlStatechart`, `renderHtmlReport`                                               |
+| `@ontoapp/screenproof/plugins` | Browser / Worker / Bun / Node | Built-in rule plugin packs wired into `defineConfig` and `runRules`                                                                                                    |
+| `@ontoapp/screenproof/eslint`  | Bun / Node >= 22.5            | ESLint 9 flat plugin and Oxlint `jsPlugins` presets (`recommended`, `a11yStrict`, `securityStrict`, `typeAware`)                                                       |
+| `@ontoapp/screenproof/react`   | Browser / React 18+           | `useScreenproofMachine`, `createReactSnapshotSource`, `createScreenproofProvider`, `createReactProjectionAdapter`                                                      |
+| `@ontoapp/screenproof/expo`    | React Native / Expo           | `useExpoScreenproofMachine`, `createExpoAppStateAdapter`, `verifyExpoSurfaceGeometry`, `createMobileSurfaceDriver`                                                     |
+| `@ontoapp/screenproof/effect`  | Browser / Bun / Node          | `verifyEffectMachine` (Effect 3.x/4.x), `verifyEffectUi` (Effect 4.2 `effect/ui`), `fromEffectUiComponent`, `createTestHostBridge`                                     |
+| `@ontoapp/screenproof/exact`   | Browser / Bun / Node          | Exact `0.x` `.contract` parser and compiler (`compileExactContract`), `createExactDriver`, `createExactAdapter`                                                        |
+| `@ontoapp/screenproof/bundler` | Bun / Node >= 22.5            | Zero-overlay build-time hooks: `viteScreenproof`, `nextScreenproof`, `withExpoScreenproof`                                                                             |
 
 ## Documentation
 

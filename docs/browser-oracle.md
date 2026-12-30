@@ -18,15 +18,15 @@ If Chromium is required but unavailable, `launchBrowser` never silently passes. 
 
 `BLOOD_BROWSER_GAP_REGISTRY` tracks seven capabilities that route automatically to Chromium:
 
-| Gap key | Issue | CDP / API method |
-| --- | --- | --- |
-| `page-scale-factor` | `#1085` | `Emulation.setPageScaleFactor` |
-| `layout-shift` | `#1086` | `PerformanceObserver(layout-shift)` |
-| `vision-deficiency` | `#1087` | `Emulation.setEmulatedVisionDeficiency` |
-| `dom-snapshot` | `#1088` | `DOMSnapshot.captureSnapshot` |
-| `scrolled-node-location` | `#1077` | `DOM.getNodeForLocation` |
-| `cross-tab-broadcast` | `#965` | `BroadcastChannel` |
-| `strict-layout` | `strict-layout` | `--strict-layout` |
+| Gap key                  | Issue           | CDP / API method                        |
+| ------------------------ | --------------- | --------------------------------------- |
+| `page-scale-factor`      | `#1085`         | `Emulation.setPageScaleFactor`          |
+| `layout-shift`           | `#1086`         | `PerformanceObserver(layout-shift)`     |
+| `vision-deficiency`      | `#1087`         | `Emulation.setEmulatedVisionDeficiency` |
+| `dom-snapshot`           | `#1088`         | `DOMSnapshot.captureSnapshot`           |
+| `scrolled-node-location` | `#1077`         | `DOM.getNodeForLocation`                |
+| `cross-tab-broadcast`    | `#965`          | `BroadcastChannel`                      |
+| `strict-layout`          | `strict-layout` | `--strict-layout`                       |
 
 ## Launch and audit a live page
 

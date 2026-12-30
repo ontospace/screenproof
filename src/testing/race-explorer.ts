@@ -91,8 +91,7 @@ const opsDependent = <S>(a: RaceOperation<S>, b: RaceOperation<S>): boolean => {
   const aWrites = a.writes
   const bReads = b.reads
   const bWrites = b.writes
-  const hasAnnotations =
-    aReads !== undefined || aWrites !== undefined || bReads !== undefined || bWrites !== undefined
+  const hasAnnotations = aReads !== undefined || aWrites !== undefined || bReads !== undefined || bWrites !== undefined
   if (!hasAnnotations) return true
   const aw = aWrites ?? []
   const bw = bWrites ?? []
@@ -101,11 +100,7 @@ const opsDependent = <S>(a: RaceOperation<S>, b: RaceOperation<S>): boolean => {
   return hasOverlap(aw, bw) || hasOverlap(aw, br) || hasOverlap(ar, bw)
 }
 
-const isCausallyAfter = <S>(
-  opMap: ReadonlyMap<string, RaceOperation<S>>,
-  laterId: string,
-  earlierId: string
-): boolean => {
+const isCausallyAfter = <S>(opMap: ReadonlyMap<string, RaceOperation<S>>, laterId: string, earlierId: string): boolean => {
   const stack = [...(opMap.get(laterId)?.dependsOn ?? [])]
   const seen = new Set<string>()
   while (stack.length > 0) {
@@ -138,16 +133,12 @@ const toStep = <S>(op: RaceOperation<S>): RaceTraceStep => ({
   label: op.label ?? `${op.channel}:${op.id}`,
 })
 
-const replayTrace = <S>(
-  opMap: ReadonlyMap<string, RaceOperation<S>>,
-  options: RaceExplorerOptions<S>,
-  token: string
-): RaceReport<S> => {
+const replayTrace = <S>(opMap: ReadonlyMap<string, RaceOperation<S>>, options: RaceExplorerOptions<S>, token: string): RaceReport<S> => {
   const decoded = decodeReplayToken(token)
   if (decoded.kind !== "race") {
     throw new Error(`Expected "race" replay token, received "${decoded.kind}".`)
   }
-  const traceIds = (decoded.trace ?? []).filter((entry): entry is string => typeof entry === "string")
+  const traceIds = (decoded.trace ?? []).filter((entry: unknown): entry is string => typeof entry === "string")
   let state = options.init()
   const steps: RaceTraceStep[] = []
   if (!options.invariant(state)) {

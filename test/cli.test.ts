@@ -64,8 +64,9 @@ describe("screenproof CLI", () => {
   test("rules lists built-in catalog and supports --profile and --json", () => {
     const text = runCli(["rules"])
     expect(text.status).toBe(0)
-    expect(text.stdout).toContain("statechart/reachability")
-    expect(text.stdout).toContain("machine/invariant-preservation")
+    expect(text.stdout).toContain("core/statechart")
+    expect(text.stdout).toContain("core/layout-overlap")
+    expect(text.stdout).toContain("react/lost-updates")
 
     const fast = runCli(["rules", "--profile", "fast", "--json"])
     expect(fast.status).toBe(0)
@@ -77,19 +78,20 @@ describe("screenproof CLI", () => {
     const all = runCli(["rules", "--profile", "all", "--json"])
     expect(all.status).toBe(0)
     const allParsed = JSON.parse(all.stdout) as { count: number }
+    expect(allParsed.count).toBe(50)
     expect(allParsed.count).toBeGreaterThan(fastParsed.count)
   })
 
   test("explain prints rule details and exits 2 on unknown or missing ID", () => {
-    const ok = runCli(["explain", "statechart/reachability"])
+    const ok = runCli(["explain", "core/statechart"])
     expect(ok.status).toBe(0)
     expect(ok.stdout).toContain("model-checked")
     expect(ok.stdout).toContain("Trust boundary:")
     expect(ok.stdout).toContain("Remediation:")
 
-    const json = runCli(["explain", "machine/invariant-preservation", "--json"])
+    const json = runCli(["explain", "core/layout-overlap", "--json"])
     expect(json.status).toBe(0)
-    expect((JSON.parse(json.stdout) as { proofLevel: string }).proofLevel).toBe("smt-proved")
+    expect((JSON.parse(json.stdout) as { proofLevel: string }).proofLevel).toBe("interval-proved")
 
     expect(runCli(["explain"]).status).toBe(2)
     expect(runCli(["explain", "nonexistent/rule"]).status).toBe(2)

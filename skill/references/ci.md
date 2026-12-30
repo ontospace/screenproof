@@ -4,13 +4,13 @@ Run `@ontoapp/screenproof` deterministically in CI with explicit caps, honest re
 
 ## Exit codes
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Pass / verified (or non-strict inconclusive warning recorded in receipt). |
-| `1` | Verification failure, invariant counterexample, geometry failure, or added statechart dead end. |
-| `2` | Usage error, invalid flag, bad/missing `--config`, unknown rule/topic, or missing Chromium under `--strict`. |
-| `3` | Inconclusive solver result, timeout, or `--max-files`/`--max-duration` cap hit under `--strict`. |
-| `130` | Cancelled by `SIGINT` or `SIGTERM`. |
+| Code  | Meaning                                                                                                      |
+| ----- | ------------------------------------------------------------------------------------------------------------ |
+| `0`   | Pass / verified (or non-strict inconclusive warning recorded in receipt).                                    |
+| `1`   | Verification failure, invariant counterexample, geometry failure, or added statechart dead end.              |
+| `2`   | Usage error, invalid flag, bad/missing `--config`, unknown rule/topic, or missing Chromium under `--strict`. |
+| `3`   | Inconclusive solver result, timeout, or `--max-files`/`--max-duration` cap hit under `--strict`.             |
+| `130` | Cancelled by `SIGINT` or `SIGTERM`.                                                                          |
 
 ## Recommended CI commands
 

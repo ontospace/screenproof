@@ -30,12 +30,7 @@ export interface SanitizerSpec {
 }
 
 export interface SanitizerFinding {
-  readonly code:
-    | "forbidden-output-char"
-    | "forbidden-output-substring"
-    | "forbidden-output-pattern"
-    | "disallowed-output-char"
-    | "non-idempotent-normalizer"
+  readonly code: "forbidden-output-char" | "forbidden-output-substring" | "forbidden-output-pattern" | "disallowed-output-char" | "non-idempotent-normalizer"
   readonly severity: "error"
   readonly message: string
   readonly witness: string
@@ -97,12 +92,7 @@ const isCoveredByRule = (spec: SanitizerSpec, ch: string): boolean => {
   return false
 }
 
-const checkOutputForForbidden = (
-  spec: SanitizerSpec,
-  witness: string,
-  output: string,
-  findings: SanitizerFinding[]
-): void => {
+const checkOutputForForbidden = (spec: SanitizerSpec, witness: string, output: string, findings: SanitizerFinding[]): void => {
   const forbiddenChars = spec.forbiddenOutputChars ?? []
   for (const ch of forbiddenChars) {
     if (output.includes(ch)) {

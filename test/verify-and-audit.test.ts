@@ -3,28 +3,15 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { formatReceiptMarkdown } from "../src"
-import {
-  auditBundleSecurity,
-  auditJsxDirectory,
-  checkInvariantStrength,
-  checkLemmaScriptSubset,
-  isTautologicalInvariantSource,
-  verifyProject,
-} from "../src/verify"
+import { auditBundleSecurity, auditJsxDirectory, checkInvariantStrength, checkLemmaScriptSubset, isTautologicalInvariantSource, verifyProject } from "../src/verify"
 
 describe("static audit, invariant strength, and receipt generation", () => {
   test("auditJsxDirectory catches clickable div, dangerous HTML, forbidden import, and dead component", async () => {
     const dir = mkdtempSync(join(tmpdir(), "screenproof-jsx-"))
     try {
       mkdirSync(join(dir, "src"), { recursive: true })
-      writeFileSync(
-        join(dir, "src/main.tsx"),
-        `import { Used } from "./Used"\nexport const app = () => <Used />\n`
-      )
-      writeFileSync(
-        join(dir, "src/Used.tsx"),
-        `import "forbidden-pkg/internal"\nexport const Used = () => <div onClick={() => {}} dangerouslySetInnerHTML={{ __html: "x" }} />\n`
-      )
+      writeFileSync(join(dir, "src/main.tsx"), `import { Used } from "./Used"\nexport const app = () => <Used />\n`)
+      writeFileSync(join(dir, "src/Used.tsx"), `import "forbidden-pkg/internal"\nexport const Used = () => <div onClick={() => {}} dangerouslySetInnerHTML={{ __html: "x" }} />\n`)
       writeFileSync(join(dir, "src/Dead.tsx"), `export const Dead = () => <button>Unused</button>\n`)
 
       const report = await auditJsxDirectory(dir, { forbiddenImports: ["forbidden-pkg"] })

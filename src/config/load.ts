@@ -24,10 +24,7 @@ const loadTsViaTranspile = async (absPath: string): Promise<ScreenproofConfig> =
 }
 
 /** Load `screenproof.config.{json,mjs,ts}` from `rootDir` or return defaults under `noConfig`. */
-export const loadScreenproofConfig = async (
-  rootDir: string,
-  options: { readonly configPath?: string; readonly noConfig?: boolean } = {}
-): Promise<LoadedConfig> => {
+export const loadScreenproofConfig = async (rootDir: string, options: { readonly configPath?: string; readonly noConfig?: boolean } = {}): Promise<LoadedConfig> => {
   if (options.noConfig === true) return { path: undefined, config: { extends: ["recommended"] } }
   const target = options.configPath ? resolve(rootDir, options.configPath) : CONFIG_FILES.map((f) => join(rootDir, f)).find((p) => existsSync(p))
   if (target === undefined || !existsSync(target)) return { path: undefined, config: { extends: ["recommended"] } }

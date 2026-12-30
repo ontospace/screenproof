@@ -154,7 +154,13 @@ const checkAf = (prop: Extract<TemporalProperty, { kind: "af" }>, initialKey: st
   if (initialKey === undefined) {
     return { propertyId: prop.id, kind: prop.kind, ok: false, reason: "inconclusive", message: "Statechart has no valid initial configuration." }
   }
-  const violation = findAfViolation(initialKey, g, () => true, (k) => hasTag(g, k, prop.tag), [initialKey])
+  const violation = findAfViolation(
+    initialKey,
+    g,
+    () => true,
+    (k) => hasTag(g, k, prop.tag),
+    [initialKey]
+  )
   if (violation !== undefined) {
     const guarded = pathUsesGuard(g, violation.counterexample)
     return {
@@ -180,7 +186,13 @@ const checkAgImpliesAf = (
 ): TemporalFinding => {
   for (const [key, path] of g.paths) {
     if (!hasTag(g, key, prop.triggerTag)) continue
-    const violation = findAfViolation(key, g, () => true, (k) => hasTag(g, k, prop.targetTag), path)
+    const violation = findAfViolation(
+      key,
+      g,
+      () => true,
+      (k) => hasTag(g, k, prop.targetTag),
+      path
+    )
     if (violation !== undefined) {
       const guarded = pathUsesGuard(g, violation.counterexample)
       return {
@@ -234,7 +246,13 @@ const checkStrongUntil = (prop: Extract<TemporalProperty, { kind: "strongUntil" 
     }
   }
   // Check eventuality: no sink or cycle staying in (hold && ¬target).
-  const violation = findAfViolation(initialKey, g, (k) => hasTag(g, k, prop.holdTag), (k) => hasTag(g, k, prop.targetTag), [initialKey])
+  const violation = findAfViolation(
+    initialKey,
+    g,
+    (k) => hasTag(g, k, prop.holdTag),
+    (k) => hasTag(g, k, prop.targetTag),
+    [initialKey]
+  )
   if (violation !== undefined) {
     const guarded = pathUsesGuard(g, violation.counterexample)
     return {
@@ -311,11 +329,7 @@ const checkForbiddenUntil = (prop: Extract<TemporalProperty, { kind: "forbiddenU
 }
 
 /** Verify CTL/LTL temporal properties over the expanded statechart Kripke structure. */
-export const verifyTemporalProperties = (
-  chart: Statechart,
-  properties: readonly TemporalProperty[],
-  options?: StatechartOptions
-): TemporalReport => {
+export const verifyTemporalProperties = (chart: Statechart, properties: readonly TemporalProperty[], options?: StatechartOptions): TemporalReport => {
   const expanded = expandStatechart(chart, options)
   const g = buildIndexedGraph(expanded)
   const findings: TemporalFinding[] = []

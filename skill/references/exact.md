@@ -5,6 +5,7 @@ Use `@ontoapp/screenproof/exact` to parse and compile versioned Exact `0.x` `.co
 ## Compilation outputs
 
 `compileExactContract(source)` produces:
+
 - `statechart` — Harel `Statechart` with nodes, transitions, `errorStates`, and `expectedActions`.
 - `linearSpec` — `QF_LRA` `LinearSpec` with viewport bounds (`layout viewport MIN..MAX`), box non-negativity, no-right-overflow equations, and custom linear constraints.
 - `views` — `Record<string, ViewNode>` extracted from `view <state> <markup>`.

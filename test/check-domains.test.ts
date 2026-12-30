@@ -1,12 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { verifyAriaLiveAutomaton, verifyAriaLiveTrace } from "../src/check/aria-live"
-import {
-  checkIframeSandbox,
-  checkOAuthTrace,
-  checkOriginGuard,
-  checkOutboundPostMessage,
-  checkWebAuthnTrace,
-} from "../src/check/postmessage"
+import { checkIframeSandbox, checkOAuthTrace, checkOriginGuard, checkOutboundPostMessage, checkWebAuthnTrace } from "../src/check/postmessage"
 import { verifyHeaderPolicies } from "../src/check/headers"
 import { applyTransducer, verifySanitizer } from "../src/check/sanitizer"
 import { verifyCssExfilSurface } from "../src/check/css-exfil"

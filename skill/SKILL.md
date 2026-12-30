@@ -20,17 +20,17 @@ This skill is read-only. Do not run commands that download browsers or guess loc
 
 Every finding and receipt claim carries one exact `ProofLevel`. Never promote a lower level to `smt-proved`.
 
-| Level | Engine / Source | What it proves |
-| --- | --- | --- |
-| `smt-proved` | Bayleaf (`lsc`-free HIR) or Z3 (`EngineReceipt` required) | Universal claim over all inputs inside the modeled subset. |
-| `interval-proved` | Integer-hundredths interval engine | Numeric bounds such as WCAG AA ratios and touch-target minimums. |
-| `model-checked` | Exhaustive Harel/graph/protocol checker | Finite statechart, focus graph, or TaggedEnum properties. |
-| `bounded-model-checked` | Depth-bounded explorer | Absence of violations up to the stated bound only. |
-| `static-ir-proved` | AST / HIR structural pass | Dominance, origin-guard, sandbox, or budget checks on inspected code. |
-| `certifying-runtime` | Runtime witness check | Specific executed transition satisfied the check. |
-| `property-checked` | Seeded fuzzer + delta-shrinker | No failure across the reported `runs` and `seed`. |
-| `runtime-monitored` | `bindUiMachine` invariant hook | Active state stayed valid on observed dispatches. |
-| `oracle-checked` | Static JSX / DOM geometry oracle | Observed snapshot met the oracle checks. |
+| Level                   | Engine / Source                                           | What it proves                                                        |
+| ----------------------- | --------------------------------------------------------- | --------------------------------------------------------------------- |
+| `smt-proved`            | Bayleaf (`lsc`-free HIR) or Z3 (`EngineReceipt` required) | Universal claim over all inputs inside the modeled subset.            |
+| `interval-proved`       | Integer-hundredths interval engine                        | Numeric bounds such as WCAG AA ratios and touch-target minimums.      |
+| `model-checked`         | Exhaustive Harel/graph/protocol checker                   | Finite statechart, focus graph, or TaggedEnum properties.             |
+| `bounded-model-checked` | Depth-bounded explorer                                    | Absence of violations up to the stated bound only.                    |
+| `static-ir-proved`      | AST / HIR structural pass                                 | Dominance, origin-guard, sandbox, or budget checks on inspected code. |
+| `certifying-runtime`    | Runtime witness check                                     | Specific executed transition satisfied the check.                     |
+| `property-checked`      | Seeded fuzzer + delta-shrinker                            | No failure across the reported `runs` and `seed`.                     |
+| `runtime-monitored`     | `bindUiMachine` invariant hook                            | Active state stayed valid on observed dispatches.                     |
+| `oracle-checked`        | Static JSX / DOM geometry oracle                          | Observed snapshot met the oracle checks.                              |
 
 Forged or missing solver receipts are downgraded to `static-ir-proved` and recorded in `trustBoundary`.
 
@@ -38,10 +38,10 @@ Forged or missing solver receipts are downgraded to `static-ir-proved` and recor
 
 Zero-config runs `presets.recommended`, which enables `correctness` rules and skips `policy` rules.
 
-| Category | Presets | Behavior |
-| --- | --- | --- |
-| `correctness` | `recommended` | On by default. Catches broken statecharts, bad invariants, focus cliffs, missing origin guards, and parity bugs. |
-| `policy` | `a11yStrict`, `securityStrict`, `compliance`, `agentic`, `performance` | Opt-in via `extends` or `--profile all`. Enforces team policy budgets and strict hardening. |
+| Category      | Presets                                                                | Behavior                                                                                                         |
+| ------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `correctness` | `recommended`                                                          | On by default. Catches broken statecharts, bad invariants, focus cliffs, missing origin guards, and parity bugs. |
+| `policy`      | `a11yStrict`, `securityStrict`, `compliance`, `agentic`, `performance` | Opt-in via `extends` or `--profile all`. Enforces team policy budgets and strict hardening.                      |
 
 ## Configuration (`screenproof.config.{json,mjs,ts}`)
 
@@ -78,6 +78,7 @@ Available presets: `recommended`, `a11yStrict`, `securityStrict`, and `typeAware
 ## Browser routing: `blood-browser` vs Chromium
 
 `--engine auto` prefers `blood-browser` when available and routes capability gaps to Chromium:
+
 - `page-scale-factor` (`#1085`)
 - `layout-shift` (`#1086`)
 - `vision-deficiency` (`#1087`)
@@ -91,6 +92,7 @@ If Chromium is required but missing, Screenproof reports `skipped-needs-chromium
 ## Reference docs
 
 Run `screenproof skill <topic>` for details:
+
 - `react` — React 18/19 hooks, StrictMode, SSR snapshots, projection oracle
 - `expo` — Expo / React Native `AppState`, `44pt`/`48dp` geometry, `idb`/Maestro drivers
 - `effect` — Effect 3.x and 4.2 `effect/ui`, `TaggedEnum`, `TestHostBridge`

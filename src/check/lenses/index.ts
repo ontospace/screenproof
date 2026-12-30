@@ -154,10 +154,7 @@ export interface OfflineMutation<TState> {
  * Verify pairwise commutativity of concurrent offline queue mutations:
  * `∀a ≠ b, ∀s. apply(b, apply(a, s)) == apply(a, apply(b, s))`.
  */
-export const verifyMutationCommutativity = <TState>(
-  mutations: readonly OfflineMutation<TState>[],
-  initialStates: readonly TState[]
-): LensReport => {
+export const verifyMutationCommutativity = <TState>(mutations: readonly OfflineMutation<TState>[], initialStates: readonly TState[]): LensReport => {
   const findings: LensFinding[] = []
   let checkedPairs = 0
 

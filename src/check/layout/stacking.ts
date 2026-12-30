@@ -52,7 +52,14 @@ const boxesOverlap = (a: { x: number; y: number; width: number; height: number }
  */
 export const checkFocusNotObscured = (
   spec: FocusNotObscuredSpec
-): { readonly ok: boolean; readonly linearSpec: LinearSpec; readonly smt2: string; readonly dafny: string; readonly diagnostics: readonly RuleDiagnostic[]; readonly receipt?: EngineReceipt } => {
+): {
+  readonly ok: boolean
+  readonly linearSpec: LinearSpec
+  readonly smt2: string
+  readonly dafny: string
+  readonly diagnostics: readonly RuleDiagnostic[]
+  readonly receipt?: EngineReceipt
+} => {
   const diagnostics: RuleDiagnostic[] = []
   const constraints: LinearConstraint[] = [
     linearConstraint("scroll_pad_top", lConst(spec.scrollPaddingTop), ">=", lConst(spec.fixedTopHeight), "scroll-padding-top covers fixed top header"),
@@ -192,7 +199,15 @@ export const checkInContextClickjacking = (
       : pointInterval(chain.reduce<number>((acc, c) => acc * (typeof c === "number" ? c : 1), 1))
     effectiveOpacities[act.id] = opInterval
 
-    constraints.push(linearConstraint(`${act.id}_opacity_min`, lConst(opInterval.lo), ">=", lConst(minReq), hasAnimated ? "interval-proved animated opacity lower bound" : "static opacity product"))
+    constraints.push(
+      linearConstraint(
+        `${act.id}_opacity_min`,
+        lConst(opInterval.lo),
+        ">=",
+        lConst(minReq),
+        hasAnimated ? "interval-proved animated opacity lower bound" : "static opacity product"
+      )
+    )
     assertions += 1
     if (opInterval.lo < minReq) {
       diagnostics.push({
@@ -250,7 +265,11 @@ export interface VisualOrderItem {
 /** P15: Visual-Order vs DOM/Focus-Order congruence check supporting CSS `order`, `*-reverse`, Grid placement, and `reading-flow`. */
 export const checkVisualFocusOrder = (
   items: readonly VisualOrderItem[],
-  options?: { readonly readingFlow?: "normal" | "flex-visual" | "grid-rows" | "grid-columns" | "grid-order"; readonly dir?: "ltr" | "rtl"; readonly containerFlexDirection?: "row" | "row-reverse" | "column" | "column-reverse" }
+  options?: {
+    readonly readingFlow?: "normal" | "flex-visual" | "grid-rows" | "grid-columns" | "grid-order"
+    readonly dir?: "ltr" | "rtl"
+    readonly containerFlexDirection?: "row" | "row-reverse" | "column" | "column-reverse"
+  }
 ): { readonly ok: boolean; readonly focusOrder: readonly string[]; readonly visualOrder: readonly string[]; readonly diagnostics: readonly RuleDiagnostic[] } => {
   const diagnostics: RuleDiagnostic[] = []
   const readingFlow = options?.readingFlow ?? "normal"

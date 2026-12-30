@@ -139,11 +139,7 @@ const buildConfigKey = (activeLeaves: readonly string[], history: Readonly<Recor
   return `${activeLeaves.join("|")}::${hParts.join(";")}`
 }
 
-const makeConfig = (
-  activeLeaves: readonly string[],
-  history: Readonly<Record<string, readonly string[]>>,
-  nodeMap: ReadonlyMap<string, StateNode>
-): ExpandedConfiguration => {
+const makeConfig = (activeLeaves: readonly string[], history: Readonly<Record<string, readonly string[]>>, nodeMap: ReadonlyMap<string, StateNode>): ExpandedConfiguration => {
   const sortedLeaves = dedupeSort(activeLeaves)
   const activeNodes = activeNodesFromLeaves(sortedLeaves, nodeMap)
   const tags = tagsFromActiveNodes(activeNodes, nodeMap)
@@ -199,9 +195,7 @@ const applyTransition = (
   const fromAncestors = new Set([tx.from, ...ancestorsOf(nodeMap, tx.from)])
   const toAncestors = new Set([tx.to, ...ancestorsOf(nodeMap, tx.to)])
   // Find lowest common ancestor if both sides are inside a parallel region.
-  const parallelAncestor = ancestorsOf(nodeMap, tx.from).find(
-    (anc) => nodeMap.get(anc)?.kind === "parallel" && toAncestors.has(anc) && !fromAncestors.has(tx.to)
-  )
+  const parallelAncestor = ancestorsOf(nodeMap, tx.from).find((anc) => nodeMap.get(anc)?.kind === "parallel" && toAncestors.has(anc) && !fromAncestors.has(tx.to))
 
   let nextLeaves: string[]
   const enteredLeaves = expandEntry(tx.to, nodeMap, childrenMap, config.history, undefined, new Set<string>(), true)
@@ -221,11 +215,7 @@ const applyTransition = (
 }
 
 /** Expand a hierarchical/parallel statechart into reachable configurations with shallow/deep history. */
-export const expandStatechart = (
-  chart: Statechart,
-  options?: StatechartOptions,
-  findings?: StatechartFinding[]
-): ExpandedStatechart => {
+export const expandStatechart = (chart: Statechart, options?: StatechartOptions, findings?: StatechartFinding[]): ExpandedStatechart => {
   const maxConfigurations = options?.maxConfigurations ?? DEFAULT_MAX_CONFIGURATIONS
   const nodeMap = buildNodeMap(chart.nodes)
   const childrenMap = buildChildrenMap(chart.nodes)

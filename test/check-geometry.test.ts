@@ -1,16 +1,7 @@
 // lemmascript-exempt(test-harness): Unit and planted-bug tests for layout, view, color, motion, and compliance verifiers.
 import { describe, expect, test } from "bun:test"
-import {
-  P20_COPYWRITING_TRUST_BOUNDARY,
-  checkDarkPatterns,
-} from "../src/check/compliance"
-import {
-  apcaContrastInterval,
-  checkContrast,
-  checkCvdNonDependence,
-  compositeOverInterval,
-  parseColor,
-} from "../src/check/color"
+import { P20_COPYWRITING_TRUST_BOUNDARY, checkDarkPatterns } from "../src/check/compliance"
+import { apcaContrastInterval, checkContrast, checkCvdNonDependence, compositeOverInterval, parseColor } from "../src/check/color"
 import {
   NonlinearConstraintError,
   checkClsZero,
@@ -36,17 +27,8 @@ import {
   nextUp,
   validateLinearSpec,
 } from "../src/check/layout"
-import {
-  analyzeMotionFlash,
-  checkReducedMotionNeutralized,
-  computeCssSpecificity,
-} from "../src/check/motion"
-import {
-  checkNonInterferenceConcrete,
-  checkViewSoundness,
-  emitNonInterferenceDafny,
-  emitNonInterferenceSmt2,
-} from "../src/check/view"
+import { analyzeMotionFlash, checkReducedMotionNeutralized, computeCssSpecificity } from "../src/check/motion"
+import { checkNonInterferenceConcrete, checkViewSoundness, emitNonInterferenceDafny, emitNonInterferenceSmt2 } from "../src/check/view"
 import { verifyEngineReceipt } from "../src/receipt"
 
 describe("layout/constraints & interval", () => {
@@ -84,9 +66,7 @@ describe("layout/constraints & interval", () => {
       name: "bad_zoom",
       logic: "QF_LRA" as const,
       variables: [{ name: "W" }, { name: "S" }],
-      constraints: [
-        linearConstraint("nl", { kind: "mul", left: lVar("W"), right: lVar("S") }, "<=", lConst(1280)),
-      ],
+      constraints: [linearConstraint("nl", { kind: "mul", left: lVar("W"), right: lVar("S") }, "<=", lConst(1280))],
     }
     const diags = validateLinearSpec(badSpec)
     expect(diags.length).toBe(1)
@@ -174,9 +154,7 @@ describe("layout/geometry (P2, P12, P17, P18b, P18c, P8b)", () => {
     expect(checkRtlMirror([{ id: "nav", ltr: { x: 20, width: 100 }, rtl: { x: 280, width: 100 } }], 400).ok).toBe(true)
     expect(checkRtlMirror([{ id: "nav", ltr: { x: 20, width: 100 }, rtl: { x: 20, width: 100 } }], 400).ok).toBe(false)
 
-    expect(
-      checkClsZero([{ id: "hero", before: { x: 0, y: 0, width: 800, height: 400 }, after: { x: 0, y: 0, width: 800, height: 400 }, isMedia: true }]).ok
-    ).toBe(true)
+    expect(checkClsZero([{ id: "hero", before: { x: 0, y: 0, width: 800, height: 400 }, after: { x: 0, y: 0, width: 800, height: 400 }, isMedia: true }]).ok).toBe(true)
     const badCls = checkClsZero([{ id: "hero", before: { x: 0, y: 0, width: 800, height: 400 }, after: { x: 0, y: 24, width: 800, height: 600 }, isMedia: true }])
     expect(badCls.ok).toBe(false)
     expect(badCls.diagnostics.some((d) => d.ruleId === "screenproof/cls-shift")).toBe(true)
@@ -214,9 +192,7 @@ describe("layout/stacking (P13a, P13b, P15)", () => {
   test("P13b checks overlays, static QF_LRA opacity, interval-proved animated opacity, and frame-ancestors", () => {
     const bad = checkInContextClickjacking({
       frameAncestorsCsp: "*",
-      actions: [
-        { id: "delete_account", x: 100, y: 100, width: 120, height: 40, zIndex: 1, ancestorOpacities: [0.5, interval(0.4, 0.9)], minVisibleOpacity: 0.9 },
-      ],
+      actions: [{ id: "delete_account", x: 100, y: 100, width: 120, height: 40, zIndex: 1, ancestorOpacities: [0.5, interval(0.4, 0.9)], minVisibleOpacity: 0.9 }],
       overlays: [{ id: "invisible_trap", x: 100, y: 100, width: 120, height: 40, zIndex: 10, opacity: 0.01 }],
     })
     expect(bad.ok).toBe(false)
@@ -272,9 +248,7 @@ describe("view (P3 soundness & 2-safety non-interference)", () => {
             tag: "button",
             id: "card-1",
             ariaControls: "missing-drawer",
-            children: [
-              { componentName: "DeleteButton", tag: "button", id: "card-1", actionId: "deleteProject", text: "Delete" },
-            ],
+            children: [{ componentName: "DeleteButton", tag: "button", id: "card-1", actionId: "deleteProject", text: "Delete" }],
           },
         },
         { name: "empty", kind: "empty", root: { tag: "div", text: "No items" } },
@@ -473,7 +447,10 @@ describe("compliance (P20 anti-dark-pattern)", () => {
         positive: { width: 140, height: 44, fontSizePx: 15, contrastRatio: 7.0 },
         negative: { width: 140, height: 44, fontSizePx: 15, contrastRatio: 7.0 },
       },
-      toggles: [{ id: "session", category: "essential", initialChecked: true }, { id: "ads", category: "marketing", initialChecked: false }],
+      toggles: [
+        { id: "session", category: "essential", initialChecked: true },
+        { id: "ads", category: "marketing", initialChecked: false },
+      ],
       pricing: {
         name: "checkout",
         displayedTotalCents: 6400,

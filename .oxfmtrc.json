@@ -7,14 +7,5 @@
   "singleQuote": false,
   "trailingComma": "es5",
   "sortPackageJson": false,
-  "ignorePatterns": [
-    "*.lock",
-    "*.lockb",
-    "**/dist/**",
-    "**/coverage/**",
-    "**/*.tsbuildinfo",
-    ".cache",
-    ".lemmascript",
-    ".screenproof-cache"
-  ]
+  "ignorePatterns": ["*.lock", "*.lockb", "**/dist/**", "**/coverage/**", "**/*.tsbuildinfo", ".cache", ".lemmascript", ".screenproof-cache"]
 }

@@ -53,7 +53,12 @@ const extractChannels = (stop: KeyframeStop): { readonly luminance: number; read
   const parsed = parseColor(color)
   if (!parsed.ok) return undefined
   const lum = relativeLuminanceInterval(parsed.value)
-  return { luminance: (lum.lo + lum.hi) / 2, r: (parsed.value.r.lo + parsed.value.r.hi) / 2, g: (parsed.value.g.lo + parsed.value.g.hi) / 2, b: (parsed.value.b.lo + parsed.value.b.hi) / 2 }
+  return {
+    luminance: (lum.lo + lum.hi) / 2,
+    r: (parsed.value.r.lo + parsed.value.r.hi) / 2,
+    g: (parsed.value.g.lo + parsed.value.g.hi) / 2,
+    b: (parsed.value.b.lo + parsed.value.b.hi) / 2,
+  }
 }
 
 /** Return true when an RGB sample counts as WCAG 2.1 saturated red (`R/(R+G+B) >= 0.8`). */
@@ -114,9 +119,7 @@ export const checkReducedMotionNeutralized = (
     }
   }
   const disables =
-    bestReduced.animation === "none" ||
-    (bestReduced.animationDurationMs !== undefined && bestReduced.animationDurationMs <= 1) ||
-    bestReduced.animationIterationCount === 1
+    bestReduced.animation === "none" || (bestReduced.animationDurationMs !== undefined && bestReduced.animationDurationMs <= 1) || bestReduced.animationIterationCount === 1
   return disables
     ? { neutralized: true, winningRule: bestReduced, reason: `neutralized by '${bestReduced.selector}'` }
     : { neutralized: false, winningRule: bestReduced, reason: `winning reduced-motion rule '${bestReduced.selector}' does not disable or shorten animation` }

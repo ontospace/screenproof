@@ -27,13 +27,7 @@ export interface I18nVerifyInput {
 }
 
 /** Machine-readable finding codes emitted by `verifyI18nCatalogs`. */
-export type I18nFindingCode =
-  | "missing-dynamic-key"
-  | "missing-locale-key"
-  | "missing-plural-category"
-  | "placeholder-mismatch"
-  | "raw-html"
-  | "unsafe-bidi"
+export type I18nFindingCode = "missing-dynamic-key" | "missing-locale-key" | "missing-plural-category" | "placeholder-mismatch" | "raw-html" | "unsafe-bidi"
 
 /** One i18n verification finding. */
 export interface I18nFinding {

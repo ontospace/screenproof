@@ -61,11 +61,10 @@ const parseCspDirective = (csp: string, name: string): string | undefined => {
 
 const sanitizeSmtId = (raw: string): string => raw.replace(/[^a-zA-Z0-9_]/g, "_")
 
-const emitSmt2 = (routes: readonly { route: string; id: string; corp: boolean; coop: boolean; frameBlocked: boolean; secFetch: boolean; nosniff: boolean; corsSafe: boolean }[]): string => {
-  const lines: string[] = [
-    "; Screenproof P22 WebSpec/XSinator multi-header composition model",
-    "(set-logic QF_BOOL)",
-  ]
+const emitSmt2 = (
+  routes: readonly { route: string; id: string; corp: boolean; coop: boolean; frameBlocked: boolean; secFetch: boolean; nosniff: boolean; corsSafe: boolean }[]
+): string => {
+  const lines: string[] = ["; Screenproof P22 WebSpec/XSinator multi-header composition model", "(set-logic QF_BOOL)"]
   const exposedTerms: string[] = []
   for (const r of routes) {
     lines.push(`(declare-const ${r.id}_corp_same_origin Bool)`)
@@ -124,11 +123,7 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
 
     const corpStrict = corp === "same-origin"
     const coopStrict = coop === "same-origin"
-    const frameBlocked =
-      frameAncestors === "'none'" ||
-      frameAncestors === "'self'" ||
-      xfo === "deny" ||
-      xfo === "sameorigin"
+    const frameBlocked = frameAncestors === "'none'" || frameAncestors === "'self'" || xfo === "deny" || xfo === "sameorigin"
     const corsSafe = !(acao === "*" && acac)
 
     const blocked: InclusionOracle[] = []

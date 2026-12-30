@@ -59,12 +59,7 @@ export interface BoundUiMachine<S, M, E = never> {
   readonly reset: () => S
 }
 
-const checkInvariant = <S, M, E>(
-  mod: UiMachineModule<S, M, E>,
-  state: S,
-  msg: M | undefined,
-  options: BindUiMachineOptions<S, M, E>
-): boolean => {
+const checkInvariant = <S, M, E>(mod: UiMachineModule<S, M, E>, state: S, msg: M | undefined, options: BindUiMachineOptions<S, M, E>): boolean => {
   if (options.monitor === false || mod.invariant === undefined) return true
   const ok = mod.invariant(state)
   if (!ok) {
@@ -78,10 +73,7 @@ const checkInvariant = <S, M, E>(
 }
 
 /** Bind a flat-export pure UI machine module to a stateful runtime controller with typed logging and Level C monitoring. */
-export const bindUiMachine = <S, M, E = never>(
-  mod: UiMachineModule<S, M, E>,
-  options: BindUiMachineOptions<S, M, E> = {}
-): BoundUiMachine<S, M, E> => {
+export const bindUiMachine = <S, M, E = never>(mod: UiMachineModule<S, M, E>, options: BindUiMachineOptions<S, M, E> = {}): BoundUiMachine<S, M, E> => {
   const maxEntries = options.maxLogEntries ?? 200
   let current = mod.init()
   checkInvariant(mod, current, undefined, options)

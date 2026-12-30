@@ -79,12 +79,7 @@ describe("fuzzer, delta-shrinking, and sp1 replay tokens", () => {
   })
 
   test("fuzzUiMachine delta-shrinks, emits deterministic sp1 replay token, and supports --twice", () => {
-    const gens = [
-      () => ({ type: "inc" as const }),
-      () => ({ type: "dec" as const }),
-      () => ({ type: "noop" as const }),
-      () => ({ type: "reset" as const }),
-    ]
+    const gens = [() => ({ type: "inc" as const }), () => ({ type: "dec" as const }), () => ({ type: "noop" as const }), () => ({ type: "reset" as const })]
     const first = fuzzUiMachine(buggyCounter, gens, { runs: 200, maxSteps: 30, seed: 42, twice: true })
     expect(first.ok).toBe(false)
     expect(first.reproducible).toBe(true)
@@ -244,18 +239,10 @@ describe("bounded DPOR async race explorer", () => {
 
 describe("fault doubles", () => {
   test("FaultTransport supports seeded probabilistic failures alongside explicit faults", async () => {
-    const t = createFaultTransport(
-      { send: async (x: string) => `ok:${x}` },
-      [],
-      { seed: 7, failRate: 1, failStatus: 502 }
-    )
+    const t = createFaultTransport({ send: async (x: string) => `ok:${x}` }, [], { seed: 7, failRate: 1, failStatus: 502 })
     await expect(t.send("ping")).rejects.toBeInstanceOf(InjectedStatusError)
 
-    const d = createFaultTransport(
-      { send: async (x: string) => `ok:${x}` },
-      [{ kind: "dropReplyAfterCommit", onCall: 1 }],
-      { seed: 7 }
-    )
+    const d = createFaultTransport({ send: async (x: string) => `ok:${x}` }, [{ kind: "dropReplyAfterCommit", onCall: 1 }], { seed: 7 })
     await expect(d.send("ping")).rejects.toBeInstanceOf(DroppedReplyError)
   })
 
@@ -376,12 +363,8 @@ describe("assertion matchers", () => {
     expect(expectLayout({ ok: true }).ok).toBe(true)
     expect(() => expectLayout({ ok: false, issues: ["overlap"] })).toThrow(CounterexampleError)
 
-    expect(
-      expectView((s: string) => ({ text: s, controls: ["Retry"], roles: ["status"] }), { empty: "empty", refused: "refused" }).ok
-    ).toBe(true)
-    expect(() =>
-      expectView(() => ({ text: "same", controls: [], roles: [] }), { empty: "empty", refused: "refused" })
-    ).toThrow(CounterexampleError)
+    expect(expectView((s: string) => ({ text: s, controls: ["Retry"], roles: ["status"] }), { empty: "empty", refused: "refused" }).ok).toBe(true)
+    expect(() => expectView(() => ({ text: "same", controls: [], roles: [] }), { empty: "empty", refused: "refused" })).toThrow(CounterexampleError)
 
     expect(expectFocusGraph({ ok: true }).ok).toBe(true)
     expect(() => expectFocusGraph({ ok: false, traps: ["modal"] })).toThrow(CounterexampleError)

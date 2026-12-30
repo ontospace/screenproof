@@ -16,11 +16,7 @@ export class CertifyingCheckError<I = unknown, O = unknown> extends Error {
  * Wrap any computation (including solver-hard or ML/nonlinear logic) with a
  * certifying output checker. Throws `CertifyingCheckError` if `checkResult` fails.
  */
-export const withCertifyingCheck = <I, O>(
-  compute: (input: I) => O,
-  checkResult: (input: I, output: O) => boolean,
-  label = "computation"
-): ((input: I) => O) => {
+export const withCertifyingCheck = <I, O>(compute: (input: I) => O, checkResult: (input: I, output: O) => boolean, label = "computation"): ((input: I) => O) => {
   return (input: I): O => {
     const output = compute(input)
     if (!checkResult(input, output)) {

@@ -15,12 +15,7 @@ const report = verifyEffectMachine({
   id: "checkout",
   effectMajor: "4",
   initial: "idle",
-  stateVariants: [
-    { _tag: "idle" },
-    { _tag: "submitting" },
-    { _tag: "done", isTerminal: true },
-    { _tag: "failed", isError: true },
-  ],
+  stateVariants: [{ _tag: "idle" }, { _tag: "submitting" }, { _tag: "done", isTerminal: true }, { _tag: "failed", isError: true }],
   messageVariants: ["Submit", "Succeeded", "Failed", "Retry"],
   handledMessages: ["Submit", "Succeeded", "Failed", "Retry"],
   commandErrorTags: ["NetworkError", "CardDeclined"],
@@ -95,9 +90,7 @@ import { createTestHostBridge } from "@ontoapp/screenproof/effect"
 
 const host = createTestHostBridge({
   initialState: { count: 0 },
-  getControls: (s) => [
-    { id: "inc", label: `Count ${s.count}`, x: 16, y: 16, width: 120, height: 40 },
-  ],
+  getControls: (s) => [{ id: "inc", label: `Count ${s.count}`, x: 16, y: 16, width: 120, height: 40 }],
   onAction: (s, action) => (action === "inc" ? { count: s.count + 1 } : s),
 })
 

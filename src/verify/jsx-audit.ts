@@ -84,12 +84,7 @@ const parseImports = async (source: string, filePath: string): Promise<string[]>
         specifiers.push(node.moduleSpecifier.text)
       } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
         specifiers.push(node.moduleSpecifier.text)
-      } else if (
-        ts.isCallExpression(node) &&
-        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-        node.arguments[0] &&
-        ts.isStringLiteral(node.arguments[0])
-      ) {
+      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
         specifiers.push(node.arguments[0].text)
       }
       ts.forEachChild(node, visit)

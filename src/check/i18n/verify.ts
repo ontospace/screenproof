@@ -76,18 +76,11 @@ const checkStringSafety = (locale: string, key: string, value: string, allowHtml
   }
 }
 
-const isPluralMap = (entry: I18nCatalogEntry): entry is Readonly<Partial<Record<PluralCategory, string>>> =>
-  typeof entry === "object" && entry !== null
+const isPluralMap = (entry: I18nCatalogEntry): entry is Readonly<Partial<Record<PluralCategory, string>>> => typeof entry === "object" && entry !== null
 
 const entrySampleStrings = (entry: I18nCatalogEntry): string[] => (typeof entry === "string" ? [entry] : Object.values(entry).filter((v): v is string => typeof v === "string"))
 
-const checkPlaceholderParity = (
-  locale: string,
-  key: string,
-  sourceEntry: I18nCatalogEntry,
-  targetEntry: I18nCatalogEntry,
-  findings: I18nFinding[]
-): void => {
+const checkPlaceholderParity = (locale: string, key: string, sourceEntry: I18nCatalogEntry, targetEntry: I18nCatalogEntry, findings: I18nFinding[]): void => {
   const sourcePlaceholders = new Set<string>()
   for (const s of entrySampleStrings(sourceEntry)) {
     for (const p of extractPlaceholders(s)) sourcePlaceholders.add(p)

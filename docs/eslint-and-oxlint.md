@@ -4,11 +4,11 @@
 
 ## Rules included
 
-| Rule ID | Purpose |
-| --- | --- |
-| `screenproof/no-unsafe-iframe-sandbox` | Blocks combining `allow-scripts` and `allow-same-origin` on `<iframe>` `sandbox` attributes (including static strings, templates, and array `.join()` calls) |
-| `screenproof/no-dynamic-eval-escape` | Blocks indirect `eval`, `new Function(...)`, `document.write(...)`, `document.writeln(...)`, and `Range.createContextualFragment(...)` unless marked with `screenproof verified-boundary(<reason>)` |
-| `screenproof/require-deps-intent` | Requires a `screenproof deps-intent(<reason>)` rationale comment whenever `eslint-disable` or `oxlint-disable` suppresses `exhaustive-deps` |
+| Rule ID                                | Purpose                                                                                                                                                                                             |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `screenproof/no-unsafe-iframe-sandbox` | Blocks combining `allow-scripts` and `allow-same-origin` on `<iframe>` `sandbox` attributes (including static strings, templates, and array `.join()` calls)                                        |
+| `screenproof/no-dynamic-eval-escape`   | Blocks indirect `eval`, `new Function(...)`, `document.write(...)`, `document.writeln(...)`, and `Range.createContextualFragment(...)` unless marked with `screenproof verified-boundary(<reason>)` |
+| `screenproof/require-deps-intent`      | Requires a `screenproof deps-intent(<reason>)` rationale comment whenever `eslint-disable` or `oxlint-disable` suppresses `exhaustive-deps`                                                         |
 
 ## ESLint 9 flat config
 
@@ -22,9 +22,7 @@ Three flat configs are exported under `configs`:
 // eslint.config.mjs
 import screenproof from "@ontoapp/screenproof/eslint"
 
-export default [
-  screenproof.configs.recommended,
-]
+export default [screenproof.configs.recommended]
 ```
 
 ## Oxlint `jsPlugins` presets

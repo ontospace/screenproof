@@ -53,10 +53,7 @@ export interface FuzzReport<S, M> {
   readonly reproducible?: boolean
 }
 
-const checkSequence = <S, M, E>(
-  mod: UiMachineModule<S, M, E>,
-  messages: readonly M[]
-): { ok: true } | { ok: false; state: S; message?: M; reason: string } => {
+const checkSequence = <S, M, E>(mod: UiMachineModule<S, M, E>, messages: readonly M[]): { ok: true } | { ok: false; state: S; message?: M; reason: string } => {
   const invariant = mod.invariant
   let state = mod.init()
   if (invariant !== undefined && !invariant(state)) {
@@ -71,11 +68,7 @@ const checkSequence = <S, M, E>(
   return { ok: true }
 }
 
-const shrinkSequence = <S, M, E>(
-  mod: UiMachineModule<S, M, E>,
-  initial: readonly M[],
-  maxShrinkSteps: number
-): readonly M[] => {
+const shrinkSequence = <S, M, E>(mod: UiMachineModule<S, M, E>, initial: readonly M[], maxShrinkSteps: number): readonly M[] => {
   let best = [...initial]
   let shrinkSteps = 0
 
@@ -169,11 +162,7 @@ const buildFailureReport = <S, M, E>(
   }
 }
 
-const runSingleFuzzPass = <S, M, E>(
-  mod: UiMachineModule<S, M, E>,
-  generators: readonly MessageGenerator<M>[],
-  options: FuzzOptions<M>
-): FuzzReport<S, M> => {
+const runSingleFuzzPass = <S, M, E>(mod: UiMachineModule<S, M, E>, generators: readonly MessageGenerator<M>[], options: FuzzOptions<M>): FuzzReport<S, M> => {
   const decoded = options.replayToken !== undefined ? decodeReplayToken(options.replayToken) : undefined
   if (decoded !== undefined && decoded.kind !== "fuzz") {
     throw new Error(`Expected "fuzz" replay token, received "${decoded.kind}".`)
@@ -205,24 +194,10 @@ const runSingleFuzzPass = <S, M, E>(
   }
 
   if (decoded?.messages !== undefined && decoded.messages.length > 0) {
-    const replayed: M[] = decoded.messages.map((raw) =>
-      options.decodeMessage !== undefined ? options.decodeMessage(raw) : (raw as M)
-    )
+    const replayed: M[] = decoded.messages.map((raw) => (options.decodeMessage !== undefined ? options.decodeMessage(raw) : (raw as M)))
     const check = checkSequence(mod, replayed)
     if (!check.ok) {
-      return buildFailureReport(
-        mod,
-        seed,
-        1,
-        replayed.length,
-        decoded.runIndex ?? 0,
-        replayed.length,
-        replayed,
-        check.state,
-        check.message,
-        maxShrinkSteps,
-        options.encodeMessage
-      )
+      return buildFailureReport(mod, seed, 1, replayed.length, decoded.runIndex ?? 0, replayed.length, replayed, check.state, check.message, maxShrinkSteps, options.encodeMessage)
     }
     return { ok: true, seed, runs: 1, steps: replayed.length, replayToken: options.replayToken }
   }
@@ -251,19 +226,7 @@ const runSingleFuzzPass = <S, M, E>(
       steps += 1
       state = mod.update(state, msg).state
       if (mod.invariant !== undefined && !mod.invariant(state)) {
-        return buildFailureReport(
-          mod,
-          seed,
-          runs,
-          maxSteps,
-          runIndex,
-          steps,
-          seq,
-          state,
-          msg,
-          maxShrinkSteps,
-          options.encodeMessage
-        )
+        return buildFailureReport(mod, seed, runs, maxSteps, runIndex, steps, seq, state, msg, maxShrinkSteps, options.encodeMessage)
       }
     }
   }
@@ -284,11 +247,7 @@ const sameReportOutcome = <S, M>(a: FuzzReport<S, M>, b: FuzzReport<S, M>): bool
  * delta-shrink any invariant violation, emit a compact `sp1_...` replay token,
  * and optionally run twice to assert deterministic reproducibility.
  */
-export const fuzzUiMachine = <S, M, E = never>(
-  mod: UiMachineModule<S, M, E>,
-  generators: readonly MessageGenerator<M>[],
-  options: FuzzOptions<M> = {}
-): FuzzReport<S, M> => {
+export const fuzzUiMachine = <S, M, E = never>(mod: UiMachineModule<S, M, E>, generators: readonly MessageGenerator<M>[], options: FuzzOptions<M> = {}): FuzzReport<S, M> => {
   const first = runSingleFuzzPass(mod, generators, options)
   if (options.twice !== true) return first
   const second = runSingleFuzzPass(mod, generators, options)

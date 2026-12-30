@@ -58,11 +58,7 @@ const candidateSpoofOrigins = (guard: OriginGuardSpec): string[] => {
  * using exact DFA product intersection/complement. Emits a concrete spoofed origin
  * witness whenever an unauthorized origin can pass the guard.
  */
-export const checkOriginGuard = (
-  guard: OriginGuardSpec,
-  allowedOrigins: readonly string[],
-  opts?: { readonly maxStates?: number }
-): OriginGuardCheckResult => {
+export const checkOriginGuard = (guard: OriginGuardSpec, allowedOrigins: readonly string[], opts?: { readonly maxStates?: number }): OriginGuardCheckResult => {
   const maxStates = opts?.maxStates ?? 4096
   const guardExpr = guardToExpr(guard)
   const allowedExpr: LangExpr = { kind: "union", items: allowedOrigins.map((value) => ({ kind: "exact", value })) }
@@ -113,7 +109,14 @@ export interface OutboundPostMessageCall {
 }
 
 export interface PostMessageFinding {
-  readonly code: "wildcard-target-origin" | "unvalidated-target-origin" | "iframe-sandbox-escape" | "iframe-missing-sandbox" | "iframe-top-nav" | "oauth-violation" | "webauthn-violation"
+  readonly code:
+    | "wildcard-target-origin"
+    | "unvalidated-target-origin"
+    | "iframe-sandbox-escape"
+    | "iframe-missing-sandbox"
+    | "iframe-top-nav"
+    | "oauth-violation"
+    | "webauthn-violation"
   readonly severity: "error" | "warn"
   readonly location: string
   readonly message: string

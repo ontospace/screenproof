@@ -53,12 +53,7 @@ const buildAdjacency = (edges: readonly { readonly fromKey: string; readonly toK
   return adj
 }
 
-const canReachRecoveryFromNode = (
-  nodeId: string,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  chart: Statechart,
-  recoveryTargets: ReadonlySet<string>
-): boolean => {
+const canReachRecoveryFromNode = (nodeId: string, nodeMap: ReadonlyMap<string, StateNode>, chart: Statechart, recoveryTargets: ReadonlySet<string>): boolean => {
   if (recoveryTargets.has(nodeId)) return true
   const visited = new Set<string>([nodeId])
   const queue: string[] = [nodeId]

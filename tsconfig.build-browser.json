@@ -1,8 +1,8 @@
 {
   "compilerOptions": {
     "target": "ES2024",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "strict": true,
@@ -24,7 +24,6 @@
     "src/certifying.ts",
     "src/surface.ts",
     "src/kernel/**/*.ts",
-    "src/config/**/*.ts",
     "src/check/**/*.ts",
     "src/testing/**/*.ts",
     "src/plugins/**/*.ts",

@@ -1,12 +1,5 @@
 // lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
-import {
-  countFindingsBySeverity,
-  hasOutgoingEdge,
-  isDeadEnd,
-  isInheritedFromAncestor,
-  isStatechartClean,
-  isValidInitialState,
-} from "./rules"
+import { countFindingsBySeverity, hasOutgoingEdge, isDeadEnd, isInheritedFromAncestor, isStatechartClean, isValidInitialState } from "./rules"
 import type { KineticGraph, StateNode, Statechart, StatechartFinding, StatechartReport, Transition } from "./types"
 
 const buildNodeMap = (nodes: readonly StateNode[]): Map<string, StateNode> => {
@@ -29,11 +22,7 @@ const ancestorsOf = (nodeMap: ReadonlyMap<string, StateNode>, nodeId: string): s
   return out
 }
 
-const resolveInitialEntry = (
-  nodeMap: ReadonlyMap<string, StateNode>,
-  startId: string,
-  findings: StatechartFinding[]
-): string | undefined => {
+const resolveInitialEntry = (nodeMap: ReadonlyMap<string, StateNode>, startId: string, findings: StatechartFinding[]): string | undefined => {
   let cursor: string | undefined = startId
   const seen = new Set<string>()
   while (cursor !== undefined) {
@@ -106,11 +95,7 @@ const validateStructure = (chart: Statechart, nodeMap: ReadonlyMap<string, State
   }
 }
 
-const outgoingTransitionsFor = (
-  nodeId: string,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  transitions: readonly Transition[]
-): Transition[] => {
+const outgoingTransitionsFor = (nodeId: string, nodeMap: ReadonlyMap<string, StateNode>, transitions: readonly Transition[]): Transition[] => {
   const ancestors = ancestorsOf(nodeMap, nodeId)
   const out: Transition[] = []
   for (const tx of transitions) {
@@ -166,12 +151,7 @@ const exploreReachability = (
   return { reachable, paths, usedActions }
 }
 
-const canReachRecovery = (
-  startId: string,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  transitions: readonly Transition[],
-  recoveryTargets: ReadonlySet<string>
-): boolean => {
+const canReachRecovery = (startId: string, nodeMap: ReadonlyMap<string, StateNode>, transitions: readonly Transition[], recoveryTargets: ReadonlySet<string>): boolean => {
   if (recoveryTargets.has(startId)) return true
   const visited = new Set<string>([startId])
   const queue: string[] = [startId]
@@ -246,12 +226,7 @@ const findUnreachableActions = (chart: Statechart, usedActions: ReadonlySet<stri
   return out
 }
 
-const findUnrecoverableErrors = (
-  chart: Statechart,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  paths: ReadonlyMap<string, string[]>,
-  findings: StatechartFinding[]
-): string[] => {
+const findUnrecoverableErrors = (chart: Statechart, nodeMap: ReadonlyMap<string, StateNode>, paths: ReadonlyMap<string, string[]>, findings: StatechartFinding[]): string[] => {
   const errorIds = chart.errorStates ?? []
   const recoveryTargets = new Set<string>()
   for (const node of chart.nodes) {

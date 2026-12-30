@@ -36,11 +36,7 @@ export const checkCurrencyValue = (value: number | bigint): CurrencyCheckResult 
 }
 
 /** Validate currency arithmetic against IEEE-754 safe-integer overflow (bigint is always exact). */
-export const checkCurrencyOperation = (
-  left: number | bigint,
-  op: "add" | "sub" | "mul",
-  right: number | bigint
-): CurrencyCheckResult => {
+export const checkCurrencyOperation = (left: number | bigint, op: "add" | "sub" | "mul", right: number | bigint): CurrencyCheckResult => {
   const lCheck = checkCurrencyValue(left)
   if (!lCheck.ok) return lCheck
   const rCheck = checkCurrencyValue(right)
@@ -147,7 +143,7 @@ export const checkCollectionLaw = <TItem>(spec: CollectionViewSpec<TItem>): Alge
   if (spec.filter !== undefined) {
     const filtered = spec.filter(spec.items)
     const filteredKeys = filtered.map(spec.keyOf)
-    const outside = filteredKeys.find((k) => !sourceSet.has(k))
+    const outside = filteredKeys.find((k: string) => !sourceSet.has(k))
     if (outside !== undefined || !isSubsetSizeValid(filteredKeys.length, sourceKeys.length)) {
       violations.push({
         law: "collection-filter",
@@ -197,7 +193,7 @@ export const checkCollectionLaw = <TItem>(spec: CollectionViewSpec<TItem>): Alge
   if (spec.select !== undefined) {
     const visibleSet = new Set(current.map(spec.keyOf))
     const selected = spec.select(current)
-    const ghost = selected.find((k) => !visibleSet.has(k))
+    const ghost = selected.find((k: string) => !visibleSet.has(k))
     if (ghost !== undefined) {
       violations.push({
         law: "collection-selection",

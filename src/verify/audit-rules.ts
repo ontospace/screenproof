@@ -6,16 +6,7 @@
 /** Return true when an HTML element tag is a native interactive control. */
 export const isNativeInteractiveTag = (tag: string): boolean => {
   //@ ensures \result == (tag == "button" || tag == "a" || tag == "input" || tag == "select" || tag == "textarea" || tag == "summary" || tag == "option" || tag == "label")
-  return (
-    tag === "button" ||
-    tag === "a" ||
-    tag === "input" ||
-    tag === "select" ||
-    tag === "textarea" ||
-    tag === "summary" ||
-    tag === "option" ||
-    tag === "label"
-  )
+  return tag === "button" || tag === "a" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary" || tag === "option" || tag === "label"
 }
 
 /** Return true when a code line uses `dangerouslySetInnerHTML`. */

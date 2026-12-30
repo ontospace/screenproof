@@ -14,15 +14,7 @@ import { requiredCldrPlurals, verifyI18nCatalogs } from "../src/check/i18n"
 import { checkMultiSurfacePlasticity, checkPlasticityEquivalence, checkWeakBisimulation } from "../src/check/plasticity"
 import { verifySessionProtocol, type SessionRole } from "../src/check/protocol"
 import { formatRoute, parseRoute, verifyRouteRoundTrip, verifyRouteTable, type RouteTable } from "../src/check/routing"
-import {
-  diffStatecharts,
-  expandStatechart,
-  exportKineticGraph,
-  exportMermaid,
-  verifyStatechart,
-  verifyTemporalProperties,
-  type Statechart,
-} from "../src/check/statechart"
+import { diffStatecharts, expandStatechart, exportKineticGraph, exportMermaid, verifyStatechart, verifyTemporalProperties, type Statechart } from "../src/check/statechart"
 import { verifyTimedAutomaton, type TimedAutomaton } from "../src/check/timing"
 
 describe("P1 statechart checker", () => {
@@ -187,9 +179,7 @@ describe("P4 + P16a focus verifier", () => {
         { from: "cancel-btn", to: "ok-btn", kind: "tab" },
         { from: "open-btn", to: "row-1-del", kind: "tab" },
       ],
-      unmounts: [
-        { id: "delete-row-1", unmountedNodeId: "row-1", currentlyFocusedId: "row-1-del", fallbackFocusId: "body", reason: "row deleted" },
-      ],
+      unmounts: [{ id: "delete-row-1", unmountedNodeId: "row-1", currentlyFocusedId: "row-1-del", fallbackFocusId: "body", reason: "row deleted" }],
     })
     expect(broken.ok).toBe(false)
     expect(broken.trapSccs.length).toBe(1)

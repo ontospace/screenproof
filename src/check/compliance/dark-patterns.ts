@@ -146,7 +146,13 @@ export const checkDarkPatterns = (
     const constraints: LinearConstraint[] = [
       linearConstraint(`${pp.name}_area_parity`, lConst(negArea), ">=", lScale(minFactor, lConst(posArea)), "Reject/Cancel area parity"),
       linearConstraint(`${pp.name}_font_parity`, lConst(pp.negative.fontSizePx), ">=", lScale(minFactor, lConst(pp.positive.fontSizePx)), "Reject/Cancel font-size parity"),
-      linearConstraint(`${pp.name}_contrast_parity`, lConst(pp.negative.contrastRatio), ">=", lScale(minFactor, lConst(pp.positive.contrastRatio)), "Reject/Cancel contrast parity"),
+      linearConstraint(
+        `${pp.name}_contrast_parity`,
+        lConst(pp.negative.contrastRatio),
+        ">=",
+        lScale(minFactor, lConst(pp.positive.contrastRatio)),
+        "Reject/Cancel contrast parity"
+      ),
     ]
     prominenceSpec = { name: `prominence_${pp.name}`, logic: "QF_LRA", variables: [], constraints }
     prominenceSmt2 = emitLayoutSmt2(prominenceSpec)

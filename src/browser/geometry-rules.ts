@@ -19,16 +19,7 @@ export const meetsTouchTarget = (width: number, height: number, isMobile: boolea
 }
 
 /** Return true when two axis-aligned boxes share strictly positive interior area. */
-export const boxesOverlap = (
-  ax1: number,
-  ay1: number,
-  ax2: number,
-  ay2: number,
-  bx1: number,
-  by1: number,
-  bx2: number,
-  by2: number
-): boolean => {
+export const boxesOverlap = (ax1: number, ay1: number, ax2: number, ay2: number, bx1: number, by1: number, bx2: number, by2: number): boolean => {
   //@ ensures \result == (ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2)
   return ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
 }

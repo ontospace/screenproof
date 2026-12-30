@@ -1,8 +1,8 @@
 {
   "compilerOptions": {
     "target": "ES2024",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "strict": true,
@@ -15,12 +15,6 @@
     "verbatimModuleSyntax": true,
     "types": ["node"]
   },
-  "include": [
-    "src/verify/**/*.ts",
-    "src/browser/**/*.ts",
-    "src/eslint/**/*.ts",
-    "src/bundler/**/*.ts",
-    "src/bin/**/*.ts"
-  ],
+  "include": ["src/config/**/*.ts", "src/verify/**/*.ts", "src/browser/**/*.ts", "src/eslint/**/*.ts", "src/bundler/**/*.ts", "src/bin/**/*.ts"],
   "exclude": ["node_modules", "dist", "fixtures", ".claude"]
 }

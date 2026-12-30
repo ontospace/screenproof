@@ -87,11 +87,7 @@ const epsilonClosure = (edges: NfaEdge[][], seed: readonly number[]): number[] =
   return [...seen].sort((a, b) => a - b)
 }
 
-const determinize = (
-  nfa: Nfa,
-  part: { numClasses: number; classOf: (code: number) => number; representatives: number[] },
-  maxStates: number
-): DfaBuildResult => {
+const determinize = (nfa: Nfa, part: { numClasses: number; classOf: (code: number) => number; representatives: number[] }, maxStates: number): DfaBuildResult => {
   const stateMap = new Map<string, number>()
   const sets: number[][] = []
   const accept: boolean[] = []
@@ -142,10 +138,7 @@ const determinize = (
   }
 }
 
-const buildExprNfa = (
-  ctx: NfaBuilder,
-  expr: LangExpr
-): { readonly ok: true; readonly nfa: Nfa } | { readonly ok: false; readonly reason: string } => {
+const buildExprNfa = (ctx: NfaBuilder, expr: LangExpr): { readonly ok: true; readonly nfa: Nfa } | { readonly ok: false; readonly reason: string } => {
   if (expr.kind === "exact") return { ok: true, nfa: literalFrag(ctx, expr.value) }
   if (expr.kind === "includes") {
     const mid = literalFrag(ctx, expr.value)
@@ -225,9 +218,7 @@ export const findProductWitness = (
   const k = include.numClasses
   const key = (a: number, b: number, c: number): string => `${a},${b},${c}`
   const visited = new Set<string>()
-  const queue: { readonly a: number; readonly b: number; readonly c: number; readonly str: string }[] = [
-    { a: include.start, b: domain.start, c: exclude.start, str: "" },
-  ]
+  const queue: { readonly a: number; readonly b: number; readonly c: number; readonly str: string }[] = [{ a: include.start, b: domain.start, c: exclude.start, str: "" }]
   visited.add(key(include.start, domain.start, exclude.start))
   let head = 0
   while (head < queue.length) {

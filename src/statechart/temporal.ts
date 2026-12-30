@@ -106,7 +106,11 @@ const checkAlways = (prop: Extract<TemporalProperty, { kind: "always" }>, paths:
   return { propertyId: prop.id, kind: prop.kind, ok: true, message: `ALWAYS(${prop.tag}) holds on all reachable states.` }
 }
 
-const checkNeverTogether = (prop: Extract<TemporalProperty, { kind: "neverTogether" }>, paths: ReadonlyMap<string, string[]>, tagMap: ReadonlyMap<string, Set<string>>): TemporalFinding => {
+const checkNeverTogether = (
+  prop: Extract<TemporalProperty, { kind: "neverTogether" }>,
+  paths: ReadonlyMap<string, string[]>,
+  tagMap: ReadonlyMap<string, Set<string>>
+): TemporalFinding => {
   for (const [nodeId, path] of paths) {
     if (hasTag(tagMap, nodeId, prop.tagA) && hasTag(tagMap, nodeId, prop.tagB)) {
       return { propertyId: prop.id, kind: prop.kind, ok: false, message: `State "${nodeId}" violates NEVER(${prop.tagA} && ${prop.tagB}).`, counterexample: path }

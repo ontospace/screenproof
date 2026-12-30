@@ -40,18 +40,13 @@ const DEFAULT_RECOVERY_STATES: readonly string[] = ["uncertain", "refused", "sta
 
 const normalize = (text: string): string => text.trim().replaceAll(/\s+/g, " ").toLowerCase()
 
-const hasRecoveryAffordance = (view: ProjectedView): boolean =>
-  view.controls.length > 0 || view.roles.some((r) => r === "alert" || r === "status")
+const hasRecoveryAffordance = (view: ProjectedView): boolean => view.controls.length > 0 || view.roles.some((r) => r === "alert" || r === "status")
 
 /**
  * Verify that discriminated UI states (loading, empty, refused, error, stale, uncertain)
  * project to non-empty, distinguishable, accessible outputs.
  */
-export const checkStateProjections = <S>(
-  render: (state: S) => ProjectedView,
-  states: Readonly<Record<string, S>>,
-  options: ProjectionOracleOptions = {}
-): ProjectionReport => {
+export const checkStateProjections = <S>(render: (state: S) => ProjectedView, states: Readonly<Record<string, S>>, options: ProjectionOracleOptions = {}): ProjectionReport => {
   const names = Object.keys(states).sort()
   const rendered = new Map<string, ProjectedView>()
   const issues: ProjectionIssue[] = []

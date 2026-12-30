@@ -71,7 +71,12 @@ const isInteractiveNode = (node: ViewNode): boolean => {
 }
 
 const splitIdRefs = (raw: string | undefined): readonly string[] =>
-  raw === undefined ? [] : raw.trim().split(/\s+/).filter((s) => s.length > 0)
+  raw === undefined
+    ? []
+    : raw
+        .trim()
+        .split(/\s+/)
+        .filter((s) => s.length > 0)
 
 const nodeSignature = (node: ViewNode): string => {
   const self = `${node.tag.toLowerCase()}|${node.role ?? ""}|${node.text?.trim() ?? ""}|${node.disabled === true ? "disabled" : "enabled"}`
@@ -79,8 +84,7 @@ const nodeSignature = (node: ViewNode): string => {
   return `${self}[${kids}]`
 }
 
-const nodeLabel = (node: ViewNode): string =>
-  node.componentName !== undefined ? `<${node.componentName} (${node.tag})>` : `<${node.tag}>`
+const nodeLabel = (node: ViewNode): string => (node.componentName !== undefined ? `<${node.componentName} (${node.tag})>` : `<${node.tag}>`)
 
 /**
  * P3: Cross-component and multi-state ViewIR soundness check.

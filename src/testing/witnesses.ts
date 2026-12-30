@@ -58,14 +58,7 @@ export interface InvariantStrengthReport<S = unknown> {
   readonly reason: string
 }
 
-const DEFAULT_CATEGORIES: readonly BoundaryCategory[] = [
-  "empty",
-  "singleton",
-  "max-length",
-  "unicode-rtl",
-  "safe-integer",
-  "whitespace",
-]
+const DEFAULT_CATEGORIES: readonly BoundaryCategory[] = ["empty", "singleton", "max-length", "unicode-rtl", "safe-integer", "whitespace"]
 
 /** Generate canonical boundary input witnesses (empty, singleton, max-length, Unicode/RTL, safe integers). */
 export const generateBoundaryValues = (options: BoundaryInputOptions = {}): readonly BoundaryValueWitness[] => {
@@ -131,18 +124,12 @@ const generateMachineWitnesses = <S, M, E = never>(
 
 /** Callable overload type supporting both machine witnesses and canonical boundary input witnesses. */
 export interface GenerateBoundaryWitnessesFn {
-  <S, M, E = never>(
-    mod: UiMachineModule<S, M, E>,
-    samples: readonly { readonly label: string; readonly message: M }[]
-  ): readonly BoundaryWitness<S, M, E>[]
+  <S, M, E = never>(mod: UiMachineModule<S, M, E>, samples: readonly { readonly label: string; readonly message: M }[]): readonly BoundaryWitness<S, M, E>[]
   (options?: BoundaryInputOptions): readonly BoundaryValueWitness[]
 }
 
 const isUiMachineModule = (val: unknown): val is UiMachineModule<unknown, unknown, unknown> =>
-  typeof val === "object" &&
-  val !== null &&
-  typeof (val as Record<string, unknown>)["init"] === "function" &&
-  typeof (val as Record<string, unknown>)["update"] === "function"
+  typeof val === "object" && val !== null && typeof (val as Record<string, unknown>)["init"] === "function" && typeof (val as Record<string, unknown>)["update"] === "function"
 
 /**
  * Generate concrete `(before, message, after)` machine witnesses when called with
@@ -229,10 +216,7 @@ const safeCallInvariant = <S>(invariant: (state: S) => boolean, state: S): boole
  * Mutation-test an invariant against perturbed states (and optional mutated machines)
  * to flag vacuous invariants that never reject invalid states.
  */
-export const checkInvariantStrength = <S, M = never, E = never>(
-  mod: UiMachineModule<S, M, E>,
-  options: InvariantStrengthOptions<S, M, E> = {}
-): InvariantStrengthReport<S> => {
+export const checkInvariantStrength = <S, M = never, E = never>(mod: UiMachineModule<S, M, E>, options: InvariantStrengthOptions<S, M, E> = {}): InvariantStrengthReport<S> => {
   const mutants = options.mutants ?? []
   const generators = options.generators ?? []
 

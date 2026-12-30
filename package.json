@@ -23,18 +23,54 @@
     "screenproof": "./dist/bin/screenproof.mjs"
   },
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.mjs" },
-    "./check": { "types": "./dist/check/index.d.ts", "default": "./dist/check/index.mjs" },
-    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.mjs" },
-    "./verify": { "types": "./dist/verify/index.d.ts", "default": "./dist/verify/index.mjs" },
-    "./browser": { "types": "./dist/browser/index.d.ts", "default": "./dist/browser/index.mjs" },
-    "./plugins": { "types": "./dist/plugins/index.d.ts", "default": "./dist/plugins/index.mjs" },
-    "./eslint": { "types": "./dist/eslint/index.d.ts", "default": "./dist/eslint/index.mjs" },
-    "./react": { "types": "./dist/react/index.d.ts", "default": "./dist/react/index.mjs" },
-    "./expo": { "types": "./dist/expo/index.d.ts", "default": "./dist/expo/index.mjs" },
-    "./effect": { "types": "./dist/effect/index.d.ts", "default": "./dist/effect/index.mjs" },
-    "./exact": { "types": "./dist/exact/index.d.ts", "default": "./dist/exact/index.mjs" },
-    "./bundler": { "types": "./dist/bundler/index.d.ts", "default": "./dist/bundler/index.mjs" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.mjs"
+    },
+    "./check": {
+      "types": "./dist/check/index.d.ts",
+      "default": "./dist/check/index.mjs"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.mjs"
+    },
+    "./verify": {
+      "types": "./dist/verify/index.d.ts",
+      "default": "./dist/verify/index.mjs"
+    },
+    "./browser": {
+      "types": "./dist/browser/index.d.ts",
+      "default": "./dist/browser/index.mjs"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/index.d.ts",
+      "default": "./dist/plugins/index.mjs"
+    },
+    "./eslint": {
+      "types": "./dist/eslint/index.d.ts",
+      "default": "./dist/eslint/index.mjs"
+    },
+    "./react": {
+      "types": "./dist/react/index.d.ts",
+      "default": "./dist/react/index.mjs"
+    },
+    "./expo": {
+      "types": "./dist/expo/index.d.ts",
+      "default": "./dist/expo/index.mjs"
+    },
+    "./effect": {
+      "types": "./dist/effect/index.d.ts",
+      "default": "./dist/effect/index.mjs"
+    },
+    "./exact": {
+      "types": "./dist/exact/index.d.ts",
+      "default": "./dist/exact/index.mjs"
+    },
+    "./bundler": {
+      "types": "./dist/bundler/index.d.ts",
+      "default": "./dist/bundler/index.mjs"
+    },
     "./llms.txt": "./llms.txt",
     "./README.md": "./README.md",
     "./package.json": "./package.json"
@@ -58,13 +94,27 @@
     "eslint": ">=9.0.0"
   },
   "peerDependenciesMeta": {
-    "@ontoapp/bayleaf": { "optional": true },
-    "typescript": { "optional": true },
-    "@anomaly/tear": { "optional": true },
-    "react": { "optional": true },
-    "react-native": { "optional": true },
-    "effect": { "optional": true },
-    "eslint": { "optional": true }
+    "@ontoapp/bayleaf": {
+      "optional": true
+    },
+    "typescript": {
+      "optional": true
+    },
+    "@anomaly/tear": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-native": {
+      "optional": true
+    },
+    "effect": {
+      "optional": true
+    },
+    "eslint": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@anomaly/tear": "0.4.0",

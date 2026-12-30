@@ -16,14 +16,14 @@ screenproof --help | --version
 
 Runs project verification on `DIR` (defaults to `.`) and prints a terminal receipt summary.
 
-| Flag | Type | Description |
-| --- | --- | --- |
-| `--statechart FILE` | string | Path to a statechart JSON file to verify alongside the project |
-| `--entry FILE` | string | Entry file for JSX import-reachability auditing |
-| `--machine FILE` | string (repeatable) | Flat-export UI machine file to check on the verification ladder |
-| `--receipt PATH` | string | Write receipt to disk. Paths ending in `.md` write Markdown; all other paths write JSON |
-| `--strict` | boolean | Treat JSX audit warnings as errors |
-| `--json` | boolean | Print the `VerificationReceipt` JSON to stdout instead of terminal text |
+| Flag                | Type                | Description                                                                             |
+| ------------------- | ------------------- | --------------------------------------------------------------------------------------- |
+| `--statechart FILE` | string              | Path to a statechart JSON file to verify alongside the project                          |
+| `--entry FILE`      | string              | Entry file for JSX import-reachability auditing                                         |
+| `--machine FILE`    | string (repeatable) | Flat-export UI machine file to check on the verification ladder                         |
+| `--receipt PATH`    | string              | Write receipt to disk. Paths ending in `.md` write Markdown; all other paths write JSON |
+| `--strict`          | boolean             | Treat JSX audit warnings as errors                                                      |
+| `--json`            | boolean             | Print the `VerificationReceipt` JSON to stdout instead of terminal text                 |
 
 Example:
 
@@ -40,10 +40,10 @@ screenproof check web/ \
 
 Verifies a statechart JSON file or exports a Mermaid diagram.
 
-| Flag | Type | Description |
-| --- | --- | --- |
+| Flag        | Type    | Description                                          |
+| ----------- | ------- | ---------------------------------------------------- |
 | `--mermaid` | boolean | Print a Mermaid state diagram to stdout and exit `0` |
-| `--json` | boolean | Print the full `StatechartReport` JSON to stdout |
+| `--json`    | boolean | Print the full `StatechartReport` JSON to stdout     |
 
 Example:
 
@@ -54,18 +54,18 @@ screenproof statechart machine.json --json
 
 ### Global flags
 
-| Flag | Short | Description |
-| --- | --- | --- |
-| `--help` | `-h` | Print help text and exit `0` |
-| `--version` | `-v` | Print CLI version and exit `0` |
+| Flag        | Short | Description                    |
+| ----------- | ----- | ------------------------------ |
+| `--help`    | `-h`  | Print help text and exit `0`   |
+| `--version` | `-v`  | Print CLI version and exit `0` |
 
 ## Exit codes
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Verified / clean |
-| `1` | Verification or audit failure |
-| `2` | Usage or input error |
-| `3` | Solver inconclusive or timed out |
+| Code | Meaning                          |
+| ---- | -------------------------------- |
+| `0`  | Verified / clean                 |
+| `1`  | Verification or audit failure    |
+| `2`  | Usage or input error             |
+| `3`  | Solver inconclusive or timed out |
 
 See [Getting started](./getting-started.md) and [Config and presets](./config-and-presets.md).

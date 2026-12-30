@@ -43,14 +43,7 @@ export interface FocusGraph {
 }
 
 /** Machine-readable finding codes emitted by focus verification. */
-export type FocusFindingCode =
-  | "focus-trap"
-  | "missing-return-target"
-  | "invalid-return-target"
-  | "unreachable-control"
-  | "dead-end-focus"
-  | "focus-cliff"
-  | "invalid-initial-focus"
+export type FocusFindingCode = "focus-trap" | "missing-return-target" | "invalid-return-target" | "unreachable-control" | "dead-end-focus" | "focus-cliff" | "invalid-initial-focus"
 
 /** One focus verification finding. */
 export interface FocusFinding {

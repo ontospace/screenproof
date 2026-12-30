@@ -43,13 +43,7 @@ export interface SignalGraph {
   readonly updates?: readonly SignalUpdateBatch[]
 }
 
-export type SignalFindingCode =
-  | "signal-cycle"
-  | "dynamic-signal-cycle"
-  | "unknown-dependency"
-  | "diamond-glitch-risk"
-  | "diamond-glitch-witness"
-  | "unbatched-invariant-violation"
+export type SignalFindingCode = "signal-cycle" | "dynamic-signal-cycle" | "unknown-dependency" | "diamond-glitch-risk" | "diamond-glitch-witness" | "unbatched-invariant-violation"
 
 export interface SignalFinding {
   readonly code: SignalFindingCode
@@ -69,13 +63,9 @@ export interface SignalReport {
 
 const getStaticDeps = (node: SignalNode): readonly string[] => (node.kind === "source" ? [] : node.deps)
 
-const getAllDeps = (node: SignalNode): readonly string[] =>
-  node.kind === "source" ? [] : [...node.deps, ...(node.dynamicDeps ?? [])]
+const getAllDeps = (node: SignalNode): readonly string[] => (node.kind === "source" ? [] : [...node.deps, ...(node.dynamicDeps ?? [])])
 
-const findCycles = (
-  nodeMap: ReadonlyMap<string, SignalNode>,
-  includeDynamic: boolean
-): string[][] => {
+const findCycles = (nodeMap: ReadonlyMap<string, SignalNode>, includeDynamic: boolean): string[][] => {
   const color = new Map<string, 0 | 1 | 2>()
   const stack: string[] = []
   const cycles: string[][] = []
@@ -136,11 +126,7 @@ const computeTopologicalOrder = (nodeMap: ReadonlyMap<string, SignalNode>): stri
   return order
 }
 
-const evalTopological = (
-  nodeMap: ReadonlyMap<string, SignalNode>,
-  order: readonly string[],
-  baseValues: Readonly<Record<string, unknown>>
-): Record<string, unknown> => {
+const evalTopological = (nodeMap: ReadonlyMap<string, SignalNode>, order: readonly string[], baseValues: Readonly<Record<string, unknown>>): Record<string, unknown> => {
   const values: Record<string, unknown> = { ...baseValues }
   for (const id of order) {
     const node = nodeMap.get(id)
@@ -151,9 +137,7 @@ const evalTopological = (
   return values
 }
 
-const findDiamonds = (
-  nodeMap: ReadonlyMap<string, SignalNode>
-): { source: string; sink: string; paths: string[][] }[] => {
+const findDiamonds = (nodeMap: ReadonlyMap<string, SignalNode>): { source: string; sink: string; paths: string[][] }[] => {
   const dependents = new Map<string, string[]>()
   for (const id of nodeMap.keys()) dependents.set(id, [])
   for (const node of nodeMap.values()) {

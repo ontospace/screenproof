@@ -90,8 +90,7 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
   let roll = makeSeededRoll(options.seed ?? 1337)
   const held = new Map<number, { resolve: (val: Res) => void; reject: (err: unknown) => void; value?: Res; err?: unknown }>()
 
-  const findFault = <K extends FaultSpec["kind"]>(kind: K): Extract<FaultSpec, { kind: K }> | undefined =>
-    faults.find((f): f is Extract<FaultSpec, { kind: K }> => f.kind === kind)
+  const findFault = <K extends FaultSpec["kind"]>(kind: K): Extract<FaultSpec, { kind: K }> | undefined => faults.find((f): f is Extract<FaultSpec, { kind: K }> => f.kind === kind)
 
   const send = async (request: Req): Promise<Res> => {
     calls += 1

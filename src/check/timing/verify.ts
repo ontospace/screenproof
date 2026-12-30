@@ -56,11 +56,7 @@ const applyConstraints = (dbm: Dbm, constraints: readonly ClockConstraint[], clo
 }
 
 /** Verify P9 continuous-time automaton using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering. */
-export const verifyTimedAutomaton = (
-  automaton: TimedAutomaton,
-  properties: readonly TimingProperty[],
-  options?: TimingOptions
-): TimingReport => {
+export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: readonly TimingProperty[], options?: TimingOptions): TimingReport => {
   const maxZones = options?.maxZones ?? DEFAULT_MAX_ZONES
   const findings: TimingFinding[] = []
   const locMap = new Map<string, TimedLocation>()

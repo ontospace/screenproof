@@ -58,15 +58,15 @@ export default defineConfig({
 
 Screenproof separates universal correctness rules from opt-in policy packs.
 
-| Preset | Category | Default without config | Purpose |
-| --- | --- | --- | --- |
-| `presets.recommended` | Correctness | On | Universal correctness bugs (every rule with `category: "correctness"`) |
-| `presets.a11yStrict` | Policy | Off | Accessibility contrast, focus, motion, and aria-live policies |
-| `presets.securityStrict` | Policy | Off | Taint, postMessage, sanitizer, header, CSS exfil, and oCap policies |
-| `presets.compliance` | Policy | Off | Anti-dark-pattern symmetry and consent checks |
-| `presets.agentic` | Policy | Off | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries |
-| `presets.performance` | Policy | Off | DOM cardinality and render-cost budgets |
-| `presets.all` | Combined | Off | Enables every rule across all presets |
+| Preset                   | Category    | Default without config | Purpose                                                                |
+| ------------------------ | ----------- | ---------------------- | ---------------------------------------------------------------------- |
+| `presets.recommended`    | Correctness | On                     | Universal correctness bugs (every rule with `category: "correctness"`) |
+| `presets.a11yStrict`     | Policy      | Off                    | Accessibility contrast, focus, motion, and aria-live policies          |
+| `presets.securityStrict` | Policy      | Off                    | Taint, postMessage, sanitizer, header, CSS exfil, and oCap policies    |
+| `presets.compliance`     | Policy      | Off                    | Anti-dark-pattern symmetry and consent checks                          |
+| `presets.agentic`        | Policy      | Off                    | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries         |
+| `presets.performance`    | Policy      | Off                    | DOM cardinality and render-cost budgets                                |
+| `presets.all`            | Combined    | Off                    | Enables every rule across all presets                                  |
 
 When no config file exists (or `noConfig: true` is passed to `loadScreenproofConfig`), the default config is `{ extends: ["recommended"] }`.
 
@@ -81,11 +81,11 @@ Options are validated at runtime against the rule's `optionsSchema`. Invalid opt
 
 ## Engine options
 
-| Field | Default | Values / notes |
-| --- | --- | --- |
-| `z3TimeoutMs` | `5000` | Per-query timeout in milliseconds for Z3 and Bayleaf |
-| `maxStates` | `50000` | State limit for finite model checking |
-| `maxZones` | `10000` | DBM zone limit for timed automata |
-| `browserEngine` | `"off"` in `runRules` | `"auto" \| "blood" \| "chromium" \| "off"` |
+| Field           | Default               | Values / notes                                       |
+| --------------- | --------------------- | ---------------------------------------------------- |
+| `z3TimeoutMs`   | `5000`                | Per-query timeout in milliseconds for Z3 and Bayleaf |
+| `maxStates`     | `50000`               | State limit for finite model checking                |
+| `maxZones`      | `10000`               | DBM zone limit for timed automata                    |
+| `browserEngine` | `"off"` in `runRules` | `"auto" \| "blood" \| "chromium" \| "off"`           |
 
 See [Plugins and rules](./plugins-and-rules.md) to write custom plugins and rules.

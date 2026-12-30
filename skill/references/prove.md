@@ -17,11 +17,8 @@ Export pure top-level functions so HIR lowering can inspect them directly:
 ```ts
 export const init = () => ({ count: 0, max: 5 })
 export const update = (state: { count: number; max: number }, msg: { type: "inc" | "reset" }) =>
-  msg.type === "inc"
-    ? { state: { ...state, count: Math.min(state.max, state.count + 1) } }
-    : { state: { ...state, count: 0 } }
-export const invariant = (state: { count: number; max: number }): boolean =>
-  state.count >= 0 && state.count <= state.max
+  msg.type === "inc" ? { state: { ...state, count: Math.min(state.max, state.count + 1) } } : { state: { ...state, count: 0 } }
+export const invariant = (state: { count: number; max: number }): boolean => state.count >= 0 && state.count <= state.max
 ```
 
 ## When constructs fall outside the HIR subset

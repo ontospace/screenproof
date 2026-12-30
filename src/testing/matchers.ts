@@ -48,11 +48,7 @@ const assertReportOk = <T extends CheckOutcome>(matcher: string, report: T, labe
 }
 
 /** Assert that a pure UI machine passes seeded fuzzing without invariant violations. */
-export const expectMachine = <S, M, E = never>(
-  mod: UiMachineModule<S, M, E>,
-  generators: readonly MessageGenerator<M>[],
-  options: FuzzOptions<M> = {}
-): FuzzReport<S, M> => {
+export const expectMachine = <S, M, E = never>(mod: UiMachineModule<S, M, E>, generators: readonly MessageGenerator<M>[], options: FuzzOptions<M> = {}): FuzzReport<S, M> => {
   const report = fuzzUiMachine(mod, generators, options)
   if (!report.ok) {
     const token = report.replayToken !== undefined ? ` replay=${report.replayToken}` : ""
@@ -86,15 +82,10 @@ export const expectStatechart = <
 }
 
 /** Assert that a DOM/surface layout geometry report has no overlap, occlusion, or overflow. */
-export const expectLayout = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectLayout", report, "layout")
+export const expectLayout = <T extends CheckOutcome>(report: T): T => assertReportOk("expectLayout", report, "layout")
 
 /** Assert that rendered discriminated UI states are non-empty, distinct, and recoverable. */
-export const expectView = <S>(
-  render: (state: S) => ProjectedView,
-  states: Readonly<Record<string, S>>,
-  options: ProjectionOracleOptions = {}
-): ProjectionReport => {
+export const expectView = <S>(render: (state: S) => ProjectedView, states: Readonly<Record<string, S>>, options: ProjectionOracleOptions = {}): ProjectionReport => {
   const report = checkStateProjections(render, states, options)
   if (!report.ok) {
     throw new CounterexampleError("expectView", formatDetail(report.issues), report.issues)
@@ -126,11 +117,7 @@ export const expectFocusGraph = <
 export const expectAlgebra = <T extends CheckOutcome & { readonly law?: string }>(report: T): T => {
   if (report.ok) return report
   const law = report.law !== undefined ? `law="${report.law}" ` : ""
-  throw new CounterexampleError(
-    "expectAlgebra",
-    `${law}${formatDetail(report.counterexample ?? report.violations ?? report.issues ?? report)}`,
-    report.counterexample ?? report
-  )
+  throw new CounterexampleError("expectAlgebra", `${law}${formatDetail(report.counterexample ?? report.violations ?? report.issues ?? report)}`, report.counterexample ?? report)
 }
 
 /** Assert that a network/sync protocol model has no deadlocks or sequence violations. */
@@ -144,17 +131,13 @@ export const expectProtocol = <T extends CheckOutcome & { readonly trace?: reado
 }
 
 /** Assert that route manifest checks found no broken, duplicate, or unprotected routes. */
-export const expectRoutes = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectRoutes", report, "routes")
+export const expectRoutes = <T extends CheckOutcome>(report: T): T => assertReportOk("expectRoutes", report, "routes")
 
 /** Assert that internationalization checks found no missing keys, truncation, or RTL issues. */
-export const expectI18n = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectI18n", report, "i18n")
+export const expectI18n = <T extends CheckOutcome>(report: T): T => assertReportOk("expectI18n", report, "i18n")
 
 /** Contrast measurement accepted by `expectContrast`. */
-export type ContrastInput =
-  | CheckOutcome
-  | { readonly ratio: number; readonly isLargeText?: boolean; readonly label?: string }
+export type ContrastInput = CheckOutcome | { readonly ratio: number; readonly isLargeText?: boolean; readonly label?: string }
 
 /** Assert that measured color contrast meets WCAG AA (4.5:1 normal text, 3.0:1 large text). */
 export const expectContrast = (input: ContrastInput, minRatio?: number): ContrastInput => {
@@ -162,11 +145,11 @@ export const expectContrast = (input: ContrastInput, minRatio?: number): Contras
     const required = minRatio ?? (input.isLargeText === true ? 3.0 : 4.5)
     if (input.ratio < required) {
       const label = input.label !== undefined ? ` (${input.label})` : ""
-      throw new CounterexampleError(
-        "expectContrast",
-        `Contrast ratio ${input.ratio.toFixed(2)}:1 is below required ${required.toFixed(2)}:1${label}.`,
-        { ratio: input.ratio, required, label: input.label }
-      )
+      throw new CounterexampleError("expectContrast", `Contrast ratio ${input.ratio.toFixed(2)}:1 is below required ${required.toFixed(2)}:1${label}.`, {
+        ratio: input.ratio,
+        required,
+        label: input.label,
+      })
     }
     return input
   }
@@ -174,8 +157,7 @@ export const expectContrast = (input: ContrastInput, minRatio?: number): Contras
 }
 
 /** Assert that a compliance policy check (for example WCAG, SOC2, GDPR) passed. */
-export const expectCompliance = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectCompliance", report, "compliance")
+export const expectCompliance = <T extends CheckOutcome>(report: T): T => assertReportOk("expectCompliance", report, "compliance")
 
 const DEFAULT_REQUIRED_HEADERS = ["content-security-policy", "x-content-type-options", "strict-transport-security"] as const
 
@@ -193,37 +175,26 @@ export const expectHeaders = (
   }
   const missing = required.filter((name) => !map.has(name.toLowerCase()))
   if (missing.length > 0) {
-    throw new CounterexampleError(
-      "expectHeaders",
-      `Missing required security header(s): ${missing.join(", ")}.`,
-      { missing }
-    )
+    throw new CounterexampleError("expectHeaders", `Missing required security header(s): ${missing.join(", ")}.`, { missing })
   }
   return headersOrReport
 }
 
 /** Assert that reactive signal/subscription checks found no leaks or stale reads. */
-export const expectSignals = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectSignals", report, "signals")
+export const expectSignals = <T extends CheckOutcome>(report: T): T => assertReportOk("expectSignals", report, "signals")
 
 /** Assert that async stream checks found no dropped, duplicate, or out-of-order frames. */
-export const expectStream = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectStream", report, "stream")
+export const expectStream = <T extends CheckOutcome>(report: T): T => assertReportOk("expectStream", report, "stream")
 
 /** Assert that optic/lens laws (get-put, put-get, put-put) hold. */
 export const expectLens = <T extends CheckOutcome & { readonly failedLaw?: string }>(report: T): T => {
   if (report.ok) return report
   const law = report.failedLaw !== undefined ? `failedLaw="${report.failedLaw}" ` : ""
-  throw new CounterexampleError(
-    "expectLens",
-    `${law}${formatDetail(report.counterexample ?? report.violations ?? report.issues ?? report)}`,
-    report.counterexample ?? report
-  )
+  throw new CounterexampleError("expectLens", `${law}${formatDetail(report.counterexample ?? report.violations ?? report.issues ?? report)}`, report.counterexample ?? report)
 }
 
 /** Assert that an AI/agent action policy check recorded no unauthorized actions. */
-export const expectAgentPolicy = <T extends CheckOutcome>(report: T): T =>
-  assertReportOk("expectAgentPolicy", report, "agent-policy")
+export const expectAgentPolicy = <T extends CheckOutcome>(report: T): T => assertReportOk("expectAgentPolicy", report, "agent-policy")
 
 /** Composite page verification report accepted by `expectPage`. */
 export interface PageReport extends CheckOutcome {

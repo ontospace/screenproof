@@ -5,6 +5,7 @@ Use `@ontoapp/screenproof/expo`. It has zero top-level imports from `react-nativ
 ## Geometry rules
 
 `verifyExpoSurfaceGeometry(snapshot, options?)` checks:
+
 - Touch target minimums (`EXPO_MIN_TOUCH_TARGET`): `44pt` on iOS, `48dp` on Android, `24px` on web/desktop.
 - Control occlusion and pairwise overlap.
 - Top and bottom `SafeArea` insets (`safeAreaTop`, `safeAreaBottom`).

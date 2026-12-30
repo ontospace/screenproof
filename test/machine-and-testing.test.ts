@@ -1,14 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { InvariantViolationError, bindUiMachine, type UiMachineModule } from "../src"
-import {
-  DroppedReplyError,
-  InjectedStatusError,
-  StorageQuotaError,
-  checkStateProjections,
-  createFaultTransport,
-  fuzzUiMachine,
-  generateBoundaryWitnesses,
-} from "../src/testing"
+import { DroppedReplyError, InjectedStatusError, StorageQuotaError, checkStateProjections, createFaultTransport, fuzzUiMachine, generateBoundaryWitnesses } from "../src/testing"
 
 type CounterState = { count: number; max: number }
 type CounterMsg = { type: "inc" } | { type: "dec" } | { type: "reset" }

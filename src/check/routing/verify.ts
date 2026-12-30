@@ -2,10 +2,7 @@
 import { isRouteReportClean, sameSegmentCount, shadowsEarlier } from "./rules"
 import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteTable } from "./types"
 
-type Segment =
-  | { readonly kind: "static"; readonly value: string }
-  | { readonly kind: "param"; readonly name: string; readonly optional: boolean }
-  | { readonly kind: "wildcard" }
+type Segment = { readonly kind: "static"; readonly value: string } | { readonly kind: "param"; readonly name: string; readonly optional: boolean } | { readonly kind: "wildcard" }
 
 const splitPath = (raw: string): string[] => {
   const clean = raw.split("?")[0]?.split("#")[0] ?? raw

@@ -5,16 +5,17 @@ Never guess localhost ports and never download browser binaries silently.
 
 ## Engine selection
 
-| Flag | Behavior |
-| --- | --- |
-| `--engine auto` | Prefers `blood-browser` when installed; routes listed capability gaps to Chromium. |
-| `--engine blood` | Forces `blood-browser` over loopback CDP (pass `--allow-remote-blood` only for explicit remote hosts). |
-| `--engine chromium` | Forces Chromium (sets `CHROME_PATH` or `@e2e-dev/web` cache lookup). |
-| `--strict-layout` | Forces Chromium Blink layout parity check. |
+| Flag                | Behavior                                                                                               |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `--engine auto`     | Prefers `blood-browser` when installed; routes listed capability gaps to Chromium.                     |
+| `--engine blood`    | Forces `blood-browser` over loopback CDP (pass `--allow-remote-blood` only for explicit remote hosts). |
+| `--engine chromium` | Forces Chromium (sets `CHROME_PATH` or `@e2e-dev/web` cache lookup).                                   |
+| `--strict-layout`   | Forces Chromium Blink layout parity check.                                                             |
 
 ## `blood-browser` gap registry
 
 Screenproof routes these gaps to Chromium instead of claiming false parity:
+
 - `page-scale-factor` (`#1085`): `Emulation.setPageScaleFactor`
 - `layout-shift` (`#1086`): `PerformanceObserver(layout-shift)`
 - `vision-deficiency` (`#1087`): `Emulation.setEmulatedVisionDeficiency`

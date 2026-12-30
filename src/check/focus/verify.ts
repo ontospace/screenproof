@@ -10,8 +10,7 @@ const isBodyId = (id: string | undefined, nodeMap: ReadonlyMap<string, FocusNode
   return nodeMap.get(id)?.kind === "body"
 }
 
-const isContainerKind = (kind: FocusNode["kind"]): boolean =>
-  kind === "modal" || kind === "dialog" || kind === "drawer" || kind === "roving-group"
+const isContainerKind = (kind: FocusNode["kind"]): boolean => kind === "modal" || kind === "dialog" || kind === "drawer" || kind === "roving-group"
 
 const isNodeFocusable = (node: FocusNode | undefined): boolean => {
   if (node === undefined || node.focusable === false || node.inert === true || node.kind === "body") return false
@@ -85,17 +84,12 @@ const bfsPaths = (startId: string, adj: ReadonlyMap<string, readonly string[]>):
   return paths
 }
 
-const checkFocusCliffsInternal = (
-  unmounts: readonly UnmountTransition[],
-  nodeMap: ReadonlyMap<string, FocusNode>,
-  findings: FocusFinding[]
-): string[] => {
+const checkFocusCliffsInternal = (unmounts: readonly UnmountTransition[], nodeMap: ReadonlyMap<string, FocusNode>, findings: FocusFinding[]): string[] => {
   const cliffs: string[] = []
   for (const event of unmounts) {
     const focusedInSubtree = isInSubtree(event.currentlyFocusedId, event.unmountedNodeId, nodeMap)
     const fallbackNode = event.fallbackFocusId !== undefined ? nodeMap.get(event.fallbackFocusId) : undefined
-    const fallbackOutside =
-      event.fallbackFocusId !== undefined && !isInSubtree(event.fallbackFocusId, event.unmountedNodeId, nodeMap)
+    const fallbackOutside = event.fallbackFocusId !== undefined && !isInSubtree(event.fallbackFocusId, event.unmountedNodeId, nodeMap)
     const hasValidFallback =
       event.fallbackFocusId !== undefined &&
       fallbackOutside &&

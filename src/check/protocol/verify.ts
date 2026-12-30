@@ -54,13 +54,7 @@ const validateRole = (role: SessionRole, findings: ProtocolFinding[]): void => {
   }
 }
 
-const checkRecvMatch = (
-  expected: SessionStep,
-  head: QueuedMessage,
-  receiverName: string,
-  trace: readonly string[],
-  findings: ProtocolFinding[]
-): boolean => {
+const checkRecvMatch = (expected: SessionStep, head: QueuedMessage, receiverName: string, trace: readonly string[], findings: ProtocolFinding[]): boolean => {
   if (expected.message !== head.message) {
     findings.push({
       severity: "error",

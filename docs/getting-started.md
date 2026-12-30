@@ -28,12 +28,9 @@ export type CounterMsg = { readonly type: "inc" } | { readonly type: "reset" }
 export const init = (): CounterState => ({ count: 0, max: 5 })
 
 export const update = (state: CounterState, msg: CounterMsg) =>
-  msg.type === "inc"
-    ? { state: { ...state, count: Math.min(state.max, state.count + 1) } }
-    : { state: { ...state, count: 0 } }
+  msg.type === "inc" ? { state: { ...state, count: Math.min(state.max, state.count + 1) } } : { state: { ...state, count: 0 } }
 
-export const invariant = (state: CounterState): boolean =>
-  state.count >= 0 && state.count <= state.max
+export const invariant = (state: CounterState): boolean => state.count >= 0 && state.count <= state.max
 ```
 
 ## 3. Bind at runtime and test with fuzzing
@@ -48,11 +45,7 @@ import * as counter from "./counter"
 const ui = bindUiMachine(counter, { throwOnViolation: true })
 ui.dispatch({ type: "inc" })
 
-const report = fuzzUiMachine(
-  counter,
-  [() => ({ type: "inc" as const }), () => ({ type: "reset" as const })],
-  { runs: 1000, seed: 42 }
-)
+const report = fuzzUiMachine(counter, [() => ({ type: "inc" as const }), () => ({ type: "reset" as const })], { runs: 1000, seed: 42 })
 
 if (!report.ok) {
   throw new Error(`Counterexample found: ${report.failure?.replayToken ?? ""}`)

@@ -30,12 +30,12 @@ For non-React usage, call `createExpoAppStateAdapter(AppState, options)` directl
 
 Default minimums (`EXPO_MIN_TOUCH_TARGET`):
 
-| Platform | Minimum touch target |
-| --- | --- |
-| `ios` | `44pt` |
-| `android` | `48dp` |
-| `web` | `24px` |
-| `desktop` | `24px` |
+| Platform  | Minimum touch target |
+| --------- | -------------------- |
+| `ios`     | `44pt`               |
+| `android` | `48dp`               |
+| `web`     | `24px`               |
+| `desktop` | `24px`               |
 
 Checks run by `verifyExpoSurfaceGeometry`:
 
@@ -58,9 +58,7 @@ const report = verifyExpoSurfaceGeometry({
   safeAreaTop: 59,
   safeAreaBottom: 34,
   keyboardHeight: 336,
-  controls: [
-    { id: "submit", label: "Submit", x: 16, y: 420, width: 358, height: 48 },
-  ],
+  controls: [{ id: "submit", label: "Submit", x: 16, y: 420, width: 358, height: 48 }],
 })
 ```
 

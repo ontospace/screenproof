@@ -4,17 +4,17 @@ Every claim in a `VerificationReceipt` carries an exact `ProofLevel`. Screenproo
 
 ## ProofLevel taxonomy
 
-| `ProofLevel` | Meaning | Allowed receipt engine |
-| --- | --- | --- |
-| `smt-proved` | Proved by an SMT solver or Dafny/Bayleaf with a non-vacuous query | `bayleaf`, `smt` |
-| `interval-proved` | Verified over numeric or real intervals (contrast, touch targets, viewport bounds) | `interval` |
-| `model-checked` | Exhaustive exploration over the modeled state space, automaton, or DFA | `model-checker`, `dfa` |
-| `bounded-model-checked` | Finite-depth exploration (for example, DPOR race interleavings) | `model-checker`, `dfa` |
-| `static-ir-proved` | Verified over extracted AST, HIR, or ViewIR without an external solver | Static analysis |
-| `certifying-runtime` | Output checked at runtime by a certifying predicate (`withCertifyingCheck`) | Runtime wrapper |
-| `property-checked` | Exercised across seeded random sequences with delta-shrinking | `fuzzUiMachine` |
-| `runtime-monitored` | Asserted on live state transitions inside `bindUiMachine` | Runtime monitor |
-| `oracle-checked` | Checked by a static audit or browser DOM/geometry oracle | `auditJsxDirectory`, `browser` |
+| `ProofLevel`            | Meaning                                                                            | Allowed receipt engine         |
+| ----------------------- | ---------------------------------------------------------------------------------- | ------------------------------ |
+| `smt-proved`            | Proved by an SMT solver or Dafny/Bayleaf with a non-vacuous query                  | `bayleaf`, `smt`               |
+| `interval-proved`       | Verified over numeric or real intervals (contrast, touch targets, viewport bounds) | `interval`                     |
+| `model-checked`         | Exhaustive exploration over the modeled state space, automaton, or DFA             | `model-checker`, `dfa`         |
+| `bounded-model-checked` | Finite-depth exploration (for example, DPOR race interleavings)                    | `model-checker`, `dfa`         |
+| `static-ir-proved`      | Verified over extracted AST, HIR, or ViewIR without an external solver             | Static analysis                |
+| `certifying-runtime`    | Output checked at runtime by a certifying predicate (`withCertifyingCheck`)        | Runtime wrapper                |
+| `property-checked`      | Exercised across seeded random sequences with delta-shrinking                      | `fuzzUiMachine`                |
+| `runtime-monitored`     | Asserted on live state transitions inside `bindUiMachine`                          | Runtime monitor                |
+| `oracle-checked`        | Checked by a static audit or browser DOM/geometry oracle                           | `auditJsxDirectory`, `browser` |
 
 ## Unforgeable `EngineReceipt` tokens
 

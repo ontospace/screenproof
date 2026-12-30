@@ -51,10 +51,7 @@ const hashKey = (parts: readonly string[]): string => {
   return hash.digest("hex")
 }
 
-const trySmtProof = (
-  modulePath: string,
-  cacheDir: string
-): { status: "proved" | "failed" | "inconclusive" | "unavailable"; detail: string } => {
+const trySmtProof = (modulePath: string, cacheDir: string): { status: "proved" | "failed" | "inconclusive" | "unavailable"; detail: string } => {
   const lsc = findBin("lsc")
   const bayleaf = findBin("bayleaf")
   if (!lsc || !bayleaf) {
@@ -93,10 +90,7 @@ const trySmtProof = (
 }
 
 /** Verify one flat-export UI machine file using the Gradual Verification Ladder. */
-export const verifyMachineFile = (
-  modulePath: string,
-  options: { readonly cacheDir: string; readonly skipSmt?: boolean }
-): MachineVerificationResult => {
+export const verifyMachineFile = (modulePath: string, options: { readonly cacheDir: string; readonly skipSmt?: boolean }): MachineVerificationResult => {
   const source = readFileSync(modulePath, "utf8")
   if (isTautologicalInvariantSource(source)) {
     return {

@@ -1,5 +1,15 @@
 // lemmascript-exempt(io-adapter): Memoized RuleContext runner with capability-token proof enforcement and honest Trust Boundary downgrades.
-import { computeDigest, createReceipt, mintEngineReceipt, verifyEngineReceipt, type EngineKind, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
+import {
+  computeDigest,
+  createReceipt,
+  mintEngineReceipt,
+  verifyEngineReceipt,
+  type EngineKind,
+  type ReceiptClaim,
+  type ReceiptFinding,
+  type TrustBoundaryItem,
+  type VerificationReceipt,
+} from "../receipt"
 import { resolveConfigRules, validateRuleOptions } from "./define"
 import { requiresSolverReceipt, shouldExecuteRule } from "./options-rules"
 import type { EngineCheckResult, ProjectSnapshot, RuleContext, RuleDiagnostic, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule, SmtCheckOptions } from "./types"
@@ -88,7 +98,12 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
     smtCache.set(key, next)
     return next
   }
-  return { ast: (r: string) => readCached(astCache, r, providers.ast), hir: (r: string) => readCached(hirCache, r, providers.hir), viewIr: (r: string) => readCached(viewCache, r, providers.viewIr), runSmt }
+  return {
+    ast: (r: string) => readCached(astCache, r, providers.ast),
+    hir: (r: string) => readCached(hirCache, r, providers.hir),
+    viewIr: (r: string) => readCached(viewCache, r, providers.viewIr),
+    runSmt,
+  }
 }
 
 const buildRuleContext = (
@@ -146,10 +161,12 @@ const buildRuleContext = (
       },
     },
     interval: {
-      verify: (label, ok, assertionCount) => mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount }),
+      verify: (label, ok, assertionCount) =>
+        mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount }),
     },
     modelChecker: {
-      record: (label, assertionCount, status = "verified") => mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount }),
+      record: (label, assertionCount, status = "verified") =>
+        mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount }),
     },
     dfa: {
       record: (label, assertionCount) => mintEngineReceipt({ ruleId: rule.id, engine: "dfa", status: "verified", queryDigest: computeDigest(label), assertionCount }),

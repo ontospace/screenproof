@@ -82,6 +82,8 @@ const rewriteDeclImports = (dir: string): void => {
     const raw = readFileSync(full, "utf8")
     const next = raw.replace(/(from\s+["'])(\.\.?\/[^"']+)(["'])/g, (_m, p1: string, spec: string, p3: string) => {
       if (/\.(js|mjs|cjs|json|css|svg)$/.test(spec)) return `${p1}${spec}${p3}`
+      const target = join(dirname(full), spec)
+      if (existsSync(join(target, "index.d.ts"))) return `${p1}${spec}/index.js${p3}`
       return `${p1}${spec}.js${p3}`
     })
     if (next !== raw) writeFileSync(full, next, "utf8")

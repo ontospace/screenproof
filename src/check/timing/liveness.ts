@@ -21,16 +21,10 @@ export interface ZoneEdge {
 const hasFiniteUpperInvariant = (loc: TimedLocation | undefined): boolean =>
   (loc?.invariants ?? []).some((c) => (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
 
-const isPositiveLowerBound = (c: ClockConstraint): boolean =>
-  (c.op === ">=" && c.value > 0) || (c.op === ">" && c.value >= 0) || (c.op === "==" && c.value > 0)
+const isPositiveLowerBound = (c: ClockConstraint): boolean => (c.op === ">=" && c.value > 0) || (c.op === ">" && c.value >= 0) || (c.op === "==" && c.value > 0)
 
 /** Return true when an SCC admits positive divergent time progress (not a Zeno cycle). */
-export const isSccNonZeno = (
-  scc: readonly string[],
-  edges: readonly ZoneEdge[],
-  zoneMap: ReadonlyMap<string, ZoneState>,
-  locMap: ReadonlyMap<string, TimedLocation>
-): boolean => {
+export const isSccNonZeno = (scc: readonly string[], edges: readonly ZoneEdge[], zoneMap: ReadonlyMap<string, ZoneState>, locMap: ReadonlyMap<string, TimedLocation>): boolean => {
   const sccSet = new Set(scc)
   const sccEdges = edges.filter((e) => sccSet.has(e.fromId) && sccSet.has(e.toId))
   const resetClocks = new Set<string>()

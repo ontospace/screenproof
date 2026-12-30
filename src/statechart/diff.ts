@@ -35,7 +35,13 @@ export const diffStatecharts = (before: Statechart, after: Statechart): Statecha
   const removedActions = setDiff(beforeActions, afterActions)
   const addedDeadEnds = setDiff(afterDead, beforeDead)
   const resolvedDeadEnds = setDiff(beforeDead, afterDead)
-  const equivalent = addedStates.length === 0 && removedStates.length === 0 && addedActions.length === 0 && removedActions.length === 0 && addedDeadEnds.length === 0 && resolvedDeadEnds.length === 0
+  const equivalent =
+    addedStates.length === 0 &&
+    removedStates.length === 0 &&
+    addedActions.length === 0 &&
+    removedActions.length === 0 &&
+    addedDeadEnds.length === 0 &&
+    resolvedDeadEnds.length === 0
   return { addedStates, removedStates, addedActions, removedActions, addedDeadEnds, resolvedDeadEnds, equivalent }
 }
 

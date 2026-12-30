@@ -87,7 +87,10 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
   }
   const fnMatch = /^rgba?\(([^)]+)\)$/.exec(s)
   if (fnMatch !== null) {
-    const parts = fnMatch[1]!.split(/[,/]/).map((p) => p.trim()).filter((p) => p.length > 0)
+    const parts = fnMatch[1]!
+      .split(/[,/]/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0)
     if (parts.length < 3 || parts.length > 4) return { ok: false, reason: `invalid rgb/rgba syntax '${input}'` }
     const nums = parts.map((p) => (p.endsWith("%") ? Number.parseFloat(p) / 100 : Number.parseFloat(p)))
     if (nums.some((n) => !Number.isFinite(n))) return { ok: false, reason: `non-numeric channel in '${input}'` }
@@ -377,6 +380,15 @@ export const checkCvdNonDependence = (
   return {
     ok,
     diagnostics,
-    receipt: ok && assertions > 0 ? mintEngineReceipt({ ruleId: "screenproof/cvd-non-dependence", engine: "interval", status: "proved", queryDigest: computeDigest(`cvd:${assertions}`), assertionCount: assertions }) : undefined,
+    receipt:
+      ok && assertions > 0
+        ? mintEngineReceipt({
+            ruleId: "screenproof/cvd-non-dependence",
+            engine: "interval",
+            status: "proved",
+            queryDigest: computeDigest(`cvd:${assertions}`),
+            assertionCount: assertions,
+          })
+        : undefined,
   }
 }

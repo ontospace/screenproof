@@ -129,10 +129,7 @@ const pruneOlderThan = (times: number[], cutoffMs: number): number[] => {
  * Verify P16b temporal `aria-live` pre-mount persistence and sliding-window
  * anti-storm rate bounds over an ordered event trace.
  */
-export const verifyAriaLiveTrace = (
-  events: readonly AriaLiveEvent[],
-  policy: AriaLivePolicy = {}
-): AriaLiveReport => {
+export const verifyAriaLiveTrace = (events: readonly AriaLiveEvent[], policy: AriaLivePolicy = {}): AriaLiveReport => {
   const minPreMountLeadMs = policy.minPreMountLeadMs ?? 16
   const minPostAnnouncePersistMs = policy.minPostAnnouncePersistMs ?? 50
   const windowMs = policy.windowMs ?? 1000
@@ -332,9 +329,7 @@ export const verifyAriaLiveAutomaton = (automaton: AriaLiveAutomaton, regionId: 
   const keyOf = (s: AbsState): string => `${s.node}|${s.mountPhase}`
   const visited = new Set<string>()
   const findings: AriaLiveFinding[] = []
-  const queue: { readonly state: AbsState; readonly path: readonly string[] }[] = [
-    { state: { node: automaton.initial, mountPhase: "none" }, path: [automaton.initial] },
-  ]
+  const queue: { readonly state: AbsState; readonly path: readonly string[] }[] = [{ state: { node: automaton.initial, mountPhase: "none" }, path: [automaton.initial] }]
   visited.add(keyOf({ node: automaton.initial, mountPhase: "none" }))
 
   let head = 0

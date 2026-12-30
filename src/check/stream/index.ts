@@ -57,10 +57,7 @@ const schemaAtPath = (schema: StreamSchema, segments: readonly string[]): Stream
  * under every prefix state where any subset of object fields or array elements may
  * be `undefined` or partially received.
  */
-export const verifyPartialSchemaSafety = (
-  schema: StreamSchema,
-  accesses: readonly FieldAccess[]
-): StreamReport => {
+export const verifyPartialSchemaSafety = (schema: StreamSchema, accesses: readonly FieldAccess[]): StreamReport => {
   const findings: StreamFinding[] = []
 
   for (const access of accesses) {

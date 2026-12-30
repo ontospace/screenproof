@@ -6,12 +6,7 @@
 export type GradualLevel = "smt-proved" | "property-checked" | "runtime-monitored" | "unverified"
 
 /** Pick the highest verification level achieved for a UI state machine module. */
-export const selectGradualLevel = (
-  smtProved: boolean,
-  propertyPassed: boolean,
-  propertyRuns: number,
-  monitorEnabled: boolean
-): GradualLevel => {
+export const selectGradualLevel = (smtProved: boolean, propertyPassed: boolean, propertyRuns: number, monitorEnabled: boolean): GradualLevel => {
   //@ ensures smtProved ==> \result == "smt-proved"
   //@ ensures (!smtProved && propertyPassed && propertyRuns > 0) ==> \result == "property-checked"
   //@ ensures (!smtProved && (!propertyPassed || propertyRuns <= 0) && monitorEnabled) ==> \result == "runtime-monitored"

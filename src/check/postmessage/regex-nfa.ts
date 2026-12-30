@@ -135,17 +135,20 @@ const optFrag = (ctx: NfaBuilder, inner: Nfa): Nfa => {
 
 const escapeClass = (ch: string): CharRange[] => {
   if (ch === "d") return [{ lo: 48, hi: 57 }]
-  if (ch === "w") return [{ lo: 48, hi: 57 }, { lo: 65, hi: 90 }, { lo: 95, hi: 95 }, { lo: 97, hi: 122 }]
+  if (ch === "w")
+    return [
+      { lo: 48, hi: 57 },
+      { lo: 65, hi: 90 },
+      { lo: 95, hi: 95 },
+      { lo: 97, hi: 122 },
+    ]
   if (ch === "s") return [{ lo: 32, hi: 32 }]
   const code = ch.charCodeAt(0)
   return [{ lo: code, hi: code }]
 }
 
 /** Parse a safe regular-language subset into an NFA fragment (no backreferences/lookaround). */
-export const parseRegexInto = (
-  ctx: NfaBuilder,
-  pattern: string
-): { readonly ok: true; readonly nfa: Nfa } | { readonly ok: false; readonly reason: string } => {
+export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok: true; readonly nfa: Nfa } | { readonly ok: false; readonly reason: string } => {
   let pos = 0
   let anchorStart = false
   let anchorEnd = false
