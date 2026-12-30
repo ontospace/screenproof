@@ -6,127 +6,234 @@
   </picture>
 </p>
 
-Formal verification for TypeScript UIs. `@ontoapp/screenproof` combines a plugin kernel, honest `ProofLevel` receipts, framework adapters, companion ESLint and Oxlint rules, and a dual-engine CDP browser oracle.
-
-- **Zero runtime dependencies.** Core and browser-safe subpaths ship with `"dependencies": {}`.
-- **Honest receipts.** Every `VerificationReceipt` records proved claims, exact `ProofLevel` tags, unforgeable `EngineReceipt` tokens, and an explicit trust boundary.
-- **Universal correctness vs opt-in policy.** `presets.recommended` checks universal correctness bugs. Accessibility, security, compliance, agentic, and performance policy packs are opt-in.
+Screenproof finds correctness, layout, security, and accessibility bugs in TypeScript UIs before you ship. It works with React, Expo and React Native, Effect UI, Exact, and plain TypeScript.
 
 ## Install
 
 ```sh
-bun add @ontoapp/screenproof
+bun add -d @ontoapp/screenproof
 ```
 
-Requirements: `node >= 22.5.0` or `bun >= 1.4.0`. Optional peer dependencies (`@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`, `react`, `react-native`, `effect`, `eslint`) are only loaded when you use the matching subpath or engine.
+Or with npm:
 
-## 60-second quick start
+```sh
+npm install -D @ontoapp/screenproof
+```
 
-Export flat `init`, `update`, and `invariant` functions from a pure TypeScript UI machine:
+Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`react`, `react-native`, `effect`, `eslint`, `@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`) are optional peer dependencies. Install only the ones your project uses.
+
+## Quick start
+
+Run Screenproof directly on an existing codebase with no config file:
+
+```sh
+# Check source files for UI bugs
+bunx screenproof check src/
+
+# Crawl a running dev server for live layout, contrast, occlusion, and focus bugs
+bunx screenproof crawl http://localhost:3000
+
+# Verify pure state machines (flat init/update/invariant exports)
+bunx screenproof prove src/
+
+# Fuzz a UI machine with random message sequences
+bunx screenproof fuzz src/machine.ts
+
+# Create a screenproof.config.json file
+bunx screenproof init
+```
+
+With npm, replace `bunx` with `npx`.
+
+### Check rules in your editor and linter
+
+Add the companion plugin to catch Screenproof rules alongside your existing ESLint 9 or Oxlint setup:
 
 ```ts
-import { bindUiMachine } from "@ontoapp/screenproof"
-import { verifyStatechart } from "@ontoapp/screenproof/check"
-import { fuzzUiMachine } from "@ontoapp/screenproof/testing"
+import { withScreenproof } from "@ontoapp/screenproof/eslint"
 
-export type State = { count: number; max: number }
-export type Msg = { type: "inc" } | { type: "reset" }
-
-export const init = (): State => ({ count: 0, max: 5 })
-
-export const update = (state: State, msg: Msg) => (msg.type === "inc" ? { state: { ...state, count: Math.min(state.max, state.count + 1) } } : { state: { ...state, count: 0 } })
-
-export const invariant = (state: State): boolean => state.count >= 0 && state.count <= state.max
-
-const ui = bindUiMachine({ init, update, invariant }, { throwOnViolation: true })
-ui.dispatch({ type: "inc" })
+export default withScreenproof({
+  // your existing ESLint 9 flat config or Oxlint config
+})
 ```
 
-Run the CLI against your project:
+See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for preset options.
 
-```sh
-screenproof check web/ --machine src/counter.ts --receipt receipt.md
-screenproof statechart machine.json --mermaid
+## What bugs it can find
+
+### React and rendering
+
+- Batched state updates that overwrite each other (`setCount(count + 1)` instead of `setCount(c => c + 1)`)
+- Async `useEffect` callbacks that update state after unmount
+- Missing or broken cleanup when StrictMode double-mounts an effect
+- Effects that trigger themselves in an infinite loop
+- `useRef.current` reads or writes during render
+- `useSyncExternalStore` snapshots that return new object references on every read
+- Unstable list keys and missing Context providers
+- SSR/CSR hydration mismatches and invalid HTML nesting
+- Cyclic or glitchy reactive signal graphs
+
+### Navigation, focus, and user flows
+
+- Unreachable screens, dead-end flows, and error states with no exit or retry path
+- Keyboard focus traps inside modals and lost focus after an active element unmounts
+- Shadowed routes, broken route round-trips, and missing auth guards
+- Conflicting async races across HTTP responses, WebSocket messages, timers, and browser tabs
+- Async session protocol deadlocks and orphaned messages
+- Timing bugs in debounces, timeouts, and polling loops
+- Behavior differences between web and mobile versions of the same flow
+
+### Layout, mobile, and localization
+
+- Overlapping or clipped elements and horizontal overflow across viewport sizes
+- Controls covered by sticky headers, footers, or overlays
+- Mobile touch targets smaller than `44pt` on iOS or `48dp` on Android
+- Safe-area and keyboard occlusion issues on Expo and React Native
+- Missing locale keys, broken CLDR plural rules, mismatched `{placeholders}`, and unsafe BiDi overrides
+
+### Security and state integrity
+
+- Unsanitized HTML sinks and `javascript:` URLs
+- `postMessage` handlers that don't check `event.origin`
+- `iframe` sandboxes combining `allow-scripts` and `allow-same-origin`
+- Prototype pollution and DOM clobbering patterns
+- Lossy `localStorage` or IndexedDB schema migrations that fail round-trip checks
+- Broken undo/redo, optimistic rollback, filter/sort/pagination conservation, or floating-point currency math
+- Unchecked partial JSON shapes during streaming and SSE responses that ignore aborts
+
+## Policies
+
+Screenproof splits rules into two groups:
+
+- **Default (`recommended`)**: universal correctness bugs enabled out of the box (`core` and `react`).
+- **Opt-in policies**: stricter or opinionated rules you enable explicitly (`a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`).
+
+Enable policy presets and turn individual rules `"off"`, `"warn"`, or `"error"` in `screenproof.config.json`:
+
+```json
+{
+  "extends": ["recommended", "a11yStrict", "securityStrict"],
+  "rules": {
+    "a11y/motion-flash": "warn",
+    "react/ref-purity": "off"
+  }
+}
 ```
 
-Read [Getting started](./docs/getting-started.md) for a full setup with `screenproof.config.ts` and CI.
+You can also write custom rules with `definePlugin` and `defineRule`. See [Config and presets](./docs/config-and-presets.md) and [Plugins and rules](./docs/plugins-and-rules.md).
 
-## Proof levels
+### Preset summary
 
-Screenproof never upgrades an unbacked claim. Rules claiming `smt-proved` must attach an unforgeable `EngineReceipt` minted by `ctx.bayleaf` or `ctx.smt` with `assertionCount >= 1`, or the kernel downgrades them to `static-ir-proved` and records the downgrade in `trustBoundary`.
+| Preset           | Enabled by default | Focus                                                      |
+| ---------------- | ------------------ | ---------------------------------------------------------- |
+| `recommended`    | Yes                | Core correctness and React rules                           |
+| `a11yStrict`     | No                 | Contrast, zoom reflow, focus clearance, motion, RTL        |
+| `securityStrict` | No                 | Clickjacking, PII taint, headers, Trusted Types, CSS exfil |
+| `compliance`     | No                 | Consent symmetry, pricing transparency, legal field sizing |
+| `agentic`        | No                 | AI tool-call boundaries, approval binding, grounding       |
+| `performance`    | No                 | Layout shift, streaming stability, DOM size budgets        |
+| `all`            | No                 | Turns on every built-in pack                               |
 
-| `ProofLevel`            | Meaning                                                                          | Typical engine                           |
-| ----------------------- | -------------------------------------------------------------------------------- | ---------------------------------------- |
-| `smt-proved`            | Discharged by an SMT solver or Dafny/Bayleaf verifier with a non-vacuous receipt | `bayleaf`, `z3`                          |
-| `interval-proved`       | Proved over real/numeric intervals such as contrast bounds or touch targets      | `interval`                               |
-| `model-checked`         | Exhaustive exploration over the finite state space or automaton                  | `model-checker`, `dfa`                   |
-| `bounded-model-checked` | Finite-depth exploration such as DPOR race interleavings                         | `model-checker`                          |
-| `static-ir-proved`      | Proved over extracted AST, HIR, or ViewIR without calling an external solver     | Static analyzer                          |
-| `certifying-runtime`    | Output verified at runtime by a certifying predicate (`withCertifyingCheck`)     | Runtime wrapper                          |
-| `property-checked`      | Tested with seeded random sequences and delta-shrinking                          | `fuzzUiMachine`                          |
-| `runtime-monitored`     | Asserted on live state transitions in dev or test                                | `bindUiMachine`                          |
-| `oracle-checked`        | Checked by a static audit or browser geometry oracle                             | `auditJsxDirectory`, `auditPageGeometry` |
+### Core rules (`recommended`)
 
-See [Proof levels](./docs/proof-levels.md) for trust boundary rules and capability tokens.
+| Rule                        | Default | What it checks                                                                           |
+| --------------------------- | ------- | ---------------------------------------------------------------------------------------- |
+| `core/statechart`           | `error` | Unreachable states, ambiguous transitions, dead ends, and unrecoverable error states     |
+| `core/layout-overlap`       | `error` | Overlapping boxes and elements escaping container bounds                                 |
+| `core/view-soundness`       | `error` | Views that miss reachable states or reference impossible states                          |
+| `core/focus-trap`           | `error` | Keyboard traps, missing focus restoration, and focus lost on unmount                     |
+| `core/algebra-laws`         | `error` | Idempotence, undo/redo, CRDT merge, collection filter/sort/page, and currency math laws  |
+| `core/session-types`        | `error` | Deadlocks, orphaned messages, and role mismatches in client/server protocols             |
+| `core/routing`              | `error` | Duplicate or shadowed routes, round-trip parsing, and auth guard coverage                |
+| `core/i18n-cldr`            | `error` | Missing translation keys, CLDR plurals, placeholder parity, raw HTML, and BiDi overrides |
+| `core/timing-dbm`           | `error` | Deadlocks and missed deadlines in timed transitions like debounces and retries           |
+| `core/plasticity`           | `error` | Behavioral parity across web and mobile versions of the same flow                        |
+| `core/postmessage-sandbox`  | `error` | Missing `event.origin` checks, unsafe `iframe` sandboxes, and OAuth redirect flaws       |
+| `core/proto-clobber`        | `error` | Prototype pollution writes and DOM clobbering globals                                    |
+| `core/sanitizer-safety`     | `error` | HTML and URL sinks reached without passing through a sanitizer                           |
+| `core/hydration-proof`      | `error` | SSR/CSR hydration mismatches and invalid HTML element nesting                            |
+| `core/signal-proof`         | `error` | Dependency cycles, update glitches, and side effects inside computed signals             |
+| `core/streaming-crash-free` | `error` | Unsafe access to partial streamed JSON and SSE aborts that keep mutating state           |
+| `core/storage-lenses`       | `error` | Round-trip failures in `localStorage` and IndexedDB schema migrations                    |
 
-## Correctness vs opt-in policy
+### React rules (`recommended`)
 
-| Preset           | Category    | Default in `recommended` | Focus                                                             |
-| ---------------- | ----------- | ------------------------ | ----------------------------------------------------------------- |
-| `recommended`    | Correctness | Yes                      | Universal correctness rules                                       |
-| `a11yStrict`     | Policy      | No                       | Accessibility contrast, focus, motion, and aria-live rules        |
-| `securityStrict` | Policy      | No                       | Taint, postMessage, sanitizer, headers, CSS exfil, and oCap rules |
-| `compliance`     | Policy      | No                       | Anti-dark-pattern symmetry and consent checks                     |
-| `agentic`        | Policy      | No                       | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries    |
-| `performance`    | Policy      | No                       | DOM cardinality and render-cost budget rules                      |
-| `all`            | Combined    | No                       | Enables all built-in presets                                      |
+| Rule                                  | Default | What it checks                                                               |
+| ------------------------------------- | ------- | ---------------------------------------------------------------------------- |
+| `react/lost-updates`                  | `error` | Batched `setState` calls that read stale state instead of using an updater   |
+| `react/async-unmount-race`            | `error` | Async `useEffect` callbacks that update state without unmount or abort guard |
+| `react/strict-mode-idempotency`       | `error` | Effect setups that leak timers, listeners, or subscriptions on double-mount  |
+| `react/effect-termination`            | `error` | `useEffect` hooks that trigger their own dependencies in a loop              |
+| `react/ref-purity`                    | `warn`  | Reading or mutating `useRef.current` directly during render                  |
+| `react/sync-external-store-stability` | `error` | Unstable `useSyncExternalStore` snapshots and missing SSR snapshot functions |
+| `react/provider-key-composition`      | `error` | Unstable list keys and components missing required Context providers         |
 
-See [Config and presets](./docs/config-and-presets.md) for `screenproof.config.{json,mjs,ts}` examples.
+### Accessibility policy (`a11yStrict`)
 
-## Subpaths (12)
+| Rule                        | Default | What it checks                                                                 |
+| --------------------------- | ------- | ------------------------------------------------------------------------------ |
+| `a11y/text-expansion`       | `error` | Clipping or overflow when translated text expands by 40%                       |
+| `a11y/reflow`               | `error` | Horizontal scroll or broken layout at 320px width and 400% zoom                |
+| `a11y/focus-not-obscured`   | `error` | Focused controls hidden behind sticky headers, footers, or floating bars       |
+| `a11y/contrast`             | `error` | WCAG 2.1/2.2 contrast (default), opt-in APCA, and color-only status indicators |
+| `a11y/reading-flow`         | `error` | Mismatches between visual reading order, DOM order, and keyboard tab order     |
+| `a11y/aria-live-anti-storm` | `error` | Unmounted live regions and rapid repeated announcements that flood readers     |
+| `a11y/motion-flash`         | `error` | Flashes above 3 Hz and animations that ignore `prefers-reduced-motion`         |
+| `a11y/rtl-bidi`             | `error` | Directional CSS properties that break mirroring under `dir="rtl"`              |
 
-| Subpath                        | Runtime                       | Purpose                                                                                                                                                                |
-| ------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@ontoapp/screenproof`         | Browser / Worker / Bun / Node | `bindUiMachine`, `withCertifyingCheck`, `defineConfig`, `definePlugin`, `defineRule`, `presets`, `runRules`, receipts                                                  |
-| `@ontoapp/screenproof/check`   | Browser / Worker / Bun / Node | 22 domain checkers (`statechart`, `focus`, `layout`, `color`, `i18n`, `routing`, `protocol`, `timing`, `sanitizer`, `headers`, `signals`, `lenses`, `agent`, and more) |
-| `@ontoapp/screenproof/testing` | Browser / Worker / Bun / Node | `fuzzUiMachine`, `exploreRaces`, fault doubles, boundary witnesses, projection oracle, `expect*` matchers                                                              |
-| `@ontoapp/screenproof/verify`  | Bun / Node >= 22.5            | `proveUiMachineSource`, `createVerifyProviders`, Z3/Bayleaf runners, React/taint/hydration/ocap/lens/render-cost verifiers, JSX audit                                  |
-| `@ontoapp/screenproof/browser` | Bun / Node >= 22.5            | Dual-engine pure-CDP launcher (`blood-browser` and Chromium), `auditPageGeometry`, `crawlStatechart`, `renderHtmlReport`                                               |
-| `@ontoapp/screenproof/plugins` | Browser / Worker / Bun / Node | Built-in rule plugin packs wired into `defineConfig` and `runRules`                                                                                                    |
-| `@ontoapp/screenproof/eslint`  | Bun / Node >= 22.5            | ESLint 9 flat plugin and Oxlint `jsPlugins` presets (`recommended`, `a11yStrict`, `securityStrict`, `typeAware`)                                                       |
-| `@ontoapp/screenproof/react`   | Browser / React 18+           | `useScreenproofMachine`, `createReactSnapshotSource`, `createScreenproofProvider`, `createReactProjectionAdapter`                                                      |
-| `@ontoapp/screenproof/expo`    | React Native / Expo           | `useExpoScreenproofMachine`, `createExpoAppStateAdapter`, `verifyExpoSurfaceGeometry`, `createMobileSurfaceDriver`                                                     |
-| `@ontoapp/screenproof/effect`  | Browser / Bun / Node          | `verifyEffectMachine` (Effect 3.x/4.x), `verifyEffectUi` (Effect 4.2 `effect/ui`), `fromEffectUiComponent`, `createTestHostBridge`                                     |
-| `@ontoapp/screenproof/exact`   | Browser / Bun / Node          | Exact `0.x` `.contract` parser and compiler (`compileExactContract`), `createExactDriver`, `createExactAdapter`                                                        |
-| `@ontoapp/screenproof/bundler` | Bun / Node >= 22.5            | Zero-overlay build-time hooks: `viteScreenproof`, `nextScreenproof`, `withExpoScreenproof`                                                                             |
+### Security policy (`securityStrict`)
 
-## Documentation
+| Rule                              | Default | What it checks                                                                 |
+| --------------------------------- | ------- | ------------------------------------------------------------------------------ |
+| `security/incontext-clickjacking` | `error` | Transparent overlays and click targets vulnerable to clickjacking              |
+| `security/pii-taint`              | `error` | PII or secrets flowing into logs, URLs, analytics, or unguarded storage        |
+| `security/xs-leak-headers`        | `error` | Missing `COOP`, `CORP`, `frame-ancestors`, or `nosniff` response headers       |
+| `security/trusted-types`          | `error` | Missing Trusted Types CSP directives and raw DOM injection sinks               |
+| `security/ocap`                   | `error` | Untrusted modules accessing ambient browser globals like `fetch` or `document` |
+| `security/css-exfil`              | `error` | CSS attribute selectors paired with external `url()` or `@import` calls        |
 
-- [Getting started](./docs/getting-started.md) — Install, write a machine, run your first receipt.
-- [Proof levels](./docs/proof-levels.md) — Taxonomy, `EngineReceipt` enforcement, trust boundaries.
-- [Config and presets](./docs/config-and-presets.md) — `screenproof.config.{json,mjs,ts}`, `presets.recommended`, overrides, engine limits.
-- [Plugins and rules](./docs/plugins-and-rules.md) — `definePlugin`, `defineRule`, `RuleContext`, option schemas.
-- [React adapter](./docs/react.md) — StrictMode-safe `useSyncExternalStore` snapshots and projection oracle.
-- [Expo and React Native](./docs/expo.md) — `AppState` lifecycle, `44pt`/`48dp` geometry, `idb`/Maestro drivers.
-- [Effect UI](./docs/effect-ui.md) — Effect 3.x TEA machines and Effect 4.2 (`effect/ui`) verification.
-- [Exact contracts](./docs/exact.md) — `.contract` `0.x` parsing, compilation, and `ExactTransport` driver.
-- [ESLint and Oxlint](./docs/eslint-and-oxlint.md) — Companion rules, flat configs, `withScreenproof`.
-- [Browser oracle](./docs/browser-oracle.md) — Dual-engine CDP, `blood-browser` gap registry, HTML replay reports.
-- [CLI reference](./docs/cli-reference.md) — Commands, flags, output formats, exit codes.
-- [CI and release](./docs/ci-and-release.md) — GitHub Actions CI, npmjs.com Trusted Publishing for `ontospace/screenproof`, `publish.yml`.
+### Compliance policy (`compliance`)
 
-Agent reference: [llms.txt](./llms.txt).
+| Rule                                     | Default | What it checks                                                                  |
+| ---------------------------------------- | ------- | ------------------------------------------------------------------------------- |
+| `compliance/consent-cancel-symmetry`     | `error` | Cancellation or opt-out paths that take more steps than signup or consent       |
+| `compliance/prominence-parity`           | `error` | Accept buttons made more prominent in size or contrast than reject buttons      |
+| `compliance/pre-consent-silence`         | `error` | Tracking requests or non-essential cookies fired before the user grants consent |
+| `compliance/zero-drip-pricing`           | `error` | Mandatory fees added late in checkout instead of shown upfront                  |
+| `compliance/critical-field-non-clipping` | `error` | Prices, fees, legal terms, or consent text clipped or truncated on screen       |
 
-## Development
+### Agentic UI policy (`agentic`)
 
-```sh
-bun install
-bun run typecheck
-bun run build
-bun test
-bun run check:docs
-bun run pack:check
-```
+| Rule                          | Default | What it checks                                                               |
+| ----------------------------- | ------- | ---------------------------------------------------------------------------- |
+| `agentic/dual-lattice-ifc`    | `error` | Untrusted model or tool output flowing directly into sensitive actions       |
+| `agentic/hitl-toctou`         | `error` | Approved tool calls whose arguments change between approval and execution    |
+| `agentic/monotonic-privilege` | `error` | Agent flows that gain permissions without an explicit user grant             |
+| `agentic/citation-grounding`  | `error` | Claims or citations shown to users without matching retrieved source records |
+
+### Performance policy (`performance`)
+
+| Rule                                 | Default | What it checks                                                          |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------- |
+| `performance/cls-zero`               | `error` | Layout shifts and images or embeds without explicit width and height    |
+| `performance/streaming-monotonicity` | `error` | Streamed output that reorders or removes previously rendered items      |
+| `performance/dom-cardinality`        | `error` | Unvirtualized lists and nested render loops that blow up DOM node count |
+
+## Docs
+
+- [Getting started](./docs/getting-started.md)
+- [Config and presets](./docs/config-and-presets.md)
+- [Plugins and rules](./docs/plugins-and-rules.md)
+- [CLI reference](./docs/cli-reference.md)
+- [Browser oracle](./docs/browser-oracle.md)
+- [ESLint and Oxlint](./docs/eslint-and-oxlint.md)
+- [React](./docs/react.md)
+- [Expo and React Native](./docs/expo.md)
+- [Effect UI](./docs/effect-ui.md)
+- [Exact contracts](./docs/exact.md)
+- [Proof levels](./docs/proof-levels.md)
+- [CI and release](./docs/ci-and-release.md)
+- [llms.txt](./llms.txt)
 
 ## License
 
