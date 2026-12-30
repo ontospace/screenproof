@@ -1,0 +1,211 @@
+// lemmascript-exempt(io-adapter): Git behavioral diff helper comparing statechart, route, and exported API snapshots across refs.
+import { execFileSync } from "node:child_process"
+import { diffStatecharts } from "../check/statechart/diff"
+import type { Statechart, StatechartDiff } from "../check/statechart/types"
+
+export interface RouteSnapshotEntry {
+  readonly id: string
+  readonly pattern: string
+  readonly authRequired?: boolean
+}
+
+export interface BehavioralSnapshot {
+  readonly statecharts?: Readonly<Record<string, Statechart>>
+  readonly routes?: readonly RouteSnapshotEntry[]
+  readonly exports?: readonly string[]
+}
+
+export interface RouteDiff {
+  readonly added: readonly string[]
+  readonly removed: readonly string[]
+  readonly authChanged: readonly { readonly id: string; readonly before: boolean; readonly after: boolean }[]
+}
+
+export interface ApiExportDiff {
+  readonly added: readonly string[]
+  readonly removed: readonly string[]
+}
+
+export interface BehavioralDiffReport {
+  readonly equivalent: boolean
+  readonly statecharts: Readonly<Record<string, StatechartDiff>>
+  readonly addedStatecharts: readonly string[]
+  readonly removedStatecharts: readonly string[]
+  readonly routes: RouteDiff
+  readonly exports: ApiExportDiff
+}
+
+export interface GitBehavioralDiffOptions {
+  readonly cwd: string
+  readonly baseRef: string
+  readonly headRef: string
+  readonly snapshotPaths?: readonly string[]
+  readonly apiEntryPaths?: readonly string[]
+}
+
+const isSafeGitRef = (ref: string): boolean => ref.length > 0 && !ref.startsWith("-") && !/[\0\r\n]/.test(ref)
+
+const readFileAtRef = (cwd: string, ref: string, relPath: string): string | undefined => {
+  if (!isSafeGitRef(ref) || relPath.startsWith("-") || relPath.includes("\0")) {
+    throw new Error(`Unsafe git ref or path: ${ref}:${relPath}`)
+  }
+  try {
+    return execFileSync("git", ["show", `${ref}:${relPath}`], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+  } catch {
+    return undefined
+  }
+}
+
+const listFilesAtRef = (cwd: string, ref: string): readonly string[] => {
+  if (!isSafeGitRef(ref)) throw new Error(`Unsafe git ref: ${ref}`)
+  try {
+    const out = execFileSync("git", ["ls-tree", "-r", "--name-only", ref], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    return out
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+  } catch {
+    return []
+  }
+}
+
+const extractExportedNames = (source: string): readonly string[] => {
+  const names = new Set<string>()
+  const declRe = /export\s+(?:async\s+)?(?:function|const|let|var|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+  let m = declRe.exec(source)
+  while (m !== null) {
+    if (m[1] !== undefined) names.add(m[1])
+    m = declRe.exec(source)
+  }
+  const blockRe = /export\s+(?:type\s+)?\{([^}]+)\}/g
+  let b = blockRe.exec(source)
+  while (b !== null) {
+    const body = b[1] ?? ""
+    for (const part of body.split(",")) {
+      const cleaned = part.replace(/^\s*type\s+/, "").trim()
+      if (cleaned.length === 0) continue
+      const alias = cleaned
+        .split(/\s+as\s+/)
+        .pop()
+        ?.trim()
+      if (alias !== undefined && alias.length > 0 && alias !== "default") names.add(alias)
+    }
+    b = blockRe.exec(source)
+  }
+  return [...names].sort()
+}
+
+const diffRoutes = (before: readonly RouteSnapshotEntry[], after: readonly RouteSnapshotEntry[]): RouteDiff => {
+  const beforeMap = new Map<string, RouteSnapshotEntry>()
+  const afterMap = new Map<string, RouteSnapshotEntry>()
+  for (const r of before) beforeMap.set(`${r.id}:${r.pattern}`, r)
+  for (const r of after) afterMap.set(`${r.id}:${r.pattern}`, r)
+  const added = [...afterMap.keys()].filter((k) => !beforeMap.has(k)).sort()
+  const removed = [...beforeMap.keys()].filter((k) => !afterMap.has(k)).sort()
+  const authChanged: { readonly id: string; readonly before: boolean; readonly after: boolean }[] = []
+  for (const [key, b] of beforeMap.entries()) {
+    const a = afterMap.get(key)
+    if (a === undefined) continue
+    const bAuth = b.authRequired === true
+    const aAuth = a.authRequired === true
+    if (bAuth !== aAuth) authChanged.push({ id: b.id, before: bAuth, after: aAuth })
+  }
+  return { added, removed, authChanged }
+}
+
+const diffExports = (before: readonly string[], after: readonly string[]): ApiExportDiff => {
+  const bSet = new Set(before)
+  const aSet = new Set(after)
+  return {
+    added: [...aSet].filter((x) => !bSet.has(x)).sort(),
+    removed: [...bSet].filter((x) => !aSet.has(x)).sort(),
+  }
+}
+
+/** Pure behavioral snapshot diff across statecharts, routes, and exported API names. */
+export const diffBehavioralSnapshots = (before: BehavioralSnapshot, after: BehavioralSnapshot): BehavioralDiffReport => {
+  const bCharts = before.statecharts ?? {}
+  const aCharts = after.statecharts ?? {}
+  const addedStatecharts = Object.keys(aCharts)
+    .filter((k) => !Object.hasOwn(bCharts, k))
+    .sort()
+  const removedStatecharts = Object.keys(bCharts)
+    .filter((k) => !Object.hasOwn(aCharts, k))
+    .sort()
+  const statecharts: Record<string, StatechartDiff> = {}
+  let chartsEquivalent = addedStatecharts.length === 0 && removedStatecharts.length === 0
+  for (const key of Object.keys(bCharts)) {
+    const bChart = bCharts[key]
+    const aChart = aCharts[key]
+    if (bChart === undefined || aChart === undefined) continue
+    const d = diffStatecharts(bChart, aChart)
+    statecharts[key] = d
+    if (!d.equivalent) chartsEquivalent = false
+  }
+  const routes = diffRoutes(before.routes ?? [], after.routes ?? [])
+  const exportsDiff = diffExports(before.exports ?? [], after.exports ?? [])
+  const equivalent =
+    chartsEquivalent &&
+    routes.added.length === 0 &&
+    routes.removed.length === 0 &&
+    routes.authChanged.length === 0 &&
+    exportsDiff.added.length === 0 &&
+    exportsDiff.removed.length === 0
+  return { equivalent, statecharts, addedStatecharts, removedStatecharts, routes, exports: exportsDiff }
+}
+
+const loadSnapshotAtRef = (cwd: string, ref: string, files: readonly string[], apiEntryPaths: readonly string[]): BehavioralSnapshot => {
+  const statecharts: Record<string, Statechart> = {}
+  const routes: RouteSnapshotEntry[] = []
+  const exportSet = new Set<string>()
+
+  for (const file of files) {
+    if (/statechart\.json$/i.test(file)) {
+      const raw = readFileAtRef(cwd, ref, file)
+      if (raw === undefined) continue
+      try {
+        statecharts[file] = JSON.parse(raw) as Statechart
+      } catch {
+        // Ignore unparseable snapshot files.
+      }
+    } else if (/routes\.json$/i.test(file)) {
+      const raw = readFileAtRef(cwd, ref, file)
+      if (raw === undefined) continue
+      try {
+        const parsed = JSON.parse(raw) as { readonly routes?: readonly RouteSnapshotEntry[] }
+        if (Array.isArray(parsed.routes)) routes.push(...parsed.routes)
+      } catch {
+        // Ignore unparseable route files.
+      }
+    }
+  }
+
+  for (const entry of apiEntryPaths) {
+    const raw = readFileAtRef(cwd, ref, entry)
+    if (raw === undefined) continue
+    for (const name of extractExportedNames(raw)) exportSet.add(name)
+  }
+
+  return { statecharts, routes, exports: [...exportSet].sort() }
+}
+
+/** Compare behavioral statechart, route table, and API export snapshots between two git refs. */
+export const diffGitBehavior = (options: GitBehavioralDiffOptions): BehavioralDiffReport => {
+  if (!isSafeGitRef(options.baseRef) || !isSafeGitRef(options.headRef)) {
+    throw new Error("git refs must be non-empty and must not start with '-'")
+  }
+  const baseFiles = options.snapshotPaths ?? listFilesAtRef(options.cwd, options.baseRef)
+  const headFiles = options.snapshotPaths ?? listFilesAtRef(options.cwd, options.headRef)
+  const apiEntries = options.apiEntryPaths ?? ["src/index.ts"]
+  const before = loadSnapshotAtRef(options.cwd, options.baseRef, baseFiles, apiEntries)
+  const after = loadSnapshotAtRef(options.cwd, options.headRef, headFiles, apiEntries)
+  return diffBehavioralSnapshots(before, after)
+}
