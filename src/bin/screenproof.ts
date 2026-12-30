@@ -1,130 +1,78 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
-import { readFileSync, writeFileSync } from "node:fs"
-import { resolve } from "node:path"
-import { parseArgs } from "node:util"
-import { formatReceiptMarkdown, formatReceiptText } from "../receipt"
-import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
-import type { Statechart } from "../statechart/types"
-import { verifyProject } from "../verify/runner"
+// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with zero Bun globals and clean signal cancellation.
+import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatHelp, getCliVersion, parseCliArgs, type ParsedCli } from "./cli-args"
+import { runExplainCommand, runInitCommand, runReplayCommand, runRulesCommand, runSkillCommand, runStatechartCommand } from "./commands"
+import { runCheckCommand, runCrawlCommand, runDiffCommand, runFuzzCommand, runProveCommand } from "./commands-verify"
 
-const VERSION = "0.1.0"
-
-const HELP = `screenproof v${VERSION} — Formal verification & zero-cliff testing oracles for TypeScript UIs
-
-Usage:
-  screenproof check [DIR] [--statechart FILE] [--entry FILE] [--machine FILE]... [--receipt PATH] [--strict] [--json]
-  screenproof statechart FILE [--mermaid] [--json]
-  screenproof --help | --version
-
-Exit codes:
-  0  Verified / clean
-  1  Verification or audit failure
-  2  Usage or input error
-  3  Solver inconclusive / timeout
-`
-
-const readJson = <T>(filePath: string): T => JSON.parse(readFileSync(resolve(filePath), "utf8")) as T
-
-const runStatechartCmd = (file: string | undefined, mermaid: boolean, json: boolean): number => {
-  if (!file) {
-    process.stderr.write("Missing statechart JSON file.\n")
-    return 2
+const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
+  if (cli.help) {
+    process.stdout.write(formatHelp())
+    return EXIT_OK
   }
-  const chart = readJson<Statechart>(file)
-  if (mermaid) {
-    process.stdout.write(exportStatechartMermaid(chart))
-    return 0
+  if (cli.version) {
+    process.stdout.write(`${getCliVersion()}\n`)
+    return EXIT_OK
   }
-  const report = verifyStatechart(chart)
-  if (json) {
-    process.stdout.write(JSON.stringify(report, null, 2) + "\n")
-  } else {
-    const status = report.ok ? "PASS" : "FAIL"
-    process.stdout.write(`Statechart ${status}: ${chart.id} (${report.reachableNodes.length} reachable, ${report.findings.length} finding(s))\n`)
-    for (const f of report.findings) {
-      process.stdout.write(`  ${f.severity.toUpperCase()} ${f.code} (${f.nodeId}): ${f.message}\n`)
-    }
+  switch (cli.command) {
+    case undefined:
+      process.stdout.write(formatHelp())
+      return EXIT_OK
+    case "check":
+      return runCheckCommand(cli, signal)
+    case "prove":
+      return runProveCommand(cli, signal)
+    case "fuzz":
+      return runFuzzCommand(cli)
+    case "diff":
+      return runDiffCommand(cli)
+    case "statechart":
+      return runStatechartCommand(cli)
+    case "crawl":
+      return runCrawlCommand(cli, signal)
+    case "replay":
+      return runReplayCommand(cli)
+    case "rules":
+      return runRulesCommand(cli)
+    case "explain":
+      return runExplainCommand(cli)
+    case "init":
+      return runInitCommand(cli)
+    case "skill":
+      return runSkillCommand(cli)
+    default:
+      process.stderr.write(`Unknown command "${cli.command}".\n\n${formatHelp()}`)
+      return EXIT_USAGE
   }
-  return report.ok ? 0 : 1
-}
-
-const runCheckCmd = async (
-  dir: string,
-  opts: {
-    statechart?: string | undefined
-    entry?: string | undefined
-    machines: string[]
-    receiptPath?: string | undefined
-    strict: boolean
-    json: boolean
-  }
-): Promise<number> => {
-  const chart = opts.statechart ? readJson<Statechart>(opts.statechart) : undefined
-  const { receipt, inconclusive } = await verifyProject({
-    dir,
-    ...(chart !== undefined ? { statechart: chart } : {}),
-    ...(opts.entry !== undefined ? { jsx: { entry: opts.entry } } : {}),
-    ...(opts.machines.length > 0 ? { machines: opts.machines } : {}),
-    strict: opts.strict,
-  })
-  if (opts.receiptPath) {
-    const content = opts.receiptPath.endsWith(".md") ? formatReceiptMarkdown(receipt) : JSON.stringify(receipt, null, 2) + "\n"
-    writeFileSync(resolve(opts.receiptPath), content, "utf8")
-  }
-  process.stdout.write(opts.json ? JSON.stringify(receipt, null, 2) + "\n" : formatReceiptText(receipt))
-  if (inconclusive) return 3
-  return receipt.passed ? 0 : 1
 }
 
 const main = async (): Promise<number> => {
-  const parsed = parseArgs({
-    args: process.argv.slice(2),
-    allowPositionals: true,
-    strict: true,
-    options: {
-      help: { type: "boolean", short: "h" },
-      version: { type: "boolean", short: "v" },
-      statechart: { type: "string" },
-      entry: { type: "string" },
-      machine: { type: "string", multiple: true },
-      receipt: { type: "string" },
-      strict: { type: "boolean" },
-      mermaid: { type: "boolean" },
-      json: { type: "boolean" },
-    },
-  })
-  if (parsed.values.help) {
-    process.stdout.write(HELP)
-    return 0
+  const controller = new AbortController()
+  let cancelled = false
+  const onCancel = (): void => {
+    cancelled = true
+    controller.abort()
   }
-  if (parsed.values.version) {
-    process.stdout.write(VERSION + "\n")
-    return 0
+  process.once("SIGINT", onCancel)
+  process.once("SIGTERM", onCancel)
+  try {
+    const cli = parseCliArgs(process.argv.slice(2))
+    const code = await dispatch(cli, controller.signal)
+    return cancelled ? EXIT_CANCELLED : code
+  } catch (err: unknown) {
+    if (cancelled) return EXIT_CANCELLED
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+    return EXIT_USAGE
+  } finally {
+    process.off("SIGINT", onCancel)
+    process.off("SIGTERM", onCancel)
   }
-  const [cmd, target] = parsed.positionals
-  if (cmd === "statechart") {
-    return runStatechartCmd(target, parsed.values.mermaid === true, parsed.values.json === true)
-  }
-  if (cmd === "check") {
-    return runCheckCmd(target ?? ".", {
-      statechart: parsed.values.statechart,
-      entry: parsed.values.entry,
-      machines: parsed.values.machine ?? [],
-      receiptPath: parsed.values.receipt,
-      strict: parsed.values.strict === true,
-      json: parsed.values.json === true,
-    })
-  }
-  process.stderr.write(HELP)
-  return cmd === undefined ? 0 : 2
 }
 
 main().then(
   (code) => {
     process.exitCode = code
   },
-  (error: unknown) => {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
-    process.exitCode = 2
+  (err: unknown) => {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+    process.exitCode = EXIT_USAGE
   }
 )
