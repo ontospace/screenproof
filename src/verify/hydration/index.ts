@@ -1,0 +1,425 @@
+// lemmascript-exempt(io-adapter): P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
+import { runZ3Smt2 } from "../smt"
+import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
+
+type TsModule = typeof import("typescript")
+type TsNode = import("typescript").Node
+type TsSourceFile = import("typescript").SourceFile
+
+export type HydrationFindingCode =
+  | "hydration-clock-mismatch"
+  | "hydration-locale-timezone-mismatch"
+  | "hydration-random-mismatch"
+  | "hydration-env-branch"
+  | "hydration-external-env-call"
+  | "hydration-invalid-html-nesting"
+
+export interface HydrationFinding {
+  readonly code: HydrationFindingCode
+  readonly severity: "error" | "warning"
+  readonly line: number
+  readonly message: string
+  readonly suppressed: boolean
+  readonly counterexample?: string
+}
+
+export interface HydrationOptions {
+  readonly fileName?: string
+  readonly pureHelpers?: readonly string[]
+  readonly z3Path?: string
+  readonly timeoutMs?: number
+}
+
+export interface HydrationReport {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly HydrationFinding[]
+  readonly suppressedFindings: readonly HydrationFinding[]
+  readonly smtQuery?: string
+  readonly receipts: readonly EngineReceipt[]
+  readonly trustBoundary: readonly TrustBoundaryItem[]
+}
+
+const DEFAULT_HYDRATION_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
+  {
+    surface: "Unknown external calls during render",
+    reason: "External calls are modeled as environment-indexed uninterpreted functions f(env, args), never deterministic f(x).",
+    mitigation: "Pass deterministic props from SSR loader or list verified pure functions in pureHelpers.",
+  },
+  {
+    surface: "Browser HTML parser auto-correction",
+    reason: "P3 nesting rules cover standard HTML5 content-model hazards (p/block, table/tr, nested interactive tags).",
+    mitigation: "Run browser hydration parity check for full DOM engine validation.",
+  },
+]
+
+const PURE_BUILTINS = new Set([
+  "String",
+  "Number",
+  "Boolean",
+  "Array.isArray",
+  "Object.keys",
+  "Object.values",
+  "Object.entries",
+  "JSON.stringify",
+  "Math.min",
+  "Math.max",
+  "Math.abs",
+  "Math.floor",
+  "Math.ceil",
+  "Math.round",
+  "parseInt",
+  "parseFloat",
+  "encodeURIComponent",
+])
+
+const BLOCK_INSIDE_P = new Set([
+  "div",
+  "p",
+  "ul",
+  "ol",
+  "table",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "main",
+  "aside",
+  "nav",
+  "form",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "pre",
+  "blockquote",
+])
+const INTERACTIVE_TAGS = new Set(["a", "button"])
+
+const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+const hasSuppressAttr = (ts: TsModule, node: TsNode): boolean => {
+  let cur: TsNode | undefined = node
+  while (cur !== undefined) {
+    if (ts.isJsxElement(cur)) {
+      for (const prop of cur.openingElement.attributes.properties) {
+        if (ts.isJsxAttribute(prop) && prop.name.getText() === "suppressHydrationWarning") return true
+      }
+    }
+    if (ts.isJsxSelfClosingElement(cur)) {
+      for (const prop of cur.attributes.properties) {
+        if (ts.isJsxAttribute(prop) && prop.name.getText() === "suppressHydrationWarning") return true
+      }
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+const loadTs = async (): Promise<TsModule | undefined> => {
+  try {
+    const mod = await import("typescript")
+    return (mod as { readonly default?: TsModule }).default ?? mod
+  } catch {
+    return undefined
+  }
+}
+
+interface EnvCallRecord {
+  readonly fnSymbol: string
+  readonly line: number
+  readonly code: HydrationFindingCode
+  readonly message: string
+  readonly suppressed: boolean
+}
+
+/**
+ * Emit a 2-safety SMT-LIB2 self-composition query over two environments `env_ssr` and `env_csr`.
+ * Unknown external calls are strictly indexed by environment: `(f env args)` — NEVER `(f args)`.
+ */
+const buildSelfCompositionSmt = (calls: readonly EnvCallRecord[], hasEnvBranch: boolean): string => {
+  const lines: string[] = [
+    "(set-logic UFLIA)",
+    "(declare-sort Env 0)",
+    "(declare-const env_ssr Env)",
+    "(declare-const env_csr Env)",
+    "(assert (not (= env_ssr env_csr)))",
+    "(declare-fun render_ssr () Int)",
+    "(declare-fun render_csr () Int)",
+  ]
+  const declared = new Set<string>()
+  const ssrTerms: string[] = []
+  const csrTerms: string[] = []
+  calls.forEach((c, idx) => {
+    const sym = `ext_${c.fnSymbol.replaceAll(/[^A-Za-z0-9_]/g, "_")}_${idx}`
+    if (!declared.has(sym)) {
+      declared.add(sym)
+      lines.push(`(declare-fun ${sym} (Env Int) Int)`)
+    }
+    ssrTerms.push(`(${sym} env_ssr ${idx})`)
+    csrTerms.push(`(${sym} env_csr ${idx})`)
+  })
+  if (hasEnvBranch) {
+    lines.push("(declare-fun is_browser (Env) Bool)")
+    lines.push("(assert (not (is_browser env_ssr)))")
+    lines.push("(assert (is_browser env_csr))")
+    ssrTerms.push("(ite (is_browser env_ssr) 1 0)")
+    csrTerms.push("(ite (is_browser env_csr) 1 0)")
+  }
+  const sumExpr = (terms: readonly string[]): string => {
+    if (terms.length === 0) return "0"
+    if (terms.length === 1) return terms[0]!
+    return `(+ ${terms.join(" ")})`
+  }
+  lines.push(`(assert (= render_ssr ${sumExpr(ssrTerms)}))`)
+  lines.push(`(assert (= render_csr ${sumExpr(csrTerms)}))`)
+  lines.push("(assert (not (= render_ssr render_csr)))")
+  lines.push("(check-sat)")
+  lines.push("(get-model)")
+  return `${lines.join("\n")}\n`
+}
+
+/**
+ * Verify P28 2-safety SSR ≡ CSR hydration equivalence using environment-indexed
+ * inter-procedural self-composition (`f(env, args)`), `suppressHydrationWarning`,
+ * and P3 invalid HTML nesting checks.
+ */
+export const verifyHydration = async (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => {
+  const ts = await loadTs()
+  if (ts === undefined) {
+    return {
+      ok: false,
+      proofLevel: "static-ir-proved",
+      findings: [{ code: "hydration-external-env-call", severity: "warning", line: 1, message: "TypeScript compiler package unavailable", suppressed: false }],
+      suppressedFindings: [],
+      receipts: [],
+      trustBoundary: DEFAULT_HYDRATION_TRUST_BOUNDARY,
+    }
+  }
+  const fileName = opts.fileName ?? "component.tsx"
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
+  const pureSet = new Set<string>([...PURE_BUILTINS, ...(opts.pureHelpers ?? [])])
+  const envCalls: EnvCallRecord[] = []
+  const findings: HydrationFinding[] = []
+  const suppressedFindings: HydrationFinding[] = []
+  let hasEnvBranch = false
+
+  const pushFinding = (f: HydrationFinding): void => {
+    if (f.suppressed) suppressedFindings.push(f)
+    else findings.push(f)
+  }
+
+  // Collect local pure helper names vs helper names that touch env
+  const localHelpers = new Map<string, boolean>()
+  const scanHelperBodies = (name: string, body: TsNode): void => {
+    const text = body.getText(sf)
+    const impure =
+      /\b(Date\.now|new Date|Math\.random|crypto\.randomUUID|Intl\.DateTimeFormat|toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset|typeof\s+window|typeof\s+document|window\.|document\.|localStorage|sessionStorage|navigator\.)/.test(
+        text
+      )
+    localHelpers.set(name, impure)
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) scanHelperBodies(stmt.name.text, stmt.body)
+    else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))) {
+          scanHelperBodies(d.name.text, d.initializer.body)
+        }
+      }
+    }
+  }
+
+  const visit = (node: TsNode, jsxStack: readonly string[]): void => {
+    // P3 HTML nesting checks
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const openNode = ts.isJsxElement(node) ? node.openingElement : node
+      const tag = openNode.tagName.getText(sf)
+      const parent = jsxStack[jsxStack.length - 1]
+      const line = getLine(sf, openNode)
+      if (parent === "p" && BLOCK_INSIDE_P.has(tag)) {
+        pushFinding({
+          code: "hydration-invalid-html-nesting",
+          severity: "error",
+          line,
+          suppressed: false,
+          message: `Invalid HTML nesting (P3): <${tag}> cannot be nested inside <p>; browser auto-closes <p> and breaks hydration.`,
+          counterexample: `<p><${tag} /></p> parsed as <p></p><${tag} />`,
+        })
+      }
+      if (parent === "table" && tag === "tr") {
+        pushFinding({
+          code: "hydration-invalid-html-nesting",
+          severity: "error",
+          line,
+          suppressed: false,
+          message: "Invalid HTML nesting (P3): <tr> directly inside <table> without <tbody> causes SSR/CSR tree mismatch.",
+          counterexample: "<table><tr></tr></table> parsed as <table><tbody><tr></tr></tbody></table>",
+        })
+      }
+      if (INTERACTIVE_TAGS.has(tag) && jsxStack.includes(tag)) {
+        pushFinding({
+          code: "hydration-invalid-html-nesting",
+          severity: "error",
+          line,
+          suppressed: false,
+          message: `Invalid HTML nesting (P3): nested <${tag}> inside <${tag}> is invalid HTML and diverges during hydration.`,
+        })
+      }
+      if (tag === "li" && parent !== undefined && parent !== "ul" && parent !== "ol" && parent !== "menu") {
+        pushFinding({
+          code: "hydration-invalid-html-nesting",
+          severity: "error",
+          line,
+          suppressed: false,
+          message: `Invalid HTML nesting (P3): <li> must be wrapped in <ul>, <ol>, or <menu> (found <${parent}>).`,
+        })
+      }
+      if (ts.isJsxElement(node)) {
+        const nextStack = [...jsxStack, tag]
+        for (const ch of node.children) visit(ch, nextStack)
+        return
+      }
+      return
+    }
+
+    // `typeof window` / `typeof document` / `typeof navigator` branches
+    if (ts.isTypeOfExpression(node)) {
+      const target = node.expression.getText(sf)
+      if (target === "window" || target === "document" || target === "navigator" || target === "localStorage") {
+        hasEnvBranch = true
+        const suppressed = hasSuppressAttr(ts, node)
+        pushFinding({
+          code: "hydration-env-branch",
+          severity: "error",
+          line: getLine(sf, node),
+          suppressed,
+          message: `Environment branch "typeof ${target}" diverges between SSR and CSR render passes.`,
+          counterexample: `env_ssr: typeof ${target} === "undefined" vs env_csr: "object"`,
+        })
+      }
+    }
+
+    // `new Date()` constructor
+    if (ts.isNewExpression(node)) {
+      const ctor = node.expression.getText(sf)
+      const suppressed = hasSuppressAttr(ts, node)
+      if (ctor === "Date" && node.arguments !== undefined && node.arguments.length === 0) {
+        envCalls.push({
+          fnSymbol: "Date_new",
+          line: getLine(sf, node),
+          code: "hydration-clock-mismatch",
+          message: "new Date() reads wall clock and diverges between SSR and CSR.",
+          suppressed,
+        })
+      } else if (ctor === "Intl.DateTimeFormat") {
+        envCalls.push({
+          fnSymbol: "Intl_DateTimeFormat",
+          line: getLine(sf, node),
+          code: "hydration-locale-timezone-mismatch",
+          message: "Intl.DateTimeFormat depends on host timezone/locale unless explicitly pinned.",
+          suppressed,
+        })
+      }
+    }
+
+    // Call expressions
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(sf)
+      const line = getLine(sf, node)
+      const suppressed = hasSuppressAttr(ts, node)
+      if (callee === "Date.now" || callee === "performance.now") {
+        envCalls.push({ fnSymbol: callee, line, code: "hydration-clock-mismatch", message: `${callee}() is environment-dependent and differs between SSR and CSR.`, suppressed })
+      } else if (callee === "Math.random" || callee === "crypto.randomUUID" || callee === "crypto.getRandomValues") {
+        envCalls.push({ fnSymbol: callee, line, code: "hydration-random-mismatch", message: `${callee}() produces distinct outputs on SSR vs CSR.`, suppressed })
+      } else if (/\.(toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset)$/.test(callee)) {
+        envCalls.push({
+          fnSymbol: callee,
+          line,
+          code: "hydration-locale-timezone-mismatch",
+          message: `${callee}() depends on runtime timezone/locale and mismatches across SSR/CSR.`,
+          suppressed,
+        })
+      } else if (localHelpers.get(callee) === true) {
+        envCalls.push({
+          fnSymbol: callee,
+          line,
+          code: "hydration-external-env-call",
+          message: `Inter-procedural helper "${callee}" depends on environment state (modeled as ${callee}(env, args)).`,
+          suppressed,
+        })
+      } else if (ts.isIdentifier(node.expression) && !pureSet.has(callee) && !localHelpers.has(callee) && !/^use[A-Z]/.test(callee) && !/^[A-Z]/.test(callee)) {
+        envCalls.push({
+          fnSymbol: callee,
+          line,
+          code: "hydration-external-env-call",
+          message: `Unknown external call "${callee}" modeled as environment-indexed ${callee}(env, args).`,
+          suppressed,
+        })
+      }
+    }
+
+    // Direct browser globals in render
+    if (ts.isPropertyAccessExpression(node)) {
+      const root = node.expression.getText(sf)
+      if (
+        (root === "window" || root === "document" || root === "navigator" || root === "localStorage" || root === "sessionStorage") &&
+        !(node.parent && ts.isTypeOfExpression(node.parent))
+      ) {
+        hasEnvBranch = true
+        pushFinding({
+          code: "hydration-env-branch",
+          severity: "error",
+          line: getLine(sf, node),
+          suppressed: hasSuppressAttr(ts, node),
+          message: `Direct browser global "${root}.${node.name.text}" accessed during render diverges between SSR and CSR.`,
+          counterexample: `env_ssr: ${root} undefined vs env_csr: ${root}.${node.name.text} defined`,
+        })
+      }
+    }
+
+    ts.forEachChild(node, (child) => visit(child, jsxStack))
+  }
+  visit(sf, [])
+
+  const activeEnvCalls = envCalls.filter((c) => !c.suppressed)
+  const smtQuery = buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch)
+  const receipts: EngineReceipt[] = []
+  let proofLevel: ProofLevel = "static-ir-proved"
+
+  const smtRes = await runZ3Smt2(smtQuery, {
+    logic: "UFLIA",
+    ruleId: `screenproof/hydration/${fileName}`,
+    timeoutMs: opts.timeoutMs ?? 3000,
+    ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+  })
+  if (smtRes.status === "unsat" && smtRes.receipt !== undefined) {
+    proofLevel = "smt-proved"
+    receipts.push(smtRes.receipt)
+  } else if (smtRes.status === "sat") {
+    proofLevel = "smt-proved"
+  }
+
+  for (const c of envCalls) {
+    pushFinding({
+      code: c.code,
+      severity: "error",
+      line: c.line,
+      suppressed: c.suppressed,
+      message: c.message,
+      ...(smtRes.status === "sat" && !c.suppressed ? { counterexample: `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr)` } : {}),
+    })
+  }
+
+  return {
+    ok: findings.every((f) => f.severity !== "error"),
+    proofLevel,
+    findings,
+    suppressedFindings,
+    smtQuery,
+    receipts,
+    trustBoundary: DEFAULT_HYDRATION_TRUST_BOUNDARY,
+  }
+}
