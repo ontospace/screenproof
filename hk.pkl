@@ -1,0 +1,20 @@
+amends "hk:/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    stash = "none"
+    stage = false
+    steps {
+      ["gates"] {
+        check = "bun scripts/pre-commit.ts"
+      }
+    }
+  }
+  ["post-merge"] {
+    steps {
+      ["install"] {
+        check = "bun install --frozen-lockfile"
+      }
+    }
+  }
+}

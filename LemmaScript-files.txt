@@ -1,0 +1,7 @@
+src/browser/geometry-rules.ts
+src/kernel/options-rules.ts
+src/machine-rules.ts
+src/predicates.ts
+src/statechart/rules.ts
+src/testing/prng.ts
+src/verify/audit-rules.ts

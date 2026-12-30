@@ -1,0 +1,23 @@
+# @ontoapp/screenproof — Agent Reference
+
+Zero-dependency TypeScript UI verification library with flat subpaths:
+- `@ontoapp/screenproof`: `bindUiMachine(mod, opts?)`, `InvariantViolationError`, `createReceipt`, `formatReceiptMarkdown`, `formatReceiptText`.
+- `@ontoapp/screenproof/statechart`: `verifyStatechart(chart)`, `exportStatechartMermaid(chart)`, `exportKineticGraph(chart)`.
+- `@ontoapp/screenproof/testing`: `fuzzUiMachine(mod, generators, opts?)`, `generateBoundaryWitnesses(mod, samples)`, `createFaultTransport(inner, faults)`, `checkStateProjections(render, states, opts?)`.
+- `@ontoapp/screenproof/verify` (Node/Bun): `auditJsxDirectory(dir, opts?)`, `auditBundleSecurity(assets)`, `checkLemmaScriptSubset(src)`, `synthesizePreservationHarness(path)`, `checkInvariantStrength(mod, gens, mutants, src?)`, `verifyMachineFile(path, opts)`, `verifyProject(opts)`.
+- `@ontoapp/screenproof/browser`: `auditPageGeometry(page, opts?)`, `evaluateGeometrySnapshot(snapshot, mobileMaxWidth?)`, `toPseudoLocaleText(text, "en-XA" | "ar-XB")`, `crawlStatechart(page, chart, opts?)`.
+
+## Flat Named-Export UI Machine Convention
+
+Export top-level `init`, `update`, and `invariant` (not nested inside an object-literal factory) so LemmaScript can extract them cleanly:
+- `export const init = () => ...`
+- `export const update = (state, msg) => ({ state, effects? })`
+- `export const invariant = (state): boolean => ...`
+
+Optional companion proof file: `<name>.proof.ts`.
+
+## CLI
+
+- `screenproof check [DIR] [--statechart FILE] [--entry FILE] [--machine FILE]... [--receipt PATH] [--strict] [--json]`
+- `screenproof statechart FILE [--mermaid] [--json]`
+- Exit codes: `0` pass, `1` fail, `2` usage/input error, `3` solver inconclusive/timeout.

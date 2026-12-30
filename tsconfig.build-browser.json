@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "types": []
+  },
+  "include": [
+    "src/index.ts",
+    "src/machine.ts",
+    "src/machine-rules.ts",
+    "src/predicates.ts",
+    "src/receipt.ts",
+    "src/certifying.ts",
+    "src/surface.ts",
+    "src/kernel/**/*.ts",
+    "src/config/**/*.ts",
+    "src/check/**/*.ts",
+    "src/testing/**/*.ts",
+    "src/plugins/**/*.ts",
+    "src/react/**/*.ts",
+    "src/react/**/*.tsx",
+    "src/expo/**/*.ts",
+    "src/expo/**/*.tsx",
+    "src/effect/**/*.ts",
+    "src/exact/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", "fixtures", ".claude"]
+}

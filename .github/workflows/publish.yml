@@ -1,0 +1,48 @@
+name: Publish package
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check tarball without publishing
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+      - run: bun test
+      - run: bun run pack:check
+      - name: Verify tag matches package version
+        if: github.event_name == 'push'
+        run: |
+          pkg_ver="$(node -p "require('./package.json').version")"
+          tag_ver="${GITHUB_REF_NAME#v}"
+          test "$pkg_ver" = "$tag_ver"
+      - name: Publish to npm (trusted publishing)
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        run: npm publish --access public --provenance

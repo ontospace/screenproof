@@ -1,0 +1,143 @@
+// lemmascript-exempt(io-adapter): Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
+import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
+
+export type RuleCategory = "correctness" | "policy"
+export type RuleSeverity = "off" | "warn" | "error"
+export type PresetName = "recommended" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
+export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "browser"
+
+export type OptionSchemaType = "boolean" | "number" | "string" | "array" | "object"
+
+export interface OptionPropertySchema {
+  readonly type: OptionSchemaType
+  readonly min?: number
+  readonly max?: number
+  readonly enum?: readonly (string | number | boolean)[]
+  readonly required?: boolean
+}
+
+export interface OptionSchema {
+  readonly type: "object"
+  readonly properties?: Readonly<Record<string, OptionPropertySchema>>
+  readonly additionalProperties?: boolean
+}
+
+export interface ProjectSnapshot {
+  readonly rootDir: string
+  readonly files: readonly string[]
+  readonly hasReact?: boolean
+  readonly hasEffect?: boolean
+  readonly hasExpo?: boolean
+  readonly hasExact?: boolean
+  readonly hasI18nCatalog?: boolean
+  readonly hasSsr?: boolean
+  readonly hasAiBoundary?: boolean
+  readonly hasLintPreset?: boolean
+  readonly readFile: (relPath: string) => string | undefined
+}
+
+export interface RuleDiagnostic {
+  readonly ruleId: string
+  readonly severity: RuleSeverity | "inconclusive"
+  readonly location: string
+  readonly message: string
+  readonly proofLevel: ProofLevel
+  readonly receipt?: EngineReceipt
+  readonly counterexample?: string
+  readonly replayToken?: string
+  readonly trustBoundary?: TrustBoundaryItem
+  readonly fix?: {
+    readonly description: string
+    readonly safe: boolean
+    readonly file: string
+    readonly replacement: string
+  }
+}
+
+export interface SmtCheckOptions {
+  readonly logic?: string
+  readonly timeoutMs?: number
+  readonly seed?: number
+  readonly solverVersionTag?: string
+}
+
+export interface EngineCheckResult {
+  readonly status: "unsat" | "sat" | "verified" | "proved" | "unknown" | "timeout" | "unavailable"
+  readonly model?: string
+  readonly receipt?: EngineReceipt
+  readonly reason?: string
+}
+
+export interface RuleContext {
+  readonly ruleId: string
+  readonly project: ProjectSnapshot
+  readonly engines: {
+    readonly z3TimeoutMs: number
+    readonly maxStates: number
+    readonly maxZones: number
+    readonly browserEngine: "auto" | "blood" | "chromium" | "off"
+  }
+  readonly ast: (relPath: string) => unknown
+  readonly hir: (relPath: string) => unknown
+  readonly viewIr: (relPath: string) => unknown
+  readonly smt: {
+    readonly check: (smt2: string, opts?: SmtCheckOptions) => Promise<EngineCheckResult>
+  }
+  readonly bayleaf: {
+    readonly prove: (dfySource: string, opts?: { readonly timeoutMs?: number }) => Promise<EngineCheckResult>
+  }
+  readonly interval: {
+    readonly verify: (label: string, ok: boolean, assertionCount: number) => EngineReceipt
+  }
+  readonly modelChecker: {
+    readonly record: (label: string, assertionCount: number, status?: "verified" | "inconclusive") => EngineReceipt
+  }
+  readonly dfa: {
+    readonly record: (label: string, assertionCount: number) => EngineReceipt
+  }
+  readonly browser?: {
+    readonly engine: "blood-browser" | "chromium"
+    readonly snapshot: (url: string) => Promise<unknown>
+  }
+}
+
+export interface ScreenproofRule<TOptions = Readonly<Record<string, unknown>>> {
+  readonly id: string
+  readonly title: string
+  readonly category: RuleCategory
+  readonly preset: PresetName
+  readonly defaultSeverity: RuleSeverity
+  readonly proofLevel: ProofLevel
+  readonly trustBoundary: string
+  readonly needs: readonly EngineNeed[]
+  readonly optionsSchema?: OptionSchema
+  readonly appliesTo: (project: ProjectSnapshot) => boolean
+  readonly run: (ctx: RuleContext, options: TOptions) => Promise<readonly RuleDiagnostic[]> | readonly RuleDiagnostic[]
+}
+
+export interface ScreenproofPlugin {
+  readonly name: string
+  readonly version: string
+  readonly rules: readonly ScreenproofRule[]
+}
+
+export type RuleEntry = RuleSeverity | readonly [RuleSeverity, Readonly<Record<string, unknown>>]
+
+export interface ScreenproofOverride {
+  readonly files: readonly string[]
+  readonly extends?: readonly PresetName[]
+  readonly rules?: Readonly<Record<string, RuleEntry>>
+}
+
+export interface ScreenproofConfig {
+  readonly extends?: readonly PresetName[]
+  readonly plugins?: readonly ScreenproofPlugin[]
+  readonly rules?: Readonly<Record<string, RuleEntry>>
+  readonly overrides?: readonly ScreenproofOverride[]
+  readonly engines?: {
+    readonly z3TimeoutMs?: number
+    readonly maxStates?: number
+    readonly maxZones?: number
+    readonly browserEngine?: "auto" | "blood" | "chromium" | "off"
+  }
+}

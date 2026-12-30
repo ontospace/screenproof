@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.lemmascript/
+.screenproof-cache/
+.cache/
+.claude/worktrees/
+*.tgz
+*.log
+.DS_Store

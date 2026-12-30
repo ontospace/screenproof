@@ -1,0 +1,126 @@
+{
+  "name": "@ontoapp/screenproof",
+  "version": "1.0.0",
+  "description": "Formal verification for TypeScript UIs with a plugin kernel, honest proof levels, framework adapters, companion ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
+  "license": "MIT",
+  "homepage": "https://github.com/ontospace/screenproof",
+  "packageManager": "bun@1.4.4",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.5.0",
+    "bun": ">=1.4.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ontospace/screenproof.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "bin": {
+    "screenproof": "./dist/bin/screenproof.mjs"
+  },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.mjs" },
+    "./check": { "types": "./dist/check/index.d.ts", "default": "./dist/check/index.mjs" },
+    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.mjs" },
+    "./verify": { "types": "./dist/verify/index.d.ts", "default": "./dist/verify/index.mjs" },
+    "./browser": { "types": "./dist/browser/index.d.ts", "default": "./dist/browser/index.mjs" },
+    "./plugins": { "types": "./dist/plugins/index.d.ts", "default": "./dist/plugins/index.mjs" },
+    "./eslint": { "types": "./dist/eslint/index.d.ts", "default": "./dist/eslint/index.mjs" },
+    "./react": { "types": "./dist/react/index.d.ts", "default": "./dist/react/index.mjs" },
+    "./expo": { "types": "./dist/expo/index.d.ts", "default": "./dist/expo/index.mjs" },
+    "./effect": { "types": "./dist/effect/index.d.ts", "default": "./dist/effect/index.mjs" },
+    "./exact": { "types": "./dist/exact/index.d.ts", "default": "./dist/exact/index.mjs" },
+    "./bundler": { "types": "./dist/bundler/index.d.ts", "default": "./dist/bundler/index.mjs" },
+    "./llms.txt": "./llms.txt",
+    "./README.md": "./README.md",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "assets",
+    "skill",
+    "README.md",
+    "llms.txt",
+    "LICENSE"
+  ],
+  "dependencies": {},
+  "peerDependencies": {
+    "@ontoapp/bayleaf": "^0.6.1",
+    "typescript": ">=5.4.0",
+    "@anomaly/tear": ">=0.4.0",
+    "react": ">=18.0.0",
+    "react-native": ">=0.74.0",
+    "effect": ">=3.0.0",
+    "eslint": ">=9.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@ontoapp/bayleaf": { "optional": true },
+    "typescript": { "optional": true },
+    "@anomaly/tear": { "optional": true },
+    "react": { "optional": true },
+    "react-native": { "optional": true },
+    "effect": { "optional": true },
+    "eslint": { "optional": true }
+  },
+  "devDependencies": {
+    "@anomaly/tear": "0.4.0",
+    "@ontoapp/bayleaf": "^0.6.1",
+    "@types/bun": "^1.4.4",
+    "@types/node": "^22.0.0",
+    "lemmascript": "0.6.20",
+    "lint-staged": "^17.6.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
+    "tsrs": "7.1.0",
+    "typescript": "^5.9.0"
+  },
+  "patchedDependencies": {
+    "lemmascript@0.6.20": "patches/lemmascript@0.6.20.patch"
+  },
+  "lint-staged": {
+    "*.{json,jsonc,yml,yaml,toml,html}": "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",
+    "*.{ts,tsx,mts,cts}": [
+      "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",
+      "bun scripts/check-file-size.ts"
+    ]
+  },
+  "scripts": {
+    "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then bun scripts/install-hooks.ts; fi",
+    "lint": "bun run --bun oxlint --disable-nested-config --type-aware --deny-warnings --report-unused-disable-directives .",
+    "format": "bun run --bun oxfmt --write",
+    "format:check": "bun run --bun oxfmt --check",
+    "typecheck": "bun run --bun tsrs --noEmit -p tsconfig.json",
+    "loc:check": "bun scripts/check-file-size.ts",
+    "check:ts-lemmascript": "bun scripts/check-ts-lemmascript.ts",
+    "proof:check": "bun scripts/proof-check.ts",
+    "proof:mutation": "bun scripts/proof-mutation.ts",
+    "verify": "bun scripts/verify-proofs.ts",
+    "build": "bun scripts/build.ts",
+    "test": "bun test test",
+    "pack:check": "bun scripts/pack-check.ts",
+    "check:docs": "bun scripts/check-docs.ts",
+    "check:full": "bun scripts/check.ts"
+  },
+  "keywords": [
+    "formal-verification",
+    "statechart",
+    "temporal-logic",
+    "ui-testing",
+    "react",
+    "expo",
+    "effect",
+    "exact",
+    "bayleaf",
+    "dafny",
+    "z3",
+    "eslint",
+    "oxlint",
+    "typescript",
+    "accessibility",
+    "security"
+  ]
+}
