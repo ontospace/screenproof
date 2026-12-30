@@ -6,7 +6,22 @@
   </picture>
 </p>
 
-Screenproof finds correctness, layout, security, and accessibility bugs in TypeScript UIs before you ship. It works with React, Expo and React Native, Effect UI, Exact, and plain TypeScript.
+<h3 align="center">Catch the frontend bugs your tests miss.</h3>
+
+<p align="center">
+  Find correctness, layout, security, and accessibility bugs in React, Expo, Effect UI, Exact, and plain TypeScript UIs before you ship.
+</p>
+
+```sh
+bunx screenproof check src/
+```
+
+```text
+Screenproof FAIL: src/ (3 finding(s))
+  ERROR react/lost-updates (src/CartButton.tsx:15): Direct update "setCount(count + 1)" risks lost updates under React batching; use functional updater "setCount((prev) => ...)".
+  ERROR react/async-unmount-race (src/ProfileCard.tsx:14): Async useEffect updates state without an AbortController or cancelled flag; guard against post-unmount races.
+  ERROR core/postmessage-sandbox (src/EmbedBridge.tsx:24): postMessage() uses wildcard targetOrigin "*". Specify an exact origin.
+```
 
 ## Install
 
