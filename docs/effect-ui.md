@@ -1,12 +1,12 @@
 # Effect UI
 
-`@ontoapp/screenproof/effect` verifies Effect 3.x TEA state machines and Effect 4.2 (`effect/ui`) applications without adding a hard runtime import from `effect`.
+Use `@ontoapp/screenproof/effect` to check Effect 3.x TEA state machines and Effect 4.2 (`effect/ui`) components. It doesn't import `effect` at runtime.
 
-The package declares optional peer `"effect": ">=3.0.0"`. First-class `effect/ui` verification targets Effect `>= 4.2.0`.
+The package lists `"effect": ">=3.0.0"` as an optional peer. First-class `effect/ui` checks target Effect `>= 4.2.0`.
 
-## Verify TEA machines (`verifyEffectMachine`)
+## Check a TEA state machine
 
-`verifyEffectMachine` audits `Data.TaggedEnum` state and message exhaustiveness, `Command` error-channel handling, and full Harel statechart properties. It emits a `model-checked` `EngineReceipt` when all checks pass.
+`verifyEffectMachine` checks `Data.TaggedEnum` state and message exhaustiveness, `Command` error-channel handling, and statechart reachability and recovery:
 
 ```ts
 import { verifyEffectMachine } from "@ontoapp/screenproof/effect"
@@ -31,16 +31,11 @@ const report = verifyEffectMachine({
 if (!report.ok) throw new Error(report.diagnostics.map((d) => d.message).join("\n"))
 ```
 
-## Verify Effect 4.2 `effect/ui` (`verifyEffectUi`)
+Passing runs return a `model-checked` result covering the supplied machine descriptor.
 
-`verifyEffectUi` checks six `effect/ui` surfaces using DPOR `exploreRaces` and statechart model checking:
+## Check `effect/ui` specs
 
-1. **Queries and infinite lists (`queries`).** Detects cache key collisions across parameter samples, duplicate page merges, and stale page-reset races after filter changes.
-2. **Streams (`streams`).** Verifies pause on disconnect, reconnect recovery, and terminal revocation (no reconnect after revocation).
-3. **Commands (`commands`).** Checks unhandled error tags and concurrency races for `"queue"`, `"switch"`, and single-flight modes.
-4. **Subscriptions (`subscriptions`).** Checks cleanup presence, StrictMode idempotent teardown, unmount unsubscription, and optional live `leakProbe` counts.
-5. **Retries and layers (`retries`).** Verifies `TestClock` usage, computes exact exponential backoff schedules, and checks `Layer.mergeAll` interleaving conflicts.
-6. **Schemas (`schemas`).** Runs encode/decode round-trips across samples and checks exhaustive `Schema.TaggedError` handling.
+`verifyEffectUi` checks six surfaces using race exploration and statechart model checking:
 
 ```ts
 import { verifyEffectUi } from "@ontoapp/screenproof/effect"
@@ -77,13 +72,18 @@ const report = verifyEffectUi({
 })
 ```
 
-## Convert descriptors (`fromEffectUiComponent`)
+What each section checks:
 
-Convert an `EffectUiComponentDescriptor` into a universal `UiFrameworkAdapter` with `fromEffectUiComponent(component)`.
+1. **Queries and infinite lists (`queries`).** Cache key collisions across parameter samples, duplicate page merges, and stale page-reset races after filter changes.
+2. **Streams (`streams`).** Pause on disconnect, reconnect recovery, and stopping reconnect after revocation.
+3. **Commands (`commands`).** Unhandled error tags and concurrency races for `"queue"`, `"switch"`, and single-flight modes.
+4. **Subscriptions (`subscriptions`).** Cleanup presence, StrictMode double-mount teardown, unmount unsubscribe, and optional live `leakProbe` counts.
+5. **Retries and layers (`retries`).** `TestClock` usage, exponential backoff schedules, and `Layer.mergeAll` interleaving conflicts.
+6. **Schemas (`schemas`).** Encode/decode round-trips across samples and exhaustive `Schema.TaggedError` handling.
 
 ## Headless `TestHostBridge`
 
-`createTestHostBridge` builds a deterministic headless `SurfaceDriver` for running statechart crawls and action tests without launching a browser:
+Use `createTestHostBridge` to test actions and clock advances without launching a browser:
 
 ```ts
 import { createTestHostBridge } from "@ontoapp/screenproof/effect"
@@ -97,5 +97,7 @@ const host = createTestHostBridge({
 await host.invokeAction("inc")
 await host.advanceClock?.(250)
 ```
+
+To convert an `EffectUiComponentDescriptor` into a `UiFrameworkAdapter`, call `fromEffectUiComponent(component)`.
 
 See [Proof levels](./proof-levels.md) and [Browser oracle](./browser-oracle.md).

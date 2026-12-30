@@ -1,20 +1,21 @@
 # Config and presets
 
-Configure Screenproof with one of three config files in your project root. The loader checks them in this order:
+Create a config file in your project root with `bunx screenproof init`, or write one directly. Screenproof looks for config files in this order:
 
-1. `screenproof.config.json` (zero code execution)
+1. `screenproof.config.json` (no code execution)
 2. `screenproof.config.mjs`
 3. `screenproof.config.ts`
 
-On Node `>= 22.18.0`, TypeScript configs load natively. On older Node 22 versions, Screenproof falls back to optional `typescript` transpilation. If `typescript` is not installed, use `screenproof.config.json` or `screenproof.config.mjs`.
+On Node `>= 22.18.0`, TypeScript configs load natively. On older Node 22 versions, Screenproof falls back to the optional `typescript` package to transpile the file. If `typescript` isn't installed, use `screenproof.config.json` or `screenproof.config.mjs`.
 
-## Minimal JSON config
+## JSON config
 
 ```json
 {
-  "extends": ["recommended"],
+  "extends": ["recommended", "a11yStrict"],
   "rules": {
-    "screenproof/example-rule": "error"
+    "a11y/motion-flash": "warn",
+    "react/ref-purity": "off"
   },
   "engines": {
     "z3TimeoutMs": 5000,
@@ -25,9 +26,9 @@ On Node `>= 22.18.0`, TypeScript configs load natively. On older Node 22 version
 }
 ```
 
-## Typed TypeScript config
+## TypeScript config
 
-Use `defineConfig` and `presets` from `@ontoapp/screenproof`:
+Use `defineConfig` and `presets` from `@ontoapp/screenproof` for typed config and custom plugins:
 
 ```ts
 import { defineConfig, presets } from "@ontoapp/screenproof"
@@ -35,13 +36,14 @@ import { defineConfig, presets } from "@ontoapp/screenproof"
 export default defineConfig({
   extends: [presets.recommended, presets.a11yStrict, presets.securityStrict],
   rules: {
-    "screenproof/example-rule": ["warn", { maxItems: 50 }],
+    "a11y/contrast": ["error", { algorithm: "wcag" }],
+    "react/ref-purity": "off",
   },
   overrides: [
     {
       files: ["src/legacy/**"],
       rules: {
-        "screenproof/example-rule": "off",
+        "react/ref-purity": "off",
       },
     },
   ],
@@ -54,21 +56,19 @@ export default defineConfig({
 })
 ```
 
-## Presets: correctness vs policy
+## Presets
 
-Screenproof separates universal correctness rules from opt-in policy packs.
+Screenproof separates universal correctness rules from opt-in policy packs. When no config file exists (or when you pass `--no-config`), Screenproof runs `recommended`.
 
-| Preset                   | Category    | Default without config | Purpose                                                                |
-| ------------------------ | ----------- | ---------------------- | ---------------------------------------------------------------------- |
-| `presets.recommended`    | Correctness | On                     | Universal correctness bugs (every rule with `category: "correctness"`) |
-| `presets.a11yStrict`     | Policy      | Off                    | Accessibility contrast, focus, motion, and aria-live policies          |
-| `presets.securityStrict` | Policy      | Off                    | Taint, postMessage, sanitizer, header, CSS exfil, and oCap policies    |
-| `presets.compliance`     | Policy      | Off                    | Anti-dark-pattern symmetry and consent checks                          |
-| `presets.agentic`        | Policy      | Off                    | Dual-lattice IFC, HITL precedence, and AI tool-call boundaries         |
-| `presets.performance`    | Policy      | Off                    | DOM cardinality and render-cost budgets                                |
-| `presets.all`            | Combined    | Off                    | Enables every rule across all presets                                  |
-
-When no config file exists (or `noConfig: true` is passed to `loadScreenproofConfig`), the default config is `{ extends: ["recommended"] }`.
+| Preset                   | Category    | Default | What it covers                                                                 |
+| ------------------------ | ----------- | ------- | ------------------------------------------------------------------------------ |
+| `presets.recommended`    | Correctness | On      | Core correctness and React rules (every rule with `category: "correctness"`)   |
+| `presets.a11yStrict`     | Policy      | Off     | Text expansion, zoom reflow, focus clearance, contrast, motion, and RTL        |
+| `presets.securityStrict` | Policy      | Off     | Clickjacking, PII taint, response headers, Trusted Types, globals, CSS exfil   |
+| `presets.compliance`     | Policy      | Off     | Consent symmetry, button prominence, pre-consent tracking, pricing, legal text |
+| `presets.agentic`        | Policy      | Off     | Model output isolation, approval binding, privilege limits, citations          |
+| `presets.performance`    | Policy      | Off     | Layout shift, monotonic streaming, and DOM node count budgets                  |
+| `presets.all`            | Combined    | Off     | Enables every rule across all presets                                          |
 
 ## Rule entry formats
 
@@ -77,7 +77,7 @@ Each entry in `config.rules` accepts either:
 - A severity string: `"off"`, `"warn"`, or `"error"`.
 - A tuple with rule options: `["error", { threshold: 4.5 }]`.
 
-Options are validated at runtime against the rule's `optionsSchema`. Invalid options emit `<ruleId>/invalid-options` as an error finding and skip executing that rule.
+Options are validated against the rule's `optionsSchema` before running. Invalid options emit `<ruleId>/invalid-options` as an error and skip that rule.
 
 ## Engine options
 
@@ -85,7 +85,7 @@ Options are validated at runtime against the rule's `optionsSchema`. Invalid opt
 | --------------- | --------------------- | ---------------------------------------------------- |
 | `z3TimeoutMs`   | `5000`                | Per-query timeout in milliseconds for Z3 and Bayleaf |
 | `maxStates`     | `50000`               | State limit for finite model checking                |
-| `maxZones`      | `10000`               | DBM zone limit for timed automata                    |
+| `maxZones`      | `10000`               | Zone limit for timed automata checks                 |
 | `browserEngine` | `"off"` in `runRules` | `"auto" \| "blood" \| "chromium" \| "off"`           |
 
-See [Plugins and rules](./plugins-and-rules.md) to write custom plugins and rules.
+See [Plugins and rules](./plugins-and-rules.md) to browse every rule or write a custom plugin.

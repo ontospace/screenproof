@@ -7,7 +7,7 @@ Never guess localhost ports and never download browser binaries silently.
 
 | Flag                | Behavior                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `--engine auto`     | Prefers `blood-browser` when installed; routes listed capability gaps to Chromium.                     |
+| `--engine auto`     | Prefers `blood-browser` when installed; routes unsupported features to Chromium.                       |
 | `--engine blood`    | Forces `blood-browser` over loopback CDP (pass `--allow-remote-blood` only for explicit remote hosts). |
 | `--engine chromium` | Forces Chromium (sets `CHROME_PATH` or `@e2e-dev/web` cache lookup).                                   |
 | `--strict-layout`   | Forces Chromium Blink layout parity check.                                                             |
@@ -29,5 +29,5 @@ When Chromium is required and missing, Screenproof returns `skipped-needs-chromi
 ## Crawler rollback and HTML reports
 
 - `crawlStatechart` auto-detects `Blood.checkpoint`/`Blood.restore` on `blood-browser`, falls back to reload on Chromium, and invokes `resetBackend` when mutating actions roll back.
-- Pass `--html report.html` to emit a zero-dependency, self-contained HTML replay report containing geometry findings, crawl traces, and optional base64 screenshots.
+- Pass `--html report.html` to write a self-contained HTML replay report containing geometry findings, crawl traces, and optional base64 screenshots.
 - `auditPageGeometry` checks occlusion (with scroll-into-view), touch targets, WCAG AA contrast, overlap, and horizontal overflow.

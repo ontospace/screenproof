@@ -1,10 +1,10 @@
 # Expo and React Native
 
-`@ontoapp/screenproof/expo` adapts Screenproof to React Native and Expo with zero top-level `react-native` imports. Built bundles start with `"use client";`.
+Use `@ontoapp/screenproof/expo` to connect Screenproof machines to `AppState` and check touch targets, SafeArea insets, keyboard occlusion, and overlap on mobile layouts. It doesn't import `react-native` at the top level, and built bundles start with `"use client";`.
 
-## AppState lifecycle hook
+## Bind a machine to `AppState`
 
-`useExpoScreenproofMachine` wraps `useScreenproofMachine` and dispatches typed messages when `AppState` transitions between `"active"`, `"background"`, and `"inactive"`.
+`useExpoScreenproofMachine` wraps `useScreenproofMachine` and dispatches typed messages when `AppState` moves between `"active"`, `"background"`, and `"inactive"`:
 
 ```ts
 import * as React from "react"
@@ -22,29 +22,11 @@ export const useSession = () =>
   })
 ```
 
-For non-React usage, call `createExpoAppStateAdapter(AppState, options)` directly. It tracks bounded transition history (`maxHistory`, default `50`), exposes `isForeground()` / `isBackground()`, and cleans up cleanly on `dispose()`.
+Outside React, call `createExpoAppStateAdapter(AppState, options)`. It keeps a bounded transition history (`maxHistory`, default `50`), exposes `isForeground()` and `isBackground()`, and cleans up on `dispose()`.
 
-## Touch target and SafeArea geometry verification
+## Check touch targets, SafeArea, and keyboard occlusion
 
-`verifyExpoSurfaceGeometry` checks a `SurfaceGeometrySnapshot` and returns an `ExpoGeometryReport` with an `interval-proved` `EngineReceipt` when all checks pass.
-
-Default minimums (`EXPO_MIN_TOUCH_TARGET`):
-
-| Platform  | Minimum touch target |
-| --------- | -------------------- |
-| `ios`     | `44pt`               |
-| `android` | `48dp`               |
-| `web`     | `24px`               |
-| `desktop` | `24px`               |
-
-Checks run by `verifyExpoSurfaceGeometry`:
-
-- Minimum touch target width and height (`screenproof/expo-touch-target`)
-- Control occlusion (`screenproof/expo-control-occluded`)
-- Top and bottom SafeArea insets (`screenproof/expo-safe-area-top`, `screenproof/expo-safe-area-bottom`)
-- Soft keyboard occlusion (`screenproof/expo-keyboard-occlusion`)
-- Viewport horizontal overflow (`screenproof/expo-viewport-overflow`, `screenproof/expo-control-overflow`)
-- Pairwise overlap among active controls (`screenproof/expo-control-overlap`)
+Pass a `SurfaceGeometrySnapshot` to `verifyExpoSurfaceGeometry`:
 
 ```ts
 import { verifyExpoSurfaceGeometry } from "@ontoapp/screenproof/expo"
@@ -62,9 +44,29 @@ const report = verifyExpoSurfaceGeometry({
 })
 ```
 
-## Native mobile drivers (`idb` and Maestro)
+Default minimum touch targets (`EXPO_MIN_TOUCH_TARGET`):
 
-Adapt an `idb`, Maestro, or custom transport into a `MobileSurfaceDriver` with `createMobileSurfaceDriver`:
+| Platform  | Minimum size |
+| --------- | ------------ |
+| `ios`     | `44pt`       |
+| `android` | `48dp`       |
+| `web`     | `24px`       |
+| `desktop` | `24px`       |
+
+Checks performed:
+
+- Minimum touch target width and height (`screenproof/expo-touch-target`)
+- Control occlusion (`screenproof/expo-control-occluded`)
+- Top and bottom SafeArea insets (`screenproof/expo-safe-area-top`, `screenproof/expo-safe-area-bottom`)
+- Soft keyboard occlusion (`screenproof/expo-keyboard-occlusion`)
+- Viewport horizontal overflow (`screenproof/expo-viewport-overflow`, `screenproof/expo-control-overflow`)
+- Pairwise overlap among active controls (`screenproof/expo-control-overlap`)
+
+Passing runs return an `interval-proved` result for the supplied snapshot.
+
+## Adapt `idb` or Maestro drivers
+
+Wrap an `idb`, Maestro, or custom transport into a `MobileSurfaceDriver`:
 
 ```ts
 import { createMobileSurfaceDriver } from "@ontoapp/screenproof/expo"
@@ -81,6 +83,6 @@ const geometry = await driver.verifyGeometry()
 
 ## Build-time Expo config hook
 
-To run verification at build time without injecting runtime overlays, wrap your Expo config with `withExpoScreenproof` from `@ontoapp/screenproof/bundler`.
+Wrap your Expo config with `withExpoScreenproof` from `@ontoapp/screenproof/bundler` to run checks at build time without injecting runtime overlays.
 
-See [React adapter](./react.md) and [Config and presets](./config-and-presets.md).
+See [React](./react.md) and [Config and presets](./config-and-presets.md).

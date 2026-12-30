@@ -1,24 +1,40 @@
 # Getting started
 
-`@ontoapp/screenproof` verifies TypeScript UIs with pure state machines, domain checkers, static verifiers, linter rules, and a browser geometry oracle.
-
-## Prerequisites
-
-- `node >= 22.5.0` or `bun >= 1.4.0`.
-- Optional: `z3` and `@ontoapp/bayleaf` for `smt-proved` proofs.
-- Optional: `blood-browser` or Chromium for live CDP checks.
-
-## 1. Install
+Install Screenproof and run it against an existing TypeScript UI codebase without creating a config file:
 
 ```sh
-bun add @ontoapp/screenproof
+bun add -d @ontoapp/screenproof
+bunx screenproof check src/
 ```
 
-Framework and solver peer dependencies are optional and load only when used.
+With npm, replace `bun add -d` with `npm install -D` and `bunx` with `npx`.
 
-## 2. Write a flat-export UI machine
+## Requirements
 
-Export `init`, `update`, and `invariant` at the top level of a TypeScript module. Do not wrap them inside an object-literal factory.
+- Node `>= 22.5.0` or Bun `>= 1.4.0`.
+- Optional: `z3` and `@ontoapp/bayleaf` to run solver-backed proofs.
+- Optional: `blood-browser` or Chromium to run live page checks with `screenproof crawl`.
+
+Framework and solver peer dependencies (`react`, `react-native`, `effect`, `eslint`, `@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`) are optional. Install only the ones your project uses.
+
+## 1. Run checks on an existing project
+
+```sh
+# Check source files for UI bugs
+bunx screenproof check src/
+
+# Crawl a running dev server for layout, contrast, occlusion, and focus bugs
+bunx screenproof crawl http://127.0.0.1:3000
+
+# Create a starter screenproof.config.json
+bunx screenproof init
+```
+
+Pass `--json` for full JSON output or `--agent` for compact structured output. Pass `--strict` to fail on warnings and inconclusive checks. See [CLI reference](./cli-reference.md) for every flag and exit code.
+
+## 2. Write a UI machine
+
+Export `init`, `update`, and `invariant` at the top level of a TypeScript module. Don't wrap them in an object factory; the prover reads top-level exports directly.
 
 ```ts
 // src/counter.ts
@@ -33,9 +49,9 @@ export const update = (state: CounterState, msg: CounterMsg) =>
 export const invariant = (state: CounterState): boolean => state.count >= 0 && state.count <= state.max
 ```
 
-## 3. Bind at runtime and test with fuzzing
+## 3. Check invariants at runtime and with fuzzing
 
-Use `bindUiMachine` from `@ontoapp/screenproof` to enforce `invariant` on every transition in dev or test. Pair it with `fuzzUiMachine` from `@ontoapp/screenproof/testing` for seeded property testing with delta-shrinking.
+Use `bindUiMachine` from `@ontoapp/screenproof` to check `invariant` on every dispatch in dev or test. Use `fuzzUiMachine` from `@ontoapp/screenproof/testing` to run seeded message sequences and shrink any failing input:
 
 ```ts
 import { bindUiMachine } from "@ontoapp/screenproof"
@@ -45,26 +61,31 @@ import * as counter from "./counter"
 const ui = bindUiMachine(counter, { throwOnViolation: true })
 ui.dispatch({ type: "inc" })
 
-const report = fuzzUiMachine(counter, [() => ({ type: "inc" as const }), () => ({ type: "reset" as const })], { runs: 1000, seed: 42 })
+const report = fuzzUiMachine(counter, [() => ({ type: "inc" as const }), () => ({ type: "reset" as const })], {
+  runs: 1000,
+  seed: 42,
+})
 
 if (!report.ok) {
-  throw new Error(`Counterexample found: ${report.failure?.replayToken ?? ""}`)
+  throw new Error(`Counterexample found: ${report.replayToken ?? ""}`)
 }
 ```
 
-## 4. Run the CLI
-
-Run static checks, optional statechart verification, and machine verification in one command:
+You can also run fuzzing from the CLI if the module exports `messageGenerators`, `generateMessage`, or `sampleMessages`:
 
 ```sh
-screenproof check . --machine src/counter.ts --receipt receipt.md
+bunx screenproof fuzz src/counter.ts --runs 1000 --seed 42 --twice
 ```
 
-Pass `--json` for machine-readable output. Pass `--strict` to treat warnings as errors. See [CLI reference](./cli-reference.md) for all flags and exit codes.
+## 4. Prove a machine from TypeScript source
 
-## 5. Prove directly from TypeScript source
+From the CLI:
 
-Use `proveUiMachineSource` from `@ontoapp/screenproof/verify` to lower TypeScript AST to SSA-HIR, emit Dafny, check vacuity, and prove with Bayleaf without invoking `lsc`:
+```sh
+bunx screenproof prove src/counter.ts
+```
+
+Or from TypeScript using `@ontoapp/screenproof/verify`:
 
 ```ts
 import { readFileSync } from "node:fs"
@@ -75,9 +96,11 @@ const result = await proveUiMachineSource(source, { fileName: "src/counter.ts" }
 console.log(result.status, result.level)
 ```
 
+`proveUiMachineSource` lowers the TypeScript AST to SSA-HIR, emits Dafny, checks for vacuous invariants, and proves the result with Bayleaf. It doesn't call `lsc`.
+
 ## Next steps
 
-- Understand assurance tags in [Proof levels](./proof-levels.md).
-- Configure rule packs in [Config and presets](./config-and-presets.md).
-- Add companion lint checks in [ESLint and Oxlint](./eslint-and-oxlint.md).
-- Add live geometry verification in [Browser oracle](./browser-oracle.md).
+- Understand what each check guarantees in [Proof levels](./proof-levels.md).
+- Configure presets and rule severities in [Config and presets](./config-and-presets.md).
+- Add companion lint rules in [ESLint and Oxlint](./eslint-and-oxlint.md).
+- Run live page audits in [Browser oracle](./browser-oracle.md).

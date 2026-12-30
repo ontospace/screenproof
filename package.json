@@ -71,7 +71,7 @@
       "types": "./dist/bundler/index.d.ts",
       "default": "./dist/bundler/index.mjs"
     },
-    "./llms.txt": "./llms.txt",
+    "./AGENTS.md": "./AGENTS.md",
     "./README.md": "./README.md",
     "./package.json": "./package.json"
   },
@@ -80,7 +80,7 @@
     "assets",
     "skill",
     "README.md",
-    "llms.txt",
+    "AGENTS.md",
     "LICENSE"
   ],
   "dependencies": {},

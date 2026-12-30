@@ -22,7 +22,7 @@ const CODE_SUBPATHS = [
   "@ontoapp/screenproof/bundler",
 ] as const
 
-const METADATA_SUBPATHS = ["@ontoapp/screenproof/llms.txt", "@ontoapp/screenproof/README.md", "@ontoapp/screenproof/package.json"] as const
+const METADATA_SUBPATHS = ["@ontoapp/screenproof/AGENTS.md", "@ontoapp/screenproof/README.md", "@ontoapp/screenproof/package.json"] as const
 
 interface OxlintDiagnostic {
   readonly code?: string
