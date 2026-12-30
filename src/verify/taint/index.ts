@@ -1,0 +1,395 @@
+// lemmascript-exempt(io-adapter): P19 inter-procedural PII/Secret taint-to-sink and pre-submit form barrier analyzer over TS/TSX AST.
+import type { ProofLevel } from "../../receipt"
+import {
+  DEFAULT_DECLASSIFIERS,
+  DEFAULT_SINK_MAX_RANK,
+  PUBLIC_TAINT,
+  classifyIdentifierName,
+  formatTaintSet,
+  isSensitiveTaint,
+  joinTaint,
+  matchDeclassifier,
+  maxTaintRank,
+  parseTaintAnnotation,
+  taintSetsEqual,
+  type DeclassifierSpec,
+  type TaintLabel,
+  type TaintSet,
+  type TaintSinkKind,
+} from "./lattice"
+import {
+  calleeName,
+  collectLeadingComment,
+  detectSink,
+  getLine,
+  hasInlineDeclassifyComment,
+  isFormValueAccess,
+  isFunctionNode,
+  isInPreSubmitHandler,
+  isNetworkCall,
+  resolveFnName,
+} from "./sinks"
+
+export { DEFAULT_DECLASSIFIERS, classifyIdentifierName, formatTaintSet, joinTaint, type DeclassifierSpec, type TaintLabel, type TaintSet, type TaintSinkKind } from "./lattice"
+
+export interface SourceInput {
+  readonly path: string
+  readonly code: string
+}
+
+export interface TaintAnalysisOptions {
+  readonly declassifiers?: readonly DeclassifierSpec[]
+  readonly sinkMaxRank?: Partial<Readonly<Record<TaintSinkKind, number>>>
+  readonly customSourceNames?: readonly string[]
+}
+
+export interface TaintFinding {
+  readonly code: "taint-sink-leak" | "pre-submit-form-leak"
+  readonly severity: "error"
+  readonly sink: TaintSinkKind
+  readonly sinkName: string
+  readonly taint: TaintSet
+  readonly location: string
+  readonly message: string
+  readonly trace: readonly string[]
+}
+
+export interface DeclassifiedFlow {
+  readonly declassifier: string
+  readonly auditRef: string
+  readonly taint: TaintSet
+  readonly location: string
+}
+
+export interface FunctionTaintSummary {
+  readonly name: string
+  readonly file: string
+  readonly returnTaint: TaintSet
+  readonly paramToReturn: readonly number[]
+  readonly paramToSink: readonly { readonly paramIndex: number; readonly sink: TaintSinkKind; readonly sinkName: string }[]
+}
+
+export interface TaintReport {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly TaintFinding[]
+  readonly declassifiedFlows: readonly DeclassifiedFlow[]
+  readonly functionSummaries: readonly FunctionTaintSummary[]
+}
+
+interface FnRecord {
+  readonly key: string
+  readonly name: string
+  readonly file: string
+  readonly params: readonly string[]
+  readonly node: import("typescript").FunctionLikeDeclarationBase
+  readonly sf: import("typescript").SourceFile
+  readonly preSubmitContext: boolean
+  returnTaint: TaintSet
+  paramToReturn: Set<number>
+  paramToSink: Map<string, { paramIndex: number; sink: TaintSinkKind; sinkName: string }>
+}
+
+interface EvalResult {
+  readonly taint: TaintSet
+  readonly params: Set<number>
+  readonly declassified?: boolean
+}
+
+/**
+ * Verify P19 cross-function PII/Secret taint-to-sink hygiene and pre-submit form barriers
+ * across one or more TypeScript/TSX modules using a fixed-point inter-procedural summary pass.
+ */
+export const verifyTaintHygiene = async (sources: readonly SourceInput[], options: TaintAnalysisOptions = {}): Promise<TaintReport> => {
+  const ts = await import("typescript")
+  const declassifiers = options.declassifiers ?? DEFAULT_DECLASSIFIERS
+  const sinkMaxRank = { ...DEFAULT_SINK_MAX_RANK, ...options.sinkMaxRank }
+  const customSources = new Set((options.customSourceNames ?? []).map((s) => s.toLowerCase()))
+
+  const sourceFiles = sources.map((s) => ({
+    path: s.path,
+    sf: ts.createSourceFile(s.path, s.code, ts.ScriptTarget.Latest, true, s.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS),
+  }))
+
+  const fnRecords: FnRecord[] = []
+  const fnByName = new Map<string, FnRecord[]>()
+  for (const { path, sf } of sourceFiles) {
+    const collect = (node: import("typescript").Node): void => {
+      if (isFunctionNode(ts, node)) {
+        const name = resolveFnName(ts, node)
+        const rec: FnRecord = {
+          key: `${path}:${getLine(sf, node.getStart(sf))}:${name}`,
+          name,
+          file: path,
+          params: node.parameters.map((p) => (ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf))),
+          node,
+          sf,
+          preSubmitContext: isInPreSubmitHandler(ts, node) || /^handle(Input|Change)/.test(name),
+          returnTaint: PUBLIC_TAINT,
+          paramToReturn: new Set(),
+          paramToSink: new Map(),
+        }
+        fnRecords.push(rec)
+        const list = fnByName.get(name) ?? []
+        list.push(rec)
+        fnByName.set(name, list)
+      }
+      ts.forEachChild(node, collect)
+    }
+    collect(sf)
+  }
+
+  const labelFromName = (name: string): TaintLabel | undefined => (customSources.has(name.toLowerCase()) ? { kind: "pii", tag: name } : classifyIdentifierName(name))
+
+  const findings: TaintFinding[] = []
+  const seenFindings = new Set<string>()
+  const declassifiedFlows: DeclassifiedFlow[] = []
+  const seenDeclass = new Set<string>()
+
+  const pushFinding = (f: TaintFinding): void => {
+    const key = `${f.code}|${f.location}|${f.sinkName}|${formatTaintSet(f.taint)}`
+    if (seenFindings.has(key)) return
+    seenFindings.add(key)
+    findings.push(f)
+  }
+
+  const analyzeScope = (sf: import("typescript").SourceFile, path: string, rootNode: import("typescript").Node, fnRec: FnRecord | undefined, emitFindings: boolean): boolean => {
+    let changed = false
+    const varEnv = new Map<string, TaintSet>()
+    const paramOrigins = new Map<string, Set<number>>()
+
+    if (fnRec !== undefined) {
+      for (let i = 0; i < fnRec.params.length; i += 1) {
+        const pname = fnRec.params[i]
+        if (pname === undefined) continue
+        paramOrigins.set(pname, new Set([i]))
+        const pNode = fnRec.node.parameters[i]
+        const ann = pNode !== undefined ? parseTaintAnnotation(collectLeadingComment(ts, sf, pNode)) : undefined
+        const inferred = ann ?? labelFromName(pname)
+        if (inferred !== undefined) varEnv.set(pname, [inferred])
+      }
+    }
+
+    const joinResults = (items: readonly EvalResult[]): EvalResult => {
+      let taint = PUBLIC_TAINT
+      const params = new Set<number>()
+      for (const item of items) {
+        taint = joinTaint(taint, item.taint)
+        for (const p of item.params) params.add(p)
+      }
+      return { taint, params }
+    }
+
+    const evalExpr = (expr: import("typescript").Expression): EvalResult => {
+      if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr) || ts.isAwaitExpression(expr)) {
+        return evalExpr(expr.expression)
+      }
+      if (ts.isIdentifier(expr)) {
+        const envTaint = varEnv.get(expr.text)
+        const nameLbl = envTaint === undefined ? labelFromName(expr.text) : undefined
+        return { taint: envTaint ?? (nameLbl !== undefined ? [nameLbl] : PUBLIC_TAINT), params: new Set(paramOrigins.get(expr.text) ?? []) }
+      }
+      if (isFormValueAccess(ts, expr)) return { taint: [{ kind: "pii", tag: "form-input" }], params: new Set() }
+      if (ts.isPropertyAccessExpression(expr)) {
+        const base = evalExpr(expr.expression)
+        const propLbl = labelFromName(expr.name.text)
+        return { taint: propLbl !== undefined ? joinTaint(base.taint, [propLbl]) : base.taint, params: base.params }
+      }
+      if (ts.isElementAccessExpression(expr)) {
+        const base = evalExpr(expr.expression)
+        const idx = expr.argumentExpression !== undefined && ts.isStringLiteral(expr.argumentExpression) ? labelFromName(expr.argumentExpression.text) : undefined
+        return { taint: idx !== undefined ? joinTaint(base.taint, [idx]) : base.taint, params: base.params }
+      }
+      if (ts.isTemplateExpression(expr)) return joinResults(expr.templateSpans.map((s) => evalExpr(s.expression)))
+      if (ts.isBinaryExpression(expr)) return joinResults([evalExpr(expr.left), evalExpr(expr.right)])
+      if (ts.isConditionalExpression(expr)) return joinResults([evalExpr(expr.whenTrue), evalExpr(expr.whenFalse)])
+      if (ts.isArrayLiteralExpression(expr)) return joinResults(expr.elements.map(evalExpr))
+      if (ts.isObjectLiteralExpression(expr)) {
+        const parts: EvalResult[] = []
+        for (const prop of expr.properties) {
+          if (ts.isPropertyAssignment(prop)) parts.push(evalExpr(prop.initializer))
+          else if (ts.isShorthandPropertyAssignment(prop)) parts.push(evalExpr(prop.name))
+          else if (ts.isSpreadAssignment(prop)) parts.push(evalExpr(prop.expression))
+        }
+        return joinResults(parts)
+      }
+      if (ts.isCallExpression(expr)) {
+        const name = calleeName(ts, expr.expression)
+        const shortName = name.includes(".") ? (name.split(".").pop() ?? name) : name
+        const argResults = expr.arguments.map(evalExpr)
+        const combined = joinResults(argResults)
+        const decl = matchDeclassifier(shortName, combined.taint, declassifiers) ?? matchDeclassifier(name, combined.taint, declassifiers)
+        if (decl !== undefined && isSensitiveTaint(combined.taint)) {
+          if (emitFindings) {
+            const loc = `${path}:${getLine(sf, expr.getStart(sf))}`
+            const dk = `${decl.name}|${loc}`
+            if (!seenDeclass.has(dk)) {
+              seenDeclass.add(dk)
+              declassifiedFlows.push({ declassifier: decl.name, auditRef: decl.auditRef, taint: combined.taint, location: loc })
+            }
+          }
+          return { taint: PUBLIC_TAINT, params: new Set(), declassified: true }
+        }
+        const callees = fnByName.get(shortName) ?? []
+        let outTaint = PUBLIC_TAINT
+        const outParams = new Set<number>()
+        for (const c of callees) {
+          outTaint = joinTaint(outTaint, c.returnTaint)
+          for (const pIdx of c.paramToReturn) {
+            const ar = argResults[pIdx]
+            if (ar !== undefined) {
+              outTaint = joinTaint(outTaint, ar.taint)
+              for (const p of ar.params) outParams.add(p)
+            }
+          }
+        }
+        if (callees.length === 0) {
+          if (/^(JSON\.stringify|encodeURIComponent|String|template)/.test(name)) return combined
+          const lbl = labelFromName(shortName)
+          if (lbl !== undefined) outTaint = joinTaint(outTaint, [lbl])
+        }
+        return { taint: outTaint, params: outParams }
+      }
+      return { taint: PUBLIC_TAINT, params: new Set() }
+    }
+
+    const recordAndEmit = (
+      sinkKind: TaintSinkKind,
+      sinkName: string,
+      res: EvalResult,
+      loc: string,
+      line: number,
+      trace: readonly string[],
+      inlineDecl: string | undefined
+    ): void => {
+      if (fnRec !== undefined) {
+        for (const pIdx of res.params) {
+          const sk = `${pIdx}|${sinkKind}|${sinkName}`
+          if (!fnRec.paramToSink.has(sk)) {
+            fnRec.paramToSink.set(sk, { paramIndex: pIdx, sink: sinkKind, sinkName })
+            changed = true
+          }
+        }
+      }
+      if (!emitFindings || maxTaintRank(res.taint) <= sinkMaxRank[sinkKind]) return
+      if (inlineDecl !== undefined) {
+        const dk = `${inlineDecl}|${loc}`
+        if (!seenDeclass.has(dk)) {
+          seenDeclass.add(dk)
+          declassifiedFlows.push({ declassifier: `comment:${inlineDecl}`, auditRef: inlineDecl, taint: res.taint, location: loc })
+        }
+        return
+      }
+      pushFinding({
+        code: sinkKind === "pre-submit-network" ? "pre-submit-form-leak" : "taint-sink-leak",
+        severity: "error",
+        sink: sinkKind,
+        sinkName,
+        taint: res.taint,
+        location: loc,
+        message: `${formatTaintSet(res.taint)} flows into ${sinkKind} sink "${sinkName}" without an audited declassifier.`,
+        trace: [...trace, `${sinkName}@L${line}`],
+      })
+    }
+
+    const checkSinkArgs = (node: import("typescript").CallExpression, name: string, argIndices: readonly number[], sinkKind: TaintSinkKind): void => {
+      const inlineDecl = hasInlineDeclassifyComment(sf.text, node.getStart(sf))
+      const line = getLine(sf, node.getStart(sf))
+      const loc = `${path}:${line}`
+      const shortName = name.includes(".") ? (name.split(".").pop() ?? name) : name
+      const origin = fnRec !== undefined ? `${fnRec.file}:${fnRec.name}` : path
+
+      for (const idx of argIndices) {
+        const arg = node.arguments[idx]
+        if (arg !== undefined) recordAndEmit(sinkKind, name, evalExpr(arg), loc, line, [origin], inlineDecl)
+      }
+      for (const callee of fnByName.get(shortName) ?? []) {
+        for (const ps of callee.paramToSink.values()) {
+          const arg = node.arguments[ps.paramIndex]
+          if (arg !== undefined) recordAndEmit(ps.sink, ps.sinkName, evalExpr(arg), loc, line, [origin, `${callee.name}()`], inlineDecl)
+        }
+      }
+    }
+
+    const walk = (node: import("typescript").Node): void => {
+      if (node !== rootNode && isFunctionNode(ts, node)) return
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        const res = evalExpr(node.initializer)
+        const ann = parseTaintAnnotation(collectLeadingComment(ts, sf, node.parent))
+        const nameLbl = res.declassified === true ? undefined : labelFromName(node.name.text)
+        const prev = varEnv.get(node.name.text) ?? PUBLIC_TAINT
+        let next = ann !== undefined ? joinTaint(res.taint, [ann]) : res.taint
+        if (nameLbl !== undefined) next = joinTaint(next, [nameLbl])
+        varEnv.set(node.name.text, joinTaint(prev, next))
+        if (res.params.size > 0) paramOrigins.set(node.name.text, res.params)
+      }
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const lhsName = calleeName(ts, node.left)
+        const rhs = evalExpr(node.right)
+        const line = getLine(sf, node.getStart(sf))
+        if (/^(window\.)?location(\.href|\.search|\.hash)?$/.test(lhsName)) {
+          recordAndEmit(
+            "url",
+            lhsName,
+            rhs,
+            `${path}:${line}`,
+            line,
+            [fnRec !== undefined ? `${fnRec.file}:${fnRec.name}` : path],
+            hasInlineDeclassifyComment(sf.text, node.getStart(sf))
+          )
+        } else if (ts.isIdentifier(node.left)) {
+          varEnv.set(node.left.text, joinTaint(varEnv.get(node.left.text) ?? PUBLIC_TAINT, rhs.taint))
+        }
+      }
+      if (ts.isReturnStatement(node) && node.expression !== undefined && fnRec !== undefined) {
+        const res = evalExpr(node.expression)
+        const merged = joinTaint(fnRec.returnTaint, res.taint)
+        if (!taintSetsEqual(merged, fnRec.returnTaint)) {
+          fnRec.returnTaint = merged
+          changed = true
+        }
+        for (const pIdx of res.params) {
+          if (!fnRec.paramToReturn.has(pIdx)) {
+            fnRec.paramToReturn.add(pIdx)
+            changed = true
+          }
+        }
+      }
+      if (ts.isCallExpression(node)) {
+        const name = calleeName(ts, node.expression)
+        const sink = detectSink(name)
+        if (sink !== undefined) checkSinkArgs(node, name, sink.argIndices, sink.kind)
+        if (fnRec?.preSubmitContext === true && isNetworkCall(name)) checkSinkArgs(node, name, [0, 1], "pre-submit-network")
+        if (sink === undefined && !(fnRec?.preSubmitContext === true && isNetworkCall(name))) checkSinkArgs(node, name, [], "console")
+      }
+      ts.forEachChild(node, walk)
+    }
+
+    walk(fnRec !== undefined && fnRec.node.body !== undefined ? fnRec.node.body : rootNode)
+    return changed
+  }
+
+  for (let iter = 0; iter < 6; iter += 1) {
+    let anyChanged = false
+    for (const fnRec of fnRecords) {
+      if (analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, false)) anyChanged = true
+    }
+    if (!anyChanged) break
+  }
+  for (const fnRec of fnRecords) analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, true)
+  for (const { path, sf } of sourceFiles) analyzeScope(sf, path, sf, undefined, true)
+
+  return {
+    ok: findings.length === 0,
+    proofLevel: "static-ir-proved",
+    findings,
+    declassifiedFlows,
+    functionSummaries: fnRecords.map((f) => ({
+      name: f.name,
+      file: f.file,
+      returnTaint: f.returnTaint,
+      paramToReturn: [...f.paramToReturn].sort((a, b) => a - b),
+      paramToSink: [...f.paramToSink.values()],
+    })),
+  }
+}

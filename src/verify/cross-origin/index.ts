@@ -1,0 +1,140 @@
+// lemmascript-exempt(io-adapter): P21 cross-origin verifier connecting TS AST extraction to postMessage/iframe/OAuth/WebAuthn Wave 2 checkers.
+import {
+  checkIframeSandbox,
+  checkOAuthTrace,
+  checkOriginGuard,
+  checkOutboundPostMessage,
+  checkWebAuthnTrace,
+  type IframeSpec,
+  type OAuthTraceEvent,
+  type OriginGuardCheckResult,
+  type PostMessageFinding,
+  type WebAuthnEvent,
+  type WebAuthnPolicy,
+} from "../../check/postmessage/index"
+import type { ProofLevel } from "../../receipt"
+import { extractCrossOriginFromSource } from "./extract"
+
+export interface CrossOriginSourceInput {
+  readonly path: string
+  readonly code: string
+}
+
+export interface CrossOriginOptions {
+  readonly allowedOrigins: readonly string[]
+  readonly webAuthnPolicy?: WebAuthnPolicy
+  readonly extraOAuthEvents?: readonly OAuthTraceEvent[]
+  readonly extraWebAuthnEvents?: readonly WebAuthnEvent[]
+}
+
+export interface CrossOriginFinding {
+  readonly code: PostMessageFinding["code"] | "origin-guard-spoofable" | "origin-guard-inconclusive" | "iframe-sandbox-inconclusive"
+  readonly severity: "error" | "inconclusive" | "warn"
+  readonly location: string
+  readonly message: string
+  readonly witness?: string
+}
+
+export interface CrossOriginReport {
+  readonly ok: boolean
+  readonly inconclusive: boolean
+  readonly proofLevel: ProofLevel
+  readonly guardChecks: readonly { readonly location: string; readonly result: OriginGuardCheckResult }[]
+  readonly ignoredNonWindowCalls: readonly string[]
+  readonly findings: readonly CrossOriginFinding[]
+}
+
+/**
+ * Verify P21 cross-origin security across TS/TSX sources by extracting `Window.postMessage`
+ * guards/calls (distinguishing Worker/MessagePort/BroadcastChannel), JSX `<iframe>` sandboxes,
+ * OAuth `response_type=code` PKCE traces, and WebAuthn assertion traces.
+ */
+export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput[], options: CrossOriginOptions): Promise<CrossOriginReport> => {
+  const ts = await import("typescript")
+  const findings: CrossOriginFinding[] = []
+  const guardChecks: { location: string; result: OriginGuardCheckResult }[] = []
+  const ignoredNonWindowCalls: string[] = []
+  const allOutbound: { location: string; targetOrigin: string; validatedOrigin?: boolean }[] = []
+  const allIframes: IframeSpec[] = []
+  const allOAuth: OAuthTraceEvent[] = [...(options.extraOAuthEvents ?? [])]
+  const allWebAuthn: WebAuthnEvent[] = [...(options.extraWebAuthnEvents ?? [])]
+
+  for (const src of sources) {
+    const ext = extractCrossOriginFromSource(ts, src.path, src.code)
+    ignoredNonWindowCalls.push(...ext.ignoredNonWindowCalls)
+    allOutbound.push(...ext.outboundWindowCalls)
+    allOAuth.push(...ext.oauthEvents)
+    allWebAuthn.push(...ext.webauthnEvents)
+
+    for (const guard of ext.guards) {
+      if (guard.spec === undefined) {
+        findings.push({
+          code: "origin-guard-inconclusive",
+          severity: "inconclusive",
+          location: guard.location,
+          message: guard.inconclusiveReason ?? "Origin guard could not be extracted.",
+        })
+        continue
+      }
+      const res = checkOriginGuard(guard.spec, options.allowedOrigins)
+      guardChecks.push({ location: guard.location, result: res })
+      if (res.status === "refuted") {
+        findings.push({
+          code: "origin-guard-spoofable",
+          severity: "error",
+          location: guard.location,
+          message: res.reason ?? "Origin guard accepts unauthorized origins.",
+          ...(res.witness !== undefined ? { witness: res.witness } : {}),
+        })
+      } else if (res.status === "inconclusive") {
+        findings.push({
+          code: "origin-guard-inconclusive",
+          severity: "inconclusive",
+          location: guard.location,
+          message: res.reason ?? "Origin guard check was inconclusive.",
+        })
+      }
+    }
+
+    for (const frame of ext.iframes) {
+      if (frame.spec === undefined) {
+        findings.push({
+          code: "iframe-sandbox-inconclusive",
+          severity: "inconclusive",
+          location: frame.location,
+          message: frame.inconclusiveReason ?? "iframe sandbox could not be resolved statically.",
+        })
+      } else {
+        allIframes.push(frame.spec)
+      }
+    }
+  }
+
+  for (const f of checkOutboundPostMessage(allOutbound).findings) {
+    findings.push({ code: f.code, severity: f.severity === "error" ? "error" : "warn", location: f.location, message: f.message })
+  }
+  for (const f of checkIframeSandbox(allIframes).findings) {
+    findings.push({ code: f.code, severity: f.severity === "error" ? "error" : "warn", location: f.location, message: f.message })
+  }
+  if (allOAuth.length > 0) {
+    for (const f of checkOAuthTrace(allOAuth).findings) {
+      findings.push({ code: f.code, severity: f.severity === "error" ? "error" : "warn", location: f.location, message: f.message })
+    }
+  }
+  if (allWebAuthn.length > 0 && options.webAuthnPolicy !== undefined) {
+    for (const f of checkWebAuthnTrace(allWebAuthn, options.webAuthnPolicy).findings) {
+      findings.push({ code: f.code, severity: f.severity === "error" ? "error" : "warn", location: f.location, message: f.message })
+    }
+  }
+
+  const hasError = findings.some((f) => f.severity === "error")
+  const inconclusive = findings.some((f) => f.severity === "inconclusive")
+  return {
+    ok: !hasError,
+    inconclusive,
+    proofLevel: "static-ir-proved",
+    guardChecks,
+    ignoredNonWindowCalls,
+    findings,
+  }
+}
