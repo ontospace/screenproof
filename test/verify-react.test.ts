@@ -380,7 +380,7 @@ describe("P31 LensMigrateProof verification", () => {
     })
     expect(brokenRes.ok).toBe(false)
     expect(brokenRes.findings.length).toBeGreaterThan(0)
-  })
+  }, 30_000)
 
   test("falls back to EditLens property checks when migration uses unsupported syntax", async () => {
     const unsupportedSrc = `

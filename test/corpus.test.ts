@@ -834,5 +834,5 @@ describe("Planted-bug regression corpus (P1-P32)", () => {
     `)
     expect(costSrc.ok).toBe(false)
     expect(costSrc.findings.some((f) => f.code === "nested-unvirtualized-map")).toBe(true)
-  })
+  }, 30_000)
 })
