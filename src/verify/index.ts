@@ -1,14 +1,16 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
+// lemmascript-exempt(io-adapter): Barrel for @ontoapp/screenproof/verify (Node 22 and Bun 1.4 verification engines and provers).
+export * from "./core"
+export { verifyAgentUiSource } from "./agent-ui/index"
+export { verifyCrossOrigin } from "./cross-origin/index"
+export { verifyHydration } from "./hydration/index"
+export { verifyStorageLensMigration } from "./lens/index"
+export { verifyOcapConfinement } from "./ocap/index"
+export { verifyProtoClobber } from "./proto-clobber/index"
+export { verifyReactComponent, verifyReactTree } from "./react/index"
+export { verifyRenderCostBudget, verifyRenderCostSource } from "./render-cost/index"
+export { verifySanitizerDominance } from "./sanitizer/index"
+export { extractSignalGraph, verifySignalSource } from "./signals/index"
+export { verifyTaintHygiene } from "./taint/index"
 export { auditBundleSecurity, auditJsxDirectory } from "./jsx-audit"
-export type { AuditIssue, BuiltAsset, BundleSecurityReport, JsxAuditOptions, JsxAuditReport } from "./jsx-audit"
-export {
-  checkInvariantStrength,
-  checkLemmaScriptSubset,
-  isTautologicalInvariantSource,
-  isUiMachineSource,
-  readCompanionProof,
-  synthesizePreservationHarness,
-} from "./harness"
-export type { InvariantStrengthReport, SubsetCheckResult, SynthesizedHarness } from "./harness"
+export { checkInvariantStrength, checkLemmaScriptSubset, isTautologicalInvariantSource, isUiMachineSource, readCompanionProof, synthesizePreservationHarness } from "./harness"
 export { verifyMachineFile, verifyProject } from "./runner"
-export type { MachineVerificationResult, VerifyProjectOptions } from "./runner"
