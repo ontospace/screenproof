@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Validate relative Markdown links in README.md and docs/*.md and verify brand asset integrity.
+// lemmascript-exempt(build-script): Validate relative Markdown links in README.md, AGENTS.md, and docs/*.md and verify brand asset integrity.
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 
@@ -19,7 +19,7 @@ const stripFragmentAndQuery = (href: string): string => {
 }
 
 const collectMarkdownFiles = (): readonly string[] => {
-  const files: string[] = [join(ROOT, "README.md")]
+  const files: string[] = [join(ROOT, "README.md"), join(ROOT, "AGENTS.md")]
   const docsDir = join(ROOT, "docs")
   if (!existsSync(docsDir)) return files
   const entries = readdirSync(docsDir)

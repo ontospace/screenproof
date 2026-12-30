@@ -1,4 +1,4 @@
-# Zero-`lsc` Proving Reference
+# Proving Reference (without `lsc`)
 
 Use `screenproof prove [PATH]` or `proveUiMachineSource` from `@ontoapp/screenproof/verify`.
 
@@ -8,7 +8,7 @@ Use `screenproof prove [PATH]` or `proveUiMachineSource` from `@ontoapp/screenpr
 2. **Dafny emission** (`emitDafnyFromHir`). Generates preservation and law lemmas directly from flat exports (`init`, `update`, `invariant`).
 3. **Vacuity check** (`checkDafnyVacuity`). Rejects tautological invariants and vacuous obligations before calling the solver.
 4. **Bayleaf proof** (`proveDafnyWithBayleaf`). Uses native `bayleaf` or WASM fallback with `VcCache` keying. Never runs `.NET Dafny` or `lsc`.
-5. **Receipt minting.** Mints an unforgeable `WeakMap`-backed `EngineReceipt` with `assertionCount >= 1` only when the solver returns `verified`.
+5. **Receipt recording.** Records a solver-backed `EngineReceipt` with `assertionCount >= 1` only when the solver returns `verified`.
 
 ## Flat-export UI machine convention
 
@@ -24,5 +24,5 @@ export const invariant = (state: { count: number; max: number }): boolean => sta
 ## When constructs fall outside the HIR subset
 
 Do not force unsafe assumptions or `//@ assume`.
-Run `screenproof fuzz <file> --runs 1000 --seed 1337 --twice` instead, and record `property-checked` honestly in the receipt.
+Run `screenproof fuzz <file> --runs 1000 --seed 1337 --twice` instead, and record `property-checked` in the receipt.
 Verify any emitted `sp1_...` token with `screenproof replay <token>`.

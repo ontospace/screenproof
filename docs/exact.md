@@ -1,10 +1,8 @@
 # Exact contracts
 
-`@ontoapp/screenproof/exact` parses and compiles versioned Exact `0.x` `.contract` files into Screenproof statecharts, `QF_LRA` layout specs, and `ViewNode` maps. It also adapts Exact hosts into a `SurfaceDriver`.
+Use `@ontoapp/screenproof/exact` to compile versioned Exact `0.x` `.contract` files into Screenproof statecharts, linear layout specs (`QF_LRA`), and `ViewNode` maps, or to wrap an Exact host transport as a `SurfaceDriver`.
 
 ## Compile a `.contract` file
-
-`compileExactContract` parses the source and emits compiled targets plus explicit `unmodeled` diagnostics for unknown directives. Unsupported contract versions (anything outside `0.x`) emit an `unsupported-version` error.
 
 ```ts
 import { compileExactContract } from "@ontoapp/screenproof/exact"
@@ -30,19 +28,21 @@ const compiled = compileExactContract(source)
 if (!compiled.ok) throw new Error(compiled.diagnostics.map((d) => d.message).join("\n"))
 ```
 
-Output fields on `ExactCompileResult`:
+`compileExactContract` returns:
 
-- `contract`: structured `ExactContract` AST (`contractVersion: "0.x"`).
-- `statechart`: compiled Harel `Statechart` for `verifyStatechart`.
-- `linearSpec`: compiled `QF_LRA` `LinearSpec` (viewport bounds, non-negative sizes, right-edge no-overflow constraints).
+- `contract`: parsed `ExactContract` AST (`contractVersion: "0.x"`).
+- `statechart`: compiled `Statechart` ready for `verifyStatechart`.
+- `linearSpec`: compiled `QF_LRA` `LinearSpec` (viewport bounds, non-negative sizes, right-edge overflow constraints).
 - `views`: map of state IDs to `ViewNode` trees.
-- `diagnostics` / `unmodeled`: explicit warnings and errors with line numbers.
+- `diagnostics` / `unmodeled`: warnings and errors with line numbers.
 
-Individual compiler helpers are also exported: `parseExactContract`, `compileExactToStatechart`, `compileExactToLinearSpec`, and `compileExactToViewNodes`.
+Unknown directives produce `unmodeled` diagnostics. Contract versions outside `0.x` produce an `unsupported-version` error.
 
-## `ExactTransport` driver
+You can also call the lower-level helpers directly: `parseExactContract`, `compileExactToStatechart`, `compileExactToLinearSpec`, and `compileExactToViewNodes`.
 
-Wrap an injectable `ExactTransport` supporting `tree`, `screenshot`, `tap`, `type`, `state`, `clock +<ms>`, and `clock settle` commands:
+## Wrap an Exact host transport
+
+`createExactDriver` adapts an `ExactTransport` that implements `tree`, `screenshot`, `tap`, `type`, `state`, `clock +<ms>`, and `clock settle`:
 
 ```ts
 import { createExactAdapter, createExactDriver } from "@ontoapp/screenproof/exact"

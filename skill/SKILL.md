@@ -5,7 +5,7 @@ description: Read-only agent guidance for verifying TypeScript UIs with @ontoapp
 
 # Screenproof
 
-Use `@ontoapp/screenproof` to verify TypeScript UIs with honest proof levels and explicit trust boundaries.
+Use `@ontoapp/screenproof` to verify TypeScript UIs with explicit proof levels and trust boundaries.
 This skill is read-only. Do not run commands that download browsers or guess localhost ports.
 
 ## 5-step agent loop
@@ -16,7 +16,7 @@ This skill is read-only. Do not run commands that download browsers or guess loc
 4. **Fix and replay.** Read counterexamples and `sp1_...` tokens. Verify a token with `screenproof replay <token>`. Keep changes minimal and re-run only the affected command.
 5. **Confirm live layout when needed.** Run `screenproof crawl <url> --engine auto` only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required.
 
-## Honest ProofLevel table
+## ProofLevel table
 
 Every finding and receipt claim carries one exact `ProofLevel`. Never promote a lower level to `smt-proved`.
 
@@ -77,7 +77,7 @@ Available presets: `recommended`, `a11yStrict`, `securityStrict`, and `typeAware
 
 ## Browser routing: `blood-browser` vs Chromium
 
-`--engine auto` prefers `blood-browser` when available and routes capability gaps to Chromium:
+`--engine auto` prefers `blood-browser` when available and routes unsupported browser features to Chromium:
 
 - `page-scale-factor` (`#1085`)
 - `layout-shift` (`#1086`)
@@ -99,12 +99,12 @@ Run `screenproof skill <topic>` for details:
 - `exact` — Exact `0.x` `.contract` compilation and `unmodeled` diagnostics
 - `pillars` — Verification domains across `@ontoapp/screenproof/check`
 - `browser` — Dual-engine CDP oracle, crawler rollback, HTML replay reports
-- `prove` — Zero-`lsc` TypeScript-to-HIR-to-Dafny-to-Bayleaf proving and vacuity checks
+- `prove` — TypeScript-to-HIR-to-Dafny-to-Bayleaf proving without `lsc`, plus vacuity checks
 - `ci` — Exit codes, `--profile`, `--max-files`, `--max-duration`, and receipt artifacts
 
 ## Done means
 
 - The targeted command exits `0` (or `130` only when cancelled by the user).
 - No `error` findings remain, and no `inconclusive` item is hidden under `--strict`.
-- Any `trustBoundary` item outside formal proof is stated honestly in the summary.
+- Any `trustBoundary` item outside formal proof is stated clearly in the summary.
 - Replay tokens (`sp1_...`) reproduce cleanly or are resolved with minimal edits.

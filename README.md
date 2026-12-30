@@ -24,7 +24,7 @@ Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`rea
 
 ## Quick start
 
-Run Screenproof directly on an existing codebase with no config file:
+Run Screenproof directly on an existing codebase without a config file:
 
 ```sh
 # Check source files for UI bugs
@@ -105,8 +105,8 @@ See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for preset options.
 
 Screenproof splits rules into two groups:
 
-- **Default (`recommended`)**: universal correctness bugs enabled out of the box (`core` and `react`).
-- **Opt-in policies**: stricter or opinionated rules you enable explicitly (`a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`).
+- **Default (`recommended`)**: universal correctness bugs enabled by default (`core` and `react`).
+- **Opt-in policies**: stricter rules you enable explicitly (`a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`).
 
 Enable policy presets and turn individual rules `"off"`, `"warn"`, or `"error"` in `screenproof.config.json`:
 
@@ -233,8 +233,8 @@ You can also write custom rules with `definePlugin` and `defineRule`. See [Confi
 - [Exact contracts](./docs/exact.md)
 - [Proof levels](./docs/proof-levels.md)
 - [CI and release](./docs/ci-and-release.md)
-- [llms.txt](./llms.txt)
+- [AGENTS.md](./AGENTS.md)
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT. See [LICENSE](./LICENSE).

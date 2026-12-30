@@ -1,6 +1,6 @@
 # CI Integration Reference
 
-Run `@ontoapp/screenproof` deterministically in CI with explicit caps, honest receipts, and strict exit codes.
+Run `@ontoapp/screenproof` deterministically in CI with explicit caps, clear receipts, and strict exit codes.
 
 ## Exit codes
 

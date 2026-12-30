@@ -12,7 +12,7 @@ Use `@ontoapp/screenproof/expo`. It has zero top-level imports from `react-nativ
 - Soft keyboard occlusion (`keyboardHeight`).
 - Horizontal viewport overflow (`scrollWidth <= clientWidth`).
 
-Passing runs mint an `interval-proved` `EngineReceipt`.
+Passing runs return an `interval-proved` result for the supplied snapshot.
 
 ## Lifecycle and drivers
 

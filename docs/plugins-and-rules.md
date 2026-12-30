@@ -1,97 +1,15 @@
 # Plugins and rules
 
-Extend Screenproof with declarative plugins and rules built on `@ontoapp/screenproof`. Built-in packs are exported from `@ontoapp/screenproof/plugins` (`ALL_BUILTIN_PLUGINS`), exposing **50 live rules across 7 packs**.
+Screenproof ships 50 built-in rules across 7 plugin packs (exported as `ALL_BUILTIN_PLUGINS` from `@ontoapp/screenproof/plugins`). You can inspect them from the CLI:
 
-## Built-in rule catalog (50 rules, 7 packs)
+```sh
+bunx screenproof rules --profile all
+bunx screenproof explain core/statechart
+```
 
-### `@ontoapp/screenproof/core` (17 rules, preset: `recommended`)
+## Write a custom rule
 
-| Rule ID                     | Category      | Default | Proof level        | Needs | Title                                                                  |
-| --------------------------- | ------------- | ------- | ------------------ | ----- | ---------------------------------------------------------------------- |
-| `core/statechart`           | `correctness` | `error` | `model-checked`    | —     | P1 statechart reachability, determinism, and dead-end freedom          |
-| `core/layout-overlap`       | `correctness` | `error` | `interval-proved`  | `smt` | P2 layout non-overlap and containment                                  |
-| `core/view-soundness`       | `correctness` | `error` | `static-ir-proved` | —     | P3 ViewIR state-coverage and soundness                                 |
-| `core/focus-trap`           | `correctness` | `error` | `model-checked`    | —     | P4/P16a focus graph trap and Focus-Cliff freedom                       |
-| `core/algebra-laws`         | `correctness` | `error` | `property-checked` | —     | P5 algebraic laws (idempotence, undo/redo, CRDT, collection, currency) |
-| `core/session-types`        | `correctness` | `error` | `model-checked`    | —     | P6 session type duality and deadlock freedom                           |
-| `core/routing`              | `correctness` | `error` | `static-ir-proved` | —     | P7 route round-trip, uniqueness, and auth guard coverage               |
-| `core/i18n-cldr`            | `correctness` | `error` | `static-ir-proved` | —     | P8a dynamic i18n keys, CLDR plurals, placeholders, and BiDi safety     |
-| `core/timing-dbm`           | `correctness` | `error` | `model-checked`    | —     | P9 DBM continuous-time automaton safety and deadlock freedom           |
-| `core/plasticity`           | `correctness` | `error` | `model-checked`    | —     | P10 multi-surface behavioral plasticity equivalence                    |
-| `core/postmessage-sandbox`  | `correctness` | `error` | `static-ir-proved` | —     | P21 postMessage origin checks, iframe sandbox, and OAuth safety        |
-| `core/proto-clobber`        | `correctness` | `error` | `static-ir-proved` | —     | P23 prototype pollution and DOM clobbering hygiene                     |
-| `core/sanitizer-safety`     | `correctness` | `error` | `static-ir-proved` | —     | P24a sanitizer transducer soundness and XSS sink guards                |
-| `core/hydration-proof`      | `correctness` | `error` | `static-ir-proved` | —     | P28 HydrationProof SSR/CSR determinism and valid HTML nesting          |
-| `core/signal-proof`         | `correctness` | `error` | `static-ir-proved` | —     | P29 SignalProof acyclicity, glitch freedom, and pure computed signals  |
-| `core/streaming-crash-free` | `correctness` | `error` | `model-checked`    | —     | P30a streaming partial-schema safety and SSE abort FSM                 |
-| `core/storage-lenses`       | `correctness` | `error` | `property-checked` | —     | P31 storage lens GetPut/PutGet/PutPut round-trip safety                |
-
-### `@ontoapp/screenproof/react` (7 rules, preset: `recommended`)
-
-| Rule ID                               | Category      | Default | Proof level        | Needs | Title                                                                      |
-| ------------------------------------- | ------------- | ------- | ------------------ | ----- | -------------------------------------------------------------------------- |
-| `react/lost-updates`                  | `correctness` | `error` | `static-ir-proved` | —     | P11 avoid batched lost updates with non-functional setState(state + delta) |
-| `react/async-unmount-race`            | `correctness` | `error` | `static-ir-proved` | —     | P11 guard async useEffect callbacks against post-unmount state updates     |
-| `react/strict-mode-idempotency`       | `correctness` | `error` | `static-ir-proved` | —     | P11 StrictMode double-mount effect cleanup idempotency                     |
-| `react/effect-termination`            | `correctness` | `error` | `static-ir-proved` | —     | P11 prevent unconditional useEffect self-triggering update loops           |
-| `react/ref-purity`                    | `correctness` | `warn`  | `static-ir-proved` | —     | P11 keep useRef.current reads/writes out of pure render bodies             |
-| `react/sync-external-store-stability` | `correctness` | `error` | `static-ir-proved` | —     | P11 useSyncExternalStore snapshot referential stability and SSR snapshot   |
-| `react/provider-key-composition`      | `correctness` | `error` | `static-ir-proved` | —     | P11 list key stability and provider composition hygiene                    |
-
-### `@ontoapp/screenproof/a11y-strict` (8 rules, preset: `a11yStrict`)
-
-| Rule ID                     | Category | Default | Proof level        | Needs | Title                                                                    |
-| --------------------------- | -------- | ------- | ------------------ | ----- | ------------------------------------------------------------------------ |
-| `a11y/text-expansion`       | `policy` | `error` | `static-ir-proved` | —     | P8b 40% text expansion non-clipping policy                               |
-| `a11y/reflow`               | `policy` | `error` | `static-ir-proved` | —     | P12 320px / 400% zoom reflow safety                                      |
-| `a11y/focus-not-obscured`   | `policy` | `error` | `interval-proved`  | —     | P13a Focus-Not-Obscured sticky/fixed overlay clearance                   |
-| `a11y/contrast`             | `policy` | `error` | `interval-proved`  | —     | P14 WCAG 2.1/2.2 contrast (default), opt-in APCA, and CVD non-dependence |
-| `a11y/reading-flow`         | `policy` | `error` | `static-ir-proved` | —     | P15 visual/DOM reading-flow and tab order alignment                      |
-| `a11y/aria-live-anti-storm` | `policy` | `error` | `model-checked`    | —     | P16b aria-live pre-mount persistence and anti-storm throttling           |
-| `a11y/motion-flash`         | `policy` | `error` | `static-ir-proved` | —     | P18a <= 3Hz photosensitivity flash limit and prefers-reduced-motion      |
-| `a11y/rtl-bidi`             | `policy` | `error` | `interval-proved`  | —     | P18c dir="rtl" mirroring and BiDi logical CSS properties                 |
-
-### `@ontoapp/screenproof/security-strict` (6 rules, preset: `securityStrict`)
-
-| Rule ID                           | Category | Default | Proof level        | Needs | Title                                                                      |
-| --------------------------------- | -------- | ------- | ------------------ | ----- | -------------------------------------------------------------------------- |
-| `security/incontext-clickjacking` | `policy` | `error` | `interval-proved`  | —     | P13b InContext anti-clickjacking overlay and opacity checks                |
-| `security/pii-taint`              | `policy` | `error` | `static-ir-proved` | —     | P19 PII/secret taint-to-sink hygiene and pre-submit barrier                |
-| `security/xs-leak-headers`        | `policy` | `error` | `static-ir-proved` | —     | P22 XS-Leak multi-header isolation (COOP, CORP, frame-ancestors, nosniff)  |
-| `security/trusted-types`          | `policy` | `error` | `static-ir-proved` | —     | P24b Trusted Types CSP directive and raw DOM sink avoidance                |
-| `security/ocap`                   | `policy` | `error` | `static-ir-proved` | —     | P25 object-capability confinement for ambient host globals                 |
-| `security/css-exfil`              | `policy` | `error` | `static-ir-proved` | —     | P26 CSS attribute-selector exfiltration and external url()/@import surface |
-
-### `@ontoapp/screenproof/compliance` (5 rules, preset: `compliance`)
-
-| Rule ID                                  | Category | Default | Proof level        | Needs | Title                                                               |
-| ---------------------------------------- | -------- | ------- | ------------------ | ----- | ------------------------------------------------------------------- |
-| `compliance/consent-cancel-symmetry`     | `policy` | `error` | `model-checked`    | —     | P20 consent and subscription cancellation path symmetry             |
-| `compliance/prominence-parity`           | `policy` | `error` | `interval-proved`  | —     | P20 accept/reject visual prominence parity                          |
-| `compliance/pre-consent-silence`         | `policy` | `error` | `static-ir-proved` | —     | P20 zero non-essential tracking or cookies before user consent      |
-| `compliance/zero-drip-pricing`           | `policy` | `error` | `interval-proved`  | —     | P20 zero hidden fees or drip-pricing mismatches at checkout         |
-| `compliance/critical-field-non-clipping` | `policy` | `error` | `interval-proved`  | —     | P18b critical price, fee, legal, and consent fields must never clip |
-
-### `@ontoapp/screenproof/agentic` (4 rules, preset: `agentic`)
-
-| Rule ID                       | Category | Default | Proof level        | Needs | Title                                                           |
-| ----------------------------- | -------- | ------- | ------------------ | ----- | --------------------------------------------------------------- |
-| `agentic/dual-lattice-ifc`    | `policy` | `error` | `static-ir-proved` | —     | P27 dual-lattice integrity and confidentiality IFC enforcement  |
-| `agentic/hitl-toctou`         | `policy` | `error` | `static-ir-proved` | —     | P27 HITL single-use nonce and canonical argument digest binding |
-| `agentic/monotonic-privilege` | `policy` | `error` | `static-ir-proved` | —     | P27 monotonic privilege attenuation without explicit user grant |
-| `agentic/citation-grounding`  | `policy` | `error` | `static-ir-proved` | —     | P27 citation grounding against retrieved source documents       |
-
-### `@ontoapp/screenproof/performance` (3 rules, preset: `performance`)
-
-| Rule ID                              | Category | Default | Proof level        | Needs | Title                                                                    |
-| ------------------------------------ | -------- | ------- | ------------------ | ----- | ------------------------------------------------------------------------ |
-| `performance/cls-zero`               | `policy` | `error` | `interval-proved`  | —     | P17 zero Cumulative Layout Shift (CLS = 0) and explicit media dimensions |
-| `performance/streaming-monotonicity` | `policy` | `error` | `property-checked` | —     | P30b zero-flicker monotonic streaming prefix refinement                  |
-| `performance/dom-cardinality`        | `policy` | `error` | `static-ir-proved` | —     | P32 DOM cardinality and O(N^2) nested render fan-out guard               |
-
-## Define a rule
-
-Use `defineRule` to declare rule metadata, required engines, option schema, applicability, and runner logic.
+Use `defineRule` and `definePlugin` from `@ontoapp/screenproof`:
 
 ```ts
 import { definePlugin, defineRule, presets } from "@ontoapp/screenproof"
@@ -139,7 +57,7 @@ export const customPlugin = definePlugin({
 })
 ```
 
-Register `customPlugin` in `screenproof.config.ts`:
+Register it in `screenproof.config.ts`:
 
 ```ts
 import { defineConfig, presets } from "@ontoapp/screenproof"
@@ -151,44 +69,22 @@ export default defineConfig({
 })
 ```
 
-## Declared engine needs
-
-Every rule lists its required engines in `needs`. Calling an undeclared engine method on `ctx` throws an error at runtime.
-
-Valid `EngineNeed` values:
-
-- `"ast"` — `ctx.ast(relPath)` (cached and shallow-frozen)
-- `"hir"` — `ctx.hir(relPath)` (cached and shallow-frozen)
-- `"view-ir"` — `ctx.viewIr(relPath)` (cached and shallow-frozen)
-- `"smt"` — `ctx.smt.check(smt2, opts?)` (memoized by FNV-1a digest of logic, timeout, seed, solver tag, and query)
-- `"bayleaf"` — `ctx.bayleaf.prove(dfySource, opts?)` (mints an unforgeable `EngineReceipt` on `verified` or `proved`)
-- `"interval"` — `ctx.interval.verify(label, ok, assertionCount)`
-- `"model-checker"` — `ctx.modelChecker.record(label, assertionCount, status?)`
-- `"browser"` — `ctx.browser` (present only when a browser provider is supplied)
-
-`ctx.dfa.record(label, assertionCount)` records DFA checker receipts without external solver calls.
-
-## Option schemas
-
-`optionsSchema` uses a zero-dependency JSON-Schema subset:
-
-- Property types: `"boolean"`, `"number"`, `"string"`, `"array"`, `"object"`.
-- Constraints: `min`, `max`, `enum`, `required`, and `additionalProperties`.
-
-`validateRuleOptions(schema, options)` returns string errors for missing required keys, wrong types, out-of-bounds numbers, invalid enum values, and unknown keys when `additionalProperties` is `false`.
-
-## Running rules programmatically
+## Run rules programmatically
 
 ```ts
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { runRules } from "@ontoapp/screenproof"
 import { createVerifyProviders } from "@ontoapp/screenproof/verify"
+import { customPlugin } from "./screenproof-custom-plugin"
 
+const rootDir = process.cwd()
 const receipt = await runRules({
   target: "web-app",
   project: {
-    rootDir: process.cwd(),
+    rootDir,
     files: ["src/App.tsx"],
-    readFile: (relPath) => /* read UTF-8 text */,
+    readFile: (relPath) => readFileSync(join(rootDir, relPath), "utf8"),
   },
   config: { extends: ["recommended"], plugins: [customPlugin] },
   builtInPlugins: [],
@@ -196,4 +92,117 @@ const receipt = await runRules({
 })
 ```
 
-See [Proof levels](./proof-levels.md) for how `runRules` enforces `EngineReceipt` tokens and [CLI reference](./cli-reference.md) for `screenproof rules` and `screenproof explain`.
+## Built-in rule catalog
+
+### `@ontoapp/screenproof/core` (17 rules, preset: `recommended`)
+
+| Rule ID                     | Default | Check level        | Needs | What it catches                                                                          |
+| --------------------------- | ------- | ------------------ | ----- | ---------------------------------------------------------------------------------------- |
+| `core/statechart`           | `error` | `model-checked`    | none  | Unreachable states, ambiguous transitions, dead ends, and unrecoverable error states     |
+| `core/layout-overlap`       | `error` | `interval-proved`  | `smt` | Overlapping boxes and elements that escape their container bounds                        |
+| `core/view-soundness`       | `error` | `static-ir-proved` | none  | Views that omit reachable states or reference impossible states                          |
+| `core/focus-trap`           | `error` | `model-checked`    | none  | Keyboard traps, missing focus restoration, and focus lost after unmount                  |
+| `core/algebra-laws`         | `error` | `property-checked` | none  | Broken idempotence, undo/redo, CRDT merge, filter/sort/page, and currency math laws      |
+| `core/session-types`        | `error` | `model-checked`    | none  | Deadlocks, orphaned messages, and role mismatches in client/server protocols             |
+| `core/routing`              | `error` | `static-ir-proved` | none  | Duplicate or shadowed routes, broken route round-trips, and missing auth guards          |
+| `core/i18n-cldr`            | `error` | `static-ir-proved` | none  | Missing translation keys, CLDR plurals, placeholder mismatches, raw HTML, BiDi overrides |
+| `core/timing-dbm`           | `error` | `model-checked`    | none  | Deadlocks and missed deadlines in debounces, timeouts, and retry loops                   |
+| `core/plasticity`           | `error` | `model-checked`    | none  | Behavior differences across web and mobile versions of the same flow                     |
+| `core/postmessage-sandbox`  | `error` | `static-ir-proved` | none  | Missing `event.origin` checks, unsafe `iframe` sandboxes, and OAuth redirect flaws       |
+| `core/proto-clobber`        | `error` | `static-ir-proved` | none  | Prototype pollution writes and DOM clobbering globals                                    |
+| `core/sanitizer-safety`     | `error` | `static-ir-proved` | none  | HTML and URL sinks reached without passing through a sanitizer                           |
+| `core/hydration-proof`      | `error` | `static-ir-proved` | none  | SSR/CSR hydration mismatches and invalid HTML element nesting                            |
+| `core/signal-proof`         | `error` | `static-ir-proved` | none  | Dependency cycles, update glitches, and side effects inside computed signals             |
+| `core/streaming-crash-free` | `error` | `model-checked`    | none  | Unsafe reads of partial streamed JSON and SSE aborts that keep mutating state            |
+| `core/storage-lenses`       | `error` | `property-checked` | none  | Round-trip failures in `localStorage` and IndexedDB schema migrations                    |
+
+### `@ontoapp/screenproof/react` (7 rules, preset: `recommended`)
+
+| Rule ID                               | Default | Check level        | What it catches                                                              |
+| ------------------------------------- | ------- | ------------------ | ---------------------------------------------------------------------------- |
+| `react/lost-updates`                  | `error` | `static-ir-proved` | Batched `setState` calls that read stale state instead of using an updater   |
+| `react/async-unmount-race`            | `error` | `static-ir-proved` | Async `useEffect` callbacks that update state without unmount or abort guard |
+| `react/strict-mode-idempotency`       | `error` | `static-ir-proved` | Effect setups that leak timers, listeners, or subscriptions on double-mount  |
+| `react/effect-termination`            | `error` | `static-ir-proved` | `useEffect` hooks that trigger their own dependencies in a loop              |
+| `react/ref-purity`                    | `warn`  | `static-ir-proved` | Reading or writing `useRef.current` directly during render                   |
+| `react/sync-external-store-stability` | `error` | `static-ir-proved` | Unstable `useSyncExternalStore` snapshots and missing SSR snapshot functions |
+| `react/provider-key-composition`      | `error` | `static-ir-proved` | Unstable list keys and components missing required Context providers         |
+
+### `@ontoapp/screenproof/a11y-strict` (8 rules, preset: `a11yStrict`)
+
+| Rule ID                     | Default | Check level        | What it catches                                                            |
+| --------------------------- | ------- | ------------------ | -------------------------------------------------------------------------- |
+| `a11y/text-expansion`       | `error` | `static-ir-proved` | Clipping or overflow when translated text expands by 40%                   |
+| `a11y/reflow`               | `error` | `static-ir-proved` | Horizontal scroll or broken layout at 320px width and 400% zoom            |
+| `a11y/focus-not-obscured`   | `error` | `interval-proved`  | Focused controls hidden behind sticky headers, footers, or floating bars   |
+| `a11y/contrast`             | `error` | `interval-proved`  | WCAG 2.1/2.2 contrast (default), opt-in APCA, and color-only status cues   |
+| `a11y/reading-flow`         | `error` | `static-ir-proved` | Mismatches between visual reading order, DOM order, and keyboard tab order |
+| `a11y/aria-live-anti-storm` | `error` | `model-checked`    | Unmounted live regions and rapid repeated announcements that flood readers |
+| `a11y/motion-flash`         | `error` | `static-ir-proved` | Flashes above 3 Hz and animations that ignore `prefers-reduced-motion`     |
+| `a11y/rtl-bidi`             | `error` | `interval-proved`  | Directional CSS properties that break mirroring under `dir="rtl"`          |
+
+### `@ontoapp/screenproof/security-strict` (6 rules, preset: `securityStrict`)
+
+| Rule ID                           | Default | Check level        | What it catches                                                                |
+| --------------------------------- | ------- | ------------------ | ------------------------------------------------------------------------------ |
+| `security/incontext-clickjacking` | `error` | `interval-proved`  | Transparent overlays and click targets vulnerable to clickjacking              |
+| `security/pii-taint`              | `error` | `static-ir-proved` | PII or secrets flowing into logs, URLs, analytics, or unguarded storage        |
+| `security/xs-leak-headers`        | `error` | `static-ir-proved` | Missing `COOP`, `CORP`, `frame-ancestors`, or `nosniff` response headers       |
+| `security/trusted-types`          | `error` | `static-ir-proved` | Missing Trusted Types CSP directives and raw DOM injection sinks               |
+| `security/ocap`                   | `error` | `static-ir-proved` | Untrusted modules accessing ambient browser globals like `fetch` or `document` |
+| `security/css-exfil`              | `error` | `static-ir-proved` | CSS attribute selectors paired with external `url()` or `@import` calls        |
+
+### `@ontoapp/screenproof/compliance` (5 rules, preset: `compliance`)
+
+| Rule ID                                  | Default | Check level        | What it catches                                                                 |
+| ---------------------------------------- | ------- | ------------------ | ------------------------------------------------------------------------------- |
+| `compliance/consent-cancel-symmetry`     | `error` | `model-checked`    | Cancellation or opt-out paths that take more steps than signup or consent       |
+| `compliance/prominence-parity`           | `error` | `interval-proved`  | Accept buttons made more prominent in size or contrast than reject buttons      |
+| `compliance/pre-consent-silence`         | `error` | `static-ir-proved` | Tracking requests or non-essential cookies fired before the user grants consent |
+| `compliance/zero-drip-pricing`           | `error` | `interval-proved`  | Mandatory fees added late in checkout instead of shown upfront                  |
+| `compliance/critical-field-non-clipping` | `error` | `interval-proved`  | Prices, fees, legal terms, or consent text clipped or truncated on screen       |
+
+### `@ontoapp/screenproof/agentic` (4 rules, preset: `agentic`)
+
+| Rule ID                       | Default | Check level        | What it catches                                                              |
+| ----------------------------- | ------- | ------------------ | ---------------------------------------------------------------------------- |
+| `agentic/dual-lattice-ifc`    | `error` | `static-ir-proved` | Untrusted model or tool output flowing directly into sensitive actions       |
+| `agentic/hitl-toctou`         | `error` | `static-ir-proved` | Approved tool calls whose arguments change between approval and execution    |
+| `agentic/monotonic-privilege` | `error` | `static-ir-proved` | Agent flows that gain permissions without an explicit user grant             |
+| `agentic/citation-grounding`  | `error` | `static-ir-proved` | Claims or citations shown to users without matching retrieved source records |
+
+### `@ontoapp/screenproof/performance` (3 rules, preset: `performance`)
+
+| Rule ID                              | Default | Check level        | What it catches                                                         |
+| ------------------------------------ | ------- | ------------------ | ----------------------------------------------------------------------- |
+| `performance/cls-zero`               | `error` | `interval-proved`  | Layout shifts and images or embeds without explicit width and height    |
+| `performance/streaming-monotonicity` | `error` | `property-checked` | Streamed output that reorders or removes previously rendered items      |
+| `performance/dom-cardinality`        | `error` | `static-ir-proved` | Unvirtualized lists and nested render loops that blow up DOM node count |
+
+## Declared engine needs
+
+List every engine a custom rule uses in `needs`. Calling an undeclared method on `ctx` throws at runtime.
+
+Valid values for `needs`:
+
+- `"ast"` — `ctx.ast(relPath)` (cached and shallow-frozen)
+- `"hir"` — `ctx.hir(relPath)` (cached and shallow-frozen)
+- `"view-ir"` — `ctx.viewIr(relPath)` (cached and shallow-frozen)
+- `"smt"` — `ctx.smt.check(smt2, opts?)` (memoized by digest of logic, timeout, seed, solver tag, and query)
+- `"bayleaf"` — `ctx.bayleaf.prove(dfySource, opts?)` (records a solver result when `verified` or `proved`)
+- `"interval"` — `ctx.interval.verify(label, ok, assertionCount)`
+- `"model-checker"` — `ctx.modelChecker.record(label, assertionCount, status?)`
+- `"browser"` — `ctx.browser` (present only when a browser provider is supplied)
+
+`ctx.dfa.record(label, assertionCount)` records finite-automaton check results without calling an external solver.
+
+## Option schemas
+
+`optionsSchema` supports a small JSON-Schema subset without extra packages:
+
+- Property types: `"boolean"`, `"number"`, `"string"`, `"array"`, `"object"`.
+- Constraints: `min`, `max`, `enum`, `required`, and `additionalProperties`.
+
+`validateRuleOptions(schema, options)` returns string errors for missing required keys, wrong types, out-of-range numbers, invalid enum values, and unknown keys when `additionalProperties` is `false`.
+
+See [Proof levels](./proof-levels.md) for how solver checks back `smt-proved` claims, and [CLI reference](./cli-reference.md) for `screenproof rules` and `screenproof explain`.

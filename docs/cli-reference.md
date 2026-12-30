@@ -2,8 +2,6 @@
 
 The `screenproof` binary runs on Node `>= 22.5.0` and Bun `>= 1.4.0`.
 
-## Usage
-
 ```sh
 screenproof check [PATH] [options]
 screenproof prove [PATH] [options]
@@ -23,13 +21,13 @@ screenproof --help | --version
 
 | Command                 | Description                                                                                                                                                          |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check [PATH]`          | Run project verification on `PATH` (defaults to `.`) and emit a `VerificationReceipt`.                                                                               |
-| `prove [PATH]`          | Prove flat-export UI machines (`init`/`update`/`invariant`) through the TypeScript -> HIR -> Dafny -> Bayleaf pipeline.                                              |
-| `fuzz [PATH]`           | Run seeded invariant fuzzing on a UI machine module exporting `messageGenerators`, `generateMessage`, or `sampleMessages`.                                           |
-| `diff <git-ref> [PATH]` | Diff changed files since `<git-ref>`, or compare a statechart JSON file against `<git-ref>`.                                                                         |
-| `statechart [PATH]`     | Verify a statechart JSON file or export a Mermaid state diagram (`--mermaid`).                                                                                       |
-| `crawl <url>`           | Run the live DOM geometry oracle and optional statechart crawl against an explicit `http(s)://` URL.                                                                 |
-| `replay <token>`        | Decode and validate a fuzz/race replay token.                                                                                                                        |
+| `check [PATH]`          | Check a project directory (defaults to `.`) and print or write a `VerificationReceipt`.                                                                              |
+| `prove [PATH]`          | Prove top-level UI machines (`init`, `update`, `invariant`) through the TypeScript -> HIR -> Dafny -> Bayleaf pipeline.                                              |
+| `fuzz [PATH]`           | Run seeded fuzzing on a UI machine module exporting `messageGenerators`, `generateMessage`, or `sampleMessages`.                                                     |
+| `diff <git-ref> [PATH]` | List files changed since `<git-ref>`, or compare a statechart JSON file against `<git-ref>`.                                                                         |
+| `statechart [PATH]`     | Verify a statechart JSON file or print a Mermaid state diagram (`--mermaid`).                                                                                        |
+| `crawl <url>`           | Audit live layout geometry and optionally crawl a statechart against an explicit `http://` or `https://` URL.                                                        |
+| `replay <token>`        | Decode and validate a fuzz or race replay token (`sp1_...`).                                                                                                         |
 | `rules`                 | List built-in rules filtered by `--profile` (`fast`, `standard`, `strict`, or `all`).                                                                                |
 | `explain <rule-id>`     | Print metadata, proof level, required engines, trust boundary, and remediation for one rule ID.                                                                      |
 | `init [PATH]`           | Create a starter `screenproof.config.json` (supports `--dry-run`).                                                                                                   |
@@ -42,10 +40,10 @@ screenproof --help | --version
 | `--config <file>`      |       | string              | Path to `screenproof.config.{json,mjs,ts}`                                          |
 | `--no-config`          |       | boolean             | Ignore local config and use recommended defaults                                    |
 | `--profile <name>`     |       | string              | `fast` \| `standard` \| `strict` \| `all` (default: `standard`)                     |
-| `--json`               |       | boolean             | Emit machine-readable JSON output                                                   |
-| `--agent`              |       | boolean             | Emit compact structured agent output                                                |
+| `--json`               |       | boolean             | Print machine-readable JSON output                                                  |
+| `--agent`              |       | boolean             | Print compact structured agent output                                               |
 | `--receipt <file>`     |       | string              | Write `VerificationReceipt` to disk (`.md` writes Markdown; otherwise JSON)         |
-| `--html <file>`        |       | string              | Write self-contained HTML replay report                                             |
+| `--html <file>`        |       | string              | Write a self-contained HTML replay report                                           |
 | `--strict`             |       | boolean             | Fail on warnings; exit `2` if Chromium is missing; exit `3` on inconclusive or caps |
 | `--fix`                |       | boolean             | Apply safe auto-fixes when available                                                |
 | `--dry-run`            |       | boolean             | Preview changes without modifying files                                             |
@@ -57,8 +55,8 @@ screenproof --help | --version
 | `--max-duration <ms>`  |       | positive int        | Cap wall-clock run duration in milliseconds                                         |
 | `--runs <n>`           |       | positive int        | Number of fuzz runs (default: `1000`)                                               |
 | `--seed <n>`           |       | int                 | Deterministic PRNG seed (default: `1337`)                                           |
-| `--twice`              |       | boolean             | Execute twice and verify deterministic reproducibility                              |
-| `--mermaid`            |       | boolean             | Export statechart as Mermaid diagram                                                |
+| `--twice`              |       | boolean             | Execute twice and check deterministic reproducibility                               |
+| `--mermaid`            |       | boolean             | Export statechart as a Mermaid diagram                                              |
 | `--since <ref>`        |       | string              | Baseline git ref for diff scoping                                                   |
 | `--statechart <file>`  |       | string              | Statechart JSON file for `check`, `diff`, or `crawl`                                |
 | `--entry <file>`       |       | string              | Entry HTML/JSX file for JSX audit                                                   |

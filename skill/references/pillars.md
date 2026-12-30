@@ -1,6 +1,6 @@
 # Verification Pillars Reference
 
-`@ontoapp/screenproof/check` is zero-dependency and portable across browser, Worker, Bun, and Node.
+`@ontoapp/screenproof/check` has no external runtime dependencies and works in browsers, Workers, Bun, and Node.
 
 ## Core domains
 
