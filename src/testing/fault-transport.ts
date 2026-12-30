@@ -1,4 +1,6 @@
-// lemmascript-exempt(test-harness): Prototype module kept or replaced in Waves 2-5.
+// lemmascript-exempt(test-harness): Deterministic zero-dep fault-injection transport adapter and shared error classes.
+import { nextPrngState, normalizeSeed, prngIndex } from "./prng"
+
 /** Minimal request/response transport contract for fault injection. */
 export interface TransportAdapter<Req = unknown, Res = unknown> {
   readonly send: (request: Req) => Promise<Res>
@@ -14,6 +16,14 @@ export type FaultSpec =
   | { readonly kind: "reorderResponses"; readonly firstCall: number; readonly secondCall: number }
   | { readonly kind: "websocketClose"; readonly code: 1006 | 1012; readonly onCall: number }
   | { readonly kind: "storageQuotaError"; readonly onWrite: number }
+
+/** Seeded probabilistic options for `createFaultTransport`. */
+export interface FaultTransportOptions {
+  readonly seed?: number
+  readonly dropRate?: number
+  readonly failRate?: number
+  readonly failStatus?: number
+}
 
 /** Error thrown when a simulated `dropReplyAfterCommit` fault drops a committed response. */
 export class DroppedReplyError extends Error {
@@ -57,14 +67,27 @@ export interface FaultTransport<Req = unknown, Res = unknown> extends TransportA
   readonly reset: () => void
 }
 
+/** Create a deterministic seeded Bernoulli predicate from a PRNG seed. */
+export const makeSeededRoll = (seed: number): ((rate: number) => boolean) => {
+  let state = normalizeSeed(Math.trunc(seed))
+  return (rate: number): boolean => {
+    if (rate <= 0) return false
+    if (rate >= 1) return true
+    state = nextPrngState(state)
+    return prngIndex(state, 10_000) < Math.round(rate * 10_000)
+  }
+}
+
 /** Wrap a transport adapter with deterministic fault injection for testing recovery and offline flows. */
 export const createFaultTransport = <Req = unknown, Res = unknown>(
   inner: TransportAdapter<Req, Res>,
-  faults: readonly FaultSpec[]
+  faults: readonly FaultSpec[],
+  options: FaultTransportOptions = {}
 ): FaultTransport<Req, Res> => {
   let calls = 0
   let writes = 0
   const events: FaultEvent[] = []
+  let roll = makeSeededRoll(options.seed ?? 1337)
   const held = new Map<number, { resolve: (val: Res) => void; reject: (err: unknown) => void; value?: Res; err?: unknown }>()
 
   const findFault = <K extends FaultSpec["kind"]>(kind: K): Extract<FaultSpec, { kind: K }> | undefined =>
@@ -88,6 +111,17 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
 
     const dropFault = findFault("dropReplyAfterCommit")
     if (dropFault && dropFault.onCall === idx) {
+      await inner.send(request)
+      events.push({ callIndex: idx, faultApplied: "dropReplyAfterCommit" })
+      throw new DroppedReplyError(idx)
+    }
+
+    if (options.failRate !== undefined && roll(options.failRate)) {
+      events.push({ callIndex: idx, faultApplied: "failWithStatus" })
+      throw new InjectedStatusError(options.failStatus ?? 503)
+    }
+
+    if (options.dropRate !== undefined && roll(options.dropRate)) {
       await inner.send(request)
       events.push({ callIndex: idx, faultApplied: "dropReplyAfterCommit" })
       throw new DroppedReplyError(idx)
@@ -144,6 +178,7 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
       writes = 0
       events.length = 0
       held.clear()
+      roll = makeSeededRoll(options.seed ?? 1337)
     },
   }
 }
