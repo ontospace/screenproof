@@ -1,13 +1,12 @@
 # @ontoapp/screenproof — Agent Reference
 
-Zero-dependency formal verification toolkit for TypeScript UIs.
+Formal verification toolkit for TypeScript UIs.
 
 ## Package facts
 
 - Name: `@ontoapp/screenproof`
 - Repository: `https://github.com/ontospace/screenproof`
 - Engines: `node >= 22.5.0`, `bun >= 1.4.0`
-- Runtime dependencies: none (`{}`)
 - Optional peers: `@ontoapp/bayleaf ^0.6.1`, `typescript >= 5.4.0`, `@anomaly/tear >= 0.4.0`, `react >= 18.0.0`, `react-native >= 0.74.0`, `effect >= 3.0.0` (`effect/ui` verification targets `effect >= 4.2.0`), `eslint >= 9.0.0`
 
 ## Subpaths (12)

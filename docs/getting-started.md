@@ -14,7 +14,7 @@
 bun add @ontoapp/screenproof
 ```
 
-The package declares zero runtime dependencies. Framework and solver peers are optional and load only when used.
+Framework and solver peer dependencies are optional and load only when used.
 
 ## 2. Write a flat-export UI machine
 
