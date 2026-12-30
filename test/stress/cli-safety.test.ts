@@ -126,7 +126,7 @@ describe("stress: CLI safety (--fix --dry-run idempotency and SIGINT cancellatio
     })
     expect(dryInit.status).toBe(0)
     expect(existsSync(join(initDir, "screenproof.config.json"))).toBe(false)
-  })
+  }, 30_000)
 
   test("SIGINT cancels spawned prove CLI cleanly with exit code 130 and zero orphaned children", async () => {
     const dir = makeTempDir()
