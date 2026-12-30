@@ -220,190 +220,207 @@ describe("dual-engine pure-CDP browser oracle", () => {
     await expect(launchBrowser({ engine: "blood", host: "0.0.0.0" })).rejects.toThrow("allowRemoteBlood")
   })
 
+  const hasBlood = findBloodBrowserBinary() !== undefined
+  const hasChromium = findChromiumBinary() !== undefined
+
   test("finds installed blood-browser and Chromium binaries", () => {
-    expect(findBloodBrowserBinary()).toBeDefined()
-    expect(findChromiumBinary()).toBeDefined()
+    if (process.env.CI !== "true") {
+      expect(findBloodBrowserBinary()).toBeDefined()
+      expect(findChromiumBinary()).toBeDefined()
+    }
   })
 
-  test("blood-browser: ephemeral port, oklch contrast, occlusion, focus cliff, checkpoint/restore + resetBackend, and clean teardown", async () => {
-    const session = expectReady(await launchBrowser({ engine: "blood" }))
-    const pid = session.pid
-    const userDataDir = session.userDataDir
-    try {
-      expect(session.engine).toBe("blood-browser")
-      expect(session.host).toBe("127.0.0.1")
-      expect(session.port).toBeGreaterThan(0)
-      expect(session.capabilities.computedStyleForNode).toBe(true)
-      expect(session.capabilities.bloodCheckpoint).toBe(true)
-      expect(session.capabilities.domSnapshot).toBe(false)
-      expect(session.capabilities.pageScaleFactor).toBe(false)
-      expect(session.capabilities.visionDeficiency).toBe(false)
+  test.skipIf(!hasBlood)(
+    "blood-browser: ephemeral port, oklch contrast, occlusion, focus cliff, checkpoint/restore + resetBackend, and clean teardown",
+    async () => {
+      const session = expectReady(await launchBrowser({ engine: "blood" }))
+      const pid = session.pid
+      const userDataDir = session.userDataDir
+      try {
+        expect(session.engine).toBe("blood-browser")
+        expect(session.host).toBe("127.0.0.1")
+        expect(session.port).toBeGreaterThan(0)
+        expect(session.capabilities.computedStyleForNode).toBe(true)
+        expect(session.capabilities.bloodCheckpoint).toBe(true)
+        expect(session.capabilities.domSnapshot).toBe(false)
+        expect(session.capabilities.pageScaleFactor).toBe(false)
+        expect(session.capabilities.visionDeficiency).toBe(false)
 
-      await session.page.setViewport(390, 844, 1)
-      await session.page.navigate(`${baseUrl}/`)
+        await session.page.setViewport(390, 844, 1)
+        await session.page.navigate(`${baseUrl}/`)
 
-      const geo = await auditPageGeometry(session.page)
-      expect(geo.ok).toBe(false)
-      expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "low-oklch")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "good-srgb")).toBe(false)
-      expect(geo.issues.some((i) => i.code === "occluded-control" && i.selector === "occluded-btn")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "small-touch-target" && i.selector === "tiny-btn")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "horizontal-overflow")).toBe(true)
+        const geo = await auditPageGeometry(session.page)
+        expect(geo.ok).toBe(false)
+        expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "low-oklch")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "good-srgb")).toBe(false)
+        expect(geo.issues.some((i) => i.code === "occluded-control" && i.selector === "occluded-btn")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "small-touch-target" && i.selector === "tiny-btn")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "horizontal-overflow")).toBe(true)
 
-      const focusObscured = await auditFocusNotObscured(session.page)
-      expect(focusObscured.checkedCount).toBeGreaterThan(0)
+        const focusObscured = await auditFocusNotObscured(session.page)
+        expect(focusObscured.checkedCount).toBeGreaterThan(0)
 
-      const cliff = await auditFocusCliff(session.page, {
-        openSelector: "#open-modal",
-        closeSelector: "#close-modal",
-        expectedReturnSelector: '[data-action="open-modal"]',
-      })
-      expect(cliff.cliffDetected).toBe(true)
-      expect(cliff.ok).toBe(false)
+        const cliff = await auditFocusCliff(session.page, {
+          openSelector: "#open-modal",
+          closeSelector: "#close-modal",
+          expectedReturnSelector: '[data-action="open-modal"]',
+        })
+        expect(cliff.cliffDetected).toBe(true)
+        expect(cliff.ok).toBe(false)
 
-      const cls = await auditClsPairedState(
-        session.page,
-        async () => {
-          await session.page.evaluate<void>(`document.getElementById("cls-target").style.height = "110px"`)
-        },
-        ["#cls-target"]
+        const cls = await auditClsPairedState(
+          session.page,
+          async () => {
+            await session.page.evaluate<void>(`document.getElementById("cls-target").style.height = "110px"`)
+          },
+          ["#cls-target"]
+        )
+        expect(cls.ok).toBe(false)
+        expect(cls.shiftedIds).toContain("#cls-target")
+
+        const pseudo = await applyPseudoLocale(session.page, "en-XA")
+        expect(pseudo.testOnly).toBe(true)
+        expect(pseudo.updatedNodes).toBeGreaterThan(0)
+      } finally {
+        await session.close()
+      }
+      expect(existsSync(userDataDir)).toBe(false)
+      if (pid !== undefined) {
+        expect(isPidAlive(pid)).toBe(false)
+      }
+    },
+    30_000
+  )
+
+  test.skipIf(!hasBlood)(
+    "blood-browser: Blood.checkpoint/restore + resetBackend() restores DOM and resets backend state",
+    async () => {
+      const session = expectReady(await launchBrowser({ engine: "blood" }))
+      const pid = session.pid
+      const userDataDir = session.userDataDir
+      try {
+        expect(session.capabilities.bloodCheckpoint).toBe(true)
+        backendCounter = 0
+        let backendResets = 0
+        await session.page.navigate(`${baseUrl}/stateful`)
+        const crawl = await crawlStatechart(session.page, testChart, {
+          useCheckpoint: session.capabilities.bloodCheckpoint,
+          rollbackBetweenActions: true,
+          mutatingActions: ["increment"],
+          auditGeometry: false,
+          resetBackend: async () => {
+            backendResets += 1
+            backendCounter = 0
+          },
+        })
+        expect(crawl.rollbackMode).toBe("blood-checkpoint")
+        expect(crawl.checkpointCount).toBe(1)
+        expect(crawl.restoreCount).toBe(2)
+        expect(crawl.backendResetCount).toBe(1)
+        expect(backendResets).toBe(1)
+        expect(crawl.visitedActions).toEqual(["increment", "inspect"])
+        expect(crawl.missingDomActions).toEqual(["ghost"])
+        const restoredCount = await session.page.evaluate<string>(`document.getElementById("count").textContent`)
+        expect(restoredCount).toBe("0")
+      } finally {
+        await session.close()
+      }
+      expect(existsSync(userDataDir)).toBe(false)
+      if (pid !== undefined) {
+        expect(isPidAlive(pid)).toBe(false)
+      }
+    },
+    30_000
+  )
+
+  test.skipIf(!hasChromium)(
+    "chromium: gap routing, oklch contrast, reload fallback, headers, HTML report, and clean teardown",
+    async () => {
+      const session = expectReady(
+        await launchBrowser({
+          engine: "auto",
+          strictLayout: true,
+          requiredGaps: ["page-scale-factor", "vision-deficiency", "dom-snapshot"],
+        })
       )
-      expect(cls.ok).toBe(false)
-      expect(cls.shiftedIds).toContain("#cls-target")
+      const pid = session.pid
+      const userDataDir = session.userDataDir
+      const reportDir = mkdtempSync(join(tmpdir(), "sp-html-report-"))
+      try {
+        expect(session.engine).toBe("chromium")
+        expect(session.host).toBe("127.0.0.1")
+        expect(session.port).toBeGreaterThan(0)
+        expect(session.capabilities.domSnapshot).toBe(true)
+        expect(session.capabilities.pageScaleFactor).toBe(true)
+        expect(session.capabilities.visionDeficiency).toBe(true)
+        expect(session.capabilities.computedStyleForNode).toBe(true)
+        expect(session.capabilities.layoutShift).toBe(true)
+        expect(session.capabilities.bloodCheckpoint).toBe(false)
 
-      const pseudo = await applyPseudoLocale(session.page, "en-XA")
-      expect(pseudo.testOnly).toBe(true)
-      expect(pseudo.updatedNodes).toBeGreaterThan(0)
-    } finally {
-      await session.close()
-    }
-    expect(existsSync(userDataDir)).toBe(false)
-    if (pid !== undefined) {
-      expect(isPidAlive(pid)).toBe(false)
-    }
-  }, 30_000)
+        await session.page.setViewport(390, 844, 1)
+        await session.page.navigate(`${baseUrl}/`)
+        const geo = await auditPageGeometry(session.page)
+        expect(geo.ok).toBe(false)
+        expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "low-oklch")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "good-srgb")).toBe(false)
+        expect(geo.issues.some((i) => i.code === "occluded-control" && i.selector === "occluded-btn")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "small-touch-target" && i.selector === "tiny-btn")).toBe(true)
+        expect(geo.issues.some((i) => i.code === "horizontal-overflow")).toBe(true)
 
-  test("blood-browser: Blood.checkpoint/restore + resetBackend() restores DOM and resets backend state", async () => {
-    const session = expectReady(await launchBrowser({ engine: "blood" }))
-    const pid = session.pid
-    const userDataDir = session.userDataDir
-    try {
-      expect(session.capabilities.bloodCheckpoint).toBe(true)
-      backendCounter = 0
-      let backendResets = 0
-      await session.page.navigate(`${baseUrl}/stateful`)
-      const crawl = await crawlStatechart(session.page, testChart, {
-        useCheckpoint: session.capabilities.bloodCheckpoint,
-        rollbackBetweenActions: true,
-        mutatingActions: ["increment"],
-        auditGeometry: false,
-        resetBackend: async () => {
-          backendResets += 1
-          backendCounter = 0
-        },
-      })
-      expect(crawl.rollbackMode).toBe("blood-checkpoint")
-      expect(crawl.checkpointCount).toBe(1)
-      expect(crawl.restoreCount).toBe(2)
-      expect(crawl.backendResetCount).toBe(1)
-      expect(backendResets).toBe(1)
-      expect(crawl.visitedActions).toEqual(["increment", "inspect"])
-      expect(crawl.missingDomActions).toEqual(["ghost"])
-      const restoredCount = await session.page.evaluate<string>(`document.getElementById("count").textContent`)
-      expect(restoredCount).toBe("0")
-    } finally {
-      await session.close()
-    }
-    expect(existsSync(userDataDir)).toBe(false)
-    if (pid !== undefined) {
-      expect(isPidAlive(pid)).toBe(false)
-    }
-  }, 30_000)
+        const screenshot = await session.page.screenshotPngBase64()
+        expect(screenshot.length).toBeGreaterThan(100)
 
-  test("chromium: gap routing, oklch contrast, reload fallback, headers, HTML report, and clean teardown", async () => {
-    const session = expectReady(
-      await launchBrowser({
-        engine: "auto",
-        strictLayout: true,
-        requiredGaps: ["page-scale-factor", "vision-deficiency", "dom-snapshot"],
-      })
-    )
-    const pid = session.pid
-    const userDataDir = session.userDataDir
-    const reportDir = mkdtempSync(join(tmpdir(), "sp-html-report-"))
-    try {
-      expect(session.engine).toBe("chromium")
-      expect(session.host).toBe("127.0.0.1")
-      expect(session.port).toBeGreaterThan(0)
-      expect(session.capabilities.domSnapshot).toBe(true)
-      expect(session.capabilities.pageScaleFactor).toBe(true)
-      expect(session.capabilities.visionDeficiency).toBe(true)
-      expect(session.capabilities.computedStyleForNode).toBe(true)
-      expect(session.capabilities.layoutShift).toBe(true)
-      expect(session.capabilities.bloodCheckpoint).toBe(false)
+        await session.page.navigate(`${baseUrl}/stateful`)
+        let resets = 0
+        const crawl = await crawlStatechart(session.page, testChart, {
+          rollbackBetweenActions: true,
+          mutatingActions: ["increment"],
+          auditGeometry: false,
+          resetBackend: async () => {
+            resets += 1
+          },
+        })
+        expect(crawl.rollbackMode).toBe("reload")
+        expect(crawl.restoreCount).toBe(2)
+        expect(crawl.backendResetCount).toBe(1)
+        expect(resets).toBe(1)
+        expect(crawl.missingDomActions).toEqual(["ghost"])
 
-      await session.page.setViewport(390, 844, 1)
-      await session.page.navigate(`${baseUrl}/`)
-      const geo = await auditPageGeometry(session.page)
-      expect(geo.ok).toBe(false)
-      expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "low-oklch")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "low-contrast" && i.selector === "good-srgb")).toBe(false)
-      expect(geo.issues.some((i) => i.code === "occluded-control" && i.selector === "occluded-btn")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "small-touch-target" && i.selector === "tiny-btn")).toBe(true)
-      expect(geo.issues.some((i) => i.code === "horizontal-overflow")).toBe(true)
+        const headerAudit = await auditLiveRouteHeaders(baseUrl, [
+          { route: "/secret", sensitive: true, contentType: "json" },
+          { route: "/safe", sensitive: true, contentType: "json" },
+        ])
+        expect(headerAudit.report.ok).toBe(false)
+        expect(headerAudit.report.exposedOracles["/secret"]?.length).toBeGreaterThan(0)
+        expect(headerAudit.report.exposedOracles["/safe"]?.length).toBe(0)
 
-      const screenshot = await session.page.screenshotPngBase64()
-      expect(screenshot.length).toBeGreaterThan(100)
-
-      await session.page.navigate(`${baseUrl}/stateful`)
-      let resets = 0
-      const crawl = await crawlStatechart(session.page, testChart, {
-        rollbackBetweenActions: true,
-        mutatingActions: ["increment"],
-        auditGeometry: false,
-        resetBackend: async () => {
-          resets += 1
-        },
-      })
-      expect(crawl.rollbackMode).toBe("reload")
-      expect(crawl.restoreCount).toBe(2)
-      expect(crawl.backendResetCount).toBe(1)
-      expect(resets).toBe(1)
-      expect(crawl.missingDomActions).toEqual(["ghost"])
-
-      const headerAudit = await auditLiveRouteHeaders(baseUrl, [
-        { route: "/secret", sensitive: true, contentType: "json" },
-        { route: "/safe", sensitive: true, contentType: "json" },
-      ])
-      expect(headerAudit.report.ok).toBe(false)
-      expect(headerAudit.report.exposedOracles["/secret"]?.length).toBeGreaterThan(0)
-      expect(headerAudit.report.exposedOracles["/safe"]?.length).toBe(0)
-
-      const customSvg = `<svg viewBox="0 0 10 10" data-slot="custom"><circle cx="5" cy="5" r="4"/></svg>`
-      const reportPath = join(reportDir, "replay.html")
-      const written = writeHtmlReport(reportPath, {
-        title: "Dual-Engine <Audit>",
-        targetUrl: `${baseUrl}/`,
-        engine: session.engine,
-        geometry: geo,
-        crawl,
-        capabilityGaps: ["page-scale-factor", "dom-snapshot"],
-        screenshots: [{ label: "Initial failure", pngBase64: screenshot }],
-        svgMark: customSvg,
-      })
-      const html = readFileSync(written, "utf8")
-      expect(html).toContain("Dual-Engine &lt;Audit&gt;")
-      expect(html).toContain(`data-slot="custom"`)
-      expect(html).toContain("data:image/png;base64,")
-      expect(html).toContain("unreachable-dom-action")
-      expect(renderHtmlReport({ title: "Clean" })).toContain("PASS")
-    } finally {
-      await session.close()
-      rmSync(reportDir, { recursive: true, force: true })
-    }
-    expect(existsSync(userDataDir)).toBe(false)
-    if (pid !== undefined) {
-      expect(isPidAlive(pid)).toBe(false)
-    }
-  }, 30_000)
+        const customSvg = `<svg viewBox="0 0 10 10" data-slot="custom"><circle cx="5" cy="5" r="4"/></svg>`
+        const reportPath = join(reportDir, "replay.html")
+        const written = writeHtmlReport(reportPath, {
+          title: "Dual-Engine <Audit>",
+          targetUrl: `${baseUrl}/`,
+          engine: session.engine,
+          geometry: geo,
+          crawl,
+          capabilityGaps: ["page-scale-factor", "dom-snapshot"],
+          screenshots: [{ label: "Initial failure", pngBase64: screenshot }],
+          svgMark: customSvg,
+        })
+        const html = readFileSync(written, "utf8")
+        expect(html).toContain("Dual-Engine &lt;Audit&gt;")
+        expect(html).toContain(`data-slot="custom"`)
+        expect(html).toContain("data:image/png;base64,")
+        expect(html).toContain("unreachable-dom-action")
+        expect(renderHtmlReport({ title: "Clean" })).toContain("PASS")
+      } finally {
+        await session.close()
+        rmSync(reportDir, { recursive: true, force: true })
+      }
+      expect(existsSync(userDataDir)).toBe(false)
+      if (pid !== undefined) {
+        expect(isPidAlive(pid)).toBe(false)
+      }
+    },
+    30_000
+  )
 })

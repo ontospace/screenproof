@@ -310,10 +310,7 @@ describe("stress: seeded DPOR async race explorer", () => {
     expect(byConcurrency.reason).toContain("maxConcurrency")
   })
 
-  // Known src/ bug: src/testing/race-explorer.ts:242-261 checks frame.executedIds[last] (previous frame's op)
-  // and adds pickedOp to the current frame's backtrack set (already in done), then breaks.
-  // On 5 mutually conflicting ops, exploreRaces stops at explored=1 instead of backtracking to hit maxInterleavings.
-  test.failing("BUG src/testing/race-explorer.ts:242: conflicting ops must backtrack and hit maxInterleavings cap", () => {
+  test("conflicting ops backtrack and hit maxInterleavings cap", () => {
     const conflictingOps: RaceOperation<{ readonly log: readonly string[] }>[] = Array.from({ length: 5 }, (_, i) => ({
       id: `op_${i}`,
       channel: (["http", "ws", "timer", "tab", "http"] as const)[i] ?? "http",

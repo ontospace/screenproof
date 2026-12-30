@@ -6,7 +6,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { auditPageGeometry, findBloodBrowserBinary, findChromiumBinary, launchBrowser, type BrowserSession } from "../../src/browser/index"
 
-const BLOOD_BINARY = "/Users/contra/.local/bin/blood-browser"
+const BLOOD_BINARY = join(homedir(), ".local", "bin", "blood-browser")
 const CHROMIUM_SHELL_BINARY = join(
   homedir(),
   "Library",

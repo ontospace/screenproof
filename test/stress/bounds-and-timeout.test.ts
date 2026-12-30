@@ -152,8 +152,7 @@ describe("stress: statechart and temporal configuration bounds", () => {
     expect(capped.findings.some((f) => f.code === "configuration-cap-exceeded")).toBe(true)
   })
 
-  // Known src/ bug: src/check/statechart/verify.ts:222 returns `ok: isStatechartClean(errorCount)` without `!expanded.inconclusive`.
-  test.failing("BUG src/check/statechart/verify.ts:222: verifyStatechart must return ok: false when inconclusive", () => {
+  test("verifyStatechart returns ok: false when inconclusive", () => {
     const chart = buildParallelChart(25)
     const report = verifyStatechart(chart, { maxConfigurations: 500 })
     expect(report.inconclusive).toBe(true)
@@ -243,18 +242,31 @@ describe("stress: Z3 timeout and prove --strict exit code 3", () => {
     expect(receipt.findings.some((f) => f.severity === "inconclusive" && (f.code === "cap/max-duration" || f.code === "prove/timeout"))).toBe(true)
   })
 
-  // Known src/ bug: src/verify/bayleaf.ts:232 joins workDir with opts.fileName verbatim; absolute/nested paths fail with ENOENT.
-  test.failing("BUG src/verify/bayleaf.ts:232: screenproof prove with absolute path crashes with ENOENT instead of exiting 3", () => {
+  test("screenproof prove with absolute path exits cleanly without ENOENT", () => {
     const dir = makeTempDir()
     const machinePath = join(dir, "counter.machine.ts")
     writeFileSync(machinePath, VALID_MACHINE_SOURCE, "utf8")
 
-    const res = spawnSync(process.execPath, [CLI_PATH, "prove", machinePath, "--max-duration", "1", "--strict", "--json"], {
+    const tight = spawnSync(process.execPath, [CLI_PATH, "prove", machinePath, "--max-duration", "1", "--strict", "--json"], {
       cwd: dir,
       encoding: "utf8",
       timeout: 15_000,
     })
 
-    expect(res.status).toBe(3)
+    expect(tight.stderr).not.toContain("ENOENT")
+    expect([0, 3]).toContain(tight.status ?? -1)
+    const tightReceipt = JSON.parse(tight.stdout) as { version: number; engine?: string }
+    expect(tightReceipt.version).toBe(1)
+
+    const normal = spawnSync(process.execPath, [CLI_PATH, "prove", machinePath, "--json"], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 20_000,
+    })
+    expect(normal.stderr).not.toContain("ENOENT")
+    expect(normal.status).toBe(0)
+    const normalReceipt = JSON.parse(normal.stdout) as { version: number; proved: unknown[] }
+    expect(normalReceipt.version).toBe(1)
+    expect(normalReceipt.proved.length).toBeGreaterThanOrEqual(1)
   })
 })

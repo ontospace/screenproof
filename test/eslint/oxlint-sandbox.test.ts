@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { oxlint, withScreenproof } from "../../src/eslint/index"
 
-const OXLINT_BIN = "/Users/contra/Projects/screenproof/node_modules/.bin/oxlint"
+const OXLINT_BIN = resolve(import.meta.dir, "../../node_modules/.bin/oxlint")
 const PLUGIN_ENTRY = resolve(import.meta.dir, "../../src/eslint/index.ts")
 
 interface OxlintDiagnostic {

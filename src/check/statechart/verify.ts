@@ -221,7 +221,7 @@ export const verifyStatechart = (chart: Statechart, options?: StatechartOptions)
     "error"
   )
   return {
-    ok: isStatechartClean(errorCount),
+    ok: isStatechartClean(errorCount) && !expanded.inconclusive,
     inconclusive: expanded.inconclusive,
     guardAbstracted: expanded.guardAbstracted,
     configurationCount: expanded.configurations.length,

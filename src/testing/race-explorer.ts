@@ -238,10 +238,11 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
   const stack: Frame<S>[] = []
 
   const updateBacktrackSets = (pickedOp: RaceOperation<S>): void => {
-    for (let i = stack.length - 1; i >= 0; i--) {
+    for (let i = stack.length - 2; i >= 0; i--) {
       const frame = stack[i]
-      if (frame === undefined) continue
-      const earlierId = frame.executedIds[frame.executedIds.length - 1]
+      const nextFrame = stack[i + 1]
+      if (frame === undefined || nextFrame === undefined) continue
+      const earlierId = nextFrame.executedIds[nextFrame.executedIds.length - 1]
       if (earlierId === undefined) continue
       const earlierOp = opMap.get(earlierId)
       if (earlierOp === undefined) continue

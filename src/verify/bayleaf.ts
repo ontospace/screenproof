@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import type { VcCache } from "./cache"
@@ -229,7 +229,8 @@ const runNativeBayleaf = async (bin: string, dfySource: string, opts: BayleafRun
   const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
   const solverVersionTag = getBayleafVersion(opts.bayleafPath)
   const workDir = mkdtempSync(join(tmpdir(), "screenproof-bayleaf-"))
-  const dfyPath = join(workDir, opts.fileName ?? "model.dfy")
+  const safeFile = basename(opts.fileName ?? "model.dfy").replace(/[^A-Za-z0-9._-]/g, "_") || "model.dfy"
+  const dfyPath = join(workDir, safeFile.endsWith(".dfy") ? safeFile : `${safeFile}.dfy`)
   try {
     writeFileSync(dfyPath, dfySource, "utf8")
     let run = await spawnNative(
