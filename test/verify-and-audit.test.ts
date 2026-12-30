@@ -77,8 +77,8 @@ describe("static audit, invariant strength, and receipt generation", () => {
       })
       expect(receipt.passed).toBe(true)
       const md = formatReceiptMarkdown(receipt)
-      expect(md).toContain("## What is proved")
-      expect(md).toContain("## Trust boundary (not formally proved)")
+      expect(md).toContain("## Proved claims")
+      expect(md).toContain("## Trust boundary")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

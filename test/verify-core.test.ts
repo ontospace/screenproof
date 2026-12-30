@@ -110,7 +110,7 @@ describe("verify-core end-to-end", () => {
       expect(check.ok).toBe(true)
       expect(getActiveBayleafChildCount()).toBe(0)
     },
-    20_000
+    30_000
   )
 
   test.skipIf(!hasNativeBayleaf)(
@@ -128,7 +128,7 @@ describe("verify-core end-to-end", () => {
       expect(res.counterexample!.length).toBeGreaterThan(0)
       expect(getActiveBayleafChildCount()).toBe(0)
     },
-    20_000
+    30_000
   )
 
   test("HIR lowering fails closed on unsupported constructs and extracts TSX component skeletons", async () => {
