@@ -1,0 +1,32 @@
+{
+  "platform": "ios",
+  "viewportWidth": 390,
+  "viewportHeight": 844,
+  "scrollWidth": 390,
+  "clientWidth": 390,
+  "safeAreaTop": 47,
+  "safeAreaBottom": 34,
+  "keyboardHeight": 300,
+  "controls": [
+    {
+      "id": "ios_close_tiny",
+      "label": "Close",
+      "x": 16,
+      "y": 16,
+      "width": 32,
+      "height": 32,
+      "occluded": false,
+      "disabled": false
+    },
+    {
+      "id": "ios_submit_keyboard",
+      "label": "Submit",
+      "x": 16,
+      "y": 540,
+      "width": 358,
+      "height": 48,
+      "occluded": false,
+      "disabled": false
+    }
+  ]
+}

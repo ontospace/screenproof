@@ -1,0 +1,20 @@
+# Valid Exact 0.x contract for a Checkout screen
+contract Checkout 0.2
+initial idle
+state idle [recovery]
+state loading
+state error [error]
+state done [terminal]
+transition pay: idle -> loading on click_pay [action: pay]
+transition ok: loading -> done on resolved
+transition fail: loading -> error on rejected
+transition retry: error -> idle on click_retry [recovery] [action: retry]
+expect action pay
+expect action retry
+layout viewport 320..1440
+layout box header x=0 y=0 w=W h=64
+layout box cta x=16 y=120 w=200 h=48
+layout constraint cta_fits: 216 <= W
+view idle <div id="root"><button id="pay-btn" action="pay">Pay now</button></div>
+view error <div id="err-root" role="alert"><button id="retry-btn" action="retry">Retry payment</button></div>
+view done <div id="done-root">Receipt ready</div>

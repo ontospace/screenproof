@@ -1,0 +1,7 @@
+{
+  "name": "screenproof-fixture-expo-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Expo / React Native fixture with screen lifecycle model and iOS/Android geometry snapshots."
+}

@@ -1,0 +1,32 @@
+{
+  "platform": "android",
+  "viewportWidth": 360,
+  "viewportHeight": 800,
+  "scrollWidth": 360,
+  "clientWidth": 360,
+  "safeAreaTop": 24,
+  "safeAreaBottom": 24,
+  "keyboardHeight": 0,
+  "controls": [
+    {
+      "id": "android_menu_btn",
+      "label": "Menu",
+      "x": 16,
+      "y": 40,
+      "width": 48,
+      "height": 48,
+      "occluded": false,
+      "disabled": false
+    },
+    {
+      "id": "android_save_btn",
+      "label": "Save",
+      "x": 16,
+      "y": 680,
+      "width": 328,
+      "height": 52,
+      "occluded": false,
+      "disabled": false
+    }
+  ]
+}
