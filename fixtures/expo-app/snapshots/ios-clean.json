@@ -1,0 +1,32 @@
+{
+  "platform": "ios",
+  "viewportWidth": 390,
+  "viewportHeight": 844,
+  "scrollWidth": 390,
+  "clientWidth": 390,
+  "safeAreaTop": 47,
+  "safeAreaBottom": 34,
+  "keyboardHeight": 0,
+  "controls": [
+    {
+      "id": "ios_back_btn",
+      "label": "Back",
+      "x": 16,
+      "y": 60,
+      "width": 44,
+      "height": 44,
+      "occluded": false,
+      "disabled": false
+    },
+    {
+      "id": "ios_continue_btn",
+      "label": "Continue",
+      "x": 16,
+      "y": 720,
+      "width": 358,
+      "height": 48,
+      "occluded": false,
+      "disabled": false
+    }
+  ]
+}

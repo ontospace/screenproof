@@ -1,0 +1,7 @@
+{
+  "name": "screenproof-fixture-react-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated React 19 fixture with paired clean and planted-bug components for Screenproof P11 and P28 verification."
+}

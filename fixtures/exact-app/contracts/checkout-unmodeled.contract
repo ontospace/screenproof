@@ -1,0 +1,17 @@
+# Exact 0.x contract containing unknown directives that must emit unmodeled diagnostics
+contract CheckoutExtended 0.3
+initial idle
+state idle [recovery]
+state loading
+state error [error]
+state done [terminal]
+transition pay: idle -> loading on click_pay [action: pay]
+transition ok: loading -> done on resolved
+transition fail: loading -> error on rejected
+transition retry: error -> idle on click_retry [recovery]
+expect action pay
+layout viewport 320..1440
+layout grid columns=3 gap=16
+animate hero fade 300ms
+telemetry track checkout_opened
+view idle <div id="root"><button id="pay-btn" action="pay">Pay now</button></div>

@@ -1,0 +1,42 @@
+{
+  "platform": "android",
+  "viewportWidth": 360,
+  "viewportHeight": 800,
+  "scrollWidth": 360,
+  "clientWidth": 360,
+  "safeAreaTop": 24,
+  "safeAreaBottom": 24,
+  "keyboardHeight": 290,
+  "controls": [
+    {
+      "id": "android_icon_44",
+      "label": "Filter",
+      "x": 12,
+      "y": 8,
+      "width": 44,
+      "height": 44,
+      "occluded": false,
+      "disabled": false
+    },
+    {
+      "id": "android_pay_hidden",
+      "label": "Pay Now",
+      "x": 16,
+      "y": 500,
+      "width": 328,
+      "height": 48,
+      "occluded": false,
+      "disabled": false
+    },
+    {
+      "id": "android_bottom_edge",
+      "label": "Terms",
+      "x": 16,
+      "y": 740,
+      "width": 120,
+      "height": 48,
+      "occluded": false,
+      "disabled": false
+    }
+  ]
+}

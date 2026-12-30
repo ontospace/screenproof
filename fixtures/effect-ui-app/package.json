@@ -1,0 +1,7 @@
+{
+  "name": "screenproof-fixture-effect-ui-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Effect >= 4.2.0 (effect/ui) fixture modeled on @ontoapp/effect services, commands, streams, subscriptions, Clock retries, and Schema errors."
+}
