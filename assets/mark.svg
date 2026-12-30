@@ -1,17 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Screenproof">
-  <defs>
-    <linearGradient id="sp-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#141418"/>
-      <stop offset="100%" stop-color="#09090B"/>
-    </linearGradient>
-    <linearGradient id="sp-border" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3F3F46" stop-opacity="0.7"/>
-      <stop offset="50%" stop-color="#27272A" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0.35"/>
-    </linearGradient>
-  </defs>
-  <rect x="1" y="1" width="62" height="62" rx="14" fill="url(#sp-bg)" stroke="url(#sp-border)" stroke-width="1.5"/>
-  <path d="M12 18a6 6 0 0 1 6-6h29l-6.5 6.5h-22v22L12 47V18z" fill="#FAFAFA"/>
-  <path d="M52 17v29a6 6 0 0 1-6 6H17l6.5-6.5h22v-22L52 17z" fill="#2DD4BF"/>
-  <rect x="26" y="26" width="12" height="12" rx="1.5" fill="#FAFAFA"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="screenproof">
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="#09090B"/>
+  <path d="M32.00,9.50 L40.31,14.30 L20.83,48.05 L12.51,43.25 L12.51,20.75 Z M32.00,14.70 L34.34,16.05 L19.36,42.00 L17.02,40.65 L17.02,23.35 Z" fill="#FAFAFA" fill-rule="evenodd"/>
+  <path d="M43.17,15.95 L51.49,20.75 L51.49,43.25 L32.00,54.50 L23.69,49.70 Z M40.92,19.85 L46.98,23.35 L46.98,40.65 L32.00,49.30 L25.94,45.80 Z" fill="#FAFAFA" fill-rule="evenodd"/>
+  <polygon points="41.96,20.45 46.98,23.35 46.98,40.65 32.00,49.30 26.98,46.40" fill="#2DD4BF"/>
 </svg>
