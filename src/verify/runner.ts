@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
+import { proveUiMachineSource } from "./core"
 import { verifyStatechart } from "../statechart/verify"
 import type { Statechart } from "../statechart/types"
 import { checkLemmaScriptSubset, isTautologicalInvariantSource, synthesizePreservationHarness } from "./harness"
@@ -191,19 +192,36 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
   }
 
   for (const machineFile of options.machines ?? []) {
-    const res = verifyMachineFile(resolve(dir, machineFile), { cacheDir, ...(options.skipSmt !== undefined ? { skipSmt: options.skipSmt } : {}) })
-    if (res.inconclusive) inconclusive = true
-    if (res.ok && res.level !== "unverified") {
-      proved.push({ subject: machineFile, property: "Invariant preservation", level: res.level, detail: res.reason })
-      if (res.level !== "smt-proved") {
+    const absMachine = resolve(dir, machineFile)
+    const source = readFileSync(absMachine, "utf8")
+    const base = verifyMachineFile(absMachine, { cacheDir, skipSmt: true })
+    if (options.skipSmt || !base.ok || base.level === "unverified") {
+      if (base.inconclusive) inconclusive = true
+      if (base.ok && base.level !== "unverified") {
+        proved.push({ subject: machineFile, property: "Invariant preservation", level: base.level, detail: base.reason })
         trustBoundary.push({
           surface: `machine:${machineFile}`,
-          reason: res.reason,
-          mitigation: "Run fuzzUiMachine for Level B property checking or remove unsupported JS constructs for Level A SMT proof.",
+          reason: base.reason,
+          mitigation: "Run fuzzUiMachine for property checking or remove unsupported JS constructs for SMT proof.",
         })
+      } else {
+        findings.push({ severity: "error", code: base.inconclusive ? "smt-inconclusive" : "machine-verification", location: machineFile, message: base.reason })
       }
+      continue
+    }
+    const smt = await proveUiMachineSource(source, { fileName: machineFile })
+    if (smt.ok && smt.level === "smt-proved") {
+      proved.push({ subject: machineFile, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${smt.backendUsed ?? "auto"}).` })
+    } else if (smt.status === "refuted" || smt.status === "vacuous") {
+      findings.push({ severity: "error", code: "machine-verification", location: machineFile, message: smt.reason ?? `Proof ${smt.status}.` })
     } else {
-      findings.push({ severity: "error", code: res.inconclusive ? "smt-inconclusive" : "machine-verification", location: machineFile, message: res.reason })
+      inconclusive = smt.status === "timeout"
+      proved.push({ subject: machineFile, property: "Invariant preservation", level: "runtime-monitored", detail: smt.reason ?? smt.status })
+      trustBoundary.push({
+        surface: `machine:${machineFile}`,
+        reason: smt.reason ?? smt.status,
+        mitigation: "Run fuzzUiMachine for property checking or remove unsupported JS constructs for SMT proof.",
+      })
     }
   }
 

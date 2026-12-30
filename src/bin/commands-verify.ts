@@ -5,17 +5,19 @@ import { join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { auditPageGeometry, crawlStatechart, launchBrowser, writeHtmlReport } from "../browser/index"
 import { loadScreenproofConfig } from "../config/load"
+import { runRules } from "../kernel/runner"
 import type { UiMachineModule } from "../machine"
+import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"
 import { diffStatecharts } from "../statechart/diff"
 import type { Statechart } from "../statechart/types"
 import { fuzzUiMachine, type MessageGenerator } from "../testing/index"
-import { proveUiMachineSource } from "../verify/core"
+import { createVerifyProviders, proveUiMachineSource } from "../verify/core"
 import { isUiMachineSource } from "../verify/harness"
 import { verifyProject } from "../verify/runner"
 import { EXIT_CANCELLED, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { emitReceipt, readJsonFile } from "./commands"
-import { detectProjectFeatures, scanProjectFiles } from "./fs-scan"
+import { buildProjectSnapshot, detectProjectFeatures, scanProjectFiles } from "./fs-scan"
 
 const isStrict = (cli: ParsedCli): boolean => cli.strict || cli.profile === "strict"
 
@@ -36,6 +38,9 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   let loaded
   try {
     loaded = await loadScreenproofConfig(absDir, { ...(cli.config !== undefined ? { configPath: cli.config } : {}), noConfig: cli.noConfig })
+    if (!cli.noConfig && cli.config === undefined && loaded.path === undefined && absDir !== process.cwd()) {
+      loaded = await loadScreenproofConfig(process.cwd(), { noConfig: false })
+    }
   } catch (err: unknown) {
     process.stderr.write(`Config error: ${err instanceof Error ? err.message : String(err)}\n`)
     return EXIT_USAGE
@@ -84,15 +89,26 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
     "inline-script",
     "missing-csp",
   ])
-  const findings: ReceiptFinding[] = rawReceipt.findings.filter((f) => {
-    if (scan.capHit !== undefined || !JSX_AUDIT_CODES.has(f.code)) return true
-    const fileOnly = f.location.replace(/:\d+$/, "").replaceAll("\\", "/")
-    return allowedFiles.has(fileOnly)
+  const effectiveConfig = cli.profile === "all" ? { ...loaded.config, extends: ["all" as const] } : loaded.config
+  const pluginReceipt = await runRules({
+    target,
+    project: buildProjectSnapshot(scan, features),
+    config: effectiveConfig,
+    builtInPlugins: ALL_BUILTIN_PLUGINS,
+    providers: createVerifyProviders(),
   })
-  const proved: ReceiptClaim[] = [...rawReceipt.proved]
+  const findings: ReceiptFinding[] = [
+    ...pluginReceipt.findings,
+    ...rawReceipt.findings.filter((f) => {
+      if (scan.capHit !== undefined || !JSX_AUDIT_CODES.has(f.code)) return true
+      const fileOnly = f.location.replace(/:\d+$/, "").replaceAll("\\", "/")
+      return allowedFiles.has(fileOnly)
+    }),
+  ]
+  const proved: ReceiptClaim[] = [...pluginReceipt.proved, ...rawReceipt.proved]
   if (
     scan.capHit === undefined &&
-    rawReceipt.findings.length > findings.length &&
+    rawReceipt.findings.length > findings.length - pluginReceipt.findings.length &&
     findings.every((f) => !JSX_AUDIT_CODES.has(f.code)) &&
     !proved.some((p) => p.subject === "jsx-audit")
   ) {
@@ -103,7 +119,7 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
       detail: `${scan.files.filter((f) => /\.(?:ts|tsx)$/.test(f)).length} non-ignored file(s) checked.`,
     })
   }
-  const trustBoundary: TrustBoundaryItem[] = [...rawReceipt.trustBoundary]
+  const trustBoundary: TrustBoundaryItem[] = [...pluginReceipt.trustBoundary, ...rawReceipt.trustBoundary]
   if (scan.capHit === "max-files" || scan.capHit === "max-duration") {
     findings.push({
       severity: "inconclusive",
@@ -133,7 +149,7 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   const inconclusive = runnerInconclusive || receipt.inconclusive
   const exitCode = exitCodeForReceipt(receipt.passed, inconclusive, strict, signal.aborted)
   if (cli.html !== undefined) {
-    writeHtmlReport(cli.html, { title: `Check: ${target}`, engine: "none" })
+    writeHtmlReport(cli.html, { title: `Check: ${target}`, engine: "none", findings, proved })
   }
   emitReceipt(cli, receipt, exitCode)
   return exitCode

@@ -1,7 +1,7 @@
 {
   "name": "@ontoapp/screenproof",
   "version": "1.0.0",
-  "description": "Formal verification for TypeScript UIs with a plugin kernel, honest proof levels, framework adapters, companion ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
+  "description": "Formal verification for TypeScript UIs: statecharts, React/Effect/Expo/Exact checks, ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
   "packageManager": "bun@1.4.4",

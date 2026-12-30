@@ -230,6 +230,44 @@ describe("screenproof CLI", () => {
     expect((JSON.parse(json.stdout) as { ok: boolean }).ok).toBe(true)
   })
 
+  test("check executes built-in plugin rules, honors screenproof.config.json, and writes populated --html report", () => {
+    const dir = makeTempDir()
+    mkdirSync(join(dir, "src"), { recursive: true })
+    writeFileSync(
+      join(dir, "src/CartButton.tsx"),
+      `import { useState } from "react"\nexport function CartButton() {\n  const [count, setCount] = useState(0)\n  const add = () => setCount(count + 1)\n  return <button type="button" onClick={add}>{count}</button>\n}\n`,
+      "utf8"
+    )
+    writeFileSync(
+      join(dir, "src/ProfileCard.tsx"),
+      `import { useEffect, useState } from "react"\nexport function ProfileCard({ id }: { id: string }) {\n  const [name, setName] = useState("")\n  useEffect(() => {\n    fetch("/api/users/" + id).then((r) => r.json()).then((d) => setName(d.name))\n  }, [id])\n  return <p>{name}</p>\n}\n`,
+      "utf8"
+    )
+    writeFileSync(join(dir, "src/EmbedBridge.tsx"), `export function sendMessage(msg: unknown) {\n  window.parent.postMessage(msg, "*")\n}\n`, "utf8")
+
+    const reportPath = join(dir, "report.html")
+    const res = runCli(["check", "src/", "--no-config", "--html", reportPath, "--json"], dir)
+    expect(res.status).toBe(1)
+    const receipt = JSON.parse(res.stdout) as { passed: boolean; findings: Array<{ code: string }> }
+    expect(receipt.passed).toBe(false)
+    const codes = receipt.findings.map((f) => f.code)
+    expect(codes).toContain("react/lost-updates")
+    expect(codes).toContain("react/async-unmount-race")
+    expect(codes).toContain("core/postmessage-sandbox")
+
+    const html = readFileSync(reportPath, "utf8")
+    expect(html).toContain("sp-fail")
+    expect(html).toContain("react/lost-updates")
+    expect(html).toContain("41.96,20.45")
+
+    writeFileSync(join(dir, "screenproof.config.json"), JSON.stringify({ extends: ["recommended"], rules: { "react/lost-updates": "off" } }), "utf8")
+    const configured = runCli(["check", "src/", "--json"], dir)
+    expect(configured.status).toBe(1)
+    const configuredCodes = (JSON.parse(configured.stdout) as { findings: Array<{ code: string }> }).findings.map((f) => f.code)
+    expect(configuredCodes).not.toContain("react/lost-updates")
+    expect(configuredCodes).toContain("core/postmessage-sandbox")
+  })
+
   test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
     for (const file of ["catalog.ts", "cli-args.ts", "commands.ts", "commands-verify.ts", "fs-scan.ts", "screenproof.ts", "skill-loader.ts"]) {
       const content = readFileSync(join(ROOT, "src/bin", file), "utf8")

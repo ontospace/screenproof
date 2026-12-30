@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Zero-Bun .gitignore-aware file scanner with max-files, max-duration, and AbortSignal caps.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
+import type { ProjectSnapshot } from "../kernel/types"
 
 const ALWAYS_SKIP_DIRS = new Set([".git", "node_modules", "dist", ".screenproof-cache", ".lemmascript", ".cache", "coverage"])
 const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|contract|json)$/
@@ -172,5 +173,26 @@ export const detectProjectFeatures = (rootDir: string): ProjectFeatures => {
     hasEffect: "effect" in deps,
     hasExact: "exact" in deps || existsSync(join(rootDir, "contracts")),
     hasLintPreset,
+  }
+}
+
+/** Build a cached `ProjectSnapshot` from a completed file scan for `runRules`. */
+export const buildProjectSnapshot = (scan: { readonly rootDir: string; readonly files: readonly string[] }, features: ProjectFeatures): ProjectSnapshot => {
+  const fileCache = new Map<string, string | undefined>()
+  return {
+    rootDir: scan.rootDir,
+    files: scan.files,
+    hasReact: features.hasReact,
+    hasEffect: features.hasEffect,
+    hasExpo: features.hasExpo,
+    hasExact: features.hasExact,
+    hasLintPreset: features.hasLintPreset,
+    readFile: (relPath) => {
+      if (fileCache.has(relPath)) return fileCache.get(relPath)
+      const abs = resolve(scan.rootDir, relPath)
+      const text = existsSync(abs) ? readFileSync(abs, "utf8") : undefined
+      fileCache.set(relPath, text)
+      return text
+    },
   }
 }

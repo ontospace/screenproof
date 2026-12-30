@@ -17,10 +17,11 @@ bunx screenproof check src/
 ```
 
 ```text
-Screenproof FAIL: src/ (3 finding(s))
-  ERROR react/lost-updates (src/CartButton.tsx:15): Direct update "setCount(count + 1)" risks lost updates under React batching; use functional updater "setCount((prev) => ...)".
-  ERROR react/async-unmount-race (src/ProfileCard.tsx:14): Async useEffect updates state without an AbortController or cancelled flag; guard against post-unmount races.
-  ERROR core/postmessage-sandbox (src/EmbedBridge.tsx:24): postMessage() uses wildcard targetOrigin "*". Specify an exact origin.
+Screenproof FAIL: src/ (11 claim(s), 3 finding(s))
+  ...
+  ERROR core/postmessage-sandbox (EmbedBridge.tsx:2): postMessage() uses wildcard targetOrigin "*". Specify an exact origin.
+  ERROR react/lost-updates (CartButton.tsx:4): Direct update "setCount(count + 1)" risks lost updates under React batching; use functional updater "setCount((prev) => ...)".
+  ERROR react/async-unmount-race (ProfileCard.tsx:4): Async useEffect updates state without an AbortController or cancelled flag; guard against post-unmount races.
 ```
 
 ## Install

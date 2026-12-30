@@ -29,7 +29,7 @@ const lostUpdatesRule = defineRule({
             ctx,
             files: [file],
             pattern: directUpdate,
-            message: () => `Direct update "${setterName}(${stateName} ...)" risks lost updates under React batching; use functional updater "${setterName}((prev) => ...)".`,
+            message: (m) => `Direct update "${m[0].trim()}" risks lost updates under React batching; use functional updater "${setterName}((prev) => ...)".`,
           })
         )
         decl = setterRe.exec(file.content)

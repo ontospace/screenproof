@@ -361,7 +361,7 @@ export const launchBrowser = async (options: LaunchBrowserOptions = {}): Promise
   process.once("SIGTERM", onSignal)
 
   try {
-    const { wsUrl, port } = await waitForDevToolsEndpoint(proc, userDataDir, host, options.startupTimeoutMs ?? 12_000)
+    const { wsUrl, port } = await waitForDevToolsEndpoint(proc, userDataDir, host, options.startupTimeoutMs ?? 25_000)
     activePage = await connectCdpPage(wsUrl)
     const capabilities = await probeCapabilities(activePage, selectedEngine)
     return { status: "ready", engine: selectedEngine, binaryPath, wsUrl, port, host, pid: proc.pid, userDataDir, capabilities, page: activePage, close }

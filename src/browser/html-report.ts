@@ -23,9 +23,13 @@ export interface HtmlReportInput {
   readonly screenshots?: readonly HtmlReportScreenshot[]
   /** Optional custom inline SVG mark injected into the header slot. */
   readonly svgMark?: string
+  /** Optional findings emitted by `screenproof check` or `prove`. */
+  readonly findings?: readonly { readonly severity: string; readonly code: string; readonly location: string; readonly message: string }[]
+  /** Optional proved claims emitted by `screenproof check` or `prove`. */
+  readonly proved?: readonly { readonly subject: string; readonly property: string; readonly level: string }[]
 }
 
-const DEFAULT_SVG_MARK = `<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 12l3 3 5-6"/></svg>`
+const DEFAULT_SVG_MARK = `<svg viewBox="0 0 64 64" width="32" height="32" aria-hidden="true"><rect x="0" y="0" width="64" height="64" rx="14" fill="#09090B"/><path d="M32.00,9.50 L40.31,14.30 L20.83,48.05 L12.51,43.25 L12.51,20.75 Z M32.00,14.70 L34.34,16.05 L19.36,42.00 L17.02,40.65 L17.02,23.35 Z" fill="#FAFAFA" fill-rule="evenodd"/><path d="M43.17,15.95 L51.49,20.75 L51.49,43.25 L32.00,54.50 L23.69,49.70 Z M40.92,19.85 L46.98,23.35 L46.98,40.65 L32.00,49.30 L25.94,45.80 Z" fill="#FAFAFA" fill-rule="evenodd"/><polygon points="41.96,20.45 46.98,23.35 46.98,40.65 32.00,49.30 26.98,46.40" fill="#2DD4BF"/></svg>`
 
 const escapeHtml = (value: string): string => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;")
 
@@ -72,9 +76,32 @@ const renderScreenshotsSection = (shots: readonly HtmlReportScreenshot[] | undef
   return `<section class="sp-card"><h2>Failure Replay Snapshots</h2><div class="sp-shots">${items}</div></section>`
 }
 
-/** Render a zero-dependency, self-contained HTML visual failure replay report. */
+const renderCheckFindingsSection = (findings: HtmlReportInput["findings"], proved: HtmlReportInput["proved"]): string => {
+  const parts: string[] = []
+  if (findings !== undefined && findings.length > 0) {
+    const rows = findings
+      .map(
+        (f) =>
+          `<tr><td><code>${escapeHtml(f.severity.toUpperCase())}</code></td><td><code>${escapeHtml(f.code)}</code></td><td><code>${escapeHtml(f.location)}</code></td><td>${escapeHtml(f.message)}</td></tr>`
+      )
+      .join("")
+    parts.push(
+      `<section class="sp-card"><h2>Findings (${findings.length})</h2><table><thead><tr><th>Severity</th><th>Rule</th><th>Location</th><th>Message</th></tr></thead><tbody>${rows}</tbody></table></section>`
+    )
+  }
+  if (proved !== undefined && proved.length > 0) {
+    const rows = proved.map((p) => `<tr><td><code>${escapeHtml(p.subject)}</code></td><td>${escapeHtml(p.property)}</td><td><code>${escapeHtml(p.level)}</code></td></tr>`).join("")
+    parts.push(
+      `<section class="sp-card"><h2>Verified Claims (${proved.length})</h2><table><thead><tr><th>Subject</th><th>Property</th><th>Level</th></tr></thead><tbody>${rows}</tbody></table></section>`
+    )
+  }
+  return parts.join("\n  ")
+}
+
+/** Render a self-contained HTML failure replay report. */
 export const renderHtmlReport = (input: HtmlReportInput): string => {
-  const passed = (input.geometry?.ok ?? true) && (input.crawl?.ok ?? true)
+  const hasErrors = input.findings?.some((f) => f.severity === "error") ?? false
+  const passed = (input.geometry?.ok ?? true) && (input.crawl?.ok ?? true) && !hasErrors
   const statusLabel = passed ? "PASS" : "FAIL"
   const statusClass = passed ? "sp-pass" : "sp-fail"
   const timestamp = input.timestamp ?? new Date().toISOString()
@@ -135,6 +162,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;back
     </div>
     <span class="sp-badge ${statusClass}">${statusLabel}</span>
   </header>
+  ${renderCheckFindingsSection(input.findings, input.proved)}
   ${geoSection}
   ${renderCrawlSection(input.crawl)}
   ${renderScreenshotsSection(input.screenshots)}
