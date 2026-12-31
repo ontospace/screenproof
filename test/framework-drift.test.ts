@@ -38,7 +38,7 @@ interface DriftCliReport {
 const ROOT = resolve(import.meta.dir, "..")
 const MANIFEST_PATH = join(ROOT, "specs/frameworks/versions.json")
 const DRIFT_SCRIPT = join(ROOT, "scripts/check-framework-drift.ts")
-const EXAMPLES_DIR = join(ROOT, "example-bugs")
+const EXAMPLES_DIR = join(ROOT, "examples")
 
 const loadManifest = (): FrameworkManifest => JSON.parse(readFileSync(MANIFEST_PATH, "utf8")) as FrameworkManifest
 
@@ -48,7 +48,7 @@ const countExampleFixtures = (dir: string): number => {
 }
 
 describe("framework drift uniformity", () => {
-  test("every built-in plugin has manifest entry, existing Dafny kernel(s), conformance command, and example-bugs fixture(s)", () => {
+  test("every built-in plugin has manifest entry, existing Dafny kernel(s), conformance command, and examples fixture(s)", () => {
     const manifest = loadManifest()
     expect(BUILTIN_FRAMEWORK_PLUGINS.length).toBeGreaterThanOrEqual(8)
 
@@ -67,7 +67,7 @@ describe("framework drift uniformity", () => {
       expect(entry.conformanceTestCommand.trim().length, `Missing conformanceTestCommand for "${plugin.id}"`).toBeGreaterThan(0)
 
       const fixtureCount = countExampleFixtures(join(EXAMPLES_DIR, plugin.id))
-      expect(fixtureCount, `Expected >= 1 fixture under example-bugs/${plugin.id}/`).toBeGreaterThanOrEqual(1)
+      expect(fixtureCount, `Expected >= 1 fixture under examples/${plugin.id}/`).toBeGreaterThanOrEqual(1)
     }
   })
 

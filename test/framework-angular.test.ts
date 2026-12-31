@@ -14,7 +14,7 @@ import type { FrameworkVerifyContext } from "../src/frameworks/types"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/angular/SignalsRxKernel.dfy")
-const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "example-bugs/angular/LeakedSubscription.ts")
+const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "examples/angular/LeakedSubscription.ts")
 
 const makeCtx = (codeFiles: readonly { readonly path: string; readonly code: string }[], backend?: "native" | "wasm"): FrameworkVerifyContext => ({
   codeFiles,
@@ -200,9 +200,9 @@ describe("Angular framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThan(10)
   })
 
-  test("example-bugs/angular/LeakedSubscription.ts is flagged", async () => {
+  test("examples/angular/LeakedSubscription.ts is flagged", async () => {
     const code = readFileSync(EXAMPLE_BUG_PATH, "utf8")
-    const res = await angularFrameworkPlugin.verify(makeCtx([{ path: "example-bugs/angular/LeakedSubscription.ts", code }]))
+    const res = await angularFrameworkPlugin.verify(makeCtx([{ path: "examples/angular/LeakedSubscription.ts", code }]))
     expect(res.findings.some((f) => f.code === "angular/subscription-lifecycle-leak")).toBe(true)
   }, 60_000)
 
@@ -318,8 +318,8 @@ describe("Angular framework plugin", () => {
     )
     expect(fpEffect.obligations.filter((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toEqual([])
 
-    const exampleCycle = readFileSync(resolve(REPO_ROOT, "example-bugs/angular/OnPushSignalCycle.ts"), "utf8")
-    const cycleRes = extract("example-bugs/angular/OnPushSignalCycle.ts", exampleCycle)
+    const exampleCycle = readFileSync(resolve(REPO_ROOT, "examples/angular/OnPushSignalCycle.ts"), "utf8")
+    const cycleRes = extract("examples/angular/OnPushSignalCycle.ts", exampleCycle)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toBe(true)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toBe(true)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/onpush-inplace-mutation-bailout" && !o.safe)).toBe(true)

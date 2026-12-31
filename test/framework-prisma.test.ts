@@ -12,9 +12,9 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/prisma/PrismaKernel.dfy")
-const SCHEMA_PATH = resolve(REPO_ROOT, "example-bugs/prisma/schema.prisma")
-const TX_ESCAPE_PATH = resolve(REPO_ROOT, "example-bugs/prisma/TxClientEscape.ts")
-const UNSCOPED_PATH = resolve(REPO_ROOT, "example-bugs/prisma/UnscopedTenantDelete.ts")
+const SCHEMA_PATH = resolve(REPO_ROOT, "examples/prisma/schema.prisma")
+const TX_ESCAPE_PATH = resolve(REPO_ROOT, "examples/prisma/TxClientEscape.ts")
+const UNSCOPED_PATH = resolve(REPO_ROOT, "examples/prisma/UnscopedTenantDelete.ts")
 
 const hasRawSolverNoise = (text: string): boolean => /\bDafnyDt!|\bpoly!/.test(text)
 
@@ -71,7 +71,7 @@ describe("Prisma ORM framework plugin", () => {
   })
 
   test("schema parser extracts delegates, uniques, composites, tenant fields, sensitive fields, and multi-file schemas", () => {
-    const single = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"), "example-bugs/prisma/schema.prisma")
+    const single = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"), "examples/prisma/schema.prisma")
     const user = lookupPrismaModel(single, "user")
     expect(user?.modelName).toBe("User")
     expect(user?.uniqueFields).toEqual(["email"])
@@ -245,22 +245,22 @@ describe("Prisma ORM framework plugin", () => {
     expect(obs.some((o) => o.safe && o.projectionMode === "MappedSafeReturn")).toBe(true)
   })
 
-  test("plugin verifies example-bugs/prisma/* in one batched Bayleaf call covering all 4 rules with clean counterexamples", async () => {
+  test("plugin verifies examples/prisma/* in one batched Bayleaf call covering all 4 rules with clean counterexamples", async () => {
     const schemaText = readFileSync(SCHEMA_PATH, "utf8")
     const txCode = readFileSync(TX_ESCAPE_PATH, "utf8")
     const unscopedCode = readFileSync(UNSCOPED_PATH, "utf8")
     const out = await prismaFrameworkPlugin.verify({
       project: makeProject({
-        "example-bugs/prisma/schema.prisma": schemaText,
-        "example-bugs/prisma/TxClientEscape.ts": txCode,
-        "example-bugs/prisma/UnscopedTenantDelete.ts": unscopedCode,
+        "examples/prisma/schema.prisma": schemaText,
+        "examples/prisma/TxClientEscape.ts": txCode,
+        "examples/prisma/UnscopedTenantDelete.ts": unscopedCode,
       }),
       codeFiles: [
-        { path: "example-bugs/prisma/TxClientEscape.ts", code: txCode },
-        { path: "example-bugs/prisma/UnscopedTenantDelete.ts", code: unscopedCode },
+        { path: "examples/prisma/TxClientEscape.ts", code: txCode },
+        { path: "examples/prisma/UnscopedTenantDelete.ts", code: unscopedCode },
       ],
       tsxFiles: [],
-      allProjectPaths: ["example-bugs/prisma/schema.prisma", "example-bugs/prisma/TxClientEscape.ts", "example-bugs/prisma/UnscopedTenantDelete.ts"],
+      allProjectPaths: ["examples/prisma/schema.prisma", "examples/prisma/TxClientEscape.ts", "examples/prisma/UnscopedTenantDelete.ts"],
       timeoutMs: 15_000,
     })
 

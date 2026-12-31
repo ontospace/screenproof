@@ -11,8 +11,8 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/db/TransactionKernel.dfy")
-const DOUBLE_SPEND_PATH = resolve(REPO_ROOT, "example-bugs/db/DoubleSpendCheckout.ts")
-const LEAKED_TX_PATH = resolve(REPO_ROOT, "example-bugs/db/LeakedTransaction.ts")
+const DOUBLE_SPEND_PATH = resolve(REPO_ROOT, "examples/db/DoubleSpendCheckout.ts")
+const LEAKED_TX_PATH = resolve(REPO_ROOT, "examples/db/LeakedTransaction.ts")
 
 const hasRawSolverNoise = (text: string): boolean => /\bDafnyDt!|\bpoly!/.test(text)
 
@@ -202,16 +202,16 @@ describe("Database & Workflows framework plugin", () => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("plugin verifies example-bugs/db/* in one batched Bayleaf call covering all 4 rules with clean counterexamples", async () => {
+  test("plugin verifies examples/db/* in one batched Bayleaf call covering all 4 rules with clean counterexamples", async () => {
     const dsCode = readFileSync(DOUBLE_SPEND_PATH, "utf8")
     const ltCode = readFileSync(LEAKED_TX_PATH, "utf8")
     const out = await dbFrameworkPlugin.verify({
       codeFiles: [
-        { path: "example-bugs/db/DoubleSpendCheckout.ts", code: dsCode },
-        { path: "example-bugs/db/LeakedTransaction.ts", code: ltCode },
+        { path: "examples/db/DoubleSpendCheckout.ts", code: dsCode },
+        { path: "examples/db/LeakedTransaction.ts", code: ltCode },
       ],
       tsxFiles: [],
-      allProjectPaths: ["example-bugs/db/DoubleSpendCheckout.ts", "example-bugs/db/LeakedTransaction.ts"],
+      allProjectPaths: ["examples/db/DoubleSpendCheckout.ts", "examples/db/LeakedTransaction.ts"],
       timeoutMs: 15_000,
     })
 

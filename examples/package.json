@@ -1,5 +1,5 @@
 {
-  "name": "screenproof-example-bugs",
+  "name": "screenproof-examples",
   "private": true,
   "description": "Curated multi-framework heisenbugs missed by linters and caught by Screenproof.",
   "dependencies": {

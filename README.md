@@ -16,7 +16,7 @@
 
 Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX, components, state machines, API handlers, database queries, CSS, and async flows, checks every reachable state or range inside those models, and prints a concrete counterexample when a property fails.
 
-- **Proofs & framework kernels:** Compiles UI, server, and data-layer obligations to Dafny and verifies them with **Bayleaf**. Ships contract kernels for **12 frameworks** (**18 kernels**): **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers** (Express/Fastify/Hono/tRPC), **DB & queues** (Drizzle/SQL/locks), **Prisma**, **Effect**, and **Exact**, kept current by weekly conformance CI.
+- **Proofs & framework kernels:** Compiles UI, server, and data-layer obligations to Dafny and verifies them with **Bayleaf**. Ships contract kernels for **12 frameworks** (**19 kernels** including the core TypeScript prelude): **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers** (Express/Fastify/Hono/tRPC), **DB & queues** (Drizzle/SQL/locks), **Prisma**, **Effect**, and **Exact**, kept current by weekly conformance CI.
 - **Deep static & model-checking engines:** Runs inter-component React and React 19 contract verifiers, async/cache concurrency checks, auth/RSC/multi-tenant/SSRF security analysis, symbolic CSS solving, resource typestate, financial/CRDT bounded model checking, and jank detection.
 - **Optional live browser oracle:** `--crawl <url>` confirms geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page.
 
@@ -63,7 +63,7 @@ Every example below compiles cleanly and passes standard lint rules.
 
 ### Cross-component render loop (React)
 
-[SearchPage.tsx](./example-bugs/react/SearchPage.tsx) and [FilterBar.tsx](./example-bugs/react/FilterBar.tsx) allocate a fresh object on every render, breaking `Object.is` bailout across two components and looping forever.
+[SearchPage.tsx](./examples/react/SearchPage.tsx) and [FilterBar.tsx](./examples/react/FilterBar.tsx) allocate a fresh object on every render, breaking `Object.is` bailout across two components and looping forever.
 
 ```text
 FilterBar.tsx:18  error  deep/react/react-tree-ping-pong-divergence
@@ -74,7 +74,7 @@ FilterBar.tsx:18  error  deep/react/react-tree-ping-pong-divergence
 
 ### Reactivity tracking loss & watcher cycle (Vue 3 / Svelte 5)
 
-[WatchAsyncLeak.vue](./example-bugs/vue/WatchAsyncLeak.vue) drops proxy tracking on destructuring and reads reactive state after `await`; [EffectCycle.svelte](./example-bugs/svelte/EffectCycle.svelte) forms an unguarded `$effect` loop through `$derived`.
+[WatchAsyncLeak.vue](./examples/vue/WatchAsyncLeak.vue) drops proxy tracking on destructuring and reads reactive state after `await`; [EffectCycle.svelte](./examples/svelte/EffectCycle.svelte) forms an unguarded `$effect` loop through `$derived`.
 
 ```text
 EffectCycle.svelte  error  svelte/effect-state-cycle
@@ -84,7 +84,7 @@ EffectCycle.svelte  error  svelte/effect-state-cycle
 
 ### TOCTOU double-spend checkout (DB / SQL)
 
-[DoubleSpendCheckout.ts](./example-bugs/db/DoubleSpendCheckout.ts) reads a wallet balance with `findUnique`, checks it in TypeScript, and decrements it in a separate `update` — two concurrent requests both succeed and overdraw the account.
+[DoubleSpendCheckout.ts](./examples/db/DoubleSpendCheckout.ts) reads a wallet balance with `findUnique`, checks it in TypeScript, and decrements it in a separate `update` — two concurrent requests both succeed and overdraw the account.
 
 ```text
 DoubleSpendCheckout.ts  error  db/toctou-double-spend
@@ -94,7 +94,7 @@ DoubleSpendCheckout.ts  error  db/toctou-double-spend
 
 ### SSRF allowlist bypass (HTTP)
 
-[SsrfAllowlistBypass.ts](./example-bugs/http/SsrfAllowlistBypass.ts) checks outbound URLs with `targetUrl.startsWith("https://trusted.com")`, allowing attacker-controlled hosts like `https://trusted.com.attacker.test`, and checks file paths with a prefix check that allows sibling-directory traversal.
+[SsrfAllowlistBypass.ts](./examples/http/SsrfAllowlistBypass.ts) checks outbound URLs with `targetUrl.startsWith("https://trusted.com")`, allowing attacker-controlled hosts like `https://trusted.com.attacker.test`, and checks file paths with a prefix check that allows sibling-directory traversal.
 
 ```text
 SsrfAllowlistBypass.ts  error  http/ssrf-url-bypass
@@ -105,7 +105,7 @@ SsrfAllowlistBypass.ts  error  http/ssrf-url-bypass
 
 ### Multi-step state invariant violation (Exact)
 
-[TabSelection.ts](./example-bugs/exact/TabSelection.ts) refutes a selection invariant after three valid transitions and prints the shortest counterexample trace.
+[TabSelection.ts](./examples/exact/TabSelection.ts) refutes a selection invariant after three valid transitions and prints the shortest counterexample trace.
 
 ```text
 TabSelection.ts  error  prove/refuted
@@ -119,7 +119,7 @@ TabSelection.ts  error  prove/refuted
 
 ### Uncancelled async switch race (Effect)
 
-[PaymentRuntime.ts](./example-bugs/effect/PaymentRuntime.ts) allows an older in-flight `switch` request to resolve after a newer request and overwrite fresh state.
+[PaymentRuntime.ts](./examples/effect/PaymentRuntime.ts) allows an older in-flight `switch` request to resolve after a newer request and overwrite fresh state.
 
 ```text
 PaymentRuntime.ts:save-profile  error  screenproof/effect-command-switch-race
@@ -131,7 +131,7 @@ PaymentRuntime.ts:save-profile  error  screenproof/effect-command-switch-race
 
 ### Spoofable `postMessage` origin (TypeScript)
 
-[OriginBridge.ts](./example-bugs/typescript/OriginBridge.ts) checks `origin.includes(...)`, and Screenproof synthesizes a concrete attacker domain that bypasses it.
+[OriginBridge.ts](./examples/typescript/OriginBridge.ts) checks `origin.includes(...)`, and Screenproof synthesizes a concrete attacker domain that bypasses it.
 
 ```text
 OriginBridge.ts:6  error  core/postmessage-sandbox
@@ -140,7 +140,15 @@ OriginBridge.ts:6  error  core/postmessage-sandbox
   Counterexample: https://app.example.com.attacker.test
 ```
 
-Run `bunx screenproof check example-bugs/` to reproduce every example across all 11 frameworks and plain TypeScript (see [example-bugs/README.md](./example-bugs/README.md)).
+### Zero-annotation TypeScript auto-proofs & `//@` contracts
+
+[BillingProration.ts](./examples/typescript/BillingProration.ts) catches division by zero, off-by-one bounds, unguarded `Map.get!`, safe-integer overflow, and non-terminating loops with zero annotations. [EscrowSplitContracts.ts](./examples/typescript/EscrowSplitContracts.ts) proves platform fee bounds and refutes a cent-conservation contract in `splitEscrow` via Bayleaf.
+
+### Backend auth & Prisma schema invariants
+
+[BillingServerAction.ts](./examples/nextjs/BillingServerAction.ts) and [api/billing/route.ts](./examples/nextjs/api/billing/route.ts) catch unauthenticated Next.js Server Action and App Router mutations; [UserSignupRace.ts](./examples/prisma/UserSignupRace.ts) catches `findUnique`-then-`create` races and unredacted `passwordHash` / `refreshToken` returns against `schema.prisma`.
+
+Run `bunx screenproof check examples/` to reproduce every example across all 12 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
 
 ## For library & framework authors
 

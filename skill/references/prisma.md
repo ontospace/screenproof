@@ -13,9 +13,10 @@ Screenproof parses `schema.prisma` (including multi-file `prisma/schema/*.prisma
 
 ## Fixtures
 
-- `example-bugs/prisma/schema.prisma`
-- `example-bugs/prisma/TxClientEscape.ts`
-- `example-bugs/prisma/UnscopedTenantDelete.ts`
+- `examples/prisma/schema.prisma`
+- `examples/prisma/TxClientEscape.ts`
+- `examples/prisma/UnscopedTenantDelete.ts`
+- `examples/prisma/UserSignupRace.ts`
 
 ## Verification command
 

@@ -11,8 +11,8 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/nextjs/ServerKernel.dfy")
-const TENANT_LEAK_PATH = resolve(REPO_ROOT, "example-bugs/nextjs/UncachedTenantLeak.ts")
-const SWALLOWED_REDIRECT_PATH = resolve(REPO_ROOT, "example-bugs/nextjs/SwallowedRedirect.ts")
+const TENANT_LEAK_PATH = resolve(REPO_ROOT, "examples/nextjs/UncachedTenantLeak.ts")
+const SWALLOWED_REDIRECT_PATH = resolve(REPO_ROOT, "examples/nextjs/SwallowedRedirect.ts")
 
 const SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\$Heap/
 
@@ -94,7 +94,7 @@ describe("Next.js Server framework plugin", () => {
 
   test("rule 2: cache-tenant-isolation flags unkeyed tenant/session reads and clears keyed/public caches", () => {
     const leakSource = readFileSync(TENANT_LEAK_PATH, "utf8")
-    const leakObs = extractNextjsObligations(ts, undefined, "example-bugs/nextjs/UncachedTenantLeak.ts", leakSource)
+    const leakObs = extractNextjsObligations(ts, undefined, "examples/nextjs/UncachedTenantLeak.ts", leakSource)
     expect(leakObs.filter((o) => o.ruleId === "nextjs/cache-tenant-isolation" && !o.safe).length).toBe(1)
 
     const useCacheLeak = [
@@ -127,7 +127,7 @@ describe("Next.js Server framework plugin", () => {
 
   test("rule 3: redirect-swallowed catches swallowed control-flow helpers and allows rethrow or outside-try", () => {
     const bugSource = readFileSync(SWALLOWED_REDIRECT_PATH, "utf8")
-    const bugObs = extractNextjsObligations(ts, undefined, "example-bugs/nextjs/SwallowedRedirect.ts", bugSource)
+    const bugObs = extractNextjsObligations(ts, undefined, "examples/nextjs/SwallowedRedirect.ts", bugSource)
     expect(bugObs.filter((o) => o.ruleId === "nextjs/redirect-swallowed" && !o.safe).length).toBe(1)
 
     const safe = [
@@ -178,13 +178,13 @@ describe("Next.js Server framework plugin", () => {
     const routeCode = "export async function PATCH(req: Request) { await prisma.item.update({ where: { id: '1' }, data: await req.json() }); return new Response('ok') }\n"
     const out = await nextjsFrameworkPlugin.verify({
       codeFiles: [
-        { path: "example-bugs/nextjs/UncachedTenantLeak.ts", code: leakCode },
-        { path: "example-bugs/nextjs/SwallowedRedirect.ts", code: redirectCode },
+        { path: "examples/nextjs/UncachedTenantLeak.ts", code: leakCode },
+        { path: "examples/nextjs/SwallowedRedirect.ts", code: redirectCode },
         { path: "app/actions.ts", code: actionCode },
         { path: "app/api/items/route.ts", code: routeCode },
       ],
       tsxFiles: [],
-      allProjectPaths: ["example-bugs/nextjs/UncachedTenantLeak.ts", "example-bugs/nextjs/SwallowedRedirect.ts", "app/actions.ts", "app/api/items/route.ts"],
+      allProjectPaths: ["examples/nextjs/UncachedTenantLeak.ts", "examples/nextjs/SwallowedRedirect.ts", "app/actions.ts", "app/api/items/route.ts"],
       timeoutMs: 15_000,
     })
 

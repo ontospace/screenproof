@@ -10,14 +10,14 @@ const ROOT = resolve(import.meta.dir, "..")
 const DIST_CLI = join(ROOT, "dist/bin/screenproof.mjs")
 const SRC_CLI = join(ROOT, "src/bin/screenproof.ts")
 const CLI_PATH = existsSync(DIST_CLI) ? DIST_CLI : SRC_CLI
-const EXAMPLES_DIR = join(ROOT, "example-bugs")
+const EXAMPLES_DIR = join(ROOT, "examples")
 
 const hasBayleaf = findBayleafBinary() !== undefined
 const hasZ3 = findZ3Binary() !== undefined
 
 const findBy = (receipt: VerificationReceipt, prefix: string, code: string) => receipt.findings.find((f) => f.location.startsWith(prefix) && f.code === code)
 
-describe("example-bugs showcase", () => {
+describe("examples showcase", () => {
   test("catches curated un-lintable bugs across all frameworks and TypeScript", () => {
     const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
       cwd: ROOT,
@@ -111,6 +111,32 @@ describe("example-bugs showcase", () => {
     expect(findBy(receipt, "typescript/AuthCallback.ts", "deep/security/auth/idp-mixup")).toBeDefined()
     expect(findBy(receipt, "typescript/MediaPreviewLeak.ts", "deep/systems/resource-leak-early-return")).toBeDefined()
 
+    // Pure TypeScript auto-proofs, Bayleaf //@ contracts, and financial/CRDT BMC
+    expect(findBy(receipt, "typescript/BillingProration.ts", "ts/div-by-zero")).toBeDefined()
+    expect(findBy(receipt, "typescript/BillingProration.ts", "ts/bounds-out-of-range")).toBeDefined()
+    expect(findBy(receipt, "typescript/BillingProration.ts", "ts/unsafe-non-null-assertion")).toBeDefined()
+    expect(findBy(receipt, "typescript/BillingProration.ts", "ts/integer-overflow-nan")).toBeDefined()
+    expect(findBy(receipt, "typescript/BillingProration.ts", "ts/non-termination")).toBeDefined()
+    if (hasBayleaf) {
+      expect(findBy(receipt, "typescript/EscrowSplitContracts.ts", "ts/contract-violation")).toBeDefined()
+    }
+    expect(findBy(receipt, "typescript/CheckoutPricingCrdt.ts", "deep/systems/financial-float-arithmetic")).toBeDefined()
+    expect(findBy(receipt, "typescript/CheckoutPricingCrdt.ts", "deep/systems/financial-negative-total")).toBeDefined()
+    expect(findBy(receipt, "typescript/CheckoutPricingCrdt.ts", "deep/systems/crdt-merge-non-commutative")).toBeDefined()
+
+    // React checkout cart, Next.js Server Action & Route Handler, HTTP prototype pollution, Prisma race & leak, jank
+    expect(findBy(receipt, "react/CheckoutCart.tsx", "react/lost-updates")).toBeDefined()
+    expect(findBy(receipt, "react/CheckoutCart.tsx", "react/async-unmount-race")).toBeDefined()
+    expect(findBy(receipt, "nextjs/BillingServerAction.ts", "nextjs/server-action-auth")).toBeDefined()
+    expect(findBy(receipt, "nextjs/api/billing/route.ts", "nextjs/route-handler-auth")).toBeDefined()
+    expect(findBy(receipt, "http/WebhookPayloadMerge.ts", "core/proto-clobber")).toBeDefined()
+    expect(findBy(receipt, "prisma/UserSignupRace.ts", "prisma/find-then-create-race")).toBeDefined()
+    expect(findBy(receipt, "prisma/UserSignupRace.ts", "prisma/sensitive-field-leak")).toBeDefined()
+    expect(findBy(receipt, "jank/VirtualListScroller.tsx", "deep/jank/forced-reflow-loop-cycle")).toBeDefined()
+    expect(findBy(receipt, "jank/VirtualListScroller.tsx", "deep/jank/frame-budget-exceeded")).toBeDefined()
+    expect(findBy(receipt, "jank/VirtualListScroller.tsx", "deep/jank/non-passive-scroll-listener")).toBeDefined()
+    expect(findBy(receipt, "jank/VirtualListScroller.tsx", "deep/jank/layout-triggering-animation")).toBeDefined()
+
     if (hasZ3) {
       expect(findBy(receipt, "typescript/ResponsiveHeader.tsx", "deep/systems/css-stacking-context-occlusion")?.counterexample).toContain("vw=")
     }
@@ -119,16 +145,16 @@ describe("example-bugs showcase", () => {
   test("catches SolidJS example bugs via solidFrameworkPlugin", async () => {
     // Note: src/frameworks/solid/plugin.ts filters by ctx.enabledRuleIds, which CLI commands-verify.ts
     // populates only from ALL_BUILTIN_PLUGINS rather than framework plugins; verify directly here.
-    const paths = ["example-bugs/solid/SignalDestructure.tsx", "example-bugs/solid/AsyncOwnerRace.tsx"]
+    const paths = ["examples/solid/SignalDestructure.tsx", "examples/solid/AsyncOwnerRace.tsx"]
     const codeFiles = paths.map((path) => ({ path, code: readFileSync(join(ROOT, path), "utf8") }))
     const wasRegistered = getFrameworkPlugin(solidFrameworkPlugin.id) !== undefined
     if (!wasRegistered) registerFrameworkPlugin(solidFrameworkPlugin)
     try {
       const out = await solidFrameworkPlugin.verify({ codeFiles, tsxFiles: codeFiles, allProjectPaths: paths })
-      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/SignalDestructure.tsx") && f.code === "solid/props-destructure-reactivity-loss")).toBeDefined()
-      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/memo-impure-write")).toBeDefined()
-      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/async-owner-loss")).toBeDefined()
-      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/effect-missing-cleanup")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("examples/solid/SignalDestructure.tsx") && f.code === "solid/props-destructure-reactivity-loss")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("examples/solid/AsyncOwnerRace.tsx") && f.code === "solid/memo-impure-write")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("examples/solid/AsyncOwnerRace.tsx") && f.code === "solid/async-owner-loss")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("examples/solid/AsyncOwnerRace.tsx") && f.code === "solid/effect-missing-cleanup")).toBeDefined()
     } finally {
       if (!wasRegistered) unregisterFrameworkPlugin(solidFrameworkPlugin.id)
     }

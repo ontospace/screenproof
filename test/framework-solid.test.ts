@@ -13,7 +13,7 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/solid/SignalsKernel.dfy")
-const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "example-bugs/solid/SignalDestructure.tsx")
+const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "examples/solid/SignalDestructure.tsx")
 
 const extract = (file: string, code: string) => extractSolidFromSourceFile(ts, file, parseSourceFile(ts, file, code))
 
@@ -75,7 +75,7 @@ describe("SolidJS framework plugin", () => {
 
   test("Rule 1: props destructure & top-level signal read (example bug + safe component)", () => {
     const exampleSrc = readFileSync(EXAMPLE_BUG_PATH, "utf8")
-    const bad = extract("example-bugs/solid/SignalDestructure.tsx", exampleSrc)
+    const bad = extract("examples/solid/SignalDestructure.tsx", exampleSrc)
     const badObs = bad.obligations.filter((o) => o.ruleId === "solid/props-destructure-reactivity-loss")
     expect(badObs.some((o) => !o.ok && o.detailKind === "destructured-param")).toBe(true)
     expect(badObs.some((o) => !o.ok && o.detailKind === "top-level-signal")).toBe(true)
@@ -246,7 +246,7 @@ createEffect(() => {
     test("batched plugin verification proves safe obligations and refutes all 5 rules in ONE Bayleaf call (native)", async () => {
       await withSolidPlugin(async () => {
         const files = [
-          { path: "example-bugs/solid/SignalDestructure.tsx", code: readFileSync(EXAMPLE_BUG_PATH, "utf8") },
+          { path: "examples/solid/SignalDestructure.tsx", code: readFileSync(EXAMPLE_BUG_PATH, "utf8") },
           {
             path: "src/AllViolations.ts",
             code: `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"

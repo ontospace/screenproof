@@ -8,12 +8,12 @@ const ROOT = resolve(import.meta.dir, "..")
 const DIST_CLI = join(ROOT, "dist/bin/screenproof.mjs")
 const SRC_CLI = join(ROOT, "src/bin/screenproof.ts")
 const CLI_PATH = existsSync(DIST_CLI) ? DIST_CLI : SRC_CLI
-const EXAMPLES_DIR = join(ROOT, "example-bugs")
+const EXAMPLES_DIR = join(ROOT, "examples")
 
 const GIBBERISH_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\$Is_|\$Heap|!val!|http:cmd\d|(?<!\.)\.\.(?!\.|\/)/
 
 describe("output legibility", () => {
-  test("example-bugs pretty and JSON output contain zero solver/internal gibberish symbols", () => {
+  test("examples pretty and JSON output contain zero solver/internal gibberish symbols", () => {
     const pretty = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",

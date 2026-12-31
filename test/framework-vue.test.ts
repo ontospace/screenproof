@@ -13,7 +13,7 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/vue/ReactivityKernel.dfy")
-const EXAMPLE_VUE_PATH = resolve(REPO_ROOT, "example-bugs/vue/WatchAsyncLeak.vue")
+const EXAMPLE_VUE_PATH = resolve(REPO_ROOT, "examples/vue/WatchAsyncLeak.vue")
 
 const makeProject = (files: Readonly<Record<string, string>>): ProjectSnapshot => ({
   rootDir: REPO_ROOT,
@@ -152,8 +152,8 @@ describe("Vue 3 framework plugin", () => {
     const compObs = extractVueObligationsFromCodeFile(ts, undefined, "composable.ts", composableTopLevel).filter((o) => o.ruleId === "vue/reactive-destructure-loss")
     expect(compObs.filter((o) => !o.safe).length).toBe(1)
 
-    const storeLoopSource = readFileSync(resolve(REPO_ROOT, "example-bugs/vue/ReactiveStoreLoop.vue"), "utf8")
-    const storeLoopObs = extractVueObligationsFromSfc(ts, undefined, "example-bugs/vue/ReactiveStoreLoop.vue", storeLoopSource)
+    const storeLoopSource = readFileSync(resolve(REPO_ROOT, "examples/vue/ReactiveStoreLoop.vue"), "utf8")
+    const storeLoopObs = extractVueObligationsFromSfc(ts, undefined, "examples/vue/ReactiveStoreLoop.vue", storeLoopSource)
     expect(storeLoopObs.filter((o) => o.ruleId === "vue/reactive-destructure-loss" && !o.safe).length).toBe(2)
     expect(storeLoopObs.filter((o) => o.ruleId === "vue/watch-cycle-divergence" && !o.safe).length).toBe(2)
   })
@@ -274,13 +274,13 @@ describe("Vue 3 framework plugin", () => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("plugin verifies example-bugs/vue/WatchAsyncLeak.vue in one batched Bayleaf call covering all 5 rules", async () => {
+  test("plugin verifies examples/vue/WatchAsyncLeak.vue in one batched Bayleaf call covering all 5 rules", async () => {
     const vueSource = readFileSync(EXAMPLE_VUE_PATH, "utf8")
     const out = await vueFrameworkPlugin.verify({
-      project: makeProject({ "example-bugs/vue/WatchAsyncLeak.vue": vueSource }),
+      project: makeProject({ "examples/vue/WatchAsyncLeak.vue": vueSource }),
       codeFiles: [],
       tsxFiles: [],
-      allProjectPaths: ["example-bugs/vue/WatchAsyncLeak.vue"],
+      allProjectPaths: ["examples/vue/WatchAsyncLeak.vue"],
       timeoutMs: 15_000,
     })
 
@@ -290,15 +290,15 @@ describe("Vue 3 framework plugin", () => {
     }
 
     const destructure = out.findings.find((f) => f.code === "vue/reactive-destructure-loss")
-    expect(destructure?.location).toBe("example-bugs/vue/WatchAsyncLeak.vue:10")
+    expect(destructure?.location).toBe("examples/vue/WatchAsyncLeak.vue:10")
     expect(destructure?.level).toBe("smt-proved")
 
     const impure = out.findings.find((f) => f.code === "vue/computed-impure-write")
-    expect(impure?.location).toBe("example-bugs/vue/WatchAsyncLeak.vue:17")
+    expect(impure?.location).toBe("examples/vue/WatchAsyncLeak.vue:17")
     expect(impure?.level).toBe("smt-proved")
 
     const asyncRace = out.findings.find((f) => f.code === "vue/watch-async-stale-race")
-    expect(asyncRace?.location).toBe("example-bugs/vue/WatchAsyncLeak.vue:25")
+    expect(asyncRace?.location).toBe("examples/vue/WatchAsyncLeak.vue:25")
     expect(asyncRace?.level).toBe("smt-proved")
   }, 45_000)
 

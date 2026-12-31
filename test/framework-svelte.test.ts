@@ -14,7 +14,7 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(ROOT, "specs/frameworks/svelte/RunesKernel.dfy")
-const EXAMPLE_CYCLE_PATH = resolve(ROOT, "example-bugs/svelte/EffectCycle.svelte")
+const EXAMPLE_CYCLE_PATH = resolve(ROOT, "examples/svelte/EffectCycle.svelte")
 
 const makeProject = (files: Readonly<Record<string, string>>): ProjectSnapshot => ({
   rootDir: "/tmp/svelte-test",
@@ -117,7 +117,7 @@ describe("svelte plugin cue", () => {
 describe("svelte rune rules extraction", () => {
   test("detects and passes svelte/effect-state-cycle (direct, derived, guarded, untrack, fixture)", () => {
     const exampleSrc = readFileSync(EXAMPLE_CYCLE_PATH, "utf8")
-    const exampleObs = extractSvelteObligations(ts, "example-bugs/svelte/EffectCycle.svelte", exampleSrc)
+    const exampleObs = extractSvelteObligations(ts, "examples/svelte/EffectCycle.svelte", exampleSrc)
     const exampleCycle = exampleObs.find((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")
     expect(exampleCycle).toBeDefined()
     expect(exampleCycle!.line).toBe(7)

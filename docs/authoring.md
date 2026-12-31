@@ -132,7 +132,7 @@ To add a rule to an existing plugin (e.g. `react`, `vue`, `nextjs`, `http`, `db`
 1. Add or update the obligation in `specs/frameworks/<name>/<Kernel>.dfy`.
 2. Extract the check in `src/frameworks/<name>/extract.ts` and compose it in `compose.ts`.
 3. Add the rule entry to `src/frameworks/<name>/plugin.ts`.
-4. Add a minimal fixture under `example-bugs/<name>/` and positive + negative tests in `test/framework-<name>.test.ts`.
+4. Add a minimal fixture under `examples/<name>/` and positive + negative tests in `test/framework-<name>.test.ts`.
 5. Run `bun run verify:frameworks && bun run verify:drift --offline --run-tests`.
 
 ## 5. `package.json` auto-discovery and runtime contracts

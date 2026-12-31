@@ -197,7 +197,7 @@ describe("formal engines: sw-multitab DPOR + statechart", () => {
 
 describe("formal engines: resource-typestate CFG fixed-point", () => {
   test("computes shortest CFG path witness for MediaPreviewLeak.ts", async () => {
-    const src = readFileSync(join(ROOT, "example-bugs/typescript/MediaPreviewLeak.ts"), "utf8")
+    const src = readFileSync(join(ROOT, "examples/typescript/MediaPreviewLeak.ts"), "utf8")
     const report = await verifyResourceTypestate({ source: src, fileName: "MediaPreviewLeak.ts" })
     expect(report.ok).toBe(false)
     const f = report.findings.find((x) => x.code === "resource-leak-early-return")

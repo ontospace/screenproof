@@ -13,8 +13,8 @@ import { checkDafnyVacuity } from "../src/verify/vacuity"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/http/MiddlewareAuthKernel.dfy")
-const DOUBLE_SEND_PATH = resolve(REPO_ROOT, "example-bugs/http/DoubleSendRoute.ts")
-const SSRF_BYPASS_PATH = resolve(REPO_ROOT, "example-bugs/http/SsrfAllowlistBypass.ts")
+const DOUBLE_SEND_PATH = resolve(REPO_ROOT, "examples/http/DoubleSendRoute.ts")
+const SSRF_BYPASS_PATH = resolve(REPO_ROOT, "examples/http/SsrfAllowlistBypass.ts")
 
 const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
 
@@ -307,16 +307,16 @@ app.get("/safe", async (req, res) => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("end-to-end verify detects bugs in example-bugs/http fixtures with clean counterexamples", async () => {
+  test("end-to-end verify detects bugs in examples/http fixtures with clean counterexamples", async () => {
     const doubleSendCode = readFileSync(DOUBLE_SEND_PATH, "utf8")
     const ssrfCode = readFileSync(SSRF_BYPASS_PATH, "utf8")
     const out = await httpFrameworkPlugin.verify({
       codeFiles: [
-        { path: "example-bugs/http/DoubleSendRoute.ts", code: doubleSendCode },
-        { path: "example-bugs/http/SsrfAllowlistBypass.ts", code: ssrfCode },
+        { path: "examples/http/DoubleSendRoute.ts", code: doubleSendCode },
+        { path: "examples/http/SsrfAllowlistBypass.ts", code: ssrfCode },
       ],
       tsxFiles: [],
-      allProjectPaths: ["example-bugs/http/DoubleSendRoute.ts", "example-bugs/http/SsrfAllowlistBypass.ts"],
+      allProjectPaths: ["examples/http/DoubleSendRoute.ts", "examples/http/SsrfAllowlistBypass.ts"],
       timeoutMs: 15_000,
     })
     const codes = new Set(out.findings.map((f) => f.code))
