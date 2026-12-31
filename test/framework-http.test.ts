@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Tests HTTP server plugin, MiddlewareAuthKernel vacuity/soundness, Z3 QF_S SSRF/path synthesis, and Bayleaf composition.
+// Tests HTTP server plugin, MiddlewareAuthKernel vacuity/soundness, Z3 QF_S SSRF/path synthesis, and Bayleaf composition.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

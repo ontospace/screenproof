@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Extracts <script> and <script setup> blocks from Vue 3 SFC files with exact 1-indexed line offsets.
+// Extracts <script> and <script setup> blocks from Vue 3 SFC files with exact 1-indexed line offsets.
 
 export type VueScriptLang = "ts" | "tsx" | "js" | "jsx"
 

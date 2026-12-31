@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Z3 QF_LRA/QF_NRA commutativity verifier for 2-argument CRDT merge functions.
+// Z3 QF_LRA/QF_NRA commutativity verifier for 2-argument CRDT merge functions.
 import type { EngineReceipt } from "../../../receipt"
 import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { runZ3Smt2 } from "../../smt"

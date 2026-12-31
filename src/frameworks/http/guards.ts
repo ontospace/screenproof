@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST extraction and Z3 QF_S witness synthesis for HTTP SSRF URL and path traversal guard bypasses.
+// AST extraction and Z3 QF_S witness synthesis for HTTP SSRF URL and path traversal guard bypasses.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import type { SmtRunResult } from "../../verify/smt"
 import { solvePathObs, solveSsrfObs, type HttpGuardObligation, type HttpGuardOptions, type HttpGuardRuleId, type WeakStringGuard } from "./guards-smt"

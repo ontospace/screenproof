@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P8a dynamic i18n key exhaustiveness, CLDR plurals, placeholder parity, HTML/BiDi safety.
+// Type contracts for P8a dynamic i18n key exhaustiveness, CLDR plurals, placeholder parity, HTML/BiDi safety.
 import type { Statechart } from "../statechart/types"
 
 /** CLDR cardinal plural categories. */

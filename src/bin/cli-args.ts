@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Strict CLI argument parser, version resolver, help text, flag hints, and exit codes.
+// Strict CLI argument parser, version resolver, help text, flag hints, and exit codes.
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
@@ -16,7 +16,7 @@ export type CliEngine = "auto" | "blood" | "chromium"
 type CliFormat = "pretty" | "compact" | "json" | "sarif" | "github"
 type CheckStep = "static" | "formal" | "extract" | "deep" | "smt" | "prove" | "fuzz" | "plugins" | "crawl"
 
-export const KNOWN_COMMANDS = ["check", "prove", "fuzz", "diff", "statechart", "crawl", "doctor", "replay", "rules", "explain", "init", "skill"] as const
+export const KNOWN_COMMANDS = ["check", "prove", "guard", "fuzz", "diff", "statechart", "crawl", "doctor", "replay", "rules", "explain", "init", "skill"] as const
 const VALID_PROFILES = ["fast", "standard", "strict", "all"] as const
 const VALID_ENGINES = ["auto", "blood", "chromium"] as const
 const VALID_FORMATS = ["pretty", "compact", "json", "sarif", "github"] as const
@@ -69,6 +69,10 @@ export interface ParsedCli {
   readonly maxDuration?: number
   readonly runs?: number
   readonly seed?: number
+  readonly seeds?: number
+  readonly checkMutations: boolean
+  readonly outDir?: string
+  readonly guardMode?: "throw" | "log"
   readonly twice: boolean
   readonly mermaid: boolean
   readonly since?: string
@@ -155,6 +159,7 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
     "Usage: screenproof check [PATH] [--crawl URL] [--skip STEP] [--no-deep|--no-smt|--no-prove|--no-fuzz|--no-extract|--no-plugins]\n  [--profile fast|standard|strict|all] [--format pretty|compact|json|sarif|github] [--changed|--staged|--since REF]\n  [--rule PATTERN] [--baseline FILE] [--update-baseline FILE] [--fix [--dry-run]] [--strict] [--max-warnings N]\n  [--quiet] [--verbose] [--no-cache|--cache-dir DIR] [--max-files N] [--max-duration MS] [--runs N] [--seed N] [--twice]\n  [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood] [--config FILE|--no-config]\n  [--statechart FILE] [--entry FILE] [--machine FILE] [--receipt FILE] [--html FILE] [--json|--agent]",
   prove:
     "Usage: screenproof prove [PATH] [--max-files N] [--max-duration MS] [--seed N] [--no-cache|--cache-dir DIR]\n  [--format pretty|compact|json|sarif|github] [--strict] [--receipt FILE] [--json|--agent]",
+  guard: "Usage: screenproof guard [PATH] [--out DIR] [--mode throw|log] [--dry-run] [--json]",
   fuzz: "Usage: screenproof fuzz <file> [--runs N] [--seed N] [--twice] [--format ...] [--receipt FILE] [--json|--agent]",
   diff: "Usage: screenproof diff <git-ref> [statechart.json] [--since REF] [--statechart FILE] [--json|--agent]",
   statechart: "Usage: screenproof statechart <file> [--mermaid] [--json|--agent]",
@@ -208,6 +213,10 @@ const OPTIONS_SPEC = {
   "max-duration": { type: "string" },
   runs: { type: "string" },
   seed: { type: "string" },
+  seeds: { type: "string" },
+  "check-mutations": { type: "boolean" },
+  out: { type: "string" },
+  mode: { type: "string" },
   twice: { type: "boolean" },
   mermaid: { type: "boolean" },
   since: { type: "string" },
@@ -318,6 +327,8 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   const maxWarnings = parseIntMin(v["max-warnings"], "--max-warnings", 0)
   const runs = parseIntMin(v.runs, "--runs", 1)
   const seed = parseIntMin(v.seed, "--seed", 0)
+  const seeds = parseIntMin(v.seeds, "--seeds", 1)
+  if (v.mode !== undefined && v.mode !== "throw" && v.mode !== "log") throw new Error(`Invalid --mode "${v.mode}". Expected "throw" or "log".`)
   const [command, ...rest] = parsed.positionals
 
   return {
@@ -358,6 +369,10 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     ...(maxDuration !== undefined ? { maxDuration } : {}),
     ...(runs !== undefined ? { runs } : {}),
     ...(seed !== undefined ? { seed } : {}),
+    ...(seeds !== undefined ? { seeds } : {}),
+    checkMutations: v["check-mutations"] === true,
+    ...(v.out !== undefined ? { outDir: v.out } : {}),
+    ...(v.mode !== undefined ? { guardMode: v.mode as "throw" | "log" } : {}),
     twice: v.twice === true,
     mermaid: v.mermaid === true,
     ...(v.since !== undefined ? { since: v.since } : {}),

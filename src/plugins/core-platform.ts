@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Platform/runtime core rules (P21, P23, P24a, P28, P29, P30a, P31) for corePlugin.
+// Platform/runtime core rules (P21, P23, P24a, P28, P29, P30a, P31) for corePlugin.
 import { verifyEditLens, type EditLens } from "../check/lenses/index"
 import { checkIframeSandbox, checkOutboundPostMessage, type IframeSpec, type OutboundPostMessageCall } from "../check/postmessage/index"
 import { verifySanitizer, type SanitizerSpec } from "../check/sanitizer/index"

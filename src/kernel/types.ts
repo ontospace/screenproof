@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
+// Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 
 export type ProjectMode = "auto" | "app" | "library"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Lowers React tree CFG/IR facts into Bayleaf Dafny kernel modules and Z3 SMT-LIB2 obligations.
+// Lowers React tree CFG/IR facts into Bayleaf Dafny kernel modules and Z3 SMT-LIB2 obligations.
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import { proveAgainstFrameworkKernel, type ComposeKernelResult, type KernelId } from "../../kernel-compose"
 import { runZ3Smt2, type SmtRunResult } from "../../smt"

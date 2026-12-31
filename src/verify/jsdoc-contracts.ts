@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Verifies @screenproof-cleanup, @screenproof-no-destructure, @screenproof-pure, and @screenproof-invariant JSDoc contracts across source and .d.ts files.
+// Verifies @screenproof-cleanup, @screenproof-no-destructure, @screenproof-pure, and @screenproof-invariant JSDoc contracts across source and .d.ts files.
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
@@ -51,7 +51,12 @@ export interface JsdocContractReport {
   readonly contracts: readonly JsdocContractInfo[]
 }
 
-const CUE_RE = /@screenproof-(?:cleanup|no-destructure|pure|invariant)\b/
+const TAG_LINE_PREFIX = "(?:^|\\r?\\n)\\s*(?:\\/\\*\\*|\\*)?\\s*"
+const CUE_RE = /(?:^|\r?\n)\s*(?:\/\*\*|\*)?\s*@screenproof-(?:cleanup|no-destructure|pure|invariant)\b/
+const CLEANUP_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-cleanup\\b`)
+const NO_DESTRUCTURE_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-no-destructure\\b`)
+const PURE_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-pure\\b`)
+const INVARIANT_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-invariant\\s+([^\\r\\n*]+)`, "g")
 const CLEANUP_REGISTRARS = new Set(["onUnmounted", "onCleanup", "onDestroy", "ngOnDestroy"])
 const EFFECT_HOOKS = new Set(["useEffect", "useLayoutEffect"])
 const MUTATED_GLOBAL_ROOTS = new Set(["window", "document", "globalThis"])
@@ -71,14 +76,13 @@ const extractJsdoc = (ts: TsModule, sf: TsSourceFile, node: TsNode): string =>
     .filter((r) => sf.text.slice(r.pos, r.pos + 3) === "/**")
     .map((b) => sf.text.slice(b.pos, b.end))
     .join("\n")
-const parseInvariants = (comment: string): readonly string[] =>
-  [...comment.matchAll(/@screenproof-invariant\s+([^\r\n*]+)/g)].map((m) => (m[1] ?? "").trim()).filter((s) => s.length > 0)
+const parseInvariants = (comment: string): readonly string[] => [...comment.matchAll(INVARIANT_TAG_RE)].map((m) => (m[1] ?? "").trim()).filter((s) => s.length > 0)
 const parseTags = (comment: string): Omit<JsdocContractInfo, "name" | "sourcePath"> | undefined =>
   CUE_RE.test(comment)
     ? {
-        cleanup: /@screenproof-cleanup\b/.test(comment),
-        noDestructure: /@screenproof-no-destructure\b/.test(comment),
-        pure: /@screenproof-pure\b/.test(comment),
+        cleanup: CLEANUP_TAG_RE.test(comment),
+        noDestructure: NO_DESTRUCTURE_TAG_RE.test(comment),
+        pure: PURE_TAG_RE.test(comment),
         invariants: parseInvariants(comment),
       }
     : undefined

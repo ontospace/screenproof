@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Deterministic seeded fuzzer and delta-shrinker with sp1 replay tokens.
+// Deterministic seeded fuzzer and delta-shrinker with sp1 replay tokens.
 import type { UiMachineModule } from "../machine"
 import { nextPrngState, normalizeSeed, prngIndex } from "./prng"
 import { decodeReplayToken, encodeReplayToken, type ReplayPayload } from "./replay-token"

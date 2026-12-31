@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Registry and runner for modular Screenproof framework plugins.
+// Registry and runner for modular Screenproof framework plugins.
 import type { TrustBoundaryItem } from "../receipt"
 import type { FrameworkKernelSpec, FrameworkPhase, FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, FrameworkVerifyOutput } from "./types"
 

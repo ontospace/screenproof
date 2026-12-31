@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
+// Prototype module kept or replaced in Waves 2-5.
 import { nextSequence, shouldAcceptLogEntry } from "./machine-rules"
 
 /** Return type produced by a pure UI machine `update` transition. */

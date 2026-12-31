@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST extractor for Svelte 5 runes obligations across .svelte scripts and .svelte.ts/.js modules.
+// AST extractor for Svelte 5 runes obligations across .svelte scripts and .svelte.ts/.js modules.
 import { checkSvelteDerivedCall, checkSvelteRawBlock, isReadIdent, type SvelteCheckUnit } from "./extract-checks"
 import { extractSvelteScripts, isSvelteSfcPath, mapScriptLineToSfc } from "./sfc"
 

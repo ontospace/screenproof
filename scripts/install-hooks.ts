@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Install hk Git hooks from package.json prepare when mise and hk are available.
+// Install hk Git hooks from package.json prepare when mise and hk are available.
 import { spawnSync } from "node:child_process"
 
 const skip = (): boolean => Boolean(process.env.CI || process.env.HK === "0")

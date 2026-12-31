@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Deterministic zero-dep fault-injection doubles for WebSocket, storage, and virtual clock.
+// Deterministic zero-dep fault-injection doubles for WebSocket, storage, and virtual clock.
 import {
   DroppedReplyError,
   InjectedStatusError,

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Runtime certifying-algorithm wrapper and optional BroadcastChannel cross-tab sync helper.
+// Runtime certifying-algorithm wrapper and optional BroadcastChannel cross-tab sync helper.
 
 /** Error thrown when a certifying `checkResult(input, output)` predicate rejects an output. */
 export class CertifyingCheckError<I = unknown, O = unknown> extends Error {

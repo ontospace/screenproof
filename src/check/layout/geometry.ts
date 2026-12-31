@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Continuous-viewport P2 layout geometry and Troika P12 rely/guarantee reflow checks.
+// Continuous-viewport P2 layout geometry and Troika P12 rely/guarantee reflow checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { EngineReceipt } from "../../receipt"
 import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"

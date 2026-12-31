@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Extracts <script> and <script module> blocks from Svelte 5 SFCs with exact line-offset mapping.
+// Extracts <script> and <script module> blocks from Svelte 5 SFCs with exact line-offset mapping.
 
 export interface SvelteScriptBlock {
   readonly code: string

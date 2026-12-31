@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Helper lowering utilities for P11 React effect hooks, async CPS continuations, and deps-intent comments.
+// Helper lowering utilities for P11 React effect hooks, async CPS continuations, and deps-intent comments.
 import {
   collectCleanupInfo,
   collectPostAwaitSetters,

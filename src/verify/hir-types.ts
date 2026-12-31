@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): SSA-HIR algebraic type definitions for TypeScript lowering.
+// SSA-HIR algebraic type definitions for TypeScript lowering.
 
 export type HirType =
   | { readonly kind: "int" }

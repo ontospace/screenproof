@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches HTTP server obligations into one Bayleaf verification call against http/MiddlewareAuthKernel.
+// Batches HTTP server obligations into one Bayleaf verification call against http/MiddlewareAuthKernel.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

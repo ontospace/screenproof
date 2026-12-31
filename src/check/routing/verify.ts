@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P7 declarative RouteTable verifier (shadowing, ambiguity, auth-gate reachability, redirect allowlist, round-trip).
+// P7 declarative RouteTable verifier (shadowing, ambiguity, auth-gate reachability, redirect allowlist, round-trip).
 import { isRouteReportClean, sameSegmentCount, shadowsEarlier } from "./rules"
 import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteTable } from "./types"
 

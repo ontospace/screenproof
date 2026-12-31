@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P14 WCAG 2.1/2.2 contrast (default), opt-in APCA, and Machado CVD checks using outward-rounded interval arithmetic.
+// P14 WCAG 2.1/2.2 contrast (default), opt-in APCA, and Machado CVD checks using outward-rounded interval arithmetic.
 import type { RuleDiagnostic } from "../../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../../receipt"
 import type { EngineReceipt } from "../../receipt"
@@ -99,7 +99,7 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
       return idx < 3 ? n / 255 : n
     })
     if (nums.some((n) => !Number.isFinite(n))) return { ok: false, reason: `non-numeric channel in '${input}'` }
-    const r = nums[0]!
+    const r = nums[0] ?? 0
     const g = nums[1]!
     const b = nums[2]!
     const a = nums[3] ?? 1

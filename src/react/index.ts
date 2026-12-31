@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-dep React 18/19 structural adapter with StrictMode-safe cached useSyncExternalStore snapshots and projection oracle integration.
+// Zero-dep React 18/19 structural adapter with StrictMode-safe cached useSyncExternalStore snapshots and projection oracle integration.
 import { bindUiMachine } from "../machine"
 import type { BindUiMachineOptions, BoundUiMachine, TransitionResult, UiMachineModule } from "../machine"
 import type { Statechart } from "../statechart/types"

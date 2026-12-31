@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Wires all 7 src/extract/* real-code auto-extractors into Screenproof's formal check engines.
+// Wires all 7 src/extract/* real-code auto-extractors into Screenproof's formal check engines.
 import { checkContrast } from "../check/color/index"
 import { verifyFocusGraph } from "../check/focus/index"
 import { verifyI18nCatalogs } from "../check/i18n/index"

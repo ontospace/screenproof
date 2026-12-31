@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Deterministic zero-dep fault-injection transport adapter and shared error classes.
+// Deterministic zero-dep fault-injection transport adapter and shared error classes.
 import { nextPrngState, normalizeSeed, prngIndex } from "./prng"
 
 /** Minimal request/response transport contract for fault injection. */

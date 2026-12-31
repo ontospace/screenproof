@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-extracts Statechart models from useReducer, XState createMachine, and init/update TS/TSX ASTs.
+// Auto-extracts Statechart models from useReducer, XState createMachine, and init/update TS/TSX ASTs.
 import type { StateNode, Statechart, Transition } from "../check/statechart/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 

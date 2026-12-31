@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P5 runtime algebraic law checker (Undo/Redo, optimistic, collections, validation/schema, CRDT, currency safety).
+// P5 runtime algebraic law checker (Undo/Redo, optimistic, collections, validation/schema, CRDT, currency safety).
 import { isAlgebraClean, isPaginationConserved, isSubsetSizeValid } from "./rules"
 import type {
   AlgebraLawReport,

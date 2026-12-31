@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript bounded contract verifiers for external stores, reducers, and React 19 transition schedules.
+// TypeScript bounded contract verifiers for external stores, reducers, and React 19 transition schedules.
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 
 /** Structural store contract matching React's `useSyncExternalStore` arguments. */

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Synchronous TypeScript AST helpers, edit validation, and syntax verification for Screenproof autofixes.
+// Synchronous TypeScript AST helpers, edit validation, and syntax verification for Screenproof autofixes.
 import { createRequire } from "node:module"
 import { parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
 

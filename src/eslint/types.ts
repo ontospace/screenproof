@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-dependency structural types for ESLint 9 flat plugins and Oxlint jsPlugins.
+// Zero-dependency structural types for ESLint 9 flat plugins and Oxlint jsPlugins.
 
 export interface AstPosition {
   readonly line: number

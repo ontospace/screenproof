@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Structural Expo/React Native adapter with zero top-level react-native imports, AppState lifecycle checks, 44pt/48dp geometry checks, and idb/Maestro drivers.
+// Structural Expo/React Native adapter with zero top-level react-native imports, AppState lifecycle checks, 44pt/48dp geometry checks, and idb/Maestro drivers.
 import { boxesOverlap, hasHorizontalOverflow } from "../browser/geometry-rules"
 import type { RuleDiagnostic } from "../kernel/types"
 import type { BoundUiMachine, UiMachineModule } from "../machine"

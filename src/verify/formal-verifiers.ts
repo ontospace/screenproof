@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Wires all 11 formal AST/SMT/Bayleaf verifiers in src/verify/* into screenproof check with shared AST caching.
+// Wires all 11 formal AST/SMT/Bayleaf verifiers in src/verify/* into screenproof check with shared AST caching.
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { verifyAgentUiSource } from "./agent-ui/index"
@@ -22,7 +22,7 @@ import {
 } from "./formal-cues"
 import { isUiMachineSource } from "./harness"
 import { hasSsrCues, verifyHydration } from "./hydration/index"
-import { hasJsdocContractCue, verifyJsdocContracts } from "./jsdoc-contracts"
+import { runFormalTsContractAndAutoPasses } from "./formal-ts-pass"
 import { verifyStorageLensMigration } from "./lens/index"
 import { verifyOcapConfinement } from "./ocap/index"
 import { PoolAbortedError, runPool } from "./pool"
@@ -48,6 +48,8 @@ export interface FormalAuditOptions {
   readonly skipSmt?: boolean
   /** Skip only Bayleaf UI machine proving (step 11) while keeping SMT checks in other verifiers active. */
   readonly skipProve?: boolean
+  readonly seeds?: readonly number[]
+  readonly checkMutations?: boolean
   readonly allowedOrigins?: readonly string[]
   readonly signal?: AbortSignal
   /** Optional relative-file filter (e.g. from `--since <ref>`) restricting per-file reports while keeping full module graph. */
@@ -463,31 +465,25 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
     }
   }
 
-  // 12. JSDoc consumer & purity contracts (@screenproof-*)
-  if (runGlobal && codeFiles.length > 0 && codeFiles.some((f) => hasJsdocContractCue(f.code))) {
-    const jsdocReport = await verifyJsdocContracts(
-      codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-      {
-        rootDir: project.rootDir,
-        astCache,
-        skipSmt: opts.skipSmt === true,
-        ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-      }
-    )
-    for (const jf of jsdocReport.findings) {
-      if (!shouldIncludeFile(stripLoc(jf.location), onlyFiles)) continue
-      findings.push({
-        severity: mapSeverity(jf.severity),
-        code: jf.code,
-        location: jf.location,
-        message: jf.message,
-        level: jf.level,
-        ...(jf.counterexample !== undefined ? { counterexample: jf.counterexample } : {}),
-      })
-    }
-    proved.push(...jsdocReport.proved)
-    trustBoundary.push(...jsdocReport.trustBoundary)
+  // 12–14. JSDoc contracts, native //@ ts-dafny contracts, and zero-annotation auto-proofs
+  if (runGlobal) {
+    await runFormalTsContractAndAutoPasses({
+      project,
+      codeFiles,
+      astCache,
+      getAst,
+      ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+      skipSmt: opts.skipSmt === true,
+      skipProve: opts.skipProve === true,
+      ...(opts.seeds !== undefined ? { seeds: opts.seeds } : {}),
+      ...(opts.checkMutations !== undefined ? { checkMutations: opts.checkMutations } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      findings,
+      proved,
+      trustBoundary,
+      coveredRuleIds,
+    })
   }
 
   return { findings, proved, trustBoundary, coveredRuleIds }

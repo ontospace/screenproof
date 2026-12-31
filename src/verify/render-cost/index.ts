@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P32 RenderCostProof emitting QF_LRA DOM cardinality bounds and static-ir-proved memoization/context fan-out checks.
+// P32 RenderCostProof emitting QF_LRA DOM cardinality bounds and static-ir-proved memoization/context fan-out checks.
 import { lAdd, lConst, linearConstraint, lScale, lVar, type LinearSpec } from "../../check/layout/constraints"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { lineOf, loadTypeScript, parseSourceFile } from "../ast-utils"

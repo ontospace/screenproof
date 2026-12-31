@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Validate relative Markdown links, README HTML asset refs, and all 7 brand assets.
+// Validate relative Markdown links, README HTML asset refs, and all 7 brand assets.
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit tests for inter-component React tree & concurrent rendering deep formal verification.
+// Unit tests for inter-component React tree & concurrent rendering deep formal verification.
 import { describe, expect, test } from "bun:test"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { loadTypeScript } from "../src/verify/hir"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Block .js/.jsx/.mjs/.cjs source files outside dist and fixtures.
+// Block .js/.jsx/.mjs/.cjs source files outside dist and fixtures.
 import { existsSync, readdirSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 

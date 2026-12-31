@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): `screenproof doctor` diagnostics plus git-changed/staged, rule-glob, and baseline fingerprint helpers.
+// `screenproof doctor` diagnostics plus git-changed/staged, rule-glob, and baseline fingerprint helpers.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"

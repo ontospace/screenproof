@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches extracted Svelte 5 rune obligations into one Bayleaf verification query against svelte/RunesKernel.
+// Batches extracted Svelte 5 rune obligations into one Bayleaf verification query against svelte/RunesKernel.
 import type { BayleafBackend } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"
 import { proveAgainstFrameworkKernel, type ComposeKernelResult } from "../../verify/kernel-compose"

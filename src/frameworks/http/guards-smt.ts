@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Z3 QF_S query builders and memoized witness synthesis helpers for HTTP SSRF and path traversal guards.
+// Z3 QF_S query builders and memoized witness synthesis helpers for HTTP SSRF and path traversal guards.
 import type { VcCache } from "../../verify/cache"
 import { runZ3Smt2, type SmtRunResult } from "../../verify/smt"
 

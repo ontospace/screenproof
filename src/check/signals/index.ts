@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P29 fine-grained reactive signal graph checker for cycles, diamond glitches, and unbatched cross-invariants.
+// P29 fine-grained reactive signal graph checker for cycles, diamond glitches, and unbatched cross-invariants.
 import type { ProofLevel } from "../../receipt"
 
 export type SchedulerMode = "push-naive" | "topological-epoch" | "push-pull-epoch"

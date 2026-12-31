@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Content-addressed VC cache with optional disk persistence using Node fs/crypto.
+// Content-addressed VC cache with optional disk persistence using Node fs/crypto.
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

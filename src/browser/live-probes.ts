@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Live DOM focus, CLS, route-header, pseudo-locale, and reflow probes for the CDP browser oracle.
+// Live DOM focus, CLS, route-header, pseudo-locale, and reflow probes for the CDP browser oracle.
 import { verifyHeaderPolicies, type HeaderReport, type RouteHeaderPolicy } from "../check/headers/index"
 import { checkClsZero, type ClsBoxPair } from "../check/layout/reflow"
 import type { BrowserPageLike } from "./geometry-oracle"

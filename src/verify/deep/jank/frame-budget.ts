@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Worst-case frame-budget cost extractor and Z3 QF_LRA solver finding exact threshold N*.
+// Worst-case frame-budget cost extractor and Z3 QF_LRA solver finding exact threshold N*.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -115,6 +115,7 @@ const NON_STATE_BLOCKERS = new Set(["setTimeout", "setInterval", "setImmediate"]
 const ITER_METHODS = new Set(["forEach", "map", "filter", "reduce", "some", "every", "flatMap"])
 const DOM_WRITE_PROPS = new Set(["innerHTML", "outerHTML", "textContent", "innerText", "className"])
 const DOM_WRITE_METHODS = new Set(["appendChild", "insertBefore", "removeChild", "replaceChild", "append", "prepend"])
+const UI_CUE_RE = /(?:\b(?:document|window|requestAnimationFrame|style|classList|getBoundingClientRect|offsetWidth|offsetHeight|scrollTop|set[A-Z]\w*\s*\()|<[A-Za-z])/
 const fmtReal = (v: number): string => Math.max(0, v).toFixed(4)
 const round2 = (v: number): number => Math.round(v * 100) / 100
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
@@ -261,9 +262,8 @@ const collectHotScopes = (ts: TsModule, sf: TsSourceFile): { kind: FrameBudgetHo
   }
   visit(sf)
   if (scopes.length === 0) {
-    for (const [name, info] of fnBodies.entries()) {
-      if (/(?:render|frame|tick|paint|scroll)/i.test(name)) scopes.push({ kind: "render", name, line: info.line, body: info.body })
-    }
+    for (const [name, info] of fnBodies.entries())
+      if (UI_CUE_RE.test(info.body.getText(sf)) && /(?:render|frame|tick|paint|scroll)/i.test(name)) scopes.push({ kind: "render", name, line: info.line, body: info.body })
   }
   return scopes
 }

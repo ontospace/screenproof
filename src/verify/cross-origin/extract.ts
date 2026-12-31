@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P21 AST extractor distinguishing Window.postMessage from Worker/MessagePort/BroadcastChannel and extracting origin guards and iframe sandboxes.
+// P21 AST extractor distinguishing Window.postMessage from Worker/MessagePort/BroadcastChannel and extracting origin guards and iframe sandboxes.
 import type { IframeSpec, OAuthTraceEvent, OriginGuardSpec, OutboundPostMessageCall, WebAuthnEvent } from "../../check/postmessage/index"
 import { getCachedAst, lineOf, unwrapExpr as unwrap, type SharedAstCache, type TsModule } from "../ast-utils"
 

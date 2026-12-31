@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Persistent bounded z3 -in worker pool with sentinel framing, idle reaping, and crash/timeout recovery.
+// Persistent bounded z3 -in worker pool with sentinel framing, idle reaping, and crash/timeout recovery.
 import { spawn, type ChildProcess } from "node:child_process"
 import { cpus } from "node:os"
 

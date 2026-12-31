@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Concrete HIR UI-machine counterexample finder and solver output sanitizer for human- and agent-legible diagnostics.
+// Concrete HIR UI-machine counterexample finder and solver output sanitizer for human- and agent-legible diagnostics.
 import type { HirBinOp, HirExpr, HirFunction, HirModule, HirType } from "./hir-types"
 
 export interface HumanMachineCounterexample {

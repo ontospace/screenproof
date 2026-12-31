@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Verify packed tarball subpaths, metadata exports, NodeNext/Bundler types, CLI bin, and oxlint jsPlugins in isolated temp dirs.
+// Verify packed tarball subpaths, metadata exports, NodeNext/Bundler types, CLI bin, and oxlint jsPlugins in isolated temp dirs.
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

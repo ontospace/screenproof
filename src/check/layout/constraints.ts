@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared QF_LRA LinearConstraint IR with nonlinear rejection and SMT-LIB2 / Dafny emitters.
+// Shared QF_LRA LinearConstraint IR with nonlinear rejection and SMT-LIB2 / Dafny emitters.
 import type { RuleDiagnostic } from "../../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../../receipt"
 import type { EngineReceipt } from "../../receipt"

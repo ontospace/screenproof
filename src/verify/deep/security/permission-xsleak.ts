@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Cross-file RBAC implication and XS-Leak information-flow verifier in Z3 QF_LIA.
+// Cross-file RBAC implication and XS-Leak information-flow verifier in Z3 QF_LIA.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"

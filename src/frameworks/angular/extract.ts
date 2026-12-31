@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Browser-safe TypeScript AST extractor for Angular Signals, OnPush, and RxJS proof obligations.
+// Browser-safe TypeScript AST extractor for Angular Signals, OnPush, and RxJS proof obligations.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { classifyExtendedCleanup, collectNonSignalNames, collectSignalAliases, extractAngularFlattenObligations, hasEffectConvergingGuard, isProbableSignalWrite } from "./guards"
 

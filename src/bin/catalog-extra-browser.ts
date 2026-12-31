@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Catalog specs for browser and crawl rule codes.
+// Catalog specs for browser and crawl rule codes.
 import type { ExtraSpec } from "./catalog-extra-core"
 
 export const BROWSER_EXTRA_SPECS: readonly ExtraSpec[] = [

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Debounced `--watch` loop for `screenproof check` reusing a shared `VcCache` until SIGINT/SIGTERM.
+// Debounced `--watch` loop for `screenproof check` reusing a shared `VcCache` until SIGINT/SIGTERM.
 import { watch, type FSWatcher } from "node:fs"
 import { EXIT_CANCELLED } from "./cli-args"
 

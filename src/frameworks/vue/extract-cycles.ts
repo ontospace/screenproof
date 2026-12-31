@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Cycle-detection and computed-purity helpers for Vue 3 reactivity extraction.
+// Cycle-detection and computed-purity helpers for Vue 3 reactivity extraction.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import type { VueObligation } from "./extract"
 

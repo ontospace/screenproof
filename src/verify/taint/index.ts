@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P19 inter-procedural PII/Secret taint-to-sink and pre-submit form barrier analyzer over TS/TSX AST.
+// P19 inter-procedural PII/Secret taint-to-sink and pre-submit form barrier analyzer over TS/TSX AST.
 import { getCachedAst, loadTypeScript } from "../ast-utils"
 import {
   DEFAULT_DECLASSIFIERS,

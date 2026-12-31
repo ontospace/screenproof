@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in corePlugin pack (category correctness, preset recommended) covering P1-P10 and platform rules.
+// Built-in corePlugin pack (category correctness, preset recommended) covering P1-P10 and platform rules.
 import { checkAlgebraLaws, type AlgebraLawSuite } from "../check/algebra/index"
 import { verifyFocusGraph, type FocusGraph } from "../check/focus/index"
 import { verifyI18nCatalogs, type I18nVerifyInput } from "../check/i18n/index"

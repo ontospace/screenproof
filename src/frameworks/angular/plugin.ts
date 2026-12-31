@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Angular framework plugin wrapping Signals/OnPush/RxJS AST extraction and batched Bayleaf kernel verification.
+// Built-in Angular framework plugin wrapping Signals/OnPush/RxJS AST extraction and batched Bayleaf kernel verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { AngularVerifiedObligation } from "./compose"

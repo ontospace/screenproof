@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Bayleaf/Z3 lowering and shared reducer/memo helpers for React 19 bailout contract verification.
+// Bayleaf/Z3 lowering and shared reducer/memo helpers for React 19 bailout contract verification.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import {

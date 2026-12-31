@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Lowers Expo Router tab/stack navigation graphs, deep links, and offline optimistic mutation queues into Dafny modules verified against Expo framework kernels via Bayleaf.
+// Lowers Expo Router tab/stack navigation graphs, deep links, and offline optimistic mutation queues into Dafny modules verified against Expo framework kernels via Bayleaf.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { BayleafBackend } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Inter-component render/effect ping-pong verifier with Tarjan SCC and Z3 QF_LIA/QF_UF checks.
+// Inter-component render/effect ping-pong verifier with Tarjan SCC and Z3 QF_LIA/QF_UF checks.
 import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import { runZ3Smt2 } from "../../smt"

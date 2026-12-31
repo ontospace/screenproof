@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Regression tests for Phase 1 soundness bugs (P0-10..P0-16, P1-4, P2-4..P2-8) and Phase 3 refactors.
+// Regression tests for Phase 1 soundness bugs (P0-10..P0-16, P1-4, P2-4..P2-8) and Phase 3 refactors.
 import { describe, expect, test } from "bun:test"
 import { checkContrast, parseColor } from "../src/check/color/contrast"
 import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, type LinearSpec } from "../src/check/layout/constraints"

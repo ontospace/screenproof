@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Wires all 5 deep formal verification suites (react-tree, concurrency, security, systems, jank) into screenproof check with lazy shared ASTs, rule filtering, and bounded pool execution.
+// Wires all 5 deep formal verification suites (react-tree, concurrency, security, systems, jank) into screenproof check with lazy shared ASTs, rule filtering, and bounded pool execution.
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"

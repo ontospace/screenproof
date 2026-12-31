@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit and Bayleaf proof tests for the Angular framework plugin (Signals, OnPush, and RxJS).
+// Unit and Bayleaf proof tests for the Angular framework plugin (Signals, OnPush, and RxJS).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

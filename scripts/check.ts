@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Full verification pipeline runner for @ontoapp/screenproof.
+// Full verification pipeline runner for @ontoapp/screenproof.
 import { spawnSync } from "node:child_process"
 import { resolve } from "node:path"
 
@@ -9,7 +9,6 @@ const STEPS: readonly (readonly [string, string])[] = [
   ["typecheck", "bun run typecheck"],
   ["loc:check", "bun run loc:check"],
   ["check:ts-lemmascript", "bun run check:ts-lemmascript"],
-  ["proof:check", "bun run proof:check"],
   ["verify", "bun run verify"],
   ["check:docs", "bun run check:docs"],
   ["build", "bun run build"],

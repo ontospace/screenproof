@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
+// Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
 import { createReceipt, type EngineReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { getCachedAst, loadTypeScript } from "../../ast-utils"
 import { analyzeCompositorAnimations, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"

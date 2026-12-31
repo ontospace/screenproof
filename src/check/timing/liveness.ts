@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Non-Zeno cycle filtering and timed liveness checker over DBM zone graphs.
+// Non-Zeno cycle filtering and timed liveness checker over DBM zone graphs.
 import { computeTarjanSccs } from "../statechart/expand"
 import type { Dbm } from "./dbm"
 import type { ClockConstraint, TimedLocation, TimedTransition } from "./types"

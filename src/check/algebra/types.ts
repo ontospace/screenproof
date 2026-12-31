@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P5 runtime algebraic law checker and safe-integer/bigint currency guard.
+// Type contracts for P5 runtime algebraic law checker and safe-integer/bigint currency guard.
 
 /** Categories of algebraic UI laws checked by `checkAlgebraLaws`. */
 export type AlgebraLawKind =

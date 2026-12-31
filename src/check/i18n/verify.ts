@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P8a i18n verifier: dynamic state keys, CLDR plural completeness, placeholder parity, HTML/BiDi safety.
+// P8a i18n verifier: dynamic state keys, CLDR plural completeness, placeholder parity, HTML/BiDi safety.
 import { expandStatechart } from "../statechart/expand"
 import { isI18nReportClean } from "./rules"
 import type { I18nCatalogEntry, I18nFinding, I18nReport, I18nVerifyInput, PluralCategory } from "./types"

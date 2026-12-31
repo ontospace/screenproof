@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST lowerer extracting P11 React component models, hooks, refs, sync stores, and JSX trees.
+// AST lowerer extracting P11 React component models, hooks, refs, sync stores, and JSX trees.
 import {
   collectIdentifiers,
   collectPatternNames,

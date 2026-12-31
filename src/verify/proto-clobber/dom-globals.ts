@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Standard Window/Document API sets and safe target/key type helpers for P23 proto-clobber verification.
+// Standard Window/Document API sets and safe target/key type helpers for P23 proto-clobber verification.
 
 import { unwrapExpr } from "../ast-utils"
 import { DANGEROUS_KEY_SET, SAFE_GLOBALS, type TsModule } from "./guards"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared types for P11 deep idiomatic React verification and tree composition.
+// Shared types for P11 deep idiomatic React verification and tree composition.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 
 /** Closed abstract effect algebra domains tracked during React lowering. */

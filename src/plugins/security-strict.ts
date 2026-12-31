@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in securityStrictPlugin pack (category policy, preset securityStrict) covering P13b, P19, P22, P24b, P25, P26.
+// Built-in securityStrictPlugin pack (category policy, preset securityStrict) covering P13b, P19, P22, P24b, P25, P26.
 import { verifyCssExfilSurface, type CssExfilPolicy } from "../check/css-exfil/index"
 import { verifyHeaderPolicies, type RouteHeaderPolicy } from "../check/headers/index"
 import { checkInContextClickjacking, type ClickjackingSpec } from "../check/layout/index"

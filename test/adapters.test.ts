@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Integration tests for React, Expo, Effect 3/4.2, Exact 0.x, and bundler adapters.
+// Integration tests for React, Expo, Effect 3/4.2, Exact 0.x, and bundler adapters.
 import { describe, expect, test } from "bun:test"
 import { nextScreenproof, viteScreenproof, withExpoScreenproof } from "../src/bundler/index"
 import type { BundlerVerifyReport, VitePluginContextLike } from "../src/bundler/index"

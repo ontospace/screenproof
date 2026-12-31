@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Regression tests for React verifier false positives (StrictMode teardown, guarded effect termination, ref purity).
+// Regression tests for React verifier false positives (StrictMode teardown, guarded effect termination, ref purity).
 import { describe, expect, test } from "bun:test"
 import { detectExpoOfflineSyncInput } from "../src/frameworks/expo/compose"
 import { verifyBailoutContracts } from "../src/verify/deep/react-tree/bailout-contracts"

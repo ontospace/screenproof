@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript AST extractor for Prisma tx escape, tenant scope, find-then-create race, and sensitive field leaks.
+// TypeScript AST extractor for Prisma tx escape, tenant scope, find-then-create race, and sensitive field leaks.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { isTenantCompositeKey, lookupPrismaModel, type PrismaModelSchema, type PrismaSchemaInfo } from "./schema"
 

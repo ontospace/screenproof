@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Browser-safe runtime conformance helpers for stores, reducers, and reactive signals.
+// Browser-safe runtime conformance helpers for stores, reducers, and reactive signals.
 
 export interface ContractCheckEntry {
   readonly name: string

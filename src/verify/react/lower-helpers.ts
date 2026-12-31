@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript loader and hook-order helper predicates for React AST lowering.
+// TypeScript loader and hook-order helper predicates for React AST lowering.
 import type { TsModule, TsNode } from "./lower-effects"
 
 export const KNOWN_BUILTIN_HOOKS = new Set([

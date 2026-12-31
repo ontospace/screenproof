@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): CFG fixed-point resource typestate verifier over {Uninit, Live, Released, Detached, Leaked}, Transferables, and SharedArrayBuffer JSMM.
+// CFG fixed-point resource typestate verifier over {Uninit, Live, Released, Detached, Leaked}, Transferables, and SharedArrayBuffer JSMM.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
 import {
@@ -281,7 +281,23 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
     if (expr && ts.isIdentifier(expr) && resources.has(expr.text)) ops.push({ kind: "escape", name: expr.text, line })
     else if (expr && (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)))
       ops.push({ kind: "cleanup", vars: [...collectReleasedVars(ts, sf, expr.body, helperReleases)], line })
-    else if (expr) collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    else if (expr) {
+      collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+      // Returning `res ? helper(res, ...) : fallback` or `return helper(res)` transfers ownership to the callee.
+      const checkOwnershipTransfer = (e: TsExpression): void => {
+        if (ts.isConditionalExpression(e)) {
+          checkOwnershipTransfer(e.whenTrue)
+          checkOwnershipTransfer(e.whenFalse)
+          return
+        }
+        if (ts.isCallExpression(e)) {
+          for (const arg of e.arguments) {
+            if (ts.isIdentifier(arg) && resources.has(arg.text)) ops.push({ kind: "escape", name: arg.text, line })
+          }
+        }
+      }
+      checkOwnershipTransfer(expr)
+    }
     const id = addNode(line, `L${line} return`, ops)
     linkAll(cur, id)
     addEdge(id, retTo, "return")
@@ -299,8 +315,17 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
         collectUses(ts, stmt.expression, trackedTransfers).map((name): CfgOp => ({ kind: "use", name, line }))
       )
       linkAll(cur, condId)
+      const negatedVar =
+        ts.isPrefixUnaryExpression(stmt.expression) &&
+        stmt.expression.operator === ts.SyntaxKind.ExclamationToken &&
+        ts.isIdentifier(stmt.expression.operand) &&
+        resources.has(stmt.expression.operand.text)
+          ? stmt.expression.operand.text
+          : undefined
+      const thenEntry = negatedVar !== undefined ? addNode(line, `L${line} unacquired(${negatedVar})`, [{ kind: "escape", name: negatedVar, line }]) : condId
+      if (thenEntry !== condId) addEdge(condId, thenEntry, "seq")
       return [
-        ...lowerBlock(toStmts(stmt.thenStatement), [condId], throwTo, retTo),
+        ...lowerBlock(toStmts(stmt.thenStatement), [thenEntry], throwTo, retTo),
         ...(stmt.elseStatement ? lowerBlock(toStmts(stmt.elseStatement), [condId], throwTo, retTo) : [condId]),
       ]
     }

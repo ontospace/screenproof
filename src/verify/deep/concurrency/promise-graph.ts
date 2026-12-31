@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Bounded 2-invocation DPOR async race verifier over extracted async CFGs and inter-procedural AbortSignal call graphs.
+// Bounded 2-invocation DPOR async race verifier over extracted async CFGs and inter-procedural AbortSignal call graphs.
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
 import {
@@ -288,9 +288,14 @@ const traceHelperSignalDrop = (name: string, helpers: ReadonlyMap<string, Helper
       signalParam: info.signalParamName,
     }
   for (const hc of info.helperCalls) {
-    if (!helpers.has(hc.callee)) continue
-    if (!hc.passesSignal)
-      return { line: hc.line, chain: [...chain, name, hc.callee].join(" -> "), leafCallee: hc.callee, isHelperDrop: true, helperName: name, signalParam: info.signalParamName }
+    const calleeInfo = helpers.get(hc.callee)
+    if (calleeInfo === undefined) continue
+    if (!hc.passesSignal) {
+      if (calleeInfo.signalParamName !== undefined || calleeInfo.leafFetches.length > 0) {
+        return { line: hc.line, chain: [...chain, name, hc.callee].join(" -> "), leafCallee: hc.callee, isHelperDrop: true, helperName: name, signalParam: info.signalParamName }
+      }
+      continue
+    }
     const nested = traceHelperSignalDrop(hc.callee, helpers, visited, [...chain, name])
     if (nested) return nested
   }

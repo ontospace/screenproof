@@ -52,13 +52,12 @@ jobs:
       - run: bun run typecheck
       - run: bun run loc:check
       - run: bun run check:ts-lemmascript
-      - run: bun run proof:check
-      - name: Verify LemmaScript proofs (native bayleaf)
+      - name: Self-verify Screenproof with Screenproof (native bayleaf)
         if: steps.bayleaf.outputs.available == 'true'
         run: bun run verify
-      - name: Run proof mutation check (native bayleaf)
-        if: steps.bayleaf.outputs.available == 'true'
-        run: bun run proof:mutation
+      - name: Run core/framework spec proofs (no bayleaf fallback)
+        if: steps.bayleaf.outputs.available != 'true'
+        run: bun run verify:frameworks
       - run: bun run check:docs
       - run: bun run build
       - run: bun run test

@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Portable 1-line verification assertion matchers with counterexample errors.
+// Portable 1-line verification assertion matchers with counterexample errors.
 import type { UiMachineModule } from "../machine"
 import { fuzzUiMachine, type FuzzOptions, type FuzzReport, type MessageGenerator } from "./fuzzer"
 import { checkStateProjections, type ProjectedView, type ProjectionOracleOptions, type ProjectionReport } from "./projection-oracle"

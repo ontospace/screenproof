@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-extracts FocusGraph models from dialog/modal/tabIndex/Escape cues in TSX ASTs.
+// Auto-extracts FocusGraph models from dialog/modal/tabIndex/Escape cues in TSX ASTs.
 import type { FocusEdge, FocusGraph, FocusNode } from "../check/focus/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 

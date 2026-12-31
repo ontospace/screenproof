@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Opt-in self-contained HTML visual failure replay report emitter (--html <file>).
+// Opt-in self-contained HTML visual failure replay report emitter (--html <file>).
 import { mkdirSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import type { CrawlReport } from "./crawler"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in React framework plugin wrapping all 5 React Dafny kernels and deep React tree verification.
+// Built-in React framework plugin wrapping all 5 React Dafny kernels and deep React tree verification.
 import type { ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): CSS rule cascade, Tailwind utility mapping, stacking-context classification, and calc()/clamp() SMT lowering helpers.
+// CSS rule cascade, Tailwind utility mapping, stacking-context classification, and calc()/clamp() SMT lowering helpers.
 export interface ParsedCssRule {
   readonly selector: string
   readonly specificity: readonly [number, number, number]

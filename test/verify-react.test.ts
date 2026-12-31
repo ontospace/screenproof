@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit and integration tests for Wave 4 W4-A React, Hydration, Signals, Lens, and RenderCost provers.
+// Unit and integration tests for Wave 4 W4-A React, Hydration, Signals, Lens, and RenderCost provers.
 import { describe, expect, test } from "bun:test"
 import { runFormalVerifiers } from "../src/verify/formal-verifiers"
 import { verifyHydration } from "../src/verify/hydration/index"

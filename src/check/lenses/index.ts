@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P31 bidirectional edit-lens client storage migration verifier (GetPut, PutGet, PutPut) and offline mutation commutativity checker.
+// P31 bidirectional edit-lens client storage migration verifier (GetPut, PutGet, PutPut) and offline mutation commutativity checker.
 import type { ProofLevel } from "../../receipt"
 
 export interface EditLens<TSource, TView> {

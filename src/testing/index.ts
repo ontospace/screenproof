@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Zero-dep portable testing barrel exporting fuzzer, DPOR race explorer, fault doubles, witnesses, projection oracle, and matchers.
+// Zero-dep portable testing barrel exporting fuzzer, DPOR race explorer, fault doubles, witnesses, projection oracle, and matchers.
 export { DroppedReplyError, InjectedStatusError, StorageQuotaError, createFaultClock, createFaultStorage, createFaultTransport, createFaultWebSocket } from "./fault-doubles"
 export type {
   FaultClock,

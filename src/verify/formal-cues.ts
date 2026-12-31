@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Fast keyword and regex pre-filter cues for formal AST/SMT verifiers.
+// Fast keyword and regex pre-filter cues for formal AST/SMT verifiers.
 import type { ReactFindingCode } from "./react/types"
 
 export const REACT_CODE_TO_RULE: Readonly<Record<ReactFindingCode, string>> = {

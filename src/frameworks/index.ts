@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in framework plugin registry barrel registering all 12 frontend, server, and data-layer plugins.
+// Built-in framework plugin registry barrel registering all 12 frontend, server, and data-layer plugins.
 import { angularFrameworkPlugin } from "./angular/plugin"
 import { dbFrameworkPlugin } from "./db/plugin"
 import { effectFrameworkPlugin } from "./effect/plugin"

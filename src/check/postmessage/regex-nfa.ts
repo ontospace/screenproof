@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Thompson NFA builder and safe regular-language parser for the pure-TS origin DFA refuter.
+// Thompson NFA builder and safe regular-language parser for the pure-TS origin DFA refuter.
 
 /** A character range [lo, hi] inclusive in UTF-16 code units. */
 export interface CharRange {

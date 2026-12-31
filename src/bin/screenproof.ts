@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with single-command shorthand dispatch and signal cancellation.
+// Production Node 22 / Bun 1.4 CLI entrypoint with single-command shorthand dispatch and signal cancellation.
 import { existsSync } from "node:fs"
 import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatCommandHelp, formatHelp, getCliVersion, KNOWN_COMMANDS, parseCliArgs, type ParsedCli } from "./cli-args"
 
@@ -34,6 +34,8 @@ const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> =>
       return (await import("./commands-verify")).runCheckCommand(cli, signal)
     case "prove":
       return (await import("./commands-verify")).runProveCommand(cli, signal)
+    case "guard":
+      return (await import("./guard-cmd")).runGuardCommand(cli)
     case "fuzz":
       return (await import("./commands-extra")).runFuzzCommand(cli)
     case "diff":

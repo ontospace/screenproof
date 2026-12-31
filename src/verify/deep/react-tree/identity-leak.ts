@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
+// Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
 import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import type { ProofLevel, ReceiptClaim } from "../../../receipt"

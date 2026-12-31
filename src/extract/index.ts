@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel re-exporting all Phase 2 real-code auto-extractors for Screenproof.
+// Barrel re-exporting all Phase 2 real-code auto-extractors for Screenproof.
 export { extractCss, extractCssBundle } from "./css"
 export type { ContrastCheckInput, CssExtractionResult, FixedHeaderHint, MinWidthHint, MotionFlashInput } from "./css"
 export { extractEffectUi } from "./effect-ui"

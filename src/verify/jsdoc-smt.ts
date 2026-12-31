@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Z3 QF_LIA invariant compilation and verification helper for @screenproof-invariant JSDoc tags.
+// Z3 QF_LIA invariant compilation and verification helper for @screenproof-invariant JSDoc tags.
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { lineOf, unwrapExpr, type TsModule, type TsSourceFile } from "./ast-utils"
 import type { VcCache } from "./cache"

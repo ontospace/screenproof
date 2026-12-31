@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Browser-grounded CEGAR witness confirmer over pure CDP and BrowserPageLike.
+// Browser-grounded CEGAR witness confirmer over pure CDP and BrowserPageLike.
 import type { CdpPage } from "../../browser/cdp-client"
 import { buildActionSelector, escapeCssAttrValue } from "../../browser/crawler"
 import type { BrowserPageLike } from "../../browser/geometry-oracle"

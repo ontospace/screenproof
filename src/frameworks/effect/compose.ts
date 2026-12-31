@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Lowers Effect Command.Service, StreamService, InfiniteService, and QueryService specs into Dafny modules verified against verified Effect framework kernels via Bayleaf.
+// Lowers Effect Command.Service, StreamService, InfiniteService, and QueryService specs into Dafny modules verified against verified Effect framework kernels via Bayleaf.
 import type { EffectCommandConcurrency, EffectCommandSpec, EffectQuerySpec, EffectStreamSpec, EffectUiReport, EffectUiSpec } from "../../effect/ui-types"
 import { stableStringify } from "../../effect/ui-types"
 import type { RuleDiagnostic } from "../../kernel/types"

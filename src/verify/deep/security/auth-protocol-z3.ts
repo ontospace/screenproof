@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Z3 QF_UF Dolev-Yao SMT encoding, fact builders, evaluation, and receipt helpers for auth-protocol verifier.
+// Z3 QF_UF Dolev-Yao SMT encoding, fact builders, evaluation, and receipt helpers for auth-protocol verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"

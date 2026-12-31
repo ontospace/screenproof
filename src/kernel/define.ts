@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Declarative plugin, rule, config, preset builders and zero-dep option validation.
+// Declarative plugin, rule, config, preset builders and zero-dep option validation.
 import { allowsAdditionalProperty, isNumberInBounds, satisfiesRequired } from "./options-rules"
 import type { OptionPropertySchema, OptionSchema, PresetName, ProjectSnapshot, RuleSetting, RuleSeverity, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule } from "./types"
 

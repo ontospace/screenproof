@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Structural and behavioral statechart diff helper.
+// Structural and behavioral statechart diff helper.
 import { verifyStatechart } from "./verify"
 import type { Statechart, StatechartDiff, StatechartOptions } from "./types"
 

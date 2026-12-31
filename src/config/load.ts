@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Config loader supporting JSONC, .mjs, and .ts/.mts/.cts with relative imports and schema validation.
+// Config loader supporting JSONC, .mjs, and .ts/.mts/.cts with relative imports and schema validation.
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"

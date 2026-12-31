@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batched Bayleaf composer checking extracted Angular obligations in one proveAgainstFrameworkKernel call.
+// Batched Bayleaf composer checking extracted Angular obligations in one proveAgainstFrameworkKernel call.
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"
 import { proveAgainstFrameworkKernel, type ComposeKernelResult } from "../../verify/kernel-compose"

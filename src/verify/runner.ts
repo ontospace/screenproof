@@ -1,9 +1,9 @@
-// lemmascript-exempt(io-adapter): Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
+// Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { basename, join, resolve } from "node:path"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
@@ -11,7 +11,7 @@ import { verifyStatechart } from "../statechart/verify"
 import type { SharedAstCache } from "./ast-utils"
 import { createVcCache, resolveDefaultVcCacheDir, type VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
-import { checkLemmaScriptSubset, isTautologicalInvariantSource, synthesizePreservationHarness } from "./harness"
+import { checkLemmaScriptSubset, isTautologicalInvariantSource } from "./harness"
 import { auditJsxDirectory, type JsxAuditOptions } from "./jsx-audit"
 import { PoolAbortedError, runPool } from "./pool"
 import { findExecutableOnPath } from "./smt"
@@ -77,14 +77,12 @@ const hashKey = (parts: readonly string[]): string => {
 }
 
 const trySmtProof = (modulePath: string, cacheDir: string | undefined): { status: "proved" | "failed" | "inconclusive" | "unavailable"; detail: string } => {
-  const lsc = findBin("lsc")
   const bayleaf = findBin("bayleaf")
-  if (!lsc || !bayleaf) {
-    return { status: "unavailable", detail: "lsc or bayleaf CLI not found on PATH." }
+  if (!bayleaf) {
+    return { status: "unavailable", detail: "bayleaf CLI not found on PATH." }
   }
   const source = readFileSync(modulePath, "utf8")
-  const harness = synthesizePreservationHarness(modulePath)
-  const key = hashKey([getToolVersion(lsc), getToolVersion(bayleaf), source, harness.source])
+  const key = hashKey([getToolVersion(bayleaf), source])
   const cacheFile = cacheDir !== undefined ? join(cacheDir, `${key}.json`) : undefined
   if (cacheFile !== undefined && existsSync(cacheFile)) {
     try {
@@ -96,33 +94,23 @@ const trySmtProof = (modulePath: string, cacheDir: string | undefined): { status
       // Corrupt cache entry; recompute below.
     }
   }
-  const workDir = mkdtempSync(join(tmpdir(), "screenproof-"))
-  const harnessPath = join(workDir, basename(harness.fileName))
-  try {
-    writeFileSync(harnessPath, harness.source, "utf8")
-    const outDfy = join(workDir, "harness.dfy")
-    const gen = spawnSync(lsc, ["gen", "--backend=dafny", harnessPath, `--out=${outDfy}`], { encoding: "utf8", timeout: 30_000 })
-    if (gen.status !== 0 || !existsSync(outDfy)) {
-      const detail = (gen.stderr || gen.stdout || "lsc gen failed.").trim().slice(0, 300)
-      return { status: "failed", detail }
-    }
-    const ver = spawnSync(bayleaf, ["verify", outDfy], { encoding: "utf8", timeout: 30_000 })
-    const result: { status: "proved" | "failed" | "inconclusive"; detail: string } =
-      ver.status === 0
-        ? { status: "proved", detail: "Verified with LemmaScript + Bayleaf." }
-        : ver.error && "code" in ver.error && ver.error.code === "ETIMEDOUT"
-          ? { status: "inconclusive", detail: "Bayleaf solver timed out." }
-          : { status: "failed", detail: (ver.stderr || ver.stdout || "Bayleaf verification failed.").trim().slice(0, 300) }
-    if (cacheDir !== undefined && cacheFile !== undefined) {
-      mkdirSync(cacheDir, { recursive: true })
-      const tmp = join(cacheDir, `.${key}.${process.pid}.${Date.now()}.tmp`)
-      writeFileSync(tmp, JSON.stringify(result), "utf8")
-      renameSync(tmp, cacheFile)
-    }
-    return result
-  } finally {
-    rmSync(workDir, { recursive: true, force: true })
+  const here = dirname(fileURLToPath(import.meta.url))
+  const distCli = resolve(here, "../bin/screenproof.mjs")
+  const cliPath = existsSync(distCli) ? distCli : resolve(here, "../bin/screenproof.ts")
+  const res = spawnSync(process.execPath, [cliPath, "prove", modulePath, "--json"], { encoding: "utf8", timeout: 30_000 })
+  const result: { status: "proved" | "failed" | "inconclusive"; detail: string } =
+    res.status === 0
+      ? { status: "proved", detail: "Verified with Screenproof native TS-to-Dafny + Bayleaf." }
+      : res.status === 3
+        ? { status: "inconclusive", detail: "Bayleaf solver timed out or returned inconclusive." }
+        : { status: "failed", detail: (res.stderr || res.stdout || "Verification failed.").trim().slice(0, 300) }
+  if (cacheDir !== undefined && cacheFile !== undefined) {
+    mkdirSync(cacheDir, { recursive: true })
+    const tmp = join(cacheDir, `.${key}.${process.pid}.${Date.now()}.tmp`)
+    writeFileSync(tmp, JSON.stringify(result), "utf8")
+    renameSync(tmp, cacheFile)
   }
+  return result
 }
 
 /** Verify one flat-export UI machine file using the Gradual Verification Ladder. */

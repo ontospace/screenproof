@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): HTML sanitization lattice, scope, AST callee, and CSP directive helpers for P24a/b dominance checks.
+// HTML sanitization lattice, scope, AST callee, and CSP directive helpers for P24a/b dominance checks.
 
 import { lineOf, unwrapExpr, type TsModule } from "../ast-utils"
 

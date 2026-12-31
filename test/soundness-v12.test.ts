@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Soundness regression tests for v1.2.0 fixes across SMT vacuity, React, sanitizer, hydration, proto-clobber, exact, expo, and timing.
+// Soundness regression tests for v1.2.0 fixes across SMT vacuity, React, sanitizer, hydration, proto-clobber, exact, expo, and timing.
 import { describe, expect, test } from "bun:test"
 import { compileExactToLinearSpec, parseExactContract } from "../src/exact/index"
 import { useExpoScreenproofMachine } from "../src/expo/index"

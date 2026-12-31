@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P6 declarative async session-type FSM verifier (dual send/recv, deadlock, orphan messages, completeness).
+// P6 declarative async session-type FSM verifier (dual send/recv, deadlock, orphan messages, completeness).
 import { isDualDirection, isProtocolClean, isQueueCapExceeded } from "./rules"
 import type { ProtocolFinding, ProtocolReport, SessionProtocolOptions, SessionRole, SessionStep } from "./types"
 

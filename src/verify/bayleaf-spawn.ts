@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Process-group spawn and clean tree termination helper for native bayleaf CLI invocations.
+// Process-group spawn and clean tree termination helper for native bayleaf CLI invocations.
 import { spawn, type ChildProcess } from "node:child_process"
 import { killChildCleanly } from "./smt-pool"
 

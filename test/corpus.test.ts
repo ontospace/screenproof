@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Comprehensive planted-bug regression corpus across all 4 isolated fixtures and Wave 1-4 verifiers.
+// Comprehensive planted-bug regression corpus across all 4 isolated fixtures and Wave 1-4 verifiers.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel export for P1 hierarchical/parallel statechart checker.
+// Barrel export for P1 hierarchical/parallel statechart checker.
 export { DEFAULT_MAX_CONFIGURATIONS, computeTarjanSccs, expandStatechart } from "./expand"
 export { diffStatecharts } from "./diff"
 export { verifyTemporalProperties } from "./temporal"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout 2-tenant non-interference hyperproperty verifier in Z3 QF_LIA.
+// Whole-app tenant-switch and logout 2-tenant non-interference hyperproperty verifier in Z3 QF_LIA.
 import type tsModule from "typescript"
 import type { ReceiptClaim } from "../../../receipt"
 import { getCachedAst, loadTypeScript } from "../../ast-utils"

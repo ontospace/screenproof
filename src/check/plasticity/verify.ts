@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P10 weak (observational) bisimulation via partition refinement abstracting silent tau steps.
+// P10 weak (observational) bisimulation via partition refinement abstracting silent tau steps.
 import { expandStatechart } from "../statechart/expand"
 import type { Statechart } from "../statechart/types"
 import { isPlasticityClean, isSameBlock } from "./rules"

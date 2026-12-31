@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Multi-tab Service Worker and IndexedDB verifier backed by 2-tab DPOR (exploreRaces) and statechart temporal checks.
+// Multi-tab Service Worker and IndexedDB verifier backed by 2-tab DPOR (exploreRaces) and statechart temporal checks.
 import { verifyStatechart, verifyTemporalProperties, type Statechart } from "../../../check/statechart/index"
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"

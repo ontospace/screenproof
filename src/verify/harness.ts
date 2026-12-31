@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
+// Prototype module kept or replaced in Waves 2-5.
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import type { UiMachineModule } from "../machine"

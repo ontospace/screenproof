@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P20 anti-dark-pattern consent/cancel FSM symmetry, prominence parity, pre-consent silence, and drip-pricing checks.
+// P20 anti-dark-pattern consent/cancel FSM symmetry, prominence parity, pre-consent silence, and drip-pricing checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { TrustBoundaryItem } from "../../receipt"
 import { emitLayoutDafny, emitLayoutSmt2, lConst, lScale, linearConstraint } from "../layout/constraints"

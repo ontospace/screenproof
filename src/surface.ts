@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Universal SurfaceDriver and UiFrameworkAdapter interfaces shared across web, mobile, Effect UI, and Exact.
+// Universal SurfaceDriver and UiFrameworkAdapter interfaces shared across web, mobile, Effect UI, and Exact.
 import type { Statechart } from "./statechart/types"
 
 /** Minimal geometry snapshot for one interactive control on any surface (DOM, RN, Exact). */

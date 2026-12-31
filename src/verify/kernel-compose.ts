@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Composes user Dafny check modules with Screenproof's verified framework kernels via Bayleaf symbol filtering.
+// Composes user Dafny check modules with Screenproof's verified framework kernels via Bayleaf symbol filtering.
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P29 SignalProof TypeScript extractor delegating to src/check/signals/index.ts.
+// P29 SignalProof TypeScript extractor delegating to src/check/signals/index.ts.
 import {
   verifySignalGraph,
   type SchedulerMode,

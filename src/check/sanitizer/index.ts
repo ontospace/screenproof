@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P24a decidable FST/DFA output-character-set safety checker and scoped idempotence checker for normalizers/allowlist-strippers.
+// P24a decidable FST/DFA output-character-set safety checker and scoped idempotence checker for normalizers/allowlist-strippers.
 import type { ProofLevel } from "../../receipt"
 
 export type SanitizerKind = "escaper" | "normalizer" | "allowlist-stripper"

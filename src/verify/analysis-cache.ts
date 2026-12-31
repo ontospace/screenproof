@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Whole-snapshot cross-run analysis cache for screenproof check with fast stat-based keys and atomic disk writes.
+// Whole-snapshot cross-run analysis cache for screenproof check with fast stat-based keys and atomic disk writes.
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"

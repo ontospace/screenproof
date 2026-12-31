@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P3 cross-component and multi-state ViewIR soundness verifier.
+// P3 cross-component and multi-state ViewIR soundness verifier.
 import type { RuleDiagnostic } from "../../kernel/types"
 
 /** Interactive HTML tags recognized as interactive roots even without an explicit `role`. */

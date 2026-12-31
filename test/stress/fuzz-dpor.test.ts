@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Stress tests for deterministic 10k-step fuzzing, replay tokens, and seeded DPOR race exploration.
+// Stress tests for deterministic 10k-step fuzzing, replay tokens, and seeded DPOR race exploration.
 import { describe, expect, test } from "bun:test"
 import type { UiMachineModule } from "../../src/machine"
 import { decodeReplayToken, encodeReplayToken, exploreRaces, fuzzUiMachine, type MessageGenerator, type RaceOperation } from "../../src/testing/index"

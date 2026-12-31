@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type definitions for P19 inter-procedural PII/Secret taint analysis.
+// Type definitions for P19 inter-procedural PII/Secret taint analysis.
 import type { ProofLevel } from "../../receipt"
 import type { SharedAstCache } from "../ast-utils"
 import type { DeclassifierSpec, TaintSet, TaintSinkKind } from "./lattice"

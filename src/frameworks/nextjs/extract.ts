@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript AST extractor for Next.js Server Actions, cache isolation, Route Handlers, and swallowed control-flow signals.
+// TypeScript AST extractor for Next.js Server Actions, cache isolation, Route Handlers, and swallowed control-flow signals.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 
 export type NextjsRuleId = "nextjs/server-action-auth" | "nextjs/cache-tenant-isolation" | "nextjs/redirect-swallowed" | "nextjs/route-handler-auth"

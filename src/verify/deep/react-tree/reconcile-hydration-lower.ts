@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Project metadata, Flight boundary detection, and Bayleaf/Z3 lowering for React 19 reconcile-hydration verification.
+// Project metadata, Flight boundary detection, and Bayleaf/Z3 lowering for React 19 reconcile-hydration verification.
 import { resolveLocalTsImport, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import { checkKeyInjectivityZ3, emitFlight, emitHydration, emitKeyCheck, isSmtActive, maybePushReceipt, uniqueModuleName, type ReconcileObligations } from "./bayleaf-lower"

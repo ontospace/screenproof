@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P6 declarative async session-type FSM verification.
+// Type contracts for P6 declarative async session-type FSM verification.
 
 /** Message direction in one session role FSM. */
 export type SessionDirection = "send" | "recv"

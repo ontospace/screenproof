@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Z3 QF_LIA 2-tenant non-interference SMT encoding, evaluation, and receipt helpers for tenant-purge verifier.
+// Z3 QF_LIA 2-tenant non-interference SMT encoding, evaluation, and receipt helpers for tenant-purge verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"

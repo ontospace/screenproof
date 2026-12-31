@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit and live CDP tests for browser-grounded CEGAR witness confirmation.
+// Unit and live CDP tests for browser-grounded CEGAR witness confirmation.
 import { describe, expect, test } from "bun:test"
 import type { BrowserPageLike } from "../src/browser/geometry-oracle"
 import { launchBrowser } from "../src/browser/launcher"

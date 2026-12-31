@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches Next.js Server obligations into one Bayleaf verification call against nextjs/ServerKernel.
+// Batches Next.js Server obligations into one Bayleaf verification call against nextjs/ServerKernel.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

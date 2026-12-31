@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): True CTL/LTL temporal model checker with Tarjan SCC cycles and reachable sink checks for AF/AG(p->AF q)/strong U.
+// True CTL/LTL temporal model checker with Tarjan SCC cycles and reachable sink checks for AF/AG(p->AF q)/strong U.
 import { computeTarjanSccs, expandStatechart } from "./expand"
 import type { ExpandedConfiguration, ExpandedStatechart, Statechart, StatechartOptions, TemporalFinding, TemporalProperty, TemporalReport } from "./types"
 

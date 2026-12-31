@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST-backed DOM, JSX link security, and button accessibility autofix rules.
+// AST-backed DOM, JSX link security, and button accessibility autofix rules.
 import {
   collectNodes,
   containsPreventDefaultCall,

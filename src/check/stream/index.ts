@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P30a/b Partial<Schema> prefix crash-freedom, SSE AbortSignal recovery FSM, and monotonic zero-flicker prefix checker.
+// P30a/b Partial<Schema> prefix crash-freedom, SSE AbortSignal recovery FSM, and monotonic zero-flicker prefix checker.
 import type { ProofLevel } from "../../receipt"
 
 export type StreamSchema =

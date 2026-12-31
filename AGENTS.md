@@ -22,22 +22,18 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 | `bun run typecheck`            | Run `tsrs --noEmit -p tsconfig.json`                                            |
 | `bun run loc:check`            | Check that source and script files stay at or under 500 lines                   |
 | `bun run check:ts-lemmascript` | Block `.js`, `.jsx`, `.mjs`, and `.cjs` files under `src/` and `scripts/`       |
-| `bun run proof:check`          | Validate `LemmaScript-files.txt` order, contracts, and exemption headers        |
-| `bun run verify`               | Run Bayleaf proofs on `LemmaScript-files.txt` (requires `lsc` and `bayleaf`)    |
-| `bun run proof:mutation`       | Run proof mutation checks (requires native `bayleaf`)                           |
+| `bun run verify`               | Self-verify `src/` with Screenproof and prove `specs/` with Bayleaf             |
 | `bun run build`                | Build `dist/` bundles and type declarations                                     |
 | `bun run test`                 | Run `bun test test`                                                             |
 | `bun run pack:check`           | Pack the tarball and verify exports, types, CLI, and Oxlint plugin in `/tmp`    |
 | `bun run check:docs`           | Validate links in `README.md`, `AGENTS.md`, `docs/`, `skill/`, and brand assets |
 | `bun run check:full`           | Run the full local pipeline (`scripts/check.ts`)                                |
 
-### LemmaScript and file rules
+### Verification and file rules
 
 - Source and script files use TypeScript only. Do not add `.js`, `.jsx`, `.mjs`, or `.cjs` files under `src/` or `scripts/`.
 - Keep every file under `src/` and `scripts/` at or under 500 lines (`bun run loc:check`).
-- Every `.ts` or `.tsx` file under `src/` and `scripts/` (excluding `.d.ts` and `fixtures/`) must either:
-  - Be listed in `LemmaScript-files.txt` in sorted order with `//@` contracts and no `//@ assume` or `//@ verify`, or
-  - Have `// lemmascript-exempt(<category>): <reason>` in its first 10 lines. Valid categories: `ui-render`, `io-adapter`, `framework-route`, `build-script`, `test-harness`, `vendored`. Keep exempt functions at three branch points or fewer.
+- Screenproof verifies itself natively with `bun run verify` (zero-annotation auto-proofs, native `//@` / `@screenproof-*` contracts, and 19 verified Dafny core/framework specs). No `// lemmascript-exempt` headers or `LemmaScript-files.txt` are used.
 - Prove contracts with Bayleaf only (`bun run verify` or `BAYLEAF_PATH=/path/to/bayleaf bun run verify`). Never use .NET Dafny.
 - Never use `git stash` in a shared checkout.
 

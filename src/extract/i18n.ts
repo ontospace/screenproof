@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-detects locale JSON catalogs and extracts static t()/i18n.t() call sites from TS/TSX ASTs.
+// Auto-detects locale JSON catalogs and extracts static t()/i18n.t() call sites from TS/TSX ASTs.
 import type { I18nCatalogEntry, I18nLocaleCatalog, I18nVerifyInput, PluralCategory } from "../check/i18n/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 

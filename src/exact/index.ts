@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Versioned Exact 0.x .contract parser, compiler to Statechart/LinearSpec/ViewNode, and UiFrameworkAdapter.
+// Versioned Exact 0.x .contract parser, compiler to Statechart/LinearSpec/ViewNode, and UiFrameworkAdapter.
 import { lAdd, lConst, lScale, lSub, lVar, linearConstraint } from "../check/layout/constraints"
 import type { LinearConstraint, LinearExpr, LinearOp, LinearSpec } from "../check/layout/constraints"
 import type { ViewNode } from "../check/view/soundness"

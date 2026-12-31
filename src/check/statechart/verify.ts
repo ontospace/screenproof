@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Full hierarchical/parallel statechart verifier with Mermaid and kinetic graph exporters.
+// Full hierarchical/parallel statechart verifier with Mermaid and kinetic graph exporters.
 import { ancestorsOf, buildNodeMap, expandStatechart } from "./expand"
 import { countFindingsBySeverity, isDeadEnd, isStatechartClean, isValidInitialState } from "./rules"
 import type { KineticGraph, StateNode, Statechart, StatechartFinding, StatechartOptions, StatechartReport, Transition } from "./types"

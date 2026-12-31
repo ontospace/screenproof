@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Parses single-file and multi-file Prisma schemas into model, unique, tenant, and sensitive field metadata.
+// Parses single-file and multi-file Prisma schemas into model, unique, tenant, and sensitive field metadata.
 import type { FrameworkSourceFile, FrameworkVerifyContext } from "../types"
 
 export interface PrismaCompositeUnique {

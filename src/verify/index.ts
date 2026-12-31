@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Curated public barrel for @ontoapp/screenproof/verify (Node 22 and Bun 1.4 verification engines and provers).
+// Curated public barrel for @ontoapp/screenproof/verify (Node 22 and Bun 1.4 verification engines and provers).
 export { createVerifyProviders, proveUiMachineSource } from "./core"
 export type { ProveUiMachineOptions, ProveUiMachineResult, VerifyProvidersOptions } from "./core"
 export { findBayleafBinary, formatCounterexample, getBayleafVersion, loadBayleafWasm, proveDafnyWithBayleaf } from "./bayleaf"
@@ -70,3 +70,17 @@ export { verifySecurityDeep } from "./deep/security/index"
 export type { SecurityDeepFinding, SecurityDeepOptions, SecurityDeepReport, SecurityDeepSource } from "./deep/security/index"
 export { matchSystemsCues, verifySystemsDeep } from "./deep/systems/index"
 export type { SystemsDeepFinding, SystemsDeepInput, SystemsDeepReport, SystemsEngineCues } from "./deep/systems/index"
+export { createTsrsTypeOracle } from "./tsrs-oracle"
+export type { TsrsTypeOracle } from "./tsrs-oracle"
+export { AUTO_PROOF_RULE_IDS, runAutoProofs } from "./auto-proof/index"
+export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId } from "./auto-proof/index"
+export {
+  checkContractMutations,
+  emitTsModuleDafny,
+  hasContractDirective,
+  lowerTsModule,
+  parseContracts,
+  verifyTsFilesWithBayleaf,
+  verifyTsModuleWithBayleaf,
+} from "./ts-dafny/index"
+export type { ContractDirective, ContractFinding, MutationCheckResult, TsDafnyVerifyOptions, TsDafnyVerifyResult } from "./ts-dafny/index"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Node-only build-time verification hooks for Vite, Next.js, and Expo with no runtime overlay injection.
+// Node-only build-time verification hooks for Vite, Next.js, and Expo with no runtime overlay injection.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { matchGlob, resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"

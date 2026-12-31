@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Formal engine verification tests for DPOR, statechart, CFG fixed-point, and Z3 QF_LRA upgrades.
+// Formal engine verification tests for DPOR, statechart, CFG fixed-point, and Z3 QF_LRA upgrades.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"

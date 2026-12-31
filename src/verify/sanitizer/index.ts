@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P24a/b inter-procedural sanitizer dominance, single-parse anti-mXSS, Trusted Types policy non-identity, and CSP alignment checker.
+// P24a/b inter-procedural sanitizer dominance, single-parse anti-mXSS, Trusted Types policy non-identity, and CSP alignment checker.
 import { verifySanitizer, type SanitizerReport, type SanitizerSpec } from "../../check/sanitizer/index"
 import type { ProofLevel } from "../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"

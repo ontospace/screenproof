@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
+// Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
 import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import { createVcCache, type VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"

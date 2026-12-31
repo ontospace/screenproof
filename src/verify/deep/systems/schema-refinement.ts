@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zod/OpenAPI/JSON-Schema to React UI refinement, lossless edit round-trip, and error-status verifier.
+// Zod/OpenAPI/JSON-Schema to React UI refinement, lossless edit round-trip, and error-status verifier.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"

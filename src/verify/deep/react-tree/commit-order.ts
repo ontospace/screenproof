@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Post-order React Fiber commit-order, ref-attachment, and flushSync lifecycle verifier.
+// Post-order React Fiber commit-order, ref-attachment, and flushSync lifecycle verifier.
 import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import type { ReceiptClaim } from "../../../receipt"

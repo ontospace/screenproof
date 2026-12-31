@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P31 LensMigrateProof verifying bidirectional (up, down) storage migrations via Bayleaf/Dafny with EditLens runtime fallback.
+// P31 LensMigrateProof verifying bidirectional (up, down) storage migrations via Bayleaf/Dafny with EditLens runtime fallback.
 import { verifyEditLens, type LensFinding } from "../../check/lenses/index"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { proveDafnyWithBayleaf, type BayleafBackend } from "../bayleaf"

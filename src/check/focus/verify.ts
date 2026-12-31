@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P4 static focus-trap escape/return-target proof (Tarjan SCC + BFS) and P16a Focus-Cliff detector.
+// P4 static focus-trap escape/return-target proof (Tarjan SCC + BFS) and P16a Focus-Cliff detector.
 import { computeTarjanSccs } from "../statechart/expand"
 import { isFocusCliffOnUnmount, isFocusReportClean, isFocusTrap, isValidReturnTarget } from "./rules"
 import type { FocusEdge, FocusFinding, FocusGraph, FocusNode, FocusReport, UnmountTransition } from "./types"

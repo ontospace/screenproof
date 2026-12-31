@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 19 ref callback, effect cleanup stale-ref, and useImperativeHandle contract verifier.
+// React 19 ref callback, effect cleanup stale-ref, and useImperativeHandle contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import { emitRefLifecycle, isKernelActive, upgradeResultWithReceipts } from "./bayleaf-lower"

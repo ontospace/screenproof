@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Local container tracking and scoped state-restore helpers for P23 prototype pollution analysis.
+// Local container tracking and scoped state-restore helpers for P23 prototype pollution analysis.
 
 import { unwrapExpr } from "../ast-utils"
 import { DANGEROUS_KEY_SET, isNumericTypeNode, isSafeArrayOrMapType } from "./guards"

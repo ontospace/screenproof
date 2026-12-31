@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Stress tests for CLI --fix --dry-run idempotency and SIGINT cancellation with zero orphaned children.
+// Stress tests for CLI --fix --dry-run idempotency and SIGINT cancellation with zero orphaned children.
 import { afterEach, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Extra CLI verification commands (fuzz, crawl, diff) wired to shared probe helpers and strict exit policy.
+// Extra CLI verification commands (fuzz, crawl, diff) wired to shared probe helpers and strict exit policy.
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { relative, resolve } from "node:path"

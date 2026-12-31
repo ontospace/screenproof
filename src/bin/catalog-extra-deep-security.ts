@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Catalog specs for deep/security rule codes.
+// Catalog specs for deep/security rule codes.
 import type { ExtraSpec } from "./catalog-extra-core"
 
 export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [

@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Bounded DPOR async race interleaving explorer over HTTP x WS x Timers x MultiTab.
+// Bounded DPOR async race interleaving explorer over HTTP x WS x Timers x MultiTab.
 import { decodeReplayToken, encodeReplayToken } from "./replay-token"
 import { nextPrngState, normalizeSeed, prngIndex } from "./prng"
 

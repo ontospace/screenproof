@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
+// P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../ast-utils"
 import type { VcCache } from "../cache"

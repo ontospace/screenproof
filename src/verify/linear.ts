@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared LinearSpec adapter dispatching QF_LRA constraints to z3 (.smt2) or bayleaf (.dfy).
+// Shared LinearSpec adapter dispatching QF_LRA constraints to z3 (.smt2) or bayleaf (.dfy).
 import { emitLayoutDafny, emitLayoutSmt2, validateLinearSpec, type LinearSpec } from "../check/layout/constraints"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import { proveDafnyWithBayleaf, findBayleafBinary, type BayleafBackend } from "./bayleaf"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel exporting P14 WCAG contrast, opt-in APCA, and Machado CVD non-dependence checks.
+// Barrel exporting P14 WCAG contrast, opt-in APCA, and Machado CVD non-dependence checks.
 export {
   apcaContrastInterval,
   checkContrast,

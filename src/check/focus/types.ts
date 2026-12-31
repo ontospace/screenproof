@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P4 focus-trap/return-target verification and P16a Focus-Cliff detection.
+// Type contracts for P4 focus-trap/return-target verification and P16a Focus-Cliff detection.
 
 /** Kind of focusable UI node or container. */
 export type FocusNodeKind = "control" | "modal" | "dialog" | "drawer" | "roving-group" | "body"

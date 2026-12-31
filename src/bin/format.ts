@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Multi-format CLI output renderer (pretty with code frames & ANSI gating, compact, json, sarif, github).
+// Multi-format CLI output renderer (pretty with code frames & ANSI gating, compact, json, sarif, github).
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"

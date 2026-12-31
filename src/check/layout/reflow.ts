@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P17 CLS=0 paired-state, P18b critical-field non-clipping with P8b text expansion, and P18c RTL mirror checks.
+// P17 CLS=0 paired-state, P18b critical-field non-clipping with P8b text expansion, and P18c RTL mirror checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { EngineReceipt } from "../../receipt"
 import { emitLayoutDafny, emitLayoutSmt2, lConst, lScale, lSub, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Uniform framework drift checker reading specs/frameworks/versions.json to verify upstream npm versions, Dafny kernels, and conformance tests.
+// Uniform framework drift checker reading specs/frameworks/versions.json to verify upstream npm versions, Dafny kernels, and conformance tests.
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"

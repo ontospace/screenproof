@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Grouped namespace barrel for @ontoapp/screenproof/check (zero-dep portable).
+// Grouped namespace barrel for @ontoapp/screenproof/check (zero-dep portable).
 export * as agent from "./agent/index"
 export * as algebra from "./algebra/index"
 export * as ariaLive from "./aria-live/index"

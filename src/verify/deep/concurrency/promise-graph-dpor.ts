@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Bounded 2-invocation DPOR race-exploration helpers for promise-graph async CFG verification.
+// Bounded 2-invocation DPOR race-exploration helpers for promise-graph async CFG verification.
 import type { ProofLevel } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
 

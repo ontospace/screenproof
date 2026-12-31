@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Svelte 5 framework plugin wrapping SFC extraction, rune AST analysis, and batched Bayleaf kernel verification.
+// Built-in Svelte 5 framework plugin wrapping SFC extraction, rune AST analysis, and batched Bayleaf kernel verification.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { SVELTE_KERNEL_ID, SVELTE_KERNEL_MODULE, verifySvelteObligationsWithBayleaf, type SvelteComposeOptions, type SvelteVerifiedObligation } from "./compose"

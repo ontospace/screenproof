@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel runner for the deep async races, query/cache coherency, event-loop, and multi-tab SW/IDB verification suite.
+// Barrel runner for the deep async races, query/cache coherency, event-loop, and multi-tab SW/IDB verification suite.
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"

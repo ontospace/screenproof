@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Explicit finite-state Kripke / statechart verifier for macrotask, microtask, render-commit, portal, Shadow DOM, IME, and URL history hazards.
+// Explicit finite-state Kripke / statechart verifier for macrotask, microtask, render-commit, portal, Shadow DOM, IME, and URL history hazards.
 import { verifyStatechart, verifyTemporalProperties, type Statechart } from "../../../check/statechart/index"
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../../ast-utils"

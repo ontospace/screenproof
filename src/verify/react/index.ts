@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P11 Deep Idiomatic React component and whole-tree verifier entrypoints.
+// P11 Deep Idiomatic React component and whole-tree verifier entrypoints.
 import type { VcCache } from "../cache"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { checkAsyncAndStrictMode, checkBatchedLostUpdates, checkDependencySoundness, checkEffectTermination, checkHookInvariance, checkRefsAndSyncStore } from "./checks"
@@ -146,7 +146,10 @@ export const verifyReactComponent = async (
   const effectsUsed = [...new Set(reports.flatMap((r) => r.effectsUsed))]
   const failRep = reports.find((r) => r.termination.status === "fail")
   const incRep = reports.find((r) => r.termination.status === "inconclusive")
-  const termination = failRep?.termination ?? incRep?.termination ?? reports[0]!.termination
+  const firstRep = reports[0]
+  const termination = failRep?.termination ??
+    incRep?.termination ??
+    firstRep?.termination ?? { status: "proved" as const, reason: "acyclic" as const, level: "static-ir-proved" as const }
   const proofLevel: ProofLevel = receipts.length > 0 ? "smt-proved" : reports.some((r) => r.proofLevel === "bounded-model-checked") ? "bounded-model-checked" : "static-ir-proved"
   return {
     ok: !findings.some((f) => f.severity === "error"),

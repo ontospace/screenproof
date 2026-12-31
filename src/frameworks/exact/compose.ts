@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Lowers Exact UI machines (including Cmd-emitting and two-machine products) into Dafny modules verified against exact/UiMachineKernel via Bayleaf.
+// Lowers Exact UI machines (including Cmd-emitting and two-machine products) into Dafny modules verified against exact/UiMachineKernel via Bayleaf.
 import type { ExactContract } from "../../exact/index"
 import { extractReducers } from "../../extract/reducers"
 import type { RuleDiagnostic } from "../../kernel/types"

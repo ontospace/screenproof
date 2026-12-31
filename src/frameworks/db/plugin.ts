@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Database & Workflows framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
+// Built-in Database & Workflows framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasDbImportCue, type DbObligation } from "./extract"
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 19 bailout, memo, context, and StrictMode render-purity contract verifier.
+// React 19 bailout, memo, context, and StrictMode render-purity contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { isIdempotentLatestRefSync, isRefLazyInitWrite } from "../../react/lower-helpers"
 import type { EngineReceipt } from "../../../receipt"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Pre-commit gate runner invoked by hk (hk.pkl).
+// Pre-commit gate runner invoked by hk (hk.pkl).
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
+// Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Smart `screenproof init` scaffolding config, AGENTS.md guidance, and CI workflow from detected project features.
+// Smart `screenproof init` scaffolding config, AGENTS.md guidance, and CI workflow from detected project features.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in a11yStrictPlugin pack (category policy, preset a11yStrict) covering P8b, P12, P13a, P14, P15, P16b, P18a, P18c.
+// Built-in a11yStrictPlugin pack (category policy, preset a11yStrict) covering P8b, P12, P13a, P14, P15, P16b, P18a, P18c.
 import { verifyAriaLiveTrace, type AriaLiveEvent } from "../check/aria-live/index"
 import { checkContrast, checkCvdNonDependence, type ColorInput, type CvdStatePair } from "../check/color/index"
 import { checkFocusNotObscured, checkRtlMirror, checkVisualFocusOrder, type FocusNotObscuredSpec, type RtlMirrorPair, type VisualOrderItem } from "../check/layout/index"

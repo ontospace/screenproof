@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P16b temporal aria-live pre-mount persistence and sliding-window anti-storm model checker.
+// P16b temporal aria-live pre-mount persistence and sliding-window anti-storm model checker.
 import type { ProofLevel } from "../../receipt"
 
 export type AriaLivePoliteness = "polite" | "assertive" | "off"

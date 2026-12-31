@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Rule severity resolution, effective profile config, and git-diff file scoping helpers for `screenproof check`.
+// Rule severity resolution, effective profile config, and git-diff file scoping helpers for `screenproof check`.
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { loadScreenproofConfig } from "../config/load"

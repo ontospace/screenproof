@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): 2.5D stacking-context P13a Focus-Not-Obscured, P13b InContext anti-clickjacking, and P15 Visual/Focus-Order checks.
+// 2.5D stacking-context P13a Focus-Not-Obscured, P13b InContext anti-clickjacking, and P15 Visual/Focus-Order checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { EngineReceipt } from "../../receipt"
 import { emitLayoutDafny, emitLayoutSmt2, lConst, lSub, linearConstraint, mintLayoutIntervalReceipt } from "./constraints"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel exports for the dual-engine pure-CDP browser oracle, crawler, and HTML replay report.
+// Barrel exports for the dual-engine pure-CDP browser oracle, crawler, and HTML replay report.
 export { CdpClient, CdpError, connectCdpPage, createCdpPage } from "./cdp-client"
 export type { CapturedResponseHeaders, CdpClientOptions, CdpEventMessage, CdpPage } from "./cdp-client"
 export { crawlStatechart } from "./crawler"

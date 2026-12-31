@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Expo framework plugin wrapping NavigationLifecycle and OfflineSync Bayleaf kernel checks.
+// Built-in Expo framework plugin wrapping NavigationLifecycle and OfflineSync Bayleaf kernel checks.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 

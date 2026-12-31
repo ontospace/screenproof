@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Enforce the 500-line ceiling on source and script files while excluding isolated fixtures.
+// Enforce the 500-line ceiling on source and script files while excluding isolated fixtures.
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 

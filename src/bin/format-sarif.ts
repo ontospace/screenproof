@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): SARIF 2.1.0 serializer mapping VerificationReceipt findings and catalog metadata to OASIS SARIF schema.
+// SARIF 2.1.0 serializer mapping VerificationReceipt findings and catalog metadata to OASIS SARIF schema.
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
 import { findRuleById } from "./catalog"
 import { getCliVersion } from "./cli-args"

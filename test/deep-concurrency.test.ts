@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Deep concurrency formal verification suite tests covering query/cache, event-loop, promise-graph, and SW/IDB checkers.
+// Deep concurrency formal verification suite tests covering query/cache, event-loop, promise-graph, and SW/IDB checkers.
 import { describe, expect, test } from "bun:test"
 import { verifyConcurrencyDeep, verifyEventLoop, verifyPromiseGraph, verifyQueryCache, verifySwMultitab } from "../src/verify/deep/concurrency/index"
 

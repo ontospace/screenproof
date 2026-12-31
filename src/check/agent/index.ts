@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P27 AgentUIProof dual-lattice IFC, HITL single-use precedence, monotonic privilege, and citation grounding checker.
+// P27 AgentUIProof dual-lattice IFC, HITL single-use precedence, monotonic privilege, and citation grounding checker.
 import type { ProofLevel } from "../../receipt"
 
 export type IntegrityLevel = "untrusted" | "sanitized" | "tool-verified" | "user-approved" | "trusted-system"

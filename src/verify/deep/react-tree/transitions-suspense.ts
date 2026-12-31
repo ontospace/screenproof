@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 19 transitions, Suspense, ErrorBoundary, and effect cleanup static contract verifier.
+// React 19 transitions, Suspense, ErrorBoundary, and effect cleanup static contract verifier.
 import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import { upgradeResultWithReceipts } from "./bayleaf-lower"

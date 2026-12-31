@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared AST, mutation, snapshot, and notification helpers for React 19 useSyncExternalStore verification.
+// Shared AST, mutation, snapshot, and notification helpers for React 19 useSyncExternalStore verification.
 import { getCachedAst, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeSourceFile } from "./index"
 

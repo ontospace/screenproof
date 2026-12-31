@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared Bayleaf UI machine proving helper and standalone `screenproof prove` CLI command.
+// Shared Bayleaf UI machine proving helper and standalone `screenproof prove` CLI command.
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding } from "../receipt"

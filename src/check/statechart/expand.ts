@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Hierarchical/parallel statechart product expansion with shallow/deep history and Tarjan SCC utility.
+// Hierarchical/parallel statechart product expansion with shallow/deep history and Tarjan SCC utility.
 import { isConfigurationCapExceeded } from "./rules"
 import type { ExpandedConfiguration, ExpandedEdge, ExpandedStatechart, StateNode, Statechart, StatechartFinding, StatechartOptions, Transition } from "./types"
 

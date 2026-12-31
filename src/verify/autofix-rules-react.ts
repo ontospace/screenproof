@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST-backed React autofix rules (lost updates, async unmount race, StrictMode idempotency).
+// AST-backed React autofix rules (lost updates, async unmount race, StrictMode idempotency).
 import {
   collectNodes,
   findAncestor,

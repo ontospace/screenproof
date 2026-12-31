@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel exporting deep symbolic CSS, resource typestate, financial BMC, and schema-refinement verifiers.
+// Barrel exporting deep symbolic CSS, resource typestate, financial BMC, and schema-refinement verifiers.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"

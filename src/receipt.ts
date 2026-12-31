@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): ProofLevel taxonomy, opaque WeakMap-backed EngineReceipt tokens, and VerificationReceipt formatting.
+// ProofLevel taxonomy, opaque WeakMap-backed EngineReceipt tokens, and VerificationReceipt formatting.
 import { receiptPassed } from "./machine-rules"
 
 /** Exact assurance level recorded for every verified claim. */

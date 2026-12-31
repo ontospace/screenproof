@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST-backed security and financial autofix rules (postMessage origin, proto-clobber guard, negative total clamp).
+// AST-backed security and financial autofix rules (postMessage origin, proto-clobber guard, negative total clamp).
 import {
   collectNodes,
   findEnclosingBlockStmt,

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P25 transitive whole-module-graph oCap capability confinement analyzer.
+// P25 transitive whole-module-graph oCap capability confinement analyzer.
 import type { ProofLevel } from "../../receipt"
 import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache, type TsModule } from "../ast-utils"
 

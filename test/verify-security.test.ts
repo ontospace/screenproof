@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Integration tests for Wave 4 W4-B security, privacy, and agentic UI provers (P19/P21/P23/P24/P25/P27).
+// Integration tests for Wave 4 W4-B security, privacy, and agentic UI provers (P19/P21/P23/P24/P25/P27).
 import { describe, expect, test } from "bun:test"
 import { verifyAgentUiSource } from "../src/verify/agent-ui/index"
 import { verifyCrossOrigin } from "../src/verify/cross-origin/index"

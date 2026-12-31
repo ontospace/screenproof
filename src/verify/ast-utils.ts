@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Browser-safe lazy TypeScript AST parsing, caching, span, and local import resolution helpers.
+// Browser-safe lazy TypeScript AST parsing, caching, span, and local import resolution helpers.
 
 export type TsModule = typeof import("typescript")
 export type TsNode = import("typescript").Node

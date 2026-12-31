@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Targeted regression tests for Phase 1 soundness and Phase 3 perf fixes across src/verify/.
+// Targeted regression tests for Phase 1 soundness and Phase 3 perf fixes across src/verify/.
 import { describe, expect, test } from "bun:test"
 import {
   checkDafnyVacuity,

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P19 AST sink/source classification and comment-annotation helpers.
+// P19 AST sink/source classification and comment-annotation helpers.
 import type { TaintSinkKind } from "./lattice"
 
 export type TsModule = typeof import("typescript")

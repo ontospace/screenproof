@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Effect UI framework plugin wrapping Effect extraction and Bayleaf kernel verification.
+// Built-in Effect UI framework plugin wrapping Effect extraction and Bayleaf kernel verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 

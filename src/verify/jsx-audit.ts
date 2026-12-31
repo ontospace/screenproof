@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Fast JSX/TSX AST static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
+// Fast JSX/TSX AST static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache } from "./ast-utils"

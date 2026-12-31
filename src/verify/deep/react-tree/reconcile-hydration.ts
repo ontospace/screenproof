@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 19 reconciliation keys, hydration determinism, Activity, Flight props, and flushSync verifier.
+// React 19 reconciliation keys, hydration determinism, Activity, Flight props, and flushSync verifier.
 import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import { markAllSmt, upgradeResultWithReceipts } from "./bayleaf-lower"

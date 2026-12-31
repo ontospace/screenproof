@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared UI machine fuzz runner and regex-gated auto-discovery for check and fuzz commands.
+// Shared UI machine fuzz runner and regex-gated auto-discovery for check and fuzz commands.
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { ProjectSnapshot } from "../kernel/types"

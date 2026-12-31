@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Prototype module kept or replaced in Waves 2-5.
+// Prototype module kept or replaced in Waves 2-5.
 /** Minimal rendered projection produced for one discriminated UI state. */
 export interface ProjectedView {
   readonly text: string

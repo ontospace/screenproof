@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P27 AgentUIProof AST extractor connecting TS/TSX AI tool-call/HITL boundaries to verifyAgentTrace.
+// P27 AgentUIProof AST extractor connecting TS/TSX AI tool-call/HITL boundaries to verifyAgentTrace.
 import {
   computeCanonicalArgsDigest,
   verifyAgentTrace,

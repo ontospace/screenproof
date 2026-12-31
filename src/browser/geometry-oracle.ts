@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Live DOM geometry oracle using integer-hundredths rules, 1x1 canvas color parsing, and scroll-into-view occlusion checks.
+// Live DOM geometry oracle using integer-hundredths rules, 1x1 canvas color parsing, and scroll-into-view occlusion checks.
 import { boxesOverlap, contrastRatioOk, hasHorizontalOverflow, meetsTouchTarget } from "./geometry-rules"
 
 /** Structural browser page interface compatible with pure CDP, Playwright, and `@e2e-dev/web`. */

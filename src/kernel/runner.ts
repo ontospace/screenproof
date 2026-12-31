@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Memoized RuleContext runner with capability-token proof enforcement on both findings and passing claims.
+// Memoized RuleContext runner with capability-token proof enforcement on both findings and passing claims.
 import {
   computeDigest,
   createReceipt,

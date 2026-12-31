@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Raw-state mutation and derived-purity obligation helpers for Svelte 5 rune extraction.
+// Raw-state mutation and derived-purity obligation helpers for Svelte 5 rune extraction.
 import type { SvelteObligation } from "./extract"
 
 type TS = typeof import("typescript")

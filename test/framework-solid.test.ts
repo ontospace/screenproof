@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit, extractor, native Bayleaf, and WASM 0.6.1 tests for the SolidJS framework plugin.
+// Unit, extractor, native Bayleaf, and WASM 0.6.1 tests for the SolidJS framework plugin.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

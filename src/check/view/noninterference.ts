@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Declarative 2-safety non-interference spec and SMT-LIB2 / Dafny self-composition emitter.
+// Declarative 2-safety non-interference spec and SMT-LIB2 / Dafny self-composition emitter.
 import type { RuleDiagnostic } from "../../kernel/types"
 
 /** Security classification of a field in a 2-safety non-interference specification. */

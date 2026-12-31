@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Git behavioral diff helper comparing statechart, route, and exported API snapshots across refs.
+// Git behavioral diff helper comparing statechart, route, and exported API snapshots across refs.
 import { execFileSync } from "node:child_process"
 import { diffStatecharts } from "../check/statechart/diff"
 import type { Statechart, StatechartDiff } from "../check/statechart/types"

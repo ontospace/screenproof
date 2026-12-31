@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Continuous-time Difference Bound Matrix (DBM) engine with M-extrapolation (c_max normalization).
+// Continuous-time Difference Bound Matrix (DBM) engine with M-extrapolation (c_max normalization).
 import { isBoundLessOrEqual } from "./rules"
 import type { ClockConstraint } from "./types"
 

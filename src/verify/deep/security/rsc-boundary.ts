@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): RSC and Server Action cache-invalidation completeness (Z3 QF_SLIA), authority, Flight leak, and idempotency verifier.
+// RSC and Server Action cache-invalidation completeness (Z3 QF_SLIA), authority, Flight leak, and idempotency verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"

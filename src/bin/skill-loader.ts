@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Read-only loader for bundled skill/SKILL.md and skill/references/<topic>.md docs.
+// Read-only loader for bundled skill/SKILL.md and skill/references/<topic>.md docs.
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"

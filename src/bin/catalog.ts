@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Complete CLI rule catalog covering all 50 built-in plugin rules plus all jsx-audit, deep/*, effect/*, prove/*, and browser/* codes.
+// Complete CLI rule catalog covering all 50 built-in plugin rules plus all jsx-audit, deep/*, effect/*, prove/*, and browser/* codes.
 import type { PresetName, RuleCategory, RuleSeverity } from "../kernel/types"
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import type { ProofLevel } from "../receipt"

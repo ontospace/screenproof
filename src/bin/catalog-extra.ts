@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Complete remediation catalog for all non-plugin emitted rule codes (jsx-audit, deep/*, react/*, effect/*, prove/*, browser/*, crawl/*, cap/*).
+// Complete remediation catalog for all non-plugin emitted rule codes (jsx-audit, deep/*, react/*, effect/*, prove/*, browser/*, crawl/*, cap/*).
 import { getAllFrameworkCatalogRules, type FrameworkRuleSpec } from "../frameworks/index"
 import type { RuleCatalogEntry } from "./catalog"
 import { BROWSER_EXTRA_SPECS } from "./catalog-extra-browser"

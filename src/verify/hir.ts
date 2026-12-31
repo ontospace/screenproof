@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-lsc TypeScript AST to SSA-HIR lowering with optional dynamic typescript import.
+// Zero-lsc TypeScript AST to SSA-HIR lowering with optional dynamic typescript import.
 
 import type { HirBinOp, HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl } from "./hir-types"
 

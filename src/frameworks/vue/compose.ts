@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches Vue 3 reactivity obligations into one Bayleaf verification call against vue/ReactivityKernel.
+// Batches Vue 3 reactivity obligations into one Bayleaf verification call against vue/ReactivityKernel.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

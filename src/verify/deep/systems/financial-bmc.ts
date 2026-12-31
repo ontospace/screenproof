@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Financial conservation, display-vs-payload TOCTOU, idempotency key stability, and CRDT/undo Z3 verifier.
+// Financial conservation, display-vs-payload TOCTOU, idempotency key stability, and CRDT/undo Z3 verifier.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Dependency-free CSS scanner extracting contrast pairs, motion flash specs, fixed-header scroll-padding, and min-width hints.
+// Dependency-free CSS scanner extracting contrast pairs, motion flash specs, fixed-header scroll-padding, and min-width hints.
 import { parseColor } from "../check/color/contrast"
 import type { checkContrast } from "../check/color/contrast"
 import type { FocusNotObscuredSpec, TroikaComponentContract } from "../check/layout/index"

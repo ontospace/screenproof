@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Unified HIR to Dafny .dfy emitter with zero lemmascript runtime dependency.
+// Unified HIR to Dafny .dfy emitter with zero lemmascript runtime dependency.
 import type { HirExpr, HirFunction, HirModule, HirType } from "./hir"
 
 /** Options for `emitDafnyFromHir`. */

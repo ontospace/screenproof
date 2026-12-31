@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel exporting all 7 first-party declarative Screenproof plugin packs.
+// Barrel exporting all 7 first-party declarative Screenproof plugin packs.
 import type { ScreenproofPlugin, ScreenproofRule } from "../kernel/types"
 import { a11yStrictPlugin } from "./a11y-strict"
 import { agenticPlugin } from "./agentic"

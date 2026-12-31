@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Dual-engine pure-CDP launcher for blood-browser and Chromium with capability negotiation and gap routing.
+// Dual-engine pure-CDP launcher for blood-browser and Chromium with capability negotiation and gap routing.
 import { spawn, type ChildProcess } from "node:child_process"
 import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, type Dirent } from "node:fs"
 import { homedir, tmpdir } from "node:os"

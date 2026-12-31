@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Fast shared browser-safe helpers for Screenproof plugin packs with O(log L) lazy line indexing.
+// Fast shared browser-safe helpers for Screenproof plugin packs with O(log L) lazy line indexing.
 import type { ProjectSnapshot, RuleContext, RuleDiagnostic } from "../kernel/types"
 import type { EngineReceipt, ProofLevel } from "../receipt"
 

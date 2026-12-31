@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-extracts EffectUiSpec models and Effect UI hazards from files importing effect/effect/*/@effect/*.
+// Auto-extracts EffectUiSpec models and Effect UI hazards from files importing effect/effect/*/@effect/*.
 import type {
   EffectCommandConcurrency,
   EffectCommandSpec,

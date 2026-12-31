@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Worker thread entrypoint executing sharded per-file Screenproof checks or dedicated deep, extract, and fuzz suites.
+// Worker thread entrypoint executing sharded per-file Screenproof checks or dedicated deep, extract, and fuzz suites.
 import { readFileSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import { parentPort, workerData } from "node:worker_threads"

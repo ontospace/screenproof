@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P23 Prototype pollution guard dominance and DOM clobbering analyzer with deterministic fast path and zero hot-loop AST text clones.
+// P23 Prototype pollution guard dominance and DOM clobbering analyzer with deterministic fast path and zero hot-loop AST text clones.
 import type { EngineReceipt, ProofLevel } from "../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"
 import type { VcCache } from "../cache"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST extractor for HTTP double-response, unauthenticated mutation, and error-middleware order obligations.
+// AST extractor for HTTP double-response, unauthenticated mutation, and error-middleware order obligations.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 
 export type HttpAstRuleId = "http/double-response" | "http/unauthenticated-mutation"
@@ -290,8 +290,8 @@ const isTrpcMutationCall = (ts: TsModule, call: import("typescript").CallExpress
 const inspectTrpcMutation = (ts: TsModule, sf: TsSourceFile, filePath: string, call: import("typescript").CallExpression, out: HttpAstObligation[]): void => {
   if (!isTrpcMutationCall(ts, call)) return
   const handler = call.arguments.find((a) => isHandlerFn(ts, a))
-  if (any([handler === undefined, handler !== undefined && !ts.isBlock(handler.body)])) return
-  emitMutationObligation(ts, sf, filePath, "POST", "tRPC.mutation", handler!.body as import("typescript").Block, isTrpcProtected(call), lineOf(sf, call.getStart(sf)), out)
+  if (handler === undefined || !ts.isBlock(handler.body)) return
+  emitMutationObligation(ts, sf, filePath, "POST", "tRPC.mutation", handler.body, isTrpcProtected(call), lineOf(sf, call.getStart(sf)), out)
 }
 
 const errorOrderMessage = (safe: boolean): string =>

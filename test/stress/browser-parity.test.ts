@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Real blood-browser vs chromium-headless-shell parity test and skipped-needs-chromium contract test.
+// Real blood-browser vs chromium-headless-shell parity test and skipped-needs-chromium contract test.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { createServer, type Server } from "node:http"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST guard helpers for Angular subscription cleanup, signal identity, and effect convergence.
+// AST guard helpers for Angular subscription cleanup, signal identity, and effect convergence.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 
 const FINITE_PIPE_RE = /\b(?:takeUntilDestroyed|takeUntil|first|single|last|takeWhile)\s*\(|\btake\s*\(\s*\d+\s*\)/

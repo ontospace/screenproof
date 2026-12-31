@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Targeted regression tests for Phase 1 runtime/browser/React bugs and Phase 3 perf/memory fixes.
+// Targeted regression tests for Phase 1 runtime/browser/React bugs and Phase 3 perf/memory fixes.
 import { describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

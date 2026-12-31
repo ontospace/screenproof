@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Effect 3.x and Effect 4.2 (effect/ui) structural adapter with component extraction, TEA/TaggedEnum verification, and headless TestHostBridge.
+// Effect 3.x and Effect 4.2 (effect/ui) structural adapter with component extraction, TEA/TaggedEnum verification, and headless TestHostBridge.
 import type { RuleDiagnostic } from "../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../receipt"
 import type { EngineReceipt } from "../receipt"

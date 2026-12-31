@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in performancePlugin pack (category policy, preset performance) covering P17, P30b, and P32.
+// Built-in performancePlugin pack (category policy, preset performance) covering P17, P30b, and P32.
 import { checkClsZero, type ClsBoxPair } from "../check/layout/index"
 import { verifyMonotonicPrefixFrames, type StreamRenderFrame } from "../check/stream/index"
 import { definePlugin, defineRule } from "../kernel/define"

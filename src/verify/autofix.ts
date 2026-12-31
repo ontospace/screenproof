@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Conservative, TypeScript-AST-backed auto-fix engine with syntax validation, dry-run diff preview, and atomic writes.
+// Conservative, TypeScript-AST-backed auto-fix engine with syntax validation, dry-run diff preview, and atomic writes.
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ReceiptFinding } from "../receipt"

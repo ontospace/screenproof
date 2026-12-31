@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P23 prototype pollution guard extraction, hasOwn helpers, numeric/container checks, and SMT-LIB2 QF_S guard solver.
+// P23 prototype pollution guard extraction, hasOwn helpers, numeric/container checks, and SMT-LIB2 QF_S guard solver.
 
 import { unwrapExpr } from "../ast-utils"
 import type { VcCache } from "../cache"
@@ -344,8 +344,9 @@ const testCallClause = (
   arg0: import("typescript").Expression | undefined,
   neg: boolean
 ): readonly [string, string] | undefined => {
-  const m = arg0 !== undefined ? regexLiteralToSmtMatch(ts, recv) : undefined
-  return m === undefined ? undefined : [getExprKeyText(ts, sf, arg0!), wrapNeg(m, neg)]
+  if (arg0 === undefined) return undefined
+  const m = regexLiteralToSmtMatch(ts, recv)
+  return m === undefined ? undefined : [getExprKeyText(ts, sf, arg0), wrapNeg(m, neg)]
 }
 const strPredCallClause = (
   ts: TsModule,

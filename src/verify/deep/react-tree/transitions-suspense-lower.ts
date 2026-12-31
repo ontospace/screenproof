@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Bayleaf lowering and shared AST traversal helpers for React 19 transitions and Suspense verification.
+// Bayleaf lowering and shared AST traversal helpers for React 19 transitions and Suspense verification.
 import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { emitTransPath, failedMemberSet, type LoweredAsyncStep, type TransitionPathSpec } from "./bayleaf-lower"
 import { pushMeta, type SharedKernelBatch } from "./kernel-batch"

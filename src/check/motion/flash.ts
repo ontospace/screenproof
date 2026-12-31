@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P18a 1-second sliding-window <= 3Hz flash analyzer, specificity-resolved reduced-motion, and animationend liveness.
+// P18a 1-second sliding-window <= 3Hz flash analyzer, specificity-resolved reduced-motion, and animationend liveness.
 import type { RuleDiagnostic } from "../../kernel/types"
 import { linearizeInterval, parseColor, relativeLuminanceInterval } from "../color/contrast"
 import type { ColorInput } from "../color/contrast"

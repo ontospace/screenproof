@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in Exact framework plugin wrapping UiMachineKernel Bayleaf verification.
+// Built-in Exact framework plugin wrapping UiMachineKernel Bayleaf verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 

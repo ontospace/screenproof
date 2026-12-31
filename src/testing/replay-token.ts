@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Zero-dep UTF-8 and base64url codec for sp1 replay tokens.
+// Zero-dep UTF-8 and base64url codec for sp1 replay tokens.
 
 /** Versioned replay payload encoded into compact `sp1_...` tokens. */
 export interface ReplayPayload {

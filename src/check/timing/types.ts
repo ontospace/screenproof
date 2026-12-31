@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P9 continuous-time DBM timed automata and timed liveness properties.
+// Type contracts for P9 continuous-time DBM timed automata and timed liveness properties.
 
 /** Comparison operator for a clock constraint. */
 export type ClockOp = "<" | "<=" | "==" | ">=" | ">"

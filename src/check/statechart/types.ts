@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for hierarchical/parallel statecharts, product expansion, temporal CTL/LTL properties, diffs, and exports.
+// Type contracts for hierarchical/parallel statecharts, product expansion, temporal CTL/LTL properties, diffs, and exports.
 
 /** Node kind in a hierarchical Harel statechart. */
 export type StateNodeKind = "root" | "compound" | "parallel" | "atomic"

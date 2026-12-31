@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Live CDP/browser jank oracle sampling rAF frame pacing, long tasks, LoAF, CLS, and INP with graceful degradation.
+// Live CDP/browser jank oracle sampling rAF frame pacing, long tasks, LoAF, CLS, and INP with graceful degradation.
 import {
   computeDigest,
   createReceipt,

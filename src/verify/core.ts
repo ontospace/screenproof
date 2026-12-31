@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Core verification facade wiring lazy EngineProviders, shared TS AST cache, and zero-lsc proveUiMachineSource.
+// Core verification facade wiring lazy EngineProviders, shared TS AST cache, and zero-lsc proveUiMachineSource.
 import type { EngineProviders } from "../kernel/runner"
 import type { EngineReceipt, ProofLevel } from "../receipt"
 import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"

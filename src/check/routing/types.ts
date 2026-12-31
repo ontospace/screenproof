@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P7 declarative RouteTable verifier.
+// Type contracts for P7 declarative RouteTable verifier.
 
 /** One declarative route entry evaluated in table order. */
 export interface RouteEntry {

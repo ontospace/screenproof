@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Tests Next.js Server AST rules, batched Bayleaf kernel verification, counterexample hygiene, and ServerKernel vacuity/soundness.
+// Tests Next.js Server AST rules, batched Bayleaf kernel verification, counterexample hygiene, and ServerKernel vacuity/soundness.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

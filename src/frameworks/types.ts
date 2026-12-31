@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for modular Screenproof framework plugins.
+// Type contracts for modular Screenproof framework plugins.
 import type { ExtractedRouteMeta } from "../extract/routes"
 import type { FrameworkRuleSpec, ProjectMode, ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"

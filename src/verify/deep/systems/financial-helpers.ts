@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): SMT formatting and variable-tracking helpers for financial bounded model checking.
+// SMT formatting and variable-tracking helpers for financial bounded model checking.
 import type { TrustBoundaryItem } from "../../../receipt"
 
 export const FINANCIAL_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [

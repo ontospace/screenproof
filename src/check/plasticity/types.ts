@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Type contracts for P10 weak (observational) bisimulation plasticity equivalence.
+// Type contracts for P10 weak (observational) bisimulation plasticity equivalence.
 
 /** One labeled transition in a plasticity LTS (`label: "tau"` marks a silent internal step). */
 export interface PlasticityTransition {

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches SolidJS reactive obligations into one Bayleaf verification call against SolidSignalsKernel.
+// Batches SolidJS reactive obligations into one Bayleaf verification call against SolidSignalsKernel.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

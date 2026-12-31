@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P26 CSS exfiltration surface checker for sensitive selector matching and external url()/@import/@font-face stripping.
+// P26 CSS exfiltration surface checker for sensitive selector matching and external url()/@import/@font-face stripping.
 import type { ProofLevel } from "../../receipt"
 
 export interface CssExfilPolicy {

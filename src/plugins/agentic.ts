@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in agenticPlugin pack (category policy, preset agentic) covering P27 AgentUIProof rules.
+// Built-in agenticPlugin pack (category policy, preset agentic) covering P27 AgentUIProof rules.
 import { verifyAgentTrace, type AgentTraceInput } from "../check/agent/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"

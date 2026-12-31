@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit tests for the deep security formal verification suite.
+// Unit tests for the deep security formal verification suite.
 import { describe, expect, test } from "bun:test"
 import { verifyAuthProtocol, verifyPermissionXsLeak, verifyRscBoundary, verifySecurityDeep, verifyTenantPurge } from "../src/verify/deep/security/index"
 

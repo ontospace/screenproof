@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit and planted-bug tests for layout, view, color, motion, and compliance verifiers.
+// Unit and planted-bug tests for layout, view, color, motion, and compliance verifiers.
 import { describe, expect, test } from "bun:test"
 import { P20_COPYWRITING_TRUST_BOUNDARY, checkDarkPatterns } from "../src/check/compliance"
 import { apcaContrastInterval, checkContrast, checkCvdNonDependence, compositeOverInterval, parseColor } from "../src/check/color"

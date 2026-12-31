@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in SolidJS framework plugin wrapping reactive AST extraction and batched Bayleaf kernel verification.
+// Built-in SolidJS framework plugin wrapping reactive AST extraction and batched Bayleaf kernel verification.
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { SolidComposeOptions } from "./compose"
 import { hasSolidImportCue, type SolidObligation } from "./extract"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in reactPlugin pack (category correctness, preset recommended) covering P11 Deep React rules.
+// Built-in reactPlugin pack (category correctness, preset recommended) covering P11 Deep React rules.
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
 import { createAstCache, getCachedAst, lineOf, loadTypeScript, type AstCache, type TsModule, type TsNode } from "../verify/ast-utils"

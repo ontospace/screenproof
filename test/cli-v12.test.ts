@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Integration tests for v1.2.0 CLI commands, flags, config overrides, JSONC, .ts relative imports, bundler verification, and auto-fix.
+// Integration tests for v1.2.0 CLI commands, flags, config overrides, JSONC, .ts relative imports, bundler verification, and auto-fix.
 import { afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"

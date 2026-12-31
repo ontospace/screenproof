@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batches extracted database & workflow obligations into one Bayleaf call against db/TransactionKernel.
+// Batches extracted database & workflow obligations into one Bayleaf call against db/TransactionKernel.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { VcCache } from "../../verify/cache"

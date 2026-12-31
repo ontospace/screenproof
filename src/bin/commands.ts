@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared CLI output helpers and lightweight metadata commands (rules, explain, skill, init, replay, statechart).
+// Shared CLI output helpers and lightweight metadata commands (rules, explain, skill, init, replay, statechart).
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { formatReceiptMarkdown, type VerificationReceipt } from "../receipt"

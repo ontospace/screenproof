@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Public SDK for authoring, composing, and testing Screenproof framework plugins.
+// Public SDK for authoring, composing, and testing Screenproof framework plugins.
 import { existsSync, readFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import { proveDafnyWithBayleaf, type BayleafBackend } from "../verify/bayleaf"

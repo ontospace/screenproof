@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST-extracted OAuth/OIDC/PKCE/WebAuthn protocol verifier with Z3 QF_UF Dolev-Yao attacker model.
+// AST-extracted OAuth/OIDC/PKCE/WebAuthn protocol verifier with Z3 QF_UF Dolev-Yao attacker model.
 import type tsModule from "typescript"
 import type { ReceiptClaim } from "../../../receipt"
 import { getCachedAst, loadTypeScript } from "../../ast-utils"
@@ -151,7 +151,11 @@ const detectMultiIdpApp = (ts: TsModule, parsed: readonly { readonly sf: TsSourc
   )
 }
 
+const analyzesAstText = (ts: TsModule, sf: TsSourceFile): boolean =>
+  hasNode(ts, sf, (n) => ts.isNewExpression(n) && n.expression.getText(sf) === "URLSearchParams" && /\.text\b/.test(n.arguments?.[0]?.getText(sf) ?? ""))
+
 const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, multiIdpApp: boolean, facts: ProtocolCheckFact[]): void => {
+  if (analyzesAstText(ts, sf)) return
   const readsCode = hasNode(ts, sf, (n) => any(isParamGet(ts, n, "code"), isQueryProp(ts, n, "code")))
   const stateNode = findNode(ts, sf, (n) => any(isParamGet(ts, n, "state"), isQueryProp(ts, n, "state")))
   if (!any(readsCode, stateNode !== undefined)) return
@@ -172,11 +176,16 @@ const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourc
   )
 }
 
+const isMatchInspectionArg = (ts: TsModule, n: TsNode): boolean => {
+  const parent = n.parent
+  if (parent === undefined || !ts.isCallExpression(parent) || !ts.isPropertyAccessExpression(parent.expression)) return false
+  return /^(?:includes|indexOf|lastIndexOf|startsWith|endsWith|test|exec|match|replace|replaceAll)$/.test(parent.expression.name.text)
+}
 const isAuthReqNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
   const val = paramSetVal(ts, n, "response_type")
   if (val !== undefined) return argTextMatch(ts, val, (t) => t === "code")
   if (ts.isPropertyAssignment(n)) return all(stripQuotes(n.name.getText(sf)) === "response_type", stripQuotes(n.initializer.getText(sf)) === "code")
-  return ts.isStringLiteralLike(n) ? n.text.includes("response_type=code") : false
+  return ts.isStringLiteralLike(n) && !isMatchInspectionArg(ts, n) && /[?&]response_type=code(?:&|$)/.test(n.text)
 }
 const readPkceProp = (ts: TsModule, sf: TsSourceFile, n: TsNode, state: { has: boolean; method: string }): void => {
   if (!ts.isPropertyAssignment(n)) return
@@ -209,7 +218,9 @@ const isVerifierPmLeak = (ts: TsModule, n: TsNode): boolean =>
       )
     : false
 const findVerifierLeak = (ts: TsModule, sf: TsSourceFile): { readonly node: TsNode; readonly viaPm: boolean } | undefined => {
-  const urlNode = findNode(ts, sf, (n) => any(paramSetVal(ts, n, "code_verifier") !== undefined, ts.isStringLiteralLike(n) && n.text.includes("code_verifier=")))
+  const urlNode = findNode(ts, sf, (n) =>
+    any(paramSetVal(ts, n, "code_verifier") !== undefined, ts.isStringLiteralLike(n) && !isMatchInspectionArg(ts, n) && n.text.includes("code_verifier="))
+  )
   if (urlNode !== undefined) return { node: urlNode, viaPm: false }
   const pmNode = findNode(ts, sf, (n) => isVerifierPmLeak(ts, n))
   return pmNode !== undefined ? { node: pmNode, viaPm: true } : undefined

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P22 WebSpec/XSinator multi-header composition checker and SMT2 policy model emitter.
+// P22 WebSpec/XSinator multi-header composition checker and SMT2 policy model emitter.
 import type { ProofLevel } from "../../receipt"
 
 export type InclusionOracle = "img" | "script" | "iframe" | "window.open" | "fetch-no-cors"

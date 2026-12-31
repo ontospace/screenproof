@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Root browser-safe barrel exporting runtime helpers, plugin kernel, predicates, and receipts.
+// Root browser-safe barrel exporting runtime helpers, plugin kernel, predicates, and receipts.
 export { CertifyingCheckError, createCrossTabSync, withCertifyingCheck } from "./certifying"
 export type { CrossTabSync } from "./certifying"
 export { defineConfig, definePlugin, defineRule, hasFramework, presets, resolveConfigRules, validateRuleOptions } from "./kernel/define"

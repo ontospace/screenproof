@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Batched Z3 QF_S guard resolution and DOM/read finding emitters for prototype-pollution verification.
+// Batched Z3 QF_S guard resolution and DOM/read finding emitters for prototype-pollution verification.
 import type { EngineReceipt } from "../../receipt"
 import { lineOf } from "../ast-utils"
 import type { SmtRunResult } from "../smt"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P21 postMessage origin guard refuter, outbound targetOrigin check, iframe sandbox check, and OAuth/WebAuthn trace verifiers.
+// P21 postMessage origin guard refuter, outbound targetOrigin check, iframe sandbox check, and OAuth/WebAuthn trace verifiers.
 import type { ProofLevel } from "../../receipt"
 import { compileSharedDfas, dfaAccepts, findProductWitness, type LangExpr } from "./dfa"
 

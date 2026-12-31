@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Effect 4.2 (effect/ui) structural verifier using DPOR exploreRaces and Statechart verification.
+// Effect 4.2 (effect/ui) structural verifier using DPOR exploreRaces and Statechart verification.
 import type { RuleDiagnostic } from "../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../receipt"
 import { verifyStatechart } from "../statechart/verify"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Portable IEEE-754 outward-rounded interval arithmetic using DataView ULP stepping.
+// Portable IEEE-754 outward-rounded interval arithmetic using DataView ULP stepping.
 
 /** Closed real interval `[lo, hi]` with outward-rounded IEEE-754 bounds. */
 export interface Interval {

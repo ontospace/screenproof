@@ -15,20 +15,21 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 
 ## Commands
 
-| Command                         | Purpose                                                               |
-| ------------------------------- | --------------------------------------------------------------------- |
-| `check [PATH]`                  | Unified pass over all enabled engines and optional `--crawl` URL      |
-| `init [PATH]`                   | Detect stack/mode and write `screenproof.config.json`                 |
-| `rules [--profile ...]`         | List rules in the live **234-entry catalog** (**234 total rule IDs**) |
-| `explain <rule-id>`             | Print proof level, severity, summary, and remediation                 |
-| `skill [topic]`                 | Print read-only agent guidance (`screenproof skill prisma`, etc.)     |
-| `replay <token>`                | Validate and decode an `sp1_...` counterexample replay token          |
-| `doctor`                        | Check Node/Bun version, Z3, Bayleaf, TypeScript, browser, config      |
-| `prove [PATH]`                  | Run only UI machine / lens proving                                    |
-| `fuzz <file>`                   | Run deterministic seeded fuzzing (`--runs`, `--seed`, `--twice`)      |
-| `crawl <url>`                   | Run only the live browser oracle (`--engine auto\|blood\|chromium`)   |
-| `diff <git-ref> [PATH]`         | Compare checks against a base git ref                                 |
-| `statechart [PATH] [--mermaid]` | Verify a statechart JSON file or render Mermaid                       |
+| Command                         | Purpose                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `check [PATH]`                  | Unified pass over all enabled engines and optional `--crawl` URL                            |
+| `init [PATH]`                   | Detect stack/mode and write `screenproof.config.json`                                       |
+| `guard [PATH]`                  | Emit zero-dep `*.guarded.ts` runtime precondition validators (`--out`, `--mode throw\|log`) |
+| `rules [--profile ...]`         | List all 243 total rule IDs in the live **243-entry catalog**                               |
+| `explain <rule-id>`             | Print proof level, severity, summary, and remediation                                       |
+| `skill [topic]`                 | Print read-only agent guidance (`screenproof skill prisma`, etc.)                           |
+| `replay <token>`                | Validate and decode an `sp1_...` counterexample replay token                                |
+| `doctor`                        | Check Node/Bun version, Z3, Bayleaf, TypeScript, browser, config                            |
+| `prove [PATH]`                  | Run only UI machine / lens proving                                                          |
+| `fuzz <file>`                   | Run deterministic seeded fuzzing (`--runs`, `--seed`, `--twice`)                            |
+| `crawl <url>`                   | Run only the live browser oracle (`--engine auto\|blood\|chromium`)                         |
+| `diff <git-ref> [PATH]`         | Compare checks against a base git ref                                                       |
+| `statechart [PATH] [--mermaid]` | Verify a statechart JSON file or render Mermaid                                             |
 
 ## Common flags
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 19 useSyncExternalStore contract verifier (unstable snapshot, SSR snapshot, silent mutation, layout-effect write, subscribe leak).
+// React 19 useSyncExternalStore contract verifier (unstable snapshot, SSR snapshot, silent mutation, layout-effect write, subscribe leak).
 import { lineOf, loadTypeScript, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import {

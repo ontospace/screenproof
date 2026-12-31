@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Tests DB & Workflows AST extraction, batched Bayleaf kernel verification, and TransactionKernel vacuity/soundness.
+// Tests DB & Workflows AST extraction, batched Bayleaf kernel verification, and TransactionKernel vacuity/soundness.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

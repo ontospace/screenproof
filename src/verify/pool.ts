@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Bounded async worker pool respecting SCREENPROOF_JOBS/ONTO_JOBS with AbortSignal cancellation.
+// Bounded async worker pool respecting SCREENPROOF_JOBS/ONTO_JOBS with AbortSignal cancellation.
 
 /** Options controlling `createWorkerPool` and `runPool`. */
 export interface WorkerPoolOptions {

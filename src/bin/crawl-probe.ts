@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared live browser crawl probes (geometry, focus, reflow, CLS, headers, jank, statechart) for check and crawl commands.
+// Shared live browser crawl probes (geometry, focus, reflow, CLS, headers, jank, statechart) for check and crawl commands.
 import {
   auditClsPairedState,
   auditFocusCliff,

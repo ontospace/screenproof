@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Compositor animation verifier backed by Z3 QF_LRA frame-time/VRAM budget solving and event-loop scroll-blocking statecharts.
+// Compositor animation verifier backed by Z3 QF_LRA frame-time/VRAM budget solving and event-loop scroll-blocking statecharts.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
 import { runZ3Smt2 } from "../../smt"

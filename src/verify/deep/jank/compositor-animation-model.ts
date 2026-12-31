@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Compositor property lattice, event-loop scroll-blocking statechart, and Z3 QF_LRA budget model helpers.
+// Compositor property lattice, event-loop scroll-blocking statechart, and Z3 QF_LRA budget model helpers.
 import { verifyStatechart, verifyTemporalProperties, type Statechart } from "../../../check/statechart/index"
 import type { ProofLevel } from "../../../receipt"
 

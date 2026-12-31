@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P19 PII/Secret taint lattice, classification rules, and audited declassifier helpers.
+// P19 PII/Secret taint lattice, classification rules, and audited declassifier helpers.
 
 /** Security lattice label for P19 taint-to-sink analysis. */
 export type TaintLabel =

@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Verify multi-framework Bayleaf Dafny contract kernels with vacuity guards.
+// Verify multi-framework Bayleaf Dafny contract kernels with vacuity guards.
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { findBayleafBinary, proveDafnyWithBayleaf, type BayleafRunResult } from "../src/verify/bayleaf"
@@ -219,12 +219,23 @@ const runSelectedFrameworks = async (
   return results
 }
 
+const verifyCoreSpecs = async (nativeBin: string | undefined, strict: boolean): Promise<readonly ModuleReport[]> => {
+  const coreDir = join(ROOT, "specs/core")
+  if (!existsSync(coreDir)) return []
+  const reports: ModuleReport[] = []
+  for (const moduleName of [...discoverDfyFiles(coreDir)].sort((a, b) => a.localeCompare(b))) {
+    reports.push(await verifyModule("core", coreDir, moduleName, nativeBin, strict))
+  }
+  return reports
+}
+
 const main = async (): Promise<number> => {
   const opts = parseCliArgs(process.argv.slice(2))
   const manifest = readManifest(MANIFEST_PATH)
   const selected = selectFrameworks(manifest, opts.framework)
   const nativeBin = findBayleafBinary()
-  const results = await runSelectedFrameworks(manifest, selected, nativeBin, opts.strict)
+  const coreResults = opts.framework === undefined ? await verifyCoreSpecs(nativeBin, opts.strict) : []
+  const results = [...coreResults, ...(await runSelectedFrameworks(manifest, selected, nativeBin, opts.strict))]
   const report = buildReport(results, nativeBin, opts.strict)
   emitReport(report, opts.json)
   return report.ok ? 0 : 1

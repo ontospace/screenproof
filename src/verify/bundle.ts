@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built bundle security auditor checking XSS sinks, secrets, CSP directives, use-client boundaries, and Bun.* leaks.
+// Built bundle security auditor checking XSS sinks, secrets, CSP directives, use-client boundaries, and Bun.* leaks.
 
 export type BundleIssueCode = "xss-sink" | "javascript-url" | "leaked-secret" | "inline-script" | "missing-csp" | "weak-csp" | "use-client-server-leak" | "bun-global-leak"
 

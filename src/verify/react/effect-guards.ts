@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): AST guard polarity, post-await control-flow reachability, and local cleanup indirection analysis for P11 React effects.
+// AST guard polarity, post-await control-flow reachability, and local cleanup indirection analysis for P11 React effects.
 import type { SetterCallInfo } from "./types"
 
 export type TsModule = typeof import("typescript")

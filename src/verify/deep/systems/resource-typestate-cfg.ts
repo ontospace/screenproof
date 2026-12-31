@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): CFG fixed-point typestate solver and finding analyzer for resource lifetimes and Transferable detach ownership.
+// CFG fixed-point typestate solver and finding analyzer for resource lifetimes and Transferable detach ownership.
 export type ResourceTypestateFindingCode =
   | "resource-leak-early-return"
   | "resource-leak-throw-path"

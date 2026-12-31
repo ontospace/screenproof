@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Active DOM statechart crawler supporting Blood.checkpoint/restore with backend reset hook and Chromium reload fallback.
+// Active DOM statechart crawler supporting Blood.checkpoint/restore with backend reset hook and Chromium reload fallback.
 import type { Statechart } from "../check/statechart/types"
 import { auditPageGeometry, type BrowserPageLike, type GeometryIssue } from "./geometry-oracle"
 

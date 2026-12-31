@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel exporting Screenproof layout constraint IR, P2/P12/P17/P18b/P18c, and P13a/P13b/P15 checks.
+// Barrel exporting Screenproof layout constraint IR, P2/P12/P17/P18b/P18c, and P13a/P13b/P15 checks.
 export {
   NonlinearConstraintError,
   emitLayoutDafny,

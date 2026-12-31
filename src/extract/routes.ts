@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
+// Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
 import type { RouteEntry, RouteTable } from "../check/routing/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 

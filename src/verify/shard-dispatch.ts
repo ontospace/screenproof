@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Multi-core worker_threads dispatcher with byte-balanced sharding, AbortSignal termination, and deterministic merging.
+// Multi-core worker_threads dispatcher with byte-balanced sharding, AbortSignal termination, and deterministic merging.
 import { existsSync } from "node:fs"
 import { cpus } from "node:os"
 import { fileURLToPath } from "node:url"

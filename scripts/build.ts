@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Bundle all 12 code subpaths plus CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
+// Bundle all 12 code subpaths plus CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
@@ -40,6 +40,8 @@ const EXTERNAL_SPECS = [
   "@ontoapp/screenproof",
   "@ontoapp/screenproof/*",
   "typescript",
+  "tsrs",
+  "tsrs/*",
   "@anomaly/tear",
   "react",
   "react/jsx-runtime",

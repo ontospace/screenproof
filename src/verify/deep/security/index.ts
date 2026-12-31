@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Barrel and orchestrator for the deep security formal verification suite.
+// Barrel and orchestrator for the deep security formal verification suite.
 import type tsModule from "typescript"
 import type { ProofLevel, ReceiptClaim, TrustBoundaryItem, VerificationReceipt } from "../../../receipt"
 import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"

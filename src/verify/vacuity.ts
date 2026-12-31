@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Vacuity checker rejecting contradictory preconditions, (assert false), and zero-assertion queries.
+// Vacuity checker rejecting contradictory preconditions, (assert false), and zero-assertion queries.
 
 /** Result of inspecting an SMT-LIB2 or Dafny verification query for vacuous proofs. */
 export interface VacuityReport {

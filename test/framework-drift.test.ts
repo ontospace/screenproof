@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Enforces uniform drift manifest, Dafny kernel, conformance test, and example-bug coverage across all built-in framework plugins.
+// Enforces uniform drift manifest, Dafny kernel, conformance test, and example-bug coverage across all built-in framework plugins.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
@@ -71,7 +71,7 @@ describe("framework drift uniformity", () => {
     }
   })
 
-  test("check-framework-drift.ts --offline --json exits 0 and covers all 12 frameworks and 18 kernels", () => {
+  test("check-framework-drift.ts --offline --json exits 0 and covers all 12 frameworks and 19 kernels", () => {
     const res = spawnSync(process.execPath, [DRIFT_SCRIPT, "--offline", "--json"], {
       cwd: ROOT,
       encoding: "utf8",
@@ -86,7 +86,7 @@ describe("framework drift uniformity", () => {
       expect(report.frameworks).toContain(plugin.id)
     }
     expect(report.specReport.ok).toBe(true)
-    expect(report.specReport.summary.total).toBe(18)
+    expect(report.specReport.summary.total).toBe(19)
     expect(report.specReport.summary.failed).toBe(0)
     expect(report.specReport.summary.vacuous).toBe(0)
     expect(report.specReport.summary.missing).toBe(0)

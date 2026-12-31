@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Deduplicates and batches React tree Dafny kernel obligations into one Bayleaf call per kernel.
+// Deduplicates and batches React tree Dafny kernel obligations into one Bayleaf call per kernel.
 import type { EngineReceipt } from "../../../receipt"
 import type { ComposeKernelResult, KernelId } from "../../kernel-compose"
 import { isKernelActive, runKernelObligations, uniqueModuleName } from "./bayleaf-lower"

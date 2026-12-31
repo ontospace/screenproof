@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Structural Effect 4.2 (effect/ui) query/stream/command/subscription/retry/schema verifier types and helpers.
+// Structural Effect 4.2 (effect/ui) query/stream/command/subscription/retry/schema verifier types and helpers.
 import type { RuleDiagnostic } from "../kernel/types"
 import type { EngineReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"

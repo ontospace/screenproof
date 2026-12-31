@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P9 timed automaton verifier using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering.
+// P9 timed automaton verifier using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering.
 import {
   canClockExceed,
   canonicalizeDbm,

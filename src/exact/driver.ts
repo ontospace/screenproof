@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Injectable ExactTransport driver supporting tree, screenshot, tap, type, state, and clock commands.
+// Injectable ExactTransport driver supporting tree, screenshot, tap, type, state, and clock commands.
 import type { SurfaceDriver, SurfaceGeometrySnapshot } from "../surface"
 
 /** Injectable command transport for Exact hosts (`tree`, `screenshot`, `tap`, `type`, `state`, `clock +<ms>`, `clock settle`). */

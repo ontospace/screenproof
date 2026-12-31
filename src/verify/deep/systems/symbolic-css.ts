@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Real symbolic CSS cascade, calc()/clamp(), and 2.5D stacking-context SMT verifier over (vw, vh, fontScale).
+// Real symbolic CSS cascade, calc()/clamp(), and 2.5D stacking-context SMT verifier over (vw, vh, fontScale).
 import { extractCss } from "../../../extract/css"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"

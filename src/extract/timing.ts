@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Auto-extracts TimedAutomaton and SseFsmSpec models from timers, retry loops, and AbortController/SSE ASTs.
+// Auto-extracts TimedAutomaton and SseFsmSpec models from timers, retry loops, and AbortController/SSE ASTs.
 import type { SseFsmSpec, SseTransition } from "../check/stream/index"
 import type { TimedAutomaton, TimingProperty } from "../check/timing/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"

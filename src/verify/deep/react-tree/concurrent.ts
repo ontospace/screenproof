@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
+// React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
 import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import type { ProofLevel, ReceiptClaim } from "../../../receipt"
@@ -384,8 +384,8 @@ export const prepareConcurrent = async (files: readonly ReactTreeSourceFile[], o
     for (const [store, readers] of readersByStore.entries()) {
       const unsafeReaders = readers.filter((r) => !r.viaSync)
       const uniqueUnsafe = [...new Set(unsafeReaders.map((r) => r.comp))]
-      if (uniqueUnsafe.length >= 2) {
-        const first = unsafeReaders[0]!
+      const first = unsafeReaders[0]
+      if (uniqueUnsafe.length >= 2 && first !== undefined) {
         findings.push({
           code: "concurrent-store-tearing",
           severity: "error",

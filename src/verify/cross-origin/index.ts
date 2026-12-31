@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P21 cross-origin verifier connecting TS AST extraction to postMessage/iframe/OAuth/WebAuthn Wave 2 checkers.
+// P21 cross-origin verifier connecting TS AST extraction to postMessage/iframe/OAuth/WebAuthn Wave 2 checkers.
 import {
   checkIframeSandbox,
   checkOAuthTrace,

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript AST extractor for Vue 3 reactivity obligations across SFCs and composables.
+// TypeScript AST extractor for Vue 3 reactivity obligations across SFCs and composables.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { checkVueWatcherCycles, inspectVueComputedCall, isInsideReactiveCallback, type WatcherRec } from "./extract-cycles"
 import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath } from "./sfc"

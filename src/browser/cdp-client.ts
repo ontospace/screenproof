@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-dependency pure-CDP JSON-RPC client and page adapter over Node 22 native WebSocket.
+// Zero-dependency pure-CDP JSON-RPC client and page adapter over Node 22 native WebSocket.
 import { CdpError, type CapturedResponseHeaders, type CdpClientOptions, type CdpEventMessage, type PendingRequest, type PendingWaiter } from "./cdp-types"
 import type { BrowserPageLike } from "./geometry-oracle"
 

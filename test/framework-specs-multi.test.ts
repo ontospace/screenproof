@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Vacuity, native Bayleaf verification, and mutation refutation tests for Expo, Effect, and Exact Dafny contract kernels.
+// Vacuity, native Bayleaf verification, and mutation refutation tests for Expo, Effect, and Exact Dafny contract kernels.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

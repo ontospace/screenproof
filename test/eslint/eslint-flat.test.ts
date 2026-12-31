@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Unit tests for ESLint 9 flat plugin contract, rule visitors, Oxlint presets, and withScreenproof merging.
+// Unit tests for ESLint 9 flat plugin contract, rule visitors, Oxlint presets, and withScreenproof merging.
 import { describe, expect, test } from "bun:test"
 import pkg from "../../package.json"
 import plugin, {

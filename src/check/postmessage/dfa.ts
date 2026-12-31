@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Pure-TS decidable DFA determinization, product intersection, complement, and witness BFS engine.
+// Pure-TS decidable DFA determinization, product intersection, complement, and witness BFS engine.
 import {
   MAX_CODE,
   MIN_CODE,

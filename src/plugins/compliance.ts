@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Built-in compliancePlugin pack (category policy, preset compliance) covering P20 and P18b.
+// Built-in compliancePlugin pack (category policy, preset compliance) covering P20 and P18b.
 import { checkDarkPatterns, type DarkPatternSpec } from "../check/compliance/index"
 import { checkCriticalFieldNonClipping, type CriticalFieldSpec } from "../check/layout/index"
 import { definePlugin, defineRule } from "../kernel/define"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Receipt finalization, library/baseline filtering, autofix diffing, HTML report, and stdout emission for `screenproof check`.
+// Receipt finalization, library/baseline filtering, autofix diffing, HTML report, and stdout emission for `screenproof check`.
 import { writeHtmlReport, type CrawlReport, type GeometryReport, type LaunchedEngineKind } from "../browser/index"
 import type { ScreenproofConfig } from "../kernel/types"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"

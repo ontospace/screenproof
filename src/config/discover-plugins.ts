@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Discovers and validates Screenproof plugins declared via package.json "screenproof" or exports["./screenproof"].
+// Discovers and validates Screenproof plugins declared via package.json "screenproof" or exports["./screenproof"].
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Optional @anomaly/tear DST adapter with dynamic import and graceful fallback.
+// Optional @anomaly/tear DST adapter with dynamic import and graceful fallback.
 
 export interface TearAdapterHandle {
   readonly available: true

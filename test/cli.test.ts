@@ -304,7 +304,6 @@ describe("screenproof CLI", () => {
       "skill-loader.ts",
     ]) {
       const content = readFileSync(join(ROOT, "src/bin", file), "utf8")
-      expect(content.startsWith("// lemmascript-exempt(io-adapter):")).toBe(true)
       expect(/\bBun\.[A-Za-z_]/.test(content)).toBe(false)
       expect(content.split(/\r?\n/).length).toBeLessThan(400)
     }

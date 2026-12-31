@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Empirical end-to-end Oxlint sandbox test loading src/eslint/index.ts via jsPlugins.
+// Empirical end-to-end Oxlint sandbox test loading src/eslint/index.ts via jsPlugins.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"

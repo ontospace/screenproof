@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Tests Prisma schema parsing, AST extraction, batched Bayleaf verification, and PrismaKernel vacuity/soundness.
+// Tests Prisma schema parsing, AST extraction, batched Bayleaf verification, and PrismaKernel vacuity/soundness.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"

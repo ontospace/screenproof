@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Dual-engine pure-CDP integration suite covering blood-browser and Chromium.
+// Dual-engine pure-CDP integration suite covering blood-browser and Chromium.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createServer, type Server } from "node:http"

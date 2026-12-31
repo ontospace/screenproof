@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Browser-safe TypeScript AST extractor for SolidJS reactive owner and tracking obligations.
+// Browser-safe TypeScript AST extractor for SolidJS reactive owner and tracking obligations.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 
 export type SolidRuleId =

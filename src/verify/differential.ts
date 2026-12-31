@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Post-bundle differential execution checker comparing source and bundled function outputs.
+// Post-bundle differential execution checker comparing source and bundled function outputs.
 import type { ProofLevel } from "../receipt"
 
 export interface DifferentialMismatch {

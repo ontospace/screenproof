@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Numeric type, index, and safe container initializer checks for prototype-pollution analysis.
+// Numeric type, index, and safe container initializer checks for prototype-pollution analysis.
 import { unwrapExpr } from "../ast-utils"
 import type { TsModule } from "./guards"
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Enriched structured JSON formatter for coding agents (`--agent`) with remediation, code frames, rule summary, and next commands.
+// Enriched structured JSON formatter for coding agents (`--agent`) with remediation, code frames, rule summary, and next commands.
 import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"

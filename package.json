@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
@@ -98,6 +98,7 @@
   "dependencies": {
     "@anomaly/tear": "0.4.0",
     "@ontoapp/bayleaf": "^0.6.1",
+    "tsrs": "7.1.0",
     "typescript": "^5.9.0"
   },
   "peerDependencies": {
@@ -123,14 +124,9 @@
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "@types/node": "^22.0.0",
-    "lemmascript": "0.6.20",
     "lint-staged": "^17.6.0",
     "oxfmt": "0.83.0",
-    "oxlint": "1.98.0",
-    "tsrs": "7.1.0"
-  },
-  "patchedDependencies": {
-    "lemmascript@0.6.20": "patches/lemmascript@0.6.20.patch"
+    "oxlint": "1.98.0"
   },
   "lint-staged": {
     "*.{json,jsonc,yml,yaml,toml,html}": "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",
@@ -147,9 +143,7 @@
     "typecheck": "bun run --bun tsrs --noEmit -p tsconfig.json",
     "loc:check": "bun scripts/check-file-size.ts",
     "check:ts-lemmascript": "bun scripts/check-ts-lemmascript.ts",
-    "proof:check": "bun scripts/proof-check.ts",
-    "proof:mutation": "bun scripts/proof-mutation.ts",
-    "verify": "bun scripts/verify-proofs.ts",
+    "verify": "bun src/bin/screenproof.ts check src/ && bun run verify:frameworks",
     "verify:frameworks": "bun scripts/verify-framework-specs.ts",
     "verify:drift": "bun scripts/check-framework-drift.ts",
     "build": "bun scripts/build.ts",

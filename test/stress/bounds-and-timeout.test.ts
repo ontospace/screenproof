@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Stress tests for 500-state/config statecharts, DBM maxZones cap, and Z3/prove timeouts under --strict.
+// Stress tests for 500-state/config statecharts, DBM maxZones cap, and Z3/prove timeouts under --strict.
 import { afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"

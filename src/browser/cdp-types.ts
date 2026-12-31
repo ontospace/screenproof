@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Shared CDP error class and protocol payload types.
+// Shared CDP error class and protocol payload types.
 
 /** Error returned when a CDP command fails, times out, or closes unexpectedly. */
 export class CdpError extends Error {

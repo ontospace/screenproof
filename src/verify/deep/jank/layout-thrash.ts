@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): CFG typestate verifier for browser forced synchronous layout and loop-carried layout thrashing.
+// CFG typestate verifier for browser forced synchronous layout and loop-carried layout thrashing.
 import type { ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 

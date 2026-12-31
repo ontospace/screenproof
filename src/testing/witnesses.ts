@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Boundary witness generation and invariant strength mutation testing.
+// Boundary witness generation and invariant strength mutation testing.
 import type { UiMachineModule } from "../machine"
 import { fuzzUiMachine, type MessageGenerator } from "./fuzzer"
 

@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Regression tests for jsx-audit branch-budget opt-in default.
+// Regression tests for jsx-audit branch-budget opt-in default.
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"

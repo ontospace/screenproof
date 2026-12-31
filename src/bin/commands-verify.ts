@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Unified verification CLI commands (check, prove) with step opt-outs, auto-fuzz, optional crawl, autofix, baselines, and VC cache.
+// Unified verification CLI commands (check, prove) with step opt-outs, auto-fuzz, optional crawl, autofix, baselines, and VC cache.
 import { existsSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CrawlReport, GeometryReport, LaunchedEngineKind } from "../browser/index"
@@ -166,6 +166,8 @@ const runCheckOnce = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
           ...(vcCache ? { cache: vcCache } : {}),
           skipSmt,
           ...(skipProve ? { skipProve: true } : {}),
+          ...(cli.seeds !== undefined ? { seeds: Array.from({ length: cli.seeds }, (_, i) => i) } : {}),
+          ...(cli.checkMutations ? { checkMutations: true } : {}),
           signal: deadline.signal,
           astCache: sharedAstCache,
           ...(onlyFiles ? { onlyFiles } : {}),

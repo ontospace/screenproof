@@ -1,4 +1,4 @@
-// lemmascript-exempt(test-harness): Formal Z3 security verifier and deep catalog completeness regression tests.
+// Formal Z3 security verifier and deep catalog completeness regression tests.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { readdirSync, readFileSync, statSync } from "node:fs"

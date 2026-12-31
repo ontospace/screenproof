@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Drop-in ESLint 9 flat plugin and Oxlint jsPlugins subpath with zero hard imports from eslint or oxlint.
+// Drop-in ESLint 9 flat plugin and Oxlint jsPlugins subpath with zero hard imports from eslint or oxlint.
 import { readFileSync } from "node:fs"
 import type {
   AstComment,

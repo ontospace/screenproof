@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): TypeScript AST extractor for database transaction, TOCTOU, webhook idempotency, and distributed lock obligations.
+// TypeScript AST extractor for database transaction, TOCTOU, webhook idempotency, and distributed lock obligations.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 
 export type DbRuleId = "db/transaction-leak" | "db/toctou-double-spend" | "db/webhook-non-idempotent" | "db/lock-unreleased"

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): P11 React semantic checkers (hook invariance, lost updates, deps 2-safety, async CPS races, StrictMode, termination lattice, refs, sync store).
+// P11 React semantic checkers (hook invariance, lost updates, deps 2-safety, async CPS races, StrictMode, termination lattice, refs, sync store).
 import type { VcCache } from "../cache"
 import { runZ3Smt2 } from "../smt"
 import type { EngineReceipt } from "../../receipt"
