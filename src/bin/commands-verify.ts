@@ -23,6 +23,36 @@ import { emitReceipt, readJsonFile } from "./commands"
 import { exitCodeForReceipt, isStrict } from "./commands-extra"
 import { buildProjectSnapshot, detectProjectFeatures, scanProjectFiles } from "./fs-scan"
 
+const buildRuleSeverityMap = (config: ScreenproofConfig): Map<string, "off" | "warn" | "error"> => {
+  const map = new Map<string, "off" | "warn" | "error">()
+  for (const plan of resolveConfigRules(config, ALL_BUILTIN_PLUGINS)) {
+    map.set(plan.rule.id, plan.severity)
+  }
+  for (const [id, entry] of Object.entries(config.rules ?? {})) {
+    const sev = typeof entry === "string" ? entry : entry[0]
+    map.set(id, sev)
+  }
+  return map
+}
+
+const applyConfigSeverities = (items: readonly ReceiptFinding[], severities: ReadonlyMap<string, "off" | "warn" | "error">): ReceiptFinding[] => {
+  const out: ReceiptFinding[] = []
+  for (const f of items) {
+    const sev = severities.get(f.code)
+    if (sev === "off") continue
+    if (sev === "warn" && f.severity === "error") {
+      out.push({ ...f, severity: "warning" })
+      continue
+    }
+    if (sev === "error" && f.severity === "warning") {
+      out.push({ ...f, severity: "error" })
+      continue
+    }
+    out.push(f)
+  }
+  return out
+}
+
 const resolveEffectiveConfig = (loadedConfig: ScreenproofConfig, profile: ParsedCli["profile"]): ScreenproofConfig => {
   if (profile === "all") return { ...loadedConfig, extends: ["all"] }
   if (profile === "strict") return { ...loadedConfig, extends: ["recommended", "a11yStrict", "securityStrict"] }
@@ -93,6 +123,7 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   const vcCache = createVcCache({ diskDir: cacheDir })
   const onlyFiles = cli.since !== undefined ? getChangedFilesSince(scan.rootDir, cli.since) : undefined
   const effectiveConfig = resolveEffectiveConfig(loaded.config, cli.profile)
+  const ruleSeverityMap = buildRuleSeverityMap(effectiveConfig)
   const enabledRuleIds = new Set(
     resolveConfigRules(effectiveConfig, ALL_BUILTIN_PLUGINS)
       .filter((p) => p.severity !== "off")
@@ -162,19 +193,22 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   ])
 
   const coveredRules = new Set([...formalRes.coveredRuleIds, ...extractRes.coveredRuleIds, ...deepRes.coveredRuleIds])
-  const findings: ReceiptFinding[] = [
-    ...formalRes.findings,
-    ...extractRes.findings,
-    ...deepRes.findings,
-    ...pluginReceipt.findings.filter((f) => !coveredRules.has(f.code)),
-    ...rawReceipt.findings.filter((f) => {
-      if (onlyFiles !== undefined && JSX_AUDIT_CODES.has(f.code)) {
-        const fileOnly = f.location.replace(/:\d+$/, "").replaceAll("\\", "/")
-        return onlyFiles.has(fileOnly)
-      }
-      return true
-    }),
-  ]
+  const findings: ReceiptFinding[] = applyConfigSeverities(
+    [
+      ...formalRes.findings,
+      ...extractRes.findings,
+      ...deepRes.findings,
+      ...pluginReceipt.findings.filter((f) => !coveredRules.has(f.code)),
+      ...rawReceipt.findings.filter((f) => {
+        if (onlyFiles !== undefined && JSX_AUDIT_CODES.has(f.code)) {
+          const fileOnly = f.location.replace(/:\d+$/, "").replaceAll("\\", "/")
+          return onlyFiles.has(fileOnly)
+        }
+        return true
+      }),
+    ],
+    ruleSeverityMap
+  )
   const proved: ReceiptClaim[] = [
     ...formalRes.proved,
     ...extractRes.proved,

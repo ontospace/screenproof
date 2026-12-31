@@ -268,6 +268,23 @@ describe("screenproof CLI", () => {
     expect(configuredCodes).toContain("core/postmessage-sandbox")
   }, 20_000)
 
+  test("check honors warn and off severities for JSX and deep findings in screenproof.config.json", () => {
+    const dir = makeTempDir()
+    writeFileSync(join(dir, "Bad.tsx"), "export const Bad = () => <div onClick={() => {}} />\n", "utf8")
+
+    writeFileSync(join(dir, "screenproof.config.json"), JSON.stringify({ extends: ["recommended"], rules: { "non-control-click": "warn" } }), "utf8")
+    const warned = runCli(["check", dir, "--json"], dir)
+    expect(warned.status).toBe(0)
+    const warnFindings = (JSON.parse(warned.stdout) as { findings: Array<{ code: string; severity: string }> }).findings
+    expect(warnFindings.some((f) => f.code === "non-control-click" && f.severity === "warning")).toBe(true)
+
+    writeFileSync(join(dir, "screenproof.config.json"), JSON.stringify({ extends: ["recommended"], rules: { "non-control-click": "off" } }), "utf8")
+    const off = runCli(["check", dir, "--json"], dir)
+    expect(off.status).toBe(0)
+    const offFindings = (JSON.parse(off.stdout) as { findings: Array<{ code: string }> }).findings
+    expect(offFindings.some((f) => f.code === "non-control-click")).toBe(false)
+  })
+
   test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
     for (const file of ["catalog.ts", "cli-args.ts", "commands.ts", "commands-verify.ts", "fs-scan.ts", "screenproof.ts", "skill-loader.ts"]) {
       const content = readFileSync(join(ROOT, "src/bin", file), "utf8")
