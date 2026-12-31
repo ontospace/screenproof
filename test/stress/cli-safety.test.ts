@@ -130,7 +130,7 @@ describe("stress: CLI safety (--fix --dry-run idempotency and SIGINT cancellatio
 
   test("SIGINT cancels spawned prove CLI cleanly with exit code 130 and zero orphaned children", async () => {
     const dir = makeTempDir()
-    for (let i = 0; i < 20; i += 1) {
+    for (let i = 0; i < 60; i += 1) {
       writeFileSync(join(dir, `machine-${i}.ts`), makeMachineSource(i), "utf8")
     }
 
@@ -151,7 +151,7 @@ describe("stress: CLI safety (--fix --dry-run idempotency and SIGINT cancellatio
     })
 
     // Collect spawned solver child PIDs briefly before firing SIGINT.
-    const probeDeadline = Date.now() + 800
+    const probeDeadline = Date.now() + 150
     while (Date.now() < probeDeadline && !exited && cliPid !== undefined) {
       const kids = listChildPids(cliPid)
       for (const kid of kids) {
@@ -164,7 +164,9 @@ describe("stress: CLI safety (--fix --dry-run idempotency and SIGINT cancellatio
       })
     }
 
+    let sentSigint = false
     if (!exited) {
+      sentSigint = true
       child.kill("SIGINT")
     }
 
@@ -194,6 +196,7 @@ describe("stress: CLI safety (--fix --dry-run idempotency and SIGINT cancellatio
     if (cliPid !== undefined) {
       expect(listChildPids(cliPid)).toEqual([])
     }
+    expect(sentSigint).toBe(true)
     expect(result.code === 130 || result.signal === "SIGINT").toBe(true)
   }, 15_000)
 })

@@ -302,6 +302,17 @@ describe("P28 HydrationProof verification", () => {
     const cleanRes = await verifyHydration(clean)
     expect(cleanRes.ok).toBe(true)
     expect(cleanRes.findings.length).toBe(0)
+
+    const withExternal = `
+      import { formatLabel } from "./helpers"
+      export function Badge({ id }: { id: string }) {
+        return <span>{formatLabel(id)}</span>
+      }
+    `
+    const strictRes = await verifyHydration(withExternal)
+    expect(strictRes.findings.some((f) => f.code === "hydration-external-env-call")).toBe(true)
+    const repoRes = await verifyHydration(withExternal, { flagUnknownExternalCalls: false })
+    expect(repoRes.findings.some((f) => f.code === "hydration-external-env-call")).toBe(false)
   })
 })
 

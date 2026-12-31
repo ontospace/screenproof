@@ -25,6 +25,26 @@ describe("static audit, invariant strength, and receipt generation", () => {
     }
   })
 
+  test("auditJsxDirectory ignores dangerous-html and javascript-url mentions in comments and validator strings", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "screenproof-jsx-clean-"))
+    try {
+      mkdirSync(join(dir, "src"), { recursive: true })
+      writeFileSync(
+        join(dir, "src/main.tsx"),
+        [
+          `// never use dangerouslySetInnerHTML or href="javascript:alert(1)"`,
+          `export const BLOCKED = ["javascript:", "dangerouslySetInnerHTML"]`,
+          `export const App = () => <a href="https://example.com">Safe</a>`,
+        ].join("\n")
+      )
+      const report = await auditJsxDirectory(dir)
+      expect(report.issues.some((i) => i.code === "dangerous-html")).toBe(false)
+      expect(report.issues.some((i) => i.code === "javascript-url")).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("auditBundleSecurity flags leaked secret, javascript: URL, inline script, and missing CSP", () => {
     const report = auditBundleSecurity([
       { path: "index.html", content: `<html><body><script>alert(1)</script><a href="javascript:void(0)">x</a></body></html>` },

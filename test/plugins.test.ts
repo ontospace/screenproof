@@ -304,4 +304,24 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(failReport.ok).toBe(false)
     expect(failReport.mismatches.length).toBe(2)
   })
+
+  test("core view/statechart/focus rules skip unrelated JSON files without crashing", async () => {
+    const project = makeProject({
+      "examples/view.json": JSON.stringify({ layout: "grid" }),
+      "examples/statechart.json": JSON.stringify({ version: 1 }),
+      "examples/focus.json": JSON.stringify({ theme: "dark" }),
+      "examples/algebra.json": "null",
+    })
+    const config = defineConfig({ extends: [presets.recommended] })
+    const receipt = await runRules({
+      target: "unrelated-json",
+      project,
+      config,
+      builtInPlugins: [corePlugin],
+    })
+    expect(receipt.findings.filter((f) => f.code === "core/view-soundness")).toEqual([])
+    expect(receipt.findings.filter((f) => f.code === "core/statechart")).toEqual([])
+    expect(receipt.findings.filter((f) => f.code === "core/focus-trap")).toEqual([])
+    expect(receipt.findings.filter((f) => f.code === "core/algebra-laws")).toEqual([])
+  })
 })

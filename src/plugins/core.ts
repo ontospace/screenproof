@@ -27,6 +27,7 @@ const statechartRule = defineRule({
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<Statechart & { readonly properties?: readonly TemporalProperty[] }>(ctx.project, /statechart\.json$/i)) {
+      if (!Array.isArray(data.nodes) || !Array.isArray(data.transitions)) continue
       const report = verifyStatechart(data, { maxConfigurations: ctx.engines.maxStates })
       const receipt = ctx.modelChecker.record(`statechart:${path}`, Math.max(1, data.nodes.length + data.transitions.length), report.inconclusive ? "inconclusive" : "verified")
       for (const f of report.findings) {
@@ -117,6 +118,7 @@ const viewSoundnessRule = defineRule({
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<ViewSoundnessSpec>(ctx.project, /view(?:-ir)?\.json$/i)) {
+      if (!Array.isArray(data.states)) continue
       for (const d of checkViewSoundness(data).diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}` })
     }
     return out
@@ -136,6 +138,7 @@ const focusTrapRule = defineRule({
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<FocusGraph>(ctx.project, /focus\.json$/i)) {
+      if (!Array.isArray(data.nodes) || !Array.isArray(data.edges)) continue
       const report = verifyFocusGraph(data)
       const receipt = ctx.modelChecker.record(`focus:${path}`, Math.max(1, data.nodes.length))
       for (const f of report.findings) {
@@ -177,6 +180,7 @@ const algebraLawsRule = defineRule({
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<AlgebraLawSuite>(ctx.project, /algebra\.json$/i)) {
+      if (data === null || typeof data !== "object") continue
       for (const v of checkAlgebraLaws(data).violations) {
         out.push(makeDiag({ ctx, location: `${path}:${v.name}`, message: v.message, proofLevel: "property-checked", counterexample: v.counterexample }))
       }

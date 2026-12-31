@@ -27,6 +27,8 @@ export interface HydrationOptions {
   readonly pureHelpers?: readonly string[]
   readonly z3Path?: string
   readonly timeoutMs?: number
+  /** When false, skip flagging unknown imported calls as env-indexed (reduces false positives on whole-repo scans). */
+  readonly flagUnknownExternalCalls?: boolean
 }
 
 export interface HydrationReport {
@@ -377,6 +379,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
           suppressed,
         })
       } else if (
+        opts.flagUnknownExternalCalls !== false &&
         (inComponent || jsxStack.length > 0) &&
         ts.isIdentifier(node.expression) &&
         !pureSet.has(callee) &&

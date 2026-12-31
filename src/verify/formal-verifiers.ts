@@ -313,7 +313,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
       coveredRuleIds.add("core/hydration-proof")
       let hydOk = true
       for (const f of hydFiles) {
-        const report = await verifyHydration(f.code, { fileName: f.path })
+        const report = await verifyHydration(f.code, { fileName: f.path, flagUnknownExternalCalls: false })
         if (!report.ok) hydOk = false
         for (const h of report.findings) {
           findings.push({ severity: mapSeverity(h.severity), code: "core/hydration-proof", location: `${f.path}:${h.line ?? 1}`, message: h.message, level: report.proofLevel })

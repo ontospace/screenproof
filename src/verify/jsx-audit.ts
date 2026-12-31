@@ -234,7 +234,9 @@ const countBranches = (source: string): number => {
 }
 
 const scanLineSafety = (line: string, lineNum: number, relFile: string, issues: AuditIssue[]): void => {
-  if (hasDangerousInnerHtml(line)) {
+  const trimmed = line.trim()
+  if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) return
+  if (hasDangerousInnerHtml(line) && /\bdangerouslySetInnerHTML\s*[:=]/.test(line)) {
     issues.push({
       severity: "error",
       code: "dangerous-html",
@@ -243,7 +245,7 @@ const scanLineSafety = (line: string, lineNum: number, relFile: string, issues: 
       message: "dangerouslySetInnerHTML is forbidden in audited UI components.",
     })
   }
-  if (hasJavascriptUrl(line)) {
+  if (hasJavascriptUrl(line) && /\b(?:href|src|action|formAction)\s*=\s*["'{`]\s*javascript:/i.test(line)) {
     issues.push({
       severity: "error",
       code: "javascript-url",
