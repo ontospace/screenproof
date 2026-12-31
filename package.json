@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Formal verification for TypeScript UIs: statecharts, React/Effect/Expo/Exact checks, ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
@@ -139,7 +139,7 @@
     ]
   },
   "scripts": {
-    "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then bun scripts/install-hooks.ts; fi",
+    "prepare": "if [ -f scripts/install-hooks.ts ] && git rev-parse --git-dir >/dev/null 2>&1; then bun scripts/install-hooks.ts; fi",
     "lint": "bun run --bun oxlint --disable-nested-config --type-aware --deny-warnings --report-unused-disable-directives .",
     "format": "bun run --bun oxfmt --write",
     "format:check": "bun run --bun oxfmt --check",
