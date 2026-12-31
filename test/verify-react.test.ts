@@ -469,4 +469,37 @@ describe("P32 RenderCostProof verification", () => {
     expect(res.findings.some((f) => f.code === "broken-memo-inline-prop")).toBe(true)
     expect(res.findings.some((f) => f.code === "nested-unvirtualized-map")).toBe(true)
   })
+
+  test("only checks key prop on the root element returned by .map(), not its nested children", async () => {
+    const keyed = `
+      export function List({ items }: { items: { id: string; name: string; sub: string }[] }) {
+        return (
+          <div>
+            {items.map((x) => (
+              <button key={x.id}>
+                <b>{x.name}</b>
+                <small>{x.sub}</small>
+              </button>
+            ))}
+          </div>
+        )
+      }
+    `
+    const okRes = await verifyReactComponent(keyed)
+    expect(okRes.findings.some((f) => f.code === "unstable-list-key")).toBe(false)
+
+    const unkeyed = `
+      export function List({ items }: { items: { id: string; name: string }[] }) {
+        return (
+          <div>
+            {items.map((x) => (
+              <button><b>{x.name}</b></button>
+            ))}
+          </div>
+        )
+      }
+    `
+    const badRes = await verifyReactComponent(unkeyed)
+    expect(badRes.findings.some((f) => f.code === "unstable-list-key")).toBe(true)
+  })
 })

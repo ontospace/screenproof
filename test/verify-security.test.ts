@@ -130,6 +130,28 @@ describe("P21 cross-origin postMessage, iframe sandbox, OAuth PKCE & WebAuthn", 
     expect(rep.findings.some((f) => f.code === "iframe-sandbox-escape")).toBe(true)
   })
 
+  test("ignores 1-arg non-window postMessage calls while catching window/contentWindow targets", async () => {
+    const rep = await verifyCrossOrigin(
+      [
+        {
+          path: "worker.ts",
+          code: `
+            export const send = (worker: any, frame: HTMLIFrameElement) => {
+              self.postMessage({ ok: true })
+              worker.postMessage({ ok: true })
+              window.postMessage("ping", "*")
+              frame.contentWindow.postMessage("ping")
+            }
+          `,
+        },
+      ],
+      { allowedOrigins: ["https://app.example"] }
+    )
+    expect(rep.ignoredNonWindowCalls.length).toBe(2)
+    expect(rep.findings.some((f) => f.code === "wildcard-target-origin")).toBe(true)
+    expect(rep.findings.some((f) => f.code === "unvalidated-target-origin")).toBe(true)
+  })
+
   test("passes exact Window.postMessage origin guard, valid S256 OAuth PKCE, and WebAuthn policy", async () => {
     const rep = await verifyCrossOrigin(
       [
@@ -208,6 +230,37 @@ describe("P23 prototype pollution guard dominance & DOM clobbering", () => {
     const rep = await verifyProtoClobber([{ path: "dyn.ts", code: `export const run = (s: string) => eval(s)` }])
     expect(rep.inconclusive).toBe(true)
     expect(rep.findings.some((f) => f.code === "proto-escape-inconclusive")).toBe(true)
+  })
+
+  test("allows disjoint prefixed keys and numeric array writes while catching untrusted keys", async () => {
+    const okRep = await verifyProtoClobber([
+      {
+        path: "safe-index.ts",
+        code: `
+          export const write = (a: Record<string, string>, k: string, v: string, picks: number[], i: number) => {
+            a["story/" + k] = v
+            a[\`meta:\${k}\`] = v
+            picks[i] = 1
+          }
+          export const fill = (n: number) => {
+            const buf = new Uint8Array(n)
+            for (let idx = 0; idx < n; idx++) buf[idx] = 1
+            return buf
+          }
+        `,
+      },
+    ])
+    expect(okRep.ok).toBe(true)
+    expect(okRep.findings.some((f) => f.code === "unguarded-proto-write")).toBe(false)
+
+    const badRep = await verifyProtoClobber([
+      {
+        path: "unsafe-index.ts",
+        code: `export const write = (obj: Record<string, unknown>, untrustedKey: string, v: unknown) => { obj[untrustedKey] = v }`,
+      },
+    ])
+    expect(badRep.ok).toBe(false)
+    expect(badRep.findings.some((f) => f.code === "unguarded-proto-write")).toBe(true)
   })
 })
 

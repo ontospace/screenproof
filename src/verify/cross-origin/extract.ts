@@ -302,10 +302,12 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
       // 2. Outbound postMessage distinguishing Window vs Worker/MessagePort/BroadcastChannel
       if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "postMessage") {
         const loc = `${path}:${lineOf(sf, node.getStart(sf))}`
-        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds)) {
+        const recvText = node.expression.expression.getText(sf)
+        const isExplicitWindow = /^(?:window|globalThis|parent|top|opener|frames\[.+\]|.+\.contentWindow)$/.test(recvText)
+        const targetArg = node.arguments[1]
+        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds) || (targetArg === undefined && !isExplicitWindow)) {
           ignoredNonWindowCalls.push(loc)
         } else {
-          const targetArg = node.arguments[1]
           if (targetArg === undefined) {
             outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false })
           } else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg)) {

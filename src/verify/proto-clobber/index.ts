@@ -56,6 +56,12 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
     const sf = ts.createSourceFile(src.path, src.code, ts.ScriptTarget.Latest, true, src.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
     const constSets = new Map<string, Set<string>>()
 
+    const isNumericType = (t: import("typescript").TypeNode | undefined): boolean => t !== undefined && t.kind === ts.SyntaxKind.NumberKeyword
+    const isArrayType = (t: import("typescript").TypeNode | undefined): boolean =>
+      t !== undefined &&
+      (ts.isArrayTypeNode(t) ||
+        (ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && /^(?:Array|ReadonlyArray|Uint8Array|Int32Array|Float32Array|Float64Array)$/.test(t.typeName.text)))
+
     const collectConsts = (node: import("typescript").Node): void => {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
         const set = extractStringSetValues(ts, node.initializer)
@@ -97,7 +103,13 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
       else safeContainers.delete(name)
     }
 
-    const walk = (node: import("typescript").Node, excludedByKey: Map<string, Set<string>>, hasOwnPairs: Set<string>, safeContainers: Set<string>): void => {
+    const walk = (
+      node: import("typescript").Node,
+      excludedByKey: Map<string, Set<string>>,
+      hasOwnPairs: Set<string>,
+      safeContainers: Set<string>,
+      numericIds: Set<string>
+    ): void => {
       const cloneExcluded = (): Map<string, Set<string>> => {
         const m = new Map<string, Set<string>>()
         for (const [k, v] of excludedByKey) m.set(k, new Set(v))
@@ -106,10 +118,16 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
 
       if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)) {
         const fnSafe = new Set(safeContainers)
+        const fnNum = new Set(numericIds)
         for (const p of node.parameters) {
-          if (ts.isIdentifier(p.name)) fnSafe.delete(p.name.text)
+          if (ts.isIdentifier(p.name)) {
+            if (isArrayType(p.type)) fnSafe.add(p.name.text)
+            else fnSafe.delete(p.name.text)
+            if (isNumericType(p.type)) fnNum.add(p.name.text)
+            else fnNum.delete(p.name.text)
+          }
         }
-        if (node.body !== undefined) walk(node.body, new Map(), new Set(), fnSafe)
+        if (node.body !== undefined) walk(node.body, new Map(), new Set(), fnSafe, fnNum)
         return
       }
 
@@ -117,8 +135,9 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
         const blockExcluded = cloneExcluded()
         const blockHasOwn = new Set(hasOwnPairs)
         const blockSafe = new Set(safeContainers)
+        const blockNum = new Set(numericIds)
         for (const stmt of node.statements) {
-          walk(stmt, blockExcluded, blockHasOwn, blockSafe)
+          walk(stmt, blockExcluded, blockHasOwn, blockSafe, blockNum)
           if (ts.isIfStatement(stmt)) {
             const mutated = new Set<string>()
             collectAssignedIds(stmt.thenStatement, mutated)
@@ -145,8 +164,10 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
       }
 
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-        const isSafe = node.initializer !== undefined && isSafeContainerInit(ts, sf, node.initializer)
+        const isSafe = (node.initializer !== undefined && isSafeContainerInit(ts, sf, node.initializer)) || isArrayType(node.type)
         killVar(node.name.text, excludedByKey, hasOwnPairs, safeContainers, isSafe)
+        if ((node.initializer !== undefined && ts.isNumericLiteral(node.initializer)) || isNumericType(node.type)) numericIds.add(node.name.text)
+        else numericIds.delete(node.name.text)
       }
 
       if (
@@ -171,16 +192,16 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
           }
         }
         collectHasOwnPairs(ts, sf, node.expression, thenOwn)
-        walk(node.expression, excludedByKey, hasOwnPairs, safeContainers)
-        walk(node.thenStatement, thenExcl, thenOwn, new Set(safeContainers))
-        if (node.elseStatement !== undefined) walk(node.elseStatement, cloneExcluded(), new Set(hasOwnPairs), new Set(safeContainers))
+        walk(node.expression, excludedByKey, hasOwnPairs, safeContainers, numericIds)
+        walk(node.thenStatement, thenExcl, thenOwn, new Set(safeContainers), new Set(numericIds))
+        if (node.elseStatement !== undefined) walk(node.elseStatement, cloneExcluded(), new Set(hasOwnPairs), new Set(safeContainers), new Set(numericIds))
         return
       }
 
       if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(node.left)) {
         const objText = node.left.expression.getText(sf)
         const keyExpr = node.left.argumentExpression
-        if (keyExpr !== undefined && !isSafeIndexExpr(ts, keyExpr) && !safeContainers.has(objText)) {
+        if (keyExpr !== undefined && !isSafeIndexExpr(ts, keyExpr, numericIds) && !safeContainers.has(objText)) {
           const keyText = keyExpr.getText(sf)
           const excluded = excludedByKey.get(keyText) ?? new Set<string>()
           const missing = DANGEROUS_KEYS.filter((k) => !excluded.has(k))
@@ -246,10 +267,10 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
         }
       }
 
-      ts.forEachChild(node, (child) => walk(child, excludedByKey, hasOwnPairs, safeContainers))
+      ts.forEachChild(node, (child) => walk(child, excludedByKey, hasOwnPairs, safeContainers, numericIds))
     }
 
-    walk(sf, new Map(), new Set(), new Set())
+    walk(sf, new Map(), new Set(), new Set(), new Set())
 
     for (const item of smtPending) {
       const res = await runZ3Smt2(buildGuardSmt2(item.excluded), {

@@ -244,7 +244,7 @@ const lowerComponent = (
       const idx = pushJsxNode(ts, sf, n.openingElement, parentJsxIdx, insideMap, jsxElements)
       for (const ch of n.children) {
         if (ts.isJsxExpression(ch) && ch.expression !== undefined && /\bchildren\b/.test(ch.expression.getText(sf))) hasDynamicChildren = true
-        pass2(ch, idx, insideMap, inNestedFn)
+        pass2(ch, idx, false, inNestedFn)
       }
       return
     }

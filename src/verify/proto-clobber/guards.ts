@@ -165,32 +165,53 @@ export const buildGuardSmt2 = (excluded: ReadonlySet<string>): string => {
   ].join("\n")
 }
 
-/** Return true for numeric literals or constant non-dangerous string literal property keys. */
-export const isSafeIndexExpr = (ts: TsModule, expr: import("typescript").Expression): boolean => {
+const DISJOINT_KEY_CHAR_RE = /[/:.#\- \t]/
+
+const isPrefixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.startsWith(text)))
+
+const isSuffixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.endsWith(text)))
+
+const unwrapIndexExpr = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
+  if (ts.isNonNullExpression(expr) || ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr)) return unwrapIndexExpr(ts, expr.expression)
+  return expr
+}
+
+/** Return true for numeric indices, array/typed-array indices, or constant/disjoint string property keys. */
+export const isSafeIndexExpr = (ts: TsModule, rawExpr: import("typescript").Expression, numericIds?: ReadonlySet<string>): boolean => {
+  const expr = unwrapIndexExpr(ts, rawExpr)
   if (ts.isNumericLiteral(expr)) return true
   if (ts.isStringLiteral(expr)) return !DANGEROUS_KEYS.includes(expr.text as (typeof DANGEROUS_KEYS)[number])
+  if (ts.isIdentifier(expr) && numericIds?.has(expr.text) === true) return true
   if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand)) return true
+  if (ts.isTemplateExpression(expr)) {
+    if (isPrefixSafeLiteral(expr.head.text)) return true
+    if (expr.templateSpans.some((sp) => isSuffixSafeLiteral(sp.literal.text))) return true
+  }
   if (ts.isBinaryExpression(expr)) {
     const op = expr.operatorToken.kind
     if (op === ts.SyntaxKind.MinusToken || op === ts.SyntaxKind.AsteriskToken || op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken) {
       return true
     }
-    if (
-      op === ts.SyntaxKind.PlusToken &&
-      !ts.isStringLiteral(expr.left) &&
-      !ts.isStringLiteral(expr.right) &&
-      (ts.isNumericLiteral(expr.left) || ts.isNumericLiteral(expr.right))
-    ) {
-      return true
+    if (op === ts.SyntaxKind.PlusToken) {
+      if (ts.isStringLiteral(expr.left) && isPrefixSafeLiteral(expr.left.text)) return true
+      if (ts.isStringLiteral(expr.right) && isSuffixSafeLiteral(expr.right.text)) return true
+      if (ts.isNumericLiteral(expr.left) || ts.isNumericLiteral(expr.right)) return true
+      if (ts.isIdentifier(expr.left) && numericIds?.has(expr.left.text) === true && ts.isIdentifier(expr.right) && numericIds?.has(expr.right.text) === true) {
+        return true
+      }
     }
   }
   return false
 }
 
-/** Return true if an initializer expression creates a null-prototype object or `Map`. */
+const TYPED_ARRAY_RE =
+  /^new\s+(?:Array|Uint8Array|Uint8ClampedArray|Int8Array|Uint16Array|Int16Array|Uint32Array|Int32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array)\b/
+
+/** Return true if an initializer expression creates a null-prototype object, `Map`, array, or TypedArray. */
 export const isSafeContainerInit = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): boolean => {
+  if (ts.isArrayLiteralExpression(expr)) return true
   const txt = expr.getText(sf)
-  return /^Object\.create\(\s*null\s*\)/.test(txt) || /^new\s+Map\b/.test(txt)
+  return /^Object\.create\(\s*null\s*\)/.test(txt) || /^new\s+Map\b/.test(txt) || TYPED_ARRAY_RE.test(txt)
 }
 
 /** Collect identifiers initialized with `Object.create(null)` or `new Map(...)`. */
