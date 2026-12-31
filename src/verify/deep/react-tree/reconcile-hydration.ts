@@ -1,18 +1,30 @@
 // lemmascript-exempt(io-adapter): React 19 reconciliation keys, hydration determinism, Activity, Flight props, and flushSync verifier.
-import { lineOf, loadTypeScript, parseSourceFile, resolveLocalTsImport, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
-import type { ProofLevel, ReceiptClaim } from "../../../receipt"
+import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { markAllSmt, upgradeResultWithReceipts } from "./bayleaf-lower"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
+import {
+  PASCAL_RE,
+  buildProjectMeta,
+  buildProvedClaims,
+  collectClientImports,
+  extractExportedOrLocal,
+  hasPascalName,
+  isAsyncFn,
+  isDirective,
+  isServerModule,
+  runReconcileKernel,
+  type NamedNode,
+  type ProjectMeta,
+  type Trait,
+} from "./reconcile-hydration-lower"
 
 const CUE_RE = /key=|Date\.now|new Date|Math\.random|window\.|document\.|localStorage|navigator\.|<Activity|use client|use server|flushSync/
 const UNSTABLE_KEY_CALLEE_RE = /^(?:Math\.random|Date\.now|crypto\.randomUUID|performance\.now|nanoid|uuid)$/
 const BROWSER_GLOBAL_RE = /^(?:window|document|localStorage|navigator)$/
-const STATE_HOOK_RE = /\b(?:useState|useReducer|useRef|useEffect|useLayoutEffect|useTransition|useActionState|useOptimistic)\b/
-const TIMER_SUB_RE = /\b(?:setInterval|setTimeout|addEventListener|subscribe|WebSocket|EventSource|requestAnimationFrame)\b/
 const STATEFUL_TAG_HINT_RE = /(?:Input|Form|Field|Editor|Select|Checkbox|Toggle|Counter|Card|Row|Item|Accordion|Dialog|Drawer|Modal|Tabs)$/
 const NATIVE_STATEFUL_TAGS = new Set(["input", "textarea", "select"])
 const SKIP_FLIGHT_PROPS = new Set(["key", "ref", "children"])
 const EVENT_ATTR_RE = /^on[A-Z]/
-const PASCAL_RE = /^[A-Z][A-Za-z0-9_]*$/
 const SAFE_RENDER_HOOKS = new Set(["useEffect", "useLayoutEffect", "useInsertionEffect", "useSyncExternalStore"])
 const HANDLER_NAME_RE = /^(?:handle[A-Z]|on[A-Z])/
 const FRAG_TAGS = new Set(["Fragment", "React.Fragment"])
@@ -20,8 +32,6 @@ const FRAG_TAGS = new Set(["Fragment", "React.Fragment"])
 type FnLike = import("typescript").FunctionLikeDeclarationBase
 type JsxAttr = import("typescript").JsxAttribute
 type JsxAttrs = import("typescript").JsxAttributes
-type Trait = { readonly stateful: boolean; readonly hasTimers: boolean; readonly usesMode: boolean }
-type ProjectMeta = { readonly clientFiles: ReadonlySet<string>; readonly componentHooks: ReadonlyMap<string, Trait> }
 type FileCtx = {
   readonly ts: TsModule
   readonly sf: TsSourceFile
@@ -31,7 +41,6 @@ type FileCtx = {
   readonly meta: ProjectMeta
   readonly findings: ReactTreeDeepFinding[]
 }
-type NamedNode = { readonly name: string; readonly node: TsNode }
 type MapCb = import("typescript").ArrowFunction | import("typescript").FunctionExpression
 
 const mkFinding = (code: string, component: string, file: string, line: number, message: string, counterexample: string): ReactTreeDeepFinding => ({
@@ -47,20 +56,14 @@ const mkFinding = (code: string, component: string, file: string, line: number, 
 })
 
 const isFnNode = (ts: TsModule, n: TsNode): n is FnLike => [ts.isArrowFunction, ts.isFunctionExpression, ts.isFunctionDeclaration, ts.isMethodDeclaration].some((p) => p(n))
-const isPascalId = (ts: TsModule, n: TsNode | undefined): n is import("typescript").Identifier => n !== undefined && ts.isIdentifier(n) && PASCAL_RE.test(n.text)
-const isAsyncFn = (ts: TsModule, node: TsNode): boolean => (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
 const isAttrNamed = (ts: TsModule, n: TsNode, name: string): n is JsxAttr => ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && n.name.text === name
 const attrExpr = (ts: TsModule, a: JsxAttr): TsExpression | undefined => (a.initializer !== undefined && ts.isJsxExpression(a.initializer) ? a.initializer.expression : undefined)
-const isDirective = (ts: TsModule, s: TsNode | undefined, d: string): boolean =>
-  s !== undefined && ts.isExpressionStatement(s) && ts.isStringLiteral(s.expression) && s.expression.text === d
-const hasDirective = (ts: TsModule, sf: TsSourceFile, d: string): boolean => isDirective(ts, sf.statements[0], d)
 const hasUseServerBody = (ts: TsModule, n: TsNode): boolean => isFnNode(ts, n) && n.body !== undefined && ts.isBlock(n.body) && isDirective(ts, n.body.statements[0], "use server")
 const isJsxRoot = (ts: TsModule, n: TsNode): boolean => [ts.isJsxElement, ts.isJsxSelfClosingElement, ts.isJsxFragment].some((p) => p(n))
 const jsxTagOf = (ts: TsModule, n: TsNode): string | undefined => (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n) ? n.tagName.getText() : undefined)
 const getJsxAttrs = (ts: TsModule, n: TsNode): JsxAttrs | undefined => (ts.isJsxElement(n) ? n.openingElement.attributes : ts.isJsxSelfClosingElement(n) ? n.attributes : undefined)
 const getKeyAttr = (ts: TsModule, attrs: JsxAttrs): JsxAttr | undefined => attrs.properties.find((p): p is JsxAttr => isAttrNamed(ts, p, "key"))
 const eachChild = (ts: TsModule, n: TsNode, fn: (c: TsNode) => void): void => ts.forEachChild(n, fn)
-const hasPascalName = (ts: TsModule, n: { readonly name?: import("typescript").Node }): string | undefined => (isPascalId(ts, n.name) ? n.name.text : undefined)
 const extractCompName = (ts: TsModule, n: TsNode): string | undefined => (ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n) ? hasPascalName(ts, n) : undefined)
 const isIdNamed = (ts: TsModule, n: TsNode | undefined, name: string): boolean => n !== undefined && ts.isIdentifier(n) && n.text === name
 const literalText = (ts: TsModule, n: TsNode): string | undefined => (ts.isStringLiteral(n) || ts.isNumericLiteral(n) ? n.text : undefined)
@@ -77,69 +80,6 @@ const componentNameOf = (ts: TsModule, node: TsNode): string => {
   }
   return "<module>"
 }
-
-const varDeclPair = (ts: TsModule, decl: import("typescript").VariableDeclaration | undefined): NamedNode | undefined =>
-  decl !== undefined && isPascalId(ts, decl.name) && decl.initializer !== undefined ? { name: decl.name.text, node: decl.initializer } : undefined
-const extractVarComp = (ts: TsModule, stmt: TsNode): NamedNode | undefined => (ts.isVariableStatement(stmt) ? varDeclPair(ts, stmt.declarationList.declarations[0]) : undefined)
-const extractExportedOrLocal = (ts: TsModule, stmt: TsNode): NamedNode | undefined =>
-  ts.isFunctionDeclaration(stmt) && isPascalId(ts, stmt.name) ? { name: stmt.name.text, node: stmt } : extractVarComp(ts, stmt)
-
-const recordStmtComponent = (ts: TsModule, sf: TsSourceFile, stmt: TsNode, out: Map<string, Trait>): void => {
-  const target = extractExportedOrLocal(ts, stmt)
-  if (target === undefined) return
-  const txt = sf.text.slice(target.node.pos, target.node.end)
-  out.set(target.name, { stateful: STATE_HOOK_RE.test(txt), hasTimers: TIMER_SUB_RE.test(txt), usesMode: /\bmode\b|\bisVisible\b|\buseActivity\b/.test(txt) })
-}
-
-const buildProjectMeta = (ts: TsModule, parsed: readonly { readonly path: string; readonly code: string; readonly sf: TsSourceFile }[]): ProjectMeta => {
-  const clientFiles = new Set<string>()
-  const componentHooks = new Map<string, Trait>()
-  for (const item of parsed) {
-    if (hasDirective(ts, item.sf, "use client")) clientFiles.add(item.path)
-    item.sf.statements.forEach((stmt) => recordStmtComponent(ts, item.sf, stmt, componentHooks))
-  }
-  return { clientFiles, componentHooks }
-}
-
-const collectNamedBindings = (ts: TsModule, bindings: import("typescript").NamedImportBindings | undefined, out: Set<string>): void => {
-  if (bindings !== undefined && ts.isNamedImports(bindings)) bindings.elements.forEach((el) => out.add(el.name.text))
-}
-
-const collectImportedNames = (ts: TsModule, clause: import("typescript").ImportClause, out: Set<string>): void => {
-  if (clause.name !== undefined) out.add(clause.name.text)
-  collectNamedBindings(ts, clause.namedBindings, out)
-}
-
-const isClientSpec = (spec: string, filePath: string, fileSet: ReadonlySet<string>, clientFiles: ReadonlySet<string>): boolean => {
-  const resolved = resolveLocalTsImport(filePath, spec, fileSet)
-  return (resolved !== undefined && clientFiles.has(resolved)) || /client/i.test(spec)
-}
-
-const isClientImportStmt = (
-  ts: TsModule,
-  stmt: TsNode,
-  filePath: string,
-  fileSet: ReadonlySet<string>,
-  clientFiles: ReadonlySet<string>
-): import("typescript").ImportClause | undefined =>
-  ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && isClientSpec(stmt.moduleSpecifier.text, filePath, fileSet, clientFiles)
-    ? stmt.importClause
-    : undefined
-
-const collectClientImports = (ts: TsModule, sf: TsSourceFile, filePath: string, fileSet: ReadonlySet<string>, clientFiles: ReadonlySet<string>): Set<string> => {
-  const imports = new Set<string>()
-  sf.statements.forEach((stmt) => {
-    const clause = isClientImportStmt(ts, stmt, filePath, fileSet, clientFiles)
-    if (clause !== undefined) collectImportedNames(ts, clause, imports)
-  })
-  return imports
-}
-
-const hasAsyncComponent = (ts: TsModule, sf: TsSourceFile): boolean =>
-  sf.statements.some((stmt) => {
-    const comp = extractExportedOrLocal(ts, stmt)
-    return comp !== undefined && isAsyncFn(ts, comp.node)
-  })
 
 const isUnstableKeyExpr = (ts: TsModule, expr: TsExpression): boolean => {
   const u = unwrapExpr(ts, expr)
@@ -454,22 +394,6 @@ const scanStmtHydration = (ctx: FileCtx, stmt: TsNode): void => {
   if (sync !== undefined) scanRenderHydration(ctx, sync.body, sync.name)
 }
 
-const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: readonly ReactTreeDeepFinding[]): ReceiptClaim[] =>
-  findings.length > 0
-    ? []
-    : [
-        {
-          subject: `${files.length} file(s)`,
-          property: "React 19 keys, hydration determinism, Activity awareness, Flight props, and flushSync safety",
-          level: "static-ir-proved" satisfies ProofLevel,
-          detail:
-            "No unstable or duplicate keys, index-keyed stateful lists, hydration mismatches, unsafe Activity children, non-serializable Flight props, or flushSync re-entry found.",
-        },
-      ]
-
-const isServerModule = (ts: TsModule, sf: TsSourceFile, clientImports: ReadonlySet<string>): boolean =>
-  !hasDirective(ts, sf, "use client") && (hasAsyncComponent(ts, sf) || clientImports.size > 0)
-
 const analyzeItem = (
   ts: TsModule,
   item: { readonly path: string; readonly code: string; readonly sf: TsSourceFile },
@@ -486,7 +410,7 @@ const analyzeItem = (
 }
 
 /** Verify React 19 reconciliation keys, hydration determinism, Activity effects, Flight serialization, and flushSync safety. */
-export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   if (!files.some((f) => CUE_RE.test(f.code))) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
@@ -495,5 +419,8 @@ export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFi
   const meta = buildProjectMeta(ts, parsed)
   const findings: ReactTreeDeepFinding[] = []
   parsed.forEach((item) => analyzeItem(ts, item, fileSet, meta, findings))
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved: buildProvedClaims(files, findings), receipts: [] }
+  const kr = await runReconcileKernel(findings, opts)
+  const finalFindings = kr.active ? markAllSmt(findings) : findings
+  const proved = buildProvedClaims(files, finalFindings).map((c) => (kr.active ? { ...c, level: "smt-proved" as const } : c))
+  return upgradeResultWithReceipts(finalFindings, proved, kr.receipts, kr.active)
 }

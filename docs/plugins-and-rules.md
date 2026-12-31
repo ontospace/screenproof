@@ -1,6 +1,6 @@
 # Plugins and rules
 
-Screenproof ships **50 built-in plugin rules** across 7 packs (`ALL_BUILTIN_PLUGINS` from `@ontoapp/screenproof/plugins`). The CLI rule catalog (`screenproof rules --profile all`) exposes **167 total rule IDs**, adding the codes emitted by `jsx-audit`, `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, `deep/jank/*`, `effect/*`, `prove/*`, and `browser/*`.
+Screenproof ships **50 built-in plugin rules** across 7 packs (`ALL_BUILTIN_PLUGINS` from `@ontoapp/screenproof/plugins`). The CLI rule catalog (`screenproof rules --profile all`) exposes **197 total rule IDs**, adding the codes emitted by `jsx-audit`, `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, `deep/jank/*`, `effect/*`, `prove/*`, and `browser/*`.
 
 ```sh
 bunx screenproof rules --profile all
@@ -200,9 +200,9 @@ Enforcement in `runRules` (`src/kernel/runner.ts`):
 | `performance/streaming-monotonicity` | `error` | `property-checked` | Streamed output that reorders or removes previously rendered items      |
 | `performance/dom-cardinality`        | `error` | `static-ir-proved` | Unvirtualized lists and nested render loops that blow up DOM node count |
 
-## Additional CLI catalog entries (117 IDs)
+## Additional CLI catalog entries (147 IDs)
 
-Run `bunx screenproof rules --profile all` to inspect the full 167-entry catalog, including:
+Run `bunx screenproof rules --profile all` to inspect the full 197-entry catalog, including:
 
 - `jsx-audit` (`ast-pattern` checks such as `non-control-click`, `dangerous-html`, `javascript-url`, `branch-budget`, `dead-component`, `leaked-secret`, `missing-csp`, `aria-missing-label`, `aria-invalid-role`).
 - `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, `deep/jank/*` (see [Deep verification](./deep-verification.md)).

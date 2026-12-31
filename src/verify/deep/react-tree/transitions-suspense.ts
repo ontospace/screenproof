@@ -1,97 +1,43 @@
 // lemmascript-exempt(io-adapter): React 19 transitions, Suspense, ErrorBoundary, and effect cleanup static contract verifier.
 import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
-import type { ProofLevel, ReceiptClaim } from "../../../receipt"
+import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
+import { markFileSmt, maybePushReceipt, upgradeResultWithReceipts } from "./bayleaf-lower"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
+import {
+  SETTER_RE,
+  collectTransitionBindings,
+  componentNameOf,
+  eachChild,
+  hasAwaitInSubtree,
+  isAsyncNode,
+  isCallWithArg,
+  isFnNode,
+  isNamedHook,
+  isTransitionName,
+  mkFinding,
+  runTransitionsKernel,
+  shouldSkipFn,
+  someSubtree,
+  type CallExpr,
+  type FnLike,
+  type ScanCtx,
+} from "./transitions-suspense-lower"
 
 const CUE_RE = /\b(?:startTransition|useTransition|useDeferredValue|useActionState|ErrorBoundary|componentDidCatch|useEffect|useLayoutEffect)\b/
-const SETTER_RE = /^(?:set[A-Z]\w*|dispatch)$/
 const ROUTE_VIEW_RE = /(?:Route|Page|View|Detail|Entity|Outlet|Screen|Panel)$/
 const EVENT_ATTR_RE = /^on[A-Z]/
 const COMMENT_BOUNDARY_RE = /(?:error\s*boundary|ErrorBoundary)[^\n]*(?:catch|handle|trap)[^\n]*(?:async|promise|reject|fetch|event|onClick|onSubmit|setTimeout)/i
-const PASCAL_RE = /^[A-Z][A-Za-z0-9_]*$/
 const MEMO_CALLEE_RE = /^(?:useMemo|useCallback|useRef|React\.useMemo|React\.useCallback|React\.useRef)$/
 const ENTITY_PROPS = new Set(["entityId", "routeId", "id"])
 const RESET_PROPS = new Set(["resetKeys", "key"])
 
-type FnLike = import("typescript").FunctionLikeDeclarationBase
-type CallExpr = import("typescript").CallExpression
 type JsxAttr = import("typescript").JsxAttribute
 
-interface ScanCtx {
-  readonly ts: TsModule
-  readonly sf: TsSourceFile
-  readonly file: string
-  readonly transitionNames: ReadonlySet<string>
-  readonly topFns: ReadonlyMap<string, TsNode>
-  readonly hasErrorBoundary: boolean
-  readonly hasRouteCue: boolean
-  readonly findings: ReactTreeDeepFinding[]
-}
-
-const mkFinding = (code: string, component: string, file: string, line: number, message: string, counterexample: string): ReactTreeDeepFinding => ({
-  code,
-  severity: "error",
-  check: "concurrent",
-  component,
-  file,
-  line,
-  level: "static-ir-proved",
-  message,
-  counterexample,
-})
-
-const isFnNode = (ts: TsModule, n: TsNode): n is FnLike => [ts.isArrowFunction, ts.isFunctionExpression, ts.isFunctionDeclaration, ts.isMethodDeclaration].some((p) => p(n))
-const isNamedHook = (callee: string, hook: string): boolean => [hook, `React.${hook}`].includes(callee)
-const isTransitionName = (callee: string, names: ReadonlySet<string>): boolean =>
-  [callee === "startTransition", callee === "React.startTransition", names.has(callee)].some(Boolean)
-const isAsyncNode = (ts: TsModule, node: TsNode): boolean => (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
-const isPascalId = (ts: TsModule, node: TsNode | undefined): node is import("typescript").Identifier => node !== undefined && ts.isIdentifier(node) && PASCAL_RE.test(node.text)
 const isTryWithCatch = (ts: TsModule, n: TsNode): boolean => ts.isTryStatement(n) && n.catchClause !== undefined
 const isErrorBoundaryTag = (tag: string): boolean => tag === "ErrorBoundary" || tag.endsWith("ErrorBoundary")
 const isJsxTagNode = (ts: TsModule, n: TsNode): n is import("typescript").JsxOpeningLikeElement => ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)
 const isAttrNamed = (ts: TsModule, n: TsNode, names: ReadonlySet<string>): boolean => ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && names.has(n.name.text)
 const isExprAttr = (ts: TsModule, a: JsxAttr): TsExpression | undefined => (a.initializer !== undefined && ts.isJsxExpression(a.initializer) ? a.initializer.expression : undefined)
-const isCallWithArg = (ts: TsModule, call: CallExpr, pred: (c: string) => boolean): TsExpression | undefined =>
-  pred(fastCalleeName(ts, call.expression)) ? call.arguments[0] : undefined
-const eachChild = (ts: TsModule, n: TsNode, fn: (c: TsNode) => void): void => ts.forEachChild(n, fn)
-
-const hasPascalName = (ts: TsModule, n: { readonly name?: import("typescript").Node }): string | undefined => (isPascalId(ts, n.name) ? n.name.text : undefined)
-const declCompName = (ts: TsModule, n: TsNode): string | undefined => (ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) ? hasPascalName(ts, n) : undefined)
-const extractCompName = (ts: TsModule, n: TsNode): string | undefined => (ts.isVariableDeclaration(n) ? hasPascalName(ts, n) : declCompName(ts, n))
-
-const componentNameOf = (ts: TsModule, node: TsNode): string => {
-  let cur: TsNode | undefined = node
-  while (cur !== undefined) {
-    const found = extractCompName(ts, cur)
-    if (found !== undefined) return found
-    cur = cur.parent
-  }
-  return "<module>"
-}
-
-const bindingIdText = (ts: TsModule, el: import("typescript").ArrayBindingElement | undefined): string | undefined =>
-  el !== undefined && ts.isBindingElement(el) && ts.isIdentifier(el.name) ? el.name.text : undefined
-const secondBindingId = (ts: TsModule, pat: import("typescript").BindingName): string | undefined =>
-  ts.isArrayBindingPattern(pat) ? bindingIdText(ts, pat.elements[1]) : undefined
-const transitionSecondArg = (ts: TsModule, decl: import("typescript").VariableDeclaration): string | undefined => {
-  const init = decl.initializer
-  const ok = init !== undefined && ts.isCallExpression(init) && isNamedHook(fastCalleeName(ts, init.expression), "useTransition")
-  return ok ? secondBindingId(ts, decl.name) : undefined
-}
-const recordUseTransition = (ts: TsModule, decl: import("typescript").VariableDeclaration, out: Set<string>): void => {
-  const second = transitionSecondArg(ts, decl)
-  if (second !== undefined) out.add(second)
-}
-
-const collectTransitionBindings = (ts: TsModule, sf: TsSourceFile): Set<string> => {
-  const names = new Set<string>(["startTransition"])
-  const visit = (node: TsNode): void => {
-    if (ts.isVariableDeclaration(node)) recordUseTransition(ts, node, names)
-    eachChild(ts, node, visit)
-  }
-  visit(sf)
-  return names
-}
 
 const registerVarDecl = (ts: TsModule, decl: import("typescript").VariableDeclaration, map: Map<string, TsNode>): void => {
   if (ts.isIdentifier(decl.name) && decl.initializer !== undefined) map.set(decl.name.text, decl.initializer)
@@ -111,27 +57,10 @@ const collectTopFunctions = (ts: TsModule, sf: TsSourceFile): Map<string, TsNode
   return map
 }
 
-const shouldSkipFn = (ts: TsModule, stopFn: boolean, node: TsNode, root: TsNode): boolean => stopFn && node !== root && isFnNode(ts, node)
-
-const someSubtree = (ts: TsModule, root: TsNode, stopFn: boolean, match: (n: TsNode) => boolean): boolean => {
-  let found = false
-  const step = (node: TsNode): void => {
-    if (shouldSkipFn(ts, stopFn, node, root)) return
-    if (match(node)) found = true
-    else eachChild(ts, node, visit)
-  }
-  const visit = (node: TsNode): void => {
-    if (!found) step(node)
-  }
-  visit(root)
-  return found
-}
-
 const isFetchCall = (ts: TsModule, n: TsNode): boolean => ts.isCallExpression(n) && fastCalleeName(ts, n.expression) === "fetch"
 const isCatchOrAllSettled = (ts: TsModule, n: TsNode): boolean =>
   ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["catch", "allSettled"].includes(n.expression.name.text)
 const hasErrorHandling = (ts: TsModule, root: TsNode): boolean => someSubtree(ts, root, false, (n) => isTryWithCatch(ts, n) || isCatchOrAllSettled(ts, n))
-const hasAwaitInSubtree = (ts: TsModule, root: TsNode): boolean => someSubtree(ts, root, true, (n) => ts.isAwaitExpression(n))
 const hasFetchInSubtree = (ts: TsModule, root: TsNode): boolean => someSubtree(ts, root, false, (n) => isFetchCall(ts, n))
 
 const handleTransitionCall = (ctx: ScanCtx, call: CallExpr, seenAwait: boolean, comp: string): boolean => {
@@ -367,12 +296,34 @@ const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: read
         },
       ]
 
+const runOneTransFile = async (ts: TsModule, f: ReactTreeSourceFile, opts: ReactTreeDeepOptions, findings: ReactTreeDeepFinding[], receipts: EngineReceipt[]): Promise<boolean> => {
+  analyzeFile(ts, f, findings)
+  if (!CUE_RE.test(f.code)) return false
+  const kr = await runTransitionsKernel(ts, f.sourceFile ?? parseSourceFile(ts, f.path, f.code), f.path, opts, findings)
+  maybePushReceipt(receipts, kr.receipt)
+  return kr.proved
+}
+
+const finishTransResult = (files: readonly ReactTreeSourceFile[], findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
+  const proved = buildProvedClaims(files, findings).map((c) => (hasFormal ? { ...c, level: "smt-proved" as const } : c))
+  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+}
+
+const runTransFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
+  let findings: ReactTreeDeepFinding[] = []
+  const receipts: EngineReceipt[] = []
+  let hasFormal = false
+  for (const f of files) {
+    const proved = await runOneTransFile(ts, f, opts, findings, receipts)
+    hasFormal = hasFormal || proved
+    findings = proved ? markFileSmt(findings, f.path) : findings
+  }
+  return finishTransResult(files, findings, receipts, hasFormal)
+}
+
 /** Verify React 19 transitions, deferred values, action error handling, error boundaries, and effect cleanup safety. */
-export const verifyTransitionsSuspense = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyTransitionsSuspense = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   if (!files.some((f) => CUE_RE.test(f.code))) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
   const ts = await loadTypeScript()
-  if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
-  const findings: ReactTreeDeepFinding[] = []
-  files.forEach((f) => analyzeFile(ts, f, findings))
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved: buildProvedClaims(files, findings), receipts: [] }
+  return ts === undefined ? { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] } : runTransFiles(ts, files, opts)
 }

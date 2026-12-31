@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
-import type { VcCache } from "../../cache"
+import { createVcCache, type VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
 import { verifyBailoutContracts } from "./bailout-contracts"
 import { verifyCommitOrder } from "./commit-order"
@@ -150,22 +150,25 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
  * bailout/memo/context/strict-mode contracts, refs lifecycle, transitions/suspense/error-boundary,
  * and reconciliation/hydration/Activity/Flight/flushSync contracts.
  */
+const withSharedCache = (opts: ReactTreeDeepOptions): ReactTreeDeepOptions => (opts.cache !== undefined ? opts : { ...opts, cache: createVcCache() })
+
 export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
   if (opts.signal?.aborted) {
     return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: REACT_TREE_DEEP_TRUST_BOUNDARY }
   }
+  const sharedOpts = withSharedCache(opts)
   const ts = await loadTypeScript()
-  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: getCachedAst(ts, opts.astCache, f.path, f.code) })) : files
+  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: getCachedAst(ts, sharedOpts.astCache, f.path, f.code) })) : files
   const results = await Promise.all([
-    verifyPingPong(parsedFiles, opts),
-    verifyCommitOrder(parsedFiles, opts),
-    verifyIdentityLeak(parsedFiles, opts),
-    verifyConcurrent(parsedFiles, opts),
-    verifySyncStore(parsedFiles, opts),
-    verifyBailoutContracts(parsedFiles, opts),
-    verifyRefsLifecycle(parsedFiles, opts),
-    verifyTransitionsSuspense(parsedFiles, opts),
-    verifyReconcileHydration(parsedFiles, opts),
+    verifyPingPong(parsedFiles, sharedOpts),
+    verifyCommitOrder(parsedFiles, sharedOpts),
+    verifyIdentityLeak(parsedFiles, sharedOpts),
+    verifyConcurrent(parsedFiles, sharedOpts),
+    verifySyncStore(parsedFiles, sharedOpts),
+    verifyBailoutContracts(parsedFiles, sharedOpts),
+    verifyRefsLifecycle(parsedFiles, sharedOpts),
+    verifyTransitionsSuspense(parsedFiles, sharedOpts),
+    verifyReconcileHydration(parsedFiles, sharedOpts),
   ])
 
   const findings = results.flatMap((r) => r.findings)

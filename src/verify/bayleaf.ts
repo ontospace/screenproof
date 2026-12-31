@@ -30,6 +30,7 @@ export interface BayleafRunOptions {
   readonly cache?: VcCache
   readonly signal?: AbortSignal
   readonly skipVacuityCheck?: boolean
+  readonly memberPrefixes?: readonly string[]
 }
 export interface BayleafRunResult {
   readonly status: "verified" | "sat" | "unknown" | "timeout" | "unavailable"
@@ -226,14 +227,16 @@ const runNativeBayleaf = async (bin: string, dfySource: string, opts: BayleafRun
   const dfyPath = join(workDir, safeFile.endsWith(".dfy") ? safeFile : `${safeFile}.dfy`)
   try {
     writeFileSync(dfyPath, dfySource, "utf8")
+    const filterArgs = (opts.memberPrefixes ?? []).flatMap((prefix) => ["--filter-symbol", prefix])
     let run = await spawnNative(
       bin,
-      ["verify", "--verification-time-limit", String(timeoutSecs), "--extract-counterexample", "--log-format", "json", dfyPath],
+      ["verify", "--verification-time-limit", String(timeoutSecs), "--extract-counterexample", "--log-format", "json", ...filterArgs, dfyPath],
       timeoutMs,
       opts.signal
     )
     if (!run.timedOut && !run.aborted && /unrecognized|unknown option|unexpected argument/i.test(run.stderr)) {
-      run = await spawnNative(bin, ["verify", "--verification-time-limit", String(timeoutSecs), dfyPath], timeoutMs, opts.signal)
+      const fallbackArgs = filterArgs.length > 0 && /filter-symbol/i.test(run.stderr) ? [] : filterArgs
+      run = await spawnNative(bin, ["verify", "--verification-time-limit", String(timeoutSecs), ...fallbackArgs, dfyPath], timeoutMs, opts.signal)
     }
     if (run.aborted || run.timedOut) {
       return {
@@ -311,7 +314,8 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
   const vcs: { readonly member: string; readonly kind: string; readonly smt2: string; readonly uses_shared: boolean; readonly proved_by_fast_path?: boolean }[] = []
   let compiled: { readonly ok: boolean; readonly diagnostics?: readonly { readonly message: string }[]; readonly complete?: boolean }
   try {
-    const statusRaw = wasm.compile_to_vcs_session_parts(dfySource, opts.fileName ?? "model.dfy", timeoutSecs, "", (partJson) => {
+    const prefixesCsv = (opts.memberPrefixes ?? []).join(",")
+    const statusRaw = wasm.compile_to_vcs_session_parts(dfySource, opts.fileName ?? "model.dfy", timeoutSecs, prefixesCsv, (partJson) => {
       const part = JSON.parse(partJson) as { shared_preamble?: string; vcs?: typeof vcs }
       if (typeof part.shared_preamble === "string") sharedPreamble = part.shared_preamble
       if (Array.isArray(part.vcs)) vcs.push(...part.vcs)
@@ -412,7 +416,8 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
   const seed = opts.seed ?? 0
   const ruleId = opts.ruleId ?? "screenproof/bayleaf"
   const backend = opts.backend ?? "auto"
-  const queryDigest = computeDigest(dfySource)
+  const prefixesKey = (opts.memberPrefixes ?? []).join(",")
+  const queryDigest = computeDigest(prefixesKey.length > 0 ? `${prefixesKey}\0${dfySource}` : dfySource)
   const vacuity = opts.skipVacuityCheck ? { vacuous: false, assertionCount: (dfySource.match(/\b(ensures|assert)\b/g) ?? []).length, reasons: [] } : checkDafnyVacuity(dfySource)
   if (vacuity.vacuous)
     return {

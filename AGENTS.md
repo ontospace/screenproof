@@ -41,6 +41,11 @@ Guide for coding agents working in this repository or running `@ontoapp/screenpr
 - Prove contracts with Bayleaf only (`bun run verify` or `BAYLEAF_PATH=/path/to/bayleaf bun run verify`). Never use .NET Dafny.
 - Never use `git stash` in a shared checkout.
 
+### Formal verification rule
+
+- Verifiers under `src/verify/` and `src/check/` must perform real formal verification: lower user code into Bayleaf/Dafny (composed with `specs/frameworks/` kernels via `src/verify/kernel-compose.ts`), Z3 SMT, explicit/DPOR model checking, DBM timed automata, CFG fixed-point lattices, or interval/automata solvers.
+- Never ship pure AST or regex matchers as formal verification in `src/verify/`. Pure syntactic checks belong exclusively in `src/eslint/`.
+
 ### Key paths (v1.2.0 layout)
 
 - `src/plugins/` — Built-in rule packs (50 rules across 7 packs).
@@ -52,6 +57,7 @@ Guide for coding agents working in this repository or running `@ontoapp/screenpr
 - `src/eslint/` — ESLint 9 flat plugin and Oxlint `jsPlugins` presets.
 - `src/bin/` — `screenproof` CLI (`cli-args.ts`, `commands-doctor.ts`, `commands-verify.ts`, `commands-extra.ts`, `format.ts`, `format-sarif.ts`, `catalog.ts`, `catalog-extra.ts`).
 - `src/react/`, `src/expo/`, `src/effect/`, `src/exact/`, `src/bundler/` — Framework and bundler adapters.
+- `src/frameworks/` — Modular framework plugin registry (`types.ts`, `registry.ts`, `index.ts`) and per-framework plugins (`react/`, `effect/`, `expo/`, `exact/`). Adding a new framework requires one folder under `src/frameworks/<name>/` and one entry in `BUILTIN_FRAMEWORK_PLUGINS`.
 - `assets/` — Brand SVGs and PNGs (`mark.svg`, `logo-light.svg`, `logo-dark.svg`, `logo-light.png`, `logo-dark.png`, `icon.png`, `social-card.png`).
 - `docs/` — User documentation (including `deep-verification.md` and `bundler.md`).
 - `skill/` — Bundled agent reference loaded by `screenproof skill`.

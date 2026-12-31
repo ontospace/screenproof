@@ -1,5 +1,20 @@
 // lemmascript-exempt(io-adapter): React 19 bailout, memo, context, and StrictMode render-purity contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import type { EngineReceipt } from "../../../receipt"
+import { markFileSmt, upgradeResultWithReceipts } from "./bayleaf-lower"
+import {
+  MEMO_CALLEES,
+  REDUCER_CALLEES,
+  SETTER_NAME_RE,
+  collectParamNames,
+  findInPlaceMutation,
+  findUnsafeNestedRead,
+  firstParamName,
+  isEqualityOp,
+  returnsConstTrue,
+  returnsSameIdent,
+  runBailoutKernel,
+} from "./bailout-contracts-lower"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import * as S from "./sync-store"
 
@@ -15,17 +30,12 @@ type RenderCtx = {
 type FnNode = S.FnNode
 type CallExpr = S.CallExpr
 const { collectLocalFns, collectModuleMutables, emptyCheckResult, getReactSourceFile, isAssignOp, isFnExpr, isFnLike, mutationTarget, resolveFnArg, rootIdentName } = S
-type TsKind = import("typescript").SyntaxKind
-type TsProp = import("typescript").PropertyAccessExpression
 type TsVarDecl = import("typescript").VariableDeclaration
 type TsPattern = import("typescript").ArrayBindingPattern
 type TsJsxAttr = import("typescript").JsxAttribute
 
 const BAILOUT_CUE_RE = /\b(?:useReducer|memo|useState|useRef)\b|\.Provider\b|\bset[A-Z]\w*\s*\(/
 const COMPONENT_NAME_RE = /^[A-Z][A-Za-z0-9_]*$/
-const SETTER_NAME_RE = /^set[A-Z]/
-const MEMO_CALLEES = new Set(["memo", "React.memo"])
-const REDUCER_CALLEES = new Set(["useReducer", "React.useReducer"])
 const STATE_CALLEES = new Set(["useState", "React.useState"])
 const REF_CALLEES = new Set(["useRef", "React.useRef"])
 
@@ -41,49 +51,6 @@ const addFinding = (
   counterexample: string
 ): void => {
   out.push({ code, severity, check, component, file, line, level: "static-ir-proved", message, counterexample })
-}
-
-const isEqKind = (ts: TsModule, k: TsKind): boolean => k === ts.SyntaxKind.EqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken
-const isStrictEqKind = (ts: TsModule, k: TsKind): boolean => k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsEqualsToken
-const isEqualityOp = (ts: TsModule, k: TsKind): boolean => isEqKind(ts, k) || isStrictEqKind(ts, k)
-
-const isSameIdent = (ts: TsModule, expr: TsExpression, name: string): boolean => {
-  const e = unwrapExpr(ts, expr)
-  return ts.isIdentifier(e) && e.text === name
-}
-
-const isSameReturn = (ts: TsModule, node: TsNode, name: string): boolean => ts.isReturnStatement(node) && node.expression !== undefined && isSameIdent(ts, node.expression, name)
-
-const returnsSameIdent = (ts: TsModule, body: TsNode, name: string): boolean => {
-  if (!ts.isBlock(body)) return isSameIdent(ts, body as TsExpression, name)
-  let same = false
-  const visit = (node: TsNode): void => {
-    if (same || isFnLike(ts, node)) return
-    if (isSameReturn(ts, node, name)) same = true
-    ts.forEachChild(node, visit)
-  }
-  visit(body)
-  return same
-}
-
-const findInPlaceMutation = (ts: TsModule, body: TsNode, name: string): TsNode | undefined => {
-  const targets = new Set([name])
-  let hit: TsNode | undefined
-  const visit = (node: TsNode): void => {
-    if (hit !== undefined || isFnLike(ts, node)) return
-    if (mutationTarget(ts, node, targets) !== undefined) {
-      hit = node
-      return
-    }
-    ts.forEachChild(node, visit)
-  }
-  ts.forEachChild(body, visit)
-  return hit
-}
-
-const firstParamName = (ts: TsModule, fn: FnNode): string | undefined => {
-  const first = fn.parameters[0]
-  return first !== undefined && ts.isIdentifier(first.name) ? first.name.text : undefined
 }
 
 const bailoutMutNode = (ts: TsModule, fn: FnNode, param: string): TsNode | undefined => {
@@ -330,85 +297,10 @@ const checkContextProvider = (ts: TsModule, sf: TsSourceFile, file: string, node
   node.attributes.properties.forEach(check)
 }
 
-const isTrueReturn = (ts: TsModule, stmt: import("typescript").Statement | undefined): boolean =>
-  stmt !== undefined && ts.isReturnStatement(stmt) && stmt.expression !== undefined && unwrapExpr(ts, stmt.expression).kind === ts.SyntaxKind.TrueKeyword
-
-const returnsConstTrue = (ts: TsModule, body: TsNode): boolean =>
-  ts.isBlock(body) ? body.statements.length === 1 && isTrueReturn(ts, body.statements[0]) : unwrapExpr(ts, body as TsExpression).kind === ts.SyntaxKind.TrueKeyword
-
-const isDirectGuardRead = (ts: TsModule, n: TsProp): boolean => n.parent === undefined || !ts.isPropertyAccessExpression(n.parent) || n.parent.expression !== n
-
-const noteDirectPropGuard = (ts: TsModule, n: TsNode, out: Set<string>): void => {
-  if (!ts.isPropertyAccessExpression(n) || !ts.isIdentifier(n.expression)) return
-  if (isDirectGuardRead(ts, n)) out.add(`${n.expression.text}.${n.name.text}`)
-}
-
-const noteGuardNode = (ts: TsModule, n: TsNode, out: Set<string>): void => {
-  noteDirectPropGuard(ts, n, out)
-  if (ts.isIdentifier(n) && n.parent !== undefined && ts.isPrefixUnaryExpression(n.parent)) out.add(n.text)
-}
-
-const recordGuardPaths = (ts: TsModule, expr: TsExpression, out: Set<string>): void => {
-  const visit = (n: TsNode): void => {
-    noteGuardNode(ts, n, out)
-    ts.forEachChild(n, visit)
-  }
-  visit(expr)
-}
-
-const isLogicalGuard = (ts: TsModule, n: TsNode): n is import("typescript").BinaryExpression =>
-  ts.isBinaryExpression(n) && (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken)
-
-const collectNullGuards = (ts: TsModule, body: TsNode): Set<string> => {
-  const guarded = new Set<string>()
-  const visit = (n: TsNode): void => {
-    if (ts.isIfStatement(n)) recordGuardPaths(ts, n.expression, guarded)
-    if (isLogicalGuard(ts, n)) recordGuardPaths(ts, n.left, guarded)
-    ts.forEachChild(n, visit)
-  }
-  visit(body)
-  return guarded
-}
-
-const isPlainProp = (ts: TsModule, n: TsNode): n is TsProp => ts.isPropertyAccessExpression(n) && n.questionDotToken === undefined
-const isNestedPlainProp = (ts: TsModule, n: TsNode): n is TsProp & { readonly expression: TsProp } => isPlainProp(ts, n) && isPlainProp(ts, n.expression)
-
-const checkNestedGuard = (root: string, mid: string, leaf: string, guarded: ReadonlySet<string>): string | undefined => {
-  const path = `${root}.${mid}`
-  return guarded.has(path) || guarded.has(root) ? undefined : `${path}.${leaf}`
-}
-
-const unsafeChainPath = (ts: TsModule, n: TsNode, params: ReadonlySet<string>, guarded: ReadonlySet<string>): string | undefined => {
-  if (!isNestedPlainProp(ts, n)) return undefined
-  const root = rootIdentName(ts, n.expression)
-  return root !== undefined && params.has(root) ? checkNestedGuard(root, n.expression.name.text, n.name.text, guarded) : undefined
-}
-
-const findUnsafeNestedRead = (ts: TsModule, body: TsNode, params: ReadonlySet<string>): string | undefined => {
-  const guarded = collectNullGuards(ts, body)
-  let unsafe: string | undefined
-  const visit = (n: TsNode): void => {
-    if (unsafe !== undefined || (isFnLike(ts, n) && n !== body)) return
-    unsafe = unsafeChainPath(ts, n, params, guarded)
-    ts.forEachChild(n, visit)
-  }
-  visit(body)
-  return unsafe
-}
-
-const collectParamNames = (ts: TsModule, fn: FnNode): Set<string> => {
-  const params = new Set<string>()
-  fn.parameters.forEach((p) => {
-    if (ts.isIdentifier(p.name)) params.add(p.name.text)
-  })
-  return params
-}
-
 const checkMemoComparator = (ts: TsModule, sf: TsSourceFile, file: string, call: CallExpr, fns: ReadonlyMap<string, FnNode>, out: ReactTreeDeepFinding[]): void => {
   const compFn = resolveFnArg(ts, call.arguments[1], fns)
   if (compFn?.body === undefined) return
   if (returnsConstTrue(ts, compFn.body)) {
-    const m = "The `React.memo` comparator always returns `true`, permanently blocking all prop updates."
     return addFinding(
       out,
       "react-memo-unsafe-comparator",
@@ -417,14 +309,23 @@ const checkMemoComparator = (ts: TsModule, sf: TsSourceFile, file: string, call:
       "React.memo",
       file,
       lineOf(sf, call),
-      m,
+      "The `React.memo` comparator always returns `true`, permanently blocking all prop updates.",
       "New props -> comparator returns true -> never re-renders."
     )
   }
   const r = findUnsafeNestedRead(ts, compFn.body, collectParamNames(ts, compFn))
   if (r === undefined) return
-  const m = `The \`React.memo\` comparator reads nested property \`${r}\` without optional chaining or a null guard.`
-  addFinding(out, "react-memo-unsafe-comparator", "error", "identity-leak", "React.memo", file, lineOf(sf, call), m, `Pass null intermediate -> throws TypeError reading \`${r}\`.`)
+  addFinding(
+    out,
+    "react-memo-unsafe-comparator",
+    "error",
+    "identity-leak",
+    "React.memo",
+    file,
+    lineOf(sf, call),
+    `The \`React.memo\` comparator reads nested property \`${r}\` without optional chaining or a null guard.`,
+    `Pass null intermediate -> throws TypeError reading \`${r}\`.`
+  )
 }
 
 const checkMaybeFnArg = (
@@ -459,23 +360,49 @@ const inspectBailoutFile = (ts: TsModule, file: string, sf: TsSourceFile, out: R
   visit(sf)
 }
 
-/** Verify React 19 bailout, memo comparator, context stability, and render-purity contracts. */
-export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => BAILOUT_CUE_RE.test(f.code))) return emptyCheckResult()
-  const ts = await loadTypeScript()
-  if (ts === undefined) return emptyCheckResult()
-  const findings: ReactTreeDeepFinding[] = []
-  files.forEach((file) => inspectBailoutFile(ts, file.path, getReactSourceFile(ts, file), findings))
+const runOneBailoutFile = async (
+  ts: TsModule,
+  file: ReactTreeSourceFile,
+  opts: ReactTreeDeepOptions,
+  findings: ReactTreeDeepFinding[],
+  receipts: EngineReceipt[]
+): Promise<boolean> => {
+  const sf = getReactSourceFile(ts, file)
+  inspectBailoutFile(ts, file.path, sf, findings)
+  return runBailoutKernel(ts, sf, file.path, opts, findings, receipts)
+}
+
+const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
+  const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
   const ok = !findings.some((f) => f.severity === "error")
   const proved = ok
     ? [
         {
           subject: "bailout-contracts",
           property: "UpdateQueueAndMemoContracts",
-          level: "static-ir-proved" as const,
-          detail: "All checked bailout, memo, context, and purity contracts passed.",
+          level,
+          detail: "All checked bailout, memo, context, and purity contracts passed ReactUpdateQueue verification.",
         },
       ]
     : []
-  return { ok, proofLevel: "static-ir-proved", findings, proved, receipts: [] }
+  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+}
+
+const runBailoutFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
+  let findings: ReactTreeDeepFinding[] = []
+  const receipts: EngineReceipt[] = []
+  let hasFormal = false
+  for (const file of files) {
+    const proved = await runOneBailoutFile(ts, file, opts, findings, receipts)
+    hasFormal = hasFormal || proved
+    findings = proved ? markFileSmt(findings, file.path) : findings
+  }
+  return finishBailoutResult(findings, receipts, hasFormal)
+}
+
+/** Verify React 19 bailout, memo comparator, context stability, and render-purity contracts. */
+export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  if (!files.some((f) => BAILOUT_CUE_RE.test(f.code))) return emptyCheckResult()
+  const ts = await loadTypeScript()
+  return ts === undefined ? emptyCheckResult() : runBailoutFiles(ts, files, opts)
 }

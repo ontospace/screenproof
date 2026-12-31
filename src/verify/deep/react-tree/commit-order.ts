@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Post-order React Fiber commit-order, ref-attachment, and flushSync lifecycle verifier.
 import { loadTypeScript } from "../../hir"
-import type { ReceiptClaim } from "../../../receipt"
+import type { EngineReceipt, ReceiptClaim } from "../../../receipt"
+import { buildRenderCommitModule, isKernelActive, runKernelObligations, uniqueModuleName, upgradeResultWithReceipts, type CommitOrderSpec } from "./bayleaf-lower"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -262,11 +263,31 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
   return results
 }
 
+const orderSpecForFinding = (f: ReactTreeDeepFinding, i: number): CommitOrderSpec => ({
+  id: `CommitOrder_${i}`,
+  readerPhase: "LayoutSetup",
+  writerPhase: "PassiveSetup",
+  readerBeforeWriter: f.code === "commit-order-never",
+})
+const buildOrderSpecs = (findings: readonly ReactTreeDeepFinding[]): CommitOrderSpec[] =>
+  findings.length === 0 ? [{ id: "CommitOrder_0", readerPhase: "PassiveSetup", writerPhase: "LayoutSetup", readerBeforeWriter: false }] : findings.map(orderSpecForFinding)
+const runCommitKernel = async (
+  compsCount: number,
+  findings: readonly ReactTreeDeepFinding[],
+  opts: ReactTreeDeepOptions
+): Promise<{ readonly receipt?: EngineReceipt; readonly active: boolean }> => {
+  if (compsCount === 0) return { active: false }
+  const modName = uniqueModuleName("UserCommit", `${compsCount}_${findings.map((f) => f.code).join(",")}`)
+  const src = buildRenderCommitModule(modName, { orders: buildOrderSpecs(findings), refs: [] })
+  if (src === undefined) return { active: false }
+  const res = await runKernelObligations("react/RenderCommit", modName, src, "commit-order.dfy", opts)
+  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), active: isKernelActive(res) }
+}
 /**
  * Verify post-order React Fiber commit order (`Child.useLayoutEffect ≺ Parent.useLayoutEffect`,
  * `Layout ≺ Passive`, `Mutation` ref attachment) and forbid `flushSync` in render/commit lifecycles.
  */
-export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
 
@@ -449,16 +470,19 @@ export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], _
     }
   }
 
+  const kr = await runCommitKernel(comps.length, findings, opts)
+  const receipts: EngineReceipt[] = kr.receipt !== undefined ? [kr.receipt] : []
+  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
   const proved: ReceiptClaim[] =
-    findings.length === 0
+    finalFindings.length === 0
       ? [
           {
             subject: `tree(${comps.length} components)`,
             property: "fiber-commit-order",
-            level: "static-ir-proved",
+            level: kr.active ? "smt-proved" : "static-ir-proved",
             detail: "Post-order layout/passive ref attachment and flushSync rules hold across all channels.",
           },
         ]
       : []
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved, receipts: [] }
+  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
 }

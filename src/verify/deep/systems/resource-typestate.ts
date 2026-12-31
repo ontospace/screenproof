@@ -1,6 +1,19 @@
-// lemmascript-exempt(io-adapter): Exception-aware resource typestate, Transferable detach ownership, and SharedArrayBuffer JSMM verifier.
+// lemmascript-exempt(io-adapter): CFG fixed-point resource typestate verifier over {Uninit, Live, Released, Detached, Leaked}, Transferables, and SharedArrayBuffer JSMM.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
+import {
+  analyzeCfgFindings,
+  type CfgGraph,
+  type CfgNode,
+  type CfgOp,
+  type EdgeKind,
+  type ResourceKind,
+  type ResourceMeta,
+  type ResourceTypestateFinding,
+  type ResourceTypestateFindingCode,
+} from "./resource-typestate-cfg"
+
+export type { ResourceTypestateFinding, ResourceTypestateFindingCode }
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -14,25 +27,6 @@ export interface ResourceTypestateInput {
   readonly sourceFile?: TsSourceFile
   readonly isWorker?: boolean
 }
-
-export type ResourceTypestateFindingCode =
-  | "resource-leak-early-return"
-  | "resource-leak-throw-path"
-  | "resource-leak-missing-cleanup"
-  | "resource-leak-use-effect"
-  | "transferable-use-after-detach"
-  | "sab-wait-on-main-thread"
-  | "sab-non-atomic-shared-write"
-
-export interface ResourceTypestateFinding {
-  readonly code: ResourceTypestateFindingCode
-  readonly severity: "error" | "warning"
-  readonly line: number
-  readonly resource: string
-  readonly message: string
-  readonly counterexample?: string
-}
-
 export interface ResourceTypestateReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
@@ -41,115 +35,76 @@ export interface ResourceTypestateReport {
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
-type ResourceKind = "objectURL" | "observer" | "mediaStream" | "mediaTrack" | "gpuResource" | "audioContext" | "socket" | "streamReader"
-interface ResourceEntry {
-  readonly kind: ResourceKind
-  readonly line: number
-  readonly derivedFrom?: string
-  released: boolean
-  returnedOrEscaped: boolean
-}
-interface TransferEntry {
-  readonly line: number
-  detached: boolean
-  detachedAtLine?: number
-}
-
 const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
     surface: "Dynamic aliasing and cross-module resource lifetimes",
-    reason: "Intra-module exception-aware typestate tracks local bindings, derived tracks, and local helper summaries.",
+    reason: "Intra-module CFG fixed-point typestate tracks local bindings, branches, loops, try/catch/finally, derived tracks, and helper summaries.",
     mitigation: "Avoid escaping unowned handles through untyped collections or global singletons.",
   },
 ]
-
+const CALL_ACQUIRE: Readonly<Record<string, ResourceKind>> = {
+  createObjectURL: "objectURL",
+  getUserMedia: "mediaStream",
+  getDisplayMedia: "mediaStream",
+  createBuffer: "gpuResource",
+  createTexture: "gpuResource",
+  getReader: "streamReader",
+}
+const CTOR_ACQUIRE: Readonly<Record<string, ResourceKind>> = {
+  ResizeObserver: "observer",
+  IntersectionObserver: "observer",
+  MutationObserver: "observer",
+  AudioContext: "audioContext",
+  webkitAudioContext: "audioContext",
+  WebSocket: "socket",
+  EventSource: "socket",
+}
+const RELEASE_METHODS = new Set(["disconnect", "destroy", "close", "releaseLock", "stop"])
+const TRACK_METHODS = new Set(["getTracks", "getVideoTracks", "getAudioTracks"])
+const BUFFER_CTORS = new Set(["ArrayBuffer", "Uint8Array", "Int32Array", "Float32Array", "Float64Array"])
 const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
 const detectAcquire = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): ResourceKind | undefined => {
   const inner = ts.isAwaitExpression(expr) ? expr.expression : expr
   if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
-    const obj = inner.expression.expression.getText(sf)
-    const m = inner.expression.name.text
-    if (obj === "URL" && m === "createObjectURL") return "objectURL"
-    if (m === "getUserMedia" || m === "getDisplayMedia") return "mediaStream"
-    if (m === "createBuffer" || m === "createTexture") return "gpuResource"
-    if (m === "getReader") return "streamReader"
+    const kind = CALL_ACQUIRE[inner.expression.name.text]
+    const isObjUrl = inner.expression.name.text !== "createObjectURL" || inner.expression.expression.getText(sf) === "URL"
+    return isObjUrl ? kind : undefined
   }
-  if (ts.isNewExpression(inner)) {
-    const name = inner.expression.getText(sf)
-    if (name === "ResizeObserver" || name === "IntersectionObserver" || name === "MutationObserver") return "observer"
-    if (name === "AudioContext" || name === "webkitAudioContext") return "audioContext"
-    if (name === "WebSocket" || name === "EventSource") return "socket"
-  }
-  return undefined
+  return ts.isNewExpression(inner) ? CTOR_ACQUIRE[inner.expression.getText(sf)] : undefined
 }
 
 const isDerivedTracks = (ts: TsModule, expr: TsExpression): string | undefined => {
   if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) return undefined
-  const m = expr.expression.name.text
-  return (m === "getTracks" || m === "getVideoTracks" || m === "getAudioTracks") && ts.isIdentifier(expr.expression.expression) ? expr.expression.expression.text : undefined
+  return TRACK_METHODS.has(expr.expression.name.text) && ts.isIdentifier(expr.expression.expression) ? expr.expression.expression.text : undefined
+}
+
+const addReleaseCall = (ts: TsModule, sf: TsSourceFile, n: import("typescript").CallExpression, helperReleases: ReadonlyMap<string, number>, out: Set<string>): void => {
+  if (ts.isIdentifier(n.expression)) {
+    const idx = helperReleases.get(n.expression.text)
+    const arg = idx !== undefined ? n.arguments[idx] : undefined
+    if (arg && ts.isIdentifier(arg)) out.add(arg.text)
+    return
+  }
+  if (!ts.isPropertyAccessExpression(n.expression)) return
+  const recv = n.expression.expression
+  const m = n.expression.name.text
+  if (m === "revokeObjectURL" && recv.getText(sf) === "URL" && n.arguments[0] && ts.isIdentifier(n.arguments[0])) out.add(n.arguments[0].text)
+  if (RELEASE_METHODS.has(m) && ts.isIdentifier(recv)) out.add(recv.text)
+  if (ts.isPropertyAccessExpression(recv) && ts.isIdentifier(recv.expression)) {
+    const isStopTracks = m === "stop" || (m === "forEach" && TRACK_METHODS.has(recv.name.text) && /\.\s*stop\s*\(/.test(n.arguments[0]?.getText(sf) ?? ""))
+    if (isStopTracks) out.add(recv.expression.text)
+  }
 }
 
 const collectReleasedVars = (ts: TsModule, sf: TsSourceFile, node: TsNode, helperReleases: ReadonlyMap<string, number>): ReadonlySet<string> => {
   const out = new Set<string>()
   const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) {
-      if (ts.isPropertyAccessExpression(n.expression)) {
-        const objText = n.expression.expression.getText(sf)
-        const m = n.expression.name.text
-        if (objText === "URL" && m === "revokeObjectURL" && n.arguments[0] && ts.isIdentifier(n.arguments[0])) out.add(n.arguments[0].text)
-        if ((m === "disconnect" || m === "destroy" || m === "close" || m === "releaseLock" || m === "stop") && ts.isIdentifier(n.expression.expression))
-          out.add(n.expression.expression.text)
-        if (m === "forEach" && ts.isPropertyAccessExpression(n.expression.expression)) {
-          const innerM = n.expression.expression.name.text
-          if (
-            (innerM === "getTracks" || innerM === "getVideoTracks" || innerM === "getAudioTracks") &&
-            ts.isIdentifier(n.expression.expression.expression) &&
-            /\.\s*stop\s*\(/.test(n.arguments[0]?.getText(sf) ?? "")
-          ) {
-            out.add(n.expression.expression.expression.text)
-          }
-        }
-        if (ts.isPropertyAccessExpression(n.expression.expression) && m === "stop" && ts.isIdentifier(n.expression.expression.expression))
-          out.add(n.expression.expression.expression.text)
-      } else if (ts.isIdentifier(n.expression)) {
-        const idx = helperReleases.get(n.expression.text)
-        if (idx !== undefined && n.arguments[idx] && ts.isIdentifier(n.arguments[idx]!)) out.add(n.arguments[idx]!.text)
-      }
-    }
+    if (ts.isCallExpression(n)) addReleaseCall(ts, sf, n, helperReleases, out)
     ts.forEachChild(n, visit)
   }
   visit(node)
   return out
-}
-
-const markReleased = (env: Map<string, ResourceEntry>, released: ReadonlySet<string>): void => {
-  for (const name of released) {
-    const entry = env.get(name)
-    if (entry) entry.released = true
-    for (const [k, v] of env) {
-      if (v.derivedFrom === name || (v.kind === "mediaTrack" && k === name)) {
-        v.released = true
-        if (v.derivedFrom && env.get(v.derivedFrom)) env.get(v.derivedFrom)!.released = true
-      }
-    }
-  }
-}
-
-const cloneEnv = (env: Map<string, ResourceEntry>): Map<string, ResourceEntry> => new Map([...env].map(([k, v]) => [k, { ...v }]))
-
-const hasAwaitOrThrowRisk = (ts: TsModule, node: TsNode): boolean => {
-  let found = false
-  const visit = (n: TsNode): void => {
-    if (found || ts.isFunctionLike(n)) return
-    if (ts.isAwaitExpression(n) || ts.isThrowStatement(n)) {
-      found = true
-      return
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(node)
-  return found
 }
 
 const collectHelperReleases = (ts: TsModule, sf: TsSourceFile): Map<string, number> => {
@@ -161,190 +116,262 @@ const collectHelperReleases = (ts: TsModule, sf: TsSourceFile): Map<string, numb
   }
   ts.forEachChild(sf, (s) => {
     if (ts.isFunctionDeclaration(s) && s.name && s.body) inspect(s.name.text, s.parameters, s.body)
-    if (ts.isVariableStatement(s)) {
-      for (const d of s.declarationList.declarations) {
-        if (ts.isIdentifier(d.name) && d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))) {
-          inspect(d.name.text, d.initializer.parameters, d.initializer.body)
-        }
-      }
+    if (!ts.isVariableStatement(s)) return
+    for (const d of s.declarationList.declarations) {
+      const init = d.initializer
+      if (ts.isIdentifier(d.name) && init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) inspect(d.name.text, init.parameters, init.body)
     }
   })
   return map
 }
 
-const analyzeResourceBlock = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  stmts: readonly TsStatement[],
-  env: Map<string, ResourceEntry>,
-  protectedVars: ReadonlySet<string>,
-  helperReleases: ReadonlyMap<string, number>,
-  findings: ResourceTypestateFinding[],
-  inUseEffect: boolean
-): { readonly returnedCleanupVars: ReadonlySet<string>; readonly terminated: boolean } => {
-  let returnedCleanupVars = new Set<string>()
-  let terminated = false
-  const emitLeak = (name: string, entry: ResourceEntry, code: ResourceTypestateFindingCode, detail: string): void => {
-    if (!findings.some((f) => f.line === entry.line && f.resource === name && f.code === code)) {
-      findings.push({ code, severity: "error", line: entry.line, resource: name, message: `${entry.kind} '${name}' acquired at line ${entry.line} leaks: ${detail}` })
-    }
-  }
-  const flagLive = (code: ResourceTypestateFindingCode, detail: string): void => {
-    for (const [k, v] of env) if (!v.released && !v.returnedOrEscaped && !protectedVars.has(k)) emitLeak(k, v, code, detail)
-  }
-
-  for (const stmt of stmts) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-        const kind = detectAcquire(ts, sf, decl.initializer)
-        if (kind) {
-          env.set(decl.name.text, { kind, line: lineOf(sf, decl), released: false, returnedOrEscaped: false })
-          continue
-        }
-        const srcStream = isDerivedTracks(ts, decl.initializer)
-        if (srcStream && env.has(srcStream))
-          env.set(decl.name.text, { kind: "mediaTrack", line: lineOf(sf, decl), derivedFrom: srcStream, released: false, returnedOrEscaped: false })
-        if (ts.isAwaitExpression(decl.initializer)) flagLive("resource-leak-throw-path", `await at line ${lineOf(sf, decl)} may throw before release`)
-      }
-    } else if (ts.isExpressionStatement(stmt)) {
-      markReleased(env, collectReleasedVars(ts, sf, stmt.expression, helperReleases))
-      if (hasAwaitOrThrowRisk(ts, stmt.expression)) flagLive("resource-leak-throw-path", `await/throw at line ${lineOf(sf, stmt)} may throw before release`)
-    } else if (ts.isTryStatement(stmt)) {
-      const localProt = new Set(protectedVars)
-      if (stmt.finallyBlock) for (const r of collectReleasedVars(ts, sf, stmt.finallyBlock, helperReleases)) localProt.add(r)
-      if (stmt.catchClause) for (const r of collectReleasedVars(ts, sf, stmt.catchClause.block, helperReleases)) localProt.add(r)
-      analyzeResourceBlock(ts, sf, stmt.tryBlock.statements, env, localProt, helperReleases, findings, inUseEffect)
-      if (stmt.finallyBlock) markReleased(env, collectReleasedVars(ts, sf, stmt.finallyBlock, helperReleases))
-    } else if (ts.isIfStatement(stmt)) {
-      const thenEnv = cloneEnv(env)
-      const elseEnv = cloneEnv(env)
-      const thenRes = analyzeResourceBlock(
-        ts,
-        sf,
-        ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement],
-        thenEnv,
-        protectedVars,
-        helperReleases,
-        findings,
-        inUseEffect
-      )
-      const elseRes = stmt.elseStatement
-        ? analyzeResourceBlock(
-            ts,
-            sf,
-            ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement],
-            elseEnv,
-            protectedVars,
-            helperReleases,
-            findings,
-            inUseEffect
-          )
-        : { returnedCleanupVars: new Set<string>(), terminated: false }
-      for (const [k, v] of env) {
-        if (
-          (thenRes.terminated || (thenEnv.get(k)?.released ?? false)) &&
-          (elseRes.terminated || (elseEnv.get(k)?.released ?? false)) &&
-          !(thenRes.terminated && elseRes.terminated)
-        )
-          v.released = true
-      }
-    } else if (ts.isReturnStatement(stmt)) {
-      terminated = true
-      if (stmt.expression && ts.isIdentifier(stmt.expression) && env.get(stmt.expression.text)) env.get(stmt.expression.text)!.returnedOrEscaped = true
-      else if (stmt.expression && (ts.isArrowFunction(stmt.expression) || ts.isFunctionExpression(stmt.expression))) {
-        returnedCleanupVars = new Set(collectReleasedVars(ts, sf, stmt.expression.body, helperReleases))
-        markReleased(env, returnedCleanupVars)
-      } else flagLive(inUseEffect ? "resource-leak-use-effect" : "resource-leak-early-return", `early return at line ${lineOf(sf, stmt)} skips release`)
-    } else if (ts.isThrowStatement(stmt)) {
-      terminated = true
-      flagLive("resource-leak-throw-path", `throw at line ${lineOf(sf, stmt)} skips release`)
-    }
-  }
-  return { returnedCleanupVars, terminated }
+const pushIdentNames = (ts: TsModule, arr: import("typescript").ArrayLiteralExpression, out: string[]): void => {
+  for (const el of arr.elements) if (ts.isIdentifier(el)) out.push(el.text)
 }
 
-const findDetachedUses = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  stmts: readonly TsStatement[],
-  findings: ResourceTypestateFinding[],
-  transfers: Map<string, TransferEntry> = new Map()
-): void => {
-  const checkUse = (n: TsNode): void => {
-    if (ts.isIdentifier(n)) {
-      const tr = transfers.get(n.text)
-      if (!tr?.detached || (ts.isVariableDeclaration(n.parent) && n.parent.name === n)) return
-      if (ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) return
-      const line = lineOf(sf, n)
-      if (!findings.some((f) => f.line === line && f.resource === n.text && f.code === "transferable-use-after-detach")) {
-        findings.push({
-          code: "transferable-use-after-detach",
-          severity: "error",
-          line,
-          resource: n.text,
-          message: `Transferable '${n.text}' is used at line ${line} after being detached at line ${tr.detachedAtLine}.`,
-          counterexample: `line ${tr.detachedAtLine} transfer -> line ${line} use`,
-        })
-      }
+const extractTransferList = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression): string[] => {
+  const arg = call.arguments[1]
+  if (!arg) return []
+  const isPost = ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "postMessage"
+  const isClone = ts.isIdentifier(call.expression) && call.expression.text === "structuredClone"
+  if (!isPost && !isClone) return []
+  const out: string[] = []
+  if (isPost && ts.isArrayLiteralExpression(arg)) pushIdentNames(ts, arg, out)
+  if (ts.isObjectLiteralExpression(arg)) {
+    const tp = arg.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf) === "transfer")
+    if (tp && ts.isPropertyAssignment(tp) && ts.isArrayLiteralExpression(tp.initializer)) pushIdentNames(ts, tp.initializer, out)
+  }
+  return out
+}
+
+const collectUses = (ts: TsModule, node: TsNode, tracked: ReadonlySet<string>): string[] => {
+  const out: string[] = []
+  const visit = (n: TsNode): void => {
+    if (ts.isIdentifier(n) && tracked.has(n.text)) {
+      if (!isWriteTarget(ts, n)) out.push(n.text)
       return
     }
-    ts.forEachChild(n, checkUse)
+    ts.forEachChild(n, visit)
   }
-  const extractTransferList = (call: import("typescript").CallExpression): string[] => {
-    const names: string[] = []
-    const arg = call.arguments[1]
-    if (!arg) return names
-    const isPost = ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "postMessage"
-    const isClone = ts.isIdentifier(call.expression) && call.expression.text === "structuredClone"
-    if (isPost && ts.isArrayLiteralExpression(arg)) for (const el of arg.elements) if (ts.isIdentifier(el)) names.push(el.text)
-    if ((isPost || isClone) && ts.isObjectLiteralExpression(arg)) {
-      const tp = arg.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf) === "transfer")
-      if (tp && ts.isPropertyAssignment(tp) && ts.isArrayLiteralExpression(tp.initializer)) for (const el of tp.initializer.elements) if (ts.isIdentifier(el)) names.push(el.text)
-    }
-    return names
-  }
-  const applyTransferCall = (call: import("typescript").CallExpression, stmtLine: number): boolean => {
-    const list = extractTransferList(call)
-    if (list.length === 0) return false
-    for (const name of list) {
-      if (transfers.get(name)?.detached) checkUse(call)
-      transfers.set(name, { line: transfers.get(name)?.line ?? stmtLine, detached: true, detachedAtLine: stmtLine })
-    }
-    return true
-  }
-  for (const stmt of stmts) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const d of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name) || !d.initializer) continue
-        if (ts.isCallExpression(d.initializer) && applyTransferCall(d.initializer, lineOf(sf, stmt))) continue
-        checkUse(d.initializer)
-        if (ts.isNewExpression(d.initializer) && /^(ArrayBuffer|Uint8Array|Int32Array|Float32Array|Float64Array)$/.test(d.initializer.expression.getText(sf))) {
-          transfers.set(d.name.text, { line: lineOf(sf, d), detached: false })
-        }
-      }
-    } else if (ts.isExpressionStatement(stmt)) {
-      if (ts.isBinaryExpression(stmt.expression) && stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(stmt.expression.left)) {
-        checkUse(stmt.expression.right)
-        transfers.set(stmt.expression.left.text, { line: lineOf(sf, stmt), detached: false })
-      } else if (!(ts.isCallExpression(stmt.expression) && applyTransferCall(stmt.expression, lineOf(sf, stmt)))) checkUse(stmt.expression)
-    } else if (ts.isReturnStatement(stmt) && stmt.expression) checkUse(stmt.expression)
-    else if (ts.isIfStatement(stmt)) {
-      checkUse(stmt.expression)
-      const thenTr = new Map([...transfers].map(([k, v]) => [k, { ...v }]))
-      const elseTr = new Map([...transfers].map(([k, v]) => [k, { ...v }]))
-      findDetachedUses(ts, sf, ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement], findings, thenTr)
-      if (stmt.elseStatement) findDetachedUses(ts, sf, ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement], findings, elseTr)
-      for (const branch of [thenTr, elseTr]) {
-        for (const [k, v] of branch) {
-          if (v.detached && !transfers.get(k)?.detached) transfers.set(k, { ...v })
-        }
-      }
-    } else if (ts.isBlock(stmt)) findDetachedUses(ts, sf, stmt.statements, findings, transfers)
-  }
+  visit(node)
+  return out
 }
 
-/** Verify browser resource typestate, Transferable detach ownership, and SharedArrayBuffer concurrency rules. */
+const hasAwaitIn = (ts: TsModule, node: TsNode): boolean => {
+  let found = false
+  const visit = (n: TsNode): void => {
+    if (found || ts.isFunctionLike(n)) return
+    if (ts.isAwaitExpression(n)) found = true
+    else ts.forEachChild(n, visit)
+  }
+  visit(node)
+  return found
+}
+
+const isReleaseOp = (op: CfgOp): op is { readonly kind: "release"; readonly name: string; readonly line: number } => op.kind === "release"
+const isLoopStmt = (ts: TsModule, s: TsStatement): s is import("typescript").IterationStatement =>
+  new Set([ts.SyntaxKind.ForStatement, ts.SyntaxKind.ForOfStatement, ts.SyntaxKind.ForInStatement, ts.SyntaxKind.WhileStatement, ts.SyntaxKind.DoStatement]).has(s.kind)
+const isWriteTarget = (ts: TsModule, n: TsNode): boolean => {
+  if (ts.isVariableDeclaration(n.parent)) return n.parent.name === n
+  return ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+}
+
+const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[], helperReleases: ReadonlyMap<string, number>, inUseEffect: boolean): CfgGraph => {
+  const nodes: CfgNode[] = []
+  const resources = new Map<string, ResourceMeta>()
+  const detachNodes = new Map<string, { readonly nodeId: number; readonly line: number }>()
+  const trackedTransfers = new Set<string>()
+  const addNode = (line: number, label: string, ops: CfgOp[] = []): number => {
+    const id = nodes.length
+    nodes.push({ id, line, label, ops, succs: [] })
+    return id
+  }
+  const addEdge = (from: number, to: number, kind: EdgeKind = "seq"): void => {
+    if (!nodes[from]!.succs.some((e) => e.to === to && e.kind === kind)) nodes[from]!.succs.push({ to, kind })
+  }
+  const linkAll = (prev: readonly number[], to: number, kind: EdgeKind = "seq"): void => prev.forEach((p) => addEdge(p, to, kind))
+  const toStmts = (s: TsStatement): readonly TsStatement[] => (ts.isBlock(s) ? s.statements : [s])
+  const entryId = addNode(1, "entry")
+  const exitId = addNode(0, "exit")
+  const emitTransfers = (expr: TsExpression, line: number, ops: CfgOp[]): boolean => {
+    const list = ts.isCallExpression(expr) ? extractTransferList(ts, sf, expr) : []
+    list.forEach((name) => {
+      ops.push({ kind: "use", name, line }, { kind: "detach", name, line })
+      trackedTransfers.add(name)
+    })
+    return list.length > 0
+  }
+  const indexOne = (id: number, op: CfgOp): void => {
+    if (op.kind === "acquire") resources.set(op.name, { kind: op.resourceKind, line: op.line, nodeId: id })
+    if (op.kind === "derive") resources.set(op.name, { kind: "mediaTrack", line: op.line, nodeId: id, derivedFrom: op.from })
+    if (op.kind === "detach") detachNodes.set(op.name, { nodeId: id, line: op.line })
+  }
+  const indexNodeOps = (id: number, ops: readonly CfgOp[]): void => ops.forEach((op) => indexOne(id, op))
+  const lowerBlock = (list: readonly TsStatement[], prev: number[], throwTo: number, retTo: number): number[] =>
+    list.reduce((cur, st) => (cur.length === 0 ? cur : lowerStmt(st, cur, throwTo, retTo)), prev)
+  const lowerDecl = (d: import("typescript").VariableDeclaration, line: number, ops: CfgOp[]): { label?: string; hasThrow: boolean } => {
+    if (!ts.isIdentifier(d.name) || !d.initializer) return { hasThrow: false }
+    const name = d.name.text
+    const kind = detectAcquire(ts, sf, d.initializer)
+    if (kind !== undefined) {
+      ops.push({ kind: "acquire", name, resourceKind: kind, line })
+      return { label: `L${line} acquire(${name})`, hasThrow: false }
+    }
+    const src = isDerivedTracks(ts, d.initializer)
+    if (src !== undefined && resources.has(src)) {
+      ops.push({ kind: "derive", name, from: src, line })
+      return { hasThrow: false }
+    }
+    if (emitTransfers(d.initializer, line, ops)) return { hasThrow: false }
+    collectUses(ts, d.initializer, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    if (ts.isNewExpression(d.initializer) && BUFFER_CTORS.has(d.initializer.expression.getText(sf))) trackedTransfers.add(name)
+    const isAwait = ts.isAwaitExpression(d.initializer)
+    if (isAwait) ops.push({ kind: "may-throw", line })
+    return { hasThrow: isAwait }
+  }
+  const lowerVarStmt = (stmt: import("typescript").VariableStatement, cur: number[], throwTo: number): number[] => {
+    const line = lineOf(sf, stmt)
+    const ops: CfgOp[] = []
+    let label = `L${line} decl`
+    let hasThrow = false
+    for (const d of stmt.declarationList.declarations) {
+      const r = lowerDecl(d, line, ops)
+      if (r.label !== undefined) label = r.label
+      hasThrow = hasThrow || r.hasThrow
+    }
+    const id = addNode(line, label, ops)
+    indexNodeOps(id, ops)
+    linkAll(cur, id)
+    if (hasThrow) addEdge(id, throwTo, "throw")
+    return [id]
+  }
+  const lowerExprStmt = (stmt: import("typescript").ExpressionStatement, cur: number[], throwTo: number): number[] => {
+    const line = lineOf(sf, stmt)
+    const ops: CfgOp[] = []
+    const expr = stmt.expression
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
+      collectUses(ts, expr.right, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+      ops.push({ kind: "reinit", name: expr.left.text, line })
+    } else if (!emitTransfers(expr, line, ops)) collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    collectReleasedVars(ts, sf, expr, helperReleases).forEach((r) => ops.push({ kind: "release", name: r, line }))
+    const rels = ops.filter(isReleaseOp).map((o) => o.name)
+    const hasThrow = hasAwaitIn(ts, expr)
+    if (hasThrow) ops.push({ kind: "may-throw", line })
+    const id = addNode(line, rels.length > 0 ? `L${line} release(${rels.join(",")})` : `L${line} expr`, ops)
+    indexNodeOps(id, ops)
+    linkAll(cur, id)
+    if (hasThrow) addEdge(id, throwTo, "throw")
+    return [id]
+  }
+  const lowerTryStmt = (stmt: import("typescript").TryStatement, cur: number[], outerThrow: number, outerRet: number): number[] => {
+    const finId = stmt.finallyBlock ? addNode(lineOf(sf, stmt.finallyBlock), `L${lineOf(sf, stmt.finallyBlock)} finally`) : undefined
+    const catchId = stmt.catchClause ? addNode(lineOf(sf, stmt.catchClause), `L${lineOf(sf, stmt.catchClause)} catch`) : undefined
+    const afterTry = [...lowerBlock(stmt.tryBlock.statements, cur, catchId ?? finId ?? outerThrow, finId ?? outerRet)]
+    if (catchId !== undefined && stmt.catchClause !== undefined) afterTry.push(...lowerBlock(stmt.catchClause.block.statements, [catchId], finId ?? outerThrow, finId ?? outerRet))
+    if (finId === undefined || stmt.finallyBlock === undefined) return afterTry
+    linkAll(afterTry, finId)
+    const finExits = lowerBlock(stmt.finallyBlock.statements, [finId], outerThrow, outerRet)
+    if (nodes[finId]!.succs.length === 0) addEdge(finId, outerThrow, "throw")
+    return finExits
+  }
+  const lowerReturnStmt = (stmt: import("typescript").ReturnStatement, cur: number[], retTo: number): number[] => {
+    const line = lineOf(sf, stmt)
+    const ops: CfgOp[] = []
+    const expr = stmt.expression
+    if (expr && ts.isIdentifier(expr) && resources.has(expr.text)) ops.push({ kind: "escape", name: expr.text, line })
+    else if (expr && (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)))
+      ops.push({ kind: "cleanup", vars: [...collectReleasedVars(ts, sf, expr.body, helperReleases)], line })
+    else if (expr) collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    const id = addNode(line, `L${line} return`, ops)
+    linkAll(cur, id)
+    addEdge(id, retTo, "return")
+    return []
+  }
+  const lowerStmt = (stmt: TsStatement, cur: number[], throwTo: number, retTo: number): number[] => {
+    const line = lineOf(sf, stmt)
+    if (ts.isVariableStatement(stmt)) return lowerVarStmt(stmt, cur, throwTo)
+    if (ts.isExpressionStatement(stmt)) return lowerExprStmt(stmt, cur, throwTo)
+    if (ts.isTryStatement(stmt)) return lowerTryStmt(stmt, cur, throwTo, retTo)
+    if (ts.isIfStatement(stmt)) {
+      const condId = addNode(
+        line,
+        `L${line} if`,
+        collectUses(ts, stmt.expression, trackedTransfers).map((name): CfgOp => ({ kind: "use", name, line }))
+      )
+      linkAll(cur, condId)
+      return [
+        ...lowerBlock(toStmts(stmt.thenStatement), [condId], throwTo, retTo),
+        ...(stmt.elseStatement ? lowerBlock(toStmts(stmt.elseStatement), [condId], throwTo, retTo) : [condId]),
+      ]
+    }
+    if (isLoopStmt(ts, stmt)) {
+      const headId = addNode(line, `L${line} loop`)
+      linkAll(cur, headId)
+      linkAll(lowerBlock(toStmts(stmt.statement), [headId], throwTo, retTo), headId, "back")
+      return [headId]
+    }
+    if (ts.isReturnStatement(stmt)) return lowerReturnStmt(stmt, cur, retTo)
+    if (ts.isThrowStatement(stmt)) {
+      const id = addNode(line, `L${line} throw`, [{ kind: "may-throw", line }])
+      linkAll(cur, id)
+      addEdge(id, throwTo, "throw")
+      return []
+    }
+    return ts.isBlock(stmt) ? lowerBlock(stmt.statements, cur, throwTo, retTo) : cur
+  }
+  linkAll(lowerBlock(stmts, [entryId], exitId, exitId), exitId)
+  return { nodes, entryId, exitId, resources, detachNodes, inUseEffect }
+}
+
+const checkSabRules = (ts: TsModule, sf: TsSourceFile, isWorker: boolean, findings: ResourceTypestateFinding[]): void => {
+  const sabVars = new Set<string>()
+  const sharedViews = new Set<string>()
+  const atomicViews = new Set<string>()
+  const visit = (n: TsNode): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isNewExpression(n.initializer)) {
+      const ctor = n.initializer.expression.getText(sf)
+      const firstArg = n.initializer.arguments?.[0]
+      if (ctor === "SharedArrayBuffer") sabVars.add(n.name.text)
+      else if (firstArg && ts.isIdentifier(firstArg) && sabVars.has(firstArg.text)) sharedViews.add(n.name.text)
+    }
+    if (ts.isParameter(n) && ts.isIdentifier(n.name) && n.type?.getText(sf).includes("SharedArrayBuffer")) sabVars.add(n.name.text)
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.expression.getText(sf) === "Atomics") {
+      if (n.expression.name.text === "wait" && !isWorker)
+        findings.push({
+          code: "sab-wait-on-main-thread",
+          severity: "error",
+          line: lineOf(sf, n),
+          resource: "Atomics.wait",
+          message: `Atomics.wait() called on main thread at line ${lineOf(sf, n)} always throws TypeError.`,
+        })
+      if (n.arguments[0] && ts.isIdentifier(n.arguments[0])) atomicViews.add(n.arguments[0].text)
+    }
+    ts.forEachChild(n, visit)
+  }
+  const checkWrite = (n: TsNode): void => {
+    if (ts.isBinaryExpression(n) && isAssignKind(ts, n.operatorToken.kind) && ts.isElementAccessExpression(n.left) && ts.isIdentifier(n.left.expression)) {
+      const target = n.left.expression.text
+      if (sharedViews.has(target) || atomicViews.has(target))
+        findings.push({
+          code: "sab-non-atomic-shared-write",
+          severity: "error",
+          line: lineOf(sf, n),
+          resource: target,
+          message: `Non-atomic write to shared buffer view '${target}' at line ${lineOf(sf, n)} races with Atomics operations.`,
+        })
+    }
+    ts.forEachChild(n, checkWrite)
+  }
+  visit(sf)
+  checkWrite(sf)
+}
+
+const isUseEffectCall = (ts: TsModule, n: TsNode): n is import("typescript").CallExpression =>
+  ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "useEffect" && n.arguments[0] !== undefined
+const isAssignKind = (ts: TsModule, k: import("typescript").SyntaxKind): boolean =>
+  new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken]).has(k)
+
+/** Verify browser resource typestate via CFG fixed-point dataflow, Transferable detach ownership, and SharedArrayBuffer rules. */
 export const verifyResourceTypestate = async (input: ResourceTypestateInput): Promise<ResourceTypestateReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
@@ -353,84 +380,20 @@ export const verifyResourceTypestate = async (input: ResourceTypestateInput): Pr
   const findings: ResourceTypestateFinding[] = []
   const helperReleases = collectHelperReleases(ts, sf)
   const isWorker = input.isWorker ?? (/worker/i.test(fileName) || /\b(?:DedicatedWorkerGlobalScope|importScripts)\b/.test(input.source))
-  const sabVars = new Set<string>()
-  const sharedViews = new Set<string>()
-  const atomicViews = new Set<string>()
-
-  const checkFnBody = (stmts: readonly TsStatement[], inUseEffect: boolean): void => {
-    const env = new Map<string, ResourceEntry>()
-    const res = analyzeResourceBlock(ts, sf, stmts, env, new Set(), helperReleases, findings, inUseEffect)
-    if (!res.terminated || inUseEffect) {
-      for (const [k, v] of env) {
-        if (v.released || v.returnedOrEscaped || res.returnedCleanupVars.has(k)) continue
-        const code: ResourceTypestateFindingCode = inUseEffect ? "resource-leak-use-effect" : "resource-leak-missing-cleanup"
-        if (!findings.some((f) => f.line === v.line && f.resource === k && f.code === code)) {
-          findings.push({
-            code,
-            severity: "error",
-            line: v.line,
-            resource: k,
-            message: `${v.kind} '${k}' acquired at line ${v.line} is not released${inUseEffect ? " in useEffect cleanup" : " before function exit"}.`,
-          })
-        }
-      }
-    }
-    findDetachedUses(ts, sf, stmts, findings)
-  }
-
   const visit = (n: TsNode): void => {
-    if (
-      ts.isCallExpression(n) &&
-      ts.isIdentifier(n.expression) &&
-      n.expression.text === "useEffect" &&
-      n.arguments[0] &&
-      (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0])) &&
-      ts.isBlock(n.arguments[0].body)
-    ) {
-      checkFnBody(n.arguments[0].body.statements, true)
-      return
-    }
-    if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body)) checkFnBody(n.body.statements, false)
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isNewExpression(n.initializer)) {
-      const ctor = n.initializer.expression.getText(sf)
-      if (ctor === "SharedArrayBuffer") sabVars.add(n.name.text)
-      else if (n.initializer.arguments?.[0] && ts.isIdentifier(n.initializer.arguments[0]) && sabVars.has(n.initializer.arguments[0].text)) sharedViews.add(n.name.text)
-    }
-    if (ts.isParameter(n) && ts.isIdentifier(n.name) && n.type?.getText(sf).includes("SharedArrayBuffer")) sabVars.add(n.name.text)
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.expression.getText(sf) === "Atomics") {
-      if (n.expression.name.text === "wait" && !isWorker) {
-        findings.push({
-          code: "sab-wait-on-main-thread",
-          severity: "error",
-          line: lineOf(sf, n),
-          resource: "Atomics.wait",
-          message: `Atomics.wait() called on main thread at line ${lineOf(sf, n)} always throws TypeError.`,
-        })
+    if (isUseEffectCall(ts, n)) {
+      const cb = n.arguments[0]!
+      if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && ts.isBlock(cb.body)) {
+        analyzeCfgFindings(buildCfg(ts, sf, cb.body.statements, helperReleases, true), findings)
+        return
       }
-      if (n.arguments[0] && ts.isIdentifier(n.arguments[0])) atomicViews.add(n.arguments[0].text)
+    }
+    if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body)) {
+      analyzeCfgFindings(buildCfg(ts, sf, n.body.statements, helperReleases, false), findings)
     }
     ts.forEachChild(n, visit)
   }
   visit(sf)
-
-  const checkNonAtomic = (n: TsNode): void => {
-    if (ts.isBinaryExpression(n) && ts.isElementAccessExpression(n.left) && ts.isIdentifier(n.left.expression)) {
-      const target = n.left.expression.text
-      const isAssign =
-        n.operatorToken.kind === ts.SyntaxKind.EqualsToken || n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken || n.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken
-      if (isAssign && (sharedViews.has(target) || atomicViews.has(target))) {
-        findings.push({
-          code: "sab-non-atomic-shared-write",
-          severity: "error",
-          line: lineOf(sf, n),
-          resource: target,
-          message: `Non-atomic write to shared buffer view '${target}' at line ${lineOf(sf, n)} races with Atomics operations.`,
-        })
-      }
-    }
-    ts.forEachChild(n, checkNonAtomic)
-  }
-  checkNonAtomic(sf)
-
+  checkSabRules(ts, sf, isWorker, findings)
   return { ok: findings.every((f) => f.severity !== "error"), proofLevel: "static-ir-proved", findings, receipts: [], trustBoundary: TRUST_BOUNDARY }
 }

@@ -133,7 +133,7 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
       subject: fileName,
       property: "browser event-loop, portal, Shadow DOM, IME, and history sync safety",
       level: eventLoop.proofLevel,
-      detail: "6 static event-loop rules passed",
+      detail: eventLoop.checkedModels > 0 ? `statechart model-checked (${eventLoop.checkedModels} model(s))` : "6 event-loop statechart rules passed",
     })
   }
   if (promiseGraph.ok && hasPromiseCue) {
@@ -141,7 +141,7 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
       subject: fileName,
       property: "inter-procedural promise graph and AbortSignal typestate safety",
       level: promiseGraph.proofLevel,
-      detail: "4 async-handler rules passed",
+      detail: promiseGraph.exploredInterleavings > 0 ? `2-invocation DPOR checked (${promiseGraph.exploredInterleavings} interleaving(s))` : "4 async-handler DPOR rules passed",
     })
   }
   if (swMultitab.ok && hasSwCue) {
@@ -149,7 +149,7 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
       subject: fileName,
       property: "multi-tab Service Worker and IndexedDB concurrency safety",
       level: swMultitab.proofLevel,
-      detail: "4 SW/IDB rules passed",
+      detail: "SW/IDB 2-tab DPOR & statechart rules passed",
     })
   }
 

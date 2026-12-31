@@ -1,393 +1,413 @@
-// lemmascript-exempt(io-adapter): Code-extracted OAuth/OIDC/PKCE/WebAuthn static protocol guard verifier.
+// lemmascript-exempt(io-adapter): AST-extracted OAuth/OIDC/PKCE/WebAuthn protocol verifier with Z3 QF_UF Dolev-Yao attacker model.
 import type tsModule from "typescript"
-import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import type { ReceiptClaim } from "../../../receipt"
+import { getCachedAst, loadTypeScript } from "../../ast-utils"
+import {
+  all,
+  any,
+  evalFact,
+  finalizeAuthProtocolReport,
+  makeFact,
+  pushCallbackFacts,
+  pushWebAuthnFacts,
+  z3OptsFrom,
+  type AuthProtocolFinding,
+  type AuthProtocolOptions,
+  type AuthProtocolReport,
+  type AuthProtocolSource,
+  type ProtocolCheckFact,
+} from "./auth-protocol-z3"
+
+export type { AuthProtocolFinding, AuthProtocolFindingCode, AuthProtocolOptions, AuthProtocolReport, AuthProtocolSource, ProtocolCheckFact } from "./auth-protocol-z3"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
 type TsSourceFile = tsModule.SourceFile
 
-export interface AuthProtocolSource {
-  readonly path: string
-  readonly code: string
-  readonly sourceFile?: TsSourceFile
-}
-
-export interface AuthProtocolOptions {
-  readonly z3Path?: string
-  readonly timeoutMs?: number
-}
-
-export type AuthProtocolFindingCode =
-  | "auth/login-csrf"
-  | "auth/idp-mixup"
-  | "auth/pkce-downgrade"
-  | "auth/pkce-verifier-leak"
-  | "auth/popup-postmessage-wildcard"
-  | "auth/popup-message-unverified"
-  | "auth/webauthn-missing-origin"
-  | "auth/webauthn-missing-rpid"
-  | "auth/webauthn-challenge-replay"
-  | "auth/webauthn-missing-uv"
-
-export interface AuthProtocolFinding {
-  readonly code: AuthProtocolFindingCode
-  readonly severity: "error"
-  readonly location: string
-  readonly message: string
-  readonly trace: readonly string[]
-  readonly level: ProofLevel
-}
-
-export interface ProtocolCheckFact {
-  readonly id: string
-  readonly location: string
-  readonly violated: boolean
-  readonly code: AuthProtocolFindingCode
-  readonly message: string
-  readonly trace: readonly string[]
-  readonly property: string
-  readonly guardSymbol: string
-  readonly attackSymbol: string
-}
-
-export interface AuthProtocolReport {
-  readonly ok: boolean
-  readonly proofLevel: ProofLevel
-  readonly findings: readonly AuthProtocolFinding[]
-  readonly proved: readonly ReceiptClaim[]
-  readonly receipts: readonly VerificationReceipt[]
-  readonly trustBoundary: readonly TrustBoundaryItem[]
-}
-
-const STORED_STATE_RE =
-  /\b(?:sessionStorage|localStorage)\.getItem\s*\([^)]*state|cookies?\.(?:get|oauthState)|session\.oauthState|storedState|expectedState|getStoredState|getOAuthState/i
-const STATE_COMPARE_RE = /(?:===|!==|==|!=|timingSafeEqual)\s*(?:\([^)]*\)|[a-zA-Z_$][\w$.]*)/
-const STATE_EXPLICIT_EQ_RE =
-  /(?:state\s*(?:===|!==)\s*(?:stored|expected|session|saved|cookie|getStoredState|sessionStorage|localStorage)|(?:stored|expected|session|saved|cookie|getStoredState|sessionStorage|localStorage)[\w.()'"]*\s*(?:===|!==)\s*state|timingSafeEqual\s*\([^)]*state)/i
-const MULTI_IDP_RE =
-  /\b(?:providers|issuers|idpList|getProvider|OIDC_PROVIDERS)\b|\bprovider\s*(?:===|:)|\b(?:google|github|okta|azure|auth0)\b[\s\S]{0,120}\b(?:google|github|okta|azure|auth0)\b/i
-const ISSUER_BINDING_RE =
-  /\b(?:iss|issuer|expectedIssuer|stateEntry\.issuer|stored\.issuer|stored\.provider|expectedProvider)\s*(?:===|!==|==|!=)|\.issuer\b[\s\S]{0,40}===|bindStateToIssuer|stateRecord\.iss/i
-const SELF_ORIGIN_RE = /\b(?:origin|selfOrigin|window\.location\.origin|expectedOrigin|APP_ORIGIN|ALLOWED_ORIGIN)\b/
+const KNOWN_PROVIDERS = new Set(["google", "github", "okta", "azure", "auth0"])
+const MULTI_IDP_NAMES = new Set(["providers", "issuers", "idplist", "getprovider", "oidc_providers"])
+const ORIGIN_IDS = new Set(["origin", "selforigin", "expectedorigin", "app_origin", "allowed_origin"])
+const STORED_STATE_IDS = new Set(["storedstate", "expectedstate", "getstoredstate", "getoauthstate", "oauthstate"])
+const STORED_RECV_TOKENS = ["stored", "saved", "expected", "session"]
+const ISSUER_IDS = new Set(["iss", "issuer", "expectedissuer", "expectedprovider", "provider"])
+const CONSUME_IDS = new Set(["deletechallenge", "consumechallenge", "findanddelete", "removechallenge", "markchallengeused"])
+const OAUTH_FIELDS = new Set(["code", "access_token", "id_token", "oauth", "state", "token"])
+const QUERY_ROOTS = new Set(["query", "params", "searchparams"])
+const STORAGE_METHODS = new Set(["getItem", "get"])
 
 const lineAt = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
-const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, code: string, multiIdpApp: boolean, facts: ProtocolCheckFact[]): void => {
-  const readsCode = /(?:params|searchParams|query|url\.searchParams)\.get\s*\(\s*["']code["']\s*\)|\bquery\.code\b/.test(code)
-  const readsState = /(?:params|searchParams|query|url\.searchParams)\.get\s*\(\s*["']state["']\s*\)|\bquery\.state\b/.test(code)
-  if (!readsCode && !readsState) return
-
-  const hasStoredState = STORED_STATE_RE.test(code)
-  const comparesState = STATE_EXPLICIT_EQ_RE.test(code) || (hasStoredState && /state[\s\S]{0,80}(?:===|!==|timingSafeEqual)/.test(code) && STATE_COMPARE_RE.test(code))
-  const truthyOnlyState = /if\s*\(\s*!?\s*(?:state|params\.get\(["']state["']\)|searchParams\.get\(["']state["']\))\s*\)/.test(code)
-  const callbackViolated = readsCode && (!hasStoredState || !comparesState || (truthyOnlyState && !comparesState))
-
-  let loc = `${src.path}:1`
-  const findStateNode = (n: TsNode): void => {
-    if (loc !== `${src.path}:1`) return
-    if (ts.isCallExpression(n) && n.arguments.some((a) => ts.isStringLiteralLike(a) && a.text === "state")) loc = `${src.path}:${lineAt(sf, n)}`
-    else ts.forEachChild(n, findStateNode)
+const stripQuotes = (raw: string): string => raw.trim().replaceAll(/^["'`]|["'`]$/g, "")
+const lowerId = (text: string): string => text.trim().toLowerCase()
+const leafProp = (ts: TsModule, n: TsNode): string => (ts.isIdentifier(n) ? lowerId(n.text) : ts.isPropertyAccessExpression(n) ? lowerId(n.name.text) : "")
+const isEqToken = (ts: TsModule, k: tsModule.SyntaxKind): boolean =>
+  new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]).has(k)
+const findNode = (ts: TsModule, root: TsNode, pred: (n: TsNode) => boolean): TsNode | undefined => {
+  let hit: TsNode | undefined
+  const walk = (n: TsNode): void => {
+    if (hit !== undefined) return
+    if (pred(n)) hit = n
+    else ts.forEachChild(n, walk)
   }
-  findStateNode(sf)
-
-  facts.push({
-    id: `csrf:${src.path}`,
-    location: loc,
-    violated: callbackViolated,
-    code: "auth/login-csrf",
-    property: "oauth-login-csrf-state-binding",
-    guardSymbol: "state_bound_to_session",
-    attackSymbol: "login_csrf_reachable",
-    message: "OAuth callback reads 'state'/'code' without comparing 'state' against a session/cookie/sessionStorage-bound value.",
-    trace: [
-      "1. Attacker initiates OAuth flow and captures own (code_A, state_A) without completing callback",
-      `2. Victim browser navigates to callback URL at ${loc} with attacker's code_A and state_A`,
-      "3. Callback checks only truthiness/presence of 'state' without verifying equality to victim's stored state",
-      "4. Victim session is silently bound to Attacker's identity (Login CSRF)",
-    ],
-  })
-
-  if (multiIdpApp) {
-    const bindsIssuer = ISSUER_BINDING_RE.test(code)
-    facts.push({
-      id: `mixup:${src.path}`,
-      location: loc,
-      violated: !bindsIssuer,
-      code: "auth/idp-mixup",
-      property: "oidc-rfc9207-idp-mixup",
-      guardSymbol: "state_bound_to_issuer",
-      attackSymbol: "idp_mixup_reachable",
-      message: "Multi-provider OAuth/OIDC callback fails to bind 'state' to the initiating IdP 'issuer'/'iss' (RFC 9207 Mix-Up).",
-      trace: [
-        "1. Attacker operates malicious IdP_evil alongside honest IdP_honest in multi-provider app",
-        "2. Victim starts login against IdP_evil; IdP_evil redirects Victim to IdP_honest authorize endpoint",
-        `3. Callback at ${loc} receives code from IdP_honest without checking state->issuer / RFC 9207 'iss' binding`,
-        "4. App sends IdP_honest authorization code to IdP_evil token endpoint, leaking victim code",
-      ],
-    })
-  }
+  walk(root)
+  return hit
+}
+const hasNode = (ts: TsModule, root: TsNode, pred: (n: TsNode) => boolean): boolean => findNode(ts, root, pred) !== undefined
+const argTextMatch = (ts: TsModule, arg: tsModule.Expression | undefined, match: (t: string) => boolean): boolean =>
+  arg !== undefined && ts.isStringLiteralLike(arg) ? match(arg.text) : false
+const isParamGet = (ts: TsModule, n: TsNode, key: string): boolean => {
+  if (!ts.isCallExpression(n)) return false
+  if (!ts.isPropertyAccessExpression(n.expression)) return false
+  return all(
+    n.expression.name.text === "get",
+    argTextMatch(ts, n.arguments[0], (t) => t === key)
+  )
+}
+const isQueryProp = (ts: TsModule, n: TsNode, key: string): boolean =>
+  ts.isPropertyAccessExpression(n) ? all(n.name.text === key, QUERY_ROOTS.has(leafProp(ts, n.expression))) : false
+const paramSetVal = (ts: TsModule, n: TsNode, key: string): tsModule.Expression | undefined => {
+  if (!ts.isCallExpression(n)) return undefined
+  if (!ts.isPropertyAccessExpression(n.expression)) return undefined
+  return all(
+    n.expression.name.text === "set",
+    argTextMatch(ts, n.arguments[0], (t) => t === key)
+  )
+    ? n.arguments[1]
+    : undefined
+}
+const isStorageLookupCall = (ts: TsModule, n: TsNode): boolean => {
+  if (!ts.isCallExpression(n)) return false
+  if (!ts.isPropertyAccessExpression(n.expression)) return false
+  const recv = leafProp(ts, n.expression.expression)
+  const keyOk = argTextMatch(ts, n.arguments[0], (t) => lowerId(t).includes("state"))
+  return all(STORAGE_METHODS.has(n.expression.name.text), any(recv.includes("storage"), recv.includes("cookie")), keyOk)
+}
+const isStorageStateRead = (ts: TsModule, n: TsNode): boolean => any(STORED_STATE_IDS.has(leafProp(ts, n)), isStorageLookupCall(ts, n))
+const isStateExpr = (ts: TsModule, n: TsNode): boolean => any(leafProp(ts, n) === "state", isParamGet(ts, n, "state"), isQueryProp(ts, n, "state"))
+const isStoredStateProp = (ts: TsModule, n: TsNode): boolean => {
+  if (!ts.isPropertyAccessExpression(n)) return false
+  const recv = leafProp(ts, n.expression)
+  return all(
+    n.name.text === "state",
+    STORED_RECV_TOKENS.some((t) => recv.includes(t))
+  )
+}
+const isStoredStateExpr = (ts: TsModule, n: TsNode): boolean => any(isStorageStateRead(ts, n), isStoredStateProp(ts, n))
+const isTimingSafeEq = (ts: TsModule, n: TsNode): boolean =>
+  ts.isCallExpression(n)
+    ? all(
+        leafProp(ts, n.expression) === "timingsafeequal",
+        n.arguments.some((a) => isStateExpr(ts, a)),
+        n.arguments.some((a) => isStoredStateExpr(ts, a))
+      )
+    : false
+const isBinaryStateEq = (ts: TsModule, n: TsNode): boolean =>
+  ts.isBinaryExpression(n)
+    ? all(isEqToken(ts, n.operatorToken.kind), any(all(isStateExpr(ts, n.left), isStoredStateExpr(ts, n.right)), all(isStateExpr(ts, n.right), isStoredStateExpr(ts, n.left))))
+    : false
+const isStateCompared = (ts: TsModule, n: TsNode): boolean => any(isTimingSafeEq(ts, n), isBinaryStateEq(ts, n))
+const isIssuerExpr = (ts: TsModule, n: TsNode): boolean => any(ISSUER_IDS.has(leafProp(ts, n)), isParamGet(ts, n, "iss"), isParamGet(ts, n, "issuer"))
+const isIssuerBound = (ts: TsModule, n: TsNode): boolean => {
+  if (ts.isCallExpression(n)) return lowerId(leafProp(ts, n.expression)) === "bindstatetoissuer"
+  return ts.isBinaryExpression(n) ? all(isEqToken(ts, n.operatorToken.kind), isIssuerExpr(ts, n.left), isIssuerExpr(ts, n.right)) : false
+}
+const isWildcardOrigin = (ts: TsModule, arg: tsModule.Expression | undefined): boolean => (arg === undefined ? true : argTextMatch(ts, arg, (t) => t.trim() === "*"))
+const isPinnedOrigin = (ts: TsModule, sf: TsSourceFile, arg: tsModule.Expression | undefined): boolean => {
+  if (arg === undefined) return false
+  if (ts.isStringLiteralLike(arg)) return arg.text.startsWith("https://")
+  return ts.isIdentifier(arg) ? ORIGIN_IDS.has(lowerId(arg.text)) : any(ORIGIN_IDS.has(leafProp(ts, arg)), arg.getText(sf) === "window.location.origin")
 }
 
-const analyzePkce = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, code: string, facts: ProtocolCheckFact[]): void => {
-  const hasAuthReq = /response_type\s*=\s*code|searchParams\.set\s*\(\s*["']response_type["']\s*,\s*["']code["']\s*\)/.test(code)
-  if (hasAuthReq) {
-    const hasChallenge = /code_challenge/.test(code)
-    const plainMethod = /code_challenge_method["']?\s*[,=:]\s*["']?plain/i.test(code)
-    const hasS256 = /code_challenge_method["']?\s*[,=:]\s*["']?S256/i.test(code)
-    let loc = `${src.path}:1`
-    const rtIdx = code.indexOf("response_type")
-    if (rtIdx >= 0) loc = `${src.path}:${sf.getLineAndCharacterOfPosition(rtIdx).line + 1}`
+const recordProviderNode = (ts: TsModule, sf: TsSourceFile, n: TsNode, found: Set<string>): boolean => {
+  if (ts.isIdentifier(n)) return MULTI_IDP_NAMES.has(lowerId(n.text))
+  const key = ts.isPropertyAssignment(n) ? lowerId(stripQuotes(n.name.getText(sf))) : lowerId(stripQuotes(ts.isStringLiteralLike(n) ? n.text : ""))
+  if (KNOWN_PROVIDERS.has(key)) found.add(key)
+  return false
+}
+const detectProvidersInFile = (ts: TsModule, sf: TsSourceFile, found: Set<string>): boolean => {
+  let multi = false
+  const walk = (n: TsNode): void => {
+    if (recordProviderNode(ts, sf, n, found)) multi = true
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  return multi
+}
+const detectMultiIdpApp = (ts: TsModule, parsed: readonly { readonly sf: TsSourceFile }[]): boolean => {
+  const seen = new Set<string>()
+  return any(
+    parsed.some((p) => detectProvidersInFile(ts, p.sf, seen)),
+    seen.size >= 2
+  )
+}
 
-    facts.push({
-      id: `pkce:${src.path}`,
-      location: loc,
-      violated: !hasChallenge || plainMethod || !hasS256,
-      code: "auth/pkce-downgrade",
-      property: "oauth-pkce-s256-enforced",
-      guardSymbol: "pkce_s256_enforced",
-      attackSymbol: "pkce_downgrade_reachable",
-      message: plainMethod
-        ? "OAuth authorization request uses insecure PKCE 'plain' method instead of 'S256'."
-        : "OAuth 'response_type=code' authorization request omits PKCE 'code_challenge' with 'code_challenge_method=S256'.",
-      trace: [
+const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, multiIdpApp: boolean, facts: ProtocolCheckFact[]): void => {
+  const readsCode = hasNode(ts, sf, (n) => any(isParamGet(ts, n, "code"), isQueryProp(ts, n, "code")))
+  const stateNode = findNode(ts, sf, (n) => any(isParamGet(ts, n, "state"), isQueryProp(ts, n, "state")))
+  if (!any(readsCode, stateNode !== undefined)) return
+  const loc = `${src.path}:${stateNode !== undefined ? lineAt(sf, stateNode) : 1}`
+  const stateBound = readsCode
+    ? all(
+        hasNode(ts, sf, (n) => isStorageStateRead(ts, n)),
+        hasNode(ts, sf, (n) => isStateCompared(ts, n))
+      )
+    : true
+  pushCallbackFacts(
+    src,
+    loc,
+    stateBound,
+    multiIdpApp,
+    hasNode(ts, sf, (n) => isIssuerBound(ts, n)),
+    facts
+  )
+}
+
+const isAuthReqNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
+  const val = paramSetVal(ts, n, "response_type")
+  if (val !== undefined) return argTextMatch(ts, val, (t) => t === "code")
+  if (ts.isPropertyAssignment(n)) return all(stripQuotes(n.name.getText(sf)) === "response_type", stripQuotes(n.initializer.getText(sf)) === "code")
+  return ts.isStringLiteralLike(n) ? n.text.includes("response_type=code") : false
+}
+const readPkceProp = (ts: TsModule, sf: TsSourceFile, n: TsNode, state: { has: boolean; method: string }): void => {
+  if (!ts.isPropertyAssignment(n)) return
+  const key = stripQuotes(n.name.getText(sf))
+  state.has = state.has || key === "code_challenge"
+  if (key === "code_challenge_method") state.method = lowerId(stripQuotes(n.initializer.getText(sf)))
+}
+const readPkceNode = (ts: TsModule, sf: TsSourceFile, n: TsNode, state: { has: boolean; method: string }): void => {
+  if (paramSetVal(ts, n, "code_challenge") !== undefined) state.has = true
+  const mVal = paramSetVal(ts, n, "code_challenge_method")
+  if (mVal !== undefined) state.method = lowerId(stripQuotes(mVal.getText(sf)))
+  readPkceProp(ts, sf, n, state)
+}
+const extractPkce = (ts: TsModule, sf: TsSourceFile): { readonly has: boolean; readonly method: string } => {
+  const state = { has: false, method: "" }
+  const walk = (n: TsNode): void => {
+    readPkceNode(ts, sf, n, state)
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  return state
+}
+const isVerifierIdent = (ts: TsModule, n: TsNode): boolean => ts.isIdentifier(n) && lowerId(n.text).includes("code_verifier")
+const isVerifierPmLeak = (ts: TsModule, n: TsNode): boolean =>
+  ts.isCallExpression(n)
+    ? all(
+        leafProp(ts, n.expression) === "postmessage",
+        isWildcardOrigin(ts, n.arguments[1]),
+        hasNode(ts, n.arguments[0] ?? n, (c) => isVerifierIdent(ts, c))
+      )
+    : false
+const findVerifierLeak = (ts: TsModule, sf: TsSourceFile): { readonly node: TsNode; readonly viaPm: boolean } | undefined => {
+  const urlNode = findNode(ts, sf, (n) => any(paramSetVal(ts, n, "code_verifier") !== undefined, ts.isStringLiteralLike(n) && n.text.includes("code_verifier=")))
+  if (urlNode !== undefined) return { node: urlNode, viaPm: false }
+  const pmNode = findNode(ts, sf, (n) => isVerifierPmLeak(ts, n))
+  return pmNode !== undefined ? { node: pmNode, viaPm: true } : undefined
+}
+const analyzePkceAuth = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, facts: ProtocolCheckFact[]): void => {
+  const authNode = findNode(ts, sf, (n) => isAuthReqNode(ts, sf, n))
+  if (authNode === undefined) return
+  const pkce = extractPkce(ts, sf)
+  const loc = `${src.path}:${lineAt(sf, authNode)}`
+  const msg =
+    pkce.method === "plain"
+      ? "OAuth authorization request uses insecure PKCE 'plain' method instead of 'S256'."
+      : "OAuth 'response_type=code' authorization request omits PKCE 'code_challenge' with 'S256'."
+  facts.push(
+    makeFact(
+      `pkce:${src.path}`,
+      loc,
+      "auth/pkce-downgrade",
+      "oauth-pkce-s256-enforced",
+      "pkce_s256_enforced",
+      "pkce_downgrade_reachable",
+      all(pkce.has, pkce.method === "s256"),
+      msg,
+      [
         "1. Client constructs OAuth authorization request without S256 PKCE binding",
         "2. Network/deep-link/referrer attacker intercepts authorization code on redirect",
         `3. At ${loc}, attacker replays code at token endpoint without possessing cryptographic code_verifier`,
-        "4. Attacker exchanges stolen code for victim access token",
-      ],
-    })
-  }
-
-  const leakInUrl = /searchParams\.set\s*\(\s*["']code_verifier["']|[?&]code_verifier=|location\.href\s*=[^;\n]*code_verifier/.test(code)
-  const leakInWildcardPm = /postMessage\s*\([^)]*code_verifier[^)]*,\s*["']\*["']\s*\)/.test(code)
-  if (leakInUrl || leakInWildcardPm) {
-    let leakLoc = `${src.path}:1`
-    const cvIdx = code.indexOf("code_verifier")
-    if (cvIdx >= 0) leakLoc = `${src.path}:${sf.getLineAndCharacterOfPosition(cvIdx).line + 1}`
-    facts.push({
-      id: `verifier-leak:${src.path}`,
-      location: leakLoc,
-      violated: true,
-      code: "auth/pkce-verifier-leak",
-      property: "oauth-pkce-verifier-confidential",
-      guardSymbol: "verifier_confined",
-      attackSymbol: "verifier_leaked",
-      message: leakInWildcardPm
-        ? "PKCE 'code_verifier' is transmitted via wildcard postMessage(..., '*')."
-        : "PKCE 'code_verifier' is exposed in a URL query parameter or location redirect.",
-      trace: [
-        "1. Client stores or generates secret PKCE code_verifier",
-        `2. ${src.path} leaks code_verifier via ${leakInWildcardPm ? "wildcard postMessage('*')" : "URL query string"}`,
-        "3. Attacker window/referrer/log observer captures code_verifier",
-        "4. PKCE confidentiality is broken; intercepted auth code becomes exchangeable",
-      ],
-    })
-  }
-}
-
-const analyzePopupRelay = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, facts: ProtocolCheckFact[]): void => {
-  const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
-      const callee = n.expression.getText(sf)
-      const loc = `${src.path}:${lineAt(sf, n)}`
-      if (/window\.opener\??\.postMessage|opener\??\.postMessage/.test(callee)) {
-        const targetOrigin = n.arguments[1]?.getText(sf).trim() ?? ""
-        const isWildcard = targetOrigin === '"*"' || targetOrigin === "'*'" || targetOrigin === "`*`" || targetOrigin.length === 0
-        const pinned = !isWildcard && (SELF_ORIGIN_RE.test(targetOrigin) || /^["']https:\/\//.test(targetOrigin))
-        facts.push({
-          id: `opener:${loc}`,
-          location: loc,
-          violated: isWildcard || !pinned,
-          code: "auth/popup-postmessage-wildcard",
-          property: "popup-opener-origin-pinned",
-          guardSymbol: "opener_origin_pinned",
-          attackSymbol: "popup_relay_hijack",
-          message: `Popup OAuth relay calls '${callee}' with unpinned/wildcard targetOrigin '${targetOrigin || "(missing)"}'.`,
-          trace: [
-            "1. Attacker opens legitimate OAuth popup from evil.example via window.open()",
-            "2. Victim authenticates at IdP; IdP redirects popup back to app callback",
-            `3. Popup executes postMessage(oauthPayload, ${targetOrigin || '"*"'}) at ${loc}`,
-            "4. evil.example opener receives victim authorization code/token directly",
-          ],
-        })
-      } else if (n.expression.name.text === "addEventListener" && n.arguments[0]?.getText(sf).replaceAll(/["'`]/g, "") === "message") {
-        const handler = n.arguments[1]
-        if (handler) {
-          const hText = handler.getText(sf)
-          const handlesOAuth = /\b(?:code|access_token|id_token|oauth|state|token)\b/i.test(hText)
-          if (handlesOAuth) {
-            const checksOrigin = /\b[a-zA-Z_$][\w$]*\.origin\s*(?:===|!==)/.test(hText)
-            const checksSource = /\b[a-zA-Z_$][\w$]*\.source\s*(?:===|!==)/.test(hText)
-            facts.push({
-              id: `msg-listener:${loc}`,
-              location: loc,
-              violated: !(checksOrigin && checksSource),
-              code: "auth/popup-message-unverified",
-              property: "popup-message-source-and-origin",
-              guardSymbol: "listener_checks_source_and_origin",
-              attackSymbol: "popup_message_injection",
-              message: `OAuth 'message' listener at ${loc} must verify BOTH event.origin === selfOrigin AND event.source === popupRef.`,
-              trace: [
-                "1. Attacker embeds or opens app window and waits for OAuth popup flow",
-                `2. Attacker sends forged postMessage({ code: attackerCode }) to listener at ${loc}`,
-                `3. Listener skips ${!checksOrigin && !checksSource ? "origin and source" : !checksOrigin ? "origin" : "source"} verification`,
-                "4. App accepts forged OAuth callback payload and hijacks victim session",
-              ],
-            })
-          }
-        }
-      }
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-}
-
-const analyzeWebAuthn = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, code: string, facts: ProtocolCheckFact[]): void => {
-  const usesSimpleWebAuthn = /\b(?:verifyAuthenticationResponse|verifyRegistrationResponse)\s*\(/.test(code)
-  const usesManualWebAuthn = /\b(?:clientDataJSON|authenticatorData)\b/.test(code) && /verify|assert|webauthn|passkey|stepUp|login/i.test(code)
-  if (!usesSimpleWebAuthn && !usesManualWebAuthn) return
-
-  let loc = `${src.path}:1`
-  const findCall = (n: TsNode): void => {
-    if (loc !== `${src.path}:1` && ts.isCallExpression(n)) return
-    if (ts.isCallExpression(n) && /verify(?:Authentication|Registration)Response/.test(n.expression.getText(sf))) loc = `${src.path}:${lineAt(sf, n)}`
-    ts.forEachChild(n, findCall)
-  }
-  findCall(sf)
-
-  const checksOrigin = /\b(?:expectedOrigin|clientData\.origin\s*(?:===|!==))\b/.test(code)
-  const checksRpId = /\b(?:expectedRPID|rpIdHash|expectedRpId)\b/.test(code)
-  const consumesChallenge =
-    /\b(?:deleteChallenge|consumeChallenge|findAndDelete|removeChallenge|markChallengeUsed|challenge\.used\s*=\s*true|consumed\s*=\s*true)\b|\.delete\s*\([^)]*challenge/i.test(
-      code
+        "4. Z3 Dolev-Yao model exchanges intercepted code for victim access token",
+      ]
     )
-  const isStepUp = /\b(?:stepUp|step_up|mfa|sudo|admin|reauth|verifyAuthenticationResponse|authenticatorData)\b/i.test(code)
-  const checksUv = /\brequireUserVerification\s*:\s*true\b|\buserVerified\b|\bflags\s*&\s*(?:0x0?4|4)\b/.test(code)
-
-  facts.push({
-    id: `webauthn-origin:${src.path}`,
-    location: loc,
-    violated: !checksOrigin,
-    code: "auth/webauthn-missing-origin",
-    property: "webauthn-origin-verified",
-    guardSymbol: "webauthn_checks_origin",
-    attackSymbol: "webauthn_origin_phish",
-    message: "WebAuthn Relying Party verification does not check expectedOrigin / clientDataJSON.origin.",
-    trace: [
-      "1. Attacker relays challenge to phishing origin evil.example",
-      `2. RP verifies assertion at ${loc} without checking expectedOrigin`,
-      "3. Phished assertion is accepted on honest RP",
-    ],
-  })
-  facts.push({
-    id: `webauthn-rpid:${src.path}`,
-    location: loc,
-    violated: !checksRpId,
-    code: "auth/webauthn-missing-rpid",
-    property: "webauthn-rpid-verified",
-    guardSymbol: "webauthn_checks_rpid",
-    attackSymbol: "webauthn_cross_rp_confusion",
-    message: "WebAuthn Relying Party verification does not check expectedRPID / rpIdHash.",
-    trace: [
-      "1. Attacker supplies assertion generated for sibling/different RP ID",
-      `2. RP verifies assertion at ${loc} without verifying rpIdHash`,
-      "3. Cross-RP assertion bypass succeeds",
-    ],
-  })
-  facts.push({
-    id: `webauthn-replay:${src.path}`,
-    location: loc,
-    violated: !consumesChallenge,
-    code: "auth/webauthn-challenge-replay",
-    property: "webauthn-single-use-challenge",
-    guardSymbol: "webauthn_consumes_challenge",
-    attackSymbol: "webauthn_replay_attack",
-    message: "WebAuthn Relying Party verification does not consume/delete the expected challenge after use (replay risk).",
-    trace: [
-      "1. Attacker intercepts a valid signed WebAuthn assertion",
-      `2. RP verifies at ${loc} without deleting or marking the challenge consumed`,
-      "3. Attacker replays the same assertion to mint another authenticated session",
-    ],
-  })
-  if (isStepUp) {
-    facts.push({
-      id: `webauthn-uv:${src.path}`,
-      location: loc,
-      violated: !checksUv,
-      code: "auth/webauthn-missing-uv",
-      property: "webauthn-user-verification",
-      guardSymbol: "webauthn_checks_uv",
-      attackSymbol: "webauthn_uv_bypass",
-      message: "WebAuthn step-up verification does not enforce user verification (requireUserVerification: true / UV flag 0x04).",
-      trace: [
-        "1. Attacker with temporary physical access taps authenticator without PIN/biometric",
-        `2. Step-up verification at ${loc} omits userVerified / requireUserVerification: true`,
-        "3. Sensitive step-up action succeeds without user verification",
-      ],
-    })
-  }
+  )
+}
+const analyzePkce = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, facts: ProtocolCheckFact[]): void => {
+  analyzePkceAuth(ts, src, sf, facts)
+  const leak = findVerifierLeak(ts, sf)
+  if (leak === undefined) return
+  const leakLoc = `${src.path}:${lineAt(sf, leak.node)}`
+  const chan = leak.viaPm ? "wildcard postMessage('*')" : "URL query string"
+  facts.push(
+    makeFact(
+      `verifier-leak:${src.path}`,
+      leakLoc,
+      "auth/pkce-verifier-leak",
+      "oauth-pkce-verifier-confidential",
+      "verifier_confined",
+      "verifier_leaked",
+      false,
+      `PKCE 'code_verifier' is exposed via ${chan}.`,
+      [
+        "1. Client generates secret PKCE code_verifier",
+        `2. ${leakLoc} leaks code_verifier over ${chan}`,
+        "3. Attacker window/referrer/log observer learns code_verifier",
+        "4. Z3 Dolev-Yao model breaks PKCE confidentiality; intercepted code becomes exchangeable",
+      ]
+    )
+  )
 }
 
-const detectMultiIdpApp = (sources: readonly AuthProtocolSource[]): boolean => {
-  const seenProviders = new Set<string>()
-  const providers = ["google", "github", "okta", "azure", "auth0"]
-  for (const s of sources) {
-    if (MULTI_IDP_RE.test(s.code)) return true
-    const lower = s.code.toLowerCase()
-    for (const p of providers) {
-      if (lower.includes(p)) seenProviders.add(p)
-    }
-    if (seenProviders.size >= 2) return true
+const isOpenerPm = (ts: TsModule, n: tsModule.CallExpression): boolean =>
+  ts.isPropertyAccessExpression(n.expression) ? all(n.expression.name.text === "postMessage", leafProp(ts, n.expression.expression) === "opener") : false
+const msgListenerHandler = (ts: TsModule, n: tsModule.CallExpression): tsModule.Expression | undefined => {
+  if (!ts.isPropertyAccessExpression(n.expression)) return undefined
+  return all(
+    n.expression.name.text === "addEventListener",
+    argTextMatch(ts, n.arguments[0], (t) => t === "message")
+  )
+    ? n.arguments[1]
+    : undefined
+}
+const checksEventProp = (ts: TsModule, handler: TsNode, prop: "origin" | "source"): boolean =>
+  hasNode(ts, handler, (n) => (ts.isBinaryExpression(n) ? all(isEqToken(ts, n.operatorToken.kind), any(leafProp(ts, n.left) === prop, leafProp(ts, n.right) === prop)) : false))
+const inspectPopupListener = (ts: TsModule, loc: string, handler: TsNode, facts: ProtocolCheckFact[]): void => {
+  if (!hasNode(ts, handler, (c) => ts.isIdentifier(c) && OAUTH_FIELDS.has(lowerId(c.text)))) return
+  const okOrigin = checksEventProp(ts, handler, "origin")
+  const okSource = checksEventProp(ts, handler, "source")
+  const missing = okOrigin ? "source" : okSource ? "origin" : "origin and source"
+  facts.push(
+    makeFact(
+      `msg-listener:${loc}`,
+      loc,
+      "auth/popup-message-unverified",
+      "popup-message-source-and-origin",
+      "listener_checks_source_and_origin",
+      "popup_message_injection",
+      all(okOrigin, okSource),
+      `OAuth 'message' listener at ${loc} must verify BOTH event.origin === selfOrigin AND event.source === popupRef.`,
+      [
+        "1. Attacker embeds or opens app window and waits for OAuth popup flow",
+        `2. Attacker sends forged postMessage({ code: attackerCode }) to listener at ${loc}`,
+        `3. Listener omits ${missing} verification`,
+        "4. Z3 Dolev-Yao model injects forged OAuth payload into victim session",
+      ]
+    )
+  )
+}
+const inspectPopupCall = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, n: tsModule.CallExpression, facts: ProtocolCheckFact[]): void => {
+  const loc = `${src.path}:${lineAt(sf, n)}`
+  if (isOpenerPm(ts, n)) {
+    const pinned = all(!isWildcardOrigin(ts, n.arguments[1]), isPinnedOrigin(ts, sf, n.arguments[1]))
+    const targetText = n.arguments[1]?.getText(sf).trim() ?? "(missing)"
+    facts.push(
+      makeFact(
+        `opener:${loc}`,
+        loc,
+        "auth/popup-postmessage-wildcard",
+        "popup-opener-origin-pinned",
+        "opener_origin_pinned",
+        "popup_relay_hijack",
+        pinned,
+        `Popup OAuth relay calls '${n.expression.getText(sf)}' with unpinned/wildcard targetOrigin '${targetText}'.`,
+        [
+          "1. Attacker opens legitimate OAuth popup from evil.example via window.open()",
+          "2. Victim authenticates at IdP; IdP redirects popup back to app callback",
+          `3. Popup executes postMessage(oauthPayload, ${targetText}) at ${loc}`,
+          "4. Z3 Dolev-Yao model delivers victim authorization code directly to evil.example",
+        ]
+      )
+    )
+    return
   }
-  return false
+  const handler = msgListenerHandler(ts, n)
+  if (handler !== undefined) inspectPopupListener(ts, loc, handler, facts)
+}
+const analyzePopupRelay = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, facts: ProtocolCheckFact[]): void => {
+  const walk = (n: TsNode): void => {
+    if (ts.isCallExpression(n)) inspectPopupCall(ts, src, sf, n, facts)
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
 }
 
-/** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with static AST/pattern guard checks and attack traces. */
-export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], _options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
+const isWebAuthnCall = (ts: TsModule, n: TsNode): boolean =>
+  ts.isCallExpression(n) ? new Set(["verifyauthenticationresponse", "verifyregistrationresponse"]).has(leafProp(ts, n.expression)) : false
+const isPropNamed = (ts: TsModule, sf: TsSourceFile, n: TsNode, target: string): boolean => {
+  if (ts.isPropertyAssignment(n)) return lowerId(stripQuotes(n.name.getText(sf))) === target
+  return ts.isShorthandPropertyAssignment(n) ? lowerId(n.name.text) === target : false
+}
+const findPropNode = (ts: TsModule, sf: TsSourceFile, root: TsNode, target: string): tsModule.PropertyAssignment | undefined => {
+  const hit = findNode(ts, root, (n) => isPropNamed(ts, sf, n, target))
+  if (hit === undefined) return undefined
+  return ts.isPropertyAssignment(hit)
+    ? hit
+    : ts.factory.createPropertyAssignment((hit as tsModule.ShorthandPropertyAssignment).name, (hit as tsModule.ShorthandPropertyAssignment).name)
+}
+const isUvCheckNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
+  if (ts.isIdentifier(n)) return lowerId(n.text) === "userverified"
+  return ts.isBinaryExpression(n) ? all(n.operatorToken.kind === ts.SyntaxKind.AmpersandToken, stripQuotes(n.right.getText(sf)) === "0x04") : false
+}
+const isChallengeConsumeCall = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
+  if (!ts.isCallExpression(n)) return false
+  const fn = lowerId(leafProp(ts, n.expression))
+  return any(
+    CONSUME_IDS.has(fn),
+    all(
+      fn === "delete",
+      n.arguments.some((a) => lowerId(a.getText(sf)).includes("challenge"))
+    )
+  )
+}
+const isChallengeUsedAssign = (ts: TsModule, n: TsNode): boolean =>
+  ts.isBinaryExpression(n) ? all(n.operatorToken.kind === ts.SyntaxKind.EqualsToken, lowerId(leafProp(ts, n.left)) === "used", n.right.kind === ts.SyntaxKind.TrueKeyword) : false
+const isManualWebAuthnId = (ts: TsModule, n: TsNode): boolean => ts.isIdentifier(n) && new Set(["clientDataJSON", "authenticatorData"]).has(n.text)
+const isOriginBinaryCheck = (ts: TsModule, n: TsNode): boolean => ts.isBinaryExpression(n) && leafProp(ts, n.left) === "origin"
+const isRpIdIdent = (ts: TsModule, n: TsNode): boolean => ts.isIdentifier(n) && lowerId(n.text) === "rpidhash"
+const waLocOf = (sf: TsSourceFile, src: AuthProtocolSource, call: TsNode | undefined): string => `${src.path}:${call !== undefined ? lineAt(sf, call) : 1}`
+const analyzeWebAuthn = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, facts: ProtocolCheckFact[]): void => {
+  const call = findNode(ts, sf, (n) => isWebAuthnCall(ts, n))
+  if (
+    !any(
+      call !== undefined,
+      hasNode(ts, sf, (n) => isManualWebAuthnId(ts, n))
+    )
+  )
+    return
+  const target = call ?? sf
+  const loc = waLocOf(sf, src, call)
+  const uvProp = findPropNode(ts, sf, target, "requireuserverification")
+  const okOrigin = any(
+    findPropNode(ts, sf, target, "expectedorigin") !== undefined,
+    hasNode(ts, sf, (n) => isOriginBinaryCheck(ts, n))
+  )
+  const okRpId = any(
+    findPropNode(ts, sf, target, "expectedrpid") !== undefined,
+    hasNode(ts, sf, (n) => isRpIdIdent(ts, n))
+  )
+  const okReplay = hasNode(ts, sf, (n) => any(isChallengeConsumeCall(ts, sf, n), isChallengeUsedAssign(ts, n)))
+  const okUv = any(
+    uvProp?.initializer.kind === ts.SyntaxKind.TrueKeyword,
+    hasNode(ts, sf, (n) => isUvCheckNode(ts, sf, n))
+  )
+  pushWebAuthnFacts(src.path, loc, okOrigin, okRpId, okReplay, okUv, facts)
+}
+
+/** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with AST extraction and Z3 QF_UF Dolev-Yao symbolic attacker checks. */
+export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const multiIdpApp = detectMultiIdpApp(sources)
+  const parsed = sources.map((src) => ({ src, sf: src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code) }))
+  const multiIdpApp = detectMultiIdpApp(ts, parsed)
   const facts: ProtocolCheckFact[] = []
-
-  for (const src of sources) {
-    const kind = src.path.endsWith(".tsx") || src.path.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-    const sf = src.sourceFile ?? ts.createSourceFile(src.path, src.code, ts.ScriptTarget.ES2024, true, kind)
-    analyzeOAuthCallback(ts, src, sf, src.code, multiIdpApp, facts)
-    analyzePkce(ts, src, sf, src.code, facts)
-    analyzePopupRelay(ts, src, sf, facts)
-    analyzeWebAuthn(ts, src, sf, src.code, facts)
-  }
-
+  parsed.forEach((item) => {
+    analyzeOAuthCallback(ts, item.src, item.sf, multiIdpApp, facts)
+    analyzePkce(ts, item.src, item.sf, facts)
+    analyzePopupRelay(ts, item.src, item.sf, facts)
+    analyzeWebAuthn(ts, item.src, item.sf, facts)
+  })
   const findings: AuthProtocolFinding[] = []
   const proved: ReceiptClaim[] = []
-  const level: ProofLevel = "static-ir-proved"
-
-  for (const fact of facts) {
-    if (fact.violated) {
-      findings.push({ code: fact.code, severity: "error", location: fact.location, message: fact.message, trace: fact.trace, level })
-    } else {
-      proved.push({ subject: fact.location, property: fact.property, level, detail: `${fact.guardSymbol} check present in static source analysis` })
-    }
-  }
-
-  const proofLevel: ProofLevel = "static-ir-proved"
-  const trustBoundary: readonly TrustBoundaryItem[] = [
-    {
-      surface: "IdP server implementation and cryptographic signature math",
-      reason: "Static protocol checks inspect client/RP guard patterns rather than executing a symbolic Dolev-Yao solver.",
-      mitigation: "Use audited OIDC/WebAuthn libraries and enforce TLS + HSTS.",
-    },
-  ]
-  const receiptFindings: ReceiptFinding[] = findings.map((f) => ({
-    severity: "error",
-    code: f.code,
-    location: f.location,
-    message: f.message,
-    level: f.level,
-    counterexample: f.trace.join(" -> "),
-  }))
-  const receipt = createReceipt({ target: "auth-protocol", proved, trustBoundary, findings: receiptFindings })
-  return { ok: findings.length === 0, proofLevel, findings, proved, receipts: [receipt], trustBoundary }
+  const z3Opts = z3OptsFrom(options)
+  const smtResults = await Promise.all(facts.map((fact) => evalFact(fact, z3Opts, findings, proved)))
+  return finalizeAuthProtocolReport(findings, proved, smtResults.every(Boolean) ? "smt-proved" : "static-ir-proved")
 }

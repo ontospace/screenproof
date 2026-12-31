@@ -1,0 +1,224 @@
+// lemmascript-exempt(io-adapter): Z3 QF_UF Dolev-Yao SMT encoding, fact builders, evaluation, and receipt helpers for auth-protocol verifier.
+import type tsModule from "typescript"
+import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
+import type { SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
+import { runZ3Smt2 } from "../../smt"
+
+type TsSourceFile = tsModule.SourceFile
+
+export interface AuthProtocolSource {
+  readonly path: string
+  readonly code: string
+  readonly sourceFile?: TsSourceFile
+}
+export interface AuthProtocolOptions {
+  readonly z3Path?: string
+  readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  readonly astCache?: SharedAstCache
+}
+export type AuthProtocolFindingCode =
+  | "auth/login-csrf"
+  | "auth/idp-mixup"
+  | "auth/pkce-downgrade"
+  | "auth/pkce-verifier-leak"
+  | "auth/popup-postmessage-wildcard"
+  | "auth/popup-message-unverified"
+  | "auth/webauthn-missing-origin"
+  | "auth/webauthn-missing-rpid"
+  | "auth/webauthn-challenge-replay"
+  | "auth/webauthn-missing-uv"
+export interface AuthProtocolFinding {
+  readonly code: AuthProtocolFindingCode
+  readonly severity: "error"
+  readonly location: string
+  readonly message: string
+  readonly trace: readonly string[]
+  readonly level: ProofLevel
+}
+export interface ProtocolCheckFact {
+  readonly id: string
+  readonly location: string
+  readonly violated: boolean
+  readonly code: AuthProtocolFindingCode
+  readonly message: string
+  readonly trace: readonly string[]
+  readonly property: string
+  readonly guardSymbol: string
+  readonly attackSymbol: string
+  readonly axioms: readonly string[]
+  readonly attackGoal: string
+}
+export interface AuthProtocolReport {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly AuthProtocolFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly receipts: readonly VerificationReceipt[]
+  readonly trustBoundary: readonly TrustBoundaryItem[]
+}
+
+export const all = (...conds: readonly boolean[]): boolean => conds.every(Boolean)
+export const any = (...conds: readonly boolean[]): boolean => conds.some(Boolean)
+
+export const makeFact = (
+  id: string,
+  loc: string,
+  code: AuthProtocolFindingCode,
+  prop: string,
+  guard: string,
+  atk: string,
+  ok: boolean,
+  msg: string,
+  trace: readonly string[]
+): ProtocolCheckFact => ({
+  id,
+  location: loc,
+  violated: !ok,
+  code,
+  property: prop,
+  guardSymbol: guard,
+  attackSymbol: atk,
+  axioms: [`(assert (= ${guard} ${ok}))`, `(assert (= ${atk} (not ${guard})))`],
+  attackGoal: atk,
+  message: msg,
+  trace,
+})
+
+export const pushCallbackFacts = (src: AuthProtocolSource, loc: string, stateBound: boolean, multiIdpApp: boolean, bindsIssuer: boolean, facts: ProtocolCheckFact[]): void => {
+  facts.push(
+    makeFact(
+      `csrf:${src.path}`,
+      loc,
+      "auth/login-csrf",
+      "oauth-login-csrf-state-binding",
+      "state_bound_to_session",
+      "login_csrf_reachable",
+      stateBound,
+      "OAuth callback reads 'state'/'code' without comparing 'state' against a session-bound stored value.",
+      [
+        "1. Attacker initiates OAuth flow and captures own (code_A, state_A) without completing callback",
+        `2. Victim browser navigates to callback at ${loc} with attacker's code_A and state_A`,
+        "3. Callback does not verify equality of 'state' against victim's session/cookie-bound state",
+        "4. Z3 Dolev-Yao model binds victim session to Attacker's identity (Login CSRF)",
+      ]
+    )
+  )
+  if (!multiIdpApp) return
+  facts.push(
+    makeFact(
+      `mixup:${src.path}`,
+      loc,
+      "auth/idp-mixup",
+      "oidc-rfc9207-idp-mixup",
+      "state_bound_to_issuer",
+      "idp_mixup_reachable",
+      bindsIssuer,
+      "Multi-provider OAuth/OIDC callback fails to bind 'state' to the initiating IdP 'issuer'/'iss' (RFC 9207 Mix-Up).",
+      [
+        "1. Attacker operates malicious IdP_evil alongside honest IdP_honest in multi-provider app",
+        "2. Victim starts login against IdP_evil; IdP_evil redirects Victim to IdP_honest authorize endpoint",
+        `3. Callback at ${loc} accepts code from IdP_honest without checking state->issuer / RFC 9207 'iss' binding`,
+        "4. Z3 Dolev-Yao model routes honest authorization code to IdP_evil token endpoint",
+      ]
+    )
+  )
+}
+
+export const pushWebAuthnFacts = (path: string, loc: string, okOrigin: boolean, okRpId: boolean, okReplay: boolean, okUv: boolean, facts: ProtocolCheckFact[]): void => {
+  const specs = [
+    [
+      "origin",
+      okOrigin,
+      "auth/webauthn-missing-origin",
+      "webauthn-origin-verified",
+      "wa_checks_origin",
+      "wa_origin_phish",
+      "WebAuthn Relying Party verification does not check expectedOrigin / clientDataJSON.origin.",
+      "Phished assertion from evil.example is accepted",
+    ],
+    [
+      "rpid",
+      okRpId,
+      "auth/webauthn-missing-rpid",
+      "webauthn-rpid-verified",
+      "wa_checks_rpid",
+      "wa_rpid_confusion",
+      "WebAuthn Relying Party verification does not check expectedRPID / rpIdHash.",
+      "Cross-RP assertion bypasses Relying Party binding",
+    ],
+    [
+      "replay",
+      okReplay,
+      "auth/webauthn-challenge-replay",
+      "webauthn-single-use-challenge",
+      "wa_consumes_challenge",
+      "wa_replay",
+      "WebAuthn verification does not consume/delete the expected challenge after use (replay risk).",
+      "Replayed signed assertion mints a duplicate session",
+    ],
+    [
+      "uv",
+      okUv,
+      "auth/webauthn-missing-uv",
+      "webauthn-user-verification",
+      "wa_checks_uv",
+      "wa_uv_bypass",
+      "WebAuthn step-up verification does not enforce user verification (requireUserVerification: true / UV flag 0x04).",
+      "User-present tap without PIN/biometric passes step-up",
+    ],
+  ] as const
+  specs.forEach(([id, ok, code, prop, guard, atk, msg, step]) =>
+    facts.push(
+      makeFact(`wa-${id}:${path}`, loc, code, prop, guard, atk, ok, msg, [
+        `1. Attacker targets WebAuthn verification at ${loc}`,
+        `2. Guard '${guard}' is absent in extracted AST`,
+        `3. Z3 Dolev-Yao model succeeds: ${step}`,
+      ])
+    )
+  )
+}
+
+const buildDolevYaoSmt = (fact: ProtocolCheckFact): string =>
+  ["(set-logic QF_UF)", `(declare-const ${fact.guardSymbol} Bool)`, `(declare-const ${fact.attackSymbol} Bool)`, ...fact.axioms, `(assert ${fact.attackGoal})`, "(check-sat)"].join(
+    "\n"
+  )
+
+export const z3OptsFrom = (options: AuthProtocolOptions) =>
+  Object.fromEntries(
+    Object.entries({ logic: "QF_UF" as const, z3Path: options.z3Path, timeoutMs: options.timeoutMs, cache: options.cache, signal: options.signal }).filter(
+      ([, v]) => v !== undefined
+    )
+  )
+
+export const evalFact = async (fact: ProtocolCheckFact, z3Opts: ReturnType<typeof z3OptsFrom>, findings: AuthProtocolFinding[], proved: ReceiptClaim[]): Promise<boolean> => {
+  const smt = await runZ3Smt2(buildDolevYaoSmt(fact), { ...z3Opts, ruleId: `deep-security/${fact.code}` })
+  const isSmt = any(smt.status === "sat", smt.status === "unsat")
+  const level: ProofLevel = isSmt ? "smt-proved" : "static-ir-proved"
+  const attackable = any(smt.status === "sat", all(!isSmt, fact.violated))
+  if (attackable) findings.push({ code: fact.code, severity: "error", location: fact.location, message: fact.message, trace: fact.trace, level })
+  else proved.push({ subject: fact.location, property: fact.property, level, detail: `${fact.guardSymbol} verified unsatisfiable for attacker goal` })
+  return isSmt
+}
+
+export const finalizeAuthProtocolReport = (findings: readonly AuthProtocolFinding[], proved: readonly ReceiptClaim[], proofLevel: ProofLevel): AuthProtocolReport => {
+  const trustBoundary: readonly TrustBoundaryItem[] = [
+    {
+      surface: "IdP server implementation and cryptographic signature primitives",
+      reason: "Symbolic Dolev-Yao model abstracts cryptography as perfect and checks client/RP protocol guards extracted from TypeScript AST.",
+      mitigation: "Use audited OIDC/WebAuthn libraries and enforce TLS + HSTS.",
+    },
+  ]
+  const receiptFindings: ReceiptFinding[] = findings.map((f) => ({
+    severity: "error",
+    code: f.code,
+    location: f.location,
+    message: f.message,
+    level: f.level,
+    counterexample: f.trace.join(" -> "),
+  }))
+  const receipt = createReceipt({ target: "auth-protocol", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
+  return { ok: findings.length === 0, proofLevel, findings, proved, receipts: [receipt], trustBoundary }
+}

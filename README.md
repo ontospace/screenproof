@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="./assets/logo-light.png" />
-    <img alt="@ontoapp/screenproof" src="./assets/logo-light.png" width="276" height="72" />
+    <img alt="@ontoapp/screenproof" src="./assets/logo-light.png" width="420" height="97" />
   </picture>
 </p>
 

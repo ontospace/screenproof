@@ -1,6 +1,10 @@
 # Framework kernels
 
-Screenproof ships machine-checked Bayleaf Dafny contract kernels under `specs/frameworks/` alongside its TypeScript conformance checks. Each kernel models the core invariants of a supported UI framework and is tracked in [versions.json](../specs/frameworks/versions.json).
+Screenproof ships machine-checked Bayleaf Dafny contract kernels under `specs/frameworks/` alongside modular framework plugins under `src/frameworks/`. Each kernel models the core invariants of a supported UI framework and is tracked in [versions.json](../specs/frameworks/versions.json).
+
+## Framework plugins
+
+Each framework lives in one folder under `src/frameworks/<name>/` and registers a `FrameworkPlugin` in `src/frameworks/index.ts` (declaring its `kernels`, `rules`, fast `cue`, and `verify` entrypoint). Adding a new framework requires creating one plugin folder and adding one entry to `BUILTIN_FRAMEWORK_PLUGINS`—`kernel-compose.ts`, `catalog-extra.ts`, `deep-audit.ts`, and `auto-extract-audit.ts` discover plugins dynamically.
 
 ## Frameworks and modules
 
@@ -13,7 +17,7 @@ Screenproof ships machine-checked Bayleaf Dafny contract kernels under `specs/fr
 
 See [React](./react.md), [Expo and React Native](./expo.md), [Effect UI](./effect-ui.md), and [Exact contracts](./exact.md) for the runtime adapters and static checks for each framework.
 
-## How this compares to manual TLA+ workflows
+## Design properties
 
 - **In-repo contract specs.** Kernels live next to the TypeScript analyzers and test suites rather than in a separate modeling repository, so spec updates and code changes ship in the same pull request.
 - **Vacuity checks on every run.** Before calling the prover, [verify-framework-specs.ts](../scripts/verify-framework-specs.ts) runs `checkDafnyVacuity` to reject specs with zero obligations, `assume`, `{:axiom}`, bodyless declarations, `requires false`, `assert false`, or trivially true postconditions.

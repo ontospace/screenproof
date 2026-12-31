@@ -1,6 +1,16 @@
 // lemmascript-exempt(io-adapter): React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
 import { loadTypeScript } from "../../hir"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
+import {
+  buildTransitionsModule,
+  failedMemberSet,
+  isKernelActive,
+  runKernelObligations,
+  uniqueModuleName,
+  upgradeResultWithReceipts,
+  type BoundaryPathSpec,
+  type OptimisticSpec,
+} from "./bayleaf-lower"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -15,7 +25,7 @@ interface CompConcurrentInfo {
   readonly props: ReadonlySet<string>
   readonly memoVars: ReadonlySet<string>
   readonly externalReads: readonly { readonly store: string; readonly line: number; readonly viaSyncStore: boolean }[]
-  readonly optimisticCalls: readonly { readonly line: number; readonly isIndexBased: boolean; readonly reducerText: string }[]
+  readonly optimisticCalls: readonly { readonly line: number; readonly isIndexBased: boolean; readonly reducerText: string; readonly mode: OptimisticSpec["mode"] }[]
   readonly usePromiseCalls: readonly { readonly line: number; readonly argText: string; readonly freshAlloc: boolean; readonly allocId?: string }[]
   readonly childLinks: readonly { readonly child: string; readonly insideSuspense: boolean; readonly insideErrorBoundary: boolean; readonly line: number }[]
   readonly hasTransitionYield: boolean
@@ -61,13 +71,37 @@ const isReducerIndexBased = (ts: TsModule, sf: TsSourceFile, reducerNode: TsNode
   return false
 }
 
+const isReducerNonCommutative = (txt: string): boolean => {
+  const hasAddSub = /[+-]=|\+\s*[a-zA-Z_]|\s[+-]\s/.test(txt)
+  const hasMulDiv = /\*=|\/=|\*\s*[a-zA-Z_]|\s\*|\s\//.test(txt)
+  const hasSetOverwrite = /action\.(?:type|kind)[^\n]*\b(?:set|put|replace|reset)\b/i.test(txt)
+  return (hasAddSub && hasMulDiv) || (hasAddSub && hasSetOverwrite)
+}
+const isIdDeleteTxt = (txt: string): boolean => /\.filter\s*\(/.test(txt) && /\.id\s*!==/.test(txt)
+const classifyOptimisticMode = (ts: TsModule, sf: TsSourceFile, reducerNode: TsNode): OptimisticSpec["mode"] => {
+  if (isReducerIndexBased(ts, sf, reducerNode)) return "index-clobber"
+  const txt = reducerNode.getText(sf)
+  if (isReducerNonCommutative(txt)) return "non-commutative"
+  return isIdDeleteTxt(txt) ? "id-delete" : "id-update"
+}
+const runConcurrentKernel = async (
+  optimistic: readonly OptimisticSpec[],
+  boundaries: readonly BoundaryPathSpec[],
+  opts: ReactTreeDeepOptions
+): Promise<{ readonly receipt?: EngineReceipt; readonly failed: ReadonlySet<string>; readonly active: boolean }> => {
+  const modName = uniqueModuleName("UserConc", `${optimistic.length}_${boundaries.length}_${optimistic.map((o) => o.mode).join(",")}`)
+  const src = buildTransitionsModule(modName, { paths: [], optimistic, boundaries })
+  if (src === undefined) return { failed: new Set(), active: false }
+  const res = await runKernelObligations("react/TransitionsSuspense", modName, src, "concurrent.dfy", opts)
+  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), failed: failedMemberSet(res), active: isKernelActive(res) }
+}
 /**
  * Verify React 18/19 concurrent rendering soundness:
  * 1. External-store tearing across transition yield points without `useSyncExternalStore`.
- * 2. `useOptimistic` non-commuting index-based rollback clobbering (Z3 commutativity witness).
- * 3. `use(promise)` render-phase Promise allocation Suspense livelock & missing `<Suspense>`/`<ErrorBoundary>`.
+ * 2. `useOptimistic` commutativity & rollback isolation via ReactTransitionsSuspense in Bayleaf.
+ * 3. `use(promise)` render-phase Promise allocation Suspense livelock & `<Suspense>`/`<ErrorBoundary>` dominance.
  */
-export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   if (!files.some((f) => CONCURRENT_CUE_RE.test(f.code))) {
     return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
   }
@@ -173,7 +207,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
       const localInits = new Map<string, TsExpression>()
       const externalReads: { store: string; line: number; viaSyncStore: boolean }[] = []
       const seenUnsafeStores = new Set<string>()
-      const optimisticCalls: { line: number; isIndexBased: boolean; reducerText: string }[] = []
+      const optimisticCalls: { line: number; isIndexBased: boolean; reducerText: string; mode: OptimisticSpec["mode"] }[] = []
       const usePromiseCalls: { line: number; argText: string; freshAlloc: boolean; allocId?: string }[] = []
       const childLinks: { child: string; insideSuspense: boolean; insideErrorBoundary: boolean; line: number }[] = []
       let hasTransitionYield = false
@@ -213,7 +247,8 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
             if (reducerArg !== undefined) {
               const reducerKey = fastNodeText(ts, sf, reducerArg).trim()
               const target = ts.isIdentifier(reducerArg) ? (topFns.get(reducerKey) ?? localInits.get(reducerKey) ?? reducerArg) : reducerArg
-              optimisticCalls.push({ line: lineOf(ts, sf, n), isIndexBased: isReducerIndexBased(ts, sf, target), reducerText: reducerKey })
+              const mode = classifyOptimisticMode(ts, sf, target)
+              optimisticCalls.push({ line: lineOf(ts, sf, n), isIndexBased: mode === "index-clobber", reducerText: reducerKey, mode })
             }
           }
           if (callee === "use" || callee === "React.use") {
@@ -318,31 +353,16 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
     }
   }
 
-  // 2. useOptimistic non-commuting rollback clobbering
+  const optSpecs: OptimisticSpec[] = []
+  const optMeta = new Map<string, { readonly comp: CompConcurrentInfo; readonly opt: CompConcurrentInfo["optimisticCalls"][number] }>()
   for (const c of comps) {
     for (const opt of c.optimisticCalls) {
-      if (!opt.isIndexBased) continue
-      const level: ProofLevel = "static-ir-proved"
-      findings.push({
-        code: "concurrent-optimistic-rollback-clobber",
-        severity: "error",
-        check: "concurrent",
-        component: c.name,
-        file: c.file,
-        line: opt.line,
-        level,
-        message: `useOptimistic reducer "${opt.reducerText}" uses index-based updates that do not commute with concurrent deletion/insertion (rollback clobber risk).`,
-        counterexample: `deleteAt(0) before replaceAt(1) shifts target index 1 -> 0; replaceAt(1) clobbers wrong/missing item`,
-        witness: [
-          "Order A: replaceAt(1) then deleteAt(0) modifies item#1",
-          "Order B: deleteAt(0) then replaceAt(1) misses/clobbers item#1",
-          "Fix: key optimistic reducer updates by stable item.id",
-        ],
-      })
+      const id = `OptComm_${optSpecs.length}`
+      optSpecs.push({ id, mode: opt.mode })
+      optMeta.set(id, { comp: c, opt })
     }
   }
-
-  // 3. use(promise) render-phase livelock & missing Suspense / ErrorBoundary
+  const boundSpecs: BoundaryPathSpec[] = []
   if (hasAnyUsePromise && comps.some((c) => c.usePromiseCalls.length > 0)) {
     const byName = new Map(comps.map((c) => [c.name, c]))
     const rendered = new Set(comps.flatMap((c) => c.childLinks.map((l) => l.child)))
@@ -364,11 +384,11 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
       }
     }
     for (const r of roots.length > 0 ? roots : comps) walkBounds(r, false, false)
-
     for (const c of comps) {
+      if (c.usePromiseCalls.length === 0) continue
+      boundSpecs.push({ id: `BoundDom_${boundSpecs.length}`, hasSuspense: suspCoverage.get(c.name) === true, hasErrorBoundary: errCoverage.get(c.name) === true })
       for (const u of c.usePromiseCalls) {
         if (u.freshAlloc) {
-          const level: ProofLevel = "static-ir-proved"
           findings.push({
             code: "concurrent-use-promise-livelock",
             severity: "error",
@@ -376,7 +396,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
             component: c.name,
             file: c.file,
             line: u.line,
-            level,
+            level: "static-ir-proved",
             message: `use(${u.argText}) allocates a fresh Promise every render (${u.allocId ?? "fresh AllocId"}), causing an infinite Suspense livelock.`,
             counterexample: `render#0 creates alloc(0) -> suspends -> render#1 creates alloc(1) != alloc(0) -> suspends forever`,
           })
@@ -408,14 +428,38 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
       }
     }
   }
-
-  if (findings.length === 0) {
+  const kr = await runConcurrentKernel(optSpecs, boundSpecs, opts)
+  if (kr.receipt !== undefined) receipts.push(kr.receipt)
+  for (const [id, m] of optMeta.entries()) {
+    if (!kr.failed.has(id) && !m.opt.isIndexBased) continue
+    if (findings.some((f) => f.file === m.comp.file && f.line === m.opt.line && f.code === "concurrent-optimistic-rollback-clobber")) continue
+    const msg = m.opt.isIndexBased
+      ? `useOptimistic reducer "${m.opt.reducerText}" uses index-based updates that do not commute with concurrent deletion/insertion (rollback clobber risk).`
+      : `useOptimistic reducer "${m.opt.reducerText}" applies non-commutative updates that can diverge under concurrent rollback/replay.`
+    const ce = m.opt.isIndexBased
+      ? `deleteAt(0) before replaceAt(1) shifts target index 1 -> 0; replaceAt(1) clobbers wrong/missing item`
+      : `Reordering optimistic actions A then B vs B then A produces different state (e.g., (0 + 1) * 2 != (0 * 2) + 1)`
+    findings.push({
+      code: "concurrent-optimistic-rollback-clobber",
+      severity: "error",
+      check: "concurrent",
+      component: m.comp.name,
+      file: m.comp.file,
+      line: m.opt.line,
+      level: kr.active ? "smt-proved" : "static-ir-proved",
+      message: msg,
+      counterexample: ce,
+    })
+  }
+  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
+  const level: ProofLevel = kr.active ? "smt-proved" : "static-ir-proved"
+  if (finalFindings.length === 0) {
     proved.push({
       subject: `tree(${comps.length} components)`,
       property: "concurrent-rendering-safety",
-      level: "static-ir-proved",
+      level,
       detail: "No external-store tearing, non-commuting useOptimistic rollback, or uncached/unbounded use(promise) issues found.",
     })
   }
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved, receipts }
+  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
 }

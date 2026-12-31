@@ -8,11 +8,10 @@ import { verifyRouteTable } from "../check/routing/index"
 import { verifyStatechart, verifyTemporalProperties } from "../check/statechart/index"
 import { verifySseAbortFsm } from "../check/stream/index"
 import { verifyTimedAutomaton } from "../check/timing/index"
-import { verifyEffectUi } from "../effect/index"
+import { runFrameworkPlugins } from "../frameworks/index"
 import {
   buildI18nVerifyInput,
   extractCssBundle,
-  extractEffectUi,
   extractFocusGraphs,
   extractI18nCallSites,
   extractI18nCatalogs,
@@ -20,9 +19,12 @@ import {
   extractRoutes,
   extractTiming,
 } from "../extract/index"
+import type { ExtractedRouteMeta } from "../extract/routes"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding } from "../receipt"
 import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
+import type { BayleafBackend } from "./bayleaf"
+import { createVcCache, type VcCache } from "./cache"
 import type { FormalAuditResult } from "./formal-verifiers"
 
 export interface AutoExtractAuditOptions {
@@ -32,6 +34,9 @@ export interface AutoExtractAuditOptions {
   readonly maxZones?: number
   readonly onlyFiles?: ReadonlySet<string>
   readonly astCache?: SharedAstCache
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  readonly bayleafBackend?: BayleafBackend
 }
 
 const isCssRel = (f: string): boolean => /\.css$/i.test(f)
@@ -51,6 +56,8 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
   const ts = await loadTypeScript()
   const maxStates = opts.maxStates ?? 50_000
   const maxZones = opts.maxZones ?? 10_000
+  const sharedCache = opts.cache ?? createVcCache()
+  let extractedRouteEntries: readonly ExtractedRouteMeta[] = []
 
   const codeFiles: { path: string; code: string }[] = []
   const tsxFiles: { path: string; code: string }[] = []
@@ -139,6 +146,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
       files: astInputs,
       ...(ts !== undefined ? { ts } : {}),
     })
+    extractedRouteEntries = res.entries
     if (res.routeTable.routes.length > 0) {
       coveredRuleIds.add("core/routing")
       const report = verifyRouteTable(res.routeTable)
@@ -348,35 +356,26 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     if (fgCount > 0) coveredRuleIds.add("core/focus-trap")
   }
 
-  // 7. Effect UI extraction & verification
-  if (project.hasEffect === true && ts !== undefined) {
-    let effCount = 0
-    for (const f of codeFiles) {
-      if (!inScope(f.path, onlyFiles)) continue
-      if (!f.code.includes('"effect') && !f.code.includes("'effect") && !f.code.includes("@effect/")) continue
-      const extracted = await extractEffectUi({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
-      if (extracted.spec === undefined && extracted.hazards.length === 0) continue
-      effCount += 1
-      for (const h of extracted.hazards) {
-        findings.push({ severity: "warning", code: `effect/${h.code}`, location: `${h.file}:${h.line}`, message: h.message, level: "static-ir-proved" })
-      }
-      if (extracted.spec !== undefined) {
-        const report = verifyEffectUi(extracted.spec)
-        for (const ef of report.diagnostics) {
-          findings.push({
-            severity: ef.severity === "warn" ? "warning" : ef.severity === "off" ? "warning" : ef.severity,
-            code: ef.ruleId,
-            location: `${f.path}:${ef.location}`,
-            message: ef.message,
-            level: ef.proofLevel,
-          })
-        }
-      }
-    }
-    if (effCount > 0 && !findings.some((d) => d.code.startsWith("effect/") && d.severity === "error")) {
-      proved.push({ subject: "effect/ui", property: `Effect UI verification (${effCount} file(s))`, level: "model-checked", detail: "Extracted via src/extract/effect-ui." })
-    }
-  }
+  // 7. Registered extract-phase framework plugins (built-in: Effect UI, Expo, Exact)
+  const fwOut = await runFrameworkPlugins(
+    {
+      project,
+      codeFiles,
+      tsxFiles,
+      allProjectPaths: project.files,
+      extractedRoutes: extractedRouteEntries,
+      enabledRuleIds,
+      ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+      cache: sharedCache,
+      astCache,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      ...(opts.bayleafBackend !== undefined ? { bayleafBackend: opts.bayleafBackend } : {}),
+    },
+    "extract"
+  )
+  findings.push(...fwOut.findings)
+  proved.push(...fwOut.proved)
+  for (const id of fwOut.coveredRuleIds) coveredRuleIds.add(id)
 
-  return { findings, proved, trustBoundary: [], coveredRuleIds }
+  return { findings, proved, trustBoundary: [...fwOut.trustBoundary], coveredRuleIds }
 }

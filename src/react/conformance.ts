@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Zero-TLA+ TypeScript bounded contract verifiers for external stores, reducers, and React 19 transition schedules.
+// lemmascript-exempt(io-adapter): TypeScript bounded contract verifiers for external stores, reducers, and React 19 transition schedules.
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 
 /** Structural store contract matching React's `useSyncExternalStore` arguments. */
@@ -230,7 +230,7 @@ const checkStoreSequence = <Snapshot, Action>(spec: ExternalStoreContractSpec<Sn
   return bad
 }
 
-/** Verify an external store against React's `useSyncExternalStore` contract without writing TLA+. */
+/** Verify an external store against React's `useSyncExternalStore` contract. */
 export const verifyExternalStoreContract = <Snapshot, Action = string>(spec: ExternalStoreContractSpec<Snapshot, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   const { store, actions = [] } = spec.createStore()

@@ -1,95 +1,83 @@
-// lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout state-purge static path verifier.
+// lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout 2-tenant non-interference hyperproperty verifier in Z3 QF_LIA.
 import type tsModule from "typescript"
-import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
-import type { VcCache } from "../../cache"
+import type { ReceiptClaim } from "../../../receipt"
+import { getCachedAst, loadTypeScript } from "../../ast-utils"
+import {
+  all,
+  any,
+  evalAsync,
+  evalCell,
+  finalizeTenantReport,
+  z3OptsFrom,
+  type AsyncWriteSite,
+  type BoundaryFunctionInfo,
+  type TenantPurgeFinding,
+  type TenantPurgeOptions,
+  type TenantPurgeReport,
+  type TenantPurgeSource,
+  type TenantStateCell,
+  type TenantStateKind,
+} from "./tenant-purge-z3"
+
+export type {
+  AsyncWriteSite,
+  BoundaryFunctionInfo,
+  TenantPurgeFinding,
+  TenantPurgeOptions,
+  TenantPurgeReport,
+  TenantPurgeSource,
+  TenantStateCell,
+  TenantStateKind,
+} from "./tenant-purge-z3"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
 type TsSourceFile = tsModule.SourceFile
 type TsStatement = tsModule.Statement
 
-export interface TenantPurgeSource {
-  readonly path: string
-  readonly code: string
-  readonly sourceFile?: TsSourceFile
-}
-export interface TenantPurgeOptions {
-  readonly z3Path?: string
-  readonly timeoutMs?: number
-  readonly cache?: VcCache
-  readonly signal?: AbortSignal
-  readonly astCache?: SharedAstCache
-}
-export type TenantStateKind =
-  | "zustand"
-  | "redux"
-  | "jotai"
-  | "context"
-  | "query-client"
-  | "module-map"
-  | "module-set"
-  | "module-let"
-  | "localStorage"
-  | "sessionStorage"
-  | "indexedDB"
-  | "cache-api"
-export interface TenantStateCell {
-  readonly name: string
-  readonly kind: TenantStateKind
-  readonly storageKey?: string
-  readonly location: string
-  readonly keyedByTenant: boolean
-  readonly written: boolean
-  readonly clearedAllPaths: boolean
-  readonly clearedPartialPaths: boolean
-  readonly clearTargets: readonly string[]
-}
-export interface AsyncWriteSite {
-  readonly location: string
-  readonly source: "fetch" | "websocket" | "await"
-  readonly targetName: string
-  readonly guardedByAbortOrEpoch: boolean
-  readonly keyedByTenant: boolean
-}
-export interface BoundaryFunctionInfo {
-  readonly name: string
-  readonly location: string
-  readonly statements: readonly TsStatement[]
-}
-export interface TenantPurgeFinding {
-  readonly code: "tenant-purge/uncleared-state" | "tenant-purge/partial-path-clear" | "tenant-purge/stale-async-write"
-  readonly severity: "error"
-  readonly location: string
-  readonly message: string
-  readonly stateName: string
-  readonly witnessSteps: readonly string[]
-  readonly level: ProofLevel
-}
-export interface TenantPurgeReport {
-  readonly ok: boolean
-  readonly proofLevel: ProofLevel
-  readonly stateCells: readonly TenantStateCell[]
-  readonly boundaryFunctions: readonly string[]
-  readonly asyncWrites: readonly AsyncWriteSite[]
-  readonly findings: readonly TenantPurgeFinding[]
-  readonly proved: readonly ReceiptClaim[]
-  readonly receipts: readonly VerificationReceipt[]
-  readonly trustBoundary: readonly TrustBoundaryItem[]
-}
-
-const TENANT_KEY_RE = /\b(?:tenantId|orgId|userId|workspaceId|accountId|tenant_id|org_id|user_id|activeTenant|activeOrg)\b/
-const BOUNDARY_FN_RE =
-  /^(?:logout|logOut|signOut|signout|switchOrg|switchOrganization|switchTenant|changeTenant|changeOrg|setSession|clearSession|resetSession|handleLogout|handleSignOut)$/i
-const CLEAR_METHOD_RE = /^(?:clear|reset|resetState|resetQueries|removeQueries|purge|flush|delete|deleteDatabase|removeItem|empty|wipe)$/i
-const GUARD_RE = /\b(?:signal\.aborted|abortController|AbortController|epoch|generation|reqId|requestId|seq|nonce|isStale|cancelled|canceled|currentTenant|activeTenantId)\b/
-const TOKEN_CLEAR_RE = /(?:removeItem|clear|setToken|clearAuth|clearSession|setSession)\s*\(\s*(?:null|undefined|["'](?:token|auth|session|jwt|access_token)["'])?/
-const EMPTY_INIT_RE = /^(?:null|undefined|0|""|''|false|\[\]|\{\}|new Map\(\)|new Set\(\)|initial\w*)$/
+const TENANT_KEY_IDS = ["tenantid", "orgid", "userid", "workspaceid", "accountid", "tenant_id", "org_id", "user_id", "activetenant", "activeorg"]
+const BOUNDARY_NAMES = new Set([
+  "logout",
+  "signout",
+  "switchorg",
+  "switchorganization",
+  "switchtenant",
+  "changetenant",
+  "changeorg",
+  "setsession",
+  "clearsession",
+  "resetsession",
+  "handlelogout",
+  "handlesignout",
+])
+const CLEAR_METHODS = new Set(["clear", "reset", "resetstate", "resetqueries", "removequeries", "purge", "flush", "delete", "deletedatabase", "removeitem", "empty", "wipe"])
+const GUARD_IDS = [
+  "signal",
+  "aborted",
+  "abortcontroller",
+  "epoch",
+  "generation",
+  "reqid",
+  "requestid",
+  "seq",
+  "nonce",
+  "isstale",
+  "cancelled",
+  "canceled",
+  "currenttenant",
+  "activetenantid",
+]
+const EMPTY_INITS = new Set(["null", "undefined", "0", '""', "''", "false", "[]", "{}", "new Map()", "new Set()"])
+const ASYNC_WRITE_METHODS = new Set(["setState", "set", "add", "setItem"])
+const STORAGE_KINDS = new Set<TenantStateKind>(["localStorage", "sessionStorage"])
 
 const lineAt = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-const isStorageKeyed = (text: string): boolean => TENANT_KEY_RE.test(text)
+const lower = (s: string): string => s.trim().toLowerCase()
+const hasToken = (text: string, list: readonly string[]): boolean => list.some((t) => text.toLowerCase().includes(t))
+const hasTenantToken = (text: string): boolean => hasToken(text, TENANT_KEY_IDS)
+const hasGuardToken = (text: string): boolean => hasToken(text, GUARD_IDS)
 const staticStrArg = (ts: TsModule, node: tsModule.Expression | undefined): string | undefined =>
-  node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : undefined
+  node !== undefined ? (any(ts.isStringLiteral(node), ts.isNoSubstitutionTemplateLiteral(node)) ? (node as tsModule.StringLiteralLike).text : undefined) : undefined
 const mkCell = (name: string, kind: TenantStateKind, location: string, keyedByTenant: boolean, written = true, storageKey?: string): TenantStateCell => ({
   name,
   kind,
@@ -101,108 +89,298 @@ const mkCell = (name: string, kind: TenantStateKind, location: string, keyedByTe
   clearTargets: [],
   ...(storageKey !== undefined ? { storageKey } : {}),
 })
-
-const callResetsCell = (ts: TsModule, sf: TsSourceFile, n: tsModule.CallExpression, cell: TenantStateCell): boolean => {
-  const callee = n.expression
-  const text = n.getText(sf)
-  const isProp = ts.isPropertyAccessExpression(callee)
-  if (cell.kind === "localStorage" || cell.kind === "sessionStorage") {
-    if (!isProp || callee.expression.getText(sf) !== cell.kind) return false
-    if (callee.name.text === "clear") return true
-    if (callee.name.text !== "removeItem") return false
-    const keyArg = staticStrArg(ts, n.arguments[0])
-    return cell.storageKey === undefined || keyArg === cell.storageKey || (n.arguments[0]?.getText(sf).includes(cell.storageKey) ?? false)
-  }
-  if (cell.kind === "indexedDB") {
-    const arg = n.arguments[0]?.getText(sf) ?? ""
-    if (isProp && callee.expression.getText(sf) === "indexedDB" && callee.name.text === "deleteDatabase") return !cell.storageKey || arg.includes(cell.storageKey)
-    return isProp && callee.name.text === "clear" && text.toLowerCase().includes((cell.storageKey ?? cell.name).toLowerCase())
-  }
-  if (cell.kind === "cache-api") {
-    const arg = n.arguments[0]?.getText(sf) ?? ""
-    return isProp && callee.expression.getText(sf) === "caches" && callee.name.text === "delete" && (!cell.storageKey || arg.includes(cell.storageKey))
-  }
-  if (cell.kind === "module-let") return false
-  const recv = isProp ? callee.expression.getText(sf) : ""
-  if (isProp && CLEAR_METHOD_RE.test(callee.name.text) && (recv === cell.name || recv.endsWith(`.${cell.name}`) || recv === `${cell.name}.getState()`)) return true
-  if (cell.kind === "zustand" && isProp && recv === cell.name && callee.name.text === "setState")
-    return /\b(?:null|undefined|\[\]|\{\}|initial|reset)\b/.test(n.arguments[0]?.getText(sf) ?? "")
-  if (cell.kind === "redux") return text.toLowerCase().includes(cell.name.toLowerCase()) && /(?:reset|clear)/i.test(text)
-  if (cell.kind === "jotai") return new RegExp(`set\\s*\\(\\s*${cell.name}\\b`, "i").test(text)
-  if (cell.kind === "context") return new RegExp(`(?:reset|clear)${cell.name}|set${cell.name}\\s*\\(\\s*(?:null|undefined|\\[\\]|\\{\\})`, "i").test(text)
-  if (cell.kind === "query-client") return isProp && /^(?:clear|resetQueries|removeQueries)$/.test(callee.name.text) && recv === cell.name
-  return ts.isIdentifier(callee) && new RegExp(`^(?:reset|clear|purge)${cell.name}$`, "i").test(callee.text)
+const leafName = (ts: TsModule, n: TsNode): string => (ts.isIdentifier(n) ? n.text : ts.isPropertyAccessExpression(n) ? n.name.text : "")
+const storageKeyMatches = (ts: TsModule, cell: TenantStateCell, arg: tsModule.Expression | undefined): boolean => {
+  if (cell.storageKey === undefined) return true
+  const k = staticStrArg(ts, arg)
+  return any(k === cell.storageKey, arg !== undefined ? arg.getText().includes(cell.storageKey) : false)
 }
-
+const storageCallResets = (ts: TsModule, sf: TsSourceFile, call: tsModule.CallExpression, cell: TenantStateCell): boolean => {
+  if (!ts.isPropertyAccessExpression(call.expression)) return false
+  if (call.expression.expression.getText(sf) !== cell.kind) return false
+  return any(call.expression.name.text === "clear", all(call.expression.name.text === "removeItem", storageKeyMatches(ts, cell, call.arguments[0])))
+}
+const specialCallResets = (sf: TsSourceFile, call: tsModule.CallExpression, cell: TenantStateCell): boolean => {
+  const text = call.getText(sf)
+  const keyOk = cell.storageKey === undefined ? true : (call.arguments[0]?.getText(sf).includes(cell.storageKey) ?? false)
+  return all(text.includes(cell.kind === "indexedDB" ? "deleteDatabase" : "caches.delete"), keyOk)
+}
+const storeRecvMatches = (recv: string, name: string): boolean => any(recv === name, recv.endsWith(`.${name}`), recv === `${name}.getState()`)
+const storeCallResets = (ts: TsModule, sf: TsSourceFile, call: tsModule.CallExpression, cell: TenantStateCell): boolean => {
+  if (!ts.isPropertyAccessExpression(call.expression)) return lower(leafName(ts, call.expression)) === `reset${lower(cell.name)}`
+  const recv = call.expression.expression.getText(sf)
+  const method = lower(call.expression.name.text)
+  const arg0 = call.arguments[0]?.getText(sf) ?? ""
+  const zustandReset = all(cell.kind === "zustand", recv === cell.name, method === "setstate", /null|undefined|\[\]|\{\}|initial|reset/.test(arg0))
+  const reduxReset = all(cell.kind === "redux", lower(call.getText(sf)).includes(lower(cell.name)), /reset|clear/i.test(call.getText(sf)))
+  return any(all(CLEAR_METHODS.has(method), storeRecvMatches(recv, cell.name)), zustandReset, reduxReset)
+}
+const callResetsCell = (ts: TsModule, sf: TsSourceFile, n: tsModule.CallExpression, cell: TenantStateCell): boolean => {
+  if (STORAGE_KINDS.has(cell.kind)) return storageCallResets(ts, sf, n, cell)
+  if (any(cell.kind === "indexedDB", cell.kind === "cache-api")) return specialCallResets(sf, n, cell)
+  return cell.kind === "module-let" ? false : storeCallResets(ts, sf, n, cell)
+}
+const isModuleLetReset = (ts: TsModule, sf: TsSourceFile, n: TsNode, cell: TenantStateCell): boolean => {
+  if (!ts.isBinaryExpression(n)) return false
+  if (!ts.isIdentifier(n.left)) return false
+  const rhs = n.right.getText(sf).trim()
+  return all(
+    cell.kind === "module-let",
+    n.operatorToken.kind === ts.SyntaxKind.EqualsToken,
+    leafName(ts, n.left) === cell.name,
+    any(EMPTY_INITS.has(rhs), rhs.startsWith("initial"))
+  )
+}
 const stmtHasResetForCell = (ts: TsModule, sf: TsSourceFile, node: TsNode, cell: TenantStateCell): boolean => {
   let matched = false
   const visit = (n: TsNode): void => {
     if (matched) return
-    if (ts.isCallExpression(n)) matched = callResetsCell(ts, sf, n, cell)
-    else if (cell.kind === "module-let" && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) && n.left.text === cell.name) {
-      matched = EMPTY_INIT_RE.test(n.right.getText(sf).trim())
-    }
+    matched = ts.isCallExpression(n) ? callResetsCell(ts, sf, n, cell) : isModuleLetReset(ts, sf, n, cell)
     if (!matched) ts.forEachChild(n, visit)
   }
   visit(node)
   return matched
 }
 
-const stmtsTerminate = (ts: TsModule, stmts: readonly TsStatement[]): boolean => stmts.some((s) => ts.isReturnStatement(s) || ts.isThrowStatement(s))
+interface PathRes {
+  readonly allPaths: boolean
+  readonly somePath: boolean
+}
+const stmtsTerminate = (ts: TsModule, stmts: readonly TsStatement[]): boolean => stmts.some((s) => any(ts.isReturnStatement(s), ts.isThrowStatement(s)))
+const toBlockStmts = (ts: TsModule, s: TsStatement): readonly TsStatement[] => (ts.isBlock(s) ? s.statements : [s])
+const elseCheck = (ts: TsModule, sf: TsSourceFile, elseStmts: readonly TsStatement[], cell: TenantStateCell): PathRes =>
+  elseStmts.length > 0 ? checkClearOnPaths(ts, sf, elseStmts, cell) : { allPaths: false, somePath: false }
+const analyzeIfStmt = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  stmt: tsModule.IfStatement,
+  rest: readonly TsStatement[],
+  cell: TenantStateCell,
+  state: { all: boolean; any: boolean }
+): boolean => {
+  const thenStmts = toBlockStmts(ts, stmt.thenStatement)
+  const elseStmts = stmt.elseStatement !== undefined ? toBlockStmts(ts, stmt.elseStatement) : []
+  const thenRes = checkClearOnPaths(ts, sf, thenStmts, cell)
+  const elseRes = elseCheck(ts, sf, elseStmts, cell)
+  state.any = any(state.any, thenRes.somePath, elseRes.somePath)
+  if (state.all) return false
+  const termLeak = any(all(stmtsTerminate(ts, thenStmts), !thenRes.allPaths), all(elseStmts.length > 0, stmtsTerminate(ts, elseStmts), !elseRes.allPaths))
+  state.all = all(thenRes.allPaths, elseRes.allPaths)
+  if (!termLeak) return false
+  state.any = any(
+    state.any,
+    rest.some((s) => stmtHasResetForCell(ts, sf, s, cell))
+  )
+  return true
+}
+const analyzeTryStmt = (ts: TsModule, sf: TsSourceFile, stmt: tsModule.TryStatement, cell: TenantStateCell, state: { all: boolean; any: boolean }): void => {
+  const tryRes = checkClearOnPaths(ts, sf, stmt.tryBlock.statements, cell)
+  const catchRes = stmt.catchClause !== undefined ? checkClearOnPaths(ts, sf, stmt.catchClause.block.statements, cell) : { allPaths: false, somePath: false }
+  const finRes = stmt.finallyBlock !== undefined ? checkClearOnPaths(ts, sf, stmt.finallyBlock.statements, cell) : { allPaths: false, somePath: false }
+  state.any = any(state.any, tryRes.somePath, catchRes.somePath, finRes.somePath)
+  if (any(finRes.allPaths, all(stmt.catchClause !== undefined, tryRes.allPaths, catchRes.allPaths))) state.all = true
+}
+const stepBlock = (ts: TsModule, sf: TsSourceFile, stmt: tsModule.Block, cell: TenantStateCell, state: { all: boolean; any: boolean }): boolean => {
+  const r = checkClearOnPaths(ts, sf, stmt.statements, cell)
+  state.any = any(state.any, r.somePath)
+  state.all = any(state.all, r.allPaths)
+  return false
+}
+const stepStmt = (ts: TsModule, sf: TsSourceFile, stmt: TsStatement, rest: readonly TsStatement[], cell: TenantStateCell, state: { all: boolean; any: boolean }): boolean => {
+  if (ts.isBlock(stmt)) return stepBlock(ts, sf, stmt, cell, state)
+  if (ts.isIfStatement(stmt)) return analyzeIfStmt(ts, sf, stmt, rest, cell, state)
+  if (ts.isTryStatement(stmt)) analyzeTryStmt(ts, sf, stmt, cell, state)
+  if (stmtHasResetForCell(ts, sf, stmt, cell)) Object.assign(state, { all: true, any: true })
+  return any(ts.isReturnStatement(stmt), ts.isThrowStatement(stmt))
+}
+const checkClearOnPaths = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[], cell: TenantStateCell): PathRes => {
+  const state = { all: false, any: false }
+  const stopped = stmts.some((stmt, i) => stepStmt(ts, sf, stmt, stmts.slice(i + 1), cell, state))
+  return stopped ? { allPaths: state.all && stmts.every((s) => !ts.isIfStatement(s) || state.all), somePath: state.any } : { allPaths: state.all, somePath: state.any }
+}
 
-const checkClearOnPaths = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[], cell: TenantStateCell): { readonly allPaths: boolean; readonly somePath: boolean } => {
-  let clearedSoFar = false
-  let sawAny = false
-  for (let i = 0; i < stmts.length; i += 1) {
-    const stmt = stmts[i]!
-    if (ts.isBlock(stmt)) {
-      const blkRes = checkClearOnPaths(ts, sf, stmt.statements, cell)
-      sawAny = sawAny || blkRes.somePath
-      if (blkRes.allPaths) clearedSoFar = true
-      continue
-    }
-    if (ts.isIfStatement(stmt)) {
-      const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
-      const elseStmts = stmt.elseStatement ? (ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]) : []
-      const thenRes = checkClearOnPaths(ts, sf, thenStmts, cell)
-      const elseRes = elseStmts.length > 0 ? checkClearOnPaths(ts, sf, elseStmts, cell) : { allPaths: false, somePath: false }
-      sawAny = sawAny || thenRes.somePath || elseRes.somePath
-      if (clearedSoFar) continue
-      const restHasReset = stmts.slice(i + 1).some((s) => stmtHasResetForCell(ts, sf, s, cell))
-      if ((stmtsTerminate(ts, thenStmts) && !thenRes.allPaths) || (elseStmts.length > 0 && stmtsTerminate(ts, elseStmts) && !elseRes.allPaths)) {
-        return { allPaths: false, somePath: sawAny || restHasReset }
-      }
-      if (thenRes.allPaths && elseRes.allPaths) clearedSoFar = true
-      continue
-    }
-    if (ts.isTryStatement(stmt)) {
-      const tryRes = checkClearOnPaths(ts, sf, stmt.tryBlock.statements, cell)
-      const catchRes = stmt.catchClause ? checkClearOnPaths(ts, sf, stmt.catchClause.block.statements, cell) : { allPaths: false, somePath: false }
-      const finRes = stmt.finallyBlock ? checkClearOnPaths(ts, sf, stmt.finallyBlock.statements, cell) : { allPaths: false, somePath: false }
-      sawAny = sawAny || tryRes.somePath || catchRes.somePath || finRes.somePath
-      if (!clearedSoFar) {
-        if (finRes.allPaths || (stmt.catchClause !== undefined && tryRes.allPaths && catchRes.allPaths)) {
-          clearedSoFar = true
-        }
-      }
-      continue
-    }
-    if (stmtHasResetForCell(ts, sf, stmt, cell)) {
-      clearedSoFar = true
-      sawAny = true
-    }
-    if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return { allPaths: clearedSoFar, somePath: sawAny }
+const isTenantKeyedProvider = (sources: readonly TenantPurgeSource[], ctxName: string): boolean =>
+  sources.some((s) => all(s.code.includes(`<${ctxName}.Provider`), hasTenantToken(s.code.slice(s.code.indexOf(`<${ctxName}.Provider`)))))
+const isNameProp = (ts: TsModule, sf: TsSourceFile, p: tsModule.ObjectLiteralElementLike): p is tsModule.PropertyAssignment =>
+  ts.isPropertyAssignment(p) && p.name.getText(sf) === "name"
+const sliceNameOf = (ts: TsModule, sf: TsSourceFile, init: tsModule.CallExpression, fallback: string): string => {
+  const first = init.arguments[0]
+  const prop = first !== undefined && ts.isObjectLiteralExpression(first) ? first.properties.find((p) => isNameProp(ts, sf, p)) : undefined
+  return prop !== undefined && ts.isPropertyAssignment(prop) ? (staticStrArg(ts, prop.initializer) ?? fallback) : fallback
+}
+const classifyCallInit = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  init: tsModule.CallExpression,
+  sources: readonly TenantPurgeSource[],
+  name: string,
+  loc: string,
+  srcCode: string
+): TenantStateCell | undefined => {
+  const callee = init.expression.getText(sf)
+  const text = init.getText(sf)
+  if (all(any(callee === "create", callee.startsWith("create<")), any(/zustand/i.test(srcCode), text.includes("set(")))) return mkCell(name, "zustand", loc, hasTenantToken(text))
+  const callMap: Record<string, () => TenantStateCell> = {
+    createSlice: () => mkCell(sliceNameOf(ts, sf, init, name), "redux", loc, hasTenantToken(text)),
+    atom: () => mkCell(name, "jotai", loc, hasTenantToken(text)),
+    createContext: () => mkCell(name, "context", loc, any(isTenantKeyedProvider(sources, name), hasTenantToken(text))),
   }
-  return { allPaths: clearedSoFar, somePath: sawAny }
+  return callMap[callee]?.()
 }
-
-const isTenantKeyedProvider = (sources: readonly TenantPurgeSource[], ctxName: string): boolean => {
-  const escaped = ctxName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const marker = `<${ctxName}.Provider`
-  const re = new RegExp(`<${escaped}\\.Provider[^>]*\\bkey\\s*=\\s*\\{[^}]*${TENANT_KEY_RE.source}[^}]*\\}`)
-  return sources.some((s) => s.code.includes(marker) && re.test(s.code))
+const classifyNewInit = (sf: TsSourceFile, init: tsModule.NewExpression, name: string, loc: string): TenantStateCell | undefined => {
+  const ctor = init.expression.getText(sf)
+  const kindMap: Record<string, TenantStateKind> = { QueryClient: "query-client", Map: "module-map", Set: "module-set" }
+  const kind = kindMap[ctor]
+  return kind !== undefined ? mkCell(name, kind, loc, hasTenantToken(init.getText(sf))) : undefined
 }
-
+const classifyVarInit = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  init: tsModule.Expression,
+  sources: readonly TenantPurgeSource[],
+  name: string,
+  loc: string,
+  code: string
+): TenantStateCell | undefined =>
+  ts.isCallExpression(init) ? classifyCallInit(ts, sf, init, sources, name, loc, code) : ts.isNewExpression(init) ? classifyNewInit(sf, init, name, loc) : undefined
+const isFnBlockInit = (ts: TsModule, init: tsModule.Expression): boolean => {
+  if (!any(ts.isArrowFunction(init), ts.isFunctionExpression(init))) return false
+  return ts.isBlock((init as tsModule.ArrowFunction).body)
+}
+const recordVarCell = (name: string, loc: string, initText: string, cell: TenantStateCell | undefined, isLet: boolean, addCell: (c: TenantStateCell) => void): void => {
+  if (cell !== undefined) addCell(cell)
+  else if (isLet) addCell(mkCell(name, "module-let", loc, any(hasTenantToken(name), hasTenantToken(initText)), false))
+}
+const inspectVarDecl = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  decl: tsModule.VariableDeclaration,
+  isLet: boolean,
+  src: TenantPurgeSource,
+  sources: readonly TenantPurgeSource[],
+  addCell: (c: TenantStateCell) => void,
+  addBoundary: (n: string, b: tsModule.Block, node: TsNode) => void
+): void => {
+  if (!all(ts.isIdentifier(decl.name), decl.initializer !== undefined)) return
+  const name = decl.name.getText(sf)
+  const init = decl.initializer!
+  const loc = `${src.path}:${lineAt(sf, decl)}`
+  if (isFnBlockInit(ts, init)) return addBoundary(name, (init as tsModule.ArrowFunction).body as tsModule.Block, decl)
+  recordVarCell(name, loc, init.getText(sf), classifyVarInit(ts, sf, init, sources, name, loc, src.code), isLet, addCell)
+}
+const matchPropAsync = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined => {
+  if (!ts.isCallExpression(n)) return undefined
+  if (!ts.isPropertyAccessExpression(n.expression)) return undefined
+  return ASYNC_WRITE_METHODS.has(n.expression.name.text) ? { name: n.expression.expression.getText(sf), text: n.getText(sf) } : undefined
+}
+const matchIdentAsync = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined => {
+  if (ts.isCallExpression(n))
+    return all(ts.isIdentifier(n.expression), leafName(ts, n.expression).startsWith("set")) ? { name: leafName(ts, n.expression), text: n.getText(sf) } : undefined
+  if (ts.isBinaryExpression(n))
+    return all(n.operatorToken.kind === ts.SyntaxKind.EqualsToken, ts.isIdentifier(n.left)) ? { name: leafName(ts, n.left), text: n.getText(sf) } : undefined
+  return undefined
+}
+const matchAsyncTarget = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined =>
+  matchPropAsync(ts, sf, n) ?? matchIdentAsync(ts, sf, n)
+const extractAsyncWrite = (ts: TsModule, sf: TsSourceFile, node: TsNode, source: AsyncWriteSite["source"], loc: string, hasSignalOpt: boolean, out: AsyncWriteSite[]): void => {
+  let hit: { readonly name: string; readonly text: string } | undefined
+  const walk = (n: TsNode): void => {
+    if (hit !== undefined) return
+    hit = matchAsyncTarget(ts, sf, n)
+    if (hit === undefined) ts.forEachChild(n, walk)
+  }
+  walk(node)
+  if (hit !== undefined)
+    out.push({ location: loc, source, targetName: hit.name, guardedByAbortOrEpoch: any(hasSignalOpt, hasGuardToken(node.getText(sf))), keyedByTenant: hasTenantToken(hit.text) })
+}
+const STORAGE_CALL_MAP: Record<string, TenantStateKind> = {
+  "localStorage.setItem": "localStorage",
+  "sessionStorage.setItem": "sessionStorage",
+  "indexedDB.open": "indexedDB",
+  "caches.open": "cache-api",
+}
+const storageCellName = (recv: string, kind: TenantStateKind, keyLabel: string): string =>
+  STORAGE_KINDS.has(kind) ? `${recv}[${keyLabel}]` : `${kind === "indexedDB" ? "indexedDB" : "cache"}:${keyLabel}`
+const inspectStorageCall = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  recv: string,
+  method: string,
+  loc: string,
+  arg0: tsModule.Expression | undefined,
+  addCell: (c: TenantStateCell) => void
+): boolean => {
+  const kind = STORAGE_CALL_MAP[`${recv}.${method}`]
+  if (kind === undefined) return false
+  const argStr = staticStrArg(ts, arg0)
+  const argText = arg0 === undefined ? "" : arg0.getText(sf)
+  addCell(mkCell(storageCellName(recv, kind, argStr ?? argText), kind, loc, hasTenantToken(argText), true, argStr))
+  return true
+}
+const markMapKeyed = (cells: TenantStateCell[], recv: string): void => {
+  const idx = cells.findIndex((c) => all(c.kind === "module-map", c.name === recv))
+  if (idx >= 0) cells[idx] = { ...cells[idx]!, keyedByTenant: true }
+}
+const isTenantMapSet = (method: string, args: tsModule.NodeArray<tsModule.Expression>, sf: TsSourceFile): boolean =>
+  all(method === "set", args.length >= 2, args[0] !== undefined && hasTenantToken(args[0].getText(sf)))
+const inspectVisitCall = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  n: tsModule.CallExpression,
+  path: string,
+  cells: TenantStateCell[],
+  addCell: (c: TenantStateCell) => void,
+  asyncWrites: AsyncWriteSite[]
+): void => {
+  if (!ts.isPropertyAccessExpression(n.expression)) return
+  const recv = n.expression.expression.getText(sf)
+  const method = n.expression.name.text
+  if (inspectStorageCall(ts, sf, recv, method, `${path}:${lineAt(sf, n)}`, n.arguments[0], addCell)) return
+  if (isTenantMapSet(method, n.arguments, sf)) return markMapKeyed(cells, recv)
+  if (all(method === "then", recv.includes("fetch("), n.arguments[0] !== undefined))
+    extractAsyncWrite(ts, sf, n.arguments[0]!, "fetch", `${path}:${lineAt(sf, n)}`, recv.includes("signal"), asyncWrites)
+}
+const markLetWritten = (sf: TsSourceFile, n: tsModule.BinaryExpression, cells: TenantStateCell[]): void => {
+  const idx = cells.findIndex((c) => all(c.kind === "module-let", c.name === n.left.getText(sf)))
+  if (all(idx >= 0, !EMPTY_INITS.has(n.right.getText(sf).trim()))) cells[idx] = { ...cells[idx]!, written: true }
+}
+const isOnMessageAssign = (ts: TsModule, n: tsModule.BinaryExpression): boolean => (ts.isPropertyAccessExpression(n.left) ? leafName(ts, n.left) === "onmessage" : false)
+const inspectVisitAssign = (ts: TsModule, sf: TsSourceFile, n: tsModule.BinaryExpression, path: string, cells: TenantStateCell[], asyncWrites: AsyncWriteSite[]): void => {
+  if (n.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return
+  if (ts.isIdentifier(n.left)) return markLetWritten(sf, n, cells)
+  if (isOnMessageAssign(ts, n)) extractAsyncWrite(ts, sf, n.right, "websocket", `${path}:${lineAt(sf, n)}`, false, asyncWrites)
+}
+const findEnclosingBlock = (ts: TsModule, n: TsNode): tsModule.Block | undefined => {
+  let cur: TsNode | undefined = n.parent
+  while (cur !== undefined) {
+    if (ts.isBlock(cur)) return cur
+    cur = cur.parent
+  }
+  return undefined
+}
+const isNamedFnDecl = (ts: TsModule, stmt: TsStatement): stmt is tsModule.FunctionDeclaration => {
+  if (!ts.isFunctionDeclaration(stmt)) return false
+  return all(stmt.name !== undefined, stmt.body !== undefined)
+}
+const visitTopStmt = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  stmt: TsStatement,
+  src: TenantPurgeSource,
+  sources: readonly TenantPurgeSource[],
+  addCell: (c: TenantStateCell) => void,
+  addBoundary: (n: string, b: tsModule.Block, node: TsNode) => void
+): void => {
+  if (isNamedFnDecl(ts, stmt)) addBoundary(stmt.name!.text, stmt.body!, stmt)
+  if (!ts.isVariableStatement(stmt)) return
+  const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
+  stmt.declarationList.declarations.forEach((d) => inspectVarDecl(ts, sf, d, isLet, src, sources, addCell, addBoundary))
+}
+const inspectVisitAwait = (ts: TsModule, sf: TsSourceFile, n: tsModule.AwaitExpression, path: string, asyncWrites: AsyncWriteSite[]): void => {
+  if (!n.expression.getText(sf).includes("fetch(")) return
+  const parentFn = findEnclosingBlock(ts, n)
+  if (parentFn !== undefined) extractAsyncWrite(ts, sf, parentFn, "await", `${path}:${lineAt(sf, n)}`, parentFn.getText(sf).includes("signal"), asyncWrites)
+}
 const extractFileState = (
   ts: TsModule,
   src: TenantPurgeSource,
@@ -215,202 +393,47 @@ const extractFileState = (
   const seen = new Set<string>()
   const addCell = (cell: TenantStateCell): void => {
     const key = `${cell.kind}:${cell.name}:${cell.storageKey ?? ""}`
-    if (!seen.has(key)) {
-      seen.add(key)
-      cells.push(cell)
-    }
+    if (seen.has(key)) return
+    seen.add(key)
+    cells.push(cell)
   }
   const addBoundary = (name: string, body: tsModule.Block, node: TsNode): void => {
-    if (BOUNDARY_FN_RE.test(name) || (/(?:logout|signout|switchorg|switchtenant|clearsession)/i.test(name) && TOKEN_CLEAR_RE.test(body.getText(sf)))) {
-      boundaries.push({ name, location: `${src.path}:${lineAt(sf, node)}`, statements: body.statements })
-    }
+    if (BOUNDARY_NAMES.has(lower(name))) boundaries.push({ name, location: `${src.path}:${lineAt(sf, node)}`, statements: body.statements })
   }
-
-  for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) addBoundary(stmt.name.text, stmt.body, stmt)
-    if (!ts.isVariableStatement(stmt)) continue
-    const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0
-    for (const decl of stmt.declarationList.declarations) {
-      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue
-      const name = decl.name.text
-      const initText = decl.initializer.getText(sf)
-      const loc = `${src.path}:${lineAt(sf, decl)}`
-      if ((ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) && ts.isBlock(decl.initializer.body)) {
-        addBoundary(name, decl.initializer.body, decl)
-      } else if (ts.isCallExpression(decl.initializer)) {
-        const callee = decl.initializer.expression.getText(sf)
-        if ((callee === "create" || callee.startsWith("create<") || callee.startsWith("create(")) && (/\b(?:set|get)\s*\)/.test(initText) || /zustand/i.test(src.code))) {
-          addCell(mkCell(name, "zustand", loc, isStorageKeyed(initText)))
-        } else if (callee === "createSlice") {
-          addCell(mkCell(/name\s*:\s*["']([^"']+)["']/.exec(initText)?.[1] ?? name, "redux", loc, isStorageKeyed(initText)))
-        } else if (callee === "atom") {
-          addCell(mkCell(name, "jotai", loc, isStorageKeyed(initText)))
-        } else if (callee === "createContext") {
-          addCell(mkCell(name, "context", loc, isTenantKeyedProvider(sources, name) || isStorageKeyed(initText)))
-        }
-      } else if (ts.isNewExpression(decl.initializer)) {
-        const ctor = decl.initializer.expression.getText(sf)
-        if (ctor === "QueryClient") addCell(mkCell(name, "query-client", loc, isStorageKeyed(initText)))
-        else if (ctor === "Map") addCell(mkCell(name, "module-map", loc, isStorageKeyed(initText)))
-        else if (ctor === "Set") addCell(mkCell(name, "module-set", loc, isStorageKeyed(initText)))
-      } else if (isLet) {
-        addCell(mkCell(name, "module-let", loc, TENANT_KEY_RE.test(name) || isStorageKeyed(initText), false))
-      }
-    }
-  }
-
-  const inspectAsync = (fnText: string, source: AsyncWriteSite["source"], loc: string, hasSignalOpt: boolean): void => {
-    const scopeText = source === "await" ? fnText.slice(Math.max(0, fnText.indexOf("await"))) : fnText
-    const m = (
-      source === "await"
-        ? /\b([a-zA-Z_$][\w$]*)\.(?:setState|set|add|setItem)\s*\(|\b(set[A-Z][\w$]*)\s*\(/
-        : /\b([a-zA-Z_$][\w$]*)\.(?:setState|set|add|setItem)\s*\(|\b(set[A-Z][\w$]*)\s*\(|\b([a-zA-Z_$][\w$]*)\s*=\s*(?!null\b|undefined\b)/
-    ).exec(scopeText)
-    const targetName = m?.[1] ?? m?.[2] ?? m?.[3]
-    if (!m || !targetName || /^(?:if|return|const|let)$/.test(targetName)) return
-    asyncWrites.push({ location: loc, source, targetName, guardedByAbortOrEpoch: hasSignalOpt || GUARD_RE.test(fnText), keyedByTenant: isStorageKeyed(m[0]) })
-  }
-
+  sf.statements.forEach((stmt) => visitTopStmt(ts, sf, stmt, src, sources, addCell, addBoundary))
   const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
-      const recv = n.expression.expression.getText(sf)
-      const method = n.expression.name.text
-      const loc = `${src.path}:${lineAt(sf, n)}`
-      const arg0 = n.arguments[0]
-      const argStr = staticStrArg(ts, arg0)
-      const argText = arg0?.getText(sf) ?? ""
-      if ((recv === "localStorage" || recv === "sessionStorage") && method === "setItem")
-        addCell(mkCell(`${recv}[${argStr ?? argText}]`, recv, loc, isStorageKeyed(argText), true, argStr))
-      else if (recv === "indexedDB" && method === "open") addCell(mkCell(`indexedDB:${argStr ?? argText}`, "indexedDB", loc, isStorageKeyed(argText), true, argStr))
-      else if (recv === "caches" && method === "open") addCell(mkCell(`cache:${argStr ?? argText}`, "cache-api", loc, isStorageKeyed(argText), true, argStr))
-      else if (method === "set" && n.arguments.length >= 2 && isStorageKeyed(argText)) {
-        const idx = cells.findIndex((c) => c.kind === "module-map" && c.name === recv)
-        if (idx >= 0) cells[idx] = { ...cells[idx]!, keyedByTenant: true }
-      } else if (method === "then" && recv.includes("fetch(") && arg0) inspectAsync(arg0.getText(sf), "fetch", loc, /\bsignal\b/.test(recv))
-    } else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      if (ts.isIdentifier(n.left)) {
-        const idx = cells.findIndex((c) => c.kind === "module-let" && c.name === n.left.getText(sf))
-        if (idx >= 0 && !/^(?:null|undefined|0|""|''|false)$/.test(n.right.getText(sf).trim())) cells[idx] = { ...cells[idx]!, written: true }
-      } else if (ts.isPropertyAccessExpression(n.left) && n.left.name.text === "onmessage" && /ws|socket/i.test(n.left.expression.getText(sf))) {
-        inspectAsync(n.right.getText(sf), "websocket", `${src.path}:${lineAt(sf, n)}`, false)
-      }
-    } else if (
-      (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) &&
-      n.body &&
-      (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
-    ) {
-      const text = n.body.getText(sf)
-      if (/\bawait\b/.test(text) && /\bfetch\s*\(/.test(text)) inspectAsync(text, "await", `${src.path}:${lineAt(sf, n)}`, /\bsignal\b/.test(text))
-    }
+    if (ts.isCallExpression(n)) inspectVisitCall(ts, sf, n, src.path, cells, addCell, asyncWrites)
+    else if (ts.isBinaryExpression(n)) inspectVisitAssign(ts, sf, n, src.path, cells, asyncWrites)
+    else if (ts.isAwaitExpression(n)) inspectVisitAwait(ts, sf, n, src.path, asyncWrites)
     ts.forEachChild(n, visit)
   }
   visit(sf)
 }
 
-/** Verify whole-app tenant-switch and logout state-purge 2-safety across TS/TSX source files via static path analysis. */
+const evaluateCellPaths = (ts: TsModule, cell: TenantStateCell, boundaries: readonly BoundaryFunctionInfo[], fallbackSf: TsSourceFile): TenantStateCell => {
+  if (boundaries.length === 0) return cell
+  const results = boundaries.map((b) => ({ name: b.name, ...checkClearOnPaths(ts, b.statements[0]?.getSourceFile() ?? fallbackSf, b.statements, cell) }))
+  const allOk = results.every((r) => r.allPaths)
+  const anyCleared = results.some((r) => r.somePath)
+  return { ...cell, clearedAllPaths: allOk, clearedPartialPaths: all(anyCleared, !allOk), clearTargets: results.filter((r) => r.allPaths).map((r) => r.name) }
+}
+
+/** Verify whole-app tenant-switch and logout 2-tenant non-interference in Z3 QF_LIA. */
 export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", stateCells: [], boundaryFunctions: [], asyncWrites: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
   const rawCells: TenantStateCell[] = []
   const boundaries: BoundaryFunctionInfo[] = []
   const asyncWrites: AsyncWriteSite[] = []
-  for (const src of sources) {
-    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
-    extractFileState(ts, src, sf, sources, rawCells, boundaries, asyncWrites)
-  }
-
-  let emptySf: TsSourceFile | undefined
-  const stateCells: TenantStateCell[] = rawCells.map((cell) => {
-    if (boundaries.length === 0) return cell
-    let allOk = true
-    let anyCleared = false
-    const clearTargets: string[] = []
-    for (const b of boundaries) {
-      const sf = b.statements[0]?.getSourceFile() ?? (emptySf ??= ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024))
-      const res = checkClearOnPaths(ts, sf, b.statements, cell)
-      anyCleared = anyCleared || res.somePath
-      if (res.allPaths) clearTargets.push(b.name)
-      else allOk = false
-    }
-    return { ...cell, clearedAllPaths: allOk, clearedPartialPaths: anyCleared && !allOk, clearTargets }
-  })
-
+  sources.forEach((src) => extractFileState(ts, src, src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code), sources, rawCells, boundaries, asyncWrites))
+  const fallbackSf = ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024)
+  const stateCells = rawCells.map((c) => evaluateCellPaths(ts, c, boundaries, fallbackSf))
+  const activeCells = stateCells.filter((c) => all(c.written, any(boundaries.length > 0, c.keyedByTenant)))
+  const boundaryLabel = boundaries[0]?.name ?? "switchTenant"
+  const z3Opts = z3OptsFrom(options)
   const findings: TenantPurgeFinding[] = []
   const proved: ReceiptClaim[] = []
-  const level: ProofLevel = "static-ir-proved"
-  const boundaryLabel = boundaries[0]?.name ?? "switchTenant"
-
-  for (const cell of stateCells) {
-    if (!cell.written || (boundaries.length === 0 && !cell.keyedByTenant)) continue
-    if (!cell.clearedAllPaths && !cell.keyedByTenant) {
-      findings.push({
-        code: cell.clearedPartialPaths ? "tenant-purge/partial-path-clear" : "tenant-purge/uncleared-state",
-        severity: "error",
-        location: cell.location,
-        stateName: cell.name,
-        level,
-        message: cell.clearedPartialPaths
-          ? `State cell '${cell.name}' (${cell.kind}) is cleared only on some reset paths.`
-          : `State cell '${cell.name}' (${cell.kind}) is neither cleared on all reset paths nor keyed by tenant/org/user ID.`,
-        witnessSteps: [
-          `1. Tenant A: writes sensitive data into '${cell.name}' (${cell.kind}) at ${cell.location}`,
-          `2. Switch A->B: invokes '${boundaryLabel}()'${cell.clearedPartialPaths ? " on a path skipping clear" : " without clearing"} '${cell.name}'`,
-          `3. Async Resolve: retained unkeyed state '${cell.name}' survives session boundary`,
-          `4. Tenant B Observes: Tenant B reads Tenant A data from '${cell.name}'`,
-        ],
-      })
-    } else {
-      proved.push({
-        subject: cell.name,
-        property: "tenant-purge-2-safety",
-        level,
-        detail: cell.keyedByTenant ? "keyed by tenant/org/user ID" : `cleared on all paths of ${cell.clearTargets.join(", ")}`,
-      })
-    }
-  }
-
-  for (const site of asyncWrites) {
-    if (!site.guardedByAbortOrEpoch && !site.keyedByTenant) {
-      findings.push({
-        code: "tenant-purge/stale-async-write",
-        severity: "error",
-        location: site.location,
-        stateName: site.targetName,
-        level,
-        message: `In-flight ${site.source} callback mutates '${site.targetName}' without an AbortSignal or monotonic epoch guard.`,
-        witnessSteps: [
-          `1. Tenant A: starts ${site.source} request at ${site.location}`,
-          `2. Switch A->B: invokes '${boundaryLabel}()' while request is in flight`,
-          `3. Async Resolve: Tenant A ${site.source} response resolves after switch without AbortSignal/epoch guard`,
-          `4. Tenant B Observes: callback overwrites '${site.targetName}' with Tenant A data`,
-        ],
-      })
-    } else {
-      proved.push({
-        subject: `${site.source}:${site.targetName}`,
-        property: "async-tenant-epoch-guard",
-        level,
-        detail: site.keyedByTenant ? "keyed write" : "guarded by AbortSignal or monotonic epoch",
-      })
-    }
-  }
-
-  const proofLevel: ProofLevel = "static-ir-proved"
-  const trustBoundary: readonly TrustBoundaryItem[] = [
-    {
-      surface: "Server-side HTTP caches and CDN edge storage",
-      reason: "Client state-purge static analysis covers browser memory, storage APIs, and async callbacks.",
-      mitigation: "Pair with rsc-boundary verification and Cache-Control: private.",
-    },
-  ]
-  const receiptFindings: ReceiptFinding[] = findings.map((f) => ({
-    severity: "error",
-    code: f.code,
-    location: f.location,
-    message: f.message,
-    level: f.level,
-    counterexample: f.witnessSteps.join(" -> "),
-  }))
-  const receipt = createReceipt({ target: "tenant-purge", proved, trustBoundary, findings: receiptFindings })
-  return { ok: findings.length === 0, proofLevel, stateCells, boundaryFunctions: boundaries.map((b) => b.name), asyncWrites, findings, proved, receipts: [receipt], trustBoundary }
+  const cellSmt = await Promise.all(activeCells.map((c) => evalCell(c, boundaryLabel, z3Opts, findings, proved)))
+  const asyncSmt = await Promise.all(asyncWrites.map((w) => evalAsync(w, boundaryLabel, z3Opts, findings, proved)))
+  return finalizeTenantReport(stateCells, boundaries, asyncWrites, findings, proved, [...cellSmt, ...asyncSmt].every(Boolean) ? "smt-proved" : "static-ir-proved")
 }

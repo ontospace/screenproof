@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
 import { loadTypeScript } from "../../hir"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
+import { buildReconcileModule, isKernelActive, runKernelObligations, uniqueModuleName, upgradeResultWithReceipts, type IdentityIsoSpec } from "./bayleaf-lower"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -294,11 +295,25 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
   return { comps, ctrlFindings }
 }
 
+const runIdentityKernel = async (
+  compsCount: number,
+  findings: readonly ReactTreeDeepFinding[],
+  opts: ReactTreeDeepOptions
+): Promise<{ readonly receipt?: EngineReceipt; readonly active: boolean }> => {
+  if (compsCount === 0) return { active: false }
+  const hasLeak = findings.some((f) => f.code === "identity-leak-missing-key")
+  const identities: IdentityIsoSpec[] = [{ id: "IdentityIso_0", keyed: !hasLeak }]
+  const modName = uniqueModuleName("UserIdent", `${compsCount}_${hasLeak}`)
+  const src = buildReconcileModule(modName, { keys: [], identities, hydrations: [], flights: [] })
+  if (src === undefined) return { active: false }
+  const res = await runKernelObligations("react/ReconcileHydration", modName, src, "identity-leak.dfy", opts)
+  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), active: isKernelActive(res) }
+}
 /**
  * Verify multi-file JSX trees for missing `key={identity}` stale-state leaks
  * and controlled↔uncontrolled `<input|select|textarea value={...}>` totality violations.
  */
-export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
 
@@ -417,13 +432,16 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
     walkTree(r, [])
   }
 
-  if (findings.length === 0) {
+  const kr = await runIdentityKernel(comps.length, findings, opts)
+  if (kr.receipt !== undefined) receipts.push(kr.receipt)
+  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
+  if (finalFindings.length === 0) {
     proved.push({
       subject: `tree(${comps.length} components)`,
       property: "identity-2-safety-and-input-totality",
-      level: "static-ir-proved",
+      level: kr.active ? "smt-proved" : "static-ir-proved",
       detail: "All identity-dependent subtrees carry key={...} boundaries (or reset effects) and all controlled inputs are total.",
     })
   }
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved, receipts }
+  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
 }

@@ -18,4 +18,31 @@ export { checkDifferentialExecution } from "./differential"
 export { isTearAvailable, loadTearAdapter, runTearDstScenario } from "./tear"
 export { checkInvariantStrength, checkLemmaScriptSubset, isTautologicalInvariantSource, isUiMachineSource, readCompanionProof, synthesizePreservationHarness } from "./harness"
 export { verifyMachineFile, verifyProject } from "./runner"
+export { KERNEL_MODULE_NAMES, loadFrameworkKernel, proveAgainstFrameworkKernel } from "./kernel-compose"
+export type { BuiltinKernelId, ComposeKernelOptions, ComposeKernelResult, KernelId } from "./kernel-compose"
+export {
+  BUILTIN_FRAMEWORK_PLUGINS,
+  getAllFrameworkCatalogRules,
+  getAllFrameworkKernelSpecs,
+  getFrameworkPlugin,
+  getFrameworkPlugins,
+  registerFrameworkPlugin,
+  runFrameworkPlugins,
+  unregisterFrameworkPlugin,
+} from "../frameworks/index"
+export type {
+  FrameworkCatalogRule,
+  FrameworkKernelSpec,
+  FrameworkPhase,
+  FrameworkPlugin,
+  FrameworkSourceFile,
+  FrameworkVerifyContext,
+  FrameworkVerifyOutput,
+} from "../frameworks/index"
+export { verifyEffectSpecWithBayleaf } from "../frameworks/effect/compose"
+export type { EffectBayleafReport, EffectComposeOptions } from "../frameworks/effect/compose"
+export { detectExpoOfflineSyncInput, extractExpoDeepLinks, verifyExpoNavigationWithBayleaf, verifyExpoOfflineSyncWithBayleaf } from "../frameworks/expo/compose"
+export type { ExpoComposeOptions, ExpoDeepLinkSpec, ExpoKernelComposeResult, ExpoNavGraphInput, ExpoOfflineSyncInput } from "../frameworks/expo/compose"
+export { exactContractToKernelInput, verifyExactContractWithBayleaf, verifyExactMachineWithBayleaf, verifyExactProductWithBayleaf } from "../frameworks/exact/compose"
+export type { ExactComposeOptions, ExactKernelComposeResult, ExactMachineKernelInput, ExactTransitionInput } from "../frameworks/exact/compose"
 export * from "./deep/index"

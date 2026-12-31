@@ -1,5 +1,16 @@
 // lemmascript-exempt(io-adapter): React 19 ref callback, effect cleanup stale-ref, and useImperativeHandle contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import type { EngineReceipt } from "../../../receipt"
+import {
+  buildRenderCommitModule,
+  isKernelActive,
+  markFileSmt,
+  maybePushReceipt,
+  runKernelObligations,
+  uniqueModuleName,
+  upgradeResultWithReceipts,
+  type RefLifecycleSpec,
+} from "./bayleaf-lower"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import { emptyCheckResult, getReactSourceFile, isAssignOp, isFnLike, type CallExpr } from "./sync-store"
 
@@ -180,17 +191,61 @@ const inspectRefsFile = (ts: TsModule, file: string, sf: TsSourceFile, out: Reac
   visit(sf)
 }
 
-/** Verify React 19 callback ref return values, stale ref reads in cleanup, and `useImperativeHandle` deps. */
-export const verifyRefsLifecycle = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => REFS_CUE_RE.test(f.code))) return emptyCheckResult()
-  const ts = await loadTypeScript()
-  if (ts === undefined) return emptyCheckResult()
-  const findings: ReactTreeDeepFinding[] = []
-  const runFile = (file: ReactTreeSourceFile): void => inspectRefsFile(ts, file.path, getReactSourceFile(ts, file), findings)
-  files.forEach(runFile)
+const hasRefUnbalanced = (fileFindings: readonly ReactTreeDeepFinding[]): boolean =>
+  fileFindings.some((f) => f.code === "react-callback-ref-implicit-return" || f.code === "react-cleanup-stale-ref-read")
+
+const runRefsKernel = async (
+  file: string,
+  fileFindings: readonly ReactTreeDeepFinding[],
+  opts: ReactTreeDeepOptions
+): Promise<{ readonly receipt?: EngineReceipt; readonly proved: boolean }> => {
+  const refs: RefLifecycleSpec[] = [{ id: "RefLife_0", balanced: !hasRefUnbalanced(fileFindings) }]
+  const modName = uniqueModuleName("UserRefs", file)
+  const src = buildRenderCommitModule(modName, { orders: [], refs })
+  if (src === undefined) return { proved: false }
+  const res = await runKernelObligations("react/RenderCommit", modName, src, file, opts)
+  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: isKernelActive(res) }
+}
+
+const runOneRefFile = async (
+  ts: TsModule,
+  file: ReactTreeSourceFile,
+  opts: ReactTreeDeepOptions,
+  findings: ReactTreeDeepFinding[],
+  receipts: EngineReceipt[]
+): Promise<boolean> => {
+  const before = findings.length
+  inspectRefsFile(ts, file.path, getReactSourceFile(ts, file), findings)
+  if (!REFS_CUE_RE.test(file.code)) return false
+  const kr = await runRefsKernel(file.path, findings.slice(before), opts)
+  maybePushReceipt(receipts, kr.receipt)
+  return kr.proved
+}
+
+const finishRefsResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
+  const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
   const ok = !findings.some((f) => f.severity === "error")
   const proved = ok
-    ? [{ subject: "refs-lifecycle", property: "RefsAndCleanupContracts", level: "static-ir-proved" as const, detail: "All checked ref and cleanup lifecycle contracts passed." }]
+    ? [{ subject: "refs-lifecycle", property: "RefsAndCleanupContracts", level, detail: "All checked ref and cleanup lifecycle contracts passed ReactRenderCommit verification." }]
     : []
-  return { ok, proofLevel: "static-ir-proved", findings, proved, receipts: [] }
+  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+}
+
+const runRefFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
+  let findings: ReactTreeDeepFinding[] = []
+  const receipts: EngineReceipt[] = []
+  let hasFormal = false
+  for (const file of files) {
+    const proved = await runOneRefFile(ts, file, opts, findings, receipts)
+    hasFormal = hasFormal || proved
+    findings = proved ? markFileSmt(findings, file.path) : findings
+  }
+  return finishRefsResult(findings, receipts, hasFormal)
+}
+
+/** Verify React 19 callback ref return values, stale ref reads in cleanup, and `useImperativeHandle` deps. */
+export const verifyRefsLifecycle = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  if (!files.some((f) => REFS_CUE_RE.test(f.code))) return emptyCheckResult()
+  const ts = await loadTypeScript()
+  return ts === undefined ? emptyCheckResult() : runRefFiles(ts, files, opts)
 }

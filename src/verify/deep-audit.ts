@@ -3,9 +3,9 @@ import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { VcCache } from "./cache"
+import { runFrameworkPlugins } from "../frameworks/index"
 import { verifyConcurrencyDeep } from "./deep/concurrency/index"
 import { verifyJankDeep } from "./deep/jank/index"
-import { verifyReactTreeDeep } from "./deep/react-tree/index"
 import { verifySecurityDeep } from "./deep/security/index"
 import { verifySystemsDeep } from "./deep/systems/index"
 import type { FormalAuditResult } from "./formal-verifiers"
@@ -36,11 +36,6 @@ const isDeepSuiteEnabled = (enabledRuleIds: ReadonlySet<string> | undefined, pre
   }
   return false
 }
-
-const REACT_TREE_CUE_RE =
-  /\b(?:useState|useEffect|useLayoutEffect|useOptimistic|startTransition|useTransition|useDeferredValue|useActionState|useSyncExternalStore|useReducer|useImperativeHandle|useRef|ErrorBoundary|componentDidCatch|flushSync|createContext)\b|<Activity\b|\.Provider\b|\bmemo\s*\(|["']use client["']|["']use server["']/
-
-const hasReactTreeCue = (c: string): boolean => REACT_TREE_CUE_RE.test(c)
 
 const hasConcurrencyCue = (c: string): boolean =>
   c.includes("useQuery") ||
@@ -198,28 +193,31 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   }
   const tasks: Promise<void>[] = []
 
-  // 1. Inter-component React tree & concurrent rendering (lazy ASTs only when suite has cues)
-  if (isDeepSuiteEnabled(enabledRuleIds, "deep/react") && tsxFiles.some((f) => hasReactTreeCue(f.code))) {
-    tasks.push(
-      (async () => {
-        const parsedTsx = tsxFiles.filter((f) => hasReactTreeCue(f.code)).map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) }))
-        const rep = await verifyReactTreeDeep(parsedTsx, sharedDeepOpts)
-        for (const f of rep.findings) {
-          if (!inScope(f.file, onlyFiles)) continue
-          findings.push({
-            severity: f.severity,
-            code: `deep/react/${f.code}`,
-            location: `${f.file}:${f.line}`,
-            message: f.message,
-            level: f.level,
-            ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
-          })
-        }
-        proved.push(...rep.proved)
-        addTrust(rep.trustBoundary)
-      })()
-    )
-  }
+  // 1. Registered deep-phase framework plugins (built-in: React 18/19 + all 5 React Dafny kernels)
+  tasks.push(
+    (async () => {
+      const fwOut = await runFrameworkPlugins(
+        {
+          project,
+          codeFiles,
+          tsxFiles,
+          allProjectPaths: project.files,
+          ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
+          ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+          skipSmt: !useSmt,
+          timeoutMs,
+          astCache,
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+        },
+        "deep"
+      )
+      findings.push(...fwOut.findings)
+      proved.push(...fwOut.proved)
+      for (const id of fwOut.coveredRuleIds) coveredRuleIds.add(id)
+      addTrust(fwOut.trustBoundary)
+    })()
+  )
 
   // 2. Hyperproperty security (whole-app tenant purge, RSC, OAuth/WebAuthn, permission/XS-Leak)
   const projectHasServerOrCache = isDeepSuiteEnabled(enabledRuleIds, "deep/security") && codeFiles.some((f) => SECURITY_SERVER_CACHE_RE.test(f.code))
