@@ -1,5 +1,6 @@
 // lemmascript-exempt(test-harness): Unit tests for inter-component React tree & concurrent rendering deep formal verification.
 import { describe, expect, test } from "bun:test"
+import { findBayleafBinary } from "../src/verify/bayleaf"
 import { loadTypeScript } from "../src/verify/hir"
 import { verifyCommitOrder, verifyConcurrent, verifyIdentityLeak, verifyPingPong, verifyReactTreeDeep } from "../src/verify/deep/react-tree/index"
 
@@ -353,7 +354,7 @@ export const NotesEditor = ({ initialNote }) => {
     expect(res.ok).toBe(false)
     const leak = res.findings.find((f) => f.code === "identity-leak-missing-key")
     expect(leak).toBeDefined()
-    expect(leak?.level).toBe("smt-proved")
+    expect(leak?.level).toBe(findBayleafBinary() !== undefined ? "smt-proved" : "static-ir-proved")
     expect(leak?.file).toBe("ProfileTabs.tsx")
     expect(leak?.counterexample).toContain("alice")
     expect(leak?.counterexample).toContain("bob")
@@ -496,7 +497,7 @@ export const TodoList = ({ items }) => {
     expect(badRes.ok).toBe(false)
     const f = badRes.findings.find((x) => x.code === "concurrent-optimistic-rollback-clobber")
     expect(f).toBeDefined()
-    expect(f?.level).toBe("smt-proved")
+    expect(f?.level).toBe(findBayleafBinary() !== undefined ? "smt-proved" : "static-ir-proved")
 
     const good = [
       {

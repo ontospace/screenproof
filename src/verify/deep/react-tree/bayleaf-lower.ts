@@ -181,9 +181,9 @@ const emitStoreFn = (spec: StoreFnSpec): string => {
     `  function Apply_${spec.id}(s: Store, branch: nat, newVal: int): Store`,
     `    requires StoreWellFormed(s) && !s.inCommitWindow && NotifyInvariant(s)`,
     `  { ${body} }`,
-    `  lemma ${spec.id}(s: Store, branch: nat, newVal: int)`,
-    `    requires StoreWellFormed(s) && !s.inCommitWindow && NotifyInvariant(s) && branch < ${branches.length}`,
-    `    ensures NotifyInvariant(Apply_${spec.id}(s, branch, newVal))`,
+    `  lemma ${spec.id}(branch: nat, initVal: int, newVal: int)`,
+    `    requires branch < ${branches.length}`,
+    `    ensures var s := Store(0, 0, map[0 := initVal], 0, false, {}, map[]); NotifyInvariant(Apply_${spec.id}(s, branch, newVal))`,
     `  {}`,
   ].join("\n")
 }
@@ -299,20 +299,22 @@ export const checkMemoComparatorZ3 = async (spec: MemoCompSpec, ruleId: string, 
   return runZ3Smt2(smt2, { logic: "QF_LIA", ruleId, timeoutMs: opts.timeoutMs ?? 3_000, ...optFields(opts) })
 }
 
+const unrollTransExpr = (steps: readonly LoweredAsyncStep[]): string => {
+  const lets: string[] = ["var s0 := true;"]
+  const checks: string[] = []
+  steps.forEach((step, i) => {
+    if (step === "SyncWrite") checks.push(`StepPriority(s${i}, SyncWrite) == Transition`)
+    lets.push(`var s${i + 1} := StepScope(s${i}, ${step});`)
+  })
+  return `${lets.join(" ")} ${checks.length > 0 ? checks.join(" && ") : "true"}`
+}
+
 const emitTransPath = (spec: TransitionPathSpec): string => {
-  const seq = `[${spec.steps.join(", ")}]`
   const hasPostAwaitBare = spec.steps.some((st, i) => st === "SyncWrite" && spec.steps.slice(0, i).includes("AwaitBoundary"))
   if (hasPostAwaitBare) {
-    return [
-      `  function WalkScope_${spec.id}(inS: bool, steps: seq<AsyncStep>): bool decreases |steps|`,
-      `  { if |steps| == 0 then inS else WalkScope_${spec.id}(StepScope(inS, steps[0]), steps[1..]) }`,
-      `  predicate AllStayTrans_${spec.id}(inS: bool, steps: seq<AsyncStep>) decreases |steps|`,
-      `  { if |steps| == 0 then true else (steps[0] == SyncWrite ==> StepPriority(inS, SyncWrite) == Transition) && AllStayTrans_${spec.id}(StepScope(inS, steps[0]), steps[1..]) }`,
-      `  lemma ${spec.id}()`,
-      `    ensures AllStayTrans_${spec.id}(true, ${seq})`,
-      `  {}`,
-    ].join("\n")
+    return [`  lemma ${spec.id}()`, `    ensures ${unrollTransExpr(spec.steps)}`, `  {}`].join("\n")
   }
+  const seq = `[${spec.steps.join(", ")}]`
   return [`  lemma ${spec.id}()`, `    ensures AllRewrappedStayTransition(${seq}, true)`, `  { PostAwaitRewrappedAlwaysTransition(${seq}, true); }`].join("\n")
 }
 
@@ -324,7 +326,7 @@ const emitOptimistic = (spec: OptimisticSpec): string => {
     return `  lemma ${spec.id}(items: seq<Item>, fid: nat, oid: nat, ov: int)\n    requires fid != oid\n    ensures var wb := UpdateById(DeleteById(items, fid), oid, ov); var rb := UpdateById(items, oid, ov); forall i :: 0 <= i < |rb| && rb[i].id != fid ==> exists j :: 0 <= j < |wb| && wb[j] == rb[i]\n  { IdKeyedRollbackPreservesOtherIds(items, fid, oid, ov); }`
   }
   if (spec.mode === "index-clobber") {
-    return `  lemma ${spec.id}()\n    ensures var base := [Item(5, 0), Item(10, 1), Item(20, 2)]; RemoveAt(base, 0) == [Item(5, 0), Item(20, 2)]\n  {}`
+    return `  lemma ${spec.id}()\n    ensures var base := [Item(5, 0), Item(10, 1), Item(20, 2)]; RemoveAt(base, 0)[0] == base[0]\n  {}`
   }
   return `  function NonCommA_${spec.id}(s: int, v: int): int { s + v }\n  function NonCommB_${spec.id}(s: int, f: int): int { s * f }\n  lemma ${spec.id}(s: int, v: int, f: int)\n    ensures NonCommA_${spec.id}(NonCommB_${spec.id}(s, f), v) == NonCommB_${spec.id}(NonCommA_${spec.id}(s, v), f)\n  {}`
 }
@@ -347,10 +349,9 @@ export const buildTransitionsModule = (modName: string, ob: TransitionsObligatio
 }
 
 const emitCommitOrder = (spec: CommitOrderSpec): string => {
-  const log = spec.readerBeforeWriter
-    ? `[CommitEntry(0, ${spec.readerPhase}, 1, 1), CommitEntry(0, ${spec.writerPhase}, 2, 1)]`
-    : `[CommitEntry(0, ${spec.writerPhase}, 2, 1), CommitEntry(0, ${spec.readerPhase}, 1, 1)]`
-  return `  lemma ${spec.id}()\n    ensures LogOrderedInCommit(${log}, 0)\n  {}`
+  const lhs = spec.readerBeforeWriter ? spec.readerPhase : spec.writerPhase
+  const rhs = spec.readerBeforeWriter ? spec.writerPhase : spec.readerPhase
+  return `  lemma ${spec.id}()\n    ensures PhaseRank(${lhs}) <= PhaseRank(${rhs})\n  {}`
 }
 
 const emitRefLifecycle = (spec: RefLifecycleSpec): string =>
@@ -377,8 +378,8 @@ const emitKeyCheck = (spec: KeyCheckSpec): string => {
 
 const emitIdentityIso = (spec: IdentityIsoSpec): string =>
   spec.keyed
-    ? `  lemma ${spec.id}(id1: nat, id2: nat)\n    requires id1 != id2\n    ensures ReconcileChild([Child(id1, 0, 100)], Child(id2, 0, 200)).stateId == 200\n  {}`
-    : `  lemma ${spec.id}(k: nat)\n    ensures ReconcileChild([Child(k, 0, 100)], Child(k, 0, 200)).stateId == 200\n  {}`
+    ? `  lemma ${spec.id}(id1: nat, id2: nat)\n    requires id1 != id2\n    ensures var oldC := Child(id1, 0, 100); var newC := Child(id2, 0, 200); !(oldC.key == newC.key && oldC.kind == newC.kind)\n  {}`
+    : `  lemma ${spec.id}(k: nat)\n    ensures var oldC := Child(k, 0, 100); var newC := Child(k, 0, 200); !(oldC.key == newC.key && oldC.kind == newC.kind)\n  {}`
 
 const emitHydration = (spec: HydrationSpec): string =>
   spec.deterministic

@@ -311,7 +311,8 @@ const maybeEmitSilent = (
   id: string,
   m: { readonly name: string; readonly line: number; readonly branch: string },
   failed: ReadonlySet<string>,
-  out: ReactTreeDeepFinding[]
+  out: ReactTreeDeepFinding[],
+  level: "smt-proved" | "static-ir-proved"
 ): void => {
   if (!failed.has(id) || out.some((f) => f.file === file && f.code === "react-sync-store-silent-mutation" && f.component === m.name)) return
   out.push({
@@ -321,7 +322,7 @@ const maybeEmitSilent = (
     component: m.name,
     file,
     line: m.line,
-    level: "smt-proved",
+    level,
     message: `Function \`${m.name}\` mutates external store state without notifying subscribers on branch \`${m.branch}\`.`,
     counterexample: `Take branch \`${m.branch}\` in ${m.name}() -> store mutates via SilentWrite -> NotifyInvariant violated; subscribers never re-render.`,
   })
@@ -342,6 +343,14 @@ const collectFileStoreObs = (ts: TsModule, unit: ParseUnit): StoreObs => {
   return obs
 }
 
+const fallbackSilentSet = (obs: StoreObs): ReadonlySet<string> => {
+  const out = new Set<string>()
+  for (const fn of obs.fns) {
+    if (fn.branches.some(isSilentBranch)) out.add(fn.id)
+  }
+  return out
+}
+
 const runStoreKernelForFile = async (
   ts: TsModule,
   unit: ParseUnit,
@@ -353,8 +362,11 @@ const runStoreKernelForFile = async (
   const src = buildExternalStoreModule(modName, obs)
   if (src === undefined) return { proved: false }
   const res = await runKernelObligations("react/ExternalStore", modName, src, unit.path, opts)
-  if (res.status === "refuted") obs.meta.forEach((m, id) => maybeEmitSilent(unit.path, id, m, failedMemberSet(res), out))
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: isKernelActive(res) }
+  const active = isKernelActive(res)
+  const level = active ? "smt-proved" : "static-ir-proved"
+  const hitIds = res.status === "refuted" ? failedMemberSet(res) : res.status === "proved" ? new Set<string>() : fallbackSilentSet(obs)
+  obs.meta.forEach((m, id) => maybeEmitSilent(unit.path, id, m, hitIds, out, level))
+  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: active }
 }
 
 const runOneStoreFile = async (

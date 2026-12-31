@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
 import {
   verifyBailoutContracts,
@@ -55,11 +56,12 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       ],
       { cache: sharedCache }
     )
+    const hasNative = findBayleafBinary() !== undefined
     expect(bad.ok).toBe(false)
-    expect(bad.proofLevel).toBe("smt-proved")
+    expect(bad.proofLevel).toBe(hasNative ? "smt-proved" : "static-ir-proved")
     const hit = bad.findings.find((f) => f.code === "react-sync-store-silent-mutation")
     expect(hit).toBeDefined()
-    expect(hit?.level).toBe("smt-proved")
+    expect(hit?.level).toBe(hasNative ? "smt-proved" : "static-ir-proved")
     expect(hit?.message).toContain("silent")
     assertLegible(bad)
 
