@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Post-order React Fiber commit-order, ref-attachment, and flushSync lifecycle verifier.
 import { loadTypeScript } from "../../hir"
 import type { ReceiptClaim } from "../../../receipt"
-import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
+import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -41,6 +41,8 @@ interface CompCommitInfo {
   readonly flushSyncCalls: readonly { readonly line: number; readonly phase: CommitPhase }[]
 }
 
+const COMMIT_CUE_RE = /\b(?:useRef|useLayoutEffect|useEffect|useImperativeHandle|useInsertionEffect|flushSync|forwardRef|useContext|createContext|ref)\b|Ref\b/
+
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
 const isComponentName = (name: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(name)
@@ -54,9 +56,10 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
     for (const p of params) {
       if (ts.isObjectBindingPattern(p.name)) {
         for (const el of p.name.elements) {
-          const pName = (el.propertyName ?? el.name).getText(sf)
-          props.add(el.name.getText(sf))
-          if (pName === "ref") forwardedRefName = el.name.getText(sf)
+          const pName = fastNodeText(ts, sf, el.propertyName ?? el.name)
+          const lName = fastNodeText(ts, sf, el.name)
+          props.add(lName)
+          if (pName === "ref") forwardedRefName = lName
         }
       } else if (ts.isIdentifier(p.name)) props.add(p.name.text)
     }
@@ -70,16 +73,16 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
 
     const scanDecls = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && n.initializer && ts.isCallExpression(n.initializer)) {
-        const callee = n.initializer.expression.getText(sf)
+        const callee = fastCalleeName(ts, n.initializer.expression)
         if ((callee === "useRef" || callee === "React.useRef") && ts.isIdentifier(n.name)) localRefs.add(n.name.text)
         if (callee === "useContext" && n.initializer.arguments[0]) {
-          const ctxName = n.initializer.arguments[0].getText(sf)
+          const ctxName = fastNodeText(ts, sf, n.initializer.arguments[0])
           if (ctxNames.has(ctxName) || /Context$/.test(ctxName)) {
             if (ts.isIdentifier(n.name)) contextRefs.set(n.name.text, `ctx:${ctxName}`)
             else if (ts.isObjectBindingPattern(n.name)) {
               for (const el of n.name.elements) {
-                const field = (el.propertyName ?? el.name).getText(sf)
-                contextRefs.set(el.name.getText(sf), `ctx:${ctxName}:${field}`)
+                const field = fastNodeText(ts, sf, el.propertyName ?? el.name)
+                contextRefs.set(fastNodeText(ts, sf, el.name), `ctx:${ctxName}:${field}`)
               }
             }
           }
@@ -99,7 +102,7 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
 
     const walk = (n: TsNode, phase: CommitPhase): void => {
       if (ts.isCallExpression(n)) {
-        const callee = n.expression.getText(sf)
+        const callee = fastCalleeName(ts, n.expression)
         if (callee === "useLayoutEffect" || callee === "React.useLayoutEffect" || callee === "useInsertionEffect") {
           const cb = n.arguments[0]
           if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) walk(cb.body, "layout")
@@ -111,7 +114,8 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
           return
         }
         if (callee === "useImperativeHandle" || callee === "React.useImperativeHandle") {
-          const refArg = n.arguments[0]?.getText(sf).trim()
+          const refArgNode = n.arguments[0]
+          const refArg = refArgNode ? fastNodeText(ts, sf, refArgNode).trim() : undefined
           const key = refArg !== undefined ? resolveRefKey(refArg) : undefined
           if (key !== undefined) writes.push({ refKey: key, component: name, file, line: lineOf(ts, sf, n), phase: "layout", kind: "imperative-handle" })
           return
@@ -124,15 +128,15 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
           const recv = n.expression.expression
           const method = n.expression.name.text
           if (ts.isPropertyAccessExpression(recv) && recv.name.text === "current" && (method === "set" || method === "push" || method === "add")) {
-            const root = recv.expression.getText(sf)
+            const root = fastNodeText(ts, sf, recv.expression)
             const key = resolveRefKey(root)
             if (key !== undefined) writes.push({ refKey: key, component: name, file, line: lineOf(ts, sf, n), phase, kind: "registry-write" })
           } else if (method === "set" || method === "register" || method === "add") {
-            const root = recv.getText(sf)
+            const root = fastNodeText(ts, sf, recv)
             const key = resolveRefKey(root)
             if (key !== undefined) writes.push({ refKey: key, component: name, file, line: lineOf(ts, sf, n), phase, kind: "registry-write" })
           } else if (method === "get" || method === "forEach" || method === "values" || method === "has") {
-            const root = recv.getText(sf)
+            const root = fastNodeText(ts, sf, recv)
             const key = resolveRefKey(root)
             if (key !== undefined && (phase === "layout" || phase === "render")) {
               reads.push({ refKey: key, component: name, file, line: lineOf(ts, sf, n), phase, detail: `${root}.${method}()` })
@@ -142,7 +146,7 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
       }
 
       if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(n.left) && n.left.name.text === "current") {
-        const root = n.left.expression.getText(sf)
+        const root = fastNodeText(ts, sf, n.left.expression)
         const key = resolveRefKey(root)
         if (key !== undefined) {
           writes.push({ refKey: key, component: name, file, line: lineOf(ts, sf, n), phase, kind: "assign-current" })
@@ -152,7 +156,7 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
       }
 
       if (ts.isPropertyAccessExpression(n) && n.name.text === "current") {
-        const root = n.expression.getText(sf)
+        const root = fastNodeText(ts, sf, n.expression)
         const key = resolveRefKey(root)
         if (key !== undefined) {
           const parent = n.parent
@@ -166,40 +170,47 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
       }
 
       if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-        const tag = n.tagName.getText(sf)
+        const tag = fastNodeText(ts, sf, n.tagName)
+        const isCompTag = isComponentName(tag)
+        const isProvider = tag.endsWith(".Provider")
         for (const attr of n.attributes.properties) {
           if (!ts.isJsxAttribute(attr) || !attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) continue
-          const attrName = attr.name.getText(sf)
-          const exprText = attr.initializer.expression.getText(sf).trim()
+          const attrName = fastNodeText(ts, sf, attr.name)
           if (/^on[A-Z]/.test(attrName)) {
             walk(attr.initializer.expression, "handler")
             continue
           }
           if (attrName === "ref") {
+            const exprText = fastNodeText(ts, sf, attr.initializer.expression).trim()
             const key = resolveRefKey(exprText)
             if (key !== undefined) {
-              if (isComponentName(tag)) childLinks.push({ child: tag, prop: "__forwarded__", refLocal: key, line: lineOf(ts, sf, attr) })
+              if (isCompTag) childLinks.push({ child: tag, prop: "__forwarded__", refLocal: key, line: lineOf(ts, sf, attr) })
               else writes.push({ refKey: key, component: name, file, line: lineOf(ts, sf, attr), phase: "mutation-jsx", kind: "jsx-ref" })
             }
-          } else if (attrName === "value" && tag.endsWith(".Provider")) {
+          } else if (attrName === "value" && isProvider) {
             const ctxName = tag.slice(0, -".Provider".length)
+            const expr = attr.initializer.expression
+            const exprText = fastNodeText(ts, sf, expr).trim()
             const key = resolveRefKey(exprText)
             if (key !== undefined) childLinks.push({ child: `__ctx__:${ctxName}`, prop: "__value__", refLocal: key, line: lineOf(ts, sf, attr) })
-            else if (ts.isObjectLiteralExpression(attr.initializer.expression)) {
-              for (const prop of attr.initializer.expression.properties) {
+            else if (ts.isObjectLiteralExpression(expr)) {
+              for (const prop of expr.properties) {
                 if (ts.isShorthandPropertyAssignment(prop)) {
                   const pKey = resolveRefKey(prop.name.text)
                   if (pKey !== undefined) childLinks.push({ child: `__ctx__:${ctxName}`, prop: prop.name.text, refLocal: pKey, line: lineOf(ts, sf, prop) })
                 } else if (ts.isPropertyAssignment(prop)) {
-                  const pKey = resolveRefKey(prop.initializer.getText(sf).trim())
-                  if (pKey !== undefined) childLinks.push({ child: `__ctx__:${ctxName}`, prop: prop.name.getText(sf), refLocal: pKey, line: lineOf(ts, sf, prop) })
+                  const pKey = resolveRefKey(fastNodeText(ts, sf, prop.initializer).trim())
+                  if (pKey !== undefined) childLinks.push({ child: `__ctx__:${ctxName}`, prop: fastNodeText(ts, sf, prop.name), refLocal: pKey, line: lineOf(ts, sf, prop) })
                 }
               }
             }
             continue
-          } else if (isComponentName(tag) && (/Ref$/.test(attrName) || contextRefs.has(exprText) || localRefs.has(exprText))) {
-            const key = resolveRefKey(exprText)
-            if (key !== undefined) childLinks.push({ child: tag, prop: attrName, refLocal: key, line: lineOf(ts, sf, attr) })
+          } else if (isCompTag) {
+            const exprText = fastNodeText(ts, sf, attr.initializer.expression).trim()
+            if (/Ref$/.test(attrName) || contextRefs.has(exprText) || localRefs.has(exprText)) {
+              const key = resolveRefKey(exprText)
+              if (key !== undefined) childLinks.push({ child: tag, prop: attrName, refLocal: key, line: lineOf(ts, sf, attr) })
+            }
           }
         }
         return
@@ -237,10 +248,11 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
         if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
           processComp(decl.name.text, decl.initializer.parameters, decl.initializer.body, decl)
         } else if (ts.isCallExpression(decl.initializer)) {
-          const callee = decl.initializer.expression.getText(sf)
+          const callee = fastCalleeName(ts, decl.initializer.expression)
           const inner = decl.initializer.arguments[0]
           if ((callee === "forwardRef" || callee === "React.forwardRef") && inner && (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner))) {
-            const refParam = inner.parameters[1]?.name.getText(sf)
+            const p1 = inner.parameters[1]?.name
+            const refParam = p1 ? fastNodeText(ts, sf, p1) : undefined
             processComp(decl.name.text, inner.parameters.slice(0, 1), inner.body, decl, refParam)
           }
         }
@@ -265,9 +277,10 @@ export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], _
 
   const ctxNames = new Set<string>()
   for (const pf of parsed) {
+    if (!pf.sf.text.includes("createContext")) continue
     const findCtx = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)) {
-        const callee = n.initializer.expression.getText(pf.sf)
+        const callee = fastCalleeName(ts, n.initializer.expression)
         if (callee === "createContext" || callee === "React.createContext") ctxNames.add(n.name.text)
       }
       ts.forEachChild(n, findCtx)
@@ -275,7 +288,7 @@ export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], _
     findCtx(pf.sf)
   }
 
-  const comps = parsed.flatMap((pf) => extractCommitInfo(ts, pf.sf, pf.path, ctxNames))
+  const comps = parsed.flatMap((pf) => (COMMIT_CUE_RE.test(pf.sf.text) ? extractCommitInfo(ts, pf.sf, pf.path, ctxNames) : []))
   const findings: ReactTreeDeepFinding[] = []
 
   // Map child component + prop -> canonical parent ref key (union-find style resolution)
@@ -307,18 +320,27 @@ export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], _
   }
 
   // Also link Context provider value refs to ctx:<ContextName>
+  const ancestorCache = new Map<string, boolean>()
   const isAncestor = (anc: string, desc: string): boolean => {
+    const cacheKey = `${anc}\0${desc}`
+    const cached = ancestorCache.get(cacheKey)
+    if (cached !== undefined) return cached
     const queue = [desc]
     const visited = new Set<string>()
-    while (queue.length > 0) {
-      const cur = queue.shift()!
+    let qi = 0
+    while (qi < queue.length) {
+      const cur = queue[qi++]!
       if (visited.has(cur)) continue
       visited.add(cur)
       for (const p of parentsOf.get(cur) ?? []) {
-        if (p === anc) return true
+        if (p === anc) {
+          ancestorCache.set(cacheKey, true)
+          return true
+        }
         queue.push(p)
       }
     }
+    ancestorCache.set(cacheKey, false)
     return false
   }
 

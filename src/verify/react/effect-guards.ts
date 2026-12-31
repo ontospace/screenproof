@@ -32,7 +32,7 @@ export const parseCancelGuardExpr = (ts: TsModule, sf: TsSourceFile, expr: impor
       const wantAbort = (!negated && op === ts.SyntaxKind.BarBarToken) || (negated && op === ts.SyntaxKind.AmpersandAmpersandToken)
       if (l !== undefined && l.abortWhenTrue === wantAbort) return l
       if (r !== undefined && r.abortWhenTrue === wantAbort) return r
-      return l ?? r
+      return undefined
     }
   }
   const text = expr.getText(sf).trim()

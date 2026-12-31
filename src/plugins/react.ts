@@ -1,10 +1,8 @@
 // lemmascript-exempt(io-adapter): Built-in reactPlugin pack (category correctness, preset recommended) covering P11 Deep React rules.
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
+import { createAstCache, getCachedAst, lineOf, loadTypeScript, type AstCache, type TsModule, type TsNode } from "../verify/ast-utils"
 import { hasAnyFile, isTsxFile, makeDiag, readTextFiles, scanRegexDiagnostics } from "./shared"
-
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
 
 const SAFE_EFFECT_OR_SCHEDULER_CALLS = new Set([
   "useEffect",
@@ -27,16 +25,14 @@ const RENDER_TIME_CALLBACK_CALLS = new Set(["useMemo", "map", "flatMap", "filter
 
 const HANDLER_NAME_RE = /^(?:handle|on)[A-Z]/
 
-let cachedTs: TsModule | null | undefined
-const loadTs = async (): Promise<TsModule | undefined> => {
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  try {
-    cachedTs = await import("typescript")
-    return cachedTs
-  } catch {
-    cachedTs = null
-    return undefined
+const projectAstCaches = new WeakMap<ProjectSnapshot, AstCache>()
+const getProjectAstCache = (ts: TsModule, project: ProjectSnapshot): AstCache => {
+  let cache = projectAstCaches.get(project)
+  if (cache === undefined) {
+    cache = createAstCache(ts)
+    projectAstCaches.set(project, cache)
   }
+  return cache
 }
 
 const getCalleeName = (ts: TsModule, expr: TsNode): string | undefined => {
@@ -109,9 +105,8 @@ const isInSafeRefMutationScope = (ts: TsModule, mutationNode: TsNode): boolean =
   return false
 }
 
-const scanRefPurityAst = (ts: TsModule, filePath: string, content: string): { line: number; text: string }[] => {
-  const kind = filePath.endsWith(".tsx") || filePath.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true, kind)
+const scanRefPurityAst = (ts: TsModule, cache: AstCache, filePath: string, content: string): { line: number; text: string }[] => {
+  const sf = getCachedAst(ts, cache, filePath, content)
   const hits: { line: number; text: string }[] = []
 
   const visit = (node: TsNode): void => {
@@ -126,8 +121,7 @@ const scanRefPurityAst = (ts: TsModule, filePath: string, content: string): { li
     }
 
     if (target !== undefined && !isInSafeRefMutationScope(ts, target)) {
-      const pos = sf.getLineAndCharacterOfPosition(target.getStart(sf))
-      hits.push({ line: pos.line + 1, text: target.getText(sf).replaceAll(/\s+/g, " ").trim() })
+      hits.push({ line: lineOf(sf, target), text: target.getText(sf).replaceAll(/\s+/g, " ").trim() })
     }
     ts.forEachChild(node, visit)
   }
@@ -150,22 +144,26 @@ const lostUpdatesRule = defineRule({
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const file of readTextFiles(ctx.project, isTsxFile)) {
+      if (!file.content.includes("useState")) continue
       const setterRe = /const\s+\[(\w+),\s*(set\w+)\]\s*=\s*useState\b/g
+      const pairs = new Map<string, string>()
       let decl = setterRe.exec(file.content)
       while (decl !== null) {
-        const stateName = decl[1] ?? ""
-        const setterName = decl[2] ?? ""
-        const directUpdate = new RegExp(`\\b${setterName}\\(\\s*${stateName}\\s*[+\\-*]\\s*[^,)]+\\)`)
-        out.push(
-          ...scanRegexDiagnostics({
-            ctx,
-            files: [file],
-            pattern: directUpdate,
-            message: (m) => `Direct update "${m[0].trim()}" risks lost updates under React batching; use functional updater "${setterName}((prev) => ...)".`,
-          })
-        )
+        pairs.set(decl[2] ?? "", decl[1] ?? "")
         decl = setterRe.exec(file.content)
       }
+      if (pairs.size === 0) continue
+      const setters = [...pairs.keys()].join("|")
+      const directUpdate = new RegExp(`\\b(${setters})\\(\\s*(\\w+)\\s*[+\\-*]\\s*[^,)]+\\)`)
+      out.push(
+        ...scanRegexDiagnostics({
+          ctx,
+          files: [file],
+          pattern: directUpdate,
+          filter: (m) => pairs.get(m[1] ?? "") === (m[2] ?? ""),
+          message: (m) => `Direct update "${m[0].trim()}" risks lost updates under React batching; use functional updater "${m[1]}((prev) => ...)".`,
+        })
+      )
     }
     return out
   },
@@ -248,7 +246,7 @@ const refPurityRule = defineRule({
   run: async (ctx) => {
     const files = readTextFiles(ctx.project, isTsxFile)
     if (files.length === 0) return []
-    const ts = await loadTs()
+    const ts = await loadTypeScript()
     if (ts === undefined) {
       return scanRegexDiagnostics({
         ctx,
@@ -259,10 +257,12 @@ const refPurityRule = defineRule({
         proofLevel: "ast-pattern",
       })
     }
+    const cache = getProjectAstCache(ts, ctx.project)
     ctx.markChecked?.(files.length)
     const out: RuleDiagnostic[] = []
     for (const file of files) {
-      for (const hit of scanRefPurityAst(ts, file.path, file.content)) {
+      if (!file.content.includes("Ref")) continue
+      for (const hit of scanRefPurityAst(ts, cache, file.path, file.content)) {
         out.push(
           makeDiag({
             ctx,

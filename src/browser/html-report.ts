@@ -76,10 +76,12 @@ const SVG_TOKEN_RE = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(\/?)>/g
 const SVG_ATTR_RE = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
 const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data)\s*:|expression\s*\(|url\s*\(/i
 
+const safeFromCodePoint = (cp: number): string => (cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "")
+
 const decodeBasicEntities = (value: string): string =>
   value
-    .replaceAll(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replaceAll(/&#([0-9]+);?/g, (_m, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+    .replaceAll(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => safeFromCodePoint(Number.parseInt(hex, 16)))
+    .replaceAll(/&#([0-9]+);?/g, (_m, dec: string) => safeFromCodePoint(Number.parseInt(dec, 10)))
     .replaceAll("&colon;", ":")
     .replaceAll("&tab;", "")
     .replaceAll("&newline;", "")
@@ -104,7 +106,7 @@ const escapeHtml = (value: string): string => value.replaceAll("&", "&amp;").rep
 const resolveSvgMark = (raw: string | undefined): string => {
   if (raw === undefined) return DEFAULT_SVG_MARK
   const trimmed = raw.trim()
-  const builtin = BUILTIN_SVG_MARKS[trimmed]
+  const builtin = Object.hasOwn(BUILTIN_SVG_MARKS, trimmed) ? BUILTIN_SVG_MARKS[trimmed] : undefined
   if (builtin !== undefined) return builtin
   if (!/^<svg[\s>]/i.test(trimmed) || !/<\/svg\s*>$/i.test(trimmed)) return DEFAULT_SVG_MARK
   if (trimmed.includes("<!--") || trimmed.includes("<!") || trimmed.includes("<?")) return DEFAULT_SVG_MARK

@@ -19,7 +19,13 @@ import type { ClockConstraint, TimedAutomaton, TimedLocation, TimedTransition, T
 
 const DEFAULT_MAX_ZONES = 1000
 
-const computeCMax = (auto: TimedAutomaton): { cMax: number[]; cMaxByName: Record<string, number>; clockIndex: Map<string, number> } => {
+const isUrgentOrCommittedLoc = (loc: TimedLocation | undefined): boolean =>
+  loc?.tags?.includes("urgent") === true ||
+  loc?.tags?.includes("committed") === true ||
+  (loc as { readonly urgent?: boolean } | undefined)?.urgent === true ||
+  (loc as { readonly committed?: boolean } | undefined)?.committed === true
+
+const computeCMax = (auto: TimedAutomaton, properties: readonly TimingProperty[]): { cMax: number[]; cMaxByName: Record<string, number>; clockIndex: Map<string, number> } => {
   const clockIndex = new Map<string, number>()
   const cMax: number[] = [0]
   auto.clocks.forEach((name, idx) => {
@@ -39,6 +45,12 @@ const computeCMax = (auto: TimedAutomaton): { cMax: number[]; cMaxByName: Record
   }
   for (const tx of auto.transitions) {
     for (const g of tx.guards ?? []) bump(g)
+  }
+  for (const prop of properties) {
+    if (prop.kind === "deadline") {
+      const ci = clockIndex.get(prop.clock)
+      if (ci !== undefined && Math.abs(prop.maxValue) > (cMax[ci] ?? 0)) cMax[ci] = Math.abs(prop.maxValue)
+    }
   }
   const cMaxByName: Record<string, number> = {}
   auto.clocks.forEach((name, idx) => {
@@ -63,7 +75,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   const locMap = new Map<string, TimedLocation>()
   for (const loc of automaton.locations) locMap.set(loc.id, loc)
 
-  const { cMax, cMaxByName, clockIndex } = computeCMax(automaton)
+  const { cMax, cMaxByName, clockIndex } = computeCMax(automaton, properties)
   const hasDiagonalConstraints =
     automaton.locations.some((l) => (l.invariants ?? []).some((c) => c.minusClock !== undefined)) ||
     automaton.transitions.some((t) => (t.guards ?? []).some((c) => c.minusClock !== undefined))
@@ -120,7 +132,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   let inconclusive = false
 
   const initDbm = createInitialDbm(automaton.clocks.length)
-  delayUpDbm(initDbm)
+  if (!isUrgentOrCommittedLoc(initLoc)) delayUpDbm(initDbm)
   if (applyConstraints(initDbm, initLoc.invariants ?? [], clockIndex)) {
     if (!hasDiagonalConstraints) extrapolateDbm(initDbm, cMax)
     const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm }
@@ -150,8 +162,10 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
       }
       const targetInvs = targetLoc.invariants ?? []
       if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
-      delayUpDbm(nextDbm)
-      if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
+      if (!isUrgentOrCommittedLoc(targetLoc)) {
+        delayUpDbm(nextDbm)
+        if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
+      }
       if (!hasDiagonalConstraints) extrapolateDbm(nextDbm, cMax)
 
       const exactKey = `${targetLoc.id}|${dbmKey(nextDbm)}`

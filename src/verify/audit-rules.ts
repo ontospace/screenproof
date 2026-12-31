@@ -17,8 +17,8 @@ export const hasDangerousInnerHtml = (line: string): boolean => {
 
 /** Return true when a code or asset snippet contains a `javascript:` URL scheme. */
 export const hasJavascriptUrl = (text: string): boolean => {
-  //@ ensures \result == (text.includes("javascript:") || text.includes("JAVASCRIPT:"))
-  return text.includes("javascript:") || text.includes("JAVASCRIPT:")
+  //@ ensures \result == text.toLowerCase().includes("javascript:")
+  return text.toLowerCase().includes("javascript:")
 }
 
 /** Return true when a component file exceeds the configured branching budget. */

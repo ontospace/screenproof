@@ -13,7 +13,7 @@ import {
   type TsParam,
   type TsSourceFile,
 } from "./lower-effects"
-import { isConditionalAncestor, KNOWN_BUILTIN_HOOKS, loadTs, normalizeHookName } from "./lower-helpers"
+import { getCalleeText, isConditionalAncestor, KNOWN_BUILTIN_HOOKS, loadTs, normalizeHookName } from "./lower-helpers"
 import type { EffectHookInfo, HookSummary, JsxElementInfo, LoweredReactComponent, LoweredReactModule, ReactEffectKind, SetterCallInfo, SyncStoreInfo } from "./types"
 
 interface HelperMeta {
@@ -26,18 +26,24 @@ interface HelperMeta {
 const analyzeHelpers = (ts: TsModule, sf: TsSourceFile): ReadonlyMap<string, HelperMeta> => {
   const helpers = new Map<string, HelperMeta>()
   const inspect = (name: string, params: readonly TsParam[], body: TsFnBody): void => {
-    const paramNames = params.map((p) => p.name.getText(sf))
+    const paramNames = params.map((p) => (ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf)))
+    const paramSet = new Set(paramNames)
     const callsHooks: string[] = []
     const mutatesRefParams: string[] = []
     const visit = (n: TsNode): void => {
       if (ts.isCallExpression(n)) {
-        const rawCallee = ts.isIdentifier(n.expression) ? n.expression.text : n.expression.getText(sf)
-        const callee = normalizeHookName(rawCallee)
+        const callee = normalizeHookName(getCalleeText(ts, sf, n.expression))
         if (/^use[A-Z]/.test(callee)) callsHooks.push(callee)
       }
-      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(n.left) && n.left.name.text === "current") {
-        const root = n.left.expression.getText(sf)
-        if (paramNames.includes(root)) mutatesRefParams.push(root)
+      if (
+        paramSet.size > 0 &&
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(n.left) &&
+        n.left.name.text === "current"
+      ) {
+        const root = ts.isIdentifier(n.left.expression) ? n.left.expression.text : n.left.expression.getText(sf)
+        if (paramSet.has(root)) mutatesRefParams.push(root)
       }
       ts.forEachChild(n, visit)
     }
@@ -79,14 +85,14 @@ const pushJsxNode = (
   insideMap: boolean,
   jsxElements: JsxElementInfo[]
 ): number => {
-  const tag = openNode.tagName.getText(sf)
+  const tag = ts.isIdentifier(openNode.tagName) ? openNode.tagName.text : openNode.tagName.getText(sf)
   const isProvider = tag.endsWith(".Provider")
   const contextName = isProvider ? tag.slice(0, -".Provider".length) : undefined
   let hasKey = false
   let keyIsIndex = false
   let keyExprText: string | undefined
   for (const attr of openNode.attributes.properties) {
-    if (ts.isJsxAttribute(attr) && attr.name.getText(sf) === "key") {
+    if (ts.isJsxAttribute(attr) && ts.isIdentifier(attr.name) && attr.name.text === "key") {
       hasKey = true
       keyExprText = attr.initializer?.getText(sf)
       if (keyExprText !== undefined && /\{\s*(index|idx|i)\s*\}/.test(keyExprText)) keyIsIndex = true
@@ -113,7 +119,7 @@ const pushJsxNode = (
 const lowerComponent = (
   ts: TsModule,
   sf: TsSourceFile,
-  sourceLines: readonly string[],
+  sourceLines: () => readonly string[],
   name: string,
   line: number,
   params: readonly TsParam[],
@@ -124,8 +130,8 @@ const lowerComponent = (
   const props: string[] = []
   for (const p of params) {
     if (ts.isObjectBindingPattern(p.name)) {
-      for (const el of p.name.elements) props.push(el.name.getText(sf))
-    } else props.push(p.name.getText(sf))
+      for (const el of p.name.elements) props.push(ts.isIdentifier(el.name) ? el.name.text : el.name.getText(sf))
+    } else props.push(ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf))
   }
   const stateVars = new Map<string, string>()
   const setterToState = new Map<string, string>()
@@ -150,13 +156,28 @@ const lowerComponent = (
   let hasDynamicChildren = false
   let hasLazyChild = false
 
+  const stateRegexCache = new Map<string, RegExp>()
+  const getStateRegex = (stateName: string): RegExp => {
+    let re = stateRegexCache.get(stateName)
+    if (re === undefined) {
+      re = new RegExp(`\\b${stateName.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`)
+      stateRegexCache.set(stateName, re)
+    }
+    return re
+  }
+
+  const bindingText = (el: import("typescript").ArrayBindingElement | undefined): string | undefined => {
+    if (el === undefined) return undefined
+    if (ts.isBindingElement(el) && ts.isIdentifier(el.name) && el.initializer === undefined && el.dotDotDotToken === undefined) return el.name.text
+    return el.getText(sf)
+  }
+
   const pass1 = (n: TsNode): void => {
     if (ts.isVariableDeclaration(n) && n.initializer !== undefined && ts.isCallExpression(n.initializer)) {
-      const rawCallee = ts.isIdentifier(n.initializer.expression) ? n.initializer.expression.text : n.initializer.expression.getText(sf)
-      const callee = normalizeHookName(rawCallee)
+      const callee = normalizeHookName(getCalleeText(ts, sf, n.initializer.expression))
       if ((callee === "useState" || callee === "useReducer") && ts.isArrayBindingPattern(n.name)) {
-        const st = n.name.elements[0]?.getText(sf)
-        const setter = n.name.elements[1]?.getText(sf)
+        const st = bindingText(n.name.elements[0])
+        const setter = bindingText(n.name.elements[1])
         if (st !== undefined && setter !== undefined) {
           stateVars.set(st, setter)
           setterToState.set(setter, st)
@@ -226,15 +247,16 @@ const lowerComponent = (
       return
     }
     if (n !== body && ts.isBlock(n)) {
-      const nextShadow = new Set(shadowed)
+      let nextShadow: Set<string> | undefined
       for (const stmt of n.statements) {
         if (ts.isVariableStatement(stmt)) {
+          nextShadow ??= new Set(shadowed)
           for (const d of stmt.declarationList.declarations) {
             if (d.initializer !== undefined) pass2(d.initializer, parentJsxIdx, insideMap, inNestedFn, nextShadow)
             collectPatternNames(ts, d.name, nextShadow)
           }
         } else {
-          pass2(stmt, parentJsxIdx, insideMap, inNestedFn, nextShadow)
+          pass2(stmt, parentJsxIdx, insideMap, inNestedFn, nextShadow ?? shadowed)
         }
       }
       return
@@ -243,7 +265,7 @@ const lowerComponent = (
       const idx = pushJsxNode(ts, sf, n.openingElement, parentJsxIdx, insideMap, jsxElements)
       pass2(n.openingElement.attributes, idx, false, inNestedFn, shadowed)
       for (const ch of n.children) {
-        if (ts.isJsxExpression(ch) && ch.expression !== undefined && /\bchildren\b/.test(ch.expression.getText(sf))) hasDynamicChildren = true
+        if (!hasDynamicChildren && ts.isJsxExpression(ch) && ch.expression !== undefined && /\bchildren\b/.test(ch.expression.getText(sf))) hasDynamicChildren = true
         pass2(ch, idx, false, inNestedFn, shadowed)
       }
       return
@@ -254,8 +276,7 @@ const lowerComponent = (
       return
     }
     if (ts.isCallExpression(n)) {
-      const rawCallee = ts.isIdentifier(n.expression) ? n.expression.text : n.expression.getText(sf)
-      const callee = normalizeHookName(rawCallee)
+      const callee = normalizeHookName(getCalleeText(ts, sf, n.expression))
       const callLine = getLine(sf, n)
       if (/^use[A-Z]/.test(callee)) {
         hookCalls.push({ name: callee, line: callLine, conditional: isConditionalAncestor(ts, n, body) })
@@ -266,14 +287,14 @@ const lowerComponent = (
           opaqueHooks.push({ name: callee, line: callLine })
         }
         if (callee === "useEffect" || callee === "useLayoutEffect") {
-          effects.push(lowerEffectBody(ts, sf, sourceLines, n, effects.length, callee, setterToState, reactiveVars, effectsUsed, refVars))
+          effects.push(lowerEffectBody(ts, sf, sourceLines(), n, effects.length, callee, setterToState, reactiveVars, effectsUsed, refVars))
           return
         }
         if ((callee === "useMemo" || callee === "useCallback") && n.arguments[0] !== undefined) {
           const depsArg = n.arguments[1]
           const hasDeps = depsArg !== undefined && ts.isArrayLiteralExpression(depsArg)
           const deps = hasDeps ? depsArg.elements.map((el) => el.getText(sf).trim()) : []
-          const intent = parseDepsIntent(sourceLines, callLine)
+          const intent = parseDepsIntent(sourceLines(), callLine)
           const used = new Set<string>()
           collectIdentifiers(ts, n.arguments[0], used)
           memoHooks.push({
@@ -297,9 +318,10 @@ const lowerComponent = (
         if (helper.callsHooks.length > 0 && isConditionalAncestor(ts, n, body)) {
           hookCalls.push({ name: helper.callsHooks[0] ?? callee, line: callLine, conditional: true, viaHelper: callee })
         }
-        if (!inNestedFn && helper.mutatesRefParams.length > 0) {
+        if (!inNestedFn && refVars.size > 0 && helper.mutatesRefParams.length > 0) {
           for (let i = 0; i < n.arguments.length; i += 1) {
-            const argName = n.arguments[i]?.getText(sf)
+            const arg = n.arguments[i]
+            const argName = arg !== undefined && ts.isIdentifier(arg) ? arg.text : arg?.getText(sf)
             const pName = helper.params[i]
             if (argName !== undefined && pName !== undefined && refVars.has(argName) && helper.mutatesRefParams.includes(pName)) {
               refMutationsInRender.push({ refName: argName, line: callLine, viaHelper: callee })
@@ -313,7 +335,7 @@ const lowerComponent = (
         const argText = arg0 !== undefined ? arg0.getText(sf) : ""
         const isFunctional = arg0 !== undefined && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))
         const isShadowedState = shadowed.has(stateName)
-        const readsStateDirectly = !isFunctional && !isShadowedState && new RegExp(`\\b${stateName}\\b`).test(argText)
+        const readsStateDirectly = !isFunctional && !isShadowedState && getStateRegex(stateName).test(argText)
         const deltaStep = readsStateDirectly ? extractDeltaStep(argText, stateName) : undefined
         setterCalls.push({
           setter: callee,
@@ -334,8 +356,15 @@ const lowerComponent = (
       }
       if (callee === "React.lazy" || callee === "lazy") hasLazyChild = true
     }
-    if (!inNestedFn && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(n.left) && n.left.name.text === "current") {
-      const refName = n.left.expression.getText(sf)
+    if (
+      refVars.size > 0 &&
+      !inNestedFn &&
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(n.left) &&
+      n.left.name.text === "current"
+    ) {
+      const refName = ts.isIdentifier(n.left.expression) ? n.left.expression.text : n.left.expression.getText(sf)
       if (refVars.has(refName)) refMutationsInRender.push({ refName, line: getLine(sf, n) })
     }
     ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, insideMap, inNestedFn, shadowed))
@@ -374,14 +403,15 @@ export const lowerReactModule = async (
   const ts = await loadTs()
   if (ts === undefined) return { fileName, components: [], unsupported: ["TypeScript compiler package is not installed"] }
   const sf = sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
-  const sourceLines = source.split(/\r?\n/)
+  let cachedLines: readonly string[] | undefined
+  const getSourceLines = (): readonly string[] => (cachedLines ??= source.split(/\r?\n/))
   const helpers = analyzeHelpers(ts, sf)
   const components: LoweredReactComponent[] = []
   const unwrapComponentFn = (expr: import("typescript").Expression): import("typescript").ArrowFunction | import("typescript").FunctionExpression | undefined => {
     if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) return unwrapComponentFn(expr.expression)
     if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return expr
     if (ts.isCallExpression(expr) && expr.arguments[0] !== undefined) {
-      const callee = expr.expression.getText(sf)
+      const callee = getCalleeText(ts, sf, expr.expression)
       if (callee === "memo" || callee === "React.memo" || callee === "forwardRef" || callee === "React.forwardRef") {
         return unwrapComponentFn(expr.arguments[0])
       }
@@ -390,7 +420,7 @@ export const lowerReactModule = async (
   }
   const maybeAdd = (name: string, node: TsNode, params: readonly TsParam[], body: TsFnBody, allowLower = false): void => {
     if (!allowLower && !/^[A-Z]/.test(name) && !hasJsxNode(ts, body)) return
-    components.push(lowerComponent(ts, sf, sourceLines, name, getLine(sf, node), params, body, helpers, hookSummaries))
+    components.push(lowerComponent(ts, sf, getSourceLines, name, getLine(sf, node), params, body, helpers, hookSummaries))
   }
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.body) {

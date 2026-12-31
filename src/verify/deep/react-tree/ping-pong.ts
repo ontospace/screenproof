@@ -2,7 +2,16 @@
 import { loadTypeScript } from "../../hir"
 import { runZ3Smt2 } from "../../smt"
 import type { EngineReceipt, ReceiptClaim } from "../../../receipt"
-import { buildSmtOpts, tarjanScc, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
+import {
+  buildSmtOpts,
+  fastCalleeName,
+  fastNodeText,
+  tarjanScc,
+  type ReactTreeCheckResult,
+  type ReactTreeDeepFinding,
+  type ReactTreeDeepOptions,
+  type ReactTreeSourceFile,
+} from "./index"
 
 type TsMod = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -64,16 +73,17 @@ type Comp = {
 const ln = (ts: TsMod, sf: TsSf, n: TsNode): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
 const isComp = (s: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(s)
 const low0 = (s: string): string => (s ? s[0]!.toLowerCase() + s.slice(1) : s)
-const isFresh = (ts: TsMod, expr: TsExpr, memos: ReadonlySet<string>, sf: TsSf): boolean => {
+const FRESH_ARRAY_METHODS = new Set(["map", "filter", "slice", "concat"])
+const isFresh = (ts: TsMod, expr: TsExpr, memos: ReadonlySet<string>): boolean => {
   const e = ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) ? expr.expression : expr
   if (ts.isIdentifier(e) && memos.has(e.text)) return false
-  return (
-    ts.isObjectLiteralExpression(e) ||
-    ts.isArrayLiteralExpression(e) ||
-    ts.isArrowFunction(e) ||
-    ts.isFunctionExpression(e) ||
-    (ts.isCallExpression(e) && /^(?:Object\.assign|.*\.(?:map|filter|slice|concat))$/.test(e.expression.getText(sf)))
-  )
+  if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e) || ts.isArrowFunction(e) || ts.isFunctionExpression(e)) return true
+  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+    const method = e.expression.name.text
+    if (FRESH_ARRAY_METHODS.has(method)) return true
+    if (method === "assign" && ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Object") return true
+  }
+  return false
 }
 
 const isBailout = (ts: TsMod, arg: TsExpr | undefined, sf: TsSf): boolean => {
@@ -139,19 +149,23 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
     const scanDecls = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && n.initializer) {
         const init = n.initializer
-        if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(init) && /^(?:React\.)?useState$/.test(init.expression.getText(sf))) {
-          const [s, set] = n.name.elements
-          if (s && set && ts.isBindingElement(s) && ts.isIdentifier(s.name) && ts.isBindingElement(set) && ts.isIdentifier(set.name)) {
-            states.set(s.name.text, set.name.text)
-            setters.set(set.name.text, s.name.text)
+        if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(init)) {
+          const ic = fastCalleeName(ts, init.expression)
+          if (ic === "useState" || ic === "React.useState") {
+            const [s, set] = n.name.elements
+            if (s && set && ts.isBindingElement(s) && ts.isIdentifier(s.name) && ts.isBindingElement(set) && ts.isIdentifier(set.name)) {
+              states.set(s.name.text, set.name.text)
+              setters.set(set.name.text, s.name.text)
+            }
           }
         } else if (ts.isCallExpression(init)) {
-          const c = init.expression.getText(sf)
+          const c = fastCalleeName(ts, init.expression)
           if ((c === "useMemo" || c === "useCallback") && ts.isIdentifier(n.name)) memos.add(n.name.text)
           if (c === "useContext" && init.arguments[0]) {
-            const ctx = init.arguments[0].getText(sf)
+            const ctx = fastNodeText(ts, sf, init.arguments[0])
             if (ts.isIdentifier(n.name)) ctxs.set(n.name.text, [ctx, undefined])
-            else if (ts.isObjectBindingPattern(n.name)) for (const el of n.name.elements) ctxs.set(el.name.getText(sf), [ctx, (el.propertyName ?? el.name).getText(sf)])
+            else if (ts.isObjectBindingPattern(n.name))
+              for (const el of n.name.elements) ctxs.set(fastNodeText(ts, sf, el.name), [ctx, fastNodeText(ts, sf, el.propertyName ?? el.name)])
           }
           if ((stores.has(c) || /^use[A-Z]\w*Store$/.test(c)) && ts.isIdentifier(n.name)) {
             const sel = init.arguments[0]
@@ -162,13 +176,13 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
         }
         if (ts.isIdentifier(n.name)) {
           const hName = n.name.text
-          if (isFresh(ts, init, memos, sf)) varAllocs.set(hName, `${name}:${hName}@${ln(ts, sf, n)}`)
+          if (isFresh(ts, init, memos)) varAllocs.set(hName, `${name}:${hName}@${ln(ts, sf, n)}`)
           if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
             const inspect = (c: TsNode): void => {
               if (ts.isCallExpression(c)) {
-                const cn = c.expression.getText(sf).replace(/^props\./, "")
+                const cn = fastCalleeName(ts, c.expression).replace(/^props\./, "")
                 if (setters.has(cn) || storeW.has(cn) || (ctxs.has(cn) && /^set[A-Z]/.test(cn)))
-                  handlers.set(hName, [setters.get(cn) ?? cn, c.arguments[0] !== undefined && isFresh(ts, c.arguments[0], memos, sf), isBailout(ts, c.arguments[0], sf)])
+                  handlers.set(hName, [setters.get(cn) ?? cn, c.arguments[0] !== undefined && isFresh(ts, c.arguments[0], memos), isBailout(ts, c.arguments[0], sf)])
               }
               ts.forEachChild(c, inspect)
             }
@@ -181,13 +195,14 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
     scanDecls(body)
 
     const scanJsx = (n: import("typescript").JsxOpeningLikeElement): void => {
-      const tag = n.tagName.getText(sf)
+      const tag = fastNodeText(ts, sf, n.tagName)
       if (!isComp(tag)) return
       const pList: (readonly [string, string | undefined, boolean, string | undefined])[] = []
       const cbList: (readonly [string, string | undefined, boolean, string | undefined, boolean])[] = []
       for (const a of n.attributes.properties) {
         if (!ts.isJsxAttribute(a) || !a.initializer || !ts.isJsxExpression(a.initializer) || !a.initializer.expression) continue
-        const [pName, expr, aid] = [a.name.getText(sf), a.initializer.expression, `${name}->${tag}.${a.name.getText(sf)}@${ln(ts, sf, a)}`]
+        const pName = fastNodeText(ts, sf, a.name)
+        const [expr, aid] = [a.initializer.expression, `${name}->${tag}.${pName}@${ln(ts, sf, a)}`]
         if (/^(?:on|set)[A-Z]/.test(pName)) {
           let [target, fresh, bail]: [string | undefined, boolean, boolean] = [undefined, false, false]
           if (ts.isIdentifier(expr)) {
@@ -198,9 +213,11 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
             else if (props.has(expr.text)) target = expr.text
           } else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
             const w = (c: TsNode): void => {
-              const cn = ts.isCallExpression(c) ? c.expression.getText(sf).replace(/^props\./, "") : ""
-              if (ts.isCallExpression(c) && setters.has(cn))
-                [target, fresh, bail] = [setters.get(cn), c.arguments[0] !== undefined && isFresh(ts, c.arguments[0], memos, sf), isBailout(ts, c.arguments[0], sf)]
+              if (ts.isCallExpression(c)) {
+                const cn = fastCalleeName(ts, c.expression).replace(/^props\./, "")
+                if (setters.has(cn))
+                  [target, fresh, bail] = [setters.get(cn), c.arguments[0] !== undefined && isFresh(ts, c.arguments[0], memos), isBailout(ts, c.arguments[0], sf)]
+              }
               ts.forEachChild(c, w)
             }
             w(expr.body)
@@ -208,8 +225,8 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
           cbList.push([pName, target, fresh, fresh ? aid : undefined, bail])
         } else {
           const va = ts.isIdentifier(expr) ? varAllocs.get(expr.text) : undefined
-          const fresh = isFresh(ts, expr, memos, sf) || va !== undefined
-          const src = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.expression.getText(sf) : undefined
+          const fresh = isFresh(ts, expr, memos) || va !== undefined
+          const src = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? fastNodeText(ts, sf, expr.expression) : undefined
           pList.push([pName, src, fresh, fresh ? (va ?? aid) : undefined])
         }
       }
@@ -218,11 +235,11 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
 
     const scan = (n: TsNode, phase: Write["phase"], hasDeps: boolean, deps: readonly string[], guards: readonly Guard[], gText: string, inH: boolean): void => {
       if (ts.isCallExpression(n)) {
-        const c = n.expression.getText(sf)
+        const c = fastCalleeName(ts, n.expression)
         if (c === "useEffect" || c === "useLayoutEffect") {
           const [cb, dArg] = [n.arguments[0], n.arguments[1]]
           const ok = dArg !== undefined && ts.isArrayLiteralExpression(dArg)
-          if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) scan(cb.body, c, ok, ok ? dArg.elements.map((e) => e.getText(sf).trim()) : [], [], "", false)
+          if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) scan(cb.body, c, ok, ok ? dArg.elements.map((e) => fastNodeText(ts, sf, e).trim()) : [], [], "", false)
           return
         }
         const s = c.replace(/^props\./, "")
@@ -238,7 +255,7 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
                 : undefined
         if (!inH && kind) {
           const [arg, line] = [n.arguments[0], ln(ts, sf, n)]
-          const fresh = arg !== undefined && isFresh(ts, arg, memos, sf)
+          const fresh = arg !== undefined && isFresh(ts, arg, memos)
           const target = kind === "state" ? setters.get(s)! : kind === "store" ? (storeW.get(s)?.[1] ?? c) : kind === "ctx" ? low0((ctxB?.[1] ?? s).replace(/^set/, "")) : s
           const scope = kind === "store" ? (storeW.get(s)?.[0] ?? c.replace(/\.setState$/, "")) : kind === "ctx" ? ctxB?.[0] : undefined
           const numUpd = parseNum(ts, arg, sf, target)
@@ -336,9 +353,10 @@ export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts
     sf: f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX),
   }))
   for (const pf of parsed) {
+    if (!pf.sf.text.includes("create") && !pf.sf.text.includes("Store")) continue
     const scanTop = (n: TsNode): void => {
       const r = ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)
-      if (r && (n.initializer.expression.getText(pf.sf).startsWith("create") || /^use[A-Z]\w*Store$/.test(n.name.text))) stores.add(n.name.text)
+      if (r && (fastCalleeName(ts, n.initializer.expression).startsWith("create") || /^use[A-Z]\w*Store$/.test(n.name.text))) stores.add(n.name.text)
       ts.forEachChild(n, scanTop)
     }
     scanTop(pf.sf)
@@ -349,7 +367,12 @@ export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts
   const add = (e: Edge): void => {
     nodes.add(e.from)
     nodes.add(e.to)
-    adj.set(e.from, [...(adj.get(e.from) ?? []), e])
+    let list = adj.get(e.from)
+    if (list === undefined) {
+      list = []
+      adj.set(e.from, list)
+    }
+    list.push(e)
   }
   for (const c of comps) {
     const res = (id: string): string | undefined =>
@@ -410,8 +433,15 @@ export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts
   const [findings, receipts, proved]: [ReactTreeDeepFinding[], EngineReceipt[], ReceiptClaim[]] = [[], [], []]
   let usedSmt = false
   for (const scc of tarjanScc(nodes, adj)) {
-    const sccSet = new Set(scc)
-    const es = scc.flatMap((v) => (adj.get(v) ?? []).filter((e) => sccSet.has(e.to)))
+    if (opts.signal?.aborted) break
+    let es: Edge[]
+    if (scc.length === 1) {
+      const only = scc[0]!
+      es = (adj.get(only) ?? []).filter((e) => e.to === only)
+    } else {
+      const sccSet = new Set(scc)
+      es = scc.flatMap((v) => (adj.get(v) ?? []).filter((e) => sccSet.has(e.to)))
+    }
     if (es.length === 0) continue
     const primary = es.find((e) => e.kind === "effect-write" || e.kind === "render-write") ?? es[0]!
     const v = await checkScc(es, opts, `screenproof/react-tree/ping-pong/${primary.component}`)

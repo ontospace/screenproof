@@ -35,7 +35,15 @@ export const loadTs = async (): Promise<TsModule | undefined> => {
 
 export const normalizeHookName = (raw: string): string => (raw.startsWith("React.use") ? raw.slice("React.".length) : raw)
 
+export const getCalleeText = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): string =>
+  ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression) ? `${expr.expression.text}.${expr.name.text}` : expr.getText(sf)
+
+const earlyExitCache = new WeakMap<TsNode, boolean>()
+const firstEarlyExitIfIdxCache = new WeakMap<TsNode, number>()
+
 export const statementMayEarlyExit = (ts: TsModule, node: TsNode): boolean => {
+  const hit = earlyExitCache.get(node)
+  if (hit !== undefined) return hit
   if (
     ts.isArrowFunction(node) ||
     ts.isFunctionExpression(node) ||
@@ -46,34 +54,50 @@ export const statementMayEarlyExit = (ts: TsModule, node: TsNode): boolean => {
     ts.isSetAccessorDeclaration(node) ||
     ts.isConstructorDeclaration(node)
   ) {
+    earlyExitCache.set(node, false)
     return false
   }
-  if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) return true
+  if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) {
+    earlyExitCache.set(node, true)
+    return true
+  }
   let found = false
   ts.forEachChild(node, (ch) => {
     if (!found && statementMayEarlyExit(ts, ch)) found = true
   })
+  earlyExitCache.set(node, found)
   return found
+}
+
+const getFirstEarlyExitIfIdx = (ts: TsModule, block: import("typescript").Block): number => {
+  const hit = firstEarlyExitIfIdxCache.get(block)
+  if (hit !== undefined) return hit
+  let first = Number.POSITIVE_INFINITY
+  for (let i = 0; i < block.statements.length; i += 1) {
+    const stmt = block.statements[i]
+    if (
+      stmt !== undefined &&
+      ts.isIfStatement(stmt) &&
+      (statementMayEarlyExit(ts, stmt.thenStatement) || (stmt.elseStatement !== undefined && statementMayEarlyExit(ts, stmt.elseStatement)))
+    ) {
+      first = i
+      break
+    }
+  }
+  firstEarlyExitIfIdxCache.set(block, first)
+  return first
 }
 
 export const isConditionalAncestor = (ts: TsModule, node: TsNode, boundary: TsNode): boolean => {
   let cur: TsNode | undefined = node.parent
-  let seenReturn = false
   while (cur !== undefined) {
     if (ts.isBlock(cur)) {
-      const idx = cur.statements.findIndex((s) => s === node || (node.getStart() >= s.getStart() && node.getEnd() <= s.getEnd()))
-      for (let i = 0; i < idx; i += 1) {
-        const stmt = cur.statements[i]
-        if (
-          stmt !== undefined &&
-          ts.isIfStatement(stmt) &&
-          (statementMayEarlyExit(ts, stmt.thenStatement) || (stmt.elseStatement !== undefined && statementMayEarlyExit(ts, stmt.elseStatement)))
-        ) {
-          seenReturn = true
-        }
+      const firstExit = getFirstEarlyExitIfIdx(ts, cur)
+      if (firstExit < cur.statements.length) {
+        const idx = cur.statements.findIndex((s) => s === node || (node.pos >= s.pos && node.end <= s.end))
+        if (firstExit < idx) return true
       }
     }
-    if (seenReturn) return true
     if (cur === boundary) break
     if (
       ts.isIfStatement(cur) ||

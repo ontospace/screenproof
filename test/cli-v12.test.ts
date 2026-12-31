@@ -143,6 +143,80 @@ export function Cart() {
     const cfg = JSON.parse(readFileSync(join(dir, "screenproof.config.json"), "utf8")) as { $schema?: string }
     expect(cfg.$schema).toContain("screenproof.config.schema.json")
   })
+
+  test("shorthand `screenproof <path>` dispatches to check, and zero args prints help", () => {
+    const dir = makeTempDir()
+    writeFileSync(join(dir, "App.tsx"), `export const App = () => <button type="button">OK</button>\n`, "utf8")
+
+    const help = runCli([])
+    expect(help.status).toBe(0)
+    expect(help.stdout).toContain("screenproof check [PATH] [--crawl <url>] [--skip <step>]")
+    expect(help.stdout).toContain("Standalone step aliases:")
+
+    const shorthand = runCli([dir, "--no-config", "--no-smt", "--no-fuzz", "--json"])
+    expect(shorthand.status).toBe(0)
+    const receipt = JSON.parse(shorthand.stdout) as { target: string; passed: boolean }
+    expect(receipt.target).toBe(dir)
+    expect(receipt.passed).toBe(true)
+  })
+
+  test("--skip and --no-* flags validate steps and skip requested stages cleanly", () => {
+    const badSkip = runCli(["check", ".", "--skip", "bogus"])
+    expect(badSkip.status).toBe(2)
+    expect(badSkip.stderr).toContain("Invalid --skip step")
+    expect(badSkip.stderr).toContain("deep")
+    expect(badSkip.stderr).toContain("fuzz")
+
+    const badCrawl = runCli(["check", ".", "--crawl", "not-a-url"])
+    expect(badCrawl.status).toBe(2)
+    expect(badCrawl.stderr).toContain("Invalid --crawl URL")
+
+    const dir = makeTempDir()
+    writeFileSync(join(dir, "Bad.tsx"), `export const Bad = () => <div onClick={() => {}} />\n`, "utf8")
+
+    const skipStatic = runCli(["check", dir, "--no-config", "--skip", "static,deep,fuzz", "--json"], dir)
+    expect(skipStatic.status).toBe(0)
+    const skippedReceipt = JSON.parse(skipStatic.stdout) as { findings: Array<{ code: string }>; trustBoundary: Array<{ surface: string; reason: string }> }
+    expect(skippedReceipt.findings.some((f) => f.code === "non-control-click")).toBe(false)
+    expect(skippedReceipt.trustBoundary.some((t) => t.surface === "Skipped check steps" && t.reason.includes("deep") && t.reason.includes("fuzz"))).toBe(true)
+
+    const noFlags = runCli(["check", dir, "--no-config", "--no-deep", "--no-fuzz", "--no-prove", "--no-extract", "--no-plugins", "--json"], dir)
+    expect(noFlags.status).toBe(1)
+    const noFlagsReceipt = JSON.parse(noFlags.stdout) as { findings: Array<{ code: string }>; trustBoundary: Array<{ surface: string; reason: string }> }
+    expect(noFlagsReceipt.findings.some((f) => f.code === "non-control-click")).toBe(true)
+    const skippedEntry = noFlagsReceipt.trustBoundary.find((t) => t.surface === "Skipped check steps")
+    expect(skippedEntry?.reason).toContain("deep")
+    expect(skippedEntry?.reason).toContain("extract")
+    expect(skippedEntry?.reason).toContain("fuzz")
+    expect(skippedEntry?.reason).toContain("plugins")
+    expect(skippedEntry?.reason).toContain("prove")
+  }, 20_000)
+
+  test("check auto-discovers and fuzzes UI machines, respecting --no-fuzz and --skip fuzz", () => {
+    const dir = makeTempDir()
+    writeFileSync(
+      join(dir, "broken-machine.ts"),
+      `export const init = () => ({ count: 0 })\n` +
+        `export const update = (s: { count: number }, m: { type: "inc" }) => ({ state: { count: m.type === "inc" ? s.count + 1 : s.count }, effects: [] })\n` +
+        `export const invariant = (s: { count: number }) => s.count < 2\n` +
+        `export const sampleMessages = [{ type: "inc" as const }]\n`,
+      "utf8"
+    )
+    writeFileSync(join(dir, "non-machine.ts"), `export const helper = () => 42\n`, "utf8")
+
+    const withFuzz = runCli(["check", dir, "--no-config", "--no-smt", "--runs", "20", "--seed", "7", "--json"], dir)
+    expect(withFuzz.status).toBe(1)
+    const fuzzed = JSON.parse(withFuzz.stdout) as { findings: Array<{ code: string; location: string; replayToken?: string }> }
+    const fuzzFinding = fuzzed.findings.find((f) => f.code === "fuzz/invariant-violation")
+    expect(fuzzFinding).toBeDefined()
+    expect(fuzzFinding?.location).toContain("broken-machine.ts")
+    expect(fuzzFinding?.replayToken?.startsWith("sp1_")).toBe(true)
+
+    const withoutFuzz = runCli(["check", dir, "--no-config", "--no-smt", "--no-fuzz", "--json"], dir)
+    expect(withoutFuzz.status).toBe(0)
+    const skipped = JSON.parse(withoutFuzz.stdout) as { findings: Array<{ code: string }> }
+    expect(skipped.findings.some((f) => f.code === "fuzz/invariant-violation")).toBe(false)
+  })
 })
 
 describe("v1.2.0 config overrides, JSONC, .ts relative imports, and bundler", () => {

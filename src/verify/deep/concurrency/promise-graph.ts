@@ -123,7 +123,8 @@ const callReceivesSignal = (ts: TsModule, sf: TsSourceFile, call: import("typesc
     const t = arg.getText(sf)
     if (/\bsignal\b/.test(t)) return true
     for (const name of signalNames) {
-      if (t === name || t.includes(`${name}.signal`) || new RegExp(`\\b${name.replaceAll(".", "\\.")}\\b`).test(t)) return true
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      if (t === name || t.includes(`${name}.signal`) || new RegExp(`\\b${escaped}\\b`).test(t)) return true
     }
   }
   return false
@@ -143,9 +144,7 @@ const checkStaleResponse = (ts: TsModule, sf: TsSourceFile, fnNode: TsNode, body
       const exprText = n.expression.getText(sf)
       if (isFetchOrAsyncClientCall(exprText) || ts.isCallExpression(n.expression)) {
         seenAwaitFetch = true
-        if (ts.isCallExpression(n.expression) && callReceivesSignal(ts, sf, n.expression, signalNames)) {
-          fetchPassesSignal = true
-        }
+        fetchPassesSignal = ts.isCallExpression(n.expression) && callReceivesSignal(ts, sf, n.expression, signalNames)
       }
     }
     if (seenAwaitFetch && ts.isCallExpression(n)) {

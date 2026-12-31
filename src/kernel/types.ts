@@ -4,7 +4,7 @@ import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 export type RuleCategory = "correctness" | "policy"
 export type RuleSeverity = "off" | "warn" | "error"
 export type PresetName = "recommended" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
-export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "browser"
+export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "dfa" | "browser"
 
 export type OptionSchemaType = "boolean" | "number" | "string" | "array" | "object"
 

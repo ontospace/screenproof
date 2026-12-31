@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Zod/OpenAPI/JSON-Schema to React UI refinement, lossless edit round-trip, and error-status verifier.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof import("typescript")
@@ -11,8 +12,11 @@ export interface SchemaRefinementInput {
   readonly source: string
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
 }
 
 export type SchemaRefinementFindingCode = "schema-client-unsound" | "schema-false-rejection" | "schema-roundtrip-loss" | "schema-unhandled-error-status"
@@ -185,7 +189,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
   if (!hasUiFormCue(fileName, input.source)) {
     return { ok: true, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
   }
-  const sf = input.sourceFile ?? ts.createSourceFile(fileName, input.source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
   const schemas = new Map<string, FieldSchema>()
   const client = new Map<string, ClientFieldConstraints>()
   const findings: SchemaRefinementFinding[] = []
@@ -355,9 +359,31 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
     if ((s.type === "number" || s.type === "integer") && c.hasInput && (s.min !== undefined || s.max !== undefined)) {
       const cMin = c.min ?? -1000000
       const cMax = c.max ?? 1000000
-      const conds = [...(s.min !== undefined ? [`(< v ${s.min})`] : []), ...(s.max !== undefined ? [`(> v ${s.max})`] : [])]
-      const smt = `(set-logic QF_LIA)\n(declare-const v Int)\n(assert (and (>= v ${Math.trunc(cMin)}) (<= v ${Math.trunc(cMax)})))\n(assert (or ${conds.join(" ")}))\n(check-sat)\n(get-model)`
-      const res = await runZ3Smt2(smt, { logic: "QF_LIA", ruleId: "screenproof/schema/soundness", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
+      const useReal =
+        s.type === "number" ||
+        (s.min !== undefined && !Number.isInteger(s.min)) ||
+        (s.max !== undefined && !Number.isInteger(s.max)) ||
+        (c.min !== undefined && !Number.isInteger(c.min)) ||
+        (c.max !== undefined && !Number.isInteger(c.max))
+      const logic = useReal ? "QF_LRA" : "QF_LIA"
+      const sort = useReal ? "Real" : "Int"
+      const fmtNum = (n: number): string => {
+        if (!useReal) return n < 0 ? `(- ${Math.abs(Math.trunc(n))})` : `${Math.trunc(n)}`
+        const abs = Math.abs(n)
+        const raw = abs.toString()
+        const body = raw.includes(".") ? raw : `${raw}.0`
+        return n < 0 ? `(- ${body})` : body
+      }
+      const conds = [...(s.min !== undefined ? [`(< v ${fmtNum(s.min)})`] : []), ...(s.max !== undefined ? [`(> v ${fmtNum(s.max)})`] : [])]
+      const smt = `(set-logic ${logic})\n(declare-const v ${sort})\n(assert (and (>= v ${fmtNum(cMin)}) (<= v ${fmtNum(cMax)})))\n(assert (or ${conds.join(" ")}))\n(check-sat)\n(get-model)`
+      const res = await runZ3Smt2(smt, {
+        logic,
+        ruleId: "screenproof/schema/soundness",
+        z3Path: input.z3Path,
+        timeoutMs: input.timeoutMs,
+        ...(input.cache !== undefined ? { cache: input.cache } : {}),
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      })
       if (res.status === "sat" || res.status === "unsat") z3Used = true
       if (res.receipt) receipts.push(res.receipt)
       if (res.status === "sat" || (res.status === "unavailable" && ((s.min !== undefined && cMin < s.min) || (s.max !== undefined && cMax > s.max)))) {

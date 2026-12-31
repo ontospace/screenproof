@@ -334,18 +334,20 @@ describe("color (P14 WCAG 2.x, APCA, Machado CVD)", () => {
 })
 
 describe("motion (P18a 1s sliding window <= 3Hz, reduced-motion, animationend liveness)", () => {
-  test("planted bug: multi-flash single cycle (0%,15%,30%,45%,60%,75%,100%) exceeds 3Hz", () => {
+  test("planted bug: multi-flash single cycle (4 full flashes in 1000ms) exceeds 3Hz", () => {
     const res = analyzeMotionFlash({
       name: "strobe_banner",
       durationMs: 1000,
       iterationCount: 1,
       keyframes: [
         { offset: 0, luminance: 0.0 },
-        { offset: 15, luminance: 0.9 },
-        { offset: 30, luminance: 0.0 },
-        { offset: 45, luminance: 0.9 },
-        { offset: 60, luminance: 0.0 },
-        { offset: 75, luminance: 0.9 },
+        { offset: 12, luminance: 0.9 },
+        { offset: 25, luminance: 0.0 },
+        { offset: 37, luminance: 0.9 },
+        { offset: 50, luminance: 0.0 },
+        { offset: 62, luminance: 0.9 },
+        { offset: 75, luminance: 0.0 },
+        { offset: 87, luminance: 0.9 },
         { offset: 100, luminance: 0.0 },
       ],
     })

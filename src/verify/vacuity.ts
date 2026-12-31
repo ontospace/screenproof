@@ -336,9 +336,24 @@ const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
   for (const m of cleaned.matchAll(declRe)) {
     const name = m[1]!
     let i = (m.index ?? 0) + m[0].length
+    while (i < cleaned.length && /\s/.test(cleaned[i]!)) i += 1
+    if (cleaned[i] === "<") {
+      let angleDepth = 0
+      while (i < cleaned.length) {
+        const gch = cleaned[i]!
+        if (gch === "<") angleDepth += 1
+        else if (gch === ">") {
+          angleDepth -= 1
+          if (angleDepth === 0) {
+            i += 1
+            break
+          }
+        }
+        i += 1
+      }
+    }
     let parenDepth = 0
     let bracketDepth = 0
-    let angleDepth = 0
     let hasBody = false
     while (i < cleaned.length) {
       const ch = cleaned[i]!
@@ -346,9 +361,7 @@ const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
       else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1)
       else if (ch === "[") bracketDepth += 1
       else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1)
-      else if (ch === "<") angleDepth += 1
-      else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1)
-      else if (parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+      else if (parenDepth === 0 && bracketDepth === 0) {
         if (ch === "{") {
           if (cleaned[i + 1] === ":") {
             // Skip attribute block {:...}

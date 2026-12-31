@@ -226,16 +226,19 @@ export const verifyReactTree = async (opts: ReactTreeOptions & { readonly cache?
     }
 
     // Determine providers enclosing each JSX node
-    const providersForNode = (idx: number): Set<string> => {
-      const provided = new Set(activeProviders)
+    const providersForNode = (idx: number): ReadonlySet<string> => {
+      let provided: Set<string> | undefined
       let cur = idx
       while (cur >= 0) {
         const node = comp.jsxElements[cur]
         if (node === undefined) break
-        if (node.isProvider && node.contextName !== undefined) provided.add(node.contextName)
+        if (node.isProvider && node.contextName !== undefined) {
+          provided ??= new Set(activeProviders)
+          provided.add(node.contextName)
+        }
         cur = node.parentIndex
       }
-      return provided
+      return provided ?? activeProviders
     }
 
     for (const el of comp.jsxElements) {

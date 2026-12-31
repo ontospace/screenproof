@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Conservative, semantics-preserving auto-fix engine with dry-run diff preview and atomic writes.
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ReceiptFinding } from "../receipt"
 
 export interface AutofixDiff {
@@ -117,8 +117,11 @@ export const applyAutofixes = (findings: readonly ReceiptFinding[], opts: Autofi
   const diffs: AutofixDiff[] = []
   const fixedFiles: string[] = []
 
+  const baseAbs = resolve(opts.baseDir)
   for (const [relFile, fileFindings] of [...byFile.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const absPath = resolve(opts.baseDir, relFile)
+    const absPath = resolve(baseAbs, relFile)
+    const relFromBase = relative(baseAbs, absPath)
+    if (relFromBase.startsWith("..") || isAbsolute(relFromBase)) continue
     if (!existsSync(absPath)) continue
     let raw: string
     try {

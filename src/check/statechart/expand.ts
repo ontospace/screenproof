@@ -82,6 +82,15 @@ const expandEntry = (
   let leaves: string[] = []
   if (node.kind === "atomic") {
     leaves = [node.id]
+  } else if (useHistory && node.history !== undefined && history[node.id] !== undefined) {
+    const remembered = history[node.id] ?? []
+    for (const target of remembered) {
+      if (node.history === "deep" && nodeMap.get(target)?.kind === "atomic") {
+        leaves.push(target)
+      } else {
+        leaves.push(...expandEntry(target, nodeMap, childrenMap, history, findings, visiting, node.history === "deep"))
+      }
+    }
   } else if (node.kind === "parallel") {
     const regions = regionIdsFor(node, childrenMap, nodeMap)
     if (regions.length === 0) {
@@ -95,15 +104,6 @@ const expandEntry = (
     } else {
       for (const regionId of regions) {
         leaves.push(...expandEntry(regionId, nodeMap, childrenMap, history, findings, visiting, useHistory))
-      }
-    }
-  } else if (useHistory && node.history !== undefined && history[node.id] !== undefined) {
-    const remembered = history[node.id] ?? []
-    for (const target of remembered) {
-      if (node.history === "deep" && nodeMap.get(target)?.kind === "atomic") {
-        leaves.push(target)
-      } else {
-        leaves.push(...expandEntry(target, nodeMap, childrenMap, history, findings, visiting, node.history === "deep"))
       }
     }
   } else if (node.initialChild !== undefined) {
@@ -222,11 +222,15 @@ const applyTransition = (
 ): ExpandedConfiguration | undefined => {
   if (!nodeMap.has(tx.to)) return undefined
 
-  const fromAncs = ancestorsOf(nodeMap, tx.from, ancCache)
-  const toAncSet = new Set(ancestorsOf(nodeMap, tx.to, ancCache))
+  const fromAncs = [tx.from, ...ancestorsOf(nodeMap, tx.from, ancCache)]
+  const toAncSet = new Set([tx.to, ...ancestorsOf(nodeMap, tx.to, ancCache)])
   const lca = fromAncs.find((anc) => toAncSet.has(anc))
 
-  const enteredLeaves = expandEntry(tx.to, nodeMap, childrenMap, config.history, undefined, new Set<string>(), true)
+  let entryHistory: Readonly<Record<string, readonly string[]>> = config.history
+  if (tx.from === tx.to && nodeMap.get(tx.from)?.history !== undefined) {
+    entryHistory = updateHistoryOnExit(config.activeLeaves, config.activeNodes, new Set(), config.history, nodeMap, ancCache)
+  }
+  const enteredLeaves = expandEntry(tx.to, nodeMap, childrenMap, entryHistory, undefined, new Set<string>(), true)
   if (enteredLeaves.length === 0) return undefined
 
   let nextLeaves: string[]
@@ -240,12 +244,12 @@ const applyTransition = (
         const kept = config.activeLeaves.filter((leaf) => !isDescendantOrSelf(leaf, fromBranch, nodeMap, ancCache))
         nextLeaves = dedupeSort([...kept, ...enteredLeaves])
       } else {
-        // Cross-region transition inside a parallel state: exit lca and re-enter all regions cleanly.
+        // Cross-region or parent->child transition inside a parallel state: preserve sibling regions cleanly.
         const regions = regionIdsFor(lcaNode, childrenMap, nodeMap)
         const reentered: string[] = []
         for (const r of regions) {
           if (r === toBranch) reentered.push(...enteredLeaves)
-          else reentered.push(...expandEntry(r, nodeMap, childrenMap, config.history, undefined, new Set<string>(), true))
+          else reentered.push(...expandEntry(r, nodeMap, childrenMap, entryHistory, undefined, new Set<string>(), true))
         }
         const kept = config.activeLeaves.filter((leaf) => !isDescendantOrSelf(leaf, lca, nodeMap, ancCache))
         nextLeaves = dedupeSort([...kept, ...reentered])
@@ -260,7 +264,7 @@ const applyTransition = (
   }
 
   const nextNodes = new Set(activeNodesFromLeaves(nextLeaves, nodeMap, ancCache))
-  const nextHistory = updateHistoryOnExit(config.activeLeaves, config.activeNodes, nextNodes, config.history, nodeMap, ancCache)
+  const nextHistory = updateHistoryOnExit(config.activeLeaves, config.activeNodes, nextNodes, entryHistory, nodeMap, ancCache)
   return makeConfig(nextLeaves, nextHistory, nodeMap, ancCache)
 }
 
@@ -304,10 +308,10 @@ export const expandStatechart = (chart: Statechart, options?: StatechartOptions,
       for (const tx of outgoing) {
         const isGuarded = tx.guard !== undefined && tx.guard.length > 0
         if (isGuarded) guardAbstracted = true
-        if (tx.actionKey !== undefined) usedActions.add(tx.actionKey)
 
         const next = applyTransition(current, tx, nodeMap, childrenMap, ancCache)
         if (next === undefined) continue
+        if (tx.actionKey !== undefined) usedActions.add(tx.actionKey)
 
         edges.push({
           fromKey: current.key,

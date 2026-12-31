@@ -1,5 +1,10 @@
-// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with lazy command imports and clean signal cancellation.
-import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatCommandHelp, formatHelp, getCliVersion, parseCliArgs, type ParsedCli } from "./cli-args"
+// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with single-command shorthand dispatch and signal cancellation.
+import { existsSync } from "node:fs"
+import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatCommandHelp, formatHelp, getCliVersion, KNOWN_COMMANDS, parseCliArgs, type ParsedCli } from "./cli-args"
+
+const KNOWN_COMMAND_SET: ReadonlySet<string> = new Set(KNOWN_COMMANDS)
+
+const looksLikePath = (arg: string): boolean => arg === "." || arg === ".." || arg.includes("/") || arg.includes("\\") || /\.[A-Za-z0-9]+$/.test(arg) || existsSync(arg)
 
 const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
   if (cli.help) {
@@ -10,10 +15,21 @@ const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> =>
     process.stdout.write(`${getCliVersion()}\n`)
     return EXIT_OK
   }
+  if (cli.command === undefined) {
+    if (cli.crawl !== undefined) {
+      return (await import("./commands-verify")).runCheckCommand({ ...cli, command: "check", positionals: [] }, signal)
+    }
+    process.stdout.write(formatHelp())
+    return EXIT_OK
+  }
+  if (!KNOWN_COMMAND_SET.has(cli.command)) {
+    if (looksLikePath(cli.command)) {
+      return (await import("./commands-verify")).runCheckCommand({ ...cli, command: "check", positionals: [cli.command, ...cli.positionals] }, signal)
+    }
+    process.stderr.write(`Unknown command "${cli.command}".\n\n${formatHelp()}`)
+    return EXIT_USAGE
+  }
   switch (cli.command) {
-    case undefined:
-      process.stdout.write(formatHelp())
-      return EXIT_OK
     case "check":
       return (await import("./commands-verify")).runCheckCommand(cli, signal)
     case "prove":

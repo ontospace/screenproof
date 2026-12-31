@@ -40,10 +40,12 @@ const sameValue = (a: unknown, b: unknown, opts: DifferentialOptions, seen: Weak
   if (prev !== undefined) return prev === b ? { ok: true } : { ok: false, reason: "cyclic structure mismatch" }
   seen.set(a, b)
 
-  if (a instanceof Date && b instanceof Date) {
+  if (a instanceof Date || b instanceof Date) {
+    if (!(a instanceof Date && b instanceof Date)) return { ok: false, reason: "Date vs non-Date mismatch" }
     return Object.is(a.getTime(), b.getTime()) ? { ok: true } : { ok: false, reason: `Date mismatch: ${a.toISOString()} !== ${b.toISOString()}` }
   }
-  if (a instanceof RegExp && b instanceof RegExp) {
+  if (a instanceof RegExp || b instanceof RegExp) {
+    if (!(a instanceof RegExp && b instanceof RegExp)) return { ok: false, reason: "RegExp vs non-RegExp mismatch" }
     return a.source === b.source && a.flags === b.flags ? { ok: true } : { ok: false, reason: `RegExp mismatch: ${String(a)} !== ${String(b)}` }
   }
   if (Array.isArray(a) || Array.isArray(b)) {
@@ -55,7 +57,8 @@ const sameValue = (a: unknown, b: unknown, opts: DifferentialOptions, seen: Weak
     }
     return { ok: true }
   }
-  if (a instanceof Map && b instanceof Map) {
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map)) return { ok: false, reason: "Map vs non-Map mismatch" }
     if (a.size !== b.size) return { ok: false, reason: `Map size mismatch: ${a.size} !== ${b.size}` }
     for (const [k, v] of a.entries()) {
       if (!b.has(k)) return { ok: false, reason: `Map missing key ${String(k)}` }
@@ -64,7 +67,8 @@ const sameValue = (a: unknown, b: unknown, opts: DifferentialOptions, seen: Weak
     }
     return { ok: true }
   }
-  if (a instanceof Set && b instanceof Set) {
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set)) return { ok: false, reason: "Set vs non-Set mismatch" }
     if (a.size !== b.size) return { ok: false, reason: `Set size mismatch: ${a.size} !== ${b.size}` }
     for (const v of a.values()) {
       if (!b.has(v)) return { ok: false, reason: `Set missing value ${String(v)}` }

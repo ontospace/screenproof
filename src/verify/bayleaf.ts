@@ -1,14 +1,15 @@
 // lemmascript-exempt(io-adapter): Dual Bayleaf runner supporting native bayleaf CLI and Node-22-safe @ontoapp/bayleaf WASM + z3.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { basename, delimiter, dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import type { VcCache } from "./cache"
 import { runPool } from "./pool"
-import { getZ3Version, runZ3Smt2 } from "./smt"
+import { findExecutableOnPath, getZ3Version, isExecutable, runZ3Smt2 } from "./smt"
+import { killChildCleanly } from "./smt-pool"
 import { checkDafnyVacuity } from "./vacuity"
 
 export type BayleafBackend = "auto" | "native" | "wasm"
@@ -66,58 +67,22 @@ let cachedNativeVersion: string | undefined
 let cachedWasm: BayleafWasmGlue | null | undefined
 let exitHookRegistered = false
 
-const killChildCleanly = (child: ChildProcess): void => {
-  if (child.exitCode !== null || child.killed) return
-  try {
-    child.kill("SIGTERM")
-  } catch {
-    return
-  }
-  const timer = setTimeout(() => {
-    if (child.exitCode === null)
-      try {
-        child.kill("SIGKILL")
-      } catch {
-        /* already exited */
-      }
-  }, 250)
-  timer.unref?.()
-}
-
 const ensureExitHook = (): void => {
   if (exitHookRegistered) return
   exitHookRegistered = true
   process.once("exit", () => {
-    for (const child of activeChildren) killChildCleanly(child)
+    for (const child of activeChildren) killChildCleanly(child, true)
   })
 }
 
 /** Return the number of currently active native `bayleaf` child processes. */
 export const getActiveBayleafChildCount = (): number => activeChildren.size
 
-const findExecutableOnPath = (name: string): string | undefined => {
-  const pathEnv = process.env.PATH ?? ""
-  const exts = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""]
-  for (const dir of pathEnv.split(delimiter)) {
-    if (dir.length === 0) continue
-    for (const ext of exts) {
-      const candidate = join(dir, `${name}${ext}`)
-      try {
-        accessSync(candidate, constants.X_OK)
-        return candidate
-      } catch {
-        /* try next PATH entry */
-      }
-    }
-  }
-  return undefined
-}
-
 /** Resolve the native `bayleaf` executable path from explicit override, `BAYLEAF_PATH`, or `PATH`. */
 export const findBayleafBinary = (explicit?: string): string | undefined => {
-  if (explicit !== undefined && explicit.length > 0) return existsSync(explicit) ? explicit : undefined
+  if (explicit !== undefined && explicit.length > 0) return isExecutable(explicit) ? explicit : undefined
   const envPath = process.env.BAYLEAF_PATH
-  if (envPath !== undefined && envPath.length > 0 && existsSync(envPath)) return envPath
+  if (envPath !== undefined && envPath.length > 0 && isExecutable(envPath)) return envPath
   if (cachedNativePath !== undefined) return cachedNativePath ?? undefined
   const hit = findExecutableOnPath("bayleaf")
   cachedNativePath = hit && hit.length > 0 ? hit : null
@@ -363,7 +328,8 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
       if (res.status === "unknown" && withModel.includes("(set-option :smt.mbqi false)")) {
         const retry = await runZ3Smt2(withModel.replace("(set-option :smt.mbqi false)", "(set-option :smt.mbqi true)"), {
           logic: "ALL",
-          timeoutMs,
+          timeoutMs: Math.min(timeoutMs, 1500),
+          rlimit: 500_000,
           seed: opts.seed ?? 0,
           z3Path: opts.z3Path,
           cache: opts.cache,
@@ -443,7 +409,7 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
     const z3Ver = getZ3Version(opts.z3Path)
     chosenTag = `bayleaf-wasm-${wasmVer}+z3-${z3Ver}`
   }
-  const cacheKey = { solverVersionTag: chosenTag, logic: "DAFNY", timeoutMs, seed, queryDigest }
+  const cacheKey = { solverVersionTag: chosenTag, logic: "DAFNY", timeoutMs, seed, queryDigest, rlimit: 0, skipVacuityCheck: opts.skipVacuityCheck === true }
   const cached = opts.cache?.get(cacheKey)
   if (cached !== undefined && (cached.status === "verified" || cached.status === "sat" || cached.status === "unknown" || cached.status === "timeout")) {
     const assertionCount = cached.assertionCount ?? 0

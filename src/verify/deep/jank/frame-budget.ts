@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Worst-case frame-budget cost extractor and Z3 QF_LRA solver finding exact threshold N*.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 import { analyzeLayoutThrash } from "./layout-thrash"
 
@@ -37,6 +38,7 @@ export const DEFAULT_FRAME_COST_MODEL: FrameCostModel = {
 /** Options controlling `analyzeFrameBudget`. */
 export interface FrameBudgetOptions {
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
   /** Target frame budget in milliseconds (default `16.67` for 60Hz; pass `8.33` for 120Hz). */
   readonly budgetMs?: number
   /** Target refresh rate shortcut (`60` => `16.67ms`, `120` => `8.33ms`). */
@@ -49,6 +51,10 @@ export interface FrameBudgetOptions {
   readonly z3Path?: string
   /** Timeout per Z3 query in milliseconds (default `5000`). */
   readonly timeoutMs?: number
+  /** Optional VC cache shared across verification calls. */
+  readonly cache?: VcCache
+  /** Optional AbortSignal for cancelling Z3 queries. */
+  readonly signal?: AbortSignal
 }
 
 /** Symbolic frame-time breakdown extracted for one hot execution scope. */
@@ -97,7 +103,6 @@ export interface FrameBudgetReport {
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
-
 const FRAME_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
     surface: "Calibrated linear/quadratic operation cost weights",
@@ -105,22 +110,18 @@ const FRAME_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
     mitigation: "Calibrate costModel from real profiles or confirm frame timings via auditPageJank.",
   },
 ]
-
 const HIGH_FREQ_EVENTS = new Set(["scroll", "wheel", "mousemove", "pointermove", "touchmove", "resize"])
 const ITER_METHODS = new Set(["forEach", "map", "filter", "reduce", "some", "every", "flatMap"])
 const DOM_WRITE_PROPS = new Set(["innerHTML", "outerHTML", "textContent", "innerText", "className"])
 const DOM_WRITE_METHODS = new Set(["appendChild", "insertBefore", "removeChild", "replaceChild", "append", "prepend"])
-
 const fmtReal = (v: number): string => Math.max(0, v).toFixed(4)
 const round2 = (v: number): number => Math.round(v * 100) / 100
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
 const unwrap = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
   let cur = expr
   while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)) cur = cur.expression
   return cur
 }
-
 interface RawTerms {
   baseMs: number
   scriptLin: number
@@ -131,7 +132,6 @@ interface RawTerms {
   nestedLoopCount: number
   blockers: string[]
 }
-
 const addScaled = (terms: RawTerms, depth: number, ms: number, paintMs: number): void => {
   if (depth === 0) {
     terms.baseMs += ms
@@ -290,6 +290,24 @@ const buildQuadPointQuery = (baseMs: number, linMs: number, quadMs: number, budg
   ].join("\n")
 }
 
+const computeCandidateN = (baseMs: number, linMs: number, quadMs: number, budgetMs: number, maxItems: number): number | undefined => {
+  const rhs = budgetMs - baseMs
+  if (rhs < 0) return 1
+  const evalAt = (n: number): number => baseMs + linMs * n + quadMs * n * n
+  let cand: number
+  if (quadMs > 0) {
+    const disc = linMs * linMs + 4 * quadMs * rhs
+    cand = Math.max(1, Math.floor((-linMs + Math.sqrt(Math.max(0, disc))) / (2 * quadMs)) + 1)
+  } else if (linMs > 0) {
+    cand = Math.max(1, Math.floor(rhs / linMs) + 1)
+  } else {
+    return undefined
+  }
+  while (cand > 1 && evalAt(cand - 1) > budgetMs) cand -= 1
+  while (cand <= maxItems && evalAt(cand) <= budgetMs) cand += 1
+  return cand <= maxItems ? cand : undefined
+}
+
 /** Encode frame-time inequalities in Z3 `QF_LRA` and solve for exact budget-overflow threshold `N*`. */
 export const analyzeFrameBudget = async (source: string, fileName = "module.ts", opts: FrameBudgetOptions = {}): Promise<FrameBudgetReport> => {
   const budgetMs = opts.budgetMs ?? (opts.targetFps === 120 ? 8.33 : 16.67)
@@ -310,25 +328,39 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
       trustBoundary: FRAME_TRUST_BOUNDARY,
     }
   }
-  const kind = fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
-  const thrash = await analyzeLayoutThrash(source, fileName, { sourceFile: sf })
+  const sf = opts.sourceFile ?? getCachedAst(ts, opts.astCache, fileName, source)
+  const thrash = await analyzeLayoutThrash(source, fileName, { sourceFile: sf, ...(opts.astCache ? { astCache: opts.astCache } : {}) })
+  const z3Opts = {
+    logic: "QF_LRA",
+    ruleId: "screenproof/frame-budget",
+    z3Path: opts.z3Path,
+    timeoutMs: opts.timeoutMs ?? 5000,
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  }
   const scopes = collectHotScopes(ts, sf)
   const hotspots: FrameBudgetHotspot[] = []
   const findings: FrameBudgetFinding[] = []
   const receipts: EngineReceipt[] = []
   let overallStatus: FrameBudgetReport["solverStatus"] = "unsat"
+  let hadIncompleteScope = false
   let worstThresholdN: number | undefined
   let worstProjectedMs: number | undefined
   let primaryQuery: string | undefined
 
   for (const scope of scopes) {
     const raw = extractScopeTerms(ts, sf, scope.body, model)
-    const reflowLin = thrash.findings.filter((f) => f.context === "loop").length
-    const reflowConst = thrash.findings.filter((f) => f.context === scope.kind).length
-    const baseMs = round2(raw.baseMs + reflowConst * model.layoutReflowMs + raw.paintConst)
-    const linearMsPerItem = round2(raw.scriptLin + reflowLin * model.layoutReflowMs + raw.paintLin)
-    const quadMsPerItemSq = round2(raw.scriptQuad + raw.paintQuad)
+    const scopeStart = scope.line
+    const scopeEnd = sf.getLineAndCharacterOfPosition(scope.body.getEnd()).line + 1
+    const scopeThrash = thrash.findings.filter((f) => f.line >= scopeStart && f.line <= scopeEnd)
+    const reflowLin = scopeThrash.filter((f) => f.context === "loop").length
+    const reflowConst = scopeThrash.filter((f) => f.context === scope.kind).length
+    const baseMsRaw = raw.baseMs + reflowConst * model.layoutReflowMs + raw.paintConst
+    const linearMsPerItemRaw = raw.scriptLin + reflowLin * model.layoutReflowMs + raw.paintLin
+    const quadMsPerItemSqRaw = raw.scriptQuad + raw.paintQuad
+    const baseMs = round2(baseMsRaw)
+    const linearMsPerItem = round2(linearMsPerItemRaw)
+    const quadMsPerItemSq = round2(quadMsPerItemSqRaw)
     hotspots.push({
       kind: scope.kind,
       name: scope.name,
@@ -367,22 +399,21 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
       })
     }
 
-    const isQuad = quadMsPerItemSq > 0
-    const initialQuery = isQuad ? buildQuadPointQuery(baseMs, linearMsPerItem, quadMsPerItemSq, budgetMs, maxItems) : buildLinearQuery(baseMs, linearMsPerItem, budgetMs, maxItems)
+    const isQuad = quadMsPerItemSqRaw > 0
+    const initialQuery = isQuad
+      ? buildQuadPointQuery(baseMsRaw, linearMsPerItemRaw, quadMsPerItemSqRaw, budgetMs, maxItems)
+      : buildLinearQuery(baseMsRaw, linearMsPerItemRaw, budgetMs, maxItems)
     if (primaryQuery === undefined) primaryQuery = initialQuery
 
-    const res = await runZ3Smt2(initialQuery, {
-      logic: "QF_LRA",
-      ruleId: "screenproof/frame-budget",
-      z3Path: opts.z3Path,
-      timeoutMs: opts.timeoutMs ?? 5000,
-    })
+    const res = await runZ3Smt2(initialQuery, z3Opts)
 
     if (res.status === "unavailable") {
+      hadIncompleteScope = true
       overallStatus = "unavailable"
       continue
     }
     if (res.status === "unknown" || res.status === "timeout") {
+      hadIncompleteScope = true
       if (overallStatus === "unsat") overallStatus = res.status
       continue
     }
@@ -392,18 +423,31 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
     }
 
     overallStatus = "sat"
-    let lo = 1
-    let hi = maxItems
+    const queryAt = (k: number): string =>
+      isQuad ? buildQuadPointQuery(baseMsRaw, linearMsPerItemRaw, quadMsPerItemSqRaw, budgetMs, k) : buildLinearQuery(baseMsRaw, linearMsPerItemRaw, budgetMs, maxItems, k)
+    const candN = computeCandidateN(baseMsRaw, linearMsPerItemRaw, quadMsPerItemSqRaw, budgetMs, maxItems)
     let thresholdN = maxItems
-    while (lo <= hi) {
-      const mid = Math.floor((lo + hi) / 2)
-      const q = isQuad ? buildQuadPointQuery(baseMs, linearMsPerItem, quadMsPerItemSq, budgetMs, mid) : buildLinearQuery(baseMs, linearMsPerItem, budgetMs, maxItems, mid)
-      const check = await runZ3Smt2(q, { logic: "QF_LRA", ruleId: "screenproof/frame-budget", z3Path: opts.z3Path, timeoutMs: opts.timeoutMs ?? 5000 })
-      if (check.status === "sat") {
-        thresholdN = mid
-        hi = mid - 1
-      } else {
-        lo = mid + 1
+    let confirmed = false
+    if (candN !== undefined) {
+      const satCheck = await runZ3Smt2(queryAt(candN), z3Opts)
+      const prevOk = candN === 1 ? true : (await runZ3Smt2(queryAt(candN - 1), z3Opts)).status === "unsat"
+      if (satCheck.status === "sat" && prevOk) {
+        thresholdN = candN
+        confirmed = true
+      }
+    }
+    if (!confirmed) {
+      let lo = 1
+      let hi = maxItems
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2)
+        const check = await runZ3Smt2(queryAt(mid), z3Opts)
+        if (check.status === "sat") {
+          thresholdN = mid
+          hi = mid - 1
+        } else {
+          lo = mid + 1
+        }
       }
     }
 
@@ -432,7 +476,8 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
     })
   }
 
-  const proofLevel: ProofLevel = overallStatus === "unavailable" || overallStatus === "unknown" || overallStatus === "timeout" ? "property-checked" : "smt-proved"
+  const proofLevel: ProofLevel =
+    hadIncompleteScope || overallStatus === "unavailable" || overallStatus === "unknown" || overallStatus === "timeout" ? "property-checked" : "smt-proved"
   return {
     ok: findings.every((f) => f.severity !== "error"),
     file: fileName,

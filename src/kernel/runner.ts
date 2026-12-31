@@ -11,6 +11,7 @@ import {
   type TrustBoundaryItem,
   type VerificationReceipt,
 } from "../receipt"
+import { stripDafnyComments, stripSmtCommentsAndStrings } from "../verify/vacuity"
 import { resolveConfigRules, validateRuleOptions } from "./define"
 import { requiresSolverReceipt, shouldExecuteRule } from "./options-rules"
 import type { EngineCheckResult, ProjectSnapshot, RuleContext, RuleDiagnostic, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule, SmtCheckOptions } from "./types"
@@ -164,7 +165,7 @@ const buildRuleContext = (
           tracker.solverUnavailable = true
         }
         if (res.status === "unsat") {
-          const assertionCount = (smt2.match(/\(assert\b/g) ?? []).length
+          const assertionCount = (stripSmtCommentsAndStrings(smt2).match(/\(assert\b/g) ?? []).length
           const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "smt", status: "unsat", queryDigest: computeDigest(smt2), assertionCount })
           tracker.mintedReceipts.push(receipt)
           tracker.checkedCount += 1
@@ -185,7 +186,7 @@ const buildRuleContext = (
           tracker.solverUnavailable = true
         }
         if (res.status === "verified" || res.status === "proved") {
-          const assertionCount = (dfy.match(/\b(ensures|assert)\b/g) ?? []).length
+          const assertionCount = (stripDafnyComments(dfy).match(/\b(ensures|assert)\b/g) ?? []).length
           const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "bayleaf", status: res.status, queryDigest: computeDigest(dfy), assertionCount })
           tracker.mintedReceipts.push(receipt)
           tracker.checkedCount += 1
@@ -214,6 +215,7 @@ const buildRuleContext = (
     },
     dfa: {
       record: (label, assertionCount) => {
+        checkNeed("dfa")
         const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "dfa", status: "verified", queryDigest: computeDigest(label), assertionCount })
         tracker.mintedReceipts.push(receipt)
         tracker.checkedCount += 1

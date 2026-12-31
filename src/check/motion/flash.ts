@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): P18a 1-second sliding-window <= 3Hz flash analyzer, specificity-resolved reduced-motion, and animationend liveness.
 import type { RuleDiagnostic } from "../../kernel/types"
-import { parseColor, relativeLuminanceInterval } from "../color/contrast"
+import { linearizeInterval, parseColor, relativeLuminanceInterval } from "../color/contrast"
 import type { ColorInput } from "../color/contrast"
 
 /** One stop in a CSS `@keyframes` animation. */
@@ -42,7 +42,7 @@ interface SamplePoint {
   readonly b: number
 }
 
-const normalizeOffset = (raw: number): number => (raw > 1 ? Math.max(0, Math.min(1, raw / 100)) : Math.max(0, Math.min(1, raw)))
+const normalizeOffset = (raw: number, isPercentScale: boolean): number => (isPercentScale ? Math.max(0, Math.min(1, raw / 100)) : Math.max(0, Math.min(1, raw)))
 
 const extractChannels = (stop: KeyframeStop): { readonly luminance: number; readonly r: number; readonly g: number; readonly b: number } | undefined => {
   if (stop.luminance !== undefined) {
@@ -53,11 +53,14 @@ const extractChannels = (stop: KeyframeStop): { readonly luminance: number; read
   const parsed = parseColor(color)
   if (!parsed.ok) return undefined
   const lum = relativeLuminanceInterval(parsed.value)
+  const lr = linearizeInterval(parsed.value.r)
+  const lg = linearizeInterval(parsed.value.g)
+  const lb = linearizeInterval(parsed.value.b)
   return {
     luminance: (lum.lo + lum.hi) / 2,
-    r: (parsed.value.r.lo + parsed.value.r.hi) / 2,
-    g: (parsed.value.g.lo + parsed.value.g.hi) / 2,
-    b: (parsed.value.b.lo + parsed.value.b.hi) / 2,
+    r: (lr.lo + lr.hi) / 2,
+    g: (lg.lo + lg.hi) / 2,
+    b: (lb.lo + lb.hi) / 2,
   }
 }
 
@@ -162,6 +165,8 @@ const detectOpposingFlashEvents = (samples: readonly SamplePoint[]): readonly Fl
       }
       lastRedDir = rdir
       lastRedVal = redVal
+    } else if (lastRedDir === 0) {
+      lastRedVal = redVal
     }
   }
   return events
@@ -175,8 +180,9 @@ export const analyzeMotionFlash = (
   spec: MotionAnimationSpec
 ): { readonly ok: boolean; readonly maxGeneralFlashesPerSec: number; readonly maxRedFlashesPerSec: number; readonly diagnostics: readonly RuleDiagnostic[] } => {
   const diagnostics: RuleDiagnostic[] = []
+  const isPercentScale = spec.keyframes.some((s) => s.offset > 1)
   const sortedStops = [...spec.keyframes]
-    .map((s) => ({ offset: normalizeOffset(s.offset), ch: extractChannels(s) }))
+    .map((s) => ({ offset: normalizeOffset(s.offset, isPercentScale), ch: extractChannels(s) }))
     .filter((x): x is { offset: number; ch: { luminance: number; r: number; g: number; b: number } } => x.ch !== undefined)
     .sort((a, b) => a.offset - b.offset)
 
@@ -213,9 +219,9 @@ export const analyzeMotionFlash = (
       let best = 0
       let left = 0
       for (let right = 0; right < times.length; right += 1) {
-        while (left <= right && times[right]! - times[left]! > 1000) left += 1
-        const count = right - left + 1
-        if (count > best) best = count
+        while (left <= right && times[right]! - times[left]! >= 1000) left += 1
+        const flashes = Math.ceil((right - left + 1) / 2)
+        if (flashes > best) best = flashes
       }
       return best
     }

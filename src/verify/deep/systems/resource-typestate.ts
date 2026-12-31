@@ -264,8 +264,13 @@ const analyzeResourceBlock = (
   return { returnedCleanupVars, terminated }
 }
 
-const findDetachedUses = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[], findings: ResourceTypestateFinding[]): void => {
-  const transfers = new Map<string, TransferEntry>()
+const findDetachedUses = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  stmts: readonly TsStatement[],
+  findings: ResourceTypestateFinding[],
+  transfers: Map<string, TransferEntry> = new Map()
+): void => {
   const checkUse = (n: TsNode): void => {
     if (ts.isIdentifier(n)) {
       const tr = transfers.get(n.text)
@@ -326,9 +331,16 @@ const findDetachedUses = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStat
     } else if (ts.isReturnStatement(stmt) && stmt.expression) checkUse(stmt.expression)
     else if (ts.isIfStatement(stmt)) {
       checkUse(stmt.expression)
-      findDetachedUses(ts, sf, ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement], findings)
-      if (stmt.elseStatement) findDetachedUses(ts, sf, ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement], findings)
-    } else if (ts.isBlock(stmt)) findDetachedUses(ts, sf, stmt.statements, findings)
+      const thenTr = new Map([...transfers].map(([k, v]) => [k, { ...v }]))
+      const elseTr = new Map([...transfers].map(([k, v]) => [k, { ...v }]))
+      findDetachedUses(ts, sf, ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement], findings, thenTr)
+      if (stmt.elseStatement) findDetachedUses(ts, sf, ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement], findings, elseTr)
+      for (const branch of [thenTr, elseTr]) {
+        for (const [k, v] of branch) {
+          if (v.detached && !transfers.get(k)?.detached) transfers.set(k, { ...v })
+        }
+      }
+    } else if (ts.isBlock(stmt)) findDetachedUses(ts, sf, stmt.statements, findings, transfers)
   }
 }
 

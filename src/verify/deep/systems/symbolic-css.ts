@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): Real symbolic CSS cascade, calc()/clamp(), and 2.5D stacking-context SMT verifier over (vw, vh, fontScale).
 import { extractCss } from "../../../extract/css"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 import {
   applyCssProp,
@@ -25,8 +26,11 @@ export interface SymbolicCssInput {
   readonly css?: string
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
 }
 export type SymbolicCssFindingCode = "css-stacking-context-occlusion" | "css-overflow-clip" | "css-fixed-trapped-in-transform"
 export interface CegarCssWitness {
@@ -116,7 +120,7 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
   const ts = await loadTypeScript()
   if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
   const fileName = input.fileName ?? "component.tsx"
-  const sf = input.sourceFile ?? ts.createSourceFile(fileName, input.source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
   const cssRules = input.css ? parseCssRules(input.css, extractCss(input.css, fileName).customProperties) : []
   const roots: DomNode[] = []
   const allNodes: DomNode[] = []
@@ -223,7 +227,14 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
   const receipts: EngineReceipt[] = []
   let z3Used = false
   const runCheck = async (ruleId: string, expr: string) => {
-    const res = await runZ3Smt2(makeQuery(expr), { logic: "QF_LRA", ruleId, z3Path: input.z3Path, timeoutMs: input.timeoutMs })
+    const res = await runZ3Smt2(makeQuery(expr), {
+      logic: "QF_LRA",
+      ruleId,
+      z3Path: input.z3Path,
+      timeoutMs: input.timeoutMs,
+      ...(input.cache !== undefined ? { cache: input.cache } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    })
     if (res.status !== "unavailable") z3Used = true
     if (res.receipt) receipts.push(res.receipt)
     return res

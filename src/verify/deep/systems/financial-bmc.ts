@@ -1,19 +1,19 @@
 // lemmascript-exempt(io-adapter): Financial conservation, display-vs-payload TOCTOU, idempotency key stability, and CRDT/undo Z3 verifier.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
-
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
-type TsExpression = import("typescript").Expression
+import { escRe, FINANCIAL_TRUST_BOUNDARY as TRUST_BOUNDARY, formatReal, hasVarConflict, makeSmtVars, type LoweredSmt, type SmtVars } from "./financial-helpers"
 
 export interface FinancialBmcInput {
   readonly source: string
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
 }
 
 export type FinancialBmcFindingCode =
@@ -41,82 +41,110 @@ export interface FinancialBmcReport {
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
-const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
-  {
-    surface: "Server-side pricing and payment processor guarantees",
-    reason: "Client-side arithmetic, idempotency key reuse, and algebraic reducer checks run in Z3 QF_LRA/QF_LIA over extracted AST expressions.",
-    mitigation: "Recompute authoritative totals server-side in integer cents and enforce database idempotency constraints.",
-  },
-]
-
 const MONEY_NAME = /(total|subtotal|price|amount|discount|coupon|charge|fee|tax|balance|cost|cents)/i
 const PCT_NAME = /(pct|percent|rate|ratio|discountPct|percentOff)/i
 const SUBMIT_NAME = /(submit|checkout|pay|charge|purchase|placeOrder|onSubmit|handleSubmit)/i
 
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+const isBoolSyntax = (ts: TsModule, e: TsExpression): boolean =>
+  e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
 
-const formatReal = (n: number): string =>
-  n < 0 ? `(- ${Math.abs(n).toString().includes(".") ? Math.abs(n) : `${Math.abs(n)}.0`})` : n.toString().includes(".") ? `${n}` : `${n}.0`
-
-const lowerExprToSmt = (ts: TsModule, sf: TsSourceFile, expr: TsExpression, env: ReadonlyMap<string, TsExpression>, vars: Set<string>, depth = 0): string | undefined => {
+const lowerExprToSmt = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  expr: TsExpression,
+  env: ReadonlyMap<string, TsExpression>,
+  vars: SmtVars,
+  depth = 0,
+  mode: "Real" | "Bool" = "Real"
+): LoweredSmt | undefined => {
   if (depth > 8) return undefined
   if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
-    return lowerExprToSmt(ts, sf, expr.expression, env, vars, depth + 1)
+    return lowerExprToSmt(ts, sf, expr.expression, env, vars, depth + 1, mode)
   }
-  if (ts.isNumericLiteral(expr)) return formatReal(Number(expr.text))
-  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken) {
-    const inner = lowerExprToSmt(ts, sf, expr.operand, env, vars, depth + 1)
-    return inner ? `(- ${inner})` : undefined
+  if (expr.kind === ts.SyntaxKind.TrueKeyword) return mode === "Bool" ? { smt: "true", sort: "Bool" } : undefined
+  if (expr.kind === ts.SyntaxKind.FalseKeyword) return mode === "Bool" ? { smt: "false", sort: "Bool" } : undefined
+  if (ts.isNumericLiteral(expr)) {
+    const n = Number(expr.text)
+    return mode === "Bool" ? { smt: n !== 0 ? "true" : "false", sort: "Bool" } : { smt: formatReal(n), sort: "Real" }
   }
-  if (ts.isIdentifier(expr)) {
-    const bound = env.get(expr.text)
-    if (bound) return lowerExprToSmt(ts, sf, bound, env, vars, depth + 1)
-    vars.add(expr.text)
-    return expr.text
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = lowerExprToSmt(ts, sf, expr.operand, env, vars, depth + 1, "Bool")
+    return inner && mode === "Bool" ? { smt: `(not ${inner.smt})`, sort: "Bool" } : undefined
   }
-  if (ts.isPropertyAccessExpression(expr)) {
-    const name = expr.getText(sf).replaceAll(".", "_")
-    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-      vars.add(name)
-      return name
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken && mode === "Real") {
+    const inner = lowerExprToSmt(ts, sf, expr.operand, env, vars, depth + 1, "Real")
+    return inner ? { smt: `(- ${inner.smt})`, sort: "Real" } : undefined
+  }
+  if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
+    const name = ts.isIdentifier(expr) ? expr.text : expr.getText(sf).replaceAll(".", "_")
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined
+    const bound = ts.isIdentifier(expr) ? env.get(name) : undefined
+    if (bound) return lowerExprToSmt(ts, sf, bound, env, vars, depth + 1, mode)
+    if (mode === "Bool") {
+      if (vars.real.has(name)) return { smt: `(> ${name} 0.0)`, sort: "Bool" }
+      vars.bool.add(name)
+      return { smt: name, sort: "Bool" }
     }
-    return undefined
+    if (vars.bool.has(name)) return undefined
+    vars.real.add(name)
+    return { smt: name, sort: "Real" }
   }
   if (ts.isBinaryExpression(expr)) {
-    const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1)
-    const r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1)
-    if (!l || !r) return undefined
     const k = expr.operatorToken.kind
-    if (k === ts.SyntaxKind.PlusToken) return `(+ ${l} ${r})`
-    if (k === ts.SyntaxKind.MinusToken) return `(- ${l} ${r})`
-    if (k === ts.SyntaxKind.AsteriskToken) return `(* ${l} ${r})`
-    if (k === ts.SyntaxKind.SlashToken) return `(/ ${l} ${r})`
-    if (k === ts.SyntaxKind.GreaterThanToken) return `(> ${l} ${r})`
-    if (k === ts.SyntaxKind.GreaterThanEqualsToken) return `(>= ${l} ${r})`
-    if (k === ts.SyntaxKind.LessThanToken) return `(< ${l} ${r})`
-    if (k === ts.SyntaxKind.LessThanEqualsToken) return `(<= ${l} ${r})`
-    if (k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken) return `(= ${l} ${r})`
-    if (k === ts.SyntaxKind.ExclamationEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken) return `(not (= ${l} ${r}))`
+    if (k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken) {
+      if (mode !== "Bool") return undefined
+      const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, "Bool")
+      const r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, "Bool")
+      return l && r ? { smt: `(${k === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : "or"} ${l.smt} ${r.smt})`, sort: "Bool" } : undefined
+    }
+    const isEq =
+      k === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      k === ts.SyntaxKind.EqualsEqualsToken ||
+      k === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      k === ts.SyntaxKind.ExclamationEqualsToken
+    const operandMode: "Real" | "Bool" = isEq && (isBoolSyntax(ts, expr.left) || isBoolSyntax(ts, expr.right)) ? "Bool" : "Real"
+    const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, operandMode)
+    const r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, operandMode)
+    if (!l || !r) return undefined
+    const arithOp =
+      k === ts.SyntaxKind.PlusToken ? "+" : k === ts.SyntaxKind.MinusToken ? "-" : k === ts.SyntaxKind.AsteriskToken ? "*" : k === ts.SyntaxKind.SlashToken ? "/" : undefined
+    if (arithOp !== undefined) {
+      const exprSmt = `(${arithOp} ${l.smt} ${r.smt})`
+      return mode === "Bool" ? { smt: `(not (= ${exprSmt} 0.0))`, sort: "Bool" } : { smt: exprSmt, sort: "Real" }
+    }
+    if (mode !== "Bool") return undefined
+    if (k === ts.SyntaxKind.GreaterThanToken) return { smt: `(> ${l.smt} ${r.smt})`, sort: "Bool" }
+    if (k === ts.SyntaxKind.GreaterThanEqualsToken) return { smt: `(>= ${l.smt} ${r.smt})`, sort: "Bool" }
+    if (k === ts.SyntaxKind.LessThanToken) return { smt: `(< ${l.smt} ${r.smt})`, sort: "Bool" }
+    if (k === ts.SyntaxKind.LessThanEqualsToken) return { smt: `(<= ${l.smt} ${r.smt})`, sort: "Bool" }
+    if (k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken) return { smt: `(= ${l.smt} ${r.smt})`, sort: "Bool" }
+    if (k === ts.SyntaxKind.ExclamationEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken) return { smt: `(not (= ${l.smt} ${r.smt}))`, sort: "Bool" }
     return undefined
   }
   if (ts.isConditionalExpression(expr)) {
-    const c = lowerExprToSmt(ts, sf, expr.condition, env, vars, depth + 1)
-    const t = lowerExprToSmt(ts, sf, expr.whenTrue, env, vars, depth + 1)
-    const e = lowerExprToSmt(ts, sf, expr.whenFalse, env, vars, depth + 1)
-    return c && t && e ? `(ite ${c} ${t} ${e})` : undefined
+    const c = lowerExprToSmt(ts, sf, expr.condition, env, vars, depth + 1, "Bool")
+    const t = lowerExprToSmt(ts, sf, expr.whenTrue, env, vars, depth + 1, mode)
+    const e = lowerExprToSmt(ts, sf, expr.whenFalse, env, vars, depth + 1, mode)
+    return c && t && e && t.sort === e.sort ? { smt: `(ite ${c.smt} ${t.smt} ${e.smt})`, sort: t.sort } : undefined
   }
-  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.expression.getText(sf) === "Math") {
+  if (mode === "Real" && ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.expression.getText(sf) === "Math") {
     const m = expr.expression.name.text
     if ((m === "max" || m === "min") && expr.arguments.length === 2) {
-      const a = lowerExprToSmt(ts, sf, expr.arguments[0]!, env, vars, depth + 1)
-      const b = lowerExprToSmt(ts, sf, expr.arguments[1]!, env, vars, depth + 1)
+      const a = lowerExprToSmt(ts, sf, expr.arguments[0]!, env, vars, depth + 1, "Real")
+      const b = lowerExprToSmt(ts, sf, expr.arguments[1]!, env, vars, depth + 1, "Real")
       if (!a || !b) return undefined
-      return m === "max" ? `(ite (>= ${a} ${b}) ${a} ${b})` : `(ite (<= ${a} ${b}) ${a} ${b})`
+      return { smt: m === "max" ? `(ite (>= ${a.smt} ${b.smt}) ${a.smt} ${b.smt})` : `(ite (<= ${a.smt} ${b.smt}) ${a.smt} ${b.smt})`, sort: "Real" }
     }
-    if (m === "round" && expr.arguments[0]) return lowerExprToSmt(ts, sf, expr.arguments[0], env, vars, depth + 1)
+    if (m === "round" && expr.arguments[0]) return lowerExprToSmt(ts, sf, expr.arguments[0], env, vars, depth + 1, "Real")
   }
   return undefined
 }
+
+const buildVarDecls = (vars: SmtVars, exprText: string): readonly string[] => [
+  ...[...vars.real].map((v) => `(declare-const ${v} Real)`),
+  ...[...vars.bool].filter((v) => !vars.real.has(v)).map((v) => `(declare-const ${v} Bool)`),
+  ...[...vars.real].map((v) => domainAssertForVar(v, exprText)),
+]
 
 const isFloatLiteral = (ts: TsModule, e: TsExpression): boolean => ts.isNumericLiteral(e) && e.text.includes(".") && !Number.isInteger(Number(e.text))
 
@@ -169,7 +197,8 @@ const compactModel = (model: string | undefined): string => {
 
 const domainAssertForVar = (v: string, exprText: string): string => {
   if (PCT_NAME.test(v)) {
-    return exprText.includes("/ 100") ? `(assert (and (>= ${v} 0.0) (<= ${v} 100.0)))` : `(assert (and (>= ${v} 0.0) (<= ${v} 1.0)))`
+    const isPct100 = /\/\s*100(?:\.0+)?\b|\(\/\s+[^)]*\s+100(?:\.0+)?\)/.test(exprText)
+    return isPct100 ? `(assert (and (>= ${v} 0.0) (<= ${v} 100.0)))` : `(assert (and (>= ${v} 0.0) (<= ${v} 1.0)))`
   }
   if (/(fixed|coupon|flat)/i.test(v)) return `(assert (and (>= ${v} 0.0) (<= ${v} 500.0)))`
   if (/(subtotal|price|amount|total|balance)/i.test(v)) return `(assert (and (>= ${v} 0.0) (<= ${v} 10000.0)))`
@@ -210,9 +239,9 @@ const checkCrdtMerge = (
   fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression,
   findings: FinancialBmcFinding[]
 ): void => {
-  if (fn.parameters.length !== 2) return
-  const pA = fn.parameters[0]!.name.getText(sf)
-  const pB = fn.parameters[1]!.name.getText(sf)
+  if (fn.parameters.length !== 2 || !ts.isIdentifier(fn.parameters[0]!.name) || !ts.isIdentifier(fn.parameters[1]!.name)) return
+  const pA = escRe(fn.parameters[0]!.name.text)
+  const pB = escRe(fn.parameters[1]!.name.text)
   const bodyText = fn.body?.getText(sf) ?? ""
   if (!/(ts|timestamp|clock|updatedAt)/i.test(bodyText)) return
   const hasTieBreak = new RegExp(
@@ -234,7 +263,13 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
   const ts = await loadTypeScript()
   if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
   const fileName = input.fileName ?? "checkout.tsx"
-  const sf = input.sourceFile ?? ts.createSourceFile(fileName, input.source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
+  const smtShared = {
+    z3Path: input.z3Path,
+    timeoutMs: input.timeoutMs,
+    ...(input.cache !== undefined ? { cache: input.cache } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
+  }
   const findings: FinancialBmcFinding[] = []
   const receipts: EngineReceipt[] = []
   const env = extractBindings(ts, sf)
@@ -302,20 +337,14 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     if (/(total|price|checkout|discount|coupon)/i.test(name)) {
       const ret = extractReturnExpr(ts, fn)
       if (!ret) continue
-      const vars = new Set<string>()
-      const smtExpr = lowerExprToSmt(ts, sf, ret, extractBindings(ts, fn), vars)
-      if (smtExpr && vars.size > 0) {
+      const vars = makeSmtVars()
+      const lowered = lowerExprToSmt(ts, sf, ret, extractBindings(ts, fn), vars, 0, "Real")
+      if (lowered && lowered.sort === "Real" && !hasVarConflict(vars) && vars.real.size + vars.bool.size > 0) {
+        const smtExpr = lowered.smt
         const retText = ret.getText(sf)
         const logic = smtExpr.includes("(* ") || smtExpr.includes("(/ ") ? "QF_NRA" : "QF_LRA"
-        const smt = [
-          `(set-logic ${logic})`,
-          ...[...vars].map((v) => `(declare-const ${v} Real)`),
-          ...[...vars].map((v) => domainAssertForVar(v, retText)),
-          `(assert (< ${smtExpr} 0.0))`,
-          "(check-sat)",
-          "(get-model)",
-        ].join("\n")
-        const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
+        const smt = [`(set-logic ${logic})`, ...buildVarDecls(vars, `${retText}\n${smtExpr}`), `(assert (< ${smtExpr} 0.0))`, "(check-sat)", "(get-model)"].join("\n")
+        const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", ...smtShared })
         if (res.status === "sat" || res.status === "unsat") z3Used = true
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat") {
@@ -358,21 +387,22 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     const bound = env.get(pText)
     const match = displayClamped.get(pText) ?? (bound ? displayClamped.get(bound.getText(sf)) : undefined)
     if (!match) continue
-    const vars = new Set<string>()
-    const dispSmt = lowerExprToSmt(ts, sf, match.clamped, env, vars)
-    const paySmt = lowerExprToSmt(ts, sf, p.expr, env, vars)
-    if (dispSmt && paySmt) {
+    const vars = makeSmtVars()
+    const dispLower = lowerExprToSmt(ts, sf, match.clamped, env, vars, 0, "Real")
+    const payLower = lowerExprToSmt(ts, sf, p.expr, env, vars, 0, "Real")
+    if (dispLower && payLower && !hasVarConflict(vars)) {
+      const dispSmt = dispLower.smt
+      const paySmt = payLower.smt
       const rawTxt = match.raw.getText(sf)
       const logic = dispSmt.includes("(* ") || paySmt.includes("(* ") ? "QF_NRA" : "QF_LRA"
       const smt = [
         `(set-logic ${logic})`,
-        ...[...vars].map((v) => `(declare-const ${v} Real)`),
-        ...[...vars].map((v) => domainAssertForVar(v, rawTxt)),
+        ...buildVarDecls(vars, `${rawTxt}\n${dispSmt}\n${paySmt}`),
         `(assert (not (= ${dispSmt} ${paySmt})))`,
         "(check-sat)",
         "(get-model)",
       ].join("\n")
-      const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/toctou", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
+      const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/toctou", ...smtShared })
       if (res.status !== "unavailable") z3Used = true
       if (res.receipt) receipts.push(res.receipt)
       if (res.status === "sat" || res.status === "unavailable") {
@@ -395,15 +425,17 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     const doRet = extractReturnExpr(ts, doFn)
     const undoRet = extractReturnExpr(ts, undoFn)
     if (doRet && undoRet && !ts.isObjectLiteralExpression(doRet)) {
-      const vars = new Set<string>()
-      const doSmt = lowerExprToSmt(ts, sf, doRet, new Map(), vars)
-      const sParam = doFn.parameters[0]!.name.getText(sf)
-      const aParam = doFn.parameters[1]!.name.getText(sf)
-      const uSParam = undoFn.parameters[0]!.name.getText(sf)
-      const uVars = new Set<string>()
-      const undoSmt = lowerExprToSmt(ts, sf, undoRet, new Map(), uVars)
-      if (doSmt && undoSmt) {
-        const appliedUndo = undoSmt.replace(new RegExp(`\\b${uSParam}\\b`, "g"), doSmt)
+      const vars = makeSmtVars()
+      const doLower = lowerExprToSmt(ts, sf, doRet, new Map(), vars, 0, "Real")
+      const sParam = ts.isIdentifier(doFn.parameters[0]!.name) ? doFn.parameters[0]!.name.text : undefined
+      const aParam = ts.isIdentifier(doFn.parameters[1]!.name) ? doFn.parameters[1]!.name.text : undefined
+      const uSParam = ts.isIdentifier(undoFn.parameters[0]!.name) ? undoFn.parameters[0]!.name.text : undefined
+      const uAParam = undoFn.parameters[1] && ts.isIdentifier(undoFn.parameters[1].name) ? undoFn.parameters[1].name.text : undefined
+      const uVars = makeSmtVars()
+      const undoLower = lowerExprToSmt(ts, sf, undoRet, new Map(), uVars, 0, "Real")
+      if (sParam && aParam && uSParam && doLower && undoLower && !hasVarConflict(vars) && !hasVarConflict(uVars)) {
+        let appliedUndo = undoLower.smt.replace(new RegExp(`\\b${escRe(uSParam)}\\b`, "g"), doLower.smt)
+        if (uAParam && uAParam !== aParam && uAParam !== uSParam) appliedUndo = appliedUndo.replace(new RegExp(`\\b${escRe(uAParam)}\\b`, "g"), aParam)
         const smt = [
           "(set-logic QF_LRA)",
           `(declare-const ${sParam} Real)`,
@@ -414,7 +446,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           "(check-sat)",
           "(get-model)",
         ].join("\n")
-        const res = await runZ3Smt2(smt, { logic: "QF_LRA", ruleId: "screenproof/financial/undo", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
+        const res = await runZ3Smt2(smt, { logic: "QF_LRA", ruleId: "screenproof/financial/undo", ...smtShared })
         if (res.status === "sat" || res.status === "unsat") z3Used = true
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat") {

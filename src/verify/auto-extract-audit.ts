@@ -35,7 +35,10 @@ export interface AutoExtractAuditOptions {
 }
 
 const isCssRel = (f: string): boolean => /\.css$/i.test(f)
-const isLocaleJsonRel = (f: string): boolean => /(?:^|\/)(?:locales|messages|i18n)\/[^/]+\.json$/i.test(f)
+const isLocaleJsonRel = (f: string): boolean =>
+  /(?:^|\/)(?:locales|messages|i18n|translations)\/[^/]+\.json$/i.test(f) &&
+  (!/(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i.test(f) || /^(?:src|app|mobile|web)\//i.test(f))
+const I18N_CALL_CUE_RE = /\bt\s*\(|formatMessage\s*\(/
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
@@ -241,7 +244,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     const callSites = []
     if (ts !== undefined) {
       for (const f of codeFiles) {
-        if (!f.code.includes("t(") && !f.code.includes("formatMessage(")) continue
+        if (!I18N_CALL_CUE_RE.test(f.code)) continue
         callSites.push(...(await extractI18nCallSites({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })))
       }
     }

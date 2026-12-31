@@ -1,6 +1,10 @@
 // lemmascript-exempt(io-adapter): Browser-safe lazy TypeScript AST parsing, caching, span, and local import resolution helpers.
 
 export type TsModule = typeof import("typescript")
+export type TsNode = import("typescript").Node
+export type TsSourceFile = import("typescript").SourceFile
+export type TsExpression = import("typescript").Expression
+export type TsStatement = import("typescript").Statement
 
 export interface AstSourceSpan {
   readonly line: number
@@ -80,6 +84,14 @@ export const getCachedAst = (ts: TsModule, cache: SharedAstCache | undefined, fi
   const sf = parseSourceFile(ts, filePath, code)
   cache.set(filePath, sf)
   return sf
+}
+
+/** Iteratively unwrap parentheses, `as`, non-null `!`, and `satisfies` assertions. */
+export const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
+  const kinds = new Set([ts.SyntaxKind.ParenthesizedExpression, ts.SyntaxKind.AsExpression, ts.SyntaxKind.NonNullExpression, ts.SyntaxKind.SatisfiesExpression])
+  let cur = expr
+  while (kinds.has(cur.kind)) cur = (cur as import("typescript").ParenthesizedExpression).expression
+  return cur
 }
 
 /** Return the 1-indexed line number for an AST node or character offset. */

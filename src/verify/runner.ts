@@ -1,18 +1,20 @@
 // lemmascript-exempt(io-adapter): Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { verifyStatechart } from "../statechart/verify"
-import { resolveDefaultVcCacheDir, type VcCache } from "./cache"
+import type { SharedAstCache } from "./ast-utils"
+import { createVcCache, resolveDefaultVcCacheDir, type VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
 import { checkLemmaScriptSubset, isTautologicalInvariantSource, synthesizePreservationHarness } from "./harness"
 import { auditJsxDirectory, type JsxAuditOptions } from "./jsx-audit"
-import { runPool } from "./pool"
+import { PoolAbortedError, runPool } from "./pool"
+import { findExecutableOnPath } from "./smt"
 
 /** Options controlling `verifyProject`. */
 export interface VerifyProjectOptions {
@@ -34,6 +36,8 @@ export interface VerifyProjectOptions {
   readonly skipSmt?: boolean
   /** Optional shared VC cache passed to `proveUiMachineSource`. */
   readonly cache?: VcCache
+  /** Optional shared AST cache forwarded into `auditJsxDirectory`. */
+  readonly astCache?: SharedAstCache
   /** Optional abort signal for cancellation. */
   readonly signal?: AbortSignal
 }
@@ -47,11 +51,23 @@ export interface MachineVerificationResult {
   readonly inconclusive: boolean
 }
 
+const cachedBins = new Map<string, string | null>()
+const cachedBinVersions = new Map<string, string>()
+
 const findBin = (name: string): string | undefined => {
-  const res = spawnSync(process.platform === "win32" ? "where" : "which", [name], { encoding: "utf8" })
-  if (res.status !== 0) return undefined
-  const hit = res.stdout.trim().split(/\r?\n/)[0]
-  return hit ? hit : undefined
+  if (cachedBins.has(name)) return cachedBins.get(name) ?? undefined
+  const hit = findExecutableOnPath(name)
+  cachedBins.set(name, hit ?? null)
+  return hit
+}
+
+const getToolVersion = (bin: string): string => {
+  const prev = cachedBinVersions.get(bin)
+  if (prev !== undefined) return prev
+  const res = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 })
+  const ver = res.status === 0 ? res.stdout.trim() : "unknown"
+  cachedBinVersions.set(bin, ver)
+  return ver
 }
 
 const hashKey = (parts: readonly string[]): string => {
@@ -68,16 +84,24 @@ const trySmtProof = (modulePath: string, cacheDir: string | undefined): { status
   }
   const source = readFileSync(modulePath, "utf8")
   const harness = synthesizePreservationHarness(modulePath)
-  const key = hashKey([source, harness.source])
+  const key = hashKey([getToolVersion(lsc), getToolVersion(bayleaf), source, harness.source])
   const cacheFile = cacheDir !== undefined ? join(cacheDir, `${key}.json`) : undefined
   if (cacheFile !== undefined && existsSync(cacheFile)) {
-    return JSON.parse(readFileSync(cacheFile, "utf8")) as { status: "proved" | "failed" | "inconclusive"; detail: string }
+    try {
+      const parsed = JSON.parse(readFileSync(cacheFile, "utf8")) as { status?: string; detail?: string }
+      if ((parsed.status === "proved" || parsed.status === "failed" || parsed.status === "inconclusive") && typeof parsed.detail === "string") {
+        return { status: parsed.status, detail: parsed.detail }
+      }
+    } catch {
+      // Corrupt cache entry; recompute below.
+    }
   }
   const workDir = mkdtempSync(join(tmpdir(), "screenproof-"))
+  const harnessPath = join(workDir, basename(harness.fileName))
   try {
-    writeFileSync(harness.fileName, harness.source, "utf8")
+    writeFileSync(harnessPath, harness.source, "utf8")
     const outDfy = join(workDir, "harness.dfy")
-    const gen = spawnSync(lsc, ["gen", "--backend=dafny", harness.fileName, `--out=${outDfy}`], { encoding: "utf8" })
+    const gen = spawnSync(lsc, ["gen", "--backend=dafny", harnessPath, `--out=${outDfy}`], { encoding: "utf8", timeout: 30_000 })
     if (gen.status !== 0 || !existsSync(outDfy)) {
       const detail = (gen.stderr || gen.stdout || "lsc gen failed.").trim().slice(0, 300)
       return { status: "failed", detail }
@@ -91,11 +115,12 @@ const trySmtProof = (modulePath: string, cacheDir: string | undefined): { status
           : { status: "failed", detail: (ver.stderr || ver.stdout || "Bayleaf verification failed.").trim().slice(0, 300) }
     if (cacheDir !== undefined && cacheFile !== undefined) {
       mkdirSync(cacheDir, { recursive: true })
-      writeFileSync(cacheFile, JSON.stringify(result), "utf8")
+      const tmp = join(cacheDir, `.${key}.${process.pid}.${Date.now()}.tmp`)
+      writeFileSync(tmp, JSON.stringify(result), "utf8")
+      renameSync(tmp, cacheFile)
     }
     return result
   } finally {
-    rmSync(harness.fileName, { force: true })
     rmSync(workDir, { recursive: true, force: true })
   }
 }
@@ -190,8 +215,9 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     }
   }
 
-  const jsxReport = await auditJsxDirectory(dir, options.jsx)
-  if (jsxReport.ok) {
+  const astCache = options.astCache ?? options.jsx?.astCache
+  const jsxReport = await auditJsxDirectory(dir, astCache !== undefined ? { ...options.jsx, astCache } : options.jsx)
+  if (jsxReport.ok && jsxReport.filesScanned > 0) {
     proved.push({
       subject: "jsx-audit",
       property: "Native interactive controls, no dangerous HTML/JS URLs, import reachability",
@@ -205,6 +231,8 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     findings.push({ severity, code: issue.code, location, message: issue.message })
   }
 
+  const machineCache = options.cache ?? (cacheDir !== undefined ? createVcCache({ diskDir: cacheDir }) : undefined)
+  let machineAborted = false
   const machineResults = await runPool(
     options.machines ?? [],
     async (machineFile, _idx, sig) => {
@@ -216,13 +244,23 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
       }
       const smt = await proveUiMachineSource(source, {
         fileName: machineFile,
-        ...(options.cache !== undefined ? { cache: options.cache } : {}),
+        ...(machineCache !== undefined ? { cache: machineCache } : {}),
         signal: sig,
       })
       return { kind: "smt" as const, machineFile, smt }
     },
     ...(options.signal !== undefined ? [{ signal: options.signal }] : [{}])
-  )
+  ).catch((err: unknown) => {
+    if (err instanceof PoolAbortedError || options.signal?.aborted) {
+      machineAborted = true
+      return []
+    }
+    throw err
+  })
+  if (machineAborted) {
+    inconclusive = true
+    findings.push({ severity: "inconclusive", code: "cap/max-duration", location: options.dir, message: "Machine verification aborted before completion." })
+  }
 
   for (const item of machineResults) {
     if (item.kind === "base") {

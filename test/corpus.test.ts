@@ -605,11 +605,13 @@ describe("Planted-bug regression corpus (P1-P32)", () => {
       iterationCount: 1,
       keyframes: [
         { offset: 0, luminance: 0.0 },
-        { offset: 15, luminance: 0.9 },
-        { offset: 30, luminance: 0.0 },
-        { offset: 45, luminance: 0.9 },
-        { offset: 60, luminance: 0.0 },
-        { offset: 75, luminance: 0.9 },
+        { offset: 12, luminance: 0.9 },
+        { offset: 25, luminance: 0.0 },
+        { offset: 37, luminance: 0.9 },
+        { offset: 50, luminance: 0.0 },
+        { offset: 62, luminance: 0.9 },
+        { offset: 75, luminance: 0.0 },
+        { offset: 87, luminance: 0.9 },
         { offset: 100, luminance: 0.0 },
       ],
     })

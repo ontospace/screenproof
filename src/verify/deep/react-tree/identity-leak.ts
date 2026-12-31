@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
 import { loadTypeScript } from "../../hir"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
+import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -24,7 +24,7 @@ interface ChildCallSite {
   readonly keyVars: ReadonlySet<string>
   readonly hasKey: boolean
   readonly keyText?: string
-  readonly passedProps: ReadonlyMap<string, { readonly exprText: string; readonly sourceVars: readonly string[] }>
+  readonly passedProps: ReadonlyMap<string, readonly string[]>
 }
 
 interface CompIdentityInfo {
@@ -116,7 +116,7 @@ const isExprNullable = (
 const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly comps: CompIdentityInfo[]; readonly ctrlFindings: ReactTreeDeepFinding[] } => {
   const comps: CompIdentityInfo[] = []
   const ctrlFindings: ReactTreeDeepFinding[] = []
-  const typeNullability = extractTypeNullability(ts, sf)
+  const typeNullability = /<(?:input|select|textarea)[\s/>]/.test(sf.text) ? extractTypeNullability(ts, sf) : new Map<string, boolean>()
 
   const processComp = (name: string, params: readonly import("typescript").ParameterDeclaration[], body: TsNode, node: TsNode): void => {
     const props = new Set<string>()
@@ -141,7 +141,7 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
 
     const scanDecls = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && n.initializer && ts.isCallExpression(n.initializer)) {
-        const callee = n.initializer.expression.getText(sf)
+        const callee = fastCalleeName(ts, n.initializer.expression)
         if (callee === "useParams" || callee === "useSearchParams") {
           if (ts.isObjectBindingPattern(n.name)) {
             for (const el of n.name.elements) {
@@ -214,10 +214,16 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
         }
       }
       if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-        const tag = n.tagName.getText(sf)
+        const tag = fastNodeText(ts, sf, n.tagName)
         if (tag === "input" || tag === "select" || tag === "textarea") {
           for (const attr of n.attributes.properties) {
-            if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== "value" || !attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression)
+            if (
+              !ts.isJsxAttribute(attr) ||
+              fastNodeText(ts, sf, attr.name) !== "value" ||
+              !attr.initializer ||
+              !ts.isJsxExpression(attr.initializer) ||
+              !attr.initializer.expression
+            )
               continue
             const reason = isExprNullable(ts, sf, attr.initializer.expression, nullableState, nullableProps)
             if (reason !== undefined) {
@@ -239,18 +245,19 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
           let hasKey = false
           let keyText: string | undefined
           const keyVars = new Set<string>()
-          const passedProps = new Map<string, { exprText: string; sourceVars: string[] }>()
+          const passedProps = new Map<string, readonly string[]>()
           for (const attr of n.attributes.properties) {
             if (!ts.isJsxAttribute(attr)) continue
-            const pName = attr.name.getText(sf)
+            const pName = fastNodeText(ts, sf, attr.name)
+            if (pName !== "key" && !isIdentityName(pName)) continue
             if (!attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) continue
             const expr = attr.initializer.expression
             if (pName === "key") {
               hasKey = true
-              keyText = expr.getText(sf).trim()
+              keyText = fastNodeText(ts, sf, expr).trim()
               for (const v of collectIdents(ts, expr)) keyVars.add(v)
             } else {
-              passedProps.set(pName, { exprText: expr.getText(sf).trim(), sourceVars: [...new Set(collectIdents(ts, expr))] })
+              passedProps.set(pName, [...new Set(collectIdents(ts, expr))])
             }
           }
           childSites.push({ childComp: tag, file, line: lineOf(ts, sf, n), keyVars, hasKey, ...(keyText !== undefined ? { keyText } : {}), passedProps })
@@ -311,20 +318,41 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
   const renderedChildren = new Set(comps.flatMap((c) => c.childSites.map((s) => s.childComp)))
   const roots = comps.filter((c) => !renderedChildren.has(c.name))
   const seenLeakKeys = new Set<string>()
+  const visitedStates = new Set<string>()
+  const activeStack = new Set<string>()
+  const path: string[] = []
+  const siteTrace: ChildCallSite[] = []
 
-  const walkTree = async (
-    comp: CompIdentityInfo,
-    path: readonly string[],
-    activeIds: readonly { readonly name: string; readonly keyed: boolean }[],
-    siteTrace: readonly ChildCallSite[]
-  ): Promise<void> => {
-    if (path.slice(0, -1).includes(comp.name)) return
+  const walkTree = (comp: CompIdentityInfo, activeIds: readonly { readonly name: string; readonly keyed: boolean }[]): void => {
+    if (activeStack.has(comp.name)) return
 
-    const localIds = [
-      ...activeIds,
-      ...[...comp.props].filter((p) => isIdentityName(p) && !activeIds.some((a) => a.name === p)).map((name) => ({ name, keyed: false })),
-      ...[...comp.identityLocalVars].filter((v) => !activeIds.some((a) => a.name === v)).map((name) => ({ name, keyed: false })),
-    ]
+    const localIds: { name: string; keyed: boolean }[] = activeIds.slice()
+    const seenLocalNames = new Set(localIds.map((x) => x.name))
+    for (const p of comp.props) {
+      if (isIdentityName(p) && !seenLocalNames.has(p)) {
+        seenLocalNames.add(p)
+        localIds.push({ name: p, keyed: false })
+      }
+    }
+    for (const v of comp.identityLocalVars) {
+      if (!seenLocalNames.has(v)) {
+        seenLocalNames.add(v)
+        localIds.push({ name: v, keyed: false })
+      }
+    }
+
+    const stateKey =
+      comp.name +
+      "\0" +
+      localIds
+        .map((x) => `${x.name}:${x.keyed ? 1 : 0}`)
+        .sort()
+        .join(",")
+    if (visitedStates.has(stateKey)) return
+    visitedStates.add(stateKey)
+
+    activeStack.add(comp.name)
+    path.push(comp.name)
 
     const unkeyedIds = localIds.filter((x) => !x.keyed)
     if (unkeyedIds.length > 0 && comp.seededHooks.length > 0) {
@@ -368,26 +396,25 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
         keyed: id.keyed || site.keyVars.has(id.name) || (site.hasKey && site.keyText !== undefined && site.keyText.includes(id.name)),
       }))
       // Also mark child prop keyed if key matches a passed identity prop's source variable
-      for (const [pName, binding] of site.passedProps.entries()) {
-        if (isIdentityName(pName)) {
-          const keyedBySource = binding.sourceVars.some((sv) => site.keyVars.has(sv)) || site.keyVars.has(pName)
-          const existing = nextIds.find((x) => x.name === pName)
-          if (existing !== undefined) {
-            if (keyedBySource && !existing.keyed) {
-              const idx = nextIds.indexOf(existing)
-              nextIds[idx] = { name: pName, keyed: true }
-            }
-          } else {
-            nextIds.push({ name: pName, keyed: keyedBySource })
-          }
+      for (const [pName, sourceVars] of site.passedProps.entries()) {
+        const keyedBySource = sourceVars.some((sv) => site.keyVars.has(sv)) || site.keyVars.has(pName)
+        const existing = nextIds.find((x) => x.name === pName)
+        if (existing !== undefined) {
+          if (keyedBySource && !existing.keyed) existing.keyed = true
+        } else {
+          nextIds.push({ name: pName, keyed: keyedBySource })
         }
       }
-      await walkTree(child, [...path, child.name], nextIds, [...siteTrace, site])
+      siteTrace.push(site)
+      walkTree(child, nextIds)
+      siteTrace.pop()
     }
+    path.pop()
+    activeStack.delete(comp.name)
   }
 
   for (const r of roots.length > 0 ? roots : comps) {
-    await walkTree(r, [r.name], [], [])
+    walkTree(r, [])
   }
 
   if (findings.length === 0) {

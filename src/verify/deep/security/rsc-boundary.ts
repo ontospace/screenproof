@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): RSC and Server Action cache-invalidation completeness (Z3 QF_SLIA), authority, Flight leak, and idempotency verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof tsModule
@@ -17,6 +18,9 @@ export interface RscSource {
 export interface RscBoundaryOptions {
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  readonly astCache?: SharedAstCache
 }
 export interface SymbolicTagPattern {
   readonly raw: string
@@ -210,22 +214,41 @@ const extractTagsFromNode = (
 
 const hasAuthDominanceBeforeWrite = (ts: TsModule, sf: TsSourceFile, body: tsModule.Block): boolean => {
   let authed = false
+  let authChecked = false
+  let authVar: string | undefined
   for (const stmt of body.statements) {
     const text = stmt.getText(sf)
     if (AUTH_CALL_RE.test(text)) {
       authed = true
+      if (/\b(?:requireAuth|requireUser|requireRole|requireAdmin|assertAuth|verifySession|checkAuth)\s*\(/.test(text)) {
+        authChecked = true
+      } else if (ts.isVariableStatement(stmt)) {
+        const decl = stmt.declarationList.declarations[0]
+        if (decl && ts.isIdentifier(decl.name)) authVar = decl.name.text
+      }
       continue
     }
-    if (authed && ts.isIfStatement(stmt) && /\b(?:throw|return|redirect)\b/.test(stmt.thenStatement.getText(sf))) return true
-    if (/\b(?:prisma|db|tx)\.[a-zA-Z_][\w]*\.(?:create|update|delete|upsert)/.test(text) || /\bdb\.(?:insert|update|delete)/.test(text)) return authed
+    if (authed && ts.isIfStatement(stmt) && /\b(?:throw|return|redirect)\b/.test(stmt.thenStatement.getText(sf))) {
+      const condText = stmt.expression.getText(sf)
+      const checksAuth =
+        authVar !== undefined
+          ? new RegExp(`\\b${authVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(condText)
+          : /\b(?:session|user|auth|role|token|principal)\b/i.test(condText)
+      if (checksAuth) {
+        authChecked = true
+        return true
+      }
+      continue
+    }
+    if (/\b(?:prisma|db|tx)\.[a-zA-Z_][\w]*\.(?:create|update|delete|upsert)/.test(text) || /\bdb\.(?:insert|update|delete)/.test(text)) return authChecked
   }
-  return authed
+  return authChecked
 }
 
-const collectClientComponents = (ts: TsModule, sources: readonly RscSource[]): Set<string> => {
+const collectClientComponents = (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Set<string> => {
   const names = new Set<string>()
   for (const src of sources) {
-    const sf = src.sourceFile ?? ts.createSourceFile(src.path, src.code, ts.ScriptTarget.ES2024, true, /\.(?:t|j)sx$/.test(src.path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const sf = src.sourceFile ?? getCachedAst(ts, astCache, src.path, src.code)
     if (!hasDirective(ts, sf.statements, "use client")) continue
     for (const stmt of sf.statements) {
       if (!(ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))) continue
@@ -295,7 +318,7 @@ const detectFlightSecretLeaks = (ts: TsModule, src: RscSource, sf: TsSourceFile,
 export const verifyRscBoundary = async (sources: readonly RscSource[], options: RscBoundaryOptions = {}): Promise<RscBoundaryReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", cachedReads: [], mutations: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const clientComponents = collectClientComponents(ts, sources)
+  const clientComponents = collectClientComponents(ts, sources, options.astCache)
   const cachedReads: CachedReadSite[] = []
   const mutations: ServerMutationSite[] = []
   const findings: RscBoundaryFinding[] = []
@@ -303,7 +326,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
   let usedSmt = true
 
   for (const src of sources) {
-    const sf = src.sourceFile ?? ts.createSourceFile(src.path, src.code, ts.ScriptTarget.ES2024, true, /\.(?:t|j)sx$/.test(src.path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
     const fileServer = hasDirective(ts, sf.statements, "use server")
     const fileCache = hasDirective(ts, sf.statements, "use cache")
     detectFlightSecretLeaks(ts, src, sf, clientComponents, findings)
@@ -376,7 +399,12 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
     }
   }
 
-  const z3Opts = { ...(options.z3Path ? { z3Path: options.z3Path } : {}), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) }
+  const z3Opts = {
+    ...(options.z3Path ? { z3Path: options.z3Path } : {}),
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.cache !== undefined ? { cache: options.cache } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  }
   for (const mut of mutations) {
     for (const read of cachedReads) {
       const shared = mut.tables.filter((t) => read.tables.includes(t))
@@ -391,7 +419,13 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
         })
         continue
       }
-      if (mut.invalidatedPaths.length > 0 && mut.invalidatedTags.length === 0) continue
+      if (mut.invalidatedPaths.length > 0 && mut.invalidatedTags.length === 0) {
+        const coversReader = mut.invalidatedPaths.some((p) => {
+          const lp = p.toLowerCase()
+          return lp === "/" || shared.some((t) => lp.includes(t.toLowerCase()))
+        })
+        if (coversReader) continue
+      }
       for (const readTag of read.tags) {
         const smt = await runZ3Smt2(buildCacheInvalidationSmt(readTag, mut.invalidatedTags), { logic: "QF_SLIA", ruleId: "deep-security/rsc-cache-invalidation", ...z3Opts })
         const level: ProofLevel = smt.status === "sat" || smt.status === "unsat" ? "smt-proved" : "static-ir-proved"

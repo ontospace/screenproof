@@ -8,13 +8,13 @@ description: Read-only agent guidance for verifying TypeScript UIs with @ontoapp
 Use `@ontoapp/screenproof` to verify TypeScript UIs with explicit proof levels and trust boundaries.
 This skill is read-only. Do not run commands that download browsers or guess localhost ports.
 
-## 5-step agent loop
+## Agent loop
 
 1. **Discover.** Run `screenproof doctor --agent` and `screenproof rules --agent`; inspect `screenproof.config.{json,jsonc,mjs,ts,mts,cts}` (or pass `--no-config`).
-2. **Check.** Run `screenproof check [PATH] --agent` for static, statechart, JSX, and (on `standard`/`strict`/`all`) the 5 deep verification suites. Use `--profile fast`, `--changed`, `--staged`, `--rule <pattern>`, or `--quiet` while editing.
-3. **Prove or fuzz.** Run `screenproof prove [PATH] --agent` on flat-export UI machines (`init`, `update`, `invariant`). When a construct falls outside the HIR subset, run `screenproof fuzz <file> --runs 1000 --seed 1337 --twice`.
+2. **Check everything in one pass.** Run `screenproof check [PATH] --agent` (or shorthand `screenproof [PATH] --agent`). It runs static JSX audits, formal verifiers, auto-extract, the 5 deep suites, Bayleaf UI machine/lens proving, regex-gated auto-fuzzing, and built-in plugins together. Use `--skip <step>` (`static|formal|extract|deep|smt|prove|fuzz|plugins|crawl`), `--no-deep`, `--no-smt`, `--no-prove`, `--no-fuzz`, `--no-extract`, `--no-plugins`, `--profile fast`, `--changed`, `--staged`, `--rule <pattern>`, or `--quiet` while editing.
+3. **Include live browser checks when needed.** Pass `--crawl <url> --engine auto` (or `screenproof --crawl <url>`) only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required. Use `confirmWitnessInBrowser` / `refineFindingsWithBrowser` to confirm static witnesses over CDP.
 4. **Fix and replay.** Read counterexamples, code frames, and `sp1_...` tokens. Preview safe edits with `--fix --dry-run`. Verify a token with `screenproof replay <token>`. Keep changes minimal and re-run only the affected command.
-5. **Confirm live layout when needed.** Run `screenproof crawl <url> --engine auto` only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required. Use `confirmWitnessInBrowser` / `refineFindingsWithBrowser` to confirm static witnesses over CDP.
+5. **Standalone step aliases.** Use `screenproof prove [PATH]`, `screenproof fuzz <file> --runs 1000 --seed 1337 --twice`, or `screenproof crawl <url>` only when isolating a single step.
 
 ## ProofLevel table
 

@@ -91,11 +91,11 @@ export const verifyRenderCostBudget = async (spec: RenderCostBudgetSpec): Promis
 
   const findings: RenderCostFinding[] = []
   const receipts: EngineReceipt[] = []
+  const worstItems = spec.virtualized ? maxVisibleItems : spec.maxListLength
+  const worstNodes = headerNodes + perItemNodes * worstItems
   if (solved.status === "proved" && solved.receipt !== undefined) {
     receipts.push(solved.receipt)
   } else if (solved.status === "refuted") {
-    const worstItems = spec.virtualized ? maxVisibleItems : spec.maxListLength
-    const worstNodes = headerNodes + perItemNodes * worstItems
     findings.push({
       code: "dom-cardinality-exceeds-budget",
       severity: "error",
@@ -104,10 +104,32 @@ export const verifyRenderCostBudget = async (spec: RenderCostBudgetSpec): Promis
       message: `${spec.virtualized ? "Virtualized" : "Unvirtualized"} list "${spec.name}" can mount up to ${worstNodes} DOM nodes (budget ${spec.maxDomNodes}).`,
       counterexample: solved.counterexample ?? `renderedItems=${worstItems} => domNodes=${worstNodes} > ${spec.maxDomNodes}`,
     })
+  } else {
+    const invalidBudget = !Number.isFinite(spec.maxDomNodes) || spec.maxDomNodes < 0 || !Number.isFinite(spec.maxListLength) || spec.maxListLength < 0
+    if (invalidBudget || worstNodes > spec.maxDomNodes) {
+      findings.push({
+        code: "dom-cardinality-exceeds-budget",
+        severity: "error",
+        line: 1,
+        level: "static-ir-proved",
+        message: invalidBudget
+          ? `Invalid render-cost budget for "${spec.name}" (solver status: ${solved.status}).`
+          : `${spec.virtualized ? "Virtualized" : "Unvirtualized"} list "${spec.name}" can mount up to ${worstNodes} DOM nodes (budget ${spec.maxDomNodes}); solver status: ${solved.status}.`,
+        counterexample: `renderedItems=${worstItems} => domNodes=${worstNodes} > ${spec.maxDomNodes}`,
+      })
+    } else if (solved.status !== "proved") {
+      findings.push({
+        code: "dom-cardinality-exceeds-budget",
+        severity: "warning",
+        line: 1,
+        level: "static-ir-proved",
+        message: `Render-cost SMT check for "${spec.name}" was inconclusive (solver status: ${solved.status}).`,
+      })
+    }
   }
 
   return {
-    ok: findings.length === 0,
+    ok: solved.status === "proved" && findings.length === 0,
     name: spec.name,
     proofLevel: solved.status === "proved" || solved.status === "refuted" ? "smt-proved" : "static-ir-proved",
     linearQuery: solved.query,
@@ -131,6 +153,7 @@ export const verifyRenderCostSource = async (
   const receipts: EngineReceipt[] = []
   let linearQuery: string | undefined
   let proofLevel: ProofLevel = "static-ir-proved"
+  let budgetOk = true
 
   if (ts !== undefined) {
     const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
@@ -208,10 +231,11 @@ export const verifyRenderCostSource = async (
     receipts.push(...budgetRes.receipts)
     linearQuery = budgetRes.linearQuery
     if (budgetRes.proofLevel === "smt-proved") proofLevel = "smt-proved"
+    if (!budgetRes.ok) budgetOk = false
   }
 
   return {
-    ok: findings.every((f) => f.severity !== "error"),
+    ok: budgetOk && findings.every((f) => f.severity !== "error"),
     name: fileName,
     proofLevel,
     ...(linearQuery !== undefined ? { linearQuery } : {}),

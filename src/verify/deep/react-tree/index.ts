@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
-import { loadTypeScript, parseSourceFile } from "../../ast-utils"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
 import { verifyCommitOrder } from "./commit-order"
@@ -19,6 +19,25 @@ export interface ReactTreeDeepOptions {
   readonly z3Path?: string
   readonly timeoutMs?: number
   readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  readonly astCache?: SharedAstCache
+}
+
+/** Fast AST node name lookup avoiding `getText(sf)` trivia scanning for identifiers and property chains. */
+export const fastCalleeName = (ts: typeof import("typescript"), expr: import("typescript").Expression): string => {
+  if (ts.isIdentifier(expr)) return expr.text
+  if (ts.isPropertyAccessExpression(expr)) {
+    const base = ts.isIdentifier(expr.expression) ? expr.expression.text : fastCalleeName(ts, expr.expression)
+    return base ? `${base}.${expr.name.text}` : ""
+  }
+  return ""
+}
+
+/** Fast AST node text lookup using `.text` for identifiers before falling back to `getText(sf)`. */
+export const fastNodeText = (ts: typeof import("typescript"), sf: import("typescript").SourceFile, node: import("typescript").Node): string => {
+  if (ts.isIdentifier(node)) return node.text
+  if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) return `${node.expression.text}.${node.name.text}`
+  return node.getText(sf)
 }
 
 /** One diagnostic finding emitted by a deep React-tree verification pass. */
@@ -83,6 +102,7 @@ export const buildSmtOpts = (logic: string, ruleId: string, opts: ReactTreeDeepO
   timeoutMs: opts.timeoutMs ?? 3000,
   ...(opts.z3Path ? { z3Path: opts.z3Path } : {}),
   ...(opts.cache ? { cache: opts.cache } : {}),
+  ...(opts.signal ? { signal: opts.signal } : {}),
 })
 
 /** Aggregated report returned by `verifyReactTreeDeep`. */
@@ -114,8 +134,11 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
  * and concurrent tearing / optimistic rollback / `use(promise)` livelock checks.
  */
 export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
+  if (opts.signal?.aborted) {
+    return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: REACT_TREE_DEEP_TRUST_BOUNDARY }
+  }
   const ts = await loadTypeScript()
-  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: parseSourceFile(ts, f.path, f.code) })) : files
+  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: getCachedAst(ts, opts.astCache, f.path, f.code) })) : files
   const [pingPong, commitOrder, identityLeak, concurrent] = await Promise.all([
     verifyPingPong(parsedFiles, opts),
     verifyCommitOrder(parsedFiles, opts),

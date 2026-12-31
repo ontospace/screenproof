@@ -10,6 +10,7 @@ import {
   type TsNode,
   type TsSourceFile,
 } from "./effect-guards"
+import { getCalleeText } from "./lower-helpers"
 import type { AsyncContinuationInfo, EffectHookInfo, EffectResourceInfo, ReactEffectKind, SetterCallInfo } from "./types"
 
 export { getLine, type TsFnBody, type TsModule, type TsNode, type TsSourceFile }
@@ -88,14 +89,15 @@ export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<strin
       return
     }
     if (ts.isBlock(n)) {
-      const next = new Set(scope)
+      let next: Set<string> | undefined
       for (const stmt of n.statements) {
         if (ts.isVariableStatement(stmt)) {
+          next ??= new Set(scope)
           for (const d of stmt.declarationList.declarations) {
             if (d.initializer !== undefined) visit(d.initializer, next)
             collectPatternNames(ts, d.name, next)
           }
-        } else visit(stmt, next)
+        } else visit(stmt, next ?? scope)
       }
       return
     }
@@ -171,8 +173,9 @@ export const lowerEffectBody = (
 
     const visit = (n: TsNode): void => {
       if (ts.isCallExpression(n)) {
-        const callee = n.expression.getText(sf)
-        const tail = callee.split(".").pop() ?? ""
+        const callee = getCalleeText(ts, sf, n.expression)
+        const dotIdx = callee.lastIndexOf(".")
+        const tail = dotIdx >= 0 ? callee.slice(dotIdx + 1) : callee
         const callLine = getLine(sf, n)
         if (/^(addEventListener|subscribe|on)$/.test(tail) && !callee.endsWith("removeEventListener")) {
           effectsUsed.add("subscriptions")

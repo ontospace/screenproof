@@ -90,6 +90,79 @@ export const sampleWidths = (range: ViewportRange): readonly number[] => {
   return Array.from(new Set(pts)).sort((a, b) => a - b)
 }
 
+interface AffineForm {
+  readonly a: number
+  readonly b: number
+}
+
+const toAffine = (expr: LinearExpr): AffineForm | undefined => {
+  switch (expr.kind) {
+    case "const":
+      return { a: 0, b: expr.value }
+    case "var":
+      return expr.name === "W" ? { a: 1, b: 0 } : undefined
+    case "add": {
+      const l = toAffine(expr.left)
+      const r = toAffine(expr.right)
+      return l && r ? { a: l.a + r.a, b: l.b + r.b } : undefined
+    }
+    case "sub": {
+      const l = toAffine(expr.left)
+      const r = toAffine(expr.right)
+      return l && r ? { a: l.a - r.a, b: l.b - r.b } : undefined
+    }
+    case "scale": {
+      const i = toAffine(expr.expr)
+      return i ? { a: expr.factor * i.a, b: expr.factor * i.b } : undefined
+    }
+    case "mul": {
+      const l = toAffine(expr.left)
+      const r = toAffine(expr.right)
+      if (!l || !r) return undefined
+      if (l.a === 0) return { a: l.b * r.a, b: l.b * r.b }
+      if (r.a === 0) return { a: r.b * l.a, b: r.b * l.b }
+      return undefined
+    }
+  }
+}
+
+const findAffineOverlapWidth = (
+  a: { x: AffineForm; y: AffineForm; w: AffineForm; h: AffineForm },
+  b: { x: AffineForm; y: AffineForm; w: AffineForm; h: AffineForm },
+  minW: number,
+  maxW: number,
+  eps: number
+): number | undefined => {
+  const ineqs: AffineForm[] = [
+    { a: b.x.a + b.w.a - a.x.a, b: b.x.b + b.w.b - a.x.b - eps },
+    { a: a.x.a + a.w.a - b.x.a, b: a.x.b + a.w.b - b.x.b - eps },
+    { a: b.y.a + b.h.a - a.y.a, b: b.y.b + b.h.b - a.y.b - eps },
+    { a: a.y.a + a.h.a - b.y.a, b: a.y.b + a.h.b - b.y.b - eps },
+  ]
+  let lo = minW
+  let hi = maxW
+  let loOpen = false
+  let hiOpen = false
+  for (const q of ineqs) {
+    if (q.a === 0) {
+      if (q.b <= 0) return undefined
+      continue
+    }
+    const bound = -q.b / q.a
+    if (q.a > 0) {
+      if (bound > lo || (bound === lo && !loOpen)) {
+        lo = bound
+        loOpen = true
+      }
+    } else if (bound < hi || (bound === hi && !hiOpen)) {
+      hi = bound
+      hiOpen = true
+    }
+  }
+  if (lo > hi || (lo === hi && (loOpen || hiOpen))) return undefined
+  return (lo + hi) / 2
+}
+
 const rectOverlaps = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }, eps = 1e-6): boolean =>
   a.x < b.x + b.w - eps && a.x + a.w > b.x + eps && a.y < b.y + b.h - eps && a.y + a.h > b.y + eps
 
@@ -157,21 +230,23 @@ export const checkLayoutGeometry = (input: {
     return { ok: false, spec, smt2: "", dafny: "", diagnostics: nonlinear }
   }
 
-  const widths = sampleWidths(vp)
   const eps = 1e-6
   let assertions = 0
-  for (const W of widths) {
-    const rects = new Map<string, { x: number; y: number; w: number; h: number }>()
-    for (let i = 0; i < input.boxes.length; i += 1) {
-      const b = input.boxes[i]!
-      const x = resolveNumAt(b.x, W)
-      const y = resolveNumAt(b.y, W)
-      const w = resolveNumAt(b.width, W)
-      const h = resolveNumAt(b.height, W)
-      if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
-        rects.set(b.id, { x, y, w, h })
-        if (!skipOverflowFlags[i]!) {
-          assertions += 2
+  let allAnalytic = true
+  const affineBoxes = new Map<string, { x: AffineForm; y: AffineForm; w: AffineForm; h: AffineForm }>()
+  for (let i = 0; i < input.boxes.length; i += 1) {
+    const b = input.boxes[i]!
+    const ax = toAffine(b.x)
+    const ay = toAffine(b.y)
+    const aw = toAffine(b.width)
+    const ah = toAffine(b.height)
+    if (ax && ay && aw && ah) {
+      affineBoxes.set(b.id, { x: ax, y: ay, w: aw, h: ah })
+      if (!skipOverflowFlags[i]!) {
+        assertions += 2
+        for (const W of [vp.minWidth, vp.maxWidth]) {
+          const x = ax.a * W + ax.b
+          const w = aw.a * W + aw.b
           if (x < -eps || x + w > W + eps) {
             diagnostics.push({
               ruleId: "screenproof/layout-overflow",
@@ -184,30 +259,53 @@ export const checkLayoutGeometry = (input: {
           }
         }
       }
+    } else {
+      allAnalytic = false
     }
+  }
 
-    for (let i = 0; i < input.boxes.length; i += 1) {
-      if (overlayFlags[i]!) continue
-      const a = input.boxes[i]!
-      const ra = rects.get(a.id)
-      if (ra === undefined) continue
-      for (let j = i + 1; j < input.boxes.length; j += 1) {
-        if (overlayFlags[j]!) continue
-        const b = input.boxes[j]!
-        if (a.containerId === b.id || b.containerId === a.id) continue
-        if (a.containerId !== b.containerId) continue
-        const rb = rects.get(b.id)
-        if (rb === undefined) continue
+  for (let i = 0; i < input.boxes.length; i += 1) {
+    if (overlayFlags[i]!) continue
+    const a = input.boxes[i]!
+    const aa = affineBoxes.get(a.id)
+    for (let j = i + 1; j < input.boxes.length; j += 1) {
+      if (overlayFlags[j]!) continue
+      const b = input.boxes[j]!
+      if (a.containerId === b.id || b.containerId === a.id) continue
+      if (a.containerId !== b.containerId) continue
+      const ab = affineBoxes.get(b.id)
+      if (aa && ab) {
         assertions += 1
-        if (rectOverlaps(ra, rb, eps)) {
+        const hitW = findAffineOverlapWidth(aa, ab, vp.minWidth, vp.maxWidth, eps)
+        if (hitW !== undefined) {
+          const roundedW = Math.round(hitW * 100) / 100
           diagnostics.push({
             ruleId: "screenproof/layout-overlap",
             severity: "error",
-            location: `${input.name}:${a.id}<>${b.id}@W=${W}`,
-            message: `Sibling boxes '${a.id}' and '${b.id}' overlap at viewport width ${W}px.`,
+            location: `${input.name}:${a.id}<>${b.id}@W=${roundedW}`,
+            message: `Sibling boxes '${a.id}' and '${b.id}' overlap at viewport width ${roundedW}px.`,
             proofLevel: "interval-proved",
-            counterexample: `W=${W}`,
+            counterexample: `W=${roundedW}`,
           })
+        }
+      } else {
+        allAnalytic = false
+        for (const W of sampleWidths(vp)) {
+          const [ax, ay, aw, ah] = [resolveNumAt(a.x, W), resolveNumAt(a.y, W), resolveNumAt(a.width, W), resolveNumAt(a.height, W)]
+          const [bx, by, bw, bh] = [resolveNumAt(b.x, W), resolveNumAt(b.y, W), resolveNumAt(b.width, W), resolveNumAt(b.height, W)]
+          if (ax !== undefined && ay !== undefined && aw !== undefined && ah !== undefined && bx !== undefined && by !== undefined && bw !== undefined && bh !== undefined) {
+            assertions += 1
+            if (rectOverlaps({ x: ax, y: ay, w: aw, h: ah }, { x: bx, y: by, w: bw, h: bh }, eps)) {
+              diagnostics.push({
+                ruleId: "screenproof/layout-overlap",
+                severity: "error",
+                location: `${input.name}:${a.id}<>${b.id}@W=${W}`,
+                message: `Sibling boxes '${a.id}' and '${b.id}' overlap at viewport width ${W}px.`,
+                proofLevel: "interval-proved",
+                counterexample: `W=${W}`,
+              })
+            }
+          }
         }
       }
     }
@@ -220,7 +318,7 @@ export const checkLayoutGeometry = (input: {
     smt2: emitLayoutSmt2(spec),
     dafny: emitLayoutDafny(spec),
     diagnostics,
-    receipt: ok && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/layout-geometry", input.name, true, assertions) : undefined,
+    receipt: ok && allAnalytic && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/layout-geometry", input.name, true, assertions) : undefined,
   }
 }
 

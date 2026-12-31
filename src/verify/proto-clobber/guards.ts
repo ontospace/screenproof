@@ -1,8 +1,15 @@
 // lemmascript-exempt(io-adapter): P23 prototype pollution guard extraction, hasOwn helpers, numeric/container checks, and SMT-LIB2 query builder.
 
+import { lineOf, unwrapExpr } from "../ast-utils"
+
+export { lineOf }
 export type TsModule = typeof import("typescript")
 
 export const DANGEROUS_KEYS = ["__proto__", "constructor", "prototype"] as const
+
+export const DANGEROUS_KEY_SET: ReadonlySet<string> = new Set(DANGEROUS_KEYS)
+
+export const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 
 export const SENSITIVE_SINKS = new Set(["innerHTML", "outerHTML", "insertAdjacentHTML", "eval", "Function", "src", "href", "fetch"])
 
@@ -60,11 +67,50 @@ export const SAFE_GLOBALS = new Set([
 const SAFE_ARRAY_TYPE_RE =
   /^(?:Array|ReadonlyArray|ArrayLike|Buffer|Uint8Array|Uint8ClampedArray|Int8Array|Uint16Array|Int16Array|Uint32Array|Int32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|Map|Set|WeakMap|WeakSet)$/
 
-const SAFE_ARRAY_CTOR_RE =
-  /^new\s+(?:Array|Buffer|Uint8Array|Uint8ClampedArray|Int8Array|Uint16Array|Int16Array|Uint32Array|Int32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|Map|Set|WeakMap|WeakSet)\b/
+const SAFE_ARRAY_CTOR_NAMES = new Set([
+  "Array",
+  "Buffer",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int8Array",
+  "Uint16Array",
+  "Int16Array",
+  "Uint32Array",
+  "Int32Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+  "Map",
+  "Set",
+  "WeakMap",
+  "WeakSet",
+])
 
-/** Return the 1-indexed line number for an AST offset. */
-export const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
+const getExprKeyText = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): string => (ts.isIdentifier(expr) ? expr.text : expr.getText(sf))
+
+const addToMapSet = (map: Map<string, Set<string>>, key: string, val: string): void => {
+  let set = map.get(key)
+  if (set === undefined) {
+    set = new Set<string>()
+    map.set(key, set)
+  }
+  set.add(val)
+}
+
+const isHasOwnCall = (ts: TsModule, expr: import("typescript").Expression): boolean => {
+  if (!ts.isPropertyAccessExpression(expr)) return false
+  const prop = expr.name.text
+  if (prop === "hasOwn") return ts.isIdentifier(expr.expression) && expr.expression.text === "Object"
+  if (prop === "call") {
+    const hp = expr.expression
+    if (!ts.isPropertyAccessExpression(hp) || hp.name.text !== "hasOwnProperty") return false
+    const proto = hp.expression
+    if (!ts.isPropertyAccessExpression(proto) || proto.name.text !== "prototype") return false
+    return ts.isIdentifier(proto.expression) && proto.expression.text === "Object"
+  }
+  return false
+}
 
 /** Return true when `excluded` deterministically blocks all three dangerous prototype keys. */
 export const blocksAllDangerousKeys = (excluded: ReadonlySet<string>): boolean => DANGEROUS_KEYS.every((k) => excluded.has(k))
@@ -87,6 +133,69 @@ export const extractStringSetValues = (ts: TsModule, expr: import("typescript").
   return out
 }
 
+/** Collect all `keyExpr -> excluded key literals` guaranteed when `cond` holds in a single pass. */
+export const collectAllExcludedKeysFromCond = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  cond: import("typescript").Expression,
+  negated: boolean,
+  constSets: ReadonlyMap<string, ReadonlySet<string>>,
+  out?: Map<string, Set<string>>
+): Map<string, Set<string>> | undefined => {
+  let acc = out
+  const visit = (expr: import("typescript").Expression, neg: boolean): void => {
+    if (ts.isParenthesizedExpression(expr)) {
+      visit(expr.expression, neg)
+      return
+    }
+    if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+      visit(expr.operand, !neg)
+      return
+    }
+    if (ts.isBinaryExpression(expr)) {
+      const op = expr.operatorToken.kind
+      if (!neg && op === ts.SyntaxKind.AmpersandAmpersandToken) {
+        visit(expr.left, false)
+        visit(expr.right, false)
+        return
+      }
+      if (neg && op === ts.SyntaxKind.BarBarToken) {
+        visit(expr.left, true)
+        visit(expr.right, true)
+        return
+      }
+      const isNeq = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken
+      const isEq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
+      if ((!neg && isNeq) || (neg && isEq)) {
+        if (ts.isStringLiteral(expr.right)) {
+          acc ??= new Map()
+          addToMapSet(acc, getExprKeyText(ts, sf, expr.left), expr.right.text)
+        }
+        if (ts.isStringLiteral(expr.left)) {
+          acc ??= new Map()
+          addToMapSet(acc, getExprKeyText(ts, sf, expr.right), expr.left.text)
+        }
+      }
+      return
+    }
+    if (neg && ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+      const method = expr.expression.name.text
+      const arg0 = expr.arguments[0]
+      if ((method === "includes" || method === "has") && arg0 !== undefined) {
+        const recv = expr.expression.expression
+        const vals = ts.isIdentifier(recv) ? constSets.get(recv.text) : extractStringSetValues(ts, recv)
+        if (vals !== undefined && vals.size > 0) {
+          const key = getExprKeyText(ts, sf, arg0)
+          acc ??= new Map()
+          for (const k of vals) addToMapSet(acc, key, k)
+        }
+      }
+    }
+  }
+  visit(cond, negated)
+  return acc
+}
+
 /** Collect key literals guaranteed excluded from `keyName` when `cond` holds (with optional negation). */
 export const collectExcludedKeysFromCond = (
   ts: TsModule,
@@ -95,44 +204,7 @@ export const collectExcludedKeysFromCond = (
   keyName: string,
   negated: boolean,
   constSets: ReadonlyMap<string, ReadonlySet<string>>
-): Set<string> => {
-  const excluded = new Set<string>()
-  if (ts.isParenthesizedExpression(cond)) return collectExcludedKeysFromCond(ts, sf, cond.expression, keyName, negated, constSets)
-  if (ts.isPrefixUnaryExpression(cond) && cond.operator === ts.SyntaxKind.ExclamationToken) {
-    return collectExcludedKeysFromCond(ts, sf, cond.operand, keyName, !negated, constSets)
-  }
-  if (ts.isBinaryExpression(cond)) {
-    const op = cond.operatorToken.kind
-    if (!negated && op === ts.SyntaxKind.AmpersandAmpersandToken) {
-      for (const k of collectExcludedKeysFromCond(ts, sf, cond.left, keyName, false, constSets)) excluded.add(k)
-      for (const k of collectExcludedKeysFromCond(ts, sf, cond.right, keyName, false, constSets)) excluded.add(k)
-      return excluded
-    }
-    if (negated && op === ts.SyntaxKind.BarBarToken) {
-      for (const k of collectExcludedKeysFromCond(ts, sf, cond.left, keyName, true, constSets)) excluded.add(k)
-      for (const k of collectExcludedKeysFromCond(ts, sf, cond.right, keyName, true, constSets)) excluded.add(k)
-      return excluded
-    }
-    const isNeq = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken
-    const isEq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
-    if ((!negated && isNeq) || (negated && isEq)) {
-      if (cond.left.getText(sf) === keyName && ts.isStringLiteral(cond.right)) excluded.add(cond.right.text)
-      if (cond.right.getText(sf) === keyName && ts.isStringLiteral(cond.left)) excluded.add(cond.left.text)
-    }
-  }
-  if (negated && ts.isCallExpression(cond) && ts.isPropertyAccessExpression(cond.expression)) {
-    const method = cond.expression.name.text
-    const arg0 = cond.arguments[0]
-    if ((method === "includes" || method === "has") && arg0 !== undefined && arg0.getText(sf) === keyName) {
-      const recv = cond.expression.expression
-      const vals = ts.isIdentifier(recv) ? constSets.get(recv.text) : extractStringSetValues(ts, recv)
-      if (vals !== undefined) {
-        for (const k of vals) excluded.add(k)
-      }
-    }
-  }
-  return excluded
-}
+): Set<string> => collectAllExcludedKeysFromCond(ts, sf, cond, negated, constSets)?.get(keyName) ?? new Set<string>()
 
 /** Extract `obj::key` pairs guarded by `Object.hasOwn` or `hasOwnProperty.call` inside a condition. */
 export const collectHasOwnPairs = (ts: TsModule, sf: import("typescript").SourceFile, cond: import("typescript").Expression, out: Set<string>, negated = false): void => {
@@ -149,12 +221,11 @@ export const collectHasOwnPairs = (ts: TsModule, sf: import("typescript").Source
     collectHasOwnPairs(ts, sf, cond.right, out, false)
     return
   }
-  if (!negated && ts.isCallExpression(cond)) {
-    const name = cond.expression.getText(sf)
-    if (name === "Object.hasOwn" || name === "Object.prototype.hasOwnProperty.call") {
-      const a0 = cond.arguments[0]?.getText(sf)
-      const a1 = cond.arguments[1]?.getText(sf)
-      if (a0 !== undefined && a1 !== undefined) out.add(`${a0}::${a1}`)
+  if (!negated && ts.isCallExpression(cond) && isHasOwnCall(ts, cond.expression)) {
+    const arg0 = cond.arguments[0]
+    const arg1 = cond.arguments[1]
+    if (arg0 !== undefined && arg1 !== undefined) {
+      out.add(`${getExprKeyText(ts, sf, arg0)}::${getExprKeyText(ts, sf, arg1)}`)
     }
   }
 }
@@ -180,13 +251,6 @@ const DISJOINT_KEY_CHAR_RE = /[/:.#\- \t]/
 
 const isPrefixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.startsWith(text)))
 const isSuffixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.endsWith(text)))
-
-const unwrapExpr = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
-  if (ts.isNonNullExpression(expr) || ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isSatisfiesExpression(expr)) {
-    return unwrapExpr(ts, expr.expression)
-  }
-  return expr
-}
 
 /** Return true if a TypeNode represents a `number` type. */
 export const isNumericTypeNode = (ts: TsModule, t: import("typescript").TypeNode | undefined): boolean => t !== undefined && t.kind === ts.SyntaxKind.NumberKeyword
@@ -297,8 +361,8 @@ export const isSafeContainerInit = (ts: TsModule, sf: import("typescript").Sourc
       if (ts.isIdentifier(expr.expression.expression) && expr.expression.expression.text === "Buffer" && (m === "alloc" || m === "from" || m === "allocUnsafe")) return true
     }
   }
-  const txt = expr.getText(sf)
-  return /^Object\.create\(\s*null\s*\)/.test(txt) || SAFE_ARRAY_CTOR_RE.test(txt)
+  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression)) return SAFE_ARRAY_CTOR_NAMES.has(expr.expression.text)
+  return false
 }
 
 /** Collect identifiers initialized with `Object.create(null)`, `Map`, `Set`, arrays, or TypedArrays. */

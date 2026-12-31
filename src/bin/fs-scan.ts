@@ -27,11 +27,15 @@ const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract)$/
-const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/[^/]+\.json$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract)$/i
+const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
+const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/(?:.+\/)?[^/]+\.json$/i
+const NON_UI_LOCALE_DIR_RE = /(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i
+const UI_ROOT_PREFIX_RE = /^(?:src|app|mobile|web)\//i
+const isLocaleJsonFile = (rel: string): boolean => LOCALE_JSON_RE.test(rel) && (!NON_UI_LOCALE_DIR_RE.test(rel) || UI_ROOT_PREFIX_RE.test(rel))
 const SPEC_JSON_RE =
   /(?:^|[./-])(?:statechart|layout|view|view-ir|focus|focus-obscured|contrast|reading-flow|aria-live|motion|rtl|algebra|protocol|routes|i18n|timing|plasticity|agent-trace|compliance|critical-fields|postmessage|sanitizer|signals|stream|stream-frames|lenses|cls|clickjacking|headers)\.json$/i
-const isScannableFile = (rel: string, name: string): boolean => SOURCE_EXT_RE.test(name) || LOCALE_JSON_RE.test(rel) || SPEC_JSON_RE.test(name)
+const isScannableFile = (rel: string, name: string): boolean => !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 interface IgnoreMatcher {
@@ -148,7 +152,7 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
   const files: string[] = []
   let capHit: ScanResult["capHit"]
 
-  const visit = (dir: string, matchers: readonly IgnoreMatcher[], isRoot: boolean): void => {
+  const visit = (dir: string, relDir: string, matchers: readonly IgnoreMatcher[], isRoot: boolean): void => {
     if (capHit !== undefined) return
     if (options.signal?.aborted) {
       capHit = "cancelled"
@@ -158,13 +162,13 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
       capHit = "max-duration"
       return
     }
-    const localMatchers = isRoot ? matchers : parseLocalMatchers(dir, abs, matchers)
     let entries
     try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      entries = readdirSync(dir, { withFileTypes: true })
     } catch {
       return
     }
+    const localMatchers = isRoot ? matchers : entries.some((e) => e.name === ".gitignore" && !e.isDirectory()) ? parseLocalMatchers(dir, relDir, matchers) : matchers
     for (const entry of entries) {
       if (capHit !== undefined) return
       if (options.signal?.aborted) {
@@ -175,12 +179,11 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
         capHit = "max-duration"
         return
       }
-      const full = join(dir, entry.name)
-      const rel = relative(abs, full).replaceAll("\\", "/")
+      const rel = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`
       if (entry.isDirectory()) {
         if (ALWAYS_SKIP_DIRS.has(entry.name)) continue
         if (isIgnored(rel, true, localMatchers)) continue
-        visit(full, localMatchers, false)
+        visit(join(dir, entry.name), rel, localMatchers, false)
         continue
       }
       if (!entry.isFile()) continue
@@ -194,16 +197,15 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
     }
   }
 
-  visit(abs, rootMatchers, true)
+  visit(abs, "", rootMatchers, true)
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   return { rootDir: abs, files, capHit }
 }
 
-const parseLocalMatchers = (dir: string, absRoot: string, parent: readonly IgnoreMatcher[]): readonly IgnoreMatcher[] => {
-  const gi = join(dir, ".gitignore")
-  if (!existsSync(gi)) return parent
-  const local = parseGitignoreFile(gi, "")
+const parseLocalMatchers = (dir: string, relDir: string, parent: readonly IgnoreMatcher[]): readonly IgnoreMatcher[] => {
+  const local = parseGitignoreFile(join(dir, ".gitignore"), "")
   if (local.length === 0) return parent
-  const prefix = `${relative(absRoot, dir).replaceAll("\\", "/")}/`
+  const prefix = `${relDir}/`
   const wrapped: IgnoreMatcher[] = local.map((m) => ({
     ...m,
     regex: new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${m.regex.source.replace(/^\^/, "").replace(/^\(\?:\^\|\/\)/, "(?:.*/)?")}`),
@@ -246,7 +248,7 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
       return false
     }
   })
-  const hasI18nCatalog = files.some((f) => /(?:^|\/)(?:locales|messages|i18n)\/[^/]+\.json$/i.test(f))
+  const hasI18nCatalog = files.some((f) => isLocaleJsonFile(f))
   const hasSsr = "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps
   const hasAiBoundary = "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps
   return {

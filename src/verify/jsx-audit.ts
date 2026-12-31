@@ -1,8 +1,8 @@
 // lemmascript-exempt(io-adapter): Fast JSX/TSX AST static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
-import { dirname, extname, join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
+import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache } from "./ast-utils"
 import { exceedsBranchBudget, hasJavascriptUrl, isNativeInteractiveTag } from "./audit-rules"
-import { loadTypeScript } from "./hir"
 
 /** Issue reported by `auditJsxDirectory` or `auditBundleSecurity`. */
 export interface AuditIssue {
@@ -36,6 +36,8 @@ export interface JsxAuditOptions {
   readonly files?: readonly string[]
   /** Optional cached reader paired with `files`. */
   readonly readFile?: (relPath: string) => string | undefined
+  /** Optional shared AST cache reused across verifiers. */
+  readonly astCache?: SharedAstCache
 }
 
 /** Result returned by `auditJsxDirectory`. */
@@ -63,16 +65,11 @@ export interface BundleSecurityReport {
 
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".screenproof-cache", ".cache", ".next", "build", "out", "coverage", ".turbo"])
 const DEFAULT_ENTRIES = ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/index.ts", "main.tsx", "index.tsx"]
-const EXT_CANDIDATES = ["", ".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"]
-const TEST_FILE_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts)$/
+const SKIP_FILE_RE = /\.(?:test|spec|d)\.(?:ts|tsx|mts|cts)$/
 const URL_ATTRS = new Set(["href", "src", "action", "formAction"])
 const CLICK_ATTRS = new Set(["onClick", "onDoubleClick", "onPress"])
 
-const isAuditableCodeFile = (relPath: string): boolean => {
-  const ext = extname(relPath)
-  if (ext !== ".ts" && ext !== ".tsx" && ext !== ".mts" && ext !== ".cts") return false
-  return !TEST_FILE_RE.test(relPath)
-}
+const isAuditableCodeFile = (relPath: string): boolean => /\.(?:ts|tsx|mts|cts)$/.test(relPath) && !SKIP_FILE_RE.test(relPath)
 
 const walkFiles = (root: string, dir: string, out: string[]): void => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -217,31 +214,24 @@ export const scanImportSpecifiersLinear = (source: string): string[] => {
   return specs
 }
 
-const resolveLocalImportFromSet = (fromRel: string, specifier: string, fileSet: ReadonlySet<string>, root: string): string | undefined => {
-  if (!specifier.startsWith(".")) return undefined
-  const baseAbs = resolve(root, dirname(fromRel), specifier)
-  const baseRel = relative(root, baseAbs).replaceAll("\\", "/")
-  for (const suffix of EXT_CANDIDATES) {
-    const candidate = `${baseRel}${suffix}`
-    if (fileSet.has(candidate)) return candidate
-  }
-  if (/\.(?:js|mjs)$/.test(baseRel)) {
-    const stem = baseRel.replace(/\.(?:js|mjs)$/, "")
-    for (const ext of [".ts", ".tsx", ".mts"]) {
-      const candidate = `${stem}${ext}`
-      if (fileSet.has(candidate)) return candidate
-    }
-  } else if (baseRel.endsWith(".jsx")) {
-    const stem = baseRel.slice(0, -4)
-    for (const ext of [".tsx", ".ts"]) {
-      const candidate = `${stem}${ext}`
-      if (fileSet.has(candidate)) return candidate
-    }
-  } else if (baseRel.endsWith(".cjs")) {
-    const candidate = `${baseRel.slice(0, -4)}.cts`
-    if (fileSet.has(candidate)) return candidate
-  }
-  return undefined
+const countBranchesWithScanner = (ts: typeof import("typescript"), source: string): number => {
+  const k = ts.SyntaxKind
+  const branchTokens = new Set([
+    k.IfKeyword,
+    k.CaseKeyword,
+    k.CatchKeyword,
+    k.WhileKeyword,
+    k.DoKeyword,
+    k.ForKeyword,
+    k.QuestionToken,
+    k.AmpersandAmpersandToken,
+    k.BarBarToken,
+    k.QuestionQuestionToken,
+  ])
+  const scanner = ts.createScanner(ts.ScriptTarget.ES2024, true, ts.LanguageVariant.JSX, source)
+  let count = 0
+  for (let tok = scanner.scan(); tok !== k.EndOfFileToken; tok = scanner.scan()) if (branchTokens.has(tok)) count += 1
+  return count
 }
 
 const getStringLiteralValue = (ts: typeof import("typescript"), expr: import("typescript").Node | undefined): string | undefined => {
@@ -265,7 +255,7 @@ const scanAstSafetyAndBranches = (
   issues: AuditIssue[]
 ): number => {
   let branches = 0
-  const lineAt = (node: import("typescript").Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+  const lineAt = (node: import("typescript").Node): number => lineOf(sf, node)
 
   const visit = (node: import("typescript").Node): void => {
     if (countBranchNodes) {
@@ -404,7 +394,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
           }
         }
         if (entry !== undefined) {
-          const target = resolveLocalImportFromSet(rel, spec, fileSet, root)
+          const target = resolveLocalTsImport(rel, spec, fileSet)
           if (target) locals.push(target)
         }
       }
@@ -412,11 +402,18 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
     }
 
     const hasSafetyCue =
-      source.includes("dangerouslySetInnerHTML") || source.includes("javascript:") || source.includes("onClick") || source.includes("onDoubleClick") || source.includes("onPress")
+      source.includes("dangerouslySetInnerHTML") || /javascript:/i.test(source) || source.includes("onClick") || source.includes("onDoubleClick") || source.includes("onPress")
     const isTsx = rel.endsWith(".tsx")
     if ((hasSafetyCue || isTsx) && ts !== undefined) {
-      const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.ES2024, true, isTsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-      const branches = scanAstSafetyAndBranches(ts, sf, rel, hasSafetyCue, isTsx, issues)
+      const hasCached = options.astCache instanceof Map ? options.astCache.get(rel)?.text === source : options.astCache?.has(rel, source) === true
+      let branches: number
+      if (!hasSafetyCue && isTsx && !hasCached) {
+        const rough = countBranchesWithScanner(ts, source)
+        branches =
+          rough >= Math.max(0, Math.floor(maxBranches * 0.75)) ? scanAstSafetyAndBranches(ts, getCachedAst(ts, options.astCache, rel, source), rel, false, true, issues) : rough
+      } else {
+        branches = scanAstSafetyAndBranches(ts, getCachedAst(ts, options.astCache, rel, source), rel, hasSafetyCue, isTsx, issues)
+      }
       if (isTsx && exceedsBranchBudget(branches, maxBranches)) {
         issues.push({
           severity: branchSeverity,

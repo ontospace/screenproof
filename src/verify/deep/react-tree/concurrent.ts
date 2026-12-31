@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
 import { loadTypeScript } from "../../hir"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
+import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -20,6 +20,8 @@ interface CompConcurrentInfo {
   readonly childLinks: readonly { readonly child: string; readonly insideSuspense: boolean; readonly insideErrorBoundary: boolean; readonly line: number }[]
   readonly hasTransitionYield: boolean
 }
+
+const CONCURRENT_CUE_RE = /\b(?:useOptimistic|startTransition|useTransition|useDeferredValue|useSyncExternalStore)\b|\buse\s*\(/
 
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 const isComponentName = (name: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(name)
@@ -41,9 +43,9 @@ const hasFreshPromiseAlloc = (
     if (init !== undefined) return hasFreshPromiseAlloc(ts, sf, init, props, memoVars, localInits, helperReturnsCache)
     return false
   }
-  if (ts.isNewExpression(e) && e.expression.getText(sf) === "Promise") return true
+  if (ts.isNewExpression(e) && fastNodeText(ts, sf, e.expression) === "Promise") return true
   if (ts.isCallExpression(e)) {
-    const callee = e.expression.getText(sf)
+    const callee = fastCalleeName(ts, e.expression) || e.expression.getText(sf)
     return callee !== "useMemo" && callee !== "cache" && !helperReturnsCache.has(callee)
   }
   return false
@@ -66,9 +68,14 @@ const isReducerIndexBased = (ts: TsModule, sf: TsSourceFile, reducerNode: TsNode
  * 3. `use(promise)` render-phase Promise allocation Suspense livelock & missing `<Suspense>`/`<ErrorBoundary>`.
  */
 export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  if (!files.some((f) => CONCURRENT_CUE_RE.test(f.code))) {
+    return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
+  }
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
 
+  const hasAnyUsePromise = files.some((f) => /\buse\s*\(/.test(f.code))
+  const hasAnyTransition = files.some((f) => /\b(?:startTransition|useTransition|useDeferredValue)\b/.test(f.code))
   const parsed = files.map((f) => ({
     path: f.path,
     sf: f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX),
@@ -82,15 +89,21 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
   const errorBoundaryClasses = new Set<string>()
 
   for (const pf of parsed) {
+    const srcText = pf.sf.text
+    const maybeErrBound = hasAnyUsePromise && (srcText.includes("componentDidCatch") || srcText.includes("getDerivedStateFromError"))
+    const maybeCache = hasAnyUsePromise && (srcText.includes("Map") || srcText.includes("cache"))
+    const hasOptimistic = srcText.includes("useOptimistic")
     for (const stmt of pf.sf.statements) {
-      if (ts.isClassDeclaration(stmt) && stmt.name) {
-        const txt = stmt.getText(pf.sf)
+      if (maybeErrBound && ts.isClassDeclaration(stmt) && stmt.name) {
+        const txt = srcText.slice(stmt.pos, stmt.end)
         if (/componentDidCatch|getDerivedStateFromError/.test(txt)) errorBoundaryClasses.add(stmt.name.text)
       }
-      if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      if ((maybeCache || hasOptimistic) && ts.isFunctionDeclaration(stmt) && stmt.name) {
         topFns.set(stmt.name.text, stmt)
-        const txt = stmt.getText(pf.sf)
-        if (/\.has\s*\(|\.get\s*\(|cache/i.test(txt) && /Map|WeakMap|cache/.test(txt)) helperReturnsCache.add(stmt.name.text)
+        if (maybeCache) {
+          const txt = srcText.slice(stmt.pos, stmt.end)
+          if (/\.has\s*\(|\.get\s*\(|cache/i.test(txt) && /Map|WeakMap|cache/.test(txt)) helperReturnsCache.add(stmt.name.text)
+        }
       }
       if (ts.isVariableStatement(stmt)) {
         const isLet = (stmt.declarationList.flags & ts.NodeFlags.Const) === 0
@@ -98,7 +111,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
           if (!ts.isIdentifier(decl.name)) continue
           const vName = decl.name.text
           if (decl.initializer && ts.isCallExpression(decl.initializer)) {
-            const callee = decl.initializer.expression.getText(pf.sf)
+            const callee = fastCalleeName(ts, decl.initializer.expression)
             if (callee === "createContext" || callee === "React.createContext") {
               contextNames.add(vName)
               continue
@@ -110,10 +123,13 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
           }
           if (decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
             topFns.set(vName, decl.initializer)
-            const txt = decl.initializer.getText(pf.sf)
-            if (/\.has\s*\(|\.get\s*\(|cache/i.test(txt) && /Map|WeakMap|cache/.test(txt)) helperReturnsCache.add(vName)
+            if (maybeCache) {
+              const txt = srcText.slice(decl.initializer.pos, decl.initializer.end)
+              if (/\.has\s*\(|\.get\s*\(|cache/i.test(txt) && /Map|WeakMap|cache/.test(txt)) helperReturnsCache.add(vName)
+            }
             continue
           }
+          if (!hasAnyTransition) continue
           if (isLet) mutableStores.add(vName)
           else if (decl.initializer && (ts.isObjectLiteralExpression(decl.initializer) || ts.isNewExpression(decl.initializer)) && /store|state|cache|global/i.test(vName)) {
             mutableStores.add(vName)
@@ -121,10 +137,11 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
         }
       }
     }
+    if (!hasAnyTransition || (!srcText.includes("=") && !srcText.includes(".set(") && !srcText.includes(".push(") && !srcText.includes(".delete("))) continue
     // Also detect module-level const objects mutated anywhere in the file (e.g. store.count = ...)
     const scanMuts = (n: TsNode): void => {
       if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(n.left)) {
-        const root = n.left.expression.getText(pf.sf)
+        const root = fastNodeText(ts, pf.sf, n.left.expression)
         if (/^[a-z]/.test(root) && root !== "ref" && !root.endsWith("Ref") && !root.endsWith("current")) mutableStores.add(root)
       }
       if (
@@ -132,7 +149,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
         ts.isPropertyAccessExpression(n.expression) &&
         (n.expression.name.text === "set" || n.expression.name.text === "push" || n.expression.name.text === "delete")
       ) {
-        const root = n.expression.expression.getText(pf.sf)
+        const root = fastNodeText(ts, pf.sf, n.expression.expression)
         if (/store|state/i.test(root)) mutableStores.add(root)
       }
       ts.forEachChild(n, scanMuts)
@@ -155,6 +172,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
       const memoVars = new Set<string>()
       const localInits = new Map<string, TsExpression>()
       const externalReads: { store: string; line: number; viaSyncStore: boolean }[] = []
+      const seenUnsafeStores = new Set<string>()
       const optimisticCalls: { line: number; isIndexBased: boolean; reducerText: string }[] = []
       const usePromiseCalls: { line: number; argText: string; freshAlloc: boolean; allocId?: string }[] = []
       const childLinks: { child: string; insideSuspense: boolean; insideErrorBoundary: boolean; line: number }[] = []
@@ -165,9 +183,9 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
         if (ts.isVariableDeclaration(n) && n.initializer) {
           if (ts.isIdentifier(n.name)) localInits.set(n.name.text, n.initializer)
           if (ts.isCallExpression(n.initializer)) {
-            const callee = n.initializer.expression.getText(sf)
+            const callee = fastCalleeName(ts, n.initializer.expression)
             if (callee === "useMemo" && ts.isIdentifier(n.name)) memoVars.add(n.name.text)
-            if (callee === "useSyncExternalStore" || callee === "React.useSyncExternalStore") {
+            if (hasAnyTransition && (callee === "useSyncExternalStore" || callee === "React.useSyncExternalStore")) {
               if (ts.isIdentifier(n.name)) syncStoreReadVars.add(n.name.text)
               for (const arg of n.initializer.arguments) {
                 const argTxt = arg.getText(sf)
@@ -184,7 +202,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
 
       const walk = (n: TsNode, insideSuspense: boolean, insideErrBound: boolean, insideHandler: boolean): void => {
         if (ts.isCallExpression(n)) {
-          const callee = n.expression.getText(sf)
+          const callee = fastCalleeName(ts, n.expression)
           if (callee === "useSyncExternalStore" || callee === "React.useSyncExternalStore") return
           if (callee === "startTransition" || callee === "useTransition" || callee === "useDeferredValue" || callee === "React.startTransition") {
             hasTransitionYield = true
@@ -193,14 +211,15 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
           if (callee === "useOptimistic" || callee === "React.useOptimistic") {
             const reducerArg = n.arguments[1]
             if (reducerArg !== undefined) {
-              const target = ts.isIdentifier(n.arguments[1]!) ? (topFns.get(reducerArg.getText(sf)) ?? localInits.get(reducerArg.getText(sf)) ?? reducerArg) : reducerArg
-              optimisticCalls.push({ line: lineOf(ts, sf, n), isIndexBased: isReducerIndexBased(ts, sf, target), reducerText: reducerArg.getText(sf).trim() })
+              const reducerKey = fastNodeText(ts, sf, reducerArg).trim()
+              const target = ts.isIdentifier(reducerArg) ? (topFns.get(reducerKey) ?? localInits.get(reducerKey) ?? reducerArg) : reducerArg
+              optimisticCalls.push({ line: lineOf(ts, sf, n), isIndexBased: isReducerIndexBased(ts, sf, target), reducerText: reducerKey })
             }
           }
           if (callee === "use" || callee === "React.use") {
             const arg = n.arguments[0]
             if (arg !== undefined) {
-              const argTxt = arg.getText(sf).trim()
+              const argTxt = fastNodeText(ts, sf, arg).trim()
               if (!contextNames.has(argTxt) && !/Context$/.test(argTxt)) {
                 const fresh = hasFreshPromiseAlloc(ts, sf, arg, props, memoVars, localInits, helperReturnsCache)
                 const line = lineOf(ts, sf, n)
@@ -209,20 +228,19 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
             }
           }
         }
-        if (!insideHandler && ts.isIdentifier(n) && mutableStores.has(n.text)) {
+        if (hasAnyTransition && !insideHandler && ts.isIdentifier(n) && mutableStores.has(n.text)) {
           const p = n.parent
           const isDeclName = ts.isVariableDeclaration(p) && p.name === n
           const isAssignLhs = ts.isBinaryExpression(p) && p.left === n && p.operatorToken.kind === ts.SyntaxKind.EqualsToken
           const isPropAccessName = ts.isPropertyAccessExpression(p) && p.name === n
           const isCallCallee = ts.isCallExpression(p) && p.expression === n
-          if (!isDeclName && !isAssignLhs && !isPropAccessName && !isCallCallee && !syncStoreReadVars.has(n.text)) {
-            if (!externalReads.some((r) => r.store === n.text && !r.viaSyncStore)) {
-              externalReads.push({ store: n.text, line: lineOf(ts, sf, n), viaSyncStore: false })
-            }
+          if (!isDeclName && !isAssignLhs && !isPropAccessName && !isCallCallee && !syncStoreReadVars.has(n.text) && !seenUnsafeStores.has(n.text)) {
+            seenUnsafeStores.add(n.text)
+            externalReads.push({ store: n.text, line: lineOf(ts, sf, n), viaSyncStore: false })
           }
         }
         if (ts.isJsxElement(n)) {
-          const tag = n.openingElement.tagName.getText(sf)
+          const tag = fastNodeText(ts, sf, n.openingElement.tagName)
           const nextSusp = insideSuspense || tag === "Suspense" || tag === "React.Suspense"
           const nextErr = insideErrBound || isErrorBoundaryTag(tag) || errorBoundaryClasses.has(tag)
           if (isComponentName(tag) && tag !== "Suspense" && tag !== "React.Suspense") {
@@ -232,7 +250,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
           return
         }
         if (ts.isJsxSelfClosingElement(n)) {
-          const tag = n.tagName.getText(sf)
+          const tag = fastNodeText(ts, sf, n.tagName)
           if (isComponentName(tag) && tag !== "Suspense" && tag !== "React.Suspense") {
             childLinks.push({ child: tag, insideSuspense, insideErrorBoundary: insideErrBound, line: lineOf(ts, sf, n) })
           }
@@ -325,64 +343,68 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _o
   }
 
   // 3. use(promise) render-phase livelock & missing Suspense / ErrorBoundary
-  const byName = new Map(comps.map((c) => [c.name, c]))
-  const rendered = new Set(comps.flatMap((c) => c.childLinks.map((l) => l.child)))
-  const roots = comps.filter((c) => !rendered.has(c.name))
-  const suspCoverage = new Map<string, boolean>()
-  const errCoverage = new Map<string, boolean>()
+  if (hasAnyUsePromise && comps.some((c) => c.usePromiseCalls.length > 0)) {
+    const byName = new Map(comps.map((c) => [c.name, c]))
+    const rendered = new Set(comps.flatMap((c) => c.childLinks.map((l) => l.child)))
+    const roots = comps.filter((c) => !rendered.has(c.name))
+    const suspCoverage = new Map<string, boolean>()
+    const errCoverage = new Map<string, boolean>()
+    const seenMask = new Map<string, number>()
 
-  const walkBounds = (comp: CompConcurrentInfo, hasSusp: boolean, hasErr: boolean, stack: ReadonlySet<string>): void => {
-    if (stack.has(comp.name)) return
-    const nextStack = new Set(stack)
-    nextStack.add(comp.name)
-    suspCoverage.set(comp.name, (suspCoverage.get(comp.name) ?? true) && hasSusp)
-    errCoverage.set(comp.name, (errCoverage.get(comp.name) ?? true) && hasErr)
-    for (const link of comp.childLinks) {
-      const child = byName.get(link.child)
-      if (child !== undefined) walkBounds(child, hasSusp || link.insideSuspense, hasErr || link.insideErrorBoundary, nextStack)
+    const walkBounds = (comp: CompConcurrentInfo, hasSusp: boolean, hasErr: boolean): void => {
+      const bit = 1 << ((hasSusp ? 1 : 0) | (hasErr ? 2 : 0))
+      const prev = seenMask.get(comp.name) ?? 0
+      if ((prev & bit) !== 0) return
+      seenMask.set(comp.name, prev | bit)
+      suspCoverage.set(comp.name, (suspCoverage.get(comp.name) ?? true) && hasSusp)
+      errCoverage.set(comp.name, (errCoverage.get(comp.name) ?? true) && hasErr)
+      for (const link of comp.childLinks) {
+        const child = byName.get(link.child)
+        if (child !== undefined) walkBounds(child, hasSusp || link.insideSuspense, hasErr || link.insideErrorBoundary)
+      }
     }
-  }
-  for (const r of roots.length > 0 ? roots : comps) walkBounds(r, false, false, new Set<string>())
+    for (const r of roots.length > 0 ? roots : comps) walkBounds(r, false, false)
 
-  for (const c of comps) {
-    for (const u of c.usePromiseCalls) {
-      if (u.freshAlloc) {
-        const level: ProofLevel = "static-ir-proved"
-        findings.push({
-          code: "concurrent-use-promise-livelock",
-          severity: "error",
-          check: "concurrent",
-          component: c.name,
-          file: c.file,
-          line: u.line,
-          level,
-          message: `use(${u.argText}) allocates a fresh Promise every render (${u.allocId ?? "fresh AllocId"}), causing an infinite Suspense livelock.`,
-          counterexample: `render#0 creates alloc(0) -> suspends -> render#1 creates alloc(1) != alloc(0) -> suspends forever`,
-        })
-      }
-      if (suspCoverage.get(c.name) !== true) {
-        findings.push({
-          code: "concurrent-use-missing-suspense",
-          severity: "error",
-          check: "concurrent",
-          component: c.name,
-          file: c.file,
-          line: u.line,
-          level: "static-ir-proved",
-          message: `${c.name} calls use(${u.argText}) without an enclosing <Suspense> boundary on every render path.`,
-        })
-      }
-      if (errCoverage.get(c.name) !== true) {
-        findings.push({
-          code: "concurrent-use-missing-error-boundary",
-          severity: "error",
-          check: "concurrent",
-          component: c.name,
-          file: c.file,
-          line: u.line,
-          level: "static-ir-proved",
-          message: `${c.name} calls use(${u.argText}) without an enclosing <ErrorBoundary> on every render path to catch rejected promises.`,
-        })
+    for (const c of comps) {
+      for (const u of c.usePromiseCalls) {
+        if (u.freshAlloc) {
+          const level: ProofLevel = "static-ir-proved"
+          findings.push({
+            code: "concurrent-use-promise-livelock",
+            severity: "error",
+            check: "concurrent",
+            component: c.name,
+            file: c.file,
+            line: u.line,
+            level,
+            message: `use(${u.argText}) allocates a fresh Promise every render (${u.allocId ?? "fresh AllocId"}), causing an infinite Suspense livelock.`,
+            counterexample: `render#0 creates alloc(0) -> suspends -> render#1 creates alloc(1) != alloc(0) -> suspends forever`,
+          })
+        }
+        if (suspCoverage.get(c.name) !== true) {
+          findings.push({
+            code: "concurrent-use-missing-suspense",
+            severity: "error",
+            check: "concurrent",
+            component: c.name,
+            file: c.file,
+            line: u.line,
+            level: "static-ir-proved",
+            message: `${c.name} calls use(${u.argText}) without an enclosing <Suspense> boundary on every render path.`,
+          })
+        }
+        if (errCoverage.get(c.name) !== true) {
+          findings.push({
+            code: "concurrent-use-missing-error-boundary",
+            severity: "error",
+            check: "concurrent",
+            component: c.name,
+            file: c.file,
+            line: u.line,
+            level: "static-ir-proved",
+            message: `${c.name} calls use(${u.argText}) without an enclosing <ErrorBoundary> on every render path to catch rejected promises.`,
+          })
+        }
       }
     }
   }

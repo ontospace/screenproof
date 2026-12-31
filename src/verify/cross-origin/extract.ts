@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): P21 AST extractor distinguishing Window.postMessage from Worker/MessagePort/BroadcastChannel and extracting origin guards and iframe sandboxes.
 import type { IframeSpec, OAuthTraceEvent, OriginGuardSpec, OutboundPostMessageCall, WebAuthnEvent } from "../../check/postmessage/index"
-import { lineOf, parseSourceFile, type TsModule } from "../ast-utils"
+import { getCachedAst, lineOf, unwrapExpr as unwrap, type SharedAstCache, type TsModule } from "../ast-utils"
 
 export type { TsModule }
 
@@ -28,17 +28,14 @@ export interface ExtractedSourceCrossOrigin {
 const NON_WINDOW_TYPES = new Set(["Worker", "SharedWorker", "ServiceWorker", "MessagePort", "BroadcastChannel", "Client", "WindowClient"])
 const NON_WINDOW_CTORS = new Set(["Worker", "SharedWorker", "MessageChannel", "BroadcastChannel"])
 
-const unwrap = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
-  if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) return unwrap(ts, expr.expression)
-  return expr
-}
+const getTypeNameText = (ts: TsModule, typeNode: import("typescript").TypeNode | undefined): string =>
+  typeNode !== undefined && ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName) ? typeNode.typeName.text : ""
 
 const collectNonWindowReceivers = (ts: TsModule, sf: import("typescript").SourceFile): Set<string> => {
   const nonWindow = new Set<string>()
   const visit = (node: import("typescript").Node): void => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
-      const typeText = node.type?.getText(sf) ?? ""
-      if (NON_WINDOW_TYPES.has(typeText)) nonWindow.add(node.name.text)
+      if (NON_WINDOW_TYPES.has(getTypeNameText(ts, node.type))) nonWindow.add(node.name.text)
       if (node.initializer !== undefined) {
         const init = unwrap(ts, node.initializer)
         if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && NON_WINDOW_CTORS.has(init.expression.text)) {
@@ -53,8 +50,7 @@ const collectNonWindowReceivers = (ts: TsModule, sf: import("typescript").Source
       }
     }
     if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
-      const typeText = node.type?.getText(sf) ?? ""
-      if (NON_WINDOW_TYPES.has(typeText)) nonWindow.add(node.name.text)
+      if (NON_WINDOW_TYPES.has(getTypeNameText(ts, node.type))) nonWindow.add(node.name.text)
     }
     ts.forEachChild(node, visit)
   }
@@ -94,10 +90,56 @@ interface PolarizedOriginGuard {
 
 const originValuesOf = (spec: OriginGuardSpec): readonly string[] | undefined => (spec.kind === "exact" ? [spec.value] : spec.kind === "allowlist" ? spec.values : undefined)
 
-const stmtAlwaysTerminates = (ts: TsModule, stmt: import("typescript").Statement): boolean => {
-  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
-  if (ts.isBlock(stmt)) return stmt.statements.some((s) => ts.isReturnStatement(s) || ts.isThrowStatement(s))
-  return false
+const stmtAlwaysTerminates = (ts: TsModule, stmt: import("typescript").Statement): boolean =>
+  ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt) || (ts.isBlock(stmt) && stmt.statements.some((s) => ts.isReturnStatement(s) || ts.isThrowStatement(s)))
+
+const findDominatingOriginGuard = (ts: TsModule, sf: import("typescript").SourceFile, handler: import("typescript").FunctionLikeDeclarationBase): OriginGuardSpec | undefined => {
+  if (handler.body === undefined || !ts.isBlock(handler.body)) return undefined
+  const p0 = handler.parameters[0]?.name
+  const evParam = p0 !== undefined && ts.isIdentifier(p0) ? p0.text : undefined
+  const usesPayload = (root: import("typescript").Node): boolean => {
+    if (evParam === undefined) return false
+    let used = false
+    const walk = (n: import("typescript").Node): void => {
+      if (used || ts.isFunctionLike(n)) return
+      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === evParam) {
+        if (n.name.text !== "origin") used = true
+        return
+      }
+      if (ts.isElementAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === evParam) {
+        used = true
+        return
+      }
+      if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.initializer) && n.initializer.text === evParam) {
+        used = true
+        return
+      }
+      if (ts.isCallExpression(n) && n.arguments.some((a) => ts.isIdentifier(a) && a.text === evParam)) {
+        used = true
+        return
+      }
+      ts.forEachChild(n, walk)
+    }
+    walk(root)
+    return used
+  }
+  const stmts = handler.body.statements
+  for (let i = 0; i < stmts.length; i += 1) {
+    const stmt = stmts[i]!
+    if (ts.isIfStatement(stmt)) {
+      if (usesPayload(stmt.expression)) return undefined
+      const res = extractOriginGuardWithPolarity(ts, sf, stmt.expression)
+      if (res !== undefined) {
+        const isExit = stmtAlwaysTerminates(ts, stmt.thenStatement)
+        const restClean = stmts.slice(i + 1).every((s) => !usesPayload(s))
+        if (res.negated && isExit && !usesPayload(stmt.thenStatement)) return res.spec
+        if (!res.negated && !isExit && restClean && (stmt.elseStatement === undefined || !usesPayload(stmt.elseStatement))) return res.spec
+        if (res.negated && !isExit && restClean && !usesPayload(stmt.thenStatement)) return res.spec
+      }
+    }
+    if (usesPayload(stmt)) return undefined
+  }
+  return undefined
 }
 
 const extractOriginGuardWithPolarity = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): PolarizedOriginGuard | undefined => {
@@ -267,6 +309,7 @@ const isInUrlOrNavContext = (ts: TsModule, node: import("typescript").Node): boo
 }
 
 const isOAuthAuthorizeUrlLiteral = (ts: TsModule, node: import("typescript").StringLiteral | import("typescript").NoSubstitutionTemplateLiteral): boolean => {
+  if (!node.text.includes("response_type=code")) return false
   const trimmed = node.text.trim()
   if (!/[?&]response_type=code(?:&|$)/.test(trimmed)) return false
   return /^https?:\/\/\S+$/i.test(trimmed) || isInUrlOrNavContext(ts, node)
@@ -279,48 +322,40 @@ const extractIframe = (ts: TsModule, sf: import("typescript").SourceFile, path: 
   let trustedOrigin = false
   let inconclusiveReason: string | undefined
 
+  const splitTokens = (s: string): string[] => (s.trim().length === 0 ? [] : s.trim().split(/\s+/))
   for (const attr of el.attributes.properties) {
     if (ts.isJsxSpreadAttribute(attr)) {
       inconclusiveReason = `iframe spreads dynamic props (${attr.expression.getText(sf)}); sandbox cannot be proved statically.`
       continue
     }
-    const name = attr.name.getText(sf)
+    const name = ts.isIdentifier(attr.name) ? attr.name.text : attr.name.getText(sf)
     if (name === "src" && attr.initializer !== undefined && ts.isStringLiteral(attr.initializer)) {
       trustedOrigin = attr.initializer.text.startsWith("/") && !attr.initializer.text.startsWith("//")
     }
-    if (name === "sandbox") {
-      hasSandboxAttr = true
-      if (attr.initializer === undefined) {
-        sandboxTokens = []
-      } else if (ts.isStringLiteral(attr.initializer)) {
-        sandboxTokens = attr.initializer.text.trim().length === 0 ? [] : attr.initializer.text.trim().split(/\s+/)
-      } else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression !== undefined) {
-        const inner = unwrap(ts, attr.initializer.expression)
-        if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) {
-          sandboxTokens = inner.text.trim().length === 0 ? [] : inner.text.trim().split(/\s+/)
-        } else {
-          inconclusiveReason = `Dynamic iframe sandbox expression "${inner.getText(sf)}" cannot be resolved statically.`
-        }
-      }
+    if (name !== "sandbox") continue
+    hasSandboxAttr = true
+    if (attr.initializer === undefined) sandboxTokens = []
+    else if (ts.isStringLiteral(attr.initializer)) sandboxTokens = splitTokens(attr.initializer.text)
+    else if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression !== undefined) {
+      const inner = unwrap(ts, attr.initializer.expression)
+      if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) sandboxTokens = splitTokens(inner.text)
+      else inconclusiveReason = `Dynamic iframe sandbox expression "${inner.getText(sf)}" cannot be resolved statically.`
     }
   }
-
-  if (inconclusiveReason !== undefined) {
-    return { location: loc, inconclusiveReason }
-  }
-  return {
-    location: loc,
-    spec: {
-      id: loc,
-      trustedOrigin,
-      ...(hasSandboxAttr ? { sandbox: sandboxTokens ?? [] } : {}),
-    },
-  }
+  return inconclusiveReason !== undefined
+    ? { location: loc, inconclusiveReason }
+    : { location: loc, spec: { id: loc, trustedOrigin, ...(hasSandboxAttr ? { sandbox: sandboxTokens ?? [] } : {}) } }
 }
 
 /** Extract P21 postMessage guards, outbound calls, iframe sandboxes, OAuth PKCE, and WebAuthn traces from a TS/TSX file. */
-export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: string, sourceFile?: import("typescript").SourceFile): ExtractedSourceCrossOrigin => {
-  const sf = sourceFile ?? parseSourceFile(ts, path, code)
+export const extractCrossOriginFromSource = (
+  ts: TsModule,
+  path: string,
+  code: string,
+  sourceFile?: import("typescript").SourceFile,
+  astCache?: SharedAstCache
+): ExtractedSourceCrossOrigin => {
+  const sf = sourceFile ?? getCachedAst(ts, astCache, path, code)
   const nonWindowIds = collectNonWindowReceivers(ts, sf)
 
   const guards: ExtractedOriginGuard[] = []
@@ -330,57 +365,44 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
   const oauthEvents: OAuthTraceEvent[] = []
   const webauthnEvents: WebAuthnEvent[] = []
 
+  const getPropKey = (name: import("typescript").PropertyName): string =>
+    ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : name.getText(sf).replace(/['"]/g, "")
+
+  const getObjProp = (obj: import("typescript").ObjectLiteralExpression, key: string): import("typescript").Expression | undefined => {
+    const found = obj.properties.find((prop) => ts.isPropertyAssignment(prop) && getPropKey(prop.name) === key)
+    return found !== undefined && ts.isPropertyAssignment(found) ? found.initializer : undefined
+  }
   const readObjPropStr = (obj: import("typescript").ObjectLiteralExpression, key: string): string | undefined => {
-    for (const prop of obj.properties) {
-      if (ts.isPropertyAssignment(prop) && prop.name.getText(sf).replace(/['"]/g, "") === key) {
-        if (ts.isStringLiteral(prop.initializer) || ts.isNoSubstitutionTemplateLiteral(prop.initializer)) return prop.initializer.text
-      }
-    }
-    return undefined
+    const init = getObjProp(obj, key)
+    return init !== undefined && (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) ? init.text : undefined
+  }
+  const readObjPropBool = (obj: import("typescript").ObjectLiteralExpression, key: string): boolean | undefined => {
+    const k = getObjProp(obj, key)?.kind
+    return k === ts.SyntaxKind.TrueKeyword ? true : k === ts.SyntaxKind.FalseKeyword ? false : undefined
   }
 
-  const readObjPropBool = (obj: import("typescript").ObjectLiteralExpression, key: string): boolean | undefined => {
-    for (const prop of obj.properties) {
-      if (ts.isPropertyAssignment(prop) && prop.name.getText(sf).replace(/['"]/g, "") === key) {
-        if (prop.initializer.kind === ts.SyntaxKind.TrueKeyword) return true
-        if (prop.initializer.kind === ts.SyntaxKind.FalseKeyword) return false
-      }
-    }
-    return undefined
+  const pushOutbound = (loc: string, targetArg: import("typescript").Expression | undefined): void => {
+    if (targetArg === undefined) outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false })
+    else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg))
+      outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
+    else outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
   }
 
   const visit = (node: import("typescript").Node): void => {
     if (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) {
-      if (node.tagName.getText(sf) === "iframe") {
+      if (ts.isIdentifier(node.tagName) && node.tagName.text === "iframe") {
         iframes.push(extractIframe(ts, sf, path, node))
       }
     }
 
     if (ts.isCallExpression(node)) {
-      // 1. message listener origin guard extraction
+      // 1. message listener origin guard extraction (guard must dominate payload uses)
       const handler = isMessageListener(ts, node)
       if (handler !== undefined && handler.body !== undefined) {
         const loc = `${path}:${lineOf(sf, handler.getStart(sf))}`
-        let foundGuard: OriginGuardSpec | undefined
-        const searchGuard = (n: import("typescript").Node): void => {
-          if (foundGuard !== undefined) return
-          if (ts.isIfStatement(n)) {
-            const res = extractOriginGuardWithPolarity(ts, sf, n.expression)
-            if (res !== undefined) {
-              const isExitGuard = stmtAlwaysTerminates(ts, n.thenStatement)
-              if ((!res.negated && !isExitGuard) || (res.negated && isExitGuard)) {
-                foundGuard = res.spec
-                return
-              }
-            }
-          }
-          ts.forEachChild(n, searchGuard)
-        }
-        searchGuard(handler.body)
+        const foundGuard = findDominatingOriginGuard(ts, sf, handler)
         guards.push(
-          foundGuard !== undefined
-            ? { location: loc, spec: foundGuard }
-            : { location: loc, inconclusiveReason: "message event listener has no statically recognized event.origin guard." }
+          foundGuard !== undefined ? { location: loc, spec: foundGuard } : { location: loc, inconclusiveReason: "message event listener has no dominating event.origin guard." }
         )
       }
 
@@ -390,17 +412,8 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
         const recvText = node.expression.expression.getText(sf)
         const isExplicitWindow = /^(?:window|globalThis|parent|top|opener|frames\[.+\]|.+\.contentWindow)$/.test(recvText)
         const targetArg = node.arguments[1]
-        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds) || (targetArg === undefined && !isExplicitWindow)) {
-          ignoredNonWindowCalls.push(loc)
-        } else {
-          if (targetArg === undefined) {
-            outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false })
-          } else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg)) {
-            outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
-          } else {
-            outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
-          }
-        }
+        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds) || (targetArg === undefined && !isExplicitWindow)) ignoredNonWindowCalls.push(loc)
+        else pushOutbound(loc, targetArg)
       }
 
       // 3. OAuth URLSearchParams / authorize / tokenExchange hints
@@ -438,15 +451,7 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
 
     // 4. Bare postMessage(...) calls target global Window
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "postMessage") {
-      const loc = `${path}:${lineOf(sf, node.getStart(sf))}`
-      const targetArg = node.arguments[1]
-      if (targetArg === undefined) {
-        outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false })
-      } else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg)) {
-        outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
-      } else {
-        outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
-      }
+      pushOutbound(`${path}:${lineOf(sf, node.getStart(sf))}`, node.arguments[1])
     }
 
     // 5. Query-string SPA OAuth response_type=code check (URL literals or navigation/fetch expressions only)

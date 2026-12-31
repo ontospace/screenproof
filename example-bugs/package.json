@@ -1,0 +1,10 @@
+{
+  "name": "screenproof-example-bugs",
+  "private": true,
+  "description": "Curated multi-framework heisenbugs missed by linters and caught by Screenproof.",
+  "dependencies": {
+    "effect": "*",
+    "react": "*",
+    "react-native": "*"
+  }
+}

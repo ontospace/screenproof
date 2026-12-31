@@ -152,6 +152,10 @@ const renderExpr = (ctx: EmitCtx, expr: HirExpr, expectedTypeName?: string): str
         const disc = checkDisc(expr.left, expr.right) ?? checkDisc(expr.right, expr.left)
         if (disc !== undefined) return disc
       }
+      if (expr.op === "/" || expr.op === "%") {
+        ctx.unsupported.push(`unsupported binary operator '${expr.op}' (JS float/truncating semantics diverge from Dafny integer arithmetic)`)
+        return "0"
+      }
       const left = renderExpr(ctx, expr.left)
       const right = renderExpr(ctx, expr.right)
       return `(${left} ${expr.op} ${right})`

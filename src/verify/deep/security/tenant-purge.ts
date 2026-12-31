@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout state-purge static path verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
@@ -16,6 +17,9 @@ export interface TenantPurgeSource {
 export interface TenantPurgeOptions {
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  readonly astCache?: SharedAstCache
 }
 export type TenantStateKind =
   | "zustand"
@@ -151,37 +155,59 @@ const checkClearOnPaths = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsSta
   let sawAny = false
   for (let i = 0; i < stmts.length; i += 1) {
     const stmt = stmts[i]!
+    if (ts.isBlock(stmt)) {
+      const blkRes = checkClearOnPaths(ts, sf, stmt.statements, cell)
+      sawAny = sawAny || blkRes.somePath
+      if (blkRes.allPaths) clearedSoFar = true
+      continue
+    }
+    if (ts.isIfStatement(stmt)) {
+      const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
+      const elseStmts = stmt.elseStatement ? (ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]) : []
+      const thenRes = checkClearOnPaths(ts, sf, thenStmts, cell)
+      const elseRes = elseStmts.length > 0 ? checkClearOnPaths(ts, sf, elseStmts, cell) : { allPaths: false, somePath: false }
+      sawAny = sawAny || thenRes.somePath || elseRes.somePath
+      if (clearedSoFar) continue
+      const restHasReset = stmts.slice(i + 1).some((s) => stmtHasResetForCell(ts, sf, s, cell))
+      if ((stmtsTerminate(ts, thenStmts) && !thenRes.allPaths) || (elseStmts.length > 0 && stmtsTerminate(ts, elseStmts) && !elseRes.allPaths)) {
+        return { allPaths: false, somePath: sawAny || restHasReset }
+      }
+      if (thenRes.allPaths && elseRes.allPaths) clearedSoFar = true
+      continue
+    }
+    if (ts.isTryStatement(stmt)) {
+      const tryRes = checkClearOnPaths(ts, sf, stmt.tryBlock.statements, cell)
+      const catchRes = stmt.catchClause ? checkClearOnPaths(ts, sf, stmt.catchClause.block.statements, cell) : { allPaths: false, somePath: false }
+      const finRes = stmt.finallyBlock ? checkClearOnPaths(ts, sf, stmt.finallyBlock.statements, cell) : { allPaths: false, somePath: false }
+      sawAny = sawAny || tryRes.somePath || catchRes.somePath || finRes.somePath
+      if (!clearedSoFar) {
+        if (finRes.allPaths || (stmt.catchClause !== undefined && tryRes.allPaths && catchRes.allPaths)) {
+          clearedSoFar = true
+        }
+      }
+      continue
+    }
     if (stmtHasResetForCell(ts, sf, stmt, cell)) {
       clearedSoFar = true
       sawAny = true
     }
     if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return { allPaths: clearedSoFar, somePath: sawAny }
-    if (!ts.isIfStatement(stmt)) continue
-    const thenStmts = ts.isBlock(stmt.thenStatement) ? stmt.thenStatement.statements : [stmt.thenStatement]
-    const elseStmts = stmt.elseStatement ? (ts.isBlock(stmt.elseStatement) ? stmt.elseStatement.statements : [stmt.elseStatement]) : []
-    const thenRes = checkClearOnPaths(ts, sf, thenStmts, cell)
-    const elseRes = elseStmts.length > 0 ? checkClearOnPaths(ts, sf, elseStmts, cell) : { allPaths: false, somePath: false }
-    sawAny = sawAny || thenRes.somePath || elseRes.somePath
-    if (clearedSoFar) continue
-    const restHasReset = stmts.slice(i + 1).some((s) => stmtHasResetForCell(ts, sf, s, cell))
-    if ((stmtsTerminate(ts, thenStmts) && !thenRes.allPaths) || (elseStmts.length > 0 && stmtsTerminate(ts, elseStmts) && !elseRes.allPaths)) {
-      return { allPaths: false, somePath: sawAny || restHasReset }
-    }
-    if (thenRes.allPaths && elseRes.allPaths) clearedSoFar = true
   }
   return { allPaths: clearedSoFar, somePath: sawAny }
 }
 
-const isTenantKeyedProvider = (code: string, ctxName: string): boolean => {
+const isTenantKeyedProvider = (sources: readonly TenantPurgeSource[], ctxName: string): boolean => {
   const escaped = ctxName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return new RegExp(`<${escaped}\\.Provider[^>]*\\bkey\\s*=\\s*\\{[^}]*${TENANT_KEY_RE.source}[^}]*\\}`).test(code)
+  const marker = `<${ctxName}.Provider`
+  const re = new RegExp(`<${escaped}\\.Provider[^>]*\\bkey\\s*=\\s*\\{[^}]*${TENANT_KEY_RE.source}[^}]*\\}`)
+  return sources.some((s) => s.code.includes(marker) && re.test(s.code))
 }
 
 const extractFileState = (
   ts: TsModule,
   src: TenantPurgeSource,
   sf: TsSourceFile,
-  allCode: string,
+  sources: readonly TenantPurgeSource[],
   cells: TenantStateCell[],
   boundaries: BoundaryFunctionInfo[],
   asyncWrites: AsyncWriteSite[]
@@ -220,7 +246,7 @@ const extractFileState = (
         } else if (callee === "atom") {
           addCell(mkCell(name, "jotai", loc, isStorageKeyed(initText)))
         } else if (callee === "createContext") {
-          addCell(mkCell(name, "context", loc, isTenantKeyedProvider(allCode, name) || isStorageKeyed(initText)))
+          addCell(mkCell(name, "context", loc, isTenantKeyedProvider(sources, name) || isStorageKeyed(initText)))
         }
       } else if (ts.isNewExpression(decl.initializer)) {
         const ctor = decl.initializer.expression.getText(sf)
@@ -282,26 +308,26 @@ const extractFileState = (
 }
 
 /** Verify whole-app tenant-switch and logout state-purge 2-safety across TS/TSX source files via static path analysis. */
-export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], _options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
+export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", stateCells: [], boundaryFunctions: [], asyncWrites: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const allCode = sources.map((s) => s.code).join("\n")
   const rawCells: TenantStateCell[] = []
   const boundaries: BoundaryFunctionInfo[] = []
   const asyncWrites: AsyncWriteSite[] = []
   for (const src of sources) {
-    const sf = src.sourceFile ?? ts.createSourceFile(src.path, src.code, ts.ScriptTarget.ES2024, true, /\.(?:t|j)sx$/.test(src.path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-    extractFileState(ts, src, sf, allCode, rawCells, boundaries, asyncWrites)
+    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
+    extractFileState(ts, src, sf, sources, rawCells, boundaries, asyncWrites)
   }
 
-  const emptySf = ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024)
+  let emptySf: TsSourceFile | undefined
   const stateCells: TenantStateCell[] = rawCells.map((cell) => {
     if (boundaries.length === 0) return cell
     let allOk = true
     let anyCleared = false
     const clearTargets: string[] = []
     for (const b of boundaries) {
-      const res = checkClearOnPaths(ts, b.statements[0]?.getSourceFile() ?? emptySf, b.statements, cell)
+      const sf = b.statements[0]?.getSourceFile() ?? (emptySf ??= ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024))
+      const res = checkClearOnPaths(ts, sf, b.statements, cell)
       anyCleared = anyCleared || res.somePath
       if (res.allPaths) clearTargets.push(b.name)
       else allOk = false

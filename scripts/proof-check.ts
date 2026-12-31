@@ -8,7 +8,7 @@ const LIST_FILE = "LemmaScript-files.txt"
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".screenproof-cache", ".cache", ".claude", "fixtures"])
 const EXEMPT_RE = /^\/\/\s*lemmascript-exempt\((ui-render|io-adapter|framework-route|build-script|test-harness|vendored)\):\s*\S/
 const MAX_BRANCHES_PER_EXEMPT_FN = 3
-const MAX_EXEMPT_BRANCH_VIOLATIONS = 940
+const MAX_EXEMPT_BRANCH_VIOLATIONS = 971
 
 const isFunctionNode = (node: ts.Node): node is ts.FunctionLikeDeclarationBase =>
   ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)

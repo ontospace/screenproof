@@ -124,7 +124,7 @@ export const checkBatchedLostUpdates = async (
 export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFinding[] => {
   const findings: ReactFinding[] = []
   for (const eff of comp.effects) {
-    if (!eff.hasDeps || eff.depsIntentMountOnly) continue
+    if (!eff.hasDeps || eff.depsIntentMountOnly || eff.capturedReactiveVars.length === 0) continue
     const depSet = new Set(eff.deps)
     const ignoreSet = new Set(eff.depsIntentIgnore)
     for (const v of eff.capturedReactiveVars) {
@@ -143,7 +143,7 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
     }
   }
   for (const m of comp.memoHooks) {
-    if (!m.hasDeps) continue
+    if (!m.hasDeps || m.capturedReactiveVars.length === 0) continue
     const depSet = new Set(m.deps)
     const ignoreSet = new Set(m.depsIntentIgnore)
     for (const v of m.capturedReactiveVars) {

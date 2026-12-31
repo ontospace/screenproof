@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
 import { createReceipt, type EngineReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { loadTypeScript, parseSourceFile } from "../../ast-utils"
+import { getCachedAst, loadTypeScript } from "../../ast-utils"
 import { analyzeCompositorAnimations, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"
 import { analyzeFrameBudget, type FrameBudgetFinding, type FrameBudgetOptions, type FrameBudgetReport } from "./frame-budget"
 import { analyzeLayoutThrash, type LayoutThrashFinding, type LayoutThrashOptions, type LayoutThrashReport } from "./layout-thrash"
@@ -32,24 +32,31 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
   if (sharedSf === undefined && !fileName.endsWith(".css")) {
     const ts = await loadTypeScript()
     if (ts !== undefined) {
-      sharedSf = parseSourceFile(ts, fileName, source)
+      sharedSf = getCachedAst(ts, opts.astCache, fileName, source)
     }
   }
 
   const [layoutThrash, compositorAnimation, frameBudget] = await Promise.all([
-    analyzeLayoutThrash(source, fileName, { ...(sharedSf ? { sourceFile: sharedSf } : {}), ...(opts.peerModules ? { peerModules: opts.peerModules } : {}) }),
+    analyzeLayoutThrash(source, fileName, {
+      ...(sharedSf ? { sourceFile: sharedSf } : {}),
+      ...(opts.astCache ? { astCache: opts.astCache } : {}),
+      ...(opts.peerModules ? { peerModules: opts.peerModules } : {}),
+    }),
     analyzeCompositorAnimations(source, fileName, {
       ...(sharedSf ? { sourceFile: sharedSf } : {}),
       ...(opts.flagPaintAnimations !== undefined ? { flagPaintAnimations: opts.flagPaintAnimations } : {}),
     }),
     analyzeFrameBudget(source, fileName, {
       ...(sharedSf ? { sourceFile: sharedSf } : {}),
+      ...(opts.astCache ? { astCache: opts.astCache } : {}),
       ...(opts.budgetMs !== undefined ? { budgetMs: opts.budgetMs } : {}),
       ...(opts.targetFps !== undefined ? { targetFps: opts.targetFps } : {}),
       ...(opts.maxItems !== undefined ? { maxItems: opts.maxItems } : {}),
       ...(opts.costModel !== undefined ? { costModel: opts.costModel } : {}),
       ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     }),
   ])
 

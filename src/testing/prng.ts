@@ -6,8 +6,11 @@
 /** Return a non-zero initial PRNG seed. */
 export const normalizeSeed = (seed: number): number => {
   //@ ensures \result >= 1 && \result <= 2147483646
-  if (seed <= 0) return 1
-  if (seed >= 2147483647) return (seed % 2147483646) + 1
+  if (!(seed >= 1)) return 1
+  if (seed >= 2147483647) {
+    const mod = (seed % 2147483646) + 1
+    return mod >= 1 && mod <= 2147483646 ? mod : 1
+  }
   return seed
 }
 

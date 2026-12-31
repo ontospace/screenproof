@@ -26,6 +26,7 @@ const ENTRIES: readonly BuildItem[] = [
   { entry: "src/effect/index.ts", out: "effect/index.mjs", target: "browser" },
   { entry: "src/exact/index.ts", out: "exact/index.mjs", target: "browser" },
   { entry: "src/verify/index.ts", out: "verify/index.mjs", target: "node" },
+  { entry: "src/verify/shard-worker.ts", out: "verify/shard-worker.mjs", target: "node" },
   { entry: "src/browser/index.ts", out: "browser/index.mjs", target: "node" },
   { entry: "src/eslint/index.ts", out: "eslint/index.mjs", target: "node" },
   { entry: "src/bundler/index.ts", out: "bundler/index.mjs", target: "node" },

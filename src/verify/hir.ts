@@ -109,8 +109,6 @@ const mapBinOp = (ts: TsModule, kind: number): HirBinOp | undefined => {
     [ts.SyntaxKind.PlusToken]: "+",
     [ts.SyntaxKind.MinusToken]: "-",
     [ts.SyntaxKind.AsteriskToken]: "*",
-    [ts.SyntaxKind.SlashToken]: "/",
-    [ts.SyntaxKind.PercentToken]: "%",
     [ts.SyntaxKind.EqualsEqualsEqualsToken]: "==",
     [ts.SyntaxKind.EqualsEqualsToken]: "==",
     [ts.SyntaxKind.ExclamationEqualsEqualsToken]: "!=",
@@ -216,6 +214,9 @@ const lowerExpr = (ctx: LowerCtx, node: TsExpression): HirExpr => {
     return fail(ctx, node, "unsupported unary operator")
   }
   if (ts.isBinaryExpression(node)) {
+    if (node.operatorToken.kind === ts.SyntaxKind.SlashToken || node.operatorToken.kind === ts.SyntaxKind.PercentToken) {
+      return fail(ctx, node, `unsupported binary operator '${node.operatorToken.getText(ctx.sf)}' (JS float/truncating semantics diverge from Dafny integer arithmetic)`)
+    }
     const op = mapBinOp(ts, node.operatorToken.kind)
     return op !== undefined
       ? { kind: "binop", op, left: lowerExpr(ctx, node.left), right: lowerExpr(ctx, node.right) }

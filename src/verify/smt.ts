@@ -1,10 +1,13 @@
 // lemmascript-exempt(io-adapter): Standalone z3 -in SMT-LIB2 runner with strict timeout, orphan prevention, vacuity check, and receipts.
-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { accessSync, constants, existsSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { accessSync, constants } from "node:fs"
 import { delimiter, join } from "node:path"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
-import type { VcCache } from "./cache"
+import { computeVcCacheKey, type VcCache } from "./cache"
+import { executeZ3Pooled, getActiveSmtChildCount, shutdownSmtPool } from "./smt-pool"
 import { checkSmtPreconditionsSatisfiable, checkSmtVacuity } from "./vacuity"
+
+export { getActiveSmtChildCount, shutdownSmtPool }
 
 /** Options controlling `runZ3Smt2`. */
 export interface SmtRunOptions {
@@ -31,66 +34,57 @@ export interface SmtRunResult {
   readonly solverVersionTag: string
 }
 
-const activeChildren = new Set<ChildProcess>()
 let cachedZ3Path: string | null | undefined
 let cachedZ3Version: string | undefined
-let exitHookRegistered = false
+const MAX_PROBE_MEMO = 512
+const probeMemo = new Map<string, "sat" | "unsat" | "unknown" | "timeout" | "unavailable">()
+const inFlightQueries = new Map<string, { readonly signal: AbortSignal | undefined; readonly promise: Promise<SmtRunResult> }>()
 
-const killChildCleanly = (child: ChildProcess): void => {
-  if (child.exitCode !== null || child.killed) return
+const SHIM_DIR_RE = /[\\/]mise[\\/]shims(?:[\\/]|$)/i
+const COMMON_REAL_Z3_PATHS = ["/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3"]
+
+/** Return true when `candidate` exists and is executable by the current user. */
+export const isExecutable = (candidate: string): boolean => {
   try {
-    child.kill("SIGTERM")
+    accessSync(candidate, constants.X_OK)
+    return true
   } catch {
-    return
+    return false
   }
-  const forceTimer = setTimeout(() => {
-    if (child.exitCode === null) {
-      try {
-        child.kill("SIGKILL")
-      } catch {
-        // Process already exited.
-      }
-    }
-  }, 250)
-  forceTimer.unref?.()
 }
 
-const ensureExitHook = (): void => {
-  if (exitHookRegistered) return
-  exitHookRegistered = true
-  process.once("exit", () => {
-    for (const child of activeChildren) killChildCleanly(child)
-  })
-}
-
-/** Return the number of currently active `z3` child processes (used for leak tests). */
-export const getActiveSmtChildCount = (): number => activeChildren.size
-
-const findExecutableOnPath = (name: string): string | undefined => {
+/** Locate an executable on `PATH`, optionally skipping mise shim directories. */
+export const findExecutableOnPath = (name: string, skipShims = false): string | undefined => {
   const pathEnv = process.env.PATH ?? ""
   const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""]
   for (const dir of pathEnv.split(delimiter)) {
     if (dir.length === 0) continue
+    if (skipShims && SHIM_DIR_RE.test(dir)) continue
     for (const ext of exts) {
       const candidate = join(dir, `${name}${ext}`)
-      try {
-        accessSync(candidate, constants.X_OK)
-        return candidate
-      } catch {
-        // Continue scanning PATH.
-      }
+      if (isExecutable(candidate)) return candidate
     }
   }
   return undefined
 }
 
-/** Resolve the `z3` executable path from explicit override, `Z3_PATH`, or `PATH` without spawning `which`. */
+const resolveMiseWhichZ3 = (): string | undefined => {
+  const res = spawnSync("mise", ["which", "z3"], { encoding: "utf8", timeout: 2000 })
+  if (res.status !== 0) return undefined
+  const hit = res.stdout.trim()
+  return hit.length > 0 && isExecutable(hit) ? hit : undefined
+}
+
+/** Resolve the `z3` executable path from explicit override, `Z3_PATH`, non-shim `PATH`, common real paths, or `mise which z3`. */
 export const findZ3Binary = (explicit?: string): string | undefined => {
-  if (explicit !== undefined && explicit.length > 0) return existsSync(explicit) ? explicit : undefined
+  if (explicit !== undefined && explicit.length > 0) return isExecutable(explicit) ? explicit : undefined
   const envPath = process.env.Z3_PATH
-  if (envPath !== undefined && envPath.length > 0 && existsSync(envPath)) return envPath
+  if (envPath !== undefined && envPath.length > 0 && isExecutable(envPath)) return envPath
   if (cachedZ3Path !== undefined) return cachedZ3Path ?? undefined
-  cachedZ3Path = findExecutableOnPath("z3") ?? null
+  const realOnPath = findExecutableOnPath("z3", true)
+  const commonReal = realOnPath === undefined ? COMMON_REAL_Z3_PATHS.find(isExecutable) : undefined
+  const resolved = realOnPath ?? commonReal ?? resolveMiseWhichZ3() ?? findExecutableOnPath("z3", false)
+  cachedZ3Path = resolved ?? null
   return cachedZ3Path ?? undefined
 }
 
@@ -130,79 +124,23 @@ const parseZ3Status = (stdout: string, timedOut: boolean): "unsat" | "sat" | "un
     if (line === "timeout") return "timeout"
     if (line === "unknown") return "unknown"
   }
-  if (/timeout/i.test(trimmed)) return "timeout"
+  if (!/^\(error\b/.test(trimmed) && /timeout/i.test(trimmed)) return "timeout"
   return "unknown"
 }
 
-const spawnZ3 = (
-  bin: string,
-  smt2: string,
-  timeoutMs: number,
-  seed: number,
-  rlimit: number | undefined,
-  signal: AbortSignal | undefined
-): Promise<{ readonly stdout: string; readonly stderr: string; readonly timedOut: boolean; readonly aborted: boolean; readonly exitCode: number | null }> => {
-  ensureExitHook()
-  const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
-  const args = ["-in", `-T:${timeoutSecs}`, `smt.random_seed=${seed}`]
-  if (rlimit !== undefined && rlimit > 0) args.push(`rlimit=${Math.floor(rlimit)}`)
-  return new Promise((resolve) => {
-    let stdout = ""
-    let stderr = ""
-    let timedOut = false
-    let aborted = false
-    let settled = false
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] })
-    activeChildren.add(child)
-
-    const finish = (code: number | null): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      activeChildren.delete(child)
-      resolve({ stdout, stderr, timedOut, aborted, exitCode: code })
-    }
-
-    const onAbort = (): void => {
-      aborted = true
-      killChildCleanly(child)
-    }
-
-    const timer = setTimeout(
-      () => {
-        timedOut = true
-        killChildCleanly(child)
-      },
-      Math.max(10, timeoutMs)
-    )
-    timer.unref?.()
-
-    if (signal?.aborted) onAbort()
-    else signal?.addEventListener("abort", onAbort, { once: true })
-
-    child.stdout?.setEncoding("utf8")
-    child.stderr?.setEncoding("utf8")
-    child.stdout?.on("data", (chunk: string) => {
-      stdout += chunk
-    })
-    child.stderr?.on("data", (chunk: string) => {
-      stderr += chunk
-    })
-    child.on("error", () => finish(null))
-    child.on("close", (code) => finish(code))
-    child.stdin?.on("error", () => {
-      // Solver may exit before draining stdin on timeout/error.
-    })
-    if (!aborted) {
-      child.stdin?.end(smt2, "utf8")
-    }
-  })
+const rememberProbe = (key: string, status: "sat" | "unsat" | "unknown" | "timeout" | "unavailable"): void => {
+  if (status !== "sat" && status !== "unsat") return
+  if (probeMemo.has(key)) probeMemo.delete(key)
+  probeMemo.set(key, status)
+  if (probeMemo.size > MAX_PROBE_MEMO) {
+    const oldest = probeMemo.keys().next()
+    if (!oldest.done) probeMemo.delete(oldest.value)
+  }
 }
 
 /**
- * Execute an SMT-LIB2 script via standalone `z3 -in` with strict timeout, vacuity rejection,
- * optional VC caching, zero orphan child processes, and unforgeable receipt minting.
+ * Execute an SMT-LIB2 script via the persistent pooled `z3 -in` runner with strict timeout,
+ * vacuity rejection, probe memoization, optional VC caching, zero orphan child processes, and receipt minting.
  */
 export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise<SmtRunResult> => {
   const startedAt = Date.now()
@@ -228,7 +166,9 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
     }
   }
 
-  const cacheKey = { solverVersionTag, logic, timeoutMs, seed, queryDigest }
+  const rlimit = opts.rlimit !== undefined && opts.rlimit > 0 ? Math.floor(opts.rlimit) : 0
+  const skipVacuityCheck = opts.skipVacuityCheck === true
+  const cacheKey = { solverVersionTag, logic, timeoutMs, seed, queryDigest, rlimit, skipVacuityCheck }
   const cached = opts.cache?.get(cacheKey)
   if (cached !== undefined && cached.status !== "verified" && cached.status !== "proved") {
     const assertionCount = cached.assertionCount ?? vacuity.assertionCount
@@ -245,63 +185,94 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
     }
   }
 
-  const normalizedQuery = smt2.includes("(check-sat") ? smt2 : `${smt2.trimEnd()}\n(check-sat)\n`
-  const run = await spawnZ3(bin, normalizedQuery, timeoutMs, seed, opts.rlimit, opts.signal)
-  const status = run.aborted ? "timeout" : parseZ3Status(run.stdout, run.timedOut)
-  if (!opts.skipVacuityCheck && status === "unsat") {
-    const precheck = await checkSmtPreconditionsSatisfiable(smt2, async (probe) => {
-      if (opts.signal?.aborted) return "timeout"
-      const probeRun = await spawnZ3(bin, probe, timeoutMs, seed, opts.rlimit, opts.signal)
-      return probeRun.aborted ? "timeout" : parseZ3Status(probeRun.stdout, probeRun.timedOut)
-    })
-    if (precheck.vacuous) {
-      const vacuityReason = `vacuous query rejected: ${precheck.reasons.join("; ")}`
-      opts.cache?.set(cacheKey, {
-        status: "unknown",
-        reason: vacuityReason,
-        assertionCount: vacuity.assertionCount,
-        backend: "z3",
-      })
-      return {
-        status: "unknown",
-        reason: vacuityReason,
-        cached: false,
-        durationMs: Date.now() - startedAt,
-        assertionCount: vacuity.assertionCount,
-        solverVersionTag,
-      }
+  const inFlightKey = `${bin}\0${computeVcCacheKey(cacheKey)}`
+  const existing = inFlightQueries.get(inFlightKey)
+  if (existing !== undefined && existing.signal === opts.signal) {
+    const shared = await existing.promise
+    const receipt =
+      shared.status === "unsat" && shared.assertionCount > 0
+        ? mintEngineReceipt({ ruleId, engine: "smt", status: "unsat", queryDigest, assertionCount: shared.assertionCount })
+        : undefined
+    return {
+      ...shared,
+      ...(receipt !== undefined ? { receipt } : {}),
+      cached: true,
+      durationMs: Date.now() - startedAt,
     }
   }
-  const model = status === "sat" ? extractModelBlock(run.stdout) : undefined
-  const reason = run.aborted
-    ? "z3 aborted by caller signal"
-    : status === "timeout"
-      ? `z3 exceeded timeout of ${timeoutMs}ms`
-      : status === "unknown"
-        ? (run.stderr.trim() || run.stdout.trim() || "z3 returned unknown").slice(0, 400)
+
+  const execute = async (): Promise<SmtRunResult> => {
+    const normalizedQuery = smt2.includes("(check-sat") ? smt2 : `${smt2.trimEnd()}\n(check-sat)\n`
+    const run = await executeZ3Pooled(bin, normalizedQuery, timeoutMs, seed, opts.rlimit, opts.signal)
+    const status = run.aborted ? "timeout" : parseZ3Status(run.stdout, run.timedOut)
+    if (!skipVacuityCheck && status === "unsat" && !opts.signal?.aborted) {
+      const precheck = await checkSmtPreconditionsSatisfiable(smt2, async (probe) => {
+        if (opts.signal?.aborted) return "timeout"
+        const probeKey = `${bin}\0${solverVersionTag}\0${seed}\0${rlimit}\0${computeDigest(probe)}`
+        const memo = probeMemo.get(probeKey)
+        if (memo !== undefined) return memo
+        const probeRun = await executeZ3Pooled(bin, probe, timeoutMs, seed, opts.rlimit, opts.signal)
+        const probeStatus = probeRun.aborted ? "timeout" : parseZ3Status(probeRun.stdout, probeRun.timedOut)
+        rememberProbe(probeKey, probeStatus)
+        return probeStatus
+      })
+      if (precheck.vacuous) {
+        const vacuityReason = `vacuous query rejected: ${precheck.reasons.join("; ")}`
+        opts.cache?.set(cacheKey, {
+          status: "unknown",
+          reason: vacuityReason,
+          assertionCount: vacuity.assertionCount,
+          backend: "z3",
+        })
+        return {
+          status: "unknown",
+          reason: vacuityReason,
+          cached: false,
+          durationMs: Date.now() - startedAt,
+          assertionCount: vacuity.assertionCount,
+          solverVersionTag,
+        }
+      }
+    }
+    const model = status === "sat" ? extractModelBlock(run.stdout) : undefined
+    const reason = run.aborted
+      ? "z3 aborted by caller signal"
+      : status === "timeout"
+        ? `z3 exceeded timeout of ${timeoutMs}ms`
+        : status === "unknown"
+          ? (run.stderr.trim() || run.stdout.trim() || "z3 returned unknown").slice(0, 400)
+          : undefined
+
+    opts.cache?.set(cacheKey, {
+      status,
+      ...(model !== undefined ? { model } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      assertionCount: vacuity.assertionCount,
+      backend: "z3",
+    })
+
+    const receipt =
+      status === "unsat" && vacuity.assertionCount > 0
+        ? mintEngineReceipt({ ruleId, engine: "smt", status: "unsat", queryDigest, assertionCount: vacuity.assertionCount })
         : undefined
 
-  opts.cache?.set(cacheKey, {
-    status,
-    ...(model !== undefined ? { model } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-    assertionCount: vacuity.assertionCount,
-    backend: "z3",
-  })
+    return {
+      status,
+      ...(model !== undefined ? { model } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
+      cached: false,
+      durationMs: Date.now() - startedAt,
+      assertionCount: vacuity.assertionCount,
+      solverVersionTag,
+    }
+  }
 
-  const receipt =
-    status === "unsat" && vacuity.assertionCount > 0
-      ? mintEngineReceipt({ ruleId, engine: "smt", status: "unsat", queryDigest, assertionCount: vacuity.assertionCount })
-      : undefined
-
-  return {
-    status,
-    ...(model !== undefined ? { model } : {}),
-    ...(reason !== undefined ? { reason } : {}),
-    ...(receipt !== undefined ? { receipt } : {}),
-    cached: false,
-    durationMs: Date.now() - startedAt,
-    assertionCount: vacuity.assertionCount,
-    solverVersionTag,
+  const promise = execute()
+  inFlightQueries.set(inFlightKey, { signal: opts.signal, promise })
+  try {
+    return await promise
+  } finally {
+    if (inFlightQueries.get(inFlightKey)?.promise === promise) inFlightQueries.delete(inFlightKey)
   }
 }

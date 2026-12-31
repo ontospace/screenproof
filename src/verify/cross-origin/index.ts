@@ -14,7 +14,7 @@ import {
 } from "../../check/postmessage/index"
 import type { ProofLevel } from "../../receipt"
 import type ts from "typescript"
-import { getCachedAst } from "../ast-utils"
+import { getCachedAst, type SharedAstCache } from "../ast-utils"
 import { extractCrossOriginFromSource } from "./extract"
 
 export interface CrossOriginSourceInput {
@@ -28,7 +28,7 @@ export interface CrossOriginOptions {
   readonly webAuthnPolicy?: WebAuthnPolicy
   readonly extraOAuthEvents?: readonly OAuthTraceEvent[]
   readonly extraWebAuthnEvents?: readonly WebAuthnEvent[]
-  readonly astCache?: Map<string, ts.SourceFile>
+  readonly astCache?: SharedAstCache
 }
 
 export interface CrossOriginFinding {
@@ -64,8 +64,8 @@ export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput
   const allWebAuthn: WebAuthnEvent[] = [...(options.extraWebAuthnEvents ?? [])]
 
   for (const src of sources) {
-    const sf = src.sourceFile ?? (options.astCache ? getCachedAst(ts, options.astCache, src.path, src.code) : undefined)
-    const ext = extractCrossOriginFromSource(ts, src.path, src.code, sf)
+    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
+    const ext = extractCrossOriginFromSource(ts, src.path, src.code, sf, options.astCache)
     ignoredNonWindowCalls.push(...ext.ignoredNonWindowCalls)
     allOutbound.push(...ext.outboundWindowCalls)
     allOAuth.push(...ext.oauthEvents)

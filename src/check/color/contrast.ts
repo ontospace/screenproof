@@ -208,8 +208,8 @@ export const checkContrast = (input: {
   const minRatio = input.minRatio ?? (input.isLargeText === true ? 3.0 : 4.5)
   const fg = parseColor(input.foreground)
   const bg = parseColor(input.background)
-  if (!fg.ok || !bg.ok) {
-    const reason = !fg.ok ? `foreground: ${fg.reason}` : !bg.ok ? `background: ${bg.reason}` : "unknown"
+  if (!fg.ok || !bg.ok || bg.value.a.lo < 1) {
+    const reason = !fg.ok ? `foreground: ${fg.reason}` : !bg.ok ? `background: ${bg.reason}` : `background: translucent or transparent backdrop (alpha ${bg.value.a.lo})`
     return {
       status: "inconclusive",
       ratio: interval(1, 21),

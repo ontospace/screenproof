@@ -33,7 +33,7 @@ export interface ZoneEdge {
 }
 
 const hasFiniteUpperInvariant = (loc: TimedLocation | undefined): boolean =>
-  (loc?.invariants ?? []).some((c) => (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
+  (loc?.invariants ?? []).some((c) => c.minusClock === undefined && (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
 
 const isUrgentOrCommitted = (loc: TimedLocation | undefined): boolean =>
   loc?.tags?.includes("urgent") === true ||
@@ -76,11 +76,22 @@ export const isSccNonZeno = (
     }
   }
 
+  for (const id of scc) {
+    const loc = locMap.get(zoneMap.get(id)?.locationId ?? "")
+    for (const inv of loc?.invariants ?? []) {
+      if (isPositiveLowerBound(inv)) positiveLowerBoundedClocks.add(inv.clock)
+      if (inv.minusClock === undefined && (inv.op === "<=" || inv.op === "<" || inv.op === "==")) hasUpperBoundConstraint = true
+    }
+  }
+
   for (const c of resetClocks) {
     if (positiveLowerBoundedClocks.has(c)) return true
   }
 
-  const hasUnboundedLoc = scc.some((id) => !hasFiniteUpperInvariant(locMap.get(zoneMap.get(id)?.locationId ?? "")))
+  const hasUnboundedLoc = scc.some((id) => {
+    const loc = locMap.get(zoneMap.get(id)?.locationId ?? "")
+    return !hasFiniteUpperInvariant(loc) && !isUrgentOrCommitted(loc)
+  })
   if (resetClocks.size === 0 && hasUnboundedLoc) return true
   if (!hasUpperBoundConstraint && hasUnboundedLoc) return true
   return false

@@ -6,11 +6,15 @@
   </picture>
 </p>
 
-<h3 align="center">Formal verification for TypeScript UIs.</h3>
+<h3 align="center">Formal verification for TypeScript UIs, powered by Bayleaf.</h3>
 
 <p align="center">
-  Prove UI invariants with SMT solving, model checking, and static analysis across React, Expo, Effect UI, Exact, and plain TypeScript.
+  Prove UI invariants with <a href="https://github.com/ontospace/bayleaf">Bayleaf</a>, model checking, and static analysis across React, Expo, Effect UI, Exact, and plain TypeScript.
 </p>
+
+## Why Bayleaf
+
+Screenproof runs its formal UI machine proofs on **Bayleaf**, our fast Rust-native Dafny verification engine (with `@ontoapp/bayleaf` WASM support when a native binary isn't installed). Flat-export UI machines (`init`, `update`, `invariant`) compile straight from TypeScript AST to SSA-HIR to Dafny and prove inside Bayleaf with zero `.NET` runtime and zero `lsc` setup. Every proof emits a verifiable receipt, and every violation returns a concrete counterexample.
 
 ## Install
 
@@ -24,61 +28,144 @@ Or with npm:
 npm install -D @ontoapp/screenproof
 ```
 
-Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`react`, `react-native`, `effect`, `eslint`, `@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`) are optional peer dependencies. Install only the ones you use.
+Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`@ontoapp/bayleaf`, `react`, `react-native`, `effect`, `eslint`, `typescript`, `@anomaly/tear`) are optional peer dependencies. Install only the ones you use.
 
 ## Quick start
 
 ```sh
-# Check source files without a config file
+# One command: run static, formal, extract, deep, prove, fuzz, and plugins in a single pass
 bunx screenproof check src/
 
-# Crawl a running dev server for geometry, focus, reflow, CLS, headers, and jank
-bunx screenproof crawl http://127.0.0.1:3000
+# Shorthand: omit `check` when passing a path
+bunx screenproof src/
 
-# Prove pure UI state machines with Bayleaf and Z3
-bunx screenproof prove src/
+# Include live browser verification (geometry, focus, reflow, CLS, headers, jank)
+bunx screenproof check src/ --crawl http://127.0.0.1:3000
 
-# Fuzz a UI machine with deterministic seeds
-bunx screenproof fuzz src/machine.ts
+# Skip individual steps when iterating fast
+bunx screenproof check src/ --skip deep,fuzz
+bunx screenproof check src/ --no-smt --no-fuzz
 
-# Check your environment (runtime, Z3, Bayleaf, TypeScript, browser binaries, config)
+# Check your environment (runtime, Bayleaf, TypeScript, browser binaries, config)
 bunx screenproof doctor
 ```
 
+Standalone step aliases (`screenproof prove`, `screenproof fuzz`, `screenproof crawl`, `screenproof diff`, `screenproof statechart`) remain available when you want to run one stage by itself.
+
 With npm, replace `bunx` with `npx`.
 
-Default `pretty` output shows source code frames, underlined spans, counterexample traces, a collapsed proof count, and timing:
+## Heisenbugs linters miss (caught by formal verification)
+
+TypeScript and standard linters pass every snippet below. Run `bunx screenproof check example-bugs/` to reproduce every finding and counterexample against the curated suite in [example-bugs/README.md](./example-bugs/README.md).
+
+**React (`react/EffectLoop.tsx`)** passes `react-hooks/exhaustive-deps`, then re-renders forever:
+
+```tsx
+useEffect(() => {
+  setCount(count + 1)
+}, [count])
+```
 
 ```text
-src/components/EffectLoop.buggy.tsx
-  error [react/effect-termination]:4 Effect updates dependency "count" unconditionally, creating a non-terminating re-render cycle (count -> count).
-    3 │   useEffect(() => {
-  > 4 │     setCount(count + 1)
-      │     ^~~~~~~~~~~~~~~~~~~
-    5 │   }, [count])
+react/EffectLoop.tsx
+  error [react/effect-termination]:11 Effect updates dependency "count" unconditionally, creating a non-terminating re-render cycle (count -> count).
     ┌─ trace
     │ counterexample: k=8: count=0 -> count=1 -> count=2 -> count=3 -> count=4 -> count=5 -> count=6 -> count=7
     └─
-    help: Remove self-updating dependencies from `useEffect` or derive the state during render instead.
+```
 
-src/components/Poller.buggy.tsx
-  error [react/strict-mode-idempotency]:3 Effect acquires subscriptions (window.addEventListener) without matching teardown; StrictMode double-mount leaks duplicate resources.
-    2 │   useEffect(() => {
-  > 3 │     window.addEventListener("resize", () => {})
-      │     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    4 │     setInterval(() => {}, 1000)
+**Expo / React Native (`expo/FeedRefresh.tsx`)** sets state after an unmounted fetch and leaks duplicate requests in StrictMode:
+
+```tsx
+useEffect(() => {
+  fetch(`https://api.example.com/feed/${encodeURIComponent(topic)}`)
+    .then((res) => res.json() as Promise<readonly FeedItem[]>)
+    .then((rows) => {
+      setItems(rows)
+    })
+}, [topic])
+```
+
+```text
+expo/FeedRefresh.tsx
+  error [react/strict-mode-idempotency]:17 Effect acquires inFlightFetches (fetch) without matching teardown; StrictMode double-mount leaks duplicate resources.
     ┌─ trace
-    │ counterexample: StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=window.addEventListener x2
+    │ counterexample: StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=fetch x2
     └─
-    help: Return a cleanup function from `useEffect` that removes listeners, timers, or subscriptions registered inside.
+  error [react/async-unmount-race]:20 Setter "setItems" after then at line 17 is not guarded by a cancelled/AbortController check with effect cleanup.
+    ┌─ trace
+    │ counterexample: mount -> start then@17 -> unmount -> resolve -> setItems(...) executes on unmounted component
+    └─
+```
 
-Proved: 3 claim(s) (run with --verbose to list)
-10 error(s), 1 warning(s), 3 proved across 6 file(s) in 0.67s
+**Effect UI (`effect/PaymentRuntime.ts`)** drops a `Layer` wiring and skips in-flight cancellation for `switch` commands:
+
+```ts
+export const saveProfile = Command.Service({ id: "save-profile", concurrency: "switch" })
+
+export const runCheckout = (cents: number): Promise<void> =>
+  Effect.runPromise(
+    Effect.gen(function* () {
+      const gateway = yield* PaymentGateway
+      yield* gateway.charge(cents)
+    })
+  )
+```
+
+```text
+effect/PaymentRuntime.ts
+  warn [effect/missing-layer-dependency]:24 Effect service "PaymentGateway" is yielded before a run boundary with no matching Layer/provideService in "effect/PaymentRuntime.ts".
+
+effect/PaymentRuntime.ts:save-profile
+  error [screenproof/effect-command-switch-race] Command.Service "save-profile" (switch) violated concurrency invariant: Invariant violated after "http:cmd1_commit"..
+```
+
+**Exact (`exact/TabSelection.ts`)** looks clean until `open` -> `selectNext` -> `close` leaves `selected >= count`. **Bayleaf** refutes the invariant directly:
+
+```ts
+if (msg.kind === "close") {
+  const nextCount = state.count > 1 ? state.count - 1 : 1
+  return { state: { count: nextCount, selected: state.selected } }
+}
+export const invariant = (state: State): boolean => state.count >= 1 && state.selected >= 0 && state.selected < state.count
+```
+
+```text
+exact/TabSelection.ts
+  error [prove/refuted] Counterexample:
+  _module.Msg.Msg_close = DafnyDt!val!1
+  v_10__0 = DafnyDt!val!1
+  _module.Msg.Msg_selectNext = DafnyDt!val!2
+  v_9__0 = DafnyDt!val!4
+  _module.Msg.Msg_open = DafnyDt!val!0
+  poly!5 = true
+```
+
+**Plain TypeScript (`typescript/OriginBridge.ts`, `ProtoMerge.ts`, `ScrollJank.ts`, `CheckoutMath.ts`)** catches spoofable `postMessage` origin guards via NFA-to-DFA compilation, incomplete prototype-pollution guards, loop-carried forced reflow exceeding the 16.67ms frame budget, and negative checkout totals:
+
+```text
+typescript/OriginBridge.ts
+  error [core/postmessage-sandbox]:6 Origin guard accepts unauthorized origin "https://app.example.com.attacker.test".
+    ┌─ trace
+    │ counterexample: Spoofable origin: https://app.example.com.attacker.test
+    └─
+
+typescript/ProtoMerge.ts
+  error [core/proto-clobber]:8 Dynamic write "target[key] = ..." lacks dominating guard excluding constructor, prototype.
+
+typescript/ScrollJank.ts
+  error [deep/jank/frame-budget-exceeded]:17 Frame budget exceeded in "scroll:onScroll": at N=47 items, projected frame = 16.95ms > 16.67ms (script=0.5ms, reflow=16.45ms, paint=0ms).
+
+typescript/CheckoutMath.ts
+  error [deep/systems/financial-negative-total]:7 Pricing function 'calculateTotal' can produce a negative total under valid discounts.
+    ┌─ trace
+    │ counterexample: subtotal=0.0, couponAmount=1.0, discountPct=0.0
+    └─
 ```
 
 ### Pair with ESLint or Oxlint
 
-Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor and linter while the CLI runs the solver, model-checking, automata, data-flow, and browser engines.
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor and linter while the CLI runs Bayleaf, model-checking, automata, data-flow, and browser engines.
 
 ```ts
 import { withScreenproof } from "@ontoapp/screenproof/eslint"
@@ -98,7 +185,7 @@ Every claim in a `VerificationReceipt` carries an exact proof level (and `inconc
 
 | Level                   | What it guarantees                                                                   | What it does not cover                                               |
 | ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `smt-proved`            | Holds for all inputs in the modeled subset, verified by Bayleaf or Z3                | Unmodeled code, native browser rendering, external APIs              |
+| `smt-proved`            | Holds for all inputs in the modeled subset, verified by Bayleaf                      | Unmodeled code, native browser rendering, external APIs              |
 | `interval-proved`       | Numeric bounds hold over full intervals (contrast, touch targets, viewport ranges)   | Rendered pixels outside the supplied snapshot or CSS model           |
 | `model-checked`         | Holds across every reachable state in the modeled statechart, graph, or protocol     | States or transitions omitted from the model                         |
 | `bounded-model-checked` | Holds up to the configured step, depth, or interleaving bound                        | Failures needing longer sequences or more concurrent events          |
@@ -109,6 +196,8 @@ Every claim in a `VerificationReceipt` carries an exact proof level (and `inconc
 | `runtime-monitored`     | Observed dispatches preserved `invariant` at runtime                                 | Transitions that did not execute                                     |
 | `oracle-checked`        | Inspected live DOM snapshots or browser telemetry passed the oracle check            | Unvisited routes, dynamic states, or unseen viewport sizes           |
 | `inconclusive` (status) | Finding severity emitted when a solver is missing, times out, or hits a resource cap | Not a pass; fails with exit code `3` when `--strict` is set          |
+
+Internal note: Bayleaf handles Dafny UI machine proofs directly (via native binary or `@ontoapp/bayleaf` WASM). Standalone Z3 is used only under the hood for linear arithmetic, frame-budget, and financial bounded model checks.
 
 Static proofs do not execute Blink, WebKit, or Gecko layout engines, remote APIs, or product copy. Every receipt lists those gaps in `receipt.trustBoundary`. Pair `screenproof check` and `screenproof prove` with `screenproof crawl` for live browser pixels and telemetry. See [Proof levels](./docs/proof-levels.md) and [Deep verification](./docs/deep-verification.md).
 
@@ -121,7 +210,7 @@ bunx screenproof doctor
 bunx screenproof doctor --json
 ```
 
-Reports runtime version, `z3`, `bayleaf`, `typescript`, Chromium / `blood-browser`, and local config status.
+Reports runtime version, `bayleaf`, `typescript`, Chromium / `blood-browser`, local config, and optional fallback solver status.
 
 ### Upload SARIF to GitHub Code Scanning
 
@@ -182,7 +271,6 @@ Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) wi
   ],
   "ignore": ["**/generated/**"],
   "engines": {
-    "z3TimeoutMs": 5000,
     "maxStates": 50000,
     "maxZones": 10000,
     "browserEngine": "auto"

@@ -1,6 +1,8 @@
 // lemmascript-exempt(io-adapter): HTML sanitization lattice, scope, AST callee, and CSP directive helpers for P24a/b dominance checks.
 
-export type TsModule = typeof import("typescript")
+import { lineOf, unwrapExpr, type TsModule } from "../ast-utils"
+
+export { lineOf, type TsModule }
 
 export type HtmlState = "clean" | "sanitized" | "sanitized-mutated" | "tainted"
 
@@ -45,8 +47,6 @@ export const assignEnv = (scope: HtmlScope, name: string, val: HtmlState, condit
 
 export const DEFAULT_SANITIZERS = new Set(["DOMPurify.sanitize", "dompurify.sanitize", "sanitizeHtml", "xss", "sanitizeUrl"])
 
-export const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
-
 export const calleeText = (ts: TsModule, expr: import("typescript").Expression): string => {
   if (ts.isIdentifier(expr)) return expr.text
   if (ts.isPropertyAccessExpression(expr)) return `${calleeText(ts, expr.expression)}.${expr.name.text}`
@@ -71,22 +71,31 @@ export const parseCspDirective = (csp: string, name: string): string | undefined
   return undefined
 }
 
-export const isIdentityCallback = (ts: TsModule, fn: import("typescript").Expression): boolean => {
+export const isIdentityCallback = (ts: TsModule, rawFn: import("typescript").Expression): boolean => {
+  const fn = unwrapExpr(ts, rawFn)
+  if (ts.isIdentifier(fn) && fn.text === "String") return true
   if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
   const param = fn.parameters[0]
   if (param === undefined || !ts.isIdentifier(param.name)) return false
   const pname = param.name.text
 
-  const returnsParam = (expr: import("typescript").Expression): boolean => {
-    if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
-      return returnsParam(expr.expression)
-    }
+  const isEmptyStr = (e: import("typescript").Expression | undefined): boolean =>
+    e !== undefined && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) && e.text === ""
+
+  const returnsParam = (rawExpr: import("typescript").Expression): boolean => {
+    const expr = unwrapExpr(ts, rawExpr)
     if (ts.isIdentifier(expr)) return expr.text === pname
+    if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return returnsParam(expr.left) || returnsParam(expr.right)
+    }
+    if (ts.isConditionalExpression(expr)) {
+      return returnsParam(expr.whenTrue) || returnsParam(expr.whenFalse)
+    }
     if (ts.isCallExpression(expr)) {
       const cname = calleeText(ts, expr.expression)
-      if ((cname === "String" || cname === `${pname}.trim` || cname === `${pname}.toString`) && (expr.arguments.length === 0 || expr.arguments[0]?.getText() === pname)) {
-        return true
-      }
+      if (cname === "String" && expr.arguments[0] !== undefined && returnsParam(expr.arguments[0])) return true
+      if ((cname === `${pname}.trim` || cname === `${pname}.toString`) && expr.arguments.length === 0) return true
+      if ((cname === `${pname}.replace` || cname === `${pname}.replaceAll`) && isEmptyStr(expr.arguments[0]) && isEmptyStr(expr.arguments[1])) return true
     }
     if (ts.isTemplateExpression(expr)) {
       return expr.templateSpans.some((s) => returnsParam(s.expression))

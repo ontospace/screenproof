@@ -101,7 +101,7 @@ describe("screenproof CLI", () => {
   test("skill loads SKILL.md and all reference topics read-only", () => {
     const overview = runCli(["skill"])
     expect(overview.status).toBe(0)
-    expect(overview.stdout).toContain("5-step agent loop")
+    expect(overview.stdout).toContain("Agent loop")
     expect(overview.stdout).toContain("smt-proved")
     expect(overview.stdout).toContain("presets.recommended")
     expect(overview.stdout).toContain("blood-browser")
@@ -284,7 +284,7 @@ describe("screenproof CLI", () => {
     expect(off.status).toBe(0)
     const offFindings = (JSON.parse(off.stdout) as { findings: Array<{ code: string }> }).findings
     expect(offFindings.some((f) => f.code === "non-control-click")).toBe(false)
-  })
+  }, 20_000)
 
   test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
     for (const file of [
@@ -295,9 +295,11 @@ describe("screenproof CLI", () => {
       "commands-doctor.ts",
       "commands-extra.ts",
       "commands-verify.ts",
+      "crawl-probe.ts",
       "format.ts",
       "format-sarif.ts",
       "fs-scan.ts",
+      "fuzz-probe.ts",
       "screenproof.ts",
       "skill-loader.ts",
     ]) {

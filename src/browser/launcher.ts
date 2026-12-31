@@ -188,7 +188,8 @@ const waitForDevToolsEndpoint = async (proc: ChildProcess, userDataDir: string, 
         const portNum = Number(lines[0])
         const wsPath = lines[1] ?? ""
         if (Number.isInteger(portNum) && portNum > 0 && wsPath.startsWith("/")) {
-          return { wsUrl: `ws://${host}:${portNum}${wsPath}`, port: portNum }
+          const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+          return { wsUrl: `ws://${urlHost}:${portNum}${wsPath}`, port: portNum }
         }
       }
       const match = WS_URL_RE.exec(output)

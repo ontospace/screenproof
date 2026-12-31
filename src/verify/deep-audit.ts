@@ -57,6 +57,11 @@ const hasConcurrencyCue = (c: string): boolean =>
   c.includes("BroadcastChannel") ||
   c.includes("flushSync")
 
+const OVERFLOW_SIZE_CUE_RE = /(?:w-\[|h-\[|max-w-|min-w-|width\s*:|height\s*:|calc\(|clamp\(|nowrap|whitespace-nowrap)/
+const FINANCIAL_CORE_CUE_RE = /\b(?:price|subtotal|discount|coupon|currency|checkout|cents|taxAmount|feeAmount|toFixed|calculateTotal|idempotencyKey|Idempotency-Key)\b/i
+const FINANCIAL_TOTAL_CTX_RE = /(?:\$|price|subtotal|discount|coupon|tax|fee|amount|currency|cents|checkout|pay|charge|invoice|toFixed|Math\.max|\*\s*0?\.\d)/i
+const FINANCIAL_ROUND_CTX_RE = /\b(?:price|total|subtotal|amount|discount|coupon|tax|fee|currency|cents|cost|balance|charge)\b/i
+
 const hasSystemsCue = (c: string): boolean =>
   c.includes("createObjectURL") ||
   c.includes("ResizeObserver") ||
@@ -72,12 +77,17 @@ const hasSystemsCue = (c: string): boolean =>
   c.includes("will-change") ||
   c.includes("z-index") ||
   c.includes("z-[") ||
-  c.includes("overflow-hidden") ||
+  (c.includes("overflow-hidden") && OVERFLOW_SIZE_CUE_RE.test(c)) ||
   c.includes("overflow:") ||
   c.includes("position: fixed") ||
   c.includes("z.object") ||
-  /\b(?:price|total|subtotal|amount|discount|currency|toFixed)\b/.test(c) ||
-  c.includes("Math.round")
+  FINANCIAL_CORE_CUE_RE.test(c) ||
+  (/\btotal\b/i.test(c) && FINANCIAL_TOTAL_CTX_RE.test(c)) ||
+  (/\bamount\b/i.test(c) && FINANCIAL_TOTAL_CTX_RE.test(c)) ||
+  (c.includes("Math.round") && FINANCIAL_ROUND_CTX_RE.test(c))
+
+const JANK_HIGH_FREQ_EVENT_RE = /addEventListener\s*\(\s*["'`](?:scroll|wheel|touchstart|touchmove|mousemove|pointermove|resize)["'`]/
+const JANK_CSS_ANIM_RE = /\b(?:transition|animation)\s*[:=]/
 
 const hasJankCue = (c: string): boolean =>
   c.includes("getBoundingClientRect") ||
@@ -87,19 +97,25 @@ const hasJankCue = (c: string): boolean =>
   c.includes("scrollTop") ||
   c.includes("getComputedStyle") ||
   c.includes("requestAnimationFrame") ||
+  c.includes("useLayoutEffect") ||
   c.includes("will-change") ||
   c.includes("@keyframes") ||
-  c.includes("addEventListener(") ||
-  c.includes("style.") ||
-  c.includes("classList")
+  c.includes(".animate(") ||
+  JANK_CSS_ANIM_RE.test(c) ||
+  JANK_HIGH_FREQ_EVENT_RE.test(c)
 
-const hasSecurityCue = (c: string): boolean =>
+const SECURITY_SERVER_CACHE_RE = /["']use server["']|["']use cache["']|\bunstable_cache\b|\bgetServerSideProps\b/
+
+const SECURITY_CUE_RE =
+  /\b(?:logout|logOut|signOut|switchOrg|switchOrganization|switchTenant|changeTenant|changeOrg|setSession|clearSession|resetSession|handleLogout|handleSignOut|tenant|oauth|code_verifier|response_type|postMessage|clientDataJSON|authenticatorData|verifyAuthenticationResponse|verifyRegistrationResponse|isAdmin|hasRole|hasPermission|requireAdmin|requireRole|requireAuth|checkRole|getServerSession|AdminGuard|AdminOnly|RoleGuard|RequireAdmin|RequireRole|RequireAuth|AuthGuard|PermissionGate|permissions)\b|\brole\s*(?:===|!==|==|!=)\s*["'](?:admin|owner|moderator|staff)["']/
+
+const hasSecurityCue = (c: string, projectHasServerOrCache: boolean): boolean =>
   c.includes("use server") ||
-  c.includes("use client") ||
   c.includes("use cache") ||
   c.includes("revalidateTag") ||
   c.includes("unstable_cache") ||
-  /\b(?:logout|logOut|signOut|role|auth|session|tenant|oauth|code_verifier|postMessage|clientDataJSON)\b/i.test(c) ||
+  (projectHasServerOrCache && c.includes("use client")) ||
+  SECURITY_CUE_RE.test(c) ||
   c.includes("navigator.credentials") ||
   c.includes("window.opener") ||
   c.includes("getServerSideProps") ||
@@ -172,6 +188,12 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
     return `${fallbackFile}:${fallbackLine}`
   }
 
+  const sharedDeepOpts = {
+    timeoutMs,
+    astCache,
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+  }
   const tasks: Promise<void>[] = []
 
   // 1. Inter-component React tree & concurrent rendering (lazy ASTs only when suite has cues)
@@ -179,7 +201,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
     tasks.push(
       (async () => {
         const parsedTsx = tsxFiles.filter((f) => hasReactTreeCue(f.code)).map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) }))
-        const rep = await verifyReactTreeDeep(parsedTsx, { timeoutMs, ...(opts.cache !== undefined ? { cache: opts.cache } : {}) })
+        const rep = await verifyReactTreeDeep(parsedTsx, sharedDeepOpts)
         for (const f of rep.findings) {
           if (!inScope(f.file, onlyFiles)) continue
           findings.push({
@@ -198,12 +220,13 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   }
 
   // 2. Hyperproperty security (whole-app tenant purge, RSC, OAuth/WebAuthn, permission/XS-Leak)
-  const securityFiles = isDeepSuiteEnabled(enabledRuleIds, "deep/security") ? codeFiles.filter((f) => hasSecurityCue(f.code)) : []
+  const projectHasServerOrCache = isDeepSuiteEnabled(enabledRuleIds, "deep/security") && codeFiles.some((f) => SECURITY_SERVER_CACHE_RE.test(f.code))
+  const securityFiles = isDeepSuiteEnabled(enabledRuleIds, "deep/security") ? codeFiles.filter((f) => hasSecurityCue(f.code, projectHasServerOrCache)) : []
   if (securityFiles.length > 0) {
     tasks.push(
       (async () => {
         const parsedSec = securityFiles.map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) }))
-        const rep = await verifySecurityDeep(parsedSec, { timeoutMs })
+        const rep = await verifySecurityDeep(parsedSec, sharedDeepOpts)
         const fallbackFile = securityFiles[0]?.path ?? "unknown.ts"
         for (const f of rep.findings) {
           const rawLoc = readStr(f, "location")
@@ -236,7 +259,18 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
       (async () => {
         const reports = await runPool(
           concurrencyFiles,
-          async (f) => ({ path: f.path, rep: await verifyConcurrencyDeep(f.code, { fileName: f.path, sourceFile: getAst(f.path, f.code), useSmt, smtTimeoutMs: timeoutMs }) }),
+          async (f) => ({
+            path: f.path,
+            rep: await verifyConcurrencyDeep(f.code, {
+              fileName: f.path,
+              sourceFile: getAst(f.path, f.code),
+              useSmt,
+              smtTimeoutMs: timeoutMs,
+              astCache,
+              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              ...(signal !== undefined ? { signal } : {}),
+            }),
+          }),
           poolOpts
         )
         for (const { path, rep } of reports) {
@@ -265,7 +299,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
       (async () => {
         const reports = await runPool(
           systemsFiles,
-          async (f) => ({ file: f, rep: await verifySystemsDeep({ source: f.code, fileName: f.path, sourceFile: getAst(f.path, f.code), timeoutMs }) }),
+          async (f) => ({ file: f, rep: await verifySystemsDeep({ source: f.code, fileName: f.path, sourceFile: getAst(f.path, f.code), ...sharedDeepOpts }) }),
           poolOpts
         )
         for (const { file: f, rep } of reports) {
@@ -323,7 +357,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
           jankItems,
           async (item) => ({
             path: item.path,
-            rep: await verifyJankDeep(item.code, item.path, item.isCss ? { timeoutMs } : { sourceFile: getAst(item.path, item.code), timeoutMs }),
+            rep: await verifyJankDeep(item.code, item.path, item.isCss ? sharedDeepOpts : { sourceFile: getAst(item.path, item.code), ...sharedDeepOpts }),
           }),
           poolOpts
         )

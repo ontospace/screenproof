@@ -102,11 +102,8 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
 
   const fnState = new Map<string, HtmlState>()
 
-  const isSanitizerCall = (expr: import("typescript").Expression, name: string): boolean => {
-    if (trustedSanitizers.has(name)) return true
-    if (ts.isPropertyAccessExpression(expr) && expr.name.text === "sanitize" && isCreateDomPurifyCall(ts, expr.expression)) return true
-    return false
-  }
+  const isSanitizerCall = (expr: import("typescript").Expression, name: string): boolean =>
+    trustedSanitizers.has(name) || (ts.isPropertyAccessExpression(expr) && expr.name.text === "sanitize" && isCreateDomPurifyCall(ts, expr.expression))
 
   const evalHtmlState = (sf: import("typescript").SourceFile, expr: import("typescript").Expression, env: HtmlScope): HtmlState => {
     if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
@@ -201,6 +198,9 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     }
   }
 
+  const isLogicalOp = (kind: import("typescript").SyntaxKind): boolean =>
+    kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+
   const isBranchStmt = (n: import("typescript").Node): boolean =>
     ts.isSwitchStatement(n) || ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n) || ts.isTryStatement(n)
 
@@ -248,6 +248,17 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
                 if (n.elseStatement !== undefined) collectBody(n.elseStatement, makeScope(scope), true)
                 return
               }
+              if (ts.isConditionalExpression(n)) {
+                collectBody(n.condition, scope, inBranch)
+                collectBody(n.whenTrue, scope, true)
+                collectBody(n.whenFalse, scope, true)
+                return
+              }
+              if (ts.isBinaryExpression(n) && isLogicalOp(n.operatorToken.kind)) {
+                collectBody(n.left, scope, inBranch)
+                collectBody(n.right, scope, true)
+                return
+              }
               if (isBranchStmt(n)) {
                 ts.forEachChild(n, (c) => collectBody(c, makeScope(scope), true))
                 return
@@ -293,6 +304,17 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         visit(node.expression, env, inBranch)
         visit(node.thenStatement, makeScope(env), true)
         if (node.elseStatement !== undefined) visit(node.elseStatement, makeScope(env), true)
+        return
+      }
+      if (ts.isConditionalExpression(node)) {
+        visit(node.condition, env, inBranch)
+        visit(node.whenTrue, env, true)
+        visit(node.whenFalse, env, true)
+        return
+      }
+      if (ts.isBinaryExpression(node) && isLogicalOp(node.operatorToken.kind)) {
+        visit(node.left, env, inBranch)
+        visit(node.right, env, true)
         return
       }
       if (isBranchStmt(node)) {
@@ -346,8 +368,12 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         }
       }
 
-      // innerHTML / outerHTML assignment sinks
-      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
+      // innerHTML / outerHTML assignment sinks (including += append)
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsToken || node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) &&
+        ts.isPropertyAccessExpression(node.left)
+      ) {
         const prop = node.left.name.text
         if (prop === "innerHTML" || prop === "outerHTML") {
           checkSinkExpr(path, sf, prop, node.right, env)

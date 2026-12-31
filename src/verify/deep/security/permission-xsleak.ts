@@ -266,12 +266,13 @@ const checkXsLeaks = (
   visit(sf)
 }
 
+const CLIENT_GUARD_CODE_RE = /useUser\s*\(\s*\)\??\.role|<(?:AdminGuard|RoleGuard|RequireAdmin|RequireRole)\b/
+
 /** Verify permission-UI refinement (SSR guards, RBAC drift) and app-level XS-Leak oracles via static AST analysis. */
 export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[], _options: PermissionXsLeakOptions = {}): Promise<PermissionXsLeakReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const allCode = sources.map((s) => s.code).join("\n")
-  const hasClientGuardAnywhere = /useUser\s*\(\s*\)\??\.role|<(?:AdminGuard|RoleGuard|RequireAdmin|RequireRole)\b/.test(allCode)
+  const hasClientGuardAnywhere = sources.some((s) => CLIENT_GUARD_CODE_RE.test(s.code))
   const checks: {
     readonly code: PermissionXsLeakCode
     readonly location: string

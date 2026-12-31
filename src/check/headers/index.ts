@@ -113,7 +113,7 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
     const acac = (h.get("access-control-allow-credentials") ?? "").toLowerCase() === "true"
     const setCookie = h.get("set-cookie") ?? ""
     const frameAncestors = parseCspDirective(csp, "frame-ancestors")
-    const secFetch = route.enforcesSecFetchSite === true || (h.get("vary") ?? "").toLowerCase().includes("sec-fetch-site")
+    const secFetch = route.enforcesSecFetchSite === true
 
     const corpStrict = corp === "same-origin"
     const coopStrict = coop === "same-origin"

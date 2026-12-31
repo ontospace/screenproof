@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): CFG typestate verifier for browser forced synchronous layout and loop-carried layout thrashing.
 import type { ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -34,11 +34,13 @@ export interface LayoutThrashModuleInput {
   readonly source: string
   readonly fileName: string
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
 }
 
 /** Options controlling `analyzeLayoutThrash`. */
 export interface LayoutThrashOptions {
   readonly sourceFile?: TsSourceFile
+  readonly astCache?: SharedAstCache
   readonly peerModules?: readonly LayoutThrashModuleInput[]
 }
 
@@ -439,8 +441,8 @@ const summarizeHelpers = (ts: TsModule, parsed: readonly { file: string; sf: TsS
   return map
 }
 
-const parseSource = (ts: TsModule, source: string, fileName: string, pre?: TsSourceFile): TsSourceFile =>
-  pre ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+const parseSource = (ts: TsModule, source: string, fileName: string, pre?: TsSourceFile, astCache?: SharedAstCache): TsSourceFile =>
+  pre ?? getCachedAst(ts, astCache, fileName, source)
 
 /** Analyze a set of modules together with single-hop inter-procedural helper summaries. */
 export const analyzeLayoutThrashModules = async (modules: readonly LayoutThrashModuleInput[]): Promise<LayoutThrashReport> => {
@@ -449,7 +451,7 @@ export const analyzeLayoutThrashModules = async (modules: readonly LayoutThrashM
   if (ts === undefined) {
     return { ok: true, file: primary, proofLevel: "static-ir-proved", findings: [], loopReflowCount: 0, hotPathReflowCount: 0, trustBoundary: LAYOUT_TRUST_BOUNDARY }
   }
-  const parsed = modules.map((m) => ({ file: m.fileName, sf: parseSource(ts, m.source, m.fileName, m.sourceFile) }))
+  const parsed = modules.map((m) => ({ file: m.fileName, sf: parseSource(ts, m.source, m.fileName, m.sourceFile, m.astCache) }))
   const helpers = summarizeHelpers(ts, parsed)
   const findings = parsed.flatMap(({ file, sf }) => {
     const ac: AnalysisCtx = { ts, sf, file, helpers, findings: [], seenKeys: new Set(), allowEmit: true }
@@ -474,4 +476,7 @@ export const analyzeLayoutThrashModules = async (modules: readonly LayoutThrashM
 
 /** Analyze a TypeScript/TSX module for forced synchronous layout and loop-carried layout thrashing. */
 export const analyzeLayoutThrash = async (source: string, fileName = "module.ts", opts: LayoutThrashOptions = {}): Promise<LayoutThrashReport> =>
-  analyzeLayoutThrashModules([{ source, fileName, ...(opts.sourceFile ? { sourceFile: opts.sourceFile } : {}) }, ...(opts.peerModules ?? [])])
+  analyzeLayoutThrashModules([
+    { source, fileName, ...(opts.sourceFile ? { sourceFile: opts.sourceFile } : {}), ...(opts.astCache ? { astCache: opts.astCache } : {}) },
+    ...(opts.peerModules ?? []),
+  ])

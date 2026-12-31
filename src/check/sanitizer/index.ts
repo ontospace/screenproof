@@ -225,11 +225,13 @@ export const verifySanitizer = (spec: SanitizerSpec): SanitizerReport => {
     }
   }
 
-  // 1b. Symbolic printable ASCII completeness check for allowedOutputChars
+  // 1b. Symbolic ASCII (including control chars) and representative non-ASCII completeness check for allowedOutputChars
   if (spec.allowedOutputChars !== undefined) {
     const allowed = new Set(spec.allowedOutputChars)
-    for (let code = 32; code <= 126; code += 1) {
-      const ch = String.fromCharCode(code)
+    const candidates: string[] = []
+    for (let code = 0; code <= 127; code += 1) candidates.push(String.fromCharCode(code))
+    candidates.push("\u0080", "\u00e9", "\u202e")
+    for (const ch of candidates) {
       if (allowed.has(ch)) continue
       const out = applyTransducer(spec, ch)
       for (const outCh of out) {
@@ -324,7 +326,7 @@ export const verifySanitizer = (spec: SanitizerSpec): SanitizerReport => {
 
   return {
     ok: findings.length === 0,
-    proofLevel: "static-ir-proved",
+    proofLevel: "property-checked",
     name: spec.name,
     kind: spec.kind,
     findings,

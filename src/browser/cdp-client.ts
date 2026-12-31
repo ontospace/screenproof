@@ -425,37 +425,40 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
 /** Connect to a CDP browser WebSocket, attach to a page target, and enable core domains. */
 export const connectCdpPage = async (wsUrl: string, options: CdpClientOptions = {}): Promise<CdpPage> => {
   const client = await CdpClient.connect(wsUrl, options)
-  const targetsRes = await client.send("Target.getTargets", {})
-  const infos = Array.isArray(targetsRes.targetInfos) ? targetsRes.targetInfos : []
-  let targetId: string | undefined
-  for (const info of infos) {
-    if (isRecord(info) && info.type === "page" && typeof info.targetId === "string") {
-      targetId = info.targetId
-      break
-    }
-  }
-  if (targetId === undefined) {
-    const created = await client.send("Target.createTarget", { url: "about:blank" })
-    if (typeof created.targetId !== "string") {
-      await client.close()
-      throw new CdpError("Unable to create a page target via CDP.")
-    }
-    targetId = created.targetId
-  }
-  const attached = await client.send("Target.attachToTarget", { targetId, flatten: true })
-  if (typeof attached.sessionId !== "string") {
-    await client.close()
-    throw new CdpError("Target.attachToTarget did not return a sessionId.")
-  }
-  const page = createCdpPage(client, attached.sessionId)
-  await page.send("Page.enable", {})
-  await page.send("DOM.enable", {})
-  await page.send("CSS.enable", {})
-  await page.send("Runtime.enable", {})
   try {
-    await page.send("Network.enable", {})
-  } catch {
-    // Some minimal targets omit Network.enable; continue with core domains active.
+    const targetsRes = await client.send("Target.getTargets", {})
+    const infos = Array.isArray(targetsRes.targetInfos) ? targetsRes.targetInfos : []
+    let targetId: string | undefined
+    for (const info of infos) {
+      if (isRecord(info) && info.type === "page" && typeof info.targetId === "string") {
+        targetId = info.targetId
+        break
+      }
+    }
+    if (targetId === undefined) {
+      const created = await client.send("Target.createTarget", { url: "about:blank" })
+      if (typeof created.targetId !== "string") {
+        throw new CdpError("Unable to create a page target via CDP.")
+      }
+      targetId = created.targetId
+    }
+    const attached = await client.send("Target.attachToTarget", { targetId, flatten: true })
+    if (typeof attached.sessionId !== "string") {
+      throw new CdpError("Target.attachToTarget did not return a sessionId.")
+    }
+    const page = createCdpPage(client, attached.sessionId)
+    await page.send("Page.enable", {})
+    await page.send("DOM.enable", {})
+    await page.send("CSS.enable", {})
+    await page.send("Runtime.enable", {})
+    try {
+      await page.send("Network.enable", {})
+    } catch {
+      // Some minimal targets omit Network.enable; continue with core domains active.
+    }
+    return page
+  } catch (err) {
+    await client.close()
+    throw err
   }
-  return page
 }

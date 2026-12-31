@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Barrel runner for the deep async races, query/cache coherency, event-loop, and multi-tab SW/IDB verification suite.
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript, parseSourceFile } from "../../ast-utils"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { verifyEventLoop, type EventLoopFinding, type EventLoopFindingCode, type EventLoopOptions, type EventLoopReport } from "./event-loop"
 import { verifyPromiseGraph, type PromiseGraphFinding, type PromiseGraphFindingCode, type PromiseGraphOptions, type PromiseGraphReport } from "./promise-graph"
 import {
@@ -48,9 +49,12 @@ export type DeepConcurrencyFinding = QueryCacheFinding | EventLoopFinding | Prom
 export interface DeepConcurrencyOptions {
   readonly fileName?: string
   readonly sourceFile?: import("typescript").SourceFile
+  readonly astCache?: SharedAstCache
   readonly useSmt?: boolean
   readonly smtTimeoutMs?: number
   readonly z3Path?: string
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
   readonly usesShadowDom?: boolean
 }
 
@@ -91,7 +95,7 @@ const highestProofLevel = (reports: readonly { readonly proofLevel: ProofLevel }
 export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrencyOptions = {}): Promise<DeepConcurrencyReport> => {
   const ts = await loadTypeScript()
   const fileName = opts.fileName ?? "module.tsx"
-  const sf = opts.sourceFile ?? (ts !== undefined ? parseSourceFile(ts, fileName, source) : undefined)
+  const sf = opts.sourceFile ?? (ts !== undefined ? getCachedAst(ts, opts.astCache, fileName, source) : undefined)
 
   const [queryCache, eventLoop, promiseGraph, swMultitab] = await Promise.all([
     verifyQueryCache(source, {

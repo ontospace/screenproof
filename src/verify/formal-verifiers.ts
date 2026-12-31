@@ -6,6 +6,20 @@ import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache 
 import type { VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
 import { verifyCrossOrigin } from "./cross-origin/index"
+import {
+  AGENT_UI_CUE_RE,
+  hasCrossOriginCue,
+  hasHydrationCue,
+  hasProtoClobberCue,
+  hasReactSignal,
+  hasRenderCostCue,
+  hasSanitizerCue,
+  hasSignalApi,
+  isLensMigrationSource,
+  OCAP_CUE_RE,
+  REACT_CODE_TO_RULE,
+  TAINT_CUE_RE,
+} from "./formal-cues"
 import { isUiMachineSource } from "./harness"
 import { hasSsrCues, verifyHydration } from "./hydration/index"
 import { verifyStorageLensMigration } from "./lens/index"
@@ -13,7 +27,6 @@ import { verifyOcapConfinement } from "./ocap/index"
 import { runPool } from "./pool"
 import { verifyProtoClobber } from "./proto-clobber/index"
 import { verifyReactComponent } from "./react/index"
-import type { ReactFindingCode } from "./react/types"
 import { verifyRenderCostSource } from "./render-cost/index"
 import { verifySanitizerDominance } from "./sanitizer/index"
 import { verifySignalSource } from "./signals/index"
@@ -32,30 +45,16 @@ export interface FormalAuditOptions {
   readonly enabledRuleIds: ReadonlySet<string>
   readonly cache?: VcCache
   readonly skipSmt?: boolean
+  /** Skip only Bayleaf UI machine proving (step 11) while keeping SMT checks in other verifiers active. */
+  readonly skipProve?: boolean
   readonly allowedOrigins?: readonly string[]
   readonly signal?: AbortSignal
   /** Optional relative-file filter (e.g. from `--since <ref>`) restricting per-file reports while keeping full module graph. */
   readonly onlyFiles?: ReadonlySet<string>
   /** Optional shared AST cache across formal, auto-extract, and deep auditors. */
   readonly astCache?: SharedAstCache
-}
-
-const REACT_CODE_TO_RULE: Readonly<Record<ReactFindingCode, string>> = {
-  "hook-slot-conditional": "react/hook-order",
-  "hook-slot-aliased-conditional": "react/hook-order",
-  "opaque-hook-unmodeled": "react/hook-order",
-  "batched-lost-update": "react/lost-updates",
-  "missing-effect-dep": "react/effect-termination",
-  "async-unmount-race": "react/async-unmount-race",
-  "strictmode-resource-leak": "react/strict-mode-idempotency",
-  "effect-infinite-loop": "react/effect-termination",
-  "effect-cycle-unresolved": "react/effect-termination",
-  "use-ref-render-mutation": "react/ref-purity",
-  "sync-store-unstable-snapshot": "react/sync-external-store-stability",
-  "sync-store-opaque-selector": "react/sync-external-store-stability",
-  "missing-context-provider": "react/provider-key-composition",
-  "unstable-list-key": "react/provider-key-composition",
-  "dynamic-tree-boundary": "react/provider-key-composition",
+  /** Restrict execution to `"per-file"` or `"global"` passes for multi-core sharding (default `"all"`). */
+  readonly passMode?: "all" | "per-file" | "global"
 }
 
 const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
@@ -63,58 +62,11 @@ const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefin
 const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
   sev === "warn" || sev === "warning" || sev === "info" ? "warning" : sev === "inconclusive" ? "inconclusive" : "error"
 
-const hasReactSignal = (code: string): boolean =>
-  code.includes("useState") ||
-  code.includes("useEffect") ||
-  code.includes("useLayoutEffect") ||
-  code.includes("useRef") ||
-  code.includes("useSyncExternalStore") ||
-  code.includes("useContext") ||
-  code.includes("createContext")
-
-const hasSignalApi = (code: string): boolean =>
-  code.includes("createSignal") || code.includes("createMemo") || code.includes("createEffect") || code.includes("$state") || code.includes("$derived") || code.includes("signal(")
-
-const hasCrossOriginCue = (code: string): boolean =>
-  code.includes("postMessage") ||
-  code.includes('addEventListener("message"') ||
-  code.includes("addEventListener('message'") ||
-  code.includes("<iframe") ||
-  code.includes("window.open")
-
-const hasSanitizerCue = (code: string): boolean =>
-  code.includes("innerHTML") ||
-  code.includes("outerHTML") ||
-  code.includes("dangerouslySetInnerHTML") ||
-  code.includes("insertAdjacentHTML") ||
-  code.includes("document.write") ||
-  code.includes("DOMPurify") ||
-  code.includes("createPolicy") ||
-  code.includes("createContextualFragment")
-
-const hasHydrationCue = (code: string): boolean =>
-  code.includes("Date.now") ||
-  code.includes("new Date") ||
-  code.includes("Math.random") ||
-  code.includes("randomUUID") ||
-  code.includes("window.") ||
-  code.includes("document.") ||
-  code.includes("localStorage") ||
-  code.includes("<p") ||
-  code.includes("<button") ||
-  code.includes("<a ")
-
-const hasRenderCostCue = (code: string): boolean => code.includes(".map(") || code.includes(".Provider") || code.includes("React.memo") || code.includes("memo(")
-
-const isLensMigrationSource = (code: string): boolean =>
-  /\bexport\s+(?:const|function)\s+up\b/.test(code) &&
-  /\bexport\s+(?:const|function)\s+down\b/.test(code) &&
-  /\b(?:type|interface)\s+V1\b/.test(code) &&
-  /\b(?:type|interface)\s+V2\b/.test(code)
-
 /** Run all relevant formal AST/SMT/Bayleaf verifiers from `src/verify/*` against real project files. */
 export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<FormalAuditResult> => {
   const { project, enabledRuleIds, onlyFiles } = opts
+  const runPerFile = opts.passMode !== "global"
+  const runGlobal = opts.passMode !== "per-file"
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
   const trustBoundary: TrustBoundaryItem[] = []
@@ -137,7 +89,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   const getAst = (rel: string, code: string): import("typescript").SourceFile => getCachedAst(ts, astCache, rel, code)
 
   // 1. P11 Deep React AST/HIR verification
-  const reactRulesActive = [...enabledRuleIds].some((id) => id.startsWith("react/"))
+  const reactRulesActive = runPerFile && [...enabledRuleIds].some((id) => id.startsWith("react/"))
   if (reactRulesActive && tsxFiles.length > 0) {
     const candidates = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasReactSignal(f.code))
     let reactChecked = 0
@@ -194,10 +146,13 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 2. P21 Cross-origin postMessage NFA -> DFA refutation
-  if (enabledRuleIds.has("core/postmessage-sandbox")) {
+  if (runGlobal && enabledRuleIds.has("core/postmessage-sandbox")) {
     const coFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasCrossOriginCue(f.code))
     if (coFiles.length > 0) {
-      const report = await verifyCrossOrigin(coFiles, { allowedOrigins: opts.allowedOrigins ?? [] })
+      const report = await verifyCrossOrigin(
+        coFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+        { allowedOrigins: opts.allowedOrigins ?? [], ...(astCache instanceof Map ? { astCache } : {}) }
+      )
       coveredRuleIds.add("core/postmessage-sandbox")
       for (const f of report.findings) {
         findings.push({
@@ -221,8 +176,8 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 3. P23 Prototype pollution & DOM clobbering CFG guard dominance
-  if (enabledRuleIds.has("core/proto-clobber")) {
-    const pcFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && (f.code.includes("__proto__") || f.code.includes("Object.assign") || /\]\s*=[^=]/.test(f.code)))
+  if (runPerFile && enabledRuleIds.has("core/proto-clobber")) {
+    const pcFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasProtoClobberCue(f.code))
     if (pcFiles.length > 0) {
       const report = await verifyProtoClobber(
         pcFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
@@ -255,7 +210,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 4. P24a/P24b Sanitizer dominance & anti-mXSS
-  if (enabledRuleIds.has("core/sanitizer-safety") || enabledRuleIds.has("security/trusted-types")) {
+  if (runPerFile && (enabledRuleIds.has("core/sanitizer-safety") || enabledRuleIds.has("security/trusted-types"))) {
     const sanFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasSanitizerCue(f.code))
     if (sanFiles.length > 0) {
       const report = await verifySanitizerDominance(
@@ -280,53 +235,52 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 5. P19 Inter-procedural PII taint lattice
-  if (enabledRuleIds.has("security/pii-taint") && codeFiles.length > 0) {
-    const report = await verifyTaintHygiene(
-      codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-      { astCache }
-    )
+  if (runGlobal && enabledRuleIds.has("security/pii-taint") && codeFiles.length > 0) {
+    const taintFiles = codeFiles.filter((f) => TAINT_CUE_RE.test(f.code))
     coveredRuleIds.add("security/pii-taint")
-    for (const f of report.findings) {
-      const filePart = f.location.split(":")[0] ?? ""
-      if (!shouldIncludeFile(filePart, onlyFiles)) continue
-      findings.push({ severity: mapSeverity(f.severity), code: "security/pii-taint", location: f.location, message: f.message, level: report.proofLevel })
-    }
-    if (report.ok && report.findings.length === 0) {
-      proved.push({
-        subject: "security/pii-taint",
-        property: `Inter-procedural taint lattice (${codeFiles.length} file(s))`,
-        level: report.proofLevel,
-        detail: "Verified via src/verify/taint.",
-      })
+    if (taintFiles.length > 0) {
+      const report = await verifyTaintHygiene(
+        taintFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+        { astCache }
+      )
+      for (const f of report.findings) {
+        if (!shouldIncludeFile(f.location.split(":")[0] ?? "", onlyFiles)) continue
+        findings.push({ severity: mapSeverity(f.severity), code: "security/pii-taint", location: f.location, message: f.message, level: report.proofLevel })
+      }
+      if (report.ok && report.findings.length === 0) {
+        proved.push({
+          subject: "security/pii-taint",
+          property: `Inter-procedural taint lattice (${taintFiles.length} file(s))`,
+          level: report.proofLevel,
+          detail: "Verified via src/verify/taint.",
+        })
+      }
     }
   }
 
   // 6. P25 Transitive oCap confinement
-  if (enabledRuleIds.has("security/ocap") && codeFiles.length > 0) {
-    const entry = codeFiles.find((f) => /^(?:src\/)?(?:main|index)\.[tj]sx?$/.test(f.path))?.path ?? codeFiles[0]!.path
-    const report = await verifyOcapConfinement(
-      codeFiles.map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) })),
-      entry,
-      { allowed: [], astCache }
-    )
+  if (runGlobal && enabledRuleIds.has("security/ocap") && codeFiles.length > 0) {
     coveredRuleIds.add("security/ocap")
-    for (const f of report.findings) {
-      const filePart = f.location.split(":")[0] ?? ""
-      if (!shouldIncludeFile(filePart, onlyFiles)) continue
-      findings.push({
-        severity: mapSeverity(f.severity === "error" ? "warn" : f.severity),
-        code: "security/ocap",
-        location: f.location,
-        message: f.message,
-        level: report.proofLevel,
-      })
+    if (codeFiles.some((f) => OCAP_CUE_RE.test(f.code))) {
+      const entry = codeFiles.find((f) => /^(?:src\/)?(?:main|index)\.[tj]sx?$/.test(f.path))?.path ?? codeFiles[0]!.path
+      const report = await verifyOcapConfinement(codeFiles, entry, { allowed: [], astCache })
+      for (const f of report.findings) {
+        if (!shouldIncludeFile(f.location.split(":")[0] ?? "", onlyFiles)) continue
+        findings.push({
+          severity: mapSeverity(f.severity === "error" ? "warn" : f.severity),
+          code: "security/ocap",
+          location: f.location,
+          message: f.message,
+          level: report.proofLevel,
+        })
+      }
     }
   }
 
   // 7. P28 Hydration determinism (honest static-ir-proved)
-  if (enabledRuleIds.has("core/hydration-proof") && tsxFiles.length > 0) {
-    const projectHasSsr = codeFiles.some((f) => hasSsrCues(f.code))
-    const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasHydrationCue(f.code))
+  if (runPerFile && enabledRuleIds.has("core/hydration-proof") && tsxFiles.length > 0) {
+    const projectHasSsr = project.hasSsr === true || codeFiles.some((f) => hasSsrCues(f.code))
+    const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasHydrationCue(f.code, projectHasSsr || hasSsrCues(f.code)))
     if (hydFiles.length > 0) {
       coveredRuleIds.add("core/hydration-proof")
       let hydOk = true
@@ -357,7 +311,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 8. P29 SignalProof extraction & graph verification
-  if (enabledRuleIds.has("core/signal-proof")) {
+  if (runPerFile && enabledRuleIds.has("core/signal-proof")) {
     const sigFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasSignalApi(f.code))
     if (sigFiles.length > 0) {
       coveredRuleIds.add("core/signal-proof")
@@ -389,7 +343,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 9. P32 Render cost AST
-  if (enabledRuleIds.has("performance/dom-cardinality")) {
+  if (runPerFile && enabledRuleIds.has("performance/dom-cardinality")) {
     const rcFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasRenderCostCue(f.code))
     if (rcFiles.length > 0) {
       coveredRuleIds.add("performance/dom-cardinality")
@@ -409,8 +363,8 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 10. P27 Agentic UI AST extraction
-  if ([...enabledRuleIds].some((id) => id.startsWith("agentic/"))) {
-    const agentFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles))
+  if (runGlobal && [...enabledRuleIds].some((id) => id.startsWith("agentic/"))) {
+    const agentFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && AGENT_UI_CUE_RE.test(f.code))
     if (agentFiles.length > 0) {
       const report = await verifyAgentUiSource(
         agentFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
@@ -433,8 +387,8 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 11. Auto-discovered Bayleaf UI machines & bidirectional storage lenses (skipped on --profile fast)
-  if (opts.skipSmt !== true) {
-    const machineCandidates = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isUiMachineSource(f.code))
+  if (runPerFile && opts.skipSmt !== true) {
+    const machineCandidates = opts.skipProve === true ? [] : codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isUiMachineSource(f.code))
     if (machineCandidates.length > 0) {
       const results = await runPool(
         machineCandidates,

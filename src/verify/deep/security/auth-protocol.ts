@@ -86,7 +86,7 @@ const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourc
   let loc = `${src.path}:1`
   const findStateNode = (n: TsNode): void => {
     if (loc !== `${src.path}:1`) return
-    if (ts.isCallExpression(n) && n.getText(sf).includes('"state"')) loc = `${src.path}:${lineAt(sf, n)}`
+    if (ts.isCallExpression(n) && n.arguments.some((a) => ts.isStringLiteralLike(a) && a.text === "state")) loc = `${src.path}:${lineAt(sf, n)}`
     else ts.forEachChild(n, findStateNode)
   }
   findStateNode(sf)
@@ -136,12 +136,8 @@ const analyzePkce = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, co
     const plainMethod = /code_challenge_method["']?\s*[,=:]\s*["']?plain/i.test(code)
     const hasS256 = /code_challenge_method["']?\s*[,=:]\s*["']?S256/i.test(code)
     let loc = `${src.path}:1`
-    const findNode = (n: TsNode): void => {
-      if (loc !== `${src.path}:1`) return
-      if (n.getText(sf).includes("response_type")) loc = `${src.path}:${lineAt(sf, n)}`
-      ts.forEachChild(n, findNode)
-    }
-    findNode(sf)
+    const rtIdx = code.indexOf("response_type")
+    if (rtIdx >= 0) loc = `${src.path}:${sf.getLineAndCharacterOfPosition(rtIdx).line + 1}`
 
     facts.push({
       id: `pkce:${src.path}`,
@@ -167,14 +163,8 @@ const analyzePkce = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, co
   const leakInWildcardPm = /postMessage\s*\([^)]*code_verifier[^)]*,\s*["']\*["']\s*\)/.test(code)
   if (leakInUrl || leakInWildcardPm) {
     let leakLoc = `${src.path}:1`
-    const findLeak = (n: TsNode): void => {
-      if (leakLoc !== `${src.path}:1`) return
-      if (ts.isCallExpression(n) && n.getText(sf).includes("code_verifier")) leakLoc = `${src.path}:${lineAt(sf, n)}`
-      else if (ts.isStringLiteral(n) && n.text.includes("code_verifier=")) leakLoc = `${src.path}:${lineAt(sf, n)}`
-      else if (ts.isBinaryExpression(n) && n.getText(sf).includes("code_verifier")) leakLoc = `${src.path}:${lineAt(sf, n)}`
-      else ts.forEachChild(n, findLeak)
-    }
-    findLeak(sf)
+    const cvIdx = code.indexOf("code_verifier")
+    if (cvIdx >= 0) leakLoc = `${src.path}:${sf.getLineAndCharacterOfPosition(cvIdx).line + 1}`
     facts.push({
       id: `verifier-leak:${src.path}`,
       location: leakLoc,
@@ -340,12 +330,25 @@ const analyzeWebAuthn = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile
   }
 }
 
+const detectMultiIdpApp = (sources: readonly AuthProtocolSource[]): boolean => {
+  const seenProviders = new Set<string>()
+  const providers = ["google", "github", "okta", "azure", "auth0"]
+  for (const s of sources) {
+    if (MULTI_IDP_RE.test(s.code)) return true
+    const lower = s.code.toLowerCase()
+    for (const p of providers) {
+      if (lower.includes(p)) seenProviders.add(p)
+    }
+    if (seenProviders.size >= 2) return true
+  }
+  return false
+}
+
 /** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with static AST/pattern guard checks and attack traces. */
 export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], _options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const allCode = sources.map((s) => s.code).join("\n")
-  const multiIdpApp = MULTI_IDP_RE.test(allCode)
+  const multiIdpApp = detectMultiIdpApp(sources)
   const facts: ProtocolCheckFact[] = []
 
   for (const src of sources) {

@@ -179,6 +179,20 @@ export const checkWeakBisimulation = (surfaceA: PlasticityLts, surfaceB: Plastic
     ...new Set([...[...modelA.recoveryActions].filter((a) => !modelB.recoveryActions.has(a)), ...[...modelB.recoveryActions].filter((a) => !modelA.recoveryActions.has(a))]),
   ].sort()
 
+  if ((modelA.count === 0) !== (modelB.count === 0)) {
+    return {
+      ok: false,
+      equivalent: false,
+      surfaceA: surfaceA.id,
+      surfaceB: surfaceB.id,
+      partitionCount: 0,
+      missingInB,
+      missingInA,
+      recoveryMismatch,
+      reason: "One surface has no reachable states while the other is non-empty.",
+    }
+  }
+
   // Initial partition: optionally separate recovery targets from non-recovery states.
   const partition = new Int32Array(total)
   if (preserveRecovery) {

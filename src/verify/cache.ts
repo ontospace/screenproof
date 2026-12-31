@@ -11,6 +11,8 @@ export interface VcCacheKey {
   readonly timeoutMs: number
   readonly seed: number
   readonly queryDigest: string
+  readonly rlimit?: number
+  readonly skipVacuityCheck?: boolean
 }
 
 /** Stored outcome for a single cached verification condition. */
@@ -60,6 +62,8 @@ export const computeVcCacheKey = (key: VcCacheKey): string => {
   hash.update(key.logic).update("\0")
   hash.update(String(key.timeoutMs)).update("\0")
   hash.update(String(key.seed)).update("\0")
+  hash.update(String(key.rlimit ?? 0)).update("\0")
+  hash.update(key.skipVacuityCheck ? "1" : "0").update("\0")
   hash.update(key.queryDigest)
   return hash.digest("hex")
 }
@@ -98,7 +102,7 @@ const writeDiskEntry = (diskDir: string, id: string, entry: VcCacheEntry): void 
 
 /**
  * Create a content-addressed VC cache backed by an in-memory LRU map and optional disk directory.
- * Keys strictly include `(solverVersionTag, logic, timeoutMs, seed, queryDigest)`.
+ * Keys strictly include `(solverVersionTag, logic, timeoutMs, seed, rlimit, skipVacuityCheck, queryDigest)`.
  */
 export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
   const diskDir = opts.diskDir ?? (opts.repoRoot !== undefined ? resolveDefaultVcCacheDir(opts.repoRoot) : undefined)
