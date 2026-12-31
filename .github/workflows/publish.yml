@@ -81,7 +81,7 @@ jobs:
           if-no-files-found: error
       - name: Dry-run publish to npm
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
-        run: npm publish "${{ steps.pack.outputs.tgz }}" --dry-run --access public
+        run: npm publish "./${{ steps.pack.outputs.tgz }}" --dry-run --access public
       - name: Publish to npm (OIDC trusted publishing)
         if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
-        run: npm publish "${{ steps.pack.outputs.tgz }}" --provenance --access public
+        run: npm publish "./${{ steps.pack.outputs.tgz }}" --provenance --access public
