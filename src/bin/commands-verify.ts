@@ -343,24 +343,25 @@ export const runProveCommand = async (cli: ParsedCli, callerSignal: AbortSignal)
     const timeoutMs = cli.maxDuration ?? 10_000
     const vcCache = resolveCache(cli, scan.rootDir)
 
-    const poolResults = await runPool(
-      candidates,
-      async (absFile, _idx, sig) => {
-        if (sig.aborted) return { rel: isSingleFile ? target : relative(scan.rootDir, absFile), skipped: true as const }
-        const rel = isSingleFile ? target : relative(scan.rootDir, absFile)
-        const res = await proveUiMachineSource(readFileSync(absFile, "utf8"), {
-          fileName: rel,
-          timeoutMs,
-          ...(vcCache !== undefined ? { cache: vcCache } : {}),
-          ...(cli.seed !== undefined ? { seed: cli.seed } : {}),
-          signal: sig,
-        })
-        return { rel, skipped: false as const, res }
-      },
-      { signal: deadline.signal }
-    )
-
-    if (callerSignal.aborted) return EXIT_CANCELLED
+    const runOne = async (absFile: string, _idx: number, sig: AbortSignal) => {
+      const rel = isSingleFile ? target : relative(scan.rootDir, absFile)
+      if (sig.aborted) return { rel, skipped: true as const }
+      const res = await proveUiMachineSource(readFileSync(absFile, "utf8"), {
+        fileName: rel,
+        timeoutMs,
+        ...(vcCache ? { cache: vcCache } : {}),
+        ...(cli.seed !== undefined ? { seed: cli.seed } : {}),
+        signal: sig,
+      })
+      return { rel, skipped: false as const, res }
+    }
+    const poolResults = await runPool(candidates, runOne, { signal: deadline.signal }).catch((err: unknown) => {
+      if (callerSignal.aborted) return "cancelled" as const
+      if (!deadline.signal.aborted) throw err
+      findings.push({ severity: "inconclusive", code: "cap/max-duration", location: target, message: "Proof run hit --max-duration cap." })
+      return []
+    })
+    if (poolResults === "cancelled" || callerSignal.aborted) return EXIT_CANCELLED
     for (const item of poolResults) {
       if (item.skipped) {
         findings.push({ severity: "inconclusive", code: "cap/max-duration", location: target, message: "Proof run hit --max-duration cap." })
