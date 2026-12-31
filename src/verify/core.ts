@@ -3,6 +3,7 @@ import type { EngineProviders } from "../kernel/runner"
 import type { EngineReceipt, ProofLevel } from "../receipt"
 import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"
 import { createVcCache, type VcCache } from "./cache"
+import { findConcreteMachineCounterexample, sanitizeSolverCounterexample } from "./counterexample-human"
 import { emitDafnyFromHir } from "./emitter"
 import { lowerTypeScriptToHir, type HirModule } from "./hir"
 import { getZ3Version, runZ3Smt2 } from "./smt"
@@ -169,14 +170,19 @@ export const proveUiMachineSource = async (source: string, opts: ProveUiMachineO
     }
   }
   const mappedStatus = proof.status === "sat" ? "refuted" : proof.status === "timeout" ? "timeout" : proof.status === "unavailable" ? "unavailable" : "unknown"
+  const humanCe = mappedStatus === "refuted" ? findConcreteMachineCounterexample(hir) : undefined
+  const fallbackCe = sanitizeSolverCounterexample(proof.counterexample)
+  const cleanReason =
+    humanCe !== undefined ? humanCe.summary : mappedStatus === "refuted" ? "Invariant violation found by Bayleaf." : (sanitizeSolverCounterexample(proof.reason) ?? proof.reason)
+  const cleanCe = humanCe !== undefined ? humanCe.trace : fallbackCe
   return {
     ok: false,
     status: mappedStatus,
     level: "unverified",
     hir,
     dfy: emitted.dfy,
-    ...(proof.counterexample !== undefined ? { counterexample: proof.counterexample } : {}),
-    ...(proof.reason !== undefined ? { reason: proof.reason } : {}),
+    ...(cleanCe !== undefined ? { counterexample: cleanCe } : {}),
+    ...(cleanReason !== undefined ? { reason: cleanReason } : {}),
     ...(proof.backendUsed !== undefined ? { backendUsed: proof.backendUsed } : {}),
     cached: proof.cached ?? false,
     unsupported: [],

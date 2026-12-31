@@ -411,11 +411,12 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
             detail: `Auto-discovered and proved via Bayleaf (${res.backendUsed ?? "auto"}).`,
           })
         } else if (res.status === "refuted" || res.status === "vacuous") {
+          const cleanMsg = res.reason ?? `Proof ${res.status}.`
           findings.push({
             severity: "error",
             code: "prove/refuted",
             location: path,
-            message: res.reason ?? `Proof ${res.status}.`,
+            message: cleanMsg,
             ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
           })
         } else {

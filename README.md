@@ -12,9 +12,13 @@
   Prove UI invariants with <a href="https://github.com/ontospace/bayleaf">Bayleaf</a>, model checking, and static analysis across React, Expo, Effect UI, Exact, and plain TypeScript.
 </p>
 
-## Why Bayleaf
+## How it works
 
-Screenproof runs its formal UI machine proofs on **Bayleaf**, our fast Rust-native Dafny verification engine (with `@ontoapp/bayleaf` WASM support when a native binary isn't installed). Flat-export UI machines (`init`, `update`, `invariant`) compile straight from TypeScript AST to SSA-HIR to Dafny and prove inside Bayleaf with zero `.NET` runtime and zero `lsc` setup. Every proof emits a verifiable receipt, and every violation returns a concrete counterexample.
+Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX code, state machines, routes, CSS, and async flows, then checks every reachable state or range inside those models and emits a concrete, human- and agent-readable counterexample when a property fails.
+
+For UI state machines, Screenproof compiles TypeScript straight to Dafny and verifies it with **Bayleaf**, our super-fast Dafny prover. Across the rest of your frontend, Screenproof runs inter-component cycle analysis, bounded model checking, symbolic CSS checks, data-flow analysis, and optional live browser verification.
+
+Every finding includes a clear explanation, source location, and actionable fix. See [Proof levels](./docs/proof-levels.md) and [Deep verification](./docs/deep-verification.md) for what each engine proves and what stays outside its trust boundary.
 
 ## Install
 
@@ -54,94 +58,75 @@ Standalone step aliases (`screenproof prove`, `screenproof fuzz`, `screenproof c
 
 With npm, replace `bunx` with `npx`.
 
-## Heisenbugs linters miss (caught by formal verification)
+## Heisenbugs linters miss
 
-TypeScript and standard linters pass every snippet below. Run `bunx screenproof check example-bugs/` to reproduce every finding and counterexample against the curated suite in [example-bugs/README.md](./example-bugs/README.md).
+Every file below compiles cleanly with TypeScript and passes standard lint rules (`react-hooks/exhaustive-deps` included). Run `bunx screenproof check example-bugs/` to reproduce every finding against the curated suite in [example-bugs/README.md](./example-bugs/README.md).
 
-**React (`react/EffectLoop.tsx`)** passes `react-hooks/exhaustive-deps`, then re-renders forever:
-
-```tsx
-useEffect(() => {
-  setCount(count + 1)
-}, [count])
-```
+**React (`react/SearchPage.tsx` + `react/FilterBar.tsx`)** looks clean in each file separately, yet `setFilters({ ...next })` breaks `Object.is` bailout across components and loops forever:
 
 ```text
-react/EffectLoop.tsx
-  error [react/effect-termination]:11 Effect updates dependency "count" unconditionally, creating a non-terminating re-render cycle (count -> count).
-    ┌─ trace
-    │ counterexample: k=8: count=0 -> count=1 -> count=2 -> count=3 -> count=4 -> count=5 -> count=6 -> count=7
-    └─
+react/FilterBar.tsx
+  error [deep/react/react-tree-ping-pong-divergence]:18 Inter-component render/effect ping-pong cycle detected across [SearchPage -> FilterBar]: fresh object/array/closure allocation breaks Object.is bailout every commit.
+    help: Derive the synchronized value during render instead of bouncing updates via `useEffect`.
 ```
 
-**Expo / React Native (`expo/FeedRefresh.tsx`)** sets state after an unmounted fetch and leaks duplicate requests in StrictMode:
-
-```tsx
-useEffect(() => {
-  fetch(`https://api.example.com/feed/${encodeURIComponent(topic)}`)
-    .then((res) => res.json() as Promise<readonly FeedItem[]>)
-    .then((rows) => {
-      setItems(rows)
-    })
-}, [topic])
-```
+**React 19 (`react/ConcurrentFeed.tsx`)** uses an index-based `useOptimistic` reducer that clobbers the wrong item when a concurrent delete shifts array positions:
 
 ```text
-expo/FeedRefresh.tsx
-  error [react/strict-mode-idempotency]:17 Effect acquires inFlightFetches (fetch) without matching teardown; StrictMode double-mount leaks duplicate resources.
+react/ConcurrentFeed.tsx
+  error [deep/react/concurrent-optimistic-rollback-clobber]:19 useOptimistic reducer uses index-based updates that do not commute with concurrent deletion/insertion (rollback clobber risk).
     ┌─ trace
-    │ counterexample: StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=fetch x2
+    │ counterexample: deleteAt(0) before replaceAt(1) shifts target index 1 -> 0; replaceAt(1) clobbers wrong/missing item
     └─
-  error [react/async-unmount-race]:20 Setter "setItems" after then at line 17 is not guarded by a cancelled/AbortController check with effect cleanup.
+    help: Use `useOptimistic` or key rollbacks by mutation ID instead of overwriting full state.
+```
+
+**Expo / React Native (`expo/OfflineCartSync.tsx` + `expo/AccountSheet.tsx`)** catches an optimistic wholesale `ctx.prev` rollback that erases a concurrent committed mutation, plus a cross-component `useState` leak across `selectedUserId` changes:
+
+```text
+expo/AccountSheet.tsx
+  error [deep/react/identity-leak-missing-key]:14 Missing key={selectedUserId} along [AccountSheet -> MemberTabs -> NotesDraft]: NotesDraft.useState(initialNote) retains stale "draft" state across identity changes.
     ┌─ trace
-    │ counterexample: mount -> start then@17 -> unmount -> resolve -> setItems(...) executes on unmounted component
+    │ counterexample: Mount(selectedUserId="alice") -> edit "draft" -> prop change selectedUserId="bob": reused fiber keeps alice's state instead of fresh bob mount (missing key={selectedUserId} at expo/AccountSheet.tsx:14).
+    └─
+
+expo/OfflineCartSync.tsx
+  error [deep/concurrency/optimistic-wholesale-rollback]:20 useMutation restores wholesale snapshot on error, erasing concurrent committed mutations.
+    ┌─ trace
+    │ counterexample: M1 onMutate -> M2 commit -> M1 500 rollback erases M2
     └─
 ```
 
-**Effect UI (`effect/PaymentRuntime.ts`)** drops a `Layer` wiring and skips in-flight cancellation for `switch` commands:
-
-```ts
-export const saveProfile = Command.Service({ id: "save-profile", concurrency: "switch" })
-
-export const runCheckout = (cents: number): Promise<void> =>
-  Effect.runPromise(
-    Effect.gen(function* () {
-      const gateway = yield* PaymentGateway
-      yield* gateway.charge(cents)
-    })
-  )
-```
+**Effect UI (`effect/PaymentRuntime.ts` + `effect/InfiniteFeed.ts`)** catches an uncancelled `switch` race, a missing `Layer` dependency, stale page mixing after filter changes, and an incomplete stream revocation lifecycle:
 
 ```text
 effect/PaymentRuntime.ts
   warn [effect/missing-layer-dependency]:24 Effect service "PaymentGateway" is yielded before a run boundary with no matching Layer/provideService in "effect/PaymentRuntime.ts".
 
 effect/PaymentRuntime.ts:save-profile
-  error [screenproof/effect-command-switch-race] Command.Service "save-profile" (switch) violated concurrency invariant: Invariant violated after "http:cmd1_commit"..
+  error [screenproof/effect-command-switch-race] Command.Service "save-profile" (switch) has a race condition: an older in-flight request can finish after a newer request and overwrite the latest state (cancel previous request on switch).
+
+effect/InfiniteFeed.ts:activity-feed
+  error [screenproof/effect-infinite-page-reset-race] InfiniteService "activity-feed" can display stale pages from a previous filter after the filter changes.
 ```
 
-**Exact (`exact/TabSelection.ts`)** looks clean until `open` -> `selectNext` -> `close` leaves `selected >= count`. **Bayleaf** refutes the invariant directly:
-
-```ts
-if (msg.kind === "close") {
-  const nextCount = state.count > 1 ? state.count - 1 : 1
-  return { state: { count: nextCount, selected: state.selected } }
-}
-export const invariant = (state: State): boolean => state.count >= 1 && state.selected >= 0 && state.selected < state.count
-```
+**Exact (`exact/TabSelection.ts` + `exact/EscrowLedger.ts`)** uses Bayleaf to refute multi-step state-machine invariants and prints the shortest concrete trace:
 
 ```text
 exact/TabSelection.ts
-  error [prove/refuted] Counterexample:
-  _module.Msg.Msg_close = DafnyDt!val!1
-  v_10__0 = DafnyDt!val!1
-  _module.Msg.Msg_selectNext = DafnyDt!val!2
-  v_9__0 = DafnyDt!val!4
-  _module.Msg.Msg_open = DafnyDt!val!0
-  poly!5 = true
+  error [prove/refuted] Invariant violated after message "close" (refuted by Bayleaf).
+    ┌─ trace
+    │ counterexample: Start { count: 1, selected: 0 } -> open -> { count: 2, selected: 0 } -> selectNext -> { count: 2, selected: 1 } -> close -> { count: 1, selected: 1 } (invariant violated)
+    └─
+
+exact/EscrowLedger.ts
+  error [prove/refuted] Invariant violated after message "release(amount: 5)" (refuted by Bayleaf).
+    ┌─ trace
+    │ counterexample: Start { available: 100, reserved: 0, spent: 0, limit: 100 } -> reserve(amount: 1) -> { available: 99, reserved: 1, spent: 0, limit: 100 } -> release(amount: 5) -> { available: 104, reserved: -4, spent: 0, limit: 100 } (invariant violated)
+    └─
 ```
 
-**Plain TypeScript (`typescript/OriginBridge.ts`, `ProtoMerge.ts`, `ScrollJank.ts`, `CheckoutMath.ts`)** catches spoofable `postMessage` origin guards via NFA-to-DFA compilation, incomplete prototype-pollution guards, loop-carried forced reflow exceeding the 16.67ms frame budget, and negative checkout totals:
+**Plain TypeScript (`typescript/`)** synthesizes spoofable `postMessage` origins, proves CSS stacking-context occlusion across responsive viewports, catches multi-tenant logout leaks, and finds exception-path resource leaks:
 
 ```text
 typescript/OriginBridge.ts
@@ -150,22 +135,22 @@ typescript/OriginBridge.ts
     │ counterexample: Spoofable origin: https://app.example.com.attacker.test
     └─
 
-typescript/ProtoMerge.ts
-  error [core/proto-clobber]:8 Dynamic write "target[key] = ..." lacks dominating guard excluding constructor, prototype.
-
-typescript/ScrollJank.ts
-  error [deep/jank/frame-budget-exceeded]:17 Frame budget exceeded in "scroll:onScroll": at N=47 items, projected frame = 16.95ms > 16.67ms (script=0.5ms, reflow=16.45ms, paint=0ms).
-
-typescript/CheckoutMath.ts
-  error [deep/systems/financial-negative-total]:7 Pricing function 'calculateTotal' can produce a negative total under valid discounts.
+typescript/ResponsiveHeader.tsx
+  error [deep/systems/css-stacking-context-occlusion]:12 Overlay div.dropdown.absolute (z-index: 50) is trapped in stacking context div.will-change-transform.relative (will-change: transform) and occluded by header.sticky.top-0 (z-index: 10).
     ┌─ trace
-    │ counterexample: subtotal=0.0, couponAmount=1.0, discountPct=0.0
+    │ counterexample: vw=320, vh=480, fontScale=1
     └─
+
+typescript/WorkspaceSwitchLeak.ts
+  error [deep/security/tenant-purge/uncleared-state]:7 State cell 'tenantDocs' (module-let) is neither cleared on all reset paths nor keyed by tenant/org/user ID.
+
+typescript/MediaPreviewLeak.ts
+  error [deep/systems/resource-leak-early-return]:8 objectURL 'url' acquired at line 8 leaks: early return at line 10 skips release
 ```
 
 ### Pair with ESLint or Oxlint
 
-Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor and linter while the CLI runs Bayleaf, model-checking, automata, data-flow, and browser engines.
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor and linter while the CLI runs Bayleaf, model checking, automata, data-flow, and browser engines.
 
 ```ts
 import { withScreenproof } from "@ontoapp/screenproof/eslint"
@@ -176,30 +161,6 @@ export default withScreenproof({
 ```
 
 See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for ESLint 9 flat configs, Oxlint presets, and peer requirements.
-
-## How formal verification of UI works
-
-Linters inspect one syntax pattern at a time. Unit and E2E tests check a small sample of paths, viewports, and timings. Screenproof extracts a model from your TypeScript/TSX ASTs, reducers, routes, CSS, locale catalogs, and optional JSON specs, checks every reachable state or range inside that model, and emits a concrete counterexample when a property fails.
-
-Every claim in a `VerificationReceipt` carries an exact proof level (and `inconclusive` appears as a finding severity when a solver times out, is missing, or hits a cap):
-
-| Level                   | What it guarantees                                                                   | What it does not cover                                               |
-| ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
-| `smt-proved`            | Holds for all inputs in the modeled subset, verified by Bayleaf                      | Unmodeled code, native browser rendering, external APIs              |
-| `interval-proved`       | Numeric bounds hold over full intervals (contrast, touch targets, viewport ranges)   | Rendered pixels outside the supplied snapshot or CSS model           |
-| `model-checked`         | Holds across every reachable state in the modeled statechart, graph, or protocol     | States or transitions omitted from the model                         |
-| `bounded-model-checked` | Holds up to the configured step, depth, or interleaving bound                        | Failures needing longer sequences or more concurrent events          |
-| `static-ir-proved`      | Verified structurally over parsed AST, HIR, or ViewIR                                | Dynamic behavior hidden behind runtime indirection or remote imports |
-| `ast-pattern`           | Matched a concrete syntax pattern in source, HTML, or JSX (for example JSX audits)   | Full data-flow or semantic equivalence                               |
-| `property-checked`      | No failure found across the reported fuzz `runs` and `seed`                          | Unsampled message sequences or states                                |
-| `certifying-runtime`    | The executed output passed a runtime predicate check                                 | Unexecuted inputs or branches                                        |
-| `runtime-monitored`     | Observed dispatches preserved `invariant` at runtime                                 | Transitions that did not execute                                     |
-| `oracle-checked`        | Inspected live DOM snapshots or browser telemetry passed the oracle check            | Unvisited routes, dynamic states, or unseen viewport sizes           |
-| `inconclusive` (status) | Finding severity emitted when a solver is missing, times out, or hits a resource cap | Not a pass; fails with exit code `3` when `--strict` is set          |
-
-Internal note: Bayleaf handles Dafny UI machine proofs directly (via native binary or `@ontoapp/bayleaf` WASM). Standalone Z3 is used only under the hood for linear arithmetic, frame-budget, and financial bounded model checks.
-
-Static proofs do not execute Blink, WebKit, or Gecko layout engines, remote APIs, or product copy. Every receipt lists those gaps in `receipt.trustBoundary`. Pair `screenproof check` and `screenproof prove` with `screenproof crawl` for live browser pixels and telemetry. See [Proof levels](./docs/proof-levels.md) and [Deep verification](./docs/deep-verification.md).
 
 ## Common recipes
 
@@ -318,18 +279,3 @@ In addition to the 50 plugin rules, `screenproof rules --profile all` lists all 
 - [Deep verification](./docs/deep-verification.md)
 - [Bundler integration](./docs/bundler.md)
 - [Config and presets](./docs/config-and-presets.md)
-- [Plugins and rules](./docs/plugins-and-rules.md)
-- [CLI reference](./docs/cli-reference.md)
-- [Browser oracle](./docs/browser-oracle.md)
-- [ESLint and Oxlint](./docs/eslint-and-oxlint.md)
-- [React](./docs/react.md)
-- [Expo and React Native](./docs/expo.md)
-- [Effect UI](./docs/effect-ui.md)
-- [Exact contracts](./docs/exact.md)
-- [Proof levels](./docs/proof-levels.md)
-- [CI and release](./docs/ci-and-release.md)
-- [AGENTS.md](./AGENTS.md)
-
-## License
-
-MIT. See [LICENSE](./LICENSE).

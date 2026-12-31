@@ -81,7 +81,7 @@ const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDia
         diag(
           "screenproof/effect-infinite-page-reset-race",
           q.id,
-          `InfiniteService "${q.id}" mixes stale page data across filter change (${race.reason ?? "race violated"}).`,
+          `InfiniteService "${q.id}" can display stale pages from a previous filter after the filter changes.`,
           "bounded-model-checked",
           race.replayToken
         )
@@ -189,11 +189,17 @@ const verifyCommands = (
     const race = exploreRaces<CmdState>({ init: () => ({ active: 0, committed: [], staleOverwrite: false }), operations: ops, maxInterleavings, invariant })
     raceReports[`command:${cmd.id}`] = race as RaceReport<unknown>
     if (race.status === "violated") {
+      const detail =
+        cmd.concurrency === "switch"
+          ? "an older in-flight request can finish after a newer request and overwrite the latest state (cancel previous request on switch)."
+          : cmd.concurrency === "queue"
+            ? "a second command can commit before the first command finishes (serialize execution in queue mode)."
+            : "two overlapping commands can run at the same time (track active flight state to drop duplicates)."
       diagnostics.push(
         diag(
           `screenproof/effect-command-${cmd.concurrency}-race`,
           cmd.id,
-          `Command.Service "${cmd.id}" (${cmd.concurrency}) violated concurrency invariant: ${race.reason ?? "race"}.`,
+          `Command.Service "${cmd.id}" (${cmd.concurrency}) has a race condition: ${detail}`,
           "bounded-model-checked",
           race.replayToken
         )
@@ -289,7 +295,7 @@ const verifyRetries = (
         diag(
           "screenproof/effect-layer-merge-interleaving",
           r.id,
-          `Layer.mergeAll interleaving conflict in "${r.id}": ${race.reason ?? "order-dependent state mutation"}.`,
+          `Layer.mergeAll in "${r.id}" depends on initialization order because multiple layers mutate shared state.`,
           "bounded-model-checked",
           race.replayToken
         )

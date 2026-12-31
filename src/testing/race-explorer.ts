@@ -197,7 +197,7 @@ const replayTrace = <S>(opMap: ReadonlyMap<string, RaceOperation<S>>, options: R
         pruned: 0,
         trace: steps,
         finalState: state,
-        reason: `Invariant violated after "${op.channel}:${op.id}".`,
+        reason: `Invariant violated after ${op.label ?? op.id.replaceAll("_", " ")}.`,
         replayToken: token,
       }
     }
@@ -320,7 +320,7 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
         pruned,
         trace,
         finalState: state,
-        reason: last !== undefined ? `Invariant violated after "${last.label}".` : "Invariant violated on initial state.",
+        reason: last !== undefined ? `Invariant violated after ${last.label.replace(/^[a-z]+:/, "").replaceAll("_", " ")}.` : "Invariant violated on initial state.",
         replayToken: token,
       }
       return
