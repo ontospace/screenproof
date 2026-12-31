@@ -55,8 +55,6 @@ export {
   unregisterFrameworkPlugin,
 } from "./registry"
 export type {
-  FrameworkCatalogRule,
-  FrameworkCatalogRuleTuple,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,

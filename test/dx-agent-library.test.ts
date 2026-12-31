@@ -37,21 +37,19 @@ afterEach(() => {
 })
 
 describe("framework detection and SSR scope", () => {
-  test("detects frontend/backend frameworks, library mode, and excludes static Astro + backend from hasSsr", () => {
+  test("detects frontend/backend frameworks, library mode, and excludes static Astro + backend from capabilities.ssr", () => {
     const astroStatic = makeTempDir()
     writeFileSync(join(astroStatic, "package.json"), JSON.stringify({ dependencies: { astro: "^5.0.0" } }), "utf8")
     writeFileSync(join(astroStatic, "astro.config.mjs"), 'export default { output: "static" }\n', "utf8")
     const astroFeat = detectProjectFeatures(astroStatic, ["src/index.astro"])
-    expect(astroFeat.hasSsr).toBe(false)
+    expect(astroFeat.capabilities.ssr).toBe(false)
 
     const backend = makeTempDir()
     writeFileSync(join(backend, "package.json"), JSON.stringify({ dependencies: { express: "^4.0.0", pg: "^8.0.0" } }), "utf8")
     const backendFeat = detectProjectFeatures(backend, ["src/server.ts"])
-    expect(backendFeat.hasHttpServer).toBe(true)
-    expect(backendFeat.hasDb).toBe(true)
-    expect(backendFeat.hasSsr).toBe(false)
-    expect(backendFeat.hasReact).toBe(false)
-    expect(listDetectedFrameworks(backendFeat)).toEqual(["http-server", "db"])
+    expect(backendFeat.frameworks).toEqual(["http", "db"])
+    expect(backendFeat.capabilities.ssr).toBe(false)
+    expect(listDetectedFrameworks(backendFeat)).toEqual(["http", "db"])
 
     const solidLib = makeTempDir()
     writeFileSync(
@@ -61,38 +59,37 @@ describe("framework detection and SSR scope", () => {
     )
     writeFileSync(join(solidLib, "src.tsx"), 'import { createSignal } from "solid-js"\nexport const C = () => <div />\n', "utf8")
     const solidFeat = detectProjectFeatures(solidLib, ["src.tsx"])
-    expect(solidFeat.hasSolid).toBe(true)
-    expect(solidFeat.hasEffect).toBe(true)
-    expect(solidFeat.hasReact).toBe(false)
+    expect(solidFeat.frameworks).toContain("solid")
+    expect(solidFeat.frameworks).toContain("effect")
+    expect(solidFeat.frameworks).not.toContain("react")
     expect(solidFeat.isLibrary).toBe(true)
 
     const nextApp = makeTempDir()
     writeFileSync(join(nextApp, "package.json"), JSON.stringify({ dependencies: { next: "^15.0.0", react: "^19.0.0" }, exports: { ".": "./x" } }), "utf8")
     const nextFeat = detectProjectFeatures(nextApp, ["app/page.tsx"])
-    expect(nextFeat.hasNextjs).toBe(true)
-    expect(nextFeat.hasReact).toBe(true)
-    expect(nextFeat.hasSsr).toBe(true)
+    expect(nextFeat.frameworks).toContain("nextjs")
+    expect(nextFeat.frameworks).toContain("react")
+    expect(nextFeat.capabilities.ssr).toBe(true)
     expect(nextFeat.isLibrary).toBe(false)
 
     const vueDir = makeTempDir()
     writeFileSync(join(vueDir, "package.json"), JSON.stringify({ dependencies: { vue: "^3.5.0" } }), "utf8")
-    expect(detectProjectFeatures(vueDir, ["App.vue"]).hasVue).toBe(true)
+    expect(detectProjectFeatures(vueDir, ["App.vue"]).frameworks).toContain("vue")
 
     const svelteDir = makeTempDir()
     writeFileSync(join(svelteDir, "package.json"), JSON.stringify({ dependencies: { svelte: "^5.0.0" } }), "utf8")
-    expect(detectProjectFeatures(svelteDir, ["App.svelte"]).hasSvelte).toBe(true)
+    expect(detectProjectFeatures(svelteDir, ["App.svelte"]).frameworks).toContain("svelte")
 
     const angularDir = makeTempDir()
     writeFileSync(join(angularDir, "package.json"), JSON.stringify({ dependencies: { "@angular/core": "^19.0.0" } }), "utf8")
-    expect(detectProjectFeatures(angularDir, ["app.component.ts"]).hasAngular).toBe(true)
+    expect(detectProjectFeatures(angularDir, ["app.component.ts"]).frameworks).toContain("angular")
   })
 
-  test("reactPlugin gates appliesTo on hasReact or React imports when undefined", () => {
+  test("reactPlugin gates appliesTo on frameworks or React imports when undefined", () => {
     const solidSnap: ProjectSnapshot = {
       rootDir: "/tmp/solid",
       files: ["Comp.tsx"],
-      hasReact: false,
-      hasSolid: true,
+      frameworks: ["solid"],
       readFile: () => 'import { createSignal } from "solid-js"\nexport const Comp = () => <div />\n',
     }
     expect(reactPlugin.rules.every((r) => !r.appliesTo(solidSnap))).toBe(true)

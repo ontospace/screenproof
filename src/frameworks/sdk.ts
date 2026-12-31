@@ -6,8 +6,6 @@ import { proveAgainstFrameworkKernel, type BuiltinKernelId, type ComposeKernelOp
 import { checkDafnyVacuity } from "../verify/vacuity"
 import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin } from "./registry"
 import type {
-  FrameworkCatalogRule,
-  FrameworkCatalogRuleTuple,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,
@@ -23,8 +21,6 @@ export type {
   BuiltinKernelId,
   ComposeKernelOptions,
   ComposeKernelResult,
-  FrameworkCatalogRule,
-  FrameworkCatalogRuleTuple,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,

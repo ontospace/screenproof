@@ -202,8 +202,7 @@ export interface ReceiptFinding {
 
 /** Versioned verification receipt combining proved claims and explicit trust boundaries. */
 export interface VerificationReceipt {
-  readonly schemaVersion?: 1
-  readonly version: 1
+  readonly schemaVersion: 1
   readonly target: string
   readonly passed: boolean
   readonly inconclusive: boolean
@@ -247,7 +246,7 @@ export const createReceipt = (input: {
   const passed = receiptPassed(errors, input.failedCheckCount ?? 0)
   const digest = computeDigest(JSON.stringify({ target: input.target, passed, inconclusive, engine: input.engine, proved: input.proved, findings }))
   return {
-    version: 1,
+    schemaVersion: 1,
     target: input.target,
     passed,
     inconclusive,

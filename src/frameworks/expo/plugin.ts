@@ -75,6 +75,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
 }
 
 export const expoFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "expo",
   displayName: "Expo / React Native",
   phase: "extract",

@@ -1,6 +1,9 @@
 // lemmascript-exempt(io-adapter): Declarative plugin, rule, config, preset builders and zero-dep option validation.
 import { allowsAdditionalProperty, isNumberInBounds, satisfiesRequired } from "./options-rules"
-import type { OptionPropertySchema, OptionSchema, PresetName, RuleEntry, RuleSeverity, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule } from "./types"
+import type { OptionPropertySchema, OptionSchema, PresetName, ProjectSnapshot, RuleSetting, RuleSeverity, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule } from "./types"
+
+/** Return true when `project.frameworks` contains the given framework ID. */
+export const hasFramework = (project: ProjectSnapshot, id: string): boolean => project.frameworks?.includes(id) === true
 
 /** Preset identifiers recognized by `screenproof.config.*` and `--profile`. */
 export const presets: { readonly [K in PresetName]: K } = {
@@ -61,7 +64,7 @@ export const validateRuleOptions = (schema: OptionSchema | undefined, options: R
   return errors
 }
 
-const unpackEntry = (entry: RuleEntry | undefined): { readonly severity?: RuleSeverity; readonly options: Readonly<Record<string, unknown>> } => {
+const unpackEntry = (entry: RuleSetting | undefined): { readonly severity?: RuleSeverity; readonly options: Readonly<Record<string, unknown>> } => {
   if (entry === undefined) return { options: {} }
   if (typeof entry === "string") return { severity: entry, options: {} }
   return { severity: entry[0], options: entry[1] }

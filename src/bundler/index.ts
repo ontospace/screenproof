@@ -92,15 +92,24 @@ const detectDeps = (rootDir: string): Record<string, string> => {
 const buildSnapshot = (rootDir: string, files: readonly string[]): ProjectSnapshot => {
   const deps = detectDeps(rootDir)
   const fileCache = new Map<string, string | undefined>()
+  const frameworks: string[] = []
+  if ("react" in deps || "react-dom" in deps) frameworks.push("react")
+  if ("next" in deps) frameworks.push("nextjs")
+  if ("expo" in deps || "react-native" in deps) frameworks.push("expo")
+  if ("vue" in deps) frameworks.push("vue")
+  if ("svelte" in deps) frameworks.push("svelte")
+  if ("solid-js" in deps) frameworks.push("solid")
+  if ("@angular/core" in deps) frameworks.push("angular")
+  if ("effect" in deps) frameworks.push("effect")
+  if ("exact" in deps || existsSync(join(rootDir, "contracts"))) frameworks.push("exact")
   return {
     rootDir,
     files,
-    hasReact: "react" in deps || "react-dom" in deps,
-    hasExpo: "expo" in deps || "react-native" in deps,
-    hasEffect: "effect" in deps,
-    hasExact: "exact" in deps || existsSync(join(rootDir, "contracts")),
-    hasSsr: "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps,
-    hasAiBoundary: "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps,
+    frameworks,
+    capabilities: {
+      ssr: "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps,
+      aiBoundary: "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps,
+    },
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(rootDir, relPath)

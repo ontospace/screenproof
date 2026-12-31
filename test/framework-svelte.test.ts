@@ -20,9 +20,7 @@ const makeProject = (files: Readonly<Record<string, string>>): ProjectSnapshot =
   rootDir: "/tmp/svelte-test",
   files: Object.keys(files),
   readFile: (rel) => files[rel],
-  hasEffect: false,
-  hasReact: false,
-  hasExpo: false,
+  frameworks: ["svelte"],
 })
 
 let registeredByTest = false

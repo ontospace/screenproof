@@ -1,6 +1,6 @@
 # Engines, proof levels, and browser oracle
 
-Screenproof combines formal solvers, model checkers, static IR analyzers, seeded fuzzing, and an optional live browser oracle. Every claim and finding carries an exact `ProofLevel` so you always know what was proved and what stayed outside the trust boundary.
+Formal verification for the rest of us. Screenproof combines formal solvers, model checkers, static IR analyzers, seeded fuzzing, and an optional live browser oracle with zero setup. Every claim and finding carries an exact `ProofLevel` so you always know what was proved and what stayed outside the trust boundary.
 
 ## Deep verification suites
 

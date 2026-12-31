@@ -287,7 +287,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   // 7. P28 Hydration determinism (honest static-ir-proved)
   if (runPerFile && enabledRuleIds.has("core/hydration-proof")) {
     coveredRuleIds.add("core/hydration-proof")
-    const projectHasSsr = project.hasSsr === true
+    const projectHasSsr = project.capabilities?.ssr === true
     const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isSsrHydrationCandidate(f.code, projectHasSsr) && hasHydrationCue(f.code, true))
     if (hydFiles.length > 0) {
       let hydOk = true

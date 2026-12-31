@@ -51,6 +51,7 @@ const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
 }
 
 export const reactFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "react",
   displayName: "React 18/19",
   phase: "deep",

@@ -131,7 +131,7 @@ const scanRefPurityAst = (ts: TsModule, cache: AstCache, filePath: string, conte
 
 const REACT_IMPORT_RE = /(?:from\s+["'](?:react|react-dom)(?:\/[^"']*)?["']|require\(\s*["'](?:react|react-dom)(?:\/[^"']*)?["']\s*\))/
 const hasReactImportInTsx = (p: ProjectSnapshot): boolean => p.files.some((f) => isTsxFile(f) && REACT_IMPORT_RE.test(p.readFile(f) ?? ""))
-const appliesToReact = (p: ProjectSnapshot): boolean => (p.hasReact !== undefined ? p.hasReact === true : hasReactImportInTsx(p))
+const appliesToReact = (p: ProjectSnapshot): boolean => (p.frameworks !== undefined ? p.frameworks.includes("react") : hasReactImportInTsx(p))
 
 const lostUpdatesRule = defineRule({
   id: "react/lost-updates",

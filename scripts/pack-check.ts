@@ -67,8 +67,8 @@ console.log("RESOLVE_OK:" + codeSubpaths.length + ":" + metadataSubpaths.length)
 `
 
 const buildConsumerTypesSource = (): string => `
-import type { ProjectMode, ProofLevel, ScreenproofConfig, VerificationReceipt } from "@ontoapp/screenproof";
-import { bindUiMachine, defineConfig, presets } from "@ontoapp/screenproof";
+import type { ProjectCapabilities, ProjectMode, ProofLevel, RuleSetting, ScreenproofConfig, VerificationReceipt } from "@ontoapp/screenproof";
+import { bindUiMachine, defineConfig, hasFramework, presets } from "@ontoapp/screenproof";
 import { statechart as scNs, verifyStatechart } from "@ontoapp/screenproof/check";
 import type { FuzzReport, RaceReport } from "@ontoapp/screenproof/testing";
 import { fuzzUiMachine } from "@ontoapp/screenproof/testing";
@@ -80,7 +80,7 @@ import { ALL_BUILTIN_PLUGINS, listAllRules } from "@ontoapp/screenproof/plugins"
 import type { EslintFlatConfig, OxlintPresetConfig } from "@ontoapp/screenproof/eslint";
 import { configs as eslintConfigs, oxlint, withScreenproof } from "@ontoapp/screenproof/eslint";
 import type { ReactProjectionAdapter, ScreenproofProviderValue } from "@ontoapp/screenproof/react";
-import { createScreenproofProviderValue } from "@ontoapp/screenproof/react";
+import { createScreenproofProviderValue, verifyReactExternalStoreContract, verifyReactReducerContract, verifyReactTransitionScheduleContract } from "@ontoapp/screenproof/react";
 import type { ExpoAppStateAdapter, ExpoGeometryReport } from "@ontoapp/screenproof/expo";
 import { EXPO_MIN_TOUCH_TARGET } from "@ontoapp/screenproof/expo";
 import type { EffectMachineReport, EffectMachineSpec } from "@ontoapp/screenproof/effect";
@@ -117,6 +117,8 @@ export type CheckTypes = [
   BundlerScreenproofOptions,
   ViteScreenproofPlugin,
   ProjectMode,
+  ProjectCapabilities,
+  RuleSetting,
   FrameworkRuleSpec,
   StoreContractSpec<unknown>,
   ReducerContractSpec<unknown, unknown>,
@@ -127,6 +129,7 @@ export type CheckTypes = [
 export const checkValues = {
   bindUiMachine,
   defineConfig,
+  hasFramework,
   presets,
   verifyStatechart,
   fuzzUiMachine,
@@ -138,6 +141,9 @@ export const checkValues = {
   oxlint,
   withScreenproof,
   createScreenproofProviderValue,
+  verifyReactExternalStoreContract,
+  verifyReactReducerContract,
+  verifyReactTransitionScheduleContract,
   EXPO_MIN_TOUCH_TARGET,
   verifyEffectMachine,
   compileExactContract,
@@ -181,8 +187,8 @@ const verifyCli = (consumer: string): void => {
   writeFileSync(join(fixtureDir, "App.tsx"), `export const App = () => <button type="button">OK</button>\n`, "utf8")
 
   const checkRaw = execOrThrow("node", [binPath, "check", fixtureDir, "--no-config", "--json"], consumer)
-  const checkParsed = JSON.parse(checkRaw) as { readonly version?: number; readonly passed?: boolean; readonly target?: string }
-  if (typeof checkParsed.passed !== "boolean" || checkParsed.version !== 1) {
+  const checkParsed = JSON.parse(checkRaw) as { readonly schemaVersion?: number; readonly passed?: boolean; readonly target?: string }
+  if (typeof checkParsed.passed !== "boolean" || checkParsed.schemaVersion !== 1) {
     throw new Error(`CLI check --no-config --json returned invalid receipt: ${checkRaw}`)
   }
 }

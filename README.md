@@ -6,10 +6,10 @@
   </picture>
 </p>
 
-<h3 align="center">Formal verification for TypeScript.</h3>
+<h3 align="center">Formal verification for the rest of us.</h3>
 
 <p align="center">
-  Prove invariants across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript with Dafny proofs, model checking, static analysis, and an optional live browser oracle.
+  Point <code>screenproof check</code> at any TypeScript repo—no code changes, no config, no setup. Formal verification runs automatically across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript, returning concrete bugs and proofs.
 </p>
 
 ## How it works

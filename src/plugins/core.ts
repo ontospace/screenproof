@@ -245,7 +245,7 @@ const i18nCldrRule = defineRule({
   proofLevel: "static-ir-proved",
   trustBoundary: "locale catalog JSON files",
   needs: [],
-  appliesTo: (p) => p.hasI18nCatalog === true || hasAnyFile(p, (f) => /i18n\.json$/i.test(f)),
+  appliesTo: (p) => p.capabilities?.i18n === true || hasAnyFile(p, (f) => /i18n\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<I18nVerifyInput>(ctx.project, /i18n\.json$/i)) {

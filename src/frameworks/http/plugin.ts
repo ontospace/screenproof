@@ -1,52 +1,52 @@
 // lemmascript-exempt(io-adapter): Built-in HTTP Server framework plugin wrapping Express/Fastify/Hono/Koa/tRPC AST checks, Z3 QF_S guard synthesis, and Bayleaf verification.
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasHttpImportCue, type HttpAstObligation } from "./extract"
 import type { HttpGuardObligation } from "./guards"
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isHttpFile = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasHttpImportCue(f.code)
 
-export const HTTP_CATALOG_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "http/double-response",
-    "framework/http",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Handler may invoke response-terminating write twice on one path",
-    "Return immediately after sending an error or redirect response (e.g., `return res.status(400).json(...)`).",
-  ],
-  [
-    "http/unauthenticated-mutation",
-    "framework/http",
-    "security",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Mutating HTTP route writes data without auth middleware or check",
-    "Protect POST/PUT/PATCH/DELETE routes and tRPC mutations with auth middleware or a dominating in-handler session check.",
-  ],
-  [
-    "http/ssrf-url-bypass",
-    "framework/http",
-    "security",
-    "error",
-    "smt-proved",
-    ["ast", "smt", "bayleaf"],
-    "Weak string URL allowlist allows SSRF host bypass",
-    "Parse with `new URL(input)` and enforce exact `parsed.origin === ALLOWED_ORIGIN` before calling fetch/axios/got.",
-  ],
-  [
-    "http/path-traversal-bypass",
-    "framework/http",
-    "security",
-    "error",
-    "smt-proved",
-    ["ast", "smt", "bayleaf"],
-    "Weak path prefix or traversal check allows directory escape",
-    "Resolve with `path.resolve(baseDir, input)` and check `resolved.startsWith(baseDir + path.sep)`.",
-  ],
+export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "http/double-response",
+    pack: "framework/http",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Handler may invoke response-terminating write twice on one path",
+    remediation: "Return immediately after sending an error or redirect response (e.g., `return res.status(400).json(...)`).",
+  },
+  {
+    id: "http/unauthenticated-mutation",
+    pack: "framework/http",
+    category: "security",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Mutating HTTP route writes data without auth middleware or check",
+    remediation: "Protect POST/PUT/PATCH/DELETE routes and tRPC mutations with auth middleware or a dominating in-handler session check.",
+  },
+  {
+    id: "http/ssrf-url-bypass",
+    pack: "framework/http",
+    category: "security",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "smt", "bayleaf"],
+    title: "Weak string URL allowlist allows SSRF host bypass",
+    remediation: "Parse with `new URL(input)` and enforce exact `parsed.origin === ALLOWED_ORIGIN` before calling fetch/axios/got.",
+  },
+  {
+    id: "http/path-traversal-bypass",
+    pack: "framework/http",
+    category: "security",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "smt", "bayleaf"],
+    title: "Weak path prefix or traversal check allows directory escape",
+    remediation: "Resolve with `path.resolve(baseDir, input)` and check `resolved.startsWith(baseDir + path.sep)`.",
+  },
 ]
 
 const hasHttpCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isHttpFile(f, ctx.onlyFiles))
@@ -102,6 +102,7 @@ const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
 }
 
 export const httpFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "http",
   displayName: "HTTP Server (Express/Hono/Fastify/tRPC)",
   phase: "extract",

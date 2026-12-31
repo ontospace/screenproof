@@ -164,7 +164,7 @@ describe("first-party declarative plugin packs", () => {
           ],
         }),
       },
-      { hasAiBoundary: true }
+      { capabilities: { aiBoundary: true } }
     )
 
     const receipt = await runRules({

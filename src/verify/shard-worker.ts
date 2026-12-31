@@ -3,7 +3,7 @@ import { readFileSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import { parentPort, workerData } from "node:worker_threads"
 import { runAutoFuzzAudit } from "../bin/fuzz-probe"
-import type { ProjectSnapshot } from "../kernel/types"
+import type { ProjectCapabilities, ProjectMode, ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { runAutoExtractAudit } from "./auto-extract-audit"
 import { createVcCache } from "./cache"
@@ -30,14 +30,9 @@ export interface ShardWorkerInput {
   readonly rootDir: string
   readonly files: readonly string[]
   readonly features: {
-    readonly hasReact: boolean
-    readonly hasExpo: boolean
-    readonly hasEffect: boolean
-    readonly hasExact: boolean
-    readonly hasLintPreset: boolean
-    readonly hasI18nCatalog?: boolean
-    readonly hasSsr?: boolean
-    readonly hasAiBoundary?: boolean
+    readonly frameworks: readonly string[]
+    readonly capabilities: ProjectCapabilities
+    readonly mode?: ProjectMode
   }
   readonly enabledRuleIds: readonly string[]
   readonly deepEnabledRuleIds: readonly string[]
@@ -78,14 +73,9 @@ const makeSnapshot = (input: ShardWorkerInput): ProjectSnapshot => {
   return {
     rootDir: input.rootDir,
     files: input.files,
-    hasReact: input.features.hasReact,
-    hasEffect: input.features.hasEffect,
-    hasExpo: input.features.hasExpo,
-    hasExact: input.features.hasExact,
-    hasLintPreset: input.features.hasLintPreset,
-    ...(input.features.hasI18nCatalog !== undefined ? { hasI18nCatalog: input.features.hasI18nCatalog } : {}),
-    ...(input.features.hasSsr !== undefined ? { hasSsr: input.features.hasSsr } : {}),
-    ...(input.features.hasAiBoundary !== undefined ? { hasAiBoundary: input.features.hasAiBoundary } : {}),
+    frameworks: input.features.frameworks,
+    capabilities: input.features.capabilities,
+    ...(input.features.mode !== undefined ? { mode: input.features.mode } : {}),
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(input.rootDir, relPath)

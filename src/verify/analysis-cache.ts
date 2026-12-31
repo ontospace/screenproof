@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { threadId } from "node:worker_threads"
-import type { ScreenproofConfig } from "../kernel/types"
+import type { ProjectCapabilities, ProjectMode, ScreenproofConfig } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { resolveDefaultVcCacheDir } from "./cache"
@@ -32,14 +32,10 @@ export interface AnalysisCacheKeyInput {
   readonly maxDuration?: number
   readonly solverVersionTag?: string
   readonly features: {
-    readonly hasReact: boolean
-    readonly hasExpo: boolean
-    readonly hasEffect: boolean
-    readonly hasExact: boolean
-    readonly hasLintPreset: boolean
-    readonly hasI18nCatalog?: boolean
-    readonly hasSsr?: boolean
-    readonly hasAiBoundary?: boolean
+    readonly frameworks: readonly string[]
+    readonly capabilities: ProjectCapabilities
+    readonly isLibrary?: boolean
+    readonly mode?: ProjectMode
   }
   readonly onlyFiles?: ReadonlySet<string>
   readonly chart?: Statechart

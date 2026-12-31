@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guide for coding agents working in this repository or running `@ontoapp/screenproof` against another project.
+Formal verification for the rest of us. Guide for coding agents working in this repository or running `@ontoapp/screenproof` against another project.
 
 ## Working in this repo
 

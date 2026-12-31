@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Built-in Prisma ORM framework plugin wrapping schema parsing, AST extraction, and batched Bayleaf verification.
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasPrismaFileCue, type PrismaObligation } from "./extract"
 import { isPrismaSchemaPath, loadPrismaSchemaFromContext, type PrismaSchemaInfo } from "./schema"
 
@@ -7,47 +7,47 @@ const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boole
 const isPrismaCodeInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean =>
   inScope(f.path, onlyFiles) && !isPrismaSchemaPath(f.path) && hasPrismaFileCue(f.code)
 
-export const PRISMA_CATALOG_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "prisma/tx-client-escape",
-    "framework/prisma",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Prisma operation inside $transaction escapes to outer client",
-    "Use the callback-scoped transaction client parameter (e.g. tx) for every database read and write inside prisma.$transaction(async (tx) => ...).",
-  ],
-  [
-    "prisma/tenant-scope-missing",
-    "framework/prisma",
-    "security",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Prisma mutation on tenant-scoped model omits tenant predicate in where",
-    "Include the model's tenant column (e.g. tenantId, organizationId) or a composite unique key containing it in the where clause.",
-  ],
-  [
-    "prisma/find-then-create-race",
-    "framework/prisma",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Unguarded Prisma findUnique/findFirst followed by create races under concurrency",
-    "Replace find-then-create with prisma.<model>.upsert(), wrap in $transaction, or handle unique-constraint error P2002 in try/catch.",
-  ],
-  [
-    "prisma/sensitive-field-leak",
-    "framework/prisma",
-    "security",
-    "warning",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Direct return of Prisma model exposes sensitive fields",
-    "Exclude sensitive fields (e.g. passwordHash, refreshToken, apiKey) using select, omit, or explicit object destructuring/mapping before returning.",
-  ],
+export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "prisma/tx-client-escape",
+    pack: "framework/prisma",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Prisma operation inside $transaction escapes to outer client",
+    remediation: "Use the callback-scoped transaction client parameter (e.g. tx) for every database read and write inside prisma.$transaction(async (tx) => ...).",
+  },
+  {
+    id: "prisma/tenant-scope-missing",
+    pack: "framework/prisma",
+    category: "security",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Prisma mutation on tenant-scoped model omits tenant predicate in where",
+    remediation: "Include the model's tenant column (e.g. tenantId, organizationId) or a composite unique key containing it in the where clause.",
+  },
+  {
+    id: "prisma/find-then-create-race",
+    pack: "framework/prisma",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Unguarded Prisma findUnique/findFirst followed by create races under concurrency",
+    remediation: "Replace find-then-create with prisma.<model>.upsert(), wrap in $transaction, or handle unique-constraint error P2002 in try/catch.",
+  },
+  {
+    id: "prisma/sensitive-field-leak",
+    pack: "framework/prisma",
+    category: "security",
+    severity: "warning",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Direct return of Prisma model exposes sensitive fields",
+    remediation: "Exclude sensitive fields (e.g. passwordHash, refreshToken, apiKey) using select, omit, or explicit object destructuring/mapping before returning.",
+  },
 ]
 
 const hasSchemaCue = (ctx: FrameworkVerifyContext): boolean => ctx.allProjectPaths.some((p) => isPrismaSchemaPath(p))
@@ -95,6 +95,7 @@ const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
 }
 
 export const prismaFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "prisma",
   displayName: "Prisma",
   phase: "extract",

@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Built-in SolidJS framework plugin wrapping reactive AST extraction and batched Bayleaf kernel verification.
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { SolidComposeOptions } from "./compose"
 import { hasSolidImportCue, type SolidObligation } from "./extract"
 
@@ -7,57 +7,57 @@ const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boole
 
 const isSolidFile = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasSolidImportCue(f.code)
 
-const SOLID_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "solid/props-destructure-reactivity-loss",
-    "solid",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Destructuring props or reading signals at top level breaks SolidJS reactivity",
-    "Access props.foo and call signal getters inside JSX, createMemo, or createEffect instead of destructuring or reading once at component mount.",
-  ],
-  [
-    "solid/effect-signal-cycle",
-    "solid",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "createEffect forms an unguarded signal read/write cycle",
-    "Wrap non-tracking reads in untrack() or add a converging guard before calling the signal setter inside createEffect.",
-  ],
-  [
-    "solid/memo-impure-write",
-    "solid",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "createMemo calls a signal setter during derivation",
-    "Keep createMemo pure and move state writes into createEffect or an event handler.",
-  ],
-  [
-    "solid/async-owner-loss",
-    "solid",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Signal read or onCleanup after await executes with null SolidJS Owner",
-    "Read signals and register onCleanup synchronously before the first await inside createEffect or createMemo.",
-  ],
-  [
-    "solid/effect-missing-cleanup",
-    "solid",
-    "correctness",
-    "warning",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "createEffect acquires a timer, listener, or subscription without onCleanup",
-    "Register teardown with onCleanup() inside createEffect whenever starting timers, listeners, or subscriptions.",
-  ],
+const SOLID_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "solid/props-destructure-reactivity-loss",
+    pack: "solid",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Destructuring props or reading signals at top level breaks SolidJS reactivity",
+    remediation: "Access props.foo and call signal getters inside JSX, createMemo, or createEffect instead of destructuring or reading once at component mount.",
+  },
+  {
+    id: "solid/effect-signal-cycle",
+    pack: "solid",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "createEffect forms an unguarded signal read/write cycle",
+    remediation: "Wrap non-tracking reads in untrack() or add a converging guard before calling the signal setter inside createEffect.",
+  },
+  {
+    id: "solid/memo-impure-write",
+    pack: "solid",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "createMemo calls a signal setter during derivation",
+    remediation: "Keep createMemo pure and move state writes into createEffect or an event handler.",
+  },
+  {
+    id: "solid/async-owner-loss",
+    pack: "solid",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Signal read or onCleanup after await executes with null SolidJS Owner",
+    remediation: "Read signals and register onCleanup synchronously before the first await inside createEffect or createMemo.",
+  },
+  {
+    id: "solid/effect-missing-cleanup",
+    pack: "solid",
+    category: "correctness",
+    severity: "warning",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "createEffect acquires a timer, listener, or subscription without onCleanup",
+    remediation: "Register teardown with onCleanup() inside createEffect whenever starting timers, listeners, or subscriptions.",
+  },
 ]
 
 const hasSolidCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isSolidFile(f, ctx.onlyFiles))
@@ -90,6 +90,7 @@ const verifySolid = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
 }
 
 export const solidFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "solid",
   displayName: "SolidJS",
   phase: "extract",

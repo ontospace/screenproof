@@ -2,30 +2,30 @@
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 
 /** Structural store contract matching React's `useSyncExternalStore` arguments. */
-export interface ExternalStoreLike<Snapshot> {
+export interface ReactExternalStoreLike<Snapshot> {
   readonly subscribe: (listener: () => void) => () => void
   readonly getSnapshot: () => Snapshot
   readonly getServerSnapshot?: () => Snapshot
 }
 
 /** One named mutation action exercised against an external store contract. */
-export interface ExternalStoreAction<Action = string> {
+export interface ReactExternalStoreAction<Action = string> {
   readonly name: Action
   readonly run: () => void
   readonly expectChange?: boolean
 }
 
-/** Input specification for `verifyExternalStoreContract`. */
-export interface ExternalStoreContractSpec<Snapshot, Action = string> {
+/** Input specification for `verifyReactExternalStoreContract`. */
+export interface ReactExternalStoreContractSpec<Snapshot, Action = string> {
   readonly name: string
-  readonly createStore: () => { readonly store: ExternalStoreLike<Snapshot>; readonly actions?: readonly ExternalStoreAction<Action>[] }
+  readonly createStore: () => { readonly store: ReactExternalStoreLike<Snapshot>; readonly actions?: readonly ReactExternalStoreAction<Action>[] }
   readonly depth?: number
   readonly requireServerSnapshot?: boolean
   readonly allowReplayWrite?: boolean
 }
 
-/** Input specification for `verifyReducerContract`. */
-export interface ReducerContractSpec<State, Action> {
+/** Input specification for `verifyReactReducerContract`. */
+export interface ReactReducerContractSpec<State, Action> {
   readonly name: string
   readonly reducer: (state: State, action: Action) => State
   readonly initialState: () => State
@@ -35,19 +35,19 @@ export interface ReducerContractSpec<State, Action> {
   readonly labelAction?: (action: Action) => string
 }
 
-/** One lane-tagged action exercised by `verifyTransitionScheduleContract`. */
-export interface TransitionScheduleAction<State, Action = string> {
+/** One lane-tagged action exercised by `verifyReactTransitionScheduleContract`. */
+export interface ReactTransitionScheduleAction<State, Action = string> {
   readonly name: Action
   readonly lane: "urgent" | "deferred" | "optimistic"
   readonly apply: (state: State) => State
   readonly outcome?: "commit" | "rollback"
 }
 
-/** Input specification for `verifyTransitionScheduleContract`. */
-export interface TransitionScheduleContractSpec<State, Action = string> {
+/** Input specification for `verifyReactTransitionScheduleContract`. */
+export interface ReactTransitionScheduleContractSpec<State, Action = string> {
   readonly name: string
   readonly initialState: () => State
-  readonly actions: readonly TransitionScheduleAction<State, Action>[]
+  readonly actions: readonly ReactTransitionScheduleAction<State, Action>[]
   readonly depth?: number
   readonly invariant?: (state: State, meta: { readonly pendingCount: number; readonly optimisticCount: number }) => boolean
   readonly statesEqual?: (a: State, b: State) => boolean
@@ -108,7 +108,7 @@ const formatAction = <Action>(action: Action, label?: (a: Action) => string): st
   return ["string", "number"].includes(typeof action) ? String(action) : actionTypeName(action)
 }
 
-const checkSnapshotIdempotency = <Snapshot>(name: string, store: ExternalStoreLike<Snapshot>, findings: ReceiptFinding[]): void => {
+const checkSnapshotIdempotency = <Snapshot>(name: string, store: ReactExternalStoreLike<Snapshot>, findings: ReceiptFinding[]): void => {
   if (Object.is(store.getSnapshot(), store.getSnapshot())) return
   const msg = "getSnapshot returned two different values for consecutive reads without any store update."
   const ce = "Call getSnapshot() twice in a row with no action between them; Object.is(first, second) was false. Cache snapshots until state changes."
@@ -122,7 +122,7 @@ const checkServerSnapshotRead = <Snapshot>(name: string, fn: () => Snapshot, fin
   findings.push(finding("store-server-snapshot-not-idempotent", name, msg, ce))
 }
 
-const checkServerSnapshot = <Snapshot>(name: string, store: ExternalStoreLike<Snapshot>, required: boolean, findings: ReceiptFinding[]): void => {
+const checkServerSnapshot = <Snapshot>(name: string, store: ReactExternalStoreLike<Snapshot>, required: boolean, findings: ReceiptFinding[]): void => {
   if (typeof store.getServerSnapshot === "function") {
     checkServerSnapshotRead(name, () => store.getServerSnapshot!(), findings)
     return
@@ -133,7 +133,7 @@ const checkServerSnapshot = <Snapshot>(name: string, store: ExternalStoreLike<Sn
   findings.push(finding("store-missing-server-snapshot", name, msg, ce))
 }
 
-const checkStrictModeResubscribe = <Snapshot, Action>(spec: ExternalStoreContractSpec<Snapshot, Action>, findings: ReceiptFinding[]): void => {
+const checkStrictModeResubscribe = <Snapshot, Action>(spec: ReactExternalStoreContractSpec<Snapshot, Action>, findings: ReceiptFinding[]): void => {
   const { store, actions = [] } = spec.createStore()
   const firstAction = actions[0]
   if (firstAction === undefined) return
@@ -152,7 +152,7 @@ const checkStrictModeResubscribe = <Snapshot, Action>(spec: ExternalStoreContrac
   findings.push(finding("store-strictmode-resubscribe", spec.name, "StrictMode resubscribe cycle notified the active listener an unexpected number of times.", ce))
 }
 
-const checkStrictModeTeardown = <Snapshot, Action>(spec: ExternalStoreContractSpec<Snapshot, Action>, findings: ReceiptFinding[]): void => {
+const checkStrictModeTeardown = <Snapshot, Action>(spec: ReactExternalStoreContractSpec<Snapshot, Action>, findings: ReceiptFinding[]): void => {
   const { store, actions = [] } = spec.createStore()
   let countA = 0
   let countB = 0
@@ -192,12 +192,12 @@ const recordReplayDrift = (name: string, trace: string, findings: ReceiptFinding
   findings.push(finding("store-snapshot-mutation-during-notify", name, "getSnapshot was unstable during subscriber notification.", ce))
   return true
 }
-const isMissedNotify = <Action>(changed: boolean, act: ExternalStoreAction<Action>, notified: number): boolean => (changed || act.expectChange === true) && notified === 0
+const isMissedNotify = <Action>(changed: boolean, act: ReactExternalStoreAction<Action>, notified: number): boolean => (changed || act.expectChange === true) && notified === 0
 
 const recordSequenceIssue = <Snapshot, Action>(
-  spec: ExternalStoreContractSpec<Snapshot, Action>,
-  seq: readonly ExternalStoreAction<Action>[],
-  act: ExternalStoreAction<Action>,
+  spec: ReactExternalStoreContractSpec<Snapshot, Action>,
+  seq: readonly ReactExternalStoreAction<Action>[],
+  act: ReactExternalStoreAction<Action>,
   changed: boolean,
   notified: number,
   replayDrift: boolean,
@@ -211,9 +211,9 @@ const recordSequenceIssue = <Snapshot, Action>(
   return true
 }
 
-const checkStoreSequence = <Snapshot, Action>(spec: ExternalStoreContractSpec<Snapshot, Action>, indices: readonly number[], findings: ReceiptFinding[]): boolean => {
+const checkStoreSequence = <Snapshot, Action>(spec: ReactExternalStoreContractSpec<Snapshot, Action>, indices: readonly number[], findings: ReceiptFinding[]): boolean => {
   const { store, actions = [] } = spec.createStore()
-  const seq = indices.map((idx) => actions[idx]).filter((a): a is ExternalStoreAction<Action> => a !== undefined)
+  const seq = indices.map((idx) => actions[idx]).filter((a): a is ReactExternalStoreAction<Action> => a !== undefined)
   let notified = 0
   let replayDrift = false
   const unsub = store.subscribe(() => {
@@ -231,7 +231,7 @@ const checkStoreSequence = <Snapshot, Action>(spec: ExternalStoreContractSpec<Sn
 }
 
 /** Verify an external store against React's `useSyncExternalStore` contract. */
-export const verifyExternalStoreContract = <Snapshot, Action = string>(spec: ExternalStoreContractSpec<Snapshot, Action>): VerificationReceipt => {
+export const verifyReactExternalStoreContract = <Snapshot, Action = string>(spec: ReactExternalStoreContractSpec<Snapshot, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   const { store, actions = [] } = spec.createStore()
   checkSnapshotIdempotency(spec.name, store, findings)
@@ -249,7 +249,7 @@ export const verifyExternalStoreContract = <Snapshot, Action = string>(spec: Ext
 }
 
 const checkBailout = <State, Action>(
-  spec: ReducerContractSpec<State, Action>,
+  spec: ReactReducerContractSpec<State, Action>,
   frozenInput: State,
   out: State,
   trace: string,
@@ -264,7 +264,7 @@ const checkBailout = <State, Action>(
 }
 
 const validateReducerOutput = <State, Action>(
-  spec: ReducerContractSpec<State, Action>,
+  spec: ReactReducerContractSpec<State, Action>,
   frozenInput: State,
   inputState: State,
   out: State,
@@ -290,7 +290,7 @@ const validateReducerOutput = <State, Action>(
 }
 
 const runReducerStep = <State, Action>(
-  spec: ReducerContractSpec<State, Action>,
+  spec: ReactReducerContractSpec<State, Action>,
   inputState: State,
   action: Action,
   trace: string,
@@ -308,7 +308,7 @@ const runReducerStep = <State, Action>(
   }
 }
 
-const checkReducerSequence = <State, Action>(spec: ReducerContractSpec<State, Action>, seq: readonly Action[], findings: ReceiptFinding[]): boolean => {
+const checkReducerSequence = <State, Action>(spec: ReactReducerContractSpec<State, Action>, seq: readonly Action[], findings: ReceiptFinding[]): boolean => {
   let state = spec.initialState()
   const labels: string[] = []
   return seq.some((act) => {
@@ -320,7 +320,7 @@ const checkReducerSequence = <State, Action>(spec: ReducerContractSpec<State, Ac
 }
 
 /** Verify reducer purity, determinism, and `Object.is` bailout correctness across bounded action sequences. */
-export const verifyReducerContract = <State, Action>(spec: ReducerContractSpec<State, Action>): VerificationReceipt => {
+export const verifyReactReducerContract = <State, Action>(spec: ReactReducerContractSpec<State, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   const noOps = spec.noOpActions ?? []
   noOps.some((act) => runReducerStep(spec, spec.initialState(), act, formatAction(act, spec.labelAction), true, findings).stop)
@@ -333,14 +333,14 @@ export const verifyReducerContract = <State, Action>(spec: ReducerContractSpec<S
 
 interface ScheduleNode<State, Action> {
   readonly baseState: State
-  readonly pendingDeferred: readonly TransitionScheduleAction<State, Action>[]
-  readonly pendingOptimistic: readonly TransitionScheduleAction<State, Action>[]
+  readonly pendingDeferred: readonly ReactTransitionScheduleAction<State, Action>[]
+  readonly pendingOptimistic: readonly ReactTransitionScheduleAction<State, Action>[]
   readonly trace: readonly string[]
   readonly depth: number
 }
 const foldVisible = <State, Action>(node: ScheduleNode<State, Action>): State => node.pendingOptimistic.reduce((s, opt) => opt.apply(s), node.baseState)
 
-const checkScheduleNode = <State, Action>(spec: TransitionScheduleContractSpec<State, Action>, node: ScheduleNode<State, Action>, findings: ReceiptFinding[]): boolean => {
+const checkScheduleNode = <State, Action>(spec: ReactTransitionScheduleContractSpec<State, Action>, node: ScheduleNode<State, Action>, findings: ReceiptFinding[]): boolean => {
   const beforeBase = cloneValue(node.baseState)
   const visible = foldVisible(node)
   if (!deepEqual(beforeBase, node.baseState)) {
@@ -354,7 +354,7 @@ const checkScheduleNode = <State, Action>(spec: TransitionScheduleContractSpec<S
   return true
 }
 
-const applyLaneDispatch = <State, Action>(node: ScheduleNode<State, Action>, action: TransitionScheduleAction<State, Action>): ScheduleNode<State, Action> => {
+const applyLaneDispatch = <State, Action>(node: ScheduleNode<State, Action>, action: ReactTransitionScheduleAction<State, Action>): ScheduleNode<State, Action> => {
   const trace = [...node.trace, `${action.lane}:${String(action.name)}`]
   if (action.lane === "urgent") return { ...node, baseState: action.apply(cloneValue(node.baseState)), trace, depth: node.depth + 1 }
   if (action.lane === "deferred") return { ...node, pendingDeferred: [...node.pendingDeferred, action], trace, depth: node.depth + 1 }
@@ -394,7 +394,7 @@ const pushOptimisticSettlements = <State, Action>(node: ScheduleNode<State, Acti
 }
 
 const expandScheduleNode = <State, Action>(
-  spec: TransitionScheduleContractSpec<State, Action>,
+  spec: ReactTransitionScheduleContractSpec<State, Action>,
   node: ScheduleNode<State, Action>,
   maxDepth: number
 ): ScheduleNode<State, Action>[] => {
@@ -404,21 +404,21 @@ const expandScheduleNode = <State, Action>(
   return next
 }
 
-const isOptimisticLeak = <State, Action>(spec: TransitionScheduleContractSpec<State, Action>, act: TransitionScheduleAction<State, Action>): boolean => {
+const isOptimisticLeak = <State, Action>(spec: ReactTransitionScheduleContractSpec<State, Action>, act: ReactTransitionScheduleAction<State, Action>): boolean => {
   const base = spec.initialState()
   const snapshot = cloneValue(base)
   act.apply(base)
   return !(spec.statesEqual ?? deepEqual)(base, snapshot)
 }
 
-const checkRollbackConvergence = <State, Action>(spec: TransitionScheduleContractSpec<State, Action>, findings: ReceiptFinding[]): void => {
+const checkRollbackConvergence = <State, Action>(spec: ReactTransitionScheduleContractSpec<State, Action>, findings: ReceiptFinding[]): void => {
   const leak = spec.actions.find((act) => act.lane === "optimistic" && isOptimisticLeak(spec, act))
   if (leak === undefined) return
   const ce = `Applying optimistic action "${String(leak.name)}" mutated the base state so rolling it back leaves stale changes behind.`
   findings.push(finding("transition-rollback-leak", spec.name, `Optimistic action "${String(leak.name)}" did not converge back to base state on rollback.`, ce))
 }
 
-const runScheduleBfs = <State, Action>(spec: TransitionScheduleContractSpec<State, Action>, maxDepth: number, findings: ReceiptFinding[]): number => {
+const runScheduleBfs = <State, Action>(spec: ReactTransitionScheduleContractSpec<State, Action>, maxDepth: number, findings: ReceiptFinding[]): number => {
   const queue: ScheduleNode<State, Action>[] = [{ baseState: spec.initialState(), pendingDeferred: [], pendingOptimistic: [], trace: [], depth: 0 }]
   let explored = 0
   while (queue.length > 0 && explored < 256) {
@@ -431,7 +431,7 @@ const runScheduleBfs = <State, Action>(spec: TransitionScheduleContractSpec<Stat
 }
 
 /** Bounded model check over urgent, deferred, and optimistic React transition schedules. */
-export const verifyTransitionScheduleContract = <State, Action = string>(spec: TransitionScheduleContractSpec<State, Action>): VerificationReceipt => {
+export const verifyReactTransitionScheduleContract = <State, Action = string>(spec: ReactTransitionScheduleContractSpec<State, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   checkRollbackConvergence(spec, findings)
   const maxDepth = spec.depth ?? 3

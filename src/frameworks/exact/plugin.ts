@@ -80,6 +80,7 @@ const verifyExact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
 }
 
 export const exactFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "exact",
   displayName: "Exact",
   phase: "extract",

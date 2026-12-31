@@ -1,70 +1,68 @@
 // lemmascript-exempt(io-adapter): Built-in Angular framework plugin wrapping Signals/OnPush/RxJS AST extraction and batched Bayleaf kernel verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { AngularVerifiedObligation } from "./compose"
 import { hasAngularImportCue, type AngularObligation } from "./extract"
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isAngularFileInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasAngularImportCue(f.code)
 
-const ANGULAR_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "angular/subscription-lifecycle-leak",
-    "angular",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "RxJS subscription missing destroy cleanup",
-    "Pipe through takeUntilDestroyed() / takeUntil(destroy$), register with DestroyRef.onDestroy, or unsubscribe in ngOnDestroy().",
-  ],
-  [
-    "angular/computed-impure-write",
-    "angular",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Signal mutated inside computed() (NG0600)",
-    "Keep computed() pure; move signal writes into event handlers or guarded effects.",
-  ],
-  [
-    "angular/effect-signal-cycle",
-    "angular",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "effect() forms an unguarded signal read/write cycle",
-    "Wrap reads or writes in untracked() or guard the write with a converging condition.",
-  ],
-  [
-    "angular/onpush-inplace-mutation-bailout",
-    "angular",
-    "correctness",
-    "warning",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "In-place mutation under ChangeDetectionStrategy.OnPush",
-    "Emit a new array/object reference (spread, slice, map, or immutable signal.update) so OnPush detects the change.",
-  ],
-  [
-    "angular/unbounded-mergemap-state-race",
-    "angular",
-    "correctness",
-    "warning",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "mergeMap writes shared component state with stale-overwrite race",
-    "Replace mergeMap with switchMap (cancel prior request) or exhaustMap (ignore overlapping triggers).",
-  ],
+const ANGULAR_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "angular/subscription-lifecycle-leak",
+    pack: "angular",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "RxJS subscription missing destroy cleanup",
+    remediation: "Pipe through takeUntilDestroyed() / takeUntil(destroy$), register with DestroyRef.onDestroy, or unsubscribe in ngOnDestroy().",
+  },
+  {
+    id: "angular/computed-impure-write",
+    pack: "angular",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Signal mutated inside computed() (NG0600)",
+    remediation: "Keep computed() pure; move signal writes into event handlers or guarded effects.",
+  },
+  {
+    id: "angular/effect-signal-cycle",
+    pack: "angular",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "effect() forms an unguarded signal read/write cycle",
+    remediation: "Wrap reads or writes in untracked() or guard the write with a converging condition.",
+  },
+  {
+    id: "angular/onpush-inplace-mutation-bailout",
+    pack: "angular",
+    category: "correctness",
+    severity: "warning",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "In-place mutation under ChangeDetectionStrategy.OnPush",
+    remediation: "Emit a new array/object reference (spread, slice, map, or immutable signal.update) so OnPush detects the change.",
+  },
+  {
+    id: "angular/unbounded-mergemap-state-race",
+    pack: "angular",
+    category: "correctness",
+    severity: "warning",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "mergeMap writes shared component state with stale-overwrite race",
+    remediation: "Replace mergeMap with switchMap (cancel prior request) or exhaustMap (ignore overlapping triggers).",
+  },
 ]
 
-const ruleTupleId = (r: FrameworkCatalogRule): string => (Array.isArray(r) ? r[0] : (r as import("../types").FrameworkRuleSpec).id)
-const ruleTupleSev = (r: FrameworkCatalogRule): string => (Array.isArray(r) ? r[3] : (r as import("../types").FrameworkRuleSpec).severity)
 const findingSeverity = (ruleId: string): ReceiptFinding["severity"] => {
-  const match = ANGULAR_RULES.find((r) => ruleTupleId(r) === ruleId)
-  return match !== undefined && ruleTupleSev(match) === "warning" ? "warning" : "error"
+  const match = ANGULAR_RULES.find((r) => r.id === ruleId)
+  return match?.severity === "warning" ? "warning" : "error"
 }
 const hasAngularCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasAngularImportCue(f.code))
 
@@ -126,6 +124,7 @@ const verifyAngular = async (ctx: FrameworkVerifyContext): Promise<FrameworkVeri
 }
 
 export const angularFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "angular",
   displayName: "Angular",
   phase: "extract",

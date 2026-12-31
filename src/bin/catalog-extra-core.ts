@@ -164,7 +164,7 @@ export const CORE_EXTRA_SPECS: readonly ExtraSpec[] = [
     "smt-proved",
     ["bayleaf"],
     "Proof solver timed out before verifying machine",
-    "Simplify non-linear arithmetic or raise `--max-duration` / `engines.z3TimeoutMs`.",
+    "Simplify non-linear arithmetic or raise `--max-duration` / `engines.smtTimeoutMs`.",
   ],
   [
     "prove/unavailable",
@@ -214,7 +214,7 @@ export const CORE_EXTRA_SPECS: readonly ExtraSpec[] = [
     "smt-proved",
     ["smt"],
     "SMT query returned unknown or timed out",
-    "Simplify the constraint expression or increase `z3TimeoutMs`.",
+    "Simplify the constraint expression or increase `smtTimeoutMs`.",
   ],
   [
     "cap/max-files",

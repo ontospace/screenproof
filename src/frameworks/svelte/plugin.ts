@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Built-in Svelte 5 framework plugin wrapping SFC extraction, rune AST analysis, and batched Bayleaf kernel verification.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { SVELTE_KERNEL_ID, SVELTE_KERNEL_MODULE, verifySvelteObligationsWithBayleaf, type SvelteComposeOptions, type SvelteVerifiedObligation } from "./compose"
 import { extractSvelteObligations, type SvelteObligation } from "./extract"
 import { hasSvelteRuneCue, isSvelteRuneModulePath, isSvelteSfcPath } from "./sfc"
@@ -9,57 +9,57 @@ const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boole
 const isSveltePath = (rel: string): boolean => isSvelteSfcPath(rel) || isSvelteRuneModulePath(rel)
 const isRelevantCodeFile = (path: string, code: string): boolean => isSveltePath(path) || hasSvelteRuneCue(code)
 
-const SVELTE_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "svelte/effect-state-cycle",
-    "deep/svelte",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "$effect reads and writes $state in an unguarded cycle",
-    "Add a converging guard or read the previous value inside untrack(() => ...).",
-  ],
-  [
-    "svelte/derived-impure-write",
-    "deep/svelte",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "$derived.by mutates $state during evaluation",
-    "Keep $derived.by pure and move state writes into event handlers or $effect.",
-  ],
-  [
-    "svelte/effect-async-tracking-loss",
-    "deep/svelte",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "$effect reads reactive state or registers cleanup after await",
-    "Read reactive dependencies and return cleanup functions synchronously before await.",
-  ],
-  [
-    "svelte/state-raw-inplace-mutation",
-    "deep/svelte",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "$state.raw value is mutated in place without reassignment",
-    "Replace the $state.raw value with a new object or array reference to trigger updates.",
-  ],
-  [
-    "svelte/effect-missing-cleanup",
-    "deep/svelte",
-    "correctness",
-    "warning",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "$effect acquires a timer, listener, or subscription without cleanup",
-    "Return a synchronous teardown function from $effect to release the acquired resource.",
-  ],
+const SVELTE_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "svelte/effect-state-cycle",
+    pack: "deep/svelte",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "$effect reads and writes $state in an unguarded cycle",
+    remediation: "Add a converging guard or read the previous value inside untrack(() => ...).",
+  },
+  {
+    id: "svelte/derived-impure-write",
+    pack: "deep/svelte",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "$derived.by mutates $state during evaluation",
+    remediation: "Keep $derived.by pure and move state writes into event handlers or $effect.",
+  },
+  {
+    id: "svelte/effect-async-tracking-loss",
+    pack: "deep/svelte",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "$effect reads reactive state or registers cleanup after await",
+    remediation: "Read reactive dependencies and return cleanup functions synchronously before await.",
+  },
+  {
+    id: "svelte/state-raw-inplace-mutation",
+    pack: "deep/svelte",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "$state.raw value is mutated in place without reassignment",
+    remediation: "Replace the $state.raw value with a new object or array reference to trigger updates.",
+  },
+  {
+    id: "svelte/effect-missing-cleanup",
+    pack: "deep/svelte",
+    category: "correctness",
+    severity: "warning",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "$effect acquires a timer, listener, or subscription without cleanup",
+    remediation: "Return a synchronous teardown function from $effect to release the acquired resource.",
+  },
 ]
 
 const hasSvelteCue = (ctx: FrameworkVerifyContext): boolean =>
@@ -136,6 +136,7 @@ const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
 }
 
 export const svelteFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "svelte",
   displayName: "Svelte 5",
   phase: "extract",

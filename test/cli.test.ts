@@ -165,7 +165,7 @@ describe("screenproof CLI", () => {
     const res = runCli(["check", dir, "--no-config", "--json"])
     expect(res.status).toBe(0)
     const receipt = JSON.parse(res.stdout) as {
-      version: number
+      schemaVersion: number
       target: string
       passed: boolean
       inconclusive: boolean
@@ -174,7 +174,7 @@ describe("screenproof CLI", () => {
       trustBoundary: Array<{ surface: string; reason: string; mitigation: string }>
       findings: unknown[]
     }
-    expect(receipt.version).toBe(1)
+    expect(receipt.schemaVersion).toBe(1)
     expect(receipt.target).toBe(dir)
     expect(receipt.passed).toBe(true)
     expect(typeof receipt.inconclusive).toBe("boolean")
@@ -186,8 +186,8 @@ describe("screenproof CLI", () => {
 
     const agent = runCli(["check", dir, "--no-config", "--agent"])
     expect(agent.status).toBe(0)
-    const agentObj = JSON.parse(agent.stdout) as { version: number; status: string; exitCode: number; digest: string }
-    expect(agentObj.version).toBe(1)
+    const agentObj = JSON.parse(agent.stdout) as { schemaVersion: number; status: string; exitCode: number; digest: string }
+    expect(agentObj.schemaVersion).toBe(1)
     expect(agentObj.exitCode).toBe(0)
     expect(agentObj.digest.startsWith("sp1-")).toBe(true)
   })

@@ -374,13 +374,13 @@ export const createReactProjectionAdapter = <S>(options: ReactProjectionAdapterO
 }
 
 export {
-  verifyExternalStoreContract,
-  verifyReducerContract,
-  verifyTransitionScheduleContract,
-  type ExternalStoreAction,
-  type ExternalStoreContractSpec,
-  type ExternalStoreLike,
-  type ReducerContractSpec,
-  type TransitionScheduleAction,
-  type TransitionScheduleContractSpec,
+  verifyReactExternalStoreContract,
+  verifyReactReducerContract,
+  verifyReactTransitionScheduleContract,
+  type ReactExternalStoreAction,
+  type ReactExternalStoreContractSpec,
+  type ReactExternalStoreLike,
+  type ReactReducerContractSpec,
+  type ReactTransitionScheduleAction,
+  type ReactTransitionScheduleContractSpec,
 } from "./conformance"

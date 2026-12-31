@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Built-in Vue 3 framework plugin wrapping SFC extraction, AST checks, and batched Bayleaf kernel verification.
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { VueObligation } from "./extract"
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
@@ -7,57 +7,57 @@ const VUE_IMPORT_RE = /["'](?:(?:vue|pinia)["']|@vue\/)/
 const isVueImportText = (code: string): boolean => VUE_IMPORT_RE.test(code)
 const isVueFile = (rel: string): boolean => rel.endsWith(".vue")
 
-export const VUE_CATALOG_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "vue/reactive-destructure-loss",
-    "framework/vue",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Destructuring reactive() or Pinia store drops proxy tracking",
-    "Wrap the reactive object with toRefs() or the Pinia store with storeToRefs() before destructuring.",
-  ],
-  [
-    "vue/watch-effect-async-tracking-loss",
-    "framework/vue",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Post-await reactive read in watchEffect or lifecycle hook after await",
-    "Read tracked reactive dependencies and register lifecycle/cleanup hooks synchronously before the first await.",
-  ],
-  [
-    "vue/watch-async-stale-race",
-    "framework/vue",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Async watch/watchEffect writes reactive state after await without cancellation",
-    "Use onCleanup(), onWatcherCleanup(), or an AbortSignal guard to cancel stale async writes.",
-  ],
-  [
-    "vue/watch-cycle-divergence",
-    "framework/vue",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Watcher dependency cycle mutates tracked state without converging guard",
-    "Break the cycle with a computed() derivation or guard every cycle-closing write with a converging condition.",
-  ],
-  [
-    "vue/computed-impure-write",
-    "framework/vue",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "computed() getter mutates reactive state",
-    "Keep computed() getters pure and move reactive mutations into watch() or event handlers.",
-  ],
+export const VUE_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "vue/reactive-destructure-loss",
+    pack: "framework/vue",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Destructuring reactive() or Pinia store drops proxy tracking",
+    remediation: "Wrap the reactive object with toRefs() or the Pinia store with storeToRefs() before destructuring.",
+  },
+  {
+    id: "vue/watch-effect-async-tracking-loss",
+    pack: "framework/vue",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Post-await reactive read in watchEffect or lifecycle hook after await",
+    remediation: "Read tracked reactive dependencies and register lifecycle/cleanup hooks synchronously before the first await.",
+  },
+  {
+    id: "vue/watch-async-stale-race",
+    pack: "framework/vue",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Async watch/watchEffect writes reactive state after await without cancellation",
+    remediation: "Use onCleanup(), onWatcherCleanup(), or an AbortSignal guard to cancel stale async writes.",
+  },
+  {
+    id: "vue/watch-cycle-divergence",
+    pack: "framework/vue",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Watcher dependency cycle mutates tracked state without converging guard",
+    remediation: "Break the cycle with a computed() derivation or guard every cycle-closing write with a converging condition.",
+  },
+  {
+    id: "vue/computed-impure-write",
+    pack: "framework/vue",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "computed() getter mutates reactive state",
+    remediation: "Keep computed() getters pure and move reactive mutations into watch() or event handlers.",
+  },
 ]
 
 const hasVueCue = (ctx: FrameworkVerifyContext): boolean =>
@@ -109,6 +109,7 @@ const verifyVue = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOu
 }
 
 export const vueFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "vue",
   displayName: "Vue 3",
   phase: "extract",

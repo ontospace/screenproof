@@ -29,7 +29,7 @@ const pushOutcome = (
   })
 }
 
-const hasEffectCue = (ctx: FrameworkVerifyContext): boolean => ctx.project?.hasEffect === true || ctx.codeFiles.some((f) => isEffectImport(f.code))
+const hasEffectCue = (ctx: FrameworkVerifyContext): boolean => ctx.project?.frameworks?.includes("effect") === true || ctx.codeFiles.some((f) => isEffectImport(f.code))
 
 const runEffectSpec = async (
   spec: import("../../effect/ui-types").EffectUiSpec,
@@ -97,6 +97,7 @@ const verifyEffect = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
 }
 
 export const effectFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "effect",
   displayName: "Effect UI",
   phase: "extract",

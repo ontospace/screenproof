@@ -325,7 +325,7 @@ describe("P28 HydrationProof verification", () => {
       project: {
         rootDir: "/tmp/spa",
         files: [...spaFiles.keys()],
-        hasSsr: false,
+        capabilities: { ssr: false },
         readFile: (r) => spaFiles.get(r),
       },
       enabledRuleIds: new Set(["core/hydration-proof"]),
@@ -343,7 +343,7 @@ describe("P28 HydrationProof verification", () => {
       project: {
         rootDir: "/tmp/mono",
         files: [...expoFiles.keys()],
-        hasSsr: true,
+        capabilities: { ssr: true },
         readFile: (r) => expoFiles.get(r),
       },
       enabledRuleIds: new Set(["core/hydration-proof"]),

@@ -4,7 +4,7 @@ import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
 import { hasAnyFile, makeDiag, readMatchingJson } from "./shared"
 
-const appliesToAgentic = (p: ProjectSnapshot): boolean => p.hasAiBoundary === true || hasAnyFile(p, (f) => /agent-trace\.json$/i.test(f))
+const appliesToAgentic = (p: ProjectSnapshot): boolean => p.capabilities?.aiBoundary === true || hasAnyFile(p, (f) => /agent-trace\.json$/i.test(f))
 
 const runTraceCodes = (ruleId: string, ctx: Parameters<Parameters<typeof defineRule>[0]["run"]>[0], codes: ReadonlySet<string>): readonly RuleDiagnostic[] => {
   const out: RuleDiagnostic[] = []

@@ -130,7 +130,7 @@ const buildRuleContext = (
   cache: ReturnType<typeof createContextCache>,
   tracker: RuleTracker
 ): RuleContext => {
-  const timeoutMs = config.engines?.z3TimeoutMs ?? 5000
+  const timeoutMs = config.engines?.smtTimeoutMs ?? 5000
   const maxStates = config.engines?.maxStates ?? 50_000
   const maxZones = config.engines?.maxZones ?? 10_000
   const browserEngine = config.engines?.browserEngine ?? "off"
@@ -141,7 +141,7 @@ const buildRuleContext = (
   return {
     ruleId: rule.id,
     project,
-    engines: { z3TimeoutMs: timeoutMs, maxStates, maxZones, browserEngine },
+    engines: { smtTimeoutMs: timeoutMs, maxStates, maxZones, browserEngine },
     ast: (rel) => {
       checkNeed("ast")
       tracker.checkedCount += 1
@@ -255,7 +255,7 @@ export const runRules = async (input: {
   readonly providers?: EngineProviders
 }): Promise<VerificationReceipt> => {
   const providers = input.providers ?? {}
-  const cache = createContextCache(input.project, providers, input.config.engines?.z3TimeoutMs ?? 5000)
+  const cache = createContextCache(input.project, providers, input.config.engines?.smtTimeoutMs ?? 5000)
   const plans = resolveConfigRules(input.config, input.builtInPlugins)
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
@@ -300,10 +300,10 @@ export const runRules = async (input: {
       for (const d of diags) findings.push(enforceProofReceipt(plan.rule, { ...d, severity: d.severity === "error" ? plan.severity : d.severity }, trustBoundary))
     }
   }
-  if (input.project.hasLintPreset !== undefined) {
+  if (input.project.capabilities?.lintPreset !== undefined) {
     trustBoundary.push({
       surface: "Companion lint preset (@ontoapp/screenproof/eslint)",
-      reason: input.project.hasLintPreset ? "Configured in repository (not executed inside screenproof check)." : "Not detected in repository.",
+      reason: input.project.capabilities.lintPreset ? "Configured in repository (not executed inside screenproof check)." : "Not detected in repository.",
       mitigation: "Screenproof works best when paired with @ontoapp/screenproof/eslint in ESLint or Oxlint.",
     })
   }

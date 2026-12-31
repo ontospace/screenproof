@@ -1,7 +1,7 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "1.6.0",
-  "description": "Formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect UI, Exact, Next.js, HTTP servers, Drizzle/DB, and Prisma",
+  "version": "2.0.0",
+  "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
   "packageManager": "bun@1.4.4",

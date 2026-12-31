@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
-import type { ProjectSnapshot } from "../kernel/types"
+import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
 const ALWAYS_SKIP_DIRS = new Set([
   ".git",
@@ -214,22 +214,9 @@ const parseLocalMatchers = (dir: string, relDir: string, parent: readonly Ignore
 }
 
 export interface ProjectFeatures {
-  readonly hasReact: boolean
-  readonly hasVue?: boolean
-  readonly hasSvelte?: boolean
-  readonly hasSolid?: boolean
-  readonly hasAngular?: boolean
-  readonly hasNextjs?: boolean
-  readonly hasHttpServer?: boolean
-  readonly hasDb?: boolean
-  readonly isLibrary?: boolean
-  readonly hasExpo: boolean
-  readonly hasEffect: boolean
-  readonly hasExact: boolean
-  readonly hasLintPreset: boolean
-  readonly hasI18nCatalog?: boolean
-  readonly hasSsr?: boolean
-  readonly hasAiBoundary?: boolean
+  readonly frameworks: readonly string[]
+  readonly capabilities: ProjectCapabilities
+  readonly isLibrary: boolean
 }
 
 interface PackageMeta {
@@ -305,23 +292,8 @@ const hasLintPresetMarker = (rootDir: string): boolean => LINT_CONFIG_FILES.some
 const detectHasReact = (rootDir: string, deps: Record<string, string>, files: readonly string[], hasOtherFrontend: boolean): boolean =>
   hasAnyDep(deps, ["react", "react-dom"]) || (!hasOtherFrontend && hasReactImportInFiles(rootDir, files))
 
-/** Return the ordered list of detected framework/runtime names from `ProjectFeatures`. */
-export const listDetectedFrameworks = (features: ProjectFeatures): string[] => {
-  const flags: ReadonlyArray<readonly [boolean | undefined, string]> = [
-    [features.hasReact, "react"],
-    [features.hasNextjs, "nextjs"],
-    [features.hasExpo, "expo"],
-    [features.hasVue, "vue"],
-    [features.hasSvelte, "svelte"],
-    [features.hasSolid, "solid"],
-    [features.hasAngular, "angular"],
-    [features.hasEffect, "effect"],
-    [features.hasExact, "exact"],
-    [features.hasHttpServer, "http-server"],
-    [features.hasDb, "db"],
-  ]
-  return flags.filter(([on]) => on === true).map(([, name]) => name)
-}
+/** Return the ordered list of detected framework/runtime IDs from `ProjectFeatures`. */
+export const listDetectedFrameworks = (features: ProjectFeatures): readonly string[] => features.frameworks
 
 /** Detect framework and lint preset markers read-only from `package.json` and lint config files. */
 export const detectProjectFeatures = (rootDir: string, files: readonly string[] = []): ProjectFeatures => {
@@ -332,23 +304,31 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
   const hasSolid = "solid-js" in deps
   const hasAngular = "@angular/core" in deps
   const hasOtherFrontend = [hasVue, hasSvelte, hasSolid, hasAngular].some(Boolean)
+  const hasPrisma = hasAnyDep(deps, ["prisma", "@prisma/client"]) || files.some((f) => /\.prisma$/i.test(f))
+  const candidates: ReadonlyArray<readonly [boolean, string]> = [
+    [detectHasReact(rootDir, deps, files, hasOtherFrontend), "react"],
+    ["next" in deps, "nextjs"],
+    [hasAnyDep(deps, ["expo", "react-native"]), "expo"],
+    [hasVue, "vue"],
+    [hasSvelte, "svelte"],
+    [hasSolid, "solid"],
+    [hasAngular, "angular"],
+    ["effect" in deps, "effect"],
+    ["exact" in deps || existsSync(join(rootDir, "contracts")), "exact"],
+    [hasAnyDep(deps, HTTP_SERVER_DEPS), "http"],
+    [hasAnyDep(deps, DB_DEPS), "db"],
+    [hasPrisma, "prisma"],
+  ]
+  const frameworks = candidates.filter(([on]) => on).map(([, id]) => id)
   return {
-    hasReact: detectHasReact(rootDir, deps, files, hasOtherFrontend),
-    hasVue,
-    hasSvelte,
-    hasSolid,
-    hasAngular,
-    hasNextjs: "next" in deps,
-    hasHttpServer: hasAnyDep(deps, HTTP_SERVER_DEPS),
-    hasDb: hasAnyDep(deps, DB_DEPS),
+    frameworks,
     isLibrary: detectIsLibrary(pkg),
-    hasExpo: hasAnyDep(deps, ["expo", "react-native"]),
-    hasEffect: "effect" in deps,
-    hasExact: "exact" in deps || existsSync(join(rootDir, "contracts")),
-    hasLintPreset: hasLintPresetMarker(rootDir),
-    hasI18nCatalog: files.some((f) => isLocaleJsonFile(f)),
-    hasSsr: detectHasSsr(rootDir, deps),
-    hasAiBoundary: hasAnyDep(deps, ["ai", "@anthropic-ai/sdk", "openai", "@ai-sdk/react"]),
+    capabilities: {
+      ssr: detectHasSsr(rootDir, deps),
+      i18n: files.some((f) => isLocaleJsonFile(f)),
+      aiBoundary: hasAnyDep(deps, ["ai", "@anthropic-ai/sdk", "openai", "@ai-sdk/react"]),
+      lintPreset: hasLintPresetMarker(rootDir),
+    },
   }
 }
 
@@ -363,8 +343,9 @@ export const buildProjectSnapshot = (
   return {
     rootDir: scan.rootDir,
     files: scan.files,
-    ...features,
-    detectedFrameworks: listDetectedFrameworks(features),
+    frameworks: features.frameworks,
+    capabilities: features.capabilities,
+    mode: features.isLibrary ? "library" : "app",
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(scan.rootDir, relPath)

@@ -19,27 +19,21 @@ export interface ExternalStoreLike<T> {
   readonly getServerSnapshot?: () => T
 }
 
-export interface StoreContractOptions<T> {
+export interface StoreContractSpec<T> {
+  readonly store: ExternalStoreLike<T>
   readonly triggerUpdate?: () => void
   readonly assert?: boolean
   readonly expectedServerSnapshot?: T
 }
 
-export interface StoreContractSpec<T> extends StoreContractOptions<T> {
-  readonly store: ExternalStoreLike<T>
-}
-
-export interface ReducerContractOptions<M> {
-  readonly noopMessages?: readonly M[]
-  readonly assert?: boolean
-  readonly checkNoopStability?: boolean
-}
-
-export interface ReducerContractSpec<S, M> extends ReducerContractOptions<M> {
+export interface ReducerContractSpec<S, M> {
   readonly reducer: (state: S, msg: M) => S
   readonly initial: S
   readonly messages: readonly M[]
   readonly invariant: (state: S) => boolean
+  readonly noopMessages?: readonly M[]
+  readonly assert?: boolean
+  readonly checkNoopStability?: boolean
 }
 
 export interface SignalDiamondGraph<T> {
@@ -49,14 +43,11 @@ export interface SignalDiamondGraph<T> {
   readonly isConsistent?: (derived: T) => boolean
 }
 
-export interface SignalContractOptions<T> {
+export interface SignalContractSpec<T> {
+  readonly createGraph: () => SignalDiamondGraph<T>
   readonly values: readonly T[]
   readonly postDisposeValue?: T
   readonly assert?: boolean
-}
-
-export interface SignalContractSpec<T> extends SignalContractOptions<T> {
-  readonly createGraph: () => SignalDiamondGraph<T>
 }
 
 const passEntry = (name: string): ContractCheckEntry => ({ name, ok: true })
@@ -100,9 +91,9 @@ const checkSnapshotStability = <T>(store: ExternalStoreLike<T>): ContractCheckEn
     ? passEntry("snapshot-stability")
     : failEntry("snapshot-stability", "getSnapshot() returned distinct references without an update")
 
-const matchesExpectedServer = <T>(first: T, opts: StoreContractOptions<T>): boolean => !("expectedServerSnapshot" in opts) || Object.is(first, opts.expectedServerSnapshot)
+const matchesExpectedServer = <T>(first: T, opts: StoreContractSpec<T>): boolean => !("expectedServerSnapshot" in opts) || Object.is(first, opts.expectedServerSnapshot)
 
-const checkServerSnapshot = <T>(store: ExternalStoreLike<T>, opts: StoreContractOptions<T>): ContractCheckEntry | undefined => {
+const checkServerSnapshot = <T>(store: ExternalStoreLike<T>, opts: StoreContractSpec<T>): ContractCheckEntry | undefined => {
   if (store.getServerSnapshot === undefined) return undefined
   const first = store.getServerSnapshot()
   if (!Object.is(first, store.getServerSnapshot())) return failEntry("server-snapshot-stability", "getServerSnapshot() returned distinct references")

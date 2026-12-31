@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Complete remediation catalog for all non-plugin emitted rule codes (jsx-audit, deep/*, react/*, effect/*, prove/*, browser/*, crawl/*, cap/*).
-import { getAllFrameworkCatalogRules, type FrameworkCatalogRule, type FrameworkRuleSpec } from "../frameworks/index"
+import { getAllFrameworkCatalogRules, type FrameworkRuleSpec } from "../frameworks/index"
 import type { RuleCatalogEntry } from "./catalog"
 import { BROWSER_EXTRA_SPECS } from "./catalog-extra-browser"
 import { CORE_EXTRA_SPECS, type ExtraSpec } from "./catalog-extra-core"
@@ -38,9 +38,8 @@ const fromRuleSpec = (spec: FrameworkRuleSpec): RuleCatalogEntry => ({
   remediation: spec.remediation,
 })
 
-const toCatalogEntry = (item: ExtraSpec | FrameworkCatalogRule): RuleCatalogEntry => {
-  if (!Array.isArray(item)) return fromRuleSpec(item as FrameworkRuleSpec)
-  const [id, pack, category, rawSeverity, proofLevel, needs, title, remediation] = item as ExtraSpec
+const fromExtraTuple = (item: ExtraSpec): RuleCatalogEntry => {
+  const [id, pack, category, rawSeverity, proofLevel, needs, title, remediation] = item
   return {
     id,
     pack,
@@ -56,22 +55,19 @@ const toCatalogEntry = (item: ExtraSpec | FrameworkCatalogRule): RuleCatalogEntr
   }
 }
 
-const itemId = (item: ExtraSpec | FrameworkCatalogRule): string => (Array.isArray(item) ? item[0] : (item as FrameworkRuleSpec).id)
-
 const EXTRA_SPECS: readonly ExtraSpec[] = [...CORE_EXTRA_SPECS, ...BROWSER_EXTRA_SPECS, ...DEEP_A_EXTRA_SPECS, ...DEEP_SECURITY_EXTRA_SPECS, ...DEEP_B_EXTRA_SPECS]
 
 /** Build catalog entries for all non-plugin emitted rule codes, merging any rules contributed by framework plugins. */
 export const getExtraCatalogEntries = (): readonly RuleCatalogEntry[] => {
   const seen = new Set<string>()
   const out: RuleCatalogEntry[] = []
-  const push = (spec: ExtraSpec | FrameworkCatalogRule): void => {
-    const id = itemId(spec)
-    if (seen.has(id)) return
-    seen.add(id)
-    out.push(toCatalogEntry(spec))
+  const push = (entry: RuleCatalogEntry): void => {
+    if (seen.has(entry.id)) return
+    seen.add(entry.id)
+    out.push(entry)
   }
-  for (const spec of EXTRA_SPECS) push(spec)
-  for (const rule of getAllFrameworkCatalogRules()) push(rule)
+  for (const spec of EXTRA_SPECS) push(fromExtraTuple(spec))
+  for (const rule of getAllFrameworkCatalogRules()) push(fromRuleSpec(rule))
   return out
 }
 

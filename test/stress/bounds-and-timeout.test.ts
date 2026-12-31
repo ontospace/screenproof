@@ -260,8 +260,8 @@ describe("stress: Z3 timeout and prove --strict exit code 3", () => {
 
     expect(tight.stderr).not.toContain("ENOENT")
     expect([0, 3]).toContain(tight.status ?? -1)
-    const tightReceipt = JSON.parse(tight.stdout) as { version: number; engine?: string }
-    expect(tightReceipt.version).toBe(1)
+    const tightReceipt = JSON.parse(tight.stdout) as { schemaVersion: number; engine?: string }
+    expect(tightReceipt.schemaVersion).toBe(1)
 
     const normal = spawnSync(process.execPath, [CLI_PATH, "prove", machinePath, "--json"], {
       cwd: dir,
@@ -270,8 +270,8 @@ describe("stress: Z3 timeout and prove --strict exit code 3", () => {
     })
     expect(normal.stderr).not.toContain("ENOENT")
     expect(normal.status).toBe(0)
-    const normalReceipt = JSON.parse(normal.stdout) as { version: number; proved: unknown[] }
-    expect(normalReceipt.version).toBe(1)
+    const normalReceipt = JSON.parse(normal.stdout) as { schemaVersion: number; proved: unknown[] }
+    expect(normalReceipt.schemaVersion).toBe(1)
     expect(normalReceipt.proved.length).toBeGreaterThanOrEqual(1)
   }, 20_000)
 })

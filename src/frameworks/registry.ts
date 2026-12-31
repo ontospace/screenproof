@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Registry and runner for modular Screenproof framework plugins.
 import type { TrustBoundaryItem } from "../receipt"
-import type { FrameworkCatalogRule, FrameworkKernelSpec, FrameworkPhase, FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "./types"
+import type { FrameworkKernelSpec, FrameworkPhase, FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, FrameworkVerifyOutput } from "./types"
 
 const registry = new Map<string, FrameworkPlugin>()
 
@@ -25,7 +25,7 @@ export const getFrameworkPlugin = (id: string): FrameworkPlugin | undefined => r
 export const getAllFrameworkKernelSpecs = (): readonly FrameworkKernelSpec[] => [...registry.values()].flatMap((p) => p.kernels)
 
 /** Return all catalog rules contributed by registered framework plugins. */
-export const getAllFrameworkCatalogRules = (): readonly FrameworkCatalogRule[] => [...registry.values()].flatMap((p) => p.rules)
+export const getAllFrameworkCatalogRules = (): readonly FrameworkRuleSpec[] => [...registry.values()].flatMap((p) => p.rules)
 
 const mergeTrust = (target: TrustBoundaryItem[], seen: Set<string>, items: readonly TrustBoundaryItem[]): void => {
   for (const item of items) {

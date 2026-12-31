@@ -74,6 +74,23 @@
           }
         ]
       }
+    },
+    "frameworkPlugins": {
+      "type": "array",
+      "description": "Custom Screenproof framework plugin definitions (primarily used in .ts/.mjs configs).",
+      "items": {
+        "type": "object",
+        "required": ["id", "displayName", "phase", "packages", "kernels", "rules"],
+        "properties": {
+          "apiVersion": { "type": "integer", "const": 1 },
+          "id": { "type": "string" },
+          "displayName": { "type": "string" },
+          "phase": { "type": "string", "enum": ["deep", "extract"] },
+          "packages": { "type": "array", "items": { "type": "string" } },
+          "kernels": { "type": "array" },
+          "rules": { "type": "array" }
+        }
+      }
     }
   },
   "$defs": {
@@ -137,11 +154,6 @@
           "type": "integer",
           "minimum": 1,
           "description": "Timeout in milliseconds for SMT solver checks."
-        },
-        "z3TimeoutMs": {
-          "type": "integer",
-          "minimum": 1,
-          "description": "Timeout in milliseconds for Z3 solver checks."
         },
         "concurrency": {
           "type": "integer",

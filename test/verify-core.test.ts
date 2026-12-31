@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -419,8 +419,16 @@ describe("regression fixes (BUG-001, BUG-002, BUG-005, BUG-008, BUG-010, resolve
   test("resolveWorkerUrl resolves shard-worker from src/verify and dist/chunks layouts", () => {
     const srcUrl = resolveWorkerUrl(pathToFileURL(join(resolve(import.meta.dir, ".."), "src/verify/shard-dispatch.ts")))
     expect(srcUrl?.pathname.endsWith("/src/verify/shard-worker.ts")).toBe(true)
-    const distUrl = resolveWorkerUrl(pathToFileURL(join(resolve(import.meta.dir, ".."), "dist/chunks/node-commands-verify-fake.mjs")))
-    expect(distUrl?.pathname.endsWith("/dist/verify/shard-worker.mjs")).toBe(true)
+    const dir = mkdtempSync(join(tmpdir(), "sp-worker-url-"))
+    try {
+      mkdirSync(join(dir, "dist/chunks"), { recursive: true })
+      mkdirSync(join(dir, "dist/verify"), { recursive: true })
+      writeFileSync(join(dir, "dist/verify/shard-worker.mjs"), "", "utf8")
+      const distUrl = resolveWorkerUrl(pathToFileURL(join(dir, "dist/chunks/node-commands-verify-fake.mjs")))
+      expect(distUrl?.pathname.endsWith("/dist/verify/shard-worker.mjs")).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("smt-pool resets model.v2 and global Z3 options between pooled queries", async () => {

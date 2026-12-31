@@ -89,7 +89,7 @@ const computeLineFingerprint = (finding: ReceiptFinding, baseDir: string): strin
 }
 
 interface BaselineFile {
-  readonly version: 1
+  readonly schemaVersion: 1
   readonly fingerprints: readonly string[]
 }
 
@@ -127,7 +127,7 @@ export const writeBaselineFile = (filePath: string, findings: readonly ReceiptFi
   const unique = new Set<string>()
   for (const f of findings) unique.add(computeFindingFingerprint(f, baseDir))
   const sorted = [...unique].sort((a, b) => a.localeCompare(b))
-  const payload: BaselineFile = { version: 1, fingerprints: sorted }
+  const payload: BaselineFile = { schemaVersion: 1, fingerprints: sorted }
   writeFileSync(resolve(filePath), `${JSON.stringify(payload, null, 2)}\n`, "utf8")
   return sorted.length
 }

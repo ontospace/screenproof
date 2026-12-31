@@ -114,7 +114,7 @@ const hydrationProofRule = defineRule({
   proofLevel: "static-ir-proved",
   trustBoundary: "static SSR/JSX render nondeterminism and nesting checks",
   needs: [],
-  appliesTo: (p) => p.hasSsr === true || hasAnyFile(p, isTsxFile),
+  appliesTo: (p) => p.capabilities?.ssr === true || hasAnyFile(p, isTsxFile),
   run: (ctx) => {
     const files = readTextFiles(ctx.project, isTsxFile)
     return [

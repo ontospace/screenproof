@@ -23,26 +23,18 @@ export interface OptionSchema {
   readonly additionalProperties?: boolean
 }
 
+export interface ProjectCapabilities {
+  readonly ssr?: boolean
+  readonly i18n?: boolean
+  readonly aiBoundary?: boolean
+  readonly lintPreset?: boolean
+}
+
 export interface ProjectSnapshot {
   readonly rootDir: string
   readonly files: readonly string[]
-  readonly hasReact?: boolean
-  readonly hasVue?: boolean
-  readonly hasSvelte?: boolean
-  readonly hasSolid?: boolean
-  readonly hasAngular?: boolean
-  readonly hasNextjs?: boolean
-  readonly hasHttpServer?: boolean
-  readonly hasDb?: boolean
-  readonly isLibrary?: boolean
-  readonly hasEffect?: boolean
-  readonly hasExpo?: boolean
-  readonly hasExact?: boolean
-  readonly hasI18nCatalog?: boolean
-  readonly hasSsr?: boolean
-  readonly hasAiBoundary?: boolean
-  readonly hasLintPreset?: boolean
-  readonly detectedFrameworks?: readonly string[]
+  readonly frameworks?: readonly string[]
+  readonly capabilities?: ProjectCapabilities
   readonly mode?: ProjectMode
   readonly readFile: (relPath: string) => string | undefined
 }
@@ -83,7 +75,7 @@ export interface RuleContext {
   readonly ruleId: string
   readonly project: ProjectSnapshot
   readonly engines: {
-    readonly z3TimeoutMs: number
+    readonly smtTimeoutMs: number
     readonly maxStates: number
     readonly maxZones: number
     readonly browserEngine: "auto" | "blood" | "chromium" | "off"
@@ -136,8 +128,7 @@ export interface ScreenproofPlugin {
   readonly rules: readonly ScreenproofRule[]
 }
 
-export type RuleEntry = RuleSeverity | readonly [RuleSeverity, Readonly<Record<string, unknown>>]
-export type RuleSetting = RuleEntry
+export type RuleSetting = RuleSeverity | readonly [RuleSeverity, Readonly<Record<string, unknown>>]
 
 export interface ScreenproofOverride {
   readonly files: readonly string[]
@@ -171,7 +162,7 @@ export interface FrameworkPluginConfigEntry {
   readonly phase: "deep" | "extract"
   readonly packages: readonly string[]
   readonly kernels: readonly { readonly id: string; readonly moduleName: string; readonly specPath?: string }[]
-  readonly rules: readonly unknown[]
+  readonly rules: readonly FrameworkRuleSpec[]
   readonly cue: (ctx: never) => boolean
   readonly verify: (ctx: never) => Promise<unknown>
 }
@@ -188,8 +179,6 @@ export interface ScreenproofConfig {
   readonly overrides?: readonly ScreenproofOverride[]
   readonly ignore?: readonly string[]
   readonly engines?: {
-    /** @deprecated Prefer `smtTimeoutMs`. */
-    readonly z3TimeoutMs?: number
     readonly smtTimeoutMs?: number
     readonly maxStates?: number
     readonly maxZones?: number

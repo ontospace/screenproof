@@ -563,7 +563,7 @@ describe("Bundler build-time plugins (zero runtime overlays)", () => {
     warningCount: 0,
     messages: [],
     receipt: {
-      version: 1,
+      schemaVersion: 1,
       target: "/app",
       passed: true,
       inconclusive: false,

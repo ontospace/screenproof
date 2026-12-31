@@ -123,7 +123,7 @@ export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode:
   const cache = new Map<string, readonly string[] | null>()
   const shown = receipt.findings.slice(0, AGENT_FINDINGS_LIMIT).map((f) => enrichAgentFinding(f, baseDir, cache))
   const payload = {
-    version: receipt.version,
+    schemaVersion: receipt.schemaVersion,
     status: agentStatus(receipt, exitCode),
     exitCode,
     target: receipt.target,

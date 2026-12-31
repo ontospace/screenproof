@@ -13,10 +13,22 @@ const CONFIG_FILES = [
   "screenproof.config.cts",
 ] as const
 
-const VALID_TOP_LEVEL_KEYS = ["$schema", "extends", "plugins", "rules", "overrides", "ignore", "engines"] as const
+const VALID_TOP_LEVEL_KEYS = [
+  "$schema",
+  "schemaVersion",
+  "mode",
+  "autoDiscoverPlugins",
+  "extends",
+  "plugins",
+  "frameworkPlugins",
+  "rules",
+  "overrides",
+  "ignore",
+  "engines",
+] as const
 const VALID_PRESETS: readonly PresetName[] = ["recommended", "a11yStrict", "securityStrict", "compliance", "agentic", "performance", "all"]
 const VALID_SEVERITIES = new Set(["off", "warn", "error"])
-const VALID_ENGINE_KEYS = ["z3TimeoutMs", "smtTimeoutMs", "maxStates", "maxZones", "concurrency", "browserEngine"] as const
+const VALID_ENGINE_KEYS = ["smtTimeoutMs", "maxStates", "maxZones", "concurrency", "browserEngine"] as const
 const VALID_BROWSER_ENGINES = new Set(["auto", "blood", "chromium", "off"])
 
 export interface LoadedConfig {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { verifyExternalStoreContract, verifyReducerContract, verifyTransitionScheduleContract } from "../src/react/conformance"
+import { verifyReactExternalStoreContract, verifyReactReducerContract, verifyReactTransitionScheduleContract } from "../src/react/conformance"
 import type { VerificationReceipt } from "../src/receipt"
 import { verifyReconcileHydration } from "../src/verify/deep/react-tree/reconcile-hydration"
 import { verifyTransitionsSuspense } from "../src/verify/deep/react-tree/transitions-suspense"
@@ -528,8 +528,8 @@ describe("verifyReconcileHydration", () => {
 })
 
 describe("react conformance verifiers", () => {
-  test("verifyExternalStoreContract passes valid store and flags idempotency, missing SSR, leak, and missed notify", () => {
-    const valid = verifyExternalStoreContract({
+  test("verifyReactExternalStoreContract passes valid store and flags idempotency, missing SSR, leak, and missed notify", () => {
+    const valid = verifyReactExternalStoreContract({
       name: "CounterStore",
       createStore: () => {
         let count = 0
@@ -561,7 +561,7 @@ describe("react conformance verifiers", () => {
     expect(valid.passed).toBe(true)
     expect(valid.findings).toEqual([])
 
-    const bad = verifyExternalStoreContract({
+    const bad = verifyReactExternalStoreContract({
       name: "LeakyStore",
       createStore: () => {
         let count = 0
@@ -599,7 +599,7 @@ describe("react conformance verifiers", () => {
     expect(codes.has("store-leaked-listener")).toBe(true)
     assertLegibleReceipt(bad)
 
-    const silent = verifyExternalStoreContract({
+    const silent = verifyReactExternalStoreContract({
       name: "SilentStore",
       createStore: () => {
         let count = 0
@@ -631,8 +631,8 @@ describe("react conformance verifiers", () => {
     assertLegibleReceipt(silent)
   })
 
-  test("verifyReducerContract passes pure reducer and flags mutation, nondeterminism, and broken bailout", () => {
-    const valid = verifyReducerContract({
+  test("verifyReactReducerContract passes pure reducer and flags mutation, nondeterminism, and broken bailout", () => {
+    const valid = verifyReactReducerContract({
       name: "GoodReducer",
       initialState: () => ({ count: 0 }),
       actions: [{ type: "inc" }, { type: "noop" }],
@@ -642,7 +642,7 @@ describe("react conformance verifiers", () => {
     expect(valid.passed).toBe(true)
     expect(valid.findings).toEqual([])
 
-    const mutating = verifyReducerContract({
+    const mutating = verifyReactReducerContract({
       name: "MutatingReducer",
       initialState: () => ({ count: 0 }),
       actions: [{ type: "inc" }],
@@ -655,7 +655,7 @@ describe("react conformance verifiers", () => {
     expect(mutating.findings.some((f) => f.code === "reducer-in-place-mutation")).toBe(true)
     assertLegibleReceipt(mutating)
 
-    const brokenBailout = verifyReducerContract({
+    const brokenBailout = verifyReactReducerContract({
       name: "BailoutReducer",
       initialState: () => ({ count: 0 }),
       actions: [{ type: "noop" }],
@@ -667,7 +667,7 @@ describe("react conformance verifiers", () => {
     assertLegibleReceipt(brokenBailout)
 
     let nonce = 0
-    const nondet = verifyReducerContract({
+    const nondet = verifyReactReducerContract({
       name: "RandomReducer",
       initialState: () => ({ count: 0 }),
       actions: [{ type: "bump" }],
@@ -681,8 +681,8 @@ describe("react conformance verifiers", () => {
     assertLegibleReceipt(nondet)
   })
 
-  test("verifyTransitionScheduleContract passes convergent schedule and flags rollback leak and invariant failure", () => {
-    const valid = verifyTransitionScheduleContract({
+  test("verifyReactTransitionScheduleContract passes convergent schedule and flags rollback leak and invariant failure", () => {
+    const valid = verifyReactTransitionScheduleContract({
       name: "GoodSchedule",
       initialState: () => ({ count: 0 }),
       actions: [
@@ -695,7 +695,7 @@ describe("react conformance verifiers", () => {
     expect(valid.passed).toBe(true)
     expect(valid.findings).toEqual([])
 
-    const leaky = verifyTransitionScheduleContract({
+    const leaky = verifyReactTransitionScheduleContract({
       name: "LeakyOptimistic",
       initialState: () => ({ count: 0 }),
       actions: [
@@ -714,7 +714,7 @@ describe("react conformance verifiers", () => {
     expect(leaky.findings.some((f) => f.code === "transition-rollback-leak")).toBe(true)
     assertLegibleReceipt(leaky)
 
-    const invFail = verifyTransitionScheduleContract({
+    const invFail = verifyReactTransitionScheduleContract({
       name: "BadInvariant",
       initialState: () => ({ count: 0 }),
       actions: [{ name: "sub", lane: "deferred", apply: (s) => ({ count: s.count - 5 }) }],

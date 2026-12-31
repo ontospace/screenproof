@@ -22,12 +22,24 @@ describe("framework plugins", () => {
     const customId = "test-vue-plugin"
     const ruleId = "deep/vue/reactive-destructure-loss"
     const plugin: FrameworkPlugin = {
+      apiVersion: 1,
       id: customId,
       displayName: "Vue Test Plugin",
       phase: "deep",
       packages: ["vue"],
       kernels: [{ id: "vue/Reactivity", moduleName: "VueReactivity" }],
-      rules: [[ruleId, "deep/vue", "correctness", "error", "static-ir-proved", ["ast"], "Destructuring reactive props loses reactivity", "Use toRefs(props)."]],
+      rules: [
+        {
+          id: ruleId,
+          pack: "deep/vue",
+          category: "correctness",
+          severity: "error",
+          proofLevel: "static-ir-proved",
+          needs: ["ast"],
+          title: "Destructuring reactive props loses reactivity",
+          remediation: "Use toRefs(props).",
+        },
+      ],
       cue: (ctx) => ctx.codeFiles.some((f) => f.code.includes("defineProps")),
       verify: async (ctx) => ({
         findings: [

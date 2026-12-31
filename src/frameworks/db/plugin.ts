@@ -1,51 +1,51 @@
 // lemmascript-exempt(io-adapter): Built-in Database & Workflows framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
-import type { FrameworkCatalogRule, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasDbImportCue, type DbObligation } from "./extract"
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isDbFileInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasDbImportCue(f.code)
 
-export const DB_CATALOG_RULES: readonly FrameworkCatalogRule[] = [
-  [
-    "db/transaction-leak",
-    "framework/db",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Manual database transaction leaks on throw or queries after terminal commit/rollback",
-    "Roll back manual transactions inside catch/finally on every error path, or prefer callback-scoped db.transaction().",
-  ],
-  [
-    "db/toctou-double-spend",
-    "framework/db",
-    "security",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Check-then-act balance/quota/stock update outside transaction or atomic WHERE guard",
-    "Wrap the read-check-write inside db.transaction() with FOR UPDATE / serializable isolation, or use an atomic conditional WHERE balance >= amount update.",
-  ],
-  [
-    "db/webhook-non-idempotent",
-    "framework/db",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Webhook or job consumer performs stateful write without idempotency/event ID tracking",
-    "Check and record the event or job ID in a unique-constrained log table (or ON CONFLICT DO NOTHING) before applying stateful effects.",
-  ],
-  [
-    "db/lock-unreleased",
-    "framework/db",
-    "correctness",
-    "error",
-    "smt-proved",
-    ["ast", "bayleaf"],
-    "Distributed lock acquired without release in a finally block",
-    "Release the acquired lock inside a finally block so thrown errors cannot leave it held.",
-  ],
+export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
+  {
+    id: "db/transaction-leak",
+    pack: "framework/db",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Manual database transaction leaks on throw or queries after terminal commit/rollback",
+    remediation: "Roll back manual transactions inside catch/finally on every error path, or prefer callback-scoped db.transaction().",
+  },
+  {
+    id: "db/toctou-double-spend",
+    pack: "framework/db",
+    category: "security",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Check-then-act balance/quota/stock update outside transaction or atomic WHERE guard",
+    remediation: "Wrap the read-check-write inside db.transaction() with FOR UPDATE / serializable isolation, or use an atomic conditional WHERE balance >= amount update.",
+  },
+  {
+    id: "db/webhook-non-idempotent",
+    pack: "framework/db",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Webhook or job consumer performs stateful write without idempotency/event ID tracking",
+    remediation: "Check and record the event or job ID in a unique-constrained log table (or ON CONFLICT DO NOTHING) before applying stateful effects.",
+  },
+  {
+    id: "db/lock-unreleased",
+    pack: "framework/db",
+    category: "correctness",
+    severity: "error",
+    proofLevel: "smt-proved",
+    needs: ["ast", "bayleaf"],
+    title: "Distributed lock acquired without release in a finally block",
+    remediation: "Release the acquired lock inside a finally block so thrown errors cannot leave it held.",
+  },
 ]
 
 const hasDbCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isDbFileInScope(f, ctx.onlyFiles))
@@ -85,6 +85,7 @@ const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOut
 }
 
 export const dbFrameworkPlugin: FrameworkPlugin = {
+  apiVersion: 1,
   id: "db",
   displayName: "Database & Workflows",
   phase: "extract",

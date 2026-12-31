@@ -23,7 +23,7 @@ Screenproof ships **12 modular framework plugins** and **18 machine-checked Dafn
 
 Screenproof also ships optional browser-safe runtime helpers with zero top-level framework imports:
 
-- `@ontoapp/screenproof/react` — `useScreenproofMachine` and React contract checks (`verifyExternalStoreContract`, `verifyReducerContract`, `verifyTransitionScheduleContract`).
+- `@ontoapp/screenproof/react` — `useScreenproofMachine` and React contract checks (`verifyReactExternalStoreContract`, `verifyReactReducerContract`, `verifyReactTransitionScheduleContract`).
 - `@ontoapp/screenproof/expo` — `AppState` bindings and mobile touch-target / SafeArea / keyboard checks.
 - `@ontoapp/screenproof/effect` — Effect 3.x machine and Effect 4.2 (`effect/ui`) checks.
 - `@ontoapp/screenproof/exact` — `.contract` compiler into statecharts, `QF_LRA` layout specs, and `SurfaceDriver`.

@@ -243,14 +243,9 @@ const FUZZ_EXT_RE = /\.(?:ts|tsx|mts|cts)$/
 const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
 
 const buildFeatures = (project: ProjectSnapshot): ShardWorkerInput["features"] => ({
-  hasReact: project.hasReact === true,
-  hasExpo: project.hasExpo === true,
-  hasEffect: project.hasEffect === true,
-  hasExact: project.hasExact === true,
-  hasLintPreset: project.hasLintPreset === true,
-  ...opt("hasI18nCatalog", project.hasI18nCatalog),
-  ...opt("hasSsr", project.hasSsr),
-  ...opt("hasAiBoundary", project.hasAiBoundary),
+  frameworks: project.frameworks ?? [],
+  capabilities: project.capabilities ?? {},
+  ...opt("mode", project.mode),
 })
 
 const buildShardBaseFields = (opts: ShardDispatchOptions) => ({

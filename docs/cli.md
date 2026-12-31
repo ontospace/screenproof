@@ -1,6 +1,6 @@
 # CLI, configuration, and presets
 
-Run `@ontoapp/screenproof` on Node `>= 22.5.0` or Bun `>= 1.4.0`. Solvers and TypeScript parsing are bundled.
+Formal verification for the rest of us. Point `@ontoapp/screenproof` at any TypeScript project on Node `>= 22.5.0` or Bun `>= 1.4.0`. Solvers and TypeScript parsing are bundled.
 
 ```sh
 bunx screenproof check src/                              # run static, formal, deep, prove, fuzz & plugin checks
@@ -83,7 +83,7 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
   ],
   "ignore": ["**/generated/**"],
   "engines": {
-    "z3TimeoutMs": 5000,
+    "smtTimeoutMs": 5000,
     "maxStates": 50000,
     "maxZones": 10000,
     "browserEngine": "auto"
