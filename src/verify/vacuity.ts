@@ -354,6 +354,7 @@ const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
     }
     let parenDepth = 0
     let bracketDepth = 0
+    let letDepth = 0
     let hasBody = false
     while (i < cleaned.length) {
       const ch = cleaned[i]!
@@ -377,8 +378,20 @@ const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
           hasBody = true
           break
         }
-        if (ch === ";") break
+        if (ch === ";") {
+          if (letDepth > 0) {
+            letDepth -= 1
+            i += 1
+            continue
+          }
+          break
+        }
         if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_']/.test(cleaned[i - 1]!))) {
+          if (/^var\b/.test(cleaned.slice(i))) {
+            letDepth += 1
+            i += 3
+            continue
+          }
           if (boundaryRe.test(cleaned.slice(i))) break
         }
       }

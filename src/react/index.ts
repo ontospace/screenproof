@@ -372,3 +372,15 @@ export const createReactProjectionAdapter = <S>(options: ReactProjectionAdapterO
     ...(options.createDriver !== undefined ? { createDriver: options.createDriver } : {}),
   }
 }
+
+export {
+  verifyExternalStoreContract,
+  verifyReducerContract,
+  verifyTransitionScheduleContract,
+  type ExternalStoreAction,
+  type ExternalStoreContractSpec,
+  type ExternalStoreLike,
+  type ReducerContractSpec,
+  type TransitionScheduleAction,
+  type TransitionScheduleContractSpec,
+} from "./conformance"

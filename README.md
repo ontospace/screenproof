@@ -16,9 +16,9 @@
 
 Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX code, state machines, routes, CSS, and async flows, then checks every reachable state or range inside those models and emits a concrete, human- and agent-readable counterexample when a property fails.
 
-For UI state machines, Screenproof compiles TypeScript straight to Dafny and verifies it with **Bayleaf**, our super-fast Dafny prover. Across the rest of your frontend, Screenproof runs inter-component cycle analysis, bounded model checking, symbolic CSS checks, data-flow analysis, and optional live browser verification.
+For UI state machines and framework contracts, Screenproof compiles TypeScript straight to Dafny and verifies it with **Bayleaf**, our super-fast Dafny prover. It ships Bayleaf-verified contract kernels for **React**, **Expo**, **Effect UI**, and **Exact** (kept current by weekly release-conformance CI), plus zero-config React 19 contract verifiers covering `useSyncExternalStore`, `useReducer` `Object.is` bailout, `startTransition` async scopes, `useOptimistic`, refs, hydration, `<Activity>`, and Server/Client boundaries. Across the rest of your frontend, Screenproof runs inter-component cycle analysis, bounded model checking, symbolic CSS checks, data-flow analysis, and optional live browser verification.
 
-Every finding includes a clear explanation, source location, and actionable fix. See [Proof levels](./docs/proof-levels.md) and [Deep verification](./docs/deep-verification.md) for what each engine proves and what stays outside its trust boundary.
+Every finding includes a clear explanation, source location, and actionable fix. See [Proof levels](./docs/proof-levels.md), [Deep verification](./docs/deep-verification.md), and [Framework kernels](./docs/framework-kernels.md) for what each engine proves and what stays outside its trust boundary.
 
 ## Install
 
@@ -276,6 +276,7 @@ In addition to the 50 plugin rules, `screenproof rules --profile all` lists all 
 ## Docs
 
 - [Getting started](./docs/getting-started.md)
+- [Framework kernels](./docs/framework-kernels.md)
 - [Deep verification](./docs/deep-verification.md)
 - [Bundler integration](./docs/bundler.md)
 - [Config and presets](./docs/config-and-presets.md)

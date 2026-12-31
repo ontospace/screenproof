@@ -1,0 +1,174 @@
+name: Framework Conformance
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      framework:
+        description: "Optional framework filter (react, expo, effect, exact)"
+        required: false
+        type: string
+      target_version:
+        description: "Optional upstream framework version tag recorded in drift reports"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - "specs/frameworks/**"
+      - "scripts/verify-framework-specs.ts"
+      - "src/react/conformance.ts"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Detect optional native bayleaf
+        id: bayleaf
+        run: |
+          bayleaf_bin="${BAYLEAF_PATH:-$(command -v bayleaf || true)}"
+          if [ -n "$bayleaf_bin" ] && [ -x "$bayleaf_bin" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            echo "Found native bayleaf at $bayleaf_bin"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Native bayleaf binary not installed; vacuity checks run and proof verification reports skipped-no-bayleaf."
+          fi
+      - run: bun install --frozen-lockfile
+      - name: Verify framework Bayleaf specs
+        id: verify_specs
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        env:
+          FRAMEWORK_FILTER: ${{ inputs.framework }}
+        run: |
+          set -o pipefail
+          if [ -n "$FRAMEWORK_FILTER" ]; then
+            bun scripts/verify-framework-specs.ts --framework "$FRAMEWORK_FILTER" --json | tee framework-specs-report.json
+          else
+            bun scripts/verify-framework-specs.ts --json | tee framework-specs-report.json
+          fi
+      - name: Run framework conformance tests
+        id: conformance_tests
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        run: |
+          set -o pipefail
+          bun test \
+            test/react-contracts-1.test.ts \
+            test/react-contracts-2.test.ts \
+            test/framework-specs-react.test.ts \
+            test/framework-specs-multi.test.ts 2>&1 | tee framework-tests.log
+      - name: Report framework drift issue
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (steps.verify_specs.outcome == 'failure' || steps.conformance_tests.outcome == 'failure')
+        uses: actions/github-script@v7
+        env:
+          FRAMEWORK_FILTER: ${{ inputs.framework }}
+          TARGET_VERSION: ${{ inputs.target_version }}
+          SPECS_OUTCOME: ${{ steps.verify_specs.outcome }}
+          TESTS_OUTCOME: ${{ steps.conformance_tests.outcome }}
+          BAYLEAF_AVAILABLE: ${{ steps.bayleaf.outputs.available }}
+        with:
+          script: |
+            const fs = require("node:fs")
+            const label = "framework-drift"
+            const title = "Framework conformance drift detected"
+            const { owner, repo } = context.repo
+
+            const readTruncated = (filePath, maxChars) => {
+              if (!fs.existsSync(filePath)) return "(no output captured)"
+              const text = fs.readFileSync(filePath, "utf8").trim()
+              if (text.length <= maxChars) return text
+              return `${text.slice(0, maxChars)}\n... (truncated)`
+            }
+
+            let failingContracts = ""
+            if (fs.existsSync("framework-specs-report.json")) {
+              try {
+                const report = JSON.parse(fs.readFileSync("framework-specs-report.json", "utf8"))
+                const bad = (report.results || []).filter((r) => r.status === "failed" || r.status === "vacuous" || r.status === "missing")
+                if (bad.length > 0) {
+                  failingContracts = bad
+                    .map((r) => `- \`${r.path}\` (${r.status}): ${r.reason || "no reason"}`)
+                    .join("\n")
+                } else {
+                  failingContracts = "- No failing `.dfy` modules reported."
+                }
+              } catch {
+                failingContracts = `- Could not parse \`framework-specs-report.json\`.\n\n\`\`\`\n${readTruncated("framework-specs-report.json", 4000)}\n\`\`\``
+              }
+            } else {
+              failingContracts = "- `framework-specs-report.json` was not produced."
+            }
+
+            const testLog = readTruncated("framework-tests.log", 20000)
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`
+            const scopeLine = process.env.FRAMEWORK_FILTER ? `Framework: \`${process.env.FRAMEWORK_FILTER}\`` : "Framework: all"
+            const versionLine = process.env.TARGET_VERSION ? `Target version: \`${process.env.TARGET_VERSION}\`` : "Target version: manifest default"
+            const body = [
+              `Automated conformance check failed on run [${context.runId}](${runUrl}).`,
+              "",
+              `- Trigger: \`${context.eventName}\``,
+              `- ${scopeLine}`,
+              `- ${versionLine}`,
+              `- Native bayleaf available: \`${process.env.BAYLEAF_AVAILABLE}\``,
+              `- Spec verifier outcome: \`${process.env.SPECS_OUTCOME}\``,
+              `- Conformance tests outcome: \`${process.env.TESTS_OUTCOME}\``,
+              "",
+              "## Failing kernel contracts",
+              "",
+              failingContracts,
+              "",
+              "## Conformance test output",
+              "",
+              "```text",
+              testLog,
+              "```",
+            ].join("\n").slice(0, 60000)
+
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: label,
+                color: "d93f0b",
+                description: "Automated framework kernel or contract conformance drift",
+              })
+            } catch (err) {
+              if (err.status !== 422) throw err
+            }
+
+            const existing = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              labels: label,
+              state: "open",
+              per_page: 20,
+            })
+
+            if (existing.data.length > 0) {
+              const target = existing.data[0]
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: target.number,
+                title,
+                body,
+              })
+              core.info(`Updated existing issue #${target.number}`)
+            } else {
+              const created = await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: [label],
+              })
+              core.info(`Created issue #${created.data.number}`)
+            }

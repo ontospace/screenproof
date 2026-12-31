@@ -2,10 +2,15 @@
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
+import { verifyBailoutContracts } from "./bailout-contracts"
 import { verifyCommitOrder } from "./commit-order"
 import { verifyConcurrent } from "./concurrent"
 import { verifyIdentityLeak } from "./identity-leak"
 import { verifyPingPong } from "./ping-pong"
+import { verifyReconcileHydration } from "./reconcile-hydration"
+import { verifyRefsLifecycle } from "./refs-lifecycle"
+import { verifySyncStore } from "./sync-store"
+import { verifyTransitionsSuspense } from "./transitions-suspense"
 
 /** Source unit accepted by all deep React-tree verifiers (accepts optional cached AST). */
 export interface ReactTreeSourceFile {
@@ -63,7 +68,17 @@ export interface ReactTreeCheckResult {
   readonly receipts: readonly EngineReceipt[]
 }
 
-export { verifyCommitOrder, verifyConcurrent, verifyIdentityLeak, verifyPingPong }
+export {
+  verifyBailoutContracts,
+  verifyCommitOrder,
+  verifyConcurrent,
+  verifyIdentityLeak,
+  verifyPingPong,
+  verifyReconcileHydration,
+  verifyRefsLifecycle,
+  verifySyncStore,
+  verifyTransitionsSuspense,
+}
 
 /** Compute Tarjan strongly connected components over a directed adjacency list. */
 export const tarjanScc = (nodes: ReadonlySet<string>, adj: ReadonlyMap<string, readonly { readonly to: string }[]>): string[][] => {
@@ -129,9 +144,11 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
 ]
 
 /**
- * Run all 4 deep inter-component React tree & concurrent rendering verifiers:
+ * Run all 9 deep React tree, concurrent rendering, and React 19 contract verifiers:
  * ping-pong termination, post-order fiber commit order, identity-change stale state 2-safety,
- * and concurrent tearing / optimistic rollback / `use(promise)` livelock checks.
+ * concurrent tearing / optimistic rollback / `use(promise)` livelock, external store coherence,
+ * bailout/memo/context/strict-mode contracts, refs lifecycle, transitions/suspense/error-boundary,
+ * and reconciliation/hydration/Activity/Flight/flushSync contracts.
  */
 export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
   if (opts.signal?.aborted) {
@@ -139,21 +156,23 @@ export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[],
   }
   const ts = await loadTypeScript()
   const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: getCachedAst(ts, opts.astCache, f.path, f.code) })) : files
-  const [pingPong, commitOrder, identityLeak, concurrent] = await Promise.all([
+  const results = await Promise.all([
     verifyPingPong(parsedFiles, opts),
     verifyCommitOrder(parsedFiles, opts),
     verifyIdentityLeak(parsedFiles, opts),
     verifyConcurrent(parsedFiles, opts),
+    verifySyncStore(parsedFiles, opts),
+    verifyBailoutContracts(parsedFiles, opts),
+    verifyRefsLifecycle(parsedFiles, opts),
+    verifyTransitionsSuspense(parsedFiles, opts),
+    verifyReconcileHydration(parsedFiles, opts),
   ])
 
-  const findings = [...pingPong.findings, ...commitOrder.findings, ...identityLeak.findings, ...concurrent.findings]
-  const proved = [...pingPong.proved, ...commitOrder.proved, ...identityLeak.proved, ...concurrent.proved]
-  const receipts = [...pingPong.receipts, ...commitOrder.receipts, ...identityLeak.receipts, ...concurrent.receipts]
+  const findings = results.flatMap((r) => r.findings)
+  const proved = results.flatMap((r) => r.proved)
+  const receipts = results.flatMap((r) => r.receipts)
   const hasSmt =
-    receipts.length > 0 ||
-    findings.some((f) => f.level === "smt-proved") ||
-    proved.some((p) => p.level === "smt-proved") ||
-    [pingPong, commitOrder, identityLeak, concurrent].some((r) => r.proofLevel === "smt-proved")
+    receipts.length > 0 || findings.some((f) => f.level === "smt-proved") || proved.some((p) => p.level === "smt-proved") || results.some((r) => r.proofLevel === "smt-proved")
 
   return {
     ok: !findings.some((f) => f.severity === "error"),

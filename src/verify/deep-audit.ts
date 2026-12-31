@@ -37,8 +37,10 @@ const isDeepSuiteEnabled = (enabledRuleIds: ReadonlySet<string> | undefined, pre
   return false
 }
 
-const hasReactTreeCue = (c: string): boolean =>
-  c.includes("useState") || c.includes("useEffect") || c.includes("useLayoutEffect") || c.includes("useOptimistic") || c.includes("startTransition")
+const REACT_TREE_CUE_RE =
+  /\b(?:useState|useEffect|useLayoutEffect|useOptimistic|startTransition|useTransition|useDeferredValue|useActionState|useSyncExternalStore|useReducer|useImperativeHandle|useRef|ErrorBoundary|componentDidCatch|flushSync|createContext)\b|<Activity\b|\.Provider\b|\bmemo\s*\(|["']use client["']|["']use server["']/
+
+const hasReactTreeCue = (c: string): boolean => REACT_TREE_CUE_RE.test(c)
 
 const hasConcurrencyCue = (c: string): boolean =>
   c.includes("useQuery") ||

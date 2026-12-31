@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "frameworks": {
+    "react": {
+      "packages": ["react", "react-dom"],
+      "verifiedVersions": {
+        "react": "19.x",
+        "react-dom": "19.x"
+      },
+      "peerRanges": {
+        "react": ">=18.0.0"
+      },
+      "specDir": "specs/frameworks/react",
+      "modules": ["UpdateQueue.dfy", "RenderCommit.dfy", "ExternalStore.dfy", "TransitionsSuspense.dfy", "ReconcileHydration.dfy"],
+      "conformanceTestCommand": "bun test test/react-contracts-1.test.ts test/react-contracts-2.test.ts test/framework-specs-react.test.ts"
+    },
+    "expo": {
+      "packages": ["expo", "react-native"],
+      "verifiedVersions": {
+        "expo": "52.x",
+        "react-native": "0.76.x"
+      },
+      "peerRanges": {
+        "react-native": ">=0.74.0"
+      },
+      "specDir": "specs/frameworks/expo",
+      "modules": ["NavigationLifecycle.dfy", "OfflineSync.dfy"],
+      "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
+    },
+    "effect": {
+      "packages": ["effect"],
+      "verifiedVersions": {
+        "effect": "3.x"
+      },
+      "peerRanges": {
+        "effect": ">=3.0.0"
+      },
+      "specDir": "specs/frameworks/effect",
+      "modules": ["CommandConcurrency.dfy", "StreamAndQuery.dfy"],
+      "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
+    },
+    "exact": {
+      "packages": ["@ontoapp/exact"],
+      "verifiedVersions": {
+        "@ontoapp/exact": "latest"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/exact",
+      "modules": ["UiMachineKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
+    }
+  }
+}

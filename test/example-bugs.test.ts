@@ -27,9 +27,12 @@ describe("example-bugs showcase", () => {
     const receipt = JSON.parse(res.stdout) as VerificationReceipt
     expect(receipt.passed).toBe(false)
 
-    // React (cross-component ping-pong + concurrent useOptimistic)
+    // React (cross-component ping-pong, concurrent useOptimistic, React 19 contracts)
     expect(findBy(receipt, "react/FilterBar.tsx", "deep/react/react-tree-ping-pong-divergence")?.message).toContain("SearchPage -> FilterBar")
     expect(findBy(receipt, "react/ConcurrentFeed.tsx", "deep/react/concurrent-optimistic-rollback-clobber")?.counterexample).toContain("deleteAt(0)")
+    expect(findBy(receipt, "react/SyncStoreTear.tsx", "deep/react/react-sync-store-unstable-snapshot")).toBeDefined()
+    expect(findBy(receipt, "react/TransitionScopeLoss.tsx", "deep/react/react-transition-post-await-scope-loss")).toBeDefined()
+    expect(findBy(receipt, "react/ReducerBailout.tsx", "deep/react/react-reducer-inplace-mutation-bailout")).toBeDefined()
 
     // Expo / React Native (identity leak + optimistic cache linearizability)
     expect(findBy(receipt, "expo/AccountSheet.tsx", "deep/react/identity-leak-missing-key")?.counterexample).toContain('selectedUserId="bob"')
