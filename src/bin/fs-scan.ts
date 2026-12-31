@@ -364,6 +364,7 @@ export const buildProjectSnapshot = (
     rootDir: scan.rootDir,
     files: scan.files,
     ...features,
+    detectedFrameworks: listDetectedFrameworks(features),
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(scan.rootDir, relPath)

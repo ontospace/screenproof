@@ -4,15 +4,16 @@ import { dirname, join, resolve } from "node:path"
 import { EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { detectProjectFeatures, listDetectedFrameworks, scanProjectFiles, type ProjectFeatures } from "./fs-scan"
 
-const SKILL_TOPIC_SET = new Set(["react", "expo", "effect", "exact"])
+const SKILL_TOPIC_SET = new Set(["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "exact"])
 const AGENTS_MARKER = "screenproof check"
 
 const buildStarterConfig = (mode: "app" | "library") => ({
+  schemaVersion: 1,
   $schema: "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
   ...(mode === "library" ? { mode: "library" as const } : {}),
   extends: ["recommended"],
   engines: {
-    z3TimeoutMs: 5000,
+    smtTimeoutMs: 5000,
     maxStates: 50000,
     maxZones: 10000,
     browserEngine: "auto",
@@ -57,8 +58,24 @@ const buildCiWorkflow = (mode: "app" | "library"): string => {
     "    steps:",
     "      - uses: actions/checkout@v4",
     "      - uses: oven-sh/setup-bun@v2",
+    "      - name: Install Z3 solver",
+    "        run: sudo apt-get update && sudo apt-get install -y z3",
     "      - run: bun install --frozen-lockfile",
-    `      - run: bunx --bun @ontoapp/screenproof check --format github${modeFlag}`,
+    "      - name: Cache Screenproof verification results",
+    "        uses: actions/cache@v4",
+    "        with:",
+    "          path: .screenproof-cache",
+    "          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}",
+    "          restore-keys: |",
+    "            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-",
+    "            screenproof-${{ runner.os }}-",
+    "      - name: Verify with Screenproof",
+    `        run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format github${modeFlag}`,
+    "      # Optional Code Scanning upload:",
+    `      # - run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format sarif${modeFlag} > screenproof.sarif`,
+    "      # - uses: github/codeql-action/upload-sarif@v3",
+    "      #   with:",
+    "      #     sarif_file: screenproof.sarif",
     "",
   ].join("\n")
 }

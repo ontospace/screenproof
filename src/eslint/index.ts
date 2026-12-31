@@ -50,7 +50,7 @@ const readPackageVersion = (): string => {
   return typeof __SCREENPROOF_VERSION__ === "string" ? __SCREENPROOF_VERSION__ : "0.0.0"
 }
 
-const RULE_DOC_BASE = "https://github.com/ontospace/screenproof/blob/main/docs/eslint-and-oxlint.md"
+const RULE_DOC_BASE = "https://github.com/ontospace/screenproof/blob/main/docs/integrations.md"
 
 export const meta: EslintPluginMeta = { name: "screenproof", version: readPackageVersion() }
 

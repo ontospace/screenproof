@@ -67,7 +67,7 @@ console.log("RESOLVE_OK:" + codeSubpaths.length + ":" + metadataSubpaths.length)
 `
 
 const buildConsumerTypesSource = (): string => `
-import type { ProofLevel, VerificationReceipt } from "@ontoapp/screenproof";
+import type { ProjectMode, ProofLevel, ScreenproofConfig, VerificationReceipt } from "@ontoapp/screenproof";
 import { bindUiMachine, defineConfig, presets } from "@ontoapp/screenproof";
 import { statechart as scNs, verifyStatechart } from "@ontoapp/screenproof/check";
 import type { FuzzReport, RaceReport } from "@ontoapp/screenproof/testing";
@@ -89,8 +89,8 @@ import type { ExactCompileResult, ExactContract } from "@ontoapp/screenproof/exa
 import { compileExactContract } from "@ontoapp/screenproof/exact";
 import type { BundlerScreenproofOptions, ViteScreenproofPlugin } from "@ontoapp/screenproof/bundler";
 import { viteScreenproof } from "@ontoapp/screenproof/bundler";
-import { composeWithKernel, defineFrameworkPlugin, testFrameworkPlugin } from "@ontoapp/screenproof/frameworks";
-import { verifyReducerContract, verifySignalContract, verifyStoreContract } from "@ontoapp/screenproof/contracts";
+import { composeWithKernel, defineFrameworkPlugin, testFrameworkPlugin, type FrameworkRuleSpec } from "@ontoapp/screenproof/frameworks";
+import { verifyReducerContract, verifySignalContract, verifyStoreContract, type ReducerContractSpec, type SignalContractSpec, type StoreContractSpec } from "@ontoapp/screenproof/contracts";
 
 export type CheckTypes = [
   ProofLevel,
@@ -116,6 +116,12 @@ export type CheckTypes = [
   ExactContract,
   BundlerScreenproofOptions,
   ViteScreenproofPlugin,
+  ProjectMode,
+  FrameworkRuleSpec,
+  StoreContractSpec<unknown>,
+  ReducerContractSpec<unknown, unknown>,
+  SignalContractSpec<unknown>,
+  ScreenproofConfig["frameworkPlugins"],
 ];
 
 export const checkValues = {

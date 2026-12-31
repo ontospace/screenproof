@@ -5,7 +5,18 @@ import { proveDafnyWithBayleaf, type BayleafBackend } from "../verify/bayleaf"
 import { proveAgainstFrameworkKernel, type BuiltinKernelId, type ComposeKernelOptions, type ComposeKernelResult, type KernelId } from "../verify/kernel-compose"
 import { checkDafnyVacuity } from "../verify/vacuity"
 import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin } from "./registry"
-import type { FrameworkCatalogRule, FrameworkKernelSpec, FrameworkPhase, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "./types"
+import type {
+  FrameworkCatalogRule,
+  FrameworkCatalogRuleTuple,
+  FrameworkKernelSpec,
+  FrameworkPhase,
+  FrameworkPlugin,
+  FrameworkPluginInput,
+  FrameworkRuleSpec,
+  FrameworkSourceFile,
+  FrameworkVerifyContext,
+  FrameworkVerifyOutput,
+} from "./types"
 
 export { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin }
 export type {
@@ -13,9 +24,12 @@ export type {
   ComposeKernelOptions,
   ComposeKernelResult,
   FrameworkCatalogRule,
+  FrameworkCatalogRuleTuple,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,
+  FrameworkPluginInput,
+  FrameworkRuleSpec,
   FrameworkSourceFile,
   FrameworkVerifyContext,
   FrameworkVerifyOutput,
@@ -60,6 +74,7 @@ export interface FixtureCheckResult {
 }
 
 export interface FrameworkPluginTestReport {
+  readonly schemaVersion: 1
   readonly pluginId: string
   readonly ok: boolean
   readonly kernels: readonly KernelCheckResult[]
@@ -69,11 +84,23 @@ export interface FrameworkPluginTestReport {
 
 const RAW_SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
 
-/** Define and minimally validate a Screenproof framework plugin. */
-export const defineFrameworkPlugin = (plugin: FrameworkPlugin): FrameworkPlugin => {
+const normalizeVerify =
+  (verify: FrameworkPluginInput["verify"]): FrameworkPlugin["verify"] =>
+  async (ctx) => {
+    const out = await verify(ctx)
+    return {
+      findings: out.findings,
+      proved: out.proved,
+      coveredRuleIds: out.coveredRuleIds ?? new Set<string>(),
+      trustBoundary: out.trustBoundary ?? [],
+    }
+  }
+
+/** Define and minimally validate a Screenproof framework plugin, defaulting optional verify output fields. */
+export const defineFrameworkPlugin = (plugin: FrameworkPluginInput): FrameworkPlugin => {
   if (plugin.id.trim().length === 0) throw new Error("Framework plugin id must be non-empty.")
   if (plugin.displayName.trim().length === 0) throw new Error(`Framework plugin "${plugin.id}" displayName must be non-empty.`)
-  return plugin
+  return { ...plugin, apiVersion: plugin.apiVersion ?? 1, verify: normalizeVerify(plugin.verify) }
 }
 
 /** Compose a user-extracted Dafny module against a verified Screenproof framework kernel. */
@@ -205,6 +232,6 @@ export const testFrameworkPlugin = async (plugin: FrameworkPlugin, fixtures: Fra
   const negatives = await runFixtureList(plugin, fixtures.negative ?? [], runNegativeFixture, fixtures)
   const allFixtures = [...positives, ...negatives]
   const failures = [...collectKernelFailures(kernels), ...allFixtures.flatMap((f) => f.failures)]
-  const report: FrameworkPluginTestReport = { pluginId: plugin.id, ok: failures.length === 0, kernels, fixtures: allFixtures, failures }
+  const report: FrameworkPluginTestReport = { schemaVersion: 1, pluginId: plugin.id, ok: failures.length === 0, kernels, fixtures: allFixtures, failures }
   return maybeThrowReport(report, fixtures.assert !== false)
 }

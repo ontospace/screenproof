@@ -197,10 +197,12 @@ export interface ReceiptFinding {
   readonly level?: ProofLevel
   readonly counterexample?: string
   readonly replayToken?: string
+  readonly meta?: Readonly<Record<string, unknown>>
 }
 
 /** Versioned verification receipt combining proved claims and explicit trust boundaries. */
 export interface VerificationReceipt {
+  readonly schemaVersion?: 1
   readonly version: 1
   readonly target: string
   readonly passed: boolean

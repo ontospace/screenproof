@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 
+export type ProjectMode = "auto" | "app" | "library"
 export type RuleCategory = "correctness" | "policy"
 export type RuleSeverity = "off" | "warn" | "error"
 export type PresetName = "recommended" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
@@ -41,6 +42,8 @@ export interface ProjectSnapshot {
   readonly hasSsr?: boolean
   readonly hasAiBoundary?: boolean
   readonly hasLintPreset?: boolean
+  readonly detectedFrameworks?: readonly string[]
+  readonly mode?: ProjectMode
   readonly readFile: (relPath: string) => string | undefined
 }
 
@@ -142,16 +145,50 @@ export interface ScreenproofOverride {
   readonly rules?: Readonly<Record<string, RuleSetting>>
 }
 
+/** Declarative metadata for a rule contributed by a framework plugin (browser-safe). */
+export interface FrameworkRuleSpec {
+  readonly id: string
+  readonly pack: string
+  readonly category: "correctness" | "a11y" | "security" | "compliance" | "performance"
+  readonly severity: "error" | "warning" | "inconclusive"
+  readonly proofLevel: ProofLevel
+  readonly needs: readonly ("ast" | "smt" | "bayleaf" | "chromium")[]
+  readonly title: string
+  readonly remediation: string
+  readonly preset?: PresetName
+  readonly fixable?: boolean
+  readonly docsUrl?: string
+  readonly deprecated?: boolean | string
+}
+
+/** Browser-safe structural contract accepted by `ScreenproofConfig.frameworkPlugins`. */
+export interface FrameworkPluginConfigEntry {
+  readonly apiVersion?: 1
+  readonly version?: string
+  readonly extensions?: readonly string[]
+  readonly id: string
+  readonly displayName: string
+  readonly phase: "deep" | "extract"
+  readonly packages: readonly string[]
+  readonly kernels: readonly { readonly id: string; readonly moduleName: string; readonly specPath?: string }[]
+  readonly rules: readonly unknown[]
+  readonly cue: (ctx: never) => boolean
+  readonly verify: (ctx: never) => Promise<unknown>
+}
+
 export interface ScreenproofConfig {
+  readonly schemaVersion?: 1
   readonly $schema?: string
-  readonly mode?: "app" | "library"
+  readonly mode?: ProjectMode
   readonly autoDiscoverPlugins?: boolean
   readonly extends?: readonly PresetName[]
   readonly plugins?: readonly ScreenproofPlugin[]
+  readonly frameworkPlugins?: readonly FrameworkPluginConfigEntry[]
   readonly rules?: Readonly<Record<string, RuleSetting>>
   readonly overrides?: readonly ScreenproofOverride[]
   readonly ignore?: readonly string[]
   readonly engines?: {
+    /** @deprecated Prefer `smtTimeoutMs`. */
     readonly z3TimeoutMs?: number
     readonly smtTimeoutMs?: number
     readonly maxStates?: number

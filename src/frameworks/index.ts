@@ -54,4 +54,17 @@ export {
   runFrameworkPlugins,
   unregisterFrameworkPlugin,
 } from "./registry"
-export type { FrameworkCatalogRule, FrameworkKernelSpec, FrameworkPhase, FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "./types"
+export type {
+  FrameworkCatalogRule,
+  FrameworkCatalogRuleTuple,
+  FrameworkKernelSpec,
+  FrameworkPhase,
+  FrameworkPlugin,
+  FrameworkPluginInput,
+  FrameworkRuleSpec,
+  FrameworkSourceFile,
+  FrameworkVerifyContext,
+  FrameworkVerifyOutput,
+  FrameworkVerifyPartialOutput,
+  InternalFrameworkVerifyContext,
+} from "./types"

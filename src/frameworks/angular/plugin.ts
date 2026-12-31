@@ -60,7 +60,12 @@ const ANGULAR_RULES: readonly FrameworkCatalogRule[] = [
   ],
 ]
 
-const findingSeverity = (ruleId: string): ReceiptFinding["severity"] => (ANGULAR_RULES.find((r) => r[0] === ruleId)?.[3] === "warning" ? "warning" : "error")
+const ruleTupleId = (r: FrameworkCatalogRule): string => (Array.isArray(r) ? r[0] : (r as import("../types").FrameworkRuleSpec).id)
+const ruleTupleSev = (r: FrameworkCatalogRule): string => (Array.isArray(r) ? r[3] : (r as import("../types").FrameworkRuleSpec).severity)
+const findingSeverity = (ruleId: string): ReceiptFinding["severity"] => {
+  const match = ANGULAR_RULES.find((r) => ruleTupleId(r) === ruleId)
+  return match !== undefined && ruleTupleSev(match) === "warning" ? "warning" : "error"
+}
 const hasAngularCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasAngularImportCue(f.code))
 
 const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").AngularComposeOptions => ({

@@ -43,7 +43,12 @@ describe("HTTP server framework plugin", () => {
     expect(httpFrameworkPlugin.packages).toEqual(["express", "fastify", "hono", "koa", "@trpc/server"])
     expect(httpFrameworkPlugin.kernels[0]?.id).toBe("http/MiddlewareAuthKernel")
     expect(httpFrameworkPlugin.kernels[0]?.moduleName).toBe("HttpMiddlewareAuthKernel")
-    expect(HTTP_CATALOG_RULES.map((r) => r[0])).toEqual(["http/double-response", "http/unauthenticated-mutation", "http/ssrf-url-bypass", "http/path-traversal-bypass"])
+    expect(HTTP_CATALOG_RULES.map((r) => ("id" in r ? r.id : r[0]))).toEqual([
+      "http/double-response",
+      "http/unauthenticated-mutation",
+      "http/ssrf-url-bypass",
+      "http/path-traversal-bypass",
+    ])
   })
 
   test("MiddlewareAuthKernel.dfy passes static Dafny vacuity guard and Bayleaf verify", async () => {

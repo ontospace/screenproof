@@ -44,7 +44,7 @@ describe("SolidJS framework plugin", () => {
     expect(solidFrameworkPlugin.phase).toBe("extract")
     expect(solidFrameworkPlugin.packages).toEqual(["solid-js"])
     expect(solidFrameworkPlugin.kernels).toEqual([{ id: "solid/SignalsKernel", moduleName: "SolidSignalsKernel", specPath: "specs/frameworks/solid/SignalsKernel.dfy" }])
-    expect(solidFrameworkPlugin.rules.map((r) => r[0])).toEqual([
+    expect(solidFrameworkPlugin.rules.map((r) => ("id" in r ? r.id : r[0]))).toEqual([
       "solid/props-destructure-reactivity-loss",
       "solid/effect-signal-cycle",
       "solid/memo-impure-write",

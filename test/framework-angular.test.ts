@@ -45,7 +45,7 @@ describe("Angular framework plugin", () => {
     expect(angularFrameworkPlugin.phase).toBe("extract")
     expect(angularFrameworkPlugin.packages).toContain("@angular/core")
     expect(angularFrameworkPlugin.kernels[0]?.id).toBe("angular/SignalsRxKernel")
-    expect(angularFrameworkPlugin.rules.map((r) => r[0])).toEqual([
+    expect(angularFrameworkPlugin.rules.map((r) => ("id" in r ? r.id : r[0]))).toEqual([
       "angular/subscription-lifecycle-leak",
       "angular/computed-impure-write",
       "angular/effect-signal-cycle",

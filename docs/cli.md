@@ -68,8 +68,9 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 ```json
 {
   "$schema": "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
+  "schemaVersion": 1,
   "extends": ["recommended"],
-  "mode": "app",
+  "mode": "auto",
   "autoDiscoverPlugins": true,
   "rules": {
     "a11y/motion-flash": "warn"

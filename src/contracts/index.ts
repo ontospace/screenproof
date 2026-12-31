@@ -7,6 +7,7 @@ export interface ContractCheckEntry {
 }
 
 export interface ContractCheckReport {
+  readonly schemaVersion: 1
   readonly ok: boolean
   readonly checks: readonly ContractCheckEntry[]
   readonly failures: readonly string[]
@@ -24,10 +25,21 @@ export interface StoreContractOptions<T> {
   readonly expectedServerSnapshot?: T
 }
 
+export interface StoreContractSpec<T> extends StoreContractOptions<T> {
+  readonly store: ExternalStoreLike<T>
+}
+
 export interface ReducerContractOptions<M> {
   readonly noopMessages?: readonly M[]
   readonly assert?: boolean
   readonly checkNoopStability?: boolean
+}
+
+export interface ReducerContractSpec<S, M> extends ReducerContractOptions<M> {
+  readonly reducer: (state: S, msg: M) => S
+  readonly initial: S
+  readonly messages: readonly M[]
+  readonly invariant: (state: S) => boolean
 }
 
 export interface SignalDiamondGraph<T> {
@@ -43,13 +55,17 @@ export interface SignalContractOptions<T> {
   readonly assert?: boolean
 }
 
+export interface SignalContractSpec<T> extends SignalContractOptions<T> {
+  readonly createGraph: () => SignalDiamondGraph<T>
+}
+
 const passEntry = (name: string): ContractCheckEntry => ({ name, ok: true })
 const failEntry = (name: string, message: string): ContractCheckEntry => ({ name, ok: false, message })
 const entryFromList = (name: string, failures: readonly string[]): ContractCheckEntry => (failures.length === 0 ? passEntry(name) : failEntry(name, failures.join("; ")))
 
 const buildReport = (subject: string, checks: readonly ContractCheckEntry[], shouldAssert: boolean): ContractCheckReport => {
   const failures = checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.message ?? "failed"}`)
-  const report: ContractCheckReport = { ok: failures.length === 0, checks, failures }
+  const report: ContractCheckReport = { schemaVersion: 1, ok: failures.length === 0, checks, failures }
   if (!report.ok && shouldAssert) throw new Error(`${subject} contract failed:\n- ${failures.join("\n- ")}`)
   return report
 }
@@ -137,14 +153,15 @@ const checkTearFreedom = <T>(store: ExternalStoreLike<T>, trigger: (() => void) 
 }
 
 /** Verify external store snapshot stability, tear freedom, and subscribe/unsubscribe idempotency. */
-export const verifyStoreContract = <T>(store: ExternalStoreLike<T>, opts: StoreContractOptions<T> = {}): ContractCheckReport => {
+export const verifyStoreContract = <T>(spec: StoreContractSpec<T>): ContractCheckReport => {
+  const { store } = spec
   const checks: ContractCheckEntry[] = [checkSnapshotStability(store)]
-  const serverCheck = checkServerSnapshot(store, opts)
+  const serverCheck = checkServerSnapshot(store, spec)
   if (serverCheck !== undefined) checks.push(serverCheck)
   checks.push(tryDoubleUnsubscribe(store.subscribe(() => {})))
-  checks.push(checkTearFreedom(store, opts.triggerUpdate))
-  checks.push(checkUnsubscribeDelivery(store, opts.triggerUpdate))
-  return buildReport("Store", checks, opts.assert === true)
+  checks.push(checkTearFreedom(store, spec.triggerUpdate))
+  checks.push(checkUnsubscribeDelivery(store, spec.triggerUpdate))
+  return buildReport("Store", checks, spec.assert === true)
 }
 
 interface TransitionResult<S> {
@@ -201,21 +218,15 @@ const runReducerSequence = <S, M>(
 }
 
 /** Verify reducer purity/determinism, invariant preservation, and clone-free no-op stability. */
-export const verifyReducerContract = <S, M>(
-  reducer: (state: S, msg: M) => S,
-  initial: S,
-  messages: readonly M[],
-  invariant: (state: S) => boolean,
-  opts: ReducerContractOptions<M> = {}
-): ContractCheckReport => {
-  const run = runReducerSequence(reducer, initial, messages, invariant, opts.checkNoopStability !== false)
+export const verifyReducerContract = <S, M>(spec: ReducerContractSpec<S, M>): ContractCheckReport => {
+  const run = runReducerSequence(spec.reducer, spec.initial, spec.messages, spec.invariant, spec.checkNoopStability !== false)
   const checks: ContractCheckEntry[] = [
     entryFromList("purity-determinism", run.purity),
     entryFromList("invariant-preservation", run.inv),
     entryFromList("noop-stability", run.noop),
   ]
-  if (opts.noopMessages !== undefined) checks.push(checkExplicitNoops(reducer, run.finalState, opts.noopMessages))
-  return buildReport("Reducer", checks, opts.assert === true)
+  if (spec.noopMessages !== undefined) checks.push(checkExplicitNoops(spec.reducer, run.finalState, spec.noopMessages))
+  return buildReport("Reducer", checks, spec.assert === true)
 }
 
 const hasInconsistentEmission = <T>(emitted: readonly T[], pred: ((derived: T) => boolean) | undefined): boolean => pred !== undefined && emitted.some((v) => !pred(v))
@@ -252,16 +263,16 @@ const checkDisposalCompleteness = <T>(graph: SignalDiamondGraph<T>, dispose: () 
 }
 
 /** Verify glitch-free diamond propagation and disposal completeness for reactive signal graphs. */
-export const verifySignalContract = <T>(createGraph: () => SignalDiamondGraph<T>, opts: SignalContractOptions<T>): ContractCheckReport => {
-  const graph = createGraph()
+export const verifySignalContract = <T>(spec: SignalContractSpec<T>): ContractCheckReport => {
+  const graph = spec.createGraph()
   const seen: T[] = []
   const dispose = graph.subscribeDerived((v) => {
     seen.push(v)
   })
   const glitchFailures: string[] = []
-  for (const value of opts.values) checkSignalValueStep(graph, value, seen, glitchFailures)
+  for (const value of spec.values) checkSignalValueStep(graph, value, seen, glitchFailures)
   const readMismatch = checkFinalDerivedRead(graph, seen)
   if (readMismatch !== undefined) glitchFailures.push(readMismatch)
-  const disposalCheck = checkDisposalCompleteness(graph, dispose, seen, opts.postDisposeValue ?? opts.values[0])
-  return buildReport("Signal", [entryFromList("glitch-free-diamond", glitchFailures), disposalCheck], opts.assert === true)
+  const disposalCheck = checkDisposalCompleteness(graph, dispose, seen, spec.postDisposeValue ?? spec.values[0])
+  return buildReport("Signal", [entryFromList("glitch-free-diamond", glitchFailures), disposalCheck], spec.assert === true)
 }

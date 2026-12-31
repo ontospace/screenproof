@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Built-in React framework plugin wrapping all 5 React Dafny kernels and deep React tree verification.
 import type { ReceiptFinding } from "../../receipt"
-import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
 
 const REACT_TREE_CUE_RE =
   /\b(?:useState|useEffect|useLayoutEffect|useOptimistic|startTransition|useTransition|useDeferredValue|useActionState|useSyncExternalStore|useReducer|useImperativeHandle|useRef|ErrorBoundary|componentDidCatch|flushSync|createContext)\b|<Activity\b|\.Provider\b|\bmemo\s*\(|["']use client["']|["']use server["']/
@@ -25,7 +25,7 @@ const attachCachedSourceFile = (
   return cached !== undefined ? { path: f.path, code: f.code, sourceFile: cached } : { path: f.path, code: f.code }
 }
 
-const makeReactDeepOpts = (ctx: FrameworkVerifyContext) => ({
+const makeReactDeepOpts = (ctx: InternalFrameworkVerifyContext) => ({
   timeoutMs: ctx.timeoutMs ?? 4000,
   ...(ctx.astCache !== undefined ? { astCache: ctx.astCache } : {}),
   ...(ctx.cache !== undefined ? { cache: ctx.cache } : {}),

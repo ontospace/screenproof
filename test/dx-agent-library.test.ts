@@ -189,7 +189,8 @@ describe("smart init, --fix --diff, and --watch", () => {
     expect(agents).toContain("screenproof check --changed --agent --library")
     expect(agents).toContain("screenproof skill react")
     const ci = readFileSync(join(dir, ".github/workflows/screenproof.yml"), "utf8")
-    expect(ci).toContain("screenproof check --format github --library")
+    expect(ci).toContain("actions/cache@v4")
+    expect(ci).toContain("screenproof check . --cache-dir .screenproof-cache --format github --library")
   })
 
   test("--fix --dry-run --diff prints unified diff without modifying source file", () => {

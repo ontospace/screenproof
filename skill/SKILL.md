@@ -116,7 +116,7 @@ Run `screenproof skill <topic>` for details across all 16 topics:
 - `pillars` — Verification domains across `@ontoapp/screenproof/check`
 - `browser` — CDP oracle (`blood-browser` and Chromium), live probes, jank oracle, crawler rollback, HTML reports
 - `prove` — Compiling TypeScript source to Dafny proofs, plus vacuity checks
-- `ci` — Exit codes, `--format`, `--baseline`, `--changed`, `--max-warnings`, and receipts
+- `ci` — Exit codes, caching (`--cache-dir .screenproof-cache` + `actions/cache@v4`), `init --ci` template, `--format`, `--baseline`, `--changed`, `--max-warnings`, and receipts
 
 ## Done means
 

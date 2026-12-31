@@ -20,6 +20,14 @@ export type BuiltinKernelId =
   | "effect/CommandConcurrency"
   | "effect/StreamAndQuery"
   | "exact/UiMachineKernel"
+  | "vue/ReactivityKernel"
+  | "svelte/RunesKernel"
+  | "solid/SignalsKernel"
+  | "angular/SignalsRxKernel"
+  | "nextjs/ServerKernel"
+  | "http/MiddlewareAuthKernel"
+  | "db/TransactionKernel"
+  | "prisma/PrismaKernel"
 
 export type KernelId = BuiltinKernelId | (string & {})
 
@@ -34,6 +42,14 @@ export const KERNEL_MODULE_NAMES: Readonly<Record<BuiltinKernelId, string>> = {
   "effect/CommandConcurrency": "EffectCommandConcurrency",
   "effect/StreamAndQuery": "EffectStreamAndQuery",
   "exact/UiMachineKernel": "ExactUiMachineKernel",
+  "vue/ReactivityKernel": "VueReactivityKernel",
+  "svelte/RunesKernel": "SvelteRunesKernel",
+  "solid/SignalsKernel": "SolidSignalsKernel",
+  "angular/SignalsRxKernel": "AngularSignalsRxKernel",
+  "nextjs/ServerKernel": "NextjsServerKernel",
+  "http/MiddlewareAuthKernel": "HttpMiddlewareAuthKernel",
+  "db/TransactionKernel": "DbTransactionKernel",
+  "prisma/PrismaKernel": "PrismaKernel",
 }
 
 export interface ComposeKernelOptions {

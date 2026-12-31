@@ -3,7 +3,7 @@ import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { VcCache } from "./cache"
-import { runFrameworkPlugins } from "../frameworks/index"
+import { runFrameworkPlugins, type InternalFrameworkVerifyContext } from "../frameworks/index"
 import { verifyConcurrencyDeep } from "./deep/concurrency/index"
 import { verifyJankDeep } from "./deep/jank/index"
 import { verifySecurityDeep } from "./deep/security/index"
@@ -173,23 +173,21 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   // 1. Registered deep-phase framework plugins (built-in: React 18/19 + all 5 React Dafny kernels)
   tasks.push(
     (async () => {
-      const fwOut = await runFrameworkPlugins(
-        {
-          project,
-          codeFiles,
-          tsxFiles,
-          allProjectPaths: project.files,
-          ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
-          ...(onlyFiles !== undefined ? { onlyFiles } : {}),
-          skipSmt: !useSmt,
-          timeoutMs,
-          astCache,
-          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-          ...(signal !== undefined ? { signal } : {}),
-          ...(opts.reactTreeGroup !== undefined ? { reactTreeGroup: opts.reactTreeGroup } : {}),
-        },
-        "deep"
-      )
+      const fwCtx: InternalFrameworkVerifyContext = {
+        project,
+        codeFiles,
+        tsxFiles,
+        allProjectPaths: project.files,
+        ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
+        ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+        skipSmt: !useSmt,
+        timeoutMs,
+        astCache,
+        ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        ...(opts.reactTreeGroup !== undefined ? { reactTreeGroup: opts.reactTreeGroup } : {}),
+      }
+      const fwOut = await runFrameworkPlugins(fwCtx, "deep")
       findings.push(...fwOut.findings)
       proved.push(...fwOut.proved)
       for (const id of fwOut.coveredRuleIds) coveredRuleIds.add(id)

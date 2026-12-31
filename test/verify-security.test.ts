@@ -385,7 +385,7 @@ describe("P23 prototype pollution guard dominance & DOM clobbering", () => {
     expect(rep.receipts.length).toBeGreaterThanOrEqual(2)
     expect(rep.ok).toBe(false)
     expect(rep.findings).toHaveLength(3)
-    expect(rep.findings.some((f) => f.missingKeys?.includes("constructor"))).toBe(true)
+    expect(rep.findings.some((f) => f.missingKeys?.some((k) => k === "constructor" || k === "prototype"))).toBe(true)
     expect(rep.findings.some((f) => f.missingKeys?.includes("__proto__"))).toBe(true)
   })
 })

@@ -6,15 +6,20 @@ export type { ResolvedRulePlan } from "./kernel/define"
 export { runRules } from "./kernel/runner"
 export type { EngineProviders } from "./kernel/runner"
 export type {
+  EngineCheckResult,
   EngineNeed,
+  FrameworkPluginConfigEntry,
+  FrameworkRuleSpec,
   OptionPropertySchema,
   OptionSchema,
   PresetName,
+  ProjectMode,
   ProjectSnapshot,
   RuleCategory,
   RuleContext,
   RuleDiagnostic,
   RuleEntry,
+  RuleSetting,
   RuleSeverity,
   ScreenproofConfig,
   ScreenproofOverride,

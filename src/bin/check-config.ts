@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { loadScreenproofConfig } from "../config/load"
 import { discoverPackagePlugins } from "../config/discover-plugins"
-import { registerFrameworkPlugin, unregisterFrameworkPlugin } from "../frameworks/index"
+import { registerFrameworkPlugin, unregisterFrameworkPlugin, type FrameworkPlugin } from "../frameworks/index"
 import { resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"
 import type { PresetName, ScreenproofConfig, ScreenproofPlugin } from "../kernel/types"
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
@@ -172,7 +172,7 @@ const isCapKind = (capHit: "max-files" | "max-duration" | "cancelled" | undefine
 
 export const resolveProjectMode = (cli: ParsedCli, config: ScreenproofConfig, features: ProjectFeatures): "app" | "library" => {
   if (cli.library) return "library"
-  if (config.mode !== undefined) return config.mode
+  if (config.mode === "app" || config.mode === "library") return config.mode
   return features.isLibrary === true ? "library" : "app"
 }
 
@@ -225,14 +225,14 @@ export const appendCheckMetadata = (
   pushConfigNotes(trustBoundary, loaded, rootDir, cli.profile)
 }
 
-/** Discover package plugins and register any framework plugins for the current check run. */
+/** Discover package plugins and register configured/discovered framework plugins for the current check run. */
 export const activateDiscoveredPlugins = async (
   rootDir: string,
   config: ScreenproofConfig
 ): Promise<{ readonly config: ScreenproofConfig; readonly warnings: readonly string[]; readonly cleanup: () => void }> => {
   const res = await discoverPackagePlugins(rootDir, { enabled: config.autoDiscoverPlugins !== false })
   const registeredIds: string[] = []
-  for (const fp of res.frameworkPlugins) {
+  for (const fp of [...((config.frameworkPlugins ?? []) as readonly FrameworkPlugin[]), ...res.frameworkPlugins]) {
     registerFrameworkPlugin(fp)
     registeredIds.push(fp.id)
   }

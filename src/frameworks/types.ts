@@ -1,10 +1,12 @@
 // lemmascript-exempt(io-adapter): Type contracts for modular Screenproof framework plugins.
 import type { ExtractedRouteMeta } from "../extract/routes"
-import type { ProjectSnapshot } from "../kernel/types"
+import type { FrameworkRuleSpec, ProjectMode, ProjectSnapshot } from "../kernel/types"
 import type { ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { SharedAstCache } from "../verify/ast-utils"
 import type { BayleafBackend } from "../verify/bayleaf"
 import type { VcCache } from "../verify/cache"
+
+export type { FrameworkRuleSpec }
 
 export interface FrameworkKernelSpec {
   readonly id: string
@@ -13,7 +15,7 @@ export interface FrameworkKernelSpec {
   readonly specPath?: string
 }
 
-export type FrameworkCatalogRule = readonly [
+export type FrameworkCatalogRuleTuple = readonly [
   id: string,
   pack: string,
   category: "correctness" | "a11y" | "security" | "compliance" | "performance",
@@ -23,6 +25,8 @@ export type FrameworkCatalogRule = readonly [
   title: string,
   remediation: string,
 ]
+
+export type FrameworkCatalogRule = FrameworkRuleSpec | FrameworkCatalogRuleTuple
 
 export interface FrameworkSourceFile {
   readonly path: string
@@ -44,6 +48,12 @@ export interface FrameworkVerifyContext {
   readonly astCache?: SharedAstCache
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
+  readonly mode?: ProjectMode
+  readonly options?: Readonly<Record<string, unknown>>
+}
+
+/** Internal extension carrying parallel worker shard hints not exposed in the public SDK. */
+export interface InternalFrameworkVerifyContext extends FrameworkVerifyContext {
   readonly reactTreeGroup?: "a" | "b"
 }
 
@@ -54,9 +64,19 @@ export interface FrameworkVerifyOutput {
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
+export interface FrameworkVerifyPartialOutput {
+  readonly findings: readonly ReceiptFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly coveredRuleIds?: ReadonlySet<string>
+  readonly trustBoundary?: readonly TrustBoundaryItem[]
+}
+
 export type FrameworkPhase = "deep" | "extract"
 
 export interface FrameworkPlugin {
+  readonly apiVersion?: 1
+  readonly version?: string
+  readonly extensions?: readonly string[]
   readonly id: string
   readonly displayName: string
   readonly phase: FrameworkPhase
@@ -66,4 +86,9 @@ export interface FrameworkPlugin {
   /** Fast predicate checking whether a project has cues relevant to this framework. */
   readonly cue: (ctx: FrameworkVerifyContext) => boolean
   readonly verify: (ctx: FrameworkVerifyContext) => Promise<FrameworkVerifyOutput>
+}
+
+/** Author-friendly plugin shape allowing `verify()` to omit optional `coveredRuleIds`/`trustBoundary`. */
+export interface FrameworkPluginInput extends Omit<FrameworkPlugin, "verify"> {
+  readonly verify: (ctx: FrameworkVerifyContext) => Promise<FrameworkVerifyPartialOutput>
 }

@@ -152,26 +152,30 @@ describe("contracts browser-safe conformance helpers", () => {
         }
       },
     }
-    const ok = verifyStoreContract(goodStore, {
+    const ok = verifyStoreContract({
+      store: goodStore,
       expectedServerSnapshot: snap,
       triggerUpdate: () => {
         snap = { count: snap.count + 1 }
         for (const fn of listeners) fn()
       },
     })
+    expect(ok.schemaVersion).toBe(1)
     expect(ok.ok).toBe(true)
 
     const unstable = verifyStoreContract({
-      getSnapshot: () => ({ fresh: true }),
-      subscribe: () => () => {},
+      store: {
+        getSnapshot: () => ({ fresh: true }),
+        subscribe: () => () => {},
+      },
     })
     expect(unstable.ok).toBe(false)
     expect(unstable.failures.some((f) => f.includes("snapshot-stability"))).toBe(true)
 
     let tornCount = 0
     const tornListeners = new Set<() => void>()
-    const torn = verifyStoreContract(
-      {
+    const torn = verifyStoreContract({
+      store: {
         getSnapshot: () => {
           tornCount += 1
           return { n: tornCount }
@@ -183,22 +187,22 @@ describe("contracts browser-safe conformance helpers", () => {
           }
         },
       },
-      {
-        triggerUpdate: () => {
-          for (const fn of tornListeners) fn()
-        },
-      }
-    )
+      triggerUpdate: () => {
+        for (const fn of tornListeners) fn()
+      },
+    })
     expect(torn.ok).toBe(false)
     expect(torn.failures.some((f) => f.includes("tear-freedom"))).toBe(true)
     expect(torn.failures.some((f) => f.includes("unsubscribe-silence"))).toBe(true)
 
     let unsubs = 0
     const badUnsub = verifyStoreContract({
-      getSnapshot: () => 1,
-      subscribe: () => () => {
-        unsubs += 1
-        if (unsubs > 1) throw new Error("already unsubscribed")
+      store: {
+        getSnapshot: () => 1,
+        subscribe: () => () => {
+          unsubs += 1
+          if (unsubs > 1) throw new Error("already unsubscribed")
+        },
       },
     })
     expect(badUnsub.ok).toBe(false)
@@ -213,16 +217,21 @@ describe("contracts browser-safe conformance helpers", () => {
       if (m.type === "dec" && s.count > 0) return { count: s.count - 1 }
       return s
     }
-    const okRes = verifyReducerContract(good, { count: 0 }, [{ type: "inc" }, { type: "dec" }, { type: "dec" }], (s) => s.count >= 0, {
+    const okRes = verifyReducerContract({
+      reducer: good,
+      initial: { count: 0 },
+      messages: [{ type: "inc" }, { type: "dec" }, { type: "dec" }],
+      invariant: (s) => s.count >= 0,
       noopMessages: [{ type: "noop" }],
     })
+    expect(okRes.schemaVersion).toBe(1)
     expect(okRes.ok).toBe(true)
 
     const mutating = (s: { count: number }, _m: M): S => {
       s.count += 1
       return s
     }
-    const mutRes = verifyReducerContract(mutating, { count: 0 }, [{ type: "inc" }], (s) => s.count >= 0)
+    const mutRes = verifyReducerContract({ reducer: mutating, initial: { count: 0 }, messages: [{ type: "inc" }], invariant: (s) => s.count >= 0 })
     expect(mutRes.ok).toBe(false)
     expect(mutRes.failures.some((f) => f.includes("mutated input state"))).toBe(true)
 
@@ -231,30 +240,34 @@ describe("contracts browser-safe conformance helpers", () => {
       tick += 1
       return { count: tick }
     }
-    const ndRes = verifyReducerContract(nondet, { count: 0 }, [{ type: "inc" }], () => true)
+    const ndRes = verifyReducerContract({ reducer: nondet, initial: { count: 0 }, messages: [{ type: "inc" }], invariant: () => true })
     expect(ndRes.ok).toBe(false)
     expect(ndRes.failures.some((f) => f.includes("non-deterministic"))).toBe(true)
 
     const cloningNoop = (s: S, _m: M): S => ({ ...s })
-    const cloneRes = verifyReducerContract(cloningNoop, { count: 0 }, [{ type: "noop" }], (s) => s.count >= 0, {
+    const cloneRes = verifyReducerContract({
+      reducer: cloningNoop,
+      initial: { count: 0 },
+      messages: [{ type: "noop" }],
+      invariant: (s) => s.count >= 0,
       noopMessages: [{ type: "noop" }],
     })
     expect(cloneRes.ok).toBe(false)
     expect(cloneRes.failures.some((f) => f.includes("cloned state"))).toBe(true)
 
-    const badInv = verifyReducerContract(
-      (s: S) => ({ count: s.count - 1 }),
-      { count: 0 },
-      [{ type: "dec" }],
-      (s) => s.count >= 0
-    )
+    const badInv = verifyReducerContract({
+      reducer: (s: S) => ({ count: s.count - 1 }),
+      initial: { count: 0 },
+      messages: [{ type: "dec" }],
+      invariant: (s) => s.count >= 0,
+    })
     expect(badInv.ok).toBe(false)
     expect(badInv.failures.some((f) => f.includes("invariant"))).toBe(true)
   })
 
   test("verifySignalContract verifies glitch-free diamonds and disposal completeness", () => {
-    const goodRes = verifySignalContract(
-      () => {
+    const goodRes = verifySignalContract({
+      createGraph: () => {
         let src = 0
         const listeners = new Set<(v: number) => void>()
         return {
@@ -273,12 +286,14 @@ describe("contracts browser-safe conformance helpers", () => {
           isConsistent: (d: number) => d % 2 === 0,
         }
       },
-      { values: [1, 2, 3], postDisposeValue: 4 }
-    )
+      values: [1, 2, 3],
+      postDisposeValue: 4,
+    })
+    expect(goodRes.schemaVersion).toBe(1)
     expect(goodRes.ok).toBe(true)
 
-    const glitchy = verifySignalContract(
-      () => {
+    const glitchy = verifySignalContract({
+      createGraph: () => {
         let left = 0
         let right = 0
         const listeners = new Set<(v: number) => void>()
@@ -298,11 +313,54 @@ describe("contracts browser-safe conformance helpers", () => {
           isConsistent: (d: number) => d % 2 === 0,
         }
       },
-      { values: [1, 2], postDisposeValue: 3 }
-    )
+      values: [1, 2],
+      postDisposeValue: 3,
+    })
     expect(glitchy.ok).toBe(false)
     expect(glitchy.failures.some((f) => f.includes("glitch"))).toBe(true)
     expect(glitchy.failures.some((f) => f.includes("disposed observer"))).toBe(true)
+  })
+
+  test("FrameworkRuleSpec objects, partial verify defaults, and config frameworkPlugins work cleanly", async () => {
+    const { getExtraCatalogEntries } = await import("../src/bin/catalog-extra")
+    const { activateDiscoveredPlugins } = await import("../src/bin/check-config")
+    const minimal = defineFrameworkPlugin({
+      id: "sdk-test-plugin",
+      displayName: "Minimal SDK Plugin",
+      phase: "extract",
+      packages: ["minimal-fw"],
+      kernels: [],
+      rules: [
+        {
+          id: "minimal/rule",
+          pack: "framework/minimal",
+          category: "security",
+          severity: "warning",
+          proofLevel: "static-ir-proved",
+          needs: ["ast"],
+          title: "Minimal object rule",
+          remediation: "Fix it.",
+        },
+      ],
+      cue: () => true,
+      verify: async () => ({ findings: [], proved: [] }),
+    })
+    expect(minimal.apiVersion).toBe(1)
+    const out = await minimal.verify({ codeFiles: [], tsxFiles: [], allProjectPaths: [] })
+    expect(out.coveredRuleIds.size).toBe(0)
+    expect(out.trustBoundary).toEqual([])
+
+    const dir = makeTempDir("sp-cfg-fw-")
+    const active = await activateDiscoveredPlugins(dir, { autoDiscoverPlugins: false, frameworkPlugins: [minimal] })
+    try {
+      expect(getFrameworkPlugin("sdk-test-plugin")?.id).toBe("sdk-test-plugin")
+      const entry = getExtraCatalogEntries().find((e) => e.id === "minimal/rule")
+      expect(entry?.preset).toBe("securityStrict")
+      expect(entry?.defaultSeverity).toBe("warn")
+    } finally {
+      active.cleanup()
+    }
+    expect(getFrameworkPlugin("sdk-test-plugin")).toBeUndefined()
   })
 })
 

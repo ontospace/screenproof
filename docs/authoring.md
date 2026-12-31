@@ -93,7 +93,18 @@ export const myFrameworkPlugin = defineFrameworkPlugin({
   phase: "extract",
   packages: ["my-framework"],
   kernels: [{ id: "my-framework/Kernel", moduleName: "MyFrameworkKernel", specPath: "specs/MyFrameworkKernel.dfy" }],
-  rules: [["my-framework/leak", "framework/my-framework", "correctness", "error", "smt-proved", ["ast", "bayleaf"], "Missing cleanup", "Return a disposer."]],
+  rules: [
+    {
+      id: "my-framework/leak",
+      pack: "framework/my-framework",
+      category: "correctness",
+      severity: "error",
+      proofLevel: "smt-proved",
+      needs: ["ast", "bayleaf"],
+      title: "Missing cleanup",
+      remediation: "Return a disposer.",
+    },
+  ],
   cue: (ctx) => ctx.codeFiles.some((f) => f.code.includes("my-framework")),
   verify: async (ctx) => {
     const res = await composeWithKernel({
@@ -102,7 +113,7 @@ export const myFrameworkPlugin = defineFrameworkPlugin({
       userModuleSource: "module Check { /* extracted obligation */ }",
       ...(ctx.cache ? { cache: ctx.cache } : {}),
     })
-    return { findings: [], proved: [], coveredRuleIds: new Set(["my-framework/leak"]), trustBoundary: res.ok ? [] : [] }
+    return { findings: [], proved: [], trustBoundary: res.ok ? [] : [] }
   },
 })
 
@@ -142,6 +153,6 @@ When an app runs `screenproof check`, Screenproof loads `"screenproof"` (or `exp
 
 For framework-agnostic runtime conformance tests, import from `@ontoapp/screenproof/contracts` (browser-safe, zero `node:*` imports):
 
-- `verifyStoreContract(store, opts)` — snapshot stability, tear freedom, subscribe/unsubscribe idempotency.
-- `verifyReducerContract(reducer, initial, messages, invariant, opts)` — purity, determinism, invariant preservation, clone-free no-ops.
-- `verifySignalContract(createGraph, opts)` — glitch-free diamond propagation and disposal completeness.
+- `verifyStoreContract({ store, triggerUpdate })` — snapshot stability, tear freedom, subscribe/unsubscribe idempotency.
+- `verifyReducerContract({ reducer, initial, messages, invariant })` — purity, determinism, invariant preservation, clone-free no-ops.
+- `verifySignalContract({ createGraph, values })` — glitch-free diamond propagation and disposal completeness.
