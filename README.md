@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-light.svg" />
-    <img alt="@ontoapp/screenproof" src="./assets/logo-light.svg" width="296" height="64" />
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/logo-light.png" />
+    <img alt="@ontoapp/screenproof" src="./assets/logo-light.png" width="276" height="72" />
   </picture>
 </p>
 
