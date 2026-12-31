@@ -65,6 +65,7 @@ const activeChildren = new Set<ChildProcess>()
 let cachedNativePath: string | null | undefined
 let cachedNativeVersion: string | undefined
 let cachedWasm: BayleafWasmGlue | null | undefined
+let cachedWasmPromise: Promise<BayleafWasmGlue | undefined> | undefined
 let exitHookRegistered = false
 
 const ensureExitHook = (): void => {
@@ -100,9 +101,7 @@ export const getBayleafVersion = (explicitPath?: string): string => {
   return ver
 }
 
-/** Load `@ontoapp/bayleaf` WASM using Node-22-safe `createRequire` + `readFileSync` + `WebAssembly.Module`. */
-export const loadBayleafWasm = async (): Promise<BayleafWasmGlue | undefined> => {
-  if (cachedWasm !== undefined) return cachedWasm ?? undefined
+const initBayleafWasm = async (): Promise<BayleafWasmGlue | undefined> => {
   try {
     const req = createRequire(import.meta.url)
     const wasmDir = dirname(req.resolve("@ontoapp/bayleaf"))
@@ -117,6 +116,17 @@ export const loadBayleafWasm = async (): Promise<BayleafWasmGlue | undefined> =>
     cachedWasm = null
     return undefined
   }
+}
+
+/** Load `@ontoapp/bayleaf` WASM using Node-22-safe `createRequire` + `readFileSync` + `WebAssembly.Module`. */
+export const loadBayleafWasm = async (): Promise<BayleafWasmGlue | undefined> => {
+  if (cachedWasm !== undefined) return cachedWasm ?? undefined
+  if (cachedWasmPromise === undefined) {
+    cachedWasmPromise = initBayleafWasm().finally(() => {
+      cachedWasmPromise = undefined
+    })
+  }
+  return cachedWasmPromise
 }
 
 /** Format a raw Z3 `(get-model)` string using Bayleaf's formatter when WASM is available, else fallback cleanup. */
@@ -299,12 +309,26 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
   const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
   let sharedPreamble = ""
   const vcs: { readonly member: string; readonly kind: string; readonly smt2: string; readonly uses_shared: boolean; readonly proved_by_fast_path?: boolean }[] = []
-  const statusRaw = wasm.compile_to_vcs_session_parts(dfySource, opts.fileName ?? "model.dfy", timeoutSecs, "", (partJson) => {
-    const part = JSON.parse(partJson) as { shared_preamble?: string; vcs?: typeof vcs }
-    if (typeof part.shared_preamble === "string") sharedPreamble = part.shared_preamble
-    if (Array.isArray(part.vcs)) vcs.push(...part.vcs)
-  })
-  const compiled = JSON.parse(statusRaw) as { readonly ok: boolean; readonly diagnostics?: readonly { readonly message: string }[]; readonly complete?: boolean }
+  let compiled: { readonly ok: boolean; readonly diagnostics?: readonly { readonly message: string }[]; readonly complete?: boolean }
+  try {
+    const statusRaw = wasm.compile_to_vcs_session_parts(dfySource, opts.fileName ?? "model.dfy", timeoutSecs, "", (partJson) => {
+      const part = JSON.parse(partJson) as { shared_preamble?: string; vcs?: typeof vcs }
+      if (typeof part.shared_preamble === "string") sharedPreamble = part.shared_preamble
+      if (Array.isArray(part.vcs)) vcs.push(...part.vcs)
+    })
+    compiled = JSON.parse(statusRaw) as typeof compiled
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return {
+      status: "unknown",
+      backendUsed: "wasm",
+      members: [],
+      reason: `Bayleaf WASM compilation failed: ${msg}`.slice(0, 400),
+      durationMs: Date.now() - startedAt,
+      assertionCount: 0,
+      solverVersionTag,
+    }
+  }
   if (!compiled.ok || compiled.complete === false) {
     return {
       status: "unknown",

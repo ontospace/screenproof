@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import type { VerificationReceipt } from "../src/receipt"
 import { findBayleafBinary, findZ3Binary } from "../src/verify/core"
 
@@ -70,4 +70,21 @@ describe("example-bugs showcase", () => {
       expect(findBy(receipt, "typescript/CheckoutMath.ts", "deep/systems/checkout-non-stable-idempotency-key")).toBeDefined()
     }
   }, 20_000)
+
+  test("completes cleanly via Bayleaf WASM when native bayleaf is absent from PATH", () => {
+    const filteredPath = (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter((dir) => dir.length > 0 && !existsSync(join(dir, "bayleaf")))
+      .join(delimiter)
+    const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 20_000,
+      env: { ...process.env, PATH: filteredPath, BAYLEAF_PATH: "" },
+    })
+    expect(res.stderr).not.toContain("JSON Parse error")
+    expect(res.status).toBe(1)
+    const receipt = JSON.parse(res.stdout) as VerificationReceipt
+    expect(receipt.passed).toBe(false)
+  }, 25_000)
 })
