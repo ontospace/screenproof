@@ -264,7 +264,7 @@ describe("verifyReconcileHydration", () => {
     expect(res.findings).toEqual([])
   })
 
-  test("react-unstable-or-duplicate-key: flags unstable keys, duplicates, and spread after key", async () => {
+  test("react-unstable-or-duplicate-key: flags unstable keys, duplicates, and key after spread", async () => {
     const bad = await verifyReconcileHydration([
       {
         path: "src/List.tsx",
@@ -277,7 +277,7 @@ describe("verifyReconcileHydration", () => {
                 <div key={crypto.randomUUID()} />
                 <div key="dup" />
                 <div key="dup" />
-                <div key="k" {...props} />
+                <div {...props} key="k" />
               </div>
             )
           }
@@ -295,7 +295,7 @@ describe("verifyReconcileHydration", () => {
           export function List({ items, props }: { items: { id: string }[]; props: Record<string, unknown> }) {
             return (
               <div>
-                {items.map((item) => <div {...props} key={item.id} />)}
+                {items.map((item) => <div key={item.id} {...props} />)}
                 <span key="a" />
                 <span key="b" />
               </div>
@@ -387,7 +387,19 @@ describe("verifyReconcileHydration", () => {
             const handleSave = () => {
               localStorage.setItem("k", iso)
             }
-            return <button onClick={handleSave}>{new Date(iso).toUTCString()}</button>
+            const copy = async () => {
+              await navigator.clipboard.writeText(iso)
+            }
+            return <button onClick={handleSave} onDoubleClick={copy}>{new Date(iso).toUTCString()}</button>
+          }
+        `,
+      },
+      {
+        path: "src/NativeClock.tsx",
+        code: `
+          import { Text } from "react-native"
+          export function NativeClock() {
+            return <Text>{Date.now()}</Text>
           }
         `,
       },

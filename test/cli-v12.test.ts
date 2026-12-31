@@ -4,9 +4,12 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { toSarifLog } from "../src/bin/format-sarif"
+import { parseCliArgs } from "../src/bin/cli-args"
 import { nextScreenproof, viteScreenproof } from "../src/bundler/index"
 import { loadScreenproofConfig } from "../src/config/load"
 import { matchGlob, resolveFileRuleSeverities } from "../src/kernel/define"
+import { createReceipt } from "../src/receipt"
 
 const ROOT = resolve(import.meta.dir, "..")
 const CLI_PATH = join(ROOT, "src/bin/screenproof.ts")
@@ -84,7 +87,7 @@ describe("v1.2.0 CLI UX, contracts, and workflows", () => {
     const pretty = runCli(["check", dir, "--no-config", "--profile", "fast", "--format", "pretty"], dir)
     expect(pretty.status).toBe(1)
     expect(pretty.stdout).toContain("Bad.tsx")
-    expect(pretty.stdout).toContain("Proved:")
+    expect(pretty.stdout).toContain("1 error(s)")
 
     // Default VC cache must NEVER pollute the scanned repo directory.
     expect(existsSync(join(dir, ".screenproof-cache"))).toBe(false)
@@ -305,5 +308,24 @@ describe("v1.2.0 config overrides, JSONC, .ts relative imports, and bundler", ()
       },
     })
     await expect(tapFn!()).resolves.toBeUndefined()
+  })
+})
+
+describe("regression fixes (BUG-002 --seed, BUG-004 SARIF URL)", () => {
+  test("parseCliArgs rejects negative --seed", () => {
+    expect(() => parseCliArgs(["check", ".", "--seed", "-1"])).toThrow(/--seed/)
+    expect(parseCliArgs(["check", ".", "--seed", "0"]).seed).toBe(0)
+  })
+
+  test("toSarifLog preserves https URL locations without splitting port or scheme", () => {
+    const receipt = createReceipt({
+      target: "https://example.com:8443/app",
+      proved: [],
+      findings: [{ severity: "warning", code: "a11y/contrast", location: "https://example.com:8443/app", message: "low contrast" }],
+    })
+    const sarif = toSarifLog(receipt)
+    const loc = sarif.runs[0].results[0]?.locations[0]?.physicalLocation
+    expect(loc?.artifactLocation.uri).toBe("https://example.com:8443/app")
+    expect(loc?.region).toBeUndefined()
   })
 })

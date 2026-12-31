@@ -132,15 +132,26 @@ export const writeBaselineFile = (filePath: string, findings: readonly ReceiptFi
   return sorted.length
 }
 
+const parseMinor = (raw: string): readonly [number, number] => {
+  const parts = raw.split(".")
+  return [Number(parts[0] ?? "0"), Number(parts[1] ?? "0")]
+}
+
+const meetsMinVersion = (raw: string, minMajor: number, minMinor: number): boolean => {
+  const [major, minor] = parseMinor(raw)
+  return major > minMajor || (major === minMajor && minor >= minMinor)
+}
+
 const checkRuntime = (): DoctorCheck => {
-  const isBun = typeof (process.versions as Record<string, string | undefined>).bun === "string"
-  if (isBun) {
-    return { name: "Runtime", status: "pass", detail: `Bun ${(process.versions as Record<string, string>).bun} (Node compat ${process.versions.node})` }
+  const bunVer = (process.versions as Record<string, string | undefined>).bun
+  if (typeof bunVer === "string") {
+    return meetsMinVersion(bunVer, 1, 4)
+      ? { name: "Runtime", status: "pass", detail: `Bun ${bunVer} (Node compat ${process.versions.node})` }
+      : { name: "Runtime", status: "warn", detail: `Bun ${bunVer} (< 1.4 required)`, hint: "Upgrade to Bun >= 1.4 or Node >= 22.5." }
   }
-  const major = Number(process.versions.node.split(".")[0] ?? "0")
-  return major >= 22
+  return meetsMinVersion(process.versions.node, 22, 5)
     ? { name: "Runtime", status: "pass", detail: `Node ${process.versions.node}` }
-    : { name: "Runtime", status: "warn", detail: `Node ${process.versions.node} (< 22.5 recommended)`, hint: "Upgrade to Node >= 22.5 or Bun >= 1.4." }
+    : { name: "Runtime", status: "warn", detail: `Node ${process.versions.node} (< 22.5 required)`, hint: "Upgrade to Node >= 22.5 or Bun >= 1.4." }
 }
 
 const checkZ3 = (): DoctorCheck => {
@@ -202,6 +213,14 @@ const checkConfig = async (cli: ParsedCli): Promise<DoctorCheck> => {
       return { name: "Configuration", status: "pass", detail: "No local config (using recommended defaults)" }
     }
     const rel = relative(cwd, loaded.path) || loaded.path
+    if (loaded.warnings.length > 0) {
+      return {
+        name: "Configuration",
+        status: "warn",
+        detail: `${rel}: ${loaded.warnings.join("; ")}`,
+        hint: "Review unknown keys or deprecated options in screenproof.config.*.",
+      }
+    }
     return { name: "Configuration", status: "pass", detail: `Valid (${rel})` }
   } catch (err: unknown) {
     return {

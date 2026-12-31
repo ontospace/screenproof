@@ -129,9 +129,11 @@ const buildResult = (entries: readonly ExtractedRouteMeta[]): ExtractRoutesResul
 const NEXT_PAGES_SKIP = new Set(["_app", "_document", "_error", "404", "500"])
 const EXPO_SKIP_FILES = new Set(["_layout", "+not-found", "+html", "+middleware", "_sitemap"])
 
+const SKIP_ROUTE_PATH_RE = /(?:^|\/)(?:\.worktrees|\.git|node_modules|android\/app|ios\/|__tests__|fixtures?|e2e)\//
+
 /** Extract Next.js App Router, Next.js Pages Router, and Expo Router file-system routes. */
 export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRoutesResult => {
-  const normalized = filePaths.map((p) => p.replaceAll("\\", "/"))
+  const normalized = filePaths.map((p) => p.replaceAll("\\", "/")).filter((p) => !SKIP_ROUTE_PATH_RE.test(p))
   const hasNextAppPages = normalized.some((p) => /(?:^|\/)app\/(?:.*\/)?page\.(?:ts|tsx|js|jsx|mdx)$/.test(p))
   const entries: ExtractedRouteMeta[] = []
 
@@ -173,6 +175,9 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
           segs.pop()
         }
         const pattern = segmentsToPattern(segs)
+        const hasGroup = segs.some((s) => s.startsWith("(") && s.endsWith(")"))
+        // Expo Router allows the same URL pattern inside distinct parallel route groups (tabs/stacks).
+        if (hasGroup && entries.some((e) => e.source === "expo-router" && e.pattern === pattern)) continue
         entries.push({ id: makeRouteId("expo-router", pattern, entries.length), pattern, file, source: "expo-router" })
       }
     }

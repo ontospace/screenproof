@@ -1,6 +1,6 @@
 # React 18/19 Reference
 
-Use `@ontoapp/screenproof/react`. It has zero hard imports from `react` and carries `"use client"` in the built bundle.
+Use `@ontoapp/screenproof/react`. It does not import `react` at runtime and carries `"use client"` in the built bundle.
 
 ## Core APIs
 

@@ -9,12 +9,6 @@ export const isNativeInteractiveTag = (tag: string): boolean => {
   return tag === "button" || tag === "a" || tag === "input" || tag === "select" || tag === "textarea" || tag === "summary" || tag === "option" || tag === "label"
 }
 
-/** Return true when a code line uses `dangerouslySetInnerHTML`. */
-export const hasDangerousInnerHtml = (line: string): boolean => {
-  //@ ensures \result == line.includes("dangerouslySetInnerHTML")
-  return line.includes("dangerouslySetInnerHTML")
-}
-
 /** Return true when a code or asset snippet contains a `javascript:` URL scheme. */
 export const hasJavascriptUrl = (text: string): boolean => {
   //@ ensures \result == text.toLowerCase().includes("javascript:")

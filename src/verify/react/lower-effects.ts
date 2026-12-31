@@ -2,9 +2,11 @@
 import {
   collectCleanupInfo,
   collectPostAwaitSetters,
+  extractEffectWriteGuard,
   extractEnclosingGuard,
   getLine,
   isCancelCleanupSatisfied,
+  isInsideNonLoopEffectCallback,
   type TsFnBody,
   type TsModule,
   type TsNode,
@@ -17,14 +19,12 @@ export { getLine, type TsFnBody, type TsModule, type TsNode, type TsSourceFile }
 export type TsCall = import("typescript").CallExpression
 export type TsParam = import("typescript").ParameterDeclaration
 
+const isRefPropSeg = (parts: readonly string[], i: number): boolean => parts[i] === "current" && /ref$/i.test(parts[i - 1]!)
+
 /** Return true if a dotted identifier accesses a `useRef` slot or a `*Ref.current` path. */
 export const isRefAccess = (id: string, refVars: ReadonlySet<string>): boolean => {
   const parts = id.split(".")
-  if (refVars.has(parts[0]!)) return true
-  for (let i = 1; i < parts.length; i += 1) {
-    if (parts[i] === "current" && /ref$/i.test(parts[i - 1]!)) return true
-  }
-  return false
+  return refVars.has(parts[0]!) || parts.some((_, i) => i > 0 && isRefPropSeg(parts, i))
 }
 
 export const parseDepsIntent = (
@@ -55,17 +55,19 @@ export const parseDepsIntent = (
   return { ignore, mountOnly, ...(ranking !== undefined ? { ranking } : {}) }
 }
 
+const matchSignedNum = (re: RegExp, text: string, sign: 1 | -1, grp: number): number | undefined => {
+  const m = re.exec(text)
+  return m?.[grp] !== undefined ? sign * Number(m[grp]) : undefined
+}
+
 export const extractDeltaStep = (argText: string, stateName: string): number | undefined => {
   const esc = stateName.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  const inc = new RegExp(`^\\s*${esc}\\s*\\+\\s*(\\d+)\\s*$`).exec(argText)
-  if (inc?.[1] !== undefined) return Number(inc[1])
-  const dec = new RegExp(`^\\s*${esc}\\s*-\\s*(\\d+)\\s*$`).exec(argText)
-  if (dec?.[1] !== undefined) return -Number(dec[1])
-  const fnInc = /^\s*\(?([A-Za-z_]\w*)\)?\s*=>\s*\1\s*\+\s*(\d+)\s*$/.exec(argText)
-  if (fnInc?.[2] !== undefined) return Number(fnInc[2])
-  const fnDec = /^\s*\(?([A-Za-z_]\w*)\)?\s*=>\s*\1\s*-\s*(\d+)\s*$/.exec(argText)
-  if (fnDec?.[2] !== undefined) return -Number(fnDec[2])
-  return undefined
+  return (
+    matchSignedNum(new RegExp(`^\\s*${esc}\\s*\\+\\s*(\\d+)\\s*$`), argText, 1, 1) ??
+    matchSignedNum(new RegExp(`^\\s*${esc}\\s*-\\s*(\\d+)\\s*$`), argText, -1, 1) ??
+    matchSignedNum(/^\s*\(?([A-Za-z_]\w*)\)?\s*=>\s*\1\s*\+\s*(\d+)\s*$/, argText, 1, 2) ??
+    matchSignedNum(/^\s*\(?([A-Za-z_]\w*)\)?\s*=>\s*\1\s*-\s*(\d+)\s*$/, argText, -1, 2)
+  )
 }
 
 export const collectPatternNames = (ts: TsModule, name: import("typescript").BindingName, out: Set<string>): void => {
@@ -151,11 +153,21 @@ export const lowerEffectBody = (
   const writes: SetterCallInfo[] = []
   const resources: EffectResourceInfo[] = []
   const asyncPoints: AsyncContinuationInfo[] = []
-  let cleanup = { hasCleanupReturn: false, hasCancelFlagSet: false, hasAbort: false, subReleases: 0, timeoutReleases: 0, intervalReleases: 0 }
+  let cleanup = {
+    hasCleanupReturn: false,
+    hasCancelFlagSet: false,
+    hasAbort: false,
+    subReleases: 0,
+    timeoutReleases: 0,
+    intervalReleases: 0,
+    tornDownReceivers: new Set<string>() as ReadonlySet<string>,
+    clearedTimeoutVars: new Set<string>() as ReadonlySet<string>,
+    clearedIntervalVars: new Set<string>() as ReadonlySet<string>,
+  }
 
   if (cb !== undefined && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
     const bodyText = cb.body.getText(sf)
-    const hasLocalCancelFlag = /\b(cancelled|canceled|active|mounted|isMounted|disposed)\b/.test(bodyText)
+    const hasLocalCancelFlag = /\b(cancelled|canceled|active|mounted|isMounted|disposed|alive|isAlive|live|isLive|closed|isClosed|stopped|isStopped)\b/.test(bodyText)
     cleanup = collectCleanupInfo(ts, sf, cb.body)
     const usedIds = new Set<string>()
     collectIdentifiers(ts, cb.body, usedIds)
@@ -177,14 +189,25 @@ export const lowerEffectBody = (
         const dotIdx = callee.lastIndexOf(".")
         const tail = dotIdx >= 0 ? callee.slice(dotIdx + 1) : callee
         const callLine = getLine(sf, n)
-        if (/^(addEventListener|subscribe|on)$/.test(tail) && !callee.endsWith("removeEventListener")) {
+        if (/^(addEventListener|addListener|subscribe|on)$/.test(tail) && !callee.endsWith("removeEventListener")) {
           effectsUsed.add("subscriptions")
-          subSeen += 1
-          resources.push({ kind: "subscriptions", acquireApi: callee, line: callLine, hasMatchingCleanup: subSeen <= cleanup.subReleases, detail: `${callee} at line ${callLine}` })
+          const usesAbortSignal = n.arguments.length >= 3 && /\bsignal\b/.test(n.arguments[2]!.getText(sf))
+          const receiver = ts.isPropertyAccessExpression(n.expression) ? n.expression.expression.getText(sf).trim().replaceAll("?.", ".") : undefined
+          const tornDown = receiver !== undefined && cleanup.tornDownReceivers.has(receiver)
+          const matched = tornDown || (usesAbortSignal && cleanup.hasAbort) || (subSeen += 1) <= cleanup.subReleases
+          resources.push({ kind: "subscriptions", acquireApi: callee, line: callLine, hasMatchingCleanup: matched, detail: `${callee} at line ${callLine}` })
         }
         if (callee === "setTimeout" || callee === "setInterval") {
           effectsUsed.add("timers")
-          const matched = callee === "setTimeout" ? (timeoutSeen += 1) <= cleanup.timeoutReleases : (intervalSeen += 1) <= cleanup.intervalReleases
+          const p = n.parent
+          const assignedVar =
+            p !== undefined && ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(p.left)
+              ? p.left.text
+              : p !== undefined && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name)
+                ? p.name.text
+                : undefined
+          const clearedByVar = assignedVar !== undefined && (callee === "setTimeout" ? cleanup.clearedTimeoutVars.has(assignedVar) : cleanup.clearedIntervalVars.has(assignedVar))
+          const matched = clearedByVar || (callee === "setTimeout" ? (timeoutSeen += 1) <= cleanup.timeoutReleases : (intervalSeen += 1) <= cleanup.intervalReleases)
           resources.push({ kind: "timers", acquireApi: callee, line: callLine, hasMatchingCleanup: matched, detail: `${callee} at line ${callLine}` })
         }
         if (callee === "fetch") {
@@ -198,25 +221,28 @@ export const lowerEffectBody = (
         const stateName = setterToState.get(callee)
         if (stateName !== undefined) {
           effectsUsed.add("reactState")
-          const arg0 = n.arguments[0]
-          const argText = arg0 !== undefined ? arg0.getText(sf) : ""
-          const isFunctional = arg0 !== undefined && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))
-          const guard = extractEnclosingGuard(ts, sf, n, cb.body)
-          const deltaStep = extractDeltaStep(argText, stateName)
-          writes.push({
-            setter: callee,
-            stateName,
-            line: callLine,
-            isFunctional,
-            argText,
-            readsStateDirectly: !isFunctional && new RegExp(`\\b${stateName}\\b`).test(argText),
-            blockKey: `effect-${index}`,
-            ...(deltaStep !== undefined ? { deltaStep } : {}),
-            guardedByCancel: guard.guarded && isCancelCleanupSatisfied(guard.varName, cleanup.hasCancelFlagSet, cleanup.hasAbort),
-            ...(guard.varName !== undefined ? { guardVar: guard.varName } : {}),
-            ...(guard.cond !== undefined ? { guardCondition: guard.cond } : {}),
-            insideEffectIndex: index,
-          })
+          if (!isInsideNonLoopEffectCallback(ts, sf, n, cb.body)) {
+            const arg0 = n.arguments[0]
+            const argText = arg0 !== undefined ? arg0.getText(sf) : ""
+            const isFunctional = arg0 !== undefined && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))
+            const guard = extractEnclosingGuard(ts, sf, n, cb.body)
+            const writeGuardCond = guard.cond ?? extractEffectWriteGuard(ts, sf, n, cb.body)
+            const deltaStep = extractDeltaStep(argText, stateName)
+            writes.push({
+              setter: callee,
+              stateName,
+              line: callLine,
+              isFunctional,
+              argText,
+              readsStateDirectly: !isFunctional && new RegExp(`\\b${stateName}\\b`).test(argText),
+              blockKey: `effect-${index}`,
+              ...(deltaStep !== undefined ? { deltaStep } : {}),
+              guardedByCancel: guard.guarded && isCancelCleanupSatisfied(guard.varName, cleanup.hasCancelFlagSet, cleanup.hasAbort),
+              ...(guard.varName !== undefined ? { guardVar: guard.varName } : {}),
+              ...(writeGuardCond !== undefined ? { guardCondition: writeGuardCond } : {}),
+              insideEffectIndex: index,
+            })
+          }
         }
       }
       if (ts.isAwaitExpression(n)) {

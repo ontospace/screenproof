@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { verifyEffectUi } from "../src/effect/ui-verifier"
 import { compileExactContract } from "../src/exact/index"
 import { verifyEffectSpecWithBayleaf } from "../src/frameworks/effect/compose"
-import { verifyExactContractWithBayleaf, verifyExactMachineWithBayleaf, verifyExactProductWithBayleaf } from "../src/frameworks/exact/compose"
+import { extractExactMachinesFromSource, verifyExactContractWithBayleaf, verifyExactMachineWithBayleaf, verifyExactProductWithBayleaf } from "../src/frameworks/exact/compose"
+import { exactFrameworkPlugin } from "../src/frameworks/exact/plugin"
 import { detectExpoOfflineSyncInput, extractExpoDeepLinks, verifyExpoNavigationWithBayleaf, verifyExpoOfflineSyncWithBayleaf } from "../src/frameworks/expo/compose"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
@@ -24,6 +25,31 @@ describe("framework-compose-multi (Effect, Expo, Exact)", () => {
     expect(sync?.rollbackMode).toBe("wholesale")
     const links = extractExpoDeepLinks(`router.push("/orders/42"); router.replace("/profile?tab=1")`, 2)
     expect(links.map((l) => l.route)).toEqual(["/orders/42", "/profile"])
+  })
+
+  test("extractExactMachinesFromSource extracts real AST states and transitions instead of hardcoded stubs", async () => {
+    const src = `
+      export const init = () => ({ phase: "Draft" })
+      export const update = (state: { phase: string }, msg: { type: string }) => {
+        switch (msg.type) {
+          case "SUBMIT":
+            return [{ phase: "Submitting" }, SendRequest(1)]
+          case "SAVED":
+            return [{ phase: "Published" }, NoCmd]
+          case "FAIL":
+            return [{ phase: "Rejected" }, LogError(500)]
+          default:
+            return [state, NoCmd]
+        }
+      }
+    `
+    const extracted = await extractExactMachinesFromSource("src/editor.ts", src)
+    expect(extracted).toHaveLength(1)
+    expect(extracted[0]?.initial).toBe("Draft")
+    expect(extracted[0]?.states).toEqual(["Draft", "Submitting", "Published", "Rejected"])
+    expect(extracted[0]?.transitions.length).toBeGreaterThanOrEqual(3)
+    expect(extracted[0]?.transitions.some((t) => t.event === "SUBMIT" && t.to === "Submitting" && t.emitsCmd === true)).toBe(true)
+    expect(exactFrameworkPlugin.id).toBe("exact")
   })
 
   describeProofs("Effect Bayleaf kernel composition", () => {

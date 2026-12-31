@@ -146,11 +146,22 @@ export const matchGlob = (pattern: string, filePath: string): boolean => globToR
 export const resolveFileRuleSeverities = (
   config: ScreenproofConfig,
   filePath: string,
-  base: ReadonlyMap<string, "off" | "warn" | "error">
+  base: ReadonlyMap<string, "off" | "warn" | "error">,
+  builtInPlugins?: readonly ScreenproofPlugin[]
 ): Map<string, "off" | "warn" | "error"> => {
   const out = new Map<string, "off" | "warn" | "error">(base)
   for (const override of config.overrides ?? []) {
     if (!override.files.some((pattern) => matchGlob(pattern, filePath))) continue
+    if (override.extends !== undefined && builtInPlugins !== undefined) {
+      const overridePresets = new Set<PresetName>(override.extends)
+      for (const plugin of [...builtInPlugins, ...(config.plugins ?? [])]) {
+        for (const rule of plugin.rules) {
+          if (defaultPresetEnabled(rule, overridePresets)) {
+            out.set(rule.id, rule.defaultSeverity === "off" ? "error" : rule.defaultSeverity)
+          }
+        }
+      }
+    }
     for (const [ruleId, entry] of Object.entries(override.rules ?? {})) {
       const severity = typeof entry === "string" ? entry : entry[0]
       out.set(ruleId, severity)

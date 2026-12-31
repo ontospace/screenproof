@@ -43,7 +43,22 @@ const isCssRel = (f: string): boolean => /\.css$/i.test(f)
 const isLocaleJsonRel = (f: string): boolean =>
   /(?:^|\/)(?:locales|messages|i18n|translations)\/[^/]+\.json$/i.test(f) &&
   (!/(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i.test(f) || /^(?:src|app|mobile|web)\//i.test(f))
-const I18N_CALL_CUE_RE = /\bt\s*\(|formatMessage\s*\(/
+const I18N_CALL_CUE_RE = /(?<![.$\w])t\s*\(\s*["'`]|\bi18next?\.t\s*\(\s*["'`]|\bintl\.formatMessage\s*\(/
+const FOCUS_MODAL_CUE_RE = /<(?:dialog|Modal|Dialog|AlertDialog|Drawer|Sheet)(?=[\s/>]|$)|\brole\s*=\s*(?:\{\s*)?["'`](?:alert)?dialog["'`]|\baria-modal\b/
+const TIMING_TIMER_RE = /\b(?:setTimeout|setInterval)\s*\(/
+const TIMING_EVENTSOURCE_RE = /\bnew\s+[\w$.]*EventSource\b/
+const TIMING_FETCH_RE = /\bfetch\s*\(/
+const TIMING_FETCH_BODY_RE = /\b(?:getReader|body)\b|reader|eventSource|sse|stream/i
+const TIMING_FETCH_ABORT_RE = /\b(?:abort|signal|cancel)\b/
+
+const FOCUS_KEYWORDS = ["dialog", "Dialog", "Modal", "aria-modal", "Drawer", "Sheet"] as const
+const TIMING_NONZERO_DIGIT_RE = /[1-9]/
+const hasTimerCue = (code: string): boolean => (code.includes("setTimeout") || code.includes("setInterval")) && TIMING_NONZERO_DIGIT_RE.test(code) && TIMING_TIMER_RE.test(code)
+const hasEventSourceCue = (code: string): boolean => code.includes("EventSource") && TIMING_EVENTSOURCE_RE.test(code)
+const hasFetchKeywords = (code: string): boolean => code.includes("AbortController") && code.includes("fetch")
+const hasFetchBodyCue = (code: string): boolean => code.includes("getReader") || code.includes(".body") || TIMING_FETCH_BODY_RE.test(code)
+const hasFetchSseCue = (code: string): boolean => hasFetchKeywords(code) && hasFetchBodyCue(code) && TIMING_FETCH_RE.test(code) && TIMING_FETCH_ABORT_RE.test(code)
+const hasFocusModalCue = (code: string): boolean => FOCUS_KEYWORDS.some((kw) => code.includes(kw)) && FOCUS_MODAL_CUE_RE.test(code)
 
 const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
@@ -65,13 +80,17 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
   const localeFiles: { path: string; content: string }[] = []
   const astCache = opts.astCache ?? new Map<string, import("typescript").SourceFile>()
 
+  const needCss = enabledRuleIds.has("a11y/contrast") || enabledRuleIds.has("a11y/motion-flash") || enabledRuleIds.has("a11y/focus-not-obscured")
+  const needLocale = enabledRuleIds.has("core/i18n-cldr")
   for (const rel of project.files) {
     if (isCssRel(rel)) {
+      if (!needCss) continue
       const content = project.readFile(rel)
       if (content !== undefined) cssFiles.push({ path: rel, content })
       continue
     }
     if (isLocaleJsonRel(rel)) {
+      if (!needLocale) continue
       const content = project.readFile(rel)
       if (content !== undefined) localeFiles.push({ path: rel, content })
       continue
@@ -177,7 +196,6 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     let motionCount = 0
     let focusCount = 0
     for (const item of bundle) {
-      const firstFile = cssFiles[0]?.path ?? "styles.css"
       if (enabledRuleIds.has("a11y/contrast")) {
         for (const c of item.contrastChecks) {
           contrastCount += 1
@@ -186,7 +204,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
             findings.push({
               severity: d.severity === "warn" ? "warning" : d.severity === "off" ? "warning" : d.severity,
               code: "a11y/contrast",
-              location: c.id || firstFile,
+              location: c.id || item.file,
               message: d.message,
               level: "interval-proved",
             })
@@ -216,7 +234,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
             findings.push({
               severity: d.severity === "warn" ? "warning" : d.severity === "off" ? "warning" : d.severity,
               code: "a11y/focus-not-obscured",
-              location: `${firstFile}:${d.location}`,
+              location: `${item.file}:${d.location}`,
               message: d.message,
               level: "interval-proved",
             })
@@ -282,14 +300,18 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
   }
 
   // 5. Timers / AbortController -> DBM & SSE FSM
-  if ((enabledRuleIds.has("core/timing-dbm") || enabledRuleIds.has("core/streaming-crash-free")) && ts !== undefined) {
+  const needTiming = enabledRuleIds.has("core/timing-dbm")
+  const needSse = enabledRuleIds.has("core/streaming-crash-free")
+  if ((needTiming || needSse) && ts !== undefined) {
     let timingCount = 0
     let sseCount = 0
     for (const f of codeFiles) {
       if (!inScope(f.path, onlyFiles)) continue
-      if (!f.code.includes("setTimeout") && !f.code.includes("setInterval") && !f.code.includes("AbortController") && !f.code.includes("EventSource")) continue
+      const matchTimer = needTiming && hasTimerCue(f.code)
+      const matchSse = needSse && (hasEventSourceCue(f.code) || hasFetchSseCue(f.code))
+      if (!matchTimer && !matchSse) continue
       const res = await extractTiming({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
-      if (enabledRuleIds.has("core/timing-dbm")) {
+      if (matchTimer) {
         for (const ta of res.automata) {
           timingCount += 1
           const report = verifyTimedAutomaton(ta.automaton, ta.properties, { maxZones })
@@ -304,7 +326,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
           }
         }
       }
-      if (enabledRuleIds.has("core/streaming-crash-free")) {
+      if (matchSse) {
         for (const sse of res.sseFsms) {
           sseCount += 1
           const report = verifySseAbortFsm(sse.spec)
@@ -329,15 +351,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     let fgCount = 0
     for (const f of tsxFiles) {
       if (!inScope(f.path, onlyFiles)) continue
-      if (
-        !f.code.includes("dialog") &&
-        !f.code.includes("Dialog") &&
-        !f.code.includes("Modal") &&
-        !f.code.includes("aria-modal") &&
-        !f.code.includes("Drawer") &&
-        !f.code.includes("Sheet")
-      )
-        continue
+      if (!hasFocusModalCue(f.code)) continue
       const graphs = await extractFocusGraphs({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
       for (const fg of graphs) {
         fgCount += 1

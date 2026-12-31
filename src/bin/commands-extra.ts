@@ -109,12 +109,18 @@ export const runDiffCommand = (cli: ParsedCli): number => {
   if (chartPath !== undefined) {
     const abs = resolve(chartPath)
     const rel = relative(process.cwd(), abs).replaceAll("\\", "/")
-    const shown = spawnSync("git", ["show", `${ref}:${rel}`], { encoding: "utf8" })
+    const shown = spawnSync("git", ["show", `${ref}:./${rel}`], { encoding: "utf8" })
     if (shown.status !== 0) {
-      process.stderr.write(`git show ${ref}:${rel} failed: ${(shown.stderr || "unknown ref or file").trim()}\n`)
+      process.stderr.write(`git show ${ref}:./${rel} failed: ${(shown.stderr || "unknown ref or file").trim()}\n`)
       return EXIT_USAGE
     }
-    const before = JSON.parse(shown.stdout) as Statechart
+    let before: Statechart
+    try {
+      before = JSON.parse(shown.stdout) as Statechart
+    } catch (err: unknown) {
+      process.stderr.write(`Invalid JSON in ${ref}:${rel}: ${err instanceof Error ? err.message : String(err)}\n`)
+      return EXIT_USAGE
+    }
     const after = readJsonFile<Statechart>(chartPath)
     const diff = diffStatecharts(before, after)
     if (cli.json || cli.agent) {

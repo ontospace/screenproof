@@ -1,6 +1,6 @@
 # Expo and React Native Reference
 
-Use `@ontoapp/screenproof/expo`. It has zero top-level imports from `react-native` and carries `"use client"`.
+Use `@ontoapp/screenproof/expo`. It does not import `react-native` at runtime and carries `"use client"`.
 
 ## Geometry rules
 
@@ -19,7 +19,7 @@ Passing runs return an `interval-proved` result for the supplied snapshot.
 - `createExpoAppStateAdapter(appState, options?)` — tracks `active`, `background`, and `inactive` transitions with bounded history and clean disposal.
 - `useExpoScreenproofMachine(input, options)` — wraps `useScreenproofMachine` and dispatches `onForegroundMessage`, `onBackgroundMessage`, `onInactiveMessage`, or `onAppStateChange`.
 - `createMobileSurfaceDriver(transport, name?)` — adapts injectable `idb` or Maestro transports into a `SurfaceDriver`.
-- `withExpoScreenproof(config, options?)` (`@ontoapp/screenproof/bundler`) — build-time verification hook with zero runtime overlays (`skipSmt` defaults to `true`).
+- `withExpoScreenproof(config, options?)` (`@ontoapp/screenproof/bundler`) — build-time verification hook with no runtime overlays (`skipSmt` defaults to `true`).
 
 ## Agent checklist
 

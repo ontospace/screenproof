@@ -245,9 +245,14 @@ const hasAuthDominanceBeforeWrite = (ts: TsModule, sf: TsSourceFile, body: tsMod
   return authChecked
 }
 
+const USE_CLIENT_RE = /["']use client["']/
+const RSC_FILE_CUE_RE = /["']use (?:server|cache)["']|\b(?:cacheTag|unstable_cache|POST|PUT|PATCH|DELETE)\b|["']?tags["']?\s*:/
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
 const collectClientComponents = (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Set<string> => {
   const names = new Set<string>()
   for (const src of sources) {
+    if (!USE_CLIENT_RE.test(src.code)) continue
     const sf = src.sourceFile ?? getCachedAst(ts, astCache, src.path, src.code)
     if (!hasDirective(ts, sf.statements, "use client")) continue
     for (const stmt of sf.statements) {
@@ -319,6 +324,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", cachedReads: [], mutations: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
   const clientComponents = collectClientComponents(ts, sources, options.astCache)
+  const clientTagRe = clientComponents.size > 0 && clientComponents.size <= 300 ? new RegExp(`<\\s*(?:${[...clientComponents].map(escapeRe).join("|")})\\b`) : undefined
   const cachedReads: CachedReadSite[] = []
   const mutations: ServerMutationSite[] = []
   const findings: RscBoundaryFinding[] = []
@@ -326,10 +332,14 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
   let usedSmt = true
 
   for (const src of sources) {
+    const needsRsc = RSC_FILE_CUE_RE.test(src.code)
+    const needsFlight = clientComponents.size > 0 && !USE_CLIENT_RE.test(src.code) && (clientTagRe !== undefined ? clientTagRe.test(src.code) : src.code.includes("<"))
+    if (!needsRsc && !needsFlight) continue
     const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
-    const fileServer = hasDirective(ts, sf.statements, "use server")
-    const fileCache = hasDirective(ts, sf.statements, "use cache")
-    detectFlightSecretLeaks(ts, src, sf, clientComponents, findings)
+    const fileServer = needsRsc && hasDirective(ts, sf.statements, "use server")
+    const fileCache = needsRsc && hasDirective(ts, sf.statements, "use cache")
+    if (needsFlight) detectFlightSecretLeaks(ts, src, sf, clientComponents, findings)
+    if (!needsRsc) continue
 
     const inspectFn = (name: string, body: tsModule.Block, exported: boolean, node: TsNode): void => {
       const orm = extractOrmTables(ts, sf, body)

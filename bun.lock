@@ -4,9 +4,12 @@
   "workspaces": {
     "": {
       "name": "@ontoapp/screenproof",
-      "devDependencies": {
+      "dependencies": {
         "@anomaly/tear": "0.4.0",
         "@ontoapp/bayleaf": "^0.6.1",
+        "typescript": "^5.9.0",
+      },
+      "devDependencies": {
         "@types/bun": "^1.4.4",
         "@types/node": "^22.0.0",
         "lemmascript": "0.6.20",
@@ -14,19 +17,18 @@
         "oxfmt": "0.83.0",
         "oxlint": "1.98.0",
         "tsrs": "7.1.0",
-        "typescript": "^5.9.0",
       },
       "peerDependencies": {
-        "@ontoapp/bayleaf": "^0.6.1",
         "effect": ">=3.0.0",
+        "eslint": ">=9.0.0",
         "react": ">=18.0.0",
-        "typescript": ">=5.5.0",
+        "react-native": ">=0.74.0",
       },
       "optionalPeers": [
-        "@ontoapp/bayleaf",
         "effect",
+        "eslint",
         "react",
-        "typescript",
+        "react-native",
       ],
     },
   },

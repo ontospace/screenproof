@@ -100,6 +100,8 @@ const isInsideBase = (baseAbs: string, absPath: string): boolean => {
   return !relFromBase.startsWith("..") && !isAbsolute(relFromBase)
 }
 
+const TARGET_BLANK_CODES = new Set(["security/noopener", "jsx-audit/target-blank"])
+
 const collectFileEdits = (ctx: FixContext, relFile: string, fileFindings: readonly ReceiptFinding[]): TextEdit[] => {
   const sorted = [...fileFindings].sort((a, b) => (parseLoc(b.location).line ?? 0) - (parseLoc(a.location).line ?? 0))
   const edits: TextEdit[] = []
@@ -107,7 +109,8 @@ const collectFileEdits = (ctx: FixContext, relFile: string, fileFindings: readon
     const ln = parseLoc(f.location).line
     if (ln !== undefined) edits.push(...collectEditsForFinding(ctx, ln, f.code))
   }
-  if (/\.(?:tsx|jsx)$/i.test(relFile)) edits.push(...fixAllTargetBlank(ctx, "security/noopener"))
+  const hasTargetBlankFinding = fileFindings.some((f) => TARGET_BLANK_CODES.has(f.code))
+  if (hasTargetBlankFinding && /\.(?:tsx|jsx)$/i.test(relFile)) edits.push(...fixAllTargetBlank(ctx, "security/noopener"))
   return dedupeNonOverlappingEdits(edits)
 }
 
@@ -149,6 +152,34 @@ const applyFileFixes = (
   const edits = collectFileEdits(ctx, relFile, fileFindings)
   if (edits.length === 0) return []
   return commitFileEdits(ts, loaded.absPath, loaded.raw, edits, dryRun) ? formatEditDiffs(relFile, loaded.raw, edits) : []
+}
+
+/** Return true when `ruleId` has a registered safe AST auto-fix handler. */
+export const isAutofixableRule = (ruleId: string): boolean => RULE_HANDLERS.has(ruleId)
+
+const groupDiffsByFile = (diffs: readonly AutofixDiff[]): Map<string, AutofixDiff[]> => {
+  const byFile = new Map<string, AutofixDiff[]>()
+  for (const d of diffs) {
+    const list = byFile.get(d.file) ?? []
+    list.push(d)
+    byFile.set(d.file, list)
+  }
+  return byFile
+}
+
+/** Format proposed or applied autofixes as a unified diff. */
+export const formatUnifiedAutofixDiff = (diffs: readonly AutofixDiff[]): string => {
+  if (diffs.length === 0) return ""
+  const sorted = [...groupDiffsByFile(diffs).entries()].sort((a, b) => a[0].localeCompare(b[0]))
+  const chunks = sorted.flatMap(([file, items]) => [`--- a/${file}`, `+++ b/${file}`, ...items.flatMap(formatDiffHunk)])
+  return `${chunks.join("\n")}\n`
+}
+
+const formatDiffHunk = (d: AutofixDiff): string[] => {
+  const beforeLines = d.before.split(/\r?\n/)
+  const afterLines = d.after.split(/\r?\n/)
+  const header = `@@ -${d.line},${beforeLines.length} +${d.line},${afterLines.length} @@ [${d.code}]`
+  return [header, ...beforeLines.map((l) => `-${l}`), ...afterLines.map((l) => `+${l}`)]
 }
 
 /**

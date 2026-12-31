@@ -154,10 +154,12 @@ const scheduleIdleReap = (worker: PoolWorker): void => {
   worker.idleTimer.unref?.()
 }
 
+const clampSeed = (seed: number): number => Math.max(0, Math.floor(Number.isFinite(seed) ? seed : 0)) >>> 0
+
 const buildFramedScript = (job: PoolJob, marker: string): string => {
   const body = job.smt2.trimEnd()
   const rlimit = job.rlimit !== undefined && job.rlimit > 0 ? Math.floor(job.rlimit) : 0
-  return `(reset)\n(set-option :smt.random_seed ${Math.floor(job.seed)})\n(set-option :rlimit ${rlimit})\n${body}\n(echo "${marker}")\n`
+  return `(reset)\n(set-option :model.v2 false)\n(set-option :model.compact true)\n(set-option :smt.mbqi true)\n(set-option :smt.case_split 1)\n(set-option :auto_config true)\n(set-option :smt.random_seed ${clampSeed(job.seed)})\n(set-option :rlimit ${rlimit})\n${body}\n(echo "${marker}")\n`
 }
 
 const findSentinel = (stdout: string, marker: string): { readonly index: number } | undefined => {
@@ -292,7 +294,7 @@ const hasExitCommand = (smt2: string): boolean => /\(\s*exit\b/.test(smt2)
 const runOneShotZ3 = (bin: string, smt2: string, timeoutMs: number, seed: number, rlimit: number | undefined, signal: AbortSignal | undefined): Promise<RawSmtExecResult> => {
   ensureExitHook()
   const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
-  const args = ["-in", `-T:${timeoutSecs}`, `smt.random_seed=${seed}`]
+  const args = ["-in", `-T:${timeoutSecs}`, `smt.random_seed=${clampSeed(seed)}`]
   if (rlimit !== undefined && rlimit > 0) args.push(`rlimit=${Math.floor(rlimit)}`)
   return new Promise((resolve) => {
     let stdout = ""

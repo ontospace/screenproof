@@ -237,7 +237,7 @@ const checkInvariant = (invFn: HirFunction, state: HirVal, fns: ReadonlyMap<stri
 }
 
 const makeWitness = (tag: string, steps: readonly string[]): HumanMachineCounterexample => ({
-  summary: `Invariant violated after message "${tag}" (refuted by Bayleaf).`,
+  summary: `Invariant violated after message "${tag}".`,
   trace: steps.join(" -> "),
   messageTag: tag,
 })
@@ -302,7 +302,7 @@ const resolveMachineFns = (hir: HirModule) => {
 }
 
 const initCounterexample = (initState: HirVal): HumanMachineCounterexample => ({
-  summary: "Initial state violates the invariant (refuted by Bayleaf).",
+  summary: "Initial state violates the invariant.",
   trace: `Start ${formatVal(initState)} (invariant violated)`,
 })
 
@@ -327,7 +327,7 @@ export const findConcreteMachineCounterexample = (hir: HirModule): HumanMachineC
   })
 }
 
-const SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\$Is_|\$Heap|CanCall|!val!/i
+const SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
 
 /** Strip raw Z3/Boogie internal tokens from a solver counterexample so CLI output stays legible. */
 export const sanitizeSolverCounterexample = (raw: string | undefined): string | undefined => {
@@ -335,6 +335,6 @@ export const sanitizeSolverCounterexample = (raw: string | undefined): string | 
   const kept = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && line !== "Counterexample:" && !SOLVER_NOISE_RE.test(line))
-  return kept.length === 0 ? "Bayleaf found a state/message transition that violates the invariant." : kept.slice(0, 6).join("; ")
+    .filter((line) => line.length > 0 && line !== "Counterexample:" && line !== "(model" && line !== ")" && !SOLVER_NOISE_RE.test(line))
+  return kept.length === 0 ? undefined : kept.slice(0, 6).join("; ")
 }

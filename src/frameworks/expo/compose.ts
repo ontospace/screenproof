@@ -61,13 +61,16 @@ const runKernel = (kernelId: KernelId, userModuleName: string, userModuleSource:
 
 const segMatches = (seg: string, actual: string | undefined): boolean => seg.startsWith(":") || seg === actual
 
-const patternMatches = (pattern: string, target: string): boolean => {
-  if (pattern === target) return true
-  const pParts = pattern.split("/").filter((s) => s.length > 0)
-  const tParts = target
+const normExpoRouteParts = (raw: string): string[] =>
+  raw
     .split("?")[0]!
     .split("/")
-    .filter((s) => s.length > 0)
+    .filter((s) => s.length > 0 && !/^\([^/]+\)$/.test(s))
+
+const patternMatches = (pattern: string, target: string): boolean => {
+  if (pattern === target) return true
+  const pParts = normExpoRouteParts(pattern)
+  const tParts = normExpoRouteParts(target)
   const star = pParts.indexOf("*")
   if (star >= 0) return pParts.slice(0, star).every((seg, i) => segMatches(seg, tParts[i]))
   return pParts.length === tParts.length && pParts.every((seg, i) => segMatches(seg, tParts[i]))
@@ -316,8 +319,13 @@ export const verifyExpoOfflineSyncWithBayleaf = async (input: ExpoOfflineSyncInp
   return { ok: result.ok, kernelId: "expo/OfflineSync", property, result, ...(diagnostic !== undefined ? { diagnostic } : {}) }
 }
 
+const stripCommentsAndStrings = (code: string): string => code.replaceAll(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, " ")
+
 const hasOptimisticMutationCue = (code: string): boolean => /useMutation\s*\(/.test(code) && /setQueryData\s*\(/.test(code)
-const hasOfflineQueueCue = (code: string): boolean => /\b(?:mutationQueue|offlineQueue|outbox)\b/i.test(code) && /\b(?:enqueue|retry)\b/i.test(code)
+const hasOfflineQueueCue = (code: string): boolean => {
+  const stripped = stripCommentsAndStrings(code)
+  return /\b(?:mutationQueue|offlineQueue|outbox)\b/i.test(stripped) && /\b(?:enqueue|retry)\b/i.test(stripped)
+}
 const hasWholesaleRollbackCue = (code: string): boolean => /onError[\s\S]{0,200}setQueryData\s*\([^,]+,\s*(?:ctx\??\.)?prev\b/.test(code)
 const hasRotatingIdempotencyCue = (hasQueue: boolean, code: string): boolean =>
   hasQueue && /retry[\s\S]{0,160}idempotencyKey[\s\S]{0,60}(?:Date\.now|randomUUID|Math\.random)/i.test(code)

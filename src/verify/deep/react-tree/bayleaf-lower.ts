@@ -117,11 +117,20 @@ export interface ReconcileObligations {
   readonly flights: readonly FlightPropSpec[]
 }
 
+/** Lowered AST predicate for a `React.memo` comparator function `(prev, next) => ...`. */
+export interface MemoComparatorAst {
+  readonly props: readonly string[]
+  readonly body: string
+  readonly logic: "QF_LIA" | "QF_UF"
+}
+
 export interface MemoCompSpec {
   readonly constTrue: boolean
   readonly constFalse: boolean
   readonly unsafeNested: boolean
   readonly symmetric: boolean
+  readonly lowered?: MemoComparatorAst
+  readonly exprSig?: string
 }
 
 const SAFE_ID_RE = /[^A-Za-z0-9_]/g
@@ -174,7 +183,7 @@ const storeBranchExpr = (b: StoreBranchSpec, idx: number, isLast: boolean): stri
   return isLast ? action : `if branch == ${idx} then ${action} else `
 }
 
-const emitStoreFn = (spec: StoreFnSpec): string => {
+export const emitStoreFn = (spec: StoreFnSpec): string => {
   const branches = spec.branches.length > 0 ? spec.branches : [{ cond: "entry", mutates: false, notifies: true }]
   const body = branches.map((b, i) => storeBranchExpr(b, i, i === branches.length - 1)).join("")
   return [
@@ -188,12 +197,12 @@ const emitStoreFn = (spec: StoreFnSpec): string => {
   ].join("\n")
 }
 
-const emitSnapLemma = (spec: SnapSpec): string => {
+export const emitSnapLemma = (spec: SnapSpec): string => {
   const expr = (n: string) => (spec.freshAlloc ? `ReadUnstableSnapshot(s, ${n})` : "ReadStableSnapshot(s)")
   return `  lemma ${spec.id}(s: Store, n1: nat, n2: nat)\n    requires n1 != n2\n    ensures ${expr("n1")} == ${expr("n2")}\n  {}`
 }
 
-const emitSubLemma = (spec: SubSpec): string => {
+export const emitSubLemma = (spec: SubSpec): string => {
   const cleanup = spec.hasCleanup ? "Unsubscribe(afterMount, c)" : "afterMount"
   const unmount = spec.hasCleanup ? "Unsubscribe(afterRemount, c)" : "afterRemount"
   return [
@@ -208,7 +217,7 @@ const emitSubLemma = (spec: SubSpec): string => {
   ].join("\n")
 }
 
-const emitFenceLemma = (spec: CommitFenceSpec): string => {
+export const emitFenceLemma = (spec: CommitFenceSpec): string => {
   if (spec.writesInCommit) {
     return [
       `  lemma ${spec.id}(s: Store, newVal: int)`,
@@ -225,19 +234,12 @@ const emitFenceLemma = (spec: CommitFenceSpec): string => {
   ].join("\n")
 }
 
-/** Lower external store obligations into a `ReactExternalStore` Dafny module. */
-export const buildExternalStoreModule = (modName: string, ob: ExtStoreObligations): string | undefined => {
-  const parts = [...ob.fns.map(emitStoreFn), ...ob.snaps.map(emitSnapLemma), ...ob.subs.map(emitSubLemma), ...ob.fences.map(emitFenceLemma)]
-  if (parts.length === 0) return undefined
-  return `module ${modName} {\n  import opened ReactExternalStore\n${parts.join("\n")}\n}`
-}
-
 const armReturnExpr = (arm: ReducerArmSpec): string => {
   if (arm.mutatesInPlace && arm.returnsSameRef) return "prev"
   return arm.changesState ? "Ref(id + 1)" : "prev"
 }
 
-const emitReducer = (spec: ReducerSpec): string => {
+export const emitReducer = (spec: ReducerSpec): string => {
   const arms = spec.arms.length > 0 ? spec.arms : [{ label: "default", changesState: false, returnsSameRef: true, mutatesInPlace: false }]
   const body = arms.map((a, i) => (i === arms.length - 1 ? armReturnExpr(a) : `if arm == ${i} then ${armReturnExpr(a)} else `)).join("")
   const changeCond = arms.map((a, i) => (a.changesState ? `arm == ${i}` : "")).filter(Boolean)
@@ -254,12 +256,12 @@ const emitReducer = (spec: ReducerSpec): string => {
   ].join("\n")
 }
 
-const emitRenderAdj = (spec: RenderAdjSpec): string =>
+export const emitRenderAdj = (spec: RenderAdjSpec): string =>
   spec.guarded
     ? `  lemma ${spec.id}(cur: int, target: int)\n    ensures var d := if cur <= target then target - cur else cur - target; IterGuarded(cur, target, d) == target\n  { GuardedRenderAdjustmentTerminates(cur, target); }`
     : `  lemma ${spec.id}(s0: int, k: nat)\n    ensures ShouldBailout(Num(UnguardedStep(s0, k)), Num(UnguardedStep(s0, k + 1)))\n  {}`
 
-const emitPurity = (spec: PuritySpec): string => {
+export const emitPurity = (spec: PuritySpec): string => {
   const step = spec.impure ? "env + 1" : "env"
   return [
     `  function Render_${spec.id}(env: int): int { ${step} }`,
@@ -269,34 +271,58 @@ const emitPurity = (spec: PuritySpec): string => {
   ].join("\n")
 }
 
-/** Lower reducer, render-phase adjustment, and StrictMode purity obligations into `ReactUpdateQueue`. */
-export const buildUpdateQueueModule = (modName: string, ob: UpdateQueueObligations): string | undefined => {
-  const parts = [...ob.reducers.map(emitReducer), ...ob.adjustments.map(emitRenderAdj), ...ob.purities.map(emitPurity)]
-  if (parts.length === 0) return undefined
-  return `module ${modName} {\n  import opened ReactUpdateQueue\n${parts.join("\n")}\n}`
-}
-
 const memoCmpBody = (spec: MemoCompSpec): string => {
   if (spec.constTrue) return "true"
   if (spec.constFalse) return "false"
   return spec.symmetric ? "(= a b)" : "(<= a b)"
 }
 
-/** Verify a `React.memo` comparator's reflexivity, symmetry, non-triviality, and null-safety with Z3. */
-export const checkMemoComparatorZ3 = async (spec: MemoCompSpec, ruleId: string, opts: ReactTreeDeepOptions): Promise<SmtRunResult> => {
-  const nullAssert = spec.unsafeNested ? "(= midA 0)" : "false"
-  const smt2 = [
+const buildLoweredMemoSmt = (lowered: MemoComparatorAst, nullAssert: string): string => {
+  const { props, body, logic } = lowered
+  const params = [...props.map((p) => `(a_${p} Int)`), ...props.map((p) => `(b_${p} Int)`)].join(" ")
+  const call = (x: string, y: string): string => `(cmp ${props.map((p) => `${x}_${p}`).join(" ")} ${props.map((p) => `${y}_${p}`).join(" ")})`
+  const decls = ["x", "y", "z"].flatMap((o) => props.map((p) => `(declare-const ${o}_${p} Int)`))
+  return [
+    `(set-logic ${logic})`,
+    ...decls,
+    "(declare-const midA Int)",
+    `(define-fun cmp (${params}) Bool ${body})`,
+    `(assert (or (not ${call("x", "x")}) (not (= ${call("x", "y")} ${call("y", "x")})) (and ${call("x", "y")} ${call("y", "z")} (not ${call("x", "z")})) ${nullAssert}))`,
+    "(check-sat)",
+    "(get-model)",
+  ].join("\n")
+}
+
+const buildFallbackMemoSmt = (spec: MemoCompSpec, nullAssert: string): string =>
+  [
     "(set-logic QF_LIA)",
     "(declare-const a Int)",
     "(declare-const b Int)",
+    "(declare-const c Int)",
     "(declare-const midA Int)",
     `(define-fun cmp ((a Int) (b Int)) Bool ${memoCmpBody(spec)})`,
-    "(assert (or (not (cmp a a)) (not (= (cmp a b) (cmp b a))) (and (not (= a b)) (cmp a b))",
+    "(assert (or (not (cmp a a)) (not (= (cmp a b) (cmp b a))) (and (cmp a b) (cmp b c) (not (cmp a c)))",
     `  ${nullAssert}))`,
     "(check-sat)",
     "(get-model)",
   ].join("\n")
-  return runZ3Smt2(smt2, { logic: "QF_LIA", ruleId, timeoutMs: opts.timeoutMs ?? 3_000, ...optFields(opts) })
+
+const pickMemoLowered = (spec: MemoCompSpec): MemoComparatorAst | undefined => {
+  const l = spec.lowered
+  return l !== undefined && l.props.length > 0 ? l : undefined
+}
+const memoSmtOpts = (lowered: MemoComparatorAst | undefined, ruleId: string, opts: ReactTreeDeepOptions) => ({
+  logic: lowered?.logic ?? "QF_LIA",
+  ruleId,
+  timeoutMs: opts.timeoutMs ?? 3_000,
+  ...optFields(opts),
+})
+/** Verify a `React.memo` comparator's reflexivity, symmetry, transitivity, and null-safety with Z3. */
+export const checkMemoComparatorZ3 = async (spec: MemoCompSpec, ruleId: string, opts: ReactTreeDeepOptions): Promise<SmtRunResult> => {
+  const nullAssert = spec.unsafeNested ? "(= midA 0)" : "false"
+  const lowered = pickMemoLowered(spec)
+  const smt2 = lowered !== undefined ? buildLoweredMemoSmt(lowered, nullAssert) : buildFallbackMemoSmt(spec, nullAssert)
+  return runZ3Smt2(smt2, memoSmtOpts(lowered, ruleId, opts))
 }
 
 const unrollTransExpr = (steps: readonly LoweredAsyncStep[]): string => {
@@ -309,7 +335,7 @@ const unrollTransExpr = (steps: readonly LoweredAsyncStep[]): string => {
   return `${lets.join(" ")} ${checks.length > 0 ? checks.join(" && ") : "true"}`
 }
 
-const emitTransPath = (spec: TransitionPathSpec): string => {
+export const emitTransPath = (spec: TransitionPathSpec): string => {
   const hasPostAwaitBare = spec.steps.some((st, i) => st === "SyncWrite" && spec.steps.slice(0, i).includes("AwaitBoundary"))
   if (hasPostAwaitBare) {
     return [`  lemma ${spec.id}()`, `    ensures ${unrollTransExpr(spec.steps)}`, `  {}`].join("\n")
@@ -318,7 +344,7 @@ const emitTransPath = (spec: TransitionPathSpec): string => {
   return [`  lemma ${spec.id}()`, `    ensures AllRewrappedStayTransition(${seq}, true)`, `  { PostAwaitRewrappedAlwaysTransition(${seq}, true); }`].join("\n")
 }
 
-const emitOptimistic = (spec: OptimisticSpec): string => {
+export const emitOptimistic = (spec: OptimisticSpec): string => {
   if (spec.mode === "id-update") {
     return `  lemma ${spec.id}(items: seq<Item>, id1: nat, v1: int, id2: nat, v2: int)\n    requires id1 != id2\n    ensures UpdateById(UpdateById(items, id1, v1), id2, v2) == UpdateById(UpdateById(items, id2, v2), id1, v1)\n  { IdKeyedUpdatesCommuteOnDistinctIds(items, id1, v1, id2, v2); }`
   }
@@ -331,7 +357,7 @@ const emitOptimistic = (spec: OptimisticSpec): string => {
   return `  function NonCommA_${spec.id}(s: int, v: int): int { s + v }\n  function NonCommB_${spec.id}(s: int, f: int): int { s * f }\n  lemma ${spec.id}(s: int, v: int, f: int)\n    ensures NonCommA_${spec.id}(NonCommB_${spec.id}(s, f), v) == NonCommB_${spec.id}(NonCommA_${spec.id}(s, v), f)\n  {}`
 }
 
-const emitBoundaryPath = (spec: BoundaryPathSpec): string => {
+export const emitBoundaryPath = (spec: BoundaryPathSpec): string => {
   const errAnc = spec.hasErrorBoundary ? "[1]" : "[]"
   const suspChild = spec.hasSuspense ? "[Ready(1)]" : "[Suspended]"
   return [
@@ -341,32 +367,18 @@ const emitBoundaryPath = (spec: BoundaryPathSpec): string => {
   ].join("\n")
 }
 
-/** Lower async transitions, `useOptimistic`, and boundary dominance into `ReactTransitionsSuspense`. */
-export const buildTransitionsModule = (modName: string, ob: TransitionsObligations): string | undefined => {
-  const parts = [...ob.paths.map(emitTransPath), ...ob.optimistic.map(emitOptimistic), ...ob.boundaries.map(emitBoundaryPath)]
-  if (parts.length === 0) return undefined
-  return `module ${modName} {\n  import opened ReactTransitionsSuspense\n${parts.join("\n")}\n}`
-}
-
-const emitCommitOrder = (spec: CommitOrderSpec): string => {
+export const emitCommitOrder = (spec: CommitOrderSpec): string => {
   const lhs = spec.readerBeforeWriter ? spec.readerPhase : spec.writerPhase
   const rhs = spec.readerBeforeWriter ? spec.writerPhase : spec.readerPhase
   return `  lemma ${spec.id}()\n    ensures PhaseRank(${lhs}) <= PhaseRank(${rhs})\n  {}`
 }
 
-const emitRefLifecycle = (spec: RefLifecycleSpec): string =>
+export const emitRefLifecycle = (spec: RefLifecycleSpec): string =>
   spec.balanced
     ? `  lemma ${spec.id}(t: RefTracker, f: nat, g: nat)\n    requires RefInvariant(t) && f !in t.mounted && f !in t.attached\n    ensures RefInvariant(MountAndAttach(t, f, g))\n  { RefOperationsPreserveBalance(t, f, g); }`
     : `  lemma ${spec.id}(t: RefTracker, f: nat)\n    requires RefInvariant(t) && f in t.attached\n    ensures f in DetachAndUnmount(t, f).attached\n  {}`
 
-/** Lower commit-order phase logs and ref lifecycle obligations into `ReactRenderCommit`. */
-export const buildRenderCommitModule = (modName: string, ob: RenderCommitObligations): string | undefined => {
-  const parts = [...ob.orders.map(emitCommitOrder), ...ob.refs.map(emitRefLifecycle)]
-  if (parts.length === 0) return undefined
-  return `module ${modName} {\n  import opened ReactRenderCommit\n${parts.join("\n")}\n}`
-}
-
-const emitKeyCheck = (spec: KeyCheckSpec): string => {
+export const emitKeyCheck = (spec: KeyCheckSpec): string => {
   if (spec.kind === "unique") {
     return `  lemma ${spec.id}(k1: nat, k2: nat)\n    requires k1 != k2\n    ensures UniqueKeys([Child(k1, 0, 1), Child(k2, 0, 2)])\n  {}`
   }
@@ -376,12 +388,12 @@ const emitKeyCheck = (spec: KeyCheckSpec): string => {
   return `  lemma ${spec.id}(k: nat)\n    ensures UniqueKeys([Child(k, 0, 1), Child(k, 0, 2)])\n  {}`
 }
 
-const emitIdentityIso = (spec: IdentityIsoSpec): string =>
+export const emitIdentityIso = (spec: IdentityIsoSpec): string =>
   spec.keyed
     ? `  lemma ${spec.id}(id1: nat, id2: nat)\n    requires id1 != id2\n    ensures var oldC := Child(id1, 0, 100); var newC := Child(id2, 0, 200); !(oldC.key == newC.key && oldC.kind == newC.kind)\n  {}`
     : `  lemma ${spec.id}(k: nat)\n    ensures var oldC := Child(k, 0, 100); var newC := Child(k, 0, 200); !(oldC.key == newC.key && oldC.kind == newC.kind)\n  {}`
 
-const emitHydration = (spec: HydrationSpec): string =>
+export const emitHydration = (spec: HydrationSpec): string =>
   spec.deterministic
     ? `  lemma ${spec.id}(v: int)\n    ensures CanHydrate(RenderEnvNode(v), RenderEnvNode(v))\n  { HydrationSoundAndComplete(RenderEnvNode(v), RenderEnvNode(v)); }`
     : `  lemma ${spec.id}(sEnv: int, cEnv: int)\n    requires sEnv != cEnv\n    ensures CanHydrate(RenderEnvNode(sEnv), RenderEnvNode(cEnv))\n  {}`
@@ -393,14 +405,7 @@ const WIRE_EXPR: Readonly<Record<FlightPropSpec["kind"], string>> = {
   symbol: "WSymbol(0)",
 }
 
-const emitFlight = (spec: FlightPropSpec): string => `  lemma ${spec.id}()\n    ensures SerializeFlight(${WIRE_EXPR[spec.kind]}).FlightOk?\n  {}`
-
-/** Lower reconciliation keys, identity isolation, hydration, and RSC Flight checks into `ReactReconcileHydration`. */
-export const buildReconcileModule = (modName: string, ob: ReconcileObligations): string | undefined => {
-  const parts = [...ob.keys.map(emitKeyCheck), ...ob.identities.map(emitIdentityIso), ...ob.hydrations.map(emitHydration), ...ob.flights.map(emitFlight)]
-  if (parts.length === 0) return undefined
-  return `module ${modName} {\n  import opened ReactReconcileHydration\n${parts.join("\n")}\n}`
-}
+export const emitFlight = (spec: FlightPropSpec): string => `  lemma ${spec.id}()\n    ensures SerializeFlight(${WIRE_EXPR[spec.kind]}).FlightOk?\n  {}`
 
 /** Verify pairwise key injectivity using Z3 SMT-LIB2 (`QF_LIA`). */
 export const checkKeyInjectivityZ3 = async (keys: readonly KeyCheckSpec[], ruleId: string, opts: ReactTreeDeepOptions): Promise<SmtRunResult> => {
@@ -418,29 +423,11 @@ export const checkKeyInjectivityZ3 = async (keys: readonly KeyCheckSpec[], ruleI
   return runZ3Smt2(smt2, { logic: "QF_LIA", ruleId, timeoutMs: opts.timeoutMs ?? 3_000, ...optFields(opts) })
 }
 
-export const collectReceipts = (results: readonly (ComposeKernelResult | undefined)[]): EngineReceipt[] => {
-  const out: EngineReceipt[] = []
-  for (const r of results) {
-    if (r?.receipt !== undefined) out.push(r.receipt)
-  }
-  return out
-}
-
-export const collectSmtReceipts = (results: readonly (SmtRunResult | undefined)[]): EngineReceipt[] => {
-  const out: EngineReceipt[] = []
-  for (const r of results) {
-    if (r?.receipt !== undefined) out.push(r.receipt)
-  }
-  return out
-}
-
 export const isKernelActive = (res: ComposeKernelResult): boolean => res.status === "proved" || res.status === "refuted"
 export const isSmtActive = (res: SmtRunResult): boolean => res.status === "unsat" || res.status === "sat"
 export const maybePushReceipt = (out: EngineReceipt[], receipt: EngineReceipt | undefined): void => {
   if (receipt !== undefined) out.push(receipt)
 }
-export const markFileSmt = (findings: ReactTreeDeepFinding[], file: string): ReactTreeDeepFinding[] =>
-  findings.map((f) => (f.file === file ? { ...f, level: "smt-proved" as const } : f))
 export const markAllSmt = (findings: ReactTreeDeepFinding[]): ReactTreeDeepFinding[] => findings.map((f) => ({ ...f, level: "smt-proved" as const }))
 
 export const upgradeResultWithReceipts = (

@@ -51,7 +51,7 @@ export const proveCandidateMachines = async (
   let abortedForCap = false
   const recordOutcome = (rel: string, res: Awaited<ReturnType<typeof proveUiMachineSource>>): void => {
     if (res.ok && res.level === "smt-proved" && res.receipt !== undefined) {
-      proved.push({ subject: rel, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${res.backendUsed ?? "auto"}).` })
+      proved.push({ subject: rel, property: "Invariant preservation", level: "smt-proved", detail: `Proved (${res.backendUsed ?? "auto"}).` })
     } else if (res.status === "refuted" || res.status === "vacuous") {
       findings.push({
         severity: "error",

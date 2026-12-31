@@ -22,9 +22,10 @@ import {
 } from "./formal-cues"
 import { isUiMachineSource } from "./harness"
 import { hasSsrCues, verifyHydration } from "./hydration/index"
+import { hasJsdocContractCue, verifyJsdocContracts } from "./jsdoc-contracts"
 import { verifyStorageLensMigration } from "./lens/index"
 import { verifyOcapConfinement } from "./ocap/index"
-import { runPool } from "./pool"
+import { PoolAbortedError, runPool } from "./pool"
 import { verifyProtoClobber } from "./proto-clobber/index"
 import { verifyReactComponent } from "./react/index"
 import { verifyRenderCostSource } from "./render-cost/index"
@@ -59,11 +60,17 @@ export interface FormalAuditOptions {
 
 const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
+const isReactNativeSource = (code: string): boolean => /from\s+["'](?:react-native|expo(?:\/|-))/.test(code)
+
+const isSsrHydrationCandidate = (code: string, projectHasSsr: boolean): boolean => (hasSsrCues(code) ? true : projectHasSsr && !isReactNativeSource(code))
+
+const SEV_MAP: Readonly<Record<string, "error" | "warning" | "inconclusive">> = { warn: "warning", warning: "warning", info: "warning", inconclusive: "inconclusive" }
 const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
-  sev === "warn" || sev === "warning" || sev === "info" ? "warning" : sev === "inconclusive" ? "inconclusive" : "error"
+  (sev !== undefined ? SEV_MAP[sev] : undefined) ?? "error"
 
 /** Run all relevant formal AST/SMT/Bayleaf verifiers from `src/verify/*` against real project files. */
 export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<FormalAuditResult> => {
+  const stripLoc = (loc: string): string => loc.replace(/:\d+(?::\d+)?$/, "")
   const { project, enabledRuleIds, onlyFiles } = opts
   const runPerFile = opts.passMode !== "global"
   const runGlobal = opts.passMode !== "per-file"
@@ -244,7 +251,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         { astCache }
       )
       for (const f of report.findings) {
-        if (!shouldIncludeFile(f.location.split(":")[0] ?? "", onlyFiles)) continue
+        if (!shouldIncludeFile(stripLoc(f.location), onlyFiles)) continue
         findings.push({ severity: mapSeverity(f.severity), code: "security/pii-taint", location: f.location, message: f.message, level: report.proofLevel })
       }
       if (report.ok && report.findings.length === 0) {
@@ -265,7 +272,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
       const entry = codeFiles.find((f) => /^(?:src\/)?(?:main|index)\.[tj]sx?$/.test(f.path))?.path ?? codeFiles[0]!.path
       const report = await verifyOcapConfinement(codeFiles, entry, { allowed: [], astCache })
       for (const f of report.findings) {
-        if (!shouldIncludeFile(f.location.split(":")[0] ?? "", onlyFiles)) continue
+        if (!shouldIncludeFile(stripLoc(f.location), onlyFiles)) continue
         findings.push({
           severity: mapSeverity(f.severity === "error" ? "warn" : f.severity),
           code: "security/ocap",
@@ -278,11 +285,11 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   }
 
   // 7. P28 Hydration determinism (honest static-ir-proved)
-  if (runPerFile && enabledRuleIds.has("core/hydration-proof") && tsxFiles.length > 0) {
-    const projectHasSsr = project.hasSsr === true || codeFiles.some((f) => hasSsrCues(f.code))
-    const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasHydrationCue(f.code, projectHasSsr || hasSsrCues(f.code)))
+  if (runPerFile && enabledRuleIds.has("core/hydration-proof")) {
+    coveredRuleIds.add("core/hydration-proof")
+    const projectHasSsr = project.hasSsr === true
+    const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isSsrHydrationCandidate(f.code, projectHasSsr) && hasHydrationCue(f.code, true))
     if (hydFiles.length > 0) {
-      coveredRuleIds.add("core/hydration-proof")
       let hydOk = true
       let hydCount = 0
       for (const f of hydFiles) {
@@ -290,8 +297,10 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
           fileName: f.path,
           sourceFile: getAst(f.path, f.code),
           flagUnknownExternalCalls: false,
-          checkSsrDrift: projectHasSsr || hasSsrCues(f.code),
+          checkSsrDrift: true,
           skipSmt: opts.skipSmt === true,
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         })
         if (!report.ok) hydOk = false
         hydCount += report.findings.length
@@ -390,25 +399,34 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   if (runPerFile && opts.skipSmt !== true) {
     const machineCandidates = opts.skipProve === true ? [] : codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isUiMachineSource(f.code))
     if (machineCandidates.length > 0) {
-      const results = await runPool(
-        machineCandidates,
-        async (f, _i, sig) => ({
-          path: f.path,
-          res: await proveUiMachineSource(f.code, {
-            fileName: f.path,
-            ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-            signal: sig,
+      let results: readonly { readonly path: string; readonly res: Awaited<ReturnType<typeof proveUiMachineSource>> }[] = []
+      try {
+        results = await runPool(
+          machineCandidates,
+          async (f, _i, sig) => ({
+            path: f.path,
+            res: await proveUiMachineSource(f.code, {
+              fileName: f.path,
+              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+              signal: sig,
+            }),
           }),
-        }),
-        ...(opts.signal !== undefined ? [{ signal: opts.signal }] : [{}])
-      )
+          ...(opts.signal !== undefined ? [{ signal: opts.signal }] : [{}])
+        )
+      } catch (err) {
+        if (err instanceof PoolAbortedError || opts.signal?.aborted) {
+          trustBoundary.push({ surface: "machine:pool", reason: "Proof pool aborted before completion.", mitigation: "Re-run without cancellation or raise --max-duration." })
+        } else {
+          throw err
+        }
+      }
       for (const { path, res } of results) {
         if (res.ok && res.level === "smt-proved" && res.receipt !== undefined) {
           proved.push({
             subject: path,
             property: "UI machine invariant preservation",
             level: "smt-proved",
-            detail: `Auto-discovered and proved via Bayleaf (${res.backendUsed ?? "auto"}).`,
+            detail: `Auto-discovered and proved (${res.backendUsed ?? "auto"}).`,
           })
         } else if (res.status === "refuted" || res.status === "vacuous") {
           const cleanMsg = res.reason ?? `Proof ${res.status}.`
@@ -443,6 +461,33 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         }
       }
     }
+  }
+
+  // 12. JSDoc consumer & purity contracts (@screenproof-*)
+  if (runGlobal && codeFiles.length > 0 && codeFiles.some((f) => hasJsdocContractCue(f.code))) {
+    const jsdocReport = await verifyJsdocContracts(
+      codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+      {
+        rootDir: project.rootDir,
+        astCache,
+        skipSmt: opts.skipSmt === true,
+        ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      }
+    )
+    for (const jf of jsdocReport.findings) {
+      if (!shouldIncludeFile(stripLoc(jf.location), onlyFiles)) continue
+      findings.push({
+        severity: mapSeverity(jf.severity),
+        code: jf.code,
+        location: jf.location,
+        message: jf.message,
+        level: jf.level,
+        ...(jf.counterexample !== undefined ? { counterexample: jf.counterexample } : {}),
+      })
+    }
+    proved.push(...jsdocReport.proved)
+    trustBoundary.push(...jsdocReport.trustBoundary)
   }
 
   return { findings, proved, trustBoundary, coveredRuleIds }

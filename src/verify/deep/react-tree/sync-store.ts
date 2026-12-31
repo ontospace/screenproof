@@ -2,14 +2,12 @@
 import { lineOf, loadTypeScript, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import {
-  buildExternalStoreModule,
+  emitFenceLemma,
+  emitSnapLemma,
+  emitStoreFn,
+  emitSubLemma,
   failedMemberSet,
-  isKernelActive,
-  markFileSmt,
-  maybePushReceipt,
-  runKernelObligations,
   safeDafnyId,
-  uniqueModuleName,
   upgradeResultWithReceipts,
   type CommitFenceSpec,
   type SnapSpec,
@@ -17,6 +15,7 @@ import {
   type StoreFnSpec,
   type SubSpec,
 } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, pushMeta, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import {
   LAYOUT_EFFECT_CALLEES,
@@ -69,6 +68,7 @@ export {
 }
 
 const SYNC_STORE_CUE_RE = /\buseSyncExternalStore\b/
+const SYNC_STORE_FILE_CUE_RE = /\b(?:useSyncExternalStore|useLayoutEffect)\b/
 const SSR_CUE_RE = /["']use client["']|\bnext\/|\b@?remix-run\b|\brenderTo(?:String|PipeableStream|ReadableStream)\b|\bhydrateRoot\b|\bssr\b/i
 
 const findSilentTarget = (ts: TsModule, name: string, fn: FnNode, stateVars: ReadonlySet<string>, helpers: ReadonlySet<string>): string | undefined => {
@@ -343,45 +343,52 @@ const collectFileStoreObs = (ts: TsModule, unit: ParseUnit): StoreObs => {
   return obs
 }
 
-const fallbackSilentSet = (obs: StoreObs): ReadonlySet<string> => {
-  const out = new Set<string>()
-  for (const fn of obs.fns) {
-    if (fn.branches.some(isSilentBranch)) out.add(fn.id)
-  }
-  return out
+type StoreFnMeta = { readonly file: string; readonly name: string; readonly line: number; readonly branch: string }
+type StoreBatchAcc = {
+  readonly fnMeta: Map<string, StoreFnMeta[]>
+  readonly fallbackIds: Set<string>
+  readonly matched: Set<string>
 }
 
-const runStoreKernelForFile = async (
-  ts: TsModule,
-  unit: ParseUnit,
-  opts: ReactTreeDeepOptions,
-  out: ReactTreeDeepFinding[]
-): Promise<{ readonly receipt?: EngineReceipt; readonly proved: boolean }> => {
-  const obs = collectFileStoreObs(ts, unit)
-  const modName = uniqueModuleName("UserExtStore", unit.path)
-  const src = buildExternalStoreModule(modName, obs)
-  if (src === undefined) return { proved: false }
-  const res = await runKernelObligations("react/ExternalStore", modName, src, unit.path, opts)
-  const active = isKernelActive(res)
-  const level = active ? "smt-proved" : "static-ir-proved"
-  const hitIds = res.status === "refuted" ? failedMemberSet(res) : res.status === "proved" ? new Set<string>() : fallbackSilentSet(obs)
-  obs.meta.forEach((m, id) => maybeEmitSilent(unit.path, id, m, hitIds, out, level))
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: active }
+const storeFnSig = (fn: StoreFnSpec): string => {
+  const b = fn.branches.length > 0 ? fn.branches : [{ cond: "entry", mutates: false, notifies: true }]
+  return `storeFn:${b.map((x) => `${x.mutates ? 1 : 0}${x.notifies ? 1 : 0}`).join("")}`
 }
 
-const runOneStoreFile = async (
+const enqueueOneStoreFn = (file: string, fn: StoreFnSpec, obs: StoreObs, kb: ReturnType<SharedKernelBatch["forKernel"]>, acc: StoreBatchAcc): void => {
+  const id = kb.add(storeFnSig(fn), "StoreNotify", (lid) => emitStoreFn({ ...fn, id: lid }))
+  const m = obs.meta.get(fn.id)
+  if (m !== undefined) pushMeta(acc.fnMeta, id, { file, ...m })
+  if (fn.branches.some(isSilentBranch)) acc.fallbackIds.add(id)
+}
+
+const enqueueStoreLeaves = (obs: StoreObs, kb: ReturnType<SharedKernelBatch["forKernel"]>): void => {
+  obs.snaps.forEach((s) => kb.add(`snap:${Number(s.freshAlloc)}`, "SnapIdem", (lid) => emitSnapLemma({ ...s, id: lid })))
+  obs.subs.forEach((s) => kb.add(`sub:${Number(s.hasCleanup)}`, "StrictModeSub", (lid) => emitSubLemma({ ...s, id: lid })))
+  obs.fences.forEach((f) => kb.add(`fence:${Number(f.writesInCommit)}`, "CommitFence", (lid) => emitFenceLemma({ ...f, id: lid })))
+}
+
+const enqueueStoreObs = (file: string, obs: StoreObs, batch: SharedKernelBatch, acc: StoreBatchAcc): void => {
+  const kb = batch.forKernel("react/ExternalStore")
+  obs.fns.forEach((fn) => enqueueOneStoreFn(file, fn, obs, kb, acc))
+  enqueueStoreLeaves(obs, kb)
+}
+
+const collectOneStoreFile = (
   ts: TsModule,
   file: ReactTreeSourceFile,
   hasSsr: boolean,
   opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch,
   findings: ReactTreeDeepFinding[],
-  receipts: EngineReceipt[]
-): Promise<boolean> => {
-  const unit = { path: file.path, sf: getReactSourceFile(ts, file) }
+  acc: StoreBatchAcc
+): void => {
+  if (!SYNC_STORE_FILE_CUE_RE.test(file.code)) return
+  const unit = { path: file.path, sf: getReactSourceFile(ts, file, opts.astCache) }
   inspectUnit(ts, unit, hasSsr, findings)
-  const kr = await runStoreKernelForFile(ts, unit, opts, findings)
-  maybePushReceipt(receipts, kr.receipt)
-  return kr.proved
+  const obs = collectFileStoreObs(ts, unit)
+  enqueueStoreObs(unit.path, obs, batch, acc)
+  acc.matched.add(unit.path)
 }
 
 const finishStoreResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
@@ -393,22 +400,43 @@ const finishStoreResult = (findings: ReactTreeDeepFinding[], receipts: EngineRec
   return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
 }
 
-const runStoreFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
+const applyStoreSilentFindings = (acc: StoreBatchAcc, hitIds: ReadonlySet<string>, findings: ReactTreeDeepFinding[], level: "smt-proved" | "static-ir-proved"): void => {
+  acc.fnMeta.forEach((metas, id) => {
+    for (const m of metas) maybeEmitSilent(m.file, id, m, hitIds, findings, level)
+  })
+}
+
+const markMatchedStoreSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
+  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+
+const resolveStoreHitIds = (res: ReturnType<SharedKernelBatch["resultOf"]>, fallbackIds: ReadonlySet<string>): ReadonlySet<string> => {
+  if (res?.status === "refuted") return failedMemberSet(res)
+  return res?.status === "proved" ? new Set<string>() : fallbackIds
+}
+
+const finalizeStoreBatch = (acc: StoreBatchAcc, findings: ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/ExternalStore")
+  const active = isKernelResActive(res)
+  applyStoreSilentFindings(acc, resolveStoreHitIds(res, acc.fallbackIds), findings, active ? "smt-proved" : "static-ir-proved")
+  return finishStoreResult(active ? markMatchedStoreSmt(findings, acc.matched) : findings, receiptOf(res), active)
+}
+
+/** Collect `useSyncExternalStore` obligations across matched files into a shared `ExternalStore` kernel batch. */
+export const prepareSyncStore = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => SYNC_STORE_CUE_RE.test(f.code))) return emptyCheckResult
+  const ts = await loadTypeScript()
+  if (ts === undefined) return emptyCheckResult
   const hasSsr = files.some((f) => SSR_CUE_RE.test(f.code))
-  let findings: ReactTreeDeepFinding[] = []
-  const receipts: EngineReceipt[] = []
-  let hasFormal = false
-  for (const file of files) {
-    const proved = await runOneStoreFile(ts, file, hasSsr, opts, findings, receipts)
-    hasFormal = hasFormal || proved
-    findings = proved ? markFileSmt(findings, file.path) : findings
-  }
-  return finishStoreResult(findings, receipts, hasFormal)
+  const findings: ReactTreeDeepFinding[] = []
+  const acc: StoreBatchAcc = { fnMeta: new Map(), fallbackIds: new Set(), matched: new Set() }
+  for (const file of files) collectOneStoreFile(ts, file, hasSsr, opts, batch, findings, acc)
+  return () => finalizeStoreBatch(acc, findings, batch)
 }
 
 /** Verify React 19 `useSyncExternalStore` contracts across the supplied source files. */
 export const verifySyncStore = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => SYNC_STORE_CUE_RE.test(f.code))) return emptyCheckResult()
-  const ts = await loadTypeScript()
-  return ts === undefined ? emptyCheckResult() : runStoreFiles(ts, files, opts)
+  const batch = createSharedKernelBatch()
+  const finish = await prepareSyncStore(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

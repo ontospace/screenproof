@@ -27,7 +27,7 @@ const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract)$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|contract|prisma)$/i
 const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
 const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/(?:.+\/)?[^/]+\.json$/i
 const NON_UI_LOCALE_DIR_RE = /(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i
@@ -215,6 +215,14 @@ const parseLocalMatchers = (dir: string, relDir: string, parent: readonly Ignore
 
 export interface ProjectFeatures {
   readonly hasReact: boolean
+  readonly hasVue?: boolean
+  readonly hasSvelte?: boolean
+  readonly hasSolid?: boolean
+  readonly hasAngular?: boolean
+  readonly hasNextjs?: boolean
+  readonly hasHttpServer?: boolean
+  readonly hasDb?: boolean
+  readonly isLibrary?: boolean
   readonly hasExpo: boolean
   readonly hasEffect: boolean
   readonly hasExact: boolean
@@ -224,42 +232,123 @@ export interface ProjectFeatures {
   readonly hasAiBoundary?: boolean
 }
 
+interface PackageMeta {
+  readonly deps: Record<string, string>
+  readonly exports?: unknown
+  readonly types?: unknown
+  readonly typings?: unknown
+  readonly main?: unknown
+  readonly isPrivate: boolean
+}
+
+const HTTP_SERVER_DEPS = ["express", "fastify", "hono", "koa", "elysia", "@nestjs/core", "@hono/node-server", "@trpc/server"] as const
+const DB_DEPS = ["prisma", "@prisma/client", "drizzle-orm", "pg", "mysql2", "better-sqlite3", "mongoose", "kysely", "@libsql/client", "typeorm", "sequelize"] as const
+const ASTRO_CONFIG_FILES = ["astro.config.mjs", "astro.config.ts", "astro.config.js", "astro.config.mts"] as const
+const REACT_IMPORT_RE = /(?:from\s+["'](?:react|react-dom)(?:\/[^"']*)?["']|require\(\s*["'](?:react|react-dom)(?:\/[^"']*)?["']\s*\))/
+const TSX_FILE_RE = /\.(?:tsx|jsx)$/i
+
+const readPackageMeta = (rootDir: string): PackageMeta => {
+  const pkgPath = join(rootDir, "package.json")
+  if (!existsSync(pkgPath)) return { deps: {}, isPrivate: false }
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      readonly dependencies?: Record<string, string>
+      readonly devDependencies?: Record<string, string>
+      readonly exports?: unknown
+      readonly types?: unknown
+      readonly typings?: unknown
+      readonly main?: unknown
+      readonly private?: unknown
+    }
+    return {
+      deps: { ...parsed.dependencies, ...parsed.devDependencies },
+      exports: parsed.exports,
+      types: parsed.types,
+      typings: parsed.typings,
+      main: parsed.main,
+      isPrivate: parsed.private === true,
+    }
+  } catch {
+    return { deps: {}, isPrivate: false }
+  }
+}
+
+const SSR_DEPS = ["next", "remix", "@remix-run/react", "nuxt", "@sveltejs/kit"] as const
+const APP_FRAMEWORK_DEPS = ["next", "nuxt", "remix", "@remix-run/react", "astro", "expo", "@sveltejs/kit"] as const
+const LINT_CONFIG_FILES = ["eslint.config.js", "eslint.config.mjs", "eslint.config.ts", "oxlint.config.ts", ".oxlintrc.json"] as const
+
+const fileMatches = (absPath: string, re: RegExp): boolean => {
+  if (!existsSync(absPath)) return false
+  try {
+    return re.test(readFileSync(absPath, "utf8"))
+  } catch {
+    return false
+  }
+}
+
+const isAstroStaticConfig = (rootDir: string): boolean => ASTRO_CONFIG_FILES.some((name) => fileMatches(join(rootDir, name), /output\s*:\s*["']static["']/))
+
+const hasReactImportInFiles = (rootDir: string, files: readonly string[]): boolean =>
+  files.some((rel) => TSX_FILE_RE.test(rel) && fileMatches(resolve(rootDir, rel), REACT_IMPORT_RE))
+
+const hasAnyDep = (deps: Record<string, string>, names: readonly string[]): boolean => names.some((n) => n in deps)
+
+const detectHasSsr = (rootDir: string, deps: Record<string, string>): boolean => hasAnyDep(deps, SSR_DEPS) || ("astro" in deps && !isAstroStaticConfig(rootDir))
+
+const hasLibraryPackageFields = (pkg: PackageMeta): boolean =>
+  [pkg.exports, pkg.types, pkg.typings].some((v) => v !== undefined) || (typeof pkg.main === "string" && !pkg.isPrivate)
+
+const detectIsLibrary = (pkg: PackageMeta): boolean => !hasAnyDep(pkg.deps, APP_FRAMEWORK_DEPS) && hasLibraryPackageFields(pkg)
+
+const hasLintPresetMarker = (rootDir: string): boolean => LINT_CONFIG_FILES.some((f) => fileMatches(join(rootDir, f), /@ontoapp\/screenproof\/eslint/))
+
+const detectHasReact = (rootDir: string, deps: Record<string, string>, files: readonly string[], hasOtherFrontend: boolean): boolean =>
+  hasAnyDep(deps, ["react", "react-dom"]) || (!hasOtherFrontend && hasReactImportInFiles(rootDir, files))
+
+/** Return the ordered list of detected framework/runtime names from `ProjectFeatures`. */
+export const listDetectedFrameworks = (features: ProjectFeatures): string[] => {
+  const flags: ReadonlyArray<readonly [boolean | undefined, string]> = [
+    [features.hasReact, "react"],
+    [features.hasNextjs, "nextjs"],
+    [features.hasExpo, "expo"],
+    [features.hasVue, "vue"],
+    [features.hasSvelte, "svelte"],
+    [features.hasSolid, "solid"],
+    [features.hasAngular, "angular"],
+    [features.hasEffect, "effect"],
+    [features.hasExact, "exact"],
+    [features.hasHttpServer, "http-server"],
+    [features.hasDb, "db"],
+  ]
+  return flags.filter(([on]) => on === true).map(([, name]) => name)
+}
+
 /** Detect framework and lint preset markers read-only from `package.json` and lint config files. */
 export const detectProjectFeatures = (rootDir: string, files: readonly string[] = []): ProjectFeatures => {
-  const pkgPath = join(rootDir, "package.json")
-  let deps: Record<string, string> = {}
-  if (existsSync(pkgPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
-        readonly dependencies?: Record<string, string>
-        readonly devDependencies?: Record<string, string>
-      }
-      deps = { ...parsed.dependencies, ...parsed.devDependencies }
-    } catch {
-      deps = {}
-    }
-  }
-  const hasLintPreset = ["eslint.config.js", "eslint.config.mjs", "eslint.config.ts", "oxlint.config.ts", ".oxlintrc.json"].some((f) => {
-    const p = join(rootDir, f)
-    if (!existsSync(p)) return false
-    try {
-      return readFileSync(p, "utf8").includes("@ontoapp/screenproof/eslint")
-    } catch {
-      return false
-    }
-  })
-  const hasI18nCatalog = files.some((f) => isLocaleJsonFile(f))
-  const hasSsr = "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps
-  const hasAiBoundary = "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps
+  const pkg = readPackageMeta(rootDir)
+  const deps = pkg.deps
+  const hasVue = "vue" in deps || files.some((f) => /\.vue$/i.test(f))
+  const hasSvelte = "svelte" in deps || files.some((f) => /\.svelte$/i.test(f))
+  const hasSolid = "solid-js" in deps
+  const hasAngular = "@angular/core" in deps
+  const hasOtherFrontend = [hasVue, hasSvelte, hasSolid, hasAngular].some(Boolean)
   return {
-    hasReact: "react" in deps || "react-dom" in deps,
-    hasExpo: "expo" in deps || "react-native" in deps,
+    hasReact: detectHasReact(rootDir, deps, files, hasOtherFrontend),
+    hasVue,
+    hasSvelte,
+    hasSolid,
+    hasAngular,
+    hasNextjs: "next" in deps,
+    hasHttpServer: hasAnyDep(deps, HTTP_SERVER_DEPS),
+    hasDb: hasAnyDep(deps, DB_DEPS),
+    isLibrary: detectIsLibrary(pkg),
+    hasExpo: hasAnyDep(deps, ["expo", "react-native"]),
     hasEffect: "effect" in deps,
     hasExact: "exact" in deps || existsSync(join(rootDir, "contracts")),
-    hasLintPreset,
-    hasI18nCatalog,
-    hasSsr,
-    hasAiBoundary,
+    hasLintPreset: hasLintPresetMarker(rootDir),
+    hasI18nCatalog: files.some((f) => isLocaleJsonFile(f)),
+    hasSsr: detectHasSsr(rootDir, deps),
+    hasAiBoundary: hasAnyDep(deps, ["ai", "@anthropic-ai/sdk", "openai", "@ai-sdk/react"]),
   }
 }
 
@@ -274,14 +363,7 @@ export const buildProjectSnapshot = (
   return {
     rootDir: scan.rootDir,
     files: scan.files,
-    hasReact: features.hasReact,
-    hasEffect: features.hasEffect,
-    hasExpo: features.hasExpo,
-    hasExact: features.hasExact,
-    hasLintPreset: features.hasLintPreset,
-    ...(features.hasI18nCatalog !== undefined ? { hasI18nCatalog: features.hasI18nCatalog } : {}),
-    ...(features.hasSsr !== undefined ? { hasSsr: features.hasSsr } : {}),
-    ...(features.hasAiBoundary !== undefined ? { hasAiBoundary: features.hasAiBoundary } : {}),
+    ...features,
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(scan.rootDir, relPath)

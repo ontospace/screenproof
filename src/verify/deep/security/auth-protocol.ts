@@ -117,9 +117,20 @@ const isPinnedOrigin = (ts: TsModule, sf: TsSourceFile, arg: tsModule.Expression
   return ts.isIdentifier(arg) ? ORIGIN_IDS.has(lowerId(arg.text)) : any(ORIGIN_IDS.has(leafProp(ts, arg)), arg.getText(sf) === "window.location.origin")
 }
 
+const OAUTH_CB_CUE_RE = /\.\s*(?:code|state)\b|\.\s*get\s*\(\s*["'`]?(?:code|state)["'`]/
+const PKCE_CUE_RE = /response_type|code_verifier/i
+const POPUP_MSG_CUE_RE = /addEventListener\s*\(\s*["'`]message["'`]/i
+const WEBAUTHN_CUE_RE = /verify(?:Authentication|Registration)Response\b|clientDataJSON|authenticatorData/i
+const MULTI_IDP_CUE_RE = /google|github|okta|azure|auth0|providers|issuers|idplist|getprovider|oidc_providers/i
+const hasPopupCue = (c: string): boolean => POPUP_MSG_CUE_RE.test(c) || (c.includes("postMessage") && /opener/i.test(c))
+const needsAuthAst = (c: string): boolean => OAUTH_CB_CUE_RE.test(c) || PKCE_CUE_RE.test(c) || hasPopupCue(c) || WEBAUTHN_CUE_RE.test(c)
+
+const propNameText = (ts: TsModule, sf: TsSourceFile, name: tsModule.PropertyName): string => (ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : name.getText(sf))
+
 const recordProviderNode = (ts: TsModule, sf: TsSourceFile, n: TsNode, found: Set<string>): boolean => {
   if (ts.isIdentifier(n)) return MULTI_IDP_NAMES.has(lowerId(n.text))
-  const key = ts.isPropertyAssignment(n) ? lowerId(stripQuotes(n.name.getText(sf))) : lowerId(stripQuotes(ts.isStringLiteralLike(n) ? n.text : ""))
+  const raw = ts.isPropertyAssignment(n) ? propNameText(ts, sf, n.name) : ts.isStringLiteralLike(n) ? n.text : ""
+  const key = lowerId(stripQuotes(raw))
   if (KNOWN_PROVIDERS.has(key)) found.add(key)
   return false
 }
@@ -392,19 +403,36 @@ const analyzeWebAuthn = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile
   pushWebAuthnFacts(src.path, loc, okOrigin, okRpId, okReplay, okUv, facts)
 }
 
+const runAuthAnalyzers = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, multiIdpApp: boolean, facts: ProtocolCheckFact[]): void => {
+  if (OAUTH_CB_CUE_RE.test(src.code)) analyzeOAuthCallback(ts, src, sf, multiIdpApp, facts)
+  if (PKCE_CUE_RE.test(src.code)) analyzePkce(ts, src, sf, facts)
+  if (hasPopupCue(src.code)) analyzePopupRelay(ts, src, sf, facts)
+  if (WEBAUTHN_CUE_RE.test(src.code)) analyzeWebAuthn(ts, src, sf, facts)
+}
+
+const detectMultiIdpSources = (
+  ts: TsModule,
+  sources: readonly AuthProtocolSource[],
+  active: readonly AuthProtocolSource[],
+  getSf: (src: AuthProtocolSource) => TsSourceFile
+): boolean => {
+  if (!active.some((src) => OAUTH_CB_CUE_RE.test(src.code))) return false
+  return detectMultiIdpApp(
+    ts,
+    sources.filter((src) => MULTI_IDP_CUE_RE.test(src.code)).map((src) => ({ sf: getSf(src) }))
+  )
+}
+
 /** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with AST extraction and Z3 QF_UF Dolev-Yao symbolic attacker checks. */
 export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
+  const active = sources.filter((src) => needsAuthAst(src.code))
+  if (active.length === 0) return finalizeAuthProtocolReport([], [], "smt-proved")
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const parsed = sources.map((src) => ({ src, sf: src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code) }))
-  const multiIdpApp = detectMultiIdpApp(ts, parsed)
+  const getSf = (src: AuthProtocolSource): TsSourceFile => src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
+  const multiIdpApp = detectMultiIdpSources(ts, sources, active, getSf)
   const facts: ProtocolCheckFact[] = []
-  parsed.forEach((item) => {
-    analyzeOAuthCallback(ts, item.src, item.sf, multiIdpApp, facts)
-    analyzePkce(ts, item.src, item.sf, facts)
-    analyzePopupRelay(ts, item.src, item.sf, facts)
-    analyzeWebAuthn(ts, item.src, item.sf, facts)
-  })
+  active.forEach((src) => runAuthAnalyzers(ts, src, getSf(src), multiIdpApp, facts))
   const findings: AuthProtocolFinding[] = []
   const proved: ReceiptClaim[] = []
   const z3Opts = z3OptsFrom(options)

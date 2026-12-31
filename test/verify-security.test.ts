@@ -2,6 +2,7 @@
 import { describe, expect, test } from "bun:test"
 import { verifyAgentUiSource } from "../src/verify/agent-ui/index"
 import { verifyCrossOrigin } from "../src/verify/cross-origin/index"
+import { verifyHydration } from "../src/verify/hydration/index"
 import { verifyOcapConfinement } from "../src/verify/ocap/index"
 import { verifyProtoClobber } from "../src/verify/proto-clobber/index"
 import { verifySanitizerDominance } from "../src/verify/sanitizer/index"
@@ -262,6 +263,151 @@ describe("P23 prototype pollution guard dominance & DOM clobbering", () => {
     expect(badRep.ok).toBe(false)
     expect(badRep.findings.some((f) => f.code === "unguarded-proto-write")).toBe(true)
   })
+
+  test("ignores standard Document/Window APIs and shadowed locals while still flagging document.currentScript and window.custom", async () => {
+    const cleanDom = await verifyProtoClobber([
+      {
+        path: "dom-apis.ts",
+        code: `
+          export const render = () => {
+            const c = document.createElement("canvas")
+            const root = document.getElementById("root") ?? document.querySelector("#app")
+            const all = document.querySelectorAll("div")
+            document.addEventListener("click", () => {})
+            document.removeEventListener("click", () => {})
+            const info = [document.head, document.body, document.documentElement, document.location, document.cookie, document.title, document.activeElement, document.hidden]
+            window.addEventListener("resize", () => {})
+            const win = [window.location, window.navigator, window.scrollY, window.innerWidth, window.confirm]
+            return { c, root, all, info, win }
+          }
+          export const checkTimeWindow = (window: { from: number; captures: number }) => window.from + window.captures
+        `,
+      },
+    ])
+    expect(cleanDom.findings).toHaveLength(0)
+
+    const clobberable = await verifyProtoClobber([
+      {
+        path: "clobber.ts",
+        code: `
+          export const readCustom = (el: HTMLElement) => {
+            const s = document.currentScript
+            el.innerHTML = window.customConfig
+            return s
+          }
+        `,
+      },
+    ])
+    expect(clobberable.findings.some((f) => f.code === "dom-clobber-global-read" && f.keyExpr === "document.currentScript")).toBe(true)
+    expect(clobberable.findings.some((f) => f.code === "dom-clobber-global-read" && f.keyExpr === "window.customConfig" && f.severity === "error")).toBe(true)
+  })
+
+  test("allows process.env, Object.create(null), keyof generics, const arrays, z.enum, and numeric indices", async () => {
+    const safeRep = await verifyProtoClobber([
+      {
+        path: "safe-patterns.ts",
+        code: `
+          const FRAMINGS = ["body", "face"] as const
+          const provider = z.enum(["openai", "anthropic"])
+          const connect = z.strictObject({ action: z.literal("connect"), provider })
+          const endpoints = { openai: "https://api.openai.com", anthropic: "https://api.anthropic.com" }
+
+          export const loadEnv = (key: string, val: string) => {
+            process.env[key] = val
+            const dict = Object.create(null)
+            dict[key] = val
+          }
+          export const stripIn = <T extends object, K extends keyof T>(value: T, fields: readonly K[]): T => {
+            let result = value
+            for (const field of fields) {
+              if (result === value) result = { ...value }
+              result[field] = value[field]
+            }
+            return result
+          }
+          export const fillFramings = (out: Record<string, number>) => {
+            for (const f of FRAMINGS) out[f] = 1
+          }
+          export const validateProvider = (input: { provider: "openai" | "anthropic" }, rec: { providers: Record<string, unknown> }) => {
+            const { provider } = input
+            fetch(endpoints[input.provider])
+            rec.providers[provider] = { ok: true }
+          }
+          export const cloneClean = (value: Record<string, unknown>) => {
+            let copy: Record<string, unknown> | undefined
+            for (const [key, field] of Object.entries(value)) {
+              copy ??= { ...value }
+              copy[key] = field
+            }
+            return copy
+          }
+          export const stepIndex = (arr: string[], start: number) => {
+            let at = start
+            at += 1
+            arr[at] = "ok"
+          }
+        `,
+      },
+    ])
+    expect(safeRep.ok).toBe(true)
+    expect(safeRep.findings).toHaveLength(0)
+  })
+
+  test("uses Z3 QF_S to prove and refute non-literal startsWith, regex, and replace guards", async () => {
+    const rep = await verifyProtoClobber([
+      {
+        path: "guards.ts",
+        code: `
+          export const safePrefix = (obj: Record<string, unknown>, key: string, v: unknown) => {
+            if (!key.startsWith("user_")) return
+            obj[key] = v
+          }
+          export const safeRegex = (obj: Record<string, unknown>, key: string, v: unknown) => {
+            if (!/^user-[a-z0-9-]+$/.test(key)) return
+            obj[key] = v
+          }
+          export const badRegex = (obj: Record<string, unknown>, key: string, v: unknown) => {
+            if (!/^[a-z0-9-]+$/.test(key)) return
+            obj[key] = v
+          }
+          export const badReplace = (obj: Record<string, unknown>, raw: string, v: unknown) => {
+            const safe = raw.replace(/[^a-z0-9-]/g, "")
+            obj[safe] = v
+          }
+          export const badPrefix = (obj: Record<string, unknown>, key: string, v: unknown) => {
+            if (!key.startsWith("_")) return
+            obj[key] = v
+          }
+        `,
+      },
+    ])
+    expect(rep.proofLevel).toBe("smt-proved")
+    expect(rep.receipts.length).toBeGreaterThanOrEqual(2)
+    expect(rep.ok).toBe(false)
+    expect(rep.findings).toHaveLength(3)
+    expect(rep.findings.some((f) => f.missingKeys?.includes("constructor"))).toBe(true)
+    expect(rep.findings.some((f) => f.missingKeys?.includes("__proto__"))).toBe(true)
+  })
+})
+
+describe("P28 hydration Z3 UFLIA self-composition", () => {
+  test("executes Z3 UFLIA query on SSR-drifting component and skips on pure SSR component", async () => {
+    const bad = await verifyHydration(`
+      "use client"
+      export const Clock = () => <span>{Date.now()}</span>
+    `)
+    expect(bad.ok).toBe(false)
+    expect(bad.proofLevel).toBe("smt-proved")
+    expect(bad.smtQuery).toContain("(set-logic UFLIA)")
+    expect(bad.findings.some((f) => f.counterexample?.includes("Z3 UFLIA sat"))).toBe(true)
+
+    const pure = await verifyHydration(`
+      "use client"
+      export const Pure = ({ name }: { name: string }) => <span>{name}</span>
+    `)
+    expect(pure.ok).toBe(true)
+    expect(pure.smtQuery).toBeUndefined()
+  })
 })
 
 describe("P24a/b sanitizer dominance, anti-mXSS & Trusted Types CSP alignment", () => {
@@ -425,5 +571,25 @@ describe("P27 AgentUIProof extractor", () => {
     )
     expect(rep.ok).toBe(true)
     expect(rep.proofLevel).toBe("model-checked")
+  })
+
+  test("regression: proto-clobber allows positive safe-literal equality, >= 0 / ?? -1 indices, and document.pictureInPictureEnabled", async () => {
+    const rep = await verifyProtoClobber(
+      [
+        {
+          path: "safe.ts",
+          code: `
+            export function f(obj: Record<string, string>, part: string, out: string[], at: () => number | undefined) {
+              if (part === "dayPeriod") obj[part] = "AM"
+              const i = at() ?? -1
+              if (i >= 0) out[i] = "ok"
+              return document.pictureInPictureEnabled
+            }
+          `,
+        },
+      ],
+      { skipSmt: true }
+    )
+    expect(rep.findings).toHaveLength(0)
   })
 })

@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Node-only build-time verification hooks for Vite, Next.js, and Expo with zero runtime overlay injection.
+// lemmascript-exempt(io-adapter): Node-only build-time verification hooks for Vite, Next.js, and Expo with no runtime overlay injection.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { matchGlob, resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"
@@ -246,7 +246,7 @@ export interface VitePluginContextLike {
   readonly warn?: (message: string) => void
 }
 
-/** Structural Vite plugin contract returned by `viteScreenproof` (zero runtime overlays). */
+/** Structural Vite plugin contract returned by `viteScreenproof` (no runtime overlays). */
 export interface ViteScreenproofPlugin {
   readonly name: "screenproof"
   readonly enforce: "pre"
@@ -258,7 +258,7 @@ export interface ViteScreenproofPlugin {
   readonly buildEnd: (this: VitePluginContextLike, err?: unknown) => Promise<void>
 }
 
-/** Create a build-only Vite verification plugin that injects zero runtime code or overlays. */
+/** Create a build-only Vite verification plugin that injects no runtime code or overlays. */
 export const viteScreenproof = (options: BundlerScreenproofOptions = {}): ViteScreenproofPlugin => {
   let rootDir = options.rootDir ?? process.cwd()
   const trackedFiles = new Set<string>()
@@ -321,7 +321,7 @@ export interface NextWebpackConfigLike {
   readonly [key: string]: unknown
 }
 
-/** Wrap a Next.js config with a build-time verification plugin (zero runtime overlays). */
+/** Wrap a Next.js config with a build-time verification plugin (no runtime overlays). */
 export const nextScreenproof = (
   options: BundlerScreenproofOptions = {}
 ): (<T extends NextConfigLike>(nextConfig?: T) => T & { readonly webpack: NonNullable<NextConfigLike["webpack"]> }) => {
@@ -379,7 +379,7 @@ export interface ExpoScreenproofConfigResult {
   }
 }
 
-/** Transform an Expo config to attach a build-time verification hook with zero runtime overlays. */
+/** Transform an Expo config to attach a build-time verification hook with no runtime overlays. */
 export const withExpoScreenproof = <T extends ExpoConfigLike>(config: T, options: BundlerScreenproofOptions = {}): T & ExpoScreenproofConfigResult => {
   const failOnError = options.failOnError ?? true
   const failOnWarning = options.failOnWarning ?? false

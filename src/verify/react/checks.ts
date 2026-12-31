@@ -36,6 +36,15 @@ export const checkHookInvariance = (comp: LoweredReactComponent): ReactFinding[]
   return findings
 }
 
+const escapeRegex = (raw: string): string => raw.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
+const referencesStateExpr = (argText: string, stateName: string): boolean => {
+  const stripped = argText.replaceAll(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "")
+  const re = new RegExp(`(?<![.\\w$])${escapeRegex(stateName)}(?![\\w$])`)
+  return re.test(stripped)
+}
+
+const isDirectLostUpdate = (c: SetterCallInfo): boolean => c.readsStateDirectly && referencesStateExpr(c.argText, c.stateName)
+
 /** Check batched value-vs-functional lost updates within the same event/handler block, backed by Z3 when available. */
 export const checkBatchedLostUpdates = async (
   comp: LoweredReactComponent,
@@ -52,7 +61,7 @@ export const checkBatchedLostUpdates = async (
   }
 
   for (const [key, calls] of grouped.entries()) {
-    const directCalls = calls.filter((c) => c.readsStateDirectly)
+    const directCalls = calls.filter(isDirectLostUpdate)
     if (directCalls.length === 0) continue
     if (directCalls.length === 1) {
       const only = directCalls[0]!
@@ -120,17 +129,22 @@ export const checkBatchedLostUpdates = async (
   return { findings, receipts }
 }
 
+const normDep = (d: string): string => d.replaceAll("?.", ".")
+const depCovers = (depSet: ReadonlySet<string>, v: string): boolean => {
+  const nv = normDep(v)
+  const root = nv.split(".")[0]!
+  return depSet.has(nv) || depSet.has(root)
+}
+
 /** Check 2-safety dependency soundness for effects, memos, and callbacks honoring `deps-intent`. */
 export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFinding[] => {
   const findings: ReactFinding[] = []
   for (const eff of comp.effects) {
     if (!eff.hasDeps || eff.depsIntentMountOnly || eff.capturedReactiveVars.length === 0) continue
-    const depSet = new Set(eff.deps)
-    const ignoreSet = new Set(eff.depsIntentIgnore)
+    const depSet = new Set(eff.deps.map(normDep))
+    const ignoreSet = new Set(eff.depsIntentIgnore.map(normDep))
     for (const v of eff.capturedReactiveVars) {
-      if (isRefAccess(v, comp.refVars)) continue
-      const root = v.split(".")[0]!
-      if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
+      if (isRefAccess(v, comp.refVars) || depCovers(depSet, v) || depCovers(ignoreSet, v)) continue
       findings.push({
         code: "missing-effect-dep",
         severity: "error",
@@ -144,12 +158,10 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
   }
   for (const m of comp.memoHooks) {
     if (!m.hasDeps || m.capturedReactiveVars.length === 0) continue
-    const depSet = new Set(m.deps)
-    const ignoreSet = new Set(m.depsIntentIgnore)
+    const depSet = new Set(m.deps.map(normDep))
+    const ignoreSet = new Set(m.depsIntentIgnore.map(normDep))
     for (const v of m.capturedReactiveVars) {
-      if (isRefAccess(v, comp.refVars)) continue
-      const root = v.split(".")[0]!
-      if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
+      if (isRefAccess(v, comp.refVars) || depCovers(depSet, v) || depCovers(ignoreSet, v)) continue
       findings.push({
         code: "missing-effect-dep",
         severity: "warning",
@@ -247,6 +259,20 @@ const guardBoundsState = (guardCond: string | undefined, stateVar: string): bool
   return new RegExp(`(?:\\b${esc}\\s*>\\s*0\\b|\\b0\\s*<\\s*${esc}\\b|\\b${esc}\\s*>=\\s*1\\b|\\b1\\s*<=\\s*${esc}\\b)`).test(guardCond)
 }
 
+const PRIMITIVE_CONST_RE = /^(?:true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/
+
+type LoopCheckInfo = {
+  readonly delta: number | undefined
+  readonly hasGuard: boolean
+  readonly missingDeps: boolean
+  readonly readsStateDirectly: boolean
+  readonly isFunctional: boolean
+  readonly argText: string
+}
+const isGuardedDirectAssign = (l: LoopCheckInfo): boolean => l.hasGuard && !l.readsStateDirectly && !l.isFunctional
+const isIdempotentConstAssign = (l: LoopCheckInfo): boolean => !l.missingDeps && PRIMITIVE_CONST_RE.test(l.argText.trim())
+const isConvergentFixedPoint = (l: LoopCheckInfo): boolean => l.delta === undefined && (isGuardedDirectAssign(l) || isIdempotentConstAssign(l))
+
 /**
  * 4-way effect termination lattice:
  * 1. Acyclic => proved (`static-ir-proved`)
@@ -267,6 +293,9 @@ export const checkEffectTermination = async (
     readonly guardCond?: string
     readonly ranking?: string
     readonly missingDeps: boolean
+    readonly readsStateDirectly: boolean
+    readonly isFunctional: boolean
+    readonly argText: string
   }[] = []
 
   for (const eff of comp.effects) {
@@ -286,6 +315,9 @@ export const checkEffectTermination = async (
           ...(w.guardCondition !== undefined ? { guardCond: w.guardCondition } : {}),
           ...(eff.rankingAnnotation !== undefined ? { ranking: eff.rankingAnnotation } : {}),
           missingDeps: !eff.hasDeps,
+          readsStateDirectly: w.readsStateDirectly,
+          isFunctional: w.isFunctional,
+          argText: w.argText,
         })
       }
     }
@@ -319,6 +351,10 @@ export const checkEffectTermination = async (
   }
 
   for (const loop of selfLoops) {
+    if (isConvergentFixedPoint(loop)) {
+      witnesses.push(loop.ranking ?? `${loop.state} converges at fixed point`)
+      continue
+    }
     if (!loop.hasGuard && (loop.delta === undefined || loop.delta !== 0)) {
       hasFail = true
       const step = loop.delta ?? 1

@@ -90,12 +90,12 @@ const isUseClient = (ts: TsModule, sf: TsSourceFile): boolean => {
 }
 const hasServerAuthCheck = (ts: TsModule, body: TsNode): boolean =>
   all(
-    hasNode(ts, body, (n) => (ts.isIdentifier(n) ? SERVER_AUTH_IDS.has(lower(n.getText())) : false)),
-    hasNode(ts, body, (n) => any(ts.isThrowStatement(n), ts.isIdentifier(n) ? EARLY_REJECT_IDS.has(lower(n.getText())) : false))
+    hasNode(ts, body, (n) => (ts.isIdentifier(n) ? SERVER_AUTH_IDS.has(lower(n.text)) : false)),
+    hasNode(ts, body, (n) => any(ts.isThrowStatement(n), ts.isIdentifier(n) ? EARLY_REJECT_IDS.has(lower(n.text)) : false))
   )
 const isJsxTagGuard = (ts: TsModule, n: TsNode): boolean =>
   any(ts.isJsxOpeningElement(n), ts.isJsxSelfClosingElement(n)) ? CLIENT_GUARD_TAGS.has((n as tsModule.JsxOpeningLikeElement).tagName?.getText?.() ?? "") : false
-const isClientGuardNode = (ts: TsModule, n: TsNode): boolean => any(isJsxTagGuard(ts, n), ts.isIdentifier(n) ? new Set(["useUser", "useAuth"]).has(n.getText()) : false)
+const isClientGuardNode = (ts: TsModule, n: TsNode): boolean => any(isJsxTagGuard(ts, n), ts.isIdentifier(n) ? new Set(["useUser", "useAuth"]).has(n.text) : false)
 const hasClientGuardTag = (ts: TsModule, body: TsNode): boolean => hasNode(ts, body, (n) => isClientGuardNode(ts, n))
 const roleNameFromModel = (model: string | undefined, fallback: string): string => {
   const m = model !== undefined ? /\(define-fun\s+r\s+\(\)\s+Int\s+(\d+)\)/.exec(model) : null
@@ -251,26 +251,29 @@ const extractHttpEndpoint = (sf: TsSourceFile, n: tsModule.CallExpression): stri
   const m = isMut ? /["'`](\/api\/[a-zA-Z0-9_/${}:-]+)["'`]/.exec(n.arguments[0]?.getText(sf) ?? "") : null
   return m?.[1] !== undefined ? `HTTP:${m[1].replaceAll(/\$\{[^}]+\}/g, ":id")}` : undefined
 }
-const extractEndpoint = (sf: TsSourceFile, n: tsModule.CallExpression): string | undefined => {
-  const callee = n.expression.getText(sf)
+const endpointCallee = (ts: TsModule, sf: TsSourceFile, expr: tsModule.Expression): string => (ts.isIdentifier(expr) ? expr.text : expr.getText(sf))
+const extractEndpoint = (ts: TsModule, sf: TsSourceFile, n: tsModule.CallExpression): string | undefined => {
+  const callee = endpointCallee(ts, sf, n.expression)
   if (callee === "fetch") return extractHttpEndpoint(sf, n)
   return any(/^(?:delete|remove|purge|ban|revoke|promote|updateRole|admin)[A-Z]/.test(callee), callee.startsWith("api.admin.")) ? `FN:${callee}` : undefined
 }
+const recordEndpointCall = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, n: TsNode, sites: EndpointCallSite[]): void => {
+  if (!ts.isCallExpression(n)) return
+  const endpoint = extractEndpoint(ts, sf, n)
+  if (endpoint === undefined) return
+  const guard = isInsideRoleGuard(ts, n)
+  sites.push({
+    endpoint,
+    location: `${src.path}:${lineAt(sf, n)}`,
+    handlerName: inferHandlerName(ts, sf, n),
+    guarded: guard.guarded,
+    ...(guard.role !== undefined ? { allowedRole: guard.role } : {}),
+  })
+}
 const collectEndpointCalls = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, sites: EndpointCallSite[]): void => {
   const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) {
-      const endpoint = extractEndpoint(sf, n)
-      if (endpoint !== undefined) {
-        const guard = isInsideRoleGuard(ts, n)
-        sites.push({
-          endpoint,
-          location: `${src.path}:${lineAt(sf, n)}`,
-          handlerName: inferHandlerName(ts, sf, n),
-          guarded: guard.guarded,
-          ...(guard.role !== undefined ? { allowedRole: guard.role } : {}),
-        })
-      }
-    }
+    if (ts.isTypeNode(n)) return
+    recordEndpointCall(ts, src, sf, n, sites)
     ts.forEachChild(n, visit)
   }
   visit(sf)
@@ -359,14 +362,14 @@ const checkRedirectOracle = (ts: TsModule, src: PermissionSource, sf: TsSourceFi
   const elseTarget = extractRedirectLiteral(ts, n.elseStatement)
   if (all(thenTarget !== undefined, elseTarget !== undefined, thenTarget !== elseTarget)) pushRedirectCheck(src, sf, n, condText, thenTarget!, elseTarget!, checks)
 }
-const checkXsLeaks = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, checks: PendingCheck[]): void => {
-  const visit = (n: TsNode): void => {
-    if (any(ts.isJsxSelfClosingElement(n), ts.isJsxOpeningElement(n))) checkIframeOracle(ts, src, sf, n as tsModule.JsxOpeningElement, checks)
-    if (ts.isIfStatement(n)) checkRedirectOracle(ts, src, sf, n, checks)
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
+const visitXsNode = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, n: TsNode, hasIframe: boolean, hasRedir: boolean, checks: PendingCheck[]): void => {
+  if (ts.isTypeNode(n)) return
+  if (all(hasIframe, any(ts.isJsxSelfClosingElement(n), ts.isJsxOpeningElement(n)))) checkIframeOracle(ts, src, sf, n as tsModule.JsxOpeningElement, checks)
+  if (all(hasRedir, ts.isIfStatement(n))) checkRedirectOracle(ts, src, sf, n as tsModule.IfStatement, checks)
+  ts.forEachChild(n, (c) => visitXsNode(ts, src, sf, c, hasIframe, hasRedir, checks))
 }
+const checkXsLeaks = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, checks: PendingCheck[]): void =>
+  visitXsNode(ts, src, sf, sf, sf.text.includes("<iframe"), all(sf.text.includes("else"), /redirect|hash/i.test(sf.text)), checks)
 
 const pushRbacGroupChecks = (endpoint: string, group: readonly EndpointCallSite[], checks: PendingCheck[]): void => {
   const guarded = group.filter((s) => s.guarded)
@@ -422,19 +425,43 @@ const evalCheck = async (chk: PendingCheck, z3Opts: ReturnType<typeof z3OptsFrom
   return isSmt
 }
 
+const SENSITIVE_RE = /admin|auditlog|secret|invoice|billing|payroll|apikey|payout|privaterecord|role|permission|allusers/i
+const SSR_NAME_RE = /\b(?:loader|getServerSideProps|\w+Page|\w+Layout)\b/
+const SSR_FETCH_RE = /prisma\.|db\.|fetch\s*\(|load|getAll|list/
+const CLIENT_GUARD_CUE_RE = /\b(?:AdminGuard|RoleGuard|RequireAdmin|RequireRole|RequireAuth|AuthGuard|PermissionGate|useUser|useAuth)\b/
+const ENDPOINT_FN_RE = /api\.admin\.|\b(?:delete|remove|purge|ban|revoke|promote|updateRole|admin)[A-Z]/
+const HTTP_MUT_RE = /method\s*:\s*["'](?:DELETE|POST|PUT|PATCH)["']/i
+const hasSsrCue = (s: PermissionSource): boolean => (SSR_NAME_RE.test(s.code) || /page\.(?:tsx|ts)$/.test(s.path)) && SSR_FETCH_RE.test(s.code) && SENSITIVE_RE.test(s.code)
+const hasEndpointCue = (c: string): boolean => ENDPOINT_FN_RE.test(c) || (c.includes("fetch") && c.includes("/api/") && HTTP_MUT_RE.test(c))
+const hasXsLeakCue = (c: string): boolean => /<iframe\b/.test(c) || (c.includes("else") && /redirect|hash/i.test(c))
+
+const hasGlobalGuard = (ts: TsModule, sources: readonly PermissionSource[], getSf: (s: PermissionSource) => TsSourceFile): boolean =>
+  sources.filter((s) => CLIENT_GUARD_CUE_RE.test(s.code)).some((s) => hasClientGuardTag(ts, getSf(s)))
+const scanPermissionSource = (
+  ts: TsModule,
+  src: PermissionSource,
+  getSf: (s: PermissionSource) => TsSourceFile,
+  hasGlobal: boolean,
+  checks: PendingCheck[],
+  endpointCalls: EndpointCallSite[]
+): void => {
+  const [doSsr, doEnd, doXs] = [hasSsrCue(src), hasEndpointCue(src.code), hasXsLeakCue(src.code)]
+  if (!any(doSsr, doEnd, doXs)) return
+  const sf = getSf(src)
+  if (doSsr) checkSsrGuards(ts, src, sf, hasGlobal, checks)
+  if (doEnd) collectEndpointCalls(ts, src, sf, endpointCalls)
+  if (doXs) checkXsLeaks(ts, src, sf, checks)
+}
+
 /** Verify cross-file RBAC implication and XS-Leak information-flow properties in Z3 QF_LIA. */
 export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[], options: PermissionXsLeakOptions = {}): Promise<PermissionXsLeakReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const parsed = sources.map((src) => ({ src, sf: src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code) }))
-  const hasGlobal = parsed.some((p) => hasClientGuardTag(ts, p.sf))
+  const getSf = (src: PermissionSource): TsSourceFile => src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
+  const hasGlobal = sources.some(hasSsrCue) ? hasGlobalGuard(ts, sources, getSf) : false
   const checks: PendingCheck[] = []
   const endpointCalls: EndpointCallSite[] = []
-  parsed.forEach((item) => {
-    checkSsrGuards(ts, item.src, item.sf, hasGlobal, checks)
-    collectEndpointCalls(ts, item.src, item.sf, endpointCalls)
-    checkXsLeaks(ts, item.src, item.sf, checks)
-  })
+  sources.forEach((src) => scanPermissionSource(ts, src, getSf, hasGlobal, checks, endpointCalls))
   buildCrossFileRbacChecks(endpointCalls, checks)
   const findings: PermissionXsLeakFinding[] = []
   const proved: ReceiptClaim[] = []

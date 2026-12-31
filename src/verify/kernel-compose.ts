@@ -154,8 +154,24 @@ export const proveAgainstFrameworkKernel = async (opts: ComposeKernelOptions): P
   })
   const failedMembers = proof.members.filter((m) => m.outcome !== "Correct")
   const status = mapStatus(proof.status)
-  const cleanCe = sanitizeSolverCounterexample(proof.counterexample)
-  const cleanReason = proof.status === "verified" ? undefined : (sanitizeSolverCounterexample(proof.reason) ?? proof.reason)
+  const fallbackForStatus =
+    status === "timeout"
+      ? "Proof solver timed out before verifying machine."
+      : status === "unavailable"
+        ? "Proof solver unavailable."
+        : status === "unknown"
+          ? "Proof solver returned unknown without a legible explanation."
+          : undefined
+  const rawSanitizedCe = status === "refuted" ? sanitizeSolverCounterexample(proof.counterexample) : undefined
+  const cleanCe = rawSanitizedCe
+  const rawSanitizedReason = proof.status === "verified" ? undefined : sanitizeSolverCounterexample(proof.reason)
+  const refutationDefault = "Bayleaf found a state/message transition that violates the invariant."
+  const cleanReason =
+    proof.status === "verified"
+      ? undefined
+      : status !== "refuted" && (rawSanitizedReason === undefined || rawSanitizedReason === refutationDefault)
+        ? (fallbackForStatus ?? proof.reason)
+        : (rawSanitizedReason ?? fallbackForStatus ?? proof.reason)
   return {
     ok: status === "proved",
     status,

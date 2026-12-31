@@ -12,7 +12,7 @@ const pushOutcome = (
   proved: ReceiptClaim[]
 ): void => {
   if (res.ok) {
-    proved.push({ subject: res.kernelId, property: res.property, level: "smt-proved", detail: `Verified against ${res.kernelId} via Bayleaf.` })
+    proved.push({ subject: res.kernelId, property: res.property, level: "smt-proved", detail: `Verified against ${res.kernelId}.` })
     return
   }
   if (res.diagnostic === undefined) return
@@ -58,19 +58,13 @@ const verifyCmdFiles = async (
   proved: ReceiptClaim[],
   coveredRuleIds: Set<string>
 ): Promise<void> => {
-  const { verifyExactMachineWithBayleaf } = await import("./compose")
+  const { extractExactMachinesFromSource, verifyExactMachineWithBayleaf } = await import("./compose")
   for (const f of ctx.codeFiles.filter((file) => inScope(file.path, ctx.onlyFiles) && hasExactCmdCue(file.code))) {
-    const name =
-      f.path
-        .split("/")
-        .pop()
-        ?.replace(/\.[jt]sx?$/, "") ?? f.path
-    pushOutcome(
-      await verifyExactMachineWithBayleaf({ name, states: ["Idle", "Loading", "Ready", "ErrorState"], initial: "Idle", transitions: [], file: f.path }, composeOpts),
-      findings,
-      proved
-    )
-    coveredRuleIds.add("exact/machine-kernel")
+    const machines = await extractExactMachinesFromSource(f.path, f.code)
+    for (const machine of machines) {
+      pushOutcome(await verifyExactMachineWithBayleaf(machine, composeOpts), findings, proved)
+      coveredRuleIds.add("exact/machine-kernel")
+    }
   }
 }
 

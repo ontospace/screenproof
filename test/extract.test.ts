@@ -376,4 +376,60 @@ describe("extract/effect-ui", () => {
     const res = await extractTiming({ filePath: "poll.ts", source, ts, sourceFile: sf })
     expect(Array.isArray(res.automata)).toBe(true)
   })
+
+  it("regression: skips .worktrees/android Gradle app and deduplicates Expo Router parallel route groups", () => {
+    const routes = extractFileSystemRoutes([
+      "mobile/app/(tabs)/(home)/index.tsx",
+      "mobile/app/(tabs)/(profile)/index.tsx",
+      "mobile/app/(tabs)/(profile)/post/[id].tsx",
+      "mobile/app/(detail)/post/[id].tsx",
+      ".worktrees/feature/mobile/app/index.tsx",
+      "mobile/android/app/src/main.ts",
+    ])
+    expect(verifyRouteTable(routes.routeTable).findings.filter((f) => f.code === "duplicate-route")).toHaveLength(0)
+  })
+
+  it("regression: recognizes module-level clearInterval on singleton ticker and ignores non-SSE request body option", async () => {
+    const ticker = `
+      let timer: ReturnType<typeof setInterval> | null = null
+      export function start() { if (!timer) timer = setInterval(() => {}, 1000) }
+      export function stop() { if (timer) { clearInterval(timer); timer = null } }
+    `
+    const tRes = await extractTiming({ filePath: "ticker.ts", source: ticker })
+    expect(tRes.automata.some((a) => a.automaton.locations.some((l) => l.isCleanup && (l.activeTimers?.length ?? 0) > 0))).toBe(false)
+
+    const rpc = `
+      export async function send(url: string, init: any) {
+        const { stream, ...rest } = init
+        const ac = new AbortController()
+        return fetch(url, { ...rest, signal: ac.signal, headers: rest.body ? { "content-type": "application/json" } : {} })
+      }
+    `
+    const rRes = await extractTiming({ filePath: "rpc.ts", source: rpc })
+    expect(rRes.sseFsms).toHaveLength(0)
+  })
+
+  it("regression: verifySignalSource ignores property-access names, object keys, cross-function scope, and local shadows", async () => {
+    const { verifySignalSource } = await import("../src/verify/signals/index")
+    const code = `
+      function A(props: any, ctx: any) {
+        const isDisabled = createMemo(() => props.disabled || ctx.isDisabled() || false)
+        const dataset = createMemo(() => ({ ...ctx.dataset(), "data-disabled": isDisabled() ? "" : undefined }))
+        const defaultValue = createMemo(() => {
+          let defaultValue = props.defaultValue
+          return defaultValue ?? ""
+        })
+        return { isDisabled, dataset, defaultValue }
+      }
+      function B(props: any) {
+        const value = createMemo(() => props.value)
+        const [color, setColor] = createSignal(0)
+        const other = createMemo(() => { const colorSpace = color(); return colorSpace })
+        const colorSpace = createMemo(() => other())
+        return { value, setColor, colorSpace }
+      }
+    `
+    const res = await verifySignalSource(code, { fileName: "solid-fp.tsx" })
+    expect(res.report.findings).toHaveLength(0)
+  })
 })

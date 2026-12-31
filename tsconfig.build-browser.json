@@ -32,7 +32,8 @@
     "src/expo/**/*.ts",
     "src/expo/**/*.tsx",
     "src/effect/**/*.ts",
-    "src/exact/**/*.ts"
+    "src/exact/**/*.ts",
+    "src/contracts/**/*.ts"
   ],
   "exclude": ["node_modules", "dist", "fixtures", ".claude"]
 }

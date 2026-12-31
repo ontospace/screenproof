@@ -418,6 +418,59 @@ export const Form = ({ user }) => {
     expect(goodRes.ok).toBe(true)
     expect(goodRes.findings).toHaveLength(0)
   })
+
+  test("does not leak unrelated ancestor identity props or render-synced UI props into child components", async () => {
+    const files = [
+      {
+        path: "AccountScreen.tsx",
+        code: `
+          export const AccountScreen = ({ volume }: { volume: number }) => {
+            const [selectedBadge] = useState<string | null>(null)
+            const [visible] = useState(false)
+            return (
+              <div>
+                <span>{selectedBadge}</span>
+                <SettingsSliderRow value={volume} />
+                <AppModal visible={visible} />
+              </div>
+            )
+          }
+        `,
+      },
+      {
+        path: "SettingsSliderRow.tsx",
+        code: `
+          export const SettingsSliderRow = ({ value }: { value: number }) => {
+            const [labelValue] = useState(value)
+            return <span>{labelValue}</span>
+          }
+        `,
+      },
+      {
+        path: "AppModal.tsx",
+        code: `
+          export const AppModal = ({ visible }: { visible: boolean }) => {
+            const [held, setHeld] = useState(visible)
+            if (visible && !held) setHeld(true)
+            return <div>{String(held)}</div>
+          }
+        `,
+      },
+      {
+        path: "Workspace.tsx",
+        code: `
+          export const Workspace = ({ panelKey }: { panelKey: string | null }) => <SidePanel panelKey={panelKey} />
+          export const SidePanel = ({ panelKey }: { panelKey: string | null }) => {
+            const [shown, setShown] = useState(panelKey)
+            if (panelKey !== shown) setShown(panelKey)
+            return <aside>{shown}</aside>
+          }
+        `,
+      },
+    ]
+    const res = await verifyIdentityLeak(files)
+    expect(res.findings.filter((f) => f.code === "identity-leak-missing-key")).toHaveLength(0)
+  })
 })
 
 describe("deep react-tree: concurrent rendering", () => {

@@ -2,7 +2,7 @@
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
 import { createAstCache, getCachedAst, lineOf, loadTypeScript, type AstCache, type TsModule, type TsNode } from "../verify/ast-utils"
-import { hasAnyFile, isTsxFile, makeDiag, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { isTsxFile, makeDiag, readTextFiles, scanRegexDiagnostics } from "./shared"
 
 const SAFE_EFFECT_OR_SCHEDULER_CALLS = new Set([
   "useEffect",
@@ -129,7 +129,9 @@ const scanRefPurityAst = (ts: TsModule, cache: AstCache, filePath: string, conte
   return hits
 }
 
-const appliesToReact = (p: ProjectSnapshot): boolean => p.hasReact === true || hasAnyFile(p, isTsxFile)
+const REACT_IMPORT_RE = /(?:from\s+["'](?:react|react-dom)(?:\/[^"']*)?["']|require\(\s*["'](?:react|react-dom)(?:\/[^"']*)?["']\s*\))/
+const hasReactImportInTsx = (p: ProjectSnapshot): boolean => p.files.some((f) => isTsxFile(f) && REACT_IMPORT_RE.test(p.readFile(f) ?? ""))
+const appliesToReact = (p: ProjectSnapshot): boolean => (p.hasReact !== undefined ? p.hasReact === true : hasReactImportInTsx(p))
 
 const lostUpdatesRule = defineRule({
   id: "react/lost-updates",

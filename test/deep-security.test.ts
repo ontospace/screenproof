@@ -482,4 +482,18 @@ describe("verifySecurityDeep unified barrel", () => {
     expect(report.proofLevel).toBe("static-ir-proved")
     expect(report.findings.some((f) => f.code === "auth/login-csrf")).toBe(true)
   })
+
+  test("regression: fixture/test logout does not poison unrelated production modules", async () => {
+    const report = await verifyTenantPurge([
+      {
+        path: "js/tests/fixtures/castle.ts",
+        code: `export function logout() { return true }`,
+      },
+      {
+        path: "host/web-js/facts.ts",
+        code: `let cached = 0; export function bump() { cached += 1 }`,
+      },
+    ])
+    expect(report.findings.filter((f) => f.code === "tenant-purge/uncleared-state")).toHaveLength(0)
+  })
 })

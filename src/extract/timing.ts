@@ -167,8 +167,13 @@ const hasFetchBodyReader = (ts: TsModule, scope: TsNode): boolean => {
   let found = false
   const walk = (node: TsNode): void => {
     if (found) return
-    if (ts.isPropertyAccessExpression(node) && (node.name.text === "getReader" || node.name.text === "body")) found = true
-    if (ts.isIdentifier(node) && /reader|eventSource|sse|stream/i.test(node.text)) found = true
+    if (ts.isPropertyAccessExpression(node)) {
+      const prop = node.name.text
+      const recv = ts.isIdentifier(node.expression) ? node.expression.text : ""
+      if (prop === "getReader" || (prop === "body" && /^(?:res|resp|response|r)$/i.test(recv))) found = true
+    }
+    if (ts.isIdentifier(node) && /^(?:EventSource|ReadableStream)$|\breader\b/i.test(node.text)) found = true
+    if (ts.isStringLiteral(node) && node.text.includes("text/event-stream")) found = true
     ts.forEachChild(node, walk)
   }
   walk(scope)
@@ -217,9 +222,16 @@ export const extractTiming = async (options: ExtractTimingOptions): Promise<Timi
           timerCount += 1
           const scope = findEnclosingScope(ts, node, sf)
           const sig = collectSubtreeSignals(ts, scope)
+          const fileSig = collectSubtreeSignals(ts, sf)
           const isInterval = name === "setInterval"
-          const cleaned = isInterval ? sig.hasClearInterval : sig.hasClearTimeout || sig.hasAbortCall
           const inEffect = isUseEffectCallback(ts, scope)
+          const cleaned = inEffect
+            ? isInterval
+              ? sig.hasClearInterval
+              : sig.hasClearTimeout || sig.hasAbortCall
+            : isInterval
+              ? sig.hasClearInterval || fileSig.hasClearInterval
+              : sig.hasClearTimeout || sig.hasAbortCall || fileSig.hasClearTimeout
           // Only report cleanup timer check conservatively when inside an effect or when an explicit clear/abort cue matters.
           const clock = `t${timerCount}`
           const id = `${options.filePath}:${lineOf(sf, node.getStart(sf))}:${name}`

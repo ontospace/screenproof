@@ -59,7 +59,7 @@ const solveViaSmt = async (spec: LinearSpec, ruleId: string, opts: SolveLinearOp
       query,
       queryDigest,
       ...(res.model !== undefined ? { model: res.model, counterexample: res.model } : {}),
-      reason: `property '${spec.property?.id ?? spec.name}' violated by concrete QF_LRA model`,
+      reason: `property '${spec.property?.id ?? spec.name}' violated by concrete linear model`,
       cached: res.cached ?? false,
     }
   }

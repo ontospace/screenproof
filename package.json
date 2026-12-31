@@ -1,7 +1,7 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "1.5.0",
-  "description": "Formal verification for TypeScript UIs: statecharts, React/Effect/Expo/Exact checks, ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
+  "version": "1.6.0",
+  "description": "Formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect UI, Exact, Next.js, HTTP servers, Drizzle/DB, and Prisma",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
   "packageManager": "bun@1.4.4",
@@ -71,6 +71,14 @@
       "types": "./dist/bundler/index.d.ts",
       "default": "./dist/bundler/index.mjs"
     },
+    "./frameworks": {
+      "types": "./dist/frameworks/sdk.d.ts",
+      "default": "./dist/frameworks/sdk.mjs"
+    },
+    "./contracts": {
+      "types": "./dist/contracts/index.d.ts",
+      "default": "./dist/contracts/index.mjs"
+    },
     "./AGENTS.md": "./AGENTS.md",
     "./README.md": "./README.md",
     "./schema.json": "./screenproof.config.schema.json",
@@ -87,26 +95,18 @@
     "AGENTS.md",
     "LICENSE"
   ],
-  "dependencies": {},
-  "peerDependencies": {
+  "dependencies": {
+    "@anomaly/tear": "0.4.0",
     "@ontoapp/bayleaf": "^0.6.1",
-    "typescript": ">=5.4.0",
-    "@anomaly/tear": ">=0.4.0",
+    "typescript": "^5.9.0"
+  },
+  "peerDependencies": {
     "react": ">=18.0.0",
     "react-native": ">=0.74.0",
     "effect": ">=3.0.0",
     "eslint": ">=9.0.0"
   },
   "peerDependenciesMeta": {
-    "@ontoapp/bayleaf": {
-      "optional": true
-    },
-    "typescript": {
-      "optional": true
-    },
-    "@anomaly/tear": {
-      "optional": true
-    },
     "react": {
       "optional": true
     },
@@ -121,16 +121,13 @@
     }
   },
   "devDependencies": {
-    "@anomaly/tear": "0.4.0",
-    "@ontoapp/bayleaf": "^0.6.1",
     "@types/bun": "^1.4.4",
     "@types/node": "^22.0.0",
     "lemmascript": "0.6.20",
     "lint-staged": "^17.6.0",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0",
-    "tsrs": "7.1.0",
-    "typescript": "^5.9.0"
+    "tsrs": "7.1.0"
   },
   "patchedDependencies": {
     "lemmascript@0.6.20": "patches/lemmascript@0.6.20.patch"
@@ -154,6 +151,7 @@
     "proof:mutation": "bun scripts/proof-mutation.ts",
     "verify": "bun scripts/verify-proofs.ts",
     "verify:frameworks": "bun scripts/verify-framework-specs.ts",
+    "verify:drift": "bun scripts/check-framework-drift.ts",
     "build": "bun scripts/build.ts",
     "test": "bun test test",
     "pack:check": "bun scripts/pack-check.ts",
@@ -167,8 +165,21 @@
     "ui-testing",
     "react",
     "expo",
+    "vue",
+    "svelte",
+    "solid",
+    "angular",
     "effect",
     "exact",
+    "nextjs",
+    "express",
+    "hono",
+    "fastify",
+    "trpc",
+    "drizzle",
+    "prisma",
+    "backend",
+    "fullstack",
     "bayleaf",
     "dafny",
     "z3",

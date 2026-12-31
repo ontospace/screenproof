@@ -73,12 +73,49 @@ export interface SystemsDeepReport {
   }
 }
 
-const SYMBOLIC_CSS_CUE_RE = /\b(?:z-index|zIndex|z-\d+|z-\[|overflow|position\s*:|sticky|fixed|will-change|transform|translate|calc\(|clamp\(|nowrap)\b/
+export interface SystemsEngineCues {
+  readonly css: boolean
+  readonly resource: boolean
+  readonly financial: boolean
+  readonly schema: boolean
+}
+
+const OVERLAY_CUE_RE = /\b(?:dropdown|popover|tooltip|menu|dialog|modal|listbox|combobox|autocomplete|select|overlay|backdrop|portal)\b/i
+const ZINDEX_CUE_RE = /(?:z-index|zIndex|\bz-\d+|\bz-\[)/
+const FIXED_CUE_RE = /(?:position\s*:\s*["']?fixed|className=[^>\n]*\bfixed\b)/
+const OVERFLOW_CLIP_CUE_RE = /(?:overflow\s*:\s*["']?(?:hidden|clip)|overflow-(?:[xy]-)?(?:hidden|clip))/
 const RESOURCE_CUE_RE =
   /\b(?:createObjectURL|createBuffer|createTexture|getUserMedia|getDisplayMedia|getReader|ResizeObserver|IntersectionObserver|MutationObserver|AudioContext|webkitAudioContext|WebSocket|EventSource|SharedArrayBuffer|Atomics\.|structuredClone|postMessage)\b/
-const FINANCIAL_CUE_RE =
-  /\b(?:price|total|subtotal|amount|discount|coupon|charge|fee|tax|balance|cost|cents|toFixed|Math\.round|idempotenc|merge|doAction|applyDelta|undo|undoAction)\b/i
-const SCHEMA_CUE_RE = /\bz\.object\b|\bproperties\s*:/
+const FINANCIAL_DIRECT_CUE_RE = /\b(?:calculateTotal|idempotencyKey|Idempotency-Key)\b/i
+const FINANCIAL_MONEY_CUE_RE = /\b(?:price|subtotal|discount|coupon|currency|checkout|cents|taxAmount|feeAmount|total|amount|cost|balance|charge|tax|fee)\b/i
+const FINANCIAL_CALC_CUE_RE =
+  /(?:[^\S\r\n][-*][^\S\r\n]|[+*]\s*[\d(]|\bMath\.(?:max|min|round|floor|ceil)\b|\.toFixed\s*\(|\bfetch\s*\(|\b(?:submit|placeOrder|handleSubmit|onSubmit|pay|purchase)\b)/i
+const FINANCIAL_ALGEBRA_CUE_RE = /\b(?:function\s+(?:merge|applyDelta|doAction|undo|undoAction)|(?:const|let)\s+(?:merge|applyDelta|doAction|undo|undoAction)\s*=)/
+const SCHEMA_DEF_RE = /\bz\.object\b|\bproperties\s*:\s*\{/
+const SCHEMA_CONSUMER_RE = /\b(?:payload|body|submitBody|dataToSend)\b|set(?:Is)?(?:Submitting|Loading|Saving)\s*\(|<input\b|<select\b|\.test\s*\(|\?\?\s*["']["']|\|\|\s*["']["']/
+
+const stripCommentsQuick = (src: string): string => (src.includes("/*") || src.includes("//") ? src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "") : src)
+const hasCssCue = (src: string, fileName: string): boolean => {
+  if (!/\.[jt]sx$/i.test(fileName)) return false
+  if (ZINDEX_CUE_RE.test(src) || FIXED_CUE_RE.test(src)) return true
+  return OVERFLOW_CLIP_CUE_RE.test(src) && OVERLAY_CUE_RE.test(src)
+}
+const hasFinancialCodeCue = (src: string): boolean => {
+  const code = stripCommentsQuick(src)
+  return FINANCIAL_MONEY_CUE_RE.test(code) && FINANCIAL_CALC_CUE_RE.test(code)
+}
+const hasFinancialCue = (src: string): boolean =>
+  FINANCIAL_DIRECT_CUE_RE.test(src) || FINANCIAL_ALGEBRA_CUE_RE.test(src) || (FINANCIAL_MONEY_CUE_RE.test(src) && hasFinancialCodeCue(src))
+const hasSchemaCue = (src: string): boolean => SCHEMA_DEF_RE.test(src) && SCHEMA_CONSUMER_RE.test(src)
+const hasAnyCue = (cues: SystemsEngineCues): boolean => cues.css || cues.resource || cues.financial || cues.schema
+
+/** Determine which of the four deep systems engines match a source file via tight cue gates. */
+export const matchSystemsCues = (src: string, fileName = "component.tsx", hasCss = false): SystemsEngineCues => ({
+  css: hasCss || hasCssCue(src, fileName),
+  resource: RESOURCE_CUE_RE.test(src),
+  financial: hasFinancialCue(src),
+  schema: hasSchemaCue(src),
+})
 
 const SKIPPED_SUB_REPORT = (surface: string, reason: string, mitigation: string) => ({
   ok: true,
@@ -93,11 +130,8 @@ export const verifySystemsDeep = async (input: SystemsDeepInput): Promise<System
   const ts = await loadTypeScript()
   const fileName = input.fileName ?? "component.tsx"
   const src = input.source
-  const runCss = input.css !== undefined || SYMBOLIC_CSS_CUE_RE.test(src)
-  const runResource = RESOURCE_CUE_RE.test(src)
-  const runFinancial = FINANCIAL_CUE_RE.test(src)
-  const runSchema = SCHEMA_CUE_RE.test(src)
-  const sf = runCss || runResource || runFinancial || runSchema ? (input.sourceFile ?? (ts !== undefined ? getCachedAst(ts, input.astCache, fileName, src) : undefined)) : undefined
+  const cues = matchSystemsCues(src, fileName, input.css !== undefined)
+  const sf = hasAnyCue(cues) ? (input.sourceFile ?? (ts !== undefined ? getCachedAst(ts, input.astCache, fileName, src) : undefined)) : undefined
   const shared = {
     source: src,
     fileName,
@@ -109,16 +143,16 @@ export const verifySystemsDeep = async (input: SystemsDeepInput): Promise<System
     ...(input.signal !== undefined ? { signal: input.signal } : {}),
   }
   const [symbolicCss, resourceTypestate, financialBmc, schemaRefinement] = await Promise.all([
-    runCss
+    cues.css
       ? verifySymbolicCss({ ...shared, ...(input.css !== undefined ? { css: input.css } : {}) })
       : Promise.resolve(SKIPPED_SUB_REPORT("symbolic-css", "Skipped (no CSS layout/stacking cues in source).", "Checked automatically when CSS cues appear.")),
-    runResource
+    cues.resource
       ? verifyResourceTypestate({ ...shared, ...(input.isWorker !== undefined ? { isWorker: input.isWorker } : {}) })
       : Promise.resolve(SKIPPED_SUB_REPORT("resource-typestate", "Skipped (no browser resource/SAB cues in source).", "Checked automatically when resource APIs appear.")),
-    runFinancial
+    cues.financial
       ? verifyFinancialBmc(shared)
       : Promise.resolve(SKIPPED_SUB_REPORT("financial-bmc", "Skipped (no pricing/CRDT/undo cues in source).", "Checked automatically when financial cues appear.")),
-    runSchema
+    cues.schema
       ? verifySchemaRefinement(shared)
       : Promise.resolve(SKIPPED_SUB_REPORT("schema-refinement", "Skipped (no Zod/JSON-Schema cues in source).", "Checked automatically when schema cues appear.")),
   ])

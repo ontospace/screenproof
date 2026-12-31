@@ -11,7 +11,7 @@ const pushOutcome = (
   proved: ReceiptClaim[]
 ): void => {
   if (res.ok) {
-    proved.push({ subject: res.kernelId, property: res.property, level: "smt-proved", detail: `Verified against ${res.kernelId} via Bayleaf.` })
+    proved.push({ subject: res.kernelId, property: res.property, level: "smt-proved", detail: `Verified against ${res.kernelId}.` })
     return
   }
   if (res.diagnostic === undefined) return

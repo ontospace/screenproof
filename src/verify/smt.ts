@@ -114,17 +114,25 @@ const extractModelBlock = (stdout: string): string | undefined => {
   return after
 }
 
-const parseZ3Status = (stdout: string, timedOut: boolean): "unsat" | "sat" | "unknown" | "timeout" => {
+const clampSeed = (seed: number): number => Math.max(0, Math.floor(Number.isFinite(seed) ? seed : 0)) >>> 0
+
+/** Parse the primary Z3 status line while rejecting queries that emitted `(error ...)` before status. */
+export const parseZ3Status = (stdout: string, timedOut: boolean): "unsat" | "sat" | "unknown" | "timeout" => {
   if (timedOut) return "timeout"
   const trimmed = stdout.trim()
+  let sawError = false
   for (const rawLine of trimmed.split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (line === "unsat") return "unsat"
-    if (line === "sat") return "sat"
+    if (/^\(error\b/.test(line)) {
+      sawError = true
+      continue
+    }
+    if (line === "unsat") return sawError ? "unknown" : "unsat"
+    if (line === "sat") return sawError ? "unknown" : "sat"
     if (line === "timeout") return "timeout"
     if (line === "unknown") return "unknown"
   }
-  if (!/^\(error\b/.test(trimmed) && /timeout/i.test(trimmed)) return "timeout"
+  if (!sawError && /timeout/i.test(trimmed)) return "timeout"
   return "unknown"
 }
 
@@ -146,7 +154,7 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
   const startedAt = Date.now()
   const logic = opts.logic ?? "QF_LRA"
   const timeoutMs = Math.max(10, opts.timeoutMs ?? 5000)
-  const seed = opts.seed ?? 0
+  const seed = clampSeed(opts.seed ?? 0)
   const ruleId = opts.ruleId ?? "screenproof/smt"
   const queryDigest = computeDigest(smt2)
   const bin = findZ3Binary(opts.z3Path)

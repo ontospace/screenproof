@@ -1,0 +1,238 @@
+// lemmascript-exempt(io-adapter): Batched Z3 QF_S guard resolution and DOM/read finding emitters for prototype-pollution verification.
+import type { EngineReceipt } from "../../receipt"
+import { lineOf } from "../ast-utils"
+import type { SmtRunResult } from "../smt"
+import { isDomGlobalName, isEnvMapTarget, isSafeDomGlobalRead } from "./dom-globals"
+import { DANGEROUS_KEYS, EMPTY_STRING_SET, SENSITIVE_SINKS, blocksAllDangerousKeys, extractBypassKeyFromModel, solveGuardWithZ3, type TsModule } from "./guards"
+import { getCallCalleeTail, isAssignmentOp, isLiteralDangerousKey, isNodeInSensitiveSink, unwrapExpr, type WalkEnv } from "./local-scope"
+import type { ProtoClobberFinding, ProtoClobberOptions } from "./index"
+
+export interface PendingProtoSmt {
+  readonly objText: string
+  readonly keyText: string
+  readonly opText: string
+  readonly location: string
+  readonly excluded: Set<string>
+  readonly clauses: string[]
+}
+
+const recordWriteOrQueue = (
+  objText: string,
+  keyText: string,
+  opText: string,
+  location: string,
+  excluded: ReadonlySet<string>,
+  clauses: readonly string[] | undefined,
+  smtEnabled: boolean,
+  pendingSmt: PendingProtoSmt[],
+  findings: ProtoClobberFinding[]
+): void => {
+  if (smtEnabled && clauses !== undefined && clauses.length > 0) {
+    pendingSmt.push({ objText, keyText, opText, location, excluded: new Set(excluded), clauses: [...clauses] })
+    return
+  }
+  const missing = DANGEROUS_KEYS.filter((k) => !excluded.has(k))
+  findings.push({
+    code: "unguarded-proto-write",
+    severity: "error",
+    location,
+    keyExpr: keyText,
+    missingKeys: missing,
+    message: `Dynamic write "${objText}[${keyText}] ${opText} ..." lacks dominating guard excluding ${missing.join(", ")}.`,
+  })
+}
+
+const isLocalPlainWriteOk = (ts: TsModule, target: import("typescript").Expression, keyExpr: import("typescript").Expression, env: WalkEnv): boolean =>
+  [ts.isIdentifier(target), env.localPlain.has(ts.isIdentifier(target) ? target.text : ""), !isLiteralDangerousKey(ts, keyExpr)].every(Boolean)
+
+const isWriteTargetGuarded = (
+  ts: TsModule,
+  left: import("typescript").ElementAccessExpression,
+  env: WalkEnv,
+  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean
+): boolean => {
+  const keyExpr = left.argumentExpression
+  if (keyExpr === undefined) return true
+  const target = unwrapExpr(ts, left.expression)
+  return [isEnvMapTarget(ts, target), isKeySafeExpr(keyExpr, env), isSafeMemberExpr(target, env), isLocalPlainWriteOk(ts, target, keyExpr, env)].some(Boolean)
+}
+
+const isProtoWriteCandidate = (
+  ts: TsModule,
+  node: import("typescript").Node
+): node is import("typescript").BinaryExpression & { readonly left: import("typescript").ElementAccessExpression } =>
+  [
+    ts.isBinaryExpression(node),
+    ts.isBinaryExpression(node) && isAssignmentOp(ts, node.operatorToken.kind),
+    ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left),
+  ].every(Boolean)
+
+/** Check dynamic element-access writes for dominating prototype-pollution guards or queue for Z3 `QF_S`. */
+export const checkProtoWriteNode = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  filePath: string,
+  node: import("typescript").Node,
+  env: WalkEnv,
+  smtClauses: ReadonlyMap<string, readonly string[]>,
+  smtEnabled: boolean,
+  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  pendingSmt: PendingProtoSmt[],
+  findings: ProtoClobberFinding[]
+): void => {
+  if (!isProtoWriteCandidate(ts, node) || isWriteTargetGuarded(ts, node.left, env, isKeySafeExpr, isSafeMemberExpr)) return
+  const keyExpr = node.left.argumentExpression!
+  const [objText, keyText] = [node.left.expression.getText(sf), keyExpr.getText(sf)]
+  const excluded = env.excludedByKey.get(keyText) ?? EMPTY_STRING_SET
+  if (blocksAllDangerousKeys(excluded)) return
+  recordWriteOrQueue(
+    objText,
+    keyText,
+    node.operatorToken.getText(sf),
+    `${filePath}:${lineOf(sf, node.getStart(sf))}`,
+    excluded,
+    smtClauses.get(keyText),
+    smtEnabled,
+    pendingSmt,
+    findings
+  )
+}
+
+const EVAL_CALLEES = new Set(["eval", "Function"])
+
+const isEvalCall = (ts: TsModule, node: import("typescript").Node): node is import("typescript").CallExpression & { readonly expression: import("typescript").Identifier } =>
+  ts.isCallExpression(node) && ts.isIdentifier(node.expression) && EVAL_CALLEES.has(node.expression.text)
+
+const checkEvalNode = (ts: TsModule, sf: import("typescript").SourceFile, filePath: string, node: import("typescript").Node, findings: ProtoClobberFinding[]): void => {
+  if (!isEvalCall(ts, node)) return
+  findings.push({
+    code: "proto-escape-inconclusive",
+    severity: "inconclusive",
+    location: `${filePath}:${lineOf(sf, node.getStart(sf))}`,
+    message: `Opaque dynamic execution (${node.expression.text}) prevents closed-world prototype mutation proof.`,
+  })
+}
+
+const isClobberTarget = (recv: string, prop: string, env: WalkEnv): boolean => isDomGlobalName(recv) && !env.shadowedGlobals.has(recv) && !isSafeDomGlobalRead(recv, prop)
+
+const checkDomClobberNode = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  filePath: string,
+  node: import("typescript").Node,
+  env: WalkEnv,
+  findings: ProtoClobberFinding[]
+): void => {
+  if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return
+  const [recv, prop] = [node.expression.text, node.name.text]
+  if (!isClobberTarget(recv, prop, env)) return
+  const flowsToSink = isNodeInSensitiveSink(ts, node, SENSITIVE_SINKS)
+  if (!flowsToSink && !new Set(["window", "document"]).has(recv)) return
+  findings.push({
+    code: "dom-clobber-global-read",
+    severity: flowsToSink ? "error" : "warn",
+    location: `${filePath}:${lineOf(sf, node.getStart(sf))}`,
+    keyExpr: `${recv}.${prop}`,
+    message: `Unshadowed DOM global read "${recv}.${prop}" can be clobbered by named HTML elements (id/name="${prop}").`,
+  })
+}
+
+const isIfCondNode = (ts: TsModule, p: import("typescript").Node | undefined, node: import("typescript").Node): boolean =>
+  p !== undefined && ts.isIfStatement(p) && p.expression === node
+
+const isSinkArgNode = (ts: TsModule, p: import("typescript").Node | undefined, node: import("typescript").Node): boolean =>
+  p !== undefined &&
+  ts.isCallExpression(p) &&
+  [SENSITIVE_SINKS.has(getCallCalleeTail(ts, p.expression)), p.arguments.includes(node as import("typescript").Expression)].every(Boolean)
+
+const isSensitiveReadContext = (ts: TsModule, node: import("typescript").ElementAccessExpression): { readonly hit: boolean; readonly inSink: boolean } => {
+  const inSink = isSinkArgNode(ts, node.parent, node)
+  return { hit: isIfCondNode(ts, node.parent, node) || inSink, inSink }
+}
+
+const isReadSkipped = (
+  ts: TsModule,
+  node: import("typescript").ElementAccessExpression,
+  env: WalkEnv,
+  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean
+): boolean => [isEnvMapTarget(ts, node.expression), isKeySafeExpr(node.argumentExpression!, env), isSafeMemberExpr(node.expression, env)].some(Boolean)
+
+const isReadProtected = (objText: string, keyText: string, env: WalkEnv, inSink: boolean): boolean => {
+  const excluded = env.excludedByKey.get(keyText) ?? EMPTY_STRING_SET
+  return [blocksAllDangerousKeys(excluded), env.hasOwnPairs.has(`${objText}::${keyText}`), !inSink && !/auth|role|perm|config|admin/i.test(`${objText}.${keyText}`)].some(Boolean)
+}
+
+const checkSensitiveReadNode = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  filePath: string,
+  node: import("typescript").Node,
+  env: WalkEnv,
+  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  findings: ProtoClobberFinding[]
+): void => {
+  if (!ts.isElementAccessExpression(node) || node.argumentExpression === undefined) return
+  const ctx = isSensitiveReadContext(ts, node)
+  if (!ctx.hit || isReadSkipped(ts, node, env, isKeySafeExpr, isSafeMemberExpr)) return
+  const [objText, keyText] = [node.expression.getText(sf), node.argumentExpression.getText(sf)]
+  if (isReadProtected(objText, keyText, env, ctx.inSink)) return
+  findings.push({
+    code: "unguarded-dynamic-read",
+    severity: "error",
+    location: `${filePath}:${lineOf(sf, node.getStart(sf))}`,
+    keyExpr: `${objText}[${keyText}]`,
+    message: `Sensitive property read "${objText}[${keyText}]" lacks dominating Object.hasOwn(${objText}, ${keyText}) check.`,
+  })
+}
+
+/** Check `eval`/`Function` escapes, DOM global clobbering, and unguarded sensitive dynamic reads for one AST node. */
+export const checkProtoReadAndEscapeNode = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  filePath: string,
+  node: import("typescript").Node,
+  env: WalkEnv,
+  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  findings: ProtoClobberFinding[]
+): void => {
+  checkEvalNode(ts, sf, filePath, node, findings)
+  checkDomClobberNode(ts, sf, filePath, node, env, findings)
+  checkSensitiveReadNode(ts, sf, filePath, node, env, isKeySafeExpr, isSafeMemberExpr, findings)
+}
+
+const pushSmtBypassFinding = (res: SmtRunResult, p: PendingProtoSmt, findings: ProtoClobberFinding[]): void => {
+  const bypass = extractBypassKeyFromModel(res.model)
+  const missing = bypass !== undefined ? [bypass] : DANGEROUS_KEYS.filter((k) => !p.excluded.has(k))
+  const byText = bypass !== undefined ? `"${bypass}"` : missing.join(", ")
+  findings.push({
+    code: "unguarded-proto-write",
+    severity: "error",
+    location: p.location,
+    keyExpr: p.keyText,
+    missingKeys: missing,
+    message: `Dynamic write "${p.objText}[${p.keyText}] ${p.opText} ..." can be bypassed by ${byText} despite non-literal guard.`,
+  })
+}
+
+const recordSmtOutcome = (res: SmtRunResult, p: PendingProtoSmt, receipts: EngineReceipt[], findings: ProtoClobberFinding[]): boolean => {
+  if (res.receipt !== undefined) receipts.push(res.receipt)
+  if (res.status !== "unsat") pushSmtBypassFinding(res, p, findings)
+  return res.status === "sat" || res.status === "unsat"
+}
+
+/** Resolve all queued non-literal key guards via Z3 `QF_S` and append receipts/findings. */
+export const resolvePendingProtoSmt = async (
+  pendingSmt: readonly PendingProtoSmt[],
+  smtMemo: Map<string, SmtRunResult>,
+  options: ProtoClobberOptions,
+  receipts: EngineReceipt[],
+  findings: ProtoClobberFinding[]
+): Promise<boolean> => {
+  const outcomes = pendingSmt.length > 0 ? await Promise.all(pendingSmt.map((p) => solveGuardWithZ3(p.excluded, p.clauses, smtMemo, options))) : []
+  return outcomes.reduce((acc, res, i) => recordSmtOutcome(res, pendingSmt[i]!, receipts, findings) || acc, false)
+}

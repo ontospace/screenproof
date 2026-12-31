@@ -100,13 +100,6 @@ export const lineOf = (sf: import("typescript").SourceFile, nodeOrPos: import("t
   return sf.getLineAndCharacterOfPosition(pos).line + 1
 }
 
-/** Return the 1-indexed start/end line and column span for an AST node. */
-export const spanOf = (sf: import("typescript").SourceFile, node: import("typescript").Node): AstSourceSpan => {
-  const start = sf.getLineAndCharacterOfPosition(node.getStart(sf))
-  const end = sf.getLineAndCharacterOfPosition(node.getEnd())
-  return { line: start.line + 1, column: start.character + 1, endLine: end.line + 1, endColumn: end.character + 1 }
-}
-
 /** Return true for non-test JS/TS/JSX/TSX source files. */
 export const isCodeRel = (rel: string): boolean => /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(rel) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel)
 

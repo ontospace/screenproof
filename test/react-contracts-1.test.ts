@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { verifyBailoutContracts } from "../src/verify/deep/react-tree/bailout-contracts"
+import { lowerMemoComparatorToSmt } from "../src/verify/deep/react-tree/bailout-contracts-lower"
+import { checkMemoComparatorZ3 } from "../src/verify/deep/react-tree/bayleaf-lower"
+import { loadTypeScript, parseSourceFile } from "../src/verify/ast-utils"
 import { verifyRefsLifecycle } from "../src/verify/deep/react-tree/refs-lifecycle"
 import { verifySyncStore } from "../src/verify/deep/react-tree/sync-store"
 
@@ -149,11 +152,16 @@ describe("verifySyncStore", () => {
           const subscribe = (cb: () => void) => () => {}
           const getSnapshot = () => 0
           export const C = () => {
-            const ref = useRef<HTMLDivElement>(null)
+            const ref = useRef<HTMLInputElement>(null)
             useLayoutEffect(() => {
               ref.current?.focus()
+              ref.current?.setSelectionRange(0, 1)
+              ref.current?.setAttribute("data-ready", "1")
+              ref.current?.setPointerCapture(1)
+              ref.current?.setCustomValidity("")
+              ref.current?.setRangeText("x")
             }, [])
-            return <div ref={ref}>{useSyncExternalStore(subscribe, getSnapshot, getSnapshot)}</div>
+            return <input ref={ref} value={useSyncExternalStore(subscribe, getSnapshot, getSnapshot)} readOnly />
           }
         `,
       },
@@ -333,6 +341,31 @@ describe("verifyBailoutContracts", () => {
     expect(good.findings.filter((f) => f.code === "react-memo-unsafe-comparator")).toHaveLength(0)
   })
 
+  test("lowers real React.memo comparator AST into Z3 QF_LIA checking reflexivity, symmetry, and transitivity", async () => {
+    const ts = (await loadTypeScript())!
+    const evalCmp = async (arrowSrc: string) => {
+      const sf = parseSourceFile(ts, "cmp.ts", `const cmp = ${arrowSrc}`)
+      const stmt = sf.statements[0]! as import("typescript").VariableStatement
+      const fn = stmt.declarationList.declarations[0]!.initializer! as import("typescript").ArrowFunction
+      const lowered = lowerMemoComparatorToSmt(ts, fn)
+      expect(lowered).toBeDefined()
+      return checkMemoComparatorZ3({ constTrue: false, constFalse: false, unsafeNested: false, symmetric: true, lowered }, "test/memo-ast", {})
+    }
+
+    const eqRes = await evalCmp("(prev, next) => prev.id === next.id && prev.version === next.version")
+    expect(eqRes.status).toBe("unsat")
+    expect(eqRes.receipt).toBeDefined()
+
+    const nonReflexive = await evalCmp("(prev, next) => prev.id !== next.id")
+    expect(nonReflexive.status).toBe("sat")
+
+    const asymmetric = await evalCmp("(prev, next) => prev.ts <= next.ts")
+    expect(asymmetric.status).toBe("sat")
+
+    const nonTransitive = await evalCmp("(prev, next) => prev.a === next.a || prev.b === next.b")
+    expect(nonTransitive.status).toBe("sat")
+  })
+
   test("flags StrictMode render-phase writes to module vars and refs while allowing lazy init", async () => {
     const bad = await verifyBailoutContracts([
       {
@@ -449,6 +482,31 @@ describe("verifyRefsLifecycle", () => {
       },
     ])
     expect(good.findings.filter((f) => f.code === "react-cleanup-stale-ref-read")).toHaveLength(0)
+
+    const imperativeRefs = await verifyRefsLifecycle([
+      {
+        path: "ImperativeCleanup.tsx",
+        code: `
+          import { useEffect, useRef } from "react"
+          export const C = () => {
+            const active = useRef<AbortController | null>(null)
+            const visit = useRef<{ close: () => void } | undefined>(undefined)
+            const seq = useRef(0)
+            useEffect(() => {
+              return () => {
+                active.current?.abort()
+                active.current = null
+                visit.current?.close()
+                seq.current += 1
+                seq.current++
+              }
+            }, [])
+            return <div />
+          }
+        `,
+      },
+    ])
+    expect(imperativeRefs.findings.filter((f) => f.code === "react-cleanup-stale-ref-read")).toHaveLength(0)
   })
 
   test("flags useImperativeHandle missing deps array and allows explicit deps", async () => {

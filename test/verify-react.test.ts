@@ -1,5 +1,6 @@
 // lemmascript-exempt(test-harness): Unit and integration tests for Wave 4 W4-A React, Hydration, Signals, Lens, and RenderCost provers.
 import { describe, expect, test } from "bun:test"
+import { runFormalVerifiers } from "../src/verify/formal-verifiers"
 import { verifyHydration } from "../src/verify/hydration/index"
 import { verifyStorageLensMigration } from "../src/verify/lens/index"
 import { verifyReactComponent, verifyReactTree } from "../src/verify/react/index"
@@ -313,6 +314,61 @@ describe("P28 HydrationProof verification", () => {
     expect(strictRes.findings.some((f) => f.code === "hydration-external-env-call")).toBe(true)
     const repoRes = await verifyHydration(withExternal, { flagUnknownExternalCalls: false })
     expect(repoRes.findings.some((f) => f.code === "hydration-external-env-call")).toBe(false)
+  })
+
+  test("runFormalVerifiers skips core/hydration-proof on client-only SPA and Expo RN apps while checking explicit SSR files", async () => {
+    const spaFiles = new Map<string, string>([
+      ["src/Clock.tsx", `export function Clock() { return <div>{Date.now()}{window.innerWidth}</div> }`],
+      ["test/snap.test.tsx", `import { renderToStaticMarkup } from "react-dom/server"\nexport const s = renderToStaticMarkup(<div />)`],
+    ])
+    const spaRes = await runFormalVerifiers({
+      project: {
+        rootDir: "/tmp/spa",
+        files: [...spaFiles.keys()],
+        hasSsr: false,
+        readFile: (r) => spaFiles.get(r),
+      },
+      enabledRuleIds: new Set(["core/hydration-proof"]),
+      skipSmt: true,
+      skipProve: true,
+    })
+    expect(spaRes.coveredRuleIds.has("core/hydration-proof")).toBe(true)
+    expect(spaRes.findings).toHaveLength(0)
+
+    const expoFiles = new Map<string, string>([
+      ["mobile/App.tsx", `import { Text } from "react-native"\nexport function App() { return <Text>{Date.now()}</Text> }`],
+      ["server/Page.tsx", `"use client"\nexport function Page() { return <div>{Date.now()}</div> }`],
+    ])
+    const monoRes = await runFormalVerifiers({
+      project: {
+        rootDir: "/tmp/mono",
+        files: [...expoFiles.keys()],
+        hasSsr: true,
+        readFile: (r) => expoFiles.get(r),
+      },
+      enabledRuleIds: new Set(["core/hydration-proof"]),
+      skipSmt: true,
+      skipProve: true,
+    })
+    expect(monoRes.findings.some((f) => f.location.startsWith("mobile/App.tsx"))).toBe(false)
+    expect(monoRes.findings.some((f) => f.location.startsWith("server/Page.tsx"))).toBe(true)
+  })
+
+  test("ignores browser globals inside custom hook useEffect when scanning local helpers", async () => {
+    const code = `
+      const useShortcuts = () => {
+        useEffect(() => {
+          window.addEventListener("keydown", () => {})
+        }, [])
+      }
+      export function Frame() {
+        useShortcuts()
+        return <main>ok</main>
+      }
+    `
+    const res = await verifyHydration(code, { flagUnknownExternalCalls: false })
+    expect(res.ok).toBe(true)
+    expect(res.findings).toHaveLength(0)
   })
 })
 

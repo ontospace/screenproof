@@ -49,7 +49,7 @@ const enforceProofReceipt = (rule: ScreenproofRule, diag: RuleDiagnostic, trustB
       trustBoundary.push({
         surface: `${rule.id} (${diag.location})`,
         reason: `Downgraded smt-proved claim: ${check.reason}.`,
-        mitigation: "Attach an unforgeable EngineReceipt from ctx.bayleaf or ctx.smt with assertionCount >= 1.",
+        mitigation: "Attach an EngineReceipt minted by ctx.bayleaf or ctx.smt with assertionCount >= 1.",
       })
       return {
         severity: diag.severity === "off" ? "warning" : diag.severity === "warn" ? "warning" : diag.severity,
@@ -246,7 +246,7 @@ const hasValidReceiptForRule = (rule: ScreenproofRule, tracker: RuleTracker): bo
   return tracker.mintedReceipts.some((r) => verifyEngineReceipt(r, rule.id, allowed).ok)
 }
 
-/** Run all active rules in `config` against `project` and return an honest `VerificationReceipt`. */
+/** Run all active rules in `config` against `project` and return a `VerificationReceipt`. */
 export const runRules = async (input: {
   readonly target: string
   readonly project: ProjectSnapshot

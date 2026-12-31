@@ -1,7 +1,9 @@
 // lemmascript-exempt(io-adapter): Post-order React Fiber commit-order, ref-attachment, and flushSync lifecycle verifier.
+import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
-import type { EngineReceipt, ReceiptClaim } from "../../../receipt"
-import { buildRenderCommitModule, isKernelActive, runKernelObligations, uniqueModuleName, upgradeResultWithReceipts, type CommitOrderSpec } from "./bayleaf-lower"
+import type { ReceiptClaim } from "../../../receipt"
+import { emitCommitOrder, upgradeResultWithReceipts, type CommitOrderSpec } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, markSmtIf, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -42,7 +44,7 @@ interface CompCommitInfo {
   readonly flushSyncCalls: readonly { readonly line: number; readonly phase: CommitPhase }[]
 }
 
-const COMMIT_CUE_RE = /\b(?:useRef|useLayoutEffect|useEffect|useImperativeHandle|useInsertionEffect|flushSync|forwardRef|useContext|createContext|ref)\b|Ref\b/
+const COMMIT_CUE_RE = /\b(?:useRef|useLayoutEffect|useImperativeHandle|useInsertionEffect|flushSync|forwardRef|useContext|createContext|ref)\b|Ref\b/
 
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
@@ -73,6 +75,7 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
     const flushSyncCalls: { line: number; phase: CommitPhase }[] = []
 
     const scanDecls = (n: TsNode): void => {
+      if (ts.isTypeNode(n) || ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return
       if (ts.isVariableDeclaration(n) && n.initializer && ts.isCallExpression(n.initializer)) {
         const callee = fastCalleeName(ts, n.initializer.expression)
         if ((callee === "useRef" || callee === "React.useRef") && ts.isIdentifier(n.name)) localRefs.add(n.name.text)
@@ -102,6 +105,7 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
     }
 
     const walk = (n: TsNode, phase: CommitPhase): void => {
+      if (ts.isTypeNode(n)) return
       if (ts.isCallExpression(n)) {
         const callee = fastCalleeName(ts, n.expression)
         if (callee === "useLayoutEffect" || callee === "React.useLayoutEffect" || callee === "useInsertionEffect") {
@@ -156,8 +160,8 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
         }
       }
 
-      if (ts.isPropertyAccessExpression(n) && n.name.text === "current") {
-        const root = fastNodeText(ts, sf, n.expression)
+      if (ts.isPropertyAccessExpression(n) && n.name.text === "current" && ts.isIdentifier(n.expression)) {
+        const root = n.expression.text
         const key = resolveRefKey(root)
         if (key !== undefined) {
           const parent = n.parent
@@ -207,9 +211,9 @@ const extractCommitInfo = (ts: TsModule, sf: TsSourceFile, file: string, ctxName
             }
             continue
           } else if (isCompTag) {
-            const exprText = fastNodeText(ts, sf, attr.initializer.expression).trim()
-            if (/Ref$/.test(attrName) || contextRefs.has(exprText) || localRefs.has(exprText)) {
-              const key = resolveRefKey(exprText)
+            const expr = attr.initializer.expression
+            if (ts.isIdentifier(expr) && (/Ref$/.test(attrName) || contextRefs.has(expr.text) || localRefs.has(expr.text))) {
+              const key = resolveRefKey(expr.text)
               if (key !== undefined) childLinks.push({ child: tag, prop: attrName, refLocal: key, line: lineOf(ts, sf, attr) })
             }
           }
@@ -271,35 +275,45 @@ const orderSpecForFinding = (f: ReactTreeDeepFinding, i: number): CommitOrderSpe
 })
 const buildOrderSpecs = (findings: readonly ReactTreeDeepFinding[]): CommitOrderSpec[] =>
   findings.length === 0 ? [{ id: "CommitOrder_0", readerPhase: "PassiveSetup", writerPhase: "LayoutSetup", readerBeforeWriter: false }] : findings.map(orderSpecForFinding)
-const runCommitKernel = async (
-  compsCount: number,
-  findings: readonly ReactTreeDeepFinding[],
-  opts: ReactTreeDeepOptions
-): Promise<{ readonly receipt?: EngineReceipt; readonly active: boolean }> => {
-  if (compsCount === 0) return { active: false }
-  const modName = uniqueModuleName("UserCommit", `${compsCount}_${findings.map((f) => f.code).join(",")}`)
-  const src = buildRenderCommitModule(modName, { orders: buildOrderSpecs(findings), refs: [] })
-  if (src === undefined) return { active: false }
-  const res = await runKernelObligations("react/RenderCommit", modName, src, "commit-order.dfy", opts)
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), active: isKernelActive(res) }
+const enqueueCommitSpecs = (compsCount: number, findings: readonly ReactTreeDeepFinding[], batch: SharedKernelBatch): void => {
+  if (compsCount === 0) return
+  const kb = batch.forKernel("react/RenderCommit")
+  for (const s of buildOrderSpecs(findings)) {
+    kb.add(`commitOrder:${s.readerPhase}:${s.writerPhase}:${s.readerBeforeWriter ? 1 : 0}`, "CommitOrder", (id) => emitCommitOrder({ ...s, id }))
+  }
 }
-/**
- * Verify post-order React Fiber commit order (`Child.useLayoutEffect ≺ Parent.useLayoutEffect`,
- * `Layout ≺ Passive`, `Mutation` ref attachment) and forbid `flushSync` in render/commit lifecycles.
- */
-export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+const emptyCommitResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
+const needsCommitParse = (f: ReactTreeSourceFile): boolean => COMMIT_CUE_RE.test(f.code)
+const commitClaims = (compsCount: number, finalFindings: readonly ReactTreeDeepFinding[], active: boolean): ReceiptClaim[] =>
+  finalFindings.length > 0
+    ? []
+    : [
+        {
+          subject: `tree(${compsCount} components)`,
+          property: "fiber-commit-order",
+          level: active ? "smt-proved" : "static-ir-proved",
+          detail: "Post-order layout/passive ref attachment and flushSync rules hold across all channels.",
+        },
+      ]
+const finishCommit = (compsCount: number, findings: readonly ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/RenderCommit")
+  const active = compsCount > 0 && isKernelResActive(res)
+  const finalFindings = markSmtIf(findings, active)
+  return upgradeResultWithReceipts(finalFindings, commitClaims(compsCount, finalFindings, active), receiptOf(res), active)
+}
+/** Collect commit-order obligations across matched files into a shared `RenderCommit` kernel batch. */
+export const prepareCommitOrder = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => COMMIT_CUE_RE.test(f.code))) return emptyCommitResult
   const ts = await loadTypeScript()
-  if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
+  if (ts === undefined) return emptyCommitResult
 
-  const parsed = files.map((f) => ({
-    path: f.path,
-    sf: f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX),
-  }))
+  const parsed = files.filter(needsCommitParse).map((f) => ({ path: f.path, sf: f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code) }))
 
   const ctxNames = new Set<string>()
   for (const pf of parsed) {
     if (!pf.sf.text.includes("createContext")) continue
     const findCtx = (n: TsNode): void => {
+      if (ts.isTypeNode(n)) return
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)) {
         const callee = fastCalleeName(ts, n.initializer.expression)
         if (callee === "createContext" || callee === "React.createContext") ctxNames.add(n.name.text)
@@ -470,19 +484,16 @@ export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], o
     }
   }
 
-  const kr = await runCommitKernel(comps.length, findings, opts)
-  const receipts: EngineReceipt[] = kr.receipt !== undefined ? [kr.receipt] : []
-  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
-  const proved: ReceiptClaim[] =
-    finalFindings.length === 0
-      ? [
-          {
-            subject: `tree(${comps.length} components)`,
-            property: "fiber-commit-order",
-            level: kr.active ? "smt-proved" : "static-ir-proved",
-            detail: "Post-order layout/passive ref attachment and flushSync rules hold across all channels.",
-          },
-        ]
-      : []
-  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
+  enqueueCommitSpecs(comps.length, findings, batch)
+  return () => finishCommit(comps.length, findings, batch)
+}
+/**
+ * Verify post-order React Fiber commit order (`Child.useLayoutEffect ≺ Parent.useLayoutEffect`,
+ * `Layout ≺ Passive`, `Mutation` ref attachment) and forbid `flushSync` in render/commit lifecycles.
+ */
+export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  const batch = createSharedKernelBatch()
+  const finish = await prepareCommitOrder(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

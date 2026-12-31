@@ -1,5 +1,5 @@
 /**
- * Exact / Bayleaf-verified UI machine bug:
+ * Exact UI machine bug:
  * Closing the last tab decrements `count` without clamping `selected`, violating
  * `selected < count` when the active tab is at the end of the strip.
  */

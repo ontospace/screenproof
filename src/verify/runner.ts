@@ -280,15 +280,18 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     }
     const { machineFile, smt } = item
     if (smt.ok && smt.level === "smt-proved") {
-      proved.push({ subject: machineFile, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${smt.backendUsed ?? "auto"}).` })
+      proved.push({ subject: machineFile, property: "Invariant preservation", level: "smt-proved", detail: `Proved (${smt.backendUsed ?? "auto"}).` })
     } else if (smt.status === "refuted" || smt.status === "vacuous") {
       findings.push({ severity: "error", code: "machine-verification", location: machineFile, message: smt.reason ?? `Proof ${smt.status}.` })
     } else {
-      if (smt.status === "timeout") inconclusive = true
-      proved.push({ subject: machineFile, property: "Invariant preservation", level: "runtime-monitored", detail: smt.reason ?? smt.status })
+      const reason = smt.reason ?? smt.status
+      if (smt.status === "timeout") {
+        inconclusive = true
+        findings.push({ severity: "inconclusive", code: "smt-inconclusive", location: machineFile, message: reason })
+      }
       trustBoundary.push({
         surface: `machine:${machineFile}`,
-        reason: smt.reason ?? smt.status,
+        reason,
         mitigation: "Run fuzzUiMachine for property checking or remove unsupported JS constructs for SMT proof.",
       })
     }

@@ -1,16 +1,18 @@
 // lemmascript-exempt(io-adapter): Dual Bayleaf runner supporting native bayleaf CLI and Node-22-safe @ontoapp/bayleaf WASM + z3.
-import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { spawnSync, type ChildProcess } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
+import { killProcessTree, spawnNativeBayleaf } from "./bayleaf-spawn"
 import type { VcCache } from "./cache"
-import { runPool } from "./pool"
+import { PoolAbortedError, runPool } from "./pool"
 import { findExecutableOnPath, getZ3Version, isExecutable, runZ3Smt2 } from "./smt"
-import { killChildCleanly } from "./smt-pool"
 import { checkDafnyVacuity } from "./vacuity"
+
+export { killProcessTree }
 
 export type BayleafBackend = "auto" | "native" | "wasm"
 export interface BayleafMemberOutcome {
@@ -73,7 +75,7 @@ const ensureExitHook = (): void => {
   if (exitHookRegistered) return
   exitHookRegistered = true
   process.once("exit", () => {
-    for (const child of activeChildren) killChildCleanly(child, true)
+    for (const child of activeChildren) killProcessTree(child, true)
   })
 }
 
@@ -146,53 +148,8 @@ export const formatCounterexample = async (modelSmt2: string): Promise<string> =
   return trimmed
 }
 
-const spawnNative = (
-  bin: string,
-  args: readonly string[],
-  timeoutMs: number,
-  signal: AbortSignal | undefined
-): Promise<{ readonly stdout: string; readonly stderr: string; readonly code: number | null; readonly timedOut: boolean; readonly aborted: boolean }> => {
-  ensureExitHook()
-  return new Promise((resolve) => {
-    let stdout = "",
-      stderr = "",
-      timedOut = false,
-      aborted = false,
-      settled = false
-    const child = spawn(bin, [...args], { stdio: ["ignore", "pipe", "pipe"] })
-    activeChildren.add(child)
-    const finish = (code: number | null): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener("abort", onAbort)
-      activeChildren.delete(child)
-      resolve({ stdout, stderr, code, timedOut, aborted })
-    }
-    const onAbort = (): void => {
-      aborted = true
-      killChildCleanly(child)
-    }
-    const timer = setTimeout(
-      () => {
-        timedOut = true
-        killChildCleanly(child)
-      },
-      Math.max(10, timeoutMs)
-    )
-    timer.unref?.()
-    if (signal?.aborted) onAbort()
-    else signal?.addEventListener("abort", onAbort, { once: true })
-    child.stdout?.setEncoding("utf8").on("data", (c: string) => {
-      stdout += c
-    })
-    child.stderr?.setEncoding("utf8").on("data", (c: string) => {
-      stderr += c
-    })
-    child.on("error", () => finish(null))
-    child.on("close", (code) => finish(code))
-  })
-}
+const spawnNative = (bin: string, args: readonly string[], timeoutMs: number, signal: AbortSignal | undefined) =>
+  spawnNativeBayleaf(bin, args, timeoutMs, signal, activeChildren, ensureExitHook)
 
 const parseJsonReport = (stdout: string): RawJsonReport | undefined => {
   const lines = stdout.trim().split(/\r?\n/)
@@ -344,38 +301,54 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
       solverVersionTag,
     }
   }
-  const vcResults = await runPool(
-    vcs,
-    async (vc, _idx, signal): Promise<{ readonly outcome?: BayleafMemberOutcome; readonly unavailable?: boolean; readonly ce?: string }> => {
-      if (vc.proved_by_fast_path) {
-        return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
+  let vcResults: readonly { readonly outcome?: BayleafMemberOutcome; readonly unavailable?: boolean; readonly ce?: string }[]
+  try {
+    vcResults = await runPool(
+      vcs,
+      async (vc, _idx, signal): Promise<{ readonly outcome?: BayleafMemberOutcome; readonly unavailable?: boolean; readonly ce?: string }> => {
+        if (vc.proved_by_fast_path) {
+          return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
+        }
+        const baseQuery = vc.uses_shared ? `${sharedPreamble}\n${vc.smt2}` : vc.smt2
+        const withModel = baseQuery.includes("(get-model)") ? baseQuery : `${baseQuery.trimEnd()}\n(get-model)\n`
+        let res = await runZ3Smt2(withModel, { logic: "ALL", timeoutMs, seed: opts.seed ?? 0, z3Path: opts.z3Path, cache: opts.cache, signal, skipVacuityCheck: true })
+        if (res.status === "unknown" && withModel.includes("(set-option :smt.mbqi false)")) {
+          const retry = await runZ3Smt2(withModel.replace("(set-option :smt.mbqi false)", "(set-option :smt.mbqi true)"), {
+            logic: "ALL",
+            timeoutMs: Math.min(timeoutMs, 1500),
+            rlimit: 500_000,
+            seed: opts.seed ?? 0,
+            z3Path: opts.z3Path,
+            cache: opts.cache,
+            signal,
+            skipVacuityCheck: true,
+          })
+          if (retry.status !== "unknown") res = retry
+        }
+        if (res.status === "unavailable") return { unavailable: true }
+        if (res.status === "unsat") return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
+        if (res.status === "sat") {
+          const ce = res.model ? await formatCounterexample(res.model) : undefined
+          return { outcome: { name: vc.member, kind: vc.kind, outcome: "Errors", ...(ce !== undefined ? { counterexample: ce } : {}) }, ...(ce !== undefined ? { ce } : {}) }
+        }
+        return { outcome: { name: vc.member, kind: vc.kind, outcome: res.status === "timeout" ? "TimedOut" : "Inconclusive" } }
+      },
+      { signal: opts.signal }
+    )
+  } catch (err) {
+    if (err instanceof PoolAbortedError || opts.signal?.aborted) {
+      return {
+        status: "timeout",
+        backendUsed: "wasm",
+        members: [],
+        reason: "bayleaf aborted by caller signal",
+        durationMs: Date.now() - startedAt,
+        assertionCount: 0,
+        solverVersionTag,
       }
-      const baseQuery = vc.uses_shared ? `${sharedPreamble}\n${vc.smt2}` : vc.smt2
-      const withModel = baseQuery.includes("(get-model)") ? baseQuery : `${baseQuery.trimEnd()}\n(get-model)\n`
-      let res = await runZ3Smt2(withModel, { logic: "ALL", timeoutMs, seed: opts.seed ?? 0, z3Path: opts.z3Path, cache: opts.cache, signal, skipVacuityCheck: true })
-      if (res.status === "unknown" && withModel.includes("(set-option :smt.mbqi false)")) {
-        const retry = await runZ3Smt2(withModel.replace("(set-option :smt.mbqi false)", "(set-option :smt.mbqi true)"), {
-          logic: "ALL",
-          timeoutMs: Math.min(timeoutMs, 1500),
-          rlimit: 500_000,
-          seed: opts.seed ?? 0,
-          z3Path: opts.z3Path,
-          cache: opts.cache,
-          signal,
-          skipVacuityCheck: true,
-        })
-        if (retry.status !== "unknown") res = retry
-      }
-      if (res.status === "unavailable") return { unavailable: true }
-      if (res.status === "unsat") return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
-      if (res.status === "sat") {
-        const ce = res.model ? await formatCounterexample(res.model) : undefined
-        return { outcome: { name: vc.member, kind: vc.kind, outcome: "Errors", ...(ce !== undefined ? { counterexample: ce } : {}) }, ...(ce !== undefined ? { ce } : {}) }
-      }
-      return { outcome: { name: vc.member, kind: vc.kind, outcome: res.status === "timeout" ? "TimedOut" : "Inconclusive" } }
-    },
-    { signal: opts.signal }
-  )
+    }
+    throw err
+  }
   const members: BayleafMemberOutcome[] = []
   let firstCe: string | undefined
   for (const r of vcResults) {
@@ -407,78 +380,66 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
 }
 
 /**
- * Prove a Dafny `.dfy` program with native `bayleaf` or Node-22-safe `@ontoapp/bayleaf` WASM + `z3`.
- * Rejects vacuous Dafny files, caches results when `cache` is provided, and mints an unforgeable `EngineReceipt`.
+ * Prove a Dafny `.dfy` program with native `bayleaf` or `@ontoapp/bayleaf` WASM + `z3`.
+ * Rejects vacuous Dafny files, caches results when `cache` is provided, and mints an `EngineReceipt`.
  */
+const makeBayleafFail = (status: "unknown" | "unavailable", reason: string, startedAt: number, assertionCount: number, solverVersionTag: string): BayleafRunResult => ({
+  status,
+  members: [],
+  reason,
+  durationMs: Date.now() - startedAt,
+  assertionCount,
+  solverVersionTag,
+})
+
+const mintBayleafReceipt = (ruleId: string, status: BayleafRunResult["status"], queryDigest: string, assertionCount: number) =>
+  status === "verified" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "bayleaf", status: "verified", queryDigest, assertionCount }) : undefined
+
 export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunOptions = {}): Promise<BayleafRunResult> => {
-  const startedAt = Date.now()
-  const timeoutMs = Math.max(10, opts.timeoutMs ?? 10_000)
-  const seed = opts.seed ?? 0
-  const ruleId = opts.ruleId ?? "screenproof/bayleaf"
-  const backend = opts.backend ?? "auto"
+  const startedAt = Date.now(),
+    timeoutMs = Math.max(10, opts.timeoutMs ?? 10_000),
+    seed = opts.seed ?? 0
+  const ruleId = opts.ruleId ?? "screenproof/bayleaf",
+    backend = opts.backend ?? "auto"
   const prefixesKey = (opts.memberPrefixes ?? []).join(",")
   const queryDigest = computeDigest(prefixesKey.length > 0 ? `${prefixesKey}\0${dfySource}` : dfySource)
   const vacuity = opts.skipVacuityCheck ? { vacuous: false, assertionCount: (dfySource.match(/\b(ensures|assert)\b/g) ?? []).length, reasons: [] } : checkDafnyVacuity(dfySource)
-  if (vacuity.vacuous)
-    return {
-      status: "unknown",
-      members: [],
-      reason: `vacuous Dafny program rejected: ${vacuity.reasons.join("; ")}`,
-      durationMs: Date.now() - startedAt,
-      assertionCount: vacuity.assertionCount,
-      solverVersionTag: "vacuity-guard",
-    }
+  if (vacuity.vacuous) return makeBayleafFail("unknown", `vacuous Dafny program rejected: ${vacuity.reasons.join("; ")}`, startedAt, vacuity.assertionCount, "vacuity-guard")
   const nativeBin = backend === "wasm" ? undefined : findBayleafBinary(opts.bayleafPath)
-  let chosenTag: string
-  if (nativeBin !== undefined) {
-    chosenTag = getBayleafVersion(opts.bayleafPath)
-  } else {
-    const wasm = await loadBayleafWasm()
-    const wasmVer = wasm !== undefined ? wasm.version() : "unavailable"
-    const z3Ver = getZ3Version(opts.z3Path)
-    chosenTag = `bayleaf-wasm-${wasmVer}+z3-${z3Ver}`
-  }
+  const chosenTag =
+    nativeBin !== undefined ? getBayleafVersion(opts.bayleafPath) : `bayleaf-wasm-${(await loadBayleafWasm())?.version() ?? "unavailable"}+z3-${getZ3Version(opts.z3Path)}`
   const cacheKey = { solverVersionTag: chosenTag, logic: "DAFNY", timeoutMs, seed, queryDigest, rlimit: 0, skipVacuityCheck: opts.skipVacuityCheck === true }
   const cached = opts.cache?.get(cacheKey)
   if (cached !== undefined && (cached.status === "verified" || cached.status === "sat" || cached.status === "unknown" || cached.status === "timeout")) {
     const assertionCount = cached.assertionCount ?? 0
-    const receipt =
-      cached.status === "verified" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "bayleaf", status: "verified", queryDigest, assertionCount }) : undefined
+    const receipt = mintBayleafReceipt(ruleId, cached.status, queryDigest, assertionCount)
     return {
       status: cached.status,
-      ...(cached.backend === "native" || cached.backend === "wasm" ? { backendUsed: cached.backend } : {}),
       members: [],
-      ...(cached.counterexample !== undefined ? { counterexample: cached.counterexample } : {}),
-      ...(cached.reason !== undefined ? { reason: cached.reason } : {}),
-      ...(receipt !== undefined ? { receipt } : {}),
       cached: true,
       durationMs: Date.now() - startedAt,
       assertionCount,
       solverVersionTag: chosenTag,
+      ...(cached.backend === "native" || cached.backend === "wasm" ? { backendUsed: cached.backend } : {}),
+      ...(cached.counterexample !== undefined ? { counterexample: cached.counterexample } : {}),
+      ...(cached.reason !== undefined ? { reason: cached.reason } : {}),
+      ...(receipt !== undefined ? { receipt } : {}),
     }
   }
   const res =
     nativeBin !== undefined
       ? await runNativeBayleaf(nativeBin, dfySource, opts)
       : backend === "native"
-        ? {
-            status: "unavailable" as const,
-            members: [],
-            reason: "native bayleaf binary not found",
-            durationMs: Date.now() - startedAt,
-            assertionCount: 0,
-            solverVersionTag: "unavailable",
-          }
+        ? makeBayleafFail("unavailable", "native bayleaf binary not found", startedAt, 0, "unavailable")
         : await runWasmBayleaf(dfySource, opts)
   if (res.status !== "unavailable")
     opts.cache?.set(cacheKey, {
       status: res.status,
+      assertionCount: res.assertionCount,
       ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
       ...(res.reason !== undefined ? { reason: res.reason } : {}),
-      assertionCount: res.assertionCount,
       ...(res.backendUsed !== undefined ? { backend: res.backendUsed } : {}),
     })
-  const assertionCount = res.assertionCount
-  const receipt = res.status === "verified" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "bayleaf", status: "verified", queryDigest, assertionCount }) : undefined
-  return { ...res, assertionCount, ...(receipt !== undefined ? { receipt } : {}), cached: false }
+  const receipt = mintBayleafReceipt(ruleId, res.status, queryDigest, res.assertionCount)
+  return { ...res, ...(receipt !== undefined ? { receipt } : {}), cached: false }
 }

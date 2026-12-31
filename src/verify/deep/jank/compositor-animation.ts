@@ -46,6 +46,7 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
 ]
 
 const SCROLL_EVENTS = new Set(["scroll", "wheel", "touchstart", "touchmove"])
+const ONE_SHOT_PAINT_PROPS = new Set(["background-color", "background", "color", "border-color", "box-shadow", "fill", "stroke"])
 const LIST_SELECTOR_RE = /(?:^|[\s,>+~])(?:li|tr|\.item|\.row|\.card|\.cell|\[data-item)/i
 const UNIVERSAL_SELECTOR_RE = /^\s*\*\s*(?:,|$)/
 
@@ -130,7 +131,12 @@ const analyzeCssText = (css: string, file: string, baseLine: number, findings: C
           message: `CSS "${m[1]}: all" can implicitly animate LayoutTriggering properties; list compositor-only properties explicitly.`,
           level: "static-ir-proved",
         })
-      } else recordTierFinding(classifyCompositorProperty(token), token, file, line, "CSS transition", flagPaint, metrics, findings)
+      } else {
+        const tier = classifyCompositorProperty(token)
+        if (tier !== "PaintTriggering" || !ONE_SHOT_PAINT_PROPS.has(token)) {
+          recordTierFinding(tier, token, file, line, "CSS transition", flagPaint, metrics, findings)
+        }
+      }
     }
   }
   const ruleRe = /([^{}@]+)\{([^{}]+)\}/g

@@ -1,7 +1,9 @@
 // lemmascript-exempt(io-adapter): Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
+import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
-import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import { buildReconcileModule, isKernelActive, runKernelObligations, uniqueModuleName, upgradeResultWithReceipts, type IdentityIsoSpec } from "./bayleaf-lower"
+import type { ProofLevel, ReceiptClaim } from "../../../receipt"
+import { emitIdentityIso, upgradeResultWithReceipts } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, markSmtIf, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -41,7 +43,41 @@ interface CompIdentityInfo {
 
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 const isComponentName = (name: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(name)
-const isIdentityName = (name: string): boolean => /^(?:id|selected[A-Z]\w*|active[A-Z]\w*|current[A-Z]\w*|.*Id|.*Key)$/.test(name) && name !== "key"
+const NON_IDENTITY_SUFFIX_RE =
+  /(?:Color|Style|Opacity|Width|Height|Size|Index|Offset|Count|State|Target|Label|Title|Text|Icon|Class|ClassName|Visible|Open|Enabled|Disabled|Loading|Pending|Error|Focus|Focused|Hovered|Pressed)$/
+const isIdentityName = (name: string): boolean =>
+  name !== "key" && !NON_IDENTITY_SUFFIX_RE.test(name) && /^(?:id|selected[A-Z]\w*|active[A-Z]\w*|current[A-Z]\w*|.*Id|.*Key)$/.test(name)
+
+const isNegExpr = (ts: TsModule, e: TsExpression): boolean => ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken
+const isBooleanCall = (ts: TsModule, e: TsExpression): boolean => ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Boolean"
+const isBoolBin = (ts: TsModule, e: TsExpression): boolean => ts.isBinaryExpression(e) && isBoolCompareOp(ts, e.operatorToken.kind)
+const isBooleanSeedExpr = (ts: TsModule, expr: TsExpression): boolean => isNegExpr(ts, expr) || isBooleanCall(ts, expr) || isBoolBin(ts, expr)
+
+const isBoolCompareOp = (ts: TsModule, k: import("typescript").SyntaxKind): boolean =>
+  k === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+  k === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+  k === ts.SyntaxKind.EqualsEqualsToken ||
+  k === ts.SyntaxKind.ExclamationEqualsToken
+
+const isFnNode = (ts: TsModule, n: TsNode): boolean => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
+const isPlainIdentCall = (ts: TsModule, n: TsNode): string | undefined => (ts.isCallExpression(n) && ts.isIdentifier(n.expression) ? n.expression.text : undefined)
+
+const isInnerFn = (ts: TsModule, n: TsNode, body: TsNode): boolean => n !== body && isFnNode(ts, n)
+const recordSyncedCall = (ts: TsModule, n: TsNode, inIf: boolean, synced: Set<string>): void => {
+  const callee = inIf ? isPlainIdentCall(ts, n) : undefined
+  if (callee !== undefined) synced.add(callee)
+}
+
+const collectRenderSyncedSetters = (ts: TsModule, body: TsNode): Set<string> => {
+  const synced = new Set<string>()
+  const visit = (n: TsNode, inIf: boolean): void => {
+    if (isInnerFn(ts, n, body)) return
+    recordSyncedCall(ts, n, inIf, synced)
+    ts.forEachChild(n, (c) => visit(c, inIf || ts.isIfStatement(n)))
+  }
+  visit(body, false)
+  return synced
+}
 
 const collectIdents = (ts: TsModule, node: TsNode): string[] => {
   const out: string[] = []
@@ -166,7 +202,7 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
               if (initArg === undefined || initArg.kind === ts.SyntaxKind.UndefinedKeyword || initArg.kind === ts.SyntaxKind.NullKeyword) nullableState.add(sVar)
               if (typeArg !== undefined && /\bundefined\b|\bnull\b/.test(typeArg.getText(sf))) nullableState.add(sVar)
               if (isIdentityName(sVar)) identityLocalVars.add(sVar)
-              if (initArg !== undefined) {
+              if (initArg !== undefined && !isBooleanSeedExpr(ts, initArg)) {
                 const deps = collectIdents(ts, initArg).filter((id) => props.has(id) || routeParams.has(id))
                 if (deps.length > 0) {
                   rawSeeded.push({
@@ -190,12 +226,6 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
             if (deps.length > 0)
               rawSeeded.push({ hook: "useReducer", stateVar: sEl.name.text, initExpr: initArg.getText(sf).trim(), propDeps: [...new Set(deps)], line: lineOf(ts, sf, n) })
           }
-        }
-        if ((callee === "useRef" || callee === "React.useRef") && n.initializer.arguments[0] && ts.isIdentifier(n.name)) {
-          const initArg = n.initializer.arguments[0]
-          const deps = collectIdents(ts, initArg).filter((id) => props.has(id) || routeParams.has(id))
-          if (deps.length > 0)
-            rawSeeded.push({ hook: "useRef", stateVar: n.name.text, initExpr: initArg.getText(sf).trim(), propDeps: [...new Set(deps)], line: lineOf(ts, sf, n) })
         }
         if (callee === "useEffect" || callee === "useLayoutEffect") {
           const cb = n.initializer.arguments[0]
@@ -250,7 +280,6 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
           for (const attr of n.attributes.properties) {
             if (!ts.isJsxAttribute(attr)) continue
             const pName = fastNodeText(ts, sf, attr.name)
-            if (pName !== "key" && !isIdentityName(pName)) continue
             if (!attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) continue
             const expr = attr.initializer.expression
             if (pName === "key") {
@@ -268,9 +297,10 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
     }
     scanDecls(body)
 
+    const renderSyncedSetters = collectRenderSyncedSetters(ts, body)
     const seededHooks: PropSeededHook[] = rawSeeded.map((h) => {
       const resetDeps = h.setter !== undefined ? effectDepsBySetter.get(h.setter) : undefined
-      const resetByEffect = resetDeps !== undefined && h.propDeps.some((d) => resetDeps.has(d))
+      const resetByEffect = (resetDeps !== undefined && h.propDeps.some((d) => resetDeps.has(d))) || (h.setter !== undefined && renderSyncedSetters.has(h.setter))
       return { hook: h.hook, stateVar: h.stateVar, initExpr: h.initExpr, propDeps: h.propDeps, resetByEffect, line: h.line }
     })
 
@@ -295,35 +325,37 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
   return { comps, ctrlFindings }
 }
 
-const runIdentityKernel = async (
-  compsCount: number,
-  findings: readonly ReactTreeDeepFinding[],
-  opts: ReactTreeDeepOptions
-): Promise<{ readonly receipt?: EngineReceipt; readonly active: boolean }> => {
-  if (compsCount === 0) return { active: false }
-  const hasLeak = findings.some((f) => f.code === "identity-leak-missing-key")
-  const identities: IdentityIsoSpec[] = [{ id: "IdentityIso_0", keyed: !hasLeak }]
-  const modName = uniqueModuleName("UserIdent", `${compsCount}_${hasLeak}`)
-  const src = buildReconcileModule(modName, { keys: [], identities, hydrations: [], flights: [] })
-  if (src === undefined) return { active: false }
-  const res = await runKernelObligations("react/ReconcileHydration", modName, src, "identity-leak.dfy", opts)
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), active: isKernelActive(res) }
+const IDENTITY_CUE_RE = /\b(?:useState|useReducer|useRef|useEffect|useLayoutEffect|useParams|useSearchParams)\b|<[A-Z]|<(?:input|select|textarea)[\s/>]/
+const emptyIdentResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
+const identityClaims = (compsCount: number, finalFindings: readonly ReactTreeDeepFinding[], active: boolean): ReceiptClaim[] =>
+  finalFindings.length > 0
+    ? []
+    : [
+        {
+          subject: `tree(${compsCount} components)`,
+          property: "identity-2-safety-and-input-totality",
+          level: active ? "smt-proved" : "static-ir-proved",
+          detail: "All identity-dependent subtrees carry key={...} boundaries (or reset effects) and all controlled inputs are total.",
+        },
+      ]
+const finishIdentity = (compsCount: number, findings: readonly ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/ReconcileHydration")
+  const active = compsCount > 0 && isKernelResActive(res)
+  const finalFindings = markSmtIf(findings, active)
+  return upgradeResultWithReceipts(finalFindings, identityClaims(compsCount, finalFindings, active), compsCount > 0 ? receiptOf(res) : [], active)
 }
-/**
- * Verify multi-file JSX trees for missing `key={identity}` stale-state leaks
- * and controlled↔uncontrolled `<input|select|textarea value={...}>` totality violations.
- */
-export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+/** Collect identity-isolation obligations across matched files into a shared `ReconcileHydration` kernel batch. */
+export const prepareIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => f.sourceFile !== undefined || IDENTITY_CUE_RE.test(f.code))) return emptyIdentResult
   const ts = await loadTypeScript()
-  if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
+  if (ts === undefined) return emptyIdentResult
 
   const comps: CompIdentityInfo[] = []
   const findings: ReactTreeDeepFinding[] = []
-  const receipts: EngineReceipt[] = []
-  const proved: ReceiptClaim[] = []
 
   for (const f of files) {
-    const sf = f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+    if (f.sourceFile === undefined && !IDENTITY_CUE_RE.test(f.code)) continue
+    const sf = f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code)
     const res = analyzeFile(ts, sf, f.path)
     comps.push(...res.comps)
     findings.push(...res.ctrlFindings)
@@ -338,21 +370,45 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
   const path: string[] = []
   const siteTrace: ChildCallSite[] = []
 
-  const walkTree = (comp: CompIdentityInfo, activeIds: readonly { readonly name: string; readonly keyed: boolean }[]): void => {
+  type ActiveId = { origin: string; local: string; keyed: boolean }
+
+  const isKeyedAtSite = (site: ChildCallSite, names: readonly string[]): boolean =>
+    site.hasKey && names.some((n) => site.keyVars.has(n) || (site.keyText !== undefined && site.keyText.includes(n)))
+
+  const mergeActiveId = (out: ActiveId[], item: ActiveId): void => {
+    const prev = out.find((x) => x.local === item.local)
+    if (prev === undefined) out.push({ ...item })
+    else if (item.keyed) prev.keyed = true
+  }
+
+  const stepPropPropagation = (localIds: readonly ActiveId[], site: ChildCallSite, pName: string, sourceVars: readonly string[], next: ActiveId[]): void => {
+    const matched = localIds.find((id) => sourceVars.includes(id.local))
+    if (matched !== undefined)
+      mergeActiveId(next, { origin: matched.origin, local: pName, keyed: matched.keyed || isKeyedAtSite(site, [matched.local, matched.origin, pName, ...sourceVars]) })
+    else if (isIdentityName(pName)) mergeActiveId(next, { origin: pName, local: pName, keyed: isKeyedAtSite(site, [pName, ...sourceVars]) })
+  }
+
+  const propagateIdsToChild = (localIds: readonly ActiveId[], site: ChildCallSite): ActiveId[] => {
+    const next: ActiveId[] = []
+    for (const [pName, sourceVars] of site.passedProps.entries()) stepPropPropagation(localIds, site, pName, sourceVars, next)
+    return next
+  }
+
+  const walkTree = (comp: CompIdentityInfo, activeIds: readonly ActiveId[]): void => {
     if (activeStack.has(comp.name)) return
 
-    const localIds: { name: string; keyed: boolean }[] = activeIds.slice()
-    const seenLocalNames = new Set(localIds.map((x) => x.name))
+    const localIds: ActiveId[] = activeIds.map((x) => ({ ...x }))
+    const seenLocalNames = new Set(localIds.map((x) => x.local))
     for (const p of comp.props) {
       if (isIdentityName(p) && !seenLocalNames.has(p)) {
         seenLocalNames.add(p)
-        localIds.push({ name: p, keyed: false })
+        localIds.push({ origin: p, local: p, keyed: false })
       }
     }
     for (const v of comp.identityLocalVars) {
       if (!seenLocalNames.has(v)) {
         seenLocalNames.add(v)
-        localIds.push({ name: v, keyed: false })
+        localIds.push({ origin: v, local: v, keyed: false })
       }
     }
 
@@ -360,7 +416,7 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
       comp.name +
       "\0" +
       localIds
-        .map((x) => `${x.name}:${x.keyed ? 1 : 0}`)
+        .map((x) => `${x.local}:${x.origin}:${x.keyed ? 1 : 0}`)
         .sort()
         .join(",")
     if (visitedStates.has(stateKey)) return
@@ -369,11 +425,13 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
     activeStack.add(comp.name)
     path.push(comp.name)
 
-    const unkeyedIds = localIds.filter((x) => !x.keyed)
-    if (unkeyedIds.length > 0 && comp.seededHooks.length > 0) {
+    const unkeyedByLocal = new Map(localIds.filter((x) => !x.keyed).map((x) => [x.local, x]))
+    if (unkeyedByLocal.size > 0 && siteTrace.length > 0 && comp.seededHooks.length > 0) {
       for (const hook of comp.seededHooks) {
         if (hook.resetByEffect) continue
-        const primaryId = unkeyedIds[0]!.name
+        const matchedDep = hook.propDeps.find((d) => unkeyedByLocal.has(d))
+        if (matchedDep === undefined) continue
+        const primaryId = unkeyedByLocal.get(matchedDep)!.origin
         const keySite = siteTrace[siteTrace.length - 1]
         const leakKey = `${comp.name}:${hook.stateVar}:${hook.line}`
         if (seenLeakKeys.has(leakKey)) continue
@@ -406,20 +464,7 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
     for (const site of comp.childSites) {
       const child = byName.get(site.childComp)
       if (child === undefined) continue
-      const nextIds: { name: string; keyed: boolean }[] = localIds.map((id) => ({
-        name: id.name,
-        keyed: id.keyed || site.keyVars.has(id.name) || (site.hasKey && site.keyText !== undefined && site.keyText.includes(id.name)),
-      }))
-      // Also mark child prop keyed if key matches a passed identity prop's source variable
-      for (const [pName, sourceVars] of site.passedProps.entries()) {
-        const keyedBySource = sourceVars.some((sv) => site.keyVars.has(sv)) || site.keyVars.has(pName)
-        const existing = nextIds.find((x) => x.name === pName)
-        if (existing !== undefined) {
-          if (keyedBySource && !existing.keyed) existing.keyed = true
-        } else {
-          nextIds.push({ name: pName, keyed: keyedBySource })
-        }
-      }
+      const nextIds = propagateIdsToChild(localIds, site)
       siteTrace.push(site)
       walkTree(child, nextIds)
       siteTrace.pop()
@@ -432,16 +477,19 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
     walkTree(r, [])
   }
 
-  const kr = await runIdentityKernel(comps.length, findings, opts)
-  if (kr.receipt !== undefined) receipts.push(kr.receipt)
-  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
-  if (finalFindings.length === 0) {
-    proved.push({
-      subject: `tree(${comps.length} components)`,
-      property: "identity-2-safety-and-input-totality",
-      level: kr.active ? "smt-proved" : "static-ir-proved",
-      detail: "All identity-dependent subtrees carry key={...} boundaries (or reset effects) and all controlled inputs are total.",
-    })
+  if (comps.length > 0) {
+    const keyed = !findings.some((f) => f.code === "identity-leak-missing-key")
+    batch.forKernel("react/ReconcileHydration").add(`identIso:${keyed ? 1 : 0}`, "IdentityIso", (id) => emitIdentityIso({ id, keyed }))
   }
-  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
+  return () => finishIdentity(comps.length, findings, batch)
+}
+/**
+ * Verify multi-file JSX trees for missing `key={identity}` stale-state leaks
+ * and controlled↔uncontrolled `<input|select|textarea value={...}>` totality violations.
+ */
+export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  const batch = createSharedKernelBatch()
+  const finish = await prepareIdentityLeak(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

@@ -1,31 +1,38 @@
 // lemmascript-exempt(io-adapter): React 19 reconciliation keys, hydration determinism, Activity, Flight props, and flushSync verifier.
-import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import type { EngineReceipt } from "../../../receipt"
 import { markAllSmt, upgradeResultWithReceipts } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import {
   PASCAL_RE,
   buildProjectMeta,
   buildProvedClaims,
   collectClientImports,
+  enqueueReconcileObs,
   extractExportedOrLocal,
   hasPascalName,
   isAsyncFn,
   isDirective,
   isServerModule,
-  runReconcileKernel,
+  runReconcileKeyZ3,
   type NamedNode,
   type ProjectMeta,
   type Trait,
 } from "./reconcile-hydration-lower"
 
 const CUE_RE = /key=|Date\.now|new Date|Math\.random|window\.|document\.|localStorage|navigator\.|<Activity|use client|use server|flushSync/
+const META_CUE_RE =
+  /\b(?:useState|useReducer|useRef|useEffect|useLayoutEffect|useTransition|useActionState|useOptimistic|setInterval|setTimeout|addEventListener|subscribe|WebSocket|EventSource|requestAnimationFrame)\b|["']use client["']|\basync\b/
+const RN_IMPORT_RE = /\b(?:from\s+|require\s*\(\s*)["'](?:react-native(?:\/[^"']*)?|expo(?:[-/][^"']*)?)["']/
+const SSR_CUE_RE = /["']use (?:client|server)["']|\b(?:next\/|@?remix-run|renderTo(?:String|PipeableStream|ReadableStream)|hydrateRoot)\b|\bssr\b/i
+const shouldSkipHydration = (code: string): boolean => RN_IMPORT_RE.test(code) && !SSR_CUE_RE.test(code)
 const UNSTABLE_KEY_CALLEE_RE = /^(?:Math\.random|Date\.now|crypto\.randomUUID|performance\.now|nanoid|uuid)$/
 const BROWSER_GLOBAL_RE = /^(?:window|document|localStorage|navigator)$/
 const STATEFUL_TAG_HINT_RE = /(?:Input|Form|Field|Editor|Select|Checkbox|Toggle|Counter|Card|Row|Item|Accordion|Dialog|Drawer|Modal|Tabs)$/
 const NATIVE_STATEFUL_TAGS = new Set(["input", "textarea", "select"])
 const SKIP_FLIGHT_PROPS = new Set(["key", "ref", "children"])
 const EVENT_ATTR_RE = /^on[A-Z]/
-const SAFE_RENDER_HOOKS = new Set(["useEffect", "useLayoutEffect", "useInsertionEffect", "useSyncExternalStore"])
 const HANDLER_NAME_RE = /^(?:handle[A-Z]|on[A-Z])/
 const FRAG_TAGS = new Set(["Fragment", "React.Fragment"])
 
@@ -60,7 +67,9 @@ const isAttrNamed = (ts: TsModule, n: TsNode, name: string): n is JsxAttr => ts.
 const attrExpr = (ts: TsModule, a: JsxAttr): TsExpression | undefined => (a.initializer !== undefined && ts.isJsxExpression(a.initializer) ? a.initializer.expression : undefined)
 const hasUseServerBody = (ts: TsModule, n: TsNode): boolean => isFnNode(ts, n) && n.body !== undefined && ts.isBlock(n.body) && isDirective(ts, n.body.statements[0], "use server")
 const isJsxRoot = (ts: TsModule, n: TsNode): boolean => [ts.isJsxElement, ts.isJsxSelfClosingElement, ts.isJsxFragment].some((p) => p(n))
-const jsxTagOf = (ts: TsModule, n: TsNode): string | undefined => (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n) ? n.tagName.getText() : undefined)
+const tagNameText = (ts: TsModule, tag: import("typescript").JsxTagNameExpression): string =>
+  ts.isIdentifier(tag) ? tag.text : ts.isPropertyAccessExpression(tag) ? fastCalleeName(ts, tag) : tag.getText()
+const jsxTagOf = (ts: TsModule, n: TsNode): string | undefined => (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n) ? tagNameText(ts, n.tagName) : undefined)
 const getJsxAttrs = (ts: TsModule, n: TsNode): JsxAttrs | undefined => (ts.isJsxElement(n) ? n.openingElement.attributes : ts.isJsxSelfClosingElement(n) ? n.attributes : undefined)
 const getKeyAttr = (ts: TsModule, attrs: JsxAttrs): JsxAttr | undefined => attrs.properties.find((p): p is JsxAttr => isAttrNamed(ts, p, "key"))
 const eachChild = (ts: TsModule, n: TsNode, fn: (c: TsNode) => void): void => ts.forEachChild(n, fn)
@@ -84,7 +93,7 @@ const componentNameOf = (ts: TsModule, node: TsNode): string => {
 const isUnstableKeyExpr = (ts: TsModule, expr: TsExpression): boolean => {
   const u = unwrapExpr(ts, expr)
   if (ts.isCallExpression(u)) return UNSTABLE_KEY_CALLEE_RE.test(fastCalleeName(ts, u.expression))
-  return ts.isNewExpression(u) && u.expression.getText() === "Date"
+  return ts.isNewExpression(u) && ts.isIdentifier(u.expression) && u.expression.text === "Date"
 }
 
 const exprLiteralText = (ts: TsModule, attr: JsxAttr): string | undefined => {
@@ -108,24 +117,26 @@ const checkSingleKeyAttr = (ctx: FileCtx, attr: JsxAttr): void => {
   )
 }
 
-const checkAttrOrSpread = (ctx: FileCtx, prop: TsNode, state: { seenKey: boolean }, lineNode: TsNode): void => {
-  if (isAttrNamed(ctx.ts, prop, "key")) {
-    state.seenKey = true
-    checkSingleKeyAttr(ctx, prop)
-  } else if (state.seenKey && ctx.ts.isJsxSpreadAttribute(prop)) {
-    addF(
-      ctx,
-      "react-unstable-or-duplicate-key",
-      componentNameOf(ctx.ts, lineNode),
-      prop,
-      "JSX spread attribute appears after key=.",
-      "Spreading props after key= risks colliding with or masking the element key during React 19 reconciliation. Place {...props} before key=."
-    )
+const checkAttrOrSpread = (ctx: FileCtx, prop: TsNode, state: { seenSpread: boolean }, lineNode: TsNode): void => {
+  if (ctx.ts.isJsxSpreadAttribute(prop)) {
+    state.seenSpread = true
+    return
   }
+  if (!isAttrNamed(ctx.ts, prop, "key")) return
+  checkSingleKeyAttr(ctx, prop)
+  if (!state.seenSpread) return
+  addF(
+    ctx,
+    "react-unstable-or-duplicate-key",
+    componentNameOf(ctx.ts, lineNode),
+    prop,
+    "key= appears after JSX spread attribute {...props}.",
+    "In React 19, passing key after {...props} triggers the spread-key deprecation warning and falls back to the classic runtime. Place key= before {...props}."
+  )
 }
 
 const checkKeyAndSpread = (ctx: FileCtx, attrs: JsxAttrs, lineNode: TsNode): void => {
-  const state = { seenKey: false }
+  const state = { seenSpread: false }
   attrs.properties.forEach((prop) => checkAttrOrSpread(ctx, prop, state, lineNode))
 }
 
@@ -233,16 +244,11 @@ const checkMapIndexKey = (ctx: FileCtx, call: import("typescript").CallExpressio
   )
 }
 
-const isSafeHookCallee = (ts: TsModule, expr: TsExpression): boolean => SAFE_RENDER_HOOKS.has(fastCalleeName(ts, expr).replace(/^React\./, ""))
 const isEventJsxAttr = (ts: TsModule, n: TsNode | undefined): boolean => n !== undefined && ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && EVENT_ATTR_RE.test(n.name.text)
 const isNamedHandler = (ts: TsModule, n: { readonly name?: import("typescript").Node }): boolean =>
   n.name !== undefined && ts.isIdentifier(n.name) && HANDLER_NAME_RE.test(n.name.text)
 const isHandlerDecl = (ts: TsModule, p: TsNode): boolean => (ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p)) && isNamedHandler(ts, p)
-const isSafeHookParent = (ts: TsModule, p: TsNode): boolean => ts.isCallExpression(p) && isSafeHookCallee(ts, p.expression)
-const isEventExprParent = (ts: TsModule, p: TsNode): boolean => ts.isJsxExpression(p) && isEventJsxAttr(ts, p.parent)
-const isSafeRenderCallback = (ts: TsModule, n: TsNode): boolean =>
-  n.parent !== undefined && [isSafeHookParent, isEventExprParent, isHandlerDecl].some((pred) => pred(ts, n.parent!))
-const isSafeNestedFn = (ts: TsModule, n: TsNode, body: TsNode): boolean => n !== body && isFnNode(ts, n) && isSafeRenderCallback(ts, n)
+const isNestedFn = (ts: TsModule, n: TsNode, body: TsNode): boolean => n !== body && isFnNode(ts, n)
 
 const isNondeterministicCall = (ts: TsModule, n: TsNode): string | undefined => {
   if (!ts.isCallExpression(n)) return undefined
@@ -257,7 +263,7 @@ const isNondeterministicNode = (ts: TsModule, n: TsNode): string | undefined => 
 
 const scanRenderHydration = (ctx: FileCtx, body: TsNode, compName: string): void => {
   const walk = (node: TsNode): void => {
-    if (isSafeNestedFn(ctx.ts, node, body)) return
+    if (isNestedFn(ctx.ts, node, body)) return
     const label = isNondeterministicNode(ctx.ts, node)
     if (label === undefined) eachChild(ctx.ts, node, walk)
     else
@@ -274,7 +280,7 @@ const scanRenderHydration = (ctx: FileCtx, body: TsNode, compName: string): void
 }
 
 const isHiddenActivity = (ts: TsModule, opening: import("typescript").JsxOpeningElement): boolean =>
-  ["Activity", "React.Activity"].includes(opening.tagName.getText()) &&
+  ["Activity", "React.Activity"].includes(tagNameText(ts, opening.tagName)) &&
   opening.attributes.properties.some((p) => isAttrNamed(ts, p, "mode") && getLiteralKeyText(ts, p) === "hidden")
 const hasModeProp = (ts: TsModule, attrs: JsxAttrs | undefined): boolean => attrs !== undefined && attrs.properties.some((p) => isAttrNamed(ts, p, "mode"))
 const isUnawareTimer = (info: Trait | undefined): boolean => info !== undefined && info.hasTimers && !info.usesMode
@@ -309,7 +315,7 @@ const isNamedFlightAttr = (ts: TsModule, prop: import("typescript").JsxAttribute
 const flightPropExpr = (ts: TsModule, prop: import("typescript").JsxAttributeLike): { readonly name: string; readonly expr: TsExpression } | undefined => {
   if (!isNamedFlightAttr(ts, prop)) return undefined
   const expr = attrExpr(ts, prop)
-  return expr !== undefined ? { name: prop.name.getText(), expr } : undefined
+  return expr !== undefined ? { name: ts.isIdentifier(prop.name) ? prop.name.text : prop.name.getText(), expr } : undefined
 }
 
 const inspectFlightAttr = (ctx: FileCtx, tag: string, prop: import("typescript").JsxAttributeLike): void => {
@@ -363,7 +369,7 @@ const scanCallReconcile = (ctx: FileCtx, node: import("typescript").CallExpressi
 
 const scanJsxOpening = (ctx: FileCtx, node: import("typescript").JsxOpeningLikeElement): void => {
   checkKeyAndSpread(ctx, node.attributes, node)
-  checkFlightProps(ctx, node.tagName.getText(ctx.sf), node.attributes)
+  checkFlightProps(ctx, tagNameText(ctx.ts, node.tagName), node.attributes)
 }
 
 const scanJsxNode = (ctx: FileCtx, node: TsNode): void => {
@@ -406,21 +412,51 @@ const analyzeItem = (
   if (!CUE_RE.test(item.code) && !isServerComponent) return
   const ctx: FileCtx = { ts, sf: item.sf, file: item.path, isServerComponent, clientImports, meta, findings }
   scanFileNode(ctx, item.sf)
-  item.sf.statements.forEach((stmt) => scanStmtHydration(ctx, stmt))
+  if (!shouldSkipHydration(item.code)) item.sf.statements.forEach((stmt) => scanStmtHydration(ctx, stmt))
 }
 
-/** Verify React 19 reconciliation keys, hydration determinism, Activity effects, Flight serialization, and flushSync safety. */
-export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => CUE_RE.test(f.code))) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
+const needsParseForRecon = (f: ReactTreeSourceFile): boolean => f.sourceFile !== undefined || CUE_RE.test(f.code) || META_CUE_RE.test(f.code)
+const emptyReconResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
+
+const finalizeRecon = (
+  files: readonly ReactTreeSourceFile[],
+  findings: ReactTreeDeepFinding[],
+  receipts: EngineReceipt[],
+  z3Active: boolean,
+  batch: SharedKernelBatch
+): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/ReconcileHydration")
+  receipts.push(...receiptOf(res))
+  const active = isKernelResActive(res) || z3Active
+  const finalFindings = active ? markAllSmt(findings) : findings
+  const proved = buildProvedClaims(files, finalFindings).map((c) => (active ? { ...c, level: "smt-proved" as const } : c))
+  return upgradeResultWithReceipts(finalFindings, proved, receipts, active)
+}
+
+/** Collect reconciliation/hydration obligations across matched files into a shared `ReconcileHydration` kernel batch. */
+export const prepareReconcileHydration = async (
+  files: readonly ReactTreeSourceFile[],
+  opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch
+): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => CUE_RE.test(f.code))) return emptyReconResult
   const ts = await loadTypeScript()
-  if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
-  const parsed = files.map((f) => ({ path: f.path, code: f.code, sf: f.sourceFile ?? parseSourceFile(ts, f.path, f.code) }))
+  if (ts === undefined) return emptyReconResult
+  const parsed = files.filter(needsParseForRecon).map((f) => ({ path: f.path, code: f.code, sf: f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code) }))
   const fileSet = new Set(parsed.map((p) => p.path))
   const meta = buildProjectMeta(ts, parsed)
   const findings: ReactTreeDeepFinding[] = []
   parsed.forEach((item) => analyzeItem(ts, item, fileSet, meta, findings))
-  const kr = await runReconcileKernel(findings, opts)
-  const finalFindings = kr.active ? markAllSmt(findings) : findings
-  const proved = buildProvedClaims(files, finalFindings).map((c) => (kr.active ? { ...c, level: "smt-proved" as const } : c))
-  return upgradeResultWithReceipts(finalFindings, proved, kr.receipts, kr.active)
+  const ob = enqueueReconcileObs(findings, batch)
+  const receipts: EngineReceipt[] = []
+  const z3Active = await runReconcileKeyZ3(ob, opts, receipts)
+  return () => finalizeRecon(files, findings, receipts, z3Active, batch)
+}
+
+/** Verify React 19 reconciliation keys, hydration determinism, Activity effects, Flight serialization, and flushSync safety. */
+export const verifyReconcileHydration = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  const batch = createSharedKernelBatch()
+  const finish = await prepareReconcileHydration(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

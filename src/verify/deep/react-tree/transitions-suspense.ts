@@ -1,13 +1,17 @@
 // lemmascript-exempt(io-adapter): React 19 transitions, Suspense, ErrorBoundary, and effect cleanup static contract verifier.
-import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import { markFileSmt, maybePushReceipt, upgradeResultWithReceipts } from "./bayleaf-lower"
+import { upgradeResultWithReceipts } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import {
   SETTER_RE,
+  applyBatchedTransFindings,
   collectTransitionBindings,
   componentNameOf,
   eachChild,
+  enqueueTransitionObs,
+  failedMemberSet,
   hasAwaitInSubtree,
   isAsyncNode,
   isCallWithArg,
@@ -15,12 +19,12 @@ import {
   isNamedHook,
   isTransitionName,
   mkFinding,
-  runTransitionsKernel,
   shouldSkipFn,
   someSubtree,
   type CallExpr,
   type FnLike,
   type ScanCtx,
+  type TransBatchAcc,
 } from "./transitions-suspense-lower"
 
 const CUE_RE = /\b(?:startTransition|useTransition|useDeferredValue|useActionState|ErrorBoundary|componentDidCatch|useEffect|useLayoutEffect)\b/
@@ -148,7 +152,8 @@ const checkActionState = (ctx: ScanCtx, call: CallExpr): void => {
   )
 }
 
-const hasRouteTag = (ts: TsModule, n: TsNode): boolean => isJsxTagNode(ts, n) && ROUTE_VIEW_RE.test(n.tagName.getText())
+const isRouteTagName = (tag: string): boolean => tag !== "View" && !tag.endsWith(".View") && ROUTE_VIEW_RE.test(tag)
+const hasRouteTag = (ts: TsModule, n: TsNode): boolean => isJsxTagNode(ts, n) && isRouteTagName(n.tagName.getText())
 const hasRouteEntityChild = (ts: TsModule, node: TsNode): boolean => someSubtree(ts, node, false, (n) => hasRouteTag(ts, n) || isAttrNamed(ts, n, ENTITY_PROPS))
 const hasResetKeyAttr = (ts: TsModule, attrs: import("typescript").JsxAttributes): boolean => attrs.properties.some((p) => isAttrNamed(ts, p, RESET_PROPS))
 
@@ -267,9 +272,9 @@ const scanNode = (ctx: ScanCtx, node: TsNode): void => {
   eachChild(ctx.ts, node, (child) => scanNode(ctx, child))
 }
 
-const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, findings: ReactTreeDeepFinding[]): void => {
-  if (!CUE_RE.test(file.code)) return
-  const sf = file.sourceFile ?? parseSourceFile(ts, file.path, file.code)
+const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, opts: ReactTreeDeepOptions, findings: ReactTreeDeepFinding[]): TsSourceFile | undefined => {
+  if (!CUE_RE.test(file.code)) return undefined
+  const sf = file.sourceFile ?? getCachedAst(ts, opts.astCache, file.path, file.code)
   const ctx: ScanCtx = {
     ts,
     sf,
@@ -277,11 +282,12 @@ const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, findings: ReactTre
     transitionNames: collectTransitionBindings(ts, sf),
     topFns: collectTopFunctions(ts, sf),
     hasErrorBoundary: /\bErrorBoundary\b|\bcomponentDidCatch\b|\bgetDerivedStateFromError\b/.test(file.code),
-    hasRouteCue: /\buseParams\b|\buseRouter\b|\buseSearchParams\b/.test(file.code),
+    hasRouteCue: /\buseParams\b|\buseSearchParams\b/.test(file.code),
     findings,
   }
   file.code.split(/\r?\n/).forEach((line, idx) => scanBoundaryCommentLine(ctx, line, idx))
   scanNode(ctx, sf)
+  return sf
 }
 
 const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: readonly ReactTreeDeepFinding[]): ReceiptClaim[] =>
@@ -296,34 +302,54 @@ const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: read
         },
       ]
 
-const runOneTransFile = async (ts: TsModule, f: ReactTreeSourceFile, opts: ReactTreeDeepOptions, findings: ReactTreeDeepFinding[], receipts: EngineReceipt[]): Promise<boolean> => {
-  analyzeFile(ts, f, findings)
-  if (!CUE_RE.test(f.code)) return false
-  const kr = await runTransitionsKernel(ts, f.sourceFile ?? parseSourceFile(ts, f.path, f.code), f.path, opts, findings)
-  maybePushReceipt(receipts, kr.receipt)
-  return kr.proved
-}
-
 const finishTransResult = (files: readonly ReactTreeSourceFile[], findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
   const proved = buildProvedClaims(files, findings).map((c) => (hasFormal ? { ...c, level: "smt-proved" as const } : c))
   return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
 }
 
-const runTransFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
-  let findings: ReactTreeDeepFinding[] = []
-  const receipts: EngineReceipt[] = []
-  let hasFormal = false
-  for (const f of files) {
-    const proved = await runOneTransFile(ts, f, opts, findings, receipts)
-    hasFormal = hasFormal || proved
-    findings = proved ? markFileSmt(findings, f.path) : findings
-  }
-  return finishTransResult(files, findings, receipts, hasFormal)
+const emptyTransResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
+
+const markMatchedTransSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
+  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+
+const collectTransFile = (
+  ts: TsModule,
+  f: ReactTreeSourceFile,
+  opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch,
+  findings: ReactTreeDeepFinding[],
+  acc: TransBatchAcc
+): void => {
+  const sf = analyzeFile(ts, f, opts, findings)
+  if (sf !== undefined) enqueueTransitionObs(ts, sf, f.path, batch, acc)
+}
+
+const finalizeTrans = (files: readonly ReactTreeSourceFile[], acc: TransBatchAcc, findings: ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/TransitionsSuspense")
+  const hasFormal = isKernelResActive(res)
+  if (res !== undefined) applyBatchedTransFindings(failedMemberSet(res), acc, findings)
+  return finishTransResult(files, hasFormal ? markMatchedTransSmt(findings, acc.matched) : findings, receiptOf(res), hasFormal)
+}
+
+/** Collect transition/Suspense obligations across matched files into a shared `TransitionsSuspense` kernel batch. */
+export const prepareTransitionsSuspense = async (
+  files: readonly ReactTreeSourceFile[],
+  opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch
+): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => CUE_RE.test(f.code))) return emptyTransResult
+  const ts = await loadTypeScript()
+  if (ts === undefined) return emptyTransResult
+  const findings: ReactTreeDeepFinding[] = []
+  const acc: TransBatchAcc = { meta: new Map(), matched: new Set() }
+  files.forEach((f) => collectTransFile(ts, f, opts, batch, findings, acc))
+  return () => finalizeTrans(files, acc, findings, batch)
 }
 
 /** Verify React 19 transitions, deferred values, action error handling, error boundaries, and effect cleanup safety. */
 export const verifyTransitionsSuspense = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => CUE_RE.test(f.code))) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
-  const ts = await loadTypeScript()
-  return ts === undefined ? { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] } : runTransFiles(ts, files, opts)
+  const batch = createSharedKernelBatch()
+  const finish = await prepareTransitionsSuspense(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

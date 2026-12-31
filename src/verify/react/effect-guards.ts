@@ -10,8 +10,25 @@ export const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAnd
 
 const isFnBoundary = (ts: TsModule, n: TsNode): boolean => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
 
-const ABORT_TRUE_RE = /^(?:cancelled|canceled|aborted|disposed)$/
-const ALIVE_TRUE_RE = /^(?:mounted|isMounted|active|isActive)$/
+const ABORT_TRUE_RE = /^(?:cancelled|canceled|aborted|disposed|closed|isClosed|stopped|isStopped)$/
+const ALIVE_TRUE_RE = /^(?:mounted|isMounted|active|isActive|alive|isAlive|live|isLive)$/
+const SUB_ACQUIRE_TAILS = new Set(["subscribe", "on", "addEventListener", "addListener"])
+const SUB_RELEASE_TAILS = new Set([
+  "removeEventListener",
+  "removeListener",
+  "remove",
+  "unsubscribe",
+  "off",
+  "unsub",
+  "close",
+  "disconnect",
+  "dispose",
+  "destroy",
+  "cancel",
+  "removeAllListeners",
+])
+const TEARDOWN_RECEIVER_TAILS = new Set(["destroy", "dispose", "disconnect", "close", "removeAllListeners"])
+const NON_LOOP_CB_TAILS = new Set(["addEventListener", "addListener", "subscribe", "on", "once", "then", "catch", "finally"])
 
 interface GuardPolarity {
   readonly abortWhenTrue: boolean
@@ -49,6 +66,60 @@ const stmtUnconditionallyReturns = (ts: TsModule, stmt: import("typescript").Sta
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
   if (ts.isBlock(stmt)) return stmt.statements.some((s) => stmtUnconditionallyReturns(ts, s))
   return false
+}
+
+const findPrecedingEarlyReturnCond = (ts: TsModule, sf: TsSourceFile, block: import("typescript").Block, stmt: TsNode): string | undefined => {
+  const idx = block.statements.findIndex((s) => s === stmt)
+  for (let i = 0; i < idx; i += 1) {
+    const prev = block.statements[i]!
+    if (ts.isIfStatement(prev) && stmtUnconditionallyReturns(ts, prev.thenStatement)) {
+      return `!(${prev.expression.getText(sf).trim()})`
+    }
+  }
+  return undefined
+}
+
+const isAsyncFnNode = (ts: TsModule, n: TsNode): boolean =>
+  isFnBoundary(ts, n) && (n as import("typescript").FunctionLikeDeclaration).modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
+
+const calleeTailOf = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression): string => {
+  const txt = call.expression.getText(sf)
+  const dot = txt.lastIndexOf(".")
+  return dot >= 0 ? txt.slice(dot + 1) : txt
+}
+
+const isEventOrPromiseCb = (ts: TsModule, sf: TsSourceFile, fnNode: TsNode): boolean => {
+  const p = fnNode.parent
+  if (p === undefined || !ts.isCallExpression(p)) return false
+  return NON_LOOP_CB_TAILS.has(calleeTailOf(ts, sf, p))
+}
+
+const isNonLoopCallbackNode = (ts: TsModule, sf: TsSourceFile, cur: TsNode): boolean => isAsyncFnNode(ts, cur) || (isFnBoundary(ts, cur) && isEventOrPromiseCb(ts, sf, cur))
+
+/** Return true if a setter call inside `useEffect` sits inside an event/subscription/promise/async callback rather than running synchronously on every effect tick. */
+export const isInsideNonLoopEffectCallback = (ts: TsModule, sf: TsSourceFile, node: TsNode, boundary: TsNode): boolean => {
+  let cur: TsNode | undefined = node.parent
+  while (cur !== undefined && cur !== boundary) {
+    if (isNonLoopCallbackNode(ts, sf, cur)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+const condFromAncestor = (ts: TsModule, sf: TsSourceFile, cur: TsNode, parent: TsNode): string | undefined => {
+  if (ts.isIfStatement(parent)) return parent.expression.getText(sf).trim()
+  return ts.isBlock(parent) ? findPrecedingEarlyReturnCond(ts, sf, parent, cur) : undefined
+}
+
+/** Extract any enclosing `if (...)` or preceding early-return `if (...) return` guard up to `boundary` (including across timer callbacks). */
+export const extractEffectWriteGuard = (ts: TsModule, sf: TsSourceFile, node: TsNode, boundary: TsNode): string | undefined => {
+  let cur: TsNode = node
+  while (cur !== boundary && cur.parent !== undefined) {
+    const cond = condFromAncestor(ts, sf, cur, cur.parent)
+    if (cond !== undefined) return cond
+    cur = cur.parent
+  }
+  return undefined
 }
 
 export const extractEnclosingGuard = (
@@ -175,39 +246,79 @@ export interface EffectCleanupInfo {
   readonly subReleases: number
   readonly timeoutReleases: number
   readonly intervalReleases: number
+  readonly tornDownReceivers: ReadonlySet<string>
+  readonly clearedTimeoutVars: ReadonlySet<string>
+  readonly clearedIntervalVars: ReadonlySet<string>
 }
+
+const receiverTextOf = (ts: TsModule, sf: TsSourceFile, expr: import("typescript").Expression): string | undefined =>
+  ts.isPropertyAccessExpression(expr) ? expr.expression.getText(sf).trim().replaceAll("?.", ".") : undefined
 
 /** Analyze effect cleanup return expressions, following local variable references and counting releases. */
 export const collectCleanupInfo = (ts: TsModule, sf: TsSourceFile, body: TsFnBody): EffectCleanupInfo => {
   const localDefs = new Map<string, TsNode>()
   const subscribeVars = new Set<string>()
   const returnExprs: import("typescript").Expression[] = []
+  const directReturnExprs: import("typescript").Expression[] = []
   if (ts.isBlock(body)) {
     const collectDefs = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
         localDefs.set(n.name.text, n.initializer)
         if (ts.isCallExpression(n.initializer)) {
-          const tail = n.initializer.expression.getText(sf).split(".").pop() ?? ""
-          if (tail === "subscribe" || tail === "on") subscribeVars.add(n.name.text)
+          const tail = calleeTailOf(ts, sf, n.initializer)
+          if (SUB_ACQUIRE_TAILS.has(tail)) subscribeVars.add(n.name.text)
         }
+      }
+      if (ts.isReturnStatement(n) && n.expression !== undefined) {
+        returnExprs.push(n.expression)
+        directReturnExprs.push(n.expression)
       }
       if (isFnBoundary(ts, n)) return
       ts.forEachChild(n, collectDefs)
     }
-    for (const stmt of body.statements) {
-      collectDefs(stmt)
-      if (ts.isReturnStatement(stmt) && stmt.expression !== undefined) returnExprs.push(stmt.expression)
-    }
+    for (const stmt of body.statements) collectDefs(stmt)
   }
   let hasCancelFlagSet = false
   let hasAbort = false
   let subReleases = 0
   let timeoutReleases = 0
   let intervalReleases = 0
+  const tornDownReceivers = new Set<string>()
+  const clearedTimeoutVars = new Set<string>()
+  const clearedIntervalVars = new Set<string>()
   const visitedDefs = new Set<string>()
+
+  for (const expr of directReturnExprs) {
+    const unwrapped = ts.isParenthesizedExpression(expr) ? expr.expression : expr
+    if (ts.isCallExpression(unwrapped) && SUB_ACQUIRE_TAILS.has(calleeTailOf(ts, sf, unwrapped))) {
+      subReleases += 1
+    }
+  }
+
+  const isForLoopNode = (n: TsNode): boolean => ts.isForOfStatement(n) || ts.isForInStatement(n) || ts.isForStatement(n)
+  const isForEachCall = (n: TsNode): boolean => ts.isCallExpression(n) && calleeTailOf(ts, sf, n) === "forEach"
+  const isLoopOrForEachNode = (n: TsNode): boolean => isForLoopNode(n) || isForEachCall(n)
+  const isInLoopOrForEach = (n: TsNode): boolean => {
+    let cur: TsNode | undefined = n.parent
+    while (cur !== undefined && cur !== body) {
+      if (isLoopOrForEachNode(cur)) return true
+      cur = cur.parent
+    }
+    return false
+  }
+
+  const releaseDelta = (n: TsNode): number => (isInLoopOrForEach(n) ? 1000 : 1)
 
   const inspectCleanupNode = (n: TsNode): void => {
     if (ts.isIdentifier(n)) {
+      if (n.text === "clearTimeout" || n.text === "cancelAnimationFrame") {
+        timeoutReleases += releaseDelta(n)
+        return
+      }
+      if (n.text === "clearInterval") {
+        intervalReleases += releaseDelta(n)
+        return
+      }
       const def = localDefs.get(n.text)
       if (def !== undefined && !visitedDefs.has(n.text)) {
         visitedDefs.add(n.text)
@@ -223,13 +334,21 @@ export const collectCleanupInfo = (ts: TsModule, sf: TsSourceFile, body: TsFnBod
       if (ALIVE_TRUE_RE.test(name) && rhs === ts.SyntaxKind.FalseKeyword) hasCancelFlagSet = true
     }
     if (ts.isCallExpression(n)) {
-      const callee = n.expression.getText(sf)
-      const tail = callee.split(".").pop() ?? ""
+      const tail = calleeTailOf(ts, sf, n)
       if (tail === "abort") hasAbort = true
-      else if (tail === "removeEventListener" || tail === "unsubscribe" || tail === "off" || tail === "unsub") subReleases += 1
-      else if (tail === "clearTimeout") timeoutReleases += 1
-      else if (tail === "clearInterval") intervalReleases += 1
-      else if (ts.isIdentifier(n.expression) && subscribeVars.has(n.expression.text)) subReleases += 1
+      else if (SUB_RELEASE_TAILS.has(tail)) {
+        subReleases += releaseDelta(n)
+        if (TEARDOWN_RECEIVER_TAILS.has(tail)) {
+          const rcv = receiverTextOf(ts, sf, n.expression)
+          if (rcv !== undefined) tornDownReceivers.add(rcv)
+        }
+      } else if (tail === "clearTimeout" || tail === "cancelAnimationFrame") {
+        timeoutReleases += releaseDelta(n)
+        if (n.arguments[0] !== undefined && ts.isIdentifier(n.arguments[0])) clearedTimeoutVars.add(n.arguments[0].text)
+      } else if (tail === "clearInterval") {
+        intervalReleases += releaseDelta(n)
+        if (n.arguments[0] !== undefined && ts.isIdentifier(n.arguments[0])) clearedIntervalVars.add(n.arguments[0].text)
+      } else if (ts.isIdentifier(n.expression) && subscribeVars.has(n.expression.text)) subReleases += 1
       else if (ts.isIdentifier(n.expression) && localDefs.has(n.expression.text) && !visitedDefs.has(n.expression.text)) {
         visitedDefs.add(n.expression.text)
         inspectCleanupNode(localDefs.get(n.expression.text)!)
@@ -240,5 +359,15 @@ export const collectCleanupInfo = (ts: TsModule, sf: TsSourceFile, body: TsFnBod
     ts.forEachChild(n, inspectCleanupNode)
   }
   for (const expr of returnExprs) inspectCleanupNode(expr)
-  return { hasCleanupReturn: returnExprs.length > 0, hasCancelFlagSet, hasAbort, subReleases, timeoutReleases, intervalReleases }
+  return {
+    hasCleanupReturn: returnExprs.length > 0,
+    hasCancelFlagSet,
+    hasAbort,
+    subReleases,
+    timeoutReleases,
+    intervalReleases,
+    tornDownReceivers,
+    clearedTimeoutVars,
+    clearedIntervalVars,
+  }
 }

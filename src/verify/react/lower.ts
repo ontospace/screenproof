@@ -13,7 +13,7 @@ import {
   type TsParam,
   type TsSourceFile,
 } from "./lower-effects"
-import { getCalleeText, isConditionalAncestor, KNOWN_BUILTIN_HOOKS, loadTs, normalizeHookName } from "./lower-helpers"
+import { getCalleeText, isConditionalAncestor, isIdempotentLatestRefSync, isRefLazyInitWrite, KNOWN_BUILTIN_HOOKS, loadTs, normalizeHookName } from "./lower-helpers"
 import type { EffectHookInfo, HookSummary, JsxElementInfo, LoweredReactComponent, LoweredReactModule, ReactEffectKind, SetterCallInfo, SyncStoreInfo } from "./types"
 
 interface HelperMeta {
@@ -21,6 +21,41 @@ interface HelperMeta {
   readonly params: readonly string[]
   readonly callsHooks: readonly string[]
   readonly mutatesRefParams: readonly string[]
+}
+
+const DIRECT_HOOK_RE = /^use[A-Z][A-Za-z0-9_]*$/
+
+const isFnDef = (ts: TsModule, n: TsNode): n is import("typescript").ArrowFunction | import("typescript").FunctionExpression | import("typescript").FunctionDeclaration =>
+  ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n)
+
+const isShadowingFn = (ts: TsModule, n: TsNode, stateName: string): boolean => {
+  if (!isFnDef(ts, n)) return false
+  const inner = new Set<string>()
+  for (const p of n.parameters) collectPatternNames(ts, p.name, inner)
+  return inner.has(stateName)
+}
+
+const isPropAccessName = (ts: TsModule, n: TsNode, p: TsNode): boolean => ts.isPropertyAccessExpression(p) && p.name === n
+const isObjKeyName = (ts: TsModule, n: TsNode, p: TsNode): boolean => (ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p)) && p.name === n
+const isMemberOrKeyIdent = (ts: TsModule, n: TsNode): boolean => n.parent !== undefined && (isPropAccessName(ts, n, n.parent) || isObjKeyName(ts, n, n.parent))
+
+const isFreeStateIdent = (ts: TsModule, n: TsNode, stateName: string): boolean => ts.isIdentifier(n) && n.text === stateName && !isMemberOrKeyIdent(ts, n)
+
+const argReferencesState = (ts: TsModule, root: TsNode | undefined, stateName: string): boolean => {
+  if (root === undefined) return false
+  let found = false
+  const visit = (n: TsNode): void => {
+    if (found || isShadowingFn(ts, n, stateName)) return
+    if (isFreeStateIdent(ts, n, stateName)) found = true
+    else ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return found
+}
+
+const collectLoopBindingNames = (ts: TsModule, init: import("typescript").ForInitializer | undefined, out: Set<string>): void => {
+  if (init === undefined || !ts.isVariableDeclarationList(init)) return
+  for (const d of init.declarations) collectPatternNames(ts, d.name, out)
 }
 
 const analyzeHelpers = (ts: TsModule, sf: TsSourceFile): ReadonlyMap<string, HelperMeta> => {
@@ -33,7 +68,7 @@ const analyzeHelpers = (ts: TsModule, sf: TsSourceFile): ReadonlyMap<string, Hel
     const visit = (n: TsNode): void => {
       if (ts.isCallExpression(n)) {
         const callee = normalizeHookName(getCalleeText(ts, sf, n.expression))
-        if (/^use[A-Z]/.test(callee)) callsHooks.push(callee)
+        if (DIRECT_HOOK_RE.test(callee)) callsHooks.push(callee)
       }
       if (
         paramSet.size > 0 &&
@@ -63,15 +98,14 @@ const analyzeHelpers = (ts: TsModule, sf: TsSourceFile): ReadonlyMap<string, Hel
   return helpers
 }
 
+const isAnyJsxNode = (ts: TsModule, n: TsNode): boolean => ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)
+
 const hasJsxNode = (ts: TsModule, node: TsNode): boolean => {
   let found = false
   const visit = (n: TsNode): void => {
     if (found) return
-    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
-      found = true
-      return
-    }
-    ts.forEachChild(n, visit)
+    if (isAnyJsxNode(ts, n)) found = true
+    else ts.forEachChild(n, visit)
   }
   visit(node)
   return found
@@ -128,14 +162,19 @@ const lowerComponent = (
   hookSummaries: Readonly<Record<string, HookSummary>>
 ): LoweredReactComponent => {
   const props: string[] = []
+  const refVars = new Set<string>()
   for (const p of params) {
     if (ts.isObjectBindingPattern(p.name)) {
-      for (const el of p.name.elements) props.push(ts.isIdentifier(el.name) ? el.name.text : el.name.getText(sf))
+      const tTxt = p.type !== undefined ? p.type.getText(sf) : ""
+      for (const el of p.name.elements) {
+        const pn = ts.isIdentifier(el.name) ? el.name.text : el.name.getText(sf)
+        props.push(pn)
+        if (new RegExp(`\\b${pn}\\??\\s*:\\s*(?:(?:React\\.)?(?:Mutable)?RefObject<|\\{\\s*current\\s*:)`).test(tTxt)) refVars.add(pn)
+      }
     } else props.push(ts.isIdentifier(p.name) ? p.name.text : p.name.getText(sf))
   }
   const stateVars = new Map<string, string>()
   const setterToState = new Map<string, string>()
-  const refVars = new Set<string>()
   const contextVars: { name: string; contextName: string; line: number }[] = []
   const effectsUsed = new Set<ReactEffectKind>()
   const hookCalls: { name: string; line: number; conditional: boolean; viaHelper?: string }[] = []
@@ -155,16 +194,6 @@ const lowerComponent = (
   const jsxElements: JsxElementInfo[] = []
   let hasDynamicChildren = false
   let hasLazyChild = false
-
-  const stateRegexCache = new Map<string, RegExp>()
-  const getStateRegex = (stateName: string): RegExp => {
-    let re = stateRegexCache.get(stateName)
-    if (re === undefined) {
-      re = new RegExp(`\\b${stateName.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`)
-      stateRegexCache.set(stateName, re)
-    }
-    return re
-  }
 
   const bindingText = (el: import("typescript").ArrayBindingElement | undefined): string | undefined => {
     if (el === undefined) return undefined
@@ -246,6 +275,18 @@ const lowerComponent = (
       ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, insideMap, true, nextShadow))
       return
     }
+    if (ts.isCatchClause(n) && n.variableDeclaration !== undefined) {
+      const nextShadow = new Set(shadowed)
+      collectPatternNames(ts, n.variableDeclaration.name, nextShadow)
+      pass2(n.block, parentJsxIdx, insideMap, inNestedFn, nextShadow)
+      return
+    }
+    if (ts.isForOfStatement(n) || ts.isForInStatement(n) || ts.isForStatement(n)) {
+      const nextShadow = new Set(shadowed)
+      collectLoopBindingNames(ts, n.initializer, nextShadow)
+      ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, insideMap, inNestedFn, nextShadow))
+      return
+    }
     if (n !== body && ts.isBlock(n)) {
       let nextShadow: Set<string> | undefined
       for (const stmt of n.statements) {
@@ -278,7 +319,7 @@ const lowerComponent = (
     if (ts.isCallExpression(n)) {
       const callee = normalizeHookName(getCalleeText(ts, sf, n.expression))
       const callLine = getLine(sf, n)
-      if (/^use[A-Z]/.test(callee)) {
+      if (DIRECT_HOOK_RE.test(callee)) {
         hookCalls.push({ name: callee, line: callLine, conditional: isConditionalAncestor(ts, n, body) })
         const summary = hookSummaries[callee]
         if (summary !== undefined) {
@@ -335,7 +376,7 @@ const lowerComponent = (
         const argText = arg0 !== undefined ? arg0.getText(sf) : ""
         const isFunctional = arg0 !== undefined && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))
         const isShadowedState = shadowed.has(stateName)
-        const readsStateDirectly = !isFunctional && !isShadowedState && getStateRegex(stateName).test(argText)
+        const readsStateDirectly = !isFunctional && !isShadowedState && argReferencesState(ts, arg0, stateName)
         const deltaStep = readsStateDirectly ? extractDeltaStep(argText, stateName) : undefined
         setterCalls.push({
           setter: callee,
@@ -351,21 +392,28 @@ const lowerComponent = (
         })
       }
       if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "map") {
-        ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, true, inNestedFn, shadowed))
+        pass2(n.expression, parentJsxIdx, false, inNestedFn, shadowed)
+        for (const arg of n.arguments) pass2(arg, parentJsxIdx, true, inNestedFn, shadowed)
         return
       }
       if (callee === "React.lazy" || callee === "lazy") hasLazyChild = true
+    }
+    if (insideMap && ts.isObjectLiteralExpression(n)) {
+      ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, false, inNestedFn, shadowed))
+      return
     }
     if (
       refVars.size > 0 &&
       !inNestedFn &&
       ts.isBinaryExpression(n) &&
-      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      (n.operatorToken.kind === ts.SyntaxKind.EqualsToken || n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken || n.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken) &&
       ts.isPropertyAccessExpression(n.left) &&
       n.left.name.text === "current"
     ) {
       const refName = ts.isIdentifier(n.left.expression) ? n.left.expression.text : n.left.expression.getText(sf)
-      if (refVars.has(refName)) refMutationsInRender.push({ refName, line: getLine(sf, n) })
+      if (refVars.has(refName) && !isRefLazyInitWrite(ts, n, refName, body) && !isIdempotentLatestRefSync(ts, n, refName)) {
+        refMutationsInRender.push({ refName, line: getLine(sf, n) })
+      }
     }
     ts.forEachChild(n, (c) => pass2(c, parentJsxIdx, insideMap, inNestedFn, shadowed))
   }

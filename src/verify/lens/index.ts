@@ -73,7 +73,7 @@ const buildRoundTripDafny = (baseDfy: string, v1Type: string, v2Type: string, up
 /**
  * Verify a P31 bidirectional `(up, down)` client storage migration (`localStorage` / `IndexedDB`).
  * Lowers TS source via `lowerTypeScriptToHir` -> `emitDafnyFromHir` -> `proveDafnyWithBayleaf`
- * for `UpDownRoundTrip` and `DownUpRoundTrip`, with honest runtime fallback to `verifyEditLens`.
+ * for `UpDownRoundTrip` and `DownUpRoundTrip`, falling back to `verifyEditLens` when needed.
  */
 export const verifyStorageLensMigration = async <TV1 = Record<string, unknown>, TV2 = Record<string, unknown>>(
   spec: StorageLensMigrationSpec<TV1, TV2>

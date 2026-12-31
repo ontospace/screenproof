@@ -2,21 +2,22 @@
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import {
-  buildUpdateQueueModule,
   checkMemoComparatorZ3,
+  emitPurity,
+  emitReducer,
+  emitRenderAdj,
   failedMemberSet,
-  isKernelActive,
   isSmtActive,
   maybePushReceipt,
-  runKernelObligations,
   safeDafnyId,
-  uniqueModuleName,
+  type MemoComparatorAst,
   type MemoCompSpec,
   type PuritySpec,
   type ReducerArmSpec,
   type ReducerSpec,
   type RenderAdjSpec,
 } from "./bayleaf-lower"
+import { pushMeta, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeDeepFinding, type ReactTreeDeepOptions } from "./index"
 import * as S from "./sync-store"
 
@@ -195,14 +196,156 @@ const isBlockFalse = (ts: TsModule, body: import("typescript").Block): boolean =
 const returnsConstFalse = (ts: TsModule, body: TsNode): boolean =>
   ts.isBlock(body) ? isBlockFalse(ts, body) : unwrapExpr(ts, body as TsExpression).kind === ts.SyntaxKind.FalseKeyword
 
+type MemoCtx = { readonly ts: TsModule; readonly pA: string; readonly pB: string; readonly props: Set<string>; readonly strIds: Map<string, number> }
+
+const sideOfParam = (ctx: MemoCtx, id: string): string | undefined => (id === ctx.pA ? "a" : id === ctx.pB ? "b" : undefined)
+const recordPropKey = (ctx: MemoCtx, side: string, parts: readonly string[]): string => {
+  const key = parts.length > 0 ? parts.join("_") : "self"
+  ctx.props.add(key)
+  return `${side}_${key}`
+}
+const lowerPropPath = (ctx: MemoCtx, raw: TsExpression): string | undefined => {
+  const parts: string[] = []
+  let cur: TsExpression = unwrapExpr(ctx.ts, raw)
+  while (ctx.ts.isPropertyAccessExpression(cur)) {
+    parts.unshift(cur.name.text.replace(/[^A-Za-z0-9_]/g, "_"))
+    cur = unwrapExpr(ctx.ts, cur.expression)
+  }
+  const side = ctx.ts.isIdentifier(cur) ? sideOfParam(ctx, cur.text) : undefined
+  return side === undefined ? undefined : recordPropKey(ctx, side, parts)
+}
+const internMemoStr = (strIds: Map<string, number>, text: string): string => {
+  const cur = strIds.get(text)
+  if (cur !== undefined) return String(cur)
+  const id = strIds.size + 1
+  strIds.set(text, id)
+  return String(id)
+}
+const fmtBoolLit = (isTrue: boolean, mode: "Bool" | "Int"): string => (mode === "Bool" ? String(isTrue) : isTrue ? "1" : "0")
+const boolLitSmt = (ts: TsModule, kind: TsKind, mode: "Bool" | "Int"): string | undefined =>
+  kind === ts.SyntaxKind.TrueKeyword ? fmtBoolLit(true, mode) : kind === ts.SyntaxKind.FalseKeyword ? fmtBoolLit(false, mode) : undefined
+const intLitSmt = (text: string): string | undefined => {
+  const n = Number(text)
+  return Number.isInteger(n) ? (n < 0 ? `(- ${-n})` : String(n)) : undefined
+}
+const isStrLitMemo = (ts: TsModule, e: TsExpression): e is import("typescript").StringLiteralLike => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)
+const lowerMemoIntLit = (ctx: MemoCtx, e: TsExpression): string | undefined =>
+  ctx.ts.isNumericLiteral(e) ? intLitSmt(e.text) : isStrLitMemo(ctx.ts, e) ? internMemoStr(ctx.strIds, e.text) : undefined
+const lowerMemoLit = (ctx: MemoCtx, e: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  const b = boolLitSmt(ctx.ts, e.kind, mode)
+  return b !== undefined ? b : mode === "Int" ? lowerMemoIntLit(ctx, e) : undefined
+}
+const memoCmpOp = (ts: TsModule, k: TsKind): string | undefined => {
+  const tbl: Partial<Record<TsKind, string>> = {
+    [ts.SyntaxKind.EqualsEqualsEqualsToken]: "=",
+    [ts.SyntaxKind.EqualsEqualsToken]: "=",
+    [ts.SyntaxKind.ExclamationEqualsEqualsToken]: "distinct",
+    [ts.SyntaxKind.ExclamationEqualsToken]: "distinct",
+    [ts.SyntaxKind.LessThanToken]: "<",
+    [ts.SyntaxKind.LessThanEqualsToken]: "<=",
+    [ts.SyntaxKind.GreaterThanToken]: ">",
+    [ts.SyntaxKind.GreaterThanEqualsToken]: ">=",
+  }
+  return tbl[k]
+}
+const memoBoolOp = (ts: TsModule, k: TsKind): string | undefined => (k === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : k === ts.SyntaxKind.BarBarToken ? "or" : undefined)
+const memoArithOp = (ts: TsModule, k: TsKind): string | undefined => (k === ts.SyntaxKind.PlusToken ? "+" : k === ts.SyntaxKind.MinusToken ? "-" : undefined)
+const lowerMemoBinPair = (ctx: MemoCtx, l: TsExpression, r: TsExpression, op: string, inMode: "Bool" | "Int"): string | undefined => {
+  const ls = lowerMemoExpr(ctx, l, inMode),
+    rs = lowerMemoExpr(ctx, r, inMode)
+  return ls !== undefined && rs !== undefined ? `(${op} ${ls} ${rs})` : undefined
+}
+const lowerMemoBoolBin = (ctx: MemoCtx, e: import("typescript").BinaryExpression): string | undefined => {
+  const k = e.operatorToken.kind
+  const op = memoBoolOp(ctx.ts, k)
+  if (op !== undefined) return lowerMemoBinPair(ctx, e.left, e.right, op, "Bool")
+  const cmp = memoCmpOp(ctx.ts, k)
+  return cmp !== undefined ? lowerMemoBinPair(ctx, e.left, e.right, cmp, "Int") : undefined
+}
+const lowerMemoBinary = (ctx: MemoCtx, e: import("typescript").BinaryExpression, mode: "Bool" | "Int"): string | undefined => {
+  if (mode === "Bool") return lowerMemoBoolBin(ctx, e)
+  const a = memoArithOp(ctx.ts, e.operatorToken.kind)
+  return a !== undefined ? lowerMemoBinPair(ctx, e.left, e.right, a, "Int") : undefined
+}
+const lowerMemoUnary = (ctx: MemoCtx, e: import("typescript").PrefixUnaryExpression, mode: "Bool" | "Int"): string | undefined => {
+  const op = mode === "Bool" ? ([ctx.ts.SyntaxKind.ExclamationToken, "not"] as const) : ([ctx.ts.SyntaxKind.MinusToken, "-"] as const)
+  const inner = e.operator === op[0] ? lowerMemoExpr(ctx, e.operand, mode) : undefined
+  return inner === undefined ? undefined : `(${op[1]} ${inner})`
+}
+const isObjectIsCall = (ts: TsModule, e: import("typescript").CallExpression): boolean =>
+  ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "is" && ts.isIdentifier(e.expression.expression) && e.expression.expression.text === "Object"
+const lowerMemoCond = (ctx: MemoCtx, c: TsExpression, t: TsExpression, f: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  const [cs, tsS, fs] = [lowerMemoExpr(ctx, c, "Bool"), lowerMemoExpr(ctx, t, mode), lowerMemoExpr(ctx, f, mode)]
+  return cs !== undefined && tsS !== undefined && fs !== undefined ? `(ite ${cs} ${tsS} ${fs})` : undefined
+}
+const lowerMemoProp = (ctx: MemoCtx, e: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  const p = lowerPropPath(ctx, e)
+  return p === undefined ? undefined : mode === "Int" ? p : `(not (= ${p} 0))`
+}
+const isPropOrIdent = (ts: TsModule, e: TsExpression): boolean => ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)
+const lowerMemoNonLit = (ctx: MemoCtx, e: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  if (ctx.ts.isPrefixUnaryExpression(e)) return lowerMemoUnary(ctx, e, mode)
+  return isPropOrIdent(ctx.ts, e) ? lowerMemoProp(ctx, e, mode) : lowerMemoCompound(ctx, e, mode)
+}
+const lowerMemoExpr = (ctx: MemoCtx, raw: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  const e = unwrapExpr(ctx.ts, raw),
+    lit = lowerMemoLit(ctx, e, mode)
+  return lit !== undefined ? lit : lowerMemoNonLit(ctx, e, mode)
+}
+const isObjIsBoolCall = (ts: TsModule, e: TsExpression, mode: "Bool" | "Int"): e is import("typescript").CallExpression =>
+  mode === "Bool" && ts.isCallExpression(e) && e.arguments.length === 2 && isObjectIsCall(ts, e)
+const lowerMemoCompound = (ctx: MemoCtx, e: TsExpression, mode: "Bool" | "Int"): string | undefined => {
+  if (isObjIsBoolCall(ctx.ts, e, mode)) return lowerMemoBinPair(ctx, e.arguments[0]!, e.arguments[1]!, "=", "Int")
+  if (ctx.ts.isConditionalExpression(e)) return lowerMemoCond(ctx, e.condition, e.whenTrue, e.whenFalse, mode)
+  return ctx.ts.isBinaryExpression(e) ? lowerMemoBinary(ctx, e, mode) : undefined
+}
+const isSimpleIfReturn = (
+  ts: TsModule,
+  s: import("typescript").Statement
+): s is import("typescript").IfStatement & { readonly thenStatement: import("typescript").ReturnStatement } =>
+  ts.isIfStatement(s) && s.elseStatement === undefined && ts.isReturnStatement(s.thenStatement) && s.thenStatement.expression !== undefined
+const lowerMemoIfChain = (
+  ctx: MemoCtx,
+  s: import("typescript").IfStatement & { readonly thenStatement: import("typescript").ReturnStatement },
+  rest: string | undefined
+): string | undefined => {
+  const [c, t] = [lowerMemoExpr(ctx, s.expression, "Bool"), lowerMemoExpr(ctx, s.thenStatement.expression!, "Bool")]
+  return c !== undefined && t !== undefined && rest !== undefined ? `(ite ${c} ${t} ${rest})` : undefined
+}
+const isRetStmtWithExpr = (ts: TsModule, s: import("typescript").Statement): s is import("typescript").ReturnStatement & { readonly expression: TsExpression } =>
+  ts.isReturnStatement(s) && s.expression !== undefined
+const lowerMemoStatements = (ctx: MemoCtx, stmts: readonly import("typescript").Statement[], idx: number): string | undefined => {
+  const s = stmts[idx]
+  if (s === undefined) return undefined
+  if (isRetStmtWithExpr(ctx.ts, s)) return lowerMemoExpr(ctx, s.expression, "Bool")
+  return isSimpleIfReturn(ctx.ts, s) ? lowerMemoIfChain(ctx, s, lowerMemoStatements(ctx, stmts, idx + 1)) : undefined
+}
+const isIdentParam = (
+  ts: TsModule,
+  p: import("typescript").ParameterDeclaration | undefined
+): p is import("typescript").ParameterDeclaration & { readonly name: import("typescript").Identifier } => p !== undefined && ts.isIdentifier(p.name)
+const pairIdentNames = (ts: TsModule, fn: FnNode): readonly [string, string] | undefined =>
+  isIdentParam(ts, fn.parameters[0]) && isIdentParam(ts, fn.parameters[1]) ? [fn.parameters[0].name.text, fn.parameters[1].name.text] : undefined
+const finalizeMemoAst = (ctx: MemoCtx, body: string | undefined): MemoComparatorAst | undefined =>
+  body !== undefined && ctx.props.size > 0 ? { props: [...ctx.props].sort(), body, logic: "QF_LIA" } : undefined
+/** Lower a 2-arg `React.memo` comparator AST `(prev, next) => ...` into a Z3 `QF_LIA` boolean formula. */
+export const lowerMemoComparatorToSmt = (ts: TsModule, fn: FnNode): MemoComparatorAst | undefined => {
+  const names = fn.body !== undefined ? pairIdentNames(ts, fn) : undefined
+  if (names === undefined) return undefined
+  const ctx: MemoCtx = { ts, pA: names[0], pB: names[1], props: new Set(), strIds: new Map() }
+  return finalizeMemoAst(ctx, ts.isBlock(fn.body!) ? lowerMemoStatements(ctx, fn.body.statements, 0) : lowerMemoExpr(ctx, fn.body as TsExpression, "Bool"))
+}
+
 const recordMemoOb = (ts: TsModule, sf: TsSourceFile, call: CallExpr, fns: ReadonlyMap<string, FnNode>, obs: BailoutObs): void => {
   const fn = resolveFnArg(ts, call.arguments[1], fns)
   if (fn?.body === undefined) return
+  const lowered = lowerMemoComparatorToSmt(ts, fn)
   obs.memos.push({
     constTrue: returnsConstTrue(ts, fn.body),
     constFalse: returnsConstFalse(ts, fn.body),
     unsafeNested: findUnsafeNestedRead(ts, fn.body, collectParamNames(ts, fn)) !== undefined,
     symmetric: true,
+    ...(lowered !== undefined ? { lowered, exprSig: `${lowered.props.join(",")}:${lowered.body}` } : {}),
   })
 }
 
@@ -241,53 +384,76 @@ const collectBailoutObs = (ts: TsModule, sf: TsSourceFile, file: string, finding
   return obs
 }
 
-const applyReducerRefutations = (file: string, failed: ReadonlySet<string>, obs: BailoutObs, out: ReactTreeDeepFinding[]): void => {
-  obs.redMeta.forEach((m, id) => {
-    if (!failed.has(id) || out.some((f) => f.file === file && f.code === "react-reducer-inplace-mutation-bailout")) return
-    out.push({
-      code: "react-reducer-inplace-mutation-bailout",
-      severity: "error",
-      check: "identity-leak",
-      component: m.label,
-      file,
-      line: m.line,
-      level: "smt-proved",
-      message: `\`${m.label}\` mutates state in place and returns the same reference on arm \`${m.arm}\`, so React skips the re-render.`,
-      counterexample: `Dispatch arm \`${m.arm}\` -> in-place mutation returns same Ref(id) -> ShouldBailout is true -> UI stays stale.`,
-    })
+export interface BailoutBatchAcc {
+  readonly redMeta: Map<string, { readonly file: string; readonly label: string; readonly line: number; readonly arm: string }[]>
+  readonly memos: Map<string, MemoCompSpec>
+  readonly matched: Set<string>
+}
+
+const reducerSig = (r: ReducerSpec): string => {
+  const arms = r.arms.length > 0 ? r.arms : [{ label: "default", changesState: false, returnsSameRef: true, mutatesInPlace: false }]
+  return `reducer:${arms.map((a) => `${a.changesState ? 1 : 0}${a.returnsSameRef ? 1 : 0}${a.mutatesInPlace ? 1 : 0}`).join("")}`
+}
+
+const memoSig = (m: MemoCompSpec): string => `${Number(m.constTrue)}${Number(m.constFalse)}${Number(m.unsafeNested)}${Number(m.symmetric)}:${m.exprSig ?? ""}`
+
+const enqueueOneReducer = (file: string, r: ReducerSpec, obs: BailoutObs, kb: ReturnType<SharedKernelBatch["forKernel"]>, acc: BailoutBatchAcc): void => {
+  const id = kb.add(reducerSig(r), "ReducerBailout", (lid) => emitReducer({ ...r, id: lid }))
+  const m = obs.redMeta.get(r.id)
+  if (m !== undefined) pushMeta(acc.redMeta, id, { file, ...m })
+}
+
+const enqueueBailoutLeaves = (obs: BailoutObs, kb: ReturnType<SharedKernelBatch["forKernel"]>, acc: BailoutBatchAcc): void => {
+  obs.adjustments.forEach((a) => kb.add(`renderAdj:${Number(a.guarded)}`, "RenderAdj", (lid) => emitRenderAdj({ ...a, id: lid })))
+  obs.purities.forEach((p) => kb.add(`purity:${Number(p.impure)}`, "Purity", (lid) => emitPurity({ ...p, id: lid })))
+  obs.memos.forEach((m) => acc.memos.set(memoSig(m), m))
+}
+
+export const enqueueBailoutObs = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  file: string,
+  findings: readonly ReactTreeDeepFinding[],
+  batch: SharedKernelBatch,
+  acc: BailoutBatchAcc
+): void => {
+  const obs = collectBailoutObs(ts, sf, file, findings)
+  const kb = batch.forKernel("react/UpdateQueue")
+  obs.reducers.forEach((r) => enqueueOneReducer(file, r, obs, kb, acc))
+  enqueueBailoutLeaves(obs, kb, acc)
+  acc.matched.add(file)
+}
+
+const emitOneReducerRefutation = (m: { readonly file: string; readonly label: string; readonly line: number; readonly arm: string }, out: ReactTreeDeepFinding[]): void => {
+  if (out.some((f) => f.file === m.file && f.code === "react-reducer-inplace-mutation-bailout")) return
+  out.push({
+    code: "react-reducer-inplace-mutation-bailout",
+    severity: "error",
+    check: "identity-leak",
+    component: m.label,
+    file: m.file,
+    line: m.line,
+    level: "smt-proved",
+    message: `\`${m.label}\` mutates state in place and returns the same reference on arm \`${m.arm}\`, so React skips the re-render.`,
+    counterexample: `Dispatch arm \`${m.arm}\` -> in-place mutation returns same Ref(id) -> ShouldBailout is true -> UI stays stale.`,
   })
 }
 
-const runUpdateQ = async (file: string, modName: string, obs: BailoutObs, opts: ReactTreeDeepOptions, out: ReactTreeDeepFinding[], receipts: EngineReceipt[]): Promise<boolean> => {
-  const src = buildUpdateQueueModule(modName, obs)
-  if (src === undefined) return false
-  const res = await runKernelObligations("react/UpdateQueue", modName, src, file, opts)
-  maybePushReceipt(receipts, res.receipt)
-  if (res.status === "refuted") applyReducerRefutations(file, failedMemberSet(res), obs, out)
-  return isKernelActive(res)
+export const applyBatchedReducerRefutations = (failed: ReadonlySet<string>, acc: BailoutBatchAcc, out: ReactTreeDeepFinding[]): void => {
+  acc.redMeta.forEach((metas, id) => {
+    if (!failed.has(id)) return
+    for (const m of metas) emitOneReducerRefutation(m, out)
+  })
 }
 
-const runMemoZ3Batch = async (modName: string, memos: readonly MemoCompSpec[], opts: ReactTreeDeepOptions, receipts: EngineReceipt[]): Promise<boolean> => {
+export const runDedupMemoZ3 = async (memos: ReadonlyMap<string, MemoCompSpec>, opts: ReactTreeDeepOptions, receipts: EngineReceipt[]): Promise<boolean> => {
+  const results = await Promise.all([...memos.entries()].map(([sig, memo]) => checkMemoComparatorZ3(memo, `screenproof/react-memo/${sig}`, opts)))
   let active = false
-  for (const memo of memos) {
-    const zr = await checkMemoComparatorZ3(memo, `screenproof/react-memo/${modName}`, opts)
+  for (const zr of results) {
     maybePushReceipt(receipts, zr.receipt)
     active = active || isSmtActive(zr)
   }
   return active
 }
 
-export const runBailoutKernel = async (
-  ts: TsModule,
-  sf: TsSourceFile,
-  file: string,
-  opts: ReactTreeDeepOptions,
-  out: ReactTreeDeepFinding[],
-  receipts: EngineReceipt[]
-): Promise<boolean> => {
-  const obs = collectBailoutObs(ts, sf, file, out)
-  const modName = uniqueModuleName("UserUpdateQ", file)
-  const qActive = await runUpdateQ(file, modName, obs, opts, out, receipts)
-  const mActive = await runMemoZ3Batch(modName, obs.memos, opts, receipts)
-  return qActive || mActive
-}
+export { failedMemberSet }

@@ -2,6 +2,7 @@
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
 import { findRuleById } from "./catalog"
 import { getCliVersion } from "./cli-args"
+import { parseFindingLocation } from "./format"
 
 export interface SarifLocation {
   readonly physicalLocation: {
@@ -68,15 +69,11 @@ export interface SarifLog {
 const SARIF_SCHEMA = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
 
 const parseSarifLocation = (raw: string): { readonly uri: string; readonly line?: number; readonly col?: number } => {
-  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(raw)
-  if (!m) return { uri: raw.replaceAll("\\", "/") }
-  const uri = (m[1] ?? raw).replaceAll("\\", "/")
-  const line = Number(m[2])
-  const col = m[3] !== undefined ? Number(m[3]) : undefined
+  const parsed = parseFindingLocation(raw)
   return {
-    uri,
-    ...(Number.isInteger(line) && line >= 1 ? { line } : {}),
-    ...(col !== undefined && Number.isInteger(col) && col >= 1 ? { col } : {}),
+    uri: parsed.file.replaceAll("\\", "/"),
+    ...(parsed.line !== undefined ? { line: parsed.line } : {}),
+    ...(parsed.col !== undefined ? { col: parsed.col } : {}),
   }
 }
 

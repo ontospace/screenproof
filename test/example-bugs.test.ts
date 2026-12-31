@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { delimiter, join, resolve } from "node:path"
+import { getFrameworkPlugin, registerFrameworkPlugin, solidFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks"
 import type { VerificationReceipt } from "../src/receipt"
 import { findBayleafBinary, findZ3Binary } from "../src/verify/core"
 
@@ -17,7 +18,7 @@ const hasZ3 = findZ3Binary() !== undefined
 const findBy = (receipt: VerificationReceipt, prefix: string, code: string) => receipt.findings.find((f) => f.location.startsWith(prefix) && f.code === code)
 
 describe("example-bugs showcase", () => {
-  test("catches curated un-lintable bugs across React, Expo, Effect, Exact, and TypeScript", () => {
+  test("catches curated un-lintable bugs across all frameworks and TypeScript", () => {
     const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
@@ -59,6 +60,49 @@ describe("example-bugs showcase", () => {
       expect(tabs?.counterexample).not.toContain("DafnyDt!")
     }
 
+    // Vue 3 (SFC reactivity loss, impure computed, async tracking/race, Pinia store + watch cycle)
+    expect(findBy(receipt, "vue/WatchAsyncLeak.vue", "vue/reactive-destructure-loss")).toBeDefined()
+    expect(findBy(receipt, "vue/WatchAsyncLeak.vue", "vue/computed-impure-write")).toBeDefined()
+    expect(findBy(receipt, "vue/WatchAsyncLeak.vue", "vue/watch-effect-async-tracking-loss")).toBeDefined()
+    expect(findBy(receipt, "vue/WatchAsyncLeak.vue", "vue/watch-async-stale-race")).toBeDefined()
+    expect(findBy(receipt, "vue/WatchAsyncLeak.vue", "vue/watch-cycle-divergence")).toBeDefined()
+    expect(findBy(receipt, "vue/ReactiveStoreLoop.vue", "vue/reactive-destructure-loss")).toBeDefined()
+    expect(findBy(receipt, "vue/ReactiveStoreLoop.vue", "vue/watch-cycle-divergence")).toBeDefined()
+
+    // Svelte 5 (effect state cycle, raw state in-place mutation, impure derived, async tracking loss)
+    expect(findBy(receipt, "svelte/EffectCycle.svelte", "svelte/effect-state-cycle")).toBeDefined()
+    expect(findBy(receipt, "svelte/RawStateBailout.svelte", "svelte/state-raw-inplace-mutation")).toBeDefined()
+    expect(findBy(receipt, "svelte/RawStateBailout.svelte", "svelte/derived-impure-write")).toBeDefined()
+    expect(findBy(receipt, "svelte/RawStateBailout.svelte", "svelte/effect-async-tracking-loss")).toBeDefined()
+
+    // SolidJS (props destructuring, impure memo, async owner loss, missing cleanup)
+    expect(findBy(receipt, "solid/SignalDestructure.tsx", "solid/props-destructure-reactivity-loss")).toBeDefined()
+    expect(findBy(receipt, "solid/AsyncOwnerRace.tsx", "solid/memo-impure-write")).toBeDefined()
+    expect(findBy(receipt, "solid/AsyncOwnerRace.tsx", "solid/async-owner-loss")).toBeDefined()
+    expect(findBy(receipt, "solid/AsyncOwnerRace.tsx", "solid/effect-missing-cleanup")).toBeDefined()
+
+    // Angular (subscription leak, OnPush mutation bailout, impure computed, effect signal cycle)
+    expect(findBy(receipt, "angular/LeakedSubscription.ts", "angular/subscription-lifecycle-leak")).toBeDefined()
+    expect(findBy(receipt, "angular/OnPushSignalCycle.ts", "angular/onpush-inplace-mutation-bailout")).toBeDefined()
+    expect(findBy(receipt, "angular/OnPushSignalCycle.ts", "angular/computed-impure-write")).toBeDefined()
+    expect(findBy(receipt, "angular/OnPushSignalCycle.ts", "angular/effect-signal-cycle")).toBeDefined()
+
+    // Next.js Server (cache tenant isolation, swallowed redirect)
+    expect(findBy(receipt, "nextjs/UncachedTenantLeak.ts", "nextjs/cache-tenant-isolation")).toBeDefined()
+    expect(findBy(receipt, "nextjs/SwallowedRedirect.ts", "nextjs/redirect-swallowed")).toBeDefined()
+
+    // HTTP Server (double response, SSRF allowlist bypass)
+    expect(findBy(receipt, "http/DoubleSendRoute.ts", "http/double-response")).toBeDefined()
+    expect(findBy(receipt, "http/SsrfAllowlistBypass.ts", "http/ssrf-url-bypass")).toBeDefined()
+
+    // Database & Workflows (TOCTOU double-spend, leaked manual transaction)
+    expect(findBy(receipt, "db/DoubleSpendCheckout.ts", "db/toctou-double-spend")).toBeDefined()
+    expect(findBy(receipt, "db/LeakedTransaction.ts", "db/transaction-leak")).toBeDefined()
+
+    // Prisma ORM (transaction client escape, unscoped tenant delete)
+    expect(findBy(receipt, "prisma/TxClientEscape.ts", "prisma/tx-client-escape")).toBeDefined()
+    expect(findBy(receipt, "prisma/UnscopedTenantDelete.ts", "prisma/tenant-scope-missing")).toBeDefined()
+
     // TypeScript (DFA origin synthesis, tenant purge, resource typestate, symbolic CSS)
     const origin = findBy(receipt, "typescript/OriginBridge.ts", "core/postmessage-sandbox")
     expect(origin?.counterexample).toContain("https://app.example.com.attacker.test")
@@ -69,6 +113,24 @@ describe("example-bugs showcase", () => {
 
     if (hasZ3) {
       expect(findBy(receipt, "typescript/ResponsiveHeader.tsx", "deep/systems/css-stacking-context-occlusion")?.counterexample).toContain("vw=")
+    }
+  }, 25_000)
+
+  test("catches SolidJS example bugs via solidFrameworkPlugin", async () => {
+    // Note: src/frameworks/solid/plugin.ts filters by ctx.enabledRuleIds, which CLI commands-verify.ts
+    // populates only from ALL_BUILTIN_PLUGINS rather than framework plugins; verify directly here.
+    const paths = ["example-bugs/solid/SignalDestructure.tsx", "example-bugs/solid/AsyncOwnerRace.tsx"]
+    const codeFiles = paths.map((path) => ({ path, code: readFileSync(join(ROOT, path), "utf8") }))
+    const wasRegistered = getFrameworkPlugin(solidFrameworkPlugin.id) !== undefined
+    if (!wasRegistered) registerFrameworkPlugin(solidFrameworkPlugin)
+    try {
+      const out = await solidFrameworkPlugin.verify({ codeFiles, tsxFiles: codeFiles, allProjectPaths: paths })
+      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/SignalDestructure.tsx") && f.code === "solid/props-destructure-reactivity-loss")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/memo-impure-write")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/async-owner-loss")).toBeDefined()
+      expect(out.findings.find((f) => f.location.startsWith("example-bugs/solid/AsyncOwnerRace.tsx") && f.code === "solid/effect-missing-cleanup")).toBeDefined()
+    } finally {
+      if (!wasRegistered) unregisterFrameworkPlugin(solidFrameworkPlugin.id)
     }
   }, 25_000)
 

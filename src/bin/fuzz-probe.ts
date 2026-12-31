@@ -37,8 +37,13 @@ export interface AutoFuzzAuditResult {
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
+const hasGenCue = (source: string): boolean => source.includes("messageGenerators") || source.includes("generateMessage") || source.includes("sampleMessages")
+
+const hasFuzzCues = (source: string): boolean => source.includes("export") && source.includes("init") && source.includes("update") && hasGenCue(source)
+
 /** Fast regex gate checking whether source text exports `init`, `update`, and a message generator source. */
-export const isFuzzableMachineSource = (source: string): boolean => EXPORT_INIT_RE.test(source) && EXPORT_UPDATE_RE.test(source) && EXPORT_GEN_RE.test(source)
+export const isFuzzableMachineSource = (source: string): boolean =>
+  hasFuzzCues(source) && EXPORT_INIT_RE.test(source) && EXPORT_UPDATE_RE.test(source) && EXPORT_GEN_RE.test(source)
 
 const extractGenerators = (mod: Partial<FuzzableModule>): readonly MessageGenerator<unknown>[] | undefined => {
   if (Array.isArray(mod.messageGenerators) && mod.messageGenerators.length > 0) return mod.messageGenerators

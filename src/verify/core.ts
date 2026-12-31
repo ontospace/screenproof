@@ -173,7 +173,11 @@ export const proveUiMachineSource = async (source: string, opts: ProveUiMachineO
   const humanCe = mappedStatus === "refuted" ? findConcreteMachineCounterexample(hir) : undefined
   const fallbackCe = sanitizeSolverCounterexample(proof.counterexample)
   const cleanReason =
-    humanCe !== undefined ? humanCe.summary : mappedStatus === "refuted" ? "Invariant violation found by Bayleaf." : (sanitizeSolverCounterexample(proof.reason) ?? proof.reason)
+    humanCe !== undefined
+      ? humanCe.summary
+      : mappedStatus === "refuted"
+        ? "Invariant violation detected."
+        : (sanitizeSolverCounterexample(proof.reason) ?? (proof.reason?.trim() || `Verification ${mappedStatus}.`))
   const cleanCe = humanCe !== undefined ? humanCe.trace : fallbackCe
   return {
     ok: false,

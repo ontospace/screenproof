@@ -6,21 +6,21 @@
   </picture>
 </p>
 
-<h3 align="center">Formal verification for TypeScript UIs, powered by Bayleaf.</h3>
+<h3 align="center">Formal verification for TypeScript.</h3>
 
 <p align="center">
-  Prove invariants across React, Expo, Effect UI, Exact, and plain TypeScript with Dafny proofs, model checking, static analysis, and an optional live browser oracle.
+  Prove invariants across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript with Dafny proofs, model checking, static analysis, and an optional live browser oracle.
 </p>
 
 ## How it works
 
-Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX, state machines, routes, CSS, and async flows, checks every reachable state or range inside those models, and prints a concrete human- and agent-readable counterexample when a property fails.
+Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX, components, state machines, API handlers, database queries, CSS, and async flows, checks every reachable state or range inside those models, and prints a concrete counterexample when a property fails.
 
-- **Bayleaf proofs & framework kernels:** Compiles UI state machines straight to Dafny and verifies them with **Bayleaf**, our super-fast Dafny prover. Ships Bayleaf-verified contract kernels for **React**, **Expo**, **Effect UI**, and **Exact**, kept current by weekly conformance CI.
-- **Deep static & model-checking engines:** Runs inter-component React and React 19 contract verifiers, async/cache concurrency checks, auth/RSC/multi-tenant security analysis, symbolic CSS solving, resource typestate, financial/CRDT BMC, and jank detection.
+- **Proofs & framework kernels:** Compiles UI, server, and data-layer obligations to Dafny and verifies them with **Bayleaf**. Ships contract kernels for **12 frameworks** (**18 kernels**): **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers** (Express/Fastify/Hono/tRPC), **DB & queues** (Drizzle/SQL/locks), **Prisma**, **Effect**, and **Exact**, kept current by weekly conformance CI.
+- **Deep static & model-checking engines:** Runs inter-component React and React 19 contract verifiers, async/cache concurrency checks, auth/RSC/multi-tenant/SSRF security analysis, symbolic CSS solving, resource typestate, financial/CRDT bounded model checking, and jank detection.
 - **Optional live browser oracle:** `--crawl <url>` confirms geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page.
 
-See [Proof levels](./docs/proof-levels.md), [Deep verification](./docs/deep-verification.md), and [Framework kernels](./docs/framework-kernels.md) for what each engine proves and what stays outside its trust boundary.
+See [Engines, proof levels, and browser oracle](./docs/engines.md) and [Frameworks and verified kernels](./docs/frameworks.md) for what each engine proves and what stays outside its trust boundary.
 
 ## Install
 
@@ -30,73 +30,129 @@ bun add -d @ontoapp/screenproof
 npm install -D @ontoapp/screenproof
 ```
 
-Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`@ontoapp/bayleaf`, `react`, `react-native`, `effect`, `eslint`, `typescript`, `@anomaly/tear`) are optional peer dependencies—install only what you use.
+Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Proof solvers and TypeScript parsing are included, so you can run checks with no extra installs.
 
 ## Quick start
 
 ```sh
-bunx screenproof check src/                              # run all static, formal, deep, prove, fuzz & plugin checks
+bunx screenproof check src/                                # verify UI, server, DB, and plain TypeScript
+bunx screenproof check src/ --library                      # verify library exports, JSDoc tags, and plugins
+bunx screenproof check src/ --watch                        # re-run on save for fast local feedback
 bunx screenproof check src/ --crawl http://127.0.0.1:3000  # also run live browser checks
-bunx screenproof check src/ --fix                        # apply safe AST auto-fixes
-bunx screenproof doctor                                  # check runtime, Bayleaf, TypeScript, browser & config
+bunx screenproof check src/ --fix --diff                   # inspect and apply safe AST auto-fixes
+bunx screenproof doctor                                    # check runtime, solvers, TypeScript, browser & config
 ```
 
 Shorthand `screenproof src/` omits `check`; add `--skip deep,fuzz` or `--no-smt --no-fuzz` for faster loops. Standalone aliases (`prove`, `fuzz`, `crawl`, `diff`, `statechart`) run single stages. With npm, replace `bunx` with `npx`.
 
 ## What it catches
 
-| Area                                  | Examples                                                                                                                                                                                                                                 |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **State machines & Bayleaf proofs**   | Multi-step invariant violations, vacuous proofs, dead transitions, and framework kernel drift                                                                                                                                            |
-| **React & React 19 contracts**        | Cross-component effect ping-pong, `useSyncExternalStore` tearing, `useOptimistic` clobbers, `useReducer` bailout mutations, post-`await` transition scope loss, identity leaks, hydration mismatches, `<Activity>` & RSC boundary errors |
-| **Async concurrency, caches & tabs**  | Uncancelled `switch` races, stale responses, wholesale optimistic rollbacks, missing `AbortSignal`, double submits, IndexedDB tx auto-commit, SW chunk skew                                                                              |
-| **Security, auth & RSC**              | Spoofable `postMessage` origins, Login CSRF, IdP mix-up, PKCE leaks, WebAuthn gaps, unauthenticated `"use server"` actions, tenant-purge leaks, XS-Leaks                                                                                 |
-| **CSS, resources, billing & schemas** | Stacking-context occlusion, `fixed`-in-transform traps, `objectURL`/handle leaks, `SharedArrayBuffer` races, float currency math, lossy undo, non-commutative CRDT merges, client/server schema drift                                    |
-| **Browser jank & live DOM oracle**    | Forced reflow loops, non-composited animations, frame-budget overruns, CLS, obscured focus, horizontal overflow, low contrast, missing security headers                                                                                  |
+| Area                                 | Examples                                                                                                                                                                                 |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **React & Expo**                     | Cross-component effect ping-pong, `useSyncExternalStore` tearing, `useOptimistic` clobbers, reducer bailouts, transition scope loss, identity leaks, hydration, offline sync races       |
+| **Vue 3, Svelte 5, Solid & Angular** | Destructured `reactive()`/`props` tracking loss, post-`await` tracking/Owner loss, `$state.raw`/`OnPush` mutations, impure `computed`/`$derived`/`createMemo`, effect cycles, RxJS leaks |
+| **Next.js Server & App Router**      | Uncached tenant data leaks, swallowed `redirect()`/`notFound()` inside `try/catch`, unauthenticated `"use server"` actions, RSC boundary leaks                                           |
+| **HTTP servers & APIs**              | Double-send response paths (`ERR_HTTP_HEADERS_SENT`), SSRF allowlist bypasses, spoofable `postMessage`/CORS origins, Login CSRF, IdP mix-up, PKCE leaks, missing headers                 |
+| **Database, transactions & queues**  | TOCTOU double-spend races, leaked transactions/clients on early return or throw, non-idempotent retries, float currency math, tenant-purge leaks                                         |
+| **Effect & Exact state machines**    | Uncancelled `switch` races, stale infinite/stream pages, missing `Layer` wiring, multi-step invariant violations, vacuous proofs, dead transitions                                       |
+| **Cross-cutting TS, CSS & browser**  | Stacking-context occlusion, `fixed`-in-transform traps, `objectURL`/handle leaks, `SharedArrayBuffer` races, CRDT merges, forced reflow, CLS, obscured focus, low contrast               |
 
 ## Heisenbugs linters miss
 
-Every file below compiles cleanly and passes standard lint rules (`react-hooks/exhaustive-deps` included).
+Every example below compiles cleanly and passes standard lint rules.
 
-**React (`react/SearchPage.tsx` + `react/FilterBar.tsx`)** breaks `Object.is` bailout across two components and loops forever:
+### Cross-component render loop (React)
 
-```text
-react/FilterBar.tsx
-  error [deep/react/react-tree-ping-pong-divergence]:18 Inter-component render/effect ping-pong cycle detected across [SearchPage -> FilterBar]: fresh object/array/closure allocation breaks Object.is bailout every commit.
-```
-
-**Exact (`exact/TabSelection.ts`)** refutes a multi-step invariant in Bayleaf and prints the shortest trace:
+[SearchPage.tsx](./example-bugs/react/SearchPage.tsx) and [FilterBar.tsx](./example-bugs/react/FilterBar.tsx) allocate a fresh object on every render, breaking `Object.is` bailout across two components and looping forever.
 
 ```text
-exact/TabSelection.ts
-  error [prove/refuted] Invariant violated after message "close" (refuted by Bayleaf).
-    ┌─ trace
-    │ counterexample: Start { count: 1, selected: 0 } -> open -> { count: 2, selected: 0 } -> selectNext -> { count: 2, selected: 1 } -> close -> { count: 1, selected: 1 } (invariant violated)
-    └─
+FilterBar.tsx:18  error  deep/react/react-tree-ping-pong-divergence
+
+  Cycle: SearchPage -> FilterBar
+  Cause: fresh object, array, or closure breaks Object.is bailout every commit.
 ```
 
-**Effect UI (`effect/PaymentRuntime.ts`)** catches an uncancelled `switch` race overwriting newer state:
+### Reactivity tracking loss & watcher cycle (Vue 3 / Svelte 5)
+
+[WatchAsyncLeak.vue](./example-bugs/vue/WatchAsyncLeak.vue) drops proxy tracking on destructuring and reads reactive state after `await`; [EffectCycle.svelte](./example-bugs/svelte/EffectCycle.svelte) forms an unguarded `$effect` loop through `$derived`.
 
 ```text
-effect/PaymentRuntime.ts:save-profile
-  error [screenproof/effect-command-switch-race] Command.Service "save-profile" (switch) has a race condition: an older in-flight request can finish after a newer request and overwrite the latest state (cancel previous request on switch).
+EffectCycle.svelte  error  svelte/effect-state-cycle
+
+  Cause: $effect reads derived value "doubled" and writes source "count" without a converging guard.
 ```
 
-**Plain TypeScript (`typescript/OriginBridge.ts`)** synthesizes a spoofable origin that bypasses `includes(...)`:
+### TOCTOU double-spend checkout (DB / SQL)
+
+[DoubleSpendCheckout.ts](./example-bugs/db/DoubleSpendCheckout.ts) reads a wallet balance with `findUnique`, checks it in TypeScript, and decrements it in a separate `update` — two concurrent requests both succeed and overdraw the account.
 
 ```text
-typescript/OriginBridge.ts
-  error [core/postmessage-sandbox]:6 Origin guard accepts unauthorized origin "https://app.example.com.attacker.test".
-    ┌─ trace
-    │ counterexample: Spoofable origin: https://app.example.com.attacker.test
-    └─
+DoubleSpendCheckout.ts  error  db/toctou-double-spend
+
+  Cause: balance check and debit run outside an atomic conditional UPDATE or locked transaction.
 ```
 
-Run `bunx screenproof check example-bugs/` to reproduce all 16 bugs across React, React 19, Expo, Effect UI, Exact, and plain TypeScript (see [example-bugs/README.md](./example-bugs/README.md)).
+### SSRF allowlist bypass (HTTP)
+
+[SsrfAllowlistBypass.ts](./example-bugs/http/SsrfAllowlistBypass.ts) checks outbound URLs with `targetUrl.startsWith("https://trusted.com")`, allowing attacker-controlled hosts like `https://trusted.com.attacker.test`, and checks file paths with a prefix check that allows sibling-directory traversal.
+
+```text
+SsrfAllowlistBypass.ts  error  http/ssrf-url-bypass
+
+  Cause: allowlist check accepts unparsed URL strings.
+  Fix:   parse with new URL(), require https:, and match exact origin.
+```
+
+### Multi-step state invariant violation (Exact)
+
+[TabSelection.ts](./example-bugs/exact/TabSelection.ts) refutes a selection invariant after three valid transitions and prints the shortest counterexample trace.
+
+```text
+TabSelection.ts  error  prove/refuted
+
+  Invariant violated after message "close".
+  Start  { count: 1, selected: 0 }
+    -> open        { count: 2, selected: 0 }
+    -> selectNext  { count: 2, selected: 1 }
+    -> close       { count: 1, selected: 1 }  <- violated
+```
+
+### Uncancelled async switch race (Effect)
+
+[PaymentRuntime.ts](./example-bugs/effect/PaymentRuntime.ts) allows an older in-flight `switch` request to resolve after a newer request and overwrite fresh state.
+
+```text
+PaymentRuntime.ts:save-profile  error  screenproof/effect-command-switch-race
+
+  Mode:  switch
+  Cause: older request can finish after a newer request and overwrite state.
+  Fix:   cancel the previous request before starting the next one.
+```
+
+### Spoofable `postMessage` origin (TypeScript)
+
+[OriginBridge.ts](./example-bugs/typescript/OriginBridge.ts) checks `origin.includes(...)`, and Screenproof synthesizes a concrete attacker domain that bypasses it.
+
+```text
+OriginBridge.ts:6  error  core/postmessage-sandbox
+
+  Guard accepts unauthorized origin.
+  Counterexample: https://app.example.com.attacker.test
+```
+
+Run `bunx screenproof check example-bugs/` to reproduce every example across all 11 frameworks and plain TypeScript (see [example-bugs/README.md](./example-bugs/README.md)).
+
+## For library & framework authors
+
+- **Zero-plugin contracts:** Annotate source or `.d.ts` exports with `@screenproof-cleanup`, `@screenproof-no-destructure`, `@screenproof-pure`, or `@screenproof-invariant <expr>`.
+- **Zero-config plugins:** Ship a plugin via `"screenproof": "./dist/screenproof-plugin.js"` in `package.json` or write custom Z3/Dafny rules with `defineRule` and `definePlugin`.
+- **Framework kernels & runtime checks:** Build a `.dfy` kernel with `defineFrameworkPlugin` / `testFrameworkPlugin` and pair it with `verifyStoreContract`, `verifyReducerContract`, and `verifySignalContract` from `@ontoapp/screenproof/contracts`.
+
+See [Authoring plugins, kernels, and library contracts](./docs/authoring.md).
 
 ## Pair with ESLint or Oxlint
 
-Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor while the CLI runs Bayleaf, model checking, data-flow, and browser engines.
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor while the CLI runs proofs, model checking, data-flow, and browser engines.
 
 ```ts
 import { withScreenproof } from "@ontoapp/screenproof/eslint"
@@ -106,18 +162,20 @@ export default withScreenproof({
 })
 ```
 
-See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for ESLint 9 flat configs, Oxlint presets, and peer requirements.
+See [Integrations](./docs/integrations.md) for ESLint 9 flat configs, Oxlint presets, and peer requirements.
 
 ## Workflows & configuration
 
 ```sh
-bunx screenproof check . --changed                                    # PR loop: files modified vs HEAD
-bunx screenproof check . --staged                                     # pre-commit: staged files only
+bunx screenproof init --agents                                         # scaffold agent guidance files
+bunx screenproof init --ci                                             # scaffold CI verification workflow
+bunx screenproof check . --changed --agent                             # PR loop: changed files, compact agent output
+bunx screenproof check . --staged                                      # pre-commit: staged files only
 bunx screenproof check src/ --update-baseline screenproof.baseline.json
-bunx screenproof check src/ --baseline screenproof.baseline.json      # fail only on new findings
-bunx screenproof check src/ --fix --dry-run                           # preview safe AST auto-fixes
-bunx screenproof check src/ --format sarif > screenproof.sarif        # GitHub Code Scanning
-bunx screenproof check src/ --rule 'react/*' --rule 'deep/security/*' # filter by rule glob
+bunx screenproof check src/ --baseline screenproof.baseline.json       # fail only on new findings
+bunx screenproof check src/ --fix --diff                               # preview AST auto-fix diffs before applying
+bunx screenproof check src/ --format sarif > screenproof.sarif         # GitHub Code Scanning
+bunx screenproof check src/ --rule 'deep/concurrency/*' --rule 'http/*'
 ```
 
 Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) with `bunx screenproof init`:
@@ -132,28 +190,28 @@ Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) wi
 }
 ```
 
-For build-time hooks without runtime overlays, use `viteScreenproof`, `nextScreenproof`, or `withExpoScreenproof` from `@ontoapp/screenproof/bundler` (see [Bundler integration](./docs/bundler.md)).
+`screenproof init` writes `"$schema": "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json"` so editors resolve the schema from the published package (see [CLI, configuration, and presets](./docs/cli.md)).
+
+For build-time hooks without runtime overlays, use `viteScreenproof`, `nextScreenproof`, or `withExpoScreenproof` from `@ontoapp/screenproof/bundler` (see [Integrations](./docs/integrations.md)).
 
 ## Presets
 
-| Preset           | Default | Focus                                                      |
-| ---------------- | ------- | ---------------------------------------------------------- |
-| `recommended`    | On      | Core correctness and React rules (17 core + 7 React)       |
-| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion  |
-| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS |
-| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text   |
-| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege, grounding   |
-| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality         |
-| `all`            | Off     | Enables all 50 built-in plugin rules                       |
+| Preset           | Default | Focus                                                                          |
+| ---------------- | ------- | ------------------------------------------------------------------------------ |
+| `recommended`    | On      | Core correctness + auto-detected framework and server kernels (all 12 plugins) |
+| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                 |
+| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfiltration        |
+| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                       |
+| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege limits, grounding                |
+| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality                             |
+| `all`            | Off     | Enables all built-in plugin rules                                              |
 
-Run `screenproof rules --profile all` to list every rule across plugins, deep suites, Effect UI, Bayleaf proofs, and live browser checks.
+Run `screenproof rules --profile all` to list every rule across plugins, framework kernels, deep suites, proofs, and live browser checks.
 
 ## Docs
 
-- [Getting started](./docs/getting-started.md)
-- [CLI reference](./docs/cli-reference.md)
-- [Framework kernels](./docs/framework-kernels.md)
-- [Deep verification](./docs/deep-verification.md)
-- [Config and presets](./docs/config-and-presets.md)
-- [Bundler integration](./docs/bundler.md)
-- [CI and release](./docs/ci-and-release.md)
+- [CLI, configuration, and presets](./docs/cli.md)
+- [Frameworks and verified kernels](./docs/frameworks.md)
+- [Engines, proof levels, and browser oracle](./docs/engines.md)
+- [Authoring plugins, kernels, and library contracts](./docs/authoring.md)
+- [Integrations (ESLint/Oxlint, bundlers, CI)](./docs/integrations.md)

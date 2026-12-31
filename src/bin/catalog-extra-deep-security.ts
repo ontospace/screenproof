@@ -104,16 +104,6 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     'Require `userVerification: "required"` and check the UV bit for sensitive operations.',
   ],
   [
-    "deep/security/cross-tab-auth-resurrection",
-    "deep/security",
-    "security",
-    "error",
-    "static-ir-proved",
-    ["ast"],
-    "Logout does not broadcast invalidation across tabs",
-    "Notify other tabs via `BroadcastChannel` / `storage` event to clear session state on sign-out.",
-  ],
-  [
     "deep/security/perm/client-only-guard",
     "deep/security",
     "security",

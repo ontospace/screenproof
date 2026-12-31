@@ -1,4 +1,4 @@
-# Proving Reference (without `lsc`)
+# Proving Reference
 
 Use `screenproof prove [PATH]` or `proveUiMachineSource` from `@ontoapp/screenproof/verify`.
 
@@ -7,7 +7,7 @@ Use `screenproof prove [PATH]` or `proveUiMachineSource` from `@ontoapp/screenpr
 1. **AST to SSA-HIR** (`lowerTypeScriptToHir`). Rejects unsupported constructs with explicit reasons (fail-closed).
 2. **Dafny emission** (`emitDafnyFromHir`). Generates preservation and law lemmas directly from flat exports (`init`, `update`, `invariant`).
 3. **Vacuity check** (`checkDafnyVacuity`). Rejects tautological invariants and vacuous obligations before calling the solver.
-4. **Bayleaf proof** (`proveDafnyWithBayleaf`). Uses native `bayleaf` or WASM fallback with `VcCache` keying. Never runs `.NET Dafny` or `lsc`.
+4. **Bayleaf proof** (`proveDafnyWithBayleaf`). Uses native `bayleaf` or WASM fallback with `VcCache` keying. Never runs `.NET Dafny`.
 5. **Receipt recording.** Records a solver-backed `EngineReceipt` with `assertionCount >= 1` only when the solver returns `verified`.
 
 ## Flat-export UI machine convention

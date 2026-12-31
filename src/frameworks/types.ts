@@ -44,6 +44,7 @@ export interface FrameworkVerifyContext {
   readonly astCache?: SharedAstCache
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
+  readonly reactTreeGroup?: "a" | "b"
 }
 
 export interface FrameworkVerifyOutput {

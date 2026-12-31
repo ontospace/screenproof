@@ -11,11 +11,11 @@ import {
 } from "../src/frameworks/index"
 
 describe("framework plugins", () => {
-  test("registers all 4 built-in framework plugins and 10 kernels", () => {
+  test("registers all 12 built-in framework plugins and 18 kernels", () => {
     const ids = BUILTIN_FRAMEWORK_PLUGINS.map((p) => p.id)
-    expect(ids).toEqual(["react", "effect", "expo", "exact"])
+    expect(ids).toEqual(["react", "effect", "expo", "exact", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma"])
     expect(getFrameworkPlugins().map((p) => p.id)).toEqual(expect.arrayContaining(ids))
-    expect(getAllFrameworkKernelSpecs().length).toBe(10)
+    expect(getAllFrameworkKernelSpecs().length).toBe(18)
   })
 
   test("supports registering and running a custom framework plugin without editing core files", async () => {

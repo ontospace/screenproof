@@ -30,6 +30,8 @@ const ENTRIES: readonly BuildItem[] = [
   { entry: "src/browser/index.ts", out: "browser/index.mjs", target: "node" },
   { entry: "src/eslint/index.ts", out: "eslint/index.mjs", target: "node" },
   { entry: "src/bundler/index.ts", out: "bundler/index.mjs", target: "node" },
+  { entry: "src/frameworks/sdk.ts", out: "frameworks/sdk.mjs", target: "node" },
+  { entry: "src/contracts/index.ts", out: "contracts/index.mjs", target: "browser" },
   { entry: "src/bin/screenproof.ts", out: "bin/screenproof.mjs", target: "node", isBin: true },
 ]
 

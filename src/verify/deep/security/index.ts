@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Barrel and orchestrator for the deep security formal verification suite.
 import type tsModule from "typescript"
 import type { ProofLevel, ReceiptClaim, TrustBoundaryItem, VerificationReceipt } from "../../../receipt"
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { verifyAuthProtocol, type AuthProtocolFinding, type AuthProtocolReport } from "./auth-protocol"
 import { verifyPermissionXsLeak, type PermissionXsLeakFinding, type PermissionXsLeakReport } from "./permission-xsleak"
@@ -37,15 +37,20 @@ export interface SecurityDeepReport {
   readonly permissionXsLeak: PermissionXsLeakReport
 }
 
+const resolveSecOpts = async (options: SecurityDeepOptions): Promise<SecurityDeepOptions> => {
+  if (options.astCache !== undefined) return options
+  const ts = await loadTypeScript()
+  return ts !== undefined ? { ...options, astCache: createAstCache(ts) } : options
+}
+
 /** Run all four deep security formal verifiers and return a unified receipt-backed report. */
 export const verifySecurityDeep = async (sources: readonly SecurityDeepSource[], options: SecurityDeepOptions = {}): Promise<SecurityDeepReport> => {
-  const ts = await loadTypeScript()
-  const parsedSources = ts !== undefined ? sources.map((s) => (s.sourceFile !== undefined ? s : { ...s, sourceFile: getCachedAst(ts, options.astCache, s.path, s.code) })) : sources
+  const sharedOptions = await resolveSecOpts(options)
   const [tenantPurge, rscBoundary, authProtocol, permissionXsLeak] = await Promise.all([
-    verifyTenantPurge(parsedSources, options),
-    verifyRscBoundary(parsedSources, options),
-    verifyAuthProtocol(parsedSources, options),
-    verifyPermissionXsLeak(parsedSources, options),
+    verifyTenantPurge(sources, sharedOptions),
+    verifyRscBoundary(sources, sharedOptions),
+    verifyAuthProtocol(sources, sharedOptions),
+    verifyPermissionXsLeak(sources, sharedOptions),
   ])
 
   const findings: readonly SecurityDeepFinding[] = [...tenantPurge.findings, ...rscBoundary.findings, ...authProtocol.findings, ...permissionXsLeak.findings]

@@ -104,6 +104,8 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
       ...(opts.useSmt !== undefined ? { useSmt: opts.useSmt } : {}),
       ...(opts.smtTimeoutMs !== undefined ? { smtTimeoutMs: opts.smtTimeoutMs } : {}),
       ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     }),
     verifyEventLoop(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}), ...(opts.usesShadowDom !== undefined ? { usesShadowDom: opts.usesShadowDom } : {}) }),
     verifyPromiseGraph(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}) }),

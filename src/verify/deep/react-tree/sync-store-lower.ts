@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Shared AST, mutation, snapshot, and notification helpers for React 19 useSyncExternalStore verification.
-import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { getCachedAst, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeSourceFile } from "./index"
 
 export type FnNode = import("typescript").FunctionLikeDeclarationBase
@@ -12,6 +12,12 @@ const NOTIFY_NAME_RE = /emit|notify|publish|broadcast|dispatch|listener|subscrib
 const ALLOC_METHOD_RE = /^(?:map|filter|slice|concat|flat|flatMap|toSorted|toReversed|toSpliced)$/
 export const SUB_NAME_RE = /^(?:subscribe|unsubscribe|addListener|removeListener)$/i
 export const WRITE_METHOD_RE = /\.(?:set[A-Z]|update[A-Z]|write[A-Z]|dispatch|emit|notify|publish)\w*$/
+const DOM_REF_METHODS = new Set(["setSelectionRange", "setAttribute", "setPointerCapture", "setCustomValidity", "setRangeText"])
+const isDomRefMethod = (callee: string): boolean => {
+  const dot = callee.lastIndexOf(".")
+  return dot >= 0 && DOM_REF_METHODS.has(callee.slice(dot + 1))
+}
+const isWriteMethodCall = (callee: string): boolean => !isDomRefMethod(callee) && WRITE_METHOD_RE.test(callee)
 const ALLOC_CALL_SET = new Set(["Object.keys", "Object.values", "Object.entries", "Object.assign", "Array.from", "structuredClone"])
 export const MUTATE_METHOD_SET = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "set", "delete", "clear", "add"])
 const VOID_SUB_METHOD_SET = new Set(["addEventListener", "addListener", "add", "push"])
@@ -24,8 +30,8 @@ export const isFnExpr = (ts: TsModule, node: TsNode): node is import("typescript
 export const isFnLike = (ts: TsModule, node: TsNode): node is FnNode => isFnExpr(ts, node) || ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)
 export const isAssignOp = (ts: TsModule, kind: import("typescript").SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
 export const isFnInit = (ts: TsModule, init: TsExpression | undefined): boolean => init !== undefined && isFnExpr(ts, unwrapExpr(ts, init))
-export const getReactSourceFile = (ts: TsModule, file: ReactTreeSourceFile): TsSourceFile =>
-  file.sourceFile ?? ts.createSourceFile(file.path, file.code, ts.ScriptTarget.ES2024, true, file.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+export const getReactSourceFile = (ts: TsModule, file: ReactTreeSourceFile, astCache?: SharedAstCache): TsSourceFile =>
+  file.sourceFile ?? getCachedAst(ts, astCache, file.path, file.code)
 
 export const isUndefOrVoid = (ts: TsModule, expr: TsExpression): boolean => {
   const e = unwrapExpr(ts, expr)
@@ -249,7 +255,7 @@ export const scanMutationAndNotify = (
 const callWriteLabel = (ts: TsModule, node: TsNode, mutators: ReadonlySet<string>): string | undefined => {
   if (!ts.isCallExpression(node)) return undefined
   const callee = fastCalleeName(ts, node.expression)
-  return mutators.has(callee) || WRITE_METHOD_RE.test(callee) ? callee : undefined
+  return mutators.has(callee) || isWriteMethodCall(callee) ? callee : undefined
 }
 
 const storeWriteLabel = (ts: TsModule, node: TsNode, stateVars: ReadonlySet<string>, mutators: ReadonlySet<string>): string | undefined =>

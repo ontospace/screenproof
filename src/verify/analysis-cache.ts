@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): Whole-snapshot cross-run analysis cache for screenproof check with fast stat-based keys and atomic disk writes.
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { threadId } from "node:worker_threads"
 import type { ScreenproofConfig } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { Statechart } from "../statechart/types"
@@ -96,6 +97,7 @@ export const computeAnalysisCacheKey = (input: AnalysisCacheKeyInput): string =>
   hash.update(resolve(input.rootDir)).update("\0")
   hash.update(input.profile).update("\0")
   hash.update(input.entry ?? "").update("\0")
+  if (input.entry !== undefined) hashFileRef(hash, input.entry, resolve(input.rootDir, input.entry), nowMs)
   hash.update(String(input.runs ?? "")).update("\0")
   hash.update(String(input.seed ?? "")).update("\0")
   hash.update(input.twice ? "1" : "0").update("\0")
@@ -153,7 +155,8 @@ export const writeAnalysisCache = (cacheDir: string, key: string, entry: Omit<An
   try {
     mkdirSync(cacheDir, { recursive: true })
     const target = join(cacheDir, `${key}.json`)
-    const tmp = join(cacheDir, `.${key}.${process.pid}.${Date.now()}.tmp`)
+    const nonce = randomBytes(4).toString("hex")
+    const tmp = join(cacheDir, `.${key}.${process.pid}.${threadId}.${Date.now()}.${nonce}.tmp`)
     const payload: AnalysisCacheEntry = { version: 1, ...entry, cachedAtMs: Date.now() }
     writeFileSync(tmp, JSON.stringify(payload), "utf8")
     renameSync(tmp, target)

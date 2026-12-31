@@ -1,9 +1,133 @@
 // lemmascript-exempt(io-adapter): Local container tracking and scoped state-restore helpers for P23 prototype pollution analysis.
 
 import { unwrapExpr } from "../ast-utils"
-import { DANGEROUS_KEY_SET, isSafeArrayOrMapType } from "./guards"
+import { DANGEROUS_KEY_SET, isNumericTypeNode, isSafeArrayOrMapType } from "./guards"
 
 export { unwrapExpr }
+
+export const getInterfaceNumericProps = (
+  ts: typeof import("typescript"),
+  sf: import("typescript").SourceFile,
+  members: import("typescript").NodeArray<import("typescript").TypeElement>
+): Set<string> => {
+  const nums = members.filter((m): m is import("typescript").PropertySignature => ts.isPropertySignature(m) && isNumericTypeNode(ts, m.type))
+  return new Set(nums.map((m) => (ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))))
+}
+
+export interface WalkEnv {
+  readonly excludedByKey: Map<string, Set<string>>
+  readonly hasOwnPairs: Set<string>
+  readonly safeContainers: Set<string>
+  readonly numericIds: Set<string>
+  readonly varTypes: Map<string, string>
+  readonly localPlain: Set<string>
+  readonly localMaps: Set<string>
+  readonly localLitRecords: Set<string>
+  readonly constSets: Map<string, Set<string>>
+  readonly numericFns: Set<string>
+  readonly safeKeyTypes: Set<string>
+  readonly safeKeyArrays: Set<string>
+  readonly constSafeKeys: Set<string>
+  readonly shadowedGlobals: Set<string>
+}
+
+export const createWalkEnv = (constSets: Map<string, Set<string>>, numericFns: Set<string>, safeKeyTypes: Set<string>): WalkEnv => ({
+  excludedByKey: new Map(),
+  hasOwnPairs: new Set(),
+  safeContainers: new Set(),
+  numericIds: new Set(),
+  varTypes: new Map(),
+  localPlain: new Set(),
+  localMaps: new Set(),
+  localLitRecords: new Set(),
+  constSets,
+  numericFns,
+  safeKeyTypes,
+  safeKeyArrays: new Set(),
+  constSafeKeys: new Set(),
+  shadowedGlobals: new Set(),
+})
+
+export const cloneFnWalkEnv = (env: WalkEnv): WalkEnv => ({
+  excludedByKey: new Map(),
+  hasOwnPairs: new Set(),
+  safeContainers: new Set(env.safeContainers),
+  numericIds: new Set(env.numericIds),
+  varTypes: new Map(env.varTypes),
+  localPlain: new Set(env.localPlain),
+  localMaps: new Set(env.localMaps),
+  localLitRecords: new Set(env.localLitRecords),
+  constSets: new Map(env.constSets),
+  numericFns: new Set(env.numericFns),
+  safeKeyTypes: new Set(env.safeKeyTypes),
+  safeKeyArrays: new Set(env.safeKeyArrays),
+  constSafeKeys: new Set(env.constSafeKeys),
+  shadowedGlobals: new Set(env.shadowedGlobals),
+})
+
+export interface BlockSave {
+  excl?: Map<string, Set<string> | undefined>
+  addedOwn?: string[]
+  safe?: Map<string, boolean>
+  num?: Map<string, boolean>
+  local?: Map<string, boolean>
+  maps?: Map<string, boolean>
+  litRecords?: Map<string, boolean>
+  types?: Map<string, string | undefined>
+  constSets?: Map<string, Set<string> | undefined>
+  numFns?: Map<string, boolean>
+}
+
+const saveBoolEntry = (map: Map<string, boolean>, id: string, val: boolean): void => {
+  if (!map.has(id)) map.set(id, val)
+}
+
+const saveMapEntry = <V>(map: Map<string, V | undefined>, id: string, val: V | undefined): void => {
+  if (!map.has(id)) map.set(id, val)
+}
+
+export const saveBlockId = (s: BlockSave, env: WalkEnv, id: string): void => {
+  saveBoolEntry((s.safe ??= new Map()), id, env.safeContainers.has(id))
+  saveBoolEntry((s.num ??= new Map()), id, env.numericIds.has(id))
+  saveBoolEntry((s.local ??= new Map()), id, env.localPlain.has(id))
+  saveBoolEntry((s.maps ??= new Map()), id, env.localMaps.has(id))
+  saveBoolEntry((s.litRecords ??= new Map()), id, env.localLitRecords.has(id))
+  saveMapEntry((s.types ??= new Map()), id, env.varTypes.get(id))
+  saveMapEntry((s.constSets ??= new Map()), id, env.constSets.get(id))
+  saveBoolEntry((s.numFns ??= new Map()), id, env.numericFns.has(id))
+}
+
+const restoreSetIf = (target: Set<string>, saved: ReadonlyMap<string, boolean> | undefined): void => {
+  if (saved !== undefined) restoreBoolSet(target, saved)
+}
+
+const restoreMapIf = <V>(target: Map<string, V>, saved: ReadonlyMap<string, V | undefined> | undefined): void => {
+  if (saved !== undefined) restoreMap(target, saved)
+}
+
+export const restoreBlockSave = (s: BlockSave, env: WalkEnv): void => {
+  restoreMapIf(env.excludedByKey, s.excl)
+  if (s.addedOwn !== undefined) for (const p of s.addedOwn) env.hasOwnPairs.delete(p)
+  restoreSetIf(env.safeContainers, s.safe)
+  restoreSetIf(env.numericIds, s.num)
+  restoreSetIf(env.localPlain, s.local)
+  restoreSetIf(env.localMaps, s.maps)
+  restoreSetIf(env.localLitRecords, s.litRecords)
+  restoreMapIf(env.varTypes, s.types)
+  restoreMapIf(env.constSets, s.constSets)
+  restoreSetIf(env.numericFns, s.numFns)
+}
+
+export const clearLocalIdState = (env: WalkEnv, id: string): void => {
+  env.numericIds.delete(id)
+  env.varTypes.delete(id)
+  env.localPlain.delete(id)
+  env.localMaps.delete(id)
+  env.localLitRecords.delete(id)
+  env.constSets.delete(id)
+  env.numericFns.delete(id)
+  env.constSafeKeys.delete(id)
+}
 
 export const isLiteralDangerousKey = (ts: typeof import("typescript"), e: import("typescript").Expression): boolean => {
   const inner = unwrapExpr(ts, e)
@@ -16,9 +140,10 @@ export const isLiteralDangerousKey = (ts: typeof import("typescript"), e: import
 export const getInterfaceSafeProps = (
   ts: typeof import("typescript"),
   sf: import("typescript").SourceFile,
-  members: import("typescript").NodeArray<import("typescript").TypeElement>
+  members: import("typescript").NodeArray<import("typescript").TypeElement>,
+  safeAliases?: ReadonlySet<string>
 ): Set<string> => {
-  const safe = members.filter((m): m is import("typescript").PropertySignature => ts.isPropertySignature(m) && isSafeArrayOrMapType(ts, m.type))
+  const safe = members.filter((m): m is import("typescript").PropertySignature => ts.isPropertySignature(m) && isSafeArrayOrMapType(ts, m.type, safeAliases))
   return new Set(safe.map((m) => (ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))))
 }
 

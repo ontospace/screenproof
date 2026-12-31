@@ -3,6 +3,7 @@ import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../rece
 import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
+import { checkCrdtMerge } from "./financial-crdt"
 import { escRe, FINANCIAL_TRUST_BOUNDARY as TRUST_BOUNDARY, formatReal, hasVarConflict, makeSmtVars, type LoweredSmt, type SmtVars } from "./financial-helpers"
 
 export interface FinancialBmcInput {
@@ -103,20 +104,25 @@ const lowerExprToSmt = (
       k === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
       k === ts.SyntaxKind.ExclamationEqualsToken
     const operandMode: "Real" | "Bool" = isEq && (isBoolSyntax(ts, expr.left) || isBoolSyntax(ts, expr.right)) ? "Bool" : "Real"
-    const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, operandMode)
-    const r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, operandMode)
+    const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, operandMode),
+      r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, operandMode)
     if (!l || !r) return undefined
     const arithOp =
       k === ts.SyntaxKind.PlusToken ? "+" : k === ts.SyntaxKind.MinusToken ? "-" : k === ts.SyntaxKind.AsteriskToken ? "*" : k === ts.SyntaxKind.SlashToken ? "/" : undefined
-    if (arithOp !== undefined) {
-      const exprSmt = `(${arithOp} ${l.smt} ${r.smt})`
-      return mode === "Bool" ? { smt: `(not (= ${exprSmt} 0.0))`, sort: "Bool" } : { smt: exprSmt, sort: "Real" }
-    }
+    if (arithOp !== undefined)
+      return mode === "Bool" ? { smt: `(not (= (${arithOp} ${l.smt} ${r.smt}) 0.0))`, sort: "Bool" } : { smt: `(${arithOp} ${l.smt} ${r.smt})`, sort: "Real" }
     if (mode !== "Bool") return undefined
-    if (k === ts.SyntaxKind.GreaterThanToken) return { smt: `(> ${l.smt} ${r.smt})`, sort: "Bool" }
-    if (k === ts.SyntaxKind.GreaterThanEqualsToken) return { smt: `(>= ${l.smt} ${r.smt})`, sort: "Bool" }
-    if (k === ts.SyntaxKind.LessThanToken) return { smt: `(< ${l.smt} ${r.smt})`, sort: "Bool" }
-    if (k === ts.SyntaxKind.LessThanEqualsToken) return { smt: `(<= ${l.smt} ${r.smt})`, sort: "Bool" }
+    const cmp =
+      k === ts.SyntaxKind.GreaterThanToken
+        ? ">"
+        : k === ts.SyntaxKind.GreaterThanEqualsToken
+          ? ">="
+          : k === ts.SyntaxKind.LessThanToken
+            ? "<"
+            : k === ts.SyntaxKind.LessThanEqualsToken
+              ? "<="
+              : undefined
+    if (cmp) return { smt: `(${cmp} ${l.smt} ${r.smt})`, sort: "Bool" }
     if (k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken) return { smt: `(= ${l.smt} ${r.smt})`, sort: "Bool" }
     if (k === ts.SyntaxKind.ExclamationEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken) return { smt: `(not (= ${l.smt} ${r.smt}))`, sort: "Bool" }
     return undefined
@@ -148,34 +154,52 @@ const buildVarDecls = (vars: SmtVars, exprText: string): readonly string[] => [
 
 const isFloatLiteral = (ts: TsModule, e: TsExpression): boolean => ts.isNumericLiteral(e) && e.text.includes(".") && !Number.isInteger(Number(e.text))
 
+const isMathRoundCall = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean =>
+  ts.isCallExpression(n) &&
+  ts.isPropertyAccessExpression(n.expression) &&
+  n.expression.expression.getText(sf) === "Math" &&
+  /^(round|floor|ceil|trunc)$/.test(n.expression.name.text)
 const containsRounding = (ts: TsModule, sf: TsSourceFile, node: TsNode): boolean => {
   let ok = false
   const visit = (n: TsNode): void => {
-    if (
-      ts.isCallExpression(n) &&
-      ts.isPropertyAccessExpression(n.expression) &&
-      n.expression.expression.getText(sf) === "Math" &&
-      /^(round|floor|ceil|trunc)$/.test(n.expression.name.text)
-    ) {
-      ok = true
+    if (isMathRoundCall(ts, sf, n)) ok = true
+    else ts.forEachChild(n, visit)
+  }
+  visit(node)
+  return ok
+}
+const pctDomain = (v: string, t: string): string => `(assert (and (>= ${v} 0.0) (<= ${v} ${/\/\s*100(?:\.0+)?\b|\(\/\s+[^)]*\s+100(?:\.0+)?\)/.test(t) ? "100.0" : "1.0"})))`
+const domainAssertForVar = (v: string, t: string): string =>
+  PCT_NAME.test(v)
+    ? pctDomain(v, t)
+    : `(assert (and (>= ${v} 0.0) (<= ${v} ${/(fixed|coupon|flat)/i.test(v) ? "500.0" : /(subtotal|price|amount|total|balance)/i.test(v) ? "10000.0" : "1000.0"})))`
+const isRetWithExpr = (ts: TsModule, s: import("typescript").Statement): s is import("typescript").ReturnStatement & { readonly expression: TsExpression } =>
+  ts.isReturnStatement(s) && s.expression !== undefined
+const extractReturnExpr = (
+  ts: TsModule,
+  fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
+): TsExpression | undefined => (!fn.body ? undefined : !ts.isBlock(fn.body) ? fn.body : fn.body.statements.find((s) => isRetWithExpr(ts, s))?.expression)
+
+const FRESH_KEY_CALLS = new Set(["crypto.randomUUID", "randomUUID", "uuid", "uuidv4", "nanoid"])
+const hasFreshKeyCall = (ts: TsModule, sf: TsSourceFile, node: TsNode): TsNode | undefined => {
+  let hit: TsNode | undefined
+  const visit = (n: TsNode): void => {
+    if (hit !== undefined) return
+    if (ts.isCallExpression(n) && FRESH_KEY_CALLS.has(n.expression.getText(sf))) {
+      hit = n
       return
     }
     ts.forEachChild(n, visit)
   }
   visit(node)
-  return ok
+  return hit
 }
 
 const stripMathMaxZero = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): TsExpression | undefined => {
-  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.getText(sf) === "Math.max" && expr.arguments.length === 2) {
-    const a = expr.arguments[0]!
-    const b = expr.arguments[1]!
-    if (ts.isNumericLiteral(a) && Number(a.text) === 0) return b
-    if (ts.isNumericLiteral(b) && Number(b.text) === 0) return a
-  }
-  return undefined
+  if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression) || expr.expression.getText(sf) !== "Math.max" || expr.arguments.length !== 2) return undefined
+  const [a, b] = [expr.arguments[0]!, expr.arguments[1]!]
+  return ts.isNumericLiteral(a) && Number(a.text) === 0 ? b : ts.isNumericLiteral(b) && Number(b.text) === 0 ? a : undefined
 }
-
 const extractBindings = (ts: TsModule, scope: TsNode): Map<string, TsExpression> => {
   const env = new Map<string, TsExpression>()
   const visit = (n: TsNode): void => {
@@ -185,77 +209,10 @@ const extractBindings = (ts: TsModule, scope: TsNode): Map<string, TsExpression>
   visit(scope)
   return env
 }
-
 const compactModel = (model: string | undefined): string => {
   if (!model) return "witness found"
-  const pairs: string[] = []
-  for (const m of model.matchAll(/\(define-fun\s+([A-Za-z0-9_]+)\s+\(\)\s+(?:Real|Int)\s+([^)]*(?:\([^)]*\)[^)]*)*)\)/g)) {
-    pairs.push(`${m[1]}=${m[2]!.trim()}`)
-  }
+  const pairs = [...model.matchAll(/\(define-fun\s+([A-Za-z0-9_]+)\s+\(\)\s+(?:Real|Int)\s+([^)]*(?:\([^)]*\)[^)]*)*)\)/g)].map((m) => `${m[1]}=${m[2]!.trim()}`)
   return pairs.slice(0, 6).join(", ") || "witness found"
-}
-
-const domainAssertForVar = (v: string, exprText: string): string => {
-  if (PCT_NAME.test(v)) {
-    const isPct100 = /\/\s*100(?:\.0+)?\b|\(\/\s+[^)]*\s+100(?:\.0+)?\)/.test(exprText)
-    return isPct100 ? `(assert (and (>= ${v} 0.0) (<= ${v} 100.0)))` : `(assert (and (>= ${v} 0.0) (<= ${v} 1.0)))`
-  }
-  if (/(fixed|coupon|flat)/i.test(v)) return `(assert (and (>= ${v} 0.0) (<= ${v} 500.0)))`
-  if (/(subtotal|price|amount|total|balance)/i.test(v)) return `(assert (and (>= ${v} 0.0) (<= ${v} 10000.0)))`
-  return `(assert (and (>= ${v} 0.0) (<= ${v} 1000.0)))`
-}
-
-const extractReturnExpr = (
-  ts: TsModule,
-  fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
-): TsExpression | undefined => {
-  if (!fn.body) return undefined
-  if (!ts.isBlock(fn.body)) return fn.body
-  const ret = fn.body.statements.find((s) => ts.isReturnStatement(s) && s.expression !== undefined)
-  return ret && ts.isReturnStatement(ret) ? ret.expression : undefined
-}
-
-const hasFreshKeyCall = (ts: TsModule, sf: TsSourceFile, node: TsNode): TsNode | undefined => {
-  let hit: TsNode | undefined
-  const visit = (n: TsNode): void => {
-    if (hit) return
-    if (ts.isCallExpression(n)) {
-      const txt = n.expression.getText(sf)
-      if (txt === "crypto.randomUUID" || txt === "randomUUID" || txt === "uuid" || txt === "uuidv4" || txt === "nanoid") {
-        hit = n
-        return
-      }
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(node)
-  return hit
-}
-
-const checkCrdtMerge = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  name: string,
-  fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression,
-  findings: FinancialBmcFinding[]
-): void => {
-  if (fn.parameters.length !== 2 || !ts.isIdentifier(fn.parameters[0]!.name) || !ts.isIdentifier(fn.parameters[1]!.name)) return
-  const pA = escRe(fn.parameters[0]!.name.text)
-  const pB = escRe(fn.parameters[1]!.name.text)
-  const bodyText = fn.body?.getText(sf) ?? ""
-  if (!/(ts|timestamp|clock|updatedAt)/i.test(bodyText)) return
-  const hasTieBreak = new RegExp(
-    `(?:${pA}\\.(?:id|nodeId|clientId|peerId|actor|site|val|value)\\s*[<>]=?|${pB}\\.(?:id|nodeId|clientId|peerId|actor|site|val|value)\\s*[<>]=?|Math\\.max\\()`
-  ).test(bodyText)
-  if (hasTieBreak) return
-  findings.push({
-    code: "crdt-merge-non-commutative",
-    severity: "error",
-    line: lineOf(sf, fn),
-    subject: name,
-    message: `CRDT merge function '${name}' is not commutative when timestamps tie (missing deterministic node/id tie-breaker).`,
-    counterexample: "a.ts === b.ts with a.val !== b.val -> merge(a, b) !== merge(b, a)",
-  })
 }
 
 /** Verify pricing conservation, display-vs-payload TOCTOU, float money ops, idempotency key stability, CRDT commutativity, and undo invertibility. */
@@ -319,10 +276,16 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     if (ts.isCallExpression(n) && /\b(fetch|post|put)\b/.test(n.expression.getText(sf))) {
       const argText = n.arguments.map((a) => a.getText(sf)).join(" ")
       if (/(pay|checkout|order|charge|purchase|idempotenc)/i.test(argText)) {
-        const collectPayload = (sub: TsNode): void => {
+        const noteProp = (sub: TsNode): void => {
           if (ts.isPropertyAssignment(sub) && MONEY_NAME.test(sub.name.getText(sf)))
             payloadAmounts.push({ name: sub.name.getText(sf), expr: sub.initializer, line: lineOf(sf, sub) })
+        }
+        const noteShort = (sub: TsNode): void => {
           if (ts.isShorthandPropertyAssignment(sub) && MONEY_NAME.test(sub.name.text)) payloadAmounts.push({ name: sub.name.text, expr: sub.name, line: lineOf(sf, sub) })
+        }
+        const collectPayload = (sub: TsNode): void => {
+          noteProp(sub)
+          noteShort(sub)
           ts.forEachChild(sub, collectPayload)
         }
         for (const a of n.arguments) collectPayload(a)
@@ -347,7 +310,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
         const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", ...smtShared })
         if (res.status === "sat" || res.status === "unsat") z3Used = true
         if (res.receipt) receipts.push(res.receipt)
-        if (res.status === "sat") {
+        if (res.status === "sat")
           findings.push({
             code: "financial-negative-total",
             severity: "error",
@@ -356,15 +319,13 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
             message: `Pricing function '${name}' can produce a negative total under valid discounts.`,
             counterexample: compactModel(res.model),
           })
-        }
       }
     }
-    // Idempotency key generated inside submit/checkout handler
     if (SUBMIT_NAME.test(name)) {
       const bodyText = fn.body?.getText(sf) ?? ""
-      if (/(fetch|post|charge|pay|checkout|idempotenc)/i.test(bodyText)) {
+      if (/(fetch|post|charge|pay|checkout|idempotenc)/i.test(bodyText) && /(idempotenc|x-idempotency|requestId)/i.test(bodyText)) {
         const keyCall = hasFreshKeyCall(ts, sf, fn.body ?? fn)
-        if (keyCall && /(idempotenc|x-idempotency|requestId)/i.test(bodyText)) {
+        if (keyCall)
           findings.push({
             code: "checkout-non-stable-idempotency-key",
             severity: "error",
@@ -373,12 +334,9 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
             message: `Fresh idempotency key generated inside submit handler '${name}' causes double-charge on 504 -> Back -> Remount -> Submit or double-click.`,
             counterexample: "submit() #1 -> 504 timeout -> submit() #2 generates new UUID",
           })
-        }
       }
     }
-    if (/merge/i.test(name)) {
-      checkCrdtMerge(ts, sf, name, fn, findings)
-    }
+    if (/merge/i.test(name) && (await checkCrdtMerge(ts, sf, name, fn, findings, receipts, smtShared))) z3Used = true
   }
 
   // (b) Display-vs-payload TOCTOU
@@ -405,7 +363,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
       const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/toctou", ...smtShared })
       if (res.status !== "unavailable") z3Used = true
       if (res.receipt) receipts.push(res.receipt)
-      if (res.status === "sat" || res.status === "unavailable") {
+      if (res.status === "sat" || res.status === "unavailable")
         findings.push({
           code: "financial-display-payload-toctou",
           severity: "error",
@@ -414,7 +372,6 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           message: `Display clamps '${rawTxt}' via Math.max(0, ...) at line ${match.line}, while POST payload '${p.name}' sends unclamped '${pText}'.`,
           counterexample: compactModel(res.model),
         })
-      }
     }
   }
 

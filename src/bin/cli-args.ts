@@ -48,8 +48,12 @@ export interface ParsedCli {
   readonly html?: string
   readonly strict: boolean
   readonly fix: boolean
+  readonly diff: boolean
   readonly dryRun: boolean
-  readonly unsafeFixes: boolean
+  readonly library: boolean
+  readonly watch: boolean
+  readonly agents: boolean
+  readonly ci: boolean
   readonly engine: CliEngine
   readonly strictLayout: boolean
   readonly allowRemoteBlood: boolean
@@ -77,7 +81,7 @@ export interface ParsedCli {
 
 let cachedVersion: string | undefined
 
-/** Return the build-injected or `package.json` version, falling back to `"1.2.0"` if unreadable. */
+/** Return the build-injected or `package.json` version, falling back to `"1.6.0"` if unreadable. */
 export const getCliVersion = (): string => {
   if (typeof __SCREENPROOF_VERSION__ === "string") return __SCREENPROOF_VERSION__
   if (cachedVersion !== undefined) return cachedVersion
@@ -91,12 +95,12 @@ export const getCliVersion = (): string => {
   } catch {
     // Fallback below when running outside the package layout.
   }
-  cachedVersion = "1.2.0"
+  cachedVersion = "1.6.0"
   return cachedVersion
 }
 
 /** Build the top-level CLI help text with current version. */
-export const formatHelp = (): string => `screenproof v${getCliVersion()} — Formal verification for TypeScript UIs
+export const formatHelp = (): string => `screenproof v${getCliVersion()} — Formal verification for TypeScript
 
 Usage:
   screenproof check [PATH] [--crawl <url>] [--skip <step>] [options]
@@ -104,66 +108,37 @@ Usage:
   screenproof --crawl <url> [options]
 
 Utilities:
-  screenproof doctor [--json]
-  screenproof replay <token> [--json | --agent]
-  screenproof rules [--profile fast|standard|strict|all] [--json | --agent]
-  screenproof explain <rule-id> [--json | --agent]
-  screenproof init [PATH] [--dry-run]
-  screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci] [--json]
+  screenproof doctor [--json] | replay <token> | rules [--profile P] | explain <rule-id>
+  screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run]
+  screenproof skill [${"react|expo|vue|svelte|solid|angular|nextjs|http|db|prisma|effect|exact|pillars|browser|prove|ci"}] [--json]
   screenproof --help | --version
 
 Standalone step aliases:
-  screenproof prove [PATH] [options]
-  screenproof fuzz <file> [--runs N] [--seed N] [--twice] [options]
-  screenproof crawl <url> [--engine auto|blood|chromium] [--strict-layout] [--html FILE] [options]
-  screenproof diff <git-ref> [PATH] [--statechart FILE] [--since REF] [options]
-  screenproof statechart [PATH] [--mermaid] [options]
+  screenproof prove [PATH] | fuzz <file> [--runs N] [--seed N] [--twice]
+  screenproof crawl <url> [--engine auto|blood|chromium] [--strict-layout] [--html FILE]
+  screenproof diff <git-ref> [PATH] [--statechart FILE] [--since REF] | statechart [PATH] [--mermaid]
 
 Options:
-  --crawl <url>                Also run live browser verification against http(s)://url
-  --skip <step>                Skip step(s), comma-separated or repeatable:
-                               ${VALID_CHECK_STEPS.join(" | ")}
-  --no-deep                    Shorthand for --skip deep
-  --no-smt                     Shorthand for --skip smt (disables deep and prove)
-  --no-prove                   Shorthand for --skip prove
-  --no-fuzz                    Shorthand for --skip fuzz
-  --no-extract                 Shorthand for --skip extract
-  --no-plugins                 Shorthand for --skip plugins
-  --config <file>              Path to screenproof.config.{json,mjs,ts}
+  --crawl <url>                Also run live browser checks against http(s)://url
+  --skip <step>                Skip: ${VALID_CHECK_STEPS.join(" | ")}
+  --no-deep / --no-smt / --no-prove / --no-fuzz / --no-extract / --no-plugins
+  --config <file>              Path to screenproof.config.{json,jsonc,mjs,ts,mts,cts}
   --no-config                  Ignore local config and use recommended defaults
   --profile <name>             fast | standard | strict | all (default: standard)
   --format <name>              pretty | compact | json | sarif | github (default: pretty)
-  --json                       Emit machine-readable JSON output (alias for --format json)
-  --agent                      Emit compact structured agent output
-  -q, --quiet                  Show errors only
-  --verbose                    List all proved claims in pretty output
-  --changed                    Check only files modified relative to HEAD
-  --staged                     Check only staged files in git index
+  --json / --agent / -q, --quiet / --verbose
+  --changed / --staged / --since <ref>   Scope findings via git diff
   --rule <pattern>             Filter findings by rule ID glob/substring (repeatable)
-  --baseline <file>            Suppress findings matching fingerprints in baseline JSON
-  --update-baseline <file>     Write current findings to baseline JSON
-  --max-warnings <n>           Exit 1 if warning count exceeds <n>
-  --no-cache                   Disable persistent VC disk cache
-  --cache-dir <dir>            Override VC cache directory
-  --receipt <file>             Write VerificationReceipt (.md or .json)
-  --html <file>                Write self-contained HTML replay report
-  --strict                     Fail on warnings; exit 2 if Chromium missing; exit 3 on inconclusive/caps
-  --fix                        Apply safe auto-fixes when available
-  --dry-run                    Preview changes without modifying files
-  --unsafe-fixes               Allow unsafe auto-fixes with --fix
+  --baseline <file> / --update-baseline <file> / --max-warnings <n>
+  --no-cache / --cache-dir <dir> / --receipt <file> / --html <file>
+  --strict                     Fail on warnings; exit 2 if Chromium missing; exit 3 on inconclusive
+  --fix / --diff / --dry-run   Apply safe auto-fixes or preview unified diff
+  --library / --watch          Library mode (suppress app-entry rules) / warm watch loop
+  --agents / --ci              Emit AGENTS.md snippet / GitHub Actions workflow in init
   --engine <mode>              auto | blood | chromium (default: auto)
-  --strict-layout              Require Chromium Blink layout parity
-  --allow-remote-blood         Allow non-loopback blood-browser CDP endpoint
-  --max-files <n>              Cap scanned source files
-  --max-duration <ms>          Cap wall-clock run duration in milliseconds
-  --runs <n>                   Number of fuzz runs (default: 200 in check, 1000 in fuzz)
-  --seed <n>                   Deterministic PRNG seed (default: 1337)
-  --twice                      Execute twice and verify deterministic reproducibility
-  --mermaid                    Export statechart as Mermaid diagram
-  --since <ref>                Baseline git ref for diff scoping
-  --statechart <file>          Statechart JSON file for check/diff/crawl
-  --entry <file>               Entry HTML/JSX file for JSX audit
-  --machine <file>             Explicit UI machine file (repeatable)
+  --strict-layout / --allow-remote-blood
+  --max-files <n> / --max-duration <ms> / --runs <n> / --seed <n> / --twice
+  --mermaid / --statechart <file> / --entry <file> / --machine <file>
   -h, --help                   Show this help (or command help)
   -v, --version                Print version
 
@@ -189,7 +164,7 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
   replay: "Usage: screenproof replay <token> [--json|--agent]",
   rules: "Usage: screenproof rules [--profile fast|standard|strict|all] [--json|--agent]",
   explain: "Usage: screenproof explain <rule-id> [--json|--agent]",
-  init: "Usage: screenproof init [PATH] [--dry-run] [--json|--agent]",
+  init: "Usage: screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run] [--json|--agent]",
   skill: "Usage: screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci] [--json|--agent]",
 }
 
@@ -212,8 +187,12 @@ const OPTIONS_SPEC = {
   html: { type: "string" },
   strict: { type: "boolean" },
   fix: { type: "boolean" },
+  diff: { type: "boolean" },
   "dry-run": { type: "boolean" },
-  "unsafe-fixes": { type: "boolean" },
+  library: { type: "boolean" },
+  watch: { type: "boolean" },
+  agents: { type: "boolean" },
+  ci: { type: "boolean" },
   engine: { type: "string" },
   "strict-layout": { type: "boolean" },
   "allow-remote-blood": { type: "boolean" },
@@ -282,14 +261,6 @@ const parseIntMin = (raw: string | undefined, flag: string, min: number): number
   return n
 }
 
-const parseSignedInt = (raw: string | undefined, flag: string): number | undefined => {
-  if (raw === undefined) return undefined
-  if (!/^-?\d+$/.test(raw)) throw new Error(`Invalid value "${raw}" for ${flag}: expected an integer.`)
-  const n = Number(raw)
-  if (!Number.isSafeInteger(n)) throw new Error(`Invalid value "${raw}" for ${flag}: out of safe integer range.`)
-  return n
-}
-
 const parseSkipSteps = (values: ReturnType<typeof parseArgs<{ options: typeof OPTIONS_SPEC; allowPositionals: true; strict: true }>>["values"]): ReadonlySet<CheckStep> => {
   const skip = new Set<CheckStep>()
   for (const rawEntry of values.skip ?? []) {
@@ -346,7 +317,7 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   const maxDuration = parseIntMin(v["max-duration"], "--max-duration", 1)
   const maxWarnings = parseIntMin(v["max-warnings"], "--max-warnings", 0)
   const runs = parseIntMin(v.runs, "--runs", 1)
-  const seed = parseSignedInt(v.seed, "--seed")
+  const seed = parseIntMin(v.seed, "--seed", 0)
   const [command, ...rest] = parsed.positionals
 
   return {
@@ -366,8 +337,12 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     ...(v.html !== undefined ? { html: v.html } : {}),
     strict: v.strict === true,
     fix: v.fix === true,
+    diff: v.diff === true,
     dryRun: v["dry-run"] === true,
-    unsafeFixes: v["unsafe-fixes"] === true,
+    library: v.library === true,
+    watch: v.watch === true,
+    agents: v.agents === true,
+    ci: v.ci === true,
     engine: engineRaw as CliEngine,
     strictLayout: v["strict-layout"] === true,
     allowRemoteBlood: v["allow-remote-blood"] === true,

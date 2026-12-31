@@ -26,6 +26,14 @@ export interface ProjectSnapshot {
   readonly rootDir: string
   readonly files: readonly string[]
   readonly hasReact?: boolean
+  readonly hasVue?: boolean
+  readonly hasSvelte?: boolean
+  readonly hasSolid?: boolean
+  readonly hasAngular?: boolean
+  readonly hasNextjs?: boolean
+  readonly hasHttpServer?: boolean
+  readonly hasDb?: boolean
+  readonly isLibrary?: boolean
   readonly hasEffect?: boolean
   readonly hasExpo?: boolean
   readonly hasExact?: boolean
@@ -136,6 +144,8 @@ export interface ScreenproofOverride {
 
 export interface ScreenproofConfig {
   readonly $schema?: string
+  readonly mode?: "app" | "library"
+  readonly autoDiscoverPlugins?: boolean
   readonly extends?: readonly PresetName[]
   readonly plugins?: readonly ScreenproofPlugin[]
   readonly rules?: Readonly<Record<string, RuleSetting>>

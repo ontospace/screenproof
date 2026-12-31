@@ -318,6 +318,37 @@ describe("deep systems: financial BMC, idempotency, CRDT & undo", () => {
     expect(r2.ok).toBe(true)
     expect(r2.findings).toHaveLength(0)
   })
+
+  test("lowers real 2-arg CRDT merge AST to Z3 for commutativity proofs and counterexamples", async () => {
+    const rBad = await verifyFinancialBmc({
+      source: `
+        export function mergeLww(a: { ts: number; val: number }, b: { ts: number; val: number }) {
+          return a.ts >= b.ts ? a : b
+        }
+        export function mergeSub(a: number, b: number) {
+          return a - b
+        }
+      `,
+      fileName: "crdt-bad.ts",
+    })
+    expect(rBad.proofLevel).toBe("smt-proved")
+    const hits = rBad.findings.filter((f) => f.code === "crdt-merge-non-commutative")
+    expect(hits).toHaveLength(2)
+    expect(hits[0]?.counterexample).toBeDefined()
+    expect(hits[1]?.counterexample).toBeDefined()
+
+    const rOk = await verifyFinancialBmc({
+      source: `
+        export function mergeCounter(a: number, b: number) {
+          return Math.max(a, b)
+        }
+      `,
+      fileName: "crdt-ok.ts",
+    })
+    expect(rOk.ok).toBe(true)
+    expect(rOk.proofLevel).toBe("smt-proved")
+    expect(rOk.receipts.length).toBeGreaterThanOrEqual(1)
+  })
 })
 
 describe("deep systems: schema refinement & round-trip", () => {

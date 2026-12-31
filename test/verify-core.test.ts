@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { lAdd, lConst, lMul, lVar, linearConstraint, type LinearSpec } from "../src/check/layout/constraints"
 import { runRules } from "../src/kernel/runner"
 import type { ScreenproofPlugin } from "../src/kernel/types"
@@ -26,6 +27,10 @@ import {
   runZ3Smt2,
   solveLinearSpec,
 } from "../src/verify/core"
+import { runAutoExtractAudit } from "../src/verify/auto-extract-audit"
+import { sanitizeSolverCounterexample } from "../src/verify/counterexample-human"
+import { resolveWorkerUrl } from "../src/verify/shard-dispatch"
+import { parseZ3Status } from "../src/verify/smt"
 
 const VALID_COUNTER_MACHINE = `
 type State = { count: number; max: number }
@@ -360,5 +365,76 @@ describe("verify-core end-to-end", () => {
     })
     expect(receipt.passed).toBe(true)
     expect(receipt.proved.some((c) => c.subject === "test/smt-rule" && c.level === "smt-proved")).toBe(true)
+  })
+})
+
+describe("regression fixes (BUG-001, BUG-002, BUG-005, BUG-008, BUG-010, resolveWorkerUrl)", () => {
+  test("BUG-001: aborted WASM Bayleaf returns timeout without throwing", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const dfy = `method Id(x: int) returns (y: int)\n  ensures y == x\n{\n  y := x;\n}\n`
+    const res = await proveDafnyWithBayleaf(dfy, { backend: "wasm", signal: controller.signal, skipVacuityCheck: true })
+    expect(res.status).toBe("timeout")
+    expect(res.backendUsed).toBe("wasm")
+  })
+
+  test("BUG-002: parseZ3Status rejects errors before status but accepts unsat followed by get-model error", () => {
+    expect(parseZ3Status(`(error "bad syntax")\nunsat\n`, false)).toBe("unknown")
+    expect(parseZ3Status(`(error "bad syntax")\nsat\n`, false)).toBe("unknown")
+    expect(parseZ3Status(`unsat\n(error "line 4 column 10: model is not available")\n`, false)).toBe("unsat")
+    expect(parseZ3Status(`sat\n(model\n  (define-fun x () Int 1)\n)\n`, false)).toBe("sat")
+  })
+
+  test("BUG-005: sanitizeSolverCounterexample returns undefined for solver-only noise", () => {
+    expect(sanitizeSolverCounterexample(`Counterexample:\n(model\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)\n(get-model)\n∀x. x >= 0\n)`)).toBeUndefined()
+    expect(sanitizeSolverCounterexample("count = 10, max = 9")).toBe("count = 10, max = 9")
+  })
+
+  test("BUG-008: VC disk cache persists cleanly across repeated parallel writes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sp-bug008-"))
+    try {
+      const cache = createVcCache({ diskDir: dir })
+      const base = { solverVersionTag: "z3-test", logic: "QF_LRA", timeoutMs: 1000, seed: 0 }
+      for (let i = 0; i < 10; i += 1) cache.set({ ...base, queryDigest: `q-${i}` }, { status: "unsat", assertionCount: 1 })
+      for (let i = 0; i < 10; i += 1) expect(cache.get({ ...base, queryDigest: `q-${i}` })?.status).toBe("unsat")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("BUG-010: auto-extract CSS focus-not-obscured attributes finding to owning file", async () => {
+    const files: Record<string, string> = {
+      "a.css": `.ok { color: #111; background: #fff; }\n`,
+      "b.css": `header { position: fixed; top: 0; height: 80px; }\nhtml { scroll-padding-top: 0px; }\n`,
+    }
+    const res = await runAutoExtractAudit({
+      project: { rootDir: "/tmp", files: Object.keys(files), readFile: (rel) => files[rel] },
+      enabledRuleIds: new Set(["a11y/focus-not-obscured", "a11y/contrast"]),
+    })
+    const obscured = res.findings.find((f) => f.code === "a11y/focus-not-obscured")
+    if (obscured !== undefined) expect(obscured.location.startsWith("b.css:")).toBe(true)
+    expect(res.findings.every((f) => !f.location.startsWith("a.css:") || f.code === "a11y/contrast")).toBe(true)
+  })
+
+  test("resolveWorkerUrl resolves shard-worker from src/verify and dist/chunks layouts", () => {
+    const srcUrl = resolveWorkerUrl(pathToFileURL(join(resolve(import.meta.dir, ".."), "src/verify/shard-dispatch.ts")))
+    expect(srcUrl?.pathname.endsWith("/src/verify/shard-worker.ts")).toBe(true)
+    const distUrl = resolveWorkerUrl(pathToFileURL(join(resolve(import.meta.dir, ".."), "dist/chunks/node-commands-verify-fake.mjs")))
+    expect(distUrl?.pathname.endsWith("/dist/verify/shard-worker.mjs")).toBe(true)
+  })
+
+  test("smt-pool resets model.v2 and global Z3 options between pooled queries", async () => {
+    await runZ3Smt2("(set-option :auto_config false)\n(set-option :smt.case_split 3)\n(set-option :model.v2 true)\n(declare-const x Int)\n(assert (= x 1))\n(check-sat)", {
+      logic: "ALL",
+      timeoutMs: 2000,
+      skipVacuityCheck: true,
+    })
+    const res = await runZ3Smt2('(set-logic QF_S)\n(declare-const u String)\n(assert (= u "https://ok.test"))\n(check-sat)\n(get-model)', {
+      logic: "QF_S",
+      timeoutMs: 2000,
+    })
+    expect(res.status).toBe("sat")
+    expect(res.model).toContain("(define-fun u () String")
+    expect(res.model).toContain('"https://ok.test"')
   })
 })

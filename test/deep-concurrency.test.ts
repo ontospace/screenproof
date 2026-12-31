@@ -476,6 +476,56 @@ describe("deep/concurrency/promise-graph", () => {
     expect((await verifyPromiseGraph(helperBuggy)).findings.some((f) => f.code === "abortsignal-not-threaded")).toBe(true)
     expect((await verifyPromiseGraph(fixed)).ok).toBe(true)
   })
+
+  test("excludes non-state setters (setTimeout, setStringAsync, setItem, setAttribute, setHeader, map.set, Date.set*) while catching real state writes", async () => {
+    const nonStateCalls = `
+      import { setStringAsync } from "expo-clipboard"
+      function ReferralCard({ code }: { code: string }) {
+        const [copied, setCopied] = useState(false)
+        const handleCopy = async () => {
+          await setStringAsync(code)
+          setCopied(true)
+          setTimeout(() => setCopied(false), 2000)
+          setInterval(() => {}, 1000)
+          setImmediate(() => {})
+        }
+        const saveMeta = async (el: HTMLElement, res: Response, map: Map<string, string>, d: Date, input: HTMLInputElement) => {
+          const val = await fetch("/api/meta")
+          Clipboard.setStringAsync(val)
+          localStorage.setItem("k", val)
+          el.setAttribute("data-v", val)
+          el.style.setProperty("--v", val)
+          res.setHeader("x-v", val)
+          map.set("k", val)
+          d.setTime(1234)
+          input.setSelectionRange(0, 1)
+        }
+        return null
+      }
+    `
+    const cleanRes = await verifyPromiseGraph(nonStateCalls)
+    expect(cleanRes.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(0)
+
+    const realStoreWrite = `
+      const useItemsStore = create((set) => ({
+        items: [],
+        load: async (q: string) => {
+          const items = await fetch("/api/items?q=" + q)
+          set({ items })
+        },
+      }))
+      async function syncStore(store: { setState: (v: unknown) => void }, dataRef: { current: unknown }) {
+        const payload = await fetch("/api/payload")
+        store.setState(payload)
+      }
+      async function syncRef(dataRef: { current: unknown }) {
+        const payload = await fetch("/api/payload")
+        dataRef.current = payload
+      }
+    `
+    const buggyRes = await verifyPromiseGraph(realStoreWrite)
+    expect(buggyRes.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(3)
+  })
 })
 
 describe("deep/concurrency/sw-multitab", () => {
@@ -611,5 +661,31 @@ describe("deep/concurrency/index", () => {
     expect(cleanReport.ok).toBe(true)
     expect(cleanReport.findings).toHaveLength(0)
     expect(cleanReport.proved.length).toBeGreaterThanOrEqual(1)
+  })
+
+  test("regression: respects current() guard, skips nested double-reporting, and ignores structured { error } returns", async () => {
+    const code = `
+      async function outer(client: any, current: () => boolean, setMembers: (d: any) => void) {
+        const loadPeople = async () => {
+          const directory = await client.people()
+          if (!current()) return ""
+          setMembers(directory)
+          return ""
+        }
+        return loadPeople()
+      }
+      async function ask(callerSignal?: AbortSignal) {
+        const ac = new AbortController()
+        try {
+          const res = await fetch("/api", { signal: ac.signal })
+          return { allowed: true, data: await res.json() }
+        } catch (err) {
+          return { allowed: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+    `
+    const rep = await verifyPromiseGraph(code, { fileName: "guarded.ts" })
+    expect(rep.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(0)
+    expect(rep.findings.filter((f) => f.code === "unhandled-abort-error")).toHaveLength(0)
   })
 })

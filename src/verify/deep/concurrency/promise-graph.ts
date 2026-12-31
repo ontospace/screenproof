@@ -58,13 +58,171 @@ interface HelperSummary {
 
 const lineOf = (sf: TsSourceFile, n: TsNode): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
 const isAsyncNode = (ts: TsModule, n: TsNode): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
-const isStateSetter = (name: string): boolean => /^set[A-Z]\w*$|^set$/.test(name)
 const isLoadingSetter = (name: string): boolean => /^set(?:Is)?(?:Loading|Fetching|Busy|Pending|Searching)$/.test(name)
 const isErrorSetter = (name: string): boolean => /^set(?:Err|Error|Failure|ErrorMsg|ErrorMessage)$/.test(name)
 const isDirectFetchName = (name: string): boolean => name === "fetch" || name === "window.fetch" || /\baxios\.\w+$/.test(name)
 const hasEpochGuardText = (text: string): boolean =>
   /\b(reqId|requestId|epoch|seq|version|callId|gen|generation|latestReq|currentId|token)\b/i.test(text) && /!==|===|!=|==|<|>/.test(text)
-const hasAbortFlagText = (text: string): boolean => /\b(?:signal|controller|ac|abortController)(?:\.signal)?\??\.aborted\b|\bcancelled\b|\bcanceled\b/.test(text)
+const hasAbortFlagText = (text: string): boolean =>
+  /\b(?:signal|controller|ac|abortController)(?:\.signal)?\??\.aborted\b|\bcancelled\b|\bcanceled\b|\bif\s*\(\s*!\s*(?:current|isCurrent|isActive|isMounted|mounted|alive)\s*\(\s*\)\s*\)\s*return\b|\bif\s*\(\s*(?:closed|disposed|unmounted|stale)\s*\)\s*return\b/.test(
+    text
+  )
+
+const NON_STATE_SETTER_NAMES = new Set([
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "setStringAsync",
+  "setItem",
+  "setItemAsync",
+  "setAttribute",
+  "setAttributeNS",
+  "setHeader",
+  "setHeaders",
+  "setProperty",
+  "setSelectionRange",
+  "setCookie",
+  "setPrototypeOf",
+  "setViewport",
+  "setPosition",
+  "setRemoteDescription",
+  "setLocalDescription",
+  "setTime",
+  "setDate",
+  "setFullYear",
+  "setMonth",
+  "setHours",
+  "setMinutes",
+  "setSeconds",
+  "setMilliseconds",
+  "setPlaybackRate",
+  "setVolume",
+])
+const NON_STATE_SETTER_RE = /Async$|^set(?:Item|Attribute|Header|Property|SelectionRange|Uint|Int|Float|Big|UTC)/
+const GUARD_REF_RE = /^(?:reqId|requestId|epoch|seq|inFlight|pending|active|mounted|unmounted|cancel|abort|controller|timer|timeout|submitting|loading|busy|lock|closed)/i
+const HOOK_SETTER_CALLEES = new Set(["useState", "useReducer", "React.useState", "React.useReducer"])
+
+interface ModuleBindings {
+  readonly hookSetters: ReadonlySet<string>
+  readonly importedIds: ReadonlySet<string>
+  readonly localFnIds: ReadonlySet<string>
+}
+
+const isNonStateSetterName = (name: string): boolean => NON_STATE_SETTER_NAMES.has(name) || NON_STATE_SETTER_RE.test(name)
+
+const recordNamedBindings = (ts: TsModule, nb: import("typescript").NamedImportBindings, out: Set<string>): void => {
+  if (ts.isNamespaceImport(nb)) out.add(nb.name.text)
+  else for (const el of nb.elements) out.add(el.name.text)
+}
+
+const recordImportBindings = (ts: TsModule, clause: import("typescript").ImportClause, out: Set<string>): void => {
+  if (clause.name !== undefined) out.add(clause.name.text)
+  if (clause.namedBindings !== undefined) recordNamedBindings(ts, clause.namedBindings, out)
+}
+
+const getSecondArrayBindingId = (ts: TsModule, pat: import("typescript").ArrayBindingPattern): string | undefined => {
+  const second = pat.elements[1]
+  return second !== undefined && ts.isBindingElement(second) && ts.isIdentifier(second.name) ? second.name.text : undefined
+}
+
+const isHookSetterInit = (ts: TsModule, sf: TsSourceFile, init: import("typescript").Expression | undefined): boolean =>
+  init !== undefined && ts.isCallExpression(init) && HOOK_SETTER_CALLEES.has(init.expression.getText(sf))
+
+const getHookSetterName = (ts: TsModule, sf: TsSourceFile, decl: import("typescript").VariableDeclaration): string | undefined =>
+  ts.isArrayBindingPattern(decl.name) && isHookSetterInit(ts, sf, decl.initializer) ? getSecondArrayBindingId(ts, decl.name) : undefined
+
+const getFirstFnParamId = (ts: TsModule, arg: import("typescript").Expression | undefined): string | undefined => {
+  if (!isFnExprNode(ts, arg)) return undefined
+  const p0 = arg.parameters[0]
+  return p0 !== undefined && ts.isIdentifier(p0.name) ? p0.name.text : undefined
+}
+
+const getZustandSetterParam = (ts: TsModule, call: import("typescript").CallExpression): string | undefined =>
+  ts.isIdentifier(call.expression) && call.expression.text === "create" ? getFirstFnParamId(ts, call.arguments[0]) : undefined
+
+const isFnExprNode = (ts: TsModule, expr: import("typescript").Expression | undefined): expr is import("typescript").ArrowFunction | import("typescript").FunctionExpression =>
+  expr !== undefined && (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr))
+
+const isLocalFnVar = (ts: TsModule, decl: import("typescript").VariableDeclaration): boolean => ts.isIdentifier(decl.name) && isFnExprNode(ts, decl.initializer)
+
+const recordVarBinding = (ts: TsModule, sf: TsSourceFile, decl: import("typescript").VariableDeclaration, hookSetters: Set<string>, localFnIds: Set<string>): void => {
+  const hs = getHookSetterName(ts, sf, decl)
+  if (hs !== undefined) hookSetters.add(hs)
+  else if (isLocalFnVar(ts, decl)) localFnIds.add((decl.name as import("typescript").Identifier).text)
+}
+
+const recordCallBinding = (ts: TsModule, call: import("typescript").CallExpression, hookSetters: Set<string>): void => {
+  const zs = getZustandSetterParam(ts, call)
+  if (zs !== undefined) hookSetters.add(zs)
+}
+
+const recordDeclNode = (ts: TsModule, n: TsNode, importedIds: Set<string>): void => {
+  if (ts.isImportDeclaration(n) && n.importClause !== undefined) recordImportBindings(ts, n.importClause, importedIds)
+}
+
+const recordFnDeclNode = (ts: TsModule, n: TsNode, localFnIds: Set<string>): void => {
+  if (ts.isFunctionDeclaration(n) && n.name !== undefined) localFnIds.add(n.name.text)
+}
+
+const collectModuleBindings = (ts: TsModule, sf: TsSourceFile): ModuleBindings => {
+  const hookSetters = new Set<string>()
+  const importedIds = new Set<string>()
+  const localFnIds = new Set<string>()
+  const visit = (n: TsNode): void => {
+    recordDeclNode(ts, n, importedIds)
+    recordFnDeclNode(ts, n, localFnIds)
+    if (ts.isVariableDeclaration(n)) recordVarBinding(ts, sf, n, hookSetters, localFnIds)
+    else if (ts.isCallExpression(n)) recordCallBinding(ts, n, hookSetters)
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return { hookSetters, importedIds, localFnIds }
+}
+
+const isBoolOrNullKeyword = (ts: TsModule, k: import("typescript").SyntaxKind): boolean =>
+  k === ts.SyntaxKind.TrueKeyword || k === ts.SyntaxKind.FalseKeyword || k === ts.SyntaxKind.NullKeyword
+
+const isKeywordOrUndefLiteral = (ts: TsModule, arg: import("typescript").Expression): boolean =>
+  isBoolOrNullKeyword(ts, arg.kind) || (ts.isIdentifier(arg) && arg.text === "undefined")
+
+const isPrimitiveLiteralArg = (ts: TsModule, arg: import("typescript").Expression): boolean =>
+  ts.isStringLiteral(arg) || ts.isNumericLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || isKeywordOrUndefLiteral(ts, arg)
+
+const hasDynamicArg = (ts: TsModule, args: import("typescript").NodeArray<import("typescript").Expression>): boolean =>
+  args.length > 0 && args.some((a) => !isPrimitiveLiteralArg(ts, a))
+
+const matchPropertySetterCall = (ts: TsModule, sf: TsSourceFile, expr: import("typescript").PropertyAccessExpression): string | undefined => {
+  const prop = expr.name.text
+  if (prop === "setState") return expr.getText(sf)
+  return prop === "set" && /store/i.test(expr.expression.getText(sf)) ? expr.getText(sf) : undefined
+}
+
+const isCandidateFreeSetter = (name: string, bindings: ModuleBindings): boolean => /^set[A-Z]\w*$/.test(name) && !bindings.importedIds.has(name) && !bindings.localFnIds.has(name)
+
+const isExcludedSetter = (name: string): boolean => isNonStateSetterName(name) || isLoadingSetter(name) || isErrorSetter(name)
+
+const matchIdentifierSetterCall = (name: string, bindings: ModuleBindings): string | undefined => {
+  if (isExcludedSetter(name)) return undefined
+  return bindings.hookSetters.has(name) || isCandidateFreeSetter(name, bindings) ? name : undefined
+}
+
+const matchStateWriteCall = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression, bindings: ModuleBindings): string | undefined => {
+  if (!hasDynamicArg(ts, call.arguments)) return undefined
+  if (ts.isPropertyAccessExpression(call.expression)) return matchPropertySetterCall(ts, sf, call.expression)
+  return ts.isIdentifier(call.expression) ? matchIdentifierSetterCall(call.expression.text, bindings) : undefined
+}
+
+const isDataRefCurrent = (base: string, prop: string): boolean => prop === "current" && /Ref$/.test(base) && !GUARD_REF_RE.test(base)
+
+const matchStateTargetProp = (base: string, prop: string): string | undefined => {
+  if (base === "this.state") return `${base}.${prop}`
+  return isDataRefCurrent(base, prop) ? `${base}.current` : undefined
+}
+
+const matchStateAssign = (ts: TsModule, sf: TsSourceFile, bin: import("typescript").BinaryExpression): string | undefined => {
+  if (bin.operatorToken.kind !== ts.SyntaxKind.EqualsToken || isPrimitiveLiteralArg(ts, bin.right)) return undefined
+  return ts.isPropertyAccessExpression(bin.left) ? matchStateTargetProp(bin.left.expression.getText(sf), bin.left.name.text) : undefined
+}
 
 const argMatchesSignal = (text: string, sigNames: ReadonlySet<string>): boolean => /\bsignal\b/.test(text) || [...sigNames].some((name) => text.includes(name))
 
@@ -163,22 +321,27 @@ const collectSignalDrops = (ts: TsModule, sf: TsSourceFile, body: TsNode, contro
   return drops
 }
 
-const getCalleeName = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression): string =>
-  ts.isIdentifier(call.expression) ? call.expression.text : ts.isPropertyAccessExpression(call.expression) ? call.expression.name.text : call.expression.getText(sf)
-
-const findAwaitStateWrite = (ts: TsModule, sf: TsSourceFile, body: TsNode, sigNames: ReadonlySet<string>) => {
+const findAwaitStateWrite = (ts: TsModule, sf: TsSourceFile, body: TsNode, sigNames: ReadonlySet<string>, bindings: ModuleBindings) => {
   let seenAwait = false
   let passesSig = false
   let hit: { readonly line: number; readonly setter: string; readonly passesSignal: boolean } | undefined
   const walk = (n: TsNode): void => {
     if (hit) return
-    if (ts.isAwaitExpression(n) && ts.isCallExpression(n.expression)) {
-      seenAwait = true
-      passesSig = callHasSignalArg(sf, n.expression, sigNames)
+    if (n !== body && (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)) && isAsyncNode(ts, n)) return
+    if (ts.isAwaitExpression(n)) {
+      walk(n.expression)
+      if (ts.isCallExpression(n.expression)) {
+        seenAwait = true
+        passesSig = callHasSignalArg(sf, n.expression, sigNames)
+      }
+      return
     }
     if (seenAwait && ts.isCallExpression(n)) {
-      const callee = getCalleeName(ts, sf, n)
-      if (isStateSetter(callee) && !isLoadingSetter(callee) && !isErrorSetter(callee)) hit = { line: lineOf(sf, n), setter: callee, passesSignal: passesSig }
+      const setter = matchStateWriteCall(ts, sf, n, bindings)
+      if (setter !== undefined) hit = { line: lineOf(sf, n), setter, passesSignal: passesSig }
+    } else if (seenAwait && ts.isBinaryExpression(n)) {
+      const target = matchStateAssign(ts, sf, n)
+      if (target !== undefined) hit = { line: lineOf(sf, n), setter: target, passesSignal: passesSig }
     }
     ts.forEachChild(n, walk)
   }
@@ -209,7 +372,7 @@ const findCatchSetError = (ts: TsModule, sf: TsSourceFile, body: TsNode) => {
   const walk = (n: TsNode): void => {
     if (!hit && ts.isCatchClause(n)) {
       const text = n.block.getText(sf)
-      if (/\bset(?:Err|Error|Failure|ErrorMsg|ErrorMessage)\s*\(|\berror\s*:/.test(text)) {
+      if (/\bset(?:Err|Error|Failure|ErrorMsg|ErrorMessage)\s*\(|\bset(?:State)?\s*\(\s*\{[^}]*\berror\s*:/.test(text)) {
         hit = { line: lineOf(sf, n), guarded: /AbortError|\bsignal\??\.aborted\b|\bDOMException\b/.test(text) }
       }
     }
@@ -219,14 +382,21 @@ const findCatchSetError = (ts: TsModule, sf: TsSourceFile, body: TsNode) => {
   return hit
 }
 
-const extractAsyncFacts = (ts: TsModule, sf: TsSourceFile, body: TsNode, moduleHasAbort: boolean, helpers: ReadonlyMap<string, HelperSummary>): AsyncFnFacts => {
+const extractAsyncFacts = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  body: TsNode,
+  moduleHasAbort: boolean,
+  helpers: ReadonlyMap<string, HelperSummary>,
+  bindings: ModuleBindings
+): AsyncFnFacts => {
   const bodyText = body.getText(sf)
   const controllers = findControllers(ts, sf, body)
   const sigNames = new Set(controllers.map((c) => `${c}.signal`))
   if (/\bsignal\b/.test(bodyText)) sigNames.add("signal")
   const finallyClear = findFinallyClear(ts, sf, body, bodyText)
   const catchHit = findCatchSetError(ts, sf, body)
-  const awaitWrite = findAwaitStateWrite(ts, sf, body, sigNames)
+  const awaitWrite = findAwaitStateWrite(ts, sf, body, sigNames, bindings)
   return {
     hasAbortContext: controllers.length > 0 || moduleHasAbort,
     hasEpochGuard: hasEpochGuardText(bodyText),
@@ -261,6 +431,7 @@ export const verifyPromiseGraph = async (source: string, opts: PromiseGraphOptio
   const fileName = opts.fileName ?? "async.tsx"
   const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
   const helpers = collectHelpers(ts, sf)
+  const bindings = collectModuleBindings(ts, sf)
   const modText = sf.getFullText()
   const moduleHasAbort = /\bnew\s+AbortController\s*\(|\buseRef\s*<\s*AbortController/.test(modText) && /\babort\s*\(/.test(modText)
   const findings: PromiseGraphFinding[] = []
@@ -270,7 +441,7 @@ export const verifyPromiseGraph = async (source: string, opts: PromiseGraphOptio
     ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)
   const visit = (n: TsNode): void => {
     if (isFn(n) && isAsyncNode(ts, n) && n.body) {
-      const f = extractAsyncFacts(ts, sf, n.body, moduleHasAbort, helpers)
+      const f = extractAsyncFacts(ts, sf, n.body, moduleHasAbort, helpers, bindings)
       for (const r of [runStaleDpor(f), runFinallyDpor(f), runAbortDpor(f)]) {
         explored += r.explored
         if (r.finding) findings.push(r.finding)

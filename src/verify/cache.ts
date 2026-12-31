@@ -1,8 +1,9 @@
 // lemmascript-exempt(io-adapter): Content-addressed VC cache with optional disk persistence using Node fs/crypto.
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { threadId } from "node:worker_threads"
 
 /** Cache key fields uniquely identifying a solver verification query. */
 export interface VcCacheKey {
@@ -95,7 +96,8 @@ const readDiskEntry = (diskDir: string, id: string): VcCacheEntry | undefined =>
 const writeDiskEntry = (diskDir: string, id: string, entry: VcCacheEntry): void => {
   mkdirSync(diskDir, { recursive: true })
   const target = join(diskDir, `${id}.json`)
-  const tmp = join(diskDir, `.${id}.${process.pid}.${Date.now()}.tmp`)
+  const nonce = randomBytes(4).toString("hex")
+  const tmp = join(diskDir, `.${id}.${process.pid}.${threadId}.${Date.now()}.${nonce}.tmp`)
   writeFileSync(tmp, JSON.stringify(entry), "utf8")
   renameSync(tmp, target)
 }

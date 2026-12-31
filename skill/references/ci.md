@@ -33,7 +33,7 @@ screenproof diff origin/main statechart.json --json
 ## Caps and determinism
 
 - `--profile fast` skips SMT/Bayleaf checks and the 5 deep suites for quick inner-loop feedback.
-- `--profile standard` runs correctness rules and deep suites (default zero-config).
+- `--profile standard` runs correctness rules and deep suites (default when no config is present).
 - `--profile strict` enables strict presets and treats warnings, caps, timeouts, and inconclusive results as failures (`exit 1`/`3`).
 - `--profile all` enables all opt-in policy presets without forcing `--strict` exit behavior.
 - `--max-files <n>` and `--max-duration <ms>` bound CI runtime and emit `cap/max-files` or `cap/max-duration` inconclusive findings.

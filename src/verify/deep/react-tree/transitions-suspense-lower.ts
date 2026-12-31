@@ -1,8 +1,8 @@
 // lemmascript-exempt(io-adapter): Bayleaf lowering and shared AST traversal helpers for React 19 transitions and Suspense verification.
 import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
-import type { EngineReceipt } from "../../../receipt"
-import { buildTransitionsModule, failedMemberSet, isKernelActive, runKernelObligations, uniqueModuleName, type LoweredAsyncStep, type TransitionPathSpec } from "./bayleaf-lower"
-import { fastCalleeName, type ReactTreeDeepFinding, type ReactTreeDeepOptions } from "./index"
+import { emitTransPath, failedMemberSet, type LoweredAsyncStep, type TransitionPathSpec } from "./bayleaf-lower"
+import { pushMeta, type SharedKernelBatch } from "./kernel-batch"
+import { fastCalleeName, type ReactTreeDeepFinding } from "./index"
 
 export const SETTER_RE = /^(?:set[A-Z]\w*|dispatch)$/
 const PASCAL_RE = /^[A-Z][A-Za-z0-9_]*$/
@@ -212,20 +212,27 @@ const maybeEmitTransFinding = (
   })
 }
 
-export const runTransitionsKernel = async (
-  ts: TsModule,
-  sf: TsSourceFile,
-  file: string,
-  opts: ReactTreeDeepOptions,
-  findings: ReactTreeDeepFinding[]
-): Promise<{ readonly receipt?: EngineReceipt; readonly proved: boolean }> => {
+export interface TransBatchAcc {
+  readonly meta: Map<string, { readonly file: string; readonly name: string; readonly line: number; readonly branch: string }[]>
+  readonly matched: Set<string>
+}
+
+export const enqueueTransitionObs = (ts: TsModule, sf: TsSourceFile, file: string, batch: SharedKernelBatch, acc: TransBatchAcc): void => {
   const obs: TransOb = { paths: [], meta: new Map() }
   collectFileTransitionObs(ts, sf, file, collectTransitionBindings(ts, sf), obs)
-  const modName = uniqueModuleName("UserTrans", file)
-  const src = buildTransitionsModule(modName, { paths: obs.paths, optimistic: [], boundaries: [] })
-  if (src === undefined) return { proved: false }
-  const res = await runKernelObligations("react/TransitionsSuspense", modName, src, file, opts)
-  const failed = failedMemberSet(res)
-  obs.meta.forEach((m, id) => maybeEmitTransFinding(file, id, m, failed, findings))
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: isKernelActive(res) }
+  const kb = batch.forKernel("react/TransitionsSuspense")
+  for (const p of obs.paths) {
+    const id = kb.add(`transPath:${p.steps.join(",")}`, "TransPath", (lid) => emitTransPath({ ...p, id: lid }))
+    const m = obs.meta.get(p.id)
+    if (m !== undefined) pushMeta(acc.meta, id, { file, ...m })
+  }
+  acc.matched.add(file)
 }
+
+export const applyBatchedTransFindings = (failed: ReadonlySet<string>, acc: TransBatchAcc, findings: ReactTreeDeepFinding[]): void => {
+  acc.meta.forEach((metas, id) => {
+    for (const m of metas) maybeEmitTransFinding(m.file, id, m, failed, findings)
+  })
+}
+
+export { failedMemberSet }

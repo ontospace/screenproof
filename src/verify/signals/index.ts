@@ -94,20 +94,117 @@ const compileSimpleCompute = (exprText: string, signalIds: readonly string[]): (
   return undefined
 }
 
-const collectDepsInBody = (ts: TsModule, sf: TsSourceFile, body: TsNode, signalIds: ReadonlySet<string>): { readonly staticDeps: string[]; readonly dynamicDeps: string[] } => {
+const PROP_NAME_PARENTS = new Set<number>()
+const DECL_NAME_PARENTS = new Set<number>()
+const getNamedParentSets = (ts: TsModule): readonly [ReadonlySet<number>, ReadonlySet<number>] => {
+  if (PROP_NAME_PARENTS.size === 0) {
+    for (const k of [ts.SyntaxKind.PropertyAccessExpression, ts.SyntaxKind.PropertyAssignment, ts.SyntaxKind.MethodDeclaration]) PROP_NAME_PARENTS.add(k)
+    for (const k of [ts.SyntaxKind.VariableDeclaration, ts.SyntaxKind.PropertyDeclaration, ts.SyntaxKind.PropertySignature, ts.SyntaxKind.Parameter]) DECL_NAME_PARENTS.add(k)
+  }
+  return [PROP_NAME_PARENTS, DECL_NAME_PARENTS]
+}
+const isBindingNameMatch = (p: TsNode, n: TsNode): boolean => {
+  const b = p as import("typescript").BindingElement
+  return b.name === n ? true : b.propertyName === n
+}
+const isNamedParent = (ts: TsModule, k: number): boolean => {
+  const [propSet, declSet] = getNamedParentSets(ts)
+  return propSet.has(k) || declSet.has(k)
+}
+const isNonReadIdentParent = (ts: TsModule, p: TsNode, n: TsNode): boolean => {
+  const k = p.kind
+  if (isNamedParent(ts, k)) return (p as import("typescript").NamedDeclaration).name === n
+  if (k === ts.SyntaxKind.CallExpression) return (p as import("typescript").CallExpression).expression === n
+  return k === ts.SyntaxKind.BindingElement ? isBindingNameMatch(p, n) : isSyntaxKindSkip(ts, k, p, n)
+}
+const NON_READ_PARENT_KINDS = new Set<number>()
+const getNonReadKinds = (ts: TsModule): ReadonlySet<number> => {
+  if (NON_READ_PARENT_KINDS.size === 0) {
+    NON_READ_PARENT_KINDS.add(ts.SyntaxKind.TypeReference)
+    NON_READ_PARENT_KINDS.add(ts.SyntaxKind.ImportSpecifier)
+    NON_READ_PARENT_KINDS.add(ts.SyntaxKind.ExportSpecifier)
+  }
+  return NON_READ_PARENT_KINDS
+}
+const isSyntaxKindSkip = (ts: TsModule, k: number, p: TsNode, n: TsNode): boolean =>
+  getNonReadKinds(ts).has(k) ? true : k === ts.SyntaxKind.LabeledStatement && (p as import("typescript").LabeledStatement).label === n
+
+const isBareSignalIdent = (ts: TsModule, n: TsNode, signalIds: ReadonlySet<string>): boolean => {
+  if (!ts.isIdentifier(n)) return false
+  if (!signalIds.has(n.text)) return false
+  return n.parent !== undefined ? !isNonReadIdentParent(ts, n.parent, n) : false
+}
+
+const isInsideTypeNode = (ts: TsModule, n: TsNode, boundary: TsNode): boolean => {
+  let cur: TsNode | undefined = n.parent
+  while (cur !== undefined && cur !== boundary) {
+    if (ts.isTypeNode(cur)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+const FN_OWNER_KINDS = new Set<number>()
+const isFnOwnerNode = (ts: TsModule, n: TsNode): boolean => {
+  if (FN_OWNER_KINDS.size === 0) {
+    FN_OWNER_KINDS.add(ts.SyntaxKind.FunctionDeclaration)
+    FN_OWNER_KINDS.add(ts.SyntaxKind.FunctionExpression)
+    FN_OWNER_KINDS.add(ts.SyntaxKind.ArrowFunction)
+    FN_OWNER_KINDS.add(ts.SyntaxKind.MethodDeclaration)
+  }
+  return FN_OWNER_KINDS.has(n.kind)
+}
+
+const findEnclosingFn = (ts: TsModule, n: TsNode, sf: TsSourceFile): TsNode => {
+  let cur: TsNode | undefined = n.parent
+  while (cur !== undefined && cur !== sf) {
+    if (isFnOwnerNode(ts, cur)) return cur
+    cur = cur.parent
+  }
+  return sf
+}
+
+const isScopeVisible = (owner: TsNode, consumer: TsNode, sf: TsSourceFile): boolean => {
+  if (owner === sf) return true
+  let cur: TsNode | undefined = consumer
+  while (cur !== undefined) {
+    if (cur === owner) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+const isShadowDecl = (ts: TsModule, n: TsNode, signalIds: ReadonlySet<string>): boolean => {
+  const isVarOrParam = n.kind === ts.SyntaxKind.VariableDeclaration ? true : n.kind === ts.SyntaxKind.Parameter
+  if (!isVarOrParam) return false
+  const name = (n as import("typescript").VariableDeclaration).name
+  return ts.isIdentifier(name) && signalIds.has(name.text)
+}
+
+const collectLocalShadows = (ts: TsModule, body: TsNode, signalIds: ReadonlySet<string>): Set<string> => {
+  const shadowed = new Set<string>()
+  const walk = (n: TsNode): void => {
+    if (isShadowDecl(ts, n, signalIds)) shadowed.add((n as import("typescript").VariableDeclaration | import("typescript").ParameterDeclaration).name.getText())
+    ts.forEachChild(n, walk)
+  }
+  walk(body)
+  return shadowed
+}
+
+const collectDepsInBody = (ts: TsModule, body: TsNode, signalIds: ReadonlySet<string>): { readonly staticDeps: string[]; readonly dynamicDeps: string[] } => {
+  const shadowed = collectLocalShadows(ts, body, signalIds)
+  const effectiveIds = shadowed.size > 0 ? new Set([...signalIds].filter((id) => !shadowed.has(id))) : signalIds
   const staticDeps = new Set<string>()
   const dynamicDeps = new Set<string>()
   const visit = (n: TsNode): void => {
+    if (ts.isTypeNode(n)) return
     let hit: string | undefined
-    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.arguments.length === 0 && signalIds.has(n.expression.text)) {
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.arguments.length === 0 && effectiveIds.has(n.expression.text)) {
       hit = n.expression.text
-    } else if (ts.isPropertyAccessExpression(n) && n.name.text === "value" && ts.isIdentifier(n.expression) && signalIds.has(n.expression.text)) {
+    } else if (ts.isPropertyAccessExpression(n) && n.name.text === "value" && ts.isIdentifier(n.expression) && effectiveIds.has(n.expression.text)) {
       hit = n.expression.text
-    } else if (ts.isIdentifier(n) && signalIds.has(n.text)) {
-      const p = n.parent
-      if (!(p && ts.isVariableDeclaration(p) && p.name === n) && !(p && ts.isCallExpression(p) && p.expression === n)) {
-        hit = n.text
-      }
+    } else if (isBareSignalIdent(ts, n, effectiveIds) && !isInsideTypeNode(ts, n, body)) {
+      hit = (n as import("typescript").Identifier).text
     }
     if (hit !== undefined) {
       if (isConditional(ts, n, body)) dynamicDeps.add(hit)
@@ -134,7 +231,8 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
   const nodes: SignalNode[] = []
   const signalIds = new Set<string>()
   const setterToSignal: Record<string, string> = {}
-  const pendingDerived: { readonly id: string; readonly kind: "computed" | "effect"; readonly body: TsNode }[] = []
+  const signalOwners = new Map<string, TsNode>()
+  const pendingDerived: { readonly id: string; readonly kind: "computed" | "effect"; readonly body: TsNode; readonly owner: TsNode }[] = []
   const state: { framework: SignalExtractResult["framework"] } = { framework: "unknown" }
   const setFramework = (fw: SignalExtractResult["framework"], force = false): void => {
     if (force || state.framework === "unknown") state.framework = fw
@@ -150,6 +248,7 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
         const setter = n.name.elements[1]?.getText(sf)
         if (id !== undefined) {
           signalIds.add(id)
+          signalOwners.set(id, findEnclosingFn(ts, n, sf))
           nodes.push({ id, kind: "source", initialValue: parseLiteralValue(ts, n.initializer.arguments[0]) })
           if (setter !== undefined) setterToSignal[setter] = id
         }
@@ -157,15 +256,18 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
         setFramework(callee === "signal" ? "preact" : callee === "$state" ? "svelte" : "effect", true)
         const id = n.name.text
         signalIds.add(id)
+        signalOwners.set(id, findEnclosingFn(ts, n, sf))
         nodes.push({ id, kind: "source", initialValue: parseLiteralValue(ts, n.initializer.arguments[0]) })
       } else if ((callee === "createMemo" || callee === "computed" || callee === "makeComputed" || callee === "$derived") && ts.isIdentifier(n.name)) {
         setFramework(callee === "createMemo" ? "solid" : callee === "computed" ? "preact" : callee === "$derived" ? "svelte" : "effect")
         const id = n.name.text
         const arg0 = n.initializer.arguments[0]
+        const owner = findEnclosingFn(ts, n, sf)
         signalIds.add(id)
+        signalOwners.set(id, owner)
         if (arg0 !== undefined) {
           const body = ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0) ? arg0.body : arg0
-          pendingDerived.push({ id, kind: "computed", body })
+          pendingDerived.push({ id, kind: "computed", body, owner })
         }
       }
     }
@@ -175,7 +277,7 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
         setFramework(callee === "createEffect" ? "solid" : callee === "effect" ? "preact" : callee === "$effect" ? "svelte" : "effect")
         const arg0 = n.arguments[0]
         if (arg0 !== undefined && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))) {
-          pendingDerived.push({ id: `effect_${pendingDerived.length}`, kind: "effect", body: arg0.body })
+          pendingDerived.push({ id: `effect_${pendingDerived.length}`, kind: "effect", body: arg0.body, owner: findEnclosingFn(ts, n, sf) })
         }
       }
     }
@@ -187,7 +289,8 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
   // Pass 2: collect static and dynamic dependencies + compile simple compute bodies.
   const allIds = [...signalIds]
   for (const item of pendingDerived) {
-    const deps = collectDepsInBody(ts, sf, item.body, signalIds)
+    const visibleIds = new Set(allIds.filter((id) => isScopeVisible(signalOwners.get(id) ?? sf, item.owner, sf)))
+    const deps = collectDepsInBody(ts, item.body, visibleIds)
     if (item.kind === "computed") {
       const compute = compileSimpleCompute(item.body.getText(sf), allIds)
       nodes.push({

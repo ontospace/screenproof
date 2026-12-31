@@ -186,10 +186,14 @@ const stepBlock = (ts: TsModule, sf: TsSourceFile, stmt: tsModule.Block, cell: T
   state.all = any(state.all, r.allPaths)
   return false
 }
+const tryBlockReset = (ts: TsModule, sf: TsSourceFile, stmt: tsModule.TryStatement, cell: TenantStateCell, state: { all: boolean; any: boolean }): boolean => {
+  analyzeTryStmt(ts, sf, stmt, cell, state)
+  return false
+}
 const stepStmt = (ts: TsModule, sf: TsSourceFile, stmt: TsStatement, rest: readonly TsStatement[], cell: TenantStateCell, state: { all: boolean; any: boolean }): boolean => {
   if (ts.isBlock(stmt)) return stepBlock(ts, sf, stmt, cell, state)
   if (ts.isIfStatement(stmt)) return analyzeIfStmt(ts, sf, stmt, rest, cell, state)
-  if (ts.isTryStatement(stmt)) analyzeTryStmt(ts, sf, stmt, cell, state)
+  if (ts.isTryStatement(stmt)) return tryBlockReset(ts, sf, stmt, cell, state)
   if (stmtHasResetForCell(ts, sf, stmt, cell)) Object.assign(state, { all: true, any: true })
   return any(ts.isReturnStatement(stmt), ts.isThrowStatement(stmt))
 }
@@ -273,13 +277,14 @@ const matchPropAsync = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly n
   if (!ts.isPropertyAccessExpression(n.expression)) return undefined
   return ASYNC_WRITE_METHODS.has(n.expression.name.text) ? { name: n.expression.expression.getText(sf), text: n.getText(sf) } : undefined
 }
-const matchIdentAsync = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined => {
-  if (ts.isCallExpression(n))
-    return all(ts.isIdentifier(n.expression), leafName(ts, n.expression).startsWith("set")) ? { name: leafName(ts, n.expression), text: n.getText(sf) } : undefined
-  if (ts.isBinaryExpression(n))
-    return all(n.operatorToken.kind === ts.SyntaxKind.EqualsToken, ts.isIdentifier(n.left)) ? { name: leafName(ts, n.left), text: n.getText(sf) } : undefined
-  return undefined
+const identCallHit = (ts: TsModule, sf: TsSourceFile, n: tsModule.CallExpression): { readonly name: string; readonly text: string } | undefined => {
+  const leaf = leafName(ts, n.expression)
+  return all(ts.isIdentifier(n.expression), leaf.startsWith("set")) ? { name: leaf, text: n.getText(sf) } : undefined
 }
+const identAssignHit = (ts: TsModule, sf: TsSourceFile, n: tsModule.BinaryExpression): { readonly name: string; readonly text: string } | undefined =>
+  all(n.operatorToken.kind === ts.SyntaxKind.EqualsToken, ts.isIdentifier(n.left)) ? { name: leafName(ts, n.left), text: n.getText(sf) } : undefined
+const matchIdentAsync = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined =>
+  ts.isCallExpression(n) ? identCallHit(ts, sf, n) : ts.isBinaryExpression(n) ? identAssignHit(ts, sf, n) : undefined
 const matchAsyncTarget = (ts: TsModule, sf: TsSourceFile, n: TsNode): { readonly name: string; readonly text: string } | undefined =>
   matchPropAsync(ts, sf, n) ?? matchIdentAsync(ts, sf, n)
 const extractAsyncWrite = (ts: TsModule, sf: TsSourceFile, node: TsNode, source: AsyncWriteSite["source"], loc: string, hasSignalOpt: boolean, out: AsyncWriteSite[]): void => {
@@ -323,6 +328,14 @@ const markMapKeyed = (cells: TenantStateCell[], recv: string): void => {
 }
 const isTenantMapSet = (method: string, args: tsModule.NodeArray<tsModule.Expression>, sf: TsSourceFile): boolean =>
   all(method === "set", args.length >= 2, args[0] !== undefined && hasTenantToken(args[0].getText(sf)))
+const VISIT_CALL_METHODS = new Set(["setItem", "open", "set", "then"])
+const isVisitCall = (ts: TsModule, n: tsModule.CallExpression): n is tsModule.CallExpression & { readonly expression: tsModule.PropertyAccessExpression } =>
+  ts.isPropertyAccessExpression(n.expression) ? VISIT_CALL_METHODS.has(n.expression.name.text) : false
+const tryFetchThen = (ts: TsModule, sf: TsSourceFile, n: tsModule.CallExpression, method: string, recv: string, path: string, asyncWrites: AsyncWriteSite[]): void => {
+  const arg0 = n.arguments[0]
+  if (all(method === "then", recv.includes("fetch("), arg0 !== undefined))
+    extractAsyncWrite(ts, sf, arg0!, "fetch", `${path}:${lineAt(sf, n)}`, recv.includes("signal"), asyncWrites)
+}
 const inspectVisitCall = (
   ts: TsModule,
   sf: TsSourceFile,
@@ -332,13 +345,12 @@ const inspectVisitCall = (
   addCell: (c: TenantStateCell) => void,
   asyncWrites: AsyncWriteSite[]
 ): void => {
-  if (!ts.isPropertyAccessExpression(n.expression)) return
-  const recv = n.expression.expression.getText(sf)
+  if (!isVisitCall(ts, n)) return
   const method = n.expression.name.text
+  const recv = n.expression.expression.getText(sf)
   if (inspectStorageCall(ts, sf, recv, method, `${path}:${lineAt(sf, n)}`, n.arguments[0], addCell)) return
   if (isTenantMapSet(method, n.arguments, sf)) return markMapKeyed(cells, recv)
-  if (all(method === "then", recv.includes("fetch("), n.arguments[0] !== undefined))
-    extractAsyncWrite(ts, sf, n.arguments[0]!, "fetch", `${path}:${lineAt(sf, n)}`, recv.includes("signal"), asyncWrites)
+  tryFetchThen(ts, sf, n, method, recv, path, asyncWrites)
 }
 const markLetWritten = (sf: TsSourceFile, n: tsModule.BinaryExpression, cells: TenantStateCell[]): void => {
   const idx = cells.findIndex((c) => all(c.kind === "module-let", c.name === n.left.getText(sf)))
@@ -381,6 +393,34 @@ const inspectVisitAwait = (ts: TsModule, sf: TsSourceFile, n: tsModule.AwaitExpr
   const parentFn = findEnclosingBlock(ts, n)
   if (parentFn !== undefined) extractAsyncWrite(ts, sf, parentFn, "await", `${path}:${lineAt(sf, n)}`, parentFn.getText(sf).includes("signal"), asyncWrites)
 }
+const dispatchTenantNode = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  n: TsNode,
+  path: string,
+  cells: TenantStateCell[],
+  addCell: (c: TenantStateCell) => void,
+  asyncWrites: AsyncWriteSite[],
+  flags: { readonly assign: boolean; readonly fetch: boolean }
+): void => {
+  if (ts.isCallExpression(n)) inspectVisitCall(ts, sf, n, path, cells, addCell, asyncWrites)
+  if (all(flags.assign, ts.isBinaryExpression(n))) inspectVisitAssign(ts, sf, n as tsModule.BinaryExpression, path, cells, asyncWrites)
+  if (all(flags.fetch, ts.isAwaitExpression(n))) inspectVisitAwait(ts, sf, n as tsModule.AwaitExpression, path, asyncWrites)
+}
+const visitTenantNode = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  n: TsNode,
+  path: string,
+  cells: TenantStateCell[],
+  addCell: (c: TenantStateCell) => void,
+  asyncWrites: AsyncWriteSite[],
+  flags: { readonly assign: boolean; readonly fetch: boolean }
+): void => {
+  if (ts.isTypeNode(n)) return
+  dispatchTenantNode(ts, sf, n, path, cells, addCell, asyncWrites, flags)
+  ts.forEachChild(n, (c) => visitTenantNode(ts, sf, c, path, cells, addCell, asyncWrites, flags))
+}
 const extractFileState = (
   ts: TsModule,
   src: TenantPurgeSource,
@@ -401,13 +441,14 @@ const extractFileState = (
     if (BOUNDARY_NAMES.has(lower(name))) boundaries.push({ name, location: `${src.path}:${lineAt(sf, node)}`, statements: body.statements })
   }
   sf.statements.forEach((stmt) => visitTopStmt(ts, sf, stmt, src, sources, addCell, addBoundary))
-  const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) inspectVisitCall(ts, sf, n, src.path, cells, addCell, asyncWrites)
-    else if (ts.isBinaryExpression(n)) inspectVisitAssign(ts, sf, n, src.path, cells, asyncWrites)
-    else if (ts.isAwaitExpression(n)) inspectVisitAwait(ts, sf, n, src.path, asyncWrites)
-    ts.forEachChild(n, visit)
+  const flags = {
+    assign: any(
+      cells.some((c) => c.kind === "module-let"),
+      src.code.includes("onmessage")
+    ),
+    fetch: src.code.includes("fetch("),
   }
-  visit(sf)
+  visitTenantNode(ts, sf, sf, src.path, cells, addCell, asyncWrites, flags)
 }
 
 const evaluateCellPaths = (ts: TsModule, cell: TenantStateCell, boundaries: readonly BoundaryFunctionInfo[], fallbackSf: TsSourceFile): TenantStateCell => {
@@ -418,21 +459,39 @@ const evaluateCellPaths = (ts: TsModule, cell: TenantStateCell, boundaries: read
   return { ...cell, clearedAllPaths: allOk, clearedPartialPaths: all(anyCleared, !allOk), clearTargets: results.filter((r) => r.allPaths).map((r) => r.name) }
 }
 
+const BOUNDARY_CUE_RE = /\b(?:logout|signout|switchorg|switchorganization|switchtenant|changetenant|changeorg|setsession|clearsession|resetsession|handlelogout|handlesignout)\b/i
+const STATE_CELL_CUE_RE = /\b(?:createSlice|atom|createContext|QueryClient|localStorage|sessionStorage|indexedDB|caches\.open|onmessage)\b|\bnew\s+(?:Map|Set)\b/
+const ZUSTAND_CUE_RE = /\bcreate\s*[<(]/
+const TOP_LET_CUE_RE = /(?:^|;)\s*(?:export\s+)?let\s+/m
+const hasZustandCue = (c: string): boolean => all(ZUSTAND_CUE_RE.test(c), any(/zustand/i.test(c), c.includes("set(")))
+const hasFetchAsyncCue = (c: string): boolean => all(/\bfetch\s*\(/.test(c), any(c.includes(".then"), /\bawait\b/.test(c)))
+const needsTenantAst = (c: string): boolean => any(BOUNDARY_CUE_RE.test(c), STATE_CELL_CUE_RE.test(c), hasZustandCue(c), TOP_LET_CUE_RE.test(c), hasFetchAsyncCue(c))
+const NON_PROD_PATH_RE = /(?:^|\/)(?:__tests__|tests?|fixtures?|e2e|bench|benchmarks?|scripts|tools|experiments|\.worktrees|\.out-west-qa)\/|\.(?:test|spec)\.[tj]sx?$/i
+const appRootOf = (loc: string): string => {
+  const p = loc.replace(/:\d+$/, "").replaceAll("\\", "/")
+  return /^((?:apps|packages|services|src\/experiments)\/[^/]+)\//.exec(p)?.[1] ?? (p.includes("/") ? p.slice(0, p.indexOf("/")) : "")
+}
+const rootsMatch = (a: string, b: string): boolean => any(a === "", b === "", a === b)
+const cellInBoundaryScope = (c: TenantStateCell, bs: readonly BoundaryFunctionInfo[]): boolean =>
+  bs.length > 0 && !NON_PROD_PATH_RE.test(c.location) && bs.some((b) => rootsMatch(appRootOf(b.location), appRootOf(c.location)))
+const resolveFallbackSf = (ts: TsModule, boundaries: readonly BoundaryFunctionInfo[]): TsSourceFile =>
+  boundaries.length > 0 ? ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024) : (undefined as unknown as TsSourceFile)
+
 /** Verify whole-app tenant-switch and logout 2-tenant non-interference in Z3 QF_LIA. */
 export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", stateCells: [], boundaryFunctions: [], asyncWrites: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const rawCells: TenantStateCell[] = []
-  const boundaries: BoundaryFunctionInfo[] = []
-  const asyncWrites: AsyncWriteSite[] = []
-  sources.forEach((src) => extractFileState(ts, src, src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code), sources, rawCells, boundaries, asyncWrites))
-  const fallbackSf = ts.createSourceFile("b.ts", "", ts.ScriptTarget.ES2024)
+  const [rawCells, boundaries, asyncWrites]: [TenantStateCell[], BoundaryFunctionInfo[], AsyncWriteSite[]] = [[], [], []]
+  const providerSources = sources.filter((s) => s.code.includes(".Provider"))
+  sources.forEach((src) => {
+    if (!needsTenantAst(src.code) || NON_PROD_PATH_RE.test(src.path.replaceAll("\\", "/"))) return
+    extractFileState(ts, src, src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code), providerSources, rawCells, boundaries, asyncWrites)
+  })
+  const fallbackSf = resolveFallbackSf(ts, boundaries)
   const stateCells = rawCells.map((c) => evaluateCellPaths(ts, c, boundaries, fallbackSf))
-  const activeCells = stateCells.filter((c) => all(c.written, any(boundaries.length > 0, c.keyedByTenant)))
-  const boundaryLabel = boundaries[0]?.name ?? "switchTenant"
-  const z3Opts = z3OptsFrom(options)
-  const findings: TenantPurgeFinding[] = []
-  const proved: ReceiptClaim[] = []
+  const activeCells = stateCells.filter((c) => all(c.written, any(cellInBoundaryScope(c, boundaries), c.keyedByTenant)))
+  const [boundaryLabel, z3Opts] = [boundaries[0]?.name ?? "switchTenant", z3OptsFrom(options)]
+  const [findings, proved]: [TenantPurgeFinding[], ReceiptClaim[]] = [[], []]
   const cellSmt = await Promise.all(activeCells.map((c) => evalCell(c, boundaryLabel, z3Opts, findings, proved)))
   const asyncSmt = await Promise.all(asyncWrites.map((w) => evalAsync(w, boundaryLabel, z3Opts, findings, proved)))
   return finalizeTenantReport(stateCells, boundaries, asyncWrites, findings, proved, [...cellSmt, ...asyncSmt].every(Boolean) ? "smt-proved" : "static-ir-proved")

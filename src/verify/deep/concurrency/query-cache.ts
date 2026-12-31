@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Deep query/cache coherency and optimistic-UI linearizability verifier using AST prefix matching and DPOR.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
+import type { VcCache } from "../../cache"
 import { loadTypeScript } from "../../hir"
 
 type TsModule = typeof import("typescript")
@@ -26,6 +27,8 @@ export interface QueryCacheOptions {
   readonly useSmt?: boolean
   readonly smtTimeoutMs?: number
   readonly z3Path?: string
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
 }
 
 export interface QueryCacheReport {

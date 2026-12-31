@@ -1,16 +1,8 @@
 // lemmascript-exempt(io-adapter): Project metadata, Flight boundary detection, and Bayleaf/Z3 lowering for React 19 reconcile-hydration verification.
 import { resolveLocalTsImport, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import {
-  buildReconcileModule,
-  checkKeyInjectivityZ3,
-  isKernelActive,
-  isSmtActive,
-  maybePushReceipt,
-  runKernelObligations,
-  uniqueModuleName,
-  type ReconcileObligations,
-} from "./bayleaf-lower"
+import { checkKeyInjectivityZ3, emitFlight, emitHydration, emitKeyCheck, isSmtActive, maybePushReceipt, uniqueModuleName, type ReconcileObligations } from "./bayleaf-lower"
+import type { SharedKernelBatch } from "./kernel-batch"
 import type { ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
 
 export const PASCAL_RE = /^[A-Z][A-Za-z0-9_]*$/
@@ -120,23 +112,18 @@ const buildReconcileObs = (findings: readonly ReactTreeDeepFinding[]): Reconcile
   }
 }
 
-const runReconcileDafny = async (ob: ReconcileObligations, modName: string, opts: ReactTreeDeepOptions, receipts: EngineReceipt[]): Promise<boolean> => {
-  const src = buildReconcileModule(modName, ob)
-  if (src === undefined) return false
-  const res = await runKernelObligations("react/ReconcileHydration", modName, src, "reconcile-hydration.dfy", opts)
-  maybePushReceipt(receipts, res.receipt)
-  return isKernelActive(res)
+export const enqueueReconcileObs = (findings: readonly ReactTreeDeepFinding[], batch: SharedKernelBatch): ReconcileObligations => {
+  const ob = buildReconcileObs(findings)
+  const kb = batch.forKernel("react/ReconcileHydration")
+  ob.keys.forEach((k) => kb.add(`keyCheck:${k.kind}`, "KeyInj", (id) => emitKeyCheck({ ...k, id })))
+  ob.hydrations.forEach((h) => kb.add(`hyd:${Number(h.deterministic)}`, "HydDet", (id) => emitHydration({ ...h, id })))
+  ob.flights.forEach((fl) => kb.add(`flight:${fl.kind}`, "FlightWire", (id) => emitFlight({ ...fl, id })))
+  return ob
 }
 
-export const runReconcileKernel = async (
-  findings: readonly ReactTreeDeepFinding[],
-  opts: ReactTreeDeepOptions
-): Promise<{ readonly receipts: EngineReceipt[]; readonly active: boolean }> => {
-  const ob = buildReconcileObs(findings)
+export const runReconcileKeyZ3 = async (ob: ReconcileObligations, opts: ReactTreeDeepOptions, receipts: EngineReceipt[]): Promise<boolean> => {
   const modName = uniqueModuleName("UserRecon", `${ob.keys[0]?.kind}_${ob.hydrations[0]?.deterministic}_${ob.flights.length}`)
-  const receipts: EngineReceipt[] = []
-  const dafnyActive = await runReconcileDafny(ob, modName, opts, receipts)
   const zr = await checkKeyInjectivityZ3(ob.keys, `screenproof/react-keys/${modName}`, opts)
   maybePushReceipt(receipts, zr.receipt)
-  return { receipts, active: dafnyActive || isSmtActive(zr) }
+  return isSmtActive(zr)
 }

@@ -93,10 +93,27 @@ const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVe
  * Verify a single React `.tsx` component against the P11 closed abstract effect algebra.
  * Lowers hooks, async CPS points, refs, sync stores, and effect termination obligations.
  */
+const SOLID_IMPORT_RE = /\bfrom\s+["']solid-js(?:\/[^"']*)?["']|\bimport\s+["']solid-js(?:\/[^"']*)?["']/
+const REACT_IMPORT_RE = /\bfrom\s+["'](?:react|react-dom|react-native|preact)(?:\/[^"']*)?["']/
+const isNonReactJsxModule = (source: string): boolean => SOLID_IMPORT_RE.test(source) && !REACT_IMPORT_RE.test(source)
+
 export const verifyReactComponent = async (
   source: string,
   opts: ReactVerifyOptions & { readonly cache?: VcCache; readonly sourceFile?: import("typescript").SourceFile } = {}
 ): Promise<ReactVerificationReport> => {
+  if (isNonReactJsxModule(source)) {
+    return {
+      ok: true,
+      inconclusive: false,
+      component: opts.fileName ?? "component.tsx",
+      proofLevel: "static-ir-proved",
+      effectsUsed: [],
+      termination: { status: "proved", reason: "acyclic", level: "static-ir-proved" },
+      findings: [],
+      receipts: [],
+      trustBoundary: DEFAULT_REACT_TRUST_BOUNDARY,
+    }
+  }
   const lowered = await lowerReactModule(source, opts.fileName ?? "component.tsx", opts.hookSummaries ?? {}, opts.sourceFile)
   if (lowered.unsupported.length > 0 || lowered.components.length === 0) {
     const reason = lowered.unsupported[0] ?? "No React component found in source"

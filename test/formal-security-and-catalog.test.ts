@@ -10,7 +10,7 @@ import { findZ3Binary } from "../src/verify/smt"
 
 const ROOT = resolve(import.meta.dir, "..")
 const DEEP_DIR = join(ROOT, "src/verify/deep")
-const DOCS_RULES = join(ROOT, "docs/plugins-and-rules.md")
+const DOCS_RULES = join(ROOT, "docs/cli.md")
 const RAW_SMT_RE = /\(define-fun|\(assert\b|!val!|DafnyDt!|poly!/
 const hasZ3 = findZ3Binary() !== undefined
 
@@ -201,7 +201,7 @@ describe("deep rule catalog completeness", () => {
     expect(missing).toEqual([])
   })
 
-  test("docs/plugins-and-rules.md total rule count matches screenproof rules --profile all --json", () => {
+  test("docs/cli.md total rule count matches screenproof rules --profile all --json", () => {
     const res = spawnSync(process.execPath, [join(ROOT, "src/bin/screenproof.ts"), "rules", "--profile", "all", "--json"], { encoding: "utf8", timeout: 15_000 })
     expect(res.status).toBe(0)
     const parsed = JSON.parse(res.stdout) as unknown

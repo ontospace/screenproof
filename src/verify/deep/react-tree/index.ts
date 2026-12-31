@@ -1,16 +1,17 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import { createVcCache, type VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
-import { verifyBailoutContracts } from "./bailout-contracts"
-import { verifyCommitOrder } from "./commit-order"
-import { verifyConcurrent } from "./concurrent"
-import { verifyIdentityLeak } from "./identity-leak"
+import { prepareBailoutContracts, verifyBailoutContracts } from "./bailout-contracts"
+import { prepareCommitOrder, verifyCommitOrder } from "./commit-order"
+import { prepareConcurrent, verifyConcurrent } from "./concurrent"
+import { prepareIdentityLeak, verifyIdentityLeak } from "./identity-leak"
+import { createSharedKernelBatch } from "./kernel-batch"
 import { verifyPingPong } from "./ping-pong"
-import { verifyReconcileHydration } from "./reconcile-hydration"
-import { verifyRefsLifecycle } from "./refs-lifecycle"
-import { verifySyncStore } from "./sync-store"
-import { verifyTransitionsSuspense } from "./transitions-suspense"
+import { prepareReconcileHydration, verifyReconcileHydration } from "./reconcile-hydration"
+import { prepareRefsLifecycle, verifyRefsLifecycle } from "./refs-lifecycle"
+import { prepareSyncStore, verifySyncStore } from "./sync-store"
+import { prepareTransitionsSuspense, verifyTransitionsSuspense } from "./transitions-suspense"
 
 /** Source unit accepted by all deep React-tree verifiers (accepts optional cached AST). */
 export interface ReactTreeSourceFile {
@@ -26,6 +27,8 @@ export interface ReactTreeDeepOptions {
   readonly cache?: VcCache
   readonly signal?: AbortSignal
   readonly astCache?: SharedAstCache
+  /** Optional split selector allowing worker shards to run React-tree groups in parallel. */
+  readonly reactTreeGroup?: "a" | "b"
 }
 
 /** Fast AST node name lookup avoiding `getText(sf)` trivia scanning for identifiers and property chains. */
@@ -150,36 +153,86 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
  * bailout/memo/context/strict-mode contracts, refs lifecycle, transitions/suspense/error-boundary,
  * and reconciliation/hydration/Activity/Flight/flushSync contracts.
  */
-const withSharedCache = (opts: ReactTreeDeepOptions): ReactTreeDeepOptions => (opts.cache !== undefined ? opts : { ...opts, cache: createVcCache() })
+const resolveAstCache = (opts: ReactTreeDeepOptions, ts: typeof import("typescript") | undefined): SharedAstCache | undefined =>
+  opts.astCache ?? (ts !== undefined ? createAstCache(ts) : undefined)
+
+const withSharedOpts = (opts: ReactTreeDeepOptions, astCache: SharedAstCache | undefined): ReactTreeDeepOptions => ({
+  ...opts,
+  cache: opts.cache ?? createVcCache(),
+  ...(astCache !== undefined ? { astCache } : {}),
+})
+
+const abortedReport = (): ReactTreeDeepReport => ({
+  ok: true,
+  proofLevel: "static-ir-proved",
+  findings: [],
+  proved: [],
+  receipts: [],
+  trustBoundary: REACT_TREE_DEEP_TRUST_BOUNDARY,
+})
+
+const hasSmtItem = (findings: readonly ReactTreeDeepFinding[], proved: readonly ReceiptClaim[]): boolean =>
+  findings.some((f) => f.level === "smt-proved") || proved.some((p) => p.level === "smt-proved")
+
+const reportLevelOf = (
+  results: readonly ReactTreeCheckResult[],
+  receipts: readonly EngineReceipt[],
+  findings: readonly ReactTreeDeepFinding[],
+  proved: readonly ReceiptClaim[]
+): ProofLevel => (receipts.length > 0 || hasSmtItem(findings, proved) || results.some((r) => r.proofLevel === "smt-proved") ? "smt-proved" : "static-ir-proved")
+
+const runGroupA = async (files: readonly ReactTreeSourceFile[], sharedOpts: ReactTreeDeepOptions, batch: ReturnType<typeof createSharedKernelBatch>) => {
+  const [pingPong, fCommit, fConc] = await Promise.all([
+    verifyPingPong(files, sharedOpts),
+    prepareCommitOrder(files, sharedOpts, batch),
+    prepareConcurrent(files, sharedOpts, batch),
+  ])
+  await batch.flush(sharedOpts)
+  return [pingPong, fCommit(), fConc()]
+}
+
+const runGroupB = async (files: readonly ReactTreeSourceFile[], sharedOpts: ReactTreeDeepOptions, batch: ReturnType<typeof createSharedKernelBatch>) => {
+  const [fIdent, fStore, fBailout, fRefs, fTrans, fRecon] = await Promise.all([
+    prepareIdentityLeak(files, sharedOpts, batch),
+    prepareSyncStore(files, sharedOpts, batch),
+    prepareBailoutContracts(files, sharedOpts, batch),
+    prepareRefsLifecycle(files, sharedOpts, batch),
+    prepareTransitionsSuspense(files, sharedOpts, batch),
+    prepareReconcileHydration(files, sharedOpts, batch),
+  ])
+  await batch.flush(sharedOpts)
+  return [fIdent(), fStore(), fBailout(), fRefs(), fTrans(), fRecon()]
+}
+
+const runAllReactGroups = async (files: readonly ReactTreeSourceFile[], sharedOpts: ReactTreeDeepOptions, batch: ReturnType<typeof createSharedKernelBatch>) => {
+  const [pingPong, fCommit, fIdent, fConc, fStore, fBailout, fRefs, fTrans, fRecon] = await Promise.all([
+    verifyPingPong(files, sharedOpts),
+    prepareCommitOrder(files, sharedOpts, batch),
+    prepareIdentityLeak(files, sharedOpts, batch),
+    prepareConcurrent(files, sharedOpts, batch),
+    prepareSyncStore(files, sharedOpts, batch),
+    prepareBailoutContracts(files, sharedOpts, batch),
+    prepareRefsLifecycle(files, sharedOpts, batch),
+    prepareTransitionsSuspense(files, sharedOpts, batch),
+    prepareReconcileHydration(files, sharedOpts, batch),
+  ])
+  await batch.flush(sharedOpts)
+  return [pingPong, fCommit(), fIdent(), fConc(), fStore(), fBailout(), fRefs(), fTrans(), fRecon()]
+}
+
+const selectReactGroup = (group: ReactTreeDeepOptions["reactTreeGroup"]) => (group === "a" ? runGroupA : group === "b" ? runGroupB : runAllReactGroups)
 
 export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
-  if (opts.signal?.aborted) {
-    return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: REACT_TREE_DEEP_TRUST_BOUNDARY }
-  }
-  const sharedOpts = withSharedCache(opts)
-  const ts = await loadTypeScript()
-  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: getCachedAst(ts, sharedOpts.astCache, f.path, f.code) })) : files
-  const results = await Promise.all([
-    verifyPingPong(parsedFiles, sharedOpts),
-    verifyCommitOrder(parsedFiles, sharedOpts),
-    verifyIdentityLeak(parsedFiles, sharedOpts),
-    verifyConcurrent(parsedFiles, sharedOpts),
-    verifySyncStore(parsedFiles, sharedOpts),
-    verifyBailoutContracts(parsedFiles, sharedOpts),
-    verifyRefsLifecycle(parsedFiles, sharedOpts),
-    verifyTransitionsSuspense(parsedFiles, sharedOpts),
-    verifyReconcileHydration(parsedFiles, sharedOpts),
-  ])
-
+  if (opts.signal?.aborted) return abortedReport()
+  const ts = opts.astCache === undefined ? await loadTypeScript() : undefined
+  const sharedOpts = withSharedOpts(opts, resolveAstCache(opts, ts))
+  const results = await selectReactGroup(opts.reactTreeGroup)(files, sharedOpts, createSharedKernelBatch())
   const findings = results.flatMap((r) => r.findings)
   const proved = results.flatMap((r) => r.proved)
   const receipts = results.flatMap((r) => r.receipts)
-  const hasSmt =
-    receipts.length > 0 || findings.some((f) => f.level === "smt-proved") || proved.some((p) => p.level === "smt-proved") || results.some((r) => r.proofLevel === "smt-proved")
-
   return {
     ok: !findings.some((f) => f.severity === "error"),
-    proofLevel: hasSmt ? "smt-proved" : "static-ir-proved",
+    proofLevel: reportLevelOf(results, receipts, findings, proved),
     findings,
     proved,
     receipts,

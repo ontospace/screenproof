@@ -1,16 +1,8 @@
 // lemmascript-exempt(io-adapter): React 19 ref callback, effect cleanup stale-ref, and useImperativeHandle contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
-import {
-  buildRenderCommitModule,
-  isKernelActive,
-  markFileSmt,
-  maybePushReceipt,
-  runKernelObligations,
-  uniqueModuleName,
-  upgradeResultWithReceipts,
-  type RefLifecycleSpec,
-} from "./bayleaf-lower"
+import { emitRefLifecycle, isKernelActive, upgradeResultWithReceipts } from "./bayleaf-lower"
+import { createSharedKernelBatch, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import { emptyCheckResult, getReactSourceFile, isAssignOp, isFnLike, type CallExpr } from "./sync-store"
 
@@ -20,27 +12,36 @@ type StaleHit = { readonly node: TsNode; readonly name: string }
 const REFS_CUE_RE = /\bref\s*=|\buseImperativeHandle\b|\buseEffect\b|\buseLayoutEffect\b/
 const EFFECT_CALLEES = new Set(["useEffect", "React.useEffect", "useLayoutEffect", "React.useLayoutEffect"])
 const IMPERATIVE_CALLEES = new Set(["useImperativeHandle", "React.useImperativeHandle"])
-const REF_CALLEES = new Set(["useRef", "React.useRef"])
-const REF_NAME_RE = /^(?:ref|[A-Za-z0-9_]*Ref)$/
 const NON_VOID_PUSH_METHODS = new Set(["push", "unshift", "set", "add"])
 
-const isUseRefCall = (ts: TsModule, init: TsExpression): boolean => ts.isCallExpression(init) && REF_CALLEES.has(fastCalleeName(ts, init.expression))
+const isRefAttr = (ts: TsModule, sf: TsSourceFile, node: TsNode): node is import("typescript").JsxAttribute => ts.isJsxAttribute(node) && node.name.getText(sf) === "ref"
 
-const isUseRefDecl = (ts: TsModule, node: TsNode): string | undefined => {
-  if (!ts.isVariableDeclaration(node) || node.initializer === undefined) return undefined
-  return refDeclName(ts, node.name, node.initializer)
+const isCurrentAssignLeft = (ts: TsModule, node: TsNode): string | undefined => {
+  if (!ts.isBinaryExpression(node) || !isAssignOp(ts, node.operatorToken.kind)) return undefined
+  const prop = isCurrentRefAccess(ts, node.left)
+  return prop !== undefined ? (prop.expression as import("typescript").Identifier).text : undefined
 }
 
-const refDeclName = (ts: TsModule, name: import("typescript").BindingName, init: TsExpression): string | undefined => {
-  if (!ts.isIdentifier(name)) return undefined
-  return isUseRefCall(ts, unwrapExpr(ts, init)) ? name.text : undefined
+const collectAssignedRefsInCb = (ts: TsModule, cb: TsNode, out: Set<string>): void => {
+  const visit = (n: TsNode): void => {
+    const name = isCurrentAssignLeft(ts, n)
+    if (name !== undefined) out.add(name)
+    ts.forEachChild(n, visit)
+  }
+  visit(cb)
 }
 
-const collectUseRefVars = (ts: TsModule, sf: TsSourceFile): Set<string> => {
+const recordJsxRefExpr = (ts: TsModule, raw: TsExpression, out: Set<string>): void => {
+  const expr = unwrapExpr(ts, raw)
+  if (ts.isIdentifier(expr)) out.add(expr.text)
+  else if (isFnLike(ts, expr)) collectAssignedRefsInCb(ts, expr, out)
+}
+
+const collectJsxAttachedRefs = (ts: TsModule, sf: TsSourceFile): Set<string> => {
   const refs = new Set<string>()
   const visit = (node: TsNode): void => {
-    const name = isUseRefDecl(ts, node)
-    if (name !== undefined) refs.add(name)
+    const raw = isRefAttr(ts, sf, node) ? extractJsxExpr(ts, node) : undefined
+    if (raw !== undefined) recordJsxRefExpr(ts, raw, refs)
     ts.forEachChild(node, visit)
   }
   visit(sf)
@@ -85,24 +86,30 @@ const checkCallbackRefAttr = (ts: TsModule, sf: TsSourceFile, file: string, attr
   })
 }
 
-const isWriteTarget = (ts: TsModule, node: PropAccess): boolean => {
+const isBinaryWriteTarget = (ts: TsModule, node: PropAccess): boolean => {
   const parent = node.parent
-  if (parent === undefined || !ts.isBinaryExpression(parent)) return false
-  return isAssignOp(ts, parent.operatorToken.kind) && parent.left === node
+  return parent !== undefined && ts.isBinaryExpression(parent) && isAssignOp(ts, parent.operatorToken.kind) && parent.left === node
 }
+
+const isIncDecOp = (ts: TsModule, op: import("typescript").SyntaxKind): boolean => op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken
+
+const isUnaryIncDec = (ts: TsModule, p: TsNode): p is import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression =>
+  (ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && isIncDecOp(ts, p.operator)
+
+const isUnaryWriteTarget = (ts: TsModule, node: PropAccess): boolean => node.parent !== undefined && isUnaryIncDec(ts, node.parent) && node.parent.operand === node
+
+const isWriteTarget = (ts: TsModule, node: PropAccess): boolean => isBinaryWriteTarget(ts, node) || isUnaryWriteTarget(ts, node)
 
 const isCurrentRefAccess = (ts: TsModule, node: TsNode): PropAccess | undefined => {
   if (!ts.isPropertyAccessExpression(node) || node.name.text !== "current") return undefined
   return ts.isIdentifier(node.expression) ? node : undefined
 }
 
-const isTrackedRefName = (refName: string, refVars: ReadonlySet<string>): boolean => refVars.has(refName) || REF_NAME_RE.test(refName)
-
-const staleRefOf = (ts: TsModule, node: TsNode, refVars: ReadonlySet<string>): StaleHit | undefined => {
+const staleRefOf = (ts: TsModule, node: TsNode, jsxRefs: ReadonlySet<string>): StaleHit | undefined => {
   const prop = isCurrentRefAccess(ts, node)
   if (prop === undefined) return undefined
   const refName = (prop.expression as import("typescript").Identifier).text
-  return isTrackedRefName(refName, refVars) && !isWriteTarget(ts, prop) ? { node, name: `${refName}.current` } : undefined
+  return jsxRefs.has(refName) && !isWriteTarget(ts, prop) ? { node, name: `${refName}.current` } : undefined
 }
 
 const findStaleRefRead = (ts: TsModule, cleanupBody: TsNode, refVars: ReadonlySet<string>): StaleHit | undefined => {
@@ -182,10 +189,10 @@ const handleRefsCall = (ts: TsModule, sf: TsSourceFile, file: string, node: Call
 }
 
 const inspectRefsFile = (ts: TsModule, file: string, sf: TsSourceFile, out: ReactTreeDeepFinding[]): void => {
-  const refVars = collectUseRefVars(ts, sf)
+  const jsxRefs = collectJsxAttachedRefs(ts, sf)
   const visit = (node: TsNode): void => {
     if (ts.isJsxAttribute(node)) checkCallbackRefAttr(ts, sf, file, node, out)
-    if (ts.isCallExpression(node)) handleRefsCall(ts, sf, file, node, refVars, out)
+    if (ts.isCallExpression(node)) handleRefsCall(ts, sf, file, node, jsxRefs, out)
     ts.forEachChild(node, visit)
   }
   visit(sf)
@@ -193,34 +200,6 @@ const inspectRefsFile = (ts: TsModule, file: string, sf: TsSourceFile, out: Reac
 
 const hasRefUnbalanced = (fileFindings: readonly ReactTreeDeepFinding[]): boolean =>
   fileFindings.some((f) => f.code === "react-callback-ref-implicit-return" || f.code === "react-cleanup-stale-ref-read")
-
-const runRefsKernel = async (
-  file: string,
-  fileFindings: readonly ReactTreeDeepFinding[],
-  opts: ReactTreeDeepOptions
-): Promise<{ readonly receipt?: EngineReceipt; readonly proved: boolean }> => {
-  const refs: RefLifecycleSpec[] = [{ id: "RefLife_0", balanced: !hasRefUnbalanced(fileFindings) }]
-  const modName = uniqueModuleName("UserRefs", file)
-  const src = buildRenderCommitModule(modName, { orders: [], refs })
-  if (src === undefined) return { proved: false }
-  const res = await runKernelObligations("react/RenderCommit", modName, src, file, opts)
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), proved: isKernelActive(res) }
-}
-
-const runOneRefFile = async (
-  ts: TsModule,
-  file: ReactTreeSourceFile,
-  opts: ReactTreeDeepOptions,
-  findings: ReactTreeDeepFinding[],
-  receipts: EngineReceipt[]
-): Promise<boolean> => {
-  const before = findings.length
-  inspectRefsFile(ts, file.path, getReactSourceFile(ts, file), findings)
-  if (!REFS_CUE_RE.test(file.code)) return false
-  const kr = await runRefsKernel(file.path, findings.slice(before), opts)
-  maybePushReceipt(receipts, kr.receipt)
-  return kr.proved
-}
 
 const finishRefsResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
   const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
@@ -231,21 +210,45 @@ const finishRefsResult = (findings: ReactTreeDeepFinding[], receipts: EngineRece
   return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
 }
 
-const runRefFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
-  let findings: ReactTreeDeepFinding[] = []
-  const receipts: EngineReceipt[] = []
-  let hasFormal = false
-  for (const file of files) {
-    const proved = await runOneRefFile(ts, file, opts, findings, receipts)
-    hasFormal = hasFormal || proved
-    findings = proved ? markFileSmt(findings, file.path) : findings
+const markMatchedSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
+  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+
+const collectRefFile = (
+  ts: TsModule,
+  file: ReactTreeSourceFile,
+  opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch,
+  findings: ReactTreeDeepFinding[],
+  matched: Set<string>
+): void => {
+  if (!REFS_CUE_RE.test(file.code)) return
+  const before = findings.length
+  inspectRefsFile(ts, file.path, getReactSourceFile(ts, file, opts.astCache), findings)
+  const balanced = !hasRefUnbalanced(findings.slice(before))
+  batch.forKernel("react/RenderCommit").add(`refLife:${balanced ? 1 : 0}`, "RefLife", (id) => emitRefLifecycle({ id, balanced }))
+  matched.add(file.path)
+}
+
+/** Collect ref-lifecycle obligations across matched files into a shared `RenderCommit` kernel batch. */
+export const prepareRefsLifecycle = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => REFS_CUE_RE.test(f.code))) return emptyCheckResult
+  const ts = await loadTypeScript()
+  if (ts === undefined) return emptyCheckResult
+  const findings: ReactTreeDeepFinding[] = []
+  const matched = new Set<string>()
+  for (const file of files) collectRefFile(ts, file, opts, batch, findings, matched)
+  return () => {
+    const res = batch.resultOf("react/RenderCommit")
+    const hasFormal = res !== undefined && isKernelActive(res)
+    const receipts: EngineReceipt[] = res?.receipt !== undefined ? [res.receipt] : []
+    return finishRefsResult(hasFormal ? markMatchedSmt(findings, matched) : findings, receipts, hasFormal)
   }
-  return finishRefsResult(findings, receipts, hasFormal)
 }
 
 /** Verify React 19 callback ref return values, stale ref reads in cleanup, and `useImperativeHandle` deps. */
 export const verifyRefsLifecycle = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => REFS_CUE_RE.test(f.code))) return emptyCheckResult()
-  const ts = await loadTypeScript()
-  return ts === undefined ? emptyCheckResult() : runRefFiles(ts, files, opts)
+  const batch = createSharedKernelBatch()
+  const finish = await prepareRefsLifecycle(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

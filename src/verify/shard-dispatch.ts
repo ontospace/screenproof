@@ -16,6 +16,16 @@ export interface ShardDispatchOptions {
   readonly enabledRuleIds: ReadonlySet<string>
   readonly deepEnabledRuleIds: ReadonlySet<string>
   readonly skipSmt: boolean
+  readonly skipFormal?: boolean
+  readonly skipStatic?: boolean
+  readonly skipProve?: boolean
+  readonly runExtract?: boolean
+  readonly runFuzz?: boolean
+  readonly maxStates?: number
+  readonly maxZones?: number
+  readonly fuzzRuns?: number
+  readonly fuzzSeed?: number
+  readonly fuzzTwice?: boolean
   readonly onlyFiles?: ReadonlySet<string>
   readonly cacheDir?: string
   readonly timeoutMs?: number
@@ -29,6 +39,17 @@ export interface ShardDispatchResult {
   readonly coveredRuleIds: ReadonlySet<string>
   readonly jsxFilesScanned: number
   readonly jsxOk: boolean
+  readonly extractResult?: {
+    readonly findings: readonly ReceiptFinding[]
+    readonly proved: readonly ReceiptClaim[]
+    readonly trustBoundary: readonly TrustBoundaryItem[]
+    readonly coveredRuleIds: ReadonlySet<string>
+  }
+  readonly fuzzResult?: {
+    readonly findings: readonly ReceiptFinding[]
+    readonly proved: readonly ReceiptClaim[]
+    readonly trustBoundary: readonly TrustBoundaryItem[]
+  }
 }
 
 const AGGREGATE_FORMAL_SUBJECTS = new Set([
@@ -45,18 +66,17 @@ const AGGREGATE_FORMAL_SUBJECTS = new Set([
   "core/signal-proof",
 ])
 
-const resolveWorkerUrl = (): URL | undefined => {
-  const mjsUrl = new URL("./shard-worker.mjs", import.meta.url)
-  try {
-    if (existsSync(fileURLToPath(mjsUrl))) return mjsUrl
-  } catch {
-    // Ignore non-file URLs.
-  }
-  const tsUrl = new URL("./shard-worker.ts", import.meta.url)
-  try {
-    if (existsSync(fileURLToPath(tsUrl))) return tsUrl
-  } catch {
-    // Ignore non-file URLs.
+const WORKER_CANDIDATES = ["./shard-worker.mjs", "../verify/shard-worker.mjs", "./shard-worker.ts", "../verify/shard-worker.ts"] as const
+
+/** Resolve the shard worker entrypoint across source (`src/verify/`) and bundled (`dist/chunks/` -> `dist/verify/`) layouts. */
+export const resolveWorkerUrl = (baseUrl: string | URL = import.meta.url): URL | undefined => {
+  for (const candidate of WORKER_CANDIDATES) {
+    try {
+      const url = new URL(candidate, baseUrl)
+      if (existsSync(fileURLToPath(url))) return url
+    } catch {
+      // Ignore non-file URLs.
+    }
   }
   return undefined
 }
@@ -147,12 +167,26 @@ const mergeOutputs = (outputs: readonly ShardWorkerOutput[], shardCount: number)
   const coveredRuleIds = new Set<string>()
   let jsxFilesScanned = 0
   let jsxOk = true
+  let extractResult: ShardDispatchResult["extractResult"]
+  let fuzzResult: ShardDispatchResult["fuzzResult"]
 
   const findingsByCode = new Set<string>()
   const aggProvedStats = new Map<string, { count: number; files: number; template: ReceiptClaim }>()
   const aggCoveredCount = new Map<string, number>()
 
   for (const out of outputs) {
+    if (out.extractResult !== undefined) {
+      extractResult = {
+        findings: out.extractResult.findings,
+        proved: out.extractResult.proved,
+        trustBoundary: out.extractResult.trustBoundary,
+        coveredRuleIds: new Set(out.extractResult.coveredRuleIds),
+      }
+    }
+    if (out.fuzzResult !== undefined) {
+      fuzzResult = out.fuzzResult
+    }
+    if (out.kind === "extract" || out.kind === "fuzz") continue
     jsxFilesScanned += out.jsxFilesScanned
     if (!out.jsxOk) jsxOk = false
     for (const f of out.findings) {
@@ -192,66 +226,114 @@ const mergeOutputs = (outputs: readonly ShardWorkerOutput[], shardCount: number)
     })
   }
   proved.push(...directProved)
-  return { findings, proved, trustBoundary, coveredRuleIds, jsxFilesScanned, jsxOk }
+  return {
+    findings,
+    proved,
+    trustBoundary,
+    coveredRuleIds,
+    jsxFilesScanned,
+    jsxOk,
+    ...(extractResult !== undefined ? { extractResult } : {}),
+    ...(fuzzResult !== undefined ? { fuzzResult } : {}),
+  }
 }
 
-/** Dispatch per-file checks plus dedicated `deep/react` and `deep/security` suites across worker threads. */
+const FUZZ_EXT_RE = /\.(?:ts|tsx|mts|cts)$/
+
+const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
+
+const buildFeatures = (project: ProjectSnapshot): ShardWorkerInput["features"] => ({
+  hasReact: project.hasReact === true,
+  hasExpo: project.hasExpo === true,
+  hasEffect: project.hasEffect === true,
+  hasExact: project.hasExact === true,
+  hasLintPreset: project.hasLintPreset === true,
+  ...opt("hasI18nCatalog", project.hasI18nCatalog),
+  ...opt("hasSsr", project.hasSsr),
+  ...opt("hasAiBoundary", project.hasAiBoundary),
+})
+
+const buildShardBaseFields = (opts: ShardDispatchOptions) => ({
+  rootDir: opts.rootDir,
+  features: buildFeatures(opts.project),
+  enabledRuleIds: [...opts.enabledRuleIds],
+  skipSmt: opts.skipSmt,
+  ...opt("skipFormal", opts.skipFormal),
+  ...opt("skipStatic", opts.skipStatic),
+  ...opt("skipProve", opts.skipProve),
+  ...opt("maxStates", opts.maxStates),
+  ...opt("maxZones", opts.maxZones),
+  ...opt("fuzzRuns", opts.fuzzRuns),
+  ...opt("fuzzSeed", opts.fuzzSeed),
+  ...opt("fuzzTwice", opts.fuzzTwice),
+  ...opt("onlyFiles", opts.onlyFiles !== undefined ? [...opts.onlyFiles] : undefined),
+  ...opt("cacheDir", opts.cacheDir),
+  ...opt("timeoutMs", opts.timeoutMs),
+})
+
+/** Dispatch per-file checks plus dedicated `deep/react`, `deep/security`, `extract`, and `fuzz` suites across worker threads. */
 export const runShardedCheck = async (opts: ShardDispatchOptions): Promise<ShardDispatchResult | undefined> => {
   const workerUrl = resolveWorkerUrl()
   if (workerUrl === undefined || !isMainThread) return undefined
 
   const envShards = process.env.SCREENPROOF_SHARDS !== undefined ? Number(process.env.SCREENPROOF_SHARDS) : Number.NaN
-  const totalWorkers = Number.isInteger(envShards) && envShards >= 1 ? Math.min(envShards, 12) : Math.min(Math.max(2, cpus().length - 1), 8)
-  const singleShard = envShards === 1
+  const totalWorkers = Number.isInteger(envShards) && envShards >= 1 ? Math.min(envShards, 12) : Math.min(Math.max(1, cpus().length), 12)
+  const singleShard = envShards === 1 || totalWorkers === 1
   const codeFiles = opts.project.files.filter((rel) => isCodeRel(rel))
   const cssFiles = opts.project.files.filter((rel) => /\.css$/i.test(rel))
-  const deepReactFiles = codeFiles.filter((rel) => {
-    if (isTsxRel(rel)) return true
-    if (/(?:^|\/)(?:hooks?|context|stores?|providers?)\//i.test(rel)) return true
-    const src = opts.project.readFile(rel)
-    return src !== undefined && DEEP_REACT_TS_CUE_RE.test(src)
-  })
-  const useDeepReact = !singleShard && !opts.skipSmt && opts.deepEnabledRuleIds.has("deep/react") && deepReactFiles.length > 0
-  const useDeepSecurity = !singleShard && !opts.skipSmt && opts.deepEnabledRuleIds.has("deep/security") && codeFiles.length > 0
-  const dedicatedCount = (useDeepReact ? 1 : 0) + (useDeepSecurity ? 1 : 0)
-  const shardWorkerCount = singleShard ? 1 : Math.max(2, totalWorkers - dedicatedCount)
+  const needDeep = !opts.skipSmt && opts.deepEnabledRuleIds.size > 0
+  const useDeepReact = !singleShard && needDeep && opts.deepEnabledRuleIds.has("deep/react")
+  const deepReactFiles = useDeepReact
+    ? codeFiles.filter((rel) => {
+        if (isTsxRel(rel)) return true
+        if (/(?:^|\/)(?:hooks?|context|stores?|providers?)\//i.test(rel)) return true
+        const src = opts.project.readFile(rel)
+        return src !== undefined && DEEP_REACT_TS_CUE_RE.test(src)
+      })
+    : []
+  const runDeepReactJob = useDeepReact && deepReactFiles.length > 0
+  const runDeepSecurityJob = !singleShard && needDeep && opts.deepEnabledRuleIds.has("deep/security") && codeFiles.length > 0
+  const runExtractJob = !singleShard && opts.runExtract === true
+  const runFuzzStandaloneJob = !singleShard && !runExtractJob && opts.runFuzz === true
+  const dedicatedCount = (runDeepReactJob ? 2 : 0) + (runDeepSecurityJob ? 1 : 0) + (runExtractJob ? 1 : 0) + (runFuzzStandaloneJob ? 1 : 0)
+  const needShards = opts.skipFormal !== true || opts.skipStatic !== true || needDeep
+  const shardWorkerCount = singleShard ? 1 : needShards ? Math.max(2, totalWorkers - dedicatedCount) : 0
   const shardDeepRules = singleShard ? [...opts.deepEnabledRuleIds] : [...opts.deepEnabledRuleIds].filter((r) => r !== "deep/react" && r !== "deep/security")
 
   // Keep CSS files in shard 0 so deep/jank CSS checks run once across the project.
-  const buckets = binPackFiles(codeFiles, shardWorkerCount)
-  if (buckets.length === 0 && cssFiles.length > 0) buckets.push([])
+  const buckets = shardWorkerCount > 0 ? binPackFiles(codeFiles, shardWorkerCount) : []
+  if (shardWorkerCount > 0 && buckets.length === 0 && cssFiles.length > 0) buckets.push([])
   if (buckets.length > 0 && cssFiles.length > 0) buckets[0]!.push(...cssFiles)
-  const features = {
-    hasReact: opts.project.hasReact === true,
-    hasExpo: opts.project.hasExpo === true,
-    hasEffect: opts.project.hasEffect === true,
-    hasExact: opts.project.hasExact === true,
-    hasLintPreset: opts.project.hasLintPreset === true,
-    ...(opts.project.hasI18nCatalog !== undefined ? { hasI18nCatalog: opts.project.hasI18nCatalog } : {}),
-    ...(opts.project.hasSsr !== undefined ? { hasSsr: opts.project.hasSsr } : {}),
-    ...(opts.project.hasAiBoundary !== undefined ? { hasAiBoundary: opts.project.hasAiBoundary } : {}),
-  }
-  const baseFields = {
-    rootDir: opts.rootDir,
-    features,
-    enabledRuleIds: [...opts.enabledRuleIds],
-    skipSmt: opts.skipSmt,
-    ...(opts.onlyFiles !== undefined ? { onlyFiles: [...opts.onlyFiles] } : {}),
-    ...(opts.cacheDir !== undefined ? { cacheDir: opts.cacheDir } : {}),
-    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-  }
+  const baseFields = buildShardBaseFields(opts)
+  const inlineExtract = singleShard && opts.runExtract === true
+  const inlineFuzz = singleShard && opts.runFuzz === true
 
   const jobs: ShardWorkerInput[] = buckets.map((bucket) => ({
     kind: "shard" as const,
-    files: bucket,
+    files: inlineExtract ? opts.project.files : bucket,
     deepEnabledRuleIds: shardDeepRules,
+    ...(inlineExtract ? { runExtract: true } : {}),
+    ...(inlineFuzz ? { runFuzz: true } : {}),
     ...baseFields,
   }))
-  if (useDeepReact) {
-    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: ["deep/react"], ...baseFields })
+  if (runDeepReactJob) {
+    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: ["deep/react"], reactTreeGroup: "a", ...baseFields })
+    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: ["deep/react"], reactTreeGroup: "b", ...baseFields })
   }
-  if (useDeepSecurity) {
-    jobs.push({ kind: "deep-security", files: codeFiles, deepEnabledRuleIds: ["deep/security"], ...baseFields })
+  if (runDeepSecurityJob) jobs.push({ kind: "deep-security", files: codeFiles, deepEnabledRuleIds: ["deep/security"], ...baseFields })
+  if (runExtractJob) {
+    jobs.push({
+      kind: "extract",
+      files: opts.project.files,
+      deepEnabledRuleIds: [],
+      runExtract: true,
+      ...(opts.runFuzz === true ? { runFuzz: true } : {}),
+      ...baseFields,
+    })
+  }
+  if (runFuzzStandaloneJob) {
+    const fuzzFiles = codeFiles.filter((rel) => FUZZ_EXT_RE.test(rel) && !rel.endsWith(".d.ts"))
+    jobs.push({ kind: "fuzz", files: fuzzFiles, deepEnabledRuleIds: [], runFuzz: true, ...baseFields })
   }
 
   const activeWorkers = new Set<Worker>()

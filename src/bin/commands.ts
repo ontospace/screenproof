@@ -1,13 +1,15 @@
 // lemmascript-exempt(io-adapter): Shared CLI output helpers and lightweight metadata commands (rules, explain, skill, init, replay, statechart).
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { resolve } from "node:path"
 import { formatReceiptMarkdown, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
 import { decodeReplayToken } from "../testing/index"
+import { formatAgentReceiptOutput, type AgentFormatMeta } from "./agent-output"
 import { filterRulesByProfile, findRuleById } from "./catalog"
 import { EXIT_FAIL, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { formatReceiptOutput, type OutputFormat } from "./format"
+import { runSmartInitCommand } from "./init-cmd"
 import { loadSkillDoc } from "./skill-loader"
 
 /** Parse a JSON file from disk with clear path context on error. */
@@ -29,31 +31,17 @@ export const writeReceiptFile = (receiptPath: string | undefined, receipt: Verif
 }
 
 /** Format compact structured JSON output designed for coding agents (`--agent`). */
-export const formatAgentReceipt = (receipt: VerificationReceipt, exitCode: number): string =>
-  `${JSON.stringify({
-    version: receipt.version,
-    status: exitCode === EXIT_OK ? (receipt.inconclusive ? "inconclusive-warn" : "pass") : exitCode === 3 ? "inconclusive" : "fail",
-    exitCode,
-    target: receipt.target,
-    digest: receipt.digest,
-    ...(receipt.engine !== undefined ? { engine: receipt.engine } : {}),
-    provedCount: receipt.proved.length,
-    findingCount: receipt.findings.length,
-    trustBoundaryCount: receipt.trustBoundary.length,
-    findings: receipt.findings.slice(0, 20),
-    replayTokens: receipt.findings.flatMap((f) => (f.replayToken !== undefined ? [f.replayToken] : [])),
-  })}\n`
+export const formatAgentReceipt = (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): string => formatAgentReceiptOutput(receipt, exitCode, meta)
 
-export interface EmitReceiptMeta {
+export interface EmitReceiptMeta extends AgentFormatMeta {
   readonly durationMs?: number
-  readonly baseDir?: string
 }
 
 /** Emit receipt to stdout honoring `--format`, `--json`, `--agent`, `--quiet`, and `--verbose`. */
 export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCode: number, meta: EmitReceiptMeta = {}): void => {
   writeReceiptFile(cli.receipt, receipt)
   if (cli.agent) {
-    process.stdout.write(formatAgentReceipt(receipt, exitCode))
+    process.stdout.write(formatAgentReceipt(receipt, exitCode, meta))
     return
   }
   const format: OutputFormat = cli.json ? "json" : (cli.format ?? "pretty")
@@ -64,6 +52,8 @@ export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCo
       verbose: cli.verbose,
       ...(meta.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
       ...(meta.baseDir !== undefined ? { baseDir: meta.baseDir } : {}),
+      ...(meta.mode !== undefined ? { mode: meta.mode } : {}),
+      ...(meta.detectedFrameworks !== undefined ? { detectedFrameworks: meta.detectedFrameworks } : {}),
     })
   )
 }
@@ -130,38 +120,8 @@ export const runSkillCommand = (cli: ParsedCli): number => {
   }
 }
 
-const STARTER_CONFIG = {
-  $schema: "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
-  extends: ["recommended"],
-  engines: {
-    z3TimeoutMs: 5000,
-    maxStates: 50000,
-    maxZones: 10000,
-    browserEngine: "auto",
-  },
-}
-
-/** Run `screenproof init [PATH]`. */
-export const runInitCommand = (cli: ParsedCli): number => {
-  const dir = resolve(cli.positionals[0] ?? ".")
-  const configPath = join(dir, "screenproof.config.json")
-  const content = `${JSON.stringify(STARTER_CONFIG, null, 2)}\n`
-  if (existsSync(configPath)) {
-    process.stderr.write(`Config already exists at ${configPath}. Remove it first or edit it directly.\n`)
-    return EXIT_USAGE
-  }
-  if (cli.dryRun) {
-    process.stdout.write(`Would create ${configPath}:\n${content}`)
-    return EXIT_OK
-  }
-  writeFileSync(configPath, content, "utf8")
-  if (cli.json || cli.agent) {
-    process.stdout.write(`${JSON.stringify({ created: configPath, config: STARTER_CONFIG }, null, cli.json ? 2 : 0)}\n`)
-  } else {
-    process.stdout.write(`Created ${configPath}\n` + `Next: run \`screenproof check\` or add @ontoapp/screenproof/eslint (withScreenproof) to your ESLint/Oxlint config.\n`)
-  }
-  return EXIT_OK
-}
+/** Run `screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run]`. */
+export const runInitCommand = (cli: ParsedCli): number => runSmartInitCommand(cli)
 
 /** Run `screenproof replay <token>`. */
 export const runReplayCommand = (cli: ParsedCli): number => {

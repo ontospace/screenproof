@@ -1,4 +1,5 @@
 // lemmascript-exempt(io-adapter): Inter-component render/effect ping-pong verifier with Tarjan SCC and Z3 QF_LIA/QF_UF checks.
+import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import { runZ3Smt2 } from "../../smt"
 import type { EngineReceipt, ReceiptClaim } from "../../../receipt"
@@ -147,6 +148,7 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
     const [writes, edges]: [Write[], JsxEdge[]] = [[], []]
 
     const scanDecls = (n: TsNode): void => {
+      if (ts.isTypeNode(n) || ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return
       if (ts.isVariableDeclaration(n) && n.initializer) {
         const init = n.initializer
         if (ts.isArrayBindingPattern(n.name) && ts.isCallExpression(init)) {
@@ -234,6 +236,7 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
     }
 
     const scan = (n: TsNode, phase: Write["phase"], hasDeps: boolean, deps: readonly string[], guards: readonly Guard[], gText: string, inH: boolean): void => {
+      if (ts.isTypeNode(n)) return
       if (ts.isCallExpression(n)) {
         const c = fastCalleeName(ts, n.expression)
         if (c === "useEffect" || c === "useLayoutEffect") {
@@ -255,7 +258,8 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
                 : undefined
         if (!inH && kind) {
           const [arg, line] = [n.arguments[0], ln(ts, sf, n)]
-          const fresh = arg !== undefined && isFresh(ts, arg, memos)
+          const argFn = arg && (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg))
+          const fresh = arg !== undefined && (kind === "state" && argFn ? isFresh(ts, arg.body as TsExpr, memos) : isFresh(ts, arg, memos))
           const target = kind === "state" ? setters.get(s)! : kind === "store" ? (storeW.get(s)?.[1] ?? c) : kind === "ctx" ? low0((ctxB?.[1] ?? s).replace(/^set/, "")) : s
           const scope = kind === "store" ? (storeW.get(s)?.[0] ?? c.replace(/\.setState$/, "")) : kind === "ctx" ? ctxB?.[0] : undefined
           const numUpd = parseNum(ts, arg, sf, target)
@@ -284,7 +288,19 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
         return
       }
       if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) return scanJsx(n)
-      if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && phase === "render") return scan(n.body, phase, hasDeps, deps, guards, gText, true)
+      if ((ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n)) && n.body !== undefined) {
+        const effCb =
+          phase !== "render" &&
+          n.parent !== undefined &&
+          ts.isCallExpression(n.parent) &&
+          /(?:^|\.)(?:addEventListener|addListener|subscribe|on|once|then|catch|finally|setTimeout|setInterval)$/.test(fastCalleeName(ts, n.parent.expression))
+        if (phase === "render" || effCb) return scan(n.body, phase, hasDeps, deps, guards, gText, true)
+      }
+      if (ts.isIfStatement(n) && phase === "render") {
+        const gCond = n.expression.getText(sf)
+        const thenSet = ts.isBlock(n.thenStatement) ? n.thenStatement.statements.length === 1 : true
+        if (thenSet && [...states.keys()].some((st) => new RegExp(`\\b${st}\\b`).test(gCond))) return
+      }
       ts.forEachChild(n, (ch) => scan(ch, phase, hasDeps, deps, guards, gText, inH))
     }
     scan(body, "render", false, [], [], "", false)
@@ -343,25 +359,29 @@ const checkScc = async (es: readonly Edge[], opts: ReactTreeDeepOptions, ruleId:
   return { diverges: false, level: "static-ir-proved" as const, reason: "no unguarded fresh allocation or persistent numeric guard detected" }
 }
 
+const PING_PONG_CUE_RE = /\b(?:useState|useEffect|useLayoutEffect|useContext|use[A-Z]\w*Store|createStore|createWithEqualityFn)\b|\bcreate\s*[<(]|\.setState\s*\(|<[A-Z]/
+const COMP_DECL_RE = /\b(?:function|const)\s+[A-Z]/
+const needsPingPongParse = (f: ReactTreeSourceFile): boolean => PING_PONG_CUE_RE.test(f.code)
+
 /** Verify a multi-file React component tree for inter-component render/effect ping-pong and non-termination. */
 export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  const matched = files.filter(needsPingPongParse)
+  if (matched.length === 0) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
   const stores = new Set<string>()
-  const parsed = files.map((f) => ({
-    path: f.path,
-    sf: f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX),
-  }))
+  const parsed = matched.map((f) => ({ path: f.path, sf: f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code) }))
   for (const pf of parsed) {
-    if (!pf.sf.text.includes("create") && !pf.sf.text.includes("Store")) continue
+    if (!/\bcreate\s*[<(]|\bcreateStore\b|\bcreateWithEqualityFn\b|\buse[A-Z]\w*Store\b/.test(pf.sf.text)) continue
     const scanTop = (n: TsNode): void => {
+      if (ts.isTypeNode(n) || ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n)) return
       const r = ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isCallExpression(n.initializer)
       if (r && (fastCalleeName(ts, n.initializer.expression).startsWith("create") || /^use[A-Z]\w*Store$/.test(n.name.text))) stores.add(n.name.text)
       ts.forEachChild(n, scanTop)
     }
     scanTop(pf.sf)
   }
-  const comps = parsed.flatMap((pf) => collectComps(ts, pf.sf, pf.path, stores))
+  const comps = parsed.flatMap((pf) => (COMP_DECL_RE.test(pf.sf.text) ? collectComps(ts, pf.sf, pf.path, stores) : []))
   const byName = new Map(comps.map((c) => [c.name, c]))
   const [nodes, adj] = [new Set<string>(), new Map<string, Edge[]>()]
   const add = (e: Edge): void => {

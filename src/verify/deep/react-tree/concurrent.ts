@@ -1,16 +1,9 @@
 // lemmascript-exempt(io-adapter): React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
+import { getCachedAst } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
-import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import {
-  buildTransitionsModule,
-  failedMemberSet,
-  isKernelActive,
-  runKernelObligations,
-  uniqueModuleName,
-  upgradeResultWithReceipts,
-  type BoundaryPathSpec,
-  type OptimisticSpec,
-} from "./bayleaf-lower"
+import type { ProofLevel, ReceiptClaim } from "../../../receipt"
+import { emitBoundaryPath, emitOptimistic, failedMemberSet, upgradeResultWithReceipts, type BoundaryPathSpec, type OptimisticSpec } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, markSmtIf, pushMeta, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, fastNodeText, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 
 type TsModule = typeof import("typescript")
@@ -32,6 +25,11 @@ interface CompConcurrentInfo {
 }
 
 const CONCURRENT_CUE_RE = /\b(?:useOptimistic|startTransition|useTransition|useDeferredValue|useSyncExternalStore)\b|\buse\s*\(/
+const CONCURRENT_FILE_CUE_RE =
+  /\b(?:useOptimistic|startTransition|useTransition|useDeferredValue|useSyncExternalStore|createContext|cache|componentDidCatch|getDerivedStateFromError)\b|\buse\s*\(|\blet\s+[a-zA-Z]\w*\s*=|\b(?:function|const)\s+[A-Z]|(?:[sS]tore|[sS]tate|[cC]ache|[gG]lobal)\w*\s*=/
+const COMP_DECL_RE = /\b(?:function|const)\s+[A-Z]/
+const needsConcParse = (f: ReactTreeSourceFile): boolean => CONCURRENT_FILE_CUE_RE.test(f.code)
+const emptyConcResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
 
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 const isComponentName = (name: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(name)
@@ -84,36 +82,85 @@ const classifyOptimisticMode = (ts: TsModule, sf: TsSourceFile, reducerNode: TsN
   if (isReducerNonCommutative(txt)) return "non-commutative"
   return isIdDeleteTxt(txt) ? "id-delete" : "id-update"
 }
-const runConcurrentKernel = async (
-  optimistic: readonly OptimisticSpec[],
-  boundaries: readonly BoundaryPathSpec[],
-  opts: ReactTreeDeepOptions
-): Promise<{ readonly receipt?: EngineReceipt; readonly failed: ReadonlySet<string>; readonly active: boolean }> => {
-  const modName = uniqueModuleName("UserConc", `${optimistic.length}_${boundaries.length}_${optimistic.map((o) => o.mode).join(",")}`)
-  const src = buildTransitionsModule(modName, { paths: [], optimistic, boundaries })
-  if (src === undefined) return { failed: new Set(), active: false }
-  const res = await runKernelObligations("react/TransitionsSuspense", modName, src, "concurrent.dfy", opts)
-  return { ...(res.receipt !== undefined ? { receipt: res.receipt } : {}), failed: failedMemberSet(res), active: isKernelActive(res) }
+type OptMeta = { readonly comp: CompConcurrentInfo; readonly opt: CompConcurrentInfo["optimisticCalls"][number] }
+const enqueueOneOpt = (o: OptimisticSpec, optMeta: ReadonlyMap<string, OptMeta>, kb: ReturnType<SharedKernelBatch["forKernel"]>, byId: Map<string, OptMeta[]>): void => {
+  const id = kb.add(`optimistic:${o.mode}`, "OptComm", (lid) => emitOptimistic({ ...o, id: lid }))
+  const m = optMeta.get(o.id)
+  if (m !== undefined) pushMeta(byId, id, m)
 }
-/**
- * Verify React 18/19 concurrent rendering soundness:
- * 1. External-store tearing across transition yield points without `useSyncExternalStore`.
- * 2. `useOptimistic` commutativity & rollback isolation via ReactTransitionsSuspense in Bayleaf.
- * 3. `use(promise)` render-phase Promise allocation Suspense livelock & `<Suspense>`/`<ErrorBoundary>` dominance.
- */
-export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => CONCURRENT_CUE_RE.test(f.code))) {
-    return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
-  }
+const enqueueConcurrentSpecs = (
+  optSpecs: readonly OptimisticSpec[],
+  boundSpecs: readonly BoundaryPathSpec[],
+  optMeta: ReadonlyMap<string, OptMeta>,
+  batch: SharedKernelBatch
+): Map<string, OptMeta[]> => {
+  const byId = new Map<string, OptMeta[]>()
+  const kb = batch.forKernel("react/TransitionsSuspense")
+  optSpecs.forEach((o) => enqueueOneOpt(o, optMeta, kb, byId))
+  boundSpecs.forEach((b) => kb.add(`boundary:${Number(b.hasSuspense)}${Number(b.hasErrorBoundary)}`, "BoundDom", (lid) => emitBoundaryPath({ ...b, id: lid })))
+  return byId
+}
+const hasOptFinding = (findings: readonly ReactTreeDeepFinding[], m: OptMeta): boolean =>
+  findings.some((f) => f.file === m.comp.file && f.line === m.opt.line && f.code === "concurrent-optimistic-rollback-clobber")
+const optMessage = (opt: CompConcurrentInfo["optimisticCalls"][number]): string =>
+  opt.isIndexBased
+    ? `useOptimistic reducer "${opt.reducerText}" uses index-based updates that do not commute with concurrent deletion/insertion (rollback clobber risk).`
+    : `useOptimistic reducer "${opt.reducerText}" applies non-commutative updates that can diverge under concurrent rollback/replay.`
+const optCounterexample = (isIndexBased: boolean): string =>
+  isIndexBased
+    ? `deleteAt(0) before replaceAt(1) shifts target index 1 -> 0; replaceAt(1) clobbers wrong/missing item`
+    : `Reordering optimistic actions A then B vs B then A produces different state (e.g., (0 + 1) * 2 != (0 * 2) + 1)`
+const shouldSkipOpt = (m: OptMeta, refuted: boolean, findings: readonly ReactTreeDeepFinding[]): boolean => (!refuted && !m.opt.isIndexBased) || hasOptFinding(findings, m)
+const maybeAddOptFinding = (m: OptMeta, refuted: boolean, active: boolean, findings: ReactTreeDeepFinding[]): void => {
+  if (shouldSkipOpt(m, refuted, findings)) return
+  findings.push({
+    code: "concurrent-optimistic-rollback-clobber",
+    severity: "error",
+    check: "concurrent",
+    component: m.comp.name,
+    file: m.comp.file,
+    line: m.opt.line,
+    level: active ? "smt-proved" : "static-ir-proved",
+    message: optMessage(m.opt),
+    counterexample: optCounterexample(m.opt.isIndexBased),
+  })
+}
+const applyOptFindings = (byId: ReadonlyMap<string, OptMeta[]>, failed: ReadonlySet<string>, active: boolean, findings: ReactTreeDeepFinding[]): void => {
+  byId.forEach((metas, id) => metas.forEach((m) => maybeAddOptFinding(m, failed.has(id), active, findings)))
+}
+const concClaims = (compsCount: number, finalFindings: readonly ReactTreeDeepFinding[], level: ProofLevel): ReceiptClaim[] =>
+  finalFindings.length > 0
+    ? []
+    : [
+        {
+          subject: `tree(${compsCount} components)`,
+          property: "concurrent-rendering-safety",
+          level,
+          detail: "No external-store tearing, non-commuting useOptimistic rollback, or uncached/unbounded use(promise) issues found.",
+        },
+      ]
+const finishConcurrent = (
+  compsCount: number,
+  hasSpecs: boolean,
+  byId: ReadonlyMap<string, OptMeta[]>,
+  findings: ReactTreeDeepFinding[],
+  batch: SharedKernelBatch
+): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/TransitionsSuspense")
+  const active = hasSpecs && isKernelResActive(res)
+  applyOptFindings(byId, failedMemberSet(res), active, findings)
+  const finalFindings = markSmtIf(findings, active)
+  return upgradeResultWithReceipts(finalFindings, concClaims(compsCount, finalFindings, active ? "smt-proved" : "static-ir-proved"), hasSpecs ? receiptOf(res) : [], active)
+}
+/** Collect concurrent rendering obligations across matched files into a shared `TransitionsSuspense` kernel batch. */
+export const prepareConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => CONCURRENT_CUE_RE.test(f.code))) return emptyConcResult
   const ts = await loadTypeScript()
-  if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
+  if (ts === undefined) return emptyConcResult
 
   const hasAnyUsePromise = files.some((f) => /\buse\s*\(/.test(f.code))
   const hasAnyTransition = files.some((f) => /\b(?:startTransition|useTransition|useDeferredValue)\b/.test(f.code))
-  const parsed = files.map((f) => ({
-    path: f.path,
-    sf: f.sourceFile ?? ts.createSourceFile(f.path, f.code, ts.ScriptTarget.ES2024, true, f.path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX),
-  }))
+  const parsed = files.filter(needsConcParse).map((f) => ({ path: f.path, sf: f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code) }))
 
   // Pass 1: discover module-level mutable stores, contexts, helper reducers, and cached helpers
   const mutableStores = new Set<string>()
@@ -174,6 +221,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
     if (!hasAnyTransition || (!srcText.includes("=") && !srcText.includes(".set(") && !srcText.includes(".push(") && !srcText.includes(".delete("))) continue
     // Also detect module-level const objects mutated anywhere in the file (e.g. store.count = ...)
     const scanMuts = (n: TsNode): void => {
+      if (ts.isTypeNode(n)) return
       if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(n.left)) {
         const root = fastNodeText(ts, pf.sf, n.left.expression)
         if (/^[a-z]/.test(root) && root !== "ref" && !root.endsWith("Ref") && !root.endsWith("current")) mutableStores.add(root)
@@ -197,6 +245,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
 
   for (const pf of parsed) {
     const { sf, path } = pf
+    if (!COMP_DECL_RE.test(sf.text)) continue
     const processComp = (name: string, params: readonly import("typescript").ParameterDeclaration[], body: TsNode, node: TsNode): void => {
       const props = new Set<string>()
       for (const p of params) {
@@ -214,6 +263,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
       const syncStoreReadVars = new Set<string>()
 
       const scanDecls = (n: TsNode): void => {
+        if (ts.isTypeNode(n) || ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) return
         if (ts.isVariableDeclaration(n) && n.initializer) {
           if (ts.isIdentifier(n.name)) localInits.set(n.name.text, n.initializer)
           if (ts.isCallExpression(n.initializer)) {
@@ -235,6 +285,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
       scanDecls(body)
 
       const walk = (n: TsNode, insideSuspense: boolean, insideErrBound: boolean, insideHandler: boolean): void => {
+        if (ts.isTypeNode(n)) return
         if (ts.isCallExpression(n)) {
           const callee = fastCalleeName(ts, n.expression)
           if (callee === "useSyncExternalStore" || callee === "React.useSyncExternalStore") return
@@ -319,8 +370,6 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
   }
 
   const findings: ReactTreeDeepFinding[] = []
-  const receipts: EngineReceipt[] = []
-  const proved: ReceiptClaim[] = []
 
   // 1. External-store tearing across transition yield points
   if (globalHasTransition) {
@@ -428,38 +477,19 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
       }
     }
   }
-  const kr = await runConcurrentKernel(optSpecs, boundSpecs, opts)
-  if (kr.receipt !== undefined) receipts.push(kr.receipt)
-  for (const [id, m] of optMeta.entries()) {
-    if (!kr.failed.has(id) && !m.opt.isIndexBased) continue
-    if (findings.some((f) => f.file === m.comp.file && f.line === m.opt.line && f.code === "concurrent-optimistic-rollback-clobber")) continue
-    const msg = m.opt.isIndexBased
-      ? `useOptimistic reducer "${m.opt.reducerText}" uses index-based updates that do not commute with concurrent deletion/insertion (rollback clobber risk).`
-      : `useOptimistic reducer "${m.opt.reducerText}" applies non-commutative updates that can diverge under concurrent rollback/replay.`
-    const ce = m.opt.isIndexBased
-      ? `deleteAt(0) before replaceAt(1) shifts target index 1 -> 0; replaceAt(1) clobbers wrong/missing item`
-      : `Reordering optimistic actions A then B vs B then A produces different state (e.g., (0 + 1) * 2 != (0 * 2) + 1)`
-    findings.push({
-      code: "concurrent-optimistic-rollback-clobber",
-      severity: "error",
-      check: "concurrent",
-      component: m.comp.name,
-      file: m.comp.file,
-      line: m.opt.line,
-      level: kr.active ? "smt-proved" : "static-ir-proved",
-      message: msg,
-      counterexample: ce,
-    })
-  }
-  const finalFindings = kr.active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : findings
-  const level: ProofLevel = kr.active ? "smt-proved" : "static-ir-proved"
-  if (finalFindings.length === 0) {
-    proved.push({
-      subject: `tree(${comps.length} components)`,
-      property: "concurrent-rendering-safety",
-      level,
-      detail: "No external-store tearing, non-commuting useOptimistic rollback, or uncached/unbounded use(promise) issues found.",
-    })
-  }
-  return upgradeResultWithReceipts(finalFindings, proved, receipts, kr.active)
+  const byId = enqueueConcurrentSpecs(optSpecs, boundSpecs, optMeta, batch)
+  const hasSpecs = optSpecs.length > 0 || boundSpecs.length > 0
+  return () => finishConcurrent(comps.length, hasSpecs, byId, findings, batch)
+}
+/**
+ * Verify React 18/19 concurrent rendering soundness:
+ * 1. External-store tearing across transition yield points without `useSyncExternalStore`.
+ * 2. `useOptimistic` commutativity & rollback isolation via ReactTransitionsSuspense in Bayleaf.
+ * 3. `use(promise)` render-phase Promise allocation Suspense livelock & `<Suspense>`/`<ErrorBoundary>` dominance.
+ */
+export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+  const batch = createSharedKernelBatch()
+  const finish = await prepareConcurrent(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

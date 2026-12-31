@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): ProofLevel taxonomy, unforgeable WeakMap-backed EngineReceipt tokens, and honest VerificationReceipt formatting.
+// lemmascript-exempt(io-adapter): ProofLevel taxonomy, opaque WeakMap-backed EngineReceipt tokens, and VerificationReceipt formatting.
 import { receiptPassed } from "./machine-rules"
 
 /** Exact assurance level recorded for every verified claim. */
@@ -20,7 +20,7 @@ export type ReceiptEngine = "blood-browser" | "chromium" | "bayleaf" | "z3" | "n
 /** Kind of internal engine allowed to mint capability receipts. */
 export type EngineKind = "bayleaf" | "smt" | "interval" | "model-checker" | "browser" | "dfa"
 
-/** Opaque unforgeable receipt token minted only by trusted Screenproof engines. */
+/** Opaque capability receipt token minted only by trusted Screenproof engines. */
 export interface EngineReceipt {
   readonly __engineReceipt: unique symbol
   readonly ruleId: string
@@ -140,7 +140,7 @@ const sha256Hex = (text: string): string => {
 /** Compute a deterministic SHA-256 digest for receipt and cache keying (`sp1-` prefix preserved for compatibility). */
 export const computeDigest = (text: string): string => `sp1-${sha256Hex(text)}`
 
-/** Mint a frozen, unforgeable `EngineReceipt` token bound to one rule and engine result. */
+/** Mint a frozen `EngineReceipt` token bound to one rule and engine result. */
 export const mintEngineReceipt = (meta: ReceiptMeta): EngineReceipt => {
   const raw = Object.freeze({
     ruleId: meta.ruleId,

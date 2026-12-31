@@ -26,7 +26,7 @@ export interface AuditIssue {
 export interface JsxAuditOptions {
   /** Entry file relative to `dir` (auto-detected if omitted). */
   readonly entry?: string
-  /** Maximum branching AST nodes allowed inside a `.tsx` file (default `40`). */
+  /** Optional maximum branching AST nodes allowed inside a `.tsx` file (disabled when omitted). */
   readonly maxTsxBranches?: number
   /** Severity for `branch-budget` issues (default `"warning"`). */
   readonly branchBudgetSeverity?: "warning" | "error"
@@ -68,6 +68,14 @@ const DEFAULT_ENTRIES = ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/in
 const SKIP_FILE_RE = /\.(?:test|spec|d)\.(?:ts|tsx|mts|cts)$/
 const URL_ATTRS = new Set(["href", "src", "action", "formAction"])
 const CLICK_ATTRS = new Set(["onClick", "onDoubleClick", "onPress"])
+const INTERACTIVE_ROLES = new Set("button link menuitem tab option checkbox radio switch gridcell treeitem combobox listbox textbox slider".split(" "))
+const NON_APP_DEAD_RE = /(?:^|\/)(?:e2e|playground|examples?|stories|fixtures?|__tests__|\.worktrees)\//
+const isInteractiveRoleAttr = (ts: typeof import("typescript"), p: import("typescript").JsxAttribute): boolean =>
+  p.name.getText() === "role" && INTERACTIVE_ROLES.has(getStringLiteralValue(ts, p.initializer) ?? "")
+const isA11yAttr = (ts: typeof import("typescript"), p: import("typescript").JsxAttributeLike): boolean =>
+  ts.isJsxAttribute(p) && (/^onKey(?:Down|Up|Press)$/.test(p.name.getText()) ? true : isInteractiveRoleAttr(ts, p))
+const hasKeyboardOrRole = (ts: typeof import("typescript"), attrs: import("typescript").JsxAttributes, tag: string): boolean =>
+  tag === "dialog" || attrs.properties.some((p) => isA11yAttr(ts, p))
 
 const isAuditableCodeFile = (relPath: string): boolean => /\.(?:ts|tsx|mts|cts)$/.test(relPath) && !SKIP_FILE_RE.test(relPath)
 
@@ -286,7 +294,7 @@ const scanAstSafetyAndBranches = (
             issues.push({ severity: "error", code: "dangerous-html", file: relFile, line: lineAt(attr), message: "dangerouslySetInnerHTML is forbidden in audited UI components." })
           } else if (URL_ATTRS.has(name) && isJsUrl(getStringLiteralValue(ts, attr.initializer))) {
             issues.push({ severity: "error", code: "javascript-url", file: relFile, line: lineAt(attr), message: "javascript: URLs are forbidden." })
-          } else if (CLICK_ATTRS.has(name) && isLower && !isNativeInteractiveTag(tag)) {
+          } else if (CLICK_ATTRS.has(name) && isLower && !isNativeInteractiveTag(tag) && !hasKeyboardOrRole(ts, node.attributes, tag)) {
             issues.push({
               severity: "error",
               code: "non-control-click",
@@ -371,7 +379,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   const fileSet = new Set(relFiles)
 
-  const maxBranches = options.maxTsxBranches ?? 40
+  const maxBranches = options.maxTsxBranches
   const branchSeverity = options.branchBudgetSeverity ?? "warning"
   const forbidden = options.forbiddenImports ?? []
   const entry = findEntryFile(root, options.entry, fileSet)
@@ -401,20 +409,23 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
       if (entry !== undefined) graph.set(rel, locals)
     }
 
-    const hasSafetyCue =
-      source.includes("dangerouslySetInnerHTML") || /javascript:/i.test(source) || source.includes("onClick") || source.includes("onDoubleClick") || source.includes("onPress")
     const isTsx = rel.endsWith(".tsx")
-    if ((hasSafetyCue || isTsx) && ts !== undefined) {
+    const hasMarkupCue = (isTsx && source.includes("<")) || source.includes("createElement")
+    const hasUrlCue = hasMarkupCue && (source.includes("href") || source.includes("src") || source.includes("action") || source.includes("formAction"))
+    const hasClickCue = source.includes("onClick") || source.includes("onDoubleClick") || source.includes("onPress")
+    const hasSafetyCue = hasMarkupCue && (source.includes("dangerouslySetInnerHTML") || hasClickCue || (hasUrlCue && /javascript:/i.test(source)))
+    const checkBranches = isTsx && maxBranches !== undefined
+    if ((hasSafetyCue || checkBranches) && ts !== undefined) {
       const hasCached = options.astCache instanceof Map ? options.astCache.get(rel)?.text === source : options.astCache?.has(rel, source) === true
-      let branches: number
-      if (!hasSafetyCue && isTsx && !hasCached) {
+      let branches = 0
+      if (!hasSafetyCue && checkBranches && !hasCached) {
         const rough = countBranchesWithScanner(ts, source)
         branches =
           rough >= Math.max(0, Math.floor(maxBranches * 0.75)) ? scanAstSafetyAndBranches(ts, getCachedAst(ts, options.astCache, rel, source), rel, false, true, issues) : rough
       } else {
-        branches = scanAstSafetyAndBranches(ts, getCachedAst(ts, options.astCache, rel, source), rel, hasSafetyCue, isTsx, issues)
+        branches = scanAstSafetyAndBranches(ts, getCachedAst(ts, options.astCache, rel, source), rel, hasSafetyCue, checkBranches, issues)
       }
-      if (isTsx && exceedsBranchBudget(branches, maxBranches)) {
+      if (checkBranches && exceedsBranchBudget(branches, maxBranches)) {
         issues.push({
           severity: branchSeverity,
           code: "branch-budget",
@@ -447,7 +458,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   const deadFiles: string[] = []
   if (entry !== undefined) {
     for (const rel of relFiles) {
-      if (!reachable.has(rel) && rel.endsWith(".tsx")) {
+      if (!reachable.has(rel) && rel.endsWith(".tsx") && !NON_APP_DEAD_RE.test(rel)) {
         deadFiles.push(rel)
         issues.push({ severity: "warning", code: "dead-component", file: rel, message: `Component file "${rel}" is unreachable from entry "${entry}".` })
       }
@@ -473,24 +484,16 @@ const SECRET_PATTERNS: readonly { readonly name: string; readonly re: RegExp }[]
 export const auditBundleSecurity = (assets: readonly BuiltAsset[]): BundleSecurityReport => {
   const issues: AuditIssue[] = []
   for (const asset of assets) {
-    if (hasJavascriptUrl(asset.content)) {
-      issues.push({ severity: "error", code: "javascript-url", file: asset.path, message: "Built asset contains a javascript: URL." })
-    }
+    if (hasJavascriptUrl(asset.content)) issues.push({ severity: "error", code: "javascript-url", file: asset.path, message: "Built asset contains a javascript: URL." })
     for (const secret of SECRET_PATTERNS) {
-      if (secret.re.test(asset.content)) {
-        issues.push({ severity: "error", code: "leaked-secret", file: asset.path, message: `Potential ${secret.name} found in built asset.` })
-      }
+      if (secret.re.test(asset.content)) issues.push({ severity: "error", code: "leaked-secret", file: asset.path, message: `Potential ${secret.name} found in built asset.` })
     }
-    if (asset.path.endsWith(".html")) {
-      if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(asset.content)) {
-        issues.push({ severity: "warning", code: "inline-script", file: asset.path, message: "HTML asset contains an inline <script> block." })
-      }
-      const csp = asset.headers?.["content-security-policy"] ?? asset.headers?.["Content-Security-Policy"]
-      const hasMetaCsp = /http-equiv=["']Content-Security-Policy["']/i.test(asset.content)
-      if (!csp && !hasMetaCsp) {
-        issues.push({ severity: "warning", code: "missing-csp", file: asset.path, message: "HTML asset has no Content-Security-Policy header or meta tag." })
-      }
-    }
+    if (!asset.path.endsWith(".html")) continue
+    if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(asset.content))
+      issues.push({ severity: "warning", code: "inline-script", file: asset.path, message: "HTML asset contains an inline <script> block." })
+    const csp = asset.headers?.["content-security-policy"] ?? asset.headers?.["Content-Security-Policy"]
+    if (!csp && !/http-equiv=["']Content-Security-Policy["']/i.test(asset.content))
+      issues.push({ severity: "warning", code: "missing-csp", file: asset.path, message: "HTML asset has no Content-Security-Policy header or meta tag." })
   }
   return { ok: !issues.some((issue) => issue.severity === "error"), assetsScanned: assets.length, issues }
 }

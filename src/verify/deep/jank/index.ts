@@ -26,10 +26,53 @@ export interface JankDeepReport {
   readonly frameBudget: FrameBudgetReport
 }
 
-/** Run layout-thrashing typestate, compositor-animation lattice, and Z3 QF_LRA frame-budget verification together. */
+const LAYOUT_CUE_RE = /\b(?:getBoundingClientRect|offsetWidth|offsetHeight|offsetTop|offsetLeft|clientWidth|clientHeight|scrollTop|scrollLeft|getComputedStyle|style\.|classList)\b/
+const ANIM_CUE_RE = /\b(?:will-change|@keyframes|transition|animation|requestAnimationFrame|addEventListener)\b|\.animate\s*\(/
+const FRAME_CUE_RE =
+  /\b(?:requestAnimationFrame|useLayoutEffect|JSON\.parse|localStorage|sessionStorage|querySelectorAll|onScroll|onResize|onWheel|onTouchMove|onMouseMove|onPointerMove)\b/
+
+const emptyLayoutReport = (file: string): LayoutThrashReport => ({
+  ok: true,
+  file,
+  proofLevel: "static-ir-proved",
+  findings: [],
+  loopReflowCount: 0,
+  hotPathReflowCount: 0,
+  trustBoundary: [],
+})
+
+const emptyCompositorReport = (file: string): CompositorAnimationReport => ({
+  ok: true,
+  file,
+  proofLevel: "static-ir-proved",
+  findings: [],
+  receipts: [],
+  trustBoundary: [],
+})
+
+const emptyFrameReport = (file: string, budgetMs: number, maxItems: number): FrameBudgetReport => ({
+  ok: true,
+  file,
+  budgetMs,
+  maxItems,
+  proofLevel: "static-ir-proved",
+  solverStatus: "unsat",
+  hotspots: [],
+  findings: [],
+  receipts: [],
+  trustBoundary: [],
+})
+
+/** Run layout-thrashing typestate, compositor-animation lattice, and linear frame-budget verification together. */
 export const verifyJankDeep = async (source: string, fileName = "module.ts", opts: JankDeepOptions = {}): Promise<JankDeepReport> => {
+  const hasLayoutCue = LAYOUT_CUE_RE.test(source)
+  const hasAnimCue = ANIM_CUE_RE.test(source)
+  const hasFrameCue = hasLayoutCue || hasAnimCue || FRAME_CUE_RE.test(source)
+  const budgetMs = opts.budgetMs ?? (opts.targetFps === 120 ? 8.33 : 16.67)
+  const maxItems = Math.max(1, opts.maxItems ?? 1000)
+
   let sharedSf = opts.sourceFile
-  if (sharedSf === undefined && !fileName.endsWith(".css")) {
+  if (sharedSf === undefined && hasFrameCue && !fileName.endsWith(".css")) {
     const ts = await loadTypeScript()
     if (ts !== undefined) {
       sharedSf = getCachedAst(ts, opts.astCache, fileName, source)
@@ -37,36 +80,39 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
   }
 
   const [layoutThrash, compositorAnimation, frameBudget] = await Promise.all([
-    analyzeLayoutThrash(source, fileName, {
-      ...(sharedSf ? { sourceFile: sharedSf } : {}),
-      ...(opts.astCache ? { astCache: opts.astCache } : {}),
-      ...(opts.peerModules ? { peerModules: opts.peerModules } : {}),
-    }),
-    analyzeCompositorAnimations(source, fileName, {
-      ...(sharedSf ? { sourceFile: sharedSf } : {}),
-      ...(opts.flagPaintAnimations !== undefined ? { flagPaintAnimations: opts.flagPaintAnimations } : {}),
-    }),
-    analyzeFrameBudget(source, fileName, {
-      ...(sharedSf ? { sourceFile: sharedSf } : {}),
-      ...(opts.astCache ? { astCache: opts.astCache } : {}),
-      ...(opts.budgetMs !== undefined ? { budgetMs: opts.budgetMs } : {}),
-      ...(opts.targetFps !== undefined ? { targetFps: opts.targetFps } : {}),
-      ...(opts.maxItems !== undefined ? { maxItems: opts.maxItems } : {}),
-      ...(opts.costModel !== undefined ? { costModel: opts.costModel } : {}),
-      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-    }),
+    hasLayoutCue
+      ? analyzeLayoutThrash(source, fileName, {
+          ...(sharedSf ? { sourceFile: sharedSf } : {}),
+          ...(opts.astCache ? { astCache: opts.astCache } : {}),
+          ...(opts.peerModules ? { peerModules: opts.peerModules } : {}),
+        })
+      : Promise.resolve(emptyLayoutReport(fileName)),
+    hasAnimCue
+      ? analyzeCompositorAnimations(source, fileName, {
+          ...(sharedSf ? { sourceFile: sharedSf } : {}),
+          ...(opts.flagPaintAnimations !== undefined ? { flagPaintAnimations: opts.flagPaintAnimations } : {}),
+        })
+      : Promise.resolve(emptyCompositorReport(fileName)),
+    hasFrameCue
+      ? analyzeFrameBudget(source, fileName, {
+          ...(sharedSf ? { sourceFile: sharedSf } : {}),
+          ...(opts.astCache ? { astCache: opts.astCache } : {}),
+          ...(opts.budgetMs !== undefined ? { budgetMs: opts.budgetMs } : {}),
+          ...(opts.targetFps !== undefined ? { targetFps: opts.targetFps } : {}),
+          ...(opts.maxItems !== undefined ? { maxItems: opts.maxItems } : {}),
+          ...(opts.costModel !== undefined ? { costModel: opts.costModel } : {}),
+          ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+        })
+      : Promise.resolve(emptyFrameReport(fileName, budgetMs, maxItems)),
   ])
 
   const findings: readonly JankDeepFinding[] = [...layoutThrash.findings, ...compositorAnimation.findings, ...frameBudget.findings]
   const receipts: readonly EngineReceipt[] = [...frameBudget.receipts]
   const trustBoundary: readonly TrustBoundaryItem[] = [...layoutThrash.trustBoundary, ...compositorAnimation.trustBoundary, ...frameBudget.trustBoundary]
   const proved: ReceiptClaim[] = []
-  const hasLayoutCue =
-    /\b(?:getBoundingClientRect|offsetWidth|offsetHeight|offsetTop|offsetLeft|clientWidth|clientHeight|scrollTop|scrollLeft|getComputedStyle|style\.|classList)\b/.test(source)
-  const hasAnimCue = /\b(?:will-change|@keyframes|transition|animation|requestAnimationFrame|addEventListener)\b/.test(source)
   if (hasLayoutCue) {
     proved.push({
       subject: `${fileName} rendering pipeline`,

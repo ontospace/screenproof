@@ -25,7 +25,7 @@ export interface FrameCostModel {
 /** Default calibrated 60Hz/120Hz frame cost weights (milliseconds). */
 export const DEFAULT_FRAME_COST_MODEL: FrameCostModel = {
   baseScriptMs: 0.5,
-  loopIterationMs: 0.08,
+  loopIterationMs: 0.01,
   nestedLoopIterationMs: 0.03,
   layoutReflowMs: 0.35,
   paintPerMutationMs: 0.05,
@@ -111,6 +111,7 @@ const FRAME_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 const HIGH_FREQ_EVENTS = new Set(["scroll", "wheel", "mousemove", "pointermove", "touchmove", "resize"])
+const NON_STATE_BLOCKERS = new Set(["setTimeout", "setInterval", "setImmediate"])
 const ITER_METHODS = new Set(["forEach", "map", "filter", "reduce", "some", "every", "flatMap"])
 const DOM_WRITE_PROPS = new Set(["innerHTML", "outerHTML", "textContent", "innerText", "className"])
 const DOM_WRITE_METHODS = new Set(["appendChild", "insertBefore", "removeChild", "replaceChild", "append", "prepend"])
@@ -196,7 +197,7 @@ const extractScopeTerms = (ts: TsModule, sf: TsSourceFile, body: TsNode, model: 
           walk(node.arguments[0].body, nextDepth)
           return
         }
-      } else if (ts.isIdentifier(callee) && /^set[A-Z]/.test(callee.text)) {
+      } else if (ts.isIdentifier(callee) && /^set[A-Z]/.test(callee.text) && !NON_STATE_BLOCKERS.has(callee.text)) {
         addScaled(terms, depth, model.setStateMs, model.paintPerMutationMs)
         noteBlocker(`unthrottled ${callee.text}()`, depth)
       }
@@ -386,17 +387,18 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
         level: "static-ir-proved",
       })
     }
-    if (raw.blockers.length > 0) {
-      findings.push({
-        code: "sync-blocker-hot-path",
-        severity: "warning",
-        file: fileName,
-        line: scope.line,
-        hotspot: scope.name,
-        budgetMs,
-        message: `Hot scope "${scope.name}" invokes synchronous blocker(s): ${raw.blockers.join(", ")}.`,
-        level: "static-ir-proved",
-      })
+    if (raw.blockers.length > 0 && (scope.kind === "raf" || scope.kind === "event-handler")) {
+      if (!findings.some((f) => f.code === "sync-blocker-hot-path" && f.line === scope.line && f.hotspot === scope.name))
+        findings.push({
+          code: "sync-blocker-hot-path",
+          severity: "warning",
+          file: fileName,
+          line: scope.line,
+          hotspot: scope.name,
+          budgetMs,
+          message: `Hot scope "${scope.name}" invokes synchronous blocker(s): ${raw.blockers.join(", ")}.`,
+          level: "static-ir-proved",
+        })
     }
 
     const isQuad = quadMsPerItemSqRaw > 0
@@ -460,20 +462,21 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
       worstThresholdN = thresholdN
       worstProjectedMs = projectedFrameMs
     }
-    findings.push({
-      code: "frame-budget-exceeded",
-      severity: "error",
-      file: fileName,
-      line: scope.line,
-      hotspot: scope.name,
-      thresholdN,
-      projectedFrameMs,
-      budgetMs,
-      breakdown: { scriptMs, reflowMs, paintMs },
-      message: `Frame budget exceeded in "${scope.name}": ${witness}.`,
-      level: "smt-proved",
-      witness,
-    })
+    if (!findings.some((f) => f.code === "frame-budget-exceeded" && f.line === scope.line && f.hotspot === scope.name))
+      findings.push({
+        code: "frame-budget-exceeded",
+        severity: "error",
+        file: fileName,
+        line: scope.line,
+        hotspot: scope.name,
+        thresholdN,
+        projectedFrameMs,
+        budgetMs,
+        breakdown: { scriptMs, reflowMs, paintMs },
+        message: `Frame budget exceeded in "${scope.name}": ${witness}.`,
+        level: "smt-proved",
+        witness,
+      })
   }
 
   const proofLevel: ProofLevel =

@@ -126,9 +126,25 @@ const guardActionForNode = (ctx: FixContext, node: TsNode): "continue" | "return
   return undefined
 }
 
+const hasValueReturn = (ts: TsModule, fn: FnNode): boolean => {
+  if (fn.body === undefined || !ts.isBlock(fn.body)) return false
+  let found = false
+  const visit = (cur: TsNode): void => {
+    if (found || (cur !== fn.body && isFunctionLikeNode(ts, cur))) return
+    if (ts.isReturnStatement(cur) && cur.expression !== undefined) {
+      found = true
+      return
+    }
+    ts.forEachChild(cur, visit)
+  }
+  visit(fn.body)
+  return found
+}
+
 const canReturnVoid = (ts: TsModule, fn: TsNode): boolean => {
   if (!isFnNode(ts, fn)) return false
-  return fn.type === undefined || fn.type.kind === ts.SyntaxKind.VoidKeyword
+  if (fn.type !== undefined) return fn.type.kind === ts.SyntaxKind.VoidKeyword
+  return !hasValueReturn(ts, fn)
 }
 
 const extractAssignKeyIdent = (ts: TsModule, assign: import("typescript").BinaryExpression): string | undefined => {
@@ -137,6 +153,17 @@ const extractAssignKeyIdent = (ts: TsModule, assign: import("typescript").Binary
   return ts.isIdentifier(keyExpr) ? keyExpr.text : undefined
 }
 
+const immediateEnclosingStmt = (ts: TsModule, node: TsNode): import("typescript").Statement | undefined => {
+  let cur: TsNode | undefined = node.parent
+  while (cur !== undefined && !isFunctionLikeNode(ts, cur)) {
+    if (ts.isStatement(cur)) return cur
+    cur = cur.parent
+  }
+  return undefined
+}
+
+const isDirectBlockChild = (ts: TsModule, stmt: import("typescript").Statement): boolean => stmt.parent !== undefined && ts.isBlock(stmt.parent)
+
 const protoTargetForLine = (
   ctx: FixContext,
   line: number
@@ -144,8 +171,11 @@ const protoTargetForLine = (
   const assign = findInnermostAtLine(ctx, line, (n): n is import("typescript").BinaryExpression => isDynamicWriteAssign(ctx.ts, n))
   if (assign === undefined) return undefined
   const key = extractAssignKeyIdent(ctx.ts, assign)
+  const immediate = immediateEnclosingStmt(ctx.ts, assign)
+  if (immediate === undefined || !isDirectBlockChild(ctx.ts, immediate)) return undefined
   const stmt = findEnclosingBlockStmt(ctx.ts, assign)
-  return stmt !== undefined && key !== undefined ? resolveProtoGuard(ctx, stmt, key) : undefined
+  if (stmt === undefined || key === undefined) return undefined
+  return resolveProtoGuard(ctx, stmt, key)
 }
 
 const resolveProtoGuard = (

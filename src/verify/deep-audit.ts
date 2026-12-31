@@ -7,9 +7,9 @@ import { runFrameworkPlugins } from "../frameworks/index"
 import { verifyConcurrencyDeep } from "./deep/concurrency/index"
 import { verifyJankDeep } from "./deep/jank/index"
 import { verifySecurityDeep } from "./deep/security/index"
-import { verifySystemsDeep } from "./deep/systems/index"
+import { matchSystemsCues, verifySystemsDeep } from "./deep/systems/index"
 import type { FormalAuditResult } from "./formal-verifiers"
-import { runPool } from "./pool"
+import { PoolAbortedError, runPool } from "./pool"
 
 export interface DeepAuditOptions {
   readonly project: ProjectSnapshot
@@ -22,6 +22,7 @@ export interface DeepAuditOptions {
   readonly cache?: VcCache
   readonly signal?: AbortSignal
   readonly concurrency?: number
+  readonly reactTreeGroup?: "a" | "b"
 }
 
 const isCssRel = (f: string): boolean => /\.css$/i.test(f)
@@ -54,34 +55,10 @@ const hasConcurrencyCue = (c: string): boolean =>
   c.includes("BroadcastChannel") ||
   c.includes("flushSync")
 
-const OVERFLOW_SIZE_CUE_RE = /(?:w-\[|h-\[|max-w-|min-w-|width\s*:|height\s*:|calc\(|clamp\(|nowrap|whitespace-nowrap)/
-const FINANCIAL_CORE_CUE_RE = /\b(?:price|subtotal|discount|coupon|currency|checkout|cents|taxAmount|feeAmount|toFixed|calculateTotal|idempotencyKey|Idempotency-Key)\b/i
-const FINANCIAL_TOTAL_CTX_RE = /(?:\$|price|subtotal|discount|coupon|tax|fee|amount|currency|cents|checkout|pay|charge|invoice|toFixed|Math\.max|\*\s*0?\.\d)/i
-const FINANCIAL_ROUND_CTX_RE = /\b(?:price|total|subtotal|amount|discount|coupon|tax|fee|currency|cents|cost|balance|charge)\b/i
-
-const hasSystemsCue = (c: string): boolean =>
-  c.includes("createObjectURL") ||
-  c.includes("ResizeObserver") ||
-  c.includes("IntersectionObserver") ||
-  c.includes("MutationObserver") ||
-  c.includes("getUserMedia") ||
-  c.includes("createBuffer") ||
-  c.includes("AudioContext") ||
-  c.includes("SharedArrayBuffer") ||
-  c.includes("Atomics.") ||
-  c.includes("structuredClone") ||
-  c.includes("postMessage") ||
-  c.includes("will-change") ||
-  c.includes("z-index") ||
-  c.includes("z-[") ||
-  (c.includes("overflow-hidden") && OVERFLOW_SIZE_CUE_RE.test(c)) ||
-  c.includes("overflow:") ||
-  c.includes("position: fixed") ||
-  c.includes("z.object") ||
-  FINANCIAL_CORE_CUE_RE.test(c) ||
-  (/\btotal\b/i.test(c) && FINANCIAL_TOTAL_CTX_RE.test(c)) ||
-  (/\bamount\b/i.test(c) && FINANCIAL_TOTAL_CTX_RE.test(c)) ||
-  (c.includes("Math.round") && FINANCIAL_ROUND_CTX_RE.test(c))
+const hasSystemsCue = (c: string, rel: string): boolean => {
+  const cues = matchSystemsCues(c, rel)
+  return cues.css || cues.resource || cues.financial || cues.schema
+}
 
 const JANK_HIGH_FREQ_EVENT_RE = /addEventListener\s*\(\s*["'`](?:scroll|wheel|touchstart|touchmove|mousemove|pointermove|resize)["'`]/
 const JANK_CSS_ANIM_RE = /\b(?:transition|animation)\s*[:=]/
@@ -209,6 +186,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
           astCache,
           ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
           ...(signal !== undefined ? { signal } : {}),
+          ...(opts.reactTreeGroup !== undefined ? { reactTreeGroup: opts.reactTreeGroup } : {}),
         },
         "deep"
       )
@@ -225,8 +203,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   if (securityFiles.length > 0) {
     tasks.push(
       (async () => {
-        const parsedSec = securityFiles.map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) }))
-        const rep = await verifySecurityDeep(parsedSec, sharedDeepOpts)
+        const rep = await verifySecurityDeep(securityFiles, sharedDeepOpts)
         const fallbackFile = securityFiles[0]?.path ?? "unknown.ts"
         for (const f of rep.findings) {
           const rawLoc = readStr(f, "location")
@@ -293,7 +270,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   }
 
   // 4. Symbolic CSS, browser resource typestate, financial/CRDT/undo BMC, schema refinement
-  const systemsFiles = isDeepSuiteEnabled(enabledRuleIds, "deep/systems") ? codeFiles.filter((f) => inScope(f.path, onlyFiles) && hasSystemsCue(f.code)) : []
+  const systemsFiles = isDeepSuiteEnabled(enabledRuleIds, "deep/systems") ? codeFiles.filter((f) => inScope(f.path, onlyFiles) && hasSystemsCue(f.code, f.path)) : []
   if (systemsFiles.length > 0) {
     tasks.push(
       (async () => {
@@ -314,26 +291,12 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
               ...(cx !== undefined ? { counterexample: cx } : {}),
             })
           }
+          const cues = matchSystemsCues(f.code, f.path)
           const relevantSystems: { readonly name: string; readonly relevant: boolean; readonly level: import("../receipt").ProofLevel }[] = [
-            {
-              name: "symbolic-css",
-              relevant: /\b(?:z-index|z-\[|overflow-hidden|overflow:|position:\s*fixed|will-change)\b/.test(f.code),
-              level: rep.reports.symbolicCss.proofLevel,
-            },
-            {
-              name: "resource-typestate",
-              relevant:
-                /\b(?:createObjectURL|ResizeObserver|IntersectionObserver|MutationObserver|getUserMedia|createBuffer|AudioContext|SharedArrayBuffer|Atomics\.|structuredClone|postMessage)\b/.test(
-                  f.code
-                ),
-              level: rep.reports.resourceTypestate.proofLevel,
-            },
-            {
-              name: "financial-bmc",
-              relevant: /\b(?:price|total|subtotal|amount|discount|currency|toFixed|Math\.round)\b/.test(f.code),
-              level: rep.reports.financialBmc.proofLevel,
-            },
-            { name: "schema-refinement", relevant: /\bz\.object\b/.test(f.code), level: rep.reports.schemaRefinement.proofLevel },
+            { name: "symbolic-css", relevant: cues.css, level: rep.reports.symbolicCss.proofLevel },
+            { name: "resource-typestate", relevant: cues.resource, level: rep.reports.resourceTypestate.proofLevel },
+            { name: "financial-bmc", relevant: cues.financial, level: rep.reports.financialBmc.proofLevel },
+            { name: "schema-refinement", relevant: cues.schema, level: rep.reports.schemaRefinement.proofLevel },
           ]
           for (const s of relevantSystems) {
             if (s.relevant && rep.proved.includes(s.name)) {
@@ -378,6 +341,21 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
     )
   }
 
-  await Promise.all(tasks)
+  const settled = await Promise.allSettled(tasks)
+  let aborted = isAborted()
+  for (const outcome of settled) {
+    if (outcome.status === "fulfilled") continue
+    if (outcome.reason instanceof PoolAbortedError || isAborted()) aborted = true
+    else throw outcome.reason
+  }
+  if (aborted) {
+    addTrust([
+      {
+        surface: "deep-audit",
+        reason: "Deep audit aborted by caller signal; returning partial results.",
+        mitigation: "Re-run with a larger --max-duration or without cancelling.",
+      },
+    ])
+  }
   return { findings, proved, trustBoundary, coveredRuleIds }
 }

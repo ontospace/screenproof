@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
+import { isAutofixableRule } from "../verify/autofix"
 import { findRuleById } from "./catalog"
 import { formatSarifReceipt } from "./format-sarif"
 
@@ -14,6 +15,8 @@ export interface FormatOptions {
   readonly quiet?: boolean
   readonly color?: boolean
   readonly baseDir?: string
+  readonly mode?: "app" | "library"
+  readonly detectedFrameworks?: readonly string[]
 }
 
 interface Palette {
@@ -176,6 +179,18 @@ export const formatGithubReceipt = (findings: readonly ReceiptFinding[]): string
   return lines.length > 0 ? `${lines.join("\n")}\n` : ""
 }
 
+const formatFrameworkLabel = (fws: readonly string[] | undefined): string => (fws !== undefined && fws.length > 0 ? `frameworks: ${fws.join(", ")}` : "")
+
+const formatPrettyHeader = (opts: Omit<FormatOptions, "format">, p: Palette): string | undefined => {
+  const parts = [formatFrameworkLabel(opts.detectedFrameworks), opts.mode === "library" ? "mode: library" : ""].filter(Boolean)
+  return parts.length > 0 ? p.dim(`screenproof (${parts.join(" | ")})`) : undefined
+}
+
+const formatFixHintLine = (findings: readonly ReceiptFinding[], p: Palette): string | undefined => {
+  const count = findings.filter((f) => isAutofixableRule(f.code)).length
+  return count > 0 ? p.green(`${count} fixable finding(s). Run with --fix to apply safe edits.`) : undefined
+}
+
 /** Format a `VerificationReceipt` as rich terminal `pretty` output with code frames and trace boxes. */
 export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">): string => {
   const p = makePalette(shouldUseColor(opts.color))
@@ -192,6 +207,8 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
 
   const sortedFiles = [...groups.keys()].sort((a, b) => a.localeCompare(b))
   const out: string[] = []
+  const header = formatPrettyHeader(opts, p)
+  if (header !== undefined && !opts.quiet) out.push(header)
 
   for (const file of sortedFiles) {
     const list = groups.get(file) ?? []
@@ -249,6 +266,8 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
   const warnText = warnings > 0 ? p.yellow(`${warnings} warning(s)`) : `${warnings} warning(s)`
   const incText = inconclusive > 0 ? `, ${p.cyan(`${inconclusive} inconclusive`)}` : ""
   out.push(`${errText}, ${warnText}${incText}, ${receipt.proved.length} proved across ${fileCount} file(s) in ${elapsed}s`)
+  const fixHint = formatFixHintLine(findings, p)
+  if (fixHint !== undefined && !opts.quiet) out.push(fixHint)
   return `${out.join("\n")}\n`
 }
 

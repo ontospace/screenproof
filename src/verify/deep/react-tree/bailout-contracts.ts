@@ -1,19 +1,25 @@
 // lemmascript-exempt(io-adapter): React 19 bailout, memo, context, and StrictMode render-purity contract verifier.
 import { lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { isIdempotentLatestRefSync, isRefLazyInitWrite } from "../../react/lower-helpers"
 import type { EngineReceipt } from "../../../receipt"
-import { markFileSmt, upgradeResultWithReceipts } from "./bayleaf-lower"
+import { upgradeResultWithReceipts } from "./bayleaf-lower"
+import { createSharedKernelBatch, isKernelResActive, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import {
   MEMO_CALLEES,
   REDUCER_CALLEES,
   SETTER_NAME_RE,
+  applyBatchedReducerRefutations,
   collectParamNames,
+  enqueueBailoutObs,
+  failedMemberSet,
   findInPlaceMutation,
   findUnsafeNestedRead,
   firstParamName,
   isEqualityOp,
   returnsConstTrue,
   returnsSameIdent,
-  runBailoutKernel,
+  runDedupMemoZ3,
+  type BailoutBatchAcc,
 } from "./bailout-contracts-lower"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
 import * as S from "./sync-store"
@@ -23,6 +29,7 @@ type RenderCtx = {
   readonly sf: TsSourceFile
   readonly file: string
   readonly compName: string
+  readonly body: TsNode
   readonly hooks: HookInfo
   readonly modMutables: ReadonlySet<string>
   readonly out: ReactTreeDeepFinding[]
@@ -161,9 +168,12 @@ const isEqRefGuard = (ts: TsModule, e: TsExpression, refs: ReadonlySet<string>):
   return isRefCurrentAccess(ts, e.left, refs) || isRefCurrentAccess(ts, e.right, refs)
 }
 
+const isAndLazyGuard = (ts: TsModule, e: TsExpression, refs: ReadonlySet<string>): boolean =>
+  ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && (isRefLazyInitGuard(ts, e.left, refs) || isRefLazyInitGuard(ts, e.right, refs))
+
 const isRefLazyInitGuard = (ts: TsModule, cond: TsExpression, refs: ReadonlySet<string>): boolean => {
   const e = unwrapExpr(ts, cond)
-  return isNegatedRefGuard(ts, e, refs) || isEqRefGuard(ts, e, refs)
+  return isNegatedRefGuard(ts, e, refs) || isEqRefGuard(ts, e, refs) || isAndLazyGuard(ts, e, refs)
 }
 
 const isCurrentChain = (ts: TsModule, node: TsNode): boolean => {
@@ -182,7 +192,21 @@ const matchRefChain = (ts: TsModule, expr: TsNode, refs: ReadonlySet<string>): s
 }
 
 const isUnaryNode = (ts: TsModule, n: TsNode): n is import("typescript").PostfixUnaryExpression | import("typescript").PrefixUnaryExpression =>
-  ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n)
+  (ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+
+const isLitNode = (ts: TsModule, e: TsExpression): boolean => ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)
+
+const isPrimKw = (ts: TsModule, e: TsExpression): boolean => e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword
+
+const isUndefOrBigInt = (ts: TsModule, e: TsExpression): boolean => ts.isBigIntLiteral(e) || (ts.isIdentifier(e) && e.text === "undefined")
+
+const isBarePrimitiveLit = (ts: TsModule, raw: TsExpression): boolean => {
+  const e = unwrapExpr(ts, raw)
+  return isLitNode(ts, e) || isPrimKw(ts, e) || isUndefOrBigInt(ts, e)
+}
+
+const isAllowedRefSync = (ts: TsModule, n: TsNode, refName: string, body: TsNode): boolean =>
+  ts.isBinaryExpression(n) && (isRefLazyInitWrite(ts, n, refName, body) || (isIdempotentLatestRefSync(ts, n, refName) && !isBarePrimitiveLit(ts, n.right)))
 
 const refWriteTarget = (ts: TsModule, n: TsNode, refs: ReadonlySet<string>): string | undefined => {
   if (ts.isBinaryExpression(n)) return isAssignOp(ts, n.operatorToken.kind) ? matchRefChain(ts, n.left, refs) : undefined
@@ -221,11 +245,15 @@ const emitRenderWrite = (ctx: RenderCtx, n: TsNode, what: string): void =>
     "StrictMode renders twice -> mutation runs twice -> visible state diverges."
   )
 
+const checkRefWrite = (ts: TsModule, ctx: RenderCtx, n: TsNode, lazyRef: boolean): void => {
+  const refHit = lazyRef ? undefined : refWriteTarget(ts, n, ctx.hooks.refs)
+  if (refHit !== undefined && !isAllowedRefSync(ts, n, refHit, ctx.body)) emitRenderWrite(ctx, n, `\`${refHit}.current\``)
+}
+
 const checkRenderWrite = (ts: TsModule, ctx: RenderCtx, n: TsNode, lazyRef: boolean): void => {
   const modHit = mutationTarget(ts, n, ctx.modMutables)
   if (modHit !== undefined) return emitRenderWrite(ctx, n, `module variable \`${modHit}\``)
-  const refHit = lazyRef ? undefined : refWriteTarget(ts, n, ctx.hooks.refs)
-  if (refHit !== undefined) emitRenderWrite(ctx, n, `\`${refHit}.current\``)
+  checkRefWrite(ts, ctx, n, lazyRef)
 }
 
 const walkIfStmt = (ts: TsModule, ctx: RenderCtx, n: import("typescript").IfStatement, g: boolean, l: boolean, walk: (x: TsNode, g2: boolean, l2: boolean) => void): void => {
@@ -243,7 +271,7 @@ const checkComponentRenderBody = (
   modMutables: ReadonlySet<string>,
   out: ReactTreeDeepFinding[]
 ): void => {
-  const ctx: RenderCtx = { sf, file, compName, hooks: collectComponentHooks(ts, body), modMutables, out }
+  const ctx: RenderCtx = { sf, file, compName, body, hooks: collectComponentHooks(ts, body), modMutables, out }
   const walk = (n: TsNode, g: boolean, l: boolean): void => {
     if (isFnLike(ts, n)) return
     if (ts.isIfStatement(n)) return walkIfStmt(ts, ctx, n, g, l, walk)
@@ -360,18 +388,6 @@ const inspectBailoutFile = (ts: TsModule, file: string, sf: TsSourceFile, out: R
   visit(sf)
 }
 
-const runOneBailoutFile = async (
-  ts: TsModule,
-  file: ReactTreeSourceFile,
-  opts: ReactTreeDeepOptions,
-  findings: ReactTreeDeepFinding[],
-  receipts: EngineReceipt[]
-): Promise<boolean> => {
-  const sf = getReactSourceFile(ts, file)
-  inspectBailoutFile(ts, file.path, sf, findings)
-  return runBailoutKernel(ts, sf, file.path, opts, findings, receipts)
-}
-
 const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
   const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
   const ok = !findings.some((f) => f.severity === "error")
@@ -388,21 +404,58 @@ const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineR
   return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
 }
 
-const runBailoutFiles = async (ts: TsModule, files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<ReactTreeCheckResult> => {
-  let findings: ReactTreeDeepFinding[] = []
+const markMatchedBailoutSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
+  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+
+const collectOneBailoutFile = (
+  ts: TsModule,
+  file: ReactTreeSourceFile,
+  opts: ReactTreeDeepOptions,
+  batch: SharedKernelBatch,
+  findings: ReactTreeDeepFinding[],
+  acc: BailoutBatchAcc
+): void => {
+  if (!BAILOUT_CUE_RE.test(file.code)) return
+  const sf = getReactSourceFile(ts, file, opts.astCache)
+  inspectBailoutFile(ts, file.path, sf, findings)
+  enqueueBailoutObs(ts, sf, file.path, findings, batch, acc)
+}
+
+const maybeApplyBailoutRef = (res: ReturnType<SharedKernelBatch["resultOf"]>, acc: BailoutBatchAcc, findings: ReactTreeDeepFinding[]): void => {
+  if (res?.status === "refuted") applyBatchedReducerRefutations(failedMemberSet(res), acc, findings)
+}
+
+const finalizeBailout = (
+  acc: BailoutBatchAcc,
+  memoActive: boolean,
+  findings: ReactTreeDeepFinding[],
+  receipts: EngineReceipt[],
+  batch: SharedKernelBatch
+): ReactTreeCheckResult => {
+  const res = batch.resultOf("react/UpdateQueue")
+  receipts.push(...receiptOf(res))
+  maybeApplyBailoutRef(res, acc, findings)
+  const hasFormal = isKernelResActive(res) || memoActive
+  return finishBailoutResult(hasFormal ? markMatchedBailoutSmt(findings, acc.matched) : findings, receipts, hasFormal)
+}
+
+/** Collect bailout, memo, context, and purity obligations across matched files into a shared `UpdateQueue` kernel batch. */
+export const prepareBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions, batch: SharedKernelBatch): Promise<() => ReactTreeCheckResult> => {
+  if (!files.some((f) => BAILOUT_CUE_RE.test(f.code))) return emptyCheckResult
+  const ts = await loadTypeScript()
+  if (ts === undefined) return emptyCheckResult
+  const findings: ReactTreeDeepFinding[] = []
   const receipts: EngineReceipt[] = []
-  let hasFormal = false
-  for (const file of files) {
-    const proved = await runOneBailoutFile(ts, file, opts, findings, receipts)
-    hasFormal = hasFormal || proved
-    findings = proved ? markFileSmt(findings, file.path) : findings
-  }
-  return finishBailoutResult(findings, receipts, hasFormal)
+  const acc: BailoutBatchAcc = { redMeta: new Map(), memos: new Map(), matched: new Set() }
+  for (const file of files) collectOneBailoutFile(ts, file, opts, batch, findings, acc)
+  const memoActive = await runDedupMemoZ3(acc.memos, opts, receipts)
+  return () => finalizeBailout(acc, memoActive, findings, receipts, batch)
 }
 
 /** Verify React 19 bailout, memo comparator, context stability, and render-purity contracts. */
 export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  if (!files.some((f) => BAILOUT_CUE_RE.test(f.code))) return emptyCheckResult()
-  const ts = await loadTypeScript()
-  return ts === undefined ? emptyCheckResult() : runBailoutFiles(ts, files, opts)
+  const batch = createSharedKernelBatch()
+  const finish = await prepareBailoutContracts(files, opts, batch)
+  await batch.flush(opts)
+  return finish()
 }

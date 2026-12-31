@@ -1,6 +1,8 @@
 // lemmascript-exempt(io-adapter): P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../ast-utils"
+import type { VcCache } from "../cache"
+import { runZ3Smt2 } from "../smt"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -28,6 +30,8 @@ export interface HydrationOptions {
   readonly pureHelpers?: readonly string[]
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
   /** When false, skip flagging unknown imported calls as env-indexed (reduces false positives on whole-repo scans). */
   readonly flagUnknownExternalCalls?: boolean
   /** When false, skip SSR-drift checks (still runs P3 HTML nesting checks). Defaults to true for direct calls. */
@@ -65,50 +69,33 @@ const DEFAULT_HYDRATION_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 
-const PURE_BUILTINS = new Set([
-  "String",
-  "Number",
-  "Boolean",
-  "Array.isArray",
-  "Object.keys",
-  "Object.values",
-  "Object.entries",
-  "JSON.stringify",
-  "Math.min",
-  "Math.max",
-  "Math.abs",
-  "Math.floor",
-  "Math.ceil",
-  "Math.round",
-  "parseInt",
-  "parseFloat",
-  "encodeURIComponent",
-])
+const PURE_BUILTINS = new Set(
+  "String Number Boolean Array.isArray Object.keys Object.values Object.entries JSON.stringify Math.min Math.max Math.abs Math.floor Math.ceil Math.round parseInt parseFloat encodeURIComponent".split(
+    " "
+  )
+)
 
-const BLOCK_INSIDE_P = new Set([
-  "div",
-  "p",
-  "ul",
-  "ol",
-  "table",
-  "section",
-  "article",
-  "header",
-  "footer",
-  "main",
-  "aside",
-  "nav",
-  "form",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "pre",
-  "blockquote",
-])
+const BLOCK_INSIDE_P = new Set("div p ul ol table section article header footer main aside nav form h1 h2 h3 h4 h5 h6 pre blockquote".split(" "))
 const INTERACTIVE_TAGS = new Set(["a", "button"])
+const EFFECT_HOOKS = new Set(["useEffect", "useLayoutEffect", "React.useEffect", "React.useLayoutEffect"])
+const ENV_ROOTS = new Set(["window", "document", "navigator", "localStorage", "sessionStorage"])
+const IMPURE_CALL_RE =
+  /^(?:Date\.now|performance\.now|Math\.random|crypto\.randomUUID|crypto\.getRandomValues)$|\.(?:toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset)$/
+
+const isEffectCallNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => ts.isCallExpression(n) && EFFECT_HOOKS.has(n.expression.getText(sf))
+
+const isEventJsxAttrNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => ts.isJsxAttribute(n) && /^on[A-Z]/.test(n.name.getText(sf))
+
+const isHelperSkippedNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => isEffectCallNode(ts, sf, n) || isEventJsxAttrNode(ts, sf, n)
+
+const isEnvGlobalNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean =>
+  (ts.isTypeOfExpression(n) || ts.isPropertyAccessExpression(n)) && ENV_ROOTS.has(n.expression.getText(sf))
+
+const isHelperImpureExpr = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
+  if (ts.isCallExpression(n)) return IMPURE_CALL_RE.test(n.expression.getText(sf))
+  if (ts.isNewExpression(n)) return /^(?:Date|Intl\.DateTimeFormat|Intl\.NumberFormat)$/.test(n.expression.getText(sf))
+  return isEnvGlobalNode(ts, sf, n)
+}
 
 const hasSuppressAttr = (ts: TsModule, node: TsNode): boolean => {
   let cur: TsNode | undefined = node
@@ -212,14 +199,19 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     else findings.push(f)
   }
 
-  // Collect local pure helper names vs helper names that touch env
+  // Collect local pure helper names vs helper names that touch env during render (skipping effects and event handlers)
   const localHelpers = new Map<string, boolean>()
   const scanHelperBodies = (name: string, body: TsNode): void => {
-    const text = body.getText(sf)
-    const impure =
-      /\b(Date\.now|new Date|Math\.random|crypto\.randomUUID|Intl\.DateTimeFormat|toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset|typeof\s+window|typeof\s+document|window\.|document\.|localStorage|sessionStorage|navigator\.)/.test(
-        text
-      )
+    let impure = false
+    const scan = (n: TsNode): void => {
+      if (impure || isHelperSkippedNode(ts, sf, n)) return
+      if (isHelperImpureExpr(ts, sf, n)) {
+        impure = true
+        return
+      }
+      ts.forEachChild(n, scan)
+    }
+    scan(body)
     localHelpers.set(name, impure)
   }
   for (const stmt of sf.statements) {
@@ -233,11 +225,12 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
   }
 
+  const isJsxNode = (n: TsNode): boolean => ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)
   const containsJsx = (root: TsNode): boolean => {
     let found = false
     const scan = (n: TsNode): void => {
       if (found) return
-      if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
+      if (isJsxNode(n)) {
         found = true
         return
       }
@@ -460,19 +453,30 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
   visit(sf, [])
 
   const activeEnvCalls = envCalls.filter((c) => !c.suppressed)
-  const smtQuery = opts.skipSmt !== true && (activeEnvCalls.length > 0 || hasEnvBranch) ? buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch) : undefined
+  const smtQuery = opts.skipSmt !== true && checkSsrDrift && (activeEnvCalls.length > 0 || hasEnvBranch) ? buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch) : undefined
   const receipts: EngineReceipt[] = []
-  const proofLevel: ProofLevel = "static-ir-proved"
-
+  let proofLevel: ProofLevel = "static-ir-proved"
+  let smtModel: string | undefined
+  if (smtQuery !== undefined) {
+    const z3Opts = {
+      logic: "UFLIA",
+      ruleId: "core/hydration-proof",
+      timeoutMs: opts.timeoutMs ?? 3000,
+      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    }
+    const smt = await runZ3Smt2(smtQuery, z3Opts)
+    if (smt.status === "sat" || smt.status === "unsat") proofLevel = "smt-proved"
+    if (smt.receipt !== undefined) receipts.push(smt.receipt)
+    if (smt.status === "sat" && smt.model !== undefined) smtModel = smt.model
+  }
   for (const c of envCalls) {
-    pushFinding({
-      code: c.code,
-      severity: "error",
-      line: c.line,
-      suppressed: c.suppressed,
-      message: c.message,
-      ...(!c.suppressed ? { counterexample: `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr)` } : {}),
-    })
+    const ce =
+      smtModel !== undefined
+        ? `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr) (Z3 UFLIA sat)`
+        : `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr)`
+    pushFinding({ code: c.code, severity: "error", line: c.line, suppressed: c.suppressed, message: c.message, ...(!c.suppressed ? { counterexample: ce } : {}) })
   }
 
   return {

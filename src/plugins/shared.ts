@@ -10,8 +10,6 @@ export const isCssFile = (path: string): boolean => /\.css$/i.test(path)
 
 export const isHtmlFile = (path: string): boolean => /\.html?$/i.test(path)
 
-export const isJsonFile = (path: string): boolean => /\.json$/i.test(path)
-
 export const hasAnyFile = (project: ProjectSnapshot, pred: (relPath: string) => boolean): boolean => project.files.some(pred)
 
 export const readMatchingJson = <T>(project: ProjectSnapshot, pattern: RegExp, ctx?: RuleContext): readonly { readonly path: string; readonly data: T }[] => {

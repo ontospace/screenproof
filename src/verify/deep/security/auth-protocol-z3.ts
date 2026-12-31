@@ -102,7 +102,7 @@ export const pushCallbackFacts = (src: AuthProtocolSource, loc: string, stateBou
         "1. Attacker initiates OAuth flow and captures own (code_A, state_A) without completing callback",
         `2. Victim browser navigates to callback at ${loc} with attacker's code_A and state_A`,
         "3. Callback does not verify equality of 'state' against victim's session/cookie-bound state",
-        "4. Z3 Dolev-Yao model binds victim session to Attacker's identity (Login CSRF)",
+        "4. Victim session gets bound to the attacker's identity (Login CSRF)",
       ]
     )
   )
@@ -118,10 +118,10 @@ export const pushCallbackFacts = (src: AuthProtocolSource, loc: string, stateBou
       bindsIssuer,
       "Multi-provider OAuth/OIDC callback fails to bind 'state' to the initiating IdP 'issuer'/'iss' (RFC 9207 Mix-Up).",
       [
-        "1. Attacker operates malicious IdP_evil alongside honest IdP_honest in multi-provider app",
-        "2. Victim starts login against IdP_evil; IdP_evil redirects Victim to IdP_honest authorize endpoint",
-        `3. Callback at ${loc} accepts code from IdP_honest without checking state->issuer / RFC 9207 'iss' binding`,
-        "4. Z3 Dolev-Yao model routes honest authorization code to IdP_evil token endpoint",
+        "1. Attacker operates a malicious identity provider alongside an honest provider in a multi-provider app",
+        "2. Victim starts login with the malicious provider, which redirects the victim to the honest provider's authorize endpoint",
+        `3. Callback at ${loc} accepts the code from the honest provider without checking state-to-issuer / RFC 9207 'iss' binding`,
+        "4. Honest authorization code is sent to the malicious provider's token endpoint",
       ]
     )
   )
@@ -175,7 +175,7 @@ export const pushWebAuthnFacts = (path: string, loc: string, okOrigin: boolean, 
       makeFact(`wa-${id}:${path}`, loc, code, prop, guard, atk, ok, msg, [
         `1. Attacker targets WebAuthn verification at ${loc}`,
         `2. Guard '${guard}' is absent in extracted AST`,
-        `3. Z3 Dolev-Yao model succeeds: ${step}`,
+        `3. Attack succeeds: ${step}`,
       ])
     )
   )

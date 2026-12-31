@@ -440,3 +440,31 @@ describe("Rule 9: safe JSX button type fix", () => {
     expect(content).toContain(`<button>Submit</button>`)
   })
 })
+
+describe("regression fixes (BUG-003, BUG-011)", () => {
+  test("proto-clobber autofix skips unbraced branches and functions returning a value", () => {
+    const dir = makeDir()
+    const src = [
+      `export function assignUnbraced(obj: Record<string, number>, key: string, cond: boolean) {`,
+      `  if (cond) obj[key] = 1`,
+      `}`,
+      `export function assignWithValueReturn(obj: Record<string, number>, key: string) {`,
+      `  obj[key] = 1`,
+      `  return obj`,
+      `}`,
+    ].join("\n")
+    write(dir, "proto-edge.ts", src)
+    const res = applyAutofixes([finding("core/proto-clobber", "proto-edge.ts:2"), finding("core/proto-clobber", "proto-edge.ts:5")], { baseDir: dir })
+    expect(res.appliedCount).toBe(0)
+    expect(readFileSync(join(dir, "proto-edge.ts"), "utf8")).toBe(src)
+  })
+
+  test("does not run fixAllTargetBlank when fileFindings lack target-blank codes", () => {
+    const dir = makeDir()
+    const src = `export const View = () => <a href="https://example.com" target="_blank">Link</a>\n`
+    write(dir, "view.tsx", src)
+    const res = applyAutofixes([finding("a11y/button-type", "view.tsx:1")], { baseDir: dir })
+    expect(res.appliedCount).toBe(0)
+    expect(readFileSync(join(dir, "view.tsx"), "utf8")).toBe(src)
+  })
+})

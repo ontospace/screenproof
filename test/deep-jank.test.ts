@@ -197,6 +197,24 @@ describe("deep/jank: compositor-animation verifier", () => {
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
   })
+
+  it("ignores one-shot CSS color/shadow transitions while flagging layout transitions and @keyframes paint animations", async () => {
+    const css = `
+      .group { transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, background 150ms ease; }
+    `
+    const clean = await analyzeCompositorAnimations(css, "groups.css")
+    expect(clean.ok).toBe(true)
+    expect(clean.findings.filter((f) => f.code === "paint-triggering-animation")).toHaveLength(0)
+
+    const risky = `
+      .panel { transition: width 200ms ease, margin-top 200ms ease; }
+      @keyframes blink { from { background-color: #fff; } to { background-color: #000; } }
+    `
+    const flagged = await analyzeCompositorAnimations(risky, "risky.css")
+    expect(flagged.findings.some((f) => f.code === "layout-triggering-animation" && f.property === "width")).toBe(true)
+    expect(flagged.findings.some((f) => f.code === "layout-triggering-animation" && f.property === "margin-top")).toBe(true)
+    expect(flagged.findings.some((f) => f.code === "paint-triggering-animation" && f.property === "background-color")).toBe(true)
+  })
 })
 
 describe("deep/jank: Z3 QF_LRA frame-budget solver", () => {
@@ -257,6 +275,24 @@ describe("deep/jank: Z3 QF_LRA frame-budget solver", () => {
     expect(report.solverStatus).toBe("unsat")
     expect(report.receipts.length).toBeGreaterThanOrEqual(1)
     expect(verifyEngineReceipt(report.receipts[0], "screenproof/frame-budget", ["smt"]).ok).toBe(true)
+  })
+
+  it("does not emit sync-blocker-hot-path for one-shot useLayoutEffect measurements or setTimeout debouncing", async () => {
+    const src = `
+      function Popover() {
+        const [shift, setShift] = useState(0)
+        useLayoutEffect(() => {
+          const r = ref.current?.getBoundingClientRect()
+          if (r) setShift(r.left)
+        }, [])
+        window.addEventListener("resize", () => {
+          setTimeout(() => {}, 100)
+        })
+        return null
+      }
+    `
+    const report = await analyzeFrameBudget(src, "Popover.tsx", { targetFps: 60, maxItems: 100 })
+    expect(report.findings.filter((f) => f.code === "sync-blocker-hot-path")).toHaveLength(0)
   })
 })
 
@@ -365,5 +401,15 @@ describe("deep/jank: verifyJankDeep combined barrel", () => {
     expect(goodReport.ok).toBe(true)
     expect(goodReport.proofLevel).toBe("smt-proved")
     expect(goodReport.receipts.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it("regression: flat pure-JS loop in frame() does not overflow 60Hz budget at N=203", async () => {
+    const src = `
+      function frame() {
+        for (const r of records.values()) if (r.frames) r.causes |= 1
+      }
+    `
+    const rep = await analyzeFrameBudget(src, "canvas.js", { targetFps: 60, maxItems: 1000 })
+    expect(rep.findings.filter((f) => f.code === "frame-budget-exceeded")).toHaveLength(0)
   })
 })

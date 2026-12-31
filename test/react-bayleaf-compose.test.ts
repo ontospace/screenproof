@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
+import { verifyReactComponent } from "../src/verify/react/index"
 import {
   verifyBailoutContracts,
   verifyCommitOrder,
@@ -396,4 +397,65 @@ describe("React Bayleaf & Z3 kernel composition", () => {
     expect(combined.proofLevel).toBe("smt-proved")
     expect(combined.receipts.length).toBeGreaterThan(0)
   }, 30_000)
+
+  test("hook-order ignores member-chain store calls and lost-updates ignores shadowed/independent values", async () => {
+    const memberChain = await verifyReactComponent(`
+      export function SheetButton({ ready }: { ready: boolean }) {
+        if (ready) {
+          useSheetStore.getState().open()
+        }
+        return <button onClick={() => useSheetStore.getState().open()}>Open</button>
+      }
+    `)
+    expect(memberChain.findings.some((f) => f.code === "hook-slot-conditional")).toBe(false)
+
+    const directCond = await verifyReactComponent(`
+      export function BadHook({ ready }: { ready: boolean }) {
+        if (ready) {
+          React.useEffect(() => {}, [])
+        }
+        return <div />
+      }
+    `)
+    expect(directCond.findings.some((f) => f.code === "hook-slot-conditional")).toBe(true)
+
+    const shadowedCatch = await verifyReactComponent(`
+      export function SaveForm() {
+        const [error, setError] = useState<string | null>(null)
+        const submit = async () => {
+          try {
+            await save()
+          } catch (error) {
+            setError(failureText(error))
+          }
+        }
+        return <button onClick={submit}>{error}</button>
+      }
+    `)
+    expect(shadowedCatch.findings.some((f) => f.code === "batched-lost-update")).toBe(false)
+
+    const propAccess = await verifyReactComponent(`
+      export function SaveForm2() {
+        const [error, setError] = useState<string | null>(null)
+        const submit = async (err: { error: string }) => {
+          await save()
+          setError(failureText(err.error))
+        }
+        return <button onClick={() => submit({ error: "" })}>{error}</button>
+      }
+    `)
+    expect(propAccess.findings.some((f) => f.code === "batched-lost-update")).toBe(false)
+
+    const realStale = await verifyReactComponent(`
+      export function Counter() {
+        const [count, setCount] = useState(0)
+        const incLater = async () => {
+          await save()
+          setCount(count + 1)
+        }
+        return <button onClick={incLater}>{count}</button>
+      }
+    `)
+    expect(realStale.findings.some((f) => f.code === "batched-lost-update")).toBe(true)
+  })
 })

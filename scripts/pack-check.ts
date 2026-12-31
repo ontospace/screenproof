@@ -20,6 +20,8 @@ const CODE_SUBPATHS = [
   "@ontoapp/screenproof/effect",
   "@ontoapp/screenproof/exact",
   "@ontoapp/screenproof/bundler",
+  "@ontoapp/screenproof/frameworks",
+  "@ontoapp/screenproof/contracts",
 ] as const
 
 const METADATA_SUBPATHS = ["@ontoapp/screenproof/AGENTS.md", "@ontoapp/screenproof/README.md", "@ontoapp/screenproof/package.json"] as const
@@ -87,6 +89,8 @@ import type { ExactCompileResult, ExactContract } from "@ontoapp/screenproof/exa
 import { compileExactContract } from "@ontoapp/screenproof/exact";
 import type { BundlerScreenproofOptions, ViteScreenproofPlugin } from "@ontoapp/screenproof/bundler";
 import { viteScreenproof } from "@ontoapp/screenproof/bundler";
+import { composeWithKernel, defineFrameworkPlugin, testFrameworkPlugin } from "@ontoapp/screenproof/frameworks";
+import { verifyReducerContract, verifySignalContract, verifyStoreContract } from "@ontoapp/screenproof/contracts";
 
 export type CheckTypes = [
   ProofLevel,
@@ -132,6 +136,12 @@ export const checkValues = {
   verifyEffectMachine,
   compileExactContract,
   viteScreenproof,
+  composeWithKernel,
+  defineFrameworkPlugin,
+  testFrameworkPlugin,
+  verifyReducerContract,
+  verifySignalContract,
+  verifyStoreContract,
 };
 `
 
@@ -287,17 +297,17 @@ const main = (): void => {
 
       writeFileSync(join(consumer, "resolve-check.mjs"), buildResolveScript(), "utf8")
       const bunOut = execOrThrow("bun", ["resolve-check.mjs"], consumer)
-      if (!bunOut.includes("RESOLVE_OK:12:3")) throw new Error(`Unexpected Bun resolve output: ${bunOut}`)
+      if (!bunOut.includes(`RESOLVE_OK:${CODE_SUBPATHS.length}:${METADATA_SUBPATHS.length}`)) throw new Error(`Unexpected Bun resolve output: ${bunOut}`)
 
       const nodeOut = execOrThrow("node", ["resolve-check.mjs"], consumer)
-      if (!nodeOut.includes("RESOLVE_OK:12:3")) throw new Error(`Unexpected Node resolve output: ${nodeOut}`)
+      if (!nodeOut.includes(`RESOLVE_OK:${CODE_SUBPATHS.length}:${METADATA_SUBPATHS.length}`)) throw new Error(`Unexpected Node resolve output: ${nodeOut}`)
 
       verifyTypecheck(consumer)
       verifyCli(consumer)
       verifyOxlintJsPlugin(consumer)
 
       process.stdout.write(
-        `pack:check PASS (${tgz}): 12 code + 3 metadata exports resolved in Bun/Node, NodeNext+Bundler types OK, CLI (50 rules, skill, --no-config check) OK, oxlint jsPlugins OK.\n`
+        `pack:check PASS (${tgz}): ${CODE_SUBPATHS.length} code + ${METADATA_SUBPATHS.length} metadata exports resolved in Bun/Node, NodeNext+Bundler types OK, CLI (50 rules, skill, --no-config check) OK, oxlint jsPlugins OK.\n`
       )
     } finally {
       rmSync(consumer, { recursive: true, force: true })

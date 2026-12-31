@@ -48,6 +48,89 @@
       "specDir": "specs/frameworks/exact",
       "modules": ["UiMachineKernel.dfy"],
       "conformanceTestCommand": "bun test test/framework-specs-multi.test.ts"
+    },
+    "vue": {
+      "packages": ["vue", "pinia"],
+      "verifiedVersions": {
+        "vue": "3.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/vue",
+      "modules": ["ReactivityKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-vue.test.ts"
+    },
+    "svelte": {
+      "packages": ["svelte"],
+      "verifiedVersions": {
+        "svelte": "5.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/svelte",
+      "modules": ["RunesKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-svelte.test.ts"
+    },
+    "solid": {
+      "packages": ["solid-js"],
+      "verifiedVersions": {
+        "solid-js": "1.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/solid",
+      "modules": ["SignalsKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-solid.test.ts"
+    },
+    "angular": {
+      "packages": ["@angular/core"],
+      "verifiedVersions": {
+        "@angular/core": "19.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/angular",
+      "modules": ["SignalsRxKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-angular.test.ts"
+    },
+    "nextjs": {
+      "packages": ["next"],
+      "verifiedVersions": {
+        "next": "15.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/nextjs",
+      "modules": ["ServerKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-nextjs.test.ts"
+    },
+    "http": {
+      "packages": ["express", "fastify", "hono", "koa", "@trpc/server"],
+      "verifiedVersions": {
+        "express": "5.x",
+        "hono": "4.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/http",
+      "modules": ["MiddlewareAuthKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-http.test.ts"
+    },
+    "db": {
+      "packages": ["drizzle-orm", "@prisma/client", "prisma", "pg", "mysql2", "ioredis", "stripe", "bullmq"],
+      "verifiedVersions": {
+        "drizzle-orm": "0.x",
+        "pg": "8.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/db",
+      "modules": ["TransactionKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-db.test.ts"
+    },
+    "prisma": {
+      "packages": ["@prisma/client", "prisma"],
+      "verifiedVersions": {
+        "prisma": "6.x",
+        "@prisma/client": "6.x"
+      },
+      "peerRanges": {},
+      "specDir": "specs/frameworks/prisma",
+      "modules": ["PrismaKernel.dfy"],
+      "conformanceTestCommand": "bun test test/framework-prisma.test.ts"
     }
   }
 }

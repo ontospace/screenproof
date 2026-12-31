@@ -1,0 +1,298 @@
+// lemmascript-exempt(io-adapter): Standard Window/Document API sets and safe target/key type helpers for P23 proto-clobber verification.
+
+import { unwrapExpr } from "../ast-utils"
+import { DANGEROUS_KEY_SET, SAFE_GLOBALS, type TsModule } from "./guards"
+
+type TsExpr = import("typescript").Expression
+type TsNode = import("typescript").Node
+type TsTypeNode = import("typescript").TypeNode
+
+export const SAFE_DOCUMENT_PROPS: ReadonlySet<string> = new Set(
+  (
+    "createElement createElementNS createTextNode createDocumentFragment createComment createRange createEvent " +
+    "createTreeWalker createNodeIterator createAttribute getElementById querySelector querySelectorAll " +
+    "getElementsByTagName getElementsByTagNameNS getElementsByClassName getElementsByName elementFromPoint " +
+    "elementsFromPoint addEventListener removeEventListener dispatchEvent head body documentElement location " +
+    "cookie title activeElement scrollingElement fullscreenElement pointerLockElement pictureInPictureElement " +
+    "defaultView hidden visibilityState readyState hasFocus referrer URL documentURI domain characterSet charset " +
+    "compatMode contentType doctype implementation dir designMode lastModified fonts styleSheets adoptedStyleSheets " +
+    "timeline forms images links scripts anchors embeds plugins nodeType nodeName firstChild lastChild childNodes " +
+    "children parentNode contains compareDocumentPosition importNode adoptNode getSelection getAnimations " +
+    "execCommand exitFullscreen exitPointerLock exitPictureInPicture startViewTransition open close write writeln " +
+    "hasStorageAccess requestStorageAccess pictureInPictureEnabled fullscreenEnabled webkitFullscreenElement " +
+    "webkitFullscreenEnabled ownerDocument prerendering wasDiscarded"
+  ).split(" ")
+)
+
+export const SAFE_WINDOW_PROPS: ReadonlySet<string> = new Set([
+  ...SAFE_GLOBALS,
+  ...(
+    "self parent top opener frames frameElement name origin closed length innerWidth innerHeight outerWidth " +
+    "outerHeight scrollX scrollY pageXOffset pageYOffset screenX screenY screenLeft screenTop devicePixelRatio " +
+    "screen visualViewport scroll scrollTo scrollBy focus blur open close print stop alert confirm prompt " +
+    "postMessage matchMedia getComputedStyle getSelection moveTo moveBy resizeTo resizeBy find dispatchEvent " +
+    "setImmediate clearImmediate cancelAnimationFrame requestIdleCallback cancelIdleCallback queueMicrotask " +
+    "indexedDB caches customElements speechSynthesis CSS Intl isSecureContext crossOriginIsolated atob btoa " +
+    "structuredClone reportError createImageBitmap TypeError RangeError SyntaxError Uint8ClampedArray Int8Array " +
+    "Uint16Array Int16Array Uint32Array Int32Array Float32Array Float64Array ArrayBuffer SharedArrayBuffer " +
+    "DataView Atomics WebAssembly TextEncoder TextDecoder AbortController AbortSignal Headers Request Response " +
+    "FormData Blob File FileReader WebSocket EventSource Worker SharedWorker BroadcastChannel MessageChannel " +
+    "MessagePort Event CustomEvent EventTarget KeyboardEvent MouseEvent PointerEvent TouchEvent WheelEvent " +
+    "FocusEvent InputEvent ClipboardEvent DragEvent AnimationEvent TransitionEvent ErrorEvent " +
+    "PromiseRejectionEvent StorageEvent HashChangeEvent PopStateEvent PageTransitionEvent MessageEvent " +
+    "HTMLElement Element Node Document DocumentFragment DOMParser XMLSerializer Range Selection MutationObserver " +
+    "ResizeObserver IntersectionObserver PerformanceObserver AudioContext webkitAudioContext Image ImageData " +
+    "Audio Option XMLHttpRequest ReadableStream WritableStream TransformStream CompressionStream " +
+    "DecompressionStream Notification ClipboardItem MediaRecorder RTCPeerConnection PublicKeyCredential encodeURI decodeURI " +
+    "undefined NaN Infinity process Buffer Bun"
+  ).split(" "),
+])
+
+const DOM_EVENT_HANDLER_RE = /^on[a-z]+$/
+const DOM_GLOBAL_NAMES = new Set(["window", "document", "globalThis"])
+
+export const isDomGlobalName = (name: string): boolean => DOM_GLOBAL_NAMES.has(name)
+
+export const isSafeDomGlobalRead = (recv: string, prop: string): boolean => {
+  if (recv === "document") return SAFE_DOCUMENT_PROPS.has(prop) || DOM_EVENT_HANDLER_RE.test(prop)
+  return SAFE_WINDOW_PROPS.has(prop) || DOM_EVENT_HANDLER_RE.test(prop)
+}
+
+export const isSafeConstStringSet = (set: ReadonlySet<string>): boolean => set.size > 0 && !set.has("__proto__") && !set.has("constructor") && !set.has("prototype")
+
+const isProcessBase = (ts: TsModule, expr: TsExpr): boolean => {
+  if (ts.isIdentifier(expr)) return expr.text === "process" || expr.text === "Bun"
+  return ts.isPropertyAccessExpression(expr) && expr.name.text === "process"
+}
+
+export const isEnvMapTarget = (ts: TsModule, rawExpr: TsExpr): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (!ts.isPropertyAccessExpression(expr) || expr.name.text !== "env") return false
+  const base = unwrapExpr(ts, expr.expression)
+  return isProcessBase(ts, base) || ts.isMetaProperty(base)
+}
+
+const isSafeStringLiteralType = (ts: TsModule, t: TsTypeNode): boolean => ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal) && !DANGEROUS_KEY_SET.has(t.literal.text)
+
+const getTypeQueryId = (ts: TsModule, t: TsTypeNode): string | undefined => {
+  const inner = ts.isParenthesizedTypeNode(t) ? t.type : t
+  return ts.isTypeQueryNode(inner) && ts.isIdentifier(inner.exprName) ? inner.exprName.text : undefined
+}
+
+const isSafeIndexedConstType = (ts: TsModule, t: TsTypeNode, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean => {
+  if (!ts.isIndexedAccessTypeNode(t)) return false
+  const id = getTypeQueryId(ts, t.objectType)
+  const set = id !== undefined ? constSets.get(id) : undefined
+  return set !== undefined && isSafeConstStringSet(set)
+}
+
+const isSafeRefKeyType = (ts: TsModule, t: TsTypeNode, safeKeyTypes: ReadonlySet<string>): boolean =>
+  ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && safeKeyTypes.has(t.typeName.text)
+
+const isKeyOfType = (ts: TsModule, t: TsTypeNode): boolean => ts.isTypeOperatorNode(t) && t.operator === ts.SyntaxKind.KeyOfKeyword
+
+const isLeafSafeKeyType = (ts: TsModule, t: TsTypeNode, safeKeyTypes: ReadonlySet<string>, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean =>
+  isKeyOfType(ts, t) || isSafeStringLiteralType(ts, t) || isSafeRefKeyType(ts, t, safeKeyTypes) || isSafeIndexedConstType(ts, t, constSets)
+
+const isSafeUnionType = (ts: TsModule, t: import("typescript").UnionTypeNode, safeKeyTypes: ReadonlySet<string>, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean =>
+  t.types.length > 0 && t.types.every((m) => isSafeKeyTypeNode(ts, m, safeKeyTypes, constSets))
+
+export const isSafeKeyTypeNode = (ts: TsModule, t: TsTypeNode | undefined, safeKeyTypes: ReadonlySet<string>, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean => {
+  if (t === undefined) return false
+  if (ts.isParenthesizedTypeNode(t)) return isSafeKeyTypeNode(ts, t.type, safeKeyTypes, constSets)
+  return ts.isUnionTypeNode(t) ? isSafeUnionType(ts, t, safeKeyTypes, constSets) : isLeafSafeKeyType(ts, t, safeKeyTypes, constSets)
+}
+
+const unwrapReadonlyType = (ts: TsModule, t: TsTypeNode): TsTypeNode => {
+  if (ts.isParenthesizedTypeNode(t)) return unwrapReadonlyType(ts, t.type)
+  if (ts.isTypeOperatorNode(t) && t.operator === ts.SyntaxKind.ReadonlyKeyword) return unwrapReadonlyType(ts, t.type)
+  return t
+}
+
+const getArrayRefElemType = (ts: TsModule, t: TsTypeNode): TsTypeNode | undefined => {
+  const id = ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) ? t.typeName.text : undefined
+  return id === "Array" || id === "ReadonlyArray" ? (t as import("typescript").TypeReferenceNode).typeArguments?.[0] : undefined
+}
+
+export const isSafeKeyArrayType = (ts: TsModule, t: TsTypeNode | undefined, safeKeyTypes: ReadonlySet<string>, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean => {
+  if (t === undefined) return false
+  const inner = unwrapReadonlyType(ts, t)
+  const elem = ts.isArrayTypeNode(inner) ? inner.elementType : getArrayRefElemType(ts, inner)
+  return isSafeKeyTypeNode(ts, elem, safeKeyTypes, constSets)
+}
+
+const isKeyOfTypeParam = (ts: TsModule, tp: import("typescript").TypeParameterDeclaration): boolean => tp.constraint !== undefined && isKeyOfType(ts, tp.constraint)
+
+export const getTypeParamSafeKeys = (ts: TsModule, fn: import("typescript").FunctionLikeDeclarationBase): string[] =>
+  fn.typeParameters === undefined ? [] : fn.typeParameters.filter((tp) => isKeyOfTypeParam(ts, tp)).map((tp) => tp.name.text)
+
+const isSafeStringArrayLiteral = (ts: TsModule, expr: TsExpr): boolean => {
+  const inner = unwrapExpr(ts, expr)
+  if (!ts.isArrayLiteralExpression(inner) || inner.elements.length === 0) return false
+  return inner.elements.every((el) => ts.isStringLiteral(el) && !DANGEROUS_KEY_SET.has(el.text))
+}
+
+const isSafeConstId = (name: string, constSets: ReadonlyMap<string, ReadonlySet<string>>, safeKeyArrays: ReadonlySet<string>): boolean => {
+  if (safeKeyArrays.has(name)) return true
+  const set = constSets.get(name)
+  return set !== undefined && isSafeConstStringSet(set)
+}
+
+const isSafeKeyIterableExpr = (
+  ts: TsModule,
+  expr: TsExpr,
+  constSets: ReadonlyMap<string, ReadonlySet<string>>,
+  safeKeyArrays: ReadonlySet<string>,
+  safeKeyTypes: ReadonlySet<string>
+): boolean => {
+  if (ts.isAsExpression(expr) && isSafeKeyArrayType(ts, expr.type, safeKeyTypes, constSets)) return true
+  const inner = unwrapExpr(ts, expr)
+  return ts.isIdentifier(inner) ? isSafeConstId(inner.text, constSets, safeKeyArrays) : isSafeStringArrayLiteral(ts, inner)
+}
+
+const getSingleForOfDecl = (ts: TsModule, stmt: import("typescript").ForOfStatement): import("typescript").VariableDeclaration | undefined =>
+  ts.isVariableDeclarationList(stmt.initializer) ? stmt.initializer.declarations[0] : undefined
+
+export const getSafeForOfKeyVar = (
+  ts: TsModule,
+  stmt: import("typescript").ForOfStatement,
+  constSets: ReadonlyMap<string, ReadonlySet<string>>,
+  safeKeyArrays: ReadonlySet<string>,
+  safeKeyTypes: ReadonlySet<string>
+): string | undefined => {
+  const decl = getSingleForOfDecl(ts, stmt)
+  if (decl === undefined || !ts.isIdentifier(decl.name)) return undefined
+  return isSafeKeyIterableExpr(ts, stmt.expression, constSets, safeKeyArrays, safeKeyTypes) ? decl.name.text : undefined
+}
+
+const isEntriesCall = (ts: TsModule, expr: TsExpr): boolean =>
+  ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === "entries"
+
+const getFirstBindingId = (ts: TsModule, first: import("typescript").ArrayBindingElement | undefined): string | undefined =>
+  first !== undefined && ts.isBindingElement(first) && ts.isIdentifier(first.name) ? first.name.text : undefined
+
+const getFirstTupleBindingId = (ts: TsModule, name: import("typescript").BindingName): string | undefined =>
+  ts.isArrayBindingPattern(name) ? getFirstBindingId(ts, name.elements[0]) : undefined
+
+export const getEntriesIndexVar = (ts: TsModule, stmt: import("typescript").ForOfStatement): string | undefined => {
+  if (!isEntriesCall(ts, stmt.expression)) return undefined
+  const decl = getSingleForOfDecl(ts, stmt)
+  return decl !== undefined ? getFirstTupleBindingId(ts, decl.name) : undefined
+}
+
+const ARRAY_ITER_METHODS = new Set(["forEach", "map", "filter", "some", "every", "find", "flatMap", "findIndex"])
+const ARRAY_REDUCE_METHODS = new Set(["reduce", "reduceRight"])
+
+const isFirstArgOfCall = (ts: TsModule, fn: TsNode): import("typescript").CallExpression | undefined => {
+  const p = fn.parent
+  return p !== undefined && ts.isCallExpression(p) && p.arguments[0] === fn ? p : undefined
+}
+
+const getEnclosingArrayIterCall = (ts: TsModule, fn: TsNode): { method: string; recv: TsExpr } | undefined => {
+  const call = isFirstArgOfCall(ts, fn)
+  return call !== undefined && ts.isPropertyAccessExpression(call.expression) ? { method: call.expression.name.text, recv: call.expression.expression } : undefined
+}
+
+const getIterIndexPos = (method: string): number => (ARRAY_ITER_METHODS.has(method) ? 1 : ARRAY_REDUCE_METHODS.has(method) ? 2 : -1)
+
+const getParamIdAt = (ts: TsModule, fn: import("typescript").FunctionLikeDeclarationBase, idx: number): string | undefined => {
+  const param = idx >= 0 ? fn.parameters[idx] : undefined
+  return param !== undefined && ts.isIdentifier(param.name) ? param.name.text : undefined
+}
+
+export const getArrayIterIndexParam = (ts: TsModule, fn: import("typescript").FunctionLikeDeclarationBase): string | undefined => {
+  const call = getEnclosingArrayIterCall(ts, fn)
+  return call !== undefined ? getParamIdAt(ts, fn, getIterIndexPos(call.method)) : undefined
+}
+
+const isSafeIterCall = (
+  ts: TsModule,
+  call: { method: string; recv: TsExpr } | undefined,
+  constSets: ReadonlyMap<string, ReadonlySet<string>>,
+  safeKeyArrays: ReadonlySet<string>,
+  safeKeyTypes: ReadonlySet<string>
+): boolean => call !== undefined && ARRAY_ITER_METHODS.has(call.method) && isSafeKeyIterableExpr(ts, call.recv, constSets, safeKeyArrays, safeKeyTypes)
+
+export const getArrayIterSafeKeyParam = (
+  ts: TsModule,
+  fn: import("typescript").FunctionLikeDeclarationBase,
+  constSets: ReadonlyMap<string, ReadonlySet<string>>,
+  safeKeyArrays: ReadonlySet<string>,
+  safeKeyTypes: ReadonlySet<string>
+): string | undefined => (isSafeIterCall(ts, getEnclosingArrayIterCall(ts, fn), constSets, safeKeyArrays, safeKeyTypes) ? getParamIdAt(ts, fn, 0) : undefined)
+
+const getParentObjLiteral = (ts: TsModule, node: TsNode): import("typescript").ObjectLiteralExpression | undefined => {
+  const prop = node.parent
+  const obj = prop !== undefined && ts.isPropertyAssignment(prop) ? prop.parent : undefined
+  return obj !== undefined && ts.isObjectLiteralExpression(obj) ? obj : undefined
+}
+
+const findEnclosingVarType = (ts: TsModule, node: TsNode): TsTypeNode | undefined => {
+  const decl = getParentObjLiteral(ts, node)?.parent
+  return decl !== undefined && ts.isVariableDeclaration(decl) ? decl.type : undefined
+}
+
+const getRecordSecondTypeArg = (ts: TsModule, t: TsTypeNode | undefined): TsTypeNode | undefined =>
+  t !== undefined && ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && t.typeName.text === "Record" ? t.typeArguments?.[1] : undefined
+
+const extractRecordValueFnType = (ts: TsModule, t: TsTypeNode | undefined): import("typescript").FunctionTypeNode | undefined => {
+  const valType = getRecordSecondTypeArg(ts, t)
+  return valType !== undefined && ts.isFunctionTypeNode(valType) ? valType : undefined
+}
+
+const isNumberParamPair = (ts: TsModule, p: import("typescript").ParameterDeclaration, cp: import("typescript").ParameterDeclaration | undefined): boolean =>
+  ts.isIdentifier(p.name) && cp?.type?.kind === ts.SyntaxKind.NumberKeyword
+
+export const getContextualNumericParams = (ts: TsModule, fn: import("typescript").FunctionLikeDeclarationBase): string[] => {
+  const fnType = extractRecordValueFnType(ts, findEnclosingVarType(ts, fn))
+  if (fnType === undefined) return []
+  return fn.parameters.filter((p, i) => isNumberParamPair(ts, p, fnType.parameters[i])).map((p) => (p.name as import("typescript").Identifier).text)
+}
+
+const isBitwiseOrArithCompound = (ts: TsModule, kind: import("typescript").SyntaxKind): boolean => kind >= ts.SyntaxKind.MinusEqualsToken && kind <= ts.SyntaxKind.CaretEqualsToken
+
+export const isNumericMutationOp = (ts: TsModule, kind: import("typescript").SyntaxKind, lhsNum: boolean, rhsNum: boolean): boolean =>
+  isBitwiseOrArithCompound(ts, kind) || (kind === ts.SyntaxKind.PlusEqualsToken && lhsNum && rhsNum)
+
+const isSafeShorthandProp = (ts: TsModule, prop: import("typescript").ObjectLiteralElementLike, constSets: ReadonlyMap<string, ReadonlySet<string>>): boolean => {
+  if (!ts.isShorthandPropertyAssignment(prop)) return false
+  const set = constSets.get(prop.name.text)
+  return set !== undefined && isSafeConstStringSet(set)
+}
+
+const collectShorthandZodProps = (ts: TsModule, obj: import("typescript").ObjectLiteralExpression, constSets: ReadonlyMap<string, ReadonlySet<string>>, out: Set<string>): void => {
+  for (const prop of obj.properties) {
+    if (isSafeShorthandProp(ts, prop, constSets)) out.add((prop as import("typescript").ShorthandPropertyAssignment).name.text)
+  }
+}
+
+const walkZodCallChain = (ts: TsModule, call: import("typescript").CallExpression, constSets: ReadonlyMap<string, ReadonlySet<string>>, out: Set<string>): void => {
+  if (ts.isPropertyAccessExpression(call.expression)) extractZodEnumSchemaProps(ts, call.expression.expression, constSets, out)
+}
+
+export const extractZodEnumSchemaProps = (ts: TsModule, expr: TsExpr, constSets: ReadonlyMap<string, ReadonlySet<string>>, out: Set<string>): void => {
+  const inner = unwrapExpr(ts, expr)
+  if (!ts.isCallExpression(inner)) return
+  walkZodCallChain(ts, inner, constSets, out)
+  for (const arg of inner.arguments) {
+    if (ts.isObjectLiteralExpression(arg)) collectShorthandZodProps(ts, arg, constSets, out)
+  }
+}
+
+const getBindingPropName = (ts: TsModule, el: import("typescript").BindingElement): string =>
+  el.propertyName !== undefined && ts.isIdentifier(el.propertyName) ? el.propertyName.text : (el.name as import("typescript").Identifier).text
+
+export const getZodDestructuredSafeKeys = (ts: TsModule, decl: import("typescript").VariableDeclaration, zodSafeProps: ReadonlySet<string>): string[] => {
+  if (!ts.isObjectBindingPattern(decl.name) || zodSafeProps.size === 0) return []
+  return decl.name.elements.filter((el) => ts.isIdentifier(el.name) && zodSafeProps.has(getBindingPropName(ts, el))).map((el) => (el.name as import("typescript").Identifier).text)
+}
+
+export const isZodSafePropExpr = (ts: TsModule, expr: TsExpr, zodSafeProps: ReadonlySet<string>): boolean => {
+  const inner = unwrapExpr(ts, expr)
+  return ts.isPropertyAccessExpression(inner) && zodSafeProps.has(inner.name.text)
+}
+
+const isSafeEnumMember = (ts: TsModule, m: import("typescript").EnumMember): boolean =>
+  m.initializer === undefined || !ts.isStringLiteral(m.initializer) || !DANGEROUS_KEY_SET.has(m.initializer.text)
+
+export const isSafeEnumDecl = (ts: TsModule, node: import("typescript").EnumDeclaration): boolean => node.members.length > 0 && node.members.every((m) => isSafeEnumMember(ts, m))
