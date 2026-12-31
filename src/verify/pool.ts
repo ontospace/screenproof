@@ -129,7 +129,13 @@ export const createWorkerPool = (opts: WorkerPoolOptions = {}): WorkerPool => {
             pump()
             return
           }
-          task(linked.controller.signal).then(
+          let outcome: Promise<T>
+          try {
+            outcome = Promise.resolve(task(linked.controller.signal))
+          } catch (err: unknown) {
+            outcome = Promise.reject(err)
+          }
+          outcome.then(
             (val) => {
               active -= 1
               settle(() => resolve(val))

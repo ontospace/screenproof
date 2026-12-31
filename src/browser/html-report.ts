@@ -31,7 +31,143 @@ export interface HtmlReportInput {
 
 const DEFAULT_SVG_MARK = `<svg viewBox="0 0 64 64" width="32" height="32" aria-hidden="true"><rect x="0" y="0" width="64" height="64" rx="14" fill="#09090B"/><path d="M32.00,9.50 L40.31,14.30 L20.83,48.05 L12.51,43.25 L12.51,20.75 Z M32.00,14.70 L34.34,16.05 L19.36,42.00 L17.02,40.65 L17.02,23.35 Z" fill="#FAFAFA" fill-rule="evenodd"/><path d="M43.17,15.95 L51.49,20.75 L51.49,43.25 L32.00,54.50 L23.69,49.70 Z M40.92,19.85 L46.98,23.35 L46.98,40.65 L32.00,49.30 L25.94,45.80 Z" fill="#FAFAFA" fill-rule="evenodd"/><polygon points="41.96,20.45 46.98,23.35 46.98,40.65 32.00,49.30 26.98,46.40" fill="#2DD4BF"/></svg>`
 
+const BUILTIN_SVG_MARKS: Readonly<Record<string, string>> = {
+  default: DEFAULT_SVG_MARK,
+  prism: DEFAULT_SVG_MARK,
+}
+
+const ALLOWED_SVG_TAGS = new Set(["svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon"])
+const ALLOWED_SVG_ATTRS = new Set([
+  "xmlns",
+  "viewbox",
+  "width",
+  "height",
+  "x",
+  "y",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "d",
+  "points",
+  "fill",
+  "fill-rule",
+  "fill-opacity",
+  "stroke",
+  "stroke-width",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-opacity",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "opacity",
+  "transform",
+  "aria-hidden",
+  "role",
+  "class",
+])
+const DATA_ATTR_RE = /^data-[a-z0-9-]+$/
+const SVG_TOKEN_RE = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(\/?)>/g
+const SVG_ATTR_RE = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
+const UNSAFE_SVG_VALUE_RE = /(?:javascript|vbscript|data)\s*:|expression\s*\(|url\s*\(/i
+
+const decodeBasicEntities = (value: string): string =>
+  value
+    .replaceAll(/&#x([0-9a-f]+);?/gi, (_m, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replaceAll(/&#([0-9]+);?/g, (_m, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
+    .replaceAll("&colon;", ":")
+    .replaceAll("&tab;", "")
+    .replaceAll("&newline;", "")
+
+const stripControlAndSpace = (raw: string): string => {
+  let out = ""
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code > 32 && code !== 127) out += raw[i] ?? ""
+  }
+  return out
+}
+
+const hasUnsafeSvgValue = (rawValue: string): boolean => {
+  const normalized = stripControlAndSpace(decodeBasicEntities(rawValue))
+  return UNSAFE_SVG_VALUE_RE.test(normalized) || normalized.includes("<") || normalized.includes(">")
+}
+
 const escapeHtml = (value: string): string => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;")
+
+/** Strictly sanitize an optional inline SVG mark or fall back to the built-in prism mark. */
+const resolveSvgMark = (raw: string | undefined): string => {
+  if (raw === undefined) return DEFAULT_SVG_MARK
+  const trimmed = raw.trim()
+  const builtin = BUILTIN_SVG_MARKS[trimmed]
+  if (builtin !== undefined) return builtin
+  if (!/^<svg[\s>]/i.test(trimmed) || !/<\/svg\s*>$/i.test(trimmed)) return DEFAULT_SVG_MARK
+  if (trimmed.includes("<!--") || trimmed.includes("<!") || trimmed.includes("<?")) return DEFAULT_SVG_MARK
+
+  SVG_TOKEN_RE.lastIndex = 0
+  const out: string[] = []
+  const stack: string[] = []
+  let cursor = 0
+  let rootSeen = false
+
+  for (let match = SVG_TOKEN_RE.exec(trimmed); match !== null; match = SVG_TOKEN_RE.exec(trimmed)) {
+    const gap = trimmed.slice(cursor, match.index)
+    if (gap.trim().length > 0) return DEFAULT_SVG_MARK
+    cursor = match.index + match[0].length
+
+    const isClose = match[1] === "/"
+    const rawTag = match[2] ?? ""
+    const tag = rawTag.toLowerCase()
+    const rawAttrs = match[3] ?? ""
+    const isSelfClose = match[4] === "/"
+
+    if (!ALLOWED_SVG_TAGS.has(tag)) return DEFAULT_SVG_MARK
+    if (isClose) {
+      if (rawAttrs.trim().length > 0 || isSelfClose || stack.pop() !== tag) return DEFAULT_SVG_MARK
+      out.push(`</${tag}>`)
+      continue
+    }
+
+    if (!rootSeen) {
+      if (tag !== "svg") return DEFAULT_SVG_MARK
+      rootSeen = true
+    } else if (stack.length === 0) {
+      return DEFAULT_SVG_MARK
+    }
+
+    const attrsOut: string[] = []
+    SVG_ATTR_RE.lastIndex = 0
+    let attrCursor = 0
+    for (let am = SVG_ATTR_RE.exec(rawAttrs); am !== null; am = SVG_ATTR_RE.exec(rawAttrs)) {
+      if (rawAttrs.slice(attrCursor, am.index).trim().length > 0) return DEFAULT_SVG_MARK
+      attrCursor = am.index + am[0].length
+      const attrName = am[1] ?? ""
+      const lowerAttr = attrName.toLowerCase()
+      if (lowerAttr.startsWith("on")) return DEFAULT_SVG_MARK
+      if (!ALLOWED_SVG_ATTRS.has(lowerAttr) && !DATA_ATTR_RE.test(lowerAttr)) return DEFAULT_SVG_MARK
+      const attrValue = am[2] ?? am[3] ?? am[4] ?? ""
+      if (lowerAttr === "xmlns" && attrValue !== "http://www.w3.org/2000/svg") return DEFAULT_SVG_MARK
+      if (hasUnsafeSvgValue(attrValue)) return DEFAULT_SVG_MARK
+      attrsOut.push(` ${escapeHtml(attrName)}="${escapeHtml(attrValue)}"`)
+    }
+    if (rawAttrs.slice(attrCursor).trim().length > 0) return DEFAULT_SVG_MARK
+
+    if (isSelfClose) {
+      out.push(`<${tag}${attrsOut.join("")} />`)
+    } else {
+      stack.push(tag)
+      out.push(`<${tag}${attrsOut.join("")}>`)
+    }
+  }
+
+  if (trimmed.slice(cursor).trim().length > 0 || !rootSeen || stack.length !== 0) return DEFAULT_SVG_MARK
+  return out.join("")
+}
 
 const renderIssueRows = (issues: readonly GeometryIssue[]): string => {
   if (issues.length === 0) return `<p class="sp-empty">No geometry issues reported.</p>`
@@ -105,7 +241,7 @@ export const renderHtmlReport = (input: HtmlReportInput): string => {
   const statusLabel = passed ? "PASS" : "FAIL"
   const statusClass = passed ? "sp-pass" : "sp-fail"
   const timestamp = input.timestamp ?? new Date().toISOString()
-  const mark = input.svgMark ?? DEFAULT_SVG_MARK
+  const mark = resolveSvgMark(input.svgMark)
   const gaps =
     input.capabilityGaps !== undefined && input.capabilityGaps.length > 0
       ? `<div class="sp-gaps">Routed capability gaps: ${input.capabilityGaps.map((g) => `<code>${escapeHtml(g)}</code>`).join(" ")}</div>`

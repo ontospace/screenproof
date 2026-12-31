@@ -8,7 +8,21 @@ export interface ZoneState {
   readonly id: string
   readonly locationId: string
   readonly dbm: Dbm
-  readonly path: readonly string[]
+  readonly path?: readonly string[]
+  readonly parent?: ZoneState
+}
+
+/** Reconstruct location path for a zone vertex using parent back-pointers when needed. */
+export const reconstructZonePath = (zone: ZoneState): readonly string[] => {
+  if (zone.path !== undefined) return zone.path
+  const out: string[] = []
+  let cur: ZoneState | undefined = zone
+  while (cur !== undefined) {
+    out.push(cur.locationId)
+    cur = cur.parent
+  }
+  out.reverse()
+  return out
 }
 
 /** One directed transition between zone vertices. */
@@ -21,21 +35,44 @@ export interface ZoneEdge {
 const hasFiniteUpperInvariant = (loc: TimedLocation | undefined): boolean =>
   (loc?.invariants ?? []).some((c) => (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
 
-const isPositiveLowerBound = (c: ClockConstraint): boolean => (c.op === ">=" && c.value > 0) || (c.op === ">" && c.value >= 0) || (c.op === "==" && c.value > 0)
+const isUrgentOrCommitted = (loc: TimedLocation | undefined): boolean =>
+  loc?.tags?.includes("urgent") === true ||
+  loc?.tags?.includes("committed") === true ||
+  (loc as { readonly urgent?: boolean } | undefined)?.urgent === true ||
+  (loc as { readonly committed?: boolean } | undefined)?.committed === true
+
+const isPositiveLowerBound = (c: ClockConstraint): boolean => (c.op === ">=" || c.op === ">" || c.op === "==") && c.value > 0
 
 /** Return true when an SCC admits positive divergent time progress (not a Zeno cycle). */
-export const isSccNonZeno = (scc: readonly string[], edges: readonly ZoneEdge[], zoneMap: ReadonlyMap<string, ZoneState>, locMap: ReadonlyMap<string, TimedLocation>): boolean => {
+export const isSccNonZeno = (
+  scc: readonly string[],
+  edges: readonly ZoneEdge[],
+  zoneMap: ReadonlyMap<string, ZoneState>,
+  locMap: ReadonlyMap<string, TimedLocation>,
+  edgesByFrom?: ReadonlyMap<string, readonly ZoneEdge[]>
+): boolean => {
   const sccSet = new Set(scc)
-  const sccEdges = edges.filter((e) => sccSet.has(e.fromId) && sccSet.has(e.toId))
   const resetClocks = new Set<string>()
   const positiveLowerBoundedClocks = new Set<string>()
   let hasUpperBoundConstraint = false
 
-  for (const e of sccEdges) {
+  const inspectEdge = (e: ZoneEdge): void => {
     for (const r of e.transition.resets ?? []) resetClocks.add(r)
     for (const g of e.transition.guards ?? []) {
       if (isPositiveLowerBound(g)) positiveLowerBoundedClocks.add(g.clock)
       if (g.op === "<=" || g.op === "<" || g.op === "==") hasUpperBoundConstraint = true
+    }
+  }
+
+  if (edgesByFrom !== undefined) {
+    for (const id of scc) {
+      for (const e of edgesByFrom.get(id) ?? []) {
+        if (sccSet.has(e.toId)) inspectEdge(e)
+      }
+    }
+  } else {
+    for (const e of edges) {
+      if (sccSet.has(e.fromId) && sccSet.has(e.toId)) inspectEdge(e)
     }
   }
 
@@ -49,7 +86,7 @@ export const isSccNonZeno = (scc: readonly string[], edges: readonly ZoneEdge[],
   return false
 }
 
-/** Check timed AF(`targetPred`) from `startId`, flagging reachable ¬target sinks and non-Zeno cycles. */
+/** Check timed AF(`targetPred`) from `startId`, flagging reachable ¬target sinks, unbounded non-target locations, and non-Zeno cycles. */
 export const findTimedLivenessViolation = (
   startId: string,
   targetPred: (locId: string) => boolean,
@@ -74,8 +111,20 @@ export const findTimedLivenessViolation = (
         zenoExcluded: 0,
         violation: {
           message: `Reachable timed sink location "${curZone.locationId}" never satisfies target.`,
-          counterexample: curZone.path,
+          counterexample: reconstructZonePath(curZone),
         },
+      }
+    }
+    if (curZone !== undefined) {
+      const curLoc = locMap.get(curZone.locationId)
+      if (!hasFiniteUpperInvariant(curLoc) && !isUrgentOrCommitted(curLoc)) {
+        return {
+          zenoExcluded: 0,
+          violation: {
+            message: `Reachable non-target location "${curZone.locationId}" lacks a finite upper clock invariant and can stall forever.`,
+            counterexample: reconstructZonePath(curZone),
+          },
+        }
       }
     }
     for (const next of nexts) {
@@ -95,6 +144,14 @@ export const findTimedLivenessViolation = (
     )
   }
 
+  const edgesByFrom = new Map<string, ZoneEdge[]>()
+  for (const e of edges) {
+    if (!seen.has(e.fromId) || !seen.has(e.toId)) continue
+    const list = edgesByFrom.get(e.fromId)
+    if (list !== undefined) list.push(e)
+    else edgesByFrom.set(e.fromId, [e])
+  }
+
   const sccs = computeTarjanSccs(subIds, subAdj)
   let zenoExcluded = 0
   for (const scc of sccs) {
@@ -102,7 +159,7 @@ export const findTimedLivenessViolation = (
     if (first === undefined) continue
     const isCyclic = scc.length > 1 || (subAdj.get(first) ?? []).includes(first)
     if (!isCyclic) continue
-    if (!isSccNonZeno(scc, edges, zoneMap, locMap)) {
+    if (!isSccNonZeno(scc, edges, zoneMap, locMap, edgesByFrom)) {
       zenoExcluded += 1
       continue
     }
@@ -111,7 +168,7 @@ export const findTimedLivenessViolation = (
       zenoExcluded,
       violation: {
         message: `Reachable non-Zeno cycle through "${z?.locationId ?? first}" avoids target forever.`,
-        counterexample: z?.path ?? [first],
+        counterexample: z !== undefined ? reconstructZonePath(z) : [first],
       },
     }
   }

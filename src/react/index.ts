@@ -123,36 +123,43 @@ export const isBoundUiMachine = <S, M, E>(input: BoundUiMachine<S, M, E> | UiMac
   "getState" in input && typeof input.getState === "function" && "dispatch" in input && typeof input.dispatch === "function"
 
 const defaultIsEqual = <T>(a: T, b: T): boolean => Object.is(a, b)
+const defaultSelect = <S, Selected>(state: S): Selected => state as unknown as Selected
 
-/**
- * Create a cached snapshot source compatible with `React.useSyncExternalStore`.
- * `getServerSnapshot` always returns the exact same cached initial value to prevent hydration tearing or loops.
- */
-export const createReactSnapshotSource = <S, M, E = never, Selected = S>(
+const buildReactSnapshotSource = <S, M, E = never, Selected = S>(
   machine: BoundUiMachine<S, M, E>,
-  options: ReactSnapshotOptions<S, Selected> = {}
+  optionsRef: { readonly current: ReactSnapshotOptions<S, Selected> }
 ): ReactSnapshotSource<S, M, E, Selected> => {
-  const select = options.selector ?? ((state: S): Selected => state as unknown as Selected)
-  const isEqual = options.isEqual ?? defaultIsEqual
-
-  const initialServerState = options.serverState !== undefined ? options.serverState : machine.getState()
-  const cachedServerSnapshot: Selected = select(initialServerState)
+  const initialOptions = optionsRef.current
+  const initialSelect = initialOptions.selector ?? defaultSelect<S, Selected>
+  const initialServerState = initialOptions.serverState !== undefined ? initialOptions.serverState : machine.getState()
+  const cachedServerSnapshot: Selected = initialSelect(initialServerState)
 
   let hasClientCache = false
   let lastState: S | undefined
+  let lastSelector: ((state: S) => Selected) | undefined
+  let lastIsEqual: ((a: Selected, b: Selected) => boolean) | undefined
   let cachedSnapshot: Selected = cachedServerSnapshot
   let activeSubscriptions = 0
 
   const getSnapshot = (): Selected => {
+    const active = optionsRef.current
+    const select = active.selector ?? defaultSelect<S, Selected>
+    const isEqual = active.isEqual ?? defaultIsEqual
     const current = machine.getState()
-    if (hasClientCache && Object.is(current, lastState)) return cachedSnapshot
+    if (hasClientCache && Object.is(current, lastState) && Object.is(select, lastSelector) && Object.is(isEqual, lastIsEqual)) {
+      return cachedSnapshot
+    }
     const next = select(current)
     if (hasClientCache && isEqual(cachedSnapshot, next)) {
       lastState = current
+      lastSelector = select
+      lastIsEqual = isEqual
       return cachedSnapshot
     }
     hasClientCache = true
     lastState = current
+    lastSelector = select
+    lastIsEqual = isEqual
     cachedSnapshot = next
     return cachedSnapshot
   }
@@ -184,6 +191,15 @@ export const createReactSnapshotSource = <S, M, E = never, Selected = S>(
   }
 }
 
+/**
+ * Create a cached snapshot source compatible with `React.useSyncExternalStore`.
+ * `getServerSnapshot` always returns the exact same cached initial value to prevent hydration tearing or loops.
+ */
+export const createReactSnapshotSource = <S, M, E = never, Selected = S>(
+  machine: BoundUiMachine<S, M, E>,
+  options: ReactSnapshotOptions<S, Selected> = {}
+): ReactSnapshotSource<S, M, E, Selected> => buildReactSnapshotSource(machine, { current: options })
+
 const MODULE_CACHE = new WeakMap<object, BoundUiMachine<unknown, unknown, unknown>>()
 
 const resolveBoundMachine = <S, M, E>(
@@ -191,9 +207,9 @@ const resolveBoundMachine = <S, M, E>(
   bindOptions: BindUiMachineOptions<S, M, E> | undefined,
   useRef: ReactHooksLike["useRef"]
 ): BoundUiMachine<S, M, E> => {
+  const holder = useRef !== undefined ? useRef<BoundUiMachine<S, M, E> | null>(null) : undefined
   if (isBoundUiMachine(input)) return input
-  if (useRef !== undefined) {
-    const holder = useRef<BoundUiMachine<S, M, E> | null>(null)
+  if (holder !== undefined) {
     if (holder.current === null) {
       holder.current = bindUiMachine(input, bindOptions)
     }
@@ -235,13 +251,15 @@ export const useScreenproofMachine = <S, M, E = never, Selected = S>(
 
   let source: ReactSnapshotSource<S, M, E, Selected>
   if (hooks.useRef !== undefined) {
+    const optionsRef = hooks.useRef<ReactSnapshotOptions<S, Selected>>(options)
+    optionsRef.current = options
     const ref = hooks.useRef<ReactSnapshotSource<S, M, E, Selected> | null>(null)
     if (ref.current === null || ref.current.machine !== machine) {
-      ref.current = createReactSnapshotSource(machine, options)
+      ref.current = buildReactSnapshotSource(machine, optionsRef)
     }
     source = ref.current
   } else {
-    source = createReactSnapshotSource(machine, options)
+    source = buildReactSnapshotSource(machine, { current: options })
   }
 
   const state = hooks.useSyncExternalStore(source.subscribe, source.getSnapshot, source.getServerSnapshot)

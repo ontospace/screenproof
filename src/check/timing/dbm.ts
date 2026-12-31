@@ -36,38 +36,46 @@ export const cloneDbm = (dbm: Dbm): Dbm => ({
   strict: new Uint8Array(dbm.strict),
 })
 
-const addBound = (a: Bound, b: Bound): Bound => {
-  if (!Number.isFinite(a.v) || !Number.isFinite(b.v)) return INF_BOUND
-  return { v: a.v + b.v, strict: a.strict || b.strict }
-}
-
-const isStrictlyLess = (a: Bound, b: Bound): boolean => a.v < b.v || (a.v === b.v && a.strict && !b.strict)
-
-const tighten = (dbm: Dbm, i: number, j: number, bound: Bound): void => {
-  if (isStrictlyLess(bound, getBound(dbm, i, j))) {
-    setBound(dbm, i, j, bound)
+const tighten = (dbm: Dbm, i: number, j: number, v: number, strict: number): void => {
+  const k = i * dbm.size + j
+  const curV = dbm.values[k]!
+  if (v < curV || (v === curV && strict === 1 && dbm.strict[k]! === 0)) {
+    dbm.values[k] = v
+    dbm.strict[k] = strict
   }
 }
 
 /** Create the initial DBM where all clocks are equal to `0`. */
 export const createInitialDbm = (clockCount: number): Dbm => {
   const size = clockCount + 1
-  const dbm: Dbm = { size, values: new Float64Array(size * size), strict: new Uint8Array(size * size) }
-  return dbm
+  return { size, values: new Float64Array(size * size), strict: new Uint8Array(size * size) }
 }
 
-/** Canonicalize a DBM using Floyd-Warshall shortest-path closure. */
+/** Canonicalize a DBM using Floyd-Warshall shortest-path closure (allocation-free). */
 export const canonicalizeDbm = (dbm: Dbm): void => {
   const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
   for (let k = 0; k < n; k += 1) {
+    const kn = k * n
     for (let i = 0; i < n; i += 1) {
-      const ik = getBound(dbm, i, k)
-      if (!Number.isFinite(ik.v)) continue
+      const rowI = i * n
+      const ikIdx = rowI + k
+      const ikv = vals[ikIdx]!
+      if (!Number.isFinite(ikv)) continue
+      const iks = str[ikIdx]!
       for (let j = 0; j < n; j += 1) {
-        const kj = getBound(dbm, k, j)
-        if (!Number.isFinite(kj.v)) continue
-        const sum = addBound(ik, kj)
-        tighten(dbm, i, j, sum)
+        const kjIdx = kn + j
+        const kjv = vals[kjIdx]!
+        if (!Number.isFinite(kjv)) continue
+        const sumV = ikv + kjv
+        const sumS = iks | str[kjIdx]!
+        const ijIdx = rowI + j
+        const curV = vals[ijIdx]!
+        if (sumV < curV || (sumV === curV && sumS === 1 && str[ijIdx]! === 0)) {
+          vals[ijIdx] = sumV
+          str[ijIdx] = sumS
+        }
       }
     }
   }
@@ -75,9 +83,13 @@ export const canonicalizeDbm = (dbm: Dbm): void => {
 
 /** Return true when the DBM represents an empty (unsatisfiable) clock zone. */
 export const isDbmEmpty = (dbm: Dbm): boolean => {
-  for (let i = 0; i < dbm.size; i += 1) {
-    const diag = getBound(dbm, i, i)
-    if (diag.v < 0 || (diag.v === 0 && diag.strict)) return true
+  const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
+  for (let i = 0; i < n; i += 1) {
+    const d = i * n + i
+    const v = vals[d]!
+    if (v < 0 || (v === 0 && str[d]! === 1)) return true
   }
   return false
 }
@@ -91,78 +103,106 @@ export const intersectConstraint = (dbm: Dbm, constraint: ClockConstraint, clock
   const val = constraint.value
 
   if (constraint.op === "<=") {
-    tighten(dbm, ci, cj, { v: val, strict: false })
+    tighten(dbm, ci, cj, val, 0)
   } else if (constraint.op === "<") {
-    tighten(dbm, ci, cj, { v: val, strict: true })
+    tighten(dbm, ci, cj, val, 1)
   } else if (constraint.op === ">=") {
-    tighten(dbm, cj, ci, { v: -val, strict: false })
+    tighten(dbm, cj, ci, -val, 0)
   } else if (constraint.op === ">") {
-    tighten(dbm, cj, ci, { v: -val, strict: true })
+    tighten(dbm, cj, ci, -val, 1)
   } else {
-    tighten(dbm, ci, cj, { v: val, strict: false })
-    tighten(dbm, cj, ci, { v: -val, strict: false })
+    tighten(dbm, ci, cj, val, 0)
+    tighten(dbm, cj, ci, -val, 0)
   }
   return true
 }
 
-/** Let time elapse arbitrarily by removing upper bounds `x_i - x_0 <= ∞`. */
+/** Let time elapse arbitrarily by removing upper bounds `x_i - x_0 <= ∞` (preserves canonical form). */
 export const delayUpDbm = (dbm: Dbm): void => {
-  for (let i = 1; i < dbm.size; i += 1) {
-    setBound(dbm, i, 0, INF_BOUND)
+  const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
+  for (let i = 1; i < n; i += 1) {
+    const k = i * n
+    vals[k] = Number.POSITIVE_INFINITY
+    str[k] = 1
   }
-  canonicalizeDbm(dbm)
 }
 
-/** Reset clock `c` to `0` while keeping relationships among all other clocks intact. */
+/** Reset clock `c` to `0` while keeping relationships among all other clocks intact (preserves canonical form). */
 export const resetClockDbm = (dbm: Dbm, clockIdx: number): void => {
-  for (let j = 0; j < dbm.size; j += 1) {
-    setBound(dbm, clockIdx, j, getBound(dbm, 0, j))
-    setBound(dbm, j, clockIdx, getBound(dbm, j, 0))
+  const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
+  const cRow = clockIdx * n
+  for (let j = 0; j < n; j += 1) {
+    const jc = j * n + clockIdx
+    const j0 = j * n
+    vals[cRow + j] = vals[j]!
+    str[cRow + j] = str[j]!
+    vals[jc] = vals[j0]!
+    str[jc] = str[j0]!
   }
-  setBound(dbm, clockIdx, clockIdx, { v: 0, strict: false })
+  vals[cRow + clockIdx] = 0
+  str[cRow + clockIdx] = 0
 }
 
 /** Apply `M`-extrapolation (`c_max` normalization) so the zone graph is guaranteed finite. */
 export const extrapolateDbm = (dbm: Dbm, cMax: readonly number[]): void => {
   const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
+  let changed = false
   for (let i = 0; i < n; i += 1) {
     const mi = cMax[i] ?? 0
+    const rowI = i * n
     for (let j = 0; j < n; j += 1) {
       if (i === j) continue
       const mj = cMax[j] ?? 0
-      const b = getBound(dbm, i, j)
-      if (!Number.isFinite(b.v)) continue
-      if (b.v > mi) {
-        setBound(dbm, i, j, INF_BOUND)
-      } else if (b.v < -mj) {
-        setBound(dbm, i, j, { v: -mj, strict: true })
+      const k = rowI + j
+      const v = vals[k]!
+      if (!Number.isFinite(v)) continue
+      if (v > mi) {
+        vals[k] = Number.POSITIVE_INFINITY
+        str[k] = 1
+        changed = true
+      } else if (v < -mj) {
+        vals[k] = -mj
+        str[k] = 1
+        changed = true
       }
     }
   }
-  canonicalizeDbm(dbm)
+  if (changed) canonicalizeDbm(dbm)
 }
 
 /** Return true when zone `a` is completely contained inside zone `b`. */
 export const isDbmIncluded = (a: Dbm, b: Dbm): boolean => {
   if (a.size !== b.size) return false
-  for (let i = 0; i < a.size; i += 1) {
-    for (let j = 0; j < a.size; j += 1) {
-      const ba = getBound(a, i, j)
-      const bb = getBound(b, i, j)
-      if (!isBoundLessOrEqual(ba.v, ba.strict, bb.v, bb.strict)) return false
-    }
+  const len = a.size * a.size
+  const av = a.values
+  const as = a.strict
+  const bv = b.values
+  const bs = b.strict
+  for (let k = 0; k < len; k += 1) {
+    if (!isBoundLessOrEqual(av[k]!, as[k]! === 1, bv[k]!, bs[k]! === 1)) return false
   }
   return true
 }
 
 /** Compute deterministic canonical key for a normalized DBM zone. */
 export const dbmKey = (dbm: Dbm): string => {
+  const n = dbm.size
+  const vals = dbm.values
+  const str = dbm.strict
   const parts: string[] = []
-  for (let i = 0; i < dbm.size; i += 1) {
-    for (let j = 0; j < dbm.size; j += 1) {
+  for (let i = 0; i < n; i += 1) {
+    const rowI = i * n
+    for (let j = 0; j < n; j += 1) {
       if (i === j) continue
-      const b = getBound(dbm, i, j)
-      parts.push(Number.isFinite(b.v) ? `${b.strict ? "<" : "<="}${b.v}` : "inf")
+      const k = rowI + j
+      const v = vals[k]!
+      parts.push(Number.isFinite(v) ? `${str[k]! === 1 ? "<" : "<="}${v}` : "inf")
     }
   }
   return parts.join(",")
@@ -170,7 +210,7 @@ export const dbmKey = (dbm: Dbm): string => {
 
 /** Return true when the DBM permits clock `clockIdx` to exceed `maxValue`. */
 export const canClockExceed = (dbm: Dbm, clockIdx: number, maxValue: number): boolean => {
-  const upper = getBound(dbm, clockIdx, 0)
-  if (!Number.isFinite(upper.v)) return true
-  return upper.v > maxValue
+  const v = dbm.values[clockIdx * dbm.size]!
+  if (!Number.isFinite(v)) return true
+  return v > maxValue
 }

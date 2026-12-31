@@ -148,9 +148,12 @@ export const collectHasOwnPairs = (ts: TsModule, sf: import("typescript").Source
   }
 }
 
+/** Escape double quotes as `""` for SMT-LIB2 string literals. */
+export const escapeSmtString = (s: string): string => s.replace(/"/g, '""')
+
 /** Emit an SMT-LIB2 query checking whether `excluded` blocks all three dangerous prototype keys. */
 export const buildGuardSmt2 = (excluded: ReadonlySet<string>): string => {
-  const guardClauses = [...excluded].map((k) => `(not (= k "${k}"))`)
+  const guardClauses = [...excluded].map((k) => `(not (= k "${escapeSmtString(k)}"))`)
   const guard = guardClauses.length > 0 ? `(and ${guardClauses.join(" ")})` : "true"
   return [
     "; Screenproof P23 prototype pollution guard dominance check",
@@ -163,16 +166,39 @@ export const buildGuardSmt2 = (excluded: ReadonlySet<string>): string => {
 }
 
 /** Return true for numeric literals or constant non-dangerous string literal property keys. */
-export const isSafeIndexExpr = (ts: TsModule, expr: import("typescript").Expression): boolean =>
-  ts.isNumericLiteral(expr) || (ts.isStringLiteral(expr) && !DANGEROUS_KEYS.includes(expr.text as (typeof DANGEROUS_KEYS)[number]))
+export const isSafeIndexExpr = (ts: TsModule, expr: import("typescript").Expression): boolean => {
+  if (ts.isNumericLiteral(expr)) return true
+  if (ts.isStringLiteral(expr)) return !DANGEROUS_KEYS.includes(expr.text as (typeof DANGEROUS_KEYS)[number])
+  if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand)) return true
+  if (ts.isBinaryExpression(expr)) {
+    const op = expr.operatorToken.kind
+    if (op === ts.SyntaxKind.MinusToken || op === ts.SyntaxKind.AsteriskToken || op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken) {
+      return true
+    }
+    if (
+      op === ts.SyntaxKind.PlusToken &&
+      !ts.isStringLiteral(expr.left) &&
+      !ts.isStringLiteral(expr.right) &&
+      (ts.isNumericLiteral(expr.left) || ts.isNumericLiteral(expr.right))
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Return true if an initializer expression creates a null-prototype object or `Map`. */
+export const isSafeContainerInit = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): boolean => {
+  const txt = expr.getText(sf)
+  return /^Object\.create\(\s*null\s*\)/.test(txt) || /^new\s+Map\b/.test(txt)
+}
 
 /** Collect identifiers initialized with `Object.create(null)` or `new Map(...)`. */
 export const collectSafeContainers = (ts: TsModule, sf: import("typescript").SourceFile): Set<string> => {
   const safe = new Set<string>()
   const visit = (node: import("typescript").Node): void => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-      const txt = node.initializer.getText(sf)
-      if (/^Object\.create\(\s*null\s*\)/.test(txt) || /^new\s+Map\b/.test(txt)) safe.add(node.name.text)
+      if (isSafeContainerInit(ts, sf, node.initializer)) safe.add(node.name.text)
     }
     ts.forEachChild(node, visit)
   }

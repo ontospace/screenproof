@@ -17,7 +17,7 @@ const consentCancelSymmetryRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
       if (data.consentFsm === undefined && data.cancelFsm === undefined) continue
       const report = checkDarkPatterns({
         ...(data.consentFsm !== undefined ? { consentFsm: data.consentFsm } : {}),
@@ -43,7 +43,7 @@ const prominenceParityRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
       if (data.prominencePair === undefined) continue
       const report = checkDarkPatterns({ prominencePair: data.prominencePair })
       const receipt = ctx.interval.verify(`compliance-prominence:${path}`, report.ok, 4)
@@ -65,7 +65,7 @@ const preConsentSilenceRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
       if (data.preConsentRequests === undefined && data.preConsentCookies === undefined && data.toggles === undefined) continue
       const report = checkDarkPatterns({
         ...(data.preConsentRequests !== undefined ? { preConsentRequests: data.preConsentRequests } : {}),
@@ -90,7 +90,7 @@ const zeroDripPricingRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
       if (data.pricing === undefined) continue
       const report = checkDarkPatterns({ pricing: data.pricing })
       const receipt = ctx.interval.verify(`compliance-pricing:${path}`, report.ok, Math.max(1, (data.pricing.lineItems?.length ?? 0) + 1))

@@ -1,7 +1,5 @@
-// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with zero Bun globals and clean signal cancellation.
+// lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with lazy command imports and clean signal cancellation.
 import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatHelp, getCliVersion, parseCliArgs, type ParsedCli } from "./cli-args"
-import { runExplainCommand, runInitCommand, runReplayCommand, runRulesCommand, runSkillCommand, runStatechartCommand } from "./commands"
-import { runCheckCommand, runCrawlCommand, runDiffCommand, runFuzzCommand, runProveCommand } from "./commands-verify"
 
 const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
   if (cli.help) {
@@ -17,27 +15,27 @@ const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> =>
       process.stdout.write(formatHelp())
       return EXIT_OK
     case "check":
-      return runCheckCommand(cli, signal)
+      return (await import("./commands-verify")).runCheckCommand(cli, signal)
     case "prove":
-      return runProveCommand(cli, signal)
+      return (await import("./commands-verify")).runProveCommand(cli, signal)
     case "fuzz":
-      return runFuzzCommand(cli)
+      return (await import("./commands-extra")).runFuzzCommand(cli)
     case "diff":
-      return runDiffCommand(cli)
-    case "statechart":
-      return runStatechartCommand(cli)
+      return (await import("./commands-extra")).runDiffCommand(cli)
     case "crawl":
-      return runCrawlCommand(cli, signal)
+      return (await import("./commands-extra")).runCrawlCommand(cli, signal)
+    case "statechart":
+      return (await import("./commands")).runStatechartCommand(cli)
     case "replay":
-      return runReplayCommand(cli)
+      return (await import("./commands")).runReplayCommand(cli)
     case "rules":
-      return runRulesCommand(cli)
+      return (await import("./commands")).runRulesCommand(cli)
     case "explain":
-      return runExplainCommand(cli)
+      return (await import("./commands")).runExplainCommand(cli)
     case "init":
-      return runInitCommand(cli)
+      return (await import("./commands")).runInitCommand(cli)
     case "skill":
-      return runSkillCommand(cli)
+      return (await import("./commands")).runSkillCommand(cli)
     default:
       process.stderr.write(`Unknown command "${cli.command}".\n\n${formatHelp()}`)
       return EXIT_USAGE

@@ -1,19 +1,7 @@
 // lemmascript-exempt(io-adapter): P9 timed automaton verifier using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering.
-import {
-  canClockExceed,
-  canonicalizeDbm,
-  cloneDbm,
-  createInitialDbm,
-  dbmKey,
-  delayUpDbm,
-  extrapolateDbm,
-  intersectConstraint,
-  isDbmEmpty,
-  isDbmIncluded,
-  resetClockDbm,
-} from "./dbm"
+import { canClockExceed, canonicalizeDbm, cloneDbm, createInitialDbm, delayUpDbm, extrapolateDbm, intersectConstraint, isDbmEmpty, isDbmIncluded, resetClockDbm } from "./dbm"
 import type { Dbm } from "./dbm"
-import { findTimedLivenessViolation, type ZoneEdge, type ZoneState } from "./liveness"
+import { findTimedLivenessViolation, reconstructZonePath, type ZoneEdge, type ZoneState } from "./liveness"
 import { isTimingClean, isZoneCapExceeded } from "./rules"
 import type { ClockConstraint, TimedAutomaton, TimedLocation, TimedTransition, TimingFinding, TimingOptions, TimingProperty, TimingReport } from "./types"
 
@@ -48,6 +36,7 @@ const computeCMax = (auto: TimedAutomaton): { cMax: number[]; cMaxByName: Record
 }
 
 const applyConstraints = (dbm: Dbm, constraints: readonly ClockConstraint[], clockIndex: ReadonlyMap<string, number>): boolean => {
+  if (constraints.length === 0) return true
   for (const c of constraints) {
     if (!intersectConstraint(dbm, c, clockIndex)) return false
   }
@@ -108,7 +97,6 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   const zones: ZoneState[] = []
   const zoneMap = new Map<string, ZoneState>()
   const zonesByLoc = new Map<string, ZoneState[]>()
-  const seenKeys = new Set<string>()
   const edges: ZoneEdge[] = []
   const adj = new Map<string, string[]>()
   let inconclusive = false
@@ -117,11 +105,10 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   delayUpDbm(initDbm)
   if (applyConstraints(initDbm, initLoc.invariants ?? [], clockIndex)) {
     extrapolateDbm(initDbm, cMax)
-    const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm, path: [initLoc.id] }
+    const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm }
     zones.push(z0)
     zoneMap.set(z0.id, z0)
     zonesByLoc.set(initLoc.id, [z0])
-    seenKeys.add(`${initLoc.id}|${dbmKey(initDbm)}`)
     adj.set(z0.id, [])
   }
 
@@ -137,17 +124,17 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
 
       const nextDbm = cloneDbm(cur.dbm)
       if (!applyConstraints(nextDbm, tx.guards ?? [], clockIndex)) continue
+      // resetClockDbm preserves canonical form.
       for (const r of tx.resets ?? []) {
         const ci = clockIndex.get(r)
         if (ci !== undefined) resetClockDbm(nextDbm, ci)
       }
-      canonicalizeDbm(nextDbm)
-      if (!applyConstraints(nextDbm, targetLoc.invariants ?? [], clockIndex)) continue
+      const targetInvs = targetLoc.invariants ?? []
+      if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
       delayUpDbm(nextDbm)
-      if (!applyConstraints(nextDbm, targetLoc.invariants ?? [], clockIndex)) continue
+      if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
       extrapolateDbm(nextDbm, cMax)
 
-      const key = `${targetLoc.id}|${dbmKey(nextDbm)}`
       const existingList = zonesByLoc.get(targetLoc.id) ?? []
       const subsuming = existingList.find((z) => isDbmIncluded(nextDbm, z.dbm))
       if (subsuming !== undefined) {
@@ -172,13 +159,12 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
         id: `z${zones.length}:${targetLoc.id}`,
         locationId: targetLoc.id,
         dbm: nextDbm,
-        path: [...cur.path, targetLoc.id],
+        parent: cur,
       }
       zones.push(nextZone)
       zoneMap.set(nextZone.id, nextZone)
       existingList.push(nextZone)
       zonesByLoc.set(targetLoc.id, existingList)
-      seenKeys.add(key)
       adj.set(nextZone.id, [])
       edges.push({ fromId: cur.id, toId: nextZone.id, transition: tx })
       adj.get(cur.id)?.push(nextZone.id)
@@ -212,7 +198,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
           propertyId: prop.id,
           location: hit.locationId,
           message: `Forbidden tag "${prop.forbiddenTag}" is reachable at "${hit.locationId}".`,
-          counterexample: hit.path,
+          counterexample: reconstructZonePath(hit),
         })
       }
     } else if (prop.kind === "deadline") {
@@ -235,7 +221,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
           propertyId: prop.id,
           location: hit.locationId,
           message: `Location "${hit.locationId}" allows clock "${prop.clock}" to exceed deadline ${prop.maxValue}.`,
-          counterexample: hit.path,
+          counterexample: reconstructZonePath(hit),
         })
       }
     } else if (prop.kind === "timerCleanup") {
@@ -251,7 +237,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
           propertyId: prop.id,
           location: leak.locationId,
           message: `Cleanup location "${leak.locationId}" still retains active timer(s).`,
-          counterexample: leak.path,
+          counterexample: reconstructZonePath(leak),
         })
       }
     } else if (prop.kind === "af") {

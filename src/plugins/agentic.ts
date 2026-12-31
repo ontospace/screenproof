@@ -8,8 +8,9 @@ const appliesToAgentic = (p: ProjectSnapshot): boolean => p.hasAiBoundary === tr
 
 const runTraceCodes = (ruleId: string, ctx: Parameters<Parameters<typeof defineRule>[0]["run"]>[0], codes: ReadonlySet<string>): readonly RuleDiagnostic[] => {
   const out: RuleDiagnostic[] = []
-  for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx.project, /agent-trace\.json$/i)) {
-    const report = verifyAgentTrace(data)
+  for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx.project, /agent-trace\.json$/i, ctx)) {
+    const report = ctx.memo ? ctx.memo(`agent-trace:${path}`, () => verifyAgentTrace(data)) : verifyAgentTrace(data)
+    ctx.markChecked?.(1)
     for (const f of report.findings) {
       if (!codes.has(f.code)) continue
       out.push(

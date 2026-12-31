@@ -100,12 +100,70 @@ export const checkSmtVacuity = (smt2: string): VacuityReport => {
 }
 
 /**
+ * Scan top-level SMT-LIB2 S-expression spans `[start, end)` directly from original source,
+ * skipping `; ...` comments and `"..."` string literals while preserving exact original slices.
+ */
+const scanSmtOriginalForms = (smt2: string): readonly { readonly start: number; readonly end: number; readonly text: string }[] => {
+  const forms: { start: number; end: number; text: string }[] = []
+  let i = 0
+  while (i < smt2.length) {
+    const ch = smt2[i]!
+    if (/\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    if (ch === ";") {
+      while (i < smt2.length && smt2[i] !== "\n") i += 1
+      continue
+    }
+    if (ch === "(") {
+      const start = i
+      let depth = 0
+      while (i < smt2.length) {
+        const c = smt2[i]!
+        if (c === ";") {
+          while (i < smt2.length && smt2[i] !== "\n") i += 1
+          continue
+        }
+        if (c === '"') {
+          i += 1
+          while (i < smt2.length) {
+            if (smt2[i] === '"' && smt2[i + 1] === '"') {
+              i += 2
+              continue
+            }
+            if (smt2[i] === '"') {
+              i += 1
+              break
+            }
+            i += 1
+          }
+          continue
+        }
+        if (c === "(") depth += 1
+        else if (c === ")") {
+          depth -= 1
+          if (depth === 0) {
+            i += 1
+            break
+          }
+        }
+        i += 1
+      }
+      forms.push({ start, end: i, text: smt2.slice(start, i) })
+      continue
+    }
+    i += 1
+  }
+  return forms
+}
+
+/**
  * Build a precondition-satisfiability probe by dropping the final `(assert ...)` (assumed to be the negated goal)
- * and stripping `(get-model)` / `(get-unsat-core)` directives.
+ * and stripping `(get-model)` / `(get-unsat-core)` directives, preserving original string literals verbatim.
  */
 export const buildSmtPreconditionProbe = (smt2: string): string | undefined => {
-  const cleaned = stripSmtCommentsAndStrings(smt2)
-  const forms = extractTopLevelForms(cleaned)
+  const forms = scanSmtOriginalForms(smt2)
   const assertForms = forms.filter((f) => isAssertForm(f.text))
   if (assertForms.length < 2) return undefined
   const lastAssert = assertForms[assertForms.length - 1]!
@@ -142,7 +200,7 @@ export const checkSmtPreconditionsSatisfiable = async (
   return staticCheck
 }
 
-/** Strip Dafny line and block comments while keeping newlines. */
+/** Strip Dafny line/block comments, regular strings, verbatim @"..." strings, and '...' char literals while keeping newlines. */
 export const stripDafnyComments = (dfy: string): string => {
   let out = ""
   let i = 0
@@ -160,6 +218,23 @@ export const stripDafnyComments = (dfy: string): string => {
       i += 2
       continue
     }
+    if (dfy[i] === "@" && dfy[i + 1] === '"') {
+      out += '""'
+      i += 2
+      while (i < dfy.length) {
+        if (dfy[i] === '"' && dfy[i + 1] === '"') {
+          i += 2
+          continue
+        }
+        if (dfy[i] === '"') {
+          i += 1
+          break
+        }
+        if (dfy[i] === "\n") out += "\n"
+        i += 1
+      }
+      continue
+    }
     if (dfy[i] === '"') {
       out += '""'
       i += 1
@@ -169,6 +244,28 @@ export const stripDafnyComments = (dfy: string): string => {
           continue
         }
         if (dfy[i] === '"') {
+          i += 1
+          break
+        }
+        if (dfy[i] === "\n") out += "\n"
+        i += 1
+      }
+      continue
+    }
+    if (dfy[i] === "'" && (i === 0 || !/[A-Za-z0-9_?']/.test(dfy[i - 1]!))) {
+      out += "''"
+      i += 1
+      while (i < dfy.length) {
+        if (dfy[i] === "\\") {
+          i += 2
+          continue
+        }
+        if (dfy[i] === "'") {
+          i += 1
+          break
+        }
+        if (dfy[i] === "\n") {
+          out += "\n"
           i += 1
           break
         }
@@ -182,7 +279,53 @@ export const stripDafnyComments = (dfy: string): string => {
   return out
 }
 
-/** Statically detect vacuous Dafny files: zero obligations, `requires false`, `assert false`, or `ensures true`-only. */
+const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
+  const declRe = /\b(?:lemma|method)\s+([A-Za-z_][A-Za-z0-9_']*)/g
+  const boundaryRe = /^(?:lemma|method|function|predicate|datatype|codatatype|class|trait|module|const|type|newtype|import|export)\b/
+  for (const m of cleaned.matchAll(declRe)) {
+    const name = m[1]!
+    let i = (m.index ?? 0) + m[0].length
+    let parenDepth = 0
+    let bracketDepth = 0
+    let angleDepth = 0
+    let hasBody = false
+    while (i < cleaned.length) {
+      const ch = cleaned[i]!
+      if (ch === "(") parenDepth += 1
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1)
+      else if (ch === "[") bracketDepth += 1
+      else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1)
+      else if (ch === "<") angleDepth += 1
+      else if (ch === ">") angleDepth = Math.max(0, angleDepth - 1)
+      else if (parenDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
+        if (ch === "{") {
+          if (cleaned[i + 1] === ":") {
+            // Skip attribute block {:...}
+            let attrDepth = 1
+            i += 1
+            while (i < cleaned.length && attrDepth > 0) {
+              if (cleaned[i] === "{") attrDepth += 1
+              else if (cleaned[i] === "}") attrDepth -= 1
+              i += 1
+            }
+            continue
+          }
+          hasBody = true
+          break
+        }
+        if (ch === ";") break
+        if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_']/.test(cleaned[i - 1]!))) {
+          if (boundaryRe.test(cleaned.slice(i))) break
+        }
+      }
+      i += 1
+    }
+    if (!hasBody) return name
+  }
+  return undefined
+}
+
+/** Statically detect vacuous Dafny files: zero obligations, `requires false`, `assert false`, `assume`, `{:axiom}`, bodyless lemma/method, or `ensures true`-only. */
 export const checkDafnyVacuity = (dfy: string): VacuityReport => {
   const cleaned = stripDafnyComments(dfy)
   const ensuresMatches = [...cleaned.matchAll(/\bensures\s+([^;\n{]+)/g)]
@@ -191,6 +334,16 @@ export const checkDafnyVacuity = (dfy: string): VacuityReport => {
   const totalObligations = ensuresMatches.length + assertMatches.length
   const reasons: string[] = []
 
+  if (/\bassume\b/.test(cleaned)) {
+    reasons.push("Dafny program contains assume statement")
+  }
+  if (/\{\s*:axiom\b/.test(cleaned)) {
+    reasons.push("Dafny program contains {:axiom} attribute")
+  }
+  const bodyless = findBodylessLemmaOrMethod(cleaned)
+  if (bodyless !== undefined) {
+    reasons.push(`Dafny declaration '${bodyless}' has no body`)
+  }
   if (totalObligations === 0) {
     reasons.push("Dafny program contains zero ensures/assert obligations")
   }

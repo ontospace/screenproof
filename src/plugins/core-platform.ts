@@ -48,6 +48,7 @@ const postMessageSandboxRule = defineRule({
       ...scanRegexDiagnostics({
         ctx,
         files,
+        precheck: "sandbox",
         pattern: /sandbox\s*=\s*["'][^"']*allow-scripts[^"']*allow-same-origin[^"']*["']/,
         message: () => "iframe combines allow-scripts with allow-same-origin, defeating sandbox isolation.",
       })
@@ -144,7 +145,7 @@ const signalProofRule = defineRule({
   proofLevel: "static-ir-proved",
   trustBoundary: "declared signal graphs and computed/signal source files",
   needs: [],
-  appliesTo: (p) => hasAnyFile(p, (f) => /signals\.json$/i.test(f) || isCodeFile(f)),
+  appliesTo: (p) => hasAnyFile(p, (f) => /signals\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<SignalGraph>(ctx.project, /signals\.json$/i)) {
@@ -192,12 +193,25 @@ const storageLensesRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /lenses\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly sources?: readonly Record<string, unknown>[]; readonly views?: readonly Record<string, unknown>[] }>(
-      ctx.project,
-      /lenses\.json$/i
-    )) {
-      const identity: EditLens<Record<string, unknown>, Record<string, unknown>> = { name: path, get: (s) => s, put: (_s, v) => v }
-      const report = verifyEditLens(identity, data.sources ?? [], data.views ?? [])
+    for (const { path, data } of readMatchingJson<{
+      readonly get?: readonly string[]
+      readonly sources?: readonly Record<string, unknown>[]
+      readonly views?: readonly Record<string, unknown>[]
+    }>(ctx.project, /lenses\.json$/i, ctx)) {
+      if (data.sources === undefined || data.views === undefined || data.sources.length === 0) continue
+      const keys = data.get
+      if (keys === undefined || keys.length === 0) continue
+      const projectLens: EditLens<Record<string, unknown>, Record<string, unknown>> = {
+        name: path,
+        get: (s) => {
+          const outObj: Record<string, unknown> = {}
+          for (const k of keys) if (k in s) outObj[k] = s[k]
+          return outObj
+        },
+        put: (s, v) => ({ ...s, ...v }),
+      }
+      const report = verifyEditLens(projectLens, data.sources, data.views)
+      ctx.markChecked?.(data.sources.length)
       for (const f of report.findings) {
         out.push(makeDiag({ ctx, location: `${path}:${f.subject}`, message: f.message, proofLevel: "property-checked" }))
       }

@@ -12,7 +12,6 @@ import {
   type CharRange,
   type Nfa,
   type NfaBuilder,
-  type NfaEdge,
 } from "./regex-nfa"
 
 export interface Dfa {
@@ -71,27 +70,47 @@ const buildPartition = (nfas: readonly Nfa[]): { numClasses: number; classOf: (c
   return { numClasses: ranges.length, classOf, representatives }
 }
 
-const epsilonClosure = (edges: NfaEdge[][], seed: readonly number[]): number[] => {
-  const seen = new Set<number>(seed)
-  const stack = [...seed]
-  while (stack.length > 0) {
-    const st = stack.pop()
-    if (st === undefined) continue
-    for (const e of edges[st] ?? []) {
-      if (e.range === null && !seen.has(e.to)) {
-        seen.add(e.to)
-        stack.push(e.to)
-      }
-    }
-  }
-  return [...seen].sort((a, b) => a - b)
-}
+const EMPTY_STATES: number[] = []
 
 const determinize = (nfa: Nfa, part: { numClasses: number; classOf: (code: number) => number; representatives: number[] }, maxStates: number): DfaBuildResult => {
   const stateMap = new Map<string, number>()
   const sets: number[][] = []
   const accept: boolean[] = []
   const transitions: number[] = []
+  const mark = new Int32Array(nfa.edges.length)
+  let stamp = 0
+  const stack: number[] = []
+  const moved: number[] = []
+
+  const closeEpsilon = (seed: readonly number[]): number[] => {
+    if (seed.length === 0) return EMPTY_STATES
+    stamp += 1
+    const out: number[] = []
+    stack.length = 0
+    for (let i = 0; i < seed.length; i += 1) {
+      const s = seed[i]!
+      if (mark[s] !== stamp) {
+        mark[s] = stamp
+        stack.push(s)
+        out.push(s)
+      }
+    }
+    while (stack.length > 0) {
+      const st = stack.pop()!
+      const edgeList = nfa.edges[st]
+      if (edgeList === undefined) continue
+      for (let i = 0; i < edgeList.length; i += 1) {
+        const e = edgeList[i]!
+        if (e.range === null && mark[e.to] !== stamp) {
+          mark[e.to] = stamp
+          stack.push(e.to)
+          out.push(e.to)
+        }
+      }
+    }
+    if (out.length > 1) out.sort((a, b) => a - b)
+    return out
+  }
 
   const getId = (states: number[]): number => {
     const key = states.join(",")
@@ -104,7 +123,7 @@ const determinize = (nfa: Nfa, part: { numClasses: number; classOf: (code: numbe
     return id
   }
 
-  getId(epsilonClosure(nfa.edges, [nfa.start]))
+  getId(closeEpsilon([nfa.start]))
 
   let head = 0
   while (head < sets.length) {
@@ -114,13 +133,16 @@ const determinize = (nfa: Nfa, part: { numClasses: number; classOf: (code: numbe
     if (cur === undefined) continue
     for (let c = 0; c < part.numClasses; c += 1) {
       const rep = part.representatives[c] ?? 0
-      const moved: number[] = []
-      for (const s of cur) {
-        for (const e of nfa.edges[s] ?? []) {
+      moved.length = 0
+      for (let si = 0; si < cur.length; si += 1) {
+        const edgeList = nfa.edges[cur[si]!]
+        if (edgeList === undefined) continue
+        for (let ei = 0; ei < edgeList.length; ei += 1) {
+          const e = edgeList[ei]!
           if (e.range !== null && rep >= e.range.lo && rep <= e.range.hi) moved.push(e.to)
         }
       }
-      transitions.push(getId(epsilonClosure(nfa.edges, moved)))
+      transitions.push(getId(closeEpsilon(moved)))
     }
   }
 
@@ -216,31 +238,82 @@ export const findProductWitness = (
   | { readonly empty: false; readonly witness: string; readonly visited: number }
   | { readonly empty: "inconclusive"; readonly reason: string } => {
   const k = include.numClasses
-  const key = (a: number, b: number, c: number): string => `${a},${b},${c}`
-  const visited = new Set<string>()
-  const queue: { readonly a: number; readonly b: number; readonly c: number; readonly str: string }[] = [{ a: include.start, b: domain.start, c: exclude.start, str: "" }]
-  visited.add(key(include.start, domain.start, exclude.start))
-  let head = 0
-  while (head < queue.length) {
-    if (visited.size > maxVisited) return { empty: "inconclusive", reason: `product BFS exceeded ${maxVisited} states` }
-    const cur = queue[head]
-    head += 1
-    if (cur === undefined) continue
-    if (include.accept[cur.a] === true && domain.accept[cur.b] === true && exclude.accept[cur.c] !== true) {
-      return { empty: false, witness: cur.str, visited: visited.size }
+  const bSize = domain.stateCount
+  const cSize = exclude.stateCount
+  const bcSize = bSize * cSize
+  const totalSpace = include.stateCount * bcSize
+  const useDense = totalSpace <= 1_000_000
+  const usePacked = totalSpace <= Number.MAX_SAFE_INTEGER
+  const denseVisited = useDense ? new Uint8Array(totalSpace) : undefined
+  const sparseVisited = !useDense && usePacked ? new Set<number>() : undefined
+  const strVisited = !usePacked ? new Set<string>() : undefined
+
+  const qA: number[] = [include.start]
+  const qB: number[] = [domain.start]
+  const qC: number[] = [exclude.start]
+  const qParent: number[] = [-1]
+  const qCode: number[] = [0]
+
+  const markVisited = (a: number, b: number, c: number): boolean => {
+    if (denseVisited !== undefined) {
+      const idx = a * bcSize + b * cSize + c
+      if (denseVisited[idx] === 1) return false
+      denseVisited[idx] = 1
+      return true
     }
+    if (sparseVisited !== undefined) {
+      const idx = a * bcSize + b * cSize + c
+      if (sparseVisited.has(idx)) return false
+      sparseVisited.add(idx)
+      return true
+    }
+    const key = `${a},${b},${c}`
+    if (strVisited!.has(key)) return false
+    strVisited!.add(key)
+    return true
+  }
+
+  let visitedCount = 1
+  markVisited(include.start, domain.start, exclude.start)
+
+  const reconstruct = (idx: number): string => {
+    const codes: number[] = []
+    let cur = idx
+    while (cur > 0) {
+      codes.push(qCode[cur]!)
+      cur = qParent[cur]!
+    }
+    codes.reverse()
+    return String.fromCharCode(...codes)
+  }
+
+  let head = 0
+  while (head < qA.length) {
+    if (visitedCount > maxVisited) return { empty: "inconclusive", reason: `product BFS exceeded ${maxVisited} states` }
+    const a = qA[head]!
+    const b = qB[head]!
+    const c = qC[head]!
+    if (include.accept[a] === true && domain.accept[b] === true && exclude.accept[c] !== true) {
+      return { empty: false, witness: reconstruct(head), visited: visitedCount }
+    }
+    const ak = a * k
+    const bk = b * k
+    const ck = c * k
     for (let cls = 0; cls < k; cls += 1) {
-      const na = include.transitions[cur.a * k + cls]
-      const nb = domain.transitions[cur.b * k + cls]
-      const nc = exclude.transitions[cur.c * k + cls]
+      const na = include.transitions[ak + cls]
+      const nb = domain.transitions[bk + cls]
+      const nc = exclude.transitions[ck + cls]
       if (na === undefined || nb === undefined || nc === undefined) continue
-      const nk = key(na, nb, nc)
-      if (!visited.has(nk)) {
-        visited.add(nk)
-        const ch = String.fromCharCode(include.representatives[cls] ?? 97)
-        queue.push({ a: na, b: nb, c: nc, str: cur.str + ch })
+      if (markVisited(na, nb, nc)) {
+        visitedCount += 1
+        qA.push(na)
+        qB.push(nb)
+        qC.push(nc)
+        qParent.push(head)
+        qCode.push(include.representatives[cls] ?? 97)
       }
     }
+    head += 1
   }
-  return { empty: true, visited: visited.size }
+  return { empty: true, visited: visitedCount }
 }

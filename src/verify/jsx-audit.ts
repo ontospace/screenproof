@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
+// lemmascript-exempt(io-adapter): Fast JSX/TSX static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, extname, join, relative, resolve } from "node:path"
 import { exceedsBranchBudget, hasDangerousInnerHtml, hasJavascriptUrl, isNativeInteractiveTag } from "./audit-rules"
@@ -29,6 +29,10 @@ export interface JsxAuditOptions {
   readonly maxTsxBranches?: number
   /** Extra forbidden import specifier patterns. */
   readonly forbiddenImports?: readonly string[]
+  /** Pre-scanned relative file paths (skips directory walk when provided). */
+  readonly files?: readonly string[]
+  /** Optional cached reader paired with `files`. */
+  readonly readFile?: (relPath: string) => string | undefined
 }
 
 /** Result returned by `auditJsxDirectory`. */
@@ -54,9 +58,16 @@ export interface BundleSecurityReport {
   readonly issues: readonly AuditIssue[]
 }
 
-const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".screenproof-cache"])
+const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".screenproof-cache", ".cache", ".next", "build", "out", "coverage", ".turbo"])
 const DEFAULT_ENTRIES = ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/index.ts", "main.tsx", "index.tsx"]
 const EXT_CANDIDATES = ["", ".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"]
+const TEST_FILE_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts)$/
+
+const isAuditableCodeFile = (relPath: string): boolean => {
+  const ext = extname(relPath)
+  if (ext !== ".ts" && ext !== ".tsx" && ext !== ".mts" && ext !== ".cts") return false
+  return !TEST_FILE_RE.test(relPath)
+}
 
 const walkFiles = (root: string, dir: string, out: string[]): void => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -64,53 +75,155 @@ const walkFiles = (root: string, dir: string, out: string[]): void => {
       if (!SKIP_DIRS.has(entry.name)) walkFiles(root, join(dir, entry.name), out)
       continue
     }
-    const ext = extname(entry.name)
-    if (ext === ".ts" || ext === ".tsx") {
-      if (entry.name.endsWith(".test.ts") || entry.name.endsWith(".test.tsx") || entry.name.endsWith(".spec.ts") || entry.name.endsWith(".spec.tsx")) {
+    const rel = relative(root, join(dir, entry.name)).replaceAll("\\", "/")
+    if (isAuditableCodeFile(rel)) out.push(rel)
+  }
+}
+
+/**
+ * O(N) linear import/export specifier scanner with zero catastrophic regex backtracking.
+ * Extracts `import ... from "..."`, `import "..."`, `export ... from "..."`, and `import("...")`.
+ */
+export const scanImportSpecifiersLinear = (source: string): string[] => {
+  const specs: string[] = []
+  const n = source.length
+  let i = 0
+
+  const skipWsAndComments = (): void => {
+    while (i < n) {
+      const ch = source.charCodeAt(i)
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        i += 1
+      } else if (ch === 47 && source.charCodeAt(i + 1) === 47) {
+        i += 2
+        while (i < n && source.charCodeAt(i) !== 10) i += 1
+      } else if (ch === 47 && source.charCodeAt(i + 1) === 42) {
+        i += 2
+        while (i < n && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) i += 1
+        i += 2
+      } else {
+        break
+      }
+    }
+  }
+
+  const readQuoted = (): string | undefined => {
+    const q = source.charCodeAt(i)
+    if (q !== 34 && q !== 39) return undefined
+    i += 1
+    const start = i
+    while (i < n) {
+      const c = source.charCodeAt(i)
+      if (c === 92) {
+        i += 2
         continue
       }
-      out.push(join(dir, entry.name))
-    }
-  }
-}
-
-const parseImports = async (source: string, filePath: string): Promise<string[]> => {
-  try {
-    const ts = await import("typescript")
-    const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true)
-    const specifiers: string[] = []
-    const visit = (node: import("typescript").Node): void => {
-      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-        specifiers.push(node.moduleSpecifier.text)
-      } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-        specifiers.push(node.moduleSpecifier.text)
-      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) {
-        specifiers.push(node.arguments[0].text)
+      if (c === q) {
+        const val = source.slice(start, i)
+        i += 1
+        return val
       }
-      ts.forEachChild(node, visit)
+      if (c === 10 || c === 13) return undefined
+      i += 1
     }
-    visit(sf)
-    return specifiers
-  } catch {
-    const specs: string[] = []
-    const re = /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g
-    let match: RegExpExecArray | null
-    while ((match = re.exec(source)) !== null) {
-      const value = match[1] ?? match[2]
-      if (value) specs.push(value)
-    }
-    return specs
+    return undefined
   }
+
+  const isIdentChar = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36
+
+  while (i < n) {
+    skipWsAndComments()
+    if (i >= n) break
+    const c = source.charCodeAt(i)
+    if (c === 34 || c === 39) {
+      readQuoted()
+      continue
+    }
+    if (c === 96) {
+      i += 1
+      while (i < n && source.charCodeAt(i) !== 96) {
+        if (source.charCodeAt(i) === 92) i += 1
+        i += 1
+      }
+      i += 1
+      continue
+    }
+    if (isIdentChar(c)) {
+      const start = i
+      while (i < n && isIdentChar(source.charCodeAt(i))) i += 1
+      const word = source.slice(start, i)
+      const prev = start > 0 ? source.charCodeAt(start - 1) : 0
+      if ((word === "import" || word === "export") && prev !== 46) {
+        skipWsAndComments()
+        if (word === "import" && source.charCodeAt(i) === 40) {
+          i += 1
+          skipWsAndComments()
+          const dyn = readQuoted()
+          if (dyn) specs.push(dyn)
+          continue
+        }
+        const direct = word === "import" ? readQuoted() : undefined
+        if (direct) {
+          specs.push(direct)
+          continue
+        }
+        // Bounded forward scan within the current statement for `from "spec"` (stops at `;` or statement start).
+        let braceDepth = 0
+        while (i < n) {
+          skipWsAndComments()
+          const ch = source.charCodeAt(i)
+          if (ch === 59) break
+          if (ch === 123) {
+            braceDepth += 1
+            i += 1
+            continue
+          }
+          if (ch === 125) {
+            if (braceDepth === 0) break
+            braceDepth -= 1
+            i += 1
+            continue
+          }
+          if (ch === 34 || ch === 39) {
+            readQuoted()
+            continue
+          }
+          if (braceDepth === 0 && (ch === 61 || ch === 40)) break
+          if (braceDepth === 0 && isIdentChar(ch)) {
+            const ws = i
+            while (i < n && isIdentChar(source.charCodeAt(i))) i += 1
+            const kw = source.slice(ws, i)
+            if (kw === "from") {
+              skipWsAndComments()
+              const fromSpec = readQuoted()
+              if (fromSpec) specs.push(fromSpec)
+              break
+            }
+            if (
+              word === "export" &&
+              (kw === "const" || kw === "let" || kw === "var" || kw === "function" || kw === "class" || kw === "interface" || kw === "enum" || kw === "default")
+            ) {
+              break
+            }
+            continue
+          }
+          i += 1
+        }
+      }
+      continue
+    }
+    i += 1
+  }
+  return specs
 }
 
-const resolveLocalImport = (fromFile: string, specifier: string): string | undefined => {
+const resolveLocalImportFromSet = (fromRel: string, specifier: string, fileSet: ReadonlySet<string>, root: string): string | undefined => {
   if (!specifier.startsWith(".")) return undefined
-  const base = resolve(dirname(fromFile), specifier)
+  const baseAbs = resolve(root, dirname(fromRel), specifier)
+  const baseRel = relative(root, baseAbs).replaceAll("\\", "/")
   for (const suffix of EXT_CANDIDATES) {
-    const candidate = base + suffix
-    if (existsSync(candidate) && statSync(candidate, { throwIfNoEntry: false })?.isFile() === true) {
-      return candidate
-    }
+    const candidate = `${baseRel}${suffix}`
+    if (fileSet.has(candidate)) return candidate
   }
   return undefined
 }
@@ -163,14 +276,13 @@ const scanLineSafety = (line: string, lineNum: number, relFile: string, issues: 
   }
 }
 
-const findEntryFile = (root: string, explicit: string | undefined): string | undefined => {
+const findEntryFile = (root: string, explicit: string | undefined, fileSet: ReadonlySet<string>): string | undefined => {
   if (explicit !== undefined) {
-    const abs = resolve(root, explicit)
-    return existsSync(abs) ? abs : undefined
+    const rel = relative(root, resolve(root, explicit)).replaceAll("\\", "/")
+    return fileSet.has(rel) ? rel : undefined
   }
   for (const rel of DEFAULT_ENTRIES) {
-    const abs = join(root, rel)
-    if (existsSync(abs)) return abs
+    if (fileSet.has(rel)) return rel
   }
   return undefined
 }
@@ -180,45 +292,71 @@ const findEntryFile = (root: string, explicit: string | undefined): string | und
  * excessive branching in `.tsx` views, and dead/unmounted component files.
  */
 export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = {}): Promise<JsxAuditReport> => {
-  const root = resolve(dir)
-  if (!existsSync(root)) {
+  const abs = resolve(dir)
+  if (!existsSync(abs)) {
     return { ok: true, filesScanned: 0, reachableFiles: [], deadFiles: [], issues: [] }
   }
-  const files: string[] = []
-  walkFiles(root, root, files)
-  files.sort()
+  const st = statSync(abs, { throwIfNoEntry: false })
+  const root = st?.isFile() ? dirname(abs) : abs
+  let relFiles: string[]
+  if (options.files !== undefined) {
+    relFiles = options.files.filter(isAuditableCodeFile)
+  } else if (st?.isFile()) {
+    const rel = relative(root, abs).replaceAll("\\", "/")
+    relFiles = isAuditableCodeFile(rel) ? [rel] : []
+  } else {
+    relFiles = []
+    walkFiles(root, root, relFiles)
+  }
+  relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const fileSet = new Set(relFiles)
 
   const maxBranches = options.maxTsxBranches ?? 25
   const forbidden = options.forbiddenImports ?? []
+  const entry = findEntryFile(root, options.entry, fileSet)
+  const needImports = entry !== undefined || forbidden.length > 0
   const graph = new Map<string, string[]>()
   const issues: AuditIssue[] = []
 
-  for (const file of files) {
-    const rel = relative(root, file).replaceAll("\\", "/")
-    const source = readFileSync(file, "utf8")
-    const specs = await parseImports(source, file)
-    const locals: string[] = []
-    for (const spec of specs) {
-      for (const pattern of forbidden) {
-        if (spec === pattern || spec.startsWith(pattern + "/")) {
-          issues.push({
-            severity: "error",
-            code: "forbidden-import",
-            file: rel,
-            message: `Forbidden import "${spec}".`,
-          })
+  for (const rel of relFiles) {
+    const source = options.readFile ? options.readFile(rel) : readFileSync(resolve(root, rel), "utf8")
+    if (source === undefined) continue
+
+    if (needImports) {
+      const specs = scanImportSpecifiersLinear(source)
+      const locals: string[] = []
+      for (const spec of specs) {
+        for (const pattern of forbidden) {
+          if (spec === pattern || spec.startsWith(pattern + "/")) {
+            issues.push({
+              severity: "error",
+              code: "forbidden-import",
+              file: rel,
+              message: `Forbidden import "${spec}".`,
+            })
+          }
+        }
+        if (entry !== undefined) {
+          const target = resolveLocalImportFromSet(rel, spec, fileSet, root)
+          if (target) locals.push(target)
         }
       }
-      const target = resolveLocalImport(file, spec)
-      if (target) locals.push(target)
+      if (entry !== undefined) graph.set(rel, locals)
     }
-    graph.set(file, locals)
 
-    const lines = source.split("\n")
-    for (let i = 0; i < lines.length; i++) {
-      scanLineSafety(lines[i]!, i + 1, rel, issues)
+    if (
+      source.includes("dangerouslySetInnerHTML") ||
+      source.includes("javascript:") ||
+      source.includes("onClick") ||
+      source.includes("onDoubleClick") ||
+      source.includes("onPress")
+    ) {
+      const lines = source.split("\n")
+      for (let i = 0; i < lines.length; i += 1) {
+        scanLineSafety(lines[i]!, i + 1, rel, issues)
+      }
     }
-    if (file.endsWith(".tsx")) {
+    if (rel.endsWith(".tsx")) {
       const branches = countBranches(source)
       if (exceedsBranchBudget(branches, maxBranches)) {
         issues.push({
@@ -232,8 +370,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   }
 
   const reachable = new Set<string>()
-  const entry = findEntryFile(root, options.entry)
-  if (entry) {
+  if (entry !== undefined) {
     const queue: string[] = [entry]
     reachable.add(entry)
     let head = 0
@@ -248,20 +385,19 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
       }
     }
   } else {
-    for (const file of files) reachable.add(file)
+    for (const file of relFiles) reachable.add(file)
   }
 
   const deadFiles: string[] = []
-  if (entry) {
-    for (const file of files) {
-      if (!reachable.has(file) && file.endsWith(".tsx")) {
-        const rel = relative(root, file).replaceAll("\\", "/")
+  if (entry !== undefined) {
+    for (const rel of relFiles) {
+      if (!reachable.has(rel) && rel.endsWith(".tsx")) {
         deadFiles.push(rel)
         issues.push({
           severity: "warning",
           code: "dead-component",
           file: rel,
-          message: `Component file "${rel}" is unreachable from entry "${relative(root, entry).replaceAll("\\", "/")}".`,
+          message: `Component file "${rel}" is unreachable from entry "${entry}".`,
         })
       }
     }
@@ -270,8 +406,8 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   const hasError = issues.some((issue) => issue.severity === "error")
   return {
     ok: !hasError,
-    filesScanned: files.length,
-    reachableFiles: [...reachable].map((f) => relative(root, f).replaceAll("\\", "/")).sort(),
+    filesScanned: relFiles.length,
+    reachableFiles: [...reachable].sort(),
     deadFiles: deadFiles.sort(),
     issues,
   }

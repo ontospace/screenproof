@@ -42,6 +42,12 @@ interface PendingRequest {
   readonly timer: ReturnType<typeof setTimeout>
 }
 
+interface PendingWaiter {
+  readonly reject: (error: CdpError) => void
+}
+
+const MAX_CAPTURED_RESPONSES = 500
+
 interface RawCdpEnvelope {
   readonly id?: number
   readonly method?: string
@@ -71,6 +77,8 @@ export class CdpClient {
   private nextId = 0
   private closed = false
   private readonly pending = new Map<number, PendingRequest>()
+  private readonly waiters = new Set<PendingWaiter>()
+  private readonly closeHandlers = new Set<() => void>()
   private readonly listeners = new Map<string, Set<(event: CdpEventMessage) => void>>()
 
   private constructor(ws: WebSocket, defaultTimeoutMs: number) {
@@ -156,24 +164,65 @@ export class CdpClient {
     }
   }
 
-  /** Wait for the next matching CDP event or reject after `timeoutMs`. */
-  readonly waitForEvent = async (method: string, predicate?: (event: CdpEventMessage) => boolean, timeoutMs?: number): Promise<CdpEventMessage> => {
+  /** Register a cleanup handler invoked once when the client closes. */
+  readonly onClose = (handler: () => void): (() => void) => {
+    if (this.closed) {
+      handler()
+      return () => undefined
+    }
+    this.closeHandlers.add(handler)
+    return () => {
+      this.closeHandlers.delete(handler)
+    }
+  }
+
+  /** Wait for the next matching CDP event or reject after `timeoutMs` or on abort/close. */
+  readonly waitForEvent = async (method: string, predicate?: (event: CdpEventMessage) => boolean, timeoutMs?: number, signal?: AbortSignal): Promise<CdpEventMessage> => {
+    if (this.isClosed()) throw new CdpError(`Cannot wait for "${method}" on a closed CDP WebSocket.`, { method })
+    if (signal?.aborted) throw new CdpError(`Wait for CDP event "${method}" aborted.`, { method })
     const effectiveTimeout = timeoutMs ?? this.defaultTimeoutMs
     return new Promise<CdpEventMessage>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        unsubscribe()
-        reject(new CdpError(`Timed out waiting for CDP event "${method}" after ${effectiveTimeout}ms.`, { method }))
-      }, effectiveTimeout)
-      const unsubscribe = this.on(method, (event) => {
-        if (predicate !== undefined && !predicate(event)) return
+      let settled = false
+      const cleanup = (): void => {
         clearTimeout(timer)
         unsubscribe()
+        this.waiters.delete(waiter)
+        signal?.removeEventListener("abort", onAbort)
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new CdpError(`Wait for CDP event "${method}" aborted.`, { method }))
+      }
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new CdpError(`Timed out waiting for CDP event "${method}" after ${effectiveTimeout}ms.`, { method }))
+      }, effectiveTimeout)
+      if (typeof timer.unref === "function") timer.unref()
+      const unsubscribe = this.on(method, (event) => {
+        if (settled) return
+        if (predicate !== undefined && !predicate(event)) return
+        settled = true
+        cleanup()
         resolve(event)
       })
+      const waiter: PendingWaiter = {
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        },
+      }
+      this.waiters.add(waiter)
+      signal?.addEventListener("abort", onAbort, { once: true })
     })
   }
 
-  /** Close the WebSocket cleanly and reject all in-flight commands. */
+  /** Close the WebSocket cleanly and reject all in-flight commands and event waiters. */
   readonly close = async (): Promise<void> => {
     if (this.closed) return
     this.closed = true
@@ -181,6 +230,7 @@ export class CdpClient {
     if (this.ws.readyState >= WebSocket.CLOSING) return
     await new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 500)
+      if (typeof timer.unref === "function") timer.unref()
       this.ws.addEventListener(
         "close",
         () => {
@@ -228,6 +278,15 @@ export class CdpClient {
       req.reject(error)
       this.pending.delete(id)
     }
+    for (const waiter of [...this.waiters]) {
+      waiter.reject(error)
+    }
+    this.waiters.clear()
+    if (this.closed) {
+      for (const handler of [...this.closeHandlers]) handler()
+      this.closeHandlers.clear()
+      this.listeners.clear()
+    }
   }
 }
 
@@ -264,18 +323,40 @@ const extractExceptionText = (details: Record<string, unknown>): string => {
 /** Create a high-level `CdpPage` wrapper bound to an attached flattened CDP target session. */
 export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => {
   let currentUrl = "about:blank"
-  const capturedResponses: CapturedResponseHeaders[] = []
+  const responseRing: (CapturedResponseHeaders | undefined)[] = new Array<CapturedResponseHeaders | undefined>(MAX_CAPTURED_RESPONSES)
+  let ringHead = 0
+  let ringCount = 0
 
-  client.on("Network.responseReceived", (event) => {
+  const pushCapturedResponse = (entry: CapturedResponseHeaders): void => {
+    if (ringCount < MAX_CAPTURED_RESPONSES) {
+      responseRing[(ringHead + ringCount) % MAX_CAPTURED_RESPONSES] = entry
+      ringCount += 1
+      return
+    }
+    responseRing[ringHead] = entry
+    ringHead = (ringHead + 1) % MAX_CAPTURED_RESPONSES
+  }
+
+  const readCapturedResponses = (): readonly CapturedResponseHeaders[] => {
+    const out: CapturedResponseHeaders[] = []
+    for (let i = 0; i < ringCount; i += 1) {
+      const item = responseRing[(ringHead + i) % MAX_CAPTURED_RESPONSES]
+      if (item !== undefined) out.push(item)
+    }
+    return out
+  }
+
+  const unsubscribeResponses = client.on("Network.responseReceived", (event) => {
     if (event.sessionId !== sessionId) return
     const response = event.params.response
     if (!isRecord(response)) return
-    capturedResponses.push({
+    pushCapturedResponse({
       url: typeof response.url === "string" ? response.url : "",
       status: typeof response.status === "number" ? response.status : 0,
       headers: normalizeHeaderMap(response.headers),
     })
   })
+  client.onClose(unsubscribeResponses)
 
   const send = async (method: string, params: Readonly<Record<string, unknown>> = {}): Promise<Record<string, unknown>> => client.send(method, params, sessionId)
 
@@ -289,19 +370,34 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
   }
 
   const navigate = async (targetUrl: string, timeoutMs = 15_000): Promise<void> => {
-    const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs)
-    const navRes = await send("Page.navigate", { url: targetUrl })
-    if (typeof navRes.errorText === "string" && navRes.errorText.length > 0) {
-      throw new CdpError(`Navigation to "${targetUrl}" failed: ${navRes.errorText}`, { method: "Page.navigate" })
+    const ac = new AbortController()
+    const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs, ac.signal)
+    loadPromise.catch(() => undefined)
+    try {
+      const navRes = await send("Page.navigate", { url: targetUrl })
+      if (typeof navRes.errorText === "string" && navRes.errorText.length > 0) {
+        ac.abort()
+        throw new CdpError(`Navigation to "${targetUrl}" failed: ${navRes.errorText}`, { method: "Page.navigate" })
+      }
+      await loadPromise
+      currentUrl = targetUrl
+    } catch (error) {
+      ac.abort()
+      throw error
     }
-    await loadPromise
-    currentUrl = targetUrl
   }
 
   const reload = async (timeoutMs = 15_000): Promise<void> => {
-    const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs)
-    await send("Page.reload", { ignoreCache: true })
-    await loadPromise
+    const ac = new AbortController()
+    const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs, ac.signal)
+    loadPromise.catch(() => undefined)
+    try {
+      await send("Page.reload", { ignoreCache: true })
+      await loadPromise
+    } catch (error) {
+      ac.abort()
+      throw error
+    }
   }
 
   const click = async (selector: string): Promise<void> => {
@@ -337,7 +433,7 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
       await send("Blood.restore", {})
     },
     url: () => currentUrl,
-    getCapturedResponses: () => capturedResponses,
+    getCapturedResponses: readCapturedResponses,
   }
 }
 

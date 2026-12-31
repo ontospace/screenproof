@@ -24,13 +24,13 @@ export const checkCriticalFieldNonClipping = (
   options?: { readonly textExpansionFactor?: number }
 ): LayoutCheckResult => {
   const expansion = options?.textExpansionFactor ?? 0
-  const constraints: LinearConstraint[] = []
+  const properties: LinearConstraint[] = []
   const diagnostics: RuleDiagnostic[] = []
   let assertions = 0
 
   for (const f of fields) {
     const requiredWidth = f.minContentWidth * (1 + expansion)
-    constraints.push(linearConstraint(`${f.id}_no_clip`, f.containerWidth, ">=", lScale(1 + expansion, lConst(f.minContentWidth))))
+    properties.push(linearConstraint(`${f.id}_no_clip`, f.containerWidth, ">=", lScale(1 + expansion, lConst(f.minContentWidth))))
     for (const W of sampleWidths(viewport)) {
       const cw = resolveNumAt(f.containerWidth, W)
       if (cw === undefined) continue
@@ -52,7 +52,8 @@ export const checkCriticalFieldNonClipping = (
     name: "critical_field_non_clipping",
     logic: "QF_LRA",
     variables: [{ name: "W", min: viewport.minWidth, max: viewport.maxWidth }],
-    constraints,
+    constraints: [],
+    properties,
   }
   const nonlinear = validateLinearSpec(spec)
   if (nonlinear.length > 0) return { ok: false, spec, smt2: "", dafny: "", diagnostics: nonlinear }
@@ -125,10 +126,16 @@ export const checkClsZero = (
   aspectTolerance = 0.01
 ): { readonly ok: boolean; readonly spec: LinearSpec; readonly smt2: string; readonly dafny: string; readonly diagnostics: readonly RuleDiagnostic[] } => {
   const diagnostics: RuleDiagnostic[] = []
-  const constraints: LinearConstraint[] = []
+  const properties: LinearConstraint[] = []
   for (const p of pairs) {
-    constraints.push(linearConstraint(`${p.id}_dx`, lSub(lConst(p.after.x), lConst(p.before.x)), "<=", lConst(tolerancePx)))
-    constraints.push(linearConstraint(`${p.id}_dy`, lSub(lConst(p.after.y), lConst(p.before.y)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dx_upper`, lSub(lConst(p.after.x), lConst(p.before.x)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dx_lower`, lSub(lConst(p.before.x), lConst(p.after.x)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dy_upper`, lSub(lConst(p.after.y), lConst(p.before.y)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dy_lower`, lSub(lConst(p.before.y), lConst(p.after.y)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dw_upper`, lSub(lConst(p.after.width), lConst(p.before.width)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dw_lower`, lSub(lConst(p.before.width), lConst(p.after.width)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dh_upper`, lSub(lConst(p.after.height), lConst(p.before.height)), "<=", lConst(tolerancePx)))
+    properties.push(linearConstraint(`${p.id}_dh_lower`, lSub(lConst(p.before.height), lConst(p.after.height)), "<=", lConst(tolerancePx)))
     if (
       Math.abs(p.after.x - p.before.x) > tolerancePx ||
       Math.abs(p.after.y - p.before.y) > tolerancePx ||
@@ -157,6 +164,6 @@ export const checkClsZero = (
       }
     }
   }
-  const spec: LinearSpec = { name: "cls_zero", logic: "QF_LRA", variables: [], constraints }
+  const spec: LinearSpec = { name: "cls_zero", logic: "QF_LRA", variables: [], constraints: [], properties }
   return { ok: diagnostics.length === 0, spec, smt2: emitLayoutSmt2(spec), dafny: emitLayoutDafny(spec), diagnostics }
 }

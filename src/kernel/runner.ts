@@ -1,10 +1,11 @@
-// lemmascript-exempt(io-adapter): Memoized RuleContext runner with capability-token proof enforcement and honest Trust Boundary downgrades.
+// lemmascript-exempt(io-adapter): Memoized RuleContext runner with capability-token proof enforcement on both findings and passing claims.
 import {
   computeDigest,
   createReceipt,
   mintEngineReceipt,
   verifyEngineReceipt,
   type EngineKind,
+  type EngineReceipt,
   type ReceiptClaim,
   type ReceiptFinding,
   type TrustBoundaryItem,
@@ -75,6 +76,7 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
   const astCache = new Map<string, unknown>()
   const hirCache = new Map<string, unknown>()
   const viewCache = new Map<string, unknown>()
+  const memoCache = new Map<string, unknown>()
   const smtCache = new Map<string, Promise<Omit<EngineCheckResult, "receipt">>>()
   const versionTag = providers.solverVersionTag ?? "v1"
   const readCached = (cache: Map<string, unknown>, rel: string, fn: EngineProviders["ast"]): unknown => {
@@ -98,12 +100,25 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
     smtCache.set(key, next)
     return next
   }
+  const memo = <T>(key: string, compute: () => T): T => {
+    if (memoCache.has(key)) return memoCache.get(key) as T
+    const value = compute()
+    memoCache.set(key, value)
+    return value
+  }
   return {
     ast: (r: string) => readCached(astCache, r, providers.ast),
     hir: (r: string) => readCached(hirCache, r, providers.hir),
     viewIr: (r: string) => readCached(viewCache, r, providers.viewIr),
     runSmt,
+    memo,
   }
+}
+
+interface RuleTracker {
+  checkedCount: number
+  mintedReceipts: EngineReceipt[]
+  solverUnavailable: boolean
 }
 
 const buildRuleContext = (
@@ -111,7 +126,8 @@ const buildRuleContext = (
   project: ProjectSnapshot,
   config: ScreenproofConfig,
   providers: EngineProviders,
-  cache: ReturnType<typeof createContextCache>
+  cache: ReturnType<typeof createContextCache>,
+  tracker: RuleTracker
 ): RuleContext => {
   const timeoutMs = config.engines?.z3TimeoutMs ?? 5000
   const maxStates = config.engines?.maxStates ?? 50_000
@@ -127,23 +143,32 @@ const buildRuleContext = (
     engines: { z3TimeoutMs: timeoutMs, maxStates, maxZones, browserEngine },
     ast: (rel) => {
       checkNeed("ast")
+      tracker.checkedCount += 1
       return cache.ast(rel)
     },
     hir: (rel) => {
       checkNeed("hir")
+      tracker.checkedCount += 1
       return cache.hir(rel)
     },
     viewIr: (rel) => {
       checkNeed("view-ir")
+      tracker.checkedCount += 1
       return cache.viewIr(rel)
     },
     smt: {
       check: async (smt2, opts) => {
         checkNeed("smt")
         const res = await cache.runSmt(smt2, opts)
+        if (res.status === "unavailable" || res.status === "timeout" || res.status === "unknown") {
+          tracker.solverUnavailable = true
+        }
         if (res.status === "unsat") {
           const assertionCount = (smt2.match(/\(assert\b/g) ?? []).length
-          return { ...res, receipt: mintEngineReceipt({ ruleId: rule.id, engine: "smt", status: "unsat", queryDigest: computeDigest(smt2), assertionCount }) }
+          const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "smt", status: "unsat", queryDigest: computeDigest(smt2), assertionCount })
+          tracker.mintedReceipts.push(receipt)
+          tracker.checkedCount += 1
+          return { ...res, receipt }
         }
         return res
       },
@@ -151,28 +176,59 @@ const buildRuleContext = (
     bayleaf: {
       prove: async (dfy, opts) => {
         checkNeed("bayleaf")
-        if (!providers.bayleafProve) return { status: "unavailable", reason: "bayleaf-unavailable" }
+        if (!providers.bayleafProve) {
+          tracker.solverUnavailable = true
+          return { status: "unavailable", reason: "bayleaf-unavailable" }
+        }
         const res = await providers.bayleafProve(dfy, { timeoutMs: opts?.timeoutMs ?? timeoutMs })
+        if (res.status === "unavailable" || res.status === "timeout" || res.status === "unknown") {
+          tracker.solverUnavailable = true
+        }
         if (res.status === "verified" || res.status === "proved") {
           const assertionCount = (dfy.match(/\b(ensures|assert)\b/g) ?? []).length
-          return { ...res, receipt: mintEngineReceipt({ ruleId: rule.id, engine: "bayleaf", status: res.status, queryDigest: computeDigest(dfy), assertionCount }) }
+          const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "bayleaf", status: res.status, queryDigest: computeDigest(dfy), assertionCount })
+          tracker.mintedReceipts.push(receipt)
+          tracker.checkedCount += 1
+          return { ...res, receipt }
         }
         return res
       },
     },
     interval: {
-      verify: (label, ok, assertionCount) =>
-        mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount }),
+      verify: (label, ok, assertionCount) => {
+        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount })
+        tracker.mintedReceipts.push(receipt)
+        tracker.checkedCount += 1
+        return receipt
+      },
     },
     modelChecker: {
-      record: (label, assertionCount, status = "verified") =>
-        mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount }),
+      record: (label, assertionCount, status = "verified") => {
+        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount })
+        tracker.mintedReceipts.push(receipt)
+        tracker.checkedCount += 1
+        return receipt
+      },
     },
     dfa: {
-      record: (label, assertionCount) => mintEngineReceipt({ ruleId: rule.id, engine: "dfa", status: "verified", queryDigest: computeDigest(label), assertionCount }),
+      record: (label, assertionCount) => {
+        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "dfa", status: "verified", queryDigest: computeDigest(label), assertionCount })
+        tracker.mintedReceipts.push(receipt)
+        tracker.checkedCount += 1
+        return receipt
+      },
+    },
+    memo: cache.memo,
+    markChecked: (count = 1) => {
+      if (count > 0) tracker.checkedCount += count
     },
     ...(providers.browser !== undefined ? { browser: providers.browser } : {}),
   }
+}
+
+const hasValidReceiptForRule = (rule: ScreenproofRule, tracker: RuleTracker): boolean => {
+  const allowed = allowedEnginesForLevel(rule.proofLevel)
+  return tracker.mintedReceipts.some((r) => verifyEngineReceipt(r, rule.id, allowed).ok)
 }
 
 /** Run all active rules in `config` against `project` and return an honest `VerificationReceipt`. */
@@ -196,10 +252,29 @@ export const runRules = async (input: {
       findings.push({ severity: "error", code: `${plan.rule.id}/invalid-options`, location: "screenproof.config", message: optErrors.join("; ") })
       continue
     }
-    const ctx = buildRuleContext(plan.rule, input.project, input.config, providers, cache)
+    const tracker: RuleTracker = { checkedCount: 0, mintedReceipts: [], solverUnavailable: false }
+    const ctx = buildRuleContext(plan.rule, input.project, input.config, providers, cache, tracker)
     const diags = await plan.rule.run(ctx, plan.options)
     if (diags.length === 0) {
-      proved.push({ subject: plan.rule.id, property: plan.rule.title, level: plan.rule.proofLevel, detail: plan.rule.trustBoundary })
+      const needsSolver = requiresSolverReceipt(proofCode(plan.rule.proofLevel))
+      const needsEngineReceipt = needsSolver || plan.rule.proofLevel === "interval-proved" || plan.rule.proofLevel === "model-checked"
+      const hasReceipt = hasValidReceiptForRule(plan.rule, tracker)
+      if (needsEngineReceipt && !hasReceipt) {
+        trustBoundary.push({
+          surface: plan.rule.id,
+          reason: tracker.solverUnavailable ? "Solver unavailable or inconclusive; not recorded as proved." : `No verified receipt minted for ${plan.rule.proofLevel} rule.`,
+          mitigation: "Provide a matching input model or install z3 / @ontoapp/bayleaf so the engine checks at least one assertion.",
+        })
+      } else if (tracker.mintedReceipts.length > 0 && !hasReceipt) {
+        trustBoundary.push({
+          surface: plan.rule.id,
+          reason: "Engine ran without a passing receipt (inconclusive or assertionCount < 1).",
+          mitigation: "Inspect the rule input model or solver availability.",
+        })
+      } else {
+        const level = plan.rule.proofLevel === "smt-proved" && !hasReceipt ? "static-ir-proved" : plan.rule.proofLevel
+        proved.push({ subject: plan.rule.id, property: plan.rule.title, level, detail: plan.rule.trustBoundary })
+      }
     } else {
       for (const d of diags) findings.push(enforceProofReceipt(plan.rule, { ...d, severity: d.severity === "error" ? plan.severity : d.severity }, trustBoundary))
     }
@@ -208,7 +283,7 @@ export const runRules = async (input: {
     trustBoundary.push({
       surface: "Companion lint preset (@ontoapp/screenproof/eslint)",
       reason: input.project.hasLintPreset ? "Configured in repository (not executed inside screenproof check)." : "Not detected in repository.",
-      mitigation: "Run eslint or oxlint with @ontoapp/screenproof/eslint alongside screenproof check.",
+      mitigation: "Screenproof works best when paired with @ontoapp/screenproof/eslint in ESLint or Oxlint.",
     })
   }
   return createReceipt({ target: input.target, proved, trustBoundary, findings })

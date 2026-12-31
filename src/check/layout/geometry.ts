@@ -2,7 +2,7 @@
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { EngineReceipt } from "../../receipt"
 import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"
-import type { LinearConstraint, LinearExpr, LinearSpec, LinearVar } from "./constraints"
+import type { LinearConstraint, LinearExpr, LinearObligation, LinearSpec, LinearVar } from "./constraints"
 
 /** Intentional overlay roles excluded from P2 non-overlap failures. */
 export const INTENTIONAL_OVERLAY_ROLES = new Set(["dialog", "tooltip", "popover", "menu", "alertdialog", "listbox"])
@@ -107,22 +107,51 @@ export const checkLayoutGeometry = (input: {
   const vp = input.viewport ?? { minWidth: 320, maxWidth: 2560 }
   const variables: LinearVar[] = [{ name: "W", min: vp.minWidth, max: vp.maxWidth, description: "Viewport width in CSS px" }]
   const constraints: LinearConstraint[] = [...(input.extraConstraints ?? [])]
+  const properties: LinearConstraint[] = []
+  const obligations: LinearObligation[] = []
   const diagnostics: RuleDiagnostic[] = []
   const byId = new Map<string, LayoutBox>()
   for (const b of input.boxes) byId.set(b.id, b)
 
-  for (const b of input.boxes) {
+  const overlayFlags = input.boxes.map((b) => isIntentionalOverlay(b))
+  const skipOverflowFlags = input.boxes.map((b, i) => {
+    const parent = b.containerId !== undefined ? byId.get(b.containerId) : undefined
+    return (parent !== undefined && hasIntentionalScroll(parent)) || overlayFlags[i]!
+  })
+
+  for (let i = 0; i < input.boxes.length; i += 1) {
+    const b = input.boxes[i]!
     constraints.push(linearConstraint(`${b.id}_nonneg_w`, b.width, ">=", lConst(0)))
     constraints.push(linearConstraint(`${b.id}_nonneg_h`, b.height, ">=", lConst(0)))
-    const parent = b.containerId !== undefined ? byId.get(b.containerId) : undefined
-    const skipOverflow = (parent !== undefined && hasIntentionalScroll(parent)) || isIntentionalOverlay(b)
-    if (!skipOverflow) {
-      constraints.push(linearConstraint(`${b.id}_no_overflow_r`, lAdd(b.x, b.width), "<=", lVar("W"), "Right edge inside viewport"))
-      constraints.push(linearConstraint(`${b.id}_no_overflow_l`, b.x, ">=", lConst(0), "Left edge non-negative"))
+    if (!skipOverflowFlags[i]!) {
+      properties.push(linearConstraint(`${b.id}_no_overflow_r`, lAdd(b.x, b.width), "<=", lVar("W"), "Right edge inside viewport"))
+      properties.push(linearConstraint(`${b.id}_no_overflow_l`, b.x, ">=", lConst(0), "Left edge non-negative"))
     }
   }
 
-  const spec: LinearSpec = { name: input.name, logic: "QF_LRA", variables, constraints }
+  for (let i = 0; i < input.boxes.length; i += 1) {
+    if (overlayFlags[i]!) continue
+    const a = input.boxes[i]!
+    for (let j = i + 1; j < input.boxes.length; j += 1) {
+      if (overlayFlags[j]!) continue
+      const b = input.boxes[j]!
+      if (a.containerId === b.id || b.containerId === a.id) continue
+      if (a.containerId !== b.containerId) continue
+      obligations.push({
+        kind: "or",
+        id: `${a.id}_disjoint_${b.id}`,
+        description: `Sibling boxes '${a.id}' and '${b.id}' do not overlap`,
+        clauses: [
+          linearConstraint(`${a.id}_left_of_${b.id}`, lAdd(a.x, a.width), "<=", b.x),
+          linearConstraint(`${b.id}_left_of_${a.id}`, lAdd(b.x, b.width), "<=", a.x),
+          linearConstraint(`${a.id}_above_${b.id}`, lAdd(a.y, a.height), "<=", b.y),
+          linearConstraint(`${b.id}_above_${a.id}`, lAdd(b.y, b.height), "<=", a.y),
+        ],
+      })
+    }
+  }
+
+  const spec: LinearSpec = { name: input.name, logic: "QF_LRA", variables, constraints, properties, obligations }
   const nonlinear = validateLinearSpec(spec)
   if (nonlinear.length > 0) {
     return { ok: false, spec, smt2: "", dafny: "", diagnostics: nonlinear }
@@ -133,16 +162,15 @@ export const checkLayoutGeometry = (input: {
   let assertions = 0
   for (const W of widths) {
     const rects = new Map<string, { x: number; y: number; w: number; h: number }>()
-    for (const b of input.boxes) {
+    for (let i = 0; i < input.boxes.length; i += 1) {
+      const b = input.boxes[i]!
       const x = resolveNumAt(b.x, W)
       const y = resolveNumAt(b.y, W)
       const w = resolveNumAt(b.width, W)
       const h = resolveNumAt(b.height, W)
       if (x !== undefined && y !== undefined && w !== undefined && h !== undefined) {
         rects.set(b.id, { x, y, w, h })
-        const parent = b.containerId !== undefined ? byId.get(b.containerId) : undefined
-        const skipOverflow = (parent !== undefined && hasIntentionalScroll(parent)) || isIntentionalOverlay(b)
-        if (!skipOverflow) {
+        if (!skipOverflowFlags[i]!) {
           assertions += 2
           if (x < -eps || x + w > W + eps) {
             diagnostics.push({
@@ -159,13 +187,13 @@ export const checkLayoutGeometry = (input: {
     }
 
     for (let i = 0; i < input.boxes.length; i += 1) {
+      if (overlayFlags[i]!) continue
       const a = input.boxes[i]!
-      if (isIntentionalOverlay(a)) continue
       const ra = rects.get(a.id)
       if (ra === undefined) continue
       for (let j = i + 1; j < input.boxes.length; j += 1) {
+        if (overlayFlags[j]!) continue
         const b = input.boxes[j]!
-        if (isIntentionalOverlay(b)) continue
         if (a.containerId === b.id || b.containerId === a.id) continue
         if (a.containerId !== b.containerId) continue
         const rb = rects.get(b.id)
@@ -215,11 +243,14 @@ export const checkTroikaContracts = (contracts: readonly TroikaComponentContract
   const byId = new Map<string, TroikaComponentContract>()
   for (const c of contracts) byId.set(c.id, c)
   const effectiveMinWidth = viewport.zoomFactor !== undefined && viewport.zoomFactor > 1 ? Math.min(viewport.minWidth, 1280 / viewport.zoomFactor) : viewport.minWidth
-  const constraints: LinearConstraint[] = []
+  const properties: LinearConstraint[] = []
   let assertions = 0
 
   for (const c of contracts) {
     assertions += 1
+    if (c.supportsReflow320 === false) {
+      properties.push(linearConstraint(`${c.id}_wcag_reflow`, lConst(c.guaranteeMaxWidth), "<=", lConst(effectiveMinWidth)))
+    }
     if (c.guaranteeMaxWidth > effectiveMinWidth && c.supportsReflow320 === false) {
       diagnostics.push({
         ruleId: "screenproof/wcag-reflow",
@@ -240,12 +271,15 @@ export const checkTroikaContracts = (contracts: readonly TroikaComponentContract
         counterexample: `W=${effectiveMinWidth}`,
       })
     }
-    constraints.push(linearConstraint(`${c.id}_reflow`, lConst(c.relyMinWidth), "<=", lVar("W")))
+    properties.push(linearConstraint(`${c.id}_reflow`, lConst(c.relyMinWidth), "<=", lVar("W")))
     if (c.parentId !== undefined) {
       const parent = byId.get(c.parentId)
       if (parent !== undefined) {
         assertions += 1
-        constraints.push(linearConstraint(`${c.id}_guarantee_in_parent`, lConst(c.guaranteeMaxWidth), "<=", lConst(parent.guaranteeMaxWidth)))
+        properties.push(linearConstraint(`${c.id}_guarantee_in_parent`, lConst(c.guaranteeMaxWidth), "<=", lConst(parent.guaranteeMaxWidth)))
+        if (parent.relyMaxWidth !== undefined) {
+          properties.push(linearConstraint(`${c.id}_rely_in_parent`, lConst(c.relyMinWidth), "<=", lConst(parent.relyMaxWidth)))
+        }
         if (c.guaranteeMaxWidth > parent.guaranteeMaxWidth) {
           diagnostics.push({
             ruleId: "screenproof/troika-guarantee-violation",
@@ -272,7 +306,8 @@ export const checkTroikaContracts = (contracts: readonly TroikaComponentContract
     name: "troika_reflow",
     logic: "QF_LRA",
     variables: [{ name: "W", min: effectiveMinWidth, max: viewport.maxWidth }],
-    constraints,
+    constraints: [],
+    properties,
   }
   const ok = diagnostics.length === 0
   return {

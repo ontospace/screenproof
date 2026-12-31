@@ -64,14 +64,43 @@ interface RollbackAdapter {
   readonly reload: (() => Promise<void>) | undefined
 }
 
-const defaultSelectorForAction = (actionKey: string): string => `[data-action="${actionKey}"], [data-onto-action="${actionKey}"]`
+const escapeCssAttrValue = (value: string): string => {
+  let out = ""
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    const ch = value[i] ?? ""
+    if (code === 0) out += "\\fffd "
+    else if (code <= 0x1f || code === 0x7f) out += `\\${code.toString(16)} `
+    else if (ch === "\\" || ch === '"') out += `\\${ch}`
+    else out += ch
+  }
+  return out
+}
+
+const defaultSelectorForAction = (actionKey: string): string => {
+  const escaped = escapeCssAttrValue(actionKey)
+  return `[data-action="${escaped}"], [data-onto-action="${escaped}"]`
+}
 
 const defaultListPresentActions = async (page: BrowserPageLike, actionKeys: readonly string[]): Promise<readonly string[]> =>
   page.evaluate<string[]>(
     `(() => {
       const keys = ${JSON.stringify(actionKeys)};
+      const escapeAttr = (value) => {
+        let out = "";
+        for (let i = 0; i < value.length; i += 1) {
+          const code = value.charCodeAt(i);
+          const ch = value[i];
+          if (code === 0) out += "\\\\fffd ";
+          else if (code <= 0x1f || code === 0x7f) out += "\\\\" + code.toString(16) + " ";
+          else if (ch === "\\\\" || ch === '"') out += "\\\\" + ch;
+          else out += ch;
+        }
+        return out;
+      };
       return keys.filter((k) => {
-        const el = document.querySelector('[data-action="' + k + '"], [data-onto-action="' + k + '"]');
+        const escaped = escapeAttr(k);
+        const el = document.querySelector('[data-action="' + escaped + '"], [data-onto-action="' + escaped + '"]');
         if (!el) return false;
         const style = getComputedStyle(el);
         return style.display !== "none" && style.visibility !== "hidden" && !el.disabled;
@@ -139,11 +168,28 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
 
   const doRollback = async (actionKey: string): Promise<void> => {
     if (activeRollbackMode === "blood-checkpoint" && rollback.restore !== undefined) {
-      try {
-        await rollback.restore()
-        restoreCount += 1
-      } catch (error) {
-        if (rollback.reload === undefined) throw error
+      let restored = false
+      let lastError: unknown
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await rollback.restore()
+          restoreCount += 1
+          restored = true
+          break
+        } catch (error) {
+          lastError = error
+          const msg = error instanceof Error ? error.message : String(error)
+          if (attempt < 3 && /in flight|pending work|idle document/i.test(msg)) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, 25 * (attempt + 1))
+            })
+            continue
+          }
+          break
+        }
+      }
+      if (!restored) {
+        if (rollback.reload === undefined) throw lastError
         activeRollbackMode = "reload"
         await rollback.reload()
         restoreCount += 1

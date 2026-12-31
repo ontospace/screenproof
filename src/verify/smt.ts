@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Standalone z3 -in SMT-LIB2 runner with strict timeout, orphan prevention, vacuity check, and receipts.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync } from "node:fs"
+import { accessSync, constants, existsSync } from "node:fs"
+import { delimiter, join } from "node:path"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import type { VcCache } from "./cache"
 import { checkSmtVacuity } from "./vacuity"
@@ -65,16 +66,31 @@ const ensureExitHook = (): void => {
 /** Return the number of currently active `z3` child processes (used for leak tests). */
 export const getActiveSmtChildCount = (): number => activeChildren.size
 
-/** Resolve the `z3` executable path from explicit override, `Z3_PATH`, or `PATH`. */
+const findExecutableOnPath = (name: string): string | undefined => {
+  const pathEnv = process.env.PATH ?? ""
+  const exts = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""]
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir.length === 0) continue
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`)
+      try {
+        accessSync(candidate, constants.X_OK)
+        return candidate
+      } catch {
+        // Continue scanning PATH.
+      }
+    }
+  }
+  return undefined
+}
+
+/** Resolve the `z3` executable path from explicit override, `Z3_PATH`, or `PATH` without spawning `which`. */
 export const findZ3Binary = (explicit?: string): string | undefined => {
   if (explicit !== undefined && explicit.length > 0) return existsSync(explicit) ? explicit : undefined
   const envPath = process.env.Z3_PATH
   if (envPath !== undefined && envPath.length > 0 && existsSync(envPath)) return envPath
   if (cachedZ3Path !== undefined) return cachedZ3Path ?? undefined
-  const cmd = process.platform === "win32" ? "where" : "which"
-  const res = spawnSync(cmd, ["z3"], { encoding: "utf8" })
-  const hit = res.status === 0 ? res.stdout.trim().split(/\r?\n/)[0]?.trim() : undefined
-  cachedZ3Path = hit && hit.length > 0 ? hit : null
+  cachedZ3Path = findExecutableOnPath("z3") ?? null
   return cachedZ3Path ?? undefined
 }
 

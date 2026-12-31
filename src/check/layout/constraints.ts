@@ -32,6 +32,11 @@ export interface LinearConstraint {
   readonly description?: string
 }
 
+/** Logical proof obligation built from linear constraints (supports disjunctions such as pairwise non-overlap). */
+export type LinearObligation =
+  | { readonly kind: "atom"; readonly constraint: LinearConstraint }
+  | { readonly kind: "or"; readonly id: string; readonly clauses: readonly LinearConstraint[]; readonly description?: string }
+
 /** Complete `QF_LRA` layout specification consumable by both `z3` and `bayleaf`. */
 export interface LinearSpec {
   readonly name: string
@@ -39,6 +44,8 @@ export interface LinearSpec {
   readonly variables: readonly LinearVar[]
   readonly constraints: readonly LinearConstraint[]
   readonly property?: LinearConstraint
+  readonly properties?: readonly LinearConstraint[]
+  readonly obligations?: readonly LinearObligation[]
 }
 
 /** Canonical affine form: `constant + sum(coeff[v] * v)`. */
@@ -167,10 +174,21 @@ export const normalizeLinearExpr = (expr: LinearExpr): { readonly ok: true; read
   }
 }
 
+const collectObligationConstraints = (spec: LinearSpec): LinearConstraint[] => {
+  const out: LinearConstraint[] = []
+  if (spec.property !== undefined) out.push(spec.property)
+  if (spec.properties !== undefined) out.push(...spec.properties)
+  for (const ob of spec.obligations ?? []) {
+    if (ob.kind === "atom") out.push(ob.constraint)
+    else out.push(...ob.clauses)
+  }
+  return out
+}
+
 /** Validate every constraint and property in a `LinearSpec` against `QF_LRA`. */
 export const validateLinearSpec = (spec: LinearSpec): readonly RuleDiagnostic[] => {
   const diagnostics: RuleDiagnostic[] = []
-  const items = spec.property !== undefined ? [...spec.constraints, spec.property] : spec.constraints
+  const items = [...spec.constraints, ...collectObligationConstraints(spec)]
   for (const c of items) {
     const l = normalizeLinearExpr(c.lhs)
     if (!l.ok) {
@@ -196,14 +214,33 @@ export const validateLinearSpec = (spec: LinearSpec): readonly RuleDiagnostic[] 
   return diagnostics
 }
 
+const formatPositiveDecimal = (n: number): string => {
+  if (n === 0) return "0.0"
+  if (Number.isInteger(n) && Math.abs(n) < 1e21) return `${n}.0`
+  const s = String(n)
+  if (!/[eE]/.test(s)) return s.includes(".") ? s : `${s}.0`
+  const match = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s)
+  if (match === null) return s
+  const intPart = match[1]!
+  const fracPart = match[2] ?? ""
+  const exp = Number(match[3]!)
+  const digits = intPart + fracPart
+  const dotPos = intPart.length + exp
+  if (dotPos <= 0) return `0.${"0".repeat(-dotPos)}${digits}`
+  if (dotPos >= digits.length) return `${digits}${"0".repeat(dotPos - digits.length)}.0`
+  return `${digits.slice(0, dotPos)}.${digits.slice(dotPos)}`
+}
+
 const formatRealSmt2 = (n: number): string => {
-  if (n < 0) return `(- ${formatRealSmt2(-n)})`
-  return Number.isInteger(n) ? `${n}.0` : String(n)
+  if (n === 0) return "0.0"
+  if (n < 0) return `(- ${formatPositiveDecimal(-n)})`
+  return formatPositiveDecimal(n)
 }
 
 const formatRealDafny = (n: number): string => {
-  if (n < 0) return `(${formatRealDafny(-n)} * -1.0)`
-  return Number.isInteger(n) ? `${n}.0` : String(n)
+  if (n === 0) return "0.0"
+  if (n < 0) return `(${formatPositiveDecimal(-n)} * -1.0)`
+  return formatPositiveDecimal(n)
 }
 
 const sanitizeIdent = (raw: string): string => {
@@ -246,7 +283,7 @@ const assertLinear = (specName: string, c: LinearConstraint): { readonly lhs: Af
 
 /**
  * Emit a standalone SMT-LIB2 `QF_LRA` script for `z3`.
- * When `spec.property` is present, its negation is asserted so `unsat` proves the property holds for all variable assignments.
+ * When proof obligations (`property`/`properties`/`obligations`) are present, their negated conjunction is asserted so `unsat` proves all obligations hold for all assignments.
  */
 export const emitLayoutSmt2 = (spec: LinearSpec): string => {
   const lines: string[] = [`; Screenproof layout constraint spec: ${spec.name}`, "(set-logic QF_LRA)"]
@@ -261,10 +298,30 @@ export const emitLayoutSmt2 = (spec: LinearSpec): string => {
     lines.push(`; ${c.id}${c.description ? `: ${c.description}` : ""}`)
     lines.push(`(assert (${c.op} ${affineToSmt2(lhs)} ${affineToSmt2(rhs)}))`)
   }
-  if (spec.property !== undefined) {
-    const { lhs, rhs } = assertLinear(spec.name, spec.property)
-    lines.push(`; Refutation query for property ${spec.property.id}`)
-    lines.push(`(assert (not (${spec.property.op} ${affineToSmt2(lhs)} ${affineToSmt2(rhs)})))`)
+  const smtObligations: string[] = []
+  const pushAtom = (c: LinearConstraint): string => {
+    const { lhs, rhs } = assertLinear(spec.name, c)
+    return `(${c.op} ${affineToSmt2(lhs)} ${affineToSmt2(rhs)})`
+  }
+  if (spec.property !== undefined) smtObligations.push(pushAtom(spec.property))
+  for (const p of spec.properties ?? []) smtObligations.push(pushAtom(p))
+  for (const ob of spec.obligations ?? []) {
+    if (ob.kind === "atom") {
+      smtObligations.push(pushAtom(ob.constraint))
+    } else if (ob.clauses.length === 0) {
+      smtObligations.push("false")
+    } else if (ob.clauses.length === 1) {
+      smtObligations.push(pushAtom(ob.clauses[0]!))
+    } else {
+      smtObligations.push(`(or ${ob.clauses.map(pushAtom).join(" ")})`)
+    }
+  }
+  if (smtObligations.length === 1) {
+    lines.push(`; Refutation query for proof obligation`)
+    lines.push(`(assert (not ${smtObligations[0]!}))`)
+  } else if (smtObligations.length > 1) {
+    lines.push(`; Refutation query for ${smtObligations.length} proof obligations`)
+    lines.push(`(assert (not (and ${smtObligations.join(" ")})))`)
   }
   lines.push("(check-sat)", "(get-model)")
   return `${lines.join("\n")}\n`
@@ -284,14 +341,23 @@ export const emitLayoutDafny = (spec: LinearSpec): string => {
     const { lhs, rhs } = assertLinear(spec.name, c)
     requires.push(`  requires ${affineToDafny(lhs)} ${dafnyOp(c.op)} ${affineToDafny(rhs)}`)
   }
-  const ensures =
-    spec.property !== undefined
-      ? (() => {
-          const { lhs, rhs } = assertLinear(spec.name, spec.property)
-          return `  ensures ${affineToDafny(lhs)} ${dafnyOp(spec.property.op)} ${affineToDafny(rhs)}`
-        })()
-      : "  ensures true"
-  return [`// Screenproof layout proof spec: ${spec.name}`, `lemma Layout_${modName}(${params})`, ...requires, ensures, "{", "}", ""].join("\n")
+  const ensures: string[] = []
+  const formatDafnyAtom = (c: LinearConstraint): string => {
+    const { lhs, rhs } = assertLinear(spec.name, c)
+    return `${affineToDafny(lhs)} ${dafnyOp(c.op)} ${affineToDafny(rhs)}`
+  }
+  if (spec.property !== undefined) ensures.push(`  ensures ${formatDafnyAtom(spec.property)}`)
+  for (const p of spec.properties ?? []) ensures.push(`  ensures ${formatDafnyAtom(p)}`)
+  for (const ob of spec.obligations ?? []) {
+    if (ob.kind === "atom") {
+      ensures.push(`  ensures ${formatDafnyAtom(ob.constraint)}`)
+    } else if (ob.clauses.length === 0) {
+      ensures.push("  ensures false")
+    } else {
+      ensures.push(`  ensures ${ob.clauses.map((c) => `(${formatDafnyAtom(c)})`).join(" || ")}`)
+    }
+  }
+  return [`// Screenproof layout proof spec: ${spec.name}`, `lemma Layout_${modName}(${params})`, ...requires, ...ensures, "{", "}", ""].join("\n")
 }
 
 /** Evaluate a linear expression at a concrete variable assignment. */

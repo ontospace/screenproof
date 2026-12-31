@@ -225,6 +225,30 @@ export const verifySanitizer = (spec: SanitizerSpec): SanitizerReport => {
     }
   }
 
+  // 1b. Symbolic printable ASCII completeness check for allowedOutputChars
+  if (spec.allowedOutputChars !== undefined) {
+    const allowed = new Set(spec.allowedOutputChars)
+    for (let code = 32; code <= 126; code += 1) {
+      const ch = String.fromCharCode(code)
+      if (allowed.has(ch)) continue
+      const out = applyTransducer(spec, ch)
+      for (const outCh of out) {
+        if (!allowed.has(outCh)) {
+          pushUnique({
+            code: "disallowed-output-char",
+            severity: "error",
+            message: isCoveredByRule(spec, ch)
+              ? `Sanitizer "${spec.name}" rewrites disallowed character ${JSON.stringify(ch)} to output containing disallowed character ${JSON.stringify(outCh)}.`
+              : `Sanitizer "${spec.name}" passes through disallowed character ${JSON.stringify(ch)} outside declared allowlist.`,
+            witness: ch,
+            output: out,
+          })
+          break
+        }
+      }
+    }
+  }
+
   // 2. Symbolic rewrite-target output check (∀rule r. check(r.to))
   for (const r of spec.rules) {
     const localFindings: SanitizerFinding[] = []

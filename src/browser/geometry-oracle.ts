@@ -68,19 +68,27 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     if (!m) return null;
     return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
   };
+  const colorCache = new Map();
   const parseCssColor = (raw) => {
     if (!raw || raw === "transparent" || raw === "inherit" || raw === "initial") return null;
-    if (!ctx) return fallbackRgb(raw);
-    try {
-      ctx.clearRect(0, 0, 1, 1);
-      ctx.fillStyle = "#000000";
-      ctx.fillStyle = raw;
-      ctx.fillRect(0, 0, 1, 1);
-      const data = ctx.getImageData(0, 0, 1, 1).data;
-      return [data[0], data[1], data[2], data[3] / 255];
-    } catch {
-      return fallbackRgb(raw);
+    if (colorCache.has(raw)) return colorCache.get(raw);
+    let parsed = null;
+    if (!ctx) {
+      parsed = fallbackRgb(raw);
+    } else {
+      try {
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = "#000000";
+        ctx.fillStyle = raw;
+        ctx.fillRect(0, 0, 1, 1);
+        const data = ctx.getImageData(0, 0, 1, 1).data;
+        parsed = [data[0], data[1], data[2], data[3] / 255];
+      } catch {
+        parsed = fallbackRgb(raw);
+      }
     }
+    colorCache.set(raw, parsed);
+    return parsed;
   };
   const compositeOver = (fg, bg) => {
     const fa = fg[3], ba = bg[3], outA = fa + ba * (1 - fa);
@@ -99,19 +107,33 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     };
     return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2]);
   };
+  const bgCache = new WeakMap();
   const effectiveBg = (el) => {
-    const layers = [];
+    const chain = [];
     let cur = el;
+    let base = [255, 255, 255, 1];
     while (cur) {
+      if (bgCache.has(cur)) {
+        base = bgCache.get(cur);
+        break;
+      }
       const bg = parseCssColor(getComputedStyle(cur).backgroundColor);
-      if (bg && bg[3] > 0.01) {
-        layers.push(bg);
-        if (bg[3] >= 0.99) break;
+      chain.push([cur, bg]);
+      if (bg && bg[3] >= 0.99) {
+        base = bg;
+        chain.pop();
+        bgCache.set(cur, base);
+        break;
       }
       cur = cur.parentElement;
     }
-    let acc = [255, 255, 255, 1];
-    for (let i = layers.length - 1; i >= 0; i -= 1) acc = compositeOver(layers[i], acc);
+    let acc = base;
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const node = chain[i][0];
+      const bg = chain[i][1];
+      if (bg && bg[3] > 0.01) acc = compositeOver(bg, acc);
+      bgCache.set(node, acc);
+    }
     return acc;
   };
   const ratio = (fg, bg) => {
@@ -119,21 +141,14 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   };
   const savedX = window.scrollX, savedY = window.scrollY;
-  const controls = [];
+  const measured = [];
   const els = document.querySelectorAll('button, a[href], input, select, textarea, [role="button"]');
+  // Pass 1: collect all document-relative rects and styles before any scrollIntoView mutations.
   els.forEach((el, idx) => {
     const style = getComputedStyle(el);
     if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return;
     const initialRect = el.getBoundingClientRect();
     if (initialRect.width <= 0 || initialRect.height <= 0) return;
-    if (${scrollIntoView ? "true" : "false"} && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "center", inline: "center" });
-    }
-    const rect = el.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
-    const inViewport = cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
-    const hit = inViewport ? document.elementFromPoint(cx, cy) : null;
-    const occluded = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
     const bg = effectiveBg(el);
     const rawFg = parseCssColor(style.color) || [0, 0, 0, 1];
     const fg = rawFg[3] < 0.99 ? compositeOver(rawFg, bg) : rawFg;
@@ -142,14 +157,15 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && weight >= 700);
     const hundredths = Math.floor(ratio(fg, bg) * 100);
     const id = el.getAttribute("data-onto-action") || el.getAttribute("data-action") || el.id || (el.tagName.toLowerCase() + "[" + idx + "]");
-    controls.push({
+    measured.push({
+      el,
       selector: id,
       label: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 60),
-      x: Math.round(initialRect.left * 100) / 100,
-      y: Math.round(initialRect.top * 100) / 100,
+      docX: Math.round((initialRect.left + savedX) * 100) / 100,
+      docY: Math.round((initialRect.top + savedY) * 100) / 100,
       width: Math.round(initialRect.width * 100) / 100,
       height: Math.round(initialRect.height * 100) / 100,
-      occluded,
+      initialRect,
       contrastRatio: hundredths / 100,
       contrastRatioHundredths: hundredths,
       isLargeText,
@@ -157,7 +173,41 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
       backgroundCss: style.backgroundColor,
     });
   });
-  if (${scrollIntoView ? "true" : "false"} && typeof window.scrollTo === "function") window.scrollTo(savedX, savedY);
+  // Pass 2: run occlusion hit-tests, scrolling only controls whose center lies outside the viewport.
+  const controls = [];
+  let didScroll = false;
+  for (let i = 0; i < measured.length; i += 1) {
+    const item = measured[i];
+    const el = item.el;
+    let rect = didScroll ? el.getBoundingClientRect() : item.initialRect;
+    let cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+    let inViewport = cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
+    if (!inViewport && ${scrollIntoView ? "true" : "false"} && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "center", inline: "center" });
+      didScroll = true;
+      rect = el.getBoundingClientRect();
+      cx = rect.left + rect.width / 2;
+      cy = rect.top + rect.height / 2;
+      inViewport = cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight;
+    }
+    const hit = inViewport ? document.elementFromPoint(cx, cy) : null;
+    const occluded = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+    controls.push({
+      selector: item.selector,
+      label: item.label,
+      x: item.docX,
+      y: item.docY,
+      width: item.width,
+      height: item.height,
+      occluded,
+      contrastRatio: item.contrastRatio,
+      contrastRatioHundredths: item.contrastRatioHundredths,
+      isLargeText: item.isLargeText,
+      foregroundCss: item.foregroundCss,
+      backgroundCss: item.backgroundCss,
+    });
+  }
+  if (didScroll && typeof window.scrollTo === "function") window.scrollTo(savedX, savedY);
   return {
     viewportWidth: window.innerWidth,
     scrollWidth: document.documentElement.scrollWidth,

@@ -1,4 +1,5 @@
 // lemmascript-exempt(io-adapter): P11 Deep Idiomatic React component and whole-tree verifier entrypoints.
+import type { VcCache } from "../cache"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { checkAsyncAndStrictMode, checkBatchedLostUpdates, checkDependencySoundness, checkEffectTermination, checkHookInvariance, checkRefsAndSyncStore } from "./checks"
 import { lowerReactModule } from "./lower"
@@ -30,13 +31,14 @@ const DEFAULT_REACT_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 
-const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVerifyOptions): Promise<ReactVerificationReport> => {
+const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVerifyOptions & { readonly cache?: VcCache }): Promise<ReactVerificationReport> => {
   const findings: ReactFinding[] = []
   const receipts: EngineReceipt[] = []
   findings.push(...checkHookInvariance(comp))
   const batchRes = await checkBatchedLostUpdates(comp, {
     ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
   })
   findings.push(...batchRes.findings)
   receipts.push(...batchRes.receipts)
@@ -46,6 +48,7 @@ const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVe
     ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.maxBmcDepth !== undefined ? { maxBmcDepth: opts.maxBmcDepth } : {}),
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
   })
   findings.push(...termRes.findings)
   receipts.push(...termRes.receipts)
@@ -88,8 +91,11 @@ const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVe
  * Verify a single React `.tsx` component against the P11 closed abstract effect algebra.
  * Lowers hooks, async CPS points, refs, sync stores, and effect termination obligations.
  */
-export const verifyReactComponent = async (source: string, opts: ReactVerifyOptions = {}): Promise<ReactVerificationReport> => {
-  const lowered = await lowerReactModule(source, opts.fileName ?? "component.tsx", opts.hookSummaries ?? {})
+export const verifyReactComponent = async (
+  source: string,
+  opts: ReactVerifyOptions & { readonly cache?: VcCache; readonly sourceFile?: import("typescript").SourceFile } = {}
+): Promise<ReactVerificationReport> => {
+  const lowered = await lowerReactModule(source, opts.fileName ?? "component.tsx", opts.hookSummaries ?? {}, opts.sourceFile)
   if (lowered.unsupported.length > 0 || lowered.components.length === 0) {
     const reason = lowered.unsupported[0] ?? "No React component found in source"
     return {
@@ -120,7 +126,7 @@ export const verifyReactComponent = async (source: string, opts: ReactVerifyOpti
  * Verify a composed tree of React components for Provider dominance, parent `key` composition,
  * dynamic `children`/`React.lazy` boundary honesty (`oracle-checked`), and per-component P11 proofs.
  */
-export const verifyReactTree = async (opts: ReactTreeOptions): Promise<ReactTreeReport> => {
+export const verifyReactTree = async (opts: ReactTreeOptions & { readonly cache?: VcCache }): Promise<ReactTreeReport> => {
   const byName = new Map<string, LoweredReactComponent>()
   const reports: ReactVerificationReport[] = []
   const treeFindings: ReactFinding[] = []
@@ -136,6 +142,7 @@ export const verifyReactTree = async (opts: ReactTreeOptions): Promise<ReactTree
           ...(opts.hookSummaries !== undefined ? { hookSummaries: opts.hookSummaries } : {}),
           ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
         })
       )
     }

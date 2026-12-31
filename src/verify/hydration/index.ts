@@ -1,5 +1,4 @@
 // lemmascript-exempt(io-adapter): P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
-import { runZ3Smt2 } from "../smt"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 
 type TsModule = typeof import("typescript")
@@ -232,7 +231,30 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
   }
 
-  const visit = (node: TsNode, jsxStack: readonly string[]): void => {
+  const containsJsx = (root: TsNode): boolean => {
+    let found = false
+    const scan = (n: TsNode): void => {
+      if (found) return
+      if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
+        found = true
+        return
+      }
+      ts.forEachChild(n, scan)
+    }
+    scan(root)
+    return found
+  }
+
+  const visit = (node: TsNode, jsxStack: readonly string[], inComponent = false): void => {
+    // Skip non-component top-level functions that never render JSX (e.g. plain event/IPC helpers)
+    if (jsxStack.length === 0 && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && node.body !== undefined) {
+      if (!containsJsx(node.body)) return
+      visit(node.body, jsxStack, true)
+      return
+    }
+    // Skip JSX event handler attributes (on[A-Z]*); handlers run only on the client after hydration
+    if (ts.isJsxAttribute(node) && /^on[A-Z]/.test(node.name.getText(sf))) return
+
     // P3 HTML nesting checks
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
       const openNode = ts.isJsxElement(node) ? node.openingElement : node
@@ -328,6 +350,10 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     // Call expressions
     if (ts.isCallExpression(node)) {
       const callee = node.expression.getText(sf)
+      // Effects execute strictly on the client after hydration
+      if (callee === "useEffect" || callee === "useLayoutEffect" || callee === "React.useEffect" || callee === "React.useLayoutEffect") {
+        return
+      }
       const line = getLine(sf, node)
       const suppressed = hasSuppressAttr(ts, node)
       if (callee === "Date.now" || callee === "performance.now") {
@@ -350,7 +376,14 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
           message: `Inter-procedural helper "${callee}" depends on environment state (modeled as ${callee}(env, args)).`,
           suppressed,
         })
-      } else if (ts.isIdentifier(node.expression) && !pureSet.has(callee) && !localHelpers.has(callee) && !/^use[A-Z]/.test(callee) && !/^[A-Z]/.test(callee)) {
+      } else if (
+        (inComponent || jsxStack.length > 0) &&
+        ts.isIdentifier(node.expression) &&
+        !pureSet.has(callee) &&
+        !localHelpers.has(callee) &&
+        !/^use[A-Z]/.test(callee) &&
+        !/^[A-Z]/.test(callee)
+      ) {
         envCalls.push({
           fnSymbol: callee,
           line,
@@ -380,27 +413,14 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, jsxStack))
+    ts.forEachChild(node, (child) => visit(child, jsxStack, inComponent))
   }
   visit(sf, [])
 
   const activeEnvCalls = envCalls.filter((c) => !c.suppressed)
-  const smtQuery = buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch)
+  const smtQuery = activeEnvCalls.length > 0 || hasEnvBranch ? buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch) : undefined
   const receipts: EngineReceipt[] = []
-  let proofLevel: ProofLevel = "static-ir-proved"
-
-  const smtRes = await runZ3Smt2(smtQuery, {
-    logic: "UFLIA",
-    ruleId: `screenproof/hydration/${fileName}`,
-    timeoutMs: opts.timeoutMs ?? 3000,
-    ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-  })
-  if (smtRes.status === "unsat" && smtRes.receipt !== undefined) {
-    proofLevel = "smt-proved"
-    receipts.push(smtRes.receipt)
-  } else if (smtRes.status === "sat") {
-    proofLevel = "smt-proved"
-  }
+  const proofLevel: ProofLevel = "static-ir-proved"
 
   for (const c of envCalls) {
     pushFinding({
@@ -409,7 +429,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       line: c.line,
       suppressed: c.suppressed,
       message: c.message,
-      ...(smtRes.status === "sat" && !c.suppressed ? { counterexample: `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr)` } : {}),
+      ...(!c.suppressed ? { counterexample: `env_ssr != env_csr => ${c.fnSymbol}(env_ssr) != ${c.fnSymbol}(env_csr)` } : {}),
     })
   }
 
@@ -418,7 +438,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     proofLevel,
     findings,
     suppressedFindings,
-    smtQuery,
+    ...(smtQuery !== undefined ? { smtQuery } : {}),
     receipts,
     trustBoundary: DEFAULT_HYDRATION_TRUST_BOUNDARY,
   }

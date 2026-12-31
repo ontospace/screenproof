@@ -1,13 +1,14 @@
 // lemmascript-exempt(io-adapter): Dual Bayleaf runner supporting native bayleaf CLI and Node-22-safe @ontoapp/bayleaf WASM + z3.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, delimiter, dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import type { VcCache } from "./cache"
-import { runZ3Smt2 } from "./smt"
+import { runPool } from "./pool"
+import { getZ3Version, runZ3Smt2 } from "./smt"
 import { checkDafnyVacuity } from "./vacuity"
 
 export type BayleafBackend = "auto" | "native" | "wasm"
@@ -94,14 +95,31 @@ const ensureExitHook = (): void => {
 /** Return the number of currently active native `bayleaf` child processes. */
 export const getActiveBayleafChildCount = (): number => activeChildren.size
 
+const findExecutableOnPath = (name: string): string | undefined => {
+  const pathEnv = process.env.PATH ?? ""
+  const exts = process.platform === "win32" ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";") : [""]
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir.length === 0) continue
+    for (const ext of exts) {
+      const candidate = join(dir, `${name}${ext}`)
+      try {
+        accessSync(candidate, constants.X_OK)
+        return candidate
+      } catch {
+        /* try next PATH entry */
+      }
+    }
+  }
+  return undefined
+}
+
 /** Resolve the native `bayleaf` executable path from explicit override, `BAYLEAF_PATH`, or `PATH`. */
 export const findBayleafBinary = (explicit?: string): string | undefined => {
   if (explicit !== undefined && explicit.length > 0) return existsSync(explicit) ? explicit : undefined
   const envPath = process.env.BAYLEAF_PATH
   if (envPath !== undefined && envPath.length > 0 && existsSync(envPath)) return envPath
   if (cachedNativePath !== undefined) return cachedNativePath ?? undefined
-  const res = spawnSync(process.platform === "win32" ? "where" : "which", ["bayleaf"], { encoding: "utf8" })
-  const hit = res.status === 0 ? res.stdout.trim().split(/\r?\n/)[0]?.trim() : undefined
+  const hit = findExecutableOnPath("bayleaf")
   cachedNativePath = hit && hit.length > 0 ? hit : null
   return cachedNativePath ?? undefined
 }
@@ -220,7 +238,7 @@ const summarizeMembers = (members: readonly BayleafMemberOutcome[], exitOk: bool
   if (members.some((m) => m.outcome === "Errors")) return "sat"
   if (members.length > 0 && members.every((m) => m.outcome === "Correct") && exitOk) return "verified"
   if (members.some((m) => m.outcome === "Inconclusive")) return "unknown"
-  return exitOk ? "verified" : "unknown"
+  return "unknown"
 }
 
 const runNativeBayleaf = async (bin: string, dfySource: string, opts: BayleafRunOptions): Promise<BayleafRunResult> => {
@@ -274,8 +292,13 @@ const runNativeBayleaf = async (bin: string, dfySource: string, opts: BayleafRun
         solverVersionTag,
       }
     }
-    if (run.code === 0 && /0 errors/.test(run.stdout))
-      return { status: "verified", backendUsed: "native", members: [], durationMs: Date.now() - startedAt, assertionCount: 0, solverVersionTag }
+    if (run.code === 0) {
+      const m = /(\d+)\s+verified,\s*0\s+errors/.exec(run.stdout)
+      const count = m?.[1] !== undefined ? Number(m[1]) : 0
+      if (count > 0) {
+        return { status: "verified", backendUsed: "native", members: [], durationMs: Date.now() - startedAt, assertionCount: count, solverVersionTag }
+      }
+    }
     const combined = `${run.stderr}\n${run.stdout}`.trim()
     const isSat = /could not be proved|Counterexample:/i.test(combined)
     return {
@@ -328,28 +351,43 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
       solverVersionTag,
     }
   }
+  const vcResults = await runPool(
+    vcs,
+    async (vc, _idx, signal): Promise<{ readonly outcome?: BayleafMemberOutcome; readonly unavailable?: boolean; readonly ce?: string }> => {
+      if (vc.proved_by_fast_path) {
+        return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
+      }
+      const baseQuery = vc.uses_shared ? `${sharedPreamble}\n${vc.smt2}` : vc.smt2
+      const withModel = baseQuery.includes("(get-model)") ? baseQuery : `${baseQuery.trimEnd()}\n(get-model)\n`
+      let res = await runZ3Smt2(withModel, { logic: "ALL", timeoutMs, seed: opts.seed ?? 0, z3Path: opts.z3Path, cache: opts.cache, signal, skipVacuityCheck: true })
+      if (res.status === "unknown" && withModel.includes("(set-option :smt.mbqi false)")) {
+        const retry = await runZ3Smt2(withModel.replace("(set-option :smt.mbqi false)", "(set-option :smt.mbqi true)"), {
+          logic: "ALL",
+          timeoutMs,
+          seed: opts.seed ?? 0,
+          z3Path: opts.z3Path,
+          cache: opts.cache,
+          signal,
+          skipVacuityCheck: true,
+        })
+        if (retry.status !== "unknown") res = retry
+      }
+      if (res.status === "unavailable") return { unavailable: true }
+      if (res.status === "unsat") return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
+      if (res.status === "sat") {
+        const ce = res.model ? await formatCounterexample(res.model) : undefined
+        return { outcome: { name: vc.member, kind: vc.kind, outcome: "Errors", ...(ce !== undefined ? { counterexample: ce } : {}) }, ...(ce !== undefined ? { ce } : {}) }
+      }
+      return { outcome: { name: vc.member, kind: vc.kind, outcome: res.status === "timeout" ? "TimedOut" : "Inconclusive" } }
+    },
+    { signal: opts.signal }
+  )
   const members: BayleafMemberOutcome[] = []
   let firstCe: string | undefined
-  for (const vc of vcs) {
-    if (vc.proved_by_fast_path) {
-      members.push({ name: vc.member, kind: vc.kind, outcome: "Correct" })
-      continue
-    }
-    const baseQuery = vc.uses_shared ? `${sharedPreamble}\n${vc.smt2}` : vc.smt2
-    const withModel = baseQuery.includes("(get-model)") ? baseQuery : `${baseQuery.trimEnd()}\n(get-model)\n`
-    let res = await runZ3Smt2(withModel, { logic: "ALL", timeoutMs, seed: opts.seed ?? 0, z3Path: opts.z3Path, signal: opts.signal, skipVacuityCheck: true })
-    if (res.status === "unknown" && withModel.includes("(set-option :smt.mbqi false)")) {
-      const retry = await runZ3Smt2(withModel.replace("(set-option :smt.mbqi false)", "(set-option :smt.mbqi true)"), {
-        logic: "ALL",
-        timeoutMs,
-        seed: opts.seed ?? 0,
-        z3Path: opts.z3Path,
-        signal: opts.signal,
-        skipVacuityCheck: true,
-      })
-      if (retry.status !== "unknown") res = retry
-    }
-    if (res.status === "unavailable")
+  for (const r of vcResults) {
+    if (r.outcome !== undefined) members.push(r.outcome)
+    if (firstCe === undefined && r.ce !== undefined) firstCe = r.ce
+    if (r.unavailable) {
       return {
         status: "unavailable",
         backendUsed: "wasm",
@@ -359,12 +397,7 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
         assertionCount: members.length,
         solverVersionTag,
       }
-    if (res.status === "unsat") members.push({ name: vc.member, kind: vc.kind, outcome: "Correct" })
-    else if (res.status === "sat") {
-      const ce = res.model ? await formatCounterexample(res.model) : undefined
-      if (firstCe === undefined && ce !== undefined) firstCe = ce
-      members.push({ name: vc.member, kind: vc.kind, outcome: "Errors", ...(ce !== undefined ? { counterexample: ce } : {}) })
-    } else members.push({ name: vc.member, kind: vc.kind, outcome: res.status === "timeout" ? "TimedOut" : "Inconclusive" })
+    }
   }
   const status = summarizeMembers(members, true)
   return {
@@ -401,11 +434,19 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
       solverVersionTag: "vacuity-guard",
     }
   const nativeBin = backend === "wasm" ? undefined : findBayleafBinary(opts.bayleafPath)
-  const chosenTag = nativeBin !== undefined ? getBayleafVersion(opts.bayleafPath) : "bayleaf-wasm"
+  let chosenTag: string
+  if (nativeBin !== undefined) {
+    chosenTag = getBayleafVersion(opts.bayleafPath)
+  } else {
+    const wasm = await loadBayleafWasm()
+    const wasmVer = wasm !== undefined ? wasm.version() : "unavailable"
+    const z3Ver = getZ3Version(opts.z3Path)
+    chosenTag = `bayleaf-wasm-${wasmVer}+z3-${z3Ver}`
+  }
   const cacheKey = { solverVersionTag: chosenTag, logic: "DAFNY", timeoutMs, seed, queryDigest }
   const cached = opts.cache?.get(cacheKey)
   if (cached !== undefined && (cached.status === "verified" || cached.status === "sat" || cached.status === "unknown" || cached.status === "timeout")) {
-    const assertionCount = Math.max(cached.assertionCount ?? 0, vacuity.assertionCount)
+    const assertionCount = cached.assertionCount ?? 0
     const receipt =
       cached.status === "verified" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "bayleaf", status: "verified", queryDigest, assertionCount }) : undefined
     return {
@@ -439,10 +480,10 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
       status: res.status,
       ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
       ...(res.reason !== undefined ? { reason: res.reason } : {}),
-      assertionCount: Math.max(res.assertionCount, vacuity.assertionCount),
+      assertionCount: res.assertionCount,
       ...(res.backendUsed !== undefined ? { backend: res.backendUsed } : {}),
     })
-  const assertionCount = Math.max(res.assertionCount, vacuity.assertionCount)
+  const assertionCount = res.assertionCount
   const receipt = res.status === "verified" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "bayleaf", status: "verified", queryDigest, assertionCount }) : undefined
   return { ...res, assertionCount, ...(receipt !== undefined ? { receipt } : {}), cached: false }
 }

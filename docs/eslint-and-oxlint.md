@@ -1,6 +1,6 @@
 # ESLint and Oxlint
 
-Use `@ontoapp/screenproof/eslint` to run Screenproof lint rules inside your existing ESLint 9 flat config or Oxlint setup. It doesn't import `eslint` or `oxlint` at runtime, so install only the linter you use.
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` alone does **not** run Screenproof's formal verification engines (`screenproof check`, `screenproof prove`, or `screenproof crawl`). It runs fast, syntax-local rules inside your existing ESLint 9 flat config or Oxlint setup so you get immediate editor feedback. It doesn't import `eslint` or `oxlint` at runtime, so install only the linter you use.
 
 ## Oxlint setup
 
@@ -50,6 +50,6 @@ Three flat configs are exported under `configs`:
 
 ## Running with `screenproof check`
 
-`screenproof check` doesn't run ESLint or Oxlint internally. It notes whether the lint preset is configured under `receipt.trustBoundary`. Run `eslint` or `oxlint` as a separate step in CI alongside `screenproof check`.
+`screenproof check` doesn't run ESLint or Oxlint internally, and ESLint/Oxlint doesn't run `screenproof check`, `screenproof prove`, or `screenproof crawl`. Pair them in CI so you get both fast syntax hygiene and solver/automata/model-checking proofs. `screenproof check` notes whether `@ontoapp/screenproof/eslint` is configured under `receipt.trustBoundary`.
 
 See [CI and release](./ci-and-release.md) and [Proof levels](./proof-levels.md).

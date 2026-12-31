@@ -69,6 +69,7 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
   }
   if (s.startsWith("#")) {
     const hex = s.slice(1)
+    if (!/^[0-9a-f]+$/i.test(hex)) return { ok: false, reason: `invalid hex color '${input}'` }
     if (hex.length === 3 || hex.length === 4) {
       const r = Number.parseInt(hex[0]! + hex[0]!, 16) / 255
       const g = Number.parseInt(hex[1]! + hex[1]!, 16) / 255
@@ -92,11 +93,15 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
     if (parts.length < 3 || parts.length > 4) return { ok: false, reason: `invalid rgb/rgba syntax '${input}'` }
-    const nums = parts.map((p) => (p.endsWith("%") ? Number.parseFloat(p) / 100 : Number.parseFloat(p)))
+    const nums = parts.map((p, idx) => {
+      const n = Number.parseFloat(p)
+      if (p.endsWith("%")) return n / 100
+      return idx < 3 ? n / 255 : n
+    })
     if (nums.some((n) => !Number.isFinite(n))) return { ok: false, reason: `non-numeric channel in '${input}'` }
-    const r = nums[0]! > 1 ? nums[0]! / 255 : nums[0]!
-    const g = nums[1]! > 1 ? nums[1]! / 255 : nums[1]!
-    const b = nums[2]! > 1 ? nums[2]! / 255 : nums[2]!
+    const r = nums[0]!
+    const g = nums[1]!
+    const b = nums[2]!
     const a = nums[3] ?? 1
     return {
       ok: true,
@@ -246,15 +251,18 @@ export const checkContrast = (input: {
     })
     return { status: "inconclusive", ratio, ...(apcaLc !== undefined ? { apcaLc } : {}), diagnostics }
   }
-  if (input.minApcaLc !== undefined && apcaLc !== undefined && Math.max(Math.abs(apcaLc.lo), Math.abs(apcaLc.hi)) < input.minApcaLc) {
-    diagnostics.push({
-      ruleId: "screenproof/color-apca",
-      severity: "error",
-      location: input.id,
-      message: `Opt-in APCA Lc interval [${apcaLc.lo.toFixed(1)}, ${apcaLc.hi.toFixed(1)}] below |${input.minApcaLc}|.`,
-      proofLevel: "interval-proved",
-    })
-    return { status: "failed", ratio, apcaLc, diagnostics }
+  if (input.minApcaLc !== undefined && apcaLc !== undefined) {
+    const minAbsApcaLc = apcaLc.lo <= 0 && apcaLc.hi >= 0 ? 0 : Math.min(Math.abs(apcaLc.lo), Math.abs(apcaLc.hi))
+    if (minAbsApcaLc < input.minApcaLc) {
+      diagnostics.push({
+        ruleId: "screenproof/color-apca",
+        severity: "error",
+        location: input.id,
+        message: `Opt-in APCA Lc interval [${apcaLc.lo.toFixed(1)}, ${apcaLc.hi.toFixed(1)}] has worst-case |Lc|=${minAbsApcaLc.toFixed(1)} below |${input.minApcaLc}|.`,
+        proofLevel: "interval-proved",
+      })
+      return { status: "failed", ratio, apcaLc, diagnostics }
+    }
   }
 
   return {

@@ -64,6 +64,7 @@ export interface HirComponentSkeleton {
 export interface HirMachineInfo {
   readonly stateTypeName: string
   readonly messageTypeName?: string
+  readonly messageType?: HirType
   readonly initName: string
   readonly updateName: string
   readonly invariantName: string
@@ -290,44 +291,66 @@ const lowerExpr = (ctx: LowerCtx, node: TsExpression): HirExpr => {
   return fail(ctx, node, `unsupported expression syntax '${ts.SyntaxKind[node.kind]}'`)
 }
 
-const lowerStmts = (ctx: LowerCtx, stmts: readonly TsStatement[]): HirExpr => {
+const lowerStmts = (ctx: LowerCtx, stmts: readonly TsStatement[], cont: readonly TsStatement[] = []): HirExpr => {
   const { ts } = ctx
   const [head, ...rest] = stmts
-  if (head === undefined) return { kind: "bool", value: true }
-  if (ts.isReturnStatement(head)) return head.expression ? lowerExpr(ctx, head.expression) : { kind: "bool", value: true }
+  if (head === undefined) {
+    if (cont.length > 0) return lowerStmts(ctx, cont, [])
+    return fail(ctx, ctx.sf, "missing return statement in verifiable function")
+  }
+  if (ts.isReturnStatement(head)) {
+    return head.expression ? lowerExpr(ctx, head.expression) : fail(ctx, head, "return statement without expression")
+  }
   if (ts.isVariableStatement(head)) {
     const decl = head.declarationList.declarations[0]
     if (decl === undefined || !ts.isIdentifier(decl.name) || decl.initializer === undefined) return fail(ctx, head, "unsupported variable declaration")
     const val = lowerExpr(ctx, decl.initializer)
-    return { kind: "let", name: bindSsa(ctx, decl.name.text), value: val, body: lowerStmts(ctx, rest) }
+    return { kind: "let", name: bindSsa(ctx, decl.name.text), value: val, body: lowerStmts(ctx, rest, cont) }
   }
   if (ts.isIfStatement(head)) {
     const cond = lowerExpr(ctx, head.expression)
+    const after = [...rest, ...cont]
     const saved = new Map(ctx.scope)
-    const thenExpr = ts.isBlock(head.thenStatement) ? lowerStmts(ctx, head.thenStatement.statements) : lowerStmts(ctx, [head.thenStatement])
+    const thenStmts = ts.isBlock(head.thenStatement) ? head.thenStatement.statements : [head.thenStatement]
+    const thenExpr = lowerStmts(ctx, thenStmts, after)
     ctx.scope = saved
-    const elseExpr = head.elseStatement
-      ? ts.isBlock(head.elseStatement)
-        ? lowerStmts(ctx, head.elseStatement.statements)
-        : lowerStmts(ctx, [head.elseStatement])
-      : lowerStmts(ctx, rest)
+    const elseExpr = head.elseStatement ? lowerStmts(ctx, ts.isBlock(head.elseStatement) ? head.elseStatement.statements : [head.elseStatement], after) : lowerStmts(ctx, after, [])
     ctx.scope = saved
     return { kind: "if", cond, thenExpr, elseExpr }
   }
   if (ts.isSwitchStatement(head)) {
     const disc = lowerExpr(ctx, head.expression)
+    const after = [...rest, ...cont]
     let acc: HirExpr | undefined
+    let fallthroughBody: HirExpr | undefined
     for (let i = head.caseBlock.clauses.length - 1; i >= 0; i -= 1) {
       const clause = head.caseBlock.clauses[i]!
       const saved = new Map(ctx.scope)
-      const body = lowerStmts(ctx, clause.statements)
+      let body: HirExpr
+      if (clause.statements.length === 0) {
+        body = fallthroughBody !== undefined ? fallthroughBody : fail(ctx, clause, "empty switch fallthrough clause")
+      } else {
+        const last = clause.statements[clause.statements.length - 1]!
+        if (ts.isBreakStatement(last)) {
+          body = lowerStmts(ctx, clause.statements.slice(0, -1), after)
+        } else {
+          body = lowerStmts(ctx, clause.statements, [])
+        }
+      }
       ctx.scope = saved
+      fallthroughBody = body
       acc = ts.isDefaultClause(clause)
         ? body
-        : { kind: "if", cond: { kind: "binop", op: "==", left: disc, right: lowerExpr(ctx, clause.expression) }, thenExpr: body, elseExpr: acc ?? { kind: "bool", value: false } }
+        : {
+            kind: "if",
+            cond: { kind: "binop", op: "==", left: disc, right: lowerExpr(ctx, clause.expression) },
+            thenExpr: body,
+            elseExpr: acc ?? fail(ctx, head, "non-exhaustive switch statement"),
+          }
     }
     return acc ?? fail(ctx, head, "empty switch statement")
   }
+  if (ts.isBreakStatement(head)) return lowerStmts(ctx, cont, [])
   if (ts.isTryStatement(head)) return fail(ctx, head, "unsupported try/catch statement")
   if (ts.isThrowStatement(head)) return fail(ctx, head, "unsupported throw statement")
   if (ts.isWhileStatement(head) || ts.isForStatement(head) || ts.isForOfStatement(head) || ts.isForInStatement(head)) return fail(ctx, head, "unsupported imperative loop")
@@ -384,13 +407,22 @@ const exprReturnsWrappedState = (expr: HirExpr): boolean => {
   return false
 }
 
-const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[]): HirMachineInfo | undefined => {
+const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[], unsupported: string[]): HirMachineInfo | undefined => {
   const initFn = fns.find((f) => f.exported && f.name === "init")
   const updateFn = fns.find((f) => f.exported && f.name === "update")
   const invFn = fns.find((f) => f.exported && f.name === "invariant")
   if (!initFn || !updateFn || !invFn) return undefined
+  if (updateFn.params.length < 2) {
+    unsupported.push("update function must declare at least 2 parameters (state, msg) for machine verification")
+    return undefined
+  }
+  const msgParamType = updateFn.params[1]!.type
+  if (msgParamType.kind === "unknown") {
+    unsupported.push("update message parameter type is unknown or unlowerable")
+    return undefined
+  }
   const stateTypeName = invFn.params[0]?.type.kind === "ref" ? invFn.params[0].type.name : initFn.returnType.kind === "ref" ? initFn.returnType.name : (types[0]?.name ?? "State")
-  const messageTypeName = updateFn.params[1]?.type.kind === "ref" ? updateFn.params[1].type.name : undefined
+  const messageTypeName = msgParamType.kind === "ref" ? msgParamType.name : undefined
   const updateWrapsState =
     exprReturnsWrappedState(updateFn.body) ||
     (updateFn.returnType.kind === "record"
@@ -399,6 +431,7 @@ const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[
   return {
     stateTypeName,
     ...(messageTypeName !== undefined ? { messageTypeName } : {}),
+    messageType: msgParamType,
     initName: initFn.name,
     updateName: updateFn.name,
     invariantName: invFn.name,
@@ -407,11 +440,11 @@ const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[
 }
 
 /** Lower a TypeScript/TSX source string into a fail-closed SSA-HIR module (zero `lsc` dependency). */
-export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts"): Promise<HirModule> => {
+export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts", sourceFile?: TsSourceFile): Promise<HirModule> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { file: fileName, types: [], functions: [], components: [], unsupported: ["TypeScript compiler package is not installed"] }
   const kind = fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
+  const sf = sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
   const ctx: LowerCtx = { ts, sf, unsupported: [], types: new Map(), ssaCounter: new Map(), scope: new Map() }
   const types: HirTypeDecl[] = []
   const functions: HirFunction[] = []
@@ -458,6 +491,6 @@ export const lowerTypeScriptToHir = async (source: string, fileName = "module.ts
       }
     } else if (ts.isClassDeclaration(stmt)) ctx.unsupported.push(`line ${lineOf(ctx, stmt)}: class declarations are not supported in HIR lowering`)
   }
-  const machine = detectMachine(types, functions)
+  const machine = detectMachine(types, functions, ctx.unsupported)
   return { file: fileName, types, functions, ...(machine !== undefined ? { machine } : {}), components, unsupported: ctx.unsupported }
 }

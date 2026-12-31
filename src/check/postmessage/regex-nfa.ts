@@ -133,8 +133,9 @@ const optFrag = (ctx: NfaBuilder, inner: Nfa): Nfa => {
   return { start, accept, edges: ctx.edges }
 }
 
-const escapeClass = (ch: string): CharRange[] => {
+const escapeClass = (ch: string): CharRange[] | string => {
   if (ch === "d") return [{ lo: 48, hi: 57 }]
+  if (ch === "D") return invertRanges([{ lo: 48, hi: 57 }])
   if (ch === "w")
     return [
       { lo: 48, hi: 57 },
@@ -142,24 +143,68 @@ const escapeClass = (ch: string): CharRange[] => {
       { lo: 95, hi: 95 },
       { lo: 97, hi: 122 },
     ]
+  if (ch === "W")
+    return invertRanges([
+      { lo: 48, hi: 57 },
+      { lo: 65, hi: 90 },
+      { lo: 95, hi: 95 },
+      { lo: 97, hi: 122 },
+    ])
   if (ch === "s") return [{ lo: 32, hi: 32 }]
+  if (ch === "S") return invertRanges([{ lo: 32, hi: 32 }])
+  if (ch === "n") return [{ lo: 10, hi: 10 }]
+  if (ch === "r") return [{ lo: 13, hi: 13 }]
+  if (ch === "t") return [{ lo: 9, hi: 9 }]
+  if (ch === "f") return [{ lo: 12, hi: 12 }]
+  if (ch === "v") return [{ lo: 11, hi: 11 }]
+  if (ch === "0") return [{ lo: 0, hi: 0 }]
+  if (/^[1-9]$/.test(ch)) return `unsupported backreference \\${ch}`
+  if (/^[A-Za-z]$/.test(ch)) return `unsupported escape \\${ch}`
   const code = ch.charCodeAt(0)
   return [{ lo: code, hi: code }]
+}
+
+const isHexDigit = (ch: string | undefined): boolean => ch !== undefined && /^[0-9a-fA-F]$/.test(ch)
+
+const isBareQuantifierStart = (src: string, pos: number): boolean => {
+  const ch = src[pos]
+  if (ch === "*" || ch === "+" || ch === "?") return true
+  if (ch === "{") return /^\{\d+(?:,\d*)?\}/.test(src.slice(pos))
+  return false
 }
 
 /** Parse a safe regular-language subset into an NFA fragment (no backreferences/lookaround). */
 export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok: true; readonly nfa: Nfa } | { readonly ok: false; readonly reason: string } => {
   let pos = 0
-  let anchorStart = false
-  let anchorEnd = false
-  let src = pattern
-  if (src.startsWith("^")) {
-    anchorStart = true
-    src = src.slice(1)
-  }
-  if (src.endsWith("$") && !src.endsWith("\\$")) {
-    anchorEnd = true
-    src = src.slice(0, -1)
+  const src = pattern
+
+  const parseEscapeAt = (): { readonly ranges: CharRange[]; readonly isSingleCode?: number } | string => {
+    const esc = src[pos]
+    if (esc === undefined) return "dangling escape"
+    if (esc === "x") {
+      const h = src.slice(pos + 1, pos + 3)
+      if (h.length !== 2 || !isHexDigit(h[0]) || !isHexDigit(h[1])) return "invalid \\xHH escape"
+      pos += 3
+      const code = Number.parseInt(h, 16)
+      return { ranges: [{ lo: code, hi: code }], isSingleCode: code }
+    }
+    if (esc === "u") {
+      const h = src.slice(pos + 1, pos + 5)
+      if (h.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(h)) return "invalid \\uHHHH escape"
+      pos += 5
+      const code = Number.parseInt(h, 16)
+      return { ranges: [{ lo: code, hi: code }], isSingleCode: code }
+    }
+    if (esc === "0" && pos + 1 < src.length && /^[0-9]$/.test(src[pos + 1]!)) {
+      return "unsupported octal escape"
+    }
+    const expanded = escapeClass(esc)
+    if (typeof expanded === "string") return expanded
+    pos += 1
+    if (esc === "d" || esc === "D" || esc === "w" || esc === "W" || esc === "s" || esc === "S") {
+      return { ranges: expanded }
+    }
+    return { ranges: expanded, isSingleCode: expanded[0]?.lo }
   }
 
   const parseCharClass = (): CharRange[] | string => {
@@ -174,24 +219,30 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
       let lo: number
       if (src[pos] === "\\") {
         pos += 1
-        const esc = src[pos]
-        if (esc === undefined) return "dangling escape in character class"
-        const expanded = escapeClass(esc)
-        if (expanded.length > 1 || esc === "d" || esc === "w" || esc === "s") {
-          for (const r of expanded) ranges.push(r)
-          pos += 1
+        const parsed = parseEscapeAt()
+        if (typeof parsed === "string") return parsed
+        if (parsed.isSingleCode === undefined) {
+          for (const r of parsed.ranges) ranges.push(r)
           continue
         }
-        lo = esc.charCodeAt(0)
-        pos += 1
+        lo = parsed.isSingleCode
       } else {
         lo = src.charCodeAt(pos)
         pos += 1
       }
       if (src[pos] === "-" && pos + 1 < src.length && src[pos + 1] !== "]") {
         pos += 1
-        const hi = src.charCodeAt(pos)
-        pos += 1
+        let hi: number
+        if (src[pos] === "\\") {
+          pos += 1
+          const parsedHi = parseEscapeAt()
+          if (typeof parsedHi === "string") return parsedHi
+          if (parsedHi.isSingleCode === undefined) return "character class range cannot end with class escape"
+          hi = parsedHi.isSingleCode
+        } else {
+          hi = src.charCodeAt(pos)
+          pos += 1
+        }
         ranges.push({ lo: Math.min(lo, hi), hi: Math.max(lo, hi) })
       } else {
         ranges.push({ lo, hi: lo })
@@ -204,16 +255,20 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
 
   const cloneByReplay = (startIdx: number, endIdx: number): Nfa | string => {
     const saved = pos
+    const limit = endIdx
     pos = startIdx
-    const savedSrc = src
-    src = savedSrc.slice(0, endIdx)
+    const savedLimit = replayLimit
+    replayLimit = limit
     const parsed = parseAtom()
     pos = saved
-    src = savedSrc
+    replayLimit = savedLimit
     return parsed
   }
 
+  let replayLimit = src.length
+
   const parseAtom = (): Nfa | string => {
+    if (pos >= replayLimit) return { start: ctx.newState(), accept: -1, edges: ctx.edges }
     const ch = src[pos]
     if (ch === undefined) return { start: ctx.newState(), accept: -1, edges: ctx.edges }
     if (ch === "(") {
@@ -223,7 +278,7 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
       } else if (src[pos] === "?") {
         return "unsupported regex group extension"
       }
-      const inner = parseAlternation()
+      const inner = parseAlternation(false)
       if (typeof inner === "string") return inner
       if (src[pos] !== ")") return "unterminated group"
       pos += 1
@@ -240,14 +295,18 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
     }
     if (ch === "\\") {
       pos += 1
-      const esc = src[pos]
-      if (esc === undefined) return "dangling escape"
-      pos += 1
-      return rangesFrag(ctx, escapeClass(esc))
+      const parsed = parseEscapeAt()
+      if (typeof parsed === "string") return parsed
+      return rangesFrag(ctx, parsed.ranges)
     }
+    if (isBareQuantifierStart(src, pos)) return `unexpected bare quantifier '${ch}'`
     if (ch === "^" || ch === "$") return "unsupported mid-pattern anchor"
     pos += 1
     return literalFrag(ctx, ch)
+  }
+
+  const consumeOptionalLazy = (): void => {
+    if (pos < replayLimit && src[pos] === "?") pos += 1
   }
 
   const parseQuantified = (): Nfa | string => {
@@ -255,17 +314,21 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
     const atom = parseAtom()
     if (typeof atom === "string") return atom
     const atomEnd = pos
+    if (pos >= replayLimit) return atom
     const q = src[pos]
     if (q === "*") {
       pos += 1
+      consumeOptionalLazy()
       return starFrag(ctx, atom)
     }
     if (q === "+") {
       pos += 1
+      consumeOptionalLazy()
       return plusFrag(ctx, atom)
     }
     if (q === "?") {
       pos += 1
+      consumeOptionalLazy()
       return optFrag(ctx, atom)
     }
     if (q === "{") {
@@ -277,8 +340,10 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
       const min = Number(match[1])
       const maxStr = match[2]
       const max = maxStr === undefined ? min : maxStr === "" ? null : Number(maxStr)
+      if (max !== null && max < min) return `invalid quantifier range {${body}}`
       if (min > 12 || (max !== null && max > 16)) return `quantifier too large {${body}}`
       pos = close + 1
+      consumeOptionalLazy()
       let acc: Nfa | undefined = min >= 1 ? atom : undefined
       for (let i = 1; i < min; i += 1) {
         const copy = cloneByReplay(atomStart, atomEnd)
@@ -306,46 +371,62 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
     return atom
   }
 
-  const parseSeq = (): Nfa | string => {
+  const parseSeq = (topLevel: boolean): Nfa | string => {
+    let branchAnchorStart = false
+    let branchAnchorEnd = false
+    if (topLevel && src[pos] === "^") {
+      branchAnchorStart = true
+      pos += 1
+    }
     const items: Nfa[] = []
-    while (pos < src.length && src[pos] !== "|" && src[pos] !== ")") {
+    while (pos < replayLimit && src[pos] !== "|" && src[pos] !== ")") {
+      if (topLevel && src[pos] === "$") {
+        const nextCh = src[pos + 1]
+        if (nextCh === undefined || nextCh === "|") {
+          branchAnchorEnd = true
+          pos += 1
+          break
+        }
+        return "unsupported mid-pattern anchor"
+      }
       const q = parseQuantified()
       if (typeof q === "string") return q
       if (q.accept === -1) break
       items.push(q)
     }
+    let acc: Nfa
     if (items.length === 0) {
       const s = ctx.newState()
-      return { start: s, accept: s, edges: ctx.edges }
+      acc = { start: s, accept: s, edges: ctx.edges }
+    } else {
+      acc = items[0]!
+      for (let i = 1; i < items.length; i += 1) {
+        const next = items[i]
+        if (next !== undefined) acc = concatFrag(ctx, acc, next)
+      }
     }
-    let acc = items[0]
-    if (acc === undefined) {
-      const s = ctx.newState()
-      return { start: s, accept: s, edges: ctx.edges }
-    }
-    for (let i = 1; i < items.length; i += 1) {
-      const next = items[i]
-      if (next !== undefined) acc = concatFrag(ctx, acc, next)
+    if (topLevel) {
+      if (!branchAnchorStart) acc = concatFrag(ctx, sigmaStarFrag(ctx), acc)
+      if (!branchAnchorEnd) acc = concatFrag(ctx, acc, sigmaStarFrag(ctx))
     }
     return acc
   }
 
-  const parseAlternation = (): Nfa | string => {
-    const first = parseSeq()
+  const parseAlternation = (topLevel: boolean): Nfa | string => {
+    const first = parseSeq(topLevel)
     if (typeof first === "string") return first
     const parts: Nfa[] = [first]
-    while (src[pos] === "|") {
+    while (pos < replayLimit && src[pos] === "|") {
       pos += 1
-      const next = parseSeq()
+      const next = parseSeq(topLevel)
       if (typeof next === "string") return next
       parts.push(next)
     }
     return parts.length === 1 ? first : unionFrag(ctx, parts)
   }
 
-  let body = parseAlternation()
+  const body = parseAlternation(true)
   if (typeof body === "string") return { ok: false, reason: body }
-  if (!anchorStart) body = concatFrag(ctx, sigmaStarFrag(ctx), body)
-  if (!anchorEnd) body = concatFrag(ctx, body, sigmaStarFrag(ctx))
+  if (pos < src.length) return { ok: false, reason: `unexpected token '${src[pos]}' at position ${pos}` }
   return { ok: true, nfa: body }
 }

@@ -61,7 +61,7 @@ export const checkFocusNotObscured = (
   readonly receipt?: EngineReceipt
 } => {
   const diagnostics: RuleDiagnostic[] = []
-  const constraints: LinearConstraint[] = [
+  const properties: LinearConstraint[] = [
     linearConstraint("scroll_pad_top", lConst(spec.scrollPaddingTop), ">=", lConst(spec.fixedTopHeight), "scroll-padding-top covers fixed top header"),
     linearConstraint("scroll_pad_bottom", lConst(spec.scrollPaddingBottom), ">=", lConst(spec.fixedBottomHeight), "scroll-padding-bottom covers fixed bottom footer"),
   ]
@@ -89,7 +89,7 @@ export const checkFocusNotObscured = (
 
   for (const t of spec.targets) {
     assertions += 1
-    constraints.push(linearConstraint(`${t.id}_fits_scrollport`, lSub(lConst(spec.viewportHeight), lConst(spec.fixedTopHeight + spec.fixedBottomHeight)), ">=", lConst(t.height)))
+    properties.push(linearConstraint(`${t.id}_fits_scrollport`, lSub(lConst(spec.viewportHeight), lConst(spec.fixedTopHeight + spec.fixedBottomHeight)), ">=", lConst(t.height)))
     if (unobstructedHeight < t.height) {
       diagnostics.push({
         ruleId: "screenproof/focus-scrollport-too-small",
@@ -116,7 +116,7 @@ export const checkFocusNotObscured = (
     }
   }
 
-  const linearSpec: LinearSpec = { name: "focus_not_obscured", logic: "QF_LRA", variables: [], constraints }
+  const linearSpec: LinearSpec = { name: "focus_not_obscured", logic: "QF_LRA", variables: [], constraints: [], properties }
   const ok = diagnostics.length === 0
   return {
     ok,
@@ -174,7 +174,7 @@ export const checkInContextClickjacking = (
   readonly receipt?: EngineReceipt
 } => {
   const diagnostics: RuleDiagnostic[] = []
-  const constraints: LinearConstraint[] = []
+  const properties: LinearConstraint[] = []
   const effectiveOpacities: Record<string, Interval> = {}
   let assertions = 0
 
@@ -199,7 +199,7 @@ export const checkInContextClickjacking = (
       : pointInterval(chain.reduce<number>((acc, c) => acc * (typeof c === "number" ? c : 1), 1))
     effectiveOpacities[act.id] = opInterval
 
-    constraints.push(
+    properties.push(
       linearConstraint(
         `${act.id}_opacity_min`,
         lConst(opInterval.lo),
@@ -237,7 +237,7 @@ export const checkInContextClickjacking = (
     }
   }
 
-  const linearSpec: LinearSpec = { name: "incontext_clickjacking", logic: "QF_LRA", variables: [], constraints }
+  const linearSpec: LinearSpec = { name: "incontext_clickjacking", logic: "QF_LRA", variables: [], constraints: [], properties }
   const ok = diagnostics.length === 0
   return {
     ok,

@@ -6,7 +6,9 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
+import type { VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
+import { runPool } from "./pool"
 import { verifyStatechart } from "../statechart/verify"
 import type { Statechart } from "../statechart/types"
 import { checkLemmaScriptSubset, isTautologicalInvariantSource, synthesizePreservationHarness } from "./harness"
@@ -28,6 +30,10 @@ export interface VerifyProjectOptions {
   readonly cacheDir?: string
   /** Skip SMT proof attempt and go straight to subset/status check. */
   readonly skipSmt?: boolean
+  /** Optional shared VC cache passed to `proveUiMachineSource`. */
+  readonly cache?: VcCache
+  /** Optional abort signal for cancellation. */
+  readonly signal?: AbortSignal
 }
 
 /** Outcome of evaluating one UI machine file on the Gradual Verification Ladder. */
@@ -191,11 +197,28 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     findings.push({ severity, code: issue.code, location, message: issue.message })
   }
 
-  for (const machineFile of options.machines ?? []) {
-    const absMachine = resolve(dir, machineFile)
-    const source = readFileSync(absMachine, "utf8")
-    const base = verifyMachineFile(absMachine, { cacheDir, skipSmt: true })
-    if (options.skipSmt || !base.ok || base.level === "unverified") {
+  const machineResults = await runPool(
+    options.machines ?? [],
+    async (machineFile, _idx, sig) => {
+      const absMachine = resolve(dir, machineFile)
+      const source = readFileSync(absMachine, "utf8")
+      const base = verifyMachineFile(absMachine, { cacheDir, skipSmt: true })
+      if (options.skipSmt || !base.ok || base.level === "unverified") {
+        return { kind: "base" as const, machineFile, base }
+      }
+      const smt = await proveUiMachineSource(source, {
+        fileName: machineFile,
+        ...(options.cache !== undefined ? { cache: options.cache } : {}),
+        signal: sig,
+      })
+      return { kind: "smt" as const, machineFile, smt }
+    },
+    ...(options.signal !== undefined ? [{ signal: options.signal }] : [{}])
+  )
+
+  for (const item of machineResults) {
+    if (item.kind === "base") {
+      const { machineFile, base } = item
       if (base.inconclusive) inconclusive = true
       if (base.ok && base.level !== "unverified") {
         proved.push({ subject: machineFile, property: "Invariant preservation", level: base.level, detail: base.reason })
@@ -209,13 +232,13 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
       }
       continue
     }
-    const smt = await proveUiMachineSource(source, { fileName: machineFile })
+    const { machineFile, smt } = item
     if (smt.ok && smt.level === "smt-proved") {
       proved.push({ subject: machineFile, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${smt.backendUsed ?? "auto"}).` })
     } else if (smt.status === "refuted" || smt.status === "vacuous") {
       findings.push({ severity: "error", code: "machine-verification", location: machineFile, message: smt.reason ?? `Proof ${smt.status}.` })
     } else {
-      inconclusive = smt.status === "timeout"
+      if (smt.status === "timeout") inconclusive = true
       proved.push({ subject: machineFile, property: "Invariant preservation", level: "runtime-monitored", detail: smt.reason ?? smt.status })
       trustBoundary.push({
         surface: `machine:${machineFile}`,

@@ -5,9 +5,24 @@ import type { ExpandedConfiguration, ExpandedStatechart, Statechart, StatechartO
 interface IndexedGraph {
   readonly cfgMap: Map<string, ExpandedConfiguration>
   readonly adj: Map<string, string[]>
-  readonly paths: Map<string, string[]>
+  readonly parents: Map<string, string | undefined>
+  readonly reachable: string[]
   readonly tagMap: Map<string, Set<string>>
   readonly guardedEdges: Set<string>
+}
+
+const reconstructFromParents = (parents: ReadonlyMap<string, string | undefined>, targetKey: string, prefix?: readonly string[]): string[] => {
+  const tail: string[] = []
+  let cur: string | undefined = targetKey
+  while (cur !== undefined) {
+    tail.push(cur)
+    cur = parents.get(cur)
+  }
+  tail.reverse()
+  if (prefix !== undefined && prefix.length > 0) {
+    return [...prefix.slice(0, -1), ...tail]
+  }
+  return tail
 }
 
 const buildIndexedGraph = (expanded: ExpandedStatechart): IndexedGraph => {
@@ -24,25 +39,24 @@ const buildIndexedGraph = (expanded: ExpandedStatechart): IndexedGraph => {
     adj.get(edge.fromKey)?.push(edge.toKey)
     if (edge.guardAbstracted) guardedEdges.add(`${edge.fromKey}->${edge.toKey}`)
   }
-  const paths = new Map<string, string[]>()
+  const parents = new Map<string, string | undefined>()
+  const reachable: string[] = []
   if (expanded.initialKey !== undefined) {
-    paths.set(expanded.initialKey, [expanded.initialKey])
-    const queue: string[] = [expanded.initialKey]
+    parents.set(expanded.initialKey, undefined)
+    reachable.push(expanded.initialKey)
     let head = 0
-    while (head < queue.length) {
-      const cur = queue[head]
+    while (head < reachable.length) {
+      const cur = reachable[head]!
       head += 1
-      if (cur === undefined) break
-      const base = paths.get(cur) ?? [cur]
       for (const next of adj.get(cur) ?? []) {
-        if (!paths.has(next)) {
-          paths.set(next, [...base, next])
-          queue.push(next)
+        if (!parents.has(next)) {
+          parents.set(next, cur)
+          reachable.push(next)
         }
       }
     }
   }
-  return { cfgMap, adj, paths, tagMap, guardedEdges }
+  return { cfgMap, adj, parents, reachable, tagMap, guardedEdges }
 }
 
 const hasTag = (g: IndexedGraph, key: string, tag: string): boolean => g.tagMap.get(key)?.has(tag) === true
@@ -61,41 +75,37 @@ const findAfViolation = (
   g: IndexedGraph,
   keepPredicate: (key: string) => boolean,
   targetPredicate: (key: string) => boolean,
-  basePath: readonly string[]
+  basePath: () => readonly string[]
 ): { readonly reason: "sink" | "cycle"; readonly counterexample: string[]; readonly cycle?: string[] } | undefined => {
   if (targetPredicate(startKey)) return undefined
 
-  // BFS strictly through ¬target nodes reachable from startKey while staying in keepPredicate.
-  const subPaths = new Map<string, string[]>([[startKey, [...basePath]]])
-  const queue: string[] = [startKey]
+  // BFS strictly through ¬target nodes reachable from startKey while staying in keepPredicate (parent pointers).
+  const subParents = new Map<string, string | undefined>([[startKey, undefined]])
+  const subNodes: string[] = [startKey]
   let head = 0
-  while (head < queue.length) {
-    const cur = queue[head]
+  while (head < subNodes.length) {
+    const cur = subNodes[head]!
     head += 1
-    if (cur === undefined) break
-    const curPath = subPaths.get(cur) ?? [cur]
     const nexts = g.adj.get(cur) ?? []
     if (nexts.length === 0) {
-      return { reason: "sink", counterexample: curPath }
+      return { reason: "sink", counterexample: reconstructFromParents(subParents, cur, basePath()) }
     }
     for (const next of nexts) {
       if (targetPredicate(next)) continue
       if (!keepPredicate(next)) continue
-      if (!subPaths.has(next)) {
-        subPaths.set(next, [...curPath, next])
-        queue.push(next)
+      if (!subParents.has(next)) {
+        subParents.set(next, cur)
+        subNodes.push(next)
       }
     }
   }
 
   // Build restricted adjacency over reachable ¬target nodes and run Tarjan SCC.
-  const subNodes = [...subPaths.keys()]
-  const subNodeSet = new Set(subNodes)
   const subAdj = new Map<string, string[]>()
   for (const node of subNodes) {
     subAdj.set(
       node,
-      (g.adj.get(node) ?? []).filter((n) => subNodeSet.has(n))
+      (g.adj.get(node) ?? []).filter((n) => subParents.has(n))
     )
   }
 
@@ -106,7 +116,7 @@ const findAfViolation = (
     if (hasCycle && only !== undefined) {
       return {
         reason: "cycle",
-        counterexample: subPaths.get(only) ?? [...basePath, only],
+        counterexample: reconstructFromParents(subParents, only, basePath()),
         cycle: [...scc].sort(),
       }
     }
@@ -115,8 +125,9 @@ const findAfViolation = (
 }
 
 const checkAlways = (prop: Extract<TemporalProperty, { kind: "always" }>, g: IndexedGraph): TemporalFinding => {
-  for (const [key, path] of g.paths) {
+  for (const key of g.reachable) {
     if (!hasTag(g, key, prop.tag)) {
+      const path = reconstructFromParents(g.parents, key)
       const guarded = pathUsesGuard(g, path)
       return {
         propertyId: prop.id,
@@ -133,8 +144,9 @@ const checkAlways = (prop: Extract<TemporalProperty, { kind: "always" }>, g: Ind
 }
 
 const checkNeverTogether = (prop: Extract<TemporalProperty, { kind: "neverTogether" }>, g: IndexedGraph): TemporalFinding => {
-  for (const [key, path] of g.paths) {
+  for (const key of g.reachable) {
     if (hasTag(g, key, prop.tagA) && hasTag(g, key, prop.tagB)) {
+      const path = reconstructFromParents(g.parents, key)
       const guarded = pathUsesGuard(g, path)
       return {
         propertyId: prop.id,
@@ -159,7 +171,7 @@ const checkAf = (prop: Extract<TemporalProperty, { kind: "af" }>, initialKey: st
     g,
     () => true,
     (k) => hasTag(g, k, prop.tag),
-    [initialKey]
+    () => [initialKey]
   )
   if (violation !== undefined) {
     const guarded = pathUsesGuard(g, violation.counterexample)
@@ -184,14 +196,14 @@ const checkAgImpliesAf = (
   prop: { readonly id: string; readonly kind: "agImpliesAf" | "eventuallyAfter"; readonly triggerTag: string; readonly targetTag: string },
   g: IndexedGraph
 ): TemporalFinding => {
-  for (const [key, path] of g.paths) {
+  for (const key of g.reachable) {
     if (!hasTag(g, key, prop.triggerTag)) continue
     const violation = findAfViolation(
       key,
       g,
       () => true,
       (k) => hasTag(g, k, prop.targetTag),
-      path
+      () => reconstructFromParents(g.parents, key)
     )
     if (violation !== undefined) {
       const guarded = pathUsesGuard(g, violation.counterexample)
@@ -217,31 +229,31 @@ const checkStrongUntil = (prop: Extract<TemporalProperty, { kind: "strongUntil" 
   if (initialKey === undefined) {
     return { propertyId: prop.id, kind: prop.kind, ok: false, reason: "inconclusive", message: "Statechart has no valid initial configuration." }
   }
-  // Check no reachable path hits !(hold || target) before target.
-  const visited = new Set<string>([initialKey])
-  const queue: { key: string; trail: string[] }[] = [{ key: initialKey, trail: [initialKey] }]
+  // Check no reachable path hits !(hold || target) before target (parent pointers).
+  const localParents = new Map<string, string | undefined>([[initialKey, undefined]])
+  const queue: string[] = [initialKey]
   let head = 0
   while (head < queue.length) {
-    const cur = queue[head]
+    const cur = queue[head]!
     head += 1
-    if (cur === undefined) break
-    if (hasTag(g, cur.key, prop.targetTag)) continue
-    if (!hasTag(g, cur.key, prop.holdTag)) {
-      const guarded = pathUsesGuard(g, cur.trail)
+    if (hasTag(g, cur, prop.targetTag)) continue
+    if (!hasTag(g, cur, prop.holdTag)) {
+      const trail = reconstructFromParents(localParents, cur)
+      const guarded = pathUsesGuard(g, trail)
       return {
         propertyId: prop.id,
         kind: prop.kind,
         ok: false,
         reason: "invariant",
         message: `Strong UNTIL (${prop.holdTag} U ${prop.targetTag}) fails: "${prop.holdTag}" dropped before "${prop.targetTag}".`,
-        counterexample: cur.trail,
+        counterexample: trail,
         ...(guarded ? { guardAbstracted: true } : {}),
       }
     }
-    for (const next of g.adj.get(cur.key) ?? []) {
-      if (!visited.has(next)) {
-        visited.add(next)
-        queue.push({ key: next, trail: [...cur.trail, next] })
+    for (const next of g.adj.get(cur) ?? []) {
+      if (!localParents.has(next)) {
+        localParents.set(next, cur)
+        queue.push(next)
       }
     }
   }
@@ -251,7 +263,7 @@ const checkStrongUntil = (prop: Extract<TemporalProperty, { kind: "strongUntil" 
     g,
     (k) => hasTag(g, k, prop.holdTag),
     (k) => hasTag(g, k, prop.targetTag),
-    [initialKey]
+    () => [initialKey]
   )
   if (violation !== undefined) {
     const guarded = pathUsesGuard(g, violation.counterexample)
@@ -273,11 +285,11 @@ const checkStrongUntil = (prop: Extract<TemporalProperty, { kind: "strongUntil" 
 }
 
 const checkNextMustBe = (prop: Extract<TemporalProperty, { kind: "nextMustBe" }>, g: IndexedGraph): TemporalFinding => {
-  for (const [key, path] of g.paths) {
+  for (const key of g.reachable) {
     if (!hasTag(g, key, prop.fromTag)) continue
     for (const next of g.adj.get(key) ?? []) {
       if (!prop.allowedNextTags.some((t) => hasTag(g, next, t))) {
-        const trail = [...path, next]
+        const trail = [...reconstructFromParents(g.parents, key), next]
         const guarded = pathUsesGuard(g, trail)
         return {
           propertyId: prop.id,
@@ -295,32 +307,32 @@ const checkNextMustBe = (prop: Extract<TemporalProperty, { kind: "nextMustBe" }>
 }
 
 const checkForbiddenUntil = (prop: Extract<TemporalProperty, { kind: "forbiddenUntil" }>, g: IndexedGraph): TemporalFinding => {
-  for (const [key, basePath] of g.paths) {
+  for (const key of g.reachable) {
     if (!hasTag(g, key, prop.startTag)) continue
-    const visited = new Set<string>([key])
-    const queue: { key: string; trail: string[] }[] = [{ key, trail: [...basePath] }]
+    const localParents = new Map<string, string | undefined>([[key, undefined]])
+    const queue: string[] = [key]
     let head = 0
     while (head < queue.length) {
-      const cur = queue[head]
+      const cur = queue[head]!
       head += 1
-      if (cur === undefined) break
-      if (hasTag(g, cur.key, prop.forbiddenTag) && !hasTag(g, cur.key, prop.releaseTag)) {
-        const guarded = pathUsesGuard(g, cur.trail)
+      if (hasTag(g, cur, prop.forbiddenTag) && !hasTag(g, cur, prop.releaseTag)) {
+        const trail = reconstructFromParents(localParents, cur, reconstructFromParents(g.parents, key))
+        const guarded = pathUsesGuard(g, trail)
         return {
           propertyId: prop.id,
           kind: prop.kind,
           ok: false,
           reason: "forbidden",
           message: `Reached forbidden "${prop.forbiddenTag}" before "${prop.releaseTag}" after "${prop.startTag}".`,
-          counterexample: cur.trail,
+          counterexample: trail,
           ...(guarded ? { guardAbstracted: true } : {}),
         }
       }
-      if (hasTag(g, cur.key, prop.releaseTag) && cur.key !== key) continue
-      for (const next of g.adj.get(cur.key) ?? []) {
-        if (!visited.has(next)) {
-          visited.add(next)
-          queue.push({ key: next, trail: [...cur.trail, next] })
+      if (hasTag(g, cur, prop.releaseTag)) continue
+      for (const next of g.adj.get(cur) ?? []) {
+        if (!localParents.has(next)) {
+          localParents.set(next, cur)
+          queue.push(next)
         }
       }
     }

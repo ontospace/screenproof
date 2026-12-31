@@ -87,31 +87,54 @@ const opsDependent = <S>(a: RaceOperation<S>, b: RaceOperation<S>): boolean => {
   if (a.id === b.id) return false
   if (a.conflictsWith?.(b) === true || b.conflictsWith?.(a) === true) return true
   if ((a.dependsOn ?? []).includes(b.id) || (b.dependsOn ?? []).includes(a.id)) return true
-  const aReads = a.reads
-  const aWrites = a.writes
-  const bReads = b.reads
-  const bWrites = b.writes
-  const hasAnnotations = aReads !== undefined || aWrites !== undefined || bReads !== undefined || bWrites !== undefined
-  if (!hasAnnotations) return true
-  const aw = aWrites ?? []
-  const bw = bWrites ?? []
-  const ar = aReads ?? []
-  const br = bReads ?? []
+  const aHas = a.reads !== undefined || a.writes !== undefined
+  const bHas = b.reads !== undefined || b.writes !== undefined
+  if (!aHas || !bHas) return true
+  const aw = a.writes ?? []
+  const bw = b.writes ?? []
+  const ar = a.reads ?? []
+  const br = b.reads ?? []
   return hasOverlap(aw, bw) || hasOverlap(aw, br) || hasOverlap(ar, bw)
 }
 
-const isCausallyAfter = <S>(opMap: ReadonlyMap<string, RaceOperation<S>>, laterId: string, earlierId: string): boolean => {
-  const stack = [...(opMap.get(laterId)?.dependsOn ?? [])]
-  const seen = new Set<string>()
-  while (stack.length > 0) {
-    const cur = stack.pop()
-    if (cur === undefined || seen.has(cur)) continue
-    if (cur === earlierId) return true
-    seen.add(cur)
-    const deps = opMap.get(cur)?.dependsOn ?? []
-    for (const dep of deps) stack.push(dep)
+const buildConflictMatrix = <S>(ops: readonly RaceOperation<S>[]): Uint8Array => {
+  const n = ops.length
+  const matrix = new Uint8Array(n * n)
+  for (let i = 0; i < n; i += 1) {
+    const opI = ops[i]
+    if (opI === undefined) continue
+    for (let j = i + 1; j < n; j += 1) {
+      const opJ = ops[j]
+      if (opJ === undefined) continue
+      if (opsDependent(opI, opJ)) {
+        matrix[i * n + j] = 1
+        matrix[j * n + i] = 1
+      }
+    }
   }
-  return false
+  return matrix
+}
+
+const buildCausalAfterMatrix = <S>(ops: readonly RaceOperation<S>[], idToIdx: ReadonlyMap<string, number>): Uint8Array => {
+  const n = ops.length
+  const matrix = new Uint8Array(n * n)
+  for (let laterIdx = 0; laterIdx < n; laterIdx += 1) {
+    const laterOp = ops[laterIdx]
+    if (laterOp === undefined) continue
+    const stack = [...(laterOp.dependsOn ?? [])]
+    const seen = new Set<string>()
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      if (cur === undefined || seen.has(cur)) continue
+      seen.add(cur)
+      const earlierIdx = idToIdx.get(cur)
+      if (earlierIdx === undefined) continue
+      matrix[laterIdx * n + earlierIdx] = 1
+      const deps = ops[earlierIdx]?.dependsOn ?? []
+      for (const dep of deps) stack.push(dep)
+    }
+  }
+  return matrix
 }
 
 const seededOrder = <S>(ops: readonly RaceOperation<S>[], seed: number): RaceOperation<S>[] => {
@@ -194,13 +217,33 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
 
   const orderedOps = seededOrder(options.operations, seed)
   const opMap = new Map<string, RaceOperation<S>>()
-  for (const op of orderedOps) {
+  const idToIdx = new Map<string, number>()
+  for (let i = 0; i < orderedOps.length; i += 1) {
+    const op = orderedOps[i]
+    if (op === undefined) continue
     if (opMap.has(op.id)) throw new Error(`Duplicate race operation id "${op.id}".`)
     opMap.set(op.id, op)
+    idToIdx.set(op.id, i)
   }
 
   if (options.replayToken !== undefined) {
     return replayTrace(opMap, options, options.replayToken)
+  }
+
+  const opCount = orderedOps.length
+  const conflictMatrix = buildConflictMatrix(orderedOps)
+  const causalAfterMatrix = buildCausalAfterMatrix(orderedOps, idToIdx)
+  const areDependent = (aId: string, bId: string): boolean => {
+    const aIdx = idToIdx.get(aId)
+    const bIdx = idToIdx.get(bId)
+    if (aIdx === undefined || bIdx === undefined) return false
+    return conflictMatrix[aIdx * opCount + bIdx] === 1
+  }
+  const isAfter = (laterId: string, earlierId: string): boolean => {
+    const laterIdx = idToIdx.get(laterId)
+    const earlierIdx = idToIdx.get(earlierId)
+    if (laterIdx === undefined || earlierIdx === undefined) return false
+    return causalAfterMatrix[laterIdx * opCount + earlierIdx] === 1
   }
 
   let explored = 0
@@ -246,8 +289,8 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
       if (earlierId === undefined) continue
       const earlierOp = opMap.get(earlierId)
       if (earlierOp === undefined) continue
-      if (!opsDependent(earlierOp, pickedOp)) continue
-      if (isCausallyAfter(opMap, pickedOp.id, earlierOp.id)) continue
+      if (!areDependent(earlierOp.id, pickedOp.id)) continue
+      if (isAfter(pickedOp.id, earlierOp.id)) continue
       // Classic DPOR: enqueue `pickedOp` at the ancestor frame if enabled there,
       // otherwise enqueue all currently enabled non-done ops at that frame.
       if (frame.readyIds.includes(pickedOp.id)) {
@@ -330,8 +373,7 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
 
       const nextSleep = new Set<string>()
       for (const sId of frame.sleep) {
-        const sOp = opMap.get(sId)
-        if (sOp !== undefined && !opsDependent(sOp, op)) {
+        if (opMap.has(sId) && !areDependent(sId, op.id)) {
           nextSleep.add(sId)
         }
       }

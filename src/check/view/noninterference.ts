@@ -36,12 +36,18 @@ const sanitizeIdent = (raw: string): string => {
 }
 
 const renameExprCopy = (expr: string, fields: readonly NonInterferenceField[], suffix: string): string => {
-  let out = expr
+  if (fields.length === 0) return expr
+  const map = new Map<string, string>()
+  const names: string[] = []
   for (const f of fields) {
-    const escaped = f.name.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    out = out.replaceAll(new RegExp(`\\b${escaped}\\b`, "g"), `${sanitizeIdent(f.name)}${suffix}`)
+    if (!map.has(f.name)) {
+      map.set(f.name, `${sanitizeIdent(f.name)}${suffix}`)
+      names.push(f.name)
+    }
   }
-  return out
+  names.sort((a, b) => b.length - a.length)
+  const alt = names.map((n) => n.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")
+  return expr.replace(new RegExp(`\\b(?:${alt})\\b`, "g"), (match) => map.get(match) ?? match)
 }
 
 /**

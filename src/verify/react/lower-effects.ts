@@ -10,8 +10,11 @@ export type TsFnBody = import("typescript").Block | import("typescript").Express
 
 export const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
-export const parseDepsIntent = (source: string, line: number): { readonly ignore: readonly string[]; readonly mountOnly: boolean; readonly ranking?: string } => {
-  const lines = source.split(/\r?\n/)
+export const parseDepsIntent = (
+  sourceOrLines: string | readonly string[],
+  line: number
+): { readonly ignore: readonly string[]; readonly mountOnly: boolean; readonly ranking?: string } => {
+  const lines = typeof sourceOrLines === "string" ? sourceOrLines.split(/\r?\n/) : sourceOrLines
   const ignore: string[] = []
   let mountOnly = false
   let ranking: string | undefined
@@ -48,18 +51,68 @@ export const extractDeltaStep = (argText: string, stateName: string): number | u
   return undefined
 }
 
-export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<string>): void => {
-  const visit = (n: TsNode): void => {
+const collectPatternNames = (ts: TsModule, name: import("typescript").BindingName, out: Set<string>): void => {
+  if (ts.isIdentifier(name)) out.add(name.text)
+  else if (ts.isObjectBindingPattern(name)) {
+    for (const el of name.elements) collectPatternNames(ts, el.name, out)
+  } else if (ts.isArrayBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) collectPatternNames(ts, el.name, out)
+    }
+  }
+}
+
+export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<string>, initialScope?: ReadonlySet<string>): void => {
+  const visit = (n: TsNode, scope: ReadonlySet<string>): void => {
+    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n)) {
+      const next = new Set(scope)
+      if (ts.isFunctionDeclaration(n) && n.name !== undefined) next.add(n.name.text)
+      for (const p of n.parameters) collectPatternNames(ts, p.name, next)
+      if (n.body !== undefined) visit(n.body, next)
+      return
+    }
+    if (ts.isBlock(n)) {
+      const next = new Set(scope)
+      for (const stmt of n.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (d.initializer !== undefined) visit(d.initializer, next)
+            collectPatternNames(ts, d.name, next)
+          }
+        } else {
+          visit(stmt, next)
+        }
+      }
+      return
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      const parts: string[] = [n.name.text]
+      let cur: TsNode = n.expression
+      while (ts.isPropertyAccessExpression(cur)) {
+        parts.push(cur.name.text)
+        cur = cur.expression
+      }
+      if (ts.isIdentifier(cur)) {
+        if (!scope.has(cur.text)) {
+          target.add(`${cur.text}.${parts.reverse().join(".")}`)
+        }
+        return
+      }
+      visit(n.expression, scope)
+      return
+    }
     if (ts.isIdentifier(n)) {
       const parent = n.parent
       if (parent && ts.isPropertyAccessExpression(parent) && parent.name === n) return
       if (parent && ts.isPropertyAssignment(parent) && parent.name === n) return
-      target.add(n.text)
+      if (parent && ts.isBindingElement(parent) && parent.name === n) return
+      if (parent && ts.isVariableDeclaration(parent) && parent.name === n) return
+      if (!scope.has(n.text)) target.add(n.text)
       return
     }
-    ts.forEachChild(n, visit)
+    ts.forEachChild(n, (ch) => visit(ch, scope))
   }
-  visit(node)
+  visit(node, new Set(initialScope))
 }
 
 const extractEnclosingGuard = (
@@ -84,7 +137,7 @@ const extractEnclosingGuard = (
 export const lowerEffectBody = (
   ts: TsModule,
   sf: TsSourceFile,
-  source: string,
+  sourceLines: string | readonly string[],
   call: TsCall,
   index: number,
   hookName: "useEffect" | "useLayoutEffect",
@@ -97,7 +150,7 @@ export const lowerEffectBody = (
   const depsArg = call.arguments[1]
   const hasDeps = depsArg !== undefined && ts.isArrayLiteralExpression(depsArg)
   const deps = hasDeps ? depsArg.elements.map((el) => el.getText(sf).trim()) : []
-  const intent = parseDepsIntent(source, line)
+  const intent = parseDepsIntent(sourceLines, line)
   const reads = new Set<string>()
   const writes: SetterCallInfo[] = []
   const resources: EffectResourceInfo[] = []
@@ -127,7 +180,8 @@ export const lowerEffectBody = (
     const usedIds = new Set<string>()
     collectIdentifiers(ts, cb.body, usedIds)
     for (const id of usedIds) {
-      if (reactiveVars.has(id)) reads.add(id)
+      const root = id.split(".")[0]!
+      if (reactiveVars.has(id) || reactiveVars.has(root)) reads.add(id)
     }
 
     const asyncNodes: { readonly id: string; readonly kind: "await" | "then"; readonly line: number; readonly node: TsNode }[] = []

@@ -1,0 +1,140 @@
+// lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
+import type { VcCache } from "../../cache"
+import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
+import { verifyCommitOrder } from "./commit-order"
+import { verifyConcurrent } from "./concurrent"
+import { verifyIdentityLeak } from "./identity-leak"
+import { verifyPingPong } from "./ping-pong"
+
+/** Source unit accepted by all deep React-tree verifiers (accepts optional cached AST). */
+export interface ReactTreeSourceFile {
+  readonly path: string
+  readonly code: string
+  readonly sourceFile?: import("typescript").SourceFile
+}
+
+/** Shared options for deep React-tree verification passes. */
+export interface ReactTreeDeepOptions {
+  readonly z3Path?: string
+  readonly timeoutMs?: number
+  readonly cache?: VcCache
+}
+
+/** One diagnostic finding emitted by a deep React-tree verification pass. */
+export interface ReactTreeDeepFinding {
+  readonly code: string
+  readonly severity: "error" | "warning" | "inconclusive"
+  readonly check: "ping-pong" | "commit-order" | "identity-leak" | "concurrent"
+  readonly component: string
+  readonly file: string
+  readonly line: number
+  readonly level: ProofLevel
+  readonly message: string
+  readonly counterexample?: string
+  readonly witness?: readonly string[]
+}
+
+/** Structured result returned by each individual deep React-tree check. */
+export interface ReactTreeCheckResult {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly ReactTreeDeepFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly receipts: readonly EngineReceipt[]
+}
+
+export { verifyCommitOrder, verifyConcurrent, verifyIdentityLeak, verifyPingPong }
+
+/** Compute Tarjan strongly connected components over a directed adjacency list. */
+export const tarjanScc = (nodes: ReadonlySet<string>, adj: ReadonlyMap<string, readonly { readonly to: string }[]>): string[][] => {
+  let idx = 0
+  const [ids, low, on, st, sccs] = [new Map<string, number>(), new Map<string, number>(), new Set<string>(), [] as string[], [] as string[][]]
+  const dfs = (v: string): void => {
+    ids.set(v, idx)
+    low.set(v, idx++)
+    st.push(v)
+    on.add(v)
+    for (const e of adj.get(v) ?? []) {
+      if (!ids.has(e.to)) {
+        dfs(e.to)
+        low.set(v, Math.min(low.get(v)!, low.get(e.to)!))
+      } else if (on.has(e.to)) low.set(v, Math.min(low.get(v)!, ids.get(e.to)!))
+    }
+    if (low.get(v) === ids.get(v)) {
+      const scc: string[] = []
+      while (true) {
+        const w = st.pop()!
+        on.delete(w)
+        scc.push(w)
+        if (w === v) break
+      }
+      sccs.push(scc)
+    }
+  }
+  for (const n of nodes) if (!ids.has(n)) dfs(n)
+  return sccs
+}
+
+/** Build shared `runZ3Smt2` options from `ReactTreeDeepOptions`. */
+export const buildSmtOpts = (logic: string, ruleId: string, opts: ReactTreeDeepOptions) => ({
+  logic,
+  ruleId,
+  timeoutMs: opts.timeoutMs ?? 3000,
+  ...(opts.z3Path ? { z3Path: opts.z3Path } : {}),
+  ...(opts.cache ? { cache: opts.cache } : {}),
+})
+
+/** Aggregated report returned by `verifyReactTreeDeep`. */
+export interface ReactTreeDeepReport {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly ReactTreeDeepFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly receipts: readonly EngineReceipt[]
+  readonly trustBoundary: readonly TrustBoundaryItem[]
+}
+
+const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
+  {
+    surface: "Dynamic imports, React.lazy, and opaque third-party hooks",
+    reason: "Static inter-component graphs resolve JSX tags, Context, and Zustand patterns present in the supplied file set.",
+    mitigation: "Combine with @ontoapp/screenproof/browser runtime checks for dynamically loaded subtrees.",
+  },
+  {
+    surface: "Runtime React scheduler lane priorities",
+    reason: "Concurrent tearing and useOptimistic commutativity are verified over abstract transition yield points and symbolic list states.",
+    mitigation: "Validate frame-level timing with Chromium CDP traces under high contention.",
+  },
+]
+
+/**
+ * Run all 4 deep inter-component React tree & concurrent rendering verifiers:
+ * ping-pong termination, post-order fiber commit order, identity-change stale state 2-safety,
+ * and concurrent tearing / optimistic rollback / `use(promise)` livelock checks.
+ */
+export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
+  const [pingPong, commitOrder, identityLeak, concurrent] = await Promise.all([
+    verifyPingPong(files, opts),
+    verifyCommitOrder(files, opts),
+    verifyIdentityLeak(files, opts),
+    verifyConcurrent(files, opts),
+  ])
+
+  const findings = [...pingPong.findings, ...commitOrder.findings, ...identityLeak.findings, ...concurrent.findings]
+  const proved = [...pingPong.proved, ...commitOrder.proved, ...identityLeak.proved, ...concurrent.proved]
+  const receipts = [...pingPong.receipts, ...commitOrder.receipts, ...identityLeak.receipts, ...concurrent.receipts]
+  const hasSmt =
+    receipts.length > 0 ||
+    findings.some((f) => f.level === "smt-proved") ||
+    proved.some((p) => p.level === "smt-proved") ||
+    [pingPong, commitOrder, identityLeak, concurrent].some((r) => r.proofLevel === "smt-proved")
+
+  return {
+    ok: !findings.some((f) => f.severity === "error"),
+    proofLevel: hasSmt ? "smt-proved" : "static-ir-proved",
+    findings,
+    proved,
+    receipts,
+    trustBoundary: REACT_TREE_DEEP_TRUST_BOUNDARY,
+  }
+}

@@ -23,8 +23,9 @@ describe("plugin kernel and EngineReceipt anti-spoofing", () => {
           trustBoundary: "finite model",
           needs: [],
           appliesTo: () => true,
-          run: () => {
+          run: (ctx) => {
             ran.push("core/ok")
+            ctx.modelChecker.record("core/ok", 1)
             return []
           },
         }),

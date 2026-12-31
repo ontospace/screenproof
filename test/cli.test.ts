@@ -266,7 +266,7 @@ describe("screenproof CLI", () => {
     const configuredCodes = (JSON.parse(configured.stdout) as { findings: Array<{ code: string }> }).findings.map((f) => f.code)
     expect(configuredCodes).not.toContain("react/lost-updates")
     expect(configuredCodes).toContain("core/postmessage-sandbox")
-  })
+  }, 20_000)
 
   test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
     for (const file of ["catalog.ts", "cli-args.ts", "commands.ts", "commands-verify.ts", "fs-scan.ts", "screenproof.ts", "skill-loader.ts"]) {

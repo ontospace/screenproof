@@ -1,4 +1,5 @@
 // lemmascript-exempt(io-adapter): P11 React semantic checkers (hook invariance, lost updates, deps 2-safety, async CPS races, StrictMode, termination lattice, refs, sync store).
+import type { VcCache } from "../cache"
 import { runZ3Smt2 } from "../smt"
 import type { EngineReceipt } from "../../receipt"
 import type { EffectTerminationLattice, LoweredReactComponent, ReactFinding, SetterCallInfo } from "./types"
@@ -37,7 +38,7 @@ export const checkHookInvariance = (comp: LoweredReactComponent): ReactFinding[]
 /** Check batched value-vs-functional lost updates within the same event/handler block, backed by Z3 when available. */
 export const checkBatchedLostUpdates = async (
   comp: LoweredReactComponent,
-  opts: { readonly z3Path?: string; readonly timeoutMs?: number }
+  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly cache?: VcCache }
 ): Promise<{ readonly findings: ReactFinding[]; readonly receipts: EngineReceipt[] }> => {
   const findings: ReactFinding[] = []
   const receipts: EngineReceipt[] = []
@@ -49,10 +50,23 @@ export const checkBatchedLostUpdates = async (
     grouped.set(key, list)
   }
 
-  for (const calls of grouped.values()) {
-    if (calls.length < 2) continue
+  for (const [key, calls] of grouped.entries()) {
     const directCalls = calls.filter((c) => c.readsStateDirectly)
-    if (directCalls.length < 2) continue
+    if (directCalls.length === 0) continue
+    if (directCalls.length === 1) {
+      const only = directCalls[0]!
+      if (!key.startsWith("effect") && only.deltaStep !== undefined) {
+        findings.push({
+          code: "batched-lost-update",
+          severity: "error",
+          component: comp.name,
+          line: only.line,
+          level: "static-ir-proved",
+          message: `Direct update "${only.setter}(${only.argText})" risks lost updates under React batching; use functional updater "${only.setter}((prev) => ...)".`,
+        })
+      }
+      continue
+    }
     const first = directCalls[0]!
     const second = directCalls[1]!
     const d1 = first.deltaStep ?? 1
@@ -63,6 +77,7 @@ export const checkBatchedLostUpdates = async (
       ruleId: `screenproof/react/lost-update/${comp.name}`,
       timeoutMs: opts.timeoutMs ?? 3000,
       ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
     })
     if (res.status === "sat" || res.status === "unavailable") {
       findings.push({
@@ -89,7 +104,8 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
     const depSet = new Set(eff.deps)
     const ignoreSet = new Set(eff.depsIntentIgnore)
     for (const v of eff.capturedReactiveVars) {
-      if (depSet.has(v) || ignoreSet.has(v)) continue
+      const root = v.split(".")[0]!
+      if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
       findings.push({
         code: "missing-effect-dep",
         severity: "error",
@@ -106,7 +122,8 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
     const depSet = new Set(m.deps)
     const ignoreSet = new Set(m.depsIntentIgnore)
     for (const v of m.capturedReactiveVars) {
-      if (depSet.has(v) || ignoreSet.has(v)) continue
+      const root = v.split(".")[0]!
+      if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
       findings.push({
         code: "missing-effect-dep",
         severity: "warning",
@@ -157,44 +174,63 @@ export const checkAsyncAndStrictMode = (comp: LoweredReactComponent): ReactFindi
   return findings
 }
 
-/** Find directed cycles in the effect state dependency graph. */
-const findStateCycle = (edges: ReadonlyMap<string, readonly string[]>): string[] | undefined => {
-  const color = new Map<string, 0 | 1 | 2>()
+/** Find all non-trivial strongly connected components (size > 1 or self-loop) in the effect state graph. */
+const findCyclicSccs = (edges: ReadonlyMap<string, readonly string[]>): string[][] => {
+  const index = new Map<string, number>()
+  const lowlink = new Map<string, number>()
+  const onStack = new Set<string>()
   const stack: string[] = []
-  const dfs = (u: string): string[] | undefined => {
-    color.set(u, 1)
-    stack.push(u)
-    for (const v of edges.get(u) ?? []) {
-      const c = color.get(v) ?? 0
-      if (c === 1) return [...stack.slice(stack.indexOf(v)), v]
-      if (c === 0) {
-        const hit = dfs(v)
-        if (hit !== undefined) return hit
+  const sccs: string[][] = []
+  let nextIdx = 0
+
+  const strongConnect = (v: string): void => {
+    index.set(v, nextIdx)
+    lowlink.set(v, nextIdx)
+    nextIdx += 1
+    stack.push(v)
+    onStack.add(v)
+    for (const w of edges.get(v) ?? []) {
+      if (!index.has(w)) {
+        strongConnect(w)
+        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!))
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v)!, index.get(w)!))
       }
     }
-    stack.pop()
-    color.set(u, 2)
-    return undefined
-  }
-  for (const k of edges.keys()) {
-    if ((color.get(k) ?? 0) === 0) {
-      const cyc = dfs(k)
-      if (cyc !== undefined) return cyc
+    if (lowlink.get(v) === index.get(v)) {
+      const comp: string[] = []
+      while (stack.length > 0) {
+        const w = stack.pop()!
+        onStack.delete(w)
+        comp.push(w)
+        if (w === v) break
+      }
+      if (comp.length > 1 || (edges.get(v)?.includes(v) ?? false)) sccs.push(comp)
     }
   }
-  return undefined
+
+  for (const v of edges.keys()) {
+    if (!index.has(v)) strongConnect(v)
+  }
+  return sccs
+}
+
+const guardBoundsState = (guardCond: string | undefined, stateVar: string): boolean => {
+  if (guardCond === undefined) return false
+  const esc = stateVar.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?:\\b${esc}\\s*>\\s*0\\b|\\b0\\s*<\\s*${esc}\\b|\\b${esc}\\s*>=\\s*1\\b|\\b1\\s*<=\\s*${esc}\\b)`).test(guardCond)
 }
 
 /**
  * 4-way effect termination lattice:
  * 1. Acyclic => proved (`static-ir-proved`)
- * 2. Cyclic with monotonic ranking => proved (`smt-proved` / `static-ir-proved`)
- * 3. Cyclic with BMC counterexample k=2..8 => fail (`bounded-model-checked`)
- * 4. Unresolved cycle => inconclusive (`bounded-model-checked`)
+ * 2. Every cyclic SCC/self-loop proved with exact-var ranking => proved (`static-ir-proved`)
+ * 3. Unguarded loop or Z3 `sat` => fail (`effect-infinite-loop`)
+ * 4. Unresolved cycle / mutual cycle / Z3 `unknown` or `unavailable` => inconclusive
  */
 export const checkEffectTermination = async (
   comp: LoweredReactComponent,
-  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly maxBmcDepth?: number }
+  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly maxBmcDepth?: number; readonly cache?: VcCache }
 ): Promise<{ readonly lattice: EffectTerminationLattice; readonly findings: ReactFinding[]; readonly receipts: EngineReceipt[] }> => {
   const edges = new Map<string, string[]>()
   const selfLoops: {
@@ -204,10 +240,11 @@ export const checkEffectTermination = async (
     readonly hasGuard: boolean
     readonly guardCond?: string
     readonly ranking?: string
+    readonly missingDeps: boolean
   }[] = []
 
   for (const eff of comp.effects) {
-    const depStates = eff.deps.filter((d) => comp.stateVars.has(d))
+    const depStates = eff.hasDeps ? eff.deps.filter((d) => comp.stateVars.has(d)) : [...new Set(eff.writesState.map((w) => w.stateName))]
     for (const w of eff.writesState) {
       for (const r of depStates) {
         const list = edges.get(r) ?? []
@@ -222,82 +259,131 @@ export const checkEffectTermination = async (
           hasGuard: w.guardCondition !== undefined,
           ...(w.guardCondition !== undefined ? { guardCond: w.guardCondition } : {}),
           ...(eff.rankingAnnotation !== undefined ? { ranking: eff.rankingAnnotation } : {}),
+          missingDeps: !eff.hasDeps,
         })
       }
     }
   }
 
-  const cycle = findStateCycle(edges)
-  if (cycle === undefined) {
+  const sccs = findCyclicSccs(edges)
+  if (sccs.length === 0) {
     return { lattice: { status: "proved", reason: "acyclic", level: "static-ir-proved" }, findings: [], receipts: [] }
   }
 
-  const ranked = selfLoops.find((l) => l.ranking !== undefined || (l.hasGuard && l.delta !== undefined && l.delta < 0 && l.guardCond !== undefined && />\s*0/.test(l.guardCond)))
-  if (ranked !== undefined) {
-    const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n(assert (> n 0))\n(assert (= n_next (+ n ${ranked.delta ?? -1})))\n(assert (not (and (>= n_next 0) (< n_next n))))\n(check-sat)\n`
-    const res = await runZ3Smt2(smt, {
-      logic: "QF_LIA",
-      ruleId: `screenproof/react/termination/${comp.name}`,
-      timeoutMs: opts.timeoutMs ?? 3000,
-      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-    })
-    if (res.status === "unsat" && res.receipt !== undefined) {
-      return {
-        lattice: { status: "proved", reason: "ranking-function", level: "smt-proved", witness: ranked.ranking ?? `${ranked.state} strictly decreases` },
-        findings: [],
-        receipts: [res.receipt],
-      }
-    }
-    return {
-      lattice: { status: "proved", reason: "ranking-function", level: "static-ir-proved", witness: ranked.ranking ?? `${ranked.state} decreases toward guard` },
-      findings: [],
-      receipts: [],
+  const maxK = Math.min(8, Math.max(2, opts.maxBmcDepth ?? 8))
+  const findings: ReactFinding[] = []
+  const receipts: EngineReceipt[] = []
+  const witnesses: string[] = []
+  const firstCycle = sccs[0]!
+  let hasFail = false
+  let hasUnresolved = false
+
+  for (const scc of sccs) {
+    if (scc.length > 1) {
+      hasUnresolved = true
+      findings.push({
+        code: "effect-cycle-unresolved",
+        severity: "inconclusive",
+        component: comp.name,
+        line: selfLoops[0]?.line ?? comp.effects[0]?.line ?? comp.line,
+        level: "bounded-model-checked",
+        message: `Mutual effect state cycle (${scc.join(" -> ")}) lacks a proved joint ranking function within k=${maxK}.`,
+      })
     }
   }
 
-  const maxK = Math.min(8, Math.max(2, opts.maxBmcDepth ?? 8))
-  const unguardedLoop = selfLoops.find((l) => !l.hasGuard && (l.delta === undefined || l.delta !== 0))
-  if (unguardedLoop !== undefined) {
-    const step = unguardedLoop.delta ?? 1
-    const trace = Array.from({ length: maxK }, (_, i) => `${unguardedLoop.state}=${i * step}`).join(" -> ")
+  for (const loop of selfLoops) {
+    if (!loop.hasGuard && (loop.delta === undefined || loop.delta !== 0)) {
+      hasFail = true
+      const step = loop.delta ?? 1
+      const trace = Array.from({ length: maxK }, (_, i) => `${loop.state}=${i * step}`).join(" -> ")
+      findings.push({
+        code: "effect-infinite-loop",
+        severity: "error",
+        component: comp.name,
+        line: loop.line,
+        level: "bounded-model-checked",
+        message: loop.missingDeps
+          ? `Effect without dependency array updates "${loop.state}" unconditionally, creating a non-terminating re-render loop.`
+          : `Effect updates dependency "${loop.state}" unconditionally, creating a non-terminating re-render cycle (${loop.state} -> ${loop.state}).`,
+        counterexample: `k=${maxK}: ${trace}`,
+      })
+      continue
+    }
+    const canCheckRank = loop.hasGuard && loop.delta !== undefined && loop.delta < 0 && guardBoundsState(loop.guardCond, loop.state)
+    if (canCheckRank) {
+      const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n(assert (> n 0))\n(assert (= n_next (+ n ${loop.delta!})))\n(assert (not (and (>= n_next 0) (< n_next n))))\n(check-sat)\n`
+      const res = await runZ3Smt2(smt, {
+        logic: "QF_LIA",
+        ruleId: `screenproof/react/termination/${comp.name}/${loop.state}`,
+        timeoutMs: opts.timeoutMs ?? 3000,
+        ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+        ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      })
+      if (res.status === "unsat") {
+        witnesses.push(loop.ranking ?? `${loop.state} strictly decreases by ${loop.delta!}`)
+        if (res.receipt !== undefined) receipts.push(res.receipt)
+      } else if (res.status === "sat") {
+        hasFail = true
+        findings.push({
+          code: "effect-infinite-loop",
+          severity: "error",
+          component: comp.name,
+          line: loop.line,
+          level: "bounded-model-checked",
+          message: `Ranking check for "${loop.state}" (delta=${loop.delta!}) was refuted by Z3; loop may not terminate.`,
+          ...(res.model !== undefined ? { counterexample: res.model.slice(0, 200) } : {}),
+        })
+      } else {
+        hasUnresolved = true
+        findings.push({
+          code: "effect-cycle-unresolved",
+          severity: "inconclusive",
+          component: comp.name,
+          line: loop.line,
+          level: "bounded-model-checked",
+          message: `Termination proof for "${loop.state}" was ${res.status}; cannot prove termination.`,
+        })
+      }
+      continue
+    }
+    hasUnresolved = true
+    findings.push({
+      code: "effect-cycle-unresolved",
+      severity: "inconclusive",
+      component: comp.name,
+      line: loop.line,
+      level: "bounded-model-checked",
+      message: `Effect state cycle on "${loop.state}" lacks a proved guard bounding "${loop.state}" and negative delta within k=${maxK}.`,
+    })
+  }
+
+  if (hasFail) {
+    const firstErr = findings.find((f) => f.code === "effect-infinite-loop")
     return {
       lattice: {
         status: "fail",
         reason: "bmc-counterexample",
         level: "bounded-model-checked",
         depth: maxK,
-        cycle,
-        counterexample: `k=${maxK}: ${trace}`,
+        cycle: firstCycle,
+        counterexample: firstErr?.counterexample ?? `k=${maxK}`,
       },
-      findings: [
-        {
-          code: "effect-infinite-loop",
-          severity: "error",
-          component: comp.name,
-          line: unguardedLoop.line,
-          level: "bounded-model-checked",
-          message: `Effect updates dependency "${unguardedLoop.state}" unconditionally, creating a non-terminating re-render cycle (${cycle.join(" -> ")}).`,
-          counterexample: `k=${maxK}: ${trace}`,
-        },
-      ],
-      receipts: [],
+      findings,
+      receipts,
     }
   }
-
-  const line = selfLoops[0]?.line ?? comp.effects[0]?.line ?? comp.line
+  if (hasUnresolved) {
+    return {
+      lattice: { status: "inconclusive", reason: "unresolved-cycle", level: "bounded-model-checked", cycle: firstCycle },
+      findings,
+      receipts,
+    }
+  }
   return {
-    lattice: { status: "inconclusive", reason: "unresolved-cycle", level: "bounded-model-checked", cycle },
-    findings: [
-      {
-        code: "effect-cycle-unresolved",
-        severity: "inconclusive",
-        component: comp.name,
-        line,
-        level: "bounded-model-checked",
-        message: `Effect state cycle (${cycle.join(" -> ")}) lacks a proved ranking function or BMC divergence witness within k=${maxK}.`,
-      },
-    ],
-    receipts: [],
+    lattice: { status: "proved", reason: "ranking-function", level: "static-ir-proved", witness: witnesses.join("; ") },
+    findings: [],
+    receipts,
   }
 }
 

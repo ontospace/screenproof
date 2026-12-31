@@ -95,6 +95,10 @@ export interface RuleContext {
   readonly dfa: {
     readonly record: (label: string, assertionCount: number) => EngineReceipt
   }
+  /** Memoize per-run rule computations (e.g. parsed JSON or AST analyses shared across rules in a pack). */
+  readonly memo?: <T>(key: string, compute: () => T) => T
+  /** Record that the rule actually inspected `count` real inputs/targets (prevents empty no-op rules from reporting `proved`). */
+  readonly markChecked?: (count?: number) => void
   readonly browser?: {
     readonly engine: "blood-browser" | "chromium"
     readonly snapshot: (url: string) => Promise<unknown>

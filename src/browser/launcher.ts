@@ -202,6 +202,8 @@ const waitForDevToolsEndpoint = async (proc: ChildProcess, userDataDir: string, 
     throw new CdpError(`Timed out waiting for DevTools endpoint after ${timeoutMs}ms. Output: ${output.trim().slice(0, 400)}`)
   } finally {
     proc.off("exit", onExit)
+    proc.stdout?.off("data", onData)
+    proc.stderr?.off("data", onData)
   }
 }
 
@@ -216,7 +218,23 @@ const probeOk = async (fn: () => Promise<unknown>): Promise<boolean> => {
 
 /** Negotiate live CDP domain and method capabilities for an attached page session. */
 export const probeCapabilities = async (page: CdpPage, engine: LaunchedEngineKind): Promise<BrowserCapabilities> => {
-  const domSnapshot = await probeOk(() => page.send("DOMSnapshot.captureSnapshot", { computedStyles: [] }))
+  const [domSnapshot, computedStyleForNode, layoutShift] = await Promise.all([
+    probeOk(() => page.send("DOMSnapshot.captureSnapshot", { computedStyles: [] })),
+    probeOk(async () => {
+      const doc = await page.send("DOM.getDocument", {})
+      const root = doc.root as { nodeId?: number } | undefined
+      if (typeof root?.nodeId !== "number") throw new Error("Missing root nodeId")
+      const html = await page.send("DOM.querySelector", { nodeId: root.nodeId, selector: "html" })
+      const targetNodeId = typeof html.nodeId === "number" && html.nodeId > 0 ? html.nodeId : root.nodeId
+      await page.send("CSS.getComputedStyleForNode", { nodeId: targetNodeId })
+    }),
+    probeOk(async () => {
+      const supported = await page.evaluate<boolean>(
+        `Boolean(typeof PerformanceObserver === "function" && Array.isArray(PerformanceObserver.supportedEntryTypes) && PerformanceObserver.supportedEntryTypes.includes("layout-shift"))`
+      )
+      if (!supported) throw new Error("layout-shift unsupported")
+    }),
+  ])
   const pageScaleFactor = await probeOk(async () => {
     await page.send("Emulation.setPageScaleFactor", { pageScaleFactor: 2 })
     await page.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 })
@@ -232,20 +250,6 @@ export const probeCapabilities = async (page: CdpPage, engine: LaunchedEngineKin
           await page.send("Blood.restore", {})
         })
       : false
-  const computedStyleForNode = await probeOk(async () => {
-    const doc = await page.send("DOM.getDocument", {})
-    const root = doc.root as { nodeId?: number } | undefined
-    if (typeof root?.nodeId !== "number") throw new Error("Missing root nodeId")
-    const html = await page.send("DOM.querySelector", { nodeId: root.nodeId, selector: "html" })
-    const targetNodeId = typeof html.nodeId === "number" && html.nodeId > 0 ? html.nodeId : root.nodeId
-    await page.send("CSS.getComputedStyleForNode", { nodeId: targetNodeId })
-  })
-  const layoutShift = await probeOk(async () => {
-    const supported = await page.evaluate<boolean>(
-      `Boolean(typeof PerformanceObserver === "function" && Array.isArray(PerformanceObserver.supportedEntryTypes) && PerformanceObserver.supportedEntryTypes.includes("layout-shift"))`
-    )
-    if (!supported) throw new Error("layout-shift unsupported")
-  })
   return { domSnapshot, pageScaleFactor, visionDeficiency, bloodCheckpoint, computedStyleForNode, layoutShift }
 }
 
@@ -354,8 +358,12 @@ export const launchBrowser = async (options: LaunchBrowserOptions = {}): Promise
     if (activePage !== undefined) await activePage.client.close()
     await stopProcessAndCleanup(proc, userDataDir)
   }
-  const onSignal = (): void => {
-    void close()
+  const onSignal = (signal: NodeJS.Signals): void => {
+    void close().finally(() => {
+      if (process.listenerCount(signal) === 0) {
+        process.kill(process.pid, signal)
+      }
+    })
   }
   process.once("SIGINT", onSignal)
   process.once("SIGTERM", onSignal)

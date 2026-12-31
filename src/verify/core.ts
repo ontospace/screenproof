@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Core verification facade wiring EngineProviders and zero-lsc proveUiMachineSource pipeline.
+// lemmascript-exempt(io-adapter): Core verification facade wiring lazy EngineProviders, shared TS AST cache, and zero-lsc proveUiMachineSource.
 import type { EngineProviders } from "../kernel/runner"
 import type { EngineReceipt, ProofLevel } from "../receipt"
 import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"
@@ -17,13 +17,18 @@ export interface VerifyProvidersOptions {
   readonly signal?: AbortSignal
 }
 
-/** Build `EngineProviders` backed by real standalone `z3` and dual native/WASM `bayleaf`. */
+/** Build `EngineProviders` backed by lazy standalone `z3` and dual native/WASM `bayleaf` (zero startup subprocess tax). */
 export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): EngineProviders => {
   const cache = opts.cache ?? (opts.cacheDir !== undefined ? createVcCache({ diskDir: opts.cacheDir }) : createVcCache())
-  const z3Ver = getZ3Version(opts.z3Path)
-  const bayleafVer = getBayleafVersion(opts.bayleafPath)
+  let cachedVersionTag: string | undefined
+  const getVersionTag = (): string => {
+    if (cachedVersionTag === undefined) {
+      cachedVersionTag = `${getZ3Version(opts.z3Path)}|${getBayleafVersion(opts.bayleafPath)}`
+    }
+    return cachedVersionTag
+  }
   return {
-    solverVersionTag: `${z3Ver}|${bayleafVer}`,
+    solverVersionTag: "lazy",
     smtCheck: async (smt2, smtOpts) => {
       const res = await runZ3Smt2(smt2, {
         logic: smtOpts.logic,
@@ -33,6 +38,7 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
         ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       })
+      getVersionTag()
       return {
         status: res.status,
         ...(res.model !== undefined ? { model: res.model } : {}),
@@ -48,6 +54,7 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
         ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       })
+      getVersionTag()
       return {
         status: res.status,
         ...(res.counterexample !== undefined ? { model: res.counterexample } : {}),

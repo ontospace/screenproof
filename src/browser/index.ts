@@ -42,3 +42,5 @@ export type {
   LaunchedEngineKind,
   SkippedNeedsChromiumResult,
 } from "./launcher"
+export { auditPageJank } from "../verify/deep/jank/live-jank-oracle"
+export type { JankOracleOptions, JankOracleReport } from "../verify/deep/jank/live-jank-oracle"

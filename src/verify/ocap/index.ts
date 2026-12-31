@@ -145,8 +145,9 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
   }
 
   // BFS transitive import / re-export graph traversal
-  while (queue.length > 0) {
-    const curPath = queue.shift()
+  let qIdx = 0
+  while (qIdx < queue.length) {
+    const curPath = queue[qIdx++]
     if (curPath === undefined) continue
     reachable.push(curPath)
     const mod = moduleMap.get(curPath)
@@ -154,11 +155,31 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
     const chain = chainMap.get(curPath) ?? [curPath]
     const sf = ts.createSourceFile(curPath, mod.code, ts.ScriptTarget.Latest, true, curPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
 
-    // Track aliases of globalThis / window / self
+    // Track aliases of globalThis / window / self / global
     const globalAliases = new Set<string>(GLOBAL_ROOTS)
+    const isGlobalRootExpr = (expr: import("typescript").Expression): boolean => {
+      if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
+        return isGlobalRootExpr(expr.expression)
+      }
+      if (ts.isIdentifier(expr)) return globalAliases.has(expr.text)
+      if (ts.isPropertyAccessExpression(expr)) {
+        return isGlobalRootExpr(expr.expression) && GLOBAL_ROOTS.has(expr.name.text)
+      }
+      return false
+    }
+    const unwrapGlobalReceiver = (expr: import("typescript").Expression): string => {
+      if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
+        return unwrapGlobalReceiver(expr.expression)
+      }
+      if (ts.isIdentifier(expr)) return expr.text
+      if (ts.isPropertyAccessExpression(expr) && isGlobalRootExpr(expr.expression)) {
+        return expr.name.text
+      }
+      return ""
+    }
     const collectAliases = (node: import("typescript").Node): void => {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-        if (ts.isIdentifier(node.initializer) && globalAliases.has(node.initializer.text)) {
+        if (isGlobalRootExpr(node.initializer)) {
           globalAliases.add(node.name.text)
         }
       }
@@ -197,23 +218,37 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
         enqueueSpec(node.moduleSpecifier.text, node.getStart(sf))
       } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments[0] !== undefined) {
         const dyn = evalConstString(ts, node.arguments[0])
-        if (dyn !== undefined) enqueueSpec(dyn, node.getStart(sf))
+        if (dyn !== undefined) {
+          enqueueSpec(dyn, node.getStart(sf))
+        } else {
+          const argText = node.arguments[0].getText(sf)
+          findings.push({
+            code: "dynamic-global-access",
+            severity: "inconclusive",
+            capability: "unknown",
+            authority: `import(${argText})`,
+            location: `${curPath}:${lineOf(sf, node.getStart(sf))}`,
+            importChain: chain,
+            message: `Dynamic import(${argText}) prevents static capability confinement proof.`,
+          })
+        }
       }
 
       // Bracket access on global root or alias: globalThis["fetch"], window["f" + "etch"], globalThis[k]
-      if (ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) && globalAliases.has(node.expression.text)) {
+      if (ts.isElementAccessExpression(node) && isGlobalRootExpr(node.expression)) {
         const loc = `${curPath}:${lineOf(sf, node.getStart(sf))}`
+        const recvText = node.expression.getText(sf)
         const key = node.argumentExpression !== undefined ? evalConstString(ts, node.argumentExpression) : undefined
         if (key !== undefined) {
           const cap = GLOBAL_AUTHORITIES[key]
           if (cap !== undefined) {
             recordAuthority(
               cap,
-              `${node.expression.text}["${key}"]`,
+              `${recvText}["${key}"]`,
               "reflective-global-escape",
               loc,
               chain,
-              `Reflective global access ${node.expression.text}["${key}"] escapes capability confinement (${cap}).`
+              `Reflective global access ${recvText}["${key}"] escapes capability confinement (${cap}).`
             )
           }
         } else {
@@ -221,10 +256,10 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
             code: "dynamic-global-access",
             severity: "inconclusive",
             capability: "unknown",
-            authority: `${node.expression.text}[<dynamic>]`,
+            authority: `${recvText}[<dynamic>]`,
             location: loc,
             importChain: chain,
-            message: `Dynamic bracket access on "${node.expression.text}" prevents static capability confinement proof.`,
+            message: `Dynamic bracket access on "${recvText}" prevents static capability confinement proof.`,
           })
         }
       }
@@ -235,19 +270,20 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
         if (callName === "Reflect.get" || callName === "Object.getOwnPropertyDescriptor") {
           const target = node.arguments[0]
           const keyArg = node.arguments[1]
-          if (target !== undefined && ts.isIdentifier(target) && globalAliases.has(target.text)) {
+          if (target !== undefined && isGlobalRootExpr(target)) {
             const loc = `${curPath}:${lineOf(sf, node.getStart(sf))}`
+            const targetText = target.getText(sf)
             const key = keyArg !== undefined ? evalConstString(ts, keyArg) : undefined
             if (key !== undefined) {
               const cap = GLOBAL_AUTHORITIES[key]
               if (cap !== undefined) {
                 recordAuthority(
                   cap,
-                  `${callName}(${target.text}, "${key}")`,
+                  `${callName}(${targetText}, "${key}")`,
                   "reflective-global-escape",
                   loc,
                   chain,
-                  `${callName}(${target.text}, "${key}") acquires ambient ${cap} authority outside manifest.`
+                  `${callName}(${targetText}, "${key}") acquires ambient ${cap} authority outside manifest.`
                 )
               }
             } else {
@@ -255,7 +291,7 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
                 code: "dynamic-global-access",
                 severity: "inconclusive",
                 capability: "unknown",
-                authority: `${callName}(${target.text}, <dynamic>)`,
+                authority: `${callName}(${targetText}, <dynamic>)`,
                 location: loc,
                 importChain: chain,
                 message: `Dynamic reflective global lookup via ${callName} prevents static confinement proof.`,
@@ -265,32 +301,38 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
         }
       }
 
-      // Property access on global root / document.cookie / navigator.sendBeacon / process.env
+      // Property access on global root (including chained window.document.cookie, globalThis.process.env)
       if (ts.isPropertyAccessExpression(node)) {
-        const recv = ts.isIdentifier(node.expression) ? node.expression.text : ""
         const prop = node.name.text
         const cap = GLOBAL_AUTHORITIES[prop]
-        if (
-          cap !== undefined &&
-          (globalAliases.has(recv) ||
+        if (cap !== undefined) {
+          const isDirectGlobal = isGlobalRootExpr(node.expression)
+          const recv = unwrapGlobalReceiver(node.expression)
+          const isChainedAmbient =
             (recv === "document" && prop === "cookie") ||
             (recv === "navigator" && (prop === "sendBeacon" || prop === "clipboard" || prop === "geolocation")) ||
             (recv === "process" && prop === "env") ||
-            (recv === "crypto" && prop === "subtle"))
-        ) {
-          recordAuthority(
-            cap,
-            `${recv}.${prop}`,
-            globalAliases.has(recv) ? "reflective-global-escape" : "ambient-authority-escape",
-            `${curPath}:${lineOf(sf, node.getStart(sf))}`,
-            chain,
-            `Ambient authority "${recv}.${prop}" (${cap}) is not granted by capability manifest.`
-          )
+            (recv === "crypto" && prop === "subtle")
+          if (isDirectGlobal || isChainedAmbient) {
+            const fullText = node.getText(sf)
+            recordAuthority(
+              cap,
+              fullText,
+              isDirectGlobal ? "reflective-global-escape" : "ambient-authority-escape",
+              `${curPath}:${lineOf(sf, node.getStart(sf))}`,
+              chain,
+              `Ambient authority "${fullText}" (${cap}) is not granted by capability manifest.`
+            )
+          }
         }
       }
 
-      // Bare global ambient calls: fetch(...), eval(...), new WebSocket(...), localStorage
-      if (ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node.parent) && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)) {
+      // Bare global ambient calls: fetch(...), fetch.call(...), eval(...), localStorage.getItem(...)
+      if (
+        ts.isIdentifier(node) &&
+        !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) &&
+        !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
+      ) {
         const isPropKey = ts.isPropertyAssignment(node.parent) && node.parent.name === node
         const cap = !isPropKey ? GLOBAL_AUTHORITIES[node.text] : undefined
         if (

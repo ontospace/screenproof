@@ -6,7 +6,7 @@ import { checkLayoutGeometry, emitLayoutSmt2, lConst, type LayoutBox, type Linea
 import { checkPlasticityEquivalence } from "../check/plasticity/index"
 import { verifySessionProtocol, type SessionRole } from "../check/protocol/index"
 import { verifyRouteTable, type RouteTable } from "../check/routing/index"
-import { verifyStatechart, type Statechart } from "../check/statechart/index"
+import { verifyStatechart, verifyTemporalProperties, type Statechart, type TemporalProperty } from "../check/statechart/index"
 import { verifyTimedAutomaton, type TimedAutomaton, type TimingProperty } from "../check/timing/index"
 import { checkViewSoundness, type ViewSoundnessSpec } from "../check/view/index"
 import { definePlugin, defineRule } from "../kernel/define"
@@ -26,7 +26,7 @@ const statechartRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /statechart\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<Statechart>(ctx.project, /statechart\.json$/i)) {
+    for (const { path, data } of readMatchingJson<Statechart & { readonly properties?: readonly TemporalProperty[] }>(ctx.project, /statechart\.json$/i)) {
       const report = verifyStatechart(data, { maxConfigurations: ctx.engines.maxStates })
       const receipt = ctx.modelChecker.record(`statechart:${path}`, Math.max(1, data.nodes.length + data.transitions.length), report.inconclusive ? "inconclusive" : "verified")
       for (const f of report.findings) {
@@ -40,6 +40,21 @@ const statechartRule = defineRule({
             receipt: report.inconclusive ? undefined : receipt,
           })
         )
+      }
+      if (data.properties !== undefined && data.properties.length > 0) {
+        const tempReport = verifyTemporalProperties(data, data.properties, { maxConfigurations: ctx.engines.maxStates })
+        for (const tf of tempReport.findings) {
+          out.push(
+            makeDiag({
+              ctx,
+              location: `${path}:${tf.propertyId}`,
+              message: tf.message,
+              proofLevel: "model-checked",
+              severity: "error",
+              receipt: tempReport.inconclusive ? undefined : receipt,
+            })
+          )
+        }
       }
     }
     return out

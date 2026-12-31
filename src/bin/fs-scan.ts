@@ -1,18 +1,46 @@
-// lemmascript-exempt(io-adapter): Zero-Bun .gitignore-aware file scanner with max-files, max-duration, and AbortSignal caps.
+// lemmascript-exempt(io-adapter): Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
-import { join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import type { ProjectSnapshot } from "../kernel/types"
 
-const ALWAYS_SKIP_DIRS = new Set([".git", "node_modules", "dist", ".screenproof-cache", ".lemmascript", ".cache", "coverage"])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|contract|json)$/
+const ALWAYS_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  ".screenproof-cache",
+  ".lemmascript",
+  ".cache",
+  "coverage",
+  ".next",
+  "build",
+  "out",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".vercel",
+  "storybook-static",
+  "vendor",
+  ".expo",
+  ".claude",
+  ".agents",
+  ".cursor",
+  ".codex",
+  ".gemini",
+])
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract|json)$/
+const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 interface IgnoreMatcher {
   readonly regex: RegExp
   readonly negated: boolean
   readonly dirOnly: boolean
+  readonly baseRel: string
 }
 
-const globToRegex = (pattern: string): RegExp => {
+const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
+
+const globToRegex = (rawPattern: string): RegExp => {
+  const pattern = collapseDoubleStars(rawPattern)
   let out = ""
   const anchored = pattern.startsWith("/")
   const clean = anchored ? pattern.slice(1) : pattern
@@ -38,10 +66,14 @@ const globToRegex = (pattern: string): RegExp => {
   return new RegExp(`${prefix}${out}(?:/.*)?$`)
 }
 
-const parseGitignore = (rootDir: string): readonly IgnoreMatcher[] => {
-  const path = join(rootDir, ".gitignore")
-  if (!existsSync(path)) return []
-  const raw = readFileSync(path, "utf8")
+const parseGitignoreFile = (filePath: string, baseRel: string): readonly IgnoreMatcher[] => {
+  if (!existsSync(filePath)) return []
+  let raw: string
+  try {
+    raw = readFileSync(filePath, "utf8")
+  } catch {
+    return []
+  }
   const matchers: IgnoreMatcher[] = []
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim()
@@ -51,19 +83,41 @@ const parseGitignore = (rootDir: string): readonly IgnoreMatcher[] => {
     const dirOnly = body.endsWith("/")
     const pat = dirOnly ? body.slice(0, -1) : body
     if (pat.length === 0) continue
-    matchers.push({ regex: globToRegex(pat), negated, dirOnly })
+    matchers.push({ regex: globToRegex(pat), negated, dirOnly, baseRel })
   }
   return matchers
+}
+
+const collectAncestorMatchers = (scanRoot: string): readonly IgnoreMatcher[] => {
+  const dirs: string[] = []
+  let cur = dirname(scanRoot)
+  while (true) {
+    dirs.push(cur)
+    if (existsSync(join(cur, ".git"))) break
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const out: IgnoreMatcher[] = []
+  for (let i = dirs.length - 1; i >= 0; i -= 1) {
+    const dir = dirs[i]!
+    const gi = join(dir, ".gitignore")
+    if (existsSync(gi)) {
+      out.push(...parseGitignoreFile(gi, relative(dir, scanRoot).replaceAll("\\", "/")))
+    }
+  }
+  return out
 }
 
 const isIgnored = (relPath: string, isDir: boolean, matchers: readonly IgnoreMatcher[]): boolean => {
   let ignored = false
   for (const m of matchers) {
+    const target = m.baseRel.length === 0 ? relPath : m.baseRel.startsWith("..") ? relPath : `${m.baseRel}/${relPath}`
     if (m.dirOnly && !isDir) {
-      if (m.regex.test(`${relPath}/`) && !m.negated) ignored = true
+      if (m.regex.test(`${target}/`) && !m.negated) ignored = true
       continue
     }
-    if (m.regex.test(relPath)) ignored = !m.negated
+    if (m.regex.test(target)) ignored = !m.negated
   }
   return ignored
 }
@@ -72,21 +126,25 @@ export interface ScanResult {
   readonly rootDir: string
   readonly files: readonly string[]
   readonly capHit: "max-files" | "max-duration" | "cancelled" | undefined
+  readonly singleFile?: boolean
 }
 
-/** Walk `targetPath` respecting `.gitignore`, `--max-files`, `--max-duration`, and `AbortSignal`. */
+/** Walk `targetPath` respecting ancestor/nested `.gitignore`, `--max-files`, `--max-duration`, and `AbortSignal`. */
 export const scanProjectFiles = (targetPath: string, options: { readonly maxFiles?: number; readonly maxDurationMs?: number; readonly signal?: AbortSignal } = {}): ScanResult => {
   const abs = resolve(targetPath)
   if (!existsSync(abs)) throw new Error(`Path does not exist: ${targetPath}`)
   const st = statSync(abs)
-  if (st.isFile()) return { rootDir: resolve(abs, ".."), files: [abs], capHit: undefined }
+  if (st.isFile()) {
+    const rootDir = dirname(abs)
+    return { rootDir, files: [relative(rootDir, abs).replaceAll("\\", "/")], capHit: undefined, singleFile: true }
+  }
 
-  const matchers = parseGitignore(abs)
+  const rootMatchers = [...collectAncestorMatchers(abs), ...parseGitignoreFile(join(abs, ".gitignore"), "")]
   const deadline = options.maxDurationMs !== undefined ? Date.now() + options.maxDurationMs : undefined
   const files: string[] = []
   let capHit: ScanResult["capHit"]
 
-  const visit = (dir: string): void => {
+  const visit = (dir: string, matchers: readonly IgnoreMatcher[], isRoot: boolean): void => {
     if (capHit !== undefined) return
     if (options.signal?.aborted) {
       capHit = "cancelled"
@@ -96,9 +154,10 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
       capHit = "max-duration"
       return
     }
+    const localMatchers = isRoot ? matchers : parseLocalMatchers(dir, abs, matchers)
     let entries
     try {
-      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     } catch {
       return
     }
@@ -116,13 +175,13 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
       const rel = relative(abs, full).replaceAll("\\", "/")
       if (entry.isDirectory()) {
         if (ALWAYS_SKIP_DIRS.has(entry.name)) continue
-        if (isIgnored(rel, true, matchers)) continue
-        visit(full)
+        if (isIgnored(rel, true, localMatchers)) continue
+        visit(full, localMatchers, false)
         continue
       }
       if (!entry.isFile()) continue
       if (!SOURCE_EXT_RE.test(entry.name)) continue
-      if (isIgnored(rel, false, matchers)) continue
+      if (isIgnored(rel, false, localMatchers)) continue
       if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
         capHit = "max-files"
         return
@@ -131,8 +190,21 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
     }
   }
 
-  visit(abs)
+  visit(abs, rootMatchers, true)
   return { rootDir: abs, files, capHit }
+}
+
+const parseLocalMatchers = (dir: string, absRoot: string, parent: readonly IgnoreMatcher[]): readonly IgnoreMatcher[] => {
+  const gi = join(dir, ".gitignore")
+  if (!existsSync(gi)) return parent
+  const local = parseGitignoreFile(gi, "")
+  if (local.length === 0) return parent
+  const prefix = `${relative(absRoot, dir).replaceAll("\\", "/")}/`
+  const wrapped: IgnoreMatcher[] = local.map((m) => ({
+    ...m,
+    regex: new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${m.regex.source.replace(/^\^/, "").replace(/^\(\?:\^\|\/\)/, "(?:.*/)?")}`),
+  }))
+  return [...parent, ...wrapped]
 }
 
 export interface ProjectFeatures {
@@ -141,10 +213,13 @@ export interface ProjectFeatures {
   readonly hasEffect: boolean
   readonly hasExact: boolean
   readonly hasLintPreset: boolean
+  readonly hasI18nCatalog?: boolean
+  readonly hasSsr?: boolean
+  readonly hasAiBoundary?: boolean
 }
 
 /** Detect framework and lint preset markers read-only from `package.json` and lint config files. */
-export const detectProjectFeatures = (rootDir: string): ProjectFeatures => {
+export const detectProjectFeatures = (rootDir: string, files: readonly string[] = []): ProjectFeatures => {
   const pkgPath = join(rootDir, "package.json")
   let deps: Record<string, string> = {}
   if (existsSync(pkgPath)) {
@@ -167,17 +242,28 @@ export const detectProjectFeatures = (rootDir: string): ProjectFeatures => {
       return false
     }
   })
+  const hasI18nCatalog = files.some((f) => /(?:^|\/)(?:locales|messages|i18n)\/[^/]+\.json$/i.test(f))
+  const hasSsr = "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps
+  const hasAiBoundary = "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps
   return {
     hasReact: "react" in deps || "react-dom" in deps,
     hasExpo: "expo" in deps || "react-native" in deps,
     hasEffect: "effect" in deps,
     hasExact: "exact" in deps || existsSync(join(rootDir, "contracts")),
     hasLintPreset,
+    hasI18nCatalog,
+    hasSsr,
+    hasAiBoundary,
   }
 }
 
-/** Build a cached `ProjectSnapshot` from a completed file scan for `runRules`. */
-export const buildProjectSnapshot = (scan: { readonly rootDir: string; readonly files: readonly string[] }, features: ProjectFeatures): ProjectSnapshot => {
+/** Build a cached `ProjectSnapshot` from a completed file scan for `runRules` with a per-file size cap. */
+export const buildProjectSnapshot = (
+  scan: { readonly rootDir: string; readonly files: readonly string[] },
+  features: ProjectFeatures,
+  options: { readonly maxFileBytes?: number } = {}
+): ProjectSnapshot => {
+  const maxBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const fileCache = new Map<string, string | undefined>()
   return {
     rootDir: scan.rootDir,
@@ -187,10 +273,21 @@ export const buildProjectSnapshot = (scan: { readonly rootDir: string; readonly 
     hasExpo: features.hasExpo,
     hasExact: features.hasExact,
     hasLintPreset: features.hasLintPreset,
+    ...(features.hasI18nCatalog !== undefined ? { hasI18nCatalog: features.hasI18nCatalog } : {}),
+    ...(features.hasSsr !== undefined ? { hasSsr: features.hasSsr } : {}),
+    ...(features.hasAiBoundary !== undefined ? { hasAiBoundary: features.hasAiBoundary } : {}),
     readFile: (relPath) => {
       if (fileCache.has(relPath)) return fileCache.get(relPath)
       const abs = resolve(scan.rootDir, relPath)
-      const text = existsSync(abs) ? readFileSync(abs, "utf8") : undefined
+      let text: string | undefined
+      try {
+        const st = statSync(abs, { throwIfNoEntry: false })
+        if (st && st.isFile() && st.size <= maxBytes) {
+          text = readFileSync(abs, "utf8")
+        }
+      } catch {
+        text = undefined
+      }
       fileCache.set(relPath, text)
       return text
     },

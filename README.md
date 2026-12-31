@@ -61,9 +61,9 @@ bunx screenproof init
 
 With npm, replace `bunx` with `npx`.
 
-### Check rules in your editor and linter
+### Pair with ESLint or Oxlint
 
-Add the companion plugin to catch Screenproof rules alongside your existing ESLint 9 or Oxlint setup:
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` alone does **not** run Screenproof's full formal verification engines — it adds fast, syntax-level checks inside your editor and linter, while `screenproof check`, `screenproof prove`, and `screenproof crawl` run the solver, model-checking, automata, data-flow, and browser engines.
 
 ```ts
 import { withScreenproof } from "@ontoapp/screenproof/eslint"
@@ -74,6 +74,38 @@ export default withScreenproof({
 ```
 
 See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for preset options.
+
+## How formal verification of UI works
+
+Linters inspect one syntax pattern at a time. Unit and E2E tests check a handful of click paths, viewport widths, and timings. Real frontend failures hide in the combinations tests miss: a 347px viewport where a sticky bar hides a focused button, an `event.origin` regex fooled by `https://app.example.evil.com`, an async fetch resolving after unmount, or a modal focus loop with no Escape path.
+
+Formal verification extracts a mathematical model from your code, checks **every** reachable state, input, or numeric range inside that model, and returns a concrete counterexample (a failing input, state trace, spoofed origin, or viewport width) when a property breaks:
+
+1. **Extract a model** from TypeScript/TSX ASTs, reducers, routes, CSS tokens/keyframes, locale catalogs, and optional JSON specs.
+2. **Verify every modeled case** using the right mathematical engine for the property.
+3. **Return a proof or counterexample** recorded in a `VerificationReceipt` with an exact [proof level](./docs/proof-levels.md).
+
+| UI problem                            | Technique                                    | What it proves                                                                                          |
+| ------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| State invariants & migrations         | SMT / Dafny solving (Bayleaf + Z3)           | Every `update(state, msg)` keeps your invariant true; storage `up`/`down` migrations round-trip         |
+| Flows, routes, focus & protocols      | Exhaustive model checking (BFS, Tarjan SCC)  | No unreachable screens, dead ends, focus traps, shadowed routes, or protocol deadlocks                  |
+| `postMessage`, retries & timers       | Finite & timed automata (NFA→DFA, DBM zones) | `event.origin` guards block spoofed origins; retries and debounces meet bounds without Zeno loops       |
+| Contrast, opacity & responsive bounds | Interval arithmetic & `QF_LRA`               | Contrast ratios, clickjacking opacity, and layout bounds hold across full intervals and viewport widths |
+| Taint, XSS, oCap & React effects      | Inter-procedural static analysis             | PII stays out of logs/URLs, HTML sinks require sanitization, globals stay confined, hooks stay safe     |
+
+### What formal verification cannot prove
+
+Static proofs do not execute Blink, WebKit, or Gecko's CSS layout engine, inspect remote third-party APIs, or judge whether product copy is deceptive. Every Screenproof run reports those gaps in `receipt.trustBoundary`. Pair `screenproof check` and `screenproof prove` with `screenproof crawl` (real rendered pixels and DOM geometry) and `@ontoapp/screenproof/eslint` (instant editor squiggles).
+
+### Multi-file proofs beyond linters
+
+On standard, strict, and full profiles, Screenproof also runs five deep verification suites that extract models straight from your TypeScript, TSX, and CSS:
+
+- **Cross-component React lifecycle (`@ontoapp/screenproof/verify`)**: infinite parent/child effect ping-pong loops across props/callbacks/Context/Zustand, bottom-up `useLayoutEffect` ref-read races, missing `key={id}` state leaks across multi-level component trees, external-store tearing under `startTransition`, `useOptimistic` rollback clobbering, and `use(promise)` Suspense livelocks.
+- **Async races, caches, and browser event loops**: TanStack Query/SWR prefix-key invalidation gaps and `onError` snapshot rollbacks that erase concurrent mutations, `blur` unmounting `onClick` targets, pre-commit double submits, `createPortal` synthetic bubbling, Shadow DOM `e.target` retargeting, unguarded IME input rewrites, stale async overwrites, premature `finally` spinner clears, IndexedDB auto-commit across non-IDB `await`s, and Service Worker `skipWaiting()` chunk skew.
+- **Hyperproperty security and boundaries**: tenant-switch and logout state-purge leaks across stores/caches/in-flight requests, RSC `revalidateTag` completeness gaps and unauthenticated `"use server"` mutations, OAuth/PKCE/WebAuthn protocol flaws (Login CSRF, IdP mix-up, popup hijack), and SSR over-fetches before client-only auth guards.
+- **Symbolic CSS, browser resources, billing, and form refinement**: stacking-context occlusion and `overflow: hidden` clipping solved over continuous `(vw, vh, fontScale)`, resource leaks across `await`-throw paths and Transferable use-after-detach, negative totals / display-vs-payload TOCTOU / regenerated idempotency keys, and Zod/JSON-Schema edit round-trip loss (`null` coerced to `""`).
+- **Browser jank and CEGAR**: loop-carried forced synchronous reflow (`DirtyLayout` CFG typestate), non-compositor layout animations, Z3 `QF_LRA` worst-case frame-budget thresholds (`N*` items past `16.67ms`), live CDP `auditPageJank`, and `confirmWitnessInBrowser` to replay static counterexamples on real pixels.
 
 ## What bugs it can find
 

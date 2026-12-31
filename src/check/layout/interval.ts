@@ -55,12 +55,23 @@ export const intervalSub = (a: Interval, b: Interval): Interval => ({
   hi: nextUp(a.hi - b.lo),
 })
 
+const safeMul = (a: number, b: number): number => {
+  if ((a === 0 && !Number.isFinite(b)) || (b === 0 && !Number.isFinite(a))) return Number.NaN
+  return a * b
+}
+
 /** Outward-rounded interval multiplication. */
 export const intervalMul = (a: Interval, b: Interval): Interval => {
-  const p1 = a.lo * b.lo
-  const p2 = a.lo * b.hi
-  const p3 = a.hi * b.lo
-  const p4 = a.hi * b.hi
+  if (Number.isNaN(a.lo) || Number.isNaN(a.hi) || Number.isNaN(b.lo) || Number.isNaN(b.hi)) {
+    return { lo: Number.NaN, hi: Number.NaN }
+  }
+  const p1 = safeMul(a.lo, b.lo)
+  const p2 = safeMul(a.lo, b.hi)
+  const p3 = safeMul(a.hi, b.lo)
+  const p4 = safeMul(a.hi, b.hi)
+  if (Number.isNaN(p1) || Number.isNaN(p2) || Number.isNaN(p3) || Number.isNaN(p4)) {
+    return { lo: Number.NEGATIVE_INFINITY, hi: Number.POSITIVE_INFINITY }
+  }
   return {
     lo: nextDown(Math.min(p1, p2, p3, p4)),
     hi: nextUp(Math.max(p1, p2, p3, p4)),

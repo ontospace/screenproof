@@ -45,19 +45,40 @@ export interface GitBehavioralDiffOptions {
 
 const isSafeGitRef = (ref: string): boolean => ref.length > 0 && !ref.startsWith("-") && !/[\0\r\n]/.test(ref)
 
-const readFileAtRef = (cwd: string, ref: string, relPath: string): string | undefined => {
-  if (!isSafeGitRef(ref) || relPath.startsWith("-") || relPath.includes("\0")) {
-    throw new Error(`Unsafe git ref or path: ${ref}:${relPath}`)
+const readFilesAtRef = (cwd: string, ref: string, relPaths: readonly string[]): Map<string, string> => {
+  const out = new Map<string, string>()
+  if (relPaths.length === 0) return out
+  if (!isSafeGitRef(ref)) throw new Error(`Unsafe git ref: ${ref}`)
+  for (const relPath of relPaths) {
+    if (relPath.startsWith("-") || relPath.includes("\0") || relPath.includes("\n") || relPath.includes("\r")) {
+      throw new Error(`Unsafe git ref or path: ${ref}:${relPath}`)
+    }
   }
+  let buf: Buffer
   try {
-    return execFileSync("git", ["show", `${ref}:${relPath}`], {
+    buf = execFileSync("git", ["cat-file", "--batch"], {
       cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
+      input: relPaths.map((p) => `${ref}:${p}\n`).join(""),
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
     })
   } catch {
-    return undefined
+    return out
   }
+  let offset = 0
+  for (const relPath of relPaths) {
+    if (offset >= buf.length) break
+    const nl = buf.indexOf(0x0a, offset)
+    if (nl === -1) break
+    const header = buf.subarray(offset, nl).toString("utf8")
+    offset = nl + 1
+    if (header.endsWith(" missing")) continue
+    const size = Number.parseInt(header.split(" ")[2] ?? "", 10)
+    if (!Number.isFinite(size) || size < 0 || offset + size > buf.length) break
+    out.set(relPath, buf.subarray(offset, offset + size).toString("utf8"))
+    offset += size + 1
+  }
+  return out
 }
 
 const listFilesAtRef = (cwd: string, ref: string): readonly string[] => {
@@ -166,30 +187,32 @@ const loadSnapshotAtRef = (cwd: string, ref: string, files: readonly string[], a
   const statecharts: Record<string, Statechart> = {}
   const routes: RouteSnapshotEntry[] = []
   const exportSet = new Set<string>()
+  const statechartFiles = files.filter((file) => /statechart\.json$/i.test(file))
+  const routeFiles = files.filter((file) => !/statechart\.json$/i.test(file) && /routes\.json$/i.test(file))
+  const wantedPaths = [...new Set([...statechartFiles, ...routeFiles, ...apiEntryPaths])]
+  const contents = readFilesAtRef(cwd, ref, wantedPaths)
 
-  for (const file of files) {
-    if (/statechart\.json$/i.test(file)) {
-      const raw = readFileAtRef(cwd, ref, file)
-      if (raw === undefined) continue
-      try {
-        statecharts[file] = JSON.parse(raw) as Statechart
-      } catch {
-        // Ignore unparseable snapshot files.
-      }
-    } else if (/routes\.json$/i.test(file)) {
-      const raw = readFileAtRef(cwd, ref, file)
-      if (raw === undefined) continue
-      try {
-        const parsed = JSON.parse(raw) as { readonly routes?: readonly RouteSnapshotEntry[] }
-        if (Array.isArray(parsed.routes)) routes.push(...parsed.routes)
-      } catch {
-        // Ignore unparseable route files.
-      }
+  for (const file of statechartFiles) {
+    const raw = contents.get(file)
+    if (raw === undefined) continue
+    try {
+      statecharts[file] = JSON.parse(raw) as Statechart
+    } catch {
+      // Ignore unparseable snapshot files.
     }
   }
-
+  for (const file of routeFiles) {
+    const raw = contents.get(file)
+    if (raw === undefined) continue
+    try {
+      const parsed = JSON.parse(raw) as { readonly routes?: readonly RouteSnapshotEntry[] }
+      if (Array.isArray(parsed.routes)) routes.push(...parsed.routes)
+    } catch {
+      // Ignore unparseable route files.
+    }
+  }
   for (const entry of apiEntryPaths) {
-    const raw = readFileAtRef(cwd, ref, entry)
+    const raw = contents.get(entry)
     if (raw === undefined) continue
     for (const name of extractExportedNames(raw)) exportSet.add(name)
   }

@@ -16,15 +16,16 @@ Every claim in a `VerificationReceipt` includes a `level` (`ProofLevel`). Read t
 | `runtime-monitored`     | Observed transitions preserved `invariant` at runtime                                   | Transitions that didn't run                                            | `bindUiMachine`                           |
 | `oracle-checked`        | Inspected source files or live DOM snapshots passed the check                           | Unvisited routes, dynamic states, or unseen viewport sizes             | JSX audits, `auditPageGeometry`, `crawl`  |
 
-## How `smt-proved` claims are validated
+## How `smt-proved` and passing claims are validated
 
-Rules can't self-report `smt-proved` without a matching solver result from Bayleaf or Z3 that ran at least one assertion and didn't return `inconclusive`. If a diagnostic claims `smt-proved` without valid solver backing, Screenproof:
+Rules can't report `smt-proved` without a valid solver receipt from Bayleaf or Z3 that ran at least one assertion and didn't return `inconclusive`. This check applies to **both** failing diagnostics and zero-finding passes:
 
-1. Downgrades its level to `static-ir-proved`.
-2. Appends `[downgraded from smt-proved: <reason>]` to the message.
-3. Records the downgrade under `receipt.trustBoundary`.
+- If a diagnostic claims `smt-proved` without valid solver backing, Screenproof downgrades it to `static-ir-proved`, appends `[downgraded from smt-proved: <reason>]`, and records the downgrade under `receipt.trustBoundary`.
+- If a rule returns zero findings without checking any matching targets (or when a required solver is unavailable or inconclusive), Screenproof records it under `receipt.trustBoundary` instead of emitting a false `proved` claim.
 
-Before `proveUiMachineSource` calls Bayleaf, `checkDafnyVacuity` rejects tautological invariants (such as `invariant = () => true`) and vacuous proof obligations so they fail instead of producing a misleading pass.
+Before `proveUiMachineSource` calls Bayleaf, `checkDafnyVacuity` rejects tautological invariants (such as `invariant = () => true`), `assume` statements, `{:axiom}` tags, and bodyless lemmas so they fail instead of producing a misleading pass.
+
+`screenproof check` automatically extracts models from TypeScript, TSX, CSS, routes, reducers, and locale JSON files. Optional sidecar JSON specs (`*statechart.json`, `*timing.json`, `*contrast.json`, `*layout.json`, `*protocol.json`, `*plasticity.json`, etc.) let you model properties beyond what static extraction can recover.
 
 ## Reading `receipt.trustBoundary`
 

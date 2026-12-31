@@ -1,7 +1,17 @@
 // lemmascript-exempt(io-adapter): Full hierarchical/parallel statechart verifier with Mermaid and kinetic graph exporters.
 import { ancestorsOf, buildNodeMap, expandStatechart } from "./expand"
-import { countFindingsBySeverity, hasOutgoingEdge, isDeadEnd, isStatechartClean, isValidInitialState } from "./rules"
-import type { KineticGraph, StateNode, Statechart, StatechartFinding, StatechartOptions, StatechartReport } from "./types"
+import { countFindingsBySeverity, isDeadEnd, isStatechartClean, isValidInitialState } from "./rules"
+import type { KineticGraph, StateNode, Statechart, StatechartFinding, StatechartOptions, StatechartReport, Transition } from "./types"
+
+const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string, Transition[]> => {
+  const map = new Map<string, Transition[]>()
+  for (const tx of transitions) {
+    const list = map.get(tx.from)
+    if (list !== undefined) list.push(tx)
+    else map.set(tx.from, [tx])
+  }
+  return map
+}
 
 const validateStructure = (chart: Statechart, nodeMap: ReadonlyMap<string, StateNode>, findings: StatechartFinding[]): void => {
   const nodeIds = chart.nodes.map((node) => node.id)
@@ -53,7 +63,13 @@ const buildAdjacency = (edges: readonly { readonly fromKey: string; readonly toK
   return adj
 }
 
-const canReachRecoveryFromNode = (nodeId: string, nodeMap: ReadonlyMap<string, StateNode>, chart: Statechart, recoveryTargets: ReadonlySet<string>): boolean => {
+const canReachRecoveryFromNode = (
+  nodeId: string,
+  nodeMap: ReadonlyMap<string, StateNode>,
+  txByFrom: ReadonlyMap<string, readonly Transition[]>,
+  recoveryTargets: ReadonlySet<string>,
+  ancCache: Map<string, string[]>
+): boolean => {
   if (recoveryTargets.has(nodeId)) return true
   const visited = new Set<string>([nodeId])
   const queue: string[] = [nodeId]
@@ -62,36 +78,45 @@ const canReachRecoveryFromNode = (nodeId: string, nodeMap: ReadonlyMap<string, S
     const current = queue[head]
     head += 1
     if (current === undefined) break
-    const ancs = ancestorsOf(nodeMap, current)
-    for (const tx of chart.transitions) {
-      if (tx.from !== current && !ancs.includes(tx.from)) continue
-      if (!nodeMap.has(tx.to)) continue
-      if (tx.kind === "recovery" || recoveryTargets.has(tx.to)) return true
-      let target = tx.to
-      const seen = new Set<string>()
-      while (!seen.has(target)) {
-        seen.add(target)
-        const n = nodeMap.get(target)
-        if (n === undefined || n.kind === "atomic" || n.initialChild === undefined || !nodeMap.has(n.initialChild)) break
-        target = n.initialChild
-      }
-      if (recoveryTargets.has(target)) return true
-      if (!visited.has(target)) {
-        visited.add(target)
-        queue.push(target)
+    const sources = [current, ...ancestorsOf(nodeMap, current, ancCache)]
+    for (const srcId of sources) {
+      const outgoing = txByFrom.get(srcId)
+      if (outgoing === undefined) continue
+      for (const tx of outgoing) {
+        if (!nodeMap.has(tx.to)) continue
+        if (tx.kind === "recovery" || recoveryTargets.has(tx.to)) return true
+        let target = tx.to
+        const seen = new Set<string>()
+        while (!seen.has(target)) {
+          seen.add(target)
+          const n = nodeMap.get(target)
+          if (n === undefined || n.kind === "atomic" || n.initialChild === undefined || !nodeMap.has(n.initialChild)) break
+          target = n.initialChild
+        }
+        if (recoveryTargets.has(target)) return true
+        if (!visited.has(target)) {
+          visited.add(target)
+          queue.push(target)
+        }
       }
     }
   }
   return false
 }
 
-const findDeadEnds = (chart: Statechart, nodeMap: ReadonlyMap<string, StateNode>, guardAbstracted: boolean, findings: StatechartFinding[]): string[] => {
-  const fromIds = chart.transitions.map((tx) => tx.from)
+const findDeadEnds = (
+  chart: Statechart,
+  nodeMap: ReadonlyMap<string, StateNode>,
+  txByFrom: ReadonlyMap<string, readonly Transition[]>,
+  ancCache: Map<string, string[]>,
+  guardAbstracted: boolean,
+  findings: StatechartFinding[]
+): string[] => {
   const deadEnds: string[] = []
   for (const node of chart.nodes) {
-    const ancestors = ancestorsOf(nodeMap, node.id)
-    const direct = hasOutgoingEdge(fromIds, node.id)
-    const inherited = ancestors.some((anc) => hasOutgoingEdge(fromIds, anc))
+    const ancestors = ancestorsOf(nodeMap, node.id, ancCache)
+    const direct = txByFrom.has(node.id)
+    const inherited = ancestors.some((anc) => txByFrom.has(anc))
     if (isDeadEnd(node.kind === "atomic", node.isTerminal === true, direct || inherited)) {
       deadEnds.push(node.id)
       findings.push({
@@ -106,30 +131,43 @@ const findDeadEnds = (chart: Statechart, nodeMap: ReadonlyMap<string, StateNode>
   return deadEnds
 }
 
-const findPathsFromInitial = (initialKey: string | undefined, adj: ReadonlyMap<string, readonly string[]>): Map<string, string[]> => {
-  const paths = new Map<string, string[]>()
-  if (initialKey === undefined) return paths
-  paths.set(initialKey, [initialKey])
+const buildParentMap = (initialKey: string | undefined, adj: ReadonlyMap<string, readonly string[]>): Map<string, string | undefined> => {
+  const parents = new Map<string, string | undefined>()
+  if (initialKey === undefined) return parents
+  parents.set(initialKey, undefined)
   const queue: string[] = [initialKey]
   let head = 0
   while (head < queue.length) {
     const cur = queue[head]
     head += 1
     if (cur === undefined) break
-    const base = paths.get(cur) ?? [cur]
     for (const next of adj.get(cur) ?? []) {
-      if (!paths.has(next)) {
-        paths.set(next, [...base, next])
+      if (!parents.has(next)) {
+        parents.set(next, cur)
         queue.push(next)
       }
     }
   }
-  return paths
+  return parents
+}
+
+const reconstructPath = (parents: ReadonlyMap<string, string | undefined>, targetKey: string): string[] | undefined => {
+  if (!parents.has(targetKey)) return undefined
+  const out: string[] = []
+  let cur: string | undefined = targetKey
+  while (cur !== undefined) {
+    out.push(cur)
+    cur = parents.get(cur)
+  }
+  out.reverse()
+  return out
 }
 
 /** Verify a hierarchical/parallel Harel statechart with shallow/deep history and guard-abstraction disclosure. */
 export const verifyStatechart = (chart: Statechart, options?: StatechartOptions): StatechartReport => {
   const nodeMap = buildNodeMap(chart.nodes)
+  const txByFrom = buildTransitionsByFrom(chart.transitions)
+  const ancCache = new Map<string, string[]>()
   const findings: StatechartFinding[] = []
   validateStructure(chart, nodeMap, findings)
 
@@ -149,7 +187,7 @@ export const verifyStatechart = (chart: Statechart, options?: StatechartOptions)
     })
   }
 
-  const deadEndNodes = findDeadEnds(chart, nodeMap, expanded.guardAbstracted, findings)
+  const deadEndNodes = findDeadEnds(chart, nodeMap, txByFrom, ancCache, expanded.guardAbstracted, findings)
 
   const unreachableNodes: string[] = []
   if (!expanded.inconclusive) {
@@ -189,7 +227,7 @@ export const verifyStatechart = (chart: Statechart, options?: StatechartOptions)
     if (node.isRecoveryTarget === true) recoveryTargets.add(node.id)
   }
   const adj = buildAdjacency(expanded.edges)
-  const paths = findPathsFromInitial(expanded.initialKey, adj)
+  const parents = buildParentMap(expanded.initialKey, adj)
   const unrecoverableErrorStates: string[] = []
   for (const errId of chart.errorStates ?? []) {
     if (!nodeMap.has(errId)) {
@@ -202,10 +240,10 @@ export const verifyStatechart = (chart: Statechart, options?: StatechartOptions)
       })
       continue
     }
-    if (!canReachRecoveryFromNode(errId, nodeMap, chart, recoveryTargets)) {
+    if (!canReachRecoveryFromNode(errId, nodeMap, txByFrom, recoveryTargets, ancCache)) {
       unrecoverableErrorStates.push(errId)
       const matchingCfg = expanded.configurations.find((cfg) => cfg.activeNodes.includes(errId))
-      const path = matchingCfg !== undefined ? paths.get(matchingCfg.key) : undefined
+      const path = matchingCfg !== undefined ? reconstructPath(parents, matchingCfg.key) : undefined
       findings.push({
         severity: "error",
         code: "unrecoverable-error",

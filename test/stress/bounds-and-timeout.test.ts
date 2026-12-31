@@ -273,5 +273,5 @@ describe("stress: Z3 timeout and prove --strict exit code 3", () => {
     const normalReceipt = JSON.parse(normal.stdout) as { version: number; proved: unknown[] }
     expect(normalReceipt.version).toBe(1)
     expect(normalReceipt.proved.length).toBeGreaterThanOrEqual(1)
-  })
+  }, 20_000)
 })

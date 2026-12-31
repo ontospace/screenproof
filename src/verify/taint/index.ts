@@ -311,6 +311,22 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       }
     }
 
+    const recordReturn = (expr: import("typescript").Expression): void => {
+      if (fnRec === undefined) return
+      const res = evalExpr(expr)
+      const merged = joinTaint(fnRec.returnTaint, res.taint)
+      if (!taintSetsEqual(merged, fnRec.returnTaint)) {
+        fnRec.returnTaint = merged
+        changed = true
+      }
+      for (const pIdx of res.params) {
+        if (!fnRec.paramToReturn.has(pIdx)) {
+          fnRec.paramToReturn.add(pIdx)
+          changed = true
+        }
+      }
+    }
+
     const walk = (node: import("typescript").Node): void => {
       if (node !== rootNode && isFunctionNode(ts, node)) return
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
@@ -341,19 +357,8 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
           varEnv.set(node.left.text, joinTaint(varEnv.get(node.left.text) ?? PUBLIC_TAINT, rhs.taint))
         }
       }
-      if (ts.isReturnStatement(node) && node.expression !== undefined && fnRec !== undefined) {
-        const res = evalExpr(node.expression)
-        const merged = joinTaint(fnRec.returnTaint, res.taint)
-        if (!taintSetsEqual(merged, fnRec.returnTaint)) {
-          fnRec.returnTaint = merged
-          changed = true
-        }
-        for (const pIdx of res.params) {
-          if (!fnRec.paramToReturn.has(pIdx)) {
-            fnRec.paramToReturn.add(pIdx)
-            changed = true
-          }
-        }
+      if (ts.isReturnStatement(node) && node.expression !== undefined) {
+        recordReturn(node.expression)
       }
       if (ts.isCallExpression(node)) {
         const name = calleeName(ts, node.expression)
@@ -365,16 +370,60 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       ts.forEachChild(node, walk)
     }
 
-    walk(fnRec !== undefined && fnRec.node.body !== undefined ? fnRec.node.body : rootNode)
+    const scopeBody = fnRec !== undefined && fnRec.node.body !== undefined ? fnRec.node.body : rootNode
+    walk(scopeBody)
+    if (fnRec !== undefined && fnRec.node.body !== undefined && !ts.isBlock(fnRec.node.body)) {
+      recordReturn(fnRec.node.body)
+    }
     return changed
   }
 
-  for (let iter = 0; iter < 6; iter += 1) {
-    let anyChanged = false
-    for (const fnRec of fnRecords) {
-      if (analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, false)) anyChanged = true
+  // Build reverse call graph for caller-worklist fixed-point propagation
+  const callersOf = new Map<FnRecord, Set<FnRecord>>()
+  for (const fnRec of fnRecords) {
+    const body = fnRec.node.body
+    if (body === undefined) continue
+    const scanCalls = (n: import("typescript").Node): void => {
+      if (n !== fnRec.node && isFunctionNode(ts, n)) return
+      if (ts.isCallExpression(n)) {
+        const name = calleeName(ts, n.expression)
+        const shortName = name.includes(".") ? (name.split(".").pop() ?? name) : name
+        for (const callee of fnByName.get(shortName) ?? []) {
+          let callers = callersOf.get(callee)
+          if (callers === undefined) {
+            callers = new Set()
+            callersOf.set(callee, callers)
+          }
+          callers.add(fnRec)
+        }
+      }
+      ts.forEachChild(n, scanCalls)
     }
-    if (!anyChanged) break
+    scanCalls(body)
+  }
+
+  const maxVisits = 6
+  const worklist: FnRecord[] = []
+  const inQueue = new Set<FnRecord>()
+  const visits = new Map<FnRecord, number>()
+  for (const fnRec of fnRecords) {
+    worklist.push(fnRec)
+    inQueue.add(fnRec)
+  }
+  let wlIdx = 0
+  while (wlIdx < worklist.length) {
+    const fnRec = worklist[wlIdx++]!
+    inQueue.delete(fnRec)
+    const count = (visits.get(fnRec) ?? 0) + 1
+    visits.set(fnRec, count)
+    if (analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, false)) {
+      for (const caller of callersOf.get(fnRec) ?? []) {
+        if (!inQueue.has(caller) && (visits.get(caller) ?? 0) < maxVisits) {
+          inQueue.add(caller)
+          worklist.push(caller)
+        }
+      }
+    }
   }
   for (const fnRec of fnRecords) analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, true)
   for (const { path, sf } of sourceFiles) analyzeScope(sf, path, sf, undefined, true)

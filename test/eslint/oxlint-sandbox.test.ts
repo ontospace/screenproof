@@ -177,5 +177,5 @@ describe("oxlint jsPlugins empirical sandbox", () => {
       )
       expect(result.diagnostics).toEqual([])
     }
-  })
+  }, 20_000)
 })

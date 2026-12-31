@@ -88,34 +88,68 @@ const extractStringArray = (ts: TsModule, expr: import("typescript").Expression)
 
 const isOriginExpr = (exprText: string): boolean => /(?:^|\.)origin$/.test(exprText.trim())
 
-const extractOriginGuardFromExpr = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): OriginGuardSpec | undefined => {
+interface PolarizedOriginGuard {
+  readonly spec: OriginGuardSpec
+  readonly negated: boolean
+}
+
+const originValuesOf = (spec: OriginGuardSpec): readonly string[] | undefined => (spec.kind === "exact" ? [spec.value] : spec.kind === "allowlist" ? spec.values : undefined)
+
+const stmtAlwaysTerminates = (ts: TsModule, stmt: import("typescript").Statement): boolean => {
+  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+  if (ts.isBlock(stmt)) return stmt.statements.some((s) => ts.isReturnStatement(s) || ts.isThrowStatement(s))
+  return false
+}
+
+const extractOriginGuardWithPolarity = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): PolarizedOriginGuard | undefined => {
   const inner = unwrap(ts, expr)
   if (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) {
-    return extractOriginGuardFromExpr(ts, sf, inner.operand)
+    const sub = extractOriginGuardWithPolarity(ts, sf, inner.operand)
+    return sub !== undefined ? { spec: sub.spec, negated: !sub.negated } : undefined
   }
   if (ts.isBinaryExpression(inner)) {
     const op = inner.operatorToken.kind
-    if (
-      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-      op === ts.SyntaxKind.EqualsEqualsToken ||
-      op === ts.SyntaxKind.ExclamationEqualsToken
-    ) {
+    const isEq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
+    const isNeq = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken
+    if (isEq || isNeq) {
       const leftText = inner.left.getText(sf)
       const rightText = inner.right.getText(sf)
       if (isOriginExpr(leftText) && (ts.isStringLiteral(inner.right) || ts.isNoSubstitutionTemplateLiteral(inner.right))) {
-        return { kind: "exact", value: inner.right.text }
+        return { spec: { kind: "exact", value: inner.right.text }, negated: isNeq }
       }
       if (isOriginExpr(rightText) && (ts.isStringLiteral(inner.left) || ts.isNoSubstitutionTemplateLiteral(inner.left))) {
-        return { kind: "exact", value: inner.left.text }
+        return { spec: { kind: "exact", value: inner.left.text }, negated: isNeq }
       }
     }
-    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) {
-      const l = extractOriginGuardFromExpr(ts, sf, inner.left)
-      const r = extractOriginGuardFromExpr(ts, sf, inner.right)
-      if (l?.kind === "exact" && r?.kind === "exact") return { kind: "allowlist", values: [l.value, r.value] }
-      if (l !== undefined && r === undefined) return l
-      if (r !== undefined && l === undefined) return r
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const l = extractOriginGuardWithPolarity(ts, sf, inner.left)
+      const r = extractOriginGuardWithPolarity(ts, sf, inner.right)
+      if (l === undefined || r === undefined) return undefined
+      if (!l.negated && !r.negated) {
+        const lv = originValuesOf(l.spec)
+        const rv = originValuesOf(r.spec)
+        if (lv !== undefined && rv !== undefined) {
+          return { spec: { kind: "allowlist", values: [...lv, ...rv] }, negated: false }
+        }
+      }
+      return undefined
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const l = extractOriginGuardWithPolarity(ts, sf, inner.left)
+      const r = extractOriginGuardWithPolarity(ts, sf, inner.right)
+      if (l !== undefined && r !== undefined) {
+        if (l.negated && r.negated) {
+          const lv = originValuesOf(l.spec)
+          const rv = originValuesOf(r.spec)
+          if (lv !== undefined && rv !== undefined) {
+            return { spec: { kind: "allowlist", values: [...lv, ...rv] }, negated: true }
+          }
+        }
+        return undefined
+      }
+      if (l !== undefined && !l.negated) return l
+      if (r !== undefined && !r.negated) return r
+      return undefined
     }
   }
   if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
@@ -124,19 +158,19 @@ const extractOriginGuardFromExpr = (ts: TsModule, sf: import("typescript").Sourc
     const arg0 = inner.arguments[0]
     if (arg0 !== undefined) {
       if (isOriginExpr(recvText) && (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0))) {
-        if (method === "includes") return { kind: "includes", substring: arg0.text }
-        if (method === "startsWith") return { kind: "startsWith", prefix: arg0.text }
-        if (method === "endsWith") return { kind: "endsWith", suffix: arg0.text }
+        if (method === "includes") return { spec: { kind: "includes", substring: arg0.text }, negated: false }
+        if (method === "startsWith") return { spec: { kind: "startsWith", prefix: arg0.text }, negated: false }
+        if (method === "endsWith") return { spec: { kind: "endsWith", suffix: arg0.text }, negated: false }
       }
       if (method === "includes" && isOriginExpr(arg0.getText(sf))) {
         const arr = extractStringArray(ts, inner.expression.expression)
-        if (arr !== undefined) return { kind: "allowlist", values: arr }
+        if (arr !== undefined) return { spec: { kind: "allowlist", values: arr }, negated: false }
       }
       if (method === "test" && isOriginExpr(arg0.getText(sf)) && ts.isRegularExpressionLiteral(inner.expression.expression)) {
         const lit = inner.expression.expression.text
         const lastSlash = lit.lastIndexOf("/")
         const pattern = lastSlash > 0 ? lit.slice(1, lastSlash) : lit
-        return { kind: "regex", pattern }
+        return { spec: { kind: "regex", pattern }, negated: false }
       }
     }
   }
@@ -246,10 +280,13 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
         const searchGuard = (n: import("typescript").Node): void => {
           if (foundGuard !== undefined) return
           if (ts.isIfStatement(n)) {
-            const spec = extractOriginGuardFromExpr(ts, sf, n.expression)
-            if (spec !== undefined) {
-              foundGuard = spec
-              return
+            const res = extractOriginGuardWithPolarity(ts, sf, n.expression)
+            if (res !== undefined) {
+              const isExitGuard = stmtAlwaysTerminates(ts, n.thenStatement)
+              if ((!res.negated && !isExitGuard) || (res.negated && isExitGuard)) {
+                foundGuard = res.spec
+                return
+              }
             }
           }
           ts.forEachChild(n, searchGuard)
@@ -274,7 +311,7 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
           } else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg)) {
             outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
           } else {
-            outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: true })
+            outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
           }
         }
       }
@@ -320,7 +357,7 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
       } else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg)) {
         outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
       } else {
-        outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: true })
+        outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
       }
     }
 

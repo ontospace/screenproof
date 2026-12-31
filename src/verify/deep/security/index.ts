@@ -1,0 +1,100 @@
+// lemmascript-exempt(io-adapter): Barrel and orchestrator for the deep security formal verification suite.
+import type tsModule from "typescript"
+import type { ProofLevel, ReceiptClaim, TrustBoundaryItem, VerificationReceipt } from "../../../receipt"
+import { verifyAuthProtocol, type AuthProtocolFinding, type AuthProtocolReport } from "./auth-protocol"
+import { verifyPermissionXsLeak, type PermissionXsLeakFinding, type PermissionXsLeakReport } from "./permission-xsleak"
+import { verifyRscBoundary, type RscBoundaryFinding, type RscBoundaryReport } from "./rsc-boundary"
+import { verifyTenantPurge, type TenantPurgeFinding, type TenantPurgeReport } from "./tenant-purge"
+
+export interface SecurityDeepSource {
+  readonly path: string
+  readonly code: string
+  readonly sourceFile?: tsModule.SourceFile
+}
+
+export interface SecurityDeepOptions {
+  readonly z3Path?: string
+  readonly timeoutMs?: number
+}
+
+export type SecurityDeepFinding = TenantPurgeFinding | RscBoundaryFinding | AuthProtocolFinding | PermissionXsLeakFinding
+
+export interface SecurityDeepReport {
+  readonly ok: boolean
+  readonly proofLevel: ProofLevel
+  readonly findings: readonly SecurityDeepFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly receipts: readonly VerificationReceipt[]
+  readonly trustBoundary: readonly TrustBoundaryItem[]
+  readonly tenantPurge: TenantPurgeReport
+  readonly rscBoundary: RscBoundaryReport
+  readonly authProtocol: AuthProtocolReport
+  readonly permissionXsLeak: PermissionXsLeakReport
+}
+
+/** Run all four deep security formal verifiers and return a unified receipt-backed report. */
+export const verifySecurityDeep = async (sources: readonly SecurityDeepSource[], options: SecurityDeepOptions = {}): Promise<SecurityDeepReport> => {
+  const [tenantPurge, rscBoundary, authProtocol, permissionXsLeak] = await Promise.all([
+    verifyTenantPurge(sources, options),
+    verifyRscBoundary(sources, options),
+    verifyAuthProtocol(sources, options),
+    verifyPermissionXsLeak(sources, options),
+  ])
+
+  const findings: readonly SecurityDeepFinding[] = [...tenantPurge.findings, ...rscBoundary.findings, ...authProtocol.findings, ...permissionXsLeak.findings]
+  const proved: readonly ReceiptClaim[] = [...tenantPurge.proved, ...rscBoundary.proved, ...authProtocol.proved, ...permissionXsLeak.proved]
+  const receipts: readonly VerificationReceipt[] = [...tenantPurge.receipts, ...rscBoundary.receipts, ...authProtocol.receipts, ...permissionXsLeak.receipts]
+  const trustBoundary: readonly TrustBoundaryItem[] = [...tenantPurge.trustBoundary, ...rscBoundary.trustBoundary, ...authProtocol.trustBoundary, ...permissionXsLeak.trustBoundary]
+  const allSmt = [tenantPurge, rscBoundary, authProtocol, permissionXsLeak].every((r) => r.proofLevel === "smt-proved")
+
+  return {
+    ok: findings.length === 0,
+    proofLevel: allSmt ? "smt-proved" : "static-ir-proved",
+    findings,
+    proved,
+    receipts,
+    trustBoundary,
+    tenantPurge,
+    rscBoundary,
+    authProtocol,
+    permissionXsLeak,
+  }
+}
+
+export {
+  verifyAuthProtocol,
+  type AuthProtocolFinding,
+  type AuthProtocolFindingCode,
+  type AuthProtocolOptions,
+  type AuthProtocolReport,
+  type AuthProtocolSource,
+} from "./auth-protocol"
+export {
+  verifyPermissionXsLeak,
+  type EndpointCallSite,
+  type PermissionSource,
+  type PermissionXsLeakCode,
+  type PermissionXsLeakFinding,
+  type PermissionXsLeakOptions,
+  type PermissionXsLeakReport,
+} from "./permission-xsleak"
+export {
+  verifyRscBoundary,
+  type CachedReadSite,
+  type RscBoundaryFinding,
+  type RscBoundaryOptions,
+  type RscBoundaryReport,
+  type RscSource,
+  type ServerMutationSite,
+  type SymbolicTagPattern,
+} from "./rsc-boundary"
+export {
+  verifyTenantPurge,
+  type AsyncWriteSite,
+  type TenantPurgeFinding,
+  type TenantPurgeOptions,
+  type TenantPurgeReport,
+  type TenantPurgeSource,
+  type TenantStateCell,
+  type TenantStateKind,
+} from "./tenant-purge"

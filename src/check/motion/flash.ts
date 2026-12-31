@@ -189,8 +189,19 @@ export const analyzeMotionFlash = (
     for (let it = 0; it < iterations; it += 1) {
       const base = it * spec.durationMs
       for (const s of sortedStops) {
-        // Avoid duplicating identical boundary sample between end of cycle k and start of cycle k+1.
-        if (it > 0 && s.offset === 0 && samples.length > 0 && Math.abs(samples[samples.length - 1]!.timeMs - base) < 1e-6) continue
+        // Only deduplicate identical boundary sample between end of cycle k and start of cycle k+1.
+        if (it > 0 && s.offset === 0 && samples.length > 0) {
+          const prev = samples[samples.length - 1]!
+          if (
+            Math.abs(prev.timeMs - base) < 1e-6 &&
+            Math.abs(prev.luminance - s.ch.luminance) < 1e-6 &&
+            Math.abs(prev.r - s.ch.r) < 1e-6 &&
+            Math.abs(prev.g - s.ch.g) < 1e-6 &&
+            Math.abs(prev.b - s.ch.b) < 1e-6
+          ) {
+            continue
+          }
+        }
         samples.push({ timeMs: base + s.offset * spec.durationMs, ...s.ch })
       }
     }

@@ -53,7 +53,7 @@ const buildOne = async (item: BuildItem): Promise<void> => {
     target: item.target,
     format: "esm",
     splitting: false,
-    minify: false,
+    minify: true,
     external: EXTERNAL_SPECS,
     define: { __SCREENPROOF_VERSION__: JSON.stringify(PKG.version) },
   })

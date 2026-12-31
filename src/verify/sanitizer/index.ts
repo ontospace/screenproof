@@ -45,6 +45,45 @@ type TsModule = typeof import("typescript")
 
 type HtmlState = "clean" | "sanitized" | "sanitized-mutated" | "tainted"
 
+const HTML_STATE_RANK: Readonly<Record<HtmlState, number>> = {
+  clean: 0,
+  sanitized: 1,
+  "sanitized-mutated": 2,
+  tainted: 3,
+}
+
+const joinHtmlState = (a: HtmlState, b: HtmlState): HtmlState => (HTML_STATE_RANK[a] >= HTML_STATE_RANK[b] ? a : b)
+
+interface HtmlScope {
+  readonly vars: Map<string, HtmlState>
+  readonly parent?: HtmlScope
+}
+
+const makeScope = (parent?: HtmlScope): HtmlScope => (parent !== undefined ? { vars: new Map(), parent } : { vars: new Map() })
+
+const lookupEnv = (scope: HtmlScope, name: string): HtmlState | undefined => {
+  let cur: HtmlScope | undefined = scope
+  while (cur !== undefined) {
+    const val = cur.vars.get(name)
+    if (val !== undefined) return val
+    cur = cur.parent
+  }
+  return undefined
+}
+
+const assignEnv = (scope: HtmlScope, name: string, val: HtmlState, conditional: boolean): void => {
+  let cur: HtmlScope | undefined = scope
+  while (cur !== undefined) {
+    if (cur.vars.has(name)) {
+      const prev = cur.vars.get(name)!
+      cur.vars.set(name, conditional ? joinHtmlState(prev, val) : val)
+      return
+    }
+    cur = cur.parent
+  }
+  scope.vars.set(name, val)
+}
+
 const DEFAULT_SANITIZERS = new Set(["DOMPurify.sanitize", "dompurify.sanitize", "sanitizeHtml", "sanitize"])
 
 const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
@@ -148,12 +187,12 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     return trustedSanitizers.has(short)
   }
 
-  const evalHtmlState = (sf: import("typescript").SourceFile, expr: import("typescript").Expression, env: ReadonlyMap<string, HtmlState>): HtmlState => {
+  const evalHtmlState = (sf: import("typescript").SourceFile, expr: import("typescript").Expression, env: HtmlScope): HtmlState => {
     if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
       return evalHtmlState(sf, expr.expression, env)
     }
     if (isConstantSafeString(ts, expr)) return "clean"
-    if (ts.isIdentifier(expr)) return env.get(expr.text) ?? "tainted"
+    if (ts.isIdentifier(expr)) return lookupEnv(env, expr.text) ?? "tainted"
     if (ts.isCallExpression(expr)) {
       const name = calleeText(ts, expr.expression)
       if (isSanitizerCall(name)) return "sanitized"
@@ -172,7 +211,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         }
         // policy.createHTML(...)
         if (method === "createHTML" && expr.arguments[0] !== undefined) {
-          return env.get(`${expr.expression.expression.getText(sf)}.createHTML`) ?? "tainted"
+          return lookupEnv(env, `${expr.expression.expression.getText(sf)}.createHTML`) ?? "tainted"
         }
       }
       const short = name.split(".").pop() ?? name
@@ -203,7 +242,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     return "tainted"
   }
 
-  const checkSinkExpr = (path: string, sf: import("typescript").SourceFile, sinkName: string, expr: import("typescript").Expression, env: ReadonlyMap<string, HtmlState>): void => {
+  const checkSinkExpr = (path: string, sf: import("typescript").SourceFile, sinkName: string, expr: import("typescript").Expression, env: HtmlScope): void => {
     const state = evalHtmlState(sf, expr, env)
     const loc = `${path}:${lineOf(sf, expr.getStart(sf))}`
     if (state === "sanitized-mutated") {
@@ -223,7 +262,32 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     }
   }
 
-  // Pass 1: propagate return HTML states across helper functions
+  const isFnNode = (n: import("typescript").Node): n is import("typescript").FunctionLikeDeclarationBase =>
+    ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n)
+
+  const bindFnParams = (fn: import("typescript").FunctionLikeDeclarationBase, scope: HtmlScope): void => {
+    for (const p of fn.parameters) {
+      if (ts.isIdentifier(p.name)) scope.vars.set(p.name.text, "tainted")
+    }
+  }
+
+  const isBranchStmt = (n: import("typescript").Node): boolean =>
+    ts.isSwitchStatement(n) || ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n) || ts.isDoStatement(n) || ts.isTryStatement(n)
+
+  const handleAssign = (sf: import("typescript").SourceFile, node: import("typescript").BinaryExpression, env: HtmlScope, inBranch: boolean): void => {
+    if (!ts.isIdentifier(node.left)) return
+    const op = node.operatorToken.kind
+    if (op === ts.SyntaxKind.EqualsToken) {
+      assignEnv(env, node.left.text, evalHtmlState(sf, node.right, env), inBranch)
+    } else if (op === ts.SyntaxKind.PlusEqualsToken) {
+      const prev = lookupEnv(env, node.left.text) ?? "tainted"
+      const rhs = evalHtmlState(sf, node.right, env)
+      const mut = prev === "sanitized" || rhs === "sanitized" || prev === "sanitized-mutated" || rhs === "sanitized-mutated"
+      assignEnv(env, node.left.text, mut ? "sanitized-mutated" : prev === "clean" && rhs === "clean" ? "clean" : "tainted", inBranch)
+    }
+  }
+
+  // Pass 1: propagate return HTML states across helper functions with lexical scoping & lattice join
   for (let iter = 0; iter < 4; iter += 1) {
     for (const { sf } of sourceFiles) {
       const scanFn = (node: import("typescript").Node): void => {
@@ -235,20 +299,44 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
             (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)))
         ) {
           const fname = ts.isFunctionDeclaration(node) ? (node.name?.text ?? "") : node.name.getText(sf)
-          const fnBody = ts.isFunctionDeclaration(node) ? node.body : (node.initializer as import("typescript").ArrowFunction).body
+          const fnNode = ts.isFunctionDeclaration(node) ? node : (node.initializer as import("typescript").ArrowFunction | import("typescript").FunctionExpression)
+          const fnBody = fnNode.body
           if (fname.length > 0 && fnBody !== undefined) {
-            const env = new Map<string, HtmlState>()
-            const collectVar = (n: import("typescript").Node): void => {
+            const rootScope = makeScope()
+            bindFnParams(fnNode, rootScope)
+            let retState: HtmlState | undefined
+            const collectBody = (n: import("typescript").Node, scope: HtmlScope, inBranch: boolean): void => {
+              if (n !== fnBody && isFnNode(n)) return
+              if (ts.isBlock(n) && n !== fnBody) {
+                const childScope = makeScope(scope)
+                for (const stmt of n.statements) collectBody(stmt, childScope, inBranch)
+                return
+              }
+              if (ts.isIfStatement(n)) {
+                collectBody(n.expression, scope, inBranch)
+                collectBody(n.thenStatement, makeScope(scope), true)
+                if (n.elseStatement !== undefined) collectBody(n.elseStatement, makeScope(scope), true)
+                return
+              }
+              if (isBranchStmt(n)) {
+                ts.forEachChild(n, (c) => collectBody(c, makeScope(scope), true))
+                return
+              }
               if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
-                env.set(n.name.text, evalHtmlState(sf, n.initializer, env))
+                scope.vars.set(n.name.text, evalHtmlState(sf, n.initializer, scope))
+              } else if (ts.isBinaryExpression(n)) handleAssign(sf, n, scope, inBranch)
+              else if (ts.isReturnStatement(n) && n.expression !== undefined) {
+                const st = evalHtmlState(sf, n.expression, scope)
+                retState = retState === undefined ? st : joinHtmlState(retState, st)
               }
-              if (ts.isReturnStatement(n) && n.expression !== undefined) {
-                fnState.set(fname, evalHtmlState(sf, n.expression, env))
-              }
-              ts.forEachChild(n, collectVar)
+              ts.forEachChild(n, (c) => collectBody(c, scope, inBranch))
             }
-            if (ts.isBlock(fnBody)) collectVar(fnBody)
-            else fnState.set(fname, evalHtmlState(sf, fnBody, env))
+            if (ts.isBlock(fnBody)) collectBody(fnBody, rootScope, false)
+            else retState = evalHtmlState(sf, fnBody, rootScope)
+            if (retState !== undefined) {
+              const prev = fnState.get(fname)
+              fnState.set(fname, prev === undefined ? retState : joinHtmlState(prev, retState))
+            }
           }
         }
         ts.forEachChild(node, scanFn)
@@ -257,13 +345,34 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     }
   }
 
-  // Pass 2: check sinks & Trusted Types policies
+  // Pass 2: check sinks & Trusted Types policies with lexical function/block scoping
   for (const { path, sf } of sourceFiles) {
-    const env = new Map<string, HtmlState>()
-    const visit = (node: import("typescript").Node): void => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-        env.set(node.name.text, evalHtmlState(sf, node.initializer, env))
+    const visit = (node: import("typescript").Node, env: HtmlScope, inBranch: boolean): void => {
+      if (isFnNode(node)) {
+        const fnScope = makeScope(env)
+        bindFnParams(node, fnScope)
+        if (node.body !== undefined) visit(node.body, fnScope, false)
+        return
       }
+      if (ts.isBlock(node)) {
+        const blockScope = makeScope(env)
+        for (const stmt of node.statements) visit(stmt, blockScope, inBranch)
+        return
+      }
+      if (ts.isIfStatement(node)) {
+        visit(node.expression, env, inBranch)
+        visit(node.thenStatement, makeScope(env), true)
+        if (node.elseStatement !== undefined) visit(node.elseStatement, makeScope(env), true)
+        return
+      }
+      if (isBranchStmt(node)) {
+        ts.forEachChild(node, (c) => visit(c, makeScope(env), true))
+        return
+      }
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        env.vars.set(node.name.text, evalHtmlState(sf, node.initializer, env))
+      }
+      if (ts.isBinaryExpression(node)) handleAssign(sf, node, env, inBranch)
 
       // Trusted Types createPolicy check
       if (ts.isCallExpression(node)) {
@@ -332,9 +441,9 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         }
       }
 
-      ts.forEachChild(node, visit)
+      ts.forEachChild(node, (child) => visit(child, env, inBranch))
     }
-    visit(sf)
+    visit(sf, makeScope(), false)
   }
 
   // 3. CSP Trusted Types alignment check

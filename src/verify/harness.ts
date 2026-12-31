@@ -98,7 +98,9 @@ export const synthesizePreservationHarness = (modulePath: string): SynthesizedHa
 /** Check whether an invariant source body is trivially tautological (`return true`). */
 export const isTautologicalInvariantSource = (source: string): boolean => {
   const compact = source.replaceAll(/\s+/g, " ")
-  return /export\s+const\s+invariant\s*=\s*\([^)]*\)\s*(?::\s*boolean\s*)?=>\s*(?:\{\s*return\s+true\s*;?\s*\}|true\b)/.test(compact)
+  if (/export\s+const\s+invariant\s*=\s*\([^)]*\)\s*(?::\s*boolean\s*)?=>\s*(?:\{\s*return\s+true\s*;?\s*\}|true\b)/.test(compact)) return true
+  if (/export\s+function\s+invariant\s*\([^)]*\)\s*(?::\s*boolean\s*)?\{\s*return\s+true\s*;?\s*\}/.test(compact)) return true
+  return false
 }
 
 /**

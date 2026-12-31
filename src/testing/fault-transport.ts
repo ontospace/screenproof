@@ -88,28 +88,40 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
   let writes = 0
   const events: FaultEvent[] = []
   let roll = makeSeededRoll(options.seed ?? 1337)
-  const held = new Map<number, { resolve: (val: Res) => void; reject: (err: unknown) => void; value?: Res; err?: unknown }>()
+  type HeldEntry = {
+    resolve: (val: Res) => void
+    reject: (err: unknown) => void
+    outcome: Promise<{ readonly ok: true; readonly value: Res } | { readonly ok: false; readonly err: unknown }>
+  }
+  const held = new Map<number, HeldEntry[]>()
 
-  const findFault = <K extends FaultSpec["kind"]>(kind: K): Extract<FaultSpec, { kind: K }> | undefined => faults.find((f): f is Extract<FaultSpec, { kind: K }> => f.kind === kind)
+  const findCallFault = <K extends "websocketClose" | "failWithStatus" | "dropReplyAfterCommit">(kind: K, callIndex: number): Extract<FaultSpec, { kind: K }> | undefined =>
+    faults.find((f): f is Extract<FaultSpec, { kind: K }> => f.kind === kind && f.onCall === callIndex)
+
+  const findReorderFault = (callIndex: number): Extract<FaultSpec, { kind: "reorderResponses" }> | undefined =>
+    faults.find((f): f is Extract<FaultSpec, { kind: "reorderResponses" }> => f.kind === "reorderResponses" && f.firstCall === callIndex)
+
+  const findWriteFault = (writeIndex: number): Extract<FaultSpec, { kind: "storageQuotaError" }> | undefined =>
+    faults.find((f): f is Extract<FaultSpec, { kind: "storageQuotaError" }> => f.kind === "storageQuotaError" && f.onWrite === writeIndex)
 
   const send = async (request: Req): Promise<Res> => {
     calls += 1
     const idx = calls
 
-    const wsFault = findFault("websocketClose")
-    if (wsFault && wsFault.onCall === idx) {
+    const wsFault = findCallFault("websocketClose", idx)
+    if (wsFault) {
       inner.closeWebSocket?.(wsFault.code)
       events.push({ callIndex: idx, faultApplied: "websocketClose" })
     }
 
-    const statusFault = findFault("failWithStatus")
-    if (statusFault && statusFault.onCall === idx) {
+    const statusFault = findCallFault("failWithStatus", idx)
+    if (statusFault) {
       events.push({ callIndex: idx, faultApplied: "failWithStatus" })
       throw new InjectedStatusError(statusFault.status, statusFault.message)
     }
 
-    const dropFault = findFault("dropReplyAfterCommit")
-    if (dropFault && dropFault.onCall === idx) {
+    const dropFault = findCallFault("dropReplyAfterCommit", idx)
+    if (dropFault) {
       await inner.send(request)
       events.push({ callIndex: idx, faultApplied: "dropReplyAfterCommit" })
       throw new DroppedReplyError(idx)
@@ -126,31 +138,30 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
       throw new DroppedReplyError(idx)
     }
 
-    const reorder = findFault("reorderResponses")
-    if (reorder && reorder.firstCall === idx) {
+    const reorder = findReorderFault(idx)
+    if (reorder) {
       events.push({ callIndex: idx, faultApplied: "reorderResponses" })
       return new Promise<Res>((resolve, reject) => {
-        const entry: { resolve: (val: Res) => void; reject: (err: unknown) => void; value?: Res; err?: unknown } = { resolve, reject }
-        held.set(reorder.secondCall, entry)
-        inner.send(request).then(
-          (val) => {
-            entry.value = val
-          },
-          (err: unknown) => {
-            entry.err = err
-          }
+        const outcome = inner.send(request).then(
+          (value) => ({ ok: true as const, value }),
+          (err: unknown) => ({ ok: false as const, err })
         )
+        const existing = held.get(reorder.secondCall) ?? []
+        existing.push({ resolve, reject, outcome })
+        held.set(reorder.secondCall, existing)
       })
     }
 
     const res = await inner.send(request)
-    const waiting = held.get(idx)
-    if (waiting) {
+    const waitingList = held.get(idx)
+    if (waitingList) {
       held.delete(idx)
-      queueMicrotask(() => {
-        if ("err" in waiting && waiting.err !== undefined) waiting.reject(waiting.err)
-        else waiting.resolve(waiting.value as Res)
-      })
+      for (const waiting of waitingList) {
+        void waiting.outcome.then((settled) => {
+          if (settled.ok) waiting.resolve(settled.value)
+          else waiting.reject(settled.err)
+        })
+      }
     }
     events.push({ callIndex: idx })
     return res
@@ -158,8 +169,8 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
 
   const writeStorage = (key: string, value: string): void => {
     writes += 1
-    const quota = findFault("storageQuotaError")
-    if (quota && quota.onWrite === writes) {
+    const quota = findWriteFault(writes)
+    if (quota) {
       events.push({ callIndex: writes, faultApplied: "storageQuotaError" })
       throw new StorageQuotaError()
     }

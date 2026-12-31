@@ -26,6 +26,7 @@ const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
     scanRegexDiagnostics({
       ctx,
       files: readTextFiles(ctx.project, isCssFile),
+      precheck: "overflow",
       pattern: /\{[^}]*\bwidth\s*:\s*\d+(?:\.\d+)?px\b[^}]*\boverflow\s*:\s*hidden\b[^}]*\}/,
       message: () => "Fixed pixel width paired with overflow: hidden risks clipping text under 40% localization expansion.",
       severity: "warn",

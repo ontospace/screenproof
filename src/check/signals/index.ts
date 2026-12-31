@@ -260,6 +260,20 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
   let state = evalTopological(nodeMap, order, baseValues)
 
   for (const update of graph.updates ?? []) {
+    const checkInvariants = (snapshot: Readonly<Record<string, unknown>>, label: string, extra?: Record<string, unknown>): void => {
+      for (const inv of graph.invariants ?? []) {
+        if (!inv.predicate(snapshot)) {
+          findings.push({
+            code: "unbatched-invariant-violation",
+            severity: "error",
+            nodeId: inv.id,
+            message: label.replace("$INV", inv.id),
+            counterexample: JSON.stringify(extra !== undefined ? { ...extra, snapshot } : snapshot),
+          })
+        }
+      }
+    }
+
     if (isEpochAtomic) {
       const nextBase = { ...state }
       for (const w of update.writes) nextBase[w.signalId] = w.value
@@ -267,40 +281,24 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
       if (!update.batched && update.writes.length > 1) {
         // Even with epoch-atomic diamonds, separate unbatched source writes commit sequentially
         let stepState = { ...state }
-        for (const w of update.writes) {
+        for (let i = 0; i < update.writes.length - 1; i += 1) {
+          const w = update.writes[i]!
           stepState = evalTopological(nodeMap, order, { ...stepState, [w.signalId]: w.value })
-          for (const inv of graph.invariants ?? []) {
-            if (!inv.predicate(stepState)) {
-              findings.push({
-                code: "unbatched-invariant-violation",
-                severity: "error",
-                nodeId: inv.id,
-                message: `Unbatched update "${update.name}" violates invariant "${inv.id}" after writing "${w.signalId}".`,
-                counterexample: JSON.stringify({ afterWrite: w, snapshot: stepState }),
-              })
-            }
-          }
-        }
-      } else {
-        for (const inv of graph.invariants ?? []) {
-          if (!inv.predicate(nextState)) {
-            findings.push({
-              code: "unbatched-invariant-violation",
-              severity: "error",
-              nodeId: inv.id,
-              message: `Batched update "${update.name}" ends in state violating invariant "${inv.id}".`,
-              counterexample: JSON.stringify(nextState),
-            })
-          }
+          checkInvariants(stepState, `Unbatched update "${update.name}" violates invariant "$INV" after writing "${w.signalId}".`, { afterWrite: w })
         }
       }
+      checkInvariants(
+        nextState,
+        update.batched ? `Batched update "${update.name}" ends in state violating invariant "$INV".` : `Update "${update.name}" ends in state violating invariant "$INV".`
+      )
       state = nextState
       continue
     }
 
     // push-naive: check both unbatched writes AND naive DFS diamond glitch on sink
     let stepState = { ...state }
-    for (const w of update.writes) {
+    for (let wi = 0; wi < update.writes.length; wi += 1) {
+      const w = update.writes[wi]!
       const consistent = evalTopological(nodeMap, order, { ...stepState, [w.signalId]: w.value })
       // Naive push along first branch before second branch updates
       for (const d of diamonds) {
@@ -330,20 +328,14 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
         }
       }
       stepState = consistent
-      if (!update.batched && update.writes.length > 1) {
-        for (const inv of graph.invariants ?? []) {
-          if (!inv.predicate(stepState)) {
-            findings.push({
-              code: "unbatched-invariant-violation",
-              severity: "error",
-              nodeId: inv.id,
-              message: `Unbatched update "${update.name}" violates invariant "${inv.id}" after writing "${w.signalId}".`,
-              counterexample: JSON.stringify({ afterWrite: w, snapshot: stepState }),
-            })
-          }
-        }
+      if (!update.batched && wi < update.writes.length - 1) {
+        checkInvariants(stepState, `Unbatched update "${update.name}" violates invariant "$INV" after writing "${w.signalId}".`, { afterWrite: w })
       }
     }
+    checkInvariants(
+      stepState,
+      update.batched ? `Batched update "${update.name}" ends in state violating invariant "$INV".` : `Update "${update.name}" ends in state violating invariant "$INV".`
+    )
     state = stepState
   }
 
