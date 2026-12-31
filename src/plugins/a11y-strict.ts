@@ -171,7 +171,7 @@ const ariaLiveAntiStormRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "aria-live event traces and static JSX live-region checks",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /aria-live\.json$/i.test(f) || isTsxFile(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []

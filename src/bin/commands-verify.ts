@@ -1,17 +1,17 @@
-// lemmascript-exempt(io-adapter): Verification CLI commands (check, prove, fuzz, crawl, diff) respecting caps, AbortSignal, and honest receipts.
-import { spawnSync } from "node:child_process"
+// lemmascript-exempt(io-adapter): Verification CLI commands (check, prove) with AbortSignal deadlines, override severities, autofix, baselines, and out-of-repo VC cache.
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { writeHtmlReport } from "../browser/index"
 import { loadScreenproofConfig } from "../config/load"
-import { resolveConfigRules } from "../kernel/define"
+import { resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"
 import { runRules } from "../kernel/runner"
-import type { ScreenproofConfig } from "../kernel/types"
+import type { PresetName, ScreenproofConfig } from "../kernel/types"
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"
 import type { Statechart } from "../statechart/types"
+import { applyAutofixes } from "../verify/autofix"
 import { runAutoExtractAudit } from "../verify/auto-extract-audit"
-import { createVcCache } from "../verify/cache"
+import { createVcCache, resolveDefaultVcCacheDir } from "../verify/cache"
 import { createVerifyProviders, proveUiMachineSource } from "../verify/core"
 import { runDeepAudit } from "../verify/deep-audit"
 import { runFormalVerifiers } from "../verify/formal-verifiers"
@@ -20,31 +20,44 @@ import { runPool } from "../verify/pool"
 import { verifyProject } from "../verify/runner"
 import { EXIT_CANCELLED, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { emitReceipt, readJsonFile } from "./commands"
+import { applyBaseline, createDeadlineSignal, getGitChangedFiles, loadBaselineFingerprints, matchesRulePatterns, writeBaselineFile } from "./commands-doctor"
 import { exitCodeForReceipt, isStrict } from "./commands-extra"
+import { parseFindingLocation } from "./format"
 import { buildProjectSnapshot, detectProjectFeatures, scanProjectFiles } from "./fs-scan"
+
+const EMPTY_SEVERITIES: ReadonlyMap<string, "off" | "warn" | "error"> = new Map()
+const JSX_AUDIT_CODES = new Set([
+  "non-control-click",
+  "dangerous-html",
+  "javascript-url",
+  "branch-budget",
+  "dead-component",
+  "forbidden-import",
+  "leaked-secret",
+  "inline-script",
+  "missing-csp",
+])
 
 const buildRuleSeverityMap = (config: ScreenproofConfig): Map<string, "off" | "warn" | "error"> => {
   const map = new Map<string, "off" | "warn" | "error">()
-  for (const plan of resolveConfigRules(config, ALL_BUILTIN_PLUGINS)) {
-    map.set(plan.rule.id, plan.severity)
-  }
-  for (const [id, entry] of Object.entries(config.rules ?? {})) {
-    const sev = typeof entry === "string" ? entry : entry[0]
-    map.set(id, sev)
-  }
+  for (const plan of resolveConfigRules(config, ALL_BUILTIN_PLUGINS)) map.set(plan.rule.id, plan.severity)
+  for (const [id, entry] of Object.entries(config.rules ?? {})) map.set(id, typeof entry === "string" ? entry : entry[0])
   return map
 }
 
-const applyConfigSeverities = (items: readonly ReceiptFinding[], severities: ReadonlyMap<string, "off" | "warn" | "error">): ReceiptFinding[] => {
+const applyConfigSeverities = (items: readonly ReceiptFinding[], config: ScreenproofConfig, baseSeverities: ReadonlyMap<string, "off" | "warn" | "error">): ReceiptFinding[] => {
   const out: ReceiptFinding[] = []
   for (const f of items) {
-    const sev = severities.get(f.code)
+    const filePath = parseFindingLocation(f.location).file
+    const effective = resolveFileRuleSeverities(config, filePath, baseSeverities)
+    const explicit = resolveFileRuleSeverities(config, filePath, EMPTY_SEVERITIES)
+    const sev = effective.get(f.code)
     if (sev === "off") continue
     if (sev === "warn" && f.severity === "error") {
       out.push({ ...f, severity: "warning" })
       continue
     }
-    if (sev === "error" && f.severity === "warning") {
+    if (explicit.get(f.code) === "error" && f.severity === "warning") {
       out.push({ ...f, severity: "error" })
       continue
     }
@@ -54,25 +67,31 @@ const applyConfigSeverities = (items: readonly ReceiptFinding[], severities: Rea
 }
 
 const resolveEffectiveConfig = (loadedConfig: ScreenproofConfig, profile: ParsedCli["profile"]): ScreenproofConfig => {
+  const baseExtends: readonly PresetName[] = loadedConfig.extends ?? ["recommended"]
   if (profile === "all") return { ...loadedConfig, extends: ["all"] }
-  if (profile === "strict") return { ...loadedConfig, extends: ["recommended", "a11yStrict", "securityStrict"] }
-  if (profile === "fast") return { ...loadedConfig, extends: loadedConfig.extends ?? ["recommended"] }
-  return loadedConfig
+  if (profile === "strict") {
+    const merged = [...new Set<PresetName>([...baseExtends, "a11yStrict", "securityStrict"])]
+    return { ...loadedConfig, extends: merged }
+  }
+  return { ...loadedConfig, extends: baseExtends }
 }
 
-const getChangedFilesSince = (rootDir: string, ref: string): ReadonlySet<string> | undefined => {
-  const res = spawnSync("git", ["diff", "--name-only", "--relative", ref], { cwd: rootDir, encoding: "utf8" })
-  if (res.status !== 0) return undefined
-  const out = new Set<string>()
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const trimmed = line.trim().replaceAll("\\", "/")
-    if (trimmed.length > 0) out.add(trimmed)
-  }
-  return out
+const resolveCache = (cli: ParsedCli, rootDir: string) => {
+  if (cli.noCache) return undefined
+  const diskDir = cli.cacheDir !== undefined ? resolve(cli.cacheDir) : resolveDefaultVcCacheDir(rootDir)
+  return createVcCache({ diskDir })
+}
+
+const scopeFiles = (cli: ParsedCli, rootDir: string): { readonly onlyFiles?: ReadonlySet<string>; readonly label?: string } => {
+  if (cli.staged) return { onlyFiles: getGitChangedFiles(rootDir, "staged"), label: "--staged" }
+  if (cli.changed) return { onlyFiles: getGitChangedFiles(rootDir, "changed"), label: "--changed" }
+  if (cli.since !== undefined) return { onlyFiles: getGitChangedFiles(rootDir, { since: cli.since }), label: `--since ${cli.since}` }
+  return {}
 }
 
 /** Run `screenproof check [PATH]`. */
-export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
+export const runCheckCommand = async (cli: ParsedCli, callerSignal: AbortSignal): Promise<number> => {
+  const startMs = performance.now()
   const target = cli.positionals[0] ?? "."
   const absTarget = resolve(target)
   const isSingleFile = existsSync(absTarget) && statSync(absTarget).isFile()
@@ -106,236 +125,272 @@ export const runCheckCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
     }
   }
 
-  const scan = scanProjectFiles(absTarget, {
-    ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
-    ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
-    signal,
-  })
-  if (scan.capHit === "cancelled") {
-    process.stderr.write("Cancelled.\n")
-    return EXIT_CANCELLED
+  let baselineSet: ReadonlySet<string> | undefined
+  if (cli.baseline !== undefined) {
+    try {
+      baselineSet = loadBaselineFingerprints(cli.baseline)
+    } catch (err: unknown) {
+      process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+      return EXIT_USAGE
+    }
   }
 
-  const features = detectProjectFeatures(scan.rootDir, scan.files)
-  const snapshot = buildProjectSnapshot(scan, features)
-  const strict = isStrict(cli)
-  const cacheDir = join(scan.rootDir, ".screenproof-cache", "vc")
-  const vcCache = createVcCache({ diskDir: cacheDir })
-  const onlyFiles = cli.since !== undefined ? getChangedFilesSince(scan.rootDir, cli.since) : undefined
-  const effectiveConfig = resolveEffectiveConfig(loaded.config, cli.profile)
-  const ruleSeverityMap = buildRuleSeverityMap(effectiveConfig)
-  const enabledRuleIds = new Set(
-    resolveConfigRules(effectiveConfig, ALL_BUILTIN_PLUGINS)
-      .filter((p) => p.severity !== "off")
-      .map((p) => p.rule.id)
-  )
+  const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
+  try {
+    const scan = scanProjectFiles(absTarget, {
+      ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
+      ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
+      signal: deadline.signal,
+    })
+    if (callerSignal.aborted) {
+      process.stderr.write("Cancelled.\n")
+      return EXIT_CANCELLED
+    }
 
-  const { receipt: rawReceipt, inconclusive: runnerInconclusive } = await verifyProject({
-    dir: scan.rootDir,
-    ...(chart !== undefined ? { statechart: chart } : {}),
-    jsx: {
-      ...(cli.entry !== undefined ? { entry: cli.entry } : {}),
-      files: scan.files,
-      readFile: snapshot.readFile,
-    },
-    ...(cli.machines.length > 0 ? { machines: cli.machines } : {}),
-    strict,
-    skipSmt: cli.profile === "fast",
-    cache: vcCache,
-    signal,
-  })
+    const features = detectProjectFeatures(scan.rootDir, scan.files)
+    const snapshot = buildProjectSnapshot(scan, features)
+    const strict = isStrict(cli)
+    const vcCache = resolveCache(cli, scan.rootDir)
+    const { onlyFiles, label: scopeLabel } = scopeFiles(cli, scan.rootDir)
+    const skipSmt = cli.profile === "fast"
+    const effectiveConfig = resolveEffectiveConfig(loaded.config, cli.profile)
+    const ruleSeverityMap = buildRuleSeverityMap(effectiveConfig)
+    const enabledRuleIds = new Set(
+      resolveConfigRules(effectiveConfig, ALL_BUILTIN_PLUGINS)
+        .filter((p) => p.severity !== "off")
+        .map((p) => p.rule.id)
+    )
 
-  const JSX_AUDIT_CODES = new Set([
-    "non-control-click",
-    "dangerous-html",
-    "javascript-url",
-    "branch-budget",
-    "dead-component",
-    "forbidden-import",
-    "leaked-secret",
-    "inline-script",
-    "missing-csp",
-  ])
-  const sharedAstCache = new Map<string, import("typescript").SourceFile>()
-  const [formalRes, extractRes, deepRes, pluginReceipt] = await Promise.all([
-    runFormalVerifiers({
-      project: snapshot,
-      enabledRuleIds,
-      cache: vcCache,
-      skipSmt: cli.profile === "fast",
-      signal,
-      astCache: sharedAstCache,
-      ...(onlyFiles !== undefined ? { onlyFiles } : {}),
-    }),
-    runAutoExtractAudit({
-      project: snapshot,
-      enabledRuleIds,
-      astCache: sharedAstCache,
-      ...(effectiveConfig.engines?.maxStates !== undefined ? { maxStates: effectiveConfig.engines.maxStates } : {}),
-      ...(effectiveConfig.engines?.maxZones !== undefined ? { maxZones: effectiveConfig.engines.maxZones } : {}),
-      ...(onlyFiles !== undefined ? { onlyFiles } : {}),
-    }),
-    cli.profile === "fast"
-      ? Promise.resolve({ findings: [], proved: [], trustBoundary: [], coveredRuleIds: new Set<string>() })
-      : runDeepAudit({
-          project: snapshot,
-          skipSmt: false,
-          astCache: sharedAstCache,
-          ...(onlyFiles !== undefined ? { onlyFiles } : {}),
-        }),
-    runRules({
-      target,
-      project: snapshot,
-      config: effectiveConfig,
-      builtInPlugins: ALL_BUILTIN_PLUGINS,
-      providers: createVerifyProviders({ cache: vcCache, signal }),
-    }),
-  ])
+    const { receipt: rawReceipt, inconclusive: runnerInconclusive } = await verifyProject({
+      dir: scan.rootDir,
+      ...(chart !== undefined ? { statechart: chart } : {}),
+      jsx: { ...(cli.entry !== undefined ? { entry: cli.entry } : {}), files: scan.files, readFile: snapshot.readFile },
+      ...(cli.machines.length > 0 ? { machines: cli.machines } : {}),
+      strict: false,
+      skipSmt,
+      noCache: cli.noCache,
+      ...(cli.cacheDir !== undefined ? { cacheDir: resolve(cli.cacheDir) } : {}),
+      ...(vcCache !== undefined ? { cache: vcCache } : {}),
+      signal: deadline.signal,
+    })
 
-  const coveredRules = new Set([...formalRes.coveredRuleIds, ...extractRes.coveredRuleIds, ...deepRes.coveredRuleIds])
-  const findings: ReceiptFinding[] = applyConfigSeverities(
-    [
-      ...formalRes.findings,
-      ...extractRes.findings,
-      ...deepRes.findings,
-      ...pluginReceipt.findings.filter((f) => !coveredRules.has(f.code)),
-      ...rawReceipt.findings.filter((f) => {
-        if (onlyFiles !== undefined && JSX_AUDIT_CODES.has(f.code)) {
-          const fileOnly = f.location.replace(/:\d+$/, "").replaceAll("\\", "/")
-          return onlyFiles.has(fileOnly)
-        }
-        return true
+    const sharedAstCache = new Map<string, import("typescript").SourceFile>()
+    const cfgRules = effectiveConfig.rules ?? {}
+    const deepEnabledRuleIds = new Set(
+      ["deep/react", "deep/security", "deep/concurrency", "deep/systems", "deep/jank"].filter(
+        (p) => cfgRules["deep/*"] !== "off" && cfgRules["deep"] !== "off" && cfgRules[p] !== "off" && cfgRules[`${p}/*`] !== "off"
+      )
+    )
+    const [formalRes, extractRes, deepRes] = await Promise.all([
+      runFormalVerifiers({
+        project: snapshot,
+        enabledRuleIds,
+        ...(vcCache ? { cache: vcCache } : {}),
+        skipSmt,
+        signal: deadline.signal,
+        astCache: sharedAstCache,
+        ...(onlyFiles ? { onlyFiles } : {}),
       }),
-    ],
-    ruleSeverityMap
-  )
-  const proved: ReceiptClaim[] = [
-    ...formalRes.proved,
-    ...extractRes.proved,
-    ...deepRes.proved,
-    ...pluginReceipt.proved.filter((p) => !coveredRules.has(p.subject)),
-    ...rawReceipt.proved,
-  ]
-  const trustBoundary: TrustBoundaryItem[] = [
-    ...formalRes.trustBoundary,
-    ...extractRes.trustBoundary,
-    ...deepRes.trustBoundary,
-    ...pluginReceipt.trustBoundary,
-    ...rawReceipt.trustBoundary,
-  ]
-  if (scan.capHit === "max-files" || scan.capHit === "max-duration") {
-    findings.push({
-      severity: "inconclusive",
-      code: `cap/${scan.capHit}`,
-      location: target,
-      message: `Scan stopped early after hitting --${scan.capHit} cap (${scan.files.length} file(s) scanned).`,
-    })
-  }
-  if (onlyFiles !== undefined) {
-    trustBoundary.push({
-      surface: "Incremental --since filter",
-      reason: `Scoped checks to ${onlyFiles.size} file(s) changed since ${cli.since}.`,
-      mitigation: "Run without --since for full-repository verification.",
-    })
-  }
-  if (loaded.path !== undefined) {
-    trustBoundary.push({
-      surface: "Loaded configuration",
-      reason: `Using ${relative(scan.rootDir, loaded.path) || loaded.path} (profile=${cli.profile}).`,
-      mitigation: "Pass --no-config to run recommended defaults only.",
-    })
-  }
-  if (cli.fix) {
-    const mode = cli.dryRun ? "dry-run" : cli.unsafeFixes ? "safe+unsafe" : "safe"
-    process.stderr.write(`Auto-fix (${mode}): 0 fixable diagnostics in current check run.\n`)
-  }
+      runAutoExtractAudit({
+        project: snapshot,
+        enabledRuleIds,
+        astCache: sharedAstCache,
+        ...(effectiveConfig.engines?.maxStates !== undefined ? { maxStates: effectiveConfig.engines.maxStates } : {}),
+        ...(effectiveConfig.engines?.maxZones !== undefined ? { maxZones: effectiveConfig.engines.maxZones } : {}),
+        ...(onlyFiles ? { onlyFiles } : {}),
+      }),
+      skipSmt
+        ? Promise.resolve({ findings: [], proved: [], trustBoundary: [], coveredRuleIds: new Set<string>() })
+        : runDeepAudit({
+            project: snapshot,
+            skipSmt: false,
+            astCache: sharedAstCache,
+            enabledRuleIds: deepEnabledRuleIds,
+            ...(vcCache ? { cache: vcCache } : {}),
+            signal: deadline.signal,
+            ...(onlyFiles ? { onlyFiles } : {}),
+          }),
+    ])
 
-  const receipt = createReceipt({ target, proved, trustBoundary, findings })
-  const inconclusive = runnerInconclusive || receipt.inconclusive
-  const exitCode = exitCodeForReceipt(receipt.passed, inconclusive, strict, signal.aborted)
-  if (cli.html !== undefined) {
-    writeHtmlReport(cli.html, { title: `Check: ${target}`, engine: "none", findings, proved })
+    const coveredRules = new Set([...formalRes.coveredRuleIds, ...extractRes.coveredRuleIds, ...deepRes.coveredRuleIds])
+    const offOverrides = Object.fromEntries([...coveredRules].map((id) => [id, "off" as const]))
+    const pluginConfig: ScreenproofConfig = { ...effectiveConfig, rules: { ...effectiveConfig.rules, ...offOverrides } }
+    const pluginReceipt = deadline.signal.aborted
+      ? { findings: [] as ReceiptFinding[], proved: [] as ReceiptClaim[], trustBoundary: [] as TrustBoundaryItem[] }
+      : await runRules({
+          target,
+          project: snapshot,
+          config: pluginConfig,
+          builtInPlugins: ALL_BUILTIN_PLUGINS,
+          providers: createVerifyProviders({ ...(vcCache !== undefined ? { cache: vcCache } : {}), signal: deadline.signal }),
+        })
+
+    let findings: ReceiptFinding[] = applyConfigSeverities(
+      [
+        ...formalRes.findings,
+        ...extractRes.findings,
+        ...deepRes.findings,
+        ...pluginReceipt.findings,
+        ...rawReceipt.findings.filter((f) => {
+          if (onlyFiles !== undefined && JSX_AUDIT_CODES.has(f.code)) {
+            const fileOnly = parseFindingLocation(f.location).file.replaceAll("\\", "/")
+            return onlyFiles.has(fileOnly)
+          }
+          return true
+        }),
+      ],
+      effectiveConfig,
+      ruleSeverityMap
+    )
+
+    if (cli.rules.length > 0) findings = findings.filter((f) => matchesRulePatterns(f.code, cli.rules))
+
+    const proved: ReceiptClaim[] = [...formalRes.proved, ...extractRes.proved, ...deepRes.proved, ...pluginReceipt.proved, ...rawReceipt.proved]
+    const trustBoundary: TrustBoundaryItem[] = [
+      ...formalRes.trustBoundary,
+      ...extractRes.trustBoundary,
+      ...deepRes.trustBoundary,
+      ...pluginReceipt.trustBoundary,
+      ...rawReceipt.trustBoundary,
+    ]
+
+    if (cli.updateBaseline !== undefined) {
+      const written = writeBaselineFile(cli.updateBaseline, findings, scan.rootDir)
+      process.stderr.write(`Updated baseline ${cli.updateBaseline} with ${written} fingerprint(s).\n`)
+    }
+    if (baselineSet !== undefined) {
+      const res = applyBaseline(findings, baselineSet, scan.rootDir)
+      findings = res.kept
+      if (res.suppressed > 0) {
+        trustBoundary.push({
+          surface: "Baseline suppression",
+          reason: `Suppressed ${res.suppressed} finding(s) matching ${cli.baseline}.`,
+          mitigation: "Run without --baseline to inspect full backlog.",
+        })
+      }
+    }
+
+    if (scan.capHit === "max-files" || scan.capHit === "max-duration" || deadline.didTimeout()) {
+      const capKind = deadline.didTimeout() ? "max-duration" : scan.capHit
+      findings.push({
+        severity: "inconclusive",
+        code: `cap/${capKind}`,
+        location: target,
+        message: `Scan stopped early after hitting --${capKind} cap (${scan.files.length} file(s) scanned).`,
+      })
+    }
+    if (onlyFiles !== undefined && scopeLabel !== undefined) {
+      trustBoundary.push({
+        surface: `Incremental ${scopeLabel} filter`,
+        reason: `Scoped checks to ${onlyFiles.size} changed file(s).`,
+        mitigation: "Run without --changed/--staged/--since for full-repository verification.",
+      })
+    }
+    if (loaded.path !== undefined) {
+      trustBoundary.push({
+        surface: "Loaded configuration",
+        reason: `Using ${relative(scan.rootDir, loaded.path) || loaded.path} (profile=${cli.profile}).`,
+        mitigation: "Pass --no-config to run recommended defaults only.",
+      })
+    }
+    if (cli.fix) {
+      const fixRes = applyAutofixes(findings, { baseDir: scan.rootDir, dryRun: cli.dryRun })
+      const mode = cli.dryRun ? "dry-run" : "applied"
+      process.stderr.write(`Auto-fix (${mode}): ${fixRes.appliedCount} edit(s) across ${fixRes.fixedFiles.length} file(s).\n`)
+      for (const d of fixRes.diffs) {
+        process.stderr.write(`  ${d.file}:${d.line} [${d.code}]\n    - ${d.before.trim()}\n    + ${d.after.trim()}\n`)
+      }
+    }
+
+    const receipt = createReceipt({ target, proved, trustBoundary, findings })
+    const warningCount = findings.filter((f) => f.severity === "warning").length
+    const inconclusive = runnerInconclusive || receipt.inconclusive
+    const exitCode = exitCodeForReceipt(receipt.passed, inconclusive, strict, callerSignal.aborted, warningCount, cli.maxWarnings)
+    if (cli.html !== undefined) {
+      writeHtmlReport(cli.html, { title: `Check: ${target}`, engine: "none", findings, proved })
+    }
+    emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs, baseDir: scan.rootDir })
+    return exitCode
+  } finally {
+    deadline.cleanup()
   }
-  emitReceipt(cli, receipt, exitCode)
-  return exitCode
 }
 
 /** Run `screenproof prove [PATH]` using the zero-`lsc` TypeScript -> HIR -> Dafny -> Bayleaf pipeline. */
-export const runProveCommand = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
+export const runProveCommand = async (cli: ParsedCli, callerSignal: AbortSignal): Promise<number> => {
+  const startMs = performance.now()
   const target = cli.positionals[0] ?? "."
   const absTarget = resolve(target)
-  const scan = scanProjectFiles(absTarget, {
-    ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
-    ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
-    signal,
-  })
-  if (scan.capHit === "cancelled") return EXIT_CANCELLED
+  const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
+  try {
+    const scan = scanProjectFiles(absTarget, {
+      ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
+      ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
+      signal: deadline.signal,
+    })
+    if (callerSignal.aborted) return EXIT_CANCELLED
 
-  const isSingleFile = existsSync(absTarget) && statSync(absTarget).isFile()
-  const candidates = isSingleFile
-    ? [absTarget]
-    : scan.files
-        .filter((rel) => /\.(?:ts|tsx)$/.test(rel))
-        .map((rel) => join(scan.rootDir, rel))
-        .filter((abs) => isUiMachineSource(readFileSync(abs, "utf8")))
+    const isSingleFile = existsSync(absTarget) && statSync(absTarget).isFile()
+    const candidates = isSingleFile
+      ? [absTarget]
+      : scan.files
+          .filter((rel) => /\.(?:ts|tsx)$/.test(rel))
+          .map((rel) => join(scan.rootDir, rel))
+          .filter((abs) => isUiMachineSource(readFileSync(abs, "utf8")))
 
-  const proved: ReceiptClaim[] = []
-  const findings: ReceiptFinding[] = []
-  const timeoutMs = cli.maxDuration ?? 10_000
-  const deadline = cli.maxDuration !== undefined ? Date.now() + cli.maxDuration : undefined
-  const vcCache = createVcCache({ diskDir: join(scan.rootDir, ".screenproof-cache", "vc") })
+    const proved: ReceiptClaim[] = []
+    const findings: ReceiptFinding[] = []
+    const timeoutMs = cli.maxDuration ?? 10_000
+    const vcCache = resolveCache(cli, scan.rootDir)
 
-  const poolResults = await runPool(
-    candidates,
-    async (absFile, _idx, sig) => {
-      if (sig.aborted || (deadline !== undefined && Date.now() >= deadline)) {
-        return { rel: isSingleFile ? target : relative(scan.rootDir, absFile), skipped: true as const }
+    const poolResults = await runPool(
+      candidates,
+      async (absFile, _idx, sig) => {
+        if (sig.aborted) return { rel: isSingleFile ? target : relative(scan.rootDir, absFile), skipped: true as const }
+        const rel = isSingleFile ? target : relative(scan.rootDir, absFile)
+        const res = await proveUiMachineSource(readFileSync(absFile, "utf8"), {
+          fileName: rel,
+          timeoutMs,
+          ...(vcCache !== undefined ? { cache: vcCache } : {}),
+          ...(cli.seed !== undefined ? { seed: cli.seed } : {}),
+          signal: sig,
+        })
+        return { rel, skipped: false as const, res }
+      },
+      { signal: deadline.signal }
+    )
+
+    if (callerSignal.aborted) return EXIT_CANCELLED
+    for (const item of poolResults) {
+      if (item.skipped) {
+        findings.push({ severity: "inconclusive", code: "cap/max-duration", location: target, message: "Proof run hit --max-duration cap." })
+        continue
       }
-      const rel = isSingleFile ? target : relative(scan.rootDir, absFile)
-      const res = await proveUiMachineSource(readFileSync(absFile, "utf8"), {
-        fileName: rel,
-        timeoutMs,
-        cache: vcCache,
-        ...(cli.seed !== undefined ? { seed: cli.seed } : {}),
-        signal: sig,
-      })
-      return { rel, skipped: false as const, res }
-    },
-    { signal }
-  )
-
-  if (signal.aborted) return EXIT_CANCELLED
-  for (const item of poolResults) {
-    if (item.skipped) {
-      findings.push({ severity: "inconclusive", code: "cap/max-duration", location: target, message: "Proof run hit --max-duration cap." })
-      continue
+      const { rel, res } = item
+      if (res.ok && res.level === "smt-proved" && res.receipt !== undefined) {
+        proved.push({ subject: rel, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${res.backendUsed ?? "auto"}).` })
+      } else if (res.status === "refuted" || res.status === "vacuous") {
+        findings.push({
+          severity: "error",
+          code: `prove/${res.status}`,
+          location: rel,
+          message: res.reason ?? `Proof ${res.status}.`,
+          ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
+        })
+      } else {
+        findings.push({ severity: "inconclusive", code: `prove/${res.status}`, location: rel, message: res.reason ?? `Proof status: ${res.status}.` })
+      }
     }
-    const { rel, res } = item
-    if (res.ok && res.level === "smt-proved" && res.receipt !== undefined) {
-      proved.push({ subject: rel, property: "Invariant preservation", level: "smt-proved", detail: `Proved via Bayleaf (${res.backendUsed ?? "auto"}).` })
-    } else if (res.status === "refuted" || res.status === "vacuous") {
-      findings.push({
-        severity: "error",
-        code: `prove/${res.status}`,
-        location: rel,
-        message: res.reason ?? `Proof ${res.status}.`,
-        ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
-      })
-    } else {
-      findings.push({
-        severity: "inconclusive",
-        code: `prove/${res.status}`,
-        location: rel,
-        message: res.reason ?? `Proof status: ${res.status}.`,
-      })
-    }
-  }
 
-  if (candidates.length === 0) {
-    findings.push({ severity: "inconclusive", code: "prove/no-machines", location: target, message: "No flat-export UI machines (init/update/invariant) found." })
+    if (candidates.length === 0) {
+      findings.push({ severity: "inconclusive", code: "prove/no-machines", location: target, message: "No flat-export UI machines (init/update/invariant) found." })
+    }
+    const receipt = createReceipt({ target, proved, findings, engine: "bayleaf" })
+    const warningCount = findings.filter((f) => f.severity === "warning").length
+    const exitCode = exitCodeForReceipt(receipt.passed, receipt.inconclusive, isStrict(cli), callerSignal.aborted, warningCount, cli.maxWarnings)
+    emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs, baseDir: scan.rootDir })
+    return exitCode
+  } finally {
+    deadline.cleanup()
   }
-  const receipt = createReceipt({ target, proved, findings, engine: "bayleaf" })
-  const exitCode = exitCodeForReceipt(receipt.passed, receipt.inconclusive, isStrict(cli), signal.aborted)
-  emitReceipt(cli, receipt, exitCode)
-  return exitCode
 }

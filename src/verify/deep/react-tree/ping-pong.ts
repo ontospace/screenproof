@@ -288,13 +288,9 @@ const collectComps = (ts: TsMod, sf: TsSf, file: string, stores: ReadonlySet<str
 const checkScc = async (es: readonly Edge[], opts: ReactTreeDeepOptions, ruleId: string) => {
   const noDeps = es.some((e) => (e.kind === "effect-write" && !e.hasDeps) || e.kind === "render-write")
   if (noDeps || es.some((e) => e.fresh && !e.bailout)) {
-    const r = await runZ3Smt2(
-      "(set-logic QF_UF)\n(declare-sort Ref 0)\n(declare-fun alloc (Int) Ref)\n(declare-const g0 Bool)\n(declare-const g1 Bool)\n(assert (not (= (alloc 0) (alloc 1))))\n(assert (not (= (alloc 1) (alloc 2))))\n(assert (and g0 g1 (not (= (alloc 0) (alloc 1)))))\n(check-sat)",
-      buildSmtOpts("QF_UF", ruleId, opts)
-    )
     return {
-      diverges: r.status === "sat" || r.status === "unavailable",
-      level: r.status === "sat" ? ("smt-proved" as const) : ("static-ir-proved" as const),
+      diverges: true,
+      level: "static-ir-proved" as const,
       reason: noDeps ? "unguarded render or dep-less effect cycle" : "fresh object/array/closure allocation breaks Object.is bailout every commit",
     }
   }

@@ -1,8 +1,7 @@
-// lemmascript-exempt(io-adapter): Deep query/cache coherency and optimistic-UI linearizability verifier using AST extraction, Z3 QF_SLIA, and DPOR.
+// lemmascript-exempt(io-adapter): Deep query/cache coherency and optimistic-UI linearizability verifier using AST prefix matching and DPOR.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -139,66 +138,6 @@ const segmentPrefixMatches = (p: CacheKeySegment, t: CacheKeySegment): boolean =
 
 const keyPrefixCovers = (prefix: readonly CacheKeySegment[], query: readonly CacheKeySegment[]): boolean =>
   prefix.length <= query.length && prefix.every((p, i) => query[i] !== undefined && segmentPrefixMatches(p, query[i]))
-
-const escapeSmtStr = (s: string): string => s.replaceAll("\\", "\\\\").replaceAll('"', '""')
-
-const canonicalTagAndVal = (seg: CacheKeySegment): { readonly tag: string; readonly val: string } => {
-  if (seg.kind === "obj") {
-    const val = Object.keys(seg.fields)
-      .sort()
-      .map((k) => `${k}=${formatSegment(seg.fields[k]!)}`)
-      .join("&")
-    return { tag: "obj", val }
-  }
-  return { tag: seg.kind, val: seg.kind === "sym" ? seg.name : String(seg.value) }
-}
-
-const buildPrefixSmt2 = (prefix: readonly CacheKeySegment[], query: readonly CacheKeySegment[]): string => {
-  const lines: string[] = [
-    "(set-logic QF_SLIA)",
-    "(declare-const p_len Int)",
-    "(declare-const q_len Int)",
-    `(assert (= p_len ${prefix.length}))`,
-    `(assert (= q_len ${query.length}))`,
-  ]
-  const matchTerms: string[] = ["(<= p_len q_len)"]
-  for (let i = 0; i < prefix.length; i += 1) {
-    const pSeg = prefix[i]!
-    const qSeg = query[i]
-    const pCv = canonicalTagAndVal(pSeg)
-    lines.push(`(declare-const p_tag_${i} String)`, `(declare-const p_val_${i} String)`)
-    lines.push(`(assert (= p_tag_${i} "${escapeSmtStr(pCv.tag)}"))`, `(assert (= p_val_${i} "${escapeSmtStr(pCv.val)}"))`)
-    if (qSeg === undefined) {
-      matchTerms.push("false")
-      continue
-    }
-    const qCv = canonicalTagAndVal(qSeg)
-    lines.push(`(declare-const q_tag_${i} String)`, `(declare-const q_val_${i} String)`)
-    lines.push(`(assert (= q_tag_${i} "${escapeSmtStr(qCv.tag)}"))`, `(assert (= q_val_${i} "${escapeSmtStr(qCv.val)}"))`)
-    if (pSeg.kind === "obj" && qSeg.kind === "obj") {
-      for (const [k, pv] of Object.entries(pSeg.fields)) {
-        const qv = qSeg.fields[k]
-        if (qv === undefined) {
-          matchTerms.push("false")
-          continue
-        }
-        const pfk = canonicalTagAndVal(pv)
-        const qfk = canonicalTagAndVal(qv)
-        const ks = k.replaceAll(/[^A-Za-z0-9_]/g, "_")
-        lines.push(`(declare-const p_obj_${i}_${ks} String)`, `(declare-const q_obj_${i}_${ks} String)`)
-        lines.push(`(assert (= p_obj_${i}_${ks} "${escapeSmtStr(`${pfk.tag}:${pfk.val}`)}"))`)
-        lines.push(`(assert (= q_obj_${i}_${ks} "${escapeSmtStr(`${qfk.tag}:${qfk.val}`)}"))`)
-        matchTerms.push(`(= p_obj_${i}_${ks} q_obj_${i}_${ks})`)
-      }
-    } else if (pSeg.kind === "sym" || qSeg.kind === "sym") {
-      matchTerms.push("true")
-    } else {
-      matchTerms.push(`(and (= p_tag_${i} q_tag_${i}) (= p_val_${i} q_val_${i}))`)
-    }
-  }
-  lines.push(`(assert (not (and ${matchTerms.join(" ")})))`, "(check-sat)")
-  return `${lines.join("\n")}\n`
-}
 
 interface CacheState {
   readonly items: readonly string[]
@@ -337,7 +276,7 @@ const sameRoot = (a: readonly CacheKeySegment[], b: readonly CacheKeySegment[]):
 
 /**
  * Verify query/cache coherency (TanStack Query, SWR, Zustand+fetch):
- * prefix-key coverage via exact tuple matching + Z3 QF_SLIA, and
+ * prefix-key coverage via exact tuple matching, and
  * 2-mutation optimistic rollback linearizability via bounded DPOR.
  */
 export const verifyQueryCache = async (source: string, opts: QueryCacheOptions = {}): Promise<QueryCacheReport> => {
@@ -385,34 +324,16 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
 
   const findings: QueryCacheFinding[] = []
   const receipts: EngineReceipt[] = []
-  const useSmt = opts.useSmt !== false
-  let smtProvedAny = false
   let dporRan = false
 
   for (const op of ops) {
     for (const q of queries.filter((item) => sameRoot(op.segments, item.segments))) {
-      let smtGap = !keyPrefixCovers(op.segments, q.segments)
-      if (useSmt) {
-        const res = await runZ3Smt2(buildPrefixSmt2(op.segments, q.segments), {
-          logic: "QF_SLIA",
-          timeoutMs: opts.smtTimeoutMs ?? 3000,
-          ruleId: "screenproof/deep/query-cache-prefix",
-          z3Path: opts.z3Path,
-        })
-        if (res.status === "unsat" && res.receipt !== undefined) {
-          receipts.push(res.receipt)
-          smtProvedAny = true
-          smtGap = false
-        } else if (res.status === "sat") {
-          smtGap = true
-        }
-      }
-      if (smtGap) {
+      if (!keyPrefixCovers(op.segments, q.segments)) {
         findings.push({
           code: "query-prefix-key-mismatch",
           severity: "error",
           line: op.line,
-          level: useSmt ? "smt-proved" : "static-ir-proved",
+          level: "static-ir-proved",
           message: `${op.api}(${formatKey(op.segments)}) fails to prefix-match ${q.api}(${formatKey(q.segments)}); stale refetch can resurrect old data.`,
           witness: `${op.api} prefix ${formatKey(op.segments)} does not cover ${q.api} key ${formatKey(q.segments)} -> in-flight refetch overwrites optimistic state`,
         })
@@ -452,6 +373,6 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
     }
   }
 
-  const proofLevel: ProofLevel = smtProvedAny ? "smt-proved" : dporRan ? "bounded-model-checked" : "static-ir-proved"
+  const proofLevel: ProofLevel = dporRan ? "bounded-model-checked" : "static-ir-proved"
   return { ok: findings.every((f) => f.severity !== "error"), proofLevel, findings, receipts, trustBoundary: TRUST_BOUNDARY }
 }

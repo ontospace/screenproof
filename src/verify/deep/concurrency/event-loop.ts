@@ -1,8 +1,7 @@
 // lemmascript-exempt(io-adapter): W3C UI Events x React Fiber commit product-automaton verifier for blur/click, double-submit, portal bubble, Shadow DOM, IME, and URL sync races.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../../ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
@@ -50,8 +49,6 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
 const getJsxAttr = (ts: TsModule, sf: TsSourceFile, attrs: import("typescript").JsxAttributes, name: string): import("typescript").JsxAttribute | undefined => {
   for (const p of attrs.properties) {
     if (ts.isJsxAttribute(p) && p.name.getText(sf) === name) return p
@@ -70,42 +67,81 @@ const resolvesHandlerText = (attr: import("typescript").JsxAttribute | undefined
 }
 
 const checkBlurUnmountsClick = (ts: TsModule, sf: TsSourceFile, fnMap: ReadonlyMap<string, string>, findings: EventLoopFinding[]): void => {
-  const blurNodes: { line: number; text: string }[] = []
-  const clickItems: { line: number; tag: string; hasPreventDefault: boolean }[] = []
-  const visit = (n: TsNode): void => {
-    if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-      const tag = n.tagName.getText(sf)
-      const blurAttr = getJsxAttr(ts, sf, n.attributes, "onBlur")
-      if (blurAttr !== undefined) {
-        const text = resolvesHandlerText(blurAttr, sf, fnMap)
-        if (closesUiInText(text)) blurNodes.push({ line: lineOf(sf, blurAttr), text })
+  const checkScope = (root: TsNode, stopAtNestedFn: boolean): void => {
+    const blurNodes: { line: number; text: string }[] = []
+    const clickItems: { line: number; tag: string; hasPreventDefault: boolean }[] = []
+    const visit = (n: TsNode): void => {
+      if (stopAtNestedFn && n !== root && (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n))) return
+      if (
+        stopAtNestedFn &&
+        n !== root &&
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        /^[A-Z]/.test(n.name.text) &&
+        n.initializer !== undefined &&
+        (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))
+      ) {
+        return
       }
-      const clickAttr = getJsxAttr(ts, sf, n.attributes, "onClick")
-      if (clickAttr !== undefined && (tag === "li" || tag === "button" || tag === "a" || tag === "div" || tag === "span")) {
-        const mdText = resolvesHandlerText(getJsxAttr(ts, sf, n.attributes, "onMouseDown"), sf, fnMap)
-        const pdText = resolvesHandlerText(getJsxAttr(ts, sf, n.attributes, "onPointerDown"), sf, fnMap)
-        const hasPreventDefault = /\bpreventDefault\s*\(/.test(mdText) || /\bpreventDefault\s*\(/.test(pdText)
-        clickItems.push({ line: lineOf(sf, clickAttr), tag, hasPreventDefault })
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+        const tag = n.tagName.getText(sf)
+        const blurAttr = getJsxAttr(ts, sf, n.attributes, "onBlur")
+        if (blurAttr !== undefined) {
+          const text = resolvesHandlerText(blurAttr, sf, fnMap)
+          if (closesUiInText(text)) blurNodes.push({ line: lineOf(sf, blurAttr), text })
+        }
+        const clickAttr = getJsxAttr(ts, sf, n.attributes, "onClick")
+        if (clickAttr !== undefined && (tag === "li" || tag === "button" || tag === "a" || tag === "div" || tag === "span")) {
+          const mdText = resolvesHandlerText(getJsxAttr(ts, sf, n.attributes, "onMouseDown"), sf, fnMap)
+          const pdText = resolvesHandlerText(getJsxAttr(ts, sf, n.attributes, "onPointerDown"), sf, fnMap)
+          const hasPreventDefault = /\bpreventDefault\s*\(/.test(mdText) || /\bpreventDefault\s*\(/.test(pdText)
+          clickItems.push({ line: lineOf(sf, clickAttr), tag, hasPreventDefault })
+        }
+      }
+      ts.forEachChild(n, visit)
+    }
+    visit(root)
+    if (blurNodes.length === 0 || clickItems.length === 0) return
+    for (const b of blurNodes) {
+      if (/\brelatedTarget\b/.test(b.text)) continue
+      const vulnerable = clickItems.find((item) => !item.hasPreventDefault)
+      if (vulnerable !== undefined) {
+        findings.push({
+          code: "blur-unmounts-click",
+          severity: "error",
+          line: b.line,
+          level: "static-ir-proved",
+          message: `onBlur closes UI without checking relatedTarget while <${vulnerable.tag} onClick> (line ${vulnerable.line}) lacks onMouseDown/onPointerDown preventDefault().`,
+          witness: "pointerdown -> blur commits setOpen(false) -> target unmounted before mouseup/click",
+        })
       }
     }
-    ts.forEachChild(n, visit)
   }
-  visit(sf)
-  if (blurNodes.length === 0 || clickItems.length === 0) return
-  for (const b of blurNodes) {
-    if (/\brelatedTarget\b/.test(b.text)) continue
-    const vulnerable = clickItems.find((item) => !item.hasPreventDefault)
-    if (vulnerable !== undefined) {
-      findings.push({
-        code: "blur-unmounts-click",
-        severity: "error",
-        line: b.line,
-        level: "model-checked",
-        message: `onBlur closes UI without checking relatedTarget while <${vulnerable.tag} onClick> (line ${vulnerable.line}) lacks onMouseDown/onPointerDown preventDefault().`,
-        witness: "pointerdown -> blur commits setOpen(false) -> target unmounted before mouseup/click",
-      })
+
+  let sawFn = false
+  const walkScopes = (n: TsNode): void => {
+    if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body !== undefined) {
+      sawFn = true
+      checkScope(n.body, true)
+      ts.forEachChild(n.body, walkScopes)
+      return
     }
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      /^[A-Z]/.test(n.name.text) &&
+      n.initializer !== undefined &&
+      (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))
+    ) {
+      sawFn = true
+      checkScope(n.initializer.body, true)
+      ts.forEachChild(n.initializer.body, walkScopes)
+      return
+    }
+    ts.forEachChild(n, walkScopes)
   }
+  walkScopes(sf)
+  if (!sawFn) checkScope(sf, false)
 }
 
 const isMutatingNetworkCall = (text: string): boolean => {
@@ -129,7 +165,7 @@ const checkDoubleSubmit = (ts: TsModule, sf: TsSourceFile, findings: EventLoopFi
             code: "double-submit-before-commit",
             severity: "error",
             line: lineOf(sf, n),
-            level: "model-checked",
+            level: "static-ir-proved",
             message: "Submit handler sets busy/loading state before mutating request without a synchronous useRef lock, flushSync, or idempotency key.",
             witness: "click#1: setBusy(true) queued (not committed) -> click#2: reads busy===false -> duplicate POST sent",
           })
@@ -168,7 +204,7 @@ const checkPortalBubble = (ts: TsModule, sf: TsSourceFile, fnMap: ReadonlyMap<st
             code: "portal-synthetic-bubble",
             severity: "error",
             line: lineOf(sf, n),
-            level: "model-checked",
+            level: "static-ir-proved",
             message: `${detail} can bubble React synthetic clicks through Fiber tree to ancestor <${ancestor.tag} onClick> (line ${ancestor.line}).`,
             witness: "click in createPortal -> React Fiber synthetic bubble -> ancestor <div onClick> fires unexpectedly",
           })
@@ -274,7 +310,7 @@ const checkUrlSyncBackButton = (ts: TsModule, sf: TsSourceFile, findings: EventL
             code: "url-sync-back-button-trap",
             severity: "error",
             line: lineOf(sf, n),
-            level: "model-checked",
+            level: "static-ir-proved",
             message: "Bidirectional URL sync calls router.push/history.pushState inside useEffect with useSearchParams, creating a Back-button trap.",
             witness: "user presses Back -> URL changes -> useEffect fires router.push/history.pushState -> forward entry re-pushed (Back-button trap)",
           })
@@ -319,7 +355,7 @@ export const verifyEventLoop = async (source: string, opts: EventLoopOptions = {
     }
   }
   const fileName = opts.fileName ?? "component.tsx"
-  const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const fnMap = collectLocalFunctions(ts, sf)
   const findings: EventLoopFinding[] = []
 
@@ -332,7 +368,7 @@ export const verifyEventLoop = async (source: string, opts: EventLoopOptions = {
 
   return {
     ok: findings.every((f) => f.severity !== "error"),
-    proofLevel: findings.some((f) => f.level === "model-checked") ? "model-checked" : "static-ir-proved",
+    proofLevel: "static-ir-proved",
     findings,
     receipts: [],
     trustBoundary: TRUST_BOUNDARY,

@@ -126,21 +126,47 @@ export const useExpoScreenproofMachine = <S, M, E = never, Selected = S>(
   const hooks: ReactHooksLike = options.hooks
   const appState = options.appState
 
-  if (appState !== undefined && hooks.useEffect !== undefined) {
-    hooks.useEffect(() => {
-      const adapter = createExpoAppStateAdapter(appState, {
-        onChange: (next, prev) => {
-          const msg = pickLifecycleMessage(next, prev, options)
-          if (msg !== undefined) base.dispatch(msg)
-        },
-      })
-      return () => {
-        adapter.dispose()
-      }
-    }, [appState, base.machine])
-  }
+  const optionsRef = hooks.useRef?.(options)
+  if (optionsRef !== undefined) optionsRef.current = options
+  const dispatchRef = hooks.useRef?.(base.dispatch)
+  if (dispatchRef !== undefined) dispatchRef.current = base.dispatch
+  const statusRef = hooks.useRef?.<ExpoAppStateStatus>(appState?.currentState ?? "active")
+  const listenersRef = hooks.useRef?.<Set<() => void>>(new Set())
 
-  const appStateStatus: ExpoAppStateStatus = appState?.currentState ?? "active"
+  const appStateStatus: ExpoAppStateStatus = hooks.useSyncExternalStore(
+    (onStoreChange) => {
+      const listeners = listenersRef?.current
+      if (listeners === undefined) return () => {}
+      listeners.add(onStoreChange)
+      return () => {
+        listeners.delete(onStoreChange)
+      }
+    },
+    () => statusRef?.current ?? appState?.currentState ?? "active",
+    () => appState?.currentState ?? "active"
+  )
+
+  hooks.useEffect?.(() => {
+    const nextInitial: ExpoAppStateStatus = appState?.currentState ?? "active"
+    if (statusRef !== undefined && statusRef.current !== nextInitial) {
+      statusRef.current = nextInitial
+      for (const listener of listenersRef?.current ?? []) listener()
+    }
+    if (appState === undefined) return undefined
+    const adapter = createExpoAppStateAdapter(appState, {
+      onChange: (next, prev) => {
+        if (statusRef !== undefined) statusRef.current = next
+        for (const listener of listenersRef?.current ?? []) listener()
+        const latestOpts = optionsRef?.current ?? options
+        const msg = pickLifecycleMessage(next, prev, latestOpts)
+        if (msg !== undefined) (dispatchRef?.current ?? base.dispatch)(msg)
+      },
+    })
+    return () => {
+      adapter.dispose()
+    }
+  }, [appState, base.machine])
+
   return {
     ...base,
     appStateStatus,

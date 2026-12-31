@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
 import { createReceipt, type EngineReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { loadTypeScript, parseSourceFile } from "../../ast-utils"
 import { analyzeCompositorAnimations, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"
 import { analyzeFrameBudget, type FrameBudgetFinding, type FrameBudgetOptions, type FrameBudgetReport } from "./frame-budget"
 import { analyzeLayoutThrash, type LayoutThrashFinding, type LayoutThrashOptions, type LayoutThrashReport } from "./layout-thrash"
@@ -32,8 +32,7 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
   if (sharedSf === undefined && !fileName.endsWith(".css")) {
     const ts = await loadTypeScript()
     if (ts !== undefined) {
-      const kind = fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-      sharedSf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
+      sharedSf = parseSourceFile(ts, fileName, source)
     }
   }
 
@@ -57,20 +56,28 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
   const findings: readonly JankDeepFinding[] = [...layoutThrash.findings, ...compositorAnimation.findings, ...frameBudget.findings]
   const receipts: readonly EngineReceipt[] = [...frameBudget.receipts]
   const trustBoundary: readonly TrustBoundaryItem[] = [...layoutThrash.trustBoundary, ...compositorAnimation.trustBoundary, ...frameBudget.trustBoundary]
-  const proved: ReceiptClaim[] = [
-    {
+  const proved: ReceiptClaim[] = []
+  const hasLayoutCue =
+    /\b(?:getBoundingClientRect|offsetWidth|offsetHeight|offsetTop|offsetLeft|clientWidth|clientHeight|scrollTop|scrollLeft|getComputedStyle|style\.|classList)\b/.test(source)
+  const hasAnimCue = /\b(?:will-change|@keyframes|transition|animation|requestAnimationFrame|addEventListener)\b/.test(source)
+  if (hasLayoutCue) {
+    proved.push({
       subject: `${fileName} rendering pipeline`,
       property: "no loop-carried forced synchronous layout",
       level: layoutThrash.proofLevel,
       detail: layoutThrash.ok ? "0 forced reflow loop cycles detected." : `${layoutThrash.loopReflowCount} loop reflow finding(s).`,
-    },
-    {
+    })
+  }
+  if (hasAnimCue) {
+    proved.push({
       subject: `${fileName} compositor layer`,
       property: "compositor-safe animations, bounded layers, passive scroll listeners",
       level: compositorAnimation.proofLevel,
       detail: compositorAnimation.ok ? "0 compositor error findings." : `${compositorAnimation.findings.filter((f) => f.severity === "error").length} compositor error(s).`,
-    },
-    {
+    })
+  }
+  if (frameBudget.hotspots.length > 0) {
+    proved.push({
       subject: `${fileName} frame budget`,
       property: `T_frame(N) <= ${frameBudget.budgetMs}ms for N in [1, ${frameBudget.maxItems}]`,
       level: frameBudget.proofLevel,
@@ -78,8 +85,8 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
         frameBudget.thresholdN !== undefined
           ? `Violated at N*=${frameBudget.thresholdN} (${frameBudget.projectedAtThresholdMs}ms > ${frameBudget.budgetMs}ms).`
           : `Solver status: ${frameBudget.solverStatus} across ${frameBudget.hotspots.length} hot scope(s).`,
-    },
-  ]
+    })
+  }
 
   const receiptFindings: ReceiptFinding[] = findings.map((f) => ({
     severity: f.severity,

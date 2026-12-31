@@ -1,50 +1,8 @@
 // lemmascript-exempt(io-adapter): Zero-dependency pure-CDP JSON-RPC client and page adapter over Node 22 native WebSocket.
+import { CdpError, type CapturedResponseHeaders, type CdpClientOptions, type CdpEventMessage, type PendingRequest, type PendingWaiter } from "./cdp-types"
 import type { BrowserPageLike } from "./geometry-oracle"
 
-/** Error returned when a CDP command fails, times out, or closes unexpectedly. */
-export class CdpError extends Error {
-  readonly code: number | undefined
-  readonly method: string | undefined
-  readonly data: unknown
-  constructor(message: string, details?: { readonly code?: number; readonly method?: string; readonly data?: unknown }) {
-    super(message)
-    this.name = "CdpError"
-    this.code = details?.code
-    this.method = details?.method
-    this.data = details?.data
-  }
-}
-
-/** Options for establishing a CDP WebSocket connection. */
-export interface CdpClientOptions {
-  readonly timeoutMs?: number
-  readonly connectTimeoutMs?: number
-}
-
-/** Raw CDP event payload delivered to event listeners. */
-export interface CdpEventMessage {
-  readonly method: string
-  readonly params: Readonly<Record<string, unknown>>
-  readonly sessionId?: string
-}
-
-/** Response headers recorded by `Network.responseReceived` during navigation. */
-export interface CapturedResponseHeaders {
-  readonly url: string
-  readonly status: number
-  readonly headers: Readonly<Record<string, string>>
-}
-
-interface PendingRequest {
-  readonly method: string
-  readonly resolve: (value: Record<string, unknown>) => void
-  readonly reject: (error: CdpError) => void
-  readonly timer: ReturnType<typeof setTimeout>
-}
-
-interface PendingWaiter {
-  readonly reject: (error: CdpError) => void
-}
+export { CdpError, type CapturedResponseHeaders, type CdpClientOptions, type CdpEventMessage } from "./cdp-types"
 
 const MAX_CAPTURED_RESPONSES = 500
 
@@ -109,6 +67,7 @@ export class CdpClient {
         ws.close()
         reject(new CdpError(`Timed out connecting to CDP endpoint ${wsUrl} after ${connectTimeoutMs}ms.`))
       }, connectTimeoutMs)
+      if (typeof timer.unref === "function") timer.unref()
       const onOpen = (): void => {
         clearTimeout(timer)
         ws.removeEventListener("error", onError)
@@ -139,6 +98,7 @@ export class CdpClient {
         this.pending.delete(id)
         reject(new CdpError(`CDP command "${method}" timed out after ${effectiveTimeout}ms.`, { method }))
       }, effectiveTimeout)
+      if (typeof timer.unref === "function") timer.unref()
       this.pending.set(id, { method, resolve, reject, timer })
       try {
         this.ws.send(payload)
@@ -323,6 +283,8 @@ const extractExceptionText = (details: Record<string, unknown>): string => {
 /** Create a high-level `CdpPage` wrapper bound to an attached flattened CDP target session. */
 export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => {
   let currentUrl = "about:blank"
+  let mainFrameId: string | undefined
+  let navSeq = 0
   const responseRing: (CapturedResponseHeaders | undefined)[] = new Array<CapturedResponseHeaders | undefined>(MAX_CAPTURED_RESPONSES)
   let ringHead = 0
   let ringCount = 0
@@ -346,17 +308,34 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
     return out
   }
 
-  const unsubscribeResponses = client.on("Network.responseReceived", (event) => {
-    if (event.sessionId !== sessionId) return
-    const response = event.params.response
-    if (!isRecord(response)) return
-    pushCapturedResponse({
-      url: typeof response.url === "string" ? response.url : "",
-      status: typeof response.status === "number" ? response.status : 0,
-      headers: normalizeHeaderMap(response.headers),
-    })
+  const unsubs = [
+    client.on("Network.responseReceived", (event) => {
+      if (event.sessionId !== sessionId || !isRecord(event.params.response)) return
+      const response = event.params.response
+      pushCapturedResponse({
+        url: typeof response.url === "string" ? response.url : "",
+        status: typeof response.status === "number" ? response.status : 0,
+        headers: normalizeHeaderMap(response.headers),
+      })
+    }),
+    client.on("Page.frameNavigated", (event) => {
+      if (event.sessionId !== sessionId || !isRecord(event.params.frame)) return
+      const frame = event.params.frame
+      if (typeof frame.url !== "string" || (frame.parentId !== undefined && frame.parentId !== "")) return
+      if (typeof frame.id === "string") mainFrameId = frame.id
+      currentUrl = frame.url
+      navSeq += 1
+    }),
+    client.on("Page.navigatedWithinDocument", (event) => {
+      if (event.sessionId !== sessionId || typeof event.params.url !== "string") return
+      if (mainFrameId !== undefined && event.params.frameId !== mainFrameId) return
+      currentUrl = event.params.url
+      navSeq += 1
+    }),
+  ]
+  client.onClose(() => {
+    for (const unsub of unsubs) unsub()
   })
-  client.onClose(unsubscribeResponses)
 
   const send = async (method: string, params: Readonly<Record<string, unknown>> = {}): Promise<Record<string, unknown>> => client.send(method, params, sessionId)
 
@@ -370,6 +349,7 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
   }
 
   const navigate = async (targetUrl: string, timeoutMs = 15_000): Promise<void> => {
+    const startSeq = navSeq
     const ac = new AbortController()
     const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs, ac.signal)
     loadPromise.catch(() => undefined)
@@ -379,8 +359,13 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
         ac.abort()
         throw new CdpError(`Navigation to "${targetUrl}" failed: ${navRes.errorText}`, { method: "Page.navigate" })
       }
+      if (navRes.loaderId === undefined) {
+        ac.abort()
+        if (navSeq === startSeq) currentUrl = targetUrl
+        return
+      }
       await loadPromise
-      currentUrl = targetUrl
+      if (navSeq === startSeq) currentUrl = targetUrl
     } catch (error) {
       ac.abort()
       throw error

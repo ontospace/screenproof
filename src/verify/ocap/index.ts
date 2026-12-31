@@ -1,16 +1,19 @@
 // lemmascript-exempt(io-adapter): P25 transitive whole-module-graph oCap capability confinement analyzer.
 import type { ProofLevel } from "../../receipt"
+import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache, type TsModule } from "../ast-utils"
 
 export type CapabilityKind = "network" | "storage" | "code-exec" | "cookies" | "navigation" | "clipboard" | "geolocation" | "crypto" | "fs" | "process" | "env"
 
 export interface ModuleSource {
   readonly path: string
   readonly code: string
+  readonly sourceFile?: import("typescript").SourceFile
 }
 
 export interface CapabilityManifest {
   readonly allowed: readonly CapabilityKind[]
   readonly allowedModules?: readonly string[]
+  readonly astCache?: SharedAstCache
 }
 
 export interface OcapFinding {
@@ -31,8 +34,6 @@ export interface OcapReport {
   readonly usedCapabilities: readonly CapabilityKind[]
   readonly findings: readonly OcapFinding[]
 }
-
-type TsModule = typeof import("typescript")
 
 const GLOBAL_AUTHORITIES: Readonly<Record<string, CapabilityKind>> = {
   fetch: "network",
@@ -73,23 +74,6 @@ const GLOBAL_ROOTS = new Set(["globalThis", "window", "self", "global"])
 
 const normalizePath = (p: string): string => p.replace(/\\/g, "/").replace(/^\.\//, "")
 
-const resolveRelative = (fromPath: string, spec: string, known: ReadonlySet<string>): string | undefined => {
-  if (!spec.startsWith(".")) return undefined
-  const parts = normalizePath(fromPath).split("/")
-  parts.pop()
-  for (const seg of spec.split("/")) {
-    if (seg === "." || seg.length === 0) continue
-    if (seg === "..") parts.pop()
-    else parts.push(seg)
-  }
-  const base = parts.join("/")
-  const candidates = [base, `${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`]
-  for (const c of candidates) {
-    if (known.has(c)) return c
-  }
-  return undefined
-}
-
 const evalConstString = (ts: TsModule, expr: import("typescript").Expression): string | undefined => {
   if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text
   if (ts.isParenthesizedExpression(expr)) return evalConstString(ts, expr.expression)
@@ -101,18 +85,22 @@ const evalConstString = (ts: TsModule, expr: import("typescript").Expression): s
   return undefined
 }
 
-const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
-
 /**
  * Verify P25 transitive whole-module-graph object-capability confinement against
  * a declared `CapabilityManifest`, catching direct ambient authority, barrel re-exports,
  * `globalThis["fetch"]` (including constant-folded keys), and `Reflect.get(globalThis, ...)` escapes.
  */
 export const verifyOcapConfinement = async (modules: readonly ModuleSource[], entry: string, manifest: CapabilityManifest): Promise<OcapReport> => {
-  const ts = await import("typescript")
+  const ts = await loadTypeScript()
   const normalizedEntry = normalizePath(entry)
+  if (ts === undefined) {
+    return { ok: true, inconclusive: true, proofLevel: "static-ir-proved", reachableModules: [], usedCapabilities: [], findings: [] }
+  }
   const moduleMap = new Map<string, ModuleSource>()
-  for (const m of modules) moduleMap.set(normalizePath(m.path), { path: normalizePath(m.path), code: m.code })
+  for (const m of modules) {
+    const p = normalizePath(m.path)
+    moduleMap.set(p, { path: p, code: m.code, ...(m.sourceFile !== undefined ? { sourceFile: m.sourceFile } : {}) })
+  }
   const knownPaths = new Set(moduleMap.keys())
   const allowedCaps = new Set(manifest.allowed)
   const allowedModules = new Set(manifest.allowedModules ?? [])
@@ -128,6 +116,16 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
     queue.push(normalizedEntry)
     visited.add(normalizedEntry)
     chainMap.set(normalizedEntry, [normalizedEntry])
+  } else {
+    findings.push({
+      code: "forbidden-module-import",
+      severity: "error",
+      capability: "unknown",
+      authority: normalizedEntry,
+      location: `${normalizedEntry}:1`,
+      importChain: [normalizedEntry],
+      message: `Entry module "${normalizedEntry}" not found in module graph; failing closed.`,
+    })
   }
 
   const recordAuthority = (cap: CapabilityKind, authority: string, code: OcapFinding["code"], location: string, chain: readonly string[], message: string): void => {
@@ -153,7 +151,7 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
     const mod = moduleMap.get(curPath)
     if (mod === undefined) continue
     const chain = chainMap.get(curPath) ?? [curPath]
-    const sf = ts.createSourceFile(curPath, mod.code, ts.ScriptTarget.Latest, true, curPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const sf = mod.sourceFile ?? getCachedAst(ts, manifest.astCache, curPath, mod.code)
 
     // Track aliases of globalThis / window / self / global
     const globalAliases = new Set<string>(GLOBAL_ROOTS)
@@ -188,7 +186,7 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
     collectAliases(sf)
 
     const enqueueSpec = (spec: string, pos: number): void => {
-      const resolved = resolveRelative(curPath, spec, knownPaths)
+      const resolved = resolveLocalTsImport(curPath, spec, knownPaths)
       if (resolved !== undefined) {
         if (!visited.has(resolved)) {
           visited.add(resolved)
@@ -231,6 +229,82 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
             importChain: chain,
             message: `Dynamic import(${argText}) prevents static capability confinement proof.`,
           })
+        }
+      }
+
+      // Destructuring from global root: const { fetch } = globalThis; ({ eval } = window)
+      if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer !== undefined && isGlobalRootExpr(node.initializer)) {
+        const recvText = node.initializer.getText(sf)
+        for (const el of node.name.elements) {
+          const propName = el.propertyName
+            ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
+              ? el.propertyName.text
+              : undefined
+            : ts.isIdentifier(el.name)
+              ? el.name.text
+              : undefined
+          if (propName === undefined) {
+            findings.push({
+              code: "dynamic-global-access",
+              severity: "inconclusive",
+              capability: "unknown",
+              authority: `${recvText}[<computed>]`,
+              location: `${curPath}:${lineOf(sf, el.getStart(sf))}`,
+              importChain: chain,
+              message: `Computed destructuring from "${recvText}" prevents static capability confinement proof.`,
+            })
+            continue
+          }
+          const cap = GLOBAL_AUTHORITIES[propName]
+          if (cap !== undefined) {
+            recordAuthority(
+              cap,
+              `${recvText}.${propName}`,
+              "reflective-global-escape",
+              `${curPath}:${lineOf(sf, el.getStart(sf))}`,
+              chain,
+              `Destructuring "${propName}" from "${recvText}" acquires ambient ${cap} authority outside manifest.`
+            )
+          }
+        }
+      }
+
+      // Indirect eval: (0, eval)(...) or (0, Function)(...)
+      if (ts.isCallExpression(node)) {
+        const inner = ts.isParenthesizedExpression(node.expression) ? node.expression.expression : node.expression
+        if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.CommaToken && ts.isIdentifier(inner.right)) {
+          const cap = GLOBAL_AUTHORITIES[inner.right.text]
+          if (cap === "code-exec") {
+            recordAuthority(
+              cap,
+              node.getText(sf).slice(0, 40),
+              "reflective-global-escape",
+              `${curPath}:${lineOf(sf, node.getStart(sf))}`,
+              chain,
+              `Indirect code execution "${node.getText(sf).slice(0, 40)}" escapes capability confinement.`
+            )
+          }
+        }
+      }
+
+      // Constructor-chain escape: [].constructor.constructor(...), ({})["constructor"]["constructor"](...)
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const getMemberKey = (m: import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression): string | undefined => {
+          if (ts.isPropertyAccessExpression(m)) return m.name.text
+          return m.argumentExpression !== undefined ? evalConstString(ts, m.argumentExpression) : undefined
+        }
+        if (getMemberKey(node) === "constructor") {
+          const inner = ts.isParenthesizedExpression(node.expression) ? node.expression.expression : node.expression
+          if ((ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) && getMemberKey(inner) === "constructor") {
+            recordAuthority(
+              "code-exec",
+              node.getText(sf).slice(0, 50),
+              "reflective-global-escape",
+              `${curPath}:${lineOf(sf, node.getStart(sf))}`,
+              chain,
+              `Prototype constructor-chain escape "${node.getText(sf).slice(0, 50)}" acquires dynamic code-exec authority.`
+            )
+          }
         }
       }
 

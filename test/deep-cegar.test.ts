@@ -30,7 +30,18 @@ describe("CEGAR CSS escaping safety", () => {
   test("escapes quotes, backslashes, newlines, and null bytes in attribute selectors", () => {
     const tricky = 'a"b\\c\nd\x00e\x7f'
     expect(escapeCssAttrValue(tricky)).toBe('a\\"b\\\\c\\a d\\fffd e\\7f ')
-    expect(buildActionSelector(tricky)).toBe('[data-action="a\\"b\\\\c\\a d\\fffd e\\7f "], [data-onto-action="a\\"b\\\\c\\a d\\fffd e\\7f "]')
+    expect(buildActionSelector(tricky)).toBe(
+      [
+        '[data-screenproof-action="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+        '[data-action="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+        '[data-testid="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+        'button[name="a\\"b\\\\c\\a d\\fffd e\\7f "]:not(:disabled)',
+        'button[aria-label="a\\"b\\\\c\\a d\\fffd e\\7f "]:not(:disabled)',
+        '[role="button"][aria-label="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+        'a[href][aria-label="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+        '[data-onto-action="a\\"b\\\\c\\a d\\fffd e\\7f "]',
+      ].join(", ")
+    )
     expect(buildActionSelector("#submit")).toBe("#submit")
     expect(buildActionSelector(".modal-close")).toBe(".modal-close")
     expect(buildActionSelector('[data-testid="ok"]')).toBe('[data-testid="ok"]')

@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): Content-addressed VC cache with optional disk persistence using Node fs/crypto.
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 
 /** Cache key fields uniquely identifying a solver verification query. */
 export interface VcCacheKey {
@@ -26,8 +27,18 @@ export interface VcCacheEntry {
 /** Options controlling `createVcCache`. */
 export interface VcCacheOptions {
   readonly diskDir?: string
+  /** Target repo root used to derive an out-of-repo default disk cache directory when `diskDir` is omitted. */
+  readonly repoRoot?: string
   readonly maxMemoryEntries?: number
   readonly cacheTimeoutResults?: boolean
+}
+
+/** Resolve the default out-of-repo VC cache directory under `$XDG_CACHE_HOME/screenproof/<hash>` or `os.tmpdir()/screenproof-cache/<hash>`. */
+export const resolveDefaultVcCacheDir = (repoRoot: string): string => {
+  const hash = createHash("sha256").update(resolve(repoRoot)).digest("hex").slice(0, 16)
+  const xdg = process.env.XDG_CACHE_HOME
+  if (xdg !== undefined && xdg.trim().length > 0) return join(xdg, "screenproof", hash)
+  return join(tmpdir(), "screenproof-cache", hash)
 }
 
 /** Content-addressed VC cache interface. */
@@ -90,6 +101,7 @@ const writeDiskEntry = (diskDir: string, id: string, entry: VcCacheEntry): void 
  * Keys strictly include `(solverVersionTag, logic, timeoutMs, seed, queryDigest)`.
  */
 export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
+  const diskDir = opts.diskDir ?? (opts.repoRoot !== undefined ? resolveDefaultVcCacheDir(opts.repoRoot) : undefined)
   const maxMemory = Math.max(1, opts.maxMemoryEntries ?? 2048)
   const cacheTimeouts = opts.cacheTimeoutResults ?? false
   const memory = new Map<string, VcCacheEntry>()
@@ -110,8 +122,8 @@ export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
       remember(id, mem)
       return mem
     }
-    if (opts.diskDir === undefined) return undefined
-    const disk = readDiskEntry(opts.diskDir, id)
+    if (diskDir === undefined) return undefined
+    const disk = readDiskEntry(diskDir, id)
     if (disk !== undefined) remember(id, disk)
     return disk
   }
@@ -121,9 +133,9 @@ export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
     if (entry.status === "timeout" && !cacheTimeouts) return entry
     const id = computeVcCacheKey(key)
     remember(id, entry)
-    if (opts.diskDir !== undefined) {
+    if (diskDir !== undefined) {
       try {
-        writeDiskEntry(opts.diskDir, id, entry)
+        writeDiskEntry(diskDir, id, entry)
       } catch {
         // Disk cache write failures are non-fatal; keep the in-memory entry.
       }

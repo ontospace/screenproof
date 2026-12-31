@@ -21,7 +21,7 @@ describe("plugin kernel and EngineReceipt anti-spoofing", () => {
           defaultSeverity: "error",
           proofLevel: "model-checked",
           trustBoundary: "finite model",
-          needs: [],
+          needs: ["model-checker"],
           appliesTo: () => true,
           run: (ctx) => {
             ran.push("core/ok")

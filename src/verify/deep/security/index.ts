@@ -1,6 +1,7 @@
 // lemmascript-exempt(io-adapter): Barrel and orchestrator for the deep security formal verification suite.
 import type tsModule from "typescript"
 import type { ProofLevel, ReceiptClaim, TrustBoundaryItem, VerificationReceipt } from "../../../receipt"
+import { loadTypeScript, parseSourceFile } from "../../ast-utils"
 import { verifyAuthProtocol, type AuthProtocolFinding, type AuthProtocolReport } from "./auth-protocol"
 import { verifyPermissionXsLeak, type PermissionXsLeakFinding, type PermissionXsLeakReport } from "./permission-xsleak"
 import { verifyRscBoundary, type RscBoundaryFinding, type RscBoundaryReport } from "./rsc-boundary"
@@ -34,11 +35,13 @@ export interface SecurityDeepReport {
 
 /** Run all four deep security formal verifiers and return a unified receipt-backed report. */
 export const verifySecurityDeep = async (sources: readonly SecurityDeepSource[], options: SecurityDeepOptions = {}): Promise<SecurityDeepReport> => {
+  const ts = await loadTypeScript()
+  const parsedSources = ts !== undefined ? sources.map((s) => (s.sourceFile !== undefined ? s : { ...s, sourceFile: parseSourceFile(ts, s.path, s.code) })) : sources
   const [tenantPurge, rscBoundary, authProtocol, permissionXsLeak] = await Promise.all([
-    verifyTenantPurge(sources, options),
-    verifyRscBoundary(sources, options),
-    verifyAuthProtocol(sources, options),
-    verifyPermissionXsLeak(sources, options),
+    verifyTenantPurge(parsedSources, options),
+    verifyRscBoundary(parsedSources, options),
+    verifyAuthProtocol(parsedSources, options),
+    verifyPermissionXsLeak(parsedSources, options),
   ])
 
   const findings: readonly SecurityDeepFinding[] = [...tenantPurge.findings, ...rscBoundary.findings, ...authProtocol.findings, ...permissionXsLeak.findings]

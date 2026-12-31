@@ -1,83 +1,8 @@
 // lemmascript-exempt(io-adapter): Zero-lsc TypeScript AST to SSA-HIR lowering with optional dynamic typescript import.
 
-export type HirType =
-  | { readonly kind: "int" }
-  | { readonly kind: "real" }
-  | { readonly kind: "bool" }
-  | { readonly kind: "string" }
-  | { readonly kind: "void" }
-  | { readonly kind: "unknown"; readonly name?: string }
-  | { readonly kind: "ref"; readonly name: string }
-  | { readonly kind: "array"; readonly element: HirType }
-  | { readonly kind: "record"; readonly fields: readonly { readonly name: string; readonly type: HirType; readonly optional?: boolean }[] }
-  | {
-      readonly kind: "union"
-      readonly tagField: string
-      readonly variants: readonly { readonly tag: string; readonly fields: readonly { readonly name: string; readonly type: HirType }[] }[]
-    }
+import type { HirBinOp, HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl } from "./hir-types"
 
-export type HirBinOp = "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
-export type HirUnOp = "!" | "-"
-
-export type HirExpr =
-  | { readonly kind: "int"; readonly value: number }
-  | { readonly kind: "real"; readonly value: number }
-  | { readonly kind: "bool"; readonly value: boolean }
-  | { readonly kind: "string"; readonly value: string }
-  | { readonly kind: "var"; readonly name: string }
-  | { readonly kind: "field"; readonly target: HirExpr; readonly field: string }
-  | { readonly kind: "index"; readonly target: HirExpr; readonly index: HirExpr }
-  | { readonly kind: "len"; readonly target: HirExpr }
-  | { readonly kind: "binop"; readonly op: HirBinOp; readonly left: HirExpr; readonly right: HirExpr }
-  | { readonly kind: "unop"; readonly op: HirUnOp; readonly expr: HirExpr }
-  | { readonly kind: "if"; readonly cond: HirExpr; readonly thenExpr: HirExpr; readonly elseExpr: HirExpr }
-  | { readonly kind: "record"; readonly typeName?: string; readonly fields: readonly { readonly name: string; readonly value: HirExpr }[] }
-  | { readonly kind: "update"; readonly base: HirExpr; readonly updates: readonly { readonly name: string; readonly value: HirExpr }[] }
-  | { readonly kind: "array"; readonly items: readonly HirExpr[] }
-  | { readonly kind: "call"; readonly name: string; readonly args: readonly HirExpr[] }
-  | { readonly kind: "quant"; readonly quantifier: "forall" | "exists"; readonly param: string; readonly source: HirExpr; readonly body: HirExpr }
-  | { readonly kind: "let"; readonly name: string; readonly value: HirExpr; readonly body: HirExpr }
-
-export interface HirParam {
-  readonly name: string
-  readonly type: HirType
-}
-export interface HirTypeDecl {
-  readonly name: string
-  readonly type: HirType
-}
-export interface HirFunction {
-  readonly name: string
-  readonly exported: boolean
-  readonly params: readonly HirParam[]
-  readonly returnType: HirType
-  readonly body: HirExpr
-  readonly isLaw: boolean
-}
-export interface HirComponentSkeleton {
-  readonly name: string
-  readonly props: readonly string[]
-  readonly hooks: readonly string[]
-  readonly jsxTags: readonly string[]
-  readonly eventHandlers: readonly string[]
-}
-export interface HirMachineInfo {
-  readonly stateTypeName: string
-  readonly messageTypeName?: string
-  readonly messageType?: HirType
-  readonly initName: string
-  readonly updateName: string
-  readonly invariantName: string
-  readonly updateWrapsState: boolean
-}
-export interface HirModule {
-  readonly file: string
-  readonly types: readonly HirTypeDecl[]
-  readonly functions: readonly HirFunction[]
-  readonly machine?: HirMachineInfo
-  readonly components: readonly HirComponentSkeleton[]
-  readonly unsupported: readonly string[]
-}
+export type { HirBinOp, HirComponentSkeleton, HirExpr, HirFunction, HirMachineInfo, HirModule, HirParam, HirType, HirTypeDecl, HirUnOp } from "./hir-types"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -159,10 +84,7 @@ const lowerTypeNode = (ctx: LowerCtx, node: TsTypeNode | undefined): HirType => 
     const variants: { tag: string; fields: { name: string; type: HirType }[] }[] = []
     let tagField: string | undefined
     for (const part of node.types) {
-      if (!ts.isTypeLiteralNode(part)) {
-        ctx.unsupported.push(`line ${lineOf(ctx, part)}: union variant must be an object literal type`)
-        return { kind: "unknown" }
-      }
+      if (!ts.isTypeLiteralNode(part)) return (ctx.unsupported.push(`line ${lineOf(ctx, part)}: union variant must be an object literal type`), { kind: "unknown" })
       let tag: string | undefined
       const fields: { name: string; type: HirType }[] = []
       for (const m of part.members) {
@@ -171,14 +93,9 @@ const lowerTypeNode = (ctx: LowerCtx, node: TsTypeNode | undefined): HirType => 
         if (m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal) && (tagField === undefined || mName === tagField)) {
           tagField = mName
           tag = m.type.literal.text
-          continue
-        }
-        fields.push({ name: mName, type: lowerTypeNode(ctx, m.type) })
+        } else fields.push({ name: mName, type: lowerTypeNode(ctx, m.type) })
       }
-      if (tag === undefined) {
-        ctx.unsupported.push(`line ${lineOf(ctx, part)}: union variant missing string literal tag`)
-        return { kind: "unknown" }
-      }
+      if (tag === undefined) return (ctx.unsupported.push(`line ${lineOf(ctx, part)}: union variant missing string literal tag`), { kind: "unknown" })
       variants.push({ tag, fields })
     }
     if (tagField !== undefined) return { kind: "union", tagField, variants }
@@ -239,21 +156,45 @@ const lowerObjectLiteral = (ctx: LowerCtx, node: import("typescript").ObjectLite
   const { ts } = ctx
   let base: HirExpr | undefined
   const fields: { name: string; value: HirExpr }[] = []
-  for (const prop of node.properties) {
-    if (ts.isSpreadAssignment(prop)) base = lowerExpr(ctx, prop.expression)
-    else if (ts.isPropertyAssignment(prop)) fields.push({ name: prop.name.getText(ctx.sf), value: lowerExpr(ctx, prop.initializer) })
-    else if (ts.isShorthandPropertyAssignment(prop)) {
-      const raw = prop.name.text
-      fields.push({ name: raw, value: { kind: "var", name: ctx.scope.get(raw) ?? raw } })
-    } else return fail(ctx, prop, "unsupported object literal member")
+  const put = (name: string, value: HirExpr): void => {
+    const idx = fields.findIndex((f) => f.name === name)
+    if (idx >= 0) fields[idx] = { name, value }
+    else fields.push({ name, value })
   }
-  return base !== undefined ? { kind: "update", base, updates: fields } : { kind: "record", fields }
+  const apply = (props: readonly import("typescript").ObjectLiteralElementLike[]): HirExpr | undefined => {
+    for (const p of props) {
+      if (ts.isSpreadAssignment(p)) {
+        const inner = ts.isParenthesizedExpression(p.expression) ? p.expression.expression : p.expression
+        if (ts.isObjectLiteralExpression(inner)) {
+          const err = apply(inner.properties)
+          if (err !== undefined) return err
+        } else if (base === undefined && fields.length === 0) base = lowerExpr(ctx, p.expression)
+        else return fail(ctx, p, "spread overriding earlier fields or multiple non-literal spreads cannot be lowered faithfully")
+      } else if (ts.isPropertyAssignment(p)) put(p.name.getText(ctx.sf), lowerExpr(ctx, p.initializer))
+      else if (ts.isShorthandPropertyAssignment(p)) put(p.name.text, { kind: "var", name: ctx.scope.get(p.name.text) ?? p.name.text })
+      else return fail(ctx, p, "unsupported object literal member")
+    }
+    return undefined
+  }
+  const err = apply(node.properties)
+  return err ?? (base !== undefined ? { kind: "update", base, updates: fields } : { kind: "record", fields })
+}
+
+const isUnsafeCast = (ts: TsModule, node: import("typescript").AsExpression | import("typescript").TypeAssertion): boolean => {
+  if (node.type.kind === ts.SyntaxKind.AnyKeyword) return true
+  const inner = ts.isParenthesizedExpression(node.expression) ? node.expression.expression : node.expression
+  if (ts.isAsExpression(inner) || ts.isTypeAssertionExpression(inner)) {
+    if (inner.type.kind === ts.SyntaxKind.UnknownKeyword || inner.type.kind === ts.SyntaxKind.AnyKeyword) return true
+  }
+  return false
 }
 
 const lowerExpr = (ctx: LowerCtx, node: TsExpression): HirExpr => {
   const { ts } = ctx
-  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) {
-    if (ts.isAsExpression(node) && node.type.kind === ts.SyntaxKind.AnyKeyword) return fail(ctx, node, "unsafe 'as any' cast")
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node)) {
+    if ((ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) && isUnsafeCast(ts, node)) {
+      return fail(ctx, node, "unsafe 'as any' or double cast ('as unknown as T')")
+    }
     return lowerExpr(ctx, node.expression)
   }
   if (ts.isNumericLiteral(node)) {
@@ -294,25 +235,25 @@ const lowerExpr = (ctx: LowerCtx, node: TsExpression): HirExpr => {
 const lowerStmts = (ctx: LowerCtx, stmts: readonly TsStatement[], cont: readonly TsStatement[] = []): HirExpr => {
   const { ts } = ctx
   const [head, ...rest] = stmts
-  if (head === undefined) {
-    if (cont.length > 0) return lowerStmts(ctx, cont, [])
-    return fail(ctx, ctx.sf, "missing return statement in verifiable function")
-  }
-  if (ts.isReturnStatement(head)) {
-    return head.expression ? lowerExpr(ctx, head.expression) : fail(ctx, head, "return statement without expression")
-  }
+  if (head === undefined) return cont.length > 0 ? lowerStmts(ctx, cont, []) : fail(ctx, ctx.sf, "missing return statement in verifiable function")
+  if (ts.isReturnStatement(head)) return head.expression ? lowerExpr(ctx, head.expression) : fail(ctx, head, "return statement without expression")
   if (ts.isVariableStatement(head)) {
-    const decl = head.declarationList.declarations[0]
-    if (decl === undefined || !ts.isIdentifier(decl.name) || decl.initializer === undefined) return fail(ctx, head, "unsupported variable declaration")
-    const val = lowerExpr(ctx, decl.initializer)
-    return { kind: "let", name: bindSsa(ctx, decl.name.text), value: val, body: lowerStmts(ctx, rest, cont) }
+    const decls = head.declarationList.declarations
+    if (decls.length === 0) return fail(ctx, head, "empty variable declaration")
+    const lowered: { name: string; value: HirExpr }[] = []
+    for (const d of decls) {
+      if (!ts.isIdentifier(d.name) || d.initializer === undefined) return fail(ctx, d, "unsupported variable declaration")
+      lowered.push({ name: bindSsa(ctx, d.name.text), value: lowerExpr(ctx, d.initializer) })
+    }
+    let body = lowerStmts(ctx, rest, cont)
+    for (let i = lowered.length - 1; i >= 0; i -= 1) body = { kind: "let", name: lowered[i]!.name, value: lowered[i]!.value, body }
+    return body
   }
   if (ts.isIfStatement(head)) {
     const cond = lowerExpr(ctx, head.expression)
     const after = [...rest, ...cont]
     const saved = new Map(ctx.scope)
-    const thenStmts = ts.isBlock(head.thenStatement) ? head.thenStatement.statements : [head.thenStatement]
-    const thenExpr = lowerStmts(ctx, thenStmts, after)
+    const thenExpr = lowerStmts(ctx, ts.isBlock(head.thenStatement) ? head.thenStatement.statements : [head.thenStatement], after)
     ctx.scope = saved
     const elseExpr = head.elseStatement ? lowerStmts(ctx, ts.isBlock(head.elseStatement) ? head.elseStatement.statements : [head.elseStatement], after) : lowerStmts(ctx, after, [])
     ctx.scope = saved
@@ -322,23 +263,19 @@ const lowerStmts = (ctx: LowerCtx, stmts: readonly TsStatement[], cont: readonly
     const disc = lowerExpr(ctx, head.expression)
     const after = [...rest, ...cont]
     let acc: HirExpr | undefined
-    let fallthroughBody: HirExpr | undefined
+    let fallthrough: HirExpr | undefined
     for (let i = head.caseBlock.clauses.length - 1; i >= 0; i -= 1) {
       const clause = head.caseBlock.clauses[i]!
       const saved = new Map(ctx.scope)
-      let body: HirExpr
-      if (clause.statements.length === 0) {
-        body = fallthroughBody !== undefined ? fallthroughBody : fail(ctx, clause, "empty switch fallthrough clause")
-      } else {
-        const last = clause.statements[clause.statements.length - 1]!
-        if (ts.isBreakStatement(last)) {
-          body = lowerStmts(ctx, clause.statements.slice(0, -1), after)
-        } else {
-          body = lowerStmts(ctx, clause.statements, [])
-        }
-      }
+      const last = clause.statements[clause.statements.length - 1]
+      const body =
+        clause.statements.length === 0
+          ? (fallthrough ?? fail(ctx, clause, "empty switch fallthrough clause"))
+          : last !== undefined && ts.isBreakStatement(last)
+            ? lowerStmts(ctx, clause.statements.slice(0, -1), after)
+            : lowerStmts(ctx, clause.statements, [])
       ctx.scope = saved
-      fallthroughBody = body
+      fallthrough = body
       acc = ts.isDefaultClause(clause)
         ? body
         : {
@@ -400,12 +337,12 @@ const lowerFunctionBody = (
   return { name, exported, params: hirParams, returnType: hirRet, body: hirBody, isLaw: name.startsWith("law_") || (name.startsWith("law") && exported && hirRet.kind === "bool") }
 }
 
-const exprReturnsWrappedState = (expr: HirExpr): boolean => {
-  if (expr.kind === "record") return expr.fields.some((f) => f.name === "state")
-  if (expr.kind === "if") return exprReturnsWrappedState(expr.thenExpr) || exprReturnsWrappedState(expr.elseExpr)
-  if (expr.kind === "let") return exprReturnsWrappedState(expr.body)
-  return false
-}
+const exprReturnsWrappedState = (expr: HirExpr): boolean =>
+  expr.kind === "record"
+    ? expr.fields.some((f) => f.name === "state")
+    : expr.kind === "if"
+      ? exprReturnsWrappedState(expr.thenExpr) || exprReturnsWrappedState(expr.elseExpr)
+      : expr.kind === "let" && exprReturnsWrappedState(expr.body)
 
 const detectMachine = (types: readonly HirTypeDecl[], fns: readonly HirFunction[], unsupported: string[]): HirMachineInfo | undefined => {
   const initFn = fns.find((f) => f.exported && f.name === "init")

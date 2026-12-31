@@ -1,6 +1,5 @@
-// lemmascript-exempt(io-adapter): React 18/19 concurrent rendering verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
+// lemmascript-exempt(io-adapter): React 18/19 concurrent rendering static verifier (tearing, useOptimistic rollback clobber, use() livelock & boundaries).
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
 
@@ -21,14 +20,6 @@ interface CompConcurrentInfo {
   readonly childLinks: readonly { readonly child: string; readonly insideSuspense: boolean; readonly insideErrorBoundary: boolean; readonly line: number }[]
   readonly hasTransitionYield: boolean
 }
-
-const smtOpts = (logic: string, ruleId: string, opts: ReactTreeDeepOptions) => ({
-  logic,
-  ruleId,
-  timeoutMs: opts.timeoutMs ?? 3000,
-  ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-  ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-})
 
 const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 const isComponentName = (name: string): boolean => /^[A-Z][A-Za-z0-9_]*$/.test(name)
@@ -74,7 +65,7 @@ const isReducerIndexBased = (ts: TsModule, sf: TsSourceFile, reducerNode: TsNode
  * 2. `useOptimistic` non-commuting index-based rollback clobbering (Z3 commutativity witness).
  * 3. `use(promise)` render-phase Promise allocation Suspense livelock & missing `<Suspense>`/`<ErrorBoundary>`.
  */
-export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
 
@@ -277,7 +268,6 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
   const findings: ReactTreeDeepFinding[] = []
   const receipts: EngineReceipt[] = []
   const proved: ReceiptClaim[] = []
-  let usedSmt = false
 
   // 1. External-store tearing across transition yield points
   if (globalHasTransition) {
@@ -314,24 +304,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
   for (const c of comps) {
     for (const opt of c.optimisticCalls) {
       if (!opt.isIndexBased) continue
-      const smt = [
-        "(set-logic QF_LIA)",
-        "(declare-const len0 Int)",
-        "(declare-const delIdx Int)",
-        "(declare-const repIdx Int)",
-        "(declare-const targetIdBeforeDelete Int)",
-        "(declare-const targetIdAfterDelete Int)",
-        "(assert (= len0 2))",
-        "(assert (= delIdx 0))",
-        "(assert (= repIdx 1))",
-        "(assert (= targetIdBeforeDelete repIdx))",
-        "(assert (= targetIdAfterDelete (ite (>= repIdx delIdx) (- repIdx 1) repIdx)))",
-        "(assert (not (= targetIdBeforeDelete targetIdAfterDelete)))",
-        "(check-sat)",
-      ].join("\n")
-      const z3Res = await runZ3Smt2(smt, smtOpts("QF_LIA", `screenproof/react-tree/optimistic-clobber/${c.name}`, opts))
-      const level: ProofLevel = z3Res.status === "sat" ? "smt-proved" : "static-ir-proved"
-      if (level === "smt-proved") usedSmt = true
+      const level: ProofLevel = "static-ir-proved"
       findings.push({
         code: "concurrent-optimistic-rollback-clobber",
         severity: "error",
@@ -374,17 +347,7 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
   for (const c of comps) {
     for (const u of c.usePromiseCalls) {
       if (u.freshAlloc) {
-        const smt = [
-          "(set-logic QF_UF)",
-          "(declare-sort PromiseRef 0)",
-          "(declare-fun alloc (Int) PromiseRef)",
-          "(assert (not (= (alloc 0) (alloc 1))))",
-          "(assert (not (= (alloc 1) (alloc 2))))",
-          "(check-sat)",
-        ].join("\n")
-        const z3Res = await runZ3Smt2(smt, smtOpts("QF_UF", `screenproof/react-tree/use-livelock/${c.name}`, opts))
-        const level: ProofLevel = z3Res.status === "sat" ? "smt-proved" : "static-ir-proved"
-        if (level === "smt-proved") usedSmt = true
+        const level: ProofLevel = "static-ir-proved"
         findings.push({
           code: "concurrent-use-promise-livelock",
           severity: "error",
@@ -432,5 +395,5 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
       detail: "No external-store tearing, non-commuting useOptimistic rollback, or uncached/unbounded use(promise) issues found.",
     })
   }
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: usedSmt ? "smt-proved" : "static-ir-proved", findings, proved, receipts }
+  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved, receipts }
 }

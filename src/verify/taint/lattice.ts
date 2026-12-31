@@ -83,6 +83,21 @@ export const DEFAULT_SINK_MAX_RANK: Readonly<Record<TaintSinkKind, number>> = {
 
 /** Classify an identifier or property name into an initial taint label if it matches sensitive naming patterns. */
 export const classifyIdentifierName = (name: string): TaintLabel | undefined => {
+  if (/^(?:is|has|can|should|show|hide|toggle)[A-Z_]/.test(name)) return undefined
+  if (
+    /(?:Label|Count|Enabled|Disabled|Required|Valid|Invalid|Visible|Hidden|Placeholder|Hint|Error|Errors|Length|Size|Status|Msg|Message|Title|Icon|Checked|Focused|Touched|Dirty)$/.test(
+      name
+    )
+  ) {
+    return undefined
+  }
+  if (
+    /(?:_label|_count|_enabled|_disabled|_required|_valid|_invalid|_visible|_hidden|_placeholder|_hint|_error|_errors|_length|_size|_status|_msg|_message|_title|_icon|_checked|_focused|_touched|_dirty)$/i.test(
+      name
+    )
+  ) {
+    return undefined
+  }
   const lower = name.toLowerCase()
   if (/(?:^|_)(?:secret|apikey|api_key|privatekey|private_key|clientsecret|client_secret|password|passwd|pwd|cvv|cvc)(?:$|_)/.test(lower)) {
     return { kind: "secret" }

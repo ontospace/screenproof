@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { encodeReplayToken } from "../src/testing/index"
+import pkg from "../package.json"
 
 const ROOT = resolve(import.meta.dir, "..")
 const CLI_PATH = join(ROOT, "src/bin/screenproof.ts")
@@ -46,10 +47,10 @@ describe("screenproof CLI", () => {
     expect(res.stdout).toContain("130")
   })
 
-  test("--version prints fallback version 1.0.0", () => {
+  test("--version prints package.json version", () => {
     const res = runCli(["--version"])
     expect(res.status).toBe(0)
-    expect(res.stdout.trim()).toBe("1.0.0")
+    expect(res.stdout.trim()).toBe(pkg.version)
   })
 
   test("invalid flag and invalid option values exit 2", () => {
@@ -78,7 +79,7 @@ describe("screenproof CLI", () => {
     const all = runCli(["rules", "--profile", "all", "--json"])
     expect(all.status).toBe(0)
     const allParsed = JSON.parse(all.stdout) as { count: number }
-    expect(allParsed.count).toBe(50)
+    expect(allParsed.count).toBeGreaterThanOrEqual(150)
     expect(allParsed.count).toBeGreaterThan(fastParsed.count)
   })
 
@@ -286,7 +287,20 @@ describe("screenproof CLI", () => {
   })
 
   test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
-    for (const file of ["catalog.ts", "cli-args.ts", "commands.ts", "commands-verify.ts", "fs-scan.ts", "screenproof.ts", "skill-loader.ts"]) {
+    for (const file of [
+      "catalog.ts",
+      "catalog-extra.ts",
+      "cli-args.ts",
+      "commands.ts",
+      "commands-doctor.ts",
+      "commands-extra.ts",
+      "commands-verify.ts",
+      "format.ts",
+      "format-sarif.ts",
+      "fs-scan.ts",
+      "screenproof.ts",
+      "skill-loader.ts",
+    ]) {
       const content = readFileSync(join(ROOT, "src/bin", file), "utf8")
       expect(content.startsWith("// lemmascript-exempt(io-adapter):")).toBe(true)
       expect(/\bBun\.[A-Za-z_]/.test(content)).toBe(false)

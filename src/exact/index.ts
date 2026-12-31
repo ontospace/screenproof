@@ -70,11 +70,36 @@ const parseLinearAtom = (raw: string): LinearExpr => {
 
 const parseLinearExpr = (raw: string): LinearExpr => {
   const trimmed = raw.trim()
-  const plusIdx = trimmed.indexOf("+")
-  if (plusIdx > 0) return lAdd(parseLinearExpr(trimmed.slice(0, plusIdx)), parseLinearExpr(trimmed.slice(plusIdx + 1)))
-  const minusIdx = trimmed.indexOf(" - ")
-  if (minusIdx > 0) return lSub(parseLinearExpr(trimmed.slice(0, minusIdx)), parseLinearExpr(trimmed.slice(minusIdx + 3)))
-  return parseLinearAtom(trimmed)
+  const terms: { op: "+" | "-"; text: string }[] = []
+  let depth = 0
+  let start = 0
+  let curOp: "+" | "-" = "+"
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (ch === "(") depth += 1
+    else if (ch === ")") depth = Math.max(0, depth - 1)
+    else if (depth === 0 && (ch === "+" || (ch === "-" && i > start && /\s/.test(trimmed[i - 1] ?? "") && /\s/.test(trimmed[i + 1] ?? "")))) {
+      const seg = trimmed.slice(start, i).trim()
+      if (seg.length > 0) terms.push({ op: curOp, text: seg })
+      curOp = ch
+      start = i + 1
+    } else if (depth === 0 && ch === "-" && i > start && !/[*(+\s-]/.test(trimmed[i - 1] ?? "")) {
+      const seg = trimmed.slice(start, i).trim()
+      if (seg.length > 0) terms.push({ op: curOp, text: seg })
+      curOp = "-"
+      start = i + 1
+    }
+  }
+  const tail = trimmed.slice(start).trim()
+  if (tail.length > 0) terms.push({ op: curOp, text: tail })
+  if (terms.length === 0) return parseLinearAtom(trimmed)
+  let acc = parseLinearAtom(terms[0]!.text)
+  for (let i = 1; i < terms.length; i += 1) {
+    const t = terms[i]!
+    const rhs = parseLinearAtom(t.text)
+    acc = t.op === "+" ? lAdd(acc, rhs) : lSub(acc, rhs)
+  }
+  return acc
 }
 
 const parseAttrMap = (raw: string): Record<string, string> => {
@@ -86,6 +111,49 @@ const parseAttrMap = (raw: string): Record<string, string> => {
     const val = match[2]
     if (key !== undefined && val !== undefined) out[key] = val
     match = re.exec(raw)
+  }
+  return out
+}
+
+const extractChildElements = (body: string): string[] => {
+  const out: string[] = []
+  let pos = 0
+  while (pos < body.length) {
+    const lt = body.indexOf("<", pos)
+    if (lt === -1) break
+    const openMatch = /^<([A-Za-z][A-Za-z0-9-]*)\b([^>]*?)(\/?)>/.exec(body.slice(lt))
+    if (openMatch === null) {
+      pos = lt + 1
+      continue
+    }
+    const tag = openMatch[1]!
+    const selfClosing = openMatch[3] === "/"
+    const afterOpen = lt + openMatch[0].length
+    if (selfClosing) {
+      out.push(body.slice(lt, afterOpen))
+      pos = afterOpen
+      continue
+    }
+    let depth = 1
+    let scan = afterOpen
+    const tagTokenRe = new RegExp(`<(/?)(${tag})\\b([^>]*?)(/?)>`, "g")
+    tagTokenRe.lastIndex = scan
+    let endIdx = -1
+    let tok: RegExpExecArray | null = tagTokenRe.exec(body)
+    while (tok !== null) {
+      const isClose = tok[1] === "/"
+      const isSelf = tok[4] === "/"
+      if (isClose) depth -= 1
+      else if (!isSelf) depth += 1
+      if (depth === 0) {
+        endIdx = tok.index + tok[0].length
+        break
+      }
+      tok = tagTokenRe.exec(body)
+    }
+    if (endIdx === -1) break
+    out.push(body.slice(lt, endIdx))
+    pos = endIdx
   }
   return out
 }
@@ -106,13 +174,10 @@ const parseSimpleViewNode = (markup: string): ViewNode | undefined => {
     const bodyStart = openMatch[0].length
     const closeIdx = trimmed.lastIndexOf(closeTag)
     const body = closeIdx >= bodyStart ? trimmed.slice(bodyStart, closeIdx).trim() : ""
-    if (body.startsWith("<")) {
-      const tagRe = /<([A-Za-z][A-Za-z0-9-]*)\b[^>]*(?:\/>|>[^<]*<\/\1>)/g
-      let childMatch: RegExpExecArray | null = tagRe.exec(body)
-      while (childMatch !== null) {
-        const parsed = parseSimpleViewNode(childMatch[0])
+    if (body.includes("<")) {
+      for (const rawChild of extractChildElements(body)) {
+        const parsed = parseSimpleViewNode(rawChild)
         if (parsed !== undefined) children.push(parsed)
-        childMatch = tagRe.exec(body)
       }
     } else if (body.length > 0) {
       text = body

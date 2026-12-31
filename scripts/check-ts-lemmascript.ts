@@ -6,6 +6,8 @@ const ROOT = resolve(import.meta.dir, "..")
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".cache", ".claude", "fixtures"])
 const BAD_EXT = /\.(js|jsx|mjs|cjs)$/
 
+const isSkipped = (relPath: string): boolean => relPath.split(/[\\/]/).some((part) => SKIP_DIRS.has(part))
+
 const walk = (dir: string, out: string[]): void => {
   if (!existsSync(dir)) return
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -17,9 +19,18 @@ const walk = (dir: string, out: string[]): void => {
   }
 }
 
+const args = process.argv.slice(2)
 const found: string[] = []
-walk(join(ROOT, "src"), found)
-walk(join(ROOT, "scripts"), found)
+if (args.length > 0) {
+  for (const raw of args) {
+    const rel = relative(ROOT, resolve(ROOT, raw)).replaceAll("\\", "/")
+    if (isSkipped(rel)) continue
+    if (BAD_EXT.test(rel)) found.push(rel)
+  }
+} else {
+  walk(join(ROOT, "src"), found)
+  walk(join(ROOT, "scripts"), found)
+}
 if (found.length > 0) {
   for (const f of found) console.error(`check:ts-lemmascript: blocked JS file ${f}`)
   process.exit(1)

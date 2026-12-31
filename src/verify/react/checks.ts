@@ -2,6 +2,7 @@
 import type { VcCache } from "../cache"
 import { runZ3Smt2 } from "../smt"
 import type { EngineReceipt } from "../../receipt"
+import { isRefAccess } from "./lower-effects"
 import type { EffectTerminationLattice, LoweredReactComponent, ReactFinding, SetterCallInfo } from "./types"
 
 /** Check hook-slot invariance (direct and aliased through helper functions) and fail-closed opaque hooks. */
@@ -38,7 +39,7 @@ export const checkHookInvariance = (comp: LoweredReactComponent): ReactFinding[]
 /** Check batched value-vs-functional lost updates within the same event/handler block, backed by Z3 when available. */
 export const checkBatchedLostUpdates = async (
   comp: LoweredReactComponent,
-  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly cache?: VcCache }
+  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly cache?: VcCache; readonly skipSmt?: boolean }
 ): Promise<{ readonly findings: ReactFinding[]; readonly receipts: EngineReceipt[] }> => {
   const findings: ReactFinding[] = []
   const receipts: EngineReceipt[] = []
@@ -55,42 +56,65 @@ export const checkBatchedLostUpdates = async (
     if (directCalls.length === 0) continue
     if (directCalls.length === 1) {
       const only = directCalls[0]!
-      if (!key.startsWith("effect") && only.deltaStep !== undefined) {
+      if (only.inLoopOrAsync === true) {
         findings.push({
           code: "batched-lost-update",
           severity: "error",
           component: comp.name,
           line: only.line,
           level: "static-ir-proved",
-          message: `Direct update "${only.setter}(${only.argText})" risks lost updates under React batching; use functional updater "${only.setter}((prev) => ...)".`,
+          message: `Stale state update "${only.setter}(${only.argText})" inside a loop or async callback drops concurrent updates; use "${only.setter}((prev) => ...)".`,
+        })
+      } else if (!key.startsWith("effect") && only.deltaStep !== undefined) {
+        const op = only.deltaStep >= 0 ? "+" : "-"
+        const mag = Math.abs(only.deltaStep)
+        findings.push({
+          code: "batched-lost-update",
+          severity: "info",
+          component: comp.name,
+          line: only.line,
+          level: "static-ir-proved",
+          message: `Single direct update "${only.setter}(${only.argText})" may drop updates if batched; prefer "${only.setter}((prev) => prev ${op} ${mag})".`,
         })
       }
       continue
     }
     const first = directCalls[0]!
     const second = directCalls[1]!
-    const d1 = first.deltaStep ?? 1
-    const d2 = second.deltaStep ?? 1
-    const smt = `(set-logic QF_LIA)\n(declare-const s0 Int)\n(declare-const batched_val Int)\n(declare-const functional_val Int)\n(assert (= batched_val (+ s0 ${d2})))\n(assert (= functional_val (+ (+ s0 ${d1}) ${d2})))\n(assert (not (= batched_val functional_val)))\n(check-sat)\n(get-model)\n`
-    const res = await runZ3Smt2(smt, {
-      logic: "QF_LIA",
-      ruleId: `screenproof/react/lost-update/${comp.name}`,
-      timeoutMs: opts.timeoutMs ?? 3000,
-      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-    })
-    if (res.status === "sat" || res.status === "unavailable") {
+    const hasRealDeltas = first.deltaStep !== undefined && second.deltaStep !== undefined && first.deltaStep !== 0
+    if (opts.skipSmt !== true && hasRealDeltas) {
+      const d1 = first.deltaStep!
+      const d2 = second.deltaStep!
+      const smt = `(set-logic QF_LIA)\n(declare-const s0 Int)\n(declare-const batched_val Int)\n(declare-const functional_val Int)\n(assert (= batched_val (+ s0 ${d2})))\n(assert (= functional_val (+ (+ s0 ${d1}) ${d2})))\n(assert (not (= batched_val functional_val)))\n(check-sat)\n(get-model)\n`
+      const res = await runZ3Smt2(smt, {
+        logic: "QF_LIA",
+        ruleId: `screenproof/react/lost-update/${comp.name}`,
+        timeoutMs: opts.timeoutMs ?? 3000,
+        ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+        ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      })
+      if (res.status === "sat" || res.status === "unavailable") {
+        findings.push({
+          code: "batched-lost-update",
+          severity: "error",
+          component: comp.name,
+          line: second.line,
+          level: res.status === "sat" ? "smt-proved" : "static-ir-proved",
+          message: `Batched non-functional calls "${first.setter}(${first.argText})" and "${second.setter}(${second.argText})" lose the first update. Use functional updater form.`,
+          counterexample: `s0=0 -> value batch yields ${d2}, functional batch yields ${d1 + d2}`,
+        })
+      } else if (res.receipt !== undefined) {
+        receipts.push(res.receipt)
+      }
+    } else {
       findings.push({
         code: "batched-lost-update",
         severity: "error",
         component: comp.name,
         line: second.line,
-        level: res.status === "sat" ? "smt-proved" : "static-ir-proved",
-        message: `Batched non-functional calls "${first.setter}(${first.argText})" and "${second.setter}(${second.argText})" lose the first update. Use functional updater form.`,
-        counterexample: `s0=0 -> value batch yields ${d2}, functional batch yields ${d1 + d2}`,
+        level: "static-ir-proved",
+        message: `Batched non-functional calls "${first.setter}(${first.argText})" and "${second.setter}(${second.argText})" lose the first update. Use "${first.setter}((prev) => ...)".`,
       })
-    } else if (res.receipt !== undefined) {
-      receipts.push(res.receipt)
     }
   }
   return { findings, receipts }
@@ -104,6 +128,7 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
     const depSet = new Set(eff.deps)
     const ignoreSet = new Set(eff.depsIntentIgnore)
     for (const v of eff.capturedReactiveVars) {
+      if (isRefAccess(v, comp.refVars)) continue
       const root = v.split(".")[0]!
       if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
       findings.push({
@@ -122,6 +147,7 @@ export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFind
     const depSet = new Set(m.deps)
     const ignoreSet = new Set(m.depsIntentIgnore)
     for (const v of m.capturedReactiveVars) {
+      if (isRefAccess(v, comp.refVars)) continue
       const root = v.split(".")[0]!
       if (depSet.has(v) || depSet.has(root) || ignoreSet.has(v) || ignoreSet.has(root)) continue
       findings.push({
@@ -230,7 +256,7 @@ const guardBoundsState = (guardCond: string | undefined, stateVar: string): bool
  */
 export const checkEffectTermination = async (
   comp: LoweredReactComponent,
-  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly maxBmcDepth?: number; readonly cache?: VcCache }
+  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly maxBmcDepth?: number; readonly cache?: VcCache; readonly skipSmt?: boolean }
 ): Promise<{ readonly lattice: EffectTerminationLattice; readonly findings: ReactFinding[]; readonly receipts: EngineReceipt[] }> => {
   const edges = new Map<string, string[]>()
   const selfLoops: {
@@ -312,7 +338,11 @@ export const checkEffectTermination = async (
     }
     const canCheckRank = loop.hasGuard && loop.delta !== undefined && loop.delta < 0 && guardBoundsState(loop.guardCond, loop.state)
     if (canCheckRank) {
-      const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n(assert (> n 0))\n(assert (= n_next (+ n ${loop.delta!})))\n(assert (not (and (>= n_next 0) (< n_next n))))\n(check-sat)\n`
+      if (opts.skipSmt === true) {
+        witnesses.push(loop.ranking ?? `${loop.state} strictly decreases by ${loop.delta!} toward <= 0`)
+        continue
+      }
+      const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n(assert (> n 0))\n(assert (= n_next (+ n ${loop.delta!})))\n(assert (not (and (>= (ite (> n_next 0) n_next 0) 0) (< (ite (> n_next 0) n_next 0) n))))\n(check-sat)\n`
       const res = await runZ3Smt2(smt, {
         logic: "QF_LIA",
         ruleId: `screenproof/react/termination/${comp.name}/${loop.state}`,

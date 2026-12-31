@@ -145,8 +145,8 @@ const verifyCli = (consumer: string): void => {
 
   const rulesRaw = execOrThrow("node", [binPath, "rules", "--profile", "all", "--json"], consumer)
   const rulesParsed = JSON.parse(rulesRaw) as { readonly count: number; readonly rules: readonly unknown[] }
-  if (rulesParsed.count !== 50 || rulesParsed.rules.length !== 50) {
-    throw new Error(`CLI rules --profile all --json expected 50 rules, got count=${rulesParsed.count}, len=${rulesParsed.rules.length}`)
+  if (rulesParsed.count < 150 || rulesParsed.rules.length !== rulesParsed.count) {
+    throw new Error(`CLI rules --profile all --json expected >= 150 matching rules, got count=${rulesParsed.count}, len=${rulesParsed.rules.length}`)
   }
 
   const skillOut = execOrThrow("node", [binPath, "skill"], consumer)

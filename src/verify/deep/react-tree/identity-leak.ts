@@ -1,6 +1,5 @@
-// lemmascript-exempt(io-adapter): Cross-component identity-change stale-state 2-safety (Z3) and controlled/uncontrolled input totality verifier.
+// lemmascript-exempt(io-adapter): Cross-component identity-change stale-state static verifier and controlled/uncontrolled input totality checker.
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
 
@@ -289,10 +288,10 @@ const analyzeFile = (ts: TsModule, sf: TsSourceFile, file: string): { readonly c
 }
 
 /**
- * Verify multi-file JSX trees for missing `key={identity}` stale-state leaks (Z3 2-safety)
+ * Verify multi-file JSX trees for missing `key={identity}` stale-state leaks
  * and controlled↔uncontrolled `<input|select|textarea value={...}>` totality violations.
  */
-export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
+export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], _opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] }
 
@@ -312,7 +311,6 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
   const renderedChildren = new Set(comps.flatMap((c) => c.childSites.map((s) => s.childComp)))
   const roots = comps.filter((c) => !renderedChildren.has(c.name))
   const seenLeakKeys = new Set<string>()
-  let usedSmt = false
 
   const walkTree = async (
     comp: CompIdentityInfo,
@@ -338,31 +336,7 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
         if (seenLeakKeys.has(leakKey)) continue
         seenLeakKeys.add(leakKey)
 
-        const smt = [
-          "(set-logic QF_UF)",
-          "(declare-sort Entity 0)",
-          "(declare-sort State 0)",
-          "(declare-const id1 Entity)",
-          "(declare-const id2 Entity)",
-          "(declare-fun init_for (Entity) State)",
-          "(declare-const reused_state State)",
-          "(declare-const fresh_state State)",
-          "(assert (not (= id1 id2)))",
-          "(assert (not (= (init_for id1) (init_for id2))))",
-          "(assert (= fresh_state (init_for id2)))",
-          "(assert (= reused_state (init_for id1)))",
-          "(assert (not (= reused_state fresh_state)))",
-          "(check-sat)",
-        ].join("\n")
-        const z3Res = await runZ3Smt2(smt, {
-          logic: "QF_UF",
-          ruleId: `screenproof/react-tree/identity-leak/${comp.name}/${hook.stateVar}`,
-          timeoutMs: opts.timeoutMs ?? 3000,
-          ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-        })
-        const level: ProofLevel = z3Res.status === "sat" ? "smt-proved" : "static-ir-proved"
-        if (level === "smt-proved") usedSmt = true
+        const level: ProofLevel = "static-ir-proved"
         const targetFile = keySite?.file ?? comp.file
         const targetLine = keySite?.line ?? hook.line
         findings.push({
@@ -424,5 +398,5 @@ export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], 
       detail: "All identity-dependent subtrees carry key={...} boundaries (or reset effects) and all controlled inputs are total.",
     })
   }
-  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: usedSmt ? "smt-proved" : "static-ir-proved", findings, proved, receipts }
+  return { ok: !findings.some((f) => f.severity === "error"), proofLevel: "static-ir-proved", findings, proved, receipts }
 }

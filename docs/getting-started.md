@@ -23,14 +23,17 @@ Framework and solver peer dependencies (`react`, `react-native`, `effect`, `esli
 # Check source files for UI bugs
 bunx screenproof check src/
 
-# Crawl a running dev server for layout, contrast, occlusion, and focus bugs
+# Crawl a running dev server for geometry, focus, reflow, CLS, headers, and jank
 bunx screenproof crawl http://127.0.0.1:3000
 
-# Create a starter screenproof.config.json
+# Check runtime, solvers, TypeScript, browser binaries, and config
+bunx screenproof doctor
+
+# Create a starter screenproof.config.json (with $schema)
 bunx screenproof init
 ```
 
-Pass `--json` for full JSON output or `--agent` for compact structured output. Pass `--strict` to fail on warnings and inconclusive checks. See [CLI reference](./cli-reference.md) for every flag and exit code.
+Pass `--format pretty|compact|json|sarif|github`, `--json`, or `--agent` to control output format. Pass `--changed` or `--staged` to scope checks to modified files, `--baseline <file>` / `--update-baseline <file>` for incremental adoption, and `--strict` to fail on warnings and inconclusive checks. See [CLI reference](./cli-reference.md) for every flag and exit code.
 
 ## 2. Write a UI machine
 

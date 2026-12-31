@@ -194,7 +194,7 @@ describe("dual-engine pure-CDP browser oracle", () => {
       if (res.status === "skipped-needs-chromium") {
         expect(res.engine).toBe("none")
         expect(res.exitCodeHint).toBe(2)
-        expect(res.hint).toBe("Set CHROME_PATH or run bun run e2e:install")
+        expect(res.hint).toBe("Set CHROME_PATH or install Chromium / blood-browser")
       }
 
       const gapRes = await launchBrowser({

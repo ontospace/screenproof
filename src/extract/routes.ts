@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
 import type { RouteEntry, RouteTable } from "../check/routing/types"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 type TsExpression = import("typescript").Expression
@@ -37,23 +37,6 @@ export interface ExtractRoutesOptions {
   readonly files?: readonly { readonly filePath: string; readonly source?: string; readonly sourceFile?: TsSourceFile }[]
   readonly ts?: TsModule
 }
-
-let cachedTs: TsModule | null | undefined
-
-const loadTs = async (override?: TsModule): Promise<TsModule | undefined> => {
-  if (override !== undefined) return override
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  try {
-    const mod = await import("typescript")
-    cachedTs = mod
-    return mod
-  } catch {
-    cachedTs = null
-    return undefined
-  }
-}
-
-const lineOf = (sf: TsSourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 
 const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
   let cur: TsExpression = expr
@@ -239,13 +222,9 @@ const getObjProp = (ts: TsModule, obj: import("typescript").ObjectLiteralExpress
 
 /** Extract React Router routes (`createBrowserRouter` and `<Route path=...>`) from TS/TSX AST. */
 export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promise<ExtractRoutesResult> => {
-  const ts = await loadTs(options.ts)
+  const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return buildResult([])
-  const sf =
-    options.sourceFile ??
-    (options.source !== undefined
-      ? ts.createSourceFile(options.filePath, options.source, ts.ScriptTarget.Latest, true, options.filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-      : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return buildResult([])
 
   const entries: ExtractedRouteMeta[] = []

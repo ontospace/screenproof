@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "description": "Formal verification for TypeScript UIs: statecharts, React/Effect/Expo/Exact checks, ESLint/Oxlint rules, and a dual-engine CDP browser oracle",
   "license": "MIT",
   "homepage": "https://github.com/ontospace/screenproof",
@@ -73,12 +73,15 @@
     },
     "./AGENTS.md": "./AGENTS.md",
     "./README.md": "./README.md",
+    "./schema.json": "./screenproof.config.schema.json",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "assets",
+    "docs",
     "skill",
+    "screenproof.config.schema.json",
     "README.md",
     "AGENTS.md",
     "LICENSE"

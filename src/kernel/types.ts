@@ -126,22 +126,27 @@ export interface ScreenproofPlugin {
 }
 
 export type RuleEntry = RuleSeverity | readonly [RuleSeverity, Readonly<Record<string, unknown>>]
+export type RuleSetting = RuleEntry
 
 export interface ScreenproofOverride {
   readonly files: readonly string[]
   readonly extends?: readonly PresetName[]
-  readonly rules?: Readonly<Record<string, RuleEntry>>
+  readonly rules?: Readonly<Record<string, RuleSetting>>
 }
 
 export interface ScreenproofConfig {
+  readonly $schema?: string
   readonly extends?: readonly PresetName[]
   readonly plugins?: readonly ScreenproofPlugin[]
-  readonly rules?: Readonly<Record<string, RuleEntry>>
+  readonly rules?: Readonly<Record<string, RuleSetting>>
   readonly overrides?: readonly ScreenproofOverride[]
+  readonly ignore?: readonly string[]
   readonly engines?: {
     readonly z3TimeoutMs?: number
+    readonly smtTimeoutMs?: number
     readonly maxStates?: number
     readonly maxZones?: number
+    readonly concurrency?: number
     readonly browserEngine?: "auto" | "blood" | "chromium" | "off"
   }
 }

@@ -1,5 +1,17 @@
 // lemmascript-exempt(io-adapter): P9 timed automaton verifier using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering.
-import { canClockExceed, canonicalizeDbm, cloneDbm, createInitialDbm, delayUpDbm, extrapolateDbm, intersectConstraint, isDbmEmpty, isDbmIncluded, resetClockDbm } from "./dbm"
+import {
+  canClockExceed,
+  canonicalizeDbm,
+  cloneDbm,
+  createInitialDbm,
+  dbmKey,
+  delayUpDbm,
+  extrapolateDbm,
+  intersectConstraint,
+  isDbmEmpty,
+  isDbmIncluded,
+  resetClockDbm,
+} from "./dbm"
 import type { Dbm } from "./dbm"
 import { findTimedLivenessViolation, reconstructZonePath, type ZoneEdge, type ZoneState } from "./liveness"
 import { isTimingClean, isZoneCapExceeded } from "./rules"
@@ -52,6 +64,10 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   for (const loc of automaton.locations) locMap.set(loc.id, loc)
 
   const { cMax, cMaxByName, clockIndex } = computeCMax(automaton)
+  const hasDiagonalConstraints =
+    automaton.locations.some((l) => (l.invariants ?? []).some((c) => c.minusClock !== undefined)) ||
+    automaton.transitions.some((t) => (t.guards ?? []).some((c) => c.minusClock !== undefined))
+  const hasLivenessProperty = properties.some((p) => p.kind === "af" || p.kind === "liveness")
 
   const initLoc = locMap.get(automaton.initial)
   if (initLoc === undefined) {
@@ -93,10 +109,12 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   for (const loc of automaton.locations) outMap.set(loc.id, [])
   for (const tx of automaton.transitions) outMap.get(tx.from)?.push(tx)
 
-  // Zone graph BFS with subsumption & M-extrapolation.
+  // Zone graph BFS: reachability uses subsumption; liveness SCC graph uses exact zone equality (dbmKey).
+  // When diagonal constraints (minusClock) are present, skip M-extrapolation and explore bounded exact zones.
   const zones: ZoneState[] = []
   const zoneMap = new Map<string, ZoneState>()
   const zonesByLoc = new Map<string, ZoneState[]>()
+  const exactZonesByKey = new Map<string, ZoneState>()
   const edges: ZoneEdge[] = []
   const adj = new Map<string, string[]>()
   let inconclusive = false
@@ -104,11 +122,12 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   const initDbm = createInitialDbm(automaton.clocks.length)
   delayUpDbm(initDbm)
   if (applyConstraints(initDbm, initLoc.invariants ?? [], clockIndex)) {
-    extrapolateDbm(initDbm, cMax)
+    if (!hasDiagonalConstraints) extrapolateDbm(initDbm, cMax)
     const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm }
     zones.push(z0)
     zoneMap.set(z0.id, z0)
     zonesByLoc.set(initLoc.id, [z0])
+    exactZonesByKey.set(`${initLoc.id}|${dbmKey(initDbm)}`, z0)
     adj.set(z0.id, [])
   }
 
@@ -133,13 +152,18 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
       if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
       delayUpDbm(nextDbm)
       if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
-      extrapolateDbm(nextDbm, cMax)
+      if (!hasDiagonalConstraints) extrapolateDbm(nextDbm, cMax)
+
+      const exactKey = `${targetLoc.id}|${dbmKey(nextDbm)}`
+      const exactMatch = exactZonesByKey.get(exactKey)
+      if (exactMatch !== undefined) {
+        edges.push({ fromId: cur.id, toId: exactMatch.id, transition: tx })
+        adj.get(cur.id)?.push(exactMatch.id)
+        continue
+      }
 
       const existingList = zonesByLoc.get(targetLoc.id) ?? []
-      const subsuming = existingList.find((z) => isDbmIncluded(nextDbm, z.dbm))
-      if (subsuming !== undefined) {
-        edges.push({ fromId: cur.id, toId: subsuming.id, transition: tx })
-        adj.get(cur.id)?.push(subsuming.id)
+      if (!hasLivenessProperty && existingList.some((z) => isDbmIncluded(nextDbm, z.dbm))) {
         continue
       }
 
@@ -150,7 +174,9 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
           code: "zone-cap-exceeded",
           propertyId: automaton.id,
           location: automaton.id,
-          message: `DBM exploration hit maxZones=${maxZones}; result is inconclusive.`,
+          message: hasDiagonalConstraints
+            ? `Exact DBM exploration (diagonal constraints disabled M-extrapolation) hit maxZones=${maxZones}; result is inconclusive.`
+            : `DBM exploration hit maxZones=${maxZones}; result is inconclusive.`,
         })
         break
       }
@@ -165,6 +191,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
       zoneMap.set(nextZone.id, nextZone)
       existingList.push(nextZone)
       zonesByLoc.set(targetLoc.id, existingList)
+      exactZonesByKey.set(exactKey, nextZone)
       adj.set(nextZone.id, [])
       edges.push({ fromId: cur.id, toId: nextZone.id, transition: tx })
       adj.get(cur.id)?.push(nextZone.id)

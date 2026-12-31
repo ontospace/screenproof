@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Barrel exporting deep symbolic CSS, resource typestate, financial BMC, and schema-refinement verifiers.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { loadTypeScript, parseSourceFile } from "../../ast-utils"
 import { verifyFinancialBmc, type FinancialBmcFinding, type FinancialBmcFindingCode, type FinancialBmcInput, type FinancialBmcReport } from "./financial-bmc"
 import {
   verifyResourceTypestate,
@@ -73,7 +73,7 @@ export interface SystemsDeepReport {
 export const verifySystemsDeep = async (input: SystemsDeepInput): Promise<SystemsDeepReport> => {
   const ts = await loadTypeScript()
   const fileName = input.fileName ?? "component.tsx"
-  const sf = input.sourceFile ?? ts?.createSourceFile(fileName, input.source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.TSX)
+  const sf = input.sourceFile ?? (ts !== undefined ? parseSourceFile(ts, fileName, input.source) : undefined)
   const shared = {
     source: input.source,
     fileName,

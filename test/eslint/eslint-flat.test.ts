@@ -1,5 +1,6 @@
 // lemmascript-exempt(test-harness): Unit tests for ESLint 9 flat plugin contract, rule visitors, Oxlint presets, and withScreenproof merging.
 import { describe, expect, test } from "bun:test"
+import pkg from "../../package.json"
 import plugin, {
   configs,
   meta,
@@ -50,7 +51,7 @@ const lineLoc = (line: number) => ({
 
 describe("plugin contract and exports", () => {
   test("default export matches ESLint 9 flat plugin shape with exact screenproof meta.name", () => {
-    expect(meta).toEqual({ name: "screenproof", version: "1.0.0" })
+    expect(meta).toEqual({ name: "screenproof", version: pkg.version })
     expect(plugin.meta).toBe(meta)
     expect(plugin.rules).toBe(rules)
     expect(Object.keys(rules).sort()).toEqual(["no-dynamic-eval-escape", "no-unsafe-iframe-sandbox", "require-deps-intent"])

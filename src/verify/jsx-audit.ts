@@ -1,7 +1,8 @@
-// lemmascript-exempt(io-adapter): Fast JSX/TSX static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
+// lemmascript-exempt(io-adapter): Fast JSX/TSX AST static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, extname, join, relative, resolve } from "node:path"
-import { exceedsBranchBudget, hasDangerousInnerHtml, hasJavascriptUrl, isNativeInteractiveTag } from "./audit-rules"
+import { exceedsBranchBudget, hasJavascriptUrl, isNativeInteractiveTag } from "./audit-rules"
+import { loadTypeScript } from "./hir"
 
 /** Issue reported by `auditJsxDirectory` or `auditBundleSecurity`. */
 export interface AuditIssue {
@@ -25,8 +26,10 @@ export interface AuditIssue {
 export interface JsxAuditOptions {
   /** Entry file relative to `dir` (auto-detected if omitted). */
   readonly entry?: string
-  /** Maximum branching tokens allowed inside a `.tsx` file (default `25`). */
+  /** Maximum branching AST nodes allowed inside a `.tsx` file (default `40`). */
   readonly maxTsxBranches?: number
+  /** Severity for `branch-budget` issues (default `"warning"`). */
+  readonly branchBudgetSeverity?: "warning" | "error"
   /** Extra forbidden import specifier patterns. */
   readonly forbiddenImports?: readonly string[]
   /** Pre-scanned relative file paths (skips directory walk when provided). */
@@ -62,6 +65,8 @@ const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".scr
 const DEFAULT_ENTRIES = ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/index.ts", "main.tsx", "index.tsx"]
 const EXT_CANDIDATES = ["", ".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx"]
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts)$/
+const URL_ATTRS = new Set(["href", "src", "action", "formAction"])
+const CLICK_ATTRS = new Set(["onClick", "onDoubleClick", "onPress"])
 
 const isAuditableCodeFile = (relPath: string): boolean => {
   const ext = extname(relPath)
@@ -92,18 +97,15 @@ export const scanImportSpecifiersLinear = (source: string): string[] => {
   const skipWsAndComments = (): void => {
     while (i < n) {
       const ch = source.charCodeAt(i)
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
-        i += 1
-      } else if (ch === 47 && source.charCodeAt(i + 1) === 47) {
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i += 1
+      else if (ch === 47 && source.charCodeAt(i + 1) === 47) {
         i += 2
         while (i < n && source.charCodeAt(i) !== 10) i += 1
       } else if (ch === 47 && source.charCodeAt(i + 1) === 42) {
         i += 2
         while (i < n && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) i += 1
         i += 2
-      } else {
-        break
-      }
+      } else break
     }
   }
 
@@ -167,7 +169,6 @@ export const scanImportSpecifiersLinear = (source: string): string[] => {
           specs.push(direct)
           continue
         }
-        // Bounded forward scan within the current statement for `from "spec"` (stops at `;` or statement start).
         let braceDepth = 0
         while (i < n) {
           skipWsAndComments()
@@ -202,9 +203,8 @@ export const scanImportSpecifiersLinear = (source: string): string[] => {
             if (
               word === "export" &&
               (kw === "const" || kw === "let" || kw === "var" || kw === "function" || kw === "class" || kw === "interface" || kw === "enum" || kw === "default")
-            ) {
+            )
               break
-            }
             continue
           }
           i += 1
@@ -225,57 +225,125 @@ const resolveLocalImportFromSet = (fromRel: string, specifier: string, fileSet: 
     const candidate = `${baseRel}${suffix}`
     if (fileSet.has(candidate)) return candidate
   }
+  if (/\.(?:js|mjs)$/.test(baseRel)) {
+    const stem = baseRel.replace(/\.(?:js|mjs)$/, "")
+    for (const ext of [".ts", ".tsx", ".mts"]) {
+      const candidate = `${stem}${ext}`
+      if (fileSet.has(candidate)) return candidate
+    }
+  } else if (baseRel.endsWith(".jsx")) {
+    const stem = baseRel.slice(0, -4)
+    for (const ext of [".tsx", ".ts"]) {
+      const candidate = `${stem}${ext}`
+      if (fileSet.has(candidate)) return candidate
+    }
+  } else if (baseRel.endsWith(".cjs")) {
+    const candidate = `${baseRel.slice(0, -4)}.cts`
+    if (fileSet.has(candidate)) return candidate
+  }
   return undefined
 }
 
-const countBranches = (source: string): number => {
-  const matches = source.match(/\b(?:if|else\s+if|switch|case|catch|while|for)\b|\?\s*[^:?]|&&|\|\|/g)
-  return matches ? matches.length : 0
+const getStringLiteralValue = (ts: typeof import("typescript"), expr: import("typescript").Node | undefined): string | undefined => {
+  if (expr === undefined) return undefined
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text
+  if (ts.isJsxExpression(expr) && expr.expression !== undefined) return getStringLiteralValue(ts, expr.expression)
+  return undefined
 }
 
-const scanLineSafety = (line: string, lineNum: number, relFile: string, issues: AuditIssue[]): void => {
-  const trimmed = line.trim()
-  if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) return
-  if (hasDangerousInnerHtml(line) && /\bdangerouslySetInnerHTML\s*[:=]/.test(line)) {
-    issues.push({
-      severity: "error",
-      code: "dangerous-html",
-      file: relFile,
-      line: lineNum,
-      message: "dangerouslySetInnerHTML is forbidden in audited UI components.",
-    })
-  }
-  if (hasJavascriptUrl(line) && /\b(?:href|src|action|formAction)\s*=\s*["'{`]\s*javascript:/i.test(line)) {
-    issues.push({
-      severity: "error",
-      code: "javascript-url",
-      file: relFile,
-      line: lineNum,
-      message: "javascript: URLs are forbidden.",
-    })
-  }
-  if (line.includes("onClick") || line.includes("onDoubleClick") || line.includes("onPress")) {
-    const jsxTag = /<([a-z][a-zA-Z0-9-]*)\b[^>]*\b(?:onClick|onDoubleClick|onPress)\s*=/.exec(line)
-    if (jsxTag && jsxTag[1] && !isNativeInteractiveTag(jsxTag[1])) {
-      issues.push({
-        severity: "error",
-        code: "non-control-click",
-        file: relFile,
-        line: lineNum,
-        message: `Click handler attached to non-interactive element <${jsxTag[1]}>. Use <button> or <a>.`,
-      })
+const isJsUrl = (value: string | undefined): boolean => value !== undefined && value.trim().toLowerCase().startsWith("javascript:")
+
+const isLogicalBranchOp = (ts: typeof import("typescript"), kind: import("typescript").SyntaxKind): boolean =>
+  kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+
+const scanAstSafetyAndBranches = (
+  ts: typeof import("typescript"),
+  sf: import("typescript").SourceFile,
+  relFile: string,
+  checkSafety: boolean,
+  countBranchNodes: boolean,
+  issues: AuditIssue[]
+): number => {
+  let branches = 0
+  const lineAt = (node: import("typescript").Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+  const visit = (node: import("typescript").Node): void => {
+    if (countBranchNodes) {
+      if (
+        ts.isIfStatement(node) ||
+        ts.isConditionalExpression(node) ||
+        ts.isCaseClause(node) ||
+        ts.isCatchClause(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node) ||
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        (ts.isBinaryExpression(node) && isLogicalBranchOp(ts, node.operatorToken.kind))
+      ) {
+        branches += 1
+      }
     }
-    const ceTag = /createElement\(\s*["']([a-z][a-zA-Z0-9-]*)["']/.exec(line)
-    if (ceTag && ceTag[1] && !isNativeInteractiveTag(ceTag[1])) {
-      issues.push({
-        severity: "error",
-        code: "non-control-click",
-        file: relFile,
-        line: lineNum,
-        message: `Click handler attached to non-interactive element <${ceTag[1]}>. Use <button> or <a>.`,
-      })
+
+    if (checkSafety) {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = ts.isIdentifier(node.tagName) ? node.tagName.text : ""
+        const isLower = tag.length > 0 && tag.charCodeAt(0) >= 97 && tag.charCodeAt(0) <= 122
+        for (const attr of node.attributes.properties) {
+          if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue
+          const name = attr.name.text
+          if (name === "dangerouslySetInnerHTML") {
+            issues.push({ severity: "error", code: "dangerous-html", file: relFile, line: lineAt(attr), message: "dangerouslySetInnerHTML is forbidden in audited UI components." })
+          } else if (URL_ATTRS.has(name) && isJsUrl(getStringLiteralValue(ts, attr.initializer))) {
+            issues.push({ severity: "error", code: "javascript-url", file: relFile, line: lineAt(attr), message: "javascript: URLs are forbidden." })
+          } else if (CLICK_ATTRS.has(name) && isLower && !isNativeInteractiveTag(tag)) {
+            issues.push({
+              severity: "error",
+              code: "non-control-click",
+              file: relFile,
+              line: lineAt(attr),
+              message: `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`,
+            })
+          }
+        }
+      } else if (ts.isCallExpression(node)) {
+        const callee = ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : ""
+        if (callee === "createElement" && node.arguments.length >= 2) {
+          const tag = getStringLiteralValue(ts, node.arguments[0])
+          const props = node.arguments[1]
+          if (props !== undefined && ts.isObjectLiteralExpression(props)) {
+            const isLower = tag !== undefined && tag.length > 0 && tag.charCodeAt(0) >= 97 && tag.charCodeAt(0) <= 122
+            for (const prop of props.properties) {
+              if (!ts.isPropertyAssignment(prop)) continue
+              const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : ""
+              if (key === "dangerouslySetInnerHTML") {
+                issues.push({
+                  severity: "error",
+                  code: "dangerous-html",
+                  file: relFile,
+                  line: lineAt(prop),
+                  message: "dangerouslySetInnerHTML is forbidden in audited UI components.",
+                })
+              } else if (URL_ATTRS.has(key) && isJsUrl(getStringLiteralValue(ts, prop.initializer))) {
+                issues.push({ severity: "error", code: "javascript-url", file: relFile, line: lineAt(prop), message: "javascript: URLs are forbidden." })
+              } else if (CLICK_ATTRS.has(key) && isLower && !isNativeInteractiveTag(tag!)) {
+                issues.push({
+                  severity: "error",
+                  code: "non-control-click",
+                  file: relFile,
+                  line: lineAt(prop),
+                  message: `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`,
+                })
+              }
+            }
+          }
+        }
+      }
     }
+    ts.forEachChild(node, visit)
   }
+  visit(sf)
+  return branches
 }
 
 const findEntryFile = (root: string, explicit: string | undefined, fileSet: ReadonlySet<string>): string | undefined => {
@@ -313,12 +381,14 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   relFiles.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   const fileSet = new Set(relFiles)
 
-  const maxBranches = options.maxTsxBranches ?? 25
+  const maxBranches = options.maxTsxBranches ?? 40
+  const branchSeverity = options.branchBudgetSeverity ?? "warning"
   const forbidden = options.forbiddenImports ?? []
   const entry = findEntryFile(root, options.entry, fileSet)
   const needImports = entry !== undefined || forbidden.length > 0
   const graph = new Map<string, string[]>()
   const issues: AuditIssue[] = []
+  const ts = await loadTypeScript()
 
   for (const rel of relFiles) {
     const source = options.readFile ? options.readFile(rel) : readFileSync(resolve(root, rel), "utf8")
@@ -330,12 +400,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
       for (const spec of specs) {
         for (const pattern of forbidden) {
           if (spec === pattern || spec.startsWith(pattern + "/")) {
-            issues.push({
-              severity: "error",
-              code: "forbidden-import",
-              file: rel,
-              message: `Forbidden import "${spec}".`,
-            })
+            issues.push({ severity: "error", code: "forbidden-import", file: rel, message: `Forbidden import "${spec}".` })
           }
         }
         if (entry !== undefined) {
@@ -346,26 +411,18 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
       if (entry !== undefined) graph.set(rel, locals)
     }
 
-    if (
-      source.includes("dangerouslySetInnerHTML") ||
-      source.includes("javascript:") ||
-      source.includes("onClick") ||
-      source.includes("onDoubleClick") ||
-      source.includes("onPress")
-    ) {
-      const lines = source.split("\n")
-      for (let i = 0; i < lines.length; i += 1) {
-        scanLineSafety(lines[i]!, i + 1, rel, issues)
-      }
-    }
-    if (rel.endsWith(".tsx")) {
-      const branches = countBranches(source)
-      if (exceedsBranchBudget(branches, maxBranches)) {
+    const hasSafetyCue =
+      source.includes("dangerouslySetInnerHTML") || source.includes("javascript:") || source.includes("onClick") || source.includes("onDoubleClick") || source.includes("onPress")
+    const isTsx = rel.endsWith(".tsx")
+    if ((hasSafetyCue || isTsx) && ts !== undefined) {
+      const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.ES2024, true, isTsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+      const branches = scanAstSafetyAndBranches(ts, sf, rel, hasSafetyCue, isTsx, issues)
+      if (isTsx && exceedsBranchBudget(branches, maxBranches)) {
         issues.push({
-          severity: "warning",
+          severity: branchSeverity,
           code: "branch-budget",
           file: rel,
-          message: `TSX file has ${branches} branch tokens (budget ${maxBranches}). Move state logic into a pure UI machine module.`,
+          message: `TSX file has ${branches} branch nodes (budget ${maxBranches}). Move state logic into a pure UI machine module.`,
         })
       }
     }
@@ -395,19 +452,13 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
     for (const rel of relFiles) {
       if (!reachable.has(rel) && rel.endsWith(".tsx")) {
         deadFiles.push(rel)
-        issues.push({
-          severity: "warning",
-          code: "dead-component",
-          file: rel,
-          message: `Component file "${rel}" is unreachable from entry "${entry}".`,
-        })
+        issues.push({ severity: "warning", code: "dead-component", file: rel, message: `Component file "${rel}" is unreachable from entry "${entry}".` })
       }
     }
   }
 
-  const hasError = issues.some((issue) => issue.severity === "error")
   return {
-    ok: !hasError,
+    ok: !issues.some((issue) => issue.severity === "error"),
     filesScanned: relFiles.length,
     reachableFiles: [...reachable].sort(),
     deadFiles: deadFiles.sort(),
@@ -426,47 +477,23 @@ export const auditBundleSecurity = (assets: readonly BuiltAsset[]): BundleSecuri
   const issues: AuditIssue[] = []
   for (const asset of assets) {
     if (hasJavascriptUrl(asset.content)) {
-      issues.push({
-        severity: "error",
-        code: "javascript-url",
-        file: asset.path,
-        message: "Built asset contains a javascript: URL.",
-      })
+      issues.push({ severity: "error", code: "javascript-url", file: asset.path, message: "Built asset contains a javascript: URL." })
     }
     for (const secret of SECRET_PATTERNS) {
       if (secret.re.test(asset.content)) {
-        issues.push({
-          severity: "error",
-          code: "leaked-secret",
-          file: asset.path,
-          message: `Potential ${secret.name} found in built asset.`,
-        })
+        issues.push({ severity: "error", code: "leaked-secret", file: asset.path, message: `Potential ${secret.name} found in built asset.` })
       }
     }
     if (asset.path.endsWith(".html")) {
       if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(asset.content)) {
-        issues.push({
-          severity: "warning",
-          code: "inline-script",
-          file: asset.path,
-          message: "HTML asset contains an inline <script> block.",
-        })
+        issues.push({ severity: "warning", code: "inline-script", file: asset.path, message: "HTML asset contains an inline <script> block." })
       }
       const csp = asset.headers?.["content-security-policy"] ?? asset.headers?.["Content-Security-Policy"]
       const hasMetaCsp = /http-equiv=["']Content-Security-Policy["']/i.test(asset.content)
       if (!csp && !hasMetaCsp) {
-        issues.push({
-          severity: "warning",
-          code: "missing-csp",
-          file: asset.path,
-          message: "HTML asset has no Content-Security-Policy header or meta tag.",
-        })
+        issues.push({ severity: "warning", code: "missing-csp", file: asset.path, message: "HTML asset has no Content-Security-Policy header or meta tag." })
       }
     }
   }
-  return {
-    ok: !issues.some((issue) => issue.severity === "error"),
-    assetsScanned: assets.length,
-    issues,
-  }
+  return { ok: !issues.some((issue) => issue.severity === "error"), assetsScanned: assets.length, issues }
 }

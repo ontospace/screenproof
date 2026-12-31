@@ -47,7 +47,7 @@ describe("tenant-purge 2-safety verification", () => {
     ])
 
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
     expect(report.findings.length).toBeGreaterThanOrEqual(8)
     const names = report.findings.map((f) => f.stateName)
     expect(names.some((n) => n.includes("useDocStore"))).toBe(true)
@@ -113,7 +113,7 @@ describe("tenant-purge 2-safety verification", () => {
     ])
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
   })
 })
 
@@ -272,7 +272,7 @@ describe("auth-protocol symbolic Web-Attacker", () => {
     ])
 
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
     const codes = new Set(report.findings.map((f) => f.code))
     expect(codes.has("auth/login-csrf")).toBe(true)
     expect(codes.has("auth/idp-mixup")).toBe(true)
@@ -344,7 +344,7 @@ describe("auth-protocol symbolic Web-Attacker", () => {
 
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
   })
 })
 
@@ -397,7 +397,7 @@ describe("permission-xsleak refinement and XS-Leak oracles", () => {
     ])
 
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
     const codes = new Set(report.findings.map((f) => f.code))
     expect(codes.has("perm/client-only-guard")).toBe(true)
     expect(codes.has("perm/rbac-ui-action-drift")).toBe(true)
@@ -441,7 +441,7 @@ describe("permission-xsleak refinement and XS-Leak oracles", () => {
 
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("static-ir-proved")
   })
 })
 

@@ -11,8 +11,10 @@ const STEPS: readonly (readonly [string, string])[] = [
   ["check:ts-lemmascript", "bun run check:ts-lemmascript"],
   ["proof:check", "bun run proof:check"],
   ["verify", "bun run verify"],
+  ["check:docs", "bun run check:docs"],
   ["build", "bun run build"],
   ["test", "bun test test"],
+  ["pack:check", "bun run pack:check"],
 ]
 
 for (const [name, cmd] of STEPS) {

@@ -1,8 +1,7 @@
-// lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout state-purge 2-safety verifier backed by Z3 QF_UF/QF_BOOL.
+// lemmascript-exempt(io-adapter): Whole-app tenant-switch and logout state-purge static path verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
@@ -282,14 +281,8 @@ const extractFileState = (
   visit(sf)
 }
 
-const smtQuery = (cell: TenantStateCell): string =>
-  `(set-logic QF_UF)\n(declare-sort Tenant 0)\n(declare-const tenantA Tenant)\n(declare-const tenantB Tenant)\n(declare-const writtenA Bool)\n(declare-const clearedAll Bool)\n(declare-const keyedByTenant Bool)\n(declare-const observableByB Bool)\n(assert (distinct tenantA tenantB))\n(assert (= writtenA ${cell.written}))\n(assert (= clearedAll ${cell.clearedAllPaths}))\n(assert (= keyedByTenant ${cell.keyedByTenant}))\n(assert (= observableByB (and writtenA (not clearedAll) (not keyedByTenant))))\n(assert observableByB)\n(check-sat)`
-
-const asyncSmtQuery = (site: AsyncWriteSite): string =>
-  `(set-logic QF_BOOL)\n(declare-const staleResolve Bool)\n(declare-const guarded Bool)\n(declare-const keyed Bool)\n(declare-const corrupted Bool)\n(assert staleResolve)\n(assert (= guarded ${site.guardedByAbortOrEpoch}))\n(assert (= keyed ${site.keyedByTenant}))\n(assert (= corrupted (and staleResolve (not guarded) (not keyed))))\n(assert corrupted)\n(check-sat)`
-
-/** Verify whole-app tenant-switch and logout state-purge 2-safety across TS/TSX source files. */
-export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
+/** Verify whole-app tenant-switch and logout state-purge 2-safety across TS/TSX source files via static path analysis. */
+export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], _options: TenantPurgeOptions = {}): Promise<TenantPurgeReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", stateCells: [], boundaryFunctions: [], asyncWrites: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
   const allCode = sources.map((s) => s.code).join("\n")
@@ -318,16 +311,12 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
 
   const findings: TenantPurgeFinding[] = []
   const proved: ReceiptClaim[] = []
-  let usedSmt = true
+  const level: ProofLevel = "static-ir-proved"
   const boundaryLabel = boundaries[0]?.name ?? "switchTenant"
-  const z3Opts = { ...(options.z3Path ? { z3Path: options.z3Path } : {}), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) }
 
   for (const cell of stateCells) {
     if (!cell.written || (boundaries.length === 0 && !cell.keyedByTenant)) continue
-    const smt = await runZ3Smt2(smtQuery(cell), { logic: "QF_UF", ruleId: "deep-security/tenant-purge", ...z3Opts })
-    const level: ProofLevel = smt.status === "sat" || smt.status === "unsat" ? "smt-proved" : "static-ir-proved"
-    if (level !== "smt-proved") usedSmt = false
-    if (smt.status === "sat" || (smt.status === "unavailable" && !cell.clearedAllPaths && !cell.keyedByTenant)) {
+    if (!cell.clearedAllPaths && !cell.keyedByTenant) {
       findings.push({
         code: cell.clearedPartialPaths ? "tenant-purge/partial-path-clear" : "tenant-purge/uncleared-state",
         severity: "error",
@@ -355,10 +344,7 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
   }
 
   for (const site of asyncWrites) {
-    const smt = await runZ3Smt2(asyncSmtQuery(site), { logic: "QF_BOOL", ruleId: "deep-security/tenant-purge-async", ...z3Opts })
-    const level: ProofLevel = smt.status === "sat" || smt.status === "unsat" ? "smt-proved" : "static-ir-proved"
-    if (level !== "smt-proved") usedSmt = false
-    if (smt.status === "sat" || (smt.status === "unavailable" && !site.guardedByAbortOrEpoch && !site.keyedByTenant)) {
+    if (!site.guardedByAbortOrEpoch && !site.keyedByTenant) {
       findings.push({
         code: "tenant-purge/stale-async-write",
         severity: "error",
@@ -383,11 +369,11 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
     }
   }
 
-  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "static-ir-proved"
+  const proofLevel: ProofLevel = "static-ir-proved"
   const trustBoundary: readonly TrustBoundaryItem[] = [
     {
       surface: "Server-side HTTP caches and CDN edge storage",
-      reason: "Client state-purge proof covers browser memory, storage APIs, and async callbacks.",
+      reason: "Client state-purge static analysis covers browser memory, storage APIs, and async callbacks.",
       mitigation: "Pair with rsc-boundary verification and Cache-Control: private.",
     },
   ]
@@ -399,6 +385,6 @@ export const verifyTenantPurge = async (sources: readonly TenantPurgeSource[], o
     level: f.level,
     counterexample: f.witnessSteps.join(" -> "),
   }))
-  const receipt = createReceipt({ target: "tenant-purge", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
+  const receipt = createReceipt({ target: "tenant-purge", proved, trustBoundary, findings: receiptFindings })
   return { ok: findings.length === 0, proofLevel, stateCells, boundaryFunctions: boundaries.map((b) => b.name), asyncWrites, findings, proved, receipts: [receipt], trustBoundary }
 }

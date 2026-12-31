@@ -1,4 +1,4 @@
-// lemmascript-exempt(io-adapter): Prototype module kept or replaced in Waves 2-5.
+// lemmascript-exempt(io-adapter): Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -6,13 +6,13 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
-import type { VcCache } from "./cache"
-import { proveUiMachineSource } from "./core"
-import { runPool } from "./pool"
-import { verifyStatechart } from "../statechart/verify"
 import type { Statechart } from "../statechart/types"
+import { verifyStatechart } from "../statechart/verify"
+import { resolveDefaultVcCacheDir, type VcCache } from "./cache"
+import { proveUiMachineSource } from "./core"
 import { checkLemmaScriptSubset, isTautologicalInvariantSource, synthesizePreservationHarness } from "./harness"
 import { auditJsxDirectory, type JsxAuditOptions } from "./jsx-audit"
+import { runPool } from "./pool"
 
 /** Options controlling `verifyProject`. */
 export interface VerifyProjectOptions {
@@ -26,8 +26,10 @@ export interface VerifyProjectOptions {
   readonly jsx?: JsxAuditOptions
   /** Enforce warnings as failures. */
   readonly strict?: boolean
-  /** Override cache directory (defaults to `<dir>/.screenproof-cache`). */
+  /** Override cache directory (defaults to `resolveDefaultVcCacheDir(dir)`). */
   readonly cacheDir?: string
+  /** Disable disk cache persistence. */
+  readonly noCache?: boolean
   /** Skip SMT proof attempt and go straight to subset/status check. */
   readonly skipSmt?: boolean
   /** Optional shared VC cache passed to `proveUiMachineSource`. */
@@ -58,7 +60,7 @@ const hashKey = (parts: readonly string[]): string => {
   return hash.digest("hex")
 }
 
-const trySmtProof = (modulePath: string, cacheDir: string): { status: "proved" | "failed" | "inconclusive" | "unavailable"; detail: string } => {
+const trySmtProof = (modulePath: string, cacheDir: string | undefined): { status: "proved" | "failed" | "inconclusive" | "unavailable"; detail: string } => {
   const lsc = findBin("lsc")
   const bayleaf = findBin("bayleaf")
   if (!lsc || !bayleaf) {
@@ -67,8 +69,8 @@ const trySmtProof = (modulePath: string, cacheDir: string): { status: "proved" |
   const source = readFileSync(modulePath, "utf8")
   const harness = synthesizePreservationHarness(modulePath)
   const key = hashKey([source, harness.source])
-  const cacheFile = join(cacheDir, `${key}.json`)
-  if (existsSync(cacheFile)) {
+  const cacheFile = cacheDir !== undefined ? join(cacheDir, `${key}.json`) : undefined
+  if (cacheFile !== undefined && existsSync(cacheFile)) {
     return JSON.parse(readFileSync(cacheFile, "utf8")) as { status: "proved" | "failed" | "inconclusive"; detail: string }
   }
   const workDir = mkdtempSync(join(tmpdir(), "screenproof-"))
@@ -87,8 +89,10 @@ const trySmtProof = (modulePath: string, cacheDir: string): { status: "proved" |
         : ver.error && "code" in ver.error && ver.error.code === "ETIMEDOUT"
           ? { status: "inconclusive", detail: "Bayleaf solver timed out." }
           : { status: "failed", detail: (ver.stderr || ver.stdout || "Bayleaf verification failed.").trim().slice(0, 300) }
-    mkdirSync(cacheDir, { recursive: true })
-    writeFileSync(cacheFile, JSON.stringify(result), "utf8")
+    if (cacheDir !== undefined && cacheFile !== undefined) {
+      mkdirSync(cacheDir, { recursive: true })
+      writeFileSync(cacheFile, JSON.stringify(result), "utf8")
+    }
     return result
   } finally {
     rmSync(harness.fileName, { force: true })
@@ -97,7 +101,7 @@ const trySmtProof = (modulePath: string, cacheDir: string): { status: "proved" |
 }
 
 /** Verify one flat-export UI machine file using the Gradual Verification Ladder. */
-export const verifyMachineFile = (modulePath: string, options: { readonly cacheDir: string; readonly skipSmt?: boolean }): MachineVerificationResult => {
+export const verifyMachineFile = (modulePath: string, options: { readonly cacheDir?: string; readonly skipSmt?: boolean }): MachineVerificationResult => {
   const source = readFileSync(modulePath, "utf8")
   if (isTautologicalInvariantSource(source)) {
     return {
@@ -150,7 +154,7 @@ export const verifyMachineFile = (modulePath: string, options: { readonly cacheD
 /** Run statechart verification, JSX static audit, and UI machine checks to emit one `VerificationReceipt`. */
 export const verifyProject = async (options: VerifyProjectOptions): Promise<{ receipt: VerificationReceipt; inconclusive: boolean }> => {
   const dir = resolve(options.dir)
-  const cacheDir = options.cacheDir ?? join(dir, ".screenproof-cache")
+  const cacheDir = options.noCache ? undefined : (options.cacheDir ?? resolveDefaultVcCacheDir(dir))
   const proved: ReceiptClaim[] = []
   const findings: ReceiptFinding[] = []
   const trustBoundary: TrustBoundaryItem[] = [
@@ -166,6 +170,10 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     },
   ]
   let inconclusive = false
+
+  if (options.signal?.aborted) {
+    return { receipt: createReceipt({ target: options.dir, proved, trustBoundary, findings }), inconclusive: true }
+  }
 
   if (options.statechart) {
     const report = verifyStatechart(options.statechart)
@@ -202,7 +210,7 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     async (machineFile, _idx, sig) => {
       const absMachine = resolve(dir, machineFile)
       const source = readFileSync(absMachine, "utf8")
-      const base = verifyMachineFile(absMachine, { cacheDir, skipSmt: true })
+      const base = verifyMachineFile(absMachine, { ...(cacheDir !== undefined ? { cacheDir } : {}), skipSmt: true })
       if (options.skipSmt || !base.ok || base.level === "unverified") {
         return { kind: "base" as const, machineFile, base }
       }

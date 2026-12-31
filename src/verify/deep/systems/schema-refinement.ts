@@ -343,10 +343,6 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
     if (!c) continue
     if (s.nullable && c.nullToEmpty && !payloadNullRestored.has(name)) {
       const failsMinLen = s.minLength !== undefined && s.minLength > 0
-      const smt = `(set-logic QF_SLIA)\n(declare-const y String)\n(assert (= y ""))\n${failsMinLen ? `(assert (< (str.len y) ${s.minLength}))` : `(assert (not (= y "null")))`}\n(check-sat)`
-      const res = await runZ3Smt2(smt, { logic: "QF_SLIA", ruleId: "screenproof/schema/roundtrip", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
-      if (res.status !== "unavailable") z3Used = true
-      if (res.receipt) receipts.push(res.receipt)
       findings.push({
         code: "schema-roundtrip-loss",
         severity: "error",
@@ -362,7 +358,7 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
       const conds = [...(s.min !== undefined ? [`(< v ${s.min})`] : []), ...(s.max !== undefined ? [`(> v ${s.max})`] : [])]
       const smt = `(set-logic QF_LIA)\n(declare-const v Int)\n(assert (and (>= v ${Math.trunc(cMin)}) (<= v ${Math.trunc(cMax)})))\n(assert (or ${conds.join(" ")}))\n(check-sat)\n(get-model)`
       const res = await runZ3Smt2(smt, { logic: "QF_LIA", ruleId: "screenproof/schema/soundness", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
-      if (res.status !== "unavailable") z3Used = true
+      if (res.status === "sat" || res.status === "unsat") z3Used = true
       if (res.receipt) receipts.push(res.receipt)
       if (res.status === "sat" || (res.status === "unavailable" && ((s.min !== undefined && cMin < s.min) || (s.max !== undefined && cMax > s.max)))) {
         const w = extractModelInt(res.model, "v") ?? (s.min !== undefined && cMin < s.min ? s.min - 1 : (s.max ?? 0) + 1)

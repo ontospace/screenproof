@@ -63,7 +63,16 @@ const ACTIVE_ELEMENT_SELECTOR_SCRIPT = `(() => {
   return el.tagName.toLowerCase();
 })()`
 
-/** Live Focus-Not-Obscured check: focuses visible interactive elements, scrolls them into view, and verifies none are covered. */
+const WAIT_FRAMES_SCRIPT = `new Promise((resolve) => {
+  if (typeof requestAnimationFrame !== "function") { Promise.resolve().then(resolve); return; }
+  requestAnimationFrame(() => { requestAnimationFrame(() => { Promise.resolve().then(resolve); }); });
+})`
+
+const waitTwoFrames = async (page: BrowserPageLike): Promise<void> => {
+  await page.evaluate<void>(WAIT_FRAMES_SCRIPT)
+}
+
+/** Live Focus-Not-Obscured check (WCAG 2.4.11): measures focused interactive elements in place, scrolling minimally only if fully off-viewport. */
 export const auditFocusNotObscured = async (page: BrowserPageLike): Promise<FocusObstructionReport> =>
   page.evaluate<FocusObstructionReport>(
     `(() => {
@@ -79,8 +88,12 @@ export const auditFocusNotObscured = async (page: BrowserPageLike): Promise<Focu
         if (r0.width <= 0 || r0.height <= 0) return;
         checked += 1;
         if (typeof el.focus === "function") el.focus();
-        if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", inline: "center" });
-        const rect = el.getBoundingClientRect();
+        let rect = el.getBoundingClientRect();
+        const offViewport = rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth;
+        if (offViewport && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          rect = el.getBoundingClientRect();
+        }
         const cx = rect.left + rect.width / 2;
         const cy = rect.top + rect.height / 2;
         const hit = document.elementFromPoint(cx, cy);
@@ -104,8 +117,10 @@ export const auditFocusCliff = async (
     throw new Error("auditFocusCliff requires page.click() support.")
   }
   await page.click(options.openSelector)
+  await waitTwoFrames(page)
   const insideModal = await page.evaluate<string | null>(ACTIVE_ELEMENT_SELECTOR_SCRIPT)
   await page.click(options.closeSelector)
+  await waitTwoFrames(page)
   const afterClose = await page.evaluate<string | null>(ACTIVE_ELEMENT_SELECTOR_SCRIPT)
   const cliffDetected = afterClose === null
   const returnedToExpected = options.expectedReturnSelector !== undefined ? afterClose === options.expectedReturnSelector : !cliffDetected
@@ -156,8 +171,26 @@ export const auditClsPairedState = async (page: BrowserPageLike, trigger: () => 
   )
   const before = await captureLayoutBoxes(page, selectors)
   await trigger()
+  await waitTwoFrames(page)
   const after = await captureLayoutBoxes(page, selectors)
-  const cumulativeLayoutShift = await page.evaluate<number>(`(() => { try { window.__spClsObserver?.disconnect(); } catch {} return Number(window.__spClsValue || 0); })()`)
+  const cumulativeLayoutShift = await page.evaluate<number>(
+    `(() => {
+      const obs = window.__spClsObserver;
+      if (obs) {
+        try {
+          if (typeof obs.takeRecords === "function") {
+            for (const entry of obs.takeRecords()) {
+              if (!entry.hadRecentInput) window.__spClsValue += entry.value || 0;
+            }
+          }
+          obs.disconnect();
+        } catch {
+          // Observer may already be disconnected during navigation or teardown.
+        }
+      }
+      return Number(window.__spClsValue || 0);
+    })()`
+  )
   const afterMap = new Map(after.map((b) => [b.id, b]))
   const pairs: ClsBoxPair[] = []
   for (const b of before) {
@@ -236,12 +269,27 @@ export const applyPseudoLocale = async (page: BrowserPageLike, mode: "en-XA" | "
 /** Check horizontal reflow across multiple viewport widths when `page.setViewport` is available. */
 export const auditReflow = async (page: BrowserPageLike, widths: readonly number[] = [320, 390, 1280], height = 800): Promise<ReflowAuditReport> => {
   const results: { readonly width: number; readonly scrollWidth: number; readonly clientWidth: number; readonly ok: boolean }[] = []
-  for (const width of widths) {
-    if (page.setViewport !== undefined) await page.setViewport(width, height, 1)
-    const metrics = await page.evaluate<{ scrollWidth: number; clientWidth: number }>(
-      `({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth })`
+  let originalViewport: { readonly width: number; readonly height: number; readonly deviceScaleFactor: number } | undefined
+  if (page.setViewport !== undefined) {
+    originalViewport = await page.evaluate<{ width: number; height: number; deviceScaleFactor: number }>(
+      `({ width: window.innerWidth, height: window.innerHeight, deviceScaleFactor: window.devicePixelRatio || 1 })`
     )
-    results.push({ width, scrollWidth: metrics.scrollWidth, clientWidth: metrics.clientWidth, ok: !hasHorizontalOverflow(metrics.scrollWidth, metrics.clientWidth) })
+  }
+  try {
+    for (const width of widths) {
+      if (page.setViewport !== undefined) {
+        await page.setViewport(width, height, 1)
+        await waitTwoFrames(page)
+      }
+      const metrics = await page.evaluate<{ scrollWidth: number; clientWidth: number }>(
+        `({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth })`
+      )
+      results.push({ width, scrollWidth: metrics.scrollWidth, clientWidth: metrics.clientWidth, ok: !hasHorizontalOverflow(metrics.scrollWidth, metrics.clientWidth) })
+    }
+  } finally {
+    if (page.setViewport !== undefined && originalViewport !== undefined && originalViewport.width > 0 && originalViewport.height > 0) {
+      await page.setViewport(originalViewport.width, originalViewport.height, originalViewport.deviceScaleFactor)
+    }
   }
   return { ok: results.every((r) => r.ok), results }
 }

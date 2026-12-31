@@ -303,9 +303,9 @@ describe("Phase 1 verify soundness regressions", () => {
   test("P3 perf: taint caller-worklist propagates multi-hop return taint across modules", async () => {
     const rep = await verifyTaintHygiene([
       { path: "a.ts", code: `export const step1 = () => { const secretToken = "s"; return secretToken }` },
-      { path: "b.ts", code: `export const step2 = () => step1()` },
-      { path: "c.ts", code: `export const step3 = () => step2()` },
-      { path: "d.ts", code: `console.log(step3())` },
+      { path: "b.ts", code: `import { step1 } from "./a"; export const step2 = () => step1()` },
+      { path: "c.ts", code: `import { step2 } from "./b"; export const step3 = () => step2()` },
+      { path: "d.ts", code: `import { step3 } from "./c"; console.log(step3())` },
     ])
     expect(rep.ok).toBe(false)
     expect(rep.findings.some((f) => f.sink === "console")).toBe(true)

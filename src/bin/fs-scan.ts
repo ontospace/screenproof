@@ -27,7 +27,11 @@ const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract|json)$/
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|css|scss|html?|contract)$/
+const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/[^/]+\.json$/i
+const SPEC_JSON_RE =
+  /(?:^|[./-])(?:statechart|layout|view|view-ir|focus|focus-obscured|contrast|reading-flow|aria-live|motion|rtl|algebra|protocol|routes|i18n|timing|plasticity|agent-trace|compliance|critical-fields|postmessage|sanitizer|signals|stream|stream-frames|lenses|cls|clickjacking|headers)\.json$/i
+const isScannableFile = (rel: string, name: string): boolean => SOURCE_EXT_RE.test(name) || LOCALE_JSON_RE.test(rel) || SPEC_JSON_RE.test(name)
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 interface IgnoreMatcher {
@@ -180,7 +184,7 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
         continue
       }
       if (!entry.isFile()) continue
-      if (!SOURCE_EXT_RE.test(entry.name)) continue
+      if (!isScannableFile(rel, entry.name)) continue
       if (isIgnored(rel, false, localMatchers)) continue
       if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
         capHit = "max-files"

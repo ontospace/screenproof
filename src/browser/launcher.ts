@@ -2,7 +2,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { accessSync, constants, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, type Dirent } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { CdpError, connectCdpPage, type CdpPage } from "./cdp-client"
 
 export type BrowserEngineMode = "auto" | "blood" | "chromium"
@@ -26,7 +26,7 @@ export interface SkippedNeedsChromiumResult {
   readonly engine: "none"
   readonly reason: string
   readonly gaps: readonly BrowserCapabilityGap[]
-  readonly hint: "Set CHROME_PATH or run bun run e2e:install"
+  readonly hint: "Set CHROME_PATH or install Chromium / blood-browser"
   readonly exitCodeHint: 2
 }
 
@@ -87,7 +87,7 @@ const isExecutable = (filePath: string): boolean => {
 }
 
 const findInPath = (name: string): string | undefined => {
-  for (const dir of (process.env.PATH ?? "").split(":")) {
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (dir.length > 0 && isExecutable(join(dir, name))) return join(dir, name)
   }
   return undefined
@@ -119,7 +119,7 @@ export const findBloodBrowserBinary = (options: Pick<LaunchBrowserOptions, "bloo
   return candidates.find((c) => c !== undefined && c.length > 0 && isExecutable(c))
 }
 
-/** Locate Chromium from `CHROME_PATH`, `@e2e-dev/web` cache dirs, and system Chrome installations. */
+/** Locate Chromium from `CHROME_PATH`, local browser cache dirs, and system Chrome installations. */
 export const findChromiumBinary = (options: Pick<LaunchBrowserOptions, "chromiumPath" | "chromiumSearchDirs" | "skipSystemChrome"> = {}): string | undefined => {
   if (options.chromiumPath !== undefined && isExecutable(options.chromiumPath)) return options.chromiumPath
   const envChrome = options.chromiumSearchDirs === undefined ? process.env.CHROME_PATH : undefined
@@ -162,7 +162,7 @@ const makeSkippedResult = (reason: string, gaps: readonly BrowserCapabilityGap[]
   engine: "none",
   reason,
   gaps,
-  hint: "Set CHROME_PATH or run bun run e2e:install",
+  hint: "Set CHROME_PATH or install Chromium / blood-browser",
   exitCodeHint: 2,
 })
 
@@ -321,6 +321,52 @@ const resolveEngineSelection = (
   return { kind: "selected", engine: "chromium", binaryPath: chromiumBin }
 }
 
+type SignalCleanup = () => Promise<void>
+const activeSignalCleanups = new Set<SignalCleanup>()
+let signalHandlersInstalled = false
+let handlingSignal = false
+
+const uninstallSignalHandlers = (): void => {
+  if (!signalHandlersInstalled) return
+  signalHandlersInstalled = false
+  process.off("SIGINT", onSigint)
+  process.off("SIGTERM", onSigterm)
+}
+
+const runSignalCleanups = (signal: NodeJS.Signals): void => {
+  if (handlingSignal) return
+  handlingSignal = true
+  const callbacks = [...activeSignalCleanups]
+  activeSignalCleanups.clear()
+  uninstallSignalHandlers()
+  void Promise.allSettled(callbacks.map((fn) => fn())).finally(() => {
+    handlingSignal = false
+    if (process.listenerCount(signal) === 0) {
+      process.kill(process.pid, signal)
+    }
+  })
+}
+
+const onSigint = (): void => {
+  runSignalCleanups("SIGINT")
+}
+const onSigterm = (): void => {
+  runSignalCleanups("SIGTERM")
+}
+
+const registerSignalCleanup = (cleanup: SignalCleanup): (() => void) => {
+  activeSignalCleanups.add(cleanup)
+  if (!signalHandlersInstalled) {
+    signalHandlersInstalled = true
+    process.on("SIGINT", onSigint)
+    process.on("SIGTERM", onSigterm)
+  }
+  return () => {
+    activeSignalCleanups.delete(cleanup)
+    if (activeSignalCleanups.size === 0) uninstallSignalHandlers()
+  }
+}
+
 /** Launch `blood-browser` or Chromium via pure CDP with ephemeral port, capability negotiation, and guaranteed teardown. */
 export const launchBrowser = async (options: LaunchBrowserOptions = {}): Promise<LaunchBrowserResult> => {
   const host = options.host ?? "127.0.0.1"
@@ -353,20 +399,11 @@ export const launchBrowser = async (options: LaunchBrowserOptions = {}): Promise
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
-    process.off("SIGINT", onSignal)
-    process.off("SIGTERM", onSignal)
+    unregisterSignalCleanup()
     if (activePage !== undefined) await activePage.client.close()
     await stopProcessAndCleanup(proc, userDataDir)
   }
-  const onSignal = (signal: NodeJS.Signals): void => {
-    void close().finally(() => {
-      if (process.listenerCount(signal) === 0) {
-        process.kill(process.pid, signal)
-      }
-    })
-  }
-  process.once("SIGINT", onSignal)
-  process.once("SIGTERM", onSignal)
+  const unregisterSignalCleanup = registerSignalCleanup(close)
 
   try {
     const { wsUrl, port } = await waitForDevToolsEndpoint(proc, userDataDir, host, options.startupTimeoutMs ?? 25_000)

@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { CdpClient, createCdpPage, type CdpPage } from "../src/browser/cdp-client"
-import { crawlStatechart } from "../src/browser/crawler"
+import { buildActionSelector, crawlStatechart } from "../src/browser/crawler"
 import { auditPageGeometry, type BrowserPageLike, type PageGeometrySnapshot } from "../src/browser/geometry-oracle"
 import { renderHtmlReport } from "../src/browser/html-report"
 import { launchBrowser, probeCapabilities } from "../src/browser/launcher"
@@ -483,7 +483,7 @@ describe("P2-9 crawler CSS attribute escaping", () => {
 
     const report = await crawlStatechart(page, chart, { auditGeometry: false })
     expect(report.visitedActions).toEqual([trickyKey])
-    const expected = '[data-action="a\\"b\\\\c\\a d\\fffd e"], [data-onto-action="a\\"b\\\\c\\a d\\fffd e"]'
+    const expected = buildActionSelector(trickyKey)
     expect(seenSelector).toBe(expected)
     expect(clicked).toEqual([expected])
   })

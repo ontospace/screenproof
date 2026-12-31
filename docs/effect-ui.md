@@ -1,6 +1,6 @@
 # Effect UI
 
-Use `@ontoapp/screenproof/effect` to check Effect 3.x TEA state machines and Effect 4.2 (`effect/ui`) components. It doesn't import `effect` at runtime.
+Use `@ontoapp/screenproof/effect` to check Effect 3.x TEA state machines and Effect 4.2 (`effect/ui`) components. It does not import `effect` at runtime.
 
 The package lists `"effect": ">=3.0.0"` as an optional peer. First-class `effect/ui` checks target Effect `>= 4.2.0`.
 

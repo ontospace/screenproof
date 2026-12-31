@@ -22,8 +22,8 @@ import {
 } from "../extract/index"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding } from "../receipt"
+import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { FormalAuditResult } from "./formal-verifiers"
-import { loadTypeScript } from "./hir"
 
 export interface AutoExtractAuditOptions {
   readonly project: ProjectSnapshot
@@ -31,11 +31,9 @@ export interface AutoExtractAuditOptions {
   readonly maxStates?: number
   readonly maxZones?: number
   readonly onlyFiles?: ReadonlySet<string>
-  readonly astCache?: Map<string, import("typescript").SourceFile>
+  readonly astCache?: SharedAstCache
 }
 
-const isCodeRel = (f: string): boolean => /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(f) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)
-const isTsxRel = (f: string): boolean => /\.(?:tsx|jsx)$/.test(f) && !/\.(?:test|spec)\.[jt]sx$/.test(f)
 const isCssRel = (f: string): boolean => /\.css$/i.test(f)
 const isLocaleJsonRel = (f: string): boolean => /(?:^|\/)(?:locales|messages|i18n)\/[^/]+\.json$/i.test(f)
 
@@ -76,15 +74,7 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     }
   }
 
-  const getAst = (rel: string, code: string): import("typescript").SourceFile | undefined => {
-    if (ts === undefined) return undefined
-    const hit = astCache.get(rel)
-    if (hit !== undefined) return hit
-    const kind = rel.endsWith(".tsx") || rel.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-    const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.ES2024, true, kind)
-    astCache.set(rel, sf)
-    return sf
-  }
+  const getAst = (rel: string, code: string): import("typescript").SourceFile | undefined => (ts === undefined ? undefined : getCachedAst(ts, astCache, rel, code))
 
   // 1. Reducers / XState -> Statechart + CTL/LTL
   if (enabledRuleIds.has("core/statechart") && ts !== undefined) {

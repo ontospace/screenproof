@@ -7,7 +7,7 @@ export default defineConfig({
   options: { typeAware: true },
   env: { es2024: true, browser: false, node: false },
   globals: { console: "readonly" },
-  ignorePatterns: ["node_modules/**", "dist/**", "coverage/**", ".lemmascript/**", ".screenproof-cache/**", ".cache/**", ".claude/**", "fixtures/**"],
+  ignorePatterns: ["node_modules/**", "dist/**", "coverage/**", ".lemmascript/**", ".screenproof-cache/**", ".cache/**", ".claude/**", "fixtures/**", "examples/**"],
   rules: {
     "constructor-super": "error",
     "for-direction": "error",

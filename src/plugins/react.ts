@@ -1,7 +1,139 @@
 // lemmascript-exempt(io-adapter): Built-in reactPlugin pack (category correctness, preset recommended) covering P11 Deep React rules.
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isTsxFile, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { hasAnyFile, isTsxFile, makeDiag, readTextFiles, scanRegexDiagnostics } from "./shared"
+
+type TsModule = typeof import("typescript")
+type TsNode = import("typescript").Node
+
+const SAFE_EFFECT_OR_SCHEDULER_CALLS = new Set([
+  "useEffect",
+  "useLayoutEffect",
+  "useInsertionEffect",
+  "useImperativeHandle",
+  "useCallback",
+  "addEventListener",
+  "setTimeout",
+  "setInterval",
+  "requestAnimationFrame",
+  "queueMicrotask",
+  "then",
+  "catch",
+  "finally",
+  "subscribe",
+])
+
+const RENDER_TIME_CALLBACK_CALLS = new Set(["useMemo", "map", "flatMap", "filter", "forEach", "reduce", "reduceRight", "some", "every", "find", "findIndex", "sort"])
+
+const HANDLER_NAME_RE = /^(?:handle|on)[A-Z]/
+
+let cachedTs: TsModule | null | undefined
+const loadTs = async (): Promise<TsModule | undefined> => {
+  if (cachedTs !== undefined) return cachedTs ?? undefined
+  try {
+    cachedTs = await import("typescript")
+    return cachedTs
+  } catch {
+    cachedTs = null
+    return undefined
+  }
+}
+
+const getCalleeName = (ts: TsModule, expr: TsNode): string | undefined => {
+  if (ts.isIdentifier(expr)) return expr.text
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text
+  return undefined
+}
+
+const getFunctionName = (ts: TsModule, fn: TsNode): string | undefined => {
+  if ((ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)) && fn.name && ts.isIdentifier(fn.name)) {
+    return fn.name.text
+  }
+  const parent = fn.parent
+  if (ts.isVariableDeclaration(parent) && parent.initializer === fn && ts.isIdentifier(parent.name)) return parent.name.text
+  if (ts.isPropertyAssignment(parent) && parent.initializer === fn && ts.isIdentifier(parent.name)) return parent.name.text
+  return undefined
+}
+
+const isRefCurrentTarget = (ts: TsModule, node: TsNode): boolean => {
+  if (!ts.isPropertyAccessExpression(node) || node.name.text !== "current") return false
+  const expr = node.expression
+  if (ts.isIdentifier(expr)) return expr.text.endsWith("Ref")
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text.endsWith("Ref")
+  return false
+}
+
+const isFunctionLikeNode = (ts: TsModule, node: TsNode): boolean =>
+  ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)
+
+const isRenderTimeInvocation = (ts: TsModule, fn: TsNode): boolean => {
+  let target: TsNode = fn
+  while (ts.isParenthesizedExpression(target.parent)) target = target.parent
+  const parent = target.parent
+  if (ts.isCallExpression(parent) && parent.expression === target) return true
+  if (ts.isCallExpression(parent) && parent.arguments.includes(target as import("typescript").Expression)) {
+    const callee = getCalleeName(ts, parent.expression)
+    if (callee !== undefined && RENDER_TIME_CALLBACK_CALLS.has(callee)) return true
+  }
+  return false
+}
+
+const isInSafeRefMutationScope = (ts: TsModule, mutationNode: TsNode): boolean => {
+  const enclosingFns: TsNode[] = []
+  let cur: TsNode | undefined = mutationNode.parent
+  while (cur !== undefined && !ts.isSourceFile(cur)) {
+    if (isFunctionLikeNode(ts, cur)) enclosingFns.push(cur)
+    cur = cur.parent
+  }
+
+  for (let i = 0; i < enclosingFns.length; i += 1) {
+    const fn = enclosingFns[i]!
+    const fnName = getFunctionName(ts, fn)
+    if (fnName !== undefined && HANDLER_NAME_RE.test(fnName)) return true
+
+    let wrapped: TsNode = fn
+    while (ts.isParenthesizedExpression(wrapped.parent)) wrapped = wrapped.parent
+    const parent = wrapped.parent
+    if (ts.isJsxExpression(parent) && ts.isJsxAttribute(parent.parent)) {
+      const attrName = parent.parent.name.getText()
+      if (attrName === "ref" || HANDLER_NAME_RE.test(attrName)) return true
+    }
+    if (ts.isCallExpression(parent) && parent.arguments.includes(wrapped as import("typescript").Expression)) {
+      const callee = getCalleeName(ts, parent.expression)
+      if (callee !== undefined && SAFE_EFFECT_OR_SCHEDULER_CALLS.has(callee)) return true
+    }
+    if (i < enclosingFns.length - 1 && !isRenderTimeInvocation(ts, fn)) {
+      return true
+    }
+  }
+  return false
+}
+
+const scanRefPurityAst = (ts: TsModule, filePath: string, content: string): { line: number; text: string }[] => {
+  const kind = filePath.endsWith(".tsx") || filePath.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true, kind)
+  const hits: { line: number; text: string }[] = []
+
+  const visit = (node: TsNode): void => {
+    let target: TsNode | undefined
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      if (isRefCurrentTarget(ts, node.left)) target = node
+    } else if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      if (isRefCurrentTarget(ts, node.operand)) target = node
+    }
+
+    if (target !== undefined && !isInSafeRefMutationScope(ts, target)) {
+      const pos = sf.getLineAndCharacterOfPosition(target.getStart(sf))
+      hits.push({ line: pos.line + 1, text: target.getText(sf).replaceAll(/\s+/g, " ").trim() })
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return hits
+}
 
 const appliesToReact = (p: ProjectSnapshot): boolean => p.hasReact === true || hasAnyFile(p, isTsxFile)
 
@@ -110,18 +242,40 @@ const refPurityRule = defineRule({
   preset: "recommended",
   defaultSeverity: "warn",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static pattern scan over TSX files",
+  trustBoundary: "TypeScript AST scope analysis over TSX files",
   needs: [],
   appliesTo: appliesToReact,
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isTsxFile),
-      pattern: /\b\w+Ref\.current\s*(?:=|(?:\+\+|--))/,
-      message: (m) => `Mutating "${m[0].trim()}" should happen inside an effect or event handler, never during render.`,
-      severity: "warn",
-      filter: (_, __, line) => !line.includes("useEffect") && !line.includes("onClick") && !line.includes("onChange") && !line.includes("=>"),
-    }),
+  run: async (ctx) => {
+    const files = readTextFiles(ctx.project, isTsxFile)
+    if (files.length === 0) return []
+    const ts = await loadTs()
+    if (ts === undefined) {
+      return scanRegexDiagnostics({
+        ctx,
+        files,
+        pattern: /\b\w+Ref\.current\s*(?:=|(?:\+\+|--))/,
+        message: (m) => `Mutating "${m[0].trim()}" should happen inside an effect or event handler, never during render.`,
+        severity: "warn",
+        proofLevel: "ast-pattern",
+      })
+    }
+    ctx.markChecked?.(files.length)
+    const out: RuleDiagnostic[] = []
+    for (const file of files) {
+      for (const hit of scanRefPurityAst(ts, file.path, file.content)) {
+        out.push(
+          makeDiag({
+            ctx,
+            location: `${file.path}:${hit.line}`,
+            message: `Mutating "${hit.text}" should happen inside an effect or event handler, never during render.`,
+            proofLevel: "ast-pattern",
+            severity: "warn",
+          })
+        )
+      }
+    }
+    return out
+  },
 })
 
 const syncExternalStoreRule = defineRule({
@@ -148,7 +302,7 @@ const providerKeyCompositionRule = defineRule({
   title: "P11 list key stability and provider composition hygiene",
   category: "correctness",
   preset: "recommended",
-  defaultSeverity: "error",
+  defaultSeverity: "warn",
   proofLevel: "static-ir-proved",
   trustBoundary: "static inspection of .map() JSX elements",
   needs: [],

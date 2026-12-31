@@ -9,20 +9,8 @@
 <h3 align="center">Formal verification for TypeScript UIs.</h3>
 
 <p align="center">
-  Prove UI invariants with SMT solving, model checking, and static analysis, and catch the correctness, layout, security, and accessibility bugs your tests miss across React, Expo, Effect UI, Exact, and plain TypeScript.
+  Prove UI invariants with SMT solving, model checking, and static analysis across React, Expo, Effect UI, Exact, and plain TypeScript.
 </p>
-
-```sh
-bunx screenproof check src/
-```
-
-```text
-Screenproof FAIL: src/ (11 claim(s), 3 finding(s))
-  ...
-  ERROR core/postmessage-sandbox (EmbedBridge.tsx:2): postMessage() uses wildcard targetOrigin "*". Specify an exact origin.
-  ERROR react/lost-updates (CartButton.tsx:4): Direct update "setCount(count + 1)" risks lost updates under React batching; use functional updater "setCount((prev) => ...)".
-  ERROR react/async-unmount-race (ProfileCard.tsx:4): Async useEffect updates state without an AbortController or cancelled flag; guard against post-unmount races.
-```
 
 ## Install
 
@@ -36,240 +24,211 @@ Or with npm:
 npm install -D @ontoapp/screenproof
 ```
 
-Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`react`, `react-native`, `effect`, `eslint`, `@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`) are optional peer dependencies. Install only the ones your project uses.
+Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Framework and solver packages (`react`, `react-native`, `effect`, `eslint`, `@ontoapp/bayleaf`, `typescript`, `@anomaly/tear`) are optional peer dependencies. Install only the ones you use.
 
 ## Quick start
 
-Run Screenproof directly on an existing codebase without a config file:
-
 ```sh
-# Check source files for UI bugs
+# Check source files without a config file
 bunx screenproof check src/
 
-# Crawl a running dev server for live layout, contrast, occlusion, and focus bugs
-bunx screenproof crawl http://localhost:3000
+# Crawl a running dev server for geometry, focus, reflow, CLS, headers, and jank
+bunx screenproof crawl http://127.0.0.1:3000
 
-# Formally verify pure UI state machines with Bayleaf and Z3
+# Prove pure UI state machines with Bayleaf and Z3
 bunx screenproof prove src/
 
-# Fuzz a UI machine with random message sequences
+# Fuzz a UI machine with deterministic seeds
 bunx screenproof fuzz src/machine.ts
 
-# Create a screenproof.config.json file
-bunx screenproof init
+# Check your environment (runtime, Z3, Bayleaf, TypeScript, browser binaries, config)
+bunx screenproof doctor
 ```
 
 With npm, replace `bunx` with `npx`.
 
+Default `pretty` output shows source code frames, underlined spans, counterexample traces, a collapsed proof count, and timing:
+
+```text
+src/components/EffectLoop.buggy.tsx
+  error [react/effect-termination]:4 Effect updates dependency "count" unconditionally, creating a non-terminating re-render cycle (count -> count).
+    3 │   useEffect(() => {
+  > 4 │     setCount(count + 1)
+      │     ^~~~~~~~~~~~~~~~~~~
+    5 │   }, [count])
+    ┌─ trace
+    │ counterexample: k=8: count=0 -> count=1 -> count=2 -> count=3 -> count=4 -> count=5 -> count=6 -> count=7
+    └─
+    help: Remove self-updating dependencies from `useEffect` or derive the state during render instead.
+
+src/components/Poller.buggy.tsx
+  error [react/strict-mode-idempotency]:3 Effect acquires subscriptions (window.addEventListener) without matching teardown; StrictMode double-mount leaks duplicate resources.
+    2 │   useEffect(() => {
+  > 3 │     window.addEventListener("resize", () => {})
+      │     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    4 │     setInterval(() => {}, 1000)
+    ┌─ trace
+    │ counterexample: StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=window.addEventListener x2
+    └─
+    help: Return a cleanup function from `useEffect` that removes listeners, timers, or subscriptions registered inside.
+
+Proved: 3 claim(s) (run with --verbose to list)
+10 error(s), 1 warning(s), 3 proved across 6 file(s) in 0.67s
+```
+
 ### Pair with ESLint or Oxlint
 
-Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` alone does **not** run Screenproof's full formal verification engines — it adds fast, syntax-level checks inside your editor and linter, while `screenproof check`, `screenproof prove`, and `screenproof crawl` run the solver, model-checking, automata, data-flow, and browser engines.
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`. Installing `@ontoapp/screenproof/eslint` does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`; it adds fast syntax-level checks in your editor and linter while the CLI runs the solver, model-checking, automata, data-flow, and browser engines.
 
 ```ts
 import { withScreenproof } from "@ontoapp/screenproof/eslint"
 
 export default withScreenproof({
-  // your existing ESLint 9 flat config or Oxlint config
+  // your existing Oxlint config
 })
 ```
 
-See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for preset options.
+See [ESLint and Oxlint](./docs/eslint-and-oxlint.md) for ESLint 9 flat configs, Oxlint presets, and peer requirements.
 
 ## How formal verification of UI works
 
-Linters inspect one syntax pattern at a time. Unit and E2E tests check a handful of click paths, viewport widths, and timings. Real frontend failures hide in the combinations tests miss: a 347px viewport where a sticky bar hides a focused button, an `event.origin` regex fooled by `https://app.example.evil.com`, an async fetch resolving after unmount, or a modal focus loop with no Escape path.
+Linters inspect one syntax pattern at a time. Unit and E2E tests check a small sample of paths, viewports, and timings. Screenproof extracts a model from your TypeScript/TSX ASTs, reducers, routes, CSS, locale catalogs, and optional JSON specs, checks every reachable state or range inside that model, and emits a concrete counterexample when a property fails.
 
-Formal verification extracts a mathematical model from your code, checks **every** reachable state, input, or numeric range inside that model, and returns a concrete counterexample (a failing input, state trace, spoofed origin, or viewport width) when a property breaks:
+Every claim in a `VerificationReceipt` carries an exact proof level (and `inconclusive` appears as a finding severity when a solver times out, is missing, or hits a cap):
 
-1. **Extract a model** from TypeScript/TSX ASTs, reducers, routes, CSS tokens/keyframes, locale catalogs, and optional JSON specs.
-2. **Verify every modeled case** using the right mathematical engine for the property.
-3. **Return a proof or counterexample** recorded in a `VerificationReceipt` with an exact [proof level](./docs/proof-levels.md).
+| Level                   | What it guarantees                                                                   | What it does not cover                                               |
+| ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| `smt-proved`            | Holds for all inputs in the modeled subset, verified by Bayleaf or Z3                | Unmodeled code, native browser rendering, external APIs              |
+| `interval-proved`       | Numeric bounds hold over full intervals (contrast, touch targets, viewport ranges)   | Rendered pixels outside the supplied snapshot or CSS model           |
+| `model-checked`         | Holds across every reachable state in the modeled statechart, graph, or protocol     | States or transitions omitted from the model                         |
+| `bounded-model-checked` | Holds up to the configured step, depth, or interleaving bound                        | Failures needing longer sequences or more concurrent events          |
+| `static-ir-proved`      | Verified structurally over parsed AST, HIR, or ViewIR                                | Dynamic behavior hidden behind runtime indirection or remote imports |
+| `ast-pattern`           | Matched a concrete syntax pattern in source, HTML, or JSX (for example JSX audits)   | Full data-flow or semantic equivalence                               |
+| `property-checked`      | No failure found across the reported fuzz `runs` and `seed`                          | Unsampled message sequences or states                                |
+| `certifying-runtime`    | The executed output passed a runtime predicate check                                 | Unexecuted inputs or branches                                        |
+| `runtime-monitored`     | Observed dispatches preserved `invariant` at runtime                                 | Transitions that did not execute                                     |
+| `oracle-checked`        | Inspected live DOM snapshots or browser telemetry passed the oracle check            | Unvisited routes, dynamic states, or unseen viewport sizes           |
+| `inconclusive` (status) | Finding severity emitted when a solver is missing, times out, or hits a resource cap | Not a pass; fails with exit code `3` when `--strict` is set          |
 
-| UI problem                            | Technique                                    | What it proves                                                                                          |
-| ------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| State invariants & migrations         | SMT / Dafny solving (Bayleaf + Z3)           | Every `update(state, msg)` keeps your invariant true; storage `up`/`down` migrations round-trip         |
-| Flows, routes, focus & protocols      | Exhaustive model checking (BFS, Tarjan SCC)  | No unreachable screens, dead ends, focus traps, shadowed routes, or protocol deadlocks                  |
-| `postMessage`, retries & timers       | Finite & timed automata (NFA→DFA, DBM zones) | `event.origin` guards block spoofed origins; retries and debounces meet bounds without Zeno loops       |
-| Contrast, opacity & responsive bounds | Interval arithmetic & `QF_LRA`               | Contrast ratios, clickjacking opacity, and layout bounds hold across full intervals and viewport widths |
-| Taint, XSS, oCap & React effects      | Inter-procedural static analysis             | PII stays out of logs/URLs, HTML sinks require sanitization, globals stay confined, hooks stay safe     |
+Static proofs do not execute Blink, WebKit, or Gecko layout engines, remote APIs, or product copy. Every receipt lists those gaps in `receipt.trustBoundary`. Pair `screenproof check` and `screenproof prove` with `screenproof crawl` for live browser pixels and telemetry. See [Proof levels](./docs/proof-levels.md) and [Deep verification](./docs/deep-verification.md).
 
-### What formal verification cannot prove
+## Common recipes
 
-Static proofs do not execute Blink, WebKit, or Gecko's CSS layout engine, inspect remote third-party APIs, or judge whether product copy is deceptive. Every Screenproof run reports those gaps in `receipt.trustBoundary`. Pair `screenproof check` and `screenproof prove` with `screenproof crawl` (real rendered pixels and DOM geometry) and `@ontoapp/screenproof/eslint` (instant editor squiggles).
+### Check environment readiness
 
-### Multi-file proofs beyond linters
+```sh
+bunx screenproof doctor
+bunx screenproof doctor --json
+```
 
-On standard, strict, and full profiles, Screenproof also runs five deep verification suites that extract models straight from your TypeScript, TSX, and CSS:
+Reports runtime version, `z3`, `bayleaf`, `typescript`, Chromium / `blood-browser`, and local config status.
 
-- **Cross-component React lifecycle (`@ontoapp/screenproof/verify`)**: infinite parent/child effect ping-pong loops across props/callbacks/Context/Zustand, bottom-up `useLayoutEffect` ref-read races, missing `key={id}` state leaks across multi-level component trees, external-store tearing under `startTransition`, `useOptimistic` rollback clobbering, and `use(promise)` Suspense livelocks.
-- **Async races, caches, and browser event loops**: TanStack Query/SWR prefix-key invalidation gaps and `onError` snapshot rollbacks that erase concurrent mutations, `blur` unmounting `onClick` targets, pre-commit double submits, `createPortal` synthetic bubbling, Shadow DOM `e.target` retargeting, unguarded IME input rewrites, stale async overwrites, premature `finally` spinner clears, IndexedDB auto-commit across non-IDB `await`s, and Service Worker `skipWaiting()` chunk skew.
-- **Hyperproperty security and boundaries**: tenant-switch and logout state-purge leaks across stores/caches/in-flight requests, RSC `revalidateTag` completeness gaps and unauthenticated `"use server"` mutations, OAuth/PKCE/WebAuthn protocol flaws (Login CSRF, IdP mix-up, popup hijack), and SSR over-fetches before client-only auth guards.
-- **Symbolic CSS, browser resources, billing, and form refinement**: stacking-context occlusion and `overflow: hidden` clipping solved over continuous `(vw, vh, fontScale)`, resource leaks across `await`-throw paths and Transferable use-after-detach, negative totals / display-vs-payload TOCTOU / regenerated idempotency keys, and Zod/JSON-Schema edit round-trip loss (`null` coerced to `""`).
-- **Browser jank and CEGAR**: loop-carried forced synchronous reflow (`DirtyLayout` CFG typestate), non-compositor layout animations, Z3 `QF_LRA` worst-case frame-budget thresholds (`N*` items past `16.67ms`), live CDP `auditPageJank`, and `confirmWitnessInBrowser` to replay static counterexamples on real pixels.
+### Upload SARIF to GitHub Code Scanning
 
-## What bugs it can find
+```sh
+bunx screenproof check src/ --format sarif > screenproof.sarif
+```
 
-### React and rendering
+See [CI and release](./docs/ci-and-release.md) for the reusable action, GitHub annotations (`--format github`), and upload workflow.
 
-- Batched state updates that overwrite each other (`setCount(count + 1)` instead of `setCount(c => c + 1)`)
-- Async `useEffect` callbacks that update state after unmount
-- Missing or broken cleanup when StrictMode double-mounts an effect
-- Effects that trigger themselves in an infinite loop
-- `useRef.current` reads or writes during render
-- `useSyncExternalStore` snapshots that return new object references on every read
-- Unstable list keys and missing Context providers
-- SSR/CSR hydration mismatches and invalid HTML nesting
-- Cyclic or glitchy reactive signal graphs
+### Adopt incrementally with a baseline
 
-### Navigation, focus, and user flows
+```sh
+# Record existing findings once
+bunx screenproof check src/ --update-baseline screenproof.baseline.json
 
-- Unreachable screens, dead-end flows, and error states with no exit or retry path
-- Keyboard focus traps inside modals and lost focus after an active element unmounts
-- Shadowed routes, broken route round-trips, and missing auth guards
-- Conflicting async races across HTTP responses, WebSocket messages, timers, and browser tabs
-- Async session protocol deadlocks and orphaned messages
-- Timing bugs in debounces, timeouts, and polling loops
-- Behavior differences between web and mobile versions of the same flow
+# Suppress baselined fingerprints and fail only on new findings
+bunx screenproof check src/ --baseline screenproof.baseline.json
+```
 
-### Layout, mobile, and localization
+### Scope checks to changed or staged files
 
-- Overlapping or clipped elements and horizontal overflow across viewport sizes
-- Controls covered by sticky headers, footers, or overlays
-- Mobile touch targets smaller than `44pt` on iOS or `48dp` on Android
-- Safe-area and keyboard occlusion issues on Expo and React Native
-- Missing locale keys, broken CLDR plural rules, mismatched `{placeholders}`, and unsafe BiDi overrides
+```sh
+# Modified relative to HEAD (good for PR loops)
+bunx screenproof check . --changed
 
-### Security and state integrity
+# Staged files in the git index (good for pre-commit hooks)
+bunx screenproof check . --staged
 
-- Unsanitized HTML sinks and `javascript:` URLs
-- `postMessage` handlers that don't check `event.origin`
-- `iframe` sandboxes combining `allow-scripts` and `allow-same-origin`
-- Prototype pollution and DOM clobbering patterns
-- Lossy `localStorage` or IndexedDB schema migrations that fail round-trip checks
-- Broken undo/redo, optimistic rollback, filter/sort/pagination conservation, or floating-point currency math
-- Unchecked partial JSON shapes during streaming and SSE responses that ignore aborts
+# Filter by rule ID glob or substring
+bunx screenproof check src/ --rule 'react/*' --rule 'deep/security/*'
+```
 
-## Policies
+### Preview and apply safe auto-fixes
 
-Screenproof splits rules into two groups:
+```sh
+bunx screenproof check src/ --fix --dry-run
+bunx screenproof check src/ --fix
+```
 
-- **Default (`recommended`)**: universal correctness bugs enabled by default (`core` and `react`).
-- **Opt-in policies**: stricter rules you enable explicitly (`a11yStrict`, `securityStrict`, `compliance`, `agentic`, and `performance`).
+### Configure with `$schema` and file `overrides`
 
-Enable policy presets and turn individual rules `"off"`, `"warn"`, or `"error"` in `screenproof.config.json`:
+Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) with `bunx screenproof init`:
 
 ```json
 {
+  "$schema": "https://onto.space/schemas/screenproof.config.schema.json",
   "extends": ["recommended", "a11yStrict", "securityStrict"],
   "rules": {
-    "a11y/motion-flash": "warn",
-    "react/ref-purity": "off"
+    "a11y/motion-flash": "warn"
+  },
+  "overrides": [
+    {
+      "files": ["src/legacy/**"],
+      "rules": {
+        "react/ref-purity": "off"
+      }
+    }
+  ],
+  "ignore": ["**/generated/**"],
+  "engines": {
+    "z3TimeoutMs": 5000,
+    "maxStates": 50000,
+    "maxZones": 10000,
+    "browserEngine": "auto"
   }
 }
 ```
 
-You can also write custom rules with `definePlugin` and `defineRule`. See [Config and presets](./docs/config-and-presets.md) and [Plugins and rules](./docs/plugins-and-rules.md).
+See [Config and presets](./docs/config-and-presets.md).
 
-### Preset summary
+### Run build-time checks in Vite, Next.js, or Expo
 
-| Preset           | Enabled by default | Focus                                                      |
-| ---------------- | ------------------ | ---------------------------------------------------------- |
-| `recommended`    | Yes                | Core correctness and React rules                           |
-| `a11yStrict`     | No                 | Contrast, zoom reflow, focus clearance, motion, RTL        |
-| `securityStrict` | No                 | Clickjacking, PII taint, headers, Trusted Types, CSS exfil |
-| `compliance`     | No                 | Consent symmetry, pricing transparency, legal field sizing |
-| `agentic`        | No                 | AI tool-call boundaries, approval binding, grounding       |
-| `performance`    | No                 | Layout shift, streaming stability, DOM size budgets        |
-| `all`            | No                 | Turns on every built-in pack                               |
+`@ontoapp/screenproof/bundler` adds build-time verification hooks that do not inject runtime overlays:
 
-### Core rules (`recommended`)
+```ts
+// vite.config.ts
+import { defineConfig } from "vite"
+import { viteScreenproof } from "@ontoapp/screenproof/bundler"
 
-| Rule                        | Default | What it checks                                                                           |
-| --------------------------- | ------- | ---------------------------------------------------------------------------------------- |
-| `core/statechart`           | `error` | Unreachable states, ambiguous transitions, dead ends, and unrecoverable error states     |
-| `core/layout-overlap`       | `error` | Overlapping boxes and elements escaping container bounds                                 |
-| `core/view-soundness`       | `error` | Views that miss reachable states or reference impossible states                          |
-| `core/focus-trap`           | `error` | Keyboard traps, missing focus restoration, and focus lost on unmount                     |
-| `core/algebra-laws`         | `error` | Idempotence, undo/redo, CRDT merge, collection filter/sort/page, and currency math laws  |
-| `core/session-types`        | `error` | Deadlocks, orphaned messages, and role mismatches in client/server protocols             |
-| `core/routing`              | `error` | Duplicate or shadowed routes, round-trip parsing, and auth guard coverage                |
-| `core/i18n-cldr`            | `error` | Missing translation keys, CLDR plurals, placeholder parity, raw HTML, and BiDi overrides |
-| `core/timing-dbm`           | `error` | Deadlocks and missed deadlines in timed transitions like debounces and retries           |
-| `core/plasticity`           | `error` | Behavioral parity across web and mobile versions of the same flow                        |
-| `core/postmessage-sandbox`  | `error` | Missing `event.origin` checks, unsafe `iframe` sandboxes, and OAuth redirect flaws       |
-| `core/proto-clobber`        | `error` | Prototype pollution writes and DOM clobbering globals                                    |
-| `core/sanitizer-safety`     | `error` | HTML and URL sinks reached without passing through a sanitizer                           |
-| `core/hydration-proof`      | `error` | SSR/CSR hydration mismatches and invalid HTML element nesting                            |
-| `core/signal-proof`         | `error` | Dependency cycles, update glitches, and side effects inside computed signals             |
-| `core/streaming-crash-free` | `error` | Unsafe access to partial streamed JSON and SSE aborts that keep mutating state           |
-| `core/storage-lenses`       | `error` | Round-trip failures in `localStorage` and IndexedDB schema migrations                    |
+export default defineConfig({
+  plugins: [viteScreenproof({ skipSmt: true })],
+})
+```
 
-### React rules (`recommended`)
+See [Bundler integration](./docs/bundler.md) for `viteScreenproof`, `nextScreenproof`, and `withExpoScreenproof`.
 
-| Rule                                  | Default | What it checks                                                               |
-| ------------------------------------- | ------- | ---------------------------------------------------------------------------- |
-| `react/lost-updates`                  | `error` | Batched `setState` calls that read stale state instead of using an updater   |
-| `react/async-unmount-race`            | `error` | Async `useEffect` callbacks that update state without unmount or abort guard |
-| `react/strict-mode-idempotency`       | `error` | Effect setups that leak timers, listeners, or subscriptions on double-mount  |
-| `react/effect-termination`            | `error` | `useEffect` hooks that trigger their own dependencies in a loop              |
-| `react/ref-purity`                    | `warn`  | Reading or mutating `useRef.current` directly during render                  |
-| `react/sync-external-store-stability` | `error` | Unstable `useSyncExternalStore` snapshots and missing SSR snapshot functions |
-| `react/provider-key-composition`      | `error` | Unstable list keys and components missing required Context providers         |
+## Presets
 
-### Accessibility policy (`a11yStrict`)
+Screenproof enables `recommended` by default and keeps stricter policy packs opt-in:
 
-| Rule                        | Default | What it checks                                                                 |
-| --------------------------- | ------- | ------------------------------------------------------------------------------ |
-| `a11y/text-expansion`       | `error` | Clipping or overflow when translated text expands by 40%                       |
-| `a11y/reflow`               | `error` | Horizontal scroll or broken layout at 320px width and 400% zoom                |
-| `a11y/focus-not-obscured`   | `error` | Focused controls hidden behind sticky headers, footers, or floating bars       |
-| `a11y/contrast`             | `error` | WCAG 2.1/2.2 contrast (default), opt-in APCA, and color-only status indicators |
-| `a11y/reading-flow`         | `error` | Mismatches between visual reading order, DOM order, and keyboard tab order     |
-| `a11y/aria-live-anti-storm` | `error` | Unmounted live regions and rapid repeated announcements that flood readers     |
-| `a11y/motion-flash`         | `error` | Flashes above 3 Hz and animations that ignore `prefers-reduced-motion`         |
-| `a11y/rtl-bidi`             | `error` | Directional CSS properties that break mirroring under `dir="rtl"`              |
+| Preset           | Default | Focus                                                      |
+| ---------------- | ------- | ---------------------------------------------------------- |
+| `recommended`    | On      | Core correctness and React rules (17 core + 7 React)       |
+| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion  |
+| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS |
+| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text   |
+| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege, grounding   |
+| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality         |
+| `all`            | Off     | Enables all 50 built-in plugin rules                       |
 
-### Security policy (`securityStrict`)
-
-| Rule                              | Default | What it checks                                                                 |
-| --------------------------------- | ------- | ------------------------------------------------------------------------------ |
-| `security/incontext-clickjacking` | `error` | Transparent overlays and click targets vulnerable to clickjacking              |
-| `security/pii-taint`              | `error` | PII or secrets flowing into logs, URLs, analytics, or unguarded storage        |
-| `security/xs-leak-headers`        | `error` | Missing `COOP`, `CORP`, `frame-ancestors`, or `nosniff` response headers       |
-| `security/trusted-types`          | `error` | Missing Trusted Types CSP directives and raw DOM injection sinks               |
-| `security/ocap`                   | `error` | Untrusted modules accessing ambient browser globals like `fetch` or `document` |
-| `security/css-exfil`              | `error` | CSS attribute selectors paired with external `url()` or `@import` calls        |
-
-### Compliance policy (`compliance`)
-
-| Rule                                     | Default | What it checks                                                                  |
-| ---------------------------------------- | ------- | ------------------------------------------------------------------------------- |
-| `compliance/consent-cancel-symmetry`     | `error` | Cancellation or opt-out paths that take more steps than signup or consent       |
-| `compliance/prominence-parity`           | `error` | Accept buttons made more prominent in size or contrast than reject buttons      |
-| `compliance/pre-consent-silence`         | `error` | Tracking requests or non-essential cookies fired before the user grants consent |
-| `compliance/zero-drip-pricing`           | `error` | Mandatory fees added late in checkout instead of shown upfront                  |
-| `compliance/critical-field-non-clipping` | `error` | Prices, fees, legal terms, or consent text clipped or truncated on screen       |
-
-### Agentic UI policy (`agentic`)
-
-| Rule                          | Default | What it checks                                                               |
-| ----------------------------- | ------- | ---------------------------------------------------------------------------- |
-| `agentic/dual-lattice-ifc`    | `error` | Untrusted model or tool output flowing directly into sensitive actions       |
-| `agentic/hitl-toctou`         | `error` | Approved tool calls whose arguments change between approval and execution    |
-| `agentic/monotonic-privilege` | `error` | Agent flows that gain permissions without an explicit user grant             |
-| `agentic/citation-grounding`  | `error` | Claims or citations shown to users without matching retrieved source records |
-
-### Performance policy (`performance`)
-
-| Rule                                 | Default | What it checks                                                          |
-| ------------------------------------ | ------- | ----------------------------------------------------------------------- |
-| `performance/cls-zero`               | `error` | Layout shifts and images or embeds without explicit width and height    |
-| `performance/streaming-monotonicity` | `error` | Streamed output that reorders or removes previously rendered items      |
-| `performance/dom-cardinality`        | `error` | Unvirtualized lists and nested render loops that blow up DOM node count |
+In addition to the 50 plugin rules, `screenproof rules --profile all` lists all 167 catalog IDs including `jsx-audit`, `deep/*`, `effect/*`, `prove/*`, and `browser/*`.
 
 ## Docs
 
 - [Getting started](./docs/getting-started.md)
+- [Deep verification](./docs/deep-verification.md)
+- [Bundler integration](./docs/bundler.md)
 - [Config and presets](./docs/config-and-presets.md)
 - [Plugins and rules](./docs/plugins-and-rules.md)
 - [CLI reference](./docs/cli-reference.md)

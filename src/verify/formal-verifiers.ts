@@ -2,17 +2,18 @@
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { verifyAgentUiSource } from "./agent-ui/index"
+import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
 import { verifyCrossOrigin } from "./cross-origin/index"
 import { isUiMachineSource } from "./harness"
-import { loadTypeScript } from "./hir"
-import { verifyHydration } from "./hydration/index"
+import { hasSsrCues, verifyHydration } from "./hydration/index"
 import { verifyStorageLensMigration } from "./lens/index"
 import { verifyOcapConfinement } from "./ocap/index"
 import { runPool } from "./pool"
 import { verifyProtoClobber } from "./proto-clobber/index"
 import { verifyReactComponent } from "./react/index"
+import type { ReactFindingCode } from "./react/types"
 import { verifyRenderCostSource } from "./render-cost/index"
 import { verifySanitizerDominance } from "./sanitizer/index"
 import { verifySignalSource } from "./signals/index"
@@ -36,34 +37,31 @@ export interface FormalAuditOptions {
   /** Optional relative-file filter (e.g. from `--since <ref>`) restricting per-file reports while keeping full module graph. */
   readonly onlyFiles?: ReadonlySet<string>
   /** Optional shared AST cache across formal, auto-extract, and deep auditors. */
-  readonly astCache?: Map<string, import("typescript").SourceFile>
+  readonly astCache?: SharedAstCache
 }
 
-const isCodeRel = (f: string): boolean => /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(f) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)
-const isTsxRel = (f: string): boolean => /\.(?:tsx|jsx)$/.test(f) && !/\.(?:test|spec)\.[jt]sx$/.test(f)
-
-const REACT_CODE_TO_RULE: Readonly<Record<string, string>> = {
+const REACT_CODE_TO_RULE: Readonly<Record<ReactFindingCode, string>> = {
+  "hook-slot-conditional": "react/hook-order",
+  "hook-slot-aliased-conditional": "react/hook-order",
+  "opaque-hook-unmodeled": "react/hook-order",
   "batched-lost-update": "react/lost-updates",
-  "async-unmount-race": "react/async-unmount-race",
-  "strict-mode-missing-cleanup": "react/strict-mode-idempotency",
-  "effect-infinite-loop": "react/effect-termination",
-  "effect-unstable-cycle": "react/effect-termination",
-  "use-ref-render-mutation": "react/ref-purity",
-  "use-sync-external-store-unstable-snapshot": "react/sync-external-store-stability",
-  "use-sync-external-store-missing-ssr-snapshot": "react/sync-external-store-stability",
-  "missing-context-provider": "react/provider-key-composition",
-  "list-key-index": "react/provider-key-composition",
-  "list-key-missing": "react/provider-key-composition",
   "missing-effect-dep": "react/effect-termination",
-  "unstable-effect-dep": "react/effect-termination",
-  "conditional-hook": "react/provider-key-composition",
-  "hook-in-loop": "react/provider-key-composition",
+  "async-unmount-race": "react/async-unmount-race",
+  "strictmode-resource-leak": "react/strict-mode-idempotency",
+  "effect-infinite-loop": "react/effect-termination",
+  "effect-cycle-unresolved": "react/effect-termination",
+  "use-ref-render-mutation": "react/ref-purity",
+  "sync-store-unstable-snapshot": "react/sync-external-store-stability",
+  "sync-store-opaque-selector": "react/sync-external-store-stability",
+  "missing-context-provider": "react/provider-key-composition",
+  "unstable-list-key": "react/provider-key-composition",
+  "dynamic-tree-boundary": "react/provider-key-composition",
 }
 
 const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
-const mapSeverity = (sev: "error" | "warn" | "warning" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
-  sev === "warn" || sev === "warning" ? "warning" : sev === "inconclusive" ? "inconclusive" : "error"
+const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
+  sev === "warn" || sev === "warning" || sev === "info" ? "warning" : sev === "inconclusive" ? "inconclusive" : "error"
 
 const hasReactSignal = (code: string): boolean =>
   code.includes("useState") ||
@@ -136,35 +134,38 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
     if (isTsxRel(rel)) tsxFiles.push({ path: rel, code })
   }
 
-  const getAst = (rel: string, code: string): import("typescript").SourceFile => {
-    const existing = astCache.get(rel)
-    if (existing !== undefined) return existing
-    const kind = rel.endsWith(".tsx") || rel.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-    const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.ES2024, true, kind)
-    astCache.set(rel, sf)
-    return sf
-  }
+  const getAst = (rel: string, code: string): import("typescript").SourceFile => getCachedAst(ts, astCache, rel, code)
 
   // 1. P11 Deep React AST/HIR verification
   const reactRulesActive = [...enabledRuleIds].some((id) => id.startsWith("react/"))
   if (reactRulesActive && tsxFiles.length > 0) {
     const candidates = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasReactSignal(f.code))
     let reactChecked = 0
+    let reactHasOpaque = false
     for (const f of candidates) {
       const report = await verifyReactComponent(f.code, {
         fileName: f.path,
         sourceFile: getAst(f.path, f.code),
+        skipSmt: opts.skipSmt === true,
         ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       })
       reactChecked += 1
       for (const finding of report.findings) {
-        if (finding.code === "opaque-hook-unmodeled") continue
-        const mappedRule = REACT_CODE_TO_RULE[finding.code] ?? "react/provider-key-composition"
-        if (!enabledRuleIds.has(mappedRule)) continue
+        if (finding.code === "opaque-hook-unmodeled") {
+          reactHasOpaque = true
+          trustBoundary.push({
+            surface: `react:${f.path}:${finding.line}`,
+            reason: finding.message,
+            mitigation: "Provide hookSummaries or verify behavior with browser checks.",
+          })
+          continue
+        }
+        const mappedRule = REACT_CODE_TO_RULE[finding.code]
+        if (!enabledRuleIds.has(mappedRule) && !(mappedRule === "react/hook-order" && reactRulesActive)) continue
         findings.push({
           severity: mapSeverity(finding.severity),
           code: mappedRule,
-          location: `${f.path}:${finding.line ?? 1}`,
+          location: `${f.path}:${finding.line}`,
           message: finding.message,
           level: report.proofLevel,
           ...(finding.counterexample !== undefined ? { counterexample: finding.counterexample } : {}),
@@ -179,12 +180,14 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         "react/effect-termination",
         "react/ref-purity",
         "react/sync-external-store-stability",
+        "react/provider-key-composition",
       ]) {
         if (enabledRuleIds.has(r)) {
           coveredRuleIds.add(r)
-          const hasErr = findings.some((d) => d.code === r && d.severity === "error")
-          if (!hasErr)
+          const hasAnyFinding = findings.some((d) => d.code === r)
+          if (!hasAnyFinding && !reactHasOpaque) {
             proved.push({ subject: r, property: `Deep React AST analysis (${reactChecked} file(s))`, level: "static-ir-proved", detail: "Verified via src/verify/react." })
+          }
         }
       }
     }
@@ -206,7 +209,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
           ...(f.witness !== undefined ? { counterexample: `Spoofable origin: ${f.witness}` } : {}),
         })
       }
-      if (report.ok && !report.inconclusive) {
+      if (report.ok && !report.inconclusive && report.findings.length === 0) {
         proved.push({
           subject: "core/postmessage-sandbox",
           property: `Origin-guard NFA->DFA verification (${coFiles.length} file(s))`,
@@ -221,7 +224,15 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   if (enabledRuleIds.has("core/proto-clobber")) {
     const pcFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && (f.code.includes("__proto__") || f.code.includes("Object.assign") || /\]\s*=[^=]/.test(f.code)))
     if (pcFiles.length > 0) {
-      const report = await verifyProtoClobber(pcFiles, { useSmt: opts.skipSmt !== true })
+      const report = await verifyProtoClobber(
+        pcFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+        {
+          useSmt: opts.skipSmt !== true,
+          skipSmt: opts.skipSmt === true,
+          astCache,
+          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+        }
+      )
       coveredRuleIds.add("core/proto-clobber")
       for (const f of report.findings) {
         findings.push({
@@ -232,7 +243,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
           level: report.proofLevel,
         })
       }
-      if (report.ok) {
+      if (report.ok && !report.inconclusive && report.findings.length === 0) {
         proved.push({
           subject: "core/proto-clobber",
           property: `CFG guard dominance (${pcFiles.length} file(s))`,
@@ -247,14 +258,17 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   if (enabledRuleIds.has("core/sanitizer-safety") || enabledRuleIds.has("security/trusted-types")) {
     const sanFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasSanitizerCue(f.code))
     if (sanFiles.length > 0) {
-      const report = await verifySanitizerDominance(sanFiles)
+      const report = await verifySanitizerDominance(
+        sanFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+        { astCache }
+      )
       if (enabledRuleIds.has("core/sanitizer-safety")) coveredRuleIds.add("core/sanitizer-safety")
       for (const f of report.findings) {
         const targetRule = f.code.includes("trusted-type") && enabledRuleIds.has("security/trusted-types") ? "security/trusted-types" : "core/sanitizer-safety"
         if (!enabledRuleIds.has(targetRule)) continue
         findings.push({ severity: mapSeverity(f.severity), code: targetRule, location: f.location, message: f.message, level: report.proofLevel })
       }
-      if (report.ok && enabledRuleIds.has("core/sanitizer-safety")) {
+      if (report.ok && report.findings.length === 0 && enabledRuleIds.has("core/sanitizer-safety")) {
         proved.push({
           subject: "core/sanitizer-safety",
           property: `Sanitizer dominance & anti-mXSS (${sanFiles.length} file(s))`,
@@ -267,14 +281,17 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
 
   // 5. P19 Inter-procedural PII taint lattice
   if (enabledRuleIds.has("security/pii-taint") && codeFiles.length > 0) {
-    const report = await verifyTaintHygiene(codeFiles)
+    const report = await verifyTaintHygiene(
+      codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+      { astCache }
+    )
     coveredRuleIds.add("security/pii-taint")
     for (const f of report.findings) {
       const filePart = f.location.split(":")[0] ?? ""
       if (!shouldIncludeFile(filePart, onlyFiles)) continue
       findings.push({ severity: mapSeverity(f.severity), code: "security/pii-taint", location: f.location, message: f.message, level: report.proofLevel })
     }
-    if (report.ok) {
+    if (report.ok && report.findings.length === 0) {
       proved.push({
         subject: "security/pii-taint",
         property: `Inter-procedural taint lattice (${codeFiles.length} file(s))`,
@@ -288,9 +305,9 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   if (enabledRuleIds.has("security/ocap") && codeFiles.length > 0) {
     const entry = codeFiles.find((f) => /^(?:src\/)?(?:main|index)\.[tj]sx?$/.test(f.path))?.path ?? codeFiles[0]!.path
     const report = await verifyOcapConfinement(
-      codeFiles.map((f) => ({ path: f.path, code: f.code })),
+      codeFiles.map((f) => ({ path: f.path, code: f.code, sourceFile: getAst(f.path, f.code) })),
       entry,
-      { allowed: [] }
+      { allowed: [], astCache }
     )
     coveredRuleIds.add("security/ocap")
     for (const f of report.findings) {
@@ -308,18 +325,27 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
 
   // 7. P28 Hydration determinism (honest static-ir-proved)
   if (enabledRuleIds.has("core/hydration-proof") && tsxFiles.length > 0) {
+    const projectHasSsr = codeFiles.some((f) => hasSsrCues(f.code))
     const hydFiles = tsxFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasHydrationCue(f.code))
     if (hydFiles.length > 0) {
       coveredRuleIds.add("core/hydration-proof")
       let hydOk = true
+      let hydCount = 0
       for (const f of hydFiles) {
-        const report = await verifyHydration(f.code, { fileName: f.path, flagUnknownExternalCalls: false })
+        const report = await verifyHydration(f.code, {
+          fileName: f.path,
+          sourceFile: getAst(f.path, f.code),
+          flagUnknownExternalCalls: false,
+          checkSsrDrift: projectHasSsr || hasSsrCues(f.code),
+          skipSmt: opts.skipSmt === true,
+        })
         if (!report.ok) hydOk = false
+        hydCount += report.findings.length
         for (const h of report.findings) {
           findings.push({ severity: mapSeverity(h.severity), code: "core/hydration-proof", location: `${f.path}:${h.line ?? 1}`, message: h.message, level: report.proofLevel })
         }
       }
-      if (hydOk) {
+      if (hydOk && hydCount === 0) {
         proved.push({
           subject: "core/hydration-proof",
           property: `SSR/CSR hydration determinism (${hydFiles.length} file(s))`,
@@ -336,9 +362,11 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
     if (sigFiles.length > 0) {
       coveredRuleIds.add("core/signal-proof")
       let allOk = true
+      let sigCount = 0
       for (const f of sigFiles) {
-        const { report } = await verifySignalSource(f.code, { fileName: f.path })
+        const { report } = await verifySignalSource(f.code, { fileName: f.path, sourceFile: getAst(f.path, f.code) })
         if (!report.ok) allOk = false
+        sigCount += report.findings.length
         for (const sf of report.findings) {
           findings.push({
             severity: mapSeverity(sf.severity),
@@ -349,7 +377,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
           })
         }
       }
-      if (allOk) {
+      if (allOk && sigCount === 0) {
         proved.push({
           subject: "core/signal-proof",
           property: `Signal graph acyclicity & purity (${sigFiles.length} file(s))`,
@@ -366,7 +394,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
     if (rcFiles.length > 0) {
       coveredRuleIds.add("performance/dom-cardinality")
       for (const f of rcFiles) {
-        const report = await verifyRenderCostSource(f.code, { fileName: f.path })
+        const report = await verifyRenderCostSource(f.code, { fileName: f.path, sourceFile: getAst(f.path, f.code) })
         for (const rf of report.findings) {
           findings.push({
             severity: mapSeverity(rf.severity === "error" ? "warn" : rf.severity),
@@ -384,7 +412,10 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   if ([...enabledRuleIds].some((id) => id.startsWith("agentic/"))) {
     const agentFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles))
     if (agentFiles.length > 0) {
-      const report = await verifyAgentUiSource(agentFiles)
+      const report = await verifyAgentUiSource(
+        agentFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+        { astCache }
+      )
       if (report.extractedApprovals > 0 || report.extractedExecutions > 0 || report.findings.length > 0) {
         for (const f of report.findings) {
           const ruleId = f.code.includes("privilege")
@@ -447,7 +478,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         for (const lf of report.findings) {
           findings.push({ severity: mapSeverity(lf.severity), code: "core/storage-lenses", location: f.path, message: lf.message, level: report.proofLevel })
         }
-        if (report.ok) {
+        if (report.ok && report.findings.length === 0) {
           proved.push({
             subject: `core/storage-lenses:${f.path}`,
             property: "Bidirectional migration round-trip",

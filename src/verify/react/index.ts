@@ -39,6 +39,7 @@ const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVe
     ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.skipSmt !== undefined ? { skipSmt: opts.skipSmt } : {}),
   })
   findings.push(...batchRes.findings)
   receipts.push(...batchRes.receipts)
@@ -49,6 +50,7 @@ const verifyLoweredComponent = async (comp: LoweredReactComponent, opts: ReactVe
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ...(opts.maxBmcDepth !== undefined ? { maxBmcDepth: opts.maxBmcDepth } : {}),
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.skipSmt !== undefined ? { skipSmt: opts.skipSmt } : {}),
   })
   findings.push(...termRes.findings)
   receipts.push(...termRes.receipts)
@@ -119,7 +121,27 @@ export const verifyReactComponent = async (
       trustBoundary: DEFAULT_REACT_TRUST_BOUNDARY,
     }
   }
-  return verifyLoweredComponent(lowered.components[0]!, opts)
+  if (lowered.components.length === 1) return verifyLoweredComponent(lowered.components[0]!, opts)
+  const reports: ReactVerificationReport[] = []
+  for (const comp of lowered.components) reports.push(await verifyLoweredComponent(comp, opts))
+  const findings = reports.flatMap((r) => r.findings)
+  const receipts = reports.flatMap((r) => r.receipts)
+  const effectsUsed = [...new Set(reports.flatMap((r) => r.effectsUsed))]
+  const failRep = reports.find((r) => r.termination.status === "fail")
+  const incRep = reports.find((r) => r.termination.status === "inconclusive")
+  const termination = failRep?.termination ?? incRep?.termination ?? reports[0]!.termination
+  const proofLevel: ProofLevel = receipts.length > 0 ? "smt-proved" : reports.some((r) => r.proofLevel === "bounded-model-checked") ? "bounded-model-checked" : "static-ir-proved"
+  return {
+    ok: !findings.some((f) => f.severity === "error"),
+    inconclusive: findings.some((f) => f.severity === "inconclusive"),
+    component: reports.map((r) => r.component).join(", "),
+    proofLevel,
+    effectsUsed,
+    termination,
+    findings,
+    receipts,
+    trustBoundary: DEFAULT_REACT_TRUST_BOUNDARY,
+  }
 }
 
 /**
@@ -143,6 +165,7 @@ export const verifyReactTree = async (opts: ReactTreeOptions & { readonly cache?
           ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
           ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+          ...(opts.skipSmt !== undefined ? { skipSmt: opts.skipSmt } : {}),
         })
       )
     }

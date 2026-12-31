@@ -64,8 +64,8 @@ const sanitizeSmtId = (raw: string): string => raw.replace(/[^a-zA-Z0-9_]/g, "_"
 const emitSmt2 = (
   routes: readonly { route: string; id: string; corp: boolean; coop: boolean; frameBlocked: boolean; secFetch: boolean; nosniff: boolean; corsSafe: boolean }[]
 ): string => {
-  const lines: string[] = ["; Screenproof P22 WebSpec/XSinator multi-header composition model", "(set-logic QF_BOOL)"]
-  const exposedTerms: string[] = []
+  const lines: string[] = ["; Screenproof P22 WebSpec/XSinator multi-header policy schema (static-ir-proved; not solver-executed)", "(set-logic QF_BOOL)"]
+  const safeTerms: string[] = []
   for (const r of routes) {
     lines.push(`(declare-const ${r.id}_corp_same_origin Bool)`)
     lines.push(`(declare-const ${r.id}_coop_same_origin Bool)`)
@@ -73,21 +73,15 @@ const emitSmt2 = (
     lines.push(`(declare-const ${r.id}_sec_fetch_guard Bool)`)
     lines.push(`(declare-const ${r.id}_nosniff Bool)`)
     lines.push(`(declare-const ${r.id}_cors_safe Bool)`)
-    lines.push(`(assert (= ${r.id}_corp_same_origin ${r.corp ? "true" : "false"}))`)
-    lines.push(`(assert (= ${r.id}_coop_same_origin ${r.coop ? "true" : "false"}))`)
-    lines.push(`(assert (= ${r.id}_frame_blocked ${r.frameBlocked ? "true" : "false"}))`)
-    lines.push(`(assert (= ${r.id}_sec_fetch_guard ${r.secFetch ? "true" : "false"}))`)
-    lines.push(`(assert (= ${r.id}_nosniff ${r.nosniff ? "true" : "false"}))`)
-    lines.push(`(assert (= ${r.id}_cors_safe ${r.corsSafe ? "true" : "false"}))`)
-    const imgExposed = `(not (or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard))`
-    const scriptExposed = `(not (or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard ${r.id}_nosniff))`
-    const iframeExposed = `(not (or ${r.id}_frame_blocked ${r.id}_sec_fetch_guard))`
-    const winOpenExposed = `(not ${r.id}_coop_same_origin)`
-    const fetchExposed = `(not (and ${r.id}_cors_safe (or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard)))`
-    exposedTerms.push(imgExposed, scriptExposed, iframeExposed, winOpenExposed, fetchExposed)
+    const imgSafe = `(or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard)`
+    const scriptSafe = `(or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard ${r.id}_nosniff)`
+    const iframeSafe = `(or ${r.id}_frame_blocked ${r.id}_sec_fetch_guard)`
+    const winOpenSafe = `${r.id}_coop_same_origin`
+    const fetchSafe = `(and ${r.id}_cors_safe (or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard))`
+    safeTerms.push(`(and ${imgSafe} ${scriptSafe} ${iframeSafe} ${winOpenSafe} ${fetchSafe})`)
   }
-  if (exposedTerms.length > 0) {
-    lines.push(`(assert (or ${exposedTerms.join(" ")}))`)
+  if (safeTerms.length > 0) {
+    lines.push(`(assert (not (and ${safeTerms.join(" ")})))`)
   } else {
     lines.push("(assert false)")
   }

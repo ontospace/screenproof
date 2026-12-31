@@ -14,10 +14,12 @@ import {
   type SinkKind,
   type SourceDocument,
 } from "../../check/agent/index"
+import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsModule } from "../ast-utils"
 
 export interface AgentUiSourceInput {
   readonly path: string
   readonly code: string
+  readonly sourceFile?: import("typescript").SourceFile
 }
 
 export interface AgentUiOptions {
@@ -25,6 +27,7 @@ export interface AgentUiOptions {
   readonly sources?: readonly SourceDocument[]
   readonly claims?: readonly CitationClaim[]
   readonly privilegedActions?: readonly string[]
+  readonly astCache?: SharedAstCache
 }
 
 export interface AgentUiExtractionFinding {
@@ -44,8 +47,6 @@ export interface AgentUiReport {
   readonly extractedExecutions: number
 }
 
-type TsModule = typeof import("typescript")
-
 const PRIVILEGED_CALL_RE = /^(executeTool|runAction|deleteAccount|sendEmail|transferFunds|executeSql|runShell|writeFile|deployAction)$/
 const APPROVAL_CALL_RE = /^(requestApproval|confirmAction|hitlApprove|approveAction)$/
 const UNTRUSTED_SOURCE_RE = /^(callLlm|fetchWeb|searchRag|readWebPage|scrapeUrl|getUntrusted)/
@@ -63,8 +64,6 @@ const SINK_MAP: Readonly<
   writeFile: { kind: "write-file", reqInt: "user-approved", maxConf: "internal" },
   postExternal: { kind: "network-egress", reqInt: "sanitized", maxConf: "public" },
 }
-
-const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 
 const extractObjectLiteralValue = (ts: TsModule, expr: import("typescript").Expression): Record<string, unknown> | undefined => {
   if (!ts.isObjectLiteralExpression(expr)) return undefined
@@ -90,7 +89,10 @@ const isFrozenExpr = (ts: TsModule, expr: import("typescript").Expression): bool
  * from TS/TSX source code and verify via `verifyAgentTrace`.
  */
 export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[], options: AgentUiOptions = {}): Promise<AgentUiReport> => {
-  const ts = await import("typescript")
+  const ts = await loadTypeScript()
+  if (ts === undefined) {
+    return { ok: true, proofLevel: "static-ir-proved", findings: [], extractedApprovals: 0, extractedExecutions: 0 }
+  }
   const extraPriv = new Set(options.privilegedActions ?? [])
   const artifacts: DataArtifact[] = []
   const flows: DataFlowEdge[] = []
@@ -102,7 +104,7 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
   let execCount = 0
 
   for (const input of inputs) {
-    const sf = ts.createSourceFile(input.path, input.code, ts.ScriptTarget.Latest, true, input.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const sf = input.sourceFile ?? getCachedAst(ts, options.astCache, input.path, input.code)
     const artifactByVar = new Map<string, string>()
     const varArgsSnapshot = new Map<string, Record<string, unknown>>()
     const varFrozen = new Set<string>()

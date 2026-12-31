@@ -9,8 +9,8 @@ import type {
   EffectSubscriptionSpec,
   EffectUiSpec,
 } from "../effect/ui-types"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 type TsExpression = import("typescript").Expression
@@ -44,23 +44,6 @@ export interface ExtractEffectUiOptions {
 const EFFECT_IMPORT_RE = /^(?:effect(?:\/|$)|@effect\/)/
 const UNGUARDED_STREAM_CTORS = new Set(["async", "asyncScoped", "fromEventListener", "fromReadableStream", "fromPubSub"])
 const VALID_CONCURRENCY = new Set<EffectCommandConcurrency>(["queue", "drop", "exhaust", "switch"])
-
-let cachedTs: TsModule | null | undefined
-
-const loadTs = async (override?: TsModule): Promise<TsModule | undefined> => {
-  if (override !== undefined) return override
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  try {
-    const mod = await import("typescript")
-    cachedTs = mod
-    return mod
-  } catch {
-    cachedTs = null
-    return undefined
-  }
-}
-
-const lineOf = (sf: TsSourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 
 const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
   let cur: TsExpression = expr
@@ -130,13 +113,9 @@ const hasStreamGuardInChain = (node: TsNode, fileText: string): boolean => {
 /** Extract `EffectUiSpec` and Effect UI hazards from a TS/TSX file importing `effect`. */
 export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<ExtractedEffectUi> => {
   const empty: ExtractedEffectUi = { file: options.filePath, importsEffect: false, spec: { name: options.filePath }, hazards: [] }
-  const ts = await loadTs(options.ts)
+  const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return empty
-  const sf =
-    options.sourceFile ??
-    (options.source !== undefined
-      ? ts.createSourceFile(options.filePath, options.source, ts.ScriptTarget.Latest, true, options.filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-      : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined || !hasEffectImport(ts, sf)) return empty
 
   const fileText = sf.getFullText()

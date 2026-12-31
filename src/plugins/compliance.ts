@@ -13,7 +13,7 @@ const consentCancelSymmetryRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "structural FSM distances declared in compliance.json; excludes natural-language persuasion",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -39,7 +39,7 @@ const prominenceParityRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declared CTA prominence metrics in compliance.json",
-  needs: [],
+  needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -86,7 +86,7 @@ const zeroDripPricingRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declared checkout pricing summaries in integer minor units",
-  needs: [],
+  needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -108,7 +108,7 @@ const criticalFieldNonClippingRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declared critical field boxes and static CSS truncation hazards",
-  needs: [],
+  needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /critical-fields\.json$/i.test(f) || isCssFile(f) || isTsxFile(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []

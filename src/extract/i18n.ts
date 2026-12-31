@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Auto-detects locale JSON catalogs and extracts static t()/i18n.t() call sites from TS/TSX ASTs.
 import type { I18nCatalogEntry, I18nLocaleCatalog, I18nVerifyInput, PluralCategory } from "../check/i18n/types"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
@@ -39,23 +39,6 @@ const PLURAL_CATEGORIES = new Set<string>(["zero", "one", "two", "few", "many", 
 const LOCALE_CODE_RE = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/
 const LOCALE_DIR_FILE_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)\.json$/i
 const LOCALE_DIR_NS_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)\/([^/]+)\.json$/i
-
-let cachedTs: TsModule | null | undefined
-
-const loadTs = async (override?: TsModule): Promise<TsModule | undefined> => {
-  if (override !== undefined) return override
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  try {
-    const mod = await import("typescript")
-    cachedTs = mod
-    return mod
-  } catch {
-    cachedTs = null
-    return undefined
-  }
-}
-
-const lineOf = (sf: TsSourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 
@@ -144,13 +127,9 @@ const isI18nCallee = (ts: TsModule, expr: import("typescript").Expression): stri
 
 /** Extract static `t("key")`, `i18n.t("key")`, and `intl.formatMessage({ id: "key" })` call sites. */
 export const extractI18nCallSites = async (options: ExtractI18nCallsOptions): Promise<readonly I18nCallSite[]> => {
-  const ts = await loadTs(options.ts)
+  const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return []
-  const sf =
-    options.sourceFile ??
-    (options.source !== undefined
-      ? ts.createSourceFile(options.filePath, options.source, ts.ScriptTarget.Latest, true, options.filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-      : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return []
 
   const sites: I18nCallSite[] = []

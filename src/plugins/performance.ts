@@ -13,7 +13,7 @@ const clsZeroRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declared layout box pairs and static JSX <img> dimension checks",
-  needs: [],
+  needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /cls\.json$/i.test(f) || isTsxFile(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []

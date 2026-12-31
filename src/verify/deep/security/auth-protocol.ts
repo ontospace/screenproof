@@ -1,8 +1,7 @@
-// lemmascript-exempt(io-adapter): Code-extracted OAuth/OIDC/PKCE/WebAuthn symbolic Web-Attacker verifier backed by Z3 QF_BOOL/QF_UF.
+// lemmascript-exempt(io-adapter): Code-extracted OAuth/OIDC/PKCE/WebAuthn static protocol guard verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
@@ -73,23 +72,6 @@ const ISSUER_BINDING_RE =
 const SELF_ORIGIN_RE = /\b(?:origin|selfOrigin|window\.location\.origin|expectedOrigin|APP_ORIGIN|ALLOWED_ORIGIN)\b/
 
 const lineAt = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
-const buildDolevYaoSmt = (guardSymbol: string, attackSymbol: string, guardHolds: boolean): string =>
-  [
-    "(set-logic QF_UF)",
-    "(declare-sort Principal 0)",
-    "(declare-const attacker Principal)",
-    "(declare-const victim Principal)",
-    "(declare-const attackerCapable Bool)",
-    `(declare-const ${guardSymbol} Bool)`,
-    `(declare-const ${attackSymbol} Bool)`,
-    "(assert (distinct attacker victim))",
-    "(assert attackerCapable)",
-    `(assert (= ${guardSymbol} ${guardHolds}))`,
-    `(assert (= ${attackSymbol} (and attackerCapable (not ${guardSymbol}))))`,
-    `(assert ${attackSymbol})`,
-    "(check-sat)",
-  ].join("\n")
 
 const analyzeOAuthCallback = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, code: string, multiIdpApp: boolean, facts: ProtocolCheckFact[]): void => {
   const readsCode = /(?:params|searchParams|query|url\.searchParams)\.get\s*\(\s*["']code["']\s*\)|\bquery\.code\b/.test(code)
@@ -184,9 +166,18 @@ const analyzePkce = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile, co
   const leakInUrl = /searchParams\.set\s*\(\s*["']code_verifier["']|[?&]code_verifier=|location\.href\s*=[^;\n]*code_verifier/.test(code)
   const leakInWildcardPm = /postMessage\s*\([^)]*code_verifier[^)]*,\s*["']\*["']\s*\)/.test(code)
   if (leakInUrl || leakInWildcardPm) {
+    let leakLoc = `${src.path}:1`
+    const findLeak = (n: TsNode): void => {
+      if (leakLoc !== `${src.path}:1`) return
+      if (ts.isCallExpression(n) && n.getText(sf).includes("code_verifier")) leakLoc = `${src.path}:${lineAt(sf, n)}`
+      else if (ts.isStringLiteral(n) && n.text.includes("code_verifier=")) leakLoc = `${src.path}:${lineAt(sf, n)}`
+      else if (ts.isBinaryExpression(n) && n.getText(sf).includes("code_verifier")) leakLoc = `${src.path}:${lineAt(sf, n)}`
+      else ts.forEachChild(n, findLeak)
+    }
+    findLeak(sf)
     facts.push({
       id: `verifier-leak:${src.path}`,
-      location: `${src.path}:1`,
+      location: leakLoc,
       violated: true,
       code: "auth/pkce-verifier-leak",
       property: "oauth-pkce-verifier-confidential",
@@ -349,8 +340,8 @@ const analyzeWebAuthn = (ts: TsModule, src: AuthProtocolSource, sf: TsSourceFile
   }
 }
 
-/** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with symbolic Dolev-Yao Z3 checks and attack traces. */
-export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
+/** Verify OAuth/OIDC/PKCE/WebAuthn protocol security with static AST/pattern guard checks and attack traces. */
+export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[], _options: AuthProtocolOptions = {}): Promise<AuthProtocolReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
   const allCode = sources.map((s) => s.code).join("\n")
@@ -368,30 +359,21 @@ export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[],
 
   const findings: AuthProtocolFinding[] = []
   const proved: ReceiptClaim[] = []
-  let usedSmt = true
+  const level: ProofLevel = "static-ir-proved"
 
   for (const fact of facts) {
-    const smtRes = await runZ3Smt2(buildDolevYaoSmt(fact.guardSymbol, fact.attackSymbol, !fact.violated), {
-      logic: "QF_UF",
-      ruleId: `deep-security/${fact.code}`,
-      ...(options.z3Path ? { z3Path: options.z3Path } : {}),
-      ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
-    })
-    const level: ProofLevel = smtRes.status === "sat" || smtRes.status === "unsat" ? "smt-proved" : "static-ir-proved"
-    if (level !== "smt-proved") usedSmt = false
-    const attacked = smtRes.status === "sat" || (smtRes.status === "unavailable" && fact.violated)
-    if (attacked) {
+    if (fact.violated) {
       findings.push({ code: fact.code, severity: "error", location: fact.location, message: fact.message, trace: fact.trace, level })
     } else {
-      proved.push({ subject: fact.location, property: fact.property, level, detail: `${fact.guardSymbol} holds against symbolic Web-Attacker` })
+      proved.push({ subject: fact.location, property: fact.property, level, detail: `${fact.guardSymbol} check present in static source analysis` })
     }
   }
 
-  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "static-ir-proved"
+  const proofLevel: ProofLevel = "static-ir-proved"
   const trustBoundary: readonly TrustBoundaryItem[] = [
     {
       surface: "IdP server implementation and cryptographic signature math",
-      reason: "Symbolic Dolev-Yao extraction models client/RP protocol guards and transitions.",
+      reason: "Static protocol checks inspect client/RP guard patterns rather than executing a symbolic Dolev-Yao solver.",
       mitigation: "Use audited OIDC/WebAuthn libraries and enforce TLS + HSTS.",
     },
   ]
@@ -403,6 +385,6 @@ export const verifyAuthProtocol = async (sources: readonly AuthProtocolSource[],
     level: f.level,
     counterexample: f.trace.join(" -> "),
   }))
-  const receipt = createReceipt({ target: "auth-protocol", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
+  const receipt = createReceipt({ target: "auth-protocol", proved, trustBoundary, findings: receiptFindings })
   return { ok: findings.length === 0, proofLevel, findings, proved, receipts: [receipt], trustBoundary }
 }

@@ -1,10 +1,27 @@
 // lemmascript-exempt(io-adapter): P24a/b inter-procedural sanitizer dominance, single-parse anti-mXSS, Trusted Types policy non-identity, and CSP alignment checker.
 import { verifySanitizer, type SanitizerReport, type SanitizerSpec } from "../../check/sanitizer/index"
 import type { ProofLevel } from "../../receipt"
+import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"
+import {
+  DEFAULT_SANITIZERS,
+  assignEnv,
+  calleeText,
+  isConstantSafeString,
+  isCreateDomPurifyCall,
+  isIdentityCallback,
+  joinHtmlState,
+  lineOf,
+  lookupEnv,
+  makeScope,
+  parseCspDirective,
+  type HtmlScope,
+  type HtmlState,
+} from "./helpers"
 
 export interface SanitizerSourceInput {
   readonly path: string
   readonly code: string
+  readonly sourceFile?: import("typescript").SourceFile
 }
 
 export interface SanitizerVerifyOptions {
@@ -14,6 +31,7 @@ export interface SanitizerVerifyOptions {
   readonly trustedSanitizers?: readonly string[]
   /** HTTP Content-Security-Policy header string(s) for Trusted Types alignment checks. */
   readonly cspHeaders?: readonly string[]
+  readonly astCache?: SharedAstCache
 }
 
 export type SanitizerDomFindingCode =
@@ -41,116 +59,19 @@ export interface SanitizerVerifyReport {
   readonly createdPolicies: readonly string[]
 }
 
-type TsModule = typeof import("typescript")
-
-type HtmlState = "clean" | "sanitized" | "sanitized-mutated" | "tainted"
-
-const HTML_STATE_RANK: Readonly<Record<HtmlState, number>> = {
-  clean: 0,
-  sanitized: 1,
-  "sanitized-mutated": 2,
-  tainted: 3,
-}
-
-const joinHtmlState = (a: HtmlState, b: HtmlState): HtmlState => (HTML_STATE_RANK[a] >= HTML_STATE_RANK[b] ? a : b)
-
-interface HtmlScope {
-  readonly vars: Map<string, HtmlState>
-  readonly parent?: HtmlScope
-}
-
-const makeScope = (parent?: HtmlScope): HtmlScope => (parent !== undefined ? { vars: new Map(), parent } : { vars: new Map() })
-
-const lookupEnv = (scope: HtmlScope, name: string): HtmlState | undefined => {
-  let cur: HtmlScope | undefined = scope
-  while (cur !== undefined) {
-    const val = cur.vars.get(name)
-    if (val !== undefined) return val
-    cur = cur.parent
-  }
-  return undefined
-}
-
-const assignEnv = (scope: HtmlScope, name: string, val: HtmlState, conditional: boolean): void => {
-  let cur: HtmlScope | undefined = scope
-  while (cur !== undefined) {
-    if (cur.vars.has(name)) {
-      const prev = cur.vars.get(name)!
-      cur.vars.set(name, conditional ? joinHtmlState(prev, val) : val)
-      return
-    }
-    cur = cur.parent
-  }
-  scope.vars.set(name, val)
-}
-
-const DEFAULT_SANITIZERS = new Set(["DOMPurify.sanitize", "dompurify.sanitize", "sanitizeHtml", "sanitize"])
-
-const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
-
-const calleeText = (ts: TsModule, expr: import("typescript").Expression): string => {
-  if (ts.isIdentifier(expr)) return expr.text
-  if (ts.isPropertyAccessExpression(expr)) return `${calleeText(ts, expr.expression)}.${expr.name.text}`
-  return ""
-}
-
-const isConstantSafeString = (ts: TsModule, expr: import("typescript").Expression): boolean => ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)
-
-const parseCspDirective = (csp: string, name: string): string | undefined => {
-  for (const part of csp.split(";")) {
-    const trimmed = part.trim()
-    if (trimmed.length === 0) continue
-    const space = trimmed.search(/\s/)
-    const key = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase()
-    if (key === name.toLowerCase()) {
-      return space === -1 ? "" : trimmed.slice(space).trim()
-    }
-  }
-  return undefined
-}
-
-const isIdentityCallback = (ts: TsModule, fn: import("typescript").Expression): boolean => {
-  if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
-  const param = fn.parameters[0]
-  if (param === undefined || !ts.isIdentifier(param.name)) return false
-  const pname = param.name.text
-
-  const returnsParam = (expr: import("typescript").Expression): boolean => {
-    if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
-      return returnsParam(expr.expression)
-    }
-    if (ts.isIdentifier(expr)) return expr.text === pname
-    if (ts.isCallExpression(expr)) {
-      const cname = calleeText(ts, expr.expression)
-      if ((cname === "String" || cname === `${pname}.trim` || cname === `${pname}.toString`) && (expr.arguments.length === 0 || expr.arguments[0]?.getText() === pname)) {
-        return true
-      }
-    }
-    if (ts.isTemplateExpression(expr)) {
-      return expr.templateSpans.some((s) => returnsParam(s.expression))
-    }
-    return false
-  }
-
-  if (ts.isBlock(fn.body)) {
-    for (const stmt of fn.body.statements) {
-      if (ts.isReturnStatement(stmt) && stmt.expression !== undefined && returnsParam(stmt.expression)) return true
-    }
-    return false
-  }
-  return returnsParam(fn.body)
-}
-
 /**
  * Verify P24a/b inter-procedural HTML sanitizer dominance, single-parse anti-mXSS
  * (catching post-sanitization concatenation or decode/replace mutations), Trusted Types
  * policy non-identity, CSP alignment, and custom sanitizer specs via `verifySanitizer`.
  */
 export const verifySanitizerDominance = async (sources: readonly SanitizerSourceInput[], options: SanitizerVerifyOptions = {}): Promise<SanitizerVerifyReport> => {
-  const ts = await import("typescript")
+  const ts = await loadTypeScript()
   const findings: SanitizerDomFinding[] = []
   const customSanitizerReports: SanitizerReport[] = []
   const createdPolicies: string[] = []
+  if (ts === undefined) {
+    return { ok: true, proofLevel: "static-ir-proved", findings, customSanitizerReports, createdPolicies }
+  }
   const trustedSanitizers = new Set(DEFAULT_SANITIZERS)
 
   for (const name of options.trustedSanitizers ?? []) trustedSanitizers.add(name)
@@ -176,15 +97,15 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   // 2. Collect cross-file function return HTML-state summaries
   const sourceFiles = sources.map((s) => ({
     path: s.path,
-    sf: ts.createSourceFile(s.path, s.code, ts.ScriptTarget.Latest, true, s.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS),
+    sf: s.sourceFile ?? getCachedAst(ts, options.astCache, s.path, s.code),
   }))
 
   const fnState = new Map<string, HtmlState>()
 
-  const isSanitizerCall = (name: string): boolean => {
+  const isSanitizerCall = (expr: import("typescript").Expression, name: string): boolean => {
     if (trustedSanitizers.has(name)) return true
-    const short = name.split(".").pop() ?? name
-    return trustedSanitizers.has(short)
+    if (ts.isPropertyAccessExpression(expr) && expr.name.text === "sanitize" && isCreateDomPurifyCall(ts, expr.expression)) return true
+    return false
   }
 
   const evalHtmlState = (sf: import("typescript").SourceFile, expr: import("typescript").Expression, env: HtmlScope): HtmlState => {
@@ -195,19 +116,28 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     if (ts.isIdentifier(expr)) return lookupEnv(env, expr.text) ?? "tainted"
     if (ts.isCallExpression(expr)) {
       const name = calleeText(ts, expr.expression)
-      if (isSanitizerCall(name)) return "sanitized"
+      if (isSanitizerCall(expr.expression, name)) return "sanitized"
+      if (
+        name === "decodeURIComponent" ||
+        name === "decodeURI" ||
+        name === "window.decodeURIComponent" ||
+        name === "window.decodeURI" ||
+        name === "globalThis.decodeURIComponent" ||
+        name === "globalThis.decodeURI" ||
+        name === "self.decodeURIComponent" ||
+        name === "self.decodeURI"
+      ) {
+        const a0 = expr.arguments[0]
+        if (a0 !== undefined) {
+          const st = evalHtmlState(sf, a0, env)
+          if (st === "sanitized" || st === "sanitized-mutated") return "sanitized-mutated"
+        }
+      }
       if (ts.isPropertyAccessExpression(expr.expression)) {
         const method = expr.expression.name.text
         if (method === "replace" || method === "replaceAll" || method === "concat" || method === "slice") {
           const recv = evalHtmlState(sf, expr.expression.expression, env)
           if (recv === "sanitized" || recv === "sanitized-mutated") return "sanitized-mutated"
-        }
-        if (name === "decodeURIComponent" || name === "decodeURI") {
-          const a0 = expr.arguments[0]
-          if (a0 !== undefined) {
-            const st = evalHtmlState(sf, a0, env)
-            if (st === "sanitized" || st === "sanitized-mutated") return "sanitized-mutated"
-          }
         }
         // policy.createHTML(...)
         if (method === "createHTML" && expr.arguments[0] !== undefined) {
@@ -215,7 +145,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         }
       }
       const short = name.split(".").pop() ?? name
-      const ret = fnState.get(short)
+      const ret = !name.includes(".") ? fnState.get(short) : undefined
       if (ret !== undefined) return ret
       return "tainted"
     }

@@ -81,7 +81,55 @@ const isFalseAssertionForm = (formText: string): boolean => {
 
 const isAssertForm = (formText: string): boolean => /^\(assert(?:\s|\()/.test(formText.trim())
 
-/** Statically detect vacuous SMT-LIB2 queries: zero assertions or literal `(assert false)` / `(assert (not true))`. */
+const tokenizeSmtForm = (formText: string): string[] => formText.match(/\|[^|]*\||[^\s()]+/g) ?? []
+
+/**
+ * Return true if the SMT-LIB2 script declares at least one symbolic constant or function
+ * (`declare-const` / `declare-fun`) referenced directly or via `define-const` / `define-fun`
+ * inside at least one `(assert ...)` form.
+ */
+export const hasFreeSymbolicTerms = (smt2: string): boolean => {
+  const cleaned = stripSmtCommentsAndStrings(smt2)
+  const forms = extractTopLevelForms(cleaned)
+  const symbolic = new Set<string>()
+  const defs: { readonly name: string; readonly tokens: readonly string[] }[] = []
+  const assertTokens: string[][] = []
+
+  for (const form of forms) {
+    const tokens = tokenizeSmtForm(form.text)
+    const head = tokens[0]
+    if (head === "declare-const" || head === "declare-fun") {
+      const name = tokens[1]
+      if (name !== undefined && name.length > 0) symbolic.add(name)
+    } else if (head === "define-const" || head === "define-fun") {
+      const name = tokens[1]
+      if (name !== undefined && name.length > 0) defs.push({ name, tokens: tokens.slice(2) })
+    } else if (head === "assert") {
+      assertTokens.push(tokens.slice(1))
+    }
+  }
+
+  if (symbolic.size === 0 || assertTokens.length === 0) return false
+
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const def of defs) {
+      if (symbolic.has(def.name)) continue
+      if (def.tokens.some((tok) => symbolic.has(tok))) {
+        symbolic.add(def.name)
+        changed = true
+      }
+    }
+  }
+
+  for (const tokens of assertTokens) {
+    if (tokens.some((tok) => symbolic.has(tok))) return true
+  }
+  return false
+}
+
+/** Statically detect vacuous SMT-LIB2 queries: zero assertions, literal `(assert false)` / `(assert (not true))`, or zero free symbolic terms. */
 export const checkSmtVacuity = (smt2: string): VacuityReport => {
   const cleaned = stripSmtCommentsAndStrings(smt2)
   const forms = extractTopLevelForms(cleaned)
@@ -95,6 +143,9 @@ export const checkSmtVacuity = (smt2: string): VacuityReport => {
       reasons.push(`SMT query contains vacuous contradiction: ${a.text.replaceAll(/\s+/g, " ").trim()}`)
       break
     }
+  }
+  if (asserts.length > 0 && !hasFreeSymbolicTerms(smt2)) {
+    reasons.push("SMT query contains no free symbolic terms referenced in assertions")
   }
   return { vacuous: reasons.length > 0, assertionCount: asserts.length, reasons }
 }

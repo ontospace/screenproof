@@ -166,7 +166,7 @@ const streamingCrashFreeRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "declared SSE abort FSMs and streaming consumers",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /stream\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []

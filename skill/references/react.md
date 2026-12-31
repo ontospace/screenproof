@@ -14,6 +14,6 @@ Use `@ontoapp/screenproof/react`. It has zero hard imports from `react` and carr
 
 1. Keep UI state transitions in flat-export pure machine modules (`init`, `update`, `invariant`).
 2. Keep JSX thin so `render(state)` mirrors machine states cleanly.
-3. Run `verifyReactComponent` or `verifyReactTree` from `@ontoapp/screenproof/verify` when checking hook/effect discipline.
+3. Run `verifyReactComponent`, `verifyReactTree`, or `verifyReactTreeDeep` (ping-pong, commit order, identity leaks, concurrent tearing) from `@ontoapp/screenproof/verify`.
 4. Keep `@ontoapp/screenproof/eslint` active with `require-deps-intent` so every `exhaustive-deps` disable explains its rationale.
-5. Do not claim `smt-proved` for JSX bindings; JSX checks sit at `oracle-checked` or `static-ir-proved`.
+5. Do not claim `smt-proved` for JSX bindings; JSX checks sit at `ast-pattern`, `oracle-checked`, or `static-ir-proved`.

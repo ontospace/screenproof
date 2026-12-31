@@ -1,9 +1,9 @@
 // lemmascript-exempt(io-adapter): P32 RenderCostProof emitting QF_LRA DOM cardinality bounds and static-ir-proved memoization/context fan-out checks.
 import { lAdd, lConst, linearConstraint, lScale, lVar, type LinearSpec } from "../../check/layout/constraints"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
+import { lineOf, loadTypeScript, parseSourceFile } from "../ast-utils"
 import { solveLinearSpec, type LinearSolverBackend } from "../linear"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
@@ -53,17 +53,6 @@ const DEFAULT_COST_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
     mitigation: "Keep item min-heights enforced via CSS constraints or measure in the browser oracle.",
   },
 ]
-
-const loadTs = async (): Promise<TsModule | undefined> => {
-  try {
-    const mod = await import("typescript")
-    return (mod as { readonly default?: TsModule }).default ?? mod
-  } catch {
-    return undefined
-  }
-}
-
-const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
 /**
  * Emit and solve a strictly linear `QF_LRA` DOM cardinality bound for a virtualized or unvirtualized list.
@@ -134,17 +123,17 @@ export const verifyRenderCostBudget = async (spec: RenderCostBudgetSpec): Promis
  */
 export const verifyRenderCostSource = async (
   source: string,
-  opts: { readonly fileName?: string; readonly budget?: Omit<RenderCostBudgetSpec, "name"> } = {}
+  opts: { readonly fileName?: string; readonly sourceFile?: TsSourceFile; readonly budget?: Omit<RenderCostBudgetSpec, "name"> } = {}
 ): Promise<RenderCostReport> => {
   const fileName = opts.fileName ?? "component.tsx"
-  const ts = await loadTs()
+  const ts = await loadTypeScript()
   const findings: RenderCostFinding[] = []
   const receipts: EngineReceipt[] = []
   let linearQuery: string | undefined
   let proofLevel: ProofLevel = "static-ir-proved"
 
   if (ts !== undefined) {
-    const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
+    const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
     const memoNames = new Set<string>()
     const findMemo = (n: TsNode): void => {
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined && ts.isCallExpression(n.initializer)) {
@@ -158,7 +147,7 @@ export const verifyRenderCostSource = async (
     const visit = (n: TsNode, mapDepth: number): void => {
       if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
         const tag = n.tagName.getText(sf)
-        const line = getLine(sf, n)
+        const line = lineOf(sf, n)
         if (tag.endsWith(".Provider")) {
           for (const prop of n.attributes.properties) {
             if (ts.isJsxAttribute(prop) && prop.name.getText(sf) === "value" && prop.initializer && ts.isJsxExpression(prop.initializer) && prop.initializer.expression) {
@@ -199,7 +188,7 @@ export const verifyRenderCostSource = async (
           findings.push({
             code: "nested-unvirtualized-map",
             severity: "error",
-            line: getLine(sf, n),
+            line: lineOf(sf, n),
             level: "static-ir-proved",
             message: "Nested .map() rendering without virtualization creates O(N^2) DOM fan-out.",
             counterexample: "outer(N) * inner(N) = N^2 mounted DOM nodes",

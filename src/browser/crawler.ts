@@ -1,5 +1,5 @@
 // lemmascript-exempt(io-adapter): Active DOM statechart crawler supporting Blood.checkpoint/restore with backend reset hook and Chromium reload fallback.
-import type { Statechart } from "../statechart/types"
+import type { Statechart } from "../check/statechart/types"
 import { auditPageGeometry, type BrowserPageLike, type GeometryIssue } from "./geometry-oracle"
 
 /** Rollback mechanism used during statechart exploration. */
@@ -7,7 +7,7 @@ export type CrawlRollbackMode = "blood-checkpoint" | "reload" | "none"
 
 /** Options for `crawlStatechart`. */
 export interface CrawlerOptions {
-  /** Convert an `actionKey` into a DOM selector. Defaults to `[data-action="<k>"], [data-onto-action="<k>"]`. */
+  /** Convert an `actionKey` into a DOM selector. Defaults to `[data-screenproof-action]`, `[data-action]`, `[data-testid]`, `button:not(:disabled)`, `[role="button"]`, `a[href]`, and `[data-onto-action]`. */
   readonly selectorForAction?: (actionKey: string) => string
   /** Query which action keys are currently visible and enabled on the page. */
   readonly listPresentActions?: (page: BrowserPageLike, actionKeys: readonly string[]) => Promise<readonly string[]>
@@ -64,7 +64,10 @@ interface RollbackAdapter {
   readonly reload: (() => Promise<void>) | undefined
 }
 
-const escapeCssAttrValue = (value: string): string => {
+const RAW_SELECTOR_PREFIX = /^[#.[]/
+
+/** Escape a string for safe inclusion inside a double-quoted CSS attribute selector. */
+export const escapeCssAttrValue = (value: string): string => {
   let out = ""
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i)
@@ -77,9 +80,68 @@ const escapeCssAttrValue = (value: string): string => {
   return out
 }
 
-const defaultSelectorForAction = (actionKey: string): string => {
-  const escaped = escapeCssAttrValue(actionKey)
-  return `[data-action="${escaped}"], [data-onto-action="${escaped}"]`
+const buildActionSelectorList = (escaped: string): string =>
+  [
+    `[data-screenproof-action="${escaped}"]`,
+    `[data-action="${escaped}"]`,
+    `[data-testid="${escaped}"]`,
+    `button[name="${escaped}"]:not(:disabled)`,
+    `button[aria-label="${escaped}"]:not(:disabled)`,
+    `[role="button"][aria-label="${escaped}"]`,
+    `a[href][aria-label="${escaped}"]`,
+    `[data-onto-action="${escaped}"]`,
+  ].join(", ")
+
+/** Build a CSS selector for an action key or pass through a raw CSS selector prefix. */
+export const buildActionSelector = (action: string): string => {
+  if (RAW_SELECTOR_PREFIX.test(action)) return action
+  return buildActionSelectorList(escapeCssAttrValue(action))
+}
+
+const defaultSelectorForAction = (actionKey: string): string => buildActionSelectorList(escapeCssAttrValue(actionKey))
+
+const STATE_HASH_SCRIPT = `(() => {
+  const parts = [];
+  if (typeof location === "object" && location !== null && typeof location.href === "string") parts.push("url:" + location.href);
+  if (typeof document === "object" && document !== null) {
+    if (typeof document.title === "string" && document.title.length > 0) parts.push("title:" + document.title);
+    if (typeof document.querySelectorAll === "function") {
+      const nodes = document.querySelectorAll('[data-screenproof-action],[data-action],[data-onto-action],[data-testid],button,[role="button"],[role="dialog"],a[href],[aria-expanded],[aria-selected],[aria-checked],[aria-current]');
+      for (const el of nodes) {
+        const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+        if (style && (style.display === "none" || style.visibility === "hidden")) continue;
+        if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) continue;
+        const ga = (k) => (typeof el.getAttribute === "function" ? el.getAttribute(k) || "" : "");
+        parts.push([
+          el.tagName || "",
+          el.id || "",
+          ga("data-screenproof-action") || ga("data-action") || ga("data-onto-action") || ga("data-testid"),
+          el.disabled ? "d" : "e",
+          ga("aria-expanded"),
+          ga("aria-selected"),
+          ga("aria-checked"),
+          ga("aria-current"),
+          ga("aria-hidden"),
+          String(el.textContent || "").trim().slice(0, 32),
+        ].join(":"));
+      }
+    }
+    if (document.body && typeof document.body.textContent === "string") {
+      parts.push("body:" + document.body.textContent.trim().slice(0, 512));
+    }
+  }
+  const input = parts.join("|");
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+})()`
+
+const captureStateHash = async (page: BrowserPageLike): Promise<string> => {
+  const hash = await page.evaluate<unknown>(STATE_HASH_SCRIPT)
+  return typeof hash === "string" && hash.length > 0 ? hash : "00000000"
 }
 
 const defaultListPresentActions = async (page: BrowserPageLike, actionKeys: readonly string[]): Promise<readonly string[]> =>
@@ -98,12 +160,22 @@ const defaultListPresentActions = async (page: BrowserPageLike, actionKeys: read
         }
         return out;
       };
+      const selectorFor = (escaped) =>
+        '[data-screenproof-action="' + escaped + '"], ' +
+        '[data-action="' + escaped + '"], ' +
+        '[data-testid="' + escaped + '"], ' +
+        'button[name="' + escaped + '"]:not(:disabled), ' +
+        'button[aria-label="' + escaped + '"]:not(:disabled), ' +
+        '[role="button"][aria-label="' + escaped + '"], ' +
+        'a[href][aria-label="' + escaped + '"], ' +
+        '[data-onto-action="' + escaped + '"]';
       return keys.filter((k) => {
-        const escaped = escapeAttr(k);
-        const el = document.querySelector('[data-action="' + escaped + '"], [data-onto-action="' + escaped + '"]');
+        const el = document.querySelector(selectorFor(escapeAttr(k)));
         if (!el) return false;
         const style = getComputedStyle(el);
-        return style.display !== "none" && style.visibility !== "hidden" && !el.disabled;
+        if (style.display === "none" || style.visibility === "hidden" || el.disabled) return false;
+        if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) return false;
+        return true;
       });
     })()`
   )
@@ -152,7 +224,8 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
   const rollback = resolveRollbackAdapter(page, options)
   let activeRollbackMode: CrawlRollbackMode = rollback.mode
 
-  const visited = new Set<string>()
+  const visitedPairs = new Set<string>()
+  const visitedActions = new Set<string>()
   const failures: CrawlFailure[] = []
   const trace: string[] = []
   let clickCount = 0
@@ -227,10 +300,12 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
   }
 
   while (clickCount < maxClicks) {
+    const stateHash = await captureStateHash(page)
     const present = await listPresent(page, expected)
-    const nextAction = present.find((action) => !visited.has(action))
+    const nextAction = present.find((action) => !visitedPairs.has(`${stateHash}::${action}`))
     if (nextAction === undefined) break
-    visited.add(nextAction)
+    visitedPairs.add(`${stateHash}::${nextAction}`)
+    visitedActions.add(nextAction)
     trace.push(nextAction)
     clickCount += 1
 
@@ -277,6 +352,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
       if (rollback.mode !== "none" || shouldResetBackend(nextAction)) {
         try {
           await doRollback(nextAction)
+          trace.length = 0
         } catch (error) {
           failures.push({
             actionKey: nextAction,
@@ -289,7 +365,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
     }
   }
 
-  const missingDomActions = expected.filter((action) => !visited.has(action))
+  const missingDomActions = expected.filter((action) => !visitedActions.has(action))
   for (const missing of missingDomActions) {
     failures.push({
       actionKey: missing,
@@ -301,7 +377,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
 
   return {
     ok: failures.length === 0,
-    visitedActions: [...visited].sort(),
+    visitedActions: [...visitedActions].sort(),
     missingDomActions,
     clickCount,
     failures,

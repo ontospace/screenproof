@@ -7,16 +7,6 @@ import { join } from "node:path"
 import { auditPageGeometry, findBloodBrowserBinary, findChromiumBinary, launchBrowser, type BrowserSession } from "../../src/browser/index"
 
 const BLOOD_BINARY = join(homedir(), ".local", "bin", "blood-browser")
-const CHROMIUM_SHELL_BINARY = join(
-  homedir(),
-  "Library",
-  "Caches",
-  "e2e",
-  "browsers",
-  "chromium-headless-shell-161.0.8219.4",
-  "chrome-headless-shell-mac-arm64",
-  "chrome-headless-shell"
-)
 
 const PARITY_HTML = `<!doctype html>
 <html lang="en">
@@ -84,14 +74,14 @@ afterAll(async () => {
 describe("stress: dual-engine browser parity and chromium routing contract", () => {
   test("blood-browser and chromium-headless-shell agree on core geometry oracle findings", async () => {
     const bloodPath = existsSync(BLOOD_BINARY) ? BLOOD_BINARY : findBloodBrowserBinary()
-    const chromiumPath = existsSync(CHROMIUM_SHELL_BINARY) ? CHROMIUM_SHELL_BINARY : findChromiumBinary({ skipSystemChrome: true })
+    const chromiumPath = findChromiumBinary({ skipSystemChrome: true }) ?? findChromiumBinary()
 
     if (bloodPath === undefined) {
       console.warn(`[skip] blood-browser binary not found (checked ${BLOOD_BINARY} and PATH); skipping parity test.`)
       return
     }
     if (chromiumPath === undefined) {
-      console.warn(`[skip] chromium-headless-shell binary not found (checked ${CHROMIUM_SHELL_BINARY} and caches); skipping parity test.`)
+      console.warn(`[skip] chromium binary not found via findChromiumBinary(); skipping parity test.`)
       return
     }
 

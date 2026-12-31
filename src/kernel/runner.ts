@@ -37,7 +37,7 @@ const proofCode = (level: string): number => (level === "smt-proved" ? 1 : 0)
 const allowedEnginesForLevel = (level: string): readonly EngineKind[] => {
   if (level === "smt-proved") return ["bayleaf", "smt"]
   if (level === "interval-proved") return ["interval"]
-  if (level === "model-checker" || level === "model-checked") return ["model-checker", "dfa"]
+  if (level === "model-checked") return ["model-checker", "dfa"]
   return ["bayleaf", "smt", "interval", "model-checker", "dfa", "browser"]
 }
 
@@ -196,6 +196,7 @@ const buildRuleContext = (
     },
     interval: {
       verify: (label, ok, assertionCount) => {
+        checkNeed("interval")
         const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount })
         tracker.mintedReceipts.push(receipt)
         tracker.checkedCount += 1
@@ -204,6 +205,7 @@ const buildRuleContext = (
     },
     modelChecker: {
       record: (label, assertionCount, status = "verified") => {
+        checkNeed("model-checker")
         const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount })
         tracker.mintedReceipts.push(receipt)
         tracker.checkedCount += 1
@@ -222,7 +224,18 @@ const buildRuleContext = (
     markChecked: (count = 1) => {
       if (count > 0) tracker.checkedCount += count
     },
-    ...(providers.browser !== undefined ? { browser: providers.browser } : {}),
+    ...(providers.browser !== undefined
+      ? {
+          browser: {
+            engine: providers.browser.engine,
+            snapshot: async (url: string) => {
+              checkNeed("browser")
+              tracker.checkedCount += 1
+              return providers.browser!.snapshot(url)
+            },
+          },
+        }
+      : {}),
   }
 }
 
@@ -270,6 +283,12 @@ export const runRules = async (input: {
           surface: plan.rule.id,
           reason: "Engine ran without a passing receipt (inconclusive or assertionCount < 1).",
           mitigation: "Inspect the rule input model or solver availability.",
+        })
+      } else if (tracker.checkedCount === 0) {
+        trustBoundary.push({
+          surface: plan.rule.id,
+          reason: "Rule inspected 0 targets; not recorded as proved.",
+          mitigation: "Provide matching source files/specs or call ctx.markChecked() once targets are inspected.",
         })
       } else {
         const level = plan.rule.proofLevel === "smt-proved" && !hasReceipt ? "static-ir-proved" : plan.rule.proofLevel

@@ -203,46 +203,30 @@ const hasFreshKeyCall = (ts: TsModule, sf: TsSourceFile, node: TsNode): TsNode |
   return hit
 }
 
-const checkCrdtMerge = async (
+const checkCrdtMerge = (
   ts: TsModule,
   sf: TsSourceFile,
   name: string,
   fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression,
-  input: FinancialBmcInput,
-  findings: FinancialBmcFinding[],
-  receipts: EngineReceipt[]
-): Promise<boolean> => {
-  if (fn.parameters.length !== 2) return false
+  findings: FinancialBmcFinding[]
+): void => {
+  if (fn.parameters.length !== 2) return
   const pA = fn.parameters[0]!.name.getText(sf)
   const pB = fn.parameters[1]!.name.getText(sf)
   const bodyText = fn.body?.getText(sf) ?? ""
-  if (!/(ts|timestamp|clock|updatedAt)/i.test(bodyText)) return false
+  if (!/(ts|timestamp|clock|updatedAt)/i.test(bodyText)) return
   const hasTieBreak = new RegExp(
     `(?:${pA}\\.(?:id|nodeId|clientId|peerId|actor|site|val|value)\\s*[<>]=?|${pB}\\.(?:id|nodeId|clientId|peerId|actor|site|val|value)\\s*[<>]=?|Math\\.max\\()`
   ).test(bodyText)
-  if (hasTieBreak) return false
-  const smt = [
-    "(set-logic QF_LIA)",
-    "(declare-const a_ts Int) (declare-const b_ts Int)",
-    "(declare-const a_v Int) (declare-const b_v Int)",
-    `(define-fun merge ((t1 Int) (v1 Int) (t2 Int) (v2 Int)) Int (ite (> t1 t2) v1 ${bodyText.includes(">=") ? "(ite (= t1 t2) v1 v2)" : "v2"}))`,
-    "(assert (not (= (merge a_ts a_v b_ts b_v) (merge b_ts b_v a_ts a_v))))",
-    "(check-sat)",
-    "(get-model)",
-  ].join("\n")
-  const res = await runZ3Smt2(smt, { logic: "QF_LIA", ruleId: "screenproof/financial/crdt", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
-  if (res.receipt) receipts.push(res.receipt)
-  if (res.status === "sat" || res.status === "unavailable") {
-    findings.push({
-      code: "crdt-merge-non-commutative",
-      severity: "error",
-      line: lineOf(sf, fn),
-      subject: name,
-      message: `CRDT merge function '${name}' is not commutative when timestamps tie (missing deterministic node/id tie-breaker).`,
-      counterexample: compactModel(res.model),
-    })
-  }
-  return res.status !== "unavailable"
+  if (hasTieBreak) return
+  findings.push({
+    code: "crdt-merge-non-commutative",
+    severity: "error",
+    line: lineOf(sf, fn),
+    subject: name,
+    message: `CRDT merge function '${name}' is not commutative when timestamps tie (missing deterministic node/id tie-breaker).`,
+    counterexample: "a.ts === b.ts with a.val !== b.val -> merge(a, b) !== merge(b, a)",
+  })
 }
 
 /** Verify pricing conservation, display-vs-payload TOCTOU, float money ops, idempotency key stability, CRDT commutativity, and undo invertibility. */
@@ -332,7 +316,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           "(get-model)",
         ].join("\n")
         const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
-        if (res.status !== "unavailable") z3Used = true
+        if (res.status === "sat" || res.status === "unsat") z3Used = true
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat") {
           findings.push({
@@ -364,7 +348,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
       }
     }
     if (/merge/i.test(name)) {
-      if (await checkCrdtMerge(ts, sf, name, fn, input, findings, receipts)) z3Used = true
+      checkCrdtMerge(ts, sf, name, fn, findings)
     }
   }
 
@@ -431,7 +415,7 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           "(get-model)",
         ].join("\n")
         const res = await runZ3Smt2(smt, { logic: "QF_LRA", ruleId: "screenproof/financial/undo", z3Path: input.z3Path, timeoutMs: input.timeoutMs })
-        if (res.status !== "unavailable") z3Used = true
+        if (res.status === "sat" || res.status === "unsat") z3Used = true
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat") {
           findings.push({

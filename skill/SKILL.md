@@ -1,6 +1,6 @@
 ---
 name: screenproof
-description: Read-only agent guidance for verifying TypeScript UIs with @ontoapp/screenproof (CLI, plugin kernel, proofs, ESLint/Oxlint, and dual-engine CDP browser oracle).
+description: Read-only agent guidance for verifying TypeScript UIs with @ontoapp/screenproof (CLI, plugin kernel, 5 deep suites, proofs, ESLint/Oxlint, bundler hooks, and dual-engine CDP browser oracle).
 ---
 
 # Screenproof
@@ -10,29 +10,30 @@ This skill is read-only. Do not run commands that download browsers or guess loc
 
 ## 5-step agent loop
 
-1. **Discover.** Run `screenproof rules --agent` and inspect `screenproof.config.{json,mjs,ts}` (or pass `--no-config`).
-2. **Check.** Run `screenproof check [PATH] --agent` for static, statechart, and JSX checks. Use `--profile fast` while editing.
+1. **Discover.** Run `screenproof doctor --agent` and `screenproof rules --agent`; inspect `screenproof.config.{json,jsonc,mjs,ts,mts,cts}` (or pass `--no-config`).
+2. **Check.** Run `screenproof check [PATH] --agent` for static, statechart, JSX, and (on `standard`/`strict`/`all`) the 5 deep verification suites. Use `--profile fast`, `--changed`, `--staged`, `--rule <pattern>`, or `--quiet` while editing.
 3. **Prove or fuzz.** Run `screenproof prove [PATH] --agent` on flat-export UI machines (`init`, `update`, `invariant`). When a construct falls outside the HIR subset, run `screenproof fuzz <file> --runs 1000 --seed 1337 --twice`.
-4. **Fix and replay.** Read counterexamples and `sp1_...` tokens. Verify a token with `screenproof replay <token>`. Keep changes minimal and re-run only the affected command.
-5. **Confirm live layout when needed.** Run `screenproof crawl <url> --engine auto` only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required.
+4. **Fix and replay.** Read counterexamples, code frames, and `sp1_...` tokens. Preview safe edits with `--fix --dry-run`. Verify a token with `screenproof replay <token>`. Keep changes minimal and re-run only the affected command.
+5. **Confirm live layout when needed.** Run `screenproof crawl <url> --engine auto` only against an explicit `http://` or `https://` URL. Pass `--strict-layout` when Blink parity is required. Use `confirmWitnessInBrowser` / `refineFindingsWithBrowser` to confirm static witnesses over CDP.
 
 ## ProofLevel table
 
 Every finding and receipt claim carries one exact `ProofLevel`. Never promote a lower level to `smt-proved`.
 
-| Level                   | Engine / Source                                           | What it proves                                                        |
-| ----------------------- | --------------------------------------------------------- | --------------------------------------------------------------------- |
-| `smt-proved`            | Bayleaf (`lsc`-free HIR) or Z3 (`EngineReceipt` required) | Universal claim over all inputs inside the modeled subset.            |
-| `interval-proved`       | Integer-hundredths interval engine                        | Numeric bounds such as WCAG AA ratios and touch-target minimums.      |
-| `model-checked`         | Exhaustive Harel/graph/protocol checker                   | Finite statechart, focus graph, or TaggedEnum properties.             |
-| `bounded-model-checked` | Depth-bounded explorer                                    | Absence of violations up to the stated bound only.                    |
-| `static-ir-proved`      | AST / HIR structural pass                                 | Dominance, origin-guard, sandbox, or budget checks on inspected code. |
-| `certifying-runtime`    | Runtime witness check                                     | Specific executed transition satisfied the check.                     |
-| `property-checked`      | Seeded fuzzer + delta-shrinker                            | No failure across the reported `runs` and `seed`.                     |
-| `runtime-monitored`     | `bindUiMachine` invariant hook                            | Active state stayed valid on observed dispatches.                     |
-| `oracle-checked`        | Static JSX / DOM geometry oracle                          | Observed snapshot met the oracle checks.                              |
+| Level                   | Engine / Source                                           | What it proves                                                          |
+| ----------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `smt-proved`            | Bayleaf (`lsc`-free HIR) or Z3 (`EngineReceipt` required) | Universal claim over all inputs inside the modeled subset.              |
+| `interval-proved`       | Integer-hundredths interval engine                        | Numeric bounds such as WCAG AA ratios and touch-target minimums.        |
+| `model-checked`         | Exhaustive Harel/graph/protocol checker                   | Finite statechart, focus graph, or TaggedEnum properties.               |
+| `bounded-model-checked` | Depth-bounded explorer                                    | Absence of violations up to the stated bound only.                      |
+| `static-ir-proved`      | AST / HIR structural pass                                 | Dominance, origin-guard, sandbox, deep suite, or budget checks.         |
+| `ast-pattern`           | Pattern-based AST/JSX/HTML check                          | Concrete syntax match only (e.g. JSX audits); not full data-flow proof. |
+| `certifying-runtime`    | Runtime witness check                                     | Specific executed transition satisfied the check.                       |
+| `property-checked`      | Seeded fuzzer + delta-shrinker                            | No failure across the reported `runs` and `seed`.                       |
+| `runtime-monitored`     | `bindUiMachine` invariant hook                            | Active state stayed valid on observed dispatches.                       |
+| `oracle-checked`        | Live DOM geometry / jank oracle                           | Observed snapshot or browser telemetry met the oracle checks.           |
 
-Forged or missing solver receipts are downgraded to `static-ir-proved` and recorded in `trustBoundary`.
+Missing or invalid solver receipts are downgraded to `static-ir-proved` and recorded in `trustBoundary`. Missing solvers, timeouts, or caps emit findings with `severity: "inconclusive"` (exit `3` under `--strict`).
 
 ## Presets: `recommended` vs opt-in policy
 
@@ -43,13 +44,16 @@ Zero-config runs `presets.recommended`, which enables `correctness` rules and sk
 | `correctness` | `recommended`                                                          | On by default. Catches broken statecharts, bad invariants, focus cliffs, missing origin guards, and parity bugs. |
 | `policy`      | `a11yStrict`, `securityStrict`, `compliance`, `agentic`, `performance` | Opt-in via `extends` or `--profile all`. Enforces team policy budgets and strict hardening.                      |
 
-## Configuration (`screenproof.config.{json,mjs,ts}`)
+## Configuration (`screenproof.config.{json,jsonc,mjs,ts,mts,cts}`)
 
-Run `screenproof init` to generate a zero-execution `screenproof.config.json`:
+Run `screenproof init` to generate a zero-execution `screenproof.config.json` with `$schema`:
 
 ```json
 {
+  "$schema": "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
   "extends": ["recommended"],
+  "overrides": [],
+  "ignore": [],
   "engines": {
     "z3TimeoutMs": 5000,
     "maxStates": 50000,
@@ -59,12 +63,16 @@ Run `screenproof init` to generate a zero-execution `screenproof.config.json`:
 }
 ```
 
-Use `.mjs` or `.ts` only when custom plugins or `defineConfig(...)` helpers are required.
-Pass `--no-config` to ignore local config files.
+Use `.mjs` or `.ts` when custom plugins or `defineConfig(...)` helpers are required. Pass `--no-config` to ignore local config files.
+
+## Deep verification and bundler hooks
+
+- On `standard`, `strict`, and `all` profiles, `screenproof check` runs 5 multi-file deep suites from `@ontoapp/screenproof/verify`: `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, and `deep/jank/*`.
+- `@ontoapp/screenproof/bundler` exports `viteScreenproof`, `nextScreenproof`, and `withExpoScreenproof` (`skipSmt` defaults to `true`, zero runtime overlays, honors `config.overrides`).
 
 ## Companion ESLint and Oxlint rules
 
-Add `@ontoapp/screenproof/eslint` to catch edit-time escapes (`no-unsafe-iframe-sandbox`, `no-dynamic-eval-escape`, `require-deps-intent`):
+Screenproof works best when paired with `@ontoapp/screenproof/eslint`, which catches edit-time escapes (`no-unsafe-iframe-sandbox`, `no-dynamic-eval-escape`, `require-deps-intent`). It does **not** replace `screenproof check`, `screenproof prove`, or `screenproof crawl`.
 
 ```ts
 import { oxlint, withScreenproof } from "@ontoapp/screenproof/eslint"
@@ -72,8 +80,8 @@ import { oxlint, withScreenproof } from "@ontoapp/screenproof/eslint"
 export default withScreenproof({ rules: {} }, oxlint.recommended)
 ```
 
-Available presets: `recommended`, `a11yStrict`, `securityStrict`, and `typeAware` (Oxlint).
-`screenproof check` detects whether the lint preset is configured and records it under `trustBoundary`. Run ESLint or Oxlint separately.
+Oxlint presets: `recommended`, `a11yStrict`, `securityStrict`, `typeAware`.
+ESLint 9 configs: `recommended`, `a11yStrict` (requires `eslint-plugin-jsx-a11y`), `securityStrict` (standalone core ESLint rules).
 
 ## Browser routing: `blood-browser` vs Chromium
 
@@ -87,7 +95,7 @@ Available presets: `recommended`, `a11yStrict`, `securityStrict`, and `typeAware
 - `cross-tab-broadcast` (`#965`)
 - `strict-layout` (`--strict-layout`)
 
-If Chromium is required but missing, Screenproof reports `skipped-needs-chromium` and never silently passes. Under `--strict` (or `--strict-layout` / `--engine chromium`), exit code is `2`.
+If Chromium is required but missing, Screenproof reports `skipped-needs-chromium` and never silently passes. Under `--strict`, `--strict-layout`, or `--engine chromium`, exit code is `2`.
 
 ## Reference docs
 
@@ -98,9 +106,9 @@ Run `screenproof skill <topic>` for details:
 - `effect` — Effect 3.x and 4.2 `effect/ui`, `TaggedEnum`, `TestHostBridge`
 - `exact` — Exact `0.x` `.contract` compilation and `unmodeled` diagnostics
 - `pillars` — Verification domains across `@ontoapp/screenproof/check`
-- `browser` — Dual-engine CDP oracle, crawler rollback, HTML replay reports
+- `browser` — Dual-engine CDP oracle, live probes, jank oracle, crawler rollback, HTML reports
 - `prove` — TypeScript-to-HIR-to-Dafny-to-Bayleaf proving without `lsc`, plus vacuity checks
-- `ci` — Exit codes, `--profile`, `--max-files`, `--max-duration`, and receipt artifacts
+- `ci` — Exit codes, `--format`, `--baseline`, `--changed`, `--max-warnings`, and receipts
 
 ## Done means
 

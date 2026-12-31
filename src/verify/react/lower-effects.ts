@@ -1,14 +1,30 @@
 // lemmascript-exempt(io-adapter): Helper lowering utilities for P11 React effect hooks, async CPS continuations, and deps-intent comments.
+import {
+  collectCleanupInfo,
+  collectPostAwaitSetters,
+  extractEnclosingGuard,
+  getLine,
+  isCancelCleanupSatisfied,
+  type TsFnBody,
+  type TsModule,
+  type TsNode,
+  type TsSourceFile,
+} from "./effect-guards"
 import type { AsyncContinuationInfo, EffectHookInfo, EffectResourceInfo, ReactEffectKind, SetterCallInfo } from "./types"
 
-export type TsModule = typeof import("typescript")
-export type TsNode = import("typescript").Node
-export type TsSourceFile = import("typescript").SourceFile
+export { getLine, type TsFnBody, type TsModule, type TsNode, type TsSourceFile }
 export type TsCall = import("typescript").CallExpression
 export type TsParam = import("typescript").ParameterDeclaration
-export type TsFnBody = import("typescript").Block | import("typescript").Expression
 
-export const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+/** Return true if a dotted identifier accesses a `useRef` slot or a `*Ref.current` path. */
+export const isRefAccess = (id: string, refVars: ReadonlySet<string>): boolean => {
+  const parts = id.split(".")
+  if (refVars.has(parts[0]!)) return true
+  for (let i = 1; i < parts.length; i += 1) {
+    if (parts[i] === "current" && /ref$/i.test(parts[i - 1]!)) return true
+  }
+  return false
+}
 
 export const parseDepsIntent = (
   sourceOrLines: string | readonly string[],
@@ -51,7 +67,7 @@ export const extractDeltaStep = (argText: string, stateName: string): number | u
   return undefined
 }
 
-const collectPatternNames = (ts: TsModule, name: import("typescript").BindingName, out: Set<string>): void => {
+export const collectPatternNames = (ts: TsModule, name: import("typescript").BindingName, out: Set<string>): void => {
   if (ts.isIdentifier(name)) out.add(name.text)
   else if (ts.isObjectBindingPattern(name)) {
     for (const el of name.elements) collectPatternNames(ts, el.name, out)
@@ -79,9 +95,7 @@ export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<strin
             if (d.initializer !== undefined) visit(d.initializer, next)
             collectPatternNames(ts, d.name, next)
           }
-        } else {
-          visit(stmt, next)
-        }
+        } else visit(stmt, next)
       }
       return
     }
@@ -93,9 +107,7 @@ export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<strin
         cur = cur.expression
       }
       if (ts.isIdentifier(cur)) {
-        if (!scope.has(cur.text)) {
-          target.add(`${cur.text}.${parts.reverse().join(".")}`)
-        }
+        if (!scope.has(cur.text)) target.add(`${cur.text}.${parts.reverse().join(".")}`)
         return
       }
       visit(n.expression, scope)
@@ -115,25 +127,6 @@ export const collectIdentifiers = (ts: TsModule, node: TsNode, target: Set<strin
   visit(node, new Set(initialScope))
 }
 
-const extractEnclosingGuard = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  node: TsNode,
-  boundary: TsNode
-): { readonly guarded: boolean; readonly varName?: string; readonly cond?: string } => {
-  let cur: TsNode | undefined = node.parent
-  while (cur !== undefined && cur !== boundary) {
-    if (ts.isIfStatement(cur)) {
-      const text = cur.expression.getText(sf)
-      const m = /\b(cancelled|canceled|aborted|active|mounted|isMounted|disposed|signal\.aborted)\b/.exec(text)
-      if (m !== null) return { guarded: true, varName: m[1], cond: text }
-      return { guarded: false, cond: text }
-    }
-    cur = cur.parent
-  }
-  return { guarded: false }
-}
-
 export const lowerEffectBody = (
   ts: TsModule,
   sf: TsSourceFile,
@@ -143,7 +136,8 @@ export const lowerEffectBody = (
   hookName: "useEffect" | "useLayoutEffect",
   setterToState: ReadonlyMap<string, string>,
   reactiveVars: ReadonlySet<string>,
-  effectsUsed: Set<ReactEffectKind>
+  effectsUsed: Set<ReactEffectKind>,
+  refVars: ReadonlySet<string> = new Set()
 ): EffectHookInfo => {
   const line = getLine(sf, call)
   const cb = call.arguments[0]
@@ -155,57 +149,48 @@ export const lowerEffectBody = (
   const writes: SetterCallInfo[] = []
   const resources: EffectResourceInfo[] = []
   const asyncPoints: AsyncContinuationInfo[] = []
-  let hasCleanupReturn = false
-  let hasCancelFlagSetInCleanup = false
-  let hasAbortInCleanup = false
-  const cleanupTextParts: string[] = []
-  const hasLocalCancelFlag = cb !== undefined && /\b(cancelled|canceled|active|mounted|isMounted|disposed)\b/.test(cb.getText(sf))
+  let cleanup = { hasCleanupReturn: false, hasCancelFlagSet: false, hasAbort: false, subReleases: 0, timeoutReleases: 0, intervalReleases: 0 }
 
   if (cb !== undefined && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
     const bodyText = cb.body.getText(sf)
-    if (ts.isBlock(cb.body)) {
-      for (const stmt of cb.body.statements) {
-        if (ts.isReturnStatement(stmt) && stmt.expression !== undefined) {
-          hasCleanupReturn = true
-          const cText = stmt.expression.getText(sf)
-          cleanupTextParts.push(cText)
-          if (/\b(cancelled|canceled|disposed)\s*=\s*true|\b(active|mounted|isMounted)\s*=\s*false/.test(cText)) {
-            hasCancelFlagSetInCleanup = true
-          }
-          if (/\.abort\s*\(/.test(cText)) hasAbortInCleanup = true
-        }
-      }
-    }
-    const cleanupText = cleanupTextParts.join("\n")
+    const hasLocalCancelFlag = /\b(cancelled|canceled|active|mounted|isMounted|disposed)\b/.test(bodyText)
+    cleanup = collectCleanupInfo(ts, sf, cb.body)
     const usedIds = new Set<string>()
     collectIdentifiers(ts, cb.body, usedIds)
     for (const id of usedIds) {
+      if (isRefAccess(id, refVars)) continue
       const root = id.split(".")[0]!
       if (reactiveVars.has(id) || reactiveVars.has(root)) reads.add(id)
     }
 
-    const asyncNodes: { readonly id: string; readonly kind: "await" | "then"; readonly line: number; readonly node: TsNode }[] = []
+    let subSeen = 0
+    let timeoutSeen = 0
+    let intervalSeen = 0
+    const awaitNodes: { readonly id: string; readonly line: number; readonly node: TsNode }[] = []
+    const thenNodes: { readonly id: string; readonly line: number; readonly node: TsNode }[] = []
+
     const visit = (n: TsNode): void => {
       if (ts.isCallExpression(n)) {
         const callee = n.expression.getText(sf)
+        const tail = callee.split(".").pop() ?? ""
         const callLine = getLine(sf, n)
-        if (/^(addEventListener|subscribe|on)$/.test(callee.split(".").pop() ?? "") && !callee.endsWith("removeEventListener")) {
+        if (/^(addEventListener|subscribe|on)$/.test(tail) && !callee.endsWith("removeEventListener")) {
           effectsUsed.add("subscriptions")
-          const matched = /(removeEventListener|unsubscribe|off|unsub)/.test(cleanupText)
-          resources.push({ kind: "subscriptions", acquireApi: callee, line: callLine, hasMatchingCleanup: matched, detail: `${callee} at line ${callLine}` })
+          subSeen += 1
+          resources.push({ kind: "subscriptions", acquireApi: callee, line: callLine, hasMatchingCleanup: subSeen <= cleanup.subReleases, detail: `${callee} at line ${callLine}` })
         }
-        if (/^(setTimeout|setInterval)$/.test(callee)) {
+        if (callee === "setTimeout" || callee === "setInterval") {
           effectsUsed.add("timers")
-          const clearName = callee === "setTimeout" ? "clearTimeout" : "clearInterval"
-          resources.push({ kind: "timers", acquireApi: callee, line: callLine, hasMatchingCleanup: cleanupText.includes(clearName), detail: `${callee} at line ${callLine}` })
+          const matched = callee === "setTimeout" ? (timeoutSeen += 1) <= cleanup.timeoutReleases : (intervalSeen += 1) <= cleanup.intervalReleases
+          resources.push({ kind: "timers", acquireApi: callee, line: callLine, hasMatchingCleanup: matched, detail: `${callee} at line ${callLine}` })
         }
         if (callee === "fetch") {
           effectsUsed.add("inFlightFetches")
-          const matched = hasAbortInCleanup || (hasLocalCancelFlag && hasCancelFlagSetInCleanup)
+          const matched = cleanup.hasAbort || (hasLocalCancelFlag && cleanup.hasCancelFlagSet)
           resources.push({ kind: "inFlightFetches", acquireApi: "fetch", line: callLine, hasMatchingCleanup: matched, detail: `fetch at line ${callLine}` })
         }
         if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "then" && n.arguments[0] !== undefined) {
-          asyncNodes.push({ id: `then@${callLine}`, kind: "then", line: callLine, node: n.arguments[0] })
+          thenNodes.push({ id: `then@${callLine}`, line: callLine, node: n.arguments[0] })
         }
         const stateName = setterToState.get(callee)
         if (stateName !== undefined) {
@@ -224,7 +209,7 @@ export const lowerEffectBody = (
             readsStateDirectly: !isFunctional && new RegExp(`\\b${stateName}\\b`).test(argText),
             blockKey: `effect-${index}`,
             ...(deltaStep !== undefined ? { deltaStep } : {}),
-            guardedByCancel: guard.guarded && (hasCancelFlagSetInCleanup || hasAbortInCleanup),
+            guardedByCancel: guard.guarded && isCancelCleanupSatisfied(guard.varName, cleanup.hasCancelFlagSet, cleanup.hasAbort),
             ...(guard.varName !== undefined ? { guardVar: guard.varName } : {}),
             ...(guard.cond !== undefined ? { guardCondition: guard.cond } : {}),
             insideEffectIndex: index,
@@ -233,46 +218,46 @@ export const lowerEffectBody = (
       }
       if (ts.isAwaitExpression(n)) {
         const awaitLine = getLine(sf, n)
-        const enclosing = n.parent && ts.isExpressionStatement(n.parent) && n.parent.parent && ts.isBlock(n.parent.parent) ? n.parent.parent : cb.body
-        asyncNodes.push({ id: `await@${awaitLine}`, kind: "await", line: awaitLine, node: enclosing })
+        awaitNodes.push({ id: `await@${awaitLine}`, line: awaitLine, node: n })
       }
       ts.forEachChild(n, visit)
     }
     visit(cb.body)
 
-    for (const ap of asyncNodes) {
+    for (const ap of thenNodes) {
       const pointSetters: SetterCallInfo[] = []
-      const scanAfter = (n: TsNode): void => {
+      const scanThen = (n: TsNode): void => {
         if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
           const stateName = setterToState.get(n.expression.text)
-          if (stateName !== undefined && getLine(sf, n) >= ap.line) {
+          if (stateName !== undefined) {
             const guard = extractEnclosingGuard(ts, sf, n, ap.node)
             pointSetters.push({
               setter: n.expression.text,
               stateName,
               line: getLine(sf, n),
-              isFunctional: n.arguments[0] !== undefined && ts.isArrowFunction(n.arguments[0]),
+              isFunctional: n.arguments[0] !== undefined && (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0])),
               argText: n.arguments[0]?.getText(sf) ?? "",
               readsStateDirectly: false,
               blockKey: ap.id,
-              guardedByCancel: guard.guarded && (hasCancelFlagSetInCleanup || hasAbortInCleanup),
+              guardedByCancel: guard.guarded && isCancelCleanupSatisfied(guard.varName, cleanup.hasCancelFlagSet, cleanup.hasAbort),
               ...(guard.varName !== undefined ? { guardVar: guard.varName } : {}),
               insideEffectIndex: index,
+              inLoopOrAsync: true,
             })
           }
         }
-        ts.forEachChild(n, scanAfter)
+        ts.forEachChild(n, scanThen)
       }
-      scanAfter(ap.node)
+      scanThen(ap.node)
       if (pointSetters.length > 0) {
-        asyncPoints.push({
-          id: ap.id,
-          kind: ap.kind,
-          line: ap.line,
-          setterCalls: pointSetters,
-          guardedByCancel: pointSetters.every((s) => s.guardedByCancel),
-          effectIndex: index,
-        })
+        asyncPoints.push({ id: ap.id, kind: "then", line: ap.line, setterCalls: pointSetters, guardedByCancel: pointSetters.every((s) => s.guardedByCancel), effectIndex: index })
+      }
+    }
+
+    for (const ap of awaitNodes) {
+      const pointSetters = collectPostAwaitSetters(ts, sf, ap.node, cb.body, setterToState, index, ap.id, cleanup.hasCancelFlagSet, cleanup.hasAbort)
+      if (pointSetters.length > 0) {
+        asyncPoints.push({ id: ap.id, kind: "await", line: ap.line, setterCalls: pointSetters, guardedByCancel: pointSetters.every((s) => s.guardedByCancel), effectIndex: index })
       }
     }
     if (bodyText.includes("AbortController")) effectsUsed.add("inFlightFetches")
@@ -292,9 +277,9 @@ export const lowerEffectBody = (
     writesState: writes,
     resources,
     asyncContinuations: asyncPoints,
-    hasCleanupReturn,
-    hasCancelFlagSetInCleanup,
-    hasAbortInCleanup,
+    hasCleanupReturn: cleanup.hasCleanupReturn,
+    hasCancelFlagSetInCleanup: cleanup.hasCancelFlagSet,
+    hasAbortInCleanup: cleanup.hasAbort,
     ...(intent.ranking !== undefined ? { rankingAnnotation: intent.ranking } : {}),
   }
 }

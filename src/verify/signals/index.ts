@@ -8,13 +8,14 @@ import {
   type SignalReport,
   type SignalUpdateBatch,
 } from "../../check/signals/index"
+import { loadTypeScript, parseSourceFile, type TsModule } from "../ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
 export interface SignalExtractOptions {
   readonly fileName?: string
+  readonly sourceFile?: TsSourceFile
   readonly scheduler?: SchedulerMode
   readonly invariants?: readonly SignalInvariant[]
   readonly updates?: readonly SignalUpdateBatch[]
@@ -25,15 +26,6 @@ export interface SignalExtractResult {
   readonly framework: "solid" | "preact" | "svelte" | "effect" | "unknown"
   readonly setterToSignal: Readonly<Record<string, string>>
   readonly extractedUpdates: readonly SignalUpdateBatch[]
-}
-
-const loadTs = async (): Promise<TsModule | undefined> => {
-  try {
-    const mod = await import("typescript")
-    return (mod as { readonly default?: TsModule }).default ?? mod
-  } catch {
-    return undefined
-  }
 }
 
 const isConditional = (ts: TsModule, node: TsNode, boundary: TsNode): boolean => {
@@ -134,11 +126,11 @@ const collectDepsInBody = (ts: TsModule, sf: TsSourceFile, body: TsNode, signalI
  * Extract a P29 `SignalGraph` from Solid, Preact, Svelte 5 runes, or Effect-style reactive TS code.
  */
 export const extractSignalGraph = async (source: string, opts: SignalExtractOptions = {}): Promise<SignalExtractResult> => {
-  const ts = await loadTs()
+  const ts = await loadTypeScript()
   if (ts === undefined) {
     return { graph: { scheduler: opts.scheduler ?? "push-naive", nodes: [] }, framework: "unknown", setterToSignal: {}, extractedUpdates: [] }
   }
-  const sf = ts.createSourceFile(opts.fileName ?? "signals.ts", source, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, opts.fileName ?? "signals.ts", source)
   const nodes: SignalNode[] = []
   const signalIds = new Set<string>()
   const setterToSignal: Record<string, string> = {}

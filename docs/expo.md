@@ -83,6 +83,6 @@ const geometry = await driver.verifyGeometry()
 
 ## Build-time Expo config hook
 
-Wrap your Expo config with `withExpoScreenproof` from `@ontoapp/screenproof/bundler` to run checks at build time without injecting runtime overlays.
+Wrap your Expo config with `withExpoScreenproof` from `@ontoapp/screenproof/bundler` to run checks at build time without injecting runtime overlays. See [Bundler integration](./bundler.md).
 
 See [React](./react.md) and [Config and presets](./config-and-presets.md).

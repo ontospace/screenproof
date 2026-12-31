@@ -1,12 +1,13 @@
 // lemmascript-exempt(io-adapter): Shared CLI output helpers and lightweight metadata commands (rules, explain, skill, init, replay, statechart).
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
-import { formatReceiptMarkdown, formatReceiptText, type VerificationReceipt } from "../receipt"
-import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
+import { formatReceiptMarkdown, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
+import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
 import { decodeReplayToken } from "../testing/index"
 import { filterRulesByProfile, findRuleById } from "./catalog"
 import { EXIT_FAIL, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
+import { formatReceiptOutput, type OutputFormat } from "./format"
 import { loadSkillDoc } from "./skill-loader"
 
 /** Parse a JSON file from disk with clear path context on error. */
@@ -43,16 +44,28 @@ export const formatAgentReceipt = (receipt: VerificationReceipt, exitCode: numbe
     replayTokens: receipt.findings.flatMap((f) => (f.replayToken !== undefined ? [f.replayToken] : [])),
   })}\n`
 
-/** Emit receipt to stdout honoring `--json` and `--agent`. */
-export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCode: number): void => {
+export interface EmitReceiptMeta {
+  readonly durationMs?: number
+  readonly baseDir?: string
+}
+
+/** Emit receipt to stdout honoring `--format`, `--json`, `--agent`, `--quiet`, and `--verbose`. */
+export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCode: number, meta: EmitReceiptMeta = {}): void => {
   writeReceiptFile(cli.receipt, receipt)
-  if (cli.json) {
-    process.stdout.write(`${JSON.stringify(receipt, null, 2)}\n`)
-  } else if (cli.agent) {
+  if (cli.agent) {
     process.stdout.write(formatAgentReceipt(receipt, exitCode))
-  } else {
-    process.stdout.write(formatReceiptText(receipt))
+    return
   }
+  const format: OutputFormat = cli.json ? "json" : (cli.format ?? "pretty")
+  process.stdout.write(
+    formatReceiptOutput(receipt, {
+      format,
+      quiet: cli.quiet,
+      verbose: cli.verbose,
+      ...(meta.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+      ...(meta.baseDir !== undefined ? { baseDir: meta.baseDir } : {}),
+    })
+  )
 }
 
 /** Run `screenproof rules`. */
@@ -64,7 +77,7 @@ export const runRulesCommand = (cli: ParsedCli): number => {
   }
   process.stdout.write(`Screenproof rules (profile=${cli.profile}, ${entries.length} rule(s)):\n`)
   for (const r of entries) {
-    process.stdout.write(`  ${r.id.padEnd(36)} [${r.preset}] ${r.category.padEnd(11)} ${r.proofLevel.padEnd(18)} ${r.defaultSeverity}\n`)
+    process.stdout.write(`  ${r.id.padEnd(46)} [${r.preset}] ${r.category.padEnd(11)} ${r.proofLevel.padEnd(21)} ${r.defaultSeverity}\n`)
   }
   return EXIT_OK
 }
@@ -118,6 +131,7 @@ export const runSkillCommand = (cli: ParsedCli): number => {
 }
 
 const STARTER_CONFIG = {
+  $schema: "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
   extends: ["recommended"],
   engines: {
     z3TimeoutMs: 5000,

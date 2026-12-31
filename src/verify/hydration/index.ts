@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): P28 2-safety SSR === CSR HydrationProof with environment-indexed self-composition f(env, args), suppressHydrationWarning, and P3 HTML nesting.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
@@ -24,12 +24,23 @@ export interface HydrationFinding {
 
 export interface HydrationOptions {
   readonly fileName?: string
+  readonly sourceFile?: TsSourceFile
   readonly pureHelpers?: readonly string[]
   readonly z3Path?: string
   readonly timeoutMs?: number
   /** When false, skip flagging unknown imported calls as env-indexed (reduces false positives on whole-repo scans). */
   readonly flagUnknownExternalCalls?: boolean
+  /** When false, skip SSR-drift checks (still runs P3 HTML nesting checks). Defaults to true for direct calls. */
+  readonly checkSsrDrift?: boolean
+  /** When true, skip SMT query emission/solving (`--profile fast`). */
+  readonly skipSmt?: boolean
 }
+
+/** Return true if source contains SSR/RSC cues warranting SSR-vs-CSR drift verification. */
+export const hasSsrCues = (source: string): boolean =>
+  /["']use (?:client|server)["']/.test(source) ||
+  /\b(?:hydrateRoot|renderToString|renderToPipeableStream|renderToReadableStream|getServerSideProps|getStaticProps)\b/.test(source) ||
+  /(?:from|import\s*\()\s*["'](?:next\/|@remix-run\/|react-dom\/server|react-server-dom)/.test(source)
 
 export interface HydrationReport {
   readonly ok: boolean
@@ -99,8 +110,6 @@ const BLOCK_INSIDE_P = new Set([
 ])
 const INTERACTIVE_TAGS = new Set(["a", "button"])
 
-const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
 const hasSuppressAttr = (ts: TsModule, node: TsNode): boolean => {
   let cur: TsNode | undefined = node
   while (cur !== undefined) {
@@ -117,15 +126,6 @@ const hasSuppressAttr = (ts: TsModule, node: TsNode): boolean => {
     cur = cur.parent
   }
   return false
-}
-
-const loadTs = async (): Promise<TsModule | undefined> => {
-  try {
-    const mod = await import("typescript")
-    return (mod as { readonly default?: TsModule }).default ?? mod
-  } catch {
-    return undefined
-  }
 }
 
 interface EnvCallRecord {
@@ -188,7 +188,7 @@ const buildSelfCompositionSmt = (calls: readonly EnvCallRecord[], hasEnvBranch: 
  * and P3 invalid HTML nesting checks.
  */
 export const verifyHydration = async (source: string, opts: HydrationOptions = {}): Promise<HydrationReport> => {
-  const ts = await loadTs()
+  const ts = await loadTypeScript()
   if (ts === undefined) {
     return {
       ok: false,
@@ -200,7 +200,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
   }
   const fileName = opts.fileName ?? "component.tsx"
-  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const pureSet = new Set<string>([...PURE_BUILTINS, ...(opts.pureHelpers ?? [])])
   const envCalls: EnvCallRecord[] = []
   const findings: HydrationFinding[] = []
@@ -247,6 +247,29 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     return found
   }
 
+  const isExplicitLocaleArg = (ts: TsModule, arg: import("typescript").Expression | undefined): boolean => {
+    if (arg === undefined) return false
+    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text.trim().length > 0
+    if (ts.isArrayLiteralExpression(arg) && arg.elements.length > 0) {
+      return arg.elements.every((el) => (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) && el.text.trim().length > 0)
+    }
+    return false
+  }
+
+  const hasExplicitTimeZoneOption = (ts: TsModule, arg: import("typescript").Expression | undefined): boolean => {
+    if (arg === undefined || !ts.isObjectLiteralExpression(arg)) return false
+    for (const prop of arg.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : ""
+        if (key === "timeZone" && (ts.isStringLiteral(prop.initializer) || ts.isNoSubstitutionTemplateLiteral(prop.initializer))) {
+          return prop.initializer.text.trim().length > 0
+        }
+      }
+    }
+    return false
+  }
+
+  const checkSsrDrift = opts.checkSsrDrift !== false
   const visit = (node: TsNode, jsxStack: readonly string[], inComponent = false): void => {
     // Skip non-component top-level functions that never render JSX (e.g. plain event/IPC helpers)
     if (jsxStack.length === 0 && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && node.body !== undefined) {
@@ -262,7 +285,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       const openNode = ts.isJsxElement(node) ? node.openingElement : node
       const tag = openNode.tagName.getText(sf)
       const parent = jsxStack[jsxStack.length - 1]
-      const line = getLine(sf, openNode)
+      const line = lineOf(sf, openNode)
       if (parent === "p" && BLOCK_INSIDE_P.has(tag)) {
         pushFinding({
           code: "hydration-invalid-html-nesting",
@@ -310,7 +333,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
 
     // `typeof window` / `typeof document` / `typeof navigator` branches
-    if (ts.isTypeOfExpression(node)) {
+    if (checkSsrDrift && ts.isTypeOfExpression(node)) {
       const target = node.expression.getText(sf)
       if (target === "window" || target === "document" || target === "navigator" || target === "localStorage") {
         hasEnvBranch = true
@@ -318,7 +341,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
         pushFinding({
           code: "hydration-env-branch",
           severity: "error",
-          line: getLine(sf, node),
+          line: lineOf(sf, node),
           suppressed,
           message: `Environment branch "typeof ${target}" diverges between SSR and CSR render passes.`,
           counterexample: `env_ssr: typeof ${target} === "undefined" vs env_csr: "object"`,
@@ -326,50 +349,66 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       }
     }
 
-    // `new Date()` constructor
-    if (ts.isNewExpression(node)) {
+    // `new Date()`, `new Intl.DateTimeFormat(...)`, `new Intl.NumberFormat(...)`
+    if (checkSsrDrift && ts.isNewExpression(node)) {
       const ctor = node.expression.getText(sf)
       const suppressed = hasSuppressAttr(ts, node)
-      if (ctor === "Date" && node.arguments !== undefined && node.arguments.length === 0) {
+      if (ctor === "Date" && (node.arguments === undefined || node.arguments.length === 0)) {
         envCalls.push({
           fnSymbol: "Date_new",
-          line: getLine(sf, node),
+          line: lineOf(sf, node),
           code: "hydration-clock-mismatch",
           message: "new Date() reads wall clock and diverges between SSR and CSR.",
           suppressed,
         })
       } else if (ctor === "Intl.DateTimeFormat") {
-        envCalls.push({
-          fnSymbol: "Intl_DateTimeFormat",
-          line: getLine(sf, node),
-          code: "hydration-locale-timezone-mismatch",
-          message: "Intl.DateTimeFormat depends on host timezone/locale unless explicitly pinned.",
-          suppressed,
-        })
+        const pinned = isExplicitLocaleArg(ts, node.arguments?.[0]) && hasExplicitTimeZoneOption(ts, node.arguments?.[1])
+        if (!pinned) {
+          envCalls.push({
+            fnSymbol: "Intl_DateTimeFormat",
+            line: lineOf(sf, node),
+            code: "hydration-locale-timezone-mismatch",
+            message: "Intl.DateTimeFormat depends on host timezone/locale unless explicitly pinned.",
+            suppressed,
+          })
+        }
+      } else if (ctor === "Intl.NumberFormat") {
+        if (!isExplicitLocaleArg(ts, node.arguments?.[0])) {
+          envCalls.push({
+            fnSymbol: "Intl_NumberFormat",
+            line: lineOf(sf, node),
+            code: "hydration-locale-timezone-mismatch",
+            message: "Intl.NumberFormat depends on host locale unless an explicit locale is supplied.",
+            suppressed,
+          })
+        }
       }
     }
 
     // Call expressions
-    if (ts.isCallExpression(node)) {
+    if (checkSsrDrift && ts.isCallExpression(node)) {
       const callee = node.expression.getText(sf)
       // Effects execute strictly on the client after hydration
       if (callee === "useEffect" || callee === "useLayoutEffect" || callee === "React.useEffect" || callee === "React.useLayoutEffect") {
         return
       }
-      const line = getLine(sf, node)
+      const line = lineOf(sf, node)
       const suppressed = hasSuppressAttr(ts, node)
       if (callee === "Date.now" || callee === "performance.now") {
         envCalls.push({ fnSymbol: callee, line, code: "hydration-clock-mismatch", message: `${callee}() is environment-dependent and differs between SSR and CSR.`, suppressed })
       } else if (callee === "Math.random" || callee === "crypto.randomUUID" || callee === "crypto.getRandomValues") {
         envCalls.push({ fnSymbol: callee, line, code: "hydration-random-mismatch", message: `${callee}() produces distinct outputs on SSR vs CSR.`, suppressed })
       } else if (/\.(toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset)$/.test(callee)) {
-        envCalls.push({
-          fnSymbol: callee,
-          line,
-          code: "hydration-locale-timezone-mismatch",
-          message: `${callee}() depends on runtime timezone/locale and mismatches across SSR/CSR.`,
-          suppressed,
-        })
+        const pinned = isExplicitLocaleArg(ts, node.arguments[0]) && hasExplicitTimeZoneOption(ts, node.arguments[1])
+        if (!pinned) {
+          envCalls.push({
+            fnSymbol: callee,
+            line,
+            code: "hydration-locale-timezone-mismatch",
+            message: `${callee}() depends on runtime timezone/locale and mismatches across SSR/CSR.`,
+            suppressed,
+          })
+        }
       } else if (localHelpers.get(callee) === true) {
         envCalls.push({
           fnSymbol: callee,
@@ -398,7 +437,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
 
     // Direct browser globals in render
-    if (ts.isPropertyAccessExpression(node)) {
+    if (checkSsrDrift && ts.isPropertyAccessExpression(node)) {
       const root = node.expression.getText(sf)
       if (
         (root === "window" || root === "document" || root === "navigator" || root === "localStorage" || root === "sessionStorage") &&
@@ -408,7 +447,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
         pushFinding({
           code: "hydration-env-branch",
           severity: "error",
-          line: getLine(sf, node),
+          line: lineOf(sf, node),
           suppressed: hasSuppressAttr(ts, node),
           message: `Direct browser global "${root}.${node.name.text}" accessed during render diverges between SSR and CSR.`,
           counterexample: `env_ssr: ${root} undefined vs env_csr: ${root}.${node.name.text} defined`,
@@ -421,7 +460,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
   visit(sf, [])
 
   const activeEnvCalls = envCalls.filter((c) => !c.suppressed)
-  const smtQuery = activeEnvCalls.length > 0 || hasEnvBranch ? buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch) : undefined
+  const smtQuery = opts.skipSmt !== true && (activeEnvCalls.length > 0 || hasEnvBranch) ? buildSelfCompositionSmt(activeEnvCalls, hasEnvBranch) : undefined
   const receipts: EngineReceipt[] = []
   const proofLevel: ProofLevel = "static-ir-proved"
 

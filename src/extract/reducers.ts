@@ -1,7 +1,7 @@
 // lemmascript-exempt(io-adapter): Auto-extracts Statechart models from useReducer, XState createMachine, and init/update TS/TSX ASTs.
 import type { StateNode, Statechart, Transition } from "../check/statechart/types"
+import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
 
-type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 type TsExpression = import("typescript").Expression
@@ -31,20 +31,6 @@ const EVENT_KEYS = ["type", "kind", "tag", "event", "action"] as const
 const ERROR_STATE_RE = /(?:^|[_-])(error|err|failed|failure|invalid|fault|rejected)(?:$|[_-])/i
 const TERMINAL_STATE_RE = /^(done|complete|completed|finished|submitted|final|closed|destroyed|archived)$/i
 
-let cachedTs: TsModule | null | undefined
-const loadTs = async (override?: TsModule): Promise<TsModule | undefined> => {
-  if (override !== undefined) return override
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  try {
-    cachedTs = await import("typescript")
-    return cachedTs
-  } catch {
-    cachedTs = null
-    return undefined
-  }
-}
-
-const lineOf = (sf: TsSourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 const isFnLike = (ts: TsModule, node: TsNode): node is TsFnLike => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)
 
 const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
@@ -374,13 +360,9 @@ const extractXstateMachine = (ts: TsModule, obj: TsObj, fallbackId: string): Sta
 
 /** Extract `Statechart` models from `useReducer`, XState `createMachine`, and `init`/`update` definitions. */
 export const extractReducers = async (options: ExtractReducersOptions): Promise<readonly ExtractedStatechart[]> => {
-  const ts = await loadTs(options.ts)
+  const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return []
-  const sf =
-    options.sourceFile ??
-    (options.source !== undefined
-      ? ts.createSourceFile(options.filePath, options.source, ts.ScriptTarget.Latest, true, options.filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-      : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return []
 
   const fnDefs = new Map<string, TsFnLike>()

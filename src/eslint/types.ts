@@ -57,12 +57,30 @@ export interface EslintSourceCode {
   getText?: (node?: AstNode) => string
 }
 
+export interface EslintFix {
+  readonly range: readonly [number, number]
+  readonly text: string
+}
+
+export interface EslintRuleFixer {
+  replaceText: (node: AstNode, text: string) => EslintFix
+  replaceTextRange: (range: readonly [number, number], text: string) => EslintFix
+}
+
+export interface EslintSuggestionDescriptor {
+  readonly messageId?: string
+  readonly desc?: string
+  readonly data?: Readonly<Record<string, string>>
+  readonly fix: (fixer: EslintRuleFixer) => EslintFix | readonly EslintFix[] | null
+}
+
 export interface EslintReportDescriptor {
   readonly node?: AstNode
   readonly loc?: AstSourceLocation
   readonly messageId: string
   readonly data?: Readonly<Record<string, string>>
   readonly message?: string
+  readonly suggest?: readonly EslintSuggestionDescriptor[]
 }
 
 export interface EslintRuleContext {
@@ -82,6 +100,8 @@ export interface EslintRuleMeta {
     readonly recommended?: boolean
     readonly url?: string
   }
+  readonly fixable?: "code" | "whitespace"
+  readonly hasSuggestions?: boolean
   readonly schema: readonly unknown[]
   readonly messages: Readonly<Record<string, string>>
 }

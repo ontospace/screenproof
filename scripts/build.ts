@@ -1,9 +1,10 @@
-// lemmascript-exempt(build-script): Bundle all 12 code subpaths plus CLI bin with nodenext .d.ts imports, use-client banners, and zero Bun globals.
+// lemmascript-exempt(build-script): Bundle all 12 code subpaths plus CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { dirname, join, relative, resolve } from "node:path"
 
 const ROOT = resolve(import.meta.dir, "..")
+const SRC = join(ROOT, "src")
 const DIST = join(ROOT, "dist")
 const PKG = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 
@@ -45,29 +46,49 @@ const EXTERNAL_SPECS = [
   "eslint",
 ]
 
-const buildOne = async (item: BuildItem): Promise<void> => {
-  const abs = join(ROOT, item.entry)
-  if (!existsSync(abs)) return
+const NODE_IMPORT_RE = /(?:from|import)\s+["']node:|import\s*\(\s*["']node:|require\s*\(\s*["']node:/
+
+const verifyOutputSafety = (relPath: string, code: string, target: "browser" | "node"): void => {
+  if (/\bBun\.[A-Za-z_]/.test(code)) throw new Error(`Built bundle ${relPath} leaked a Bun.* global`)
+  if (target === "browser" && NODE_IMPORT_RE.test(code)) throw new Error(`Browser bundle ${relPath} leaked a node:* import`)
+}
+
+const buildTargetGroup = async (target: "browser" | "node", items: readonly BuildItem[]): Promise<number> => {
+  const present = items.filter((item) => existsSync(join(ROOT, item.entry)))
+  if (present.length === 0) return 0
   const result = await Bun.build({
-    entrypoints: [abs],
-    target: item.target,
+    entrypoints: present.map((item) => join(ROOT, item.entry)),
+    root: SRC,
+    outdir: DIST,
+    target,
     format: "esm",
-    splitting: false,
+    splitting: true,
     minify: true,
+    naming: {
+      entry: "[dir]/[name].mjs",
+      chunk: `chunks/${target}-[name]-[hash].mjs`,
+    },
     external: EXTERNAL_SPECS,
     define: { __SCREENPROOF_VERSION__: JSON.stringify(PKG.version) },
   })
-  if (!result.success) throw new Error(`Build failed for ${item.entry}: ${result.logs.map(String).join("\n")}`)
-  const output = result.outputs[0]
-  if (!output) throw new Error(`No output emitted for ${item.entry}`)
-  let code = await output.text()
-  if (item.useClient && !code.startsWith('"use client"')) code = `"use client";\n${code}`
-  if (item.isBin && !code.startsWith("#!")) code = `#!/usr/bin/env node\n${code}`
-  const outPath = join(DIST, item.out)
-  mkdirSync(dirname(outPath), { recursive: true })
-  writeFileSync(outPath, code, { encoding: "utf8", mode: item.isBin ? 0o755 : 0o644 })
-  if (/\bBun\.[A-Za-z_]/.test(code)) throw new Error(`Built bundle ${item.out} leaked a Bun.* global`)
-  if (item.target === "browser" && /from\s+["']node:/.test(code)) throw new Error(`Browser bundle ${item.out} leaked a node:* import`)
+  if (!result.success) throw new Error(`Build failed for ${target} target: ${result.logs.map(String).join("\n")}`)
+
+  for (const output of result.outputs) {
+    const relOut = relative(DIST, output.path).replaceAll("\\", "/")
+    const code = readFileSync(output.path, "utf8")
+    verifyOutputSafety(relOut, code, target)
+  }
+
+  for (const item of present) {
+    const outPath = join(DIST, item.out)
+    if (!existsSync(outPath)) throw new Error(`Expected output missing for ${item.entry} at ${item.out}`)
+    let code = readFileSync(outPath, "utf8")
+    if (item.useClient && !code.startsWith('"use client"')) code = `"use client";\n${code}`
+    if (item.isBin && !code.startsWith("#!")) code = `#!/usr/bin/env node\n${code}`
+    writeFileSync(outPath, code, "utf8")
+    if (item.isBin) chmodSync(outPath, 0o755)
+  }
+  return present.length
 }
 
 const rewriteDeclImports = (dir: string): void => {
@@ -97,17 +118,18 @@ const emitDecl = (configFile: string): void => {
 
 const run = async (): Promise<void> => {
   if (existsSync(DIST)) rmSync(DIST, { recursive: true, force: true })
-  let count = 0
-  for (const item of ENTRIES) {
-    if (existsSync(join(ROOT, item.entry))) {
-      await buildOne(item)
-      count += 1
-    }
-  }
+  const browserCount = await buildTargetGroup(
+    "browser",
+    ENTRIES.filter((e) => e.target === "browser")
+  )
+  const nodeCount = await buildTargetGroup(
+    "node",
+    ENTRIES.filter((e) => e.target === "node")
+  )
   emitDecl("tsconfig.build-browser.json")
   emitDecl("tsconfig.build-node.json")
   rewriteDeclImports(DIST)
-  console.log(`build: emitted ${count} bundle(s) and nodenext declarations into dist/`)
+  console.log(`build: emitted ${browserCount + nodeCount} split bundle(s) and nodenext declarations into dist/`)
 }
 
 run().catch((err: unknown) => {

@@ -1,4 +1,5 @@
 // lemmascript-exempt(io-adapter): Drop-in ESLint 9 flat plugin and Oxlint jsPlugins subpath with zero hard imports from eslint or oxlint.
+import { readFileSync } from "node:fs"
 import type {
   AstComment,
   AstNode,
@@ -8,6 +9,7 @@ import type {
   EslintRule,
   EslintRuleContext,
   EslintRuleEntry,
+  EslintSuggestionDescriptor,
   OxlintJsPluginEntry,
   OxlintPresetConfig,
 } from "./types.js"
@@ -17,6 +19,7 @@ export type {
   AstNode,
   AstPosition,
   AstSourceLocation,
+  EslintFix,
   EslintFlatConfig,
   EslintPlugin,
   EslintPluginMeta,
@@ -24,16 +27,32 @@ export type {
   EslintRule,
   EslintRuleContext,
   EslintRuleEntry,
+  EslintRuleFixer,
   EslintRuleListener,
   EslintRuleMeta,
   EslintRuleSeverity,
   EslintSourceCode,
+  EslintSuggestionDescriptor,
   OxlintJsPluginEntry,
   OxlintOverrideConfig,
   OxlintPresetConfig,
 } from "./types.js"
 
-export const meta: EslintPluginMeta = { name: "screenproof", version: "1.0.0" }
+declare const __SCREENPROOF_VERSION__: string | undefined
+
+const readPackageVersion = (): string => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { readonly version?: unknown }
+    if (typeof pkg.version === "string" && pkg.version.length > 0) return pkg.version
+  } catch {
+    // Fall back to build-time define when bundled without adjacent package.json.
+  }
+  return typeof __SCREENPROOF_VERSION__ === "string" ? __SCREENPROOF_VERSION__ : "0.0.0"
+}
+
+const RULE_DOC_BASE = "https://github.com/ontospace/screenproof/blob/main/docs/eslint-and-oxlint.md"
+
+export const meta: EslintPluginMeta = { name: "screenproof", version: readPackageVersion() }
 
 const VERIFIED_BOUNDARY_RE = /\bscreenproof\s+verified-boundary\s*\([^)]*\S[^)]*\)/
 const DEPS_INTENT_RE = /\bscreenproof\s+deps-intent\s*\([^)]*\S[^)]*\)/
@@ -144,13 +163,34 @@ const hasSandboxEscape = (variants: readonly string[] | undefined): boolean =>
     return tokens.has("allow-scripts") && tokens.has("allow-same-origin")
   })
 
+const buildSandboxSuggestions = (valueNode: AstNode | undefined): readonly EslintSuggestionDescriptor[] | undefined => {
+  if (!valueNode || valueNode.type !== "Literal" || typeof valueNode.value !== "string") return undefined
+  const quote = typeof valueNode.raw === "string" && valueNode.raw.startsWith("'") ? "'" : '"'
+  const tokens = valueNode.value.split(/\s+/).filter(Boolean)
+  const makeReplacement = (dropToken: string): string => {
+    const kept = tokens.filter((t) => t.toLowerCase() !== dropToken).join(" ")
+    return `${quote}${kept}${quote}`
+  }
+  return [
+    { messageId: "removeSameOrigin", fix: (fixer) => fixer.replaceText(valueNode, makeReplacement("allow-same-origin")) },
+    { messageId: "removeScripts", fix: (fixer) => fixer.replaceText(valueNode, makeReplacement("allow-scripts")) },
+  ]
+}
+
 const noUnsafeIframeSandbox: EslintRule = {
   meta: {
     type: "problem",
-    docs: { description: "Disallow combining allow-scripts and allow-same-origin on an iframe sandbox attribute.", recommended: true },
+    docs: {
+      description: "Disallow combining allow-scripts and allow-same-origin on an iframe sandbox attribute.",
+      recommended: true,
+      url: `${RULE_DOC_BASE}#no-unsafe-iframe-sandbox`,
+    },
+    hasSuggestions: true,
     schema: [],
     messages: {
       unsafeSandbox: "Do not combine allow-scripts and allow-same-origin on <iframe> sandbox; the framed document can remove its own sandbox attribute.",
+      removeSameOrigin: "Remove allow-same-origin to isolate untrusted iframe scripts.",
+      removeScripts: "Remove allow-scripts to disallow script execution in the iframe.",
     },
   },
   create: (context) => {
@@ -177,8 +217,10 @@ const noUnsafeIframeSandbox: EslintRule = {
         const tag = node.name as AstNode | undefined
         if (tag?.type !== "JSXIdentifier" || tag.name !== "iframe") return
         const attr = node.attributes?.find((a) => a.type === "JSXAttribute" && (a.name as AstNode | undefined)?.name === "sandbox")
-        if (attr && hasSandboxEscape(evaluateStaticStrings(attr.value as AstNode | undefined, constStrings, constArrays))) {
-          context.report({ node: attr, messageId: "unsafeSandbox" })
+        const attrValue = attr?.value as AstNode | undefined
+        if (attr && hasSandboxEscape(evaluateStaticStrings(attrValue, constStrings, constArrays))) {
+          const suggest = buildSandboxSuggestions(attrValue)
+          context.report({ node: attr, messageId: "unsafeSandbox", ...(suggest ? { suggest } : {}) })
         }
       },
       CallExpression: (node) => {
@@ -189,8 +231,10 @@ const noUnsafeIframeSandbox: EslintRule = {
         const prop = node.arguments[1].properties?.find(
           (p) => p.type === "Property" && ((p.key?.type === "Identifier" && p.key.name === "sandbox") || (p.key?.type === "Literal" && p.key.value === "sandbox"))
         )
-        if (prop && hasSandboxEscape(evaluateStaticStrings(prop.value as AstNode | undefined, constStrings, constArrays))) {
-          context.report({ node: prop, messageId: "unsafeSandbox" })
+        const propValue = prop?.value as AstNode | undefined
+        if (prop && hasSandboxEscape(evaluateStaticStrings(propValue, constStrings, constArrays))) {
+          const suggest = buildSandboxSuggestions(propValue)
+          context.report({ node: prop, messageId: "unsafeSandbox", ...(suggest ? { suggest } : {}) })
         }
       },
     }
@@ -227,7 +271,11 @@ const getDynamicEvalKind = (node: AstNode): string | undefined => {
 const noDynamicEvalEscape: EslintRule = {
   meta: {
     type: "problem",
-    docs: { description: "Disallow dynamic code evaluation escapes outside explicit screenproof verified-boundary(...) markers.", recommended: true },
+    docs: {
+      description: "Disallow dynamic code evaluation escapes outside explicit screenproof verified-boundary(...) markers.",
+      recommended: true,
+      url: `${RULE_DOC_BASE}#no-dynamic-eval-escape`,
+    },
     schema: [],
     messages: {
       dynamicEvalEscape: "Avoid {{kind}} outside an explicit verified boundary. Wrap or annotate with `screenproof verified-boundary(<reason>)`.",
@@ -255,9 +303,16 @@ const suppressesExhaustiveDeps = (commentValue: string): boolean => {
 const requireDepsIntent: EslintRule = {
   meta: {
     type: "problem",
-    docs: { description: "Require a screenproof deps-intent(<reason>) rationale when disabling exhaustive-deps.", recommended: true },
+    docs: {
+      description: "Require a screenproof deps-intent(<reason>) rationale when disabling exhaustive-deps.",
+      recommended: true,
+      url: `${RULE_DOC_BASE}#require-deps-intent`,
+    },
     schema: [],
-    messages: { missingDepsIntent: "Suppressing exhaustive-deps requires a `screenproof deps-intent(<reason>)` rationale comment." },
+    messages: {
+      missingDepsIntent:
+        "Suppressing exhaustive-deps requires a `screenproof deps-intent(<reason>)` rationale comment (e.g. `// eslint-disable-next-line react-hooks/exhaustive-deps -- screenproof deps-intent(run once on mount)`).",
+    },
   },
   create: (context) => ({
     Program: () => {
@@ -377,11 +432,46 @@ export const screenproofJsxOverride = (preset: OxlintPresetConfig = oxlint.recom
   overrides: [{ files: [...files], ...(preset.rules ? { rules: { ...preset.rules } } : {}) }],
 })
 
+const A11Y_STRICT_RULES: Readonly<Record<string, EslintRuleEntry>> = {
+  "jsx-a11y/alt-text": "error",
+  "jsx-a11y/anchor-has-content": "error",
+  "jsx-a11y/aria-props": "error",
+  "jsx-a11y/aria-proptypes": "error",
+  "jsx-a11y/aria-role": "error",
+  "jsx-a11y/aria-unsupported-elements": "error",
+  "jsx-a11y/heading-has-content": "error",
+  "jsx-a11y/iframe-has-title": "error",
+  "jsx-a11y/label-has-associated-control": "error",
+  "jsx-a11y/no-aria-hidden-on-focusable": "error",
+  "jsx-a11y/role-has-required-aria-props": "error",
+  "jsx-a11y/role-supports-aria-props": "error",
+  "jsx-a11y/tabindex-no-positive": "error",
+}
+
+const ESLINT_SECURITY_STRICT_RULES: Readonly<Record<string, EslintRuleEntry>> = {
+  "no-eval": "error",
+  "no-implied-eval": "error",
+  "no-new-func": "error",
+  "no-script-url": "error",
+  "no-proto": "error",
+  "no-caller": "error",
+  "no-extend-native": "error",
+  "no-with": "error",
+}
+
 const mutableConfigs: Record<string, EslintFlatConfig> = {}
 const plugin: EslintPlugin = { meta, rules, configs: mutableConfigs }
 const recommendedConfig: EslintFlatConfig = { name: "screenproof/recommended", plugins: { screenproof: plugin }, rules: { ...SCREENPROOF_RULES } }
-const a11yStrictConfig: EslintFlatConfig = { name: "screenproof/a11y-strict", plugins: { screenproof: plugin }, rules: { ...SCREENPROOF_RULES } }
-const securityStrictConfig: EslintFlatConfig = { name: "screenproof/security-strict", plugins: { screenproof: plugin }, rules: { ...SCREENPROOF_RULES } }
+const a11yStrictConfig: EslintFlatConfig = {
+  name: "screenproof/a11y-strict",
+  plugins: { screenproof: plugin },
+  rules: { ...SCREENPROOF_RULES, ...A11Y_STRICT_RULES },
+}
+const securityStrictConfig: EslintFlatConfig = {
+  name: "screenproof/security-strict",
+  plugins: { screenproof: plugin },
+  rules: { ...SCREENPROOF_RULES, ...ESLINT_SECURITY_STRICT_RULES },
+}
 
 mutableConfigs.recommended = recommendedConfig
 mutableConfigs.a11yStrict = a11yStrictConfig

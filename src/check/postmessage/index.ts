@@ -195,9 +195,9 @@ export const checkIframeSandbox = (iframes: readonly IframeSpec[]): PostMessageR
 }
 
 export type OAuthTraceEvent =
-  | { readonly kind: "authorize"; readonly state: string; readonly codeChallenge?: string; readonly codeChallengeMethod?: "S256" | "plain" }
-  | { readonly kind: "callback"; readonly state?: string; readonly codeVerifier?: string }
-  | { readonly kind: "tokenExchange"; readonly codeVerifier?: string }
+  | { readonly kind: "authorize"; readonly state: string; readonly codeChallenge?: string; readonly codeChallengeMethod?: "S256" | "plain"; readonly location?: string }
+  | { readonly kind: "callback"; readonly state?: string; readonly codeVerifier?: string; readonly location?: string }
+  | { readonly kind: "tokenExchange"; readonly codeVerifier?: string; readonly location?: string }
 
 /** Verify client OAuth 2.0 `state` CSRF binding and PKCE `S256` trace invariants. */
 export const checkOAuthTrace = (events: readonly OAuthTraceEvent[]): PostMessageReport => {
@@ -208,7 +208,7 @@ export const checkOAuthTrace = (events: readonly OAuthTraceEvent[]): PostMessage
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i]
     if (ev === undefined) continue
-    const loc = `oauth-step-${i}`
+    const loc = ev.location ?? `oauth-step-${i}`
     if (ev.kind === "authorize") {
       if (ev.state.trim().length < 16) {
         findings.push({ code: "oauth-violation", severity: "error", location: loc, message: `OAuth state "${ev.state}" is missing or too short (< 16 chars).` })

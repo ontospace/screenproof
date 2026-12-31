@@ -40,7 +40,7 @@ export type ReactFindingCode =
 
 export interface ReactFinding {
   readonly code: ReactFindingCode
-  readonly severity: "error" | "warning" | "inconclusive"
+  readonly severity: "error" | "warning" | "info" | "inconclusive"
   readonly component: string
   readonly line: number
   readonly message: string
@@ -66,6 +66,7 @@ export interface ReactVerifyOptions {
   readonly z3Path?: string
   readonly timeoutMs?: number
   readonly maxBmcDepth?: number
+  readonly skipSmt?: boolean
 }
 
 export interface ReactVerificationReport {
@@ -92,6 +93,7 @@ export interface ReactTreeOptions {
   readonly hookSummaries?: Readonly<Record<string, HookSummary>>
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly skipSmt?: boolean
 }
 
 export interface ReactTreeReport {
@@ -119,6 +121,7 @@ export interface SetterCallInfo {
   readonly guardVar?: string
   readonly insideEffectIndex?: number
   readonly guardCondition?: string
+  readonly inLoopOrAsync?: boolean
 }
 
 /** Internal lowered representation of an async continuation point calling a setter. */

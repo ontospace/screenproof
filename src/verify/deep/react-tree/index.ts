@@ -1,4 +1,5 @@
 // lemmascript-exempt(io-adapter): Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
+import { loadTypeScript, parseSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
 import { verifyCommitOrder } from "./commit-order"
@@ -113,11 +114,13 @@ const REACT_TREE_DEEP_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
  * and concurrent tearing / optimistic rollback / `use(promise)` livelock checks.
  */
 export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeDeepReport> => {
+  const ts = await loadTypeScript()
+  const parsedFiles = ts !== undefined ? files.map((f) => (f.sourceFile !== undefined ? f : { ...f, sourceFile: parseSourceFile(ts, f.path, f.code) })) : files
   const [pingPong, commitOrder, identityLeak, concurrent] = await Promise.all([
-    verifyPingPong(files, opts),
-    verifyCommitOrder(files, opts),
-    verifyIdentityLeak(files, opts),
-    verifyConcurrent(files, opts),
+    verifyPingPong(parsedFiles, opts),
+    verifyCommitOrder(parsedFiles, opts),
+    verifyIdentityLeak(parsedFiles, opts),
+    verifyConcurrent(parsedFiles, opts),
   ])
 
   const findings = [...pingPong.findings, ...commitOrder.findings, ...identityLeak.findings, ...concurrent.findings]

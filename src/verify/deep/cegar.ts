@@ -1,7 +1,10 @@
 // lemmascript-exempt(io-adapter): Browser-grounded CEGAR witness confirmer over pure CDP and BrowserPageLike.
 import type { CdpPage } from "../../browser/cdp-client"
+import { buildActionSelector, escapeCssAttrValue } from "../../browser/crawler"
 import type { BrowserPageLike } from "../../browser/geometry-oracle"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../../receipt"
+
+export { buildActionSelector, escapeCssAttrValue }
 
 /** Viewport dimensions and optional root font scaling for occlusion reproduction. */
 export interface CegarViewport {
@@ -93,31 +96,9 @@ interface JankProbe {
 const DEFAULT_MAX_WITNESSES = 50
 const DEFAULT_SAMPLE_MS = 500
 const MAX_RAF_FRAMES = 600
-const RAW_SELECTOR_PREFIX = /^[#.[]/
 
 /** Return the receipt rule ID associated with a CEGAR witness kind. */
 export const cegarRuleId = (kind: CegarWitness["kind"]): string => `cegar/${kind}`
-
-/** Escape a string for safe inclusion inside a double-quoted CSS attribute selector. */
-export const escapeCssAttrValue = (value: string): string => {
-  let out = ""
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    const ch = value[i] ?? ""
-    if (code === 0) out += "\\fffd "
-    else if (code <= 0x1f || code === 0x7f) out += `\\${code.toString(16)} `
-    else if (ch === "\\" || ch === '"') out += `\\${ch}`
-    else out += ch
-  }
-  return out
-}
-
-/** Build a CSS selector for an action key or pass through a raw CSS selector prefix. */
-export const buildActionSelector = (action: string): string => {
-  if (RAW_SELECTOR_PREFIX.test(action)) return action
-  const escaped = escapeCssAttrValue(action)
-  return `[data-action="${escaped}"], [data-onto-action="${escaped}"]`
-}
 
 const hasNavigate = (page: CegarPage): page is CdpPage => "navigate" in page && typeof page.navigate === "function"
 const toErrorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error))
@@ -152,10 +133,10 @@ const clickAction = async (page: CegarPage, action: string): Promise<void> => {
     await page.click(selector)
     return
   }
-  const ok = await page.evaluate<boolean>(
-    `(() => { try { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.click === "function") el.click(); return true; } catch { return false; } })()`
+  const result = await page.evaluate<{ readonly ok: boolean; readonly error?: string }>(
+    `(() => { try { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return { ok: false }; if (typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center", inline: "center" }); if (typeof el.click === "function") el.click(); return { ok: true }; } catch (err) { return { ok: false, error: err && typeof err.message === "string" ? err.message : String(err) }; } })()`
   )
-  if (!ok) throw new Error(`Action selector not found: ${selector}`)
+  if (!result.ok) throw new Error(result.error !== undefined ? `Action selector error for ${selector}: ${result.error}` : `Action selector not found: ${selector}`)
 }
 
 const replayActions = async (page: CegarPage, actions: readonly string[], opts: CegarConfirmOptions): Promise<string | null> => {
@@ -178,7 +159,12 @@ const buildOcclusionScript = (selector: string, expectedOccludedBy: string | und
     return action ? '[data-action="' + action + '"]' : el.id ? "#" + el.id : String(el.tagName).toLowerCase();
   };
   let target = null;
-  try { target = document.querySelector(${JSON.stringify(selector)}); } catch { return { found: false, invalidSelector: true }; }
+  try {
+    target = document.querySelector(${JSON.stringify(selector)});
+  } catch (err) {
+    if (err && (err.name === "SyntaxError" || err.name === "DOMException")) return { found: false, invalidSelector: true };
+    throw err;
+  }
   if (!target) return { found: false };
   const savedX = window.scrollX || 0, savedY = window.scrollY || 0;
   const r0 = target.getBoundingClientRect();
@@ -193,7 +179,13 @@ const buildOcclusionScript = (selector: string, expectedOccludedBy: string | und
   let occludedByMatches = false;
   const expectedSel = ${JSON.stringify(expectedOccludedBy ?? null)};
   if (occluded && expectedSel !== null && hit) {
-    try { const b = document.querySelector(expectedSel); occludedByMatches = Boolean(b && (hit === b || b.contains(hit) || hit.contains(b))); } catch { occludedByMatches = false; }
+    try {
+      const b = document.querySelector(expectedSel);
+      occludedByMatches = Boolean(b && (hit === b || b.contains(hit) || hit.contains(b)));
+    } catch (err) {
+      if (err && (err.name === "SyntaxError" || err.name === "DOMException")) occludedByMatches = false;
+      else throw err;
+    }
   }
   if (!inView && typeof window.scrollTo === "function") window.scrollTo(savedX, savedY);
   const rawFont = parseFloat(document.documentElement.style.fontSize || "");
@@ -213,7 +205,12 @@ const buildRaceProbeScript = (targetSelector: string | undefined): string => `((
   const sel = ${JSON.stringify(targetSelector ?? null)};
   if (sel === null) return { errorCount, rejectionCount, targetFound: true, targetText: "", targetDisabled: false, targetErrorAttr: false, stalledLoading: false };
   let el = null;
-  try { el = document.querySelector(sel); } catch { el = null; }
+  try {
+    el = document.querySelector(sel);
+  } catch (err) {
+    if (err && (err.name === "SyntaxError" || err.name === "DOMException")) el = null;
+    else throw err;
+  }
   if (!el) return { errorCount, rejectionCount, targetFound: false, targetText: "", targetDisabled: false, targetErrorAttr: false, stalledLoading: false };
   const ga = (k) => (typeof el.getAttribute === "function" ? el.getAttribute(k) : null);
   const dataError = ga("data-error");

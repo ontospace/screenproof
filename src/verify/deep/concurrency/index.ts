@@ -1,6 +1,6 @@
 // lemmascript-exempt(io-adapter): Barrel runner for the deep async races, query/cache coherency, event-loop, and multi-tab SW/IDB verification suite.
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
-import { loadTypeScript } from "../../hir"
+import { loadTypeScript, parseSourceFile } from "../../ast-utils"
 import { verifyEventLoop, type EventLoopFinding, type EventLoopFindingCode, type EventLoopOptions, type EventLoopReport } from "./event-loop"
 import { verifyPromiseGraph, type PromiseGraphFinding, type PromiseGraphFindingCode, type PromiseGraphOptions, type PromiseGraphReport } from "./promise-graph"
 import {
@@ -91,9 +91,7 @@ const highestProofLevel = (reports: readonly { readonly proofLevel: ProofLevel }
 export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrencyOptions = {}): Promise<DeepConcurrencyReport> => {
   const ts = await loadTypeScript()
   const fileName = opts.fileName ?? "module.tsx"
-  const sf =
-    opts.sourceFile ??
-    (ts !== undefined ? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) : undefined)
+  const sf = opts.sourceFile ?? (ts !== undefined ? parseSourceFile(ts, fileName, source) : undefined)
 
   const [queryCache, eventLoop, promiseGraph, swMultitab] = await Promise.all([
     verifyQueryCache(source, {
@@ -113,23 +111,28 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
   const trustBoundary: TrustBoundaryItem[] = [...queryCache.trustBoundary, ...eventLoop.trustBoundary, ...promiseGraph.trustBoundary, ...swMultitab.trustBoundary]
 
   const proved: ReceiptClaim[] = []
-  if (queryCache.ok) {
+  const hasQueryCue =
+    /\b(?:useQuery|useInfiniteQuery|useSuspenseQuery|useMutation|useSWR|useSWRImmutable|cancelQueries|invalidateQueries|removeQueries|resetQueries|mutate)\b/.test(source)
+  const hasEventCue = /\b(?:onBlur|onClick|createPortal|attachShadow|customElements|onChange|useSearchParams)\b/.test(source)
+  const hasPromiseCue = /\b(?:async|await|fetch|AbortController|Promise)\b/.test(source)
+  const hasSwCue = /\b(?:indexedDB|skipWaiting|clients\.claim|caches\.|BroadcastChannel|storage)\b/.test(source)
+  if (queryCache.ok && hasQueryCue) {
     proved.push({
       subject: fileName,
       property: "query/cache prefix coverage and optimistic rollback linearizability",
       level: queryCache.proofLevel,
-      detail: `${queryCache.receipts.length} Z3 receipt(s)`,
+      detail: queryCache.proofLevel === "bounded-model-checked" ? "DPOR checked" : "static key-prefix check passed",
     })
   }
-  if (eventLoop.ok) {
+  if (eventLoop.ok && hasEventCue) {
     proved.push({
       subject: fileName,
       property: "browser event-loop, portal, Shadow DOM, IME, and history sync safety",
       level: eventLoop.proofLevel,
-      detail: "6 product-automaton rules passed",
+      detail: "6 static event-loop rules passed",
     })
   }
-  if (promiseGraph.ok) {
+  if (promiseGraph.ok && hasPromiseCue) {
     proved.push({
       subject: fileName,
       property: "inter-procedural promise graph and AbortSignal typestate safety",
@@ -137,7 +140,7 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
       detail: "4 async-handler rules passed",
     })
   }
-  if (swMultitab.ok) {
+  if (swMultitab.ok && hasSwCue) {
     proved.push({
       subject: fileName,
       property: "multi-tab Service Worker and IndexedDB concurrency safety",

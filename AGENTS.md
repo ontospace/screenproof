@@ -14,22 +14,22 @@ Guide for coding agents working in this repository or running `@ontoapp/screenpr
 
 ### Commands
 
-| Command                        | Purpose                                                                      |
-| ------------------------------ | ---------------------------------------------------------------------------- |
-| `bun run format`               | Format files with `oxfmt`                                                    |
-| `bun run format:check`         | Check formatting without writing                                             |
-| `bun run lint`                 | Run type-aware `oxlint` with warnings denied and unused directives reported  |
-| `bun run typecheck`            | Run `tsrs --noEmit -p tsconfig.json`                                         |
-| `bun run loc:check`            | Check that source and script files stay at or under 500 lines                |
-| `bun run check:ts-lemmascript` | Block `.js`, `.jsx`, `.mjs`, and `.cjs` files under `src/` and `scripts/`    |
-| `bun run proof:check`          | Validate `LemmaScript-files.txt` order, contracts, and exemption headers     |
-| `bun run verify`               | Run Bayleaf proofs on `LemmaScript-files.txt` (requires `lsc` and `bayleaf`) |
-| `bun run proof:mutation`       | Run proof mutation checks (requires native `bayleaf`)                        |
-| `bun run build`                | Build `dist/` bundles and type declarations                                  |
-| `bun run test`                 | Run `bun test test`                                                          |
-| `bun run pack:check`           | Pack the tarball and verify exports, types, CLI, and Oxlint plugin in `/tmp` |
-| `bun run check:docs`           | Validate relative Markdown links in `README.md`, `AGENTS.md`, and `docs/`    |
-| `bun run check:full`           | Run the full local pipeline (`format:check` through `test`)                  |
+| Command                        | Purpose                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `bun run format`               | Format files with `oxfmt`                                                       |
+| `bun run format:check`         | Check formatting without writing                                                |
+| `bun run lint`                 | Run type-aware `oxlint` with warnings denied and unused directives reported     |
+| `bun run typecheck`            | Run `tsrs --noEmit -p tsconfig.json`                                            |
+| `bun run loc:check`            | Check that source and script files stay at or under 500 lines                   |
+| `bun run check:ts-lemmascript` | Block `.js`, `.jsx`, `.mjs`, and `.cjs` files under `src/` and `scripts/`       |
+| `bun run proof:check`          | Validate `LemmaScript-files.txt` order, contracts, and exemption headers        |
+| `bun run verify`               | Run Bayleaf proofs on `LemmaScript-files.txt` (requires `lsc` and `bayleaf`)    |
+| `bun run proof:mutation`       | Run proof mutation checks (requires native `bayleaf`)                           |
+| `bun run build`                | Build `dist/` bundles and type declarations                                     |
+| `bun run test`                 | Run `bun test test`                                                             |
+| `bun run pack:check`           | Pack the tarball and verify exports, types, CLI, and Oxlint plugin in `/tmp`    |
+| `bun run check:docs`           | Validate links in `README.md`, `AGENTS.md`, `docs/`, `skill/`, and brand assets |
+| `bun run check:full`           | Run the full local pipeline (`scripts/check.ts`)                                |
 
 ### LemmaScript and file rules
 
@@ -41,16 +41,19 @@ Guide for coding agents working in this repository or running `@ontoapp/screenpr
 - Prove contracts with Bayleaf only (`bun run verify` or `BAYLEAF_PATH=/path/to/bayleaf bun run verify`). Never use .NET Dafny.
 - Never use `git stash` in a shared checkout.
 
-### Key paths
+### Key paths (v1.2.0 layout)
 
 - `src/plugins/` — Built-in rule packs (50 rules across 7 packs).
-- `src/check/` — Portable static, statechart, layout, focus, color, i18n, routing, protocol, and security checkers.
-- `src/verify/` — Node/Bun verifiers, AST-to-HIR lowering, Dafny emission, Bayleaf and Z3 providers, and `verifyProject`.
-- `src/browser/` — Pure-CDP launcher (`blood-browser` and Chromium), geometry oracle, crawler, and HTML report emitter.
+- `src/check/` — Portable checkers (`statechart/`, `layout/`, `focus/`, `color/`, `i18n/`, `routing/`, `protocol/`, `sanitizer/`, `headers/`, and more). `src/check/statechart/` is canonical; `src/statechart/` only re-exports it.
+- `src/verify/` — Node/Bun verifiers, AST-to-HIR lowering, Dafny emission, Bayleaf/Z3 providers, shared AST utilities (`src/verify/ast-utils.ts`), and `verifyProject`.
+- `src/verify/deep/` — 5 deep verification suites (`react-tree/`, `concurrency/`, `security/`, `systems/`, `jank/`) plus live CDP CEGAR (`cegar.ts`).
+- `src/verify/cache.ts` — Content-addressed VC cache stored out-of-repo under `$XDG_CACHE_HOME/screenproof/<hash>` or `os.tmpdir()/screenproof-cache/<hash>` (override with `--cache-dir` or disable with `--no-cache`).
+- `src/browser/` — Pure-CDP launcher (`blood-browser` and Chromium), geometry oracle, live probes, `jank-oracle.ts`, crawler, and HTML report emitter.
 - `src/eslint/` — ESLint 9 flat plugin and Oxlint `jsPlugins` presets.
-- `src/bin/` — `screenproof` CLI entrypoint, parser, rule catalog, and commands.
+- `src/bin/` — `screenproof` CLI (`cli-args.ts`, `commands-doctor.ts`, `commands-verify.ts`, `commands-extra.ts`, `format.ts`, `format-sarif.ts`, `catalog.ts`, `catalog-extra.ts`).
 - `src/react/`, `src/expo/`, `src/effect/`, `src/exact/`, `src/bundler/` — Framework and bundler adapters.
-- `docs/` — User documentation.
+- `assets/` — Brand SVGs and PNGs (`mark.svg`, `logo-light.svg`, `logo-dark.svg`, `logo-light.png`, `logo-dark.png`, `icon.png`, `social-card.png`).
+- `docs/` — User documentation (including `deep-verification.md` and `bundler.md`).
 - `skill/` — Bundled agent reference loaded by `screenproof skill`.
 
 ## Running Screenproof on a project
@@ -61,9 +64,16 @@ Guide for coding agents working in this repository or running `@ontoapp/screenpr
 # Check source files (uses screenproof.config.* if present, else recommended rules)
 bunx screenproof check src/
 
-# Use fast profile while editing, or strict profile in CI
-bunx screenproof check src/ --profile fast --agent
-bunx screenproof check . --profile strict --strict --receipt receipt.md --json
+# Fast edit loop, incremental git scope, baseline, or CI strict/SARIF
+bunx screenproof check src/ --profile fast --changed --quiet
+bunx screenproof check src/ --update-baseline screenproof.baseline.json
+bunx screenproof check . --profile strict --strict --baseline screenproof.baseline.json --format sarif --receipt receipt.md
+
+# Preview or apply safe auto-fixes
+bunx screenproof check src/ --fix --dry-run
+
+# Verify environment (runtime, z3, bayleaf, typescript, browsers, config)
+bunx screenproof doctor --json
 
 # Crawl an explicit running dev server URL (never guess ports)
 bunx screenproof crawl http://127.0.0.1:3000 --engine auto
@@ -84,7 +94,7 @@ bunx screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci]
 ### Exit codes
 
 - `0`: Pass (or non-strict inconclusive warning recorded in receipt).
-- `1`: Verification failure, invariant counterexample, geometry failure, or added statechart dead end.
+- `1`: Verification failure, warnings under `--strict` or `--max-warnings`, invariant counterexample, geometry failure, or added statechart dead end.
 - `2`: Usage error, invalid flag or config, unknown rule or topic, or missing Chromium under `--strict`.
 - `3`: Solver inconclusive, timeout, or `--max-files` / `--max-duration` cap hit under `--strict`.
 - `130`: Cancelled by `SIGINT` or `SIGTERM`.
@@ -94,8 +104,8 @@ bunx screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci]
 - `@ontoapp/screenproof` — Machine binding, config/plugin builders, `runRules`, receipts, predicates.
 - `@ontoapp/screenproof/check` — Portable checkers (`statechart`, `layout`, `focus`, `color`, `i18n`, `routing`, `protocol`, `sanitizer`, `headers`, and more).
 - `@ontoapp/screenproof/testing` — `fuzzUiMachine`, replay tokens, `exploreRaces`, fault doubles, matchers.
-- `@ontoapp/screenproof/verify` — Node/Bun source proving, Z3/Bayleaf providers, React/security/bundle audits, `verifyProject`.
-- `@ontoapp/screenproof/browser` — CDP launcher, geometry/reflow/focus/CLS/header audits, crawler, HTML reports.
+- `@ontoapp/screenproof/verify` — Node/Bun source proving, Z3/Bayleaf providers, 5 deep suites, CEGAR (`confirmWitnessInBrowser`, `refineFindingsWithBrowser`), `auditPageJank`, `verifyProject`.
+- `@ontoapp/screenproof/browser` — CDP launcher, geometry/reflow/focus/CLS/header/jank oracles, crawler, HTML reports.
 - `@ontoapp/screenproof/plugins` — Built-in rule packs (`ALL_BUILTIN_PLUGINS`).
 - `@ontoapp/screenproof/eslint` — ESLint 9 flat configs and Oxlint `jsPlugins` presets (`withScreenproof`, `screenproofJsxOverride`).
 - `@ontoapp/screenproof/react`, `./expo`, `./effect`, `./exact`, `./bundler` — Framework and bundler adapters.
@@ -105,6 +115,8 @@ bunx screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci]
 
 - [README](./README.md)
 - [Getting started](./docs/getting-started.md)
+- [Deep verification](./docs/deep-verification.md)
+- [Bundler integration](./docs/bundler.md)
 - [Config and presets](./docs/config-and-presets.md)
 - [Plugins and rules](./docs/plugins-and-rules.md)
 - [CLI reference](./docs/cli-reference.md)

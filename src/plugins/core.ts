@@ -22,7 +22,7 @@ const statechartRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "finite expanded statechart configurations",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /statechart\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -72,7 +72,7 @@ const layoutOverlapRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declarative layout box specifications",
-  needs: ["smt"],
+  needs: ["smt", "interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /layout\.json$/i.test(f)),
   run: async (ctx) => {
     type RawBox = Omit<LayoutBox, "x" | "y" | "width" | "height"> & {
@@ -133,7 +133,7 @@ const focusTrapRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "explicit focus graphs and modal/tab flows",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /focus\.json$/i.test(f)) || hasAnyFile(p, isTsxFile),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -197,7 +197,7 @@ const sessionTypesRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "declared session protocol JSON specs",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /protocol\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -267,7 +267,7 @@ const timingDbmRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "declared timed automata with bounded zones",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /timing\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -304,7 +304,7 @@ const plasticityRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "model-checked",
   trustBoundary: "declared multi-surface statechart specifications",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /plasticity\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []

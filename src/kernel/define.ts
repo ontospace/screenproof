@@ -14,7 +14,10 @@ export const presets: { readonly [K in PresetName]: K } = {
 }
 
 /** Define a typed Screenproof rule usable by built-in packs and custom plugins. */
-export const defineRule = <TOptions = Readonly<Record<string, unknown>>>(rule: ScreenproofRule<TOptions>): ScreenproofRule => rule as unknown as ScreenproofRule
+export const defineRule = <TOptions = Readonly<Record<string, unknown>>>(rule: ScreenproofRule<TOptions>): ScreenproofRule => ({
+  ...rule,
+  run: (ctx, options) => rule.run(ctx, options as TOptions),
+})
 
 /** Define a named Screenproof plugin containing declarative rules. */
 export const definePlugin = (plugin: ScreenproofPlugin): ScreenproofPlugin => plugin
@@ -74,6 +77,86 @@ const defaultPresetEnabled = (rule: ScreenproofRule, activePresets: ReadonlySet<
   if (activePresets.has("all")) return true
   if (activePresets.has(rule.preset)) return true
   return rule.category === "correctness" && activePresets.has("recommended")
+}
+
+const normalizeGlobPath = (value: string): string => {
+  let normalized = value.replaceAll("\\", "/")
+  while (normalized.startsWith("./")) normalized = normalized.slice(2)
+  return normalized
+}
+
+const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
+
+const findMatchingBrace = (pattern: string, openIndex: number): number => {
+  let depth = 0
+  for (let i = openIndex; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === "{") depth += 1
+    else if (ch === "}") {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+const globToRegExp = (rawPattern: string): RegExp => {
+  const pattern = collapseDoubleStars(normalizeGlobPath(rawPattern))
+  let out = ""
+  const openBraces: number[] = []
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i] ?? ""
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        const hasSlash = pattern[i + 2] === "/"
+        out += hasSlash ? "(?:.*/)?" : ".*"
+        i += hasSlash ? 2 : 1
+      } else {
+        out += "[^/]*"
+      }
+      continue
+    }
+    if (ch === "?") {
+      out += "[^/]"
+      continue
+    }
+    if (ch === "{" && findMatchingBrace(pattern, i) !== -1) {
+      openBraces.push(1)
+      out += "(?:"
+      continue
+    }
+    if (ch === "," && openBraces.length > 0) {
+      out += "|"
+      continue
+    }
+    if (ch === "}" && openBraces.length > 0) {
+      openBraces.pop()
+      out += ")"
+      continue
+    }
+    out += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch
+  }
+  return new RegExp(`^${out}$`)
+}
+
+/** Zero-dependency glob matcher supporting `**`, `*`, `?`, `{a,b}`, `./` normalization, and forward slashes. */
+export const matchGlob = (pattern: string, filePath: string): boolean => globToRegExp(pattern).test(normalizeGlobPath(filePath))
+
+/** Resolve effective rule severities for a single file by applying matching `config.overrides` entries in order. */
+export const resolveFileRuleSeverities = (
+  config: ScreenproofConfig,
+  filePath: string,
+  base: ReadonlyMap<string, "off" | "warn" | "error">
+): Map<string, "off" | "warn" | "error"> => {
+  const out = new Map<string, "off" | "warn" | "error">(base)
+  for (const override of config.overrides ?? []) {
+    if (!override.files.some((pattern) => matchGlob(pattern, filePath))) continue
+    for (const [ruleId, entry] of Object.entries(override.rules ?? {})) {
+      const severity = typeof entry === "string" ? entry : entry[0]
+      out.set(ruleId, severity)
+    }
+  }
+  return out
 }
 
 /** Resolve active rules, effective severities, and options from config and plugin list. */

@@ -74,6 +74,6 @@ if (!report.ok) throw new Error("UI states collide visually.")
 - `extractProjectedViewFromReact` — Converts a React element tree into a `ProjectedView`.
 - `createReactProjectionAdapter` — Connects a React render function to `checkStateProjections`.
 
-For static checks on hooks, batched updates, effect loops, `exhaustive-deps`, and StrictMode cleanup, use `verifyReactComponent` and `verifyReactTree` from `@ontoapp/screenproof/verify`.
+For static checks on hooks, batched updates, effect loops, `exhaustive-deps`, and StrictMode cleanup, use `verifyReactComponent` and `verifyReactTree` (or `verifyReactTreeDeep` for cross-component ping-pong, commit order, identity leaks, and concurrent tearing) from `@ontoapp/screenproof/verify`.
 
-See [ESLint and Oxlint](./eslint-and-oxlint.md) for companion lint rules.
+See [Deep verification](./deep-verification.md) and [ESLint and Oxlint](./eslint-and-oxlint.md) for companion lint rules.

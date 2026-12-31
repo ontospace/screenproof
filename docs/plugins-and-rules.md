@@ -1,6 +1,6 @@
 # Plugins and rules
 
-Screenproof ships 50 built-in rules across 7 plugin packs (exported as `ALL_BUILTIN_PLUGINS` from `@ontoapp/screenproof/plugins`). You can inspect them from the CLI:
+Screenproof ships **50 built-in plugin rules** across 7 packs (`ALL_BUILTIN_PLUGINS` from `@ontoapp/screenproof/plugins`). The CLI rule catalog (`screenproof rules --profile all`) exposes **167 total rule IDs**, adding the codes emitted by `jsx-audit`, `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, `deep/jank/*`, `effect/*`, `prove/*`, and `browser/*`.
 
 ```sh
 bunx screenproof rules --profile all
@@ -92,29 +92,50 @@ const receipt = await runRules({
 })
 ```
 
-## Built-in rule catalog
+## Engine `needs` enforcement and `checkedCount > 0`
+
+Every custom rule declares the engines it calls in `needs`:
+
+- `"ast"` — `ctx.ast(relPath)` (cached and shallow-frozen; increments `checkedCount`)
+- `"hir"` — `ctx.hir(relPath)` (cached and shallow-frozen; increments `checkedCount`)
+- `"view-ir"` — `ctx.viewIr(relPath)` (cached and shallow-frozen; increments `checkedCount`)
+- `"smt"` — `ctx.smt.check(smt2, opts?)` (memoized; increments `checkedCount` on `unsat` receipt)
+- `"bayleaf"` — `ctx.bayleaf.prove(dfySource, opts?)` (increments `checkedCount` on `verified` or `proved` receipt)
+- `"interval"` — `ctx.interval.verify(label, ok, assertionCount)` (increments `checkedCount`)
+- `"model-checker"` — `ctx.modelChecker.record(label, assertionCount, status?)` (increments `checkedCount`)
+- `"browser"` — `ctx.browser.snapshot(url)` (present only when a browser provider is supplied; increments `checkedCount`)
+
+`ctx.dfa.record(label, assertionCount)` records finite-automaton checks without an external solver and increments `checkedCount`.
+
+Enforcement in `runRules` (`src/kernel/runner.ts`):
+
+1. **Undeclared engines throw.** Calling `ctx.ast`, `ctx.hir`, `ctx.viewIr`, `ctx.smt`, `ctx.bayleaf`, `ctx.interval`, `ctx.modelChecker`, or `ctx.browser` without listing that need in `needs` throws `Rule <id> used undeclared engine "<need>"`.
+2. **No vacuous passes (`checkedCount > 0`).** If a rule returns zero diagnostics with `checkedCount === 0`, `runRules` does **not** record it as proved. It adds an entry to `receipt.trustBoundary` (`"Rule inspected 0 targets; not recorded as proved."`). Call `ctx.markChecked(count)` if your rule inspects targets directly via `ctx.project.readFile`.
+3. **Engine receipts required.** Rules with `proofLevel` of `smt-proved`, `interval-proved`, or `model-checked` must mint a matching receipt with `assertionCount >= 1`; otherwise passing claims move to `receipt.trustBoundary` and `smt-proved` diagnostics are downgraded to `static-ir-proved`.
+
+## Built-in plugin catalog (50 rules)
 
 ### `@ontoapp/screenproof/core` (17 rules, preset: `recommended`)
 
-| Rule ID                     | Default | Check level        | Needs | What it catches                                                                          |
-| --------------------------- | ------- | ------------------ | ----- | ---------------------------------------------------------------------------------------- |
-| `core/statechart`           | `error` | `model-checked`    | none  | Unreachable states, ambiguous transitions, dead ends, and unrecoverable error states     |
-| `core/layout-overlap`       | `error` | `interval-proved`  | `smt` | Overlapping boxes and elements that escape their container bounds                        |
-| `core/view-soundness`       | `error` | `static-ir-proved` | none  | Views that omit reachable states or reference impossible states                          |
-| `core/focus-trap`           | `error` | `model-checked`    | none  | Keyboard traps, missing focus restoration, and focus lost after unmount                  |
-| `core/algebra-laws`         | `error` | `property-checked` | none  | Broken idempotence, undo/redo, CRDT merge, filter/sort/page, and currency math laws      |
-| `core/session-types`        | `error` | `model-checked`    | none  | Deadlocks, orphaned messages, and role mismatches in client/server protocols             |
-| `core/routing`              | `error` | `static-ir-proved` | none  | Duplicate or shadowed routes, broken route round-trips, and missing auth guards          |
-| `core/i18n-cldr`            | `error` | `static-ir-proved` | none  | Missing translation keys, CLDR plurals, placeholder mismatches, raw HTML, BiDi overrides |
-| `core/timing-dbm`           | `error` | `model-checked`    | none  | Deadlocks and missed deadlines in debounces, timeouts, and retry loops                   |
-| `core/plasticity`           | `error` | `model-checked`    | none  | Behavior differences across web and mobile versions of the same flow                     |
-| `core/postmessage-sandbox`  | `error` | `static-ir-proved` | none  | Missing `event.origin` checks, unsafe `iframe` sandboxes, and OAuth redirect flaws       |
-| `core/proto-clobber`        | `error` | `static-ir-proved` | none  | Prototype pollution writes and DOM clobbering globals                                    |
-| `core/sanitizer-safety`     | `error` | `static-ir-proved` | none  | HTML and URL sinks reached without passing through a sanitizer                           |
-| `core/hydration-proof`      | `error` | `static-ir-proved` | none  | SSR/CSR hydration mismatches and invalid HTML element nesting                            |
-| `core/signal-proof`         | `error` | `static-ir-proved` | none  | Dependency cycles, update glitches, and side effects inside computed signals             |
-| `core/streaming-crash-free` | `error` | `model-checked`    | none  | Unsafe reads of partial streamed JSON and SSE aborts that keep mutating state            |
-| `core/storage-lenses`       | `error` | `property-checked` | none  | Round-trip failures in `localStorage` and IndexedDB schema migrations                    |
+| Rule ID                     | Default | Check level        | What it catches                                                                          |
+| --------------------------- | ------- | ------------------ | ---------------------------------------------------------------------------------------- |
+| `core/statechart`           | `error` | `model-checked`    | Unreachable states, ambiguous transitions, dead ends, and unrecoverable error states     |
+| `core/layout-overlap`       | `error` | `interval-proved`  | Overlapping boxes and elements that escape their container bounds                        |
+| `core/view-soundness`       | `error` | `static-ir-proved` | Views that omit reachable states or reference impossible states                          |
+| `core/focus-trap`           | `error` | `model-checked`    | Keyboard traps, missing focus restoration, and focus lost after unmount                  |
+| `core/algebra-laws`         | `error` | `property-checked` | Broken idempotence, undo/redo, CRDT merge, filter/sort/page, and currency math laws      |
+| `core/session-types`        | `error` | `model-checked`    | Deadlocks, orphaned messages, and role mismatches in client/server protocols             |
+| `core/routing`              | `error` | `static-ir-proved` | Duplicate or shadowed routes, broken route round-trips, and missing auth guards          |
+| `core/i18n-cldr`            | `error` | `static-ir-proved` | Missing translation keys, CLDR plurals, placeholder mismatches, raw HTML, BiDi overrides |
+| `core/timing-dbm`           | `error` | `model-checked`    | Deadlocks and missed deadlines in debounces, timeouts, and retry loops                   |
+| `core/plasticity`           | `error` | `model-checked`    | Behavior differences across web and mobile versions of the same flow                     |
+| `core/postmessage-sandbox`  | `error` | `static-ir-proved` | Missing `event.origin` checks, unsafe `iframe` sandboxes, and OAuth redirect flaws       |
+| `core/proto-clobber`        | `error` | `static-ir-proved` | Prototype pollution writes and DOM clobbering globals                                    |
+| `core/sanitizer-safety`     | `error` | `static-ir-proved` | HTML and URL sinks reached without passing through a sanitizer                           |
+| `core/hydration-proof`      | `error` | `static-ir-proved` | SSR/CSR hydration mismatches and invalid HTML element nesting                            |
+| `core/signal-proof`         | `error` | `static-ir-proved` | Dependency cycles, update glitches, and side effects inside computed signals             |
+| `core/streaming-crash-free` | `error` | `model-checked`    | Unsafe reads of partial streamed JSON and SSE aborts that keep mutating state            |
+| `core/storage-lenses`       | `error` | `property-checked` | Round-trip failures in `localStorage` and IndexedDB schema migrations                    |
 
 ### `@ontoapp/screenproof/react` (7 rules, preset: `recommended`)
 
@@ -179,22 +200,13 @@ const receipt = await runRules({
 | `performance/streaming-monotonicity` | `error` | `property-checked` | Streamed output that reorders or removes previously rendered items      |
 | `performance/dom-cardinality`        | `error` | `static-ir-proved` | Unvirtualized lists and nested render loops that blow up DOM node count |
 
-## Declared engine needs
+## Additional CLI catalog entries (117 IDs)
 
-List every engine a custom rule uses in `needs`. Calling an undeclared method on `ctx` throws at runtime.
+Run `bunx screenproof rules --profile all` to inspect the full 167-entry catalog, including:
 
-Valid values for `needs`:
-
-- `"ast"` — `ctx.ast(relPath)` (cached and shallow-frozen)
-- `"hir"` — `ctx.hir(relPath)` (cached and shallow-frozen)
-- `"view-ir"` — `ctx.viewIr(relPath)` (cached and shallow-frozen)
-- `"smt"` — `ctx.smt.check(smt2, opts?)` (memoized by digest of logic, timeout, seed, solver tag, and query)
-- `"bayleaf"` — `ctx.bayleaf.prove(dfySource, opts?)` (records a solver result when `verified` or `proved`)
-- `"interval"` — `ctx.interval.verify(label, ok, assertionCount)`
-- `"model-checker"` — `ctx.modelChecker.record(label, assertionCount, status?)`
-- `"browser"` — `ctx.browser` (present only when a browser provider is supplied)
-
-`ctx.dfa.record(label, assertionCount)` records finite-automaton check results without calling an external solver.
+- `jsx-audit` (`ast-pattern` checks such as `non-control-click`, `dangerous-html`, `javascript-url`, `branch-budget`, `dead-component`, `leaked-secret`, `missing-csp`, `aria-missing-label`, `aria-invalid-role`).
+- `deep/react/*`, `deep/concurrency/*`, `deep/security/*`, `deep/systems/*`, `deep/jank/*` (see [Deep verification](./deep-verification.md)).
+- `browser/*`, `crawl/*`, `prove/*`, and `effect/*` diagnostic codes.
 
 ## Option schemas
 

@@ -96,3 +96,58 @@ export const isInPreSubmitHandler = (ts: TsModule, node: import("typescript").No
   }
   return false
 }
+
+export interface BoundParam {
+  readonly localName: string
+  readonly sourceName: string
+  readonly paramIndex: number
+  readonly node: import("typescript").Node
+}
+
+export interface FileImports {
+  readonly named: Map<string, { readonly targetFile: string; readonly exportedName: string }>
+  readonly namespaces: Map<string, string>
+}
+
+export const normalizeModulePath = (p: string): string => p.replace(/\\/g, "/").replace(/^\.\//, "")
+
+export const resolveImportedPath = (fromFile: string, spec: string, knownPaths: ReadonlySet<string>): string | undefined => {
+  if (!spec.startsWith(".")) return undefined
+  const parts = normalizeModulePath(fromFile).split("/")
+  parts.pop()
+  for (const seg of spec.split("/")) {
+    if (seg === "." || seg.length === 0) continue
+    if (seg === "..") parts.pop()
+    else parts.push(seg)
+  }
+  const base = parts.join("/")
+  const stripped = base.replace(/\.(?:js|jsx|mjs|cjs)$/, "")
+  const candidates = [base, stripped, `${stripped}.ts`, `${stripped}.tsx`, `${stripped}/index.ts`, `${stripped}/index.tsx`]
+  for (const c of candidates) {
+    if (knownPaths.has(c)) return c
+  }
+  return undefined
+}
+
+export const collectBindingNames = (ts: TsModule, name: import("typescript").BindingName, paramIndex: number, out: BoundParam[]): void => {
+  if (ts.isIdentifier(name)) {
+    out.push({ localName: name.text, sourceName: name.text, paramIndex, node: name })
+    return
+  }
+  if (ts.isObjectBindingPattern(name)) {
+    for (const el of name.elements) {
+      const propName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : ts.isIdentifier(el.name) ? el.name.text : ""
+      if (ts.isIdentifier(el.name)) {
+        out.push({ localName: el.name.text, sourceName: propName || el.name.text, paramIndex, node: el })
+      } else {
+        collectBindingNames(ts, el.name, paramIndex, out)
+      }
+    }
+    return
+  }
+  if (ts.isArrayBindingPattern(name)) {
+    for (const el of name.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(ts, el.name, paramIndex, out)
+    }
+  }
+}

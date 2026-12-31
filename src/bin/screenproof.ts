@@ -1,9 +1,9 @@
 // lemmascript-exempt(io-adapter): Production Node 22 / Bun 1.4 CLI entrypoint with lazy command imports and clean signal cancellation.
-import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatHelp, getCliVersion, parseCliArgs, type ParsedCli } from "./cli-args"
+import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatCommandHelp, formatHelp, getCliVersion, parseCliArgs, type ParsedCli } from "./cli-args"
 
 const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> => {
   if (cli.help) {
-    process.stdout.write(formatHelp())
+    process.stdout.write(formatCommandHelp(cli.command))
     return EXIT_OK
   }
   if (cli.version) {
@@ -24,6 +24,8 @@ const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> =>
       return (await import("./commands-extra")).runDiffCommand(cli)
     case "crawl":
       return (await import("./commands-extra")).runCrawlCommand(cli, signal)
+    case "doctor":
+      return (await import("./commands-doctor")).runDoctorCommand(cli)
     case "statechart":
       return (await import("./commands")).runStatechartCommand(cli)
     case "replay":

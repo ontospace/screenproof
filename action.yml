@@ -1,0 +1,83 @@
+name: Screenproof
+description: Run @ontoapp/screenproof formal UI verification checks and optionally emit SARIF output.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  path:
+    description: Target file or directory to verify.
+    required: false
+    default: "."
+  profile:
+    description: Rule profile (fast, standard, strict, all).
+    required: false
+    default: "standard"
+  format:
+    description: Output format (pretty, compact, json, sarif, github).
+    required: false
+    default: "sarif"
+  strict:
+    description: Fail on warnings and missing Chromium; exit 3 on inconclusive checks.
+    required: false
+    default: "false"
+  baseline:
+    description: Optional path to baseline JSON file for suppressing known findings.
+    required: false
+    default: ""
+  sarif-file:
+    description: Output file path when format is sarif.
+    required: false
+    default: "screenproof.sarif"
+  node-version:
+    description: Node.js version used to execute screenproof.
+    required: false
+    default: "24"
+
+outputs:
+  exit-code:
+    description: Exit code returned by screenproof check.
+    value: ${{ steps.run.outputs.exit-code }}
+  sarif-file:
+    description: Path to generated SARIF file when format is sarif (empty otherwise).
+    value: ${{ steps.run.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Run screenproof check
+      id: run
+      shell: bash
+      env:
+        SP_PATH: ${{ inputs.path }}
+        SP_PROFILE: ${{ inputs.profile }}
+        SP_FORMAT: ${{ inputs.format }}
+        SP_STRICT: ${{ inputs.strict }}
+        SP_BASELINE: ${{ inputs.baseline }}
+        SP_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        args=(check "$SP_PATH" --profile "$SP_PROFILE" --format "$SP_FORMAT")
+        if [ "$SP_STRICT" = "true" ]; then
+          args+=(--strict)
+        fi
+        if [ -n "$SP_BASELINE" ]; then
+          args+=(--baseline "$SP_BASELINE")
+        fi
+        set +e
+        if [ "$SP_FORMAT" = "sarif" ]; then
+          mkdir -p "$(dirname "$SP_SARIF_FILE")"
+          npx --yes @ontoapp/screenproof "${args[@]}" > "$SP_SARIF_FILE"
+          code=$?
+          echo "sarif-file=$SP_SARIF_FILE" >> "$GITHUB_OUTPUT"
+        else
+          npx --yes @ontoapp/screenproof "${args[@]}"
+          code=$?
+          echo "sarif-file=" >> "$GITHUB_OUTPUT"
+        fi
+        set -e
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit "$code"

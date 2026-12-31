@@ -120,7 +120,7 @@ export const scanRegexDiagnostics = (input: {
             ctx: input.ctx,
             location: `${file.path}:${line}`,
             message: input.message(match),
-            proofLevel: input.proofLevel ?? "static-ir-proved",
+            proofLevel: input.proofLevel ?? "ast-pattern",
             severity: input.severity ?? "error",
           })
         )

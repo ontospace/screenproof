@@ -37,7 +37,7 @@ describe("P19 taint hygiene & pre-submit form barrier", () => {
     const rep = await verifyTaintHygiene([
       { path: "source.ts", code: `export const getUserEmail = () => { const email = "a@b.test"; return email }` },
       { path: "sink.ts", code: `export const sendLog = (msg: string) => { console.log(msg) }` },
-      { path: "main.ts", code: `const e = getUserEmail(); sendLog(e)` },
+      { path: "main.ts", code: `import { getUserEmail } from "./source"; import { sendLog } from "./sink"; const e = getUserEmail(); sendLog(e)` },
     ])
     expect(rep.ok).toBe(false)
     expect(rep.findings.some((f) => f.sink === "console")).toBe(true)

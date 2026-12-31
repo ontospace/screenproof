@@ -1,7 +1,8 @@
 // lemmascript-exempt(io-adapter): P21 AST extractor distinguishing Window.postMessage from Worker/MessagePort/BroadcastChannel and extracting origin guards and iframe sandboxes.
 import type { IframeSpec, OAuthTraceEvent, OriginGuardSpec, OutboundPostMessageCall, WebAuthnEvent } from "../../check/postmessage/index"
+import { lineOf, parseSourceFile, type TsModule } from "../ast-utils"
 
-export type TsModule = typeof import("typescript")
+export type { TsModule }
 
 export interface ExtractedOriginGuard {
   readonly location: string
@@ -26,8 +27,6 @@ export interface ExtractedSourceCrossOrigin {
 
 const NON_WINDOW_TYPES = new Set(["Worker", "SharedWorker", "ServiceWorker", "MessagePort", "BroadcastChannel", "Client", "WindowClient"])
 const NON_WINDOW_CTORS = new Set(["Worker", "SharedWorker", "MessageChannel", "BroadcastChannel"])
-
-const lineOf = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
 
 const unwrap = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
   if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) return unwrap(ts, expr.expression)
@@ -177,14 +176,100 @@ const extractOriginGuardWithPolarity = (ts: TsModule, sf: import("typescript").S
   return undefined
 }
 
+const WINDOW_RECEIVERS = new Set(["window", "globalThis", "self", "parent", "top", "opener"])
+
+const isWindowMessageReceiver = (ts: TsModule, expr: import("typescript").Expression): boolean => {
+  const inner = unwrap(ts, expr)
+  if (ts.isIdentifier(inner)) return WINDOW_RECEIVERS.has(inner.text)
+  if (ts.isPropertyAccessExpression(inner)) {
+    const prop = inner.name.text
+    if (prop === "contentWindow") return true
+    const base = unwrap(ts, inner.expression)
+    if (ts.isIdentifier(base) && WINDOW_RECEIVERS.has(base.text) && (prop === "parent" || prop === "top" || prop === "opener" || prop === "window")) {
+      return true
+    }
+  }
+  if (ts.isElementAccessExpression(inner)) {
+    const base = unwrap(ts, inner.expression)
+    if (ts.isIdentifier(base) && base.text === "frames") return true
+    if (ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression) && WINDOW_RECEIVERS.has(base.expression.text) && base.name.text === "frames") {
+      return true
+    }
+  }
+  return false
+}
+
 const isMessageListener = (ts: TsModule, node: import("typescript").CallExpression): import("typescript").FunctionLikeDeclarationBase | undefined => {
-  if (!ts.isPropertyAccessExpression(node.expression) || node.expression.name.text !== "addEventListener") return undefined
+  const isBare = ts.isIdentifier(node.expression) && node.expression.text === "addEventListener"
+  const isWindowProp = ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "addEventListener" && isWindowMessageReceiver(ts, node.expression.expression)
+  if (!isBare && !isWindowProp) return undefined
   const ev = node.arguments[0]
   const handler = node.arguments[1]
   if (ev === undefined || handler === undefined) return undefined
   if (!ts.isStringLiteral(ev) || ev.text !== "message") return undefined
   if (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) return handler
   return undefined
+}
+
+const NAV_CALL_NAMES = new Set(["fetch", "redirect", "open", "assign", "replace"])
+
+const isInUrlOrNavContext = (ts: TsModule, node: import("typescript").Node): boolean => {
+  let cur: import("typescript").Node = node
+  let parent = cur.parent
+  while (parent !== undefined) {
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isNonNullExpression(parent) ||
+      ts.isSatisfiesExpression(parent) ||
+      ts.isConditionalExpression(parent) ||
+      (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.PlusToken)
+    ) {
+      cur = parent
+      parent = cur.parent
+      continue
+    }
+    if (ts.isCallExpression(parent) && parent.arguments.includes(cur as import("typescript").Expression)) {
+      const callee = parent.expression
+      if (ts.isIdentifier(callee) && NAV_CALL_NAMES.has(callee.text)) return true
+      if (ts.isPropertyAccessExpression(callee)) {
+        const method = callee.name.text
+        const recv = unwrap(ts, callee.expression)
+        const recvName = ts.isIdentifier(recv) ? recv.text : ts.isPropertyAccessExpression(recv) ? recv.name.text : ""
+        if (method === "open" && (recvName === "window" || recvName === "globalThis" || recvName === "self")) return true
+        if ((method === "assign" || method === "replace") && recvName === "location") return true
+        if (method === "fetch" && (recvName === "window" || recvName === "globalThis" || recvName === "self")) return true
+      }
+      return false
+    }
+    if (ts.isNewExpression(parent) && ts.isIdentifier(parent.expression) && (parent.expression.text === "URL" || parent.expression.text === "URLSearchParams")) {
+      return true
+    }
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken && parent.right === cur) {
+      const lhs = unwrap(ts, parent.left)
+      if (ts.isPropertyAccessExpression(lhs) && lhs.name.text === "href") return true
+      if (ts.isIdentifier(lhs) && lhs.text === "location") return true
+      if (ts.isPropertyAccessExpression(lhs) && lhs.name.text === "location") return true
+    }
+    if (
+      ts.isJsxExpression(parent) &&
+      parent.parent !== undefined &&
+      ts.isJsxAttribute(parent.parent) &&
+      ts.isIdentifier(parent.parent.name) &&
+      parent.parent.name.text === "href"
+    ) {
+      return true
+    }
+    if (ts.isJsxAttribute(parent) && ts.isIdentifier(parent.name) && parent.name.text === "href") return true
+    return false
+  }
+  return false
+}
+
+const isOAuthAuthorizeUrlLiteral = (ts: TsModule, node: import("typescript").StringLiteral | import("typescript").NoSubstitutionTemplateLiteral): boolean => {
+  const trimmed = node.text.trim()
+  if (!/[?&]response_type=code(?:&|$)/.test(trimmed)) return false
+  return /^https?:\/\/\S+$/i.test(trimmed) || isInUrlOrNavContext(ts, node)
 }
 
 const extractIframe = (ts: TsModule, sf: import("typescript").SourceFile, path: string, el: import("typescript").JsxOpeningLikeElement): ExtractedIframe => {
@@ -234,8 +319,8 @@ const extractIframe = (ts: TsModule, sf: import("typescript").SourceFile, path: 
 }
 
 /** Extract P21 postMessage guards, outbound calls, iframe sandboxes, OAuth PKCE, and WebAuthn traces from a TS/TSX file. */
-export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: string): ExtractedSourceCrossOrigin => {
-  const sf = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true, path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: string, sourceFile?: import("typescript").SourceFile): ExtractedSourceCrossOrigin => {
+  const sf = sourceFile ?? parseSourceFile(ts, path, code)
   const nonWindowIds = collectNonWindowReceivers(ts, sf)
 
   const guards: ExtractedOriginGuard[] = []
@@ -330,6 +415,7 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
           oauthEvents.push({
             kind: "authorize",
             state,
+            location: `${path}:${lineOf(sf, node.getStart(sf))}`,
             ...(challenge !== undefined ? { codeChallenge: challenge } : {}),
             ...(method !== undefined ? { codeChallengeMethod: method } : {}),
           })
@@ -363,8 +449,8 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
       }
     }
 
-    // 5. Query-string SPA OAuth response_type=code check
-    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text.includes("response_type=code")) {
+    // 5. Query-string SPA OAuth response_type=code check (URL literals or navigation/fetch expressions only)
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && isOAuthAuthorizeUrlLiteral(ts, node)) {
       const qIdx = node.text.indexOf("?")
       const params = new URLSearchParams(qIdx >= 0 ? node.text.slice(qIdx + 1) : node.text)
       const state = params.get("state") ?? ""
@@ -374,6 +460,7 @@ export const extractCrossOriginFromSource = (ts: TsModule, path: string, code: s
       oauthEvents.push({
         kind: "authorize",
         state,
+        location: `${path}:${lineOf(sf, node.getStart(sf))}`,
         ...(challenge !== undefined ? { codeChallenge: challenge } : {}),
         ...(method !== undefined ? { codeChallengeMethod: method } : {}),
       })

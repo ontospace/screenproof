@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://onto.space/schemas/screenproof.config.schema.json",
+  "title": "Screenproof Configuration",
+  "description": "Configuration schema for screenproof.config.json and screenproof.config.jsonc.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "URL or path to this JSON Schema."
+    },
+    "extends": {
+      "type": "array",
+      "description": "Rule presets to enable.",
+      "items": {
+        "$ref": "#/$defs/presetName"
+      }
+    },
+    "rules": {
+      "type": "object",
+      "description": "Rule severity overrides and optional rule options keyed by rule ID.",
+      "additionalProperties": {
+        "$ref": "#/$defs/ruleSetting"
+      }
+    },
+    "overrides": {
+      "type": "array",
+      "description": "File-scoped preset and rule overrides evaluated in order (later overrides win).",
+      "items": {
+        "$ref": "#/$defs/override"
+      }
+    },
+    "ignore": {
+      "type": "array",
+      "description": "Glob patterns excluded from verification.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "engines": {
+      "$ref": "#/$defs/engines"
+    },
+    "plugins": {
+      "type": "array",
+      "description": "Custom Screenproof plugin definitions (primarily used in .ts/.mjs configs).",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": ["name", "version", "rules"],
+            "properties": {
+              "name": { "type": "string" },
+              "version": { "type": "string" },
+              "rules": { "type": "array" }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "presetName": {
+      "type": "string",
+      "enum": ["recommended", "a11yStrict", "securityStrict", "compliance", "agentic", "performance", "all"]
+    },
+    "ruleSeverity": {
+      "type": "string",
+      "enum": ["off", "warn", "error"]
+    },
+    "ruleSetting": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ruleSeverity"
+        },
+        {
+          "type": "array",
+          "prefixItems": [{ "$ref": "#/$defs/ruleSeverity" }, { "type": "object" }],
+          "minItems": 1,
+          "maxItems": 2,
+          "items": false
+        }
+      ]
+    },
+    "override": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files"],
+      "properties": {
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "extends": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/presetName" }
+        },
+        "rules": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ruleSetting" }
+        }
+      }
+    },
+    "engines": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxStates": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum explicit states explored by model-checking rules."
+        },
+        "maxZones": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum timed-automata zones explored."
+        },
+        "smtTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Timeout in milliseconds for SMT solver checks."
+        },
+        "z3TimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Timeout in milliseconds for Z3 solver checks."
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum parallel verification workers."
+        },
+        "browserEngine": {
+          "type": "string",
+          "enum": ["auto", "blood", "chromium", "off"],
+          "description": "Browser engine used for rendered verification."
+        }
+      }
+    }
+  }
+}

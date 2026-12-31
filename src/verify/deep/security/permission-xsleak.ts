@@ -1,8 +1,7 @@
-// lemmascript-exempt(io-adapter): Permission-UI refinement and app-level XS-Leak oracle verifier backed by Z3 QF_BOOL.
+// lemmascript-exempt(io-adapter): Permission-UI refinement and app-level XS-Leak oracle static verifier.
 import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { loadTypeScript } from "../../hir"
-import { runZ3Smt2 } from "../../smt"
 
 type TsModule = typeof tsModule
 type TsNode = tsModule.Node
@@ -55,19 +54,6 @@ const ROLE_GUARD_RE =
 const MUTATION_ENDPOINT_RE = /["'`](\/api\/[a-zA-Z0-9_/${}:-]+)["'`]/
 
 const lineAt = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
-const buildRefinementSmt = (guardSymbol: string, invokedSymbol: string, guarded: boolean): string =>
-  [
-    "(set-logic QF_BOOL)",
-    `(declare-const ${invokedSymbol} Bool)`,
-    `(declare-const ${guardSymbol} Bool)`,
-    "(declare-const refinementViolated Bool)",
-    `(assert ${invokedSymbol})`,
-    `(assert (= ${guardSymbol} ${guarded}))`,
-    `(assert (= refinementViolated (and ${invokedSymbol} (not ${guardSymbol}))))`,
-    "(assert refinementViolated)",
-    "(check-sat)",
-  ].join("\n")
 
 const checkSsrClientOnlyGuard = (
   ts: TsModule,
@@ -280,8 +266,8 @@ const checkXsLeaks = (
   visit(sf)
 }
 
-/** Verify permission-UI refinement (SSR guards, RBAC drift) and app-level XS-Leak oracles. */
-export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[], options: PermissionXsLeakOptions = {}): Promise<PermissionXsLeakReport> => {
+/** Verify permission-UI refinement (SSR guards, RBAC drift) and app-level XS-Leak oracles via static AST analysis. */
+export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[], _options: PermissionXsLeakOptions = {}): Promise<PermissionXsLeakReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
   const allCode = sources.map((s) => s.code).join("\n")
@@ -344,30 +330,21 @@ export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[
 
   const findings: PermissionXsLeakFinding[] = []
   const proved: ReceiptClaim[] = []
-  let usedSmt = true
+  const level: ProofLevel = "static-ir-proved"
 
   for (const chk of checks) {
-    const smtRes = await runZ3Smt2(buildRefinementSmt(chk.guardSymbol, chk.invokedSymbol, chk.guarded), {
-      logic: "QF_BOOL",
-      ruleId: `deep-security/${chk.code}`,
-      ...(options.z3Path ? { z3Path: options.z3Path } : {}),
-      ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
-    })
-    const level: ProofLevel = smtRes.status === "sat" || smtRes.status === "unsat" ? "smt-proved" : "static-ir-proved"
-    if (level !== "smt-proved") usedSmt = false
-    const violated = smtRes.status === "sat" || (smtRes.status === "unavailable" && !chk.guarded)
-    if (violated) {
+    if (!chk.guarded) {
       findings.push({ code: chk.code, severity: "error", location: chk.location, message: chk.message, witness: chk.witness, level })
     } else {
       proved.push({ subject: chk.location, property: chk.property, level, detail: chk.message })
     }
   }
 
-  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "static-ir-proved"
+  const proofLevel: ProofLevel = "static-ir-proved"
   const trustBoundary: readonly TrustBoundaryItem[] = [
     {
       surface: "Browser timing channels and server HTTP/2 frame multiplexing",
-      reason: "Static XS-Leak checks cover frame-count and redirect/fragment oracles.",
+      reason: "Static XS-Leak checks cover frame-count and redirect/fragment oracles via AST inspection.",
       mitigation: "Deploy COOP: same-origin, Fetch Metadata checks, and uniform error responses.",
     },
   ]
@@ -379,6 +356,6 @@ export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[
     level: f.level,
     counterexample: f.witness,
   }))
-  const receipt = createReceipt({ target: "permission-xsleak", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
+  const receipt = createReceipt({ target: "permission-xsleak", proved, trustBoundary, findings: receiptFindings })
   return { ok: findings.length === 0, proofLevel, findings, proved, receipts: [receipt], trustBoundary }
 }

@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync } from "node:fs"
 import { delimiter, join } from "node:path"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
 import type { VcCache } from "./cache"
-import { checkSmtVacuity } from "./vacuity"
+import { checkSmtPreconditionsSatisfiable, checkSmtVacuity } from "./vacuity"
 
 /** Options controlling `runZ3Smt2`. */
 export interface SmtRunOptions {
@@ -248,6 +248,30 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
   const normalizedQuery = smt2.includes("(check-sat") ? smt2 : `${smt2.trimEnd()}\n(check-sat)\n`
   const run = await spawnZ3(bin, normalizedQuery, timeoutMs, seed, opts.rlimit, opts.signal)
   const status = run.aborted ? "timeout" : parseZ3Status(run.stdout, run.timedOut)
+  if (!opts.skipVacuityCheck && status === "unsat") {
+    const precheck = await checkSmtPreconditionsSatisfiable(smt2, async (probe) => {
+      if (opts.signal?.aborted) return "timeout"
+      const probeRun = await spawnZ3(bin, probe, timeoutMs, seed, opts.rlimit, opts.signal)
+      return probeRun.aborted ? "timeout" : parseZ3Status(probeRun.stdout, probeRun.timedOut)
+    })
+    if (precheck.vacuous) {
+      const vacuityReason = `vacuous query rejected: ${precheck.reasons.join("; ")}`
+      opts.cache?.set(cacheKey, {
+        status: "unknown",
+        reason: vacuityReason,
+        assertionCount: vacuity.assertionCount,
+        backend: "z3",
+      })
+      return {
+        status: "unknown",
+        reason: vacuityReason,
+        cached: false,
+        durationMs: Date.now() - startedAt,
+        assertionCount: vacuity.assertionCount,
+        solverVersionTag,
+      }
+    }
+  }
   const model = status === "sat" ? extractModelBlock(run.stdout) : undefined
   const reason = run.aborted
     ? "z3 aborted by caller signal"
