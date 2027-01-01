@@ -4,6 +4,7 @@ import { declarationValue, exported, loadSourceCompiler, resolveFunction } from 
 import { field, one, stringOf, truth, type Datum, type FlowRuntime, type FlowState } from "../frameworks/expo/source-values"
 import { getOrCreateDataflowProgram } from "../verify/ts-dataflow"
 import type { ExtractedRouteMeta, ExtractRoutesOptions } from "./routes"
+import { routeFile } from "./routes-root"
 
 export interface ExpoRouteMetadata {
   readonly root: string
@@ -15,8 +16,8 @@ export interface ExpoRouteMetadata {
 }
 
 export const expoAppPath = (path: string): { readonly root: string; readonly stem: string } | undefined => {
-  const match = /^((?:.*\/)?app)\/(.+)\.(?:tsx?|jsx?|mdx)$/.exec(path.replaceAll("\\", "/"))
-  return match === null ? undefined : { root: match[1]!, stem: match[2]! }
+  const file = routeFile(path)
+  return file?.kind === "app" ? file : undefined
 }
 
 type ExpoPlatform = "ios" | "android" | "web" | "native"

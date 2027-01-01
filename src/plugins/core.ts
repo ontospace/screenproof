@@ -218,7 +218,15 @@ const routingRule = defineRule({
       const { result, receipt } = ctx.check.routes(data)
       for (const f of result.findings) {
         out.push(
-          makeDiag({ ctx, location: `${path}:${f.routeId}`, message: f.message, receipt, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" })
+          makeDiag({
+            ctx,
+            location: `${path}:${f.routeId}`,
+            message: f.message,
+            receipt,
+            proofLevel: f.severity === "inconclusive" ? "unverified" : "static-ir-proved",
+            severity: f.severity === "warning" ? "warn" : f.severity,
+            counterexample: f.witness,
+          })
         )
       }
     }

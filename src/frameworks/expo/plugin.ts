@@ -1,4 +1,5 @@
 import { extractRoutes, type ExtractedRouteMeta } from "../../extract/routes"
+import { routeProject } from "../../extract/routes-root"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { createVcCache } from "../../verify/cache"
 import { getOrCreateDataflowProgram } from "../../verify/ts-dataflow"
@@ -38,8 +39,14 @@ const catalogueFor = (path: string, routes: readonly ExtractedRouteMeta[]): stri
     catalogue.push(qualified === undefined ? route.pattern : `/${qualified}`)
     groups.set(root, catalogue)
   }
-  if (groups.size <= 1) return [...(groups.values().next().value ?? [])]
-  const enclosing = [...groups.keys()].filter((root) => (root.endsWith("/app") ? path.startsWith(root.slice(0, -3)) : root === "app")).sort((a, b) => b.length - a.length)
+  if (groups.size === 0) return []
+  const file = path.replaceAll("\\", "/").replace(/^\.\//, "")
+  const enclosing = [...groups.keys()]
+    .filter((root) => {
+      const project = routeProject(root)
+      return project === "." || file.startsWith(project + "/")
+    })
+    .sort((a, b) => routeProject(b).length - routeProject(a).length)
   return enclosing[0] === undefined ? undefined : groups.get(enclosing[0])
 }
 
