@@ -1,4 +1,5 @@
 // Production Node 22 / Bun 1.4 CLI entrypoint with single-command shorthand dispatch and signal cancellation.
+import { finishCommand } from "./solver-shutdown"
 import { existsSync } from "node:fs"
 import { EXIT_CANCELLED, EXIT_OK, EXIT_USAGE, formatCommandHelp, formatHelp, getCliVersion, KNOWN_COMMANDS, parseCliArgs, type ParsedCli } from "./cli-args"
 
@@ -87,12 +88,7 @@ const main = async (): Promise<number> => {
   }
 }
 
-main().then(
-  (code) => {
-    process.exitCode = code
-  },
-  (err: unknown) => {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
-    process.exitCode = EXIT_USAGE
-  }
-)
+main().then(finishCommand, (err: unknown) => {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+  return finishCommand(EXIT_USAGE)
+})

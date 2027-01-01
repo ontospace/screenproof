@@ -14,7 +14,7 @@ const smtOptions = (ctx: SourceBatch, row: Result): SmtRunOptions => {
   const { opts } = ctx
   const integer = [...row.reach.inputs.values(), ...(row.kind === "symbolic" ? row.condition.inputs.values() : [])].some((arg) => arg.sort === "integer")
   return {
-    logic: integer ? "ALL" : "QF_FP",
+    logic: integer ? "ALL" : "QF_FPBV",
     ruleId: row.rule,
     ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
     ...(opts.cache === undefined ? {} : { cache: opts.cache }),
@@ -27,7 +27,7 @@ const smtQuery = (row: Result, path: Bool, property?: Bool): string => {
   const vars = [...expression.inputs.keys()]
   return [
     `; source ${computeDigest(location)}`,
-    `(set-logic ${[...expression.inputs.values()].some((arg) => arg.sort === "integer") ? "ALL" : "QF_FP"})`,
+    `(set-logic ${[...expression.inputs.values()].some((arg) => arg.sort === "integer") ? "ALL" : "QF_FPBV"})`,
     ...inputDeclarations(expression),
     ...inputConstraints(expression),
     ...(path.literal === true ? [] : [`(assert ${path.smt})`]),

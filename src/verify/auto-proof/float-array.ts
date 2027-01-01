@@ -28,15 +28,39 @@ export type View = { readonly source: Value } & (
   | { readonly kind: "insert"; readonly start: Term; readonly count: Term; readonly removed: Term; readonly sequence: Value }
   | { readonly kind: "concat"; readonly cut: Term; readonly right: Value }
   | { readonly kind: "typed-copy"; readonly target: string }
+  | { readonly kind: "subarray"; readonly start: Term }
   | { readonly kind: "slice"; readonly start: Term }
   | { readonly kind: "edit"; readonly start: Term; readonly removed: Term; readonly items: readonly Value[] }
   | { readonly kind: "fill"; readonly start: Term; readonly end: Term; readonly item: Value }
-  | { readonly kind: "reverse"; readonly size: Term }
+  | { readonly kind: "reverse"; readonly size: Term; readonly start?: Term }
   | { readonly kind: "write"; readonly index: Term; readonly item: Value; readonly accepted: Term }
 )
 
-export const snapshotArray = (m: FloatModel, s: FlowState, o: StoredObject): Value =>
-  m.allocate(s, "array", o.label, { ...o, archived: true, fields: new Map(o.fields), entries: new Map(o.entries), indexes: [...o.indexes] })
+export const snapshotArray = (m: FloatModel, s: FlowState, o: StoredObject): Value => {
+  const copy = { ...o, archived: true, fields: new Map(o.fields), entries: new Map(o.entries), indexes: [...o.indexes] }
+  if (o.view?.kind === "subarray") {
+    // A constructor or slice copies the current elements. It must not
+    // retain the live backing store through this view.
+    const root = o.view.source.kind === "ref" && s.heap.get(o.view.source.id)
+    if (!root || root.view?.kind === "subarray") {
+      s.gaps.add("missing typed view backing store")
+      return m.unknown("typed view snapshot")
+    }
+    copy.view = { kind: "slice", source: snapshotArray(m, s, root), start: o.view.start }
+  }
+  return m.allocate(s, "array", o.label, copy)
+}
+
+export const typedRange = (m: FloatModel, s: FlowState, label: string, recv: Value, o: StoredObject, start: Term, length: Term, live: boolean): Value | undefined => {
+  if (!o.typedArrayKind || o.typedArrayKind.startsWith("Big") || !o.typedArrayLimit || o.fields.has("constructor") || o.getters || o.openFields || o.computed) return
+  // A supplied call can allocate an ordinary fixed-size typed array.
+  // External, resizable and detached buffers need a buffer lifetime model.
+  const parent = o.view?.kind === "subarray" ? o.view : undefined
+  const view: View = live
+    ? { kind: "subarray", source: parent?.source ?? recv, start: parent ? term("plus", parent.start, start) : start }
+    : { kind: "slice", source: snapshotArray(m, s, o), start }
+  return m.allocate(s, "array", label, { length, dense: TRUE, typedArrayKind: o.typedArrayKind, typedArrayLimit: o.typedArrayLimit, view })
+}
 
 export const revise = (o: ObjectState, view: View, length: Term, dense: Term = o.dense): void => {
   o.fields.clear()
@@ -77,8 +101,12 @@ const viewAt = async (m: FloatModel, s: FlowState, view: View, index: Term, dept
     return constOf(first) === false ? right : select(m, first, await original(index), right)
   }
   if (view.kind === "typed-copy") return convertElement(m, view.target, await original(index))
-  if (view.kind === "slice") return await original(term("plus", view.start, index))
-  if (view.kind === "reverse") return await original(term("minus", term("minus", view.size, ONE), index))
+  if (view.kind === "slice" || view.kind === "subarray") return await original(term("plus", view.start, index))
+  if (view.kind === "reverse") {
+    const offset = view.start ? term("minus", index, view.start) : index
+    const reversed = term("minus", term("minus", view.size, ONE), offset)
+    return await original(view.start ? choose(validIndex(offset, view.size), term("plus", view.start, reversed), index) : reversed)
+  }
   if (view.kind === "write") {
     const hit = all([view.accepted, term("eq", view.index, index)])
     return constOf(hit) === true ? view.item : select(m, hit, view.item, await original(index))
@@ -237,7 +265,7 @@ export const hasIndex = (m: FloatModel, s: FlowState, recv: Value, index: Term, 
     return all([valid, o.dense])
   }
   const prev = (i: Term) => hasIndex(m, s, v.source, i, depth + 1)
-  if (v.kind === "typed-copy") return valid
+  if (v.kind === "typed-copy" || v.kind === "subarray") return valid
   if (v.kind === "write") return all([valid, any([all([v.accepted, term("eq", index, v.index)]), prev(index)])])
   if (v.kind === "insert") {
     const inside = validIndex(term("minus", index, v.start), v.count)

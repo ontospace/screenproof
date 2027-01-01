@@ -1,3 +1,4 @@
+import { encodeNumberRemainder } from "./fp-remainder"
 // JavaScript Number operations shared by Float64 constraint generation and witness replay.
 import { readSmtTerm, smtBoolean, smtFloat64 } from "../smt-output"
 
@@ -31,12 +32,12 @@ const emitRound = (x: string): string => {
     (ite (fp.isNegative x) (ite (fp.gt d ${half}) (fp.sub RNE t ${one}) t) (ite (fp.geq d ${half}) (fp.add RNE t ${one}) t)))))`
 }
 
-export const emitRemainder = (x: string, y: string): string =>
-  // IEEE remainder uses the nearest signed quotient. If the remainder crosses zero,
-  // adding one divisor toward the dividend's sign gives the exact truncating remainder.
-  `(let ((x ${x}) (y ${y})) (let ((r (fp.rem x y)))
-    (ite (or (fp.isNaN r) (fp.isZero r) (= (fp.isNegative x) (fp.isNegative r))) r
-      (fp.add RNE r (ite (fp.isNegative x) (fp.neg (fp.abs y)) (fp.abs y))))))`
+export const emitRemainder = (x: string, y: string | number): string => {
+  if (typeof y === "string") return encodeNumberRemainder(x, y)
+  if (Number.isNaN(y) || y === 0) return "(_ NaN 11 53)"
+  if (!Number.isFinite(y)) return `(let ((x ${x})) (ite (fp.isInfinite x) (_ NaN 11 53) x))`
+  return encodeNumberRemainder(x, encodeFloat64Smt(y), y)
+}
 
 const emitSign = (x: string): string => `(let ((x ${x})) (ite (fp.gt x ${zero}) ${one} (ite (fp.lt x ${zero}) (fp.neg ${one}) x)))`
 

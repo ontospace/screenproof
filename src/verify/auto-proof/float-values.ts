@@ -11,7 +11,18 @@ export const concreteValue = (v: Value): Scalar | string | null | undefined => {
   return v.kind === "string" ? v.text : undefined
 }
 
-export const symbolCell = async (m: FloatModel, node: TsExpression | import("../../lang/ts").Identifier): Promise<string | undefined> => await m.prog.symbolId(node)
+export const symbolCell = async (m: FloatModel, node: TsExpression | import("../../lang/ts").Identifier): Promise<string | undefined> => {
+  const { ts, prog } = m
+  if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node) {
+    // The syntax denotes both a new property and a read of the lexical
+    // variable. Use the same cell for capture analysis and evaluation.
+    const d = (await prog.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration
+    if (d && (ts.isVariableDeclaration(d) || ts.isBindingElement(d) || ts.isParameter(d) || ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d))) {
+      if (d.name && ts.isIdentifier(d.name)) return await prog.symbolId(d.name)
+    }
+  }
+  return await prog.symbolId(node)
+}
 
 // Verification conditions need the path and domain, never the lowering heap.
 export const snapshotObligation = (s: FlowState): FlowState => ({

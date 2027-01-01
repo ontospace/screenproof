@@ -115,7 +115,7 @@ export const arithmetic = (op: Arithmetic, a: Num, b: Num): Num => {
       a,
       b,
       withDeps(
-        term(emitRemainder(a.smt, b.smt), (w) => a.eval(w) % b.eval(w), [a, b]),
+        term(emitRemainder(a.smt, b.literal ?? b.smt), (w) => a.eval(w) % b.eval(w), [a, b]),
         [a, b]
       )
     )

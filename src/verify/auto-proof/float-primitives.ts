@@ -341,7 +341,7 @@ export const allocateArray = (
     // so a later read through the source and the copy cannot disagree on
     // an input slot that had not yet been observed when the copy was made.
     const source = snapshotArray(m, s, copy)
-    s.heap.edit(arg.id).view = { kind: "slice", source, start: ZERO }
+    if (copy.view?.kind !== "subarray") s.heap.edit(arg.id).view = { kind: "slice", source, start: ZERO }
     const copied = m.allocate(s, "array", node.getText(), { length, dense: TRUE, typedArrayKind: name, typedArrayLimit: limit, view: { kind: "typed-copy", source, target: name } })
     return { result: copied, valid }
   }
@@ -361,6 +361,12 @@ export const callPrimitive = async (
   const callee = unwrapExpr(ts, node.expression)
   if (ts.isIdentifier(callee)) {
     if ((await liveBuiltin(m, callee, "Boolean")) && args[0] !== undefined) return bool(truthOf(observe(args[0])))
+    if ((await liveBuiltin(m, callee, "isNaN")) || (await liveBuiltin(m, callee, "isFinite"))) {
+      // The global predicates apply ToNumber. The Number methods below
+      // instead reject inputs of a different type without coercion.
+      const n = toNumber(args[0] ?? UNDEF)
+      return n === undefined ? undefined : bool(term(callee.text === "isNaN" ? "nan" : "finite", n))
+    }
     if (await liveBuiltin(m, callee, "Number")) {
       const n = args[0] === undefined ? ZERO : toNumber(args[0])
       if (n === undefined) return m.unknown("Number coercion")

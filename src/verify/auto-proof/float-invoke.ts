@@ -111,7 +111,11 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
       if (
         r.values[0] &&
         nonNullSymbol(r.values[0]) &&
-        ((await liveBuiltin(m, expr, "Number")) || (await liveBuiltin(m, expr, "parseFloat")) || (await liveBuiltin(m, expr, "parseInt")))
+        ((await liveBuiltin(m, expr, "Number")) ||
+          (await liveBuiltin(m, expr, "parseFloat")) ||
+          (await liveBuiltin(m, expr, "parseInt")) ||
+          (await liveBuiltin(m, expr, "isNaN")) ||
+          (await liveBuiltin(m, expr, "isFinite")))
       )
         return [{ state: st, value: OBJECT, thrown: true }]
       const primitive = await callPrimitive(m, st, node, r.values, frame)

@@ -1,8 +1,38 @@
 import { demand } from "./float-demand"
+import { RegExpParser } from "@eslint-community/regexpp"
 import { bool, num, OBJECT, textValue, type ExprFlow, toNumber, value, type FloatModel, type FlowState, type Value } from "./float-model"
 import { all, choose, constOf, FALSE, keyOfTerm, literal, not, ONE, term, validIndex, ZERO, type Term } from "./float-terms"
 
 type Text = Extract<Value, { kind: "string" }>
+// A single literal atom requires no regexp execution. A freshly allocated
+// literal cannot expose lastIndex updates to another read. Keep observable
+// stateful regexes, callbacks and replacement substitutions on the effect path.
+export const replaceLiteral = (
+  m: FloatModel,
+  node: import("../../lang/ts").CallExpression,
+  text: string,
+  method: "replace" | "replaceAll",
+  args: readonly Value[]
+): Value | undefined => {
+  const [needle, subst] = args
+  if (!needle || subst?.kind !== "string" || subst.text === undefined || subst.text.includes("$") || constOf(subst.nil) !== false || constOf(subst.undef) !== false) return
+  let all = method === "replaceAll"
+  let raw: string | undefined
+  if (needle.kind === "string" && constOf(needle.nil) === false && constOf(needle.undef) === false) raw = needle.text
+  if (needle.kind === "regex" && node.arguments[0] && m.ts.isRegularExpressionLiteral(node.arguments[0])) {
+    if (needle.flags !== "g" && (all || needle.flags !== "")) return
+    all = needle.flags === "g"
+    try {
+      const pattern = new RegExpParser().parsePattern(needle.source)
+      const arm = pattern.alternatives[0]
+      if (pattern.alternatives.length === 1 && arm?.elements.length === 1 && arm.elements[0]?.type === "Character") raw = String.fromCharCode(arm.elements[0].value)
+    } catch {
+      return
+    }
+  }
+  if (!raw || subst.text.length > raw.length) return
+  return textValue(all ? text.replaceAll(raw, subst.text) : text.replace(raw, subst.text))
+}
 const units = new WeakMap<FloatModel, Map<string, Term>>()
 
 // Unknown code units are existential auxiliaries in the overapproximation,

@@ -1,6 +1,7 @@
 // Collection models use reference identity, current length, and per-key map presence/value.
 import { cardinality, constrainEntries, containsKey, updateCount } from "./float-cardinality"
-import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise } from "./float-array"
+import { replaceLiteral } from "./float-string-code"
+import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise, typedRange } from "./float-array"
 export { readIndexed } from "./float-array"
 import type { TsExpression } from "../ast-utils"
 import { demand, observe, tagRead, type Lookup } from "./float-demand"
@@ -8,11 +9,13 @@ import type { StoredObject } from "./float-heap-store"
 import { keyValue, symbolReadOnly, symbolReceiver, type JsPropertyKey } from "./float-symbols"
 import {
   bool,
+  concreteValue,
   equalValues,
   lengthsOf,
   nullish,
   num,
   selectValue,
+  textValue,
   toNumber,
   UNDEF,
   value,
@@ -254,16 +257,44 @@ export const collectionCall = async (
     const idx = choose(term("lt", i, ZERO), term("plus", len, i), i)
     return await readIndexed(m, s, recv, idx)
   }
-  if (method === "slice" || (method === "substring" && recv.kind === "string")) {
+  if (recv.kind === "string" && recv.text !== undefined && (method === "replace" || method === "replaceAll")) return replaceLiteral(m, node, recv.text, method, args)
+  if (recv.kind === "string" && recv.text !== undefined && (method === "indexOf" || method === "lastIndexOf" || method === "split")) {
+    const needle = args[0] ?? UNDEF
+    const position = args[1] ?? UNDEF
+    const part = concreteValue(needle)
+    const omitted = constOf(position.undef) === true
+    const offset = omitted ? undefined : constOf(toNumber(position))
+    if ((part !== undefined || constOf(needle.undef) === true) && ((omitted && offset === undefined) || typeof offset === "number")) {
+      if (method === "split") {
+        // split("") produces individual UTF-16 code units, unlike string
+        // iteration. Missing separator and empty separator are distinct.
+        const fields = part === undefined ? (offset !== undefined && offset >>> 0 === 0 ? [] : [recv.text]) : recv.text.split(String(part), offset)
+        return m.allocate(s, "array", node.getText(), { length: literal(fields.length), dense: TRUE, fields: new Map(fields.map((f, i) => [String(i), textValue(f)])) })
+      }
+      return num(recv.text[method](String(part), offset))
+    }
+  }
+  const live = method === "subarray" && m.replayingInput && !!o?.typedArrayKind && !o.external && !o.input
+  if (live || method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
     const a = args[0] === undefined ? ZERO : toNumber(args[0])
     const b = args[1] === undefined ? len : toNumber(args[1])
     if (a === undefined || b === undefined) return undefined
     const sub = method === "substring"
     const start = sub ? clip(truncated(a), ZERO, len) : relative(a, len)
+    if (method === "substr" && recv.kind === "string") {
+      // Annex B substr takes a length, not an end offset. Compute the
+      // available suffix first to avoid rounding a large start + length.
+      const available = term("minus", len, start)
+      const size = args[1] === undefined ? available : choose(args[1].undef, available, clip(truncated(b), ZERO, available))
+      const p = constOf(start),
+        n = constOf(size)
+      if (recv.text !== undefined && typeof p === "number" && typeof n === "number") return textValue(recv.text.slice(p, p + n))
+      return value({ kind: "string", length: size, key: `substr:${recv.key}:${keyOfTerm(start)}:${keyOfTerm(size)}` })
+    }
     const end = args[1] === undefined ? len : choose(args[1].undef, len, sub ? clip(truncated(b), ZERO, len) : relative(b, len))
     const difference = term("minus", end, start)
     const size = sub ? term("abs", difference) : term("max", ZERO, difference)
-    if (args.length > 1 && !sub) {
+    if (args.length > 1 && !sub && !live) {
       m.offer(
         s,
         {
@@ -280,15 +311,16 @@ export const collectionCall = async (
     }
     if (recv.kind === "string") {
       const ac = constOf(a),
-        bc = constOf(b)
+        bc = args[1] !== undefined && constOf(args[1].undef) === true ? undefined : constOf(b)
       const text =
-        recv.text !== undefined && typeof ac === "number" && (args[1] === undefined || typeof bc === "number")
+        recv.text !== undefined && typeof ac === "number" && (args[1] === undefined || constOf(args[1].undef) === true || typeof bc === "number")
           ? sub
             ? recv.text.substring(ac, bc as number | undefined)
             : recv.text.slice(ac, bc as number | undefined)
           : undefined
       return value({ kind: "string", length: size, key: `slice:${recv.key}:${keyOfTerm(start)}:${keyOfTerm(end)}`, ...(text !== undefined ? { text } : {}) })
     }
+    if (o?.typedArrayKind && m.replayingInput) return typedRange(m, s, node.getText(), recv, o, start, size, live)
     return o === undefined ? undefined : projectedArray(m, s, node.getText(), o, start, size)
   }
   if (["indexOf", "lastIndexOf", "findIndex", "findLastIndex", "search"].includes(method)) {
@@ -297,6 +329,32 @@ export const collectionCall = async (
     return num(result)
   }
   if (recv.kind !== "ref" || o?.kind !== "array") return undefined
+  if (method === "join") {
+    // Primitive coercions are pure. An object separator or element can run
+    // arbitrary code, including writes to slots that have yet to be read.
+    const n = constOf(len)
+    if (typeof n !== "number" || o.external || o.getters || o.openFields || o.computed || o.view || n > o.fields.size + (o.holes?.length ?? 0)) return undefined
+    const separator = args[0] ?? UNDEF
+    const raw = concreteValue(separator)
+    if (raw === undefined && constOf(separator.undef) !== true) return undefined
+    const parts: string[] = []
+    for (let i = 0; i < n; i++) {
+      const item = await readIndexed(m, s, recv, literal(i))
+      if (constOf(nullish(item)) === true) {
+        parts.push("")
+        continue
+      }
+      const element = concreteValue(item)
+      if (element === undefined) return undefined
+      parts.push(String(element))
+    }
+    try {
+      return textValue(parts.join(raw === undefined ? "," : String(raw)))
+    } catch {
+      // The target may throw a RangeError on a string too large to allocate.
+      return undefined
+    }
+  }
   if (method === "push" || method === "unshift" || method === "splice" || method === "fill") {
     const offset = method === "splice" ? 2 : 0
     for (const item of args.slice(offset, method === "fill" ? 1 : undefined)) await storeElement(m, s, o, item)
@@ -324,6 +382,13 @@ export const collectionCall = async (
   }
   if (o.frozen) return undefined
   if (method === "reverse") {
+    if (o.view?.kind === "subarray") {
+      if (o.view.source.kind !== "ref") return
+      const root = s.heap.edit(o.view.source.id)
+      if (!root.length) return
+      revise(root, { kind: "reverse", start: o.view.start, size: len, source: snapshotArray(m, s, root) }, root.length)
+      return recv
+    }
     revise(s.heap.edit(recv.id), { kind: "reverse", source: snapshotArray(m, s, o), size: len }, len)
     return recv
   }
@@ -338,6 +403,14 @@ export const collectionCall = async (
     if (!a || !b) return undefined
     const start = relative(a, len)
     const end = args[2] === undefined ? len : choose(args[2].undef, len, relative(b, len))
+    if (o.view?.kind === "subarray") {
+      const view = o.view
+      if (view.source.kind !== "ref") return
+      const root = s.heap.edit(view.source.id)
+      if (!root.length) return
+      revise(root, { kind: "fill", source: snapshotArray(m, s, root), start: term("plus", view.start, start), end: term("plus", view.start, end), item }, root.length)
+      return recv
+    }
     revise(s.heap.edit(recv.id), { kind: "fill", source: snapshotArray(m, s, o), start, end, item }, len, any([o.dense, all([term("zero", start), term("eq", end, len)])]))
     return recv
   }
@@ -375,6 +448,12 @@ export const collectionCall = async (
 export const writeIndex = async (m: FloatModel, s: FlowState, o: ObjectState, index: Term, rhs: Value): Promise<Term | undefined> => {
   const len = o.length
   if (o.frozen || len === undefined) return
+  if (o.view?.kind === "subarray") {
+    const { source, start } = o.view
+    if (source.kind !== "ref" || toNumber(rhs) === undefined) return
+    const target = choose(validIndex(index, len), term("plus", start, index), literal(-1))
+    return await writeIndex(m, s, s.heap.edit(source.id), target, rhs)
+  }
   await storeElement(m, s, o, rhs)
   const ordinary = o.typedArrayKind === undefined
   const accepted = validIndex(index, ordinary ? literal(4294967295) : len)

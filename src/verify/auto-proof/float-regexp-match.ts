@@ -18,7 +18,7 @@ export interface Match {
 const parser = new RegExpParser({ ecmaVersion: 2025 })
 
 const compile = (source: string, flags: string) => {
-  const root = parser.parsePattern(source, 0, source.length)
+  const root = parser.parsePattern(source, 0, source.length, parser.parseFlags(flags))
   const groups = new Map<AST.CapturingGroup, number>()
   visitRegExpAST(root, {
     onCapturingGroupEnter: (group) => {
@@ -38,8 +38,8 @@ const compile = (source: string, flags: string) => {
       case "Character":
       case "CharacterSet":
       case "CharacterClass":
-        // The parser certified a single atom. It consumes exactly one
-        // code unit under the supported flags (no u or v mode).
+        // A single atom consumes one code point with u, one code unit
+        // otherwise. No string-valued Unicode sets enter this machine.
         return { kind: "test", atom: new RegExp("^(?:" + part.raw + ")$", flags), next }
       case "Assertion":
         if (part.kind === "start" || part.kind === "end") return { kind: part.kind, next }
@@ -72,10 +72,10 @@ const compile = (source: string, flags: string) => {
   return { entry: alternatives(root.alternatives, { kind: "accept" }), count: groups.size }
 }
 
-const word = (ch: string | undefined) => ch !== undefined && /\w/.test(ch)
+const lineBreak = (ch: string | undefined) => ch !== undefined && /[\n\r\u2028\u2029]/.test(ch)
 
 export const concreteMatch = (text: string, source: string, flags: string): Match | null | undefined => {
-  if (source.length > 128 || /[^dis]/.test(flags)) return
+  if (source.length > 128 || /[^dimsu]/.test(flags)) return
   let program: ReturnType<typeof compile>
   try {
     program = compile(source, flags.replace("d", ""))
@@ -84,7 +84,15 @@ export const concreteMatch = (text: string, source: string, flags: string): Matc
   }
   let pending: Thread[] = []
   let result: readonly number[] | undefined
-  for (let i = 0; i <= text.length; i++) {
+  const unicode = flags.includes("u")
+  const multiline = flags.includes("m")
+  const wordAtom = unicode && flags.includes("i") ? /\w/iu : /\w/
+  // Captures, lastIndex, and match.index are all UTF-16 offsets, even
+  // when AdvanceStringIndex consumes both halves of a surrogate pair.
+  let previous: string | undefined
+  for (let i = 0; i <= text.length;) {
+    const width = unicode && (text.codePointAt(i) ?? 0) > 0xffff ? 2 : 1
+    const current = i < text.length ? text.slice(i, i + width) : undefined
     if (!result) pending.push({ at: program.entry, marks: [i] })
     // Two executions at the same instruction and offset have the same
     // possible continuations (backreferences are unsupported). Retain
@@ -104,17 +112,25 @@ export const concreteMatch = (text: string, source: string, flags: string): Matc
         break
       }
       if (at.kind === "test") {
-        if (i < text.length && at.atom.test(text[i]!)) pending.push({ at: at.next, marks })
+        if (current !== undefined && at.atom.test(current)) pending.push({ at: at.next, marks })
       } else if (at.kind === "split") {
         stack.push({ at: at.fallback, marks }, { at: at.primary, marks })
       } else if (at.kind === "save") {
         const saved = marks.slice()
         saved[at.slot] = i
         stack.push({ at: at.next, marks: saved })
-      } else if (at.kind === "start" ? i === 0 : at.kind === "end" ? i === text.length : (word(text[i - 1]) !== word(text[i])) === (at.kind === "word")) {
-        stack.push({ at: at.next, marks })
+      } else {
+        const boundary =
+          at.kind === "start"
+            ? i === 0 || (multiline && lineBreak(previous))
+            : at.kind === "end"
+              ? i === text.length || (multiline && lineBreak(current))
+              : (wordAtom.test(previous ?? "") !== wordAtom.test(current ?? "")) === (at.kind === "word")
+        if (boundary) stack.push({ at: at.next, marks })
       }
     }
+    previous = current
+    i += width
     if (!pending.length && result) break
   }
   if (!result) return null

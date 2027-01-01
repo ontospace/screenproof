@@ -3,21 +3,7 @@
 import { evaluate, one, step, type ExprHost } from "./float-expr"
 import { setProperty } from "./float-collections"
 import type { StoredObject } from "./float-heap-store"
-import {
-  concreteValue,
-  equalValues,
-  nullish,
-  selectValue,
-  symbolCell,
-  textValue,
-  UNDEF,
-  value,
-  type ExprFlow,
-  type FloatModel,
-  type FlowState,
-  type Frame,
-  type Value,
-} from "./float-model"
+import { concreteValue, equalValues, nullish, selectValue, textValue, UNDEF, value, type ExprFlow, type FloatModel, type FlowState, type Frame, type Value } from "./float-model"
 import { constOf, TRUE } from "./float-terms"
 import { enumerableClassFields } from "./float-classes"
 import { keyValue, type JsPropertyKey } from "./float-symbols"
@@ -120,14 +106,7 @@ export const bindObjectLiteral = async (host: ExprHost, expr: import("../../lang
         }
         if (ts.isMethodDeclaration(p)) return await put(st, value({ kind: "fn", fn: p, allocation: {}, scope: host.lexical?.scope ?? frame?.scope }))
         if (ts.isPropertyAssignment(p)) return await step(await evaluate(host, p.initializer, st, frame), put)
-        if (ts.isShorthandPropertyAssignment(p)) {
-          const d = (await m.prog.checker.getShorthandAssignmentValueSymbol(p))?.valueDeclaration
-          const name = d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isFunctionDeclaration(d)) ? d.name : undefined
-          const id = name && ts.isIdentifier(name) ? await symbolCell(m, name) : undefined
-          const v = id !== undefined ? st.cells.get(id) : undefined
-          if (v) return await put(st, v)
-          return await step(await evaluate(host, p.name, st, frame), put)
-        }
+        if (ts.isShorthandPropertyAssignment(p)) return await step(await evaluate(host, p.name, st, frame), put)
         if (ts.isGetAccessorDeclaration(p)) {
           const label = literalKey(key)
           if (obj.kind === "ref" && st.heap.has(obj.id) && label !== undefined) {
