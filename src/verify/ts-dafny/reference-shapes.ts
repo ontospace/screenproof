@@ -12,6 +12,13 @@ export const index = (target: IrExpr, position: IrExpr): IrExpr => ({ kind: "ind
 export const length = (target: IrExpr): IrExpr => ({ kind: "len", target })
 export const item = (target: IrExpr, position: number, type: IrType): IrExpr => ({ kind: "tupleItem", target, position, type })
 export const binary = (op: Extract<IrExpr, { kind: "binop" }>["op"], left: IrExpr, right: IrExpr): IrExpr => ({ kind: "binop", op, left, right })
+export const allocationId = (counter: string): IrExpr => ({
+  kind: "binop",
+  op: "-",
+  left: binary("*", integer(2), variable(counter)),
+  right: integer(1),
+  referenceId: true,
+})
 export const choose = (cond: IrExpr, thenExpr: IrExpr, elseExpr: IrExpr): IrExpr => ({ kind: "ternary", cond, thenExpr, elseExpr })
 export const call = (name: string, ...args: IrExpr[]): IrExpr => ({ kind: "call", name, args })
 export const seq = (elems: readonly IrExpr[]): IrExpr => ({ kind: "seq", elems })

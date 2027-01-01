@@ -150,6 +150,8 @@ export type IrExpr =
       readonly right: IrExpr
       readonly strict?: boolean
       readonly snapshotEquality?: true
+      /** Compiler-generated reference IDs use mathematical integer arithmetic. */
+      readonly referenceId?: true
       readonly division?: "number" | "bigint"
     }
   | { readonly kind: "unop"; readonly op: "!" | "-"; readonly expr: IrExpr }

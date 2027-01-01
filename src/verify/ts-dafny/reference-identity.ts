@@ -9,7 +9,7 @@ import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
-import { absentMetadata, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
+import { absentMetadata, allocationId, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrParam, IrStmt, IrType } from "./types"
 
 const collectAssignments = (stmts: readonly IrStmt[]): Extract<IrStmt, { kind: "assign" }>[] =>
@@ -70,10 +70,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
       loopAllocations = true
       const name = fresh()
       dynamicTags.add(name)
-      out.push(
-        assign(allocationCounter, binary("-", variable(allocationCounter), integer(1))),
-        local(name, intType, binary("-", binary("*", integer(2), variable(allocationCounter)), integer(1)))
-      )
+      out.push(assign(allocationCounter, binary("-", variable(allocationCounter), integer(1))), local(name, intType, allocationId(allocationCounter)))
       id = variable(name)
     } else {
       nextStaticId += 1
@@ -117,7 +114,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     extraParams.push({ name, type: shape.metadata })
     entry = bindScope(entry, param.name, param.type, { shape, value: variable(param.name), metadata: variable(name), origin: "entry" })
   }
-  entryPristine = tracksMutation && writesOnlyFreshRoots(fn.body, entry, rebindings, ex)
+  entryPristine = !tracksMutation || writesOnlyFreshRoots(fn.body, entry, rebindings, ex)
 
   const bodyPrelude: IrStmt[] = []
   const postStateOutputs: IrParam[] = []
@@ -417,7 +414,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
             const body = lowerList(s.body, scope)
             const step = s.step === undefined ? undefined : lowerList(s.step, scope)
             loopDepth -= 1
-            const allocationFloor = loopAllocations ? binary("-", binary("*", integer(2), variable(allocationCounter)), integer(1)) : undefined
+            const allocationFloor = loopAllocations ? allocationId(allocationCounter) : undefined
             const written = new Set([...collectAssignments(body), ...collectAssignments(step ?? [])].map((write) => write.target))
             const writtenVar = (expr: IrExpr) => expr.kind === "var" && written.has(expr.name)
             // Dafny retains the state of locals outside the loop's write set.
@@ -479,7 +476,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const ensures = loweredEnsures.flatMap((expr) => [...referenceDefinedness(expr, (part) => ex.typeOf(part, outputScope), ex.resolve), expr])
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
-  const input = trackKeyOrder && !observesReferenceIdentity && !ex.observesMapValue() && (!tracksMutation || entryPristine) ? "keys" : true
+  const input = trackKeyOrder && !observesReferenceIdentity && entryPristine ? { mapValueReads: ex.mapValueReads, orderReads: ex.orderReads } : true
   return {
     fn: {
       ...original,

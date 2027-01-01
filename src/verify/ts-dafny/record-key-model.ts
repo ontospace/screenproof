@@ -22,6 +22,7 @@ export const RECORD_KEY_PRELUDE = {
     code: `ghost predicate SpKeySnapshot<T>(data: map<string,T>, keys: seq<string>) {
     |keys| == |data| &&
     (forall k: string :: (k in keys) <==> (k in data)) &&
+    (forall i: int :: 0 <= i < |keys| ==> keys[i] in data) &&
     (forall i, j: int :: 0 <= i < j < |keys| ==> keys[i] != keys[j] && SpKeyRank(keys[i]) <= SpKeyRank(keys[j]))
   }`,
   },

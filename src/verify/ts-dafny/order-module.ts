@@ -79,8 +79,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     return as(physical(t), v)
   }
   const build = (fn: IrFunction, expanded = false): Compiled => {
-    // Only inlined calls already have concrete instantiations in the caller.
-    // Their own generic contracts must still check on the abstract payload.
+    // Expanded calls keep their generic obligations alongside concrete bodies.
     if (fn.typeParams.length && !expanded) return cannotEncode()
     const done = built.get(fn.dafnyName)
     if (done) return done
@@ -97,8 +96,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
   const translate = (fn: IrFunction): Compiled => {
     const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
     let used = fp || mixed || guard.needs(fn)
-    // A helper inlined for alias tracking still has its own checked body.
-    // Lower that obligation with the same numeric and collection domains.
+    // Check every inlined helper in the same numeric and collection domains.
     for (const name of fn.expandedCalls ?? []) {
       const helper = available.get(name)
       if (!helper) return cannotEncode()
@@ -124,7 +122,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       else vars.delete(name)
       return term
     }
-    const context: NumericContext = { fp, decls, base, physical, index, select, value: (e, hint) => value(e, hint) }
+    const context: NumericContext = { fp, decls, base, physical, index, select, recordReads: new Set(), value: (e, hint) => value(e, hint) }
     const value = (e: IrExpr, expected?: IrType): Term => {
       switch (e.kind) {
         case "int":
@@ -256,7 +254,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             }
             // Mathematical IDs never flow into user arithmetic. For actual
             // Number operands even a pair of safe integers can lose precision.
-            if ((l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
+            if (e.referenceId || (l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
             return num({ kind: "call", name: "SpIntegralNumber", args: [expr] })
           }
           if (l.form !== "other" || r.form !== "other") return cannotEncode()
@@ -438,6 +436,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
         }
       })
     const requires = fn.requires.map(expression)
+    context.recordReads.clear()
     const body = statements(fn.body)
     const bodyValue = fn.bodyExpr ? value(fn.bodyExpr, fn.returnType) : undefined
     const terms = [...returns.values(), ...(bodyValue ? [bodyValue] : [])]
@@ -465,7 +464,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       params: fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })),
       returnType: typed(fn.returnType, form),
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
-      requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context)), ...requires],
+      requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
       body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
       ensures: withSlotObligations(fn.ensures.map(expression)),
       decreases: fn.decreases.map(measure),

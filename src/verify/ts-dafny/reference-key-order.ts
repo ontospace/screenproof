@@ -6,6 +6,16 @@ import type { IrExpr, IrFunction } from "./types"
 type Read = (e: IrExpr) => IrExpr
 type Own = (e: IrExpr) => Snapshot | undefined
 
+/** Track each consumed order, including the source of a shallow Map copy
+ * or Object.fromEntries. A key read does not observe other dictionaries. */
+export const observeOrder =
+  (own: Own, reads: Set<string>): Own =>
+  (expr) => {
+    const snapshot = own(expr)
+    if (snapshot?.shape.orderSlot) reads.add(snapshot.shape.key)
+    return snapshot
+  }
+
 /** Comparing fresh identities still evaluates both operands. In particular,
  * Object.keys(x!) can throw before the reference comparison is reached. */
 export const checkKeyOperands = (left: IrExpr, right: IrExpr, comparison: IrExpr, fresh: () => string): IrExpr =>

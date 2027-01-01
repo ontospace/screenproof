@@ -26,6 +26,7 @@ import {
 import type { IrExpr, IrType } from "./types"
 
 type Binder = { readonly name: string; readonly type: IrType }
+type InputDomain = true | { readonly mapValueReads: ReadonlySet<string>; readonly orderReads: ReadonlySet<string> }
 
 type QuantifiedSite = {
   readonly snapshot: Snapshot
@@ -76,7 +77,7 @@ const inspect = (
   bindings: readonly Binder[],
   guards: readonly IrExpr[],
   fresh: () => string,
-  input: boolean | "keys",
+  input: false | InputDomain,
   conditions: IrExpr[],
   sites: QuantifiedSite[],
   allocationFloor?: IrExpr
@@ -94,7 +95,7 @@ const inspect = (
   }
 
   const present = shape.option ? [...guards, presentGuard] : guards
-  if (shape.orderSlot) {
+  if (shape.orderSlot && (typeof input !== "object" || input.orderReads.has(shape.key))) {
     const keys = slotOf(shape, metadata, shape.orderSlot)
     conditions.push(forall(bindings, present, { kind: "call", name: "SpKeySnapshot", args: [unwrapped, keys], returnType: { kind: "prim", name: "bool" } }))
   }
@@ -152,7 +153,7 @@ const inspect = (
     // Enumeration observes the key order and domain. If no value identity
     // is read, quantify over arbitrary child shadows. This is a stronger
     // obligation and leaves every source value refinement in place.
-    if (input === "keys" && shape.orderSlot) return
+    if (typeof input === "object" && shape.orderSlot && !input.mapValueReads.has(shape.key)) return
     inspect(
       { shape: form.edge.shape, value: index(unwrapped, key), metadata: index(items, key) },
       [...bindings, { name, type: form.key }],
@@ -170,7 +171,7 @@ export const referenceShapeInvariants = (
   snapshots: readonly Snapshot[],
   fresh: () => string,
   options: {
-    readonly input?: true | "keys"
+    readonly input?: InputDomain
     readonly aliasRelations?: boolean
     readonly allocationFloor?: IrExpr | undefined
     readonly tagSites?: ReferenceTagSite[]

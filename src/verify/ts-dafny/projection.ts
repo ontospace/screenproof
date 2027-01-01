@@ -1,7 +1,7 @@
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { resolveTypeAlias } from "./lower-type-aliases"
-import { lowerUtf16StringIndex } from "./lower-utf16"
+import { lowerUtf16StringIndex, projectUtf16Value } from "./lower-utf16"
 import { instDecl } from "./lower-type-shapes"
 import { logicalFields, owned, ownFlag, readOwnFlag } from "./record-own-properties"
 import { evaluateSourceOnce, observeOption } from "./source-evaluation"
@@ -68,8 +68,10 @@ const projectObservedAccess = (receiver: IrExpr, key: string | IrExpr, optional:
   // A string dictionary does not have a built-in size or length. Ordinary
   // property access must prove that the key belongs to its data projection.
   const selector =
-    type.kind === "map" && type.objectProperties && typeof key === "string"
-      ? { kind: "string" as const, value: key }
+    type.kind === "map" && type.objectProperties
+      ? typeof key === "string"
+        ? { kind: "string" as const, value: key }
+        : projectUtf16Value(key, type.key, ctx)
       : typeof key !== "string" && key.kind === "string" && (decl?.kind === "record" || decl?.kind === "datatype")
         ? key.value
         : key
