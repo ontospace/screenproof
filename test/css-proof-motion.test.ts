@@ -46,15 +46,32 @@ describe("CSS motion compiler", () => {
     }
   })
 
-  test("keeps unused keyframes and conditions disjoint from reduced motion out of findings", async () => {
-    const css = `${strobe}
-      @media (prefers-reduced-motion: no-preference) {
-        .fixed { animation: blink 5s 1 linear both; }
+  test("respects no-preference on the animation use, its keyframes, or both", async () => {
+    const guard = (css: string) => `@media (prefers-reduced-motion: no-preference) { ${css} }`
+    const use = ".fixed { animation: blink 5s 1 linear both; }"
+    for (const audit of [check, pluginCheck]) {
+      for (const css of [strobe + guard(use), use + guard(strobe), guard(use + strobe)]) {
+        const safe = await audit(css)
+        expect(safe.findings).toEqual([])
+        expect(safe.proved).toEqual([expect.objectContaining({ ruleId: rule, subject: rule, level: "interval-proved" })])
       }
-    `
-    const safe = await pluginCheck(css)
-    expect(safe.findings).toEqual([])
-    expect(safe.proved).toContainEqual(expect.objectContaining({ ruleId: rule, subject: rule, level: "interval-proved" }))
+
+      const unguarded = await audit(use + strobe)
+      expect(unguarded.proved).toEqual([])
+      expect(unguarded.findings).toMatchObject([{ code: rule, location: "motion.css:1 (.fixed)", severity: "error", level: "static-ir-proved" }])
+      expect(JSON.parse(unguarded.findings[0]!.counterexample!)).toMatchObject({
+        environment: expect.stringContaining("motion=reduce"),
+        animation: [{ name: "blink", duration: 5000, play: "running" }],
+      })
+
+      const fast = await audit(guard(use.replace("5s", "800ms") + strobe))
+      expect(fast.proved).toEqual([])
+      expect(fast.findings).toMatchObject([{ code: rule, severity: "error", level: "interval-proved", meta: { environment: expect.stringContaining("motion=no-preference") } }])
+      expect(JSON.parse(fast.findings[0]!.counterexample!)).toMatchObject({ flashes: 4, durationMs: 800 })
+    }
+  })
+
+  test("keeps unused keyframes out of findings and proofs", async () => {
     const unused = await pluginCheck(strobe)
     expect(unused.findings).toEqual([])
     expect(unused.proved).toEqual([])
