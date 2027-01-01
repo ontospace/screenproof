@@ -102,9 +102,24 @@
     "LICENSE"
   ],
   "dependencies": {
+    "@ast-grep/napi": "0.51.4",
     "@eslint-community/regexpp": "4.12.4",
+    "@messageformat/parser": "5.2.0",
     "@ontoapp/bayleaf": "^0.10.1",
-    "tsrs": "7.1.0",
+    "@prisma/prisma-schema-wasm": "8.1.0-2.59be4fda12412a79eeb9c2ae727b6aa723593323",
+    "@rgrove/parse-xml": "5.2.1",
+    "@vue/compiler-sfc": "3.5.49",
+    "content-security-policy-parser": "0.6.0",
+    "data-urls": "9.0.1",
+    "image-size": "2.4.0",
+    "libpg-query": "18.3.0",
+    "lightningcss": "1.33.0",
+    "lightningcss-wasm": "1.33.0",
+    "parse5": "8.1.1",
+    "sass-embedded": "2.3.0",
+    "srcset": "5.0.3",
+    "svelte": "5.64.0",
+    "tsrs": "7.1.2",
     "typescript": "^5.9.0"
   },
   "peerDependencies": {
