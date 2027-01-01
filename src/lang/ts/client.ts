@@ -103,10 +103,13 @@ export const closeCompiler = async (): Promise<void> => {
   await Promise.all([current?.then(({ api }) => api.close()), closeResolver()])
 }
 
+/** TypeScript 7 switches `strict` on by default. Callers name the checks that they want. */
+const withOldDefaults = (options: CompilerOptions): CompilerOptions => ({ strict: false, alwaysStrict: false, ...options })
+
 /** JavaScript that the compiler emits for one file, without type checks. */
 export const transpileModule = async (code: string, fileName: string, compilerOptions: CompilerOptions): Promise<string> => {
   const { api } = await compilerApi()
-  return (await api.transpileModule(code, { fileName, compilerOptions })).outputText
+  return (await api.transpileModule(code, { fileName, compilerOptions: withOldDefaults(compilerOptions) })).outputText
 }
 
 // The server reads the language from the extension and shares one tree between equal
@@ -152,11 +155,10 @@ const open = async (root: string, sources: readonly SourceInput[], compilerOptio
   const { api, createFileSystem } = await compilerApi()
   const snapshot = await api.createSnapshot({
     fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(root, path, as), code] as const)),
-    // TypeScript 7 switches `strict` on by default. Callers name the checks that they want.
     createPrograms: [
       {
         rootFiles: sources.map(({ path, as }) => compilerPath(root, path, as)),
-        compilerOptions: { strict: false, ...compilerOptions },
+        compilerOptions: withOldDefaults(compilerOptions),
         ...(options === undefined ? {} : { options }),
       },
     ],

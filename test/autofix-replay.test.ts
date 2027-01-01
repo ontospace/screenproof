@@ -129,11 +129,11 @@ test("async guard allows the original setter on a live effect and blocks only th
   ].join("\n")
   const fixed = await repair(source, "react/async-unmount-race", "save(value)")
   const run = async (input: string, unmount: boolean): Promise<readonly number[]> => {
-    let cleanup: (() => void) | undefined
+    let effect: (() => (() => void) | undefined) | undefined
     const writes: number[] = []
     await replayView(input, {
       useEffect: (setup: () => (() => void) | undefined) => {
-        cleanup = setup()
+        effect = setup
       },
       useState: () => [
         0,
@@ -142,6 +142,8 @@ test("async guard allows the original setter on a live effect and blocks only th
         },
       ],
     })
+    // Start the effect after the asynchronous compile step, so that the cleanup comes before the promise settles.
+    const cleanup = effect?.()
     if (unmount) cleanup?.()
     await Promise.resolve()
     return writes

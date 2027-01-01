@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 import * as ast from "tsrs/ast"
 import * as lang from "../src/lang/ts"
 import { isTypeOnlyImport, questionTokenOf } from "../src/lang/ts/compat"
-import { closeCompiler, compilerApi, createProgram, parseSource, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
+import { closeCompiler, compilerApi, createProgram, parseSource, parseSources, syntaxErrorsOf, transpileModule } from "../src/lang/ts/client"
 
 afterAll(closeCompiler)
 const options = { target: 9, module: 99, moduleResolution: 100, strictNullChecks: true, noLib: true, allowJs: true, noEmit: true } as const
@@ -190,4 +190,8 @@ test("equal files in two programs have trees, symbols and names of their own", a
   expect(symbol).not.toBe(await two.checker.getSymbolAtLocation(second))
   const use = (one.getSourceFile("/a.ts")!.statements[1] as ast.VariableStatement).declarationList.declarations[0]!.name
   expect(await one.checker.typeToString(await one.checker.getTypeAtLocation(use))).toBe('typeof import("/b")')
+})
+
+test("emit adds no directive that the source does not have", async () => {
+  expect(await transpileModule("const a: number = 1", "a.ts", { target: 9 })).toBe("const a = 1;\n")
 })

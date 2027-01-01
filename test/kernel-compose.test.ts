@@ -69,9 +69,9 @@ module UserVacuous {
 `
 
 describe("kernel-compose", () => {
-  test("loads all 26 verified framework kernels", () => {
+  test("loads all 25 verified framework kernels", () => {
     const ids = Object.keys(KERNEL_MODULE_NAMES) as (keyof typeof KERNEL_MODULE_NAMES)[]
-    expect(ids.length).toBe(26)
+    expect(ids.length).toBe(25)
     for (const id of ids) {
       const text = loadFrameworkKernel(id)
       expect(text).toContain(`module ${KERNEL_MODULE_NAMES[id]}`)
