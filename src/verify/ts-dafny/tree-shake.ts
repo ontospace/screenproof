@@ -302,6 +302,9 @@ export const treeShakeIrModule = (mod: IrModule): IrModule => {
 
   return {
     ...mod,
+    // A projected verification parameter can make its source declaration
+    // unreachable to Dafny. Replay still constructs the full source value.
+    ...(mod.sourceFunctions ? { sourceTypes: mod.sourceTypes ?? mod.types } : {}),
     types: mod.types.filter((t) => reachableTypes.has(t.name)),
     consts: mod.consts.filter((c) => reachableConsts.has(c.name)),
     functions: mod.functions.filter((f) => reachableFns.has(f.dafnyName)),

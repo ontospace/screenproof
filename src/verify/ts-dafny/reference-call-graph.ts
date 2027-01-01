@@ -1,4 +1,5 @@
 import { lowerExpressionMethods } from "./expression-methods"
+import { projectKeyInputs } from "./key-input-projection"
 import type { ExprLowerCtx } from "./lower-expr"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { expandReferenceCalls } from "./reference-calls"
@@ -9,7 +10,13 @@ import type { IrFunction, TrustBoundaryNote } from "./types"
 
 /** Once lexical module resolution has found the bodies, close the set of
  * callers whose source needs to preserve identities across a boundary. */
-export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: ReadonlyMap<string, ExprLowerCtx>, trustNotes: TrustBoundaryNote[]): IrFunction[] => {
+export const lowerReferenceCalls = (
+  functions: readonly IrFunction[],
+  contexts: ReadonlyMap<string, ExprLowerCtx>,
+  trustNotes: TrustBoundaryNote[],
+  inputRefinements: ReadonlyMap<string, number>,
+  helpers: readonly IrFunction[]
+): IrFunction[] => {
   const originals = new Map(functions.map((fn) => [fn.dafnyName, fn]))
   const shapes = createReferenceShapes(functions[0] ? contexts.get(functions[0].dafnyName)?.typeDecls : undefined)
   const used = new Set(originals.keys())
@@ -43,6 +50,12 @@ export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: 
         if (part.kind === "quant") for (const binding of part.vars) used.add(binding.name)
       })
   }
+  const referenced = new Set(callers.keys())
+  for (const helper of helpers)
+    for (const expr of functionExpressions(helper))
+      visitDistinctExpressions(expr, (e) => {
+        if (e.kind === "call") referenced.add(e.name)
+      })
   let sequence = 0
   const fresh = (prefix: string): string => {
     let name: string
@@ -89,11 +102,15 @@ export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: 
   const composedFunctions = functions.map((fn) => {
     const ctx = context(fn)
     const preview = previews.get(fn.dafnyName)!
-    if (!localArrayEdits.has(fn.dafnyName) && ![...(calls.get(fn.dafnyName) ?? [])].some((name) => selected.has(name))) return finish(preview, "unsupported-stmt")
+    const lower = (candidate: IrFunction): IrFunction => {
+      const root = referenced.has(fn.dafnyName) ? candidate : projectKeyInputs(candidate, ctx, inputRefinements.get(fn.dafnyName), fresh)
+      return finish(root === fn ? preview : lowerReferenceIdentity(root, ctx), "unsupported-stmt")
+    }
+    if (!localArrayEdits.has(fn.dafnyName) && ![...(calls.get(fn.dafnyName) ?? [])].some((name) => selected.has(name))) return lower(fn)
     const composed = expandReferenceCalls(proveScalarCongruence(fn, ctx, find), ctx, find, expand, fresh)
     if (composed.reason !== undefined) return finish(composed, "unlowerable-call")
     for (const note of composed.fn.trustNotes) if (!fn.trustNotes.includes(note)) trustNotes.push(note)
-    return finish(composed.fn === fn ? preview : lowerReferenceIdentity(composed.fn, ctx), "unsupported-stmt")
+    return lower(composed.fn)
   })
   return lowerExpressionMethods(composedFunctions, fresh, functions[0] && contexts.get(functions[0].dafnyName)?.typeDecls)
 }

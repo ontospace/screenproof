@@ -154,10 +154,14 @@ export const referenceWitness = (mod: IrModule, fn: IrFunction, name: string): I
   const metadataArgs: IrExpr[] = []
   for (const [i, param] of source.params.entries()) {
     const value = values[i]
-    const payload = encode(value, param.type)
+    // Candidates satisfy the full source type. Encode the fields of the
+    // lowered parameter, including any projection of an entry record.
+    const wire = fn.params[i]
+    if (!wire || wire.name !== param.name) return undefined
+    const payload = encode(value, wire.type)
     if (!payload) return undefined
     payloadArgs.push(payload)
-    const shape = shapeOf(param.type)
+    const shape = shapeOf(wire.type)
     if (shape) {
       const metadata = shadow(value, shape)
       if (!metadata) return undefined

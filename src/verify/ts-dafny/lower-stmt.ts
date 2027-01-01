@@ -80,6 +80,7 @@ export const lowerTsModule = (
   }
 
   const functions: IrFunction[] = []
+  const inputRefinements = new Map<string, number>()
   const sourceFunctions = new Map<string, IrFunction>()
   const flatMaps = new WeakMap<IrExpr, FlatMapProjection>()
   const referenceContexts = new Map<string, ExprLowerCtx>()
@@ -262,6 +263,7 @@ export const lowerTsModule = (
     }
     const bodyExprCtx: ExprLowerCtx = paramNameMap.size > 0 ? { ...exprCtx, localNameMap: paramNameMap } : exprCtx
     const literalReqs = collectLiteralUnionRequires(params, env, tempGen)
+    inputRefinements.set(dafnyName, literalReqs.length)
     const substExpr = (e: IrExpr): IrExpr => rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx)
     const reqDirs = contractDirs.filter((d) => d.kind === "requires")
     const reqs = [...literalReqs, ...reqDirs.map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))]
@@ -388,7 +390,7 @@ export const lowerTsModule = (
   }
   const indexedFunctions = functions.map(withIndexCertification)
   const indexedHelpers = helperFunctions.map(withIndexCertification)
-  const referenceFunctions = lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes)
+  const referenceFunctions = lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes, inputRefinements, indexedHelpers)
   const recursiveNotes = recursiveTypeBoundaries(referenceFunctions, env)
   trustNotes.push(...recursiveNotes.values())
   const loweredFunctions = referenceFunctions.map((fn) => {
