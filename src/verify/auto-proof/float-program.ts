@@ -9,6 +9,7 @@ import { activationCells, constantCall, visitReturns } from "./float-exports"
 import { classParameterProperties } from "./float-classes"
 import { classInputNeedsHistory, classOwnerOf, classResultPermitsAbsence, visitClass } from "./float-class-entries"
 import { classModuleHistory } from "./float-class-module"
+import { independentClasses } from "./float-class-effects"
 import type { ClassHistory } from "./float-class-history"
 import { hoistNamespaces, moduleClassValues } from "./float-class-exports"
 import type { ClassScope } from "./float-class-scope"
@@ -311,6 +312,7 @@ const lowerGraph = (
   const rootSet = new Set(roots)
   const incompleteRoots = new Set<Fn>()
   const mutableBindings = new WeakMap<FlowState, Set<number>>()
+  const independent = new WeakMap<FlowState, ReadonlySet<number>>()
   const classReplay = runtimeRoot !== undefined && classOwnerOf(m, runtimeRoot) !== undefined
   const runEntries = (module: FlowState, snapshot: FlowState, entries: readonly Fn[], exportedClasses: boolean, history?: ClassHistory): readonly Flow[] => {
     const mutable = mutableBindings.get(module) ?? externallyMutableBindings(m, all, module)
@@ -409,6 +411,7 @@ const lowerGraph = (
     if (exportedClasses && !restart())
       for (const sf of module.gaps.size ? files : allFiles) {
         for (const cls of moduleClassValues(m, snapshot, sf)) {
+          if (!files.has(sf) && cls.kind === "ref" && independent.get(module)?.has(cls.id)) continue
           m.steps = m.loopCount = 0
           expose(cls, snapshot, [])
         }
@@ -426,7 +429,11 @@ const lowerGraph = (
   }
   for (const module of modules) {
     if (module.gaps.size) runEntries(module, module, [], true)
-    else classModuleHistory(host, module, (s, history) => runEntries(module, s, plan.order, true, history))
+    else {
+      const hidden = independentClasses(m, module, files, allFiles)
+      independent.set(module, hidden)
+      classModuleHistory(host, module, hidden.size > 0, (s, history) => runEntries(module, s, plan.order, true, history))
+    }
   }
   if (restart()) return { model: m, studies, groups, sources: allFiles }
   const incomplete = modules.filter((module) => module.gaps.size > 0)

@@ -50,7 +50,7 @@ export class ClassHistory {
   readonly #fields = new Map<number, Map<JsPropertyKey, Slot>>()
   readonly #stores = new Set<number>()
   readonly #persistent: Set<number>
-  readonly #bindings: readonly string[]
+  readonly #bindings: ReadonlySet<string>
   #revision = 0
 
   constructor(
@@ -61,8 +61,13 @@ export class ClassHistory {
     const shared = moduleBindings ? [...initial.heap].flatMap(([id, object]) => (object.classObject ? [value({ kind: "ref", id })] : [])) : []
     const roots = [...initial.cells].flatMap(([key, item]) => (!moduleBindings || moduleBindings.has(key) ? [item] : []))
     roots.push(...shared)
+    // Foreign code can hold the object itself, even if initialization
+    // overwrites all its fields before the first exported call.
+    if (moduleBindings) for (const id of initial.escapedRefs) roots.push(value({ kind: "ref", id }))
     this.#persistent = classRefGraph(initial, [self, ...roots])
-    this.#bindings = [...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && this.#persistent.has(v.id)) ? [key] : []))
+    this.#bindings = new Set(
+      [...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && this.#persistent.has(v.id)) ? [key] : []))
+    )
   }
 
   tracksRef(id: number): boolean {
@@ -70,7 +75,7 @@ export class ClassHistory {
   }
 
   tracksBinding(cell: string): boolean {
-    return this.#bindings.includes(cell)
+    return this.#bindings.has(cell)
   }
 
   mutable(field: ClassField, owner: Ref, assigned: Value) {
@@ -112,8 +117,9 @@ export class ClassHistory {
   }
 
   differs(from: FlowState, to: FlowState): boolean {
-    for (const key of this.#bindings) if (from.cells.get(key) !== to.cells.get(key)) return true
-    for (const id of this.#persistent) {
+    for (const key of from.cells.changesFrom(to.cells) ?? this.#bindings) if (this.#bindings.has(key) && from.cells.get(key) !== to.cells.get(key)) return true
+    for (const id of from.heap.changesFrom(to.heap) ?? this.#persistent) {
+      if (!this.#persistent.has(id)) continue
       const before = from.heap.get(id)
       const after = to.heap.get(id)
       if (before !== after && (!before || !after || !sameStore(before, after))) return true
@@ -123,13 +129,16 @@ export class ClassHistory {
 
   transfer(from: FlowState, to: FlowState): boolean {
     let changed = false
-    for (const key of this.#bindings) {
+    // Fork deltas include both sides of a branch, including deletions.
+    // If compaction detached a snapshot, compare the full retained store.
+    for (const key of from.cells.changesFrom(to.cells) ?? this.#bindings) {
+      if (!this.#bindings.has(key)) continue
       const before = from.cells.get(key)
       const next = to.cells.get(key)
       if (before !== next) changed = remember(this.#cells, key, changes(from, to, before, next)) || changed
     }
-    for (const id of this.#persistent) {
-      if (this.#stores.has(id)) continue
+    for (const id of from.heap.changesFrom(to.heap) ?? this.#persistent) {
+      if (!this.#persistent.has(id) || this.#stores.has(id)) continue
       const before = from.heap.get(id)
       const next = to.heap.get(id)
       if (before === next || (before && next && sameStore(before, next))) continue
