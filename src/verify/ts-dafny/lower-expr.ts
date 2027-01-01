@@ -1,4 +1,5 @@
 import { invokeObservation, type Observation } from "./lower-observation"
+import type { FlatMapProjection } from "./literal-flat-map"
 import { callbackContext, conditionalArrayCallback } from "./lower-array-presence"
 import { liftReferenceOption } from "./reference-targets"
 import { lowerJsCondition } from "./lower-js-condition"
@@ -25,6 +26,7 @@ import { deferUtf16, isUtf16ClampedMethod, isUtf16Method, isUtf16SearchMethod, l
 import type { IrBinOp, IrExpr, IrFunction, IrType, IrTypeDecl, TrustBoundaryNote } from "./types"
 
 export interface ExprLowerCtx {
+  readonly flatMaps?: WeakMap<IrExpr, FlatMapProjection>
   readonly observation?: Observation
   readonly readArraySlot?: (elem: IrType) => void
   readonly ts: TsModule

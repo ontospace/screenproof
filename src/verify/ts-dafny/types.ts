@@ -283,6 +283,8 @@ export interface IrFunction {
   readonly expandedCalls?: readonly string[]
   /** The source parameter list needs JavaScript binding semantics beyond positional assignment. */
   readonly unresolvedCallParameters?: boolean
+  /** A pure primitive default can be quantified by the root proof only. */
+  readonly inertDefaultBindings?: true
   /** Integer-position operands that must use the ordered Number representation. */
   readonly uncertifiedUtf16Inputs?: ReadonlySet<IrExpr>
   readonly resultIdentity?: string

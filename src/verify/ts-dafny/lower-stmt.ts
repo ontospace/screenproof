@@ -1,6 +1,7 @@
 // Lowers TypeScript functions, statements, loops, and mixed-IO modules to Dafny IR.
 import { lineOf, type TsModule, type TsSourceFile } from "./../ast-utils"
 import { extractPureReturn } from "./fp-control"
+import { specializeLiteralFlatMaps, type FlatMapProjection } from "./literal-flat-map"
 import type { ImportBindings } from "./cross-module"
 import { createModuleContext } from "./module-context"
 import { constantIntegerBounds } from "./module-constants"
@@ -14,26 +15,14 @@ import { recursiveTypeBoundaries } from "./lower-recursive-types"
 import { collectLiteralUnionRequires, lowerObjectBindingInit, modelTypeRefinements, resolveRecordFieldType } from "./lower-stmt-decls"
 import { collectExprsFromStmts, arrayElementReads, detectAliasedMutation, detectFloatIntSoundnessIssues, detectParamMutation, substExprDeep } from "./lower-soundness"
 import { allReturnsAreIntMath, createLocalAllocator, detectImperativeFeatures, detectMixedIo, hasAsyncModifier, moduleNameFromPath } from "./lower-stmt-helpers"
-import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, UNKNOWN_TYPE, allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
+import { defaultParameter, inertDefaultBindings } from "./parameter-defaults"
+import { allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
 import { projectUtf16Value } from "./lower-utf16"
 import { lowerReferenceCalls } from "./reference-call-graph"
 import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
 import { numericDomain } from "./numeric-domain"
 import { createUtf16IndexCertification } from "./utf16-integers"
-
-// An unannotated literal default widens to its primitive type. The body
-// runs on the effective value, whether supplied by the caller or by the
-// default. Calls still need to account for omitted arguments separately.
-const defaultParameter = (ts: TsModule, p: import("typescript").ParameterDeclaration): IrType => {
-  const init = p.initializer
-  if (!init || !ts.isIdentifier(p.name)) return UNKNOWN_TYPE
-  if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) return PRIM_BOOL
-  if (ts.isStringLiteralLike(init)) return PRIM_STRING
-  if (ts.isNumericLiteral(init)) return PRIM_INT
-  if (ts.isBigIntLiteral(init)) return PRIM_BIGINT
-  return UNKNOWN_TYPE
-}
 
 const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
@@ -92,6 +81,7 @@ export const lowerTsModule = (
 
   const functions: IrFunction[] = []
   const sourceFunctions = new Map<string, IrFunction>()
+  const flatMaps = new WeakMap<IrExpr, FlatMapProjection>()
   const referenceContexts = new Map<string, ExprLowerCtx>()
 
   for (const { scope, entry, dafnyName } of moduleContext.work) {
@@ -225,6 +215,7 @@ export const lowerTsModule = (
       typeEnv: env,
       fnReturnTypes,
       helperReturnTypes: new Map(),
+      flatMaps,
       expectedType: returnType,
       resultType: returnType,
       variableTypeHint: annotations.variable,
@@ -373,13 +364,14 @@ export const lowerTsModule = (
       filePath: sf.fileName,
       hasContracts: ownsContract && (contractDirs.length > 0 || proofBody || directives.some((d) => d.kind === "verify")),
       ...(explicitReal ? { explicitReal: true } : {}),
+      ...(!observation?.bound && inertDefaultBindings(ts, fn, params, moduleContext.resolveValue, consts) ? { inertDefaultBindings: true as const } : {}),
       ...(observation?.bound || fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
     }
     sourceFunctions.set(dafnyName, semantics)
     referenceContexts.set(dafnyName, exprCtx)
-    functions.push(semantics)
+    functions.push(specializeLiteralFlatMaps(semantics, flatMaps))
   }
 
   findings.push(...rootParsed.getUnreadFindings(main.fileName))

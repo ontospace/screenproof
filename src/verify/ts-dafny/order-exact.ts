@@ -23,9 +23,17 @@ const interval = (e: IrExpr, env: Facts): Bounds => {
     const [lo, hi] = interval(e.expr, env)
     return [-hi, -lo]
   }
-  if (e.kind === "binop" && (e.op === "+" || e.op === "-")) {
+  if (e.kind === "binop" && (e.op === "+" || e.op === "-" || e.op === "*")) {
     const [a, b] = interval(e.left, env)
     const [c, d] = interval(e.right, env)
+    if (e.op === "*") {
+      // Both intervals may cross zero. Avoid expanding out-of-range
+      // approximations through repeated squaring. The general rounding
+      // path remains available whenever this estimate is insufficient.
+      if (!exact([a, b]) || !exact([c, d])) return unknown
+      const products = [a * c, a * d, b * c, b * d]
+      return [products.reduce(min), products.reduce(max)]
+    }
     return e.op === "+" ? [a + c, b + d] : [a - d, b - c]
   }
   if (e.kind === "call" && (e.name === "SpExactNumber" || e.name === "SpIntegralNumber") && e.args[0]) {

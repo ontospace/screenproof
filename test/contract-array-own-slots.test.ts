@@ -51,6 +51,26 @@ describe("array own keys and values", () => {
     expect(await failure(alias.replace("xs[0]=undefined;", ""))).toContain("new Array(1)")
   }, 45000)
 
+  it("visits every key for find and findIndex and only own keys for flatMap", async () => {
+    const find = slots("return xs.findIndex(value=>value===undefined)===0").replace("xs.length===1", "xs.length===1 && Object.hasOwn(xs,0)")
+    expect(await prove(find)).toContain("OptionIsSome(SpReadSlot(")
+    expect(await failure(find.replace("===0", "===-1"))).toContain("xs = [undefined]")
+    const result = find.replace("xs.findIndex(value=>value===undefined)===0", "xs.find(value=>true)===undefined")
+    expect(await prove(result)).toContain("then SpReadSlot(xs[spMatchedIndex")
+    expect(await failure(result.replace("true)===undefined", "true)!==undefined"))).toContain("xs = [undefined]")
+    const mixed = String.raw`//@ requires xs.length===2 && xs[0]===undefined && xs[1]===null && Object.hasOwn(xs,0)
+//@ ensures \result
+function check(xs:(string|null|undefined)[]):boolean {return xs.findIndex(x=>x===null)===1 && xs.find(x=>x===null)===null}`
+    await prove(mixed)
+    const mapped = slots("const result=xs.flatMap(item=>[item]); return Object.hasOwn(xs,0)===Object.hasOwn(result,0) && result.length===(Object.hasOwn(xs,0)?1:0)")
+    await prove(mapped)
+    expect(await failure(mapped.replace("===Object.hasOwn(result,0)", "!==Object.hasOwn(result,0)"))).toContain("result = false")
+    for (const values of [new Array<string | undefined>(1), [undefined]]) {
+      expect(values.findIndex((item) => item === undefined)).toBe(0)
+      expect(values.flatMap((item) => [item]).length).toBe(Object.hasOwn(values, 0) ? 1 : 0)
+    }
+  }, 45000)
+
   it("preserves null and SameValueZero semantics including NaN", async () => {
     const present = String.raw`//@ requires xs.length===1 && xs[0]===null
 //@ ensures \result
