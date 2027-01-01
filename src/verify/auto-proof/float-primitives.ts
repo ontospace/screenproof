@@ -341,7 +341,7 @@ export const allocateArray = (
     // so a later read through the source and the copy cannot disagree on
     // an input slot that had not yet been observed when the copy was made.
     const source = snapshotArray(m, s, copy)
-    s.heap.edit(arg.id).view = { kind: "slice", source, start: ZERO }
+    if (copy.view?.kind !== "subarray") s.heap.edit(arg.id).view = { kind: "slice", source, start: ZERO }
     const copied = m.allocate(s, "array", node.getText(), { length, dense: TRUE, typedArrayKind: name, typedArrayLimit: limit, view: { kind: "typed-copy", source, target: name } })
     return { result: copied, valid }
   }

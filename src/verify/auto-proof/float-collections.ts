@@ -1,7 +1,7 @@
 // Collection models use reference identity, current length, and per-key map presence/value.
 import { cardinality, constrainEntries, containsKey, updateCount } from "./float-cardinality"
 import { replaceLiteral } from "./float-string-code"
-import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise } from "./float-array"
+import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise, typedRange } from "./float-array"
 export { readIndexed } from "./float-array"
 import type { TsExpression } from "../ast-utils"
 import { demand, observe, tagRead, type Lookup } from "./float-demand"
@@ -274,7 +274,8 @@ export const collectionCall = (
       return num(recv.text[method](String(part), offset))
     }
   }
-  if (method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
+  const live = method === "subarray" && m.replayingInput && !!o?.typedArrayKind && !o.external && !o.input
+  if (live || method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
     const a = args[0] === undefined ? ZERO : toNumber(args[0])
     const b = args[1] === undefined ? len : toNumber(args[1])
     if (a === undefined || b === undefined) return undefined
@@ -293,7 +294,7 @@ export const collectionCall = (
     const end = args[1] === undefined ? len : choose(args[1].undef, len, sub ? clip(truncated(b), ZERO, len) : relative(b, len))
     const difference = term("minus", end, start)
     const size = sub ? term("abs", difference) : term("max", ZERO, difference)
-    if (args.length > 1 && !sub) {
+    if (args.length > 1 && !sub && !live) {
       m.offer(
         s,
         {
@@ -319,6 +320,7 @@ export const collectionCall = (
           : undefined
       return value({ kind: "string", length: size, key: `slice:${recv.key}:${keyOfTerm(start)}:${keyOfTerm(end)}`, ...(text !== undefined ? { text } : {}) })
     }
+    if (o?.typedArrayKind && m.replayingInput) return typedRange(m, s, node.getText(), recv, o, start, size, live)
     return o === undefined ? undefined : projectedArray(m, s, node.getText(), o, start, size)
   }
   if (["indexOf", "lastIndexOf", "findIndex", "findLastIndex", "search"].includes(method)) {
@@ -380,6 +382,13 @@ export const collectionCall = (
   }
   if (o.frozen) return undefined
   if (method === "reverse") {
+    if (o.view?.kind === "subarray") {
+      if (o.view.source.kind !== "ref") return
+      const root = s.heap.edit(o.view.source.id)
+      if (!root.length) return
+      revise(root, { kind: "reverse", start: o.view.start, size: len, source: snapshotArray(m, s, root) }, root.length)
+      return recv
+    }
     revise(s.heap.edit(recv.id), { kind: "reverse", source: snapshotArray(m, s, o), size: len }, len)
     return recv
   }
@@ -394,6 +403,14 @@ export const collectionCall = (
     if (!a || !b) return undefined
     const start = relative(a, len)
     const end = args[2] === undefined ? len : choose(args[2].undef, len, relative(b, len))
+    if (o.view?.kind === "subarray") {
+      const view = o.view
+      if (view.source.kind !== "ref") return
+      const root = s.heap.edit(view.source.id)
+      if (!root.length) return
+      revise(root, { kind: "fill", source: snapshotArray(m, s, root), start: term("plus", view.start, start), end: term("plus", view.start, end), item }, root.length)
+      return recv
+    }
     revise(s.heap.edit(recv.id), { kind: "fill", source: snapshotArray(m, s, o), start, end, item }, len, any([o.dense, all([term("zero", start), term("eq", end, len)])]))
     return recv
   }
@@ -431,6 +448,12 @@ export const collectionCall = (
 export const writeIndex = (m: FloatModel, s: FlowState, o: ObjectState, index: Term, rhs: Value): Term | undefined => {
   const len = o.length
   if (o.frozen || len === undefined) return
+  if (o.view?.kind === "subarray") {
+    const { source, start } = o.view
+    if (source.kind !== "ref" || toNumber(rhs) === undefined) return
+    const target = choose(validIndex(index, len), term("plus", start, index), literal(-1))
+    return writeIndex(m, s, s.heap.edit(source.id), target, rhs)
+  }
   storeElement(m, s, o, rhs)
   const ordinary = o.typedArrayKind === undefined
   const accepted = validIndex(index, ordinary ? literal(4294967295) : len)
