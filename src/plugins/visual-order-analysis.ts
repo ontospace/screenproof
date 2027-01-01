@@ -1,5 +1,6 @@
 import { readCssDocument, type CssDocument } from "../extract/css/document"
-import { resolveCssPath } from "../extract/css/paths"
+import { isStylePath, resolveCssPath } from "../extract/css/paths"
+import { readProjectStyles, sassLoadPaths } from "../extract/css/project-styles"
 import type { Budget } from "../extract/css/reflow/geometry"
 import { parseStylesheets, type CssSource } from "../extract/css/syntax"
 import { checkDocument, LayoutResults, visualOrderIds, type VisualOrderRule } from "../extract/css/visual-order/analysis"
@@ -9,11 +10,11 @@ import { emptyAnalysis, type AnalysisInput, type AnalysisReport } from "../kerne
 import { compilerAnalysis } from "../kernel/analysis-evidence"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
-import { isCodeRel, isCssRel, isTsxRel, loadTypeScript } from "../verify/ast-utils"
+import { isCodeRel, isTsxRel, loadTypeScript } from "../verify/ast-utils"
 
 const htmlFile = (path: string): boolean => path.toLowerCase().endsWith(".html") || path.toLowerCase().endsWith(".htm")
 
-export const appliesToVisualOrder = (project: Pick<ProjectSnapshot, "files">): boolean => project.files.some((path) => htmlFile(path) || isCssRel(path) || isTsxRel(path))
+export const appliesToVisualOrder = (project: Pick<ProjectSnapshot, "files">): boolean => project.files.some((path) => htmlFile(path) || isStylePath(path) || isTsxRel(path))
 
 const scopedDocument = (files: ReadonlySet<string> | undefined, doc: CssDocument, styles: StyleSource): boolean => {
   if (files === undefined || files.has(doc.file) || [...styles.paths].some((path) => files.has(path))) return true
@@ -44,7 +45,7 @@ const trust: Readonly<Record<VisualOrderRule, TrustBoundaryItem>> = {
   "performance/cls-zero": {
     surface: "performance/cls-zero",
     reason:
-      "Pairs static rendered frames around intrinsic media settlement, with Chromium's logical starting points, clipping and movement threshold. Asset decoding failures, font swaps, app mutations, user input, scrolling and unrelated sources of CLS require runtime evidence.",
+      "Pairs static rendered frames around intrinsic media settlement and around the swap of each web font, with Chromium's logical starting points, clipping and movement threshold. Asset decoding failures, the metrics of swapped fonts, a swap in the same frame as a media load, app mutations, user input, scrolling and unrelated sources of CLS require runtime evidence.",
     mitigation: "Capture layout-shift entries while real resources settle in the browser.",
   },
 }
@@ -74,7 +75,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
   if (rules.length === 0) return emptyAnalysis()
   const { project } = input
   const paths = [...new Set([...(input.allProjectPaths ?? []), ...project.files])]
-  if (!paths.some((path) => htmlFile(path) || isCssRel(path) || isTsxRel(path))) return emptyAnalysis()
+  if (!paths.some((path) => htmlFile(path) || isStylePath(path) || isTsxRel(path))) return emptyAnalysis()
   const selected = (path: string): boolean => input.onlyFiles === undefined || input.onlyFiles.has(path)
   const enumerated = new Set(paths)
   const readFile = (path: string): string | undefined => (enumerated.has(path) ? project.readFile(path) : undefined)
@@ -98,10 +99,12 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     for (const code of rules) findings.push({ code, location, message, severity: "inconclusive", level: "unverified" })
   }
   if (input.capHit !== undefined) note(project.rootDir, `Project snapshot was truncated by ${input.capHit}.`)
-  const available = paths.filter(isCssRel).flatMap((filePath) => {
-    const source = readFile(filePath)
-    return source === undefined ? [] : [{ filePath, source }]
+  const compiled = await readProjectStyles({ rootDir: project.rootDir, readFile }, paths, {
+    sassLoadPaths: sassLoadPaths(input.options, rules),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
+  const available = compiled.files
+  boundaries.push(...compiled.trustBoundary)
   const styleFiles = new Map(available.map((sheet) => [sheet.filePath, sheet]))
   const inspect = (document: CssDocument, output: LayoutResults): void => {
     const styles = styleSource(document, available, cap, readingFlowSupported)
@@ -119,7 +122,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     const parseOptions = { allowInlineStyle: true, collectText: true }
     const parsed = readCssDocument(doc, styleFiles, parseOptions)
     if (parsed === undefined) {
-      if (selected(file) || [...(input.onlyFiles ?? [])].some(isCssRel)) note(file, "HTML needs a supported standards-mode document and browser tree-construction semantics.")
+      if (selected(file) || [...(input.onlyFiles ?? [])].some(isStylePath)) note(file, "HTML needs a supported standards-mode document and browser tree-construction semantics.")
       continue
     }
     const output = new LayoutResults(file, readingFlowSupported)

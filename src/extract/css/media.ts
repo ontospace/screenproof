@@ -1,6 +1,6 @@
 import type { MediaCondition as TypedCondition, MediaFeatureComparison, MediaFeatureValue, MediaQuery, QueryFeatureFor_MediaFeatureId } from "lightningcss"
 import { shortestSingle, singlePrecisionSafe } from "../../lang/css/exact"
-import type { MediaCondition } from "./syntax"
+import { isIdent, isSymbol, type CssToken, type Declaration, type MediaCondition } from "./syntax"
 
 export type Truth = true | false | undefined
 export const andTruth = (items: readonly Truth[]): Truth => (items.includes(false) ? false : items.includes(undefined) ? undefined : true)
@@ -43,13 +43,16 @@ const compareCell = ({ lo, hi }: AxisCell, operator: Operator, value: number): b
   return lo >= value
 }
 
+/** Media queries use the initial font size, which is 16px unless the user changes the browser setting. */
+const mediaUnits: Readonly<Record<string, number>> = { px: 1, em: 16, rem: 16 }
+
 const asLength = (value: MediaFeatureValue, precise: boolean): number | undefined => {
   if (!precise) return undefined
   const length = value.type === "length" ? value.value : undefined
-  const amount =
-    length?.type === "value" && length.value.unit === "px" ? length.value.value : (value.type === "number" || value.type === "integer") && value.value === 0 ? 0 : undefined
-  if (amount === undefined || !Number.isFinite(amount) || Math.abs(amount) > 1e6) return undefined
-  return shortestSingle(amount)
+  const scale = length?.type === "value" ? mediaUnits[length.value.unit] : 1
+  const amount = length?.type === "value" ? length.value.value : (value.type === "number" || value.type === "integer") && value.value === 0 ? 0 : undefined
+  if (scale === undefined || amount === undefined || !Number.isFinite(amount) || Math.abs(amount) > 1e6) return undefined
+  return shortestSingle(amount) * scale
 }
 
 const comparisons: Readonly<Record<MediaFeatureComparison, Operator>> = {
@@ -85,10 +88,23 @@ export interface MediaModel {
   readonly applies: (queries: readonly MediaCondition[], environment: MediaEnvironment) => Truth
 }
 
-export const buildMediaModel = (contexts: readonly { readonly media: readonly MediaCondition[] }[], cap = 1024, includeReducedMotion = true): MediaModel => {
+export const isSchemeCall = (tokens: readonly CssToken[], index: number): boolean =>
+  isIdent(tokens[index], "light-dark") && tokens[index + 1]?.gap !== true && isSymbol(tokens[index + 1], "(")
+
+interface MediaContext {
+  readonly media: readonly MediaCondition[]
+  readonly declarations?: readonly Declaration[]
+  readonly frames?: readonly { readonly declarations: readonly Declaration[] }[]
+}
+
+/** light-dark() depends on the preferred scheme without a media query. */
+const choosesScheme = ({ declarations = [], frames = [] }: MediaContext): boolean =>
+  [declarations, ...frames.map((frame) => frame.declarations)].some((items) => items.some(({ value }) => value.some((_, index) => isSchemeCall(value, index))))
+
+export const buildMediaModel = (contexts: readonly MediaContext[], cap = 1024, includeReducedMotion = true): MediaModel => {
   const bounds: Record<Axis, Set<number>> = { width: new Set<number>(), height: new Set<number>() }
   const cache = new Map<MediaCondition, Test>()
-  let schemes = false
+  let schemes = contexts.some(choosesScheme)
   let orientations = false
   let reduced = includeReducedMotion
 

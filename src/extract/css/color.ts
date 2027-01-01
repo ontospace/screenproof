@@ -2,8 +2,16 @@ import { typedValue } from "../../lang/css/declaration"
 import { compositeOverInterval, parseColor, type ColorInput } from "../../check/color/contrast"
 import { pointInterval } from "../../check/layout/interval"
 import { cssWide, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
-import { cssText, cssWords, isSymbol, splitCss, type CssToken, type Declaration } from "./syntax"
+import { cssText, cssWords, isSymbol, splitCss, tokenizeCss, type CssToken, type Declaration } from "./syntax"
 import { cssValueText, sameWord, type StyleValues } from "./values"
+
+const isCurrentColor = (token: CssToken): boolean => token.kind === "ident" && token.value.toLowerCase() === "currentcolor"
+/** Whether a color needs the computed text color, alone or as an operand. */
+export const usesCurrentColor = (color: string): boolean => tokenizeCss(color).some(isCurrentColor)
+const withCurrentColor = (color: string, current: string): string => {
+  const replacement = tokenizeCss(current)
+  return cssText(tokenizeCss(color).flatMap((token) => (isCurrentColor(token) ? replacement : [token])))
+}
 
 export const singleColor = (tokens: readonly CssToken[]): Reading<string> => {
   const keyword = cssWide(tokens)
@@ -15,6 +23,11 @@ export const singleColor = (tokens: readonly CssToken[]): Reading<string> => {
   if (raw.toLowerCase() === "currentcolor") return valueOf("currentcolor")
   const parsed = parseColor(raw)
   if (parsed.ok) return valueOf(raw)
+  // A mix or a relative color can use the text color, which the reader of the property supplies.
+  if (usesCurrentColor(raw)) {
+    const sample = parseColor(withCurrentColor(raw, "black"))
+    return sample.ok ? valueOf(raw) : unknown(`unsupported CSS paint '${raw}' (${sample.reason})`)
+  }
   const functions = tokens.filter((token) => isSymbol(token, "(")).length
   if ((parsed.malformed && functions <= 1) || cssWords(tokens).length !== 1) return invalid
   return functions > 0 || typedValue("color", raw) !== undefined || raw.startsWith("-") ? unknown(`unsupported CSS paint '${raw}' (${parsed.reason})`) : invalid
@@ -31,10 +44,12 @@ const background = (tokens: readonly CssToken[]): Reading<BackgroundValue> => {
   if (wide === "inherit") return unknown("background is explicitly inherited from an unmodeled parent")
   if (wide === "initial" || wide === "unset") return unset
   if (wide !== undefined) return unknown(`background uses ${wide}`)
-  const typed = typedValue("background", cssText(tokens))
+  // The typed parser does not read a mix that has currentcolor as an operand. A fixed color has the same grammar.
+  const sample = (part: readonly CssToken[]): string => withCurrentColor(cssText(part), "black")
+  const typed = typedValue("background", sample(tokens))
   if (typed === undefined) return unknown(`background shorthand '${cssValueText(tokens)}' needs CSS value and position resolution`)
   const last = splitCss(tokens, (token) => isSymbol(token, ",")).at(-1) ?? []
-  const painted = cssWords(last).find((piece) => typedValue("color", cssText(piece)) !== undefined)
+  const painted = cssWords(last).find((piece) => typedValue("color", sample(piece)) !== undefined)
   const color = painted === undefined ? valueOf("transparent") : singleColor(painted)
   if (color.kind !== "value") return color
   return valueOf({ color: color.value, image: typed.some((layer) => layer.image.type !== "none"), clipText: typed.some((layer) => layer.clip === "text") })
@@ -138,5 +153,6 @@ export const effectiveColorInput = (raw: ColorInput, backdrop?: ColorInput, opac
 
 export const colorPropertyValue = (read: CssValue<string>, current: string | undefined): string | undefined => {
   if (read.kind !== "value" || read.value === "inherit" || read.value === "initial") return undefined
-  return read.value === "currentcolor" ? current : read.value
+  if (!usesCurrentColor(read.value)) return read.value
+  return current === undefined || read.value === "currentcolor" ? current : withCurrentColor(read.value, current)
 }

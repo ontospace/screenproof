@@ -3,7 +3,7 @@ import { compareRat, formatRat, type Rational } from "../../check/layout/rationa
 import { parseAnimationOffset, type KeyframeStop, type MotionAnimationSpec } from "../../check/motion/flash"
 import { isInactiveAnimation, resolvedAnimations, timingFunction, type AnimationValues } from "./animation-values"
 import { cssWide, styleAnchors, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
-import { colorPropertyValue, effectiveColorInput, paintIssue, readBackgroundColor, readBackgroundImage, singleColor } from "./color"
+import { colorPropertyValue, effectiveColorInput, paintIssue, readBackgroundColor, readBackgroundImage, singleColor, usesCurrentColor } from "./color"
 import { caseId, lowerCases, type CssCaseSite, type Modeled, type ModelInput } from "./model"
 import { isSymbol, tokenizeCss, type CssToken, type Declaration, type KeyframesRule } from "./syntax"
 import { cssValueText, type StyleValues } from "./values"
@@ -119,9 +119,9 @@ const animatedPaint = (
       if (!fg.ok) return unknown(fg.reason)
       return effectiveColorInput(fg.value, backdrop.value.background, value.value)
     }
-    if (value.value === "currentcolor") {
-      const color = colorPropertyValue(current, undefined)
-      return color === undefined || property === "color" ? unknown("currentcolor in a keyframe depends on inherited color") : valueOf(color)
+    if (usesCurrentColor(value.value)) {
+      const color = property === "color" ? undefined : colorPropertyValue(value as CssValue<string>, colorPropertyValue(current, undefined))
+      return color === undefined ? unknown("currentcolor in a keyframe depends on inherited color") : valueOf(color)
     }
     if (value.value === "inherit") return unknown("keyframe uses inherited paint without an actual ancestor")
     return valueOf(value.value)

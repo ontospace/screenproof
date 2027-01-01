@@ -109,12 +109,13 @@ const readRegistrations = (at: Place, rules: readonly SourceRule[], out: Propert
   }
 }
 
-const sheetOf = (source: CssSource, all: readonly CssSource[]): CssSheet => {
-  const sheet = parseStylesheets([source], all)
+/** Read stylesheets as one cascade, in order. */
+export const combinedSheet = (sources: readonly CssSource[], all: readonly CssSource[], entry: string): CssSheet => {
+  const sheet = parseStylesheets(sources, all)
   const rules = sheet.rules.map((rule) => ({ rule, conditions: contextConditions(rule) }))
   return {
-    entry: source.filePath,
-    files: [...new Set([source.filePath, ...sheet.rules.map((rule) => rule.file), ...sheet.keyframes.map((rule) => rule.file)])],
+    entry,
+    files: [...new Set([...sources.map(({ filePath }) => filePath), ...sheet.rules.map((rule) => rule.file), ...sheet.keyframes.map((rule) => rule.file)])],
     rules,
     entries: rules.flatMap(({ rule, conditions }) => rule.selector.flatMap((selector) => rule.declarations.map((declaration) => ({ rule, conditions, selector, declaration })))),
     keyframes: sheet.keyframes.map((rule) => ({ ...rule, conditions: contextConditions(rule) })),
@@ -125,7 +126,7 @@ const sheetOf = (source: CssSource, all: readonly CssSource[]): CssSheet => {
 
 /** Build the model. A stylesheet that another one imports is a part of the importing sheet only. */
 export const buildCssProject = ({ sources, closed, others }: CssProjectInput): CssProject => {
-  const sheets = sources.map((source) => sheetOf(source, sources))
+  const sheets = sources.map((source) => combinedSheet([source], sources, source.filePath))
   const imported = new Set(sheets.flatMap((sheet) => sheet.files.filter((file) => file !== sheet.entry)))
   const conditions: ConditionSite[] = []
   const registrations: PropertyRegistration[] = []

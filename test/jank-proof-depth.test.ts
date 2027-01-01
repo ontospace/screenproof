@@ -164,7 +164,7 @@ describe("deep jank source semantics", () => {
     expect(bad.compositorAnimation.smtQuery).toContain("(assert (= bytes (* layers 1048576)))")
     const good = await verifyJankDeep(".thing { will-change: transform }", "layers-depth.css", { ...options, maxItems: 2 })
     expect(good.findings).toHaveLength(0)
-    expect(good.receipts.some((receipt) => receipt.ruleId === "screenproof/compositor-layer-budget" && receipt.status === "unsat")).toBe(true)
+    expect(good.receipts.some((receipt) => receipt.ruleId === "deep/jank/gpu-layer-explosion" && receipt.status === "unsat")).toBe(true)
     const cleared = await verifyJankDeep(
       `
       function setup(rows: HTMLElement[]) {

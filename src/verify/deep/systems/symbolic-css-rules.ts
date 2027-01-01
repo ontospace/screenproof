@@ -4,57 +4,33 @@ import type {
   MediaFeatureComparison,
   MediaFeatureValue,
   MediaQuery,
-  SelectorComponent,
   CalcFor_DimensionPercentageFor_LengthValue,
   CalcFor_Length,
+  SelectorComponent,
   DimensionPercentageFor_LengthValue,
 } from "lightningcss"
 import { typedValue } from "../../../lang/css/declaration"
 import { shortestSingle, singlePrecisionSafe } from "../../../lang/css/exact"
 import { authoredNumbers, typedNumbers, type AuthoredNumbers } from "../../../lang/css/math"
 import type { Specificity } from "../../../lang/css/specificity"
-import { componentValues, cssText } from "../../../lang/css/tokens"
+import { componentValues, cssText, trimCss, type CssToken } from "../../../lang/css/tokens"
+import type { RegisteredProperty, StyleRule } from "../../../lang/css/model"
+import { compareLayer } from "../../../extract/css/cascade"
+import { isModeledProperty } from "./symbolic-css-style"
+import { supportedSelector } from "./symbolic-css-match"
 import { parseStylesheets, type CssSelector, type MediaCondition } from "../../../extract/css/syntax"
 
 export interface SymbolicRule {
   readonly selector: CssSelector
-  readonly root: boolean
   readonly order: number
+  readonly layer: readonly number[]
   readonly conditions: readonly string[]
+  /** A condition that the source does not decide. The rule can apply or not. */
+  readonly uncertain?: string
   readonly decls: ReadonlyMap<string, { readonly value: string; readonly important: boolean }>
 }
 
-export interface CssMatchNode {
-  readonly tag: string
-  readonly classes: readonly string[]
-  readonly elemId?: string
-}
-
 export const specificityOf = (rule: SymbolicRule): Specificity => rule.selector.specificity
-
-const isRoot = ({ components }: CssSelector): boolean => components.length === 1 && components[0]?.type === "pseudo-class" && components[0].kind === "root"
-
-const supported = (component: SelectorComponent): boolean =>
-  ["type", "universal", "class", "id"].includes(component.type) || (component.type === "combinator" && (component.value === "child" || component.value === "descendant"))
-
-const simpleMatches = (component: SelectorComponent, node: CssMatchNode): boolean => {
-  if (component.type === "type") return component.name.toLowerCase() === node.tag.toLowerCase()
-  if (component.type === "class") return node.classes.includes(component.name)
-  return component.type === "id" ? component.name === node.elemId : component.type === "universal"
-}
-
-/** Match a supported selector against one element and its ancestors, which are ordered from the root. */
-export const selectorMatches = ({ components }: CssSelector, element: CssMatchNode, ancestors: readonly CssMatchNode[]): boolean => {
-  const match = (end: number, node: CssMatchNode, parent: number): boolean => {
-    let at = end
-    for (let part = components[at]; part !== undefined && part.type !== "combinator"; part = components[--at]) if (!simpleMatches(part, node)) return false
-    const relation = components[at]
-    if (relation?.type !== "combinator") return true
-    if (relation.value === "child") return parent >= 0 && match(at - 1, ancestors[parent]!, parent - 1)
-    return ancestors.slice(0, parent + 1).some((ancestor, index) => match(at - 1, ancestor, index - 1))
-  }
-  return match(components.length - 1, element, ancestors.length - 1)
-}
 
 const operators: Readonly<Record<MediaFeatureComparison, string>> = { equal: "=", "greater-than": ">", "greater-than-equal": ">=", "less-than": "<", "less-than-equal": "<=" }
 const flipped: Readonly<Record<MediaFeatureComparison, MediaFeatureComparison>> = {
@@ -66,9 +42,13 @@ const flipped: Readonly<Record<MediaFeatureComparison, MediaFeatureComparison>> 
 }
 
 const mediaPixels = (value: MediaFeatureValue): string | undefined => {
-  if (value.type !== "length" || value.value.type !== "value" || value.value.value.unit !== "px") return undefined
+  if (value.type !== "length" || value.value.type !== "value") return undefined
+  const { unit } = value.value.value
+  if (unit !== "px" && unit !== "rem" && unit !== "em") return undefined
   const text = String(shortestSingle(value.value.value.value))
-  return text.includes("e") || text.startsWith("-") ? undefined : text
+  if (text.includes("e") || text.startsWith("-")) return undefined
+  // Font-relative units in a media query use the font size that the user selects, and no stylesheet value.
+  return unit === "px" ? text : `(* ${text} 16 fontScale)`
 }
 
 /** Conjuncts of one media condition, or undefined when a feature has no viewport term. */
@@ -116,28 +96,62 @@ const mediaTerms = ({ text, queries, valid }: MediaCondition): readonly string[]
   return terms.length < 2 ? (terms[0] ?? []) : [`(or ${terms.map((term) => conjunction(term!)).join(" ")})`]
 }
 
+const sameWord = (value: readonly CssToken[], word: string): boolean => cssText(trimCss(value)).toLowerCase() === word
+
+const classesOf = (components: readonly SelectorComponent[]): readonly string[] =>
+  components.flatMap((part) =>
+    part.type === "class" ? [part.name] : "selectors" in part && Array.isArray(part.selectors) ? (part.selectors as SelectorComponent[][]).flatMap(classesOf) : []
+  )
+
+export interface SymbolicSheet {
+  readonly rules: readonly SymbolicRule[]
+  readonly unsupported: readonly string[]
+  /** Every class that a selector names, also in a rule that changes no modeled property. */
+  readonly classes: ReadonlySet<string>
+  readonly registered: ReadonlyMap<string, RegisteredProperty>
+}
+
 /** Read the rules that the symbolic cascade supports, and name each construct that it does not. */
-export const readSymbolicRules = (css: string): { readonly rules: readonly SymbolicRule[]; readonly unsupported: readonly string[] } => {
+export const readSymbolicRules = (css: string): SymbolicSheet => {
   const sheet = parseStylesheets([{ filePath: "input.css", source: css }])
+  const registered = sheet.registeredProperties
   const unsupported = new Set(sheet.issues.map(({ message }) => message.replace(/\.$/, "")))
+  const classes = new Set(sheet.rules.flatMap(({ selector }) => selector.flatMap(({ components }) => classesOf(components))))
   const rules: SymbolicRule[] = []
+  /** A fallback for browsers without @property repeats the initial value below every other declaration. */
+  const repeatsInitial = (rule: StyleRule): boolean =>
+    rule.declarations.every(({ property, value, important }) => {
+      const entry = registered.get(property)
+      const repeats = entry !== undefined && (sameWord(value, "initial") || (entry.initial !== undefined && cssText(trimCss(entry.initial)) === cssText(trimCss(value))))
+      const lowest = sheet.rules.every(
+        (other) =>
+          other === rule ||
+          !other.declarations.some((item) => item.property === property) ||
+          compareLayer(rule, other, false) < 0 ||
+          (other.opaque.length > 0 && compareLayer(rule, other, false) === 0)
+      )
+      return repeats && !important && lowest
+    })
   for (const rule of sheet.rules) {
-    for (const { text } of rule.opaque) unsupported.add(text)
-    if (rule.layer.length > 0) unsupported.add("@layer")
+    const modeled = rule.declarations.filter(({ property }) => isModeledProperty(property))
+    if (modeled.length === 0 || (rule.opaque.length > 0 && repeatsInitial(rule))) continue
+    let uncertain = rule.opaque[0]?.text
     const conditions = rule.media.flatMap((media) => {
       const terms = mediaTerms(media)
-      if (terms === undefined) unsupported.add(`@media ${media.text}`)
+      if (terms === undefined) uncertain ??= `@media ${media.text}`
       return terms ?? []
     })
     const decls = new Map<string, { value: string; important: boolean }>()
-    for (const { property, value, important } of rule.declarations) if (important || !decls.get(property)?.important) decls.set(property, { value: cssText(value), important })
+    for (const { property, value, important } of modeled) if (important || !decls.get(property)?.important) decls.set(property, { value: cssText(value), important })
     for (const selector of rule.selector) {
-      const root = isRoot(selector)
-      if (root || selector.components.every(supported)) rules.push({ selector, root, order: rules.length, decls, conditions })
+      // A pseudo-element is another box, and the tree holds only elements.
+      if (selector.components.some(({ type }) => type === "pseudo-element")) continue
+      if (supportedSelector(selector.components))
+        rules.push({ selector, order: rules.length, layer: rule.layer, decls, conditions, ...(uncertain === undefined ? {} : { uncertain }) })
       else unsupported.add(selector.text)
     }
   }
-  return { rules, unsupported: [...unsupported] }
+  return { rules, unsupported: [...unsupported], classes, registered }
 }
 
 type Math = CalcFor_DimensionPercentageFor_LengthValue | CalcFor_Length
@@ -192,19 +206,4 @@ export const lengthToSmt = (raw: string | undefined, percentageBasis = "vw"): st
   const tokens = text === undefined ? undefined : componentValues(text)
   if (typed?.type !== "length-percentage" || tokens === undefined) return undefined
   return lengthTerm(typed.value, authoredNumbers(tokens, typedNumbers(typed.value)), percentageBasis)
-}
-
-export const parseSmtReal = (model: string | undefined, name: string): number | undefined => {
-  const m = model ? new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+Real\\s+([^)]*(?:\\([^)]*\\)[^)]*)*)\\)`).exec(model) : null
-  if (!m || m[1] === undefined) return undefined
-  const e = m[1].trim()
-  const divM = /^\(\/\s+(-?\d+(?:\.\d+)?|\(-\s+\d+(?:\.\d+)?\))\s+(\d+(?:\.\d+)?)\)$/.exec(e)
-  if (divM && divM[1] !== undefined) {
-    const rawNum = divM[1]
-    const num = rawNum.startsWith("(-") ? -Number(rawNum.replace(/[^\d.]/g, "")) : Number(rawNum)
-    return num / Number(divM[2])
-  }
-  const negM = /^\(-\s+(\d+(?:\.\d+)?)\)$/.exec(e)
-  const val = negM ? -Number(negM[1]) : Number(e)
-  return Number.isFinite(val) ? val : undefined
 }

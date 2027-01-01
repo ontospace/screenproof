@@ -9,9 +9,13 @@ import { type FocusNotObscuredSpec, type RtlMirrorPair, type VisualOrderItem } f
 import type { MotionAnimationSpec } from "../check/motion/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCssFile, isTsxFile, makeDiag, readMatchingJson } from "./shared"
+import { hasAnyFile, isTsxFile, makeDiag, readMatchingJson } from "./shared"
 
 import { appliesToCss, appliesToCssGeometry, cssSourceAnalysis } from "./style-analysis"
+
+/** Extra Sass load paths, relative to the project root. */
+const sassLoadPaths = { type: "array" } as const
+const styleOptions = { type: "object", properties: { sassLoadPaths }, additionalProperties: false } as const
 
 const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   id: "a11y/text-expansion",
@@ -24,7 +28,7 @@ const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   needs: ["interval"],
   optionsSchema: {
     type: "object",
-    properties: { expansionFactor: { type: "number", min: 1.0, max: 2.5 } },
+    properties: { expansionFactor: { type: "number", min: 1.0, max: 2.5 }, sassLoadPaths },
     additionalProperties: false,
   },
   appliesTo: appliesToReflow,
@@ -40,6 +44,7 @@ const reflowRule = defineRule({
   proofLevel: "interval-proved",
   trustBoundary: "Computed box and scroll inequalities for a 320 CSS-pixel content viewport.",
   needs: ["interval"],
+  optionsSchema: styleOptions,
   appliesTo: appliesToReflow,
   ...sourceHandler(reflowAnalysis),
 })
@@ -55,6 +60,7 @@ const focusNotObscuredRule = defineRule({
   needs: ["interval"],
   analysis: cssSourceAnalysis,
   explicitModels: true,
+  optionsSchema: styleOptions,
   appliesTo: (p) => appliesToCssGeometry(p) || hasAnyFile(p, (f) => /focus-obscured\.json$/i.test(f)),
   run: async (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -82,6 +88,7 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
       minRatio: { type: "number", min: 1.0, max: 21.0 },
       minLc: { type: "number", min: 15, max: 108 },
       checkCvd: { type: "boolean" },
+      sassLoadPaths,
     },
     additionalProperties: false,
   },
@@ -127,7 +134,7 @@ const readingFlowRule = defineRule<{ readonly readingFlowSupported?: boolean }>(
   needs: ["interval", "model-checker"],
   analysis: visualOrderAnalysis,
   explicitModels: true,
-  optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" } }, additionalProperties: false },
+  optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" }, sassLoadPaths }, additionalProperties: false },
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /reading-flow\.json$/i.test(f)),
   run: async (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -210,7 +217,8 @@ const motionFlashRule = defineRule({
   needs: ["interval"],
   analysis: cssSourceAnalysis,
   explicitModels: true,
-  appliesTo: (p) => hasAnyFile(p, (f) => /motion\.json$/i.test(f) || isCssFile(f)),
+  optionsSchema: styleOptions,
+  appliesTo: (p) => appliesToCss(p) || hasAnyFile(p, (f) => /motion\.json$/i.test(f)),
   run: async (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of await readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
@@ -232,6 +240,7 @@ const rtlBidiRule = defineRule({
   needs: ["interval"],
   analysis: visualOrderAnalysis,
   explicitModels: true,
+  optionsSchema: styleOptions,
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /rtl\.json$/i.test(f)),
   run: async (ctx) => {
     const out: RuleDiagnostic[] = []

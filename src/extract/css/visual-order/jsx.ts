@@ -6,7 +6,7 @@ import { makeModel, SourceExecution } from "../../../verify/jsx-audit/execution"
 import { bounded, type Path, type State } from "../../../verify/jsx-audit/model"
 import { exportSymbols, importsOf } from "../../../verify/jsx-audit/source-index"
 import { getOrCreateDataflowProgram, type DataflowFile } from "../../../verify/ts-dataflow"
-import { resolveCssPath } from "../paths"
+import { isStyleImport, resolveCssPath } from "../paths"
 import type { CssSite, CssSource } from "../syntax"
 import { mountJsxDocument, type JsxDocument } from "./jsx-dom"
 import { expandRender, JsxLayoutGap, visitRenderAssignments } from "./jsx-render"
@@ -52,8 +52,6 @@ const scriptEntries = async (execution: SourceExecution, state: State, source: S
   })
 }
 
-const cssFile = (path: string): boolean => path.toLowerCase().endsWith(".css")
-
 export const lowerJsxDocuments = async (
   ts: TsModule,
   code: readonly DataflowFile[],
@@ -83,7 +81,7 @@ export const lowerJsxDocuments = async (
       if (imports.has(path)) return
       imports.add(path)
       for (const { specifier, at } of importsOf(ts, module)) {
-        if (cssFile(specifier)) {
+        if (isStyleImport(specifier)) {
           const ref = resolveCssPath(path, specifier)
           const sheet = ref === undefined ? undefined : files.get(ref)
           if (sheet !== undefined) css.set(sheet.filePath, sheet)
@@ -99,7 +97,7 @@ export const lowerJsxDocuments = async (
     if (
       options.onlyFiles !== undefined &&
       ![...imports].some((path) => options.onlyFiles?.has(path)) &&
-      ![...options.onlyFiles].some((path) => cssFile(path) || path.toLowerCase().endsWith(".svg"))
+      ![...options.onlyFiles].some((path) => isStyleImport(path) || path.toLowerCase().endsWith(".svg"))
     )
       continue
     const problem = spend()

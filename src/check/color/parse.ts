@@ -103,9 +103,27 @@ const computedColor = (color: CssColor, input: string): ParsedColor => {
     if (channels.some((value) => value < 0 || value > 1)) return fail(`color '${input}' requires gamut mapping`, false)
     return fromChannels([...channels, color.alpha].map((value) => intervalClamp(near(value), 0, 1)))
   }
-  if (color.type !== "oklab" && color.type !== "oklch") return fail(`color space '${color.type}' in '${input}' needs a conversion to sRGB`, false)
+  // CSS Color 4 changed the rec2020 transfer function, so browser versions show different colors.
+  if (color.type === "rec2020") return fail(`color space 'rec2020' in '${input}' has a transfer function that differs between browser versions`, false)
+  if (color.type !== "oklab" && color.type !== "oklch") return convertedColor(input)
   const [x, y] = color.type === "oklab" ? [near(color.a), near(color.b)] : polar(near(color.c), near(color.h))
   return perceptual(near(color.l), x, y, color.alpha === 1 ? pointInterval(1) : near(color.alpha), input)
+}
+
+/** lightningcss converts in 32-bit arithmetic with its own matrix digits. Each step has a relative error near 1e-7, and
+ * the transfer function multiplies an error near black by at most 12.92. This margin encloses the conversion and the
+ * different matrix digits of browsers. */
+const conversionMargin = 1e-4
+
+/** Convert a color of a wide or device-independent space with the relative color syntax of the typed parser. */
+const convertedColor = (input: string): ParsedColor => {
+  const color = typedValue("color", `color(from ${input} srgb r g b / alpha)`)
+  if (typeof color !== "object" || color.type !== "srgb") return fail(`color '${input}' needs a conversion to sRGB`, false)
+  const channels = [color.r, color.g, color.b].map((value) => (Number.isNaN(value) ? 0 : value))
+  // A color on the gamut boundary can round to either side. Gamut mapping then moves it by less than the margin.
+  if (channels.some((value) => value < -conversionMargin || value > 1 + conversionMargin)) return fail(`color '${input}' requires gamut mapping`, false)
+  const alpha = color.alpha === 1 || color.alpha === 0 ? pointInterval(color.alpha) : interval(color.alpha - 1e-6, color.alpha + 1e-6)
+  return fromChannels([...channels.map((value) => interval(value - conversionMargin, value + conversionMargin)), alpha].map((value) => intervalClamp(value, 0, 1)))
 }
 
 const perceptual = (lightness: Interval, a: Interval, b: Interval, alpha: Interval, input: string): ParsedColor => {

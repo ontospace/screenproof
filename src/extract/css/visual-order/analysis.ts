@@ -5,6 +5,7 @@ import { describeMedia } from "../media"
 import { budgetIssue, type Budget } from "../reflow/geometry"
 import type { CssSite } from "../syntax"
 import { combineWorlds, decideGeometry, exactRect, reachable } from "./decision"
+import { affectedFonts, swappingFaces } from "./font-swap"
 import { loadedMedia, mediaInputs, type MediaInput } from "./media"
 import { mirrorObligations, subjects } from "./mirror"
 import { itemName, potentialFocus, readingOrder } from "./reading"
@@ -18,7 +19,7 @@ export type VisualOrderRule = (typeof visualOrderIds)[number]
 const properties: Readonly<Record<VisualOrderRule, string>> = {
   "a11y/reading-flow": "Sequential keyboard and CSS reading orders follow visual layout order",
   "a11y/rtl-bidi": "Corresponding rendered CSS boxes and text line extents mirror when the root direction changes",
-  "performance/cls-zero": "Modeled visible content is stable when pending intrinsic media sizes become known",
+  "performance/cls-zero": "Modeled visible content is stable when pending intrinsic media sizes and web fonts become known",
 }
 
 const levels: Readonly<Record<VisualOrderRule, ProofLevel>> = {
@@ -182,7 +183,8 @@ export const checkDocument = (doc: CssDocument, source: StyleSource, rule: Visua
     return
   }
   const media = mediaInputs(doc, options.readFile)
-  if (rule === "performance/cls-zero" && media.length === 0) return
+  const faces = rule === "performance/cls-zero" ? swappingFaces(source.sheet.fonts ?? []) : []
+  if (rule === "performance/cls-zero" && media.length === 0 && faces.length === 0) return
   const count = 1n << BigInt(media.length)
   const directions = rule === "a11y/rtl-bidi" ? ([withDirection(doc, "ltr"), withDirection(doc, "rtl")] as const) : undefined
   const incomplete = (site: CssSite, reason: string): void => into.issue(rule, site, reason)
@@ -278,6 +280,36 @@ export const checkDocument = (doc: CssDocument, source: StyleSource, rule: Visua
           if (!programLimit(budget, rule, doc.root, into)) return
           traces.set(mask, traceLayout(doc, source, environment, interaction, media, mask, budget, shiftSubjects, incomplete))
         }
+        for (const face of faces)
+          for (const pair of traces.values())
+            for (const before of pair) {
+              const fonts = affectedFonts(before.trace, face)
+              if (fonts.size === 0) continue
+              for (const after of pair) {
+                if (!programLimit(budget, rule, doc.root, into)) return
+                budget.remaining--
+                const worlds = combineWorlds(before, after, fonts)
+                const feasible = reachable(worlds.spec)
+                if (feasible.status === "infeasible") continue
+                if (feasible.status === "inconclusive") {
+                  incomplete(doc.root, feasible.reason)
+                  continue
+                }
+                into.checked(rule, face.rule)
+                const model = shifts(before.value, after.value, before.trace, after.trace, worlds)
+                for (const { node, reason } of model.issues) incomplete(node, reason)
+                for (const subject of model.checks) {
+                  const decided = decideGeometry(worlds.spec, subject.obligations)
+                  if (decided.status === "inconclusive") incomplete(subject.site, decided.reason)
+                  // The solver selects the metrics of both fonts. The source does not contain them, so this is not a counterexample.
+                  if (decided.status === "refuted")
+                    incomplete(
+                      face.rule,
+                      `The swap to the web font '${face.family}' can move '${documentElementId(subject.site)}'. The metrics of the fallback font and the web font are not in the source (${face.descriptors === "" ? "no metric or font-display descriptors" : face.descriptors}).`
+                    )
+                }
+              }
+            }
         for (const [old, first] of traces)
           for (const [next, second] of traces) {
             if (old === next || (old & next) !== old) continue

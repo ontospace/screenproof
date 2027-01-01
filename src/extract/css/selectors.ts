@@ -1,3 +1,4 @@
+import { pseudoElementOf, pseudoHost, type PseudoHost } from "./pseudo-elements"
 import type { SelectorComponent } from "lightningcss"
 import { htmlNamespace, parseSelectors, printSelector } from "../../lang/css/selector"
 import { compareSpecificity, maxSpecificity, selectorSpecificity as typedSpecificity, zeroSpecificity, type Specificity } from "../../lang/css/specificity"
@@ -12,6 +13,8 @@ type Atom = {
   readonly kind: "tag" | "class" | "id" | "attribute" | "attr-value" | "state" | "namespace"
   readonly name: string
   readonly value?: string
+  /** The value is lowercase, and the comparison ignores case. */
+  readonly folded?: true
   readonly siblingIndex?: SiblingIndex
 }
 type Formula =
@@ -31,6 +34,8 @@ export interface Selector {
   readonly specificity: Specificity
   readonly compounds: readonly Compound[]
   readonly combinators: readonly ("child" | "descendant" | "adjacent" | "subsequent")[]
+  /** Set when the selector styles a pseudo-element. Tells which elements can have its box. */
+  readonly pseudo?: PseudoHost
 }
 
 interface Assigned {
@@ -56,15 +61,15 @@ const attributeFormula = (component: Extract<SelectorComponent, { readonly type:
   const { operation } = component
   if (component.namespace !== undefined && component.namespace !== null) return opaque(component)
   if (operation === undefined || operation === null) return atom({ kind: "attribute", name })
-  const { value, caseSensitivity } = operation
+  const { caseSensitivity } = operation
   if (caseSensitivity === "ascii-case-insensitive") return opaque(component)
+  // HTML compares the values of a fixed list of attributes without case, and lightningcss knows that list.
+  const folded = name === "dir" || caseSensitivity === "ascii-case-insensitive-if-in-html-element-in-html-document"
+  const value = folded ? operation.value.toLowerCase() : operation.value
   if (name === "class" && operation.operator === "includes" && value !== "" && !/[\t\n\f\r ]/.test(value)) return atom({ kind: "class", name: value })
   if (operation.operator !== "equal") return opaque(component)
   if (name === "id") return atom({ kind: "id", name: value })
-  // HTML enumerated attributes can have case-insensitive values. Data and ARIA attributes use exact comparisons.
-  if (name.startsWith("data-") || name.startsWith("aria-") || name === "role" || name === "dir")
-    return atom({ kind: "attr-value", name, value: name === "dir" ? value.toLowerCase() : value })
-  return opaque(component)
+  return atom({ kind: "attr-value", name, value, ...(folded ? { folded: true as const } : {}) })
 }
 
 const dynamicStates = new Set(["hover", "active", "focus", "focus-visible", "focus-within", "first-child", "last-child", "only-child"])
@@ -84,6 +89,8 @@ const pseudoClassFormula = (component: Extract<SelectorComponent, { readonly typ
     return index === undefined ? opaque(component) : atom({ kind: "state", name, siblingIndex: index })
   }
   if (component.kind === "dir") return atom({ kind: "state", name: `direction:${component.direction}` })
+  // These stylesheets belong to the document, which has no shadow host in its own tree.
+  if (component.kind === "host") return { kind: "or", terms: [] }
   if (component.kind === "root") return atom({ kind: "tag", name: "html" })
   return dynamicStates.has(name) ? atom({ kind: "state", name }) : opaque(component)
 }
@@ -132,9 +139,10 @@ const compounds = (components: readonly SelectorComponent[], markers: StateMarke
   return { parts, combinators }
 }
 
-export const compileSelector = (selector: CssSelector, markers: StateMarkers = noMarkers): Selector => {
+export const compileSelector = (selector: CssSelector, markers: StateMarkers = noMarkers, generated = true): Selector => {
   const { parts, combinators } = compounds(selector.components, markers)
-  return { text: selector.text, specificity: selector.specificity, compounds: parts, combinators }
+  const name = pseudoElementOf(selector)
+  return { text: selector.text, specificity: selector.specificity, compounds: parts, combinators, ...(name === undefined ? {} : { pseudo: pseudoHost(name, generated) }) }
 }
 
 /** The typed form of a selector list. Invalid text becomes a selector that no model can match. */
@@ -146,7 +154,7 @@ export const parseSelectorList = (text: string): readonly Selector[] => parseCss
 
 export const selectorSpecificity = (selector: string): Specificity => maxSpecificity((parseSelectors(selector) ?? []).map((item) => item.specificity))
 
-const keyOf = ({ kind, name, value, siblingIndex }: Atom): string => JSON.stringify([kind, name, value, siblingIndex])
+const keyOf = ({ kind, name, value, folded, siblingIndex }: Atom): string => JSON.stringify([kind, name, value, folded, siblingIndex])
 
 const impliedValue = (facts: ElementFacts, test: Atom): Truth => {
   const exact = facts.get(keyOf(test))
@@ -343,7 +351,7 @@ const documentAtom = (node: DocumentElement, focused: DocumentElement | undefine
   if (predicate.kind === "attribute") return node.attributes.has(predicate.name)
   if (predicate.kind === "attr-value") {
     const value = node.attributes.get(predicate.name)
-    return (predicate.name === "dir" ? value?.toLowerCase() : value) === predicate.value
+    return (predicate.folded === true ? value?.toLowerCase() : value) === predicate.value
   }
   if (predicate.siblingIndex !== undefined) {
     let index = 1
@@ -371,6 +379,7 @@ const documentAtom = (node: DocumentElement, focused: DocumentElement | undefine
 
 /** Match a selector in the given static keyboard-focus state. */
 export const matchDocumentSelector = (selector: Selector, node: DocumentElement, focused?: DocumentElement, interaction: DocumentInteraction = {}): Match => {
+  if (selector.pseudo?.(node) === false) return { value: false }
   const match = (part: number, current: DocumentElement): Match => {
     const self = evaluate(selector.compounds[part]!.formula, (predicate) => documentAtom(current, focused, interaction, predicate))
     if (self.value === false || part === 0) return self

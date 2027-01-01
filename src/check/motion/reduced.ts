@@ -62,7 +62,7 @@ export const checkReducedMotionNeutralized = (input: readonly MotionStyleRule[])
       media: rule.inReducedMotionMedia ? [parseMediaCondition("(prefers-reduced-motion: reduce)")] : [],
     }
   })
-  const sheet: Stylesheets = { rules, keyframes: [], issues: [], registeredProperties: new Set() }
+  const sheet: Stylesheets = { rules, keyframes: [], issues: [], registeredProperties: new Map() }
   const source = indexStyleRules(sheet)
   const media = buildMediaModel(rules)
   const anchors = styleAnchors(source, (property) => property === "animation")

@@ -24,8 +24,10 @@ export interface StyledRule extends StyleRule {
   readonly selectors: readonly Selector[]
 }
 
-export const indexStyleRules = (sheet: Stylesheets, markers?: StateMarkers): readonly StyledRule[] =>
-  sheet.rules.map((rule) => ({ ...rule, selectors: rule.selector.map((selector) => compileSelector(selector, markers)) }))
+export const indexStyleRules = (sheet: Stylesheets, markers?: StateMarkers): readonly StyledRule[] => {
+  const generated = sheet.rules.some((rule) => rule.declarations.some(({ property }) => property === "content" || property === "all"))
+  return sheet.rules.map((rule) => ({ ...rule, selectors: rule.selector.map((selector) => compileSelector(selector, markers, generated)) }))
+}
 
 export interface StyleAnchor {
   readonly selector: Selector
@@ -81,7 +83,7 @@ const layerComparison = (a: readonly number[], b: readonly number[]): number => 
   return 0
 }
 
-const compareLayer = (a: CssContext, b: CssContext, important: boolean): number => layerComparison(a.layer, b.layer) * (important ? -1 : 1)
+export const compareLayer = (a: Pick<CssContext, "layer">, b: Pick<CssContext, "layer">, important: boolean): number => layerComparison(a.layer, b.layer) * (important ? -1 : 1)
 
 const bucketPriority = (a: Candidate, b: Candidate): number =>
   Number(a.declaration.important) - Number(b.declaration.important) ||
@@ -145,6 +147,8 @@ export class Cascade {
     const found = cache.get(selector)
     if (found !== undefined) return found
     const { anchor, cell, document } = this.input
+    // The rule styles the box of a pseudo-element, which is a different box than the one of the anchor.
+    if (document === undefined && selector.pseudo !== undefined && selector !== anchor) return { value: false }
     if (document !== undefined) {
       const result = matchDocumentSelector(selector, scope === "facts" ? document.subject : document.root, document.focused, document.interaction)
       cache.set(selector, result)

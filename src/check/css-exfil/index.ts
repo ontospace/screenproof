@@ -1,4 +1,5 @@
 // P26 CSS exfiltration surface checker for sensitive selector matching and external url()/@import/@font-face stripping.
+import { readCssRequests, type CssRange, type CssRequest, type CssRequests } from "../../lang/css/requests"
 import type { ProofLevel } from "../../receipt"
 
 export interface CssExfilPolicy {
@@ -22,12 +23,16 @@ export type CssExfilFindingCode =
   | "external-font-face"
   | "external-image-set"
   | "obfuscated-css-url"
+  | "unresolved-css"
 
 export interface CssExfilFinding {
   readonly code: CssExfilFindingCode
-  readonly severity: "error" | "warn"
+  /** `inconclusive` marks CSS whose requests cannot be determined. It is never a pass. */
+  readonly severity: "error" | "warn" | "inconclusive"
   readonly message: string
   readonly snippet: string
+  /** The one-based line in the checked CSS. A finding about the document has no line. */
+  readonly line?: number
 }
 
 export interface CssExfilReport {
@@ -55,27 +60,11 @@ const DEFAULT_SENSITIVE_ATTRS: readonly string[] = [
 
 const SENSITIVE_NAME_RE = /(?:secret|token|csrf|nonce|password|api[-_]?key|ssn|pii|session|auth)/i
 
-/** Decode CSS backslash hex escapes (e.g. `\75 rl(` -> `url(`) to block obfuscated exfiltration. */
-const decodeCssEscapes = (css: string): string =>
-  css
-    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex: string) => {
-      const code = Number.parseInt(hex, 16)
-      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return ""
-      return String.fromCodePoint(code)
-    })
-    .replace(/\\([^0-9a-fA-F\n])/g, "$1")
-
-const isSafeUrl = (rawTarget: string, policy: CssExfilPolicy): boolean => {
-  const target = rawTarget
-    .trim()
-    .replace(/^['"]|['"]$/g, "")
-    .trim()
+const isSafeUrl = (raw: string, policy: CssExfilPolicy): boolean => {
+  const target = raw.trim()
   if (target.length === 0) return true
   if (policy.allowLocalFragmentUrls !== false && target.startsWith("#")) return true
-  if (policy.allowSafeDataImages === true && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(target)) {
-    return true
-  }
-  return false
+  return policy.allowSafeDataImages === true && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(target)
 }
 
 const isSensitiveAttr = (attrName: string, sensitiveSet: ReadonlySet<string>): boolean => {
@@ -83,132 +72,105 @@ const isSensitiveAttr = (attrName: string, sensitiveSet: ReadonlySet<string>): b
   return sensitiveSet.has(lower) || SENSITIVE_NAME_RE.test(lower)
 }
 
+interface Cut extends CssRange {
+  readonly replacement: string
+}
+
+/** Remove source ranges. A range inside a larger removed range has no separate effect. */
+const removeRanges = (css: string, cuts: readonly Cut[]): string => {
+  let text = ""
+  let at = 0
+  for (const { start, end, replacement } of [...cuts].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    if (start < at) continue
+    text += css.slice(at, start) + replacement
+    at = end
+  }
+  return text + css.slice(at)
+}
+
 /**
  * Verify P26 CSS exfiltration surface invariants and strip external fetches
- * (`url()`, `@import`, `@font-face` external `src`, `image-set()`) from dynamic CSS.
+ * (`url()`, `src()`, `@import`, `@font-face` external `src`, `image-set()`) from dynamic CSS.
+ * The parser supplies each selector, string and URL, so text in strings and comments is not a request.
  */
 export const verifyCssExfilSurface = (css: string, policy: CssExfilPolicy): CssExfilReport => {
   const findings: CssExfilFinding[] = []
-  const sensitiveSet = new Set((policy.sensitiveAttributes ?? DEFAULT_SENSITIVE_ATTRS).map((a) => a.toLowerCase()))
+  const cuts: Cut[] = []
+  const sensitive = new Set((policy.sensitiveAttributes ?? DEFAULT_SENSITIVE_ATTRS).map((attribute) => attribute.toLowerCase()))
+  const report = (code: CssExfilFindingCode, at: CssRange, message: string, severity: CssExfilFinding["severity"] = "error"): void => {
+    findings.push({ code, severity, message, snippet: css.slice(at.start, at.end).trim().slice(0, 120), line: at.line })
+  }
+  const cut = (at: CssRange, replacement = ""): void => void cuts.push({ ...at, replacement })
 
-  // 1. Check DOM attribute exposure when untrusted CSS is allowed
-  if (policy.hasUntrustedCss) {
-    for (const attr of policy.exposedDomAttributes ?? []) {
-      if (isSensitiveAttr(attr, sensitiveSet)) {
+  if (policy.hasUntrustedCss)
+    for (const attribute of policy.exposedDomAttributes ?? [])
+      if (isSensitiveAttr(attribute, sensitive))
         findings.push({
           code: "sensitive-attribute-exposed",
           severity: "error",
-          message: `Sensitive attribute "${attr}" is exposed in the DOM alongside untrusted/user CSS.`,
-          snippet: `[${attr}]`,
+          message: `Sensitive attribute "${attribute}" is exposed in the DOM alongside untrusted/user CSS.`,
+          snippet: `[${attribute}]`,
         })
-      }
-    }
-  }
 
-  // Detect CSS escape obfuscation targeting url()
-  const countUrlCalls = (input: string): number => (input.match(/\burl\s*\(/gi) ?? []).length
-  const decodedCss = decodeCssEscapes(css)
-  if (countUrlCalls(decodedCss) > countUrlCalls(css)) {
-    findings.push({
-      code: "obfuscated-css-url",
-      severity: "error",
-      message: "CSS uses hex escape sequences to obfuscate a url() function.",
-      snippet: css.slice(0, 80),
-    })
-  }
-
-  let working = decodedCss
-  // Remove comments so hidden selectors/imports cannot hide behind comment splitting
-  working = working.replace(/\/\*[\s\S]*?\*\//g, "")
-
-  // 2. Scan attribute selectors (including inside :has(), :is(), :where(), :not())
-  const attrSelectorRe = /\[\s*([a-zA-Z_][a-zA-Z0-9_:-]*)\s*(?:[~|^$*]?=\s*(?:"[^"]*"|'[^']*'|[^\]]*))?\]/g
-  let attrMatch = attrSelectorRe.exec(working)
-  while (attrMatch !== null) {
-    const attrName = attrMatch[1] ?? ""
-    if (isSensitiveAttr(attrName, sensitiveSet)) {
-      findings.push({
-        code: "sensitive-attribute-selector",
-        severity: "error",
-        message: `CSS selector matches sensitive attribute "${attrName}" (potential CSS value exfiltration oracle).`,
-        snippet: attrMatch[0],
-      })
-    }
-    attrMatch = attrSelectorRe.exec(working)
-  }
-
-  let strippedCount = 0
-
-  // 3. Strip @import rules
-  working = working.replace(/@import\s+[^;]+;?/gi, (match) => {
-    strippedCount += 1
-    findings.push({
-      code: "external-import",
-      severity: "error",
-      message: "Dynamic CSS contains an @import directive capable of external fetch/exfiltration.",
-      snippet: match.trim(),
-    })
-    return ""
-  })
-
-  // 4. Strip external @font-face src urls
-  working = working.replace(/@font-face\s*\{[^}]*\}/gi, (block) => {
-    const urlRe = /url\(\s*([^)]*)\s*\)/gi
-    let hasExternal = false
-    let m = urlRe.exec(block)
-    while (m !== null) {
-      if (!isSafeUrl(m[1] ?? "", policy)) {
-        hasExternal = true
-        break
-      }
-      m = urlRe.exec(block)
-    }
-    if (hasExternal) {
-      strippedCount += 1
-      findings.push({
-        code: "external-font-face",
-        severity: "error",
-        message: "Dynamic CSS contains @font-face loading an external font URL.",
-        snippet: block.trim().slice(0, 120),
-      })
-      return ""
-    }
-    return block
-  })
-
-  // 5. Strip external image-set() entries
-  working = working.replace(/(?:-webkit-)?image-set\(([^)]*(?:\([^)]*\)[^)]*)*)\)/gi, (match, inner: string) => {
-    if (/url\s*\(/i.test(inner) || /['"]\s*(?:https?:|\/\/)/i.test(inner)) {
-      strippedCount += 1
-      findings.push({
-        code: "external-image-set",
-        severity: "error",
-        message: "Dynamic CSS contains image-set() referencing an external URL.",
-        snippet: match.trim(),
-      })
-      return "none"
-    }
-    return match
-  })
-
-  // 6. Strip remaining external url() calls
-  working = working.replace(/url\(\s*([^)]*)\s*\)/gi, (match, target: string) => {
-    if (isSafeUrl(target, policy)) return match
-    strippedCount += 1
-    findings.push({
-      code: "external-url-fetch",
-      severity: "error",
-      message: `Dynamic CSS contains external url(${target.trim()}) fetch.`,
-      snippet: match.trim(),
-    })
-    return "none"
-  })
-
-  return {
-    ok: findings.every((f) => f.severity !== "error"),
-    proofLevel: "static-ir-proved",
+  const finish = (sanitizedCss: string): CssExfilReport => ({
+    ok: findings.length === 0,
+    proofLevel: findings.some(({ severity }) => severity === "inconclusive") ? "unverified" : "static-ir-proved",
     findings,
-    sanitizedCss: working.trim(),
-    strippedCount,
+    sanitizedCss,
+    strippedCount: cuts.length,
+  })
+
+  let surface: CssRequests
+  try {
+    surface = readCssRequests(css)
+  } catch (error) {
+    const whole = { start: 0, end: css.length, line: 1 }
+    report("unresolved-css", whole, `The CSS parser cannot read the stylesheet: ${error instanceof Error ? error.message : String(error)}.`, "inconclusive")
+    cut(whole)
+    return finish("")
   }
+
+  for (const attribute of surface.attributes)
+    if (isSensitiveAttr(attribute.name, sensitive))
+      report("sensitive-attribute-selector", attribute, `CSS selector matches sensitive attribute "${attribute.name}" (potential CSS value exfiltration oracle).`)
+
+  for (const at of surface.imports) {
+    report("external-import", at, "Dynamic CSS contains an @import directive capable of external fetch/exfiltration.")
+    cut(at)
+  }
+
+  const unsafe = ({ targets }: CssRequest): string | undefined => targets.find((target) => !isSafeUrl(target, policy))
+  const hidden = (request: CssRequest): void => {
+    if (request.escaped) report("obfuscated-css-url", request, "CSS uses escape sequences to obfuscate a url() function.")
+  }
+  for (const font of surface.fonts) {
+    font.requests.forEach(hidden)
+    const external = font.requests.some((request) => unsafe(request) !== undefined)
+    if (!external && !font.requests.some(({ dynamic }) => dynamic)) continue
+    if (external)
+      report(
+        "external-font-face",
+        font,
+        `Dynamic CSS contains @font-face loading an external font URL.${font.limited ? " Its unicode-range makes the request an oracle for the characters in the page." : ""}`
+      )
+    else report("unresolved-css", font, "The source of an @font-face rule depends on a substitution function.", "inconclusive")
+    cut(font)
+  }
+
+  for (const request of surface.requests) {
+    hidden(request)
+    const target = unsafe(request)
+    if (target !== undefined) {
+      if (request.notation.endsWith("image-set")) report("external-image-set", request, "Dynamic CSS contains image-set() referencing an external URL.")
+      else report("external-url-fetch", request, `Dynamic CSS contains external ${request.notation}(${target.trim()}) fetch.`)
+    } else if (request.dynamic) report("unresolved-css", request, `The URL of ${request.notation}() depends on a substitution function.`, "inconclusive")
+    else continue
+    cut(request, "none")
+  }
+
+  for (const at of surface.unread) {
+    report("unresolved-css", at, "The CSS parser cannot read this text, which can contain a selector or a request.", "inconclusive")
+    cut(at)
+  }
+  return finish(removeRanges(css, cuts).trim())
 }

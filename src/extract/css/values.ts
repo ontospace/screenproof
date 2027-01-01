@@ -1,3 +1,5 @@
+import { isSchemeCall } from "./media"
+import { readColorScheme, schemeArguments, type ColorScheme } from "./color-scheme"
 import { cssWide, invalid, missing, unknown, unset, valueOf, type Cascade, type CssValue, type Reading } from "./cascade"
 import { cssText, isIdent, isSymbol, matchingEnd, topLevelIndex, tokenizeCss, trimCss, type CssToken, type Declaration } from "./syntax"
 
@@ -105,11 +107,8 @@ export class StyleValues {
           result = expanded.kind === "value" ? valueOf(expanded.value.tokens) : expanded
         }
       } else if (this.#style.input.document !== undefined) {
-        if (this.#parent === undefined) {
-          const parent = this.#style.forParent()
-          this.#parent = parent === undefined ? undefined : new StyleValues(parent, this.#rootVariables)
-        }
-        result = this.#parent === undefined ? this.computeVariable(name, true, depth + 1) : this.#parent.computeVariable(name, false, depth + 1)
+        const parent = this.parentValues()
+        result = parent === undefined ? this.computeVariable(name, true, depth + 1) : parent.computeVariable(name, false, depth + 1)
       } else if (this.#style.hasAncestorDeclaration(name)) {
         result = unknown(`an intermediate ancestor may supply '${name}'`)
       } else {
@@ -150,11 +149,48 @@ export class StyleValues {
     return valueOf({ tokens: trimCss(out), hasVariables })
   }
 
+  /** The used color scheme of the element: its inherited color-scheme, and then the preference of the user. */
+  private usedScheme(root: boolean): CssValue<ColorScheme> {
+    const preferred = this.#style.input.environment.colorScheme
+    const read = this.read("color-scheme", [], (tokens) => readColorScheme(tokens, preferred), root)
+    if (read.kind === "value" && read.value !== "inherit") return valueOf(read.value)
+    if (read.kind === "unknown") return read
+    if (!root) {
+      if (this.#style.input.document !== undefined) {
+        const parent = this.parentValues()
+        return parent === undefined ? this.usedScheme(true) : parent.usedScheme(false)
+      }
+      return this.#style.hasAncestorDeclaration("color-scheme") ? unknown("an intermediate ancestor may supply the color-scheme of light-dark()") : this.usedScheme(true)
+    }
+    return unknown("light-dark() depends on the used color scheme. The stylesheet declares no color-scheme for the root, and a <meta name=color-scheme> element can supply it")
+  }
+
+  private parentValues(): StyleValues | undefined {
+    if (this.#parent === undefined) {
+      const parent = this.#style.forParent()
+      this.#parent = parent === undefined ? undefined : new StyleValues(parent, this.#rootVariables)
+    }
+    return this.#parent
+  }
+
+  /** Replace each light-dark() by the argument for the used color scheme. */
+  private schemed(tokens: readonly CssToken[], root: boolean): CssValue<readonly CssToken[]> {
+    const at = tokens.findIndex((_, index) => isSchemeCall(tokens, index))
+    const call = at < 0 ? undefined : schemeArguments(tokens, at)
+    if (call === undefined) return valueOf(tokens)
+    const scheme = this.usedScheme(root)
+    if (scheme.kind !== "value") return scheme
+    return this.schemed([...tokens.slice(0, at), ...call[scheme.value], ...tokens.slice(call.end + 1)], root)
+  }
+
   read<T>(property: string, shorthands: readonly string[], lower: (tokens: readonly CssToken[], declaration: Declaration) => Reading<T>, root = false): CssValue<T> {
     const visit = (declaration: Declaration): Reading<T> => {
       const specified = this.expand(declaration.value, root, 0)
       if (specified.kind !== "value") return specified
-      const { tokens, hasVariables } = specified.value
+      const { hasVariables } = specified.value
+      const schemed = this.schemed(specified.value.tokens, root)
+      if (schemed.kind !== "value") return schemed
+      const tokens = schemed.value
       const result = declaration.property === "all" && cssWide(tokens) === undefined ? invalid : lower(tokens, declaration)
       return result.kind === "invalid" && hasVariables ? unset : result
     }
@@ -163,7 +199,7 @@ export class StyleValues {
 
   specified(tokens: readonly CssToken[]): CssValue<readonly CssToken[]> {
     const result = this.expand(tokens, false, 0)
-    return result.kind === "value" ? valueOf(result.value.tokens) : result
+    return result.kind === "value" ? this.schemed(result.value.tokens, false) : result
   }
 }
 

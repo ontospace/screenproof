@@ -245,6 +245,7 @@ export const analyzeCompositorAnimations = async (
     if (validCount) {
       const model = lowerCss(source, maxItems)
       model.animations.forEach((target) => addTarget({ ...target, level: "static-ir-proved" }))
+      for (const { line, property, origin } of model.discrete) checked.add(`${line}:${property}:${origin}`)
       model.layers.forEach(addLayer)
       model.incomplete.forEach((message) => incomplete.add(message))
     }

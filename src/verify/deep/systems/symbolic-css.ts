@@ -3,9 +3,10 @@ import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-uti
 import type { VcCache } from "../../cache"
 import { parseColor } from "../../../check/color/parse"
 import { runZ3Smt2 } from "../../smt"
+import { readSmtModel, smtReal } from "../../smt-output"
 import { missingSystemEvidence } from "./evidence"
-import { collectCssAtoms, extractJsxTrees, lowerStyleTree, parentsOf, type DomNode } from "./symbolic-css-dom"
-import { lengthToSmt, parseSmtReal, readSymbolicRules } from "./symbolic-css-rules"
+import { collectCssAtoms, collectOuterFacts, extractJsxTrees, lowerStyleTree, parentsOf, type DomNode } from "./symbolic-css-dom"
+import { lengthToSmt, readSymbolicRules } from "./symbolic-css-rules"
 
 type TsSourceFile = import("../../../lang/ts").SourceFile
 
@@ -52,7 +53,7 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
     surface: "CSS layout and browser paint engine",
     reason:
-      "Checks cover each static JSX root and supplied stylesheet separately. The geometry uses explicit boxes, supported stacking and CSS media conditions, standard utility breakpoints, no external styles, and a 16px root font before font scaling. SMT viewports range from 320–2560px wide, 480–1440px high and 1–2× font scale.",
+      "Checks cover each static JSX root and supplied stylesheet separately. A selector that depends on the page around the root is checked both with and without its match, and the boxes of that page are not modeled. The geometry uses explicit boxes, supported stacking and CSS media conditions, compiled Sass and Tailwind rules when the caller supplies them, no external styles, and a 16px root font before font scaling. SMT viewports range from 320–2560px wide, 480–1440px high and 1–2× font scale.",
     mitigation: "Replay viewport witnesses in the browser and inspect stylesheet, containing block and paint assumptions.",
   },
 ]
@@ -70,7 +71,7 @@ const contentSize = (node: DomNode, axis: "x" | "y", basis: string | undefined):
   const { style } = node
   const [size, minSize, maxSize] = axis === "x" ? [style.width, style.minWidth, style.maxWidth] : [style.height, style.minHeight, style.maxHeight]
   const lower = (value: string | undefined) => lengthToSmt(value, basis ?? "unknownBasis")
-  if (!size || style.geometryUnknown || style.paddingX !== undefined || node.dynamic) return undefined
+  if (!size || style.geometryUnknown || node.dynamic) return undefined
   let result = lower(size)
   if (!result) return undefined
   if (maxSize !== undefined && maxSize !== "none") {
@@ -96,7 +97,6 @@ const clips = (n: DomNode, axis: "x" | "y"): boolean => {
 }
 const geometryChanged = (n: DomNode): boolean =>
   n.style.geometryUnknown === true ||
-  n.style.paddingX !== undefined ||
   (n.style.transform !== undefined && n.style.transform !== "none") ||
   (n.style.display !== undefined && !["block", "inline-block", "inline"].includes(n.style.display))
 
@@ -138,23 +138,24 @@ const viewportBox = (node: DomNode): Bounds | undefined => {
 const intersects = (a: Bounds, b: Bounds): string =>
   `(and (> ${a.width} 0) (> ${a.height} 0) (> ${b.width} 0) (> ${b.height} 0) (< ${a.x} (+ ${b.x} ${b.width})) (< ${b.x} (+ ${a.x} ${a.width})) (< ${a.y} (+ ${b.y} ${b.height})) (< ${b.y} (+ ${a.y} ${a.height})))`
 
-const stackLevel = (n: DomNode): number => (pos(n) !== "static" && typeof n.style.zIndex === "number" ? n.style.zIndex : 0)
+const stackLevel = (n: DomNode): number => (n.leveled && typeof n.style.zIndex === "number" ? n.style.zIndex : 0)
 const opaqueBackground = (n: DomNode): boolean => {
   const paint = parseColor(n.style.background ?? "unknown")
   return paint.ok && paint.value.a.lo >= 1 && [...parentsOf(n), n].every((a) => (a.style.opacity ?? 1) >= 1 && (a.style.filter === undefined || a.style.filter === "none"))
 }
 
 const witnessFromModel = (model: string | undefined) => {
-  const vw = parseSmtReal(model, "vw")
-  const vh = parseSmtReal(model, "vh")
-  const fontScale = parseSmtReal(model, "fontScale")
+  const values = readSmtModel(model)
+  const [vw, vh, fontScale] = ["vw", "vh", "fontScale"].map((name) => smtReal(values?.get(name)?.value))
   return vw !== undefined && vh !== undefined && fontScale !== undefined ? { vw, vh, fontScale } : undefined
 }
 
 /** Check static containing blocks and solve supported box obligations in QF_LRA. */
 export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<SymbolicCssReport> => {
   const fileName = input.fileName ?? "component.tsx"
-  const findings: SymbolicCssFinding[] = []
+  const reported: SymbolicCssFinding[] = []
+  // The findings of one case of the page around the root.
+  let findings: SymbolicCssFinding[] = []
   const incomplete: ReceiptFinding[] = []
   const receipts: EngineReceipt[] = []
   let smt = false
@@ -164,10 +165,10 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
       incomplete.push(missingSystemEvidence(fileName, line, code, message))
   }
   const result = (): SymbolicCssReport => ({
-    ok: findings.length === 0,
+    ok: reported.length === 0,
     checked,
     proofLevel: smt ? "smt-proved" : checked ? "static-ir-proved" : "unverified",
-    findings,
+    findings: reported,
     incomplete,
     receipts,
     trustBoundary: TRUST_BOUNDARY,
@@ -184,7 +185,9 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
     for (const code of CODES) problem(code, trees[0]?.[0]?.line ?? 1, "CSS verification was interrupted.")
     return result()
   }
-  const { rules, unsupported } = readSymbolicRules(input.css ?? "")
+  const sheet = readSymbolicRules(input.css ?? "")
+  const { rules, unsupported, classes } = sheet
+  const answers = new Map<string, Awaited<ReturnType<typeof runZ3Smt2>>>()
   const solve = async (code: SymbolicCssFindingCode, node: DomNode, condition: string, media: readonly string[], message: string, kind: CegarCssWitness["kind"]): Promise<void> => {
     if (findings.some((f) => f.code === code && f.line === node.line && f.selector === node.selector)) return
     if (unsupported.length > 0) {
@@ -200,15 +203,19 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
       "(check-sat)",
       "(get-model)",
     ].join("\n")
-    const res = await runZ3Smt2(query, {
-      logic: "QF_LRA",
-      ruleId: `deep/systems/${code}`,
-      z3Path: input.z3Path,
-      timeoutMs: input.timeoutMs,
-      ...(input.cache ? { cache: input.cache } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    })
-    if (res.receipt) receipts.push(res.receipt)
+    const solved = answers.get(`${code}\n${query}`)
+    const res =
+      solved ??
+      (await runZ3Smt2(query, {
+        logic: "QF_LRA",
+        ruleId: `deep/systems/${code}`,
+        z3Path: input.z3Path,
+        timeoutMs: input.timeoutMs,
+        ...(input.cache ? { cache: input.cache } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      }))
+    answers.set(`${code}\n${query}`, res)
+    if (solved === undefined && res.receipt) receipts.push(res.receipt)
     if (res.status !== "sat" && res.status !== "unsat") {
       problem(code, node.line, `CSS obligation was ${res.status}${res.reason ? `: ${res.reason}` : ""}.`)
       return
@@ -247,22 +254,37 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
     return true
   }
   for (const tree of trees) {
-    const atoms = collectCssAtoms(tree, rules)
+    const atoms = collectCssAtoms(rules)
     if (atoms.length > 7) {
       for (const code of CODES) problem(code, tree[0]!.line, `CSS condition partition exceeds the 7-predicate bound (${atoms.length} predicates).`)
       continue
     }
-    for (let mask = 0; mask < 2 ** atoms.length; mask += 1) {
+    const outer = collectOuterFacts(tree, sheet)
+    // Without a case split, each rule that depends on the page leaves its elements undecided.
+    const split = atoms.length + outer.length <= 7 ? outer : []
+    if (split.length < outer.length)
+      for (const code of CODES)
+        problem(
+          code,
+          tree[0]!.line,
+          `The page around this JSX root has ${outer.length} open selector conditions, such as '${outer[0]!.selector}'. The case split exceeds the 7-predicate bound.`
+        )
+    const cases: SymbolicCssFinding[][] = []
+    for (let mask = 0; mask < 2 ** (atoms.length + split.length); mask += 1) {
+      const chosen = Math.floor(mask / 2 ** atoms.length)
+      findings = cases[chosen] ??= []
+      const facts = new Map(split.map(({ key }, index) => [key, Math.floor(chosen / 2 ** index) % 2 !== 0]))
       const active = new Set(atoms.filter((_, index) => Math.floor(mask / 2 ** index) % 2 !== 0))
       const media = atoms.map((atom) => (active.has(atom) ? atom : `(not ${atom})`))
-      const nodes = lowerStyleTree(tree, rules, active)
+      const nodes = lowerStyleTree(tree, sheet, active, facts)
       if (unsupported.length > 0 && /\b(?:fixed|z-index|overflow)\b/.test(input.css ?? "")) {
         for (const code of CODES) problem(code, tree[0]!.line, `Unsupported CSS rule or selector affects cascade: ${unsupported[0]}.`)
         continue
       }
       for (const node of nodes) {
         if (node.dynamic && (node.inline.size > 0 || (input.css !== undefined && rules.length > 0)))
-          for (const code of CODES) problem(code, node.line, `Cannot lower dynamic cascade or JSX for ${node.selector}.`)
+          for (const code of CODES)
+            problem(code, node.line, `Cannot lower dynamic cascade or JSX for ${node.selector}${node.openReason === undefined ? "" : `: ${node.openReason}`}.`)
         if (!node.visible) continue
         const ancestry = parentsOf(node)
         if (pos(node) === "fixed" && recordStructural("css-fixed-trapped-in-transform", node)) {
@@ -280,6 +302,14 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
                 message,
                 counterexample: `${node.selector} → containing block ${trap.selector}`,
               })
+          } else {
+            const uncertain = ancestry.find(({ style }) => style.uncertainEffect !== undefined)
+            if (uncertain)
+              problem(
+                "css-fixed-trapped-in-transform",
+                node.line,
+                `Browsers differ on whether '${uncertain.style.uncertainEffect}' of ${uncertain.selector} contains ${node.selector}.`
+              )
           }
         }
         const box = node.parent
@@ -303,6 +333,11 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
         if (!isOverlay(node) || typeof node.style.zIndex !== "number") continue
         if (!recordStructural("css-stacking-context-occlusion", node)) continue
         const own = [...ancestry, node]
+        const uncertain = nodes.find(({ style }) => style.uncertainEffect !== undefined)
+        if (uncertain) {
+          problem("css-stacking-context-occlusion", node.line, `Browsers differ on whether '${uncertain.style.uncertainEffect}' of ${uncertain.selector} makes a stacking context.`)
+          continue
+        }
         for (const blocker of nodes) {
           if (!blocker.visible || blocker === node || own.includes(blocker)) continue
           const other = [...parentsOf(blocker), blocker]
@@ -334,6 +369,25 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
         }
       }
     }
+    const same = (a: SymbolicCssFinding, b: SymbolicCssFinding): boolean => a.code === b.code && a.line === b.line && a.selector === b.selector
+    const holds = (index: number, finding: SymbolicCssFinding): boolean => cases[index]?.some((item) => same(item, finding)) === true
+    const distinct = cases.flat().filter((finding, index, all) => all.findIndex((item) => same(item, finding)) === index)
+    for (const finding of distinct) {
+      if (cases.every((_, index) => holds(index, finding))) {
+        if (!reported.some((item) => same(item, finding))) reported.push(finding)
+        continue
+      }
+      const deciding = split.filter((_, bit) => cases.some((_case, index) => holds(index, finding) !== holds(index ^ (1 << bit), finding)))
+      const names = [...new Set(deciding.map(({ selector }) => `'${selector}'`))].join(", ")
+      problem(finding.code, finding.line, `The page around this JSX root decides whether ${names} applies. In one case: ${finding.message}`)
+    }
+    const open = tree.find((node) => node.classes.some((name) => !classes.has(name)))
+    if (open === undefined) continue
+    const names = [...new Set(tree.flatMap((node) => node.classes))].filter((name) => !classes.has(name))
+    // A concrete finding of the same check already withholds the proof of this tree.
+    for (const code of CODES)
+      if (!reported.some((finding) => finding.code === code && tree.some((node) => node.line === finding.line)))
+        problem(code, open.line, `No supplied stylesheet defines these classes: ${names.join(", ")}.`)
   }
   return result()
 }

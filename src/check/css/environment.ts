@@ -27,7 +27,7 @@ export const either = (items: readonly string[]): string => (items.length === 0 
 export const negate = (term: string): string => `(not ${term})`
 
 /** An exact decimal literal. The result is undefined when the number has no plain decimal form. */
-const real = (value: number): string | undefined => {
+export const decimal = (value: number): string | undefined => {
   const text = String(Math.abs(shortestSingle(value)))
   if (!Number.isFinite(value) || text.includes("e")) return undefined
   const literal = text.includes(".") ? text : `${text}.0`
@@ -75,6 +75,7 @@ type Feature = {
 export class Environment {
   readonly #variables = new Map<string, Variable>()
   readonly #axioms: string[] = []
+  readonly #strings = new Map<string, { readonly values: string[]; readonly closed: boolean }>()
   /** Constructs without a modeled meaning. They are free in the formula, so only `unsat` is conclusive when one is present. */
   readonly unsupported = new Set<string>()
 
@@ -115,7 +116,7 @@ export class Environment {
     if ((value.type === "number" || value.type === "integer") && value.value === 0) return "0.0"
     if (value.type !== "length" || value.value.type !== "value") return undefined
     const { unit, value: amount } = value.value.value
-    const literal = real(amount)
+    const literal = decimal(amount)
     if (literal === undefined) return undefined
     const absolute = pixels[unit]
     if (absolute !== undefined) return unit === "px" ? literal : `(* ${literal} ${absolute})`
@@ -154,7 +155,7 @@ export class Environment {
     if (name === "aspect-ratio" || name === "device-aspect-ratio") {
       if (value === undefined) return undefined
       const ratio = value.type === "ratio" ? value.value : value.type === "number" || value.type === "integer" ? ([value.value, 1] as const) : undefined
-      const [over, under] = ratio === undefined ? [] : ratio.map(real)
+      const [over, under] = ratio === undefined ? [] : ratio.map(decimal)
       if (ratio === undefined || ratio[1] <= 0 || ratio[0] < 0 || over === undefined || under === undefined) return undefined
       const height = this.measure(`${device}height`, box)
       // A box without height has no ratio.
@@ -167,7 +168,7 @@ export class Environment {
       if (value === undefined) return "(not never)"
       if (value.type !== "resolution" && value.type !== "number" && value.type !== "integer") return undefined
       const [amount, unit] = value.type === "resolution" ? [value.value.value, value.value.type] : [value.value, "dppx"]
-      const literal = real(amount)
+      const literal = decimal(amount)
       const limit = literal === undefined ? undefined : unit === "dpi" ? `(/ ${literal} 96.0)` : unit === "dpcm" ? `(* ${literal} (/ 254.0 9600.0))` : literal
       return limit === undefined ? undefined : this.compare(density, operator, limit)
     }
@@ -359,6 +360,27 @@ export class Environment {
     if (condition.condition === undefined) return this.exact("(not never)")
     const features = [...containerFeatures(condition.condition)].sort().join(" ")
     return this.container(condition.condition, { container: true, prefix: `container ${condition.name ?? ""}[${features}] ` })
+  }
+
+  /** A fact of the program, such as the value of a prop. */
+  fact(name: string): string {
+    return this.flag(name)
+  }
+
+  /** `name` has the string `value`. A complete domain lists all strings that it can have. */
+  equals(name: string, value: string, domain?: readonly string[]): string {
+    const known = this.#strings.get(name) ?? { values: [...(domain ?? [])], closed: domain !== undefined }
+    this.#strings.set(name, known)
+    if (!known.values.includes(value)) known.values.push(value)
+    const term = this.variable(name, { sort: "enum", values: known.values }, "Int", (own) =>
+      known.closed ? `(and (>= ${own} 0) (< ${own} ${known.values.length}))` : `(>= ${own} 0)`
+    )
+    return `(= ${term} ${known.values.indexOf(value)})`
+  }
+
+  /** The viewport size in pixels. */
+  viewport(axis: "width" | "height"): string {
+    return this.size(axis)
   }
 
   /** All conditions hold. */
