@@ -32,4 +32,32 @@ declare module "tsrs/ast" {
   interface ExportSpecifier {
     readonly parent: ast.NamedExports
   }
+  interface NamespaceExport {
+    readonly parent: ast.ExportDeclaration
+  }
+  interface BindingElement {
+    readonly parent: ast.BindingPattern
+  }
+  interface ParameterDeclaration {
+    readonly parent: ast.SignatureDeclaration
+  }
+  interface JsxAttribute {
+    readonly parent: ast.JsxAttributes
+  }
+  interface JsxSpreadAttribute {
+    readonly parent: ast.JsxAttributes
+  }
+  interface JsxAttributes {
+    readonly parent: ast.JsxOpeningElement | ast.JsxSelfClosingElement
+  }
+  interface JsxOpeningElement {
+    readonly parent: ast.JsxElement
+  }
+  interface TypeElementBase {
+    readonly name?: ast.PropertyName
+  }
+  // A module symbol declares its source file.
+  interface SourceFile {
+    readonly _declarationBrand: any
+  }
 }

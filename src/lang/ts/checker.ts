@@ -10,7 +10,7 @@ import type {
   Symbol as RemoteSymbol,
   Type as RemoteType,
 } from "tsrs/async"
-import { IndexKind, SignatureKind, SymbolFlags, TypeFlags } from "./compat"
+import { ElementFlags, IndexKind, SignatureKind, SymbolFlags, TypeFlags } from "./compat"
 
 export interface Symbol {
   readonly id: number
@@ -41,6 +41,15 @@ export interface IndexInfo {
   readonly isReadonly: boolean
 }
 
+export interface TupleShape {
+  readonly readonly: boolean
+  /** Elements before the first rest or variadic element. */
+  readonly fixedLength: number
+  readonly minLength: number
+  readonly hasRestElement: boolean
+  readonly elementFlags: readonly number[]
+}
+
 export interface Type {
   readonly id: number
   readonly flags: TypeFlags
@@ -52,7 +61,7 @@ export interface Type {
   readonly value: string | number | boolean | bigint | undefined
   readonly intrinsicName: string | undefined
   /** Set for tuple types only. */
-  readonly tuple: { readonly readonly: boolean; readonly fixedLength: number; readonly elementFlags: readonly number[] } | undefined
+  readonly tuple: TupleShape | undefined
   getSymbol(): Symbol | undefined
   getFlags(): TypeFlags
   isUnion(): boolean
@@ -98,6 +107,14 @@ const pairNodes = (from: ast.Node, to: ast.Node, pairs: WeakMap<ast.Node, ast.No
 }
 
 /** Mirrors the checker methods that the verifiers use. */
+const tupleShape = ({ readonly, fixedLength, elementFlags }: Omit<TupleShape, "minLength" | "hasRestElement">): TupleShape => ({
+  readonly,
+  fixedLength,
+  elementFlags,
+  minLength: elementFlags.filter((flag) => (flag & (ElementFlags.Required | ElementFlags.Variadic)) !== 0).length,
+  hasRestElement: elementFlags.some((flag) => (flag & ElementFlags.Variable) !== 0),
+})
+
 export class TypeChecker {
   private readonly symbols = new WeakMap<RemoteSymbol, Promise<Symbol>>()
   private readonly types = new Map<number, Promise<Type>>()
@@ -197,7 +214,7 @@ export class TypeChecker {
       types: members,
       value: raw.isLiteralType() ? raw.value : undefined,
       intrinsicName: raw.isIntrinsicType() ? raw.intrinsicName : undefined,
-      tuple: target === undefined ? undefined : { readonly: target.readonly, fixedLength: target.fixedLength, elementFlags: target.elementFlags },
+      tuple: target === undefined ? undefined : tupleShape(target),
       getSymbol: () => symbol,
       getFlags: () => raw.flags,
       isUnion: () => union,

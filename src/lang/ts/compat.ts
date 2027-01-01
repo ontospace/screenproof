@@ -65,3 +65,6 @@ export const isOmittedExpression = (node: ast.Node): node is ast.OmittedExpressi
 /** What a class or interface extends. tsrs gives a type reference for `implements` and for interface bases. */
 export const heritageExpression = (element: ast.HeritageClauseElement): ast.Expression | ast.EntityName =>
   ast.isTypeReferenceNode(element) ? element.typeName : element.expression
+
+/** The tsrs version is a type guard, which makes the file `never` when the answer is no. */
+export const isExternalModule = (file: ast.SourceFile): boolean => ast.isExternalModule(file)

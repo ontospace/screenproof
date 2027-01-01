@@ -59,5 +59,5 @@ test("two hosts with the same path read their own files", async () => {
 
 test("parses JSONC and reports malformed text", async () => {
   expect(await parseJsonc("a.json", '{ "a": "// kept", // gone\n "b": [1,], }')).toEqual({ config: { a: "// kept", b: [1] }, error: undefined })
-  expect((await parseJsonc("a.json", '{ "a": ')).error).toBeString()
+  expect((await parseJsonc("a.json", '{\n "a": ')).error).toMatch(/^2:\d+: \S/)
 })

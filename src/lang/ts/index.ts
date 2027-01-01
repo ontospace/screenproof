@@ -2,11 +2,11 @@
 export * from "tsrs/ast"
 export * from "./compat"
 // These replace the tsrs exports of the same name.
-export { isBindingElement, isOmittedExpression } from "./compat"
+export { isBindingElement, isExternalModule, isOmittedExpression } from "./compat"
 export type { BindingElement } from "./compat"
 export type { IndexInfo, Signature, Symbol, Type } from "./checker"
 export { TypeChecker } from "./checker"
-export { closeCompiler, createProgram, parseSource, parseSources, syntaxErrorsOf, transpileModule } from "./client"
+export { closeCompiler, compilerApi, createProgram, parseSource, parseSources, syntaxErrorsOf, transpileModule } from "./client"
 export type { CompilerOptions, CompilerProgram, Diagnostic, ImportEdge, SourceInput } from "./client"
 export { createModuleHost, parseJsonc } from "./resolve"
 export type { ModuleHost, ResolvedModule } from "./resolve"

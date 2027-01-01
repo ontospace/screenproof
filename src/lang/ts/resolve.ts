@@ -60,10 +60,11 @@ export const closeResolver = async (): Promise<void> => {
   if (current !== undefined) await (await current).close()
 }
 
-/** Parse JSON with comments and trailing commas. */
+/** Parse JSON with comments and trailing commas. An error starts with its line and column. */
 export const parseJsonc = async (path: string, text: string): Promise<{ readonly config: unknown; readonly error: string | undefined }> => {
   const { config, error } = await (await running()).parseConfigFileTextToJson(path, text)
-  return { config, error: error?.text }
+  const at = error?.startPosition
+  return { config, error: error && `${at ? `${at.line + 1}:${at.character + 1}: ` : ""}${error.text}` }
 }
 
 /** tsrs keeps `baseUrl` but does not resolve with it. State the same lookups as `paths` from an absolute base. */
