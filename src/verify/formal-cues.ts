@@ -1,4 +1,5 @@
 // Fast keyword and regex pre-filter cues for formal AST/SMT verifiers.
+import * as ts from "../lang/ts"
 import type { ReactFindingCode } from "./react/types"
 
 export const REACT_CODE_TO_RULE: Readonly<Record<ReactFindingCode, string>> = {
@@ -33,66 +34,30 @@ export const hasCrossOriginCue = (code: string): boolean => hasAny(code, CROSS_O
 
 export const hasSanitizerCue = (code: string): boolean => hasAny(code, SANITIZER_CUES)
 
-const DESTRUCTURE_KW = new Set([
-  "const",
-  "let",
-  "var",
-  "for",
-  "of",
-  "in",
-  "await",
-  "yield",
-  "return",
-  "export",
-  "default",
-  "case",
-  "throw",
-  "delete",
-  "void",
-  "typeof",
-  "new",
-  "else",
-  "do",
-])
-const WS_CHAR_RE = /\s/
-const ASSIGN_OP_RE = /^(?:=(?![=>])|[+\-*/%|&^]=|\|\|=|&&=|\?\?=|\*\*=|<<=|>>>?=)/
-const RECEIVER_BEFORE_BRACKET_RE = /(?:[)\]]|([A-Za-z0-9_$]+))\s*$/
+const unwrapCueExpr = (node: ts.Expression): ts.Expression =>
+  ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) ? unwrapCueExpr(node.expression) : node
 
-const hasReceiverBeforeBracket = (c: string, openIdx: number): boolean => {
-  const m = RECEIVER_BEFORE_BRACKET_RE.exec(c.slice(Math.max(0, openIdx - 64), openIdx))
-  return Boolean(m && !DESTRUCTURE_KW.has(m[1] ?? ""))
-}
-
-const findMatchingBracket = (c: string, open: number): number => {
-  let depth = 1
-  for (let j = open + 1; j < c.length; j += 1) {
-    const ch = c.charCodeAt(j)
-    depth += Number(ch === 91) - Number(ch === 93)
-    if (depth === 0) return j
-  }
-  return -1
-}
-
-const hasDynamicElementWrite = (c: string): boolean => {
+const hasDynamicElementWrite = async (c: string, filePath = "cue.ts"): Promise<boolean> => {
   if (!c.includes("[") || !c.includes("]") || !c.includes("=")) return false
-  let pos = 0
-  while (pos < c.length) {
-    const open = c.indexOf("[", pos)
-    if (open === -1) return false
-    pos = open + 1
-    if (!hasReceiverBeforeBracket(c, open)) continue
-    const close = findMatchingBracket(c, open)
-    if (close === -1) continue
-    const inner = c.slice(open + 1, close).trim()
-    if (inner.length === 0 || /^\d+$/.test(inner)) continue
-    let after = close + 1
-    while (after < c.length && WS_CHAR_RE.test(c[after]!)) after += 1
-    if (after < c.length && ASSIGN_OP_RE.test(c.slice(after, after + 4))) return true
+  const sf = await ts.parseSource(filePath, c)
+  let found = false
+  const visit = (node: ts.Node): void => {
+    if (found) return
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const target = unwrapCueExpr(node.left)
+      if (ts.isElementAccessExpression(target) && !ts.isNumericLiteral(unwrapCueExpr(target.argumentExpression))) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, visit)
   }
-  return false
+  visit(sf)
+  return found
 }
 
-export const hasProtoClobberCue = (c: string): boolean => c.includes("__proto__") || c.includes("Object.assign") || hasDynamicElementWrite(c)
+export const hasProtoClobberCue = async (c: string, filePath = "cue.ts"): Promise<boolean> =>
+  c.includes("__proto__") || c.includes("Object.assign") || (await hasDynamicElementWrite(c, filePath))
 
 export const AGENT_UI_CUE_RE =
   /\b(?:executeTool|runAction|deleteAccount|sendEmail|transferFunds|executeSql|runShell|writeFile|deployAction|requestApproval|confirmAction|hitlApprove|approveAction|setPrivilege|escalatePrivilege|postExternal)\b|\b(?:callLlm|fetchWeb|searchRag|readWebPage|scrapeUrl|getUntrusted|readSecret|getApiKey|getCredentials|loadPrivateKey)/

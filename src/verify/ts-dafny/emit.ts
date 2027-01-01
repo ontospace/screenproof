@@ -388,7 +388,13 @@ const emitFunction = (fn: IrFunction, env: EmitTypeEnv, isolateAssertions: boole
   }
 
   const lines: string[] = []
-  if ((fn.isMethod && !fn.byMethod) || fn.bodyExpr === undefined) {
+  if (fn.isLemma) {
+    lines.push(`  lemma ${isolation}${fn.dafnyName}${tp}(${params})`)
+    for (const req of fn.requires) lines.push(`    requires ${emitExpr(req, ctx)}`)
+    for (const ens of fn.ensures) lines.push(`    ensures ${emitExpr(ens, ctx)}`)
+    for (const dec of fn.decreases) lines.push(`    decreases ${emitExpr(dec, ctx)}`)
+    lines.push("  {}")
+  } else if ((fn.isMethod && !fn.byMethod) || fn.bodyExpr === undefined) {
     const outputs = isVoid ? [] : [`result: ${formatIrType(fn.returnType)}`]
     if (fn.resultIdentity !== undefined) outputs.push(`${fn.resultIdentity}: ${formatIrType(fn.resultIdentityType ?? { kind: "prim", name: "int" })}`)
     for (const output of fn.postStateOutputs ?? []) outputs.push(`${output.name}: ${formatIrType(output.type)}`)

@@ -1,3 +1,4 @@
+import { parse as parseCss, type CssNode, type Selector, type SelectorList } from "css-tree"
 import type { Node } from "../../lang/ts"
 import { FOCUS_BODY, FOCUS_BROWSER } from "../../check/focus/lifecycle"
 import {
@@ -162,83 +163,73 @@ const htmlAttribute = (rt: Runtime, node: HostNode, name: string, at: Node): str
 
 type SelectorTest = (rt: Runtime, node: HostNode) => boolean
 
-const simpleSelector = (source: string, at: Node): SelectorTest => {
-  let pending = source.trim()
-  if (!pending) throw new FocusUnsupported(at, "An empty selector branch cannot match focus controls.")
+const compileSelector = (selector: Selector, source: string, at: Node, allowNot = true): SelectorTest => {
+  const children = selector.children.toArray()
+  if (children.length === 0) throw new FocusUnsupported(at, "An empty selector branch cannot match focus controls.")
   const tests: SelectorTest[] = []
-  const tag = /^(?:[a-z][a-z\d-]*|\*)/i.exec(pending)?.[0]
-  if (tag) {
-    if (tag !== "*") tests.push((_, node) => node.tag === tag.toLowerCase())
-    pending = pending.slice(tag.length)
-  }
-  while (pending.length > 0) {
-    const idOrClass = /^([.#])([\w-]+)/.exec(pending)
-    if (idOrClass) {
-      const id = idOrClass[1] === "#"
-      const value = idOrClass[2]!
-      tests.push((rt, node) => (id ? htmlAttribute(rt, node, "id", at) === value : (htmlAttribute(rt, node, "class", at) ?? "").split(/\s+/).includes(value)))
-      pending = pending.slice(idOrClass[0].length)
-      continue
+  for (const child of children) tests.push(compileSelectorNode(child, source, at, allowNot))
+  return (rt, node) => tests.every((test) => test(rt, node))
+}
+
+const compileSelectorNode = (child: CssNode, source: string, at: Node, allowNot: boolean): SelectorTest => {
+  switch (child.type) {
+    case "TypeSelector": {
+      const tag = child.name.toLowerCase()
+      return tag === "*" ? () => true : (_, node) => node.tag === tag
     }
-    const attr = /^\[([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+)))?\]/.exec(pending)
-    if (attr) {
-      const name = attr[1]!
-      const expected = attr[2] ?? attr[3] ?? attr[4]
-      tests.push((rt, node) => {
+    case "IdSelector": {
+      const id = child.name
+      return (rt, node) => htmlAttribute(rt, node, "id", at) === id
+    }
+    case "ClassSelector": {
+      const cls = child.name
+      return (rt, node) => (htmlAttribute(rt, node, "class", at) ?? "").split(/\s+/).includes(cls)
+    }
+    case "AttributeSelector": {
+      if (child.flags !== null || (child.matcher !== null && child.matcher !== "=")) {
+        throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+      }
+      const name = child.name.name
+      const expected = child.value === null ? undefined : child.value.type === "String" ? child.value.value : child.value.name
+      return (rt, node) => {
         const value = htmlAttribute(rt, node, name, at)
         return value !== null && (expected === undefined || value === expected)
-      })
-      pending = pending.slice(attr[0].length)
-      continue
+      }
     }
-    const not = /^:not\(([^()]+)\)/.exec(pending)
-    if (not) {
-      const excluded = simpleSelector(not[1]!, at)
-      tests.push((rt, node) => !excluded(rt, node))
-      pending = pending.slice(not[0].length)
-      continue
+    case "PseudoClassSelector": {
+      if (child.name === "disabled" && child.children === null) return (_, node) => node.disabled
+      if (child.name === "focus" && child.children === null) return (rt, node) => rt.state.focus === node.id
+      if (child.name === "not" && allowNot && child.children !== null) {
+        const args = child.children.toArray()
+        const list = args.length === 1 && args[0]?.type === "SelectorList" ? (args[0] as SelectorList).children.toArray() : undefined
+        if (list === undefined || list.length !== 1 || list[0]?.type !== "Selector") {
+          throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+        }
+        const excluded = compileSelector(list[0], source, at, false)
+        return (rt, node) => !excluded(rt, node)
+      }
+      throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
     }
-    if (pending.startsWith(":disabled")) {
-      tests.push((_, node) => node.disabled)
-      pending = pending.slice(":disabled".length)
-      continue
-    }
-    if (pending.startsWith(":focus")) {
-      tests.push((rt, node) => rt.state.focus === node.id)
-      pending = pending.slice(":focus".length)
-      continue
-    }
-    throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
+    default:
+      throw new FocusUnsupported(at, `Cannot evaluate selector '${source}' in the focus model.`)
   }
-  return (rt, node) => tests.every((test) => test(rt, node))
 }
 
 const selectors = (value: Value, at: Node): SelectorTest[] => {
   const source = scalar(value, at)
   if (typeof source !== "string" || !source.trim()) throw new FocusUnsupported(at, "Cannot determine the DOM focus selector.")
-  const parts: string[] = []
-  let quote: string | undefined
-  let nesting = 0
-  let start = 0
-  for (let i = 0; i < source.length; i++) {
-    const char = source[i]
-    if (char === "\\") throw new FocusUnsupported(at, "Escaped selector tokens are outside the focus model.")
-    if (quote !== undefined) {
-      if (quote === char) quote = undefined
-      continue
-    }
-    if (char === "'" || char === '"') quote = char
-    else if (char === "[" || char === "(") nesting++
-    else if (char === "]" || char === ")") nesting--
-    else if (char === "," && nesting === 0) {
-      parts.push(source.slice(start, i))
-      start = i + 1
-    }
-    if (nesting < 0) throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+  if (source.includes("\\")) throw new FocusUnsupported(at, "Escaped selector tokens are outside the focus model.")
+  let ast: CssNode
+  try {
+    ast = parseCss(source, { context: "selectorList", parseAtrulePrelude: false, parseValue: false })
+  } catch {
+    throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
   }
-  if (nesting !== 0 || quote !== undefined) throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
-  parts.push(source.slice(start))
-  return parts.map((part) => simpleSelector(part, at))
+  if (ast.type !== "SelectorList") throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+  return ast.children.toArray().map((branch) => {
+    if (branch.type !== "Selector") throw new FocusUnsupported(at, "Invalid DOM selector on this focus path.")
+    return compileSelector(branch, source, at)
+  })
 }
 
 const domQuery = (rt: Runtime, root: string, query: Value, callAt: Node): HostNode[] => {

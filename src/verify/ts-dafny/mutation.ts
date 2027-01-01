@@ -4,7 +4,7 @@ import { proveDafnyWithBayleaf } from "./../bayleaf"
 import { parseContracts } from "./contracts"
 import { emitTsModuleDafny } from "./emit"
 import { lowerTsModule } from "./lower-stmt"
-import type { ContractMutant, MutationCheckResult, MutationDetail, TsDafnyVerifyOptions } from "./types"
+import type { ContractMutant, IrExpr, IrFunction, MutationCheckResult, MutationDetail, TsDafnyVerifyOptions } from "./types"
 import { verifyTsModuleWithBayleaf } from "./verify"
 
 const buildFlipTable = (ts: TsModule): Readonly<Partial<Record<import("../../lang/ts").SyntaxKind, { readonly orig: string; readonly flipped: string }>>> => ({
@@ -137,17 +137,34 @@ const isEquivalentMutant = async (ts: TsModule, origCode: string, mutCode: strin
   const origFn = origMod.functions.find((f) => f.name === fnName && !f.isMethod && f.bodyExpr !== undefined)
   const mutFn = mutMod.functions.find((f) => f.name === fnName && !f.isMethod && f.bodyExpr !== undefined)
   if (origFn === undefined || mutFn === undefined) return false
-  const origDfy = emitTsModuleDafny({ ...origMod, functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }] }).dfySource
-  const mutDfy = emitTsModuleDafny({ ...mutMod, functions: [{ ...mutFn, dafnyName: "spMut", ensures: [] }] }).dfySource
-  const mutFnMatch = /function spMut[\s\S]*?(?=\n\})/.exec(mutDfy)
-  const origFnMatch = /function spOrig\(([^)]*)\)[^{]*\{/.exec(origDfy)
-  if (mutFnMatch === null || origFnMatch === null) return false
-  const args = origFn.params.map((p) => p.name).join(", ")
-  const reqs = [...origFnMatch[0].matchAll(/^\s*requires\s+.*$/gm)].map((r) => r[0])
-  const closeIdx = origDfy.lastIndexOf("}")
-  if (closeIdx < 0) return false
-  const lemma = [`  lemma spEq(${origFnMatch[1] ?? ""})`, ...reqs, `    ensures spOrig(${args}) == spMut(${args})`, "  {}"].join("\n")
-  const combined = `${origDfy.slice(0, closeIdx)}\n  ${mutFnMatch[0].trim()}\n\n${lemma}\n}\n`
+  const eqArgs: IrExpr[] = origFn.params.map((p) => ({ kind: "var", name: p.name }))
+  const eqFn: IrFunction = {
+    ...origFn,
+    dafnyName: "spEq",
+    isMethod: true,
+    isLemma: true,
+    isRecursive: false,
+    body: [],
+    bodyExpr: undefined,
+    ensures: [
+      {
+        kind: "binop",
+        op: "==",
+        left: { kind: "call", name: "spOrig", args: eqArgs, returnType: origFn.returnType },
+        right: { kind: "call", name: "spMut", args: eqArgs, returnType: mutFn.returnType },
+      },
+    ],
+    decreases: [],
+    hasContracts: true,
+  }
+  const origHelpers = origMod.helperFunctions ?? []
+  const mutHelpers = (mutMod.helperFunctions ?? []).filter((h) => !origHelpers.some((o) => o.dafnyName === h.dafnyName))
+  const combined = emitTsModuleDafny({
+    ...origMod,
+    helperFunctions: [...origHelpers, ...mutHelpers],
+    functions: [{ ...origFn, dafnyName: "spOrig", ensures: [] }, { ...mutFn, dafnyName: "spMut", ensures: [] }, eqFn],
+    preludeHelpers: [...new Set([...origMod.preludeHelpers, ...mutMod.preludeHelpers])],
+  }).dfySource
   const res = await proveDafnyWithBayleaf(combined, {
     fileName: `${origMod.name}_eq.dfy`,
     ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),

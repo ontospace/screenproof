@@ -42,7 +42,8 @@ const MAX_DEPTH = 64
 const NESTING = `Message nesting exceeds ${MAX_DEPTH} levels`
 const OPEN_QUOTE = "Quotation without a closing apostrophe"
 const simpleFormats = new Set(["number", "date", "time", "spellout", "ordinal", "duration"])
-const printf = /%%|%(?:(\d+)\$)?[-+ 0#]*\d*(?:\.\d+)?([sdif])/g
+const printfSplit = /(%%|%(?:\d+\$)?[-+ 0#]*\d*(?:\.\d+)?[sdif])/
+const printfToken = /^%(?:(\d+)\$)?[-+ 0#]*\d*(?:\.\d+)?([sdif])$/
 const quoted = /'[{}#](?:[^']|'')*'(?!')|''/g
 
 class MessageProblem extends Error {
@@ -83,24 +84,27 @@ const textParts = (token: Content): MessagePart[] => {
   const value = restore(token.value)
   const parts: MessagePart[] = []
   let text = ""
-  let end = 0
   const flush = (): void => {
     if (text !== "") parts.push({ kind: "text", text })
     text = ""
   }
-  for (const match of value.matchAll(printf)) {
-    text += value.slice(end, match.index)
-    end = match.index + match[0].length
-    if (match[2] === undefined) {
+  const chunks = value.split(printfSplit)
+  for (const [offset, chunk] of chunks.entries()) {
+    if (offset % 2 === 0) {
+      text += chunk
+      continue
+    }
+    if (chunk === "%%") {
       text += "%"
       continue
     }
+    const match = printfToken.exec(chunk)
+    if (match === null) continue
     const index = match[1] === undefined ? undefined : Number(match[1])
-    if (index !== undefined && (!Number.isSafeInteger(index) || index < 1)) invalid("Invalid printf position", token.ctx.offset + Math.max(0, token.ctx.text.indexOf(match[0])))
+    if (index !== undefined && (!Number.isSafeInteger(index) || index < 1)) invalid("Invalid printf position", token.ctx.offset + Math.max(0, token.ctx.text.indexOf(chunk)))
     flush()
-    parts.push({ kind: "printf", ...(index === undefined ? {} : { index }), format: match[2] === "i" ? "d" : match[2] })
+    parts.push({ kind: "printf", ...(index === undefined ? {} : { index }), format: match[2] === "i" ? "d" : match[2]! })
   }
-  text += value.slice(end)
   flush()
   return parts
 }

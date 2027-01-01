@@ -197,7 +197,7 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(run.seed).toBe(42n)
   })
 
-  test("diffBehavioralSnapshots compares statecharts, routes, and exports", () => {
+  test("diffBehavioralSnapshots compares statecharts, routes, and exports", async () => {
     const baseChart = {
       id: "auth",
       initial: "signedOut",
@@ -234,7 +234,7 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(report.routes.authChanged).toEqual([{ id: "admin", before: true, after: false }])
     expect(report.exports).toEqual({ added: ["baz"], removed: ["bar"] })
 
-    expect(() => diffGitBehavior({ cwd: ".", baseRef: "--exec=evil", headRef: "HEAD" })).toThrow()
+    await expect(diffGitBehavior({ cwd: ".", baseRef: "--exec=evil", headRef: "HEAD" })).rejects.toThrow()
   })
 
   test("auditBuiltBundle reads scripts and policies from the browser tree", () => {

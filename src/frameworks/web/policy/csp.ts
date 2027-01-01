@@ -13,20 +13,9 @@ export interface Csp {
   readonly serialized: string
 }
 
-const asciiWhitespace = new Set([" ", "\t", "\r", "\n", "\f"])
 const policyCharacters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-#=_/@.%"
 
-export const words = (text: string): string[] => {
-  const tokens: string[] = []
-  let start = -1
-  for (let index = 0; index <= text.length; index += 1) {
-    if (index === text.length || asciiWhitespace.has(text[index]!)) {
-      if (start >= 0) tokens.push(text.slice(start, index))
-      start = -1
-    } else if (start < 0) start = index
-  }
-  return tokens
-}
+export const words = (text: string): string[] => text.split(/[ \t\r\n\f]+/).filter((token) => token !== "")
 
 export const validPolicyName = (name: string): boolean => name !== "" && [...name].every((char) => policyCharacters.includes(char))
 

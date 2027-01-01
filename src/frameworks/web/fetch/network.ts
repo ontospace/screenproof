@@ -1,3 +1,4 @@
+import parseDataUrl from "data-urls"
 import { errorObject, runtimeThrow } from "./errors"
 import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
@@ -224,7 +225,7 @@ export class Network {
     const served = data ? undefined : host.config.routes.get(key)
     const count = this.attempts.get(key) ?? 0
     if (!data) this.attempts.set(key, count + 1)
-    const route = data ? this.data(url, site) : (served?.[Math.min(count, served.length - 1)] ?? this.unspecified())
+    const route = data ? this.data(url) : (served?.[Math.min(count, served.length - 1)] ?? this.unspecified())
     const existing = [...past, recipient]
     const serializedRequester = existing.some((origin, index) => index > 0 && !sameOrigin(existing[index - 1]!, origin) && !sameOrigin(existing[index - 1]!, requester))
       ? { ...requester, serialized: "null", opaque: true }
@@ -381,31 +382,10 @@ export class Network {
     }
   }
 
-  private data(url: URL, site: Node): ResponseInput {
-    const path = url.href.slice("data:".length).split("#")[0]!
-    const comma = path.indexOf(",")
-    if (comma < 0) return { status: 200, headers: {}, chunks: null, delayMs: 0, networkError: true }
-    const mime = path.slice(0, comma).trim()
-    const encoded = path.slice(comma + 1)
-    const bytes: number[] = []
-    for (let i = 0; i < encoded.length; i += 1) {
-      const esc = encoded.slice(i + 1, i + 3)
-      if (encoded[i] === "%" && esc.length === 2 && [...esc].every((c) => "0123456789abcdefABCDEF".includes(c))) {
-        bytes.push(Number.parseInt(esc, 16))
-        i += 2
-      } else bytes.push(encoded.charCodeAt(i))
-    }
-    let body = new Uint8Array(bytes)
-    const base64 = mime.toLowerCase().endsWith(";base64")
-    if (base64) {
-      try {
-        body = Uint8Array.from(globalThis.atob(new globalThis.TextDecoder().decode(body)), (c) => c.charCodeAt(0))
-      } catch (error) {
-        if (!(error instanceof globalThis.DOMException)) throw new Boundary("The data URL base64 decoder could not be projected.", site)
-        return { status: 200, headers: {}, chunks: null, delayMs: 0, networkError: true }
-      }
-    }
-    return { status: 200, headers: { "content-type": (base64 ? mime.slice(0, -7) : mime) || "text/plain;charset=US-ASCII" }, chunks: [body], delayMs: 0, networkError: false }
+  private data(url: URL): ResponseInput {
+    const parsed = parseDataUrl(url.href)
+    if (parsed === null) return { status: 200, headers: {}, chunks: null, delayMs: 0, networkError: true }
+    return { status: 200, headers: { "content-type": parsed.mimeType.toString() }, chunks: [parsed.body], delayMs: 0, networkError: false }
   }
 
   statusInput(body: BodyValue, key: string, node: Node): void {

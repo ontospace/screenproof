@@ -261,6 +261,7 @@ export interface IrFunction {
   /** Generated integer result, including recursive index searches. */
   readonly integerResult?: true
   readonly isMethod: boolean
+  readonly isLemma?: boolean
   /** The emitted function body is an exact scalar specification. Dafny must
    * independently verify the imperative implementation against that body. */
   readonly byMethod?: true
