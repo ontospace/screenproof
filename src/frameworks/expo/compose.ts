@@ -1,8 +1,8 @@
+import { loadTypeScript } from "../../verify/ast-utils"
 import { getOrCreateDataflowProgram } from "../../verify/ts-dataflow"
 import type { FrameworkComposeOptions } from "../compose-helpers"
 import type { ExpoDeepLinkSpec, ExpoNavActionSpec } from "./navigation-compose"
 import { extractSourceNavigation } from "./navigation-extract"
-import { loadSourceCompiler } from "./source-bindings"
 
 export { verifyExpoNavigationWithBayleaf } from "./navigation-compose"
 export { verifyExpoOfflineSyncWithBayleaf } from "./offline-compose"
@@ -14,7 +14,7 @@ export type ExpoComposeOptions = FrameworkComposeOptions
 
 /** Extract callable Expo Router actions with their source paths. */
 export const extractExpoNavActions = async (code: string): Promise<readonly ExpoNavActionSpec[]> => {
-  const ts = loadSourceCompiler()
+  const ts = await loadTypeScript()
   if (ts === undefined) return []
   const path = "navigation.tsx"
   const program = await getOrCreateDataflowProgram(ts, [{ path, code }])

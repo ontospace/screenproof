@@ -70,6 +70,7 @@ export const PaneA = () => {
       {
         path: "PaneB.tsx",
         code: `
+import { useFilterStore } from "./store"
 export const PaneB = () => {
   const b = useFilterStore((s) => s.b)
   const setA = useFilterStore((s) => s.setA)
@@ -151,6 +152,7 @@ export const Stepper = ({ page, onPageChange }) => {
       {
         path: "SearchPage.tsx",
         code: `
+import { FilterBar } from "./FilterBar"
 export const SearchPage = () => {
   const [filters, setFilters] = useState({ page: 1 })
   return <FilterBar filters={filters} totalPages={0} onFiltersChange={setFilters} />
@@ -200,6 +202,7 @@ export const Loop = () => {
       {
         path: "SearchPage.tsx",
         code: `
+import { FilterBar } from "./FilterBar"
 export const SearchPage = () => {
   const [filters, setFilters] = useState({ page: 1, q: "" })
   return <FilterBar filters={filters} onChange={(f) => setFilters({ ...f })} />
@@ -268,6 +271,7 @@ export function wrapFilters(f) {
         path: "SearchPage.tsx",
         code: `
 import { wrapFilters } from "./helpers"
+import { FilterBar } from "./FilterBar"
 export const SearchPage = () => {
   const [filters, setFilters] = useState({ page: 1 })
   useEffect(() => {
@@ -563,6 +567,7 @@ export const Child = ({ panelRef }) => {
       {
         path: "Parent.tsx",
         code: `
+import { Child } from "./Child"
 import { RegistryContext } from "./ctx"
 export const Parent = () => {
   const regRef = useRef(new Map())
@@ -576,6 +581,7 @@ export const Parent = () => {
       {
         path: "Child.tsx",
         code: `
+import { RegistryContext } from "./ctx"
 export const Child = () => {
   const reg = useContext(RegistryContext)
   useEffect(() => {
@@ -617,6 +623,7 @@ export const BadFlush = () => {
       {
         path: "Parent.tsx",
         code: `
+import { Child } from "./Child"
 export const Parent = () => {
   const domRef = useRef(null)
   const apiRef = useRef(null)

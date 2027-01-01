@@ -28,7 +28,7 @@ const fakeSat = (varName: string, value: string): SmtRunResult => ({
 describe("auth guard cross-file CFG/dataflow regressions (items 1-5)", () => {
   test("1. dead && false const binding in standalone Express handler is flagged; live guard passes", async () => {
     const buggy = `
-import type { Request, Response, NextFunction } from "express"
+import type { Request, Response } from "express"
 /** @screenproof-identity */ declare function verifySession(req: Request): Promise<{ id: string } | null>
 /** @screenproof-persistence */ declare const db: { tenant: { update(a: unknown): Promise<void> } }
 /** @screenproof-mutation-route */
@@ -64,6 +64,7 @@ export async function launchJob(c: Context) {
 }
 `
     const safe = `
+import type { Context } from "hono"
 /** @screenproof-identity */ declare function verifyToken(raw: string | undefined): Promise<{ id: string } | null>
 /** @screenproof-persistence */ declare const db: { job: { create(a: unknown): Promise<{ id: string }> } }
 /** @screenproof-mutation-route */
@@ -85,6 +86,7 @@ export async function launchJob(c: Context) {
 
   test("3. swallowed try/catch around configured auth guard is flagged; early return in catch passes", async () => {
     const buggy = `
+import type { Request, Response } from "express"
 declare function enforceRole(req: Request, role: string): Promise<void>
 declare const logger: { warn(m: string): void }
 /** @screenproof-persistence */ declare const db: { flag: { update(a: unknown): Promise<void> } }
@@ -112,6 +114,7 @@ export async function flipFlag(req: Request, res: Response) {
     const realMw = {
       path: "middleware/checkAdmin.ts",
       code: `
+import type { Request, Response, NextFunction } from "express"
 /** @screenproof-identity */ declare function verifyToken(t: string): Promise<{ role: string } | null>
 export async function checkAdmin(req: Request, res: Response, next: NextFunction) {
   const hdr = req.headers.authorization
@@ -125,6 +128,7 @@ export async function checkAdmin(req: Request, res: Response, next: NextFunction
     const noopMw = {
       path: "middleware/noopCheck.ts",
       code: `
+import type { Request, Response, NextFunction } from "express"
 export async function checkAdmin(_req: Request, _res: Response, next: NextFunction) {
   return next()
 }
@@ -235,6 +239,7 @@ export async function removeItem(id: string) {
 describe("SSRF, path traversal, and witness replay regressions (items 6-10)", () => {
   test("6. Set alias mutation via .toString() sink invalidates allowlist; immutable Set passes", async () => {
     const buggy = `
+import type { Request, Response } from "express"
 const ALLOWED = new Set<string>(["api.example.org"])
 export async function proxy(req: Request, res: Response) {
   const parsed = new URL(String(req.query.url ?? ""))
@@ -257,6 +262,7 @@ export async function proxy(req: Request, res: Response) {
 
   test("7. URL hostname rewrite after guard invalidates domination; unmodified URL passes", async () => {
     const buggy = `
+import type { Context } from "hono"
 export async function preview(c: Context) {
   const target = new URL(c.req.query("url") ?? "")
   if (target.protocol !== "https:" || target.hostname !== "cdn.example.org") return c.json({}, 403)
@@ -276,6 +282,7 @@ export async function preview(c: Context) {
 
   test("8. dynamic attacker-controlled base path fails containment with replay-verified Z3 witness", async () => {
     const code = `
+import type { Request, Response } from "express"
 import { readFile } from "node:fs/promises"
 export async function readAsset(req: Request, res: Response) {
   const dir = String(req.query.dir ?? "/srv/assets")
@@ -296,6 +303,8 @@ export async function readAsset(req: Request, res: Response) {
 
   test("9. constant path.resolve('/srv/uploads') folds cleanly; relative path.resolve('uploads') stays inconclusive", async () => {
     const absCode = `
+import type { Request, Response } from "express"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
 const ROOT = path.resolve("/srv/uploads")
 export async function dl(req: Request, res: Response) {

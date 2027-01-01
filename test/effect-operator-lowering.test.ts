@@ -25,7 +25,7 @@ const claim = (out: Awaited<ReturnType<typeof verify>>, rule: string, name: stri
 describe("Effect project operator lowering", () => {
   test("Layer dependencies follow nested inputs and exported aliases, not unrelated definitions", async () => {
     const out = await verify(`
-import { Context as C, Effect as Fx, Layer as L, Context, Effect as E, Effect, Stream, Fiber, Scope, Queue, Deferred, Semaphore, Ref, STM } from "effect"
+import { Context as C, Effect as Fx, Layer as L } from "effect"
 const { runPromise: run } = Fx
 class database extends C.Service<database, { ready: boolean }>()("infra/db") {}
 class client extends C.Service<client, { ready: boolean }>()("infra/client") {}
@@ -52,6 +52,7 @@ export function shadowed() {
 
   test("a runtime on one branch does not turn an adjacent lazy branch into a runtime call", async () => {
     const out = await verify(`
+import { Context, Effect as E } from "effect"
 class Token extends Context.Service<Token, { id: string }>()("lazy/auth") {}
 const need = E.gen(function* () { return yield* Token })
 const optionallyRun = (active: boolean) => active ? E.runPromise(E.succeed(1)) : need
@@ -85,6 +86,7 @@ export const failure = Runtime.runPromise(operation)`,
 
   test("interruption closes matched listener identities and does not count unrelated finalizers", async () => {
     const out = await verify(`
+import { Effect, Stream } from "effect"
 const noop = () => {}
 const other = () => {}
 export const guarded = (target: EventTarget) => Stream.callback(() =>
@@ -112,6 +114,7 @@ export const builtin = (target: EventTarget) => Stream.fromEventListener(target,
 
   test("separate fiber identities, lexical shadowing, and automatic child cleanup", async () => {
     const out = await verify(`
+import { Effect, Fiber } from "effect"
 const automatic = Effect.runPromise(Effect.forkChild(Effect.never))
 const scoped = Effect.runPromise(Effect.scoped(Effect.forkScoped(Effect.never)))
 const lackingScope = Effect.runPromise(Effect.forkScoped(Effect.never))
@@ -140,6 +143,7 @@ const leak = Effect.runPromise(Effect.gen(function* () {
 
   test("explicit scopes do not masquerade as ambient resources", async () => {
     const out = await verify(`
+import { Effect, Scope, Fiber } from "effect"
 const safe = Effect.runPromise(Effect.scopedWith((scope) => Effect.gen(function* () {
   yield* Scope.addFinalizer(scope, Effect.void)
   const child = yield* Effect.forkIn(Effect.never, scope)
@@ -153,6 +157,7 @@ const unsafe = Effect.runPromise(Effect.scopedWith((_scope) => Effect.forkScoped
 
   test("queue, deferred, and semaphore waits model capacity, lexical aliasing, and interleavings", async () => {
     const out = await verify(`
+import { Effect as E, Queue, Deferred, Semaphore } from "effect"
 const safeQueue = E.gen(function* () {
   const q = yield* Queue.bounded(1)
   const alias = q
@@ -198,6 +203,7 @@ const reentrant = E.gen(function* () {
 
   test("a yielded read/write pair can race while atomic updates remain isolated", async () => {
     const out = await verify(`
+import { Effect as E, Ref } from "effect"
 const increment = (n: number) => n + 1
 const conflict = E.gen(function* () {
   const ref = yield* Ref.make(0)
@@ -227,6 +233,7 @@ const readOnly = E.gen(function* () {
 
   test("typed catches follow lexical execution and handlers can rethrow", async () => {
     const out = await verify(`
+import { Effect as E } from "effect"
 const safe = E.catchTag(E.fail({ _tag: "Old" }), "Old", () => E.void)
 const rethrow = E.catchTag(E.fail({ _tag: "Old" }), "Old", () => E.fail({ _tag: "New" }))
 const afterFailure = E.gen(function* () {
@@ -251,6 +258,7 @@ const earlyExit = (stop: boolean) => E.gen(function* () {
 
   test("inconclusive execution cannot borrow a successful sibling proof", async () => {
     const out = await verify(`
+import { Effect as E, STM } from "effect"
 const empty = E.succeed(1)
 const sibling = E.catchAll(E.fail(1), () => E.void)
 const loop = E.gen(function* () { while (true) { yield* E.void } })
@@ -274,6 +282,7 @@ const opaque = E.gen(function* () { yield* STM.atomically(STM.succeed(1)) })
 
   test("finite streams execute each modeled consumer at its pull and honor demand", async () => {
     const out = await verify(`
+import { Effect, Ref, Stream } from "effect"
 const finite = Effect.gen(function*() {
   const tally = yield* Ref.make(0)
   yield* Stream.make(1, 2).pipe(

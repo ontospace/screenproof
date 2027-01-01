@@ -25,7 +25,7 @@ describe("L5 lowering: commit-order (RenderCommit via Bayleaf)", () => {
       {
         path: "Tree.tsx",
         code: `
-import { useLayoutEffect, useRef, useImperativeHandle, createContext, useContext, useEffect, useOptimistic } from "react"
+import { useLayoutEffect, useRef } from "react"
 export function Parent() {
   const boxRef = useRef<{ width: number } | null>(null)
   useLayoutEffect(() => {
@@ -57,6 +57,7 @@ export function Child({ boxRef }: { boxRef: { current: { width: number } | null 
       {
         path: "SafeTree.tsx",
         code: `
+import { useImperativeHandle, useLayoutEffect, useRef } from "react"
 export function Parent() {
   const domRef = useRef<HTMLDivElement | null>(null)
   const apiRef = useRef<{ focus(): void } | null>(null)
@@ -85,6 +86,7 @@ export function Child({ ref }: { ref: unknown }) {
       {
         path: "BadLifecycle.tsx",
         code: `
+import { createContext, useContext, useEffect, useLayoutEffect, useRef } from "react"
 import { flushSync } from "react-dom"
 export const RegCtx = createContext<any>(null)
 export function Parent() {
@@ -118,6 +120,7 @@ export function Child() {
         {
           path: "Fallback.tsx",
           code: `
+import { useLayoutEffect, useRef } from "react"
 export const Parent = () => {
   const boxRef = useRef(null)
   useLayoutEffect(() => { boxRef.current = 1 }, [])
@@ -207,6 +210,7 @@ describe("L5 lowering: concurrent useOptimistic (Z3 2-action commutativity)", ()
       {
         path: "Calc.tsx",
         code: `
+import { useOptimistic } from "react"
 export function Calc() {
   const [val] = useOptimistic(1, (state: number, action: { type: "add" | "mul"; n: number }) =>
     action.type === "mul" ? state * action.n : state + action.n
@@ -229,6 +233,7 @@ export function Calc() {
       {
         path: "Counter.tsx",
         code: `
+import { useOptimistic } from "react"
 export function Counter() {
   const [val] = useOptimistic(0, (state: number, delta: number) => state + delta)
   return <div>{val}</div>
@@ -244,6 +249,7 @@ export function Counter() {
       {
         path: "List.tsx",
         code: `
+import { useOptimistic } from "react"
 type Item = { id: string; liked: boolean }
 export function List({ items }: { items: Item[] }) {
   const [opt] = useOptimistic(items, (list: Item[], action: { id: string; liked: boolean }) =>
@@ -273,6 +279,7 @@ export function List({ items }: { items: Item[] }) {
       {
         path: "SwitchOpt.tsx",
         code: `
+import { useOptimistic } from "react"
 function reduce(state: number, action: { type: "add" | "set"; n: number }) {
   switch (action.type) {
     case "set": return action.n

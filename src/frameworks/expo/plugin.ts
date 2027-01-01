@@ -1,3 +1,4 @@
+import { loadTypeScript } from "../../verify/ast-utils"
 import { extractRoutes, qualifiedRoute, type ExtractedRouteMeta } from "../../extract/routes"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { createVcCache } from "../../verify/cache"
@@ -10,7 +11,6 @@ import type { ExpoKnownRoute } from "./navigation-compose"
 import { extractSourceNavigation } from "./navigation-extract"
 import { extractOfflineModel } from "./offline-extract"
 import { missingProof, navigationRule, offlineRule, recordProof, type ExpoKernelComposeResult } from "./proof"
-import { loadSourceCompiler } from "./source-bindings"
 import { at } from "./source-values"
 
 const hasExpoCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
@@ -46,7 +46,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
   const output = { findings, proved, coveredRuleIds, trustBoundary }
   const enabled = (id: string) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(id)
   if (!enabled(navigationRule) && !enabled(offlineRule)) return output
-  const compiler = loadSourceCompiler()
+  const compiler = await loadTypeScript()
   if (compiler === undefined) {
     for (const id of [navigationRule, offlineRule].filter(enabled)) recordProof(unavailable("Expo", id, "TypeScript is unavailable for Expo source lowering."), findings, proved)
     return output

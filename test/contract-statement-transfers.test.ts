@@ -371,13 +371,13 @@ describe("imperative contract transfers", () => {
     const bad = await verify(unguarded, "case_binding_before_init")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "readRoute", bindings: 'choice = "skip"', replayed: true }))
-    await expect(async () => await run(unguarded, "readRoute", "skip")).rejects.toThrow(ReferenceError)
+    await expect(run(unguarded, "readRoute", "skip")).rejects.toThrow(ReferenceError)
 
     const nullish = source.replace('choice === "init" && saved', "saved !== null")
     const nullishResult = await verify(nullish, "case_binding_nullish_before_init")
     expect(nullishResult.status).toBe("sat")
     expect(nullishResult.counterexamples).toContainEqual(expect.objectContaining({ functionName: "readRoute", bindings: 'choice = "skip"', replayed: true }))
-    await expect(async () => await run(nullish, "readRoute", "skip")).rejects.toThrow(ReferenceError)
+    await expect(run(nullish, "readRoute", "skip")).rejects.toThrow(ReferenceError)
   })
 
   it("keeps the discriminant outside the switch lexical scope and selectors inside it", async () => {
@@ -402,7 +402,7 @@ describe("imperative contract transfers", () => {
     const bad = await verify(modified, "case_binding_scope_bad")
     expect(bad.status).toBe("sat")
     expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "dispatch", bindings: 'mode = "next"', replayed: true }))
-    await expect(async () => await run(modified, "dispatch", "next")).rejects.toThrow(ReferenceError)
+    await expect(run(modified, "dispatch", "next")).rejects.toThrow(ReferenceError)
   })
 
   it("does not redirect a shadowed assignment to a shared slot", async () => {
@@ -426,7 +426,7 @@ describe("imperative contract transfers", () => {
     expect(result.findings).toContainEqual(
       expect.objectContaining({ functionName: "shadow", severity: "inconclusive", message: expect.stringContaining("shadows the switch local") })
     )
-    await expect(async () => await run(source, "shadow", "init")).rejects.toThrow(ReferenceError)
+    await expect(run(source, "shadow", "init")).rejects.toThrow(ReferenceError)
   })
 
   it("resumes a labeled array iterator and leaves it without doing another step on break", async () => {

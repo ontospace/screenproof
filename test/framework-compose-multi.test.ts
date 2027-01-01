@@ -1,13 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { verifyEffectUi } from "../src/effect/ui-verifier"
 import { effectFrameworkPlugin } from "../src/frameworks/effect/plugin"
-import {
-  verifyEffectSpecWithBayleaf,
-  verifyEffectCommandWithBayleaf,
-  verifyEffectInfiniteWithBayleaf,
-  verifyEffectQueryCacheKeyWithBayleaf,
-  verifyEffectStreamWithBayleaf,
-} from "../src/frameworks/effect/compose"
+import { verifyEffectSpecWithBayleaf } from "../src/frameworks/effect/compose"
 import {
   detectExpoOfflineSyncInput,
   extractExpoDeepLinks,
@@ -17,6 +11,12 @@ import {
 } from "../src/frameworks/expo/compose"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
+import {
+  verifyEffectCommandWithBayleaf,
+  verifyEffectInfiniteWithBayleaf,
+  verifyEffectQueryCacheKeyWithBayleaf,
+  verifyEffectStreamWithBayleaf,
+} from "../src/frameworks/effect/compose"
 
 const GIBBERISH_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\$Is_|\$Heap|!val!|http:cmd\d/
 

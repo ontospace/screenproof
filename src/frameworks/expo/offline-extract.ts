@@ -1,3 +1,4 @@
+import { loadTypeScript } from "../../verify/ast-utils"
 import { forEachChildAsync } from "../../lang/ts/async"
 import { basename, extname } from "node:path"
 import type * as TS from "../../lang/ts"
@@ -5,7 +6,7 @@ import { both } from "../../check/routing/condition"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
 import { cacheValue, identityTest, makeOfflineRuntime, type OfflineRuntime } from "./offline-runtime"
 import type { ExpoOfflineSyncInput, OfflineKey, OfflineObligation, OfflineRollback } from "./offline-model"
-import { importBinding, loadSourceCompiler, sourceImports } from "./source-bindings"
+import { importBinding, sourceImports } from "./source-bindings"
 import { executeStatements, rootArgs, topLevelFunctions } from "./source-flow"
 import { at, empty, field, freshState, keyOf, stringOf, type Datum, type FlowEvent, type FlowState, type FunctionNode, type Outcome } from "./source-values"
 
@@ -394,6 +395,6 @@ const isExported = (ts: typeof TS, statement: TS.Node, fn: FunctionNode): boolea
   ts.isExportAssignment(fn.parent) || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true)
 
 export const detectExpoOfflineSyncInput = async (filePath: string, code: string): Promise<ExpoOfflineSyncInput | undefined> => {
-  const ts = loadSourceCompiler()
+  const ts = await loadTypeScript()
   return ts === undefined ? undefined : await extractOfflineModel(await getOrCreateDataflowProgram(ts, [{ path: filePath, code }]), filePath)
 }

@@ -91,6 +91,12 @@ export const compilerApi = async (): Promise<Loaded> => {
   return loaded
 }
 
+/** Start the compiler and give its package version. */
+export const compilerVersion = async (): Promise<string> => {
+  const [{ default: manifest }] = await Promise.all([import("tsrs/package.json", { with: { type: "json" } }), compilerApi()])
+  return `tsrs v${manifest.version}`
+}
+
 export const closeCompiler = async (): Promise<void> => {
   const current = loaded
   loaded = undefined

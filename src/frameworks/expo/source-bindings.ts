@@ -1,21 +1,7 @@
-import { createRequire } from "node:module"
 import type * as TS from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import { type DataflowProgram } from "../../verify/ts-dataflow"
 import { external, functionNode, type Datum, type FunctionNode } from "./source-values"
-
-let compiler: typeof TS | null | undefined
-
-export const loadSourceCompiler = (): typeof TS | undefined => {
-  if (compiler === undefined) {
-    try {
-      compiler = createRequire(import.meta.url)("typescript") as typeof TS
-    } catch {
-      compiler = null
-    }
-  }
-  return compiler ?? undefined
-}
 
 const moduleSpecifier = (ts: typeof TS, node: TS.Node): string | undefined => {
   let cursor: TS.Node | undefined = node

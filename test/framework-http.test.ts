@@ -164,6 +164,7 @@ app.put("/items/:id", async (req, res) => {
   await db.items.update(req.body)
   res.json({ ok: true })
 })
+import { initTRPC } from "@trpc/server"
 const trpc = initTRPC.create()
 const guardedProcedure = trpc.procedure.use(async opts => { await verifyRpc(); return opts.next() })
 /** @screenproof-auth */ declare function verifyRpc(): Promise<void>

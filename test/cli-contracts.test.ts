@@ -52,6 +52,7 @@ test("contracts verifies a scoped manifest, resolves local aliases, and replays 
     "src/flip flag.ts",
     String.raw`
 import { toggle } from "@model/index"
+import { writeFileSync } from "node:fs"
 writeFileSync(${JSON.stringify(marker)}, "This source was executed")
 
 //@ ensures \result != input

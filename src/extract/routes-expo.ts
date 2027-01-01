@@ -1,7 +1,8 @@
+import { loadTypeScript } from "../verify/ast-utils"
 import { filterAsync, flatMapAsync, mapAsync } from "../lang/ts/async"
 import { always, both, either, negate, type RouteCondition } from "../check/routing/condition"
 import { createFlowRuntime, runRoot } from "../frameworks/expo/source-flow"
-import { declarationValue, exported, loadSourceCompiler, resolveFunction } from "../frameworks/expo/source-bindings"
+import { declarationValue, exported, resolveFunction } from "../frameworks/expo/source-bindings"
 import { field, one, stringOf, truth, type Datum, type FlowRuntime, type FlowState } from "../frameworks/expo/source-values"
 import { getOrCreateDataflowProgram } from "../verify/ts-dataflow"
 import type { ExtractedRouteMeta, ExtractRoutesOptions } from "./routes"
@@ -184,7 +185,7 @@ const routeRedirect = async (runtime: FlowRuntime, route: ExtractedRouteMeta, pa
 
 export const enrichExpoRoutes = async (entries: readonly ExtractedRouteMeta[], options: ExtractRoutesOptions): Promise<readonly ExtractedRouteMeta[]> => {
   if (!entries.some((entry) => entry.expo !== undefined) || options.files === undefined) return entries
-  const ts = options.ts ?? loadSourceCompiler()
+  const ts = options.ts ?? (await loadTypeScript())
   if (ts === undefined) return entries
   const files = options.files.flatMap((file) => {
     const code = file.source ?? file.sourceFile?.text

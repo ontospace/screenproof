@@ -267,7 +267,7 @@ const loadScriptConfig = async (target: string): Promise<unknown> => {
         return await loadTsViaTempFile(target)
       } catch (transpileErr: unknown) {
         const detail = transpileErr instanceof Error ? transpileErr.message : String(transpileErr)
-        throw new Error(`Cannot load TypeScript config ${target}: ${detail}. Use Bun, Node >= 22.18.0, install optional "typescript", or use screenproof.config.json.`)
+        throw new Error(`Cannot load TypeScript config ${target}: ${detail}. Use Bun, Node >= 22.18.0, or screenproof.config.json.`)
       }
     }
     throw err

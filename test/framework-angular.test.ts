@@ -312,7 +312,8 @@ describe("Angular framework plugin", () => {
 
     const fpComputed = await extract(
       "fp-computed.ts",
-      `       @Component({ template: "" })
+      `import { Component, computed, signal } from "@angular/core"
+       @Component({ template: "" })
        class Cal {
          protected readonly _dateAdapter = injectDateAdapter()
          readonly focused = signal(new Date())
@@ -484,6 +485,7 @@ class Mixed {
   test("batched plugin verify runs under WASM backend", async () => {
     const code = `
 import { Component, computed, signal } from "@angular/core"
+import { Observable } from "rxjs"
 @Component({ template: "" })
 class Counter {
   count = signal(0)
