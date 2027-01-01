@@ -120,19 +120,6 @@ export const classifyIdentifierName = (name: string): TaintLabel | undefined => 
   return undefined
 }
 
-/** Parse an explicit `/* @taint ... *\/` annotation comment if present. */
-export const parseTaintAnnotation = (text: string): TaintLabel | undefined => {
-  const match = /@taint\s+(public|internal|auth-token|secret|pii(?::([a-zA-Z0-9_-]+))?)/i.exec(text)
-  if (match === null) return undefined
-  const raw = (match[1] ?? "").toLowerCase()
-  if (raw === "public") return { kind: "public" }
-  if (raw === "internal") return { kind: "internal" }
-  if (raw === "auth-token") return { kind: "auth-token" }
-  if (raw === "secret") return { kind: "secret" }
-  if (raw.startsWith("pii")) return { kind: "pii", tag: match[2] ?? "generic" }
-  return undefined
-}
-
 /** Audited declassifier configuration entry. */
 export interface DeclassifierSpec {
   readonly name: string

@@ -64,12 +64,6 @@ export const isFormValueAccess = (ts: TsModule, node: import("../../lang/ts").No
   return recv.name.text === "target" || recv.name.text === "currentTarget"
 }
 
-/** Concatenate leading comments attached to an AST node. */
-export const collectLeadingComment = (ts: TsModule, sf: import("../../lang/ts").SourceFile, node: import("../../lang/ts").Node): string => {
-  const ranges = ts.getLeadingCommentRanges(sf.text, node.getFullStart()) ?? []
-  return ranges.map((r) => sf.text.slice(r.pos, r.end)).join("\n")
-}
-
 /** Type guard matching function declarations, expressions, arrows, and methods. */
 export const isFunctionNode = (ts: TsModule, node: import("../../lang/ts").Node): node is import("../../lang/ts").FunctionLikeDeclarationBase =>
   ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)

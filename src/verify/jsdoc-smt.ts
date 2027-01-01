@@ -1,5 +1,5 @@
 // Z3 invariant compilation and Bayleaf Dafny CFG disposal verification for JSDoc contracts.
-import { parseSource } from "../lang/ts/client"
+import { parseSource, syntaxErrorsOf } from "../lang/ts/client"
 import { readSmtModel, smtScalarText } from "./smt-output"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { lineOf, unwrapExpr, type TsModule, type TsSourceFile } from "./ast-utils"
@@ -110,9 +110,13 @@ const singleReturnExpr = (ts: TsModule, block: import("../lang/ts").Block): Expr
 const extractReturnExpr = (ts: TsModule, fnNode: FnLike): Expr | undefined =>
   fnNode.body === undefined ? undefined : ts.isBlock(fnNode.body) ? singleReturnExpr(ts, fnNode.body) : fnNode.body
 const parseInvariantPart = async (ts: TsModule, src: string, ctx: InvSortCtx, expected?: "Int" | "Bool"): Promise<string | undefined> => {
-  const stmt = (await parseSource("__inv.ts", `const __v = (${src});`)).statements[0]
+  const file = await parseSource("__inv.ts", `const __v = (${src});`)
+  // The parser recovers from an error, and then the tree holds only a part of the invariant.
+  if (syntaxErrorsOf(file).length > 0 || file.statements.length !== 1) return undefined
+  const stmt = file.statements[0]
   const init = stmt !== undefined && ts.isVariableStatement(stmt) ? stmt.declarationList.declarations[0]?.initializer : undefined
-  return init !== undefined ? exprToSmt(ts, init, ctx, expected) : undefined
+  // An unbalanced parenthesis in the invariant would close the wrapper and change its meaning.
+  return init !== undefined && ts.isParenthesizedExpression(init) ? exprToSmt(ts, init, ctx, expected) : undefined
 }
 const buildInvariantSmt = (ctx: InvSortCtx, preSmt: string | undefined, retSmt: string, postSmt: string): string => {
   const decls = [...ctx.vars.entries()].map(([v, sort]) => `(declare-const ${v} ${sort})`).join("\n")

@@ -55,41 +55,43 @@ export interface JsdocContractReport {
   readonly contracts: readonly JsdocContractInfo[]
 }
 
-const TAG_LINE_PREFIX = "(?:^|\\r?\\n)\\s*(?:\\/\\*\\*|\\*)?\\s*"
-const CUE_RE = /(?:^|\r?\n)\s*(?:\/\*\*|\*)?\s*@screenproof-(?:cleanup|no-destructure|pure|invariant)\b/
-const CLEANUP_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-cleanup\\b`)
-const NO_DESTRUCTURE_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-no-destructure\\b`)
-const PURE_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-pure\\b`)
-const INVARIANT_TAG_RE = new RegExp(`${TAG_LINE_PREFIX}@screenproof-invariant\\s+([^\\r\\n*]+)`, "g")
+const CONTRACT_TAGS = ["screenproof-cleanup", "screenproof-no-destructure", "screenproof-pure", "screenproof-invariant"] as const
+type ContractTag = (typeof CONTRACT_TAGS)[number]
 const CLEANUP_REGISTRARS = new Set(["onUnmounted", "onCleanup", "onDestroy", "ngOnDestroy"])
 const EFFECT_HOOKS = new Set(["useEffect", "useLayoutEffect"])
 const MUTATED_GLOBAL_ROOTS = new Set(["window", "document", "globalThis"])
 const NONDET_CALLS = new Set(["Date.now", "Math.random", "crypto.randomUUID"])
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "&&=", "||=", "??=", "&=", "|=", "^=", "<<=", ">>=", ">>>="])
 
-/** Fast predicate checking whether source text mentions any `@screenproof-*` JSDoc tag. */
-export const hasJsdocContractCue = (code: string): boolean => CUE_RE.test(code)
+/** Fast predicate that is false only when the source text cannot hold a contract tag. The parsed tree decides which tags apply. */
+export const hasJsdocContractCue = (code: string): boolean => CONTRACT_TAGS.some((tag) => code.includes(`@${tag}`))
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const isInsidePkg = (root: string, abs: string): boolean => {
   const rel = relative(root, abs)
   return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel)
 }
-const extractJsdoc = (ts: TsModule, sf: TsSourceFile, node: TsNode): string =>
-  (ts.getLeadingCommentRanges(sf.text, node.pos) ?? [])
-    .filter((r) => sf.text.slice(r.pos, r.pos + 3) === "/**")
-    .map((b) => sf.text.slice(b.pos, b.end))
-    .join("\n")
-const parseInvariants = (comment: string): readonly string[] => [...comment.matchAll(INVARIANT_TAG_RE)].map((m) => (m[1] ?? "").trim()).filter((s) => s.length > 0)
-const parseTags = (comment: string): Omit<JsdocContractInfo, "name" | "sourcePath"> | undefined =>
-  CUE_RE.test(comment)
-    ? {
-        cleanup: CLEANUP_TAG_RE.test(comment),
-        noDestructure: NO_DESTRUCTURE_TAG_RE.test(comment),
-        pure: PURE_TAG_RE.test(comment),
-        invariants: parseInvariants(comment),
+/** True when only the comment delimiter is before the tag on its line. A tag name inside a sentence is not a contract. */
+const startsLine = (sf: TsSourceFile, tag: import("../lang/ts").JSDocTag): boolean => {
+  const line = sf.getLineAndCharacterOfPosition(tag.pos).line
+  return ["", "*", "/**"].includes(sf.text.slice(sf.getPositionOfLineAndCharacter(line, 0), tag.pos).trim())
+}
+const tagName = (tag: import("../lang/ts").JSDocTag): string => tag.tagName.text
+const readTags = (ts: TsModule, sf: TsSourceFile, node: TsNode): Omit<JsdocContractInfo, "name" | "sourcePath"> | undefined => {
+  const tags = (node.jsDoc ?? []).flatMap((doc) => [...(doc.tags ?? [])]).filter((tag) => CONTRACT_TAGS.includes(tagName(tag) as ContractTag) && startsLine(sf, tag))
+  const has = (name: ContractTag): boolean => tags.some((tag) => tagName(tag) === name)
+  return tags.length === 0
+    ? undefined
+    : {
+        cleanup: has("screenproof-cleanup"),
+        noDestructure: has("screenproof-no-destructure"),
+        pure: has("screenproof-pure"),
+        invariants: tags.flatMap((tag) => {
+          const text = tagName(tag) === "screenproof-invariant" ? ts.getTextOfJSDocComment(tag.comment)?.replaceAll("\n", " ").trim() : undefined
+          return text ? [text] : []
+        }),
       }
-    : undefined
+}
 const isExportedOrDeclared = (ts: TsModule, node: TsNode): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DeclareKeyword)
 const optFn = (fnNode: FnLike | undefined): { readonly fnNode?: FnLike } => (fnNode !== undefined ? { fnNode } : {})
@@ -105,11 +107,11 @@ const varDeclEntry = (
   d: import("../lang/ts").VariableDeclaration
 ): CollectedEntry | undefined => (ts.isIdentifier(d.name) ? { info: { name: d.name.text, sourcePath: sf.fileName, ...tags }, ...optFn(extractFnInit(ts, d)) } : undefined)
 const readVarContract = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").VariableStatement): readonly CollectedEntry[] => {
-  const tags = parseTags(extractJsdoc(ts, sf, stmt))
+  const tags = readTags(ts, sf, stmt)
   return tags === undefined ? [] : stmt.declarationList.declarations.map((d) => varDeclEntry(ts, sf, tags, d)).filter((e): e is CollectedEntry => e !== undefined)
 }
 const readFnContract = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").FunctionDeclaration): readonly CollectedEntry[] => {
-  const tags = stmt.name !== undefined ? parseTags(extractJsdoc(ts, sf, stmt)) : undefined
+  const tags = stmt.name !== undefined ? readTags(ts, sf, stmt) : undefined
   return tags !== undefined && stmt.name !== undefined ? [{ info: { name: stmt.name.text, sourcePath: sf.fileName, ...tags }, fnNode: stmt }] : []
 }
 const readStmtContracts = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").Statement): readonly CollectedEntry[] => {

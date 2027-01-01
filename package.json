@@ -180,6 +180,7 @@
     "test": "bun test test",
     "pack:check": "bun scripts/pack-check.ts",
     "check:solver": "bun scripts/check-solver.ts",
+    "check:parsers": "bun scripts/check-custom-parsers.ts",
     "check:docs": "bun scripts/check-docs.ts",
     "check:full": "bun scripts/check.ts"
   },

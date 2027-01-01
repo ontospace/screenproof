@@ -4,6 +4,7 @@ import { readSmtString } from "../smt-output"
 import { unwrapExpr } from "../ast-utils"
 import type { VcCache } from "../cache"
 import type { SmtRunResult } from "../smt"
+import { regexTestClause } from "./regex-smt"
 
 export { lineOf } from "../ast-utils"
 export { isNumericExpr, isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerInit, isSafeIndexExpr } from "./safe-types"
@@ -182,8 +183,8 @@ export const collectHasOwnPairs = (ts: TsModule, sf: import("../../lang/ts").Sou
   }
 }
 
-/** Escape double quotes as `""` for SMT-LIB2 string literals. */
-export const escapeSmtString = (s: string): string => s.replace(/"/g, '""')
+/** Escape a value for an SMT-LIB2 string literal. A raw backslash could start a `\\u{...}` escape. */
+export const escapeSmtString = (s: string): string => s.replaceAll('"', '""').replaceAll("\\", "\\u{5c}")
 
 /** Emit an SMT-LIB2 query checking whether `excluded` and optional string guard clauses block all dangerous prototype keys. */
 export const buildGuardSmt2 = (excluded: ReadonlySet<string>, extraClauses: readonly string[] = []): string => {
@@ -200,125 +201,6 @@ export const buildGuardSmt2 = (excluded: ReadonlySet<string>, extraClauses: read
   ].join("\n")
 }
 
-const WORD_RE = `(re.union (re.range "a" "z") (re.range "A" "Z") (re.range "0" "9") (str.to_re "_"))`
-const reEscMap: Readonly<Record<string, string>> = { d: `(re.range "0" "9")`, w: WORD_RE, s: `(re.union (str.to_re " ") (str.to_re "\\t"))` }
-const reEsc = (esc: string): string => reEscMap[esc] ?? `(str.to_re "${escapeSmtString(esc)}")`
-const reEscStep = (pat: string, i: number): readonly [string, number] => [reEsc(pat[i + 1]!), i + 2]
-const reRangeStep = (pat: string, i: number): readonly [string, number] => [`(re.range "${escapeSmtString(pat[i]!)}" "${escapeSmtString(pat[i + 2]!)}")`, i + 3]
-const reCharStep = (pat: string, i: number, end: number): readonly [string, number] => {
-  if (i + 1 < end && pat[i] === "\\") return reEscStep(pat, i)
-  return i + 2 < end && pat[i + 1] === "-" ? reRangeStep(pat, i) : [`(str.to_re "${escapeSmtString(pat[i]!)}")`, i + 1]
-}
-const bracketEndOf = (pat: string, idx: number): number => {
-  const end = pat.indexOf("]", idx + 1)
-  return pat[idx + 1] === "^" ? -1 : end
-}
-const reJoinUnion = (items: readonly string[]): string | undefined => (items.length === 0 ? undefined : items.length === 1 ? items[0] : `(re.union ${items.join(" ")})`)
-const reBracketAtom = (pat: string, idx: number): { readonly re: string; readonly next: number } | undefined => {
-  const end = bracketEndOf(pat, idx)
-  if (end < 0) return undefined
-  const items: string[] = []
-  for (let i = idx + 1; i < end;) {
-    const [re, next] = reCharStep(pat, i, end)
-    items.push(re)
-    i = next
-  }
-  const re = reJoinUnion(items)
-  return re === undefined ? undefined : { re, next: end + 1 }
-}
-const groupDepthDelta = (ch: string | undefined): number => (ch === "(" ? 1 : ch === ")" ? -1 : 0)
-const groupStep = (pat: string, j: number, st: { depth: number }): number => {
-  if (pat[j] === "\\") return j + 2
-  st.depth += groupDepthDelta(pat[j])
-  return j + 1
-}
-const findGroupEnd = (pat: string, start: number): number => {
-  const st = { depth: 1 }
-  let j = start
-  while (j < pat.length && st.depth > 0) j = groupStep(pat, j, st)
-  return st.depth === 0 ? j : -1
-}
-const groupInnerStart = (pat: string, idx: number): number => (pat.slice(idx, idx + 3) === "(?:" ? idx + 3 : idx + 1)
-const reGroupAtom = (pat: string, idx: number): { readonly re: string; readonly next: number } | undefined => {
-  const start = groupInnerStart(pat, idx),
-    end = findGroupEnd(pat, start)
-  const inner = end > start ? compileRegexToSmtRe(pat.slice(start, end - 1)) : undefined
-  return inner === undefined ? undefined : { re: inner, next: end }
-}
-const reEscapeAtom = (pat: string, idx: number): { readonly re: string; readonly next: number } | undefined =>
-  pat[idx + 1] === undefined ? undefined : { re: reEsc(pat[idx + 1]!), next: idx + 2 }
-const reAtomDispatch: Readonly<Record<string, (pat: string, idx: number) => { readonly re: string; readonly next: number } | undefined>> = {
-  "\\": reEscapeAtom,
-  "[": reBracketAtom,
-  "(": reGroupAtom,
-}
-const regexAtomToSmtRe = (pat: string, idx: number): { readonly re: string; readonly next: number } | undefined => {
-  const ch = pat[idx]
-  if (ch === undefined || ".*+?|)".includes(ch)) return undefined
-  const fn = reAtomDispatch[ch]
-  return fn !== undefined ? fn(pat, idx) : { re: `(str.to_re "${escapeSmtString(ch)}")`, next: idx + 1 }
-}
-const RE_QUANTS: Readonly<Record<string, string>> = { "+": "re.+", "*": "re.*", "?": "re.opt" }
-const wrapReQuant = (re: string, q: string | undefined): readonly [string, number] => {
-  const op = q !== undefined ? RE_QUANTS[q] : undefined
-  return op !== undefined ? [`(${op} ${re})`, 1] : [re, 0]
-}
-const joinReSeq = (parts: readonly string[]): string => (parts.length === 0 ? `(str.to_re "")` : parts.length === 1 ? parts[0]! : `(re.++ ${parts.join(" ")})`)
-const compileRegexBranchToSmtRe = (branch: string): string | undefined => {
-  const parts: string[] = []
-  for (let i = 0; i < branch.length;) {
-    const atom = regexAtomToSmtRe(branch, i)
-    if (atom === undefined) return undefined
-    const [re, adv] = wrapReQuant(atom.re, branch[atom.next])
-    parts.push(re)
-    i = atom.next + adv
-  }
-  return joinReSeq(parts)
-}
-const skipBracketEnd = (pat: string, i: number): number => {
-  const end = pat.indexOf("]", i + 1)
-  return end < 0 ? pat.length : end
-}
-const scanPipeStep = (pat: string, i: number, st: { depth: number; start: number; out: string[] }): void => {
-  if (pat[i] === "|" && st.depth === 0) {
-    st.out.push(pat.slice(st.start, i))
-    st.start = i + 1
-  } else st.depth += groupDepthDelta(pat[i])
-}
-const scanTopBranchStep = (pat: string, i: number, st: { depth: number; start: number; out: string[] }): number => {
-  if (pat[i] === "\\") return i + 1
-  if (pat[i] === "[") return skipBracketEnd(pat, i)
-  scanPipeStep(pat, i, st)
-  return i
-}
-const splitTopBranches = (pat: string): string[] => {
-  const st = { depth: 0, start: 0, out: [] as string[] }
-  let i = 0
-  while (i < pat.length) i = scanTopBranchStep(pat, i, st) + 1
-  return [...st.out, pat.slice(st.start)]
-}
-export const compileRegexToSmtRe = (pattern: string): string | undefined => {
-  const compiled = splitTopBranches(pattern).map(compileRegexBranchToSmtRe)
-  if (compiled.some((c) => c === undefined)) return undefined
-  return compiled.length === 1 ? compiled[0]! : `(re.union ${compiled.join(" ")})`
-}
-const regexBodyOf = (text: string): string | undefined => {
-  const slash = text.lastIndexOf("/")
-  return slash > 0 && !text.slice(slash + 1).includes("i") ? text.slice(1, slash) : undefined
-}
-const anchorWrap = (core: string, sA: boolean, eA: boolean): string => `(re.++ ${sA ? "" : "re.all "}${core}${eA ? "" : " re.all"})`
-const anchorRe = (core: string, sA: boolean, eA: boolean): string => (sA && eA ? core : anchorWrap(core, sA, eA))
-const isEndAnchored = (raw: string): boolean => raw.endsWith("$") && !raw.endsWith("\\$")
-const formatAnchoredRe = (raw: string): string | undefined => {
-  const sA = raw.startsWith("^"),
-    eA = isEndAnchored(raw)
-  const core = compileRegexToSmtRe(raw.slice(sA ? 1 : 0, eA ? -1 : undefined))
-  return core === undefined ? undefined : `(str.in_re k ${anchorRe(core, sA, eA)})`
-}
-const regexLiteralToSmtMatch = (ts: TsModule, expr: import("../../lang/ts").Expression): string | undefined => {
-  const raw = ts.isRegularExpressionLiteral(expr) ? regexBodyOf(expr.text) : undefined
-  return raw === undefined ? undefined : formatAnchoredRe(raw)
-}
 const lenCmpSmt = (ts: TsModule, op: import("../../lang/ts").SyntaxKind, num: number, neg: boolean): string | undefined => {
   const m: Partial<Record<import("../../lang/ts").SyntaxKind, readonly [string, string]>> = {
     [ts.SyntaxKind.LessThanToken]: ["<", ">="],
@@ -354,7 +236,7 @@ const testCallClause = (
   neg: boolean
 ): readonly [string, string] | undefined => {
   if (arg0 === undefined) return undefined
-  const m = regexLiteralToSmtMatch(ts, recv)
+  const m = ts.isRegularExpressionLiteral(recv) ? regexTestClause(recv.text) : undefined
   return m === undefined ? undefined : [getExprKeyText(ts, sf, arg0), wrapNeg(m, neg)]
 }
 const strPredCallClause = (

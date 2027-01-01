@@ -1,4 +1,5 @@
 // Cleanup CFG lowering, Dafny method emission, symbolic evaluation, and counterexample formatting for JSDoc contracts.
+import { readCounterexampleBindings } from "./counterexample-bindings"
 import { lineOf, unwrapExpr, type TsModule, type TsNode, type TsStatement } from "./ast-utils"
 
 type Expr = import("../lang/ts").Expression
@@ -277,11 +278,8 @@ export const formatCleanupCounterexample = (ob: CleanupObligation, cfg: CleanupC
   if (ob.kind === "discarded") return `Return value of "${ob.fnName}()" is discarded, so its disposer can never be called.`
   const handle = ob.handleName ?? ob.fnName
   if (rawCe !== undefined) {
-    const assigns = new Map<string, boolean>()
-    for (const m of rawCe.matchAll(/\b(b\d+)\s*=\s*(true|false)\b/g)) {
-      if (m[1] !== undefined) assigns.set(m[1], m[2] === "true")
-    }
-    const parts = cfg.branches.filter((b) => assigns.has(b.varName)).map((b) => `"${b.cond}" (line ${b.line}) is ${assigns.get(b.varName) ? "true" : "false"}`)
+    const values = readCounterexampleBindings(rawCe)
+    const parts = cfg.branches.filter((b) => ["true", "false"].includes(values.get(b.varName) ?? "")).map((b) => `"${b.cond}" (line ${b.line}) is ${values.get(b.varName)}`)
     if (parts.length > 0) return `When ${parts.join(" and ")}, "${handle}" is not disposed before the function exits.`
   }
   const sim = evalCleanupCfg(cfg)

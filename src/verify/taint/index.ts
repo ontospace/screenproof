@@ -2,6 +2,7 @@
 import { mapAsync } from "../../lang/ts/async"
 import { isTypeOnlyImport } from "../../lang/ts/compat"
 import { getCachedAst, loadTypeScript } from "../ast-utils"
+import { readTaintAnnotation } from "./annotation"
 import {
   DEFAULT_DECLASSIFIERS,
   DEFAULT_SINK_MAX_RANK,
@@ -12,7 +13,6 @@ import {
   joinTaint,
   matchDeclassifier,
   maxTaintRank,
-  parseTaintAnnotation,
   taintSetsEqual,
   type TaintLabel,
   type TaintSet,
@@ -21,7 +21,6 @@ import {
 import {
   calleeName,
   collectBindingNames,
-  collectLeadingComment,
   detectSink,
   getLine,
   hasInlineDeclassifyComment,
@@ -173,9 +172,10 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       for (const bp of fnRec.boundParams) {
         paramOrigins.set(bp.localName, new Set([bp.paramIndex]))
         const pNode = fnRec.node.parameters[bp.paramIndex]
-        const ann = pNode !== undefined ? parseTaintAnnotation(collectLeadingComment(ts, sf, pNode)) : undefined
-        const inferred = ann ?? labelFromName(bp.localName) ?? labelFromName(bp.sourceName)
-        if (inferred !== undefined) varEnv.set(bp.localName, [inferred])
+        const ann = pNode !== undefined ? readTaintAnnotation(ts, sf, pNode) : undefined
+        const named = ann === undefined ? (labelFromName(bp.localName) ?? labelFromName(bp.sourceName)) : undefined
+        const inferred = ann ?? (named === undefined ? undefined : [named])
+        if (inferred !== undefined) varEnv.set(bp.localName, joinTaint(PUBLIC_TAINT, inferred))
       }
     }
 
@@ -340,10 +340,10 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
       if (node !== rootNode && isFunctionNode(ts, node)) return
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
         const res = evalExpr(node.initializer)
-        const ann = parseTaintAnnotation(collectLeadingComment(ts, sf, node.parent))
+        const ann = readTaintAnnotation(ts, sf, node.parent)
         const nameLbl = res.declassified === true ? undefined : labelFromName(node.name.text)
         const prev = varEnv.get(node.name.text) ?? PUBLIC_TAINT
-        let next = ann !== undefined ? joinTaint(res.taint, [ann]) : res.taint
+        let next = ann !== undefined ? joinTaint(res.taint, ann) : res.taint
         if (nameLbl !== undefined) next = joinTaint(next, [nameLbl])
         varEnv.set(node.name.text, joinTaint(prev, next))
         if (res.params.size > 0) paramOrigins.set(node.name.text, res.params)

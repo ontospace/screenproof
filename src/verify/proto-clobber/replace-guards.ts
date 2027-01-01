@@ -1,49 +1,26 @@
 import { unwrapExpr } from "../ast-utils"
-import { type TsModule, escapeSmtString, compileRegexToSmtRe, isStrLitNode } from "./guards"
+import { type TsModule, escapeSmtString, isStrLitNode } from "./guards"
+import { regexRemovalClause } from "./regex-smt"
 
-export const replaceAllGuard = (ts: TsModule, pat: import("../../lang/ts").Expression, repText: string): string | undefined =>
-  isStrLitNode(ts, pat) && pat.text.length > 0 && !repText.includes(pat.text) ? `(not (str.contains k "${escapeSmtString(pat.text)}"))` : undefined
-
-export const isNegatedClassBody = (body: string): boolean => body.startsWith("[^") && body.endsWith("]")
-
-export const isGlobalCaseSensitive = (flags: string): boolean => flags.includes("g") && !flags.includes("i")
-
-export const negatedGlobalClass = (text: string): string | undefined => {
-  const slash = text.lastIndexOf("/")
-  if (slash <= 0) return undefined
-  const body = text.slice(1, slash)
-  return isGlobalCaseSensitive(text.slice(slash + 1)) && isNegatedClassBody(body) ? `[${body.slice(2)}` : undefined
+/** True when no occurrence of `pattern` can be in the result. Text on both sides of a removed match can join to a new occurrence. */
+const removesEvery = (pattern: string, replacement: string): boolean => {
+  if (pattern.length === 0 || replacement.includes("$")) return false
+  const shared = pattern.split("").some((unit) => replacement.includes(unit))
+  return !shared && (pattern.length === 1 || replacement.length > 0)
 }
 
-export const isEmptyRegexLit = (ts: TsModule, pat: import("../../lang/ts").Expression, repText: string): pat is import("../../lang/ts").RegularExpressionLiteral =>
-  repText.length === 0 && ts.isRegularExpressionLiteral(pat)
-
-export const replaceRegexGuard = (ts: TsModule, pat: import("../../lang/ts").Expression, repText: string): string | undefined => {
-  const cls = isEmptyRegexLit(ts, pat, repText) ? negatedGlobalClass(pat.text) : undefined
-  const inner = cls !== undefined ? compileRegexToSmtRe(cls) : undefined
-  return inner === undefined ? undefined : `(str.in_re k (re.* ${inner}))`
-}
-
-export const isReplaceMethod = (m: string): boolean => m === "replace" || m === "replaceAll"
-
-export const isNonEmptyStrLit = (ts: TsModule, e: import("../../lang/ts").Expression | undefined): e is import("../../lang/ts").StringLiteralLike => isStrLitNode(ts, e)
-
-export const isValidReplaceArgs = (
-  ts: TsModule,
-  m: string,
-  pat: import("../../lang/ts").Expression | undefined,
-  rep: import("../../lang/ts").Expression | undefined
-): rep is import("../../lang/ts").StringLiteralLike => isReplaceMethod(m) && pat !== undefined && isNonEmptyStrLit(ts, rep)
-
-export const extractReplaceFromCall = (ts: TsModule, expr: import("../../lang/ts").CallExpression): string | undefined => {
-  const m = ts.isPropertyAccessExpression(expr.expression) ? expr.expression.name.text : ""
-  const pat = expr.arguments[0],
-    rep = expr.arguments[1]
-  return !isValidReplaceArgs(ts, m, pat, rep) ? undefined : m === "replaceAll" ? replaceAllGuard(ts, pat!, rep.text) : replaceRegexGuard(ts, pat!, rep.text)
+const replaceClause = (ts: TsModule, method: string, pattern: import("../../lang/ts").Expression, replacement: string): string | undefined => {
+  if (ts.isRegularExpressionLiteral(pattern)) return replacement.length === 0 ? regexRemovalClause(pattern.text) : undefined
+  return method === "replaceAll" && isStrLitNode(ts, pattern) && removesEvery(pattern.text, replacement) ? `(not (str.contains k "${escapeSmtString(pattern.text)}"))` : undefined
 }
 
 /** Extract sound SMT-LIB2 string guard clauses produced by a `.replace(...)` / `.replaceAll(...)` initializer. */
 export const extractReplaceGuardClause = (ts: TsModule, rawExpr: import("../../lang/ts").Expression): string | undefined => {
   const expr = unwrapExpr(ts, rawExpr)
-  return ts.isCallExpression(expr) ? extractReplaceFromCall(ts, expr) : undefined
+  if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) return undefined
+  const method = expr.expression.name.text
+  const [pattern, replacement] = expr.arguments
+  return (method === "replace" || method === "replaceAll") && pattern !== undefined && isStrLitNode(ts, replacement)
+    ? replaceClause(ts, method, pattern, replacement.text)
+    : undefined
 }
