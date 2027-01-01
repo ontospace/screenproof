@@ -1,4 +1,5 @@
-import { readFloatBindings, readSmtConstantForms } from "../float-bindings"
+import { readFloatBindings } from "../float-bindings"
+import { readSmtModel, smtInteger } from "../smt-output"
 import { childrenOf } from "./ir-children"
 import { collectExprsFromStmts } from "./lower-soundness"
 import type { Scalar } from "./fp-inputs"
@@ -20,11 +21,10 @@ export const floatModel = (model: string | undefined): ReadonlyMap<string, Scala
   for (const [name, value] of readFpTextBindings(source, "fpv_")) bindings.set("fpv_" + name, value)
   // Realization budget only. A length outside it remains an abstract
   // candidate until a real JavaScript replay can confirm the violation.
-  for (const [suffix, sort, form] of readSmtConstantForms(source, "fpl_")) {
-    const name = "fpv_" + suffix
-    if (sort !== "Int" || bindings.has(name) || !/^\d+$/.test(form)) continue
-    const length = Number(form)
-    if (length <= 65_536) bindings.set(name, "\0".repeat(length))
+  for (const [constant, { value }] of readSmtModel(source) ?? []) {
+    const name = "fpv_" + constant.slice(4)
+    const length = constant.startsWith("fpl_") && !bindings.has(name) ? smtInteger(value) : undefined
+    if (length !== undefined && length >= 0n && length <= 65_536n) bindings.set(name, "\0".repeat(Number(length)))
   }
   return bindings
 }
