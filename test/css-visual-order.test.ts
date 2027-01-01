@@ -231,6 +231,36 @@ describe("paired direction and media-settlement proofs", () => {
     expect(near.proved).toEqual([])
   })
 
+  test("resolves local JSX image dimensions and respects spread order when reserving space", async () => {
+    const check = (attributes: string) =>
+      audit(cls, {
+        "hero.svg": image,
+        "view.tsx": `const picture = { width: 160, height: 100, alt: "Illustration" }
+          const noHeight = { width: 160, alt: "Illustration" }
+          export const Images = () => <>
+            <img id="hero" src="./hero.svg" style={{display: "block"}} ${attributes} />
+            <div id="next" style={{height: 24, width: 120, background: "black"}} />
+          </>`,
+      })
+    for (const attributes of ['width={160} height={100} alt="Illustration"', "{...picture}", "height={undefined} {...picture}"]) {
+      const stable = await check(attributes)
+      expect(stable.findings).toEqual([])
+      expect(stable.proved).toEqual([expect.objectContaining({ ruleId: cls, subject: "view.tsx:4 (#hero)", level: "interval-proved" })])
+    }
+    for (const attributes of ["{...noHeight}", "{...picture} height={undefined}"]) {
+      const moved = await check(attributes)
+      expect(moved.proved).toEqual([])
+      expect(moved.findings).toEqual([expect.objectContaining({ code: cls, severity: "error", location: "view.tsx:5 (#next)", level: "interval-proved" })])
+      // At the spread width of 160px, the 80×50 SVG occupies 100px of height once loaded.
+      expect(JSON.parse(moved.findings[0]!.counterexample!)).toMatchObject({
+        media: [{ target: "#hero", url: "./hero.svg", size: { width: 80, height: 50 } }],
+        neighbor: "#next",
+        before: { y: "8" },
+        after: { y: "108" },
+      })
+    }
+  })
+
   test("pairs inline JSX media with the actual mounted sibling and reads only enumerated local assets", async () => {
     const file = `export const View = () => <main><img id="hero" src="./hero.svg" style={{display:'block', width:80}}/><div id="next" style={{height:24,width:120,background:'black'}}/></main>`
     const files = { "view.tsx": file, "hero.svg": image }
