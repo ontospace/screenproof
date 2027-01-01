@@ -2,6 +2,7 @@
 import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasDbImportCue, type DbObligation } from "./extract"
+import { bindPrismaProvider } from "./sql-dialect"
 
 const isDbFileInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasDbImportCue(f.code)
 
@@ -58,7 +59,8 @@ const collectDbObligations = (
   ctx: FrameworkVerifyContext,
   ts: typeof import("typescript"),
   extractCode: typeof import("./extract").extractDbObligationsFromCodeFile,
-  createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
+  createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram,
+  prismaProvider: string | undefined
 ): DbObligation[] => {
   const out: DbObligation[] = []
   const inScope = ctx.codeFiles.filter((file) => isDbFileInScope(file, ctx.onlyFiles))
@@ -67,10 +69,19 @@ const collectDbObligations = (
     ts,
     ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
   )
+  bindPrismaProvider(prog, prismaProvider)
   for (const f of inScope) {
     out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile, prog))
   }
   return out
+}
+
+/** The datasource provider of a valid schema, or undefined when no schema decides it. */
+const prismaProviderOf = async (ctx: FrameworkVerifyContext): Promise<string | undefined> => {
+  if (!ctx.codeFiles.some((file) => isDbFileInScope(file, ctx.onlyFiles) && file.code.includes("@prisma/client"))) return undefined
+  const { loadPrismaSchemaFromContext } = await import("../prisma/schema")
+  const load = await loadPrismaSchemaFromContext(ctx)
+  return load.status === "valid" ? load.schema.provider : undefined
 }
 
 const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
@@ -79,8 +90,12 @@ const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOut
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
   const { extractDbObligationsFromCodeFile } = await import("./extract")
+  const { loadSqlParser } = await import("../../lang/sql/parser")
   const { createDataflowProgram } = await import("../../verify/ts-dataflow")
-  const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile, createDataflowProgram).filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true)
+  if (ctx.codeFiles.some((file) => isDbFileInScope(file, ctx.onlyFiles))) await loadSqlParser()
+  const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile, createDataflowProgram, await prismaProviderOf(ctx)).filter(
+    (ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true
+  )
   if (obligations.length === 0) return emptyVerifyOutput()
   if (ctx.skipSmt === true)
     return {

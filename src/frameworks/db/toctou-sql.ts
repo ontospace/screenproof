@@ -1,6 +1,8 @@
-// SQL comment/literal stripping, placeholder normalization, SQL call extraction, and isolation-option helpers.
+// SQL call extraction from TypeScript, the lowered operation of each call, and isolation-option helpers.
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { constInitializer } from "./source-identity"
+import type { SqlDialect } from "./sql-dialect"
+import { lowerSql, type SqlLowering, type SqlText } from "./sql-ir"
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode } from "../../verify/ast-utils"
 
 export const isStrLit = (ts: TsModule, n: TsNode): n is import("typescript").StringLiteralLike => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)
@@ -11,24 +13,14 @@ export const calleeName = (ts: TsModule, call: import("typescript").CallExpressi
   return ts.isPropertyAccessExpression(c) ? c.name.text : undefined
 }
 
-export interface SqlCall {
-  readonly sql: string
+export interface SqlCall extends SqlText {
   readonly params: readonly (TsExpression | undefined)[]
   readonly node: TsNode
   readonly isFragment: boolean
 }
 
-const SQL_COMMENT_TOK_RE = /'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\r\n]*|\/\*|\*\//g
-const SQL_LIT_RE = /'(?:''|[^'])*'|"(?:""|[^"])*"/g
 const SQL_METHODS = new Set(["query", "execute", "sql", "raw", "$queryRaw", "$executeRaw", "$queryRawUnsafe", "$executeRawUnsafe"])
 const SQL_TAG_RE = /^(?:sql|raw|\$queryRaw|\$executeRaw)$/i
-const ROW_LOCK_RE = /\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b/i
-export const SQL_FROM_RE = /\bFROM\s+["'`]?([a-zA-Z_][\w.]*)["'`]?/i
-export const SQL_UPDATE_RE = /\bUPDATE\s+["'`]?([a-zA-Z_][\w.]*)["'`]?/i
-export const SQL_DELETE_RE = /\bDELETE\s+FROM\s+["'`]?([a-zA-Z_][\w.]*)["'`]?/i
-export const SET_SERIALIZABLE_SQL_RE = /\bSET\s+(?:LOCAL\s+)?TRANSACTION\s+ISOLATION\s+LEVEL\s+SERIALIZABLE\b/i
-export const BEGIN_SQL_RE = /\bBEGIN(?:\s+(?:TRANSACTION|WORK))?\b/i
-export const END_TX_SQL_RE = /\b(?:COMMIT|ROLLBACK)(?:\s+(?:TRANSACTION|WORK))?\b/i
 export const SQL_METHOD_NAMES: ReadonlySet<string> = SQL_METHODS
 
 export const isFnNode = (ts: TsModule, n: TsNode): n is import("typescript").FunctionLikeDeclaration =>
@@ -100,33 +92,6 @@ export const resolveConstExpr = (ts: TsModule, expr: TsExpression, scope: TsNode
   return prop !== undefined ? resolveConstExpr(ts, prop, scope, seen) : cur
 }
 
-/** Strip SQL `-- ...` line comments and nested `/* ... *\/` block comments while preserving quoted literals. */
-export const stripSqlComments = (sql: string): string => {
-  let out = ""
-  let pos = 0
-  let depth = 0
-  for (const m of sql.matchAll(SQL_COMMENT_TOK_RE)) {
-    if (depth === 0) out += sql.slice(pos, m.index)
-    pos = (m.index ?? 0) + m[0].length
-    if (m[0] === "/*") depth += 1
-    else if (m[0] === "*/" && depth > 0) depth -= 1
-    else if (depth === 0) out += m[0][0] === "'" || m[0][0] === '"' ? m[0] : " "
-  }
-  return depth === 0 ? out + sql.slice(pos) : `${out} `
-}
-
-/** Replace quoted SQL string/identifier literals with empty quotes so keywords inside literals cannot match. */
-export const stripSqlLiterals = (sql: string): string => sql.replace(SQL_LIT_RE, (m) => (m[0] === '"' ? '""' : "''"))
-
-/** Strip SQL comments and quoted literals before clause or keyword scanning. */
-export const sanitizeSqlForScan = (sql: string): string => stripSqlLiterals(stripSqlComments(sql))
-
-/** Normalize unquoted `?` placeholders to sequential `$1`, `$2`, ... markers after comment stripping. */
-export const normSqlQ = (sql: string): string => {
-  let idx = 0
-  return sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|\?/g, (m) => (m === "?" ? `$${++idx}` : m))
-}
-
 const isSqlTag = (ts: TsModule, tag: TsExpression): boolean => {
   const u = unwrapConst(ts, tag)
   if (ts.isIdentifier(u)) return SQL_TAG_RE.test(u.text) || /sql$/i.test(u.text)
@@ -153,13 +118,14 @@ const tplSqlCall = (t: import("typescript").TemplateLiteral, node: TsNode, isFra
   "head" in t
     ? {
         sql: `${t.head.text}${t.templateSpans.map((s, i) => `$${i + 1}${s.literal.text}`).join("")}`,
+        holes: t.templateSpans.length,
         params: t.templateSpans.map((s) => s.expression),
         node,
         isFragment,
       }
     : { sql: t.text, params: [], node, isFragment }
 
-/** Extract all SQL calls and SQL tagged templates inside a local AST subtree with comments stripped first. */
+/** Extract all SQL calls and SQL tagged templates inside a local AST subtree. */
 export const extractSqlCalls = (ts: TsModule, root: TsNode): readonly SqlCall[] => {
   const out: SqlCall[] = []
   walkLocal(ts, root, (n) => {
@@ -176,15 +142,23 @@ export const extractSqlCalls = (ts: TsModule, root: TsNode): readonly SqlCall[] 
   return out
 }
 
-export const extractSql = (ts: TsModule, root: TsNode): string =>
-  extractSqlCalls(ts, root)
-    .map((c) => c.sql)
-    .join("\n")
+export interface SqlOperation {
+  readonly call: SqlCall
+  readonly lowering: SqlLowering
+}
 
-export const hasRowLockSql = (sql: string): boolean => ROW_LOCK_RE.test(sanitizeSqlForScan(sql))
-export const hasBeginSql = (sql: string): boolean => BEGIN_SQL_RE.test(sanitizeSqlForScan(sql))
-export const hasEndTxSql = (sql: string): boolean => END_TX_SQL_RE.test(sanitizeSqlForScan(sql))
-export const hasSetSerializableSql = (sql: string): boolean => SET_SERIALIZABLE_SQL_RE.test(sanitizeSqlForScan(sql))
+/**
+ * The SQL operations that `node` itself performs. Expression fragments are operands of another statement. A rejected
+ * fragment counts only when `node` is an SQL call, because an ORM clause such as `orderBy` also takes partial text.
+ */
+export const sqlOperationsOf = (ts: TsModule, node: TsNode, dialect: SqlDialect): readonly SqlOperation[] => {
+  const direct = ts.isCallExpression(node) && SQL_METHODS.has(calleeName(ts, node) ?? "")
+  return extractSqlCalls(ts, node)
+    .filter((call) => call.node === node || ts.isTaggedTemplateExpression(call.node))
+    .map((item) => ({ ...item, dialect }))
+    .map((call) => ({ call, lowering: lowerSql(call) }))
+    .filter(({ call, lowering }) => lowering.status !== "fragment" && (lowering.status !== "unparsed" || direct || call.node === node))
+}
 
 export const isSerializableOptsExpr = (ts: TsModule, expr: TsExpression, scope: TsNode, prog?: DataflowProgram): boolean => {
   const resolve = (raw: TsExpression, visited = new Set<TsExpression>()): TsExpression => {

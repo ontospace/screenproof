@@ -1,8 +1,9 @@
 // Regression tests for DB TOCTOU const-bound compares, N-hop throwing helpers, ToctouFacts, and R4 P0-4/P2-5 hardening.
-import { describe, expect, test } from "bun:test"
+import { beforeAll, describe, expect, test } from "bun:test"
 import ts from "typescript"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { findToctouMatch } from "../src/frameworks/db/toctou-extract"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
 const parseFn = (name: string, code: string): { readonly sf: ts.SourceFile; readonly fn: ts.FunctionDeclaration } => {
   const sf = ts.createSourceFile(`${name}.ts`, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
@@ -12,6 +13,8 @@ const parseFn = (name: string, code: string): { readonly sf: ts.SourceFile; read
 }
 
 const isCtrl = () => false
+
+beforeAll(loadSqlParser)
 
 describe("DB TOCTOU extraction (meta3 k1..k7 + R4 P0-4/P2-5)", () => {
   test("k1: resolves const boolean guard holding field-to-field comparison", () => {
@@ -160,6 +163,8 @@ export async function spend(prisma: PrismaClient, userId: string, amount: number
     const mc3 = findToctouMatch(ts, lockInTx.sf, lockInTx.fn, isCtrl)
     expect(mc3?.guardMode).toBe("RowLockForUpdate")
     expect(mc3?.facts.hasRowLockSqlLiteral).toBe(true)
+    // The client is `any`. SQLite has no row locks, so the lock cannot support a proof.
+    expect(mc3?.unmodeled.join()).toContain("row lock FOR UPDATE can have another meaning in the unresolved client dialect")
 
     const casBad = parseFn(
       "c4",

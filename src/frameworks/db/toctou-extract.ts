@@ -13,10 +13,11 @@ import {
   type ToctouCmpOp,
   type WriteHit,
 } from "./toctou-classify"
-import { parseSqlStatement, type SqlComparison } from "./sql-ir"
+import type { SqlComparison } from "./sql-ir"
 import { isPooledReceiver, nodeKey, stableAccess } from "./source-identity"
 import { compare, identityOfReceiver, lowerReadWhere, lowerRowUpdate, rowTerm, UnmodeledRow, type RelationalSpend, type RowPredicate } from "./toctou-relational"
-import { extractSqlCalls, isSerializableOptsExpr } from "./toctou-sql"
+import { dialectOf, rowLockConflict } from "./sql-dialect"
+import { isSerializableOptsExpr, sqlOperationsOf } from "./toctou-sql"
 import { extractWhereGuard, extractWrite, hasOptimisticCas, type ToctouOperand, type ToctouWhereGuard, type ToctouWriteOp, type WriteFactCtx } from "./toctou-write"
 import { calleeName } from "./webhook-cfg"
 import { comparisonCandidates, lowerRouteGuard, routesToWrite } from "./toctou-paths"
@@ -45,7 +46,8 @@ export interface ToctouMatch {
   /** Unmodeled CFG constructs on the read -> check -> write path; non-empty means the verdict must be inconclusive. */
   readonly unmodeled: readonly string[]
 }
-type TxState = { readonly epoch?: number; readonly ser: boolean }
+/** `conflict` names a transaction command whose meaning depends on an unconfirmed dialect. */
+type TxState = { readonly epoch?: number; readonly ser: boolean; readonly conflict?: string }
 
 const TX_WRAP_NAMES = new Set(["transaction", "$transaction"])
 const TX_START_NAMES = new Set(["startTransaction", "beginTransaction"])
@@ -80,6 +82,11 @@ const txWrap = (an: ToctouAnalysis, fn: FnDecl, receiver: string | undefined): T
   return { epoch: p.getStart(), ser: p.arguments.slice(1).some((a) => isSerializableOptsExpr(ts, a, p, an.prog)) }
 }
 
+const conflictOf = (a: TxState, b: TxState): Pick<TxState, "conflict"> => {
+  const conflict = a.conflict ?? b.conflict
+  return conflict !== undefined ? { conflict } : {}
+}
+
 const txStateAt = (
   an: ToctouAnalysis,
   cfg: CfgGraph,
@@ -99,20 +106,25 @@ const txStateAt = (
     transferOp: (f, op) => {
       if (op.kind !== "call" || !op.awaited || !ts.isCallExpression(op.node) || identityOfReceiver(an, op.node, false) !== receiver) return f
       const name = calleeName(ts, op.node) ?? ""
-      const sql = extractSqlCalls(ts, op.node).find((c) => c.node === op.node)?.sql
-      const stmt = sql !== undefined ? parseSqlStatement(sql) : undefined
+      const sql = sqlOperationsOf(ts, op.node, dialectOf(an.prog, op.node)).find(({ call }) => call.node === op.node)?.lowering
+      if (sql?.status === "unsupported" && sql.ambiguous === true && !sql.selects && sql.writes.length === 0)
+        return { ...(f.epoch !== undefined && !sql.control ? { epoch: f.epoch } : {}), ser: false, conflict: sql.reason }
+      // Rejected text and unmodeled commands can end the transaction, so they drop the isolation fact.
+      if (sql?.status === "unparsed" || (sql?.status === "unsupported" && sql.control)) return { ser: false }
+      const stmt = sql?.status === "statement" ? sql.statement : undefined
       if (TX_END_NAMES.has(name) || stmt?.kind === "commit" || stmt?.kind === "rollback") return { ser: false }
       if (TX_START_NAMES.has(name) || stmt?.kind === "begin") return { epoch: op.node.getStart(), ser: false }
       return f.epoch !== undefined && stmt?.kind === "serializable" ? { ...f, ser: true } : f
     },
-    join: (a, b) => (a.epoch === b.epoch && a.epoch !== undefined ? { epoch: a.epoch, ser: a.ser && b.ser } : { ser: false }),
-    equals: (a, b) => a.epoch === b.epoch && a.ser === b.ser,
+    join: (a, b) => (a.epoch === b.epoch && a.epoch !== undefined ? { epoch: a.epoch, ser: a.ser && b.ser, ...conflictOf(a, b) } : { ser: false, ...conflictOf(a, b) }),
+    equals: (a, b) => a.epoch === b.epoch && a.ser === b.ser && a.conflict === b.conflict,
     factHolds: (f) => {
       captured = f
       return true
     },
   })
-  return { ...(captured ?? { ser: false }), unmodeled: res.unmodeledReasons }
+  const state = captured as TxState | undefined
+  return { ...(state ?? { ser: false }), unmodeled: [...res.unmodeledReasons, ...(state?.conflict !== undefined ? [state.conflict] : [])] }
 }
 
 const readReceiver = (an: ToctouAnalysis, read: ReadVar): string | undefined => {
@@ -281,6 +293,10 @@ const matchAtom = (
     const lockRead = sameTransaction && rf.read.lock
     const serializable = sameTransaction && txRead.ser
     const reasons = new Set([...unmodeled, ...txRead.unmodeled, ...txWrite.unmodeled])
+    const lockConflict = lockRead && rf.read.sqlCalls.length > 0 ? rowLockConflict(dialectOf(an.prog, rf.read.node)) : undefined
+    if (lockConflict !== undefined) reasons.add(lockConflict)
+    if (sameTransaction && dialectOf(an.prog, site.hit.node) === "sqlite")
+      reasons.add("SQLite transactions are serializable without row locks, and the model uses PostgreSQL isolation")
     let relation: RelationalSpend | undefined
     try {
       relation = lowerRelation(an, rf, vars, site.hit, atom, other, op, lockRead, serializable, cfg, site, requireAtom)

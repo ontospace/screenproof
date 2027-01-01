@@ -1,9 +1,9 @@
 // ts-dataflow-backed DB read/write classification, guard atoms, must-hold facts, and interprocedural helper summaries.
 import { unwrapExpr, type TsExpression, type TsNode } from "../../verify/ast-utils"
 import { buildCfg, queryFactDominates, type CfgEdge, type CfgGraph, type CfgOp, type DataflowProgram } from "../../verify/ts-dataflow"
-import { parseSqlStatement } from "./sql-ir"
-import { extractSqlCalls, sanitizeSqlForScan, SQL_DELETE_RE, SQL_FROM_RE, SQL_METHOD_NAMES, SQL_UPDATE_RE, type SqlCall } from "./toctou-sql"
-import { calleeName, WRITE_SQL_RE } from "./webhook-cfg"
+import { dialectOf } from "./sql-dialect"
+import { extractSqlCalls, SQL_METHOD_NAMES, sqlOperationsOf, type SqlCall } from "./toctou-sql"
+import { calleeName } from "./webhook-cfg"
 
 export type ToctouCmpOp = ">=" | ">" | "<=" | "<" | "===" | "!==" | "==" | "!="
 export type FnDecl = import("typescript").FunctionLikeDeclaration
@@ -293,16 +293,17 @@ export const createToctouAnalysis = (prog: DataflowProgram, isCtrl: (c: CallNode
   }
   const classifyReadCall = (call: CallNode): ReadInfo | undefined => {
     if (isCtrl(call)) return undefined
-    const sqlCalls = extractSqlCalls(ts, call).filter((item) => item.node === call || ts.isTaggedTemplateExpression(item.node))
-    const sqlText = sqlCalls.map((c) => c.sql).join("\n")
-    const scan = sanitizeSqlForScan(sqlText)
-    if (WRITE_SQL_RE.test(scan)) return undefined
+    const operations = sqlOperationsOf(ts, call, dialectOf(prog, call))
+    const sqlCalls = operations.map((operation) => operation.call)
     const base = { node: call, site: call, sqlCalls }
-    if (/\bSELECT\b/i.test(scan)) {
-      const parsed = parseSqlStatement(sqlText)
-      return parsed?.kind === "select"
-        ? { ...base, model: parsed.table.name, sql: sqlText, lock: parsed.lock }
-        : { ...base, model: lastSeg(scan.match(SQL_FROM_RE)?.[1] ?? ""), sql: sqlText, lock: false }
+    for (const { call: source, lowering } of operations) {
+      if (lowering.status === "fragment") continue
+      // Rejected text has an unknown table. It matches every write, and the row lowering reports the parser's reason.
+      if (lowering.status === "unparsed") return { ...base, model: "", sql: source.sql, lock: false }
+      if (lowering.writes.length > 0) return undefined
+      if (lowering.status === "unsupported" && lowering.selects) return { ...base, model: lowering.table ?? "", sql: source.sql, lock: false }
+      if (lowering.status === "statement" && lowering.statement.kind === "select")
+        return { ...base, model: lowering.statement.table.name, sql: source.sql, lock: operations.length === 1 && lowering.statement.lock }
     }
     const chain = callChain(call)
     const from = chain.find((l) => l.name === "from")
@@ -411,19 +412,21 @@ export const createToctouAnalysis = (prog: DataflowProgram, isCtrl: (c: CallNode
   }
 
   const classifyWrite = (call: CallNode): WriteHit | undefined => {
-    const sqlCalls = extractSqlCalls(ts, call).filter((item) => item.node === call || ts.isTaggedTemplateExpression(item.node))
-    const writes = sqlCalls.filter((c) => WRITE_SQL_RE.test(sanitizeSqlForScan(c.sql)))
+    const writes = sqlOperationsOf(ts, call, dialectOf(prog, call)).filter(
+      ({ lowering }) => lowering.status === "unparsed" || (lowering.status !== "fragment" && lowering.writes.length > 0)
+    )
     if (writes.length > 0) {
-      const scan = sanitizeSqlForScan(writes.map((c) => c.sql).join("\n"))
-      const parsed = parseSqlStatement(writes[0]!.sql)
-      const m = scan.match(SQL_UPDATE_RE) ?? scan.match(SQL_DELETE_RE)
+      const facts = writes.flatMap(({ lowering }) => ("writes" in lowering ? lowering.writes : []))
+      const tables = new Set(facts.map((fact) => fact.table.name))
+      const known = tables.size === 1 && writes.every(({ lowering }) => lowering.status !== "unparsed")
       return {
-        model: parsed?.kind === "update" || parsed?.kind === "delete" ? parsed.table.name : lastSeg(m?.[1] ?? ""),
-        isDelete: parsed?.kind === "delete" || SQL_DELETE_RE.test(scan),
-        sqlCalls: writes,
+        model: known ? [...tables][0]! : "",
+        isDelete: facts.length > 0 && facts.every((fact) => fact.kind === "delete"),
+        sqlCalls: writes.map((write) => write.call),
         node: call,
       }
     }
+    const sqlCalls = extractSqlCalls(ts, call).filter((item) => item.node === call || ts.isTaggedTemplateExpression(item.node))
     if (sqlCalls.some((c) => !c.isFragment)) return undefined
     const chain = callChain(call)
     const drz = chain.find(

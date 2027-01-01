@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { describe, expect, test } from "bun:test"
+import { beforeAll, describe, expect, test } from "bun:test"
 import ts from "typescript"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
@@ -9,6 +9,7 @@ import { prismaFrameworkPlugin } from "../src/frameworks/prisma/plugin"
 import type { FrameworkPlugin, FrameworkVerifyContext } from "../src/frameworks/types"
 import { parseSmtIntModel } from "../src/verify/deep/concurrency/interleaving-z3"
 import { runZ3Smt2 } from "../src/verify/smt"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
 const RUN_MS = 30_000
 const source = (path: string, code: string) => ({ path, code })
@@ -37,6 +38,8 @@ export async function debit(client: PoolClient, id: string, charge: number) {
   if (wallet.balance < charge) return
   await client.query("UPDATE wallet SET balance = balance - $1 WHERE ${where}", [charge, id])
 }`
+
+beforeAll(loadSqlParser)
 
 describe("Database and Prisma source lowering with real solvers", () => {
   test(

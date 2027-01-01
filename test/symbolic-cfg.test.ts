@@ -1,5 +1,5 @@
 // Verifies real symbolic CFG, 2-thread interleaving, and set<string> verification across nextjs, http, db, and prisma.
-import { describe, expect, test } from "bun:test"
+import { beforeAll, describe, expect, test } from "bun:test"
 import ts from "typescript"
 import { buildDbBatchModule, verifyDbObligationsWithBayleaf } from "../src/frameworks/db/compose"
 import { extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
@@ -13,6 +13,7 @@ import { parsePrismaSchemaText } from "../src/frameworks/prisma/schema"
 import { classifyAuthFnBody, classifyExternalAuthCall } from "../src/verify/auth-guard-analysis"
 import { formatBranchCounterexample, lowerBodyToCfg } from "../src/verify/symbolic-cfg"
 import { checkDafnyVacuity } from "../src/verify/vacuity-dafny"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
 const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
 
@@ -38,6 +39,8 @@ const expectCleanEnglishCe = (text: string | undefined): void => {
   expect(text).toBeDefined()
   expect(text!).not.toMatch(RAW_DAFNY_NOISE_RE)
 }
+
+beforeAll(loadSqlParser)
 
 describe("symbolic CFG, 2-thread interleaving, and set<string> verification", () => {
   test("Next.js server-action-auth emits real branch CFG and earns smt-proved on safe and buggy multi-branch actions", async () => {
@@ -224,11 +227,11 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
   }, 30_000)
 
   test("Prisma emits symbolic tx-escape CFG, 2-thread find-then-create race, and tenant predicates and sensitive field sets", async () => {
-    const schema = parsePrismaSchemaText(
+    const schema = await parsePrismaSchemaText(
       [
-        'datasource db { provider = "postgresql" }',
-        "model User { id String @id @default(cuid())\n email String @unique\n passwordHash String?\n refreshToken String? }",
-        "model Invoice { id String @id\n organizationId String\n amountCents Int }",
+        'datasource db {\n provider = "postgresql"\n}',
+        "model User {\n id String @id @default(cuid())\n email String @unique\n passwordHash String?\n refreshToken String?\n}",
+        "model Invoice {\n id String @id\n organizationId String\n amountCents Int\n}",
       ].join("\n")
     )
     const code = [

@@ -1,7 +1,8 @@
-// Write-side TOCTOU facts: SET/ORM write operand, atomic WHERE guard, and optimistic CAS from comment-stripped SQL with bound placeholders.
+// Write-side TOCTOU facts: SET/ORM write operand, atomic WHERE guard, and optimistic CAS from lowered SQL with bound placeholders.
 import { unwrapExpr, type TsExpression } from "../../verify/ast-utils"
 import type { ToctouAnalysis, WriteHit } from "./toctou-classify"
-import { extractSqlCalls, sanitizeSqlForScan, type SqlCall } from "./toctou-sql"
+import { lowerSql, sqlColumnIn, type SqlPredicate, type SqlScalar, type SqlTable, type SqlWriteFact } from "./sql-ir"
+import { extractSqlCalls, type SqlCall } from "./toctou-sql"
 
 export interface ToctouOperand {
   readonly kind: "param" | "field" | "literal"
@@ -24,21 +25,22 @@ export interface WriteFactCtx {
 }
 type ObjLit = import("typescript").ObjectLiteralExpression
 
-const NUM_RE = /^-?\d+(?:\.\d+)?$/
-const SET_RE = /\bSET\b([\s\S]*?)(?:\bWHERE\b|$)/i
-const WHERE_RE = /\bWHERE\b([\s\S]*)$/i
-const TOK = "([^\\s,;)]+)"
-const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-const colOf = (tok: string): string => (tok.split(".").pop() ?? tok).replace(/["`]/g, "").toLowerCase()
+const scalarLabel = (value: SqlScalar): string =>
+  value.kind === "column" ? value.path.join(".") : value.kind === "parameter" ? `$${value.index + 1}` : "value" in value ? JSON.stringify(value.value) : value.kind
 
-const sqlTokOp = (ctx: WriteFactCtx, tok: string, sc: SqlCall): ToctouOperand => {
-  if (NUM_RE.test(tok)) return { kind: "literal", value: Number(tok) }
-  const pm = /^\$(\d+)$/.exec(tok)
-  const arg = pm?.[1] !== undefined ? sc.params[Number(pm[1]) - 1] : undefined
-  return arg !== undefined ? ctx.opnd(arg) : { kind: "param", name: tok, key: `sql:${tok}` }
+const sqlOperand = (ctx: WriteFactCtx, value: SqlScalar, sc: SqlCall): ToctouOperand | undefined => {
+  if (value.kind === "arithmetic") return undefined
+  if (value.kind === "integer") return { kind: "literal", value: value.value }
+  const arg = value.kind === "parameter" ? sc.params[value.index] : undefined
+  const label = scalarLabel(value)
+  return arg !== undefined ? ctx.opnd(arg) : { kind: "param", name: label, key: `sql:${label}` }
 }
+const writeFacts = (sc: SqlCall): readonly SqlWriteFact[] => {
+  const lowering = lowerSql(sc)
+  return "writes" in lowering ? lowering.writes : []
+}
+const isColumn = (value: SqlScalar, table: SqlTable, column: string): boolean => sqlColumnIn(value, table)?.toLowerCase() === column.toLowerCase()
 const isLit = (o: ToctouOperand): boolean => o.kind === "literal"
-const clause = (sql: string, re: RegExp): string => re.exec(sanitizeSqlForScan(sql))?.[1] ?? ""
 
 const propName = (ctx: WriteFactCtx, p: import("typescript").ObjectLiteralElementLike): string | undefined => {
   const { ts } = ctx.an.prog
@@ -92,9 +94,11 @@ const isColumnRef = (ctx: WriteFactCtx, e: TsExpression | undefined, col: string
 /** `sql\`${t.col} +/- ${x}\`` fragment on the same column: returns the sign and the bound delta. */
 const sqlDelta = (ctx: WriteFactCtx, v: TsExpression, col: string): { readonly sign: "+" | "-"; readonly delta: ToctouOperand } | undefined => {
   const sc = extractSqlCalls(ctx.an.prog.ts, v)[0]
-  const m = sc !== undefined ? /^\s*\$1\s*([+-])\s*(\S+)\s*$/.exec(sanitizeSqlForScan(sc.sql)) : null
-  if (sc === undefined || m?.[1] === undefined || m[2] === undefined || !isColumnRef(ctx, sc.params[0], col)) return undefined
-  return { sign: m[1] as "+" | "-", delta: sqlTokOp(ctx, m[2], sc) }
+  const lowering = sc !== undefined ? lowerSql(sc) : undefined
+  const value = lowering?.status === "fragment" ? lowering.expression : undefined
+  if (sc === undefined || value?.kind !== "arithmetic" || value.left.kind !== "parameter" || !isColumnRef(ctx, sc.params[value.left.index], col)) return undefined
+  const delta = sqlOperand(ctx, value.right, sc)
+  return delta !== undefined ? { sign: value.op, delta } : undefined
 }
 
 /** Extract the write op and operand applied to `field` by a SQL `SET`, ORM `data`, or Drizzle `.set()`. */
@@ -105,13 +109,21 @@ export const extractWrite = (
 ): { readonly matched: boolean; readonly writeOp?: ToctouWriteOp; readonly writeOperand?: ToctouOperand } => {
   const { ts } = ctx.an.prog
   if (w.isDelete) return { matched: true, writeOp: "delete" }
-  const f = esc(field)
+  // The effects of rejected text are unknown, so it can write the field. The row lowering reports the reason.
+  if (w.sqlCalls.some((sc) => lowerSql(sc).status === "unparsed")) return { matched: true }
   for (const sc of w.sqlCalls) {
-    const set = clause(sc.sql, SET_RE)
-    const d = new RegExp(`(?:^|[\\s,])(?:\\w+\\.)?${f}\\s*=\\s*(?:\\w+\\.)?${f}\\s*([+-])\\s*${TOK}`, "i").exec(set)
-    if (d?.[2] !== undefined) return { matched: true, writeOp: d[1] === "-" ? "sub" : "add", writeOperand: sqlTokOp(ctx, d[2], sc) }
-    const eq = new RegExp(`(?:^|[\\s,])(?:\\w+\\.)?${f}\\s*=\\s*${TOK}`, "i").exec(set)
-    if (eq?.[1] !== undefined) return { matched: true, writeOp: "set", writeOperand: sqlTokOp(ctx, eq[1], sc) }
+    for (const { kind, table, assignments } of writeFacts(sc)) {
+      if (kind === "merge") return { matched: true }
+      const assigned = [...assignments].find(([column]) => column.toLowerCase() === field.toLowerCase())
+      if (assigned === undefined) continue
+      const value = assigned[1]
+      if (value?.kind === "arithmetic" && isColumn(value.left, table, field)) {
+        const writeOperand = sqlOperand(ctx, value.right, sc)
+        return { matched: true, writeOp: value.op === "-" ? "sub" : "add", ...(writeOperand !== undefined ? { writeOperand } : {}) }
+      }
+      const writeOperand = value !== undefined ? sqlOperand(ctx, value, sc) : undefined
+      return { matched: true, writeOp: "set", ...(writeOperand !== undefined ? { writeOperand } : {}) }
+    }
   }
   for (const { m, obj } of ormArgs(ctx, w)) {
     const tgt = writeTarget(ctx, m, obj)
@@ -138,16 +150,27 @@ const mkGuard = (op: ">=" | ">", o: ToctouOperand): ToctouWhereGuard =>
     ? { op, rhsKind: "literal", rhsValue: o.value }
     : { op, rhsKind: "param", ...(o.name !== undefined ? { rhsName: o.name } : {}), ...(o.key !== undefined ? { rhsKey: o.key } : {}) }
 
+const FLIPPED = { "<=": ">=", "<": ">" } as const
+const sqlGuard = (ctx: WriteFactCtx, p: SqlPredicate, table: SqlTable, field: string, sc: SqlCall): ToctouWhereGuard | undefined => {
+  if (p.kind !== "compare") return undefined
+  const bound =
+    (p.op === ">=" || p.op === ">") && isColumn(p.left, table, field)
+      ? { op: p.op, value: p.right }
+      : (p.op === "<=" || p.op === "<") && isColumn(p.right, table, field)
+        ? { op: FLIPPED[p.op], value: p.left }
+        : undefined
+  const operand = bound !== undefined ? sqlOperand(ctx, bound.value, sc) : undefined
+  return bound !== undefined && operand !== undefined ? mkGuard(bound.op, operand) : undefined
+}
+
 /** Extract an atomic `field >= x` / `field > x` WHERE guard on the write (SQL, Prisma `where`, or Drizzle `gte/gt`). */
 export const extractWhereGuard = (ctx: WriteFactCtx, w: WriteHit, field: string): ToctouWhereGuard | undefined => {
   const { ts } = ctx.an.prog
-  const f = esc(field)
   for (const sc of w.sqlCalls) {
-    const where = clause(sc.sql, WHERE_RE)
-    const fwd = new RegExp(`(?:^|[\\s(])(?:\\w+\\.)?${f}\\s*(>=|>)\\s*${TOK}`, "i").exec(where)
-    if (fwd?.[1] !== undefined && fwd[2] !== undefined) return mkGuard(fwd[1] as ">=" | ">", sqlTokOp(ctx, fwd[2], sc))
-    const rev = new RegExp(`(?:^|[\\s(])([^\\s(,;]+)\\s*(<=|<)\\s*(?:\\w+\\.)?${f}\\b`, "i").exec(where)
-    if (rev?.[1] !== undefined && rev[2] !== undefined) return mkGuard(rev[2] === "<=" ? ">=" : ">", sqlTokOp(ctx, rev[1], sc))
+    for (const { table, conjuncts } of writeFacts(sc)) {
+      const guard = conjuncts.map((p) => sqlGuard(ctx, p, table, field, sc)).find((g) => g !== undefined)
+      if (guard !== undefined) return guard
+    }
   }
   for (const { m, obj } of ormArgs(ctx, w)) {
     const fo = objAt(
@@ -181,17 +204,21 @@ const bindsCasValue = (o: ToctouOperand): boolean => !isLit(o) && !(o.key ?? "")
 /** Optimistic CAS: some column `c` is compared for equality with a non-constant bound value in WHERE AND incremented (`c = c + k`, k > 0) in SET. */
 export const hasOptimisticCas = (ctx: WriteFactCtx, w: WriteHit): boolean => {
   const { ts } = ctx.an.prog
-  const sqlHit = w.sqlCalls.some((sc) => {
-    const [set, where] = [clause(sc.sql, SET_RE), clause(sc.sql, WHERE_RE)]
-    for (const inc of set.matchAll(new RegExp(`(?:^|[\\s,])(?:\\w+\\.)?(\\w+)\\s*=\\s*(?:\\w+\\.)?(\\w+)\\s*\\+\\s*${TOK}`, "gi"))) {
-      const [col, self, tok] = [inc[1]?.toLowerCase(), inc[2]?.toLowerCase(), inc[3]]
-      if (col === undefined || col !== self || tok === undefined || !positiveDelta(sqlTokOp(ctx, tok, sc))) continue
-      const cmpFwd = [...where.matchAll(new RegExp(`(?:^|[\\s(])(?:\\w+\\.)?${esc(col)}\\s*=\\s*${TOK}`, "gi"))].map((c) => c[1])
-      const cmpRev = [...where.matchAll(new RegExp(`(?:^|[\\s(])${TOK}\\s*=\\s*(?:\\w+\\.)?${esc(col)}(?=$|[\\s),;])`, "gi"))].map((c) => c[1])
-      if ([...cmpFwd, ...cmpRev].some((tok) => tok !== undefined && colOf(tok) !== col && bindsCasValue(sqlTokOp(ctx, tok, sc)))) return true
-    }
-    return false
-  })
+  const sqlHit = w.sqlCalls.some((sc) =>
+    writeFacts(sc).some(({ table, assignments, conjuncts }) =>
+      [...assignments].some(([column, value]) => {
+        if (value?.kind !== "arithmetic" || value.op !== "+" || !isColumn(value.left, table, column)) return false
+        const delta = sqlOperand(ctx, value.right, sc)
+        if (delta === undefined || !positiveDelta(delta)) return false
+        return conjuncts.some((p) => {
+          if (p.kind !== "compare" || p.op !== "=") return false
+          const other = isColumn(p.left, table, column) ? p.right : isColumn(p.right, table, column) ? p.left : undefined
+          const operand = other !== undefined && !isColumn(other, table, column) ? sqlOperand(ctx, other, sc) : undefined
+          return operand !== undefined && bindsCasValue(operand)
+        })
+      })
+    )
+  )
   if (sqlHit) return true
   return ormArgs(ctx, w).some(({ m, obj }) => {
     const [tgt, wo] = [writeTarget(ctx, m, obj), whereOf(ctx, m, obj) ?? casWhereFromChain(ctx, w)]

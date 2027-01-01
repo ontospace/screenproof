@@ -73,8 +73,8 @@ describe("Prisma ORM framework plugin", () => {
     ).toBe(true)
   })
 
-  test("schema parser extracts delegates, uniques, composites, tenant fields, sensitive fields, and multi-file schemas", () => {
-    const single = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"), "examples/prisma/schema.prisma")
+  test("schema parser extracts delegates, uniques, composites, tenant fields, sensitive fields, and multi-file schemas", async () => {
+    const single = await parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"), "examples/prisma/schema.prisma")
     const user = lookupPrismaModel(single, "user")
     expect(user?.modelName).toBe("User")
     expect(user?.uniqueFields).toEqual(["id", "email"])
@@ -86,15 +86,17 @@ describe("Prisma ORM framework plugin", () => {
     expect(invoice?.compositeUniques).toEqual([{ name: "organizationId_slug", fields: ["organizationId", "slug"] }])
     expect(invoice !== undefined && isTenantCompositeKey(invoice, "organizationId_slug")).toBe(true)
 
-    const multi = loadPrismaSchemaFromContext({
+    const loaded = await loadPrismaSchemaFromContext({
       project: makeProject({
-        "prisma/schema/user.prisma": 'model ApiKey { id String @id\n workspaceId String\n secret String\n @@unique([workspaceId, id], name: "byWorkspaceId") }',
-        "prisma/schema/invoice.prisma": "model BillingEntry { id String @id\n tenantId String\n total Int }",
+        "prisma/schema/user.prisma": 'model ApiKey {\n id String @id\n workspaceId String\n secret String\n @@unique([workspaceId, id], name: "byWorkspaceId")\n}\n',
+        "prisma/schema/invoice.prisma": "model BillingEntry {\n id String @id\n tenantId String\n total Int\n}\n",
       }),
       codeFiles: [],
       tsxFiles: [],
       allProjectPaths: ["prisma/schema/user.prisma", "prisma/schema/invoice.prisma"],
     })
+    if (loaded.status !== "valid") throw new Error(`schema is ${loaded.status}`)
+    const multi = loaded.schema
     const apiKey = lookupPrismaModel(multi, "apiKey")
     expect(apiKey?.tenantFields).toEqual(["workspaceId"])
     expect(apiKey?.sensitiveFields).toEqual(["secret"])
@@ -143,8 +145,8 @@ describe("Prisma ORM framework plugin", () => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("rule 2: prisma/tenant-scope-missing requires loaded schema, skips composite unique and admin/system comments", () => {
-    const schema = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
+  test("rule 2: prisma/tenant-scope-missing requires loaded schema, skips composite unique and admin/system comments", async () => {
+    const schema = await parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
     const code = [
       'import type { PrismaClient } from "@prisma/client"',
       "export async function badDelete(prisma: PrismaClient, id: string) {",
@@ -179,8 +181,8 @@ describe("Prisma ORM framework plugin", () => {
     expect(withSchema.some((o) => o.safe && o.tenantScopeMode === "CompositeUniqueWithTenant")).toBe(true)
   })
 
-  test("regression (P0-4, P1-3): tenant filter value checks, spread where inconclusive, and comment/spread/destructure bypasses", () => {
-    const schema = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
+  test("regression (P0-4, P1-3): tenant filter value checks, spread where inconclusive, and comment/spread/destructure bypasses", async () => {
+    const schema = await parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
     const code = [
       'import type { PrismaClient } from "@prisma/client"',
       "export async function undefTenant(prisma: PrismaClient, id: string) {",
@@ -284,8 +286,8 @@ describe("Prisma ORM framework plugin", () => {
     expect(obs.some((o) => o.safe && o.createMode === "UniqueConstraintRetry")).toBe(true)
   })
 
-  test("rule 4: prisma/sensitive-field-leak requires loaded schema and allows select, omit, or destructured return", () => {
-    const schema = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
+  test("rule 4: prisma/sensitive-field-leak requires loaded schema and allows select, omit, or destructured return", async () => {
+    const schema = await parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
     const code = [
       'import type { PrismaClient } from "@prisma/client"',
       "export async function badDirect(prisma: PrismaClient, id: string) {",

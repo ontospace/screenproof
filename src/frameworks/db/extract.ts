@@ -4,10 +4,10 @@ import { createDataflowProgram, type DataflowProgram } from "../../verify/ts-dat
 import { enclosingResourceFunction, lowerResourceFlow, type ResourceFlow } from "./resource-flow"
 import { nodeKey } from "./source-identity"
 import { findToctouMatches, type DbGuardMode, type ToctouFacts } from "./toctou-extract"
-import { extractSqlCalls, sanitizeSqlForScan } from "./toctou-sql"
-import { parseSqlStatement } from "./sql-ir"
+import { sqlOperationsOf } from "./toctou-sql"
+import { lowerSql } from "./sql-ir"
 import { lowerWebhookModel, type HookModel } from "./webhook-model"
-import { calleeName, isStrLit as isStringLike, MUTATION_METHODS, WRITE_SQL_RE } from "./webhook-cfg"
+import { calleeName, isStrLit as isStringLike, MUTATION_METHODS } from "./webhook-cfg"
 
 export type { DbGuardMode, ToctouFacts }
 
@@ -45,7 +45,6 @@ const DB_IMPORT_RE = /["'](?:drizzle-orm(?:\/[^"']*)?|@prisma\/client|prisma|pg|
 const DB_SQL_METHOD_CUE_RE = /\.(?:query|execute|\$queryRaw(?:Unsafe)?|\$executeRaw(?:Unsafe)?)\s*(?:<[^>\n]{0,80}>)?\s*[(`]/
 const DB_SQL_STMT_CUE_RE = /\b(?:SELECT\s+[^;]{1,120}\bFROM\b|UPDATE\s+["'`]?[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?["'`]?\s+SET\b|INSERT\s+INTO\b|DELETE\s+FROM\b)/i
 const DB_DRIZZLE_CUE_RE = /\.\s*select\s*\([^)]*\)\s*\.\s*from\s*\(|\.\s*update\s*\([^)]*\)\s*\.\s*set\s*\(/
-const BEGIN_SQL_RE = /^\s*BEGIN(?:\s+(?:TRANSACTION|WORK))?\s*;?\s*$/i
 const WEBHOOK_NAME_RE = /(?:webhook|processJob|handleJob|handleEvent|onWebhook|consumeJob|stripeHandler)/i
 const TX_START_NAMES = new Set(["startTransaction", "beginTransaction", "begin"])
 const SQL_METHODS = new Set(["query", "execute", "sql"])
@@ -63,11 +62,17 @@ const firstSqlText = (ts: TsModule, call: CallNode): string | undefined => {
   const name = calleeName(ts, call)
   return name !== undefined && SQL_METHODS.has(name) ? literalText(ts, call.arguments[0]) : undefined
 }
-const isTaggedBegin = (ts: TsModule, n: TsNode): boolean =>
-  ts.isTaggedTemplateExpression(n) && ts.isNoSubstitutionTemplateLiteral(n.template) && BEGIN_SQL_RE.test(sanitizeSqlForScan(n.template.text))
-const isSqlMatch = (ts: TsModule, call: CallNode, re: RegExp): boolean => {
+const isTaggedBegin = (ts: TsModule, n: TsNode): boolean => {
+  if (!ts.isTaggedTemplateExpression(n) || !ts.isNoSubstitutionTemplateLiteral(n.template)) return false
+  const lowering = lowerSql({ sql: n.template.text, dialect: "postgresql" })
+  return lowering.status === "statement" && lowering.statement.kind === "begin"
+}
+/** A literal SQL call that changes data, or whose text the parser rejects. */
+const isSqlMutation = (ts: TsModule, call: CallNode): boolean => {
   const sql = firstSqlText(ts, call)
-  return sql !== undefined && re.test(sanitizeSqlForScan(sql))
+  if (sql === undefined) return false
+  const lowering = lowerSql({ sql, dialect: "postgresql" })
+  return lowering.status === "unparsed" || (lowering.status !== "fragment" && lowering.writes.length > 0)
 }
 const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void): void => {
   const step = (n: TsNode): void => {
@@ -91,9 +96,10 @@ const containsMatch = (ts: TsModule, root: TsNode | undefined, pred: (n: TsNode)
 // ---- 1. Transaction lifecycle (db/transaction-leak) ----
 
 const isTxStartName = (name: string | undefined): boolean => name !== undefined && TX_START_NAMES.has(name)
+// These readers select candidates only. Each model lowers the text again with the dialect of its client.
 const command = (ts: TsModule, call: CallNode) => {
-  const statement = extractSqlCalls(ts, call).find((item) => item.node === call || ts.isTaggedTemplateExpression(item.node))
-  return statement !== undefined ? parseSqlStatement(statement.sql)?.kind : undefined
+  const lowering = sqlOperationsOf(ts, call, "postgresql")[0]?.lowering
+  return lowering?.status === "statement" ? lowering.statement.kind : undefined
 }
 const isTxStartCallExpr = (ts: TsModule, call: CallNode): boolean => isTxStartName(calleeName(ts, call)) || command(ts, call) === "begin"
 const isTxStartCall = (ts: TsModule, n: TsNode): boolean => {
@@ -153,7 +159,7 @@ const hasConstructEvent = (ts: TsModule, body: TsNode): boolean => containsMatch
 const isWebhookHandler = (ctx: ExtractCtx, fn: FnNode, body: TsNode): boolean =>
   WEBHOOK_NAME_RE.test(fnDisplayName(ctx, fn)) || isWorkerCallback(ctx.ts, fn) || hasConstructEvent(ctx.ts, body)
 const isMutationName = (name: string | undefined): boolean => name !== undefined && MUTATION_METHODS.has(name)
-const isMutationCall = (ctx: ExtractCtx, n: TsNode): boolean => ctx.ts.isCallExpression(n) && (isMutationName(calleeName(ctx.ts, n)) || isSqlMatch(ctx.ts, n, WRITE_SQL_RE))
+const isMutationCall = (ctx: ExtractCtx, n: TsNode): boolean => ctx.ts.isCallExpression(n) && (isMutationName(calleeName(ctx.ts, n)) || isSqlMutation(ctx.ts, n))
 
 const emitWebhookOb = (ctx: ExtractCtx, fn: FnNode): void => {
   const subject = fnDisplayName(ctx, fn) || "webhook"

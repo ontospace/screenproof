@@ -3,9 +3,10 @@ import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { bconst, bgroup, bnot, batom, type RaceBool } from "../prisma/race-terms"
 import { prismaObject, UnmodeledPrisma } from "../prisma/race-keys"
 import { accessOf, nodeKey, sourceValueOf, stableAccess } from "./source-identity"
-import { parseSqlStatement, sqlColumnIn, type SqlPredicate, type SqlScalar, type SqlTable } from "./sql-ir"
-import { calleeName, extractSqlCalls, isStrLit, sanitizeSqlForScan, type SqlCall } from "./toctou-sql"
-import { MUTATION_METHODS, WRITE_SQL_RE } from "./webhook-cfg"
+import { sqlColumnIn, type SqlPredicate, type SqlScalar, type SqlTable } from "./sql-ir"
+import { dialectOf } from "./sql-dialect"
+import { calleeName, isStrLit, sqlOperationsOf, type SqlCall } from "./toctou-sql"
+import { MUTATION_METHODS } from "./webhook-cfg"
 import { runWorkflow, type FlowEvaluation, type FlowState } from "./workflow-flow"
 
 export type EventKey =
@@ -274,9 +275,11 @@ export const lowerWebhookModel = (prog: DataflowProgram, fn: import("typescript"
         return [{ state: end.completion.kind === "throw" ? close.state : { ...close.state, completion: { kind: "normal" as const } }, value }]
       })
     }
-    const sql = extractSqlCalls(ts, call).find((q) => q.node === call || ts.isTaggedTemplateExpression(q.node))
-    const parsed = sql !== undefined ? parseSqlStatement(sql.sql) : undefined
-    if (sql !== undefined && parsed === undefined && WRITE_SQL_RE.test(sanitizeSqlForScan(sql.sql))) return fail(s, "unparsed SQL mutation in webhook path")
+    const operation = sqlOperationsOf(ts, call, dialectOf(prog, call))[0]
+    const [sql, lowering] = [operation?.call, operation?.lowering]
+    const parsed = lowering?.status === "statement" ? lowering.statement : undefined
+    if (lowering?.status === "unparsed" || (lowering?.status === "unsupported" && lowering.ambiguous === true)) return fail(s, lowering.reason)
+    if (lowering?.status === "unsupported" && lowering.writes.length > 0) return fail(s, `unparsed SQL mutation in webhook path: ${lowering.reason}`)
     if (parsed?.kind === "begin" || parsed?.kind === "commit" || parsed?.kind === "rollback") {
       if (receiver === undefined || rawReceiver === undefined || !awaited) return fail(s, "unresolved manual webhook transaction command")
       if ((parsed.kind === "begin" && sqlTx !== undefined) || (parsed.kind !== "begin" && sqlTx === undefined)) return fail(s, "mismatched webhook transaction boundary")
@@ -319,7 +322,10 @@ export const lowerWebhookModel = (prog: DataflowProgram, fn: import("typescript"
       if (name !== "create") return [add(s, { ...source, operation: "check", store, keys, ...scope(ormTx) }, { kind: "lookup", site })]
       if (!awaited) return fail(s, "Prisma marker creation is not awaited")
       const inserted = add(s, { ...source, operation: "unique-create", store, keys, result: "applied", ...scope(ormTx) }, OBJECT)
-      const rejected = ormTx !== undefined ? { ...s, store: { ...s.store, aborted: new Set([...s.store.aborted, ormTx.id]) } } : s
+      // PostgreSQL aborts the transaction at a duplicate key. MySQL and SQLite let it continue and commit.
+      const dialect = dialectOf(prog, call)
+      if (ormTx !== undefined && dialect === "unresolved") return fail(s, "a duplicate key aborts the transaction only in PostgreSQL, and the client dialect is unresolved")
+      const rejected = ormTx !== undefined && dialect === "postgresql" ? { ...s, store: { ...s.store, aborted: new Set([...s.store.aborted, ormTx.id]) } } : s
       const duplicate = add(rejected, { ...source, operation: "unique-create", store, keys, result: "conflict", ...scope(ormTx) }, { kind: "error" })
       return [inserted, { ...duplicate, state: { ...duplicate.state, completion: { kind: "throw", value: duplicate.value } } }]
     }

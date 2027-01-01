@@ -5,8 +5,8 @@ import { lineOf, unwrapExpr, type TsExpression, type TsNode } from "../../verify
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { batom, bconst, bgroup, bnot, type RaceBool } from "../prisma/race-terms"
 import { accessOf, isPooledReceiver, nodeKey, sourceValueOf, stableAccess } from "./source-identity"
-import { parseSqlStatement } from "./sql-ir"
-import { calleeName, extractSqlCalls, isFnNode, SQL_METHOD_NAMES } from "./toctou-sql"
+import { dialectOf } from "./sql-dialect"
+import { calleeName, isFnNode, SQL_METHOD_NAMES, sqlOperationsOf } from "./toctou-sql"
 import { runWorkflow, type FlowEvaluation, type FlowState } from "./workflow-flow"
 
 type Call = import("typescript").CallExpression
@@ -173,8 +173,8 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       return failed(s, "lock release key or handle is unresolved")
     }
     if (track === "transaction") {
-      const sql = extractSqlCalls(ts, call).find((c) => c.node === call || ts.isTaggedTemplateExpression(c.node))
-      const parsed = sql !== undefined ? parseSqlStatement(sql.sql) : undefined
+      const sql = sqlOperationsOf(ts, call, dialectOf(prog, call))[0]?.lowering
+      const parsed = sql?.status === "statement" ? sql.statement : undefined
       const kind =
         parsed?.kind === "begin" || parsed?.kind === "commit" || parsed?.kind === "rollback"
           ? parsed.kind
@@ -198,8 +198,8 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
       if (name === "release" && receiver !== undefined) return [emit(s, call, "drop", receiver)]
       if (name !== undefined && SQL_METHOD_NAMES.has(name)) {
         if (receiver === undefined) return failed(s, "query receiver is unresolved")
-        if (sql !== undefined && parsed === undefined && /^\s*(?:begin|commit|rollback|savepoint|release)\b/i.test(sql.sql))
-          return failed(s, "unsupported transaction or savepoint command")
+        if (sql?.status === "unparsed") return failed(s, sql.reason)
+        if (sql?.status === "unsupported" && sql.control) return failed(s, sql.ambiguous === true ? sql.reason : "unsupported transaction or savepoint command")
         if (sql === undefined) return failed(s, "dynamic SQL could change transaction state")
         return [emit(s, call, "query", receiver, { kind: "opaque", key: nodeKey(call) }), rejection(s, call)]
       }
@@ -226,10 +226,11 @@ export const lowerResourceFlow = (prog: DataflowProgram, fn: Fn, track: "transac
     if (ts.isCallExpression(e)) return onCall(s, e, awaited)
     if (ts.isNewExpression(e)) return [{ state: s, value: { kind: "opaque", key: nodeKey(e) } }]
     if (ts.isTaggedTemplateExpression(e) && track === "transaction") {
-      const call = extractSqlCalls(ts, e)[0]
-      const command = call !== undefined ? parseSqlStatement(call.sql) : undefined
+      const sql = sqlOperationsOf(ts, e, dialectOf(prog, e))[0]?.lowering
+      const command = sql?.status === "statement" ? sql.statement : undefined
       const tag = accessOf(prog, e.tag)
       const receiver = tag !== undefined ? stableAccess(prog, tag.object) : undefined
+      if (sql?.status === "unparsed") return failed(s, sql.reason)
       if (receiver === undefined || command === undefined) return failed(s, "tagged SQL receiver or statement is unresolved")
       const operation = command.kind === "begin" || command.kind === "commit" || command.kind === "rollback" ? command.kind : "query"
       if (!awaited) return failed(s, "tagged SQL operation is not awaited")

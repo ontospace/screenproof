@@ -1,4 +1,14 @@
-// Parses single-file and multi-file Prisma schemas into model, unique, tenant, and sensitive field metadata.
+// Reads single-file and multi-file Prisma schemas through the Prisma engine into model, unique, tenant, and sensitive field metadata.
+import {
+  loadPrismaEngine,
+  prismaDatasources,
+  readPrismaSchema,
+  type PrismaDmmfModel,
+  type PrismaEngine,
+  type PrismaSchemaError,
+  type PrismaSchemaResult,
+  type PrismaSource,
+} from "../../lang/prisma/engine"
 import type { FrameworkSourceFile, FrameworkVerifyContext } from "../types"
 
 export interface PrismaCompositeUnique {
@@ -24,6 +34,12 @@ export interface PrismaSchemaInfo {
   readonly provider?: string
 }
 
+export type PrismaSchemaLoad =
+  | { readonly status: "none" }
+  | { readonly status: "valid"; readonly schema: PrismaSchemaInfo }
+  /** The Prisma validator rejects at least one schema, so no fact about its models is known. */
+  | { readonly status: "invalid"; readonly errors: readonly PrismaSchemaError[] }
+
 export const TENANT_FIELD_NAMES: ReadonlySet<string> = new Set(["tenantId", "organizationId", "orgId", "workspaceId"])
 
 export const SENSITIVE_FIELD_NAMES: ReadonlySet<string> = new Set(["passwordHash", "password", "hashedPassword", "secret", "apiKey", "refreshToken", "mfaSecret", "ssn"])
@@ -33,170 +49,39 @@ const NODE_MODULES_RE = /(?:^|\/)node_modules(?:\/|$)/
 const freshDefaults = new Set(["autoincrement", "auto", "cuid", "nanoid", "ulid", "uuid"])
 const delegateNameOf = (modelName: string): string => `${modelName.slice(0, 1).toLowerCase()}${modelName.slice(1)}`
 
-type Token = { readonly kind: "word" | "symbol" | "string" | "newline"; readonly text: string }
-const lexSchema = (text: string): readonly Token[] => {
-  const tokens: Token[] = []
-  let cursor = 0
-  while (cursor < text.length) {
-    const rest = text.slice(cursor)
-    const space = /^[ \t\r]+/.exec(rest)
-    if (space !== null) {
-      cursor += space[0].length
-      continue
-    }
-    if (rest.startsWith("//")) {
-      const next = text.indexOf("\n", cursor)
-      cursor = next === -1 ? text.length : next
-      continue
-    }
-    if (rest.startsWith("/*")) {
-      const end = text.indexOf("*/", cursor + 2)
-      if (end === -1) return tokens
-      if (text.slice(cursor, end).includes("\n")) tokens.push({ kind: "newline", text: "\n" })
-      cursor = end + 2
-      continue
-    }
-    const quoted = /^"(?:\\.|[^"\\])*"/.exec(rest)
-    if (quoted !== null) {
-      let data: string
-      try {
-        data = JSON.parse(quoted[0]) as string
-      } catch {
-        data = quoted[0].slice(1, -1)
-      }
-      tokens.push({ kind: "string", text: data })
-      cursor += quoted[0].length
-      continue
-    }
-    const ident = /^[A-Za-z_][A-Za-z_0-9]*/.exec(rest)
-    if (ident !== null) {
-      tokens.push({ kind: "word", text: ident[0] })
-      cursor += ident[0].length
-      continue
-    }
-    const symbol = rest.startsWith("@@") ? "@@" : rest[0]!
-    tokens.push({ kind: symbol === "\n" ? "newline" : "symbol", text: symbol })
-    cursor += symbol.length
-  }
-  return tokens
+const defaultFunctionOf = (value: unknown): string | undefined => {
+  const name = typeof value === "object" && value !== null && "name" in value ? value.name : undefined
+  return typeof name === "string" ? name : undefined
 }
 
-const is = (token: Token | undefined, text: string): boolean => token !== undefined && token.kind !== "string" && token.text === text
-const paired = (tokens: readonly Token[], start: number, open: string, close: string): number => {
-  let depth = 0
-  for (let i = start; i < tokens.length; i += 1) {
-    if (is(tokens[i], open)) depth += 1
-    else if (is(tokens[i], close)) depth -= 1
-    if (depth === 0) return i
-  }
-  return -1
-}
-
-const blocksOf = (tokens: readonly Token[], kind: "model" | "datasource"): readonly { readonly name: string; readonly body: readonly Token[] }[] => {
-  const out: { name: string; body: readonly Token[] }[] = []
-  const inline = tokens.filter((t) => t.kind !== "newline")
-  let flat = 0
-  for (let i = 0; i < tokens.length; i += 1) {
-    const first = tokens[i]!
-    if (first.kind === "newline") continue
-    const name = inline[flat + 1]
-    const left = inline[flat + 2]
-    flat += 1
-    if (!is(first, kind) || name?.kind !== "word" || !is(left, "{")) continue
-    let start = i
-    while (start < tokens.length && tokens[start] !== left) start += 1
-    const end = paired(tokens, start, "{", "}")
-    if (end !== -1) out.push({ name: name.text, body: tokens.slice(start + 1, end) })
-  }
-  return out
-}
-
-const modelRows = (body: readonly Token[]): readonly (readonly Token[])[] => {
-  const rows: Token[][] = [[]]
-  let depth = 0
-  for (const token of body) {
-    if (token.kind === "newline") {
-      if (depth === 0 && rows.at(-1)!.length > 0) rows.push([])
-    } else {
-      if (is(token, "(") || is(token, "[")) depth += 1
-      if (is(token, ")") || is(token, "]")) depth -= 1
-      rows.at(-1)!.push(token)
-    }
-  }
-  return rows.filter((row) => row.length > 0)
-}
-
-const parseComposite = (tokens: readonly Token[]): PrismaCompositeUnique | undefined => {
-  if (!is(tokens[0], "@@") || (!is(tokens[1], "id") && !is(tokens[1], "unique")) || !is(tokens[2], "(") || !is(tokens[3], "[")) return undefined
-  const close = paired(tokens, 3, "[", "]")
-  if (close < 0) return undefined
-  const keys: string[] = []
-  for (let i = 4; i < close; i += 1) {
-    if (tokens[i]?.kind === "word") {
-      keys.push(tokens[i]!.text)
-      if (is(tokens[i + 1], "(")) {
-        const next = paired(tokens, i + 1, "(", ")")
-        if (next < 0) return undefined
-        i = next
-      }
-    } else if (!is(tokens[i], ",")) return undefined
-  }
-  const name = tokens.findIndex((t, i) => i > close && is(t, "name") && is(tokens[i + 1], ":") && tokens[i + 2]?.kind === "string")
-  return keys.length === 0 ? undefined : { name: name === -1 ? keys.join("_") : tokens[name + 2]!.text, fields: keys }
-}
-
-const buildModelSchema = (name: string, body: readonly Token[]): PrismaModelSchema => {
-  const fields: string[] = []
-  const uniqueFields: string[] = []
-  const generatedUniqueFields: string[] = []
-  const compositeUniques: PrismaCompositeUnique[] = []
-  for (const row of modelRows(body)) {
-    const composite = parseComposite(row)
-    if (composite !== undefined) compositeUniques.push(composite)
-    if (row[0]?.kind !== "word" || row[1]?.kind !== "word") continue
-    const field = row[0].text
-    fields.push(field)
-    if (row.some((t, i) => is(t, "@") && (is(row[i + 1], "id") || is(row[i + 1], "unique")))) {
-      uniqueFields.push(field)
-      if (row.some((t, i) => is(t, "@") && is(row[i + 1], "default") && is(row[i + 2], "(") && row[i + 3]?.kind === "word" && freshDefaults.has(row[i + 3]!.text)))
-        generatedUniqueFields.push(field)
-    }
-  }
+const buildModelSchema = (model: PrismaDmmfModel): PrismaModelSchema => {
+  const fields = model.fields.map((field) => field.name)
+  const unique = model.fields.filter((field) => field.isId || field.isUnique)
+  const keys = [...(model.primaryKey !== null ? [model.primaryKey] : []), ...model.uniqueIndexes]
   return {
-    modelName: name,
-    delegateName: delegateNameOf(name),
+    modelName: model.name,
+    delegateName: delegateNameOf(model.name),
     fields,
-    uniqueFields,
-    generatedUniqueFields,
-    compositeUniques,
+    uniqueFields: unique.map((field) => field.name),
+    generatedUniqueFields: unique.filter((field) => freshDefaults.has(defaultFunctionOf(field.default) ?? "")).map((field) => field.name),
+    compositeUniques: keys.map((key) => ({ name: key.name ?? key.fields.join("_"), fields: key.fields })),
     tenantFields: fields.filter((field) => TENANT_FIELD_NAMES.has(field)),
     sensitiveFields: fields.filter((field) => SENSITIVE_FIELD_NAMES.has(field)),
   }
 }
 
-const parseModelsFromText = (text: string): readonly PrismaModelSchema[] => blocksOf(lexSchema(text), "model").map((block) => buildModelSchema(block.name, block.body))
-
 const dedupeStrings = (items: readonly string[]): readonly string[] => [...new Set(items)]
 
-const dedupeComposites = (items: readonly PrismaCompositeUnique[]): readonly PrismaCompositeUnique[] => {
-  const seen = new Set<string>()
-  const out: PrismaCompositeUnique[] = []
-  for (const item of items) {
-    const key = `${item.name}:${item.fields.join(",")}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(item)
-  }
-  return out
-}
+const sameComposite = (a: PrismaCompositeUnique, b: PrismaCompositeUnique): boolean => a.name === b.name && a.fields.join() === b.fields.join()
 
+// Separate schemas in one project can declare the same model name. A key holds only when each declaration has it.
 const mergePair = (a: PrismaModelSchema, b: PrismaModelSchema): PrismaModelSchema => ({
   modelName: a.modelName,
   delegateName: a.delegateName,
   fields: dedupeStrings([...a.fields, ...b.fields]),
-  uniqueFields: dedupeStrings([...a.uniqueFields, ...b.uniqueFields]),
-  generatedUniqueFields: dedupeStrings([...a.generatedUniqueFields, ...b.generatedUniqueFields]),
-  compositeUniques: dedupeComposites([...a.compositeUniques, ...b.compositeUniques]),
+  uniqueFields: a.uniqueFields.filter((field) => b.uniqueFields.includes(field)),
+  generatedUniqueFields: a.generatedUniqueFields.filter((field) => b.generatedUniqueFields.includes(field)),
+  compositeUniques: a.compositeUniques.filter((key) => b.compositeUniques.some((other) => sameComposite(key, other))),
   tenantFields: dedupeStrings([...a.tenantFields, ...b.tenantFields]),
   sensitiveFields: dedupeStrings([...a.sensitiveFields, ...b.sensitiveFields]),
 })
@@ -215,20 +100,47 @@ const finalizeSchemaInfo = (byModel: Map<string, PrismaModelSchema>, sourcePaths
   return { byDelegate, byModel, sourcePaths, ...(provider !== undefined ? { provider } : {}) }
 }
 
-const schemaProvider = (text: string): string | undefined => {
-  for (const block of blocksOf(lexSchema(text), "datasource")) {
-    const body = block.body.filter((t) => t.kind !== "newline")
-    const provider = body.findIndex((t, i) => is(t, "provider") && is(body[i + 1], "=") && body[i + 2]?.kind === "string")
-    if (provider !== -1) return body[provider + 2]!.text
-  }
-  return undefined
+const mergeSchemas = (schemas: readonly Extract<PrismaSchemaResult, { ok: true }>[], sourcePaths: readonly string[]): PrismaSchemaInfo => {
+  const byModel = new Map<string, PrismaModelSchema>()
+  for (const model of schemas.flatMap((schema) => schema.models)) insertModel(byModel, buildModelSchema(model))
+  const providers = new Set(schemas.map((schema) => schema.provider))
+  return finalizeSchemaInfo(byModel, sourcePaths, providers.size === 1 ? [...providers][0] : undefined)
 }
 
-/** Parse a single `schema.prisma` document into indexed model metadata. */
-export const parsePrismaSchemaText = (text: string, sourcePath = "schema.prisma"): PrismaSchemaInfo => {
-  const byModel = new Map<string, PrismaModelSchema>()
-  for (const model of parseModelsFromText(text)) insertModel(byModel, model)
-  return finalizeSchemaInfo(byModel, [sourcePath], schemaProvider(text))
+/** Parse one `schema.prisma` document into indexed model metadata. Throws the validator message for an invalid schema. */
+export const parsePrismaSchemaText = async (text: string, sourcePath = "schema.prisma"): Promise<PrismaSchemaInfo> => {
+  const result = readPrismaSchema(await loadPrismaEngine(), [[sourcePath, text]])
+  if (!result.ok) throw new Error(`${result.error.path}:${result.error.line}: ${result.error.message}`)
+  return mergeSchemas([result], [sourcePath])
+}
+
+const directoryOf = (path: string): readonly string[] => path.split("/").slice(0, -1)
+const sharedDepth = (a: readonly string[], b: readonly string[]): number => {
+  const end = a.findIndex((part, index) => part !== b[index])
+  return end === -1 ? a.length : end
+}
+
+/**
+ * Split the schema files of a project into separate schemas. Each file with a datasource block starts a schema. Another
+ * file joins the schema whose directory is nearest. Files without such a schema form one schema together.
+ */
+const groupSources = (engine: PrismaEngine, sources: readonly PrismaSource[]): readonly (readonly PrismaSource[])[] => {
+  const roots = new Set(sources.filter((source) => prismaDatasources(engine, [source]).length > 0).map(([path]) => path))
+  const groups = new Map([...roots].map((path) => [path, [] as PrismaSource[]]))
+  const loose: PrismaSource[] = []
+  for (const source of sources) {
+    const [path] = source
+    if (roots.has(path)) {
+      groups.get(path)!.push(source)
+      continue
+    }
+    const near = [...roots].map((root) => ({ root, atTop: directoryOf(root).length === 0, depth: sharedDepth(directoryOf(root), directoryOf(path)) }))
+    const best = Math.max(0, ...near.map(({ depth }) => depth))
+    const owners = near.filter(({ atTop, depth }) => depth === best && (depth > 0 || atTop))
+    if (owners.length === 0) loose.push(source)
+    for (const { root } of owners) groups.get(root)!.push(source)
+  }
+  return [...groups.values(), ...(loose.length > 0 ? [loose] : [])]
 }
 
 /** Return true if a relative path looks like a Prisma schema file outside `node_modules`. */
@@ -254,21 +166,29 @@ const collectFromProject = (ctx: FrameworkVerifyContext, out: Map<string, string
   }
 }
 
-/** Load and merge all Prisma schema files visible in a `FrameworkVerifyContext`. */
-export const loadPrismaSchemaFromContext = (ctx: FrameworkVerifyContext): PrismaSchemaInfo | undefined => {
-  const sources = new Map<string, string>()
-  collectFromCodeFiles(ctx.codeFiles, sources)
-  collectFromProject(ctx, sources)
-  if (sources.size === 0) return undefined
-  const byModel = new Map<string, PrismaModelSchema>()
-  for (const text of sources.values()) {
-    for (const model of parseModelsFromText(text)) insertModel(byModel, model)
+/** Load and validate all Prisma schema files visible in a `FrameworkVerifyContext`. */
+export const loadPrismaSchemaFromContext = async (ctx: FrameworkVerifyContext): Promise<PrismaSchemaLoad> => {
+  const files = new Map<string, string>()
+  collectFromCodeFiles(ctx.codeFiles, files)
+  collectFromProject(ctx, files)
+  if (files.size === 0) return { status: "none" }
+  const sources: readonly PrismaSource[] = [...files]
+  try {
+    const engine = await loadPrismaEngine(ctx.project?.rootDir)
+    const results = groupSources(engine, sources).map((group) => readPrismaSchema(engine, group))
+    const errors = results.flatMap((result) => (result.ok ? [] : [result.error]))
+    if (errors.length > 0) return { status: "invalid", errors }
+    return {
+      status: "valid",
+      schema: mergeSchemas(
+        results.flatMap((result) => (result.ok ? [result] : [])),
+        [...files.keys()]
+      ),
+    }
+  } catch (error) {
+    const message = `Prisma schema engine failed: ${error instanceof Error ? error.message : String(error)}`
+    return { status: "invalid", errors: [{ path: sources[0]![0], line: 1, message }] }
   }
-  return finalizeSchemaInfo(
-    byModel,
-    [...sources.keys()],
-    [...sources.values()].map(schemaProvider).find((provider) => provider !== undefined)
-  )
 }
 
 /** Look up a model schema by its Prisma client delegate name (e.g. `user`, `invoice`, `apiKey`). */

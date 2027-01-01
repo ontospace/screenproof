@@ -2,9 +2,9 @@
 // snapshots are explicit terms, independent of SQL placeholder spelling.
 import { unwrapExpr, type TsExpression } from "../../verify/ast-utils"
 import { accessOf, isPooledReceiver, nodeKey, sourceValueOf, stableAccess, type ScalarLiteral } from "./source-identity"
-import { parseSqlStatement, sqlColumnIn, type SqlComparison, type SqlPredicate, type SqlScalar, type SqlTable } from "./sql-ir"
+import { lowerSql, sqlColumnIn, type SqlComparison, type SqlPredicate, type SqlScalar, type SqlStatement, type SqlTable } from "./sql-ir"
 import type { CallNode, ReadVar, ToctouAnalysis, WriteHit } from "./toctou-classify"
-import type { SqlCall } from "./toctou-sql"
+import { extractSqlCalls, type SqlCall } from "./toctou-sql"
 
 export type RowTerm =
   | { readonly kind: "constant"; readonly value: ScalarLiteral }
@@ -119,6 +119,12 @@ const sqlPredicate = (ctx: RowContext, sql: SqlCall, table: SqlTable, p: SqlPred
   }
 }
 
+const statementOf = (sql: SqlCall): SqlStatement => {
+  const lowering = lowerSql(sql)
+  if (lowering.status === "statement") return lowering.statement
+  return fail(lowering.status === "fragment" ? "dynamic SQL statement" : lowering.reason)
+}
+
 const sqlCallOf = (ctx: RowContext, node: CallNode, calls: readonly SqlCall[]): SqlCall | undefined => {
   const matching = calls.filter((sql) => sql.node === node || ctx.an.prog.ts.isTaggedTemplateExpression(sql.node))
   if (matching.length > 1) return fail("multiple SQL operations at one call site")
@@ -217,8 +223,8 @@ export const lowerReadWhere = (ctx: RowContext): RowPredicate | undefined => {
   const read = ctx.read
   const sql = sqlCallOf(ctx, read.node, read.sqlCalls)
   if (sql !== undefined) {
-    const statement = parseSqlStatement(sql.sql)
-    if (statement?.kind !== "select") return fail("SQL SELECT has unsupported clauses")
+    const statement = statementOf(sql)
+    if (statement.kind !== "select") return fail("SQL SELECT has unsupported clauses")
     return statement.where !== undefined ? sqlPredicate(ctx, sql, statement.table, statement.where) : undefined
   }
   const chain = ctx.an.callChain(read.node)
@@ -247,22 +253,23 @@ const ormAssignments = (ctx: RowContext, w: WriteHit, field: string): readonly (
       return fail(`unsupported ORM update on ${column}`)
     }
     if (set !== undefined && ts.isTaggedTemplateExpression(value)) {
-      const sql = ctx.an.callChain(w.node).find((link) => link.name === "update")?.call.arguments[0]
-      const parts = ts.isTemplateExpression(value.template) ? value.template.templateSpans : []
-      const objectRef = sql !== undefined ? stableAccess(ctx.an.prog, sql) : undefined
-      const ref = parts[0] !== undefined ? accessOf(ctx.an.prog, parts[0].expression) : undefined
-      const token = parts[0]?.literal.text.trim()
+      const table = ctx.an.callChain(w.node).find((link) => link.name === "update")?.call.arguments[0]
+      const fragment = extractSqlCalls(ts, value)[0]
+      const lowering = fragment !== undefined ? lowerSql(fragment) : undefined
+      const delta = lowering?.status === "fragment" ? lowering.expression : undefined
+      const base = fragment?.params[0] !== undefined ? accessOf(ctx.an.prog, fragment.params[0]) : undefined
+      const objectRef = table !== undefined ? stableAccess(ctx.an.prog, table) : undefined
       if (
-        ts.isTemplateExpression(value.template) &&
-        value.template.head.text.trim() === "" &&
-        parts.length === 2 &&
-        parts[1]!.literal.text.trim() === "" &&
-        ref?.key === column &&
+        delta?.kind === "arithmetic" &&
+        delta.left.kind === "parameter" &&
+        delta.left.index === 0 &&
+        delta.right.kind === "parameter" &&
+        base?.key === column &&
         objectRef !== undefined &&
-        stableAccess(ctx.an.prog, ref.object) === objectRef &&
-        (token === "-" || token === "+")
+        stableAccess(ctx.an.prog, base.object) === objectRef
       ) {
-        return [column, { kind: "arithmetic", op: token, left: col(column), right: rowTerm(ctx, parts[1]!.expression) }]
+        const operand = fragment?.params[delta.right.index]
+        if (operand !== undefined) return [column, { kind: "arithmetic", op: delta.op, left: col(column), right: rowTerm(ctx, operand) }]
       }
       return fail("unsupported Drizzle SQL assignment")
     }
@@ -273,8 +280,8 @@ const ormAssignments = (ctx: RowContext, w: WriteHit, field: string): readonly (
 export const lowerRowUpdate = (ctx: RowContext, w: WriteHit, field: string): RowUpdate => {
   const sql = sqlCallOf(ctx, w.node, w.sqlCalls)
   if (sql !== undefined) {
-    const statement = parseSqlStatement(sql.sql)
-    if (statement?.kind !== "update" && statement?.kind !== "delete") return fail("SQL UPDATE/DELETE has unsupported clauses")
+    const statement = statementOf(sql)
+    if (statement.kind !== "update" && statement.kind !== "delete") return fail("SQL UPDATE/DELETE has unsupported clauses")
     const assignments = [...statement.assignments].map(([key, value]) => [key, sqlTerm(ctx, sql, statement.table, value)] as const)
     if (statement.kind === "update" && !statement.assignments.has(field)) return fail(`missing exact SQL update column ${field}`)
     return { assignments, ...(statement.where !== undefined ? { where: sqlPredicate(ctx, sql, statement.table, statement.where) } : {}) }

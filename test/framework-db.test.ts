@@ -10,6 +10,7 @@ import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
 import { findBayleafBinary, proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 import { checkDafnyVacuity } from "../src/verify/vacuity"
+import { loadSqlParser } from "../src/lang/sql/parser"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/db/TransactionKernel.dfy")
@@ -17,6 +18,8 @@ const DOUBLE_SPEND_PATH = resolve(REPO_ROOT, "examples/db/DoubleSpendCheckout.ts
 const LEAKED_TX_PATH = resolve(REPO_ROOT, "examples/db/LeakedTransaction.ts")
 
 const hasRawSolverNoise = (text: string): boolean => /\bDafnyDt!|\bpoly!/.test(text)
+
+beforeAll(loadSqlParser)
 
 describe("Database & Workflows framework plugin", () => {
   let registeredByTest = false
