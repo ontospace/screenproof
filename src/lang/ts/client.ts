@@ -152,7 +152,7 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
     const opened = await open(sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
     const project = opened.program.getProject()
     return {
-      checker: new TypeChecker(project.checker, project),
+      checker: new TypeChecker(project.checker, project, opened.files),
       getSourceFile: (path) => opened.files.get(path),
       syntaxErrors: opened.errors,
       getSemanticDiagnostics: () => opened.program.getSemanticDiagnostics(),

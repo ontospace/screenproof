@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { resolve } from "node:path"
 import * as ast from "tsrs/ast"
+import { isTypeOnlyImport, questionTokenOf } from "../src/lang/ts/compat"
 import { closeCompiler, createProgram, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
 
 afterAll(closeCompiler)
@@ -50,6 +51,26 @@ test("an import edge decides the target, and a missing edge stays unresolved", a
   }
   expect(await typeOfK([{ directory: "/w/src", specifier: "virt", target: "/w/lib/z.ts" }])).toBe("7")
   expect(await typeOfK([])).toBe("any")
+})
+
+test("a query accepts a node of another tree with the same text, and rejects other text", async () => {
+  const code = "/** doc */ export const k = { v: 7 }\nexport const m = k.v"
+  const program = await createProgram([{ path: "/a.ts", code }], options)
+  const nameIn = async (text: string): Promise<ast.Node> => initializer((await parseSources([{ path: "/a.ts", code: text }])).get("/a.ts")!, 1).name
+  const symbol = await program.checker.getSymbolAtLocation(await nameIn(code))
+  expect(symbol!.valueDeclaration).toBe(initializer(program.getSourceFile("/a.ts")!, 1))
+  const stale = await nameIn(`\n${code}`)
+  expect(program.checker.getSymbolAtLocation(stale)).rejects.toThrow("does not contain this version")
+  await program.dispose()
+})
+
+test("optional members and type-only imports read through the renamed fields", async () => {
+  const code = "import type { A } from './b'\nimport { B } from './b'\ninterface I { a?: A; b: B; c?(): void }\nclass C { d?: A; e!: A }"
+  const file = (await parseSources([{ path: "/a.ts", code }])).get("/a.ts")!
+  const clause = (index: number) => (file.statements[index] as ast.ImportDeclaration).importClause
+  expect([isTypeOnlyImport(clause(0)), isTypeOnlyImport(clause(1))]).toEqual([true, false])
+  const members = [...(file.statements[2] as ast.InterfaceDeclaration).members, ...(file.statements[3] as ast.ClassDeclaration).members]
+  expect(members.map((member) => questionTokenOf(member) !== undefined)).toEqual([true, false, true, true, false])
 })
 
 test.each(["bun", "node"])(

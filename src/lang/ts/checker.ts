@@ -10,7 +10,7 @@ import type {
   Symbol as RemoteSymbol,
   Type as RemoteType,
 } from "tsrs/async"
-import { SymbolFlags, TypeFlags } from "./compat"
+import { IndexKind, SignatureKind, SymbolFlags, TypeFlags } from "./compat"
 
 export interface Symbol {
   readonly id: number
@@ -82,16 +82,50 @@ const remoteType = (type: Type): RemoteType => remoteTypes.get(type)!
 
 type Maybe<T> = T | undefined
 
+const childrenOf = (node: ast.Node): ast.Node[] => {
+  const out: ast.Node[] = [...(node.jsDoc ?? [])]
+  node.forEachChild((child) => void out.push(child))
+  return out
+}
+const pairNodes = (from: ast.Node, to: ast.Node, pairs: WeakMap<ast.Node, ast.Node>): void => {
+  const queue: (readonly [ast.Node, ast.Node])[] = [[from, to]]
+  for (const [left, right] of queue) {
+    if (left.kind !== right.kind || left.pos !== right.pos || left.end !== right.end) throw new Error("Two trees of one text have different shapes")
+    pairs.set(left, right)
+    const others = childrenOf(right)
+    for (const [index, child] of childrenOf(left).entries()) queue.push([child, others[index]!])
+  }
+}
+
 /** Mirrors the checker methods that the verifiers use. */
 export class TypeChecker {
   private readonly symbols = new WeakMap<RemoteSymbol, Promise<Symbol>>()
   private readonly types = new Map<number, Promise<Type>>()
   private readonly signatures = new WeakMap<RemoteSignature, Promise<Signature>>()
+  private readonly translated = new WeakMap<ast.SourceFile, WeakMap<ast.Node, ast.Node>>()
 
   constructor(
     private readonly remote: RemoteChecker,
-    private readonly project: RemoteProject
+    private readonly project: RemoteProject,
+    private readonly files: ReadonlyMap<string, ast.SourceFile>
   ) {}
+
+  /** The node of this program that matches `node`. Another tree of the same path and text has the same shape. */
+  private own<T extends ast.Node>(node: T): T {
+    const from = node.getSourceFile()
+    const to = this.files.get(String(from.fileName))
+    if (to === from) return node
+    if (to === undefined || to.text !== from.text) throw new Error(`The program does not contain this version of ${from.fileName}`)
+    let pairs = this.translated.get(from)
+    if (pairs === undefined) {
+      pairs = new WeakMap()
+      pairNodes(from, to, pairs)
+      this.translated.set(from, pairs)
+    }
+    const match = pairs.get(node)
+    if (match === undefined) throw new Error(`No matching node at ${from.fileName}:${node.pos}`)
+    return match as T
+  }
 
   private async node(handle: Maybe<NodeHandle>): Promise<Maybe<ast.Node>> {
     return handle === undefined ? undefined : await handle.resolve(this.project)
@@ -224,16 +258,16 @@ export class TypeChecker {
   }
 
   async getSymbolAtLocation(node: ast.Node): Promise<Maybe<Symbol>> {
-    return this.maybeSymbol(await this.remote.getSymbolAtLocation(node))
+    return this.maybeSymbol(await this.remote.getSymbolAtLocation(this.own(node)))
   }
   async getTypeAtLocation(node: ast.Node): Promise<Type> {
-    return this.type(await this.remote.getTypeAtLocation(node))
+    return this.type(await this.remote.getTypeAtLocation(this.own(node)))
   }
   async getShorthandAssignmentValueSymbol(node: ast.Node): Promise<Maybe<Symbol>> {
-    return this.maybeSymbol(await this.remote.getShorthandAssignmentValueSymbol(node))
+    return this.maybeSymbol(await this.remote.getShorthandAssignmentValueSymbol(this.own(node)))
   }
   async getExportSpecifierLocalTargetSymbol(node: ast.ExportSpecifier | ast.Identifier): Promise<Maybe<Symbol>> {
-    return this.maybeSymbol(await this.remote.getExportSpecifierLocalTargetSymbol(node))
+    return this.maybeSymbol(await this.remote.getExportSpecifierLocalTargetSymbol(this.own(node)))
   }
   async getAliasedSymbol(symbol: Symbol): Promise<Symbol> {
     return this.symbol(await this.remote.getAliasedSymbol(remoteSymbol(symbol)))
@@ -248,13 +282,13 @@ export class TypeChecker {
     return this.type(await this.remote.getTypeOfSymbol(remoteSymbol(symbol)))
   }
   async getTypeOfSymbolAtLocation(symbol: Symbol, node: ast.Node): Promise<Type> {
-    return this.type(await this.remote.getTypeOfSymbolAtLocation(remoteSymbol(symbol), node))
+    return this.type(await this.remote.getTypeOfSymbolAtLocation(remoteSymbol(symbol), this.own(node)))
   }
   async getTypeFromTypeNode(node: ast.TypeNode): Promise<Type> {
-    return this.type(await this.remote.getTypeFromTypeNode(node))
+    return this.type(await this.remote.getTypeFromTypeNode(this.own(node)))
   }
   async typeToString(type: Type, enclosing?: ast.Node): Promise<string> {
-    return this.remote.typeToString(remoteType(type), enclosing)
+    return this.remote.typeToString(remoteType(type), enclosing && this.own(enclosing))
   }
   async isArrayType(type: Type): Promise<boolean> {
     return this.remote.isArrayType(remoteType(type))
@@ -281,7 +315,7 @@ export class TypeChecker {
     )
   }
   getIndexTypeOfType(type: Type, kind: number): Promise<Maybe<Type>> {
-    return kind === 1 ? type.getNumberIndexType() : type.getStringIndexType()
+    return kind === IndexKind.Number ? type.getNumberIndexType() : type.getStringIndexType()
   }
   async getTypeArguments(type: Type): Promise<readonly Type[]> {
     const raw = remoteType(type)
@@ -294,22 +328,22 @@ export class TypeChecker {
     return type.getNonNullableType()
   }
   async getResolvedSignature(node: ast.CallLikeExpression): Promise<Maybe<Signature>> {
-    return this.maybeSignature(await this.remote.getResolvedSignature(node))
+    return this.maybeSignature(await this.remote.getResolvedSignature(this.own(node)))
   }
   async getSignatureFromDeclaration(node: ast.SignatureDeclaration): Promise<Maybe<Signature>> {
-    return this.maybeSignature(await this.remote.getSignatureFromDeclaration(node))
+    return this.maybeSignature(await this.remote.getSignatureFromDeclaration(this.own(node)))
   }
   getSignaturesOfType(type: Type, kind: number): Promise<readonly Signature[]> {
-    return kind === 0 ? type.getCallSignatures() : type.getConstructSignatures()
+    return kind === SignatureKind.Call ? type.getCallSignatures() : type.getConstructSignatures()
   }
   getReturnTypeOfSignature(signature: Signature): Promise<Type> {
     return signature.getReturnType()
   }
   async resolveName(name: string, location: ast.Node | undefined, meaning: SymbolFlags, excludeGlobals: boolean): Promise<Maybe<Symbol>> {
-    return this.maybeSymbol(await this.remote.resolveName(name, meaning, location, excludeGlobals))
+    return this.maybeSymbol(await this.remote.resolveName(name, meaning, location && this.own(location), excludeGlobals))
   }
   async getConstantValue(node: ast.EnumMember | ast.PropertyAccessExpression | ast.ElementAccessExpression): Promise<string | number | undefined> {
-    return this.remote.getConstantValue(node)
+    return this.remote.getConstantValue(this.own(node))
   }
   async getStringType(): Promise<Type> {
     return this.type(await this.remote.getStringType())

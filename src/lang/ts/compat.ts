@@ -46,3 +46,12 @@ export const Extension = {
   Cts: ".cts",
   Dcts: ".d.cts",
 } as const
+
+/** `import type x`. tsrs stores the phase keyword instead of a flag. */
+export const isTypeOnlyImport = (clause: ast.ImportClause | undefined): boolean => clause?.phaseModifier === ast.SyntaxKind.TypeKeyword
+
+/** The `?` of an optional member. tsrs stores `?` and `!` of a member in one field. */
+export const questionTokenOf = (node: ast.Node): ast.Node | undefined => {
+  const { questionToken, postfixToken } = node as ast.Node & { readonly questionToken?: ast.Node; readonly postfixToken?: ast.Node }
+  return questionToken ?? (postfixToken?.kind === ast.SyntaxKind.QuestionToken ? postfixToken : undefined)
+}
