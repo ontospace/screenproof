@@ -2,6 +2,9 @@ import { expect, test } from "bun:test"
 import { runAutoProofs } from "../src/verify/auto-proof"
 import { replayBranchInputs } from "../src/verify/auto-proof/float-replay"
 import { loadTypeScript } from "../src/verify/ast-utils"
+import { getOrCreateDataflowProgram } from "../src/verify/ts-dataflow"
+import { lowerProgram } from "../src/verify/auto-proof/float-program"
+import { entryGraphs } from "../src/verify/auto-proof/float-scope"
 
 const path = "src/api.ts"
 const status = { path: "src/status.ts", code: "export let initialized=false; export function start(){initialized=true}" }
@@ -58,3 +61,52 @@ test("an erased initialization failure cannot hide a guard on the imported input
   expect(live?.reached).toEqual([])
   expect(live?.completion).toBe("inconclusive")
 })
+
+for (const edit of [false, true])
+  test("foreign guards still control the selected caller with a " + (edit ? "conditional" : "fixed") + " result", async () => {
+    const files = [
+      {
+        path: "src/value.ts",
+        code: `if(false)throw new Error("dead startup");
+      export function value(x:number) {
+        if(x>2)return ${edit ? 5 : 1}
+        return 1
+      }`,
+      },
+      {
+        path,
+        code: `import {value} from "./value"
+export function choose(x:number) {
+  if(value(x)===5) return true
+  return false
+}`,
+      },
+    ]
+    const rule = "ts/unreachable-or-assertion-fail"
+    const opts = { onlyFiles: new Set([path]), enabledRuleIds: new Set([rule]), explainBranches: true } as const
+    const ts = (await loadTypeScript())!
+    const prog = getOrCreateDataflowProgram(ts, files)
+    const root = prog.getSourceFile(path)!
+    const dependencies = entryGraphs(
+      prog,
+      files.map((f) => prog.getSourceFile(f.path)!)
+    )(root)
+    expect(dependencies).toHaveLength(2)
+    const { model } = lowerProgram(prog, dependencies, new Set([root]), opts)
+    expect(model.obligations.length).toBeGreaterThan(0)
+    expect(model.obligations.every((o) => o.node.getSourceFile() === root)).toBe(true)
+    const wide = lowerProgram(prog, dependencies, new Set([root]), { ...opts, enabledRuleIds: new Set([rule, "ts/non-termination"]) })
+    expect(wide.model.obligations.some((o) => o.node.getSourceFile() !== root && o.code === rule)).toBe(true)
+    expect(wide.model.obligations.filter((o) => o.node.getSourceFile() === root && o.code === rule)).toHaveLength(model.obligations.length)
+    const result = await runAutoProofs(files, opts)
+    const level = edit ? "smt-proved" : "static-ir-proved"
+    expect(result.branches?.find((b) => b.arm === "then")).toMatchObject({
+      location: path + ":3",
+      condition: "value(x)===5",
+      status: edit ? "reachable" : "unreachable",
+      level,
+      ...(edit ? { witness: ["x = 3"] } : {}),
+    })
+    expect(result.branches?.find((b) => b.arm === "else")).toMatchObject({ location: path + ":3", status: "reachable", level })
+    expect(result.findings).toEqual(edit ? [] : [expect.objectContaining({ location: path + ":3", code: rule, severity: "error", level })])
+  })

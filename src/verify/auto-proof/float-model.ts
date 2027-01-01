@@ -338,7 +338,12 @@ export class FloatModel {
   exhausted = false
   hasClasses = false
 
-  constructor(prog: DataflowProgram, opts: AutoProofOptions, runtimeCheck = false) {
+  constructor(
+    prog: DataflowProgram,
+    opts: AutoProofOptions,
+    runtimeCheck = false,
+    readonly reachabilityFiles?: ReadonlySet<import("../ast-utils").TsSourceFile>
+  ) {
     this.runtimeCheck = runtimeCheck
     this.prog = prog
     this.opts = opts
@@ -457,6 +462,11 @@ export class FloatModel {
   offer(s: FlowState, spec: ObSpec, frame?: Frame): void {
     if (frame?.secondary && spec.unreachable === true && !this.directHelpers.has(frame.fn)) return
     if (this.opts.enabledRuleIds !== undefined && !this.opts.enabledRuleIds.has(spec.code)) return
+    // Preserve the transfer, including calls back into the selected files.
+    // In a reachability-only run neither loopDemand nor reportFloatProgram
+    // consumes a foreign guard snapshot. Numeric caller obligations and
+    // termination dependents use their original, wider collection below.
+    if (this.reachabilityFiles && !this.reachabilityFiles.has(spec.node.getSourceFile())) return
     this.obligations.push({
       ...spec,
       state: snapshotObligation(s),

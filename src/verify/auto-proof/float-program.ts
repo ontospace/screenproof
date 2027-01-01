@@ -70,7 +70,8 @@ const lowerGraph = (
   compact = false,
   replay?: ReplayEntry
 ): { model: FloatModel; studies: LoopStudy[]; groups: RecGroup[]; sources: readonly TsSourceFile[] } => {
-  const m = new FloatModel(prog, opts, runtimeRoot !== undefined)
+  const local = opts.enabledRuleIds?.size === 1 && opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail")
+  const m = new FloatModel(prog, opts, runtimeRoot !== undefined, local && files.size < allFiles.length ? files : undefined)
   m.compactPaths = compact
   // The first pass will be discarded on exhaustion. Do not retain heaps,
   // recursive edges or call the solver for another entry on this pass.
