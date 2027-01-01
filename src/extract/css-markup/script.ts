@@ -16,12 +16,22 @@ export interface Listener extends CssSite {
   /** The selector that finds the element, when the program gives it as a string. */
   readonly selector?: string
   readonly receiver: string
+  /** Literal `propertyName` / `animationName` values checked by the listener callback. */
+  readonly filters?: readonly string[]
+  /** True when the callback inspects `propertyName` / `animationName` in a way that is not a finite literal set. */
+  readonly openFilter?: boolean
+}
+
+export interface PropertySet extends CssSite {
+  readonly name: string
+  /** Finite string values assigned to the custom property, when statically known. */
+  readonly values?: readonly string[]
 }
 
 export interface ScriptFacts {
   readonly modules: ModuleUse[]
   /** Custom properties that the program sets, and that it reads with `getPropertyValue`. */
-  readonly sets: (CssSite & { readonly name: string })[]
+  readonly sets: PropertySet[]
   readonly reads: (CssSite & { readonly name: string })[]
   /** Calls that set or read a property whose name is not known. */
   readonly openSets: CssSite[]
@@ -64,11 +74,105 @@ export const readScript = async (
     const all = (await possibleTexts(reader, node)).map(({ text }) => text)
     return all.some((text) => text.includes("\0")) ? undefined : all
   }
-  const property = async (node: Expression | undefined, kind: "sets" | "reads"): Promise<void> => {
+  const property = async (node: Expression | undefined, kind: "sets" | "reads", valueNode?: Expression): Promise<void> => {
     if (node === undefined) return
     const names = await texts(node)
     if (names === undefined) out[kind === "sets" ? "openSets" : "openReads"].push(at(node))
-    else for (const name of names) if (name.startsWith("--")) out[kind].push({ ...at(node), name })
+    else {
+      const values = kind === "sets" && valueNode !== undefined ? await texts(valueNode) : undefined
+      for (const name of names)
+        if (name.startsWith("--")) {
+          if (kind === "sets") out.sets.push({ ...at(node), name, ...(values === undefined ? {} : { values }) })
+          else out.reads.push({ ...at(node), name })
+        }
+    }
+  }
+  const readListenerFilters = async (
+    handlerInput: Expression | undefined,
+    event: string,
+    depth = 0
+  ): Promise<{ readonly filters: readonly string[]; readonly openFilter: boolean }> => {
+    if (handlerInput === undefined || depth > 3) return { filters: [], openFilter: false }
+    const field = event === "transitionend" ? "propertyName" : "animationName"
+    const handler = unwrapExpr(ts, handlerInput)
+    if (ts.isIdentifier(handler) && reader.program !== undefined) {
+      const symbol = await reader.program.symbolOf(handler)
+      const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
+      if (decl !== undefined && ts.isFunctionDeclaration(decl) && decl.body !== undefined) return await scanHandler(decl.parameters[0]?.name, decl.body, field)
+      if (decl !== undefined && ts.isVariableDeclaration(decl) && decl.initializer !== undefined) return await readListenerFilters(decl.initializer, event, depth + 1)
+      return { filters: [], openFilter: true }
+    }
+    if (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) return await scanHandler(handler.parameters[0]?.name, handler.body, field)
+    return { filters: [], openFilter: false }
+  }
+  const scanHandler = async (param: Node | undefined, body: Node, field: string): Promise<{ readonly filters: readonly string[]; readonly openFilter: boolean }> => {
+    let eventName: string | undefined
+    let aliasName: string | undefined
+    if (param !== undefined && ts.isIdentifier(param)) eventName = param.text
+    else if (param !== undefined && ts.isObjectBindingPattern(param)) {
+      for (const el of param.elements) {
+        const prop = el.propertyName ?? el.name
+        if (prop !== undefined && ts.isIdentifier(prop) && prop.text === field && el.name !== undefined && ts.isIdentifier(el.name)) aliasName = el.name.text
+      }
+    }
+    if (eventName === undefined && aliasName === undefined) return { filters: [], openFilter: false }
+    const isField = (input: Node): boolean => {
+      const node = unwrapExpr(ts, input as Expression)
+      if (aliasName !== undefined && ts.isIdentifier(node) && node.text === aliasName) return true
+      return eventName !== undefined && ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === eventName && node.name.text === field
+    }
+    const filters = new Set<string>()
+    let openFilter = false
+    const recordValues = async (expr: Expression): Promise<void> => {
+      const resolved = await texts(expr)
+      if (resolved === undefined || resolved.length === 0) openFilter = true
+      else for (const item of resolved) filters.add(item)
+    }
+    const walk = async (node: Node): Promise<void> => {
+      if (node !== body && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node))) return
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        const isEq =
+          op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken
+        if (isEq && (isField(node.left) || isField(node.right))) {
+          await recordValues((isField(node.left) ? node.right : node.left) as Expression)
+          return
+        }
+      }
+      if (ts.isSwitchStatement(node) && isField(node.expression)) {
+        for (const clause of node.caseBlock.clauses) if (ts.isCaseClause(clause)) await recordValues(clause.expression)
+        return
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "includes" &&
+        node.arguments[0] !== undefined &&
+        isField(node.arguments[0])
+      ) {
+        const arr = unwrapExpr(ts, node.expression.expression)
+        if (ts.isArrayLiteralExpression(arr)) {
+          for (const el of arr.elements) await recordValues(el as Expression)
+          return
+        }
+        openFilter = true
+        return
+      }
+      if (isField(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        openFilter = true
+        return
+      }
+      const children: Node[] = []
+      ts.forEachChild(node, (child) => {
+        children.push(child)
+      })
+      for (const child of children) await walk(child)
+    }
+    await walk(body)
+    return { filters: [...filters], openFilter }
   }
   const addClasses = async (node: Expression): Promise<void> => {
     const { parts, open } = await readClasses(reader, node)
@@ -102,10 +206,11 @@ export const readScript = async (
     if (ts.isImportDeclaration(node)) return
     if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) out.strings.add(node.text)
     if (ts.isPropertyAssignment(node) && (ts.isStringLiteralLike(node.name) || ts.isComputedPropertyName(node.name))) {
-      if (ts.isStringLiteralLike(node.name) && node.name.text.startsWith("--")) out.sets.push({ ...at(node), name: node.name.text })
+      const values = await texts(node.initializer)
+      if (ts.isStringLiteralLike(node.name) && node.name.text.startsWith("--")) out.sets.push({ ...at(node), name: node.name.text, ...(values === undefined ? {} : { values }) })
       if (ts.isComputedPropertyName(node.name)) {
         const names = await texts(node.name.expression)
-        for (const name of names ?? []) if (name.startsWith("--")) out.sets.push({ ...at(node), name })
+        for (const name of names ?? []) if (name.startsWith("--")) out.sets.push({ ...at(node), name, ...(values === undefined ? {} : { values }) })
       }
       await visit(node.initializer)
       return
@@ -114,7 +219,7 @@ export const readScript = async (
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const { name, expression } = node.expression
       const args = node.arguments as readonly Expression[]
-      if (name.text === "setProperty") await property(args[0], "sets")
+      if (name.text === "setProperty") await property(args[0], "sets", args[1])
       if (name.text === "getPropertyValue") await property(args[0], "reads")
       if (["add", "toggle", "replace", "remove"].includes(name.text) && ts.isPropertyAccessExpression(expression) && expression.name.text === "classList")
         for (const argument of name.text === "toggle" ? args.slice(0, 1) : name.text === "remove" ? [] : args)
@@ -129,7 +234,15 @@ export const readScript = async (
         for (const event of (await texts(args[0])) ?? [])
           if (event === "transitionend" || event === "animationend") {
             const selector = await selectorOf(expression)
-            out.listeners.push({ ...at(node), event, receiver: expression.getText(source), ...(selector === undefined ? {} : { selector }) })
+            const { filters, openFilter } = await readListenerFilters(args[1], event)
+            out.listeners.push({
+              ...at(node),
+              event,
+              receiver: expression.getText(source),
+              ...(selector === undefined ? {} : { selector }),
+              ...(filters.length === 0 ? {} : { filters }),
+              ...(openFilter ? { openFilter: true } : {}),
+            })
           }
       }
     }
