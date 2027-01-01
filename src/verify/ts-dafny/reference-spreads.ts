@@ -1,6 +1,7 @@
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { resolveTypeAlias } from "./lower-type-aliases"
+import { materializedArrayCopy } from "./slot-materialization"
 import type { IrExpr } from "./types"
 
 const setSpread = "spSetSpread"
@@ -17,8 +18,7 @@ export const lowerSingleSpread = (source: IrExpr, ctx: ExprLowerCtx): IrExpr => 
   if (type.kind === "set" || source.kind === "set" || (source.kind === "call" && source.name === "SeqToSet")) {
     return { kind: "call", name: setSpread, args: [source] }
   }
-  ctx.usePrelude("SeqCopy")
-  return { kind: "call", name: "SeqCopy", args: [source] }
+  return materializedArrayCopy(source, "SeqCopy", ctx)
 }
 
 /** A Set's cardinality fixes the spread's length independently of insertion

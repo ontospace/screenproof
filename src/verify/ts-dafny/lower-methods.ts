@@ -20,6 +20,7 @@ import { lowerArrayPosition } from "./reference-positions"
 import { requiredReceiver } from "./projection"
 import { joinArray, prepareSearch, splitString } from "./method-array-values"
 import { evaluateSourceOnce } from "./source-evaluation"
+import { materializedArrayCopy } from "./slot-materialization"
 import type { IrExpr } from "./types"
 import { liftReferenceOption } from "./reference-targets"
 
@@ -259,6 +260,7 @@ const lowerOnPayload = (
       return acc
     }
     case "toReversed":
+      if (ctx) return materializedArrayCopy(target, "SeqReverse", ctx)
       usePrelude("SeqReverse")
       return { kind: "call", name: "SeqReverse", args: [target] }
     case "at": {

@@ -136,3 +136,33 @@ it("does not claim unknown inputs are never arrays", async () => {
   expect(result.status).toBe("unknown")
   expect(result.verifiedFunctions).not.toContain("list")
 }, 25_000)
+
+it("resolves named predicates on sparse record arrays and rejects a changed callback", async () => {
+  const source = String.raw`
+ interface Slot { value: unknown; pending:boolean }
+ const empty = (entry: Slot):boolean => entry.value === undefined && !entry.pending
+ export const done = (items:readonly Slot[]):boolean=>{
+  //@ ensures \result <==> forall(i, 0 <= i && i < items.length && items[i] !== undefined ==> items[i].value === undefined && !items[i].pending)
+  return items.every(empty)
+ }`
+  await proven(source, "done")
+  await rejected(source.replace("&& !entry.pending", "&& entry.pending"), "done")
+  await proven(source.replaceAll("empty", "gone").replace("items.every(gone)", "items.every(s => gone(s))"), "done")
+}, 70_000)
+
+it("translates the identity of a record spread together with its optional Math.min and Math.max operands", async () => {
+  const source = String.raw`
+ interface Reading { x:number|null; y:number }
+ export const choose = (r:Reading,hold=false):Reading=>{
+  //@ ensures hold ==> \result === r
+  //@ ensures !hold ==> \result !== r
+  //@ ensures !hold && (r.x === null || Number.isNaN(r.x)) ==> Object.is(\result.x,r.y)
+  //@ ensures !hold && r.x !== null && r.x > r.y ==> Object.is(\result.x,r.y)
+  if(hold) return r
+  const chosen=r.x===null || Number.isNaN(r.x) ? r.y : Math.min(r.x, Math.max(r.y, r.y))
+  return {...r, x:chosen}
+ }`
+  const proof = await proven(source, "choose")
+  expect(proof.dfySource).toContain("SpFpMinimum")
+  await rejected(source.replace("Math.min(r.x,", "Math.max(r.x,"), "choose")
+}, 50_000)

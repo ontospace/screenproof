@@ -1,5 +1,5 @@
 import { instDecl } from "./lower-type-shapes"
-import { finiteTypeValues, PRIM_INT, resolveTypeAlias, type TypeEnv } from "./lower-types"
+import { finiteTypeValues, resolveTypeAlias, type TypeEnv } from "./lower-types"
 import { readOwnFlag } from "./record-own-properties"
 import type { IrBinOp, IrExpr, IrField, IrType } from "./types"
 
@@ -24,18 +24,21 @@ type Fresh = (prefix: string) => string
 
 /** Keep restricted literals and absence cases as proof obligations on the
  * erased Dafny carrier types, including values behind record selectors. */
-export const modelTypeRefinements = (target: IrExpr, type: IrType, env: TypeEnv, fresh?: Fresh, seen: ReadonlySet<string> = new Set()): readonly IrExpr[] => {
+export const modelTypeRefinements = (target: IrExpr, type: IrType, env: TypeEnv, fresh?: Fresh, seen: ReadonlySet<string> = new Set(), input = false): readonly IrExpr[] => {
   const finite = finiteTypeValues(type, env)
   if (finite !== undefined) {
     const predicate = domainPredicate(target, finite)
     return predicate === undefined ? [] : [predicate]
   }
   const resolved = resolveTypeAlias(type, env.decls)
-  const sub = (value: IrExpr, child: IrType): readonly IrExpr[] => modelTypeRefinements(value, child, env, fresh, seen)
+  const sub = (value: IrExpr, child: IrType): readonly IrExpr[] => modelTypeRefinements(value, child, env, fresh, seen, input)
   if (resolved.kind === "option") {
     const payload: IrExpr = { kind: "field", target, field: "value", unwrapOption: true }
     const present = variant(target, "Some")
     const refinements: IrExpr[] = resolved.absentOnly ? [{ kind: "unop", op: "!", expr: present }] : sub(payload, resolved.inner).map((p) => bin("==>", present, p))
+    // An own property must respect the declared input type. A later
+    // spread may create an own undefined even in a nominal T[].
+    if (input && resolved.inputDefined) refinements.push(bin("==>", present, { kind: "unop", op: "!", expr: variant(payload, "None") }))
     if (resolved.absence !== "both") {
       refinements.push({ kind: "unop", op: "!", expr: variant(target, resolved.absence === "null" ? "None" : "Null") })
     }
@@ -52,7 +55,7 @@ export const modelTypeRefinements = (target: IrExpr, type: IrType, env: TypeEnv,
     if (fresh === undefined) return []
     const name = fresh("spTypeItem")
     const item: IrExpr = { kind: "var", name }
-    const binder = resolved.kind === "seq" ? PRIM_INT : resolved.kind === "set" ? resolved.elem : resolved.key
+    const binder: IrType = resolved.kind === "seq" ? { kind: "prim", name: "int", mathematical: true } : resolved.kind === "set" ? resolved.elem : resolved.key
     const guard = resolved.kind === "seq" ? bin("&&", bin("<=", { kind: "int", value: 0 }, item), bin("<", item, { kind: "len", target })) : bin("in", item, target)
     const value: IrExpr = resolved.kind === "set" ? item : { kind: "index", target, index: item }
     const valueType = resolved.kind === "map" ? resolved.value : resolved.elem
@@ -68,7 +71,7 @@ export const modelTypeRefinements = (target: IrExpr, type: IrType, env: TypeEnv,
   const fields = (list: readonly IrField[]): readonly IrExpr[] =>
     list.flatMap((f) =>
       f.ownKey === undefined
-        ? modelTypeRefinements(select(target, f.name), f.type, env, fresh, enclosing)
+        ? modelTypeRefinements(select(target, f.name), f.type, env, fresh, enclosing, input)
         : [bin("==>", { kind: "unop", op: "!", expr: readOwnFlag(target, f) }, variant(select(target, f.ownKey), "None"))]
     )
   if (decl?.kind === "record") return fields(decl.fields)

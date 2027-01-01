@@ -74,7 +74,14 @@ export interface TrustBoundaryNote {
 
 export type IrType =
   | { readonly kind: "prim"; readonly name: "int" | "real" | "bool" | "string" | "nat" | "unit"; readonly runtime?: "bigint"; readonly mathematical?: true }
-  | { readonly kind: "option"; readonly holeOnly?: true; readonly inner: IrType; readonly absence?: "undefined" | "null" | "both"; readonly absentOnly?: true }
+  | {
+      readonly kind: "option"
+      readonly holeOnly?: true
+      readonly inputDefined?: true
+      readonly inner: IrType
+      readonly absence?: "undefined" | "null" | "both"
+      readonly absentOnly?: true
+    }
   | { readonly kind: "result"; readonly ok: IrType; readonly err: IrType }
   | { readonly kind: "seq"; readonly elem: IrType }
   | { readonly kind: "set"; readonly elem: IrType }
@@ -167,6 +174,8 @@ export type IrExpr =
       readonly arrayEdit?: IrArrayEdit
       /** Source method lookup must complete before evaluating any arguments. */
       readonly sourceMethod?: string
+      /** Spread and toReversed visit every index, unlike slice and concat. */
+      readonly materializeHoles?: true
       readonly ownSlotTest?: true
       readonly integerToBinary64?: true
       readonly numberTruthiness?: true

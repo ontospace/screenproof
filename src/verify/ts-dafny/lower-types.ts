@@ -21,6 +21,7 @@ type TypeReference = import("typescript").TypeReferenceNode | import("typescript
 
 export interface TypeEnv {
   slotValues?: boolean
+  materializeSlots?: boolean
   readonly decls: Map<string, IrTypeDecl>
   readonly opaqueTypes: Set<string>
   readonly typeHints: Map<string, "nat" | "int" | "real">
@@ -237,7 +238,7 @@ export const checkTypeRef = (ts: TsModule, node: TypeReference, name: TsNode, ar
       return named
     case "Array":
     case "ReadonlyArray":
-      return { kind: "seq", elem: env.slotValues ? arraySlotType(a, env.decls) : a }
+      return { kind: "seq", elem: env.slotValues ? arraySlotType(a, env.decls, env.materializeSlots) : a }
     case "Set":
     case "ReadonlySet":
       return { kind: "set", elem: a }
@@ -345,7 +346,7 @@ export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: Typ
   if (ts.isIndexedAccessTypeNode(node)) return indexedType(ts, node, env, preferReal)
   if (ts.isArrayTypeNode(node)) {
     const elem = lowerTypeNode(ts, node.elementType, env, preferReal)
-    return { kind: "seq", elem: env.slotValues ? arraySlotType(elem, env.decls) : elem }
+    return { kind: "seq", elem: env.slotValues ? arraySlotType(elem, env.decls, env.materializeSlots) : elem }
   }
   if (ts.isTypeOperatorNode(node)) {
     if (node.operator === ts.SyntaxKind.KeyOfKeyword && ts.isTypeQueryNode(node.type)) {

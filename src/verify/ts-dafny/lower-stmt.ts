@@ -37,8 +37,15 @@ const defaultParameter = (ts: TsModule, p: import("typescript").ParameterDeclara
 const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
-export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: readonly TsSourceFile[] = [], bindings?: ImportBindings, slotValues = false): IrModule => {
-  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues)
+export const lowerTsModule = (
+  ts: TsModule,
+  main: TsSourceFile,
+  extraFiles: readonly TsSourceFile[] = [],
+  bindings?: ImportBindings,
+  slotValues = false,
+  materializeSlots = false
+): IrModule => {
+  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues, materializeSlots)
   const { env, intrinsics, consts, constTypes, constNames, fnReturnTypes, root } = moduleContext
   const constantBounds = constantIntegerBounds(consts)
   const stringIndexBindings = (bindings: Iterable<readonly [string, IrType]>, result: IrType): ReadonlySet<string> => {

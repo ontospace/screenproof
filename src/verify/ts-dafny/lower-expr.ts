@@ -7,7 +7,7 @@ import { lowerSingleSpread, projectSingleSetSpread } from "./reference-spreads"
 // Lowers TypeScript expressions and LemmaScript contract expressions to Dafny IR.
 import type { TsExpression, TsModule } from "./../ast-utils"
 import type { ModuleValue } from "./module-context"
-import { boundConstant, boundContractCall, lowerBoundTsCall } from "./module-call"
+import { boundConstant, boundContractCall, lowerBoundCall, lowerBoundTsCall } from "./module-call"
 import { parseContractExpr as parseContractExprBase } from "./contract-expr"
 import { intrinsicNumber, type IntrinsicRef } from "./intrinsic-bindings"
 import { lowerFindCall, lowerFindIndexCall, lowerFlatMapCall, lowerReduceCall } from "./lower-array-ho"
@@ -105,17 +105,20 @@ const lowerArrayHigherOrder = (node: import("typescript").CallExpression, method
   if (method === "flatMap") return lowerFlatMapCall(node, target, ctx, lowerTsExpr)
   const { ts } = ctx
   const cb = node.arguments[0]
-  if (cb === undefined || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return undefined
-  const param = cb.parameters[0]
-  if (param === undefined || !ts.isIdentifier(param.name)) return undefined
-  const paramName = param.name.text
-  const bodyNode = ts.isBlock(cb.body) ? undefined : cb.body
-  if (bodyNode === undefined) return undefined
   const array = resolveTypeAlias(inferExprType(target, ctx), ctx.typeDecls)
-  if (cb.parameters.length !== 1 || param.initializer || param.dotDotDotToken || array.kind !== "seq") return
+  if (!cb || node.arguments.length !== 1 || array.kind !== "seq") return
   const input = array.elem
+  const body = ts.isArrowFunction(cb) || ts.isFunctionExpression(cb) ? cb : undefined
+  const param = body?.parameters[0]
+  if (body && (!param || body.parameters.length !== 1 || !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || ts.isBlock(body.body))) return
+  // A resolved unary predicate receives just the element. Lower it through
+  // the ordinary call path, including all callee obligations and effects.
+  const predicate = ts.isIdentifier(cb) && (method === "some" || method === "every") ? ctx.resolveValue?.(cb) : undefined
+  if (!body && (predicate?.kind !== "function" || predicate.parameters.length !== 1)) return
+  const paramName = param && ts.isIdentifier(param.name) ? param.name.text : (ctx.freshTemp?.("spElement") ?? "spElement")
   const child = callbackContext(ctx, paramName, input.kind === "option" && input.holeOnly ? input.inner : input)
-  const bodyIr = lowerTsExpr(bodyNode, child)
+  const bodyIr = predicate ? lowerBoundCall(predicate, [{ kind: "var", name: paramName }], child) : body && !ts.isBlock(body.body) ? lowerTsExpr(body.body, child) : undefined
+  if (!bodyIr) return
   const k = ctx.freshTemp ? ctx.freshTemp("spK") : "spK"
   const inBounds: IrExpr = {
     kind: "binop",

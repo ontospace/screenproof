@@ -1,4 +1,5 @@
 import { proveArrayCoverage } from "./slot-domain"
+import { observesMaterializedSlots } from "./slot-materialization"
 import { createOrderCompiler } from "./order-module"
 // Batched per-file Bayleaf verification with vacuity guards, VC caching, and human counterexamples.
 import { computeDigest, mintEngineReceipt } from "../../receipt"
@@ -105,7 +106,9 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   // Re-lower the actual declarations, callbacks, reference shadows and
   // heap edits with an explicit undefined constructor at every index.
   // No speculative density requirement enters this proof.
-  const sparse = plan.some(({ notes }) => notes.some((n) => n.check === "array-presence")) ? lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings, true) : undefined
+  const sparse = plan.some(({ notes }) => notes.some((n) => n.check === "array-presence"))
+    ? lowerTsModule(ts, unit.entry, unit.dependencies, unit.bindings, true, observesMaterializedSlots(mod))
+    : undefined
   const sparseOrder = sparse && createOrderCompiler(sparse)
   const sparseIeee = sparse && createOrderCompiler(sparse, true)
   const sparseFloats: typeof contractFns = []

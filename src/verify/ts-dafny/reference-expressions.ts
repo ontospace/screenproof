@@ -137,6 +137,10 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
     const receiver = expr.args[0]!
     const receiverShape = shapeFor(receiver, scope)
     const edge = receiverShape?.form.kind === "array" ? receiverShape.form.edge : undefined
+    if (!edge && receiverShape?.form.kind === "array" && maybeUnmodeled(receiverShape.form.elem)) {
+      hooks.observe()
+      fail("Array search needs an identity shadow for reference-valued slots.")
+    }
     if (!receiverShape || !edge) return undefined
     hooks.observe()
     const shadow = meta(receiver, receiverShape, scope, spec)

@@ -66,9 +66,10 @@ const bindingNode = (ts: TsModule, fn: FnNode): TsNode => {
 /** Build lexical scopes before lowering. The worklist initially contains the
  * entry module only. A resolved call schedules its implementation, including
  * its pre/postconditions, at most once, even on cyclic import graphs. */
-export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: readonly TsSourceFile[], bindings?: ImportBindings, slotValues = false) => {
+export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: readonly TsSourceFile[], bindings?: ImportBindings, slotValues = false, materializeSlots = false) => {
   const env = createTypeEnv()
   env.slotValues = slotValues
+  env.materializeSlots = materializeSlots
   const intrinsics = createIntrinsicResolver(ts, main, extra, bindings)
   const { symbols } = intrinsics
   env.resolveBrand = symbols.declaredBrand

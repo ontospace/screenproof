@@ -1,4 +1,4 @@
-import { readFloatBindings } from "../float-bindings"
+import { readFloatBindings, readSmtConstantForms } from "../float-bindings"
 import { childrenOf } from "./ir-children"
 import { collectExprsFromStmts } from "./lower-soundness"
 import type { Scalar } from "./fp-inputs"
@@ -18,6 +18,14 @@ export const floatModel = (model: string | undefined): ReadonlyMap<string, Scala
   const bindings = new Map<string, Scalar>()
   for (const [name, value] of readFloatBindings(source, "fpv_")) bindings.set("fpv_" + name, value)
   for (const [name, value] of readFpTextBindings(source, "fpv_")) bindings.set("fpv_" + name, value)
+  // Realization budget only. A length outside it remains an abstract
+  // candidate until a real JavaScript replay can confirm the violation.
+  for (const [suffix, sort, form] of readSmtConstantForms(source, "fpl_")) {
+    const name = "fpv_" + suffix
+    if (sort !== "Int" || bindings.has(name) || !/^\d+$/.test(form)) continue
+    const length = Number(form)
+    if (length <= 65_536) bindings.set(name, "\0".repeat(length))
+  }
   return bindings
 }
 
@@ -46,9 +54,29 @@ export const witnessReplay = (program: FpProgram, mod: IrModule) => {
     witness(bindings: ReadonlyMap<string, Scalar>): FpWitness | undefined {
       try {
         const args = program.inputs.reconstruct(bindings)
-        const failure = machine.attempt(fn, args, false, true, true)
+        let failure = machine.attempt(fn, args, false, true, true)
         if (failure === undefined) return undefined
-        const observed = program.inputs.visibleBindings(program.inputs.reconstruct(bindings), bindings)
+        let inputs = bindings
+        try {
+          const shorter = program.inputs.trimSuffixes(inputs)
+          if (shorter !== inputs) {
+            const other = machine.attempt(fn, program.inputs.reconstruct(shorter), false, true, true)
+            if (
+              other?.kind === failure.kind &&
+              other.index === failure.index &&
+              other.clause === failure.clause &&
+              other.callee === failure.callee &&
+              other.requirement === failure.requirement &&
+              other.detail === failure.detail
+            ) {
+              inputs = shorter
+              failure = other
+            }
+          }
+        } catch {
+          // A shorter input may leave the precondition or the replay domain.
+        }
+        const observed = program.inputs.visibleBindings(program.inputs.reconstruct(inputs), inputs)
         const text = observed.map(([label, value]) => `${label} = ${show(value)}`)
         if (failure.kind === "postcondition") text.push(`result = ${show(failure.value)}`)
         if (failure.kind === "progress" && failure.before !== undefined && failure.after !== undefined) {

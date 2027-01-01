@@ -1,3 +1,4 @@
+import { orderQuantifier } from "./order-quantifiers"
 import { JS_VALUE_PRELUDE } from "./js-value-model"
 import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
@@ -6,7 +7,7 @@ import { specializeExact } from "./order-exact"
 import { inferCounterBounds } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
-import { aggregateCall, aggregateValue, boundQuantifier, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
+import { aggregateCall, aggregateValue, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
 import { nativeFloatDecl, nativeFloatType, nativeValueType, fpBinary, fpConstant, fpUnary, fpExtremum, fpSameValue, fpValue } from "./native-float"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
 import { cannotEncode, encodeNumber, orderedComparison, orderedExtremum, orderedUnary, orderedUtf16Arguments, rank as orderRank, term, type Form, type Term } from "./number-order"
@@ -198,17 +199,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false) => {
           if (["None", "Some", "Null"].includes(e.ctorName) && base(target.type)?.kind !== "option") return cannotEncode()
           return bool({ ...e, target: raw(target) })
         }
-        case "quant": {
-          const bind = (i: number): Term => {
-            const v = e.vars[i]
-            if (!v) return value(e.body)
-            const t = v.type ?? PRIM_INT
-            const integral = t.kind === "prim" && t.runtime !== "bigint" && (t.name === "int" || t.name === "nat")
-            if (!integral && guard.numberIn(t)) return cannotEncode()
-            return scoped(v.name, { form: integral ? "integer" : physical(t), type: t }, () => bind(i + 1))
-          }
-          return bool(boundQuantifier(e, raw(bind(0)), context))
-        }
+        case "quant":
+          return orderQuantifier(e, context, scoped, guard.numberIn)
         case "unop": {
           const operand = value(e.expr)
           const arg = e.op === "-" ? numericOperand(operand, context, literal) : operand
@@ -283,7 +275,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false) => {
         case "call": {
           const floatComparison = fp ? floatUtf16Comparison(e.name, e.args, value) : undefined
           if (floatComparison !== undefined) return floatComparison
-          const args = e.args.map((arg) => value(arg))
+          const extrema = e.name === "MathMin" || e.name === "MathMax"
+          const args = e.args.map((arg) => (extrema ? numericOperand(value(arg), context, literal) : value(arg)))
           const predicate = args.length === 1 && optionalPredicate(e.name, args[0]!, context, unary)
           if (predicate) {
             used = true
@@ -424,8 +417,11 @@ export const createOrderCompiler = (mod: IrModule, fp = false) => {
           case "return": {
             if (!s.value) return s
             const v = value(s.value, fn.returnType)
-            returns.set(s, v)
-            return s
+            // Reference shadows can repeat the bindings used by a spread.
+            // Keep payload locals in FP64 but identity tokens mathematical.
+            const resultStmt = fp && s.identity ? { ...s, identity: value(s.identity, fn.resultIdentityType).expr } : s
+            returns.set(resultStmt, v)
+            return resultStmt
           }
           case "expr":
           case "assert":

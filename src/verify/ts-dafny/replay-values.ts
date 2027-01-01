@@ -196,7 +196,7 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
     case "SeqAppendJs":
       return replayBinary("+", array(a), array(b), true)
     case "SeqCopy":
-      return [...array(a)]
+      return array(a).slice()
     case "SeqToSet":
       return new Set(array(a))
     case "SeqAt":
@@ -205,7 +205,7 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
     case "SeqSlice":
       return array(a).slice(numeric(b), numeric(c))
     case "SeqReverse":
-      return [...array(a)].reverse()
+      return array(a).slice().reverse()
     case "SeqIncludes":
       return array(a).includes(b)
     case "SeqIncludesFrom":

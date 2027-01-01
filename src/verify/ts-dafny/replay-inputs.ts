@@ -162,7 +162,10 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
       case "seq": {
         // A lifted slot's None stands for an absent own property.
         // Replaying it as a present undefined would change every/some/map.
-        const domain = down(holes ? element.inner : type.elem).slice(0, 16)
+        const payload = holes ? element.inner : type.elem
+        const domain = down(payload)
+          .filter((item) => !holes || !element.inputDefined || item !== undefined)
+          .slice(0, 16)
         values = [[], ...domain.map((v) => [v]), ...products([domain, domain], 128)]
         const sizes = new Set([1, 3, 4, ...lengths])
         for (const n of sizes) {

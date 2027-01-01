@@ -55,6 +55,7 @@ export class FpTerms {
   private variables = 0
   private hasText = false
   private readonly lengths = new Map<string, string>()
+  private readonly textInputs = new Map<string, string>()
   private readonly inverse = new WeakMap<FpBool, FpBool>()
   private readonly implied = new WeakMap<FpBool, readonly FpBool[]>()
 
@@ -65,7 +66,9 @@ export class FpTerms {
   placeholder(kind: Sort, prefix?: string): FpSlot
   placeholder(kind: Sort, prefix = "fps"): FpSlot {
     const text = `${prefix}_${this.variables++}`
-    this.declarations.push(`(declare-const ${text} ${sorts[kind]})`)
+    const declaration = `(declare-const ${text} ${sorts[kind]})`
+    if (kind === "utf16" && prefix === "fpv") this.textInputs.set(text, declaration)
+    else this.declarations.push(declaration)
     if (kind === "utf16") this.hasText = true
     return { kind, text }
   }
@@ -87,7 +90,7 @@ export class FpTerms {
   // [0, MAX_SAFE_INTEGER] is inhabited by a sequence of n code units.
   // Reconnect the sequence when a proof also observes its contents.
   registerText(text: string): void {
-    const length = "fpl_" + this.lengths.size
+    const length = "fpl_" + text.slice("fpv_".length)
     this.lengths.set(text, length)
     this.declarations.push("(declare-const " + length + " Int)")
     this.domain.push(this.bool("(and (<= 0 " + length + ") (<= " + length + " 9007199254740991))"))
@@ -198,6 +201,9 @@ export class FpTerms {
     return [
       `(set-logic ${this.logic})`,
       ...this.declarations,
+      // Omit an unobserved body. Its unconstrained default value in a
+      // model must not replace a solver-selected positive length.
+      ...[...this.textInputs].flatMap(([text, decl]) => (needed.has(text) || !this.lengths.has(text) ? [decl] : [])),
       ...live.reverse(),
       ...[...this.lengths].flatMap(([text, length]) => (needed.has(text) ? ["(assert (= " + length + " (seq.len " + text + ")))"] : [])),
       ...this.domain.map((term) => `(assert ${term.text})`),

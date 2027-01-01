@@ -256,7 +256,7 @@ export const runtimeLengthBound = (name: string, type: IrType | undefined, conte
   return type ? visit(root, type, new Set()) : []
 }
 
-export const boundQuantifier = (e: Extract<IrExpr, { kind: "quant" }>, body: IrExpr, context: NumericContext): IrExpr => {
+export const boundQuantifier = (e: Extract<IrExpr, { kind: "quant" }>, body: IrExpr, context: NumericContext): Extract<IrExpr, { kind: "quant" }> => {
   const op = e.quantifier === "forall" ? "==>" : "&&"
   const bounds = e.vars.flatMap((v) => runtimeLengthBound(v.name, context.base(v.type), context))
   return { ...e, body: bounds.reduceRight((term, bound) => bin(op, bound, term), body) }
