@@ -1,6 +1,7 @@
 import { flatMapAsync } from "../../../lang/ts/async"
 import { isTypeOnlyImport } from "../../../lang/ts/compat"
 import type { FunctionLikeDeclaration, Node, ParameterDeclaration, SourceFile, Statement, Type } from "../../../lang/ts"
+import { isStylePath } from "../../../extract/css/paths"
 import { resolveLocalTsImport } from "../../../verify/ast-utils"
 import { invokeIntrinsic } from "./builtins"
 import { actualArgs, block, statements, unknownEntry } from "./control"
@@ -177,7 +178,7 @@ const initialize = async (e: Engine, source: SourceFile, state: State, stack: Re
   const path = model.rootFiles.get(source)!
   const all = new Set(model.rootFiles.values())
   const missing = runtimeImports(model, source).find(
-    (specifier) => (specifier.startsWith("./") || specifier.startsWith("../")) && !specifier.endsWith(".css") && resolveLocalTsImport(path, specifier, all) === undefined
+    (specifier) => (specifier.startsWith("./") || specifier.startsWith("../")) && !isStylePath(specifier) && resolveLocalTsImport(path, specifier, all) === undefined
   )
   let lanes: Steps<undefined> = step(missing === undefined ? state : widen(state, `Local module '${missing}' is unavailable for runtime initialization.`), undefined)
   for (const dependency of dependencies(model, source)) lanes = await flatMapAsync(lanes, async ({ state: s }) => await initialize(e, dependency, s, new Set([...stack, source])))

@@ -68,7 +68,7 @@ The project scan includes the extensions of each language that an active plugin 
 | `language`          | Model                                                         | Parser                      |
 | ------------------- | ------------------------------------------------------------- | --------------------------- |
 | `"ts"`, `"js"`      | `ast`, a `PluginAstFile`                                      | tsrs                        |
-| `"css"`             | `stylesheet`, with the rules of each `@import` in the project | lightningcss, css-tree      |
+| `"css"`             | `stylesheet`, with each `@import` and the Tailwind utilities  | lightningcss, css-tree      |
 | `"scss"`, `"sass"`  | `stylesheet`, compiled, with authored positions               | sass-embedded               |
 | `"html"`            | `tree`                                                        | parse5                      |
 | `"vue"`, `"svelte"` | `sfc`, with `scripts` and `styles`                            | The compiler of the project |
@@ -77,6 +77,21 @@ The project scan includes the extensions of each language that an active plugin 
 | `"unavailable"`     | `reason`, and no model                                        |                             |
 
 Each model also has `path`, `text` and `issues`. The rules of one run share each model, so do not change it. A Sass partial has the rules that other stylesheets generate from it, and the receipt states the Sass options as a trust boundary. A parser failure is not cached, and the next call tries again.
+
+Screenproof compiles stylesheets for `ctx.source` in the same way as for its own CSS rules. `ctx.files` returns the paths of the source files, not of compiled files.
+
+- **Tailwind.** A CSS file with Tailwind directives has the utilities for the classes in the HTML, component, JavaScript and TypeScript files of the project. The `tailwindcss` package of the project generates them, and the receipt states this as a trust boundary. If the package is not available, the file has an entry in `issues`.
+- **Sass load paths.** Set the `sassLoadPaths` option of the rule to the load paths of the build, as directories below the project root. Declare the option in the `optionsSchema` of the rule, because an unknown option is an error:
+
+```ts
+const rule = defineRule({
+  // ...
+  languages: ["scss"],
+  optionsSchema: { type: "object", properties: { sassLoadPaths: { type: "array" } }, additionalProperties: false },
+})
+// screenproof.config.ts
+rules: { "acme/motion": ["error", { sassLoadPaths: ["src/styles"] }] }
+```
 
 ```ts
 for (const path of ctx.files()) {

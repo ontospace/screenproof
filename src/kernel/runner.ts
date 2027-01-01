@@ -407,7 +407,7 @@ export const runRules = async (input: {
     }
     if (plan.rule.analysis && !plan.rule.explicitModels) continue
     const tracker: RuleTracker = { checkedCount: 0, mintedReceipts: [], solverUnavailable: false, obligations: { total: 0, verified: 0, incomplete: 0, reasons: new Set() } }
-    const tracked = trackSources(cache.source)
+    const tracked = trackSources(cache.source, plan.options)
     const ctx = buildRuleContext(plan.rule, project, input.config, providers, cache, tracker, tracked.source)
     const diags = await plan.rule.run(ctx, plan.options)
     for (const item of tracked.boundaries.values()) if (!trustBoundary.some(({ surface }) => surface === item.surface)) trustBoundary.push(item)

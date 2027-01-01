@@ -1,9 +1,11 @@
 import { isTypeOnlyImport } from "../../../lang/ts/compat"
 import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
-import { resolveCssPath } from "../../../extract/css/paths"
+import { isStyleImport, resolveCssPath } from "../../../extract/css/paths"
 import { readCssDocument } from "../../../extract/css/document"
 import { isCodeRel, resolveLocalTsImport } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
+import { readStyles, styleGapFindings } from "../../../kernel/sources"
+import { failedSource } from "../../../lang/scss/origin"
 import type { SourceBatch } from "../../../standard/define"
 import { parseStylesheets, type CssSource } from "../../../extract/css/syntax"
 import { FIXED, FOCUS, LIVE, SHADOW, WAIT, type DomRule, type DomSite, type InputDocument } from "./model"
@@ -86,6 +88,8 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
       const resolved = resolveCssPath(path, spec)
       const sheet = resolved === undefined ? undefined : css.get(resolved)
       if (sheet !== undefined) imported.set(sheet.filePath, sheet)
+      else if (resolved !== undefined && isStyleImport(resolved) && (spec.startsWith(".") || spec.startsWith("/")))
+        imported.set(resolved, failedSource(resolved, 1, `The imported stylesheet '${spec}' is missing from the local snapshot or is not a stylesheet entry.`, path))
       else {
         const dependency = resolveLocalTsImport(path, spec, allPaths)
         if (dependency !== undefined) visit(dependency)
@@ -97,7 +101,8 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
 }
 
 export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
-  const sources = new Map(ctx.cssFiles.map(({ path, content }) => [path, { filePath: path, source: content }] as const))
+  const styles = await readStyles(ctx.opts)
+  const sources = new Map(styles.files.map((file) => [file.filePath, file] as const))
   const code = [...ctx.codeFiles]
   const inlinePaths = new Map<string, string>()
   const html: InputDocument[] = []
@@ -236,15 +241,15 @@ export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
     const jsx = item.path.endsWith(".tsx") || item.path.endsWith(".jsx")
     const sheets = styleRulesFor([item.path], program, paths, sources)
     const implicit = sheets.length === 0 && sources.size > 0 && (jsx || html.length === 0)
-    const styles = implicit ? [...sources.values()] : sheets
+    const styleSources = implicit ? [...sources.values()] : sheets
     plans.push({
       path: item.path,
       scripts: [item.path],
       modulePaths,
-      styleSources: styles,
+      styleSources,
       rules,
       jsx,
-      styleOrderKnown: styles.length <= 1 || !implicit,
+      styleOrderKnown: styleSources.length <= 1 || !implicit,
       assumptions: [
         "Closed local module execution with an initially empty body",
         ...(jsx ? ["Isolated JSX mount"] : []),
@@ -267,6 +272,12 @@ export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
       issues: ["A DOM tree is required to determine an animated fixed element's actual ancestors."],
     })
   }
+  // A plan reports the failures of its own stylesheets. Other unread files are gaps of the project.
+  const planned = new Set(plans.flatMap((plan) => plan.styleSources.map(({ filePath }) => filePath)))
+  const readers = new Set([FIXED, ...plans.flatMap((plan) => [...plan.rules])].filter((rule) => rule === FIXED || rule === FOCUS || rule === WAIT))
+  const open = styles.gaps.filter(({ path }) => !planned.has(path))
+  ctx.findings.push(...styleGapFindings(ctx.opts, open, readers))
+  ctx.trustBoundary.push(...styles.trustBoundary)
   return {
     program,
     sources,

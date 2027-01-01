@@ -58,7 +58,7 @@ export const runFramework = async (plugin: FrameworkPlugin, ctx: FrameworkVerify
   if (selected.size === 0 && plugin.rules.length > 0) return { findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] }
   const start = receiptCursor()
   const sources = withFrameworkSources(ctx, plugin)
-  const tracked = trackSources(sources.source)
+  const tracked = trackSources(sources.source, ctx.options)
   const raw = await plugin.verify({ ...sources, source: tracked.source, enabledRuleIds: new Set(selected) })
   const report = checkAnalysisEvidence(
     { ...raw, proved: raw.proved ?? [], coveredRuleIds: raw.coveredRuleIds ?? new Set(), trustBoundary: [...(raw.trustBoundary ?? []), ...tracked.boundaries.values()] },

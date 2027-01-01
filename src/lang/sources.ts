@@ -2,11 +2,11 @@
 // Node and Bun only. Browser entries import the types alone and receive the reader from the host.
 import type { PluginAstFile } from "../plugins/ast"
 import type { TrustBoundaryItem } from "../receipt"
-import type { Stylesheets } from "./css/model"
+import type { ProjectStyles } from "../extract/css/project-styles"
+import type { CssSource, Stylesheets } from "./css/model"
 import type { HtmlTree } from "./html/parse"
 import type { PrismaDmmfModel } from "./prisma/engine"
 import { extensionOf, languageById, type LanguageId } from "./registry"
-import type { CompiledSource } from "./scss/origin"
 import type { SqlAst, SqlToken } from "./sql/parser"
 import type { SvelteSfc } from "./svelte/parse"
 import type { VueSfc } from "./vue/parse"
@@ -27,7 +27,7 @@ export interface PrismaSchema {
 export interface SourceModels {
   readonly ts: { readonly ast: PluginAstFile }
   readonly js: { readonly ast: PluginAstFile }
-  /** The stylesheet contains the rules of each `@import` that the project has. `file` on a rule names its origin. */
+  /** The rules of the file and of each `@import` that the project has, with Tailwind expanded. `file` on a rule names its origin. */
   readonly css: { readonly stylesheet: Stylesheets }
   /** The compiled CSS, with authored positions. A partial has the rules that the other stylesheets generate from it. */
   readonly scss: { readonly stylesheet: Stylesheets }
@@ -72,6 +72,8 @@ export interface SourceRequest {
   /** The shared syntax tree cache of the host. */
   readonly parseAst?: (path: string) => Promise<PluginAstFile | undefined>
   readonly signal?: AbortSignal
+  /** Sass load paths of the build, from the options of the rule. */
+  readonly sassLoadPaths?: readonly string[]
 }
 export type SourceReader = (request: SourceRequest) => Promise<SourceResult>
 
@@ -88,82 +90,64 @@ const readAst: Adapter<"ts"> & Adapter<"js"> = async ({ path, text, parseAst }) 
   return { ast, issues: syntaxErrorsOf(ast.sourceFile).map(({ pos, text: message }) => ({ line: lineOf(ast.sourceFile, pos), message: `Syntax error: ${message}` })) }
 }
 
-const readCss: Adapter<"css"> = async ({ path, text, project }) => {
-  const { parseStylesheets } = await import("./css/stylesheet")
-  const available = project.files.flatMap((filePath) => {
-    const source = extensionOf(filePath) === ".css" ? project.readFile(filePath) : undefined
-    return source === undefined ? [] : [{ filePath, source }]
-  })
-  const stylesheet = parseStylesheets([{ filePath: path, source: text }], available)
-  return { stylesheet, issues: stylesheet.issues }
-}
-
-interface SassProject {
-  readonly key: string
-  readonly sheets: readonly CompiledSource[]
-  readonly loaded: ReadonlySet<string>
-  readonly version?: string
-}
-const sassProjects = new WeakMap<object, { readonly key: string; readonly output: Promise<SassProject> }>()
-const syntaxOf = (path: string): "indented" | "scss" => (extensionOf(path) === ".sass" ? "indented" : "scss")
+const isSass = (path: string): boolean => [".scss", ".sass"].includes(extensionOf(path))
 const isPartial = (path: string): boolean => path.slice(path.lastIndexOf("/") + 1).startsWith("_")
+const styleProjects = new WeakMap<object, Map<string, Promise<ProjectStyles>>>()
 
-/** Compile each entry stylesheet once. Partials are not entries. */
-const compileEntries = async (request: SourceRequest): Promise<SassProject> => {
-  const { project, signal } = request
-  const texts = project.files.flatMap((file) => {
-    const source = [".scss", ".sass"].includes(extensionOf(file)) ? project.readFile(file) : undefined
-    return source === undefined ? [] : [{ file, source }]
-  })
-  const key = JSON.stringify(texts)
-  const hit = sassProjects.get(project)
-  if (hit?.key === key) return await hit.output
-  const entry = {
-    key,
-    output: (async () => {
-      const { compileSass } = await import("./scss/compile")
-      const entries = texts.filter(({ file }) => !isPartial(file)).map(({ file, source }) => ({ filePath: file, file, source, syntax: syntaxOf(file) }))
-      return { key, ...(await compileSass({ ...project, files: new Set(project.files) }, entries, signal ? { signal } : {})) }
-    })(),
-  }
-  sassProjects.set(project, entry)
-  entry.output.catch(() => {
-    if (sassProjects.get(project) === entry) sassProjects.delete(project)
-  })
-  return await entry.output
+/** Compile the stylesheets of a project once for each set of load paths. A request for plain CSS does not start Sass. */
+const projectStyles = async ({ path, project, sassLoadPaths = [], signal }: SourceRequest): Promise<ProjectStyles> => {
+  const files = [...new Set([...project.files, path])].filter((file) => isSass(path) || !isSass(file))
+  const texts = files.filter((file) => isSass(file) || extensionOf(file) === ".css").map((file) => [file, project.readFile(file)])
+  const key = JSON.stringify([sassLoadPaths, texts])
+  const cache = styleProjects.get(project) ?? new Map<string, Promise<ProjectStyles>>()
+  styleProjects.set(project, cache)
+  const hit = cache.get(key)
+  if (hit !== undefined) return await hit
+  const output = (async () => (await import("../extract/css/project-styles")).readProjectStyles(project, files, { sassLoadPaths, ...(signal ? { signal } : {}) }))()
+  cache.set(key, output)
+  output.catch(() => cache.delete(key))
+  return await output
+}
+
+const boundariesOf = ({ trustBoundary }: ProjectStyles, surface: string): readonly TrustBoundaryItem[] => trustBoundary.filter((item) => item.surface === surface)
+
+const readCss: Adapter<"css"> = async (request) => {
+  const { path, text } = request
+  const { parseStylesheets } = await import("../extract/css/syntax")
+  const styles = await projectStyles(request)
+  const own = styles.files.find(({ filePath }) => filePath === path) ?? { filePath: path, source: text }
+  const stylesheet = parseStylesheets([own], styles.files)
+  return { stylesheet, issues: stylesheet.issues, trustBoundary: boundariesOf(styles, "tailwindcss") }
 }
 
 const readSass: Adapter<"scss"> & Adapter<"sass"> = async (request) => {
-  const { path, text, project, signal } = request
+  const { path, text, project, sassLoadPaths = [], signal } = request
   const { parseStylesheets } = await import("../extract/css/syntax")
-  let { sheets, loaded, version } = await compileEntries(request)
-  const generated = isPartial(path) && loaded.has(path)
-  if (!generated && isPartial(path)) {
+  const styles = await projectStyles(request)
+  const unused = styles.unusedPartials.includes(path)
+  const generated = isPartial(path) && !unused
+  let own: readonly CssSource[] = generated ? styles.files.filter(({ filePath }) => isSass(filePath)) : styles.files.filter(({ filePath }) => filePath === path)
+  let trustBoundary = boundariesOf(styles, "sass-embedded")
+  if (unused) {
     const { compileSass } = await import("./scss/compile")
-    const entry = { filePath: path, file: path, source: text, syntax: syntaxOf(path) }
-    ;({ sheets, loaded, version } = await compileSass({ ...project, files: new Set(project.files) }, [entry], signal ? { signal } : {}))
+    const entry = { filePath: path, file: path, source: text, syntax: extensionOf(path) === ".sass" ? ("indented" as const) : ("scss" as const) }
+    const output = await compileSass({ ...project, files: new Set(project.files) }, [entry], { loadPaths: sassLoadPaths, ...(signal ? { signal } : {}) })
+    own = output.sheets
+    if (trustBoundary.length === 0 && output.version !== undefined)
+      trustBoundary = [
+        {
+          surface: "sass-embedded",
+          reason: `sass-embedded ${output.version} compiled this partial alone with the options of Screenproof. The build of the project can use other options and can give other CSS.`,
+          mitigation: "Set 'sassLoadPaths' to the load paths of the build, or check the CSS files that the build writes.",
+        },
+      ]
   }
-  const available = project.files.flatMap((filePath): CompiledSource[] => {
-    const source = extensionOf(filePath) === ".css" ? project.readFile(filePath) : undefined
-    return source === undefined ? [] : [{ filePath, source }]
-  })
-  const own = generated ? sheets : sheets.filter(({ filePath }) => filePath === path)
-  const sheet = parseStylesheets(own, [...available, ...sheets])
+  const sheet = parseStylesheets(own, [...styles.files, ...own])
   const here = ({ file }: { readonly file: string }): boolean => file === path
   const stylesheet = !generated
     ? sheet
     : { ...sheet, rules: sheet.rules.filter(here), keyframes: sheet.keyframes.filter(here), ...(sheet.fonts ? { fonts: sheet.fonts.filter(here) } : {}) }
-  return {
-    stylesheet,
-    issues: stylesheet.issues,
-    trustBoundary: [
-      {
-        surface: "sass-embedded",
-        reason: `sass-embedded ${version ?? "(unavailable)"} compiled the SCSS and Sass files with the options of Screenproof. The build of the project can use other options and can give other CSS.`,
-        mitigation: "Check the CSS files that the build writes.",
-      },
-    ],
-  }
+  return { stylesheet, issues: stylesheet.issues, trustBoundary }
 }
 
 const directoryOf = (path: string): string => path.slice(0, path.lastIndexOf("/") + 1)

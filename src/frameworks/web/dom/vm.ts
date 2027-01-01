@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks"
 import type { BindingName, Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile, Statement } from "../../../lang/ts"
+import { isStylePath } from "../../../extract/css/paths"
 import type { CssSite } from "../../../extract/css/syntax"
 import type { MediaEnvironment } from "../../../extract/css/media"
 import { unwrapExpr } from "../../../verify/ast-utils"
@@ -442,7 +443,7 @@ export class DomVm implements Context {
       for (const reference of moduleImports(this.model.program, file)) {
         const local = localModule(this.model, file, reference)
         if (local !== undefined) await this.load(local)
-        else if (!reference.endsWith(".css") && reference !== "react" && reference !== "react/jsx-runtime") {
+        else if (!isStylePath(reference) && reference !== "react" && reference !== "react/jsx-runtime") {
           throw new Unsupported(this.site(file), `External module '${reference}' has unresolved side effects.`)
         }
       }

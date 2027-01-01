@@ -20,6 +20,8 @@ export interface SvelteSfc {
   /** Variable of each bind:this directive, with the tag of the native element that it receives.
    * The tag is undefined for a component, a custom element, and a variable with more than one binding. */
   readonly elementBindings: ReadonlyMap<string, string | undefined>
+  /** The markup of the component. */
+  readonly fragment: import("svelte/compiler").AST.Fragment
 }
 
 export type SvelteSfcResult = { readonly sfc: SvelteSfc; readonly rejected?: undefined } | { readonly sfc?: undefined; readonly rejected: SfcRejection }
@@ -85,7 +87,7 @@ const parseWith = (compiler: SvelteCompiler, source: string, original: string): 
         },
       ]
     : []
-  return { sfc: { scripts, styles, elementBindings: elementBindings(root.fragment) } }
+  return { sfc: { scripts, styles, elementBindings: elementBindings(root.fragment), fragment: root.fragment } }
 }
 
 const unavailable: SvelteSfcResult = { rejected: { reason: "The Svelte compiler is unavailable, so this component was not read.", line: 1 } }

@@ -22,6 +22,8 @@ export interface VueStyleBlock extends SfcStyleBlock {
 export interface VueSfc {
   readonly scripts: readonly VueSfcScript[]
   readonly styles: readonly VueStyleBlock[]
+  /** The element tree of the template. Positions count from the start of the file. */
+  readonly template?: import("@vue/compiler-sfc").SFCTemplateBlock["ast"]
 }
 
 export type VueSfcResult = { readonly sfc: VueSfc; readonly rejected?: undefined } | { readonly sfc?: undefined; readonly rejected: SfcRejection }
@@ -50,5 +52,6 @@ export const parseVueSfc = (source: string, filename: string, root?: string): Vu
     ...position(block),
     ...(block.src === undefined ? {} : { src: block.src }),
   }))
-  return { sfc: { scripts, styles } }
+  const template = descriptor.template?.lang === undefined ? descriptor.template?.ast : undefined
+  return { sfc: { scripts, styles, ...(template === undefined ? {} : { template }) } }
 }

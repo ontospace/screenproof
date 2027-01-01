@@ -202,10 +202,9 @@ export const sourceProject = async (ctx: SourceBatch, active: ReadonlySet<Rule>)
     return result
   }
   const markupSite = (doc: DomPlan, element: DocumentElement): Site => {
-    const earlier = doc.html?.elements.filter((peer) => peer.line === element.line && peer.tag === element.tag && peer.order < element.order).length ?? 0
-    const line = ctx.opts.project.readFile(doc.path)?.split(/\r\n|[\r\n]/)[element.line - 1] ?? ""
-    const matches = [...line.matchAll(/<([A-Za-z][\w:-]*)\b/g)].filter((match) => match[1]?.toLowerCase() === element.tag)
-    return { file: doc.path, line: element.line, column: (matches[earlier]?.index ?? 0) + 1, offset: element.order }
+    const before = ctx.opts.project.readFile(doc.path)?.slice(0, element.offset ?? 0) ?? ""
+    const lineStart = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("\r")) + 1
+    return { file: doc.path, line: element.line, column: before.length - lineStart + 1, offset: element.order }
   }
   const candidatesOf = (file: SourceFile): readonly Candidate[] => {
     const path = filePath(file)

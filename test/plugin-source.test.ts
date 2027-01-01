@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { join } from "node:path"
 import { createSourceAccess } from "../src/kernel/project-sources"
 import { createVerifyProviders, definePlugin, defineRule, readSource, runPlugin, runRules, type RuleContext, type SourceResult } from "../src/authoring/index"
 import { languages } from "../src/lang/registry"
@@ -210,4 +211,53 @@ describe("ctx.source in a rule", () => {
     expect(parses).toBe(2)
     expect(values.at(-1)).toBe("unavailable")
   })
+})
+
+describe("stylesheet options of ctx.source", () => {
+  const rootDir = join(import.meta.dir, "..")
+  const readers = (files: Record<string, string>, sassLoadPaths?: readonly string[]) => {
+    const seen: SourceResult[] = []
+    const rule = defineRule({
+      id: "acme/styles",
+      category: "correctness",
+      preset: "recommended",
+      title: "Styles",
+      summary: "Reads each stylesheet.",
+      remediation: "None.",
+      defaultSeverity: "error",
+      proofLevel: "static-ir-proved",
+      trustBoundary: "test",
+      needs: [],
+      languages: ["css", "scss"],
+      optionsSchema: { type: "object", properties: { sassLoadPaths: { type: "array" } }, additionalProperties: false },
+      run: async (ctx: RuleContext) => {
+        for (const path of ctx.files()) seen.push(await ctx.source(path))
+        return []
+      },
+    })
+    const plugin = definePlugin({ name: "acme", version: "1.0.0", rules: [rule] })
+    const config = { plugins: [plugin], rules: { "acme/styles": sassLoadPaths ? (["error", { sassLoadPaths }] as const) : ("error" as const) } }
+    return runRules({ target: "styles", project: { ...project(files), rootDir }, config, builtInPlugins: [], providers: { source: readSource } }).then((report) => ({
+      report,
+      seen,
+    }))
+  }
+
+  test("expands Tailwind for the classes of the project", async () => {
+    const { report, seen } = await readers({ "app.css": '@import "tailwindcss";', "page.tsx": 'export const P = () => <p className="translate-y-2" />' })
+    expect(seen.map(summary).join()).toContain("app.css .translate-y-2")
+    expect(seen.map(summary).join()).not.toContain("translate-y-3")
+    expect(report.trustBoundary.some(({ surface }) => surface === "tailwindcss")).toBe(true)
+    expect(report.findings).toEqual([])
+  }, 30_000)
+
+  test("resolves Sass files through the sassLoadPaths option of the rule", async () => {
+    const files = { "app.scss": '@use "ink";\n.a { color: ink.$dark }', "design/_ink.scss": "$dark: black;" }
+    const { report, seen } = await readers(files, ["design"])
+    expect(seen.map(summary)[0]).toBe("app.scss .a")
+    expect(report.findings).toEqual([])
+    const without = await readers(files)
+    expect(without.report.findings).toMatchObject([{ code: "acme/styles", severity: "inconclusive", location: "app.scss:1" }])
+    expect(without.report.proved).toEqual([])
+  }, 30_000)
 })

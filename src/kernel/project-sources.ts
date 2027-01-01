@@ -12,6 +12,14 @@ export interface FileQuery {
 }
 export type ListFiles = (query?: FileQuery) => readonly string[]
 export type ReadSource = (path: string) => Promise<SourceResult>
+/** Source access of a host. Rules with the same Sass load paths share each model. */
+export type SharedSource = (path: string, sassLoadPaths?: readonly string[]) => Promise<SourceResult>
+
+/** The `sassLoadPaths` option of a rule. */
+const loadPathsOf = (options: Readonly<Record<string, unknown>> | undefined): readonly string[] => {
+  const found: unknown = options?.["sassLoadPaths"]
+  return Array.isArray(found) ? found.filter((path): path is string => typeof path === "string") : []
+}
 
 interface LanguageScoped {
   readonly languages?: readonly LanguageId[]
@@ -98,9 +106,9 @@ export interface SourceAccessOptions {
 }
 
 /** Read project files through the language table. Every caller of one access shares one model for each file. */
-export const createSourceAccess = (project: ProjectSnapshot, { read, parseAst, signal }: SourceAccessOptions): ReadSource => {
+export const createSourceAccess = (project: ProjectSnapshot, { read, parseAst, signal }: SourceAccessOptions): SharedSource => {
   const cache = new Map<string, { readonly text: string; readonly result: Promise<SourceResult> }>()
-  return async (path) => {
+  return async (path, sassLoadPaths = []) => {
     const language = languageOf(path)?.id
     const unavailable = (reason: string): UnavailableSource => ({ language: "unavailable", path, reason, ...(language ? { requested: language } : {}) })
     if (signal?.aborted) return unavailable("Source analysis was cancelled.")
@@ -108,11 +116,12 @@ export const createSourceAccess = (project: ProjectSnapshot, { read, parseAst, s
     if (read === undefined) return unavailable("This host has no source reader. Pass createVerifyProviders() or a provider with `source`.")
     const text = project.readFile(path)
     if (text === undefined) return unavailable("Cannot read the file.")
-    let entry = cache.get(path)
+    const key = JSON.stringify([path, sassLoadPaths])
+    let entry = cache.get(key)
     if (entry === undefined || entry.text !== text) {
-      const request = { path, text, language, project, ...(parseAst ? { parseAst } : {}), ...(signal ? { signal } : {}) }
+      const request = { path, text, language, project, sassLoadPaths, ...(parseAst ? { parseAst } : {}), ...(signal ? { signal } : {}) }
       entry = { text, result: (async () => await read(request))() }
-      cachePromise(cache, path, entry, entry.result)
+      cachePromise(cache, key, entry, entry.result)
     }
     try {
       return await entry.result
@@ -141,15 +150,17 @@ const gapsOf = (source: SourceResult): readonly SourceGap[] => {
 
 /** Record every part of a source that a rule could not read, so that the host never reports it as proved. */
 export const trackSources = (
-  source: ReadSource
+  source: SharedSource,
+  options?: Readonly<Record<string, unknown>>
 ): { readonly source: ReadSource; readonly gaps: ReadonlyMap<string, SourceGap>; readonly boundaries: ReadonlyMap<string, TrustBoundaryItem> } => {
   const boundaries = new Map<string, TrustBoundaryItem>()
   const gaps = new Map<string, SourceGap>()
+  const loadPaths = loadPathsOf(options)
   return {
     gaps,
     boundaries,
     source: async (path) => {
-      const result = await source(path)
+      const result = await source(path, loadPaths)
       for (const gap of gapsOf(result)) gaps.set(`${gap.location}\0${gap.message}`, gap)
       if (result.language !== "unavailable") for (const item of result.trustBoundary ?? []) boundaries.set(item.surface, item)
       return result
