@@ -63,3 +63,27 @@ test("a required named capture and its index tuple are present, omitted slots st
   const checks = result.findings.filter((f) => f.code === "ts/unsafe-non-null-assertion")
   expect(checks.map((f) => f.location)).toEqual(["src/fields.ts:7", "src/fields.ts:8"])
 })
+
+test("Unicode atoms consume code points and keep UTF-16 match positions", () => {
+  const patterns = [
+    /[\w\p{L}\p{N}]/u,
+    /\p{M}/u,
+    /[\p{Script=Han}]/u,
+    /[\p{Script=Latin}]/u,
+    /^(.)(.)$/du,
+    /\b(\w+)\b/diu,
+    /^(.)$/dmu,
+    /^(.+)$/dmsu,
+    /(\ud83d\ude00)(.?)$/du,
+    /[\ud800-\udfff]/du,
+    /\u{1F600}/u,
+  ]
+  const inputs = ["", "x", " ", "e\u0301", "é", "1", "😀😀", "xKſ", "𠀋", "😶\n𠀋", "😀x", "\ud83d", "\ude00", "a\r\nb", "\u2028𐐀\u2029"]
+  for (const re of patterns)
+    for (const input of inputs) {
+      const ref = re.exec(input)
+      expect(concreteMatch(input, re.source, re.flags)).toEqual(
+        ref ? { index: ref.index, fields: Array.from(ref), ...(ref.indices ? { indices: Array.from(ref.indices) } : {}) } : null
+      )
+    }
+})
