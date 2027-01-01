@@ -40,6 +40,9 @@ export interface BayleafRunOptions {
   readonly utf16?: boolean
   /** Explicit Z3 arithmetic theory selection for programs with very large constants. */
   readonly arithmeticSolver?: 6
+  /** Generated arithmetic quantifiers may lack a trigger. Preserve the
+   * checked-member and assertion requirements even when the CLI warns. */
+  readonly allowWarnings?: boolean
   readonly assertionDiagnostics?: boolean
 }
 export interface BayleafRunResult {
@@ -119,7 +122,11 @@ const runNativeBayleaf = async (bin: string, dfySource: string, opts: BayleafRun
     writeFileSync(dfyPath, dfySource, "utf8")
     const filterSymbol = solverSelection(opts.memberPrefixes ?? [])
     const filterArgs = filterSymbol === undefined ? [] : ["--filter-symbol", filterSymbol]
-    const solverArgs = [...(opts.utf16 ? ["--unicode-char:false", "--allow-deprecation"] : []), ...(opts.arithmeticSolver ? ["--solver-option=O:smt.arith.solver=6"] : [])]
+    const solverArgs = [
+      ...(opts.allowWarnings ? ["--allow-warnings"] : []),
+      ...(opts.utf16 ? ["--unicode-char:false", "--allow-deprecation"] : []),
+      ...(opts.arithmeticSolver ? ["--solver-option=O:smt.arith.solver=6"] : []),
+    ]
     let run = await spawnNative(bin, ["verify", "--log-format", "json", ...solverArgs, ...filterArgs, dfyPath], timeoutMs, opts.signal)
     if (!run.timedOut && !run.aborted && /unrecognized|unknown option|unexpected argument/i.test(run.stderr)) {
       if (filterArgs.length > 0 && /filter-symbol/i.test(run.stderr)) {
@@ -414,7 +421,7 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
     backend = opts.backend ?? "auto"
   const prefixesKey = opts.memberPrefixes?.length ? JSON.stringify(opts.memberPrefixes) : ""
   const queryDigest = computeDigest(
-    `${opts.arithmeticSolver ? "arith6\0" : ""}${opts.utf16 ? "utf16\0" : ""}${opts.assertionDiagnostics ? "assertion-diagnostics\0" : ""}${prefixesKey.length > 0 ? `${prefixesKey}\0` : ""}${dfySource}`
+    `${opts.allowWarnings ? "warnings-ok\0" : ""}${opts.arithmeticSolver ? "arith6\0" : ""}${opts.utf16 ? "utf16\0" : ""}${opts.assertionDiagnostics ? "assertion-diagnostics\0" : ""}${prefixesKey.length > 0 ? `${prefixesKey}\0` : ""}${dfySource}`
   )
   const vacuity = opts.skipVacuityCheck ? { vacuous: false, assertionCount: (dfySource.match(/\b(ensures|assert)\b/g) ?? []).length, reasons: [] } : checkDafnyVacuity(dfySource)
   if (vacuity.vacuous) return makeBayleafFail("unknown", `vacuous Dafny program rejected: ${vacuity.reasons.join("; ")}`, startedAt, vacuity.assertionCount, "vacuity-guard")
