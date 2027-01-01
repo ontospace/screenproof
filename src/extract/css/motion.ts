@@ -5,7 +5,7 @@ import { isInactiveAnimation, resolvedAnimations, timingFunction, type Animation
 import { cssWide, styleAnchors, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
 import { colorPropertyValue, effectiveColorInput, paintIssue, readBackgroundColor, readBackgroundImage, singleColor } from "./color"
 import { caseId, lowerCases, type CssCaseSite, type Modeled, type ModelInput } from "./model"
-import { isSymbol, type CssToken, type Declaration, type KeyframesRule } from "./syntax"
+import { isSymbol, tokenizeCss, type CssToken, type Declaration, type KeyframesRule } from "./syntax"
 import { cssValueText, type StyleValues } from "./values"
 
 export type MotionFlashInput = MotionAnimationSpec
@@ -37,7 +37,8 @@ const mergeFrames = (keyframes: KeyframesRule): CssValue<readonly Frame[]> => {
   for (const { offsets, declarations } of keyframes.frames) {
     const parsed = offsets.map(parseAnimationOffset)
     if (parsed.some((offset) => offset === undefined)) {
-      if (offsets.some((offset) => /^[A-Za-z]/.test(offset) && offset.includes("%"))) return unknown("relative keyframe offsets need an animation attachment range")
+      if (offsets.map((offset) => tokenizeCss(offset)).some((tokens) => tokens[0]?.kind === "ident" && isSymbol(tokens.at(-1), "%")))
+        return unknown("relative keyframe offsets need an animation attachment range")
       // Invalid keyframe selector lists are ignored, including their declarations.
       continue
     }

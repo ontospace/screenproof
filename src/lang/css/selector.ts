@@ -12,7 +12,9 @@ export type Namespaces = ReadonlyMap<string, string>
 
 const isNesting = (component: SelectorComponent): boolean => component.type === "nesting"
 
+// lightningcss stores the one compound selector of `:host()` without a list around it.
 const mapLists = (component: SelectorComponent, map: (selector: readonly SelectorComponent[]) => SelectorComponent[]): SelectorComponent => {
+  if (component.type === "pseudo-class" && component.kind === "host") return component.selectors ? { ...component, selectors: map(component.selectors) } : component
   if ("selectors" in component && Array.isArray(component.selectors))
     return { ...component, selectors: (component.selectors as SelectorComponent[][]).map(map) } as SelectorComponent
   if ("selector" in component && Array.isArray(component.selector)) return { ...component, selector: map(component.selector as SelectorComponent[]) } as SelectorComponent
@@ -117,7 +119,10 @@ export const printSelector = (components: readonly SelectorComponent[]): string 
       if (component.type === "nesting") return "&"
       if (component.type === "namespace") return ""
       const name = "name" in component && typeof component.name === "string" ? component.name : component.kind
-      const inner = "selectors" in component && Array.isArray(component.selectors) ? `(${(component.selectors as SelectorComponent[][]).map(printSelector).join(", ")})` : ""
+      const inner =
+        "selectors" in component && Array.isArray(component.selectors) && component.kind !== "host"
+          ? `(${(component.selectors as SelectorComponent[][]).map(printSelector).join(", ")})`
+          : ""
       return `${component.type === "pseudo-element" ? "::" : ":"}${name}${inner}`
     })
     .join("")

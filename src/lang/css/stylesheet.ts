@@ -1,9 +1,9 @@
 // Lower one lightningcss syntax tree into the stylesheet model.
 import type { DeclarationBlock, MediaQuery, Rule } from "lightningcss"
 import { resolveCssPath } from "../../extract/css/paths"
-import { declarationName, printDeclaration } from "./declaration"
-import { cssEngine, encodeCss, missingCssParser, type TypedDeclaration, type TypedStyleSheet } from "./engine"
-import { percentAmount, singlePrecisionSafe } from "./exact"
+import { declarationName, typedDeclaration } from "./declaration"
+import { cssEngine, encodeCss, missingCssParser, type TypedStyleSheet } from "./engine"
+import { singlePrecisionSafe } from "./exact"
 import type {
   AnimationFrame,
   CssContext,
@@ -18,52 +18,38 @@ import type {
   StyleRule,
   Stylesheets,
 } from "./model"
-import { sourcePositions, type SourceDeclaration, type SourcePositions } from "./positions"
+import { readableSelector, sourceStructure, type SourceDeclaration, type SourceRule, type SourceStructure } from "./positions"
 import { readSelectors } from "./selector"
-import { componentValueLists, isSymbol, splitCss, tokenizeCss, cssText, type CssToken } from "./tokens"
+import { componentValues, cssText, isSymbol, splitCss, type CssToken } from "./tokens"
 
 interface ParsedFile {
   readonly rules: readonly Rule[]
-  readonly positions?: SourcePositions
-  /** A value printed by lightningcss can differ from the authored value. */
-  readonly lossy: boolean
-  readonly failure?: { readonly line: number; readonly message: string }
+  readonly source: SourceStructure
+  /** The parser accepted the text without error recovery. */
+  readonly clean: boolean
+  readonly failure?: string
 }
 
 const parsedFiles = new Map<string, ParsedFile>()
 
-const parseFile = (source: string): ParsedFile => {
-  const cached = parsedFiles.get(source)
+/** Read the rules with error recovery. As in a browser, one malformed declaration or rule does not end the stylesheet. */
+const parseFile = (text: string): ParsedFile => {
+  const cached = parsedFiles.get(text)
   if (cached !== undefined) return cached
   const engine = cssEngine()
-  if (engine === undefined) return { rules: [], lossy: true, failure: { line: 1, message: `Cannot read CSS: ${missingCssParser}.` } }
-  const read = (errorRecovery: boolean): readonly Rule[] => {
-    let sheet: TypedStyleSheet | undefined
-    engine.transform({ filename: "input.css", code: encodeCss(source), errorRecovery, visitor: { StyleSheet: (tree) => void (sheet = tree) } })
-    return sheet?.rules ?? []
-  }
-  let rules: readonly Rule[] = []
-  let failure: ParsedFile["failure"]
+  const empty = { rules: [], source: { rules: [], find: () => undefined }, clean: false }
+  if (engine === undefined) return { ...empty, failure: `Cannot read CSS: ${missingCssParser}.` }
+  const source = text.replace(/^\uFEFF/, "")
+  let sheet: TypedStyleSheet | undefined
+  let result: ParsedFile
   try {
-    rules = read(false)
+    const { warnings } = engine.transform({ filename: "input.css", code: encodeCss(source), errorRecovery: true, visitor: { StyleSheet: (tree) => void (sheet = tree) } })
+    result = { rules: sheet?.rules ?? [], source: sourceStructure(source), clean: warnings.length === 0 }
   } catch (error) {
-    const line = (error as { readonly loc?: { readonly line?: number } }).loc?.line ?? 1
-    failure = { line, message: `The stylesheet has a syntax error and was read with error recovery: ${error instanceof Error ? error.message : String(error)}.` }
-    try {
-      rules = read(true)
-    } catch {
-      rules = []
-    }
-  }
-  const positions = sourcePositions(source)
-  const result: ParsedFile = {
-    rules,
-    lossy: !singlePrecisionSafe(source) || /(?:rgba?|hsla?|hwb|lab|lch|color|color-mix|light-dark|calc|min|max|clamp)\(/i.test(source),
-    ...(positions === undefined ? {} : { positions }),
-    ...(failure === undefined ? {} : { failure }),
+    result = { ...empty, failure: `The CSS parser cannot read the stylesheet: ${error instanceof Error ? error.message : String(error)}.` }
   }
   if (parsedFiles.size >= 64) parsedFiles.delete(parsedFiles.keys().next().value!)
-  parsedFiles.set(source, result)
+  parsedFiles.set(text, result)
   return result
 }
 
@@ -72,30 +58,81 @@ const mediaCondition = (queries: readonly MediaQuery[], text: string): MediaCond
 /** Parse a media query list from a `media` attribute or option. */
 export const parseMediaCondition = (text: string): MediaCondition => {
   const trimmed = text.trim()
-  const { rules, failure } = parseFile(`@media ${trimmed}{}`)
+  const { rules, clean } = parseFile(`@media ${trimmed}{}`)
   const rule = rules[0]
-  return failure === undefined && rules.length === 1 && rule?.type === "media"
-    ? mediaCondition(rule.value.query.mediaQueries, trimmed)
-    : { text: trimmed, queries: [], valid: false }
+  return clean && rules.length === 1 && rule?.type === "media" ? mediaCondition(rule.value.query.mediaQueries, trimmed) : { text: trimmed, queries: [], valid: false }
 }
 
 /** Rules that never style an element of the page through the author cascade. */
 const inertRules = new Set<Rule["type"]>(["page", "counter-style", "viewport", "font-palette-values", "font-feature-values", "view-transition", "ignored"])
 
+/** At-rules that CSS ignores after other rules, or that have no effect on an element. */
+const ignoredStatements = new Set(["charset", "import", "namespace"])
+
+const highest = [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER] as const
+
+/** A selector list that no typed reader accepts can match every element with any specificity. */
+const anySelector = (text: string): CssSelector => ({
+  text,
+  components: [{ type: "universal" }],
+  specificity: highest,
+})
+
 /** Declarations of one authored block. Nested declaration groups take the next items in turn. */
 interface Queue {
-  readonly items: readonly SourceDeclaration[] | undefined
+  readonly items: readonly SourceDeclaration[]
   next: number
 }
 
 interface Frame {
   readonly context: CssContext
   readonly depth: number
+  /** The authored rules of this block. */
+  readonly authored: readonly SourceRule[]
   readonly parents?: readonly CssSelector[]
   readonly queue?: Queue
 }
 
-type Draft = { -readonly [Key in keyof Declaration]: Declaration[Key] }
+interface Location {
+  readonly line: number
+  readonly column: number
+}
+
+const ruleLocation = (rule: Rule): Location | undefined => {
+  if (rule.type === "nesting") return rule.value.style.loc
+  return "value" in rule && typeof rule.value === "object" && rule.value !== null && "loc" in rule.value ? rule.value.loc : undefined
+}
+
+/** The declaration groups of a block in source order. */
+const declarationGroups = (own: DeclarationBlock | undefined, rules: readonly Rule[]): readonly (readonly TypedGroupItem[])[] =>
+  [own, ...rules.map((rule) => (rule.type === "nested-declarations" ? rule.value.declarations : undefined))].map(groupItems)
+
+interface TypedGroupItem {
+  readonly name: string
+  readonly important: boolean
+}
+
+const groupItems = (block: DeclarationBlock | undefined): readonly TypedGroupItem[] => [
+  ...(block?.declarations ?? []).map((item) => ({ name: declarationName(item).toLowerCase(), important: false })),
+  ...(block?.importantDeclarations ?? []).map((item) => ({ name: declarationName(item).toLowerCase(), important: true })),
+]
+
+const singleDeclaration = ({ name, value }: SourceDeclaration): boolean => {
+  const typed = typedDeclaration(name, cssText(value))
+  return typed !== undefined && declarationName(typed).toLowerCase() === name.toLowerCase()
+}
+
+/** Both parsers found the same declarations. Importance separates a typed group into two lists. */
+const sameDeclarations = (items: readonly SourceDeclaration[], groups: readonly (readonly TypedGroupItem[])[]): boolean => {
+  let next = 0
+  for (const group of groups) {
+    const part = items.slice(next, next + group.length)
+    next += group.length
+    const ordered = [...part.filter((item) => !item.important), ...part.filter((item) => item.important)]
+    if (ordered.length !== group.length || ordered.some((item, index) => item.name.toLowerCase() !== group[index]!.name || item.important !== group[index]!.important)) return false
+  }
+  return next === items.length
+}
 
 export class StylesheetBuilder {
   readonly #available: ReadonlyMap<string, CssSource>
@@ -106,7 +143,6 @@ export class StylesheetBuilder {
   readonly #issues: (CssSite & { readonly message: string })[] = []
   readonly #registered = new Set<string>()
   readonly #layers = new Map<string, Map<string, number>>()
-  readonly #values: { readonly draft: Draft; readonly text: string; readonly line: number }[] = []
   #order = 0
 
   constructor(available: readonly CssSource[]) {
@@ -114,8 +150,6 @@ export class StylesheetBuilder {
   }
 
   finish(): Stylesheets {
-    const values = componentValueLists(this.#values.map(({ text, line }) => ({ text, line })))
-    for (const [index, { draft, text, line }] of this.#values.entries()) draft.value = values[index] ?? tokenizeCss(text, line)
     return {
       rules: this.#rules,
       keyframes: this.#keyframes,
@@ -134,10 +168,10 @@ export class StylesheetBuilder {
     if (source.source.length > 4_000_000) return this.#issue(file, 1, "Stylesheet exceeds the four-million-character parsing limit.")
     if (depth > 30) return this.#issue(file, 1, "@import depth exceeds 30 stylesheets.")
     const parsed = parseFile(source.source)
-    if (parsed.failure !== undefined) this.#issue(file, parsed.failure.line, parsed.failure.message)
+    if (parsed.failure !== undefined) this.#issue(file, 1, parsed.failure)
     this.#active.add(file)
     const media = source.media === undefined ? context.media : [...context.media, parseMediaCondition(source.media)]
-    new FileReader(this, parsed, file).read(parsed.rules, { context: { ...context, media }, depth: 0 })
+    new FileReader(this, parsed, file).read(parsed.rules, { context: { ...context, media }, depth: 0, authored: parsed.source.rules })
     this.#active.delete(file)
   }
 
@@ -161,10 +195,8 @@ export class StylesheetBuilder {
     return path
   }
 
-  declare(file: string, line: number, property: string, important: boolean, text: string, valueLine: number): Declaration {
-    const draft: Draft = { property, value: [], important, order: this.#order++, file, line }
-    this.#values.push({ draft, text, line: valueLine })
-    return draft
+  declare(file: string, { name, value, important, line }: SourceDeclaration): Declaration {
+    return { property: name.startsWith("--") ? name : name.toLowerCase(), value, important, order: this.#order++, file, line }
   }
 
   nextOrder = (): number => this.#order++
@@ -184,59 +216,77 @@ class FileReader {
     private readonly file: string
   ) {}
 
-  private declarations(block: DeclarationBlock | undefined, queue: Queue | undefined, line: number): readonly Declaration[] {
-    const normal = block?.declarations ?? []
-    const important = block?.importantDeclarations ?? []
-    const count = normal.length + important.length
-    if (count === 0) return []
-    const authored = queue?.items?.slice(queue.next, queue.next + count)
-    const pending = { normal: [...normal], important: [...important] }
-    const paired = authored?.map((item) => ({ item, typed: (item.important ? pending.important : pending.normal).shift() }))
-    if (paired?.length === count && paired.every(({ item, typed }) => typed !== undefined && declarationName(typed).toLowerCase() === item.name.toLowerCase())) {
-      queue!.next += count
-      return paired.flatMap(({ item, typed }) => this.declare(typed!, item.important, item.value, item.line, item.valueLine))
-    }
-    if (queue !== undefined) queue.next = Number.MAX_SAFE_INTEGER
-    if (this.parsed.lossy) this.out.problem(this.file, line, "Declarations have no source position, and the parser can change their numbers or colors.")
-    // Importance separates the two lists in the cascade, so their relative order has no effect.
-    return [...normal.map((typed) => ({ typed, flag: false })), ...important.map((typed) => ({ typed, flag: true }))].flatMap(({ typed, flag }) => {
-      const text = printDeclaration(typed)
-      if (text !== undefined) return this.declare(typed, flag, text, line, line)
-      this.out.problem(this.file, line, `Cannot read the value of '${declarationName(typed)}'.`)
-      return []
-    })
+  private declare(items: readonly SourceDeclaration[]): readonly Declaration[] {
+    return items.filter((item) => item.value.length > 0 || item.name.startsWith("--")).map((item) => this.out.declare(this.file, item))
   }
 
-  private declare(typed: TypedDeclaration, important: boolean, text: string, line: number, valueLine: number): readonly Declaration[] {
-    const name = declarationName(typed)
-    const custom = name.startsWith("--")
-    return text === "" && !custom ? [] : [this.out.declare(this.file, line, custom ? name : name.toLowerCase(), important, text, valueLine)]
+  /** The authored declarations of one typed group. */
+  private declarations(block: DeclarationBlock | undefined, queue: Queue | undefined): readonly Declaration[] {
+    if (queue === undefined) return []
+    const start = queue.next
+    queue.next += groupItems(block).length
+    return this.declare(queue.items.slice(start, queue.next))
   }
 
-  private prelude(loc: { readonly line: number; readonly column: number }): string | undefined {
-    return this.parsed.positions?.prelude(loc.line, loc.column)
+  /** The declarations of a block, when both parsers agree. Otherwise the rule applies under an unproved condition. */
+  private queue(loc: Location, own: DeclarationBlock | undefined, rules: readonly Rule[], context: CssContext, selector: readonly CssSelector[] | undefined): Queue | undefined {
+    const source = this.parsed.source.find(loc)
+    const groups = declarationGroups(own, rules)
+    if (source !== undefined && sameDeclarations(source.declarations, groups)) return { items: source.declarations, next: 0 }
+    const names = new Set(source?.declarations.map((item) => item.name.toLowerCase()))
+    const line = loc.line + 1
+    if (source === undefined || selector === undefined || groups.flat().some((item) => !names.has(item.name)))
+      this.out.problem(this.file, line, "The CSS parsers disagree about the declarations of this rule.")
+    else if (rules.every((rule) => rule.type === "nested-declarations") && source.declarations.every(singleDeclaration))
+      // lightningcss loses the declarations before a discarded nested rule, and it accepts each of them alone.
+      this.out.rule({ ...context, file: this.file, line, selector, declarations: this.declare(source.declarations) })
+    else this.unproved(source, context, selector, `the declarations of '${source.prelude}', which the CSS parsers read differently`)
+    return undefined
   }
 
-  private queue(loc: { readonly line: number; readonly column: number }): Queue {
-    return { items: this.parsed.positions?.block(loc.line, loc.column), next: 0 }
+  /** The highest specificity keeps every other rule from hiding the unproved one. */
+  private unproved(source: SourceRule, context: CssContext, selector: readonly CssSelector[], text: string): void {
+    const declarations = this.declare(source.declarations)
+    if (declarations.length > 0)
+      this.out.rule({
+        ...context,
+        file: this.file,
+        line: source.line,
+        opaque: [...context.opaque, { text }],
+        selector: selector.map((item) => ({ ...item, specificity: highest })),
+        declarations,
+      })
   }
 
-  private opaque(frame: Frame, loc: { readonly line: number; readonly column: number }, label: string, extra: Partial<OpaqueCondition> = {}): Frame {
-    const condition: OpaqueCondition = { text: this.prelude(loc) ?? label, ...extra }
-    return this.inside(frame, loc, { ...frame.context, opaque: [...frame.context.opaque, condition] })
+  private opaque(context: CssContext, loc: Location, name: string, extra: Partial<OpaqueCondition> = {}): CssContext {
+    const text = this.parsed.source.find(loc)?.prelude
+    return { ...context, opaque: [...context.opaque, { text: text ? `@${name} ${text}` : `@${name}`, ...extra }] }
   }
 
   /** Enter a grouping rule. Its direct declarations belong to the enclosing style rule. */
-  private inside(frame: Frame, loc: { readonly line: number; readonly column: number }, context: CssContext): Frame {
-    return { ...frame, context, depth: frame.depth + 1, queue: this.queue(loc) }
+  private inside(frame: Frame, loc: Location, rules: readonly Rule[], context: CssContext): Frame {
+    const { queue: _outer, ...rest } = frame
+    const queue = frame.parents === undefined ? undefined : this.queue(loc, undefined, rules, context, frame.parents)
+    return { ...rest, context, depth: frame.depth + 1, authored: this.parsed.source.find(loc)?.rules ?? [], ...(queue === undefined ? {} : { queue }) }
+  }
+
+  /** Account for an authored rule that lightningcss discarded. */
+  private discarded(rule: SourceRule, context: CssContext): void {
+    if (rule.kind === "rule") {
+      // Two independent grammars reject this selector, so CSS discards the rule.
+      if (!readableSelector(rule.prelude)) return
+      this.unproved(rule, context, [anySelector(rule.prelude)], `the unsupported selector '${rule.prelude}'`)
+      for (const child of rule.rules) this.discarded(child, context)
+    } else if (rule.name === "keyframes" || rule.name === "-webkit-keyframes") {
+      const name = componentValues(rule.prelude)?.[0]?.value ?? rule.prelude
+      this.unprovedKeyframes(name, context, { file: this.file, line: rule.line })
+    } else if (!ignoredStatements.has(rule.name)) this.out.problem(this.file, rule.line, `The CSS parser cannot read '@${rule.name} ${rule.prelude}'.`)
   }
 
   read(rules: readonly Rule[], frame: Frame): void {
     const { context, depth } = frame
     if (depth > 40) {
-      const loc = rules
-        .map((rule) => ("value" in rule && typeof rule.value === "object" && rule.value !== null && "loc" in rule.value ? rule.value.loc : undefined))
-        .find((item) => item !== undefined)
+      const loc = rules.map(ruleLocation).find((item) => item !== undefined)
       return this.out.problem(this.file, (loc?.line ?? 0) + 1, "CSS nesting exceeds 40 levels.")
     }
     for (const rule of rules) {
@@ -253,45 +303,47 @@ class FileReader {
           this.read([{ type: "style", value: rule.value.style }], frame)
           break
         case "style": {
-          const queue = this.queue(loc)
-          const selector = readSelectors(rule.value.selectors, this.prelude(loc), {
+          const source = this.parsed.source.find(loc)
+          const selector = readSelectors(rule.value.selectors, source?.prelude, {
             ...(frame.parents === undefined ? {} : { parents: frame.parents }),
             namespaces: this.#namespaces,
             missing: (prefix) => this.out.problem(this.file, line, `Selector uses the undeclared namespace prefix '${prefix}'.`),
           })
-          const declarations = this.declarations(rule.value.declarations, queue, line)
-          if (declarations.length > 0 || !rule.value.rules?.length) this.out.rule({ ...context, ...site, selector, declarations })
-          this.read(rule.value.rules ?? [], { context, depth: depth + 1, parents: selector, queue })
+          const nested = rule.value.rules ?? []
+          const queue = this.queue(loc, rule.value.declarations, nested, context, selector)
+          const declarations = this.declarations(rule.value.declarations, queue)
+          if (declarations.length > 0 || nested.length === 0) this.out.rule({ ...context, ...site, selector, declarations })
+          this.read(nested, { context, depth: depth + 1, parents: selector, authored: source?.rules ?? [], ...(queue === undefined ? {} : { queue }) })
           break
         }
         case "nested-declarations": {
-          const declarations = this.declarations(rule.value.declarations, frame.queue, line)
+          const declarations = this.declarations(rule.value.declarations, frame.queue)
           if (frame.parents === undefined) this.out.problem(this.file, line, "Declarations outside a style rule need a scoping root.")
-          else if (declarations.length > 0) this.out.rule({ ...context, ...site, selector: frame.parents, declarations })
+          else if (declarations.length > 0) this.out.rule({ ...context, ...site, line: declarations[0]!.line, selector: frame.parents, declarations })
           break
         }
         case "media": {
-          const text = this.prelude(loc)?.replace(/^@media\s*/i, "")
-          const condition = mediaCondition(rule.value.query.mediaQueries, text ?? (rule.value.query.mediaQueries.length === 0 ? "unreadable media query" : "media query"))
-          this.read(rule.value.rules, this.inside(frame, loc, { ...context, media: [...context.media, condition] }))
+          const text = this.parsed.source.find(loc)?.prelude ?? "unreadable media query"
+          const condition = mediaCondition(rule.value.query.mediaQueries, text)
+          this.read(rule.value.rules, this.inside(frame, loc, rule.value.rules, { ...context, media: [...context.media, condition] }))
           break
         }
         case "layer-statement":
           for (const name of rule.value.names) this.out.layer(context.layer, name)
           break
         case "layer-block":
-          this.read(rule.value.rules, this.inside(frame, loc, { ...context, layer: this.out.layer(context.layer, rule.value.name) }))
+          this.read(rule.value.rules, this.inside(frame, loc, rule.value.rules, { ...context, layer: this.out.layer(context.layer, rule.value.name) }))
           break
         case "supports":
-          this.read(rule.value.rules, this.opaque(frame, loc, "@supports", { supports: rule.value.condition }))
+          this.read(rule.value.rules, this.inside(frame, loc, rule.value.rules, this.opaque(context, loc, "supports", { supports: rule.value.condition })))
           break
         case "container":
         case "starting-style":
         case "moz-document":
-          this.read(rule.value.rules, this.opaque(frame, loc, `@${rule.type}`))
+          this.read(rule.value.rules, this.inside(frame, loc, rule.value.rules, this.opaque(context, loc, rule.type === "moz-document" ? "-moz-document" : rule.type)))
           break
         case "scope": {
-          const { parents: _outer, ...scoped } = this.opaque(frame, loc, "@scope")
+          const { parents: _outer, ...scoped } = this.inside(frame, loc, rule.value.rules, this.opaque(context, loc, "scope"))
           this.read(rule.value.rules, scoped)
           break
         }
@@ -302,14 +354,13 @@ class FileReader {
           this.out.register(rule.value.name)
           break
         case "font-face": {
-          const authored = this.parsed.positions?.block(loc.line, loc.column) ?? []
-          const complete = authored.length === rule.value.properties.length
-          const declarations = complete ? authored.map((item) => this.out.declare(this.file, item.line, item.name.toLowerCase(), item.important, item.value, item.valueLine)) : []
-          this.out.font({ ...context, ...site, declarations })
+          const authored = this.parsed.source.find(loc)?.declarations ?? []
+          const face = authored.length === rule.value.properties.length ? context : this.opaque(context, loc, "font-face with a descriptor that the parser cannot read")
+          this.out.font({ ...face, ...site, declarations: this.declare(authored) })
           break
         }
         case "import":
-          this.import(rule.value, context, line)
+          this.import(rule.value, context)
           break
         case "namespace":
           this.#namespaces.set(rule.value.prefix ?? "", rule.value.url)
@@ -321,35 +372,41 @@ class FileReader {
           this.out.problem(this.file, line, `The at-rule '@${rule.type}' needs additional cascade semantics.`)
       }
     }
+    const known = new Set(rules.map(ruleLocation).map((loc) => (loc === undefined ? "" : `${loc.line}:${loc.column}`)))
+    for (const rule of frame.authored) if (!known.has(rule.key)) this.discarded(rule, context)
   }
 
-  private import(rule: Extract<Rule, { readonly type: "import" }>["value"], context: CssContext, line: number): void {
+  private import(rule: Extract<Rule, { readonly type: "import" }>["value"], context: CssContext): void {
+    const line = rule.loc.line + 1
+    const text = this.parsed.source.find(rule.loc)?.prelude ?? ""
     const layered = rule.layer === undefined || rule.layer === null ? context : { ...context, layer: this.out.layer(context.layer, rule.layer.length === 0 ? null : rule.layer) }
     const supports = rule.supports === undefined || rule.supports === null ? [] : [{ text: "supports condition of @import", supports: rule.supports }]
     const queries = rule.media?.mediaQueries ?? []
     this.out.imported(this.file, line, rule.url, {
       ...layered,
       opaque: [...layered.opaque, ...supports],
-      media: queries.length === 0 ? layered.media : [...layered.media, { ...mediaCondition(queries, `media condition of @import '${rule.url}'`), precise: !this.parsed.lossy }],
+      media:
+        queries.length === 0 ? layered.media : [...layered.media, { ...mediaCondition(queries, `media condition of @import '${rule.url}'`), precise: singlePrecisionSafe(text) }],
     })
   }
 
   private keyframes(rule: Extract<Rule, { readonly type: "keyframes" }>["value"], context: CssContext, site: CssSite): void {
-    const authored = this.parsed.positions?.frames(rule.loc.line, rule.loc.column)
-    const aligned = authored?.length === rule.keyframes.length
-    const frames = rule.keyframes.map((frame, index): AnimationFrame => {
-      const source = aligned ? authored![index]! : undefined
-      const parts = source === undefined ? [] : splitCss(tokenizeCss(source.prelude), (token: CssToken) => isSymbol(token, ","))
-      const offsets = frame.selectors.map((selector, at): string => {
-        if (selector.type === "from" || selector.type === "to") return selector.type
-        if (parts.length === frame.selectors.length) return cssText(parts[at]!)
-        if (selector.type === "timeline-range-percentage") return `${selector.value.name} ${percentAmount(selector.value.percentage)}%`
-        if (this.parsed.lossy) this.out.problem(this.file, site.line, "A keyframe offset has no source position, and the parser can change its number.")
-        return `${percentAmount(selector.value)}%`
-      })
-      return { offsets, declarations: this.declarations(frame.declarations, source === undefined ? undefined : { items: source.declarations, next: 0 }, site.line) }
-    })
-    this.out.keyframes({ ...context, ...site, name: rule.name.value, frames, order: this.out.nextOrder() })
+    // CSS discards a keyframe block when its offset list is malformed.
+    const authored = this.parsed.source.find(rule.loc)?.rules.filter((frame) => frame.kind === "rule" && readableSelector(frame.prelude)) ?? []
+    // lightningcss discards a complete block for one malformed declaration, so each declaration is checked alone.
+    if (!authored.every((frame) => frame.declarations.every(singleDeclaration))) this.unprovedKeyframes(rule.name.value, context, site)
+    else {
+      const frames = authored.map((frame): AnimationFrame => ({
+        offsets: splitCss(componentValues(frame.prelude) ?? [], (token: CssToken) => isSymbol(token, ",")).map(cssText),
+        declarations: this.declare(frame.declarations),
+      }))
+      this.out.keyframes({ ...context, ...site, name: rule.name.value, frames, order: this.out.nextOrder() })
+    }
+  }
+
+  private unprovedKeyframes(name: string, context: CssContext, site: CssSite): void {
+    const condition = { text: `@keyframes ${name}, which the CSS parsers read differently` }
+    this.out.keyframes({ ...context, ...site, opaque: [...context.opaque, condition], name, frames: [], order: this.out.nextOrder() })
   }
 }
 

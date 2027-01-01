@@ -1,5 +1,7 @@
 // Tailwind utility mapping, style properties, and stacking-context classification.
 import { typedValue } from "../../../lang/css/declaration"
+import { baseProperty, propertyKeywords } from "../../../lang/css/shorthand"
+import { componentValues } from "../../../lang/css/tokens"
 
 export interface StyleProps {
   position?: string
@@ -203,6 +205,12 @@ export const applyCssProp = (prop: string, value: string, o: StyleProps): void =
     o.geometryUnknown = true
 }
 
+const keywords = (property: string, text: string): readonly string[] => [...(propertyKeywords(property, componentValues(text) ?? []) ?? [])]
+/** A non-initial value of these properties makes the element a containing block for fixed descendants. */
+const containingProperties = new Set(["transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"])
+const stackingProperties = new Set([...containingProperties, "opacity", "clip-path", "mask", "mask-image", "mix-blend-mode", "isolation"])
+const containment = new Set(["layout", "paint", "strict", "content"])
+
 export const getStackingReasons = (s: StyleProps): string[] => {
   const r: string[] = []
   const pos = s.position ?? "static"
@@ -210,18 +218,18 @@ export const getStackingReasons = (s: StyleProps): string[] => {
   if (pos !== "static" && typeof s.zIndex === "number") r.push(`position: ${pos}; z-index: ${s.zIndex}`)
   if (s.opacity !== undefined && s.opacity < 1) r.push(`opacity: ${s.opacity}`)
   if (s.transform !== undefined && s.transform !== "none") r.push(`transform: ${s.transform}`)
-  if (s.willChange !== undefined && /\b(transform|opacity|filter)\b/.test(s.willChange)) r.push(`will-change: ${s.willChange}`)
+  if (s.willChange !== undefined && keywords("will-change", s.willChange).some((name) => stackingProperties.has(baseProperty(name)))) r.push(`will-change: ${s.willChange}`)
   if (s.filter !== undefined && s.filter !== "none") r.push(`filter: ${s.filter}`)
   if (s.isolation === "isolate") r.push("isolation: isolate")
-  if (s.contain !== undefined && /\b(layout|paint|strict|content)\b/.test(s.contain)) r.push(`contain: ${s.contain}`)
+  if (s.contain !== undefined && keywords("contain", s.contain).some((name) => containment.has(name))) r.push(`contain: ${s.contain}`)
   return r
 }
 
 export const getFixedTrapReasons = (s: StyleProps): string[] => {
   const r: string[] = []
   if (s.transform !== undefined && s.transform !== "none") r.push(`transform: ${s.transform}`)
-  if (s.willChange !== undefined && /\b(transform|filter|perspective)\b/.test(s.willChange)) r.push(`will-change: ${s.willChange}`)
+  if (s.willChange !== undefined && keywords("will-change", s.willChange).some((name) => containingProperties.has(baseProperty(name)))) r.push(`will-change: ${s.willChange}`)
   if (s.filter !== undefined && s.filter !== "none") r.push(`filter: ${s.filter}`)
-  if (s.contain !== undefined && /\b(paint|layout|strict|content)\b/.test(s.contain)) r.push(`contain: ${s.contain}`)
+  if (s.contain !== undefined && keywords("contain", s.contain).some((name) => containment.has(name))) r.push(`contain: ${s.contain}`)
   return r
 }

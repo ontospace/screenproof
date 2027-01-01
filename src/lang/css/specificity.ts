@@ -9,7 +9,7 @@ export const maxSpecificity = (items: readonly Specificity[]): Specificity => it
 
 /** The selector lists inside a functional pseudo-class or pseudo-element. */
 const nestedLists = (component: SelectorComponent): readonly (readonly SelectorComponent[])[] => {
-  if ("selectors" in component && Array.isArray(component.selectors)) return component.selectors as SelectorComponent[][]
+  if ("selectors" in component && Array.isArray(component.selectors)) return component.kind === "host" ? [component.selectors] : component.selectors
   if ("selector" in component && Array.isArray(component.selector)) return [component.selector as SelectorComponent[]]
   return "of" in component && Array.isArray(component.of) ? (component.of as SelectorComponent[][]) : []
 }

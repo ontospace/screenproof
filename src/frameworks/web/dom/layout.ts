@@ -1,4 +1,5 @@
-import { cssWords, isIdent, isSymbol, splitCss, type CssToken } from "../../../extract/css/syntax"
+import { propertyKeywords } from "../../../lang/css/shorthand"
+import { type CssToken } from "../../../extract/css/syntax"
 import { invalid, valueOf, type Reading } from "../../../extract/css/cascade"
 import { addRat, compareRat, decimalRational, divRat, mulRat, ZERO, type Rational } from "../../../check/layout/rational"
 import { describeMedia } from "../../../extract/css/media"
@@ -11,24 +12,15 @@ const transformableDisplay = (display: string): boolean => !["inline", "table-co
 const childrenBlock = (display: string): boolean => display !== "none" && display !== "contents"
 
 const containKeywords = (tokens: readonly CssToken[]): Reading<boolean> => {
-  const words = cssWords(tokens)
-  if (!words.every((word) => word.length === 1 && word[0]?.kind === "ident")) return invalid
-  const keys = words.map((word) => word[0]!.value.toLowerCase())
-  if (keys.length === 1 && ["none", "strict", "content"].includes(keys[0]!)) return valueOf(keys[0] !== "none")
-  if (
-    keys.some((key) => !["size", "inline-size", "layout", "paint", "style"].includes(key)) ||
-    new Set(keys).size !== keys.length ||
-    (keys.includes("size") && keys.includes("inline-size"))
-  )
-    return invalid
-  return valueOf(keys.includes("layout") || keys.includes("paint"))
+  const keys = propertyKeywords("contain", tokens)
+  if (keys === undefined || (keys.has("size") && keys.has("inline-size"))) return invalid
+  return valueOf(["strict", "content", "layout", "paint"].some((key) => keys.has(key)))
 }
 
 const willChange = (tokens: readonly CssToken[]): Reading<ReadonlySet<string>> => {
-  const terms = splitCss(tokens, (token) => isSymbol(token, ","))
-  if (terms.length === 1 && isIdent(terms[0]![0], "auto") && terms[0]!.length === 1) return valueOf(new Set())
-  if (!terms.every((term) => term.length === 1 && term[0]?.kind === "ident" && !["auto", "none", "all", "will-change"].includes(term[0].value.toLowerCase()))) return invalid
-  return valueOf(new Set(terms.map((term) => term[0]!.value.toLowerCase())))
+  const keys = propertyKeywords("will-change", tokens)
+  if (keys === undefined || ["none", "all", "will-change"].some((key) => keys.has(key)) || (keys.has("auto") && tokens.length !== 1)) return invalid
+  return valueOf(keys.has("auto") ? new Set() : keys)
 }
 
 const word =

@@ -73,11 +73,80 @@ describe("typed CSS front end", () => {
     await inconclusive("p { color: black; background: white; }\nmissing|p { color: #aaa; background: white; }", "missing")
   })
 
-  test("names recovered syntax and unknown at-rules, and proves nothing from them", async () => {
+  test("keeps the declarations around custom property blocks and adjacent delimiters", async () => {
+    for (const before of ["--x:{a:b};", "--tw: ;", "width:calc(2.50px*3);", "--x:{a:b};--tw: ;width:calc(2.50px*3);", "--y:hover{c:d};", "content:'}';"]) {
+      await proves(`.b {${before}color: #111; background: white }`)
+      await fails(`.b {${before}color: #aaa; background: white }`, "paint.css:1 (.b)")
+    }
+  })
+
+  test("reads exact lexemes and source lines from the tokenizer", () => {
+    expect(tokenizeCss("2.50px*3").map(({ value }) => value)).toEqual(["2.50", "px", "*", "3"])
+    const sheet = parseStylesheets([
+      { filePath: "a.css", source: ".a { --x:{a:b}; --tw: ;\n  color: rgb(0 0 0 / 0.12345678901)\n    !important;\n  .b { top: 1px }\n  left: 2.50px }" },
+    ])
+    expect(sheet.issues).toEqual([])
+    const read = sheet.rules.map((item) => [
+      item.selector[0]!.text,
+      item.declarations.map(({ property, value, important, line }) => [property, value.map(({ text }) => text).join(""), important, line]),
+    ])
+    expect(read).toEqual([
+      [
+        ".a",
+        [
+          ["--x", "{a:b}", false, 1],
+          ["--tw", "", false, 1],
+          ["color", "rgb(0 0 0 / 0.12345678901)", true, 2],
+        ],
+      ],
+      [".a .b", [["top", "1px", false, 4]]],
+      [".a", [["left", "2.50px", false, 5]]],
+    ])
+  })
+
+  test("drops only the declaration or rule that CSS discards", async () => {
+    for (const bad of ["*zoom:1;", "top 0;", "color:#fff !ie;", "color:#fff)x;", "{color:#fff}", "b:hover[x=1]{color:#fff}"]) {
+      await proves(`.b {${bad}color: #111; background: white }`)
+      await fails(`.b {${bad}color: #aaa; background: white }`, "paint.css:1 (.b)")
+    }
+    await proves(".b { color: #111; {color:#fff} background: white }")
+    await fails(".b { color: #aaa; {color:#fff} background: white }", "paint.css:1 (.b)")
+    // A stray brace joins the next selector, so CSS discards that rule too.
+    for (const bad of ["a[x=1] { color: #fff }", "} .b { color: #fff }", ", .b { color: #fff }", "@import 'late.css';"]) {
+      await proves(`.b { color: #111; background: white }\n${bad}\n.c { top: 0 }`)
+      await fails(`.c { top: 0 }\n${bad}\n.b { color: #aaa; background: white }`, "paint.css:3 (.b)")
+    }
+  })
+
+  test("keeps the keyframe blocks and declarations around a malformed part", () => {
+    const sheet = parseStylesheets([{ filePath: "a.css", source: "@keyframes k { from { *zoom: 1; top: 0.50px } 1x { top: 9px } 50.5%, to { top: 2px } }" }])
+    expect(sheet.issues).toEqual([])
+    expect(
+      sheet.keyframes.map(({ name, opaque, frames }) => [name, opaque, frames.map((frame) => [frame.offsets, frame.declarations.map(({ value }) => value[0]!.text)])])
+    ).toEqual([
+      [
+        "k",
+        [],
+        [
+          [["from"], ["0.50"]],
+          [["50.5%", "to"], ["2"]],
+        ],
+      ],
+    ])
+  })
+
+  test("limits an unsupported selector to the properties of its rule", async () => {
+    const sheet = (ink: string, other: string) => `.b { color: ${ink}; background: white }\n.b >> .c { ${other} }`
+    await proves(sheet("#111", "top: 0"))
+    await fails(sheet("#aaa", "top: 0"), "paint.css:1 (.b)")
+    await proves(".b { color: #111; background: white }\n:host(.c) { top: 0 }")
+    await inconclusive(sheet("#111", "color: #fff"), "the unsupported selector '.b >> .c'")
+  })
+
+  test("names unknown at-rules, and proves nothing from them", async () => {
     const safe = ".a { color: black; background: white; }"
     await proves(safe)
     await proves(safe.slice(0, -1))
-    await inconclusive(`${safe} }\n.b { top: 0 }`, "error recovery")
     await inconclusive(`@tailwind base;\n${safe}`, "@tailwind")
     await inconclusive(`.a { @apply ink; color: black; background: white; }`, "@apply")
     await inconclusive(`@media (width >) { .a { color: #aaa; } }\n${safe}`, "width >")

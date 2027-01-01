@@ -1,114 +1,120 @@
-// Declaration positions. lightningcss gives a location to rules only, so a CSS syntax tree supplies the declarations of one block.
-import { requireOptional } from "./engine"
-
-interface Point {
-  readonly line: number
-  readonly column: number
-  readonly index: number
-}
-
-export interface PositionNode {
-  kind(): string | number
-  text(): string
-  range(): { readonly start: Point; readonly end: Point }
-  children(): PositionNode[]
-}
-
-interface PositionParser {
-  readonly Lang: { readonly Css: unknown }
-  readonly parse: (language: unknown, source: string) => { root(): PositionNode }
-}
+// The authored structure of a stylesheet: exact declaration text and the location of every rule, from css-tree.
+import { parse, type Atrule, type Block, type CssNode, type Declaration, type Rule } from "css-tree"
+import { componentValues, type CssToken } from "./tokens"
 
 export interface SourceDeclaration {
   readonly name: string
-  readonly value: string
+  readonly value: readonly CssToken[]
   readonly important: boolean
   readonly line: number
-  readonly valueLine: number
 }
 
-const isParser = (value: unknown): value is PositionParser => typeof value === "object" && value !== null && "parse" in value && "Lang" in value
+/** One authored rule. `prelude` is the text between its name, if any, and its block. */
+export interface SourceRule {
+  readonly kind: "rule" | "at-rule"
+  readonly name: string
+  readonly prelude: string
+  readonly line: number
+  /** The location as lightningcss reports it: a zero-based line and a one-based column. */
+  readonly key: string
+  /** Declarations that the CSS syntax keeps. The names or values of the others are malformed. */
+  readonly declarations: readonly SourceDeclaration[]
+  readonly rules: readonly SourceRule[]
+}
 
-/** The declarations written directly in a block, in source order. */
-const readDeclarations = (source: string, block: PositionNode): readonly SourceDeclaration[] =>
-  block.children().flatMap((node) => {
-    if (node.kind() !== "declaration") return []
-    const parts = node.children()
-    const colon = parts.findIndex((part) => part.kind() === ":")
-    const name = parts[0]
-    if (colon < 1 || name === undefined) return []
-    const stop = parts.find((part, index) => index > colon && (part.kind() === "important" || part.kind() === ";"))
-    const from = parts[colon]!.range().end
-    return [
-      {
-        name: name.text(),
-        value: source.slice(from.index, stop?.range().start.index ?? node.range().end.index).trim(),
-        important: parts.some((part) => part.kind() === "important"),
-        line: name.range().start.line + 1,
-        valueLine: from.line + 1,
-      },
-    ]
-  })
+interface Origin {
+  readonly offset: number
+  readonly line: number
+  readonly column: number
+}
 
-const blockOf = (node: PositionNode | undefined): PositionNode | undefined => node?.children().find((child) => child.kind() === "block" || child.kind() === "keyframe_block_list")
+const options = { positions: true, parseValue: false, parseCustomProperty: false, parseRulePrelude: false, parseAtrulePrelude: false } as const
 
-export class SourcePositions {
-  readonly #source: string
-  readonly #rules = new Map<string, PositionNode>()
-  readonly #starts = new Set<PositionNode>()
+const childNodes = (node: CssNode): readonly CssNode[] => ("children" in node && node.children !== null && typeof node.children === "object" ? node.children.toArray() : [])
+const rawText = (node: CssNode | null): string => (node?.type === "Raw" ? node.value.trim() : "")
 
-  constructor(source: string, root: PositionNode) {
-    this.#source = source
-    const pending = [root]
-    while (pending.length > 0) {
-      const node = pending.pop()!
-      const kind = String(node.kind())
-      if (kind.endsWith("rule") || kind === "rule_set" || kind.endsWith("statement")) {
-        const { line, column } = node.range().start
-        this.#rules.set(`${line}:${column + 1}`, node)
-        this.#starts.add(node)
+const hasBlock = (text: string): boolean => text.includes("{") && componentValues(text)?.some((token) => token.kind === "symbol" && token.value === "{") !== false
+
+/** A name such as `*zoom` or a value such as `1px) x` makes a declaration invalid in every browser. */
+const readDeclaration = (node: Declaration): SourceDeclaration | undefined => {
+  const name = componentValues(node.property)
+  if (name?.length !== 1 || name[0]!.kind !== "ident" || typeof node.important === "string") return undefined
+  const value = componentValues(node.value.type === "Raw" ? node.value.value : "", node.value.loc?.start.line)
+  return value === undefined ? undefined : { name: name[0]!.value, value, important: node.important, line: node.loc!.start.line }
+}
+
+/** A text in a block is a nested rule when it has a block and is not a custom property. css-tree reads `b:hover{}` as a declaration. */
+const nestedRule = (node: CssNode): boolean =>
+  node.type === "Raw" ? hasBlock(node.value) : node.type === "Declaration" && !node.property.startsWith("--") && node.value.type === "Raw" && hasBlock(node.value.value)
+
+class Structure {
+  readonly index = new Map<string, SourceRule>()
+
+  constructor(private readonly source: string) {}
+
+  private at(from: Origin, to: number, context: "declarationList" | "stylesheet"): readonly CssNode[] {
+    return childNodes(parse(this.source.slice(from.offset, to), { ...options, context, offset: from.offset, line: from.line, column: from.column }))
+  }
+
+  /** css-tree reads some at-rules as lists of rules. Inside a style rule, their blocks also hold declarations. */
+  private content(block: Block, nested: boolean, atRule: boolean): readonly CssNode[] {
+    if (!nested || !atRule) return childNodes(block)
+    const { start, end } = block.loc!
+    const closed = this.source[end.offset - 1] === "}" ? 1 : 0
+    return this.at({ offset: start.offset + 1, line: start.line, column: start.column + 1 }, end.offset - closed, "declarationList")
+  }
+
+  private rule(node: Rule | Atrule, nested: boolean): SourceRule {
+    const { line, column } = node.loc!.start
+    const declarations: SourceDeclaration[] = []
+    const rules: SourceRule[] = []
+    if (node.block !== null) this.read(this.content(node.block, nested, node.type === "Atrule"), declarations, rules, nested || node.type === "Rule")
+    const own = { prelude: rawText(node.prelude), line, key: `${line - 1}:${column}`, declarations, rules }
+    const found: SourceRule = node.type === "Rule" ? { kind: "rule", name: "", ...own } : { kind: "at-rule", name: node.name.toLowerCase(), ...own }
+    this.index.set(found.key, found)
+    return found
+  }
+
+  read(nodes: readonly CssNode[], declarations: SourceDeclaration[], rules: SourceRule[], nested: boolean): void {
+    for (const node of nodes) {
+      if (node.type === "Rule" || node.type === "Atrule") rules.push(this.rule(node, nested))
+      else if (nestedRule(node)) this.nested(node.loc!.start, node.loc!.end.offset, declarations, rules)
+      else if (node.type === "Declaration") {
+        const declaration = readDeclaration(node)
+        if (declaration !== undefined) declarations.push(declaration)
       }
-      // Only blocks contain rules, so selectors and values need no visit.
-      if (kind === "block" || kind === "ERROR" || node === root) pending.push(...node.children())
-      else if (this.#starts.has(node)) pending.push(...node.children().filter((child) => child.kind() === "block"))
     }
   }
 
-  /** The declarations of the rule that starts at a lightningcss location. */
-  block(line: number, column: number): readonly SourceDeclaration[] | undefined {
-    const block = blockOf(this.#rules.get(`${line}:${column}`))
-    return block === undefined ? undefined : readDeclarations(this.#source, block)
-  }
-
-  /** The authored selector and declarations of each keyframe block. */
-  frames(line: number, column: number): readonly { readonly prelude: string; readonly declarations: readonly SourceDeclaration[] }[] | undefined {
-    const list = blockOf(this.#rules.get(`${line}:${column}`))
-    return list?.children().flatMap((frame) => {
-      if (frame.kind() !== "keyframe_block") return []
-      const block = blockOf(frame)
-      if (block === undefined) return []
-      return [{ prelude: this.#source.slice(frame.range().start.index, block.range().start.index).trim(), declarations: readDeclarations(this.#source, block) }]
-    })
-  }
-
-  /** The text between the start of a rule and its block. */
-  prelude(line: number, column: number): string | undefined {
-    const node = this.#rules.get(`${line}:${column}`)
-    const block = blockOf(node)
-    return node === undefined ? undefined : this.#source.slice(node.range().start.index, block?.range().start.index ?? node.range().end.index).trim()
+  /** Read one rule at the start of a text, then the remaining block content. */
+  private nested(from: Origin, to: number, declarations: SourceDeclaration[], rules: SourceRule[]): void {
+    const rule = this.at(from, to, "stylesheet")[0]
+    if (rule?.type !== "Rule") return
+    rules.push(this.rule(rule, true))
+    const end = rule.loc!.end
+    if (end.offset > from.offset && end.offset < to) this.read(this.at(end, to, "declarationList"), declarations, rules, true)
   }
 }
 
-let parser: PositionParser | undefined
-let attempted = false
+export interface SourceStructure {
+  readonly rules: readonly SourceRule[]
+  readonly find: (loc: { readonly line: number; readonly column: number }) => SourceRule | undefined
+}
 
-/** Build the index, or return undefined where the native syntax-tree package is unavailable, such as in a browser. */
-export const sourcePositions = (source: string): SourcePositions | undefined => {
-  if (!attempted) {
-    attempted = true
-    const loaded = requireOptional("@ast-grep/napi")
-    if (isParser(loaded)) parser = loaded
+export const sourceStructure = (source: string): SourceStructure => {
+  const structure = new Structure(source)
+  const rules: SourceRule[] = []
+  structure.read(childNodes(parse(source, options)), [], rules, false)
+  return { rules, find: ({ line, column }) => structure.index.get(`${line}:${column}`) }
+}
+
+/** Whether the text follows the selector grammar of css-tree, which is wider than the one of lightningcss. */
+export const readableSelector = (text: string): boolean => {
+  if (text === "") return false
+  try {
+    parse(text, { context: "selectorList" })
+    return true
+  } catch {
+    return false
   }
-  if (parser === undefined) return undefined
-  return new SourcePositions(source, parser.parse(parser.Lang.Css, source).root())
 }

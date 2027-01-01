@@ -1,7 +1,5 @@
-// CSS component values as lightningcss reports them, aligned with the authored text.
-import type { TokenOrValue } from "lightningcss"
-import { cssEngine, decodeCss, encodeCss, type TypedDeclaration } from "./engine"
-import { percentAmount, shortestSingle, singlePrecisionSafe } from "./exact"
+// CSS component values from the css-tree tokenizer, with the exact authored text.
+import { ident, parse, string, tokenize, tokenTypes, url } from "css-tree"
 
 /** CSS component values preserve token boundaries, strings, escapes, and source lines. */
 export interface CssToken {
@@ -12,292 +10,117 @@ export interface CssToken {
   readonly line: number
 }
 
-// lightningcss converts a color in an untyped value to 8-bit channels. A reserved
-// name keeps the function and its authored arguments in the component-value list.
-const guard = "--spv3-"
-const colorFunctions = /(?<![\w-])(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\(/gi
-const hexColor = /(?<![\w-])#([0-9a-f]{3,8})(?![\w-])/gi
-const protect = (text: string): string => text.replace(colorFunctions, `${guard}$1(`).replace(hexColor, `${guard}hash-$1`)
-const restore = (text: string): string => (text.includes(guard) ? text.replaceAll(`${guard}hash-`, "#").replaceAll(guard, "") : text)
+const closers: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" }
+const closing = (token: CssToken): string | undefined => (token.kind === "symbol" ? closers[token.value] : undefined)
 
-const fixedTokens: Readonly<Record<string, string>> = {
-  colon: ":",
-  semicolon: ";",
-  comma: ",",
-  "include-match": "~=",
-  "dash-match": "|=",
-  "prefix-match": "^=",
-  "suffix-match": "$=",
-  "substring-match": "*=",
-  cdo: "<!--",
-  cdc: "-->",
-  "parenthesis-block": "(",
-  "square-bracket-block": "[",
-  "curly-bracket-block": "{",
-  "close-parenthesis": ")",
-  "close-square-bracket": "]",
-  "close-curly-bracket": "}",
-}
-
-const numeric = /[+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?/iy
-const blank = /(?:[\t\n\f\r ]+|\/\*[\s\S]*?\*\/)+/y
-
-const timeUnits: Readonly<Record<string, string>> = { seconds: "s", milliseconds: "ms" }
-
-/** Walk the typed values beside the authored text. The text supplies exact numbers and spelling. */
-class Reader {
+class TokenList {
   readonly out: CssToken[] = []
-  private at = 0
-  private aligned = true
+  /** The closing symbols of the blocks that are open. */
+  readonly open: string[] = []
+  valid = true
   private gap = false
-  private readonly precise: boolean
 
   constructor(
     private readonly source: string,
     private readonly line: number
-  ) {
-    this.precise = singlePrecisionSafe(source)
-  }
-
-  private take(pattern: RegExp): string | undefined {
-    if (!this.aligned) return undefined
-    pattern.lastIndex = this.at
-    const found = pattern.exec(this.source)?.[0]
-    if (found !== undefined) this.at += found.length
-    return found
-  }
-
-  private literal(text: string): string | undefined {
-    if (!this.aligned) return undefined
-    if (this.source.slice(this.at, this.at + text.length).toLowerCase() !== text.toLowerCase()) {
-      this.take(blank)
-      if (this.source.slice(this.at, this.at + text.length).toLowerCase() !== text.toLowerCase()) {
-        this.aligned = false
-        return undefined
-      }
-    }
-    this.at += text.length
-    return this.source.slice(this.at - text.length, this.at)
-  }
+  ) {}
 
   private push(kind: CssToken["kind"], value: string, text = value): void {
-    const own = restore(value)
     const gap = this.gap && kind !== "space"
-    this.out.push({ kind, value: own, text: `${gap ? "/**/" : ""}${restore(text)}`, line: this.line, ...(gap ? { gap: true as const } : {}) })
+    this.out.push({ kind, value, text: gap ? `/**/${text}` : text, line: this.line, ...(gap ? { gap: true as const } : {}) })
     this.gap = false
   }
 
-  private symbols(text: string): void {
-    this.literal(text)
-    for (const char of text) this.push("symbol", char)
+  private symbol(value: string): void {
+    const closer = closers[value]
+    if (closer !== undefined) this.open.push(closer)
+    else if (value === ")" || value === "]" || value === "}") this.valid &&= this.open.pop() === value
+    else if (this.open.length === 0 && (value === ";" || value === "!")) this.valid = false
+    this.push("symbol", value)
   }
 
-  private number(value: number | null, unit: string, percent = false): void {
-    let lexeme = this.take(numeric)
-    if (lexeme === undefined && this.aligned) {
-      this.take(blank)
-      lexeme = this.take(numeric)
-    }
-    if (lexeme === undefined) this.aligned = false
-    // Without the authored text, keep the number only when one 32-bit float identifies it.
-    if (lexeme === undefined) lexeme = value !== null && this.precise ? String(percent ? percentAmount(value) : shortestSingle(value)) : "unrepresentable"
-    this.push("number", lexeme)
-    if (unit === "") return
-    const authored = this.literal(unit) ?? unit
-    if (percent) this.push("symbol", unit)
-    else this.push("ident", authored)
+  private ident(text: string): void {
+    this.push("ident", ident.decode(text), text)
   }
 
-  private ident(name: string): void {
-    if (name.startsWith(`${guard}hash-`)) {
-      this.literal(name)
-      this.push("symbol", "#")
-      this.push("ident", name.slice(guard.length + 5))
-      return
-    }
-    const plain = /^-?[A-Za-z_\u0080-\uFFFF-][\w\u0080-\uFFFF-]*$/.test(name)
-    if (plain) this.push("ident", name, this.literal(name) ?? name)
-    else {
-      this.aligned = false
-      this.push("ident", name, globalThis.CSS?.escape?.(name) ?? name.replace(/[^\w\u0080-\uFFFF-]/g, "\\$&").replace(/^(-?)(\d)/, "$1\\3$2 "))
-    }
+  private dimension(text: string): void {
+    const value = parse(text, { context: "value" })
+    const node = value.type === "Value" ? value.children.first : null
+    if (node?.type !== "Dimension") return void (this.valid = false)
+    this.push("number", node.value)
+    this.ident(node.unit)
   }
 
-  private string(value: string): void {
-    const quote = this.aligned ? this.source[this.at] : undefined
-    if (quote === '"' || quote === "'") {
-      const authored = this.literal(`${quote}${value}${quote}`)
-      if (authored !== undefined) return this.push("string", value, authored)
-    }
-    this.aligned = false
-    this.push("string", value, JSON.stringify(value).replace(/\\n/g, "\\a "))
+  /** An unclosed string at the end of the input is valid. Close it, so the text can be read again. */
+  private string(text: string): void {
+    const value = string.decode(text)
+    const closed = text.length > 1 && text.endsWith(text[0]!) && string.decode(text.slice(0, -1)) === value
+    this.push("string", value, closed ? text : string.encode(value))
   }
 
-  private call(name: string, body: () => void): void {
-    this.ident(name)
-    this.symbols("(")
-    body()
-    this.literal(")")
+  private url(text: string): void {
+    const value = url.decode(text)
+    const open = text.indexOf("(")
+    this.ident(text.slice(0, open))
+    this.push("symbol", "(")
+    this.push("string", value, string.encode(value))
     this.push("symbol", ")")
   }
 
-  read(values: readonly TokenOrValue[]): void {
-    for (const item of values) this.one(item)
-  }
-
-  private one(item: TokenOrValue): void {
-    switch (item.type) {
-      case "token":
-        return this.token(item.value)
-      case "length":
-        return this.number(item.value.value, item.value.unit)
-      case "time":
-        return this.number(item.value.value, timeUnits[item.value.type]!)
-      case "angle":
-      case "resolution":
-        return this.number(item.value.value, item.value.type)
-      case "dashed-ident":
-        return this.ident(item.value)
-      case "animation-name":
-        return item.value.type === "none" ? this.ident("none") : item.value.type === "string" ? this.string(item.value.value) : this.ident(item.value.value)
-      case "function":
-        return this.call(item.value.name, () => this.read(item.value.arguments))
-      case "var":
-        return this.call("var", () => {
-          this.ident(item.value.name.ident)
-          if (item.value.fallback === null || item.value.fallback === undefined) return
-          this.fallback(item.value.fallback)
-        })
-      case "env":
-        return this.call("env", () => {
-          this.ident(item.value.name.type === "ua" ? item.value.name.value : item.value.name.type === "custom" ? item.value.name.ident : item.value.name.value)
-          this.aligned = false
-          for (const index of item.value.indices ?? []) {
-            this.push("space", " ")
-            this.number(index, "")
-          }
-          if (item.value.fallback === null || item.value.fallback === undefined) return
-          this.fallback(item.value.fallback)
-        })
-      case "url":
-        return this.url(item.value.url)
-      default:
-        // Protected spellings keep colors out of this list. Anything else has no faithful text.
-        this.aligned = false
-        this.push("symbol", "unrepresentable")
-    }
-  }
-
-  private fallback(values: readonly TokenOrValue[]): void {
-    this.symbols(",")
-    if (this.take(blank) !== undefined) this.push("space", " ")
-    this.read(values)
-  }
-
-  private url(value: string): void {
-    const name = this.literal("url") ?? "url"
-    this.push("ident", name)
-    this.symbols("(")
-    this.take(blank)
-    const quoted = this.aligned && ['"', "'"].includes(this.source[this.at]!)
-    if (quoted) this.string(value)
-    else {
-      const raw = this.literal(value)
-      this.push("string", value, raw ?? JSON.stringify(value))
-    }
-    this.literal(")")
-    this.push("symbol", ")")
-  }
-
-  private token(token: Extract<TokenOrValue, { readonly type: "token" }>["value"]): void {
-    switch (token.type) {
-      case "white-space":
-        this.take(blank)
+  add(type: number, start: number, end: number): void {
+    const text = this.source.slice(start, end)
+    switch (type) {
+      case tokenTypes.WhiteSpace:
         if (this.out.at(-1)?.kind !== "space") this.push("space", " ")
         this.gap = false
         return
-      case "comment":
-        this.take(blank)
+      case tokenTypes.Comment:
         this.gap = true
         return
-      case "ident":
-        return this.ident(token.value)
-      case "number":
-        return this.number(token.value, "")
-      case "percentage":
-        return this.number(token.value, "%", true)
-      case "dimension":
-        return this.number(token.value, token.unit)
-      case "string":
-        return this.string(token.value)
-      case "delim":
-        return this.symbols(token.value)
-      case "hash":
-      case "id-hash":
-        this.symbols("#")
-        return this.ident(token.value)
-      case "at-keyword":
-        this.symbols("@")
-        return this.ident(token.value)
-      case "function":
-        this.ident(token.value)
-        return this.symbols("(")
-      case "unquoted-url":
-        return this.url(token.value)
-      case "bad-url":
-      case "bad-string":
-        this.aligned = false
-        return this.push("symbol", token.value)
+      case tokenTypes.Ident:
+        return this.ident(text)
+      case tokenTypes.Function:
+        this.ident(text.slice(0, -1))
+        return this.symbol("(")
+      case tokenTypes.AtKeyword:
+      case tokenTypes.Hash:
+        this.symbol(text[0]!)
+        return this.ident(text.slice(1))
+      case tokenTypes.Number:
+        return this.push("number", text)
+      case tokenTypes.Percentage:
+        this.push("number", text.slice(0, -1))
+        return this.symbol("%")
+      case tokenTypes.Dimension:
+        return this.dimension(text)
+      case tokenTypes.String:
+        return this.string(text)
+      case tokenTypes.Url:
+        return this.url(text)
+      case tokenTypes.BadString:
+      case tokenTypes.BadUrl:
+        this.valid = false
+        return
+      case tokenTypes.CDO:
+      case tokenTypes.CDC:
+        for (const char of text) this.push("symbol", char)
+        return
       default:
-        return this.symbols(fixedTokens[token.type] ?? "?")
+        this.symbol(text)
     }
   }
-}
 
-const customValues = (declaration: TypedDeclaration): { readonly name: string; readonly value: readonly TokenOrValue[] } | undefined =>
-  declaration.property === "custom" ? declaration.value : undefined
-
-/** Read many balanced declaration values in one parser call. */
-export const componentValueLists = (texts: readonly { readonly text: string; readonly line: number }[]): readonly (readonly CssToken[] | undefined)[] => {
-  const engine = cssEngine()
-  if (engine === undefined || texts.length === 0) return texts.map(() => undefined)
-  const found = new Map<string, readonly TokenOrValue[]>()
-  const sources = texts.map(({ text }) => protect(text))
-  try {
-    engine.transformStyleAttribute({
-      filename: "values.css",
-      code: encodeCss(sources.map((text, index) => `--v${index}:${text}`).join(";")),
-      visitor: {
-        Declaration(declaration) {
-          const custom = customValues(declaration)
-          if (custom !== undefined) found.set(custom.name, custom.value)
-        },
-      },
-    })
-  } catch {
-    found.clear()
+  finish(): readonly CssToken[] {
+    while (this.open.length > 0) this.symbol(this.open.at(-1)!)
+    return trimCss(this.out)
   }
-  if (found.size !== texts.length) return texts.length === 1 ? [undefined] : texts.map((item) => componentValueLists([item])[0])
-  return texts.map(({ line }, index) => {
-    const reader = new Reader(sources[index]!, line)
-    reader.read(found.get(`--v${index}`) ?? [])
-    return trimCss(reader.out)
-  })
 }
 
 /** Read one value. An input that is not one declaration value, such as `a; b`, has no list. */
 export const componentValues = (text: string, line = 1): readonly CssToken[] | undefined => {
-  const engine = cssEngine()
-  if (engine === undefined) return undefined
-  if (text.includes("!")) {
-    try {
-      const { code } = engine.transformStyleAttribute({ filename: "value.css", code: encodeCss(`--v:${text}`), visitor: {} })
-      if (/!\s*important\s*$/i.test(decodeCss(code)) && /!\s*important\s*$/i.test(text)) return undefined
-    } catch {
-      return undefined
-    }
-  }
-  return componentValueLists([{ text, line }])[0]
+  const list = new TokenList(text, line)
+  tokenize(text, (type, start, end) => list.add(type, start, end))
+  return list.valid ? list.finish() : undefined
 }
 
 /** Component values of a text. Unparseable text becomes one symbol, which no value reader accepts. */
@@ -318,9 +141,6 @@ export const trimCss = (tokens: readonly CssToken[]): readonly CssToken[] => {
   while (end > start && tokens[end - 1]?.kind === "space") end -= 1
   return tokens.slice(start, end)
 }
-
-const closers: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" }
-const closing = (token: CssToken): string | undefined => (token.kind === "symbol" ? closers[token.value] : undefined)
 
 /** The end of a block or function in a component-value list. */
 export const matchingEnd = (tokens: readonly CssToken[], open: number): number => {

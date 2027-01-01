@@ -15,7 +15,7 @@ interface VisitorInput {
 }
 
 export interface CssEngine {
-  readonly transform: (options: VisitorInput) => { readonly code: Uint8Array }
+  readonly transform: (options: VisitorInput) => { readonly code: Uint8Array; readonly warnings: readonly unknown[] }
   readonly transformStyleAttribute: (options: VisitorInput) => { readonly code: Uint8Array }
 }
 
@@ -43,7 +43,7 @@ const isReady = (candidate: CssEngine): boolean => {
   }
 }
 
-export const requireOptional = (specifier: string): unknown => {
+const requireOptional = (specifier: string): unknown => {
   try {
     return nodeRequire()?.(specifier)
   } catch {
@@ -77,10 +77,8 @@ export const loadCssParser = async (source?: string | URL): Promise<void> => {
 export const missingCssParser = "the CSS parser is not loaded; await loadCssParser() first"
 
 const encoder = new globalThis.TextEncoder()
-const decoder = new globalThis.TextDecoder()
 export const encodeCss = (text: string): Uint8Array => {
   const bytes = encoder.encode(text)
   const host = globalThis as { readonly Buffer?: { readonly from: (buffer: ArrayBufferLike, offset: number, length: number) => Uint8Array } }
   return host.Buffer === undefined ? bytes : host.Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
-export const decodeCss = (bytes: Uint8Array): string => decoder.decode(bytes)

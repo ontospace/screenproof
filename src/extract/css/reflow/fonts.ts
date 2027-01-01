@@ -1,5 +1,6 @@
+import { parse } from "css-tree"
 import { typedValue } from "../../../lang/css/declaration"
-import { cssText, isIdent, isSymbol, matchingEnd, tokenizeCss, type CssToken, type FontFaceRule } from "../syntax"
+import { cssText, tokenizeCss, type CssToken, type FontFaceRule } from "../syntax"
 
 export interface FontAdvances {
   readonly unitsPerEm: number
@@ -122,13 +123,19 @@ const readFont = (binary: Uint8Array, family: string): FontAdvances | undefined 
   return advances.has("0") ? { unitsPerEm: em, advances, family } : undefined
 }
 
+/** The URL of a font source that has no format or the TrueType format. */
+const embeddedUrl = (tokens: readonly CssToken[]): string | undefined => {
+  const source = parse(cssText(tokens), { context: "value" })
+  const [url, format, extra] = source.type === "Value" ? source.children.toArray() : []
+  if (url?.type !== "Url" || extra !== undefined) return undefined
+  if (format === undefined) return url.value
+  const name = format.type === "Function" && format.name.toLowerCase() === "format" && format.children.size === 1 ? format.children.first : null
+  return (name?.type === "String" && name.value === "truetype") || (name?.type === "Identifier" && name.name === "truetype") ? url.value : undefined
+}
+
 const dataSource = (tokens: readonly CssToken[]): Uint8Array | undefined => {
-  if (!isIdent(tokens[0], "url") || !isSymbol(tokens[1], "(")) return undefined
-  const close = matchingEnd(tokens, 1)
-  if (close !== 3 || tokens[2]?.kind !== "string") return undefined
-  const rest = tokens.slice(close + 1).filter((token) => token.kind !== "space")
-  if (rest.length > 0 && !(rest.length === 4 && isIdent(rest[0], "format") && isSymbol(rest[1], "(") && rest[2]?.value === "truetype" && isSymbol(rest[3], ")"))) return undefined
-  const value = tokens[2].value
+  const value = embeddedUrl(tokens)
+  if (value === undefined) return undefined
   const comma = value.indexOf(",")
   if (comma < 0) return undefined
   const format = value.slice(0, comma).toLowerCase()

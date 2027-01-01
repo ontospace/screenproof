@@ -42,7 +42,7 @@ const EXTERNAL_SPECS = [
   "@ontoapp/screenproof",
   "@ontoapp/screenproof/*",
   "typescript",
-  "@ast-grep/napi",
+  "css-tree",
   "@messageformat/parser",
   "@prisma/prisma-schema-wasm",
   "@rgrove/parse-xml",

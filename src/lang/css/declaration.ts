@@ -1,5 +1,5 @@
 // Typed declaration values. Substituted values are parsed again through the same entry point.
-import { cssEngine, decodeCss, encodeCss, type TypedDeclaration } from "./engine"
+import { cssEngine, encodeCss, type TypedDeclaration } from "./engine"
 import { typedNumbers } from "./math"
 import { componentValues, cssText } from "./tokens"
 
@@ -59,17 +59,6 @@ export const typedValue = <Name extends PropertyName>(property: Name, text: stri
   const declaration = typedDeclaration(property, text)
   if (declaration?.property !== property || !("value" in declaration) || hasUnitlessLength(property, text, declaration.value)) return undefined
   return declaration.value as PropertyValues[Name]
-}
-
-/** Print typed declarations. The text carries normalized numbers and colors. */
-export const printDeclaration = (declaration: TypedDeclaration): string | undefined => {
-  try {
-    const { code } = cssEngine()!.transformStyleAttribute({ filename: "value.css", code: encodeCss("--v:0"), visitor: { Declaration: () => declaration } })
-    const text = decodeCss(code)
-    return text.slice(text.indexOf(":") + 1).trim()
-  } catch {
-    return undefined
-  }
 }
 
 /** The authored name of a property identifier, with its vendor prefix. */

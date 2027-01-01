@@ -1,7 +1,7 @@
 import type { CssColor } from "lightningcss"
 import { typedValue } from "../../lang/css/declaration"
 import { cssEngine, missingCssParser } from "../../lang/css/engine"
-import { componentValues, isIdent, matchingEnd, trimCss, type CssToken } from "../../lang/css/tokens"
+import { componentValues, cssText, isIdent, isSymbol, matchingEnd, trimCss, type CssToken } from "../../lang/css/tokens"
 import { interval, intervalClamp, intervalDiv, intervalHull, intervalMul, isFiniteInterval, nextDown, nextUp, pointInterval, type Interval } from "../layout/interval"
 import { cylindricalChannels, hueDegrees, unitInterval, type Channel } from "./cylindrical"
 import { cssNamedColor } from "./names"
@@ -47,11 +47,10 @@ const encloseDecimal = (lexeme: string): Interval | undefined => {
   const value = Number(lexeme)
   if (!Number.isFinite(value)) return undefined
   const [mantissa = "", exponent = "0"] = lexeme.toLowerCase().split("e")
-  const [integer = "", fractional = ""] = mantissa.replace(/^[+-]/, "").split(".")
-  const significant = (integer + fractional).replace(/^0+/, "")
-  const withoutTrailingZeroes = significant.replace(/0+$/, "")
-  const decimalExponent = Number(exponent) - fractional.length + significant.length - withoutTrailingZeroes.length
-  const exact = significant.length === 0 || (decimalExponent >= 0 && withoutTrailingZeroes.length + decimalExponent <= 15)
+  const [integer = "", fraction = ""] = mantissa.split(".")
+  // The decimal is an integer when its power of ten divides the digits.
+  const shift = fraction.length - Number(exponent)
+  const exact = value === 0 ? shift < 300 : Number.isSafeInteger(value) && shift < 300 && (shift <= 0 || BigInt(`${integer}${fraction}`) % 10n ** BigInt(shift) === 0n)
   return exact ? pointInterval(value) : interval(nextDown(value), nextUp(value))
 }
 
@@ -131,10 +130,9 @@ const functionColor = (name: string, components: readonly Component[], input: st
   return perceptual(lightness, ...polar(interval(Math.max(0, chroma(second).lo), Math.max(0, chroma(second).hi)), hull), alpha, input)
 }
 
-const readFunction = (text: string, input: string): ParsedColor | undefined => {
-  const tokens = componentValues(text)
-  const name = tokens?.[0]?.value
-  if (tokens === undefined || name === undefined || matchingEnd(tokens, 1) !== tokens.length - 1) return undefined
+const readFunction = (tokens: readonly CssToken[], input: string): ParsedColor | undefined => {
+  const name = tokens[0]?.value.toLowerCase()
+  if (name === undefined || matchingEnd(tokens, 1) !== tokens.length - 1) return undefined
   const body = trimCss(tokens.slice(2, -1))
   const srgb = name === "color" && isIdent(body[0], "srgb")
   if (body.some((token) => token.kind === "number" && !Number.isFinite(Number(token.value)))) return fail(`color '${input}' has a number outside the finite range`, true)
@@ -147,7 +145,18 @@ const readFunction = (text: string, input: string): ParsedColor | undefined => {
   return values.length < 3 || values.length > 4 ? undefined : fromChannels(values.map(unitInterval))
 }
 
-const srgbText = /^(?:#|rgba?\(|hsla?\(|hwb\(|color\(\s*srgb\b)/
+const srgbFunctions = new Set(["rgb", "rgba", "hsl", "hsla", "hwb"])
+const isSrgbFunction = (tokens: readonly CssToken[]): boolean => {
+  const name = tokens[0]?.kind === "ident" && isSymbol(tokens[1], "(") ? tokens[0].value.toLowerCase() : ""
+  return srgbFunctions.has(name) || (name === "color" && isIdent(trimCss(tokens.slice(2))[0], "srgb"))
+}
+
+const hexColor = (digits: string): ParsedColor | undefined => {
+  const values = Array.from(digits, (digit) => Number(`0x${digit}`))
+  if (![3, 4, 6, 8].includes(digits.length) || !values.every(Number.isInteger)) return undefined
+  const bytes = digits.length <= 4 ? values.map((value) => value * 17) : values.flatMap((value, index) => (index % 2 === 0 ? [value * 16 + values[index + 1]!] : []))
+  return fromChannels(bytes.map((byte) => unitInterval({ bounds: pointInterval(byte), scale: 255 })))
+}
 
 /** Parse a static CSS color, or a numeric channel interval. Text other than hex and names needs the CSS parser. */
 export const parseColor = (input: ColorInput): ParsedColor => {
@@ -159,18 +168,16 @@ export const parseColor = (input: ColorInput): ParsedColor => {
     if (bounds !== undefined && bounds.every((c) => c.lo >= 0 && c.hi <= 1)) return fromChannels(bounds)
     return fail("RGBA channels must all be finite numbers or finite, ordered intervals in [0, 1]", true)
   }
-  const raw = input.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase()
-  const text = cssNamedColor(raw) ?? raw
+  const authored = componentValues(input)
+  if (authored === undefined) return fail(`'${input}' is not one CSS value`, true)
+  const named = cssNamedColor(cssText(authored).toLowerCase())
+  const tokens = named === undefined ? authored : (componentValues(named) ?? [])
+  const text = cssText(tokens).toLowerCase()
   if (text === "transparent") return fromChannels(Array<Interval>(4).fill(pointInterval(0)))
   if (text === "currentcolor" || text === "inherit" || text === "unknown") return fail(`unresolved CSS color keyword '${text}'`, false)
-  if (text.startsWith("#")) {
-    const hex = text.slice(1)
-    if (![3, 4, 6, 8].includes(hex.length) || /[^\da-f]/.test(hex)) return fail(`invalid hex color '${input}'`, true)
-    const parts = hex.length <= 4 ? Array.from(hex, (digit) => digit.repeat(2)) : hex.match(/../g)!
-    return fromChannels(parts.map((part) => unitInterval({ bounds: pointInterval(Number.parseInt(part, 16)), scale: 255 })))
-  }
+  if (isSymbol(tokens[0], "#")) return (tokens.length === 2 ? hexColor(tokens[1]!.value) : undefined) ?? fail(`invalid hex color '${input}'`, true)
   if (cssEngine() === undefined) return fail(`cannot read color '${input}': ${missingCssParser}`, false)
   const typed = typedValue("color", text)
-  if (typed === undefined) return srgbText.test(text) ? fail(`invalid sRGB syntax '${input}'`, true) : fail(`unsupported color format '${input}'`, false)
-  return (typeof typed === "object" && typed.type !== "light-dark" ? readFunction(text, input) : undefined) ?? computedColor(typed, input)
+  if (typed === undefined) return isSrgbFunction(tokens) ? fail(`invalid sRGB syntax '${input}'`, true) : fail(`unsupported color format '${input}'`, false)
+  return (typeof typed === "object" && typed.type !== "light-dark" ? readFunction(tokens, input) : undefined) ?? computedColor(typed, input)
 }

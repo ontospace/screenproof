@@ -1,4 +1,5 @@
-import { cssText, cssWords, type CssToken } from "../../../extract/css/syntax"
+import { boxParts, mayBeValid } from "../../../lang/css/shorthand"
+import { cssText, type CssToken } from "../../../extract/css/syntax"
 import { cssWide, valueOf, invalid, unknown, type Reading } from "../../../extract/css/cascade"
 import { describeMedia } from "../../../extract/css/media"
 import { FOCUS, type DomNode, type DomSnapshot, type Incomplete, type Projection, Unsupported, label, relation, seq } from "./model"
@@ -145,10 +146,9 @@ const fullViewport = (styles: DomStyles, state: DomSnapshot, node: DomNode): boo
     return false
   return ["top", "right", "bottom", "left"].every((side, index) => {
     const read = values.read(side, ["inset"], (tokens, declaration) => {
-      const words = cssWords(tokens)
-      if (words.length < 1 || words.length > (declaration.property === "inset" ? 4 : 1)) return invalid
-      const choice = words.length === 1 ? 0 : words.length === 2 ? index % 2 : words.length === 3 && index === 3 ? 1 : index
-      const part = cssText(words[choice]!).toLowerCase()
+      const all = declaration.property === "inset" ? boxParts("inset", tokens) : [tokens]
+      if (all === undefined || all.length === 0) return mayBeValid("inset", tokens) ? unknown("the 'inset' value cannot be divided into its sides") : invalid
+      const part = cssText(all[index] ?? all[index - 2] ?? all[0]!).toLowerCase()
       return valueOf(part === "0" || part === "0px")
     })
     if (read.kind === "unknown") throw new Unsupported(node.site, read.reason)
