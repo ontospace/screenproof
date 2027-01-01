@@ -1,4 +1,4 @@
-// Expression semantics for Expo/Exact extraction. Branches carry independent heaps
+// Expression semantics for Expo extraction. Branches carry independent heaps
 // so a property write through an alias changes subsequent reads on that path only.
 import type TS from "typescript"
 import { negate } from "../../check/routing/condition"

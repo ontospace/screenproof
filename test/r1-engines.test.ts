@@ -245,7 +245,7 @@ describe("R1 engine accuracy fixes", () => {
       .split(delimiter)
       .filter((dir) => dir.length > 0 && !existsSync(join(dir, "bayleaf")))
       .join(delimiter)
-    const res = spawnSync(process.execPath, [SRC_CLI, "check", join(EXAMPLES, "exact"), "--json", "--no-cache"], {
+    const res = spawnSync(process.execPath, [SRC_CLI, "check", join(EXAMPLES, "machines"), "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
       timeout: 25_000,

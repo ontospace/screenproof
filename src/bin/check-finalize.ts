@@ -141,7 +141,7 @@ const applyFilters = (input: FinalizeCheckInput, mode: "app" | "library", trust:
   return findings
 }
 
-const KNOWN_FRAMEWORK_PREFIXES: readonly string[] = ["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "exact", "node", "web"]
+const KNOWN_FRAMEWORK_PREFIXES: readonly string[] = ["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "node", "web"]
 
 const collectActiveFrameworks = (base: readonly string[], findings: readonly ReceiptFinding[]): readonly string[] => {
   const seen = new Set<string>(base)

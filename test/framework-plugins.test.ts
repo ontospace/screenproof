@@ -12,11 +12,11 @@ import {
 import { shouldUseParallelShards } from "../src/verify/shard-dispatch"
 
 describe("framework plugins", () => {
-  test("registers all 14 built-in framework plugins and 26 kernels", () => {
+  test("registers all 13 built-in framework plugins and 25 kernels", () => {
     const ids = BUILTIN_FRAMEWORK_PLUGINS.map((p) => p.id)
-    expect(ids).toEqual(["react", "effect", "expo", "exact", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "web", "node"])
+    expect(ids).toEqual(["react", "effect", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "web", "node"])
     expect(getFrameworkPlugins().map((p) => p.id)).toEqual(expect.arrayContaining(ids))
-    expect(getAllFrameworkKernelSpecs().length).toBe(26)
+    expect(getAllFrameworkKernelSpecs().length).toBe(25)
   })
 
   test("supports registering and running a custom framework plugin without editing core files", async () => {

@@ -1,6 +1,5 @@
-// Soundness regression tests for v1.2.0 fixes across SMT vacuity, React, sanitizer, hydration, proto-clobber, exact, expo, and timing.
+// Soundness regression tests for v1.2.0 fixes across SMT vacuity, React, sanitizer, hydration, proto-clobber, expo, and timing.
 import { describe, expect, test } from "bun:test"
-import { compileExactToLinearSpec, parseExactContract } from "../src/exact/index"
 import { useExpoScreenproofMachine } from "../src/expo/index"
 import { bindUiMachine } from "../src/machine"
 import { verifyHydration } from "../src/verify/hydration/index"
@@ -123,25 +122,6 @@ describe("v1.2.0 soundness regressions", () => {
     `
     const rep = await verifyProtoClobber([{ path: "matrix.ts", code }], { skipSmt: true })
     expect(rep.findings).toHaveLength(0)
-  })
-
-  test("exact parses left-associative subtraction and nested HTML views", () => {
-    const source = [
-      "contract Calc 0.2",
-      "initial idle",
-      "state idle [terminal]",
-      "layout viewport 320..1440",
-      "layout box hdr x=0 y=0 w=100 h=40",
-      "layout constraint leftAssoc: 100 - 30 - 20 == 50",
-      'view idle <div id="root"><section id="mid"><span id="leaf">ok</span></section></div>',
-    ].join("\n")
-    const parsed = parseExactContract(source)
-    expect(parsed.diagnostics).toHaveLength(0)
-    const spec = compileExactToLinearSpec(parsed.contract)
-    expect(spec.constraints.length).toBeGreaterThanOrEqual(1)
-    const rootView = parsed.contract.views["idle"]
-    expect(rootView?.children?.length).toBe(1)
-    expect(rootView?.children?.[0]?.children?.length).toBe(1)
   })
 
   test("useExpoScreenproofMachine calls hooks unconditionally even when AppState toggles", () => {

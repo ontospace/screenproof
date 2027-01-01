@@ -28,10 +28,10 @@ export const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|svg|contract|prisma)$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|svg|prisma)$/i
 export const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
-const SKIP_NON_CONTRACT_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
-const SKIP_NON_CONTRACT_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
+const SKIP_TEST_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
+const SKIP_TEST_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
 const PUBLIC_JS_RE = /(?:^|\/)public\/.+\.(?:js|mjs|cjs)$/i
 const EMSCRIPTEN_RE = /EMSCRIPTEN_START_FUNCS|["'](?:almost|use) asm["']/
 /** Return true for vendored/minified or Emscripten/WASM-wrapper JS assets under `public/`. */
@@ -50,8 +50,8 @@ export const isMinifiedOrEmscriptenPublicAsset = (absPath: string, rel: string):
     if (fd !== undefined) closeSync(fd)
   }
 }
-const isSkippedNonContractDir = (name: string): boolean => SKIP_NON_CONTRACT_DIRS.has(name)
-const isSkippedNonContractFile = (name: string): boolean => !name.endsWith(".contract") && SKIP_NON_CONTRACT_FILE_RE.test(name)
+const isSkippedTestDir = (name: string): boolean => SKIP_TEST_DIRS.has(name)
+const isSkippedTestFile = (name: string): boolean => SKIP_TEST_FILE_RE.test(name)
 const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/(?:.+\/)?[^/]+\.json$/i
 const NON_UI_LOCALE_DIR_RE = /(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i
 const UI_ROOT_PREFIX_RE = /^(?:src|app|mobile|web)\//i
@@ -202,13 +202,13 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
       if (checkCap()) return
       const rel = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`
       if (entry.isDirectory()) {
-        if (ALWAYS_SKIP_DIRS.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".github") || isSkippedNonContractDir(entry.name)) continue
+        if (ALWAYS_SKIP_DIRS.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".github") || isSkippedTestDir(entry.name)) continue
         if (isIgnored(rel, true, localMatchers)) continue
         visit(join(dir, entry.name), rel, localMatchers, false)
         continue
       }
       if (!entry.isFile()) continue
-      if (isSkippedNonContractFile(entry.name) || !isScannableFile(rel, entry.name)) continue
+      if (isSkippedTestFile(entry.name) || !isScannableFile(rel, entry.name)) continue
       if (isIgnored(rel, false, localMatchers)) continue
       if (isMinifiedOrEmscriptenPublicAsset(join(dir, entry.name), rel)) continue
       if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
@@ -418,7 +418,6 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
     [hasSolid, "solid"],
     [hasAngular, "angular"],
     ["effect" in deps, "effect"],
-    [hasAnyDep(deps, ["exact", "@ontoapp/exact"]), "exact"],
     [hasAnyDep(deps, HTTP_SERVER_DEPS), "http"],
     [hasAnyDep(deps, DB_DEPS), "db"],
     [hasPrisma, "prisma"],

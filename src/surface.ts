@@ -1,7 +1,7 @@
-// Universal SurfaceDriver and UiFrameworkAdapter interfaces shared across web, mobile, Effect UI, and Exact.
+// Universal SurfaceDriver and UiFrameworkAdapter interfaces shared across web, mobile, and Effect UI.
 import type { Statechart } from "./statechart/types"
 
-/** Minimal geometry snapshot for one interactive control on any surface (DOM, RN, Exact). */
+/** Minimal geometry snapshot for one interactive control on any surface (DOM, RN). */
 export interface SurfaceControlBox {
   readonly id: string
   readonly label: string
@@ -35,7 +35,7 @@ export interface SurfaceFocusSnapshot {
   readonly trapContainerId?: string
 }
 
-/** Universal driver implemented by Web CDP, Expo/RN, Effect UI TestHost, and Exact hosts. */
+/** Universal driver implemented by Web CDP, Expo/RN, and Effect UI TestHost hosts. */
 export interface SurfaceDriver {
   readonly name: string
   readonly engine: "blood-browser" | "chromium" | "native" | "headless"
@@ -48,7 +48,7 @@ export interface SurfaceDriver {
   readonly reset?: () => Promise<void>
 }
 
-/** Adapter implemented by framework integrations (React, Expo, Effect UI, Exact, Onto). */
+/** Adapter implemented by framework integrations (React, Expo, Effect UI, Onto). */
 export interface UiFrameworkAdapter {
   readonly framework: string
   readonly extractStatechart: () => Promise<Statechart>

@@ -1,15 +1,10 @@
-// Integration tests for Effect 3/4.2, Exact 0.x, and bundler adapters.
+// Integration tests for Effect 3/4.2 and bundler adapters.
 import { describe, expect, test } from "bun:test"
 import { nextScreenproof, viteScreenproof, withExpoScreenproof } from "../src/bundler/index"
 import type { BundlerVerifyReport, VitePluginContextLike } from "../src/bundler/index"
 import { createTestHostBridge, fromEffectUiComponent, verifyEffectMachine, verifyEffectUi } from "../src/effect/index"
-import { compileExactContract, createExactAdapter, createExactDriver } from "../src/exact/index"
-import { verifyExactProductWithBayleaf } from "../src/frameworks/exact/compose"
-import { parseGuardAnalysis } from "../src/frameworks/exact/guards"
 import { verifyStatechart } from "../src/statechart/verify"
 import { verifyEngineReceipt } from "../src/receipt"
-import { findBayleafBinary } from "../src/verify/bayleaf"
-import { createVcCache } from "../src/verify/cache"
 
 describe("Effect 4.2 (effect/ui) and Effect 3 adapter", () => {
   test("verifies clean Query, Stream, Command concurrency, Subscription, Clock retry, and Schema specs", () => {
@@ -198,126 +193,6 @@ describe("Effect 4.2 (effect/ui) and Effect 3 adapter", () => {
     expect(verifyStatechart(await adapter.extractStatechart()).ok).toBe(true)
     expect(await adapter.createDriver?.()).toBe(bridge)
   })
-})
-
-describe("Exact 0.x adapter", () => {
-  test("parses versioned 0.x .contract, compiles to Statechart/LinearSpec/ViewNode, and reports unmodeled directives", () => {
-    const source = [
-      "contract Checkout 0.2",
-      "initial idle",
-      "state idle [recovery]",
-      "state loading",
-      "state error [error]",
-      "state done [terminal]",
-      "transition pay: idle -> loading on click_pay [action: pay]",
-      "transition ok: loading -> done on resolved",
-      "transition fail: loading -> error on rejected",
-      "transition retry: error -> idle on click_retry [recovery]",
-      "expect action pay",
-      "layout viewport 320..1440",
-      "layout box cta x=16 y=120 w=200 h=48",
-      "layout constraint fits: 200 <= W",
-      'view idle <div id="root"><button id="pay-btn" action="pay">Pay</button></div>',
-      "animate hero fade 300ms",
-    ].join("\n")
-
-    const compiled = compileExactContract(source)
-    expect(compiled.ok).toBe(true)
-    expect(compiled.contractVersion).toBe("0.x")
-    expect(compiled.parsedVersion).toBe("0.2")
-    expect(compiled.unmodeled.length).toBe(1)
-    expect(compiled.unmodeled[0]?.code).toBe("unmodeled")
-    expect(compiled.unmodeled[0]?.directive).toBe("animate")
-    expect(verifyStatechart(compiled.statechart).ok).toBe(true)
-    expect(compiled.linearSpec.logic).toBe("QF_LRA")
-    expect(compiled.linearSpec.constraints.length).toBe(4)
-    expect(compiled.views["idle"]?.tag).toBe("div")
-    expect(compiled.views["idle"]?.children?.[0]?.actionId).toBe("pay")
-  })
-
-  test("rejects unsupported major contract versions", () => {
-    const compiled = compileExactContract("contract Future 2.0\nstate a [terminal]\n")
-    expect(compiled.ok).toBe(false)
-    expect(compiled.diagnostics.some((d) => d.code === "unsupported-version")).toBe(true)
-  })
-
-  test("executes ExactTransport commands (tree, screenshot, tap, type, state, clock +ms, clock settle)", async () => {
-    const commands: string[] = []
-    const driver = createExactDriver({
-      execute: async (cmd) => {
-        commands.push(cmd)
-        if (cmd === "tree") {
-          return JSON.stringify({
-            platform: "desktop",
-            viewportWidth: 800,
-            viewportHeight: 600,
-            scrollWidth: 800,
-            clientWidth: 800,
-            controls: [{ id: "btn", label: "Go", x: 10, y: 10, width: 80, height: 32, occluded: false, disabled: false }],
-          })
-        }
-        if (cmd === "state") return JSON.stringify({ step: "idle" })
-        if (cmd === "screenshot") return "png:base64"
-        return "ok"
-      },
-    })
-
-    expect(await driver.listControls()).toEqual(["btn"])
-    expect(await driver.screenshot()).toBe("png:base64")
-    await driver.tap("btn")
-    await driver.type("email", "user@example.com")
-    expect(await driver.state()).toEqual({ step: "idle" })
-    await driver.clockAdvance(250)
-    await driver.clockSettle()
-
-    expect(commands).toEqual(["tree", "screenshot", "tap btn", 'type email "user@example.com"', "state", "clock +250", "clock settle"])
-
-    const adapter = createExactAdapter("contract Mini 0.1\nstate ok [terminal]\n", {
-      execute: async () => "ok",
-    })
-    expect(adapter.framework).toBe("exact")
-    expect(await adapter.createDriver?.()).toBeDefined()
-  })
-
-  test("keeps guard inspection tied to the declared authorization input", () => {
-    expect(parseGuardAnalysis("authorized").hasAuthGuard).toBe(true)
-    expect(parseGuardAnalysis("feature && authorized").hasAuthGuard).toBe(true)
-    expect(parseGuardAnalysis("feature || authorized").hasAuthGuard).toBe(false)
-    expect(parseGuardAnalysis("msg.isAuthorized").hasAuthGuard).toBe(false)
-    expect(parseGuardAnalysis("user.hasPermission('write')").parseError).toBeDefined()
-  })
-
-  const hasNativeBayleaf = findBayleafBinary() !== undefined
-  ;(hasNativeBayleaf ? test : test.skip)(
-    "product composition checks authorization and the actual pending request update",
-    async () => {
-      const cache = createVcCache()
-      const left = { name: "editor", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [] }
-      const id = { kind: "scalar", value: "request-1" } as const
-      const empty = { kind: "scalar", value: null } as const
-      const command = {
-        id: "fetch",
-        from: "Idle",
-        to: "Loading",
-        event: "FETCH",
-        emitsCmd: true,
-        cmdKind: "SendRequest" as const,
-        authorized: true,
-        request: { requested: id, previous: empty, next: id },
-      }
-      const rightValidCmd = { name: "sidebar", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [command] }
-      const rightUnauthCmd = { ...rightValidCmd, name: "sidebarBad", transitions: [{ ...command, authorized: false }] }
-      const rightBadPhaseCmd = { ...rightValidCmd, name: "sidebarBadPhase", transitions: [{ ...command, to: "Ready", request: { ...command.request, next: empty } }] }
-      const okRes = await verifyExactProductWithBayleaf(left, rightValidCmd, { backend: "native", cache })
-      const unauthRes = await verifyExactProductWithBayleaf(left, rightUnauthCmd, { backend: "native", cache })
-      const badPhaseRes = await verifyExactProductWithBayleaf(left, rightBadPhaseCmd, { backend: "native", cache })
-      expect(okRes.result.status).toBe("proved")
-      expect(okRes.result.level).toBe("smt-proved")
-      expect(unauthRes.result.status).toBe("refuted")
-      expect(badPhaseRes.result.status).toBe("refuted")
-    },
-    60_000
-  )
 })
 
 describe("Bundler build-time plugins (zero runtime overlays)", () => {

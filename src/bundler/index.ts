@@ -170,7 +170,6 @@ const buildSnapshot = (rootDir: string, files: readonly string[]): ProjectSnapsh
   if ("solid-js" in deps) frameworks.push("solid")
   if ("@angular/core" in deps) frameworks.push("angular")
   if ("effect" in deps) frameworks.push("effect")
-  if ("exact" in deps || "@ontoapp/exact" in deps) frameworks.push("exact")
   return {
     rootDir,
     files,

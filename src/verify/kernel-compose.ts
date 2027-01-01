@@ -19,7 +19,6 @@ export type BuiltinKernelId =
   | "expo/OfflineSync"
   | "effect/CommandConcurrency"
   | "effect/StreamAndQuery"
-  | "exact/UiMachineKernel"
   | "vue/ReactivityKernel"
   | "svelte/RunesKernel"
   | "solid/SignalsKernel"
@@ -49,7 +48,6 @@ export const KERNEL_MODULE_NAMES: Readonly<Record<BuiltinKernelId, string>> = {
   "expo/OfflineSync": "ExpoOfflineSync",
   "effect/CommandConcurrency": "EffectCommandConcurrency",
   "effect/StreamAndQuery": "EffectStreamAndQuery",
-  "exact/UiMachineKernel": "ExactUiMachineKernel",
   "vue/ReactivityKernel": "VueReactivityKernel",
   "svelte/RunesKernel": "SvelteRunesKernel",
   "solid/SignalsKernel": "SolidSignalsKernel",

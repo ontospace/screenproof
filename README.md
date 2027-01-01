@@ -9,7 +9,7 @@
 <h3 align="center">Formal verification for the rest of us.</h3>
 
 <p align="center">
-  Point <code>screenproof check</code> at any TypeScript repo—no code changes, no config, no setup. It combines solver-backed formal proofs, exhaustive statechart model checking, structural static/data-flow checks, and an optional live browser oracle across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript.
+  Point <code>screenproof check</code> at any TypeScript repo—no code changes, no config, no setup. It combines solver-backed formal proofs, exhaustive statechart model checking, structural static/data-flow checks, and an optional live browser oracle across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript.
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof pairs formal solvers with structural static analysis and optional live browser checks, and stamps every claim and finding with its exact `ProofLevel`.
 
-- **Solver-backed formal proofs (`smt-proved`):** **Bayleaf** verifies Dafny `//@` TypeScript contracts and **19 Dafny kernels** (1 core + 18 across 12 frameworks: **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers**, **DB & queues**, **Prisma**, **Effect**, and **Exact**), with weekly CI checking npm `latest` version tags against `specs/frameworks/versions.json`, re-verifying local kernels, and running repo conformance tests (it does not install upstream releases). **Z3** (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order and concurrent bailout checks, RSC/tenant/cache isolation, SSRF/path-traversal/origin/proto-clobber string guards, loop-carried layout thrash, symbolic CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
+- **Solver-backed formal proofs (`smt-proved`):** **Bayleaf** verifies Dafny `//@` TypeScript contracts and **26 Dafny kernels** (1 core + 25 across 13 frameworks: **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers**, **DB & queues**, **Prisma**, **Effect**, **Web**, and **Node**), with weekly CI checking npm `latest` version tags against `specs/frameworks/versions.json`, re-verifying local kernels, and running repo conformance tests (it does not install upstream releases). **Z3** (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order and concurrent bailout checks, RSC/tenant/cache isolation, SSRF/path-traversal/origin/proto-clobber string guards, loop-carried layout thrash, symbolic CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
 - **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive finite-state statechart and protocol checkers verify reachable states; bounded explorers check deeper traces; the integer-hundredths interval engine proves exact contrast and touch-target bounds.
 - **Structural IR & data-flow passes (`static-ir-proved`, `ast-pattern`):** AST/HIR structural, dominance, taint, purity, and syntax passes verify fast framework, sanitizer, and JSX invariants where finite data-flow or syntactic checks apply. Seeded fuzzing emits `property-checked`.
 - **Optional live browser oracle (`oracle-checked`):** `--crawl <url>` checks rendered geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page (via `blood-browser` or Chromium over CDP).
@@ -59,7 +59,7 @@ Shorthand `screenproof src/` omits `check`; add `--skip deep,fuzz` or `--no-smt 
 | **Next.js Server & App Router**      | Uncached tenant data leaks, swallowed `redirect()`/`notFound()` inside `try/catch`, unauthenticated `"use server"` actions, RSC boundary leaks                                           |
 | **HTTP servers & APIs**              | Double-send response paths (`ERR_HTTP_HEADERS_SENT`), SSRF allowlist bypasses, spoofable `postMessage`/CORS origins, Login CSRF, IdP mix-up, PKCE leaks, missing headers                 |
 | **Database, transactions & queues**  | TOCTOU double-spend races, leaked transactions/clients on early return or throw, non-idempotent retries, float currency math, tenant-purge leaks                                         |
-| **Effect & Exact state machines**    | Uncancelled `switch` races, stale infinite/stream pages, missing `Layer` wiring, multi-step invariant violations, vacuous proofs, dead transitions                                       |
+| **Effect & UI state machines**       | Uncancelled `switch` races, stale infinite/stream pages, missing `Layer` wiring, multi-step invariant violations, vacuous proofs, dead transitions                                       |
 | **Cross-cutting TS, CSS & browser**  | Stacking-context occlusion, `fixed`-in-transform traps, `objectURL`/handle leaks, `SharedArrayBuffer` races, CRDT merges, forced reflow, CLS, obscured focus, low contrast               |
 
 ## Heisenbugs linters miss
@@ -108,9 +108,9 @@ SsrfAllowlistBypass.ts  error  http/ssrf-url-bypass
   Fix:   parse with new URL(), require https:, and match exact origin.
 ```
 
-### Multi-step state invariant violation (Exact)
+### Multi-step state invariant violation (UI machine)
 
-[TabSelection.ts](./examples/exact/TabSelection.ts) refutes a selection invariant after three valid transitions and prints the shortest counterexample trace.
+[TabSelection.ts](./examples/machines/TabSelection.ts) refutes a selection invariant after three valid transitions and prints the shortest counterexample trace.
 
 ```text
 TabSelection.ts  error  prove/refuted
@@ -153,7 +153,7 @@ OriginBridge.ts:6  error  core/postmessage-sandbox
 
 [BillingServerAction.ts](./examples/nextjs/BillingServerAction.ts) and [app/api/billing/route.ts](./examples/nextjs/app/api/billing/route.ts) catch unauthenticated Next.js Server Action and App Router mutations; [UserSignupRace.ts](./examples/prisma/UserSignupRace.ts) catches `findUnique`-then-`create` races and unredacted `passwordHash` / `refreshToken` returns against `schema.prisma`.
 
-Browse the breakdown of every example at [onto.space/screenproof](https://onto.space/screenproof), or run `bunx screenproof check examples/` locally to reproduce them across all 12 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
+Browse the breakdown of every example at [onto.space/screenproof](https://onto.space/screenproof), or run `bunx screenproof check examples/` locally to reproduce them across all 13 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
 
 ## For library & framework authors
 
@@ -211,19 +211,19 @@ For build-time hooks without runtime overlays, use `viteScreenproof`, `nextScree
 
 ## Presets
 
-| Preset           | Default | Focus                                                                               |
-| ---------------- | ------- | ----------------------------------------------------------------------------------- |
-| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 12)          |
-| `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance`                     |
-| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect/Exact, pure TS contracts & security bugs       |
-| `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank        |
-| `contracts`      | Off     | Proofs & property checks (`auto-proof`, `ts-dafny`, JSDoc, Exact, statechart, fuzz) |
-| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                      |
-| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks          |
-| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                            |
-| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege limits, grounding                     |
-| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality, all `deep/jank/*` rules         |
-| `all`            | Off     | Enables every rule in the catalog                                                   |
+| Preset           | Default | Focus                                                                        |
+| ---------------- | ------- | ---------------------------------------------------------------------------- |
+| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 13)   |
+| `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance`              |
+| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect, pure TS contracts & security bugs      |
+| `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank |
+| `contracts`      | Off     | Proofs & property checks (`auto-proof`, `ts-dafny`, JSDoc, statechart, fuzz) |
+| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL               |
+| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks   |
+| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                     |
+| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege limits, grounding              |
+| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality, all `deep/jank/*` rules  |
+| `all`            | Off     | Enables every rule in the catalog                                            |
 
 Run `screenproof rules --profile all` to list every rule across plugins, framework kernels, deep suites, proofs, and live browser checks.
 

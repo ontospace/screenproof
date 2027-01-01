@@ -86,7 +86,7 @@ describe("frameworks/sdk", () => {
 
   test("composeWithKernel rejects vacuous user modules cleanly", async () => {
     const res = await composeWithKernel({
-      kernelId: "exact/UiMachineKernel",
+      kernelId: "effect/CommandConcurrency",
       userModuleName: "VacuousUser",
       userModuleSource: "module VacuousUser { lemma L() requires false ensures true {} }",
     })

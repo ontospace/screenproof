@@ -17,9 +17,6 @@ export const expoRules: readonly FrameworkRuleSpec[] = [
   kernel("expo", "expo-kernel-navigation", "Navigation actions must stay in the Expo route and tab model", "Use a declared route and a valid tab index."),
   kernel("expo", "expo-kernel-offline-sync", "Queued mutations respect replay and conflict policy", "Specify stable mutation identities and a conflict policy when reconnecting."),
 ]
-export const exactRules: readonly FrameworkRuleSpec[] = [
-  kernel("exact", "exact-kernel-machine", "Machine transitions remain inside the Exact state model", "Declare all target states and supply handlers for each reachable event."),
-]
 const fromTuple = ([id, pack, category, severity, proofLevel, needs, title, remediation, preset]: ExtraSpec): FrameworkRuleSpec => ({
   id,
   pack,

@@ -62,12 +62,12 @@ bunx screenproof check examples/ --format sarif > screenproof.sarif
 
 ## State Machines & Effects
 
-| File                                              | Framework | Why linters miss it                                                      | Check                                                        | Counterexample / finding                                                            |
-| ------------------------------------------------- | --------- | ------------------------------------------------------------------------ | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| [`InfiniteFeed.ts`](./effect/InfiniteFeed.ts)     | Effect    | Valid `InfiniteService` / `StreamService` calls with missing guards      | `screenproof/effect-infinite-*`, `effect-stream-*`           | Stale page from an earlier filter displayed after filter change                     |
-| [`PaymentRuntime.ts`](./effect/PaymentRuntime.ts) | Effect    | Provides a different service key and dispatches concurrent commands      | `effect/missing-layer-dependency`, `effect-command-switch-*` | An older request delivers its result after a newer dispatch                         |
-| [`TabSelection.ts`](./exact/TabSelection.ts)      | Exact     | Clean pure reducer; bug needs `open -> selectNext -> close` sequence     | `prove/refuted`                                              | `Start { count: 1, selected: 0 } -> open -> selectNext -> close -> { selected: 1 }` |
-| [`EscrowLedger.ts`](./exact/EscrowLedger.ts)      | Exact     | Every arm checks non-negative amounts; breaks `available+reserved+spent` | `prove/refuted`                                              | `Start { available: 100, reserved: 0, ... } -> reserve(1) -> release(5)`            |
+| File                                              | Framework  | Why linters miss it                                                      | Check                                                        | Counterexample / finding                                                            |
+| ------------------------------------------------- | ---------- | ------------------------------------------------------------------------ | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| [`InfiniteFeed.ts`](./effect/InfiniteFeed.ts)     | Effect     | Valid `InfiniteService` / `StreamService` calls with missing guards      | `screenproof/effect-infinite-*`, `effect-stream-*`           | Stale page from an earlier filter displayed after filter change                     |
+| [`PaymentRuntime.ts`](./effect/PaymentRuntime.ts) | Effect     | Provides a different service key and dispatches concurrent commands      | `effect/missing-layer-dependency`, `effect-command-switch-*` | An older request delivers its result after a newer dispatch                         |
+| [`TabSelection.ts`](./machines/TabSelection.ts)   | UI machine | Clean pure reducer; bug needs `open -> selectNext -> close` sequence     | `prove/refuted`                                              | `Start { count: 1, selected: 0 } -> open -> selectNext -> close -> { selected: 1 }` |
+| [`EscrowLedger.ts`](./machines/EscrowLedger.ts)   | UI machine | Every arm checks non-negative amounts; breaks `available+reserved+spent` | `prove/refuted`                                              | `Start { available: 100, reserved: 0, ... } -> reserve(1) -> release(5)`            |
 
 ## Pure TypeScript Safety & Contracts
 

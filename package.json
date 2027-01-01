@@ -1,7 +1,7 @@
 {
   "name": "@ontoapp/screenproof",
   "version": "2.3.0",
-  "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
+  "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Next.js, HTTP servers, DB, and Prisma",
   "license": "MIT",
   "homepage": "https://onto.space/screenproof",
   "packageManager": "bun@1.4.4",
@@ -66,10 +66,6 @@
     "./effect": {
       "types": "./dist/effect/index.d.ts",
       "default": "./dist/effect/index.mjs"
-    },
-    "./exact": {
-      "types": "./dist/exact/index.d.ts",
-      "default": "./dist/exact/index.mjs"
     },
     "./bundler": {
       "types": "./dist/bundler/index.d.ts",
@@ -190,7 +186,6 @@
     "solid",
     "angular",
     "effect",
-    "exact",
     "nextjs",
     "express",
     "hono",

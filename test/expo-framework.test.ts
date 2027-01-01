@@ -1,19 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { verifyRouteTable } from "../src/check/routing"
-import { compileExactContract } from "../src/exact"
 import { extractRoutes } from "../src/extract/routes"
-import { verifyExactContractWithBayleaf } from "../src/frameworks/exact/compose"
-import { exactFrameworkPlugin } from "../src/frameworks/exact/plugin"
 import { verifyExpoNavigationWithBayleaf } from "../src/frameworks/expo/compose"
 import { expoFrameworkPlugin } from "../src/frameworks/expo/plugin"
-import { exactRule, navigationRule, offlineRule } from "../src/frameworks/expo/proof"
+import { navigationRule, offlineRule } from "../src/frameworks/expo/proof"
 import type { FrameworkVerifyContext } from "../src/frameworks/types"
 import { createVcCache } from "../src/verify/cache"
 
-const work = mkdtempSync(join(tmpdir(), "screenproof-expo-exact-"))
+const work = mkdtempSync(join(tmpdir(), "screenproof-expo-"))
 afterAll(() => rmSync(work, { recursive: true, force: true }))
 const cache = createVcCache({ diskDir: work })
 const opts = { backend: "native" as const, cache }
@@ -21,9 +18,7 @@ const opts = { backend: "native" as const, cache }
 const browserRoutes = ["app/index.tsx", "app/work/[id].tsx", "app/(settings)/preferences.tsx"]
 const makeContext = (input: Readonly<Record<string, string>>, enabled: string, routePaths: readonly string[] = []): FrameworkVerifyContext => {
   const files = [...new Set([...Object.keys(input), ...routePaths])]
-  const codeFiles = Object.entries(input)
-    .filter(([path]) => !path.endsWith(".contract"))
-    .map(([path, code]) => ({ path, code }))
+  const codeFiles = Object.entries(input).map(([path, code]) => ({ path, code }))
   return {
     codeFiles,
     tsxFiles: codeFiles.filter((item) => item.path.endsWith(".tsx")),
@@ -296,81 +291,5 @@ describe("Expo offline mutation source model", () => {
     expect(durable.proved).toMatchObject([{ ruleId: offlineRule, subject: file, level: "smt-proved" }])
     const unacknowledged = await verify(journal.replace("await storage.setItem", "storage.setItem"))
     expect(unacknowledged.findings).toMatchObject([{ code: offlineRule, severity: "error", level: "smt-proved" }])
-  }, 60_000)
-})
-
-describe("Exact source dispatch model", () => {
-  test("checks guard overlap, authorization, and request freshness from one declared contract", async () => {
-    const source = `contract Checkout 0.2
-initial idle
-state idle
-state busy
-state done [terminal]
-state pending
-transition start: idle -> busy on OPEN [action: api.open] [guard: authorized]
-transition complete: busy -> done on RESP [response] [guard: reqId == pendingReq && primary]
-transition hold: busy -> pending on RESP [response] [guard: reqId == pendingReq && !primary]
-`
-    const file = "checkout.contract"
-    const composed = await verifyExactContractWithBayleaf(compileExactContract(source).contract, opts, file)
-    expect(composed.result.status).toBe("proved")
-    expect(composed.result.receipt?.ruleId).toBe(exactRule)
-    expect(composed.dafnySource).toContain("ExactEqual")
-    expect(composed.dafnySource).toContain("FreshExactDispatch")
-    const verify = (body: string) => exactFrameworkPlugin.verify(makeContext({ [file]: body }, exactRule))
-    const overlap = await verify(source.replace("&& !primary", "&& primary"))
-    expect(overlap.findings).toMatchObject([{ code: exactRule, severity: "error", level: "smt-proved", location: file }])
-    expect(JSON.parse(overlap.findings[0]?.counterexample ?? "")).toMatchObject({ state: "busy", event: "RESP", transitions: ["complete", "hold"] })
-    const stale = await verify(source.replace("reqId == pendingReq && primary", "primary"))
-    expect(stale.findings[0]?.message).toContain("stale")
-    const opaque = await verify(source.replace("guard: authorized", "guard: canExecute()"))
-    expect(opaque.findings).toMatchObject([{ code: exactRule, severity: "inconclusive", level: "unverified", location: file }])
-    expect(opaque.proved).toEqual([])
-  }, 60_000)
-
-  test("follows aliases, early exits and request fields in a typed reducer, and replays a stale event", async () => {
-    const source = `
-      import { SendRequest as send, NoCmd as silence } from "@ontoapp/exact";
-      type Model = { stage: "edit"; active: null } | { stage: "busy"; active: string } | { stage: "saved"; active: null };
-      type Event = { kind: "save"; key: string } | { kind: "done"; target: string };
-      export const init = (): Model => ({ stage: "edit", active: null });
-      /** @screenproof-response done target active */
-      export function update(raw: Model, event: Event, allow: boolean) {
-        const state = raw;
-        const mode = state.stage;
-        switch (event.kind) {
-          case "save":
-            if (mode !== "edit" || !allow) return [state, silence];
-            return [{ stage: "busy", active: event.key }, send(event.key)];
-          case "done":
-            const incoming = event.target;
-            if (mode !== "busy" || state.active !== incoming) return [state, silence];
-            return [{ stage: "saved", active: null }, silence];
-        }
-      }
-    `
-    const file = "machine.ts"
-    const verify = (body: string) => exactFrameworkPlugin.verify(makeContext({ [file]: body }, exactRule))
-    const good = await verify(source)
-    expect(good.findings).toEqual([])
-    expect(good.proved).toMatchObject([{ ruleId: exactRule, subject: file, level: "smt-proved" }])
-    const mutant = source.replace('mode !== "busy" || state.active !== incoming', 'mode !== "busy"')
-    const bad = await verify(mutant)
-    expect(bad.findings).toMatchObject([{ code: exactRule, severity: "error", level: "smt-proved" }])
-    const witness = JSON.parse(bad.findings[0]?.counterexample ?? "") as { state: string; event: string; inputs: Record<string, string> }
-    expect(witness.state).toBe("busy")
-    expect(witness.event).toBe("done")
-    const fixture = mutant.replace(/import[^;]+;/, "const send = () => ({}), silence = null;")
-    const compiled = new Bun.Transpiler({ loader: "ts" }).transformSync(fixture)
-    const replayPath = join(work, "exact-replay.mjs")
-    writeFileSync(replayPath, compiled)
-    const actual = await import(replayPath)
-    const replayed = actual.update({ stage: witness.state, active: witness.inputs["state.active"] }, { kind: witness.event, target: witness.inputs["event.target"] }, true)
-    expect(replayed[0].stage).toBe("saved")
-    const wrongPending = await verify(source.replace("active: event.key", 'active: "another-request"'))
-    expect(wrongPending.findings[0]?.message).toContain("recording its identity")
-    const unknown = await verify(source.replace('return [{ stage: "saved", active: null }, silence];', "return resolveRuntime(event);"))
-    expect(unknown.findings).toMatchObject([{ code: exactRule, severity: "inconclusive", level: "unverified" }])
-    expect(unknown.proved).toEqual([])
   }, 60_000)
 })

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path"
 import { EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { detectProjectFeatures, listDetectedFrameworks, scanProjectFiles, type ProjectFeatures } from "./fs-scan"
 
-const SKILL_TOPIC_SET = new Set(["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "exact"])
+const SKILL_TOPIC_SET = new Set(["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect"])
 const AGENTS_MARKER = "screenproof check"
 const CONFIG_FILENAMES = [
   "screenproof.config.json",

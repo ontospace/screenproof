@@ -24,7 +24,6 @@ const BACKEND_PACKS = new Set([
   "framework/db",
   "framework/prisma",
   "effect",
-  "exact",
   "auto-proof",
   "ts-dafny",
   "jsdoc-contracts",
@@ -43,7 +42,6 @@ const FRONTEND_PACKS = new Set([
   "jsdoc-contracts",
   "effect",
   "expo",
-  "exact",
   "prove",
   "fuzz",
   "deep/react",
@@ -54,7 +52,7 @@ const FRONTEND_PACKS = new Set([
   "angular",
 ])
 
-const CONTRACT_PACKS = new Set(["auto-proof", "ts-dafny", "jsdoc-contracts", "prove", "fuzz", "exact"])
+const CONTRACT_PACKS = new Set(["auto-proof", "ts-dafny", "jsdoc-contracts", "prove", "fuzz"])
 
 const CONTRACT_CORE_IDS = new Set(["core/algebra-laws", "core/storage-lenses", "core/statechart", "core/view-soundness"])
 

@@ -112,7 +112,7 @@ describe("screenproof CLI", () => {
     expect(effect.stdout).toContain("Effect 3.x and 4.2")
     expect(effect.stdout).toContain("TestHostBridge")
 
-    for (const topic of ["react", "expo", "effect", "exact", "pillars", "browser", "prove", "ci"]) {
+    for (const topic of ["react", "expo", "effect", "pillars", "browser", "prove", "ci"]) {
       const res = runCli(["skill", topic, "--json"])
       expect(res.status).toBe(0)
       const parsed = JSON.parse(res.stdout) as { topic: string; content: string }

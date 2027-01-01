@@ -129,7 +129,7 @@ export default defineConfig({
       env: { browser: true, node: false },
     },
     {
-      files: ["src/check/**/*.ts", "src/testing/**/*.ts", "src/plugins/**/*.ts", "src/effect/**/*.ts", "src/exact/**/*.ts", "src/kernel/**/*.ts"],
+      files: ["src/check/**/*.ts", "src/testing/**/*.ts", "src/plugins/**/*.ts", "src/effect/**/*.ts", "src/kernel/**/*.ts"],
       env: { es2024: true, browser: true, node: false },
     },
   ],

@@ -78,13 +78,13 @@ describe("examples showcase", () => {
       counterexample: expect.stringMatching(/submit 1 .*submit 2 .*deliver result of 1/),
     })
 
-    // Exact (Bayleaf UI machines with concrete readable traces)
+    // UI machines (Bayleaf with concrete readable traces)
     if (hasBayleaf) {
-      const escrow = findBy(receipt, "exact/EscrowLedger.ts", "prove/refuted")
+      const escrow = findBy(receipt, "machines/EscrowLedger.ts", "prove/refuted")
       expect(escrow?.counterexample).toContain("reserve(amount:")
       expect(escrow?.counterexample).toContain("release(amount:")
       expect(escrow?.counterexample).not.toContain("DafnyDt!")
-      const tabs = findBy(receipt, "exact/TabSelection.ts", "prove/refuted")
+      const tabs = findBy(receipt, "machines/TabSelection.ts", "prove/refuted")
       expect(tabs?.counterexample).toContain("open ->")
       expect(tabs?.counterexample).toContain("selectNext ->")
       expect(tabs?.counterexample).toContain("close ->")

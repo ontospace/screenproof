@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       framework:
-        description: "Optional framework filter (react, expo, effect, exact, vue, svelte, solid, angular)"
+        description: "Optional framework filter (react, expo, effect, vue, svelte, solid, angular)"
         required: false
         type: string
       target_version:

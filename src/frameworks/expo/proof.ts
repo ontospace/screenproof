@@ -5,7 +5,6 @@ import { type FrameworkComposeOptions, runFrameworkKernel } from "../compose-hel
 
 export const navigationRule = "screenproof/expo-kernel-navigation"
 export const offlineRule = "screenproof/expo-kernel-offline-sync"
-export const exactRule = "screenproof/exact-kernel-machine"
 
 export interface FrameworkObligation {
   readonly member: string

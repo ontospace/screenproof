@@ -99,11 +99,11 @@ Use `defineConfig(...)` in `.ts` or `.mjs` when passing custom `plugins`. Set `"
 
 | Preset           | Default | Focus                                                                                                 |
 | ---------------- | ------- | ----------------------------------------------------------------------------------------------------- |
-| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 12)                            |
+| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 13)                            |
 | `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance` (excludes `compliance` and `agentic`) |
-| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect/Exact, pure TS contracts & security bugs                         |
+| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect, pure TS contracts & security bugs                               |
 | `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank                          |
-| `contracts`      | Off     | Formal proofs only (`auto-proof`, `ts-dafny`, JSDoc, Exact, fuzz, statechart)                         |
+| `contracts`      | Off     | Formal proofs only (`auto-proof`, `ts-dafny`, JSDoc, fuzz, statechart)                                |
 | `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                                        |
 | `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks                            |
 | `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                                              |

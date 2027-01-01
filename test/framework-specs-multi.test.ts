@@ -1,4 +1,4 @@
-// Vacuity, native Bayleaf verification, and mutation refutation tests for Expo, Effect, and Exact Dafny contract kernels.
+// Vacuity, native Bayleaf verification, and mutation refutation tests for Expo and Effect Dafny contract kernels.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
@@ -42,13 +42,6 @@ const SPECS: readonly KernelSpec[] = [
     target: "case Revoked => s",
     replacement: "case Revoked => if e.Reconnect? then StreamState(Connecting, s.lastSeq, s.chunksReceived) else s",
   },
-  {
-    id: "exact/UiMachineKernel",
-    relPath: "specs/frameworks/exact/UiMachineKernel.dfy",
-    mutantName: "stale-succeed-bypasses-reqid-guard",
-    target: "if s.phase == Loading && reqId == s.pendingReq && value >= 0 then",
-    replacement: "if s.phase == Loading && value >= 0 then",
-  },
 ]
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
@@ -61,7 +54,7 @@ const applyMutant = (source: string, target: string, replacement: string): strin
   return source.replace(target, replacement)
 }
 
-describe("Multi-framework Dafny contract kernels (Expo, Effect, Exact)", () => {
+describe("Multi-framework Dafny contract kernels (Expo, Effect)", () => {
   for (const spec of SPECS) {
     test(`${spec.id} passes static Dafny vacuity guard`, () => {
       const source = loadSpecSource(spec.relPath)

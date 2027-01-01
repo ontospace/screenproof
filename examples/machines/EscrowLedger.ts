@@ -1,5 +1,5 @@
 /**
- * Exact multi-field conservation bug:
+ * Multi-field conservation bug:
  * The ledger invariant requires `available + reserved + spent === limit` with all
  * balances non-negative. Every individual branch looks reasonable, yet
  * `reserve(10) -> settle(5) -> release(10)` leaves `reserved` negative and

@@ -71,7 +71,7 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     expect(bad.status).toBe(2)
   }, 30000)
 
-  test("help includes guard, --preset, and all 16 SKILL_TOPICS", () => {
+  test("help includes guard, --preset, and all 15 SKILL_TOPICS", () => {
     const top = runCli(["--help"])
     expect(top.status).toBe(0)
     expect(top.stdout).toContain("guard [PATH]")

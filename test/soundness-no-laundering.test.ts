@@ -4,7 +4,6 @@ import { buildPrismaRaceSmt2 } from "../src/frameworks/prisma/compose"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
 import { buildHttpBatchModule, verifyHttpObligationsWithBayleaf } from "../src/frameworks/http/compose"
 import { verifyEffectCommandWithBayleaf } from "../src/frameworks/effect/compose"
-import { lowerExactMachineToDafny, verifyExactMachineWithBayleaf } from "../src/frameworks/exact/compose"
 import { verifyPingPong } from "../src/verify/deep/react-tree/ping-pong"
 import { createPluginAst } from "../src/plugins/ast"
 import { runZ3Smt2 } from "../src/verify/smt"
@@ -221,40 +220,6 @@ export const Bar = ({ f, totalPages, onChange }: any) => {
       expect(ok.result.status).toBe("proved")
       expect(ok.result.level).toBe("smt-proved")
       expect(bad.result.status).toBe("refuted")
-    }, 60_000)
-
-    test("exact lowers real UserStepCmd with symbolic authorized bool", async () => {
-      const base = {
-        name: "Submit",
-        states: ["idle", "loading", "ready"],
-        initial: "idle",
-        events: ["SUBMIT", "OK"],
-        terminalStates: ["ready"],
-        errorStates: [],
-      }
-      const guarded = {
-        ...base,
-        transitions: [
-          { id: "t1", from: "idle", event: "SUBMIT", to: "loading", emitsCmd: true, authorized: true, hasAuthGuard: true, cmdKind: "SendRequest" as const },
-          { id: "t2", from: "loading", event: "OK", to: "ready", guardMatchesPending: true, cmdKind: "none" as const },
-        ],
-      }
-      const unguarded = {
-        ...base,
-        transitions: [
-          { id: "t1", from: "idle", event: "SUBMIT", to: "loading", emitsCmd: true, cmdKind: "SendRequest" as const },
-          { id: "t2", from: "loading", event: "OK", to: "ready", guardMatchesPending: true, cmdKind: "none" as const },
-        ],
-      }
-      const dfyOk = lowerExactMachineToDafny(guarded)
-      const dfyBad = lowerExactMachineToDafny(unguarded)
-      expect(stripDfy(dfyOk)).not.toBe(stripDfy(dfyBad))
-      const [resOk, resBad] = await Promise.all([
-        verifyExactMachineWithBayleaf(guarded, { backend: "native", cache }),
-        verifyExactMachineWithBayleaf(unguarded, { backend: "native", cache }),
-      ])
-      expect(resOk.result.status).toBe("proved")
-      expect(resBad.result.status).toBe("refuted")
     }, 60_000)
   })
 })
