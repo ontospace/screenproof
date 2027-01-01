@@ -339,10 +339,17 @@ const lowerGraph = (
   const mutableBindings = new WeakMap<FlowState, Set<number>>()
   const independent = new WeakMap<FlowState, ReadonlySet<number>>()
   const classReplay = runtimeRoot !== undefined && classOwnerOf(m, runtimeRoot) !== undefined
-  const runEntries = (module: FlowState, snapshot: FlowState, entries: readonly Fn[], exportedClasses: boolean, history?: ClassHistory): readonly Flow[] => {
+  const runEntries = (module: FlowState, snapshot: FlowState, entries: readonly Fn[], exportedClasses: boolean, history?: ClassHistory, collect?: (s: FlowState) => void): void => {
     const mutable = mutableBindings.get(module) ?? externallyMutableBindings(m, all, module)
     mutableBindings.set(module, mutable)
     const finished: Flow[] = []
+    // A nested return can visit further callables on the same paths.
+    // After the whole public entry finishes, only its module transitions
+    // and any concrete replay stores need to outlive the entry.
+    const flush = () => {
+      if (collect && !restart()) for (const path of finished) collect(path.state)
+      finished.length = 0
+    }
     const activeClasses = new Set<number>()
     const enterReturned = (fn: Fn, state: FlowState, receiver?: Value, head?: readonly Value[], scope?: ClassScope) => {
       const outcomes = rootArguments(m, fn, state, head).flatMap((args) => execute(fn, args.args, args.state, undefined, false, receiver, false, scope))
@@ -432,6 +439,7 @@ const lowerGraph = (
       else incompleteRoots.add(fn)
       if (incompleteRoots.has(fn)) m.roots.delete(fn)
       else m.roots.add(fn)
+      flush()
     }
     // A startup gap is inherited by every branch of this store. Such a
     // store can supply incomplete diagnostics at the selected class
@@ -440,12 +448,13 @@ const lowerGraph = (
     if (exportedClasses && !restart())
       for (const sf of module.gaps.size ? files : allFiles) {
         for (const cls of moduleClassValues(m, snapshot, sf)) {
+          if (restart()) return
           if (!files.has(sf) && cls.kind === "ref" && independent.get(module)?.has(cls.id)) continue
           m.steps = m.loopCount = 0
           expose(cls, snapshot, [])
+          flush()
         }
       }
-    return finished
   }
   if (runtimeRoot !== undefined && !classReplay) {
     const incomplete = modules.filter((mod) => mod.gaps.size)
@@ -457,11 +466,12 @@ const lowerGraph = (
     return { model: m, studies, groups, sources: allFiles }
   }
   for (const module of modules) {
+    if (restart()) break
     if (module.gaps.size) runEntries(module, module, [], true)
     else {
       const hidden = independentClasses(m, module, files, allFiles)
       independent.set(module, hidden)
-      classModuleHistory(host, module, hidden.size > 0, (s, history) => runEntries(module, s, plan.order, true, history))
+      classModuleHistory(host, module, hidden.size > 0, (s, history, collect) => runEntries(module, s, plan.order, true, history, collect))
     }
   }
   if (restart()) return { model: m, studies, groups, sources: allFiles }

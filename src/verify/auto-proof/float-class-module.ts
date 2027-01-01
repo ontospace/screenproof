@@ -1,7 +1,7 @@
 import { ClassHistory } from "./float-class-history"
 import { opaqueEffects } from "./float-effects"
 import { markClassMissing } from "./float-class-entries"
-import { cloneFlow, symbolCell, value, type FloatModel, type Flow, type FlowState } from "./float-model"
+import { cloneFlow, symbolCell, value, type FloatModel, type FlowState } from "./float-model"
 import type { StatementHost } from "./float-stmt"
 import type { TsNode } from "../ast-utils"
 
@@ -26,7 +26,8 @@ const sharedBindings = (m: FloatModel, s: FlowState, classes: readonly TsNode[])
 /** Module-level singleton classes can be shared by unrelated public calls.
  * Replaying one proven write and closing later transfers gives both a
  * witnessable prefix and coverage for arbitrarily many calls. */
-export const classModuleHistory = (host: StatementHost, module: FlowState, projected: boolean, entries: (s: FlowState, history?: ClassHistory) => readonly Flow[]) => {
+type Entries = (s: FlowState, history?: ClassHistory, collect?: (exit: FlowState) => void) => void
+export const classModuleHistory = (host: StatementHost, module: FlowState, projected: boolean, entries: Entries) => {
   const { model: m } = host
   const known = [...module.heap].filter(([, o]) => o.classObject !== undefined)
   const root = known[0]?.[0]
@@ -56,21 +57,27 @@ export const classModuleHistory = (host: StatementHost, module: FlowState, proje
     if (next.escapedRefs !== source.escapedRefs || next.escapedFns !== source.escapedFns) environment(next)
   }
   environment(module)
-  const initial = entries(cloneFlow(module), history)
-  let replayed = 0
-  for (const path of initial) {
-    transfer(module, path.state)
-    if (replayed >= 4 || !path.state.concrete || path.state.gaps.size > 0 || !history.differs(module, path.state)) continue
-    replayed++
-    for (const next of entries(cloneFlow(path.state), history)) transfer(path.state, next.state)
+  // Transfer joins into the next abstract head. It never changes the
+  // current head, so an exit can join as soon as its entry completes.
+  // Keep exactly the same concrete prefixes in traversal order.
+  const replay: FlowState[] = []
+  entries(cloneFlow(module), history, (exit) => {
+    transfer(module, exit)
+    if (replay.length < 4 && exit.concrete && !exit.gaps.size && history.differs(module, exit)) replay.push(exit)
+  })
+  const discarded = () => m.opts.signal?.aborted || (m.exhausted && !m.compactPaths)
+  for (const state of replay) {
+    if (discarded()) return
+    entries(cloneFlow(state), history, (next) => transfer(state, next))
   }
   if (!history.widened) return
   for (let i = 0; i < 4; i++) {
-    if (m.opts.signal?.aborted) return
+    if (discarded()) return
     const revision = history.revision
     for (const head of history.heads(m)) {
+      if (discarded()) return
       environment(head)
-      for (const path of entries(head, history)) transfer(head, path.state)
+      entries(head, history, (next) => transfer(head, next))
     }
     if (revision === history.revision) return
   }
