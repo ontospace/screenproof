@@ -54,7 +54,16 @@ export const referenceWitness = (mod: IrModule, fn: IrFunction, name: string): I
     }
     if (Array.isArray(value)) {
       if (t.kind === "seq") {
-        const items = all(Array.from(value, (item) => encode(item, t.elem)))
+        const elem = t.elem
+        const items = all(
+          Array.from(value, (item, i) => {
+            if (elem.kind !== "option" || !elem.holeOnly) return encode(item, elem)
+            if (!Object.hasOwn(value, i)) return missing(undefined)
+            if (elem.inputDefined && item === undefined) return undefined
+            const payload = encode(item, elem.inner)
+            return payload && call("Some", payload)
+          })
+        )
         return items ? seq(items) : undefined
       }
       if (t.kind === "tuple" && t.elems.length === value.length) {
@@ -110,7 +119,7 @@ export const referenceWitness = (mod: IrModule, fn: IrFunction, name: string): I
     } else if (form.kind === "tuple" && Array.isArray(value)) {
       children = form.edges.map((edge) => shadow(value[edge.position], edge.shape))
     } else if (form.kind === "array" && form.edge && Array.isArray(value)) {
-      const items = all(value.map((item) => shadow(item, form.edge!.shape)))
+      const items = all(Array.from(value, (item) => shadow(item, form.edge!.shape)))
       if (!items) return undefined
       children = [seq(items)]
     } else if (form.kind === "map" && form.edge && value instanceof Map) {

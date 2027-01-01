@@ -6,7 +6,7 @@ import { computeDigest, mintEngineReceipt } from "../../receipt"
 import { loadTypeScript, type TsModule, type TsSourceFile } from "./../ast-utils"
 import { createVcCache } from "./../cache"
 import { runPool } from "./../pool"
-import { replayUndefinedAccess, sanitizeTrustNotes } from "./contract-findings"
+import { replaySourceFailure, sanitizeTrustNotes } from "./contract-findings"
 import { resolveCrossModuleUnit } from "./cross-module"
 import { emitTsModuleDafny } from "./emit"
 import { probeFloat64Contracts } from "./fp-probe"
@@ -132,6 +132,20 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const uncoveredNumbers = new Set<string>()
   const sourceFailures: ContractFinding[] = []
   for (const { fn, notes } of plan) {
+    const returnsArray = fn.returnType.kind === "seq"
+    const iterative = fn.body.some((stmt) => stmt.kind === "while")
+    // A closed array expression has one source invocation. Its return
+    // value can refute a clause before encoding a recursive array fold.
+    // A successful invocation still needs the full proof below.
+    if (returnsArray && !iterative && fn.params.length === 0 && !opts.signal?.aborted && notes.every((n) => n.kind === "float-semantics")) {
+      const failure = replaySourceFailure(mod, fn, true)
+      if (failure) {
+        sourceFailures.push(failure)
+        loweredOrders.add(fn.dafnyName)
+        slotProbed.add(fn.dafnyName)
+        continue
+      }
+    }
     if (sparse && sparseOrder && notes.some((n) => n.check === "array-presence") && notes.every((n) => n.kind === "float-semantics" || n.kind === "utf16-index")) {
       // An inductive order/heap proof quantifies every index, including
       // missing slots. Prefer it over bit-blasting a Float64 loop index
@@ -153,11 +167,11 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         }
         return false
       }
-      if (fn.body.some((stmt) => stmt.kind === "while")) {
-        // A sparse read can fail before an argument is evaluated. Replay
-        // the source IR before attempting induction over Float64 counters.
-        // Without a witness, all verification conditions still need proof.
-        const failure = !opts.signal?.aborted && replayUndefinedAccess(mod, fn)
+      if (returnsArray || iterative) {
+        // A scalar probe cannot certify the returned heap. Check reads
+        // and direct results first. Keep loop postconditions with their
+        // invariants in the inductive proof.
+        const failure = !opts.signal?.aborted && replaySourceFailure(mod, fn, returnsArray && !iterative)
         if (failure) {
           sourceFailures.push(failure)
           loweredOrders.add(fn.dafnyName)
@@ -166,7 +180,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         }
         if (queueHeap()) continue
       }
-      const heapResult = fn.resultIdentity !== undefined || !!fn.postStateOutputs?.length || fn.returnType.kind === "seq"
+      const heapResult = fn.resultIdentity !== undefined || !!fn.postStateOutputs?.length || returnsArray
       const [probe] = await probeFloat64Contracts([fn], probeOptions)
       if (probe && probe.verdict !== "inconclusive" && (!heapResult || probe.failureKind === "definedness")) {
         slotAttempts.push(probe)
@@ -185,7 +199,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       orderedFns.push(ordered)
       loweredOrders.add(fn.dafnyName)
     } else if (indexOnly) {
-      const failure = notes.some((n) => n.kind === "utf16-index") ? replayUndefinedAccess(mod, fn) : undefined
+      const failure = notes.some((n) => n.kind === "utf16-index") ? replaySourceFailure(mod, fn) : undefined
       if (failure) {
         sourceFailures.push(failure)
         loweredOrders.add(fn.dafnyName)

@@ -97,6 +97,48 @@ function check(lists:(string|undefined)[][]):boolean {
     expect(await failure(nested.replace("x.includes(undefined)", "!x.includes(undefined)"))).toContain("lists = [")
   }, 45000)
 
+  it("checks own-key searches by reference, including absent and null array entries", async () => {
+    const search = slots("return xs.includes(undefined) && xs.indexOf(undefined)===(Object.hasOwn(xs,0)?0:-1)").replace("string|undefined", "string[]|undefined")
+    const model = await prove(search)
+    expect(model).toContain("SeqIndexOf(seq(")
+    expect(model).toContain("Some(-1)")
+    expect(await failure(search.replace("0:-1", "0:0"))).toContain("new Array(1)")
+    const nullable = search.replace("string[]|undefined", "string[]|null|undefined").replace("===undefined", "===null").replaceAll("(undefined)", "(null)")
+    await prove(nullable)
+    const found = search.replace("===undefined", "!==undefined").replaceAll("(undefined)", "(xs[0])")
+    await prove(found)
+    expect(await failure(found.replace("includes(xs[0])", "includes([])"))).toContain("xs = [[]]")
+  }, 45000)
+
+  it("keeps the nested identity when spread materializes missing keys", async () => {
+    const copy = String.raw`//@ requires xs.length===1
+//@ ensures \result
+function check(xs:string[][]):boolean {
+ const copy=[...xs]
+ return Object.hasOwn(copy,0) && copy[0]===xs[0]
+}`
+    const model = await prove(copy)
+    expect(model).toMatch(/SeqCopy\(spRef_\d+\.1\)/)
+    expect(await failure(copy.replace("copy[0]===xs[0]", "copy[0]===[]"))).toContain("result = false")
+    const write = String.raw`//@ requires xs.length===2
+//@ ensures \result
+function check(xs:string[][]):boolean {
+ const copy=[...xs]
+ const item=copy[0]
+ if(!Object.hasOwn(copy,0)) return false
+ if(item===undefined || item.length===0 || item!==copy[1]) return true
+ item[0]="written"
+ return xs[1]![0]==="written"
+}`
+    expect(await prove(write)).toContain("The mutated reference may alias another live view")
+    expect(await failure(write.replace('item[0]="written"', 'item[0]="other"'))).toContain("xs[0]")
+    const original = [""]
+    const rows = [original, original]
+    const shallow = [...rows]
+    shallow[0]![0] = "written"
+    expect(rows[1]![0]).toBe("written")
+  }, 60000)
+
   it("joins holes, explicit null and nested arrays with all separators intact", async () => {
     const join = String.raw`//@ requires xs.length===3 && xs[0]==="a" && xs[1]===undefined && xs[2]==="b"
 //@ ensures \result==="a--b"

@@ -1,6 +1,7 @@
 // Reference metadata runs beside payloads. An option shares its present value's ID.
 import { instDecl } from "./lower-type-shapes"
 import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
+import { hasSlotPayload } from "./slot-layout"
 import type { IrExpr, IrField, IrType, IrTypeDecl, IrVariant } from "./types"
 
 export const intType = { kind: "prim", name: "int", mathematical: true } as const
@@ -47,7 +48,16 @@ export const variant = (target: IrExpr, ctorName: string): IrExpr => ({ kind: "i
 export const variantFieldGuard = (receiver: IrExpr, constructors: readonly string[]): IrExpr =>
   constructors.map((ctor) => variant(receiver, ctor)).reduce((a, b) => binary("||", a, b))
 
-export const presentValue = (shape: ReferenceShape, value: IrExpr): IrExpr => (shape.option ? field(value, "value") : value)
+// A slot and its payload share one reference token. A hole and an own
+// undefined property both have the undefined token. The outer option
+// still distinguishes the keys for property-sensitive operations.
+const nested = (shape: ReferenceShape): boolean => !!shape.option && hasSlotPayload(shape.option)
+export const presentReference = (shape: ReferenceShape, value: IrExpr): IrExpr =>
+  nested(shape) ? binary("&&", variant(value, "Some"), variant(field(value, "value"), "Some")) : variant(value, "Some")
+export const undefinedReference = (shape: ReferenceShape, value: IrExpr): IrExpr =>
+  nested(shape) ? binary("||", variant(value, "None"), binary("&&", variant(value, "Some"), variant(field(value, "value"), "None"))) : variant(value, "None")
+export const presentValue = (shape: ReferenceShape, value: IrExpr): IrExpr => (nested(shape) ? field(field(value, "value"), "value") : shape.option ? field(value, "value") : value)
+export const wrapPresent = (shape: ReferenceShape, value: IrExpr): IrExpr => (nested(shape) ? call("Some", call("Some", value)) : call("Some", value))
 export const inBounds = (s: IrExpr, i: IrExpr): IrExpr => binary("&&", binary("<=", integer(0), i), binary("<", i, length(s)))
 
 const asSequence = (elem: IrType): IrType => ({ kind: "seq", elem })
@@ -110,7 +120,7 @@ export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | u
     const resolved = resolve(valueType)
     const option = resolved.kind === "option" ? resolved : undefined
     if (option?.absentOnly) return undefined
-    const type = option ? resolve(option.inner) : resolved
+    const type = option ? resolve(hasSlotPayload(option) ? option.inner.inner : option.inner) : resolved
     const key = payloadKey(type)
     const visitKey = type.kind === "named" ? `record:${type.name}` : key
     const innerSeen = new Set(seen).add(visitKey)

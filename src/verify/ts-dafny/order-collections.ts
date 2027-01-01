@@ -152,10 +152,15 @@ export const aggregateCall = (e: Call, args: readonly Term[], ctx: NumericContex
   let payload = element
   let type = elem
   let present: IrExpr | undefined
+  const aliases = new Set<string>()
   while (type?.kind === "option") {
     const guard: IrExpr = { kind: "isVariant", target: payload, ctorName: "Some" }
     present = present ? bin("&&", present, guard) : guard
     payload = { kind: "field", target: payload, field: "value", unwrapOption: true }
+    if (type.inner.kind === "named") {
+      if (aliases.has(type.inner.name)) return cannotEncode()
+      aliases.add(type.inner.name)
+    }
     type = ctx.base(type.inner)
   }
   if (ctx.physical(type) !== "rank") return term(call, includes ? "other" : "integer", includes ? PRIM_BOOL : PRIM_INT)

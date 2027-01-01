@@ -3,7 +3,6 @@
 import { owned, ownProperty, readOwnFlag } from "./record-own-properties"
 import {
   binary,
-  call,
   choose,
   field,
   inBounds,
@@ -11,6 +10,7 @@ import {
   item,
   length,
   metadataOf,
+  presentReference,
   presentValue,
   sameView,
   slotOf,
@@ -18,6 +18,7 @@ import {
   variable,
   variant,
   variantFieldGuard,
+  wrapPresent,
   type Snapshot,
 } from "./reference-shapes"
 import type { IrExpr, IrType } from "./types"
@@ -47,11 +48,12 @@ export const propagateHeapWrite = (peer: Snapshot, write: HeapWrite, fresh: () =
       change ? (knownAlias ? change : choose(isAlias, change, child ?? before)) : child
     const nextValue = update(own.value, nested.value, values)
     const nextMeta = update(own.metadata, nested.metadata, metadata)
+    const present = presentReference(shape, value)
     const disjoint = [...(nested.disjoint ?? []), ...(own.incompatible ? [binary("!=", tagOf(shape, metadata), tagOf(write.receiver.shape, write.receiver.metadata))] : [])]
     return {
-      ...(nextValue ? { value: shape.option ? choose(variant(value, "Some"), call("Some", nextValue), value) : nextValue } : {}),
-      ...(nextMeta ? { metadata: shape.option ? choose(variant(value, "Some"), nextMeta, metadata) : nextMeta } : {}),
-      ...(disjoint.length ? { disjoint: shape.option ? disjoint.map((check) => binary("==>", variant(value, "Some"), check)) : disjoint } : {}),
+      ...(nextValue ? { value: shape.option ? choose(present, wrapPresent(shape, nextValue), value) : nextValue } : {}),
+      ...(nextMeta ? { metadata: shape.option ? choose(present, nextMeta, metadata) : nextMeta } : {}),
+      ...(disjoint.length ? { disjoint: shape.option ? disjoint.map((check) => binary("==>", present, check)) : disjoint } : {}),
     }
   }
 
