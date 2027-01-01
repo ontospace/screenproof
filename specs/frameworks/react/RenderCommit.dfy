@@ -384,6 +384,19 @@ module ReactRenderCommit {
     cell.ordered && cell.sampled && cell.available
   }
 
+  predicate ObservedAbsent(cell: Cell)
+  {
+    cell.ordered && cell.sampled && !cell.available
+  }
+
+  lemma PresenceBeforePublication(target: nat, r: nat, w: nat)
+    requires r <= w
+    ensures var init := Cell(false,false,false,0,true);
+      var read := Advance(init,target,r,Inspect(target));
+      ObservedAbsent(Advance(read,target,w,Publish))
+  {
+  }
+
   lemma LatePublication(target: nat, r: nat, w: nat)
     requires r <= w
     ensures var init := Cell(false,false,false,0,true);

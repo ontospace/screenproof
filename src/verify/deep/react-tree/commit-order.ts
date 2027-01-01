@@ -1,3 +1,4 @@
+import { onlyPresence } from "../../react/ref-presence"
 import { heapKey } from "../../react/bindings"
 import { sameValueZero, MAP_DATA } from "./map-host"
 import { runTreePass } from "./pass"
@@ -123,7 +124,10 @@ const checkRead = async (
   })
   const consumer = `${phaseLabel(read)} (${sourcePath(event.node)}:${line(event.node)})`
   const producer = `${phaseLabel(writer)} (${sourcePath(writer.event.node)}:${line(writer.event.node)})`
-  const detail = "The scheduled read observes an available ref or registry slot on initial commit."
+  const probe = read.phase === "render" && event.kind === "read" && onlyPresence(event, fiber.renderEvents)
+  const detail = probe
+    ? "The render tests for an empty ref and does not consume the absent payload."
+    : "The scheduled read observes an available ref or registry slot on initial commit."
   const describe = (inputs: string) => ({
     message: `${consumer} reads ${event.node.getText()} before ${producer} publishes it.`,
     counterexample: withInputs(`Mount -> ${consumer} sees an empty ref or registry slot -> ${producer} fills the same location.`, inputs),
@@ -132,12 +136,12 @@ const checkRead = async (
   const keyMatch = read.key && writer.key ? sameValueZero(read.key, writer.key) : true
   if (keyMatch === false) return
   if (initial !== undefined && transfers.length === addresses.length && keyMatch === true) {
-    const proposition = lowerCommitRead(transfers, read.id, initial)
+    const proposition = lowerCommitRead(transfers, read.id, initial, probe)
     await evidence.project(fiber.rt, opts, code, event.node, state, "react/RenderCommit", proposition, detail, describe)
   } else {
     // A symbolic candidate is only a publisher on paths where it actually
     // writes a present value, including paths guarded by a sibling fiber.
-    let conflict = calc("and", calc("nullish", event.value), calc("!", calc("nullish", writer.event.value)))
+    let conflict = probe ? calc("!", calc("nullish", event.value)) : calc("and", calc("nullish", event.value), calc("!", calc("nullish", writer.event.value)))
     if (read.key && writer.key && keyMatch === undefined) {
       const equal = calc("or", calc("same", read.key, writer.key), calc("===", read.key, writer.key))
       conflict = calc("and", equal, conflict)

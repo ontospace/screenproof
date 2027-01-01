@@ -17,7 +17,7 @@ const phases = {
 
 /** Entry order within a phase is the actual postorder traversal. Unroll
  * the slot transfer instead of relying on a solver's recursion fuel. */
-export const lowerCommitRead = (events: readonly CommitAccess[], target: number, initialized: boolean): string => {
+export const lowerCommitRead = (events: readonly CommitAccess[], target: number, initialized: boolean, probe = false): string => {
   let vars = "var s0 := Cell(" + initialized + ", false, false, 0, true); "
   let i = 0
   for (const event of events) {
@@ -25,7 +25,7 @@ export const lowerCommitRead = (events: readonly CommitAccess[], target: number,
     vars += "var s" + (i + 1) + " := Advance(s" + i + ", " + target + ", " + phases[event.phase] + ", " + step + "); "
     ++i
   }
-  return vars + "PublishedByRead(s" + i + ")"
+  return vars + (probe ? "ObservedAbsent(s" : "PublishedByRead(s") + i + ")"
 }
 
 export const workFrame = (phase: Phase): string => {

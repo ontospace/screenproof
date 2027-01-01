@@ -1,3 +1,4 @@
+import { equalityUse, testPresence } from "./ref-presence"
 import { observe } from "./model"
 import type * as TypeScript from "typescript"
 import { unwrapExpr, type TsExpression } from "../ast-utils"
@@ -180,11 +181,15 @@ const evaluateBinary = (rt: Runtime, s: RunState, f: Frame, n: TypeScript.Binary
   return chain(evaluate(rt, s, f, n.left), (a, left) => {
     if (logical !== undefined)
       return chain(choose(a, left, logical === "nullish" ? "nullish" : "truth"), (b, selected) => {
+        if (logical === "nullish") testPresence(b, left)
         observe(b, n, "control", [logical === "nullish" ? calc("nullish", left) : truth(left)])
         return (logical === "or" ? !selected : selected) ? evaluate(rt, b, f, n.right) : done(b, left === OPTIONAL_SKIP ? UNDEFINED : left)
       })
     return chain(evaluate(rt, a, f, n.right), (b, right) => {
-      if (symbol !== undefined) return done(b, calc(symbol, left, right))
+      if (symbol !== undefined) {
+        equalityUse(b, symbol, left, right)
+        return done(b, calc(symbol, left, right))
+      }
       if (op === ts.SyntaxKind.CommaToken) return done(b, right)
       gap(b, n, `binary operator ${n.operatorToken.getText()} has no React model`)
       return done(b, opaque(b, n))

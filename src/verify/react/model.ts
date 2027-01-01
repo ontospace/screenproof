@@ -65,7 +65,7 @@ export interface Element {
 }
 
 export type Value =
-  | { readonly kind: "literal"; readonly value: Primitive; readonly slot?: { readonly array: string; readonly cell: number } }
+  | { readonly kind: "literal"; readonly value: Primitive; readonly refSample?: true; readonly slot?: { readonly array: string; readonly cell: number } }
   | Atom
   | Calc
   | FnValue
@@ -187,7 +187,7 @@ export interface RefSlot {
 /** Execution events recorded only for callers that request the source trace. */
 export type RuntimeEvent = { readonly node: TsNode; readonly phase: Phase; readonly transitionOrigin?: TsNode; readonly transitionScope?: TsNode } & (
   | { readonly kind: "call"; readonly target: Value; readonly args: readonly Value[]; readonly frame: Frame; readonly suspension?: RunState }
-  | { readonly kind: "read"; readonly address: string; readonly value: Value }
+  | { readonly kind: "read"; readonly address: string; readonly value: Value; readonly presence?: true }
   | { readonly kind: "write"; readonly address: string; readonly value: Value; readonly before: Value }
   | { readonly kind: "map-entry"; readonly operation: "lookup" | "assign"; readonly receiver: string; readonly key: Value; readonly value: Value; readonly before: Value }
   | { readonly kind: "resume" }
