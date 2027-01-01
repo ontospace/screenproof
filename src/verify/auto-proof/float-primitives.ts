@@ -394,6 +394,14 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
   if (!ts.isPropertyAccessExpression(callee)) return undefined
   const name = callee.name.text
   const base = unwrapExpr(ts, callee.expression)
+  if (m.replayingInput && name === "UTC" && liveBuiltin(m, base, "Date")) {
+    // UTC has no host time zone dependency. Keep omitted parameters
+    // distinct from explicit undefined. Only coerce known primitives.
+    const parts = args.slice(0, 7).map((v) => constOf(toNumber(v)))
+    if (!parts.every((x): x is number => typeof x === "number")) return
+    const [year = NaN, ...rest] = parts
+    return num(Date.UTC(year, ...rest))
+  }
   if (liveBuiltin(m, base, "Array") && name === "isArray") {
     const target = args[0] ?? UNDEF
     const obj = target.kind === "ref" ? s.heap.get(target.id) : undefined
@@ -460,6 +468,7 @@ export const bindKnownGlobals = (m: FloatModel, e: import("typescript").Identifi
   if (symbolCell(m, e) !== undefined && !liveBuiltin(m, e, e.text)) return undefined
   if (e.text === "NaN") return num(NaN)
   if (e.text === "Infinity") return num(Infinity)
+  if (m.replayingInput && liveBuiltin(m, e, "Date")) return value({ kind: "known-object", callable: true })
   if (["Number", "Object", "Reflect", "Array", "Promise", "Map", "Set", "String", "Boolean", "Function"].includes(e.text)) return value({ kind: "known-object", callable: true })
   if (["Math", "console", "JSON", "Reflect"].includes(e.text)) return OBJECT
   return undefined

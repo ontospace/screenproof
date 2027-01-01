@@ -25,7 +25,7 @@ type Payload =
   | { readonly kind: "promise"; readonly id: number }
   | { readonly kind: "regex"; readonly source: string; readonly flags: string }
   | { readonly kind: "iterator"; readonly length: Term; readonly sample: Value; readonly snapshot?: Value }
-  | { readonly kind: "known-object"; readonly callable?: boolean; readonly symbolMethod?: "for" | "keyFor"; readonly defaultHasInstance?: true }
+  | { readonly kind: "known-object"; readonly callable?: boolean; readonly symbolMethod?: "for" | "keyFor"; readonly defaultHasInstance?: true; readonly dateTime?: true }
   | { readonly kind: "opaque"; readonly truth: Term; readonly reason: string }
   | { readonly kind: "nil" }
 
@@ -46,6 +46,7 @@ export type ObjectState = {
   readonly additionalTypes?: readonly TsType[]
   readonly typedArrayLimit?: number
   readonly typedArrayKind?: string
+  readonly dateValue?: number
   enumeration?: import("./float-enumeration").Enumeration
   live?: { id: number; epoch: number }
   readonly isSet?: boolean

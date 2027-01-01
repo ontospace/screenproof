@@ -17,7 +17,7 @@ import { arraySearch } from "./float-array"
 import { iterates, runIteration } from "./float-iteration"
 import { collectionCall, mutationCanContinue } from "./float-collections"
 import { argumentsOf, choosePath, evaluate, readProperty, one, step, type ExprHost } from "./float-expr"
-import { value, cloneFlow, lengthsOf, nullish, OBJECT, truthOf, UNDEF, type ExprFlow, type FlowState, type Frame, type Value } from "./float-model"
+import { value, cloneFlow, lengthsOf, nullish, num, OBJECT, truthOf, UNDEF, type ExprFlow, type FlowState, type Frame, type Value } from "./float-model"
 import { regexMethod } from "./float-regexp"
 import { allocateArray, callPrimitive, isAllocationName, liveBuiltin } from "./float-primitives"
 import { callSymbol, nonNullSymbol, type JsPropertyKey } from "./float-symbols"
@@ -226,6 +226,10 @@ export const lowerCall = (host: ExprHost, node: import("typescript").CallExpress
       if (liveBuiltin(m, expr, "queueMicrotask")) return one(st, promiseCall(m, st, node, "queueMicrotask", undefined, r.values)!)
 
       if (recv !== undefined && method !== undefined) {
+        if (recv.kind === "ref" && target.kind === "known-object" && target.dateTime) {
+          const date = st.heap.get(recv.id)
+          if (date?.dateValue !== undefined && date.epoch === 0) return one(st, num(date.dateValue))
+        }
         if (recv.kind === "ref" && ["indexOf", "lastIndexOf", "includes"].includes(method)) {
           const object = st.heap.get(recv.id)
           if (object?.kind === "array" && object.length) {
