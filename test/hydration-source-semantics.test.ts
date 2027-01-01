@@ -206,7 +206,7 @@ test("candidate discovery skips non-render exports and follows a local JSX-retur
 })
 
 test("replays the reported clock witness through the original TypeScript and JSX semantics", async () => {
-  const ts = await import("typescript")
+  const ts = await import("../src/lang/ts")
   const source = `export function Panel({ show }: { show: boolean }) {
     const read = Date.now
     const list = show ? [read()] : [0]
@@ -217,10 +217,12 @@ test("replays the reported clock witness through the original TypeScript and JSX
   const example = analyzed.findings[0]?.counterexample ?? ""
   const displayed = /SSR "(-?\d+)", CSR "(-?\d+)"/.exec(example)
   expect(displayed).not.toBeNull()
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, jsxFactory: "host", target: ts.ScriptTarget.ES2022 },
-    fileName: "panel.tsx",
-  }).outputText
+  const compiled = await ts.transpileModule(source, "panel.tsx", {
+    module: ts.ModuleKind.CommonJS,
+    jsx: ts.JsxEmit.React,
+    jsxFactory: "host",
+    target: ts.ScriptTarget.ES2022,
+  })
   const run = new Function("exports", "Date", "host", compiled)
   const replay = (time: number): string => {
     const api: { Panel?: (props: { show: boolean }) => string } = {}

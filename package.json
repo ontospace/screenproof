@@ -99,6 +99,7 @@
   ],
   "dependencies": {
     "@eslint-community/regexpp": "4.12.4",
+    "@jridgewell/trace-mapping": "0.3.31",
     "@messageformat/parser": "5.2.0",
     "@ontoapp/bayleaf": "^0.10.1",
     "@prisma/prisma-schema-wasm": "8.1.0-2.59be4fda12412a79eeb9c2ae727b6aa723593323",
@@ -107,23 +108,24 @@
     "content-security-policy-parser": "0.6.0",
     "css-tree": "3.2.1",
     "data-urls": "9.0.1",
+    "ignore": "7.0.19",
     "image-size": "2.4.0",
     "libpg-query": "18.3.0",
     "lightningcss": "1.33.0",
     "lightningcss-wasm": "1.33.0",
     "parse5": "8.1.1",
-    "sass-embedded": "2.3.0",
+    "picomatch": "4.0.7",
     "srcset": "5.0.3",
     "svelte": "5.64.0",
-    "tsrs": "7.1.2",
-    "typescript": "^5.9.0"
+    "tsrs": "7.1.2"
   },
   "peerDependencies": {
     "@anomaly/tear": ">=0.4.0",
     "react": ">=18.0.0",
     "react-native": ">=0.74.0",
     "effect": ">=3.0.0",
-    "eslint": ">=9.0.0"
+    "eslint": ">=9.0.0",
+    "sass-embedded": ">=1.80.0"
   },
   "peerDependenciesMeta": {
     "@anomaly/tear": {
@@ -140,15 +142,21 @@
     },
     "eslint": {
       "optional": true
+    },
+    "sass-embedded": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "@types/css-tree": "^3.2.0",
     "@types/node": "^22.0.0",
+    "@types/picomatch": "4.0.3",
     "lint-staged": "^17.6.0",
     "oxfmt": "0.83.0",
-    "oxlint": "1.98.0"
+    "oxlint": "1.98.0",
+    "sass-embedded": "2.3.0",
+    "tailwindcss": "4.3.5"
   },
   "lint-staged": {
     "*.{json,jsonc,yml,yaml,toml,html}": "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",

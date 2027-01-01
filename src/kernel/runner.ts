@@ -11,6 +11,7 @@ import {
   type TrustBoundaryItem,
   type VerificationReceipt,
 } from "../receipt"
+import type { SourceReader } from "../lang/sources"
 import { createPluginAstSync, type PluginAstFile } from "../plugins/ast"
 import { createAstCache, loadTypeScript, type SharedAstCache, type TsModule } from "../verify/ast-utils"
 import { checkDafnyVacuity, checkSmtVacuity } from "../verify/vacuity"
@@ -19,6 +20,7 @@ import { resolveFindingSeverities } from "./severity"
 import { runPlannedAnalyses } from "./analysis-plan"
 import type { AnalysisInput } from "./analysis"
 import { createOperations } from "./operations"
+import { cachePromise, createSourceAccess, filesIn, ruleApplies, trackSources, unreportedGaps, type ReadSource } from "./project-sources"
 import { resolveConfigRules, validateRuleOptions } from "./define"
 import { requiresSolverReceipt, shouldExecuteRule } from "./options-rules"
 import type { EngineCheckResult, ProjectSnapshot, RuleContext, RuleDiagnostic, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule, SmtCheckOptions } from "./types"
@@ -27,6 +29,8 @@ export interface EngineProviders {
   readonly signal?: AbortSignal
   readonly ast?: (relPath: string, source: string) => unknown
   readonly parseAst?: (relPath: string, source: string) => Promise<PluginAstFile | undefined>
+  /** Parser table behind `ctx.source`. Browsers have none. */
+  readonly source?: SourceReader
   readonly ts?: TsModule
   readonly astCache?: SharedAstCache
   readonly hir?: (relPath: string, source: string) => unknown
@@ -112,7 +116,7 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
       : preloadedTs !== undefined
         ? createPluginAstSync(preloadedTs, rel, src, undefined, sharedTsAstCache)
         : undefined
-    if (parsed !== undefined) parsedAstCache.set(rel, { code: src, file: Promise.resolve(parsed) })
+    if (parsed !== undefined) cachePromise(parsedAstCache, rel, { code: src, file: parsed }, parsed)
     return await parsed
   }
   const runSmt = (smt2: string, opts?: SmtCheckOptions): Promise<Omit<EngineCheckResult, "receipt">> => {
@@ -127,19 +131,26 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
     const existing = smtCache.get(key)
     if (existing !== undefined) return existing
     const next = providers.smtCheck ? providers.smtCheck(smt2, full) : Promise.resolve({ status: "unavailable" as const, reason: "solver-unavailable" })
-    smtCache.set(key, next)
+    cachePromise(smtCache, key, next, next)
     return next
   }
   const memo = <T>(key: string, compute: () => T): T => {
     if (memoCache.has(key)) return memoCache.get(key) as T
     const value = compute()
-    memoCache.set(key, value)
+    if (value instanceof Promise) cachePromise<string, unknown>(memoCache, key, value, value)
+    else memoCache.set(key, value)
     return value
   }
+  const hasParseAst = providers.parseAst !== undefined || preloadedTs !== undefined
   return {
+    source: createSourceAccess(project, {
+      ...(providers.source ? { read: providers.source } : {}),
+      ...(hasParseAst ? { parseAst } : {}),
+      ...(providers.signal ? { signal: providers.signal } : {}),
+    }),
     ast: (r: string) => readCached(astCache, r, providers.ast),
     parseAst,
-    hasParseAst: providers.parseAst !== undefined || preloadedTs !== undefined,
+    hasParseAst,
     hir: (r: string) => readCached(hirCache, r, providers.hir),
     viewIr: (r: string) => readCached(viewCache, r, providers.viewIr),
     runSmt,
@@ -167,7 +178,8 @@ const buildRuleContext = (
   config: ScreenproofConfig,
   providers: EngineProviders,
   cache: ReturnType<typeof createContextCache>,
-  tracker: RuleTracker
+  tracker: RuleTracker,
+  source: ReadSource
 ): RuleContext => {
   const timeoutMs = config.engines?.smtTimeoutMs
   const maxStates = config.engines?.maxStates ?? DEFAULT_MAX_STATES
@@ -235,6 +247,8 @@ const buildRuleContext = (
           },
         }
       : {}),
+    source,
+    files: (query) => filesIn(project.files, query?.languages ?? rule.languages),
     hir: (rel) => readIr("hir", rel, cache.hir),
     viewIr: (rel) => readIr("view-ir", rel, cache.viewIr),
     smt: {
@@ -377,7 +391,7 @@ export const runRules = async (input: {
   const models: ProjectSnapshot = { ...input.project, files: input.project.files.filter((path) => /\.json$/i.test(path)), frameworks: [], capabilities: {} }
   const projectFor = (id: string) => (input.coveredSourceRuleIds?.has(id) || grouped.coveredRuleIds.has(id) ? models : input.project)
   const needsTs =
-    providers.parseAst === undefined && plans.some((p) => shouldExecuteRule(severityCode(p.severity), p.rule.appliesTo(projectFor(p.rule.id))) && p.rule.needs.includes("ast"))
+    providers.parseAst === undefined && plans.some((p) => shouldExecuteRule(severityCode(p.severity), ruleApplies(p.rule, projectFor(p.rule.id))) && p.rule.needs.includes("ast"))
   const preloadedTs = needsTs ? await loadTypeScript(providers.ts) : providers.ts
   const cache = createContextCache(input.project, providers, input.config.engines?.smtTimeoutMs, preloadedTs)
   const findings: ReceiptFinding[] = [...grouped.findings]
@@ -385,7 +399,7 @@ export const runRules = async (input: {
   const trustBoundary: TrustBoundaryItem[] = [...grouped.trustBoundary]
   for (const plan of plans) {
     const project = plan.rule.explicitModels ? models : projectFor(plan.rule.id)
-    if (!shouldExecuteRule(severityCode(plan.severity), plan.rule.appliesTo(project))) continue
+    if (!shouldExecuteRule(severityCode(plan.severity), ruleApplies(plan.rule, project))) continue
     const optErrors = validateRuleOptions(plan.rule.optionsSchema, plan.options)
     if (optErrors.length > 0) {
       findings.push({ severity: "error", code: `${plan.rule.id}/invalid-options`, location: "screenproof.config", message: optErrors.join("; ") })
@@ -393,9 +407,13 @@ export const runRules = async (input: {
     }
     if (plan.rule.analysis && !plan.rule.explicitModels) continue
     const tracker: RuleTracker = { checkedCount: 0, mintedReceipts: [], solverUnavailable: false, obligations: { total: 0, verified: 0, incomplete: 0, reasons: new Set() } }
-    const ctx = buildRuleContext(plan.rule, project, input.config, providers, cache, tracker)
+    const tracked = trackSources(cache.source)
+    const ctx = buildRuleContext(plan.rule, project, input.config, providers, cache, tracker, tracked.source)
     const diags = await plan.rule.run(ctx, plan.options)
-    if (diags.length === 0) {
+    for (const item of tracked.boundaries.values()) if (!trustBoundary.some(({ surface }) => surface === item.surface)) trustBoundary.push(item)
+    const gaps = unreportedGaps(tracked.gaps.values(), diags)
+    for (const { location, message } of gaps) findings.push({ code: plan.rule.id, location, message, severity: "inconclusive", level: "unverified" })
+    if (diags.length === 0 && gaps.length === 0) {
       recordPassingRuleClaim(plan.rule, tracker, trustBoundary, proved)
     } else {
       for (const d of diags) findings.push(enforceProofReceipt(plan.rule, d, trustBoundary, tracker.mintedReceipts))

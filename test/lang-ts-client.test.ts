@@ -202,3 +202,13 @@ test("the global undefined has an empty declaration list", async () => {
   const symbol = await program.checker.getSymbolAtLocation((program.getSourceFile("/a.ts")!.statements[0] as ast.ExpressionStatement).expression)
   expect(symbol?.declarations).toEqual([])
 })
+
+test("a request runs again on a new server when the server is lost", async () => {
+  const { api } = await compilerApi()
+  const server = (api as unknown as { client: { process: { kill: (signal: string) => void } } }).client.process
+  const parsed = parseSource("/lost.ts", "export const a = 1")
+  server.kill("SIGKILL")
+  expect((await parsed).statements).toHaveLength(1)
+  const program = await createProgram([{ path: "/b.ts", code: "export const b = 1" }], options)
+  expect(program.getSourceFile("/b.ts")?.statements).toHaveLength(1)
+})

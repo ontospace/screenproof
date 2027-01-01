@@ -112,7 +112,7 @@ export default defineConfig({
       rules: { "no-console": "off", "max-lines": "off" },
     },
     {
-      files: ["examples/**/*.{ts,tsx,vue,svelte}"],
+      files: ["examples/**/*.{ts,tsx,js,jsx,mjs,cjs,vue,svelte}"],
       env: { browser: true, node: true },
       rules: { "func-style": "off", "no-console": "off" },
     },

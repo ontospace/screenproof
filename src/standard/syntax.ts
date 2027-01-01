@@ -1,4 +1,5 @@
-import { syntaxErrorsOf } from "../lang/ts"
+import { analysisFailure } from "../kernel/analysis-isolation"
+import { CompilerLostError, syntaxErrorsOf } from "../lang/ts"
 import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
 import type { ReceiptFinding } from "../receipt"
 import { getCachedAst, loadTypeScript } from "../verify/ast-utils"
@@ -93,7 +94,15 @@ const syntaxPass = async (input: AnalysisInput): Promise<AnalysisReport> => {
 }
 
 export const syntax = Object.assign(batch("syntax", definitions, "syntax", syntaxPass), {
-  inspect: async (input: Omit<AnalysisInput, "enabledRuleIds"> & { readonly enabledRuleIds?: ReadonlySet<string> }) =>
-    syntaxPass({ ...input, enabledRuleIds: input.enabledRuleIds ?? new Set(definitions.map(({ id }) => id)) }),
+  inspect: async (input: Omit<AnalysisInput, "enabledRuleIds"> & { readonly enabledRuleIds?: ReadonlySet<string> }): Promise<AnalysisReport> => {
+    const enabledRuleIds = input.enabledRuleIds ?? new Set(definitions.map(({ id }) => id))
+    try {
+      return await syntaxPass({ ...input, enabledRuleIds })
+    } catch (error) {
+      if (!(error instanceof CompilerLostError)) throw error
+      const lost = definitions.filter(({ id }) => enabledRuleIds.has(id)).map(({ id }) => analysisFailure(id, input.project.rootDir, error))
+      return { findings: lost, proved: [], trustBoundary: [], coveredRuleIds: new Set() }
+    }
+  },
   inspectAssets: auditBundleSecurity,
 })

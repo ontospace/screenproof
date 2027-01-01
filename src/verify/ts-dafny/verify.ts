@@ -1,4 +1,4 @@
-import { syntaxErrorsOf } from "../../lang/ts"
+import { CompilerLostError, syntaxErrorsOf } from "../../lang/ts"
 import { filterAsync } from "../../lang/ts/async"
 import { verifyGuardedIntegers } from "./guarded-integers"
 import { proveArrayCoverage } from "./slot-domain"
@@ -57,6 +57,15 @@ const syntaxFindings = (ts: TsModule, source: TsSourceFile): readonly ContractFi
 /** Compile and verify a single TypeScript module's contracts against Bayleaf in one batched call. */
 export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerifyOptions = {}): Promise<TsDafnyVerifyResult> => {
   const startedAt = Date.now()
+  try {
+    return await verifyModule(code, opts, startedAt)
+  } catch (error) {
+    if (!(error instanceof CompilerLostError)) throw error
+    return makeEmptyResult(opts.filePath ?? "module.ts", "unavailable", startedAt, error.message)
+  }
+}
+
+const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt: number): Promise<TsDafnyVerifyResult> => {
   const filePath = opts.filePath ?? "module.ts"
   const ts = await loadTypeScript(opts.ts)
   if (ts === undefined) return makeEmptyResult(filePath, "unavailable", startedAt, "typescript peer dependency is unavailable")

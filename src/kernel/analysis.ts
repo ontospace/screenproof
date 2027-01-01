@@ -1,4 +1,5 @@
 import { recoverAnalysis } from "./analysis-isolation"
+import { inheritLanguages, ruleApplies } from "./project-sources"
 import type { RuleContext, ProjectSnapshot, ScreenproofPlugin, ScreenproofRule } from "./types"
 import { checkAnalysisEvidence, compilerAnalysis, isCompilerAnalysis } from "./analysis-evidence"
 import { receiptCursor, scopedClaims, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"
@@ -50,7 +51,7 @@ export interface Analysis {
   readonly run: (ctx: AnalysisInput) => Promise<AnalysisReport>
 }
 export type AnalysisRule = Omit<ScreenproofRule, "run" | "analysis" | "appliesTo"> & { readonly appliesTo?: ScreenproofRule["appliesTo"] }
-export interface AnalysisDefinition extends Analysis {
+export interface AnalysisDefinition extends Analysis, Pick<ScreenproofPlugin, "languages" | "extensions"> {
   readonly name: string
   readonly version: string
   readonly rules: readonly AnalysisRule[]
@@ -96,7 +97,8 @@ export const defineAnalysisPlugin = (definition: AnalysisDefinition): Screenproo
     appliesTo: rule.appliesTo ?? applicable,
     ...sourceHandler(analysis),
   }))
-  return { name: definition.name, version: definition.version, rules }
+  const { name, version, languages, extensions } = definition
+  return inheritLanguages({ name, version, rules, ...(languages ? { languages } : {}), ...(extensions ? { extensions } : {}) })
 }
 
 /** Internal hosts use the in-tree compiler's domain-specific evidence. */
@@ -132,7 +134,7 @@ export const runAnalyses = async (rules: readonly ScreenproofRule[], input: Anal
   const groups = new Map<Analysis, Set<string>>()
   for (const rule of rules) {
     const analysis = rule.analysis
-    if (!analysis || (phase && analysis.phase !== phase) || !isSelected(rule.id, input.enabledRuleIds) || !rule.appliesTo(input.project)) continue
+    if (!analysis || (phase && analysis.phase !== phase) || !isSelected(rule.id, input.enabledRuleIds) || !ruleApplies(rule, input.project)) continue
     const ids = groups.get(analysis) ?? new Set<string>()
     ids.add(rule.id)
     groups.set(analysis, ids)

@@ -5,6 +5,16 @@ import { runRules, type EngineProviders } from "../kernel/runner"
 import type { ProjectSnapshot, ScreenproofConfig, ScreenproofPlugin } from "../kernel/types"
 import type { VerificationReceipt } from "../receipt"
 import { createVerifyProviders, type VerifyProvidersOptions } from "../verify/core"
+import { readSource } from "../lang/sources"
+
+export { readSource }
+export type { ProjectSource, PrismaSchema, SourceIssue, SourceModels, SourceOf, SourceReader, SourceRequest, SourceResult, UnavailableSource } from "../lang/sources"
+export { languageOf, languages, type LanguageDefinition, type LanguageId } from "../lang/registry"
+export type { FileQuery, ListFiles, ReadSource } from "../kernel/project-sources"
+/** Read stylesheet text from another place, such as a style block. */
+export { parseStylesheets } from "../extract/css/syntax"
+export { componentValues, cssText, cssWords, isIdent, isSymbol, matchingEnd, splitCss, trimCss, type CssToken } from "../lang/css/tokens"
+export type { CssSelector, Declaration, StyleRule, Stylesheets } from "../lang/css/model"
 
 export { defineConfig, definePlugin, defineRule } from "../kernel/define"
 export type { RuleContext, RuleDiagnostic, ScreenproofPlugin, ScreenproofRule, ScreenproofConfig, ProjectSnapshot, EngineNeed, OptionSchema } from "../kernel/types"
@@ -68,7 +78,7 @@ export const runPlugin = async (
     target: options.target ?? project.rootDir,
     config: options.config ?? { extends: ["all"] },
     builtInPlugins: Array.isArray(plugin) ? plugin : [plugin as ScreenproofPlugin],
-    providers: options.providers ?? createVerifyProviders({ ...options, cache }),
+    providers: options.providers ?? { source: readSource, ...createVerifyProviders({ ...options, cache }) },
   })
 }
 

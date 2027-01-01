@@ -43,6 +43,15 @@ interface ClientInternals {
   readonly process?: Refable & { readonly stdin?: Refable | null; readonly stdout?: Refable | null }
 }
 
+/** The compiler process ended during a request. The request has no answer, so no result can rest on it. */
+export class CompilerLostError extends Error {
+  override readonly name = "CompilerLostError"
+}
+
+// A write to a stopped server can fail before the client sees that the server closed the connection.
+const stopped = new WeakSet<ClientInternals>()
+const hasStopped = (client: ClientInternals): boolean => client.failure !== undefined || stopped.has(client)
+
 /** The server must not keep an idle host alive, and the host must not exit while a request is pending. */
 export const holdHostWhilePending = (api: API): void => {
   const { client } = api as unknown as { readonly client: ClientInternals }
@@ -56,6 +65,10 @@ export const holdHostWhilePending = (api: API): void => {
       if (pending++ === 0) each("ref")
       try {
         return await send.apply(client, [...args])
+      } catch (error) {
+        if ((error as { readonly code?: unknown } | undefined)?.code === "EPIPE") stopped.add(client)
+        if (!hasStopped(client)) throw error
+        throw new CompilerLostError(`The TypeScript compiler stopped. ${client.failure?.message ?? String(error)}`, { cause: error })
       } finally {
         if (--pending === 0) each("unref")
       }
@@ -78,7 +91,7 @@ const load = async (): Promise<Loaded> => {
   return { api, createFileSystem }
 }
 
-const isLost = ({ api }: Loaded): boolean => (api as unknown as { readonly client: ClientInternals }).client.failure !== undefined
+const isLost = ({ api }: Loaded): boolean => hasStopped((api as unknown as { readonly client: ClientInternals }).client)
 
 /** Start the server on first use. After a failed start or a lost server, the next call starts a new one. */
 export const compilerApi = async (): Promise<Loaded> => {
@@ -89,6 +102,17 @@ export const compilerApi = async (): Promise<Loaded> => {
     throw error
   })
   return loaded
+}
+
+/** Run a request that holds all its inputs. When the server is lost during the request, run it once more on a new server. */
+const onServer = async <T>(request: (server: Loaded) => Promise<T>): Promise<T> => {
+  const server = await compilerApi()
+  try {
+    return await request(server)
+  } catch (error) {
+    if (!(error instanceof CompilerLostError)) throw error
+    return await request(await compilerApi())
+  }
 }
 
 /** Start the compiler and give its package version. */
@@ -106,12 +130,9 @@ export const closeCompiler = async (): Promise<void> => {
 /** TypeScript 7 switches `strict` on by default. Callers name the checks that they want. */
 const withOldDefaults = (options: CompilerOptions): CompilerOptions => ({ strict: false, ...options })
 
-/** JavaScript that the compiler emits for one file, without type checks. */
 /** Emit JavaScript. A file without imports or exports starts with a `"use strict"` directive. */
-export const transpileModule = async (code: string, fileName: string, compilerOptions: CompilerOptions): Promise<string> => {
-  const { api } = await compilerApi()
-  return (await api.transpileModule(code, { fileName, compilerOptions: withOldDefaults(compilerOptions) })).outputText
-}
+export const transpileModule = async (code: string, fileName: string, compilerOptions: CompilerOptions): Promise<string> =>
+  onServer(async ({ api }) => (await api.transpileModule(code, { fileName, compilerOptions: withOldDefaults(compilerOptions) })).outputText)
 
 // The server reads the language from the extension and shares one tree between equal
 // inputs. Two projects can hold equal files with different meanings, so each batch gets a
@@ -152,8 +173,13 @@ interface Opened {
   readonly errors: readonly Diagnostic[]
 }
 
-const open = async (root: string, sources: readonly SourceInput[], compilerOptions: CompilerOptions, options?: CreateProgramOptions): Promise<Opened> => {
-  const { api, createFileSystem } = await compilerApi()
+const open = async (
+  { api, createFileSystem }: Loaded,
+  root: string,
+  sources: readonly SourceInput[],
+  compilerOptions: CompilerOptions,
+  options?: CreateProgramOptions
+): Promise<Opened> => {
   const snapshot = await api.createSnapshot({
     fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(root, path, as), code] as const)),
     createPrograms: [
@@ -184,7 +210,8 @@ const open = async (root: string, sources: readonly SourceInput[], compilerOptio
     for (const error of errors) if (error.fileName !== undefined) rename(error, text(error.fileName))
     return { snapshot, program, files: byPath, errors }
   } catch (error) {
-    await snapshot.dispose()
+    // After a lost server this fails too, and the first error is the useful one.
+    await snapshot.dispose().catch(() => undefined)
     throw error
   }
 }
@@ -192,9 +219,11 @@ const open = async (root: string, sources: readonly SourceInput[], compilerOptio
 /** Parse many files with one request. The trees stay valid after the snapshot is released. */
 export const parseSources = async (sources: readonly SourceInput[]): Promise<ReadonlyMap<string, ast.SourceFile>> => {
   if (sources.length === 0) return new Map()
-  const opened = await open(newRoot(), sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
-  await opened.snapshot.dispose()
-  return opened.files
+  return await onServer(async (server) => {
+    const opened = await open(server, newRoot(), sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
+    await opened.snapshot.dispose()
+    return opened.files
+  })
 }
 
 /** Parse one file. The extension of `path` selects the language, and `as` selects it for code from another file type. */
@@ -206,14 +235,16 @@ const abandoned = new FinalizationRegistry<Snapshot>((snapshot) => {
 })
 
 /** Create a type-checked program from in-memory files. `edges` replaces resolution when it is present. */
-export const createProgram = async (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
-  const { api } = await compilerApi()
+export const createProgram = (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> =>
+  onServer((server) => programOn(server, sources, options, edges))
+
+const programOn = async (server: Loaded, sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
   const root = newRoot()
   const text = callerText(root)
   const resolver =
     edges === undefined
       ? undefined
-      : await api.createModuleResolver(options, {
+      : await server.api.createModuleResolver(options, {
           moduleResolutions: {
             fallback: "unresolved",
             entries: [...new Map(edges.map((edge) => [`${edge.directory}\0${edge.specifier}`, edge])).values()].map(({ directory, specifier, target }) => ({
@@ -224,7 +255,7 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
           },
         })
   try {
-    const opened = await open(root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
+    const opened = await open(server, root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
     const project = opened.program.getProject()
     const checker = new TypeChecker(project.checker, project, opened.files, text)
     abandoned.register(checker, opened.snapshot)
@@ -241,6 +272,6 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
       dispose: () => opened.snapshot.dispose(),
     }
   } finally {
-    await resolver?.dispose()
+    await resolver?.dispose().catch(() => undefined)
   }
 }

@@ -1,7 +1,9 @@
 // Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
 import type { Analysis } from "./analysis"
 import type { ProofOperations } from "./operations"
+import type { LanguageId } from "../lang/registry"
 import type { PluginAstFile } from "../plugins/ast"
+import type { ListFiles, ReadSource } from "./project-sources"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 
 export type ProjectMode = "auto" | "app" | "library"
@@ -88,6 +90,13 @@ export interface RuleContext {
   readonly ast: (relPath: string) => unknown
   /** Parse a project source file into a cached TypeScript AST with ergonomic query helpers. */
   readonly parseAst?: (relPath: string) => Promise<PluginAstFile | undefined>
+  /**
+   * Parse a project file with the parser of its language. Switch on `source.language` to narrow the result.
+   * The runner reports each part that the parser could not read as inconclusive, and then the rule is not proved.
+   */
+  readonly source: ReadSource
+  /** List project files by language. The default is the `languages` list of the rule, and then every project file. */
+  readonly files: ListFiles
   readonly hir: (relPath: string) => unknown
   readonly viewIr: (relPath: string) => unknown
   readonly smt: {
@@ -134,6 +143,11 @@ export interface ScreenproofRule<TOptions = Readonly<Record<string, unknown>>> {
   readonly trustBoundary: string
   readonly needs: readonly EngineNeed[]
   readonly optionsSchema?: OptionSchema
+  /**
+   * Languages that the rule reads. The runner calls the rule once when the project has a file in at least one of them.
+   * `ctx.files()` lists all matching files. Without this field, only `appliesTo` decides.
+   */
+  readonly languages?: readonly LanguageId[]
   readonly appliesTo: (project: ProjectSnapshot) => boolean
   readonly run: (ctx: RuleContext, options: TOptions) => Promise<readonly RuleDiagnostic[]> | readonly RuleDiagnostic[]
 }
@@ -141,6 +155,10 @@ export interface ScreenproofRule<TOptions = Readonly<Record<string, unknown>>> {
 export interface ScreenproofPlugin {
   readonly name: string
   readonly version: string
+  /** Default `languages` for the rules of this plugin. */
+  readonly languages?: readonly LanguageId[]
+  /** More file extensions for the project scan, such as ".graphql". The extensions of `languages` are always included. */
+  readonly extensions?: readonly string[]
   readonly rules: readonly ScreenproofRule[]
 }
 
@@ -167,6 +185,8 @@ export interface FrameworkRuleSpec {
   readonly preset?: PresetName
   readonly fixable?: boolean
   readonly docsUrl?: string
+  /** Languages that the rule reads. The default is the list of its plugin. */
+  readonly languages?: readonly LanguageId[]
   readonly deprecated?: boolean | string
 }
 
@@ -174,6 +194,7 @@ export interface FrameworkRuleSpec {
 export interface FrameworkPluginConfigEntry {
   readonly apiVersion?: 1
   readonly version?: string
+  readonly languages?: readonly LanguageId[]
   readonly extensions?: readonly string[]
   readonly id: string
   readonly displayName: string

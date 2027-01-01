@@ -36,6 +36,15 @@ export interface SourceProject extends DataflowProgram {
   readonly issues: readonly { readonly path: string; readonly reason: string }[]
 }
 
+const cacheNode = <K extends object, V>(cache: WeakMap<K, Promise<V>>, key: K, compute: () => Promise<V>): Promise<V> => {
+  const hit = cache.get(key)
+  if (hit) return hit
+  const pending = compute()
+  cache.set(key, pending)
+  pending.catch(() => cache.delete(key))
+  return pending
+}
+
 export const isSourcePath = (path: string): boolean => /\.[cm]?[tj]sx?$/i.test(path) && !/\.d\.[cm]?ts$/i.test(path)
 
 /** A shared in-memory compiler program. Uses the supplied snapshot and a
@@ -95,7 +104,7 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
     return out
   }
   let all: Promise<readonly SourceCall[]> | undefined
-  const flowCache = new WeakMap<ts.FunctionLikeDeclaration, FunctionFlow>()
+  const flowCache = new WeakMap<ts.FunctionLikeDeclaration, Promise<FunctionFlow>>()
   const hirCache = new WeakMap<ts.SourceFile, Promise<HirModule>>()
   return {
     ...p,
@@ -105,23 +114,18 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
     issues,
     integer: async (e) => await lowerInteger(p, e),
     calls: async (target) => {
-      const found = await (all ??= indexCalls())
+      if (all === undefined) {
+        all = indexCalls()
+        all.catch(() => (all = undefined))
+      }
+      const found = await all
       return target ? found.filter((c) => c.binding?.from === target.from && c.binding.name === target.name) : found
     },
-    flow: async (fn) => {
-      const hit = flowCache.get(fn)
-      if (hit) return hit
-      const graph = await buildCfg(p, fn)
-      const flow = { graph, loops: findLoops(graph), facts: await runDataflow(p, graph) }
-      flowCache.set(fn, flow)
-      return flow
-    },
-    hir: async (file) => {
-      const hit = hirCache.get(file.sourceFile)
-      if (hit) return hit
-      const result = lowerTypeScriptToHir(file.code, file.path, file.sourceFile)
-      hirCache.set(file.sourceFile, result)
-      return result
-    },
+    flow: (fn) =>
+      cacheNode(flowCache, fn, async () => {
+        const graph = await buildCfg(p, fn)
+        return { graph, loops: findLoops(graph), facts: await runDataflow(p, graph) }
+      }),
+    hir: (file) => cacheNode(hirCache, file.sourceFile, async () => await lowerTypeScriptToHir(file.code, file.path, file.sourceFile)),
   }
 }

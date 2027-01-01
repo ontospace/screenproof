@@ -3,7 +3,7 @@ import { watch, type FSWatcher } from "node:fs"
 import { EXIT_CANCELLED } from "./cli-args"
 
 const IGNORED_PATH_RE = /(?:^|[/\\])(?:\.git|node_modules|dist|\.screenproof-cache|\.cache|coverage|\.next|build|out)(?:[/\\]|$)/
-const WATCH_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|json|jsonc)$/i
+const WATCH_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|s[ac]ss|html?|json|jsonc)$/i
 const DEFAULT_DEBOUNCE_MS = 180
 
 export interface WatchLoopOptions {

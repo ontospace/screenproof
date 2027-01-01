@@ -91,7 +91,8 @@ describe("compiler-backed authoring API", () => {
       ...target(`attempt({baseMs:4});
        const opts={baseMs:0}; opts.baseMs=5; attempt(opts)
        const dynamic=unknown(); attempt({baseMs:dynamic})
-       attempt({baseMs:0.1}); attempt({baseMs:9007199254740991+1-1})
+       attempt({baseMs:0.1})
+       attempt({baseMs:9007199254740991+1-1})
        attempt({baseMs:0,...dynamic})
        const obj = {baseMs:0}; send(obj); attempt(obj)
       `),

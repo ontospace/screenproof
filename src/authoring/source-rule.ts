@@ -30,7 +30,9 @@ export type SourceContext<E extends SourceEngine> = SourceBase &
       ? SolverChecks & { readonly dafny: (at: Site, program: string, message?: string) => void }
       : ModelChecks)
 export interface SourceRuleInput<E extends SourceEngine, Options>
-  extends Pick<ScreenproofRule, "id" | "title" | "trustBoundary" | "optionsSchema">, Partial<Pick<ScreenproofRule, "category" | "preset" | "defaultSeverity" | "appliesTo">> {
+  extends
+    Pick<ScreenproofRule, "id" | "title" | "trustBoundary" | "optionsSchema">,
+    Partial<Pick<ScreenproofRule, "category" | "preset" | "defaultSeverity" | "languages" | "appliesTo">> {
   readonly engine: E
   readonly check: (source: SourceContext<E>, options: Options) => Promise<void | Promise<void>>
 }
@@ -133,6 +135,7 @@ export const defineSourceRule = <E extends SourceEngine, Options = Readonly<Reco
     defaultSeverity: input.defaultSeverity ?? "error",
     needs: ["ast", input.engine === "z3" ? "smt" : input.engine],
     ...(input.optionsSchema ? { optionsSchema: input.optionsSchema } : {}),
+    ...(input.languages ? { languages: input.languages } : {}),
     appliesTo: input.appliesTo ?? ((project) => project.files.some(isSourcePath)),
     run: async (context, options) => checkSource(context, input, options),
   })

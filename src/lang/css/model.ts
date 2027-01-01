@@ -70,10 +70,16 @@ export interface KeyframesRule extends CssSite, CssContext {
   readonly order: number
 }
 
+/** One @property rule. Without an initial value the property starts as the guaranteed-invalid value. */
+export interface RegisteredProperty {
+  readonly inherits: boolean
+  readonly initial?: readonly CssToken[]
+}
+
 export interface Stylesheets {
   readonly rules: readonly StyleRule[]
   readonly keyframes: readonly KeyframesRule[]
   readonly issues: readonly (CssSite & { readonly message: string })[]
-  readonly registeredProperties: ReadonlySet<string>
+  readonly registeredProperties: ReadonlyMap<string, RegisteredProperty>
   readonly fonts?: readonly FontFaceRule[]
 }

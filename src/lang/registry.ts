@@ -1,13 +1,11 @@
 // Language registry. Every source language maps its file extensions to one existing parser behind a lazy adapter.
-
-/** Languages with a registered front end. */
-export type LanguageId = "ts" | "js" | "css" | "scss" | "sass" | "html" | "vue" | "svelte" | "prisma" | "sql"
+// This module is plain data, so browser entries can import it. The adapters are in ./sources.ts.
 
 /** What a parsed model of a language can answer. */
 export type LanguageCapability = "syntax" | "types" | "cascade" | "schema" | "embedded"
 
-export interface LanguageDefinition {
-  readonly id: LanguageId
+interface LanguageEntry {
+  readonly id: string
   readonly displayName: string
   /** Lowercase extensions with the leading dot. */
   readonly extensions: readonly string[]
@@ -16,7 +14,8 @@ export interface LanguageDefinition {
   readonly parser: string
 }
 
-const DEFINITIONS: readonly LanguageDefinition[] = [
+/** To add a language, add one entry. Discovery, `languages`, `ctx.files` and the plugin fixtures then accept it. */
+const DEFINITIONS = [
   { id: "ts", displayName: "TypeScript", extensions: [".ts", ".tsx", ".mts", ".cts"], capabilities: ["syntax", "types"], parser: "tsrs" },
   { id: "js", displayName: "JavaScript", extensions: [".js", ".jsx", ".mjs", ".cjs"], capabilities: ["syntax", "types"], parser: "tsrs" },
   { id: "css", displayName: "CSS", extensions: [".css"], capabilities: ["syntax", "cascade"], parser: "lightningcss" },
@@ -27,21 +26,34 @@ const DEFINITIONS: readonly LanguageDefinition[] = [
   { id: "svelte", displayName: "Svelte SFC", extensions: [".svelte"], capabilities: ["syntax", "embedded"], parser: "svelte/compiler" },
   { id: "prisma", displayName: "Prisma schema", extensions: [".prisma"], capabilities: ["syntax", "schema"], parser: "@prisma/prisma-schema-wasm" },
   { id: "sql", displayName: "SQL", extensions: [".sql"], capabilities: ["syntax"], parser: "libpg-query" },
-]
+] as const satisfies readonly LanguageEntry[]
 
-const byId: ReadonlyMap<LanguageId, LanguageDefinition> = new Map(DEFINITIONS.map((definition) => [definition.id, definition]))
+/** Languages in the registry. */
+export type LanguageId = (typeof DEFINITIONS)[number]["id"]
+
+export interface LanguageDefinition extends LanguageEntry {
+  readonly id: LanguageId
+}
+
+const definitions: readonly LanguageDefinition[] = DEFINITIONS
+const byId: ReadonlyMap<string, LanguageDefinition> = new Map(definitions.map((definition) => [definition.id, definition]))
 const byExtension: ReadonlyMap<string, LanguageDefinition> = new Map(
-  DEFINITIONS.flatMap((definition) => definition.extensions.map((extension) => [extension, definition] as const))
+  definitions.flatMap((definition) => definition.extensions.map((extension) => [extension, definition] as const))
 )
 
 /** Every registered language, in a stable order. */
-export const languages = (): readonly LanguageDefinition[] => DEFINITIONS
+export const languages = (): readonly LanguageDefinition[] => definitions
 
 export const languageById = (id: LanguageId): LanguageDefinition => byId.get(id)!
 
-/** The language that owns a project path, or undefined when no front end reads it. */
-export const languageOf = (path: string): LanguageDefinition | undefined => {
+export const isLanguageId = (id: string): id is LanguageId => byId.has(id)
+
+/** Lowercase final extension of a path with its dot, or an empty string. */
+export const extensionOf = (path: string): string => {
   const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1)
   const dot = name.lastIndexOf(".")
-  return dot < 0 ? undefined : byExtension.get(name.slice(dot).toLowerCase())
+  return dot < 0 ? "" : name.slice(dot).toLowerCase()
 }
+
+/** The language that owns a project path, or undefined when no front end reads it. */
+export const languageOf = (path: string): LanguageDefinition | undefined => byExtension.get(extensionOf(path))

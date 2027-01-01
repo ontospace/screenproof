@@ -59,6 +59,7 @@ export {
   unregisterFrameworkPlugin,
 } from "./registry"
 export type {
+  FrameworkAuthorContext,
   FrameworkKernelSpec,
   FrameworkPhase,
   FrameworkPlugin,

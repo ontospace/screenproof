@@ -1,4 +1,5 @@
 // Unified verification CLI commands (check, prove) with step opt-outs, auto-fuzz, optional crawl, autofix, baselines, and VC cache.
+import { scanExtensions } from "../kernel/project-sources"
 import { existsSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import type { CrawlReport, GeometryReport, LaunchedEngineKind } from "../browser/index"
@@ -237,37 +238,41 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
 
   const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
   try {
-    const ignorePatterns = loaded.config.ignore ?? []
-    const scan = scanProjectFiles(absTarget, {
-      ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
-      ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
-      ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
-      signal: deadline.signal,
-    })
-    if (callerSignal.aborted) {
-      process.stderr.write("Cancelled.\n")
-      return EXIT_CANCELLED
-    }
-    const features = detectProjectFeatures(scan.rootDir, scan.files)
-    const snapshot = buildProjectSnapshot(scan, features)
-    const vcCache = sharedVcCache ?? resolveCache(cli, scan.rootDir)
-    const scoped = scopeFiles(cli, scan.rootDir)
-    if (!scoped.ok) {
-      process.stderr.write(scoped.error)
-      return EXIT_USAGE
-    }
-    const { onlyFiles, label: scopeLabel } = scoped
-    const sources = new Map<string, string>()
-    if (cli.fix)
-      for (const file of scan.files) {
-        if (onlyFiles !== undefined && !onlyFiles.has(file)) continue
-        const source = snapshot.readFile(file)
-        if (source !== undefined) sources.set(file, source)
-      }
-    const resolvedMachines = cli.machines.map((m) => (existsSync(resolve(scan.rootDir, m)) ? m : resolve(process.cwd(), m)))
-    const baseSkips = resolveSkipFlags(cli)
-    const discovered = await activateDiscoveredPlugins(scan.rootDir, resolveEffectiveConfig(loaded.config, cli.profile))
+    const discovered = await activateDiscoveredPlugins(resolveTargetDir(absTarget, isSingleFile), resolveEffectiveConfig(loaded.config, cli.profile))
     try {
+      const ignorePatterns = loaded.config.ignore ?? []
+      const scan = scanProjectFiles(absTarget, {
+        ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
+        ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
+        ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
+        signal: deadline.signal,
+        extensions: scanExtensions(
+          discovered.config,
+          getFrameworkPlugins().filter((p) => !BUILTIN_FRAMEWORK_PLUGINS.includes(p))
+        ),
+      })
+      if (callerSignal.aborted) {
+        process.stderr.write("Cancelled.\n")
+        return EXIT_CANCELLED
+      }
+      const features = detectProjectFeatures(scan.rootDir, scan.files)
+      const snapshot = buildProjectSnapshot(scan, features)
+      const vcCache = sharedVcCache ?? resolveCache(cli, scan.rootDir)
+      const scoped = scopeFiles(cli, scan.rootDir)
+      if (!scoped.ok) {
+        process.stderr.write(scoped.error)
+        return EXIT_USAGE
+      }
+      const { onlyFiles, label: scopeLabel } = scoped
+      const sources = new Map<string, string>()
+      if (cli.fix)
+        for (const file of scan.files) {
+          if (onlyFiles !== undefined && !onlyFiles.has(file)) continue
+          const source = snapshot.readFile(file)
+          if (source !== undefined) sources.set(file, source)
+        }
+      const resolvedMachines = cli.machines.map((m) => (existsSync(resolve(scan.rootDir, m)) ? m : resolve(process.cwd(), m)))
+      const baseSkips = resolveSkipFlags(cli)
       const effectiveConfig = discovered.config
       const ruleSelection = resolveRuleSelection(cli.rules, effectiveConfig)
       if (!ruleSelection.ok) {

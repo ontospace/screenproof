@@ -1,0 +1,3 @@
+.dialog {
+  width: clamp(280px, 50%, 90vw);
+}

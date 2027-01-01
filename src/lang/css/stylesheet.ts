@@ -12,6 +12,7 @@ import type {
   CssSource,
   Declaration,
   FontFaceRule,
+  RegisteredProperty,
   KeyframesRule,
   MediaCondition,
   OpaqueCondition,
@@ -141,7 +142,7 @@ export class StylesheetBuilder {
   readonly #keyframes: KeyframesRule[] = []
   readonly #fonts: FontFaceRule[] = []
   readonly #issues: (CssSite & { readonly message: string })[] = []
-  readonly #registered = new Set<string>()
+  readonly #registered = new Map<string, RegisteredProperty>()
   readonly #layers = new Map<string, Map<string, number>>()
   #order = 0
 
@@ -203,7 +204,7 @@ export class StylesheetBuilder {
   rule = (rule: StyleRule): void => void this.#rules.push(rule)
   keyframes = (rule: KeyframesRule): void => void this.#keyframes.push(rule)
   font = (rule: FontFaceRule): void => void this.#fonts.push(rule)
-  register = (name: string): void => void this.#registered.add(name)
+  register = (name: string, property: RegisteredProperty): void => void this.#registered.set(name, property)
   problem = (file: string, line: number, message: string): void => this.#issue(file, line, message)
 }
 
@@ -350,9 +351,11 @@ class FileReader {
         case "keyframes":
           this.keyframes(rule.value, context, site)
           break
-        case "property":
-          this.out.register(rule.value.name)
+        case "property": {
+          const initial = this.parsed.source.find(loc)?.declarations.findLast(({ name }) => name.toLowerCase() === "initial-value")?.value
+          this.out.register(rule.value.name, { inherits: rule.value.inherits, ...(initial === undefined ? {} : { initial }) })
           break
+        }
         case "font-face": {
           const authored = this.parsed.source.find(loc)?.declarations ?? []
           const face = authored.length === rule.value.properties.length ? context : this.opaque(context, loc, "font-face with a descriptor that the parser cannot read")

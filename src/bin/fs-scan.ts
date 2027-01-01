@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, s
 import { dirname, join, relative, resolve } from "node:path"
 import { collectAncestorMatchers, parseGitignoreFile, parseLocalMatchers, isIgnored, type IgnoreMatcher } from "./scan-ignore"
 import { emptyExclusions, indexedPaths, type ScanExclusions } from "./scan-coverage"
+import { extensionOf } from "../lang/registry"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
 export const ALWAYS_SKIP_DIRS = new Set([
@@ -23,7 +24,7 @@ export const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|svg|prisma)$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|s[ac]ss|html?|svg|prisma)$/i
 export const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
 const SKIP_TEST_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
 const SKIP_TEST_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
@@ -53,7 +54,8 @@ const UI_ROOT_PREFIX_RE = /^(?:src|app|mobile|web)\//i
 const isLocaleJsonFile = (rel: string): boolean => LOCALE_JSON_RE.test(rel) && (!NON_UI_LOCALE_DIR_RE.test(rel) || UI_ROOT_PREFIX_RE.test(rel))
 const SPEC_JSON_RE =
   /(?:^|[./-])(?:statechart|layout|view|view-ir|focus|focus-obscured|contrast|reading-flow|aria-live|motion|rtl|algebra|protocol|routes|i18n|timing|plasticity|agent-trace|compliance|critical-fields|postmessage|sanitizer|signals|stream|stream-frames|lenses|cls|clickjacking|headers)\.json$/i
-const isScannableFile = (rel: string, name: string): boolean => !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
+const isScannableFile = (rel: string, name: string, extra: ReadonlySet<string> | undefined): boolean =>
+  !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || extra?.has(extensionOf(name)) === true || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 export interface ScanResult {
@@ -73,6 +75,8 @@ export const scanProjectFiles = (
     readonly signal?: AbortSignal
     readonly ignore?: (file: string) => boolean
     readonly includeTests?: boolean
+    /** More lowercase extensions to include, from `requestedExtensions` of the active plugins. */
+    readonly extensions?: ReadonlySet<string>
   } = {}
 ): ScanResult => {
   const abs = resolve(targetPath)
@@ -137,7 +141,7 @@ export const scanProjectFiles = (
         exclusions.files.generated++
         continue
       }
-      if (!isScannableFile(rel, entry.name)) continue
+      if (!isScannableFile(rel, entry.name, options.extensions)) continue
       if (!options.includeTests && isSkippedTestFile(entry.name)) {
         exclusions.files.test++
         continue

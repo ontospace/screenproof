@@ -1,6 +1,8 @@
 // Type contracts for modular Screenproof framework plugins.
 import type { ExtractedRouteMeta } from "../extract/routes"
+import type { ListFiles, ReadSource } from "../kernel/project-sources"
 import type { FrameworkRuleSpec, ProjectMode, ProjectSnapshot } from "../kernel/types"
+import type { LanguageId } from "../lang/registry"
 import type { PluginAstFile } from "../plugins/ast"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { SharedAstCache } from "../verify/ast-utils"
@@ -39,6 +41,10 @@ export interface FrameworkVerifyContext {
   readonly astCache?: SharedAstCache
   /** Parse a framework source file (or project path) into a cached TypeScript AST with ergonomic query helpers. */
   readonly parseAst?: (file: string | FrameworkSourceFile) => Promise<PluginAstFile | undefined>
+  /** Parse a project file with the parser of its language. Always set for plugins from `defineFrameworkPlugin`. */
+  readonly source?: ReadSource
+  /** List project files by language. Always set for plugins from `defineFrameworkPlugin`. */
+  readonly files?: ListFiles
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
   readonly mode?: ProjectMode
@@ -69,6 +75,9 @@ export type FrameworkPhase = "deep" | "extract"
 export interface FrameworkPlugin {
   readonly apiVersion: 1
   readonly version?: string
+  /** Default `languages` for the rules of this plugin. `verify` runs once when the project has a file in at least one of them. */
+  readonly languages?: readonly LanguageId[]
+  /** More file extensions for the project scan, such as ".graphql". The extensions of `languages` are always included. */
   readonly extensions?: readonly string[]
   readonly id: string
   readonly displayName: string
@@ -81,8 +90,12 @@ export interface FrameworkPlugin {
   readonly verify: (ctx: FrameworkVerifyContext) => Promise<FrameworkVerifyOutput>
 }
 
+/** The context that `defineFrameworkPlugin` gives to `cue` and `verify`. */
+export type FrameworkAuthorContext = FrameworkVerifyContext & Required<Pick<FrameworkVerifyContext, "source" | "files">>
+
 /** Author-friendly plugin shape allowing `apiVersion`, `coveredRuleIds`, and `trustBoundary` to default. */
-export interface FrameworkPluginInput extends Omit<FrameworkPlugin, "verify" | "apiVersion"> {
+export interface FrameworkPluginInput extends Omit<FrameworkPlugin, "verify" | "cue" | "apiVersion"> {
   readonly apiVersion?: 1
-  readonly verify: (ctx: FrameworkVerifyContext) => Promise<FrameworkVerifyPartialOutput>
+  readonly cue: (ctx: FrameworkAuthorContext) => boolean | Promise<boolean>
+  readonly verify: (ctx: FrameworkAuthorContext) => Promise<FrameworkVerifyPartialOutput>
 }

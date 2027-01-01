@@ -12,7 +12,7 @@ export interface SourceGroup {
   readonly run: LowerSources
 }
 
-export interface SourceFrameworkDefinition extends Pick<FrameworkPlugin, "id" | "displayName" | "phase" | "extensions" | "version"> {
+export interface SourceFrameworkDefinition extends Pick<FrameworkPlugin, "id" | "displayName" | "phase" | "extensions" | "languages" | "version"> {
   readonly packages?: readonly string[]
   readonly groups: readonly SourceGroup[]
   readonly cue?: FrameworkPlugin["cue"]

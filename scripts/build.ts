@@ -41,7 +41,6 @@ const EXTERNAL_SPECS = [
   "@ontoapp/bayleaf/*",
   "@ontoapp/screenproof",
   "@ontoapp/screenproof/*",
-  "typescript",
   "css-tree",
   "@messageformat/parser",
   "@prisma/prisma-schema-wasm",
