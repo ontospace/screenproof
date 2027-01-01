@@ -153,6 +153,19 @@ export const mintEngineReceipt = (meta: ReceiptMeta): EngineReceipt => {
   return raw as unknown as EngineReceipt
 }
 
+const classifyReceiptMetaFailure = (ruleId: string, expectedRuleId: string, engineAllowed: boolean, assertionCount: number, status: string): string => {
+  //@ ensures ruleId != expectedRuleId ==> \result == "rule-mismatch"
+  //@ ensures (ruleId == expectedRuleId && !engineAllowed) ==> \result == "disallowed-engine"
+  //@ ensures (ruleId == expectedRuleId && engineAllowed && !(assertionCount >= 1)) ==> \result == "vacuous"
+  //@ ensures (ruleId == expectedRuleId && engineAllowed && assertionCount >= 1 && status == "inconclusive") ==> \result == "inconclusive"
+  //@ ensures (ruleId == expectedRuleId && engineAllowed && assertionCount >= 1 && status != "inconclusive") ==> \result == "ok"
+  if (ruleId !== expectedRuleId) return "rule-mismatch"
+  if (!engineAllowed) return "disallowed-engine"
+  if (!(assertionCount >= 1)) return "vacuous"
+  if (status === "inconclusive") return "inconclusive"
+  return "ok"
+}
+
 /** Validate an `EngineReceipt` token against the unexported WeakMap, rule ID, and non-vacuous assertion count. */
 export const verifyEngineReceipt = (
   receipt: unknown,
@@ -162,10 +175,11 @@ export const verifyEngineReceipt = (
   if (typeof receipt !== "object" || receipt === null) return { ok: false, reason: "missing engine receipt" }
   const meta = RECEIPT_STORE.get(receipt)
   if (meta === undefined) return { ok: false, reason: "forged or untrusted engine receipt" }
-  if (meta.ruleId !== expectedRuleId) return { ok: false, reason: `receipt rule mismatch (${meta.ruleId} !== ${expectedRuleId})` }
-  if (!allowedEngines.includes(meta.engine)) return { ok: false, reason: `engine ${meta.engine} cannot back this proof level` }
-  if (meta.assertionCount < 1) return { ok: false, reason: "vacuous receipt with assertionCount < 1" }
-  if (meta.status === "inconclusive") return { ok: false, reason: "inconclusive engine status" }
+  const verdict = classifyReceiptMetaFailure(meta.ruleId, expectedRuleId, allowedEngines.includes(meta.engine), meta.assertionCount, meta.status)
+  if (verdict === "rule-mismatch") return { ok: false, reason: `receipt rule mismatch (${meta.ruleId} !== ${expectedRuleId})` }
+  if (verdict === "disallowed-engine") return { ok: false, reason: `engine ${meta.engine} cannot back this proof level` }
+  if (verdict === "vacuous") return { ok: false, reason: "vacuous receipt with assertionCount < 1" }
+  if (verdict === "inconclusive") return { ok: false, reason: "inconclusive engine status" }
   return { ok: true, meta }
 }
 
@@ -258,9 +272,19 @@ export const createReceipt = (input: {
   }
 }
 
+const formatReceiptStatus = (passed: boolean, inconclusive: boolean, compact: boolean): string => {
+  //@ ensures !passed ==> \result == "FAIL"
+  //@ ensures (passed && !inconclusive) ==> \result == "PASS"
+  //@ ensures (passed && inconclusive && compact) ==> \result == "PASS (inconclusive items)"
+  //@ ensures (passed && inconclusive && !compact) ==> \result == "PASS (WITH INCONCLUSIVE)"
+  if (!passed) return "FAIL"
+  if (!inconclusive) return "PASS"
+  return compact ? "PASS (inconclusive items)" : "PASS (WITH INCONCLUSIVE)"
+}
+
 /** Render a `VerificationReceipt` as Markdown. */
 export const formatReceiptMarkdown = (receipt: VerificationReceipt): string => {
-  const status = receipt.passed ? (receipt.inconclusive ? "PASS (WITH INCONCLUSIVE)" : "PASS") : "FAIL"
+  const status = formatReceiptStatus(receipt.passed, receipt.inconclusive, false)
   const lines: string[] = [`# Screenproof Receipt: ${receipt.target} (${status})`, ""]
   lines.push(`Digest: \`${receipt.digest}\``, "", "## Proved claims", "")
   lines.push("| Subject | Property | Level | Detail |", "| --- | --- | --- | --- |")
@@ -277,7 +301,7 @@ export const formatReceiptMarkdown = (receipt: VerificationReceipt): string => {
 
 /** Render a `VerificationReceipt` as compact terminal text. */
 export const formatReceiptText = (receipt: VerificationReceipt): string => {
-  const status = receipt.passed ? (receipt.inconclusive ? "PASS (inconclusive items)" : "PASS") : "FAIL"
+  const status = formatReceiptStatus(receipt.passed, receipt.inconclusive, true)
   const lines: string[] = [`Screenproof ${status}: ${receipt.target} (${receipt.proved.length} claim(s), ${receipt.findings.length} finding(s))`]
   for (const item of receipt.proved) lines.push(`  [${item.level}] ${item.subject}: ${item.property}`)
   for (const f of receipt.findings) lines.push(`  ${f.severity.toUpperCase()} ${f.code} (${f.location}): ${f.message}`)

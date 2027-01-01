@@ -226,6 +226,20 @@ describe("rsc-boundary cache invalidation, authority, Flight leak, and idempoten
     expect(report.findings).toHaveLength(0)
     expect(report.proofLevel).toBe("smt-proved")
   })
+  test("structural auth: flags empty auth() stub and proves guarded loadPrincipal() safe", async () => {
+    const stub = await verifyRscBoundary([
+      { path: "app/actions/stub.ts", code: `"use server"\nasync function auth() {}\nexport async function act(id: string) { await auth(); await db.update("items").set({ id }) }` },
+    ])
+    expect(stub.findings.some((f) => f.code === "rsc/unauthenticated-server-action")).toBe(true)
+    const safe = await verifyRscBoundary([
+      {
+        path: "app/actions/safe.ts",
+        code: `"use server"\nexport async function act(id: string) { const who = await loadPrincipal(); if (who === null || !who.admin) throw new Error("denied"); await db.update("items").set({ id, userId: who.id }) }`,
+      },
+    ])
+    expect(safe.mutations[0]?.hasAuthDominance).toBe(true)
+    expect(safe.findings.some((f) => f.code === "rsc/unauthenticated-server-action")).toBe(false)
+  })
 })
 
 describe("auth-protocol symbolic Web-Attacker", () => {
@@ -447,32 +461,19 @@ describe("permission-xsleak refinement and XS-Leak oracles", () => {
 
 describe("verifySecurityDeep unified barrel", () => {
   test("aggregates all 4 deep security checks with unified receipts and trust boundaries", async () => {
-    const report = await verifySecurityDeep([
-      {
-        path: "src/clean.ts",
-        code: `
-          export const getHealth = () => ({ ok: true })
-        `,
-      },
-    ])
+    const report = await verifySecurityDeep([{ path: "src/clean.ts", code: `export const getHealth = () => ({ ok: true })` }])
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
     expect(report.receipts).toHaveLength(4)
     expect(report.trustBoundary.length).toBeGreaterThanOrEqual(4)
   })
 
-  test("falls back honestly to static-ir-proved when z3Path is missing", async () => {
+  test("uses explicit fallback to static-ir-proved when z3Path is missing", async () => {
     const report = await verifySecurityDeep(
       [
         {
           path: "src/oauth/callback.ts",
-          code: `
-            export function cb(params: URLSearchParams) {
-              const code = params.get("code")
-              if (params.get("state")) return code
-              return null
-            }
-          `,
+          code: `export function cb(params: URLSearchParams) { const code = params.get("code"); if (params.get("state")) return code; return null }`,
         },
       ],
       { z3Path: "/nonexistent/z3-binary" }
@@ -485,15 +486,92 @@ describe("verifySecurityDeep unified barrel", () => {
 
   test("regression: fixture/test logout does not poison unrelated production modules", async () => {
     const report = await verifyTenantPurge([
-      {
-        path: "js/tests/fixtures/castle.ts",
-        code: `export function logout() { return true }`,
-      },
-      {
-        path: "host/web-js/facts.ts",
-        code: `let cached = 0; export function bump() { cached += 1 }`,
-      },
+      { path: "js/tests/fixtures/castle.ts", code: `export function logout() { return true }` },
+      { path: "host/web-js/facts.ts", code: `let cached = 0; export function bump() { cached += 1 }` },
     ])
     expect(report.findings.filter((f) => f.code === "tenant-purge/uncleared-state")).toHaveLength(0)
+  })
+
+  test("regression R3: ignores constant Set allowlists, BroadcastChannel/Worker onmessage, Playwright hooks, and static SFX loaders", async () => {
+    const report = await verifyTenantPurge([
+      {
+        path: "src/schema.ts",
+        code: `
+          export const TENANT_FIELD_NAMES = new Set(["tenantId", "organizationId", "orgId", "workspaceId"])
+          export const READONLY_FIELDS: ReadonlySet<string> = new Set(["tenantId"])
+        `,
+      },
+      {
+        path: "src/comms.ts",
+        code: `
+          export function waitBroadcast(ch: BroadcastChannel, resolve: (v: string) => void) {
+            const settle = (v: string) => resolve(v)
+            ch.onmessage = (e) => { settle(e.data) }
+          }
+          globalThis.onmessage = (e: MessageEvent) => { last = e.data }
+          export async function loadSfx(prefix: string, name: string, sfxBuffers: Map<string, ArrayBuffer>) {
+            const res = await fetch(prefix + name + ".mp3")
+            sfxBuffers.set(name, await res.arrayBuffer())
+          }
+          export async function seedQa(page: any) {
+            await page.route("**/*", async (r: any) => {
+              await page.addInitScript(() => localStorage.setItem("seed", "1"))
+              await r.continue()
+            })
+          }
+        `,
+      },
+    ])
+    expect(report.stateCells).toHaveLength(0)
+    expect(report.proved).toHaveLength(0)
+    expect(report.findings).toHaveLength(0)
+  })
+
+  test("regression R3: does not fabricate RBAC permissions from FN names", async () => {
+    const report = await verifyPermissionXsLeak([
+      {
+        path: "web/src/Settings.tsx",
+        code: `
+          export function Settings({ can, removeKey, k }: any) {
+            return (
+              <div>
+                {can("approvals") && <button onClick={() => void removeKey(k)}>Revoke</button>}
+                <button onClick={() => void removeKey(k)}>Remove</button>
+              </div>
+            )
+          }
+        `,
+      },
+    ])
+    expect(report.findings.filter((f) => f.code === "perm/rbac-ui-action-drift")).toHaveLength(0)
+  })
+
+  test("regression R3: inter-procedural caller consumeChallenge clears webauthn-challenge-replay", async () => {
+    const report = await verifyAuthProtocol([
+      {
+        path: "api/src/auth/webauthn.ts",
+        code: `
+          export async function verifyRegistration(response: unknown, expectedChallenge: string) {
+            return verifyRegistrationResponse({
+              response,
+              expectedChallenge,
+              expectedOrigin: "https://app.example.com",
+              expectedRPID: "app.example.com",
+            })
+          }
+        `,
+      },
+      {
+        path: "api/src/routes/auth.ts",
+        code: `
+          import { verifyRegistration } from "../auth/webauthn"
+          export async function registerRoute(env: any, b: any) {
+            const row = await consumeChallenge(env, b.challengeId, "register")
+            return verifyRegistration(b.resp, row.challenge)
+          }
+        `,
+      },
+    ])
+    expect(report.findings.filter((f) => f.code === "auth/webauthn-challenge-replay")).toHaveLength(0)
   })
 })

@@ -106,6 +106,9 @@ export const isCodeRel = (rel: string): boolean => /\.(?:ts|tsx|mts|cts|js|jsx|m
 /** Return true for non-test TSX/JSX source files. */
 export const isTsxRel = (rel: string): boolean => /\.(?:tsx|jsx)$/.test(rel) && !/\.(?:test|spec)\.[jt]sx$/.test(rel)
 
+/** Return true for CSS stylesheet paths. */
+export const isCssRel = (rel: string): boolean => /\.css$/i.test(rel)
+
 const normalizeRel = (p: string): string => p.replaceAll("\\", "/").replace(/^\.\//, "")
 
 const replaceExtCandidates = (base: string): readonly string[] => {

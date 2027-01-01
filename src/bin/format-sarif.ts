@@ -2,7 +2,7 @@
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
 import { findRuleById } from "./catalog"
 import { getCliVersion } from "./cli-args"
-import { parseFindingLocation } from "./format"
+import { parseFindingLocation, stripRedundantCounterexample } from "./format"
 
 export interface SarifLocation {
   readonly physicalLocation: {
@@ -36,6 +36,7 @@ export interface SarifResult {
   readonly message: { readonly text: string }
   readonly locations: readonly SarifLocation[]
   readonly codeFlows?: readonly SarifCodeFlow[]
+  readonly properties?: { readonly proofLevel: string }
 }
 
 export interface SarifRuleDescriptor {
@@ -133,8 +134,11 @@ export const toSarifLog = (receipt: VerificationReceipt, findings: readonly Rece
             ...(f.endColumn !== undefined && f.endColumn >= 1 ? { endColumn: f.endColumn } : {}),
           }
         : undefined
+    const cleanMessage = stripRedundantCounterexample(f.message, f.counterexample)
     const traceParts: string[] = []
-    if (f.counterexample !== undefined) traceParts.push(`Counterexample: ${f.counterexample}`)
+    if (f.counterexample !== undefined && !cleanMessage.toLowerCase().includes(f.counterexample.toLowerCase())) {
+      traceParts.push(`Counterexample: ${f.counterexample}`)
+    }
     if (f.replayToken !== undefined) traceParts.push(`Replay token: ${f.replayToken}`)
     const codeFlows: readonly SarifCodeFlow[] | undefined =
       traceParts.length > 0
@@ -153,10 +157,11 @@ export const toSarifLog = (receipt: VerificationReceipt, findings: readonly Rece
           ]
         : undefined
 
+    const proofLevel = f.level ?? findRuleById(f.code)?.proofLevel ?? "ast-pattern"
     results.push({
       ruleId: f.code,
       level: toSarifLevel(f.severity),
-      message: { text: f.message },
+      message: { text: cleanMessage },
       locations: [
         {
           physicalLocation: {
@@ -166,6 +171,7 @@ export const toSarifLog = (receipt: VerificationReceipt, findings: readonly Rece
         },
       ],
       ...(codeFlows !== undefined ? { codeFlows } : {}),
+      properties: { proofLevel },
     })
   }
 
@@ -178,7 +184,7 @@ export const toSarifLog = (receipt: VerificationReceipt, findings: readonly Rece
           driver: {
             name: "screenproof",
             version: getCliVersion(),
-            informationUri: "https://github.com/ontospace/screenproof",
+            informationUri: "https://onto.space/screenproof",
             rules,
           },
         },

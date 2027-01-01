@@ -3,19 +3,22 @@ import type { EngineReceipt, ProofLevel } from "../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"
 import type { VcCache } from "../cache"
 import {
-  extractZodEnumSchemaProps,
   getArrayIterIndexParam,
   getArrayIterSafeKeyParam,
   getContextualNumericParams,
   getEntriesIndexVar,
+  getNumericForOfKeyVar,
   getSafeForOfKeyVar,
+  getSafeTupleForOfKeyVars,
   getTypeParamSafeKeys,
   getZodDestructuredSafeKeys,
   isDomGlobalName,
   isNumericMutationOp,
-  isSafeEnumDecl,
+  isPlaywrightEvalCallee,
   isSafeKeyArrayType,
   isSafeKeyTypeNode,
+  isSafeNumericArrayLiteral,
+  getSafeTuplePositions,
   isZodSafePropExpr,
 } from "./dom-globals"
 import {
@@ -32,16 +35,25 @@ import {
   isSafeContainerInit,
   isSafeIndexExpr,
 } from "./guards"
+import {
+  collectExportedProtoMeta,
+  collectModuleMeta,
+  collectNegatedGuardIds,
+  extractGuardHelperKeys,
+  isMemberInTypeMap,
+  isSafeContainerExpr,
+  type ExportedProtoMeta,
+} from "./module-meta"
+import { isRefArrayTypeNode, isSafeStringLiteralInit, isSymbolExpr, isSymbolTypeNode, isUseRefArrayInit } from "./safe-types"
 import { checkProtoReadAndEscapeNode, checkProtoWriteNode, resolvePendingProtoSmt, type PendingProtoSmt } from "./smt-resolve"
 import {
   addExcluded,
   clearLocalIdState,
   cloneFnWalkEnv,
   createWalkEnv,
+  extractRegexExecCaptureSafeProto,
   forEachAssignedIdInRange,
   getForLoopNumericVar,
-  getInterfaceNumericProps,
-  getInterfaceSafeProps,
   getLocalRecordLoopKeys,
   isAssignmentOp,
   isEmptyNewMap,
@@ -49,7 +61,6 @@ import {
   isLocalMapGet,
   isLocalPlainInit,
   killVar,
-  recordFnAssignment,
   restoreBlockSave,
   saveBlockId,
   unwrapExpr,
@@ -90,29 +101,6 @@ export interface ProtoClobberReport {
   readonly findings: readonly ProtoClobberFinding[]
 }
 
-const isMemberInTypeMap = (
-  ts: typeof import("typescript"),
-  expr: import("typescript").Expression,
-  varTypes: ReadonlyMap<string, string>,
-  typeProps: ReadonlyMap<string, Set<string>>
-): boolean => {
-  const inner = unwrapExpr(ts, expr)
-  if (!ts.isPropertyAccessExpression(inner) || !ts.isIdentifier(inner.expression)) return false
-  const typeName = varTypes.get(inner.expression.text)
-  return typeName !== undefined && typeProps.get(typeName)?.has(inner.name.text) === true
-}
-
-const isSafeContainerExpr = (
-  ts: typeof import("typescript"),
-  expr: import("typescript").Expression,
-  safeContainers: ReadonlySet<string>,
-  varTypes: ReadonlyMap<string, string>,
-  typeSafeProps: ReadonlyMap<string, Set<string>>
-): boolean => {
-  const inner = unwrapExpr(ts, expr)
-  return ts.isIdentifier(inner) ? safeContainers.has(inner.text) : isMemberInTypeMap(ts, inner, varTypes, typeSafeProps)
-}
-
 /**
  * Verify P23 prototype pollution guard dominance, `Object.hasOwn` on sensitive reads,
  * DOM clobbering on `window.*`/`document.*`, and fail-closed escape downgrades.
@@ -131,63 +119,52 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
     map.set(key, cur)
   }
 
-  for (const src of sources) {
-    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
-    const moduleConstSets = new Map<string, Set<string>>()
-    const moduleNumericFns = new Set<string>()
-    const typeSafeProps = new Map<string, Set<string>>()
-    const typeNumericProps = new Map<string, Set<string>>()
-    const safeContainerTypes = new Set<string>()
-    const moduleSafeKeyTypes = new Set<string>()
-    const zodSafeProps = new Set<string>()
-    const assignmentsByFn = new Map<import("typescript").Node, { readonly pos: number; readonly name: string }[]>()
+  const parsedSources = sources.map((src) => ({ src, sf: src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code) }))
+  const exportsByBase = new Map<string, ExportedProtoMeta>()
+  for (const { src, sf } of parsedSources) {
+    const base = src.path.replaceAll("\\", "/").replace(/\.(?:tsx|ts|mts|cts|jsx|js|mjs|cjs)$/, "")
+    exportsByBase.set(base, collectExportedProtoMeta(ts, sf))
+  }
 
-    const collectModuleMeta = (node: import("typescript").Node, fnScope: import("typescript").Node): void => {
-      const atTop = fnScope === sf
-      if (ts.isInterfaceDeclaration(node)) {
-        const props = getInterfaceSafeProps(ts, sf, node.members, safeContainerTypes)
-        if (props.size > 0) typeSafeProps.set(node.name.text, props)
-        const numProps = getInterfaceNumericProps(ts, sf, node.members)
-        if (numProps.size > 0) typeNumericProps.set(node.name.text, numProps)
-      } else if (ts.isTypeAliasDeclaration(node)) {
-        if (ts.isTypeLiteralNode(node.type)) {
-          const props = getInterfaceSafeProps(ts, sf, node.type.members, safeContainerTypes)
-          if (props.size > 0) typeSafeProps.set(node.name.text, props)
-          const numProps = getInterfaceNumericProps(ts, sf, node.type.members)
-          if (numProps.size > 0) typeNumericProps.set(node.name.text, numProps)
-        } else if (isSafeArrayOrMapType(ts, node.type, safeContainerTypes)) safeContainerTypes.add(node.name.text)
-        else if (isSafeKeyTypeNode(ts, node.type, moduleSafeKeyTypes, moduleConstSets)) moduleSafeKeyTypes.add(node.name.text)
-      } else if (ts.isEnumDeclaration(node) && isSafeEnumDecl(ts, node)) {
-        moduleSafeKeyTypes.add(node.name.text)
-      } else if (atTop && ts.isFunctionDeclaration(node) && node.name && isNumericTypeNode(ts, node.type)) {
-        moduleNumericFns.add(node.name.text)
-      } else if (atTop && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-        const set = extractStringSetValues(ts, node.initializer)
-        if (set.size > 0) moduleConstSets.set(node.name.text, set)
-        extractZodEnumSchemaProps(ts, node.initializer, moduleConstSets, zodSafeProps)
-        if ((ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) && isNumericTypeNode(ts, node.initializer.type))
-          moduleNumericFns.add(node.name.text)
-      } else if (ts.isBinaryExpression(node) && isAssignmentOp(ts, node.operatorToken.kind)) {
-        if (ts.isIdentifier(node.left)) recordFnAssignment(assignmentsByFn, fnScope, node.pos, node.left.text)
-        else if (ts.isPropertyAccessExpression(node.left)) recordFnAssignment(assignmentsByFn, fnScope, node.pos, node.left.getText(sf))
-      }
-      const nextFn = ts.isFunctionLike(node) ? node : fnScope
-      ts.forEachChild(node, (c) => collectModuleMeta(c, nextFn))
+  for (const { src, sf } of parsedSources) {
+    const {
+      moduleConstSets,
+      moduleNumericArrays,
+      moduleSafeTupleArrays,
+      moduleNumericFns,
+      moduleConstSafeKeys,
+      moduleGuardHelpers,
+      gltfDocImported,
+      typeSafeProps,
+      typeNumericProps,
+      safeContainerTypes,
+      moduleSafeKeyTypes,
+      zodSafeProps,
+      classSafeProps,
+      classNumericProps,
+      assignmentsByFn,
+    } = collectModuleMeta(ts, sf, src.path, exportsByBase)
+
+    const isSafeMemberExpr = (expr: import("typescript").Expression, env: WalkEnv): boolean => {
+      if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword && classSafeProps.has(expr.name.text)) return true
+      return isSafeContainerExpr(ts, expr, env.safeContainers, env.varTypes, typeSafeProps, env.refArrayVars)
     }
-    collectModuleMeta(sf, sf)
-
-    const isSafeMemberExpr = (expr: import("typescript").Expression, env: WalkEnv): boolean => isSafeContainerExpr(ts, expr, env.safeContainers, env.varTypes, typeSafeProps)
 
     const isConstSafeKeyId = (keyExpr: import("typescript").Expression, env: WalkEnv): boolean => {
       const inner = unwrapExpr(ts, keyExpr)
       return ts.isIdentifier(inner) && env.constSafeKeys.has(inner.text)
     }
 
-    const isKeySafeExpr = (keyExpr: import("typescript").Expression, env: WalkEnv): boolean =>
-      isConstSafeKeyId(keyExpr, env) ||
-      isSafeIndexExpr(ts, keyExpr, env.numericIds, env.numericFns) ||
-      isMemberInTypeMap(ts, keyExpr, env.varTypes, typeNumericProps) ||
-      isZodSafePropExpr(ts, keyExpr, zodSafeProps)
+    const isKeySafeExpr = (keyExpr: import("typescript").Expression, env: WalkEnv): boolean => {
+      const inner = unwrapExpr(ts, keyExpr)
+      if (ts.isPropertyAccessExpression(inner) && inner.expression.kind === ts.SyntaxKind.ThisKeyword && classNumericProps.has(inner.name.text)) return true
+      return (
+        isConstSafeKeyId(keyExpr, env) ||
+        isSafeIndexExpr(ts, keyExpr, env.numericIds, env.numericFns) ||
+        isMemberInTypeMap(ts, keyExpr, env.varTypes, typeNumericProps) ||
+        isZodSafePropExpr(ts, keyExpr, zodSafeProps)
+      )
+    }
 
     const walk = (
       node: import("typescript").Node,
@@ -209,10 +186,12 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
             else fnEnv.safeContainers.delete(pname)
             if (isNumericTypeNode(ts, p.type)) fnEnv.numericIds.add(pname)
             else fnEnv.numericIds.delete(pname)
-            if (isSafeKeyTypeNode(ts, p.type, fnEnv.safeKeyTypes, fnEnv.constSets)) {
+            if (isSafeKeyTypeNode(ts, p.type, fnEnv.safeKeyTypes, fnEnv.constSets) || isSymbolTypeNode(ts, p.type)) {
               addExcluded(fnEnv.excludedByKey, pname, DANGEROUS_KEY_SET)
               fnEnv.constSafeKeys.add(pname)
             } else fnEnv.constSafeKeys.delete(pname)
+            if (isRefArrayTypeNode(ts, p.type, safeContainerTypes)) fnEnv.refArrayVars.add(pname)
+            else fnEnv.refArrayVars.delete(pname)
             if (isSafeKeyArrayType(ts, p.type, fnEnv.safeKeyTypes, fnEnv.constSets)) fnEnv.safeKeyArrays.add(pname)
             else fnEnv.safeKeyArrays.delete(pname)
             if (p.type !== undefined && ts.isTypeReferenceNode(p.type) && ts.isIdentifier(p.type.typeName)) fnEnv.varTypes.set(pname, p.type.typeName.text)
@@ -242,11 +221,20 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
         return
       }
 
+      if (ts.isCallExpression(node) && isPlaywrightEvalCallee(ts, node.expression)) {
+        const prevPw = env.inPlaywrightEval
+        env.inPlaywrightEval = true
+        node.arguments.forEach((arg) => recurse(arg))
+        env.inPlaywrightEval = prevPw
+        return
+      }
       if (ts.isForOfStatement(node)) {
         const safeKeys = getLocalRecordLoopKeys(ts, node, env.localLitRecords)
         const constArrKey = getSafeForOfKeyVar(ts, node, env.constSets, env.safeKeyArrays, env.safeKeyTypes)
+        const tupleKeys = getSafeTupleForOfKeyVars(ts, node, env.safeTupleArrays)
         if (constArrKey !== undefined) safeKeys.push(constArrKey)
-        const entriesIdx = getEntriesIndexVar(ts, node)
+        safeKeys.push(...tupleKeys)
+        const entriesIdx = getEntriesIndexVar(ts, node) ?? getNumericForOfKeyVar(ts, node, env.numericArrays)
         const addedIdx = entriesIdx !== undefined && !env.numericIds.has(entriesIdx)
         const loopDecl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined
         const shadowed = loopDecl !== undefined && ts.isIdentifier(loopDecl.name) && isDomGlobalName(loopDecl.name.text) && !env.shadowedGlobals.has(loopDecl.name.text)
@@ -306,6 +294,14 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
                   markExcl(id)
                   addExcluded(env.excludedByKey, id, excl)
                 }
+              for (const gid of collectNegatedGuardIds(ts, stmt.expression)) {
+                const guardInfo = pendingGuardCalls.get(gid)
+                if (guardInfo === undefined) continue
+                for (const targetKey of guardInfo.keys) {
+                  markExcl(targetKey)
+                  addExcluded(env.excludedByKey, targetKey, DANGEROUS_KEY_SET)
+                }
+              }
               const smtFound = collectSmtGuardClausesFromCond(ts, sf, stmt.expression, true)
               if (smtFound !== undefined)
                 for (const [id, cls] of smtFound) {
@@ -342,7 +338,13 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
         if (isDomGlobalName(vname)) env.shadowedGlobals.add(vname)
         const isSafe = isSafeArrayOrMapType(ts, node.type, safeContainerTypes) || (init !== undefined && (isSafeContainerInit(ts, sf, init) || isSafeMemberExpr(init, env)))
         killVar(vname, env.excludedByKey, env.hasOwnPairs, env.safeContainers, isSafe)
-        if (isSafeKeyTypeNode(ts, node.type, env.safeKeyTypes, env.constSets)) addExcluded(env.excludedByKey, vname, DANGEROUS_KEY_SET)
+        if (isSafeKeyTypeNode(ts, node.type, env.safeKeyTypes, env.constSets) || isSymbolTypeNode(ts, node.type)) addExcluded(env.excludedByKey, vname, DANGEROUS_KEY_SET)
+        const isConstDecl = node.parent && ts.isVariableDeclarationList(node.parent) && (node.parent.flags & ts.NodeFlags.Const) !== 0
+        if (isConstDecl && init !== undefined && (isSymbolExpr(ts, init) || isSafeStringLiteralInit(ts, init))) env.constSafeKeys.add(vname)
+        if (isRefArrayTypeNode(ts, node.type, safeContainerTypes) || (init !== undefined && isUseRefArrayInit(ts, init, safeContainerTypes))) env.refArrayVars.add(vname)
+        else env.refArrayVars.delete(vname)
+        const helperKeys = init !== undefined ? extractGuardHelperKeys(ts, sf, vname, init, env.guardHelpers) : undefined
+        if (helperKeys !== undefined) pendingGuardCalls.set(vname, { keys: helperKeys })
         if (isSafeKeyArrayType(ts, node.type, env.safeKeyTypes, env.constSets)) env.safeKeyArrays.add(vname)
         else env.safeKeyArrays.delete(vname)
         if (init !== undefined && ts.isObjectLiteralExpression(unwrapExpr(ts, init))) env.localLitRecords.add(vname)
@@ -362,6 +364,12 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
         const setVals = init !== undefined ? extractStringSetValues(ts, init) : EMPTY_STRING_SET
         if (setVals.size > 0) env.constSets.set(vname, new Set(setVals))
         else env.constSets.delete(vname)
+        if (init !== undefined) {
+          if (isSafeNumericArrayLiteral(ts, init)) env.numericArrays.add(vname)
+          const tupPos = getSafeTuplePositions(ts, init)
+          if (tupPos.size > 0) env.safeTupleArrays.set(vname, tupPos)
+          for (const g of extractRegexExecCaptureSafeProto(ts, init)) addExcluded(env.excludedByKey, `${vname}[${g}]`, new Set(["__proto__"]))
+        }
         if (init !== undefined && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && isNumericTypeNode(ts, init.type)) env.numericFns.add(vname)
         else env.numericFns.delete(vname)
       }
@@ -464,7 +472,14 @@ export const verifyProtoClobber = async (sources: readonly ProtoClobberSourceInp
       ts.forEachChild(node, (child) => recurse(child, enclosingScope, nextFn))
     }
 
-    walk(sf, createWalkEnv(moduleConstSets, moduleNumericFns, moduleSafeKeyTypes), sf, sf, new Map())
+    const pendingGuardCalls = new Map<string, { readonly keys: readonly string[] }>()
+    walk(
+      sf,
+      createWalkEnv(moduleConstSets, moduleNumericFns, moduleSafeKeyTypes, gltfDocImported, moduleNumericArrays, moduleSafeTupleArrays, moduleConstSafeKeys, moduleGuardHelpers),
+      sf,
+      sf,
+      new Map()
+    )
   }
 
   const smtUsed = await resolvePendingProtoSmt(pendingSmt, smtMemo, options, receipts, findings)

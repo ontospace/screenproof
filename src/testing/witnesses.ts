@@ -59,10 +59,15 @@ export interface InvariantStrengthReport<S = unknown> {
 }
 
 const DEFAULT_CATEGORIES: readonly BoundaryCategory[] = ["empty", "singleton", "max-length", "unicode-rtl", "safe-integer", "whitespace"]
+const DEFAULT_MAX_LENGTH = 256
+const DEFAULT_MAX_PERTURBATIONS = 64
+const DEFAULT_MUTANT_RUNS = 100
+const DEFAULT_MUTANT_MAX_STEPS = 20
+const DEFAULT_MUTANT_SEED = 42
 
 /** Generate canonical boundary input witnesses (empty, singleton, max-length, Unicode/RTL, safe integers). */
 export const generateBoundaryValues = (options: BoundaryInputOptions = {}): readonly BoundaryValueWitness[] => {
-  const maxLength = Math.max(1, Math.trunc(options.maxLength ?? 256))
+  const maxLength = Math.max(1, Math.trunc(options.maxLength ?? DEFAULT_MAX_LENGTH))
   const categories = new Set<BoundaryCategory>(options.categories ?? DEFAULT_CATEGORIES)
   const out: BoundaryValueWitness[] = []
 
@@ -166,7 +171,7 @@ const mutatePrimitive = (value: unknown): unknown[] => {
   return []
 }
 
-const synthesizePerturbations = <S>(base: S, maxCount = 64): S[] => {
+const synthesizePerturbations = <S>(base: S, maxCount = DEFAULT_MAX_PERTURBATIONS): S[] => {
   const results: S[] = []
   const seen = new Set<string>()
   const push = (candidate: unknown): void => {
@@ -262,9 +267,9 @@ export const checkInvariantStrength = <S, M = never, E = never>(mod: UiMachineMo
   if (mutants.length > 0 && generators.length > 0) {
     for (const mutant of mutants) {
       const report = fuzzUiMachine({ ...mutant, invariant }, generators, {
-        runs: options.runs ?? 100,
-        maxSteps: options.maxSteps ?? 20,
-        seed: options.seed ?? 42,
+        runs: options.runs ?? DEFAULT_MUTANT_RUNS,
+        maxSteps: options.maxSteps ?? DEFAULT_MUTANT_MAX_STEPS,
+        seed: options.seed ?? DEFAULT_MUTANT_SEED,
       })
       if (!report.ok) mutantsKilled += 1
     }

@@ -45,15 +45,17 @@ export const deepEqual = (a: unknown, b: unknown): boolean => {
   return true
 }
 
-const cloneValue = <T>(val: T): T => {
+const cloneUnknown = (val: unknown): unknown => {
   if (val === null || typeof val !== "object") return val
-  if (Array.isArray(val)) return val.map((item) => cloneValue(item)) as unknown as T
+  if (Array.isArray(val)) return val.map(cloneUnknown)
   const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-    out[k] = cloneValue(v)
+  for (const [k, v] of Object.entries(val)) {
+    out[k] = cloneUnknown(v)
   }
-  return out as T
+  return out
 }
+
+const cloneValue = <T>(val: T): T => cloneUnknown(val) as T
 
 /**
  * Verify P31 bidirectional edit-lens round-trip laws over supplied source and view states:

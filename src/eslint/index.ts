@@ -207,6 +207,11 @@ const noUnsafeIframeSandbox: EslintRule = {
       const arrVals = evaluateStaticArray(init ?? undefined, constStrings, constArrays)
       if (arrVals) constArrays.set(name, arrVals)
     }
+    const reportIfUnsafeSandbox = (node: AstNode, valueNode: AstNode | undefined): void => {
+      if (!hasSandboxEscape(evaluateStaticStrings(valueNode, constStrings, constArrays))) return
+      const suggest = buildSandboxSuggestions(valueNode)
+      context.report({ node, messageId: "unsafeSandbox", ...(suggest ? { suggest } : {}) })
+    }
     return {
       VariableDeclaration: (node) => {
         for (const decl of node.declarations ?? []) {
@@ -217,11 +222,7 @@ const noUnsafeIframeSandbox: EslintRule = {
         const tag = node.name as AstNode | undefined
         if (tag?.type !== "JSXIdentifier" || tag.name !== "iframe") return
         const attr = node.attributes?.find((a) => a.type === "JSXAttribute" && (a.name as AstNode | undefined)?.name === "sandbox")
-        const attrValue = attr?.value as AstNode | undefined
-        if (attr && hasSandboxEscape(evaluateStaticStrings(attrValue, constStrings, constArrays))) {
-          const suggest = buildSandboxSuggestions(attrValue)
-          context.report({ node: attr, messageId: "unsafeSandbox", ...(suggest ? { suggest } : {}) })
-        }
+        if (attr) reportIfUnsafeSandbox(attr, attr.value as AstNode | undefined)
       },
       CallExpression: (node) => {
         const callee = node.callee
@@ -231,11 +232,7 @@ const noUnsafeIframeSandbox: EslintRule = {
         const prop = node.arguments[1].properties?.find(
           (p) => p.type === "Property" && ((p.key?.type === "Identifier" && p.key.name === "sandbox") || (p.key?.type === "Literal" && p.key.value === "sandbox"))
         )
-        const propValue = prop?.value as AstNode | undefined
-        if (prop && hasSandboxEscape(evaluateStaticStrings(propValue, constStrings, constArrays))) {
-          const suggest = buildSandboxSuggestions(propValue)
-          context.report({ node: prop, messageId: "unsafeSandbox", ...(suggest ? { suggest } : {}) })
-        }
+        if (prop) reportIfUnsafeSandbox(prop, prop.value as AstNode | undefined)
       },
     }
   },
@@ -337,6 +334,22 @@ const SCREENPROOF_RULES: Readonly<Record<string, EslintRuleEntry>> = {
   "screenproof/require-deps-intent": "error",
 }
 
+const A11Y_STRICT_RULES: Readonly<Record<string, EslintRuleEntry>> = {
+  "jsx-a11y/alt-text": "error",
+  "jsx-a11y/anchor-has-content": "error",
+  "jsx-a11y/aria-props": "error",
+  "jsx-a11y/aria-proptypes": "error",
+  "jsx-a11y/aria-role": "error",
+  "jsx-a11y/aria-unsupported-elements": "error",
+  "jsx-a11y/heading-has-content": "error",
+  "jsx-a11y/iframe-has-title": "error",
+  "jsx-a11y/label-has-associated-control": "error",
+  "jsx-a11y/no-aria-hidden-on-focusable": "error",
+  "jsx-a11y/role-has-required-aria-props": "error",
+  "jsx-a11y/role-supports-aria-props": "error",
+  "jsx-a11y/tabindex-no-positive": "error",
+}
+
 const SCREENPROOF_JS_PLUGIN = { name: "screenproof", specifier: "@ontoapp/screenproof/eslint" } as const
 
 const OXLINT_RECOMMENDED_RULES: Readonly<Record<string, EslintRuleEntry>> = {
@@ -354,19 +367,7 @@ export const oxlint: Readonly<Record<"recommended" | "a11yStrict" | "securityStr
     jsPlugins: [SCREENPROOF_JS_PLUGIN],
     rules: {
       ...OXLINT_RECOMMENDED_RULES,
-      "jsx-a11y/alt-text": "error",
-      "jsx-a11y/anchor-has-content": "error",
-      "jsx-a11y/aria-props": "error",
-      "jsx-a11y/aria-proptypes": "error",
-      "jsx-a11y/aria-role": "error",
-      "jsx-a11y/aria-unsupported-elements": "error",
-      "jsx-a11y/heading-has-content": "error",
-      "jsx-a11y/iframe-has-title": "error",
-      "jsx-a11y/label-has-associated-control": "error",
-      "jsx-a11y/no-aria-hidden-on-focusable": "error",
-      "jsx-a11y/role-has-required-aria-props": "error",
-      "jsx-a11y/role-supports-aria-props": "error",
-      "jsx-a11y/tabindex-no-positive": "error",
+      ...A11Y_STRICT_RULES,
     },
   },
   securityStrict: {
@@ -431,22 +432,6 @@ export const screenproofJsxOverride = (preset: OxlintPresetConfig = oxlint.recom
   ...(preset.jsPlugins ? { jsPlugins: [...preset.jsPlugins] } : {}),
   overrides: [{ files: [...files], ...(preset.rules ? { rules: { ...preset.rules } } : {}) }],
 })
-
-const A11Y_STRICT_RULES: Readonly<Record<string, EslintRuleEntry>> = {
-  "jsx-a11y/alt-text": "error",
-  "jsx-a11y/anchor-has-content": "error",
-  "jsx-a11y/aria-props": "error",
-  "jsx-a11y/aria-proptypes": "error",
-  "jsx-a11y/aria-role": "error",
-  "jsx-a11y/aria-unsupported-elements": "error",
-  "jsx-a11y/heading-has-content": "error",
-  "jsx-a11y/iframe-has-title": "error",
-  "jsx-a11y/label-has-associated-control": "error",
-  "jsx-a11y/no-aria-hidden-on-focusable": "error",
-  "jsx-a11y/role-has-required-aria-props": "error",
-  "jsx-a11y/role-supports-aria-props": "error",
-  "jsx-a11y/tabindex-no-positive": "error",
-}
 
 const ESLINT_SECURITY_STRICT_RULES: Readonly<Record<string, EslintRuleEntry>> = {
   "no-eval": "error",

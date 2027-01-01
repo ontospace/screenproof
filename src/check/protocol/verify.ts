@@ -121,6 +121,93 @@ export const verifySessionProtocol = (roleA: SessionRole, roleB: SessionRole, op
     return true
   }
 
+  const stepRole = (
+    cur: ProductState,
+    curKey: string,
+    role: SessionRole,
+    peerRole: SessionRole,
+    steps: readonly SessionStep[],
+    ownEnd: boolean,
+    peerEnd: boolean,
+    isA: boolean
+  ): { readonly moved: boolean; readonly recvMismatch: boolean } => {
+    const outQueue = isA ? cur.qAB : cur.qBA
+    const inQueue = isA ? cur.qBA : cur.qAB
+    let moved = false
+    let recvMismatch = false
+
+    for (const step of steps) {
+      if (inconclusive) break
+      if (step.direction === "send") {
+        if (isQueueCapExceeded(outQueue.length + 1, maxQueueDepth)) {
+          inconclusive = true
+          findings.push({
+            severity: "inconclusive",
+            code: "queue-cap-exceeded",
+            location: `${role.name}:${step.from}`,
+            message: `Channel ${role.name}->${peerRole.name} exceeded maxQueueDepth=${maxQueueDepth}.`,
+            trace: cur.trace,
+          })
+          break
+        }
+        moved = true
+        const msg: QueuedMessage = { message: step.message, ...(step.payloadType !== undefined ? { payloadType: step.payloadType } : {}) }
+        const nextOut = [...outQueue, msg]
+        const nextState: ProductState = {
+          stateA: isA ? step.to : cur.stateA,
+          stateB: isA ? cur.stateB : step.to,
+          qAB: isA ? nextOut : inQueue,
+          qBA: isA ? inQueue : nextOut,
+          trace: [...cur.trace, `${role.name}!${fmtMsg(msg)}`],
+        }
+        if (!enqueue(nextState)) break
+      } else if (inQueue.length > 0) {
+        const incoming = inQueue[0]
+        if (incoming !== undefined && incoming.message === step.message) {
+          if (checkRecvMatch(step, incoming, role.name, cur.trace, findings)) {
+            moved = true
+            const nextIn = inQueue.slice(1)
+            const nextState: ProductState = {
+              stateA: isA ? step.to : cur.stateA,
+              stateB: isA ? cur.stateB : step.to,
+              qAB: isA ? outQueue : nextIn,
+              qBA: isA ? nextIn : outQueue,
+              trace: [...cur.trace, `${role.name}?${fmtMsg(incoming)}`],
+            }
+            if (!enqueue(nextState)) break
+          } else {
+            recvMismatch = true
+          }
+        }
+      }
+    }
+
+    if (!inconclusive && inQueue.length > 0) {
+      const incoming = inQueue[0]
+      const recvSteps = steps.filter((s) => s.direction === "recv")
+      if (incoming !== undefined && recvSteps.length > 0 && !recvSteps.some((s) => s.message === incoming.message) && !recvMismatch) {
+        if (peerEnd || !steps.some((s) => s.direction === "send")) {
+          const firstRecv = recvSteps[0]
+          if (firstRecv !== undefined) {
+            checkRecvMatch(firstRecv, incoming, role.name, cur.trace, findings)
+            recvMismatch = true
+          }
+        }
+      } else if (incoming !== undefined && ownEnd && !orphanKeys.has(curKey)) {
+        orphanKeys.add(curKey)
+        findings.push({
+          severity: "error",
+          code: "orphan-message",
+          location: `${role.name}:${isA ? cur.stateA : cur.stateB}`,
+          message: `Role "${role.name}" terminated while message "${fmtMsg(incoming)}" remained unconsumed.`,
+          trace: cur.trace,
+        })
+      }
+    }
+
+    return { moved, recvMismatch }
+  }
+
   while (head < queue.length && !inconclusive) {
     const cur = queue[head]
     head += 1
@@ -147,122 +234,11 @@ export const verifySessionProtocol = (roleA: SessionRole, roleB: SessionRole, op
       continue
     }
 
-    let moved = false
-    let recvMismatchOnA = false
-    let recvMismatchOnB = false
-
-    // Role A steps.
-    for (const step of stepsA) {
-      if (step.direction === "send") {
-        const nextLen = cur.qAB.length + 1
-        if (isQueueCapExceeded(nextLen, maxQueueDepth)) {
-          inconclusive = true
-          findings.push({
-            severity: "inconclusive",
-            code: "queue-cap-exceeded",
-            location: `${roleA.name}:${step.from}`,
-            message: `Channel ${roleA.name}->${roleB.name} exceeded maxQueueDepth=${maxQueueDepth}.`,
-            trace: cur.trace,
-          })
-          break
-        }
-        moved = true
-        const msg: QueuedMessage = { message: step.message, ...(step.payloadType !== undefined ? { payloadType: step.payloadType } : {}) }
-        if (!enqueue({ stateA: step.to, stateB: cur.stateB, qAB: [...cur.qAB, msg], qBA: cur.qBA, trace: [...cur.trace, `${roleA.name}!${fmtMsg(msg)}`] })) break
-      } else if (cur.qBA.length > 0) {
-        const incoming = cur.qBA[0]
-        if (incoming !== undefined && incoming.message === step.message) {
-          if (checkRecvMatch(step, incoming, roleA.name, cur.trace, findings)) {
-            moved = true
-            if (!enqueue({ stateA: step.to, stateB: cur.stateB, qAB: cur.qAB, qBA: cur.qBA.slice(1), trace: [...cur.trace, `${roleA.name}?${fmtMsg(incoming)}`] })) break
-          } else {
-            recvMismatchOnA = true
-          }
-        }
-      }
-    }
-
-    // If A has a waiting message and none of its recv steps matched the message name, flag unexpected-message.
-    if (!inconclusive && cur.qBA.length > 0) {
-      const incoming = cur.qBA[0]
-      const recvSteps = stepsA.filter((s) => s.direction === "recv")
-      if (incoming !== undefined && recvSteps.length > 0 && !recvSteps.some((s) => s.message === incoming.message) && !recvMismatchOnA) {
-        if (isEndB || !stepsA.some((s) => s.direction === "send")) {
-          const firstRecv = recvSteps[0]
-          if (firstRecv !== undefined) {
-            checkRecvMatch(firstRecv, incoming, roleA.name, cur.trace, findings)
-            recvMismatchOnA = true
-          }
-        }
-      } else if (incoming !== undefined && isEndA && !orphanKeys.has(curKey)) {
-        orphanKeys.add(curKey)
-        findings.push({
-          severity: "error",
-          code: "orphan-message",
-          location: `${roleA.name}:${cur.stateA}`,
-          message: `Role "${roleA.name}" terminated while message "${fmtMsg(incoming)}" remained unconsumed.`,
-          trace: cur.trace,
-        })
-      }
-    }
-
-    // Role B steps.
-    for (const step of stepsB) {
-      if (inconclusive) break
-      if (step.direction === "send") {
-        const nextLen = cur.qBA.length + 1
-        if (isQueueCapExceeded(nextLen, maxQueueDepth)) {
-          inconclusive = true
-          findings.push({
-            severity: "inconclusive",
-            code: "queue-cap-exceeded",
-            location: `${roleB.name}:${step.from}`,
-            message: `Channel ${roleB.name}->${roleA.name} exceeded maxQueueDepth=${maxQueueDepth}.`,
-            trace: cur.trace,
-          })
-          break
-        }
-        moved = true
-        const msg: QueuedMessage = { message: step.message, ...(step.payloadType !== undefined ? { payloadType: step.payloadType } : {}) }
-        if (!enqueue({ stateA: cur.stateA, stateB: step.to, qAB: cur.qAB, qBA: [...cur.qBA, msg], trace: [...cur.trace, `${roleB.name}!${fmtMsg(msg)}`] })) break
-      } else if (cur.qAB.length > 0) {
-        const incoming = cur.qAB[0]
-        if (incoming !== undefined && incoming.message === step.message) {
-          if (checkRecvMatch(step, incoming, roleB.name, cur.trace, findings)) {
-            moved = true
-            if (!enqueue({ stateA: cur.stateA, stateB: step.to, qAB: cur.qAB.slice(1), qBA: cur.qBA, trace: [...cur.trace, `${roleB.name}?${fmtMsg(incoming)}`] })) break
-          } else {
-            recvMismatchOnB = true
-          }
-        }
-      }
-    }
-
-    if (!inconclusive && cur.qAB.length > 0) {
-      const incoming = cur.qAB[0]
-      const recvSteps = stepsB.filter((s) => s.direction === "recv")
-      if (incoming !== undefined && recvSteps.length > 0 && !recvSteps.some((s) => s.message === incoming.message) && !recvMismatchOnB) {
-        if (isEndA || !stepsB.some((s) => s.direction === "send")) {
-          const firstRecv = recvSteps[0]
-          if (firstRecv !== undefined) {
-            checkRecvMatch(firstRecv, incoming, roleB.name, cur.trace, findings)
-            recvMismatchOnB = true
-          }
-        }
-      } else if (incoming !== undefined && isEndB && !orphanKeys.has(curKey)) {
-        orphanKeys.add(curKey)
-        findings.push({
-          severity: "error",
-          code: "orphan-message",
-          location: `${roleB.name}:${cur.stateB}`,
-          message: `Role "${roleB.name}" terminated while message "${fmtMsg(incoming)}" remained unconsumed.`,
-          trace: cur.trace,
-        })
-      }
-    }
+    const resA = stepRole(cur, curKey, roleA, roleB, stepsA, isEndA, isEndB, true)
+    const resB = stepRole(cur, curKey, roleB, roleA, stepsB, isEndB, isEndA, false)
 
     // Deadlock: no progress possible and not both terminal.
-    if (!moved && !recvMismatchOnA && !recvMismatchOnB && !(isEndA && isEndB) && !deadlockedKeys.has(curKey) && !orphanKeys.has(curKey)) {
+    if (!resA.moved && !resB.moved && !resA.recvMismatch && !resB.recvMismatch && !(isEndA && isEndB) && !deadlockedKeys.has(curKey) && !orphanKeys.has(curKey)) {
       deadlockedKeys.add(curKey)
       findings.push({
         severity: "error",

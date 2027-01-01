@@ -1,22 +1,28 @@
-// Batched Bayleaf composer checking extracted Angular obligations in one proveAgainstFrameworkKernel call.
-import type { BayleafBackend, BayleafMemberOutcome } from "../../verify/bayleaf"
-import type { VcCache } from "../../verify/cache"
-import { proveAgainstFrameworkKernel, type ComposeKernelResult } from "../../verify/kernel-compose"
+// Batched Bayleaf composer checking Angular obligations with symbolic reactive-graph, cleanup, purity, and async-race methods.
+import type { ProofLevel } from "../../receipt"
+import type { BayleafMemberOutcome } from "../../verify/bayleaf"
+import type { ComposeKernelResult } from "../../verify/kernel-compose"
+import {
+  emitAsyncRaceMethod,
+  emitCleanupBalanceMethod,
+  emitPurityCfgMethod,
+  emitReactiveCycleMethod,
+  formatReactiveCounterexample,
+  type ReactiveCeContext,
+  type ReactiveEdge,
+} from "../../verify/symbolic-reactive"
+import { indexBayleafMembers, optCounterexample, runFrameworkKernel, type FrameworkComposeOptions } from "../compose-helpers"
 import type { AngularObligation, AngularObligationKind } from "./extract"
 
-export interface AngularComposeOptions {
-  readonly timeoutMs?: number
-  readonly backend?: BayleafBackend
-  readonly cache?: VcCache
-  readonly signal?: AbortSignal
-}
+export type AngularComposeOptions = FrameworkComposeOptions
 
 export interface AngularVerifiedObligation {
   readonly obligation: AngularObligation
   readonly memberName: string
   readonly verified: boolean
   readonly outcome: "proved" | "refuted" | "unverified"
-  readonly proofLevel: "smt-proved" | "static-ir-proved"
+  readonly proofLevel: ProofLevel
+  readonly counterexample?: string
 }
 
 export interface AngularBatchComposeResult {
@@ -24,107 +30,77 @@ export interface AngularBatchComposeResult {
   readonly verified: readonly AngularVerifiedObligation[]
 }
 
-const SUB_STRATEGIES: Readonly<Record<string, string>> = {
-  takeUntilDestroyed: "TakeUntilDestroyed",
-  takeUntil: "TakeUntilDestroySubject",
-  destroyRef: "DestroyRefOnDestroy",
-  ngOnDestroy: "NgOnDestroyUnsubscribe",
+const subMethod = (name: string, ob: AngularObligation): string =>
+  emitCleanupBalanceMethod({
+    id: name,
+    resource: ob.symbol,
+    branches: ob.cleanupBranches ?? [{ label: ob.strategy ?? ob.symbol, acquires: true, disposes: ob.safe }],
+  })
+
+const computedMethod = (name: string, ob: AngularObligation): string =>
+  emitPurityCfgMethod({
+    id: name,
+    subject: ob.signalName ?? ob.symbol,
+    branches: ob.branches ?? [{ label: "computed", reads: 1, writes: ob.safe ? 0 : 1 }],
+  })
+
+const effectMethod = (name: string, ob: AngularObligation): string => {
+  const sig = ob.signalName ?? ob.symbol
+  const edges: readonly ReactiveEdge[] = ob.safe
+    ? ob.strategy === "guarded"
+      ? [{ from: sig, to: sig, guarded: true }]
+      : [{ from: sig, to: `${sig}_out`, guarded: false }]
+    : [{ from: sig, to: sig, guarded: false }]
+  return emitReactiveCycleMethod({ id: name, nodes: [sig], edges, guards: ob.safe && ob.strategy === "guarded" ? [sig] : [] })
 }
 
-const subStrategyToDafny = (strategy: string | undefined): string => (strategy !== undefined ? (SUB_STRATEGIES[strategy] ?? "NoCleanup") : "NoCleanup")
-
-const subLemma = (name: string, ob: AngularObligation): string => {
-  const strat = subStrategyToDafny(ob.strategy)
-  return ob.safe
-    ? `  lemma ${name}(events: seq<SubEvent>)
-    ensures RunSubTrace(InitSubState(${strat}), events).leakedAfterDestroy == 0
-  {
-    SubTracePreservesNoLeak(InitSubState(${strat}), events);
-  }`
-    : `  lemma ${name}()
-    ensures DestroyComponent(SubState(true, 1, 0, NoCleanup)).leakedAfterDestroy == 0
-  {
-  }`
+const onPushMethod = (name: string, ob: AngularObligation): string => {
+  const ops = ob.onPushOps !== undefined && ob.onPushOps.length > 0 ? ob.onPushOps : [ob.safe ? "replace-ref" : "mutate-in-place"]
+  const replay = ops.map((op) => (op === "replace-ref" ? "    cur := ReplaceRef(cur, cur.refId + 1);" : "    cur := MutateInPlace(cur);"))
+  return [
+    `  method ${name}(slot: InputSlot) returns (synced: bool)`,
+    "    requires slot.renderedVersion == slot.contentVersion",
+    "    ensures synced",
+    "  {",
+    "    var prevRef := slot.refId;",
+    "    var cur := slot;",
+    ...replay,
+    "    cur := RunChangeDetection(OnPushCD, prevRef, cur);",
+    "    synced := cur.renderedVersion == cur.contentVersion;",
+    "  }",
+  ].join("\n")
 }
 
-const computedLemma = (name: string, ob: AngularObligation): string =>
-  ob.safe
-    ? `  lemma ${name}(sigId: int)
-    ensures ComputedPure(StepComputed(InitComputed(), SigRead(sigId)))
-  {
-    PureReadPreservesComputed(InitComputed(), sigId);
-  }`
-    : `  lemma ${name}(sigId: int)
-    ensures ComputedPure(StepComputed(InitComputed(), SigSet(sigId)))
-  {
-  }`
-
-const effectLemma = (name: string, ob: AngularObligation): string =>
-  ob.safe
-    ? `  lemma ${name}(sigId: int)
-    ensures EvaluateEffect(EffectSpec(sigId, sigId, true, true, 1)) != EffectCycles
-  {
-    AcyclicEffectNeverCycles(EffectSpec(sigId, sigId, true, true, 1));
-  }`
-    : `  lemma ${name}(sigId: int)
-    ensures EvaluateEffect(EffectSpec(sigId, sigId, false, false, 0)) != EffectCycles
-  {
-  }`
-
-const onPushLemma = (name: string, ob: AngularObligation): string =>
-  ob.safe
-    ? `  lemma ${name}(slot: InputSlot)
-    ensures var updated := ReplaceRef(slot, slot.refId + 1);
-            RunChangeDetection(OnPushCD, slot.refId, updated).renderedVersion == updated.contentVersion
-  {
-    OnPushNewRefUpdatesView(slot, slot.refId + 1);
-  }`
-    : `  lemma ${name}(slot: InputSlot)
-    requires slot.renderedVersion == slot.contentVersion
-    ensures var mutated := MutateInPlace(slot);
-            RunChangeDetection(OnPushCD, slot.refId, mutated).renderedVersion == mutated.contentVersion
-  {
-  }`
-
-const flattenLemma = (name: string, ob: AngularObligation): string => {
-  if (!ob.safe) {
-    return `  lemma ${name}()
-    ensures var s1 := StartFlattenReq(InitRaceState(MergeMap));
-            var s2 := StartFlattenReq(s1);
-            var s3 := CompleteFlattenReq(s2, 1);
-            CompleteFlattenReq(s3, 0).staleOverwrites == 0
-  {
-  }`
-  }
-  const op = ob.strategy === "exhaustMap" ? "ExhaustMap" : "SwitchMap"
-  const helper = op === "ExhaustMap" ? "ExhaustMapPreventsStaleOverwrite" : "SwitchMapPreventsStaleOverwrite"
-  return `  lemma ${name}(s: RaceState, reqId: int)
-    requires ValidRaceState(s) && s.op == ${op} && (reqId < s.committedReq || reqId != s.activeReq)
-    ensures CompleteFlattenReq(s, reqId).staleOverwrites == s.staleOverwrites
-  {
-    ${helper}(s, reqId);
-  }`
+const flattenMethod = (name: string, ob: AngularObligation): string => {
+  const isSwitch = ob.strategy === "switchMap"
+  const isExhaust = ob.strategy === "exhaustMap"
+  const isConcat = ob.strategy === "concatMap"
+  const flattenOp = ob.flattenOp ?? (isSwitch ? "SwitchMap" : isExhaust ? "ExhaustMap" : isConcat ? "ConcatMap" : "MergeMap")
+  return emitAsyncRaceMethod({
+    id: name,
+    writeTarget: ob.symbol,
+    awaitCount: 1,
+    hasCleanup: ob.safe && isSwitch,
+    hasAbortCheck: false,
+    hasEpochCheck: ob.safe && (isExhaust || isConcat),
+    flattenOp,
+  })
 }
 
-const LEMMA_BUILDERS: Readonly<Record<AngularObligationKind, (name: string, ob: AngularObligation) => string>> = {
-  subscription: subLemma,
-  computed: computedLemma,
-  effect: effectLemma,
-  onpush: onPushLemma,
-  flatten: flattenLemma,
+const MEMBER_BUILDERS: Readonly<Record<AngularObligationKind, (name: string, ob: AngularObligation) => string>> = {
+  subscription: subMethod,
+  computed: computedMethod,
+  effect: effectMethod,
+  onpush: onPushMethod,
+  flatten: flattenMethod,
 }
 
 const memberNameFor = (idx: number, ob: AngularObligation): string => `Ob${idx}_${ob.kind}`
 
 /** Build a single batched Dafny module checking all extracted Angular obligations against `AngularSignalsRxKernel`. */
 export const buildAngularBatchModule = (moduleName: string, obligations: readonly AngularObligation[]): string => {
-  const lemmas = obligations.map((ob, idx) => LEMMA_BUILDERS[ob.kind](memberNameFor(idx, ob), ob)).join("\n\n")
-  return `module ${moduleName} {
-  import opened AngularSignalsRxKernel
-
-${lemmas}
-}
-`
+  const members = obligations.map((ob, idx) => MEMBER_BUILDERS[ob.kind](memberNameFor(idx, ob), ob)).join("\n\n")
+  return `module ${moduleName} {\n  import opened AngularSignalsRxKernel\n\n${members}\n}\n`
 }
 
 const outcomeFromMember = (member: BayleafMemberOutcome | undefined): AngularVerifiedObligation["outcome"] => {
@@ -133,27 +109,27 @@ const outcomeFromMember = (member: BayleafMemberOutcome | undefined): AngularVer
   return member.outcome === "Errors" ? "refuted" : "unverified"
 }
 
-const proofLevelFor = (outcome: AngularVerifiedObligation["outcome"]): AngularVerifiedObligation["proofLevel"] =>
-  outcome === "proved" || outcome === "refuted" ? "smt-proved" : "static-ir-proved"
-
-const optFields = (opts: AngularComposeOptions): Partial<Pick<AngularComposeOptions, "backend" | "cache" | "signal">> => ({
-  ...(opts.backend !== undefined ? { backend: opts.backend } : {}),
-  ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-  ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-})
+const ceContextFor = (ob: AngularObligation): ReactiveCeContext => {
+  const kind: ReactiveCeContext["kind"] = ob.kind === "subscription" ? "cleanup" : ob.kind === "computed" ? "purity" : ob.kind === "flatten" ? "async-race" : "cycle"
+  const branchLabels = ob.kind === "computed" ? ob.branches?.map((b) => b.label) : ob.kind === "subscription" ? ob.cleanupBranches?.map((b) => b.label) : undefined
+  return { kind, subject: ob.signalName ?? ob.symbol, ...(branchLabels !== undefined ? { branchLabels } : {}), fallback: ob.counterexample ?? ob.detail }
+}
 
 const mapMemberOutcomes = (moduleName: string, obligations: readonly AngularObligation[], res: ComposeKernelResult): readonly AngularVerifiedObligation[] => {
-  const byName = new Map(res.members.map((m) => [m.name, m]))
+  const byName = indexBayleafMembers(res.members)
   return obligations.map((ob, idx) => {
     const shortName = memberNameFor(idx, ob)
     const member = byName.get(`${moduleName}.${shortName}`) ?? byName.get(shortName)
     const outcome = outcomeFromMember(member)
+    const proofLevel: ProofLevel = outcome === "proved" || outcome === "refuted" ? "smt-proved" : "static-ir-proved"
+    const ce = ob.kind !== "onpush" && outcome === "refuted" ? formatReactiveCounterexample(member?.counterexample, ceContextFor(ob)) : ob.counterexample
     return {
       obligation: ob,
       memberName: `${moduleName}.${shortName}`,
       verified: outcome === "proved",
       outcome,
-      proofLevel: proofLevelFor(outcome),
+      proofLevel,
+      ...optCounterexample(ce),
     }
   })
 }
@@ -163,13 +139,6 @@ export const verifyAngularBatchWithBayleaf = async (obligations: readonly Angula
   if (obligations.length === 0) return { verified: [] }
   const moduleName = "AngularBatchCheck"
   const userModuleSource = buildAngularBatchModule(moduleName, obligations)
-  const kernelResult = await proveAgainstFrameworkKernel({
-    kernelId: "angular/SignalsRxKernel",
-    userModuleName: moduleName,
-    userModuleSource,
-    ruleId: "angular/SignalsRxKernel",
-    timeoutMs: opts.timeoutMs ?? 12_000,
-    ...optFields(opts),
-  })
+  const kernelResult = await runFrameworkKernel("angular/SignalsRxKernel", moduleName, userModuleSource, "angular/SignalsRxKernel", opts)
   return { kernelResult, verified: mapMemberOutcomes(moduleName, obligations, kernelResult) }
 }

@@ -1,226 +1,116 @@
 // TypeScript AST extractor for Next.js Server Actions, cache isolation, Route Handlers, and swallowed control-flow signals.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { findFailingBranchAssignment, formatBranchCounterexample, lowerBodyToCfg } from "../../verify/symbolic-cfg"
+import {
+  MUTATING_HTTP_METHODS,
+  NEXTJS_CUE_RE,
+  NEXTJS_RULE_IDS,
+  RETHROW_HELPERS,
+  ROUTE_FILE_RE,
+  TENANT_FETCHERS,
+  TENANT_IDENT_RE,
+  authMessageFor,
+  collectExportedHandlers,
+  collectLocalFns,
+  collectPrincipalBindings,
+  createNextjsAuthClassifier,
+  extractFnName,
+  firstAuthPos,
+  firstMutation,
+  hasBodyDirective,
+  hasLeadingDirective,
+  isFn,
+  isTopLevelExportedFn,
+  nextjsSignalClassifier,
+  paramNamesOf,
+  preserveSwallowedCatches,
+  pushOb,
+  signalMessage,
+  signalNameOf,
+  simulateAuthCfg,
+  simulateSignalCfg,
+  walkLocal,
+  type CallNode,
+  type CatchNode,
+  type FnNode,
+  type NextjsAuthOptions,
+  type NextjsObligation,
+  type NextjsRuleId,
+  type NextjsSignalKind,
+} from "./extract-helpers"
 
-export type NextjsRuleId = "nextjs/server-action-auth" | "nextjs/cache-tenant-isolation" | "nextjs/redirect-swallowed" | "nextjs/route-handler-auth"
-
-export const NEXTJS_RULE_IDS: readonly NextjsRuleId[] = ["nextjs/server-action-auth", "nextjs/cache-tenant-isolation", "nextjs/redirect-swallowed", "nextjs/route-handler-auth"]
-
-export type NextjsSignalKind = "RedirectSignal" | "NotFoundSignal" | "ForbiddenSignal" | "UnauthorizedSignal"
-
-export interface NextjsObligation {
-  readonly ruleId: NextjsRuleId
-  readonly file: string
-  readonly line: number
-  readonly subject: string
-  readonly safe: boolean
-  readonly message: string
-  readonly counterexample?: string
-  readonly signalKind?: NextjsSignalKind
-  readonly catchMode?: "OutsideTry" | "RethrowsSignal" | "SwallowsSignal"
-}
-
-type FnNode = import("typescript").FunctionLikeDeclaration
-type CallNode = import("typescript").CallExpression
-type CatchNode = import("typescript").CatchClause
-type StmtNode = import("typescript").Statement
-type TaggedNode = import("typescript").TaggedTemplateExpression
-
-const NEXTJS_CUE_RE = /["']use (?:server|cache)["']|["']next\/(?:cache|navigation|headers|server)["']/
-const ROUTE_FILE_RE = /(?:^|\/)route\.[cm]?[jt]sx?$/i
-const MUTATING_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"])
-const WRITE_METHODS = new Set(["insert", "update", "delete", "create", "upsert", "createMany", "updateMany", "deleteMany"])
-const DB_ROOTS = new Set(["prisma", "db", "sql", "tx", "knex", "drizzle"])
-const AUTH_CALLEES = new Set([
-  "auth",
-  "getSession",
-  "getServerSession",
-  "currentUser",
-  "getUser",
-  "getCurrentUser",
-  "validateRequest",
-  "requireAuth",
-  "verifySession",
-  "requireUser",
-  "assertAuth",
-  "getAuth",
-  "authz",
-])
-const TENANT_IDENT_RE = /^(?:tenantId|tenant_id|userId|user_id|orgId|org_id|organizationId|accountId|workspaceId|teamId|session|currentUser|user)$/
-const TENANT_FETCHERS = new Set(["auth", "getSession", "getServerSession", "currentUser", "cookies", "headers"])
-const SQL_WRITE_RE = /\b(?:INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE)\b/i
-const RETHROW_HELPERS = new Set(["unstable_rethrow", "isRedirectError", "isNotFoundError", "isForbiddenError", "isUnauthorizedError"])
-const CONTROL_FLOW_SIGNALS: Readonly<Record<string, NextjsSignalKind>> = {
-  redirect: "RedirectSignal",
-  permanentRedirect: "RedirectSignal",
-  notFound: "NotFoundSignal",
-  forbidden: "ForbiddenSignal",
-  unauthorized: "UnauthorizedSignal",
-}
+export { NEXTJS_RULE_IDS, type NextjsAuthOptions, type NextjsObligation, type NextjsRuleId, type NextjsSignalKind }
 
 /** Fast regex cue check for Next.js Server files or App Router `route.*` handlers. */
 export const hasNextjsCue = (filePath: string, code: string): boolean => ROUTE_FILE_RE.test(filePath) || NEXTJS_CUE_RE.test(code)
 
-const isFn = (ts: TsModule, n: TsNode): n is FnNode => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
-const isDirective = (ts: TsModule, stmt: StmtNode, value: string): boolean =>
-  ts.isExpressionStatement(stmt) && ts.isStringLiteral(stmt.expression) && stmt.expression.text === value
-const hasLeadingDirective = (ts: TsModule, stmts: readonly StmtNode[], value: string): boolean => stmts.length > 0 && isDirective(ts, stmts[0]!, value)
-const hasBodyDirective = (ts: TsModule, fn: FnNode, value: string): boolean => fn.body !== undefined && ts.isBlock(fn.body) && hasLeadingDirective(ts, fn.body.statements, value)
-const hasExportMod = (ts: TsModule, n: TsNode): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
-
-const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void): void => {
-  const step = (n: TsNode): void => {
-    if (n !== root && isFn(ts, n)) return
-    visit(n)
-    ts.forEachChild(n, step)
-  }
-  step(root)
+interface AuthExtractCtx {
+  readonly localFns: ReadonlyMap<string, FnNode>
+  readonly authFunctions?: ReadonlySet<string>
 }
 
-const pushOb = (obs: NextjsObligation[], sf: TsSourceFile, file: string, node: TsNode, info: Omit<NextjsObligation, "file" | "line">): void => {
-  obs.push({ ...info, file, line: lineOf(sf, node) })
+const emitAuthCheckOb = (
+  ts: TsModule,
+  obs: NextjsObligation[],
+  sf: TsSourceFile,
+  file: string,
+  ruleId: NextjsRuleId,
+  subject: string,
+  fnBody: TsNode,
+  mutNode: TsNode,
+  authCtx: AuthExtractCtx
+): void => {
+  const principalBindings = collectPrincipalBindings(ts, sf, fnBody, authCtx.localFns)
+  const authPos = firstAuthPos(ts, sf, fnBody, authCtx.localFns, principalBindings, authCtx.authFunctions)
+  const rawCfg = lowerBodyToCfg(ts, sf, fnBody, createNextjsAuthClassifier(authCtx.localFns, principalBindings, authCtx.authFunctions))
+  const cfg = preserveSwallowedCatches(ts, sf, fnBody, rawCfg)
+  const failingEnv = findFailingBranchAssignment(cfg, (env) => simulateAuthCfg(cfg.stmts, env) !== undefined)
+  const safe = cfg.overBudget ? authPos !== undefined && authPos < mutNode.getStart(sf) : failingEnv === undefined
+  const hit = failingEnv !== undefined ? simulateAuthCfg(cfg.stmts, failingEnv) : undefined
+  const summary =
+    hit !== undefined
+      ? `line ${hit.line} ${hit.label} runs unauthenticated`
+      : `An unauthenticated caller can invoke "${subject}" and run a database write before any auth check executes.`
+  const counterexample = safe ? undefined : formatBranchCounterexample(cfg, undefined, summary, failingEnv)
+  const message = authMessageFor(ruleId === "nextjs/server-action-auth" ? "Server Action" : "Route Handler", subject, safe, authPos !== undefined)
+  pushOb(obs, sf, file, mutNode, { ruleId, subject, safe, message, cfg, ...(counterexample !== undefined ? { counterexample } : {}) })
 }
 
-const rootIdentName = (ts: TsModule, expr: TsExpression): string | undefined => {
-  let cur = unwrapExpr(ts, expr)
-  while (ts.isPropertyAccessExpression(cur)) cur = unwrapExpr(ts, cur.expression)
-  return ts.isIdentifier(cur) ? cur.text : undefined
-}
-
-const isWriteMember = (name: string, root: string | undefined): boolean => WRITE_METHODS.has(name) || (root !== undefined && DB_ROOTS.has(root) && name === "execute")
-
-const isWriteCall = (ts: TsModule, call: CallNode): boolean => {
-  const callee = unwrapExpr(ts, call.expression)
-  if (!ts.isPropertyAccessExpression(callee)) return false
-  return isWriteMember(callee.name.text, rootIdentName(ts, callee.expression))
-}
-
-const templateText = (ts: TsModule, node: TaggedNode): string => (ts.isNoSubstitutionTemplateLiteral(node.template) ? node.template.text : node.template.head.text)
-
-const isSqlWriteTemplate = (ts: TsModule, node: TaggedNode): boolean => {
-  const tag = unwrapExpr(ts, node.tag)
-  return ts.isIdentifier(tag) && tag.text === "sql" && SQL_WRITE_RE.test(templateText(ts, node))
-}
-
-const isMutationNode = (ts: TsModule, n: TsNode): boolean => (ts.isCallExpression(n) && isWriteCall(ts, n)) || (ts.isTaggedTemplateExpression(n) && isSqlWriteTemplate(ts, n))
-
-const firstMutation = (ts: TsModule, root: TsNode): TsNode | undefined => {
-  let hit: TsNode | undefined
-  walkLocal(ts, root, (n) => {
-    const found = hit === undefined && isMutationNode(ts, n)
-    if (found) hit = n
-  })
-  return hit
-}
-
-const pickAuthName = (name: string): string | undefined => (AUTH_CALLEES.has(name) ? name : undefined)
-
-const authCalleeName = (ts: TsModule, call: CallNode): string | undefined => {
-  const callee = unwrapExpr(ts, call.expression)
-  if (ts.isIdentifier(callee)) return pickAuthName(callee.text)
-  return ts.isPropertyAccessExpression(callee) ? pickAuthName(callee.name.text) : undefined
-}
-
-const minPos = (cur: number | undefined, next: number): number => (cur === undefined || next < cur ? next : cur)
-
-const firstAuthPos = (ts: TsModule, sf: TsSourceFile, root: TsNode): number | undefined => {
-  let earliest: number | undefined
-  walkLocal(ts, root, (n) => {
-    if (ts.isCallExpression(n) && authCalleeName(ts, n) !== undefined) earliest = minPos(earliest, n.getStart(sf))
-  })
-  return earliest
-}
-
-const paramNamesOf = (ts: TsModule, fn: FnNode): ReadonlySet<string> => {
-  const out = new Set<string>()
-  const collect = (pat: import("typescript").BindingName): void => {
-    if (ts.isIdentifier(pat)) out.add(pat.text)
-    else pat.elements.forEach((el) => (ts.isBindingElement(el) ? collect(el.name) : undefined))
-  }
-  fn.parameters.forEach((p) => collect(p.name))
-  return out
-}
-
-const varParentName = (ts: TsModule, node: TsNode): string => (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) ? node.name.text : "anonymous")
-
-const extractFnName = (ts: TsModule, fn: FnNode): string => (fn.name !== undefined && ts.isIdentifier(fn.name) ? fn.name.text : varParentName(ts, fn.parent))
-
-const isExportedStmtFn = (ts: TsModule, s: StmtNode): import("typescript").FunctionDeclaration | undefined => {
-  if (ts.isFunctionDeclaration(s) && hasExportMod(ts, s)) return s
-  return undefined
-}
-
-const varDeclFn = (ts: TsModule, d: import("typescript").VariableDeclaration): { readonly name: string; readonly fn: FnNode } | undefined => {
-  if (!ts.isIdentifier(d.name) || d.initializer === undefined) return undefined
-  const init = unwrapExpr(ts, d.initializer)
-  return isFn(ts, init) ? { name: d.name.text, fn: init } : undefined
-}
-
-const exportedVarHandlers = (ts: TsModule, s: StmtNode): { readonly name: string; readonly fn: FnNode }[] => {
-  if (!ts.isVariableStatement(s) || !hasExportMod(ts, s)) return []
-  return s.declarationList.declarations.flatMap((d) => {
-    const hit = varDeclFn(ts, d)
-    return hit === undefined ? [] : [hit]
-  })
-}
-
-const collectExportedHandlers = (ts: TsModule, sf: TsSourceFile): { readonly name: string; readonly fn: FnNode }[] =>
-  sf.statements.flatMap((s) => {
-    const fn = isExportedStmtFn(ts, s)
-    return fn?.name !== undefined ? [{ name: fn.name.text, fn }] : exportedVarHandlers(ts, s)
-  })
-
-const authMessageFor = (kindLabel: string, subject: string, safe: boolean, hasAuth: boolean): string => {
-  if (safe) return `${kindLabel} "${subject}" verifies authentication before mutating persistent state.`
-  return hasAuth
-    ? `${kindLabel} "${subject}" calls auth check after a DB mutation. Move auth verification before every write.`
-    : `${kindLabel} "${subject}" mutates persistent state without in-handler auth verification.`
-}
-
-const authCounterexample = (safe: boolean, subject: string): { readonly counterexample?: string } =>
-  safe ? {} : { counterexample: `Unauthenticated caller invokes "${subject}" and executes DbWrite with authChecked == false (unauthWrites == 1).` }
-
-const emitAuthCheckOb = (obs: NextjsObligation[], sf: TsSourceFile, file: string, ruleId: NextjsRuleId, subject: string, mutNode: TsNode, authPos: number | undefined): void => {
-  const safe = authPos !== undefined && authPos < mutNode.getStart(sf)
-  const kindLabel = ruleId === "nextjs/server-action-auth" ? "Server Action" : "Route Handler"
-  const message = authMessageFor(kindLabel, subject, safe, authPos !== undefined)
-  pushOb(obs, sf, file, mutNode, { ruleId, subject, safe, message, ...authCounterexample(safe, subject) })
-}
-
-const checkServerActionFn = (ts: TsModule, sf: TsSourceFile, file: string, fn: FnNode, obs: NextjsObligation[]): void => {
+const checkServerActionFn = (ts: TsModule, sf: TsSourceFile, file: string, fn: FnNode, obs: NextjsObligation[], authCtx: AuthExtractCtx): void => {
   if (fn.body === undefined) return
   const mutNode = firstMutation(ts, fn.body)
   if (mutNode === undefined) return
-  emitAuthCheckOb(obs, sf, file, "nextjs/server-action-auth", extractFnName(ts, fn), mutNode, firstAuthPos(ts, sf, fn.body))
+  emitAuthCheckOb(ts, obs, sf, file, "nextjs/server-action-auth", extractFnName(ts, fn), fn.body, mutNode, authCtx)
 }
 
 const isTargetActionBody = (ts: TsModule, fileUseServer: boolean, n: FnNode): boolean => hasBodyDirective(ts, n, "use server") || (fileUseServer && isTopLevelExportedFn(ts, n))
-
 const isActionTarget = (ts: TsModule, fileUseServer: boolean, n: TsNode): n is FnNode => isFn(ts, n) && n.body !== undefined && isTargetActionBody(ts, fileUseServer, n)
 
-const isTopLevelExportedFn = (ts: TsModule, fn: FnNode): boolean => {
-  if (ts.isFunctionDeclaration(fn)) return hasExportMod(ts, fn)
-  const stmt = fn.parent?.parent?.parent
-  return stmt !== undefined && ts.isVariableStatement(stmt) && hasExportMod(ts, stmt)
-}
-
-const collectServerActions = (ts: TsModule, sf: TsSourceFile, file: string, obs: NextjsObligation[]): void => {
+const collectServerActions = (ts: TsModule, sf: TsSourceFile, file: string, obs: NextjsObligation[], authCtx: AuthExtractCtx): void => {
   const fileUseServer = hasLeadingDirective(ts, sf.statements, "use server")
   const visit = (n: TsNode): void => {
-    if (isActionTarget(ts, fileUseServer, n)) checkServerActionFn(ts, sf, file, n, obs)
+    if (isActionTarget(ts, fileUseServer, n)) checkServerActionFn(ts, sf, file, n, obs, authCtx)
     ts.forEachChild(n, visit)
   }
   visit(sf)
 }
 
-const checkMutatingHandler = (ts: TsModule, sf: TsSourceFile, file: string, h: { readonly name: string; readonly fn: FnNode }, obs: NextjsObligation[]): void => {
+const checkMutatingHandler = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  file: string,
+  h: { readonly name: string; readonly fn: FnNode },
+  obs: NextjsObligation[],
+  authCtx: AuthExtractCtx
+): void => {
   if (!MUTATING_HTTP_METHODS.has(h.name) || h.fn.body === undefined) return
   const mutNode = firstMutation(ts, h.fn.body)
-  if (mutNode !== undefined) emitAuthCheckOb(obs, sf, file, "nextjs/route-handler-auth", h.name, mutNode, firstAuthPos(ts, sf, h.fn.body))
+  if (mutNode !== undefined) emitAuthCheckOb(ts, obs, sf, file, "nextjs/route-handler-auth", h.name, h.fn.body, mutNode, authCtx)
 }
 
-const collectRouteHandlers = (ts: TsModule, sf: TsSourceFile, file: string, obs: NextjsObligation[]): void => {
+const collectRouteHandlers = (ts: TsModule, sf: TsSourceFile, file: string, obs: NextjsObligation[], authCtx: AuthExtractCtx): void => {
   if (!ROUTE_FILE_RE.test(file)) return
-  collectExportedHandlers(ts, sf).forEach((h) => checkMutatingHandler(ts, sf, file, h, obs))
+  collectExportedHandlers(ts, sf).forEach((h) => checkMutatingHandler(ts, sf, file, h, obs, authCtx))
 }
 
 const isPropName = (ts: TsModule, n: TsNode): boolean => ts.isPropertyAccessExpression(n.parent) && n.parent.name === n
@@ -248,8 +138,7 @@ const collectKeyIdents = (ts: TsModule, keyArg: TsExpression | undefined): Set<s
   const keys = new Set<string>()
   if (keyArg === undefined) return keys
   const visit = (n: TsNode): void => {
-    if (ts.isIdentifier(n)) keys.add(n.text)
-    if (ts.isStringLiteral(n)) keys.add(n.text)
+    if (ts.isIdentifier(n) && !isPropName(ts, n) && !isObjPropKey(ts, n)) keys.add(n.text)
     ts.forEachChild(n, visit)
   }
   visit(keyArg)
@@ -258,21 +147,36 @@ const collectKeyIdents = (ts: TsModule, keyArg: TsExpression | undefined): Set<s
 
 const isScopedRefKeyed = (ref: string, params: ReadonlySet<string>, keyIdents: ReadonlySet<string>): boolean => !TENANT_FETCHERS.has(ref) && (params.has(ref) || keyIdents.has(ref))
 
-const emitCacheOb = (obs: NextjsObligation[], sf: TsSourceFile, file: string, node: TsNode, label: string, unkeyed: readonly string[]): void => {
+const emitCacheOb = (
+  obs: NextjsObligation[],
+  sf: TsSourceFile,
+  file: string,
+  node: TsNode,
+  label: string,
+  refs: readonly string[],
+  keyedRefs: readonly string[],
+  unkeyed: readonly string[]
+): void => {
   const safe = unkeyed.length === 0
   const detail = unkeyed.join(", ")
   const msg = safe
     ? `Cached function "${label}" isolates tenant-scoped state in its cache key/parameters.`
     : `Cached function "${label}" reads tenant-scoped value (${detail}) without including it in cache key or parameters.`
   const ce = safe ? undefined : `Tenant 1 warms "${label}"; tenant 2 receives tenant 1's cached entry because key lacks ${detail}.`
-  pushOb(obs, sf, file, node, { ruleId: "nextjs/cache-tenant-isolation", subject: label, safe, message: msg, ...(ce !== undefined ? { counterexample: ce } : {}) })
+  pushOb(obs, sf, file, node, {
+    ruleId: "nextjs/cache-tenant-isolation",
+    subject: label,
+    safe,
+    message: msg,
+    tenantRefs: refs,
+    keyedRefs,
+    ...(ce !== undefined ? { counterexample: ce } : {}),
+  })
 }
-
 const unwrapCacheFn = (ts: TsModule, arg: TsExpression | undefined): FnNode | undefined => {
   const inner = arg === undefined ? undefined : unwrapExpr(ts, arg)
   return inner !== undefined && isFn(ts, inner) ? inner : undefined
 }
-
 const checkUnstableCacheCall = (ts: TsModule, sf: TsSourceFile, file: string, call: CallNode, obs: NextjsObligation[]): void => {
   const fn = unwrapCacheFn(ts, call.arguments[0])
   if (fn?.body === undefined) return
@@ -286,10 +190,11 @@ const checkUnstableCacheCall = (ts: TsModule, sf: TsSourceFile, file: string, ca
     file,
     call,
     "unstable_cache",
+    refs,
+    [...new Set([...params, ...keys])].filter((k) => !TENANT_FETCHERS.has(k)),
     refs.filter((r) => !isScopedRefKeyed(r, params, keys))
   )
 }
-
 const checkUseCacheFn = (ts: TsModule, sf: TsSourceFile, file: string, fn: FnNode, obs: NextjsObligation[]): void => {
   if (fn.body === undefined) return
   const refs = [...collectTenantRefs(ts, fn.body)]
@@ -301,14 +206,14 @@ const checkUseCacheFn = (ts: TsModule, sf: TsSourceFile, file: string, fn: FnNod
     file,
     fn,
     extractFnName(ts, fn),
+    refs,
+    [...params].filter((k) => !TENANT_FETCHERS.has(k)),
     refs.filter((r) => !isScopedRefKeyed(r, params, new Set()))
   )
 }
 
 const isTargetUseCacheBody = (ts: TsModule, fileUseCache: boolean, n: FnNode): boolean => hasBodyDirective(ts, n, "use cache") || (fileUseCache && isTopLevelExportedFn(ts, n))
-
 const isUseCacheTarget = (ts: TsModule, fileUseCache: boolean, n: TsNode): n is FnNode => isFn(ts, n) && n.body !== undefined && isTargetUseCacheBody(ts, fileUseCache, n)
-
 const isUnstableCacheCall = (ts: TsModule, n: TsNode): n is CallNode => ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "unstable_cache"
 
 const collectCacheObs = (ts: TsModule, sf: TsSourceFile, file: string, obs: NextjsObligation[]): void => {
@@ -319,13 +224,6 @@ const collectCacheObs = (ts: TsModule, sf: TsSourceFile, file: string, obs: Next
     ts.forEachChild(n, visit)
   }
   visit(sf)
-}
-
-const signalNameOf = (ts: TsModule, call: CallNode): { readonly name: string; readonly kind: NextjsSignalKind } | undefined => {
-  const callee = unwrapExpr(ts, call.expression)
-  if (!ts.isIdentifier(callee)) return undefined
-  const kind = CONTROL_FLOW_SIGNALS[callee.text]
-  return kind !== undefined ? { name: callee.text, kind } : undefined
 }
 
 const isRethrowNode = (ts: TsModule, n: TsNode): boolean =>
@@ -340,7 +238,6 @@ const catchRethrows = (ts: TsModule, clause: CatchNode): boolean => {
 }
 
 const catchOfTry = (ts: TsModule, parent: TsNode, child: TsNode): CatchNode | undefined => (ts.isTryStatement(parent) && parent.tryBlock === child ? parent.catchClause : undefined)
-
 const isOuterFnNode = (ts: TsModule, cur: TsNode, origin: TsNode): boolean => cur !== origin && isFn(ts, cur)
 
 const findEnclosingCatch = (ts: TsModule, node: TsNode): CatchNode | undefined => {
@@ -354,11 +251,6 @@ const findEnclosingCatch = (ts: TsModule, node: TsNode): CatchNode | undefined =
   return undefined
 }
 
-const signalMessage = (name: string, rethrows: boolean): string =>
-  rethrows
-    ? `${name}() inside try/catch is rethrown cleanly via throw/unstable_rethrow/isRedirectError.`
-    : `${name}() inside try block is swallowed by catch without rethrowing (unstable_rethrow / isRedirectError / throw).`
-
 const emitCaughtSignalOb = (
   ts: TsModule,
   obs: NextjsObligation[],
@@ -368,19 +260,24 @@ const emitCaughtSignalOb = (
   sig: { readonly name: string; readonly kind: NextjsSignalKind },
   clause: CatchNode
 ): void => {
-  const rethrows = catchRethrows(ts, clause)
-  const ce = rethrows ? {} : { counterexample: `${sig.name}() throws ${sig.kind}; catch swallows it so DeliverSignal == false.` }
+  const targetLine = lineOf(sf, call)
+  const cfg = lowerBodyToCfg(ts, sf, clause.parent, nextjsSignalClassifier)
+  const failingEnv = findFailingBranchAssignment(cfg, (env) => simulateSignalCfg(cfg.stmts, targetLine, env))
+  const rethrows = cfg.overBudget ? catchRethrows(ts, clause) : failingEnv === undefined
+  const summary = `${sig.name}() at line ${targetLine} throws a Next.js control-flow exception swallowed by catch at line ${lineOf(sf, clause)}`
+  const ce = rethrows ? {} : { counterexample: formatBranchCounterexample(cfg, undefined, summary, failingEnv) }
   pushOb(obs, sf, file, call, {
     ruleId: "nextjs/redirect-swallowed",
     subject: sig.name,
     safe: rethrows,
     signalKind: sig.kind,
     catchMode: rethrows ? "RethrowsSignal" : "SwallowsSignal",
+    targetLine,
+    cfg,
     message: signalMessage(sig.name, rethrows),
     ...ce,
   })
 }
-
 const emitSignalOb = (
   ts: TsModule,
   obs: NextjsObligation[],
@@ -391,12 +288,16 @@ const emitSignalOb = (
   clause: CatchNode | undefined
 ): void => {
   if (clause !== undefined) return emitCaughtSignalOb(ts, obs, sf, file, call, sig, clause)
+  const targetLine = lineOf(sf, call)
+  const cfg = lowerBodyToCfg(ts, sf, call.parent ?? call, nextjsSignalClassifier)
   pushOb(obs, sf, file, call, {
     ruleId: "nextjs/redirect-swallowed",
     subject: sig.name,
     safe: true,
     signalKind: sig.kind,
     catchMode: "OutsideTry",
+    targetLine,
+    cfg,
     message: `${sig.name}() runs outside try/catch so Next.js receives its control-flow exception.`,
   })
 }
@@ -418,13 +319,18 @@ export const extractNextjsObligations = (
   astCache: SharedAstCache | undefined,
   filePath: string,
   code: string,
-  existingSf?: TsSourceFile
+  existingSf?: TsSourceFile,
+  authOpts?: NextjsAuthOptions
 ): readonly NextjsObligation[] => {
   if (!hasNextjsCue(filePath, code)) return []
   const sf = existingSf ?? getCachedAst(ts, astCache, filePath, code)
+  const authCtx: AuthExtractCtx = {
+    localFns: collectLocalFns(ts, sf),
+    ...(authOpts?.authFunctions !== undefined && authOpts.authFunctions.length > 0 ? { authFunctions: new Set(authOpts.authFunctions) } : {}),
+  }
   const obs: NextjsObligation[] = []
-  collectServerActions(ts, sf, filePath, obs)
-  collectRouteHandlers(ts, sf, filePath, obs)
+  collectServerActions(ts, sf, filePath, obs, authCtx)
+  collectRouteHandlers(ts, sf, filePath, obs, authCtx)
   collectCacheObs(ts, sf, filePath, obs)
   collectSignalObs(ts, sf, filePath, obs)
   return obs

@@ -1,6 +1,7 @@
 // Auto-extracts Statechart models from useReducer, XState createMachine, and init/update TS/TSX ASTs.
 import type { StateNode, Statechart, Transition } from "../check/statechart/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
+import { getCalleeName, getObjProp, propNameText } from "./ast-helpers"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -41,19 +42,9 @@ const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
   return cur
 }
 
-const propNameText = (ts: TsModule, name: import("typescript").PropertyName): string | undefined =>
-  ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) ? name.text : undefined
-
 const strLit = (ts: TsModule, expr: TsExpression): string | undefined => {
   const u = unwrapExpr(ts, expr)
   return ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u) ? u.text : undefined
-}
-
-const objProp = (ts: TsModule, obj: TsObj, key: string): TsExpression | undefined => {
-  for (const prop of obj.properties) {
-    if (ts.isPropertyAssignment(prop) && propNameText(ts, prop.name) === key) return prop.initializer
-  }
-  return undefined
 }
 
 const detectDiscriminant = (ts: TsModule, initExpr: TsExpression): { readonly key?: string; readonly initial?: string } => {
@@ -62,7 +53,7 @@ const detectDiscriminant = (ts: TsModule, initExpr: TsExpression): { readonly ke
   if (str !== undefined) return { initial: str }
   if (ts.isObjectLiteralExpression(u)) {
     for (const key of DISCRIMINANT_KEYS) {
-      const val = objProp(ts, u, key)
+      const val = getObjProp(ts, u, key)
       const lit = val !== undefined ? strLit(ts, val) : undefined
       if (lit !== undefined) return { key, initial: lit }
     }
@@ -88,7 +79,7 @@ const extractReturnedState = (ts: TsModule, expr: TsExpression, discKey: string 
     return lit !== undefined ? [lit] : []
   }
   if (ts.isObjectLiteralExpression(u)) {
-    const val = objProp(ts, u, discKey)
+    const val = getObjProp(ts, u, discKey)
     const lit = val !== undefined ? strLit(ts, val) : undefined
     return lit !== undefined ? [lit] : []
   }
@@ -270,17 +261,17 @@ const parseXstateTarget = (ts: TsModule, expr: TsExpression): { readonly target?
   if (lit !== undefined) return { target: lit }
   const u = unwrapExpr(ts, expr)
   if (!ts.isObjectLiteralExpression(u)) return {}
-  const tExpr = objProp(ts, u, "target")
-  const gExpr = objProp(ts, u, "guard") ?? objProp(ts, u, "cond")
+  const tExpr = getObjProp(ts, u, "target")
+  const gExpr = getObjProp(ts, u, "guard") ?? getObjProp(ts, u, "cond")
   const target = tExpr !== undefined ? strLit(ts, tExpr) : undefined
   const guard = gExpr !== undefined ? gExpr.getText() : undefined
   return { ...(target !== undefined ? { target } : {}), ...(guard !== undefined ? { guard } : {}) }
 }
 
 const extractXstateMachine = (ts: TsModule, obj: TsObj, fallbackId: string): Statechart | undefined => {
-  const idExpr = objProp(ts, obj, "id")
-  const initialExpr = objProp(ts, obj, "initial")
-  const statesExpr = objProp(ts, obj, "states")
+  const idExpr = getObjProp(ts, obj, "id")
+  const initialExpr = getObjProp(ts, obj, "initial")
+  const statesExpr = getObjProp(ts, obj, "states")
   const initial = initialExpr !== undefined ? strLit(ts, initialExpr) : undefined
   const statesObj = statesExpr !== undefined ? unwrapExpr(ts, statesExpr) : undefined
   if (initial === undefined || statesObj === undefined || !ts.isObjectLiteralExpression(statesObj)) return undefined
@@ -303,11 +294,11 @@ const extractXstateMachine = (ts: TsModule, obj: TsObj, fallbackId: string): Sta
         nodes.push({ id: fullId, kind: "atomic", ...(parentId !== undefined ? { parent: parentId } : {}) })
         continue
       }
-      const typeVal = objProp(ts, cfg, "type")
+      const typeVal = getObjProp(ts, cfg, "type")
       const typeLit = typeVal !== undefined ? strLit(ts, typeVal) : undefined
-      const childInit = objProp(ts, cfg, "initial")
+      const childInit = getObjProp(ts, cfg, "initial")
       const childInitLit = childInit !== undefined ? strLit(ts, childInit) : undefined
-      const childStates = objProp(ts, cfg, "states")
+      const childStates = getObjProp(ts, cfg, "states")
       const childObj = childStates !== undefined ? unwrapExpr(ts, childStates) : undefined
       const hasChildren = childObj !== undefined && ts.isObjectLiteralExpression(childObj)
       const isError = ERROR_STATE_RE.test(key)
@@ -319,7 +310,7 @@ const extractXstateMachine = (ts: TsModule, obj: TsObj, fallbackId: string): Sta
         ...(childInitLit !== undefined ? { initialChild: `${fullId}.${childInitLit}` } : {}),
         ...(typeLit === "final" ? { isTerminal: true } : {}),
       })
-      const onExpr = objProp(ts, cfg, "on")
+      const onExpr = getObjProp(ts, cfg, "on")
       const onObj = onExpr !== undefined ? unwrapExpr(ts, onExpr) : undefined
       if (onObj !== undefined && ts.isObjectLiteralExpression(onObj)) {
         for (const evProp of onObj.properties) {
@@ -394,8 +385,7 @@ export const extractReducers = async (options: ExtractReducersOptions): Promise<
 
   const visit = (node: TsNode): void => {
     if (ts.isCallExpression(node)) {
-      const callee = unwrapExpr(ts, node.expression)
-      const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined
+      const name = getCalleeName(ts, node.expression)
       if (name === "useReducer" && node.arguments.length >= 2) {
         const reducerArg = unwrapExpr(ts, node.arguments[0]!)
         const initArg = unwrapExpr(ts, node.arguments[1]!)

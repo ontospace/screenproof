@@ -1,5 +1,5 @@
 // True CTL/LTL temporal model checker with Tarjan SCC cycles and reachable sink checks for AF/AG(p->AF q)/strong U.
-import { computeTarjanSccs, expandStatechart } from "./expand"
+import { buildParentMap, computeTarjanSccs, expandStatechart, reconstructFromParents } from "./expand"
 import type { ExpandedConfiguration, ExpandedStatechart, Statechart, StatechartOptions, TemporalFinding, TemporalProperty, TemporalReport } from "./types"
 
 interface IndexedGraph {
@@ -9,20 +9,6 @@ interface IndexedGraph {
   readonly reachable: string[]
   readonly tagMap: Map<string, Set<string>>
   readonly guardedEdges: Set<string>
-}
-
-const reconstructFromParents = (parents: ReadonlyMap<string, string | undefined>, targetKey: string, prefix?: readonly string[]): string[] => {
-  const tail: string[] = []
-  let cur: string | undefined = targetKey
-  while (cur !== undefined) {
-    tail.push(cur)
-    cur = parents.get(cur)
-  }
-  tail.reverse()
-  if (prefix !== undefined && prefix.length > 0) {
-    return [...prefix.slice(0, -1), ...tail]
-  }
-  return tail
 }
 
 const buildIndexedGraph = (expanded: ExpandedStatechart): IndexedGraph => {
@@ -39,23 +25,8 @@ const buildIndexedGraph = (expanded: ExpandedStatechart): IndexedGraph => {
     adj.get(edge.fromKey)?.push(edge.toKey)
     if (edge.guardAbstracted) guardedEdges.add(`${edge.fromKey}->${edge.toKey}`)
   }
-  const parents = new Map<string, string | undefined>()
-  const reachable: string[] = []
-  if (expanded.initialKey !== undefined) {
-    parents.set(expanded.initialKey, undefined)
-    reachable.push(expanded.initialKey)
-    let head = 0
-    while (head < reachable.length) {
-      const cur = reachable[head]!
-      head += 1
-      for (const next of adj.get(cur) ?? []) {
-        if (!parents.has(next)) {
-          parents.set(next, cur)
-          reachable.push(next)
-        }
-      }
-    }
-  }
+  const parents = buildParentMap(expanded.initialKey, adj)
+  const reachable = [...parents.keys()]
   return { cfgMap, adj, parents, reachable, tagMap, guardedEdges }
 }
 

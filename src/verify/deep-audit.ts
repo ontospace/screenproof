@@ -1,8 +1,9 @@
 // Wires all 5 deep formal verification suites (react-tree, concurrency, security, systems, jank) into screenproof check with lazy shared ASTs, rule filtering, and bounded pool execution.
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
-import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
+import { getCachedAst, isCodeRel, isCssRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { VcCache } from "./cache"
+import { shouldIncludeFile as inScope } from "./formal-ts-pass"
 import { runFrameworkPlugins, type InternalFrameworkVerifyContext } from "../frameworks/index"
 import { verifyConcurrencyDeep } from "./deep/concurrency/index"
 import { verifyJankDeep } from "./deep/jank/index"
@@ -24,10 +25,6 @@ export interface DeepAuditOptions {
   readonly concurrency?: number
   readonly reactTreeGroup?: "a" | "b"
 }
-
-const isCssRel = (f: string): boolean => /\.css$/i.test(f)
-
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
 const isDeepSuiteEnabled = (enabledRuleIds: ReadonlySet<string> | undefined, prefix: string): boolean => {
   if (enabledRuleIds === undefined) return true
@@ -53,7 +50,8 @@ const hasConcurrencyCue = (c: string): boolean =>
   c.includes("skipWaiting") ||
   c.includes("AbortController") ||
   c.includes("BroadcastChannel") ||
-  c.includes("flushSync")
+  c.includes("flushSync") ||
+  /\bfetch\s*\(/.test(c)
 
 const hasSystemsCue = (c: string, rel: string): boolean => {
   const cues = matchSystemsCues(c, rel)
@@ -127,7 +125,6 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   const ts = await loadTypeScript()
   if (ts === undefined || isAborted()) return { findings, proved, trustBoundary, coveredRuleIds }
 
-  const timeoutMs = opts.timeoutMs ?? 4000
   const poolOpts = { ...(signal !== undefined ? { signal } : {}), ...(concurrency !== undefined ? { concurrency } : {}) }
   const codeFiles: { path: string; code: string }[] = []
   const tsxFiles: { path: string; code: string }[] = []
@@ -163,7 +160,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
   }
 
   const sharedDeepOpts = {
-    timeoutMs,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     astCache,
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
     ...(signal !== undefined ? { signal } : {}),
@@ -181,7 +178,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
         ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
         ...(onlyFiles !== undefined ? { onlyFiles } : {}),
         skipSmt: !useSmt,
-        timeoutMs,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         astCache,
         ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
         ...(signal !== undefined ? { signal } : {}),
@@ -240,7 +237,7 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
               fileName: f.path,
               sourceFile: getAst(f.path, f.code),
               useSmt,
-              smtTimeoutMs: timeoutMs,
+              ...(opts.timeoutMs !== undefined ? { smtTimeoutMs: opts.timeoutMs } : {}),
               astCache,
               ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
               ...(signal !== undefined ? { signal } : {}),
@@ -277,6 +274,8 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
           async (f) => ({ file: f, rep: await verifySystemsDeep({ source: f.code, fileName: f.path, sourceFile: getAst(f.path, f.code), ...sharedDeepOpts }) }),
           poolOpts
         )
+        const ranSystems = new Set<string>()
+        const pendingSkipped: TrustBoundaryItem[] = []
         for (const { file: f, rep } of reports) {
           for (const d of rep.findings) {
             const cx = readStr(d, "counterexample") ?? readStr(d, "witness")
@@ -290,10 +289,14 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
             })
           }
           const cues = matchSystemsCues(f.code, f.path)
+          if (cues.css) ranSystems.add("symbolic-css")
+          if (cues.resource) ranSystems.add("resource-typestate")
+          if (cues.financial) ranSystems.add("financial-bmc")
+          if (cues.schema) ranSystems.add("schema-refinement")
           const relevantSystems: { readonly name: string; readonly relevant: boolean; readonly level: import("../receipt").ProofLevel }[] = [
             { name: "symbolic-css", relevant: cues.css, level: rep.reports.symbolicCss.proofLevel },
             { name: "resource-typestate", relevant: cues.resource, level: rep.reports.resourceTypestate.proofLevel },
-            { name: "financial-bmc", relevant: cues.financial, level: rep.reports.financialBmc.proofLevel },
+            { name: "financial-bmc", relevant: cues.financial && rep.reports.financialBmc.checked === true, level: rep.reports.financialBmc.proofLevel },
             { name: "schema-refinement", relevant: cues.schema, level: rep.reports.schemaRefinement.proofLevel },
           ]
           for (const s of relevantSystems) {
@@ -301,8 +304,12 @@ export const runDeepAudit = async (opts: DeepAuditOptions): Promise<FormalAuditR
               proved.push({ subject: f.path, property: s.name, level: s.level, detail: `${s.name} check passed` })
             }
           }
-          addTrust(rep.trustBoundary)
+          for (const item of rep.trustBoundary) {
+            if (item.reason.startsWith("Skipped (")) pendingSkipped.push(item)
+            else addTrust([item])
+          }
         }
+        addTrust(pendingSkipped.filter((item) => !ranSystems.has(item.surface)))
       })()
     )
   }

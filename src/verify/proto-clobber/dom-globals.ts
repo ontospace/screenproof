@@ -51,6 +51,73 @@ export const SAFE_WINDOW_PROPS: ReadonlySet<string> = new Set([
 const DOM_EVENT_HANDLER_RE = /^on[a-z]+$/
 const DOM_GLOBAL_NAMES = new Set(["window", "document", "globalThis"])
 
+export const GLTF_DOCUMENT_METHODS: ReadonlySet<string> = new Set(
+  "createAccessor createBuffer createPrimitive createMesh createMaterial createNode createScene createTexture createSkin createAnimation createCamera createExtension getRoot getLogger transform dispose".split(
+    " "
+  )
+)
+
+const PW_EVAL_METHODS = new Set(["evaluate", "evaluateHandle", "addInitScript", "$eval", "$$eval"])
+
+export const isPlaywrightEvalCallee = (ts: TsModule, expr: TsExpr): boolean => ts.isPropertyAccessExpression(expr) && PW_EVAL_METHODS.has(expr.name.text)
+
+export const hasGltfDocumentImport = (ts: TsModule, sf: import("typescript").SourceFile): boolean => {
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
+    if (!stmt.moduleSpecifier.text.startsWith("@gltf-transform/")) continue
+    const nb = stmt.importClause?.namedBindings
+    if (nb && ts.isNamedImports(nb) && nb.elements.some((el) => (el.propertyName ?? el.name).text === "Document")) return true
+  }
+  return false
+}
+
+export const isSafeNumericArrayLiteral = (ts: TsModule, expr: TsExpr): boolean => {
+  const inner = unwrapExpr(ts, expr)
+  return ts.isArrayLiteralExpression(inner) && inner.elements.length > 0 && inner.elements.every((el) => ts.isNumericLiteral(unwrapExpr(ts, el)))
+}
+
+export const getNumericForOfKeyVar = (ts: TsModule, stmt: import("typescript").ForOfStatement, numericArrays: ReadonlySet<string>): string | undefined => {
+  const decl = getSingleForOfDecl(ts, stmt)
+  if (decl === undefined || !ts.isIdentifier(decl.name)) return undefined
+  const inner = unwrapExpr(ts, stmt.expression)
+  const isNumArr = isSafeNumericArrayLiteral(ts, inner) || (ts.isIdentifier(inner) && numericArrays.has(inner.text))
+  return isNumArr ? decl.name.text : undefined
+}
+
+export const getSafeTuplePositions = (ts: TsModule, expr: TsExpr): ReadonlySet<number> => {
+  const inner = unwrapExpr(ts, expr)
+  const positions = new Set<number>()
+  if (!ts.isArrayLiteralExpression(inner) || inner.elements.length === 0) return positions
+  const firstTuple = unwrapExpr(ts, inner.elements[0]!)
+  if (!ts.isArrayLiteralExpression(firstTuple) || firstTuple.elements.length === 0) return positions
+  for (let idx = 0; idx < firstTuple.elements.length; idx += 1) {
+    const allSafe = inner.elements.every((el) => {
+      const tup = unwrapExpr(ts, el)
+      if (!ts.isArrayLiteralExpression(tup) || idx >= tup.elements.length) return false
+      const item = unwrapExpr(ts, tup.elements[idx]!)
+      return ts.isStringLiteral(item) && !DANGEROUS_KEY_SET.has(item.text)
+    })
+    if (allSafe) positions.add(idx)
+  }
+  return positions
+}
+
+export const isSafeTupleStringArrayLiteral = (ts: TsModule, expr: TsExpr): boolean => getSafeTuplePositions(ts, expr).size > 0
+
+export const getSafeTupleForOfKeyVars = (ts: TsModule, stmt: import("typescript").ForOfStatement, safeTupleArrays: ReadonlyMap<string, ReadonlySet<number>>): string[] => {
+  const decl = getSingleForOfDecl(ts, stmt)
+  if (decl === undefined || !ts.isArrayBindingPattern(decl.name)) return []
+  const inner = unwrapExpr(ts, stmt.expression)
+  const positions = ts.isIdentifier(inner) ? safeTupleArrays.get(inner.text) : getSafeTuplePositions(ts, inner)
+  if (positions === undefined || positions.size === 0) return []
+  const out: string[] = []
+  for (const idx of positions) {
+    const id = getFirstBindingId(ts, decl.name.elements[idx])
+    if (id !== undefined) out.push(id)
+  }
+  return out
+}
+
 export const isDomGlobalName = (name: string): boolean => DOM_GLOBAL_NAMES.has(name)
 
 export const isSafeDomGlobalRead = (recv: string, prop: string): boolean => {

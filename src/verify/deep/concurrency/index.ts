@@ -97,19 +97,23 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
   const fileName = opts.fileName ?? "module.tsx"
   const sf = opts.sourceFile ?? (ts !== undefined ? getCachedAst(ts, opts.astCache, fileName, source) : undefined)
 
+  const smtShared = {
+    ...(opts.useSmt !== undefined ? { useSmt: opts.useSmt } : {}),
+    ...(opts.smtTimeoutMs !== undefined ? { smtTimeoutMs: opts.smtTimeoutMs } : {}),
+    ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
+    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+  }
   const [queryCache, eventLoop, promiseGraph, swMultitab] = await Promise.all([
-    verifyQueryCache(source, {
+    verifyQueryCache(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}), ...smtShared }),
+    verifyEventLoop(source, {
       fileName,
       ...(sf !== undefined ? { sourceFile: sf } : {}),
-      ...(opts.useSmt !== undefined ? { useSmt: opts.useSmt } : {}),
-      ...(opts.smtTimeoutMs !== undefined ? { smtTimeoutMs: opts.smtTimeoutMs } : {}),
-      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      ...(opts.usesShadowDom !== undefined ? { usesShadowDom: opts.usesShadowDom } : {}),
+      ...smtShared,
     }),
-    verifyEventLoop(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}), ...(opts.usesShadowDom !== undefined ? { usesShadowDom: opts.usesShadowDom } : {}) }),
-    verifyPromiseGraph(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}) }),
-    verifySwMultitab(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}) }),
+    verifyPromiseGraph(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}), ...smtShared }),
+    verifySwMultitab(source, { fileName, ...(sf !== undefined ? { sourceFile: sf } : {}), ...smtShared }),
   ])
 
   const findings: DeepConcurrencyFinding[] = [...queryCache.findings, ...eventLoop.findings, ...promiseGraph.findings, ...swMultitab.findings]
@@ -117,41 +121,45 @@ export const verifyConcurrencyDeep = async (source: string, opts: DeepConcurrenc
   const trustBoundary: TrustBoundaryItem[] = [...queryCache.trustBoundary, ...eventLoop.trustBoundary, ...promiseGraph.trustBoundary, ...swMultitab.trustBoundary]
 
   const proved: ReceiptClaim[] = []
-  const hasQueryCue =
-    /\b(?:useQuery|useInfiniteQuery|useSuspenseQuery|useMutation|useSWR|useSWRImmutable|cancelQueries|invalidateQueries|removeQueries|resetQueries|mutate)\b/.test(source)
-  const hasEventCue = /\b(?:onBlur|onClick|createPortal|attachShadow|customElements|onChange|useSearchParams)\b/.test(source)
-  const hasPromiseCue = /\b(?:async|await|fetch|AbortController|Promise)\b/.test(source)
-  const hasSwCue = /\b(?:indexedDB|skipWaiting|clients\.claim|caches\.|BroadcastChannel|storage)\b/.test(source)
-  if (queryCache.ok && hasQueryCue) {
+  // Emit proved claims strictly from real AST sites analyzed (never raw regex matches on catalog strings).
+  if (queryCache.ok && queryCache.checkedSites > 0) {
     proved.push({
       subject: fileName,
       property: "query/cache prefix coverage and optimistic rollback linearizability",
       level: queryCache.proofLevel,
-      detail: queryCache.proofLevel === "bounded-model-checked" ? "DPOR checked" : "static key-prefix check passed",
+      detail:
+        queryCache.proofLevel === "smt-proved"
+          ? "Z3 QF_LIA cache coherency & rollback proof passed"
+          : queryCache.proofLevel === "bounded-model-checked"
+            ? "DPOR checked"
+            : "static key-prefix check passed",
     })
   }
-  if (eventLoop.ok && hasEventCue) {
+  if (eventLoop.ok && eventLoop.checkedModels > 0) {
     proved.push({
       subject: fileName,
       property: "browser event-loop, portal, Shadow DOM, IME, and history sync safety",
       level: eventLoop.proofLevel,
-      detail: eventLoop.checkedModels > 0 ? `statechart model-checked (${eventLoop.checkedModels} model(s))` : "6 event-loop statechart rules passed",
+      detail: eventLoop.proofLevel === "smt-proved" ? "Z3 QF_LIA event-loop interleaving proof passed" : `statechart model-checked (${eventLoop.checkedModels} model(s))`,
     })
   }
-  if (promiseGraph.ok && hasPromiseCue) {
+  if (promiseGraph.ok && promiseGraph.exploredInterleavings > 0) {
     proved.push({
       subject: fileName,
       property: "inter-procedural promise graph and AbortSignal typestate safety",
       level: promiseGraph.proofLevel,
-      detail: promiseGraph.exploredInterleavings > 0 ? `2-invocation DPOR checked (${promiseGraph.exploredInterleavings} interleaving(s))` : "4 async-handler DPOR rules passed",
+      detail:
+        promiseGraph.proofLevel === "smt-proved"
+          ? "Z3 QF_LIA 2-request interleaving proof passed"
+          : `2-invocation DPOR checked (${promiseGraph.exploredInterleavings} interleaving(s))`,
     })
   }
-  if (swMultitab.ok && hasSwCue) {
+  if (swMultitab.ok && swMultitab.sitesChecked > 0) {
     proved.push({
       subject: fileName,
       property: "multi-tab Service Worker and IndexedDB concurrency safety",
       level: swMultitab.proofLevel,
-      detail: "SW/IDB 2-tab DPOR & statechart rules passed",
+      detail: swMultitab.proofLevel === "smt-proved" ? "Z3 QF_LIA 2-tab SW/IDB interleaving proof passed" : "SW/IDB 2-tab DPOR & statechart rules passed",
     })
   }
 

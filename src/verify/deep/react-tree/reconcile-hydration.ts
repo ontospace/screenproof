@@ -2,8 +2,9 @@
 import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { EngineReceipt } from "../../../receipt"
 import { markAllSmt, upgradeResultWithReceipts } from "./bayleaf-lower"
-import { createSharedKernelBatch, isKernelResActive, receiptOf, type SharedKernelBatch } from "./kernel-batch"
+import { createSharedKernelBatch, receiptOf, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
+import { isFnNode, mkFinding } from "./transitions-suspense-lower"
 import {
   PASCAL_RE,
   buildProjectMeta,
@@ -24,9 +25,19 @@ import {
 const CUE_RE = /key=|Date\.now|new Date|Math\.random|window\.|document\.|localStorage|navigator\.|<Activity|use client|use server|flushSync/
 const META_CUE_RE =
   /\b(?:useState|useReducer|useRef|useEffect|useLayoutEffect|useTransition|useActionState|useOptimistic|setInterval|setTimeout|addEventListener|subscribe|WebSocket|EventSource|requestAnimationFrame)\b|["']use client["']|\basync\b/
-const RN_IMPORT_RE = /\b(?:from\s+|require\s*\(\s*)["'](?:react-native(?:\/[^"']*)?|expo(?:[-/][^"']*)?)["']/
-const SSR_CUE_RE = /["']use (?:client|server)["']|\b(?:next\/|@?remix-run|renderTo(?:String|PipeableStream|ReadableStream)|hydrateRoot)\b|\bssr\b/i
-const shouldSkipHydration = (code: string): boolean => RN_IMPORT_RE.test(code) && !SSR_CUE_RE.test(code)
+const RN_IMPORT_RE = /\b(?:from\s+|require\s*\(\s*)["'](?:react-native(?:[-/][^"']*)?|expo(?:[-/][^"']*)?)["']/
+const SSR_CUE_RE =
+  /["']use (?:client|server)["']|\bfrom\s+["'](?:next(?:\/|$)|astro(?:\/|$)|@astrojs\/|@?remix-run(?:\/|$)|nuxt(?:\/|$)|@sveltejs\/kit|react-dom\/server)|\brenderTo(?:String|PipeableStream|ReadableStream|StaticMarkup)\s*\(|\bhydrateRoot\s*\(/
+const CSR_ENTRY_CUE_RE = /\bcreateRoot\s*\(/
+const shouldRunHydrationCheck = (files: readonly ReactTreeSourceFile[], hasSsr: boolean, projectIsReactNative: boolean): boolean => {
+  if (hasSsr) return true
+  if (projectIsReactNative) return false
+  if (files.some((f) => CSR_ENTRY_CUE_RE.test(f.code))) return false
+  return files.length <= 1
+}
+const RSC_BOUNDARY_RE = /["']use (?:client|server)["']|\bfrom\s+["']next\/(?:app|navigation|headers|server|cache|image|link)\b/
+const TEST_OR_FIXTURE_RE = /(?:^|\/)(?:test|tests|__tests__|e2e|fixtures?)\/|\.(?:test|spec|fixture)\.[tj]sx?$/i
+const shouldSkipHydration = (code: string, file: string): boolean => (RN_IMPORT_RE.test(code) || /(?:^|\/)mobile\//.test(file)) && !SSR_CUE_RE.test(code)
 const UNSTABLE_KEY_CALLEE_RE = /^(?:Math\.random|Date\.now|crypto\.randomUUID|performance\.now|nanoid|uuid)$/
 const BROWSER_GLOBAL_RE = /^(?:window|document|localStorage|navigator)$/
 const STATEFUL_TAG_HINT_RE = /(?:Input|Form|Field|Editor|Select|Checkbox|Toggle|Counter|Card|Row|Item|Accordion|Dialog|Drawer|Modal|Tabs)$/
@@ -36,7 +47,6 @@ const EVENT_ATTR_RE = /^on[A-Z]/
 const HANDLER_NAME_RE = /^(?:handle[A-Z]|on[A-Z])/
 const FRAG_TAGS = new Set(["Fragment", "React.Fragment"])
 
-type FnLike = import("typescript").FunctionLikeDeclarationBase
 type JsxAttr = import("typescript").JsxAttribute
 type JsxAttrs = import("typescript").JsxAttributes
 type FileCtx = {
@@ -44,35 +54,22 @@ type FileCtx = {
   readonly sf: TsSourceFile
   readonly file: string
   readonly isServerComponent: boolean
+  readonly hasRscBoundaries: boolean
   readonly clientImports: ReadonlySet<string>
   readonly meta: ProjectMeta
   readonly findings: ReactTreeDeepFinding[]
 }
 type MapCb = import("typescript").ArrowFunction | import("typescript").FunctionExpression
 
-const mkFinding = (code: string, component: string, file: string, line: number, message: string, counterexample: string): ReactTreeDeepFinding => ({
-  code,
-  severity: "error",
-  check: "concurrent",
-  component,
-  file,
-  line,
-  level: "static-ir-proved",
-  message,
-  counterexample,
-})
-
-const isFnNode = (ts: TsModule, n: TsNode): n is FnLike => [ts.isArrowFunction, ts.isFunctionExpression, ts.isFunctionDeclaration, ts.isMethodDeclaration].some((p) => p(n))
 const isAttrNamed = (ts: TsModule, n: TsNode, name: string): n is JsxAttr => ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && n.name.text === name
 const attrExpr = (ts: TsModule, a: JsxAttr): TsExpression | undefined => (a.initializer !== undefined && ts.isJsxExpression(a.initializer) ? a.initializer.expression : undefined)
 const hasUseServerBody = (ts: TsModule, n: TsNode): boolean => isFnNode(ts, n) && n.body !== undefined && ts.isBlock(n.body) && isDirective(ts, n.body.statements[0], "use server")
-const isJsxRoot = (ts: TsModule, n: TsNode): boolean => [ts.isJsxElement, ts.isJsxSelfClosingElement, ts.isJsxFragment].some((p) => p(n))
+const isJsxRoot = (ts: TsModule, n: TsNode): boolean => ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)
 const tagNameText = (ts: TsModule, tag: import("typescript").JsxTagNameExpression): string =>
   ts.isIdentifier(tag) ? tag.text : ts.isPropertyAccessExpression(tag) ? fastCalleeName(ts, tag) : tag.getText()
 const jsxTagOf = (ts: TsModule, n: TsNode): string | undefined => (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n) ? tagNameText(ts, n.tagName) : undefined)
 const getJsxAttrs = (ts: TsModule, n: TsNode): JsxAttrs | undefined => (ts.isJsxElement(n) ? n.openingElement.attributes : ts.isJsxSelfClosingElement(n) ? n.attributes : undefined)
 const getKeyAttr = (ts: TsModule, attrs: JsxAttrs): JsxAttr | undefined => attrs.properties.find((p): p is JsxAttr => isAttrNamed(ts, p, "key"))
-const eachChild = (ts: TsModule, n: TsNode, fn: (c: TsNode) => void): void => ts.forEachChild(n, fn)
 const extractCompName = (ts: TsModule, n: TsNode): string | undefined => (ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n) ? hasPascalName(ts, n) : undefined)
 const isIdNamed = (ts: TsModule, n: TsNode | undefined, name: string): boolean => n !== undefined && ts.isIdentifier(n) && n.text === name
 const literalText = (ts: TsModule, n: TsNode): string | undefined => (ts.isStringLiteral(n) || ts.isNumericLiteral(n) ? n.text : undefined)
@@ -185,7 +182,7 @@ const subtreeHasStatefulChild = (ctx: FileCtx, root: TsNode): boolean => {
   const visit = (node: TsNode): void => {
     const tag = jsxTagOf(ctx.ts, node)
     if (tag !== undefined && isStatefulTag(ctx, tag)) found = true
-    else if (!found) eachChild(ctx.ts, node, visit)
+    else if (!found) ctx.ts.forEachChild(node, visit)
   }
   visit(root)
   return found
@@ -265,7 +262,7 @@ const scanRenderHydration = (ctx: FileCtx, body: TsNode, compName: string): void
   const walk = (node: TsNode): void => {
     if (isNestedFn(ctx.ts, node, body)) return
     const label = isNondeterministicNode(ctx.ts, node)
-    if (label === undefined) eachChild(ctx.ts, node, walk)
+    if (label === undefined) ctx.ts.forEachChild(node, walk)
     else
       addF(
         ctx,
@@ -332,7 +329,8 @@ const inspectFlightAttr = (ctx: FileCtx, tag: string, prop: import("typescript")
   )
 }
 
-const shouldCheckFlight = (ctx: FileCtx, tag: string): boolean => ctx.isServerComponent && PASCAL_RE.test(tag) && (ctx.clientImports.size === 0 || ctx.clientImports.has(tag))
+const shouldCheckFlight = (ctx: FileCtx, tag: string): boolean =>
+  ctx.hasRscBoundaries && !TEST_OR_FIXTURE_RE.test(ctx.file) && ctx.isServerComponent && PASCAL_RE.test(tag) && (ctx.clientImports.size === 0 || ctx.clientImports.has(tag))
 const checkFlightProps = (ctx: FileCtx, tag: string, attrs: JsxAttrs): void => {
   if (shouldCheckFlight(ctx, tag)) attrs.properties.forEach((prop) => inspectFlightAttr(ctx, tag, prop))
 }
@@ -384,7 +382,7 @@ const scanFileNode = (ctx: FileCtx, node: TsNode): void => {
   scanJsxNode(ctx, node)
   if (ctx.ts.isJsxFragment(node)) checkDuplicateSiblingKeys(ctx, node)
   if (ctx.ts.isCallExpression(node)) scanCallReconcile(ctx, node)
-  eachChild(ctx.ts, node, (child) => scanFileNode(ctx, child))
+  ctx.ts.forEachChild(node, (child) => scanFileNode(ctx, child))
 }
 
 const fnBodyOf = (ts: TsModule, n: TsNode): TsNode | undefined => (isFnNode(ts, n) ? n.body : undefined)
@@ -405,14 +403,16 @@ const analyzeItem = (
   item: { readonly path: string; readonly code: string; readonly sf: TsSourceFile },
   fileSet: ReadonlySet<string>,
   meta: ProjectMeta,
-  findings: ReactTreeDeepFinding[]
+  findings: ReactTreeDeepFinding[],
+  runHydration: boolean,
+  hasRscBoundaries: boolean
 ): void => {
   const clientImports = collectClientImports(ts, item.sf, item.path, fileSet, meta.clientFiles)
   const isServerComponent = isServerModule(ts, item.sf, clientImports)
   if (!CUE_RE.test(item.code) && !isServerComponent) return
-  const ctx: FileCtx = { ts, sf: item.sf, file: item.path, isServerComponent, clientImports, meta, findings }
+  const ctx: FileCtx = { ts, sf: item.sf, file: item.path, isServerComponent, hasRscBoundaries, clientImports, meta, findings }
   scanFileNode(ctx, item.sf)
-  if (!shouldSkipHydration(item.code)) item.sf.statements.forEach((stmt) => scanStmtHydration(ctx, stmt))
+  if (runHydration && !shouldSkipHydration(item.code, item.path)) item.sf.statements.forEach((stmt) => scanStmtHydration(ctx, stmt))
 }
 
 const needsParseForRecon = (f: ReactTreeSourceFile): boolean => f.sourceFile !== undefined || CUE_RE.test(f.code) || META_CUE_RE.test(f.code)
@@ -422,15 +422,14 @@ const finalizeRecon = (
   files: readonly ReactTreeSourceFile[],
   findings: ReactTreeDeepFinding[],
   receipts: EngineReceipt[],
-  z3Active: boolean,
+  _z3Active: boolean,
   batch: SharedKernelBatch
 ): ReactTreeCheckResult => {
   const res = batch.resultOf("react/ReconcileHydration")
   receipts.push(...receiptOf(res))
-  const active = isKernelResActive(res) || z3Active
-  const finalFindings = active ? markAllSmt(findings) : findings
-  const proved = buildProvedClaims(files, finalFindings).map((c) => (active ? { ...c, level: "smt-proved" as const } : c))
-  return upgradeResultWithReceipts(finalFindings, proved, receipts, active)
+  const finalFindings = markAllSmt(findings)
+  const proved = buildProvedClaims(files, finalFindings)
+  return upgradeResultWithReceipts(finalFindings, proved, receipts, false)
 }
 
 /** Collect reconciliation/hydration obligations across matched files into a shared `ReconcileHydration` kernel batch. */
@@ -445,8 +444,12 @@ export const prepareReconcileHydration = async (
   const parsed = files.filter(needsParseForRecon).map((f) => ({ path: f.path, code: f.code, sf: f.sourceFile ?? getCachedAst(ts, opts.astCache, f.path, f.code) }))
   const fileSet = new Set(parsed.map((p) => p.path))
   const meta = buildProjectMeta(ts, parsed)
+  const hasSsrCue = files.some((f) => SSR_CUE_RE.test(f.code))
+  const projectIsReactNative = files.some((f) => RN_IMPORT_RE.test(f.code)) && !hasSsrCue
+  const runHydration = shouldRunHydrationCheck(files, hasSsrCue, projectIsReactNative)
+  const hasRscBoundaries = files.some((f) => RSC_BOUNDARY_RE.test(f.code))
   const findings: ReactTreeDeepFinding[] = []
-  parsed.forEach((item) => analyzeItem(ts, item, fileSet, meta, findings))
+  parsed.forEach((item) => analyzeItem(ts, item, fileSet, meta, findings, runHydration, hasRscBoundaries))
   const ob = enqueueReconcileObs(findings, batch)
   const receipts: EngineReceipt[] = []
   const z3Active = await runReconcileKeyZ3(ob, opts, receipts)

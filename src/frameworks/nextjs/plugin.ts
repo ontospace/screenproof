@@ -1,8 +1,8 @@
 // Built-in Next.js Server framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts, readAuthFunctions } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasNextjsCue, type NextjsObligation } from "./extract"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const fileHasCue = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasNextjsCue(f.path, f.code)
 
 export const NEXTJS_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
@@ -10,6 +10,7 @@ export const NEXTJS_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "nextjs/server-action-auth",
     pack: "framework/nextjs",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -20,6 +21,7 @@ export const NEXTJS_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "nextjs/cache-tenant-isolation",
     pack: "framework/nextjs",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -30,6 +32,7 @@ export const NEXTJS_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "nextjs/redirect-swallowed",
     pack: "framework/nextjs",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -40,6 +43,7 @@ export const NEXTJS_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "nextjs/route-handler-auth",
     pack: "framework/nextjs",
     category: "security",
+    preset: "recommended",
     severity: "warning",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -61,19 +65,13 @@ const uniqueSourceFiles = (ctx: FrameworkVerifyContext): readonly FrameworkSourc
 
 const hasAnyNextjsCue = (ctx: FrameworkVerifyContext): boolean => uniqueSourceFiles(ctx).some((f) => fileHasCue(f, ctx.onlyFiles))
 
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").NextjsComposeOptions => ({
-  cache,
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-})
-
-const collectObligations = (ctx: FrameworkVerifyContext, ts: typeof import("typescript"), extract: typeof import("./extract").extractNextjsObligations): NextjsObligation[] =>
-  uniqueSourceFiles(ctx)
+const collectObligations = (ctx: FrameworkVerifyContext, ts: typeof import("typescript"), extract: typeof import("./extract").extractNextjsObligations): NextjsObligation[] => {
+  const authFunctions = readAuthFunctions(ctx)
+  const authOpts = authFunctions !== undefined ? { authFunctions } : undefined
+  return uniqueSourceFiles(ctx)
     .filter((f) => fileHasCue(f, ctx.onlyFiles))
-    .flatMap((f) => extract(ts, ctx.astCache, f.path, f.code, f.sourceFile))
-
-const EMPTY_OUTPUT = (): FrameworkVerifyOutput => ({ findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] })
+    .flatMap((f) => extract(ts, ctx.astCache, f.path, f.code, f.sourceFile, authOpts))
+}
 
 const verifyNextjs = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const [{ loadTypeScript }, { createVcCache }, { extractNextjsObligations }, { verifyNextjsObligationsWithBayleaf }] = await Promise.all([
@@ -83,10 +81,10 @@ const verifyNextjs = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined) return EMPTY_OUTPUT()
+  if (ts === undefined) return emptyVerifyOutput()
   const obligations = collectObligations(ctx, ts, extractNextjsObligations)
-  if (obligations.length === 0) return EMPTY_OUTPUT()
-  const batch = await verifyNextjsObligationsWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  if (obligations.length === 0) return emptyVerifyOutput()
+  const batch = await verifyNextjsObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

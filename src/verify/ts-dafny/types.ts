@@ -4,7 +4,21 @@ import type { SharedAstCache, TsModule } from "./../ast-utils"
 import type { BayleafBackend, BayleafMemberOutcome } from "./../bayleaf"
 import type { VcCache } from "./../cache"
 
-export type ContractKind = "requires" | "ensures" | "invariant" | "decreases" | "assert" | "type" | "declare-type" | "ghost" | "extern" | "skip" | "option" | "backend" | "assume"
+export type ContractKind =
+  | "requires"
+  | "ensures"
+  | "invariant"
+  | "decreases"
+  | "assert"
+  | "type"
+  | "declare-type"
+  | "ghost"
+  | "extern"
+  | "skip"
+  | "verify"
+  | "option"
+  | "backend"
+  | "assume"
 
 export type ContractSource = "slash-at" | "jsdoc"
 
@@ -26,12 +40,13 @@ export type ContractFindingRuleId = "ts/contract-assume-forbidden" | "ts/contrac
 
 export interface ContractFinding {
   readonly ruleId: ContractFindingRuleId
-  readonly severity: "error" | "warning" | "info"
+  readonly severity: "error" | "warning" | "info" | "inconclusive"
   readonly message: string
   readonly filePath: string
   readonly line: number
   readonly column: number
   readonly functionName?: string
+  readonly counterexample?: string
 }
 
 export interface TrustBoundaryNote {
@@ -39,7 +54,17 @@ export interface TrustBoundaryNote {
   readonly reason: string
   readonly line: number
   readonly filePath: string
-  readonly kind: "extern" | "unlowerable-call" | "mixed-io" | "unsupported-stmt" | "skip"
+  readonly kind:
+    | "extern"
+    | "unlowerable-call"
+    | "mixed-io"
+    | "unsupported-stmt"
+    | "skip"
+    | "float-semantics"
+    | "aliasing-mutation"
+    | "unlowerable-expr"
+    | "loose-equality"
+    | "utf16-surrogate-pair"
 }
 
 export type IrType =
@@ -81,11 +106,11 @@ export type IrTypeDecl =
 export type IrBinOp = "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "==>" | "<==>" | "in" | "!in"
 
 export type IrExpr =
-  | { readonly kind: "int"; readonly value: number }
+  | { readonly kind: "int"; readonly value: number; readonly raw?: string }
   | { readonly kind: "real"; readonly value: number; readonly raw?: string }
   | { readonly kind: "bool"; readonly value: boolean }
   | { readonly kind: "string"; readonly value: string }
-  | { readonly kind: "null" }
+  | { readonly kind: "null"; readonly isUndefined?: boolean }
   | { readonly kind: "result" }
   | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "old"; readonly expr: IrExpr }
@@ -153,12 +178,14 @@ export interface IrFunction {
   readonly isRecursive: boolean
   readonly requires: readonly IrExpr[]
   readonly ensures: readonly IrExpr[]
+  readonly ensuresText?: readonly string[]
   readonly decreases: readonly IrExpr[]
   readonly body: readonly IrStmt[]
   readonly bodyExpr?: IrExpr
   readonly line: number
   readonly filePath: string
   readonly hasContracts: boolean
+  readonly explicitReal?: boolean
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly usesPrelude: boolean
 }
@@ -169,6 +196,7 @@ export interface IrModule {
   readonly types: readonly IrTypeDecl[]
   readonly consts: readonly IrConst[]
   readonly functions: readonly IrFunction[]
+  readonly helperFunctions?: readonly IrFunction[]
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly findings: readonly ContractFinding[]
   readonly options: Readonly<Record<string, string>>
@@ -179,7 +207,18 @@ export interface IrModule {
 
 export interface EmitDafnyResult {
   readonly dfySource: string
-  readonly memberMap: ReadonlyMap<string, { readonly name: string; readonly line: number; readonly filePath: string }>
+  readonly memberMap: ReadonlyMap<
+    string,
+    {
+      readonly name: string
+      readonly line: number
+      readonly filePath: string
+      readonly params?: readonly string[]
+      readonly isMethod?: boolean
+      readonly hasReturn?: boolean
+      readonly ensuresText?: readonly string[]
+    }
+  >
   readonly usedPrelude: readonly string[]
 }
 
@@ -203,6 +242,8 @@ export interface TsDafnyVerifyOptions {
 export interface TranslatedCounterexample {
   readonly functionName?: string
   readonly line?: number
+  readonly bindings?: string
+  readonly hasRawCounterexample?: boolean
   readonly message: string
 }
 

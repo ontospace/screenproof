@@ -1,7 +1,8 @@
 // P24a/b inter-procedural sanitizer dominance, single-parse anti-mXSS, Trusted Types policy non-identity, and CSP alignment checker.
-import { verifySanitizer, type SanitizerReport, type SanitizerSpec } from "../../check/sanitizer/index"
+import type { SanitizerReport, SanitizerSpec } from "../../check/sanitizer/index"
 import type { ProofLevel } from "../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"
+import { checkCspTrustedTypes, verifyCustomSanitizers } from "./csp"
 import {
   DEFAULT_SANITIZERS,
   assignEnv,
@@ -13,7 +14,6 @@ import {
   lineOf,
   lookupEnv,
   makeScope,
-  parseCspDirective,
   type HtmlScope,
   type HtmlState,
 } from "./helpers"
@@ -77,22 +77,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   for (const name of options.trustedSanitizers ?? []) trustedSanitizers.add(name)
 
   // 1. Run Wave 2 verifySanitizer on declared custom sanitizers
-  for (const spec of options.customSanitizers ?? []) {
-    const rep = verifySanitizer(spec)
-    customSanitizerReports.push(rep)
-    if (rep.ok) {
-      trustedSanitizers.add(spec.name)
-    } else {
-      for (const f of rep.findings) {
-        findings.push({
-          code: "custom-sanitizer-unsafe",
-          severity: "error",
-          location: `sanitizer:${spec.name}`,
-          message: f.message,
-        })
-      }
-    }
-  }
+  findings.push(...verifyCustomSanitizers(options.customSanitizers ?? [], trustedSanitizers, customSanitizerReports))
 
   // 2. Collect cross-file function return HTML-state summaries
   const sourceFiles = sources.map((s) => ({
@@ -288,6 +273,47 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
 
   // Pass 2: check sinks & Trusted Types policies with lexical function/block scoping
   for (const { path, sf } of sourceFiles) {
+    const isTextReadChain = (node: import("typescript").Node): boolean => {
+      let cur: import("typescript").Node = node
+      while (ts.isPropertyAccessExpression(cur.parent) || ts.isNonNullExpression(cur.parent) || ts.isParenthesizedExpression(cur.parent)) {
+        if (ts.isPropertyAccessExpression(cur.parent) && (cur.parent.name.text === "textContent" || cur.parent.name.text === "innerText")) return true
+        cur = cur.parent
+      }
+      return false
+    }
+    const isDetachedDomParser = (call: import("typescript").CallExpression): boolean => {
+      if (isTextReadChain(call)) return true
+      const p = call.parent
+      if (!ts.isVariableDeclaration(p) || !ts.isIdentifier(p.name)) return false
+      let scope: import("typescript").Node | undefined = p.parent
+      while (scope !== undefined && !ts.isBlock(scope) && !ts.isSourceFile(scope)) scope = scope.parent
+      if (scope === undefined) return false
+      let refs = 0
+      let safe = true
+      const scan = (n: import("typescript").Node): void => {
+        if (!safe || n === p.name) return
+        if (ts.isIdentifier(n) && n.text === (p.name as import("typescript").Identifier).text) {
+          if ((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent)) && n.parent.name === n) return
+          refs += 1
+          if (!isTextReadChain(n)) safe = false
+          return
+        }
+        ts.forEachChild(n, scan)
+      }
+      scan(scope)
+      return refs > 0 && safe
+    }
+    const isSafeStaticAttr = (attr: import("typescript").JsxAttribute, val: import("typescript").Expression, env: HtmlScope): boolean => {
+      const elem = attr.parent.parent
+      if (!(ts.isJsxOpeningElement(elem) || ts.isJsxSelfClosingElement(elem))) return false
+      const tag = elem.tagName.getText(sf)
+      if (
+        tag === "script" &&
+        attr.parent.properties.some((p) => ts.isJsxAttribute(p) && p.name.getText(sf) === "type" && (p.initializer?.getText(sf).includes("application/ld+json") ?? false))
+      )
+        return true
+      return (tag === "style" || tag === "script") && evalHtmlState(sf, val, env) === "clean"
+    }
     const visit = (node: import("typescript").Node, env: HtmlScope, inBranch: boolean): void => {
       if (isFnNode(node)) {
         const fnScope = makeScope(env)
@@ -362,7 +388,13 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
             checkSinkExpr(path, sf, `document.${method}`, node.arguments[0], env)
           } else if (method === "createContextualFragment" && node.arguments[0] !== undefined) {
             checkSinkExpr(path, sf, "createContextualFragment", node.arguments[0], env)
-          } else if (method === "parseFromString" && node.arguments[0] !== undefined && node.arguments[1] !== undefined && node.arguments[1].getText(sf).includes("text/html")) {
+          } else if (
+            method === "parseFromString" &&
+            node.arguments[0] !== undefined &&
+            node.arguments[1] !== undefined &&
+            node.arguments[1].getText(sf).includes("text/html") &&
+            !isDetachedDomParser(node)
+          ) {
             checkSinkExpr(path, sf, "DOMParser.parseFromString", node.arguments[0], env)
           }
         }
@@ -391,7 +423,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
         if (ts.isObjectLiteralExpression(node.initializer.expression)) {
           for (const prop of node.initializer.expression.properties) {
             if (ts.isPropertyAssignment(prop) && prop.name.getText(sf).replace(/['"]/g, "") === "__html") {
-              checkSinkExpr(path, sf, "dangerouslySetInnerHTML", prop.initializer, env)
+              if (!isSafeStaticAttr(node, prop.initializer, env)) checkSinkExpr(path, sf, "dangerouslySetInnerHTML", prop.initializer, env)
             }
           }
         }
@@ -399,49 +431,24 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
 
       ts.forEachChild(node, (child) => visit(child, env, inBranch))
     }
-    visit(sf, makeScope(), false)
+    const rootScope = makeScope()
+    // Pre-collect module-level const clean strings so hoisted references (e.g. Expo Router +html.tsx <style>) resolve.
+    for (let pass = 0; pass < 2; pass += 1) {
+      for (const stmt of sf.statements) {
+        if (!ts.isVariableStatement(stmt) || (stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.initializer !== undefined && evalHtmlState(sf, decl.initializer, rootScope) === "clean") {
+            rootScope.vars.set(decl.name.text, "clean")
+          }
+        }
+      }
+    }
+    visit(sf, rootScope, false)
   }
 
   // 3. CSP Trusted Types alignment check
   if (options.cspHeaders !== undefined && options.cspHeaders.length > 0) {
-    let hasRequire = false
-    const allowedPolicies = new Set<string>()
-    for (const csp of options.cspHeaders) {
-      const req = parseCspDirective(csp, "require-trusted-types-for")
-      if (req !== undefined && req.toLowerCase().includes("'script'")) hasRequire = true
-      const tt = parseCspDirective(csp, "trusted-types")
-      if (tt !== undefined) {
-        for (const tok of tt.split(/\s+/).filter((t) => t.length > 0)) {
-          if (tok === "*") {
-            findings.push({
-              code: "csp-trusted-types-wildcard",
-              severity: "error",
-              location: "csp:trusted-types",
-              message: "CSP trusted-types directive uses wildcard '*', defeating policy allowlisting.",
-            })
-          }
-          allowedPolicies.add(tok)
-        }
-      }
-    }
-    if (!hasRequire) {
-      findings.push({
-        code: "missing-require-trusted-types",
-        severity: "error",
-        location: "csp:require-trusted-types-for",
-        message: "CSP header omits `require-trusted-types-for 'script'`.",
-      })
-    }
-    for (const p of createdPolicies) {
-      if (p !== "<dynamic>" && allowedPolicies.size > 0 && !allowedPolicies.has(p) && !allowedPolicies.has("*")) {
-        findings.push({
-          code: "csp-trusted-types-mismatch",
-          severity: "error",
-          location: `csp:trusted-types:${p}`,
-          message: `Created Trusted Types policy "${p}" is not listed in CSP trusted-types directive.`,
-        })
-      }
-    }
+    findings.push(...checkCspTrustedTypes(options.cspHeaders, createdPolicies))
   }
 
   return {

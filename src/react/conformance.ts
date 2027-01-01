@@ -53,6 +53,11 @@ export interface ReactTransitionScheduleContractSpec<State, Action = string> {
   readonly statesEqual?: (a: State, b: State) => boolean
 }
 
+const DEFAULT_SEQUENCE_DEPTH = 3
+const MAX_STORE_SEQUENCES = 128
+const MAX_REDUCER_SEQUENCES = 200
+const MAX_SCHEDULE_STATES = 256
+
 const TRUST: readonly TrustBoundaryItem[] = [
   {
     surface: "Bounded action exploration depth",
@@ -73,7 +78,6 @@ const claim = (subject: string, property: string, detail: string): ReceiptClaim 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null
 const isPlainObject = (v: unknown): v is Record<string, unknown> => isObj(v) && !Array.isArray(v)
 const stripDot = (s: string): string => s.replace(/\.+$/, "")
-const bothArrays = (a: unknown, b: unknown): a is unknown[] => Array.isArray(a) && Array.isArray(b)
 const bothPlain = (a: unknown, b: unknown): boolean => isPlainObject(a) && isPlainObject(b)
 
 const cloneObject = <T>(value: T): T => {
@@ -98,7 +102,7 @@ const recordsEqual = (a: Record<string, unknown>, b: Record<string, unknown>): b
   return keysA.length === Object.keys(b).length && keysA.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(a[k], b[k]))
 }
 const deepEqualObjects = (a: unknown, b: unknown): boolean => {
-  if (bothArrays(a, b) && Array.isArray(b)) return arraysEqual(a, b)
+  if (Array.isArray(a) && Array.isArray(b)) return arraysEqual(a, b)
   return bothPlain(a, b) ? recordsEqual(a as Record<string, unknown>, b as Record<string, unknown>) : false
 }
 const deepEqual = (a: unknown, b: unknown): boolean => (Object.is(a, b) ? true : isObj(a) && isObj(b) ? deepEqualObjects(a, b) : false)
@@ -108,23 +112,21 @@ const formatAction = <Action>(action: Action, label?: (a: Action) => string): st
   return ["string", "number"].includes(typeof action) ? String(action) : actionTypeName(action)
 }
 
-const checkSnapshotIdempotency = <Snapshot>(name: string, store: ReactExternalStoreLike<Snapshot>, findings: ReceiptFinding[]): void => {
-  if (Object.is(store.getSnapshot(), store.getSnapshot())) return
-  const msg = "getSnapshot returned two different values for consecutive reads without any store update."
-  const ce = "Call getSnapshot() twice in a row with no action between them; Object.is(first, second) was false. Cache snapshots until state changes."
-  findings.push(finding("store-snapshot-not-idempotent", name, msg, ce))
-}
-
-const checkServerSnapshotRead = <Snapshot>(name: string, fn: () => Snapshot, findings: ReceiptFinding[]): void => {
+const checkReadIdempotency = <Snapshot>(name: string, fn: () => Snapshot, code: string, label: string, advice: string, findings: ReceiptFinding[]): void => {
   if (Object.is(fn(), fn())) return
-  const msg = "getServerSnapshot returned two different values for consecutive reads."
-  const ce = "Call getServerSnapshot() twice in a row; Object.is(first, second) was false. Return a stable cached snapshot."
-  findings.push(finding("store-server-snapshot-not-idempotent", name, msg, ce))
+  findings.push(finding(code, name, `${label} returned two different values for consecutive reads.`, advice))
 }
 
 const checkServerSnapshot = <Snapshot>(name: string, store: ReactExternalStoreLike<Snapshot>, required: boolean, findings: ReceiptFinding[]): void => {
   if (typeof store.getServerSnapshot === "function") {
-    checkServerSnapshotRead(name, () => store.getServerSnapshot!(), findings)
+    checkReadIdempotency(
+      name,
+      () => store.getServerSnapshot!(),
+      "store-server-snapshot-not-idempotent",
+      "getServerSnapshot",
+      "Call getServerSnapshot() twice in a row; Object.is(first, second) was false. Return a stable cached snapshot.",
+      findings
+    )
     return
   }
   if (!required) return
@@ -234,13 +236,20 @@ const checkStoreSequence = <Snapshot, Action>(spec: ReactExternalStoreContractSp
 export const verifyReactExternalStoreContract = <Snapshot, Action = string>(spec: ReactExternalStoreContractSpec<Snapshot, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   const { store, actions = [] } = spec.createStore()
-  checkSnapshotIdempotency(spec.name, store, findings)
+  checkReadIdempotency(
+    spec.name,
+    () => store.getSnapshot(),
+    "store-snapshot-not-idempotent",
+    "getSnapshot",
+    "Call getSnapshot() twice in a row with no action between them; Object.is(first, second) was false. Cache snapshots until state changes.",
+    findings
+  )
   checkServerSnapshot(spec.name, store, spec.requireServerSnapshot !== false, findings)
   checkStrictModeTeardown(spec, findings)
   const seqs = generateSequences(
     actions.map((_, idx) => idx),
-    spec.depth ?? 3,
-    128
+    spec.depth ?? DEFAULT_SEQUENCE_DEPTH,
+    MAX_STORE_SEQUENCES
   )
   seqs.some((seq) => checkStoreSequence(spec, seq, findings))
   const detail = `Verified snapshot idempotency, server snapshot, StrictMode teardown, and ${seqs.length} bounded action sequence(s).`
@@ -324,7 +333,7 @@ export const verifyReactReducerContract = <State, Action>(spec: ReactReducerCont
   const findings: ReceiptFinding[] = []
   const noOps = spec.noOpActions ?? []
   noOps.some((act) => runReducerStep(spec, spec.initialState(), act, formatAction(act, spec.labelAction), true, findings).stop)
-  const seqs = generateSequences(spec.actions, spec.depth ?? 3, 200)
+  const seqs = generateSequences(spec.actions, spec.depth ?? DEFAULT_SEQUENCE_DEPTH, MAX_REDUCER_SEQUENCES)
   seqs.some((seq) => checkReducerSequence(spec, seq, findings))
   const detail = `Checked ${seqs.length} bounded action sequence(s) and ${noOps.length} no-op action(s).`
   const proved = findings.some((f) => f.severity === "error") ? [] : [claim(spec.name, "Reducer purity, determinism, and bailout", detail)]
@@ -421,7 +430,7 @@ const checkRollbackConvergence = <State, Action>(spec: ReactTransitionScheduleCo
 const runScheduleBfs = <State, Action>(spec: ReactTransitionScheduleContractSpec<State, Action>, maxDepth: number, findings: ReceiptFinding[]): number => {
   const queue: ScheduleNode<State, Action>[] = [{ baseState: spec.initialState(), pendingDeferred: [], pendingOptimistic: [], trace: [], depth: 0 }]
   let explored = 0
-  while (queue.length > 0 && explored < 256) {
+  while (queue.length > 0 && explored < MAX_SCHEDULE_STATES) {
     const node = queue.shift()!
     explored += 1
     if (checkScheduleNode(spec, node, findings)) break
@@ -434,7 +443,7 @@ const runScheduleBfs = <State, Action>(spec: ReactTransitionScheduleContractSpec
 export const verifyReactTransitionScheduleContract = <State, Action = string>(spec: ReactTransitionScheduleContractSpec<State, Action>): VerificationReceipt => {
   const findings: ReceiptFinding[] = []
   checkRollbackConvergence(spec, findings)
-  const maxDepth = spec.depth ?? 3
+  const maxDepth = spec.depth ?? DEFAULT_SEQUENCE_DEPTH
   const explored = findings.length === 0 ? runScheduleBfs(spec, maxDepth, findings) : 0
   const proved =
     findings.length === 0

@@ -36,35 +36,38 @@ export interface RgbaInterval {
 /** Input accepted by color contrast and CVD verifiers. */
 export type ColorInput = string | RgbaColor | RgbaInterval | "currentColor" | "unknown"
 
+const clamp01 = (value: number): number => Math.max(0, Math.min(1, value))
+
+const isRgbaColor = (input: RgbaColor | RgbaInterval): input is RgbaColor => typeof input.r === "number"
+
 /** Parse `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, or `rgba()` into normalized `[0, 1]` RGBA. */
 export const parseColor = (input: ColorInput): { readonly ok: true; readonly value: RgbaInterval } | { readonly ok: false; readonly reason: string } => {
   if (input === "currentColor" || input === "unknown") return { ok: false, reason: `unresolved color token '${input}'` }
   if (typeof input !== "string") {
-    if ("r" in input && typeof input.r === "number") {
+    if (isRgbaColor(input)) {
       return {
         ok: true,
         value: {
-          r: pointInterval(Math.max(0, Math.min(1, input.r))),
-          g: pointInterval(Math.max(0, Math.min(1, input.g as number))),
-          b: pointInterval(Math.max(0, Math.min(1, input.b as number))),
-          a: pointInterval(Math.max(0, Math.min(1, input.a as number))),
+          r: pointInterval(clamp01(input.r)),
+          g: pointInterval(clamp01(input.g)),
+          b: pointInterval(clamp01(input.b)),
+          a: pointInterval(clamp01(input.a)),
         },
       }
     }
-    const iv = input as RgbaInterval
     return {
       ok: true,
       value: {
-        r: intervalClamp(iv.r, 0, 1),
-        g: intervalClamp(iv.g, 0, 1),
-        b: intervalClamp(iv.b, 0, 1),
-        a: intervalClamp(iv.a, 0, 1),
+        r: intervalClamp(input.r, 0, 1),
+        g: intervalClamp(input.g, 0, 1),
+        b: intervalClamp(input.b, 0, 1),
+        a: intervalClamp(input.a, 0, 1),
       },
     }
   }
   const s = input.trim().toLowerCase()
-  if (s === "currentcolor" || s === "transparent" || s === "inherit" || s === "unknown") {
-    if (s === "transparent") return { ok: true, value: { r: pointInterval(0), g: pointInterval(0), b: pointInterval(0), a: pointInterval(0) } }
+  if (s === "transparent") return { ok: true, value: { r: pointInterval(0), g: pointInterval(0), b: pointInterval(0), a: pointInterval(0) } }
+  if (s === "currentcolor" || s === "inherit" || s === "unknown") {
     return { ok: false, reason: `unresolved CSS color keyword '${s}'` }
   }
   if (s.startsWith("#")) {
@@ -88,7 +91,8 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
   }
   const fnMatch = /^rgba?\(([^)]+)\)$/.exec(s)
   if (fnMatch !== null) {
-    const parts = fnMatch[1]!
+    const fnBody = fnMatch[1] ?? ""
+    const parts = fnBody
       .split(/[,/]/)
       .map((p) => p.trim())
       .filter((p) => p.length > 0)
@@ -100,16 +104,16 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
     })
     if (nums.some((n) => !Number.isFinite(n))) return { ok: false, reason: `non-numeric channel in '${input}'` }
     const r = nums[0] ?? 0
-    const g = nums[1]!
-    const b = nums[2]!
+    const g = nums[1] ?? 0
+    const b = nums[2] ?? 0
     const a = nums[3] ?? 1
     return {
       ok: true,
       value: {
-        r: pointInterval(Math.max(0, Math.min(1, r))),
-        g: pointInterval(Math.max(0, Math.min(1, g))),
-        b: pointInterval(Math.max(0, Math.min(1, b))),
-        a: pointInterval(Math.max(0, Math.min(1, a))),
+        r: pointInterval(clamp01(r)),
+        g: pointInterval(clamp01(g)),
+        b: pointInterval(clamp01(b)),
+        a: pointInterval(clamp01(a)),
       },
     }
   }
@@ -118,7 +122,7 @@ export const parseColor = (input: ColorInput): { readonly ok: true; readonly val
 
 /** Outward-rounded sRGB-to-linear transfer function (WCAG 2.x threshold `0.04045`). */
 const linearizeScalar = (c: number): Interval => {
-  const x = Math.max(0, Math.min(1, c))
+  const x = clamp01(c)
   if (x <= 0.04045) return intervalDiv(pointInterval(x), pointInterval(12.92))
   const shifted = intervalDiv(intervalAdd(pointInterval(x), pointInterval(0.055)), pointInterval(1.055))
   return intervalPowNonNeg(shifted, 2.4)

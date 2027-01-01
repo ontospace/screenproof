@@ -33,6 +33,9 @@ export type {
   RetrySchedule,
 } from "./ui-types"
 
+const DEFAULT_BACKOFF_FACTOR = 2
+const DEFAULT_MAX_RACE_INTERLEAVINGS = 200
+
 const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDiagnostic[], raceReports: Record<string, RaceReport<unknown>>, maxInterleavings: number): number => {
   let assertions = 0
   for (const q of queries) {
@@ -259,7 +262,7 @@ const verifyRetries = (
         )
       )
     }
-    const factor = r.backoffFactor ?? 2
+    const factor = r.backoffFactor ?? DEFAULT_BACKOFF_FACTOR
     const maxDelay = r.maxDelayMs ?? Number.POSITIVE_INFINITY
     const delays: number[] = []
     let total = 0
@@ -339,7 +342,7 @@ export const verifyEffectUi = (spec: EffectUiSpec): EffectUiReport => {
   const diagnostics: RuleDiagnostic[] = []
   const raceReports: Record<string, RaceReport<unknown>> = {}
   const retrySchedules: RetrySchedule[] = []
-  const maxInterleavings = spec.maxRaceInterleavings ?? 200
+  const maxInterleavings = spec.maxRaceInterleavings ?? DEFAULT_MAX_RACE_INTERLEAVINGS
   const assertions =
     verifyQueries(spec.queries ?? [], diagnostics, raceReports, maxInterleavings) +
     verifyStreams(spec.streams ?? [], diagnostics) +

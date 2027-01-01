@@ -44,6 +44,7 @@ export interface ExactContract {
   readonly layoutBoxes: readonly ExactLayoutBox[]
   readonly layoutConstraints: readonly LinearConstraint[]
   readonly views: Readonly<Record<string, ViewNode>>
+  readonly hasContractHeader?: boolean
 }
 
 /** Full result of parsing and compiling an Exact `0.x` `.contract` document. */
@@ -78,7 +79,7 @@ const parseLinearExpr = (raw: string): LinearExpr => {
     const ch = trimmed[i]
     if (ch === "(") depth += 1
     else if (ch === ")") depth = Math.max(0, depth - 1)
-    else if (depth === 0 && (ch === "+" || (ch === "-" && i > start && /\s/.test(trimmed[i - 1] ?? "") && /\s/.test(trimmed[i + 1] ?? "")))) {
+    else if (depth === 0 && (ch === "+" || (ch === "-" && i > start && /\s/.test(trimmed[i - 1] ?? "") && /\s/.test(trimmed.charAt(i + 1))))) {
       const seg = trimmed.slice(start, i).trim()
       if (seg.length > 0) terms.push({ op: curOp, text: seg })
       curOp = ch
@@ -115,18 +116,22 @@ const parseAttrMap = (raw: string): Record<string, string> => {
   return out
 }
 
+const OPEN_TAG_RE = /^<([A-Za-z][A-Za-z0-9-]*)\b([^>]*?)(\/?)>/
+const DEFAULT_VIEWPORT_MIN = 320
+const DEFAULT_VIEWPORT_MAX = 2560
+
 const extractChildElements = (body: string): string[] => {
   const out: string[] = []
   let pos = 0
   while (pos < body.length) {
     const lt = body.indexOf("<", pos)
     if (lt === -1) break
-    const openMatch = /^<([A-Za-z][A-Za-z0-9-]*)\b([^>]*?)(\/?)>/.exec(body.slice(lt))
-    if (openMatch === null) {
+    const openMatch = OPEN_TAG_RE.exec(body.slice(lt))
+    const tag = openMatch?.[1]
+    if (openMatch === null || tag === undefined) {
       pos = lt + 1
       continue
     }
-    const tag = openMatch[1]!
     const selfClosing = openMatch[3] === "/"
     const afterOpen = lt + openMatch[0].length
     if (selfClosing) {
@@ -160,7 +165,7 @@ const extractChildElements = (body: string): string[] => {
 
 const parseSimpleViewNode = (markup: string): ViewNode | undefined => {
   const trimmed = markup.trim()
-  const openMatch = /^<([A-Za-z][A-Za-z0-9-]*)\b([^>]*?)(\/?)>/.exec(trimmed)
+  const openMatch = OPEN_TAG_RE.exec(trimmed)
   if (openMatch === null) return undefined
   const tag = openMatch[1] ?? "div"
   const attrStr = openMatch[2] ?? ""
@@ -206,14 +211,15 @@ const pushSyntaxError = (diagnostics: ExactDiagnostic[], line: number, directive
 export const parseExactContract = (source: string): { readonly contract: ExactContract; readonly diagnostics: readonly ExactDiagnostic[] } => {
   const diagnostics: ExactDiagnostic[] = []
   let name = "ExactContract"
+  let hasContractHeader = false
   let parsedVersion = "0.1"
   let initial = ""
   const nodes: StateNode[] = []
   const transitions: Transition[] = []
   const errorStates: string[] = []
   const expectedActions: string[] = []
-  let viewportMin = 320
-  let viewportMax = 2560
+  let viewportMin = DEFAULT_VIEWPORT_MIN
+  let viewportMax = DEFAULT_VIEWPORT_MAX
   const layoutBoxes: ExactLayoutBox[] = []
   const layoutConstraints: LinearConstraint[] = []
   const views: Record<string, ViewNode> = {}
@@ -244,6 +250,8 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
           raw,
           message: `Exact contract version "${parsedVersion}" is unsupported; expected "0.x".`,
         })
+      } else {
+        hasContractHeader = true
       }
       continue
     }
@@ -379,6 +387,7 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
       layoutBoxes,
       layoutConstraints,
       views,
+      hasContractHeader,
     },
     diagnostics,
   }

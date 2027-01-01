@@ -3,6 +3,7 @@ import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
+import type { SmtRunOptions } from "../../smt"
 import { runZ3Smt2 } from "../../smt"
 
 type TsSourceFile = tsModule.SourceFile
@@ -118,10 +119,10 @@ export const pushCallbackFacts = (src: AuthProtocolSource, loc: string, stateBou
       bindsIssuer,
       "Multi-provider OAuth/OIDC callback fails to bind 'state' to the initiating IdP 'issuer'/'iss' (RFC 9207 Mix-Up).",
       [
-        "1. Attacker operates a malicious identity provider alongside an honest provider in a multi-provider app",
-        "2. Victim starts login with the malicious provider, which redirects the victim to the honest provider's authorize endpoint",
-        `3. Callback at ${loc} accepts the code from the honest provider without checking state-to-issuer / RFC 9207 'iss' binding`,
-        "4. Honest authorization code is sent to the malicious provider's token endpoint",
+        "1. Attacker operates a malicious identity provider alongside a legitimate provider in a multi-provider app",
+        "2. Victim starts login with the malicious provider, which redirects the victim to the legitimate provider's authorize endpoint",
+        `3. Callback at ${loc} accepts the code from the legitimate provider without checking state-to-issuer / RFC 9207 'iss' binding`,
+        "4. Legitimate authorization code is sent to the malicious provider's token endpoint",
       ]
     )
   )
@@ -186,14 +187,9 @@ const buildDolevYaoSmt = (fact: ProtocolCheckFact): string =>
     "\n"
   )
 
-export const z3OptsFrom = (options: AuthProtocolOptions) =>
-  Object.fromEntries(
-    Object.entries({ logic: "QF_UF" as const, z3Path: options.z3Path, timeoutMs: options.timeoutMs, cache: options.cache, signal: options.signal }).filter(
-      ([, v]) => v !== undefined
-    )
-  )
+export { buildSecurityZ3Opts } from "./z3-opts"
 
-export const evalFact = async (fact: ProtocolCheckFact, z3Opts: ReturnType<typeof z3OptsFrom>, findings: AuthProtocolFinding[], proved: ReceiptClaim[]): Promise<boolean> => {
+export const evalFact = async (fact: ProtocolCheckFact, z3Opts: SmtRunOptions, findings: AuthProtocolFinding[], proved: ReceiptClaim[]): Promise<boolean> => {
   const smt = await runZ3Smt2(buildDolevYaoSmt(fact), { ...z3Opts, ruleId: `deep-security/${fact.code}` })
   const isSmt = any(smt.status === "sat", smt.status === "unsat")
   const level: ProofLevel = isSmt ? "smt-proved" : "static-ir-proved"
@@ -221,4 +217,48 @@ export const finalizeAuthProtocolReport = (findings: readonly AuthProtocolFindin
   }))
   const receipt = createReceipt({ target: "auth-protocol", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
   return { ok: findings.length === 0, proofLevel, findings, proved, receipts: [receipt], trustBoundary }
+}
+
+type TsModule = typeof tsModule
+type TsNode = tsModule.Node
+
+export const enclosingFnName = (ts: TsModule, node: TsNode): string | undefined => {
+  let cur: TsNode | undefined = node.parent
+  while (cur !== undefined) {
+    if (ts.isFunctionDeclaration(cur) && cur.name !== undefined) return cur.name.text
+    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && cur.initializer && (ts.isArrowFunction(cur.initializer) || ts.isFunctionExpression(cur.initializer)))
+      return cur.name.text
+    cur = cur.parent
+  }
+  return undefined
+}
+
+export const callersConsumeChallenge = (
+  ts: TsModule,
+  fnName: string,
+  allSources: readonly AuthProtocolSource[],
+  getSf: (s: AuthProtocolSource) => TsSourceFile,
+  selfPath: string,
+  leafOf: (n: TsNode) => string,
+  hasConsume: (sf: TsSourceFile, scope: TsNode) => boolean
+): boolean => {
+  const target = fnName.trim().toLowerCase()
+  let callerCount = 0
+  let allConsume = true
+  for (const s of allSources) {
+    if (s.path === selfPath || !s.code.includes(fnName)) continue
+    const otherSf = getSf(s)
+    const walk = (n: TsNode): void => {
+      if (!allConsume) return
+      if (ts.isCallExpression(n) && leafOf(n.expression) === target) {
+        callerCount += 1
+        let scope: TsNode | undefined = n.parent
+        while (scope !== undefined && !ts.isBlock(scope) && !ts.isSourceFile(scope)) scope = scope.parent
+        if (scope === undefined || !hasConsume(otherSf, scope)) allConsume = false
+      }
+      ts.forEachChild(n, walk)
+    }
+    walk(otherSf)
+  }
+  return callerCount > 0 && allConsume
 }

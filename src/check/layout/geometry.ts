@@ -1,7 +1,7 @@
 // Continuous-viewport P2 layout geometry and Troika P12 rely/guarantee reflow checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { EngineReceipt } from "../../receipt"
-import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"
+import { emitLayoutDafny, emitLayoutSmt2, lAdd, lConst, lVar, linearConstraint, mintLayoutIntervalReceipt, normalizeLinearExpr, validateLinearSpec } from "./constraints"
 import type { LinearConstraint, LinearExpr, LinearObligation, LinearSpec, LinearVar } from "./constraints"
 
 /** Intentional overlay roles excluded from P2 non-overlap failures. */
@@ -96,34 +96,11 @@ interface AffineForm {
 }
 
 const toAffine = (expr: LinearExpr): AffineForm | undefined => {
-  switch (expr.kind) {
-    case "const":
-      return { a: 0, b: expr.value }
-    case "var":
-      return expr.name === "W" ? { a: 1, b: 0 } : undefined
-    case "add": {
-      const l = toAffine(expr.left)
-      const r = toAffine(expr.right)
-      return l && r ? { a: l.a + r.a, b: l.b + r.b } : undefined
-    }
-    case "sub": {
-      const l = toAffine(expr.left)
-      const r = toAffine(expr.right)
-      return l && r ? { a: l.a - r.a, b: l.b - r.b } : undefined
-    }
-    case "scale": {
-      const i = toAffine(expr.expr)
-      return i ? { a: expr.factor * i.a, b: expr.factor * i.b } : undefined
-    }
-    case "mul": {
-      const l = toAffine(expr.left)
-      const r = toAffine(expr.right)
-      if (!l || !r) return undefined
-      if (l.a === 0) return { a: l.b * r.a, b: l.b * r.b }
-      if (r.a === 0) return { a: r.b * l.a, b: r.b * l.b }
-      return undefined
-    }
-  }
+  const res = normalizeLinearExpr(expr)
+  if (!res.ok) return undefined
+  const names = Object.keys(res.form.coeffs)
+  if (names.length > 1 || (names.length === 1 && names[0] !== "W")) return undefined
+  return { a: res.form.coeffs.W ?? 0, b: res.form.constant }
 }
 
 const findAffineOverlapWidth = (

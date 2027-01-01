@@ -1,6 +1,6 @@
 # Prisma
 
-Model and kernel: [`specs/frameworks/prisma/PrismaKernel.dfy`](../../specs/frameworks/prisma/PrismaKernel.dfy) (`PrismaKernel`).
+Model and kernel: [`specs/frameworks/prisma/PrismaKernel.dfy`](https://github.com/ontospace/screenproof/blob/main/specs/frameworks/prisma/PrismaKernel.dfy) (`PrismaKernel`).
 
 ## Schema-aware rules
 

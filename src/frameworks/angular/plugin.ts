@@ -1,10 +1,11 @@
 // Built-in Angular framework plugin wrapping Signals/OnPush/RxJS AST extraction and batched Bayleaf kernel verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
+import { optCounterexample } from "../compose-helpers"
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { AngularVerifiedObligation } from "./compose"
 import { hasAngularImportCue, type AngularObligation } from "./extract"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isAngularFileInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasAngularImportCue(f.code)
 
 const ANGULAR_RULES: readonly FrameworkRuleSpec[] = [
@@ -66,27 +67,21 @@ const findingSeverity = (ruleId: string): ReceiptFinding["severity"] => {
 }
 const hasAngularCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasAngularImportCue(f.code))
 
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").AngularComposeOptions => ({
-  cache,
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-})
-
 const pushVerified = (entry: AngularVerifiedObligation, findings: ReceiptFinding[], proved: ReceiptClaim[], covered: Set<string>): void => {
   const ob = entry.obligation
   covered.add(ob.ruleId)
   if (ob.safe) {
-    proved.push({ subject: ob.ruleId, property: ob.detail, level: entry.proofLevel, detail: `Checked ${entry.memberName} against angular/SignalsRxKernel.` })
+    proved.push({ subject: ob.ruleId, property: ob.detail, level: entry.proofLevel, detail: `Verified ${entry.memberName} against angular/SignalsRxKernel.` })
     return
   }
+  const ce = entry.counterexample ?? ob.counterexample
   findings.push({
     severity: findingSeverity(ob.ruleId),
     code: ob.ruleId,
     location: `${ob.file}:${ob.line}`,
     message: ob.detail,
     level: entry.proofLevel,
-    ...(ob.counterexample !== undefined ? { counterexample: ob.counterexample } : {}),
+    ...optCounterexample(ce),
   })
 }
 
@@ -106,8 +101,6 @@ const collectVerifiedOutput = (verified: readonly AngularVerifiedObligation[]): 
   return { findings, proved, coveredRuleIds, trustBoundary: [] }
 }
 
-const EMPTY_OUTPUT = (): FrameworkVerifyOutput => ({ findings: [], proved: [], coveredRuleIds: new Set<string>(), trustBoundary: [] })
-
 const verifyAngular = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const [{ loadTypeScript, getCachedAst }, { createVcCache }, { extractAngularObligationsFromAst }, { verifyAngularBatchWithBayleaf }] = await Promise.all([
     import("../../verify/ast-utils"),
@@ -116,10 +109,10 @@ const verifyAngular = async (ctx: FrameworkVerifyContext): Promise<FrameworkVeri
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined) return EMPTY_OUTPUT()
+  if (ts === undefined) return emptyVerifyOutput()
   const obligations = ctx.codeFiles.filter((f) => isAngularFileInScope(f, ctx.onlyFiles)).flatMap((f) => extractFile(ts, f, ctx, getCachedAst, extractAngularObligationsFromAst))
-  if (obligations.length === 0) return EMPTY_OUTPUT()
-  const batch = await verifyAngularBatchWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  if (obligations.length === 0) return emptyVerifyOutput()
+  const batch = await verifyAngularBatchWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return collectVerifiedOutput(batch.verified)
 }
 

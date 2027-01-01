@@ -95,13 +95,15 @@ export const tarjanScc = (nodes: ReadonlySet<string>, adj: ReadonlyMap<string, r
     for (const e of adj.get(v) ?? []) {
       if (!ids.has(e.to)) {
         dfs(e.to)
-        low.set(v, Math.min(low.get(v)!, low.get(e.to)!))
+        const toLow = low.get(e.to)
+        if (toLow !== undefined) low.set(v, Math.min(low.get(v) ?? toLow, toLow))
       } else if (on.has(e.to)) low.set(v, Math.min(low.get(v)!, ids.get(e.to)!))
     }
     if (low.get(v) === ids.get(v)) {
       const scc: string[] = []
-      while (true) {
-        const w = st.pop()!
+      while (st.length > 0) {
+        const w = st.pop()
+        if (w === undefined) break
         on.delete(w)
         scc.push(w)
         if (w === v) break
@@ -117,7 +119,7 @@ export const tarjanScc = (nodes: ReadonlySet<string>, adj: ReadonlyMap<string, r
 export const buildSmtOpts = (logic: string, ruleId: string, opts: ReactTreeDeepOptions) => ({
   logic,
   ruleId,
-  timeoutMs: opts.timeoutMs ?? 3000,
+  ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
   ...(opts.z3Path ? { z3Path: opts.z3Path } : {}),
   ...(opts.cache ? { cache: opts.cache } : {}),
   ...(opts.signal ? { signal: opts.signal } : {}),
@@ -176,10 +178,10 @@ const hasSmtItem = (findings: readonly ReactTreeDeepFinding[], proved: readonly 
 
 const reportLevelOf = (
   results: readonly ReactTreeCheckResult[],
-  receipts: readonly EngineReceipt[],
+  _receipts: readonly EngineReceipt[],
   findings: readonly ReactTreeDeepFinding[],
   proved: readonly ReceiptClaim[]
-): ProofLevel => (receipts.length > 0 || hasSmtItem(findings, proved) || results.some((r) => r.proofLevel === "smt-proved") ? "smt-proved" : "static-ir-proved")
+): ProofLevel => (hasSmtItem(findings, proved) || results.some((r) => r.proofLevel === "smt-proved") ? "smt-proved" : "static-ir-proved")
 
 const runGroupA = async (files: readonly ReactTreeSourceFile[], sharedOpts: ReactTreeDeepOptions, batch: ReturnType<typeof createSharedKernelBatch>) => {
   const [pingPong, fCommit, fConc] = await Promise.all([

@@ -1,5 +1,6 @@
 // SMT formatting and variable-tracking helpers for financial bounded model checking.
 import type { TrustBoundaryItem } from "../../../receipt"
+import type { TsExpression, TsModule } from "../../ast-utils"
 
 export const FINANCIAL_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
@@ -41,3 +42,5 @@ export interface LoweredSmt {
 
 export const makeSmtVars = (): SmtVars => ({ real: new Set(), bool: new Set() })
 export const hasVarConflict = (vars: SmtVars): boolean => [...vars.bool].some((v) => vars.real.has(v))
+export const isRetWithExpr = (ts: TsModule, s: import("typescript").Statement): s is import("typescript").ReturnStatement & { readonly expression: TsExpression } =>
+  ts.isReturnStatement(s) && s.expression !== undefined

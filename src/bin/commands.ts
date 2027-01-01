@@ -5,12 +5,18 @@ import { formatReceiptMarkdown, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
 import { decodeReplayToken } from "../testing/index"
-import { formatAgentReceiptOutput, type AgentFormatMeta } from "./agent-output"
-import { filterRulesByProfile, findRuleById } from "./catalog"
+import { formatAgentReceiptOutput as formatAgentReceipt, type AgentFormatMeta } from "./agent-output"
+import { filterRulesByPreset, filterRulesByProfile, findRuleById } from "./catalog"
 import { EXIT_FAIL, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { formatReceiptOutput, type OutputFormat } from "./format"
-import { runSmartInitCommand } from "./init-cmd"
+import { runSmartInitCommand as runInitCommand } from "./init-cmd"
 import { loadSkillDoc } from "./skill-loader"
+
+export { formatAgentReceipt, runInitCommand }
+
+const writeCliJson = (cli: ParsedCli, payload: unknown): void => {
+  process.stdout.write(`${JSON.stringify(payload, null, cli.json ? 2 : 0)}\n`)
+}
 
 /** Parse a JSON file from disk with clear path context on error. */
 export const readJsonFile = <T>(filePath: string): T => {
@@ -30,11 +36,9 @@ export const writeReceiptFile = (receiptPath: string | undefined, receipt: Verif
   writeFileSync(resolve(receiptPath), content, "utf8")
 }
 
-/** Format compact structured JSON output designed for coding agents (`--agent`). */
-export const formatAgentReceipt = (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): string => formatAgentReceiptOutput(receipt, exitCode, meta)
-
 export interface EmitReceiptMeta extends AgentFormatMeta {
   readonly durationMs?: number
+  readonly scannedFiles?: number
 }
 
 /** Emit receipt to stdout honoring `--format`, `--json`, `--agent`, `--quiet`, and `--verbose`. */
@@ -51,6 +55,7 @@ export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCo
       quiet: cli.quiet,
       verbose: cli.verbose,
       ...(meta.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
+      ...(meta.scannedFiles !== undefined ? { scannedFiles: meta.scannedFiles } : {}),
       ...(meta.baseDir !== undefined ? { baseDir: meta.baseDir } : {}),
       ...(meta.mode !== undefined ? { mode: meta.mode } : {}),
       ...(meta.detectedFrameworks !== undefined ? { detectedFrameworks: meta.detectedFrameworks } : {}),
@@ -60,12 +65,14 @@ export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCo
 
 /** Run `screenproof rules`. */
 export const runRulesCommand = (cli: ParsedCli): number => {
-  const entries = filterRulesByProfile(cli.profile)
+  const entries = cli.preset !== undefined ? filterRulesByPreset(cli.preset) : filterRulesByProfile(cli.profile)
+  const label = cli.preset !== undefined ? `preset=${cli.preset}` : `profile=${cli.profile}`
   if (cli.json || cli.agent) {
-    process.stdout.write(`${JSON.stringify({ profile: cli.profile, count: entries.length, rules: entries }, null, cli.json ? 2 : 0)}\n`)
+    const payload = cli.preset !== undefined ? { preset: cli.preset, count: entries.length, rules: entries } : { profile: cli.profile, count: entries.length, rules: entries }
+    writeCliJson(cli, payload)
     return EXIT_OK
   }
-  process.stdout.write(`Screenproof rules (profile=${cli.profile}, ${entries.length} rule(s)):\n`)
+  process.stdout.write(`Screenproof rules (${label}, ${entries.length} rule(s)):\n`)
   for (const r of entries) {
     process.stdout.write(`  ${r.id.padEnd(46)} [${r.preset}] ${r.category.padEnd(11)} ${r.proofLevel.padEnd(21)} ${r.defaultSeverity}\n`)
   }
@@ -85,7 +92,7 @@ export const runExplainCommand = (cli: ParsedCli): number => {
     return EXIT_USAGE
   }
   if (cli.json || cli.agent) {
-    process.stdout.write(`${JSON.stringify(entry, null, cli.json ? 2 : 0)}\n`)
+    writeCliJson(cli, entry)
     return EXIT_OK
   }
   const lines = [
@@ -97,7 +104,7 @@ export const runExplainCommand = (cli: ParsedCli): number => {
     `  Proof level:     ${entry.proofLevel}`,
     `  Engines:         ${entry.needs.join(", ")}`,
     `  Trust boundary:  ${entry.trustBoundary}`,
-    `  Summary:         ${entry.summary}`,
+    ...(entry.summary !== entry.title ? [`  Summary:         ${entry.summary}`] : []),
     `  Remediation:     ${entry.remediation}`,
   ]
   process.stdout.write(`${lines.join("\n")}\n`)
@@ -109,7 +116,7 @@ export const runSkillCommand = (cli: ParsedCli): number => {
   try {
     const doc = loadSkillDoc(cli.positionals[0])
     if (cli.json || cli.agent) {
-      process.stdout.write(`${JSON.stringify({ topic: doc.topic, content: doc.content }, null, cli.json ? 2 : 0)}\n`)
+      writeCliJson(cli, { topic: doc.topic, content: doc.content })
     } else {
       process.stdout.write(doc.content.endsWith("\n") ? doc.content : `${doc.content}\n`)
     }
@@ -119,9 +126,6 @@ export const runSkillCommand = (cli: ParsedCli): number => {
     return EXIT_USAGE
   }
 }
-
-/** Run `screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run]`. */
-export const runInitCommand = (cli: ParsedCli): number => runSmartInitCommand(cli)
 
 /** Run `screenproof replay <token>`. */
 export const runReplayCommand = (cli: ParsedCli): number => {
@@ -133,7 +137,7 @@ export const runReplayCommand = (cli: ParsedCli): number => {
   try {
     const payload = decodeReplayToken(token)
     if (cli.json || cli.agent) {
-      process.stdout.write(`${JSON.stringify({ ok: true, payload }, null, cli.json ? 2 : 0)}\n`)
+      writeCliJson(cli, { ok: true, payload })
     } else {
       const msgCount = payload.messages?.length ?? payload.trace?.length ?? 0
       process.stdout.write(`Replay token valid: kind=${payload.kind} seed=${payload.seed} steps=${msgCount}\n`)
@@ -165,7 +169,7 @@ export const runStatechartCommand = (cli: ParsedCli): number => {
   }
   const report = verifyStatechart(chart)
   if (cli.json || cli.agent) {
-    process.stdout.write(`${JSON.stringify(report, null, cli.json ? 2 : 0)}\n`)
+    writeCliJson(cli, report)
   } else {
     process.stdout.write(`Statechart ${report.ok ? "PASS" : "FAIL"}: ${chart.id} (${report.reachableNodes.length} reachable, ${report.findings.length} finding(s))\n`)
     for (const f of report.findings) {

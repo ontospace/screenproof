@@ -33,7 +33,7 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
     smtCheck: async (smt2, smtOpts) => {
       const res = await runZ3Smt2(smt2, {
         logic: smtOpts.logic,
-        timeoutMs: smtOpts.timeoutMs,
+        ...(smtOpts.timeoutMs !== undefined ? { timeoutMs: smtOpts.timeoutMs } : {}),
         seed: smtOpts.seed,
         cache,
         ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
@@ -48,7 +48,7 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
     },
     bayleafProve: async (dfySource, blOpts) => {
       const res = await proveDafnyWithBayleaf(dfySource, {
-        timeoutMs: blOpts.timeoutMs,
+        ...(blOpts.timeoutMs !== undefined ? { timeoutMs: blOpts.timeoutMs } : {}),
         cache,
         backend: opts.bayleafBackend ?? "auto",
         ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),
@@ -148,7 +148,7 @@ export const proveUiMachineSource = async (source: string, opts: ProveUiMachineO
   const proof = await proveDafnyWithBayleaf(emitted.dfy, {
     fileName: fileName.replace(/\.(?:tsx|ts|jsx|js)$/, ".dfy"),
     ruleId,
-    timeoutMs: opts.timeoutMs ?? 10_000,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     seed: opts.seed ?? 0,
     backend: opts.backend ?? "auto",
     ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),

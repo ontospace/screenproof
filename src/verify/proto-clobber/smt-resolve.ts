@@ -2,7 +2,7 @@
 import type { EngineReceipt } from "../../receipt"
 import { lineOf } from "../ast-utils"
 import type { SmtRunResult } from "../smt"
-import { isDomGlobalName, isEnvMapTarget, isSafeDomGlobalRead } from "./dom-globals"
+import { GLTF_DOCUMENT_METHODS, isDomGlobalName, isEnvMapTarget, isSafeDomGlobalRead } from "./dom-globals"
 import { DANGEROUS_KEYS, EMPTY_STRING_SET, SENSITIVE_SINKS, blocksAllDangerousKeys, extractBypassKeyFromModel, solveGuardWithZ3, type TsModule } from "./guards"
 import { getCallCalleeTail, isAssignmentOp, isLiteralDangerousKey, isNodeInSensitiveSink, unwrapExpr, type WalkEnv } from "./local-scope"
 import type { ProtoClobberFinding, ProtoClobberOptions } from "./index"
@@ -16,7 +16,24 @@ export interface PendingProtoSmt {
   readonly clauses: string[]
 }
 
+const seenFindingKeys = new WeakMap<ProtoClobberFinding[], Set<string>>()
+
+const pushDedup = (findings: ProtoClobberFinding[], sf: import("typescript").SourceFile, pos: number, f: ProtoClobberFinding): void => {
+  let seen = seenFindingKeys.get(findings)
+  if (seen === undefined) {
+    seen = new Set<string>()
+    seenFindingKeys.set(findings, seen)
+  }
+  const lc = sf.getLineAndCharacterOfPosition(pos)
+  const key = f.code === "dom-clobber-global-read" ? `${f.location}:${f.code}` : `${f.location}:${lc.character + 1}:${f.code}`
+  if (seen.has(key)) return
+  seen.add(key)
+  findings.push(f)
+}
+
 const recordWriteOrQueue = (
+  sf: import("typescript").SourceFile,
+  pos: number,
   objText: string,
   keyText: string,
   opText: string,
@@ -32,7 +49,7 @@ const recordWriteOrQueue = (
     return
   }
   const missing = DANGEROUS_KEYS.filter((k) => !excluded.has(k))
-  findings.push({
+  pushDedup(findings, sf, pos, {
     code: "unguarded-proto-write",
     severity: "error",
     location,
@@ -68,6 +85,15 @@ const isProtoWriteCandidate = (
     ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left),
   ].every(Boolean)
 
+const getExcludedForKey = (env: WalkEnv, keyText: string): ReadonlySet<string> => {
+  const exact = env.excludedByKey.get(keyText)
+  const bareKey = keyText.replace(/!$/, "")
+  const bare = bareKey !== keyText ? env.excludedByKey.get(bareKey) : undefined
+  if (exact === undefined) return bare ?? EMPTY_STRING_SET
+  if (bare === undefined) return exact
+  return new Set([...exact, ...bare])
+}
+
 /** Check dynamic element-access writes for dominating prototype-pollution guards or queue for Z3 `QF_S`. */
 export const checkProtoWriteNode = (
   ts: TsModule,
@@ -85,9 +111,11 @@ export const checkProtoWriteNode = (
   if (!isProtoWriteCandidate(ts, node) || isWriteTargetGuarded(ts, node.left, env, isKeySafeExpr, isSafeMemberExpr)) return
   const keyExpr = node.left.argumentExpression!
   const [objText, keyText] = [node.left.expression.getText(sf), keyExpr.getText(sf)]
-  const excluded = env.excludedByKey.get(keyText) ?? EMPTY_STRING_SET
+  const excluded = getExcludedForKey(env, keyText)
   if (blocksAllDangerousKeys(excluded)) return
   recordWriteOrQueue(
+    sf,
+    node.getStart(sf),
     objText,
     keyText,
     node.operatorToken.getText(sf),
@@ -115,7 +143,14 @@ const checkEvalNode = (ts: TsModule, sf: import("typescript").SourceFile, filePa
   })
 }
 
-const isClobberTarget = (recv: string, prop: string, env: WalkEnv): boolean => isDomGlobalName(recv) && !env.shadowedGlobals.has(recv) && !isSafeDomGlobalRead(recv, prop)
+const isClobberTarget = (recv: string, prop: string, env: WalkEnv): boolean => {
+  if (env.inPlaywrightEval || prop === "ReactNativeWebView" || prop.startsWith("__")) return false
+  if (recv === "document" && env.gltfDocImported && GLTF_DOCUMENT_METHODS.has(prop)) return false
+  return isDomGlobalName(recv) && !env.shadowedGlobals.has(recv) && !isSafeDomGlobalRead(recv, prop)
+}
+
+const isDirectAssignmentLhs = (ts: TsModule, node: import("typescript").Node): boolean =>
+  node.parent !== undefined && ts.isBinaryExpression(node.parent) && isAssignmentOp(ts, node.parent.operatorToken.kind) && node.parent.left === node
 
 const checkDomClobberNode = (
   ts: TsModule,
@@ -126,11 +161,12 @@ const checkDomClobberNode = (
   findings: ProtoClobberFinding[]
 ): void => {
   if (!ts.isPropertyAccessExpression(node) || !ts.isIdentifier(node.expression)) return
+  if (isDirectAssignmentLhs(ts, node)) return
   const [recv, prop] = [node.expression.text, node.name.text]
   if (!isClobberTarget(recv, prop, env)) return
   const flowsToSink = isNodeInSensitiveSink(ts, node, SENSITIVE_SINKS)
   if (!flowsToSink && !new Set(["window", "document"]).has(recv)) return
-  findings.push({
+  pushDedup(findings, sf, node.getStart(sf), {
     code: "dom-clobber-global-read",
     severity: flowsToSink ? "error" : "warn",
     location: `${filePath}:${lineOf(sf, node.getStart(sf))}`,
@@ -180,7 +216,7 @@ const checkSensitiveReadNode = (
   if (!ctx.hit || isReadSkipped(ts, node, env, isKeySafeExpr, isSafeMemberExpr)) return
   const [objText, keyText] = [node.expression.getText(sf), node.argumentExpression.getText(sf)]
   if (isReadProtected(objText, keyText, env, ctx.inSink)) return
-  findings.push({
+  pushDedup(findings, sf, node.getStart(sf), {
     code: "unguarded-dynamic-read",
     severity: "error",
     location: `${filePath}:${lineOf(sf, node.getStart(sf))}`,

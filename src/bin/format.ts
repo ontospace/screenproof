@@ -4,7 +4,11 @@ import { resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
 import { isAutofixableRule } from "../verify/autofix"
 import { findRuleById } from "./catalog"
+import { isValidHttpUrl } from "./crawl-probe"
 import { formatSarifReceipt } from "./format-sarif"
+
+const MAX_CARET_LEN = 60
+const MAX_TRACE_LINES = 5
 
 export type OutputFormat = "pretty" | "compact" | "json" | "sarif" | "github"
 
@@ -17,6 +21,9 @@ export interface FormatOptions {
   readonly baseDir?: string
   readonly mode?: "app" | "library"
   readonly detectedFrameworks?: readonly string[]
+  readonly scannedFiles?: number
+  readonly fixableKeys?: ReadonlySet<string>
+  readonly suppressFixHint?: boolean
 }
 
 interface Palette {
@@ -57,25 +64,36 @@ export interface ParsedLocation {
   readonly file: string
   readonly line?: number
   readonly col?: number
+  readonly entity?: string
 }
 
-/** Parse `file`, `file:line`, or `file:line:col` safely (handles Windows drive letters and URLs). */
-export const parseFindingLocation = (raw: string): ParsedLocation => {
-  if (/^https?:\/\//.test(raw)) return { file: raw }
-  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(raw)
+const splitEntitySuffix = (raw: string): { readonly file: string; readonly entity?: string } => {
+  const m = /^(.+):([^/\\:]+)$/.exec(raw)
   if (!m) return { file: raw }
-  const file = m[1] ?? raw
+  const prefix = m[1] ?? raw
+  const suffix = m[2]
+  if (/^[A-Za-z]$/.test(prefix) || suffix === undefined) return { file: raw }
+  return { file: prefix, entity: suffix }
+}
+
+/** Parse `file`, `file:line`, `file:line:col`, or `file:entity` safely (handles Windows drive letters and URLs). */
+export const parseFindingLocation = (raw: string): ParsedLocation => {
+  if (isValidHttpUrl(raw)) return { file: raw }
+  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(raw)
+  if (!m) return splitEntitySuffix(raw)
+  const filePart = splitEntitySuffix(m[1] ?? raw)
   const line = Number(m[2])
   const col = m[3] !== undefined ? Number(m[3]) : undefined
   return {
-    file,
+    file: filePart.file,
+    ...(filePart.entity !== undefined ? { entity: filePart.entity } : {}),
     ...(Number.isInteger(line) && line >= 1 ? { line } : {}),
     ...(col !== undefined && Number.isInteger(col) && col >= 1 ? { col } : {}),
   }
 }
 
 const readSourceLines = (cache: Map<string, readonly string[] | null>, baseDir: string, file: string): readonly string[] | null => {
-  if (/^https?:\/\//.test(file)) return null
+  if (isValidHttpUrl(file)) return null
   if (cache.has(file)) return cache.get(file) ?? null
   const abs = resolve(baseDir, file)
   if (!existsSync(abs)) {
@@ -106,7 +124,7 @@ const renderCodeFrame = (lines: readonly string[], finding: ReceiptFinding, line
     if (ln === line) {
       const startCol = Math.max(1, col ?? Math.max(1, text.search(/\S/) + 1))
       const rawLen = finding.endColumn !== undefined && finding.endColumn > startCol ? finding.endColumn - startCol : Math.max(1, text.trimEnd().length - startCol + 1)
-      const caretLen = Math.min(Math.max(1, rawLen), 60)
+      const caretLen = Math.min(Math.max(1, rawLen), MAX_CARET_LEN)
       const pad = " ".repeat(Math.max(0, startCol - 1))
       const carets = `^${"~".repeat(Math.max(0, caretLen - 1))}`
       const coloredCarets = finding.severity === "error" ? p.red(carets) : p.yellow(carets)
@@ -121,8 +139,8 @@ const renderTraceBox = (finding: ReceiptFinding, p: Palette): string[] => {
   if (finding.counterexample !== undefined) {
     const first = finding.counterexample.trim().split(/\r?\n/)
     rows.push(`counterexample: ${first[0] ?? ""}`)
-    for (const extra of first.slice(1, 5)) rows.push(`  ${extra}`)
-    if (first.length > 5) rows.push(`  ... (${first.length - 5} more line(s))`)
+    for (const extra of first.slice(1, MAX_TRACE_LINES)) rows.push(`  ${extra}`)
+    if (first.length > MAX_TRACE_LINES) rows.push(`  ... (${first.length - MAX_TRACE_LINES} more line(s))`)
   }
   if (finding.replayToken !== undefined) {
     rows.push(`replay: screenproof replay ${finding.replayToken}`)
@@ -145,7 +163,17 @@ const severityBadge = (sev: ReceiptFinding["severity"], p: Palette): string => {
   return p.cyan(p.bold("inconclusive"))
 }
 
-const escapeGithubData = (text: string): string => text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")
+const collapseSingleLine = (text: string): string => text.replace(/\s+/g, " ").trim()
+/** Strip trailing redundant `Counterexample: ...` or `(counterexample: ...)` text when `counterexample` is displayed separately. */
+export const stripRedundantCounterexample = (message: string, counterexample: string | undefined): string => {
+  if (counterexample === undefined || counterexample.trim().length === 0) return message
+  const stripped = message
+    .replace(/\s+Counterexample:\s*[\s\S]*$/i, "")
+    .replace(/\s*\(counterexample:\s*[\s\S]*?\)\s*$/i, "")
+    .trimEnd()
+  return stripped.length > 0 ? stripped : message
+}
+const escapeGithubData = (text: string): string => collapseSingleLine(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")
 const escapeGithubProp = (text: string): string => escapeGithubData(text).replace(/:/g, "%3A").replace(/,/g, "%2C")
 
 /** Format findings as one-line-per-finding `compact` output. */
@@ -157,7 +185,7 @@ export const formatCompactReceipt = (findings: readonly ReceiptFinding[], receip
     const loc = parseFindingLocation(f.location)
     const col = f.column ?? loc.col ?? 1
     const line = loc.line ?? 1
-    return `${loc.file}:${line}:${col}: ${f.severity} [${f.code}] ${f.message.replace(/\r?\n/g, " ")}`
+    return `${loc.file}:${line}:${col}: ${f.severity} [${f.code}] ${collapseSingleLine(f.message)}`
   })
   return `${lines.join("\n")}\n`
 }
@@ -174,21 +202,26 @@ export const formatGithubReceipt = (findings: readonly ReceiptFinding[]): string
     if (f.endLine !== undefined) props.push(`endLine=${f.endLine}`)
     if (f.endColumn !== undefined) props.push(`endColumn=${f.endColumn}`)
     props.push(`title=${escapeGithubProp(f.code)}`)
-    return `::${level} ${props.join(",")}::${escapeGithubData(f.message)}`
+    const message = loc.entity !== undefined ? `[${loc.entity}] ${f.message}` : f.message
+    return `::${level} ${props.join(",")}::${escapeGithubData(message)}`
   })
   return lines.length > 0 ? `${lines.join("\n")}\n` : ""
 }
 
-const formatFrameworkLabel = (fws: readonly string[] | undefined): string => (fws !== undefined && fws.length > 0 ? `frameworks: ${fws.join(", ")}` : "")
+const formatFrameworkLabel = (fws: readonly string[] | undefined): string =>
+  fws !== undefined && fws.length > 0 ? `frameworks: ${[...fws].sort((a, b) => a.localeCompare(b)).join(", ")}` : ""
 
 const formatPrettyHeader = (opts: Omit<FormatOptions, "format">, p: Palette): string | undefined => {
   const parts = [formatFrameworkLabel(opts.detectedFrameworks), opts.mode === "library" ? "mode: library" : ""].filter(Boolean)
   return parts.length > 0 ? p.dim(`screenproof (${parts.join(" | ")})`) : undefined
 }
 
-const formatFixHintLine = (findings: readonly ReceiptFinding[], p: Palette): string | undefined => {
-  const count = findings.filter((f) => isAutofixableRule(f.code)).length
-  return count > 0 ? p.green(`${count} fixable finding(s). Run with --fix to apply safe edits.`) : undefined
+const formatFixHintLine = (findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">, p: Palette): string | undefined => {
+  if (opts.suppressFixHint === true) return undefined
+  const fixable = opts.fixableKeys !== undefined ? findings.filter((f) => opts.fixableKeys!.has(`${f.code}\0${f.location}`)) : findings.filter((f) => isAutofixableRule(f.code))
+  if (fixable.length === 0) return undefined
+  const ruleCount = new Set(fixable.map((f) => f.code)).size
+  return p.green(`${fixable.length} finding(s) in ${ruleCount} fixable rule(s). Run with --fix --dry-run to preview edits.`)
 }
 
 /** Format a `VerificationReceipt` as rich terminal `pretty` output with code frames and trace boxes. */
@@ -196,12 +229,12 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
   const p = makePalette(shouldUseColor(opts.color))
   const baseDir = opts.baseDir ?? process.cwd()
   const fileCache = new Map<string, readonly string[] | null>()
-  const groups = new Map<string, ReceiptFinding[]>()
+  const groups = new Map<string, Array<{ readonly finding: ReceiptFinding; readonly loc: ParsedLocation }>>()
 
-  for (const f of findings) {
-    const loc = parseFindingLocation(f.location)
+  for (const finding of findings) {
+    const loc = parseFindingLocation(finding.location)
     const bucket = groups.get(loc.file) ?? []
-    bucket.push(f)
+    bucket.push({ finding, loc })
     groups.set(loc.file, bucket)
   }
 
@@ -213,19 +246,17 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
   for (const file of sortedFiles) {
     const list = groups.get(file) ?? []
     list.sort((a, b) => {
-      const la = parseFindingLocation(a.location)
-      const lb = parseFindingLocation(b.location)
-      return (la.line ?? 0) - (lb.line ?? 0) || (a.column ?? la.col ?? 0) - (b.column ?? lb.col ?? 0) || a.code.localeCompare(b.code)
+      return (a.loc.line ?? 0) - (b.loc.line ?? 0) || (a.finding.column ?? a.loc.col ?? 0) - (b.finding.column ?? b.loc.col ?? 0) || a.finding.code.localeCompare(b.finding.code)
     })
     out.push(p.bold(file))
     const sourceLines = readSourceLines(fileCache, baseDir, file)
-    for (const f of list) {
-      const loc = parseFindingLocation(f.location)
+    for (const { finding: f, loc } of list) {
       const lineStr = loc.line !== undefined ? `:${loc.line}` : ""
       const colVal = f.column ?? loc.col
       const colStr = colVal !== undefined && loc.line !== undefined ? `:${colVal}` : ""
       const locTag = p.dim(`${lineStr}${colStr}`)
-      out.push(`  ${severityBadge(f.severity, p)} ${p.cyan(`[${f.code}]`)}${locTag} ${f.message}`)
+      const headline = collapseSingleLine(stripRedundantCounterexample(f.message, f.counterexample))
+      out.push(`  ${severityBadge(f.severity, p)} ${p.cyan(`[${f.code}]`)}${locTag} ${headline}`)
       if (sourceLines !== null && loc.line !== undefined) {
         out.push(...renderCodeFrame(sourceLines, f, loc.line, colVal, p))
       }
@@ -238,17 +269,15 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
     out.push("")
   }
 
-  if (!opts.quiet) {
-    if (receipt.proved.length > 0) {
-      if (opts.verbose) {
-        out.push(p.bold(`Proved (${receipt.proved.length} claim(s)):`))
-        for (const item of receipt.proved) {
-          out.push(`  ${p.green("✓")} ${p.dim(`[${item.level}]`)} ${item.subject}: ${item.property}`)
-        }
-        out.push("")
-      } else {
-        out.push(`${p.green("Proved:")} ${receipt.proved.length} claim(s) ${p.dim("(run with --verbose to list)")}`)
+  if (!opts.quiet && receipt.proved.length > 0) {
+    if (opts.verbose) {
+      out.push(p.bold(`Proved (${receipt.proved.length} claim(s)):`))
+      for (const item of receipt.proved) {
+        out.push(`  ${p.green("✓")} ${p.dim(`[${item.level}]`)} ${item.subject}: ${item.property}`)
       }
+      out.push("")
+    } else {
+      out.push(`${p.green("Proved:")} ${receipt.proved.length} claim(s) ${p.dim("(run with --verbose to list)")}`)
     }
   }
 
@@ -261,12 +290,12 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
     else inconclusive += 1
   }
   const elapsed = ((opts.durationMs ?? 0) / 1000).toFixed(2)
-  const fileCount = sortedFiles.length
+  const fileCount = opts.scannedFiles ?? sortedFiles.length
   const errText = errors > 0 ? p.red(`${errors} error(s)`) : `${errors} error(s)`
   const warnText = warnings > 0 ? p.yellow(`${warnings} warning(s)`) : `${warnings} warning(s)`
   const incText = inconclusive > 0 ? `, ${p.cyan(`${inconclusive} inconclusive`)}` : ""
   out.push(`${errText}, ${warnText}${incText}, ${receipt.proved.length} proved across ${fileCount} file(s) in ${elapsed}s`)
-  const fixHint = formatFixHintLine(findings, p)
+  const fixHint = formatFixHintLine(findings, opts, p)
   if (fixHint !== undefined && !opts.quiet) out.push(fixHint)
   return `${out.join("\n")}\n`
 }

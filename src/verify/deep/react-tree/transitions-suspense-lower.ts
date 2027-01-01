@@ -1,6 +1,7 @@
 // Bayleaf lowering and shared AST traversal helpers for React 19 transitions and Suspense verification.
 import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
-import { emitTransPath, failedMemberSet, type LoweredAsyncStep, type TransitionPathSpec } from "./bayleaf-lower"
+import { emitTransitionCfg, failedMemberSet, type LoweredAsyncStep } from "./bayleaf-lower"
+import { formatReactiveCounterexample, type TransitionBranchSpec } from "../../symbolic-reactive"
 import { pushMeta, type SharedKernelBatch } from "./kernel-batch"
 import { fastCalleeName, type ReactTreeDeepFinding } from "./index"
 
@@ -33,16 +34,14 @@ export const mkFinding = (code: string, component: string, file: string, line: n
   counterexample,
 })
 
-export const isFnNode = (ts: TsModule, n: TsNode): n is FnLike => [ts.isArrowFunction, ts.isFunctionExpression, ts.isFunctionDeclaration, ts.isMethodDeclaration].some((p) => p(n))
-export const isNamedHook = (callee: string, hook: string): boolean => [hook, `React.${hook}`].includes(callee)
-export const isTransitionName = (callee: string, names: ReadonlySet<string>): boolean =>
-  [callee === "startTransition", callee === "React.startTransition", names.has(callee)].some(Boolean)
+export const isFnNode = (ts: TsModule, n: TsNode): n is FnLike => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
+export const isNamedHook = (callee: string, hook: string): boolean => callee === hook || callee === `React.${hook}`
+export const isTransitionName = (callee: string, names: ReadonlySet<string>): boolean => callee === "startTransition" || callee === "React.startTransition" || names.has(callee)
 export const isAsyncNode = (ts: TsModule, node: TsNode): boolean =>
   (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
 const isPascalId = (ts: TsModule, node: TsNode | undefined): node is import("typescript").Identifier => node !== undefined && ts.isIdentifier(node) && PASCAL_RE.test(node.text)
 export const isCallWithArg = (ts: TsModule, call: CallExpr, pred: (c: string) => boolean): TsExpression | undefined =>
   pred(fastCalleeName(ts, call.expression)) ? call.arguments[0] : undefined
-export const eachChild = (ts: TsModule, n: TsNode, fn: (c: TsNode) => void): void => ts.forEachChild(n, fn)
 
 const hasPascalName = (ts: TsModule, n: { readonly name?: import("typescript").Node }): string | undefined => (isPascalId(ts, n.name) ? n.name.text : undefined)
 const declCompName = (ts: TsModule, n: TsNode): string | undefined => (ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) ? hasPascalName(ts, n) : undefined)
@@ -76,7 +75,7 @@ export const collectTransitionBindings = (ts: TsModule, sf: TsSourceFile): Set<s
   const names = new Set<string>(["startTransition"])
   const visit = (node: TsNode): void => {
     if (ts.isVariableDeclaration(node)) recordUseTransition(ts, node, names)
-    eachChild(ts, node, visit)
+    ts.forEachChild(node, visit)
   }
   visit(sf)
   return names
@@ -89,7 +88,7 @@ export const someSubtree = (ts: TsModule, root: TsNode, stopFn: boolean, match: 
   const step = (node: TsNode): void => {
     if (shouldSkipFn(ts, stopFn, node, root)) return
     if (match(node)) found = true
-    else eachChild(ts, node, visit)
+    else ts.forEachChild(node, visit)
   }
   const visit = (node: TsNode): void => {
     if (!found) step(node)
@@ -112,7 +111,7 @@ const hasDirectSetter = (ctx: ScanCtx, node: TsNode): { readonly name: string; r
     const r = ctx.ts.isCallExpression(n) ? matchSetterCall(ctx, n) : undefined
     if (r === "stop") return
     if (r !== undefined) hit = r
-    else eachChild(ctx.ts, n, walk)
+    else ctx.ts.forEachChild(n, walk)
   }
   const walk = (n: TsNode): void => {
     if (hit === undefined && !isFnNode(ctx.ts, n)) step(n)
@@ -132,39 +131,50 @@ const stepOfStmt = (ctx: ScanCtx, stmt: TsNode): LoweredAsyncStep[] => {
   return steps
 }
 
-type TransOb = { readonly paths: TransitionPathSpec[]; readonly meta: Map<string, { readonly name: string; readonly line: number; readonly branch: string }> }
+interface TransCfgGroup {
+  readonly id: string
+  readonly subject: string
+  readonly branches: TransitionBranchSpec[]
+  readonly hits: { readonly name: string; readonly line: number; readonly branch: string }[]
+}
+type TransOb = { readonly groups: TransCfgGroup[] }
 
-const recordOneTransPath = (ctx: ScanCtx, node: TsNode, steps: readonly LoweredAsyncStep[], branch: string, obs: TransOb): void => {
-  const id = `TransPath_${obs.paths.length}`
-  obs.paths.push({ id, steps })
+const recordOneTransPath = (ctx: ScanCtx, node: TsNode, steps: readonly LoweredAsyncStep[], branch: string, group: TransCfgGroup): void => {
+  group.branches.push({ label: branch, steps })
   const hit = hasDirectSetter(ctx, node)
-  if (hit !== undefined) obs.meta.set(id, { name: hit.name, line: hit.line, branch })
+  if (hit !== undefined) group.hits.push({ name: hit.name, line: hit.line, branch })
 }
 
-const pushBranchPaths = (ctx: ScanCtx, st: import("typescript").IfStatement, prefix: readonly LoweredAsyncStep[], obs: TransOb, comp: string): void => {
-  const label = st.expression.getText(ctx.sf).trim() || comp
-  recordOneTransPath(ctx, st.thenStatement, [...prefix, ...stepOfStmt(ctx, st.thenStatement)], label, obs)
-  if (st.elseStatement !== undefined) recordOneTransPath(ctx, st.elseStatement, [...prefix, ...stepOfStmt(ctx, st.elseStatement)], `else (${label})`, obs)
+const truncateLabel = (raw: string, fallback: string): string => {
+  const flat = raw.replace(/\s+/g, " ").trim()
+  if (flat.length === 0) return fallback
+  return flat.length > 60 ? `${flat.slice(0, 57)}...` : flat
 }
 
-const pushTryPaths = (ctx: ScanCtx, st: import("typescript").TryStatement, prefix: readonly LoweredAsyncStep[], obs: TransOb): void => {
-  obs.paths.push({ id: `TransPath_${obs.paths.length}`, steps: [...prefix, ...stepOfStmt(ctx, st.tryBlock)] })
-  if (st.catchClause !== undefined) recordOneTransPath(ctx, st.catchClause.block, [...prefix, ...stepOfStmt(ctx, st.catchClause.block)], "catch", obs)
+const pushBranchPaths = (ctx: ScanCtx, st: import("typescript").IfStatement, prefix: readonly LoweredAsyncStep[], group: TransCfgGroup, comp: string): void => {
+  const label = truncateLabel(st.expression.getText(ctx.sf), comp)
+  recordOneTransPath(ctx, st.thenStatement, [...prefix, ...stepOfStmt(ctx, st.thenStatement)], label, group)
+  if (st.elseStatement !== undefined) recordOneTransPath(ctx, st.elseStatement, [...prefix, ...stepOfStmt(ctx, st.elseStatement)], `else (${label})`, group)
 }
 
-const runIfBlock = (ctx: ScanCtx, st: import("typescript").IfStatement, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, obs: TransOb, comp: string): void => {
+const pushTryPaths = (ctx: ScanCtx, st: import("typescript").TryStatement, prefix: readonly LoweredAsyncStep[], group: TransCfgGroup): void => {
+  group.branches.push({ label: "try", steps: [...prefix, ...stepOfStmt(ctx, st.tryBlock)] })
+  if (st.catchClause !== undefined) recordOneTransPath(ctx, st.catchClause.block, [...prefix, ...stepOfStmt(ctx, st.catchClause.block)], "catch", group)
+}
+
+const runIfBlock = (ctx: ScanCtx, st: import("typescript").IfStatement, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, group: TransCfgGroup, comp: string): void => {
   acc.branched = true
-  pushBranchPaths(ctx, st, acc.prefix, obs, comp)
+  pushBranchPaths(ctx, st, acc.prefix, group, comp)
 }
 
-const runTryBlock = (ctx: ScanCtx, st: import("typescript").TryStatement, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, obs: TransOb): void => {
+const runTryBlock = (ctx: ScanCtx, st: import("typescript").TryStatement, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, group: TransCfgGroup): void => {
   acc.branched = true
-  pushTryPaths(ctx, st, acc.prefix, obs)
+  pushTryPaths(ctx, st, acc.prefix, group)
 }
 
-const stepTransStmt = (ctx: ScanCtx, st: TsNode, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, obs: TransOb, comp: string): void => {
-  if (ctx.ts.isIfStatement(st)) return runIfBlock(ctx, st, acc, obs, comp)
-  if (ctx.ts.isTryStatement(st)) return runTryBlock(ctx, st, acc, obs)
+const stepTransStmt = (ctx: ScanCtx, st: TsNode, acc: { prefix: LoweredAsyncStep[]; branched: boolean }, group: TransCfgGroup, comp: string): void => {
+  if (ctx.ts.isIfStatement(st)) return runIfBlock(ctx, st, acc, group, comp)
+  if (ctx.ts.isTryStatement(st)) return runTryBlock(ctx, st, acc, group)
   acc.prefix = [...acc.prefix, ...stepOfStmt(ctx, st)]
 }
 
@@ -172,9 +182,11 @@ const shouldRecordLinear = (acc: { readonly prefix: readonly LoweredAsyncStep[];
 
 const collectAsyncTransitionPaths = (ctx: ScanCtx, fn: FnLike, comp: string, obs: TransOb): void => {
   if (fn.body === undefined || !ctx.ts.isBlock(fn.body)) return
+  const group: TransCfgGroup = { id: `VerifyTransition_${obs.groups.length}`, subject: comp, branches: [], hits: [] }
   const acc = { prefix: [] as LoweredAsyncStep[], branched: false }
-  fn.body.statements.forEach((st) => stepTransStmt(ctx, st, acc, obs, comp))
-  if (shouldRecordLinear(acc)) recordOneTransPath(ctx, fn.body, acc.prefix, "async body", obs)
+  fn.body.statements.forEach((st) => stepTransStmt(ctx, st, acc, group, comp))
+  if (shouldRecordLinear(acc)) recordOneTransPath(ctx, fn.body, acc.prefix, "async body", group)
+  if (group.branches.length > 0) obs.groups.push(group)
 }
 
 const maybeCollectTransArg = (ctx: ScanCtx, n: CallExpr, transitionNames: ReadonlySet<string>, obs: TransOb): void => {
@@ -186,7 +198,7 @@ const collectFileTransitionObs = (ts: TsModule, sf: TsSourceFile, file: string, 
   const ctx: ScanCtx = { ts, sf, file, transitionNames, topFns: new Map(), hasErrorBoundary: false, hasRouteCue: false, findings: [] }
   const visit = (n: TsNode): void => {
     if (ts.isCallExpression(n)) maybeCollectTransArg(ctx, n, transitionNames, obs)
-    eachChild(ts, n, visit)
+    ts.forEachChild(n, visit)
   }
   visit(sf)
 }
@@ -194,44 +206,48 @@ const collectFileTransitionObs = (ts: TsModule, sf: TsSourceFile, file: string, 
 const maybeEmitTransFinding = (
   file: string,
   id: string,
-  m: { readonly name: string; readonly line: number; readonly branch: string },
+  m: { readonly name: string; readonly line: number; readonly branch: string; readonly labels: readonly string[] },
   failed: ReadonlySet<string>,
+  rawCe: string | undefined,
   findings: ReactTreeDeepFinding[]
 ): void => {
   if (!failed.has(id) || findings.some((f) => f.file === file && f.line === m.line && f.code === "react-transition-post-await-scope-loss")) return
+  const ce =
+    formatReactiveCounterexample(rawCe, {
+      kind: "transition",
+      subject: m.name,
+      branchLabels: m.labels,
+      fallback: `After await on branch "${m.branch}", the transition scope is lost, so "${m.name}" runs as an urgent update. Wrap it in startTransition(() => { ... }).`,
+    }) ?? `After await on branch "${m.branch}", the transition scope is lost, so "${m.name}" runs as an urgent update. Wrap it in startTransition(() => { ... }).`
   findings.push({
-    ...mkFinding(
-      "react-transition-post-await-scope-loss",
-      m.name,
-      file,
-      m.line,
-      `State update "${m.name}" escapes transition scope after await on branch "${m.branch}".`,
-      `After await on branch "${m.branch}", StepScope becomes false so "${m.name}" runs with Urgent priority. Wrap it in startTransition(() => { ... }).`
-    ),
+    ...mkFinding("react-transition-post-await-scope-loss", m.name, file, m.line, `State update "${m.name}" escapes transition scope after await on branch "${m.branch}".`, ce),
     level: "smt-proved",
   })
 }
 
 export interface TransBatchAcc {
-  readonly meta: Map<string, { readonly file: string; readonly name: string; readonly line: number; readonly branch: string }[]>
+  readonly meta: Map<string, { readonly file: string; readonly name: string; readonly line: number; readonly branch: string; readonly labels: readonly string[] }[]>
   readonly matched: Set<string>
+  hasSymbolic: boolean
 }
 
 export const enqueueTransitionObs = (ts: TsModule, sf: TsSourceFile, file: string, batch: SharedKernelBatch, acc: TransBatchAcc): void => {
-  const obs: TransOb = { paths: [], meta: new Map() }
+  const obs: TransOb = { groups: [] }
   collectFileTransitionObs(ts, sf, file, collectTransitionBindings(ts, sf), obs)
   const kb = batch.forKernel("react/TransitionsSuspense")
-  for (const p of obs.paths) {
-    const id = kb.add(`transPath:${p.steps.join(",")}`, "TransPath", (lid) => emitTransPath({ ...p, id: lid }))
-    const m = obs.meta.get(p.id)
-    if (m !== undefined) pushMeta(acc.meta, id, { file, ...m })
+  for (const g of obs.groups) {
+    const sig = `transCfg:${g.branches.map((b) => `${b.label}=${b.steps.join(",")}`).join("|")}`
+    const id = kb.add(sig, "VerifyTransition", (lid) => emitTransitionCfg(lid, g.subject, g.branches))
+    const labels = g.branches.map((b) => b.label)
+    acc.hasSymbolic = true
+    for (const hit of g.hits) pushMeta(acc.meta, id, { file, ...hit, labels })
   }
   acc.matched.add(file)
 }
 
-export const applyBatchedTransFindings = (failed: ReadonlySet<string>, acc: TransBatchAcc, findings: ReactTreeDeepFinding[]): void => {
+export const applyBatchedTransFindings = (failed: ReadonlySet<string>, acc: TransBatchAcc, findings: ReactTreeDeepFinding[], rawCe?: string): void => {
   acc.meta.forEach((metas, id) => {
-    for (const m of metas) maybeEmitTransFinding(m.file, id, m, failed, findings)
+    for (const m of metas) maybeEmitTransFinding(m.file, id, m, failed, rawCe, findings)
   })
 }
 

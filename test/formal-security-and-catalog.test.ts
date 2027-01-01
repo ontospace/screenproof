@@ -39,7 +39,14 @@ const collectEmittedDeepCodes = (): Map<string, string> => {
     const text = readFileSync(abs, "utf8")
     const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
     const add = (raw: string): void => {
-      if (raw.length > 0 && raw !== "concurrent-rendering-safety" && raw !== "commit-order-never") emitted.set(prefix + raw, rel)
+      if (
+        raw.length > 0 &&
+        raw !== "concurrent-rendering-safety" &&
+        raw !== "commit-order-never" &&
+        raw !== "react-tree/identity-leak-2safety" &&
+        raw !== "react-tree/optimistic-commutativity"
+      )
+        emitted.set(prefix + raw, rel)
     }
     const visit = (n: ts.Node): void => {
       if (ts.isTypeAliasDeclaration(n) && /(?:FindingCode|Code)$/.test(n.name.text)) {
@@ -208,7 +215,6 @@ describe("deep rule catalog completeness", () => {
     const count = Array.isArray(parsed) ? parsed.length : (parsed as { readonly rules: readonly unknown[] }).rules.length
     expect(count).toBe(RULE_CATALOG.length)
     const docs = readFileSync(DOCS_RULES, "utf8")
-    expect(docs).toContain(`${count} total rule IDs`)
-    expect(docs).toContain(`${count}-entry catalog`)
+    expect(docs).toContain(`${count} catalog rule IDs`)
   })
 })

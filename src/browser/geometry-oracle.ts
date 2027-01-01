@@ -216,10 +216,12 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
   };
 })()`
 
+const DEFAULT_MOBILE_MAX_WIDTH = 480
+
 const quantizeHundredths = (ratio: number): number => Math.floor(Math.max(0, ratio) * 100)
 
 /** Evaluate a `PageGeometrySnapshot` against integer-hundredths WCAG AA contrast, touch-target, occlusion, overlap, and overflow rules. */
-export const evaluateGeometrySnapshot = (snapshot: PageGeometrySnapshot, mobileMaxWidth = 480): GeometryReport => {
+export const evaluateGeometrySnapshot = (snapshot: PageGeometrySnapshot, mobileMaxWidth = DEFAULT_MOBILE_MAX_WIDTH): GeometryReport => {
   const issues: GeometryIssue[] = []
   const effectiveWidth = snapshot.clientWidth > 0 ? Math.min(snapshot.viewportWidth, snapshot.clientWidth) : snapshot.viewportWidth
   const isMobile = effectiveWidth <= mobileMaxWidth
@@ -264,7 +266,7 @@ export const evaluateGeometrySnapshot = (snapshot: PageGeometrySnapshot, mobileM
 /** Audit live DOM geometry, occlusion, touch targets, contrast, and overflow on a browser page. */
 export const auditPageGeometry = async (page: BrowserPageLike, options: GeometryAuditOptions = {}): Promise<GeometryReport> => {
   const snapshot = options.snapshot ?? (await page.evaluate<PageGeometrySnapshot>(buildCollectSnapshotScript(options.scrollIntoViewForOcclusion !== false)))
-  return evaluateGeometrySnapshot(snapshot, options.mobileMaxWidth ?? 480)
+  return evaluateGeometrySnapshot(snapshot, options.mobileMaxWidth ?? DEFAULT_MOBILE_MAX_WIDTH)
 }
 
 export {

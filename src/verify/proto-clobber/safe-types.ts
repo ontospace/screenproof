@@ -13,13 +13,94 @@ const SAFE_ARRAY_CTOR_NAMES = new Set(
   )
 )
 
-const DISJOINT_KEY_CHAR_RE = /[/:.#\- \t]/
+const DISJOINT_KEY_CHAR_RE = /[/:.#\- \t0-9]/
 
 const isPrefixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.startsWith(text)))
 const isSuffixSafeLiteral = (text: string): boolean => text.length > 0 && (DISJOINT_KEY_CHAR_RE.test(text) || DANGEROUS_KEYS.every((k) => !k.endsWith(text)))
 
+const flattenPlusTerms = (ts: TsModule, expr: import("typescript").Expression, out: import("typescript").Expression[] = []): import("typescript").Expression[] => {
+  const inner = unwrapExpr(ts, expr)
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    flattenPlusTerms(ts, inner.left, out)
+    flattenPlusTerms(ts, inner.right, out)
+  } else {
+    out.push(inner)
+  }
+  return out
+}
+
+const isSafeConcatChain = (ts: TsModule, expr: import("typescript").BinaryExpression, numericIds?: ReadonlySet<string>, numericFns?: ReadonlySet<string>): boolean => {
+  const terms = flattenPlusTerms(ts, expr)
+  if (terms.length < 2) return false
+  let hasUnderscore = false
+  let hasNumeric = false
+  for (const t of terms) {
+    if (ts.isStringLiteral(t)) {
+      if (DISJOINT_KEY_CHAR_RE.test(t.text)) return true
+      if (t.text === "_") hasUnderscore = true
+    } else if (isNumericExpr(ts, t, numericIds, numericFns)) {
+      hasNumeric = true
+    }
+  }
+  if (hasUnderscore && hasNumeric) return true
+  if (ts.isStringLiteral(terms[0]!) && isPrefixSafeLiteral(terms[0]!.text)) return true
+  const last = terms[terms.length - 1]!
+  if (ts.isStringLiteral(last) && isSuffixSafeLiteral(last.text)) return true
+  return false
+}
+
 /** Return true if a TypeNode represents a `number` type. */
 export const isNumericTypeNode = (ts: TsModule, t: import("typescript").TypeNode | undefined): boolean => t !== undefined && t.kind === ts.SyntaxKind.NumberKeyword
+
+/** Return true if a TypeNode represents `symbol` or `unique symbol`. */
+export const isSymbolTypeNode = (ts: TsModule, t: import("typescript").TypeNode | undefined): boolean => {
+  if (t === undefined) return false
+  if (ts.isParenthesizedTypeNode(t)) return isSymbolTypeNode(ts, t.type)
+  if (t.kind === ts.SyntaxKind.SymbolKeyword) return true
+  return ts.isTypeOperatorNode(t) && t.operator === ts.SyntaxKind.UniqueKeyword && t.type.kind === ts.SyntaxKind.SymbolKeyword
+}
+
+/** Return true if an expression creates a Symbol (`Symbol(...)`, `Symbol.for(...)`, or `Symbol.<wellKnown>`). */
+export const isSymbolExpr = (ts: TsModule, rawExpr: import("typescript").Expression): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (ts.isCallExpression(expr)) {
+    if (ts.isIdentifier(expr.expression)) return expr.expression.text === "Symbol"
+    return ts.isPropertyAccessExpression(expr.expression) && ts.isIdentifier(expr.expression.expression) && expr.expression.expression.text === "Symbol"
+  }
+  return ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === "Symbol"
+}
+
+/** Return true if a string literal initializer is safe (not `__proto__`, `constructor`, or `prototype`). */
+export const isSafeStringLiteralInit = (ts: TsModule, rawExpr: import("typescript").Expression): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  return (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) && !DANGEROUS_KEYS.includes(expr.text as (typeof DANGEROUS_KEYS)[number])
+}
+
+/** Return true if a TypeNode is a React ref holding an array or safe container (`MutableRefObject<T[]>`, `RefObject<T[]>`). */
+export const isRefArrayTypeNode = (ts: TsModule, t: import("typescript").TypeNode | undefined, sa?: ReadonlySet<string>): boolean => {
+  if (t === undefined || !ts.isTypeReferenceNode(t) || !ts.isIdentifier(t.typeName)) return false
+  if (t.typeName.text !== "RefObject" && t.typeName.text !== "MutableRefObject") return false
+  const arg0 = t.typeArguments?.[0]
+  return arg0 !== undefined && isSafeArrayOrMapType(ts, arg0, sa)
+}
+
+/** Return true if an initializer is `useRef<T[]>(...)` or `useRef([])`. */
+export const isUseRefArrayInit = (ts: TsModule, rawExpr: import("typescript").Expression, sa?: ReadonlySet<string>): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (!ts.isCallExpression(expr)) return false
+  const isUseRef =
+    (ts.isIdentifier(expr.expression) && expr.expression.text === "useRef") || (ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === "useRef")
+  if (!isUseRef) return false
+  if (expr.typeArguments?.[0] !== undefined && isSafeArrayOrMapType(ts, expr.typeArguments[0], sa)) return true
+  const arg0 = expr.arguments[0]
+  return arg0 !== undefined && isSafeArrayLiteralOrNew(ts, arg0)
+}
+
+const isSafeArrayLiteralOrNew = (ts: TsModule, rawExpr: import("typescript").Expression): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (ts.isArrayLiteralExpression(expr)) return true
+  return ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && SAFE_ARRAY_CTOR_NAMES.has(expr.expression.text)
+}
 
 const isNullTypeNode = (ts: TsModule, m: import("typescript").TypeNode): boolean =>
   m.kind === ts.SyntaxKind.UndefinedKeyword || m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword)
@@ -52,9 +133,18 @@ export const isNumericExpr = (ts: TsModule, rawExpr: import("typescript").Expres
   if (ts.isIdentifier(expr)) return numericIds?.has(expr.text) === true
   if (ts.isPrefixUnaryExpression(expr)) {
     const op = expr.operator
-    if (op === ts.SyntaxKind.PlusToken || op === ts.SyntaxKind.MinusToken || op === ts.SyntaxKind.TildeToken) {
+    if (
+      op === ts.SyntaxKind.PlusToken ||
+      op === ts.SyntaxKind.MinusToken ||
+      op === ts.SyntaxKind.TildeToken ||
+      op === ts.SyntaxKind.PlusPlusToken ||
+      op === ts.SyntaxKind.MinusMinusToken
+    ) {
       return isNumericExpr(ts, expr.operand, numericIds, numericFns)
     }
+  }
+  if (ts.isPostfixUnaryExpression(expr) && (expr.operator === ts.SyntaxKind.PlusPlusToken || expr.operator === ts.SyntaxKind.MinusMinusToken)) {
+    return isNumericExpr(ts, expr.operand, numericIds, numericFns)
   }
   if (ts.isBinaryExpression(expr)) {
     const op = expr.operatorToken.kind
@@ -108,8 +198,7 @@ export const isSafeIndexExpr = (ts: TsModule, rawExpr: import("typescript").Expr
     if (expr.templateSpans.some((sp) => isSuffixSafeLiteral(sp.literal.text))) return true
   }
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    if (ts.isStringLiteral(expr.left) && isPrefixSafeLiteral(expr.left.text)) return true
-    if (ts.isStringLiteral(expr.right) && isSuffixSafeLiteral(expr.right.text)) return true
+    if (isSafeConcatChain(ts, expr, numericIds, numericFns)) return true
   }
   if (ts.isConditionalExpression(expr)) {
     return isSafeIndexExpr(ts, expr.whenTrue, numericIds, numericFns) && isSafeIndexExpr(ts, expr.whenFalse, numericIds, numericFns)

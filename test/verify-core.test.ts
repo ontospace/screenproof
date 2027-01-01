@@ -310,7 +310,7 @@ describe("verify-core end-to-end", () => {
     expect(pool.pendingCount()).toBe(0)
   })
 
-  test("timeout and AbortSignal yield honest timeout status with zero orphan processes", async () => {
+  test("timeout and AbortSignal yield accurate timeout status with zero orphan processes", async () => {
     const lines = ["(set-logic QF_LIA)"]
     for (let i = 0; i < 12; i += 1) {
       lines.push(`(declare-const x${i} Int)`, `(assert (>= x${i} 0))`, `(assert (<= x${i} 10))`)

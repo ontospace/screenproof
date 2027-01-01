@@ -4,7 +4,8 @@ import { isAbsolute, relative, resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
 import { isAutofixableRule } from "../verify/autofix"
 import { findRuleById } from "./catalog"
-import { EXIT_OK } from "./cli-args"
+import { EXIT_INCONCLUSIVE, EXIT_OK } from "./cli-args"
+import { isValidHttpUrl } from "./crawl-probe"
 import { parseFindingLocation } from "./format"
 
 const AGENT_FINDINGS_LIMIT = 20
@@ -14,11 +15,19 @@ export interface AgentFormatMeta {
   readonly baseDir?: string
   readonly mode?: "app" | "library"
   readonly detectedFrameworks?: readonly string[]
+  readonly fixableKeys?: ReadonlySet<string>
+  readonly suppressFixHint?: boolean
+}
+
+const isFindingFixable = (finding: ReceiptFinding, meta: AgentFormatMeta): boolean => {
+  if (meta.suppressFixHint === true) return false
+  if (meta.fixableKeys !== undefined) return meta.fixableKeys.has(`${finding.code}\0${finding.location}`)
+  return isAutofixableRule(finding.code)
 }
 
 const agentStatus = (receipt: VerificationReceipt, exitCode: number): string => {
   if (exitCode === EXIT_OK) return receipt.inconclusive ? "inconclusive-warn" : "pass"
-  return exitCode === 3 ? "inconclusive" : "fail"
+  return exitCode === EXIT_INCONCLUSIVE ? "inconclusive" : "fail"
 }
 
 const isInsideBase = (baseAbs: string, absPath: string): boolean => {
@@ -27,7 +36,7 @@ const isInsideBase = (baseAbs: string, absPath: string): boolean => {
 }
 
 const resolveReadablePath = (baseDir: string, file: string): string | undefined => {
-  if (/^https?:\/\//.test(file)) return undefined
+  if (isValidHttpUrl(file)) return undefined
   const baseAbs = resolve(baseDir)
   const abs = resolve(baseAbs, file)
   return isInsideBase(baseAbs, abs) && existsSync(abs) ? abs : undefined
@@ -75,12 +84,12 @@ const nonEmptyText = (value: string | undefined): string | undefined => {
 
 const resolveRemediation = (finding: ReceiptFinding): string | undefined => nonEmptyText(finding.remediation) ?? nonEmptyText(findRuleById(finding.code)?.remediation)
 
-const enrichAgentFinding = (finding: ReceiptFinding, baseDir: string, cache: Map<string, readonly string[] | null>) => {
+const enrichAgentFinding = (finding: ReceiptFinding, baseDir: string, cache: Map<string, readonly string[] | null>, meta: AgentFormatMeta) => {
   const remediation = resolveRemediation(finding)
   const codeFrame = buildCodeFrame(baseDir, finding.location, cache)
   return {
     ...finding,
-    fixable: isAutofixableRule(finding.code),
+    fixable: isFindingFixable(finding, meta),
     ...(remediation !== undefined ? { remediation } : {}),
     ...(codeFrame !== undefined ? { codeFrame } : {}),
   }
@@ -95,14 +104,14 @@ const buildSummaryByRule = (findings: readonly ReceiptFinding[]): Record<string,
 }
 
 const collectUniqueFiles = (findings: readonly ReceiptFinding[]): string[] => {
-  const local = findings.map((f) => parseFindingLocation(f.location).file).filter((file) => !/^https?:\/\//.test(file))
+  const local = findings.map((f) => parseFindingLocation(f.location).file).filter((file) => !isValidHttpUrl(file))
   return [...new Set(local)].slice(0, MAX_NEXT_FILES)
 }
 
-const buildNextCommands = (findings: readonly ReceiptFinding[], target: string): string[] => {
+const buildNextCommands = (findings: readonly ReceiptFinding[], target: string, meta: AgentFormatMeta): string[] => {
   if (findings.length === 0) return []
   const cmds: string[] = []
-  if (findings.some((f) => isAutofixableRule(f.code))) {
+  if (meta.suppressFixHint !== true && findings.some((f) => isFindingFixable(f, meta))) {
     cmds.push(`screenproof check ${target} --fix --dry-run --diff`)
     cmds.push(`screenproof check ${target} --fix`)
   }
@@ -121,7 +130,7 @@ const optionalAgentMeta = (receipt: VerificationReceipt, meta: AgentFormatMeta) 
 export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): string => {
   const baseDir = meta.baseDir ?? process.cwd()
   const cache = new Map<string, readonly string[] | null>()
-  const shown = receipt.findings.slice(0, AGENT_FINDINGS_LIMIT).map((f) => enrichAgentFinding(f, baseDir, cache))
+  const shown = receipt.findings.slice(0, AGENT_FINDINGS_LIMIT).map((f) => enrichAgentFinding(f, baseDir, cache, meta))
   const payload = {
     schemaVersion: receipt.schemaVersion,
     status: agentStatus(receipt, exitCode),
@@ -137,7 +146,7 @@ export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode:
     trustBoundaryCount: receipt.trustBoundary.length,
     findings: shown,
     replayTokens: receipt.findings.flatMap((f) => (f.replayToken !== undefined ? [f.replayToken] : [])),
-    nextCommands: buildNextCommands(receipt.findings, receipt.target),
+    nextCommands: buildNextCommands(receipt.findings, receipt.target, meta),
   }
   return `${JSON.stringify(payload)}\n`
 }

@@ -1,8 +1,8 @@
 // Built-in Vue 3 framework plugin wrapping SFC extraction, AST checks, and batched Bayleaf kernel verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import type { VueObligation } from "./extract"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const VUE_IMPORT_RE = /["'](?:(?:vue|pinia)["']|@vue\/)/
 const isVueImportText = (code: string): boolean => VUE_IMPORT_RE.test(code)
 const isVueFile = (rel: string): boolean => rel.endsWith(".vue")
@@ -88,23 +88,16 @@ const collectFromCodeFiles = (
   return out
 }
 
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").VueComposeOptions => ({
-  cache,
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-})
-
 const verifyVue = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { loadTypeScript } = await import("../../verify/ast-utils")
   const { createVcCache } = await import("../../verify/cache")
   const ts = await loadTypeScript()
-  if (ts === undefined) return { findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] }
+  if (ts === undefined) return emptyVerifyOutput()
   const { extractVueObligationsFromCodeFile, extractVueObligationsFromSfc } = await import("./extract")
   const obligations = [...collectFromSfcFiles(ctx, ts, extractVueObligationsFromSfc), ...collectFromCodeFiles(ctx, ts, extractVueObligationsFromCodeFile)]
-  if (obligations.length === 0) return { findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] }
+  if (obligations.length === 0) return emptyVerifyOutput()
   const { verifyVueObligationsWithBayleaf } = await import("./compose")
-  const batch = await verifyVueObligationsWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifyVueObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

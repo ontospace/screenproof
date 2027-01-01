@@ -6,19 +6,34 @@ import { detectProjectFeatures, listDetectedFrameworks, scanProjectFiles, type P
 
 const SKILL_TOPIC_SET = new Set(["react", "expo", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "effect", "exact"])
 const AGENTS_MARKER = "screenproof check"
+const CONFIG_FILENAMES = [
+  "screenproof.config.json",
+  "screenproof.config.jsonc",
+  "screenproof.config.mjs",
+  "screenproof.config.ts",
+  "screenproof.config.mts",
+  "screenproof.config.cts",
+] as const
 
-const buildStarterConfig = (mode: "app" | "library") => ({
-  schemaVersion: 1,
-  $schema: "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
-  ...(mode === "library" ? { mode: "library" as const } : {}),
-  extends: ["recommended"],
-  engines: {
-    smtTimeoutMs: 5000,
-    maxStates: 50000,
-    maxZones: 10000,
-    browserEngine: "auto",
-  },
-})
+const UI_FRAMEWORKS = new Set(["react", "expo", "vue", "svelte", "solid", "angular"])
+const BACKEND_FRAMEWORKS = new Set(["http", "db", "prisma"])
+
+const buildStarterConfig = (mode: "app" | "library", frameworks: readonly string[]) => {
+  const hasUi = frameworks.some((fw) => UI_FRAMEWORKS.has(fw))
+  const preset = !hasUi && frameworks.some((fw) => BACKEND_FRAMEWORKS.has(fw)) ? "backend" : "recommended"
+  const disableBrowser = !hasUi && (preset === "backend" || mode === "library")
+  return {
+    schemaVersion: 1,
+    $schema: "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
+    ...(mode === "library" ? { mode: "library" as const } : {}),
+    extends: [preset],
+    engines: {
+      maxStates: 50000,
+      maxZones: 10000,
+      browserEngine: disableBrowser ? ("off" as const) : ("auto" as const),
+    },
+  }
+}
 
 const formatSkillCommands = (frameworks: readonly string[]): string[] => {
   const topics = frameworks.filter((fw) => SKILL_TOPIC_SET.has(fw))
@@ -42,8 +57,49 @@ const buildAgentsBlock = (frameworks: readonly string[], mode: "app" | "library"
   ].join("\n")
 }
 
-const buildCiWorkflow = (mode: "app" | "library"): string => {
+interface PackageManagerSpec {
+  readonly setupSteps: readonly string[]
+  readonly installCmd: string
+  readonly runPrefix: string
+}
+
+const BUN_PM: PackageManagerSpec = {
+  setupSteps: ["      - uses: oven-sh/setup-bun@v2"],
+  installCmd: "bun install --frozen-lockfile",
+  runPrefix: "bunx --bun",
+}
+
+const detectPackageManager = (dir: string): PackageManagerSpec => {
+  if (existsSync(join(dir, "bun.lock")) || existsSync(join(dir, "bun.lockb"))) return BUN_PM
+  if (existsSync(join(dir, "pnpm-lock.yaml"))) {
+    return {
+      setupSteps: ["      - uses: pnpm/action-setup@v4", "      - uses: actions/setup-node@v7", "        with:", '          node-version: "24"', "          cache: pnpm"],
+      installCmd: "pnpm install --frozen-lockfile",
+      runPrefix: "pnpm exec",
+    }
+  }
+  if (existsSync(join(dir, "yarn.lock"))) {
+    return {
+      setupSteps: ["      - uses: actions/setup-node@v7", "        with:", '          node-version: "24"', "          cache: yarn"],
+      installCmd: "yarn install --immutable",
+      runPrefix: "yarn",
+    }
+  }
+  if (existsSync(join(dir, "package-lock.json"))) {
+    return {
+      setupSteps: ["      - uses: actions/setup-node@v7", "        with:", '          node-version: "24"', "          cache: npm"],
+      installCmd: "npm ci",
+      runPrefix: "npx --yes",
+    }
+  }
+  return BUN_PM
+}
+
+const CACHE_HASH_GLOB = "hashFiles('**/bun.lock', '**/bun.lockb', '**/pnpm-lock.yaml', '**/yarn.lock', '**/package-lock.json', '**/screenproof.config.*')"
+
+const buildCiWorkflow = (dir: string, mode: "app" | "library"): string => {
   const modeFlag = mode === "library" ? " --library" : ""
+  const pm = detectPackageManager(dir)
   return [
     "name: Screenproof",
     "",
@@ -56,23 +112,23 @@ const buildCiWorkflow = (mode: "app" | "library"): string => {
     "  verify:",
     "    runs-on: ubuntu-latest",
     "    steps:",
-    "      - uses: actions/checkout@v4",
-    "      - uses: oven-sh/setup-bun@v2",
-    "      - name: Install Z3 solver",
-    "        run: sudo apt-get update && sudo apt-get install -y z3",
-    "      - run: bun install --frozen-lockfile",
+    "      - uses: actions/checkout@v7",
+    ...pm.setupSteps,
+    `      - run: ${pm.installCmd}`,
     "      - name: Cache Screenproof verification results",
     "        uses: actions/cache@v4",
     "        with:",
-    "          path: .screenproof-cache",
-    "          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}",
+    "          path: |",
+    "            .screenproof-cache",
+    "            ~/.cache/bayleaf",
+    `          key: screenproof-\${{ runner.os }}-\${{ ${CACHE_HASH_GLOB} }}-\${{ github.sha }}`,
     "          restore-keys: |",
-    "            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-",
+    `            screenproof-\${{ runner.os }}-\${{ ${CACHE_HASH_GLOB} }}-`,
     "            screenproof-${{ runner.os }}-",
     "      - name: Verify with Screenproof",
-    `        run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format github${modeFlag}`,
+    `        run: ${pm.runPrefix} @ontoapp/screenproof check . --cache-dir .screenproof-cache --format github${modeFlag}`,
     "      # Optional Code Scanning upload:",
-    `      # - run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format sarif${modeFlag} > screenproof.sarif`,
+    `      # - run: ${pm.runPrefix} @ontoapp/screenproof check . --cache-dir .screenproof-cache --format sarif${modeFlag} > screenproof.sarif`,
     "      # - uses: github/codeql-action/upload-sarif@v3",
     "      #   with:",
     "      #     sarif_file: screenproof.sarif",
@@ -94,10 +150,13 @@ const safeScanFiles = (dir: string): readonly string[] => {
   }
 }
 
-const planConfigFile = (dir: string, mode: "app" | "library"): { readonly planned?: PlannedFile; readonly skipped?: string } => {
+const findExistingConfig = (dir: string): string | undefined => CONFIG_FILENAMES.map((name) => join(dir, name)).find((p) => existsSync(p))
+
+const planConfigFile = (dir: string, mode: "app" | "library", frameworks: readonly string[]): { readonly planned?: PlannedFile; readonly skipped?: string } => {
+  const existing = findExistingConfig(dir)
+  if (existing !== undefined) return { skipped: existing }
   const configPath = join(dir, "screenproof.config.json")
-  if (existsSync(configPath)) return { skipped: configPath }
-  return { planned: { path: configPath, content: `${JSON.stringify(buildStarterConfig(mode), null, 2)}\n`, mode: "create" } }
+  return { planned: { path: configPath, content: `${JSON.stringify(buildStarterConfig(mode, frameworks), null, 2)}\n`, mode: "create" } }
 }
 
 const planAgentsFile = (dir: string, frameworks: readonly string[], mode: "app" | "library"): { readonly planned?: PlannedFile; readonly skipped?: string } => {
@@ -113,7 +172,7 @@ const planAgentsFile = (dir: string, frameworks: readonly string[], mode: "app" 
 const planCiFile = (dir: string, mode: "app" | "library"): { readonly planned?: PlannedFile; readonly skipped?: string } => {
   const ciPath = join(dir, ".github/workflows/screenproof.yml")
   if (existsSync(ciPath)) return { skipped: ciPath }
-  return { planned: { path: ciPath, content: buildCiWorkflow(mode), mode: "create" } }
+  return { planned: { path: ciPath, content: buildCiWorkflow(dir, mode), mode: "create" } }
 }
 
 const writePlannedFile = (item: PlannedFile): void => {
@@ -156,7 +215,7 @@ const writeCreatedText = (planned: readonly PlannedFile[], skipped: readonly str
 
 const emitCreated = (cli: ParsedCli, planned: readonly PlannedFile[], skipped: readonly string[], mode: "app" | "library", frameworks: readonly string[]): number => {
   if (cli.json || cli.agent) {
-    const out = { created: planned[0]?.path, files: planned.map((p) => p.path), skipped, mode, detectedFrameworks: frameworks, config: buildStarterConfig(mode) }
+    const out = { created: planned[0]?.path, files: planned.map((p) => p.path), skipped, mode, detectedFrameworks: frameworks, config: buildStarterConfig(mode, frameworks) }
     process.stdout.write(`${JSON.stringify(out, null, formatJsonFlag(cli))}\n`)
     return EXIT_OK
   }
@@ -171,13 +230,13 @@ const collectPlans = (cli: ParsedCli, dir: string, frameworks: readonly string[]
     if (res.planned !== undefined) planned.push(res.planned)
     if (res.skipped !== undefined) skipped.push(res.skipped)
   }
-  push(planConfigFile(dir, mode))
+  push(planConfigFile(dir, mode, frameworks))
   if (cli.agents) push(planAgentsFile(dir, frameworks, mode))
   if (cli.ci) push(planCiFile(dir, mode))
   return { planned, skipped }
 }
 
-const resolveInitMode = (cli: ParsedCli, features: ProjectFeatures): "app" | "library" => (cli.library || features.isLibrary === true ? "library" : "app")
+const resolveInitMode = (cli: ParsedCli, features: ProjectFeatures): "app" | "library" => (cli.library || features.isLibrary ? "library" : "app")
 
 const executeInitPlan = (cli: ParsedCli, planned: readonly PlannedFile[], skipped: readonly string[], mode: "app" | "library", frameworks: readonly string[]): number => {
   if (cli.dryRun) return emitDryRun(cli, planned, skipped, mode, frameworks)
@@ -193,7 +252,19 @@ export const runSmartInitCommand = (cli: ParsedCli): number => {
   const frameworks = listDetectedFrameworks(features)
   const { planned, skipped } = collectPlans(cli, dir, frameworks, mode)
   if (planned.length === 0) {
-    process.stderr.write(`Config already exists at ${join(dir, "screenproof.config.json")}. Remove it first or edit it directly.\n`)
+    if (cli.agents || cli.ci || cli.dryRun) {
+      if (cli.json || cli.agent) {
+        process.stdout.write(
+          `${JSON.stringify({ ...(cli.dryRun ? { dryRun: true } : {}), files: [], skipped, mode, detectedFrameworks: frameworks }, null, formatJsonFlag(cli))}\n`
+        )
+      } else {
+        for (const path of skipped) process.stdout.write(`Skipped existing ${path}\n`)
+        if (!cli.dryRun) process.stdout.write("All requested files already exist.\n")
+      }
+      return EXIT_OK
+    }
+    const existingCfg = skipped[0] ?? join(dir, "screenproof.config.json")
+    process.stderr.write(`Config already exists at ${existingCfg}. Remove it first or edit it directly.\n`)
     return EXIT_USAGE
   }
   return executeInitPlan(cli, planned, skipped, mode, frameworks)

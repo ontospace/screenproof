@@ -16,6 +16,17 @@ export interface VcCacheKey {
   readonly skipVacuityCheck?: boolean
 }
 
+/** Valid Bayleaf member outcome strings persisted in the VC cache. */
+export type VcCacheMemberOutcomeValue = "Correct" | "Errors" | "TimedOut" | "OutOfResource" | "Inconclusive"
+
+/** Cached per-member outcome returned by Bayleaf verification. */
+export interface VcCacheMember {
+  readonly name: string
+  readonly kind: string
+  readonly outcome: VcCacheMemberOutcomeValue
+  readonly counterexample?: string
+}
+
 /** Stored outcome for a single cached verification condition. */
 export interface VcCacheEntry {
   readonly status: "unsat" | "sat" | "verified" | "proved" | "unknown" | "timeout"
@@ -24,6 +35,7 @@ export interface VcCacheEntry {
   readonly reason?: string
   readonly assertionCount?: number
   readonly backend?: string
+  readonly members?: readonly VcCacheMember[]
   readonly cachedAtMs: number
 }
 
@@ -54,17 +66,63 @@ export interface VcCache {
   readonly keyHash: (key: VcCacheKey) => string
 }
 
-const VALID_STATUSES = new Set(["unsat", "sat", "verified", "proved", "unknown", "timeout"])
+const isValidCacheStatus = (status: string): boolean => {
+  //@ ensures \result == (status == "unsat" || status == "sat" || status == "verified" || status == "proved" || status == "unknown" || status == "timeout")
+  return status === "unsat" || status === "sat" || status === "verified" || status === "proved" || status === "unknown" || status === "timeout"
+}
+
+const isValidMemberOutcome = (outcome: string): boolean => {
+  //@ ensures \result == (outcome == "Correct" || outcome == "Errors" || outcome == "TimedOut" || outcome == "OutOfResource" || outcome == "Inconclusive")
+  return outcome === "Correct" || outcome === "Errors" || outcome === "TimedOut" || outcome === "OutOfResource" || outcome === "Inconclusive"
+}
+
+const shouldCacheEntry = (status: string, cacheTimeouts: boolean): boolean => {
+  //@ ensures (status == "timeout" && !cacheTimeouts) ==> !\result
+  //@ ensures (status != "timeout" || cacheTimeouts) ==> \result
+  return status !== "timeout" || cacheTimeouts
+}
+
+const shouldEvictOldest = (size: number, maxMemory: number): boolean => {
+  //@ ensures \result == (size > maxMemory)
+  return size > maxMemory
+}
+
+const normalizeMaxMemoryEntries = (raw: number): number => {
+  //@ ensures \result >= 1
+  //@ ensures raw >= 1 ==> \result == raw
+  //@ ensures !(raw >= 1) ==> \result == 1
+  return raw >= 1 ? raw : 1
+}
+
+const skipVacuityTag = (skip: boolean): string => {
+  //@ ensures skip ==> \result == "1"
+  //@ ensures !skip ==> \result == "0"
+  return skip ? "1" : "0"
+}
+
+const isValidCacheMember = (raw: unknown): raw is VcCacheMember => {
+  if (typeof raw !== "object" || raw === null) return false
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.name !== "string") return false
+  if (typeof rec.kind !== "string") return false
+  if (typeof rec.outcome !== "string" || !isValidMemberOutcome(rec.outcome)) return false
+  if (rec.counterexample !== undefined && typeof rec.counterexample !== "string") return false
+  return true
+}
+
+/** Monotonic schema version included in every VC cache key to invalidate stale serialized entries. */
+export const VC_CACHE_SCHEMA_VERSION = 2
 
 /** Compute a deterministic SHA-256 hex digest over all VC cache key fields. */
 export const computeVcCacheKey = (key: VcCacheKey): string => {
   const hash = createHash("sha256")
+  hash.update(`vc-v${VC_CACHE_SCHEMA_VERSION}`).update("\0")
   hash.update(key.solverVersionTag).update("\0")
   hash.update(key.logic).update("\0")
   hash.update(String(key.timeoutMs)).update("\0")
   hash.update(String(key.seed)).update("\0")
   hash.update(String(key.rlimit ?? 0)).update("\0")
-  hash.update(key.skipVacuityCheck ? "1" : "0").update("\0")
+  hash.update(skipVacuityTag(key.skipVacuityCheck === true)).update("\0")
   hash.update(key.queryDigest)
   return hash.digest("hex")
 }
@@ -72,13 +130,14 @@ export const computeVcCacheKey = (key: VcCacheKey): string => {
 const isValidCacheEntry = (raw: unknown): raw is VcCacheEntry => {
   if (typeof raw !== "object" || raw === null) return false
   const rec = raw as Record<string, unknown>
-  if (typeof rec.status !== "string" || !VALID_STATUSES.has(rec.status)) return false
+  if (typeof rec.status !== "string" || !isValidCacheStatus(rec.status)) return false
   if (typeof rec.cachedAtMs !== "number" || !Number.isFinite(rec.cachedAtMs)) return false
   if (rec.model !== undefined && typeof rec.model !== "string") return false
   if (rec.counterexample !== undefined && typeof rec.counterexample !== "string") return false
   if (rec.reason !== undefined && typeof rec.reason !== "string") return false
   if (rec.assertionCount !== undefined && typeof rec.assertionCount !== "number") return false
   if (rec.backend !== undefined && typeof rec.backend !== "string") return false
+  if (rec.members !== undefined && (!Array.isArray(rec.members) || !rec.members.every(isValidCacheMember))) return false
   return true
 }
 
@@ -108,14 +167,14 @@ const writeDiskEntry = (diskDir: string, id: string, entry: VcCacheEntry): void 
  */
 export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
   const diskDir = opts.diskDir ?? (opts.repoRoot !== undefined ? resolveDefaultVcCacheDir(opts.repoRoot) : undefined)
-  const maxMemory = Math.max(1, opts.maxMemoryEntries ?? 2048)
+  const maxMemory = normalizeMaxMemoryEntries(opts.maxMemoryEntries ?? 2048)
   const cacheTimeouts = opts.cacheTimeoutResults ?? false
   const memory = new Map<string, VcCacheEntry>()
 
   const remember = (id: string, entry: VcCacheEntry): void => {
     if (memory.has(id)) memory.delete(id)
     memory.set(id, entry)
-    if (memory.size > maxMemory) {
+    if (shouldEvictOldest(memory.size, maxMemory)) {
       const oldest = memory.keys().next()
       if (!oldest.done) memory.delete(oldest.value)
     }
@@ -136,7 +195,7 @@ export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
 
   const set = (key: VcCacheKey, raw: Omit<VcCacheEntry, "cachedAtMs">): VcCacheEntry => {
     const entry: VcCacheEntry = { ...raw, cachedAtMs: Date.now() }
-    if (entry.status === "timeout" && !cacheTimeouts) return entry
+    if (!shouldCacheEntry(entry.status, cacheTimeouts)) return entry
     const id = computeVcCacheKey(key)
     remember(id, entry)
     if (diskDir !== undefined) {

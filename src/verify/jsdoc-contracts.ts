@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, unwrapExpr, type SharedAstCache, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
 import type { VcCache } from "./cache"
-import { verifyJsdocInvariant } from "./jsdoc-smt"
+import { verifyJsdocCleanupBatch, verifyJsdocInvariant, type CleanupObligation } from "./jsdoc-smt"
 
 type FnLike = import("typescript").FunctionLikeDeclarationBase
 type Expr = import("typescript").Expression
@@ -22,6 +22,7 @@ interface VerifyCtx {
   readonly trustBoundary: TrustBoundaryItem[]
   readonly coveredRuleIds: Set<string>
   readonly contracts: JsdocContractInfo[]
+  readonly cleanupObligations: CleanupObligation[]
 }
 export interface JsdocContractSourceFile {
   readonly path: string
@@ -32,6 +33,7 @@ export interface JsdocContractOptions {
   readonly rootDir?: string
   readonly astCache?: SharedAstCache
   readonly skipSmt?: boolean
+  readonly timeoutMs?: number
   readonly cache?: VcCache
   readonly signal?: AbortSignal
 }
@@ -115,17 +117,14 @@ const readStmtContracts = (ts: TsModule, sf: TsSourceFile, stmt: import("typescr
 const collectFileContracts = (ts: TsModule, sf: TsSourceFile, includeInternal: boolean): readonly CollectedEntry[] =>
   sf.statements.filter((s) => includeInternal || isExportedOrDeclared(ts, s)).flatMap((s) => readStmtContracts(ts, sf, s))
 
-const splitScoped = (parts: readonly string[]): { readonly pkgName: string; readonly subpath: string } => {
-  const rest = parts.slice(2).join("/")
-  return { pkgName: `${parts[0]}/${parts[1]}`, subpath: rest.length > 0 ? `./${rest}` : "." }
-}
-const splitUnscoped = (spec: string, parts: readonly string[]): { readonly pkgName: string; readonly subpath: string } => {
-  const rest = parts.slice(1).join("/")
-  return { pkgName: parts[0] ?? spec, subpath: rest.length > 0 ? `./${rest}` : "." }
-}
 const splitPackageSpec = (spec: string): { readonly pkgName: string; readonly subpath: string } => {
   const parts = spec.split("/")
-  return spec.startsWith("@") && parts.length >= 2 ? splitScoped(parts) : splitUnscoped(spec, parts)
+  if (spec.startsWith("@") && parts.length >= 2) {
+    const rest = parts.slice(2).join("/")
+    return { pkgName: `${parts[0]}/${parts[1]}`, subpath: rest.length > 0 ? `./${rest}` : "." }
+  }
+  const rest = parts.slice(1).join("/")
+  return { pkgName: parts[0] ?? spec, subpath: rest.length > 0 ? `./${rest}` : "." }
 }
 const readPkgJson = (filePath: string): Record<string, unknown> | undefined => {
   try {
@@ -142,19 +141,19 @@ const pickTypesFromExport = (entry: unknown): string | undefined =>
 const pickRootTypes = (pkg: Record<string, unknown>): string => (typeof pkg.types === "string" ? pkg.types : typeof pkg.typings === "string" ? pkg.typings : "index.d.ts")
 const pickDtsRel = (pkg: Record<string, unknown>, subpath: string): string | undefined =>
   (isRecord(pkg.exports) ? pickTypesFromExport(pkg.exports[subpath]) : undefined) ?? (subpath === "." ? pickRootTypes(pkg) : undefined)
-const checkExistingPkgFile = (pkgDir: string, abs: string): string | undefined => (isInsidePkg(pkgDir, abs) && existsSync(abs) ? abs : undefined)
-const existingInside = (pkgDir: string, rel: string | undefined): string | undefined => (rel !== undefined ? checkExistingPkgFile(pkgDir, resolve(pkgDir, rel)) : undefined)
-const resolveDtsAt = (dir: string, pkgName: string, subpath: string): string | undefined => {
-  const pkgDir = join(dir, "node_modules", pkgName)
-  const pkgPath = join(pkgDir, "package.json")
-  const pkg = existsSync(pkgPath) ? readPkgJson(pkgPath) : undefined
-  return existingInside(pkgDir, pkg !== undefined ? pickDtsRel(pkg, subpath) : undefined)
+const existingInside = (pkgDir: string, rel: string | undefined): string | undefined => {
+  if (rel === undefined) return undefined
+  const abs = resolve(pkgDir, rel)
+  return isInsidePkg(pkgDir, abs) && existsSync(abs) ? abs : undefined
 }
 const resolvePackageDts = (rootDir: string, spec: string): string | undefined => {
   const { pkgName, subpath } = splitPackageSpec(spec)
   let dir = resolve(rootDir)
   for (let i = 0; i < 16; i += 1) {
-    const hit = resolveDtsAt(dir, pkgName, subpath)
+    const pkgDir = join(dir, "node_modules", pkgName)
+    const pkgPath = join(pkgDir, "package.json")
+    const pkg = existsSync(pkgPath) ? readPkgJson(pkgPath) : undefined
+    const hit = existingInside(pkgDir, pkg !== undefined ? pickDtsRel(pkg, subpath) : undefined)
     if (hit !== undefined) return hit
     const parent = dirname(dir)
     if (parent === dir) break
@@ -191,14 +190,6 @@ const loadImportTarget = (
   if (local !== undefined) return byPath.get(local)
   return ctx.opts.rootDir !== undefined && !spec.startsWith(".") ? loadPkgDts(ctx, spec, dtsCache) : undefined
 }
-const bindNamedEl = (el: import("typescript").ImportSpecifier, target: ContractMap, out: Map<string, JsdocContractInfo>): void => {
-  const info = target.get((el.propertyName ?? el.name).text)
-  if (info !== undefined) out.set(el.name.text, info)
-}
-const bindClause = (ts: TsModule, clause: import("typescript").ImportClause | undefined, target: ContractMap, out: Map<string, JsdocContractInfo>): void => {
-  const named = clause?.namedBindings
-  if (named !== undefined && ts.isNamedImports(named)) for (const el of named.elements) bindNamedEl(el, target, out)
-}
 const buildImportMap = (
   ctx: VerifyCtx,
   sf: TsSourceFile,
@@ -207,10 +198,16 @@ const buildImportMap = (
   dtsCache: Map<string, ContractMap>
 ): ContractMap => {
   const out = new Map<string, JsdocContractInfo>()
-  const imports = sf.statements.filter((s) => ctx.ts.isImportDeclaration(s) && ctx.ts.isStringLiteral(s.moduleSpecifier)) as import("typescript").ImportDeclaration[]
-  for (const stmt of imports) {
-    const target = loadImportTarget(ctx, sf.fileName, (stmt.moduleSpecifier as import("typescript").StringLiteral).text, fileSet, byPath, dtsCache)
-    if (target !== undefined) bindClause(ctx.ts, stmt.importClause, target, out)
+  for (const stmt of sf.statements) {
+    if (!ctx.ts.isImportDeclaration(stmt) || !ctx.ts.isStringLiteral(stmt.moduleSpecifier)) continue
+    const target = loadImportTarget(ctx, sf.fileName, stmt.moduleSpecifier.text, fileSet, byPath, dtsCache)
+    const named = stmt.importClause?.namedBindings
+    if (target !== undefined && named !== undefined && ctx.ts.isNamedImports(named)) {
+      for (const el of named.elements) {
+        const info = target.get((el.propertyName ?? el.name).text)
+        if (info !== undefined) out.set(el.name.text, info)
+      }
+    }
   }
   return out
 }
@@ -228,45 +225,39 @@ const isMutatedGlobal = (ts: TsModule, expr: Expr): boolean => {
   const u = unwrapExpr(ts, expr)
   return isMemberAccess(ts, u) && isGlobalRoot(getRootIdent(ts, u), u)
 }
-const propCallee = (ts: TsModule, u: import("typescript").PropertyAccessExpression): string | undefined => {
-  const obj = getCalleeName(ts, u.expression)
-  return obj !== undefined ? `${obj}.${u.name.text}` : undefined
-}
 const getCalleeName = (ts: TsModule, expr: Expr): string | undefined => {
   const u = unwrapExpr(ts, expr)
   if (ts.isIdentifier(u)) return u.text
-  return ts.isPropertyAccessExpression(u) ? propCallee(ts, u) : undefined
-}
-const isAssignToGlobal = (ts: TsModule, sf: TsSourceFile, node: TsNode): boolean =>
-  ts.isBinaryExpression(node) && ASSIGN_OPS.has(node.operatorToken.getText(sf)) && isMutatedGlobal(ts, node.left)
-const checkGlobalAssign = (ts: TsModule, sf: TsSourceFile, node: TsNode): string | undefined => {
-  if (isAssignToGlobal(ts, sf, node)) return `mutates global "${(node as import("typescript").BinaryExpression).left.getText(sf)}"`
-  return ts.isDeleteExpression(node) && isMutatedGlobal(ts, node.expression) ? `deletes global property "${node.expression.getText(sf)}"` : undefined
-}
-const isUnaryGlobal = (ts: TsModule, node: TsNode): node is import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression =>
-  (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && isMutatedGlobal(ts, node.operand)
-const checkNondetCall = (ts: TsModule, node: TsNode): string | undefined => {
-  const name = ts.isCallExpression(node) ? getCalleeName(ts, node.expression) : undefined
-  return name !== undefined && NONDET_CALLS.has(name) ? `calls non-deterministic API "${name}()"` : undefined
+  if (ts.isPropertyAccessExpression(u)) {
+    const obj = getCalleeName(ts, u.expression)
+    return obj !== undefined ? `${obj}.${u.name.text}` : undefined
+  }
+  return undefined
 }
 const checkPureNode = (ts: TsModule, sf: TsSourceFile, node: TsNode): { readonly line: number; readonly reason: string } | undefined => {
-  const reason = checkGlobalAssign(ts, sf, node) ?? (isUnaryGlobal(ts, node) ? `mutates global "${node.operand.getText(sf)}"` : checkNondetCall(ts, node))
-  return reason !== undefined ? { line: lineOf(sf, node), reason } : undefined
-}
-const findPurityViolation = (ts: TsModule, sf: TsSourceFile, body: TsNode): { readonly line: number; readonly reason: string } | undefined => {
-  let violation: { readonly line: number; readonly reason: string } | undefined
-  const visit = (n: TsNode): void => {
-    if (violation !== undefined) return
-    violation = checkPureNode(ts, sf, n)
-    if (violation === undefined) ts.forEachChild(n, visit)
+  let reason: string | undefined
+  if (ts.isBinaryExpression(node) && ASSIGN_OPS.has(node.operatorToken.getText(sf)) && isMutatedGlobal(ts, node.left)) {
+    reason = `mutates global "${node.left.getText(sf)}"`
+  } else if (ts.isDeleteExpression(node) && isMutatedGlobal(ts, node.expression)) {
+    reason = `deletes global property "${node.expression.getText(sf)}"`
+  } else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && isMutatedGlobal(ts, node.operand)) {
+    reason = `mutates global "${node.operand.getText(sf)}"`
+  } else if (ts.isCallExpression(node)) {
+    const name = getCalleeName(ts, node.expression)
+    if (name !== undefined && NONDET_CALLS.has(name)) reason = `calls non-deterministic API "${name}()"`
   }
-  visit(body)
-  return violation
+  return reason !== undefined ? { line: lineOf(sf, node), reason } : undefined
 }
 const verifyPureFn = (ctx: VerifyCtx, sf: TsSourceFile, info: JsdocContractInfo, fnNode: FnLike): void => {
   if (fnNode.body === undefined) return
   ctx.coveredRuleIds.add("core/jsdoc-purity-violation")
-  const violation = findPurityViolation(ctx.ts, sf, fnNode.body)
+  let violation: { readonly line: number; readonly reason: string } | undefined
+  const visit = (n: TsNode): void => {
+    if (violation !== undefined) return
+    violation = checkPureNode(ctx.ts, sf, n)
+    if (violation === undefined) ctx.ts.forEachChild(n, visit)
+  }
+  visit(fnNode.body)
   if (violation !== undefined) {
     ctx.findings.push({
       severity: "error",
@@ -286,49 +277,15 @@ const isCleanupRegistrar = (ts: TsModule, call: CallExpr): boolean => {
   const callee = getCalleeName(ts, call.expression)
   return callee !== undefined && (CLEANUP_REGISTRARS.has(callee) || callee.endsWith(".onDestroy"))
 }
-const isEffectCallParent = (ts: TsModule, cur: TsNode): boolean => {
-  const p = cur.parent
-  const name = p !== undefined && ts.isCallExpression(p) ? getCalleeName(ts, p.expression) : undefined
-  return name !== undefined && EFFECT_HOOKS.has(name)
-}
-const isEffectCallbackNode = (ts: TsModule, cur: TsNode): boolean => isFnExpr(ts, cur) && isEffectCallParent(ts, cur)
 const isInsideEffectCallback = (ts: TsModule, node: TsNode): boolean => {
   let cur: TsNode | undefined = node.parent
   while (cur !== undefined) {
-    if (isEffectCallbackNode(ts, cur)) return true
+    const p = cur.parent
+    const name = p !== undefined && ts.isCallExpression(p) ? getCalleeName(ts, p.expression) : undefined
+    if (isFnExpr(ts, cur) && name !== undefined && EFFECT_HOOKS.has(name)) return true
     cur = cur.parent
   }
   return false
-}
-const isInFinally = (ts: TsModule, cur: TsNode, target: TsNode): boolean =>
-  ts.isTryStatement(cur) && cur.finallyBlock !== undefined && target.pos >= cur.finallyBlock.pos && target.end <= cur.finallyBlock.end
-const isInCleanupCall = (ts: TsModule, cur: TsNode): boolean => ts.isCallExpression(cur) && isCleanupRegistrar(ts, cur)
-const isCleanupContextNode = (ts: TsModule, cur: TsNode, target: TsNode): boolean =>
-  isInFinally(ts, cur, target) || isInCleanupCall(ts, cur) || (ts.isReturnStatement(cur) && isInsideEffectCallback(ts, cur))
-const isInsideCleanup = (ts: TsModule, node: TsNode): boolean => {
-  let cur: TsNode | undefined = node.parent
-  while (cur !== undefined) {
-    if (isCleanupContextNode(ts, cur, node)) return true
-    cur = cur.parent
-  }
-  return false
-}
-const isIdentCallInCleanup = (ts: TsModule, n: TsNode, id: string): boolean =>
-  ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === id && isInsideCleanup(ts, n)
-const isPassedToCleanup = (ts: TsModule, n: TsNode, id: string): boolean =>
-  ts.isCallExpression(n) && isCleanupRegistrar(ts, n) && n.arguments.some((a) => ts.isIdentifier(a) && a.text === id)
-const isIdentExpr = (ts: TsModule, expr: Expr | undefined, id: string): boolean => expr !== undefined && ts.isIdentifier(expr) && expr.text === id
-const isEffectReturnOf = (ts: TsModule, n: TsNode, id: string): boolean => ts.isReturnStatement(n) && isIdentExpr(ts, n.expression, id) && isInsideEffectCallback(ts, n)
-const isSafeDisposerNode = (ts: TsModule, n: TsNode, id: string): boolean => isIdentCallInCleanup(ts, n, id) || isPassedToCleanup(ts, n, id) || isEffectReturnOf(ts, n, id)
-const isDisposerSafe = (ts: TsModule, id: string, scope: TsNode): boolean => {
-  let safe = false
-  const visit = (n: TsNode): void => {
-    if (safe) return
-    safe = isSafeDisposerNode(ts, n, id)
-    if (!safe) ts.forEachChild(n, visit)
-  }
-  visit(scope)
-  return safe
 }
 const findEnclosingBlock = (ts: TsModule, node: TsNode): TsNode => {
   let cur: TsNode | undefined = node.parent
@@ -338,24 +295,32 @@ const findEnclosingBlock = (ts: TsModule, node: TsNode): TsNode => {
   }
   return node.getSourceFile()
 }
-const isSafeVarDisposer = (ts: TsModule, p: import("typescript").VariableDeclaration, call: CallExpr): boolean =>
-  isUsingDecl(ts, p) || (ts.isIdentifier(p.name) && isDisposerSafe(ts, p.name.text, findEnclosingBlock(ts, call)))
-const isDirectCleanupReturn = (ts: TsModule, p: TsNode): boolean => ts.isReturnStatement(p) && isInsideEffectCallback(ts, p)
-const isDirectCleanupArg = (ts: TsModule, p: TsNode): boolean => ts.isCallExpression(p) && isCleanupRegistrar(ts, p)
-const isCleanupParentSafe = (ts: TsModule, p: TsNode, call: CallExpr): boolean =>
-  isDirectCleanupReturn(ts, p) || isDirectCleanupArg(ts, p) || (ts.isVariableDeclaration(p) && isSafeVarDisposer(ts, p, call))
-const checkCleanupCall = (ctx: VerifyCtx, sf: TsSourceFile, call: CallExpr, info: JsdocContractInfo): void => {
-  ctx.coveredRuleIds.add("core/jsdoc-cleanup-leak")
-  if (call.parent !== undefined && isCleanupParentSafe(ctx.ts, call.parent, call)) return
-  ctx.findings.push({
-    severity: "error",
-    code: "core/jsdoc-cleanup-leak",
-    location: `${sf.fileName}:${lineOf(sf, call)}`,
-    message: `Call to @screenproof-cleanup function "${info.name}" leaks its disposer; invoke it inside useEffect return, onUnmounted, onCleanup, DestroyRef.onDestroy, finally, or using.`,
-    remediation: "Capture the returned disposer and call it in a lifecycle cleanup hook or declare it with `using`.",
-    level: "ast-pattern",
-  })
+const collectCleanupCall = (ctx: VerifyCtx, sf: TsSourceFile, call: CallExpr, info: JsdocContractInfo): void => {
+  const base = { fileName: sf.fileName, line: lineOf(sf, call), fnName: info.name, registrars: CLEANUP_REGISTRARS, effectHooks: EFFECT_HOOKS }
+  const p = call.parent
+  if (p !== undefined && (tsIsReturnInEffect(ctx.ts, p) || (ctx.ts.isCallExpression(p) && isCleanupRegistrar(ctx.ts, p)))) {
+    ctx.cleanupObligations.push({ ...base, kind: "direct-safe" })
+    return
+  }
+  if (p !== undefined && ctx.ts.isVariableDeclaration(p)) {
+    if (isUsingDecl(ctx.ts, p)) {
+      ctx.cleanupObligations.push({ ...base, kind: "using-safe", ...(ctx.ts.isIdentifier(p.name) ? { handleName: p.name.text } : {}) })
+      return
+    }
+    if (ctx.ts.isIdentifier(p.name)) {
+      ctx.cleanupObligations.push({
+        ...base,
+        kind: "cfg",
+        handleName: p.name.text,
+        scope: findEnclosingBlock(ctx.ts, call),
+        startAfterNode: p.parent?.parent ?? p,
+      })
+      return
+    }
+  }
+  ctx.cleanupObligations.push({ ...base, kind: "discarded" })
 }
+const tsIsReturnInEffect = (ts: TsModule, p: TsNode): boolean => ts.isReturnStatement(p) && isInsideEffectCallback(ts, p)
 const isDestructuredVar = (ts: TsModule, node: TsNode | undefined): boolean =>
   node !== undefined && ts.isVariableDeclaration(node) && (ts.isObjectBindingPattern(node.name) || ts.isArrayBindingPattern(node.name))
 const checkNoDestructureCall = (ctx: VerifyCtx, sf: TsSourceFile, call: CallExpr, info: JsdocContractInfo): void => {
@@ -371,40 +336,21 @@ const checkNoDestructureCall = (ctx: VerifyCtx, sf: TsSourceFile, call: CallExpr
   })
 }
 
-const verifyOneInvariant = (ctx: VerifyCtx, sf: TsSourceFile, info: JsdocContractInfo, fnNode: FnLike, invExpr: string): Promise<void> =>
-  verifyJsdocInvariant(
-    {
-      ...ctx,
-      skipSmt: ctx.opts.skipSmt === true,
-      ...(ctx.opts.cache !== undefined ? { cache: ctx.opts.cache } : {}),
-      ...(ctx.opts.signal !== undefined ? { signal: ctx.opts.signal } : {}),
-    },
-    sf,
-    info.name,
-    fnNode,
-    invExpr
-  )
-const verifyCall = (ctx: VerifyCtx, sf: TsSourceFile, node: CallExpr, info: JsdocContractInfo): void => {
-  if (info.cleanup) checkCleanupCall(ctx, sf, node, info)
-  if (info.noDestructure) checkNoDestructureCall(ctx, sf, node, info)
-}
-const checkCallNode = (ctx: VerifyCtx, sf: TsSourceFile, node: TsNode, bindings: ContractMap): void => {
-  if (!ctx.ts.isCallExpression(node) || !ctx.ts.isIdentifier(node.expression)) return
-  const info = bindings.get(node.expression.text)
-  if (info !== undefined) verifyCall(ctx, sf, node, info)
-}
-const checkConsumerFile = (ctx: VerifyCtx, sf: TsSourceFile, bindings: ContractMap): void => {
-  if (bindings.size === 0) return
-  const visit = (node: TsNode): void => {
-    checkCallNode(ctx, sf, node, bindings)
-    ctx.ts.forEachChild(node, visit)
-  }
-  visit(sf)
-}
+const makeSmtCtx = (ctx: VerifyCtx) => ({
+  ts: ctx.ts,
+  skipSmt: ctx.opts.skipSmt === true,
+  findings: ctx.findings,
+  proved: ctx.proved,
+  trustBoundary: ctx.trustBoundary,
+  coveredRuleIds: ctx.coveredRuleIds,
+  ...(ctx.opts.timeoutMs !== undefined ? { timeoutMs: ctx.opts.timeoutMs } : {}),
+  ...(ctx.opts.cache !== undefined ? { cache: ctx.opts.cache } : {}),
+  ...(ctx.opts.signal !== undefined ? { signal: ctx.opts.signal } : {}),
+})
 const verifyEntryDef = async (ctx: VerifyCtx, sf: TsSourceFile, entry: CollectedEntry): Promise<void> => {
   if (entry.fnNode === undefined) return
   if (entry.info.pure) verifyPureFn(ctx, sf, entry.info, entry.fnNode)
-  for (const inv of entry.info.invariants) await verifyOneInvariant(ctx, sf, entry.info, entry.fnNode, inv)
+  for (const inv of entry.info.invariants) await verifyJsdocInvariant(makeSmtCtx(ctx), sf, entry.info.name, entry.fnNode, inv)
 }
 const indexSourceContracts = async (ctx: VerifyCtx, item: { readonly path: string; readonly code: string; readonly sf: TsSourceFile }): Promise<Map<string, JsdocContractInfo>> => {
   const localMap = new Map<string, JsdocContractInfo>()
@@ -415,6 +361,20 @@ const indexSourceContracts = async (ctx: VerifyCtx, item: { readonly path: strin
     await verifyEntryDef(ctx, item.sf, entry)
   }
   return localMap
+}
+const checkConsumerFile = (ctx: VerifyCtx, sf: TsSourceFile, bindings: ContractMap): void => {
+  if (bindings.size === 0) return
+  const visit = (node: TsNode): void => {
+    if (ctx.ts.isCallExpression(node) && ctx.ts.isIdentifier(node.expression)) {
+      const info = bindings.get(node.expression.text)
+      if (info !== undefined) {
+        if (info.cleanup) collectCleanupCall(ctx, sf, node, info)
+        if (info.noDestructure) checkNoDestructureCall(ctx, sf, node, info)
+      }
+    }
+    ctx.ts.forEachChild(node, visit)
+  }
+  visit(sf)
 }
 const mergeBindings = (imported: ContractMap, local: ContractMap | undefined): ContractMap => {
   const active = new Map<string, JsdocContractInfo>(imported)
@@ -429,11 +389,15 @@ const runVerification = async (ctx: VerifyCtx, files: readonly JsdocContractSour
   for (const item of parsed) byPath.set(item.path, await indexSourceContracts(ctx, item))
   const dtsCache = new Map<string, ContractMap>()
   for (const item of parsed) checkConsumerFile(ctx, item.sf, mergeBindings(buildImportMap(ctx, item.sf, fileSet, byPath, dtsCache), byPath.get(item.path)))
+  await verifyJsdocCleanupBatch(makeSmtCtx(ctx), ctx.cleanupObligations)
   return { findings: ctx.findings, proved: ctx.proved, coveredRuleIds: ctx.coveredRuleIds, trustBoundary: ctx.trustBoundary, contracts: ctx.contracts }
 }
+
 /** Verify `@screenproof-cleanup`, `@screenproof-no-destructure`, `@screenproof-pure`, and `@screenproof-invariant` JSDoc contracts across project files and imported `.d.ts` files. */
 export const verifyJsdocContracts = async (files: readonly JsdocContractSourceFile[], opts: JsdocContractOptions = {}): Promise<JsdocContractReport> => {
   const ts = await loadTypeScript()
   const empty: JsdocContractReport = { findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [], contracts: [] }
-  return ts === undefined ? empty : runVerification({ ts, opts, findings: [], proved: [], trustBoundary: [], coveredRuleIds: new Set(), contracts: [] }, files, opts)
+  return ts === undefined
+    ? empty
+    : runVerification({ ts, opts, findings: [], proved: [], trustBoundary: [], coveredRuleIds: new Set(), contracts: [], cleanupObligations: [] }, files, opts)
 }

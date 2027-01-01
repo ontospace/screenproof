@@ -159,15 +159,9 @@ const findDiamonds = (nodeMap: ReadonlyMap<string, SignalNode>): { source: strin
       for (const next of dependents.get(cur.id) ?? []) {
         if (cur.path.includes(next)) continue
         const nextPath = [...cur.path, next]
-        if (nextPath.length >= 3) {
-          const existing = pathsToSink.get(next) ?? []
-          existing.push(nextPath)
-          pathsToSink.set(next, existing)
-        } else {
-          const existing = pathsToSink.get(next) ?? []
-          existing.push(nextPath)
-          pathsToSink.set(next, existing)
-        }
+        const existing = pathsToSink.get(next) ?? []
+        existing.push(nextPath)
+        pathsToSink.set(next, existing)
         if (nextPath.length < 8) stack.push({ id: next, path: nextPath })
       }
     }

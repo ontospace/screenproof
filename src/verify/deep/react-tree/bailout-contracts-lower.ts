@@ -435,7 +435,7 @@ const emitOneReducerRefutation = (m: { readonly file: string; readonly label: st
     line: m.line,
     level: "smt-proved",
     message: `\`${m.label}\` mutates state in place and returns the same reference on arm \`${m.arm}\`, so React skips the re-render.`,
-    counterexample: `Dispatch arm \`${m.arm}\` -> in-place mutation returns same Ref(id) -> ShouldBailout is true -> UI stays stale.`,
+    counterexample: `Dispatch arm \`${m.arm}\` mutates state in place and returns the same object reference, so React skips re-rendering and the UI stays stale.`,
   })
 }
 

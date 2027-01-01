@@ -1,5 +1,6 @@
 // Compositor animation verifier backed by Z3 QF_LRA frame-time/VRAM budget solving and event-loop scroll-blocking statecharts.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
+import { lineOf, parseSourceFile, unwrapExpr } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import { runZ3Smt2 } from "../../smt"
 import {
@@ -31,10 +32,15 @@ export interface CompositorAnimationReport {
   readonly ok: boolean
   readonly file: string
   readonly proofLevel: ProofLevel
+  readonly animTargetsChecked: number
   readonly findings: readonly CompositorFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly smtQuery?: string
   readonly trustBoundary: readonly TrustBoundaryItem[]
+}
+
+interface AnimTargetCounter {
+  count: number
 }
 
 const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
@@ -64,9 +70,11 @@ const recordTierFinding = (
   origin: string,
   flagPaint: boolean,
   metrics: CompositorMetrics,
+  targets: AnimTargetCounter,
   findings: CompositorFinding[]
 ): void => {
   metrics.hasAnimCue = true
+  targets.count += 1
   if (tier === "LayoutTriggering") {
     metrics.layoutProps += 1
     findings.push({
@@ -94,22 +102,35 @@ const recordTierFinding = (
   }
 }
 
-const analyzeCssText = (css: string, file: string, baseLine: number, findings: CompositorFinding[], flagPaint: boolean, metrics: CompositorMetrics): void => {
+const analyzeCssText = (
+  css: string,
+  file: string,
+  baseLine: number,
+  findings: CompositorFinding[],
+  flagPaint: boolean,
+  metrics: CompositorMetrics,
+  targets: AnimTargetCounter
+): void => {
   const keyframeRe = /@keyframes\s+([\w-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/gi
   for (let m = keyframeRe.exec(css); m !== null; m = keyframeRe.exec(css)) {
+    const kfName = m[1] ?? "anonymous"
     const body = m[2] ?? ""
     const bodyOffset = m.index + m[0].indexOf(body)
     const declRe = /([a-z-]+)\s*:\s*([^;}\n]+)/gi
+    const seenKfProps = new Set<string>()
     for (let d = declRe.exec(body); d !== null; d = declRe.exec(body)) {
       const prop = (d[1] ?? "").toLowerCase()
+      if (seenKfProps.has(prop)) continue
+      seenKfProps.add(prop)
       recordTierFinding(
         classifyCompositorProperty(prop),
         prop,
         file,
         baseLine + lineAt(css, bodyOffset + d.index) - 1,
-        `@keyframes ${m[1] ?? "anonymous"}`,
+        `@keyframes ${kfName}`,
         flagPaint,
         metrics,
+        targets,
         findings
       )
     }
@@ -122,6 +143,7 @@ const analyzeCssText = (css: string, file: string, baseLine: number, findings: C
       if (token.length === 0 || token === "none") continue
       if (token === "all") {
         metrics.hasAnimCue = true
+        targets.count += 1
         findings.push({
           code: "transition-all",
           severity: "warning",
@@ -134,7 +156,7 @@ const analyzeCssText = (css: string, file: string, baseLine: number, findings: C
       } else {
         const tier = classifyCompositorProperty(token)
         if (tier !== "PaintTriggering" || !ONE_SHOT_PAINT_PROPS.has(token)) {
-          recordTierFinding(tier, token, file, line, "CSS transition", flagPaint, metrics, findings)
+          recordTierFinding(tier, token, file, line, "CSS transition", flagPaint, metrics, targets, findings)
         }
       }
     }
@@ -148,6 +170,7 @@ const analyzeCssText = (css: string, file: string, baseLine: number, findings: C
       /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)/i.test(body)
     if (!hasPromote) continue
     metrics.hasAnimCue = true
+    targets.count += 1
     const line = baseLine + lineAt(css, m.index) - 1
     if (UNIVERSAL_SELECTOR_RE.test(selector) || selector === "*") {
       metrics.universalGpu += 1
@@ -175,20 +198,12 @@ const analyzeCssText = (css: string, file: string, baseLine: number, findings: C
   }
 }
 
-const lineOf = (ts: TsModule, sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-
-const unwrap = (ts: TsModule, expr: import("typescript").Expression): import("typescript").Expression => {
-  let cur = expr
-  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)) cur = cur.expression
-  return cur
-}
-
 const isPassiveTrue = (ts: TsModule, optNode: import("typescript").Expression | undefined): boolean => {
   if (optNode === undefined) return false
-  const opt = unwrap(ts, optNode)
+  const opt = unwrapExpr(ts, optNode)
   if (!ts.isObjectLiteralExpression(opt)) return false
   return opt.properties.some(
-    (p) => ts.isPropertyAssignment(p) && p.name.getText().replace(/['"]/g, "") === "passive" && unwrap(ts, p.initializer).kind === ts.SyntaxKind.TrueKeyword
+    (p) => ts.isPropertyAssignment(p) && p.name.getText().replace(/['"]/g, "") === "passive" && unwrapExpr(ts, p.initializer).kind === ts.SyntaxKind.TrueKeyword
   )
 }
 
@@ -213,36 +228,57 @@ const inspectKeyframeObj = (
   obj: import("typescript").ObjectLiteralExpression,
   findings: CompositorFinding[],
   flagPaint: boolean,
-  metrics: CompositorMetrics
+  metrics: CompositorMetrics,
+  targets: AnimTargetCounter
 ): void => {
   for (const prop of obj.properties) {
     if (!ts.isPropertyAssignment(prop)) continue
     const rawName = prop.name.getText(sf).replace(/['"]/g, "")
-    recordTierFinding(classifyCompositorProperty(rawName), rawName, file, lineOf(ts, sf, prop), "WAAPI animate()", flagPaint, metrics, findings)
+    recordTierFinding(classifyCompositorProperty(rawName), rawName, file, lineOf(sf, prop), "WAAPI animate()", flagPaint, metrics, targets, findings)
   }
 }
 
-const inspectRafBody = (ts: TsModule, sf: TsSourceFile, file: string, body: TsNode, findings: CompositorFinding[], flagPaint: boolean, metrics: CompositorMetrics): void => {
+const inspectRafBody = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  file: string,
+  body: TsNode,
+  findings: CompositorFinding[],
+  flagPaint: boolean,
+  metrics: CompositorMetrics,
+  targets: AnimTargetCounter
+): void => {
   const visit = (n: TsNode): void => {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      const left = unwrap(ts, n.left)
-      if (ts.isPropertyAccessExpression(left) && ts.isPropertyAccessExpression(unwrap(ts, left.expression))) {
-        const inner = unwrap(ts, left.expression) as import("typescript").PropertyAccessExpression
+      const left = unwrapExpr(ts, n.left)
+      if (ts.isPropertyAccessExpression(left) && ts.isPropertyAccessExpression(unwrapExpr(ts, left.expression))) {
+        const inner = unwrapExpr(ts, left.expression) as import("typescript").PropertyAccessExpression
         if (inner.name.text === "style")
-          recordTierFinding(classifyCompositorProperty(left.name.text), `style.${left.name.text}`, file, lineOf(ts, sf, n), "requestAnimationFrame", flagPaint, metrics, findings)
+          recordTierFinding(
+            classifyCompositorProperty(left.name.text),
+            `style.${left.name.text}`,
+            file,
+            lineOf(sf, n),
+            "requestAnimationFrame",
+            flagPaint,
+            metrics,
+            targets,
+            findings
+          )
       }
     }
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setProperty") {
-      const recv = unwrap(ts, n.expression.expression)
+      const recv = unwrapExpr(ts, n.expression.expression)
       if (ts.isPropertyAccessExpression(recv) && recv.name.text === "style" && n.arguments[0] && ts.isStringLiteral(n.arguments[0])) {
         recordTierFinding(
           classifyCompositorProperty(n.arguments[0].text),
           `style.${n.arguments[0].text}`,
           file,
-          lineOf(ts, sf, n),
+          lineOf(sf, n),
           "requestAnimationFrame",
           flagPaint,
           metrics,
+          targets,
           findings
         )
       }
@@ -252,24 +288,38 @@ const inspectRafBody = (ts: TsModule, sf: TsSourceFile, file: string, body: TsNo
   visit(body)
 }
 
-const analyzeTsAst = (ts: TsModule, sf: TsSourceFile, file: string, findings: CompositorFinding[], flagPaint: boolean, metrics: CompositorMetrics): void => {
+const analyzeTsAst = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  file: string,
+  findings: CompositorFinding[],
+  flagPaint: boolean,
+  metrics: CompositorMetrics,
+  targets: AnimTargetCounter
+): void => {
   const fnBodies = new Map<string, TsNode>()
+  const visualViewportVars = new Set<string>(/\bvisualViewport\b/.test(sf.text) ? ["vv"] : [])
   const indexFns = (n: TsNode): void => {
     if (ts.isFunctionDeclaration(n) && n.name && n.body) fnBodies.set(n.name.text, n.body)
-    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer)))
-      fnBodies.set(n.name.text, n.initializer.body)
+    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      if (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer)) fnBodies.set(n.name.text, n.initializer.body)
+      if (/visualViewport\b/.test(n.initializer.getText(sf))) visualViewportVars.add(n.name.text)
+    }
     ts.forEachChild(n, indexFns)
   }
   indexFns(sf)
 
   const checkScrollListener = (node: import("typescript").CallExpression): void => {
     if (!node.arguments[0]) return
-    const evArg = unwrap(ts, node.arguments[0])
+    const recvText = ts.isPropertyAccessExpression(node.expression) ? unwrapExpr(ts, node.expression.expression).getText(sf) : ""
+    if (/visualViewport\b/.test(recvText) || visualViewportVars.has(recvText)) return
+    const evArg = unwrapExpr(ts, node.arguments[0])
     if (!(ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) || !SCROLL_EVENTS.has(evArg.text)) return
     metrics.hasAnimCue = true
+    targets.count += 1
     if (isPassiveTrue(ts, node.arguments[2])) return
     const handlerArg = node.arguments[1]
-    const handlerBody = handlerArg && ts.isIdentifier(unwrap(ts, handlerArg)) ? fnBodies.get((unwrap(ts, handlerArg) as import("typescript").Identifier).text) : handlerArg
+    const handlerBody = handlerArg && ts.isIdentifier(unwrapExpr(ts, handlerArg)) ? fnBodies.get((unwrapExpr(ts, handlerArg) as import("typescript").Identifier).text) : handlerArg
     const prevents = handlerBody !== undefined && bodyCallsPreventDefault(ts, handlerBody)
     const chartRes = makeScrollChart(evArg.text, false, prevents)
     if (chartRes.violated) {
@@ -277,7 +327,7 @@ const analyzeTsAst = (ts: TsModule, sf: TsSourceFile, file: string, findings: Co
         code: prevents ? "scroll-blocking-prevent-default" : "non-passive-scroll-listener",
         severity: prevents ? "warning" : "error",
         file,
-        line: lineOf(ts, sf, node),
+        line: lineOf(sf, node),
         property: evArg.text,
         message: prevents
           ? `Listener for "${evArg.text}" calls preventDefault() without { passive: true }, blocking compositor scrolling.`
@@ -291,25 +341,28 @@ const analyzeTsAst = (ts: TsModule, sf: TsSourceFile, file: string, findings: Co
   const visit = (node: TsNode, inListLoop: boolean): void => {
     let nextInList = inListLoop
     if (ts.isCallExpression(node)) {
-      const callee = unwrap(ts, node.expression)
+      const callee = unwrapExpr(ts, node.expression)
       if (ts.isPropertyAccessExpression(callee)) {
         const m = callee.name.text
         if (m === "map" || m === "flatMap" || m === "forEach") nextInList = true
         if (m === "animate" && node.arguments[0]) {
-          const kf = unwrap(ts, node.arguments[0])
+          const kf = unwrapExpr(ts, node.arguments[0])
           if (ts.isArrayLiteralExpression(kf))
             for (const item of kf.elements)
-              if (ts.isObjectLiteralExpression(unwrap(ts, item)))
-                inspectKeyframeObj(ts, sf, file, unwrap(ts, item) as import("typescript").ObjectLiteralExpression, findings, flagPaint, metrics)
-              else if (ts.isObjectLiteralExpression(kf)) inspectKeyframeObj(ts, sf, file, kf, findings, flagPaint, metrics)
+              if (ts.isObjectLiteralExpression(unwrapExpr(ts, item)))
+                inspectKeyframeObj(ts, sf, file, unwrapExpr(ts, item) as import("typescript").ObjectLiteralExpression, findings, flagPaint, metrics, targets)
+              else if (ts.isObjectLiteralExpression(kf)) inspectKeyframeObj(ts, sf, file, kf, findings, flagPaint, metrics, targets)
         }
         if (m === "addEventListener") checkScrollListener(node)
       }
       const isRaf = (ts.isIdentifier(callee) && callee.text === "requestAnimationFrame") || (ts.isPropertyAccessExpression(callee) && callee.name.text === "requestAnimationFrame")
       if (isRaf && node.arguments[0]) {
         const cb = node.arguments[0]
-        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) inspectRafBody(ts, sf, file, cb.body, findings, flagPaint, metrics)
-        else if (ts.isIdentifier(cb) && fnBodies.get(cb.text)) inspectRafBody(ts, sf, file, fnBodies.get(cb.text)!, findings, flagPaint, metrics)
+        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) inspectRafBody(ts, sf, file, cb.body, findings, flagPaint, metrics, targets)
+        else if (ts.isIdentifier(cb)) {
+          const fnBody = fnBodies.get(cb.text)
+          if (fnBody !== undefined) inspectRafBody(ts, sf, file, fnBody, findings, flagPaint, metrics, targets)
+        }
       }
     }
     if (inListLoop && ts.isPropertyAssignment(node)) {
@@ -317,12 +370,13 @@ const analyzeTsAst = (ts: TsModule, sf: TsSourceFile, file: string, findings: Co
       const valText = node.initializer.getText(sf)
       if ((k === "willChange" && /transform|opacity|filter|all/i.test(valText)) || (k === "transform" && /translateZ\s*\(\s*0|translate3d\s*\(/i.test(valText))) {
         metrics.hasAnimCue = true
+        targets.count += 1
         metrics.listGpu += 1
         findings.push({
           code: "gpu-layer-explosion",
           severity: "error",
           file,
-          line: lineOf(ts, sf, node),
+          line: lineOf(sf, node),
           property: k,
           message: `Repeated list item promotes GPU layer via "${k}: ${valText.slice(0, 48)}", causing GPU layer explosion on large lists.`,
           level: "smt-proved",
@@ -331,9 +385,11 @@ const analyzeTsAst = (ts: TsModule, sf: TsSourceFile, file: string, findings: Co
     }
     if (
       (ts.isNoSubstitutionTemplateLiteral(node) || ts.isStringLiteral(node)) &&
-      /@keyframes\b|\btransition(?:-property)?\s*:|\bwill-change\s*:|translateZ\s*\(/i.test(node.text)
+      !node.text.includes("`") &&
+      /\{[^{}]*:\s*[^;{}]+\s*;?/.test(node.text) &&
+      /@keyframes\s+[\w-]+\s*\{|\btransition(?:-property)?\s*:|\bwill-change\s*:|translateZ\s*\(/i.test(node.text)
     ) {
-      analyzeCssText(node.text, file, lineOf(ts, sf, node), findings, flagPaint, metrics)
+      analyzeCssText(node.text, file, lineOf(sf, node), findings, flagPaint, metrics, targets)
     }
     ts.forEachChild(node, (child) => visit(child, nextInList))
   }
@@ -345,16 +401,25 @@ export const analyzeCompositorAnimations = async (source: string, fileName = "mo
   let findings: CompositorFinding[] = []
   const flagPaint = opts.flagPaintAnimations ?? true
   const metrics: CompositorMetrics = { layoutProps: 0, paintProps: 0, universalGpu: 0, listGpu: 0, hasAnimCue: false }
+  const targets: AnimTargetCounter = { count: 0 }
   if (fileName.endsWith(".css")) {
-    analyzeCssText(source, fileName, 1, findings, flagPaint, metrics)
+    analyzeCssText(source, fileName, 1, findings, flagPaint, metrics, targets)
   } else {
     const ts = await loadTypeScript()
     if (ts !== undefined) {
-      const kind = fileName.endsWith(".tsx") || fileName.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-      const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, kind)
-      analyzeTsAst(ts, sf, fileName, findings, flagPaint, metrics)
+      const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
+      analyzeTsAst(ts, sf, fileName, findings, flagPaint, metrics, targets)
     }
   }
+  const dedupedFindings: CompositorFinding[] = []
+  const seenFindingKeys = new Set<string>()
+  for (const f of findings) {
+    const key = `${f.file}:${f.line}:${f.property}:${f.code}`
+    if (seenFindingKeys.has(key)) continue
+    seenFindingKeys.add(key)
+    dedupedFindings.push(f)
+  }
+  findings = dedupedFindings
   let proofLevel: ProofLevel = findings.some((f) => f.level === "model-checked") ? "model-checked" : "static-ir-proved"
   const receipts: EngineReceipt[] = []
   let smtQuery: string | undefined
@@ -382,6 +447,7 @@ export const analyzeCompositorAnimations = async (source: string, fileName = "mo
     ok: findings.every((f) => f.severity !== "error"),
     file: fileName,
     proofLevel,
+    animTargetsChecked: targets.count,
     findings,
     receipts,
     ...(smtQuery !== undefined ? { smtQuery } : {}),

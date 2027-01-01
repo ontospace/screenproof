@@ -1,6 +1,7 @@
 // Auto-extracts FocusGraph models from dialog/modal/tabIndex/Escape cues in TSX ASTs.
 import type { FocusEdge, FocusGraph, FocusNode } from "../check/focus/types"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
+import { findEnclosingFunction } from "./ast-helpers"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -107,17 +108,6 @@ interface ChildControl {
   readonly focusable: boolean
 }
 
-const findEnclosingFn = (ts: TsModule, node: TsNode, sf: TsSourceFile): TsNode => {
-  let cur: TsNode | undefined = node.parent
-  while (cur !== undefined) {
-    if (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur) || ts.isArrowFunction(cur) || ts.isMethodDeclaration(cur)) {
-      return cur
-    }
-    cur = cur.parent
-  }
-  return sf
-}
-
 /** Extract `FocusGraph` models from `<dialog>`, `role="dialog"`, `aria-modal="true"`, and modal components in TSX AST. */
 export const extractFocusGraphs = async (options: ExtractFocusOptions): Promise<readonly ExtractedFocusGraph[]> => {
   const ts = await loadTypeScript(options.ts)
@@ -135,7 +125,7 @@ export const extractFocusGraphs = async (options: ExtractFocusOptions): Promise<
     const modalId = `modal:${rawId.replaceAll(/[^A-Za-z0-9_-]+/g, "_")}`
     const openerId = `trigger:${modalId}`
     const isNativeDialog = tag === "dialog"
-    const scope = findEnclosingFn(ts, modalNode, sf)
+    const scope = findEnclosingFunction(ts, modalNode, sf)
 
     let hasEscapeHandler =
       getAttr(ts, attrs, "onCancel") !== undefined ||
@@ -208,12 +198,14 @@ export const extractFocusGraphs = async (options: ExtractFocusOptions): Promise<
     if (firstFocusable !== undefined) {
       edges.push({ from: openerId, to: firstFocusable.id, kind: "open" })
       const focusables = controls.filter((c) => c.focusable)
-      for (let i = 0; i < focusables.length; i += 1) {
-        const cur = focusables[i]!
-        const next = focusables[(i + 1) % focusables.length]!
-        if (focusables.length > 1) edges.push({ from: cur.id, to: next.id, kind: "tab" })
-        if (hasEscapeHandler) edges.push({ from: cur.id, to: openerId, kind: "escape" })
-        if (cur.isCloseControl && hasCloseControl) edges.push({ from: cur.id, to: openerId, kind: "close" })
+      if (focusables.length > 0) {
+        for (let i = 0; i < focusables.length; i += 1) {
+          const cur = focusables[i]!
+          const next = focusables[(i + 1) % focusables.length]!
+          if (focusables.length > 1) edges.push({ from: cur.id, to: next.id, kind: "tab" })
+          if (hasEscapeHandler) edges.push({ from: cur.id, to: openerId, kind: "escape" })
+          if (cur.isCloseControl && hasCloseControl) edges.push({ from: cur.id, to: openerId, kind: "close" })
+        }
       }
     }
 

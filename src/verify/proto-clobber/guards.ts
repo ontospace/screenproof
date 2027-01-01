@@ -131,16 +131,23 @@ export const collectAllExcludedKeysFromCond = (
       }
       return
     }
-    if (neg && ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+    if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
       const method = expr.expression.name.text
       const arg0 = expr.arguments[0]
       if ((method === "includes" || method === "has") && arg0 !== undefined) {
         const recv = expr.expression.expression
         const vals = ts.isIdentifier(recv) ? constSets.get(recv.text) : extractStringSetValues(ts, recv)
         if (vals !== undefined && vals.size > 0) {
-          const key = getExprKeyText(ts, sf, arg0)
-          acc ??= new Map()
-          for (const k of vals) addToMapSet(acc, key, k)
+          const key = getExprKeyText(ts, sf, arg0),
+            bareKey = key.replace(/!$/, "")
+          const addKeys = neg ? vals : !vals.has("__proto__") && !vals.has("constructor") && !vals.has("prototype") ? DANGEROUS_KEYS : undefined
+          if (addKeys !== undefined) {
+            acc ??= new Map()
+            for (const k of addKeys) {
+              addToMapSet(acc, key, k)
+              if (bareKey !== key) addToMapSet(acc, bareKey, k)
+            }
+          }
         }
       }
     }
@@ -469,7 +476,7 @@ export const extractBypassKeyFromModel = (model: string | undefined): string | u
 const buildGuardZ3Opts = (opts: { readonly cache?: VcCache; readonly z3Path?: string; readonly smtTimeoutMs?: number }) => ({
   logic: "ALL",
   ruleId: "core/proto-clobber/guard",
-  timeoutMs: opts.smtTimeoutMs ?? 3000,
+  ...(opts.smtTimeoutMs !== undefined ? { timeoutMs: opts.smtTimeoutMs } : {}),
   ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
   ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
 })

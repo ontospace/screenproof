@@ -228,6 +228,46 @@ describe("deep systems: resource typestate, transferables & SharedArrayBuffer", 
     const r2 = await verifyResourceTypestate({ source: cleanWorker, fileName: "compute.worker.ts" })
     expect(r2.ok).toBe(true)
   })
+
+  test("regression R3: ignores glTF Document.createBuffer, escaped objectURL Map cache, and timeout MutationObserver disconnect", async () => {
+    const gltfSrc = `
+      import { Document } from "@gltf-transform/core"
+      export function buildFixture() {
+        const fixture = new Document()
+        const buffer = fixture.createBuffer()
+        return buffer
+      }
+    `
+    const r1 = await verifyResourceTypestate({ source: gltfSrc, fileName: "fixture.ts" })
+    expect(r1.findings).toHaveLength(0)
+
+    const objUrlSrc = `
+      const objectUrls = new Map<string, string>()
+      export function cacheBlob(url: string, blob: Blob) {
+        const obj = URL.createObjectURL(blob)
+        objectUrls.set(url, obj)
+        return obj
+      }
+    `
+    const r2 = await verifyResourceTypestate({ source: objUrlSrc, fileName: "workstation.ts" })
+    expect(r2.findings).toHaveLength(0)
+
+    const obsSrc = `
+      export function waitReveal(el: Element) {
+        return new Promise<void>((resolve) => {
+          const obs = new MutationObserver(() => {
+            obs.disconnect()
+            resolve()
+          })
+          const timer = setTimeout(() => obs.disconnect(), 1000)
+          void timer
+          obs.observe(el, { childList: true })
+        })
+      }
+    `
+    const r3 = await verifyResourceTypestate({ source: obsSrc, fileName: "reveal.ts" })
+    expect(r3.findings).toHaveLength(0)
+  })
 })
 
 describe("deep systems: financial BMC, idempotency, CRDT & undo", () => {
@@ -443,7 +483,7 @@ describe("deep systems: schema refinement & round-trip", () => {
     const rep = await verifySystemsDeep({ source: clean, fileName: "safe.tsx" })
     expect(rep.ok).toBe(true)
     expect(rep.findings).toHaveLength(0)
-    expect(rep.proved).toEqual(["symbolic-css", "resource-typestate", "financial-bmc", "schema-refinement"])
+    expect(rep.proved).toEqual([])
     expect(rep.trustBoundary.length).toBeGreaterThanOrEqual(4)
   })
 

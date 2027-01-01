@@ -1,6 +1,7 @@
 // Lowers React tree CFG/IR facts into Bayleaf Dafny kernel modules and Z3 SMT-LIB2 obligations.
 import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
 import { proveAgainstFrameworkKernel, type ComposeKernelResult, type KernelId } from "../../kernel-compose"
+import { emitTransitionCfgMethod, type TransitionBranchSpec } from "../../symbolic-reactive"
 import { runZ3Smt2, type SmtRunResult } from "../../smt"
 import type { ReactTreeCheckResult, ReactTreeDeepFinding, ReactTreeDeepOptions } from "./index"
 
@@ -174,7 +175,7 @@ export const runKernelObligations = async (
     userModuleSource,
     fileName,
     ruleId: `screenproof/react-kernel/${kernelId}/${userModuleName}`,
-    timeoutMs: opts.timeoutMs ?? 8_000,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ...optFields(opts),
   })
 
@@ -198,8 +199,8 @@ export const emitStoreFn = (spec: StoreFnSpec): string => {
 }
 
 export const emitSnapLemma = (spec: SnapSpec): string => {
-  const expr = (n: string) => (spec.freshAlloc ? `ReadUnstableSnapshot(s, ${n})` : "ReadStableSnapshot(s)")
-  return `  lemma ${spec.id}(s: Store, n1: nat, n2: nat)\n    requires n1 != n2\n    ensures ${expr("n1")} == ${expr("n2")}\n  {}`
+  const post = spec.freshAlloc ? "ReadUnstableSnapshot(s, n1) == ReadUnstableSnapshot(s, n2)" : "ReadStableSnapshot(s) == s.cachedToken"
+  return `  lemma ${spec.id}(s: Store, n1: nat, n2: nat)\n    requires n1 != n2\n    ensures ${post}\n  {}`
 }
 
 export const emitSubLemma = (spec: SubSpec): string => {
@@ -235,23 +236,29 @@ export const emitFenceLemma = (spec: CommitFenceSpec): string => {
 }
 
 const armReturnExpr = (arm: ReducerArmSpec): string => {
-  if (arm.mutatesInPlace && arm.returnsSameRef) return "prev"
-  return arm.changesState ? "Ref(id + 1)" : "prev"
+  if (arm.mutatesInPlace && arm.returnsSameRef) return "s"
+  return arm.changesState ? "Ref(s.id + 1)" : "s"
 }
 
 export const emitReducer = (spec: ReducerSpec): string => {
   const arms = spec.arms.length > 0 ? spec.arms : [{ label: "default", changesState: false, returnsSameRef: true, mutatesInPlace: false }]
-  const body = arms.map((a, i) => (i === arms.length - 1 ? armReturnExpr(a) : `if arm == ${i} then ${armReturnExpr(a)} else `)).join("")
-  const changeCond = arms.map((a, i) => (a.changesState ? `arm == ${i}` : "")).filter(Boolean)
-  const req = changeCond.length > 0 ? `(${changeCond.join(" || ")})` : "arm == 999"
+  const body = arms.map((a, i) => (i === arms.length - 1 ? armReturnExpr(a) : `if branch == ${i} then ${armReturnExpr(a)} else `)).join("")
+  const changeCond = arms.map((a, i) => (a.changesState ? `branch == ${i}` : "")).filter(Boolean)
+  const applyFn = [`  function ApplyReducer_${spec.id}(branch: nat, s: Value): Value`, `    requires s.Ref?`, `  { ${body} }`]
   if (changeCond.length === 0) {
-    return `  lemma ${spec.id}(id: nat)\n    ensures ShouldBailout(Ref(id), Ref(id))\n  {}`
+    return [
+      ...applyFn,
+      `  lemma ${spec.id}(branch: nat, s: Value)`,
+      `    requires s.Ref? && branch < ${arms.length}`,
+      `    ensures ShouldBailout(s, ApplyReducer_${spec.id}(branch, s))`,
+      `  {}`,
+    ].join("\n")
   }
   return [
-    `  function Arm_${spec.id}(id: nat, prev: Value, arm: nat): Value { ${body} }`,
-    `  lemma ${spec.id}(id: nat, arm: nat)`,
-    `    requires arm < ${arms.length} && ${req}`,
-    `    ensures !ShouldBailout(Ref(id), Arm_${spec.id}(id, Ref(id), arm))`,
+    ...applyFn,
+    `  lemma ${spec.id}(branch: nat, s: Value)`,
+    `    requires s.Ref? && branch < ${arms.length} && (${changeCond.join(" || ")})`,
+    `    ensures !ShouldBailout(s, ApplyReducer_${spec.id}(branch, s))`,
     `  {}`,
   ].join("\n")
 }
@@ -314,7 +321,7 @@ const pickMemoLowered = (spec: MemoCompSpec): MemoComparatorAst | undefined => {
 const memoSmtOpts = (lowered: MemoComparatorAst | undefined, ruleId: string, opts: ReactTreeDeepOptions) => ({
   logic: lowered?.logic ?? "QF_LIA",
   ruleId,
-  timeoutMs: opts.timeoutMs ?? 3_000,
+  ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
   ...optFields(opts),
 })
 /** Verify a `React.memo` comparator's reflexivity, symmetry, transitivity, and null-safety with Z3. */
@@ -325,24 +332,10 @@ export const checkMemoComparatorZ3 = async (spec: MemoCompSpec, ruleId: string, 
   return runZ3Smt2(smt2, memoSmtOpts(lowered, ruleId, opts))
 }
 
-const unrollTransExpr = (steps: readonly LoweredAsyncStep[]): string => {
-  const lets: string[] = ["var s0 := true;"]
-  const checks: string[] = []
-  steps.forEach((step, i) => {
-    if (step === "SyncWrite") checks.push(`StepPriority(s${i}, SyncWrite) == Transition`)
-    lets.push(`var s${i + 1} := StepScope(s${i}, ${step});`)
-  })
-  return `${lets.join(" ")} ${checks.length > 0 ? checks.join(" && ") : "true"}`
-}
+export const emitTransitionCfg = (id: string, subject: string, branches: readonly TransitionBranchSpec[]): string => emitTransitionCfgMethod({ id, subject, branches })
 
-export const emitTransPath = (spec: TransitionPathSpec): string => {
-  const hasPostAwaitBare = spec.steps.some((st, i) => st === "SyncWrite" && spec.steps.slice(0, i).includes("AwaitBoundary"))
-  if (hasPostAwaitBare) {
-    return [`  lemma ${spec.id}()`, `    ensures ${unrollTransExpr(spec.steps)}`, `  {}`].join("\n")
-  }
-  const seq = `[${spec.steps.join(", ")}]`
-  return [`  lemma ${spec.id}()`, `    ensures AllRewrappedStayTransition(${seq}, true)`, `  { PostAwaitRewrappedAlwaysTransition(${seq}, true); }`].join("\n")
-}
+export const emitTransPath = (spec: TransitionPathSpec): string =>
+  emitTransitionCfgMethod({ id: spec.id, subject: spec.id, branches: [{ label: "async body", steps: spec.steps }] })
 
 export const emitOptimistic = (spec: OptimisticSpec): string => {
   if (spec.mode === "id-update") {
@@ -420,7 +413,7 @@ export const checkKeyInjectivityZ3 = async (keys: readonly KeyCheckSpec[], ruleI
     "(check-sat)",
     "(get-model)",
   ].join("\n")
-  return runZ3Smt2(smt2, { logic: "QF_LIA", ruleId, timeoutMs: opts.timeoutMs ?? 3_000, ...optFields(opts) })
+  return runZ3Smt2(smt2, { logic: "QF_LIA", ruleId, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...optFields(opts) })
 }
 
 export const isKernelActive = (res: ComposeKernelResult): boolean => res.status === "proved" || res.status === "refuted"
@@ -428,15 +421,15 @@ export const isSmtActive = (res: SmtRunResult): boolean => res.status === "unsat
 export const maybePushReceipt = (out: EngineReceipt[], receipt: EngineReceipt | undefined): void => {
   if (receipt !== undefined) out.push(receipt)
 }
-export const markAllSmt = (findings: ReactTreeDeepFinding[]): ReactTreeDeepFinding[] => findings.map((f) => ({ ...f, level: "smt-proved" as const }))
+export const markAllSmt = (findings: ReactTreeDeepFinding[]): ReactTreeDeepFinding[] => findings.map((f) => ({ ...f, level: "static-ir-proved" as const }))
 
 export const upgradeResultWithReceipts = (
   findings: readonly ReactTreeDeepFinding[],
   proved: readonly ReceiptClaim[],
   receipts: readonly EngineReceipt[],
-  hasFormal: boolean
+  hasRealSmt: boolean
 ): ReactTreeCheckResult => {
-  const level: ProofLevel = hasFormal ? "smt-proved" : "static-ir-proved"
+  const level: ProofLevel = hasRealSmt ? "smt-proved" : "static-ir-proved"
   return {
     ok: !findings.some((f) => f.severity === "error"),
     proofLevel: level,

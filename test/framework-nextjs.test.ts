@@ -92,6 +92,149 @@ describe("Next.js Server framework plugin", () => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
+  test("regression: no-op auth stub and unchecked auth() are flagged, while unlisted structural guard is proved safe", async () => {
+    const noopStub = [
+      '"use server"',
+      "async function auth() {}",
+      "export async function deleteWithStub(id: string) {",
+      "  await auth()",
+      "  await db.user.delete({ where: { id } })",
+      "}",
+      "export async function deleteWithCheckedStub(id: string) {",
+      "  const s = await auth()",
+      "  if (!s) throw new Error('no')",
+      "  await db.user.delete({ where: { id } })",
+      "}",
+    ].join("\n")
+    const stubObs = extractNextjsObligations(ts, undefined, "app/stub.ts", noopStub).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    expect(stubObs.length).toBe(2)
+    expect(stubObs.every((o) => !o.safe)).toBe(true)
+
+    const unchecked = [
+      '"use server"',
+      "export async function deleteUnchecked(id: string) {",
+      "  await auth()",
+      "  await db.user.delete({ where: { id } })",
+      "}",
+      "export async function deleteUncheckedBound(id: string) {",
+      "  const session = await getSession()",
+      "  await db.user.delete({ where: { id } })",
+      "  return session",
+      "}",
+    ].join("\n")
+    const uncheckedObs = extractNextjsObligations(ts, undefined, "app/unchecked.ts", unchecked).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    expect(uncheckedObs.length).toBe(2)
+    expect(uncheckedObs.every((o) => !o.safe)).toBe(true)
+
+    const structural = [
+      '"use server"',
+      "export async function adminAction(id: string) {",
+      "  const who = await loadPrincipal()",
+      "  if (who === null || !who.admin) throw new Error('forbidden')",
+      "  await db.user.delete({ where: { id } })",
+      "}",
+      "export async function configuredAction(id: string) {",
+      "  await verifyOrgCaller()",
+      "  await db.user.delete({ where: { id } })",
+      "}",
+    ].join("\n")
+    const structuralObs = extractNextjsObligations(ts, undefined, "app/structural.ts", structural, undefined, { authFunctions: ["verifyOrgCaller"] }).filter(
+      (o) => o.ruleId === "nextjs/server-action-auth"
+    )
+    expect(structuralObs.length).toBe(2)
+    expect(structuralObs.every((o) => o.safe)).toBe(true)
+
+    const out = await nextjsFrameworkPlugin.verify({
+      codeFiles: [
+        { path: "app/stub.ts", code: noopStub },
+        { path: "app/unchecked.ts", code: unchecked },
+        { path: "app/structural.ts", code: structural },
+      ],
+      tsxFiles: [],
+      allProjectPaths: ["app/stub.ts", "app/unchecked.ts", "app/structural.ts"],
+      options: { authFunctions: ["verifyOrgCaller"] },
+      timeoutMs: 15_000,
+    })
+    expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth").length).toBe(4)
+    expect(out.proved.filter((p) => p.subject === "nextjs/server-action-auth").length).toBe(2)
+    expect(out.proved.find((p) => p.subject === "nextjs/server-action-auth")?.level).toBe("smt-proved")
+  }, 45_000)
+
+  test("regression: ambient declare function guards pass while swallowed/no-exit/wrong/inverted/noop/input-parser guards fail", async () => {
+    const safeAmbient = [
+      '"use server"',
+      "declare function loadPrincipal(): Promise<{ id: string; admin: boolean } | null>",
+      "export async function refundSimple(id: string) {",
+      "  const who = await loadPrincipal()",
+      '  if (!who) throw new Error("forbidden")',
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function refundAdmin(id: string) {",
+      "  const who = await loadPrincipal()",
+      '  if (who === null || !who.admin) throw new Error("forbidden")',
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function refundFinally(id: string) {",
+      "  try {",
+      "    const who = await loadPrincipal()",
+      '    if (!who) throw new Error("forbidden")',
+      "  } finally {",
+      "    console.log('cleanup')",
+      "  }",
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+    ].join("\n")
+    const badCases = [
+      '"use server"',
+      "declare function getSession(): Promise<{ userId: string } | null>",
+      "declare function parseBody(): Promise<{ id: string } | null>",
+      "async function requireUser() { console.log('TODO: enforce') }",
+      "export async function noExit(id: string) {",
+      "  const session = await getSession()",
+      "  if (!session) console.warn('anon')",
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function swallowed(id: string) {",
+      "  try {",
+      "    const session = await getSession()",
+      '    if (!session) throw new Error("unauthorized")',
+      "  } catch {}",
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function wrongGuard(id: string) {",
+      "  const session = await getSession()",
+      '  if (!id) throw new Error("missing id")',
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function noopRequire(id: string) {",
+      "  await requireUser()",
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function inverted(id: string) {",
+      "  const session = await getSession()",
+      '  if (session) throw new Error("signed in")',
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+      "export async function inputParserGuard(id: string) {",
+      "  const body = await parseBody()",
+      '  if (!body) throw new Error("empty")',
+      '  await db.invoice.update({ where: { id }, data: { status: "refunded" } })',
+      "}",
+    ].join("\n")
+
+    const out = await nextjsFrameworkPlugin.verify({
+      codeFiles: [
+        { path: "app/safe-ambient.ts", code: safeAmbient },
+        { path: "app/bad-cases.ts", code: badCases },
+      ],
+      tsxFiles: [],
+      allProjectPaths: ["app/safe-ambient.ts", "app/bad-cases.ts"],
+      timeoutMs: 15_000,
+    })
+    expect(out.proved.filter((p) => p.subject === "nextjs/server-action-auth" && p.level === "smt-proved").length).toBe(3)
+    expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth" && f.level === "smt-proved").length).toBe(6)
+  }, 45_000)
+
   test("rule 2: cache-tenant-isolation flags unkeyed tenant/session reads and clears keyed/public caches", () => {
     const leakSource = readFileSync(TENANT_LEAK_PATH, "utf8")
     const leakObs = extractNextjsObligations(ts, undefined, "examples/nextjs/UncachedTenantLeak.ts", leakSource)
@@ -123,6 +266,17 @@ describe("Next.js Server framework plugin", () => {
     const safeObs = extractNextjsObligations(ts, undefined, "app/safe-cache.ts", safe)
     expect(safeObs.filter((o) => !o.safe)).toEqual([])
     expect(safeObs.filter((o) => o.safe).length).toBe(2)
+
+    const staticKeyLeak = [
+      'import { unstable_cache } from "next/cache"',
+      "export const getData = unstable_cache(async () => {",
+      "  const orgId = await getCurrentOrg()",
+      '  return fetch("https://example.com/" + orgId)',
+      '}, ["orgId"])',
+    ].join("\n")
+    const staticObs = extractNextjsObligations(ts, undefined, "app/static-key.ts", staticKeyLeak).filter((o) => o.ruleId === "nextjs/cache-tenant-isolation")
+    expect(staticObs.length).toBe(1)
+    expect(staticObs[0]?.safe).toBe(false)
   })
 
   test("rule 3: redirect-swallowed catches swallowed control-flow helpers and allows rethrow or outside-try", () => {
@@ -192,7 +346,7 @@ describe("Next.js Server framework plugin", () => {
       expect(out.coveredRuleIds.has(ruleId)).toBe(true)
       const finding = out.findings.find((f) => f.code === ruleId)
       expect(finding).toBeDefined()
-      expect(["smt-proved", "static-ir-proved"]).toContain(finding!.level ?? "")
+      expect(finding!.level).toBe("smt-proved")
       expect(finding?.message).not.toMatch(SOLVER_NOISE_RE)
       expect(finding?.counterexample ?? "").not.toMatch(SOLVER_NOISE_RE)
     }
@@ -252,15 +406,66 @@ describe("Next.js Server framework plugin", () => {
       expect(res.receipt).toBeDefined()
     }, 45_000)
 
-    test("nextjs/ServerKernel refutes mutant dropping tenant cache dimension check", async () => {
+    test("nextjs/ServerKernel refutes mutant dropping tenant cache key check", async () => {
       const source = readFileSync(KERNEL_PATH, "utf8")
-      const target = "case TenantScoped(t) => key.hasTenantDimension && key.keyTenantId == t"
-      const replacement = "case TenantScoped(t) => true"
+      const target = "forall k :: k in store && k.tenantKey.Some? ==> store[k].ownerTenant == k.tenantKey.value"
+      const replacement = "true"
       expect(source.split(target).length - 1).toBe(1)
       const mutated = source.replace(target, replacement)
       const res = await proveDafnyWithBayleaf(mutated, {
-        fileName: "NextjsServerKernel_mutant.dfy",
-        ruleId: "screenproof/framework-spec/nextjs/ServerKernel/mutant",
+        fileName: "NextjsServerKernel_mutant_cache.dfy",
+        ruleId: "screenproof/framework-spec/nextjs/ServerKernel/mutant-cache",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("nextjs/ServerKernel refutes mutant dropping CVE-2025-29927 bypass header guard", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "req.path in matcher.coveredPaths && !req.hasSubrequestBypassHeader"
+      const replacement = "req.path in matcher.coveredPaths"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "NextjsServerKernel_mutant_mw.dfy",
+        ruleId: "screenproof/framework-spec/nextjs/ServerKernel/mutant-mw",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("nextjs/ServerKernel refutes mutant allowing swallowing TryCatch to deliver signal", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "if rethrows then UnwindStackFrom(sig, frames[1..], depth + 1)\n          else Swallowed(sig, depth)"
+      const replacement = "UnwindStackFrom(sig, frames[1..], depth + 1)"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "NextjsServerKernel_mutant_unwind.dfy",
+        ruleId: "screenproof/framework-spec/nextjs/ServerKernel/mutant-unwind",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("nextjs/ServerKernel refutes mutant skipping session tenant check on mutation", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "else if sess.tenantId != row.ownerTenant then"
+      const replacement = "else if false then"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "NextjsServerKernel_mutant_tenant_write.dfy",
+        ruleId: "screenproof/framework-spec/nextjs/ServerKernel/mutant-tenant-write",
         backend: "native",
         bayleafPath: nativeBayleaf,
         timeoutMs: 30_000,

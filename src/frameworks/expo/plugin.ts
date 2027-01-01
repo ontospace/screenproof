@@ -1,27 +1,18 @@
 // Built-in Expo framework plugin wrapping NavigationLifecycle and OfflineSync Bayleaf kernel checks.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
+import { inScope, makePluginComposeOpts, pushKernelOutcome } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
-const toSev = (sev: string): ReceiptFinding["severity"] => (sev === "error" ? "error" : "warning")
-
-const pushOutcome = (
-  res: { readonly ok: boolean; readonly kernelId: string; readonly property: string; readonly diagnostic?: import("../../kernel/types").RuleDiagnostic },
-  findings: ReceiptFinding[],
-  proved: ReceiptClaim[]
-): void => {
-  if (res.ok) {
-    proved.push({ subject: res.kernelId, property: res.property, level: "smt-proved", detail: `Verified against ${res.kernelId}.` })
-    return
-  }
-  if (res.diagnostic === undefined) return
-  findings.push({
-    severity: toSev(res.diagnostic.severity),
-    code: res.diagnostic.ruleId,
-    location: res.diagnostic.location,
-    message: res.diagnostic.message,
-    level: res.diagnostic.proofLevel,
-  })
+const pushOutcome = (res: import("./compose").ExpoKernelComposeResult, findings: ReceiptFinding[], proved: ReceiptClaim[]): void => {
+  pushKernelOutcome(
+    {
+      ...res,
+      provedDetail: `Verified extracted Expo model against ${res.kernelId} via Bayleaf.`,
+      checkedDetail: `Checked extracted Expo metadata against ${res.kernelId} specification.`,
+    },
+    findings,
+    proved
+  )
 }
 
 const EXPO_SYNC_CUE_RE = /\buseMutation\b|\bonMutate\b|\bofflineQueue\b|\bmutationQueue\b/i
@@ -36,12 +27,6 @@ const hasExpoCue = (ctx: FrameworkVerifyContext): boolean => {
   return ctx.codeFiles.some((f) => inScope(f.path, ctx.onlyFiles) && EXPO_SYNC_CUE_RE.test(f.code))
 }
 
-const makeExpoOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").ExpoComposeOptions => ({
-  cache,
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-})
-
 const runExpoNav = async (
   expoRoutes: readonly string[],
   scoped: readonly import("../types").FrameworkSourceFile[],
@@ -51,9 +36,10 @@ const runExpoNav = async (
   coveredRuleIds: Set<string>
 ): Promise<void> => {
   if (expoRoutes.length === 0) return
-  const { extractExpoDeepLinks, verifyExpoNavigationWithBayleaf } = await import("./compose")
+  const { extractExpoDeepLinks, extractExpoNavActions, verifyExpoNavigationWithBayleaf } = await import("./compose")
   const deepLinks = scoped.flatMap((f) => extractExpoDeepLinks(f.code, 1))
-  pushOutcome(await verifyExpoNavigationWithBayleaf({ name: "expo-router", knownRoutes: expoRoutes, tabCount: 1, deepLinks }, composeOpts), findings, proved)
+  const actions = scoped.flatMap((f) => extractExpoNavActions(f.code))
+  pushOutcome(await verifyExpoNavigationWithBayleaf({ name: "expo-router", knownRoutes: expoRoutes, tabCount: 1, deepLinks, actions }, composeOpts), findings, proved)
   coveredRuleIds.add("expo/navigation")
 }
 
@@ -63,7 +49,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
   const coveredRuleIds = new Set<string>()
-  const composeOpts = makeExpoOpts(ctx, ctx.cache ?? createVcCache())
+  const composeOpts = makePluginComposeOpts(ctx, ctx.cache ?? createVcCache())
   const scoped = ctx.codeFiles.filter((f) => inScope(f.path, ctx.onlyFiles))
   const expoRoutes = (ctx.extractedRoutes ?? []).filter((r) => r.source === "expo-router").map((r) => r.pattern)
   await runExpoNav(expoRoutes, scoped, composeOpts, findings, proved, coveredRuleIds)

@@ -71,16 +71,53 @@ module TsPrelude {
     if x >= 0.0 then x.Floor else -((-x).Floor)
   }
 
+  function MathRound(x: real): int
+  {
+    (x + 0.5).Floor
+  }
+
+  function MathSign(x: int): int
+    ensures MathSign(x) == -1 || MathSign(x) == 0 || MathSign(x) == 1
+  {
+    if x > 0 then 1 else if x < 0 then -1 else 0
+  }
+
+  function MathSignReal(x: real): int
+    ensures MathSignReal(x) == -1 || MathSignReal(x) == 0 || MathSignReal(x) == 1
+  {
+    if x > 0.0 then 1 else if x < 0.0 then -1 else 0
+  }
+
+  function IntPow(base: int, exp: int): int
+    requires exp >= 0
+    decreases exp
+  {
+    if exp == 0 then 1 else base * IntPow(base, exp - 1)
+  }
+
+  function JsIntDiv(a: int, b: int): int
+    requires b != 0
+  {
+    var q := (if a < 0 then -a else a) / (if b < 0 then -b else b);
+    if (a < 0) != (b < 0) then -q else q
+  }
+
+  function JsMod(a: int, b: int): int
+    requires b != 0
+  {
+    a - JsIntDiv(a, b) * b
+  }
+
   function SafeDiv(a: int, b: int): int
     requires b != 0
   {
-    a / b
+    JsIntDiv(a, b)
   }
 
   function SafeMod(a: int, b: int): int
     requires b != 0
   {
-    a % b
+    JsMod(a, b)
   }
 
   // Sequence / Array helpers matching JS semantics
@@ -128,10 +165,26 @@ module TsPrelude {
     x in s
   }
 
+  function MapGet<K, V>(m: map<K, V>, k: K): Option<V>
+    ensures (k in m) ==> MapGet(m, k) == Some(m[k])
+    ensures (k !in m) ==> MapGet(m, k) == None
+  {
+    if k in m then Some(m[k]) else None
+  }
+
+  function SeqReverse<T>(s: seq<T>): seq<T>
+    ensures |SeqReverse(s)| == |s|
+    ensures forall i :: 0 <= i < |s| ==> SeqReverse(s)[i] == s[|s| - 1 - i]
+    decreases |s|
+  {
+    if |s| == 0 then [] else SeqReverse(s[1..]) + [s[0]]
+  }
+
   function SeqIndexOfFrom<T(==)>(s: seq<T>, x: T, from: nat): int
     requires from <= |s|
     ensures SeqIndexOfFrom(s, x, from) == -1 || (from <= SeqIndexOfFrom(s, x, from) && SeqIndexOfFrom(s, x, from) < |s|)
     ensures SeqIndexOfFrom(s, x, from) >= 0 ==> s[SeqIndexOfFrom(s, x, from)] == x
+    ensures SeqIndexOfFrom(s, x, from) == -1 ==> !(x in s[from..])
     decreases |s| - from
   {
     if from == |s| then -1
@@ -142,8 +195,18 @@ module TsPrelude {
   function SeqIndexOf<T(==)>(s: seq<T>, x: T): int
     ensures SeqIndexOf(s, x) == -1 || (0 <= SeqIndexOf(s, x) && SeqIndexOf(s, x) < |s|)
     ensures SeqIndexOf(s, x) >= 0 ==> s[SeqIndexOf(s, x)] == x
+    ensures SeqIndexOf(s, x) == -1 ==> !(x in s)
   {
+    assert s[0..] == s;
     SeqIndexOfFrom(s, x, 0)
+  }
+
+  function SeqIndexOfClamp<T(==)>(s: seq<T>, x: T, from: int): int
+    ensures SeqIndexOfClamp(s, x, from) == -1 || (0 <= SeqIndexOfClamp(s, x, from) && SeqIndexOfClamp(s, x, from) < |s|)
+    ensures SeqIndexOfClamp(s, x, from) >= 0 ==> s[SeqIndexOfClamp(s, x, from)] == x
+  {
+    var start := SeqClampIndex(|s|, from);
+    SeqIndexOfFrom(s, x, start)
   }
 
   function SeqLastIndexOfAt<T(==)>(s: seq<T>, x: T, idx: int): int
@@ -197,7 +260,10 @@ module TsPrelude {
 
   predicate IsWsChar(c: char)
   {
-    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+    var code := c as int;
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || code == 11 || code == 12 ||
+    code == 160 || code == 5760 || (8192 <= code && code <= 8202) ||
+    code == 8232 || code == 8233 || code == 8239 || code == 8287 || code == 12288 || code == 65279
   }
 
   function StrTrimLeft(s: string): string
@@ -230,6 +296,102 @@ module TsPrelude {
     SeqSlice(s, start, end)
   }
 
+  function StrSubstring(s: string, start: int, end: int): string
+    ensures |StrSubstring(s, start, end)| <= |s|
+  {
+    var a := if start < 0 then 0 else if start > |s| then |s| else start;
+    var b := if end < 0 then 0 else if end > |s| then |s| else end;
+    if a <= b then s[a..b] else s[b..a]
+  }
+
+  function StrStartsWithAt(s: string, prefix: string, pos: int): bool
+  {
+    var p := if pos < 0 then 0 else if pos > |s| then |s| else pos;
+    StrStartsWith(s[p..], prefix)
+  }
+
+  function StrEndsWithAt(s: string, suffix: string, endPos: int): bool
+  {
+    var e := if endPos < 0 then 0 else if endPos > |s| then |s| else endPos;
+    StrEndsWith(s[..e], suffix)
+  }
+
+  function StrIndexOfClamp(s: string, sub: string, from: int): int
+    ensures StrIndexOfClamp(s, sub, from) == -1 || (0 <= StrIndexOfClamp(s, sub, from) && StrIndexOfClamp(s, sub, from) + |sub| <= |s|)
+  {
+    var p := if from < 0 then 0 else if from > |s| then |s| else from;
+    StrIndexOfFrom(s, sub, p)
+  }
+
+  function StrCharAt(s: string, i: int): string
+    ensures |StrCharAt(s, i)| <= 1
+    ensures (0 <= i && i < |s|) ==> |StrCharAt(s, i)| == 1 && StrCharAt(s, i) == s[i..i + 1]
+    ensures (i < 0 || i >= |s|) ==> StrCharAt(s, i) == ""
+  {
+    if 0 <= i && i < |s| then s[i..i + 1] else ""
+  }
+
+  function StrRepeat(s: string, n: int): string
+    requires n >= 0
+    ensures |StrRepeat(s, n)| == |s| * n
+    decreases n
+  {
+    if n == 0 then "" else s + StrRepeat(s, n - 1)
+  }
+
+  function StrFillTo(fill: string, len: nat): string
+    requires |fill| > 0
+    ensures |StrFillTo(fill, len)| == len
+    decreases len
+  {
+    if len == 0 then ""
+    else if len <= |fill| then fill[..len]
+    else fill + StrFillTo(fill, len - |fill|)
+  }
+
+  function StrPadStart(s: string, targetLen: int, fill: string): string
+    ensures targetLen <= |s| ==> StrPadStart(s, targetLen, fill) == s
+    ensures |fill| == 0 ==> StrPadStart(s, targetLen, fill) == s
+    ensures |fill| > 0 && targetLen > |s| ==> |StrPadStart(s, targetLen, fill)| == targetLen
+  {
+    if targetLen <= |s| || |fill| == 0 then s
+    else StrFillTo(fill, targetLen - |s|) + s
+  }
+
+  function StrPadEnd(s: string, targetLen: int, fill: string): string
+    ensures targetLen <= |s| ==> StrPadEnd(s, targetLen, fill) == s
+    ensures |fill| == 0 ==> StrPadEnd(s, targetLen, fill) == s
+    ensures |fill| > 0 && targetLen > |s| ==> |StrPadEnd(s, targetLen, fill)| == targetLen
+  {
+    if targetLen <= |s| || |fill| == 0 then s
+    else s + StrFillTo(fill, targetLen - |s|)
+  }
+
+  function DigitToString(d: nat): string
+    requires d < 10
+    ensures |DigitToString(d)| == 1
+  {
+    if d == 0 then "0" else if d == 1 then "1" else if d == 2 then "2" else if d == 3 then "3"
+    else if d == 4 then "4" else if d == 5 then "5" else if d == 6 then "6" else if d == 7 then "7"
+    else if d == 8 then "8" else "9"
+  }
+
+  function NatToString(n: nat): string
+    ensures |NatToString(n)| >= 1
+    decreases n
+  {
+    if n < 10 then DigitToString(n) else NatToString(n / 10) + DigitToString(n % 10)
+  }
+
+  function IntToString(n: int): string
+    ensures |IntToString(n)| >= 1
+  {
+    if n < 0 then "-" + NatToString(-n) else NatToString(n)
+  }
+
+  function BoolToString(b: bool): string
+  { if b then "true" else "false" }
+
   function StrJoin(parts: seq<string>, sep: string): string
     decreases |parts|
   {
@@ -248,35 +410,23 @@ module TsPrelude {
     else [s[..idx]] + StrSplitNonEmpty(s[idx + |sep|..], sep)
   }
 
+  function StrSplitChars(s: string): seq<string>
+    ensures |StrSplitChars(s)| == |s|
+    decreases |s|
+  {
+    if |s| == 0 then [] else [s[..1]] + StrSplitChars(s[1..])
+  }
+
   function StrSplit(s: string, sep: string): seq<string>
   {
-    if |sep| == 0 then []
+    if |sep| == 0 then StrSplitChars(s)
     else StrSplitNonEmpty(s, sep)
   }
 
-  function CharToLower(c: char): char
-  {
-    if 'A' <= c && c <= 'Z' then ((c as int) + 32) as char else c
-  }
-
-  function CharToUpper(c: char): char
-  {
-    if 'a' <= c && c <= 'z' then ((c as int) - 32) as char else c
-  }
-
+  // Case conversion is uninterpreted because Unicode mapping can change string length (e.g. "ß".toUpperCase() == "SS").
   function StrToLower(s: string): string
-    ensures |StrToLower(s)| == |s|
-    decreases |s|
-  {
-    if |s| == 0 then "" else [CharToLower(s[0])] + StrToLower(s[1..])
-  }
 
   function StrToUpper(s: string): string
-    ensures |StrToUpper(s)| == |s|
-    decreases |s|
-  {
-    if |s| == 0 then "" else [CharToUpper(s[0])] + StrToUpper(s[1..])
-  }
 
   // Verified prelude sanity lemmas (non-vacuity + core algebraic properties)
   lemma SafeIntBoundsValid()
@@ -319,5 +469,31 @@ module TsPrelude {
     ensures StrStartsWith(s, "")
     ensures StrEndsWith(s, "")
   {
+  }
+
+  lemma NewPreludeSanity(s: string, x: int)
+    ensures MathSign(0) == 0 && MathSign(5) == 1 && MathSign(-5) == -1
+    ensures IntPow(x, 0) == 1 && IntPow(x, 2) == x * x
+    ensures SeqReverse([1, 2, 3]) == [3, 2, 1]
+    ensures StrSubstring("hello", 4, 1) == "ell"
+    ensures StrSubstring("hello", -3, 2) == "he"
+    ensures StrCharAt("abc", 1) == "b" && StrCharAt("abc", 9) == ""
+    ensures StrRepeat("ab", 3) == "ababab"
+    ensures StrPadStart("7", 3, "0") == "007"
+    ensures StrPadEnd("7", 3, "0") == "700"
+    ensures IntToString(0) == "0" && IntToString(-42) == "-42"
+    ensures BoolToString(true) == "true" && BoolToString(false) == "false"
+    ensures |s| == 0 ==> StrCharAt(s, 0) == ""
+  {
+    assert IntPow(x, 2) == x * IntPow(x, 1);
+    assert IntPow(x, 1) == x * IntPow(x, 0);
+    assert SeqReverse([1, 2, 3]) == SeqReverse([2, 3]) + [1];
+    assert SeqReverse([2, 3]) == SeqReverse([3]) + [2];
+    assert SeqReverse([3]) == SeqReverse([]) + [3];
+    assert StrRepeat("ab", 3) == "ab" + StrRepeat("ab", 2);
+    assert StrRepeat("ab", 2) == "ab" + StrRepeat("ab", 1);
+    assert StrRepeat("ab", 1) == "ab" + StrRepeat("ab", 0);
+    assert StrFillTo("0", 2) == "0" + StrFillTo("0", 1);
+    assert NatToString(42) == NatToString(4) + DigitToString(2);
   }
 }

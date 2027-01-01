@@ -1,7 +1,7 @@
 // Real symbolic CSS cascade, calc()/clamp(), and 2.5D stacking-context SMT verifier over (vw, vh, fontScale).
 import { extractCss } from "../../../extract/css"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 import {
@@ -81,8 +81,6 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
     mitigation: "Replay emitted cegarWitness viewports in the dual-engine browser oracle for pixel-level confirmation.",
   },
 ]
-
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
 const extractStringAttr = (ts: TsModule, sf: TsSourceFile, attr: import("typescript").JsxAttribute): string | undefined => {
   if (!attr.initializer) return undefined
@@ -262,16 +260,23 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
         lowerCssExprToSmt(bl.style.top, "vh") ?? "0.0",
         lowerCssExprToSmt(bl.style.height, "vh") ?? "48.0",
       ]
-      const res = await runCheck("screenproof/css/occlusion", `(assert (and (< ${ovT} (+ ${blT} ${blH})) (< ${blT} (+ ${ovT} ${ovH}))))`)
+      const occExpr = `(assert (and (< ${ovT} (+ ${blT} ${blH})) (< ${blT} (+ ${ovT} ${ovH}))))`
+      const res = await runCheck("screenproof/css/occlusion", occExpr)
       if (res.status === "sat" || res.status === "unavailable") {
         const w = { vw: parseSmtReal(res.model, "vw") ?? 320, vh: parseSmtReal(res.model, "vh") ?? 480, fontScale: parseSmtReal(res.model, "fontScale") ?? 1 }
+        const usedParts: string[] = []
+        if (/\bvw\b/.test(occExpr)) usedParts.push(`vw=${w.vw}`)
+        if (/\bvh\b/.test(occExpr)) usedParts.push(`vh=${w.vh}`)
+        if (/\bfontScale\b/.test(occExpr)) usedParts.push(`fontScale=${w.fontScale}`)
+        const ce =
+          usedParts.length > 0 ? usedParts.join(", ") : `${ov.selector} (z-index: ${ov.style.zIndex}) trapped in ${sO.selector} beneath ${bl.selector} (viewport-independent)`
         findings.push({
           code: "css-stacking-context-occlusion",
           severity: "error",
           line: ov.line,
           selector: ov.selector,
           message: `Overlay ${ov.selector} (z-index: ${ov.style.zIndex}) is trapped in stacking context ${sO.selector} (${sO.stackingReasons.join(", ")}) and occluded by ${bl.selector} (z-index: ${blZ}).`,
-          counterexample: `vw=${w.vw}, vh=${w.vh}, fontScale=${w.fontScale}`,
+          counterexample: ce,
           witness: w,
           cegarWitness: { kind: "css-occlusion", viewport: { width: w.vw, height: w.vh, fontScale: w.fontScale }, selector: ov.selector },
         })

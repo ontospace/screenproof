@@ -1,10 +1,14 @@
 // Standalone z3 -in SMT-LIB2 runner with strict timeout, orphan prevention, vacuity check, and receipts.
 import { spawnSync } from "node:child_process"
-import { accessSync, constants } from "node:fs"
-import { delimiter, join } from "node:path"
+import { accessSync, constants, readFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { homedir } from "node:os"
+import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { computeDigest, mintEngineReceipt, type EngineReceipt } from "../receipt"
+import { canUseBayleafNodeForSmt, getBayleafNodeZ3VersionTag, isBayleafNodeReadySync, runNodeSmt2 } from "./bayleaf-node"
 import { computeVcCacheKey, type VcCache } from "./cache"
-import { executeZ3Pooled, getActiveSmtChildCount, shutdownSmtPool } from "./smt-pool"
+import { clampSeed, executeZ3Pooled, getActiveSmtChildCount, shutdownSmtPool } from "./smt-pool"
+import { DEFAULT_SOLVER_TIMEOUT_MS } from "./timeouts"
 import { checkSmtPreconditionsSatisfiable, checkSmtVacuity } from "./vacuity"
 
 export { getActiveSmtChildCount, shutdownSmtPool }
@@ -75,25 +79,89 @@ const resolveMiseWhichZ3 = (): string | undefined => {
   return hit.length > 0 && isExecutable(hit) ? hit : undefined
 }
 
-/** Resolve the `z3` executable path from explicit override, `Z3_PATH`, non-shim `PATH`, common real paths, or `mise which z3`. */
+const BAYLEAF_TARGETS: Readonly<Record<string, string>> = {
+  "darwin-arm64": "aarch64-apple-darwin",
+  "darwin-x64": "x86_64-apple-darwin",
+  "linux-x64": "x86_64-unknown-linux-gnu",
+  "linux-arm64": "aarch64-unknown-linux-gnu",
+}
+
+const isBayleafSmtBinary = (bin: string): boolean => /^bayleaf(?:\.exe|\.mjs)?$/i.test(basename(bin))
+
+const isRunnableBayleafSmt = (candidate: string): boolean => {
+  if (!isExecutable(candidate)) return false
+  const res = candidate.endsWith(".mjs")
+    ? spawnSync(process.execPath, [candidate, "smt", "--version"], { encoding: "utf8", timeout: 3000 })
+    : spawnSync(candidate, ["smt", "--version"], { encoding: "utf8", timeout: 3000 })
+  return res.status === 0
+}
+
+const findBayleafSmtCandidate = (): string | undefined => {
+  const envBayleaf = process.env.BAYLEAF_PATH
+  if (envBayleaf !== undefined && envBayleaf.length > 0) return isRunnableBayleafSmt(envBayleaf) ? envBayleaf : undefined
+  try {
+    const req = createRequire(import.meta.url)
+    const pkgPath = req.resolve("@ontoapp/bayleaf/package.json")
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { readonly version?: string }
+    const target = BAYLEAF_TARGETS[`${process.platform}-${process.arch}`]
+    if (typeof pkg.version === "string" && target !== undefined) {
+      const root = process.env.BAYLEAF_CACHE_DIR?.trim()
+        ? resolve(process.env.BAYLEAF_CACHE_DIR.trim())
+        : join(process.env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache"), "bayleaf")
+      const cached = join(root, `v${pkg.version}`, target, "bayleaf")
+      if (isRunnableBayleafSmt(cached)) return cached
+    }
+    const onPath = findExecutableOnPath("bayleaf", false)
+    if (onPath !== undefined && isRunnableBayleafSmt(onPath)) return onPath
+    if (process.env.BAYLEAF_MODE !== "wasm") {
+      const wrapper = join(dirname(pkgPath), "bin", "bayleaf.mjs")
+      if (isRunnableBayleafSmt(wrapper)) return wrapper
+    }
+  } catch {
+    const onPath = findExecutableOnPath("bayleaf", false)
+    if (onPath !== undefined && isRunnableBayleafSmt(onPath)) return onPath
+  }
+  return undefined
+}
+
+const isRunnableZ3 = (candidate: string): boolean => {
+  if (!isExecutable(candidate)) return false
+  if (isBayleafSmtBinary(candidate)) return isRunnableBayleafSmt(candidate)
+  const res = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 2000 })
+  return res.status === 0
+}
+
+/** Resolve the SMT solver executable: explicit override, `Z3_PATH`, bundled `bayleaf smt`, or system `z3`. */
 export const findZ3Binary = (explicit?: string): string | undefined => {
-  if (explicit !== undefined && explicit.length > 0) return isExecutable(explicit) ? explicit : undefined
+  if (explicit !== undefined && explicit.length > 0) return isRunnableZ3(explicit) ? explicit : undefined
   const envPath = process.env.Z3_PATH
-  if (envPath !== undefined && envPath.length > 0 && isExecutable(envPath)) return envPath
+  if (envPath !== undefined && envPath.length > 0) return isRunnableZ3(envPath) ? envPath : undefined
   if (cachedZ3Path !== undefined) return cachedZ3Path ?? undefined
+  const bayleafSmt = findBayleafSmtCandidate()
+  if (bayleafSmt !== undefined) {
+    cachedZ3Path = bayleafSmt
+    return bayleafSmt
+  }
   const realOnPath = findExecutableOnPath("z3", true)
-  const commonReal = realOnPath === undefined ? COMMON_REAL_Z3_PATHS.find(isExecutable) : undefined
-  const resolved = realOnPath ?? commonReal ?? resolveMiseWhichZ3() ?? findExecutableOnPath("z3", false)
+  const shimOnPath = realOnPath === undefined ? findExecutableOnPath("z3", false) : undefined
+  const onPath = realOnPath !== undefined && isRunnableZ3(realOnPath) ? realOnPath : shimOnPath !== undefined && isRunnableZ3(shimOnPath) ? shimOnPath : undefined
+  const commonReal = onPath === undefined ? COMMON_REAL_Z3_PATHS.find(isRunnableZ3) : undefined
+  const resolved = onPath ?? commonReal ?? resolveMiseWhichZ3()
   cachedZ3Path = resolved ?? null
   return cachedZ3Path ?? undefined
 }
 
-/** Return the installed `z3` version string, or `"unavailable"`. */
+/** Return the installed SMT solver version string (in-process `@ontoapp/bayleaf/node`, `bayleaf smt --version`, or `z3 --version`), or `"unavailable"`. */
 export const getZ3Version = (explicitPath?: string): string => {
+  if ((explicitPath === undefined || explicitPath.length === 0) && !(process.env.Z3_PATH && process.env.Z3_PATH.length > 0) && isBayleafNodeReadySync()) {
+    const nodeTag = getBayleafNodeZ3VersionTag()
+    if (nodeTag !== undefined) return nodeTag
+  }
   const bin = findZ3Binary(explicitPath)
   if (bin === undefined) return "unavailable"
   if (explicitPath === undefined && cachedZ3Version !== undefined) return cachedZ3Version
-  const res = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 3000 })
+  const args = isBayleafSmtBinary(bin) ? ["smt", "--version"] : ["--version"]
+  const res = bin.endsWith(".mjs") ? spawnSync(process.execPath, [bin, ...args], { encoding: "utf8", timeout: 3000 }) : spawnSync(bin, args, { encoding: "utf8", timeout: 3000 })
   const version = res.status === 0 ? res.stdout.trim() : "unknown"
   if (explicitPath === undefined) cachedZ3Version = version
   return version
@@ -113,8 +181,6 @@ const extractModelBlock = (stdout: string): string | undefined => {
   if (/\(error\b/.test(after) && !/\(model\b|\(define-fun\b/.test(after)) return undefined
   return after
 }
-
-const clampSeed = (seed: number): number => Math.max(0, Math.floor(Number.isFinite(seed) ? seed : 0)) >>> 0
 
 /** Parse the primary Z3 status line while rejecting queries that emitted `(error ...)` before status. */
 export const parseZ3Status = (stdout: string, timedOut: boolean): "unsat" | "sat" | "unknown" | "timeout" => {
@@ -153,15 +219,17 @@ const rememberProbe = (key: string, status: "sat" | "unsat" | "unknown" | "timeo
 export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise<SmtRunResult> => {
   const startedAt = Date.now()
   const logic = opts.logic ?? "QF_LRA"
-  const timeoutMs = Math.max(10, opts.timeoutMs ?? 5000)
+  const timeoutMs = Math.max(10, opts.timeoutMs ?? DEFAULT_SOLVER_TIMEOUT_MS)
   const seed = clampSeed(opts.seed ?? 0)
   const ruleId = opts.ruleId ?? "screenproof/smt"
   const queryDigest = computeDigest(smt2)
-  const bin = findZ3Binary(opts.z3Path)
-  if (bin === undefined) {
+  const nodeEligible = canUseBayleafNodeForSmt(opts)
+  const nodeTag = nodeEligible ? getBayleafNodeZ3VersionTag() : undefined
+  const bin = nodeTag !== undefined ? undefined : findZ3Binary(opts.z3Path)
+  if (!nodeEligible && bin === undefined) {
     return { status: "unavailable", reason: "z3 binary not found on PATH or Z3_PATH", durationMs: Date.now() - startedAt, assertionCount: 0, solverVersionTag: "unavailable" }
   }
-  const solverVersionTag = getZ3Version(opts.z3Path)
+  const solverVersionTag = nodeTag ?? (bin !== undefined ? getZ3Version(opts.z3Path) : undefined)
 
   const vacuity = opts.skipVacuityCheck ? { vacuous: false, assertionCount: (smt2.match(/\(assert\b/g) ?? []).length, reasons: [] } : checkSmtVacuity(smt2)
   if (vacuity.vacuous) {
@@ -170,14 +238,15 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
       reason: `vacuous query rejected: ${vacuity.reasons.join("; ")}`,
       durationMs: Date.now() - startedAt,
       assertionCount: vacuity.assertionCount,
-      solverVersionTag,
+      solverVersionTag: solverVersionTag ?? "vacuity-guard",
     }
   }
 
   const rlimit = opts.rlimit !== undefined && opts.rlimit > 0 ? Math.floor(opts.rlimit) : 0
   const skipVacuityCheck = opts.skipVacuityCheck === true
-  const cacheKey = { solverVersionTag, logic, timeoutMs, seed, queryDigest, rlimit, skipVacuityCheck }
-  const cached = opts.cache?.get(cacheKey)
+  const baseCacheKey = { logic, timeoutMs, seed, queryDigest, rlimit, skipVacuityCheck }
+  const cacheKey = solverVersionTag !== undefined ? { solverVersionTag, ...baseCacheKey } : undefined
+  const cached = cacheKey !== undefined ? opts.cache?.get(cacheKey) : undefined
   if (cached !== undefined && cached.status !== "verified" && cached.status !== "proved") {
     const assertionCount = cached.assertionCount ?? vacuity.assertionCount
     const receipt = cached.status === "unsat" && assertionCount > 0 ? mintEngineReceipt({ ruleId, engine: "smt", status: "unsat", queryDigest, assertionCount }) : undefined
@@ -189,11 +258,14 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
       cached: true,
       durationMs: Date.now() - startedAt,
       assertionCount,
-      solverVersionTag,
+      solverVersionTag: solverVersionTag!,
     }
   }
 
-  const inFlightKey = `${bin}\0${computeVcCacheKey(cacheKey)}`
+  const inFlightKey =
+    cacheKey !== undefined
+      ? `${nodeTag !== undefined ? "bayleaf-node" : (bin ?? "")}\0${computeVcCacheKey(cacheKey)}`
+      : `bayleaf-node-cold\0${computeVcCacheKey({ solverVersionTag: "bayleaf-node-cold", ...baseCacheKey })}`
   const existing = inFlightQueries.get(inFlightKey)
   if (existing !== undefined && existing.signal === opts.signal) {
     const shared = await existing.promise
@@ -211,22 +283,81 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
 
   const execute = async (): Promise<SmtRunResult> => {
     const normalizedQuery = smt2.includes("(check-sat") ? smt2 : `${smt2.trimEnd()}\n(check-sat)\n`
-    const run = await executeZ3Pooled(bin, normalizedQuery, timeoutMs, seed, opts.rlimit, opts.signal)
+    const nodeRes = nodeEligible ? await runNodeSmt2(normalizedQuery, opts) : undefined
+    if (nodeRes !== undefined) {
+      const status = nodeRes.status
+      const effectiveTag = nodeRes.solverVersionTag || solverVersionTag || "bayleaf-node-z3"
+      const writeKey = { solverVersionTag: effectiveTag, ...baseCacheKey }
+      if (!skipVacuityCheck && status === "unsat" && !opts.signal?.aborted) {
+        const precheck = await checkSmtPreconditionsSatisfiable(smt2, async (probe) => {
+          if (opts.signal?.aborted) return "timeout"
+          const probeKey = `bayleaf-node\0${effectiveTag}\0${seed}\0${rlimit}\0${computeDigest(probe)}`
+          const memo = probeMemo.get(probeKey)
+          if (memo !== undefined) return memo
+          const probeRes = await runNodeSmt2(probe, opts)
+          if (probeRes === undefined) return "unavailable"
+          rememberProbe(probeKey, probeRes.status)
+          return probeRes.status
+        })
+        if (precheck.vacuous) {
+          const vacuityReason = `vacuous query rejected: ${precheck.reasons.join("; ")}`
+          opts.cache?.set(writeKey, { status: "unknown", reason: vacuityReason, assertionCount: vacuity.assertionCount, backend: "bayleaf-node" })
+          return {
+            status: "unknown",
+            reason: vacuityReason,
+            cached: false,
+            durationMs: Date.now() - startedAt,
+            assertionCount: vacuity.assertionCount,
+            solverVersionTag: effectiveTag,
+          }
+        }
+      }
+      const model = status === "sat" ? nodeRes.model : undefined
+      const reason = nodeRes.reason
+      opts.cache?.set(writeKey, {
+        status,
+        ...(model !== undefined ? { model } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        assertionCount: vacuity.assertionCount,
+        backend: "bayleaf-node",
+      })
+      const receipt =
+        status === "unsat" && vacuity.assertionCount > 0
+          ? mintEngineReceipt({ ruleId, engine: "smt", status: "unsat", queryDigest, assertionCount: vacuity.assertionCount })
+          : undefined
+      return {
+        status,
+        ...(model !== undefined ? { model } : {}),
+        ...(reason !== undefined ? { reason } : {}),
+        ...(receipt !== undefined ? { receipt } : {}),
+        cached: false,
+        durationMs: Date.now() - startedAt,
+        assertionCount: vacuity.assertionCount,
+        solverVersionTag: effectiveTag,
+      }
+    }
+    const fallbackBin = bin ?? findZ3Binary(opts.z3Path)
+    if (fallbackBin === undefined) {
+      return { status: "unavailable", reason: "z3 binary not found on PATH or Z3_PATH", durationMs: Date.now() - startedAt, assertionCount: 0, solverVersionTag: "unavailable" }
+    }
+    const fallbackTag = getZ3Version(opts.z3Path)
+    const fallbackWriteKey = { solverVersionTag: fallbackTag, ...baseCacheKey }
+    const run = await executeZ3Pooled(fallbackBin, normalizedQuery, timeoutMs, seed, opts.rlimit, opts.signal)
     const status = run.aborted ? "timeout" : parseZ3Status(run.stdout, run.timedOut)
     if (!skipVacuityCheck && status === "unsat" && !opts.signal?.aborted) {
       const precheck = await checkSmtPreconditionsSatisfiable(smt2, async (probe) => {
         if (opts.signal?.aborted) return "timeout"
-        const probeKey = `${bin}\0${solverVersionTag}\0${seed}\0${rlimit}\0${computeDigest(probe)}`
+        const probeKey = `${fallbackBin}\0${fallbackTag}\0${seed}\0${rlimit}\0${computeDigest(probe)}`
         const memo = probeMemo.get(probeKey)
         if (memo !== undefined) return memo
-        const probeRun = await executeZ3Pooled(bin, probe, timeoutMs, seed, opts.rlimit, opts.signal)
+        const probeRun = await executeZ3Pooled(fallbackBin, probe, timeoutMs, seed, opts.rlimit, opts.signal)
         const probeStatus = probeRun.aborted ? "timeout" : parseZ3Status(probeRun.stdout, probeRun.timedOut)
         rememberProbe(probeKey, probeStatus)
         return probeStatus
       })
       if (precheck.vacuous) {
         const vacuityReason = `vacuous query rejected: ${precheck.reasons.join("; ")}`
-        opts.cache?.set(cacheKey, {
+        opts.cache?.set(fallbackWriteKey, {
           status: "unknown",
           reason: vacuityReason,
           assertionCount: vacuity.assertionCount,
@@ -238,7 +369,7 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
           cached: false,
           durationMs: Date.now() - startedAt,
           assertionCount: vacuity.assertionCount,
-          solverVersionTag,
+          solverVersionTag: fallbackTag,
         }
       }
     }
@@ -251,7 +382,7 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
           ? (run.stderr.trim() || run.stdout.trim() || "z3 returned unknown").slice(0, 400)
           : undefined
 
-    opts.cache?.set(cacheKey, {
+    opts.cache?.set(fallbackWriteKey, {
       status,
       ...(model !== undefined ? { model } : {}),
       ...(reason !== undefined ? { reason } : {}),
@@ -272,7 +403,7 @@ export const runZ3Smt2 = async (smt2: string, opts: SmtRunOptions = {}): Promise
       cached: false,
       durationMs: Date.now() - startedAt,
       assertionCount: vacuity.assertionCount,
-      solverVersionTag,
+      solverVersionTag: fallbackTag,
     }
   }
 

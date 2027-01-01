@@ -8,6 +8,10 @@ export const hasFramework = (project: ProjectSnapshot, id: string): boolean => p
 /** Preset identifiers recognized by `screenproof.config.*` and `--profile`. */
 export const presets: { readonly [K in PresetName]: K } = {
   recommended: "recommended",
+  strict: "strict",
+  backend: "backend",
+  frontend: "frontend",
+  contracts: "contracts",
   a11yStrict: "a11yStrict",
   securityStrict: "securityStrict",
   compliance: "compliance",
@@ -64,6 +68,9 @@ export const validateRuleOptions = (schema: OptionSchema | undefined, options: R
   return errors
 }
 
+/** Extract the severity component from a `RuleSetting` entry. */
+export const ruleSettingSeverity = (entry: RuleSetting): RuleSeverity => (typeof entry === "string" ? entry : entry[0])
+
 const unpackEntry = (entry: RuleSetting | undefined): { readonly severity?: RuleSeverity; readonly options: Readonly<Record<string, unknown>> } => {
   if (entry === undefined) return { options: {} }
   if (typeof entry === "string") return { severity: entry, options: {} }
@@ -88,7 +95,8 @@ const normalizeGlobPath = (value: string): string => {
   return normalized
 }
 
-const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
+/** Collapse redundant consecutive double-star glob segments. */
+export const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
 
 const findMatchingBrace = (pattern: string, openIndex: number): number => {
   let depth = 0
@@ -153,11 +161,12 @@ export const resolveFileRuleSeverities = (
   builtInPlugins?: readonly ScreenproofPlugin[]
 ): Map<string, "off" | "warn" | "error"> => {
   const out = new Map<string, "off" | "warn" | "error">(base)
+  const allPlugins = builtInPlugins !== undefined ? [...builtInPlugins, ...(config.plugins ?? [])] : undefined
   for (const override of config.overrides ?? []) {
     if (!override.files.some((pattern) => matchGlob(pattern, filePath))) continue
-    if (override.extends !== undefined && builtInPlugins !== undefined) {
+    if (override.extends !== undefined && allPlugins !== undefined) {
       const overridePresets = new Set<PresetName>(override.extends)
-      for (const plugin of [...builtInPlugins, ...(config.plugins ?? [])]) {
+      for (const plugin of allPlugins) {
         for (const rule of plugin.rules) {
           if (defaultPresetEnabled(rule, overridePresets)) {
             out.set(rule.id, rule.defaultSeverity === "off" ? "error" : rule.defaultSeverity)
@@ -166,8 +175,7 @@ export const resolveFileRuleSeverities = (
       }
     }
     for (const [ruleId, entry] of Object.entries(override.rules ?? {})) {
-      const severity = typeof entry === "string" ? entry : entry[0]
-      out.set(ruleId, severity)
+      out.set(ruleId, ruleSettingSeverity(entry))
     }
   }
   return out

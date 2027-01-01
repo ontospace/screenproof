@@ -1,9 +1,9 @@
 // Built-in Prisma ORM framework plugin wrapping schema parsing, AST extraction, and batched Bayleaf verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasPrismaFileCue, type PrismaObligation } from "./extract"
 import { isPrismaSchemaPath, loadPrismaSchemaFromContext, type PrismaSchemaInfo } from "./schema"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isPrismaCodeInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean =>
   inScope(f.path, onlyFiles) && !isPrismaSchemaPath(f.path) && hasPrismaFileCue(f.code)
 
@@ -12,6 +12,7 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "prisma/tx-client-escape",
     pack: "framework/prisma",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -22,6 +23,7 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "prisma/tenant-scope-missing",
     pack: "framework/prisma",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -32,6 +34,7 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "prisma/find-then-create-race",
     pack: "framework/prisma",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -42,6 +45,7 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "prisma/sensitive-field-leak",
     pack: "framework/prisma",
     category: "security",
+    preset: "recommended",
     severity: "warning",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -67,30 +71,17 @@ const collectPrismaObligations = (
   return out
 }
 
-const optComposeFields = (ctx: FrameworkVerifyContext): Partial<Pick<import("./compose").PrismaComposeOptions, "backend" | "signal" | "timeoutMs">> => ({
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-})
-
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").PrismaComposeOptions => ({
-  cache,
-  ...optComposeFields(ctx),
-})
-
-const emptyOutput = (): FrameworkVerifyOutput => ({ findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] })
-
 const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { loadTypeScript } = await import("../../verify/ast-utils")
   const { createVcCache } = await import("../../verify/cache")
   const ts = await loadTypeScript()
-  if (ts === undefined) return emptyOutput()
+  if (ts === undefined) return emptyVerifyOutput()
   const schema = loadPrismaSchemaFromContext(ctx)
   const { extractPrismaObligationsFromCodeFile } = await import("./extract")
   const obligations = collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile)
-  if (obligations.length === 0) return emptyOutput()
+  if (obligations.length === 0) return emptyVerifyOutput()
   const { verifyPrismaObligationsWithBayleaf } = await import("./compose")
-  const batch = await verifyPrismaObligationsWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifyPrismaObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

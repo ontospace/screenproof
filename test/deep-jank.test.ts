@@ -40,7 +40,7 @@ describe("deep/jank: layout-thrash typestate verifier", () => {
     `
     const report = await analyzeLayoutThrash(src, "resize.ts")
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("static-ir-proved")
+    expect(report.proofLevel).toBe("smt-proved")
     expect(report.loopReflowCount).toBeGreaterThanOrEqual(1)
     const finding = report.findings.find((f) => f.code === "forced-reflow-loop-cycle")
     expect(finding).toBeDefined()
@@ -411,5 +411,60 @@ describe("deep/jank: verifyJankDeep combined barrel", () => {
     `
     const rep = await analyzeFrameBudget(src, "canvas.js", { targetFps: 60, maxItems: 1000 })
     expect(rep.findings.filter((f) => f.code === "frame-budget-exceeded")).toHaveLength(0)
+  })
+
+  it("emits 0 proved claims when non-DOM code only mentions cue words as strings", async () => {
+    const src = `
+      const RESOURCE_CALLS = new Set(["setInterval", "requestAnimationFrame", "addEventListener"])
+      const note = "style.transform classList transition animation"
+      export const has = (name: string) => RESOURCE_CALLS.has(name) && note.length > 0
+    `
+    const rep = await verifyJankDeep(src, "extract.ts")
+    expect(rep.ok).toBe(true)
+    expect(rep.layoutThrash.loopsChecked).toBe(0)
+    expect(rep.compositorAnimation.animTargetsChecked).toBe(0)
+    expect(rep.proved).toHaveLength(0)
+  })
+
+  it("emits layout and compositor proved claims only when real targets/loops are checked", async () => {
+    const batched = `
+      function batchedResize(items: HTMLElement[]) {
+        const heights: number[] = []
+        for (const el of items) heights.push(el.getBoundingClientRect().height)
+        for (let i = 0; i < items.length; i += 1) items[i].style.height = heights[i] + "px"
+      }
+    `
+    const rep = await verifyJankDeep(batched, "batched.ts")
+    expect(rep.ok).toBe(true)
+    expect(rep.layoutThrash.loopsChecked).toBeGreaterThanOrEqual(2)
+    expect(rep.compositorAnimation.animTargetsChecked).toBe(0)
+    expect(rep.proved.some((p) => p.property === "no loop-carried forced synchronous layout")).toBe(true)
+    expect(rep.proved.some((p) => p.property === "compositor-safe animations, bounded layers, passive scroll listeners")).toBe(false)
+  })
+
+  it("regression R3: transform is not DirtyLayout, keyframes dedupe with static-ir-proved, catalog strings and gamepad polling stay clean", async () => {
+    expect(classifyLayoutWrite("style", "transform")).toBeUndefined()
+
+    const css = `@keyframes bob { from { bottom: 0px; } to { bottom: 10px; } }`
+    const kfRep = await analyzeCompositorAnimations(css, "globals.css")
+    const bottomFindings = kfRep.findings.filter((f) => f.code === "layout-triggering-animation" && f.property === "bottom")
+    expect(bottomFindings).toHaveLength(1)
+    expect(bottomFindings[0]?.level).toBe("static-ir-proved")
+
+    const catalog = `export const rules = [["msg", "Apply \`will-change: transform\` transiently; transition: all 200ms."]]`
+    const catRep = await verifyJankDeep(catalog, "catalog-extra-deep-b.ts")
+    expect(catRep.compositorAnimation.animTargetsChecked).toBe(0)
+    expect(catRep.proved).toHaveLength(0)
+
+    const gamepad = `
+      export function startPoll(onPad: (p: unknown) => void) {
+        requestAnimationFrame(() => {
+          const pads = navigator.getGamepads?.() ?? []
+          for (const p of pads) if (p) onPad(p)
+        })
+      }
+    `
+    const gpRep = await analyzeFrameBudget(gamepad, "input.ts", { targetFps: 60, maxItems: 500 })
+    expect(gpRep.findings.filter((f) => f.code === "frame-budget-exceeded")).toHaveLength(0)
   })
 })

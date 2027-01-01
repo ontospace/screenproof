@@ -1,5 +1,6 @@
 // AST guard helpers for Angular subscription cleanup, signal identity, and effect convergence.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import type { CleanupBranchSpec, RxFlattenOp } from "../../verify/symbolic-reactive"
 
 const FINITE_PIPE_RE = /\b(?:takeUntilDestroyed|takeUntil|first|single|last|takeWhile)\s*\(|\btake\s*\(\s*\d+\s*\)/
 const FINITE_ONLY_RE = /\b(?:takeUntilDestroyed|first|single|last|takeWhile)\s*\(|\btake\s*\(\s*\d+\s*\)/
@@ -10,23 +11,23 @@ const FINITE_CLOSE_PROP_RE = /^(?:closed\$|afterClosed)$/
 const DESTROY_NOTIFIER_RE = /destroy(?:ed)?\$?$/i
 const TAKE_UNTIL_RE = /takeUntil\s*\(\s*(?:this\.)?([\w$]+)\s*\)/
 
-const walk = (ts: TsModule, node: TsNode, visit: (n: TsNode) => void): void => {
+export const walk = (ts: TsModule, node: TsNode, visit: (n: TsNode) => void): void => {
   visit(node)
   ts.forEachChild(node, (child) => walk(ts, child, visit))
 }
 
-const getCalleeName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
+export const getCalleeName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
   const expr = unwrapExpr(ts, call.expression)
   if (ts.isIdentifier(expr)) return expr.text
   return ts.isPropertyAccessExpression(expr) ? expr.name.text : undefined
 }
 
-const getReceiverExpr = (ts: TsModule, call: import("typescript").CallExpression): TsExpression | undefined => {
+export const getReceiverExpr = (ts: TsModule, call: import("typescript").CallExpression): TsExpression | undefined => {
   const expr = unwrapExpr(ts, call.expression)
   return ts.isPropertyAccessExpression(expr) ? unwrapExpr(ts, expr.expression) : undefined
 }
 
-const leafIdent = (ts: TsModule, expr: TsExpression): string | undefined => {
+export const leafIdent = (ts: TsModule, expr: TsExpression): string | undefined => {
   const cur = unwrapExpr(ts, expr)
   if (ts.isIdentifier(cur)) return cur.text
   return ts.isPropertyAccessExpression(cur) ? cur.name.text : undefined
@@ -252,10 +253,18 @@ export const hasEffectConvergingGuard = (ts: TsModule, node: TsNode, sigName: st
 
 const writesSharedState = (callText: string): boolean => /\bthis\.\w+\s*(?:\.(?:set|update)\s*\(|=)/.test(callText)
 
-const findFlattenOp = (pipeCallText: string): "mergeMap" | "switchMap" | "exhaustMap" | undefined => {
+const findFlattenOp = (pipeCallText: string): "mergeMap" | "switchMap" | "exhaustMap" | "concatMap" | undefined => {
   if (/\bmergeMap\s*\(/.test(pipeCallText)) return "mergeMap"
   if (/\bswitchMap\s*\(/.test(pipeCallText)) return "switchMap"
+  if (/\bconcatMap\s*\(/.test(pipeCallText)) return "concatMap"
   return /\bexhaustMap\s*\(/.test(pipeCallText) ? "exhaustMap" : undefined
+}
+
+const FLATTEN_OP_MAP: Readonly<Record<"mergeMap" | "switchMap" | "exhaustMap" | "concatMap", RxFlattenOp>> = {
+  mergeMap: "MergeMap",
+  switchMap: "SwitchMap",
+  exhaustMap: "ExhaustMap",
+  concatMap: "ConcatMap",
 }
 
 const toFlattenObligation = (
@@ -267,6 +276,7 @@ const toFlattenObligation = (
   const callText = call.getText(sf)
   const op = findFlattenOp(callText)
   if (op === undefined || !writesSharedState(callText)) return undefined
+  const flattenOp = FLATTEN_OP_MAP[op]
   return op === "mergeMap"
     ? {
         ruleId: "angular/unbounded-mergemap-state-race",
@@ -275,6 +285,7 @@ const toFlattenObligation = (
         line: lineOf(sf, call),
         symbol: "mergeMap",
         strategy: "mergeMap",
+        flattenOp,
         safe: false,
         detail: "mergeMap() writes shared component state without cancelling older in-flight requests; use switchMap() or exhaustMap().",
         counterexample: "req 0 starts -> req 1 starts and commits v1 -> req 0 finishes late and overwrites state with stale v0.",
@@ -286,12 +297,13 @@ const toFlattenObligation = (
         line: lineOf(sf, call),
         symbol: op,
         strategy: op,
+        flattenOp,
         safe: true,
         detail: `${op}() prevents stale out-of-order emissions from overwriting newer state.`,
       }
 }
 
-/** Extract RxJS flattening-operator (`mergeMap` / `switchMap` / `exhaustMap`) state-race obligations. */
+/** Extract RxJS flattening-operator (`mergeMap` / `switchMap` / `exhaustMap` / `concatMap`) state-race obligations. */
 export const extractAngularFlattenObligations = (
   ts: TsModule,
   sf: TsSourceFile,
@@ -304,3 +316,88 @@ export const extractAngularFlattenObligations = (
     .filter((call) => getCalleeName(ts, call) === "subscribe")
     .map((call) => toFlattenObligation(sf, call, file, lineOf))
     .filter((ob): ob is import("./extract").AngularObligation => ob !== undefined)
+
+/** Extract per-branch CFG nodes across if, switch, and try/catch/finally inside Angular computed(). */
+export const collectAngularComputedBranches = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  body: TsNode,
+  nonSignalNames: ReadonlySet<string>,
+  collectCalls: (ts: TsModule, root: TsNode) => readonly import("typescript").CallExpression[],
+  writerNames: ReadonlySet<string>
+): readonly { readonly label: string; readonly reads: number; readonly writes: number }[] => {
+  const out: { label: string; reads: number; writes: number }[] = []
+  const countW = (root: TsNode): number => collectCalls(ts, root).filter((c) => isProbableSignalWrite(ts, c, writerNames, nonSignalNames)).length
+  const visit = (n: TsNode): void => {
+    if (ts.isIfStatement(n)) {
+      const lbl = n.expression.getText(sf).trim() || "if"
+      out.push(
+        { label: lbl, reads: 1, writes: countW(n.thenStatement) },
+        { label: n.elseStatement ? `else (${lbl})` : `fallthrough (${lbl})`, reads: 1, writes: n.elseStatement ? countW(n.elseStatement) : 0 }
+      )
+      return
+    }
+    if (ts.isSwitchStatement(n)) {
+      for (const cl of n.caseBlock.clauses) {
+        const lbl = ts.isCaseClause(cl) ? `case ${cl.expression.getText(sf).trim()}` : "default"
+        out.push({
+          label: lbl,
+          reads: 1,
+          writes: cl.statements.flatMap((st) => collectCalls(ts, st).filter((c) => isProbableSignalWrite(ts, c, writerNames, nonSignalNames))).length,
+        })
+      }
+      return
+    }
+    if (ts.isTryStatement(n)) {
+      out.push({ label: "try", reads: 1, writes: countW(n.tryBlock) })
+      if (n.catchClause !== undefined) out.push({ label: "catch", reads: 1, writes: countW(n.catchClause.block) })
+      if (n.finallyBlock !== undefined) out.push({ label: "finally", reads: 1, writes: countW(n.finallyBlock) })
+      return
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(body)
+  return out.length > 0 ? out : [{ label: "computed", reads: 1, writes: countW(body) }]
+}
+
+/** Extract real acquire/dispose branches across if, try/catch/finally, and early return around subscribe(). */
+export const collectAngularSubscriptionBranches = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  call: import("typescript").CallExpression,
+  disposes: boolean,
+  strategy: string | undefined
+): readonly CleanupBranchSpec[] => {
+  const label = strategy ?? "subscribe"
+  let owner: TsNode | undefined = call.parent
+  while (owner !== undefined && !ts.isBlock(owner)) owner = owner.parent
+  if (owner === undefined || !ts.isBlock(owner)) return [{ label, acquires: true, disposes }]
+  const out: CleanupBranchSpec[] = []
+  const stmts = owner.statements
+  const callStart = call.getStart(sf)
+  for (const st of stmts) {
+    if (st.getStart(sf) > callStart) break
+    if (ts.isIfStatement(st) && st.elseStatement === undefined) {
+      let hasRet = false
+      walk(ts, st.thenStatement, (n) => {
+        if (ts.isReturnStatement(n)) hasRet = true
+      })
+      if (hasRet) {
+        const lbl = st.expression.getText(sf).trim() || "guard"
+        out.push({ label: lbl, acquires: false, disposes: false })
+        out.push({ label: `fallthrough (${lbl})`, acquires: true, disposes })
+        return out
+      }
+    }
+  }
+  return [{ label, acquires: true, disposes }]
+}
+
+export type OnPushOp = "mutate-in-place" | "replace-ref"
+
+/** Extract concrete OnPush field write operation sequence from a component method AST. */
+export const extractOnPushOps = (hasMutation: boolean, replacesRef: boolean): readonly OnPushOp[] => {
+  if (hasMutation && replacesRef) return ["mutate-in-place", "replace-ref"]
+  if (replacesRef) return ["replace-ref"]
+  return ["mutate-in-place"]
+}

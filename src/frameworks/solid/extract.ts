@@ -1,205 +1,45 @@
 // Browser-safe TypeScript AST extractor for SolidJS reactive owner and tracking obligations.
-import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { lineOf, unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import {
+  RESOURCE_METHODS,
+  SOLID_CUE_SUBSTRINGS,
+  TIMER_FNS,
+  callbackBodyOf,
+  collectSignals,
+  collectSolidAsyncBranches,
+  collectSolidCleanupBranches,
+  collectSolidImports,
+  containsJsx,
+  emit,
+  fnNameOf,
+  getterCallName,
+  hasGuardAncestor,
+  identText,
+  isAsyncFn,
+  isFnLike,
+  isJsxNode,
+  isSolidHook,
+  setterCallName,
+  type AsyncScanState,
+  type CallExpr,
+  type EffectAccess,
+  type EffectEdgeInfo,
+  type EffectWrite,
+  type ExtractCtx,
+  type FnLike,
+  type ResourceHit,
+  type SolidDetailKind,
+  type SolidExtractionResult,
+  type SolidObligation,
+  type SolidObligationKind,
+  type SolidResourceKind,
+  type SolidRuleId,
+} from "./extract-helpers"
 
-export type SolidRuleId =
-  | "solid/props-destructure-reactivity-loss"
-  | "solid/effect-signal-cycle"
-  | "solid/memo-impure-write"
-  | "solid/async-owner-loss"
-  | "solid/effect-missing-cleanup"
-
-export type SolidObligationKind = "props-tracking" | "effect-cycle" | "memo-purity" | "async-owner" | "effect-cleanup"
-export type SolidResourceKind = "timer" | "listener" | "subscription"
-export type SolidDetailKind =
-  | "destructured-param"
-  | "top-level-signal"
-  | "tracked-access"
-  | "direct-cycle"
-  | "two-node-cycle"
-  | "acyclic-effect"
-  | "pure-memo"
-  | "impure-memo"
-  | "async-read"
-  | "async-cleanup"
-  | "pre-await-owner"
-  | SolidResourceKind
-
-export interface SolidObligation {
-  readonly id: string
-  readonly ruleId: SolidRuleId
-  readonly kind: SolidObligationKind
-  readonly ok: boolean
-  readonly file: string
-  readonly line: number
-  readonly symbol: string
-  readonly detail: string
-  readonly counterexample?: string
-  readonly detailKind: SolidDetailKind
-  readonly hasGuard?: boolean
-  readonly partnerSymbol?: string
-}
-
-export interface SolidExtractionResult {
-  readonly filesScanned: number
-  readonly obligations: readonly SolidObligation[]
-  readonly imports: readonly string[]
-}
-
-type SolidHook = "createSignal" | "createEffect" | "createMemo" | "onCleanup" | "untrack"
-type AliasBuckets = Readonly<Record<SolidHook, Set<string>>> & { readonly namespaces: Set<string> }
-type SignalEnv = { readonly getters: ReadonlySet<string>; readonly setters: ReadonlySet<string>; readonly setterToGetter: ReadonlyMap<string, string> }
-type EffectEdgeInfo = { readonly line: number; readonly readSig: string; readonly writeSig: string; readonly guarded: boolean }
-type EffectWrite = { readonly sig: string; readonly line: number; readonly guarded: boolean }
-type EffectAccess = { readonly reads: readonly string[]; readonly writes: readonly EffectWrite[]; readonly hasCleanup: boolean }
-type ResourceHit = { readonly kind: SolidResourceKind; readonly symbol: string; readonly line: number }
-type AsyncScanState = { seenAwait: boolean; bad: boolean }
-type ExtractCtx = {
-  readonly ts: TsModule
-  readonly sf: TsSourceFile
-  readonly file: string
-  readonly aliases: AliasBuckets
-  readonly env: SignalEnv
-  readonly obligations: SolidObligation[]
-  readonly edges: EffectEdgeInfo[]
-  counter: number
-}
-type FnLike = import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
-type CallExpr = import("typescript").CallExpression
-type VariableDeclaration = import("typescript").VariableDeclaration
-type ImportClause = import("typescript").ImportClause
-
-const SOLID_CUE_SUBSTRINGS: readonly string[] = ["solid-js", "@solidjs/"]
-const EFFECT_NAMES = new Set(["createEffect", "createRenderEffect", "createComputed"])
-const HOOK_CANON: Readonly<Record<SolidHook, ReadonlySet<string>>> = {
-  createSignal: new Set(["createSignal"]),
-  createEffect: EFFECT_NAMES,
-  createMemo: new Set(["createMemo"]),
-  onCleanup: new Set(["onCleanup"]),
-  untrack: new Set(["untrack"]),
-}
-const TIMER_FNS = new Set(["setInterval", "setTimeout", "requestAnimationFrame"])
-const RESOURCE_METHODS: Readonly<Record<string, SolidResourceKind>> = { addEventListener: "listener", subscribe: "subscription" }
-
-const RULE_KIND: Readonly<Record<SolidRuleId, SolidObligationKind>> = {
-  "solid/props-destructure-reactivity-loss": "props-tracking",
-  "solid/effect-signal-cycle": "effect-cycle",
-  "solid/memo-impure-write": "memo-purity",
-  "solid/async-owner-loss": "async-owner",
-  "solid/effect-missing-cleanup": "effect-cleanup",
-}
+export type { SolidDetailKind, SolidExtractionResult, SolidObligation, SolidObligationKind, SolidResourceKind, SolidRuleId }
 
 /** Fast substring check for whether source text may import from SolidJS. */
 export const hasSolidImportCue = (code: string): boolean => SOLID_CUE_SUBSTRINGS.some((s) => code.includes(s))
-
-const isSolidSpec = (spec: string): boolean => spec === "solid-js" || spec.startsWith("solid-js/") || spec.startsWith("@solidjs/")
-const isFnLike = (ts: TsModule, n: TsNode): n is FnLike => ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)
-const isJsxNode = (ts: TsModule, n: TsNode): boolean => ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)
-const isConditionalNode = (ts: TsModule, n: TsNode): boolean => ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isBinaryExpression(n)
-const isAsyncFn = (ts: TsModule, fn: FnLike): boolean => (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async) !== 0
-const identText = (ts: TsModule, node: TsNode | undefined): string | undefined => (node !== undefined && ts.isIdentifier(node) ? node.text : undefined)
-
-const emit = (
-  ctx: ExtractCtx,
-  ruleId: SolidRuleId,
-  ok: boolean,
-  line: number,
-  symbol: string,
-  detailKind: SolidDetailKind,
-  detail: string,
-  extra?: Pick<SolidObligation, "counterexample" | "hasGuard" | "partnerSymbol">
-): void => {
-  ctx.counter += 1
-  const kind = RULE_KIND[ruleId]
-  ctx.obligations.push({ id: `${kind.replaceAll("-", "_")}_${ctx.counter}`, ruleId, kind, ok, file: ctx.file, line, symbol, detailKind, detail, ...extra })
-}
-
-const addSpecifier = (el: import("typescript").ImportSpecifier, buckets: AliasBuckets): void => {
-  const imported = el.propertyName?.text ?? el.name.text
-  if (imported in HOOK_CANON) buckets[imported as SolidHook].add(el.name.text)
-  if (EFFECT_NAMES.has(imported)) buckets.createEffect.add(el.name.text)
-}
-const collectImportClause = (ts: TsModule, clause: ImportClause, buckets: AliasBuckets): void => {
-  const bindings = clause.namedBindings
-  if (bindings === undefined) return
-  if (ts.isNamespaceImport(bindings)) buckets.namespaces.add(bindings.name.text)
-  else bindings.elements.forEach((el) => addSpecifier(el, buckets))
-}
-const solidImportOf = (ts: TsModule, st: TsNode): import("typescript").ImportDeclaration | undefined =>
-  ts.isImportDeclaration(st) && ts.isStringLiteral(st.moduleSpecifier) && isSolidSpec(st.moduleSpecifier.text) ? st : undefined
-
-const collectSolidImports = (ts: TsModule, sf: TsSourceFile): { readonly aliases: AliasBuckets; readonly imports: readonly string[] } => {
-  const aliases: AliasBuckets = {
-    createSignal: new Set(),
-    createEffect: new Set(),
-    createMemo: new Set(),
-    onCleanup: new Set(),
-    untrack: new Set(),
-    namespaces: new Set(),
-  }
-  const matched = sf.statements.flatMap((st) => solidImportOf(ts, st) ?? [])
-  matched.forEach((st) => {
-    if (st.importClause !== undefined) collectImportClause(ts, st.importClause, aliases)
-  })
-  return { aliases, imports: matched.map((st) => (st.moduleSpecifier as import("typescript").StringLiteral).text) }
-}
-
-const isNsCall = (ts: TsModule, u: TsExpression, ns: ReadonlySet<string>, canon: ReadonlySet<string>): boolean =>
-  ts.isPropertyAccessExpression(u) && ts.isIdentifier(u.expression) && ns.has(u.expression.text) && canon.has(u.name.text)
-const isSolidHook = (ctx: ExtractCtx, e: TsExpression, hook: SolidHook): boolean => {
-  const u = unwrapExpr(ctx.ts, e)
-  return ctx.ts.isIdentifier(u) ? ctx.aliases[hook].has(u.text) : isNsCall(ctx.ts, u, ctx.aliases.namespaces, HOOK_CANON[hook])
-}
-
-const identOfBinding = (ts: TsModule, el: import("typescript").ArrayBindingElement | undefined): string | undefined =>
-  el !== undefined && ts.isBindingElement(el) && ts.isIdentifier(el.name) ? el.name.text : undefined
-const isSignalDecl = (ctx: ExtractCtx, decl: VariableDeclaration): boolean => {
-  if (decl.initializer === undefined) return false
-  const init = unwrapExpr(ctx.ts, decl.initializer)
-  return ctx.ts.isCallExpression(init) && isSolidHook(ctx, init.expression, "createSignal")
-}
-const addSignalPair = (g: string | undefined, s: string | undefined, gs: Set<string>, ss: Set<string>, s2g: Map<string, string>): void => {
-  if (g === undefined) return
-  gs.add(g)
-  if (s === undefined) return
-  ss.add(s)
-  s2g.set(s, g)
-}
-const recordSignalDecl = (ctx: ExtractCtx, decl: VariableDeclaration, gs: Set<string>, ss: Set<string>, s2g: Map<string, string>): void => {
-  if (!isSignalDecl(ctx, decl) || !ctx.ts.isArrayBindingPattern(decl.name)) return
-  addSignalPair(identOfBinding(ctx.ts, decl.name.elements[0]), identOfBinding(ctx.ts, decl.name.elements[1]), gs, ss, s2g)
-}
-const collectSignals = (ts: TsModule, sf: TsSourceFile, aliases: AliasBuckets): SignalEnv => {
-  const gs = new Set<string>()
-  const ss = new Set<string>()
-  const s2g = new Map<string, string>()
-  const tmp: ExtractCtx = { ts, sf, file: "", aliases, env: { getters: gs, setters: ss, setterToGetter: s2g }, obligations: [], edges: [], counter: 0 }
-  const visit = (n: TsNode): void => {
-    if (ts.isVariableDeclaration(n)) recordSignalDecl(tmp, n, gs, ss, s2g)
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-  return { getters: gs, setters: ss, setterToGetter: s2g }
-}
-
-const containsJsx = (ts: TsModule, root: TsNode): boolean => {
-  let found = false
-  const visit = (n: TsNode): void => {
-    if (found || isJsxNode(ts, n)) found = true
-    else ts.forEachChild(n, visit)
-  }
-  visit(root)
-  return found
-}
-const fnNameOf = (ts: TsModule, fn: FnLike): string | undefined => identText(ts, fn.name) ?? (ts.isVariableDeclaration(fn.parent) ? identText(ts, fn.parent.name) : undefined)
-const getterCallName = (ctx: ExtractCtx, n: TsNode): string | undefined => {
-  if (!ctx.ts.isCallExpression(n)) return undefined
-  const callee = unwrapExpr(ctx.ts, n.expression)
-  return ctx.ts.isIdentifier(callee) && ctx.env.getters.has(callee.text) ? callee.text : undefined
-}
-const setterCallName = (ctx: ExtractCtx, n: CallExpr): string | undefined => {
-  const callee = unwrapExpr(ctx.ts, n.expression)
-  return ctx.ts.isIdentifier(callee) && ctx.env.setters.has(callee.text) ? callee.text : undefined
-}
 
 const checkDestructuredParam = (ctx: ExtractCtx, fn: FnLike, compName: string): boolean => {
   const first = fn.parameters[0]
@@ -214,7 +54,10 @@ const checkDestructuredParam = (ctx: ExtractCtx, fn: FnLike, compName: string): 
     compName,
     "destructured-param",
     `Component "${compName}" destructures props ({ ${names} }), breaking SolidJS Proxy tracking.`,
-    { counterexample: `At ${ctx.file}:${line}, { ${names} } is read once in ${compName}'s parameter list; parent prop updates will not propagate.` }
+    {
+      counterexample: `At ${ctx.file}:${line}, { ${names} } is read once in ${compName}'s parameter list; parent prop updates will not propagate.`,
+      propsOps: [{ access: "DestructuredParam", site: "TopLevelBody" }],
+    }
   )
   return true
 }
@@ -233,7 +76,10 @@ const scanTopLevelRead = (ctx: ExtractCtx, node: TsNode, compName: string, hits:
       g,
       "top-level-signal",
       `Component "${compName}" calls signal getter "${g}()" at top level outside JSX, effect, or memo.`,
-      { counterexample: `At ${ctx.file}:${line}, ${g}() captures a one-time snapshot during ${compName} mount and stops updating reactively.` }
+      {
+        counterexample: `At ${ctx.file}:${line}, ${g}() captures a one-time snapshot during ${compName} mount and stops updating reactively.`,
+        propsOps: [{ access: "TopLevelSignalRead", site: "TopLevelBody" }],
+      }
     )
   }
   ctx.ts.forEachChild(node, (child) => scanTopLevelRead(ctx, child, compName, hits))
@@ -266,7 +112,8 @@ const emitTrackedIfClean = (ctx: ExtractCtx, fn: FnLike, name: string, clean: bo
     lineOf(ctx.sf, fn),
     name,
     "tracked-access",
-    `Component "${name}" preserves SolidJS reactive tracking on props/signal reads.`
+    `Component "${name}" preserves SolidJS reactive tracking on props/signal reads.`,
+    { propsOps: [{ access: "TrackedPropAccess", site: "ReactiveTracking" }] }
   )
 }
 const inspectComponent = (ctx: ExtractCtx, fn: FnLike): void => {
@@ -278,14 +125,6 @@ const inspectComponent = (ctx: ExtractCtx, fn: FnLike): void => {
   emitTrackedIfClean(ctx, fn, name, !badParam && hits.length === 0)
 }
 
-const hasGuardAncestor = (ts: TsModule, n: TsNode, stopAt: TsNode): boolean => {
-  let cur: TsNode | undefined = n.parent
-  while (cur !== undefined && cur !== stopAt) {
-    if (isConditionalNode(ts, cur)) return true
-    cur = cur.parent
-  }
-  return false
-}
 const recordIdentAccess = (ctx: ExtractCtx, name: string, call: CallExpr, root: TsNode, inUntrack: boolean, reads: string[], writes: EffectWrite[]): void => {
   if (!inUntrack && ctx.env.getters.has(name)) reads.push(name)
   const paired = ctx.env.setterToGetter.get(name)
@@ -341,12 +180,36 @@ const collectResources = (ctx: ExtractCtx, root: TsNode): readonly ResourceHit[]
   return out
 }
 
-const flagAsyncCall = (ctx: ExtractCtx, call: CallExpr, state: AsyncScanState): void => {
+const scanSolidAsyncBranch = (ctx: ExtractCtx, root: TsNode, initialAfter: boolean) => {
+  let after = initialAfter
+  let pre = 0
+  let post = 0
+  let postCleanup = false
+  const visit = (n: TsNode): void => {
+    if (ctx.ts.isAwaitExpression(n)) {
+      visit(n.expression)
+      after = true
+      return
+    }
+    if (ctx.ts.isCallExpression(n)) {
+      if (isSolidHook(ctx, n.expression, "onCleanup") && after) postCleanup = true
+      if (getterCallName(ctx, n) !== undefined) {
+        if (after) post += 1
+        else pre += 1
+      }
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return { pre, post, postCleanup }
+}
+const flagAsyncCall = (ctx: ExtractCtx, call: CallExpr, state: AsyncScanState, asyncBranches: NonNullable<SolidObligation["asyncBranches"]>): void => {
   const line = lineOf(ctx.sf, call)
   if (isSolidHook(ctx, call.expression, "onCleanup")) {
     state.bad = true
     emit(ctx, "solid/async-owner-loss", false, line, "onCleanup", "async-cleanup", "Calling onCleanup() after await executes with a null SolidJS Owner and never runs teardown.", {
       counterexample: `At ${ctx.file}:${line}, onCleanup() runs after await where SolidJS getOwner() is null.`,
+      asyncBranches,
     })
     return
   }
@@ -355,21 +218,23 @@ const flagAsyncCall = (ctx: ExtractCtx, call: CallExpr, state: AsyncScanState): 
   state.bad = true
   emit(ctx, "solid/async-owner-loss", false, line, g, "async-read", `Reading signal "${g}()" after await loses reactive tracking because SolidJS Owner is null.`, {
     counterexample: `At ${ctx.file}:${line}, ${g}() executes in a microtask after await with no active tracking scope.`,
+    asyncBranches,
   })
 }
-const checkAsyncNode = (ctx: ExtractCtx, n: TsNode, state: AsyncScanState): void => {
+const checkAsyncNode = (ctx: ExtractCtx, n: TsNode, state: AsyncScanState, asyncBranches: NonNullable<SolidObligation["asyncBranches"]>): void => {
   if (ctx.ts.isAwaitExpression(n)) {
-    checkAsyncNode(ctx, n.expression, state)
+    checkAsyncNode(ctx, n.expression, state, asyncBranches)
     state.seenAwait = true
     return
   }
-  if (state.seenAwait && ctx.ts.isCallExpression(n)) flagAsyncCall(ctx, n, state)
-  ctx.ts.forEachChild(n, (c) => checkAsyncNode(ctx, c, state))
+  if (state.seenAwait && ctx.ts.isCallExpression(n)) flagAsyncCall(ctx, n, state, asyncBranches)
+  ctx.ts.forEachChild(n, (c) => checkAsyncNode(ctx, c, state, asyncBranches))
 }
 const inspectAsyncOwner = (ctx: ExtractCtx, fn: FnLike): void => {
   if (!isAsyncFn(ctx.ts, fn) || fn.body === undefined) return
+  const asyncBranches = collectSolidAsyncBranches(ctx.ts, ctx.sf, fn.body, "async-scope", (n, after) => scanSolidAsyncBranch(ctx, n, after))
   const state: AsyncScanState = { seenAwait: false, bad: false }
-  checkAsyncNode(ctx, fn.body, state)
+  checkAsyncNode(ctx, fn.body, state, asyncBranches)
   if (!state.bad) {
     emit(
       ctx,
@@ -378,7 +243,8 @@ const inspectAsyncOwner = (ctx: ExtractCtx, fn: FnLike): void => {
       lineOf(ctx.sf, fn),
       "async-scope",
       "pre-await-owner",
-      "Async reactive callback accesses signals and onCleanup only before the first await."
+      "Async reactive callback accesses signals and onCleanup only before the first await.",
+      { asyncBranches }
     )
   }
 }
@@ -400,21 +266,37 @@ const recordEffectCycles = (ctx: ExtractCtx, access: EffectAccess, line: number)
   })
 }
 
-const callbackBodyOf = (ts: TsModule, call: CallExpr): FnLike | undefined => {
-  const arg = call.arguments[0]
-  return arg !== undefined && isFnLike(ts, arg) && arg.body !== undefined ? arg : undefined
-}
-const pushCleanupOb = (ctx: ExtractCtx, res: ResourceHit, ok: boolean): void => {
+const pushCleanupOb = (ctx: ExtractCtx, res: ResourceHit, ok: boolean, cleanupBranches: NonNullable<SolidObligation["cleanupBranches"]>): void => {
   const detail = ok ? `createEffect pairs ${res.symbol} with onCleanup().` : `createEffect acquires ${res.kind} via "${res.symbol}" without registering onCleanup().`
-  const extra = ok ? undefined : { counterexample: `At ${ctx.file}:${res.line}, re-running or disposing the effect leaks ${res.symbol}.` }
+  const extra = ok ? { cleanupBranches } : { counterexample: `At ${ctx.file}:${res.line}, re-running or disposing the effect leaks ${res.symbol}.`, cleanupBranches }
   emit(ctx, "solid/effect-missing-cleanup", ok, res.line, res.symbol, res.kind, detail, extra)
+}
+const hasSolidCleanupCall = (ctx: ExtractCtx, root: TsNode): boolean => {
+  let found = false
+  const visit = (n: TsNode): void => {
+    if (found) return
+    if (ctx.ts.isCallExpression(n) && isSolidHook(ctx, n.expression, "onCleanup")) {
+      found = true
+      return
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return found
 }
 const inspectEffect = (ctx: ExtractCtx, call: CallExpr): void => {
   const fn = callbackBodyOf(ctx.ts, call)
   if (fn === undefined || fn.body === undefined) return
   const access = collectEffectAccess(ctx, fn.body)
   recordEffectCycles(ctx, access, lineOf(ctx.sf, call))
-  collectResources(ctx, fn.body).forEach((res) => pushCleanupOb(ctx, res, access.hasCleanup))
+  const cleanupBranches = collectSolidCleanupBranches(
+    ctx.ts,
+    ctx.sf,
+    fn.body,
+    (n) => collectResources(ctx, n).length > 0,
+    (n) => hasSolidCleanupCall(ctx, n)
+  )
+  collectResources(ctx, fn.body).forEach((res) => pushCleanupOb(ctx, res, access.hasCleanup, cleanupBranches))
   inspectAsyncOwner(ctx, fn)
 }
 
@@ -433,17 +315,78 @@ const findMemoWrites = (ctx: ExtractCtx, root: TsNode): readonly { readonly sett
   visit(root)
   return hits
 }
+const collectMemoBranches = (ctx: ExtractCtx, root: TsNode): readonly { readonly label: string; readonly reads: number; readonly writes: number }[] => {
+  const out: { label: string; reads: number; writes: number }[] = []
+  const visit = (n: TsNode): void => {
+    if (ctx.ts.isIfStatement(n)) {
+      const label = n.expression.getText(ctx.sf).trim() || "if"
+      out.push(
+        { label, reads: 1, writes: findMemoWrites(ctx, n.thenStatement).length },
+        { label: n.elseStatement ? `else (${label})` : `fallthrough (${label})`, reads: 1, writes: n.elseStatement ? findMemoWrites(ctx, n.elseStatement).length : 0 }
+      )
+      return
+    }
+    if (ctx.ts.isSwitchStatement(n)) {
+      for (const cl of n.caseBlock.clauses) {
+        const label = ctx.ts.isCaseClause(cl) ? `case ${cl.expression.getText(ctx.sf).trim()}` : "default"
+        out.push({ label, reads: 1, writes: cl.statements.flatMap((st) => findMemoWrites(ctx, st)).length })
+      }
+      return
+    }
+    if (ctx.ts.isTryStatement(n)) {
+      out.push({ label: "try", reads: 1, writes: findMemoWrites(ctx, n.tryBlock).length })
+      if (n.catchClause !== undefined) out.push({ label: "catch", reads: 1, writes: findMemoWrites(ctx, n.catchClause.block).length })
+      if (n.finallyBlock !== undefined) out.push({ label: "finally", reads: 1, writes: findMemoWrites(ctx, n.finallyBlock).length })
+      return
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return out.length > 0 ? out : [{ label: "createMemo", reads: 1, writes: findMemoWrites(ctx, root).length }]
+}
+const pushMemoOb = (
+  ctx: ExtractCtx,
+  ok: boolean,
+  line: number,
+  symbol: string,
+  detailKind: SolidDetailKind,
+  detail: string,
+  branches: NonNullable<SolidObligation["branches"]>,
+  counterexample?: string
+): void => {
+  ctx.counter += 1
+  ctx.obligations.push({
+    id: `memo_purity_${ctx.counter}`,
+    ruleId: "solid/memo-impure-write",
+    kind: "memo-purity",
+    ok,
+    file: ctx.file,
+    line,
+    symbol,
+    detailKind,
+    detail,
+    branches,
+    ...(counterexample !== undefined ? { counterexample } : {}),
+  })
+}
 const inspectMemo = (ctx: ExtractCtx, call: CallExpr): void => {
   const fn = callbackBodyOf(ctx.ts, call)
-  if (fn === undefined || fn.body === undefined) return
+  if (fn?.body === undefined) return
   const writes = findMemoWrites(ctx, fn.body)
+  const branches = collectMemoBranches(ctx, fn.body)
   writes.forEach((w) =>
-    emit(ctx, "solid/memo-impure-write", false, w.line, w.setter, "impure-memo", `createMemo calls signal setter "${w.setter}()" during reactive derivation.`, {
-      counterexample: `At ${ctx.file}:${w.line}, mutating state via ${w.setter}() inside createMemo violates glitch-free memo purity.`,
-    })
+    pushMemoOb(
+      ctx,
+      false,
+      w.line,
+      w.setter,
+      "impure-memo",
+      `createMemo calls signal setter "${w.setter}()" during reactive derivation.`,
+      branches,
+      `At ${ctx.file}:${w.line}, mutating state via ${w.setter}() inside createMemo violates glitch-free memo purity.`
+    )
   )
-  if (writes.length === 0)
-    emit(ctx, "solid/memo-impure-write", true, lineOf(ctx.sf, call), "createMemo", "pure-memo", "createMemo performs no signal setter writes during evaluation.")
+  if (writes.length === 0) pushMemoOb(ctx, true, lineOf(ctx.sf, call), "createMemo", "pure-memo", "createMemo performs no signal setter writes during evaluation.", branches)
   inspectAsyncOwner(ctx, fn)
 }
 

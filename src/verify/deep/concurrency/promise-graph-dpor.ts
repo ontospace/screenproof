@@ -1,6 +1,7 @@
 // Bounded 2-invocation DPOR race-exploration helpers for promise-graph async CFG verification.
-import type { ProofLevel } from "../../../receipt"
+import type { EngineReceipt, ProofLevel } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
+import { checkFinallyClearSmt, checkSignalDropSmt, checkStaleOverwriteSmt, checkUnhandledAbortSmt, type ConcurrencySmtOptions } from "./interleaving-z3"
 
 export type PromiseGraphFindingCode = "stale-response-overwrite" | "premature-finally-loading" | "unhandled-abort-error" | "abortsignal-not-threaded"
 export interface PromiseGraphFinding {
@@ -243,4 +244,66 @@ export const runSignalDpor = (drop: SignalDropSite): { explored: number; finding
     ? `Helper "${drop.helperName}" accepts signal "${drop.signalParam}" but does not forward it to leaf ${drop.leafCallee}(...).`
     : `AbortController is active, but ${drop.leafCallee}(...) does not receive its signal.`
   return { explored: res.explored, ...(res.status === "violated" ? { finding: makeDporFinding("abortsignal-not-threaded", drop.line, msg, res.trace, res.replayToken) } : {}) }
+}
+
+export interface PromiseGraphSmtResult {
+  readonly usedSmt: boolean
+  readonly receipts: readonly EngineReceipt[]
+  readonly findings: readonly PromiseGraphFinding[]
+}
+
+const upgradeFinding = (f: PromiseGraphFinding, witness: string): PromiseGraphFinding => ({
+  ...f,
+  level: "smt-proved",
+  witness,
+})
+
+/** Refine DPOR findings and guarded claims for one async function with real Z3 QF_LIA interleaving proofs. */
+export const refinePromiseGraphWithSmt = async (f: AsyncFnFacts, dporFindings: readonly PromiseGraphFinding[], opts: ConcurrencySmtOptions): Promise<PromiseGraphSmtResult> => {
+  if (opts.useSmt !== true || opts.signal?.aborted === true) return { usedSmt: false, receipts: [], findings: dporFindings }
+  let usedSmt = false
+  const receipts: EngineReceipt[] = []
+  const byCode = new Map<PromiseGraphFindingCode, PromiseGraphFinding>()
+  for (const item of dporFindings) byCode.set(item.code, item)
+  const record = (res: Awaited<ReturnType<typeof checkStaleOverwriteSmt>>, code: PromiseGraphFindingCode): void => {
+    if (res.status === "fallback") return
+    usedSmt = true
+    if (res.status === "unsat" && res.receipt !== undefined) receipts.push(res.receipt)
+    const hit = byCode.get(code)
+    if (res.status === "sat" && res.witness !== undefined && hit !== undefined) byCode.set(code, upgradeFinding(hit, res.witness))
+  }
+  if (f.awaitWrite !== undefined) {
+    const signalCancelsLeaf = f.awaitWrite.passesSignal && f.signalDrops.length === 0
+    record(
+      await checkStaleOverwriteSmt({ setter: f.awaitWrite.setter, hasEpochGuard: f.hasEpochGuard, hasAbortFlagGuard: f.hasAbortFlagGuard, signalCancelsLeaf }, opts),
+      "stale-response-overwrite"
+    )
+  }
+  if (f.finallyClear !== undefined) {
+    const guarded = f.hasInFlightGuard || f.hasEpochGuard || f.hasAbortFlagGuard
+    record(await checkFinallyClearSmt(guarded, opts), "premature-finally-loading")
+  } else if (f.hasInFlightGuard) {
+    record(await checkFinallyClearSmt(true, opts), "premature-finally-loading")
+  }
+  if (f.catchSetError !== undefined && f.hasAbortContext) {
+    record(await checkUnhandledAbortSmt(f.hasAbortErrorGuard, opts), "unhandled-abort-error")
+  }
+  const out = dporFindings.map((item) => byCode.get(item.code) ?? item)
+  return { usedSmt, receipts, findings: out }
+}
+
+/** Refine a single AbortSignal-drop finding via Z3 QF_LIA interleaving proof. */
+export const refineSignalDropWithSmt = async (
+  drop: SignalDropSite,
+  finding: PromiseGraphFinding | undefined,
+  opts: ConcurrencySmtOptions
+): Promise<{ readonly usedSmt: boolean; readonly finding?: PromiseGraphFinding }> => {
+  if (opts.useSmt !== true || opts.signal?.aborted === true || finding === undefined) {
+    return { usedSmt: false, ...(finding !== undefined ? { finding } : {}) }
+  }
+  const res = await checkSignalDropSmt(drop.chain, drop.leafCallee, opts)
+  if (res.status === "sat" && res.witness !== undefined) {
+    return { usedSmt: true, finding: upgradeFinding(finding, res.witness) }
+  }
+  return { usedSmt: res.status !== "fallback", finding }
 }

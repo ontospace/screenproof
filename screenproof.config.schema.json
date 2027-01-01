@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://onto.space/schemas/screenproof.config.schema.json",
+  "$id": "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
   "title": "Screenproof Configuration",
   "description": "Configuration schema for screenproof.config.json and screenproof.config.jsonc.",
   "type": "object",
@@ -22,7 +22,7 @@
     },
     "autoDiscoverPlugins": {
       "type": "boolean",
-      "description": "Automatically discover installed screenproof-plugin-* packages."
+      "description": "Automatically discover direct dependencies declaring a \"screenproof\" field or exports[\"./screenproof\"] in package.json (symlinks and path escapes are rejected). Loads executable plugin code from node_modules; set to false for untrusted repos."
     },
     "extends": {
       "type": "array",
@@ -48,6 +48,13 @@
     "ignore": {
       "type": "array",
       "description": "Glob patterns excluded from verification.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "authFunctions": {
+      "type": "array",
+      "description": "Additional auth assertion function names treated as verified authentication checks (local no-op stubs are still rejected).",
       "items": {
         "type": "string"
       }
@@ -96,7 +103,7 @@
   "$defs": {
     "presetName": {
       "type": "string",
-      "enum": ["recommended", "a11yStrict", "securityStrict", "compliance", "agentic", "performance", "all"]
+      "enum": ["recommended", "strict", "backend", "frontend", "contracts", "a11yStrict", "securityStrict", "compliance", "agentic", "performance", "all"]
     },
     "ruleSeverity": {
       "type": "string",

@@ -37,7 +37,7 @@ const solveViaSmt = async (spec: LinearSpec, ruleId: string, opts: SolveLinearOp
   const queryDigest = computeDigest(query)
   const res = await runZ3Smt2(query, {
     logic: spec.logic,
-    timeoutMs: opts.timeoutMs ?? 5000,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     seed: opts.seed ?? 0,
     ruleId,
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
@@ -80,7 +80,7 @@ const solveViaBayleaf = async (spec: LinearSpec, ruleId: string, opts: SolveLine
   const res = await proveDafnyWithBayleaf(query, {
     fileName: `${spec.name.replaceAll(/[^A-Za-z0-9_]/g, "_")}.dfy`,
     backend: opts.bayleafBackend ?? "auto",
-    timeoutMs: opts.timeoutMs ?? 10_000,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     seed: opts.seed ?? 0,
     ruleId,
     ...(opts.cache !== undefined ? { cache: opts.cache } : {}),

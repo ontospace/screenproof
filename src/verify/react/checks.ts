@@ -10,20 +10,21 @@ export const checkHookInvariance = (comp: LoweredReactComponent): ReactFinding[]
   const findings: ReactFinding[] = []
   for (const hc of comp.hookCalls) {
     if (!hc.conditional) continue
+    const msg =
+      hc.viaHelper !== undefined
+        ? `Aliased hook "${hc.name}" invoked conditionally via helper "${hc.viaHelper}" breaks hook-slot invariance.`
+        : `Hook "${hc.name}" is called inside a conditional branch or loop, breaking hook-slot invariance.`
     findings.push({
       code: hc.viaHelper !== undefined ? "hook-slot-aliased-conditional" : "hook-slot-conditional",
       severity: "error",
       component: comp.name,
       line: hc.line,
       level: "static-ir-proved",
-      message:
-        hc.viaHelper !== undefined
-          ? `Aliased hook "${hc.name}" invoked conditionally via helper "${hc.viaHelper}" breaks hook-slot invariance.`
-          : `Hook "${hc.name}" is called inside a conditional branch or loop, breaking hook-slot invariance.`,
+      message: msg,
       counterexample: `branch=false skips ${hc.name}@${hc.line}; branch=true calls ${hc.name}@${hc.line}`,
     })
   }
-  for (const oh of comp.opaqueHooks) {
+  for (const oh of comp.opaqueHooks)
     findings.push({
       code: "opaque-hook-unmodeled",
       severity: "inconclusive",
@@ -32,7 +33,6 @@ export const checkHookInvariance = (comp: LoweredReactComponent): ReactFinding[]
       level: "static-ir-proved",
       message: `Opaque hook "${oh.name}" has no entry in hookSummaries; fail-closed lowering marks effects inconclusive.`,
     })
-  }
   return findings
 }
 
@@ -65,7 +65,7 @@ export const checkBatchedLostUpdates = async (
     if (directCalls.length === 0) continue
     if (directCalls.length === 1) {
       const only = directCalls[0]!
-      if (only.inLoopOrAsync === true) {
+      if (only.inLoopOrAsync === true)
         findings.push({
           code: "batched-lost-update",
           severity: "error",
@@ -74,35 +74,30 @@ export const checkBatchedLostUpdates = async (
           level: "static-ir-proved",
           message: `Stale state update "${only.setter}(${only.argText})" inside a loop or async callback drops concurrent updates; use "${only.setter}((prev) => ...)".`,
         })
-      } else if (!key.startsWith("effect") && only.deltaStep !== undefined) {
-        const op = only.deltaStep >= 0 ? "+" : "-"
-        const mag = Math.abs(only.deltaStep)
+      else if (!key.startsWith("effect") && only.deltaStep !== undefined)
         findings.push({
           code: "batched-lost-update",
           severity: "info",
           component: comp.name,
           line: only.line,
           level: "static-ir-proved",
-          message: `Single direct update "${only.setter}(${only.argText})" may drop updates if batched; prefer "${only.setter}((prev) => prev ${op} ${mag})".`,
+          message: `Single direct update "${only.setter}(${only.argText})" may drop updates if batched; prefer "${only.setter}((prev) => prev ${only.deltaStep >= 0 ? "+" : "-"} ${Math.abs(only.deltaStep)})".`,
         })
-      }
       continue
     }
-    const first = directCalls[0]!
-    const second = directCalls[1]!
-    const hasRealDeltas = first.deltaStep !== undefined && second.deltaStep !== undefined && first.deltaStep !== 0
-    if (opts.skipSmt !== true && hasRealDeltas) {
-      const d1 = first.deltaStep!
-      const d2 = second.deltaStep!
+    const [first, second] = [directCalls[0]!, directCalls[1]]
+    if (second === undefined) continue
+    if (opts.skipSmt !== true && first.deltaStep !== undefined && second.deltaStep !== undefined && first.deltaStep !== 0) {
+      const [d1, d2] = [first.deltaStep, second.deltaStep]
       const smt = `(set-logic QF_LIA)\n(declare-const s0 Int)\n(declare-const batched_val Int)\n(declare-const functional_val Int)\n(assert (= batched_val (+ s0 ${d2})))\n(assert (= functional_val (+ (+ s0 ${d1}) ${d2})))\n(assert (not (= batched_val functional_val)))\n(check-sat)\n(get-model)\n`
       const res = await runZ3Smt2(smt, {
         logic: "QF_LIA",
         ruleId: `screenproof/react/lost-update/${comp.name}`,
-        timeoutMs: opts.timeoutMs ?? 3000,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
         ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       })
-      if (res.status === "sat" || res.status === "unavailable") {
+      if (res.status === "sat" || res.status === "unavailable")
         findings.push({
           code: "batched-lost-update",
           severity: "error",
@@ -112,10 +107,8 @@ export const checkBatchedLostUpdates = async (
           message: `Batched non-functional calls "${first.setter}(${first.argText})" and "${second.setter}(${second.argText})" lose the first update. Use functional updater form.`,
           counterexample: `s0=0 -> value batch yields ${d2}, functional batch yields ${d1 + d2}`,
         })
-      } else if (res.receipt !== undefined) {
-        receipts.push(res.receipt)
-      }
-    } else {
+      else if (res.receipt !== undefined) receipts.push(res.receipt)
+    } else
       findings.push({
         code: "batched-lost-update",
         severity: "error",
@@ -124,55 +117,61 @@ export const checkBatchedLostUpdates = async (
         level: "static-ir-proved",
         message: `Batched non-functional calls "${first.setter}(${first.argText})" and "${second.setter}(${second.argText})" lose the first update. Use "${first.setter}((prev) => ...)".`,
       })
-    }
   }
   return { findings, receipts }
 }
 
 const normDep = (d: string): string => d.replaceAll("?.", ".")
-const depCovers = (depSet: ReadonlySet<string>, v: string): boolean => {
-  const nv = normDep(v)
-  const root = nv.split(".")[0]!
-  return depSet.has(nv) || depSet.has(root)
+const PROTO_METHOD_TAILS = new Set(
+  "map filter some every reduce reduceRight find findIndex slice length forEach includes indexOf lastIndexOf join flat flatMap keys values entries sort concat".split(" ")
+)
+const stripProtoTail = (v: string): string => {
+  const parts = normDep(v).split(".")
+  while (parts.length > 1 && PROTO_METHOD_TAILS.has(parts[parts.length - 1]!)) parts.pop()
+  return parts.join(".")
+}
+const depCovers = (depSet: ReadonlySet<string>, v: string): boolean => depSet.has(normDep(v)) || depSet.has(normDep(v).split(".")[0]!)
+
+const pushMissingDeps = (
+  findings: ReactFinding[],
+  comp: LoweredReactComponent,
+  hook: {
+    readonly line: number
+    readonly hasDeps: boolean
+    readonly deps: readonly string[]
+    readonly depsIntentIgnore: readonly string[]
+    readonly capturedReactiveVars: readonly string[]
+  },
+  label: string,
+  severity: "error" | "warning",
+  ceFor: (v: string) => string
+): void => {
+  if (!hook.hasDeps || hook.capturedReactiveVars.length === 0) return
+  const [depSet, ignoreSet, seen] = [new Set(hook.deps.map(normDep)), new Set(hook.depsIntentIgnore.map(normDep)), new Set<string>()]
+  for (const raw of hook.capturedReactiveVars) {
+    const v = stripProtoTail(raw)
+    if (seen.has(v) || isRefAccess(v, comp.refVars) || depCovers(depSet, v) || depCovers(ignoreSet, v)) continue
+    seen.add(v)
+    findings.push({
+      code: "missing-effect-dep",
+      severity,
+      component: comp.name,
+      line: hook.line,
+      level: "static-ir-proved",
+      message: `${label} captures reactive binding "${v}" omitted from dependency array.`,
+      counterexample: ceFor(v),
+    })
+  }
 }
 
 /** Check 2-safety dependency soundness for effects, memos, and callbacks honoring `deps-intent`. */
 export const checkDependencySoundness = (comp: LoweredReactComponent): ReactFinding[] => {
   const findings: ReactFinding[] = []
   for (const eff of comp.effects) {
-    if (!eff.hasDeps || eff.depsIntentMountOnly || eff.capturedReactiveVars.length === 0) continue
-    const depSet = new Set(eff.deps.map(normDep))
-    const ignoreSet = new Set(eff.depsIntentIgnore.map(normDep))
-    for (const v of eff.capturedReactiveVars) {
-      if (isRefAccess(v, comp.refVars) || depCovers(depSet, v) || depCovers(ignoreSet, v)) continue
-      findings.push({
-        code: "missing-effect-dep",
-        severity: "error",
-        component: comp.name,
-        line: eff.line,
-        level: "static-ir-proved",
-        message: `${eff.hookName} captures reactive binding "${v}" omitted from dependency array.`,
-        counterexample: `run1(${v}=v0) vs run2(${v}=v1): stale closure skips re-run when deps=[${eff.deps.join(", ")}] unchanged`,
-      })
-    }
+    if (!eff.depsIntentMountOnly)
+      pushMissingDeps(findings, comp, eff, eff.hookName, "error", (v) => `run1(${v}=v0) vs run2(${v}=v1): stale closure skips re-run when deps=[${eff.deps.join(", ")}] unchanged`)
   }
-  for (const m of comp.memoHooks) {
-    if (!m.hasDeps || m.capturedReactiveVars.length === 0) continue
-    const depSet = new Set(m.deps.map(normDep))
-    const ignoreSet = new Set(m.depsIntentIgnore.map(normDep))
-    for (const v of m.capturedReactiveVars) {
-      if (isRefAccess(v, comp.refVars) || depCovers(depSet, v) || depCovers(ignoreSet, v)) continue
-      findings.push({
-        code: "missing-effect-dep",
-        severity: "warning",
-        component: comp.name,
-        line: m.line,
-        level: "static-ir-proved",
-        message: `${m.name} captures reactive binding "${v}" omitted from dependency array.`,
-        counterexample: `stale ${m.name} output when "${v}" changes`,
-      })
-    }
-  }
+  for (const m of comp.memoHooks) pushMissingDeps(findings, comp, m, m.name, "warning", (v) => `stale ${m.name} output when "${v}" changes`)
   return findings
 }
 
@@ -182,31 +181,29 @@ export const checkAsyncAndStrictMode = (comp: LoweredReactComponent): ReactFindi
   for (const eff of comp.effects) {
     for (const ap of eff.asyncContinuations) {
       for (const sc of ap.setterCalls) {
-        if (!sc.guardedByCancel) {
-          findings.push({
-            code: "async-unmount-race",
-            severity: "error",
-            component: comp.name,
-            line: sc.line,
-            level: "static-ir-proved",
-            message: `Setter "${sc.setter}" after ${ap.kind} at line ${ap.line} is not guarded by a cancelled/AbortController check with effect cleanup.`,
-            counterexample: `mount -> start ${ap.id} -> unmount -> resolve -> ${sc.setter}(...) executes on unmounted component`,
-          })
-        }
+        if (sc.guardedByCancel) continue
+        findings.push({
+          code: "async-unmount-race",
+          severity: "error",
+          component: comp.name,
+          line: sc.line,
+          level: "static-ir-proved",
+          message: `Setter "${sc.setter}" after ${ap.kind} at line ${ap.line} is not guarded by a cancelled/AbortController check with effect cleanup.`,
+          counterexample: `mount -> start ${ap.id} -> unmount -> resolve -> ${sc.setter}(...) executes on unmounted component`,
+        })
       }
     }
     for (const res of eff.resources) {
-      if (!res.hasMatchingCleanup) {
-        findings.push({
-          code: "strictmode-resource-leak",
-          severity: "error",
-          component: comp.name,
-          line: res.line,
-          level: "static-ir-proved",
-          message: `Effect acquires ${res.kind} (${res.acquireApi}) without matching teardown; StrictMode double-mount leaks duplicate resources.`,
-          counterexample: `StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=${res.acquireApi} x2`,
-        })
-      }
+      if (res.hasMatchingCleanup) continue
+      findings.push({
+        code: "strictmode-resource-leak",
+        severity: "error",
+        component: comp.name,
+        line: res.line,
+        level: "static-ir-proved",
+        message: `Effect acquires ${res.kind} (${res.acquireApi}) without matching teardown; StrictMode double-mount leaks duplicate resources.`,
+        counterexample: `StrictMode: mount(1) -> unmount(leak=1) -> mount(2): active=${res.acquireApi} x2`,
+      })
     }
   }
   return findings
@@ -214,49 +211,38 @@ export const checkAsyncAndStrictMode = (comp: LoweredReactComponent): ReactFindi
 
 /** Find all non-trivial strongly connected components (size > 1 or self-loop) in the effect state graph. */
 const findCyclicSccs = (edges: ReadonlyMap<string, readonly string[]>): string[][] => {
-  const index = new Map<string, number>()
-  const lowlink = new Map<string, number>()
-  const onStack = new Set<string>()
-  const stack: string[] = []
-  const sccs: string[][] = []
+  const [index, lowlink, onStack, stack, sccs] = [new Map<string, number>(), new Map<string, number>(), new Set<string>(), [] as string[], [] as string[][]]
   let nextIdx = 0
-
   const strongConnect = (v: string): void => {
     index.set(v, nextIdx)
-    lowlink.set(v, nextIdx)
-    nextIdx += 1
+    lowlink.set(v, nextIdx++)
     stack.push(v)
     onStack.add(v)
     for (const w of edges.get(v) ?? []) {
       if (!index.has(w)) {
         strongConnect(w)
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!))
-      } else if (onStack.has(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, index.get(w)!))
-      }
+        const wLow = lowlink.get(w)
+        if (wLow !== undefined) lowlink.set(v, Math.min(lowlink.get(v) ?? wLow, wLow))
+      } else if (onStack.has(w)) lowlink.set(v, Math.min(lowlink.get(v)!, index.get(w)!))
     }
-    if (lowlink.get(v) === index.get(v)) {
-      const comp: string[] = []
-      while (stack.length > 0) {
-        const w = stack.pop()!
-        onStack.delete(w)
-        comp.push(w)
-        if (w === v) break
-      }
-      if (comp.length > 1 || (edges.get(v)?.includes(v) ?? false)) sccs.push(comp)
+    if (lowlink.get(v) !== index.get(v)) return
+    const comp: string[] = []
+    while (stack.length > 0) {
+      const w = stack.pop()!
+      onStack.delete(w)
+      comp.push(w)
+      if (w === v) break
     }
+    if (comp.length > 1 || (edges.get(v)?.includes(v) ?? false)) sccs.push(comp)
   }
-
-  for (const v of edges.keys()) {
-    if (!index.has(v)) strongConnect(v)
-  }
+  for (const v of edges.keys()) if (!index.has(v)) strongConnect(v)
   return sccs
 }
 
-const guardBoundsState = (guardCond: string | undefined, stateVar: string): boolean => {
-  if (guardCond === undefined) return false
-  const esc = stateVar.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return new RegExp(`(?:\\b${esc}\\s*>\\s*0\\b|\\b0\\s*<\\s*${esc}\\b|\\b${esc}\\s*>=\\s*1\\b|\\b1\\s*<=\\s*${esc}\\b)`).test(guardCond)
+export interface LoweredGuardSmt {
+  readonly decls: string
+  readonly smt: string
+  readonly entailsPositive: boolean
 }
 
 const PRIMITIVE_CONST_RE = /^(?:true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/
@@ -270,19 +256,26 @@ type LoopCheckInfo = {
   readonly argText: string
 }
 const isGuardedDirectAssign = (l: LoopCheckInfo): boolean => l.hasGuard && !l.readsStateDirectly && !l.isFunctional
-const isIdempotentConstAssign = (l: LoopCheckInfo): boolean => !l.missingDeps && PRIMITIVE_CONST_RE.test(l.argText.trim())
+const isIdempotentConstAssign = (l: LoopCheckInfo): boolean => PRIMITIVE_CONST_RE.test(l.argText.trim())
 const isConvergentFixedPoint = (l: LoopCheckInfo): boolean => l.delta === undefined && (isGuardedDirectAssign(l) || isIdempotentConstAssign(l))
 
 /**
  * 4-way effect termination lattice:
  * 1. Acyclic => proved (`static-ir-proved`)
- * 2. Every cyclic SCC/self-loop proved with exact-var ranking => proved (`static-ir-proved`)
+ * 2. Every cyclic SCC/self-loop proved with AST-lowered guard & ranking => proved (`static-ir-proved`)
  * 3. Unguarded loop or Z3 `sat` => fail (`effect-infinite-loop`)
  * 4. Unresolved cycle / mutual cycle / Z3 `unknown` or `unavailable` => inconclusive
  */
 export const checkEffectTermination = async (
   comp: LoweredReactComponent,
-  opts: { readonly z3Path?: string; readonly timeoutMs?: number; readonly maxBmcDepth?: number; readonly cache?: VcCache; readonly skipSmt?: boolean }
+  opts: {
+    readonly z3Path?: string
+    readonly timeoutMs?: number
+    readonly maxBmcDepth?: number
+    readonly cache?: VcCache
+    readonly skipSmt?: boolean
+    readonly resolveGuardSmt?: (guardCond: string, stateVar: string) => LoweredGuardSmt | undefined
+  }
 ): Promise<{ readonly lattice: EffectTerminationLattice; readonly findings: ReactFinding[]; readonly receipts: EngineReceipt[] }> => {
   const edges = new Map<string, string[]>()
   const selfLoops: {
@@ -357,8 +350,10 @@ export const checkEffectTermination = async (
     }
     if (!loop.hasGuard && (loop.delta === undefined || loop.delta !== 0)) {
       hasFail = true
-      const step = loop.delta ?? 1
-      const trace = Array.from({ length: maxK }, (_, i) => `${loop.state}=${i * step}`).join(" -> ")
+      const counterexample =
+        loop.delta !== undefined
+          ? `k=${maxK}: ${Array.from({ length: maxK }, (_, i) => `${loop.state}=${i * loop.delta!}`).join(" -> ")}`
+          : `k=${maxK}: unconditional update "${loop.state}" -> re-render -> update "${loop.state}"`
       findings.push({
         code: "effect-infinite-loop",
         severity: "error",
@@ -368,21 +363,34 @@ export const checkEffectTermination = async (
         message: loop.missingDeps
           ? `Effect without dependency array updates "${loop.state}" unconditionally, creating a non-terminating re-render loop.`
           : `Effect updates dependency "${loop.state}" unconditionally, creating a non-terminating re-render cycle (${loop.state} -> ${loop.state}).`,
-        counterexample: `k=${maxK}: ${trace}`,
+        counterexample,
       })
       continue
     }
-    const canCheckRank = loop.hasGuard && loop.delta !== undefined && loop.delta < 0 && guardBoundsState(loop.guardCond, loop.state)
-    if (canCheckRank) {
+    const loweredGuard =
+      loop.hasGuard && loop.delta !== undefined && loop.delta < 0 && loop.guardCond !== undefined ? opts.resolveGuardSmt?.(loop.guardCond, loop.state) : undefined
+    if (loweredGuard !== undefined) {
+      const ruleId = `screenproof/react/termination/${comp.name}/${loop.state}`
       if (opts.skipSmt === true) {
-        witnesses.push(loop.ranking ?? `${loop.state} strictly decreases by ${loop.delta!} toward <= 0`)
+        if (loweredGuard.entailsPositive) witnesses.push(loop.ranking ?? `${loop.state} strictly decreases by ${loop.delta!} toward <= 0`)
+        else {
+          hasUnresolved = true
+          findings.push({
+            code: "effect-cycle-unresolved",
+            severity: "inconclusive",
+            component: comp.name,
+            line: loop.line,
+            level: "bounded-model-checked",
+            message: `Guard "${loop.guardCond}" does not entail ${loop.state} > 0; cannot prove termination without SMT.`,
+          })
+        }
         continue
       }
-      const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n(assert (> n 0))\n(assert (= n_next (+ n ${loop.delta!})))\n(assert (not (and (>= (ite (> n_next 0) n_next 0) 0) (< (ite (> n_next 0) n_next 0) n))))\n(check-sat)\n`
+      const smt = `(set-logic QF_LIA)\n(declare-const n Int)\n(declare-const n_next Int)\n${loweredGuard.decls}(assert ${loweredGuard.smt})\n(assert (= n_next (+ n ${loop.delta!})))\n(assert (not (and (>= (ite (> n_next 0) n_next 0) 0) (< (ite (> n_next 0) n_next 0) n))))\n(check-sat)\n`
       const res = await runZ3Smt2(smt, {
         logic: "QF_LIA",
-        ruleId: `screenproof/react/termination/${comp.name}/${loop.state}`,
-        timeoutMs: opts.timeoutMs ?? 3000,
+        ruleId,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
         ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       })
@@ -397,7 +405,7 @@ export const checkEffectTermination = async (
           component: comp.name,
           line: loop.line,
           level: "bounded-model-checked",
-          message: `Ranking check for "${loop.state}" (delta=${loop.delta!}) was refuted by Z3; loop may not terminate.`,
+          message: `Guard "${loop.guardCond}" for "${loop.state}" (delta=${loop.delta!}) does not prevent non-terminating updates; Z3 refuted the ranking check.`,
           ...(res.model !== undefined ? { counterexample: res.model.slice(0, 200) } : {}),
         })
       } else {
@@ -424,8 +432,7 @@ export const checkEffectTermination = async (
     })
   }
 
-  if (hasFail) {
-    const firstErr = findings.find((f) => f.code === "effect-infinite-loop")
+  if (hasFail)
     return {
       lattice: {
         status: "fail",
@@ -433,45 +440,35 @@ export const checkEffectTermination = async (
         level: "bounded-model-checked",
         depth: maxK,
         cycle: firstCycle,
-        counterexample: firstErr?.counterexample ?? `k=${maxK}`,
+        counterexample: findings.find((f) => f.code === "effect-infinite-loop")?.counterexample ?? `k=${maxK}`,
       },
       findings,
       receipts,
     }
-  }
-  if (hasUnresolved) {
-    return {
-      lattice: { status: "inconclusive", reason: "unresolved-cycle", level: "bounded-model-checked", cycle: firstCycle },
-      findings,
-      receipts,
-    }
-  }
-  return {
-    lattice: { status: "proved", reason: "ranking-function", level: "static-ir-proved", witness: witnesses.join("; ") },
-    findings: [],
-    receipts,
-  }
+  if (hasUnresolved) return { lattice: { status: "inconclusive", reason: "unresolved-cycle", level: "bounded-model-checked", cycle: firstCycle }, findings, receipts }
+  return { lattice: { status: "proved", reason: "ranking-function", level: "static-ir-proved", witness: witnesses.join("; ") }, findings: [], receipts }
 }
 
 /** Check cross-helper `useRef` render purity (2-safety) and `useSyncExternalStore` snapshot AllocId stability. */
 export const checkRefsAndSyncStore = (comp: LoweredReactComponent): ReactFinding[] => {
   const findings: ReactFinding[] = []
   for (const rm of comp.refMutationsInRender) {
+    const message =
+      rm.viaHelper !== undefined
+        ? `Ref "${rm.refName}.current" is mutated during render via helper "${rm.viaHelper}", breaking render purity (2-safety).`
+        : `Ref "${rm.refName}.current" is mutated directly during render, breaking render purity (2-safety).`
     findings.push({
       code: "use-ref-render-mutation",
       severity: "error",
       component: comp.name,
       line: rm.line,
       level: "static-ir-proved",
-      message:
-        rm.viaHelper !== undefined
-          ? `Ref "${rm.refName}.current" is mutated during render via helper "${rm.viaHelper}", breaking render purity (2-safety).`
-          : `Ref "${rm.refName}.current" is mutated directly during render, breaking render purity (2-safety).`,
+      message,
       counterexample: `render1(${rm.refName}.current=a) mutates slot -> render2 sees stale/divergent value`,
     })
   }
   for (const store of comp.syncStores) {
-    if (store.allocatesFresh) {
+    if (store.allocatesFresh)
       findings.push({
         code: "sync-store-unstable-snapshot",
         severity: "error",
@@ -481,7 +478,7 @@ export const checkRefsAndSyncStore = (comp: LoweredReactComponent): ReactFinding
         message: "useSyncExternalStore getSnapshot allocates a fresh object/array per call (unstable AllocId), causing infinite re-renders.",
         counterexample: `Object.is(getSnapshot(), getSnapshot()) === false`,
       })
-    } else if (store.usesOpaqueMemo) {
+    else if (store.usesOpaqueMemo)
       findings.push({
         code: "sync-store-opaque-selector",
         severity: "inconclusive",
@@ -490,7 +487,6 @@ export const checkRefsAndSyncStore = (comp: LoweredReactComponent): ReactFinding
         level: "static-ir-proved",
         message: "useSyncExternalStore uses an opaque memoized selector; AllocId stability is inconclusive.",
       })
-    }
   }
   return findings
 }

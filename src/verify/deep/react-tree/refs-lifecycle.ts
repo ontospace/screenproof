@@ -201,17 +201,16 @@ const inspectRefsFile = (ts: TsModule, file: string, sf: TsSourceFile, out: Reac
 const hasRefUnbalanced = (fileFindings: readonly ReactTreeDeepFinding[]): boolean =>
   fileFindings.some((f) => f.code === "react-callback-ref-implicit-return" || f.code === "react-cleanup-stale-ref-read")
 
-const finishRefsResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
-  const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
+const finishRefsResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], _hasFormal: boolean): ReactTreeCheckResult => {
+  const level = "static-ir-proved" as const
   const ok = !findings.some((f) => f.severity === "error")
   const proved = ok
     ? [{ subject: "refs-lifecycle", property: "RefsAndCleanupContracts", level, detail: "All checked ref and cleanup lifecycle contracts passed ReactRenderCommit verification." }]
     : []
-  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+  return upgradeResultWithReceipts(findings, proved, receipts, false)
 }
 
-const markMatchedSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
-  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+const markMatchedSmt = (findings: readonly ReactTreeDeepFinding[], _matched: ReadonlySet<string>): ReactTreeDeepFinding[] => [...findings]
 
 const collectRefFile = (
   ts: TsModule,

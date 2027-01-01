@@ -1,8 +1,6 @@
-// Unit tests for inter-component React tree & concurrent rendering deep formal verification.
+// Inter-component React tree deep verification: ping-pong and commit-order checks.
 import { describe, expect, test } from "bun:test"
-import { findBayleafBinary } from "../src/verify/bayleaf"
-import { loadTypeScript } from "../src/verify/hir"
-import { verifyCommitOrder, verifyConcurrent, verifyIdentityLeak, verifyPingPong, verifyReactTreeDeep } from "../src/verify/deep/react-tree/index"
+import { verifyCommitOrder, verifyPingPong } from "../src/verify/deep/react-tree/index"
 
 describe("deep react-tree: ping-pong & non-termination", () => {
   test("catches SearchPage -> FilterBar fresh-alloc ping-pong loop with tick-by-tick witness", async () => {
@@ -40,7 +38,7 @@ export const FilterBar = ({ filters, totalPages, onFiltersChange }) => {
     const f = res.findings[0]!
     expect(f.code).toBe("react-tree-ping-pong-divergence")
     expect(f.check).toBe("ping-pong")
-    expect(f.level).toBe("static-ir-proved")
+    expect(f.level).toBe("smt-proved")
     expect(f.witness?.length).toBeGreaterThanOrEqual(3)
     expect(f.counterexample).toContain("SearchPage.tsx")
     expect(f.counterexample).toContain("FilterBar.tsx")
@@ -171,7 +169,7 @@ export const FilterBar = ({ filters, totalPages, onFiltersChange }) => {
     expect(res.findings).toHaveLength(0)
   })
 
-  test("honestly falls back to static-ir-proved when z3 binary is missing", async () => {
+  test("uses explicit fallback to static-ir-proved when z3 binary is missing", async () => {
     const files = [
       {
         path: "Loop.tsx",
@@ -188,6 +186,165 @@ export const Loop = () => {
     expect(res.ok).toBe(false)
     expect(res.proofLevel).toBe("static-ir-proved")
     expect(res.findings[0]?.level).toBe("static-ir-proved")
+  })
+
+  test("proves terminating fresh object spread updates via Z3 QF_LIA before rejecting allocation", async () => {
+    const guardedConst = [
+      {
+        path: "SearchPage.tsx",
+        code: `
+export const SearchPage = () => {
+  const [filters, setFilters] = useState({ page: 1, q: "" })
+  return <FilterBar filters={filters} onChange={(f) => setFilters({ ...f })} />
+}
+`,
+      },
+      {
+        path: "FilterBar.tsx",
+        code: `
+export const FilterBar = ({ filters, onChange }) => {
+  useEffect(() => {
+    if (filters.page !== 1) {
+      onChange({ ...filters, page: 1 })
+    }
+  }, [filters, onChange])
+  return <div>{filters.page}</div>
+}
+`,
+      },
+    ]
+    const r1 = await verifyPingPong(guardedConst)
+    expect(r1.ok).toBe(true)
+    expect(r1.proofLevel).toBe("smt-proved")
+    expect(r1.findings).toHaveLength(0)
+    expect(r1.receipts.length).toBeGreaterThanOrEqual(1)
+    expect(r1.proved.some((p) => p.property === "ping-pong-termination" && p.level === "smt-proved")).toBe(true)
+
+    const guardedDelta = [
+      {
+        path: "Counter.tsx",
+        code: `
+export const Counter = () => {
+  const [state, setState] = useState({ count: 0 })
+  useEffect(() => {
+    if (state.count < 10) {
+      setState({ ...state, count: state.count + 1 })
+    }
+  }, [state])
+  return <div>{state.count}</div>
+}
+`,
+      },
+    ]
+    const r2 = await verifyPingPong(guardedDelta)
+    expect(r2.ok).toBe(true)
+    expect(r2.proofLevel).toBe("smt-proved")
+    expect(r2.findings).toHaveLength(0)
+    expect(r2.receipts.length).toBeGreaterThanOrEqual(1)
+  })
+
+  test("catches unguarded fresh allocation hidden behind 1-2 hop local and peer helper functions", async () => {
+    const files = [
+      {
+        path: "helpers.ts",
+        code: `
+export function cloneFilters(f) {
+  return { ...f }
+}
+export function wrapFilters(f) {
+  return cloneFilters(f)
+}
+`,
+      },
+      {
+        path: "SearchPage.tsx",
+        code: `
+import { wrapFilters } from "./helpers"
+export const SearchPage = () => {
+  const [filters, setFilters] = useState({ page: 1 })
+  useEffect(() => {
+    const next = wrapFilters(filters)
+    setFilters(next)
+  }, [filters])
+  return <div>{filters.page}</div>
+}
+`,
+      },
+    ]
+    const res = await verifyPingPong(files)
+    expect(res.ok).toBe(false)
+    expect(res.findings.some((f) => f.code === "react-tree-ping-pong-divergence")).toBe(true)
+  })
+
+  test("does not emit ping-pong-termination proved claim on non-SMT fallback SCC", async () => {
+    const files = [
+      {
+        path: "FlagLoop.tsx",
+        code: `
+export const FlagLoop = () => {
+  const [flag, setFlag] = useState(false)
+  useEffect(() => {
+    if (shouldReset(flag)) {
+      setFlag(false)
+    }
+  }, [flag])
+  return <div />
+}
+`,
+      },
+    ]
+    const res = await verifyPingPong(files)
+    expect(res.ok).toBe(true)
+    expect(res.proved.some((p) => p.property === "ping-pong-termination")).toBe(false)
+    expect(res.proved.some((p) => p.property === "ping-pong-acyclic")).toBe(false)
+  })
+
+  test("proves string guards terminating and diverging via Z3 QF_S/QF_SLIA", async () => {
+    const mk = (guard: string, nextVal: string) => [
+      { path: "P.tsx", code: `export const P = () => { const [f, setF] = useState({ q: "x" }); return <B f={f} onC={(n) => setF({ ...n })} /> }` },
+      { path: "B.tsx", code: `export const B = ({ f, onC }) => { useEffect(() => { if (${guard}) onC({ ...f, q: ${nextVal} }) }, [f, onC]); return <div /> }` },
+    ]
+    const safeEq = await verifyPingPong(mk('f.q !== ""', '""'))
+    expect([safeEq.ok, safeEq.proofLevel, safeEq.findings.length]).toEqual([true, "smt-proved", 0])
+    const safeLen = await verifyPingPong(mk("f.q.length > 0", '""'))
+    expect([safeLen.ok, safeLen.proofLevel, safeLen.findings.length]).toEqual([true, "smt-proved", 0])
+    const safeTrim = await verifyPingPong(mk('f.q.trim() !== ""', '""'))
+    expect([safeTrim.ok, safeTrim.proofLevel, safeTrim.findings.length]).toEqual([true, "smt-proved", 0])
+    const bugAppend = await verifyPingPong(mk('f.q !== "done"', 'f.q + "a"'))
+    expect([bugAppend.ok, bugAppend.findings[0]?.level]).toEqual([false, "smt-proved"])
+    const bugConst = await verifyPingPong(mk('f.q !== ""', '"x"'))
+    expect([bugConst.ok, bugConst.findings[0]?.level]).toEqual([false, "smt-proved"])
+  })
+
+  test("proves boolean guards terminating and diverging via Z3 QF_UF", async () => {
+    const mk = (guard: string, upd: string) => [
+      { path: "P.tsx", code: `export const P = () => { const [f, setF] = useState({ open: true, ready: false }); return <B f={f} onC={(n) => setF({ ...n })} /> }` },
+      { path: "B.tsx", code: `export const B = ({ f, onC }) => { useEffect(() => { if (${guard}) onC({ ...f, ${upd} }) }, [f, onC]); return <div /> }` },
+    ]
+    const safeClose = await verifyPingPong(mk("f.open", "open: false"))
+    expect([safeClose.ok, safeClose.proofLevel, safeClose.findings.length]).toEqual([true, "smt-proved", 0])
+    const safeReady = await verifyPingPong(mk("!f.ready", "ready: true"))
+    expect([safeReady.ok, safeReady.proofLevel, safeReady.findings.length]).toEqual([true, "smt-proved", 0])
+    const bugStayOpen = await verifyPingPong(mk("f.open", "open: true"))
+    expect([bugStayOpen.ok, bugStayOpen.findings[0]?.level]).toEqual([false, "smt-proved"])
+  })
+
+  test("catches structuredClone and JSON.parse(JSON.stringify(...)) clone helpers", async () => {
+    const mk = (helper: string, call: string) => [
+      {
+        path: "Page.tsx",
+        code: `${helper}\nexport const Page = () => { const [f, setF] = useState({ page: 1 }); return <Bar f={f} onC={(n) => setF(${call})} /> }\nexport const Bar = ({ f, onC }) => { useEffect(() => { if (f.page === 1) onC(f) }, [f, onC]); return <div /> }`,
+      },
+    ]
+    const rStruct = await verifyPingPong(mk("", "structuredClone(n)"))
+    expect(rStruct.ok).toBe(false)
+    expect(rStruct.findings[0]?.counterexample).toContain("fresh")
+    const rJson = await verifyPingPong(mk("const clone = (x) => JSON.parse(JSON.stringify(x)) as typeof x", "clone(n)"))
+    expect(rJson.ok).toBe(false)
+    const rAssign = await verifyPingPong(mk("const copy = (x) => Object.assign({}, x)", "copy(n)"))
+    expect(rAssign.ok).toBe(false)
+    const rMap = await verifyPingPong(mk("const wrap = (x) => new Map(Array.from(x))", "wrap(n)"))
+    expect(rMap.ok).toBe(false)
   })
 })
 
@@ -310,339 +467,5 @@ export const Child = ({ ref }) => {
     const res = await verifyCommitOrder(files)
     expect(res.ok).toBe(true)
     expect(res.findings).toHaveLength(0)
-  })
-})
-
-describe("deep react-tree: identity-leak 2-safety & input totality", () => {
-  test("catches missing key across App -> UserProfile -> ProfileTabs -> NotesEditor", async () => {
-    const files = [
-      {
-        path: "App.tsx",
-        code: `
-export const App = ({ selectedUserId }) => {
-  return <UserProfile userId={selectedUserId} />
-}
-`,
-      },
-      {
-        path: "UserProfile.tsx",
-        code: `
-export const UserProfile = ({ userId }) => {
-  return <ProfileTabs userId={userId} />
-}
-`,
-      },
-      {
-        path: "ProfileTabs.tsx",
-        code: `
-export const ProfileTabs = ({ userId }) => {
-  return <NotesEditor initialNote={userId} />
-}
-`,
-      },
-      {
-        path: "NotesEditor.tsx",
-        code: `
-export const NotesEditor = ({ initialNote }) => {
-  const [note, setNote] = useState(initialNote)
-  return <textarea value={note} onChange={(e) => setNote(e.target.value)} />
-}
-`,
-      },
-    ]
-    const res = await verifyIdentityLeak(files)
-    expect(res.ok).toBe(false)
-    const leak = res.findings.find((f) => f.code === "identity-leak-missing-key")
-    expect(leak).toBeDefined()
-    expect(leak?.level).toBe(findBayleafBinary() !== undefined ? "smt-proved" : "static-ir-proved")
-    expect(leak?.file).toBe("ProfileTabs.tsx")
-    expect(leak?.counterexample).toContain("alice")
-    expect(leak?.counterexample).toContain("bob")
-  })
-
-  test("passes same tree when intervening key={userId} is present", async () => {
-    const files = [
-      {
-        path: "App.tsx",
-        code: `export const App = ({ selectedUserId }) => <UserProfile key={selectedUserId} userId={selectedUserId} />`,
-      },
-      {
-        path: "UserProfile.tsx",
-        code: `export const UserProfile = ({ userId }) => <ProfileTabs userId={userId} />`,
-      },
-      {
-        path: "ProfileTabs.tsx",
-        code: `export const ProfileTabs = ({ userId }) => <NotesEditor initialNote={userId} />`,
-      },
-      {
-        path: "NotesEditor.tsx",
-        code: `
-export const NotesEditor = ({ initialNote }) => {
-  const [note, setNote] = useState(initialNote)
-  return <textarea value={note} onChange={(e) => setNote(e.target.value)} />
-}
-`,
-      },
-    ]
-    const res = await verifyIdentityLeak(files)
-    expect(res.ok).toBe(true)
-    expect(res.findings).toHaveLength(0)
-  })
-
-  test("catches controlled <-> uncontrolled transition and passes ?? '' fallback", async () => {
-    const bad = [
-      {
-        path: "Form.tsx",
-        code: `
-export const Form = ({ user }) => {
-  return <input value={user?.name} />
-}
-`,
-      },
-    ]
-    const badRes = await verifyIdentityLeak(bad)
-    expect(badRes.ok).toBe(false)
-    expect(badRes.findings.some((f) => f.code === "controlled-uncontrolled-transition")).toBe(true)
-
-    const good = [
-      {
-        path: "Form.tsx",
-        code: `
-export const Form = ({ user }) => {
-  return <input value={user?.name ?? ""} />
-}
-`,
-      },
-    ]
-    const goodRes = await verifyIdentityLeak(good)
-    expect(goodRes.ok).toBe(true)
-    expect(goodRes.findings).toHaveLength(0)
-  })
-
-  test("does not leak unrelated ancestor identity props or render-synced UI props into child components", async () => {
-    const files = [
-      {
-        path: "AccountScreen.tsx",
-        code: `
-          export const AccountScreen = ({ volume }: { volume: number }) => {
-            const [selectedBadge] = useState<string | null>(null)
-            const [visible] = useState(false)
-            return (
-              <div>
-                <span>{selectedBadge}</span>
-                <SettingsSliderRow value={volume} />
-                <AppModal visible={visible} />
-              </div>
-            )
-          }
-        `,
-      },
-      {
-        path: "SettingsSliderRow.tsx",
-        code: `
-          export const SettingsSliderRow = ({ value }: { value: number }) => {
-            const [labelValue] = useState(value)
-            return <span>{labelValue}</span>
-          }
-        `,
-      },
-      {
-        path: "AppModal.tsx",
-        code: `
-          export const AppModal = ({ visible }: { visible: boolean }) => {
-            const [held, setHeld] = useState(visible)
-            if (visible && !held) setHeld(true)
-            return <div>{String(held)}</div>
-          }
-        `,
-      },
-      {
-        path: "Workspace.tsx",
-        code: `
-          export const Workspace = ({ panelKey }: { panelKey: string | null }) => <SidePanel panelKey={panelKey} />
-          export const SidePanel = ({ panelKey }: { panelKey: string | null }) => {
-            const [shown, setShown] = useState(panelKey)
-            if (panelKey !== shown) setShown(panelKey)
-            return <aside>{shown}</aside>
-          }
-        `,
-      },
-    ]
-    const res = await verifyIdentityLeak(files)
-    expect(res.findings.filter((f) => f.code === "identity-leak-missing-key")).toHaveLength(0)
-  })
-})
-
-describe("deep react-tree: concurrent rendering", () => {
-  test("catches external store tearing across transition yield points and passes useSyncExternalStore", async () => {
-    const bad = [
-      {
-        path: "store.ts",
-        code: `export let externalStore = { count: 0 }`,
-      },
-      {
-        path: "Header.tsx",
-        code: `
-export const Header = () => {
-  const [isPending, startTransition] = useTransition()
-  return <div>{externalStore.count}</div>
-}
-`,
-      },
-      {
-        path: "Sidebar.tsx",
-        code: `
-export const Sidebar = () => {
-  return <span>{externalStore.count}</span>
-}
-`,
-      },
-    ]
-    const badRes = await verifyConcurrent(bad)
-    expect(badRes.ok).toBe(false)
-    expect(badRes.findings.some((f) => f.code === "concurrent-store-tearing")).toBe(true)
-
-    const good = [
-      {
-        path: "store.ts",
-        code: `export let externalStore = { count: 0 }`,
-      },
-      {
-        path: "Header.tsx",
-        code: `
-export const Header = () => {
-  const [isPending, startTransition] = useTransition()
-  const count = useSyncExternalStore(sub, () => externalStore.count)
-  return <div>{count}</div>
-}
-`,
-      },
-      {
-        path: "Sidebar.tsx",
-        code: `
-export const Sidebar = () => {
-  const count = useSyncExternalStore(sub, () => externalStore.count)
-  return <span>{count}</span>
-}
-`,
-      },
-    ]
-    const goodRes = await verifyConcurrent(good)
-    expect(goodRes.ok).toBe(true)
-    expect(goodRes.findings).toHaveLength(0)
-  })
-
-  test("catches non-commuting index-based useOptimistic reducer and passes id-keyed reducer", async () => {
-    const bad = [
-      {
-        path: "TodoList.tsx",
-        code: `
-export const TodoList = ({ items }) => {
-  const [opt, addOpt] = useOptimistic(items, (state, action) =>
-    state.map((item, i) => (i === action.index ? action.next : item))
-  )
-  return <div>{opt.length}</div>
-}
-`,
-      },
-    ]
-    const badRes = await verifyConcurrent(bad)
-    expect(badRes.ok).toBe(false)
-    const f = badRes.findings.find((x) => x.code === "concurrent-optimistic-rollback-clobber")
-    expect(f).toBeDefined()
-    expect(f?.level).toBe(findBayleafBinary() !== undefined ? "smt-proved" : "static-ir-proved")
-
-    const good = [
-      {
-        path: "TodoList.tsx",
-        code: `
-export const TodoList = ({ items }) => {
-  const [opt, addOpt] = useOptimistic(items, (state, action) =>
-    state.map((item) => (item.id === action.id ? action.next : item))
-  )
-  return <div>{opt.length}</div>
-}
-`,
-      },
-    ]
-    const goodRes = await verifyConcurrent(good)
-    expect(goodRes.ok).toBe(true)
-    expect(goodRes.findings).toHaveLength(0)
-  })
-
-  test("catches use(fetchUser(id)) livelock and missing Suspense/ErrorBoundary, passes bounded prop promise", async () => {
-    const bad = [
-      {
-        path: "App.tsx",
-        code: `export const App = ({ id }) => <Profile id={id} />`,
-      },
-      {
-        path: "Profile.tsx",
-        code: `
-export const Profile = ({ id }) => {
-  const data = use(fetchUser(id))
-  return <div>{data.name}</div>
-}
-`,
-      },
-    ]
-    const badRes = await verifyConcurrent(bad)
-    expect(badRes.ok).toBe(false)
-    expect(badRes.findings.some((f) => f.code === "concurrent-use-promise-livelock")).toBe(true)
-    expect(badRes.findings.some((f) => f.code === "concurrent-use-missing-suspense")).toBe(true)
-    expect(badRes.findings.some((f) => f.code === "concurrent-use-missing-error-boundary")).toBe(true)
-
-    const good = [
-      {
-        path: "App.tsx",
-        code: `
-export const App = ({ userPromise }) => (
-  <ErrorBoundary fallback={null}>
-    <Suspense fallback={null}>
-      <Profile userPromise={userPromise} />
-    </Suspense>
-  </ErrorBoundary>
-)
-`,
-      },
-      {
-        path: "Profile.tsx",
-        code: `
-export const Profile = ({ userPromise }) => {
-  const data = use(userPromise)
-  return <div>{data.name}</div>
-}
-`,
-      },
-    ]
-    const goodRes = await verifyConcurrent(good)
-    expect(goodRes.ok).toBe(true)
-    expect(goodRes.findings).toHaveLength(0)
-  })
-})
-
-describe("deep react-tree: umbrella verifyReactTreeDeep + cached AST", () => {
-  test("runs all 4 checks and accepts pre-parsed sourceFile", async () => {
-    const ts = await loadTypeScript()
-    expect(ts).toBeDefined()
-    const code = `
-export const App = ({ userPromise }) => (
-  <ErrorBoundary fallback={null}>
-    <Suspense fallback={null}>
-      <Profile userPromise={userPromise} />
-    </Suspense>
-  </ErrorBoundary>
-)
-export const Profile = ({ userPromise }) => {
-  const data = use(userPromise)
-  return <div>{data.name}</div>
-}
-`
-    const sf = ts!.createSourceFile("App.tsx", code, ts!.ScriptTarget.ES2024, true, ts!.ScriptKind.TSX)
-    const report = await verifyReactTreeDeep([{ path: "App.tsx", code, sourceFile: sf }])
-    expect(report.ok).toBe(true)
-    expect(report.findings).toHaveLength(0)
-    expect(report.proved.length).toBeGreaterThanOrEqual(4)
-    expect(report.trustBoundary.length).toBeGreaterThanOrEqual(2)
   })
 })

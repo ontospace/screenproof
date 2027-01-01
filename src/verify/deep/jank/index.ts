@@ -35,6 +35,7 @@ const emptyLayoutReport = (file: string): LayoutThrashReport => ({
   ok: true,
   file,
   proofLevel: "static-ir-proved",
+  loopsChecked: 0,
   findings: [],
   loopReflowCount: 0,
   hotPathReflowCount: 0,
@@ -45,6 +46,7 @@ const emptyCompositorReport = (file: string): CompositorAnimationReport => ({
   ok: true,
   file,
   proofLevel: "static-ir-proved",
+  animTargetsChecked: 0,
   findings: [],
   receipts: [],
   trustBoundary: [],
@@ -113,31 +115,28 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
   const receipts: readonly EngineReceipt[] = [...frameBudget.receipts]
   const trustBoundary: readonly TrustBoundaryItem[] = [...layoutThrash.trustBoundary, ...compositorAnimation.trustBoundary, ...frameBudget.trustBoundary]
   const proved: ReceiptClaim[] = []
-  if (hasLayoutCue) {
+  if (layoutThrash.loopsChecked > 0 && layoutThrash.ok) {
     proved.push({
       subject: `${fileName} rendering pipeline`,
       property: "no loop-carried forced synchronous layout",
       level: layoutThrash.proofLevel,
-      detail: layoutThrash.ok ? "0 forced reflow loop cycles detected." : `${layoutThrash.loopReflowCount} loop reflow finding(s).`,
+      detail: `0 forced reflow loop cycles detected across ${layoutThrash.loopsChecked} loop(s).`,
     })
   }
-  if (hasAnimCue) {
+  if (compositorAnimation.animTargetsChecked > 0 && compositorAnimation.ok) {
     proved.push({
       subject: `${fileName} compositor layer`,
       property: "compositor-safe animations, bounded layers, passive scroll listeners",
       level: compositorAnimation.proofLevel,
-      detail: compositorAnimation.ok ? "0 compositor error findings." : `${compositorAnimation.findings.filter((f) => f.severity === "error").length} compositor error(s).`,
+      detail: `0 compositor error findings across ${compositorAnimation.animTargetsChecked} target(s).`,
     })
   }
-  if (frameBudget.hotspots.length > 0) {
+  if (frameBudget.hotspots.length > 0 && frameBudget.ok && frameBudget.thresholdN === undefined && frameBudget.solverStatus === "unsat") {
     proved.push({
       subject: `${fileName} frame budget`,
       property: `T_frame(N) <= ${frameBudget.budgetMs}ms for N in [1, ${frameBudget.maxItems}]`,
       level: frameBudget.proofLevel,
-      detail:
-        frameBudget.thresholdN !== undefined
-          ? `Violated at N*=${frameBudget.thresholdN} (${frameBudget.projectedAtThresholdMs}ms > ${frameBudget.budgetMs}ms).`
-          : `Solver status: ${frameBudget.solverStatus} across ${frameBudget.hotspots.length} hot scope(s).`,
+      detail: `Solver status: ${frameBudget.solverStatus} across ${frameBudget.hotspots.length} hot scope(s).`,
     })
   }
 

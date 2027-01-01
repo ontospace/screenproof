@@ -1,7 +1,8 @@
 // Auto-extracts TimedAutomaton and SseFsmSpec models from timers, retry loops, and AbortController/SSE ASTs.
 import type { SseFsmSpec, SseTransition } from "../check/stream/index"
 import type { TimedAutomaton, TimingProperty } from "../check/timing/types"
-import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
+import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
+import { findEnclosingFunction, getCalleeName } from "./ast-helpers"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -38,13 +39,7 @@ export interface ExtractTimingOptions {
   readonly ts?: TsModule
 }
 
-const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
-  let cur: TsExpression = expr
-  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) {
-    cur = cur.expression
-  }
-  return cur
-}
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 21
 
 const numericValue = (ts: TsModule, expr: TsExpression, consts: ReadonlyMap<string, number>): number | undefined => {
   const u = unwrapExpr(ts, expr)
@@ -58,13 +53,6 @@ const numericValue = (ts: TsModule, expr: TsExpression, consts: ReadonlyMap<stri
     const r = numericValue(ts, u.right, consts)
     return l !== undefined && r !== undefined ? l * r : undefined
   }
-  return undefined
-}
-
-const calleeName = (ts: TsModule, expr: TsExpression): string | undefined => {
-  const u = unwrapExpr(ts, expr)
-  if (ts.isIdentifier(u)) return u.text
-  if (ts.isPropertyAccessExpression(u)) return u.name.text
   return undefined
 }
 
@@ -94,7 +82,7 @@ const collectSubtreeSignals = (
 
   const walk = (node: TsNode): void => {
     if (ts.isCallExpression(node)) {
-      const name = calleeName(ts, node.expression)
+      const name = getCalleeName(ts, node.expression)
       if (name === "clearTimeout") hasClearTimeout = true
       else if (name === "clearInterval") hasClearInterval = true
       else if (name === "abort") hasAbortCall = true
@@ -128,17 +116,6 @@ const collectSubtreeSignals = (
     hasReconnectCue,
     hasErrorHandler,
   }
-}
-
-const findEnclosingScope = (ts: TsModule, node: TsNode, sf: TsSourceFile): TsNode => {
-  let cur: TsNode | undefined = node.parent
-  while (cur !== undefined) {
-    if (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur) || ts.isArrowFunction(cur) || ts.isMethodDeclaration(cur)) {
-      return cur
-    }
-    cur = cur.parent
-  }
-  return sf
 }
 
 const findMaxReconnectBound = (ts: TsModule, root: TsNode, sf: TsSourceFile, consts: ReadonlyMap<string, number>): number | undefined => {
@@ -184,7 +161,7 @@ const isUseEffectCallback = (ts: TsModule, scope: TsNode): boolean => {
   if (ts.isArrowFunction(scope) || ts.isFunctionExpression(scope)) {
     const p = scope.parent
     if (p !== undefined && ts.isCallExpression(p)) {
-      const name = calleeName(ts, p.expression)
+      const name = getCalleeName(ts, p.expression)
       return name === "useEffect" || name === "useLayoutEffect"
     }
   }
@@ -215,12 +192,12 @@ export const extractTiming = async (options: ExtractTimingOptions): Promise<Timi
 
   const visit = (node: TsNode): void => {
     if (ts.isCallExpression(node)) {
-      const name = calleeName(ts, node.expression)
+      const name = getCalleeName(ts, node.expression)
       if ((name === "setTimeout" || name === "setInterval") && node.arguments.length >= 2) {
         const delayMs = numericValue(ts, node.arguments[1]!, numericConsts)
         if (delayMs !== undefined && delayMs > 0) {
           timerCount += 1
-          const scope = findEnclosingScope(ts, node, sf)
+          const scope = findEnclosingFunction(ts, node, sf)
           const sig = collectSubtreeSignals(ts, scope)
           const fileSig = collectSubtreeSignals(ts, sf)
           const isInterval = name === "setInterval"
@@ -270,7 +247,7 @@ export const extractTiming = async (options: ExtractTimingOptions): Promise<Timi
       }
 
       if (name === "fetch") {
-        const scope = findEnclosingScope(ts, node, sf)
+        const scope = findEnclosingFunction(ts, node, sf)
         if (!seenSseScopes.has(scope) && hasFetchBodyReader(ts, scope)) {
           const second = node.arguments[1]
           const hasArgSignal = second !== undefined && collectSubtreeSignals(ts, second).hasSignalOption
@@ -279,7 +256,7 @@ export const extractTiming = async (options: ExtractTimingOptions): Promise<Timi
             seenSseScopes.add(scope)
             const cancelsReader = sig.hasAbortCall || sig.hasReaderCancel
             const clearsTimer = sig.hasClearTimeout || sig.hasClearInterval || !sig.hasReconnectCue
-            const maxReconnectAttempts = sig.hasReconnectCue ? (findMaxReconnectBound(ts, scope, sf, numericConsts) ?? 21) : 0
+            const maxReconnectAttempts = sig.hasReconnectCue ? (findMaxReconnectBound(ts, scope, sf, numericConsts) ?? DEFAULT_MAX_RECONNECT_ATTEMPTS) : 0
             const transitions: SseTransition[] = [
               { from: "idle", to: "connecting", event: "connect" },
               { from: "connecting", to: "open", event: "open" },
@@ -315,15 +292,15 @@ export const extractTiming = async (options: ExtractTimingOptions): Promise<Timi
     }
 
     if (ts.isNewExpression(node)) {
-      const ctor = calleeName(ts, node.expression)
+      const ctor = getCalleeName(ts, node.expression)
       if (ctor === "EventSource") {
-        const scope = findEnclosingScope(ts, node, sf)
+        const scope = findEnclosingFunction(ts, node, sf)
         if (!seenSseScopes.has(scope)) {
           seenSseScopes.add(scope)
           const sig = collectSubtreeSignals(ts, scope)
           const cancelsReader = sig.hasEventSourceClose || sig.hasAbortCall
           const clearsTimer = sig.hasClearTimeout || sig.hasClearInterval || !sig.hasReconnectCue
-          const maxReconnectAttempts = sig.hasReconnectCue ? (findMaxReconnectBound(ts, scope, sf, numericConsts) ?? 21) : 0
+          const maxReconnectAttempts = sig.hasReconnectCue ? (findMaxReconnectBound(ts, scope, sf, numericConsts) ?? DEFAULT_MAX_RECONNECT_ATTEMPTS) : 0
           const transitions: SseTransition[] = [
             { from: "idle", to: "connecting", event: "connect" },
             { from: "connecting", to: "open", event: "open" },

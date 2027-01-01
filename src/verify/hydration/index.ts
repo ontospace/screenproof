@@ -91,26 +91,27 @@ const isHelperSkippedNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean
 const isEnvGlobalNode = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean =>
   (ts.isTypeOfExpression(n) || ts.isPropertyAccessExpression(n)) && ENV_ROOTS.has(n.expression.getText(sf))
 
+const isAsyncFnNode = (ts: TsModule, n: TsNode): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
+
+const isFnDeclOrExpr = (ts: TsModule, n: TsNode): n is import("typescript").FunctionLikeDeclarationBase =>
+  ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n)
+
 const isHelperImpureExpr = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean => {
   if (ts.isCallExpression(n)) return IMPURE_CALL_RE.test(n.expression.getText(sf))
-  if (ts.isNewExpression(n)) return /^(?:Date|Intl\.DateTimeFormat|Intl\.NumberFormat)$/.test(n.expression.getText(sf))
+  if (ts.isNewExpression(n)) {
+    const ctor = n.expression.getText(sf)
+    if (ctor === "Date") return n.arguments === undefined || n.arguments.length === 0
+    return /^(?:Intl\.DateTimeFormat|Intl\.NumberFormat)$/.test(ctor)
+  }
   return isEnvGlobalNode(ts, sf, n)
 }
 
+const hasAttrNamed = (ts: TsModule, props: import("typescript").NodeArray<import("typescript").JsxAttributeLike>, name: string): boolean =>
+  props.some((p) => ts.isJsxAttribute(p) && p.name.getText() === name)
 const hasSuppressAttr = (ts: TsModule, node: TsNode): boolean => {
-  let cur: TsNode | undefined = node
-  while (cur !== undefined) {
-    if (ts.isJsxElement(cur)) {
-      for (const prop of cur.openingElement.attributes.properties) {
-        if (ts.isJsxAttribute(prop) && prop.name.getText() === "suppressHydrationWarning") return true
-      }
-    }
-    if (ts.isJsxSelfClosingElement(cur)) {
-      for (const prop of cur.attributes.properties) {
-        if (ts.isJsxAttribute(prop) && prop.name.getText() === "suppressHydrationWarning") return true
-      }
-    }
-    cur = cur.parent
+  for (let cur: TsNode | undefined = node; cur !== undefined; cur = cur.parent) {
+    if (ts.isJsxElement(cur) && hasAttrNamed(ts, cur.openingElement.attributes.properties, "suppressHydrationWarning")) return true
+    if (ts.isJsxSelfClosingElement(cur) && hasAttrNamed(ts, cur.attributes.properties, "suppressHydrationWarning")) return true
   }
   return false
 }
@@ -240,38 +241,39 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     return found
   }
 
-  const isExplicitLocaleArg = (ts: TsModule, arg: import("typescript").Expression | undefined): boolean => {
-    if (arg === undefined) return false
-    if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text.trim().length > 0
-    if (ts.isArrayLiteralExpression(arg) && arg.elements.length > 0) {
-      return arg.elements.every((el) => (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) && el.text.trim().length > 0)
-    }
-    return false
-  }
+  const isNonEmptyStr = (e: import("typescript").Expression | undefined): boolean =>
+    e !== undefined && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) && e.text.trim().length > 0
+  const isExplicitLocaleArg = (arg: import("typescript").Expression | undefined): boolean =>
+    isNonEmptyStr(arg) || (arg !== undefined && ts.isArrayLiteralExpression(arg) && arg.elements.length > 0 && arg.elements.every(isNonEmptyStr))
+  const hasExplicitTimeZoneOption = (arg: import("typescript").Expression | undefined): boolean =>
+    arg !== undefined &&
+    ts.isObjectLiteralExpression(arg) &&
+    arg.properties.some(
+      (p) => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) ? p.name.text : ts.isStringLiteral(p.name) ? p.name.text : "") === "timeZone" && isNonEmptyStr(p.initializer)
+    )
 
-  const hasExplicitTimeZoneOption = (ts: TsModule, arg: import("typescript").Expression | undefined): boolean => {
-    if (arg === undefined || !ts.isObjectLiteralExpression(arg)) return false
-    for (const prop of arg.properties) {
-      if (ts.isPropertyAssignment(prop)) {
-        const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : ""
-        if (key === "timeZone" && (ts.isStringLiteral(prop.initializer) || ts.isNoSubstitutionTemplateLiteral(prop.initializer))) {
-          return prop.initializer.text.trim().length > 0
-        }
-      }
-    }
-    return false
+  const fnNameOf = (n: import("typescript").FunctionLikeDeclarationBase): string => {
+    if (ts.isFunctionDeclaration(n) && n.name) return n.name.text
+    if (n.parent && ts.isVariableDeclaration(n.parent) && ts.isIdentifier(n.parent.name)) return n.parent.name.text
+    return ""
   }
-
   const checkSsrDrift = opts.checkSsrDrift !== false
-  const visit = (node: TsNode, jsxStack: readonly string[], inComponent = false): void => {
-    // Skip non-component top-level functions that never render JSX (e.g. plain event/IPC helpers)
-    if (jsxStack.length === 0 && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) && node.body !== undefined) {
-      if (!containsJsx(node.body)) return
-      visit(node.body, jsxStack, true)
+  const visit = (node: TsNode, jsxStack: readonly string[], inComponent = false, driftAllowed = true): void => {
+    // Restrict SSR-drift strictly to synchronous React component/hook render bodies (exclude async callbacks & module top-level).
+    if (isFnDeclOrExpr(ts, node) && node.body !== undefined) {
+      if (isAsyncFnNode(ts, node)) {
+        if (containsJsx(node.body)) visit(node.body, jsxStack, false, false)
+        return
+      }
+      const fname = fnNameOf(node)
+      const isRenderOrHook = containsJsx(node.body) || /^use[A-Z]/.test(fname)
+      if (!inComponent && jsxStack.length === 0 && !isRenderOrHook) return
+      visit(node.body, jsxStack, isRenderOrHook || inComponent, driftAllowed && !isAsyncFnNode(ts, node))
       return
     }
     // Skip JSX event handler attributes (on[A-Z]*); handlers run only on the client after hydration
     if (ts.isJsxAttribute(node) && /^on[A-Z]/.test(node.name.getText(sf))) return
+    const activeDrift = checkSsrDrift && driftAllowed && (inComponent || jsxStack.length > 0)
 
     // P3 HTML nesting checks
     if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
@@ -319,14 +321,14 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       }
       if (ts.isJsxElement(node)) {
         const nextStack = [...jsxStack, tag]
-        for (const ch of node.children) visit(ch, nextStack)
+        for (const ch of node.children) visit(ch, nextStack, inComponent, driftAllowed)
         return
       }
       return
     }
 
     // `typeof window` / `typeof document` / `typeof navigator` branches
-    if (checkSsrDrift && ts.isTypeOfExpression(node)) {
+    if (activeDrift && ts.isTypeOfExpression(node)) {
       const target = node.expression.getText(sf)
       if (target === "window" || target === "document" || target === "navigator" || target === "localStorage") {
         hasEnvBranch = true
@@ -343,7 +345,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
 
     // `new Date()`, `new Intl.DateTimeFormat(...)`, `new Intl.NumberFormat(...)`
-    if (checkSsrDrift && ts.isNewExpression(node)) {
+    if (activeDrift && ts.isNewExpression(node)) {
       const ctor = node.expression.getText(sf)
       const suppressed = hasSuppressAttr(ts, node)
       if (ctor === "Date" && (node.arguments === undefined || node.arguments.length === 0)) {
@@ -355,8 +357,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
           suppressed,
         })
       } else if (ctor === "Intl.DateTimeFormat") {
-        const pinned = isExplicitLocaleArg(ts, node.arguments?.[0]) && hasExplicitTimeZoneOption(ts, node.arguments?.[1])
-        if (!pinned) {
+        if (!(isExplicitLocaleArg(node.arguments?.[0]) && hasExplicitTimeZoneOption(node.arguments?.[1]))) {
           envCalls.push({
             fnSymbol: "Intl_DateTimeFormat",
             line: lineOf(sf, node),
@@ -366,7 +367,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
           })
         }
       } else if (ctor === "Intl.NumberFormat") {
-        if (!isExplicitLocaleArg(ts, node.arguments?.[0])) {
+        if (!isExplicitLocaleArg(node.arguments?.[0])) {
           envCalls.push({
             fnSymbol: "Intl_NumberFormat",
             line: lineOf(sf, node),
@@ -379,7 +380,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
 
     // Call expressions
-    if (checkSsrDrift && ts.isCallExpression(node)) {
+    if (activeDrift && ts.isCallExpression(node)) {
       const callee = node.expression.getText(sf)
       // Effects execute strictly on the client after hydration
       if (callee === "useEffect" || callee === "useLayoutEffect" || callee === "React.useEffect" || callee === "React.useLayoutEffect") {
@@ -392,8 +393,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       } else if (callee === "Math.random" || callee === "crypto.randomUUID" || callee === "crypto.getRandomValues") {
         envCalls.push({ fnSymbol: callee, line, code: "hydration-random-mismatch", message: `${callee}() produces distinct outputs on SSR vs CSR.`, suppressed })
       } else if (/\.(toLocaleString|toLocaleDateString|toLocaleTimeString|getTimezoneOffset)$/.test(callee)) {
-        const pinned = isExplicitLocaleArg(ts, node.arguments[0]) && hasExplicitTimeZoneOption(ts, node.arguments[1])
-        if (!pinned) {
+        if (!(isExplicitLocaleArg(node.arguments[0]) && hasExplicitTimeZoneOption(node.arguments[1]))) {
           envCalls.push({
             fnSymbol: callee,
             line,
@@ -430,7 +430,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     }
 
     // Direct browser globals in render
-    if (checkSsrDrift && ts.isPropertyAccessExpression(node)) {
+    if (activeDrift && ts.isPropertyAccessExpression(node)) {
       const root = node.expression.getText(sf)
       if (
         (root === "window" || root === "document" || root === "navigator" || root === "localStorage" || root === "sessionStorage") &&
@@ -448,7 +448,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, jsxStack, inComponent))
+    ts.forEachChild(node, (child) => visit(child, jsxStack, inComponent, driftAllowed))
   }
   visit(sf, [])
 
@@ -461,7 +461,7 @@ export const verifyHydration = async (source: string, opts: HydrationOptions = {
     const z3Opts = {
       logic: "UFLIA",
       ruleId: "core/hydration-proof",
-      timeoutMs: opts.timeoutMs ?? 3000,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
       ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),

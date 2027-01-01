@@ -3,7 +3,7 @@ import type { RuleDiagnostic } from "../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../receipt"
 import type { EngineReceipt } from "../receipt"
 import { verifyStatechart } from "../statechart/verify"
-import type { Statechart, StatechartReport, Transition } from "../statechart/types"
+import type { Statechart, StatechartReport } from "../statechart/types"
 import type { SurfaceControlBox, SurfaceDriver, SurfaceGeometrySnapshot, UiFrameworkAdapter } from "../surface"
 
 export { verifyEffectUi } from "./ui-verifier"
@@ -63,6 +63,36 @@ export interface EffectMachineReport {
   readonly receipt?: EngineReceipt
 }
 
+const DEFAULT_VIEWPORT_WIDTH = 1280
+const DEFAULT_VIEWPORT_HEIGHT = 720
+
+const buildEffectStatechart = (
+  id: string,
+  initial: string,
+  variants: readonly EffectTaggedVariant[],
+  rawTransitions: readonly EffectMachineTransition[],
+  expectedActions?: readonly string[]
+): Statechart => ({
+  id,
+  initial,
+  nodes: variants.map((v) => ({
+    id: v._tag,
+    kind: "atomic" as const,
+    ...(v.isTerminal === true ? { isTerminal: true } : {}),
+    ...(v.isRecoveryTarget === true ? { isRecoveryTarget: true } : {}),
+  })),
+  transitions: rawTransitions.map((t, idx) => ({
+    id: `${t.from}_${t.on}_${idx}`,
+    from: t.from,
+    to: t.to,
+    event: t.on,
+    kind: t.isRecovery === true ? "recovery" : "normal",
+    ...(t.actionKey !== undefined ? { actionKey: t.actionKey } : {}),
+  })),
+  errorStates: variants.filter((v) => v.isError === true).map((v) => v._tag),
+  ...(expectedActions !== undefined ? { expectedActions } : {}),
+})
+
 /**
  * Audit an Effect 3.x or 4.x TEA machine with `TaggedEnum` state/message exhaustiveness,
  * `Command` error-channel handling, and full Harel statechart verification.
@@ -96,29 +126,8 @@ export const verifyEffectMachine = (spec: EffectMachineSpec): EffectMachineRepor
     }
   }
 
-  const transitions: Transition[] = spec.transitions.map((t, idx) => ({
-    id: `${t.from}_${t.on}_${idx}`,
-    from: t.from,
-    to: t.to,
-    event: t.on,
-    kind: t.isRecovery === true ? "recovery" : "normal",
-    ...(t.actionKey !== undefined ? { actionKey: t.actionKey } : {}),
-  }))
-
-  const errorStates = spec.stateVariants.filter((v) => v.isError === true).map((v) => v._tag)
-  const statechart: Statechart = {
-    id: spec.id,
-    initial: spec.initial,
-    nodes: spec.stateVariants.map((v) => ({
-      id: v._tag,
-      kind: "atomic" as const,
-      ...(v.isTerminal === true ? { isTerminal: true } : {}),
-      ...(v.isRecoveryTarget === true ? { isRecoveryTarget: true } : {}),
-    })),
-    transitions,
-    errorStates,
-    ...(spec.expectedActions !== undefined ? { expectedActions: spec.expectedActions } : {}),
-  }
+  const statechart = buildEffectStatechart(spec.id, spec.initial, spec.stateVariants, spec.transitions, spec.expectedActions)
+  const transitions = statechart.transitions
 
   const statechartReport = verifyStatechart(statechart)
   for (const f of statechartReport.findings) {
@@ -166,26 +175,7 @@ export interface EffectUiComponentDescriptor {
 
 /** Convert an Effect 4.2 `effect/ui` component descriptor into a `UiFrameworkAdapter`. */
 export const fromEffectUiComponent = (component: EffectUiComponentDescriptor): UiFrameworkAdapter => {
-  const chart: Statechart = {
-    id: component.id,
-    initial: component.initial,
-    nodes: component.states.map((s) => ({
-      id: s._tag,
-      kind: "atomic" as const,
-      ...(s.isTerminal === true ? { isTerminal: true } : {}),
-      ...(s.isRecoveryTarget === true ? { isRecoveryTarget: true } : {}),
-    })),
-    transitions: component.transitions.map((t, idx) => ({
-      id: `${t.from}_${t.on}_${idx}`,
-      from: t.from,
-      to: t.to,
-      event: t.on,
-      kind: t.isRecovery === true ? "recovery" : "normal",
-      ...(t.actionKey !== undefined ? { actionKey: t.actionKey } : {}),
-    })),
-    errorStates: component.states.filter((s) => s.isError === true).map((s) => s._tag),
-    ...(component.expectedActions !== undefined ? { expectedActions: component.expectedActions } : {}),
-  }
+  const chart = buildEffectStatechart(component.id, component.initial, component.states, component.transitions, component.expectedActions)
 
   return {
     framework: "effect-ui",
@@ -224,8 +214,8 @@ export interface TestHostBridge<S> extends SurfaceDriver {
 
 /** Create a deterministic headless `TestHostBridge` implementing `SurfaceDriver`. */
 export const createTestHostBridge = <S>(options: TestHostBridgeOptions<S>): TestHostBridge<S> => {
-  const viewportWidth = options.viewportWidth ?? 1280
-  const viewportHeight = options.viewportHeight ?? 720
+  const viewportWidth = options.viewportWidth ?? DEFAULT_VIEWPORT_WIDTH
+  const viewportHeight = options.viewportHeight ?? DEFAULT_VIEWPORT_HEIGHT
   let state = options.initialState
   let nowMs = 0
   const events: TestHostEvent[] = []

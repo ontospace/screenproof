@@ -35,7 +35,7 @@ export interface ZoneEdge {
 const hasFiniteUpperInvariant = (loc: TimedLocation | undefined): boolean =>
   (loc?.invariants ?? []).some((c) => c.minusClock === undefined && (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
 
-const isUrgentOrCommitted = (loc: TimedLocation | undefined): boolean =>
+export const isUrgentOrCommitted = (loc: TimedLocation | undefined): boolean =>
   loc?.tags?.includes("urgent") === true ||
   loc?.tags?.includes("committed") === true ||
   (loc as { readonly urgent?: boolean } | undefined)?.urgent === true ||

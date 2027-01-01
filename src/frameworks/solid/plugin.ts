@@ -1,9 +1,7 @@
 // Built-in SolidJS framework plugin wrapping reactive AST extraction and batched Bayleaf kernel verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
-import type { SolidComposeOptions } from "./compose"
 import { hasSolidImportCue, type SolidObligation } from "./extract"
-
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
 const isSolidFile = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasSolidImportCue(f.code)
 
@@ -62,13 +60,6 @@ const SOLID_RULES: readonly FrameworkRuleSpec[] = [
 
 const hasSolidCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isSolidFile(f, ctx.onlyFiles))
 
-const makeSolidOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): SolidComposeOptions => ({
-  cache,
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-})
-
 const collectObligations = async (ctx: FrameworkVerifyContext, ts: typeof import("typescript")): Promise<readonly SolidObligation[]> => {
   const { getCachedAst } = await import("../../verify/ast-utils")
   const { extractSolidFromSourceFile } = await import("./extract")
@@ -81,11 +72,10 @@ const verifySolid = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
   const { createVcCache } = await import("../../verify/cache")
   const { verifySolidObligationsWithBayleaf } = await import("./compose")
   const ts = await loadTypeScript()
-  const coveredRuleIds = new Set<string>()
-  if (ts === undefined) return { findings: [], proved: [], coveredRuleIds, trustBoundary: [] }
+  if (ts === undefined) return emptyVerifyOutput()
   const obligations = await collectObligations(ctx, ts)
-  const report = await verifySolidObligationsWithBayleaf(obligations, makeSolidOpts(ctx, ctx.cache ?? createVcCache()))
-  for (const ob of obligations) coveredRuleIds.add(ob.ruleId)
+  const report = await verifySolidObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const coveredRuleIds = new Set<string>(obligations.map((ob) => ob.ruleId))
   return { findings: report.findings, proved: report.proved, coveredRuleIds, trustBoundary: [] }
 }
 

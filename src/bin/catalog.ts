@@ -3,6 +3,7 @@ import type { PresetName, RuleCategory, RuleSeverity } from "../kernel/types"
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import type { ProofLevel } from "../receipt"
 import { EXTRA_CATALOG_ENTRIES } from "./catalog-extra"
+import { isCatalogRuleInPresets } from "./presets-map"
 
 /** Static rule metadata exposed by `screenproof rules`, `screenproof explain`, SARIF, and pretty help hints. */
 export interface RuleCatalogEntry {
@@ -30,7 +31,8 @@ const RULE_REMEDIATION: Readonly<Record<string, string>> = {
   "core/i18n-cldr": "Add missing locale keys and required plural categories (`zero`/`one`/`two`/`few`/`many`/`other`).",
   "core/timing-dbm": "Adjust timer guard bounds so debounce/retry/timeout state transitions cannot deadlock or race.",
   "core/plasticity": "Ensure the UI model preserves declared invariants under viewport and device-class resizing.",
-  "core/postmessage-sandbox": 'Before: `postMessage(data, "*")` -> After: `postMessage(data, "https://app.example")` and validate `event.origin`.',
+  "core/postmessage-sandbox":
+    'Validate `event.origin` against an exact origin allowlist (e.g. `new URL(event.origin).origin === "https://app.example.com"` or `ALLOWED_ORIGINS.has(event.origin)`), not `.includes()`/`.startsWith()`, and pass an explicit `targetOrigin` instead of `"*"` to `postMessage`.',
   "core/proto-clobber": "Reject `__proto__`, `constructor`, and `prototype` keys or use `Object.create(null)` / `Map` for untrusted keys.",
   "core/sanitizer-safety": "Sanitize untrusted HTML with an allowlist sanitizer at the sink right before DOM insertion.",
   "core/hydration-proof": "Avoid non-deterministic `Date.now()` / `Math.random()` / locale output during SSR initial render.",
@@ -81,21 +83,26 @@ const inferNeeds = (pack: string, proofLevel: ProofLevel, declared: readonly str
   return ["ast"]
 }
 
+const stripMilestonePrefix = (title: string): string => title.replace(/^P\d+\s+/, "")
+
 const PLUGIN_CATALOG: readonly RuleCatalogEntry[] = ALL_BUILTIN_PLUGINS.flatMap((plugin) => {
   const pack = plugin.name.replace(/^@ontoapp\/screenproof\//, "")
-  return plugin.rules.map((rule) => ({
-    id: rule.id,
-    pack,
-    title: rule.title,
-    category: rule.category,
-    preset: rule.preset,
-    defaultSeverity: rule.defaultSeverity,
-    proofLevel: rule.proofLevel,
-    trustBoundary: rule.trustBoundary,
-    needs: inferNeeds(pack, rule.proofLevel, rule.needs),
-    summary: rule.title,
-    remediation: RULE_REMEDIATION[rule.id] ?? `Resolve the ${rule.title.toLowerCase()} violation and re-run \`screenproof check\`.`,
-  }))
+  return plugin.rules.map((rule) => {
+    const title = stripMilestonePrefix(rule.title)
+    return {
+      id: rule.id,
+      pack,
+      title,
+      category: rule.category,
+      preset: rule.preset,
+      defaultSeverity: rule.defaultSeverity,
+      proofLevel: rule.proofLevel,
+      trustBoundary: rule.trustBoundary,
+      needs: inferNeeds(pack, rule.proofLevel, rule.needs),
+      summary: title,
+      remediation: RULE_REMEDIATION[rule.id] ?? `Resolve the ${title.toLowerCase()} violation and re-run \`screenproof check\`.`,
+    }
+  })
 })
 
 const dedupeCatalog = (entries: readonly RuleCatalogEntry[]): readonly RuleCatalogEntry[] => {
@@ -117,9 +124,14 @@ const RULE_MAP = new Map<string, RuleCatalogEntry>(RULE_CATALOG.map((r) => [r.id
 /** Look up a rule entry by exact ID. */
 export const findRuleById = (ruleId: string): RuleCatalogEntry | undefined => RULE_MAP.get(ruleId)
 
+/** Filter rule entries matching a single named preset. */
+export const filterRulesByPreset = (preset: PresetName): readonly RuleCatalogEntry[] =>
+  preset === "all" ? RULE_CATALOG : RULE_CATALOG.filter((r) => isCatalogRuleInPresets(r, new Set([preset])))
+
 /** Filter rule entries matching a CLI profile (`fast`, `standard`, `strict`, `all`). */
 export const filterRulesByProfile = (profile: "fast" | "standard" | "strict" | "all"): readonly RuleCatalogEntry[] => {
-  if (profile === "all" || profile === "strict") return RULE_CATALOG
-  if (profile === "fast") return RULE_CATALOG.filter((r) => r.category === "correctness" && !r.needs.includes("bayleaf") && !r.needs.includes("smt"))
-  return RULE_CATALOG.filter((r) => r.category === "correctness")
+  if (profile === "all") return RULE_CATALOG
+  if (profile === "strict") return RULE_CATALOG.filter((r) => isCatalogRuleInPresets(r, new Set(["strict"])))
+  if (profile === "fast") return RULE_CATALOG.filter((r) => isCatalogRuleInPresets(r, new Set(["recommended"])) && !r.needs.includes("bayleaf") && !r.needs.includes("smt"))
+  return RULE_CATALOG.filter((r) => isCatalogRuleInPresets(r, new Set(["recommended"])))
 }

@@ -27,11 +27,59 @@ export interface WalkEnv {
   readonly numericFns: Set<string>
   readonly safeKeyTypes: Set<string>
   readonly safeKeyArrays: Set<string>
+  readonly safeTupleArrays: Map<string, ReadonlySet<number>>
+  readonly numericArrays: Set<string>
   readonly constSafeKeys: Set<string>
+  readonly refArrayVars: Set<string>
+  readonly guardHelpers: ReadonlyMap<string, GuardHelperInfo>
   readonly shadowedGlobals: Set<string>
+  readonly gltfDocImported: boolean
+  inPlaywrightEval: boolean
 }
 
-export const createWalkEnv = (constSets: Map<string, Set<string>>, numericFns: Set<string>, safeKeyTypes: Set<string>): WalkEnv => ({
+export interface GuardHelperInfo {
+  readonly returnSafeKey: boolean
+  readonly guardedParamIndices: readonly number[]
+  readonly safeReturnFields: readonly string[]
+}
+
+export const extractRegexExecCaptureSafeProto = (ts: typeof import("typescript"), rawInit: import("typescript").Expression): number[] => {
+  const init = unwrapExpr(ts, rawInit)
+  if (!ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression) || init.expression.name.text !== "exec") return []
+  const re = unwrapExpr(ts, init.expression.expression)
+  if (!ts.isRegularExpressionLiteral(re)) return []
+  const lastSlash = re.text.lastIndexOf("/")
+  const pat = lastSlash > 1 ? re.text.slice(1, lastSlash) : ""
+  const safeGroups: number[] = []
+  let groupIdx = 0
+  for (let i = 0; i < pat.length; i += 1) {
+    if (pat[i] === "\\") {
+      i += 1
+      continue
+    }
+    if (pat[i] === "[") {
+      while (i < pat.length && pat[i] !== "]") i += pat[i] === "\\" ? 2 : 1
+      continue
+    }
+    if (pat[i] === "(" && pat.slice(i, i + 3) !== "(?:") {
+      groupIdx += 1
+      const rest = pat.slice(i + 1)
+      if (/^\[(?:A-Za-z|a-zA-Z|A-Z|a-z)\]/.test(rest) || /^[A-Za-z]/.test(rest)) safeGroups.push(groupIdx)
+    }
+  }
+  return safeGroups
+}
+
+export const createWalkEnv = (
+  constSets: Map<string, Set<string>>,
+  numericFns: Set<string>,
+  safeKeyTypes: Set<string>,
+  gltfDocImported = false,
+  numericArrays: Set<string> = new Set(),
+  safeTupleArrays: Map<string, ReadonlySet<number>> = new Map(),
+  constSafeKeys: Set<string> = new Set(),
+  guardHelpers: ReadonlyMap<string, GuardHelperInfo> = new Map()
+): WalkEnv => ({
   excludedByKey: new Map(),
   hasOwnPairs: new Set(),
   safeContainers: new Set(),
@@ -44,8 +92,14 @@ export const createWalkEnv = (constSets: Map<string, Set<string>>, numericFns: S
   numericFns,
   safeKeyTypes,
   safeKeyArrays: new Set(),
-  constSafeKeys: new Set(),
+  safeTupleArrays,
+  numericArrays,
+  constSafeKeys,
+  refArrayVars: new Set(),
+  guardHelpers,
   shadowedGlobals: new Set(),
+  gltfDocImported,
+  inPlaywrightEval: false,
 })
 
 export const cloneFnWalkEnv = (env: WalkEnv): WalkEnv => ({
@@ -61,8 +115,14 @@ export const cloneFnWalkEnv = (env: WalkEnv): WalkEnv => ({
   numericFns: new Set(env.numericFns),
   safeKeyTypes: new Set(env.safeKeyTypes),
   safeKeyArrays: new Set(env.safeKeyArrays),
+  safeTupleArrays: new Map(env.safeTupleArrays),
+  numericArrays: new Set(env.numericArrays),
   constSafeKeys: new Set(env.constSafeKeys),
+  refArrayVars: new Set(env.refArrayVars),
+  guardHelpers: env.guardHelpers,
   shadowedGlobals: new Set(env.shadowedGlobals),
+  gltfDocImported: env.gltfDocImported,
+  inPlaywrightEval: env.inPlaywrightEval,
 })
 
 export interface BlockSave {

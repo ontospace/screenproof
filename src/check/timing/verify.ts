@@ -13,17 +13,11 @@ import {
   resetClockDbm,
 } from "./dbm"
 import type { Dbm } from "./dbm"
-import { findTimedLivenessViolation, reconstructZonePath, type ZoneEdge, type ZoneState } from "./liveness"
+import { findTimedLivenessViolation, isUrgentOrCommitted, reconstructZonePath, type ZoneEdge, type ZoneState } from "./liveness"
 import { isTimingClean, isZoneCapExceeded } from "./rules"
 import type { ClockConstraint, TimedAutomaton, TimedLocation, TimedTransition, TimingFinding, TimingOptions, TimingProperty, TimingReport } from "./types"
 
 const DEFAULT_MAX_ZONES = 1000
-
-const isUrgentOrCommittedLoc = (loc: TimedLocation | undefined): boolean =>
-  loc?.tags?.includes("urgent") === true ||
-  loc?.tags?.includes("committed") === true ||
-  (loc as { readonly urgent?: boolean } | undefined)?.urgent === true ||
-  (loc as { readonly committed?: boolean } | undefined)?.committed === true
 
 const computeCMax = (auto: TimedAutomaton, properties: readonly TimingProperty[]): { cMax: number[]; cMaxByName: Record<string, number>; clockIndex: Map<string, number> } => {
   const clockIndex = new Map<string, number>()
@@ -132,7 +126,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
   let inconclusive = false
 
   const initDbm = createInitialDbm(automaton.clocks.length)
-  if (!isUrgentOrCommittedLoc(initLoc)) delayUpDbm(initDbm)
+  if (!isUrgentOrCommitted(initLoc)) delayUpDbm(initDbm)
   if (applyConstraints(initDbm, initLoc.invariants ?? [], clockIndex)) {
     if (!hasDiagonalConstraints) extrapolateDbm(initDbm, cMax)
     const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm }
@@ -162,7 +156,7 @@ export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: read
       }
       const targetInvs = targetLoc.invariants ?? []
       if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
-      if (!isUrgentOrCommittedLoc(targetLoc)) {
+      if (!isUrgentOrCommitted(targetLoc)) {
         delayUpDbm(nextDbm)
         if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
       }

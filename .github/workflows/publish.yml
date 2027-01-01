@@ -32,11 +32,7 @@ jobs:
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
-      - name: Install Z3
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y z3
-          z3 --version
+      # Z3 is bundled in-process by @ontoapp/bayleaf (native addon auto-download + WASM fallback).
       - name: Verify npm version for OIDC trusted publishing
         run: |
           npm_ver="$(npm --version)"

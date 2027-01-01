@@ -1,10 +1,10 @@
 // P19 AST sink/source classification and comment-annotation helpers.
+import { lineOf } from "../ast-utils"
 import type { TaintSinkKind } from "./lattice"
 
 export type TsModule = typeof import("typescript")
 
-/** Return the 1-indexed line number for an AST offset. */
-export const getLine = (sf: import("typescript").SourceFile, pos: number): number => sf.getLineAndCharacterOfPosition(pos).line + 1
+export { lineOf as getLine }
 
 /** Flatten an identifier / property / literal element access callee expression to dotted form. */
 export const calleeName = (ts: TsModule, expr: import("typescript").Expression): string => {

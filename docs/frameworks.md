@@ -1,6 +1,6 @@
 # Frameworks and verified kernels
 
-Screenproof ships **12 modular framework plugins** and **18 machine-checked Dafny kernels** under `specs/frameworks/`, tracked uniformly in [versions.json](../specs/frameworks/versions.json). Each plugin lives in `src/frameworks/<name>/` and activates automatically when matching packages or source cues are present.
+Screenproof ships **12 modular framework plugins** and **19 Dafny kernels (1 core + 18 frameworks)** under `specs/` (`specs/core/TsPrelude.dfy` and `specs/frameworks/`), tracked uniformly in [versions.json](../specs/frameworks/versions.json). Each plugin lives in `src/frameworks/<name>/` and activates automatically when matching packages or source cues are present. Framework plugins verify extracted obligations against Bayleaf Dafny kernels (`smt-proved`) and Z3 (for example, `QF_S` SSRF/path-traversal guards and `db/toctou-double-spend` interleavings), alongside AST/data-flow checks (`static-ir-proved`); see [Engines, proof levels, and browser oracle](./engines.md) for the exact `ProofLevel` taxonomy.
 
 ## Supported frameworks and modules
 
@@ -34,7 +34,7 @@ Screenproof also ships optional browser-safe runtime helpers with zero top-level
 Every kernel passes `checkDafnyVacuity` (rejecting `assume`, `{:axiom}`, bodyless declarations, `requires false`, `assert false`, and trivial postconditions) before verification.
 
 ```sh
-bun run verify:frameworks                     # verify all 12 frameworks and 18 kernels
+bun run verify:frameworks                     # verify all 12 frameworks and 18 framework kernels (+ 1 core kernel)
 bun scripts/verify-framework-specs.ts --framework prisma --strict
 bun run verify:drift --offline                # check manifest, kernel files, and example fixtures
 bun run verify:drift --run-tests              # also run each framework's conformance tests

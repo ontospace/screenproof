@@ -65,6 +65,10 @@ interface RollbackAdapter {
 }
 
 const RAW_SELECTOR_PREFIX = /^[#.[]/
+const DEFAULT_MAX_CLICKS = 100
+const DEFAULT_MOBILE_MAX_WIDTH = 480
+const MAX_RESTORE_ATTEMPTS = 4
+const RESTORE_RETRY_STEP_MS = 25
 
 /** Escape a string for safe inclusion inside a double-quoted CSS attribute selector. */
 export const escapeCssAttrValue = (value: string): string => {
@@ -97,8 +101,6 @@ export const buildActionSelector = (action: string): string => {
   if (RAW_SELECTOR_PREFIX.test(action)) return action
   return buildActionSelectorList(escapeCssAttrValue(action))
 }
-
-const defaultSelectorForAction = (actionKey: string): string => buildActionSelectorList(escapeCssAttrValue(actionKey))
 
 const STATE_HASH_SCRIPT = `(() => {
   const parts = [];
@@ -214,8 +216,8 @@ const resolveRollbackAdapter = (page: BrowserPageLike, options: CrawlerOptions):
  * for mutating actions) and falls back cleanly to page reload on Chromium.
  */
 export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, options: CrawlerOptions = {}): Promise<CrawlReport> => {
-  const maxClicks = options.maxClicks ?? 100
-  const selectorFor = options.selectorForAction ?? defaultSelectorForAction
+  const maxClicks = options.maxClicks ?? DEFAULT_MAX_CLICKS
+  const selectorFor = options.selectorForAction ?? ((actionKey: string): string => buildActionSelectorList(escapeCssAttrValue(actionKey)))
   const listPresent = options.listPresentActions ?? defaultListPresentActions
   const checkGeo = options.auditGeometry !== false
   const expected = collectExpectedActions(chart)
@@ -243,7 +245,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
     if (activeRollbackMode === "blood-checkpoint" && rollback.restore !== undefined) {
       let restored = false
       let lastError: unknown
-      for (let attempt = 0; attempt < 4; attempt += 1) {
+      for (let attempt = 0; attempt < MAX_RESTORE_ATTEMPTS; attempt += 1) {
         try {
           await rollback.restore()
           restoreCount += 1
@@ -252,9 +254,9 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
         } catch (error) {
           lastError = error
           const msg = error instanceof Error ? error.message : String(error)
-          if (attempt < 3 && /in flight|pending work|idle document/i.test(msg)) {
+          if (attempt < MAX_RESTORE_ATTEMPTS - 1 && /in flight|pending work|idle document/i.test(msg)) {
             await new Promise<void>((resolve) => {
-              setTimeout(resolve, 25 * (attempt + 1))
+              setTimeout(resolve, RESTORE_RETRY_STEP_MS * (attempt + 1))
             })
             continue
           }
@@ -287,7 +289,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
   }
 
   if (checkGeo) {
-    const initialGeo = await auditPageGeometry(page, { mobileMaxWidth: options.mobileMaxWidth ?? 480 })
+    const initialGeo = await auditPageGeometry(page, { mobileMaxWidth: options.mobileMaxWidth ?? DEFAULT_MOBILE_MAX_WIDTH })
     if (!initialGeo.ok) {
       failures.push({
         actionKey: "__initial__",
@@ -326,7 +328,7 @@ export const crawlStatechart = async (page: BrowserPageLike, chart: Statechart, 
         await page.waitForTimeout(options.settleMs)
       }
       if (checkGeo) {
-        const geo = await auditPageGeometry(page, { mobileMaxWidth: options.mobileMaxWidth ?? 480 })
+        const geo = await auditPageGeometry(page, { mobileMaxWidth: options.mobileMaxWidth ?? DEFAULT_MOBILE_MAX_WIDTH })
         if (!geo.ok) {
           actionFailed = true
           failures.push({

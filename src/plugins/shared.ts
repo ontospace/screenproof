@@ -131,7 +131,7 @@ export const scanRegexDiagnostics = (input: {
 }
 
 export const maybeCheckSmt = async (ctx: RuleContext, smt2: string, location: string, message: string): Promise<RuleDiagnostic | undefined> => {
-  const res = await ctx.smt.check(smt2, { logic: "QF_LRA", timeoutMs: ctx.engines.smtTimeoutMs })
+  const res = await ctx.smt.check(smt2, { logic: "QF_LRA", ...(ctx.engines.smtTimeoutMs !== undefined ? { timeoutMs: ctx.engines.smtTimeoutMs } : {}) })
   if (res.status === "sat") {
     return makeDiag({
       ctx,

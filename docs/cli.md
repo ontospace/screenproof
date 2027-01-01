@@ -1,6 +1,6 @@
 # CLI, configuration, and presets
 
-Formal verification for the rest of us. Point `@ontoapp/screenproof` at any TypeScript project on Node `>= 22.5.0` or Bun `>= 1.4.0`. Solvers and TypeScript parsing are bundled.
+Point `@ontoapp/screenproof` at any TypeScript project on Node `>= 22.5.0` or Bun `>= 1.4.0`. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`.
 
 ```sh
 bunx screenproof check src/                              # run static, formal, deep, prove, fuzz & plugin checks
@@ -15,21 +15,21 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 
 ## Commands
 
-| Command                         | Purpose                                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------------------------- |
-| `check [PATH]`                  | Unified pass over all enabled engines and optional `--crawl` URL                            |
-| `init [PATH]`                   | Detect stack/mode and write `screenproof.config.json`                                       |
-| `guard [PATH]`                  | Emit zero-dep `*.guarded.ts` runtime precondition validators (`--out`, `--mode throw\|log`) |
-| `rules [--profile ...]`         | List all 243 total rule IDs in the live **243-entry catalog**                               |
-| `explain <rule-id>`             | Print proof level, severity, summary, and remediation                                       |
-| `skill [topic]`                 | Print read-only agent guidance (`screenproof skill prisma`, etc.)                           |
-| `replay <token>`                | Validate and decode an `sp1_...` counterexample replay token                                |
-| `doctor`                        | Check Node/Bun version, Z3, Bayleaf, TypeScript, browser, config                            |
-| `prove [PATH]`                  | Run only UI machine / lens proving                                                          |
-| `fuzz <file>`                   | Run deterministic seeded fuzzing (`--runs`, `--seed`, `--twice`)                            |
-| `crawl <url>`                   | Run only the live browser oracle (`--engine auto\|blood\|chromium`)                         |
-| `diff <git-ref> [PATH]`         | Compare checks against a base git ref                                                       |
-| `statechart [PATH] [--mermaid]` | Verify a statechart JSON file or render Mermaid                                             |
+| Command                               | Purpose                                                                                     |
+| ------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `check [PATH]`                        | Unified pass over all enabled engines and optional `--crawl` URL                            |
+| `init [PATH]`                         | Detect stack/mode and write `screenproof.config.json`                                       |
+| `guard [PATH]`                        | Emit zero-dep `*.guarded.ts` runtime precondition validators (`--out`, `--mode throw\|log`) |
+| `rules [--profile P] [--preset NAME]` | List all 257 catalog rule IDs, optionally filtered by profile or preset                     |
+| `explain <rule-id>`                   | Print proof level, severity, summary, and remediation                                       |
+| `skill [topic]`                       | Print read-only agent guidance (`screenproof skill prisma`, etc.)                           |
+| `replay <token>`                      | Validate and decode an `sp1_...` counterexample replay token                                |
+| `doctor`                              | Check Node/Bun version, Z3, Bayleaf, TypeScript, browser, config                            |
+| `prove [PATH]`                        | Run only UI machine / lens proving (pass `--strict` to exit non-zero on `inconclusive`)     |
+| `fuzz <file>`                         | Run deterministic seeded fuzzing (`--runs`, `--seed`, `--twice`)                            |
+| `crawl <url>`                         | Run only the live browser oracle (`--engine auto\|blood\|chromium`)                         |
+| `diff <git-ref> [PATH]`               | Compare checks against a base git ref                                                       |
+| `statechart [PATH] [--mermaid]`       | Verify a statechart JSON file or render Mermaid                                             |
 
 ## Common flags
 
@@ -49,6 +49,7 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 | `--agents`, `--ci` (on `init`)                                                     | Emit `AGENTS.md` snippet or `.github/workflows/screenproof.yml`                    |
 | `--strict`, `--max-warnings <n>`                                                   | Treat inconclusive checks as exit `3` or cap warning count                         |
 | `--max-files <n>`, `--max-duration <ms>`                                           | Bound scan size and wall-clock time                                                |
+| `--timeout <ms\|Ns>`                                                               | Per-query solver timeout (default: `40s`, defined by `DEFAULT_SOLVER_TIMEOUT_MS`)  |
 | `--no-cache`, `--cache-dir <dir>`                                                  | Control verification and analysis cache                                            |
 | `--config <file>`, `--no-config`                                                   | Load an explicit config file or ignore local config                                |
 
@@ -84,7 +85,7 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
   ],
   "ignore": ["**/generated/**"],
   "engines": {
-    "smtTimeoutMs": 5000,
+    "smtTimeoutMs": 40000,
     "maxStates": 50000,
     "maxZones": 10000,
     "browserEngine": "auto"
@@ -96,14 +97,20 @@ Use `defineConfig(...)` in `.ts` or `.mjs` when passing custom `plugins`. Set `"
 
 ## Presets
 
-| Preset           | Default | Focus                                                                  |
-| ---------------- | ------- | ---------------------------------------------------------------------- |
-| `recommended`    | On      | Core correctness + auto-detected framework and server kernels (all 12) |
-| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL         |
-| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil       |
-| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text               |
-| `agentic`        | Off     | Dual-lattice IFC, approval binding, monotonic privilege, grounding     |
-| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality                     |
-| `all`            | Off     | All 50 built-in plugin rules plus all framework and deep suites        |
+| Preset           | Default | Focus                                                                                                 |
+| ---------------- | ------- | ----------------------------------------------------------------------------------------------------- |
+| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 12)                            |
+| `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance` (excludes `compliance` and `agentic`) |
+| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect/Exact, pure TS contracts & security bugs                         |
+| `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank                          |
+| `contracts`      | Off     | Formal proofs only (`auto-proof`, `ts-dafny`, JSDoc, Exact, fuzz, statechart)                         |
+| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                                        |
+| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks                            |
+| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                                              |
+| `agentic`        | Off     | Dual-lattice IFC, approval binding, monotonic privilege, grounding                                    |
+| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality, all `deep/jank/*` rules                           |
+| `all`            | Off     | Every rule in the catalog across all built-in plugins and deep suites                                 |
 
-Run `bunx screenproof rules --profile all --json` to inspect every rule ID, preset, proof level, and remediation.
+`screenproof init` picks `extends: ["backend"]` with `browserEngine: "off"` for pure backend repos and `extends: ["recommended"]` for frontend/full-stack apps and libraries.
+
+Run `bunx screenproof rules --preset backend --json` or `bunx screenproof rules --profile all --json` to inspect rule IDs, presets, proof levels, and remediation.

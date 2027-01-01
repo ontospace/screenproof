@@ -28,7 +28,7 @@ export type SkillTopic = (typeof SKILL_TOPICS)[number]
 export const resolveSkillDir = (): string => {
   const here = dirname(fileURLToPath(import.meta.url))
   const candidates = [resolve(here, "../../skill"), resolve(here, "../skill"), resolve(process.cwd(), "skill")]
-  return candidates.find((dir) => existsSync(join(dir, "SKILL.md"))) ?? candidates[0] ?? resolve(here, "../../skill")
+  return candidates.find((dir) => existsSync(join(dir, "SKILL.md"))) ?? resolve(here, "../../skill")
 }
 
 export interface LoadedSkillDoc {

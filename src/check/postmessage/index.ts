@@ -106,6 +106,8 @@ export interface OutboundPostMessageCall {
   readonly targetOrigin: string
   readonly payloadClassification?: "public" | "internal" | "secret"
   readonly validatedOrigin?: boolean
+  readonly isWorker?: boolean
+  readonly argCount?: number
 }
 
 export interface PostMessageFinding {
@@ -128,11 +130,17 @@ export interface PostMessageReport {
   readonly findings: readonly PostMessageFinding[]
 }
 
+const isWorkerTransferArg = (trimmed: string): boolean =>
+  (trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}") && /\btransfer\s*:/.test(trimmed))
+
 /** Verify outbound `window.postMessage` calls never use wildcard `"*"` targetOrigin. */
 export const checkOutboundPostMessage = (calls: readonly OutboundPostMessageCall[]): PostMessageReport => {
   const findings: PostMessageFinding[] = []
   for (const call of calls) {
+    if (call.isWorker === true) continue
     const trimmed = call.targetOrigin.trim()
+    if (isWorkerTransferArg(trimmed)) continue
+    if (trimmed.length === 0 && call.argCount === 1) continue
     if (trimmed === "*") {
       findings.push({
         code: "wildcard-target-origin",

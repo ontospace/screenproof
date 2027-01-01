@@ -1,11 +1,13 @@
 // Built-in Svelte 5 framework plugin wrapping SFC extraction, rune AST analysis, and batched Bayleaf kernel verification.
-import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
+import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
+import { pickFrameworkCounterexample } from "../ce-clean"
+import { formatFailureMessage, optCounterexample } from "../compose-helpers"
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
-import { SVELTE_KERNEL_ID, SVELTE_KERNEL_MODULE, verifySvelteObligationsWithBayleaf, type SvelteComposeOptions, type SvelteVerifiedObligation } from "./compose"
+import { SVELTE_KERNEL_ID, SVELTE_KERNEL_MODULE, verifySvelteObligationsWithBayleaf, type SvelteVerifiedObligation } from "./compose"
 import { extractSvelteObligations, type SvelteObligation } from "./extract"
 import { hasSvelteRuneCue, isSvelteRuneModulePath, isSvelteSfcPath } from "./sfc"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isSveltePath = (rel: string): boolean => isSvelteSfcPath(rel) || isSvelteRuneModulePath(rel)
 const isRelevantCodeFile = (path: string, code: string): boolean => isSveltePath(path) || hasSvelteRuneCue(code)
 
@@ -85,35 +87,24 @@ const collectSvelteSources = (ctx: FrameworkVerifyContext): readonly { readonly 
   return [...byPath.entries()].map(([path, code]) => ({ path, code }))
 }
 
-const optTimeout = (ctx: FrameworkVerifyContext): Partial<Pick<SvelteComposeOptions, "timeoutMs">> => (ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {})
-const optSignal = (ctx: FrameworkVerifyContext): Partial<Pick<SvelteComposeOptions, "signal">> => (ctx.signal !== undefined ? { signal: ctx.signal } : {})
-const optBackend = (ctx: FrameworkVerifyContext): Partial<Pick<SvelteComposeOptions, "backend">> => (ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {})
-
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): SvelteComposeOptions => ({
-  cache,
-  ...optTimeout(ctx),
-  ...optSignal(ctx),
-  ...optBackend(ctx),
-})
-
-const levelFor = (outcome: SvelteVerifiedObligation["outcome"]): ProofLevel => (outcome === "unknown" ? "bounded-model-checked" : "smt-proved")
 const severityFor = (ob: SvelteObligation): ReceiptFinding["severity"] => (ob.ruleId === "svelte/effect-missing-cleanup" ? "warning" : "error")
-const formatFindingMessage = (ob: SvelteObligation): string => (ob.counterexample !== undefined ? `${ob.message} Counterexample: ${ob.counterexample}` : ob.message)
 
 const recordVerified = (entry: SvelteVerifiedObligation, findings: ReceiptFinding[], proved: ReceiptClaim[], covered: Set<string>): void => {
-  const { obligation, outcome } = entry
+  const { obligation, outcome, proofLevel } = entry
   covered.add(obligation.ruleId)
   if (obligation.status === "safe" && outcome === "proved") {
-    proved.push({ subject: SVELTE_KERNEL_ID, property: `${obligation.ruleId} (${obligation.file}:${obligation.line})`, level: "smt-proved", detail: obligation.message })
+    proved.push({ subject: SVELTE_KERNEL_ID, property: `${obligation.ruleId} (${obligation.file}:${obligation.line})`, level: proofLevel, detail: obligation.message })
     return
   }
   if (obligation.status === "violation") {
+    const ce = pickFrameworkCounterexample(entry.counterexample, obligation.counterexample)
     findings.push({
       severity: severityFor(obligation),
       code: obligation.ruleId,
       location: `${obligation.file}:${obligation.line}`,
-      message: formatFindingMessage(obligation),
-      level: levelFor(outcome),
+      message: formatFailureMessage(obligation.message, ce),
+      level: proofLevel,
+      ...optCounterexample(ce),
     })
   }
 }
@@ -125,12 +116,12 @@ const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
   const { loadTypeScript } = await import("../../verify/ast-utils")
   const { createVcCache } = await import("../../verify/cache")
   const ts = await loadTypeScript()
+  if (ts === undefined) return emptyVerifyOutput()
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
   const coveredRuleIds = new Set<string>()
-  if (ts === undefined) return { findings, proved, coveredRuleIds, trustBoundary: [] }
   const obligations = collectAllObligations(ts, ctx)
-  const batch = await verifySvelteObligationsWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifySvelteObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   for (const entry of batch.verified) recordVerified(entry, findings, proved, coveredRuleIds)
   return { findings, proved, coveredRuleIds, trustBoundary: [] }
 }

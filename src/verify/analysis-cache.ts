@@ -2,15 +2,30 @@
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { threadId } from "node:worker_threads"
 import type { ProjectCapabilities, ProjectMode, ScreenproofConfig } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { resolveDefaultVcCacheDir } from "./cache"
 
+/** Monotonic schema version for serialized whole-snapshot analysis cache entries. */
+export const ANALYSIS_CACHE_SCHEMA_VERSION = 2
+
+const computeAnalysisBuildTag = (): string => {
+  try {
+    const st = statSync(fileURLToPath(import.meta.url))
+    return `${st.size}:${Math.trunc(st.mtimeMs)}`
+  } catch {
+    return "dev"
+  }
+}
+
+const ANALYSIS_BUILD_TAG = computeAnalysisBuildTag()
+
 /** Cached snapshot payload produced by `screenproof check` before CLI filtering, baselines, and output. */
 export interface AnalysisCacheEntry {
-  readonly version: 1
+  readonly version: typeof ANALYSIS_CACHE_SCHEMA_VERSION
   readonly findings: readonly ReceiptFinding[]
   readonly proved: readonly ReceiptClaim[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
@@ -88,7 +103,8 @@ export const resolveAnalysisCacheDir = (rootDir: string, explicitCacheDir?: stri
 export const computeAnalysisCacheKey = (input: AnalysisCacheKeyInput): string => {
   const hash = createHash("sha256")
   const nowMs = Date.now()
-  hash.update("v2\0")
+  hash.update(`analysis-v${ANALYSIS_CACHE_SCHEMA_VERSION}\0`)
+  hash.update(ANALYSIS_BUILD_TAG).update("\0")
   hash.update(input.packageVersion).update("\0")
   hash.update(resolve(input.rootDir)).update("\0")
   hash.update(input.profile).update("\0")
@@ -124,7 +140,7 @@ const isValidAnalysisEntry = (raw: unknown): raw is AnalysisCacheEntry => {
   if (typeof raw !== "object" || raw === null) return false
   const rec = raw as Record<string, unknown>
   return (
-    rec.version === 1 &&
+    rec.version === ANALYSIS_CACHE_SCHEMA_VERSION &&
     Array.isArray(rec.findings) &&
     Array.isArray(rec.proved) &&
     Array.isArray(rec.trustBoundary) &&
@@ -153,7 +169,7 @@ export const writeAnalysisCache = (cacheDir: string, key: string, entry: Omit<An
     const target = join(cacheDir, `${key}.json`)
     const nonce = randomBytes(4).toString("hex")
     const tmp = join(cacheDir, `.${key}.${process.pid}.${threadId}.${Date.now()}.${nonce}.tmp`)
-    const payload: AnalysisCacheEntry = { version: 1, ...entry, cachedAtMs: Date.now() }
+    const payload: AnalysisCacheEntry = { version: ANALYSIS_CACHE_SCHEMA_VERSION, ...entry, cachedAtMs: Date.now() }
     writeFileSync(tmp, JSON.stringify(payload), "utf8")
     renameSync(tmp, target)
   } catch {

@@ -1,8 +1,10 @@
 // Deep query/cache coherency and optimistic-UI linearizability verifier using AST prefix matching and DPOR.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
+import { lineOf, parseSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { loadTypeScript } from "../../hir"
+import { checkOptimisticCancelSmt, checkOptimisticRollbackSmt, checkQueryPrefixSmt } from "./interleaving-z3"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -34,6 +36,7 @@ export interface QueryCacheOptions {
 export interface QueryCacheReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
+  readonly checkedSites: number
   readonly findings: readonly QueryCacheFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
@@ -85,8 +88,6 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
     mitigation: "Use functional per-item rollbacks or server revalidation on error.",
   },
 ]
-
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
 const formatSegment = (seg: CacheKeySegment): string => {
   if (seg.kind === "str") return JSON.stringify(seg.value)
@@ -141,6 +142,16 @@ const segmentPrefixMatches = (p: CacheKeySegment, t: CacheKeySegment): boolean =
 
 const keyPrefixCovers = (prefix: readonly CacheKeySegment[], query: readonly CacheKeySegment[]): boolean =>
   prefix.length <= query.length && prefix.every((p, i) => query[i] !== undefined && segmentPrefixMatches(p, query[i]))
+
+const findPrefixMismatchIndex = (prefix: readonly CacheKeySegment[], query: readonly CacheKeySegment[]): number => {
+  const limit = Math.min(prefix.length, query.length)
+  for (let i = 0; i < limit; i += 1) {
+    const p = prefix[i]
+    const q = query[i]
+    if (p === undefined || q === undefined || !segmentPrefixMatches(p, q)) return i
+  }
+  return prefix.length > query.length ? query.length : -1
+}
 
 interface CacheState {
   readonly items: readonly string[]
@@ -288,13 +299,14 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
     return {
       ok: false,
       proofLevel: "static-ir-proved",
+      checkedSites: 0,
       findings: [{ code: "query-prefix-key-mismatch", severity: "warning", line: 1, level: "static-ir-proved", message: "TypeScript compiler unavailable", witness: "missing-ts" }],
       receipts: [],
       trustBoundary: TRUST_BOUNDARY,
     }
   }
   const fileName = opts.fileName ?? "cache.tsx"
-  const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const queries: QueryKeySite[] = []
   const ops: CacheOpSite[] = []
   const mutations: MutationSite[] = []
@@ -328,17 +340,43 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
   const findings: QueryCacheFinding[] = []
   const receipts: EngineReceipt[] = []
   let dporRan = false
+  let usedSmt = false
 
   for (const op of ops) {
     for (const q of queries.filter((item) => sameRoot(op.segments, item.segments))) {
-      if (!keyPrefixCovers(op.segments, q.segments)) {
+      const covered = keyPrefixCovers(op.segments, q.segments)
+      const smt =
+        opts.useSmt === true
+          ? await checkQueryPrefixSmt(
+              {
+                opApi: op.api,
+                opKey: formatKey(op.segments),
+                queryApi: q.api,
+                queryKey: formatKey(q.segments),
+                prefixLen: op.segments.length,
+                queryLen: q.segments.length,
+                mismatchIdx: findPrefixMismatchIndex(op.segments, q.segments),
+              },
+              opts
+            )
+          : { status: "fallback" as const, query: "" }
+      if (smt.status !== "fallback") {
+        usedSmt = true
+        if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+      }
+      if (smt.status === "sat" || (smt.status === "fallback" && !covered)) {
+        const level: ProofLevel = smt.status === "sat" ? "smt-proved" : "static-ir-proved"
+        const witness =
+          smt.status === "sat" && smt.witness !== undefined
+            ? smt.witness
+            : `${op.api} prefix ${formatKey(op.segments)} does not cover ${q.api} key ${formatKey(q.segments)} -> in-flight refetch overwrites optimistic state`
         findings.push({
           code: "query-prefix-key-mismatch",
           severity: "error",
           line: op.line,
-          level: "static-ir-proved",
+          level,
           message: `${op.api}(${formatKey(op.segments)}) fails to prefix-match ${q.api}(${formatKey(q.segments)}); stale refetch can resurrect old data.`,
-          witness: `${op.api} prefix ${formatKey(op.segments)} does not cover ${q.api} key ${formatKey(q.segments)} -> in-flight refetch overwrites optimistic state`,
+          witness,
         })
       }
     }
@@ -348,14 +386,18 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
     if (mut.wholesaleRollback && !mut.functionalRollback) {
       dporRan = true
       const race = runOptimisticRollbackDpor(true)
-      if (race.status === "violated") {
+      const smt = opts.useSmt === true ? await checkOptimisticRollbackSmt(true, opts) : { status: "fallback" as const, query: "" }
+      if (smt.status !== "fallback") usedSmt = true
+      if (smt.status === "sat" || race.status === "violated") {
+        const level: ProofLevel = smt.status === "sat" ? "smt-proved" : "bounded-model-checked"
+        const witness = smt.status === "sat" && smt.witness !== undefined ? smt.witness : "M1 onMutate -> M2 commit -> M1 500 rollback erases M2"
         findings.push({
           code: "optimistic-wholesale-rollback",
           severity: "error",
           line: mut.line,
-          level: "bounded-model-checked",
+          level,
           message: `${mut.label} restores wholesale snapshot on error, erasing concurrent committed mutations.`,
-          witness: "M1 onMutate -> M2 commit -> M1 500 rollback erases M2",
+          witness,
           ...(race.trace !== undefined ? { trace: race.trace } : {}),
           ...(race.replayToken !== undefined ? { replayToken: race.replayToken } : {}),
         })
@@ -363,19 +405,40 @@ export const verifyQueryCache = async (source: string, opts: QueryCacheOptions =
     } else if (mut.functionalRollback) {
       dporRan = true
       runOptimisticRollbackDpor(false)
+      if (opts.useSmt === true) {
+        const smt = await checkOptimisticRollbackSmt(false, opts)
+        if (smt.status !== "fallback") {
+          usedSmt = true
+          if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+        }
+      }
     }
-    if (mut.lib === "tanstack" && mut.hasOptimisticWrite && !mut.hasCancel) {
-      findings.push({
-        code: "optimistic-missing-cancel",
-        severity: "warning",
-        line: mut.line,
-        level: "static-ir-proved",
-        message: "useMutation performs optimistic setQueryData in onMutate without cancelQueries; in-flight fetches can overwrite the update.",
-        witness: "GET in-flight -> M1 onMutate setQueryData -> stale GET resolves and resurrects old cache value",
-      })
+    if (mut.lib === "tanstack" && mut.hasOptimisticWrite) {
+      if (!mut.hasCancel) {
+        const smt = opts.useSmt === true ? await checkOptimisticCancelSmt(false, opts) : { status: "fallback" as const, query: "" }
+        if (smt.status !== "fallback") usedSmt = true
+        const level: ProofLevel = smt.status === "sat" ? "smt-proved" : "static-ir-proved"
+        const witness =
+          smt.status === "sat" && smt.witness !== undefined ? smt.witness : "GET in-flight -> M1 onMutate setQueryData -> stale GET resolves and resurrects old cache value"
+        findings.push({
+          code: "optimistic-missing-cancel",
+          severity: "warning",
+          line: mut.line,
+          level,
+          message: "useMutation performs optimistic setQueryData in onMutate without cancelQueries; in-flight fetches can overwrite the update.",
+          witness,
+        })
+      } else if (opts.useSmt === true) {
+        const smt = await checkOptimisticCancelSmt(true, opts)
+        if (smt.status !== "fallback") {
+          usedSmt = true
+          if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+        }
+      }
     }
   }
 
-  const proofLevel: ProofLevel = dporRan ? "bounded-model-checked" : "static-ir-proved"
-  return { ok: findings.every((f) => f.severity !== "error"), proofLevel, findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : dporRan ? "bounded-model-checked" : "static-ir-proved"
+  const checkedSites = queries.length + ops.length + mutations.length
+  return { ok: findings.every((f) => f.severity !== "error"), proofLevel, checkedSites, findings, receipts, trustBoundary: TRUST_BOUNDARY }
 }

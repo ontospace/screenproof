@@ -1,4 +1,5 @@
 // Raw-state mutation and derived-purity obligation helpers for Svelte 5 rune extraction.
+import type { AsyncBoundaryBranchSpec, CleanupBranchSpec, PurityBranchSpec } from "../../verify/symbolic-reactive"
 import type { SvelteObligation } from "./extract"
 
 type TS = typeof import("typescript")
@@ -40,7 +41,56 @@ const collectDerivedWrites = (unit: SvelteCheckUnit, body: N): { readonly name: 
   return writes
 }
 
-const reportDerivedWrites = (unit: SvelteCheckUnit, call: import("typescript").CallExpression, writes: readonly { readonly name: string; readonly line: number }[]): void => {
+const puritySpec = (label: string, ws: readonly { readonly name: string; readonly line: number }[]): PurityBranchSpec => ({
+  label,
+  reads: 1,
+  writes: ws.length,
+  ...(ws[0] !== undefined ? { writeTarget: ws[0].name } : {}),
+})
+
+const collectDerivedBranches = (unit: SvelteCheckUnit, body: N): readonly PurityBranchSpec[] => {
+  const out: PurityBranchSpec[] = []
+  const visit = (node: N): void => {
+    if (node !== body && unit.isFn(unit.ts, node)) return
+    if (unit.ts.isIfStatement(node)) {
+      const lbl = node.expression.getText().trim() || "if"
+      out.push(puritySpec(lbl, collectDerivedWrites(unit, node.thenStatement)))
+      out.push(
+        node.elseStatement !== undefined ? puritySpec(`else (${lbl})`, collectDerivedWrites(unit, node.elseStatement)) : { label: `fallthrough (${lbl})`, reads: 1, writes: 0 }
+      )
+      return
+    }
+    if (unit.ts.isSwitchStatement(node)) {
+      for (const cl of node.caseBlock.clauses) {
+        const lbl = unit.ts.isCaseClause(cl) ? `case ${cl.expression.getText().trim()}` : "default"
+        out.push(
+          puritySpec(
+            lbl,
+            cl.statements.flatMap((st) => collectDerivedWrites(unit, st))
+          )
+        )
+      }
+      return
+    }
+    if (unit.ts.isTryStatement(node)) {
+      out.push(puritySpec("try", collectDerivedWrites(unit, node.tryBlock)))
+      if (node.catchClause !== undefined) out.push(puritySpec("catch", collectDerivedWrites(unit, node.catchClause.block)))
+      if (node.finallyBlock !== undefined) out.push(puritySpec("finally", collectDerivedWrites(unit, node.finallyBlock)))
+      return
+    }
+    unit.ts.forEachChild(node, visit)
+  }
+  visit(body)
+  if (out.length === 0) out.push(puritySpec("$derived.by", collectDerivedWrites(unit, body)))
+  return out
+}
+
+const reportDerivedWrites = (
+  unit: SvelteCheckUnit,
+  call: import("typescript").CallExpression,
+  writes: readonly { readonly name: string; readonly line: number }[],
+  branches: readonly PurityBranchSpec[]
+): void => {
   const first = writes[0]
   if (first === undefined)
     return unit.pushOb({
@@ -50,7 +100,7 @@ const reportDerivedWrites = (unit: SvelteCheckUnit, call: import("typescript").C
       status: "safe",
       subject: "$derived.by",
       message: "$derived.by evaluation performs zero $state writes.",
-      detail: { kind: "derived-purity", writesCount: 0 },
+      detail: { kind: "derived-purity", writesCount: 0, branches },
     })
   unit.pushOb({
     ruleId: "svelte/derived-impure-write",
@@ -59,8 +109,8 @@ const reportDerivedWrites = (unit: SvelteCheckUnit, call: import("typescript").C
     status: "violation",
     subject: first.name,
     message: `$derived.by mutates $state "${first.name}" during evaluation, which throws state_unsafe_mutation at runtime.`,
-    counterexample: `$derived.by writes "${first.name}" at line ${first.line} (${writes.length} write(s)) -> !PureDerived(EvalDerivedOp(0, 1, ${writes.length})).`,
-    detail: { kind: "derived-purity", writesCount: writes.length },
+    counterexample: `$derived.by writes "${first.name}" at line ${first.line} (${writes.length} write(s)) during evaluation, which throws state_unsafe_mutation.`,
+    detail: { kind: "derived-purity", writesCount: writes.length, branches },
   })
 }
 
@@ -68,7 +118,7 @@ const reportDerivedWrites = (unit: SvelteCheckUnit, call: import("typescript").C
 export const checkSvelteDerivedCall = (unit: SvelteCheckUnit, call: import("typescript").CallExpression): void => {
   const arg = call.arguments[0]
   if (arg !== undefined && unit.isFn(unit.ts, arg) && arg.body !== undefined) {
-    reportDerivedWrites(unit, call, collectDerivedWrites(unit, arg.body))
+    reportDerivedWrites(unit, call, collectDerivedWrites(unit, arg.body), collectDerivedBranches(unit, arg.body))
   }
 }
 
@@ -80,7 +130,10 @@ const isFreshReassign = (ts: TS, node: N, rawVars: ReadonlySet<string>): string 
   return ts.isIdentifier(node.right) && node.right.text === node.left.text ? undefined : node.left.text
 }
 
-const pushRawOb = (unit: SvelteCheckUnit, name: string, line: number, isReassigned: boolean): void => {
+export type RawWriteOp = "in-place" | "fresh-ref"
+
+const pushRawOb = (unit: SvelteCheckUnit, name: string, line: number, ops: readonly RawWriteOp[]): void => {
+  const isReassigned = ops.includes("fresh-ref")
   if (isReassigned)
     return unit.pushOb({
       ruleId: "svelte/state-raw-inplace-mutation",
@@ -89,7 +142,7 @@ const pushRawOb = (unit: SvelteCheckUnit, name: string, line: number, isReassign
       status: "safe",
       subject: name,
       message: `$state.raw "${name}" is reassigned with a fresh reference.`,
-      detail: { kind: "raw-mutation", freshRef: true },
+      detail: { kind: "raw-mutation", freshRef: true, ops },
     })
   unit.pushOb({
     ruleId: "svelte/state-raw-inplace-mutation",
@@ -98,28 +151,122 @@ const pushRawOb = (unit: SvelteCheckUnit, name: string, line: number, isReassign
     status: "violation",
     subject: name,
     message: `$state.raw "${name}" is mutated in place without assigning a fresh reference, so Svelte 5 silently bails out of reactivity updates.`,
-    counterexample: `$state.raw "${name}" mutated at line ${line} with same refId -> ShouldBailout(Ref(0), Ref(0)) == true.`,
-    detail: { kind: "raw-mutation", freshRef: false },
+    counterexample: `$state.raw "${name}" is mutated in place at line ${line} keeping the same object reference, so Svelte 5 skips reactivity updates.`,
+    detail: { kind: "raw-mutation", freshRef: false, ops },
   })
 }
 
-const recordRawNode = (unit: SvelteCheckUnit, node: N, mutations: Map<string, number>, reassigned: Set<string>): void => {
+const pushOp = (map: Map<string, RawWriteOp[]>, name: string, op: RawWriteOp): void => {
+  const list = map.get(name)
+  if (list !== undefined) list.push(op)
+  else map.set(name, [op])
+}
+
+const recordRawNode = (unit: SvelteCheckUnit, node: N, mutations: Map<string, number>, opsByVar: Map<string, RawWriteOp[]>): void => {
   const mut = unit.inPlaceTarget(unit.ts, node, unit.rawStateVars)
-  if (mut !== undefined && !mutations.has(mut)) mutations.set(mut, unit.getLine(node))
+  if (mut !== undefined) {
+    if (!mutations.has(mut)) mutations.set(mut, unit.getLine(node))
+    pushOp(opsByVar, mut, "in-place")
+  }
   const fresh = isFreshReassign(unit.ts, node, unit.rawStateVars)
-  if (fresh !== undefined) reassigned.add(fresh)
+  if (fresh !== undefined) pushOp(opsByVar, fresh, "fresh-ref")
 }
 
 /** Check a block for in-place `$state.raw(...)` mutations lacking fresh-reference reassignment. */
 export const checkSvelteRawBlock = (unit: SvelteCheckUnit, block: N): void => {
   if (unit.rawStateVars.size === 0) return
   const mutations = new Map<string, number>()
-  const reassigned = new Set<string>()
+  const opsByVar = new Map<string, RawWriteOp[]>()
   const visit = (node: N): void => {
     if (node !== block && unit.isFn(unit.ts, node)) return
-    recordRawNode(unit, node, mutations, reassigned)
+    recordRawNode(unit, node, mutations, opsByVar)
     unit.ts.forEachChild(node, visit)
   }
   visit(block)
-  for (const [name, line] of mutations) pushRawOb(unit, name, line, reassigned.has(name))
+  for (const [name, line] of mutations) pushRawOb(unit, name, line, opsByVar.get(name) ?? ["in-place"])
+}
+
+const hasLocalNode = (ts: TS, root: N, pred: (n: N) => boolean): boolean => {
+  let found = false
+  const visit = (n: N): void => {
+    if (found) return
+    if (pred(n)) {
+      found = true
+      return
+    }
+    if (n !== root && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) return
+    ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return found
+}
+
+/** Extract real acquire/dispose branches across if, try/catch/finally, and early return inside `$effect`. */
+export const collectSvelteCleanupBranches = (ts: TS, body: N, isAsync: boolean, hasResource: (n: N) => boolean, hasReturnExpr: (n: N) => boolean): readonly CleanupBranchSpec[] => {
+  const out: CleanupBranchSpec[] = []
+  const stmts: readonly N[] = ts.isBlock(body) ? body.statements : [body]
+  let priorAcq = false
+  const push = (label: string, n: N): void => {
+    const acquires = priorAcq || hasResource(n)
+    const disposes = hasReturnExpr(n)
+    out.push({ label, acquires, disposes: disposes || isAsync, afterAwait: isAsync })
+  }
+  for (const st of stmts) {
+    if (ts.isIfStatement(st)) {
+      const lbl = st.expression.getText().trim() || "if"
+      push(lbl, st.thenStatement)
+      if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement)
+      else if (hasLocalNode(ts, st.thenStatement, (n) => ts.isReturnStatement(n))) {
+        out.push({ label: `fallthrough (${lbl})`, acquires: priorAcq || hasResource(body), disposes: hasReturnExpr(body), afterAwait: isAsync })
+      }
+    } else if (ts.isTryStatement(st)) {
+      push("try", st.tryBlock)
+      if (st.catchClause !== undefined) push("catch", st.catchClause.block)
+      if (st.finallyBlock !== undefined) push("finally", st.finallyBlock)
+    } else if (hasResource(st)) {
+      priorAcq = true
+    }
+  }
+  if (out.length === 0) out.push({ label: "effect", acquires: hasResource(body), disposes: hasReturnExpr(body), afterAwait: isAsync })
+  return out
+}
+
+/** Extract real pre/post-await branches across if, try/catch/finally, and early return inside async `$effect`. */
+export const collectSvelteAsyncBranches = (
+  ts: TS,
+  body: N,
+  label: string,
+  scanBranch: (n: N, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postCleanup: boolean }
+): readonly AsyncBoundaryBranchSpec[] => {
+  const out: AsyncBoundaryBranchSpec[] = []
+  const stmts: readonly N[] = ts.isBlock(body) ? body.statements : [body]
+  let seenAwait = false
+  const push = (lbl: string, n: N, after: boolean): void => {
+    const r = scanBranch(n, after)
+    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: r.postCleanup })
+  }
+  for (const st of stmts) {
+    if (ts.isIfStatement(st)) {
+      const lbl = st.expression.getText().trim() || "if"
+      push(lbl, st.thenStatement, seenAwait)
+      if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement, seenAwait)
+      else if (hasLocalNode(ts, st.thenStatement, (n) => ts.isReturnStatement(n)) && !seenAwait) {
+        out.push({ label: `fallthrough (${lbl})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false })
+      }
+      if (hasLocalNode(ts, st, (n) => ts.isAwaitExpression(n))) seenAwait = true
+    } else if (ts.isTryStatement(st)) {
+      push("try", st.tryBlock, seenAwait)
+      if (st.catchClause !== undefined) push("catch", st.catchClause.block, seenAwait || hasLocalNode(ts, st.tryBlock, (n) => ts.isAwaitExpression(n)))
+      if (st.finallyBlock !== undefined) push("finally", st.finallyBlock, seenAwait || hasLocalNode(ts, st.tryBlock, (n) => ts.isAwaitExpression(n)))
+      if (hasLocalNode(ts, st.tryBlock, (n) => ts.isAwaitExpression(n))) seenAwait = true
+    } else {
+      if (seenAwait) {
+        const r = scanBranch(st, true)
+        if (r.post > 0 || r.postCleanup) push(`${label} (post-await)`, st, true)
+      }
+      if (hasLocalNode(ts, st, (n) => ts.isAwaitExpression(n))) seenAwait = true
+    }
+  }
+  if (out.length === 0) push(label, body, false)
+  return out
 }

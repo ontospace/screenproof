@@ -39,6 +39,8 @@ export interface LoopInvariant {
   readonly lowerInclusive?: boolean
   readonly targetCollection?: string
   readonly step?: number
+  readonly bodyMutated?: boolean
+  readonly collectionMutated?: boolean
   readonly rankingExpr: string
   readonly isTerminating: boolean
   readonly nonTerminationReason?: string
@@ -76,6 +78,7 @@ export interface FunctionSummary {
   readonly params: readonly string[]
   readonly paramNonNullGuards: ReadonlySet<string>
   readonly paramNonZeroGuards: ReadonlySet<string>
+  readonly paramNonEmptyGuards: ReadonlySet<string>
   readonly dividesByParams: ReadonlySet<string>
   readonly indexesZeroParams: ReadonlySet<string>
   readonly returnsNonNull: boolean

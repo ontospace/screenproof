@@ -1,4 +1,6 @@
 // Orchestrates JSDoc consumer contracts, native //@ ts-dafny verification, and zero-annotation auto-proofs.
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { SharedAstCache, TsSourceFile } from "./ast-utils"
@@ -7,6 +9,7 @@ import type { VcCache } from "./cache"
 import { hasJsdocContractCue, verifyJsdocContracts } from "./jsdoc-contracts"
 import { hasContractDirective } from "./ts-dafny/contracts"
 import { checkContractMutations, verifyTsFilesWithBayleaf } from "./ts-dafny/index"
+import { scrubDafnyTempPaths } from "./ts-dafny/verify-helpers"
 
 const SEV_MAP: Readonly<Record<string, "error" | "warning" | "inconclusive">> = {
   warn: "warning",
@@ -14,11 +17,11 @@ const SEV_MAP: Readonly<Record<string, "error" | "warning" | "inconclusive">> = 
   info: "warning",
   inconclusive: "inconclusive",
 }
-const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
+export const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
   (sev !== undefined ? SEV_MAP[sev] : undefined) ?? "error"
 
-const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
-const stripLoc = (loc: string): string => loc.replace(/:\d+(?::\d+)?$/, "")
+export const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
+export const stripLoc = (loc: string): string => loc.replace(/:\d+(?::\d+)?$/, "")
 
 export interface FormalTsPassInput {
   readonly project: ProjectSnapshot
@@ -28,6 +31,7 @@ export interface FormalTsPassInput {
   readonly onlyFiles?: ReadonlySet<string>
   readonly skipSmt?: boolean
   readonly skipProve?: boolean
+  readonly timeoutMs?: number
   readonly seeds?: readonly number[]
   readonly checkMutations?: boolean
   readonly cache?: VcCache
@@ -50,6 +54,7 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
         rootDir: project.rootDir,
         astCache,
         skipSmt: input.skipSmt === true,
+        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
         ...(input.cache !== undefined ? { cache: input.cache } : {}),
         ...(input.signal !== undefined ? { signal: input.signal } : {}),
       }
@@ -72,11 +77,20 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
   if (input.skipProve !== true) {
     const contractFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasContractDirective(f.code))
     if (contractFiles.length > 0) {
+      const fileMap = new Map(codeFiles.map((f) => [f.path, f.code]))
+      const readFile = (p: string): string | undefined => {
+        const abs = existsSync(p) ? p : resolve(project.rootDir, p)
+        return existsSync(abs) ? readFileSync(abs, "utf8") : undefined
+      }
       const results = await verifyTsFilesWithBayleaf(
         contractFiles.map((f) => ({ filePath: f.path, code: f.code })),
         {
           astCache,
+          files: fileMap,
+          readFile,
+          resolveImports: true,
           skipVacuityCheck: false,
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.seeds !== undefined ? { seeds: input.seeds } : {}),
           ...(input.cache !== undefined ? { cache: input.cache } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
@@ -88,30 +102,71 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
           if (cf !== undefined) {
             const mut = await checkContractMutations(cf.code, {
               filePath: cf.path,
+              astCache,
+              files: fileMap,
+              readFile,
+              resolveImports: true,
+              skipOriginalCheck: true,
+              ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
               ...(input.cache !== undefined ? { cache: input.cache } : {}),
               ...(input.signal !== undefined ? { signal: input.signal } : {}),
             })
-            if (mut.survived > 0) {
+            if (mut.totalMutants === 0) {
               findings.push({
                 severity: "warning",
                 code: "ts/contract-violation",
                 location: `${cf.path}:1`,
+                message: "Mutation check generated 0 mutants for verified contract(s); review operator coverage.",
+                level: "static-ir-proved",
+              })
+            } else if (mut.survived > 0) {
+              const firstLine = mut.details.find((d) => d.outcome === "survived")?.mutant.line ?? 1
+              findings.push({
+                severity: "warning",
+                code: "ts/contract-violation",
+                location: `${cf.path}:${firstLine}`,
                 message: `Mutation check survived ${mut.survived}/${mut.totalMutants} mutant(s); strengthen contracts.`,
                 level: "smt-proved",
               })
             }
           }
         }
+        const seenInconclusiveFns = new Set<string>()
         for (const f of res.findings) {
+          const isInconclusive = f.severity === "inconclusive" || f.ruleId === "ts/contract-error"
+          if (isInconclusive && f.severity !== "error") {
+            const fnKey = `${f.filePath}:${f.functionName ?? f.line}`
+            if (seenInconclusiveFns.has(fnKey)) continue
+            seenInconclusiveFns.add(fnKey)
+            findings.push({
+              severity: "inconclusive",
+              code: f.ruleId,
+              location: `${f.filePath}:${f.line}`,
+              column: f.column,
+              message: scrubDafnyTempPaths(f.message),
+            })
+            coveredRuleIds.add(f.ruleId)
+            continue
+          }
           findings.push({
             severity: f.severity === "error" ? "error" : "warning",
             code: f.ruleId,
             location: `${f.filePath}:${f.line}`,
             column: f.column,
-            message: f.message,
-            level: f.ruleId === "ts/contract-violation" ? "smt-proved" : "static-ir-proved",
+            message: scrubDafnyTempPaths(f.message),
+            ...(f.ruleId === "ts/contract-violation" && f.counterexample !== undefined ? { level: "smt-proved" as const } : {}),
+            ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
           })
           coveredRuleIds.add(f.ruleId)
+        }
+        if ((res.status === "unknown" || res.status === "timeout" || res.status === "unavailable") && res.findings.length === 0) {
+          findings.push({
+            severity: "inconclusive",
+            code: "ts/contract-error",
+            location: res.filePath,
+            message: scrubDafnyTempPaths(res.reason ?? `Contract verification ended with status: ${res.status}.`),
+          })
+          coveredRuleIds.add("ts/contract-error")
         }
         if (res.status === "verified" && res.verifiedCount > 0) {
           coveredRuleIds.add("ts/contract-violation")
@@ -119,7 +174,7 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
             subject: res.filePath,
             property: "Native //@ contract verification",
             level: "smt-proved",
-            detail: `Verified ${res.verifiedCount} member(s) via Bayleaf.`,
+            detail: res.receipt?.engine === "smt" ? "Verified via Z3 QF_FP." : `Verified ${res.verifiedCount} member(s) via Bayleaf.`,
           })
         }
         for (const tb of res.trustBoundary) {
@@ -132,6 +187,7 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
   const autoRes = await runAutoProofs(codeFiles, {
     astCache,
     skipSmt: input.skipSmt === true,
+    ...(input.timeoutMs !== undefined ? { smtTimeoutMs: input.timeoutMs } : {}),
     ...(onlyFiles !== undefined ? { onlyFiles } : {}),
     ...(input.cache !== undefined ? { cache: input.cache } : {}),
     ...(input.signal !== undefined ? { signal: input.signal } : {}),

@@ -8,6 +8,8 @@ export interface RouteEntry {
   readonly authRedirect?: string
   readonly redirectTo?: string
   readonly isAuthPage?: boolean
+  readonly routeGroup?: string
+  readonly groupGated?: boolean
 }
 
 /** Complete declarative route table with redirect allowlist configuration. */

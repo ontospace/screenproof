@@ -1,6 +1,7 @@
 // Node-only build-time verification hooks for Vite, Next.js, and Expo with no runtime overlay injection.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
+import { loadScreenproofConfig } from "../config/load"
 import { matchGlob, resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"
 import { runRules } from "../kernel/runner"
 import type { ProjectSnapshot, ScreenproofConfig } from "../kernel/types"
@@ -89,23 +90,92 @@ const detectDeps = (rootDir: string): Record<string, string> => {
   }
 }
 
+const NESTED_FW_DEPS = ["next", "expo", "react-native", "astro"] as const
+const MAX_NESTED_DEP_DEPTH = 2
+const NESTED_SKIP_DIRS = new Set([...SKIP_DIRS, ".claude", ".worktrees", ".cache", ".turbo", "fixtures", "e2e", "test", "tests", "__tests__"])
+
+const detectNestedFwDeps = (rootDir: string): Record<string, string> => {
+  const out: Record<string, string> = {}
+  const scan = (dir: string, depth: number): void => {
+    if (depth > MAX_NESTED_DEP_DEPTH) return
+    let entries: import("node:fs").Dirent[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || NESTED_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue
+      const sub = join(dir, entry.name)
+      const subDeps = detectDeps(sub)
+      for (const name of NESTED_FW_DEPS) {
+        if (name in subDeps) out[name] = subDeps[name]!
+      }
+      if (depth < MAX_NESTED_DEP_DEPTH) scan(sub, depth + 1)
+    }
+  }
+  scan(rootDir, 1)
+  return out
+}
+
+const VITE_CONFIG_FILES = ["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"] as const
+const APP_FW_DEPS = ["next", "nuxt", "remix", "@remix-run/react", "astro", "expo", "@sveltejs/kit"] as const
+const readPkgRaw = (dir: string): Record<string, unknown> | undefined => {
+  try {
+    return existsSync(join(dir, "package.json")) ? (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+const hasLibFields = (pkg: Record<string, unknown>): boolean =>
+  [pkg.exports, pkg.types, pkg.typings].some((v) => v !== undefined) || (typeof pkg.main === "string" && pkg.private !== true)
+const hasViteSpaApp = (rootDir: string): boolean =>
+  ["", "web", "app", "client"].some((sub) => {
+    const dir = sub.length === 0 ? rootDir : join(rootDir, sub)
+    const cfg = existsSync(join(dir, "index.html")) ? VITE_CONFIG_FILES.find((f) => existsSync(join(dir, f))) : undefined
+    return cfg !== undefined && !/\blib\s*:\s*\{/.test(readFileSync(join(dir, cfg), "utf8"))
+  })
+const detectBundlerMode = (rootDir: string, deps: Record<string, string>): "app" | "library" => {
+  if (APP_FW_DEPS.some((d) => d in deps) || ("vite" in deps && hasViteSpaApp(rootDir))) return "app"
+  const rootPkg = readPkgRaw(rootDir)
+  if (rootPkg !== undefined) return hasLibFields(rootPkg) ? "library" : "app"
+  try {
+    let foundLib = false
+    for (const d of readdirSync(rootDir, { withFileTypes: true })) {
+      if (!d.isDirectory() || NESTED_SKIP_DIRS.has(d.name) || d.name.startsWith(".")) continue
+      const subPkg = readPkgRaw(join(rootDir, d.name))
+      if (subPkg === undefined) continue
+      const subDeps = { ...(subPkg.dependencies as Record<string, string> | undefined), ...(subPkg.devDependencies as Record<string, string> | undefined) }
+      if (APP_FW_DEPS.some((fw) => fw in subDeps) || hasViteSpaApp(join(rootDir, d.name))) return "app"
+      if (hasLibFields(subPkg)) foundLib = true
+    }
+    return foundLib ? "library" : "app"
+  } catch {
+    return "app"
+  }
+}
+
 const buildSnapshot = (rootDir: string, files: readonly string[]): ProjectSnapshot => {
   const deps = detectDeps(rootDir)
+  const fwDeps = { ...detectNestedFwDeps(rootDir), ...deps }
+  const mode = detectBundlerMode(rootDir, deps)
   const fileCache = new Map<string, string | undefined>()
   const frameworks: string[] = []
   if ("react" in deps || "react-dom" in deps) frameworks.push("react")
-  if ("next" in deps) frameworks.push("nextjs")
-  if ("expo" in deps || "react-native" in deps) frameworks.push("expo")
+  if ("next" in fwDeps) frameworks.push("nextjs")
+  if ("expo" in fwDeps || "react-native" in fwDeps) frameworks.push("expo")
+  if ("astro" in fwDeps) frameworks.push("astro")
   if ("vue" in deps) frameworks.push("vue")
   if ("svelte" in deps) frameworks.push("svelte")
   if ("solid-js" in deps) frameworks.push("solid")
   if ("@angular/core" in deps) frameworks.push("angular")
   if ("effect" in deps) frameworks.push("effect")
-  if ("exact" in deps || existsSync(join(rootDir, "contracts"))) frameworks.push("exact")
+  if ("exact" in deps || "@ontoapp/exact" in deps) frameworks.push("exact")
   return {
     rootDir,
     files,
     frameworks,
+    mode,
     capabilities: {
       ssr: "next" in deps || "remix" in deps || "@remix-run/react" in deps || "nuxt" in deps || "astro" in deps,
       aiBoundary: "ai" in deps || "@anthropic-ai/sdk" in deps || "openai" in deps || "@ai-sdk/react" in deps,
@@ -162,7 +232,7 @@ const applyPerFileSeverities = (items: readonly ReceiptFinding[], config: Screen
 }
 
 const defaultVerifyFiles = async (files: readonly string[], rootDir: string, options: BundlerScreenproofOptions): Promise<BundlerVerifyReport> => {
-  const config: ScreenproofConfig = options.config ?? { extends: ["recommended"] }
+  const config: ScreenproofConfig = options.config ?? (await loadScreenproofConfig(rootDir)).config
   const checkedList = normalizeExistingFiles(files, rootDir, config.ignore)
   const checkedFiles = checkedList.length
   const failOnWarning = options.failOnWarning ?? false
@@ -249,6 +319,9 @@ const runVerification = async (files: readonly string[], rootDir: string, option
 const shouldFailReport = (report: BundlerVerifyReport, failOnError: boolean, failOnWarning: boolean): boolean =>
   (!report.ok && failOnError) || (failOnWarning && report.warningCount > 0)
 
+const formatFailureSummary = (report: BundlerVerifyReport, label: string): string =>
+  report.messages.join("\n") || `${label} (${report.errorCount} error(s), ${report.warningCount} warning(s)).`
+
 /** Structural Vite plugin context subset used at build time. */
 export interface VitePluginContextLike {
   readonly error: (message: string) => never
@@ -293,7 +366,7 @@ export const viteScreenproof = (options: BundlerScreenproofOptions = {}): ViteSc
       if (err !== undefined) return
       const report = await runVerification([...trackedFiles], rootDir, options)
       if (!report.ok || (failOnWarning && report.warningCount > 0)) {
-        const summary = report.messages.join("\n") || `Screenproof build verification failed (${report.errorCount} error(s), ${report.warningCount} warning(s)).`
+        const summary = formatFailureSummary(report, "Screenproof build verification failed")
         if (shouldFailReport(report, failOnError, failOnWarning)) this.error(summary)
         else this.warn?.(summary)
       }
@@ -350,7 +423,7 @@ export const nextScreenproof = (
           const files = scanSourceDirs(root, NEXT_SOURCE_DIRS, options.include)
           const report = await runVerification(files, root, options)
           if (shouldFailReport(report, failOnError, failOnWarning)) {
-            throw new Error(report.messages.join("\n") || `Screenproof Next.js build failed (${report.errorCount} error(s), ${report.warningCount} warning(s)).`)
+            throw new Error(formatFailureSummary(report, "Screenproof Next.js build failed"))
           }
         })
       },
@@ -398,7 +471,7 @@ export const withExpoScreenproof = <T extends ExpoConfigLike>(config: T, options
     const targetFiles = files !== undefined ? files : scanSourceDirs(rootDir, EXPO_SOURCE_DIRS, options.include, EXPO_ROOT_FILES)
     const report = await runVerification(targetFiles, rootDir, options)
     if (shouldFailReport(report, failOnError, failOnWarning)) {
-      throw new Error(report.messages.join("\n") || `Screenproof Expo build failed (${report.errorCount} error(s), ${report.warningCount} warning(s)).`)
+      throw new Error(formatFailureSummary(report, "Screenproof Expo build failed"))
     }
     return report
   }

@@ -1,8 +1,14 @@
-// CFG fixed-point resource typestate verifier over {Uninit, Live, Released, Detached, Leaked}, Transferables, and SharedArrayBuffer JSMM.
+// CFG resource typestate verifier lowered to Bayleaf Dafny path-reachability and 2-thread SAB race interleaving.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
+import { lineOf, parseSourceFile } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { loadTypeScript } from "../../hir"
 import {
-  analyzeCfgFindings,
+  GLTF_IMPORT_RE,
+  addEscapedCollectionArgs,
+  collectSabSites,
+  collectVarKinds,
+  solveResourceObligations,
   type CfgGraph,
   type CfgNode,
   type CfgOp,
@@ -26,6 +32,11 @@ export interface ResourceTypestateInput {
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
   readonly isWorker?: boolean
+  readonly bayleafPath?: string
+  readonly z3Path?: string
+  readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
 }
 export interface ResourceTypestateReport {
   readonly ok: boolean
@@ -38,7 +49,7 @@ export interface ResourceTypestateReport {
 const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
     surface: "Dynamic aliasing and cross-module resource lifetimes",
-    reason: "Intra-module CFG fixed-point typestate tracks local bindings, branches, loops, try/catch/finally, derived tracks, and helper summaries.",
+    reason: "Intra-module CFG paths and 2-thread SAB interleavings are lowered to Bayleaf Dafny; functions exceeding the branch budget fall back to fixed-point dataflow.",
     mitigation: "Avoid escaping unowned handles through untyped collections or global singletons.",
   },
 ]
@@ -62,16 +73,41 @@ const CTOR_ACQUIRE: Readonly<Record<string, ResourceKind>> = {
 const RELEASE_METHODS = new Set(["disconnect", "destroy", "close", "releaseLock", "stop"])
 const TRACK_METHODS = new Set(["getTracks", "getVideoTracks", "getAudioTracks"])
 const BUFFER_CTORS = new Set(["ArrayBuffer", "Uint8Array", "Int32Array", "Float32Array", "Float64Array"])
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 
-const detectAcquire = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): ResourceKind | undefined => {
+const NON_BROWSER_PATH_RE = /(?:^|\/)(?:scripts|setup|bin|cli|tools)\//i
+const NODE_BUN_IMPORT_RE = /from\s+["'](?:node:[^"']+|bun(?::[^"']+)?)["']/
+const PW_EVAL_METHODS = new Set(["evaluate", "evaluateHandle", "addInitScript", "$eval", "$$eval"])
+
+const isPlaywrightEvaluateArg = (ts: TsModule, node: TsNode): boolean => {
+  const p = node.parent
+  return p !== undefined && ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && PW_EVAL_METHODS.has(p.expression.name.text)
+}
+
+const detectAcquire = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  expr: TsExpression,
+  hasGltfImport: boolean,
+  gltfDocVars: ReadonlySet<string>,
+  gpuDeviceVars: ReadonlySet<string>
+): ResourceKind | undefined => {
   const inner = ts.isAwaitExpression(expr) ? expr.expression : expr
   if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
-    const kind = CALL_ACQUIRE[inner.expression.name.text]
-    const isObjUrl = inner.expression.name.text !== "createObjectURL" || inner.expression.expression.getText(sf) === "URL"
+    const method = inner.expression.name.text
+    if (!Object.hasOwn(CALL_ACQUIRE, method)) return undefined
+    if (method === "createBuffer") {
+      const recv = inner.expression.expression
+      const recvText = recv.getText(sf)
+      if (gltfDocVars.has(recvText) || /\b(?:gltf|document)\b/i.test(recvText)) return undefined
+      if (hasGltfImport && !gpuDeviceVars.has(recvText) && !/\b(?:device|gpu)\b/i.test(recvText)) return undefined
+    }
+    const kind = CALL_ACQUIRE[method]
+    const isObjUrl = method !== "createObjectURL" || inner.expression.expression.getText(sf) === "URL"
     return isObjUrl ? kind : undefined
   }
-  return ts.isNewExpression(inner) ? CTOR_ACQUIRE[inner.expression.getText(sf)] : undefined
+  if (!ts.isNewExpression(inner)) return undefined
+  const ctor = inner.expression.getText(sf)
+  return Object.hasOwn(CTOR_ACQUIRE, ctor) ? CTOR_ACQUIRE[ctor] : undefined
 }
 
 const isDerivedTracks = (ts: TsModule, expr: TsExpression): string | undefined => {
@@ -169,14 +205,32 @@ const hasAwaitIn = (ts: TsModule, node: TsNode): boolean => {
 }
 
 const isReleaseOp = (op: CfgOp): op is { readonly kind: "release"; readonly name: string; readonly line: number } => op.kind === "release"
-const isLoopStmt = (ts: TsModule, s: TsStatement): s is import("typescript").IterationStatement =>
-  new Set([ts.SyntaxKind.ForStatement, ts.SyntaxKind.ForOfStatement, ts.SyntaxKind.ForInStatement, ts.SyntaxKind.WhileStatement, ts.SyntaxKind.DoStatement]).has(s.kind)
+const isLoopStmt = (ts: TsModule, s: TsStatement): s is import("typescript").IterationStatement => {
+  const k = s.kind
+  return (
+    k === ts.SyntaxKind.ForStatement ||
+    k === ts.SyntaxKind.ForOfStatement ||
+    k === ts.SyntaxKind.ForInStatement ||
+    k === ts.SyntaxKind.WhileStatement ||
+    k === ts.SyntaxKind.DoStatement
+  )
+}
 const isWriteTarget = (ts: TsModule, n: TsNode): boolean => {
   if (ts.isVariableDeclaration(n.parent)) return n.parent.name === n
   return ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
 }
 
-const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[], helperReleases: ReadonlyMap<string, number>, inUseEffect: boolean): CfgGraph => {
+const buildCfg = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  stmts: readonly TsStatement[],
+  helperReleases: ReadonlyMap<string, number>,
+  inUseEffect: boolean,
+  hasGltfImport = false,
+  inPlaywrightEval = false,
+  gltfDocVars: ReadonlySet<string> = new Set(),
+  gpuDeviceVars: ReadonlySet<string> = new Set()
+): CfgGraph => {
   const nodes: CfgNode[] = []
   const resources = new Map<string, ResourceMeta>()
   const detachNodes = new Map<string, { readonly nodeId: number; readonly line: number }>()
@@ -212,8 +266,9 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
   const lowerDecl = (d: import("typescript").VariableDeclaration, line: number, ops: CfgOp[]): { label?: string; hasThrow: boolean } => {
     if (!ts.isIdentifier(d.name) || !d.initializer) return { hasThrow: false }
     const name = d.name.text
-    const kind = detectAcquire(ts, sf, d.initializer)
+    const kind = detectAcquire(ts, sf, d.initializer, hasGltfImport, gltfDocVars, gpuDeviceVars)
     if (kind !== undefined) {
+      if (inPlaywrightEval && kind === "observer" && d.initializer.getText(sf).includes(`${name}.disconnect`)) return { hasThrow: false }
       ops.push({ kind: "acquire", name, resourceKind: kind, line })
       return { label: `L${line} acquire(${name})`, hasThrow: false }
     }
@@ -224,6 +279,10 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
     }
     if (emitTransfers(d.initializer, line, ops)) return { hasThrow: false }
     collectUses(ts, d.initializer, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    collectReleasedVars(ts, sf, d.initializer, helperReleases).forEach((r) => {
+      if (resources.get(r)?.kind === "observer") ops.push({ kind: "release", name: r, line })
+    })
+    addEscapedCollectionArgs(ts, d.initializer, resources, line, ops)
     if (ts.isNewExpression(d.initializer) && BUFFER_CTORS.has(d.initializer.expression.getText(sf))) trackedTransfers.add(name)
     const isAwait = ts.isAwaitExpression(d.initializer)
     if (isAwait) ops.push({ kind: "may-throw", line })
@@ -252,7 +311,16 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(expr.left)) {
       collectUses(ts, expr.right, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
       ops.push({ kind: "reinit", name: expr.left.text, line })
+    } else if (
+      ts.isBinaryExpression(expr) &&
+      expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(expr.left) &&
+      ts.isIdentifier(expr.right) &&
+      resources.has(expr.right.text)
+    ) {
+      ops.push({ kind: "escape", name: expr.right.text, line })
     } else if (!emitTransfers(expr, line, ops)) collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
+    addEscapedCollectionArgs(ts, expr, resources, line, ops)
     collectReleasedVars(ts, sf, expr, helperReleases).forEach((r) => ops.push({ kind: "release", name: r, line }))
     const rels = ops.filter(isReleaseOp).map((o) => o.name)
     const hasThrow = hasAwaitIn(ts, expr)
@@ -283,20 +351,21 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
       ops.push({ kind: "cleanup", vars: [...collectReleasedVars(ts, sf, expr.body, helperReleases)], line })
     else if (expr) {
       collectUses(ts, expr, trackedTransfers).forEach((u) => ops.push({ kind: "use", name: u, line }))
-      // Returning `res ? helper(res, ...) : fallback` or `return helper(res)` transfers ownership to the callee.
-      const checkOwnershipTransfer = (e: TsExpression): void => {
-        if (ts.isConditionalExpression(e)) {
-          checkOwnershipTransfer(e.whenTrue)
-          checkOwnershipTransfer(e.whenFalse)
+      const escaped = new Set<string>()
+      const walkEscape = (n: TsNode, inClosure: boolean): void => {
+        if (ts.isIdentifier(n) && resources.has(n.text) && !escaped.has(n.text)) {
+          const p = n.parent
+          const isPropRead = p !== undefined && ts.isPropertyAccessExpression(p) && p.expression === n
+          if (inClosure || !isPropRead) {
+            escaped.add(n.text)
+            ops.push({ kind: "escape", name: n.text, line })
+          }
           return
         }
-        if (ts.isCallExpression(e)) {
-          for (const arg of e.arguments) {
-            if (ts.isIdentifier(arg) && resources.has(arg.text)) ops.push({ kind: "escape", name: arg.text, line })
-          }
-        }
+        const nextClosure = inClosure || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)
+        ts.forEachChild(n, (c) => walkEscape(c, nextClosure))
       }
-      checkOwnershipTransfer(expr)
+      walkEscape(expr, false)
     }
     const id = addNode(line, `L${line} return`, ops)
     linkAll(cur, id)
@@ -348,77 +417,44 @@ const buildCfg = (ts: TsModule, sf: TsSourceFile, stmts: readonly TsStatement[],
   return { nodes, entryId, exitId, resources, detachNodes, inUseEffect }
 }
 
-const checkSabRules = (ts: TsModule, sf: TsSourceFile, isWorker: boolean, findings: ResourceTypestateFinding[]): void => {
-  const sabVars = new Set<string>()
-  const sharedViews = new Set<string>()
-  const atomicViews = new Set<string>()
-  const visit = (n: TsNode): void => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isNewExpression(n.initializer)) {
-      const ctor = n.initializer.expression.getText(sf)
-      const firstArg = n.initializer.arguments?.[0]
-      if (ctor === "SharedArrayBuffer") sabVars.add(n.name.text)
-      else if (firstArg && ts.isIdentifier(firstArg) && sabVars.has(firstArg.text)) sharedViews.add(n.name.text)
-    }
-    if (ts.isParameter(n) && ts.isIdentifier(n.name) && n.type?.getText(sf).includes("SharedArrayBuffer")) sabVars.add(n.name.text)
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.expression.getText(sf) === "Atomics") {
-      if (n.expression.name.text === "wait" && !isWorker)
-        findings.push({
-          code: "sab-wait-on-main-thread",
-          severity: "error",
-          line: lineOf(sf, n),
-          resource: "Atomics.wait",
-          message: `Atomics.wait() called on main thread at line ${lineOf(sf, n)} always throws TypeError.`,
-        })
-      if (n.arguments[0] && ts.isIdentifier(n.arguments[0])) atomicViews.add(n.arguments[0].text)
-    }
-    ts.forEachChild(n, visit)
-  }
-  const checkWrite = (n: TsNode): void => {
-    if (ts.isBinaryExpression(n) && isAssignKind(ts, n.operatorToken.kind) && ts.isElementAccessExpression(n.left) && ts.isIdentifier(n.left.expression)) {
-      const target = n.left.expression.text
-      if (sharedViews.has(target) || atomicViews.has(target))
-        findings.push({
-          code: "sab-non-atomic-shared-write",
-          severity: "error",
-          line: lineOf(sf, n),
-          resource: target,
-          message: `Non-atomic write to shared buffer view '${target}' at line ${lineOf(sf, n)} races with Atomics operations.`,
-        })
-    }
-    ts.forEachChild(n, checkWrite)
-  }
-  visit(sf)
-  checkWrite(sf)
-}
-
 const isUseEffectCall = (ts: TsModule, n: TsNode): n is import("typescript").CallExpression =>
   ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "useEffect" && n.arguments[0] !== undefined
-const isAssignKind = (ts: TsModule, k: import("typescript").SyntaxKind): boolean =>
-  new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken]).has(k)
 
-/** Verify browser resource typestate via CFG fixed-point dataflow, Transferable detach ownership, and SharedArrayBuffer rules. */
+/** Verify browser resource typestate via Bayleaf Dafny CFG lowering, Transferable detach checks, and 2-thread SAB interleaving. */
 export const verifyResourceTypestate = async (input: ResourceTypestateInput): Promise<ResourceTypestateReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
   const fileName = input.fileName ?? "module.ts"
-  const sf = input.sourceFile ?? ts.createSourceFile(fileName, input.source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = input.sourceFile ?? parseSourceFile(ts, fileName, input.source)
   const findings: ResourceTypestateFinding[] = []
   const helperReleases = collectHelperReleases(ts, sf)
   const isWorker = input.isWorker ?? (/worker/i.test(fileName) || /\b(?:DedicatedWorkerGlobalScope|importScripts)\b/.test(input.source))
+  const hasGltfImport = GLTF_IMPORT_RE.test(input.source)
+  const isBrowserTarget = !NON_BROWSER_PATH_RE.test(fileName) && !NODE_BUN_IMPORT_RE.test(input.source)
+  const { gltfDocs, gpuDevices } = collectVarKinds(ts, sf, hasGltfImport)
+  const cfgs: CfgGraph[] = []
   const visit = (n: TsNode): void => {
     if (isUseEffectCall(ts, n)) {
       const cb = n.arguments[0]!
       if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && ts.isBlock(cb.body)) {
-        analyzeCfgFindings(buildCfg(ts, sf, cb.body.statements, helperReleases, true), findings)
+        cfgs.push(buildCfg(ts, sf, cb.body.statements, helperReleases, true, hasGltfImport, false, gltfDocs, gpuDevices))
         return
       }
     }
     if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body)) {
-      analyzeCfgFindings(buildCfg(ts, sf, n.body.statements, helperReleases, false), findings)
+      cfgs.push(buildCfg(ts, sf, n.body.statements, helperReleases, false, hasGltfImport, isPlaywrightEvaluateArg(ts, n), gltfDocs, gpuDevices))
     }
     ts.forEachChild(n, visit)
   }
   visit(sf)
-  checkSabRules(ts, sf, isWorker, findings)
-  return { ok: findings.every((f) => f.severity !== "error"), proofLevel: "static-ir-proved", findings, receipts: [], trustBoundary: TRUST_BOUNDARY }
+  const sabSites = collectSabSites(ts, sf, isWorker, isBrowserTarget, findings)
+  const solved = await solveResourceObligations(cfgs, sabSites, findings, {
+    ...(input.bayleafPath !== undefined ? { bayleafPath: input.bayleafPath } : {}),
+    ...(input.z3Path !== undefined ? { z3Path: input.z3Path } : {}),
+    ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    ...(input.cache !== undefined ? { cache: input.cache } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
+  })
+  const proofLevel: ProofLevel = solved.solverRan && !solved.usedFallback ? "smt-proved" : "static-ir-proved"
+  return { ok: findings.every((f) => f.severity !== "error"), proofLevel, findings, receipts: solved.receipts, trustBoundary: TRUST_BOUNDARY }
 }

@@ -183,6 +183,15 @@ const buildSampleJankScript = (sampleMs: number): string => `(async () => {
   return { frameDeltasMs, longTasks, longAnimationFrames, layoutShifts, events, supportedObservers, unsupportedObservers };
 })()`
 
+const DEFAULT_SAMPLE_MS = 1000
+const FRAME_BUDGET_60HZ_MS = 16.67
+const FRAME_BUDGET_120HZ_MS = 8.33
+const DROPPED_FRAME_MULTIPLIER = 1.5
+const JANK_SCORE_ERROR_THRESHOLD = 20
+const DEFAULT_MAX_CLS = 0.1
+const DEFAULT_MAX_LONG_TASK_MS = 50
+const DEFAULT_MAX_INP_MS = 200
+
 const percentile = (sorted: readonly number[], p: number): number => {
   if (sorted.length === 0) return 0
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
@@ -193,13 +202,13 @@ const round2 = (v: number): number => Math.round(v * 100) / 100
 
 /** Sample live browser rendering smoothness via `requestAnimationFrame` and buffered PerformanceObservers. */
 export const auditPageJank = async (page: BrowserPageLike, opts: JankOracleOptions = {}): Promise<JankOracleReport> => {
-  const sampleMs = opts.sampleMs ?? 1000
+  const sampleMs = opts.sampleMs ?? DEFAULT_SAMPLE_MS
   const targetFps: 60 | 120 = opts.targetFps ?? 60
-  const frameBudgetMs = targetFps === 120 ? 8.33 : 16.67
-  const droppedThresholdMs = frameBudgetMs * 1.5
-  const maxCls = opts.maxCls ?? 0.1
-  const maxLongTaskMs = opts.maxLongTaskMs ?? 50
-  const maxInpMs = opts.maxInpMs ?? 200
+  const frameBudgetMs = targetFps === 120 ? FRAME_BUDGET_120HZ_MS : FRAME_BUDGET_60HZ_MS
+  const droppedThresholdMs = frameBudgetMs * DROPPED_FRAME_MULTIPLIER
+  const maxCls = opts.maxCls ?? DEFAULT_MAX_CLS
+  const maxLongTaskMs = opts.maxLongTaskMs ?? DEFAULT_MAX_LONG_TASK_MS
+  const maxInpMs = opts.maxInpMs ?? DEFAULT_MAX_INP_MS
 
   const raw = await page.evaluate<RawJankSnapshot>(buildSampleJankScript(sampleMs))
   const deltas = Array.isArray(raw?.frameDeltasMs) ? raw.frameDeltasMs.filter((n) => Number.isFinite(n) && n >= 0) : []
@@ -236,14 +245,14 @@ export const auditPageJank = async (page: BrowserPageLike, opts: JankOracleOptio
       level: "oracle-checked",
     })
   }
-  if (jankScore >= 20) {
+  if (jankScore >= JANK_SCORE_ERROR_THRESHOLD) {
     findings.push({
       code: "high-jank-score",
       severity: "error",
       metric: "jankScore",
       measured: jankScore,
-      threshold: 20,
-      message: `Frame-pacing jank score ${jankScore} exceeds threshold 20 (p50=${p50Ms}ms, p95=${p95Ms}ms).`,
+      threshold: JANK_SCORE_ERROR_THRESHOLD,
+      message: `Frame-pacing jank score ${jankScore} exceeds threshold ${JANK_SCORE_ERROR_THRESHOLD} (p50=${p50Ms}ms, p95=${p95Ms}ms).`,
       level: "oracle-checked",
     })
   }

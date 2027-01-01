@@ -26,6 +26,7 @@ export const shouldAcceptLogEntry = (maxEntries: number, currentLength: number):
 /** Advance a monotonic message log sequence counter. */
 export const nextSequence = (current: number): number => {
   //@ requires current >= 0
+  //@ requires current < 9007199254740991
   //@ ensures \result == current + 1
   return current + 1
 }

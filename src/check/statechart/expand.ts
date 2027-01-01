@@ -40,7 +40,7 @@ export const ancestorsOf = (nodeMap: ReadonlyMap<string, StateNode>, nodeId: str
   return out
 }
 
-const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string, Transition[]> => {
+export const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string, Transition[]> => {
   const map = new Map<string, Transition[]>()
   for (const tx of transitions) {
     const list = map.get(tx.from)
@@ -48,6 +48,40 @@ const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string,
     else map.set(tx.from, [tx])
   }
   return map
+}
+
+export const buildParentMap = (initialKey: string | undefined, adj: ReadonlyMap<string, readonly string[]>): Map<string, string | undefined> => {
+  const parents = new Map<string, string | undefined>()
+  if (initialKey === undefined) return parents
+  parents.set(initialKey, undefined)
+  const queue: string[] = [initialKey]
+  let head = 0
+  while (head < queue.length) {
+    const cur = queue[head]
+    head += 1
+    if (cur === undefined) break
+    for (const next of adj.get(cur) ?? []) {
+      if (!parents.has(next)) {
+        parents.set(next, cur)
+        queue.push(next)
+      }
+    }
+  }
+  return parents
+}
+
+export const reconstructFromParents = (parents: ReadonlyMap<string, string | undefined>, targetKey: string, prefix?: readonly string[]): string[] => {
+  const tail: string[] = []
+  let cur: string | undefined = targetKey
+  while (cur !== undefined) {
+    tail.push(cur)
+    cur = parents.get(cur)
+  }
+  tail.reverse()
+  if (prefix !== undefined && prefix.length > 0) {
+    return [...prefix.slice(0, -1), ...tail]
+  }
+  return tail
 }
 
 const regionIdsFor = (node: StateNode, childrenMap: ReadonlyMap<string, StateNode[]>, nodeMap: ReadonlyMap<string, StateNode>): string[] => {
@@ -401,7 +435,7 @@ export const computeTarjanSccs = (nodes: readonly string[], adj: ReadonlyMap<str
         }
       } else {
         frames.pop()
-        const parent = frames[frames.length - 1]
+        const parent = frames.length > 0 ? frames[frames.length - 1] : undefined
         if (parent !== undefined) {
           const parentLow = lowlink.get(parent.node) ?? 0
           const curLow = lowlink.get(frame.node) ?? 0

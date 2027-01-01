@@ -33,7 +33,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 
 - Source and script files use TypeScript only. Do not add `.js`, `.jsx`, `.mjs`, or `.cjs` files under `src/` or `scripts/`.
 - Keep every file under `src/` and `scripts/` at or under 500 lines (`bun run loc:check`).
-- Screenproof verifies itself natively with `bun run verify` (zero-annotation auto-proofs, native `//@` / `@screenproof-*` contracts, and 19 verified Dafny core/framework specs). No `// lemmascript-exempt` headers or `LemmaScript-files.txt` are used.
+- Screenproof verifies itself natively with `bun run verify` (zero-annotation auto-proofs, native `//@` / `@screenproof-*` contracts, and 19 Dafny kernels (1 core + 18 frameworks)). No `// lemmascript-exempt` headers or `LemmaScript-files.txt` are used.
 - Prove contracts with Bayleaf only (`bun run verify` or `BAYLEAF_PATH=/path/to/bayleaf bun run verify`). Never use .NET Dafny.
 - Never use `git stash` in a shared checkout.
 
@@ -53,7 +53,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 - `src/eslint/` — ESLint 9 flat plugin and Oxlint `jsPlugins` presets.
 - `src/bin/` — `screenproof` CLI ([`cli-args.ts`](./src/bin/cli-args.ts), [`commands-doctor.ts`](./src/bin/commands-doctor.ts), [`commands-verify.ts`](./src/bin/commands-verify.ts), [`commands-extra.ts`](./src/bin/commands-extra.ts), [`format.ts`](./src/bin/format.ts), [`format-sarif.ts`](./src/bin/format-sarif.ts), [`catalog.ts`](./src/bin/catalog.ts), [`catalog-extra.ts`](./src/bin/catalog-extra.ts), [`skill-loader.ts`](./src/bin/skill-loader.ts)).
 - `src/react/`, `src/expo/`, `src/effect/`, `src/exact/`, `src/bundler/` — Framework and bundler adapters.
-- `src/frameworks/` — Modular framework plugin registry ([`types.ts`](./src/frameworks/types.ts), [`registry.ts`](./src/frameworks/registry.ts), [`index.ts`](./src/frameworks/index.ts), [`sdk.ts`](./src/frameworks/sdk.ts)) and 12 per-framework plugins (`react/`, `expo/`, `vue/`, `svelte/`, `solid/`, `angular/`, `nextjs/`, `http/`, `db/`, `prisma/`, `effect/`, `exact/`) backed by 18 kernels under `specs/frameworks/`. Adding a new framework requires one folder under `src/frameworks/<name>/` and one entry in `BUILTIN_FRAMEWORK_PLUGINS`.
+- `src/frameworks/` — Modular framework plugin registry ([`types.ts`](./src/frameworks/types.ts), [`registry.ts`](./src/frameworks/registry.ts), [`index.ts`](./src/frameworks/index.ts), [`sdk.ts`](./src/frameworks/sdk.ts)) and 12 per-framework plugins (`react/`, `expo/`, `vue/`, `svelte/`, `solid/`, `angular/`, `nextjs/`, `http/`, `db/`, `prisma/`, `effect/`, `exact/`) backed by 19 Dafny kernels (1 core + 18 frameworks) under `specs/`. Adding a new framework requires one folder under `src/frameworks/<name>/` and one entry in `BUILTIN_FRAMEWORK_PLUGINS`.
 - `assets/` — Brand SVGs and PNGs ([`mark.svg`](./assets/mark.svg), [`logo-light.svg`](./assets/logo-light.svg), [`logo-dark.svg`](./assets/logo-dark.svg), [`logo-light.png`](./assets/logo-light.png), [`logo-dark.png`](./assets/logo-dark.png), [`icon.png`](./assets/icon.png), [`social-card.png`](./assets/social-card.png)).
 - `docs/` — User documentation ([cli.md](./docs/cli.md), [frameworks.md](./docs/frameworks.md), [engines.md](./docs/engines.md), [authoring.md](./docs/authoring.md), [integrations.md](./docs/integrations.md)).
 - `skill/` — Bundled agent reference loaded by `screenproof skill` (16 topics).

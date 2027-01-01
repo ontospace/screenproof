@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
 import { angularFrameworkPlugin } from "../src/frameworks/angular/plugin"
+import { verifyAngularBatchWithBayleaf } from "../src/frameworks/angular/compose"
 import { extractAngularObligationsFromAst } from "../src/frameworks/angular/extract"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
 import { parseSourceFile } from "../src/verify/ast-utils"
@@ -344,6 +345,31 @@ describe("Angular framework plugin", () => {
       expect(res.receipt).toBeDefined()
     }, 45_000)
 
+    test("SignalsRxKernel refutes DestroyRef leak and SwitchMap stale-completion mutants", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const destroyMut = source.replace("var unmanaged := s.activeSubs - s.managedSubs;", "var unmanaged := s.activeSubs;")
+      expect(destroyMut).not.toBe(source)
+      const badDestroy = await proveDafnyWithBayleaf(destroyMut, {
+        fileName: "angular_destroy_mutant.dfy",
+        ruleId: "screenproof/framework-spec/angular/SignalsRxKernel/destroy-mutant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(badDestroy.status).toBe("sat")
+
+      const switchMut = source.replace("if reqId !in s.inFlight then s", "if false then s")
+      expect(switchMut).not.toBe(source)
+      const badSwitch = await proveDafnyWithBayleaf(switchMut, {
+        fileName: "angular_switch_mutant.dfy",
+        ruleId: "screenproof/framework-spec/angular/SignalsRxKernel/switch-mutant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(badSwitch.status).toBe("sat")
+    }, 60_000)
+
     test("batched plugin verify proves safe rules and refutes all 5 buggy rules in native Bayleaf", async () => {
       const code = `
 import { ChangeDetectionStrategy, Component, Input, computed, effect, signal } from "@angular/core"
@@ -380,6 +406,28 @@ class Mixed {
       expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
       expect(out.proved.some((p) => p.subject === "angular/onpush-inplace-mutation-bailout" && p.level === "smt-proved")).toBe(true)
     }, 60_000)
+
+    test("concatMap flatten obligation is proved and never refuted", async () => {
+      const report = await verifyAngularBatchWithBayleaf(
+        [
+          {
+            ruleId: "angular/unbounded-mergemap-state-race",
+            kind: "flatten",
+            file: "src/ordered.component.ts",
+            line: 10,
+            symbol: "concatMap",
+            strategy: "concatMap",
+            safe: true,
+            detail: "concatMap() preserves FIFO order across inner observables.",
+          },
+        ],
+        { backend: "native", cache: createVcCache() }
+      )
+      expect(report.verified).toHaveLength(1)
+      expect(report.verified[0]?.outcome).toBe("proved")
+      expect(report.verified[0]?.verified).toBe(true)
+      expect(report.verified[0]?.proofLevel).toBe("smt-proved")
+    }, 60_000)
   })
 
   test("batched plugin verify runs under WASM backend", async () => {
@@ -396,6 +444,6 @@ class Counter {
     const out = await angularFrameworkPlugin.verify(makeCtx([{ path: "src/counter.component.ts", code }], "wasm"))
     expect(out.findings.map((f) => f.code).sort()).toEqual(["angular/computed-impure-write", "angular/subscription-lifecycle-leak"])
     expect(out.proved.some((p) => p.subject === "angular/computed-impure-write" && p.level === "smt-proved")).toBe(true)
-    expect(out.findings.every((f) => f.level === "smt-proved" || f.level === "static-ir-proved")).toBe(true)
+    expect(out.findings.every((f) => f.level === "smt-proved")).toBe(true)
   }, 60_000)
 })

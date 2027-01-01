@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url"
 import { isMainThread, Worker } from "node:worker_threads"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
-import { isCodeRel, isTsxRel } from "./ast-utils"
-import type { ShardWorkerInput, ShardWorkerOutput } from "./shard-worker"
+import { isCodeRel, isCssRel, isTsxRel } from "./ast-utils"
+import { emptyWorkerOutput, opt, type ShardWorkerInput, type ShardWorkerOutput } from "./shard-worker"
 
 const MIN_CODE_FILES_FOR_SHARDS = 60
 
@@ -23,6 +23,7 @@ export interface ShardDispatchOptions {
   readonly runFuzz?: boolean
   readonly maxStates?: number
   readonly maxZones?: number
+  readonly authFunctions?: readonly string[]
   readonly fuzzRuns?: number
   readonly fuzzSeed?: number
   readonly fuzzTwice?: boolean
@@ -111,7 +112,7 @@ const DEEP_REACT_TS_CUE_RE =
 const runWorker = (workerUrl: URL, input: ShardWorkerInput, signal: AbortSignal | undefined, activeWorkers: Set<Worker>): Promise<ShardWorkerOutput> =>
   new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
-      resolvePromise({ kind: input.kind, findings: [], proved: [], trustBoundary: [], coveredRuleIds: [], jsxFilesScanned: 0, jsxOk: true })
+      resolvePromise(emptyWorkerOutput(input.kind))
       return
     }
     let settled = false
@@ -140,7 +141,7 @@ const runWorker = (workerUrl: URL, input: ShardWorkerInput, signal: AbortSignal 
       settled = true
       cleanup()
       void worker.terminate()
-      resolvePromise({ kind: input.kind, findings: [], proved: [], trustBoundary: [], coveredRuleIds: [], jsxFilesScanned: 0, jsxOk: true })
+      resolvePromise(emptyWorkerOutput(input.kind))
     }
 
     signal?.addEventListener("abort", onAbort, { once: true })
@@ -148,7 +149,7 @@ const runWorker = (workerUrl: URL, input: ShardWorkerInput, signal: AbortSignal 
     worker.once("error", finishErr)
     worker.once("exit", (code) => {
       if (!settled) {
-        if (code === 0) finishOk({ kind: input.kind, findings: [], proved: [], trustBoundary: [], coveredRuleIds: [], jsxFilesScanned: 0, jsxOk: true })
+        if (code === 0) finishOk(emptyWorkerOutput(input.kind))
         else finishErr(new Error(`Shard worker (${input.kind}) exited with code ${code}`))
       }
     })
@@ -240,8 +241,6 @@ const mergeOutputs = (outputs: readonly ShardWorkerOutput[], shardCount: number)
 
 const FUZZ_EXT_RE = /\.(?:ts|tsx|mts|cts)$/
 
-const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
-
 const buildFeatures = (project: ProjectSnapshot): ShardWorkerInput["features"] => ({
   frameworks: project.frameworks ?? [],
   capabilities: project.capabilities ?? {},
@@ -258,6 +257,7 @@ const buildShardBaseFields = (opts: ShardDispatchOptions) => ({
   ...opt("skipProve", opts.skipProve),
   ...opt("maxStates", opts.maxStates),
   ...opt("maxZones", opts.maxZones),
+  ...opt("authFunctions", opts.authFunctions),
   ...opt("fuzzRuns", opts.fuzzRuns),
   ...opt("fuzzSeed", opts.fuzzSeed),
   ...opt("fuzzTwice", opts.fuzzTwice),
@@ -275,7 +275,7 @@ export const runShardedCheck = async (opts: ShardDispatchOptions): Promise<Shard
   const totalWorkers = Number.isInteger(envShards) && envShards >= 1 ? Math.min(envShards, 12) : Math.min(Math.max(1, cpus().length), 12)
   const singleShard = envShards === 1 || totalWorkers === 1
   const codeFiles = opts.project.files.filter((rel) => isCodeRel(rel))
-  const cssFiles = opts.project.files.filter((rel) => /\.css$/i.test(rel))
+  const cssFiles = opts.project.files.filter((rel) => isCssRel(rel))
   const needDeep = !opts.skipSmt && opts.deepEnabledRuleIds.size > 0
   const useDeepReact = !singleShard && needDeep && opts.deepEnabledRuleIds.has("deep/react")
   const deepReactFiles = useDeepReact

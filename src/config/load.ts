@@ -25,11 +25,69 @@ const VALID_TOP_LEVEL_KEYS = [
   "overrides",
   "ignore",
   "engines",
+  "authFunctions",
 ] as const
-const VALID_PRESETS: readonly PresetName[] = ["recommended", "a11yStrict", "securityStrict", "compliance", "agentic", "performance", "all"]
-const VALID_SEVERITIES = new Set(["off", "warn", "error"])
+const VALID_PRESETS: readonly PresetName[] = [
+  "recommended",
+  "strict",
+  "backend",
+  "frontend",
+  "contracts",
+  "a11yStrict",
+  "securityStrict",
+  "compliance",
+  "agentic",
+  "performance",
+  "all",
+]
 const VALID_ENGINE_KEYS = ["smtTimeoutMs", "maxStates", "maxZones", "concurrency", "browserEngine"] as const
-const VALID_BROWSER_ENGINES = new Set(["auto", "blood", "chromium", "off"])
+
+const isValidSeverity = (value: string): boolean => {
+  //@ ensures \result == (value == "off" || value == "warn" || value == "error")
+  return value === "off" || value === "warn" || value === "error"
+}
+
+const isValidBrowserEngine = (value: string): boolean => {
+  //@ ensures \result == (value == "auto" || value == "blood" || value == "chromium" || value == "off")
+  return value === "auto" || value === "blood" || value === "chromium" || value === "off"
+}
+
+const isValidPresetName = (value: string): boolean => {
+  //@ ensures \result == (value == "recommended" || value == "strict" || value == "backend" || value == "frontend" || value == "contracts" || value == "a11yStrict" || value == "securityStrict" || value == "compliance" || value == "agentic" || value == "performance" || value == "all")
+  return (
+    value === "recommended" ||
+    value === "strict" ||
+    value === "backend" ||
+    value === "frontend" ||
+    value === "contracts" ||
+    value === "a11yStrict" ||
+    value === "securityStrict" ||
+    value === "compliance" ||
+    value === "agentic" ||
+    value === "performance" ||
+    value === "all"
+  )
+}
+
+const isValidRuleTupleLength = (len: number): boolean => {
+  //@ requires len >= 0 && len <= 9007199254740991
+  //@ ensures \result == (len >= 1 && len <= 2)
+  return len >= 1 && len <= 2
+}
+
+const isCloserSuggestion = (dist: number, bestDist: number): boolean => {
+  //@ requires dist >= 0 && dist <= 9007199254740991 && bestDist >= 0 && bestDist <= 9007199254740991
+  //@ ensures \result == (dist < bestDist)
+  return dist < bestDist
+}
+
+const clampTextOffset = (offset: number, length: number): number => {
+  //@ requires length >= 0 && length <= 9007199254740991
+  //@ ensures \result >= 0 && \result <= length
+  if (!(offset > 0)) return 0
+  if (offset >= length) return length
+  return offset
+}
 
 export interface LoadedConfig {
   readonly path: string | undefined
@@ -62,12 +120,14 @@ const levenshtein = (a: string, b: string): number => {
   return dp[n] ?? m + n
 }
 
+const DEFAULT_SUGGESTION_MAX_DIST = 4
+
 const suggestClosest = (input: string, candidates: readonly string[]): string | undefined => {
   let best: string | undefined
-  let bestDist = 4
+  let bestDist = DEFAULT_SUGGESTION_MAX_DIST
   for (const candidate of candidates) {
     const dist = levenshtein(input, candidate)
-    if (dist < bestDist) {
+    if (isCloserSuggestion(dist, bestDist)) {
       bestDist = dist
       best = candidate
     }
@@ -87,7 +147,7 @@ export const stripJsonc = (source: string): string => {
   let inString = false
   while (i < source.length) {
     const ch = source[i] ?? ""
-    const next = source[i + 1] ?? ""
+    const next = source.charAt(i + 1)
     if (inString) {
       out += ch
       if (ch === "\\" && i + 1 < source.length) {
@@ -154,7 +214,7 @@ export const stripJsonc = (source: string): string => {
 const lineColumnAt = (text: string, offset: number): { readonly line: number; readonly column: number } => {
   let line = 1
   let column = 1
-  const end = Math.min(Math.max(0, offset), text.length)
+  const end = clampTextOffset(offset, text.length)
   for (let i = 0; i < end; i += 1) {
     if (text[i] === "\n") {
       line += 1
@@ -190,14 +250,14 @@ const validateRulesMap = (rules: unknown, scope: string, knownRules: readonly st
       warnings.push(formatUnknownSuggestion(`rule ID in ${scope}`, ruleId, knownRules, prefix))
     }
     if (typeof entry === "string") {
-      if (!VALID_SEVERITIES.has(entry)) {
+      if (!isValidSeverity(entry)) {
         warnings.push(`${prefix}Invalid severity "${entry}" for rule "${ruleId}" in ${scope} (expected "off", "warn", or "error").`)
       }
       continue
     }
-    if (Array.isArray(entry) && entry.length >= 1 && entry.length <= 2) {
+    if (Array.isArray(entry) && isValidRuleTupleLength(entry.length)) {
       const sev = entry[0]
-      if (typeof sev !== "string" || !VALID_SEVERITIES.has(sev)) {
+      if (typeof sev !== "string" || !isValidSeverity(sev)) {
         warnings.push(`${prefix}Invalid severity "${String(sev)}" for rule "${ruleId}" in ${scope} (expected "off", "warn", or "error").`)
       }
       if (entry.length === 2 && !isPlainObject(entry[1])) {
@@ -215,7 +275,7 @@ const validateExtendsList = (value: unknown, scope: string, prefix: string, warn
     return
   }
   for (const item of value) {
-    if (typeof item !== "string" || !(VALID_PRESETS as readonly string[]).includes(item)) {
+    if (typeof item !== "string" || !isValidPresetName(item)) {
       warnings.push(formatUnknownSuggestion(`preset in ${scope}`, String(item), VALID_PRESETS, prefix))
     }
   }
@@ -242,6 +302,9 @@ export const validateScreenproofConfig = (
   if (raw.ignore !== undefined && (!Array.isArray(raw.ignore) || !raw.ignore.every((item) => typeof item === "string"))) {
     warnings.push(`${prefix}ignore must be an array of glob strings.`)
   }
+  if (raw.authFunctions !== undefined && (!Array.isArray(raw.authFunctions) || !raw.authFunctions.every((item) => typeof item === "string"))) {
+    warnings.push(`${prefix}authFunctions must be an array of function name strings.`)
+  }
   if (raw.overrides !== undefined) {
     if (!Array.isArray(raw.overrides)) {
       warnings.push(`${prefix}overrides must be an array of override objects.`)
@@ -265,7 +328,7 @@ export const validateScreenproofConfig = (
           warnings.push(formatUnknownSuggestion("engine option", key, VALID_ENGINE_KEYS, prefix))
         }
       }
-      if (raw.engines.browserEngine !== undefined && !VALID_BROWSER_ENGINES.has(String(raw.engines.browserEngine))) {
+      if (raw.engines.browserEngine !== undefined && !isValidBrowserEngine(String(raw.engines.browserEngine))) {
         warnings.push(`${prefix}Invalid engines.browserEngine "${String(raw.engines.browserEngine)}" (expected "auto", "blood", "chromium", or "off").`)
       }
     }
@@ -294,13 +357,13 @@ const loadTsViaTempFile = async (absPath: string): Promise<unknown> => {
 
 const loadScriptConfig = async (target: string): Promise<unknown> => {
   const isTsConfig = /\.(?:ts|mts|cts)$/.test(target)
-  if (isBunRuntime() || !isTsConfig) {
+  const importTarget = async (): Promise<unknown> => {
     const mod = (await import(pathToFileURL(target).href)) as { default?: unknown }
     return mod.default ?? {}
   }
+  if (isBunRuntime() || !isTsConfig) return importTarget()
   try {
-    const mod = (await import(pathToFileURL(target).href)) as { default?: unknown }
-    return mod.default ?? {}
+    return await importTarget()
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code
     if (code === "ERR_UNKNOWN_FILE_EXTENSION") {

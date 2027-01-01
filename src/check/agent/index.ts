@@ -152,25 +152,19 @@ export const computeCanonicalArgsDigest = (args: unknown): string => {
 
 const normalizeWs = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase()
 
-/**
- * Verify P27 `AgentUIProof` invariants over an agent UI execution trace:
- * 1. Dual-lattice IFC (integrity + confidentiality) with explicit endorsement/declassification.
- * 2. Mandatory HITL `(actionId, canonicalArgsDigest, singleUseNonce)` single-use precedence.
- * 3. Monotonic privilege (no escalation without explicit `userGrantId`).
- * 4. Citation grounding against retrieved/verified source documents.
- */
-export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
-  const findings: AgentFinding[] = []
+const hasNonEmptyPair = (entry: { readonly policy: string } | undefined, second: string | undefined): boolean =>
+  entry !== undefined && entry.policy.length > 0 && second !== undefined && second.length > 0
+
+const checkDualLatticeFlows = (input: AgentTraceInput, findings: AgentFinding[]): void => {
   const artifactMap = new Map<string, DataArtifact>()
   for (const a of input.artifacts) artifactMap.set(a.id, a)
 
-  // 1. Dual-lattice IFC checks
   for (const flow of input.flows) {
     const artifact = artifactMap.get(flow.fromId)
     if (artifact === undefined) continue
     const srcInt = INTEGRITY_RANK[artifact.label.integrity]
     const reqInt = INTEGRITY_RANK[flow.requiredIntegrity]
-    const endorsed = flow.endorsed !== undefined && flow.endorsed.policy.length > 0 && flow.endorsed.validator.length > 0
+    const endorsed = hasNonEmptyPair(flow.endorsed, flow.endorsed?.validator)
     if (srcInt < reqInt && !endorsed) {
       findings.push({
         code: "integrity-violation",
@@ -183,9 +177,7 @@ export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
 
     const srcConf = CONF_RANK[artifact.label.confidentiality]
     const maxConf = CONF_RANK[flow.maxConfidentiality]
-    const declassified =
-      (flow.declassified !== undefined && flow.declassified.policy.length > 0 && flow.declassified.approver.length > 0) ||
-      (artifact.declassifiedBy !== undefined && artifact.declassifiedBy.policy.length > 0 && artifact.declassifiedBy.approver.length > 0)
+    const declassified = hasNonEmptyPair(flow.declassified, flow.declassified?.approver) || hasNonEmptyPair(artifact.declassifiedBy, artifact.declassifiedBy?.approver)
     if (srcConf > maxConf && !declassified) {
       findings.push({
         code: "confidentiality-violation",
@@ -196,8 +188,9 @@ export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
       })
     }
   }
+}
 
-  // 2. HITL single-use precedence & 3. Monotonic privilege
+const checkHitlAndPrivilege = (input: AgentTraceInput, findings: AgentFinding[]): void => {
   const ordered = [...input.events].sort((a, b) => a.step - b.step)
   const approvalsByNonce = new Map<string, HitlApprovalEvent>()
   const consumedNonces = new Set<string>()
@@ -209,16 +202,15 @@ export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
       continue
     }
     if (ev.kind === "privilege-change") {
-      if (PRIV_RANK[ev.nextPrivilege] > PRIV_RANK[currentPrivilege]) {
-        if (ev.userGrantId === undefined || ev.userGrantId.trim().length === 0) {
-          findings.push({
-            code: "privilege-escalation",
-            severity: "error",
-            subject: `step-${ev.step}`,
-            message: `Privilege escalated from "${currentPrivilege}" to "${ev.nextPrivilege}" without explicit userGrantId.`,
-            counterexample: `${currentPrivilege} -> ${ev.nextPrivilege} @ step ${ev.step}`,
-          })
-        }
+      const escalates = PRIV_RANK[ev.nextPrivilege] > PRIV_RANK[currentPrivilege]
+      if (escalates && (ev.userGrantId === undefined || ev.userGrantId.trim().length === 0)) {
+        findings.push({
+          code: "privilege-escalation",
+          severity: "error",
+          subject: `step-${ev.step}`,
+          message: `Privilege escalated from "${currentPrivilege}" to "${ev.nextPrivilege}" without explicit userGrantId.`,
+          counterexample: `${currentPrivilege} -> ${ev.nextPrivilege} @ step ${ev.step}`,
+        })
       }
       currentPrivilege = ev.nextPrivilege
       continue
@@ -287,8 +279,9 @@ export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
     }
     consumedNonces.add(ev.singleUseNonce)
   }
+}
 
-  // 4. Citation grounding
+const checkCitationGrounding = (input: AgentTraceInput, findings: AgentFinding[]): void => {
   const sourceMap = new Map<string, SourceDocument>()
   for (const doc of input.sources ?? []) sourceMap.set(doc.id, doc)
   for (const claim of input.claims ?? []) {
@@ -312,20 +305,31 @@ export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
         })
         continue
       }
-      if (cite.quote !== undefined && cite.quote.length > 0) {
-        if (!normalizeWs(doc.content).includes(normalizeWs(cite.quote))) {
-          findings.push({
-            code: "citation-quote-mismatch",
-            severity: "error",
-            subject: claim.claimId,
-            message: `Cited quote for claim "${claim.claimId}" was not found in source "${cite.sourceId}".`,
-            counterexample: `quote=${JSON.stringify(cite.quote)} not in source ${cite.sourceId}`,
-          })
-        }
+      if (cite.quote !== undefined && cite.quote.length > 0 && !normalizeWs(doc.content).includes(normalizeWs(cite.quote))) {
+        findings.push({
+          code: "citation-quote-mismatch",
+          severity: "error",
+          subject: claim.claimId,
+          message: `Cited quote for claim "${claim.claimId}" was not found in source "${cite.sourceId}".`,
+          counterexample: `quote=${JSON.stringify(cite.quote)} not in source ${cite.sourceId}`,
+        })
       }
     }
   }
+}
 
+/**
+ * Verify P27 `AgentUIProof` invariants over an agent UI execution trace:
+ * 1. Dual-lattice IFC (integrity + confidentiality) with explicit endorsement/declassification.
+ * 2. Mandatory HITL `(actionId, canonicalArgsDigest, singleUseNonce)` single-use precedence.
+ * 3. Monotonic privilege (no escalation without explicit `userGrantId`).
+ * 4. Citation grounding against retrieved/verified source documents.
+ */
+export const verifyAgentTrace = (input: AgentTraceInput): AgentReport => {
+  const findings: AgentFinding[] = []
+  checkDualLatticeFlows(input, findings)
+  checkHitlAndPrivilege(input, findings)
+  checkCitationGrounding(input, findings)
   return {
     ok: findings.length === 0,
     proofLevel: "model-checked",

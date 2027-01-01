@@ -11,6 +11,9 @@ import { emitReceipt, readJsonFile } from "./commands"
 import { isValidHttpUrl, runCrawlProbe } from "./crawl-probe"
 import { fuzzMachineFile } from "./fuzz-probe"
 
+const DEFAULT_FUZZ_RUNS = 1000
+const DEFAULT_FUZZ_SEED = 1337
+
 export const isStrict = (cli: ParsedCli): boolean => cli.strict || cli.profile === "strict"
 
 export const exitCodeForReceipt = (passed: boolean, inconclusive: boolean, strict: boolean, aborted: boolean, warningCount = 0, maxWarnings?: number): number => {
@@ -36,8 +39,8 @@ export const runFuzzCommand = async (cli: ParsedCli): Promise<number> => {
     return EXIT_USAGE
   }
   const res = await fuzzMachineFile(abs, file, {
-    runs: cli.runs ?? 1000,
-    seed: cli.seed ?? 1337,
+    runs: cli.runs ?? DEFAULT_FUZZ_RUNS,
+    seed: cli.seed ?? DEFAULT_FUZZ_SEED,
     twice: cli.twice,
   })
   if (!res.ok) {
@@ -98,41 +101,33 @@ export const runCrawlCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   return exitCode
 }
 
-/** Run `screenproof diff <git-ref> [PATH]`. */
-export const runDiffCommand = (cli: ParsedCli): number => {
-  const ref = cli.positionals[0] ?? cli.since
-  if (ref === undefined) {
-    process.stderr.write("Missing git ref. Usage: screenproof diff <git-ref> [statechart.json]\n")
+const diffStatechartAtRef = (cli: ParsedCli, ref: string, chartPath: string): number => {
+  const rel = relative(process.cwd(), resolve(chartPath)).replaceAll("\\", "/")
+  const shown = spawnSync("git", ["show", `${ref}:./${rel}`], { encoding: "utf8" })
+  if (shown.status !== 0) {
+    process.stderr.write(`git show ${ref}:./${rel} failed: ${(shown.stderr || "unknown ref or file").trim()}\n`)
     return EXIT_USAGE
   }
-  const chartPath = cli.positionals[1] ?? cli.statechart
-  if (chartPath !== undefined) {
-    const abs = resolve(chartPath)
-    const rel = relative(process.cwd(), abs).replaceAll("\\", "/")
-    const shown = spawnSync("git", ["show", `${ref}:./${rel}`], { encoding: "utf8" })
-    if (shown.status !== 0) {
-      process.stderr.write(`git show ${ref}:./${rel} failed: ${(shown.stderr || "unknown ref or file").trim()}\n`)
-      return EXIT_USAGE
-    }
-    let before: Statechart
-    try {
-      before = JSON.parse(shown.stdout) as Statechart
-    } catch (err: unknown) {
-      process.stderr.write(`Invalid JSON in ${ref}:${rel}: ${err instanceof Error ? err.message : String(err)}\n`)
-      return EXIT_USAGE
-    }
-    const after = readJsonFile<Statechart>(chartPath)
-    const diff = diffStatecharts(before, after)
-    if (cli.json || cli.agent) {
-      process.stdout.write(`${JSON.stringify({ ref, file: rel, diff }, null, cli.json ? 2 : 0)}\n`)
-    } else {
-      process.stdout.write(
-        `Diff ${ref}..HEAD (${rel}): ${diff.equivalent ? "EQUIVALENT" : "CHANGED"} ` +
-          `(+${diff.addedStates.length}/-${diff.removedStates.length} states, +${diff.addedDeadEnds.length} dead-end(s))\n`
-      )
-    }
-    return diff.addedDeadEnds.length > 0 ? EXIT_FAIL : EXIT_OK
+  let before: Statechart
+  try {
+    before = JSON.parse(shown.stdout) as Statechart
+  } catch (err: unknown) {
+    process.stderr.write(`Invalid JSON in ${ref}:${rel}: ${err instanceof Error ? err.message : String(err)}\n`)
+    return EXIT_USAGE
   }
+  const diff = diffStatecharts(before, readJsonFile<Statechart>(chartPath))
+  if (cli.json || cli.agent) {
+    process.stdout.write(`${JSON.stringify({ ref, file: rel, diff }, null, cli.json ? 2 : 0)}\n`)
+  } else {
+    process.stdout.write(
+      `Diff ${ref}..HEAD (${rel}): ${diff.equivalent ? "EQUIVALENT" : "CHANGED"} ` +
+        `(+${diff.addedStates.length}/-${diff.removedStates.length} states, +${diff.addedDeadEnds.length} dead-end(s))\n`
+    )
+  }
+  return diff.addedDeadEnds.length > 0 ? EXIT_FAIL : EXIT_OK
+}
+
+const listChangedFilesSince = (cli: ParsedCli, ref: string): number => {
   const listed = spawnSync("git", ["diff", "--name-only", ref], { encoding: "utf8" })
   if (listed.status !== 0) {
     process.stderr.write(`git diff ${ref} failed: ${(listed.stderr || "invalid ref").trim()}\n`)
@@ -149,4 +144,15 @@ export const runDiffCommand = (cli: ParsedCli): number => {
     for (const f of changed) process.stdout.write(`  ${f}\n`)
   }
   return EXIT_OK
+}
+
+/** Run `screenproof diff <git-ref> [PATH]`. */
+export const runDiffCommand = (cli: ParsedCli): number => {
+  const ref = cli.positionals[0] ?? cli.since
+  if (ref === undefined) {
+    process.stderr.write("Missing git ref. Usage: screenproof diff <git-ref> [statechart.json]\n")
+    return EXIT_USAGE
+  }
+  const chartPath = cli.positionals[1] ?? cli.statechart
+  return chartPath !== undefined ? diffStatechartAtRef(cli, ref, chartPath) : listChangedFilesSince(cli, ref)
 }

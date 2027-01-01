@@ -125,6 +125,12 @@ const pruneOlderThan = (times: number[], cutoffMs: number): number[] => {
   return kept
 }
 
+const recordWindowHit = (times: number[], cutoffMs: number, timeMs: number): number[] => {
+  const next = pruneOlderThan(times, cutoffMs)
+  next.push(timeMs)
+  return next
+}
+
 /**
  * Verify P16b temporal `aria-live` pre-mount persistence and sliding-window
  * anti-storm rate bounds over an ordered event trace.
@@ -243,8 +249,7 @@ export const verifyAriaLiveTrace = (events: readonly AriaLiveEvent[], policy: Ar
 
     state.lastAnnounceAtMs = ev.timeMs
     const cutoff = ev.timeMs - windowMs
-    state.recentTimes = pruneOlderThan(state.recentTimes, cutoff)
-    state.recentTimes.push(ev.timeMs)
+    state.recentTimes = recordWindowHit(state.recentTimes, cutoff, ev.timeMs)
     if (state.recentTimes.length > maxWindowCount) maxWindowCount = state.recentTimes.length
     if (state.recentTimes.length > maxPerWindow) {
       findings.push({
@@ -259,8 +264,7 @@ export const verifyAriaLiveTrace = (events: readonly AriaLiveEvent[], policy: Ar
     }
 
     if (effectivePoliteness === "assertive") {
-      assertiveTimes = pruneOlderThan(assertiveTimes, cutoff)
-      assertiveTimes.push(ev.timeMs)
+      assertiveTimes = recordWindowHit(assertiveTimes, cutoff, ev.timeMs)
       if (assertiveTimes.length > maxAssertiveWindowCount) maxAssertiveWindowCount = assertiveTimes.length
       if (assertiveTimes.length > maxAssertivePerWindow) {
         findings.push({

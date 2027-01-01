@@ -1,24 +1,9 @@
 // Lightweight Houdini / abstract-interpretation function summary inference with bounded fixed-point propagation.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile, type TsStatement } from "../ast-utils"
+import { getLC, signedNum } from "./mutation-guards"
 import type { CallSummary, FunctionSummary, NumericInterval } from "./types"
 
 type FnNode = import("typescript").FunctionDeclaration | import("typescript").FunctionExpression | import("typescript").ArrowFunction | import("typescript").MethodDeclaration
-
-const getLC = (sf: TsSourceFile, node: TsNode): { readonly line: number; readonly column: number } => {
-  const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf))
-  return { line: lc.line + 1, column: lc.character + 1 }
-}
-
-const signedNum = (ts: TsModule, expr: TsExpression): number | undefined => {
-  const u = unwrapExpr(ts, expr)
-  if (ts.isNumericLiteral(u)) return Number(u.text)
-  if (ts.isPrefixUnaryExpression(u)) {
-    const inner = unwrapExpr(ts, u.operand)
-    if (ts.isNumericLiteral(inner) && u.operator === ts.SyntaxKind.MinusToken) return -Number(inner.text)
-    if (ts.isNumericLiteral(inner) && u.operator === ts.SyntaxKind.PlusToken) return Number(inner.text)
-  }
-  return undefined
-}
 
 const returnInfo = (ts: TsModule, expr: TsExpression, prev: ReadonlyMap<string, FunctionSummary>) => {
   const u = unwrapExpr(ts, expr)
@@ -71,16 +56,64 @@ const readArg = (ts: TsModule, arg: TsExpression): number | string | boolean | n
 const isExitStmt = (ts: TsModule, s: TsStatement): boolean =>
   ts.isReturnStatement(s) || ts.isThrowStatement(s) || (ts.isBlock(s) && s.statements.some((i) => ts.isReturnStatement(i) || ts.isThrowStatement(i)))
 
+const extractGuardFacts = (
+  ts: TsModule,
+  cond: TsExpression,
+  params: readonly string[]
+): { readonly nonNull: readonly string[]; readonly nonZero: readonly string[]; readonly nonEmpty: readonly string[] } => {
+  const nonNull: string[] = []
+  const nonZero: string[] = []
+  const nonEmpty: string[] = []
+  const c = unwrapExpr(ts, cond)
+  if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
+    const op = unwrapExpr(ts, c.operand)
+    if (ts.isIdentifier(op) && params.includes(op.text)) {
+      nonNull.push(op.text)
+      nonZero.push(op.text)
+    } else if (ts.isPropertyAccessExpression(op) && op.name.text === "length") {
+      const base = unwrapExpr(ts, op.expression)
+      if (ts.isIdentifier(base) && params.includes(base.text)) nonEmpty.push(base.text)
+    }
+    return { nonNull, nonZero, nonEmpty }
+  }
+  if (!ts.isBinaryExpression(c)) return { nonNull, nonZero, nonEmpty }
+  const op = c.operatorToken.kind
+  const eq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
+  const le = op === ts.SyntaxKind.LessThanEqualsToken
+  const ge = op === ts.SyntaxKind.GreaterThanEqualsToken
+  const l = unwrapExpr(ts, c.left)
+  const r = unwrapExpr(ts, c.right)
+  const checkSide = (symExpr: TsExpression, litExpr: TsExpression, isLeZero: boolean): void => {
+    const s = unwrapExpr(ts, symExpr)
+    const lv = unwrapExpr(ts, litExpr)
+    const isNull = lv.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(lv) && lv.text === "undefined")
+    const isZero = signedNum(ts, lv) === 0
+    if (ts.isIdentifier(s) && params.includes(s.text)) {
+      if (eq && isNull) nonNull.push(s.text)
+      if ((eq || isLeZero) && isZero) nonZero.push(s.text)
+    } else if (ts.isPropertyAccessExpression(s) && s.name.text === "length") {
+      const base = unwrapExpr(ts, s.expression)
+      if (ts.isIdentifier(base) && params.includes(base.text) && (eq || isLeZero) && isZero) nonEmpty.push(base.text)
+    }
+  }
+  checkSide(l, r, le)
+  checkSide(r, l, ge)
+  return { nonNull, nonZero, nonEmpty }
+}
+
 const summarizeFn = (ts: TsModule, sf: TsSourceFile, name: string, fn: FnNode, isExported: boolean, prev: ReadonlyMap<string, FunctionSummary>): FunctionSummary => {
   const params = fn.parameters.map((p) => (ts.isIdentifier(p.name) ? p.name.text : "")).filter((s) => s.length > 0)
   const paramNonNullGuards = new Set<string>()
   const paramNonZeroGuards = new Set<string>()
+  const paramNonEmptyGuards = new Set<string>()
   const dividesByParams = new Set<string>()
   const indexesZeroParams = new Set<string>()
+  const divUsedBeforeGuard = new Set<string>()
+  const idxUsedBeforeGuard = new Set<string>()
   const calls: CallSummary[] = []
   const returns: TsExpression[] = []
   const alwaysThrows = fn.body !== undefined && ts.isBlock(fn.body) && fn.body.statements.length === 1 && ts.isThrowStatement(fn.body.statements[0]!)
-  const walk = (n: TsNode): void => {
+  const walkUses = (n: TsNode): void => {
     if (ts.isFunctionLike(n) && n !== fn) return
     if (ts.isReturnStatement(n) && n.expression !== undefined) returns.push(n.expression)
     if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
@@ -89,37 +122,37 @@ const summarizeFn = (ts: TsModule, sf: TsSourceFile, name: string, fn: FnNode, i
     }
     if (ts.isBinaryExpression(n) && (n.operatorToken.kind === ts.SyntaxKind.SlashToken || n.operatorToken.kind === ts.SyntaxKind.PercentToken)) {
       const r = unwrapExpr(ts, n.right)
-      if (ts.isIdentifier(r) && params.includes(r.text)) dividesByParams.add(r.text)
+      if (ts.isIdentifier(r) && params.includes(r.text)) {
+        dividesByParams.add(r.text)
+        if (!paramNonZeroGuards.has(r.text)) divUsedBeforeGuard.add(r.text)
+      }
     }
     if (ts.isElementAccessExpression(n) && n.argumentExpression !== undefined && signedNum(ts, n.argumentExpression) === 0) {
       const recv = unwrapExpr(ts, n.expression)
-      if (ts.isIdentifier(recv) && params.includes(recv.text)) indexesZeroParams.add(recv.text)
+      if (ts.isIdentifier(recv) && params.includes(recv.text)) {
+        indexesZeroParams.add(recv.text)
+        if (!paramNonEmptyGuards.has(recv.text)) idxUsedBeforeGuard.add(recv.text)
+      }
     }
-    ts.forEachChild(n, walk)
+    ts.forEachChild(n, walkUses)
   }
   if (fn.body !== undefined && ts.isBlock(fn.body)) {
     for (const s of fn.body.statements) {
-      if (!ts.isIfStatement(s) || !isExitStmt(ts, s.thenStatement)) continue
-      const c = unwrapExpr(ts, s.expression)
-      if (ts.isBinaryExpression(c) && ts.isIdentifier(unwrapExpr(ts, c.left))) {
-        const p = (unwrapExpr(ts, c.left) as import("typescript").Identifier).text
-        if (!params.includes(p)) continue
-        const r = unwrapExpr(ts, c.right)
-        const eq = c.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || c.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken
-        if (eq && (r.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(r) && r.text === "undefined"))) paramNonNullGuards.add(p)
-        if ((eq || c.operatorToken.kind === ts.SyntaxKind.LessThanEqualsToken) && signedNum(ts, r) === 0) paramNonZeroGuards.add(p)
-      } else if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken && ts.isIdentifier(unwrapExpr(ts, c.operand))) {
-        const p = (unwrapExpr(ts, c.operand) as import("typescript").Identifier).text
-        if (params.includes(p)) {
-          paramNonNullGuards.add(p)
-          paramNonZeroGuards.add(p)
+      if (ts.isIfStatement(s) && isExitStmt(ts, s.thenStatement)) {
+        const g = extractGuardFacts(ts, s.expression, params)
+        for (const p of g.nonNull) paramNonNullGuards.add(p)
+        for (const p of g.nonZero) {
+          if (!divUsedBeforeGuard.has(p)) paramNonZeroGuards.add(p)
+        }
+        for (const p of g.nonEmpty) {
+          if (!idxUsedBeforeGuard.has(p)) paramNonEmptyGuards.add(p)
         }
       }
+      walkUses(s)
     }
-    walk(fn.body)
   } else if (fn.body !== undefined) {
     returns.push(fn.body)
-    walk(fn.body)
+    walkUses(fn.body)
   }
   let returnsNonNull = returns.length > 0
   let returnsNonNegative = returns.length > 0
@@ -143,6 +176,7 @@ const summarizeFn = (ts: TsModule, sf: TsSourceFile, name: string, fn: FnNode, i
     params,
     paramNonNullGuards,
     paramNonZeroGuards,
+    paramNonEmptyGuards,
     dividesByParams,
     indexesZeroParams,
     returnsNonNull,

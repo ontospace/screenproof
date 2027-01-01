@@ -4,7 +4,7 @@ import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 export type ProjectMode = "auto" | "app" | "library"
 export type RuleCategory = "correctness" | "policy"
 export type RuleSeverity = "off" | "warn" | "error"
-export type PresetName = "recommended" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
+export type PresetName = "recommended" | "strict" | "backend" | "frontend" | "contracts" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
 export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "dfa" | "browser"
 
 export type OptionSchemaType = "boolean" | "number" | "string" | "array" | "object"
@@ -75,7 +75,7 @@ export interface RuleContext {
   readonly ruleId: string
   readonly project: ProjectSnapshot
   readonly engines: {
-    readonly smtTimeoutMs: number
+    readonly smtTimeoutMs?: number
     readonly maxStates: number
     readonly maxZones: number
     readonly browserEngine: "auto" | "blood" | "chromium" | "off"
@@ -178,6 +178,7 @@ export interface ScreenproofConfig {
   readonly rules?: Readonly<Record<string, RuleSetting>>
   readonly overrides?: readonly ScreenproofOverride[]
   readonly ignore?: readonly string[]
+  readonly authFunctions?: readonly string[]
   readonly engines?: {
     readonly smtTimeoutMs?: number
     readonly maxStates?: number

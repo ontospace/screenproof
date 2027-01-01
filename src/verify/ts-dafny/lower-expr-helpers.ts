@@ -1,0 +1,335 @@
+// Helper functions for emitting compact IR snippets, variable substitution, and sound filter lowering.
+import type { TsExpression } from "./../ast-utils"
+import type { ExprLowerCtx } from "./lower-expr"
+import { substExprDeep } from "./lower-soundness"
+import { irTypeToClass } from "./lower-types"
+import type { IrExpr, IrFunction, IrParam, IrType, TrustBoundaryNote } from "./types"
+
+const ALLOWED_FILTER_CALLS = new Set([
+  "MathMin",
+  "MathMax",
+  "MathAbs",
+  "MathFloor",
+  "MathCeil",
+  "MathTrunc",
+  "MathRound",
+  "MathSign",
+  "MathSignReal",
+  "IntPow",
+  "JsMod",
+  "StrStartsWith",
+  "StrStartsWithAt",
+  "StrEndsWith",
+  "StrEndsWithAt",
+  "StrIncludes",
+  "StrIndexOf",
+  "StrIndexOfClamp",
+  "StrTrim",
+  "StrTrimLeft",
+  "StrTrimRight",
+  "StrSlice",
+  "StrSubstring",
+  "StrCharAt",
+  "StrPadStart",
+  "StrPadEnd",
+  "StrJoin",
+  "IntToString",
+  "BoolToString",
+  "SeqIncludes",
+  "SeqIndexOf",
+  "SeqIndexOfClamp",
+  "SeqLastIndexOf",
+  "SeqSlice",
+  "SeqReverse",
+  "SeqAt",
+  "MapGet",
+  "OptionIsSome",
+  "OptionGetOr",
+  "IsSafeInt",
+])
+
+export const isSafeFilterBody = (e: IrExpr): boolean => {
+  switch (e.kind) {
+    case "int":
+    case "real":
+    case "bool":
+    case "string":
+    case "null":
+    case "var":
+      return true
+    case "unop":
+      return isSafeFilterBody(e.expr)
+    case "binop":
+      return isSafeFilterBody(e.left) && isSafeFilterBody(e.right)
+    case "ternary":
+      return isSafeFilterBody(e.cond) && isSafeFilterBody(e.thenExpr) && isSafeFilterBody(e.elseExpr)
+    case "field":
+    case "len":
+      return isSafeFilterBody(e.target)
+    case "index":
+      return isSafeFilterBody(e.target) && isSafeFilterBody(e.index)
+    case "call":
+      return ALLOWED_FILTER_CALLS.has(e.name) && e.args.every(isSafeFilterBody)
+    case "seq":
+    case "set":
+    case "tuple":
+      return e.elems.every(isSafeFilterBody)
+    case "quant":
+      return isSafeFilterBody(e.body)
+    default:
+      return false
+  }
+}
+
+export const collectFreeVars = (e: IrExpr, bound: ReadonlySet<string>, out: Set<string>): void => {
+  switch (e.kind) {
+    case "var":
+      if (!bound.has(e.name)) out.add(e.name)
+      return
+    case "unop":
+      collectFreeVars(e.expr, bound, out)
+      return
+    case "binop":
+      collectFreeVars(e.left, bound, out)
+      collectFreeVars(e.right, bound, out)
+      return
+    case "ternary":
+      collectFreeVars(e.cond, bound, out)
+      collectFreeVars(e.thenExpr, bound, out)
+      collectFreeVars(e.elseExpr, bound, out)
+      return
+    case "field":
+    case "len":
+      collectFreeVars(e.target, bound, out)
+      return
+    case "index":
+      collectFreeVars(e.target, bound, out)
+      collectFreeVars(e.index, bound, out)
+      return
+    case "call":
+      for (const a of e.args) collectFreeVars(a, bound, out)
+      return
+    case "seq":
+    case "set":
+    case "tuple":
+      for (const el of e.elems) collectFreeVars(el, bound, out)
+      return
+    case "quant": {
+      const next = new Set(bound)
+      for (const v of e.vars) next.add(v.name)
+      collectFreeVars(e.body, next, out)
+      return
+    }
+    default:
+      return
+  }
+}
+
+export const inferSeqElemType = (target: IrExpr, ctx: ExprLowerCtx): IrType | undefined => {
+  if (target.kind === "var") {
+    const t = ctx.irVarTypes?.get(target.name)
+    return t?.kind === "seq" ? t.elem : undefined
+  }
+  if (target.kind === "field" && target.target.kind === "var") {
+    const owner = ctx.irVarTypes?.get(target.target.name)
+    if (owner?.kind === "named") {
+      const decl = ctx.typeDecls?.get(owner.name)
+      if (decl?.kind === "record") {
+        const f = decl.fields.find((fl) => fl.name === target.field)
+        return f?.type.kind === "seq" ? f.type.elem : undefined
+      }
+    }
+  }
+  if (target.kind === "seq" && target.elems.length > 0) {
+    const k0 = target.elems[0]!.kind
+    if ((k0 === "int" || k0 === "real" || k0 === "bool" || k0 === "string") && target.elems.every((el) => el.kind === k0)) {
+      return { kind: "prim", name: k0 }
+    }
+  }
+  if (
+    target.kind === "call" &&
+    (target.name === "SeqSlice" ||
+      target.name === "SeqTake" ||
+      target.name === "SeqDrop" ||
+      target.name === "SeqReverse" ||
+      target.name === "SeqConcat" ||
+      target.name.startsWith("spFilter_"))
+  ) {
+    return target.args[0] !== undefined ? inferSeqElemType(target.args[0], ctx) : undefined
+  }
+  if (target.kind === "binop" && target.op === "+") {
+    return inferSeqElemType(target.left, ctx) ?? inferSeqElemType(target.right, ctx)
+  }
+  return undefined
+}
+
+/** Lower a pure `arr.filter(x => cond)` call to a verified recursive Dafny helper function. */
+export const lowerFilterCall = (
+  node: import("typescript").CallExpression,
+  target: IrExpr,
+  ctx: ExprLowerCtx,
+  lowerExpr: (expr: TsExpression, c: ExprLowerCtx) => IrExpr
+): IrExpr | undefined => {
+  const { ts } = ctx
+  if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
+  const cb = node.arguments[0]!
+  if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) return undefined
+  if (cb.parameters.length !== 1) return undefined
+  const param = cb.parameters[0]!
+  if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return undefined
+  const bodyNode = ts.isBlock(cb.body) ? (cb.body.statements.length === 1 && ts.isReturnStatement(cb.body.statements[0]!) ? cb.body.statements[0]!.expression : undefined) : cb.body
+  if (bodyNode === undefined) return undefined
+  const elemType = inferSeqElemType(target, ctx)
+  if (elemType === undefined || elemType.kind === "unknown" || (elemType.kind === "prim" && elemType.name === "unit")) return undefined
+
+  const paramName = param.name.text
+  const predTrust: TrustBoundaryNote[] = []
+  const predNarrow = new Set(ctx.narrowedOptions)
+  predNarrow.delete(paramName)
+  const predVarTypes = new Map(ctx.varTypes)
+  predVarTypes.set(paramName, irTypeToClass(elemType))
+  const predIrTypes = new Map(ctx.irVarTypes)
+  predIrTypes.set(paramName, elemType)
+  const predCtx: ExprLowerCtx = {
+    ...ctx,
+    varTypes: predVarTypes,
+    irVarTypes: predIrTypes,
+    narrowedOptions: predNarrow,
+    addTrustNote: (n) => {
+      predTrust.push(n)
+    },
+  }
+  const bodyIr = lowerExpr(bodyNode, predCtx)
+  if (predTrust.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
+
+  const freeSet = new Set<string>()
+  collectFreeVars(bodyIr, new Set([paramName]), freeSet)
+  const capturedParams: IrParam[] = []
+  const capturedArgs: IrExpr[] = []
+  for (const fv of freeSet) {
+    if (ctx.constNames.has(fv)) continue
+    const fType = ctx.irVarTypes?.get(fv)
+    if (fType === undefined || fType.kind === "unknown" || (fType.kind === "prim" && fType.name === "unit")) return undefined
+    capturedParams.push({ name: fv, type: fType })
+    capturedArgs.push({ kind: "var", name: fv })
+  }
+
+  const fnName = ctx.freshTemp ? ctx.freshTemp("spFilter") : "spFilter_1"
+  const sName = ctx.freshTemp ? ctx.freshTemp("spS") : "spS"
+  const kName = ctx.freshTemp ? ctx.freshTemp("spK") : "spK"
+  const seqType: IrType = { kind: "seq", elem: elemType }
+  const sVar: IrExpr = { kind: "var", name: sName }
+  const headExpr: IrExpr = { kind: "index", target: sVar, index: { kind: "int", value: 0 } }
+  const predHead = substExprDeep(bodyIr, new Map([[paramName, headExpr]]))
+  const predResultAtK = substExprDeep(bodyIr, new Map([[paramName, { kind: "index", target: { kind: "result" }, index: { kind: "var", name: kName } }]]))
+  const recArgs: IrExpr[] = [{ kind: "raw", code: `${sName}[1..]` }, ...capturedArgs]
+  const recCall: IrExpr = { kind: "call", name: fnName, args: recArgs }
+
+  const helper: IrFunction = {
+    name: fnName,
+    dafnyName: fnName,
+    params: [{ name: sName, type: seqType }, ...capturedParams],
+    returnType: seqType,
+    typeParams: [],
+    isMethod: false,
+    isPure: true,
+    isExtern: false,
+    isRecursive: true,
+    requires: [],
+    ensures: [
+      { kind: "binop", op: "<=", left: { kind: "len", target: { kind: "result" } }, right: { kind: "len", target: sVar } },
+      {
+        kind: "quant",
+        quantifier: "forall",
+        vars: [{ name: kName, type: { kind: "prim", name: "nat" } }],
+        body: {
+          kind: "binop",
+          op: "==>",
+          left: { kind: "binop", op: "<", left: { kind: "var", name: kName }, right: { kind: "len", target: { kind: "result" } } },
+          right: predResultAtK,
+        },
+      },
+    ],
+    decreases: [{ kind: "len", target: sVar }],
+    body: [],
+    bodyExpr: {
+      kind: "ternary",
+      cond: { kind: "binop", op: "==", left: { kind: "len", target: sVar }, right: { kind: "int", value: 0 } },
+      thenExpr: { kind: "seq", elems: [] },
+      elseExpr: {
+        kind: "ternary",
+        cond: predHead,
+        thenExpr: { kind: "binop", op: "+", left: { kind: "seq", elems: [headExpr] }, right: recCall },
+        elseExpr: recCall,
+      },
+    },
+    line: ctx.lineOfPos(node.getStart()),
+    filePath: ctx.filePath,
+    hasContracts: false,
+    trustNotes: [],
+    usesPrelude: false,
+  }
+  ctx.registerHelper(helper)
+  return { kind: "call", name: fnName, args: [target, ...capturedArgs] }
+}
+
+export const replaceVarInExpr = (expr: IrExpr, name: string, replacement: IrExpr): IrExpr => {
+  switch (expr.kind) {
+    case "var":
+      return expr.name === name ? replacement : expr
+    case "binop":
+      return { ...expr, left: replaceVarInExpr(expr.left, name, replacement), right: replaceVarInExpr(expr.right, name, replacement) }
+    case "unop":
+      return { ...expr, expr: replaceVarInExpr(expr.expr, name, replacement) }
+    case "ternary":
+      return {
+        ...expr,
+        cond: replaceVarInExpr(expr.cond, name, replacement),
+        thenExpr: replaceVarInExpr(expr.thenExpr, name, replacement),
+        elseExpr: replaceVarInExpr(expr.elseExpr, name, replacement),
+      }
+    case "call":
+      return { ...expr, args: expr.args.map((a) => replaceVarInExpr(a, name, replacement)) }
+    case "index":
+      return { ...expr, target: replaceVarInExpr(expr.target, name, replacement), index: replaceVarInExpr(expr.index, name, replacement) }
+    case "field":
+      return { ...expr, target: replaceVarInExpr(expr.target, name, replacement) }
+    case "len":
+      return { ...expr, target: replaceVarInExpr(expr.target, name, replacement) }
+    case "quant":
+      return expr.vars.some((v) => v.name === name) ? expr : { ...expr, body: replaceVarInExpr(expr.body, name, replacement) }
+    default:
+      return expr
+  }
+}
+
+export const emitMiniExpr = (e: IrExpr): string => {
+  switch (e.kind) {
+    case "var":
+      return e.name
+    case "int":
+      return e.raw ?? String(e.value)
+    case "real":
+      return e.raw ?? (Number.isInteger(e.value) ? `${e.value}.0` : String(e.value))
+    case "bool":
+      return e.value ? "true" : "false"
+    case "string":
+      return JSON.stringify(e.value)
+    case "len":
+      return `|${emitMiniExpr(e.target)}|`
+    case "index":
+      return `${emitMiniExpr(e.target)}[${emitMiniExpr(e.index)}]`
+    case "field":
+      return `${emitMiniExpr(e.target)}.${e.field}`
+    case "call":
+      return `${e.name}(${e.args.map(emitMiniExpr).join(", ")})`
+    case "binop":
+      return `(${emitMiniExpr(e.left)} ${e.op} ${emitMiniExpr(e.right)})`
+    case "unop":
+      return `${e.op}(${emitMiniExpr(e.expr)})`
+    case "raw":
+      return e.code
+    default:
+      return "__Unlowerable__"
+  }
+}

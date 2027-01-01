@@ -2,6 +2,8 @@
 
 Curated full-stack TypeScript and TSX bugs that compile cleanly and pass standard linters (including `react-hooks/exhaustive-deps`). Screenproof catches them with formal proofs, inter-component cycle analysis, bounded model checking, symbolic CSS solving, automata synthesis, and data-flow verification.
 
+Browse the breakdown at [onto.space/screenproof](https://onto.space/screenproof).
+
 ## Run Screenproof
 
 ```sh
@@ -11,8 +13,11 @@ bunx screenproof check examples/
 # Preview safe AST auto-fixes without modifying files (e.g. CheckoutCart.tsx, VirtualListScroller.tsx)
 bunx screenproof check examples/ --fix --dry-run
 
-# Run fast guard checks in CI / pre-commit loops
-bunx screenproof guard examples/
+# Run fast checks without SMT/deep suites in CI or pre-commit loops
+bunx screenproof check examples/ --profile fast
+
+# Generate zero-dependency *.guarded.ts runtime precondition wrappers
+bunx screenproof guard examples/ --dry-run
 
 # Emit SARIF for GitHub Code Scanning
 bunx screenproof check examples/ --format sarif > screenproof.sarif
@@ -41,19 +46,19 @@ bunx screenproof check examples/ --format sarif > screenproof.sarif
 
 ## Backend, Server & Data Layers
 
-| File                                                          | Area    | Why linters miss it                                                        | Check                                                         | Counterexample / finding                                                            |
-| ------------------------------------------------------------- | ------- | -------------------------------------------------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| [`UncachedTenantLeak.ts`](./nextjs/UncachedTenantLeak.ts)     | Next.js | `unstable_cache` captures `tenantId` from closure without keying on it     | `nextjs/cache-tenant-isolation`                               | Shared cache serves one tenant's invoices to another tenant                         |
-| [`SwallowedRedirect.ts`](./nextjs/SwallowedRedirect.ts)       | Next.js | Valid `try/catch` around `redirect("/login")`                              | `nextjs/redirect-swallowed`                                   | `catch` block suppresses Next.js control-flow throw instead of rethrowing           |
-| [`BillingServerAction.ts`](./nextjs/BillingServerAction.ts)   | Next.js | `"use server"` mutation omits session check and tenant predicate           | `nextjs/server-action-auth`, `prisma/tenant-scope-missing`    | Unauthenticated caller executes `db.invoice.update` with `authChecked == false`     |
-| [`api/billing/route.ts`](./nextjs/api/billing/route.ts)       | Next.js | App Router `POST` handler relies on external middleware for auth           | `nextjs/route-handler-auth`                                   | Unauthenticated caller invokes `POST` and executes `db.invoice.create`              |
-| [`DoubleSendRoute.ts`](./http/DoubleSendRoute.ts)             | HTTP    | Sends `res.status(400).json(...)` without `return`; unauth `POST /users`   | `http/double-response`, `http/unauthenticated-mutation`       | Control flow reaches a second `res.json(...)` (`ERR_HTTP_HEADERS_SENT`)             |
-| [`SsrfAllowlistBypass.ts`](./http/SsrfAllowlistBypass.ts)     | HTTP    | `startsWith("https://trusted.com")` and `resolved.startsWith(baseDir)`     | `http/ssrf-url-bypass`, `http/path-traversal-bypass`          | Unparsed URL bypasses SSRF allowlist; prefix check allows sibling-dir traversal     |
-| [`DoubleSpendCheckout.ts`](./db/DoubleSpendCheckout.ts)       | DB      | `findUnique` -> balance check -> `update`; unguarded Stripe webhook        | `db/toctou-double-spend`, `db/webhook-non-idempotent`         | Concurrent checkouts overdraw wallet; retried webhook creates duplicate order       |
-| [`LeakedTransaction.ts`](./db/LeakedTransaction.ts)           | DB      | Manual `BEGIN` missing `ROLLBACK` on error; `redis.del` outside `finally`  | `db/transaction-leak`, `db/lock-unreleased`                   | Failed transfer leaves transaction open; thrown job leaks distributed lock          |
-| [`TxClientEscape.ts`](./prisma/TxClientEscape.ts)             | Prisma  | Calls `prisma.user.update` inside `prisma.$transaction(async (tx) => ...)` | `prisma/tx-client-escape`                                     | Escaped write commits even when the transaction rolls back                          |
-| [`UnscopedTenantDelete.ts`](./prisma/UnscopedTenantDelete.ts) | Prisma  | Calls `prisma.invoice.delete` on a model with `organizationId` in schema   | `prisma/tenant-scope-missing`                                 | Missing `organizationId` predicate deletes rows across tenants                      |
-| [`UserSignupRace.ts`](./prisma/UserSignupRace.ts)             | Prisma  | `findUnique`-then-`create` signup; direct return of `User` record          | `prisma/find-then-create-race`, `prisma/sensitive-field-leak` | Concurrent signups duplicate or hit `P2002`; exposes `passwordHash`, `refreshToken` |
+| File                                                          | Area    | Why linters miss it                                                                                         | Check                                                         | Counterexample / finding                                                            |
+| ------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| [`UncachedTenantLeak.ts`](./nextjs/UncachedTenantLeak.ts)     | Next.js | `unstable_cache` captures `tenantId` from closure without keying on it                                      | `nextjs/cache-tenant-isolation`                               | Shared cache serves one tenant's invoices to another tenant                         |
+| [`SwallowedRedirect.ts`](./nextjs/SwallowedRedirect.ts)       | Next.js | Valid `try/catch` around `redirect("/login")`                                                               | `nextjs/redirect-swallowed`                                   | `catch` block suppresses Next.js control-flow throw instead of rethrowing           |
+| [`BillingServerAction.ts`](./nextjs/BillingServerAction.ts)   | Next.js | `"use server"` mutation omits session check and tenant predicate                                            | `nextjs/server-action-auth`, `prisma/tenant-scope-missing`    | Unauthenticated caller executes `db.invoice.update` with `authChecked == false`     |
+| [`api/billing/route.ts`](./nextjs/api/billing/route.ts)       | Next.js | App Router `POST` handler relies on external middleware for auth                                            | `nextjs/route-handler-auth`                                   | Unauthenticated caller invokes `POST` and executes `db.invoice.create`              |
+| [`DoubleSendRoute.ts`](./http/DoubleSendRoute.ts)             | HTTP    | Sends `res.status(400).json(...)` without `return`; unauth `POST /users`                                    | `http/double-response`, `http/unauthenticated-mutation`       | Control flow reaches a second `res.json(...)` (`ERR_HTTP_HEADERS_SENT`)             |
+| [`SsrfAllowlistBypass.ts`](./http/SsrfAllowlistBypass.ts)     | HTTP    | `startsWith("https://trusted.com")` and `resolved.startsWith(baseDir)`                                      | `http/ssrf-url-bypass`, `http/path-traversal-bypass`          | Unparsed URL bypasses SSRF allowlist; prefix check allows sibling-dir traversal     |
+| [`DoubleSpendCheckout.ts`](./db/DoubleSpendCheckout.ts)       | DB      | `findUnique` -> balance check -> `update`; unguarded Stripe webhook                                         | `db/toctou-double-spend`, `db/webhook-non-idempotent`         | Concurrent checkouts overdraw wallet; retried webhook creates duplicate order       |
+| [`LeakedTransaction.ts`](./db/LeakedTransaction.ts)           | DB      | Manual `BEGIN` missing `ROLLBACK` on error; `redis.del` outside `finally`                                   | `db/transaction-leak`, `db/lock-unreleased`                   | Failed transfer leaves transaction open; thrown job leaks distributed lock          |
+| [`TxClientEscape.ts`](./prisma/TxClientEscape.ts)             | Prisma  | Calls `prisma.user.update` inside `prisma.$transaction(async (tx) => ...)`                                  | `prisma/tx-client-escape`                                     | Escaped write commits even when the transaction rolls back                          |
+| [`UnscopedTenantDelete.ts`](./prisma/UnscopedTenantDelete.ts) | Prisma  | Calls `prisma.invoice.delete` on a model with `organizationId` in [`schema.prisma`](./prisma/schema.prisma) | `prisma/tenant-scope-missing`                                 | Missing `organizationId` predicate deletes rows across tenants                      |
+| [`UserSignupRace.ts`](./prisma/UserSignupRace.ts)             | Prisma  | `findUnique`-then-`create` signup; direct return of `User` record                                           | `prisma/find-then-create-race`, `prisma/sensitive-field-leak` | Concurrent signups duplicate or hit `P2002`; exposes `passwordHash`, `refreshToken` |
 
 ## State Machines & Effects
 

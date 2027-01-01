@@ -49,6 +49,36 @@ describe("svelte/RunesKernel Dafny spec", () => {
     expect(res.status).toBe("verified")
     expect(res.members.every((m) => m.outcome === "Correct")).toBe(true)
   }, 25_000)
+
+  test("refutes mutants breaking $state.raw fresh-alloc notification and push-pull dirty marking", async () => {
+    const nativeBayleaf = findBayleafBinary()
+    if (nativeBayleaf === undefined) return
+    const source = readFileSync(KERNEL_PATH, "utf8")
+
+    const rawTarget = "HeapStore(s.heap[newRef := obj], s.bindings[sig := newRef], newRef + 1, {sig})"
+    const rawReplacement = "HeapStore(s.heap[newRef := obj], s.bindings[sig := newRef], newRef + 1, {})"
+    expect(source.split(rawTarget).length - 1).toBe(1)
+    const rawRes = await proveDafnyWithBayleaf(source.replace(rawTarget, rawReplacement), {
+      fileName: "RunesKernel_raw_mutant.dfy",
+      ruleId: "screenproof/test/svelte-kernel/raw-mutant",
+      backend: "native",
+      bayleafPath: nativeBayleaf,
+      timeoutMs: 30_000,
+    })
+    expect(rawRes.status).toBe("sat")
+
+    const pushTarget = "SignalNode(nodes[k].id, true, Dirty, nodes[k].epoch, nodes[k].value, nodes[k].deps, nodes[k].depEpochs)"
+    const pushReplacement = "SignalNode(nodes[k].id, true, Clean, nodes[k].epoch, nodes[k].value, nodes[k].deps, nodes[k].depEpochs)"
+    expect(source.split(pushTarget).length - 1).toBe(1)
+    const pushRes = await proveDafnyWithBayleaf(source.replace(pushTarget, pushReplacement), {
+      fileName: "RunesKernel_push_mutant.dfy",
+      ruleId: "screenproof/test/svelte-kernel/push-mutant",
+      backend: "native",
+      bayleafPath: nativeBayleaf,
+      timeoutMs: 30_000,
+    })
+    expect(pushRes.status).toBe("sat")
+  }, 45_000)
 })
 
 describe("svelte SFC extractor", () => {
@@ -365,8 +395,11 @@ describe("svelte batched Bayleaf composition", () => {
     const safeDerivedEntry = batch.verified.find((v) => v.obligation.ruleId === "svelte/derived-impure-write" && v.obligation.status === "safe")
     const safeCleanupEntry = batch.verified.find((v) => v.obligation.ruleId === "svelte/effect-missing-cleanup" && v.obligation.status === "safe")
     expect(cycleEntry?.outcome).toBe("refuted")
+    expect(cycleEntry?.proofLevel).toBe("smt-proved")
     expect(safeDerivedEntry?.outcome).toBe("proved")
+    expect(safeDerivedEntry?.proofLevel).toBe("smt-proved")
     expect(safeCleanupEntry?.outcome).toBe("proved")
+    expect(safeCleanupEntry?.proofLevel).toBe("smt-proved")
   }, 25_000)
 
   test("plugin.verify runs end-to-end across .svelte and .svelte.ts files", async () => {

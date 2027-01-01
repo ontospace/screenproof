@@ -76,6 +76,11 @@ interface Frame<S> {
   readonly done: Set<string>
 }
 
+const DEFAULT_MAX_DEPTH = 12
+const DEFAULT_MAX_INTERLEAVINGS = 500
+const DEFAULT_MAX_CONCURRENCY = 4
+const DEFAULT_RACE_SEED = 1337
+
 const hasOverlap = (a: readonly string[], b: readonly string[]): boolean => {
   for (const item of a) {
     if (b.includes(item)) return true
@@ -210,10 +215,10 @@ const replayTrace = <S>(opMap: ReadonlyMap<string, RaceOperation<S>>, options: R
  * using bounded Dynamic Partial-Order Reduction (DPOR) with sleep sets.
  */
 export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> => {
-  const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? 12))
-  const maxInterleavings = Math.max(1, Math.trunc(options.maxInterleavings ?? 500))
-  const maxConcurrency = Math.max(1, Math.trunc(options.maxConcurrency ?? 4))
-  const seed = normalizeSeed(Math.trunc(options.seed ?? 1337))
+  const maxDepth = Math.max(0, Math.trunc(options.maxDepth ?? DEFAULT_MAX_DEPTH))
+  const maxInterleavings = Math.max(1, Math.trunc(options.maxInterleavings ?? DEFAULT_MAX_INTERLEAVINGS))
+  const maxConcurrency = Math.max(1, Math.trunc(options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY))
+  const seed = normalizeSeed(Math.trunc(options.seed ?? DEFAULT_RACE_SEED))
 
   const orderedOps = seededOrder(options.operations, seed)
   const opMap = new Map<string, RaceOperation<S>>()
@@ -283,7 +288,7 @@ export const exploreRaces = <S>(options: RaceExplorerOptions<S>): RaceReport<S> 
   const updateBacktrackSets = (pickedOp: RaceOperation<S>): void => {
     for (let i = stack.length - 2; i >= 0; i--) {
       const frame = stack[i]
-      const nextFrame = stack[i + 1]
+      const nextFrame = i + 1 < stack.length ? stack[i + 1] : undefined
       if (frame === undefined || nextFrame === undefined) continue
       const earlierId = nextFrame.executedIds[nextFrame.executedIds.length - 1]
       if (earlierId === undefined) continue

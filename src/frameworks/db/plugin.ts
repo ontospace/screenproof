@@ -1,8 +1,8 @@
 // Built-in Database & Workflows framework plugin wrapping AST extraction and batched Bayleaf kernel verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasDbImportCue, type DbObligation } from "./extract"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isDbFileInScope = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasDbImportCue(f.code)
 
 export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
@@ -10,6 +10,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "db/transaction-leak",
     pack: "framework/db",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -20,6 +21,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "db/toctou-double-spend",
     pack: "framework/db",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -30,6 +32,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "db/webhook-non-idempotent",
     pack: "framework/db",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -40,6 +43,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "db/lock-unreleased",
     pack: "framework/db",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -62,25 +66,16 @@ const collectDbObligations = (
   return out
 }
 
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").DbComposeOptions => ({
-  cache,
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-})
-
-const emptyOutput = (): FrameworkVerifyOutput => ({ findings: [], proved: [], coveredRuleIds: new Set(), trustBoundary: [] })
-
 const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { loadTypeScript } = await import("../../verify/ast-utils")
   const { createVcCache } = await import("../../verify/cache")
   const ts = await loadTypeScript()
-  if (ts === undefined) return emptyOutput()
+  if (ts === undefined) return emptyVerifyOutput()
   const { extractDbObligationsFromCodeFile } = await import("./extract")
   const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile)
-  if (obligations.length === 0) return emptyOutput()
+  if (obligations.length === 0) return emptyVerifyOutput()
   const { verifyDbObligationsWithBayleaf } = await import("./compose")
-  const batch = await verifyDbObligationsWithBayleaf(obligations, makeComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifyDbObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

@@ -52,6 +52,7 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Stacking context z-index ordering may occlude overlay",
     "Consolidate z-index tokens into a single scale and portal modals to document root.",
+    "recommended",
   ],
   [
     "deep/systems/financial-display-payload-toctou",
@@ -184,6 +185,7 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Read-after-write forced synchronous layout inside loop",
     "Read layout metrics once outside the loop, then apply style writes in a second pass.",
+    "recommended",
   ],
   [
     "deep/jank/forced-style-recalc-loop",
@@ -204,6 +206,7 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast", "smt"],
     "Estimated animation frame work exceeds 16.67ms budget",
     "Chunk expensive work across idle slices or offload computation to a Web Worker.",
+    "recommended",
   ],
   [
     "deep/jank/gpu-layer-explosion",
@@ -224,6 +227,7 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Animation mutates layout-triggering CSS property",
     "Replace `top`/`left`/`width`/`height` animations with `transform: translate(...) scale(...)`.",
+    "recommended",
   ],
   [
     "deep/jank/nested-loop-hot-path",
@@ -244,6 +248,7 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Scroll/wheel/touch listener lacks { passive: true }",
     'Before: `el.addEventListener("scroll", fn)` -> After: `el.addEventListener("scroll", fn, { passive: true })`.',
+    "recommended",
   ],
   [
     "deep/jank/paint-triggering-animation",
@@ -430,5 +435,6 @@ export const DEEP_B_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast", "smt"],
     "Tenant state cell is cleared only on some logout/switch paths",
     "Clear the state cell before every early return and inside `finally` across all tenant boundary functions.",
+    "recommended",
   ],
 ]

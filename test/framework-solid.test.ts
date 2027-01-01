@@ -241,6 +241,28 @@ createEffect(() => {
         timeoutMs: 30_000,
       })
       expect(bad.status).toBe("sat")
+
+      const ownerMut = source.replace("var selfRan := if t.disposed then 0 else t.cleanups;", "var selfRan := 0;")
+      expect(ownerMut).not.toBe(source)
+      const ownerBad = await proveDafnyWithBayleaf(ownerMut, {
+        fileName: "SignalsKernel_owner_mutant.dfy",
+        ruleId: "screenproof/framework-spec/solid/SignalsKernel/owner-mutant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(ownerBad.status).toBe("sat")
+
+      const untrackMut = source.replace("edges - {DepEdge(u, v, true)} + {DepEdge(u, v, false)}", "edges + {DepEdge(u, v, false)}")
+      expect(untrackMut).not.toBe(source)
+      const untrackBad = await proveDafnyWithBayleaf(untrackMut, {
+        fileName: "SignalsKernel_untrack_mutant.dfy",
+        ruleId: "screenproof/framework-spec/solid/SignalsKernel/untrack-mutant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(untrackBad.status).toBe("sat")
     }, 60_000)
 
     test("batched plugin verification proves safe obligations and refutes all 5 rules in ONE Bayleaf call (native)", async () => {

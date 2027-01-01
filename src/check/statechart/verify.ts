@@ -1,17 +1,7 @@
 // Full hierarchical/parallel statechart verifier with Mermaid and kinetic graph exporters.
-import { ancestorsOf, buildNodeMap, expandStatechart } from "./expand"
+import { ancestorsOf, buildNodeMap, buildParentMap, buildTransitionsByFrom, expandStatechart, reconstructFromParents } from "./expand"
 import { countFindingsBySeverity, isDeadEnd, isStatechartClean, isValidInitialState } from "./rules"
 import type { KineticGraph, StateNode, Statechart, StatechartFinding, StatechartOptions, StatechartReport, Transition } from "./types"
-
-const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string, Transition[]> => {
-  const map = new Map<string, Transition[]>()
-  for (const tx of transitions) {
-    const list = map.get(tx.from)
-    if (list !== undefined) list.push(tx)
-    else map.set(tx.from, [tx])
-  }
-  return map
-}
 
 const validateStructure = (chart: Statechart, nodeMap: ReadonlyMap<string, StateNode>, findings: StatechartFinding[]): void => {
   const nodeIds = chart.nodes.map((node) => node.id)
@@ -131,37 +121,8 @@ const findDeadEnds = (
   return deadEnds
 }
 
-const buildParentMap = (initialKey: string | undefined, adj: ReadonlyMap<string, readonly string[]>): Map<string, string | undefined> => {
-  const parents = new Map<string, string | undefined>()
-  if (initialKey === undefined) return parents
-  parents.set(initialKey, undefined)
-  const queue: string[] = [initialKey]
-  let head = 0
-  while (head < queue.length) {
-    const cur = queue[head]
-    head += 1
-    if (cur === undefined) break
-    for (const next of adj.get(cur) ?? []) {
-      if (!parents.has(next)) {
-        parents.set(next, cur)
-        queue.push(next)
-      }
-    }
-  }
-  return parents
-}
-
-const reconstructPath = (parents: ReadonlyMap<string, string | undefined>, targetKey: string): string[] | undefined => {
-  if (!parents.has(targetKey)) return undefined
-  const out: string[] = []
-  let cur: string | undefined = targetKey
-  while (cur !== undefined) {
-    out.push(cur)
-    cur = parents.get(cur)
-  }
-  out.reverse()
-  return out
-}
+const reconstructPath = (parents: ReadonlyMap<string, string | undefined>, targetKey: string): string[] | undefined =>
+  parents.has(targetKey) ? reconstructFromParents(parents, targetKey) : undefined
 
 /** Verify a hierarchical/parallel Harel statechart with shallow/deep history and guard-abstraction disclosure. */
 export const verifyStatechart = (chart: Statechart, options?: StatechartOptions): StatechartReport => {

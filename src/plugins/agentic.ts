@@ -1,12 +1,12 @@
 // Built-in agenticPlugin pack (category policy, preset agentic) covering P27 AgentUIProof rules.
 import { verifyAgentTrace, type AgentTraceInput } from "../check/agent/index"
 import { definePlugin, defineRule } from "../kernel/define"
-import type { ProjectSnapshot, RuleDiagnostic } from "../kernel/types"
+import type { ProjectSnapshot, RuleContext, RuleDiagnostic } from "../kernel/types"
 import { hasAnyFile, makeDiag, readMatchingJson } from "./shared"
 
 const appliesToAgentic = (p: ProjectSnapshot): boolean => p.capabilities?.aiBoundary === true || hasAnyFile(p, (f) => /agent-trace\.json$/i.test(f))
 
-const runTraceCodes = (ruleId: string, ctx: Parameters<Parameters<typeof defineRule>[0]["run"]>[0], codes: ReadonlySet<string>): readonly RuleDiagnostic[] => {
+const runTraceCodes = (ruleId: string, ctx: RuleContext, codes: ReadonlySet<string>): readonly RuleDiagnostic[] => {
   const out: RuleDiagnostic[] = []
   for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx.project, /agent-trace\.json$/i, ctx)) {
     const report = ctx.memo ? ctx.memo(`agent-trace:${path}`, () => verifyAgentTrace(data)) : verifyAgentTrace(data)

@@ -2,6 +2,10 @@
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
+import type { PresetName } from "../kernel/types"
+import { parseTimeoutFlag } from "../verify/timeouts"
+import { VALID_PRESETS } from "./presets-map"
+import { SKILL_TOPICS } from "./skill-loader"
 
 declare const __SCREENPROOF_VERSION__: string
 
@@ -22,6 +26,9 @@ const VALID_ENGINES = ["auto", "blood", "chromium"] as const
 const VALID_FORMATS = ["pretty", "compact", "json", "sarif", "github"] as const
 const VALID_CHECK_STEPS = ["static", "formal", "extract", "deep", "smt", "prove", "fuzz", "plugins", "crawl"] as const
 
+const FALLBACK_CLI_VERSION = "2.2.0"
+const VALID_GUARD_MODES = ["throw", "log"] as const
+
 const NO_STEP_FLAGS: ReadonlyArray<readonly ["no-deep" | "no-smt" | "no-prove" | "no-fuzz" | "no-extract" | "no-plugins", CheckStep]> = [
   ["no-deep", "deep"],
   ["no-smt", "smt"],
@@ -39,6 +46,7 @@ export interface ParsedCli {
   readonly config?: string
   readonly noConfig: boolean
   readonly profile: CliProfile
+  readonly preset?: PresetName
   readonly format?: CliFormat
   readonly json: boolean
   readonly agent: boolean
@@ -67,6 +75,7 @@ export interface ParsedCli {
   readonly cacheDir?: string
   readonly maxFiles?: number
   readonly maxDuration?: number
+  readonly timeout?: number
   readonly runs?: number
   readonly seed?: number
   readonly seeds?: number
@@ -85,7 +94,7 @@ export interface ParsedCli {
 
 let cachedVersion: string | undefined
 
-/** Return the build-injected or `package.json` version, falling back to `"1.6.0"` if unreadable. */
+/** Return the build-injected or `package.json` version, falling back to `FALLBACK_CLI_VERSION` if unreadable. */
 export const getCliVersion = (): string => {
   if (typeof __SCREENPROOF_VERSION__ === "string") return __SCREENPROOF_VERSION__
   if (cachedVersion !== undefined) return cachedVersion
@@ -99,7 +108,7 @@ export const getCliVersion = (): string => {
   } catch {
     // Fallback below when running outside the package layout.
   }
-  cachedVersion = "1.6.0"
+  cachedVersion = FALLBACK_CLI_VERSION
   return cachedVersion
 }
 
@@ -112,13 +121,14 @@ Usage:
   screenproof --crawl <url> [options]
 
 Utilities:
-  screenproof doctor [--json] | replay <token> | rules [--profile P] | explain <rule-id>
+  screenproof doctor [--json] | replay <token> | rules [--profile P] [--preset NAME] | explain <rule-id>
   screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run]
-  screenproof skill [${"react|expo|vue|svelte|solid|angular|nextjs|http|db|prisma|effect|exact|pillars|browser|prove|ci"}] [--json]
+  screenproof skill [${SKILL_TOPICS.join("|")}] [--json]
   screenproof --help | --version
 
 Standalone step aliases:
-  screenproof prove [PATH] | fuzz <file> [--runs N] [--seed N] [--twice]
+  screenproof prove [PATH] | guard [PATH] [--out DIR] [--mode throw|log] [--dry-run]
+  screenproof fuzz <file> [--runs N] [--seed N] [--twice]
   screenproof crawl <url> [--engine auto|blood|chromium] [--strict-layout] [--html FILE]
   screenproof diff <git-ref> [PATH] [--statechart FILE] [--since REF] | statechart [PATH] [--mermaid]
 
@@ -129,6 +139,7 @@ Options:
   --config <file>              Path to screenproof.config.{json,jsonc,mjs,ts,mts,cts}
   --no-config                  Ignore local config and use recommended defaults
   --profile <name>             fast | standard | strict | all (default: standard)
+  --preset <name>              Filter \`rules\` by preset (${VALID_PRESETS.join("|")})
   --format <name>              pretty | compact | json | sarif | github (default: pretty)
   --json / --agent / -q, --quiet / --verbose
   --changed / --staged / --since <ref>   Scope findings via git diff
@@ -141,7 +152,9 @@ Options:
   --agents / --ci              Emit AGENTS.md snippet / GitHub Actions workflow in init
   --engine <mode>              auto | blood | chromium (default: auto)
   --strict-layout / --allow-remote-blood
-  --max-files <n> / --max-duration <ms> / --runs <n> / --seed <n> / --twice
+  --max-files <n> / --max-duration <ms> / --runs <n> / --seed <n> / --seeds <n> / --twice
+  --timeout <ms|Ns>            Per-query solver timeout (default: 40s)
+  --check-mutations / --out <dir> / --mode throw|log
   --mermaid / --statechart <file> / --entry <file> / --machine <file>
   -h, --help                   Show this help (or command help)
   -v, --version                Print version
@@ -156,9 +169,9 @@ Exit codes:
 
 const COMMAND_HELP: Readonly<Record<string, string>> = {
   check:
-    "Usage: screenproof check [PATH] [--crawl URL] [--skip STEP] [--no-deep|--no-smt|--no-prove|--no-fuzz|--no-extract|--no-plugins]\n  [--profile fast|standard|strict|all] [--format pretty|compact|json|sarif|github] [--changed|--staged|--since REF]\n  [--rule PATTERN] [--baseline FILE] [--update-baseline FILE] [--fix [--dry-run]] [--strict] [--max-warnings N]\n  [--quiet] [--verbose] [--no-cache|--cache-dir DIR] [--max-files N] [--max-duration MS] [--runs N] [--seed N] [--twice]\n  [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood] [--config FILE|--no-config]\n  [--statechart FILE] [--entry FILE] [--machine FILE] [--receipt FILE] [--html FILE] [--json|--agent]",
+    "Usage: screenproof check [PATH] [--crawl URL] [--skip STEP] [--no-deep|--no-smt|--no-prove|--no-fuzz|--no-extract|--no-plugins]\n  [--profile fast|standard|strict|all] [--format pretty|compact|json|sarif|github] [--changed|--staged|--since REF]\n  [--rule PATTERN] [--baseline FILE] [--update-baseline FILE] [--fix [--dry-run]] [--strict] [--max-warnings N]\n  [--quiet] [--verbose] [--no-cache|--cache-dir DIR] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--runs N] [--seed N] [--twice]\n  [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood] [--config FILE|--no-config]\n  [--statechart FILE] [--entry FILE] [--machine FILE] [--receipt FILE] [--html FILE] [--json|--agent]",
   prove:
-    "Usage: screenproof prove [PATH] [--max-files N] [--max-duration MS] [--seed N] [--no-cache|--cache-dir DIR]\n  [--format pretty|compact|json|sarif|github] [--strict] [--receipt FILE] [--json|--agent]",
+    "Usage: screenproof prove [PATH] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--seed N] [--no-cache|--cache-dir DIR]\n  [--format pretty|compact|json|sarif|github] [--strict] [--receipt FILE] [--json|--agent]",
   guard: "Usage: screenproof guard [PATH] [--out DIR] [--mode throw|log] [--dry-run] [--json]",
   fuzz: "Usage: screenproof fuzz <file> [--runs N] [--seed N] [--twice] [--format ...] [--receipt FILE] [--json|--agent]",
   diff: "Usage: screenproof diff <git-ref> [statechart.json] [--since REF] [--statechart FILE] [--json|--agent]",
@@ -167,10 +180,10 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
     "Usage: screenproof crawl <http(s)://url> [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood]\n  [--statechart FILE] [--html FILE] [--format ...] [--strict] [--receipt FILE] [--json|--agent]",
   doctor: "Usage: screenproof doctor [--config FILE|--no-config] [--json|--agent]",
   replay: "Usage: screenproof replay <token> [--json|--agent]",
-  rules: "Usage: screenproof rules [--profile fast|standard|strict|all] [--json|--agent]",
+  rules: `Usage: screenproof rules [--profile fast|standard|strict|all] [--preset ${VALID_PRESETS.join("|")}] [--json|--agent]`,
   explain: "Usage: screenproof explain <rule-id> [--json|--agent]",
   init: "Usage: screenproof init [PATH] [--agents] [--ci] [--library] [--dry-run] [--json|--agent]",
-  skill: "Usage: screenproof skill [react|expo|effect|exact|pillars|browser|prove|ci] [--json|--agent]",
+  skill: `Usage: screenproof skill [${SKILL_TOPICS.join("|")}] [--json|--agent]`,
 }
 
 /** Format help text for a specific subcommand, falling back to full CLI help. */
@@ -183,6 +196,7 @@ const OPTIONS_SPEC = {
   config: { type: "string" },
   "no-config": { type: "boolean" },
   profile: { type: "string" },
+  preset: { type: "string" },
   format: { type: "string" },
   json: { type: "boolean" },
   agent: { type: "boolean" },
@@ -211,6 +225,7 @@ const OPTIONS_SPEC = {
   "cache-dir": { type: "string" },
   "max-files": { type: "string" },
   "max-duration": { type: "string" },
+  timeout: { type: "string" },
   runs: { type: "string" },
   seed: { type: "string" },
   seeds: { type: "string" },
@@ -262,6 +277,21 @@ const suggestFlag = (bad: string): string | undefined => {
   return best
 }
 
+const assertOneOf = <T extends string>(raw: string, allowed: readonly T[], flag: string): T => {
+  const match = allowed.find((item) => item === raw)
+  if (match === undefined) throw new Error(`Invalid ${flag} "${raw}". Expected one of: ${allowed.join(", ")}.`)
+  return match
+}
+
+const isValidCrawlUrl = (raw: string): boolean => {
+  try {
+    const u = new URL(raw)
+    return (u.protocol === "http:" || u.protocol === "https:") && u.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
 const parseIntMin = (raw: string | undefined, flag: string, min: number): number | undefined => {
   if (raw === undefined) return undefined
   if (!/^\d+$/.test(raw)) throw new Error(`Invalid value "${raw}" for ${flag}: expected an integer >= ${min}.`)
@@ -295,8 +325,8 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)
     const unknownMatch = /Unknown option '(--?[A-Za-z0-9-]+)'/.exec(msg)
-    if (unknownMatch !== null) {
-      const bad = unknownMatch[1]!
+    const bad = unknownMatch?.[1]
+    if (bad !== undefined) {
       const hint = suggestFlag(bad)
       throw new Error(hint !== undefined ? `Unknown flag "${bad}". Did you mean "${hint}"?` : `Unknown flag "${bad}". Run \`screenproof --help\` for valid options.`)
     }
@@ -304,31 +334,26 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   }
 
   const v = parsed.values
-  const profileRaw = v.profile ?? "standard"
-  if (!(VALID_PROFILES as readonly string[]).includes(profileRaw)) throw new Error(`Invalid --profile "${profileRaw}". Expected one of: ${VALID_PROFILES.join(", ")}.`)
-  const engineRaw = v.engine ?? "auto"
-  if (!(VALID_ENGINES as readonly string[]).includes(engineRaw)) throw new Error(`Invalid --engine "${engineRaw}". Expected one of: ${VALID_ENGINES.join(", ")}.`)
-  if (v.format !== undefined && !(VALID_FORMATS as readonly string[]).includes(v.format))
-    throw new Error(`Invalid --format "${v.format}". Expected one of: ${VALID_FORMATS.join(", ")}.`)
-  if (v.crawl !== undefined) {
-    let okUrl = false
-    try {
-      const u = new URL(v.crawl)
-      okUrl = (u.protocol === "http:" || u.protocol === "https:") && u.hostname.length > 0
-    } catch {
-      okUrl = false
-    }
-    if (!okUrl) throw new Error(`Invalid --crawl URL "${v.crawl}". Expected an http:// or https:// URL with a hostname.`)
+  const profile = assertOneOf(v.profile ?? "standard", VALID_PROFILES, "--profile")
+  const preset = v.preset !== undefined ? assertOneOf(v.preset, VALID_PRESETS, "--preset") : undefined
+  const engine = assertOneOf(v.engine ?? "auto", VALID_ENGINES, "--engine")
+  const format = v.format !== undefined ? assertOneOf(v.format, VALID_FORMATS, "--format") : undefined
+  if (v.crawl !== undefined && !isValidCrawlUrl(v.crawl)) {
+    throw new Error(`Invalid --crawl URL "${v.crawl}". Expected an http:// or https:// URL with a hostname.`)
   }
 
   const skip = parseSkipSteps(v)
   const maxFiles = parseIntMin(v["max-files"], "--max-files", 1)
   const maxDuration = parseIntMin(v["max-duration"], "--max-duration", 1)
+  const timeout = v.timeout !== undefined ? parseTimeoutFlag(v.timeout) : undefined
+  if (v.timeout !== undefined && timeout === undefined) {
+    throw new Error(`Invalid value "${v.timeout}" for --timeout: expected positive integer ms (e.g. 45000, 30000ms) or seconds (e.g. 45s).`)
+  }
   const maxWarnings = parseIntMin(v["max-warnings"], "--max-warnings", 0)
   const runs = parseIntMin(v.runs, "--runs", 1)
   const seed = parseIntMin(v.seed, "--seed", 0)
   const seeds = parseIntMin(v.seeds, "--seeds", 1)
-  if (v.mode !== undefined && v.mode !== "throw" && v.mode !== "log") throw new Error(`Invalid --mode "${v.mode}". Expected "throw" or "log".`)
+  const guardMode = v.mode !== undefined ? assertOneOf(v.mode, VALID_GUARD_MODES, "--mode") : undefined
   const [command, ...rest] = parsed.positionals
 
   return {
@@ -338,8 +363,9 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     version: v.version === true,
     ...(v.config !== undefined ? { config: v.config } : {}),
     noConfig: v["no-config"] === true,
-    profile: profileRaw as CliProfile,
-    ...(v.format !== undefined ? { format: v.format as CliFormat } : {}),
+    profile,
+    ...(preset !== undefined ? { preset } : {}),
+    ...(format !== undefined ? { format } : {}),
     json: v.json === true,
     agent: v.agent === true,
     quiet: v.quiet === true,
@@ -354,7 +380,7 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     watch: v.watch === true,
     agents: v.agents === true,
     ci: v.ci === true,
-    engine: engineRaw as CliEngine,
+    engine,
     strictLayout: v["strict-layout"] === true,
     allowRemoteBlood: v["allow-remote-blood"] === true,
     changed: v.changed === true,
@@ -367,12 +393,13 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     ...(v["cache-dir"] !== undefined ? { cacheDir: v["cache-dir"] } : {}),
     ...(maxFiles !== undefined ? { maxFiles } : {}),
     ...(maxDuration !== undefined ? { maxDuration } : {}),
+    ...(timeout !== undefined ? { timeout } : {}),
     ...(runs !== undefined ? { runs } : {}),
     ...(seed !== undefined ? { seed } : {}),
     ...(seeds !== undefined ? { seeds } : {}),
     checkMutations: v["check-mutations"] === true,
     ...(v.out !== undefined ? { outDir: v.out } : {}),
-    ...(v.mode !== undefined ? { guardMode: v.mode as "throw" | "log" } : {}),
+    ...(guardMode !== undefined ? { guardMode } : {}),
     twice: v.twice === true,
     mermaid: v.mermaid === true,
     ...(v.since !== undefined ? { since: v.since } : {}),

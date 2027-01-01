@@ -13,6 +13,7 @@ export interface FocusNode {
   readonly inert?: boolean
   readonly returnTarget?: string
   readonly triggerId?: string
+  readonly restoresFocusInternally?: boolean
 }
 
 /** Key or user action moving focus between nodes. */

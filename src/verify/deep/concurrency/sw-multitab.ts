@@ -2,7 +2,9 @@
 import { verifyStatechart, verifyTemporalProperties, type Statechart } from "../../../check/statechart/index"
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
 import { exploreRaces, type RaceOperation, type RaceTraceStep } from "../../../testing/race-explorer"
+import { lineOf, parseSourceFile } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
+import { checkAuthResurrectionSmt, checkIdbTxAutoCommitSmt, checkIdbVersionChangeSmt, checkSwSplitBrainSmt, type ConcurrencySmtOptions } from "./interleaving-z3"
 
 type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
@@ -21,7 +23,7 @@ export interface SwMultitabFinding {
   readonly replayToken?: string
 }
 
-export interface SwMultitabOptions {
+export interface SwMultitabOptions extends ConcurrencySmtOptions {
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
 }
@@ -29,6 +31,7 @@ export interface SwMultitabOptions {
 export interface SwMultitabReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
+  readonly sitesChecked: number
   readonly findings: readonly SwMultitabFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
@@ -47,11 +50,24 @@ const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 
-const lineOf = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
 const formatRaceTrace = (trace: readonly RaceTraceStep[] | undefined): string =>
   trace === undefined || trace.length === 0 ? "initial state" : trace.map((s) => s.label).join(" -> ")
 const formatChartTrace = (path: readonly string[] | undefined): string =>
   path === undefined || path.length === 0 ? "counterexample state reached" : path.map((s) => s.replaceAll("_", " ")).join(" -> ")
+const traceFields = (res: { readonly trace?: readonly RaceTraceStep[]; readonly replayToken?: string }) => ({
+  ...(res.trace !== undefined ? { trace: res.trace.map((step) => step.label) } : {}),
+  ...(res.replayToken !== undefined ? { replayToken: res.replayToken } : {}),
+})
+const hasAstCall = (ts: TsModule, sf: TsSourceFile, pred: (n: import("typescript").CallExpression) => boolean): boolean => {
+  let found = false
+  const walk = (n: TsNode): void => {
+    if (found) return
+    if (ts.isCallExpression(n) && pred(n)) found = true
+    else ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  return found
+}
 
 const IDB_METHODS = new Set(["objectStore", "put", "get", "getAll", "getKey", "getAllKeys", "add", "delete", "clear", "count", "openCursor", "openKeyCursor", "index", "commit"])
 
@@ -64,13 +80,13 @@ const isIdbAwaitExpr = (ts: TsModule, sf: TsSourceFile, expr: TsNode, txVars: Re
   return ts.isPropertyAccessExpression(expr) && txVars.has(expr.expression.getText(sf)) && expr.name.text === "done"
 }
 
-const modelCheckIdbTx = (line: number, txName: string, method: string, reason: string, yielded: boolean): SwMultitabFinding | undefined => {
-  const states = yielded ? ["tx_open", "non_idb_await_yields", "tx_autocommitted", "tx_inactive_error"] : ["tx_open", "idb_request_active", "tx_committed"]
-  const events = yielded ? ["await_external", "microtask_drain", "call_request"] : ["idb_request", "tx_done"]
+const runIdbTx = (line: number, txName: string, method: string, reason: string): SwMultitabFinding | undefined => {
+  const states = ["tx_open", "non_idb_await_yields", "tx_autocommitted", "tx_inactive_error"]
+  const events = ["await_external", "microtask_drain", "call_request"]
   const chart: Statechart = {
     id: `idb-tx-${line}`,
     initial: "tx_open",
-    nodes: states.map((s, idx) => ({ id: s, kind: "atomic" as const, tags: s === "tx_inactive_error" ? ["bad"] : ["safe"], isTerminal: idx === states.length - 1 })),
+    nodes: states.map((s, idx) => ({ id: s, kind: "atomic" as const, tags: s === "tx_inactive_error" ? ["bad"] : ["safe"], isTerminal: idx === 3 })),
     transitions: events.map((ev, idx) => ({ id: `t${idx}`, from: states[idx]!, to: states[idx + 1]!, event: ev, kind: "normal" as const })),
   }
   verifyStatechart(chart)
@@ -87,11 +103,21 @@ const modelCheckIdbTx = (line: number, txName: string, method: string, reason: s
   }
 }
 
-const checkIdbTxAutoCommit = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabFinding[]): void => {
+interface IdtxSite {
+  readonly line: number
+  readonly txName: string
+  readonly method: string
+  readonly reason: string
+  readonly yielded: boolean
+}
+
+const collectIdbTxSites = (ts: TsModule, sf: TsSourceFile): IdtxSite[] => {
+  const sites: IdtxSite[] = []
   const analyzeFn = (body: TsNode): void => {
     const txVars = new Set<string>()
     const storeVars = new Set<string>()
     const deadReason = new Map<string, string>()
+    let sawYieldedUse = false
 
     const recordDecl = (n: import("typescript").VariableDeclaration): void => {
       if (!ts.isIdentifier(n.name) || n.initializer === undefined) return
@@ -105,8 +131,8 @@ const checkIdbTxAutoCommit = (ts: TsModule, sf: TsSourceFile, findings: SwMultit
       storeVars.add(n.name.text)
       const reason = deadReason.get(recv)
       if (reason !== undefined) {
-        const f = modelCheckIdbTx(lineOf(sf, n), recv, "objectStore", reason, true)
-        if (f !== undefined) findings.push(f)
+        sawYieldedUse = true
+        sites.push({ line: lineOf(sf, n), txName: recv, method: "objectStore", reason, yielded: true })
       }
     }
 
@@ -124,15 +150,11 @@ const checkIdbTxAutoCommit = (ts: TsModule, sf: TsSourceFile, findings: SwMultit
       const root = recv.split(".")[0] ?? ""
       const reason = deadReason.get(recv) ?? deadReason.get(root)
       if (reason !== undefined && IDB_METHODS.has(method)) {
-        const f = modelCheckIdbTx(lineOf(sf, n), recv, method, reason, true)
-        if (f !== undefined) findings.push(f)
+        sawYieldedUse = true
+        sites.push({ line: lineOf(sf, n), txName: recv, method, reason, yielded: true })
       }
     }
 
-    const checkNode = (n: TsNode): void => {
-      if (ts.isVariableDeclaration(n)) recordDecl(n)
-      if (ts.isCallExpression(n)) recordCall(n)
-    }
     const walk = (n: TsNode): void => {
       if (ts.isFunctionLike(n) && n !== body) {
         analyzeFn(n)
@@ -142,12 +164,36 @@ const checkIdbTxAutoCommit = (ts: TsModule, sf: TsSourceFile, findings: SwMultit
         recordAwait(n)
         return
       }
-      checkNode(n)
+      if (ts.isVariableDeclaration(n)) recordDecl(n)
+      if (ts.isCallExpression(n)) recordCall(n)
       ts.forEachChild(n, walk)
     }
     walk(body)
+    if (txVars.size > 0 && !sawYieldedUse) {
+      const firstTx = [...txVars][0] ?? "tx"
+      sites.push({ line: lineOf(sf, body), txName: firstTx, method: "done", reason: "none", yielded: false })
+    }
   }
   analyzeFn(sf)
+  return sites
+}
+
+const checkIdbTxAutoCommit = async (ts: TsModule, sf: TsSourceFile, opts: SwMultitabOptions, findings: SwMultitabFinding[], receipts: EngineReceipt[]): Promise<SwRes> => {
+  const idbSites = collectIdbTxSites(ts, sf)
+  let usedSmt = false
+  for (const s of idbSites) {
+    const smt = opts.useSmt === true ? await checkIdbTxAutoCommitSmt(s.txName, s.method, s.reason, s.yielded, opts) : { status: "fallback" as const, query: "" }
+    if (smt.status !== "fallback") {
+      usedSmt = true
+      if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+    }
+    if (!s.yielded) continue
+    const f = runIdbTx(s.line, s.txName, s.method, s.reason)
+    if (f !== undefined) {
+      findings.push(smt.status === "sat" && smt.witness !== undefined ? { ...f, level: "smt-proved", witness: smt.witness } : f)
+    }
+  }
+  return { usedSmt, sites: idbSites.length }
 }
 
 interface SwChunkState {
@@ -157,9 +203,20 @@ interface SwChunkState {
   readonly chunkSkew404: boolean
 }
 
-const checkSwSplitBrain = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabFinding[]): void => {
-  const fullText = sf.getFullText()
-  if (!/\bskipWaiting\s*\(\s*\)/.test(fullText) || !/\bclients\.claim\s*\(\s*\)/.test(fullText)) return
+interface SwRes {
+  readonly usedSmt: boolean
+  readonly sites: number
+}
+const checkSwSplitBrain = async (ts: TsModule, sf: TsSourceFile, opts: SwMultitabOptions, findings: SwMultitabFinding[], receipts: EngineReceipt[]): Promise<SwRes> => {
+  const hasSkipWaiting = hasAstCall(ts, sf, (n) =>
+    ts.isIdentifier(n.expression) ? n.expression.text === "skipWaiting" : ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "skipWaiting"
+  )
+  const hasClientsClaim = hasAstCall(
+    ts,
+    sf,
+    (n) => ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "claim" && n.expression.expression.getText(sf).endsWith("clients")
+  )
+  if (!hasSkipWaiting || !hasClientsClaim) return { usedSmt: false, sites: 0 }
   let cachesDeleteLine: number | undefined
   let hasGuard = false
   const visit = (n: TsNode): void => {
@@ -174,7 +231,7 @@ const checkSwSplitBrain = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabF
     ts.forEachChild(n, visit)
   }
   visit(sf)
-  if (cachesDeleteLine === undefined) return
+  if (cachesDeleteLine === undefined) return { usedSmt: false, sites: 0 }
 
   const ops: RaceOperation<SwChunkState>[] = [
     { id: "tab1_open_v1", channel: "tab", label: "Tab v1 loads initial v1 bundle", writes: ["tab1"], apply: (s) => ({ ...s, tab1OnV1: true }) },
@@ -203,18 +260,20 @@ const checkSwSplitBrain = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabF
     maxDepth: 6,
     maxInterleavings: 64,
   })
-  if (res.status === "violated") {
+  const smt = opts.useSmt === true ? await checkSwSplitBrainSmt(hasGuard, opts) : { status: "fallback" as const, query: "" }
+  if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+  if (res.status === "violated" || smt.status === "sat") {
     findings.push({
       code: "sw-split-brain-chunk-skew",
       severity: "error",
       line: cachesDeleteLine,
-      level: "bounded-model-checked",
+      level: smt.status === "sat" ? "smt-proved" : "bounded-model-checked",
       message: "Service Worker pairs skipWaiting() + clients.claim() with caches.delete() in activate, causing split-brain chunk 404s in open v1 tabs.",
-      witness: formatRaceTrace(res.trace),
-      ...(res.trace !== undefined ? { trace: res.trace.map((step) => step.label) } : {}),
-      ...(res.replayToken !== undefined ? { replayToken: res.replayToken } : {}),
+      witness: smt.status === "sat" && smt.witness !== undefined ? smt.witness : formatRaceTrace(res.trace),
+      ...traceFields(res),
     })
   }
+  return { usedSmt: smt.status !== "fallback", sites: 1 }
 }
 
 interface IdbUpgradeState {
@@ -257,31 +316,40 @@ const runIdbVersionChangeDpor = (hasClose: boolean) => {
   })
 }
 
-const checkIdbMissingVersionChange = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabFinding[]): void => {
-  const hasClose = hasVersionChangeClose(sf.getFullText())
+const checkIdbMissingVersionChange = async (ts: TsModule, sf: TsSourceFile, opts: SwMultitabOptions, findings: SwMultitabFinding[], receipts: EngineReceipt[]): Promise<SwRes> => {
+  const openLines: number[] = []
   const visit = (n: TsNode): void => {
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
       const recv = n.expression.expression.getText(sf)
       const isIdbOpen = (recv === "indexedDB" || recv === "window.indexedDB" || recv === "self.indexedDB") && n.expression.name.text === "open"
-      if (isIdbOpen) {
-        const res = runIdbVersionChangeDpor(hasClose)
-        if (res.status === "violated") {
-          findings.push({
-            code: "idb-missing-versionchange",
-            severity: "error",
-            line: lineOf(sf, n),
-            level: "bounded-model-checked",
-            message: "indexedDB.open() lacks an onversionchange / versionchange handler calling db.close(), risking permanent upgrade deadlocks across tabs.",
-            witness: formatRaceTrace(res.trace),
-            ...(res.trace !== undefined ? { trace: res.trace.map((step) => step.label) } : {}),
-            ...(res.replayToken !== undefined ? { replayToken: res.replayToken } : {}),
-          })
-        }
-      }
+      if (isIdbOpen) openLines.push(lineOf(sf, n))
     }
     ts.forEachChild(n, visit)
   }
   visit(sf)
+  if (openLines.length === 0) return { usedSmt: false, sites: 0 }
+  const hasClose = hasVersionChangeClose(sf.getFullText())
+  let usedSmt = false
+  for (const line of openLines) {
+    const res = runIdbVersionChangeDpor(hasClose)
+    const smt = opts.useSmt === true ? await checkIdbVersionChangeSmt(hasClose, opts) : { status: "fallback" as const, query: "" }
+    if (smt.status !== "fallback") {
+      usedSmt = true
+      if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+    }
+    if (res.status === "violated" || smt.status === "sat") {
+      findings.push({
+        code: "idb-missing-versionchange",
+        severity: "error",
+        line,
+        level: smt.status === "sat" ? "smt-proved" : "bounded-model-checked",
+        message: "indexedDB.open() lacks an onversionchange / versionchange handler calling db.close(), risking permanent upgrade deadlocks across tabs.",
+        witness: smt.status === "sat" && smt.witness !== undefined ? smt.witness : formatRaceTrace(res.trace),
+        ...traceFields(res),
+      })
+    }
+  }
+  return { usedSmt, sites: openLines.length }
 }
 
 interface AuthTabState {
@@ -320,78 +388,101 @@ const runAuthResurrectionDpor = (hasEpochGuard: boolean) => {
   })
 }
 
-const hasLogoutCue = (fullText: string): boolean =>
-  (/\bBroadcastChannel\b/.test(fullText) && /\blogout\b/i.test(fullText)) ||
-  (/\b(?:localStorage|sessionStorage)\.removeItem\s*\(\s*([^)]+)\)/.test(fullText) && isAuthStorageKey(fullText))
+const hasAstLogoutCue = (ts: TsModule, sf: TsSourceFile): boolean => {
+  let hasBroadcast = false
+  let hasRemoveAuthKey = false
+  const walk = (n: TsNode): void => {
+    if (ts.isNewExpression(n) && n.expression.getText(sf) === "BroadcastChannel") hasBroadcast = true
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "removeItem") {
+      const recv = n.expression.expression.getText(sf)
+      if ((recv === "localStorage" || recv === "sessionStorage") && n.arguments[0] !== undefined && isAuthStorageKey(n.arguments[0].getText(sf))) hasRemoveAuthKey = true
+    }
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  return (hasBroadcast && /\blogout\b/i.test(sf.getFullText())) || hasRemoveAuthKey
+}
 
-const checkCrossTabAuthResurrection = (ts: TsModule, sf: TsSourceFile, findings: SwMultitabFinding[]): void => {
-  if (!hasLogoutCue(sf.getFullText())) return
+const checkCrossTabAuthResurrection = async (ts: TsModule, sf: TsSourceFile, opts: SwMultitabOptions, findings: SwMultitabFinding[], receipts: EngineReceipt[]): Promise<SwRes> => {
+  if (!hasAstLogoutCue(ts, sf)) return { usedSmt: false, sites: 0 }
+  const sites: { readonly line: number; readonly hasEpoch: boolean }[] = []
   const visit = (n: TsNode): void => {
     const isFn = ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)
     if (isFn && n.body !== undefined) {
       const isAsync = ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
       const bodyText = n.body.getText(sf)
-      const setItemMatch = /\blocalStorage\.setItem\s*\(\s*([^,]+),/.exec(bodyText)
-      if (isAsync && /\bawait\b/.test(bodyText) && setItemMatch?.[1] !== undefined && isAuthStorageKey(setItemMatch[1])) {
-        const hasEpoch = /\b(?:sessionEpoch|authEpoch|tokenEpoch|sessionGen|authVersion|tokenVersion|epoch)\b/i.test(bodyText) && /!==|===|!=|==|<|>/.test(bodyText)
-        const res = runAuthResurrectionDpor(hasEpoch)
-        if (res.status === "violated") {
-          findings.push({
-            code: "cross-tab-auth-resurrection",
-            severity: "error",
-            line: lineOf(sf, n),
-            level: "bounded-model-checked",
-            message: "Async auth refresh writes token back to localStorage after cross-tab logout without checking a monotonic session epoch.",
-            witness: formatRaceTrace(res.trace),
-            ...(res.trace !== undefined ? { trace: res.trace.map((step) => step.label) } : {}),
-            ...(res.replayToken !== undefined ? { replayToken: res.replayToken } : {}),
-          })
-        }
+      const m = /\blocalStorage\.setItem\s*\(\s*([^,]+),/.exec(bodyText)
+      if (isAsync && /\bawait\b/.test(bodyText) && m?.[1] !== undefined && isAuthStorageKey(m[1])) {
+        const hasEpoch = /\b(?:sessionEpoch|authEpoch|tokenEpoch|sessionGen|authVersion|tokenVersion|epoch)\b/i.test(bodyText) && /[!=<>]=?/.test(bodyText)
+        sites.push({ line: lineOf(sf, n), hasEpoch })
       }
     }
     ts.forEachChild(n, visit)
   }
   visit(sf)
+  let usedSmt = false
+  for (const s of sites) {
+    const res = runAuthResurrectionDpor(s.hasEpoch)
+    const smt = opts.useSmt === true ? await checkAuthResurrectionSmt(s.hasEpoch, opts) : { status: "fallback" as const, query: "" }
+    if (smt.status !== "fallback") {
+      usedSmt = true
+      if (smt.status === "unsat" && smt.receipt !== undefined) receipts.push(smt.receipt)
+    }
+    if (res.status === "violated" || smt.status === "sat")
+      findings.push({
+        code: "cross-tab-auth-resurrection",
+        severity: "error",
+        line: s.line,
+        level: smt.status === "sat" ? "smt-proved" : "bounded-model-checked",
+        message: "Async auth refresh writes token back to localStorage after cross-tab logout without checking a monotonic session epoch.",
+        witness: smt.status === "sat" && smt.witness !== undefined ? smt.witness : formatRaceTrace(res.trace),
+        ...traceFields(res),
+      })
+  }
+  return { usedSmt, sites: sites.length }
 }
 
-/**
- * Verify multi-tab Service Worker and IndexedDB concurrency hazards using
- * statechart model checking (IDB tx auto-commit) and 2-tab DPOR (SW chunk skew,
- * IDB versionchange deadlock, and cross-tab auth resurrection).
- */
+/** Verify multi-tab Service Worker and IndexedDB concurrency hazards via statechart model checking and 2-tab DPOR. */
 export const verifySwMultitab = async (source: string, opts: SwMultitabOptions = {}): Promise<SwMultitabReport> => {
   const ts = await loadTypeScript()
   if (ts === undefined) {
     return {
       ok: false,
       proofLevel: "bounded-model-checked",
+      sitesChecked: 0,
       findings: [{ code: "idb-tx-auto-commit", severity: "warning", line: 1, level: "bounded-model-checked", message: "TypeScript compiler unavailable", witness: "missing-ts" }],
       receipts: [],
       trustBoundary: TRUST_BOUNDARY,
     }
   }
   const fileName = opts.fileName ?? "sw.ts"
-  const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const findings: SwMultitabFinding[] = []
-  checkIdbTxAutoCommit(ts, sf, findings)
-  checkSwSplitBrain(ts, sf, findings)
-  checkIdbMissingVersionChange(ts, sf, findings)
-  checkCrossTabAuthResurrection(ts, sf, findings)
+  const smtReceipts: EngineReceipt[] = []
+  const results = await Promise.all([
+    checkIdbTxAutoCommit(ts, sf, opts, findings, smtReceipts),
+    checkSwSplitBrain(ts, sf, opts, findings, smtReceipts),
+    checkIdbMissingVersionChange(ts, sf, opts, findings, smtReceipts),
+    checkCrossTabAuthResurrection(ts, sf, opts, findings, smtReceipts),
+  ])
+  const usedSmt = results.some((r) => r.usedSmt)
+  const sitesChecked = results.reduce((acc, r) => acc + r.sites, 0)
 
   const ok = findings.every((f) => f.severity !== "error")
   const hasStatechart = findings.some((f) => f.level === "model-checked")
-  const proofLevel: ProofLevel = hasStatechart ? "model-checked" : "bounded-model-checked"
-  const receipts: EngineReceipt[] = ok
-    ? [
-        mintEngineReceipt({
-          ruleId: "screenproof/sw-multitab",
-          engine: "model-checker",
-          status: "proved",
-          queryDigest: computeDigest(`${fileName}:${source.length}`),
-          assertionCount: 4,
-        }),
-      ]
-    : []
+  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : hasStatechart ? "model-checked" : sitesChecked > 0 ? "bounded-model-checked" : "static-ir-proved"
+  const mcReceipts: EngineReceipt[] =
+    ok && sitesChecked > 0 && smtReceipts.length === 0
+      ? [
+          mintEngineReceipt({
+            ruleId: "screenproof/sw-multitab",
+            engine: "model-checker",
+            status: "proved",
+            queryDigest: computeDigest(`${fileName}:${source.length}`),
+            assertionCount: sitesChecked,
+          }),
+        ]
+      : []
 
-  return { ok, proofLevel, findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  return { ok, proofLevel, sitesChecked, findings, receipts: [...smtReceipts, ...mcReceipts], trustBoundary: TRUST_BOUNDARY }
 }

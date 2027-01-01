@@ -1,4 +1,5 @@
 // AST guard polarity, post-await control-flow reachability, and local cleanup indirection analysis for P11 React effects.
+import { lineOf as getLine } from "../ast-utils"
 import type { SetterCallInfo } from "./types"
 
 export type TsModule = typeof import("typescript")
@@ -6,7 +7,7 @@ export type TsNode = import("typescript").Node
 export type TsSourceFile = import("typescript").SourceFile
 export type TsFnBody = import("typescript").Block | import("typescript").Expression
 
-export const getLine = (sf: TsSourceFile, node: TsNode): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+export { getLine }
 
 const isFnBoundary = (ts: TsModule, n: TsNode): boolean => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
 

@@ -140,7 +140,7 @@ describe("ts-dafny lowering and emission", () => {
     const sf = ts.createSourceFile("stmts.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
     const mod = lowerTsModule(ts, sf)
     const emitted = emitTsModuleDafny(mod)
-    expect(emitted.dfySource).toContain("OptionGetOr")
+    expect(emitted.dfySource).toContain(".Some?")
     expect(emitted.dfySource).toContain("while (")
     expect(emitted.dfySource).toContain("invariant (acc >= 0)")
   })
@@ -257,7 +257,7 @@ describe("ts-dafny real Bayleaf verification", () => {
         return n > 0
       }
       export const bump = (n: number): number => {
-        //@ requires n >= 0
+        //@ requires n >= 0 && n <= 1000000
         //@ ensures \\result == n + 1
         return n + 1
       }

@@ -141,7 +141,7 @@ export const verifyFocusGraph = (graph: FocusGraph): FocusReport => {
 
   // Modal/dialog/drawer return-target proof.
   for (const node of graph.nodes) {
-    if (!isModalLike(node)) continue
+    if (!isModalLike(node) || node.restoresFocusInternally === true) continue
     if (node.returnTarget === undefined) {
       findings.push({
         severity: "error",

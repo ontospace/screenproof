@@ -21,7 +21,7 @@ module ReactExternalStore {
   {
     s.version in s.history &&
     s.notifiedVersion <= s.version &&
-    (forall c :: c in s.subCounts ==> (s.subCounts[c] > 0 <==> c in s.listeners))
+    (forall c :: c in s.subCounts ==> (s.subCounts[c] > 0 ==> c in s.listeners) && (c in s.listeners ==> s.subCounts[c] > 0))
   }
 
   predicate NotifyInvariant(s: Store)
@@ -103,7 +103,7 @@ module ReactExternalStore {
   }
 
   lemma StableSnapshotIsIdempotent(s: Store)
-    ensures ReadStableSnapshot(s) == ReadStableSnapshot(s)
+    ensures ReadStableSnapshot(s) == s.cachedToken
   {
   }
 

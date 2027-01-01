@@ -53,6 +53,11 @@ export interface ReflowAuditReport {
   readonly results: readonly { readonly width: number; readonly scrollWidth: number; readonly clientWidth: number; readonly ok: boolean }[]
 }
 
+const DEFAULT_CLS_TOLERANCE_PX = 0.5
+const LIVE_CLS_EPSILON = 0.001
+const DEFAULT_REFLOW_WIDTHS: readonly number[] = [320, 390, 1280]
+const DEFAULT_REFLOW_HEIGHT = 800
+
 const ACTIVE_ELEMENT_SELECTOR_SCRIPT = `(() => {
   const el = document.activeElement;
   if (!el || el === document.body || el === document.documentElement) return null;
@@ -148,7 +153,12 @@ export const captureLayoutBoxes = async (page: BrowserPageLike, selectors: reado
   )
 
 /** Run a live paired-state CLS check around an asynchronous DOM transition trigger. */
-export const auditClsPairedState = async (page: BrowserPageLike, trigger: () => Promise<void>, selectors: readonly string[], tolerancePx = 0.5): Promise<LiveClsReport> => {
+export const auditClsPairedState = async (
+  page: BrowserPageLike,
+  trigger: () => Promise<void>,
+  selectors: readonly string[],
+  tolerancePx = DEFAULT_CLS_TOLERANCE_PX
+): Promise<LiveClsReport> => {
   const observerSupported = await page.evaluate<boolean>(
     `(() => {
       window.__spClsValue = 0;
@@ -201,7 +211,7 @@ export const auditClsPairedState = async (page: BrowserPageLike, trigger: () => 
   const clsCheck = checkClsZero(pairs, tolerancePx)
   const shiftedIds = clsCheck.diagnostics.map((d) => d.location)
   return {
-    ok: clsCheck.ok && cumulativeLayoutShift <= 0.001,
+    ok: clsCheck.ok && cumulativeLayoutShift <= LIVE_CLS_EPSILON,
     cumulativeLayoutShift,
     pairs,
     shiftedIds,
@@ -267,7 +277,7 @@ export const applyPseudoLocale = async (page: BrowserPageLike, mode: "en-XA" | "
 }
 
 /** Check horizontal reflow across multiple viewport widths when `page.setViewport` is available. */
-export const auditReflow = async (page: BrowserPageLike, widths: readonly number[] = [320, 390, 1280], height = 800): Promise<ReflowAuditReport> => {
+export const auditReflow = async (page: BrowserPageLike, widths: readonly number[] = DEFAULT_REFLOW_WIDTHS, height = DEFAULT_REFLOW_HEIGHT): Promise<ReflowAuditReport> => {
   const results: { readonly width: number; readonly scrollWidth: number; readonly clientWidth: number; readonly ok: boolean }[] = []
   let originalViewport: { readonly width: number; readonly height: number; readonly deviceScaleFactor: number } | undefined
   if (page.setViewport !== undefined) {

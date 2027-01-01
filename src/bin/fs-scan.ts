@@ -1,6 +1,7 @@
 // Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
+import { collapseDoubleStars } from "../kernel/define"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
 const ALWAYS_SKIP_DIRS = new Set([
@@ -29,6 +30,27 @@ const ALWAYS_SKIP_DIRS = new Set([
 ])
 const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|contract|prisma)$/i
 const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
+const SKIP_NON_CONTRACT_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
+const SKIP_NON_CONTRACT_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
+const PUBLIC_JS_RE = /(?:^|\/)public\/.+\.(?:js|mjs|cjs)$/i
+const EMSCRIPTEN_RE = /EMSCRIPTEN_START_FUNCS|["'](?:almost|use) asm["']/
+const isMinifiedOrEmscriptenPublicAsset = (absPath: string, rel: string): boolean => {
+  if (!PUBLIC_JS_RE.test(rel)) return false
+  let fd: number | undefined
+  try {
+    fd = openSync(absPath, "r")
+    const buf = Buffer.allocUnsafe(8192)
+    const bytes = readSync(fd, buf, 0, buf.length, 0)
+    const sample = buf.toString("utf8", 0, bytes)
+    return EMSCRIPTEN_RE.test(sample) || sample.split(/\r?\n/).some((line) => line.length > 500)
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+const isSkippedNonContractDir = (name: string): boolean => SKIP_NON_CONTRACT_DIRS.has(name)
+const isSkippedNonContractFile = (name: string): boolean => !name.endsWith(".contract") && SKIP_NON_CONTRACT_FILE_RE.test(name)
 const LOCALE_JSON_RE = /(?:^|\/)(?:locales|messages|i18n|translations)\/(?:.+\/)?[^/]+\.json$/i
 const NON_UI_LOCALE_DIR_RE = /(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i
 const UI_ROOT_PREFIX_RE = /^(?:src|app|mobile|web)\//i
@@ -44,8 +66,6 @@ interface IgnoreMatcher {
   readonly dirOnly: boolean
   readonly baseRel: string
 }
-
-const collapseDoubleStars = (pattern: string): string => pattern.replace(/(?:\*\*\/)+/g, "**/").replace(/\*{3,}/g, "**")
 
 const globToRegex = (rawPattern: string): RegExp => {
   const pattern = collapseDoubleStars(rawPattern)
@@ -120,7 +140,9 @@ const collectAncestorMatchers = (scanRoot: string): readonly IgnoreMatcher[] => 
 const isIgnored = (relPath: string, isDir: boolean, matchers: readonly IgnoreMatcher[]): boolean => {
   let ignored = false
   for (const m of matchers) {
-    const target = m.baseRel.length === 0 ? relPath : m.baseRel.startsWith("..") ? relPath : `${m.baseRel}/${relPath}`
+    // Do not let an ancestor .gitignore rule that excludes the explicit scan root itself (e.g. `.claude/worktrees/`) wipe out the entire scan.
+    if (m.baseRel.length > 0 && !m.baseRel.startsWith("..") && m.regex.test(`${m.baseRel}/`)) continue
+    const target = m.baseRel.length === 0 || m.baseRel.startsWith("..") ? relPath : `${m.baseRel}/${relPath}`
     if (m.dirOnly && !isDir) {
       if (m.regex.test(`${target}/`) && !m.negated) ignored = true
       continue
@@ -152,43 +174,42 @@ export const scanProjectFiles = (targetPath: string, options: { readonly maxFile
   const files: string[] = []
   let capHit: ScanResult["capHit"]
 
-  const visit = (dir: string, relDir: string, matchers: readonly IgnoreMatcher[], isRoot: boolean): void => {
-    if (capHit !== undefined) return
+  const checkCap = (): boolean => {
+    if (capHit !== undefined) return true
     if (options.signal?.aborted) {
       capHit = "cancelled"
-      return
+      return true
     }
     if (deadline !== undefined && Date.now() >= deadline) {
       capHit = "max-duration"
-      return
+      return true
     }
+    return false
+  }
+
+  const visit = (dir: string, relDir: string, matchers: readonly IgnoreMatcher[], isRoot: boolean): void => {
+    if (checkCap()) return
     let entries
     try {
       entries = readdirSync(dir, { withFileTypes: true })
     } catch {
       return
     }
-    const localMatchers = isRoot ? matchers : entries.some((e) => e.name === ".gitignore" && !e.isDirectory()) ? parseLocalMatchers(dir, relDir, matchers) : matchers
+    const hasLocalGitignore = !isRoot && entries.some((e) => e.name === ".gitignore" && !e.isDirectory())
+    const localMatchers = hasLocalGitignore ? parseLocalMatchers(dir, relDir, matchers) : matchers
     for (const entry of entries) {
-      if (capHit !== undefined) return
-      if (options.signal?.aborted) {
-        capHit = "cancelled"
-        return
-      }
-      if (deadline !== undefined && Date.now() >= deadline) {
-        capHit = "max-duration"
-        return
-      }
+      if (checkCap()) return
       const rel = relDir.length === 0 ? entry.name : `${relDir}/${entry.name}`
       if (entry.isDirectory()) {
-        if (ALWAYS_SKIP_DIRS.has(entry.name)) continue
+        if (ALWAYS_SKIP_DIRS.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".github") || isSkippedNonContractDir(entry.name)) continue
         if (isIgnored(rel, true, localMatchers)) continue
         visit(join(dir, entry.name), rel, localMatchers, false)
         continue
       }
       if (!entry.isFile()) continue
-      if (!isScannableFile(rel, entry.name)) continue
+      if (isSkippedNonContractFile(entry.name) || !isScannableFile(rel, entry.name)) continue
       if (isIgnored(rel, false, localMatchers)) continue
+      if (isMinifiedOrEmscriptenPublicAsset(join(dir, entry.name), rel)) continue
       if (options.maxFiles !== undefined && files.length >= options.maxFiles) {
         capHit = "max-files"
         return
@@ -285,7 +306,87 @@ const detectHasSsr = (rootDir: string, deps: Record<string, string>): boolean =>
 const hasLibraryPackageFields = (pkg: PackageMeta): boolean =>
   [pkg.exports, pkg.types, pkg.typings].some((v) => v !== undefined) || (typeof pkg.main === "string" && !pkg.isPrivate)
 
-const detectIsLibrary = (pkg: PackageMeta): boolean => !hasAnyDep(pkg.deps, APP_FRAMEWORK_DEPS) && hasLibraryPackageFields(pkg)
+const NESTED_FW_DEPS = ["next", "expo", "react-native", "astro"] as const
+const NESTED_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".claude",
+  ".worktrees",
+  ".screenproof-cache",
+  ".cache",
+  ".next",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".turbo",
+  "fixtures",
+  "e2e",
+  "test",
+  "tests",
+  "__tests__",
+])
+
+const MAX_NESTED_DEPTH = 2
+
+const readNestedWorkspaceDeps = (rootDir: string): Record<string, string> => {
+  const out: Record<string, string> = {}
+  const scan = (dir: string, depth: number): void => {
+    if (depth > MAX_NESTED_DEPTH) return
+    let entries: import("node:fs").Dirent[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || NESTED_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue
+      const sub = join(dir, entry.name)
+      const pkg = readPackageMeta(sub)
+      for (const name of NESTED_FW_DEPS) {
+        if (name in pkg.deps) out[name] = pkg.deps[name]!
+      }
+      if (depth < MAX_NESTED_DEPTH) scan(sub, depth + 1)
+    }
+  }
+  scan(rootDir, 1)
+  return out
+}
+
+const VITE_CONFIG_FILES = ["vite.config.ts", "vite.config.js", "vite.config.mts", "vite.config.mjs"] as const
+const SPA_APP_SUBDIRS = ["", "web", "app", "client"] as const
+const hasViteSpaDir = (rootDir: string): boolean =>
+  SPA_APP_SUBDIRS.some((sub) => {
+    const dir = sub.length === 0 ? rootDir : join(rootDir, sub)
+    if (!existsSync(join(dir, "index.html"))) return false
+    const cfg = VITE_CONFIG_FILES.find((f) => existsSync(join(dir, f)))
+    return cfg !== undefined && !fileMatches(join(dir, cfg), /\blib\s*:\s*\{/)
+  })
+
+const hasNestedLibraryOnly = (rootDir: string): boolean => {
+  let entries: import("node:fs").Dirent[]
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  let foundLib = false
+  for (const entry of entries) {
+    if (!entry.isDirectory() || NESTED_SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue
+    const subDir = join(rootDir, entry.name)
+    const subPkg = readPackageMeta(subDir)
+    if (Object.keys(subPkg.deps).length === 0 && !hasLibraryPackageFields(subPkg)) continue
+    if (hasAnyDep(subPkg.deps, APP_FRAMEWORK_DEPS) || hasViteSpaDir(subDir)) return false
+    if (hasLibraryPackageFields(subPkg)) foundLib = true
+  }
+  return foundLib
+}
+
+const detectIsLibrary = (rootDir: string, pkg: PackageMeta): boolean => {
+  if (hasAnyDep(pkg.deps, APP_FRAMEWORK_DEPS) || ("vite" in pkg.deps && hasViteSpaDir(rootDir))) return false
+  if (hasLibraryPackageFields(pkg)) return true
+  return !existsSync(join(rootDir, "package.json")) && hasNestedLibraryOnly(rootDir)
+}
 
 const hasLintPresetMarker = (rootDir: string): boolean => LINT_CONFIG_FILES.some((f) => fileMatches(join(rootDir, f), /@ontoapp\/screenproof\/eslint/))
 
@@ -299,6 +400,7 @@ export const listDetectedFrameworks = (features: ProjectFeatures): readonly stri
 export const detectProjectFeatures = (rootDir: string, files: readonly string[] = []): ProjectFeatures => {
   const pkg = readPackageMeta(rootDir)
   const deps = pkg.deps
+  const fwDeps = { ...readNestedWorkspaceDeps(rootDir), ...deps }
   const hasVue = "vue" in deps || files.some((f) => /\.vue$/i.test(f))
   const hasSvelte = "svelte" in deps || files.some((f) => /\.svelte$/i.test(f))
   const hasSolid = "solid-js" in deps
@@ -307,14 +409,15 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
   const hasPrisma = hasAnyDep(deps, ["prisma", "@prisma/client"]) || files.some((f) => /\.prisma$/i.test(f))
   const candidates: ReadonlyArray<readonly [boolean, string]> = [
     [detectHasReact(rootDir, deps, files, hasOtherFrontend), "react"],
-    ["next" in deps, "nextjs"],
-    [hasAnyDep(deps, ["expo", "react-native"]), "expo"],
+    ["next" in fwDeps, "nextjs"],
+    [hasAnyDep(fwDeps, ["expo", "react-native"]), "expo"],
+    ["astro" in fwDeps, "astro"],
     [hasVue, "vue"],
     [hasSvelte, "svelte"],
     [hasSolid, "solid"],
     [hasAngular, "angular"],
     ["effect" in deps, "effect"],
-    ["exact" in deps || existsSync(join(rootDir, "contracts")), "exact"],
+    [hasAnyDep(deps, ["exact", "@ontoapp/exact"]), "exact"],
     [hasAnyDep(deps, HTTP_SERVER_DEPS), "http"],
     [hasAnyDep(deps, DB_DEPS), "db"],
     [hasPrisma, "prisma"],
@@ -322,7 +425,7 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
   const frameworks = candidates.filter(([on]) => on).map(([, id]) => id)
   return {
     frameworks,
-    isLibrary: detectIsLibrary(pkg),
+    isLibrary: detectIsLibrary(rootDir, pkg),
     capabilities: {
       ssr: detectHasSsr(rootDir, deps),
       i18n: files.some((f) => isLocaleJsonFile(f)),

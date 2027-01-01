@@ -171,20 +171,82 @@ describe("Prisma ORM framework plugin", () => {
     expect(extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, undefined).filter((o) => o.ruleId === "prisma/tenant-scope-missing")).toEqual([])
 
     const withSchema = extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, schema).filter((o) => o.ruleId === "prisma/tenant-scope-missing")
-    expect(withSchema.filter((o) => !o.safe).length).toBe(1)
+    expect(withSchema.filter((o) => !o.safe).length).toBe(3)
     expect(withSchema.some((o) => o.safe && o.tenantScopeMode === "TenantScopedField")).toBe(true)
     expect(withSchema.some((o) => o.safe && o.tenantScopeMode === "CompositeUniqueWithTenant")).toBe(true)
   })
 
-  test("rule 3: prisma/find-then-create-race flags unguarded race and skips upsert, $transaction, and P2002 handling", () => {
+  test("regression (P0-4, P1-3): tenant filter value checks, spread where inconclusive, and comment/spread/destructure bypasses", () => {
+    const schema = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"))
     const code = [
       'import type { PrismaClient } from "@prisma/client"',
+      "export async function undefTenant(prisma: PrismaClient, id: string) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: undefined }, data: { amountCents: 1 } })",
+      "}",
+      "export async function nullTenant(prisma: PrismaClient, id: string) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: null }, data: { amountCents: 1 } })",
+      "}",
+      "export async function notTenant(prisma: PrismaClient, id: string, organizationId: string) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: { not: organizationId } as any }, data: { amountCents: 1 } })",
+      "}",
+      "export async function notInTenant(prisma: PrismaClient, id: string, organizationId: string) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: { notIn: [organizationId] } }, data: { amountCents: 1 } })",
+      "}",
+      "export async function untrustedInTenant(prisma: PrismaClient, id: string, orgIds: string[]) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: { in: orgIds } }, data: { amountCents: 1 } })",
+      "}",
+      "export async function spreadWhere(prisma: PrismaClient, id: string, extra: Record<string, unknown>) {",
+      "  await prisma.invoice.update({ where: { id, ...extra }, data: { amountCents: 1 } })",
+      "}",
+      "export async function leakSpread(prisma: PrismaClient, id: string) {",
+      "  const user = await prisma.user.findUnique({ where: { id } })",
+      "  return { ...user }",
+      "}",
+      "export async function leakReadd(prisma: PrismaClient, id: string) {",
+      "  const user = await prisma.user.findUnique({ where: { id } })",
+      "  const { passwordHash, refreshToken, ...rest } = user!",
+      "  return { ...rest, passwordHash }",
+      "}",
+      "export async function fakeP2002(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email }, select: { id: true, email: true } })",
+      "    if (!existing) return await prisma.user.create({ data: { email }, select: { id: true, email: true } })",
+      "    return existing",
+      "  } catch (e) {",
+      "    // TODO: handle P2002 later",
+      "    throw e",
+      "  }",
+      "}",
+    ].join("\n")
+    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "bypass.ts", code, schema)
+    const tenantObs = obs.filter((o) => o.ruleId === "prisma/tenant-scope-missing")
+    expect(tenantObs.filter((o) => !o.safe && o.inconclusive !== true).length).toBe(5)
+    expect(tenantObs.filter((o) => o.inconclusive === true).length).toBe(1)
+    const leakObs = obs.filter((o) => o.ruleId === "prisma/sensitive-field-leak")
+    expect(leakObs.filter((o) => !o.safe).length).toBe(2)
+    const raceObs = obs.filter((o) => o.ruleId === "prisma/find-then-create-race")
+    expect(raceObs.length).toBe(1)
+    expect(raceObs[0]?.safe).toBe(false)
+    expect(raceObs[0]?.createMode).toBe("UnguardedFindThenCreate")
+  })
+
+  test("rule 3: prisma/find-then-create-race flags bare $transaction and skips upsert, Serializable $transaction, and P2002 handling", () => {
+    const code = [
+      'import { Prisma, type PrismaClient } from "@prisma/client"',
+      "const SERIAL_TX = { isolationLevel: 'Serializable' } as const",
       "export async function race(prisma: PrismaClient, email: string) {",
       "  const existing = await prisma.user.findUnique({ where: { email } })",
       "  if (!existing) {",
       "    return prisma.user.create({ data: { email } })",
       "  }",
       "  return existing",
+      "}",
+      "export async function bareTxRace(prisma: PrismaClient, email: string) {",
+      "  return prisma.$transaction(async (tx) => {",
+      "    const existing = await tx.user.findUnique({ where: { email } })",
+      "    if (!existing) return tx.user.create({ data: { email } })",
+      "    return existing",
+      "  })",
       "}",
       "export async function safeUpsert(prisma: PrismaClient, email: string) {",
       "  return prisma.user.upsert({ where: { email }, create: { email }, update: {} })",
@@ -194,7 +256,14 @@ describe("Prisma ORM framework plugin", () => {
       "    const existing = await tx.user.findUnique({ where: { email } })",
       "    if (!existing) return tx.user.create({ data: { email } })",
       "    return existing",
-      "  })",
+      "  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })",
+      "}",
+      "export async function safeConstTx(prisma: PrismaClient, email: string) {",
+      "  return prisma.$transaction(async (tx) => {",
+      "    const existing = await tx.user.findUnique({ where: { email } })",
+      "    if (!existing) return tx.user.create({ data: { email } })",
+      "    return existing",
+      "  }, SERIAL_TX)",
       "}",
       "export async function safeP2002(prisma: PrismaClient, email: string) {",
       "  try {",
@@ -206,9 +275,9 @@ describe("Prisma ORM framework plugin", () => {
     ].join("\n")
 
     const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "race.ts", code, undefined).filter((o) => o.ruleId === "prisma/find-then-create-race")
-    expect(obs.filter((o) => !o.safe).length).toBe(1)
+    expect(obs.filter((o) => !o.safe).length).toBe(2)
     expect(obs.some((o) => o.safe && o.createMode === "AtomicUpsert")).toBe(true)
-    expect(obs.some((o) => o.safe && o.createMode === "SerializableTransaction")).toBe(true)
+    expect(obs.filter((o) => o.safe && o.createMode === "SerializableTransaction").length).toBe(2)
     expect(obs.some((o) => o.safe && o.createMode === "UniqueConstraintRetry")).toBe(true)
   })
 
@@ -268,10 +337,11 @@ describe("Prisma ORM framework plugin", () => {
       expect(out.coveredRuleIds.has(ruleId)).toBe(true)
       const finding = out.findings.find((f) => f.code === ruleId)
       expect(finding).toBeDefined()
-      expect(["smt-proved", "static-ir-proved"]).toContain(finding!.level ?? "")
+      expect(finding!.level).toBe("smt-proved")
       expect(hasRawSolverNoise(finding?.message ?? "")).toBe(false)
       expect(hasRawSolverNoise(finding?.counterexample ?? "")).toBe(false)
     }
+    expect(out.findings.find((f) => f.code === "prisma/find-then-create-race")?.counterexample).toContain("Solver witness (interleaved findUnique+create):")
     expect(out.findings.find((f) => f.code === "prisma/sensitive-field-leak")?.severity).toBe("warning")
   }, 45_000)
 
@@ -312,6 +382,31 @@ describe("Prisma ORM framework plugin", () => {
     expect(out.findings).toEqual([])
     expect(out.proved.length).toBeGreaterThanOrEqual(4)
     expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
+    expect(out.proved.find((p) => p.subject === "prisma/find-then-create-race")?.detail).toContain("unsat")
+    expect(out.proved.find((p) => p.subject === "prisma/find-then-create-race")?.detail).toContain("interleaving model for")
+  }, 45_000)
+
+  test("regression (P0-4): undefined tenant filter in full verify produces finding, never proved safe", async () => {
+    const schemaText = readFileSync(SCHEMA_PATH, "utf8")
+    const code = [
+      'import type { PrismaClient } from "@prisma/client"',
+      "export async function bad(prisma: PrismaClient, id: string) {",
+      "  await prisma.invoice.update({ where: { id, organizationId: undefined }, data: { amountCents: 1 } })",
+      "}",
+      "export async function spread(prisma: PrismaClient, id: string, extra: Record<string, unknown>) {",
+      "  await prisma.invoice.update({ where: { id, ...extra }, data: { amountCents: 1 } })",
+      "}",
+    ].join("\n")
+    const out = await prismaFrameworkPlugin.verify({
+      project: makeProject({ "prisma/schema.prisma": schemaText, "src/bad-tenant.ts": code }),
+      codeFiles: [{ path: "src/bad-tenant.ts", code }],
+      tsxFiles: [],
+      allProjectPaths: ["prisma/schema.prisma", "src/bad-tenant.ts"],
+      timeoutMs: 15_000,
+    })
+    expect(out.proved.filter((p) => p.subject === "prisma/tenant-scope-missing")).toEqual([])
+    expect(out.findings.some((f) => f.code === "prisma/tenant-scope-missing" && f.severity === "error")).toBe(true)
+    expect(out.findings.some((f) => f.code === "prisma/tenant-scope-missing" && f.severity === "inconclusive")).toBe(true)
   }, 45_000)
 
   const nativeBayleaf = findBayleafBinary()
@@ -333,15 +428,51 @@ describe("Prisma ORM framework plugin", () => {
       expect(res.receipt).toBeDefined()
     }, 45_000)
 
-    test("prisma/PrismaKernel refutes mutant ignoring outer client escape", async () => {
+    test("prisma/PrismaKernel refutes mutant routing outer client write to txOverlay", async () => {
       const source = readFileSync(KERNEL_PATH, "utf8")
-      const target = "case OuterClient => TxDbState(s.committedRows, s.pendingTxRows, s.escapedRows + 1)"
-      const replacement = "case OuterClient => TxDbState(s.committedRows, s.pendingTxRows + 1, s.escapedRows)"
+      const target = "case TxWrite(OuterClient, r) =>\n        TxOverlayState(s.outerDb[r.id := r], s.txOverlay, s.txDeleted)"
+      const replacement = "case TxWrite(OuterClient, r) =>\n        TxOverlayState(s.outerDb, s.txOverlay[r.id := r], s.txDeleted - {r.id})"
       expect(source.split(target).length - 1).toBe(1)
       const mutated = source.replace(target, replacement)
       const res = await proveDafnyWithBayleaf(mutated, {
-        fileName: "PrismaKernel_mutant.dfy",
-        ruleId: "screenproof/framework-spec/prisma/PrismaKernel/mutant",
+        fileName: "PrismaKernel_mutant_overlay.dfy",
+        ruleId: "screenproof/framework-spec/prisma/PrismaKernel/mutant-overlay",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("prisma/PrismaKernel refutes mutant dropping tenant predicate in MatchesWhere", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "case TenantScoped(t) => r.tenantId == t"
+      const replacement = "case TenantScoped(_) => true"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "PrismaKernel_mutant_tenant.dfy",
+        ruleId: "screenproof/framework-spec/prisma/PrismaKernel/mutant-tenant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("prisma/PrismaKernel refutes mutant skipping P2002 retry handling", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target =
+        "case CreateWithP2002Retry =>\n        if ws.pc != CFoundNull then s\n        else if s.targetKey in s.uniqueKeys then\n          // P2002 caught and retried by reading the winning row.\n          SetCreateWorker(s, isW1, CreateWorkerState(CDone, s.uniqueKeys[s.targetKey], false))"
+      const replacement =
+        "case CreateWithP2002Retry =>\n        if ws.pc != CFoundNull then s\n        else if s.targetKey in s.uniqueKeys then\n          UniqueIndexState(s.strategy, s.targetKey, s.uniqueKeys, s.nextRowId, s.insertCount, s.duplicateCount + 1, s.unhandledP2002Count + 1, s.w1, s.w2)"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "PrismaKernel_mutant_p2002.dfy",
+        ruleId: "screenproof/framework-spec/prisma/PrismaKernel/mutant-p2002",
         backend: "native",
         bayleafPath: nativeBayleaf,
         timeoutMs: 30_000,

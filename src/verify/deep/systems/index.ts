@@ -91,7 +91,7 @@ const FINANCIAL_MONEY_CUE_RE = /\b(?:price|subtotal|discount|coupon|currency|che
 const FINANCIAL_CALC_CUE_RE =
   /(?:[^\S\r\n][-*][^\S\r\n]|[+*]\s*[\d(]|\bMath\.(?:max|min|round|floor|ceil)\b|\.toFixed\s*\(|\bfetch\s*\(|\b(?:submit|placeOrder|handleSubmit|onSubmit|pay|purchase)\b)/i
 const FINANCIAL_ALGEBRA_CUE_RE = /\b(?:function\s+(?:merge|applyDelta|doAction|undo|undoAction)|(?:const|let)\s+(?:merge|applyDelta|doAction|undo|undoAction)\s*=)/
-const SCHEMA_DEF_RE = /\bz\.object\b|\bproperties\s*:\s*\{/
+const SCHEMA_DEF_RE = /\bz\.object\b|\bType\.Object\b|\bv\.object\b|\bproperties\s*:\s*\{/
 const SCHEMA_CONSUMER_RE = /\b(?:payload|body|submitBody|dataToSend)\b|set(?:Is)?(?:Submitting|Loading|Saving)\s*\(|<input\b|<select\b|\.test\s*\(|\?\?\s*["']["']|\|\|\s*["']["']/
 
 const stripCommentsQuick = (src: string): string => (src.includes("/*") || src.includes("//") ? src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "") : src)
@@ -120,6 +120,7 @@ export const matchSystemsCues = (src: string, fileName = "component.tsx", hasCss
 const SKIPPED_SUB_REPORT = (surface: string, reason: string, mitigation: string) => ({
   ok: true,
   proofLevel: "static-ir-proved" as const,
+  checked: false,
   findings: [],
   receipts: [],
   trustBoundary: [{ surface, reason, mitigation }],
@@ -160,10 +161,10 @@ export const verifySystemsDeep = async (input: SystemsDeepInput): Promise<System
   const receipts: EngineReceipt[] = [...symbolicCss.receipts, ...resourceTypestate.receipts, ...financialBmc.receipts, ...schemaRefinement.receipts]
   const trustBoundary: TrustBoundaryItem[] = [...symbolicCss.trustBoundary, ...resourceTypestate.trustBoundary, ...financialBmc.trustBoundary, ...schemaRefinement.trustBoundary]
   const proved: string[] = []
-  if (symbolicCss.ok) proved.push("symbolic-css")
-  if (resourceTypestate.ok) proved.push("resource-typestate")
-  if (financialBmc.ok) proved.push("financial-bmc")
-  if (schemaRefinement.ok) proved.push("schema-refinement")
+  if (cues.css && symbolicCss.ok) proved.push("symbolic-css")
+  if (cues.resource && resourceTypestate.ok) proved.push("resource-typestate")
+  if (cues.financial && financialBmc.ok && financialBmc.checked === true) proved.push("financial-bmc")
+  if (cues.schema && schemaRefinement.ok) proved.push("schema-refinement")
   const hasSmt = [symbolicCss, resourceTypestate, financialBmc, schemaRefinement].some((r) => r.proofLevel === "smt-proved")
   return {
     ok: symbolicCss.ok && resourceTypestate.ok && financialBmc.ok && schemaRefinement.ok,

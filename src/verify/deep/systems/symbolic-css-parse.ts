@@ -92,7 +92,10 @@ const simpleMatches = (part: string, n: CssMatchNode): boolean => {
   const tagM = /^[a-zA-Z][a-zA-Z0-9-]*/.exec(part)
   if (tagM && tagM[0].toLowerCase() !== n.tag.toLowerCase()) return false
   for (const idM of part.matchAll(/#([A-Za-z0-9_-]+)/g)) if (n.elemId !== idM[1]) return false
-  for (const clsM of part.matchAll(/\.([A-Za-z0-9_-]+)/g)) if (!n.classes.includes(clsM[1]!)) return false
+  for (const clsM of part.matchAll(/\.([A-Za-z0-9_-]+)/g)) {
+    const cls = clsM[1]
+    if (cls !== undefined && !n.classes.includes(cls)) return false
+  }
   return true
 }
 
@@ -300,36 +303,37 @@ export const lowerCssExprToSmt = (raw: string | undefined, parentWidth = "vw"): 
   const s = raw.trim().replaceAll("_", " ")
   if (/^(auto|none|inherit|initial|unset|fit-content|max-content|min-content)$/i.test(s)) return undefined
   const fnM = /^(calc|min|max|clamp)\(([\s\S]+)\)$/i.exec(s)
-  if (fnM) {
-    const fn = fnM[1]!.toLowerCase()
+  if (fnM && fnM[1] !== undefined && fnM[2] !== undefined) {
+    const fn = fnM[1].toLowerCase()
+    const body = fnM[2]
     const parts: string[] = []
     let depth = 0
     let start = 0
-    for (let i = 0; i < fnM[2]!.length; i += 1) {
-      if (fnM[2]![i] === "(") depth += 1
-      else if (fnM[2]![i] === ")") depth -= 1
-      else if (fnM[2]![i] === "," && depth === 0) {
-        parts.push(fnM[2]!.slice(start, i).trim())
+    for (let i = 0; i < body.length; i += 1) {
+      if (body[i] === "(") depth += 1
+      else if (body[i] === ")") depth -= 1
+      else if (body[i] === "," && depth === 0) {
+        parts.push(body.slice(start, i).trim())
         start = i + 1
       }
     }
-    parts.push(fnM[2]!.slice(start).trim())
+    parts.push(body.slice(start).trim())
     const args = parts.map((a) => lowerCssExprToSmt(a, parentWidth))
     if (fn === "min" && args.length >= 2 && args.every(Boolean)) return args.reduce((a, b) => `(ite (<= ${a} ${b}) ${a} ${b})`)!
     if (fn === "max" && args.length >= 2 && args.every(Boolean)) return args.reduce((a, b) => `(ite (>= ${a} ${b}) ${a} ${b})`)!
     if (fn === "clamp" && args.length === 3 && args.every(Boolean)) return `(ite (< ${args[1]} ${args[0]}) ${args[0]} (ite (> ${args[1]} ${args[2]}) ${args[2]} ${args[1]}))`
     if (fn === "calc") {
-      const addParts = fnM[2]!.split(/\s+([+-])\s+/)
+      const addParts = body.split(/\s+([+-])\s+/)
       if (addParts.length >= 3) {
         let acc = lowerCssExprToSmt(addParts[0], parentWidth)
-        for (let i = 1; i < addParts.length; i += 2) {
+        for (let i = 1; i + 1 < addParts.length; i += 2) {
           const rhs = lowerCssExprToSmt(addParts[i + 1], parentWidth)
           if (!acc || !rhs) return undefined
           acc = `(${addParts[i]} ${acc} ${rhs})`
         }
         return acc
       }
-      return lowerCssExprToSmt(fnM[2], parentWidth)
+      return lowerCssExprToSmt(body, parentWidth)
     }
   }
   const numM = /^(-?[0-9]*\.?[0-9]+)(px|rem|em|vw|vh|%)?$/i.exec(s)
@@ -346,11 +350,12 @@ export const lowerCssExprToSmt = (raw: string | undefined, parentWidth = "vw"): 
 
 export const parseSmtReal = (model: string | undefined, name: string): number | undefined => {
   const m = model ? new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+Real\\s+([^)]*(?:\\([^)]*\\)[^)]*)*)\\)`).exec(model) : null
-  if (!m) return undefined
-  const e = m[1]!.trim()
+  if (!m || m[1] === undefined) return undefined
+  const e = m[1].trim()
   const divM = /^\(\/\s+(-?\d+(?:\.\d+)?|\(-\s+\d+(?:\.\d+)?\))\s+(\d+(?:\.\d+)?)\)$/.exec(e)
-  if (divM) {
-    const num = divM[1]!.startsWith("(-") ? -Number(divM[1]!.replace(/[^\d.]/g, "")) : Number(divM[1])
+  if (divM && divM[1] !== undefined) {
+    const rawNum = divM[1]
+    const num = rawNum.startsWith("(-") ? -Number(rawNum.replace(/[^\d.]/g, "")) : Number(rawNum)
     return Math.round((num / Number(divM[2])) * 100) / 100
   }
   const negM = /^\(-\s+(\d+(?:\.\d+)?)\)$/.exec(e)

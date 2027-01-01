@@ -136,13 +136,16 @@ export const expectRoutes = <T extends CheckOutcome>(report: T): T => assertRepo
 /** Assert that internationalization checks found no missing keys, truncation, or RTL issues. */
 export const expectI18n = <T extends CheckOutcome>(report: T): T => assertReportOk("expectI18n", report, "i18n")
 
+const WCAG_AA_LARGE_RATIO = 3.0
+const WCAG_AA_NORMAL_RATIO = 4.5
+
 /** Contrast measurement accepted by `expectContrast`. */
 export type ContrastInput = CheckOutcome | { readonly ratio: number; readonly isLargeText?: boolean; readonly label?: string }
 
 /** Assert that measured color contrast meets WCAG AA (4.5:1 normal text, 3.0:1 large text). */
 export const expectContrast = (input: ContrastInput, minRatio?: number): ContrastInput => {
   if ("ratio" in input) {
-    const required = minRatio ?? (input.isLargeText === true ? 3.0 : 4.5)
+    const required = minRatio ?? (input.isLargeText === true ? WCAG_AA_LARGE_RATIO : WCAG_AA_NORMAL_RATIO)
     if (input.ratio < required) {
       const label = input.label !== undefined ? ` (${input.label})` : ""
       throw new CounterexampleError("expectContrast", `Contrast ratio ${input.ratio.toFixed(2)}:1 is below required ${required.toFixed(2)}:1${label}.`, {

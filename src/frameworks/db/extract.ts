@@ -1,11 +1,14 @@
 // TypeScript AST extractor for database transaction, TOCTOU, webhook idempotency, and distributed lock obligations.
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { lowerBodyToCfg, type CfgClassifier, type CfgLowering } from "../../verify/symbolic-cfg"
+import { findToctouMatch, type DbGuardMode } from "./toctou-extract"
+import { calleeName, isStrLit as isStringLike, lowerWebhookBodyCfg, MUTATION_METHODS, WRITE_SQL_RE, type WebhookCfgLowering } from "./webhook-cfg"
+
+export type { DbGuardMode }
 
 export type DbRuleId = "db/transaction-leak" | "db/toctou-double-spend" | "db/webhook-non-idempotent" | "db/lock-unreleased"
 
 export const DB_RULE_IDS: readonly DbRuleId[] = ["db/transaction-leak", "db/toctou-double-spend", "db/webhook-non-idempotent", "db/lock-unreleased"]
-
-export type DbGuardMode = "Unguarded" | "AtomicConditional" | "RowLockForUpdate" | "OptimisticVersion" | "SerializableTx"
 
 export interface DbObligation {
   readonly ruleId: DbRuleId
@@ -18,15 +21,14 @@ export interface DbObligation {
   readonly guardMode?: DbGuardMode
   readonly queryAfterEnd?: boolean
   readonly releaseOnNormalOnly?: boolean
+  readonly cfg?: CfgLowering
+  readonly webhookCfg?: WebhookCfgLowering
 }
 
 type FnNode = import("typescript").FunctionLikeDeclaration
 type CallNode = import("typescript").CallExpression
 type TryNode = import("typescript").TryStatement
-type AwaitNode = import("typescript").AwaitExpression
 type BlockLike = import("typescript").Block | TsSourceFile
-type ReadHit = { readonly varName: string; readonly pos: number; readonly node: TsNode; readonly hasResource: boolean }
-type WriteHit = { readonly pos: number; readonly text: string; readonly node: TsNode }
 
 interface ExtractCtx {
   readonly ts: TsModule
@@ -39,42 +41,14 @@ const DB_IMPORT_RE = /["'](?:drizzle-orm(?:\/[^"']*)?|@prisma\/client|prisma|pg|
 const BEGIN_SQL_RE = /^\s*BEGIN(?:\s+(?:TRANSACTION|WORK))?\s*;?\s*$/i
 const ROLLBACK_SQL_RE = /^\s*ROLLBACK(?:\s+(?:TRANSACTION|WORK))?\s*;?\s*$/i
 const COMMIT_SQL_RE = /^\s*COMMIT(?:\s+(?:TRANSACTION|WORK))?\s*;?\s*$/i
-const WRITE_SQL_RE = /\b(?:UPDATE\s+[\w."]+\s+SET|INSERT\s+INTO|DELETE\s+FROM)\b/i
-const RESOURCE_RE = /\b(?:balance|credits?|stock|quota|seats?|inventory|wallet|funds|allowance|remaining)\b/i
-const CMP_OP_RE = /<=|>=|===|!==|==|!=|<|>/
 const WEBHOOK_NAME_RE = /(?:webhook|processJob|handleJob|handleEvent|onWebhook|consumeJob|stripeHandler)/i
 const IDEMPOTENT_RE =
-  /\bidempotenc|\bprocessed_?events?\b|\bprocessed_?jobs?\b|\bwebhook_?events?\b|\bevent_?logs?\b|\bseen_?events?\b|\balready_?processed\b|\bdedup|\bON\s+CONFLICT\b|onConflictDoNothing|skipDuplicates\s*:\s*true|\bstripeEventId\b/i
+  /\bidempotenc|\bprocessed_?events?\b|\bprocessed_?jobs?\b|\bwebhook_?events?\b|\bevent_?logs?\b|\bseen_?events?\b|\balready_?processed\b|\bdedup|\bstripeEventId\b/i
 const IDEMPOTENT_LOOKUP_RE = /\b(?:findUnique|findFirst|exists|get|has)\b[\s\S]{0,120}\b(?:eventId|event_id|jobId|job_id)\b/i
 const LOCK_RELEASE_NAMES = new Set(["releaseLock", "unlock", "release", "del", "unlink", "eval"])
 const TX_START_NAMES = new Set(["startTransaction", "beginTransaction"])
 const TX_TERMINAL_NAMES = new Set(["commit", "rollback"])
-const TX_WRAP_NAMES = new Set(["transaction", "$transaction"])
 const SQL_METHODS = new Set(["query", "execute", "sql"])
-const READ_METHODS = new Set(["findUnique", "findFirst", "findOne", "findById", "select", "get", "query", "execute"])
-const WRITE_METHODS = new Set(["update", "updateMany", "upsert", "save", "decrement", "increment", "query", "execute"])
-const MUTATION_METHODS = new Set([
-  "create",
-  "createMany",
-  "update",
-  "updateMany",
-  "upsert",
-  "delete",
-  "deleteMany",
-  "insert",
-  "save",
-  "charge",
-  "refund",
-  "grantCredits",
-  "creditAccount",
-  "sendEmail",
-  "enqueue",
-  "fulfillOrder",
-  "provision",
-])
-const GUARD_ATOMIC_RE =
-  /\bWHERE\b[\s\S]*\b(?:balance|credits?|stock|quota|seats?|inventory|wallet|funds|allowance|remaining)\s*(?:>=|>)|\b(?:gte|gt)\s*\(\s*[\w.]*(?:balance|credits?|stock|quota|seats?|inventory|wallet|funds|allowance|remaining)\b|(?:balance|credits?|stock|quota|seats?|inventory|wallet|funds|allowance|remaining)\s*:\s*\{\s*(?:gte|gt)\s*:/i
-const GUARD_VERSION_RE = /\bwhere\b[\s\S]*\bversion\b|\bAND\s+version\s*=/i
 
 /** Fast predicate checking whether source text imports a recognized database, queue, or payment package. */
 export const hasDbImportCue = (code: string): boolean => DB_IMPORT_RE.test(code)
@@ -83,12 +57,6 @@ const isFn = (ts: TsModule, n: TsNode): n is FnNode => ts.isArrowFunction(n) || 
 const isBlockLike = (ts: TsModule, n: TsNode): n is BlockLike => ts.isBlock(n) || ts.isSourceFile(n)
 const isAsyncFn = (ts: TsModule, fn: FnNode): boolean => fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
 const nodeText = (ctx: ExtractCtx, n: TsNode): string => n.getText(ctx.sf)
-const isStringLike = (ts: TsModule, n: TsNode): n is import("typescript").StringLiteralLike => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)
-const calleeName = (ts: TsModule, call: CallNode): string | undefined => {
-  const c = unwrapExpr(ts, call.expression)
-  if (ts.isIdentifier(c)) return c.text
-  return ts.isPropertyAccessExpression(c) ? c.name.text : undefined
-}
 const receiverText = (ctx: ExtractCtx, call: CallNode): string => {
   const c = unwrapExpr(ctx.ts, call.expression)
   return ctx.ts.isPropertyAccessExpression(c) ? nodeText(ctx, c.expression) : ""
@@ -188,11 +156,37 @@ const txSubject = (ctx: ExtractCtx, node: TsNode): string => {
 }
 const txStartMessage = (subject: string, safe: boolean): string =>
   safe ? `Manual transaction "${subject}" rolls back in catch/finally.` : `Manual transaction "${subject}" is missing ROLLBACK on error paths.`
-const txCe = (safe: boolean): { readonly counterexample?: string } => (safe ? {} : { counterexample: "BEGIN -> Query -> Throw leaves transaction open (leakedOpen = true)." })
+const txCe = (safe: boolean): { readonly counterexample?: string } =>
+  safe ? {} : { counterexample: "If a query throws after BEGIN, the transaction is never rolled back and stays open." }
+const txCfgClassifier: CfgClassifier = {
+  classifyNode: (ts, sf, n) => {
+    if (isTxStartCall(ts, n)) return [{ kind: "event", event: "tx-open", line: lineOf(sf, n), label: "BEGIN" }]
+    if (isTerminalTxCall(ts, n) !== undefined) return [{ kind: "event", event: "tx-close", line: lineOf(sf, n), label: "COMMIT/ROLLBACK" }]
+    if (isFollowupQuery(ts, n) !== undefined) return [{ kind: "event", event: "tx-query", line: lineOf(sf, n), label: "query" }]
+    return []
+  },
+}
+const lockCfgClassifier: CfgClassifier = {
+  classifyNode: (ts, sf, n) => {
+    if (isLockAcquireCall(ts, n)) return [{ kind: "event", event: "tx-open", line: lineOf(sf, n), label: "acquire lock" }]
+    if (isLockReleaseCall(ts, n)) return [{ kind: "event", event: "tx-close", line: lineOf(sf, n), label: "release lock" }]
+    return []
+  },
+}
+const enclosingFnBody = (ts: TsModule, sf: TsSourceFile, node: TsNode): TsNode => {
+  let cur: TsNode | undefined = node.parent
+  while (cur !== undefined) {
+    if (isFn(ts, cur) && cur.body !== undefined) return cur.body
+    cur = cur.parent
+  }
+  return sf
+}
+const lowerForNode = (ctx: ExtractCtx, node: TsNode, classifier: CfgClassifier): CfgLowering => lowerBodyToCfg(ctx.ts, ctx.sf, enclosingFnBody(ctx.ts, ctx.sf, node), classifier)
 const emitTxStart = (ctx: ExtractCtx, node: TsNode): void => {
   const safe = hasRollbackInTry(ctx.ts, findPairedTry(ctx.ts, node))
   const subject = txSubject(ctx, node)
-  pushOb(ctx, { ruleId: "db/transaction-leak", subject, safe, message: txStartMessage(subject, safe), queryAfterEnd: false, ...txCe(safe) }, node)
+  const cfg = lowerForNode(ctx, node, txCfgClassifier)
+  pushOb(ctx, { ruleId: "db/transaction-leak", subject, safe, message: txStartMessage(subject, safe), queryAfterEnd: false, cfg, ...txCe(safe) }, node)
 }
 const updateEndedState = (ctx: ExtractCtx, n: TsNode, ended: Map<string, string>): void => {
   if (isTxStartCall(ctx.ts, n)) ended.delete(callReceiver(ctx, n))
@@ -201,6 +195,7 @@ const updateEndedState = (ctx: ExtractCtx, n: TsNode, ended: Map<string, string>
 }
 const emitQueryAfterEnd = (ctx: ExtractCtx, q: CallNode, qRecv: string, endLabel: string): void => {
   const subject = qRecv || "tx"
+  const cfg = lowerForNode(ctx, q, txCfgClassifier)
   pushOb(
     ctx,
     {
@@ -208,8 +203,9 @@ const emitQueryAfterEnd = (ctx: ExtractCtx, q: CallNode, qRecv: string, endLabel
       subject,
       safe: false,
       queryAfterEnd: true,
+      cfg,
       message: `Query executes on "${subject}" after ${endLabel}.`,
-      counterexample: `BEGIN -> ${endLabel} -> Query sets queryAfterTerminal = true.`,
+      counterexample: `A query runs on "${subject}" after ${endLabel} already ended the transaction.`,
     },
     q
   )
@@ -233,96 +229,20 @@ const checkQueryAfterTerminalInBlock = (ctx: ExtractCtx, block: BlockLike): void
 
 // ---- 2. TOCTOU double-spend (db/toctou-double-spend) ----
 
-const isTransactionCallback = (ts: TsModule, fn: FnNode): boolean => {
-  const parent = fn.parent
-  const name = parent !== undefined && ts.isCallExpression(parent) ? calleeName(ts, parent) : undefined
-  return name !== undefined && TX_WRAP_NAMES.has(name)
-}
-const callNamesIn = (ts: TsModule, root: TsNode): readonly string[] => {
-  const names: string[] = []
-  walkLocal(ts, root, (n) => {
-    const name = ts.isCallExpression(n) ? calleeName(ts, n) : undefined
-    if (name !== undefined) names.push(name)
-  })
-  return names
-}
 const enclosingVarName = (ts: TsModule, node: TsNode): string => {
   const p = node.parent
   return p !== undefined && ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? p.name.text : ""
 }
-const isControlSqlAwait = (ts: TsModule, aw: AwaitNode): boolean => {
-  const inner = unwrapExpr(ts, aw.expression)
-  return ts.isCallExpression(inner) && isControlSql(ts, inner)
-}
-const isReadHit = (ctx: ExtractCtx, aw: AwaitNode, text: string): boolean =>
-  !WRITE_SQL_RE.test(text) && !isControlSqlAwait(ctx.ts, aw) && callNamesIn(ctx.ts, aw).some((n) => READ_METHODS.has(n))
-const toReadHit = (ctx: ExtractCtx, aw: AwaitNode): ReadHit | undefined => {
-  const text = nodeText(ctx, aw)
-  if (!isReadHit(ctx, aw, text)) return undefined
-  const varName = enclosingVarName(ctx.ts, aw)
-  return { varName, pos: aw.getStart(ctx.sf), node: aw, hasResource: RESOURCE_RE.test(text) || RESOURCE_RE.test(varName) }
-}
-const isWriteCallText = (ts: TsModule, aw: AwaitNode, text: string): boolean => callNamesIn(ts, aw).some((n) => WRITE_METHODS.has(n)) || WRITE_SQL_RE.test(text)
-const touchesSpendResource = (text: string): boolean => RESOURCE_RE.test(text) || /\b(?:decrement|increment)\b/.test(text)
-const toWriteHit = (ctx: ExtractCtx, aw: AwaitNode): WriteHit | undefined => {
-  const text = nodeText(ctx, aw)
-  return isWriteCallText(ctx.ts, aw, text) && touchesSpendResource(text) ? { pos: aw.getStart(ctx.sf), text, node: aw } : undefined
-}
-const condMatchesRead = (cond: string, read: ReadHit): boolean => read.hasResource || (read.varName.length > 0 && cond.includes(read.varName))
-const isMatchingIfCond = (cond: string, read: ReadHit): boolean => CMP_OP_RE.test(cond) && RESOURCE_RE.test(cond) && condMatchesRead(cond, read)
-const isResourceCheckIf = (ctx: ExtractCtx, n: TsNode, read: ReadHit): number | undefined =>
-  ctx.ts.isIfStatement(n) && isMatchingIfCond(nodeText(ctx, n.expression), read) ? n.getStart(ctx.sf) : undefined
-const txFallbackGuard = (inTx: boolean): DbGuardMode => (inTx ? "SerializableTx" : "Unguarded")
-const detectGuardMode = (readText: string, writeText: string, inTx: boolean): DbGuardMode => {
-  if (/\bFOR\s+UPDATE\b/i.test(`${readText}\n${writeText}`)) return "RowLockForUpdate"
-  if (GUARD_VERSION_RE.test(writeText)) return "OptimisticVersion"
-  return GUARD_ATOMIC_RE.test(writeText) ? "AtomicConditional" : txFallbackGuard(inTx)
-}
-const collectAwaits = (ctx: ExtractCtx, body: TsNode): readonly AwaitNode[] => {
-  const out: AwaitNode[] = []
-  walkLocal(ctx.ts, body, (n) => {
-    if (ctx.ts.isAwaitExpression(n)) out.push(n)
-  })
-  return out
-}
-const updateFirstPos = (cur: number | undefined, pos: number | undefined, minPos: number): number | undefined => {
-  if (cur !== undefined || pos === undefined) return cur
-  return pos > minPos ? pos : undefined
-}
-const firstCheckAfter = (ctx: ExtractCtx, body: TsNode, read: ReadHit): number | undefined => {
-  let found: number | undefined
-  walkLocal(ctx.ts, body, (n) => {
-    found = updateFirstPos(found, isResourceCheckIf(ctx, n, read), read.pos)
-  })
-  return found
-}
 const toctouMessage = (subject: string, guardMode: DbGuardMode): string =>
   guardMode !== "Unguarded"
     ? `Concurrent spend check on "${subject}" is protected by ${guardMode}.`
-    : `TOCTOU double-spend on "${subject}": read, check, and update run without a transaction or atomic WHERE guard.`
-const toctouCe = (safe: boolean): { readonly counterexample?: string } =>
-  safe ? {} : { counterexample: "Initial balance 100; requests A=70 and B=70 both read 100, pass check, and update balance to -40." }
-const emitToctou = (ctx: ExtractCtx, readText: string, write: WriteHit, inTx: boolean): void => {
-  const guardMode = detectGuardMode(readText, write.text, inTx)
-  const safe = guardMode !== "Unguarded"
-  const subject = readText.match(RESOURCE_RE)?.[0] ?? "balance"
-  pushOb(ctx, { ruleId: "db/toctou-double-spend", subject, safe, guardMode, message: toctouMessage(subject, guardMode), ...toctouCe(safe) }, write.node)
-}
-const findToctouWrite = (ctx: ExtractCtx, awaits: readonly AwaitNode[], checkPos: number): WriteHit | undefined =>
-  awaits.map((a) => toWriteHit(ctx, a)).find((w) => w !== undefined && w.pos > checkPos)
-const findToctouForRead = (ctx: ExtractCtx, body: TsNode, awaits: readonly AwaitNode[], read: ReadHit): { readonly read: ReadHit; readonly write: WriteHit } | undefined => {
-  const checkPos = firstCheckAfter(ctx, body, read)
-  const write = checkPos === undefined ? undefined : findToctouWrite(ctx, awaits, checkPos)
-  return write === undefined ? undefined : { read, write }
-}
-const matchToctouTriple = (ctx: ExtractCtx, fn: FnNode, body: TsNode): void => {
-  const awaits = collectAwaits(ctx, body)
-  const reads = awaits.map((a) => toReadHit(ctx, a)).filter((r): r is ReadHit => r !== undefined)
-  const hit = reads.map((r) => findToctouForRead(ctx, body, awaits, r)).find((h) => h !== undefined)
-  if (hit !== undefined) emitToctou(ctx, nodeText(ctx, hit.read.node), hit.write, isTransactionCallback(ctx.ts, fn))
-}
+    : `TOCTOU double-spend on "${subject}": read, check, and update run without serializable isolation, row lock, or atomic WHERE guard.`
 const checkToctouInFn = (ctx: ExtractCtx, fn: FnNode): void => {
-  if (isAsyncFn(ctx.ts, fn) && fn.body !== undefined) matchToctouTriple(ctx, fn, fn.body)
+  if (!isAsyncFn(ctx.ts, fn) || fn.body === undefined) return
+  const match = findToctouMatch(ctx.ts, ctx.sf, fn, (call) => isControlSql(ctx.ts, call))
+  if (match === undefined) return
+  const safe = match.guardMode !== "Unguarded"
+  pushOb(ctx, { ruleId: "db/toctou-double-spend", subject: match.field, safe, guardMode: match.guardMode, message: toctouMessage(match.field, match.guardMode) }, match.writeNode)
 }
 
 // ---- 3. Webhook/job idempotency (db/webhook-non-idempotent) ----
@@ -341,8 +261,9 @@ const isMutationName = (name: string | undefined): boolean => name !== undefined
 const isMutationCall = (ctx: ExtractCtx, n: TsNode): boolean => ctx.ts.isCallExpression(n) && (isMutationName(calleeName(ctx.ts, n)) || isSqlMatch(ctx.ts, n, WRITE_SQL_RE))
 const hasNxIdempotency = (ctx: ExtractCtx, body: TsNode): boolean =>
   containsMatch(ctx.ts, body, (n) => isRedisNxCall(ctx.ts, n) && /\b(?:event|job|idempot)/i.test(nodeText(ctx, n)))
+const stripJsComments = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\r\n]*/g, " ")
 const hasIdempotencyGuard = (ctx: ExtractCtx, body: TsNode): boolean => {
-  const text = nodeText(ctx, body)
+  const text = stripJsComments(nodeText(ctx, body))
   return IDEMPOTENT_RE.test(text) || IDEMPOTENT_LOOKUP_RE.test(text) || hasNxIdempotency(ctx, body)
 }
 const webhookMessage = (subject: string, safe: boolean): string =>
@@ -350,11 +271,12 @@ const webhookMessage = (subject: string, safe: boolean): string =>
     ? `Webhook/job handler "${subject}" checks or records an idempotency/event ID.`
     : `Webhook/job handler "${subject}" mutates state without checking or recording an event/idempotency ID.`
 const webhookCe = (safe: boolean): { readonly counterexample?: string } =>
-  safe ? {} : { counterexample: "Redelivering the same eventId applies the stateful effect twice (effectsApplied == 2)." }
+  safe ? {} : { counterexample: "Redelivering the same webhook event runs the state mutation twice because no event or idempotency ID is checked." }
 const emitWebhookOb = (ctx: ExtractCtx, fn: FnNode, body: TsNode): void => {
   const safe = hasIdempotencyGuard(ctx, body)
   const subject = fnDisplayName(ctx, fn) || "webhook"
-  pushOb(ctx, { ruleId: "db/webhook-non-idempotent", subject, safe, message: webhookMessage(subject, safe), ...webhookCe(safe) }, fn)
+  const webhookCfg = lowerWebhookBodyCfg(ctx.ts, ctx.sf, body)
+  pushOb(ctx, { ruleId: "db/webhook-non-idempotent", subject, safe, webhookCfg, message: webhookMessage(subject, safe), ...webhookCe(safe) }, fn)
 }
 const checkWebhookInFn = (ctx: ExtractCtx, fn: FnNode): void => {
   const body = fn.body
@@ -417,7 +339,8 @@ const emitLockOb = (ctx: ExtractCtx, node: TsNode): void => {
   const safe = containsMatch(ctx.ts, tryStmt?.finallyBlock, (n) => isLockReleaseCall(ctx.ts, n))
   const releaseOnNormalOnly = !safe && containsMatch(ctx.ts, tryStmt?.tryBlock, (n) => isLockReleaseCall(ctx.ts, n))
   const subject = lockSubject(ctx, node)
-  pushOb(ctx, { ruleId: "db/lock-unreleased", subject, safe, releaseOnNormalOnly, message: lockMessage(subject, safe), ...lockCe(safe) }, node)
+  const cfg = lowerForNode(ctx, node, lockCfgClassifier)
+  pushOb(ctx, { ruleId: "db/lock-unreleased", subject, safe, releaseOnNormalOnly, cfg, message: lockMessage(subject, safe), ...lockCe(safe) }, node)
 }
 
 const visitFn = (ctx: ExtractCtx, node: FnNode): void => {

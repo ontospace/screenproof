@@ -1,9 +1,9 @@
 // Built-in HTTP Server framework plugin wrapping Express/Fastify/Hono/Koa/tRPC AST checks, Z3 QF_S guard synthesis, and Bayleaf verification.
+import { emptyVerifyOutput, inScope, makePluginComposeOpts, readAuthFunctions } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { hasHttpImportCue, type HttpAstObligation } from "./extract"
 import type { HttpGuardObligation } from "./guards"
 
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 const isHttpFile = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasHttpImportCue(f.code)
 
 export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
@@ -11,6 +11,7 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "http/double-response",
     pack: "framework/http",
     category: "correctness",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -21,6 +22,7 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "http/unauthenticated-mutation",
     pack: "framework/http",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
@@ -31,6 +33,7 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "http/ssrf-url-bypass",
     pack: "framework/http",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "smt", "bayleaf"],
@@ -41,6 +44,7 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     id: "http/path-traversal-bypass",
     pack: "framework/http",
     category: "security",
+    preset: "recommended",
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "smt", "bayleaf"],
@@ -50,15 +54,6 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
 ]
 
 const hasHttpCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isHttpFile(f, ctx.onlyFiles))
-
-const EMPTY_OUTPUT = (): FrameworkVerifyOutput => ({ findings: [], proved: [], coveredRuleIds: new Set<string>(), trustBoundary: [] })
-
-const makeComposeOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./compose").HttpComposeOptions => ({
-  cache,
-  ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  ...(ctx.bayleafBackend !== undefined ? { backend: ctx.bayleafBackend } : {}),
-  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-})
 
 const makeGuardOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./guards").HttpGuardOptions => ({
   cache,
@@ -79,7 +74,8 @@ const extractFileObligations = async (
     import("./guards"),
   ])
   const sf = f.sourceFile ?? getCachedAst(ts, ctx.astCache, f.path, f.code)
-  const astObs = extractHttpAstObligations(ts, sf, f.path)
+  const authFunctions = readAuthFunctions(ctx)
+  const astObs = extractHttpAstObligations(ts, sf, f.path, authFunctions !== undefined ? { authFunctions } : undefined)
   const guardObs = await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache))
   return [...astObs, ...guardObs]
 }
@@ -91,13 +87,13 @@ const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined) return EMPTY_OUTPUT()
+  if (ts === undefined) return emptyVerifyOutput()
   const cache = ctx.cache ?? createVcCache()
   const targets = ctx.codeFiles.filter((f) => isHttpFile(f, ctx.onlyFiles))
   const perFile = await Promise.all(targets.map((f) => extractFileObligations(ts, f, ctx, cache)))
   const obligations = perFile.flat()
-  if (obligations.length === 0) return EMPTY_OUTPUT()
-  const batch = await verifyHttpObligationsWithBayleaf(obligations, makeComposeOpts(ctx, cache))
+  if (obligations.length === 0) return emptyVerifyOutput()
+  const batch = await verifyHttpObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, cache))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

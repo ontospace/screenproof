@@ -1,14 +1,15 @@
 // Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
 import type { Statechart } from "../statechart/types"
 import { verifyStatechart } from "../statechart/verify"
 import type { SharedAstCache } from "./ast-utils"
+import { loadTypeScript } from "./ast-utils"
 import { createVcCache, resolveDefaultVcCacheDir, type VcCache } from "./cache"
 import { proveUiMachineSource } from "./core"
 import { checkLemmaScriptSubset, isTautologicalInvariantSource } from "./harness"
@@ -164,6 +165,61 @@ export const verifyMachineFile = (modulePath: string, options: { readonly cacheD
   }
 }
 
+const SKIP_PARSE_DIRS = new Set(["node_modules", "dist", ".git", ".screenproof-cache", ".cache", ".next", "build", "out", "coverage", ".turbo"])
+const TS_PARSE_EXT_RE = /\.[cm]?[jt]sx?$/
+
+const collectTsFiles = (root: string, dir: string, out: string[]): void => {
+  let entries: import("node:fs").Dirent[]
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (!SKIP_PARSE_DIRS.has(entry.name)) collectTsFiles(root, join(dir, entry.name), out)
+    } else if (entry.isFile() && TS_PARSE_EXT_RE.test(entry.name)) {
+      out.push(join(dir, entry.name))
+    }
+  }
+}
+
+const checkParseDiagnostics = async (dir: string, explicitMachines: readonly string[] | undefined, findings: ReceiptFinding[]): Promise<boolean> => {
+  const ts = await loadTypeScript()
+  if (ts === undefined) return false
+  const files: string[] = []
+  if (existsSync(dir)) collectTsFiles(dir, dir, files)
+  for (const m of explicitMachines ?? []) {
+    const abs = resolve(dir, m)
+    if (!files.includes(abs) && existsSync(abs)) files.push(abs)
+  }
+  let foundError = false
+  for (const abs of files) {
+    let source: string
+    try {
+      source = readFileSync(abs, "utf8")
+    } catch {
+      continue
+    }
+    const kind = abs.endsWith(".tsx") || abs.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(abs, source, ts.ScriptTarget.ES2024, true, kind)
+    const parseDiags = (sf as { readonly parseDiagnostics?: readonly import("typescript").DiagnosticWithLocation[] }).parseDiagnostics ?? []
+    if (parseDiags.length === 0) continue
+    foundError = true
+    const first = parseDiags[0]!
+    const line = sf.getLineAndCharacterOfPosition(first.start ?? 0).line + 1
+    const rel = relative(dir, abs) || abs
+    findings.push({
+      severity: "inconclusive",
+      code: "core/parse-error",
+      location: `${rel}:${line}`,
+      message: ts.flattenDiagnosticMessageText(first.messageText, " "),
+      level: "ast-pattern",
+    })
+  }
+  return foundError
+}
+
 /** Run statechart verification, JSX static audit, and UI machine checks to emit one `VerificationReceipt`. */
 export const verifyProject = async (options: VerifyProjectOptions): Promise<{ receipt: VerificationReceipt; inconclusive: boolean }> => {
   const dir = resolve(options.dir)
@@ -194,7 +250,7 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
       proved.push({
         subject: `statechart:${options.statechart.id}`,
         property: "Reachability, dead-end freedom, action completeness, and error recovery",
-        level: "oracle-checked",
+        level: "model-checked",
         detail: `${report.reachableNodes.length} reachable state(s).`,
       })
     }
@@ -203,20 +259,30 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
     }
   }
 
+  if (await checkParseDiagnostics(dir, options.machines, findings)) {
+    inconclusive = true
+  }
+
   const astCache = options.astCache ?? options.jsx?.astCache
   const jsxReport = await auditJsxDirectory(dir, astCache !== undefined ? { ...options.jsx, astCache } : options.jsx)
-  if (jsxReport.ok && jsxReport.filesScanned > 0) {
+  if (jsxReport.ok && jsxReport.filesScanned > 0 && !inconclusive) {
     proved.push({
       subject: "jsx-audit",
       property: "Native interactive controls, no dangerous HTML/JS URLs, import reachability",
-      level: "oracle-checked",
+      level: "ast-pattern",
       detail: `${jsxReport.filesScanned} file(s) scanned.`,
     })
   }
   for (const issue of jsxReport.issues) {
     const severity = options.strict === true && issue.severity === "warning" ? "error" : issue.severity
     const location = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
-    findings.push({ severity, code: issue.code, location, message: issue.message })
+    findings.push({
+      severity,
+      code: issue.code,
+      location,
+      message: issue.message,
+      ...(issue.level !== undefined ? { level: issue.level } : {}),
+    })
   }
 
   const machineCache = options.cache ?? (cacheDir !== undefined ? createVcCache({ diskDir: cacheDir }) : undefined)

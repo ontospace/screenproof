@@ -79,8 +79,11 @@ const bfsShortestPath = (initial: string, goal: string, transitions: readonly Co
   }
   const visited = new Set<string>([initial])
   const queue: { state: string; path: string[] }[] = [{ state: initial, path: [initial] }]
-  while (queue.length > 0) {
-    const cur = queue.shift()!
+  let head = 0
+  while (head < queue.length) {
+    const cur = queue[head]
+    head += 1
+    if (cur === undefined) break
     for (const edge of adj.get(cur.state) ?? []) {
       if (visited.has(edge.to)) continue
       const nextPath = [...cur.path, `${edge.action}->${edge.to}`]
@@ -143,47 +146,54 @@ export const checkDarkPatterns = (
     const negArea = pp.negative.width * pp.negative.height
     const minFactor = 1 - tol
 
-    const constraints: LinearConstraint[] = [
-      linearConstraint(`${pp.name}_area_parity`, lConst(negArea), ">=", lScale(minFactor, lConst(posArea)), "Reject/Cancel area parity"),
-      linearConstraint(`${pp.name}_font_parity`, lConst(pp.negative.fontSizePx), ">=", lScale(minFactor, lConst(pp.positive.fontSizePx)), "Reject/Cancel font-size parity"),
-      linearConstraint(
-        `${pp.name}_contrast_parity`,
-        lConst(pp.negative.contrastRatio),
-        ">=",
-        lScale(minFactor, lConst(pp.positive.contrastRatio)),
-        "Reject/Cancel contrast parity"
-      ),
-    ]
+    const minPct = (minFactor * 100).toFixed(0)
+    const parityChecks = [
+      {
+        id: `${pp.name}_area_parity`,
+        ruleId: "screenproof/compliance-prominence-area",
+        label: "area",
+        unit: "",
+        description: "Reject/Cancel area parity",
+        neg: negArea,
+        pos: posArea,
+      },
+      {
+        id: `${pp.name}_font_parity`,
+        ruleId: "screenproof/compliance-prominence-font",
+        label: "font size",
+        unit: "px",
+        description: "Reject/Cancel font-size parity",
+        neg: pp.negative.fontSizePx,
+        pos: pp.positive.fontSizePx,
+      },
+      {
+        id: `${pp.name}_contrast_parity`,
+        ruleId: "screenproof/compliance-prominence-contrast",
+        label: "contrast",
+        unit: ":1",
+        description: "Reject/Cancel contrast parity",
+        neg: pp.negative.contrastRatio,
+        pos: pp.positive.contrastRatio,
+      },
+    ] as const
+
+    const constraints: LinearConstraint[] = parityChecks.map((check) =>
+      linearConstraint(check.id, lConst(check.neg), ">=", lScale(minFactor, lConst(check.pos)), check.description)
+    )
     prominenceSpec = { name: `prominence_${pp.name}`, logic: "QF_LRA", variables: [], constraints }
     prominenceSmt2 = emitLayoutSmt2(prominenceSpec)
     prominenceDafny = emitLayoutDafny(prominenceSpec)
 
-    if (negArea < posArea * minFactor) {
-      diagnostics.push({
-        ruleId: "screenproof/compliance-prominence-area",
-        severity: "error",
-        location: pp.name,
-        message: `Negative CTA area (${negArea}) is below ${(minFactor * 100).toFixed(0)}% of positive CTA area (${posArea}).`,
-        proofLevel: "interval-proved",
-      })
-    }
-    if (pp.negative.fontSizePx < pp.positive.fontSizePx * minFactor) {
-      diagnostics.push({
-        ruleId: "screenproof/compliance-prominence-font",
-        severity: "error",
-        location: pp.name,
-        message: `Negative CTA font size (${pp.negative.fontSizePx}px) is below ${(minFactor * 100).toFixed(0)}% of positive CTA (${pp.positive.fontSizePx}px).`,
-        proofLevel: "interval-proved",
-      })
-    }
-    if (pp.negative.contrastRatio < pp.positive.contrastRatio * minFactor) {
-      diagnostics.push({
-        ruleId: "screenproof/compliance-prominence-contrast",
-        severity: "error",
-        location: pp.name,
-        message: `Negative CTA contrast (${pp.negative.contrastRatio}:1) is below ${(minFactor * 100).toFixed(0)}% of positive CTA (${pp.positive.contrastRatio}:1).`,
-        proofLevel: "interval-proved",
-      })
+    for (const check of parityChecks) {
+      if (check.neg < check.pos * minFactor) {
+        diagnostics.push({
+          ruleId: check.ruleId,
+          severity: "error",
+          location: pp.name,
+          message: `Negative CTA ${check.label} (${check.neg}${check.unit}) is below ${minPct}% of positive CTA${check.label === "area" ? " area" : ""} (${check.pos}${check.unit}).`,
+          proofLevel: "interval-proved",
+        })
+      }
     }
   }
 

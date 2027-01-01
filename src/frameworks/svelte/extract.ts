@@ -1,5 +1,6 @@
 // AST extractor for Svelte 5 runes obligations across .svelte scripts and .svelte.ts/.js modules.
-import { checkSvelteDerivedCall, checkSvelteRawBlock, isReadIdent, type SvelteCheckUnit } from "./extract-checks"
+import { checkSvelteDerivedCall, checkSvelteRawBlock, collectSvelteCleanupBranches, isReadIdent, type RawWriteOp, type SvelteCheckUnit } from "./extract-checks"
+import { checkSvelteEffectAsync } from "./extract-async"
 import { extractSvelteScripts, isSvelteSfcPath, mapScriptLineToSfc } from "./sfc"
 
 type TS = typeof import("typescript")
@@ -27,11 +28,23 @@ export interface SvelteObligation {
 }
 
 export type SvelteObligationDetail =
-  | { readonly kind: "effect-cycle"; readonly edge: "acyclic" | "direct" | "derived"; readonly hasGuard: boolean }
-  | { readonly kind: "derived-purity"; readonly writesCount: number }
-  | { readonly kind: "async-boundary"; readonly preAwaitReads: number; readonly postAwaitReads: number; readonly postAwaitCleanup: boolean }
-  | { readonly kind: "raw-mutation"; readonly freshRef: boolean }
-  | { readonly kind: "effect-cleanup"; readonly acquiresResource: boolean; readonly returnsCleanup: boolean; readonly cleanupAfterAwait: boolean }
+  | { readonly kind: "effect-cycle"; readonly edge: "acyclic" | "direct" | "derived"; readonly hasGuard: boolean; readonly chain?: readonly string[] }
+  | { readonly kind: "derived-purity"; readonly writesCount: number; readonly branches?: readonly import("../../verify/symbolic-reactive").PurityBranchSpec[] }
+  | {
+      readonly kind: "async-boundary"
+      readonly preAwaitReads: number
+      readonly postAwaitReads: number
+      readonly postAwaitCleanup: boolean
+      readonly branches?: readonly import("../../verify/symbolic-reactive").AsyncBoundaryBranchSpec[]
+    }
+  | { readonly kind: "raw-mutation"; readonly freshRef: boolean; readonly ops?: readonly RawWriteOp[] }
+  | {
+      readonly kind: "effect-cleanup"
+      readonly acquiresResource: boolean
+      readonly returnsCleanup: boolean
+      readonly cleanupAfterAwait: boolean
+      readonly branches?: readonly import("../../verify/symbolic-reactive").CleanupBranchSpec[]
+    }
 
 interface RuneBindings {
   readonly stateVars: Set<string>
@@ -50,12 +63,6 @@ interface EffectWrite {
   readonly name: string
   readonly line: number
   readonly guarded: boolean
-}
-interface AsyncScanResult {
-  awaitLine: number | undefined
-  preAwaitReads: number
-  postAwaitReads: Array<{ readonly name: string; readonly line: number }>
-  postAwaitCleanupLine: number | undefined
 }
 
 const STATE_RUNES = new Set(["$state", "$state.raw", "$state.frozen"])
@@ -87,7 +94,6 @@ const isMutatedBase = (ts: TS, expr: Expr): expr is import("typescript").Propert
   ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)
 const isAsyncFn = (ts: TS, fn: import("typescript").FunctionLikeDeclarationBase): boolean =>
   ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
-const unwrapParens = (ts: TS, expr: Expr): Expr => (ts.isParenthesizedExpression(expr) ? unwrapParens(ts, expr.expression) : expr)
 const getLine = (unit: ExtractUnit, node: N): number => unit.mapLine(unit.sf.getLineAndCharacterOfPosition(node.getStart(unit.sf)).line + 1)
 const hasMember = (names: ReadonlySet<string>, v: string | undefined): v is string => v !== undefined && names.has(v)
 const isReactive = (b: RuneBindings, name: string): boolean => b.stateVars.has(name) || b.derivedDeps.has(name)
@@ -249,9 +255,8 @@ const pushCycleOb = (unit: ExtractUnit, write: EffectWrite, chain: readonly stri
       status: "safe",
       subject: write.name,
       message: `$effect write to "${write.name}" is protected by a converging guard.`,
-      detail: { kind: "effect-cycle", edge, hasGuard: true },
+      detail: { kind: "effect-cycle", edge, hasGuard: true, chain },
     })
-  const dEdge = edge === "derived" ? "DerivedCycle" : "DirectCycle"
   pushOb(unit, {
     ruleId: "svelte/effect-state-cycle",
     file: unit.file,
@@ -259,8 +264,8 @@ const pushCycleOb = (unit: ExtractUnit, write: EffectWrite, chain: readonly stri
     status: "violation",
     subject: write.name,
     message: `$effect reads and writes $state "${write.name}" without a converging guard (${pathText}), risking an infinite reactive flush loop.`,
-    counterexample: `Effect@${effectLine} reads ${pathText} and writes "${write.name}" at line ${write.line} with no guard -> !IsAcyclicFlush(${dEdge}, false).`,
-    detail: { kind: "effect-cycle", edge, hasGuard: false },
+    counterexample: `Effect at line ${effectLine} reads ${pathText} and writes "${write.name}" at line ${write.line} with no guard, re-triggering the flush loop indefinitely.`,
+    detail: { kind: "effect-cycle", edge, hasGuard: false, chain },
   })
 }
 const checkEffectCycle = (unit: ExtractUnit, body: N, effectLine: number): void => {
@@ -315,22 +320,17 @@ const hasReturnExpr = (ts: TS, body: N): boolean => {
   return found
 }
 const hasSyncCleanup = (ts: TS, fn: import("typescript").FunctionLikeDeclarationBase): boolean => fn.body !== undefined && !isAsyncFn(ts, fn) && hasReturnExpr(ts, fn.body)
-const pushCleanupViolation = (unit: ExtractUnit, resource: { readonly name: string; readonly line: number }, effectLine: number, isAsync: boolean): void => {
-  const reason = isAsync ? "inside an async $effect (returned Promise is ignored)" : "without returning a teardown function"
-  pushOb(unit, {
-    ruleId: "svelte/effect-missing-cleanup",
-    file: unit.file,
-    line: resource.line,
-    status: "violation",
-    subject: resource.name,
-    message: `$effect acquires "${resource.name}" ${reason}, leaking listeners, timers, or subscriptions across re-runs and unmount.`,
-    counterexample: `Effect@${effectLine} acquires "${resource.name}" at line ${resource.line} -> !CleanupContractSafe(true, ${isAsync}, ${isAsync}).`,
-    detail: { kind: "effect-cleanup", acquiresResource: true, returnsCleanup: isAsync, cleanupAfterAwait: isAsync },
-  })
-}
 const checkEffectCleanup = (unit: ExtractUnit, fn: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void => {
   const resource = fn.body !== undefined ? findResource(unit, fn.body) : undefined
-  if (resource === undefined) return
+  if (resource === undefined || fn.body === undefined) return
+  const isAsync = isAsyncFn(unit.ts, fn)
+  const branches = collectSvelteCleanupBranches(
+    unit.ts,
+    fn.body,
+    isAsync,
+    (n) => findResource(unit, n) !== undefined,
+    (n) => hasReturnExpr(unit.ts, n)
+  )
   if (hasSyncCleanup(unit.ts, fn))
     return pushOb(unit, {
       ruleId: "svelte/effect-missing-cleanup",
@@ -339,105 +339,36 @@ const checkEffectCleanup = (unit: ExtractUnit, fn: import("typescript").Function
       status: "safe",
       subject: resource.name,
       message: `$effect acquires "${resource.name}" and returns a synchronous teardown.`,
-      detail: { kind: "effect-cleanup", acquiresResource: true, returnsCleanup: true, cleanupAfterAwait: false },
+      detail: { kind: "effect-cleanup", acquiresResource: true, returnsCleanup: true, cleanupAfterAwait: false, branches },
     })
-  pushCleanupViolation(unit, resource, effectLine, isAsyncFn(unit.ts, fn))
-}
-
-const recordAsyncRead = (unit: ExtractUnit, name: string, node: N, state: AsyncScanResult): void => {
-  if (state.awaitLine === undefined) state.preAwaitReads += 1
-  else state.postAwaitReads.push({ name, line: getLine(unit, node) })
-}
-const maybeRecordAsyncIdent = (unit: ExtractUnit, node: N, state: AsyncScanResult): void => {
-  if (isReadIdent(unit.ts, node) && isReactive(unit.bindings, node.text)) recordAsyncRead(unit, node.text, node, state)
-}
-const scanAsyncExpr = (unit: ExtractUnit, node: N, state: AsyncScanResult): void => {
-  if (isUntrack(unit.ts, node) || isFn(unit.ts, node)) return
-  if (unit.ts.isAwaitExpression(node)) {
-    scanAsyncExpr(unit, node.expression, state)
-    state.awaitLine ??= getLine(unit, node)
-    return
-  }
-  maybeRecordAsyncIdent(unit, node, state)
-  unit.ts.forEachChild(node, (child) => scanAsyncExpr(unit, child, state))
-}
-const isPostAwaitReturn = (ts: TS, node: N, state: AsyncScanResult): boolean => ts.isReturnStatement(node) && node.expression !== undefined && state.awaitLine !== undefined
-const scanAsyncBody = (unit: ExtractUnit, body: N): AsyncScanResult => {
-  const state: AsyncScanResult = { awaitLine: undefined, preAwaitReads: 0, postAwaitReads: [], postAwaitCleanupLine: undefined }
-  const visit = (node: N): void => {
-    if (isFn(unit.ts, node)) return
-    if (isPostAwaitReturn(unit.ts, node, state)) {
-      state.postAwaitCleanupLine = getLine(unit, node)
-      return
-    }
-    if (unit.ts.isBlock(node)) {
-      node.statements.forEach(visit)
-      return
-    }
-    scanAsyncExpr(unit, node, state)
-  }
-  visit(body)
-  return state
-}
-const asAsyncIife = (ts: TS, node: N): FnNode | undefined => {
-  if (!ts.isCallExpression(node)) return undefined
-  const callee = unwrapParens(ts, node.expression)
-  return isFn(ts, callee) && isAsyncFn(ts, callee) ? callee : undefined
-}
-const findAsyncIifes = (ts: TS, body: N): FnNode[] => {
-  const out: FnNode[] = []
-  const visit = (node: N): void => {
-    const iife = asAsyncIife(ts, node)
-    if (iife !== undefined) {
-      out.push(iife)
-      return
-    }
-    if (isFn(ts, node)) return
-    ts.forEachChild(node, visit)
-  }
-  visit(body)
-  return out
-}
-const asyncViolationMeta = (scan: AsyncScanResult, awaitLine: number): { readonly line: number; readonly kindMsg: string } => {
-  const postRead = scan.postAwaitReads[0]
-  return { line: postRead?.line ?? scan.postAwaitCleanupLine ?? awaitLine, kindMsg: postRead !== undefined ? `reads "${postRead.name}"` : "registers a cleanup return" }
-}
-const pushAsyncViolation = (unit: ExtractUnit, scan: AsyncScanResult, effectLine: number, awaitLine: number): void => {
-  const postCleanup = scan.postAwaitCleanupLine !== undefined
-  const meta = asyncViolationMeta(scan, awaitLine)
+  const reason = isAsync ? "inside an async $effect (returned Promise is ignored)" : "without returning a teardown function"
   pushOb(unit, {
-    ruleId: "svelte/effect-async-tracking-loss",
+    ruleId: "svelte/effect-missing-cleanup",
     file: unit.file,
-    line: meta.line,
+    line: resource.line,
     status: "violation",
-    subject: scan.postAwaitReads[0]?.name ?? `$effect@${effectLine}`,
-    message: `$effect ${meta.kindMsg} after await (line ${awaitLine}), where Svelte 5 no longer tracks dependencies or teardown.`,
-    counterexample: `await at line ${awaitLine} exits SyncPreAwait -> ${meta.kindMsg} at line ${meta.line} -> !AsyncBoundarySafe(${scan.preAwaitReads}, ${scan.postAwaitReads.length}, ${postCleanup}).`,
-    detail: { kind: "async-boundary", preAwaitReads: scan.preAwaitReads, postAwaitReads: scan.postAwaitReads.length, postAwaitCleanup: postCleanup },
+    subject: resource.name,
+    message: `$effect acquires "${resource.name}" ${reason}, leaking listeners, timers, or subscriptions across re-runs and unmount.`,
+    counterexample: `Effect at line ${effectLine} acquires "${resource.name}" at line ${resource.line} ${reason}, leaking it on re-run and unmount.`,
+    detail: { kind: "effect-cleanup", acquiresResource: true, returnsCleanup: isAsync, cleanupAfterAwait: isAsync, branches },
   })
 }
-const reportAsyncScan = (unit: ExtractUnit, scan: AsyncScanResult, effectLine: number): void => {
-  if (scan.awaitLine === undefined) return
-  if (scan.postAwaitReads.length === 0 && scan.postAwaitCleanupLine === undefined)
-    return pushOb(unit, {
-      ruleId: "svelte/effect-async-tracking-loss",
+
+const checkEffectAsync = (unit: ExtractUnit, fn: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void =>
+  checkSvelteEffectAsync(
+    {
       file: unit.file,
-      line: scan.awaitLine,
-      status: "safe",
-      subject: `$effect@${effectLine}`,
-      message: "All rune reads in async $effect occur before await.",
-      detail: { kind: "async-boundary", preAwaitReads: scan.preAwaitReads, postAwaitReads: 0, postAwaitCleanup: false },
-    })
-  pushAsyncViolation(unit, scan, effectLine, scan.awaitLine)
-}
-const scanAsyncTarget = (unit: ExtractUnit, target: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void => {
-  if (target.body !== undefined) reportAsyncScan(unit, scanAsyncBody(unit, target.body), effectLine)
-}
-const checkEffectAsync = (unit: ExtractUnit, fn: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void => {
-  if (fn.body === undefined) return
-  const targets = isAsyncFn(unit.ts, fn) ? [fn] : findAsyncIifes(unit.ts, fn.body)
-  for (const target of targets) scanAsyncTarget(unit, target, effectLine)
-}
+      ts: unit.ts,
+      getLine: (node) => getLine(unit, node),
+      isFn,
+      isAsyncFn,
+      isUntrack,
+      isReactive: (name) => isReactive(unit.bindings, name),
+      pushOb: (ob) => pushOb(unit, ob),
+    },
+    fn,
+    effectLine
+  )
 
 const toCheckUnit = (unit: ExtractUnit): SvelteCheckUnit => ({
   file: unit.file,

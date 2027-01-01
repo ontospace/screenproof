@@ -5,6 +5,11 @@ import type { BrowserPageLike } from "./geometry-oracle"
 export { CdpError, type CapturedResponseHeaders, type CdpClientOptions, type CdpEventMessage } from "./cdp-types"
 
 const MAX_CAPTURED_RESPONSES = 500
+const DEFAULT_COMMAND_TIMEOUT_MS = 15_000
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+const DEFAULT_NAV_TIMEOUT_MS = 15_000
+const CLOSE_GRACE_MS = 500
+const MOBILE_VIEWPORT_MAX_WIDTH = 480
 
 interface RawCdpEnvelope {
   readonly id?: number
@@ -56,8 +61,8 @@ export class CdpClient {
 
   /** Open a CDP WebSocket connection to the given `ws://` or `wss://` endpoint. */
   static readonly connect = async (wsUrl: string, options: CdpClientOptions = {}): Promise<CdpClient> => {
-    const timeoutMs = options.timeoutMs ?? 15_000
-    const connectTimeoutMs = options.connectTimeoutMs ?? 10_000
+    const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     if (typeof WebSocket !== "function") {
       throw new CdpError("Global WebSocket is unavailable; Node >= 22.5 or Bun >= 1.4 is required.")
     }
@@ -189,7 +194,7 @@ export class CdpClient {
     this.rejectAll(new CdpError("CDP client closed by caller."))
     if (this.ws.readyState >= WebSocket.CLOSING) return
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 500)
+      const timer = setTimeout(resolve, CLOSE_GRACE_MS)
       if (typeof timer.unref === "function") timer.unref()
       this.ws.addEventListener(
         "close",
@@ -348,41 +353,41 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
     return isRecord(res.result) ? (res.result.value as T) : (undefined as T)
   }
 
-  const navigate = async (targetUrl: string, timeoutMs = 15_000): Promise<void> => {
-    const startSeq = navSeq
+  const waitForLoadAfter = async <T>(timeoutMs: number, action: () => Promise<T>): Promise<T | undefined> => {
     const ac = new AbortController()
     const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs, ac.signal)
     loadPromise.catch(() => undefined)
     try {
-      const navRes = await send("Page.navigate", { url: targetUrl })
-      if (typeof navRes.errorText === "string" && navRes.errorText.length > 0) {
+      const result = await action()
+      if (result === undefined) {
         ac.abort()
-        throw new CdpError(`Navigation to "${targetUrl}" failed: ${navRes.errorText}`, { method: "Page.navigate" })
-      }
-      if (navRes.loaderId === undefined) {
-        ac.abort()
-        if (navSeq === startSeq) currentUrl = targetUrl
-        return
+        return undefined
       }
       await loadPromise
-      if (navSeq === startSeq) currentUrl = targetUrl
+      return result
     } catch (error) {
       ac.abort()
       throw error
     }
   }
 
-  const reload = async (timeoutMs = 15_000): Promise<void> => {
-    const ac = new AbortController()
-    const loadPromise = client.waitForEvent("Page.loadEventFired", (ev) => ev.sessionId === sessionId, timeoutMs, ac.signal)
-    loadPromise.catch(() => undefined)
-    try {
+  const navigate = async (targetUrl: string, timeoutMs = DEFAULT_NAV_TIMEOUT_MS): Promise<void> => {
+    const startSeq = navSeq
+    await waitForLoadAfter(timeoutMs, async () => {
+      const navRes = await send("Page.navigate", { url: targetUrl })
+      if (typeof navRes.errorText === "string" && navRes.errorText.length > 0) {
+        throw new CdpError(`Navigation to "${targetUrl}" failed: ${navRes.errorText}`, { method: "Page.navigate" })
+      }
+      return navRes.loaderId === undefined ? undefined : true
+    })
+    if (navSeq === startSeq) currentUrl = targetUrl
+  }
+
+  const reload = async (timeoutMs = DEFAULT_NAV_TIMEOUT_MS): Promise<void> => {
+    await waitForLoadAfter(timeoutMs, async () => {
       await send("Page.reload", { ignoreCache: true })
-      await loadPromise
-    } catch (error) {
-      ac.abort()
-      throw error
-    }
+      return true
+    })
   }
 
   const click = async (selector: string): Promise<void> => {
@@ -405,7 +410,7 @@ export const createCdpPage = (client: CdpClient, sessionId: string): CdpPage => 
         setTimeout(resolve, ms)
       }),
     setViewport: async (width, height, deviceScaleFactor = 1) => {
-      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile: width <= 480 })
+      await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile: width <= MOBILE_VIEWPORT_MAX_WIDTH })
     },
     screenshotPngBase64: async () => {
       const res = await send("Page.captureScreenshot", { format: "png" })

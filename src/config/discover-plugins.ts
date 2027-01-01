@@ -20,19 +20,23 @@ export interface DiscoveredPluginsResult {
   readonly warnings: readonly string[]
 }
 
+const MAX_PARENT_SEARCH_DEPTH = 32
+const EXPORT_KEYS = ["import", "default", "module"] as const
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 
 const isScreenproofPlugin = (v: unknown): v is ScreenproofPlugin => isRecord(v) && typeof v.name === "string" && typeof v.version === "string" && Array.isArray(v.rules)
 
-const isValidPhase = (phase: unknown): boolean => phase === "deep" || phase === "extract"
-
-const hasFrameworkMeta = (v: Record<string, unknown>): boolean => typeof v.id === "string" && typeof v.displayName === "string" && isValidPhase(v.phase)
-
-const hasFrameworkCollections = (v: Record<string, unknown>): boolean => Array.isArray(v.packages) && Array.isArray(v.kernels) && Array.isArray(v.rules)
-
-const hasFrameworkFns = (v: Record<string, unknown>): boolean => typeof v.cue === "function" && typeof v.verify === "function"
-
-const isFrameworkPlugin = (v: unknown): v is FrameworkPlugin => isRecord(v) && hasFrameworkMeta(v) && hasFrameworkCollections(v) && hasFrameworkFns(v)
+const isFrameworkPlugin = (v: unknown): v is FrameworkPlugin =>
+  isRecord(v) &&
+  typeof v.id === "string" &&
+  typeof v.displayName === "string" &&
+  (v.phase === "deep" || v.phase === "extract") &&
+  Array.isArray(v.packages) &&
+  Array.isArray(v.kernels) &&
+  Array.isArray(v.rules) &&
+  typeof v.cue === "function" &&
+  typeof v.verify === "function"
 
 const readJsonObject = (filePath: string): Record<string, unknown> | undefined => {
   try {
@@ -64,7 +68,7 @@ const readDepPkgAt = (dir: string, depName: string): { readonly pkgDir: string; 
 
 const findDependencyPackageJson = (startDir: string, depName: string): { readonly pkgDir: string; readonly pkg: Record<string, unknown> } | undefined => {
   let dir = resolve(startDir)
-  for (let depth = 0; depth < 32; depth += 1) {
+  for (let depth = 0; depth < MAX_PARENT_SEARCH_DEPTH; depth += 1) {
     const hit = readDepPkgAt(dir, depName)
     if (hit !== undefined) return hit
     const parent = dirname(dir)
@@ -73,8 +77,6 @@ const findDependencyPackageJson = (startDir: string, depName: string): { readonl
   }
   return undefined
 }
-
-const EXPORT_KEYS = ["import", "default", "module"] as const
 
 const pickExportTarget = (entry: unknown): string | undefined => {
   if (typeof entry === "string") return entry
@@ -119,35 +121,17 @@ const resolveSafeEntry = (pkgDir: string, depName: string, rawEntry: string, war
   return checkRealInsideRoot(pkgDir, candidate, depName, rawEntry, warnings)
 }
 
-const isNonNullish = (v: unknown): boolean => v !== undefined && v !== null
-
 const collectExportsFromModule = (mod: Record<string, unknown>): readonly unknown[] => {
   const seen = new Set<unknown>()
   const out: unknown[] = []
   const push = (val: unknown): void => {
-    if (!isNonNullish(val) || seen.has(val)) return
+    if (val === undefined || val === null || seen.has(val)) return
     seen.add(val)
     out.push(val)
   }
   push(mod.default)
   for (const val of Object.values(mod)) push(val)
   return out
-}
-
-const classifyKind = (isPlugin: boolean, isFramework: boolean): DiscoveredPluginEntry["kind"] => {
-  if (isPlugin && isFramework) return "both"
-  return isPlugin ? "plugin" : "framework-plugin"
-}
-
-const entryExtras = (val: unknown, isPlugin: boolean, isFramework: boolean): { readonly pluginName?: string; readonly frameworkPluginId?: string } => ({
-  ...(isPlugin ? { pluginName: (val as ScreenproofPlugin).name } : {}),
-  ...(isFramework ? { frameworkPluginId: (val as FrameworkPlugin).id } : {}),
-})
-
-const pushPluginEntry = (val: unknown, depName: string, entryPath: string, isPlugin: boolean, isFramework: boolean, discovered: DiscoveredPluginEntry[]): void => {
-  if (isPlugin || isFramework) {
-    discovered.push({ packageName: depName, entryPath, kind: classifyKind(isPlugin, isFramework), ...entryExtras(val, isPlugin, isFramework) })
-  }
 }
 
 const recordCandidateExport = (
@@ -160,13 +144,16 @@ const recordCandidateExport = (
 ): void => {
   const isPlugin = isScreenproofPlugin(val)
   const isFramework = isFrameworkPlugin(val)
+  if (!isPlugin && !isFramework) return
   if (isPlugin) plugins.push(val)
   if (isFramework) frameworkPlugins.push(val)
-  pushPluginEntry(val, depName, entryPath, isPlugin, isFramework, discovered)
-}
-
-const warnIfEmptyExports = (depName: string, rawEntry: string, before: number, after: number, warnings: string[]): void => {
-  if (after === before) warnings.push(`Plugin "${depName}" (${rawEntry}) exported no valid ScreenproofPlugin or FrameworkPlugin.`)
+  discovered.push({
+    packageName: depName,
+    entryPath,
+    kind: isPlugin && isFramework ? "both" : isPlugin ? "plugin" : "framework-plugin",
+    ...(isPlugin ? { pluginName: val.name } : {}),
+    ...(isFramework ? { frameworkPluginId: val.id } : {}),
+  })
 }
 
 const importPluginExports = async (
@@ -182,36 +169,10 @@ const importPluginExports = async (
     const mod = (await import(pathToFileURL(entryPath).href)) as Record<string, unknown>
     const before = discovered.length
     for (const val of collectExportsFromModule(mod)) recordCandidateExport(val, depName, entryPath, plugins, frameworkPlugins, discovered)
-    warnIfEmptyExports(depName, rawEntry, before, discovered.length, warnings)
+    if (discovered.length === before) warnings.push(`Plugin "${depName}" (${rawEntry}) exported no valid ScreenproofPlugin or FrameworkPlugin.`)
   } catch (err) {
     warnings.push(`Plugin "${depName}" failed to load: ${err instanceof Error ? err.message : String(err)}`)
   }
-}
-
-const tryLoadEntry = async (
-  found: { readonly pkgDir: string; readonly pkg: Record<string, unknown> },
-  depName: string,
-  plugins: ScreenproofPlugin[],
-  frameworkPlugins: FrameworkPlugin[],
-  discovered: DiscoveredPluginEntry[],
-  warnings: string[]
-): Promise<void> => {
-  const rawEntry = extractScreenproofEntry(found.pkg)
-  if (rawEntry === undefined) return
-  const entryPath = resolveSafeEntry(found.pkgDir, depName, rawEntry, warnings)
-  if (entryPath !== undefined) await importPluginExports(depName, rawEntry, entryPath, plugins, frameworkPlugins, discovered, warnings)
-}
-
-const loadDependencyPlugin = async (
-  rootDir: string,
-  depName: string,
-  plugins: ScreenproofPlugin[],
-  frameworkPlugins: FrameworkPlugin[],
-  discovered: DiscoveredPluginEntry[],
-  warnings: string[]
-): Promise<void> => {
-  const found = findDependencyPackageJson(rootDir, depName)
-  if (found !== undefined) await tryLoadEntry(found, depName, plugins, frameworkPlugins, discovered, warnings)
 }
 
 const emptyResult = (warnings: readonly string[] = []): DiscoveredPluginsResult => ({
@@ -226,7 +187,14 @@ const discoverFromPkg = async (rootDir: string, pkg: Record<string, unknown>): P
   const frameworkPlugins: FrameworkPlugin[] = []
   const discovered: DiscoveredPluginEntry[] = []
   const warnings: string[] = []
-  for (const depName of collectDepNames(pkg)) await loadDependencyPlugin(rootDir, depName, plugins, frameworkPlugins, discovered, warnings)
+  for (const depName of collectDepNames(pkg)) {
+    const found = findDependencyPackageJson(rootDir, depName)
+    if (found === undefined) continue
+    const rawEntry = extractScreenproofEntry(found.pkg)
+    if (rawEntry === undefined) continue
+    const entryPath = resolveSafeEntry(found.pkgDir, depName, rawEntry, warnings)
+    if (entryPath !== undefined) await importPluginExports(depName, rawEntry, entryPath, plugins, frameworkPlugins, discovered, warnings)
+  }
   return { plugins, frameworkPlugins, discovered, warnings }
 }
 

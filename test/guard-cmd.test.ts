@@ -39,7 +39,7 @@ describe("screenproof guard generator", () => {
       expect(logRes.files[0]!.code).toContain("console.warn")
 
       writeFileSync(gen.outputPath, gen.code, "utf8")
-      expect(readFileSync(gen.outputPath, "utf8")).toContain("export const divide")
+      expect(readFileSync(gen.outputPath, "utf8")).toContain("export function divide")
 
       const cli = Bun.spawnSync([process.execPath, "src/bin/screenproof.ts", "guard", srcPath, "--out", join(dir, "cli-out"), "--mode", "log", "--json"], {
         stdout: "pipe",

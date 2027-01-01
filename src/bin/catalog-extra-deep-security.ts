@@ -12,6 +12,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "OAuth callback omits issuer validation (IdP mix-up)",
     "Verify `iss` in the OAuth callback matches the initiated provider before exchanging the code.",
+    "recommended",
   ],
   [
     "deep/security/auth/login-csrf",
@@ -22,6 +23,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "OAuth callback omits or ignores state parameter",
     "Generate a cryptographically random `state`, store per session, and verify exact match on callback.",
+    "recommended",
   ],
   [
     "deep/security/auth/pkce-downgrade",
@@ -32,6 +34,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "OAuth PKCE uses plain method instead of S256",
     'Always set `code_challenge_method: "S256"` with a SHA-256 hash of `code_verifier`.',
+    "recommended",
   ],
   [
     "deep/security/auth/pkce-verifier-leak",
@@ -42,6 +45,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "PKCE code_verifier persisted in insecure storage or URL",
     "Keep `code_verifier` in short-lived session memory or HttpOnly cookie, never in `localStorage` or logs.",
+    "recommended",
   ],
   [
     "deep/security/auth/popup-message-unverified",
@@ -52,6 +56,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Auth popup message handler omits origin/source verification",
     "Verify `event.origin === EXPECTED_ORIGIN && event.source === popup` before accepting auth payloads.",
+    "recommended",
   ],
   [
     "deep/security/auth/popup-postmessage-wildcard",
@@ -62,6 +67,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Auth popup sends credentials with wildcard targetOrigin",
     'Replace `postMessage(payload, "*")` with an explicit trusted origin string.',
+    "recommended",
   ],
   [
     "deep/security/auth/webauthn-challenge-replay",
@@ -72,6 +78,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "WebAuthn challenge is not single-use or invalidated",
     "Delete the server-stored challenge atomically after the first verification attempt.",
+    "recommended",
   ],
   [
     "deep/security/auth/webauthn-missing-origin",
@@ -82,6 +89,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "WebAuthn verification skips clientDataJSON.origin check",
     "Strictly compare `clientData.origin` against the allowlisted app origin.",
+    "recommended",
   ],
   [
     "deep/security/auth/webauthn-missing-rpid",
@@ -92,6 +100,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "WebAuthn verification skips rpIdHash validation",
     "Verify `authenticatorData.rpIdHash` equals SHA-256 of the expected relying party ID.",
+    "recommended",
   ],
   [
     "deep/security/auth/webauthn-missing-uv",
@@ -102,6 +111,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "WebAuthn assertion does not require user verification flag",
     'Require `userVerification: "required"` and check the UV bit for sensitive operations.',
+    "recommended",
   ],
   [
     "deep/security/perm/client-only-guard",
@@ -112,6 +122,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Privileged action guarded only in client UI",
     "Enforce role/tenant authorization inside the server action or API handler.",
+    "recommended",
   ],
   [
     "deep/security/perm/rbac-ui-action-drift",
@@ -122,6 +133,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "UI role check diverges from server action RBAC rule",
     "Share a single role predicate between client visibility gating and server enforcement.",
+    "recommended",
   ],
   [
     "deep/security/rsc/cache-invalidation-mismatch",
@@ -142,6 +154,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Server Component passes secret-bearing object into Client Component",
     'Select explicit public DTO fields before passing props across the `"use client"` boundary.',
+    "recommended",
   ],
   [
     "deep/security/rsc/missing-cache-invalidation",
@@ -162,6 +175,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Cached RSC query lacks tenant ID in cache key",
     "Include the authenticated `tenantId` in the cache key and query filter.",
+    "recommended",
   ],
   [
     "deep/security/rsc/non-idempotent-action",
@@ -182,6 +196,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Server action lacks authentication check",
     'Call `const session = await requireSession()` at the top of every `"use server"` mutation.',
+    "recommended",
   ],
   [
     "deep/security/tenant-purge/stale-async-write",
@@ -192,6 +207,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "In-flight request can write previous tenant data after logout",
     "Abort pending requests and bump a session epoch on sign-out before committing responses.",
+    "recommended",
   ],
   [
     "deep/security/tenant-purge/uncleared-state",
@@ -202,6 +218,7 @@ export const DEEP_SECURITY_EXTRA_SPECS: readonly ExtraSpec[] = [
     ["ast"],
     "Sign-out path leaves cached tenant state uncleared",
     "Clear query caches, localStorage/sessionStorage tenant keys, and in-memory stores on logout.",
+    "recommended",
   ],
   [
     "deep/security/xsleak/frame-count-oracle",

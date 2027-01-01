@@ -3,6 +3,7 @@ import type tsModule from "typescript"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import type { SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
+import type { SmtRunOptions } from "../../smt"
 import { runZ3Smt2 } from "../../smt"
 
 type TsSourceFile = tsModule.SourceFile
@@ -118,12 +119,7 @@ const buildAsyncInterferenceSmt = (site: AsyncWriteSite): string =>
     "(assert (> tenant_b_obs 0))",
     "(check-sat)",
   ].join("\n")
-export const z3OptsFrom = (options: TenantPurgeOptions) =>
-  Object.fromEntries(
-    Object.entries({ logic: "QF_LIA" as const, z3Path: options.z3Path, timeoutMs: options.timeoutMs, cache: options.cache, signal: options.signal }).filter(
-      ([, v]) => v !== undefined
-    )
-  )
+export { buildSecurityZ3Opts } from "./z3-opts"
 const cellFinding = (cell: TenantStateCell, boundaryLabel: string, level: ProofLevel): TenantPurgeFinding => {
   const partial = cell.clearedPartialPaths
   return {
@@ -143,13 +139,7 @@ const cellFinding = (cell: TenantStateCell, boundaryLabel: string, level: ProofL
     ],
   }
 }
-export const evalCell = async (
-  cell: TenantStateCell,
-  boundaryLabel: string,
-  z3Opts: ReturnType<typeof z3OptsFrom>,
-  findings: TenantPurgeFinding[],
-  proved: ReceiptClaim[]
-): Promise<boolean> => {
+export const evalCell = async (cell: TenantStateCell, boundaryLabel: string, z3Opts: SmtRunOptions, findings: TenantPurgeFinding[], proved: ReceiptClaim[]): Promise<boolean> => {
   const smt = await runZ3Smt2(buildCellNonInterferenceSmt(cell), { ...z3Opts, ruleId: "deep-security/tenant-purge" })
   const isSmt = any(smt.status === "sat", smt.status === "unsat")
   const level: ProofLevel = isSmt ? "smt-proved" : "static-ir-proved"
@@ -163,13 +153,7 @@ export const evalCell = async (
     })
   return isSmt
 }
-export const evalAsync = async (
-  site: AsyncWriteSite,
-  boundaryLabel: string,
-  z3Opts: ReturnType<typeof z3OptsFrom>,
-  findings: TenantPurgeFinding[],
-  proved: ReceiptClaim[]
-): Promise<boolean> => {
+export const evalAsync = async (site: AsyncWriteSite, boundaryLabel: string, z3Opts: SmtRunOptions, findings: TenantPurgeFinding[], proved: ReceiptClaim[]): Promise<boolean> => {
   const smt = await runZ3Smt2(buildAsyncInterferenceSmt(site), { ...z3Opts, ruleId: "deep-security/tenant-purge-async" })
   const isSmt = any(smt.status === "sat", smt.status === "unsat")
   const level: ProofLevel = isSmt ? "smt-proved" : "static-ir-proved"
@@ -224,4 +208,36 @@ export const finalizeTenantReport = (
   }))
   const receipt = createReceipt({ target: "tenant-purge", proved, trustBoundary, findings: receiptFindings, ...(proofLevel === "smt-proved" ? { engine: "z3" } : {}) })
   return { ok: findings.length === 0, proofLevel, stateCells, boundaryFunctions: boundaries.map((b) => b.name), asyncWrites, findings, proved, receipts: [receipt], trustBoundary }
+}
+
+const HOOK_SETTER_CALLEES = new Set(["useState", "useReducer", "React.useState", "React.useReducer"])
+
+export const collectHookSetters = (ts: typeof tsModule, sf: tsModule.SourceFile): Set<string> => {
+  const out = new Set<string>()
+  const walk = (n: tsModule.Node): void => {
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isArrayBindingPattern(n.name) &&
+      n.initializer !== undefined &&
+      ts.isCallExpression(n.initializer) &&
+      HOOK_SETTER_CALLEES.has(n.initializer.expression.getText(sf))
+    ) {
+      const s = n.name.elements[1]
+      if (s !== undefined && ts.isBindingElement(s) && ts.isIdentifier(s.name)) out.add(s.name.text)
+    }
+    ts.forEachChild(n, walk)
+  }
+  walk(sf)
+  return out
+}
+
+export const collectLocalDeclaredIds = (ts: typeof tsModule, scope: tsModule.Node): Set<string> => {
+  const out = new Set<string>()
+  const walk = (n: tsModule.Node): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) out.add(n.name.text)
+    if (ts.isParameter(n) && ts.isIdentifier(n.name)) out.add(n.name.text)
+    ts.forEachChild(n, walk)
+  }
+  walk(scope)
+  return out
 }

@@ -94,7 +94,7 @@ export const verifyStorageLensMigration = async <TV1 = Record<string, unknown>, 
         fileName: `${spec.name}.dfy`,
         ruleId: `screenproof/lens/${spec.name}`,
         backend: spec.bayleafBackend ?? "auto",
-        timeoutMs: spec.timeoutMs ?? 10_000,
+        ...(spec.timeoutMs !== undefined ? { timeoutMs: spec.timeoutMs } : {}),
         ...(spec.bayleafPath !== undefined ? { bayleafPath: spec.bayleafPath } : {}),
         ...(spec.z3Path !== undefined ? { z3Path: spec.z3Path } : {}),
       })

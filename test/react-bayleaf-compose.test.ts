@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test"
-import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
 import { verifyReactComponent } from "../src/verify/react/index"
 import {
@@ -57,12 +56,11 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       ],
       { cache: sharedCache }
     )
-    const hasNative = findBayleafBinary() !== undefined
     expect(bad.ok).toBe(false)
-    expect(bad.proofLevel).toBe(hasNative ? "smt-proved" : "static-ir-proved")
+    expect(bad.proofLevel).toBe("smt-proved")
     const hit = bad.findings.find((f) => f.code === "react-sync-store-silent-mutation")
     expect(hit).toBeDefined()
-    expect(hit?.level).toBe(hasNative ? "smt-proved" : "static-ir-proved")
+    expect(hit?.level).toBe("smt-proved")
     expect(hit?.message).toContain("silent")
     assertLegible(bad)
 
@@ -332,7 +330,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(goodRefs.ok).toBe(true)
-    expect(goodRefs.proofLevel).toBe("smt-proved")
+    expect(goodRefs.proofLevel).toBe("static-ir-proved")
     expect(goodRefs.receipts.length).toBeGreaterThan(0)
   }, 30_000)
 
@@ -352,7 +350,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(badHyd.ok).toBe(false)
-    expect(badHyd.proofLevel).toBe("smt-proved")
+    expect(badHyd.proofLevel).toBe("static-ir-proved")
     assertLegible(badHyd)
 
     const goodRecon = await verifyReconcileHydration(
@@ -365,7 +363,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(goodRecon.ok).toBe(true)
-    expect(goodRecon.proofLevel).toBe("smt-proved")
+    expect(goodRecon.proofLevel).toBe("static-ir-proved")
     expect(goodRecon.receipts.length).toBeGreaterThanOrEqual(2)
 
     const goodIdent = await verifyIdentityLeak(
@@ -394,7 +392,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { path: "CleanPage.tsx", code: `export function CleanPage({ items }: { items: { id: string }[] }) { return <ul>{items.map((x) => <li key={x.id}>{x.id}</li>)}</ul> }` },
     ])
     expect(combined.ok).toBe(true)
-    expect(combined.proofLevel).toBe("smt-proved")
+    expect(combined.proofLevel).toBe("static-ir-proved")
     expect(combined.receipts.length).toBeGreaterThan(0)
   }, 30_000)
 

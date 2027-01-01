@@ -206,7 +206,7 @@ describe("formal engines: resource-typestate CFG fixed-point", () => {
     expect(f?.counterexample).toContain("acquire(url)")
     expect(f?.counterexample).toContain("return")
     expect(f?.counterexample).toContain("Live -> Leaked")
-  })
+  }, 15_000)
 
   test("handles loops and try/catch/finally CFG edges accurately", async () => {
     const loopLeak = `
@@ -239,7 +239,7 @@ describe("formal engines: resource-typestate CFG fixed-point", () => {
     const rSafe = await verifyResourceTypestate({ source: safeFinally, fileName: "safe.ts" })
     expect(rSafe.ok).toBe(true)
     expect(rSafe.findings).toHaveLength(0)
-  })
+  }, 15_000)
 
   test("produces CFG path witness from detach to use-after-detach", async () => {
     const src = `

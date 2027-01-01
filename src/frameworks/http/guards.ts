@@ -1,7 +1,16 @@
 // AST extraction and Z3 QF_S witness synthesis for HTTP SSRF URL and path traversal guard bypasses.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import type { SmtRunResult } from "../../verify/smt"
-import { solvePathObs, solveSsrfObs, type HttpGuardObligation, type HttpGuardOptions, type HttpGuardRuleId, type WeakStringGuard } from "./guards-smt"
+import {
+  matchSafeOriginTarget,
+  matchesResolvedBaseDir,
+  solvePathObs,
+  solveSsrfObs,
+  type HttpGuardObligation,
+  type HttpGuardOptions,
+  type HttpGuardRuleId,
+  type WeakStringGuard,
+} from "./guards-smt"
 
 export type { HttpGuardObligation, HttpGuardOptions, HttpGuardRuleId }
 
@@ -11,6 +20,7 @@ interface GuardEnv {
   readonly safeOrigins: Set<string>
   readonly safePaths: Set<string>
   readonly resolvedPaths: Set<string>
+  readonly resolvedBases: Map<string, string>
   readonly weakGuards: Map<string, WeakStringGuard[]>
 }
 
@@ -30,7 +40,15 @@ const any = (xs: readonly boolean[]): boolean => xs.some(Boolean)
 const isStrLit = (ts: TsModule, e: TsNode | undefined): e is import("typescript").StringLiteralLike =>
   e !== undefined ? any([ts.isStringLiteral(e), ts.isNoSubstitutionTemplateLiteral(e)]) : false
 
-const emptyEnv = (): GuardEnv => ({ tainted: new Set(), strConsts: new Map(), safeOrigins: new Set(), safePaths: new Set(), resolvedPaths: new Set(), weakGuards: new Map() })
+const emptyEnv = (): GuardEnv => ({
+  tainted: new Set(),
+  strConsts: new Map(),
+  safeOrigins: new Set(),
+  safePaths: new Set(),
+  resolvedPaths: new Set(),
+  resolvedBases: new Map(),
+  weakGuards: new Map(),
+})
 
 const cloneEnv = (env: GuardEnv): GuardEnv => {
   const weakGuards = new Map<string, WeakStringGuard[]>()
@@ -41,6 +59,7 @@ const cloneEnv = (env: GuardEnv): GuardEnv => {
     safeOrigins: new Set(env.safeOrigins),
     safePaths: new Set(env.safePaths),
     resolvedPaths: new Set(env.resolvedPaths),
+    resolvedBases: new Map(env.resolvedBases),
     weakGuards,
   }
 }
@@ -81,6 +100,14 @@ const isTaintedCall = (ts: TsModule, e: import("typescript").CallExpression, env
 const isTaintedProp = (ts: TsModule, e: import("typescript").PropertyAccessExpression, env: GuardEnv): boolean =>
   any([isReqProp(ts, e), env.tainted.has(rootIdent(ts, e.expression) ?? ""), isTaintedExpr(ts, e.expression, env)])
 
+const isTaintedBinary = (ts: TsModule, e: import("typescript").BinaryExpression, env: GuardEnv): boolean => {
+  const k = e.operatorToken.kind
+  if (k === ts.SyntaxKind.QuestionQuestionToken || k === ts.SyntaxKind.BarBarToken || k === ts.SyntaxKind.PlusToken) {
+    return any([isTaintedExpr(ts, e.left, env), isTaintedExpr(ts, e.right, env)])
+  }
+  return k === ts.SyntaxKind.AmpersandAmpersandToken ? isTaintedExpr(ts, e.right, env) : false
+}
+
 const isTaintedExpr = (ts: TsModule, raw: TsExpression, env: GuardEnv): boolean => {
   const e = unwrapExpr(ts, raw)
   const checks: readonly [boolean, () => boolean][] = [
@@ -91,6 +118,7 @@ const isTaintedExpr = (ts: TsModule, raw: TsExpression, env: GuardEnv): boolean 
       () => any([isReqElem(ts, e as import("typescript").ElementAccessExpression), isTaintedExpr(ts, (e as import("typescript").ElementAccessExpression).expression, env)]),
     ],
     [ts.isCallExpression(e), () => isTaintedCall(ts, e as import("typescript").CallExpression, env)],
+    [ts.isBinaryExpression(e), () => isTaintedBinary(ts, e as import("typescript").BinaryExpression, env)],
     [ts.isTemplateExpression(e), () => (e as import("typescript").TemplateExpression).templateSpans.some((s) => isTaintedExpr(ts, s.expression, env))],
   ]
   const hit = checks.find(([ok]) => ok)
@@ -144,32 +172,16 @@ const sepBaseName = (ts: TsModule, raw: TsExpression): string | undefined => {
   return ts.isBinaryExpression(e) ? e.left.getText() : undefined
 }
 
-const isOriginGuardText = (text: string): boolean => /\.(?:origin|hostname)\b/.test(text)
-
-const checkTargetName = (ts: TsModule, expr: TsExpression): string | undefined => {
-  const e = unwrapExpr(ts, expr)
-  if (ts.isIdentifier(e)) return e.text
-  const isUrlArg = all([isNewUrl(ts, e), isNewUrl(ts, e) && e.arguments?.[0] !== undefined])
-  return isUrlArg ? (e as import("typescript").NewExpression).arguments![0]!.getText() : rootIdent(ts, e)
-}
-
-const addFirstMatch = (set: Set<string>, txt: string): void => {
-  const name = txt.match(/([A-Za-z_$][\w$]*)\.(?:origin|hostname)/)?.[1]
-  if (name !== undefined) set.add(name)
-}
-const recordOriginGuard = (ts: TsModule, cond: TsExpression, env: GuardEnv): void => {
-  const txt = cond.getText()
-  if (!isOriginGuardText(txt)) return
-  addFirstMatch(env.safeOrigins, txt)
-  const l = ts.isBinaryExpression(cond) ? checkTargetName(ts, cond.left) : undefined
-  if (l !== undefined) env.safeOrigins.add(l)
+const recordOriginGuard = (ts: TsModule, cond: TsExpression, invert: boolean, env: GuardEnv): void => {
+  const target = matchSafeOriginTarget(ts, cond, invert)
+  if (target !== undefined) env.safeOrigins.add(target)
 }
 const isNotExpr = (ts: TsModule, e: TsExpression): e is import("typescript").PrefixUnaryExpression =>
   all([ts.isPrefixUnaryExpression(e), ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken])
 const guardKindOf = (method: string, neg: boolean): WeakStringGuard["kind"] => (all([neg, method === "includes"]) ? "notIncludes" : (method as WeakStringGuard["kind"]))
 const recordLitGuard = (recv: string, method: string, lit: string, neg: boolean, env: GuardEnv): void => {
   addWeakGuard(env.weakGuards, recv, { kind: guardKindOf(method, neg), value: lit })
-  if (all([method === "startsWith", lit.endsWith("/"), env.resolvedPaths.has(recv)])) env.safePaths.add(recv)
+  if (!neg && method === "startsWith" && env.resolvedPaths.has(recv) && matchesResolvedBaseDir(recv, lit, env.resolvedBases)) env.safePaths.add(recv)
 }
 const isSafeStartsWithSep = (ts: TsModule, method: string, arg: TsExpression, neg: boolean, env: GuardEnv): boolean =>
   all([method === "startsWith", isSepAppend(ts, arg, env), !neg])
@@ -193,16 +205,19 @@ const isReturnOrThrowBlock = (ts: TsModule, then: import("typescript").Statement
   const last = then.statements[then.statements.length - 1]
   return last !== undefined ? any([ts.isReturnStatement(last), ts.isThrowStatement(last)]) : false
 }
-const isEqCheck = (ts: TsModule, e: TsExpression): boolean =>
-  all([ts.isBinaryExpression(e), ts.isBinaryExpression(e) && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(e.operatorToken.kind)])
 const unwrapNeg = (ts: TsModule, raw: TsExpression): readonly [TsExpression, boolean] => {
-  const e = unwrapExpr(ts, raw)
-  return isNotExpr(ts, e) ? [unwrapExpr(ts, e.operand), true] : [e, false]
+  let cur = unwrapExpr(ts, raw)
+  let neg = false
+  while (isNotExpr(ts, cur)) {
+    neg = !neg
+    cur = unwrapExpr(ts, cur.operand)
+  }
+  return [cur, neg]
 }
 const isStartsWithSepArg = (ts: TsModule, name: string, arg: TsExpression | undefined, env: GuardEnv): boolean =>
   arg !== undefined ? all([name === "startsWith", isSepAppend(ts, arg, env)]) : false
-const recordSepCall = (ts: TsModule, call: import("typescript").CallExpression, env: GuardEnv): void => {
-  if (!ts.isPropertyAccessExpression(call.expression)) return
+const recordSepCall = (ts: TsModule, call: import("typescript").CallExpression, neg: boolean, env: GuardEnv): void => {
+  if (neg || !ts.isPropertyAccessExpression(call.expression)) return
   const arg = call.arguments[0]
   if (!isStartsWithSepArg(ts, call.expression.name.text, arg, env)) return
   const base = sepBaseName(ts, arg!)
@@ -211,11 +226,20 @@ const recordSepCall = (ts: TsModule, call: import("typescript").CallExpression, 
 
 const applyCond = (ts: TsModule, cond: TsExpression, invert: boolean, env: GuardEnv): void => {
   const [inner, wasNot] = unwrapNeg(ts, cond)
-  recordOriginGuard(ts, inner, env)
-  if (all([isEqCheck(ts, inner), isOriginGuardText(inner.getText())])) env.safeOrigins.add("*")
+  const effInv = wasNot ? !invert : invert
+  if (ts.isBinaryExpression(inner)) {
+    const op = inner.operatorToken.kind
+    if ((!effInv && op === ts.SyntaxKind.AmpersandAmpersandToken) || (effInv && op === ts.SyntaxKind.BarBarToken)) {
+      applyCond(ts, inner.left, effInv, env)
+      applyCond(ts, inner.right, effInv, env)
+      return
+    }
+    recordOriginGuard(ts, inner, effInv, env)
+    return
+  }
   if (!ts.isCallExpression(inner)) return
-  recordWeakStrCall(ts, inner, invert ? !wasNot : wasNot, env)
-  recordSepCall(ts, inner, env)
+  recordWeakStrCall(ts, inner, effInv, env)
+  recordSepCall(ts, inner, effInv, env)
 }
 
 const registerNewUrlTaint = (ts: TsModule, name: string, init: TsExpression, env: GuardEnv): void => {
@@ -228,7 +252,11 @@ const registerUrlOrPath = (ts: TsModule, name: string, init: TsExpression, env: 
   const pc = pathCallWithTaint(ts, init, env)
   if (pc === undefined) return
   env.tainted.add(name)
-  if (pathCallKind(ts, pc) === "resolve") env.resolvedPaths.add(name)
+  if (pathCallKind(ts, pc) === "resolve") {
+    env.resolvedPaths.add(name)
+    const baseLit = resolveConstStr(ts, pc.arguments[0], env)
+    if (baseLit !== undefined) env.resolvedBases.set(name, baseLit)
+  }
 }
 
 const registerDecl = (ts: TsModule, name: string, init: TsExpression, env: GuardEnv): void => {
@@ -264,8 +292,7 @@ const calleeTailName = (ts: TsModule, callee: TsExpression): string => {
 const fsSinkArg = (ts: TsModule, call: import("typescript").CallExpression): TsExpression | undefined =>
   FS_SINKS.has(calleeTailName(ts, unwrapExpr(ts, call.expression))) ? call.arguments[0] : undefined
 
-const isSafeOrigin = (exprText: string, base: string | undefined, env: GuardEnv): boolean =>
-  any([env.safeOrigins.has("*"), env.safeOrigins.has(exprText), all([base !== undefined, env.safeOrigins.has(base ?? "")])])
+const isSafeOrigin = (exprText: string, base: string | undefined, env: GuardEnv): boolean => env.safeOrigins.has(exprText) || (base !== undefined && env.safeOrigins.has(base))
 
 const hasEnvKey = (set: ReadonlySet<string>, exprText: string, base: string | undefined): boolean => any([set.has(exprText), base !== undefined ? set.has(base) : false])
 
@@ -400,7 +427,11 @@ const handleIfStmt = async (
   const thenEnv = cloneEnv(env)
   applyCond(ts, stmt.expression, false, thenEnv)
   await walkNodeSinks(ts, sf, filePath, stmt.thenStatement, thenEnv, memo, opts, out)
-  if (stmt.elseStatement !== undefined) await walkNodeSinks(ts, sf, filePath, stmt.elseStatement, env, memo, opts, out)
+  if (stmt.elseStatement !== undefined) {
+    const elseEnv = cloneEnv(env)
+    applyCond(ts, stmt.expression, true, elseEnv)
+    await walkNodeSinks(ts, sf, filePath, stmt.elseStatement, elseEnv, memo, opts, out)
+  }
   if (isReturnOrThrowBlock(ts, stmt.thenStatement)) applyCond(ts, stmt.expression, true, env)
 }
 

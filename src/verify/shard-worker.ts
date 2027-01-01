@@ -45,6 +45,7 @@ export interface ShardWorkerInput {
   readonly runFuzz?: boolean
   readonly maxStates?: number
   readonly maxZones?: number
+  readonly authFunctions?: readonly string[]
   readonly fuzzRuns?: number
   readonly fuzzSeed?: number
   readonly fuzzTwice?: boolean
@@ -93,9 +94,25 @@ const makeSnapshot = (input: ShardWorkerInput): ProjectSnapshot => {
 }
 
 const EMPTY_AUDIT = { findings: [] as ReceiptFinding[], proved: [] as ReceiptClaim[], trustBoundary: [] as TrustBoundaryItem[], coveredRuleIds: new Set<string>() }
-const EMPTY_JSX = { issues: [] as { severity: "error" | "warning"; code: string; file: string; line?: number; message: string }[], filesScanned: 0, ok: true }
+const EMPTY_JSX = {
+  issues: [] as { severity: "error" | "warning"; code: string; file: string; line?: number; level?: "static-ir-proved"; message: string }[],
+  filesScanned: 0,
+  ok: true,
+}
 
-const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
+/** Omit optional object properties when their value is `undefined`. */
+export const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
+
+/** Build an empty `ShardWorkerOutput` skeleton for a given worker kind. */
+export const emptyWorkerOutput = (kind: ShardWorkerInput["kind"]): ShardWorkerOutput => ({
+  kind,
+  findings: [],
+  proved: [],
+  trustBoundary: [],
+  coveredRuleIds: [],
+  jsxFilesScanned: 0,
+  jsxOk: true,
+})
 
 const runWorkerExtract = async (
   project: ProjectSnapshot,
@@ -109,8 +126,10 @@ const runWorkerExtract = async (
     enabledRuleIds: new Set(input.enabledRuleIds),
     astCache,
     ...opt("cache", vcCache),
+    ...opt("timeoutMs", input.timeoutMs),
     ...opt("maxStates", input.maxStates),
     ...opt("maxZones", input.maxZones),
+    ...opt("authFunctions", input.authFunctions),
     ...opt("onlyFiles", onlyFiles),
   })
   return { findings: rep.findings, proved: rep.proved, trustBoundary: rep.trustBoundary, coveredRuleIds: [...rep.coveredRuleIds] }
@@ -143,13 +162,11 @@ const runDeepDedicated = async (
     ...opt("reactTreeGroup", input.reactTreeGroup),
   })
   return {
-    kind: input.kind,
+    ...emptyWorkerOutput(input.kind),
     findings: rep.findings,
     proved: rep.proved,
     trustBoundary: rep.trustBoundary,
     coveredRuleIds: [...rep.coveredRuleIds],
-    jsxFilesScanned: 0,
-    jsxOk: true,
   }
 }
 
@@ -162,7 +179,7 @@ const runExtractDedicated = async (
 ): Promise<ShardWorkerOutput> => {
   const extractResult = await runWorkerExtract(project, input, astCache, vcCache, onlyFiles)
   const fuzzResult = input.runFuzz === true ? await runWorkerFuzz(project, input, onlyFiles) : undefined
-  return { kind: "extract", findings: [], proved: [], trustBoundary: [], coveredRuleIds: [], jsxFilesScanned: 0, jsxOk: true, extractResult, ...opt("fuzzResult", fuzzResult) }
+  return { ...emptyWorkerOutput("extract"), extractResult, ...opt("fuzzResult", fuzzResult) }
 }
 
 const runFuzzDedicated = async (
@@ -172,13 +189,7 @@ const runFuzzDedicated = async (
   _vcCache: ReturnType<typeof createVcCache> | undefined,
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput> => ({
-  kind: "fuzz",
-  findings: [],
-  proved: [],
-  trustBoundary: [],
-  coveredRuleIds: [],
-  jsxFilesScanned: 0,
-  jsxOk: true,
+  ...emptyWorkerOutput("fuzz"),
   fuzzResult: await runWorkerFuzz(project, input, onlyFiles),
 })
 
@@ -225,12 +236,13 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
         : runFormalVerifiers({
             project,
             enabledRuleIds,
-            ...(vcCache !== undefined ? { cache: vcCache } : {}),
+            ...opt("cache", vcCache),
+            ...opt("timeoutMs", input.timeoutMs),
             skipSmt: input.skipSmt,
             ...(input.skipProve === true ? { skipProve: true } : {}),
             astCache,
             passMode: "per-file",
-            ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+            ...opt("onlyFiles", onlyFiles),
           }),
       input.skipSmt || deepEnabledRuleIds.size === 0
         ? Promise.resolve(EMPTY_AUDIT)
@@ -239,9 +251,9 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
             skipSmt: false,
             astCache,
             enabledRuleIds: deepEnabledRuleIds,
-            ...(vcCache !== undefined ? { cache: vcCache } : {}),
-            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-            ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+            ...opt("cache", vcCache),
+            ...opt("timeoutMs", input.timeoutMs),
+            ...opt("onlyFiles", onlyFiles),
           }),
       input.runExtract === true ? runWorkerExtract(project, input, astCache, vcCache, onlyFiles) : Promise.resolve(undefined),
       input.runFuzz === true ? runWorkerFuzz(project, input, onlyFiles) : Promise.resolve(undefined),
@@ -253,6 +265,7 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
       code: issue.code,
       location: issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file,
       message: issue.message,
+      ...(issue.level !== undefined ? { level: issue.level } : {}),
     }))
     const covered = new Set<string>([...formalRep.coveredRuleIds, ...deepRep.coveredRuleIds])
     return {
@@ -263,8 +276,8 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
       coveredRuleIds: [...covered],
       jsxFilesScanned: jsxRep.filesScanned,
       jsxOk: jsxRep.ok,
-      ...(extractResult !== undefined ? { extractResult } : {}),
-      ...(fuzzResult !== undefined ? { fuzzResult } : {}),
+      ...opt("extractResult", extractResult),
+      ...opt("fuzzResult", fuzzResult),
     }
   } finally {
     shutdownSmtPool()
@@ -280,13 +293,7 @@ if (port !== null) {
     },
     (err: unknown) => {
       port.postMessage({
-        kind: input.kind,
-        findings: [],
-        proved: [],
-        trustBoundary: [],
-        coveredRuleIds: [],
-        jsxFilesScanned: 0,
-        jsxOk: true,
+        ...emptyWorkerOutput(input.kind),
         error: err instanceof Error ? err.message : String(err),
       } satisfies ShardWorkerOutput)
     }

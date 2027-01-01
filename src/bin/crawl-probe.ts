@@ -46,6 +46,8 @@ export type CrawlProbeResult =
       readonly trustBoundary: readonly TrustBoundaryItem[]
     }
 
+const DEFAULT_JANK_SAMPLE_MS = 400
+
 /** Return true when `value` is an explicit HTTP or HTTPS URL. */
 export const isValidHttpUrl = (value: string): boolean => /^https?:\/\//.test(value)
 
@@ -173,7 +175,7 @@ export const runCrawlProbe = async (opts: CrawlProbeOptions): Promise<CrawlProbe
     await runBrowserProbe(
       "jank",
       async () => {
-        const jank = await auditPageJank(launched.page, { sampleMs: 400 })
+        const jank = await auditPageJank(launched.page, { sampleMs: DEFAULT_JANK_SAMPLE_MS })
         for (const f of jank.findings) {
           findings.push({ severity: f.severity, code: `browser/jank-${f.code}`, location: url, message: f.message, level: f.level })
         }

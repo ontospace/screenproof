@@ -1,6 +1,6 @@
 # CI Integration Reference
 
-Run `@ontoapp/screenproof` deterministically in CI with explicit caps, clear receipts, and strict exit codes.
+Run `@ontoapp/screenproof` deterministically in CI with explicit caps, clear receipts, and strict exit codes. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`.
 
 ## Exit codes
 
@@ -30,7 +30,7 @@ Screenproof maintains two cache tiers under one base directory (default `$XDG_CA
 1. **Content-addressed proof (VC) cache (`<cacheDir>/*.json`):** Keyed by solver version, logic, timeout, seed, rlimit, and query digest. Survives fresh CI checkouts even when `git checkout` resets mtimes and inodes.
 2. **Whole-snapshot analysis cache (`<cacheDir>/analysis/*.json`):** Keyed by config, solver version, file list, and `stat` metadata (plus bytes for recently modified files). Speeds up local and `--watch` reruns; bypassed by `--skip`, `--crawl`, or custom `config.plugins` (the VC cache still applies).
 
-In CI, always pass `--cache-dir .screenproof-cache`, add `.screenproof-cache/` to `.gitignore`, keep `z3` version stable, and avoid `--no-cache`.
+In CI, pass `--cache-dir .screenproof-cache`, add `.screenproof-cache/` to `.gitignore`, cache `~/.cache/bayleaf` alongside `.screenproof-cache`, and avoid `--no-cache`.
 
 ## GitHub Actions CI template
 
@@ -48,18 +48,18 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - name: Install Z3 solver
-        run: sudo apt-get update && sudo apt-get install -y z3
       - run: bun install --frozen-lockfile
       - name: Cache Screenproof verification results
         uses: actions/cache@v4
         with:
-          path: .screenproof-cache
-          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}
+          path: |
+            .screenproof-cache
+            ~/.cache/bayleaf
+          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/bun.lockb', '**/pnpm-lock.yaml', '**/yarn.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}
           restore-keys: |
-            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-
+            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/bun.lockb', '**/pnpm-lock.yaml', '**/yarn.lock', '**/package-lock.json', '**/screenproof.config.*') }}-
             screenproof-${{ runner.os }}-
       - name: Verify with Screenproof
         run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format github

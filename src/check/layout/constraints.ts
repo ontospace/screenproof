@@ -220,10 +220,10 @@ const formatPositiveDecimal = (n: number): string => {
   const s = String(n)
   if (!/[eE]/.test(s)) return s.includes(".") ? s : `${s}.0`
   const match = /^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(s)
-  if (match === null) return s
-  const intPart = match[1]!
+  if (match === null || match[1] === undefined || match[3] === undefined) return s
+  const intPart = match[1]
   const fracPart = match[2] ?? ""
-  const exp = Number(match[3]!)
+  const exp = Number(match[3])
   const digits = intPart + fracPart
   const dotPos = intPart.length + exp
   if (dotPos <= 0) return `0.${"0".repeat(-dotPos)}${digits}`
@@ -243,7 +243,7 @@ const formatRealDafny = (n: number): string => {
   return formatPositiveDecimal(n)
 }
 
-const sanitizeIdent = (raw: string): string => {
+export const sanitizeIdent = (raw: string): string => {
   const cleaned = raw.replaceAll(/[^A-Za-z0-9_]/g, "_")
   return /^[A-Za-z_]/.test(cleaned) ? cleaned : `v_${cleaned}`
 }

@@ -9,7 +9,6 @@ import {
   applyBatchedTransFindings,
   collectTransitionBindings,
   componentNameOf,
-  eachChild,
   enqueueTransitionObs,
   failedMemberSet,
   hasAwaitInSubtree,
@@ -92,7 +91,7 @@ const scanPostAwaitSetters = (ctx: ScanCtx, callback: TsNode, comp: string): voi
   const walk = (node: TsNode): void => {
     if (shouldSkipFn(ctx.ts, true, node, callback)) return
     if (isHandledTransition(ctx, node, state.seenAwait, comp)) return
-    eachChild(ctx.ts, node, walk)
+    ctx.ts.forEachChild(node, walk)
     if (ctx.ts.isAwaitExpression(node)) state.seenAwait = true
   }
   walk(callback)
@@ -184,7 +183,7 @@ const hasUncaughtThrow = (ts: TsModule, body: TsNode): boolean => {
   const step = (node: TsNode): void => {
     if (isThrowStop(ts, node, body)) return
     if (ts.isThrowStatement(node)) found = true
-    else eachChild(ts, node, visit)
+    else ts.forEachChild(node, visit)
   }
   const visit = (node: TsNode): void => {
     if (!found) step(node)
@@ -269,7 +268,7 @@ const scanNode = (ctx: ScanCtx, node: TsNode): void => {
   if (ctx.ts.isCallExpression(node)) scanCallExpr(ctx, node)
   if (ctx.ts.isJsxElement(node)) checkErrorBoundaryJsx(ctx, node)
   if (ctx.ts.isJsxAttribute(node)) checkEventAttrBoundaryThrow(ctx, node)
-  eachChild(ctx.ts, node, (child) => scanNode(ctx, child))
+  ctx.ts.forEachChild(node, (child) => scanNode(ctx, child))
 }
 
 const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, opts: ReactTreeDeepOptions, findings: ReactTreeDeepFinding[]): TsSourceFile | undefined => {
@@ -290,27 +289,29 @@ const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, opts: ReactTreeDee
   return sf
 }
 
-const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: readonly ReactTreeDeepFinding[]): ReceiptClaim[] =>
+const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: readonly ReactTreeDeepFinding[], hasSymbolic: boolean): ReceiptClaim[] =>
   findings.length > 0
     ? []
     : [
         {
           subject: `${files.length} file(s)`,
           property: "React 19 transitions, Suspense actions, ErrorBoundary resets, and effect cleanup safety",
-          level: "static-ir-proved" satisfies ProofLevel,
-          detail: "No post-await scope loss, unstable deferred values, unhandled action errors, missing boundary reset keys, or cleanup throws found.",
+          level: (hasSymbolic ? "smt-proved" : "static-ir-proved") satisfies ProofLevel,
+          detail: hasSymbolic
+            ? "Symbolic async startTransition branch CFG proved by Bayleaf + Z3 with no escaped setState."
+            : "No post-await scope loss, unstable deferred values, unhandled action errors, missing boundary reset keys, or cleanup throws found.",
         },
       ]
 
-const finishTransResult = (files: readonly ReactTreeSourceFile[], findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
-  const proved = buildProvedClaims(files, findings).map((c) => (hasFormal ? { ...c, level: "smt-proved" as const } : c))
-  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+const finishTransResult = (files: readonly ReactTreeSourceFile[], findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasSymbolic: boolean): ReactTreeCheckResult => {
+  const proved = buildProvedClaims(files, findings, hasSymbolic)
+  return upgradeResultWithReceipts(findings, proved, receipts, hasSymbolic)
 }
 
 const emptyTransResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
 
-const markMatchedTransSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
-  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+const markMatchedTransSmt = (findings: readonly ReactTreeDeepFinding[], hasSymbolic: boolean): ReactTreeDeepFinding[] =>
+  hasSymbolic ? findings.map((f) => (f.code === "react-transition-post-await-scope-loss" ? { ...f, level: "smt-proved" as const } : f)) : [...findings]
 
 const collectTransFile = (
   ts: TsModule,
@@ -326,9 +327,9 @@ const collectTransFile = (
 
 const finalizeTrans = (files: readonly ReactTreeSourceFile[], acc: TransBatchAcc, findings: ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
   const res = batch.resultOf("react/TransitionsSuspense")
-  const hasFormal = isKernelResActive(res)
-  if (res !== undefined) applyBatchedTransFindings(failedMemberSet(res), acc, findings)
-  return finishTransResult(files, hasFormal ? markMatchedTransSmt(findings, acc.matched) : findings, receiptOf(res), hasFormal)
+  const hasSymbolic = acc.hasSymbolic && isKernelResActive(res)
+  if (res !== undefined) applyBatchedTransFindings(failedMemberSet(res), acc, findings, res.counterexample)
+  return finishTransResult(files, hasSymbolic ? markMatchedTransSmt(findings, true) : findings, receiptOf(res), hasSymbolic)
 }
 
 /** Collect transition/Suspense obligations across matched files into a shared `TransitionsSuspense` kernel batch. */
@@ -341,7 +342,7 @@ export const prepareTransitionsSuspense = async (
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyTransResult
   const findings: ReactTreeDeepFinding[] = []
-  const acc: TransBatchAcc = { meta: new Map(), matched: new Set() }
+  const acc: TransBatchAcc = { meta: new Map(), matched: new Set(), hasSymbolic: false }
   files.forEach((f) => collectTransFile(ts, f, opts, batch, findings, acc))
   return () => finalizeTrans(files, acc, findings, batch)
 }

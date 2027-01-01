@@ -9,16 +9,21 @@
 <h3 align="center">Formal verification for the rest of us.</h3>
 
 <p align="center">
-  Point <code>screenproof check</code> at any TypeScript repo—no code changes, no config, no setup. Formal verification runs automatically across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript, returning concrete bugs and proofs.
+  Point <code>screenproof check</code> at any TypeScript repo—no code changes, no config, no setup. It combines solver-backed formal proofs, exhaustive statechart model checking, structural static/data-flow checks, and an optional live browser oracle across frontend UIs (React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact), backend servers &amp; data layers (Next.js Server, Express/Fastify/Hono/tRPC, Drizzle/Prisma/queues), and plain TypeScript.
+</p>
+
+<p align="center">
+  <a href="https://onto.space/screenproof"><strong>onto.space/screenproof</strong></a> · Interactive breakdown of all examples and checks
 </p>
 
 ## How it works
 
-Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof extracts models from your TypeScript/TSX, components, state machines, API handlers, database queries, CSS, and async flows, checks every reachable state or range inside those models, and prints a concrete counterexample when a property fails.
+Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof pairs formal solvers with structural static analysis and optional live browser checks, and stamps every claim and finding with its exact `ProofLevel`.
 
-- **Proofs & framework kernels:** Compiles UI, server, and data-layer obligations to Dafny and verifies them with **Bayleaf**. Ships contract kernels for **12 frameworks** (**19 kernels** including the core TypeScript prelude): **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers** (Express/Fastify/Hono/tRPC), **DB & queues** (Drizzle/SQL/locks), **Prisma**, **Effect**, and **Exact**, kept current by weekly conformance CI.
-- **Deep static & model-checking engines:** Runs inter-component React and React 19 contract verifiers, async/cache concurrency checks, auth/RSC/multi-tenant/SSRF security analysis, symbolic CSS solving, resource typestate, financial/CRDT bounded model checking, and jank detection.
-- **Optional live browser oracle:** `--crawl <url>` confirms geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page.
+- **Solver-backed formal proofs (`smt-proved`):** **Bayleaf** verifies Dafny `//@` TypeScript contracts and **19 Dafny kernels** (1 core + 18 across 12 frameworks: **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers**, **DB & queues**, **Prisma**, **Effect**, and **Exact**), kept current by weekly conformance CI. **Z3** (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order and concurrent bailout checks, RSC/tenant/cache isolation, SSRF/path-traversal/origin/proto-clobber string guards, loop-carried layout thrash, symbolic CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
+- **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive finite-state statechart and protocol checkers verify reachable states; bounded explorers check deeper traces; the integer-hundredths interval engine proves exact contrast and touch-target bounds.
+- **Structural IR & data-flow passes (`static-ir-proved`, `ast-pattern`):** AST/HIR structural, dominance, taint, purity, and syntax passes verify fast framework, sanitizer, and JSX invariants where finite data-flow or syntactic checks apply. Seeded fuzzing emits `property-checked`.
+- **Optional live browser oracle (`oracle-checked`):** `--crawl <url>` checks rendered geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page (via `blood-browser` or Chromium over CDP).
 
 See [Engines, proof levels, and browser oracle](./docs/engines.md) and [Frameworks and verified kernels](./docs/frameworks.md) for what each engine proves and what stays outside its trust boundary.
 
@@ -30,7 +35,7 @@ bun add -d @ontoapp/screenproof
 npm install -D @ontoapp/screenproof
 ```
 
-Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Proof solvers and TypeScript parsing are included, so you can run checks with no extra installs.
+Requires Node `>= 22.5.0` or Bun `>= 1.4.0`. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`.
 
 ## Quick start
 
@@ -122,7 +127,7 @@ TabSelection.ts  error  prove/refuted
 [PaymentRuntime.ts](./examples/effect/PaymentRuntime.ts) allows an older in-flight `switch` request to resolve after a newer request and overwrite fresh state.
 
 ```text
-PaymentRuntime.ts:save-profile  error  screenproof/effect-command-switch-race
+PaymentRuntime.ts:17  error  screenproof/effect-command-switch-race
 
   Mode:  switch
   Cause: older request can finish after a newer request and overwrite state.
@@ -148,7 +153,7 @@ OriginBridge.ts:6  error  core/postmessage-sandbox
 
 [BillingServerAction.ts](./examples/nextjs/BillingServerAction.ts) and [api/billing/route.ts](./examples/nextjs/api/billing/route.ts) catch unauthenticated Next.js Server Action and App Router mutations; [UserSignupRace.ts](./examples/prisma/UserSignupRace.ts) catches `findUnique`-then-`create` races and unredacted `passwordHash` / `refreshToken` returns against `schema.prisma`.
 
-Run `bunx screenproof check examples/` to reproduce every example across all 12 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
+Browse the breakdown of every example at [onto.space/screenproof](https://onto.space/screenproof), or run `bunx screenproof check examples/` locally to reproduce them across all 12 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
 
 ## For library & framework authors
 
@@ -190,7 +195,7 @@ Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) wi
 
 ```json
 {
-  "$schema": "https://onto.space/schemas/screenproof.config.schema.json",
+  "$schema": "https://unpkg.com/@ontoapp/screenproof@latest/screenproof.config.schema.json",
   "extends": ["recommended", "a11yStrict", "securityStrict"],
   "rules": { "a11y/motion-flash": "warn" },
   "overrides": [{ "files": ["src/legacy/**"], "rules": { "react/ref-purity": "off" } }],
@@ -204,20 +209,25 @@ For build-time hooks without runtime overlays, use `viteScreenproof`, `nextScree
 
 ## Presets
 
-| Preset           | Default | Focus                                                                          |
-| ---------------- | ------- | ------------------------------------------------------------------------------ |
-| `recommended`    | On      | Core correctness + auto-detected framework and server kernels (all 12 plugins) |
-| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                 |
-| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfiltration        |
-| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                       |
-| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege limits, grounding                |
-| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality                             |
-| `all`            | Off     | Enables all built-in plugin rules                                              |
+| Preset           | Default | Focus                                                                               |
+| ---------------- | ------- | ----------------------------------------------------------------------------------- |
+| `recommended`    | On      | Core correctness + auto-detected framework/backend/auth/jank bugs (all 12)          |
+| `strict`         | Off     | `recommended` + `a11yStrict` + `securityStrict` + `performance`                     |
+| `backend`        | Off     | Server/API/DB/Prisma/Next.js, Effect/Exact, pure TS contracts & security bugs       |
+| `frontend`       | Off     | UI frameworks, React/Vue/Svelte/Solid/Angular/Expo, browser, CSS & core jank        |
+| `contracts`      | Off     | Proofs & property checks (`auto-proof`, `ts-dafny`, JSDoc, Exact, statechart, fuzz) |
+| `a11yStrict`     | Off     | Text expansion, reflow, focus clearance, contrast, motion, RTL                      |
+| `securityStrict` | Off     | Clickjacking, PII taint, headers, Trusted Types, oCap, CSS exfil, XS-Leaks          |
+| `compliance`     | Off     | Consent symmetry, prominence parity, pricing, legal text                            |
+| `agentic`        | Off     | Dual-lattice IFC, approval binding, privilege limits, grounding                     |
+| `performance`    | Off     | Layout shift, monotonic streaming, DOM cardinality, all `deep/jank/*` rules         |
+| `all`            | Off     | Enables every rule in the catalog                                                   |
 
 Run `screenproof rules --profile all` to list every rule across plugins, framework kernels, deep suites, proofs, and live browser checks.
 
 ## Docs
 
+- [Website & example breakdown (onto.space/screenproof)](https://onto.space/screenproof)
 - [CLI, configuration, and presets](./docs/cli.md)
 - [Frameworks and verified kernels](./docs/frameworks.md)
 - [Engines, proof levels, and browser oracle](./docs/engines.md)

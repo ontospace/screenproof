@@ -76,6 +76,11 @@ export interface LaunchBrowserOptions {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"])
 const CHROMIUM_EXEC_NAMES = new Set(["chrome-headless-shell", "chrome", "chromium", "chromium-browser", "google-chrome", "Google Chrome"])
 const WS_URL_RE = /DevTools listening on (ws:\/\/[^\s]+)/i
+const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
+const PROCESS_KILL_GRACE_MS = 1500
+const DEVTOOLS_POLL_INTERVAL_MS = 40
+const MAX_OUTPUT_SNIPPET = 400
+const CHROMIUM_SCAN_DEPTH = 3
 
 const isExecutable = (filePath: string): boolean => {
   try {
@@ -134,7 +139,7 @@ export const findChromiumBinary = (options: Pick<LaunchBrowserOptions, "chromium
           join(homedir(), ".cache", "e2e", "browsers"),
         ].filter((p) => p.length > 0)
   for (const root of cacheRoots) {
-    const found = scanDirForChromium(root, 3)
+    const found = scanDirForChromium(root, CHROMIUM_SCAN_DEPTH)
     if (found !== undefined) return found
   }
   if (options.skipSystemChrome === true) return undefined
@@ -176,7 +181,7 @@ const waitForDevToolsEndpoint = async (proc: ChildProcess, userDataDir: string, 
   proc.stderr?.on("data", onData)
   let exitError: Error | undefined
   const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
-    exitError = new Error(`Browser exited early (code=${code ?? "null"}, signal=${signal ?? "null"}). Output: ${output.trim().slice(0, 400)}`)
+    exitError = new Error(`Browser exited early (code=${code ?? "null"}, signal=${signal ?? "null"}). Output: ${output.trim().slice(0, MAX_OUTPUT_SNIPPET)}`)
   }
   proc.once("exit", onExit)
   const deadline = Date.now() + timeoutMs
@@ -197,10 +202,10 @@ const waitForDevToolsEndpoint = async (proc: ChildProcess, userDataDir: string, 
         return { wsUrl: match[1], port: Number(new URL(match[1]).port) }
       }
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, 40)
+        setTimeout(resolve, DEVTOOLS_POLL_INTERVAL_MS)
       })
     }
-    throw new CdpError(`Timed out waiting for DevTools endpoint after ${timeoutMs}ms. Output: ${output.trim().slice(0, 400)}`)
+    throw new CdpError(`Timed out waiting for DevTools endpoint after ${timeoutMs}ms. Output: ${output.trim().slice(0, MAX_OUTPUT_SNIPPET)}`)
   } finally {
     proc.off("exit", onExit)
     proc.stdout?.off("data", onData)
@@ -277,13 +282,19 @@ const stopProcessAndCleanup = async (proc: ChildProcess, userDataDir: string): P
           // Process exited between status check and SIGKILL.
         }
         resolve()
-      }, 1500)
+      }, PROCESS_KILL_GRACE_MS)
     })
   }
   try {
     rmSync(userDataDir, { recursive: true, force: true })
   } catch {
     // Best-effort cleanup of ephemeral profile directory.
+  }
+}
+
+const assertBloodHostAllowed = (host: string, options: LaunchBrowserOptions): void => {
+  if (!LOOPBACK_HOSTS.has(host) && options.allowRemoteBlood !== true) {
+    throw new CdpError(`Refusing non-loopback blood-browser host "${host}". Pass allowRemoteBlood: true to override.`)
   }
 }
 
@@ -303,18 +314,14 @@ const resolveEngineSelection = (
     return { kind: "selected", engine: "chromium", binaryPath: chromiumBin }
   }
   if (requested === "blood") {
-    if (!LOOPBACK_HOSTS.has(host) && options.allowRemoteBlood !== true) {
-      throw new CdpError(`Refusing non-loopback blood-browser host "${host}". Pass allowRemoteBlood: true to override.`)
-    }
+    assertBloodHostAllowed(host, options)
     const bloodBin = findBloodBrowserBinary(options)
     if (bloodBin === undefined) throw new CdpError("blood-browser binary not found. Set BLOOD_BROWSER_PATH or install blood-browser.")
     return { kind: "selected", engine: "blood-browser", binaryPath: bloodBin }
   }
   const bloodBin = findBloodBrowserBinary(options)
   if (bloodBin !== undefined) {
-    if (!LOOPBACK_HOSTS.has(host) && options.allowRemoteBlood !== true) {
-      throw new CdpError(`Refusing non-loopback blood-browser host "${host}". Pass allowRemoteBlood: true to override.`)
-    }
+    assertBloodHostAllowed(host, options)
     return { kind: "selected", engine: "blood-browser", binaryPath: bloodBin }
   }
   const chromiumBin = findChromiumBinary(options)
@@ -407,7 +414,7 @@ export const launchBrowser = async (options: LaunchBrowserOptions = {}): Promise
   const unregisterSignalCleanup = registerSignalCleanup(close)
 
   try {
-    const { wsUrl, port } = await waitForDevToolsEndpoint(proc, userDataDir, host, options.startupTimeoutMs ?? 25_000)
+    const { wsUrl, port } = await waitForDevToolsEndpoint(proc, userDataDir, host, options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS)
     activePage = await connectCdpPage(wsUrl)
     const capabilities = await probeCapabilities(activePage, selectedEngine)
     return { status: "ready", engine: selectedEngine, binaryPath, wsUrl, port, host, pid: proc.pid, userDataDir, capabilities, page: activePage, close }

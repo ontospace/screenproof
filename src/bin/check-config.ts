@@ -4,18 +4,18 @@ import { resolve } from "node:path"
 import { loadScreenproofConfig } from "../config/load"
 import { discoverPackagePlugins } from "../config/discover-plugins"
 import { registerFrameworkPlugin, unregisterFrameworkPlugin, type FrameworkPlugin } from "../frameworks/index"
-import { resolveConfigRules, resolveFileRuleSeverities } from "../kernel/define"
+import { resolveConfigRules, resolveFileRuleSeverities, ruleSettingSeverity } from "../kernel/define"
 import type { PresetName, ScreenproofConfig, ScreenproofPlugin } from "../kernel/types"
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import type { ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { Statechart } from "../statechart/types"
+import { RULE_CATALOG } from "./catalog"
 import type { ParsedCli } from "./cli-args"
 import { readJsonFile } from "./commands"
 import { getGitChangedFiles, loadBaselineFingerprints } from "./commands-doctor"
 import { parseFindingLocation } from "./format"
 import type { ProjectFeatures } from "./fs-scan"
-
-const EMPTY_SEVERITIES: ReadonlyMap<string, "off" | "warn" | "error"> = new Map()
+import { isCatalogRuleInPresets } from "./presets-map"
 
 export const JSX_AUDIT_CODES = new Set([
   "non-control-click",
@@ -32,9 +32,14 @@ export const JSX_AUDIT_CODES = new Set([
 export const DEEP_RULES = ["deep/react", "deep/security", "deep/concurrency", "deep/systems", "deep/jank"] as const
 
 export const buildRuleSeverityMap = (config: ScreenproofConfig): Map<string, "off" | "warn" | "error"> => {
+  const activePresets = new Set<PresetName>(config.extends ?? ["recommended"])
   const map = new Map<string, "off" | "warn" | "error">()
+  for (const entry of RULE_CATALOG) {
+    const enabled = isCatalogRuleInPresets(entry, activePresets)
+    map.set(entry.id, enabled ? (entry.defaultSeverity === "off" ? "error" : entry.defaultSeverity) : "off")
+  }
   for (const plan of resolveConfigRules(config, ALL_BUILTIN_PLUGINS)) map.set(plan.rule.id, plan.severity)
-  for (const [id, entry] of Object.entries(config.rules ?? {})) map.set(id, typeof entry === "string" ? entry : entry[0])
+  for (const [id, entry] of Object.entries(config.rules ?? {})) map.set(id, ruleSettingSeverity(entry))
   return map
 }
 
@@ -44,15 +49,27 @@ export const applyConfigSeverities = (
   baseSeverities: ReadonlyMap<string, "off" | "warn" | "error">
 ): ReceiptFinding[] => {
   const out: ReceiptFinding[] = []
+  const explicitBase = new Map<string, "off" | "warn" | "error">()
+  for (const [id, entry] of Object.entries(config.rules ?? {})) explicitBase.set(id, ruleSettingSeverity(entry))
+  const fileBaseCache = new Map<string, Map<string, "off" | "warn" | "error">>()
+  const fileExplicitCache = new Map<string, Map<string, "off" | "warn" | "error">>()
+  const getCached = (cache: Map<string, Map<string, "off" | "warn" | "error">>, filePath: string, base: ReadonlyMap<string, "off" | "warn" | "error">) => {
+    let resolved = cache.get(filePath)
+    if (resolved === undefined) {
+      resolved = resolveFileRuleSeverities(config, filePath, base, ALL_BUILTIN_PLUGINS)
+      cache.set(filePath, resolved)
+    }
+    return resolved
+  }
   for (const f of items) {
     const filePath = parseFindingLocation(f.location).file
-    const sev = resolveFileRuleSeverities(config, filePath, baseSeverities, ALL_BUILTIN_PLUGINS).get(f.code)
+    const sev = getCached(fileBaseCache, filePath, baseSeverities).get(f.code)
     if (sev === "off") continue
     if (sev === "warn" && f.severity === "error") {
       out.push({ ...f, severity: "warning" })
       continue
     }
-    if (resolveFileRuleSeverities(config, filePath, EMPTY_SEVERITIES, ALL_BUILTIN_PLUGINS).get(f.code) === "error" && f.severity === "warning") {
+    if (getCached(fileExplicitCache, filePath, explicitBase).get(f.code) === "error" && f.severity === "warning") {
       out.push({ ...f, severity: "error" })
       continue
     }
@@ -64,28 +81,24 @@ export const applyConfigSeverities = (
 export const resolveEffectiveConfig = (loadedConfig: ScreenproofConfig, profile: ParsedCli["profile"]): ScreenproofConfig => {
   const baseExtends: readonly PresetName[] = loadedConfig.extends ?? ["recommended"]
   if (profile === "all") return { ...loadedConfig, extends: ["all"] }
-  if (profile === "strict") return { ...loadedConfig, extends: [...new Set<PresetName>([...baseExtends, "a11yStrict", "securityStrict"])] }
+  if (profile === "strict") return { ...loadedConfig, extends: [...new Set<PresetName>([...baseExtends, "strict"])] }
   return { ...loadedConfig, extends: baseExtends }
 }
 
 export type ScopedFilesResult = { readonly ok: true; readonly onlyFiles?: ReadonlySet<string>; readonly label?: string } | { readonly ok: false; readonly error: string }
 
 export const scopeFiles = (cli: ParsedCli, rootDir: string): ScopedFilesResult => {
-  if (cli.staged) {
-    const files = getGitChangedFiles(rootDir, "staged")
-    return files !== undefined ? { ok: true, onlyFiles: files, label: "--staged" } : { ok: false, error: "Failed to resolve --staged files via git diff.\n" }
-  }
-  if (cli.changed) {
-    const files = getGitChangedFiles(rootDir, "changed")
-    return files !== undefined ? { ok: true, onlyFiles: files, label: "--changed" } : { ok: false, error: "Failed to resolve --changed files via git diff.\n" }
-  }
-  if (cli.since !== undefined) {
-    const files = getGitChangedFiles(rootDir, { since: cli.since })
-    return files !== undefined
-      ? { ok: true, onlyFiles: files, label: `--since ${cli.since}` }
-      : { ok: false, error: `Failed to resolve --since ${cli.since} files via git diff.\n` }
-  }
-  return { ok: true }
+  const target: readonly ["staged" | "changed" | { readonly since: string }, string] | undefined = cli.staged
+    ? ["staged", "--staged"]
+    : cli.changed
+      ? ["changed", "--changed"]
+      : cli.since !== undefined
+        ? [{ since: cli.since }, `--since ${cli.since}`]
+        : undefined
+  if (target === undefined) return { ok: true }
+  const [mode, label] = target
+  const files = getGitChangedFiles(rootDir, mode)
+  return files !== undefined ? { ok: true, onlyFiles: files, label } : { ok: false, error: `Failed to resolve ${label} files via git diff.\n` }
 }
 
 type LoadedCfg = Awaited<ReturnType<typeof loadScreenproofConfig>>

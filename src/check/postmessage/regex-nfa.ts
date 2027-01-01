@@ -133,31 +133,32 @@ const optFrag = (ctx: NfaBuilder, inner: Nfa): Nfa => {
   return { start, accept, edges: ctx.edges }
 }
 
+const DIGIT_RANGES: readonly CharRange[] = [{ lo: 48, hi: 57 }]
+const WORD_RANGES: readonly CharRange[] = [
+  { lo: 48, hi: 57 },
+  { lo: 65, hi: 90 },
+  { lo: 95, hi: 95 },
+  { lo: 97, hi: 122 },
+]
+const SPACE_RANGES: readonly CharRange[] = [{ lo: 32, hi: 32 }]
+const SINGLE_CHAR_ESCAPES: Readonly<Record<string, number>> = {
+  n: 10,
+  r: 13,
+  t: 9,
+  f: 12,
+  v: 11,
+  0: 0,
+}
+
 const escapeClass = (ch: string): CharRange[] | string => {
-  if (ch === "d") return [{ lo: 48, hi: 57 }]
-  if (ch === "D") return invertRanges([{ lo: 48, hi: 57 }])
-  if (ch === "w")
-    return [
-      { lo: 48, hi: 57 },
-      { lo: 65, hi: 90 },
-      { lo: 95, hi: 95 },
-      { lo: 97, hi: 122 },
-    ]
-  if (ch === "W")
-    return invertRanges([
-      { lo: 48, hi: 57 },
-      { lo: 65, hi: 90 },
-      { lo: 95, hi: 95 },
-      { lo: 97, hi: 122 },
-    ])
-  if (ch === "s") return [{ lo: 32, hi: 32 }]
-  if (ch === "S") return invertRanges([{ lo: 32, hi: 32 }])
-  if (ch === "n") return [{ lo: 10, hi: 10 }]
-  if (ch === "r") return [{ lo: 13, hi: 13 }]
-  if (ch === "t") return [{ lo: 9, hi: 9 }]
-  if (ch === "f") return [{ lo: 12, hi: 12 }]
-  if (ch === "v") return [{ lo: 11, hi: 11 }]
-  if (ch === "0") return [{ lo: 0, hi: 0 }]
+  if (ch === "d") return [...DIGIT_RANGES]
+  if (ch === "D") return invertRanges(DIGIT_RANGES)
+  if (ch === "w") return [...WORD_RANGES]
+  if (ch === "W") return invertRanges(WORD_RANGES)
+  if (ch === "s") return [...SPACE_RANGES]
+  if (ch === "S") return invertRanges(SPACE_RANGES)
+  const single = SINGLE_CHAR_ESCAPES[ch]
+  if (single !== undefined) return [{ lo: single, hi: single }]
   if (/^[1-9]$/.test(ch)) return `unsupported backreference \\${ch}`
   if (/^[A-Za-z]$/.test(ch)) return `unsupported escape \\${ch}`
   const code = ch.charCodeAt(0)
@@ -230,7 +231,7 @@ export const parseRegexInto = (ctx: NfaBuilder, pattern: string): { readonly ok:
         lo = src.charCodeAt(pos)
         pos += 1
       }
-      if (src[pos] === "-" && pos + 1 < src.length && src[pos + 1] !== "]") {
+      if (src[pos] === "-" && pos + 1 < src.length && src.charAt(pos + 1) !== "]") {
         pos += 1
         let hi: number
         if (src[pos] === "\\") {

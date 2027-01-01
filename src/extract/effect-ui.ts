@@ -9,7 +9,8 @@ import type {
   EffectSubscriptionSpec,
   EffectUiSpec,
 } from "../effect/ui-types"
-import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
+import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
+import { getObjProp, getStringLiteral } from "./ast-helpers"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -29,8 +30,9 @@ export interface EffectHazard {
 export interface ExtractedEffectUi {
   readonly file: string
   readonly importsEffect: boolean
-  readonly spec: EffectUiSpec
+  readonly spec?: EffectUiSpec
   readonly hazards: readonly EffectHazard[]
+  readonly subjectLines?: Readonly<Record<string, number>>
 }
 
 /** Input options for AST-based Effect UI extraction. */
@@ -44,14 +46,9 @@ export interface ExtractEffectUiOptions {
 const EFFECT_IMPORT_RE = /^(?:effect(?:\/|$)|@effect\/)/
 const UNGUARDED_STREAM_CTORS = new Set(["async", "asyncScoped", "fromEventListener", "fromReadableStream", "fromPubSub"])
 const VALID_CONCURRENCY = new Set<EffectCommandConcurrency>(["queue", "drop", "exhaust", "switch"])
-
-const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
-  let cur: TsExpression = expr
-  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) {
-    cur = cur.expression
-  }
-  return cur
-}
+const MAX_STREAM_GUARD_DEPTH = 6
+const DEFAULT_RETRY_BASE_DELAY_MS = 100
+const DEFAULT_RETRY_COUNT = 3
 
 const callPath = (ts: TsModule, expr: TsExpression): string | undefined => {
   const u = unwrapExpr(ts, expr)
@@ -59,15 +56,6 @@ const callPath = (ts: TsModule, expr: TsExpression): string | undefined => {
   if (ts.isPropertyAccessExpression(u)) {
     const left = callPath(ts, u.expression)
     return left !== undefined ? `${left}.${u.name.text}` : u.name.text
-  }
-  return undefined
-}
-
-const getObjProp = (ts: TsModule, obj: import("typescript").ObjectLiteralExpression, key: string): TsExpression | undefined => {
-  for (const prop of obj.properties) {
-    if (ts.isPropertyAssignment(prop) && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) && prop.name.text === key) {
-      return prop.initializer
-    }
   }
   return undefined
 }
@@ -89,17 +77,10 @@ const hasEffectImport = (ts: TsModule, sf: TsSourceFile): boolean => {
   return false
 }
 
-const extractTagString = (ts: TsModule, expr: TsExpression | undefined): string | undefined => {
-  if (expr === undefined) return undefined
-  const u = unwrapExpr(ts, expr)
-  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return u.text
-  return undefined
-}
-
 const hasStreamGuardInChain = (node: TsNode, fileText: string): boolean => {
   let cur: TsNode | undefined = node.parent
   let depth = 0
-  while (cur !== undefined && depth < 6) {
+  while (cur !== undefined && depth < MAX_STREAM_GUARD_DEPTH) {
     const text = cur.getText()
     if (/\b(?:ensuring|addFinalizer|acquireRelease|acquireUseRelease|interruptWhen|AbortSignal|signal|abort)\b/.test(text)) {
       return true
@@ -112,7 +93,7 @@ const hasStreamGuardInChain = (node: TsNode, fileText: string): boolean => {
 
 /** Extract `EffectUiSpec` and Effect UI hazards from a TS/TSX file importing `effect`. */
 export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<ExtractedEffectUi> => {
-  const empty: ExtractedEffectUi = { file: options.filePath, importsEffect: false, spec: { name: options.filePath }, hazards: [] }
+  const empty: ExtractedEffectUi = { file: options.filePath, importsEffect: false, hazards: [] }
   const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return empty
   const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
@@ -128,8 +109,10 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
   const handledErrorTags = new Set<string>()
   const providedServices = new Set<string>()
   const requiredServices = new Map<string, number>()
+  const subjectLines: Record<string, number> = {}
   const hazards: EffectHazard[] = []
   let hasRunBoundary = false
+  let firstErrorLine: number | undefined
   const hasTestClock = /\bTestClock\b/.test(fileText)
 
   const visit = (node: TsNode): void => {
@@ -143,8 +126,11 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
             const baseExpr = ts.isCallExpression(inner) ? unwrapExpr(ts, inner.expression) : inner
             const p = callPath(ts, baseExpr)
             if (p !== undefined && (p === "Schema.TaggedError" || p === "TaggedError" || p === "Data.TaggedError")) {
-              const tag = extractTagString(ts, expr.arguments[0]) ?? node.name?.text
-              if (tag !== undefined) taggedErrors.push(tag)
+              const tag = getStringLiteral(ts, expr.arguments[0]) ?? node.name?.text
+              if (tag !== undefined) {
+                taggedErrors.push(tag)
+                firstErrorLine ??= lineOf(sf, node.getStart(sf))
+              }
             }
           }
         }
@@ -164,7 +150,7 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
       const line = lineOf(sf, node.getStart(sf))
 
       if (path === "Effect.catchTag" || path === "catchTag" || path === "Match.tag") {
-        const tag = extractTagString(ts, node.arguments[0])
+        const tag = getStringLiteral(ts, node.arguments[0])
         if (tag !== undefined) handledErrorTags.add(tag)
       } else if (path === "Effect.catchTags" || path === "catchTags") {
         const arg = node.arguments[0] !== undefined ? unwrapExpr(ts, node.arguments[0]) : undefined
@@ -194,7 +180,8 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
         const isInfinite = path === "Query.InfiniteService"
         const arg = node.arguments[0] !== undefined ? unwrapExpr(ts, node.arguments[0]) : undefined
         const obj = arg !== undefined && ts.isObjectLiteralExpression(arg) ? arg : undefined
-        const id = (obj !== undefined ? extractTagString(ts, getObjProp(ts, obj, "id")) : undefined) ?? `query:${line}`
+        const id = (obj !== undefined ? getStringLiteral(ts, getObjProp(ts, obj, "id")) : undefined) ?? `query:${line}`
+        subjectLines[id] = line
         queries.push({
           id,
           kind: isInfinite ? "infinite" : "query",
@@ -211,7 +198,8 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
       if (path === "Query.StreamService") {
         const arg = node.arguments[0] !== undefined ? unwrapExpr(ts, node.arguments[0]) : undefined
         const obj = arg !== undefined && ts.isObjectLiteralExpression(arg) ? arg : undefined
-        const id = (obj !== undefined ? extractTagString(ts, getObjProp(ts, obj, "id")) : undefined) ?? `stream:${line}`
+        const id = (obj !== undefined ? getStringLiteral(ts, getObjProp(ts, obj, "id")) : undefined) ?? `stream:${line}`
+        subjectLines[id] = line
         const text = node.getText()
         streams.push({
           id,
@@ -238,8 +226,9 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
       if (path === "Command.Service" || path === "Command.make") {
         const arg = node.arguments[0] !== undefined ? unwrapExpr(ts, node.arguments[0]) : undefined
         const obj = arg !== undefined && ts.isObjectLiteralExpression(arg) ? arg : undefined
-        const id = (obj !== undefined ? extractTagString(ts, getObjProp(ts, obj, "id")) : undefined) ?? `command:${line}`
-        const concRaw = obj !== undefined ? extractTagString(ts, getObjProp(ts, obj, "concurrency")) : undefined
+        const id = (obj !== undefined ? getStringLiteral(ts, getObjProp(ts, obj, "id")) : undefined) ?? `command:${line}`
+        subjectLines[id] = line
+        const concRaw = obj !== undefined ? getStringLiteral(ts, getObjProp(ts, obj, "concurrency")) : undefined
         const concurrency: EffectCommandConcurrency =
           concRaw !== undefined && VALID_CONCURRENCY.has(concRaw as EffectCommandConcurrency) ? (concRaw as EffectCommandConcurrency) : "queue"
         const text = node.getText()
@@ -252,19 +241,23 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
 
       if (path === "Subscription.make") {
         const text = node.getText()
+        const id = `subscription:${line}`
+        subjectLines[id] = line
         subscriptions.push({
-          id: `subscription:${line}`,
+          id,
           acquiresResource: /addEventListener|subscribe|open|connect|new WebSocket|new EventSource/i.test(text),
           hasCleanup: /removeEventListener|unsubscribe|close|abort|return\s*\(\s*\)\s*=>|addFinalizer/i.test(text),
         })
       }
 
       if (path === "Schedule.exponential") {
-        const first = node.arguments[0] !== undefined ? extractTagString(ts, node.arguments[0]) : undefined
-        const baseDelayMs = first !== undefined ? (parseDurationMs(first) ?? 100) : 100
+        const first = getStringLiteral(ts, node.arguments[0])
+        const baseDelayMs = first !== undefined ? (parseDurationMs(first) ?? DEFAULT_RETRY_BASE_DELAY_MS) : DEFAULT_RETRY_BASE_DELAY_MS
+        const id = `retry:${line}`
+        subjectLines[id] = line
         retries.push({
-          id: `retry:${line}`,
-          maxRetries: 3,
+          id,
+          maxRetries: DEFAULT_RETRY_COUNT,
           baseDelayMs,
           usesTestClock: hasTestClock,
         })
@@ -307,6 +300,7 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
           },
         ]
       : []
+  if (firstErrorLine !== undefined) subjectLines[`${options.filePath}:errors`] = firstErrorLine
 
   const spec: EffectUiSpec = {
     name: options.filePath,
@@ -318,5 +312,5 @@ export const extractEffectUi = async (options: ExtractEffectUiOptions): Promise<
     ...(schemas.length > 0 ? { schemas } : {}),
   }
 
-  return { file: options.filePath, importsEffect: true, spec, hazards }
+  return { file: options.filePath, importsEffect: true, spec, hazards, subjectLines }
 }

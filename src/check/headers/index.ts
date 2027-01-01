@@ -61,23 +61,21 @@ const parseCspDirective = (csp: string, name: string): string | undefined => {
 
 const sanitizeSmtId = (raw: string): string => raw.replace(/[^a-zA-Z0-9_]/g, "_")
 
-const emitSmt2 = (
-  routes: readonly { route: string; id: string; corp: boolean; coop: boolean; frameBlocked: boolean; secFetch: boolean; nosniff: boolean; corsSafe: boolean }[]
-): string => {
+const emitSmt2 = (routeIds: readonly string[]): string => {
   const lines: string[] = ["; Screenproof P22 WebSpec/XSinator multi-header policy schema (static-ir-proved; not solver-executed)", "(set-logic QF_BOOL)"]
   const safeTerms: string[] = []
-  for (const r of routes) {
-    lines.push(`(declare-const ${r.id}_corp_same_origin Bool)`)
-    lines.push(`(declare-const ${r.id}_coop_same_origin Bool)`)
-    lines.push(`(declare-const ${r.id}_frame_blocked Bool)`)
-    lines.push(`(declare-const ${r.id}_sec_fetch_guard Bool)`)
-    lines.push(`(declare-const ${r.id}_nosniff Bool)`)
-    lines.push(`(declare-const ${r.id}_cors_safe Bool)`)
-    const imgSafe = `(or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard)`
-    const scriptSafe = `(or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard ${r.id}_nosniff)`
-    const iframeSafe = `(or ${r.id}_frame_blocked ${r.id}_sec_fetch_guard)`
-    const winOpenSafe = `${r.id}_coop_same_origin`
-    const fetchSafe = `(and ${r.id}_cors_safe (or ${r.id}_corp_same_origin ${r.id}_sec_fetch_guard))`
+  for (const id of routeIds) {
+    lines.push(`(declare-const ${id}_corp_same_origin Bool)`)
+    lines.push(`(declare-const ${id}_coop_same_origin Bool)`)
+    lines.push(`(declare-const ${id}_frame_blocked Bool)`)
+    lines.push(`(declare-const ${id}_sec_fetch_guard Bool)`)
+    lines.push(`(declare-const ${id}_nosniff Bool)`)
+    lines.push(`(declare-const ${id}_cors_safe Bool)`)
+    const imgSafe = `(or ${id}_corp_same_origin ${id}_sec_fetch_guard)`
+    const scriptSafe = `(or ${id}_corp_same_origin ${id}_sec_fetch_guard ${id}_nosniff)`
+    const iframeSafe = `(or ${id}_frame_blocked ${id}_sec_fetch_guard)`
+    const winOpenSafe = `${id}_coop_same_origin`
+    const fetchSafe = `(and ${id}_cors_safe (or ${id}_corp_same_origin ${id}_sec_fetch_guard))`
     safeTerms.push(`(and ${imgSafe} ${scriptSafe} ${iframeSafe} ${winOpenSafe} ${fetchSafe})`)
   }
   if (safeTerms.length > 0) {
@@ -89,6 +87,24 @@ const emitSmt2 = (
   return lines.join("\n")
 }
 
+const recordOracle = (
+  route: string,
+  oracle: InclusionOracle,
+  isBlocked: boolean,
+  code: HeaderFinding["code"],
+  message: string,
+  blocked: InclusionOracle[],
+  exposed: InclusionOracle[],
+  findings: HeaderFinding[]
+): void => {
+  if (isBlocked) {
+    blocked.push(oracle)
+    return
+  }
+  exposed.push(oracle)
+  findings.push({ code, severity: "error", route, oracle, message })
+}
+
 /**
  * Verify P22 WebSpec/XSinator multi-header composition across routes for
  * cross-origin inclusion oracles (`img`, `script`, `iframe`, `window.open`, `fetch-no-cors`),
@@ -98,7 +114,7 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
   const findings: HeaderFinding[] = []
   const blockedOracles: Record<string, InclusionOracle[]> = {}
   const exposedOracles: Record<string, InclusionOracle[]> = {}
-  const smtEntries: { route: string; id: string; corp: boolean; coop: boolean; frameBlocked: boolean; secFetch: boolean; nosniff: boolean; corsSafe: boolean }[] = []
+  const smtRouteIds: string[] = []
 
   for (let i = 0; i < routes.length; i += 1) {
     const route = routes[i]
@@ -173,76 +189,58 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
         }
       }
 
-      if (corpStrict || secFetch) blocked.push("img")
-      else {
-        exposed.push("img")
-        findings.push({
-          code: "oracle-img-exposed",
-          severity: "error",
-          route: route.route,
-          oracle: "img",
-          message: `Sensitive route "${route.route}" is exposed to cross-origin <img> load/error oracle (add CORP: same-origin or enforce Sec-Fetch-Site).`,
-        })
-      }
+      recordOracle(
+        route.route,
+        "img",
+        corpStrict || secFetch,
+        "oracle-img-exposed",
+        `Sensitive route "${route.route}" is exposed to cross-origin <img> load/error oracle (add CORP: same-origin or enforce Sec-Fetch-Site).`,
+        blocked,
+        exposed,
+        findings
+      )
+      recordOracle(
+        route.route,
+        "script",
+        corpStrict || secFetch || (nosniff && route.contentType === "json"),
+        "oracle-script-exposed",
+        `Sensitive route "${route.route}" is exposed to cross-origin <script> oracle (add CORP: same-origin, nosniff, or Sec-Fetch-Site check).`,
+        blocked,
+        exposed,
+        findings
+      )
+      recordOracle(
+        route.route,
+        "iframe",
+        frameBlocked || secFetch,
+        "oracle-iframe-exposed",
+        `Sensitive route "${route.route}" is exposed to cross-origin <iframe> oracle (add CSP frame-ancestors 'none'/'self' or X-Frame-Options).`,
+        blocked,
+        exposed,
+        findings
+      )
+      recordOracle(
+        route.route,
+        "window.open",
+        coopStrict,
+        "oracle-window-open-exposed",
+        `Sensitive route "${route.route}" is exposed to window.open opener/COOP oracle (add COOP: same-origin).`,
+        blocked,
+        exposed,
+        findings
+      )
+      recordOracle(
+        route.route,
+        "fetch-no-cors",
+        corsSafe && (corpStrict || secFetch),
+        "oracle-fetch-no-cors-exposed",
+        `Sensitive route "${route.route}" is exposed to cross-origin fetch(no-cors) oracle (add CORP: same-origin or Sec-Fetch-Site guard).`,
+        blocked,
+        exposed,
+        findings
+      )
 
-      if (corpStrict || secFetch || (nosniff && route.contentType === "json")) blocked.push("script")
-      else {
-        exposed.push("script")
-        findings.push({
-          code: "oracle-script-exposed",
-          severity: "error",
-          route: route.route,
-          oracle: "script",
-          message: `Sensitive route "${route.route}" is exposed to cross-origin <script> oracle (add CORP: same-origin, nosniff, or Sec-Fetch-Site check).`,
-        })
-      }
-
-      if (frameBlocked || secFetch) blocked.push("iframe")
-      else {
-        exposed.push("iframe")
-        findings.push({
-          code: "oracle-iframe-exposed",
-          severity: "error",
-          route: route.route,
-          oracle: "iframe",
-          message: `Sensitive route "${route.route}" is exposed to cross-origin <iframe> oracle (add CSP frame-ancestors 'none'/'self' or X-Frame-Options).`,
-        })
-      }
-
-      if (coopStrict) blocked.push("window.open")
-      else {
-        exposed.push("window.open")
-        findings.push({
-          code: "oracle-window-open-exposed",
-          severity: "error",
-          route: route.route,
-          oracle: "window.open",
-          message: `Sensitive route "${route.route}" is exposed to window.open opener/COOP oracle (add COOP: same-origin).`,
-        })
-      }
-
-      if (corsSafe && (corpStrict || secFetch)) blocked.push("fetch-no-cors")
-      else {
-        exposed.push("fetch-no-cors")
-        findings.push({
-          code: "oracle-fetch-no-cors-exposed",
-          severity: "error",
-          route: route.route,
-          oracle: "fetch-no-cors",
-          message: `Sensitive route "${route.route}" is exposed to cross-origin fetch(no-cors) oracle (add CORP: same-origin or Sec-Fetch-Site guard).`,
-        })
-      }
-
-      smtEntries.push({
-        route: route.route,
-        id: `r${i}_${sanitizeSmtId(route.route)}`,
-        corp: corpStrict,
-        coop: coopStrict,
-        frameBlocked,
-        secFetch,
-        nosniff,
-        corsSafe,
-      })
+      smtRouteIds.push(`r${i}_${sanitizeSmtId(route.route)}`)
     }
 
     blockedOracles[route.route] = blocked
@@ -255,6 +253,6 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
     findings,
     blockedOracles,
     exposedOracles,
-    smt2: emitSmt2(smtEntries),
+    smt2: emitSmt2(smtRouteIds),
   }
 }

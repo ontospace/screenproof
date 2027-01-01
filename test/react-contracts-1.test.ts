@@ -1,18 +1,11 @@
+// React contract verification tests: sync store and memo bailout contracts.
 import { describe, expect, test } from "bun:test"
 import { verifyBailoutContracts } from "../src/verify/deep/react-tree/bailout-contracts"
 import { lowerMemoComparatorToSmt } from "../src/verify/deep/react-tree/bailout-contracts-lower"
 import { checkMemoComparatorZ3 } from "../src/verify/deep/react-tree/bayleaf-lower"
 import { loadTypeScript, parseSourceFile } from "../src/verify/ast-utils"
-import { verifyRefsLifecycle } from "../src/verify/deep/react-tree/refs-lifecycle"
 import { verifySyncStore } from "../src/verify/deep/react-tree/sync-store"
-
-const assertLegible = (finding: { readonly message: string; readonly counterexample?: string }): void => {
-  expect(finding.message.length).toBeGreaterThan(15)
-  expect(finding.counterexample).toBeDefined()
-  expect(finding.counterexample!.length).toBeGreaterThan(15)
-  expect(finding.message).not.toMatch(/\(declare-|smt2|UNSAT|SAT\b|∀|∃|λ/i)
-  expect(finding.counterexample!).not.toMatch(/\(declare-|smt2|UNSAT|SAT\b|∀|∃|λ/i)
-}
+import { assertLegibleFinding as assertLegible } from "./helpers/react-contract-asserts"
 
 describe("verifySyncStore", () => {
   test("cue gate skips files without useSyncExternalStore", async () => {
@@ -61,7 +54,7 @@ describe("verifySyncStore", () => {
       },
     ])
     expect(good.findings.filter((f) => f.code === "react-sync-store-unstable-snapshot")).toHaveLength(0)
-  })
+  }, 15_000)
 
   test("flags missing getServerSnapshot under SSR cues only", async () => {
     const bad = await verifySyncStore([
@@ -403,141 +396,5 @@ describe("verifyBailoutContracts", () => {
       },
     ])
     expect(good.findings.filter((f) => f.code === "react-strict-mode-render-write")).toHaveLength(0)
-  })
-})
-
-describe("verifyRefsLifecycle", () => {
-  test("flags React 19 implicit-return callback refs and allows block bodies", async () => {
-    const bad = await verifyRefsLifecycle([
-      {
-        path: "RefCbBad.tsx",
-        code: `
-          import { useRef } from "react"
-          export const C = () => {
-            const elRef = useRef<HTMLDivElement | null>(null)
-            return <div ref={(el) => (elRef.current = el)} />
-          }
-        `,
-      },
-    ])
-    const hits = bad.findings.filter((f) => f.code === "react-callback-ref-implicit-return")
-    expect(hits).toHaveLength(1)
-    assertLegible(hits[0]!)
-
-    const good = await verifyRefsLifecycle([
-      {
-        path: "RefCbOk.tsx",
-        code: `
-          import { useRef } from "react"
-          export const C = () => {
-            const elRef = useRef<HTMLDivElement | null>(null)
-            return <div ref={(el) => { elRef.current = el }} />
-          }
-        `,
-      },
-    ])
-    expect(good.findings.filter((f) => f.code === "react-callback-ref-implicit-return")).toHaveLength(0)
-  })
-
-  test("flags stale ref reads inside effect cleanup and allows captured locals and writes", async () => {
-    const bad = await verifyRefsLifecycle([
-      {
-        path: "StaleRef.tsx",
-        code: `
-          import { useEffect, useRef } from "react"
-          export const C = () => {
-            const btnRef = useRef<HTMLButtonElement | null>(null)
-            useEffect(() => {
-              const onClick = () => {}
-              btnRef.current?.addEventListener("click", onClick)
-              return () => { btnRef.current?.removeEventListener("click", onClick) }
-            }, [])
-            return <button ref={btnRef} />
-          }
-        `,
-      },
-    ])
-    const hits = bad.findings.filter((f) => f.code === "react-cleanup-stale-ref-read")
-    expect(hits).toHaveLength(1)
-    assertLegible(hits[0]!)
-
-    const good = await verifyRefsLifecycle([
-      {
-        path: "CapturedRef.tsx",
-        code: `
-          import { useEffect, useRef } from "react"
-          export const C = () => {
-            const btnRef = useRef<HTMLButtonElement | null>(null)
-            const mountedRef = useRef(true)
-            useEffect(() => {
-              const node = btnRef.current
-              return () => {
-                mountedRef.current = false
-                node?.blur()
-              }
-            }, [])
-            return <button ref={btnRef} />
-          }
-        `,
-      },
-    ])
-    expect(good.findings.filter((f) => f.code === "react-cleanup-stale-ref-read")).toHaveLength(0)
-
-    const imperativeRefs = await verifyRefsLifecycle([
-      {
-        path: "ImperativeCleanup.tsx",
-        code: `
-          import { useEffect, useRef } from "react"
-          export const C = () => {
-            const active = useRef<AbortController | null>(null)
-            const visit = useRef<{ close: () => void } | undefined>(undefined)
-            const seq = useRef(0)
-            useEffect(() => {
-              return () => {
-                active.current?.abort()
-                active.current = null
-                visit.current?.close()
-                seq.current += 1
-                seq.current++
-              }
-            }, [])
-            return <div />
-          }
-        `,
-      },
-    ])
-    expect(imperativeRefs.findings.filter((f) => f.code === "react-cleanup-stale-ref-read")).toHaveLength(0)
-  })
-
-  test("flags useImperativeHandle missing deps array and allows explicit deps", async () => {
-    const bad = await verifyRefsLifecycle([
-      {
-        path: "ImpBad.tsx",
-        code: `
-          import { useImperativeHandle } from "react"
-          export const C = ({ ref }: { ref: any }) => {
-            useImperativeHandle(ref, () => ({ focus: () => {} }))
-            return <input />
-          }
-        `,
-      },
-    ])
-    const hits = bad.findings.filter((f) => f.code === "react-imperative-handle-missing-deps")
-    expect(hits).toHaveLength(1)
-    assertLegible(hits[0]!)
-
-    const good = await verifyRefsLifecycle([
-      {
-        path: "ImpOk.tsx",
-        code: `
-          import { useImperativeHandle } from "react"
-          export const C = ({ ref }: { ref: any }) => {
-            useImperativeHandle(ref, () => ({ focus: () => {} }), [])
-            return <input />
-          }
-        `,
-      },
-    ])
-    expect(good.findings.filter((f) => f.code === "react-imperative-handle-missing-deps")).toHaveLength(0)
   })
 })

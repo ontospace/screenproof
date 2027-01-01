@@ -1,10 +1,17 @@
 # Engines, proof levels, and browser oracle
 
-Formal verification for the rest of us. Screenproof combines formal solvers, model checkers, static IR analyzers, seeded fuzzing, and an optional live browser oracle with zero setup. Every claim and finding carries an exact `ProofLevel` so you always know what was proved and what stayed outside the trust boundary.
+Screenproof combines formal solvers, model checkers, static IR/data-flow analyzers, seeded fuzzing, and an optional live browser oracle. Zero extra solver installs: `@ontoapp/bayleaf` runs Dafny and statically linked Z3 in-process via a SHA-256-verified native addon (auto-downloaded on first run, with WASM fallback). Optional overrides: `BAYLEAF_PATH`, `Z3_PATH`, `BAYLEAF_NATIVE_ADDON_PATH`, `BAYLEAF_MODE=wasm`. Every claim and finding carries an exact `ProofLevel` stating whether it was proved by Bayleaf/Z3, model checked, proved via static IR/data-flow, or observed at runtime.
 
-## Deep verification suites
+## Verification tiers & deep suites
 
-On `standard`, `strict`, and `all` profiles (skipped on `--profile fast` or `--no-deep`), `screenproof check` runs five multi-file suites from `@ontoapp/screenproof/verify`:
+Each verification stage maps explicitly to an assurance tier:
+
+- **Solver-backed formal proofs (`smt-proved`):** Bayleaf verifies Dafny `//@` TypeScript contracts and the 19 Dafny kernels (1 core + 18 across 12 frameworks). Z3 (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order/bailout/concurrent checks, RSC flight-taint and cache-invalidation checks, tenant-purge non-interference, SSRF/path-traversal/origin/proto-clobber string guards, schema containment, loop-carried layout-thrash dependencies, CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
+- **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive statechart/protocol checkers verify all reachable finite states; bounded explorers check up to a stated depth/state bound; the integer-hundredths interval engine proves exact contrast and touch-target bounds.
+- **Structural IR & data-flow passes (`static-ir-proved`, `ast-pattern`):** AST/HIR structural, dominance, taint, purity, and syntax passes verify fast framework, sanitizer, and JSX invariants. Seeded fuzzing emits `property-checked`.
+- **Optional live browser oracle (`oracle-checked`):** `--crawl <url>` verifies real rendered geometry, focus, reflow, CLS, contrast, security headers, and `rAF` frame drops over CDP.
+
+On `standard`, `strict`, and `all` profiles (skipped on `--profile fast` or `--no-deep`), `screenproof check` runs five multi-file suites from `@ontoapp/screenproof/verify` (combining Z3/statechart verification with structural `static-ir-proved` passes):
 
 | Suite                | What it verifies                                                                                                                                                                                |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

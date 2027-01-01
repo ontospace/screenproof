@@ -154,7 +154,8 @@ const scheduleIdleReap = (worker: PoolWorker): void => {
   worker.idleTimer.unref?.()
 }
 
-const clampSeed = (seed: number): number => Math.max(0, Math.floor(Number.isFinite(seed) ? seed : 0)) >>> 0
+/** Normalize a solver random seed into an unsigned 32-bit integer. */
+export const clampSeed = (seed: number): number => Math.max(0, Math.floor(Number.isFinite(seed) ? seed : 0)) >>> 0
 
 const buildFramedScript = (job: PoolJob, marker: string): string => {
   const body = job.smt2.trimEnd()
@@ -291,18 +292,35 @@ const getPool = (bin: string): BinaryPool => {
 
 const hasExitCommand = (smt2: string): boolean => /\(\s*exit\b/.test(smt2)
 
+import { basename } from "node:path"
+
+const isBayleafSmtBin = (bin: string): boolean => /^(?:bayleaf(?:\.exe|\.mjs)?)$/i.test(basename(bin))
+
 const runOneShotZ3 = (bin: string, smt2: string, timeoutMs: number, seed: number, rlimit: number | undefined, signal: AbortSignal | undefined): Promise<RawSmtExecResult> => {
   ensureExitHook()
+  const isBayleaf = isBayleafSmtBin(bin)
+  const isMjs = bin.endsWith(".mjs")
   const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
-  const args = ["-in", `-T:${timeoutSecs}`, `smt.random_seed=${clampSeed(seed)}`]
-  if (rlimit !== undefined && rlimit > 0) args.push(`rlimit=${Math.floor(rlimit)}`)
+  const spawnCmd = isMjs ? process.execPath : bin
+  const args = isBayleaf
+    ? [
+        ...(isMjs ? [bin] : []),
+        "smt",
+        "--stdin",
+        "--timeout",
+        String(Math.max(10, Math.floor(timeoutMs))),
+        "--seed",
+        String(clampSeed(seed)),
+        ...(rlimit !== undefined && rlimit > 0 ? ["--rlimit", String(Math.floor(rlimit))] : []),
+      ]
+    : ["-in", `-T:${timeoutSecs}`, `smt.random_seed=${clampSeed(seed)}`, ...(rlimit !== undefined && rlimit > 0 ? [`rlimit=${Math.floor(rlimit)}`] : [])]
   return new Promise((resolve) => {
     let stdout = ""
     let stderr = ""
     let timedOut = false
     let aborted = false
     let settled = false
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] })
+    const child = spawn(spawnCmd, args, { stdio: ["pipe", "pipe", "pipe"] })
     oneShotChildren.add(child)
 
     const finish = (code: number | null): void => {
@@ -394,7 +412,7 @@ export const executeZ3Pooled = (
   if (signal?.aborted) {
     return Promise.resolve({ stdout: "", stderr: "", timedOut: false, aborted: true, exitCode: null })
   }
-  if (hasExitCommand(smt2)) {
+  if (hasExitCommand(smt2) || isBayleafSmtBin(bin)) {
     return runOneShotZ3(bin, smt2, timeoutMs, seed, rlimit, signal)
   }
   ensureExitHook()

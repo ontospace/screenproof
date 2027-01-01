@@ -69,7 +69,8 @@ export {
 
 const SYNC_STORE_CUE_RE = /\buseSyncExternalStore\b/
 const SYNC_STORE_FILE_CUE_RE = /\b(?:useSyncExternalStore|useLayoutEffect)\b/
-const SSR_CUE_RE = /["']use client["']|\bnext\/|\b@?remix-run\b|\brenderTo(?:String|PipeableStream|ReadableStream)\b|\bhydrateRoot\b|\bssr\b/i
+const RN_IMPORT_RE = /\b(?:from\s+|require\s*\(\s*)["'](?:react-native(?:[-/][^"']*)?|expo(?:[-/][^"']*)?)["']/
+const SSR_CUE_RE = /["']use client["']|\bfrom\s+["'](?:next\/|@?remix-run|react-dom\/server)|\brenderTo(?:String|PipeableStream|ReadableStream)\s*\(|\bhydrateRoot\s*\(/
 
 const findSilentTarget = (ts: TsModule, name: string, fn: FnNode, stateVars: ReadonlySet<string>, helpers: ReadonlySet<string>): string | undefined => {
   if (fn.body === undefined || SUB_NAME_RE.test(name)) return undefined
@@ -226,7 +227,7 @@ type StoreObs = {
   readonly snaps: SnapSpec[]
   readonly subs: SubSpec[]
   readonly fences: CommitFenceSpec[]
-  readonly meta: Map<string, { readonly name: string; readonly line: number; readonly branch: string }>
+  readonly meta: Map<string, { readonly name: string; readonly line: number; readonly branch: string; readonly multiBranch: boolean }>
 }
 type BranchAcc = { mut: boolean; notify: boolean; readonly branches: StoreBranchSpec[] }
 
@@ -289,7 +290,7 @@ const collectStoreFnOb = (ts: TsModule, unit: ParseUnit, name: string, fn: FnNod
   const branches = extractFnStoreBranches(ts, fn.body, stateVars, helpers, unit.sf)
   const id = `StoreNotify_${safeDafnyId(name, "fn")}_${obs.fns.length}`
   obs.fns.push({ id, name, branches })
-  obs.meta.set(id, { name, line: lineOf(unit.sf, fn), branch: branches.find(isSilentBranch)?.cond ?? "default" })
+  obs.meta.set(id, { name, line: lineOf(unit.sf, fn), branch: branches.find(isSilentBranch)?.cond ?? "default", multiBranch: branches.length >= 2 })
 }
 
 const recordSyncStoreCallOb = (ts: TsModule, call: CallExpr, localFns: ReadonlyMap<string, FnNode>, obs: StoreObs): void => {
@@ -343,11 +344,12 @@ const collectFileStoreObs = (ts: TsModule, unit: ParseUnit): StoreObs => {
   return obs
 }
 
-type StoreFnMeta = { readonly file: string; readonly name: string; readonly line: number; readonly branch: string }
+type StoreFnMeta = { readonly file: string; readonly name: string; readonly line: number; readonly branch: string; readonly multiBranch: boolean }
 type StoreBatchAcc = {
   readonly fnMeta: Map<string, StoreFnMeta[]>
   readonly fallbackIds: Set<string>
   readonly matched: Set<string>
+  hasMultiBranch: boolean
 }
 
 const storeFnSig = (fn: StoreFnSpec): string => {
@@ -358,7 +360,10 @@ const storeFnSig = (fn: StoreFnSpec): string => {
 const enqueueOneStoreFn = (file: string, fn: StoreFnSpec, obs: StoreObs, kb: ReturnType<SharedKernelBatch["forKernel"]>, acc: StoreBatchAcc): void => {
   const id = kb.add(storeFnSig(fn), "StoreNotify", (lid) => emitStoreFn({ ...fn, id: lid }))
   const m = obs.meta.get(fn.id)
-  if (m !== undefined) pushMeta(acc.fnMeta, id, { file, ...m })
+  if (m !== undefined) {
+    pushMeta(acc.fnMeta, id, { file, ...m })
+    if (m.multiBranch) acc.hasMultiBranch = true
+  }
   if (fn.branches.some(isSilentBranch)) acc.fallbackIds.add(id)
 }
 
@@ -385,29 +390,45 @@ const collectOneStoreFile = (
 ): void => {
   if (!SYNC_STORE_FILE_CUE_RE.test(file.code)) return
   const unit = { path: file.path, sf: getReactSourceFile(ts, file, opts.astCache) }
-  inspectUnit(ts, unit, hasSsr, findings)
+  const fileHasSsr = hasSsr && !RN_IMPORT_RE.test(file.code)
+  inspectUnit(ts, unit, fileHasSsr, findings)
   const obs = collectFileStoreObs(ts, unit)
   enqueueStoreObs(unit.path, obs, batch, acc)
   acc.matched.add(unit.path)
 }
 
-const finishStoreResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
-  const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
+const finishStoreResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasSymbolicStore: boolean): ReactTreeCheckResult => {
+  const level = hasSymbolicStore ? ("smt-proved" as const) : ("static-ir-proved" as const)
   const ok = !findings.some((f) => f.severity === "error")
   const proved = ok
-    ? [{ subject: "useSyncExternalStore", property: "ExternalStoreContract", level, detail: "All checked external store contracts passed ReactExternalStore verification." }]
+    ? [
+        {
+          subject: "useSyncExternalStore",
+          property: "ExternalStoreContract",
+          level,
+          detail: hasSymbolicStore
+            ? "Multi-branch store update notification invariant (Apply_<fn>) proved against ReactExternalStore."
+            : "All checked external store contracts passed ReactExternalStore verification.",
+        },
+      ]
     : []
-  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+  return upgradeResultWithReceipts(findings, proved, receipts, hasSymbolicStore)
 }
 
-const applyStoreSilentFindings = (acc: StoreBatchAcc, hitIds: ReadonlySet<string>, findings: ReactTreeDeepFinding[], level: "smt-proved" | "static-ir-proved"): void => {
+const applyStoreSilentFindings = (acc: StoreBatchAcc, hitIds: ReadonlySet<string>, findings: ReactTreeDeepFinding[], active: boolean): void => {
   acc.fnMeta.forEach((metas, id) => {
-    for (const m of metas) maybeEmitSilent(m.file, id, m, hitIds, findings, level)
+    for (const m of metas) {
+      const level = active && m.multiBranch ? "smt-proved" : "static-ir-proved"
+      maybeEmitSilent(m.file, id, m, hitIds, findings, level)
+    }
   })
 }
 
-const markMatchedStoreSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
-  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+const markMatchedStoreSmt = (findings: readonly ReactTreeDeepFinding[], acc: StoreBatchAcc): ReactTreeDeepFinding[] => {
+  const multiNames = new Set<string>()
+  acc.fnMeta.forEach((metas) => metas.forEach((m) => (m.multiBranch ? multiNames.add(`${m.file}::${m.name}`) : undefined)))
+  return findings.map((f) => (f.code === "react-sync-store-silent-mutation" && multiNames.has(`${f.file}::${f.component}`) ? { ...f, level: "smt-proved" as const } : f))
+}
 
 const resolveStoreHitIds = (res: ReturnType<SharedKernelBatch["resultOf"]>, fallbackIds: ReadonlySet<string>): ReadonlySet<string> => {
   if (res?.status === "refuted") return failedMemberSet(res)
@@ -417,8 +438,9 @@ const resolveStoreHitIds = (res: ReturnType<SharedKernelBatch["resultOf"]>, fall
 const finalizeStoreBatch = (acc: StoreBatchAcc, findings: ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
   const res = batch.resultOf("react/ExternalStore")
   const active = isKernelResActive(res)
-  applyStoreSilentFindings(acc, resolveStoreHitIds(res, acc.fallbackIds), findings, active ? "smt-proved" : "static-ir-proved")
-  return finishStoreResult(active ? markMatchedStoreSmt(findings, acc.matched) : findings, receiptOf(res), active)
+  const hasSymbolicStore = active && acc.hasMultiBranch
+  applyStoreSilentFindings(acc, resolveStoreHitIds(res, acc.fallbackIds), findings, active)
+  return finishStoreResult(hasSymbolicStore ? markMatchedStoreSmt(findings, acc) : findings, receiptOf(res), hasSymbolicStore)
 }
 
 /** Collect `useSyncExternalStore` obligations across matched files into a shared `ExternalStore` kernel batch. */
@@ -428,7 +450,7 @@ export const prepareSyncStore = async (files: readonly ReactTreeSourceFile[], op
   if (ts === undefined) return emptyCheckResult
   const hasSsr = files.some((f) => SSR_CUE_RE.test(f.code))
   const findings: ReactTreeDeepFinding[] = []
-  const acc: StoreBatchAcc = { fnMeta: new Map(), fallbackIds: new Set(), matched: new Set() }
+  const acc: StoreBatchAcc = { fnMeta: new Map(), fallbackIds: new Set(), matched: new Set(), hasMultiBranch: false }
   for (const file of files) collectOneStoreFile(ts, file, hasSsr, opts, batch, findings, acc)
   return () => finalizeStoreBatch(acc, findings, batch)
 }

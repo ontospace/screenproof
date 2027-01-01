@@ -27,8 +27,8 @@ const GLOBAL_TIMER_RECEIVERS = new Set(["window", "globalThis"])
 
 const stateVarForSetter = (setter: string): string | undefined => {
   const match = SETTER_RE.exec(setter)
-  if (match === null) return undefined
-  const stem = match[1]!
+  const stem = match?.[1]
+  if (stem === undefined) return undefined
   return `${stem.charAt(0).toLowerCase()}${stem.slice(1)}`
 }
 

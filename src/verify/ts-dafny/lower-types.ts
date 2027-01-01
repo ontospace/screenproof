@@ -2,12 +2,18 @@
 import type { TsModule, TsNode, TsSourceFile } from "./../ast-utils"
 import type { IrField, IrType, IrTypeDecl, IrVariant } from "./types"
 
+export interface EnumMemberInfo {
+  readonly ctor: string
+  readonly value?: string | number
+}
+
 export interface TypeEnv {
   readonly decls: Map<string, IrTypeDecl>
   readonly opaqueTypes: Set<string>
   readonly typeHints: Map<string, "nat" | "int" | "real">
   readonly realVars: Set<string>
   readonly stringLiteralUnions: Set<string>
+  readonly enums: Map<string, Map<string, EnumMemberInfo>>
 }
 
 export const createTypeEnv = (): TypeEnv => ({
@@ -16,14 +22,15 @@ export const createTypeEnv = (): TypeEnv => ({
   typeHints: new Map(),
   realVars: new Set(),
   stringLiteralUnions: new Set(),
+  enums: new Map(),
 })
 
-const PRIM_INT: IrType = { kind: "prim", name: "int" }
-const PRIM_REAL: IrType = { kind: "prim", name: "real" }
-const PRIM_BOOL: IrType = { kind: "prim", name: "bool" }
-const PRIM_STRING: IrType = { kind: "prim", name: "string" }
+export const PRIM_INT: IrType = { kind: "prim", name: "int" }
+export const PRIM_REAL: IrType = { kind: "prim", name: "real" }
+export const PRIM_BOOL: IrType = { kind: "prim", name: "bool" }
+export const PRIM_STRING: IrType = { kind: "prim", name: "string" }
 const PRIM_UNIT: IrType = { kind: "prim", name: "unit" }
-const UNKNOWN_TYPE: IrType = { kind: "unknown" }
+export const UNKNOWN_TYPE: IrType = { kind: "unknown" }
 
 const toDafnyIdent = (name: string): string => {
   const cleaned = name.replace(/[^A-Za-z0-9_]/g, "_")
@@ -65,6 +72,95 @@ const lowerMembers = (ts: TsModule, members: readonly import("typescript").TypeE
   return fields
 }
 
+const extractStringKeySet = (ts: TsModule, node: import("typescript").TypeNode | undefined): ReadonlySet<string> | undefined => {
+  if (node === undefined) return undefined
+  if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return new Set([node.literal.text])
+  if (ts.isUnionTypeNode(node)) {
+    const keys = new Set<string>()
+    for (const member of node.types) {
+      if (ts.isLiteralTypeNode(member) && ts.isStringLiteral(member.literal)) keys.add(member.literal.text)
+      else return undefined
+    }
+    return keys
+  }
+  return undefined
+}
+
+const resolveRecordDecl = (
+  ts: TsModule,
+  node: import("typescript").TypeNode | undefined,
+  env: TypeEnv,
+  preferReal: boolean
+): { readonly name: string; readonly fields: readonly IrField[]; readonly typeParams: readonly string[] } | undefined => {
+  if (node === undefined) return undefined
+  if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+    const target = env.decls.get(toDafnyIdent(node.typeName.text)) ?? env.decls.get(node.typeName.text)
+    if (target?.kind === "record") return target
+  }
+  if (ts.isTypeLiteralNode(node)) {
+    const fields = lowerMembers(ts, node.members, env, preferReal)
+    return { name: `Rec_${fields.map((f) => toDafnyIdent(f.name)).join("_") || "Empty"}`, fields, typeParams: [] }
+  }
+  return undefined
+}
+
+const lowerPickOmitRef = (ts: TsModule, mode: "Pick" | "Omit", args: readonly import("typescript").TypeNode[], env: TypeEnv, preferReal: boolean): IrType | undefined => {
+  const base = resolveRecordDecl(ts, args[0], env, preferReal)
+  const keys = extractStringKeySet(ts, args[1])
+  if (base === undefined || keys === undefined) return undefined
+  const fields = mode === "Pick" ? base.fields.filter((f) => keys.has(f.name)) : base.fields.filter((f) => !keys.has(f.name))
+  const keyTag = [...keys].sort().map(toDafnyIdent).join("_")
+  const name = `${mode}_${toDafnyIdent(base.name)}_${keyTag || "None"}`
+  if (!env.decls.has(name)) {
+    env.decls.set(name, { kind: "record", name, typeParams: base.typeParams, fields })
+  }
+  return { kind: "named", name }
+}
+
+const lowerNonNullableRef = (ts: TsModule, arg: import("typescript").TypeNode | undefined, env: TypeEnv, preferReal: boolean): IrType => {
+  if (arg === undefined) return UNKNOWN_TYPE
+  if (ts.isUnionTypeNode(arg)) {
+    const nonNull = arg.types.filter((t) => !isNullOrUndefined(ts, t))
+    if (nonNull.length === 1) return lowerTypeNode(ts, nonNull[0]!, env, preferReal)
+    if (nonNull.length > 1) return lowerUnionMembers(ts, nonNull, env, preferReal)
+  }
+  const lowered = lowerTypeNode(ts, arg, env, preferReal)
+  return lowered.kind === "option" ? lowered.inner : lowered
+}
+
+const lowerExcludeExtractRef = (
+  ts: TsModule,
+  mode: "Exclude" | "Extract",
+  args: readonly import("typescript").TypeNode[],
+  env: TypeEnv,
+  preferReal: boolean
+): IrType | undefined => {
+  const first = args[0]
+  const second = args[1]
+  if (first === undefined || second === undefined) return undefined
+  const filterKeys = extractStringKeySet(ts, second)
+  const baseDecl = ts.isTypeReferenceNode(first) && ts.isIdentifier(first.typeName) ? env.decls.get(toDafnyIdent(first.typeName.text)) : undefined
+  if (baseDecl?.kind === "alias" && baseDecl.literalValues && filterKeys !== undefined) {
+    const kept = baseDecl.literalValues.filter((v) => {
+      const hit = typeof v === "string" && filterKeys.has(v)
+      return mode === "Extract" ? hit : !hit
+    })
+    if (kept.length === 0) return PRIM_UNIT
+    if (kept.every((v) => typeof v === "string")) return PRIM_STRING
+    if (kept.every((v) => typeof v === "boolean")) return PRIM_BOOL
+    return preferReal ? PRIM_REAL : PRIM_INT
+  }
+  if (ts.isUnionTypeNode(first) && filterKeys !== undefined) {
+    const kept = first.types.filter((t) => {
+      const v = extractLiteralValue(ts, t)
+      const hit = typeof v === "string" && filterKeys.has(v)
+      return mode === "Extract" ? hit : !hit
+    })
+    if (kept.length === 1) return lowerTypeNode(ts, kept[0]!, env, preferReal)
+  }
+  return undefined
+}
+
 const lowerTypeRef = (ts: TsModule, node: import("typescript").TypeReferenceNode, env: TypeEnv, preferReal: boolean): IrType => {
   const rawName = ts.isIdentifier(node.typeName) ? node.typeName.text : node.typeName.getText()
   const args = node.typeArguments ?? []
@@ -77,6 +173,16 @@ const lowerTypeRef = (ts: TsModule, node: import("typescript").TypeReferenceNode
   if (rawName === "Record") return { kind: "map", key: arg0.kind === "unknown" ? PRIM_STRING : arg0, value: arg1 }
   if (rawName === "Readonly") return arg0
   if (rawName === "Partial") return lowerPartialRef(ts, args[0], env, preferReal)
+  if (rawName === "Required") return lowerRequiredRef(ts, args[0], env, preferReal)
+  if (rawName === "Pick" || rawName === "Omit") {
+    const po = lowerPickOmitRef(ts, rawName, args, env, preferReal)
+    if (po !== undefined) return po
+  }
+  if (rawName === "NonNullable") return lowerNonNullableRef(ts, args[0], env, preferReal)
+  if (rawName === "Exclude" || rawName === "Extract") {
+    const ee = lowerExcludeExtractRef(ts, rawName, args, env, preferReal)
+    if (ee !== undefined) return ee
+  }
   if (rawName === "Promise") return arg0
   if (rawName === "Option" && args.length === 1) return { kind: "option", inner: arg0 }
   if (rawName === "Result" && args.length === 2) return { kind: "result", ok: arg0, err: arg1 }
@@ -84,6 +190,7 @@ const lowerTypeRef = (ts: TsModule, node: import("typescript").TypeReferenceNode
   if (rawName === "boolean") return PRIM_BOOL
   if (rawName === "string") return PRIM_STRING
   if (rawName === "bigint") return PRIM_INT
+  if (rawName === "Date") return PRIM_INT
 
   const loweredArgs = args.map((a) => lowerTypeNode(ts, a, env, preferReal))
   return loweredArgs.length > 0 ? { kind: "named", name: toDafnyIdent(rawName), typeArgs: loweredArgs } : { kind: "named", name: toDafnyIdent(rawName) }
@@ -91,27 +198,43 @@ const lowerTypeRef = (ts: TsModule, node: import("typescript").TypeReferenceNode
 
 const lowerPartialRef = (ts: TsModule, arg: import("typescript").TypeNode | undefined, env: TypeEnv, preferReal: boolean): IrType => {
   if (arg === undefined) return { kind: "map", key: PRIM_STRING, value: UNKNOWN_TYPE }
-  if (ts.isTypeReferenceNode(arg) && ts.isIdentifier(arg.typeName)) {
-    const target = env.decls.get(arg.typeName.text)
-    if (target?.kind === "record") {
-      const partialName = `Partial_${target.name}`
-      if (!env.decls.has(partialName)) {
-        env.decls.set(partialName, {
-          kind: "record",
-          name: partialName,
-          typeParams: target.typeParams,
-          fields: target.fields.map((f) => ({ name: f.name, type: f.type.kind === "option" ? f.type : { kind: "option", inner: f.type }, optional: true })),
-        })
-      }
-      return { kind: "named", name: partialName }
+  const target = resolveRecordDecl(ts, arg, env, preferReal)
+  if (target !== undefined) {
+    const partialName = `Partial_${target.name}`
+    if (!env.decls.has(partialName)) {
+      env.decls.set(partialName, {
+        kind: "record",
+        name: partialName,
+        typeParams: target.typeParams,
+        fields: target.fields.map((f) => ({ name: f.name, type: f.type.kind === "option" ? f.type : { kind: "option", inner: f.type }, optional: true })),
+      })
     }
+    return { kind: "named", name: partialName }
   }
   return { kind: "map", key: PRIM_STRING, value: lowerTypeNode(ts, arg, env, preferReal) }
 }
 
-const lowerUnionType = (ts: TsModule, node: import("typescript").UnionTypeNode, env: TypeEnv, preferReal: boolean): IrType => {
-  const nullable = node.types.some((t) => isNullOrUndefined(ts, t))
-  const nonNull = node.types.filter((t) => !isNullOrUndefined(ts, t))
+const lowerRequiredRef = (ts: TsModule, arg: import("typescript").TypeNode | undefined, env: TypeEnv, preferReal: boolean): IrType => {
+  if (arg === undefined) return { kind: "map", key: PRIM_STRING, value: UNKNOWN_TYPE }
+  const target = resolveRecordDecl(ts, arg, env, preferReal)
+  if (target !== undefined) {
+    const reqName = `Required_${target.name}`
+    if (!env.decls.has(reqName)) {
+      env.decls.set(reqName, {
+        kind: "record",
+        name: reqName,
+        typeParams: target.typeParams,
+        fields: target.fields.map((f) => ({ name: f.name, type: f.type.kind === "option" ? f.type.inner : f.type })),
+      })
+    }
+    return { kind: "named", name: reqName }
+  }
+  return lowerTypeNode(ts, arg, env, preferReal)
+}
+
+const lowerUnionMembers = (ts: TsModule, types: readonly import("typescript").TypeNode[], env: TypeEnv, preferReal: boolean): IrType => {
+  const nullable = types.some((t) => isNullOrUndefined(ts, t))
+  const nonNull = types.filter((t) => !isNullOrUndefined(ts, t))
   if (nonNull.length === 0) return { kind: "option", inner: UNKNOWN_TYPE }
   if (nonNull.length === 1) {
     const inner = lowerTypeNode(ts, nonNull[0]!, env, preferReal)
@@ -126,6 +249,8 @@ const lowerUnionType = (ts: TsModule, node: import("typescript").UnionTypeNode, 
   return nullable ? { kind: "option", inner: UNKNOWN_TYPE } : UNKNOWN_TYPE
 }
 
+const lowerUnionType = (ts: TsModule, node: import("typescript").UnionTypeNode, env: TypeEnv, preferReal: boolean): IrType => lowerUnionMembers(ts, node.types, env, preferReal)
+
 /** Lower a single TypeScript `TypeNode` into an `IrType`. */
 export const lowerTypeNode = (ts: TsModule, node: import("typescript").TypeNode | undefined, env: TypeEnv, preferReal = false): IrType => {
   if (node === undefined) return UNKNOWN_TYPE
@@ -137,6 +262,20 @@ export const lowerTypeNode = (ts: TsModule, node: import("typescript").TypeNode 
   if (node.kind === ts.SyntaxKind.VoidKeyword || node.kind === ts.SyntaxKind.UndefinedKeyword || node.kind === ts.SyntaxKind.NeverKeyword) return PRIM_UNIT
   if (node.kind === ts.SyntaxKind.NullKeyword) return { kind: "option", inner: UNKNOWN_TYPE }
   if (node.kind === ts.SyntaxKind.AnyKeyword || node.kind === ts.SyntaxKind.UnknownKeyword) return UNKNOWN_TYPE
+  if (ts.isIndexedAccessTypeNode(node)) {
+    const obj = lowerTypeNode(ts, node.objectType, env, preferReal)
+    if (obj.kind === "seq") return obj.elem
+    if (ts.isTypeReferenceNode(node.objectType) && ts.isIdentifier(node.objectType.typeName)) {
+      const target = env.decls.get(toDafnyIdent(node.objectType.typeName.text))
+      if (target?.kind === "record" && ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
+        const keyName = node.indexType.literal.text
+        const field = target.fields.find((f) => f.name === keyName)
+        if (field !== undefined) return field.type
+      }
+    }
+    if (ts.isTypeQueryNode(node.objectType) && node.indexType.kind === ts.SyntaxKind.NumberKeyword) return PRIM_STRING
+    return UNKNOWN_TYPE
+  }
   if (ts.isArrayTypeNode(node)) return { kind: "seq", elem: lowerTypeNode(ts, node.elementType, env, preferReal) }
   if (ts.isTypeOperatorNode(node)) return lowerTypeNode(ts, node.type, env, preferReal)
   if (ts.isTupleTypeNode(node)) {
@@ -154,7 +293,7 @@ export const lowerTypeNode = (ts: TsModule, node: import("typescript").TypeNode 
   if (ts.isUnionTypeNode(node)) return lowerUnionType(ts, node, env, preferReal)
   if (ts.isTypeLiteralNode(node)) {
     const fields = lowerMembers(ts, node.members, env, preferReal)
-    const anonName = `Rec_${fields.map((f) => f.name).join("_") || "Empty"}`
+    const anonName = `Rec_${fields.map((f) => toDafnyIdent(f.name)).join("_") || "Empty"}`
     if (!env.decls.has(anonName)) env.decls.set(anonName, { kind: "record", name: anonName, typeParams: [], fields })
     return { kind: "named", name: anonName }
   }
@@ -230,12 +369,35 @@ const lowerTypeAlias = (ts: TsModule, stmt: import("typescript").TypeAliasDeclar
   return { kind: "alias", name, typeParams, target: lowerTypeNode(ts, t, env) }
 }
 
-const lowerEnum = (ts: TsModule, stmt: import("typescript").EnumDeclaration, _env: TypeEnv): IrTypeDecl => {
+const lowerEnum = (ts: TsModule, stmt: import("typescript").EnumDeclaration, env: TypeEnv): IrTypeDecl => {
   const name = toDafnyIdent(stmt.name.text)
-  const variants: IrVariant[] = stmt.members.map((m) => ({
-    name: `${name}_${capitalize(toDafnyIdent(ts.isIdentifier(m.name) ? m.name.text : m.name.getText()))}`,
-    fields: [],
-  }))
+  const used = new Set<string>()
+  const memberMap = new Map<string, EnumMemberInfo>()
+  let nextNum = 0
+  const variants: IrVariant[] = stmt.members.map((m) => {
+    const rawKey = ts.isIdentifier(m.name) ? m.name.text : ts.isStringLiteral(m.name) ? m.name.text : m.name.getText()
+    let ctor = `${name}_${capitalize(toDafnyIdent(rawKey))}`
+    while (used.has(ctor)) ctor = `${ctor}_`
+    used.add(ctor)
+    let value: string | number | undefined
+    if (m.initializer !== undefined) {
+      if (ts.isStringLiteral(m.initializer) || ts.isNoSubstitutionTemplateLiteral(m.initializer)) value = m.initializer.text
+      else if (ts.isNumericLiteral(m.initializer)) {
+        value = Number(m.initializer.text)
+        nextNum = value + 1
+      } else if (ts.isPrefixUnaryExpression(m.initializer) && m.initializer.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(m.initializer.operand)) {
+        value = -Number(m.initializer.operand.text)
+        nextNum = value + 1
+      }
+    } else {
+      value = nextNum
+      nextNum += 1
+    }
+    memberMap.set(rawKey, value !== undefined ? { ctor, value } : { ctor })
+    return { name: ctor, fields: [] }
+  })
+  env.enums.set(name, memberMap)
+  if (stmt.name.text !== name) env.enums.set(stmt.name.text, memberMap)
   return { kind: "datatype", name, typeParams: [], variants }
 }
 
@@ -255,6 +417,9 @@ export const collectTypeDecls = (ts: TsModule, sf: TsSourceFile, env: TypeEnv): 
     }
   }
 }
+
+export const irTypeToClass = (t: IrType): "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown" =>
+  t.kind === "prim" ? (t.name === "unit" ? "unknown" : t.name === "nat" ? "int" : t.name) : t.kind === "seq" || t.kind === "set" || t.kind === "map" ? t.kind : "unknown"
 
 /** Check whether a lowered type is equivalent to Dafny `real`. */
 export const isRealType = (t: IrType): boolean => t.kind === "prim" && t.name === "real"
@@ -301,6 +466,6 @@ export const formatIrType = (t: IrType): string => {
     case "literal":
       return typeof t.value === "string" ? "string" : typeof t.value === "boolean" ? "bool" : Number.isInteger(t.value) ? "int" : "real"
     case "unknown":
-      return "int"
+      return "__UnresolvedType__"
   }
 }

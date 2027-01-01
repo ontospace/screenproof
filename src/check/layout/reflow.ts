@@ -127,21 +127,20 @@ export const checkClsZero = (
 ): { readonly ok: boolean; readonly spec: LinearSpec; readonly smt2: string; readonly dafny: string; readonly diagnostics: readonly RuleDiagnostic[] } => {
   const diagnostics: RuleDiagnostic[] = []
   const properties: LinearConstraint[] = []
+  const axes = [
+    ["dx", "x"],
+    ["dy", "y"],
+    ["dw", "width"],
+    ["dh", "height"],
+  ] as const
   for (const p of pairs) {
-    properties.push(linearConstraint(`${p.id}_dx_upper`, lSub(lConst(p.after.x), lConst(p.before.x)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dx_lower`, lSub(lConst(p.before.x), lConst(p.after.x)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dy_upper`, lSub(lConst(p.after.y), lConst(p.before.y)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dy_lower`, lSub(lConst(p.before.y), lConst(p.after.y)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dw_upper`, lSub(lConst(p.after.width), lConst(p.before.width)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dw_lower`, lSub(lConst(p.before.width), lConst(p.after.width)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dh_upper`, lSub(lConst(p.after.height), lConst(p.before.height)), "<=", lConst(tolerancePx)))
-    properties.push(linearConstraint(`${p.id}_dh_lower`, lSub(lConst(p.before.height), lConst(p.after.height)), "<=", lConst(tolerancePx)))
-    if (
-      Math.abs(p.after.x - p.before.x) > tolerancePx ||
-      Math.abs(p.after.y - p.before.y) > tolerancePx ||
-      Math.abs(p.after.width - p.before.width) > tolerancePx ||
-      Math.abs(p.after.height - p.before.height) > tolerancePx
-    ) {
+    let shifted = false
+    for (const [label, field] of axes) {
+      properties.push(linearConstraint(`${p.id}_${label}_upper`, lSub(lConst(p.after[field]), lConst(p.before[field])), "<=", lConst(tolerancePx)))
+      properties.push(linearConstraint(`${p.id}_${label}_lower`, lSub(lConst(p.before[field]), lConst(p.after[field])), "<=", lConst(tolerancePx)))
+      if (Math.abs(p.after[field] - p.before[field]) > tolerancePx) shifted = true
+    }
+    if (shifted) {
       diagnostics.push({
         ruleId: "screenproof/cls-shift",
         severity: "error",

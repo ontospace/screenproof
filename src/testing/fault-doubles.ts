@@ -1,5 +1,6 @@
 // Deterministic zero-dep fault-injection doubles for WebSocket, storage, and virtual clock.
 import {
+  DEFAULT_FAULT_SEED,
   DroppedReplyError,
   InjectedStatusError,
   StorageQuotaError,
@@ -50,18 +51,33 @@ export interface FaultWebSocket {
   readonly reset: () => void
 }
 
+const DEFAULT_FLUSH_MAX_FIRES = 1000
+
 /** Create a seeded, deterministic WebSocket fault double. */
 export const createFaultWebSocket = (options: FaultWebSocketOptions = {}): FaultWebSocket => {
   let state: "connecting" | "open" | "closed" = "connecting"
   let sendCount = 0
   let dropRemaining = 0
-  let roll = makeSeededRoll(options.seed ?? 1337)
+  let roll = makeSeededRoll(options.seed ?? DEFAULT_FAULT_SEED)
   const sent: string[] = []
   const received: string[] = []
   const events: FaultWebSocketEvent[] = []
   const openHandlers = new Set<() => void>()
   const msgHandlers = new Set<(payload: string) => void>()
   const closeHandlers = new Set<(code: number, reason: string) => void>()
+
+  const shouldDrop = (payload: string): boolean => {
+    if (dropRemaining > 0) {
+      dropRemaining -= 1
+      events.push({ kind: "drop", payload })
+      return true
+    }
+    if (options.dropRate !== undefined && roll(options.dropRate)) {
+      events.push({ kind: "drop", payload })
+      return true
+    }
+    return false
+  }
 
   const connect = (): void => {
     state = "open"
@@ -83,11 +99,7 @@ export const createFaultWebSocket = (options: FaultWebSocketOptions = {}): Fault
       close(options.closeCode ?? 1006, "Simulated close on send")
       return
     }
-    if (dropRemaining > 0 || (options.dropRate !== undefined && roll(options.dropRate))) {
-      if (dropRemaining > 0) dropRemaining -= 1
-      events.push({ kind: "drop", payload })
-      return
-    }
+    if (shouldDrop(payload)) return
     sent.push(payload)
     events.push({ kind: "send", payload })
     if (options.duplicateRate !== undefined && roll(options.duplicateRate)) {
@@ -98,11 +110,7 @@ export const createFaultWebSocket = (options: FaultWebSocketOptions = {}): Fault
 
   const receive = (payload: string): void => {
     if (state !== "open") return
-    if (dropRemaining > 0 || (options.dropRate !== undefined && roll(options.dropRate))) {
-      if (dropRemaining > 0) dropRemaining -= 1
-      events.push({ kind: "drop", payload })
-      return
-    }
+    if (shouldDrop(payload)) return
     received.push(payload)
     events.push({ kind: "receive", payload })
     for (const h of msgHandlers) h(payload)
@@ -151,7 +159,7 @@ export const createFaultWebSocket = (options: FaultWebSocketOptions = {}): Fault
       state = "connecting"
       sendCount = 0
       dropRemaining = 0
-      roll = makeSeededRoll(options.seed ?? 1337)
+      roll = makeSeededRoll(options.seed ?? DEFAULT_FAULT_SEED)
       sent.length = 0
       received.length = 0
       events.length = 0
@@ -191,7 +199,7 @@ export const createFaultStorage = (options: FaultStorageOptions = {}): FaultStor
   const data = new Map<string, string>()
   const events: FaultStorageEvent[] = []
   let writes = 0
-  let roll = makeSeededRoll(options.seed ?? 1337)
+  let roll = makeSeededRoll(options.seed ?? DEFAULT_FAULT_SEED)
 
   const usedBytes = (skipKey?: string): number => {
     let total = 0
@@ -243,7 +251,7 @@ export const createFaultStorage = (options: FaultStorageOptions = {}): FaultStor
       data.clear()
       events.length = 0
       writes = 0
-      roll = makeSeededRoll(options.seed ?? 1337)
+      roll = makeSeededRoll(options.seed ?? DEFAULT_FAULT_SEED)
     },
   }
 }
@@ -291,7 +299,7 @@ export const createFaultClock = (options: FaultClockOptions = {}): FaultClock =>
   const maxJitter = Math.max(0, Math.trunc(options.jitterMs ?? 0))
   let currentMs = initialMs
   let nextId = 1
-  let rng = normalizeSeed(Math.trunc(options.seed ?? 1337))
+  let rng = normalizeSeed(Math.trunc(options.seed ?? DEFAULT_FAULT_SEED))
   const tasks = new Map<number, TimerTask>()
   const events: FaultClockEvent[] = []
 
@@ -322,29 +330,27 @@ export const createFaultClock = (options: FaultClockOptions = {}): FaultClock =>
     task.cb()
   }
 
+  const scheduleTask = (cb: () => void, delayMs: number, intervalMs?: number): number => {
+    const id = nextId++
+    const dueMs = currentMs + delayMs + jitter()
+    tasks.set(id, { id, dueMs, ...(intervalMs !== undefined ? { intervalMs } : {}), cb })
+    events.push({ kind: "schedule", atMs: dueMs, timerId: id })
+    return id
+  }
+
+  const cancelTask = (id: number): void => {
+    if (tasks.delete(id)) events.push({ kind: "cancel", atMs: currentMs, timerId: id })
+  }
+
   return {
     now: () => currentMs,
-    setTimeout: (cb, delayMs) => {
-      const id = nextId++
-      const dueMs = currentMs + Math.max(0, Math.trunc(delayMs)) + jitter()
-      tasks.set(id, { id, dueMs, cb })
-      events.push({ kind: "schedule", atMs: dueMs, timerId: id })
-      return id
-    },
-    clearTimeout: (id) => {
-      if (tasks.delete(id)) events.push({ kind: "cancel", atMs: currentMs, timerId: id })
-    },
+    setTimeout: (cb, delayMs) => scheduleTask(cb, Math.max(0, Math.trunc(delayMs))),
+    clearTimeout: cancelTask,
     setInterval: (cb, intervalMs) => {
-      const id = nextId++
       const safeInterval = Math.max(1, Math.trunc(intervalMs))
-      const dueMs = currentMs + safeInterval + jitter()
-      tasks.set(id, { id, dueMs, intervalMs: safeInterval, cb })
-      events.push({ kind: "schedule", atMs: dueMs, timerId: id })
-      return id
+      return scheduleTask(cb, safeInterval, safeInterval)
     },
-    clearInterval: (id) => {
-      if (tasks.delete(id)) events.push({ kind: "cancel", atMs: currentMs, timerId: id })
-    },
+    clearInterval: cancelTask,
     tick: (ms) => {
       const target = currentMs + Math.max(0, ms)
       let fired = 0
@@ -364,7 +370,7 @@ export const createFaultClock = (options: FaultClockOptions = {}): FaultClock =>
       fireTask(task)
       return true
     },
-    flush: (maxFires = 1000) => {
+    flush: (maxFires = DEFAULT_FLUSH_MAX_FIRES) => {
       let fired = 0
       while (fired < maxFires) {
         const task = nextTask()
@@ -383,7 +389,7 @@ export const createFaultClock = (options: FaultClockOptions = {}): FaultClock =>
     reset: () => {
       currentMs = initialMs
       nextId = 1
-      rng = normalizeSeed(Math.trunc(options.seed ?? 1337))
+      rng = normalizeSeed(Math.trunc(options.seed ?? DEFAULT_FAULT_SEED))
       tasks.clear()
       events.length = 0
     },

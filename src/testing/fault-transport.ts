@@ -67,6 +67,8 @@ export interface FaultTransport<Req = unknown, Res = unknown> extends TransportA
   readonly reset: () => void
 }
 
+export const DEFAULT_FAULT_SEED = 1337
+
 /** Create a deterministic seeded Bernoulli predicate from a PRNG seed. */
 export const makeSeededRoll = (seed: number): ((rate: number) => boolean) => {
   let state = normalizeSeed(Math.trunc(seed))
@@ -87,7 +89,7 @@ export const createFaultTransport = <Req = unknown, Res = unknown>(
   let calls = 0
   let writes = 0
   const events: FaultEvent[] = []
-  let roll = makeSeededRoll(options.seed ?? 1337)
+  let roll = makeSeededRoll(options.seed ?? DEFAULT_FAULT_SEED)
   type HeldEntry = {
     resolve: (val: Res) => void
     reject: (err: unknown) => void

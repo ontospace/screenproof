@@ -1,9 +1,9 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
   "license": "MIT",
-  "homepage": "https://github.com/ontospace/screenproof",
+  "homepage": "https://onto.space/screenproof",
   "packageManager": "bun@1.4.4",
   "type": "module",
   "sideEffects": false,
@@ -86,7 +86,9 @@
   },
   "files": [
     "dist",
+    "!dist/bin/*.d.ts",
     "assets",
+    "!assets/social-card.png",
     "docs",
     "specs",
     "skill",
@@ -96,18 +98,21 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@anomaly/tear": "0.4.0",
-    "@ontoapp/bayleaf": "^0.6.1",
+    "@ontoapp/bayleaf": "^0.9.0",
     "tsrs": "7.1.0",
     "typescript": "^5.9.0"
   },
   "peerDependencies": {
+    "@anomaly/tear": ">=0.4.0",
     "react": ">=18.0.0",
     "react-native": ">=0.74.0",
     "effect": ">=3.0.0",
     "eslint": ">=9.0.0"
   },
   "peerDependenciesMeta": {
+    "@anomaly/tear": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },

@@ -1,5 +1,6 @@
 // Declarative 2-safety non-interference spec and SMT-LIB2 / Dafny self-composition emitter.
 import type { RuleDiagnostic } from "../../kernel/types"
+import { sanitizeIdent } from "../layout/constraints"
 
 /** Security classification of a field in a 2-safety non-interference specification. */
 export type FieldLabel = "public" | "secret"
@@ -28,11 +29,6 @@ export interface NonInterferenceSpec {
   readonly name: string
   readonly fields: readonly NonInterferenceField[]
   readonly publicOutputs: readonly ViewOutputBinding[]
-}
-
-const sanitizeIdent = (raw: string): string => {
-  const cleaned = raw.replaceAll(/[^A-Za-z0-9_]/g, "_")
-  return /^[A-Za-z_]/.test(cleaned) ? cleaned : `v_${cleaned}`
 }
 
 const renameExprCopy = (expr: string, fields: readonly NonInterferenceField[], suffix: string): string => {

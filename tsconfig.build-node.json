@@ -15,6 +15,6 @@
     "verbatimModuleSyntax": true,
     "types": ["node"]
   },
-  "include": ["src/config/**/*.ts", "src/frameworks/**/*.ts", "src/verify/**/*.ts", "src/browser/**/*.ts", "src/eslint/**/*.ts", "src/bundler/**/*.ts", "src/bin/**/*.ts"],
+  "include": ["src/config/**/*.ts", "src/frameworks/**/*.ts", "src/verify/**/*.ts", "src/browser/**/*.ts", "src/eslint/**/*.ts", "src/bundler/**/*.ts"],
   "exclude": ["node_modules", "dist", "fixtures", ".claude"]
 }

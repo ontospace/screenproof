@@ -1,10 +1,10 @@
 // Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
 import type { RouteEntry, RouteTable } from "../check/routing/types"
-import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
+import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
+import { getCalleeName, getObjProp } from "./ast-helpers"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
-type TsExpression = import("typescript").Expression
 
 /** Source metadata accompanying an extracted route entry. */
 export interface ExtractedRouteMeta {
@@ -36,14 +36,6 @@ export interface ExtractRoutesOptions {
   readonly filePaths?: readonly string[]
   readonly files?: readonly { readonly filePath: string; readonly source?: string; readonly sourceFile?: TsSourceFile }[]
   readonly ts?: TsModule
-}
-
-const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
-  let cur: TsExpression = expr
-  while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) {
-    cur = cur.expression
-  }
-  return cur
 }
 
 const normalizePath = (raw: string): string => {
@@ -216,15 +208,6 @@ const findNavigateTarget = (ts: TsModule, attrs: import("typescript").JsxAttribu
   return undefined
 }
 
-const getObjProp = (ts: TsModule, obj: import("typescript").ObjectLiteralExpression, key: string): TsExpression | undefined => {
-  for (const prop of obj.properties) {
-    if (ts.isPropertyAssignment(prop) && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) && prop.name.text === key) {
-      return prop.initializer
-    }
-  }
-  return undefined
-}
-
 /** Extract React Router routes (`createBrowserRouter` and `<Route path=...>`) from TS/TSX AST. */
 export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promise<ExtractRoutesResult> => {
   const ts = await loadTypeScript(options.ts)
@@ -249,15 +232,7 @@ export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promis
       } else if (isIndex) {
         fullPath = normalizePath(parentPath)
       }
-      if (fullPath !== undefined && childrenExpr === undefined) {
-        entries.push({
-          id: makeRouteId("rr", fullPath, entries.length),
-          pattern: fullPath,
-          file: options.filePath,
-          line: lineOf(sf, obj.getStart(sf)),
-          source: "react-router",
-        })
-      } else if (fullPath !== undefined && isIndex) {
+      if (fullPath !== undefined && (childrenExpr === undefined || isIndex)) {
         entries.push({
           id: makeRouteId("rr", fullPath, entries.length),
           pattern: fullPath,
@@ -317,8 +292,7 @@ export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promis
 
   const visit = (node: TsNode): void => {
     if (ts.isCallExpression(node)) {
-      const callee = unwrapExpr(ts, node.expression)
-      const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined
+      const name = getCalleeName(ts, node.expression)
       if ((name === "createBrowserRouter" || name === "createHashRouter" || name === "createMemoryRouter") && node.arguments[0] !== undefined) {
         const arr = unwrapExpr(ts, node.arguments[0])
         if (ts.isArrayLiteralExpression(arr)) {

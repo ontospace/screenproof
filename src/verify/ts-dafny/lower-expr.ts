@@ -1,7 +1,14 @@
 // Lowers TypeScript expressions and LemmaScript contract expressions to Dafny IR.
 import type { TsExpression, TsModule } from "./../ast-utils"
 import { parseContractExpr as parseContractExprBase } from "./contract-expr"
-import type { IrBinOp, IrExpr, TrustBoundaryNote } from "./types"
+import { lowerFindCall, lowerFindIndexCall, lowerFlatMapCall, lowerReduceCall } from "./lower-array-ho"
+import { checkCrossFamilyAsCast, checkLooseEquality, checkNonBmpString } from "./lower-expr-guards"
+import { emitMiniExpr, lowerFilterCall, replaceVarInExpr } from "./lower-expr-helpers"
+import { inferExprType, isMapExpr, isOptionExpr, isSetExpr, lowerArrayIsArray, lowerObjectLiteral, lowerTypeofCheck, resolveDiscriminatedCheck } from "./lower-expr-types"
+import { lowerMathCall, lowerMethodCall, lowerNumberStaticCall, lowerStringConversion } from "./lower-methods"
+import { extractNotNullGuardPaths } from "./lower-soundness"
+import type { EnumMemberInfo, TypeEnv } from "./lower-types"
+import type { IrBinOp, IrExpr, IrFunction, IrType, IrTypeDecl, TrustBoundaryNote } from "./types"
 
 export interface ExprLowerCtx {
   readonly ts: TsModule
@@ -15,6 +22,17 @@ export interface ExprLowerCtx {
   readonly varTypes?: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown">
   readonly realMode?: boolean
   readonly freshTemp?: (prefix: string) => string
+  readonly allocLocal?: (raw: string) => string
+  readonly localNameMap?: ReadonlyMap<string, string>
+  readonly narrowedOptions?: ReadonlySet<string>
+  readonly irVarTypes?: ReadonlyMap<string, IrType>
+  readonly typeDecls?: ReadonlyMap<string, IrTypeDecl>
+  readonly typeEnv?: TypeEnv
+  readonly enums?: ReadonlyMap<string, ReadonlyMap<string, EnumMemberInfo>>
+  readonly fnReturnTypes?: ReadonlyMap<string, IrType>
+  readonly helperReturnTypes?: Map<string, IrType>
+  readonly expectedType?: IrType
+  readonly registerHelper?: (fn: IrFunction) => void
 }
 
 const mapBinOp = (ts: TsModule, kind: import("typescript").SyntaxKind): IrBinOp | undefined => {
@@ -54,103 +72,12 @@ const mapBinOp = (ts: TsModule, kind: import("typescript").SyntaxKind): IrBinOp 
   }
 }
 
-const isStringReceiver = (target: IrExpr, varTypes: ExprLowerCtx["varTypes"]): boolean => {
-  if (target.kind === "string") return true
-  if (target.kind === "var") return varTypes?.get(target.name) === "string"
-  if (target.kind === "call") return /^Str(Trim|TrimLeft|TrimRight|Slice|Join|ToLower|ToUpper)/.test(target.name)
-  return false
-}
-
-const lowerMethodCall = (target: IrExpr, method: string, args: readonly IrExpr[], usePrelude: (helper: string) => void, varTypes: ExprLowerCtx["varTypes"]): IrExpr | undefined => {
-  const isStr = isStringReceiver(target, varTypes)
-  const a0 = args[0]
-  const a1 = args[1]
-  switch (method) {
-    case "trim":
-      usePrelude("StrTrim")
-      return { kind: "call", name: "StrTrim", args: [target] }
-    case "trimStart":
-    case "trimLeft":
-      usePrelude("StrTrimLeft")
-      return { kind: "call", name: "StrTrimLeft", args: [target] }
-    case "trimEnd":
-    case "trimRight":
-      usePrelude("StrTrimRight")
-      return { kind: "call", name: "StrTrimRight", args: [target] }
-    case "toLowerCase":
-      usePrelude("StrToLower")
-      return { kind: "call", name: "StrToLower", args: [target] }
-    case "toUpperCase":
-      usePrelude("StrToUpper")
-      return { kind: "call", name: "StrToUpper", args: [target] }
-    case "startsWith":
-      if (a0 === undefined) return undefined
-      usePrelude("StrStartsWith")
-      return { kind: "call", name: "StrStartsWith", args: [target, a0] }
-    case "endsWith":
-      if (a0 === undefined) return undefined
-      usePrelude("StrEndsWith")
-      return { kind: "call", name: "StrEndsWith", args: [target, a0] }
-    case "includes":
-      if (a0 === undefined) return undefined
-      if (isStr) {
-        usePrelude("StrIncludes")
-        return { kind: "call", name: "StrIncludes", args: [target, a0] }
-      }
-      usePrelude("SeqIncludes")
-      return { kind: "call", name: "SeqIncludes", args: [target, a0] }
-    case "indexOf":
-      if (a0 === undefined) return undefined
-      if (isStr) {
-        usePrelude("StrIndexOf")
-        return { kind: "call", name: "StrIndexOf", args: [target, a0] }
-      }
-      usePrelude("SeqIndexOf")
-      return { kind: "call", name: "SeqIndexOf", args: [target, a0] }
-    case "lastIndexOf":
-      if (a0 === undefined) return undefined
-      usePrelude("SeqLastIndexOf")
-      return { kind: "call", name: "SeqLastIndexOf", args: [target, a0] }
-    case "slice": {
-      const start = a0 ?? { kind: "int", value: 0 }
-      const end = a1 ?? { kind: "len", target }
-      if (isStr) {
-        usePrelude("StrSlice")
-        return { kind: "call", name: "StrSlice", args: [target, start, end] }
-      }
-      usePrelude("SeqSlice")
-      return { kind: "call", name: "SeqSlice", args: [target, start, end] }
-    }
-    case "split":
-      if (a0 === undefined) return undefined
-      usePrelude("StrSplit")
-      return { kind: "call", name: "StrSplit", args: [target, a0] }
-    case "join":
-      usePrelude("StrJoin")
-      return { kind: "call", name: "StrJoin", args: [target, a0 ?? { kind: "string", value: "," }] }
-    case "concat":
-      if (a0 === undefined) return target
-      return { kind: "binop", op: "+", left: target, right: a0 }
-    case "at":
-      if (a0 === undefined) return undefined
-      usePrelude("SeqAt")
-      return { kind: "call", name: "SeqAt", args: [target, a0] }
-    case "has":
-      return a0 !== undefined ? { kind: "binop", op: "in", left: a0, right: target } : undefined
-    case "get":
-      return a0 !== undefined ? { kind: "index", target, index: a0 } : undefined
-    case "add":
-      return a0 !== undefined ? { kind: "binop", op: "+", left: target, right: { kind: "set", elems: [a0] } } : undefined
-    case "push":
-      return a0 !== undefined ? { kind: "binop", op: "+", left: target, right: { kind: "seq", elems: [a0] } } : undefined
-    case "pop":
-      return { kind: "raw", code: `if |${emitMini(target)}| > 0 then ${emitMini(target)}[..|${emitMini(target)}| - 1] else []` }
-    default:
-      return undefined
-  }
-}
-
 const lowerArrayHigherOrder = (node: import("typescript").CallExpression, method: string, target: IrExpr, ctx: ExprLowerCtx): IrExpr | undefined => {
+  if (method === "filter") return lowerFilterCall(node, target, ctx, lowerTsExpr)
+  if (method === "reduce") return lowerReduceCall(node, target, ctx, lowerTsExpr)
+  if (method === "find") return lowerFindCall(node, target, ctx, lowerTsExpr)
+  if (method === "findIndex") return lowerFindIndexCall(node, target, ctx, lowerTsExpr)
+  if (method === "flatMap") return lowerFlatMapCall(node, target, ctx, lowerTsExpr)
   const { ts } = ctx
   const cb = node.arguments[0]
   if (cb === undefined || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return undefined
@@ -160,8 +87,8 @@ const lowerArrayHigherOrder = (node: import("typescript").CallExpression, method
   const bodyNode = ts.isBlock(cb.body) ? undefined : cb.body
   if (bodyNode === undefined) return undefined
   const bodyIr = lowerTsExpr(bodyNode, ctx)
-  const k = ctx.freshTemp ? ctx.freshTemp("__k") : "__k"
-  const replaced = replaceVar(bodyIr, paramName, { kind: "index", target, index: { kind: "var", name: k } })
+  const k = ctx.freshTemp ? ctx.freshTemp("spK") : "spK"
+  const replaced = replaceVarInExpr(bodyIr, paramName, { kind: "index", target, index: { kind: "var", name: k } })
   const inBounds: IrExpr = {
     kind: "binop",
     op: "&&",
@@ -170,134 +97,95 @@ const lowerArrayHigherOrder = (node: import("typescript").CallExpression, method
   }
   if (method === "every") return { kind: "quant", quantifier: "forall", vars: [{ name: k }], body: { kind: "binop", op: "==>", left: inBounds, right: replaced } }
   if (method === "some") return { kind: "quant", quantifier: "exists", vars: [{ name: k }], body: { kind: "binop", op: "&&", left: inBounds, right: replaced } }
-  if (method === "map") return { kind: "raw", code: `seq(|${emitMini(target)}|, ${k} requires 0 <= ${k} < |${emitMini(target)}| => ${emitMini(replaced)})` }
-  if (method === "filter") return { kind: "raw", code: `seq(|${emitMini(target)}|, ${k} requires 0 <= ${k} < |${emitMini(target)}| => ${emitMini(target)}[${k}])` }
+  if (method === "map") return { kind: "raw", code: `seq(|${emitMiniExpr(target)}|, ${k} requires 0 <= ${k} < |${emitMiniExpr(target)}| => ${emitMiniExpr(replaced)})` }
   return undefined
 }
 
-const replaceVar = (expr: IrExpr, name: string, replacement: IrExpr): IrExpr => {
-  switch (expr.kind) {
-    case "var":
-      return expr.name === name ? replacement : expr
-    case "binop":
-      return { ...expr, left: replaceVar(expr.left, name, replacement), right: replaceVar(expr.right, name, replacement) }
-    case "unop":
-      return { ...expr, expr: replaceVar(expr.expr, name, replacement) }
-    case "ternary":
-      return {
-        ...expr,
-        cond: replaceVar(expr.cond, name, replacement),
-        thenExpr: replaceVar(expr.thenExpr, name, replacement),
-        elseExpr: replaceVar(expr.elseExpr, name, replacement),
-      }
-    case "call":
-      return { ...expr, args: expr.args.map((a) => replaceVar(a, name, replacement)) }
-    case "index":
-      return { ...expr, target: replaceVar(expr.target, name, replacement), index: replaceVar(expr.index, name, replacement) }
-    case "field":
-      return { ...expr, target: replaceVar(expr.target, name, replacement) }
-    case "len":
-      return { ...expr, target: replaceVar(expr.target, name, replacement) }
-    case "quant":
-      return expr.vars.some((v) => v.name === name) ? expr : { ...expr, body: replaceVar(expr.body, name, replacement) }
-    default:
-      return expr
+const isFreshArrayCopy = (ts: TsModule, obj: TsExpression): boolean => {
+  if (ts.isArrayLiteralExpression(obj)) return true
+  if (ts.isCallExpression(obj) && ts.isPropertyAccessExpression(obj.expression)) {
+    const m = obj.expression.name.text
+    return m === "slice" || m === "concat" || m === "filter" || m === "map" || m === "flatMap" || m === "toReversed"
   }
-}
-
-const emitMini = (e: IrExpr): string => {
-  switch (e.kind) {
-    case "var":
-      return e.name
-    case "int":
-      return String(e.value)
-    case "real":
-      return e.raw ?? (Number.isInteger(e.value) ? `${e.value}.0` : String(e.value))
-    case "bool":
-      return e.value ? "true" : "false"
-    case "string":
-      return JSON.stringify(e.value)
-    case "len":
-      return `|${emitMini(e.target)}|`
-    case "index":
-      return `${emitMini(e.target)}[${emitMini(e.index)}]`
-    case "field":
-      return `${emitMini(e.target)}.${e.field}`
-    case "call":
-      return `${e.name}(${e.args.map(emitMini).join(", ")})`
-    case "binop":
-      return `(${emitMini(e.left)} ${e.op} ${emitMini(e.right)})`
-    case "unop":
-      return `${e.op}(${emitMini(e.expr)})`
-    case "raw":
-      return e.code
-    default:
-      return "0"
-  }
-}
-
-const lowerMathCall = (method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): IrExpr | undefined => {
-  const a0 = args[0]
-  const a1 = args[1]
-  if (a0 === undefined) return undefined
-  switch (method) {
-    case "min":
-      if (a1 === undefined) return a0
-      ctx.usePrelude("MathMin")
-      return { kind: "call", name: "MathMin", args: [a0, a1] }
-    case "max":
-      if (a1 === undefined) return a0
-      ctx.usePrelude("MathMax")
-      return { kind: "call", name: "MathMax", args: [a0, a1] }
-    case "abs":
-      ctx.usePrelude("MathAbs")
-      return { kind: "call", name: "MathAbs", args: [a0] }
-    case "floor":
-      ctx.usePrelude("MathFloor")
-      return { kind: "call", name: "MathFloor", args: [a0] }
-    case "ceil":
-      ctx.usePrelude("MathCeil")
-      return { kind: "call", name: "MathCeil", args: [a0] }
-    case "trunc":
-      ctx.usePrelude("MathTrunc")
-      return { kind: "call", name: "MathTrunc", args: [a0] }
-    case "round":
-      ctx.usePrelude("MathFloor")
-      return { kind: "call", name: "MathFloor", args: [{ kind: "binop", op: "+", left: a0, right: { kind: "real", value: 0.5, raw: "0.5" } }] }
-    default:
-      return undefined
-  }
+  return false
 }
 
 const lowerCallExpr = (node: import("typescript").CallExpression, ctx: ExprLowerCtx): IrExpr => {
   const { ts } = ctx
-  const args = node.arguments.map((a) => lowerTsExpr(a, ctx))
   if (ts.isPropertyAccessExpression(node.expression)) {
     const obj = node.expression.expression
     const method = node.expression.name.text
+    if (
+      method === "every" ||
+      method === "some" ||
+      method === "map" ||
+      method === "filter" ||
+      method === "reduce" ||
+      method === "find" ||
+      method === "findIndex" ||
+      method === "flatMap"
+    ) {
+      const hoTarget = lowerTsExpr(obj, ctx)
+      const ho = lowerArrayHigherOrder(node, method, hoTarget, ctx)
+      if (ho !== undefined) return ho
+      ctx.addTrustNote({
+        name: `${obj.getText()}.${method}`,
+        reason: `Method call ".${method}(...)" cannot be soundly lowered.`,
+        line: ctx.lineOfPos(node.getStart()),
+        filePath: ctx.filePath,
+        kind: "unlowerable-call",
+      })
+      return { kind: "raw", code: `/* unlowerable: ${method} */ __Unlowerable__` }
+    }
+    const args = node.arguments.map((a) => lowerTsExpr(a, ctx))
     if (ts.isIdentifier(obj) && obj.text === "Math") {
       const m = lowerMathCall(method, args, ctx)
       if (m !== undefined) return m
     }
-    if (ts.isIdentifier(obj) && obj.text === "Array" && method === "from" && args[0] !== undefined) return args[0]
-    const target = lowerTsExpr(obj, ctx)
-    if (method === "every" || method === "some" || method === "map" || method === "filter") {
-      const ho = lowerArrayHigherOrder(node, method, target, ctx)
-      if (ho !== undefined) return ho
+    if (ts.isIdentifier(obj) && obj.text === "Number") {
+      const n = lowerNumberStaticCall(method, args, ctx, ctx.lineOfPos(node.getStart()))
+      if (n !== undefined) return n
     }
-    const mc = lowerMethodCall(target, method, args, ctx.usePrelude, ctx.varTypes)
+    if (ts.isIdentifier(obj) && obj.text === "Array" && method === "isArray" && args.length === 1 && args[0] !== undefined) {
+      const arrCheck = lowerArrayIsArray(args[0], ctx)
+      if (arrCheck !== undefined) return arrCheck
+    }
+    if (ts.isIdentifier(obj) && obj.text === "Array" && method === "from" && args.length === 1 && args[0] !== undefined) {
+      const a0Node = node.arguments[0]
+      if (a0Node !== undefined && ts.isArrayLiteralExpression(a0Node)) return args[0]
+      if (args[0].kind === "field" && args[0].field === "Keys" && isMapExpr(args[0].target, ctx)) return args[0]
+    }
+    if (method === "reverse" && args.length === 0 && isFreshArrayCopy(ts, obj)) {
+      ctx.usePrelude("SeqReverse")
+      return { kind: "call", name: "SeqReverse", args: [lowerTsExpr(obj, ctx)] }
+    }
+    const target = lowerTsExpr(obj, ctx)
+    const mc = lowerMethodCall(target, method, args, ctx.usePrelude, ctx.varTypes, ctx)
     if (mc !== undefined) return mc
     ctx.addTrustNote({
       name: `${obj.getText()}.${method}`,
-      reason: `Method call ".${method}(...)" modeled as an uninterpreted/havoc boundary.`,
+      reason: `Method call ".${method}(...)" cannot be soundly lowered.`,
       line: ctx.lineOfPos(node.getStart()),
       filePath: ctx.filePath,
       kind: "unlowerable-call",
     })
-    return { kind: "raw", code: `/* unlowerable: ${method} */ 0` }
+    return { kind: "raw", code: `/* unlowerable: ${method} */ __Unlowerable__` }
   }
+  const args = node.arguments.map((a) => lowerTsExpr(a, ctx))
   if (ts.isIdentifier(node.expression)) {
     const name = node.expression.text
+    if (name === "String" && args.length === 1 && args[0] !== undefined) {
+      const conv = lowerStringConversion(args[0], ctx)
+      if (conv !== undefined) return conv
+      ctx.addTrustNote({
+        name: "String",
+        reason: `String(...) on non-primitive/unknown type cannot be soundly lowered.`,
+        line: ctx.lineOfPos(node.getStart()),
+        filePath: ctx.filePath,
+        kind: "unlowerable-call",
+      })
+      return { kind: "raw", code: "/* unlowerable: String */ __Unlowerable__" }
+    }
     const mapped = ctx.fnNameMap.get(name) ?? name
     if (!ctx.knownFns.has(name)) {
       ctx.addTrustNote({
@@ -310,14 +198,34 @@ const lowerCallExpr = (node: import("typescript").CallExpression, ctx: ExprLower
     }
     return { kind: "call", name: mapped, args }
   }
-  return { kind: "raw", code: "0" }
+  ctx.addTrustNote({
+    name: node.expression.getText(),
+    reason: `Indirect call "${node.expression.getText()}(...)" cannot be soundly lowered.`,
+    line: ctx.lineOfPos(node.getStart()),
+    filePath: ctx.filePath,
+    kind: "unlowerable-call",
+  })
+  return { kind: "raw", code: "/* unlowerable-call */ __Unlowerable__" }
 }
 
 const lowerTemplateExpr = (node: import("typescript").TemplateExpression, ctx: ExprLowerCtx): IrExpr => {
+  checkNonBmpString(node.head.text, node.head.getStart(), ctx)
   let acc: IrExpr = { kind: "string", value: node.head.text }
   for (const span of node.templateSpans) {
-    const expr = lowerTsExpr(span.expression, ctx)
-    acc = { kind: "binop", op: "+", left: acc, right: expr }
+    checkNonBmpString(span.literal.text, span.literal.getStart(), ctx)
+    const raw = lowerTsExpr(span.expression, ctx)
+    const conv = lowerStringConversion(raw, ctx)
+    if (conv === undefined) {
+      ctx.addTrustNote({
+        name: span.expression.getText().slice(0, 30),
+        reason: "Template interpolation of non-primitive/unknown type cannot be soundly lowered.",
+        line: ctx.lineOfPos(span.expression.getStart()),
+        filePath: ctx.filePath,
+        kind: "unlowerable-expr",
+      })
+      return { kind: "raw", code: "/* unlowerable-template */ __Unlowerable__" }
+    }
+    acc = { kind: "binop", op: "+", left: acc, right: conv }
     if (span.literal.text.length > 0) acc = { kind: "binop", op: "+", left: acc, right: { kind: "string", value: span.literal.text } }
   }
   return acc
@@ -326,61 +234,200 @@ const lowerTemplateExpr = (node: import("typescript").TemplateExpression, ctx: E
 /** Lower a TypeScript expression AST node into an `IrExpr`. */
 export const lowerTsExpr = (expr: TsExpression, ctx: ExprLowerCtx): IrExpr => {
   const { ts } = ctx
-  if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr) || ts.isSatisfiesExpression(expr)) {
-    return lowerTsExpr(expr.expression, ctx)
+  if (ts.isAsExpression(expr)) {
+    const inner = lowerTsExpr(expr.expression, ctx)
+    checkCrossFamilyAsCast(ts, expr, inner, ctx, ctx.typeEnv)
+    return inner
   }
+  if (ts.isParenthesizedExpression(expr) || ts.isNonNullExpression(expr) || ts.isSatisfiesExpression(expr)) return lowerTsExpr(expr.expression, ctx)
   if (ts.isNumericLiteral(expr)) {
     const raw = expr.text
-    const isFloat = raw.includes(".") || raw.includes("e") || raw.includes("E")
-    return isFloat ? { kind: "real", value: Number(raw), raw } : { kind: "int", value: Number(raw) }
+    return raw.includes(".") || raw.includes("e") || raw.includes("E") ? { kind: "real", value: Number(raw), raw } : { kind: "int", value: Number(raw) }
   }
-  if (ts.isBigIntLiteral(expr)) return { kind: "int", value: Number(expr.text.replace(/n$/, "")) }
-  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return { kind: "string", value: expr.text }
+  if (ts.isBigIntLiteral(expr)) {
+    const exact = BigInt(expr.text.replace(/_|n$/g, "")).toString()
+    return { kind: "int", value: Number(exact), raw: exact }
+  }
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+    checkNonBmpString(expr.text, expr.getStart(), ctx)
+    return { kind: "string", value: expr.text }
+  }
   if (ts.isTemplateExpression(expr)) return lowerTemplateExpr(expr, ctx)
   if (expr.kind === ts.SyntaxKind.TrueKeyword) return { kind: "bool", value: true }
   if (expr.kind === ts.SyntaxKind.FalseKeyword) return { kind: "bool", value: false }
-  if (expr.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(expr) && expr.text === "undefined")) return { kind: "null" }
-  if (ts.isIdentifier(expr)) return { kind: "var", name: expr.text }
+  if (expr.kind === ts.SyntaxKind.NullKeyword) return { kind: "null", isUndefined: false }
+  if (ts.isIdentifier(expr) && expr.text === "undefined") return { kind: "null", isUndefined: true }
+  if (ts.isIdentifier(expr)) {
+    const name = ctx.localNameMap?.get(expr.text) ?? expr.text
+    return ctx.narrowedOptions?.has(name) ? { kind: "field", target: { kind: "var", name }, field: "value" } : { kind: "var", name }
+  }
   if (ts.isPrefixUnaryExpression(expr)) {
     const inner = lowerTsExpr(expr.operand, ctx)
     if (expr.operator === ts.SyntaxKind.ExclamationToken) return { kind: "unop", op: "!", expr: inner }
     if (expr.operator === ts.SyntaxKind.MinusToken) return { kind: "unop", op: "-", expr: inner }
-    return inner
+    ctx.addTrustNote({
+      name: expr.getText(),
+      reason: `Unsupported prefix unary operator in "${expr.getText()}" (cannot drop operator).`,
+      line: ctx.lineOfPos(expr.getStart()),
+      filePath: ctx.filePath,
+      kind: "unlowerable-expr",
+    })
+    return { kind: "raw", code: "/* unlowerable-unary */ __Unlowerable__" }
   }
   if (ts.isBinaryExpression(expr)) {
     if (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+      const lhs = lowerTsExpr(expr.left, ctx)
+      const rhs = lowerTsExpr(expr.right, ctx)
+      ctx.usePrelude("Option")
+      if (lhs.kind === "var" || lhs.kind === "null") {
+        return { kind: "ternary", cond: { kind: "isVariant", target: lhs, ctorName: "Some" }, thenExpr: { kind: "field", target: lhs, field: "value" }, elseExpr: rhs }
+      }
+      const tmp = ctx.freshTemp ? ctx.freshTemp("spNc") : "spNc_1"
+      const tmpVar: IrExpr = { kind: "var", name: tmp }
+      return {
+        kind: "let",
+        name: tmp,
+        value: lhs,
+        body: { kind: "ternary", cond: { kind: "isVariant", target: tmpVar, ctorName: "Some" }, thenExpr: { kind: "field", target: tmpVar, field: "value" }, elseExpr: rhs },
+      }
+    }
+    if (expr.operatorToken.kind === ts.SyntaxKind.AsteriskAsteriskToken) {
       const left = lowerTsExpr(expr.left, ctx)
       const right = lowerTsExpr(expr.right, ctx)
-      ctx.usePrelude("OptionGetOr")
-      return { kind: "call", name: "OptionGetOr", args: [left, right] }
+      const lt = inferExprType(left, ctx)
+      const rt = inferExprType(right, ctx)
+      if ((lt.kind === "prim" && lt.name === "real") || (rt.kind === "prim" && rt.name === "real")) {
+        ctx.addTrustNote({
+          name: expr.getText(),
+          reason: "Floating-point exponentiation cannot be soundly lowered to IntPow.",
+          line: ctx.lineOfPos(expr.getStart()),
+          filePath: ctx.filePath,
+          kind: "float-semantics",
+        })
+        return { kind: "raw", code: "/* unlowerable-pow */ __Unlowerable__" }
+      }
+      ctx.usePrelude("IntPow")
+      return { kind: "call", name: "IntPow", args: [left, right] }
     }
     const op = mapBinOp(ts, expr.operatorToken.kind)
-    if (op !== undefined) return { kind: "binop", op, left: lowerTsExpr(expr.left, ctx), right: lowerTsExpr(expr.right, ctx) }
+    if (op !== undefined) {
+      const typeofRes = lowerTypeofCheck(ts, expr.left, expr.right, op, ctx, lowerTsExpr)
+      if (typeofRes !== undefined) return typeofRes.expr
+      if (op === "%") ctx.usePrelude("JsMod")
+      if (op === "&&") {
+        const left = lowerTsExpr(expr.left, ctx)
+        const narrowed = extractNotNullGuardPaths(left)
+        const typeofL = ts.isBinaryExpression(expr.left)
+          ? lowerTypeofCheck(ts, expr.left.left, expr.left.right, mapBinOp(ts, expr.left.operatorToken.kind) ?? "==", ctx, lowerTsExpr)
+          : undefined
+        const extraNarrow = typeofL?.narrowPath && !typeofL.narrowInvert ? [typeofL.narrowPath] : []
+        if (narrowed.length > 0 || extraNarrow.length > 0) {
+          const nextNarrow = new Set([...(ctx.narrowedOptions ?? []), ...narrowed, ...extraNarrow])
+          return { kind: "binop", op, left, right: lowerTsExpr(expr.right, { ...ctx, narrowedOptions: nextNarrow }) }
+        }
+        return { kind: "binop", op, left, right: lowerTsExpr(expr.right, ctx) }
+      }
+      if ((op === "==" || op === "!=") && ctx.narrowedOptions && ctx.narrowedOptions.size > 0) {
+        const isNullSide = (n: TsExpression): boolean => n.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(n) && n.text === "undefined")
+        const stripTarget = (n: TsExpression): string | undefined => {
+          if (ts.isIdentifier(n)) return ctx.localNameMap?.get(n.text) ?? n.text
+          if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) return `${ctx.localNameMap?.get(n.expression.text) ?? n.expression.text}.${n.name.text}`
+          return undefined
+        }
+        const checkKey = isNullSide(expr.right) ? stripTarget(expr.left) : isNullSide(expr.left) ? stripTarget(expr.right) : undefined
+        if (checkKey !== undefined && ctx.narrowedOptions.has(checkKey)) {
+          const nextNarrow = new Set(ctx.narrowedOptions)
+          nextNarrow.delete(checkKey)
+          return {
+            kind: "binop",
+            op,
+            left: lowerTsExpr(expr.left, { ...ctx, narrowedOptions: nextNarrow }),
+            right: lowerTsExpr(expr.right, { ...ctx, narrowedOptions: nextNarrow }),
+          }
+        }
+      }
+      const leftIr = lowerTsExpr(expr.left, ctx)
+      const rightIr = lowerTsExpr(expr.right, ctx)
+      if (op === "in") {
+        const rt = inferExprType(rightIr, ctx)
+        if (rt.kind !== "set" && rt.kind !== "map" && !isMapExpr(rightIr, ctx) && !isSetExpr(rightIr, ctx)) {
+          ctx.addTrustNote({
+            name: expr.getText().slice(0, 40),
+            reason: 'JS "in" operator checks property keys, not array/seq values; only Set/Map membership can be soundly lowered.',
+            line: ctx.lineOfPos(expr.getStart()),
+            filePath: ctx.filePath,
+            kind: "unlowerable-expr",
+          })
+          return { kind: "raw", code: "/* unlowerable-in */ __Unlowerable__" }
+        }
+      }
+      if (expr.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken || expr.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) {
+        checkLooseEquality(leftIr, rightIr, expr.operatorToken.getText(), expr.getStart(), ctx)
+      }
+      const disc = resolveDiscriminatedCheck(leftIr, rightIr, op, ctx)
+      return disc ?? { kind: "binop", op, left: leftIr, right: rightIr }
+    }
+    ctx.addTrustNote({
+      name: expr.getText(),
+      reason: `Unsupported binary operator "${expr.operatorToken.getText()}" in "${expr.getText()}".`,
+      line: ctx.lineOfPos(expr.getStart()),
+      filePath: ctx.filePath,
+      kind: "unlowerable-expr",
+    })
+    return { kind: "raw", code: "/* unlowerable-binop */ __Unlowerable__" }
   }
   if (ts.isConditionalExpression(expr)) {
-    return { kind: "ternary", cond: lowerTsExpr(expr.condition, ctx), thenExpr: lowerTsExpr(expr.whenTrue, ctx), elseExpr: lowerTsExpr(expr.whenFalse, ctx) }
+    const cond = lowerTsExpr(expr.condition, ctx)
+    const narrowed = extractNotNullGuardPaths(cond)
+    const thenCtx = narrowed.length > 0 ? { ...ctx, narrowedOptions: new Set([...(ctx.narrowedOptions ?? []), ...narrowed]) } : ctx
+    return { kind: "ternary", cond, thenExpr: lowerTsExpr(expr.whenTrue, thenCtx), elseExpr: lowerTsExpr(expr.whenFalse, ctx) }
   }
   if (ts.isPropertyAccessExpression(expr)) {
+    if (ts.isIdentifier(expr.expression)) {
+      const member = ctx.enums?.get(expr.expression.text)?.get(expr.name.text)
+      if (member !== undefined) return { kind: "var", name: member.ctor }
+    }
     const target = lowerTsExpr(expr.expression, ctx)
     if (expr.questionDotToken !== undefined) {
       ctx.usePrelude("OptionIsSome")
-      if (expr.name.text === "length" || expr.name.text === "size") return { kind: "len", target }
+      if (expr.name.text === "length" || expr.name.text === "size") {
+        if (!isOptionExpr(target, ctx)) return { kind: "len", target }
+        return {
+          kind: "ternary",
+          cond: { kind: "call", name: "OptionIsSome", args: [target] },
+          thenExpr: { kind: "call", name: "Some", args: [{ kind: "len", target: { kind: "field", target, field: "value" } }] },
+          elseExpr: { kind: "null" },
+        }
+      }
+      const fieldAccess: IrExpr = { kind: "field", target: { kind: "field", target, field: "value" }, field: expr.name.text }
       return {
         kind: "ternary",
         cond: { kind: "call", name: "OptionIsSome", args: [target] },
-        thenExpr: { kind: "field", target: { kind: "field", target, field: "value" }, field: expr.name.text },
+        thenExpr: inferExprType(fieldAccess, ctx).kind === "option" ? fieldAccess : { kind: "call", name: "Some", args: [fieldAccess] },
         elseExpr: { kind: "null" },
       }
     }
     if (expr.name.text === "length" || expr.name.text === "size") return { kind: "len", target }
+    if (target.kind === "var" && ctx.narrowedOptions?.has(`${target.name}.${expr.name.text}`))
+      return { kind: "field", target: { kind: "field", target, field: expr.name.text }, field: "value" }
     return { kind: "field", target, field: expr.name.text }
   }
   if (ts.isElementAccessExpression(expr)) {
-    return { kind: "index", target: lowerTsExpr(expr.expression, ctx), index: lowerTsExpr(expr.argumentExpression, ctx) }
+    const target = lowerTsExpr(expr.expression, ctx)
+    const index = lowerTsExpr(expr.argumentExpression, ctx)
+    if (expr.questionDotToken !== undefined && isOptionExpr(target, ctx)) {
+      ctx.usePrelude("OptionIsSome")
+      return {
+        kind: "ternary",
+        cond: { kind: "call", name: "OptionIsSome", args: [target] },
+        thenExpr: { kind: "call", name: "Some", args: [{ kind: "index", target: { kind: "field", target, field: "value" }, index }] },
+        elseExpr: { kind: "null" },
+      }
+    }
+    return { kind: "index", target, index }
   }
   if (ts.isArrayLiteralExpression(expr)) {
-    const hasSpread = expr.elements.some((el) => ts.isSpreadElement(el))
-    if (!hasSpread) return { kind: "seq", elems: expr.elements.map((el) => lowerTsExpr(el, ctx)) }
+    if (!expr.elements.some((el) => ts.isSpreadElement(el))) return { kind: "seq", elems: expr.elements.map((el) => lowerTsExpr(el, ctx)) }
     let acc: IrExpr | undefined
     for (const el of expr.elements) {
       const part: IrExpr = ts.isSpreadElement(el) ? lowerTsExpr(el.expression, ctx) : { kind: "seq", elems: [lowerTsExpr(el, ctx)] }
@@ -388,29 +435,56 @@ export const lowerTsExpr = (expr: TsExpression, ctx: ExprLowerCtx): IrExpr => {
     }
     return acc ?? { kind: "seq", elems: [] }
   }
-  if (ts.isObjectLiteralExpression(expr)) {
-    const fields: { name: string; value: IrExpr }[] = []
-    for (const prop of expr.properties) {
-      if (ts.isPropertyAssignment(prop)) {
-        const name = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText()
-        fields.push({ name, value: lowerTsExpr(prop.initializer, ctx) })
-      } else if (ts.isShorthandPropertyAssignment(prop)) {
-        fields.push({ name: prop.name.text, value: { kind: "var", name: prop.name.text } })
-      }
-    }
-    return { kind: "record", typeName: "", fields }
-  }
+  if (ts.isObjectLiteralExpression(expr)) return lowerObjectLiteral(ts, expr, ctx, lowerTsExpr)
   if (ts.isCallExpression(expr)) return lowerCallExpr(expr, ctx)
   if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression)) {
     if (expr.expression.text === "Set") {
       const arg = expr.arguments?.[0]
-      if (arg !== undefined && ts.isArrayLiteralExpression(arg)) return { kind: "set", elems: arg.elements.map((e) => lowerTsExpr(e, ctx)) }
-      return { kind: "set", elems: [] }
+      if (arg === undefined) return { kind: "set", elems: [] }
+      if (ts.isArrayLiteralExpression(arg)) return { kind: "set", elems: arg.elements.map((e) => lowerTsExpr(e, ctx)) }
+      const tmp = ctx.freshTemp ? ctx.freshTemp("spSv") : "spSv"
+      return { kind: "raw", code: `(set ${tmp} | ${tmp} in ${emitMiniExpr(lowerTsExpr(arg, ctx))})` }
     }
-    if (expr.expression.text === "Map") return { kind: "map", entries: [] }
+    if (expr.expression.text === "Map") {
+      const arg = expr.arguments?.[0]
+      if (arg === undefined) return { kind: "map", entries: [] }
+      if (ts.isArrayLiteralExpression(arg)) {
+        const entries: { key: IrExpr; value: IrExpr }[] = []
+        let allPairs = true
+        for (const el of arg.elements) {
+          if (ts.isArrayLiteralExpression(el) && el.elements.length === 2) entries.push({ key: lowerTsExpr(el.elements[0]!, ctx), value: lowerTsExpr(el.elements[1]!, ctx) })
+          else {
+            allPairs = false
+            break
+          }
+        }
+        if (allPairs) return { kind: "map", entries }
+      }
+      ctx.addTrustNote({
+        name: expr.getText().slice(0, 40),
+        reason: "new Map(...) with non-literal initializer cannot be soundly lowered.",
+        line: ctx.lineOfPos(expr.getStart()),
+        filePath: ctx.filePath,
+        kind: "unlowerable-expr",
+      })
+      return { kind: "raw", code: "/* unlowerable-map */ __Unlowerable__" }
+    }
   }
-  return { kind: "raw", code: "0" }
+  ctx.addTrustNote({
+    name: expr.getText().slice(0, 40),
+    reason: `Expression "${expr.getText().slice(0, 40)}" cannot be soundly lowered.`,
+    line: ctx.lineOfPos(expr.getStart()),
+    filePath: ctx.filePath,
+    kind: "unlowerable-expr",
+  })
+  return { kind: "raw", code: "/* unlowerable-expr */ __Unlowerable__" }
 }
 
 /** Parse a LemmaScript/Dafny contract expression string into an `IrExpr`. */
-export const parseContractExpr = (src: string, ctx: Pick<ExprLowerCtx, "usePrelude" | "varTypes">): IrExpr => parseContractExprBase(src, { ...ctx, lowerMethod: lowerMethodCall })
+export const parseContractExpr = (src: string, ctx: ExprLowerCtx): IrExpr =>
+  parseContractExprBase(src, {
+    usePrelude: ctx.usePrelude,
+    ...(ctx.varTypes !== undefined ? { varTypes: ctx.varTypes } : {}),
+    lowerMethod: (target, method, args, usePrelude, varTypes) => lowerMethodCall(target, method, args, usePrelude, varTypes, ctx),
+    lowerMath: (method, args, usePrelude) => lowerMathCall(method, args, { ...ctx, usePrelude }),
+  })

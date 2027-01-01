@@ -1,11 +1,12 @@
-import { Effect } from "effect"
+import { Context, Effect } from "effect"
 
 interface CommandNamespace {
   readonly Service: (config: { readonly id: string; readonly concurrency: "switch" | "queue" | "drop" | "exhaust" }) => unknown
 }
 
 declare const Command: CommandNamespace
-declare const PaymentGateway: { readonly charge: (cents: number) => Effect.Effect<void> }
+
+class PaymentGateway extends Context.Tag("PaymentGateway")<PaymentGateway, { readonly charge: (cents: number) => Effect.Effect<void> }>() {}
 
 /**
  * Effect runtime and concurrency bugs:

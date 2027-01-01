@@ -14,8 +14,7 @@ const KERNEL_IMPORT: Readonly<Record<string, string>> = {
 
 const isKernelResActive = (res: ReturnType<SharedKernelBatch["resultOf"]>): boolean => res !== undefined && isKernelActive(res)
 const receiptOf = (res: ReturnType<SharedKernelBatch["resultOf"]>): EngineReceipt[] => (res?.receipt !== undefined ? [res.receipt] : [])
-const markSmtIf = (findings: readonly ReactTreeDeepFinding[], active: boolean): ReactTreeDeepFinding[] =>
-  active ? findings.map((f) => ({ ...f, level: "smt-proved" as const })) : [...findings]
+const markSmtIf = (findings: readonly ReactTreeDeepFinding[], _active: boolean): ReactTreeDeepFinding[] => findings.map((f) => ({ ...f, level: "static-ir-proved" as const }))
 export { isKernelResActive, markSmtIf, receiptOf }
 
 export interface KernelLemmaBatch {

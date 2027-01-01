@@ -141,18 +141,20 @@ const mentionsAny = (ts: TsModule, root: TsNode, names: ReadonlySet<string>): bo
   return hit
 }
 
-const isStateCompare = (ts: TsModule, n: TsNode, vars: ReadonlySet<string>): boolean =>
-  ts.isBinaryExpression(n) && isEqualityOp(ts, n.operatorToken.kind) && mentionsAny(ts, n, vars)
+const isStateCompare = (ts: TsModule, n: TsNode, vars: ReadonlySet<string>): boolean => {
+  if (ts.isBinaryExpression(n) && isEqualityOp(ts, n.operatorToken.kind) && mentionsAny(ts, n, vars)) return true
+  if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.ExclamationToken && mentionsAny(ts, n.operand, vars)) return true
+  if (ts.isCallExpression(n) && n.arguments.some((a) => mentionsAny(ts, a, vars))) return true
+  return false
+}
 
 const exprComparesState = (ts: TsModule, expr: TsExpression, vars: ReadonlySet<string>): boolean => {
-  let matched = false
-  const visit = (n: TsNode): void => {
-    if (matched) return
-    if (isStateCompare(ts, n, vars)) matched = true
-    ts.forEachChild(n, visit)
+  const e = unwrapExpr(ts, expr)
+  if (ts.isIdentifier(e) && vars.has(e.text)) return true
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || e.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+    return exprComparesState(ts, e.left, vars) || exprComparesState(ts, e.right, vars)
   }
-  visit(expr)
-  return matched
+  return isStateCompare(ts, e, vars)
 }
 
 const isRefCurrentAccess = (ts: TsModule, n: TsNode, refs: ReadonlySet<string>): boolean => {
@@ -388,8 +390,8 @@ const inspectBailoutFile = (ts: TsModule, file: string, sf: TsSourceFile, out: R
   visit(sf)
 }
 
-const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasFormal: boolean): ReactTreeCheckResult => {
-  const level = hasFormal ? ("smt-proved" as const) : ("static-ir-proved" as const)
+const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasSymbolicReducer: boolean): ReactTreeCheckResult => {
+  const level = hasSymbolicReducer ? ("smt-proved" as const) : ("static-ir-proved" as const)
   const ok = !findings.some((f) => f.severity === "error")
   const proved = ok
     ? [
@@ -397,15 +399,17 @@ const finishBailoutResult = (findings: ReactTreeDeepFinding[], receipts: EngineR
           subject: "bailout-contracts",
           property: "UpdateQueueAndMemoContracts",
           level,
-          detail: "All checked bailout, memo, context, and purity contracts passed ReactUpdateQueue verification.",
+          detail: hasSymbolicReducer
+            ? "Symbolic reducer immutability (ApplyReducer) verified across all branches against ReactUpdateQueue."
+            : "All checked bailout, memo, context, and purity contracts passed ReactUpdateQueue verification.",
         },
       ]
     : []
-  return upgradeResultWithReceipts(findings, proved, receipts, hasFormal)
+  return upgradeResultWithReceipts(findings, proved, receipts, hasSymbolicReducer)
 }
 
-const markMatchedBailoutSmt = (findings: readonly ReactTreeDeepFinding[], matched: ReadonlySet<string>): ReactTreeDeepFinding[] =>
-  findings.map((f) => (matched.has(f.file) ? { ...f, level: "smt-proved" as const } : f))
+const markMatchedBailoutSmt = (findings: readonly ReactTreeDeepFinding[], hasSymbolicReducer: boolean): ReactTreeDeepFinding[] =>
+  hasSymbolicReducer ? findings.map((f) => (f.code === "react-reducer-inplace-mutation-bailout" ? { ...f, level: "smt-proved" as const } : f)) : [...findings]
 
 const collectOneBailoutFile = (
   ts: TsModule,
@@ -427,7 +431,7 @@ const maybeApplyBailoutRef = (res: ReturnType<SharedKernelBatch["resultOf"]>, ac
 
 const finalizeBailout = (
   acc: BailoutBatchAcc,
-  memoActive: boolean,
+  _memoActive: boolean,
   findings: ReactTreeDeepFinding[],
   receipts: EngineReceipt[],
   batch: SharedKernelBatch
@@ -435,8 +439,8 @@ const finalizeBailout = (
   const res = batch.resultOf("react/UpdateQueue")
   receipts.push(...receiptOf(res))
   maybeApplyBailoutRef(res, acc, findings)
-  const hasFormal = isKernelResActive(res) || memoActive
-  return finishBailoutResult(hasFormal ? markMatchedBailoutSmt(findings, acc.matched) : findings, receipts, hasFormal)
+  const hasSymbolicReducer = acc.redMeta.size > 0 && isKernelResActive(res)
+  return finishBailoutResult(hasSymbolicReducer ? markMatchedBailoutSmt(findings, true) : findings, receipts, hasSymbolicReducer)
 }
 
 /** Collect bailout, memo, context, and purity obligations across matched files into a shared `UpdateQueue` kernel batch. */

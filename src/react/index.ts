@@ -200,7 +200,7 @@ export const createReactSnapshotSource = <S, M, E = never, Selected = S>(
   options: ReactSnapshotOptions<S, Selected> = {}
 ): ReactSnapshotSource<S, M, E, Selected> => buildReactSnapshotSource(machine, { current: options })
 
-const MODULE_CACHE = new WeakMap<object, BoundUiMachine<unknown, unknown, unknown>>()
+const MODULE_CACHE = new WeakMap<object, object>()
 
 const resolveBoundMachine = <S, M, E>(
   input: BoundUiMachine<S, M, E> | UiMachineModule<S, M, E>,
@@ -218,7 +218,7 @@ const resolveBoundMachine = <S, M, E>(
   const existing = MODULE_CACHE.get(input)
   if (existing !== undefined) return existing as BoundUiMachine<S, M, E>
   const created = bindUiMachine(input, bindOptions)
-  MODULE_CACHE.set(input, created as unknown as BoundUiMachine<unknown, unknown, unknown>)
+  MODULE_CACHE.set(input, created)
   return created
 }
 

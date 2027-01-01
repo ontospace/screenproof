@@ -75,7 +75,9 @@ const sanitizeIdent = (raw: string): string => {
 
 const variantCtor = (typeName: string, tag: string): string => `${sanitizeIdent(typeName)}_${sanitizeIdent(tag)}`
 
-const escapeDafnyString = (value: string): string => value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("\t", "\\t")
+/** Escape special characters for inclusion inside a Dafny string literal (without surrounding quotes). */
+export const escapeDafnyString = (value: string): string =>
+  value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("\t", "\\t")
 
 interface EmitCtx {
   readonly types: ReadonlyMap<string, HirType>

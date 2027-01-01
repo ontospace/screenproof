@@ -11,7 +11,7 @@ export const LISTENER_NAME_RE = /listener|subscriber|callback|observer|handler/i
 const NOTIFY_NAME_RE = /emit|notify|publish|broadcast|dispatch|listener|subscriber|callback|onchange|trigger/i
 const ALLOC_METHOD_RE = /^(?:map|filter|slice|concat|flat|flatMap|toSorted|toReversed|toSpliced)$/
 export const SUB_NAME_RE = /^(?:subscribe|unsubscribe|addListener|removeListener)$/i
-export const WRITE_METHOD_RE = /\.(?:set[A-Z]|update[A-Z]|write[A-Z]|dispatch|emit|notify|publish)\w*$/
+export const WRITE_METHOD_RE = /(?:^dispatch$|\.(?:setState|dispatch|emit|notify|publish)$)/
 const DOM_REF_METHODS = new Set(["setSelectionRange", "setAttribute", "setPointerCapture", "setCustomValidity", "setRangeText"])
 const isDomRefMethod = (callee: string): boolean => {
   const dot = callee.lastIndexOf(".")
@@ -59,8 +59,11 @@ const assignTarget = (ts: TsModule, node: TsNode, targets: ReadonlySet<string>):
   return trackedName(ts, node.left, targets)
 }
 
+const isMutatingUnary = (ts: TsModule, node: TsNode): node is import("typescript").PostfixUnaryExpression | import("typescript").PrefixUnaryExpression =>
+  isUnaryKind(ts, node) && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+
 const unaryOrDeleteTarget = (ts: TsModule, node: TsNode, targets: ReadonlySet<string>): string | undefined => {
-  if (isUnaryKind(ts, node)) return trackedName(ts, node.operand, targets)
+  if (isMutatingUnary(ts, node)) return trackedName(ts, node.operand, targets)
   if (ts.isDeleteExpression(node)) return trackedName(ts, node.expression, targets)
   return undefined
 }

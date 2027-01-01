@@ -89,28 +89,34 @@ const getFirstEarlyExitIfIdx = (ts: TsModule, block: import("typescript").Block)
 }
 
 export const isConditionalAncestor = (ts: TsModule, node: TsNode, boundary: TsNode): boolean => {
+  let prev: TsNode = node
   let cur: TsNode | undefined = node.parent
   while (cur !== undefined) {
     if (ts.isBlock(cur)) {
       const firstExit = getFirstEarlyExitIfIdx(ts, cur)
       if (firstExit < cur.statements.length) {
-        const idx = cur.statements.findIndex((s) => s === node || (node.pos >= s.pos && node.end <= s.end))
+        const idx = cur.statements.findIndex((s) => s === prev || (prev.pos >= s.pos && prev.end <= s.end))
         if (firstExit < idx) return true
       }
     }
     if (cur === boundary) break
-    if (
+    if (ts.isConditionalExpression(cur)) {
+      if (cur.condition !== prev) return true
+    } else if (ts.isBinaryExpression(cur)) {
+      const k = cur.operatorToken.kind
+      if ((k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken || k === ts.SyntaxKind.QuestionQuestionToken) && cur.left !== prev) return true
+    } else if (
       ts.isIfStatement(cur) ||
-      ts.isConditionalExpression(cur) ||
       ts.isForStatement(cur) ||
       ts.isForOfStatement(cur) ||
       ts.isForInStatement(cur) ||
       ts.isWhileStatement(cur) ||
       ts.isDoStatement(cur) ||
       ts.isSwitchStatement(cur)
-    )
+    ) {
       return true
-    if (ts.isBinaryExpression(cur) && (cur.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || cur.operatorToken.kind === ts.SyntaxKind.BarBarToken)) return true
+    }
+    prev = cur
     cur = cur.parent
   }
   return false

@@ -353,15 +353,32 @@ describe("Vue 3 framework plugin", () => {
       expect(res.receipt).toBeDefined()
     }, 45_000)
 
-    test("vue/ReactivityKernel refutes mutant dropping cleanup epoch update", async () => {
+    test("vue/ReactivityKernel refutes mutant dropping prior in-flight cleanup cancellation", async () => {
       const source = readFileSync(KERNEL_PATH, "utf8")
-      const target = "NextCanceledUpTo(true, s.canceledUpTo, s.activeEpoch)"
-      const replacement = "NextCanceledUpTo(false, s.canceledUpTo, s.activeEpoch)"
+      const target = "s.canceledEpochs + s.inFlight.Keys"
+      const replacement = "s.canceledEpochs"
       expect(source.split(target).length - 1).toBe(1)
       const mutated = source.replace(target, replacement)
       const res = await proveDafnyWithBayleaf(mutated, {
         fileName: "VueReactivityKernel_mutant.dfy",
         ruleId: "screenproof/framework-spec/vue/ReactivityKernel/mutant",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("vue/ReactivityKernel refutes mutant dropping computed cache invalidation on dependency mutation", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "ComputedCache(c.deps, c.depVersions, c.cachedValue, true)"
+      const replacement = "ComputedCache(c.deps, c.depVersions, c.cachedValue, false)"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "VueReactivityKernel_cache_mutant.dfy",
+        ruleId: "screenproof/framework-spec/vue/ReactivityKernel/cache-mutant",
         backend: "native",
         bayleafPath: nativeBayleaf,
         timeoutMs: 30_000,

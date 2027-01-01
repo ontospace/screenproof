@@ -1,263 +1,131 @@
 // Lowers TypeScript functions, statements, loops, and mixed-IO modules to Dafny IR.
-import { lineOf, unwrapExpr, type TsModule, type TsNode, type TsSourceFile, type TsStatement } from "./../ast-utils"
+import { lineOf, unwrapExpr, type TsModule, type TsSourceFile, type TsStatement } from "./../ast-utils"
 import { parseContracts, type ParsedContracts } from "./contracts"
+import { extractLoopContracts, extractPureBodyExpr, lowerDoStmt, lowerExprStmt, lowerForOfStmt, lowerForStmt, lowerSwitchStmt } from "./lower-control"
 import { lowerTsExpr, parseContractExpr, type ExprLowerCtx } from "./lower-expr"
-import { collectTypeDecls, createTypeEnv, lowerTypeNode, subtreeHasFloatLiteral, type TypeEnv } from "./lower-types"
-import type { ContractDirective, ContractFinding, IrConst, IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
+import { rewriteContractExpr } from "./lower-expr-guards"
+import { collectFnEntries, lowerVariableStatement, updateBlockVarCtx } from "./lower-stmt-decls"
+import {
+  collectExprsFromStmts,
+  detectAliasedMutation,
+  detectFloatIntSoundnessIssues,
+  detectNullUndefinedMix,
+  detectParamMutation,
+  extractNotNullGuardPaths,
+  substExprDeep,
+} from "./lower-soundness"
+import {
+  allReturnsAreIntMath,
+  collectThrowingFunctions,
+  createLocalAllocator,
+  dafnySafeName,
+  detectImperativeFeatures,
+  detectMixedIo,
+  hasAsyncModifier,
+  isSafeTryFinally,
+  moduleNameFromPath,
+} from "./lower-stmt-helpers"
+import { collectTypeDecls, createTypeEnv, irTypeToClass, lowerTypeNode, subtreeHasFloatLiteral, type TypeEnv } from "./lower-types"
+import type { ContractFinding, IrConst, IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
-type FnNode = import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
-
-import { dafnySafeName, detectImperativeFeatures, detectMixedIo, hasAsyncModifier, moduleNameFromPath } from "./lower-stmt-helpers"
-
-const classifyVarType = (t: IrType, env: TypeEnv): "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown" => {
-  if (t.kind === "prim") return t.name === "unit" ? "unknown" : t.name === "nat" ? "int" : t.name
-  if (t.kind === "seq") return "seq"
-  if (t.kind === "set") return "set"
-  if (t.kind === "map") return "map"
-  if (t.kind === "named" && env.stringLiteralUnions.has(t.name)) return "string"
-  return "unknown"
-}
-
-const lowerStmt = (stmt: TsStatement, ts: TsModule, parsed: ParsedContracts, exprCtx: ExprLowerCtx, tempGen: () => string, env: TypeEnv): readonly IrStmt[] => {
+const lowerStmt = (
+  stmt: TsStatement,
+  ts: TsModule,
+  parsed: ParsedContracts,
+  exprCtx: ExprLowerCtx,
+  tempGen: (prefix?: string) => string,
+  env: TypeEnv,
+  throwingFns: ReadonlySet<string>
+): readonly IrStmt[] => {
   const lead = parsed.forNodeLeading(stmt)
   const asserts: IrStmt[] = []
   for (const d of lead) {
     if (d.kind === "assert") {
       parsed.markRead([d])
-      asserts.push({ kind: "assert", expr: parseContractExpr(d.expr, exprCtx) })
+      asserts.push({ kind: "assert", expr: rewriteContractExpr(parseContractExpr(d.expr, exprCtx), exprCtx) })
     } else if (d.kind === "ghost") {
       parsed.markRead([d])
       asserts.push({ kind: "ghost", code: d.expr })
     }
   }
-  if (ts.isBlock(stmt)) return [...asserts, ...stmt.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env))]
+  if (ts.isBlock(stmt)) {
+    let curCtx = exprCtx
+    const out: IrStmt[] = [...asserts]
+    for (const s of stmt.statements) {
+      const lowered = lowerStmt(s, ts, parsed, curCtx, tempGen, env, throwingFns)
+      out.push(...lowered)
+      if (ts.isVariableStatement(s)) {
+        curCtx = updateBlockVarCtx(ts, s, lowered, curCtx, env)
+      }
+    }
+    return out
+  }
   if (ts.isReturnStatement(stmt)) {
     return [...asserts, stmt.expression !== undefined ? { kind: "return", value: lowerTsExpr(stmt.expression, exprCtx) } : { kind: "return" }]
   }
   if (ts.isBreakStatement(stmt)) return [...asserts, { kind: "break" }]
   if (ts.isContinueStatement(stmt)) return [...asserts, { kind: "continue" }]
   if (ts.isVariableStatement(stmt)) {
-    const mutable = (stmt.declarationList.flags & ts.NodeFlags.Const) === 0
-    const out: IrStmt[] = []
-    for (const d of stmt.declarationList.declarations) {
-      if (ts.isIdentifier(d.name)) {
-        const type = d.type !== undefined ? lowerTypeNode(ts, d.type, env, exprCtx.realMode) : undefined
-        const init = d.initializer !== undefined ? lowerTsExpr(d.initializer, exprCtx) : undefined
-        out.push({ kind: "varDecl", name: d.name.text, ...(type !== undefined ? { type } : {}), ...(init !== undefined ? { init } : {}), mutable })
-      } else if (ts.isObjectBindingPattern(d.name) && d.initializer !== undefined) {
-        const base = lowerTsExpr(d.initializer, exprCtx)
-        const tmp = tempGen()
-        out.push({ kind: "varDecl", name: tmp, init: base, mutable: false })
-        for (const el of d.name.elements) {
-          if (ts.isIdentifier(el.name)) {
-            const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
-            out.push({ kind: "varDecl", name: el.name.text, init: { kind: "field", target: { kind: "var", name: tmp }, field: prop }, mutable })
-          }
-        }
-      } else if (ts.isArrayBindingPattern(d.name) && d.initializer !== undefined) {
-        const base = lowerTsExpr(d.initializer, exprCtx)
-        const tmp = tempGen()
-        out.push({ kind: "varDecl", name: tmp, init: base, mutable: false })
-        d.name.elements.forEach((el, idx) => {
-          if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
-            out.push({ kind: "varDecl", name: el.name.text, init: { kind: "index", target: { kind: "var", name: tmp }, index: { kind: "int", value: idx } }, mutable })
-          }
-        })
-      }
-    }
-    return [...asserts, ...out]
+    return [...asserts, ...lowerVariableStatement(stmt, ts, exprCtx, tempGen, env, lowerTsExpr)]
   }
   if (ts.isIfStatement(stmt)) {
     const cond = lowerTsExpr(stmt.expression, exprCtx)
-    const thenBranch = lowerStmt(stmt.thenStatement, ts, parsed, exprCtx, tempGen, env)
-    const elseBranch = stmt.elseStatement !== undefined ? lowerStmt(stmt.elseStatement, ts, parsed, exprCtx, tempGen, env) : undefined
+    const guardPaths = extractNotNullGuardPaths(cond)
+    const thenCtx = guardPaths.length > 0 ? { ...exprCtx, narrowedOptions: new Set([...(exprCtx.narrowedOptions ?? []), ...guardPaths]) } : exprCtx
+    const elseNarrow = cond.kind === "unop" && cond.op === "!" ? extractNotNullGuardPaths(cond.expr) : []
+    const elseCtx = elseNarrow.length > 0 ? { ...exprCtx, narrowedOptions: new Set([...(exprCtx.narrowedOptions ?? []), ...elseNarrow]) } : exprCtx
+    const thenBranch = lowerStmt(stmt.thenStatement, ts, parsed, thenCtx, tempGen, env, throwingFns)
+    const elseBranch = stmt.elseStatement !== undefined ? lowerStmt(stmt.elseStatement, ts, parsed, elseCtx, tempGen, env, throwingFns) : undefined
     return [...asserts, { kind: "if", cond, thenBranch, ...(elseBranch !== undefined ? { elseBranch } : {}) }]
   }
-  if (ts.isSwitchStatement(stmt)) {
-    const disc = lowerTsExpr(stmt.expression, exprCtx)
-    const clauses = stmt.caseBlock.clauses
-    let chain: readonly IrStmt[] | undefined
-    for (let i = clauses.length - 1; i >= 0; i -= 1) {
-      const cl = clauses[i]!
-      const body = cl.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env)).filter((s) => s.kind !== "break")
-      if (ts.isDefaultClause(cl)) {
-        chain = body
-      } else {
-        const cond: IrExpr = { kind: "binop", op: "==", left: disc, right: lowerTsExpr(cl.expression, exprCtx) }
-        chain = [{ kind: "if", cond, thenBranch: body, ...(chain !== undefined ? { elseBranch: chain } : {}) }]
-      }
-    }
-    return [...asserts, ...(chain ?? [])]
+  const boundLowerStmt = (s: TsStatement, t: TsModule, p: ParsedContracts, c: ExprLowerCtx, tg: () => string, e: TypeEnv): readonly IrStmt[] =>
+    lowerStmt(s, t, p, c, tg, e, throwingFns)
+  if (ts.isSwitchStatement(stmt)) return [...asserts, ...lowerSwitchStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
+  if (ts.isForStatement(stmt)) return [...asserts, ...lowerForStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
+  if (ts.isForOfStatement(stmt)) return [...asserts, ...lowerForOfStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
+  if (ts.isForInStatement(stmt)) {
+    exprCtx.addTrustNote({
+      name: "for-in",
+      reason: "for...in loop cannot be soundly lowered to Dafny.",
+      line: exprCtx.lineOfPos(stmt.getStart()),
+      filePath: exprCtx.filePath,
+      kind: "unsupported-stmt",
+    })
+    return [...asserts, { kind: "expr", expr: { kind: "raw", code: "/* unsupported-stmt: for-in */ __Unlowerable__" } }]
   }
-  if (ts.isForStatement(stmt)) return [...asserts, ...lowerForStmt(stmt, ts, parsed, exprCtx, tempGen, env)]
-  if (ts.isForOfStatement(stmt)) return [...asserts, ...lowerForOfStmt(stmt, ts, parsed, exprCtx, tempGen, env)]
   if (ts.isWhileStatement(stmt)) {
-    const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx)
+    const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx, stmt)
     const cond = lowerTsExpr(stmt.expression, exprCtx)
-    const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env)
+    const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env, throwingFns)
     return [...asserts, { kind: "while", cond, invariants: invs, decreases: decs, body }]
   }
-  if (ts.isDoStatement(stmt)) {
-    const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx)
-    const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env)
-    const cond = lowerTsExpr(stmt.expression, exprCtx)
-    return [...asserts, ...body, { kind: "while", cond, invariants: invs, decreases: decs, body }]
-  }
+  if (ts.isDoStatement(stmt)) return [...asserts, ...lowerDoStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
   if (ts.isTryStatement(stmt)) {
-    const tryBody = stmt.tryBlock.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env))
+    if (isSafeTryFinally(ts, stmt, exprCtx.knownFns, throwingFns)) {
+      const tryStmts = stmt.tryBlock.statements
+      const last = tryStmts[tryStmts.length - 1]
+      const finBody = stmt.finallyBlock!.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
+      if (last !== undefined && ts.isReturnStatement(last) && last.expression !== undefined) {
+        const initBody = tryStmts.slice(0, -1).flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
+        const retTmp = tempGen("spTryRet")
+        const retVal = lowerTsExpr(last.expression, exprCtx)
+        return [...asserts, ...initBody, { kind: "varDecl", name: retTmp, init: retVal, mutable: false }, ...finBody, { kind: "return", value: { kind: "var", name: retTmp } }]
+      }
+      const tryBody = tryStmts.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
+      return [...asserts, ...tryBody, ...finBody]
+    }
+    exprCtx.addTrustNote({
+      name: "try-catch-finally",
+      reason: "try/catch/finally cannot be soundly lowered (dropping catch/finally changes semantics).",
+      line: exprCtx.lineOfPos(stmt.getStart()),
+      filePath: exprCtx.filePath,
+      kind: "unsupported-stmt",
+    })
+    const tryBody = stmt.tryBlock.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
     return [...asserts, ...tryBody]
   }
   if (ts.isExpressionStatement(stmt)) return [...asserts, ...lowerExprStmt(stmt.expression, ts, exprCtx)]
   return asserts
-}
-
-const extractLoopContracts = (body: TsStatement, ts: TsModule, parsed: ParsedContracts, exprCtx: ExprLowerCtx): { readonly invs: IrExpr[]; readonly decs: IrExpr[] } => {
-  const invs: IrExpr[] = []
-  const decs: IrExpr[] = []
-  if (ts.isBlock(body)) {
-    for (const d of parsed.forBlockStart(body)) {
-      if (d.kind === "invariant") {
-        parsed.markRead([d])
-        invs.push(parseContractExpr(d.expr, exprCtx))
-      } else if (d.kind === "decreases") {
-        parsed.markRead([d])
-        decs.push(parseContractExpr(d.expr, exprCtx))
-      }
-    }
-  }
-  return { invs, decs }
-}
-
-const lowerIncrement = (expr: import("typescript").Expression, ts: TsModule, exprCtx: ExprLowerCtx): readonly IrStmt[] => {
-  if ((ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr)) && ts.isIdentifier(expr.operand)) {
-    const op = expr.operator === ts.SyntaxKind.PlusPlusToken ? "+" : "-"
-    return [{ kind: "assign", target: expr.operand.text, value: { kind: "binop", op, left: { kind: "var", name: expr.operand.text }, right: { kind: "int", value: 1 } } }]
-  }
-  if (ts.isBinaryExpression(expr) && ts.isIdentifier(expr.left)) {
-    const name = expr.left.text
-    const k = expr.operatorToken.kind
-    const rhs = lowerTsExpr(expr.right, exprCtx)
-    if (k === ts.SyntaxKind.EqualsToken) return [{ kind: "assign", target: name, value: rhs }]
-    const op =
-      k === ts.SyntaxKind.PlusEqualsToken
-        ? "+"
-        : k === ts.SyntaxKind.MinusEqualsToken
-          ? "-"
-          : k === ts.SyntaxKind.AsteriskEqualsToken
-            ? "*"
-            : k === ts.SyntaxKind.SlashEqualsToken
-              ? "/"
-              : k === ts.SyntaxKind.PercentEqualsToken
-                ? "%"
-                : undefined
-    if (op !== undefined) return [{ kind: "assign", target: name, value: { kind: "binop", op, left: { kind: "var", name }, right: rhs } }]
-  }
-  return []
-}
-
-const lowerExprStmt = (expr: import("typescript").Expression, ts: TsModule, exprCtx: ExprLowerCtx): readonly IrStmt[] => {
-  const inc = lowerIncrement(expr, ts, exprCtx)
-  if (inc.length > 0) return inc
-  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(expr.left) && ts.isIdentifier(expr.left.expression)) {
-    return [{ kind: "assign", target: expr.left.expression.text, index: lowerTsExpr(expr.left.argumentExpression, exprCtx), value: lowerTsExpr(expr.right, exprCtx) }]
-  }
-  return [{ kind: "expr", expr: lowerTsExpr(expr, exprCtx) }]
-}
-
-const lowerForStmt = (
-  stmt: import("typescript").ForStatement,
-  ts: TsModule,
-  parsed: ParsedContracts,
-  exprCtx: ExprLowerCtx,
-  tempGen: () => string,
-  env: TypeEnv
-): readonly IrStmt[] => {
-  const initStmts: IrStmt[] = []
-  if (stmt.initializer !== undefined) {
-    if (ts.isVariableDeclarationList(stmt.initializer)) {
-      for (const d of stmt.initializer.declarations) {
-        if (ts.isIdentifier(d.name)) {
-          initStmts.push({
-            kind: "varDecl",
-            name: d.name.text,
-            type: { kind: "prim", name: "int" },
-            ...(d.initializer !== undefined ? { init: lowerTsExpr(d.initializer, exprCtx) } : {}),
-            mutable: true,
-          })
-        }
-      }
-    } else {
-      initStmts.push(...lowerExprStmt(stmt.initializer, ts, exprCtx))
-    }
-  }
-  const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx)
-  const cond: IrExpr = stmt.condition !== undefined ? lowerTsExpr(stmt.condition, exprCtx) : { kind: "bool", value: true }
-  const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env)
-  const step = stmt.incrementor !== undefined ? lowerIncrement(stmt.incrementor, ts, exprCtx) : []
-  return [...initStmts, { kind: "while", cond, invariants: invs, decreases: decs, body, step }]
-}
-
-const lowerForOfStmt = (
-  stmt: import("typescript").ForOfStatement,
-  ts: TsModule,
-  parsed: ParsedContracts,
-  exprCtx: ExprLowerCtx,
-  tempGen: () => string,
-  env: TypeEnv
-): readonly IrStmt[] => {
-  const arr = lowerTsExpr(stmt.expression, exprCtx)
-  const idxName = tempGen()
-  const itemName =
-    ts.isVariableDeclarationList(stmt.initializer) && stmt.initializer.declarations[0] && ts.isIdentifier(stmt.initializer.declarations[0].name)
-      ? stmt.initializer.declarations[0].name.text
-      : tempGen()
-  const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx)
-  const boundInv: IrExpr = {
-    kind: "binop",
-    op: "&&",
-    left: { kind: "binop", op: "<=", left: { kind: "int", value: 0 }, right: { kind: "var", name: idxName } },
-    right: { kind: "binop", op: "<=", left: { kind: "var", name: idxName }, right: { kind: "len", target: arr } },
-  }
-  const body: IrStmt[] = [
-    { kind: "varDecl", name: itemName, init: { kind: "index", target: arr, index: { kind: "var", name: idxName } }, mutable: false },
-    ...lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env),
-  ]
-  const step: IrStmt[] = [{ kind: "assign", target: idxName, value: { kind: "binop", op: "+", left: { kind: "var", name: idxName }, right: { kind: "int", value: 1 } } }]
-  return [
-    { kind: "varDecl", name: idxName, type: { kind: "prim", name: "int" }, init: { kind: "int", value: 0 }, mutable: true },
-    {
-      kind: "while",
-      cond: { kind: "binop", op: "<", left: { kind: "var", name: idxName }, right: { kind: "len", target: arr } },
-      invariants: [boundInv, ...invs],
-      decreases: decs,
-      body,
-      step,
-    },
-  ]
-}
-
-const collectFnEntries = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  parsed: ParsedContracts
-): readonly { readonly name: string; readonly fn: FnNode; readonly leadNode: TsNode; readonly directives: readonly ContractDirective[] }[] => {
-  const entries: { name: string; fn: FnNode; leadNode: TsNode; directives: ContractDirective[] }[] = []
-  for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined && stmt.body !== undefined) {
-      const directives = [...parsed.forNodeLeading(stmt), ...parsed.forBlockStart(stmt.body)]
-      entries.push({ name: stmt.name.text, fn: stmt, leadNode: stmt, directives })
-    } else if (ts.isVariableStatement(stmt)) {
-      for (const d of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue
-        const init = unwrapExpr(ts, d.initializer)
-        if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) continue
-        const bodyDirectives = ts.isBlock(init.body) ? parsed.forBlockStart(init.body) : []
-        const directives = [...parsed.forNodeLeading(stmt), ...bodyDirectives]
-        entries.push({ name: d.name.text, fn: init, leadNode: stmt, directives })
-      }
-    }
-  }
-  return entries
 }
 
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
@@ -271,7 +139,8 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
   let backend: string | undefined
   let hasMixedIo = false
   let tempCounter = 0
-  const tempGen = (): string => `__sp_${(tempCounter += 1)}`
+  const tempGen = (prefix = "sp"): string => `${prefix}_${(tempCounter += 1)}`
+  const helperFunctions: IrFunction[] = []
 
   // Process module-level directives (header directives before first function or declare-type / option / backend).
   for (const d of parsed.directives) {
@@ -286,9 +155,18 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
     } else if (d.kind === "backend") {
       backend = d.expr.trim()
       parsed.markRead([d])
-    } else if (d.kind === "type" && d.varName !== undefined && (d.typeName === "nat" || d.typeName === "int" || d.typeName === "real")) {
-      env.typeHints.set(d.varName, d.typeName)
+    } else if (d.kind === "type") {
+      if (d.varName !== undefined && (d.typeName === "nat" || d.typeName === "int" || d.typeName === "real")) env.typeHints.set(d.varName, d.typeName)
       parsed.markRead([d])
+    } else if (d.kind === "extern" && d.expr.length > 0) {
+      parsed.markRead([d])
+    }
+  }
+  // Mark valid LemmaScript annotations attached to non-function top-level declarations (const/type/interface/enum/class).
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isEnumDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
+      const lead = parsed.forNodeLeading(stmt)
+      parsed.markRead(lead.filter((d) => d.kind === "skip" || d.kind === "type" || d.kind === "extern" || d.kind === "verify"))
     }
   }
 
@@ -324,8 +202,13 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
   }
 
   const allEntries = [...extraFiles.flatMap((extra) => collectFnEntries(ts, extra, parseContracts(ts, extra))), ...collectFnEntries(ts, sf, parsed)]
+  const throwingFns = collectThrowingFunctions(
+    ts,
+    allEntries.map((e) => ({ name: e.name, body: e.fn.body }))
+  )
   const knownFns = new Set(allEntries.map((e) => e.name))
   const fnNameMap = new Map(allEntries.map((e) => [e.name, dafnySafeName(e.name)]))
+  const fnReturnTypes = new Map(allEntries.map((e) => [dafnySafeName(e.name), lowerTypeNode(ts, e.fn.type, env, false)]))
   const functions: IrFunction[] = []
 
   for (const entry of collectFnEntries(ts, sf, parsed)) {
@@ -337,16 +220,33 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
     const typeDirs = directives.filter((d) => d.kind === "type")
     parsed.markRead(directives.filter((d) => d.kind !== "assume"))
 
+    const markBodyDirectivesRead = (): void => {
+      if (fn.body === undefined) return
+      const start = fn.body.getStart(sf)
+      const end = fn.body.getEnd()
+      parsed.markRead(
+        parsed.directives.filter(
+          (d) =>
+            d.pos >= start &&
+            d.pos < end &&
+            (d.kind === "invariant" || d.kind === "decreases" || d.kind === "assert" || d.kind === "ghost" || d.kind === "type" || d.kind === "skip" || d.kind === "verify")
+        )
+      )
+    }
+
     if (isSkip) {
+      markBodyDirectivesRead()
       trustNotes.push({ name, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
       continue
     }
-    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body) : undefined
+    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body, throwingFns) : undefined
     if (externDir !== undefined) {
+      markBodyDirectivesRead()
       trustNotes.push({ name, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })
       continue
     }
     if (ioReason !== undefined) {
+      markBodyDirectivesRead()
       hasMixedIo = true
       trustNotes.push({ name, reason: `Mixed-IO extraction skipped "${name}" (${ioReason}).`, line, filePath: sf.fileName, kind: "mixed-io" })
       continue
@@ -357,16 +257,50 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
     for (const td of typeDirs) {
       if (td.varName !== undefined && (td.typeName === "nat" || td.typeName === "int" || td.typeName === "real")) localHints.set(td.varName, td.typeName)
     }
+    const explicitReal =
+      typeDirs.some((td) => td.typeName === "real") ||
+      env.typeHints.get("\\result") === "real" ||
+      fn.parameters.some((p) => ts.isIdentifier(p.name) && env.typeHints.get(p.name.text) === "real")
+    const destructuredMap = new Map<string, IrExpr>()
+    const destructuredDecls: IrStmt[] = []
+    const paramNameMap = new Map<string, string>()
+    const rawParamNames = new Set<string>()
+    const allocLocal = createLocalAllocator()
     const params: IrParam[] = fn.parameters.map((p) => {
-      const pName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
-      const hint = localHints.get(pName)
+      const rawName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
+      rawParamNames.add(rawName)
+      const pName = allocLocal(rawName)
+      if (pName !== rawName) {
+        paramNameMap.set(rawName, pName)
+        destructuredMap.set(rawName, { kind: "var", name: pName })
+      }
+      const hint = localHints.get(rawName)
       const baseType = lowerTypeNode(ts, p.type, env, hint === "real" || (hint === undefined && fnReal && p.type?.kind === ts.SyntaxKind.NumberKeyword))
       const finalType: IrType =
         hint === "nat" ? { kind: "prim", name: "nat" } : hint === "real" ? { kind: "prim", name: "real" } : hint === "int" ? { kind: "prim", name: "int" } : baseType
+      if (ts.isObjectBindingPattern(p.name)) {
+        for (const el of p.name.elements) {
+          if (!ts.isIdentifier(el.name)) continue
+          const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+          const localEl = allocLocal(el.name.text)
+          const access: IrExpr = { kind: "field", target: { kind: "var", name: pName }, field: prop }
+          destructuredMap.set(el.name.text, access)
+          destructuredDecls.push({ kind: "varDecl", name: localEl, init: access, mutable: false })
+        }
+      }
       return { name: pName, type: finalType }
     })
-    const returnType = lowerTypeNode(ts, fn.type, env, fnReal)
-    const varTypes = new Map(params.map((p) => [p.name, classifyVarType(p.type, env)]))
+    const retHint = localHints.get("\\result")
+    const returnType: IrType =
+      retHint === "nat"
+        ? { kind: "prim", name: "nat" }
+        : retHint === "real"
+          ? { kind: "prim", name: "real" }
+          : retHint === "int"
+            ? { kind: "prim", name: "int" }
+            : lowerTypeNode(ts, fn.type, env, fnReal && !allReturnsAreIntMath(ts, fn.body))
+    const varTypes = new Map(params.map((p) => [p.name, irTypeToClass(p.type)]))
+    const irVarTypes = new Map(params.map((p) => [p.name, p.type]))
     const fnTrust: TrustBoundaryNote[] = []
     const exprCtx: ExprLowerCtx = {
       ts,
@@ -383,29 +317,68 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       },
       lineOfPos: (pos) => lineOf(sf, pos),
       varTypes,
+      irVarTypes,
+      typeDecls: env.decls,
+      typeEnv: env,
+      enums: env.enums,
+      fnReturnTypes,
+      helperReturnTypes: new Map(),
+      expectedType: returnType,
+      registerHelper: (h) => {
+        helperFunctions.push(h)
+      },
       realMode: fnReal,
       freshTemp: tempGen,
+      allocLocal,
+      ...(paramNameMap.size > 0 ? { localNameMap: paramNameMap } : {}),
     }
 
-    const reqs = contractDirs.filter((d) => d.kind === "requires").map((d) => parseContractExpr(d.expr, exprCtx))
-    const enss = contractDirs.filter((d) => d.kind === "ensures").map((d) => parseContractExpr(d.expr, exprCtx))
-    const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => parseContractExpr(d.expr, exprCtx))
+    const substExpr = (e: IrExpr, dLine = line): IrExpr => rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx, dLine)
+    const reqs = contractDirs.filter((d) => d.kind === "requires").map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
+    const ensDirs = contractDirs.filter((d) => d.kind === "ensures")
+    const enss = ensDirs.map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
+    const ensuresText = ensDirs.map((d) => d.expr)
+    const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
 
     const bodyNode = fn.body
     if (bodyNode === undefined) continue
+    const paramMutIssue = detectParamMutation(ts, rawParamNames, bodyNode)
+    if (paramMutIssue !== undefined) {
+      const note: TrustBoundaryNote = { name, reason: paramMutIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
+      fnTrust.push(note)
+      trustNotes.push(note)
+    }
+    const aliasIssue = detectAliasedMutation(ts, bodyNode)
+    if (aliasIssue !== undefined) {
+      const note: TrustBoundaryNote = { name, reason: aliasIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
+      fnTrust.push(note)
+      trustNotes.push(note)
+    }
     const features = detectImperativeFeatures(ts, bodyNode, name)
     const isMethod =
-      features.hasLoop || features.hasMutation || features.hasTry || (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
+      destructuredDecls.length > 0 ||
+      features.hasLoop ||
+      features.hasMutation ||
+      features.hasTry ||
+      (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
 
-    const body: IrStmt[] = ts.isBlock(bodyNode)
-      ? bodyNode.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env))
+    const rawBody: readonly IrStmt[] = ts.isBlock(bodyNode)
+      ? lowerStmt(bodyNode, ts, parsed, exprCtx, tempGen, env, throwingFns)
       : [{ kind: "return", value: lowerTsExpr(bodyNode, exprCtx) }]
-    const bodyExpr: IrExpr | undefined =
-      !isMethod && !ts.isBlock(bodyNode)
-        ? lowerTsExpr(bodyNode, exprCtx)
-        : !isMethod && ts.isBlock(bodyNode) && bodyNode.statements.length === 1 && ts.isReturnStatement(bodyNode.statements[0]!) && bodyNode.statements[0]!.expression !== undefined
-          ? lowerTsExpr(bodyNode.statements[0]!.expression!, exprCtx)
-          : undefined
+    const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
+    const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
+
+    const allBodyExprs = collectExprsFromStmts(rawBody)
+    const nullMixIssue = detectNullUndefinedMix(ts, fn, reqs, enss, allBodyExprs)
+    if (nullMixIssue !== undefined) {
+      const note: TrustBoundaryNote = { name, reason: nullMixIssue, line, filePath: sf.fileName, kind: "unsupported-stmt" }
+      fnTrust.push(note)
+      trustNotes.push(note)
+    }
+    for (const fi of detectFloatIntSoundnessIssues(name, line, sf.fileName, varTypes, reqs, enss, allBodyExprs, rawBody)) {
+      fnTrust.push(fi)
+      trustNotes.push(fi)
+    }
 
     functions.push({
       name,
@@ -413,18 +386,20 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       params,
       returnType,
       typeParams: (fn.typeParameters ?? []).map((tp) => tp.name.text),
-      isMethod: isMethod || contractDirs.length > 0,
+      isMethod: isMethod || bodyExpr === undefined,
       isPure: fnTrust.length === 0,
       isExtern: false,
       isRecursive: features.isRecursive,
       requires: reqs,
       ensures: enss,
+      ...(ensuresText.length > 0 ? { ensuresText } : {}),
       decreases: decs,
       body,
       ...(bodyExpr !== undefined ? { bodyExpr } : {}),
       line,
       filePath: sf.fileName,
       hasContracts: contractDirs.length > 0,
+      ...(explicitReal ? { explicitReal: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
     })
@@ -438,6 +413,7 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
     types: [...env.decls.values()],
     consts,
     functions,
+    ...(helperFunctions.length > 0 ? { helperFunctions } : {}),
     trustNotes,
     findings,
     options,

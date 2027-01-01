@@ -140,7 +140,7 @@ const proveKernelFile = async (pluginId: string, kernelId: string, absPath: stri
   const proof = await proveDafnyWithBayleaf(source, {
     fileName: basename(absPath),
     ruleId: `plugin-test/${pluginId}/${kernelId}`,
-    timeoutMs: opts.timeoutMs ?? 10_000,
+    ...optTimeout(opts.timeoutMs),
     backend: opts.bayleafBackend ?? "auto",
     skipVacuityCheck: true,
   })

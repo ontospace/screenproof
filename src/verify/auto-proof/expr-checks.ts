@@ -1,10 +1,26 @@
-// Per-expression AST + Z3 QF_LIA safety checks for rules 1, 2, 3, 5, and 6.
+// Per-expression AST + Z3 QF_LIA/QF_LIRA safety checks for rules 1, 2, 3, 5, and 6.
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import type { VcCache } from "../cache"
+import { checkAffineBounds } from "./affine"
+import { checkOverflowAndNan, type NumCheckReport } from "./expr-checks-num"
+import { exprMaybeZero, isElementAccessTruthinessGuard, isOptOrNullishIndexed, parseIdentPlusOffset, parseLenMinusOffset } from "./mutations"
 import { applyGuard, cloneState, type PathState } from "./path-state"
-import { buildSmtQuery, evalConstExpr, exprToSmt, getGuaranteedNanReason, isPredFormula, isPureSmt, isZeroVal, runAutoProofSmt, symKey, toSmtSym, type SmtEnv } from "./smt-encode"
-import { MAX_SAFE_INT, MIN_SAFE_INT, type AutoProofRuleId, type FunctionSummary } from "./types"
+import {
+  buildSmtQuery,
+  canonKey,
+  createSmtEnv,
+  evalConstExpr,
+  exprToSmt,
+  isOptionalChain,
+  isPredFormula,
+  isPureSmt,
+  isZeroVal,
+  runAutoProofSmt,
+  symKey,
+  toSmtSym,
+} from "./smt-encode"
+import type { AutoProofRuleId, FunctionSummary } from "./types"
 
 export interface SafetyCheckCtx {
   readonly ts: TsModule
@@ -12,7 +28,7 @@ export interface SafetyCheckCtx {
   readonly filePath: string
   readonly enabled: ReadonlySet<string>
   readonly skipSmt: boolean
-  readonly smtTimeoutMs: number
+  readonly smtTimeoutMs?: number
   readonly cache?: VcCache
   readonly signal?: AbortSignal
   readonly summaries: ReadonlyMap<string, FunctionSummary>
@@ -21,6 +37,7 @@ export interface SafetyCheckCtx {
   readonly trustBoundary: TrustBoundaryItem[]
   readonly coveredRuleIds: Set<string>
   readonly reportedKeys: Set<string>
+  readonly checkNestedFn?: (fn: import("typescript").FunctionLikeDeclaration, outerState: PathState) => Promise<void>
 }
 
 const locOf = (sf: TsSourceFile, node: TsNode) => {
@@ -39,7 +56,7 @@ export const addSafetyFinding = (
 ): void => {
   if (!ctx.enabled.has(code)) return
   const { line, column } = locOf(ctx.sf, node)
-  const key = `${code}:${ctx.filePath}:${line}:${column}:${message}`
+  const key = `${code}:${ctx.filePath}:${line}:${column}`
   if (ctx.reportedKeys.has(key)) return
   ctx.reportedKeys.add(key)
   ctx.coveredRuleIds.add(code)
@@ -61,65 +78,34 @@ const addProved = (ctx: SafetyCheckCtx, code: AutoProofRuleId, node: TsNode, pro
   ctx.proved.push({ subject: `${ctx.filePath}:${locOf(ctx.sf, node).line}`, property: `${code}: ${prop}`, level, detail })
 }
 
-const checkOverflowAndNan = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathState): Promise<void> => {
-  const { ts, sf } = ctx
-  if (!ctx.enabled.has("ts/integer-overflow-nan")) return
-  const nanR = getGuaranteedNanReason(ts, u, state.consts, ctx.summaries)
-  if (nanR !== undefined) addSafetyFinding(ctx, "ts/integer-overflow-nan", u, nanR, "Validate numeric inputs and avoid 0/0, NaN, or invalid Math domains.")
+const addInconclusive = (ctx: SafetyCheckCtx, code: AutoProofRuleId, node: TsNode, status: string): void => {
+  if (!ctx.enabled.has(code)) return
+  const { line, column } = locOf(ctx.sf, node)
+  const key = `${code}:inc:${ctx.filePath}:${line}:${column}`
+  if (ctx.reportedKeys.has(key)) return
+  ctx.reportedKeys.add(key)
+  ctx.coveredRuleIds.add(code)
+  ctx.findings.push({ severity: "inconclusive", code, location: `${ctx.filePath}:${line}`, column, message: `SMT check ${status} for ${code}.` })
+}
+
+const numReport: NumCheckReport = { addFinding: addSafetyFinding, addProved }
+
+const isComparedToStringLiteral = (ts: TsModule, node: TsNode): boolean => {
+  let cur: TsNode = node
+  while (cur.parent !== undefined && ts.isParenthesizedExpression(cur.parent)) cur = cur.parent
+  const p = cur.parent
+  if (p === undefined || !ts.isBinaryExpression(p)) return false
+  const op = p.operatorToken.kind
   if (
-    ts.isBinaryExpression(u) &&
-    [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.AsteriskAsteriskToken].includes(u.operatorToken.kind)
+    op !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+    op !== ts.SyntaxKind.EqualsEqualsToken &&
+    op !== ts.SyntaxKind.ExclamationEqualsToken
   ) {
-    const val = evalConstExpr(ts, u, state.consts, ctx.summaries)
-    if (typeof val === "number" && Number.isFinite(val) && (val > MAX_SAFE_INT || val < MIN_SAFE_INT)) {
-      addSafetyFinding(
-        ctx,
-        "ts/integer-overflow-nan",
-        u,
-        `Integer expression \`${u.getText(sf)}\` exceeds safe integer range (|x| > ${MAX_SAFE_INT}).`,
-        "Use BigInt or clamp within safe integer bounds.",
-        `result = ${val}`
-      )
-    }
+    return false
   }
-  if (ts.isNewExpression(u) && ts.isIdentifier(u.expression) && u.expression.text === "Array" && u.arguments?.length === 1) {
-    const arg = u.arguments[0]!
-    const c = evalConstExpr(ts, arg, state.consts, ctx.summaries)
-    if (typeof c === "number" && (c < 0 || !Number.isInteger(c))) {
-      addSafetyFinding(
-        ctx,
-        "ts/integer-overflow-nan",
-        u,
-        `\`new Array(${c})\` throws RangeError for negative or non-integer length.`,
-        "Validate non-negative integer length before allocating.",
-        `length = ${c}`
-      )
-    } else if (state.smtConds.length > 0 && isPureSmt(ts, arg)) {
-      const env: SmtEnv = { vars: new Set(), rev: new Map(), lengths: new Set() }
-      const aSmt = exprToSmt(ts, arg, env)
-      if (aSmt !== undefined && [...env.vars].some((v) => state.smtVars.has(v))) {
-        const res = await runAutoProofSmt(
-          ctx,
-          "ts/integer-overflow-nan",
-          buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f: `(< ${aSmt} 0)`, env }),
-          new Map([...state.smtVars, ...env.rev])
-        )
-        if (res.status === "sat") {
-          addSafetyFinding(
-            ctx,
-            "ts/integer-overflow-nan",
-            u,
-            `\`new Array(${arg.getText(sf)})\` can receive a negative length on this path.`,
-            "Guard `length >= 0` before allocating.",
-            res.humanCe,
-            "smt-proved"
-          )
-        } else if (res.status === "unsat") {
-          addProved(ctx, "ts/integer-overflow-nan", u, `new Array(${arg.getText(sf)}) >= 0`, "Z3 QF_LIA proved allocation length is non-negative.")
-        }
-      }
-    }
-  }
+  const other = unwrapExpr(ts, p.left === cur ? p.right : p.left)
+  return ts.isStringLiteral(other) || ts.isNoSubstitutionTemplateLiteral(other)
 }
 
 const checkDivByZero = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathState): Promise<void> => {
@@ -134,6 +120,7 @@ const checkDivByZero = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathS
   const lC = evalConstExpr(ts, u.left, state.consts, ctx.summaries)
   const rC = evalConstExpr(ts, u.right, state.consts, ctx.summaries)
   const rK = symKey(ts, u.right)
+  const rRoot = rK !== undefined ? (state.aliases.get(rK) ?? rK) : undefined
   if (isZeroVal(lC) && isZeroVal(rC)) return
   if (isZeroVal(rC)) {
     addSafetyFinding(
@@ -146,14 +133,15 @@ const checkDivByZero = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathS
     )
   } else if (rK !== undefined && state.nonZero.has(rK)) {
     addProved(ctx, "ts/div-by-zero", u, `${rK} !== 0`, "Dominating guard guarantees non-zero divisor.", "static-ir-proved")
-  } else if (rK !== undefined && state.maybeZero.has(rK)) {
-    const env: SmtEnv = { vars: new Set(), rev: new Map(), lengths: new Set() }
+  } else if (rK !== undefined && (state.maybeZero.has(rK) || (rRoot !== undefined && state.maybeZero.has(rRoot)))) {
+    const checkSym = state.maybeZero.has(rK) ? rK : rRoot!
+    const env = createSmtEnv(state.knownCollections, state.smtTypes)
     const rSmt = exprToSmt(ts, u.right, env)
-    if (rSmt !== undefined && state.smtConds.length > 0) {
+    if (rSmt !== undefined && state.smtConds.length > 0 && state.maybeZero.has(rK)) {
       const res = await runAutoProofSmt(
         ctx,
         "ts/div-by-zero",
-        buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f: `(= ${rSmt} 0)`, env }),
+        buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f: `(= ${rSmt} 0)`, env }, state.smtTypes),
         new Map([...state.smtVars, ...env.rev])
       )
       if (res.status === "sat") {
@@ -168,10 +156,31 @@ const checkDivByZero = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathS
         )
       } else if (res.status === "unsat") {
         addProved(ctx, "ts/div-by-zero", u, `${rK} !== 0`, "Z3 QF_LIA proved divisor cannot be zero.")
+      } else {
+        addInconclusive(ctx, "ts/div-by-zero", u, res.status)
       }
     } else {
-      addSafetyFinding(ctx, "ts/div-by-zero", u, `Divisor \`${rK}\` can be 0 on this path in \`${u.getText(sf)}\`.`, `Guard \`if (${rK} === 0)\` before dividing.`, `${rK} = 0`)
+      addSafetyFinding(
+        ctx,
+        "ts/div-by-zero",
+        u,
+        `Divisor \`${rK}\`${checkSym !== rK ? ` (alias of \`${checkSym}\`)` : ""} can be 0 on this path in \`${u.getText(sf)}\`.`,
+        `Guard \`if (${checkSym} === 0)\` before dividing.`,
+        `${checkSym} = 0`
+      )
     }
+  } else if (rRoot !== undefined && rRoot !== rK && state.nonZero.has(rRoot)) {
+    addProved(ctx, "ts/div-by-zero", u, `${rK} !== 0`, `Alias of non-zero \`${rRoot}\`.`, "static-ir-proved")
+  } else if (exprMaybeZero(ts, u.right, state, ctx.summaries)) {
+    const divText = u.right.getText(sf)
+    addSafetyFinding(
+      ctx,
+      "ts/div-by-zero",
+      u,
+      `Divisor \`${divText}\` can be 0 on this path in \`${u.getText(sf)}\`.`,
+      `Guard \`${divText} !== 0\` before dividing.`,
+      `${divText} = 0`
+    )
   }
 }
 
@@ -193,48 +202,103 @@ const checkBounds = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathStat
     }
   }
   if (!ts.isElementAccessExpression(u) || u.argumentExpression === undefined) return
+  if (isOptOrNullishIndexed(ts, u) || isElementAccessTruthinessGuard(ts, u)) return
   const tK = symKey(ts, u.expression)
   const iC = evalConstExpr(ts, u.argumentExpression, state.consts, ctx.summaries)
   const iK = symKey(ts, u.argumentExpression)
   const lK = tK !== undefined ? `${tK}.length` : undefined
   if (typeof iC === "number" && Number.isFinite(iC)) {
+    const knownLen = tK !== undefined ? state.arrayLengths.get(tK) : undefined
     if (iC < 0) addSafetyFinding(ctx, "ts/bounds-out-of-range", u, `Negative index \`${iC}\` in \`${u.getText(sf)}\`.`, "Use a non-negative index or `.at(...)`.", `index = ${iC}`)
-    else if (tK !== undefined && state.arrayLengths.has(tK) && iC >= state.arrayLengths.get(tK)!) {
+    else if (tK !== undefined && knownLen !== undefined && iC >= knownLen) {
       addSafetyFinding(
         ctx,
         "ts/bounds-out-of-range",
         u,
-        `Index \`${iC}\` is out of bounds for \`${tK}\` (length ${state.arrayLengths.get(tK)!}).`,
-        `Keep index in [0, ${state.arrayLengths.get(tK)!}).`,
-        `index = ${iC}, ${tK}.length = ${state.arrayLengths.get(tK)!}`
+        `Index \`${iC}\` is out of bounds for \`${tK}\` (length ${knownLen}).`,
+        `Keep index in [0, ${knownLen}).`,
+        `index = ${iC}, ${tK}.length = ${knownLen}`
       )
     } else if (iC === 0 && tK !== undefined && state.possiblyEmpty.has(tK) && !state.nonEmpty.has(tK)) {
       addSafetyFinding(ctx, "ts/bounds-out-of-range", u, `Indexing \`${tK}[0]\` on a possibly empty array.`, `Return early or guard \`if (${tK}.length > 0)\`.`, `${tK}.length = 0`)
     }
-  } else if (iK !== undefined && lK !== undefined && iK === lK) {
+    return
+  }
+  if (tK !== undefined) {
+    const handledAffine = checkAffineBounds(ts, sf, u, tK, state, ctx.summaries, {
+      addFinding: (code, node, message, remediation, ce) => addSafetyFinding(ctx, code, node, message, remediation, ce),
+      addProved: (code, node, prop, detail) => addProved(ctx, code, node, prop, detail, "static-ir-proved"),
+    })
+    if (handledAffine) return
+    const minus = parseLenMinusOffset(ts, u.argumentExpression)
+    if (minus !== undefined && minus.base === tK && state.possiblyEmpty.has(tK) && !state.nonEmpty.has(tK)) {
+      addSafetyFinding(
+        ctx,
+        "ts/bounds-out-of-range",
+        u,
+        `Indexing \`${u.getText(sf)}\` on a possibly empty array yields a negative index.`,
+        `Guard \`if (${tK}.length >= ${minus.offset})\` before indexing.`,
+        `${tK}.length = 0, index = -${minus.offset}`
+      )
+      return
+    }
+    const plus = parseIdentPlusOffset(ts, u.argumentExpression)
+    if (plus !== undefined && lK !== undefined) {
+      const guardedKey = `${plus.name}+${plus.offset}`
+      if (state.ltBounds.get(guardedKey)?.has(lK)) {
+        addProved(ctx, "ts/bounds-out-of-range", u, `${plus.name} + ${plus.offset} < ${lK}`, "Dominating guard proves offset index is within bounds.", "static-ir-proved")
+        return
+      }
+      if (isComparedToStringLiteral(ts, u)) return
+      if (state.ltBounds.get(plus.name)?.has(lK) || state.leBounds.get(plus.name)?.has(lK)) {
+        const step = state.loopSteps.get(plus.name) ?? 1
+        if (step > 1 || plus.offset > 0) {
+          addSafetyFinding(
+            ctx,
+            "ts/bounds-out-of-range",
+            u,
+            `Offset index \`${u.argumentExpression.getText(sf)}\` can exceed \`${lK}\` in \`${u.getText(sf)}\`.`,
+            `Tighten the loop bound to \`${plus.name} + ${plus.offset} < ${lK}\` or guard before indexing.`,
+            `${plus.name} = ${lK} - 1, index = ${lK} + ${plus.offset - 1}`
+          )
+          return
+        }
+      }
+    }
+  }
+  const resolvedIK = iK !== undefined ? (state.aliases.get(iK) ?? iK) : undefined
+  const resolvedTK = tK !== undefined ? (state.aliases.get(tK) ?? tK) : undefined
+  const resolvedLK = resolvedTK !== undefined ? `${resolvedTK}.length` : undefined
+  if (
+    resolvedIK !== undefined &&
+    lK !== undefined &&
+    (resolvedIK === lK || resolvedIK === resolvedLK || (resolvedIK.endsWith(".length") && resolvedTK === resolvedIK.slice(0, -7)))
+  ) {
+    const knownLen = tK !== undefined ? state.arrayLengths.get(tK) : undefined
+    const witness = knownLen !== undefined ? `${tK}.length = ${knownLen}, index = ${knownLen}` : `${tK}.length = 0, index = 0`
     addSafetyFinding(
       ctx,
       "ts/bounds-out-of-range",
       u,
       `Off-by-one access \`${u.getText(sf)}\`: index equals array length.`,
       `Use \`${tK}[${tK}.length - 1]\` after checking \`${tK}.length > 0\`.`,
-      `${iK} = ${lK}`
+      witness
     )
   } else if (iK !== undefined && lK !== undefined) {
     if (state.ltBounds.get(iK)?.has(lK)) {
       addProved(ctx, "ts/bounds-out-of-range", u, `${iK} < ${lK}`, "Loop/branch invariant proves index is within bounds.", "static-ir-proved")
     } else if (state.leBounds.get(iK)?.has(lK)) {
-      const env: SmtEnv = { vars: new Set(), rev: new Map(), lengths: new Set() }
+      const env = createSmtEnv(state.knownCollections, state.smtTypes)
       const iSmt = exprToSmt(ts, u.argumentExpression, env)
       const lSmt = toSmtSym(lK)
       env.vars.add(lSmt)
       env.rev.set(lSmt, lK)
-      env.lengths.add(lSmt)
+      if (tK !== undefined && state.knownCollections.has(tK)) env.lengths.add(lSmt)
       if (iSmt !== undefined && state.smtConds.length > 0) {
         const res = await runAutoProofSmt(
           ctx,
           "ts/bounds-out-of-range",
-          buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f: `(or (< ${iSmt} 0) (>= ${iSmt} ${lSmt}))`, env }),
+          buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f: `(or (< ${iSmt} 0) (>= ${iSmt} ${lSmt}))`, env }, state.smtTypes),
           new Map([...state.smtVars, ...env.rev])
         )
         if (res.status === "sat") {
@@ -248,6 +312,7 @@ const checkBounds = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathStat
             "smt-proved"
           )
         } else if (res.status === "unsat") addProved(ctx, "ts/bounds-out-of-range", u, `0 <= ${iK} < ${lK}`, "Z3 QF_LIA proved index is in bounds.")
+        else addInconclusive(ctx, "ts/bounds-out-of-range", u, res.status)
       } else {
         addSafetyFinding(
           ctx,
@@ -255,7 +320,7 @@ const checkBounds = async (ctx: SafetyCheckCtx, u: TsExpression, state: PathStat
           u,
           `Index \`${iK}\` can reach \`${lK}\` (off-by-one) in \`${u.getText(sf)}\`.`,
           `Change \`${iK} <= ${lK}\` to \`${iK} < ${lK}\`.`,
-          `${iK} = ${lK}`
+          `${tK}.length = 0, ${iK} = 0`
         )
       }
     }
@@ -266,11 +331,22 @@ const checkNonNull = (ctx: SafetyCheckCtx, expr: TsExpression, state: PathState)
   const { ts, sf } = ctx
   if (!ctx.enabled.has("ts/unsafe-non-null-assertion") || !ts.isNonNullExpression(expr)) return
   const inner = unwrapExpr(ts, expr.expression)
+  if (isOptionalChain(ts, inner)) {
+    addSafetyFinding(
+      ctx,
+      "ts/unsafe-non-null-assertion",
+      expr,
+      `Unsafe non-null assertion on optional chain \`${inner.getText(sf)}\`.`,
+      "Handle `undefined` explicitly instead of appending `!`."
+    )
+    return
+  }
   const innerKey = symKey(ts, inner)
   if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(inner.expression)) {
     const m = inner.expression.name.text
     const recvKey = symKey(ts, inner.expression.expression)
-    if (m === "get" && inner.arguments.length === 1 && recvKey !== undefined && !state.hasKeys.has(`${recvKey}::${inner.arguments[0]!.getText()}`)) {
+    const firstArg = inner.arguments[0]
+    if (m === "get" && firstArg !== undefined && inner.arguments.length === 1 && recvKey !== undefined && !state.hasKeys.has(`${recvKey}::${canonKey(firstArg)}`)) {
       addSafetyFinding(
         ctx,
         "ts/unsafe-non-null-assertion",
@@ -298,13 +374,15 @@ const checkNonNull = (ctx: SafetyCheckCtx, expr: TsExpression, state: PathState)
   } else if (ts.isElementAccessExpression(inner) && inner.argumentExpression !== undefined) {
     const arrExpr = unwrapExpr(ts, inner.expression)
     const idxC = evalConstExpr(ts, inner.argumentExpression, state.consts, ctx.summaries)
-    if (ts.isIdentifier(arrExpr) && idxC === 0) {
+    if (ts.isIdentifier(arrExpr) && typeof idxC === "number" && Number.isInteger(idxC) && idxC >= 0) {
       const arrK = arrExpr.text
+      const minLen = state.minLengths.get(arrK) ?? 0
+      const exactLen = state.arrayLengths.get(arrK)
       const isOk =
-        state.nonEmpty.has(arrK) ||
-        (state.minLengths.get(arrK) ?? 0) > 0 ||
-        (state.regexMatches.has(arrK) && state.nonNull.has(arrK)) ||
-        (state.nonNull.has(arrK) && state.nonZero.has(arrK))
+        state.nonNull.has(`${arrK}[${idxC}]`) ||
+        (idxC === 0
+          ? state.nonEmpty.has(arrK) || minLen > 0 || (exactLen !== undefined && exactLen > 0) || (state.regexMatches.has(arrK) && state.nonNull.has(arrK))
+          : minLen > idxC || (exactLen !== undefined && exactLen > idxC))
       if (!isOk) {
         addSafetyFinding(
           ctx,
@@ -315,15 +393,19 @@ const checkNonNull = (ctx: SafetyCheckCtx, expr: TsExpression, state: PathState)
         )
       }
     }
-  } else if (innerKey !== undefined && !state.nonNull.has(innerKey) && (state.nullMaybe.has(innerKey) || state.undefMaybe.has(innerKey))) {
-    const kind = state.nullMaybe.has(innerKey) && state.undefMaybe.has(innerKey) ? "null or undefined" : state.nullMaybe.has(innerKey) ? "null" : "undefined"
-    addSafetyFinding(
-      ctx,
-      "ts/unsafe-non-null-assertion",
-      expr,
-      `Unsafe non-null assertion \`${innerKey}!\` when \`${innerKey}\` may still be ${kind}.`,
-      `Narrow \`${innerKey}\` with \`if (${innerKey} != null)\` before use.`
-    )
+  } else if (innerKey !== undefined && !state.nonNull.has(innerKey)) {
+    const dot = innerKey.indexOf(".")
+    const optProp = dot > 0 && state.optionalProps.get(innerKey.slice(0, dot))?.has(innerKey.slice(dot + 1)) === true
+    if (state.nullMaybe.has(innerKey) || state.undefMaybe.has(innerKey) || optProp) {
+      const kind = state.nullMaybe.has(innerKey) && (state.undefMaybe.has(innerKey) || optProp) ? "null or undefined" : state.nullMaybe.has(innerKey) ? "null" : "undefined"
+      addSafetyFinding(
+        ctx,
+        "ts/unsafe-non-null-assertion",
+        expr,
+        `Unsafe non-null assertion \`${innerKey}!\` when \`${innerKey}\` may still be ${kind}.`,
+        `Narrow \`${innerKey}\` with \`if (${innerKey} != null)\` before use.`
+      )
+    }
   }
 }
 
@@ -334,21 +416,21 @@ const checkAssertCall = async (ctx: SafetyCheckCtx, u: TsExpression, state: Path
     !ts.isCallExpression(u) ||
     u.arguments.length < 1 ||
     !/^(?:assert|invariant|console\.assert)$/.test(u.expression.getText())
-  ) {
+  )
     return
-  }
-  const cond = u.arguments[0]!
+  const cond = u.arguments[0]
+  if (cond === undefined) return
   const cv = evalConstExpr(ts, cond, state.consts, ctx.summaries)
   if (cv === false || cv === 0 || cv === "") {
     addSafetyFinding(ctx, "ts/unreachable-or-assertion-fail", u, `Assertion \`${u.getText(sf)}\` always fails.`, "Fix the failing invariant or remove the unreachable assertion.")
   } else if (state.smtConds.length > 0 && isPureSmt(ts, cond)) {
-    const env: SmtEnv = { vars: new Set(), rev: new Map(), lengths: new Set() }
+    const env = createSmtEnv(state.knownCollections, state.smtTypes)
     const f = exprToSmt(ts, cond, env)
     if (isPredFormula(f)) {
       const res = await runAutoProofSmt(
         ctx,
         "ts/unreachable-or-assertion-fail",
-        buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f, env }),
+        buildSmtQuery(state.smtConds, state.smtVars, state.smtLengths, { f, env }, state.smtTypes),
         new Map([...state.smtVars, ...env.rev])
       )
       if (res.status === "unsat") {
@@ -361,6 +443,8 @@ const checkAssertCall = async (ctx: SafetyCheckCtx, u: TsExpression, state: Path
           undefined,
           "smt-proved"
         )
+      } else if (res.status !== "sat") {
+        addInconclusive(ctx, "ts/unreachable-or-assertion-fail", u, res.status)
       }
     }
   }
@@ -371,12 +455,15 @@ export const checkSafetyExpr = async (ctx: SafetyCheckCtx, expr: TsExpression, s
   const { ts } = ctx
   if (ctx.signal?.aborted || state.unreachable) return
   const u = unwrapExpr(ts, expr)
-  await checkOverflowAndNan(ctx, u, state)
+  await checkOverflowAndNan(ctx, u, state, numReport)
   await checkDivByZero(ctx, u, state)
   await checkBounds(ctx, u, state)
   checkNonNull(ctx, expr, state)
   await checkAssertCall(ctx, u, state)
-  if (ts.isFunctionLike(u)) return
+  if (ts.isFunctionLike(u)) {
+    if (ctx.checkNestedFn !== undefined) await ctx.checkNestedFn(u, state)
+    return
+  }
   if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
     await checkSafetyExpr(ctx, u.left, state)
     const rhsState = cloneState(state)

@@ -13,13 +13,14 @@ const VALID_DIRECTIVES = new Set<ContractKind>([
   "ghost",
   "extern",
   "skip",
+  "verify",
   "option",
   "backend",
   "assume",
 ])
 
 const SLASH_AT_RE = /^\s*\/\/@\s*([a-z-]+)(?:\s+(.*))?$/
-const JSDOC_TAG_RE = /@screenproof-(requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|option|backend|assume)\b([^\r\n*]*)/g
+const JSDOC_TAG_RE = /@screenproof-(requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|verify|option|backend|assume)\b([^\r\n*]*)/g
 
 export interface ParsedContracts {
   readonly directives: readonly ContractDirective[]
@@ -129,31 +130,65 @@ const parseJsdocComment = (sf: TsSourceFile, text: string, pos: number, findings
   return out
 }
 
+const collectLiteralSpans = (ts: TsModule, sf: TsSourceFile): readonly (readonly [number, number])[] => {
+  const spans: (readonly [number, number])[] = []
+  const visit = (n: TsNode): void => {
+    if (
+      ts.isStringLiteral(n) ||
+      ts.isNoSubstitutionTemplateLiteral(n) ||
+      ts.isTemplateHead(n) ||
+      ts.isTemplateMiddle(n) ||
+      ts.isTemplateTail(n) ||
+      ts.isRegularExpressionLiteral(n)
+    ) {
+      spans.push([n.getStart(sf), n.getEnd()])
+      return
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return spans
+}
+
+const isInSpan = (pos: number, spans: readonly (readonly [number, number])[]): boolean => spans.some(([s, e]) => pos >= s && pos < e)
+
 const scanComments = (ts: TsModule, sf: TsSourceFile, findings: ContractFinding[]): readonly ContractDirective[] => {
   const directives: ContractDirective[] = []
   const seenPos = new Set<number>()
-  const scanner = ts.createScanner(ts.ScriptTarget.ES2024, false, ts.LanguageVariant.Standard, sf.text)
-  let token = scanner.scan()
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    if (token === ts.SyntaxKind.SingleLineCommentTrivia) {
-      const pos = scanner.getTokenPos()
-      const end = scanner.getTextPos()
-      const raw = sf.text.slice(pos, end)
-      if (!seenPos.has(pos) && raw.trimStart().startsWith("//@")) {
+  const text = sf.text
+  const literalSpans = collectLiteralSpans(ts, sf)
+
+  let offset = 0
+  while (offset < text.length) {
+    const nl = text.indexOf("\n", offset)
+    const lineEnd = nl === -1 ? text.length : nl
+    const line = text.slice(offset, lineEnd)
+    const m = /^\s*\/\/@/.exec(line)
+    if (m !== null) {
+      const pos = offset + line.indexOf("//@")
+      if (!seenPos.has(pos) && !isInSpan(pos, literalSpans)) {
         seenPos.add(pos)
-        const d = parseDirectiveLine(sf, raw, pos, end, findings)
+        const d = parseDirectiveLine(sf, line.slice(line.indexOf("//@")), pos, lineEnd, findings)
         if (d !== undefined) directives.push(d)
       }
-    } else if (token === ts.SyntaxKind.MultiLineCommentTrivia) {
-      const pos = scanner.getTokenPos()
-      const raw = sf.text.slice(pos, scanner.getTextPos())
-      if (!seenPos.has(pos) && raw.startsWith("/**") && raw.includes("@screenproof-")) {
-        seenPos.add(pos)
-        directives.push(...parseJsdocComment(sf, raw, pos, findings))
+    }
+    offset = lineEnd + 1
+  }
+
+  let jsdocStart = text.indexOf("/**")
+  while (jsdocStart !== -1) {
+    const jsdocEnd = text.indexOf("*/", jsdocStart + 3)
+    const endPos = jsdocEnd === -1 ? text.length : jsdocEnd + 2
+    if (!seenPos.has(jsdocStart) && !isInSpan(jsdocStart, literalSpans)) {
+      const raw = text.slice(jsdocStart, endPos)
+      if (raw.includes("@screenproof-")) {
+        seenPos.add(jsdocStart)
+        directives.push(...parseJsdocComment(sf, raw, jsdocStart, findings))
       }
     }
-    token = scanner.scan()
+    jsdocStart = text.indexOf("/**", endPos)
   }
+
   directives.sort((a, b) => a.pos - b.pos)
   return directives
 }
@@ -221,4 +256,6 @@ export const parseContractLines = (
 
 /** Return true when source text contains any LemmaScript `//@` or `@screenproof-*` contract cue. */
 export const hasContractDirective = (code: string): boolean =>
-  /^\s*\/\/@\s+[a-z-]+|^\s*(?:\/\*\*|\*)?\s*@screenproof-(?:requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|option|backend|assume)\b/m.test(code)
+  /^\s*\/\/@\s+[a-z-]+|^\s*(?:\/\*\*|\*)?\s*@screenproof-(?:requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|verify|option|backend|assume)\b/m.test(
+    code
+  )

@@ -16,9 +16,21 @@ Available presets:
 - **Oxlint:** `recommended`, `a11yStrict`, `securityStrict`, `typeAware`
 - **ESLint 9 flat configs:** `recommended`, `a11yStrict` (requires `eslint-plugin-jsx-a11y`), `securityStrict`
 
+### `no-unsafe-iframe-sandbox`
+
+Flags `<iframe>` elements (JSX or `createElement("iframe", { sandbox })`) that combine `allow-scripts` and `allow-same-origin`, which lets the framed document remove its own sandbox attribute. Remove either token based on whether the iframe needs scripting or same-origin access.
+
+### `no-dynamic-eval-escape`
+
+Flags indirect `eval`, `new Function(...)`, `document.write`/`writeln`, and `Range.createContextualFragment(...)` outside an explicit `// screenproof verified-boundary(<reason>)` comment.
+
+### `require-deps-intent`
+
+Requires a `screenproof deps-intent(<reason>)` comment alongside any `eslint-disable` / `oxlint-disable` directive that suppresses `react-hooks/exhaustive-deps`.
+
 ## Bundler hooks
 
-`@ontoapp/screenproof/bundler` provides build-time hooks without runtime overlays (`injectsRuntimeOverlay: false`, `skipSmt: true` by default):
+`@ontoapp/screenproof/bundler` provides build-time hooks without runtime overlays (`injectsRuntimeOverlay: false`, `skipSmt: true` by default). Each hook loads `screenproof.config.*` from `rootDir` when `options.config` is omitted and honors `overrides`. Bundler hooks run static, formal, and built-in plugin checks only — they do not run the deep verification suites (`deep/react`, `deep/concurrency`, `deep/security`, `deep/systems`, `deep/jank`).
 
 ```ts
 // vite.config.ts
@@ -27,18 +39,20 @@ export default { plugins: [viteScreenproof()] }
 ```
 
 ```ts
-// next.config.ts
+// next.config.ts (webpack hook only; does not hook Turbopack)
 import { nextScreenproof } from "@ontoapp/screenproof/bundler"
-export default nextScreenproof({/* Next config */})
+export default nextScreenproof()({/* Next config */})
 ```
 
 ```ts
-// metro.config.js (Expo)
+// app.config.ts (Expo) — call screenproofBuildHook.run() from your build/CI script
 import { withExpoScreenproof } from "@ontoapp/screenproof/bundler"
-export default withExpoScreenproof(config)
+const config = withExpoScreenproof({ name: "my-app" })
+await config.screenproofBuildHook.run()
+export default config
 ```
 
-Each hook honors `screenproof.config.*` and `overrides`.
+Expo and Metro do not invoke `screenproofBuildHook.run()` automatically; call it explicitly in your build or CI script.
 
 ## Caching (local and CI)
 
@@ -51,7 +65,7 @@ For fast CI runs:
 
 - Pass `--cache-dir .screenproof-cache` and persist `.screenproof-cache` with `actions/cache@v4` using rolling `restore-keys` so pull requests inherit `main`'s warm proof cache.
 - Add `.screenproof-cache/` to `.gitignore`.
-- Avoid `--no-cache` in normal CI runs, and keep the installed `z3` version consistent so solver-version cache keys continue to match.
+- Avoid `--no-cache` in normal CI runs, and cache `~/.cache/bayleaf` alongside `.screenproof-cache` so solver binaries and proof caches stay warm.
 
 ## GitHub Actions CI template
 
@@ -73,18 +87,18 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - name: Install Z3 solver
-        run: sudo apt-get update && sudo apt-get install -y z3
       - run: bun install --frozen-lockfile
       - name: Cache Screenproof verification results
         uses: actions/cache@v4
         with:
-          path: .screenproof-cache
-          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}
+          path: |
+            .screenproof-cache
+            ~/.cache/bayleaf
+          key: screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/bun.lockb', '**/pnpm-lock.yaml', '**/yarn.lock', '**/package-lock.json', '**/screenproof.config.*') }}-${{ github.sha }}
           restore-keys: |
-            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/package-lock.json', '**/screenproof.config.*') }}-
+            screenproof-${{ runner.os }}-${{ hashFiles('**/bun.lock', '**/bun.lockb', '**/pnpm-lock.yaml', '**/yarn.lock', '**/package-lock.json', '**/screenproof.config.*') }}-
             screenproof-${{ runner.os }}-
       - name: Verify with Screenproof
         run: bunx --bun @ontoapp/screenproof check . --cache-dir .screenproof-cache --format github

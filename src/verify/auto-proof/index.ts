@@ -1,4 +1,5 @@
 // Orchestrator for the zero-annotation automatic proof engine returning FormalAuditResult shape.
+import { dirname, join, normalize } from "node:path"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { getCachedAst, isCodeRel, loadTypeScript } from "../ast-utils"
 import { createVcCache } from "../cache"
@@ -21,12 +22,63 @@ export type {
 } from "./types"
 export { analyzeLoopsInFile, analyzeRecursionInFile, inferFunctionSummaries } from "./synth"
 
+const summaryKey = (filePath: string, name: string): string => `${filePath}::${name}`
+
+const resolveImportPath = (fromFile: string, specifier: string, knownFiles: ReadonlySet<string>): string | undefined => {
+  if (!specifier.startsWith(".")) return undefined
+  const base = normalize(join(dirname(fromFile), specifier)).replaceAll("\\", "/")
+  const candidates = [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.jsx`, `${base}/index.ts`, `${base}/index.tsx`, `${base}/index.js`]
+  for (const c of candidates) {
+    if (knownFiles.has(c)) return c
+  }
+  // Handle ESM .js specifier pointing to .ts source file.
+  if (base.endsWith(".js")) {
+    const asTs = `${base.slice(0, -3)}.ts`
+    if (knownFiles.has(asTs)) return asTs
+    const asTsx = `${base.slice(0, -3)}.tsx`
+    if (knownFiles.has(asTsx)) return asTsx
+  }
+  return undefined
+}
+
+const buildFileSummaryView = (
+  ts: import("../ast-utils").TsModule,
+  sf: import("../ast-utils").TsSourceFile,
+  filePath: string,
+  allSummaries: ReadonlyMap<string, FunctionSummary>,
+  knownFiles: ReadonlySet<string>
+): ReadonlyMap<string, FunctionSummary> => {
+  const view = new Map<string, FunctionSummary>()
+  // 1. Imported bindings resolved from ES import declarations.
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
+    const targetFile = resolveImportPath(filePath, stmt.moduleSpecifier.text, knownFiles)
+    if (targetFile === undefined) continue
+    const clause = stmt.importClause
+    if (clause?.namedBindings !== undefined && ts.isNamedImports(clause.namedBindings)) {
+      for (const spec of clause.namedBindings.elements) {
+        const exportedName = (spec.propertyName ?? spec.name).text
+        const localName = spec.name.text
+        const s = allSummaries.get(summaryKey(targetFile, exportedName))
+        if (s !== undefined) view.set(localName, s)
+      }
+    }
+  }
+  // 2. Same-file definitions take precedence over imports.
+  for (const [key, summary] of allSummaries) {
+    if (summary.filePath === filePath && key === summaryKey(filePath, summary.name)) {
+      view.set(summary.name, summary)
+    }
+  }
+  return view
+}
+
 const emitTerminationAndCallerChecks = (
   ts: import("../ast-utils").TsModule,
   sf: import("../ast-utils").TsSourceFile,
   filePath: string,
   enabled: ReadonlySet<string>,
-  allSummaries: ReadonlyMap<string, FunctionSummary>,
+  fileSummaries: ReadonlyMap<string, FunctionSummary>,
   findings: ReceiptFinding[],
   proved: ReceiptClaim[],
   coveredRuleIds: Set<string>,
@@ -35,7 +87,7 @@ const emitTerminationAndCallerChecks = (
   if (enabled.has("ts/non-termination")) {
     for (const loop of analyzeLoopsInFile(ts, sf)) {
       if (!loop.isTerminating && loop.nonTerminationReason !== undefined) {
-        const key = `ts/non-termination:${filePath}:${loop.line}:${loop.nonTerminationReason}`
+        const key = `ts/non-termination:${filePath}:${loop.line}:${loop.column}`
         if (reportedKeys.has(key)) continue
         reportedKeys.add(key)
         coveredRuleIds.add("ts/non-termination")
@@ -48,7 +100,7 @@ const emitTerminationAndCallerChecks = (
           remediation: "Ensure the loop counter/condition strictly progresses toward termination or add a break/return exit.",
           level: "static-ir-proved",
         })
-      } else if (loop.rankingExpr !== "unknown" && loop.rankingExpr !== "none") {
+      } else if (loop.isTerminating && loop.rankingExpr !== "unknown" && loop.rankingExpr !== "none" && loop.rankingExpr !== "diverges") {
         coveredRuleIds.add("ts/non-termination")
         proved.push({
           subject: `${filePath}:${loop.line}`,
@@ -60,7 +112,7 @@ const emitTerminationAndCallerChecks = (
     }
     const rec = analyzeRecursionInFile(ts, sf)
     for (const issue of rec.issues) {
-      const key = `ts/non-termination:${filePath}:${issue.line}:${issue.reason}`
+      const key = `ts/non-termination:${filePath}:${issue.line}:${issue.column}`
       if (reportedKeys.has(key)) continue
       reportedKeys.add(key)
       coveredRuleIds.add("ts/non-termination")
@@ -85,17 +137,17 @@ const emitTerminationAndCallerChecks = (
     }
   }
 
-  for (const summary of allSummaries.values()) {
+  for (const summary of fileSummaries.values()) {
     if (summary.filePath !== filePath) continue
     for (const call of summary.calls) {
-      const callee = allSummaries.get(call.callee)
+      const callee = fileSummaries.get(call.callee)
       if (callee === undefined) continue
       for (let i = 0; i < call.args.length; i += 1) {
         const arg = call.args[i]
         const param = callee.params[i]
         if (param === undefined) continue
         if (arg === 0 && callee.dividesByParams.has(param) && !callee.paramNonZeroGuards.has(param) && enabled.has("ts/div-by-zero")) {
-          const key = `ts/div-by-zero:${filePath}:${call.line}:${call.callee}:${param}`
+          const key = `ts/div-by-zero:${filePath}:${call.line}:${call.column}`
           if (reportedKeys.has(key)) continue
           reportedKeys.add(key)
           coveredRuleIds.add("ts/div-by-zero")
@@ -109,8 +161,8 @@ const emitTerminationAndCallerChecks = (
             level: "static-ir-proved",
             counterexample: `${param} = 0`,
           })
-        } else if (arg === "empty-array" && callee.indexesZeroParams.has(param) && !callee.paramNonNullGuards.has(param) && enabled.has("ts/bounds-out-of-range")) {
-          const key = `ts/bounds-out-of-range:${filePath}:${call.line}:${call.callee}:${param}`
+        } else if (arg === "empty-array" && callee.indexesZeroParams.has(param) && !callee.paramNonEmptyGuards.has(param) && enabled.has("ts/bounds-out-of-range")) {
+          const key = `ts/bounds-out-of-range:${filePath}:${call.line}:${call.column}`
           if (reportedKeys.has(key)) continue
           reportedKeys.add(key)
           coveredRuleIds.add("ts/bounds-out-of-range")
@@ -159,35 +211,37 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
   const cache = opts.cache ?? createVcCache({ maxMemoryEntries: 1024 })
   const astCache = opts.astCache ?? new Map<string, import("typescript").SourceFile>()
   const includeTests = opts.includeTests === true
-  const smtTimeoutMs = opts.smtTimeoutMs ?? 3000
 
   const parsedFiles: { readonly path: string; readonly sf: import("typescript").SourceFile }[] = []
   const allSummaries = new Map<string, FunctionSummary>()
+  const knownFiles = new Set<string>()
 
   for (const file of files) {
     if (opts.signal?.aborted) break
     if (!includeTests && !isCodeRel(file.path)) continue
     const sf = getCachedAst(ts, astCache, file.path, file.code)
     parsedFiles.push({ path: file.path, sf })
+    knownFiles.add(file.path)
     for (const [name, summary] of inferFunctionSummaries(ts, sf)) {
-      allSummaries.set(name, summary)
+      allSummaries.set(summaryKey(file.path, name), { ...summary, filePath: file.path })
     }
   }
 
   for (const { path, sf } of parsedFiles) {
     if (opts.signal?.aborted) break
     if (opts.onlyFiles !== undefined && !opts.onlyFiles.has(path)) continue
-    emitTerminationAndCallerChecks(ts, sf, path, enabled, allSummaries, findings, proved, coveredRuleIds, reportedKeys)
+    const fileSummaries = buildFileSummaryView(ts, sf, path, allSummaries, knownFiles)
+    emitTerminationAndCallerChecks(ts, sf, path, enabled, fileSummaries, findings, proved, coveredRuleIds, reportedKeys)
     await checkFileSafety({
       ts,
       sf,
       filePath: path,
       enabled,
       skipSmt: opts.skipSmt === true,
-      smtTimeoutMs,
+      ...(opts.smtTimeoutMs !== undefined ? { smtTimeoutMs: opts.smtTimeoutMs } : {}),
       cache,
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-      summaries: allSummaries,
+      summaries: fileSummaries,
       findings,
       proved,
       trustBoundary,

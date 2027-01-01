@@ -53,6 +53,11 @@ export interface FuzzReport<S, M> {
   readonly reproducible?: boolean
 }
 
+const DEFAULT_FUZZ_RUNS = 1000
+const DEFAULT_FUZZ_MAX_STEPS = 40
+const DEFAULT_FUZZ_SEED = 1337
+const DEFAULT_MAX_SHRINK_STEPS = 256
+
 const checkSequence = <S, M, E>(mod: UiMachineModule<S, M, E>, messages: readonly M[]): { ok: true } | { ok: false; state: S; message?: M; reason: string } => {
   const invariant = mod.invariant
   let state = mod.init()
@@ -167,10 +172,10 @@ const runSingleFuzzPass = <S, M, E>(mod: UiMachineModule<S, M, E>, generators: r
   if (decoded !== undefined && decoded.kind !== "fuzz") {
     throw new Error(`Expected "fuzz" replay token, received "${decoded.kind}".`)
   }
-  const runs = options.runs ?? decoded?.runs ?? 1000
-  const maxSteps = options.maxSteps ?? decoded?.maxSteps ?? 40
-  const seed = normalizeSeed(Math.trunc(decoded?.seed ?? options.seed ?? 1337))
-  const maxShrinkSteps = options.maxShrinkSteps ?? 256
+  const runs = options.runs ?? decoded?.runs ?? DEFAULT_FUZZ_RUNS
+  const maxSteps = options.maxSteps ?? decoded?.maxSteps ?? DEFAULT_FUZZ_MAX_STEPS
+  const seed = normalizeSeed(Math.trunc(decoded?.seed ?? options.seed ?? DEFAULT_FUZZ_SEED))
+  const maxShrinkSteps = options.maxShrinkSteps ?? DEFAULT_MAX_SHRINK_STEPS
 
   const initCheck = checkSequence(mod, [])
   if (!initCheck.ok) {

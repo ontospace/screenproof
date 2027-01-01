@@ -170,7 +170,8 @@ const checkRedirectTarget = (
     return
   }
   // Internal target: either a routeId or a path matching an existing route.
-  const targetRoute = routeById.get(target) ?? (parseRoute(table, target) !== undefined ? routeById.get(parseRoute(table, target)?.routeId ?? "") : undefined)
+  const matched = routeById.has(target) ? undefined : parseRoute(table, target)
+  const targetRoute = routeById.get(target) ?? (matched !== undefined ? routeById.get(matched.routeId) : undefined)
   if (targetRoute === undefined) {
     findings.push({
       severity: "error",
@@ -188,6 +189,36 @@ const checkRedirectTarget = (
       message: `Protected route "${route.id}" authRedirect targets "${targetRoute.id}" which also requires auth.`,
     })
   }
+}
+
+const isFileSystemRoute = (route: RouteEntry): boolean => route.id.startsWith("nextjs-app:") || route.id.startsWith("nextjs-pages:") || route.id.startsWith("expo-router:")
+
+const segmentSpecificity = (seg: Segment): number => {
+  if (seg.kind === "static") return 3
+  if (seg.kind === "param") return seg.optional ? 1 : 2
+  return 0
+}
+
+/** Return true when two file-system routes differ at their first non-equal segment by specificity (static > param > wildcard). */
+const hasClearFsPrecedence = (a: readonly Segment[], b: readonly Segment[]): boolean => {
+  const limit = Math.min(a.length, b.length)
+  for (let i = 0; i < limit; i += 1) {
+    const sa = a[i]
+    const sb = b[i]
+    if (sa === undefined || sb === undefined) return false
+    const ra = segmentSpecificity(sa)
+    const rb = segmentSpecificity(sb)
+    if (ra !== rb) return true
+    if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
+  }
+  return false
+}
+
+const isGatedExpoRouteGroupPair = (a: RouteEntry, b: RouteEntry): boolean => {
+  if (!a.id.startsWith("expo-router:") || !b.id.startsWith("expo-router:")) return false
+  if (a.groupGated === true || b.groupGated === true) return true
+  if (a.routeGroup !== undefined && b.routeGroup !== undefined && a.routeGroup !== b.routeGroup) return true
+  return false
 }
 
 /** Verify P7 declarative RouteTable for ambiguity, shadowing, auth-gate reachability, redirect allowlist, and cycles. */
@@ -211,6 +242,8 @@ export const verifyRouteTable = (table: RouteTable): RouteReport => {
       const b = parsed[j]
       if (b === undefined) continue
       if (!shadowsEarlier(i, j)) continue
+      if (isFileSystemRoute(a.route) && isFileSystemRoute(b.route) && hasClearFsPrecedence(a.segs, b.segs)) continue
+      if (isGatedExpoRouteGroupPair(a.route, b.route)) continue
       if (isExactSameShape(a.segs, b.segs)) {
         findings.push({
           severity: "error",

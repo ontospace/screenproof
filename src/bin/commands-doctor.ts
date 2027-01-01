@@ -2,13 +2,16 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { relative, resolve } from "node:path"
 import { findBloodBrowserBinary, findChromiumBinary } from "../browser/index"
 import { loadScreenproofConfig } from "../config/load"
 import type { ReceiptFinding } from "../receipt"
-import { findBayleafBinary, getBayleafVersion } from "../verify/bayleaf"
+import { findBayleafBinary, getBayleafVersion, loadBayleafWasm } from "../verify/bayleaf"
+import { probeBayleafNodeStatus } from "../verify/bayleaf-node"
 import { findZ3Binary, getZ3Version } from "../verify/smt"
 import { EXIT_FAIL, EXIT_OK, type ParsedCli } from "./cli-args"
+import { isValidHttpUrl } from "./crawl-probe"
 import { parseFindingLocation } from "./format"
 
 export interface DoctorCheck {
@@ -17,6 +20,14 @@ export interface DoctorCheck {
   readonly detail: string
   readonly hint?: string
 }
+
+const parseNonEmptyLines = (stdout: string): Set<string> =>
+  new Set(
+    stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim().replaceAll("\\", "/"))
+      .filter(Boolean)
+  )
 
 /** Query git for changed, staged, or `--since <ref>` file paths relative to `rootDir`. */
 export const getGitChangedFiles = (rootDir: string, mode: "changed" | "staged" | { readonly since: string }): ReadonlySet<string> | undefined => {
@@ -28,24 +39,11 @@ export const getGitChangedFiles = (rootDir: string, mode: "changed" | "staged" |
         : ["diff", "--name-only", "--relative", mode.since]
   const res = spawnSync("git", args, { cwd: rootDir, encoding: "utf8" })
   if (res.status !== 0) {
-    if (mode === "changed") {
-      const fallback = spawnSync("git", ["diff", "--name-only", "--relative"], { cwd: rootDir, encoding: "utf8" })
-      if (fallback.status !== 0) return undefined
-      return new Set(
-        fallback.stdout
-          .split(/\r?\n/)
-          .map((s) => s.trim().replaceAll("\\", "/"))
-          .filter(Boolean)
-      )
-    }
-    return undefined
+    if (mode !== "changed") return undefined
+    const fallback = spawnSync("git", ["diff", "--name-only", "--relative"], { cwd: rootDir, encoding: "utf8" })
+    return fallback.status === 0 ? parseNonEmptyLines(fallback.stdout) : undefined
   }
-  const out = new Set<string>()
-  for (const line of res.stdout.split(/\r?\n/)) {
-    const trimmed = line.trim().replaceAll("\\", "/")
-    if (trimmed.length > 0) out.add(trimmed)
-  }
-  return out
+  return parseNonEmptyLines(res.stdout)
 }
 
 const globToRegExp = (pattern: string): RegExp => {
@@ -72,20 +70,23 @@ export const matchesRulePatterns = (ruleId: string, patterns: readonly string[])
   })
 }
 
+const relativeFindingLocation = (finding: ReceiptFinding, baseDir: string): { readonly rel: string; readonly line?: number } => {
+  const loc = parseFindingLocation(finding.location)
+  const rel = isValidHttpUrl(loc.file) ? loc.file : relative(baseDir, resolve(baseDir, loc.file)).replaceAll("\\", "/")
+  return { rel, ...(loc.line !== undefined ? { line: loc.line } : {}) }
+}
+
 /** Compute a stable fingerprint `(code, file, message-hash)` for baseline suppression. */
 export const computeFindingFingerprint = (finding: ReceiptFinding, baseDir: string): string => {
-  const loc = parseFindingLocation(finding.location)
-  const rel = /^https?:\/\//.test(loc.file) ? loc.file : relative(baseDir, resolve(baseDir, loc.file)).replaceAll("\\", "/")
+  const { rel } = relativeFindingLocation(finding, baseDir)
   const msgHash = createHash("sha256").update(finding.message.trim()).digest("hex").slice(0, 12)
   return `${finding.code}|${rel}|${msgHash}`
 }
 
 /** Compute legacy line-based fingerprint `(code, file, line)` for baseline matching. */
 const computeLineFingerprint = (finding: ReceiptFinding, baseDir: string): string | undefined => {
-  const loc = parseFindingLocation(finding.location)
-  if (loc.line === undefined) return undefined
-  const rel = /^https?:\/\//.test(loc.file) ? loc.file : relative(baseDir, resolve(baseDir, loc.file)).replaceAll("\\", "/")
-  return `${finding.code}|${rel}:${loc.line}`
+  const { rel, line } = relativeFindingLocation(finding, baseDir)
+  return line !== undefined ? `${finding.code}|${rel}:${line}` : undefined
 }
 
 interface BaselineFile {
@@ -154,46 +155,71 @@ const checkRuntime = (): DoctorCheck => {
     : { name: "Runtime", status: "warn", detail: `Node ${process.versions.node} (< 22.5 required)`, hint: "Upgrade to Node >= 22.5 or Bun >= 1.4." }
 }
 
-const checkZ3 = (): DoctorCheck => {
+const checkZ3 = async (): Promise<DoctorCheck> => {
+  const envZ3 = process.env.Z3_PATH?.trim()
+  if (!envZ3) {
+    const node = await probeBayleafNodeStatus()
+    if (node.available) {
+      return { name: "Z3 SMT solver", status: "pass", detail: `${node.z3Version ?? "bundled"} (in-process @ontoapp/bayleaf/node — zero install)` }
+    }
+  }
   const bin = findZ3Binary()
   if (bin === undefined) {
-    return { name: "Z3 SMT solver", status: "warn", detail: "Not found on PATH", hint: "Install z3 (e.g. `brew install z3`) for smt-proved checks." }
+    return {
+      name: "Z3 SMT solver",
+      status: "warn",
+      detail: "Not found on PATH or cached @ontoapp/bayleaf/node",
+      hint: "Run `screenproof check` once online to auto-download @ontoapp/bayleaf/node (bundles Z3 in-process), or set Z3_PATH.",
+    }
   }
   const ver = getZ3Version(bin)
   return { name: "Z3 SMT solver", status: "pass", detail: `${ver} (${bin})` }
 }
 
-const checkBayleaf = (): DoctorCheck => {
-  const bin = findBayleafBinary()
-  if (bin === undefined) {
-    return { name: "Bayleaf verifier", status: "warn", detail: "Not installed", hint: "Install @ontoapp/bayleaf or set BAYLEAF_PATH for `screenproof prove`." }
+const checkBayleaf = async (): Promise<DoctorCheck> => {
+  const envBayleaf = process.env.BAYLEAF_PATH?.trim()
+  if (!envBayleaf) {
+    const node = await probeBayleafNodeStatus()
+    if (node.available) {
+      return { name: "Bayleaf verifier", status: "pass", detail: `v${node.bayleafVersion ?? "bundled"} (in-process @ontoapp/bayleaf/node — statically bundles Z3)` }
+    }
   }
-  const ver = getBayleafVersion(bin)
-  return { name: "Bayleaf verifier", status: "pass", detail: `${ver} (${bin})` }
+  const bin = findBayleafBinary()
+  if (bin !== undefined) {
+    const note = bin.endsWith(".mjs") ? "bundled @ontoapp/bayleaf CLI (statically bundles Z3)" : "statically bundles Z3"
+    return { name: "Bayleaf verifier", status: "pass", detail: `${getBayleafVersion(bin)} (${bin}; ${note})` }
+  }
+  const wasm = await loadBayleafWasm()
+  if (wasm !== undefined) {
+    const ver = wasm.version()
+    const hasZ3 = findZ3Binary() !== undefined
+    return {
+      name: "Bayleaf verifier",
+      status: hasZ3 ? "pass" : "warn",
+      detail: `@ontoapp/bayleaf WASM (v${ver}) — fast-path prover built in${hasZ3 ? " + z3" : "; native addon not cached yet"}`,
+      ...(hasZ3
+        ? {}
+        : { hint: "Unset BAYLEAF_MODE=wasm to use the in-process @ontoapp/bayleaf/node addon (auto-downloads SHA-256-verified binary with bundled Z3), or set Z3_PATH." }),
+    }
+  }
+  return { name: "Bayleaf verifier", status: "warn", detail: "Not installed", hint: "Install @ontoapp/bayleaf or set BAYLEAF_PATH for `screenproof prove`." }
 }
 
 const checkTypeScript = async (): Promise<DoctorCheck> => {
   try {
     const tsMod = (await import("typescript")) as { version?: string; default?: { version?: string } }
     const ver = tsMod.version ?? tsMod.default?.version ?? "unknown"
-    return { name: "TypeScript peer", status: "pass", detail: `v${ver}` }
+    return { name: "TypeScript", status: "pass", detail: `v${ver}` }
   } catch {
-    return { name: "TypeScript peer", status: "fail", detail: "Missing `typescript` peer dependency", hint: "Install typescript >= 5.4.0 for AST and deep verification." }
+    return { name: "TypeScript", status: "fail", detail: "Missing `typescript` dependency", hint: "Install typescript >= 5.4.0 for AST and deep verification." }
   }
 }
 
 const checkBrowsers = (): DoctorCheck => {
   const blood = findBloodBrowserBinary()
   const chromium = findChromiumBinary()
-  if (blood !== undefined && chromium !== undefined) {
-    return { name: "Browser oracle", status: "pass", detail: `blood-browser (${blood}), Chromium (${chromium})` }
-  }
-  if (chromium !== undefined) {
-    return { name: "Browser oracle", status: "pass", detail: `Chromium (${chromium})` }
-  }
-  if (blood !== undefined) {
-    return { name: "Browser oracle", status: "pass", detail: `blood-browser (${blood})` }
-  }
+  const found = [...(blood !== undefined ? [`blood-browser (${blood})`] : []), ...(chromium !== undefined ? [`Chromium (${chromium})`] : [])]
+  if (found.length > 0) return { name: "Browser oracle", status: "pass", detail: found.join(", ") }
   return {
     name: "Browser oracle",
     status: "warn",
@@ -234,7 +260,7 @@ const checkConfig = async (cli: ParsedCli): Promise<DoctorCheck> => {
 
 /** Run `screenproof doctor` and print a pass/warn/fail table (or JSON). */
 export const runDoctorCommand = async (cli: ParsedCli): Promise<number> => {
-  const checks: DoctorCheck[] = [checkRuntime(), checkZ3(), checkBayleaf(), await checkTypeScript(), checkBrowsers(), await checkConfig(cli)]
+  const checks: DoctorCheck[] = [checkRuntime(), await checkZ3(), await checkBayleaf(), await checkTypeScript(), checkBrowsers(), await checkConfig(cli)]
   const hasFail = checks.some((c) => c.status === "fail")
   if (cli.json || cli.agent) {
     process.stdout.write(`${JSON.stringify({ ok: !hasFail, checks }, null, cli.json ? 2 : 0)}\n`)
@@ -247,6 +273,25 @@ export const runDoctorCommand = async (cli: ParsedCli): Promise<number> => {
     if (c.hint !== undefined) process.stdout.write(`         ${" ".repeat(18)} hint: ${c.hint}\n`)
   }
   return hasFail ? EXIT_FAIL : EXIT_OK
+}
+
+/** Return a cache-key tag for the installed `@ontoapp/bayleaf` WASM package version. */
+export const getBayleafWasmTag = (): string => {
+  try {
+    const pkg = JSON.parse(readFileSync(createRequire(import.meta.url).resolve("@ontoapp/bayleaf/package.json"), "utf8")) as { version?: string }
+    return pkg.version ? `bayleaf-wasm-${pkg.version}` : "no-bayleaf"
+  } catch {
+    return "no-bayleaf"
+  }
+}
+
+const isRuleOff = (entry: unknown): boolean => entry === "off" || (Array.isArray(entry) && entry[0] === "off")
+
+/** Return true when at least one rule under `prefix` is enabled in `sevMap` and not disabled in `cfgRules`. */
+export const hasEnabledDeepPrefix = (prefix: string, cfgRules: Readonly<Record<string, unknown>>, sevMap: ReadonlyMap<string, "off" | "warn" | "error">): boolean => {
+  if (isRuleOff(cfgRules["deep/*"]) || isRuleOff(cfgRules["deep"]) || isRuleOff(cfgRules[prefix]) || isRuleOff(cfgRules[`${prefix}/*`])) return false
+  for (const [id, sev] of sevMap) if ((id === prefix || id.startsWith(`${prefix}/`)) && sev !== "off") return true
+  return false
 }
 
 /** Create an `AbortSignal` linked to `caller` with an optional unref'd wall-clock deadline timer. */

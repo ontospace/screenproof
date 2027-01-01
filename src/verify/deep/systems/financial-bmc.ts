@@ -4,7 +4,7 @@ import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsExpre
 import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
 import { checkCrdtMerge } from "./financial-crdt"
-import { escRe, FINANCIAL_TRUST_BOUNDARY as TRUST_BOUNDARY, formatReal, hasVarConflict, makeSmtVars, type LoweredSmt, type SmtVars } from "./financial-helpers"
+import { escRe, FINANCIAL_TRUST_BOUNDARY as TRUST_BOUNDARY, formatReal, hasVarConflict, isRetWithExpr, makeSmtVars, type LoweredSmt, type SmtVars } from "./financial-helpers"
 
 export interface FinancialBmcInput {
   readonly source: string
@@ -37,12 +37,18 @@ export interface FinancialBmcFinding {
 export interface FinancialBmcReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
+  readonly checked?: boolean
   readonly findings: readonly FinancialBmcFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
 const MONEY_NAME = /(total|subtotal|price|amount|discount|coupon|charge|fee|tax|balance|cost|cents)/i
+const STRONG_MONEY_NAME = /(subtotal|price|discount|coupon|fee|tax|cents|invoice|escrow|ledger|wallet|payment|usd|eur|gbp)/i
+const MONEY_CONTEXT_RE =
+  /\b(?:currency|price|pricing|cents?|usd|eur|gbp|jpy|cad|aud|fees?|tax(?:es)?|invoice|escrow|ledger|wallet|payment|checkout|cart|subtotal|discount|coupon|billing|stripe|refund|payout|salary|revenue|costPer\w+)\b/i
+const NON_MONEY_NAME = /(?:glow|alpha|opacity|luminance|brightness|offset|index|slot|angle|radius|scale|progress|duration|elapsed|count|frame|pixel|width|height)/i
+const NON_MONEY_PATH_RE = /(?:^|[/\\])(?:scene|renderer|shaders?|three|webgl|canvas|animation|particles?)(?:[/\\]|[-_.])/i
 const PCT_NAME = /(pct|percent|rate|ratio|discountPct|percentOff)/i
 const SUBMIT_NAME = /(submit|checkout|pay|charge|purchase|placeOrder|onSubmit|handleSubmit)/i
 
@@ -82,7 +88,7 @@ const lowerExprToSmt = (
     const bound = ts.isIdentifier(expr) ? env.get(name) : undefined
     if (bound) return lowerExprToSmt(ts, sf, bound, env, vars, depth + 1, mode)
     if (mode === "Bool") {
-      if (vars.real.has(name)) return { smt: `(> ${name} 0.0)`, sort: "Bool" }
+      if (vars.real.has(name)) return { smt: `(not (= ${name} 0.0))`, sort: "Bool" }
       vars.bool.add(name)
       return { smt: name, sort: "Bool" }
     }
@@ -173,8 +179,6 @@ const domainAssertForVar = (v: string, t: string): string =>
   PCT_NAME.test(v)
     ? pctDomain(v, t)
     : `(assert (and (>= ${v} 0.0) (<= ${v} ${/(fixed|coupon|flat)/i.test(v) ? "500.0" : /(subtotal|price|amount|total|balance)/i.test(v) ? "10000.0" : "1000.0"})))`
-const isRetWithExpr = (ts: TsModule, s: import("typescript").Statement): s is import("typescript").ReturnStatement & { readonly expression: TsExpression } =>
-  ts.isReturnStatement(s) && s.expression !== undefined
 const extractReturnExpr = (
   ts: TsModule,
   fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
@@ -231,18 +235,22 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
   const receipts: EngineReceipt[] = []
   const env = extractBindings(ts, sf)
   let z3Used = false
+  let checkedAny = false
 
   const displayClamped = new Map<string, { readonly raw: TsExpression; readonly clamped: TsExpression; readonly line: number }>()
   const payloadAmounts: { readonly name: string; readonly expr: TsExpression; readonly line: number }[] = []
   const namedFns = new Map<string, import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression>()
 
+  const hasMoneyContext = MONEY_CONTEXT_RE.test(input.source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, ""))
   const visit = (n: TsNode): void => {
     if (ts.isFunctionDeclaration(n) && n.name) namedFns.set(n.name.text, n)
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
       if (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer)) namedFns.set(n.name.text, n.initializer)
       const unwrapped = stripMathMaxZero(ts, sf, n.initializer)
       if (unwrapped) displayClamped.set(unwrapped.getText(sf), { raw: unwrapped, clamped: n.initializer, line: lineOf(sf, n) })
-      if (MONEY_NAME.test(n.name.text)) {
+      const skipFloatForFile = NON_MONEY_PATH_RE.test(input.fileName ?? "")
+      const isMoneyVar = STRONG_MONEY_NAME.test(n.name.text) || (MONEY_NAME.test(n.name.text) && hasMoneyContext)
+      if (!skipFloatForFile && isMoneyVar && !NON_MONEY_NAME.test(n.name.text)) {
         const text = n.initializer.getText(sf)
         if (!containsRounding(ts, sf, n.initializer)) {
           let hasFloatOp = false
@@ -257,13 +265,14 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           }
           scanFloat(n.initializer)
           if (hasFloatOp) {
+            checkedAny = true
             findings.push({
               code: "financial-float-arithmetic",
               severity: "warning",
               line: lineOf(sf, n),
               subject: n.name.text,
               message: `Monetary calculation '${n.name.text}' uses raw IEEE-754 float arithmetic (${text}) without integer-cents rounding.`,
-              counterexample: "0.1 + 0.2 === 0.30000000000000004",
+              counterexample: `IEEE-754 float expression '${text}' can introduce binary rounding error; compute in integer cents and round explicitly.`,
             })
           }
         }
@@ -308,7 +317,10 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
         const logic = smtExpr.includes("(* ") || smtExpr.includes("(/ ") ? "QF_NRA" : "QF_LRA"
         const smt = [`(set-logic ${logic})`, ...buildVarDecls(vars, `${retText}\n${smtExpr}`), `(assert (< ${smtExpr} 0.0))`, "(check-sat)", "(get-model)"].join("\n")
         const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", ...smtShared })
-        if (res.status === "sat" || res.status === "unsat") z3Used = true
+        if (res.status === "sat" || res.status === "unsat") {
+          z3Used = true
+          checkedAny = true
+        }
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat")
           findings.push({
@@ -325,7 +337,8 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
       const bodyText = fn.body?.getText(sf) ?? ""
       if (/(fetch|post|charge|pay|checkout|idempotenc)/i.test(bodyText) && /(idempotenc|x-idempotency|requestId)/i.test(bodyText)) {
         const keyCall = hasFreshKeyCall(ts, sf, fn.body ?? fn)
-        if (keyCall)
+        if (keyCall) {
+          checkedAny = true
           findings.push({
             code: "checkout-non-stable-idempotency-key",
             severity: "error",
@@ -334,9 +347,13 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
             message: `Fresh idempotency key generated inside submit handler '${name}' causes double-charge on 504 -> Back -> Remount -> Submit or double-click.`,
             counterexample: "submit() #1 -> 504 timeout -> submit() #2 generates new UUID",
           })
+        }
       }
     }
-    if (/merge/i.test(name) && (await checkCrdtMerge(ts, sf, name, fn, findings, receipts, smtShared))) z3Used = true
+    if (/merge/i.test(name) && (await checkCrdtMerge(ts, sf, name, fn, findings, receipts, smtShared))) {
+      z3Used = true
+      checkedAny = true
+    }
   }
 
   // (b) Display-vs-payload TOCTOU
@@ -361,7 +378,10 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
         "(get-model)",
       ].join("\n")
       const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/toctou", ...smtShared })
-      if (res.status !== "unavailable") z3Used = true
+      if (res.status !== "unavailable") {
+        z3Used = true
+        checkedAny = true
+      }
       if (res.receipt) receipts.push(res.receipt)
       if (res.status === "sat" || res.status === "unavailable")
         findings.push({
@@ -404,7 +424,10 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
           "(get-model)",
         ].join("\n")
         const res = await runZ3Smt2(smt, { logic: "QF_LRA", ruleId: "screenproof/financial/undo", ...smtShared })
-        if (res.status === "sat" || res.status === "unsat") z3Used = true
+        if (res.status === "sat" || res.status === "unsat") {
+          z3Used = true
+          checkedAny = true
+        }
         if (res.receipt) receipts.push(res.receipt)
         if (res.status === "sat") {
           findings.push({
@@ -420,5 +443,12 @@ export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<Fina
     }
   }
 
-  return { ok: findings.every((f) => f.severity !== "error"), proofLevel: z3Used ? "smt-proved" : "static-ir-proved", findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  return {
+    ok: findings.every((f) => f.severity !== "error"),
+    proofLevel: z3Used ? "smt-proved" : "static-ir-proved",
+    checked: checkedAny || findings.length > 0,
+    findings,
+    receipts,
+    trustBoundary: TRUST_BOUNDARY,
+  }
 }

@@ -1,16 +1,26 @@
 // Lowers Effect Command.Service, StreamService, InfiniteService, and QueryService specs into Dafny modules verified against verified Effect framework kernels via Bayleaf.
-import type { EffectCommandConcurrency, EffectCommandSpec, EffectQuerySpec, EffectStreamSpec, EffectUiReport, EffectUiSpec } from "../../effect/ui-types"
-import { stableStringify } from "../../effect/ui-types"
+import type { EffectCommandConcurrency, EffectCommandSpec, EffectQuerySpec, EffectUiReport, EffectUiSpec } from "../../effect/ui-types"
 import type { RuleDiagnostic } from "../../kernel/types"
-import type { BayleafBackend } from "../../verify/bayleaf"
-import type { VcCache } from "../../verify/cache"
-import { proveAgainstFrameworkKernel, type ComposeKernelResult, type KernelId } from "../../verify/kernel-compose"
+import type { ComposeKernelResult, KernelId } from "../../verify/kernel-compose"
+import { mapComposeProofLevel, runFrameworkKernel, type FrameworkComposeOptions } from "../compose-helpers"
+import {
+  buildEffectCacheKeySource,
+  buildEffectDimCoverageSource,
+  buildEffectInfiniteSource,
+  buildEffectStreamSource,
+  effectStreamFailureReason,
+  indexEffectCacheKeySamples,
+  safeEffectIdent,
+  type EffectQueryInput,
+  type EffectStreamInput,
+} from "./lower"
 
-export interface EffectComposeOptions {
-  readonly timeoutMs?: number
-  readonly backend?: BayleafBackend
-  readonly cache?: VcCache
-  readonly signal?: AbortSignal
+export type { EffectQueryInput, EffectStreamInput }
+
+export type EffectComposeOptions = FrameworkComposeOptions
+
+export interface EffectCommandInput extends EffectCommandSpec {
+  readonly actions?: readonly string[]
 }
 
 export interface EffectKernelObligation {
@@ -30,12 +40,6 @@ export interface EffectBayleafReport {
   readonly baseReport?: EffectUiReport
 }
 
-const safeIdent = (raw: string, fallback: string): string => {
-  const cleaned = raw.replace(/[^A-Za-z0-9_]/g, "_").replace(/^_+|_+$/g, "")
-  if (cleaned.length === 0) return fallback
-  return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned
-}
-
 const buildDiagnostic = (ruleId: string, location: string, message: string, proofLevel: RuleDiagnostic["proofLevel"]): RuleDiagnostic => ({
   ruleId,
   severity: "error",
@@ -44,98 +48,111 @@ const buildDiagnostic = (ruleId: string, location: string, message: string, proo
   proofLevel,
 })
 
-const mapProofLevel = (res: ComposeKernelResult): RuleDiagnostic["proofLevel"] => (res.status === "refuted" ? "smt-proved" : "bounded-model-checked")
+const lowerErrorTags = (cmd: EffectCommandInput): { decl: string; ensures: string } => {
+  const tags = [...new Set(cmd.errorTags ?? [])].slice(0, 12)
+  if (tags.length === 0) return { decl: "", ensures: "" }
+  const handled = new Set(cmd.handledErrorTags ?? [])
+  const syms = tags.map((t, i) => ({ raw: t, sym: `ET_${safeEffectIdent(t, `e${i}`)}` }))
+  const cases = syms.map(({ raw, sym }) => `    case ${sym} => ${handled.has(raw)}`).join("\n")
+  return {
+    decl: `  datatype UserErrorTag = ${syms.map((s) => s.sym).join(" | ")}\n  predicate ErrorHandled(t: UserErrorTag)\n  {\n    match t {\n${cases}\n    }\n  }`,
+    ensures: "\n    ensures forall t: UserErrorTag :: ErrorHandled(t)",
+  }
+}
 
-const optFields = (opts: EffectComposeOptions): Partial<Pick<EffectComposeOptions, "backend" | "cache" | "signal">> => ({
-  ...(opts.backend !== undefined ? { backend: opts.backend } : {}),
-  ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-  ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-})
+const lowerCmdActions = (cmd: EffectCommandInput): string => {
+  const actions = [...new Set(cmd.actions ?? ["execute"])].slice(0, 10)
+  return `  datatype UserCmdAction = ${actions.map((a, i) => `CA_${safeEffectIdent(a, `a${i}`)}`).join(" | ")}`
+}
 
-const runKernel = (kernelId: KernelId, userModuleName: string, userModuleSource: string, ruleId: string, opts: EffectComposeOptions): Promise<ComposeKernelResult> =>
-  proveAgainstFrameworkKernel({ kernelId, userModuleName, userModuleSource, ruleId, timeoutMs: opts.timeoutMs ?? 8_000, ...optFields(opts) })
-
-const buildSwitchSource = (mod: string, cancelsInFlight: boolean): string =>
-  cancelsInFlight
-    ? `module ${mod} {
-  import opened EffectCommandConcurrency
+const buildCommandSwitchBody = (cmd: EffectCommandInput): string => {
+  const cancels = cmd.cancelsInFlight !== false
+  const startFn = cancels
+    ? `  function UserStart(s: CommandState, value: int): CommandState\n    requires ValidSwitchState(s)\n  { StartSwitch(s, value) }`
+    : `  function UserStart(s: CommandState, value: int): CommandState\n    requires ValidSwitchState(s)\n  {\n    var f := Flight(s.nextSeq, s.nextSeq, value);\n    CommandState(Switch, s.nextSeq + 1, [f] + s.active, [], s.committed, s.canceledIds, s.lastCommittedSeq)\n  }`
+  const err = lowerErrorTags(cmd)
+  return `${lowerCmdActions(cmd)}
+${err.decl}
+${startFn}
+  function UserComplete(s: CommandState, flightId: int): CommandState
+    requires ValidSwitchState(s)
+  { CompleteSwitch(s, flightId) }
   lemma UserSwitchPreservesSafety(events: seq<SwitchEvent>, v1: int, v2: int)
     ensures ValidSwitchState(RunSwitchTrace(InitCommand(Switch), events))
     ensures |RunSwitchTrace(InitCommand(Switch), events).active| <= 1
-    ensures var s1 := StartSwitch(InitCommand(Switch), v1);
-            var s2 := StartSwitch(s1, v2);
-            s2.active[0].seqNum == 1 && 0 in s2.canceledIds && CompleteSwitch(s2, 0).lastCommittedSeq == -1
+    ensures var s1 := UserStart(InitCommand(Switch), v1);
+            var s2 := UserStart(s1, v2);
+            |s2.active| <= 1 && s2.active[0].seqNum == 1 && 0 in s2.canceledIds && UserComplete(s2, 0).lastCommittedSeq == -1${err.ensures}
   {
     SwitchTracePreservesInvariant(events);
     var s0 := InitCommand(Switch);
-    var s1 := StartSwitch(s0, v1);
+    var s1 := UserStart(s0, v1);
     SwitchStartCancelsPriorFlights(s0, v1);
     assert s1.active == [Flight(0, 0, v1)];
-    var s2 := StartSwitch(s1, v2);
+    var s2 := UserStart(s1, v2);
     SwitchStartCancelsPriorFlights(s1, v2);
     assert s1.active[0].id in s2.canceledIds;
     SwitchNoStaleOverwrite(s2, 0);
-  }
-}`
-    : `module ${mod} {
-  import opened EffectCommandConcurrency
-  function UncanceledSwitch(s: CommandState, value: int): CommandState
-    requires ValidSwitchState(s)
+  }`
+}
+
+const buildCommandQueueBody = (cmd: EffectCommandInput): string => {
+  const fifo = cmd.preservesOrder !== false
+  const enqueueFn = fifo
+    ? `  function UserEnqueue(s: CommandState, value: int): CommandState\n    requires ValidQueueState(s)\n  { EnqueueCmd(s, value) }`
+    : `  function UserEnqueue(s: CommandState, value: int): CommandState
+    requires ValidQueueState(s)
   {
     var f := Flight(s.nextSeq, s.nextSeq, value);
-    CommandState(Switch, s.nextSeq + 1, [f] + s.active, [], s.committed, s.canceledIds, s.lastCommittedSeq)
-  }
-  lemma UserSwitchStaleOverwriteBlocked(v1: int, v2: int)
-    ensures var s2 := UncanceledSwitch(UncanceledSwitch(InitCommand(Switch), v1), v2);
-            |s2.active| <= 1 && 0 in s2.canceledIds
-  {}
-}`
-
-const buildQueueSource = (mod: string, preservesOrder: boolean): string =>
-  preservesOrder
-    ? `module ${mod} {
-  import opened EffectCommandConcurrency
+    if |s.active| == 0 then CommandState(Queue, s.nextSeq + 1, [f], [], s.committed, s.canceledIds, s.lastCommittedSeq)
+    else CommandState(Queue, s.nextSeq + 1, s.active, [f] + s.waitQueue, s.committed, s.canceledIds, s.lastCommittedSeq)
+  }`
+  const err = lowerErrorTags(cmd)
+  return `${lowerCmdActions(cmd)}
+${err.decl}
+${enqueueFn}
+  function UserCompleteHead(s: CommandState): CommandState
+    requires ValidQueueState(s)
+  { CompleteQueueHead(s) }
   lemma UserQueuePreservesFifo(events: seq<QueueEvent>)
     ensures ValidQueueState(RunQueueTrace(InitCommand(Queue), events))
     ensures StrictlyIncreasingSeq(RunQueueTrace(InitCommand(Queue), events).committed)
-    ensures |RunQueueTrace(InitCommand(Queue), events).active| <= 1
+    ensures |RunQueueTrace(InitCommand(Queue), events).active| <= 1${err.ensures}
   { QueueTracePreservesInvariant(events); }
-}`
-    : `module ${mod} {
-  import opened EffectCommandConcurrency
-  function OutOfOrderCommit(v1: int, v2: int): seq<Flight> { [Flight(1, 1, v2), Flight(0, 0, v1)] }
-  lemma UserQueuePreservesFifo(v1: int, v2: int)
-    ensures StrictlyIncreasingSeq(OutOfOrderCommit(v1, v2))
-  {}
-}`
+  lemma UserQueueThreeStepFifo(v1: int, v2: int, v3: int)
+    ensures var s1 := UserEnqueue(InitCommand(Queue), v1);
+            var s2 := UserEnqueue(s1, v2);
+            var s3 := UserEnqueue(s2, v3);
+            |s3.waitQueue| == 2 && StrictlyIncreasingSeq(s3.waitQueue)
+  {
+    var s1 := UserEnqueue(InitCommand(Queue), v1);
+    var s2 := UserEnqueue(s1, v2);
+    var s3 := UserEnqueue(s2, v3);
+    assert s1.active == [Flight(0, 0, v1)] && s1.waitQueue == [];
+    assert s2.active == [Flight(0, 0, v1)] && s2.waitQueue == [Flight(1, 1, v2)];
+  }`
+}
 
-const buildDropSource = (mod: string, tracksActiveFlight: boolean): string =>
-  tracksActiveFlight
-    ? `module ${mod} {
-  import opened EffectCommandConcurrency
+const buildCommandDropBody = (cmd: EffectCommandInput): string => {
+  const tracks = cmd.tracksActiveFlight !== false
+  const startFn = tracks
+    ? `  function UserStart(s: CommandState, value: int): CommandState\n    requires ValidDropState(s)\n  { StartDrop(s, value) }`
+    : `  function UserStart(s: CommandState, value: int): CommandState\n    requires ValidDropState(s)\n  {\n    var f := Flight(s.nextSeq, s.nextSeq, value);\n    CommandState(Drop, s.nextSeq + 1, s.active + [f], [], s.committed, s.canceledIds, s.lastCommittedSeq)\n  }`
+  const err = lowerErrorTags(cmd)
+  return `${lowerCmdActions(cmd)}
+${err.decl}
+${startFn}
   lemma UserDropBoundsConcurrency(events: seq<DropEvent>, v1: int, v2: int)
     ensures ValidDropState(RunDropTrace(InitCommand(Drop), events))
     ensures |RunDropTrace(InitCommand(Drop), events).active| <= 1
-    ensures StartDrop(StartDrop(InitCommand(Drop), v1), v2) == StartDrop(InitCommand(Drop), v1)
-  { DropTracePreservesInvariant(events); DropIgnoresWhileActive(StartDrop(InitCommand(Drop), v1), v2); }
-}`
-    : `module ${mod} {
-  import opened EffectCommandConcurrency
-  function UntrackedStart(s: CommandState, value: int): CommandState
-    requires ValidDropState(s)
-  {
-    var f := Flight(s.nextSeq, s.nextSeq, value);
-    CommandState(Drop, s.nextSeq + 1, s.active + [f], [], s.committed, s.canceledIds, s.lastCommittedSeq)
-  }
-  lemma UserDropBoundsConcurrency(v1: int, v2: int)
-    ensures |UntrackedStart(UntrackedStart(InitCommand(Drop), v1), v2).active| <= 1
-  {}
-}`
+    ensures |UserStart(UserStart(InitCommand(Drop), v1), v2).active| <= 1
+    ensures UserStart(UserStart(InitCommand(Drop), v1), v2) == UserStart(InitCommand(Drop), v1)${err.ensures}
+  { DropTracePreservesInvariant(events); DropIgnoresWhileActive(StartDrop(InitCommand(Drop), v1), v2); }`
+}
 
-const commandSourceFor = (cmd: EffectCommandSpec, mod: string): string => {
-  if (cmd.concurrency === "switch") return buildSwitchSource(mod, cmd.cancelsInFlight !== false)
-  if (cmd.concurrency === "queue") return buildQueueSource(mod, cmd.preservesOrder !== false)
-  return buildDropSource(mod, cmd.tracksActiveFlight !== false)
+const buildCommandSource = (cmd: EffectCommandInput, mod: string): string => {
+  const body = cmd.concurrency === "switch" ? buildCommandSwitchBody(cmd) : cmd.concurrency === "queue" ? buildCommandQueueBody(cmd) : buildCommandDropBody(cmd)
+  return `module ${mod} {\n  import opened EffectCommandConcurrency\n${body}\n}`
 }
 
 const COMMAND_FAILURE_TEXT: Readonly<Record<EffectCommandConcurrency, string>> = {
@@ -145,189 +162,34 @@ const COMMAND_FAILURE_TEXT: Readonly<Record<EffectCommandConcurrency, string>> =
   exhaust: "does not track the active in-flight command, so overlapping executions can run concurrently.",
 }
 
+const commandFailureMessage = (cmd: EffectCommandInput): string => {
+  const tags = cmd.errorTags ?? []
+  const handled = new Set(cmd.handledErrorTags ?? [])
+  const unhandled = tags.filter((t) => !handled.has(t))
+  if (unhandled.length > 0 && cmd.cancelsInFlight !== false && cmd.preservesOrder !== false && cmd.tracksActiveFlight !== false) {
+    return `Command.Service "${cmd.id}" (${cmd.concurrency}) leaves error tag(s) unhandled: ${unhandled.join(", ")}.`
+  }
+  return `Command.Service "${cmd.id}" (${cmd.concurrency}) ${COMMAND_FAILURE_TEXT[cmd.concurrency]}`
+}
+
 /** Verify one Effect `Command.Service` definition against `effect/CommandConcurrency` using Bayleaf. */
-export const verifyEffectCommandWithBayleaf = async (cmd: EffectCommandSpec, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
-  const mod = `EffectCmd_${safeIdent(cmd.id, "cmd")}`
-  const source = commandSourceFor(cmd, mod)
+export const verifyEffectCommandWithBayleaf = async (cmd: EffectCommandInput, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
+  const mod = `EffectCmd_${safeEffectIdent(cmd.id, "cmd")}`
   const ruleId = `screenproof/effect-kernel-command-${cmd.concurrency}`
-  const result = await runKernel("effect/CommandConcurrency", mod, source, ruleId, opts)
+  const result = await runFrameworkKernel("effect/CommandConcurrency", mod, buildCommandSource(cmd, mod), ruleId, opts)
   const property = `Command.Service "${cmd.id}" (${cmd.concurrency}) concurrency invariant`
-  const diagnostic = result.ok
-    ? undefined
-    : buildDiagnostic(ruleId, cmd.id, `Command.Service "${cmd.id}" (${cmd.concurrency}) ${COMMAND_FAILURE_TEXT[cmd.concurrency]}`, mapProofLevel(result))
+  const diagnostic = result.ok ? undefined : buildDiagnostic(ruleId, cmd.id, commandFailureMessage(cmd), mapComposeProofLevel(result))
   return { subject: cmd.id, kind: "command", kernelId: "effect/CommandConcurrency", property, result, ...(diagnostic !== undefined ? { diagnostic } : {}) }
 }
 
-const buildStreamSource = (s: EffectStreamSpec, mod: string): string => {
-  if (s.handlesRevocationTerminal !== true) return buildRevocationBugStreamSource(mod)
-  if (s.reconnectAfterRevocation === true) return buildRevocationBugStreamSource(mod)
-  return buildConnectedStreamSource(s, mod)
-}
-
-const buildRevocationBugStreamSource = (mod: string): string => `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserStep(s: StreamState, e: StreamEvent): StreamState
-  {
-    match s.status {
-      case Revoked =>
-        if e.Reconnect? then StreamState(Connecting, s.lastSeq, s.chunksReceived) else s
-      case _ => StepStream(s, e)
-    }
-  }
-
-  lemma UserRevokedIsTerminal(s: StreamState, e: StreamEvent)
-    requires s.status == Revoked
-    ensures UserStep(s, e).status == Revoked
-  {
-  }
-}
-`
-
-const buildPauseBugStreamSource = (mod: string): string => `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserStep(s: StreamState, e: StreamEvent): StreamState
-  {
-    if s.status == Streaming && e.Disconnected? then s
-    else StepStream(s, e)
-  }
-
-  lemma UserDisconnectPauses(s: StreamState)
-    requires s.status == Streaming
-    ensures UserStep(s, Disconnected).status == Paused
-  {
-  }
-}
-`
-
-const buildReconnectBugStreamSource = (mod: string): string => `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserStep(s: StreamState, e: StreamEvent): StreamState
-  {
-    if s.status == Paused && e.Reconnect? then s
-    else StepStream(s, e)
-  }
-
-  lemma UserReconnectsFromPause(s: StreamState)
-    requires s.status == Paused
-    ensures UserStep(s, Reconnect).status == Connecting
-  {
-  }
-}
-`
-
-const buildConnectedStreamSource = (s: EffectStreamSpec, mod: string): string => {
-  if (!s.handlesDisconnectPause) return buildPauseBugStreamSource(mod)
-  if (!s.handlesReconnect) return buildReconnectBugStreamSource(mod)
-  return `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  lemma UserStreamLifecycleSafe(s: StreamState, events: seq<StreamEvent>)
-    requires ValidStream(s)
-    ensures ValidStream(RunStreamTrace(s, events))
-    ensures RunStreamTrace(s, events).lastSeq >= s.lastSeq
-    ensures s.status == Revoked ==> RunStreamTrace(s, events).status == Revoked
-    ensures s.status == Streaming ==> StepStream(s, Disconnected).status == Paused
-    ensures s.status == Paused ==> StepStream(s, Reconnect).status == Connecting
-  {
-    StreamTracePreservesInvariant(s, events);
-    if s.status == Revoked {
-      RevokedPermanentAcrossTrace(s, events);
-    }
-  }
-}
-`
-}
-
-const streamFailureReason = (s: EffectStreamSpec): string => {
-  if (!s.handlesRevocationTerminal || s.reconnectAfterRevocation === true) {
-    return "does not absorb revocation as a terminal state, allowing traffic or reconnection after access is revoked."
-  }
-  if (!s.handlesDisconnectPause) {
-    return "does not transition to a paused state when the stream disconnects."
-  }
-  return "does not provide a reconnect transition out of the paused state."
-}
-
 /** Verify one Effect `StreamService` definition against `effect/StreamAndQuery` using Bayleaf. */
-export const verifyEffectStreamWithBayleaf = async (s: EffectStreamSpec, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
-  const mod = `EffectStream_${safeIdent(s.id, "stream")}`
-  const source = buildStreamSource(s, mod)
+export const verifyEffectStreamWithBayleaf = async (s: EffectStreamInput, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
+  const mod = `EffectStream_${safeEffectIdent(s.id, "stream")}`
   const ruleId = "screenproof/effect-kernel-stream-lifecycle"
-  const result = await runKernel("effect/StreamAndQuery", mod, source, ruleId, opts)
+  const result = await runFrameworkKernel("effect/StreamAndQuery", mod, buildEffectStreamSource(s, mod), ruleId, opts)
   const property = `StreamService "${s.id}" lifecycle & terminal revocation`
-  const diagnostic = result.ok ? undefined : buildDiagnostic(ruleId, s.id, `StreamService "${s.id}" ${streamFailureReason(s)}`, mapProofLevel(result))
+  const diagnostic = result.ok ? undefined : buildDiagnostic(ruleId, s.id, `StreamService "${s.id}" ${effectStreamFailureReason(s)}`, mapComposeProofLevel(result))
   return { subject: s.id, kind: "stream", kernelId: "effect/StreamAndQuery", property, result, ...(diagnostic !== undefined ? { diagnostic } : {}) }
-}
-
-const buildInfiniteSource = (q: EffectQuerySpec, mod: string): string => {
-  if (q.resetsPageOnKeyChange !== true) {
-    return `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserChangeFilter(st: InfiniteState, newFilterId: int): InfiniteState
-  {
-    InfiniteState(st.activeEpoch, newFilterId, st.pages, st.seenIndices)
-  }
-
-  lemma UserFilterChangeResetsAndAdvances(st: InfiniteState, newFilterId: int)
-    requires ValidInfinite(st)
-    ensures UserChangeFilter(st, newFilterId).activeEpoch > st.activeEpoch &&
-            UserChangeFilter(st, newFilterId).pages == []
-  {
-  }
-}
-`
-  }
-  if (q.dedupesPages === false) {
-    return `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserMergePage(st: InfiniteState, p: Page): InfiniteState
-  {
-    if p.epoch == st.activeEpoch && p.pageIndex >= 0 then
-      InfiniteState(st.activeEpoch, st.filterId, st.pages + [p], st.seenIndices + {p.pageIndex})
-    else
-      st
-  }
-
-  lemma UserMergeDeduplicates(st: InfiniteState, p: Page)
-    requires ValidInfinite(st)
-    requires p.epoch == st.activeEpoch && p.pageIndex >= 0 && p.pageIndex in st.seenIndices
-    ensures ValidInfinite(UserMergePage(st, p))
-  {
-  }
-}
-`
-  }
-  return `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  lemma UserInfiniteSafe(st: InfiniteState, events: seq<InfiniteEvent>, p: Page, fid: int)
-    requires ValidInfinite(st)
-    ensures ValidInfinite(RunInfiniteTrace(st, events))
-    ensures RunInfiniteTrace(st, events).activeEpoch >= st.activeEpoch
-    ensures ChangeFilter(st, fid).activeEpoch == st.activeEpoch + 1
-    ensures ChangeFilter(st, fid).pages == []
-    ensures p.epoch != st.activeEpoch ==> MergePage(st, p) == st
-  {
-    InfiniteTracePreservesInvariant(st, events);
-    FilterChangeResetsPages(st, fid);
-    if p.epoch != st.activeEpoch {
-      StaleEpochPageRejected(st, p);
-    }
-  }
-}
-`
 }
 
 const infiniteFailureReason = (q: EffectQuerySpec): string =>
@@ -336,72 +198,39 @@ const infiniteFailureReason = (q: EffectQuerySpec): string =>
     : "does not deduplicate overlapping page indices within the active filter epoch."
 
 /** Verify one Effect `InfiniteService` definition against `effect/StreamAndQuery` using Bayleaf. */
-export const verifyEffectInfiniteWithBayleaf = async (q: EffectQuerySpec, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
-  const mod = `EffectInfinite_${safeIdent(q.id, "inf")}`
-  const source = buildInfiniteSource(q, mod)
+export const verifyEffectInfiniteWithBayleaf = async (q: EffectQueryInput, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation> => {
+  const mod = `EffectInfinite_${safeEffectIdent(q.id, "inf")}`
   const ruleId = "screenproof/effect-kernel-infinite-epoch"
-  const result = await runKernel("effect/StreamAndQuery", mod, source, ruleId, opts)
+  const result = await runFrameworkKernel("effect/StreamAndQuery", mod, buildEffectInfiniteSource(q, mod), ruleId, opts)
   const property = `InfiniteService "${q.id}" filter-epoch monotonicity & page dedupe`
-  const diagnostic = result.ok ? undefined : buildDiagnostic(ruleId, q.id, `InfiniteService "${q.id}" ${infiniteFailureReason(q)}`, mapProofLevel(result))
+  const diagnostic = result.ok ? undefined : buildDiagnostic(ruleId, q.id, `InfiniteService "${q.id}" ${infiniteFailureReason(q)}`, mapComposeProofLevel(result))
   return { subject: q.id, kind: "infinite", kernelId: "effect/StreamAndQuery", property, result, ...(diagnostic !== undefined ? { diagnostic } : {}) }
 }
 
-const buildCacheKeySource = (mod: string, keyIds: readonly number[]): string => {
-  const rest = keyIds
-    .slice(1)
-    .map((kid, i) => `    else if paramIdx == ${i + 1} then ${kid}`)
-    .join("\n")
-  const body = keyIds.length === 0 ? "    0" : `    if paramIdx == 0 then ${keyIds[0]}${rest.length > 0 ? `\n${rest}` : ""}\n    else -1`
-  return `
-module ${mod} {
-  import opened EffectStreamAndQuery
-
-  function UserCacheKeyBucket(paramIdx: int): int
-  {
-${body}
-  }
-
-  lemma UserCacheKeyInjective(a: int, b: int)
-    requires 0 <= a < ${keyIds.length} && 0 <= b < ${keyIds.length} && a != b
-    ensures UserCacheKeyBucket(a) != UserCacheKeyBucket(b)
-  {
-  }
-}
-`
-}
-
-const getOrAssignBucket = (buckets: Map<string, number>, keyText: string): number => {
-  const existing = buckets.get(keyText)
-  if (existing !== undefined) return existing
-  const id = buckets.size
-  buckets.set(keyText, id)
-  return id
-}
-
-const indexCacheKeySamples = (q: EffectQuerySpec): readonly number[] => {
-  const uniqueParams = new Map<string, string>()
-  for (const sample of q.paramSamples ?? []) {
-    uniqueParams.set(stableStringify(sample), stableStringify(q.cacheKey(sample)))
-  }
-  const bucketIds = new Map<string, number>()
-  return [...uniqueParams.values()].map((keyText) => getOrAssignBucket(bucketIds, keyText))
-}
-
-/** Verify cache-key injectivity for a `Query.Service` or `InfiniteService` with parameter samples via Bayleaf. */
-export const verifyEffectQueryCacheKeyWithBayleaf = async (q: EffectQuerySpec, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation | undefined> => {
-  const keyIds = indexCacheKeySamples(q)
-  if (keyIds.length < 2) return undefined
-  const mod = `EffectCacheKey_${safeIdent(q.id, "query")}`
+/** Verify cache-key injectivity for a `Query.Service` or `InfiniteService` with parameter samples or key dimensions via Bayleaf. */
+export const verifyEffectQueryCacheKeyWithBayleaf = async (q: EffectQueryInput, opts: EffectComposeOptions = {}): Promise<EffectKernelObligation | undefined> => {
+  const indexed = indexEffectCacheKeySamples(q)
+  const useDimCheck = indexed.keyIds.length < 2 && (q.paramDimensions?.length ?? 0) > 0 && q.keyDimensions !== undefined
+  if (indexed.keyIds.length < 2 && !useDimCheck) return undefined
+  const mod = `EffectCacheKey_${safeEffectIdent(q.id, "query")}`
   const ruleId = "screenproof/effect-kernel-query-cache-key"
-  const result = await runKernel("effect/StreamAndQuery", mod, buildCacheKeySource(mod, keyIds), ruleId, opts)
-  const property = `QueryService "${q.id}" cache-key injectivity (${keyIds.length} distinct inputs)`
+  const source = useDimCheck ? buildEffectDimCoverageSource(mod, q) : buildEffectCacheKeySource(mod, indexed)
+  const result = await runFrameworkKernel("effect/StreamAndQuery", mod, source, ruleId, opts)
+  const property = useDimCheck
+    ? `QueryService "${q.id}" cache-key dimension coverage (${q.paramDimensions?.length ?? 0} dims)`
+    : `QueryService "${q.id}" cache-key injectivity (${indexed.keyIds.length} distinct inputs)`
   const diagnostic = result.ok
     ? undefined
-    : buildDiagnostic(ruleId, q.id, `QueryService "${q.id}" maps distinct parameter inputs to the same cache key, causing cross-query cache collisions.`, mapProofLevel(result))
+    : buildDiagnostic(
+        ruleId,
+        q.id,
+        `QueryService "${q.id}" maps distinct parameter inputs to the same cache key, causing cross-query or cross-tenant cache collisions.`,
+        mapComposeProofLevel(result)
+      )
   return { subject: q.id, kind: "query-cache-key", kernelId: "effect/StreamAndQuery", property, result, ...(diagnostic !== undefined ? { diagnostic } : {}) }
 }
 
-const verifyQueryObligations = async (query: EffectQuerySpec, opts: EffectComposeOptions): Promise<readonly EffectKernelObligation[]> => {
+const verifyQueryObligations = async (query: EffectQueryInput, opts: EffectComposeOptions): Promise<readonly EffectKernelObligation[]> => {
   const out: EffectKernelObligation[] = []
   const keyCheck = await verifyEffectQueryCacheKeyWithBayleaf(query, opts)
   if (keyCheck !== undefined) out.push(keyCheck)

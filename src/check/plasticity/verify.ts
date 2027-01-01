@@ -121,12 +121,10 @@ const buildWeakModel = (lts: PlasticityLts, offset: number): WeakModel => {
   }
 }
 
-const findDistinguishingTrace = (modelA: WeakModel, modelB: WeakModel, partition: Int32Array, alphabet: readonly string[], maxDepth: number): string[] | undefined => {
-  const getWeak = (globalState: number, action: string): number[] => {
-    if (globalState < modelA.count) return modelA.weakSteps.get(action)?.[globalState] ?? []
-    return modelB.weakSteps.get(action)?.[globalState - modelA.count] ?? []
-  }
+const getWeakSteps = (modelA: WeakModel, modelB: WeakModel, globalState: number, action: string): number[] =>
+  globalState < modelA.count ? (modelA.weakSteps.get(action)?.[globalState] ?? []) : (modelB.weakSteps.get(action)?.[globalState - modelA.count] ?? [])
 
+const findDistinguishingTrace = (modelA: WeakModel, modelB: WeakModel, partition: Int32Array, alphabet: readonly string[], maxDepth: number): string[] | undefined => {
   const visited = new Set<string>([`${modelA.initial}|${modelB.initial}`])
   const queue: { a: number; b: number; trace: string[] }[] = [{ a: modelA.initial, b: modelB.initial, trace: [] }]
   let head = 0
@@ -137,8 +135,8 @@ const findDistinguishingTrace = (modelA: WeakModel, modelB: WeakModel, partition
     if (cur.trace.length >= maxDepth) continue
 
     for (const action of alphabet) {
-      const nextA = getWeak(cur.a, action)
-      const nextB = getWeak(cur.b, action)
+      const nextA = getWeakSteps(modelA, modelB, cur.a, action)
+      const nextB = getWeakSteps(modelA, modelB, cur.b, action)
       const blocksA = new Set(nextA.map((s) => partition[s] ?? -1))
       const blocksB = new Set(nextB.map((s) => partition[s] ?? -1))
       const onlyA = nextA.find((s) => !blocksB.has(partition[s] ?? -1))
@@ -200,7 +198,6 @@ export const checkWeakBisimulation = (surfaceA: PlasticityLts, surfaceB: Plastic
     for (let i = 0; i < modelB.count; i += 1) partition[modelA.count + i] = modelB.recoveryFlag[i] ?? 0
   }
 
-  const getWeak = (s: number, action: string): number[] => (s < modelA.count ? (modelA.weakSteps.get(action)?.[s] ?? []) : (modelB.weakSteps.get(action)?.[s - modelA.count] ?? []))
   const getTau = (s: number): number[] => (s < modelA.count ? (modelA.tauClosure[s] ?? []) : (modelB.tauClosure[s - modelA.count] ?? []))
 
   // Iterative partition refinement until fixed point.
@@ -224,7 +221,7 @@ export const checkWeakBisimulation = (surfaceA: PlasticityLts, surfaceB: Plastic
 
       // Weak observable transition blocks per action.
       for (const action of alphabet) {
-        const destBlocks = [...new Set(getWeak(s, action).map((t) => partition[t] ?? 0))].sort((x, y) => x - y)
+        const destBlocks = [...new Set(getWeakSteps(modelA, modelB, s, action).map((t) => partition[t] ?? 0))].sort((x, y) => x - y)
         if (destBlocks.length > 0) parts.push(`${action}:${destBlocks.join(",")}`)
       }
 

@@ -7,7 +7,7 @@
  */
 
 export function allocatePlatformFee(amountCents: number): number {
-  //@ requires amountCents >= 0
+  //@ requires Number.isSafeInteger(amountCents) && amountCents >= 0
   //@ ensures \result >= 0 && \result <= amountCents
   if (amountCents < 100) {
     return 0
@@ -16,7 +16,7 @@ export function allocatePlatformFee(amountCents: number): number {
 }
 
 export function splitEscrow(totalCents: number): number {
-  //@ requires totalCents >= 0
+  //@ requires Number.isSafeInteger(totalCents) && totalCents >= 0
   //@ ensures \result + \result == totalCents
   return (totalCents - (totalCents % 2)) / 2
 }

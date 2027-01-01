@@ -22,9 +22,10 @@ import {
 import type { ExtractedRouteMeta } from "../extract/routes"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding } from "../receipt"
-import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
+import { getCachedAst, isCodeRel, isCssRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { BayleafBackend } from "./bayleaf"
 import { createVcCache, type VcCache } from "./cache"
+import { shouldIncludeFile as inScope } from "./formal-ts-pass"
 import type { FormalAuditResult } from "./formal-verifiers"
 
 export interface AutoExtractAuditOptions {
@@ -35,11 +36,12 @@ export interface AutoExtractAuditOptions {
   readonly onlyFiles?: ReadonlySet<string>
   readonly astCache?: SharedAstCache
   readonly cache?: VcCache
+  readonly timeoutMs?: number
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
+  readonly authFunctions?: readonly string[]
 }
 
-const isCssRel = (f: string): boolean => /\.css$/i.test(f)
 const isLocaleJsonRel = (f: string): boolean =>
   /(?:^|\/)(?:locales|messages|i18n|translations)\/[^/]+\.json$/i.test(f) &&
   (!/(?:^|\/)(?:data|fixtures|__fixtures__|mocks|__mocks__)\//i.test(f) || /^(?:src|app|mobile|web)\//i.test(f))
@@ -52,6 +54,12 @@ const TIMING_FETCH_BODY_RE = /\b(?:getReader|body)\b|reader|eventSource|sse|stre
 const TIMING_FETCH_ABORT_RE = /\b(?:abort|signal|cancel)\b/
 
 const FOCUS_KEYWORDS = ["dialog", "Dialog", "Modal", "aria-modal", "Drawer", "Sheet"] as const
+const RN_MODAL_IMPORT_RE = /\bimport\s+\{[^}]*\bModal(?:\s+as\s+([A-Za-z_$][\w$]*))?[^}]*\}\s+from\s+["']react-native["']/
+const WEB_DIALOG_RE = /<dialog\b|\brole\s*=\s*(?:\{\s*)?["'`](?:alert)?dialog["'`]|\baria-modal\b/
+const getRnModalLocalName = (code: string): string | undefined => {
+  const m = RN_MODAL_IMPORT_RE.exec(code)
+  return m ? (m[1] ?? "Modal") : undefined
+}
 const TIMING_NONZERO_DIGIT_RE = /[1-9]/
 const hasTimerCue = (code: string): boolean => (code.includes("setTimeout") || code.includes("setInterval")) && TIMING_NONZERO_DIGIT_RE.test(code) && TIMING_TIMER_RE.test(code)
 const hasEventSourceCue = (code: string): boolean => code.includes("EventSource") && TIMING_EVENTSOURCE_RE.test(code)
@@ -59,8 +67,6 @@ const hasFetchKeywords = (code: string): boolean => code.includes("AbortControll
 const hasFetchBodyCue = (code: string): boolean => code.includes("getReader") || code.includes(".body") || TIMING_FETCH_BODY_RE.test(code)
 const hasFetchSseCue = (code: string): boolean => hasFetchKeywords(code) && hasFetchBodyCue(code) && TIMING_FETCH_RE.test(code) && TIMING_FETCH_ABORT_RE.test(code)
 const hasFocusModalCue = (code: string): boolean => FOCUS_KEYWORDS.some((kw) => code.includes(kw)) && FOCUS_MODAL_CUE_RE.test(code)
-
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
 /** Extract formal models directly from TS/TSX/CSS/locale files and verify them with Screenproof's check engines. */
 export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promise<FormalAuditResult> => {
@@ -352,8 +358,11 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
     for (const f of tsxFiles) {
       if (!inScope(f.path, onlyFiles)) continue
       if (!hasFocusModalCue(f.code)) continue
+      const rnModal = getRnModalLocalName(f.code)
+      if (rnModal !== undefined && !WEB_DIALOG_RE.test(f.code)) continue
       const graphs = await extractFocusGraphs({ source: f.code, filePath: f.path, ts, sourceFile: getAst(f.path, f.code) })
       for (const fg of graphs) {
+        if (rnModal !== undefined && new RegExp(`\\(${rnModal}(?:_\\d+)?\\)$`).test(fg.name)) continue
         fgCount += 1
         const report = verifyFocusGraph(fg.graph)
         for (const ff of report.findings) {
@@ -380,10 +389,12 @@ export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promis
       extractedRoutes: extractedRouteEntries,
       enabledRuleIds,
       ...(onlyFiles !== undefined ? { onlyFiles } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       cache: sharedCache,
       astCache,
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       ...(opts.bayleafBackend !== undefined ? { bayleafBackend: opts.bayleafBackend } : {}),
+      ...(opts.authFunctions !== undefined && opts.authFunctions.length > 0 ? { options: { authFunctions: opts.authFunctions } } : {}),
     },
     "extract"
   )

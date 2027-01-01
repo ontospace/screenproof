@@ -1,5 +1,5 @@
 name: Screenproof
-description: Run @ontoapp/screenproof formal UI verification checks and optionally emit SARIF output.
+description: Run @ontoapp/screenproof formal verification checks across frontend, backend, data layers, and plain TypeScript, with optional SARIF output.
 branding:
   icon: shield
   color: blue
@@ -33,6 +33,10 @@ inputs:
     description: Node.js version used to execute screenproof.
     required: false
     default: "24"
+  install-z3:
+    description: Optional legacy flag to install system z3 (not required — @ontoapp/bayleaf bundles Z3 in-process).
+    required: false
+    default: "false"
 
 outputs:
   exit-code:
@@ -49,6 +53,12 @@ runs:
       uses: actions/setup-node@v7
       with:
         node-version: ${{ inputs.node-version }}
+    - name: Install Z3 solver (deprecated)
+      if: inputs.install-z3 == 'true'
+      shell: bash
+      run: |
+        echo "::warning::install-z3 is deprecated and no longer needed: @ontoapp/bayleaf bundles Z3 in-process. Skipping system z3 install."
+        command -v z3 >/dev/null 2>&1 && z3 --version || true
     - name: Run screenproof check
       id: run
       shell: bash

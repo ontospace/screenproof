@@ -158,7 +158,7 @@ export const proveAgainstFrameworkKernel = async (opts: ComposeKernelOptions): P
   const proof = await proveDafnyWithBayleaf(combined, {
     fileName,
     ruleId,
-    timeoutMs: opts.timeoutMs ?? 10_000,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     seed: opts.seed ?? 0,
     backend: opts.backend ?? "auto",
     memberPrefixes: [prefix],

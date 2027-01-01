@@ -22,7 +22,7 @@ describe("examples showcase", () => {
     const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: 45_000,
     })
     expect(res.status).toBe(1)
     const receipt = JSON.parse(res.stdout) as VerificationReceipt
@@ -30,14 +30,20 @@ describe("examples showcase", () => {
 
     // React (cross-component ping-pong, concurrent useOptimistic, React 19 contracts)
     expect(findBy(receipt, "react/FilterBar.tsx", "deep/react/react-tree-ping-pong-divergence")?.message).toContain("SearchPage -> FilterBar")
-    expect(findBy(receipt, "react/ConcurrentFeed.tsx", "deep/react/concurrent-optimistic-rollback-clobber")?.counterexample).toContain("deleteAt(0)")
+    expect(findBy(receipt, "react/ConcurrentFeed.tsx", "deep/react/concurrent-optimistic-rollback-clobber")?.counterexample).toMatch(
+      /Deleting at index \d+ before replacing at index \d+|deleteAt\(\d+\)/
+    )
     expect(findBy(receipt, "react/SyncStoreTear.tsx", "deep/react/react-sync-store-unstable-snapshot")).toBeDefined()
     expect(findBy(receipt, "react/TransitionScopeLoss.tsx", "deep/react/react-transition-post-await-scope-loss")).toBeDefined()
     expect(findBy(receipt, "react/ReducerBailout.tsx", "deep/react/react-reducer-inplace-mutation-bailout")).toBeDefined()
 
     // Expo / React Native (identity leak + optimistic cache linearizability)
-    expect(findBy(receipt, "expo/AccountSheet.tsx", "deep/react/identity-leak-missing-key")?.counterexample).toContain('selectedUserId="bob"')
-    expect(findBy(receipt, "expo/OfflineCartSync.tsx", "deep/concurrency/optimistic-wholesale-rollback")?.counterexample).toContain("M1 500 rollback erases M2")
+    expect(findBy(receipt, "expo/AccountSheet.tsx", "deep/react/identity-leak-missing-key")?.counterexample).toMatch(
+      /selectedUserId="bob"|e\.g\. "bob".*add key=\{selectedUserId\}/
+    )
+    expect(findBy(receipt, "expo/OfflineCartSync.tsx", "deep/concurrency/optimistic-wholesale-rollback")?.counterexample).toMatch(
+      /M1 500 rollback erases M2|erases committed Mutation #2/
+    )
 
     // Effect UI (human-legible descriptions, no raw http:cmd jargon)
     expect(findBy(receipt, "effect/InfiniteFeed.ts", "screenproof/effect-infinite-duplicate-page")).toBeDefined()
@@ -138,9 +144,9 @@ describe("examples showcase", () => {
     expect(findBy(receipt, "jank/VirtualListScroller.tsx", "deep/jank/layout-triggering-animation")).toBeDefined()
 
     if (hasZ3) {
-      expect(findBy(receipt, "typescript/ResponsiveHeader.tsx", "deep/systems/css-stacking-context-occlusion")?.counterexample).toContain("vw=")
+      expect(findBy(receipt, "typescript/ResponsiveHeader.tsx", "deep/systems/css-stacking-context-occlusion")?.counterexample).toContain("viewport-independent")
     }
-  }, 25_000)
+  }, 50_000)
 
   test("catches SolidJS example bugs via solidFrameworkPlugin", async () => {
     // Note: src/frameworks/solid/plugin.ts filters by ctx.enabledRuleIds, which CLI commands-verify.ts

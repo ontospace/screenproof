@@ -1,183 +1,62 @@
 // TypeScript AST extractor for Vue 3 reactivity obligations across SFCs and composables.
-import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import { checkVueWatcherCycles, inspectVueComputedCall, isInsideReactiveCallback, type WatcherRec } from "./extract-cycles"
+import { getCachedAst, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { checkVueWatcherCycles, collectVueAsyncBranches, inspectVueComputedCall, isInsideReactiveCallback, isVueWriteTargetIdent, type VueSymbolicMeta } from "./extract-cycles"
+import {
+  CANCEL_RE,
+  EFFECT_NAMES,
+  HOOKS,
+  MUT_METHODS,
+  VUE_RULE_IDS,
+  calleeSym,
+  collectWrites,
+  firstArg,
+  firstAwaitEnd,
+  isAccess,
+  isAnyStateVar,
+  isFn,
+  isReactiveCall,
+  isRefFactory,
+  isRefHelper,
+  isSourceExpr,
+  isStepUnary,
+  isStoreCall,
+  isStoreExpr,
+  isUnaryNode,
+  mappedLine,
+  paramAt,
+  patNames,
+  pushOb,
+  reactiveRead,
+  resolveSym,
+  scanImports,
+  unwrapFnArg,
+  walkLocal,
+  type CallNode,
+  type FnNode,
+  type ObjPat,
+  type VarDecl,
+  type VueCtx,
+  type VueObligation,
+  type VueRuleId,
+  type WriteHit,
+} from "./extract-helpers"
 import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath } from "./sfc"
 
-export type VueRuleId =
-  | "vue/reactive-destructure-loss"
-  | "vue/watch-effect-async-tracking-loss"
-  | "vue/watch-async-stale-race"
-  | "vue/watch-cycle-divergence"
-  | "vue/computed-impure-write"
-
-export const VUE_RULE_IDS: readonly VueRuleId[] = [
-  "vue/reactive-destructure-loss",
-  "vue/watch-effect-async-tracking-loss",
-  "vue/watch-async-stale-race",
-  "vue/watch-cycle-divergence",
-  "vue/computed-impure-write",
-]
-
-export interface VueObligation {
-  readonly ruleId: VueRuleId
-  readonly file: string
-  readonly line: number
-  readonly subject: string
-  readonly safe: boolean
-  readonly message: string
-  readonly counterexample?: string
-}
-
-interface VueCtx {
-  readonly ts: TsModule
-  readonly sf: TsSourceFile
-  readonly file: string
-  readonly lineOffset: number
-  readonly isSfc: boolean
-  readonly isSetup: boolean
-  readonly aliases: Map<string, string>
-  readonly shadowed: Set<string>
-  readonly reactiveVars: Set<string>
-  readonly storeVars: Set<string>
-  readonly refVars: Set<string>
-  readonly watchers: WatcherRec[]
-  readonly obs: VueObligation[]
-}
-
-interface WriteHit {
-  readonly target: string
-  readonly node: TsNode
-}
-
-type FnNode = import("typescript").FunctionLikeDeclaration
-type CallNode = import("typescript").CallExpression
-type BinNode = import("typescript").BinaryExpression
-type UnaryNode = import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression
-type VarDecl = import("typescript").VariableDeclaration
-type ObjPat = import("typescript").ObjectBindingPattern
-
-const VUE_PKGS = new Set(["vue", "@vue/reactivity", "@vue/runtime-core", "pinia"])
-const REF_FACTORIES = new Set(["ref", "shallowRef", "customRef", "computed", "toRef"])
-const REF_HELPERS = new Set(["toRefs", "storeToRefs"])
-const EFFECT_NAMES = new Set(["watchEffect", "watchPostEffect", "watchSyncEffect"])
-const HOOKS = new Set([
-  "onMounted",
-  "onBeforeMount",
-  "onUpdated",
-  "onBeforeUpdate",
-  "onUnmounted",
-  "onBeforeUnmount",
-  "onActivated",
-  "onDeactivated",
-  "onErrorCaptured",
-  "onWatcherCleanup",
-  "provide",
-  "inject",
-])
-const MUT_METHODS = new Set(["push", "pop", "shift", "unshift", "splice", "sort", "reverse", "set", "delete", "clear"])
-const AUTO_NAMES = new Set(["reactive", "watch", ...REF_FACTORIES, ...REF_HELPERS, ...EFFECT_NAMES, ...HOOKS])
-const STORE_RE = /^use[A-Z]\w*Store$/
-const CANCEL_RE = /^(?:is)?(?:cancel(?:l?ed)?|stale|aborted|active|disposed)$/i
-
-const isFn = (ts: TsModule, n: TsNode): n is FnNode => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
-const isAssign = (ts: TsModule, kind: import("typescript").SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
-const isTrackedVar = (ctx: VueCtx, name: string): boolean => ctx.reactiveVars.has(name) || ctx.storeVars.has(name)
-const isAnyStateVar = (ctx: VueCtx, name: string): boolean => ctx.refVars.has(name) || isTrackedVar(ctx, name)
-const isAccess = (ts: TsModule, n: TsNode): n is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression =>
-  ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)
-const isUnaryNode = (ts: TsModule, n: TsNode): n is UnaryNode => ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)
-const isStepUnary = (ts: TsModule, n: UnaryNode): boolean => n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken
-const mappedLine = (ctx: VueCtx, n: TsNode): number => lineOf(ctx.sf, n) + ctx.lineOffset
-const firstArg = (ts: TsModule, e: TsExpression): TsExpression | undefined => {
-  const inner = unwrapExpr(ts, e)
-  return ts.isCallExpression(inner) ? inner.arguments[0] : undefined
-}
-const paramAt = (ts: TsModule, fn: FnNode, i: number): string | undefined => {
-  const name = fn.parameters[i]?.name
-  return name !== undefined && ts.isIdentifier(name) ? name.text : undefined
-}
-const unwrapFnArg = (ts: TsModule, arg: TsExpression | undefined): FnNode | undefined => {
-  const n = arg === undefined ? undefined : unwrapExpr(ts, arg)
-  return n !== undefined && isFn(ts, n) ? n : undefined
-}
-
-const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void): void => {
-  const step = (n: TsNode): void => {
-    if (n !== root && isFn(ts, n)) return
-    visit(n)
-    ts.forEachChild(n, step)
-  }
-  step(root)
-}
-
-const pushOb = (ctx: VueCtx, ruleId: VueRuleId, node: TsNode, subject: string, safe: boolean, message: string, counterexample?: string): void => {
-  ctx.obs.push({ ruleId, file: ctx.file, line: mappedLine(ctx, node), subject, safe, message, ...(counterexample !== undefined ? { counterexample } : {}) })
-}
-
-const recordNamedEl = (el: import("typescript").ImportSpecifier, isVue: boolean, aliases: Map<string, string>, shadowed: Set<string>): void => {
-  const local = el.name.text
-  if (isVue) aliases.set(local, el.propertyName?.text ?? local)
-  else shadowed.add(local)
-}
-
-const recordImportDecl = (ts: TsModule, d: import("typescript").ImportDeclaration, aliases: Map<string, string>, shadowed: Set<string>): boolean => {
-  const isVue = ts.isStringLiteral(d.moduleSpecifier) && VUE_PKGS.has(d.moduleSpecifier.text)
-  const named = d.importClause?.namedBindings
-  if (named === undefined || !ts.isNamedImports(named)) return isVue
-  named.elements.forEach((el) => recordNamedEl(el, isVue, aliases, shadowed))
-  return isVue
-}
-
-const scanImports = (ts: TsModule, sf: TsSourceFile) => {
-  const aliases = new Map<string, string>()
-  const shadowed = new Set<string>()
-  let hasVue = false
-  for (const s of sf.statements) {
-    if (ts.isImportDeclaration(s) && recordImportDecl(ts, s, aliases, shadowed)) hasVue = true
-  }
-  return { hasVue, aliases, shadowed }
-}
+export { VUE_RULE_IDS, type VueObligation, type VueRuleId }
 
 /** Return true when a parsed TypeScript/JavaScript source file imports `vue`, `@vue/*`, or `pinia`. */
 export const hasVueImport = (ts: TsModule, sf: TsSourceFile): boolean => scanImports(ts, sf).hasVue
-
-const isAutoEligible = (ctx: VueCtx, name: string): boolean => ctx.isSfc && !ctx.shadowed.has(name)
-const resolveSym = (ctx: VueCtx, name: string): string | undefined => {
-  const aliased = ctx.aliases.get(name)
-  if (aliased !== undefined) return aliased
-  return isAutoEligible(ctx, name) && AUTO_NAMES.has(name) ? name : undefined
-}
-const calleeSym = (ctx: VueCtx, e: TsExpression): string | undefined => {
-  const inner = unwrapExpr(ctx.ts, e)
-  return ctx.ts.isIdentifier(inner) ? resolveSym(ctx, inner.text) : undefined
-}
-const isStoreCall = (ts: TsModule, e: TsExpression): boolean => {
-  const inner = unwrapExpr(ts, e)
-  return ts.isCallExpression(inner) && ts.isIdentifier(inner.expression) && STORE_RE.test(inner.expression.text)
-}
-const isCallNamed = (ctx: VueCtx, e: TsExpression, pred: (sym: string) => boolean): boolean => {
-  const inner = unwrapExpr(ctx.ts, e)
-  const sym = ctx.ts.isCallExpression(inner) ? calleeSym(ctx, inner.expression) : undefined
-  return sym !== undefined && pred(sym)
-}
-const isReactiveCall = (ctx: VueCtx, e: TsExpression): boolean => isCallNamed(ctx, e, (s) => s === "reactive")
-const isRefFactory = (ctx: VueCtx, e: TsExpression): boolean => isCallNamed(ctx, e, (s) => REF_FACTORIES.has(s))
-const isRefHelper = (ctx: VueCtx, e: TsExpression): boolean => isCallNamed(ctx, e, (s) => REF_HELPERS.has(s))
-const isIdentIn = (ctx: VueCtx, e: TsExpression, set: ReadonlySet<string>): boolean => {
-  const inner = unwrapExpr(ctx.ts, e)
-  return ctx.ts.isIdentifier(inner) && set.has(inner.text)
-}
-const isReactiveExpr = (ctx: VueCtx, e: TsExpression): boolean => isReactiveCall(ctx, e) || isIdentIn(ctx, e, ctx.reactiveVars)
-const isStoreExpr = (ctx: VueCtx, e: TsExpression): boolean => isStoreCall(ctx.ts, e) || isIdentIn(ctx, e, ctx.storeVars)
-const isSourceExpr = (ctx: VueCtx, e: TsExpression): boolean => isReactiveExpr(ctx, e) || isStoreExpr(ctx, e)
-const patNames = (pat: ObjPat, sf: TsSourceFile): string => pat.elements.map((el) => el.name.getText(sf)).join(", ")
 
 const emitSafeDestructure = (ctx: VueCtx, decl: VarDecl, init: TsExpression): void => {
   const arg = firstArg(ctx.ts, init)
   if (arg === undefined || !isSourceExpr(ctx, arg)) return
   const callee = (unwrapExpr(ctx.ts, init) as CallNode).expression.getText(ctx.sf)
   const names = patNames(decl.name as ObjPat, ctx.sf)
-  pushOb(ctx, "vue/reactive-destructure-loss", decl, names, true, `Destructured "${names}" preserves reactivity via ${callee}.`)
+  const isStore = isStoreExpr(ctx, arg)
+  pushOb(ctx, "vue/reactive-destructure-loss", decl, names, true, `Destructured "${names}" preserves reactivity via ${callee}.`, undefined, {
+    kind: "destructure",
+    steps: [{ isStore, usesRefHelper: true }],
+  })
 }
 
 const emitUnsafeDestructure = (ctx: VueCtx, decl: VarDecl, init: TsExpression): void => {
@@ -192,7 +71,8 @@ const emitUnsafeDestructure = (ctx: VueCtx, decl: VarDecl, init: TsExpression): 
     names,
     false,
     `Destructuring "${names}" from ${kind} drops proxy tracking. Wrap with ${helper}.`,
-    `After source updates from v0 to v1, destructured "${names}" still reads stale v0.`
+    `After source updates from v0 to v1, destructured "${names}" still reads stale v0.`,
+    { kind: "destructure", steps: [{ isStore: store, usesRefHelper: false }] }
   )
 }
 
@@ -213,91 +93,11 @@ const recordVarBinding = (ctx: VueCtx, decl: VarDecl): void => {
   else if (ctx.ts.isIdentifier(decl.name)) recordIdentBinding(ctx, decl.name.text, decl.initializer)
 }
 
-const isValueAccess = (ts: TsModule, n: TsNode): boolean => ts.isPropertyAccessExpression(n) && n.name.text === "value"
-const memberRoot = (ts: TsModule, expr: TsExpression): { readonly root: string; readonly hasValue: boolean } | undefined => {
-  let cur = unwrapExpr(ts, expr)
-  let hasValue = false
-  while (isAccess(ts, cur)) {
-    if (isValueAccess(ts, cur)) hasValue = true
-    cur = unwrapExpr(ts, cur.expression)
-  }
-  return ts.isIdentifier(cur) ? { root: cur.text, hasValue } : undefined
-}
-
-const reactiveTarget = (ctx: VueCtx, expr: TsExpression): string | undefined => {
-  const info = memberRoot(ctx.ts, expr)
-  if (info === undefined) return undefined
-  if (info.hasValue) return info.root
-  return isTrackedVar(ctx, info.root) ? info.root : undefined
-}
-
-const binWrite = (ctx: VueCtx, n: BinNode): WriteHit | undefined => {
-  if (!isAssign(ctx.ts, n.operatorToken.kind)) return undefined
-  const target = reactiveTarget(ctx, n.left)
-  return target === undefined ? undefined : { target, node: n }
-}
-const unaryWrite = (ctx: VueCtx, n: UnaryNode): WriteHit | undefined => {
-  const target = isStepUnary(ctx.ts, n) ? reactiveTarget(ctx, n.operand) : undefined
-  return target === undefined ? undefined : { target, node: n }
-}
-const callWrite = (ctx: VueCtx, n: CallNode): WriteHit | undefined => {
-  const callee = unwrapExpr(ctx.ts, n.expression)
-  const mut = ctx.ts.isPropertyAccessExpression(callee) && MUT_METHODS.has(callee.name.text)
-  const target = mut ? reactiveTarget(ctx, callee.expression) : undefined
-  return target === undefined ? undefined : { target, node: n }
-}
-const detectWrite = (ctx: VueCtx, n: TsNode): WriteHit | undefined => {
-  if (ctx.ts.isBinaryExpression(n)) return binWrite(ctx, n)
-  if (isUnaryNode(ctx.ts, n)) return unaryWrite(ctx, n)
-  return ctx.ts.isCallExpression(n) ? callWrite(ctx, n) : undefined
-}
-
-const isAssignLhs = (ts: TsModule, n: TsNode): boolean => {
-  const p = n.parent
-  return ts.isBinaryExpression(p) && p.left === n && isAssign(ts, p.operatorToken.kind)
-}
-const readNameOf = (ctx: VueCtx, n: import("typescript").PropertyAccessExpression): string | undefined => {
-  const info = memberRoot(ctx.ts, n)
-  if (info === undefined) return undefined
-  if (n.name.text === "value") return info.root
-  return isTrackedVar(ctx, info.root) ? info.root : undefined
-}
-const reactiveRead = (ctx: VueCtx, n: TsNode): string | undefined => (!ctx.ts.isPropertyAccessExpression(n) || isAssignLhs(ctx.ts, n) ? undefined : readNameOf(ctx, n))
-const collectWrites = (ctx: VueCtx, root: TsNode): WriteHit[] => {
-  const out: WriteHit[] = []
-  walkLocal(ctx.ts, root, (n) => {
-    const w = detectWrite(ctx, n)
-    if (w !== undefined) out.push(w)
-  })
-  return out
-}
-
-const isEarlier = (cur: number | undefined, next: number): boolean => cur === undefined || next < cur
-const firstAwaitEnd = (ts: TsModule, root: TsNode): number | undefined => {
-  let earliest: number | undefined
-  walkLocal(ts, root, (n) => {
-    if (ts.isAwaitExpression(n) && isEarlier(earliest, n.getEnd())) earliest = n.getEnd()
-  })
-  return earliest
-}
-
 const isCleanupCall = (ctx: VueCtx, n: TsNode, cleanupParam: string | undefined): boolean => {
   if (!ctx.ts.isCallExpression(n) || !ctx.ts.isIdentifier(n.expression)) return false
   return n.expression.text === cleanupParam || resolveSym(ctx, n.expression.text) === "onWatcherCleanup"
 }
 const isAbortedAccess = (ts: TsModule, n: TsNode): boolean => ts.isPropertyAccessExpression(n) && n.name.text === "aborted"
-const isCancelSignalNode = (ctx: VueCtx, n: TsNode, cleanupParam: string | undefined): boolean => {
-  if (isCleanupCall(ctx, n, cleanupParam)) return true
-  if (isAbortedAccess(ctx.ts, n)) return true
-  return ctx.ts.isIdentifier(n) && CANCEL_RE.test(n.text)
-}
-const hasCancelGuard = (ctx: VueCtx, body: TsNode, cleanupParam: string | undefined): boolean => {
-  let guarded = false
-  walkLocal(ctx.ts, body, (n) => {
-    if (isCancelSignalNode(ctx, n, cleanupParam)) guarded = true
-  })
-  return guarded
-}
 
 const findPostAwaitRead = (ctx: VueCtx, body: TsNode, awaitEnd: number): { readonly name: string; readonly node: TsNode } | undefined => {
   let found: { readonly name: string; readonly node: TsNode } | undefined
@@ -308,9 +108,71 @@ const findPostAwaitRead = (ctx: VueCtx, body: TsNode, awaitEnd: number): { reado
   return found
 }
 
+const countAwaits = (ts: TsModule, root: TsNode): number => {
+  let n = 0
+  walkLocal(ts, root, (x) => {
+    if (ts.isAwaitExpression(x)) n += 1
+  })
+  return Math.max(1, n)
+}
+const hasCleanupReg = (ctx: VueCtx, body: TsNode, cleanupParam: string | undefined): boolean => {
+  let ok = false
+  walkLocal(ctx.ts, body, (n) => {
+    if (isCleanupCall(ctx, n, cleanupParam)) ok = true
+  })
+  return ok
+}
+const hasAbortIdent = (ctx: VueCtx, body: TsNode): boolean => {
+  let ok = false
+  walkLocal(ctx.ts, body, (n) => {
+    if (isAbortedAccess(ctx.ts, n) || (ctx.ts.isIdentifier(n) && CANCEL_RE.test(n.text))) ok = true
+  })
+  return ok
+}
+const EPOCH_RE = /(?:req(?:uest)?Id|epoch|seq(?:uence)?|token|version|generation|runId)$/i
+const hasEpochGuard = (ctx: VueCtx, body: TsNode): boolean => {
+  let ok = false
+  walkLocal(ctx.ts, body, (n) => {
+    if (!ctx.ts.isBinaryExpression(n)) return
+    const k = n.operatorToken.kind
+    if (
+      k !== ctx.ts.SyntaxKind.EqualsEqualsEqualsToken &&
+      k !== ctx.ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+      k !== ctx.ts.SyntaxKind.EqualsEqualsToken &&
+      k !== ctx.ts.SyntaxKind.ExclamationEqualsToken
+    )
+      return
+    const l = ctx.ts.isIdentifier(n.left) && EPOCH_RE.test(n.left.text)
+    const r = ctx.ts.isIdentifier(n.right) && EPOCH_RE.test(n.right.text)
+    if (l || r) ok = true
+  })
+  return ok
+}
+const countNodeReadsAndHooks = (ctx: VueCtx, node: TsNode, initialAfter: boolean) => {
+  let pre = 0
+  let post = 0
+  let postHook = false
+  let after = initialAfter
+  walkLocal(ctx.ts, node, (n) => {
+    if (ctx.ts.isAwaitExpression(n)) {
+      after = true
+      return
+    }
+    if (reactiveRead(ctx, n) !== undefined) {
+      if (after) post += 1
+      else pre += 1
+    }
+    if (after && ctx.ts.isCallExpression(n)) {
+      const sym = calleeSym(ctx, n.expression)
+      if (sym !== undefined && HOOKS.has(sym)) postHook = true
+    }
+  })
+  return { pre, post, postHook }
+}
 const checkAsyncReads = (ctx: VueCtx, body: TsNode, awaitEnd: number): void => {
   const found = findPostAwaitRead(ctx, body, awaitEnd)
   if (found === undefined) return
+  const branches = collectVueAsyncBranches(ctx.ts, ctx.sf, body, "watchEffect", (n, after) => countNodeReadsAndHooks(ctx, n, after))
   pushOb(
     ctx,
     "vue/watch-effect-async-tracking-loss",
@@ -318,21 +180,30 @@ const checkAsyncReads = (ctx: VueCtx, body: TsNode, awaitEnd: number): void => {
     found.name,
     false,
     `Reading reactive state "${found.name}" after await in watchEffect loses dependency tracking. Read it before the first await.`,
-    `Post-await read of "${found.name}" executes in AfterAwait phase (untrackedReads == 1).`
+    `Post-await read of "${found.name}" runs outside Vue's synchronous tracking scope, so updates will not re-run this watchEffect.`,
+    { kind: "async-boundary", branches }
   )
 }
-
-const emitAsyncWrite = (ctx: VueCtx, w: WriteHit, guarded: boolean, label: string): void => {
+const emitAsyncWrite = (ctx: VueCtx, w: WriteHit, guarded: boolean, label: string, sym: VueSymbolicMeta): void => {
   const msg = guarded
     ? `Async ${label} guards write to "${w.target}" with cleanup/cancellation.`
     : `Async ${label} writes "${w.target}" after await without onCleanup/AbortSignal cancellation guard.`
   const ce = guarded ? undefined : `Older trigger writes stale value to "${w.target}" after newer trigger started.`
-  pushOb(ctx, "vue/watch-async-stale-race", w.node, w.target, guarded, msg, ce)
+  pushOb(ctx, "vue/watch-async-stale-race", w.node, w.target, guarded, msg, ce, sym)
 }
-
 const checkAsyncWrites = (ctx: VueCtx, body: TsNode, awaitEnd: number, cleanupParam: string | undefined, label: string): void => {
   const post = collectWrites(ctx, body).filter((w) => w.node.getStart(ctx.sf) > awaitEnd)
-  if (post.length > 0) emitAsyncWrite(ctx, post[0]!, hasCancelGuard(ctx, body, cleanupParam), label)
+  if (post.length === 0) return
+  const hasCleanup = hasCleanupReg(ctx, body, cleanupParam)
+  const hasAbortCheck = hasAbortIdent(ctx, body)
+  const hasEpochCheck = hasEpochGuard(ctx, body)
+  emitAsyncWrite(ctx, post[0]!, hasCleanup || hasAbortCheck || hasEpochCheck, label, {
+    kind: "async-race",
+    awaitCount: countAwaits(ctx.ts, body),
+    hasCleanup,
+    hasAbortCheck,
+    hasEpochCheck,
+  })
 }
 
 const isHookSym = (sym: string | undefined): sym is string => sym !== undefined && HOOKS.has(sym)
@@ -345,6 +216,7 @@ const lateHookAt = (ctx: VueCtx, n: TsNode, awaitEnd: number): string | undefine
 const checkLateHooks = (ctx: VueCtx, root: TsNode, label: string): void => {
   const awaitEnd = firstAwaitEnd(ctx.ts, root)
   if (awaitEnd === undefined) return
+  const branches = collectVueAsyncBranches(ctx.ts, ctx.sf, root, label, (n, after) => countNodeReadsAndHooks(ctx, n, after))
   walkLocal(ctx.ts, root, (n) => {
     const sym = lateHookAt(ctx, n, awaitEnd)
     if (sym !== undefined)
@@ -355,7 +227,8 @@ const checkLateHooks = (ctx: VueCtx, root: TsNode, label: string): void => {
         sym,
         false,
         `Lifecycle hook "${sym}" called after await in ${label}. Register it synchronously before await.`,
-        `Post-await call to "${sym}" executes in AfterAwait phase (lateHooks == 1).`
+        `Post-await call to "${sym}()" runs with no active Vue component instance, so the lifecycle hook is ignored.`,
+        { kind: "async-boundary", branches }
       )
   })
 }
@@ -371,9 +244,9 @@ const isGuarded = (ts: TsModule, n: TsNode, stop: TsNode): boolean => {
 }
 
 const refNameAt = (ctx: VueCtx, n: TsNode): string | undefined => {
+  if (isVueWriteTargetIdent(ctx.ts, n, isAccess, isUnaryNode, isStepUnary, MUT_METHODS)) return undefined
   const read = reactiveRead(ctx, n)
-  if (read !== undefined) return read
-  return ctx.ts.isIdentifier(n) && isAnyStateVar(ctx, n.text) ? n.text : undefined
+  return read ?? (ctx.ts.isIdentifier(n) && isAnyStateVar(ctx, n.text) ? n.text : undefined)
 }
 const collectRefs = (ctx: VueCtx, root: TsNode): Set<string> => {
   const out = new Set<string>()
@@ -430,7 +303,7 @@ const inspectComputedCall = (ctx: VueCtx, call: CallNode): void =>
     call,
     isFn,
     (root) => collectWrites(ctx, root),
-    (r, n, s, ok, m, ce) => pushOb(ctx, r, n, s, ok, m, ce)
+    (r, n, s, ok, m, ce, sym) => pushOb(ctx, r, n, s, ok, m, ce, sym)
   )
 
 const checkCycles = (ctx: VueCtx): void => checkVueWatcherCycles(ctx.watchers, ctx.obs, ctx.file)

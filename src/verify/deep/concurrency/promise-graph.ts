@@ -1,7 +1,10 @@
 // Bounded 2-invocation DPOR async race verifier over extracted async CFGs and inter-procedural AbortSignal call graphs.
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
+import { lineOf, parseSourceFile } from "../../ast-utils"
 import { loadTypeScript } from "../../hir"
 import {
+  refinePromiseGraphWithSmt,
+  refineSignalDropWithSmt,
   runAbortDpor,
   runFinallyDpor,
   runSignalDpor,
@@ -11,6 +14,7 @@ import {
   type PromiseGraphFindingCode,
   type SignalDropSite,
 } from "./promise-graph-dpor"
+import type { ConcurrencySmtOptions } from "./interleaving-z3"
 
 export type { PromiseGraphFinding, PromiseGraphFindingCode }
 
@@ -18,7 +22,7 @@ type TsModule = typeof import("typescript")
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
 
-export interface PromiseGraphOptions {
+export interface PromiseGraphOptions extends ConcurrencySmtOptions {
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
 }
@@ -56,49 +60,24 @@ interface HelperSummary {
   readonly helperCalls: readonly CallEdge[]
 }
 
-const lineOf = (sf: TsSourceFile, n: TsNode): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
 const isAsyncNode = (ts: TsModule, n: TsNode): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
 const isLoadingSetter = (name: string): boolean => /^set(?:Is)?(?:Loading|Fetching|Busy|Pending|Searching)$/.test(name)
 const isErrorSetter = (name: string): boolean => /^set(?:Err|Error|Failure|ErrorMsg|ErrorMessage)$/.test(name)
 const isDirectFetchName = (name: string): boolean => name === "fetch" || name === "window.fetch" || /\baxios\.\w+$/.test(name)
 const hasEpochGuardText = (text: string): boolean =>
-  /\b(reqId|requestId|epoch|seq|version|callId|gen|generation|latestReq|currentId|token)\b/i.test(text) && /!==|===|!=|==|<|>/.test(text)
+  (/\b(reqId|requestId|epoch|seq|version|callId|gen|generation|latestReq|currentId|token)\b/i.test(text) || /\b\w*Ref\.current\b/.test(text)) && /!==|===|!=|==|<|>/.test(text)
 const hasAbortFlagText = (text: string): boolean =>
   /\b(?:signal|controller|ac|abortController)(?:\.signal)?\??\.aborted\b|\bcancelled\b|\bcanceled\b|\bif\s*\(\s*!\s*(?:current|isCurrent|isActive|isMounted|mounted|alive)\s*\(\s*\)\s*\)\s*return\b|\bif\s*\(\s*(?:closed|disposed|unmounted|stale)\s*\)\s*return\b/.test(
     text
   )
 
-const NON_STATE_SETTER_NAMES = new Set([
-  "setTimeout",
-  "setInterval",
-  "setImmediate",
-  "setStringAsync",
-  "setItem",
-  "setItemAsync",
-  "setAttribute",
-  "setAttributeNS",
-  "setHeader",
-  "setHeaders",
-  "setProperty",
-  "setSelectionRange",
-  "setCookie",
-  "setPrototypeOf",
-  "setViewport",
-  "setPosition",
-  "setRemoteDescription",
-  "setLocalDescription",
-  "setTime",
-  "setDate",
-  "setFullYear",
-  "setMonth",
-  "setHours",
-  "setMinutes",
-  "setSeconds",
-  "setMilliseconds",
-  "setPlaybackRate",
-  "setVolume",
-])
-const NON_STATE_SETTER_RE = /Async$|^set(?:Item|Attribute|Header|Property|SelectionRange|Uint|Int|Float|Big|UTC)/
+const NON_STATE_SETTER_NAMES = new Set(
+  "setTimeout setInterval setImmediate setStringAsync setItem setItemAsync setAttribute setAttributeNS setHeader setHeaders setProperty setSelectionRange setCookie setPrototypeOf setViewport setPosition setRemoteDescription setLocalDescription setTime setDate setFullYear setMonth setHours setMinutes setSeconds setMilliseconds setPlaybackRate setVolume".split(
+    " "
+  )
+)
+const NON_STATE_SETTER_RE =
+  /Async$|^set(?:Item|Attribute|Header|Property|SelectionRange|Uint|Int|Float|Big|UTC|LoggedInUserId|UserId|UserProperties|SuperProperties|Tag|Tags|Context|Extra|Level|Fingerprint|Breadcrumb|Analytics|Telemetry|Sentry|Posthog)/
 const GUARD_REF_RE = /^(?:reqId|requestId|epoch|seq|inFlight|pending|active|mounted|unmounted|cancel|abort|controller|timer|timeout|submitting|loading|busy|lock|closed)/i
 const HOOK_SETTER_CALLEES = new Set(["useState", "useReducer", "React.useState", "React.useReducer"])
 
@@ -203,7 +182,8 @@ const isExcludedSetter = (name: string): boolean => isNonStateSetterName(name) |
 
 const matchIdentifierSetterCall = (name: string, bindings: ModuleBindings): string | undefined => {
   if (isExcludedSetter(name)) return undefined
-  return bindings.hookSetters.has(name) || isCandidateFreeSetter(name, bindings) ? name : undefined
+  if (bindings.hookSetters.has(name)) return name
+  return bindings.hookSetters.size === 0 && isCandidateFreeSetter(name, bindings) ? name : undefined
 }
 
 const matchStateWriteCall = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression, bindings: ModuleBindings): string | undefined => {
@@ -302,9 +282,19 @@ const traceHelperSignalDrop = (name: string, helpers: ReadonlyMap<string, Helper
   return undefined
 }
 
+const collectSignalVars = (ts: TsModule, sf: TsSourceFile, scope: TsNode, sigNames: ReadonlySet<string>): Set<string> => {
+  const vars = new Set<string>(sigNames)
+  const walk = (n: TsNode): void => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && argMatchesSignal(n.initializer.getText(sf), vars)) vars.add(n.name.text)
+    ts.forEachChild(n, walk)
+  }
+  walk(scope)
+  return vars
+}
+
 const collectSignalDrops = (ts: TsModule, sf: TsSourceFile, body: TsNode, controllers: readonly string[], helpers: ReadonlyMap<string, HelperSummary>): SignalDropSite[] => {
   if (controllers.length === 0) return []
-  const sigNames = new Set(controllers.map((c) => `${c}.signal`))
+  const sigNames = collectSignalVars(ts, sf, body, new Set(controllers.map((c) => `${c}.signal`)))
   const drops: SignalDropSite[] = []
   const walk = (n: TsNode): void => {
     if (ts.isCallExpression(n)) {
@@ -434,37 +424,50 @@ export const verifyPromiseGraph = async (source: string, opts: PromiseGraphOptio
     }
   }
   const fileName = opts.fileName ?? "async.tsx"
-  const sf = opts.sourceFile ?? ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2024, true, fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const helpers = collectHelpers(ts, sf)
   const bindings = collectModuleBindings(ts, sf)
   const modText = sf.getFullText()
   const moduleHasAbort = /\bnew\s+AbortController\s*\(|\buseRef\s*<\s*AbortController/.test(modText) && /\babort\s*\(/.test(modText)
   const findings: PromiseGraphFinding[] = []
+  const smtReceipts: EngineReceipt[] = []
   const reportedSig = new Set<number>()
   let explored = 0
+  let usedSmt = false
+  const fns: import("typescript").FunctionLikeDeclarationBase[] = []
   const isFn = (n: TsNode): n is import("typescript").FunctionLikeDeclarationBase =>
     ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)
   const visit = (n: TsNode): void => {
-    if (isFn(n) && isAsyncNode(ts, n) && n.body) {
-      const f = extractAsyncFacts(ts, sf, n.body, moduleHasAbort, helpers, bindings)
-      for (const r of [runStaleDpor(f), runFinallyDpor(f), runAbortDpor(f)]) {
-        explored += r.explored
-        if (r.finding) findings.push(r.finding)
-      }
-      for (const drop of f.signalDrops) {
-        if (reportedSig.has(drop.line)) continue
-        reportedSig.add(drop.line)
-        const sr = runSignalDpor(drop)
-        explored += sr.explored
-        if (sr.finding) findings.push(sr.finding)
-      }
-    }
+    if (isFn(n) && isAsyncNode(ts, n) && n.body) fns.push(n)
     ts.forEachChild(n, visit)
   }
   visit(sf)
+  for (const fn of fns) {
+    if (!fn.body) continue
+    const f = extractAsyncFacts(ts, sf, fn.body, moduleHasAbort, helpers, bindings)
+    const fnFindings: PromiseGraphFinding[] = []
+    for (const r of [runStaleDpor(f), runFinallyDpor(f), runAbortDpor(f)]) {
+      explored += r.explored
+      if (r.finding) fnFindings.push(r.finding)
+    }
+    const smtRes = await refinePromiseGraphWithSmt(f, fnFindings, opts)
+    usedSmt ||= smtRes.usedSmt
+    smtReceipts.push(...smtRes.receipts)
+    findings.push(...smtRes.findings)
+    for (const drop of f.signalDrops) {
+      if (reportedSig.has(drop.line)) continue
+      reportedSig.add(drop.line)
+      const sr = runSignalDpor(drop)
+      explored += sr.explored
+      const refined = await refineSignalDropWithSmt(drop, sr.finding, opts)
+      usedSmt ||= refined.usedSmt
+      if (refined.finding) findings.push(refined.finding)
+    }
+  }
   const ok = findings.every((f) => f.severity !== "error")
-  const receipts: EngineReceipt[] =
-    ok && explored > 0
+  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "bounded-model-checked"
+  const mcReceipts: EngineReceipt[] =
+    ok && explored > 0 && smtReceipts.length === 0
       ? [
           mintEngineReceipt({
             ruleId: "screenproof/promise-graph",
@@ -475,5 +478,5 @@ export const verifyPromiseGraph = async (source: string, opts: PromiseGraphOptio
           }),
         ]
       : []
-  return { ok, proofLevel: "bounded-model-checked", exploredInterleavings: explored, findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  return { ok, proofLevel, exploredInterleavings: explored, findings, receipts: [...smtReceipts, ...mcReceipts], trustBoundary: TRUST_BOUNDARY }
 }

@@ -4,7 +4,6 @@ import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt
 import { verifyAgentUiSource } from "./agent-ui/index"
 import { getCachedAst, isCodeRel, isTsxRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import type { VcCache } from "./cache"
-import { proveUiMachineSource } from "./core"
 import { verifyCrossOrigin } from "./cross-origin/index"
 import {
   AGENT_UI_CUE_RE,
@@ -15,17 +14,14 @@ import {
   hasRenderCostCue,
   hasSanitizerCue,
   hasSignalApi,
-  isLensMigrationSource,
   OCAP_CUE_RE,
   REACT_CODE_TO_RULE,
   TAINT_CUE_RE,
 } from "./formal-cues"
-import { isUiMachineSource } from "./harness"
 import { hasSsrCues, verifyHydration } from "./hydration/index"
-import { runFormalTsContractAndAutoPasses } from "./formal-ts-pass"
-import { verifyStorageLensMigration } from "./lens/index"
+import { runFormalMachineAndLensPasses } from "./formal-machine-pass"
+import { mapSeverity, runFormalTsContractAndAutoPasses, shouldIncludeFile, stripLoc } from "./formal-ts-pass"
 import { verifyOcapConfinement } from "./ocap/index"
-import { PoolAbortedError, runPool } from "./pool"
 import { verifyProtoClobber } from "./proto-clobber/index"
 import { verifyReactComponent } from "./react/index"
 import { verifyRenderCostSource } from "./render-cost/index"
@@ -48,6 +44,7 @@ export interface FormalAuditOptions {
   readonly skipSmt?: boolean
   /** Skip only Bayleaf UI machine proving (step 11) while keeping SMT checks in other verifiers active. */
   readonly skipProve?: boolean
+  readonly timeoutMs?: number
   readonly seeds?: readonly number[]
   readonly checkMutations?: boolean
   readonly allowedOrigins?: readonly string[]
@@ -60,19 +57,12 @@ export interface FormalAuditOptions {
   readonly passMode?: "all" | "per-file" | "global"
 }
 
-const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
-
 const isReactNativeSource = (code: string): boolean => /from\s+["'](?:react-native|expo(?:\/|-))/.test(code)
 
 const isSsrHydrationCandidate = (code: string, projectHasSsr: boolean): boolean => (hasSsrCues(code) ? true : projectHasSsr && !isReactNativeSource(code))
 
-const SEV_MAP: Readonly<Record<string, "error" | "warning" | "inconclusive">> = { warn: "warning", warning: "warning", info: "warning", inconclusive: "inconclusive" }
-const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
-  (sev !== undefined ? SEV_MAP[sev] : undefined) ?? "error"
-
 /** Run all relevant formal AST/SMT/Bayleaf verifiers from `src/verify/*` against real project files. */
 export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<FormalAuditResult> => {
-  const stripLoc = (loc: string): string => loc.replace(/:\d+(?::\d+)?$/, "")
   const { project, enabledRuleIds, onlyFiles } = opts
   const runPerFile = opts.passMode !== "global"
   const runGlobal = opts.passMode !== "per-file"
@@ -108,6 +98,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         fileName: f.path,
         sourceFile: getAst(f.path, f.code),
         skipSmt: opts.skipSmt === true,
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
         ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
       })
       reactChecked += 1
@@ -193,6 +184,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
         {
           useSmt: opts.skipSmt !== true,
           skipSmt: opts.skipSmt === true,
+          ...(opts.timeoutMs !== undefined ? { smtTimeoutMs: opts.timeoutMs } : {}),
           astCache,
           ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
         }
@@ -286,7 +278,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
     }
   }
 
-  // 7. P28 Hydration determinism (honest static-ir-proved)
+  // 7. P28 Hydration determinism (exact static-ir-proved)
   if (runPerFile && enabledRuleIds.has("core/hydration-proof")) {
     coveredRuleIds.add("core/hydration-proof")
     const projectHasSsr = project.capabilities?.ssr === true
@@ -301,6 +293,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
           flagUnknownExternalCalls: false,
           checkSsrDrift: true,
           skipSmt: opts.skipSmt === true,
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
           ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
           ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         })
@@ -399,70 +392,20 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
 
   // 11. Auto-discovered Bayleaf UI machines & bidirectional storage lenses (skipped on --profile fast)
   if (runPerFile && opts.skipSmt !== true) {
-    const machineCandidates = opts.skipProve === true ? [] : codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isUiMachineSource(f.code))
-    if (machineCandidates.length > 0) {
-      let results: readonly { readonly path: string; readonly res: Awaited<ReturnType<typeof proveUiMachineSource>> }[] = []
-      try {
-        results = await runPool(
-          machineCandidates,
-          async (f, _i, sig) => ({
-            path: f.path,
-            res: await proveUiMachineSource(f.code, {
-              fileName: f.path,
-              ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-              signal: sig,
-            }),
-          }),
-          ...(opts.signal !== undefined ? [{ signal: opts.signal }] : [{}])
-        )
-      } catch (err) {
-        if (err instanceof PoolAbortedError || opts.signal?.aborted) {
-          trustBoundary.push({ surface: "machine:pool", reason: "Proof pool aborted before completion.", mitigation: "Re-run without cancellation or raise --max-duration." })
-        } else {
-          throw err
-        }
-      }
-      for (const { path, res } of results) {
-        if (res.ok && res.level === "smt-proved" && res.receipt !== undefined) {
-          proved.push({
-            subject: path,
-            property: "UI machine invariant preservation",
-            level: "smt-proved",
-            detail: `Auto-discovered and proved (${res.backendUsed ?? "auto"}).`,
-          })
-        } else if (res.status === "refuted" || res.status === "vacuous") {
-          const cleanMsg = res.reason ?? `Proof ${res.status}.`
-          findings.push({
-            severity: "error",
-            code: "prove/refuted",
-            location: path,
-            message: cleanMsg,
-            ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
-          })
-        } else {
-          trustBoundary.push({ surface: `machine:${path}`, reason: res.reason ?? res.status, mitigation: "Keep machine in HIR subset or run screenproof fuzz." })
-        }
-      }
-    }
-
-    if (enabledRuleIds.has("core/storage-lenses")) {
-      const lensFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && isLensMigrationSource(f.code))
-      for (const f of lensFiles) {
-        const report = await verifyStorageLensMigration({ name: f.path, storageKind: "localStorage", source: f.code })
-        coveredRuleIds.add("core/storage-lenses")
-        for (const lf of report.findings) {
-          findings.push({ severity: mapSeverity(lf.severity), code: "core/storage-lenses", location: f.path, message: lf.message, level: report.proofLevel })
-        }
-        if (report.ok && report.findings.length === 0) {
-          proved.push({
-            subject: `core/storage-lenses:${f.path}`,
-            property: "Bidirectional migration round-trip",
-            level: report.proofLevel,
-            detail: `Verified via ${report.backendUsed}.`,
-          })
-        }
-      }
-    }
+    await runFormalMachineAndLensPasses({
+      codeFiles,
+      enabledRuleIds,
+      shouldIncludeFile: (rel) => shouldIncludeFile(rel, onlyFiles),
+      mapSeverity,
+      skipProve: opts.skipProve === true,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+      findings,
+      proved,
+      trustBoundary,
+      coveredRuleIds,
+    })
   }
 
   // 12–14. JSDoc contracts, native //@ ts-dafny contracts, and zero-annotation auto-proofs
@@ -475,6 +418,7 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
       ...(onlyFiles !== undefined ? { onlyFiles } : {}),
       skipSmt: opts.skipSmt === true,
       skipProve: opts.skipProve === true,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.seeds !== undefined ? { seeds: opts.seeds } : {}),
       ...(opts.checkMutations !== undefined ? { checkMutations: opts.checkMutations } : {}),
       ...(opts.cache !== undefined ? { cache: opts.cache } : {}),

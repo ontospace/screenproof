@@ -46,9 +46,11 @@ export interface ExpoAppStateAdapterOptions {
   readonly onChange?: (next: ExpoAppStateStatus, prev: ExpoAppStateStatus) => void
 }
 
+const DEFAULT_APP_STATE_MAX_HISTORY = 50
+
 /** Create a disposable AppState lifecycle adapter over a structural `ExpoAppStateLike`. */
 export const createExpoAppStateAdapter = (appState: ExpoAppStateLike, options: ExpoAppStateAdapterOptions = {}): ExpoAppStateAdapter => {
-  const maxHistory = options.maxHistory ?? 50
+  const maxHistory = options.maxHistory ?? DEFAULT_APP_STATE_MAX_HISTORY
   const now = options.now ?? (() => Date.now())
   let current: ExpoAppStateStatus = appState.currentState
   let disposed = false

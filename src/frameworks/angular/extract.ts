@@ -1,6 +1,22 @@
 // Browser-safe TypeScript AST extractor for Angular Signals, OnPush, and RxJS proof obligations.
-import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import { classifyExtendedCleanup, collectNonSignalNames, collectSignalAliases, extractAngularFlattenObligations, hasEffectConvergingGuard, isProbableSignalWrite } from "./guards"
+import { lineOf, unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import {
+  classifyExtendedCleanup,
+  collectAngularComputedBranches,
+  collectAngularSubscriptionBranches,
+  collectNonSignalNames,
+  collectSignalAliases,
+  extractAngularFlattenObligations,
+  getCalleeName,
+  getReceiverExpr,
+  hasEffectConvergingGuard,
+  isProbableSignalWrite,
+  leafIdent as rootIdentName,
+  walk,
+  type OnPushOp,
+} from "./guards"
+import { extractOnPushObligationsWithHelpers, type OnPushAstHelpers } from "./extract-onpush"
+import type { CleanupBranchSpec, RxFlattenOp } from "../../verify/symbolic-reactive"
 
 export type AngularRuleId =
   | "angular/subscription-lifecycle-leak"
@@ -22,6 +38,10 @@ export interface AngularObligation {
   readonly counterexample?: string
   readonly strategy?: string
   readonly signalName?: string
+  readonly flattenOp?: RxFlattenOp
+  readonly branches?: readonly { readonly label: string; readonly reads: number; readonly writes: number }[]
+  readonly cleanupBranches?: readonly CleanupBranchSpec[]
+  readonly onPushOps?: readonly OnPushOp[]
 }
 export interface AngularExtractionResult {
   readonly hasAngularImport: boolean
@@ -33,23 +53,12 @@ interface EffectAccess {
   readonly trackedWrites: ReadonlySet<string>
   readonly protectedWrites: ReadonlySet<string>
 }
-interface MutationHit {
-  readonly field: string
-  readonly line: number
-  readonly op: string
-}
 
 const ANGULAR_COMPONENT_DECORATORS = new Set(["Component", "Directive", "Injectable"])
-const ARRAY_MUTATORS = new Set(["push", "pop", "splice", "shift", "unshift", "sort", "reverse"])
 const SIGNAL_WRITERS = new Set(["set", "update", "mutate"])
 
 /** Fast substring cue checking whether source imports Angular (`@angular/core` or `@angular/`). */
 export const hasAngularImportCue = (code: string): boolean => code.includes("@angular/core") || code.includes("@angular/")
-
-const walk = (ts: TsModule, node: TsNode, visit: (n: TsNode) => void): void => {
-  visit(node)
-  ts.forEachChild(node, (child) => walk(ts, child, visit))
-}
 
 const collectCalls = (ts: TsModule, root: TsNode): readonly import("typescript").CallExpression[] => {
   const out: import("typescript").CallExpression[] = []
@@ -57,23 +66,6 @@ const collectCalls = (ts: TsModule, root: TsNode): readonly import("typescript")
     if (ts.isCallExpression(n)) out.push(n)
   })
   return out
-}
-
-const getCalleeName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
-  const expr = unwrapExpr(ts, call.expression)
-  if (ts.isIdentifier(expr)) return expr.text
-  return ts.isPropertyAccessExpression(expr) ? expr.name.text : undefined
-}
-
-const getReceiverExpr = (ts: TsModule, call: import("typescript").CallExpression): TsExpression | undefined => {
-  const expr = unwrapExpr(ts, call.expression)
-  return ts.isPropertyAccessExpression(expr) ? unwrapExpr(ts, expr.expression) : undefined
-}
-
-const rootIdentName = (ts: TsModule, expr: TsExpression): string | undefined => {
-  const cur = unwrapExpr(ts, expr)
-  if (ts.isIdentifier(cur)) return cur.text
-  return ts.isPropertyAccessExpression(cur) ? cur.name.text : undefined
 }
 
 const receiverName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
@@ -144,7 +136,7 @@ const classifySubscription = (
   return hasDestroyRefCleanup(clsText, assigned) ? "destroyRef" : undefined
 }
 
-const makeSubscriptionObligation = (file: string, line: number, symbol: string, strategy: string | undefined): AngularObligation =>
+const makeSubscriptionObligation = (file: string, line: number, symbol: string, strategy: string | undefined, cleanupBranches: readonly CleanupBranchSpec[]): AngularObligation =>
   strategy !== undefined
     ? {
         ruleId: "angular/subscription-lifecycle-leak",
@@ -154,6 +146,7 @@ const makeSubscriptionObligation = (file: string, line: number, symbol: string, 
         symbol,
         safe: true,
         strategy,
+        cleanupBranches,
         detail: `Subscription in ${symbol} cleans up via ${strategy}.`,
       }
     : {
@@ -163,6 +156,7 @@ const makeSubscriptionObligation = (file: string, line: number, symbol: string, 
         line,
         symbol,
         safe: false,
+        cleanupBranches,
         detail: `Subscription in ${symbol} lacks takeUntilDestroyed(), takeUntil(destroy$), DestroyRef.onDestroy, or ngOnDestroy unsubscribe().`,
         counterexample: `Mount ${symbol} -> subscribe() opens live listener -> destroy ${symbol} -> observer keeps firing on destroyed instance.`,
       }
@@ -174,7 +168,11 @@ const extractSubscriptionObligations = (ts: TsModule, sf: TsSourceFile, cls: imp
   const symbol = classNameOf(cls)
   return collectCalls(ts, cls)
     .filter((call) => getCalleeName(ts, call) === "subscribe")
-    .map((call) => makeSubscriptionObligation(file, lineOf(sf, call), symbol, classifySubscription(ts, sf, cls, call, unsubTargets, clsText)))
+    .map((call) => {
+      const strategy = classifySubscription(ts, sf, cls, call, unsubTargets, clsText)
+      const cleanupBranches = collectAngularSubscriptionBranches(ts, sf, call, strategy !== undefined, strategy)
+      return makeSubscriptionObligation(file, lineOf(sf, call), symbol, strategy, cleanupBranches)
+    })
 }
 
 const findFirstSignalWrite = (
@@ -226,7 +224,9 @@ const toComputedObligation = (
   nonSignalNames: ReadonlySet<string>
 ): AngularObligation | undefined => {
   const arg = call.arguments[0]
-  return arg === undefined ? undefined : makeComputedObligation(ts, sf, call, findFirstSignalWrite(ts, arg, nonSignalNames), file)
+  if (arg === undefined) return undefined
+  const ob = makeComputedObligation(ts, sf, call, findFirstSignalWrite(ts, arg, nonSignalNames), file)
+  return { ...ob, branches: collectAngularComputedBranches(ts, sf, arg, nonSignalNames, collectCalls, SIGNAL_WRITERS) }
 }
 
 const extractComputedObligations = (ts: TsModule, sf: TsSourceFile, file: string, nonSignalNames: ReadonlySet<string>): readonly AngularObligation[] =>
@@ -337,118 +337,19 @@ const extractEffectObligations = (ts: TsModule, sf: TsSourceFile, file: string, 
   return accesses.map((eff) => toEffectObligation(file, eff, findSccPeers(accesses, eff)))
 }
 
-const isReactiveFieldText = (txt: string): boolean => txt.includes("@Input") || /\b(?:input|signal)\s*[<(.]/.test(txt)
-
-const collectOnPushFields = (ts: TsModule, cls: import("typescript").ClassDeclaration): ReadonlySet<string> => {
-  const names = cls.members
-    .filter((m): m is import("typescript").PropertyDeclaration => ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name))
-    .filter((m) => isReactiveFieldText(m.getText()))
-    .map((m) => (m.name as import("typescript").Identifier).text)
-  return new Set(names)
+const ONPUSH_AST_HELPERS: OnPushAstHelpers = {
+  walk,
+  collectCalls,
+  getCalleeName,
+  getReceiverExpr,
+  rootIdentName,
+  isEqualsAssign,
+  classNameOf,
+  isOnPushComponent,
 }
 
-const targetFromMutationExpr = (ts: TsModule, expr: TsExpression, fields: ReadonlySet<string>): string | undefined => {
-  const cur = unwrapExpr(ts, expr)
-  const name = ts.isCallExpression(cur) ? rootIdentName(ts, cur.expression) : rootIdentName(ts, cur)
-  return name !== undefined && fields.has(name) ? name : undefined
-}
-
-const MUTATE_IN_UPDATE_RE = /\.update\s*\(\s*(?:\([^)]*\)|\w+)\s*=>\s*\{[^}]*\.(?:push|pop|splice|shift|unshift|sort|reverse)\s*\(/
-
-const isArrayMutatorCall = (ts: TsModule, call: import("typescript").CallExpression): boolean => ARRAY_MUTATORS.has(getCalleeName(ts, call) ?? "")
-const mutTarget = (ts: TsModule, call: import("typescript").CallExpression, fields: ReadonlySet<string>, fallback: boolean): string | undefined =>
-  receiverTarget(ts, call, fields) ?? (fallback ? ([...fields][0] ?? "signal") : undefined)
-const receiverTarget = (ts: TsModule, call: import("typescript").CallExpression, fields: ReadonlySet<string>): string | undefined => {
-  const recv = getReceiverExpr(ts, call)
-  return recv !== undefined ? targetFromMutationExpr(ts, recv, fields) : undefined
-}
-const toMutatingArrayHit = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression, fields: ReadonlySet<string>, fb: boolean): MutationHit | undefined => {
-  const field = mutTarget(ts, call, fields, fb)
-  return field !== undefined ? { field, line: lineOf(sf, call), op: `.${getCalleeName(ts, call) ?? ""}()` } : undefined
-}
-const mutatingArrayHit = (ts: TsModule, sf: TsSourceFile, method: TsNode, fields: ReadonlySet<string>): MutationHit | undefined => {
-  const fb = MUTATE_IN_UPDATE_RE.test(method.getText(sf))
-  return collectCalls(ts, method)
-    .filter((c) => isArrayMutatorCall(ts, c))
-    .map((c) => toMutatingArrayHit(ts, sf, c, fields, fb))
-    .find((h) => h !== undefined)
-}
-
-const assignmentBaseOf = (ts: TsModule, lhs: TsExpression): TsExpression | undefined => {
-  const unwrapped = unwrapExpr(ts, lhs)
-  return ts.isPropertyAccessExpression(unwrapped) || ts.isElementAccessExpression(unwrapped) ? unwrapped.expression : undefined
-}
-
-const toFieldAssignHit = (ts: TsModule, sf: TsSourceFile, n: TsNode, fields: ReadonlySet<string>): MutationHit | undefined => {
-  if (!isEqualsAssign(ts, n)) return undefined
-  const base = assignmentBaseOf(ts, n.left)
-  const field = base !== undefined ? targetFromMutationExpr(ts, base, fields) : undefined
-  return field !== undefined ? { field, line: lineOf(sf, n), op: "property assignment" } : undefined
-}
-
-const fieldAssignHit = (ts: TsModule, sf: TsSourceFile, method: TsNode, fields: ReadonlySet<string>): MutationHit | undefined => {
-  let hit: MutationHit | undefined
-  walk(ts, method, (n) => {
-    if (hit === undefined) hit = toFieldAssignHit(ts, sf, n, fields)
-  })
-  return hit
-}
-
-const findInPlaceMutation = (ts: TsModule, sf: TsSourceFile, method: TsNode, fields: ReadonlySet<string>): MutationHit | undefined =>
-  mutatingArrayHit(ts, sf, method, fields) ?? fieldAssignHit(ts, sf, method, fields)
-
-const replacesReference = (methodText: string, field: string): boolean =>
-  new RegExp(`(?:${field}\\.set\\s*\\(\\s*[\\[{]|${field}\\s*=\\s*[\\[{]|${field}\\.update\\s*\\([^=]*=>\\s*(?:\\[|\\(\\s*\\{))`).test(methodText)
-
-const toOnPushObligation = (
-  sf: TsSourceFile,
-  member: import("typescript").ClassElement,
-  file: string,
-  symbol: string,
-  fields: ReadonlySet<string>,
-  ts: TsModule
-): AngularObligation | undefined => {
-  const mText = member.getText(sf)
-  const mut = findInPlaceMutation(ts, sf, member, fields)
-  if (mut !== undefined && !replacesReference(mText, mut.field)) {
-    return {
-      ruleId: "angular/onpush-inplace-mutation-bailout",
-      kind: "onpush",
-      file,
-      line: mut.line,
-      symbol,
-      signalName: mut.field,
-      safe: false,
-      detail: `OnPush component ${symbol} mutates "${mut.field}" in place (${mut.op}) without assigning a new reference.`,
-      counterexample: `prevRef === nextRef after ${mut.field} ${mut.op} -> OnPush skips view check -> stale UI rendered.`,
-    }
-  }
-  const updatedField = [...fields].find((f) => replacesReference(mText, f))
-  return updatedField !== undefined
-    ? {
-        ruleId: "angular/onpush-inplace-mutation-bailout",
-        kind: "onpush",
-        file,
-        line: lineOf(sf, member),
-        symbol,
-        signalName: updatedField,
-        strategy: "new-ref",
-        safe: true,
-        detail: `OnPush component ${symbol} updates "${updatedField}" with a new reference.`,
-      }
-    : undefined
-}
-
-const extractOnPushObligations = (ts: TsModule, sf: TsSourceFile, cls: import("typescript").ClassDeclaration, file: string): readonly AngularObligation[] => {
-  if (!isOnPushComponent(ts, cls)) return []
-  const fields = collectOnPushFields(ts, cls)
-  if (fields.size === 0) return []
-  const symbol = classNameOf(cls)
-  return cls.members
-    .filter((m) => ts.isMethodDeclaration(m))
-    .map((m) => toOnPushObligation(sf, m, file, symbol, fields, ts))
-    .filter((ob): ob is AngularObligation => ob !== undefined)
-}
+const extractOnPushObligations = (ts: TsModule, sf: TsSourceFile, cls: import("typescript").ClassDeclaration, file: string): readonly AngularObligation[] =>
+  extractOnPushObligationsWithHelpers(ts, sf, cls, file, ONPUSH_AST_HELPERS)
 
 const extractFlattenObligations = (ts: TsModule, sf: TsSourceFile, file: string): readonly AngularObligation[] =>
   extractAngularFlattenObligations(ts, sf, file, collectCalls(ts, sf), getCalleeName, lineOf)

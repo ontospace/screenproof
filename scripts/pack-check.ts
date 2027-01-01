@@ -167,8 +167,16 @@ const verifyCli = (consumer: string): void => {
 
   const rulesRaw = execOrThrow("node", [binPath, "rules", "--profile", "all", "--json"], consumer)
   const rulesParsed = JSON.parse(rulesRaw) as { readonly count: number; readonly rules: readonly unknown[] }
-  if (rulesParsed.count < 150 || rulesParsed.rules.length !== rulesParsed.count) {
-    throw new Error(`CLI rules --profile all --json expected >= 150 matching rules, got count=${rulesParsed.count}, len=${rulesParsed.rules.length}`)
+  if (rulesParsed.count < 257 || rulesParsed.rules.length !== rulesParsed.count) {
+    throw new Error(`CLI rules --profile all --json expected >= 257 matching rules, got count=${rulesParsed.count}, len=${rulesParsed.rules.length}`)
+  }
+
+  for (const ruleId of ["prisma/tx-client-escape", "http/ssrf-url-bypass", "db/toctou-double-spend", "svelte/effect-state-cycle"]) {
+    const explainRaw = execOrThrow("node", [binPath, "explain", ruleId, "--json"], consumer)
+    const explained = JSON.parse(explainRaw) as { readonly id?: string }
+    if (explained.id !== ruleId) {
+      throw new Error(`CLI explain ${ruleId} --json returned unexpected payload: ${explainRaw}`)
+    }
   }
 
   const skillOut = execOrThrow("node", [binPath, "skill"], consumer)
@@ -319,7 +327,7 @@ const main = (): void => {
       verifyOxlintJsPlugin(consumer)
 
       process.stdout.write(
-        `pack:check PASS (${tgz}): ${CODE_SUBPATHS.length} code + ${METADATA_SUBPATHS.length} metadata exports resolved in Bun/Node, NodeNext+Bundler types OK, CLI (50 rules, skill, --no-config check) OK, oxlint jsPlugins OK.\n`
+        `pack:check PASS (${tgz}): ${CODE_SUBPATHS.length} code + ${METADATA_SUBPATHS.length} metadata exports resolved in Bun/Node, NodeNext+Bundler types OK, CLI (257+ rules, explain, skill, --no-config check) OK, oxlint jsPlugins OK.\n`
       )
     } finally {
       rmSync(consumer, { recursive: true, force: true })

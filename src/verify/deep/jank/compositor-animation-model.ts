@@ -131,6 +131,7 @@ export const buildCompositorSmtQuery = (m: CompositorMetrics): string => {
 
 export const attachSmtWitness = (findings: CompositorFinding[], witness: string): CompositorFinding[] =>
   findings.map((f) => {
-    const isBudget = f.code === "layout-triggering-animation" || f.code === "gpu-layer-explosion"
+    // Only GPU layer budget claims are Z3-derived; CSS property table lookups stay static-ir-proved.
+    const isBudget = f.code === "gpu-layer-explosion"
     return isBudget ? { ...f, level: "smt-proved", witness } : f
   })

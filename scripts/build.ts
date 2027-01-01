@@ -1,4 +1,4 @@
-// Bundle all 12 code subpaths plus CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
+// Bundle all 14 exported code subpaths plus shard-worker and CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
@@ -37,6 +37,7 @@ const ENTRIES: readonly BuildItem[] = [
 
 const EXTERNAL_SPECS = [
   "@ontoapp/bayleaf",
+  "@ontoapp/bayleaf/*",
   "@ontoapp/screenproof",
   "@ontoapp/screenproof/*",
   "typescript",

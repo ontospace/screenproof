@@ -6,6 +6,45 @@ interface Tok {
   readonly text: string
 }
 
+const unescapeChar = (src: string, idx: number): { readonly ch: string; readonly nextIdx: number } => {
+  const esc = src[idx]!
+  switch (esc) {
+    case "n":
+      return { ch: "\n", nextIdx: idx + 1 }
+    case "r":
+      return { ch: "\r", nextIdx: idx + 1 }
+    case "t":
+      return { ch: "\t", nextIdx: idx + 1 }
+    case "v":
+      return { ch: "\v", nextIdx: idx + 1 }
+    case "f":
+      return { ch: "\f", nextIdx: idx + 1 }
+    case "b":
+      return { ch: "\b", nextIdx: idx + 1 }
+    case "0":
+      return { ch: "\0", nextIdx: idx + 1 }
+    case "x": {
+      const hex = src.slice(idx + 1, idx + 3)
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) return { ch: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 3 }
+      return { ch: esc, nextIdx: idx + 1 }
+    }
+    case "u": {
+      if (src[idx + 1] === "{") {
+        const close = src.indexOf("}", idx + 2)
+        if (close > idx + 2) {
+          const hex = src.slice(idx + 2, close)
+          if (/^[0-9a-fA-F]+$/.test(hex)) return { ch: String.fromCodePoint(Number.parseInt(hex, 16)), nextIdx: close + 1 }
+        }
+      }
+      const hex = src.slice(idx + 1, idx + 5)
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) return { ch: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 5 }
+      return { ch: esc, nextIdx: idx + 1 }
+    }
+    default:
+      return { ch: esc, nextIdx: idx + 1 }
+  }
+}
+
 const tokenizeContract = (src: string): readonly Tok[] => {
   const tokens: Tok[] = []
   let i = 0
@@ -21,8 +60,9 @@ const tokenizeContract = (src: string): readonly Tok[] => {
       i += 1
       while (i < src.length && src[i] !== q) {
         if (src[i] === "\\" && i + 1 < src.length) {
-          s += src[i + 1]!
-          i += 2
+          const u = unescapeChar(src, i + 1)
+          s += u.ch
+          i = u.nextIdx
         } else {
           s += src[i]!
           i += 1
@@ -50,7 +90,7 @@ const tokenizeContract = (src: string): readonly Tok[] => {
       continue
     }
     const two = src.slice(i, i + 2)
-    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === "::" || two === "??") {
+    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === "::" || two === "??" || two === "**") {
       tokens.push({ kind: "op", text: two })
       i += 2
       continue
@@ -92,6 +132,7 @@ export interface ContractExprCtx {
   readonly usePrelude: (helper: string) => void
   readonly varTypes?: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown">
   readonly lowerMethod?: MethodLowerFn
+  readonly lowerMath?: (method: string, args: readonly IrExpr[], usePrelude: (helper: string) => void) => IrExpr | undefined
 }
 
 /** Parse a LemmaScript/Dafny contract expression string into an `IrExpr`. */
@@ -187,25 +228,57 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
   const parseUnary = (): IrExpr => {
     if (eatOp("!")) return { kind: "unop", op: "!", expr: parseUnary() }
     if (eatOp("-")) return { kind: "unop", op: "-", expr: parseUnary() }
-    return parsePostfix()
+    return parsePow()
+  }
+  const parsePow = (): IrExpr => {
+    const base = parsePostfix()
+    if (eatOp("**")) {
+      ctx.usePrelude("IntPow")
+      return { kind: "call", name: "IntPow", args: [base, parseUnary()] }
+    }
+    return base
+  }
+  const parseQuantType = (rawType: string): import("./types").IrType | undefined => {
+    const trimmed = rawType.trim()
+    if (trimmed === "nat" || trimmed === "int" || trimmed === "real" || trimmed === "bool" || trimmed === "string") {
+      return { kind: "prim", name: trimmed }
+    }
+    return undefined
   }
   const parseQuant = (q: "forall" | "exists"): IrExpr => {
     if (eatOp("(")) {
-      const vars: { name: string }[] = []
+      const vars: { name: string; type?: import("./types").IrType }[] = []
       while (peek().kind === "id") {
-        const isLastOrNextComma = toks[pos + 1]?.kind === "op" && toks[pos + 1]?.text === ","
-        vars.push({ name: next().text })
-        if (!isLastOrNextComma) break
-        eatOp(",")
-        if (peek().kind !== "id" || toks[pos + 1]?.text !== ",") break
+        const nextTok = toks[pos + 1]
+        const isQuantVar = nextTok?.kind === "op" && (nextTok.text === "," || nextTok.text === ":")
+        if (!isQuantVar) break
+        const name = next().text
+        let type: import("./types").IrType | undefined
+        if (eatOp(":")) {
+          const typeParts: string[] = []
+          while (peek().kind !== "eof" && !(peek().kind === "op" && (peek().text === "," || peek().text === "::" || peek().text === ")"))) typeParts.push(next().text)
+          type = parseQuantType(typeParts.join(""))
+        }
+        vars.push(type !== undefined ? { name, type } : { name })
+        if (eatOp("::")) break
+        if (!eatOp(",")) break
+        const look = toks[pos + 1]
+        if (!(peek().kind === "id" && look?.kind === "op" && (look.text === ":" || look.text === ","))) break
       }
       const body = parseIff()
       eatOp(")")
       return { kind: "quant", quantifier: q, vars: vars.length > 0 ? vars : [{ name: "k" }], body }
     }
-    const vars: { name: string }[] = []
+    const vars: { name: string; type?: import("./types").IrType }[] = []
     while (peek().kind === "id") {
-      vars.push({ name: next().text })
+      const name = next().text
+      let type: import("./types").IrType | undefined
+      if (eatOp(":")) {
+        const typeParts: string[] = []
+        while (peek().kind !== "eof" && !(peek().kind === "op" && (peek().text === "," || peek().text === "::"))) typeParts.push(next().text)
+        type = parseQuantType(typeParts.join(""))
+      }
+      vars.push(type !== undefined ? { name, type } : { name })
       if (!eatOp(",")) break
     }
     eatOp("::")
@@ -248,6 +321,17 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       }
       return { kind: "seq", elems }
     }
+    if (tok.kind === "op" && tok.text === "{") {
+      next()
+      const elems: IrExpr[] = []
+      if (!eatOp("}")) {
+        do {
+          elems.push(parseIff())
+        } while (eatOp(","))
+        eatOp("}")
+      }
+      return { kind: "set", elems }
+    }
     if (tok.kind === "op" && tok.text === "|") {
       next()
       const inner = parseIff()
@@ -259,7 +343,8 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       if (tok.text === "\\result") return { kind: "result" }
       if (tok.text === "true") return { kind: "bool", value: true }
       if (tok.text === "false") return { kind: "bool", value: false }
-      if (tok.text === "null") return { kind: "null" }
+      if (tok.text === "null") return { kind: "null", isUndefined: false }
+      if (tok.text === "undefined") return { kind: "null", isUndefined: true }
       if (tok.text === "forall" || tok.text === "exists") return parseQuant(tok.text)
       if (tok.text === "old" && eatOp("(")) {
         const inner = parseIff()
@@ -279,8 +364,25 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
         const prop = next().text
         if (eatOp("(")) {
           const args = parseArgs()
+          const mathLowered = expr.kind === "var" && expr.name === "Math" ? ctx.lowerMath?.(prop, args, ctx.usePrelude) : undefined
+          if (mathLowered !== undefined) {
+            expr = mathLowered
+            continue
+          }
           const lowered = ctx.lowerMethod?.(expr, prop, args, ctx.usePrelude, ctx.varTypes)
-          expr = lowered ?? { kind: "call", name: prop, args: [expr, ...args] }
+          if (lowered !== undefined) {
+            expr = lowered
+          } else if (expr.kind === "var" && expr.name === "Number" && prop === "isSafeInteger" && args.length === 1) {
+            const arg = args[0]!
+            expr = {
+              kind: "binop",
+              op: "&&",
+              left: { kind: "binop", op: "<=", left: { kind: "int", value: -9007199254740991 }, right: arg },
+              right: { kind: "binop", op: "<=", left: arg, right: { kind: "int", value: 9007199254740991 } },
+            }
+          } else {
+            expr = { kind: "call", name: prop, args: [expr, ...args] }
+          }
         } else if (prop === "length" || prop === "size") {
           expr = { kind: "len", target: expr }
         } else {

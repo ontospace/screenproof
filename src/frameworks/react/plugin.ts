@@ -1,5 +1,7 @@
 // Built-in React framework plugin wrapping all 5 React Dafny kernels and deep React tree verification.
 import type { ReceiptFinding } from "../../receipt"
+import { optCounterexample } from "../compose-helpers"
+import { inScope } from "../plugin-helpers"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
 
 const REACT_TREE_CUE_RE =
@@ -9,8 +11,6 @@ const isEnabled = (enabled: ReadonlySet<string> | undefined, prefix: string): bo
   if (enabled === undefined) return true
   return [...enabled].some((id) => id === prefix || id === `${prefix}/*` || id.startsWith(`${prefix}/`))
 }
-
-const inScope = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
 
 const hasReactCue = (ctx: FrameworkVerifyContext): boolean => isEnabled(ctx.enabledRuleIds, "deep/react") && ctx.tsxFiles.some((f) => REACT_TREE_CUE_RE.test(f.code))
 
@@ -26,7 +26,7 @@ const attachCachedSourceFile = (
 }
 
 const makeReactDeepOpts = (ctx: InternalFrameworkVerifyContext) => ({
-  timeoutMs: ctx.timeoutMs ?? 4000,
+  ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   ...(ctx.astCache !== undefined ? { astCache: ctx.astCache } : {}),
   ...(ctx.cache !== undefined ? { cache: ctx.cache } : {}),
   ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -45,7 +45,7 @@ const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
       location: `${f.file}:${f.line}`,
       message: f.message,
       level: f.level,
-      ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
+      ...optCounterexample(f.counterexample),
     }))
   return { findings, proved: rep.proved, coveredRuleIds: new Set(["deep/react"]), trustBoundary: rep.trustBoundary }
 }

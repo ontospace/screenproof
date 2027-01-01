@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
+import { buildDbBatchModule } from "../src/frameworks/db/compose"
 import { DB_RULE_IDS, extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
@@ -60,16 +61,9 @@ describe("Database & Workflows framework plugin", () => {
     const bad = [
       'import type { Pool } from "pg"',
       "async function transfer(pool: Pool) {",
-      "  const client = await pool.connect()",
-      '  await client.query("BEGIN")',
-      "  try {",
-      '    await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1")',
-      '    await client.query("COMMIT")',
-      '    await client.query("SELECT * FROM accounts WHERE id = 1")',
-      "  } catch (err) {",
-      "    console.error(err)",
-      "    throw err",
-      "  }",
+      '  const client = await pool.connect(); await client.query("BEGIN")',
+      '  try { await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1"); await client.query("COMMIT"); await client.query("SELECT * FROM accounts WHERE id = 1") }',
+      "  catch (err) { console.error(err); throw err }",
       "}",
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-tx.ts", bad).filter((o) => o.ruleId === "db/transaction-leak")
@@ -80,31 +74,39 @@ describe("Database & Workflows framework plugin", () => {
       'import type { Pool } from "pg"',
       'import { drizzle } from "drizzle-orm/node-postgres"',
       "async function transferSafe(pool: Pool) {",
-      "  const client = await pool.connect()",
-      '  await client.query("BEGIN")',
-      "  try {",
-      '    await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1")',
-      '    await client.query("COMMIT")',
-      "  } catch (err) {",
-      '    await client.query("ROLLBACK")',
-      "    throw err",
-      "  } finally {",
-      "    client.release()",
-      "  }",
+      '  const client = await pool.connect(); await client.query("BEGIN")',
+      '  try { await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1"); await client.query("COMMIT") }',
+      '  catch (err) { await client.query("ROLLBACK"); throw err } finally { client.release() }',
       "}",
-      "async function transferCallback(pool: Pool) {",
-      "  const db = drizzle(pool)",
-      "  await db.transaction(async (tx) => {",
-      '    await tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")',
-      "  })",
-      "}",
+      'async function transferCallback(pool: Pool) { const db = drizzle(pool); await db.transaction(async (tx) => { await tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1") }) }',
     ].join("\n")
     const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-tx.ts", good).filter((o) => o.ruleId === "db/transaction-leak")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("rule 2: db/toctou-double-spend flags unguarded check-then-act and allows $transaction / atomic WHERE / FOR UPDATE", () => {
+  test("emitTxTry models sequential throw points without forcing txOpen before tx-open", () => {
+    const code = [
+      'import type { Pool } from "pg"',
+      "export async function tryAroundBeginAndCommit(pool: Pool) {",
+      "  const client = await pool.connect()",
+      "  try {",
+      '    await client.query("BEGIN")',
+      '    await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1")',
+      '    await client.query("COMMIT")',
+      "  } catch (err) {",
+      "    throw err",
+      "  }",
+      "}",
+    ].join("\n")
+    const obs = extractDbObligationsFromCodeFile(ts, undefined, "try-begin.ts", code).filter((o) => o.ruleId === "db/transaction-leak")
+    expect(obs.length).toBeGreaterThanOrEqual(1)
+    const dfy = buildDbBatchModule("TrySeqCheck", obs)
+    expect(dfy).toContain("throwAt_b0: nat")
+    expect(dfy).not.toMatch(/if b0 \{\s*txOpen := true;/)
+  })
+
+  test("rule 2: db/toctou-double-spend flags bare $transaction and allows Serializable / atomic WHERE / FOR UPDATE", async () => {
     const bad = [
       'import type { PrismaClient } from "@prisma/client"',
       "async function spend(prisma: PrismaClient, id: string, amount: number) {",
@@ -115,10 +117,11 @@ describe("Database & Workflows framework plugin", () => {
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-spend.ts", bad).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(badObs.filter((o) => !o.safe).length).toBe(1)
+    expect(badObs[0]?.counterexample).toBeUndefined()
 
-    const goodTx = [
+    const bareTx = [
       'import type { PrismaClient } from "@prisma/client"',
-      "async function spendTx(prisma: PrismaClient, id: string, amount: number) {",
+      "async function spendBareTx(prisma: PrismaClient, id: string, amount: number) {",
       "  await prisma.$transaction(async (tx) => {",
       "    const acc = await tx.account.findUnique({ where: { id } })",
       "    if (!acc || acc.balance < amount) throw new Error('low')",
@@ -126,7 +129,47 @@ describe("Database & Workflows framework plugin", () => {
       "  })",
       "}",
     ].join("\n")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "good-tx-spend.ts", goodTx).filter((o) => o.ruleId === "db/toctou-double-spend" && !o.safe)).toEqual([])
+    const bareTxObs = extractDbObligationsFromCodeFile(ts, undefined, "bare-tx-spend.ts", bareTx).filter((o) => o.ruleId === "db/toctou-double-spend")
+    expect(bareTxObs.length).toBe(1)
+    expect(bareTxObs[0]?.safe).toBe(false)
+    expect(bareTxObs[0]?.guardMode).toBe("Unguarded")
+
+    const serializableTx = [
+      'import type { PrismaClient } from "@prisma/client"',
+      "async function spendSerializableTx(prisma: PrismaClient, id: string, amount: number) {",
+      "  await prisma.$transaction(async (tx) => {",
+      "    const acc = await tx.account.findUnique({ where: { id } })",
+      "    if (!acc || acc.balance < amount) throw new Error('low')",
+      "    await tx.account.update({ where: { id }, data: { balance: { decrement: amount } } })",
+      '  }, { isolationLevel: "Serializable" })',
+      "}",
+    ].join("\n")
+    const serObs = extractDbObligationsFromCodeFile(ts, undefined, "ser-tx-spend.ts", serializableTx).filter((o) => o.ruleId === "db/toctou-double-spend")
+    expect(serObs.length).toBe(1)
+    expect(serObs[0]?.safe).toBe(true)
+    expect(serObs[0]?.guardMode).toBe("SerializableTx")
+
+    const out = await dbFrameworkPlugin.verify({
+      codeFiles: [
+        { path: "bare-tx-spend.ts", code: bareTx },
+        { path: "ser-tx-spend.ts", code: serializableTx },
+      ],
+      tsxFiles: [],
+      allProjectPaths: ["bare-tx-spend.ts", "ser-tx-spend.ts"],
+      timeoutMs: 15_000,
+    })
+    const bareFinding = out.findings.find((f) => f.location.startsWith("bare-tx-spend.ts"))
+    expect(bareFinding).toBeDefined()
+    expect(bareFinding?.code).toBe("db/toctou-double-spend")
+    expect(bareFinding?.level).toBe("smt-proved")
+    expect(bareFinding?.counterexample).toContain("Solver witness (Read Committed interleaving):")
+    expect(bareFinding?.counterexample).not.toContain("Initial balance 100")
+    expect(bareFinding?.counterexample).not.toContain("A=70")
+
+    const serClaim = out.proved.find((p) => p.subject === "db/toctou-double-spend")
+    expect(serClaim).toBeDefined()
+    expect(serClaim?.level).toBe("smt-proved")
+    expect(serClaim?.detail).toContain("unsat")
 
     const goodAtomic = [
       'import type { Pool } from "pg"',
@@ -139,7 +182,93 @@ describe("Database & Workflows framework plugin", () => {
     const atomicObs = extractDbObligationsFromCodeFile(ts, undefined, "good-atomic.ts", goodAtomic).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(atomicObs.filter((o) => !o.safe)).toEqual([])
     expect(atomicObs.filter((o) => o.safe).length).toBe(1)
-  })
+  }, 45_000)
+
+  test("regression: TOCTOU resolves const tx options, rejects comment/ReadCommitted spoofing, handles arbitrary fields and 1-hop helpers, avoids non-numeric false positives", async () => {
+    const commentSpoof = `import type { PrismaClient } from "@prisma/client"
+export async function checkout(prisma: PrismaClient, id: string, amount: number) {
+  // TODO: pass { isolationLevel: "Serializable" }
+  await prisma.$transaction(async (tx) => {
+    const w = await tx.wallet.findUnique({ where: { id } })
+    if (!w || w.balance < amount) throw new Error('low')
+    await tx.wallet.update({ where: { id }, data: { balance: w.balance - amount } })
+  }, { maxWait: 5000 })
+}`
+    const readCommitted = `import { Prisma, type PrismaClient } from "@prisma/client"
+export async function checkout(prisma: PrismaClient, id: string, amount: number) {
+  await prisma.$transaction(async (tx) => {
+    const w = await tx.wallet.findUnique({ where: { id } })
+    if (!w || w.balance < amount) throw new Error('low')
+    await tx.wallet.update({ where: { id }, data: { balance: w.balance - amount } })
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
+}`
+    const constOptsSafe = `import type { PrismaClient } from "@prisma/client"
+const TX = { isolationLevel: "Serializable" } as const
+export async function checkout(prisma: PrismaClient, id: string, amount: number) {
+  await prisma.$transaction(async (tx) => {
+    const w = await tx.wallet.findUnique({ where: { id } })
+    if (!w || w.balance < amount) throw new Error('low')
+    await tx.wallet.update({ where: { id }, data: { balance: w.balance - amount } })
+  }, TX)
+}`
+    const sqlCommentSpoof = `import type { Pool } from "pg"
+export async function checkout(pool: Pool, id: string, amount: number) {
+  const client = await pool.connect()
+  // SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  const w = await client.query('SELECT balance FROM wallets WHERE id = $1', [id])
+  if (w.rows[0].balance < amount) throw new Error('low')
+  await client.query('UPDATE wallets SET balance = balance - $1 WHERE id = $2', [amount, id])
+}`
+    const pointsBug = `import type { PrismaClient } from "@prisma/client"
+export async function redeem(prisma: PrismaClient, memberId: string, cost: number) {
+  const m = await prisma.member.findUnique({ where: { id: memberId } })
+  if (!m || m.points < cost) throw new Error('low')
+  await prisma.member.update({ where: { id: memberId }, data: { points: m.points - cost } })
+}`
+    const helperBug = `import type { PrismaClient } from "@prisma/client"
+function ensure(ok: boolean): asserts ok { if (!ok) throw new Error('low') }
+export async function checkout(prisma: PrismaClient, userId: string, amount: number) {
+  const wallet = await prisma.wallet.findUnique({ where: { id: userId } })
+  ensure(wallet !== null && wallet.balance >= amount)
+  await prisma.wallet.update({ where: { id: userId }, data: { balance: { decrement: amount } } })
+}`
+    const nonToctou = `import type { PrismaClient } from "@prisma/client"
+export async function activate(prisma: PrismaClient, id: string) {
+  const row = await prisma.user.findUnique({ where: { id } })
+  if (!row) return
+  if (row.status === "pending") await prisma.user.update({ where: { id }, data: { status: "active" } })
+}
+export async function unrelatedField(prisma: PrismaClient, id: string) {
+  const row = await prisma.user.findUnique({ where: { id } })
+  if (!row || row.age < 18) throw new Error('minor')
+  await prisma.user.update({ where: { id }, data: { verified: false } })
+}`
+
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "non-toctou.ts", nonToctou).filter((o) => o.ruleId === "db/toctou-double-spend")).toEqual([])
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "comment-spoof.ts", commentSpoof)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "read-committed.ts", readCommitted)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "const-opts.ts", constOptsSafe)[0]?.guardMode).toBe("SerializableTx")
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "sql-comment.ts", sqlCommentSpoof)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "points.ts", pointsBug)[0]?.subject).toBe("points")
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "helper.ts", helperBug)[0]?.safe).toBe(false)
+
+    const out = await dbFrameworkPlugin.verify({
+      codeFiles: [
+        { path: "comment-spoof.ts", code: commentSpoof },
+        { path: "read-committed.ts", code: readCommitted },
+        { path: "const-opts.ts", code: constOptsSafe },
+        { path: "sql-comment.ts", code: sqlCommentSpoof },
+        { path: "points.ts", code: pointsBug },
+        { path: "helper.ts", code: helperBug },
+        { path: "non-toctou.ts", code: nonToctou },
+      ],
+      tsxFiles: [],
+      allProjectPaths: ["comment-spoof.ts", "read-committed.ts", "const-opts.ts", "sql-comment.ts", "points.ts", "helper.ts", "non-toctou.ts"],
+      timeoutMs: 15_000,
+    })
+    expect(out.findings.filter((f) => f.code === "db/toctou-double-spend" && f.level === "smt-proved").length).toBe(5)
+    expect(out.proved.filter((p) => p.subject === "db/toctou-double-spend" && p.level === "smt-proved").length).toBe(1)
+  }, 45_000)
 
   test("rule 3: db/webhook-non-idempotent flags unguarded mutation and accepts processedEvent / ON CONFLICT", () => {
     const bad = [
@@ -163,15 +292,49 @@ describe("Database & Workflows framework plugin", () => {
       "  await prisma.processedEvent.create({ data: { id: event.id } })",
       "  await prisma.order.create({ data: { externalId: event.id } })",
       "}",
-      "async function processJob(job: { id: string }, pool: { query: (sql: string, args: unknown[]) => Promise<unknown> }) {",
-      '  await pool.query("INSERT INTO processed_jobs (id) VALUES ($1) ON CONFLICT DO NOTHING", [job.id])',
+      "async function processJob(job: { id: string }, pool: { query: (sql: string, args: unknown[]) => Promise<{ rowCount: number }> }) {",
+      '  const ins = await pool.query("INSERT INTO processed_jobs (id) VALUES ($1) ON CONFLICT DO NOTHING", [job.id])',
+      "  if (ins.rowCount === 0) return",
       '  await pool.query("UPDATE orders SET paid = true WHERE id = $1", [job.id])',
       "}",
     ].join("\n")
     const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-hook.ts", good).filter((o) => o.ruleId === "db/webhook-non-idempotent")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(2)
+    expect(goodObs.every((o) => o.webhookCfg !== undefined && !o.webhookCfg.overBudget)).toBe(true)
+    const hookDfy = buildDbBatchModule("WebhookCfgCheck", goodObs)
+    expect(hookDfy).toContain("seenHit := ev in seen;")
+    expect(hookDfy).toContain("if redeliver {")
   })
+
+  test("regression (P1-1, P2-3): unrelated/ungated ON CONFLICT, comment bypass message, and seen === null polarity", async () => {
+    const code = `import type Stripe from "stripe"\nimport type { Pool } from "pg"
+export async function hookWrong(stripe: Stripe, pool: Pool, body: string, sig: string) {
+  const event = stripe.webhooks.constructEvent(body, sig, "whsec")
+  await pool.query("INSERT INTO audit_log (msg) VALUES ('x') ON CONFLICT DO NOTHING")
+  await pool.query("UPDATE orders SET paid = true WHERE id = $1", [event.id])
+}
+export async function hookUngated(stripe: Stripe, pool: Pool, body: string, sig: string) {
+  const event = stripe.webhooks.constructEvent(body, sig, "whsec")
+  await pool.query("INSERT INTO processed_events (id) VALUES ($1) ON CONFLICT DO NOTHING", [event.id])
+  await pool.query("UPDATE orders SET paid = true WHERE id = $1", [event.id])
+}
+export async function hookComment(stripe: Stripe, pool: Pool, body: string, sig: string) {
+  const event = stripe.webhooks.constructEvent(body, sig, "whsec")
+  // TODO: add idempotency check using processed_events table
+  await pool.query("UPDATE orders SET paid = true WHERE id = $1", [event.id])
+}
+export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { findUnique: (q: unknown) => Promise<unknown>; create: (q: unknown) => Promise<unknown> } }, pool: Pool, body: string, sig: string) {
+  const event = stripe.webhooks.constructEvent(body, sig, "whsec")
+  const seen = await prisma.processedEvent.findUnique({ where: { id: event.id } })
+  if (seen === null) { await prisma.processedEvent.create({ data: { id: event.id } }); await pool.query("UPDATE orders SET paid = true WHERE id = $1", [event.id]) }
+}`
+    const out = await dbFrameworkPlugin.verify({ codeFiles: [{ path: "src/hook-bypass.ts", code }], tsxFiles: [], allProjectPaths: ["src/hook-bypass.ts"], timeoutMs: 15_000 })
+    const hookFindings = out.findings.filter((f) => f.code === "db/webhook-non-idempotent")
+    expect(hookFindings.length).toBe(3)
+    expect(hookFindings.every((f) => !f.message.includes("checks or records an idempotency/event ID"))).toBe(true)
+    expect(out.proved.filter((p) => p.subject === "db/webhook-non-idempotent").length).toBe(1)
+  }, 45_000)
 
   test("rule 4: db/lock-unreleased flags missing finally release and accepts release in finally", () => {
     const bad = [
@@ -219,7 +382,7 @@ describe("Database & Workflows framework plugin", () => {
       expect(out.coveredRuleIds.has(ruleId)).toBe(true)
       const finding = out.findings.find((f) => f.code === ruleId)
       expect(finding).toBeDefined()
-      expect(["smt-proved", "static-ir-proved"]).toContain(finding!.level ?? "")
+      expect(finding!.level).toBe("smt-proved")
       expect(hasRawSolverNoise(finding?.message ?? "")).toBe(false)
       expect(hasRawSolverNoise(finding?.counterexample ?? "")).toBe(false)
     }
@@ -230,33 +393,16 @@ describe("Database & Workflows framework plugin", () => {
       'import type { Pool } from "pg"',
       'import type Stripe from "stripe"',
       "export async function safeTransfer(pool: Pool, id: string, amount: number) {",
-      "  const client = await pool.connect()",
-      '  await client.query("BEGIN")',
-      "  try {",
-      '    const row = await client.query("SELECT balance FROM wallets WHERE id = $1 FOR UPDATE", [id])',
-      "    if (row.rows[0].balance < amount) throw new Error('low')",
-      '    await client.query("UPDATE wallets SET balance = balance - $1 WHERE id = $2 AND balance >= $1", [amount, id])',
-      '    await client.query("COMMIT")',
-      "  } catch (err) {",
-      '    await client.query("ROLLBACK")',
-      "    throw err",
-      "  } finally {",
-      "    client.release()",
-      "  }",
+      '  const client = await pool.connect(); await client.query("BEGIN")',
+      '  try { const row = await client.query("SELECT balance FROM wallets WHERE id = $1 FOR UPDATE", [id]); if (row.rows[0].balance < amount) throw new Error("low"); await client.query("UPDATE wallets SET balance = balance - $1 WHERE id = $2 AND balance >= $1", [amount, id]); await client.query("COMMIT") }',
+      '  catch (err) { await client.query("ROLLBACK"); throw err } finally { client.release() }',
       "}",
       "export async function safeWebhook(stripe: Stripe, pool: Pool, body: string, sig: string) {",
       '  const event = stripe.webhooks.constructEvent(body, sig, "whsec")',
-      '  await pool.query("INSERT INTO webhook_events (id) VALUES ($1) ON CONFLICT DO NOTHING", [event.id])',
-      '  await pool.query("UPDATE orders SET paid = true WHERE event_id = $1", [event.id])',
+      '  const ins = await pool.query("INSERT INTO webhook_events (id) VALUES ($1) ON CONFLICT DO NOTHING", [event.id])',
+      '  if (ins.rowCount === 0) return; await pool.query("UPDATE orders SET paid = true WHERE event_id = $1", [event.id])',
       "}",
-      "export async function safeLock(fn: () => Promise<void>) {",
-      '  const lock = await acquireLock("payouts")',
-      "  try {",
-      "    await fn()",
-      "  } finally {",
-      "    await lock.release()",
-      "  }",
-      "}",
+      'export async function safeLock(fn: () => Promise<void>) { const lock = await acquireLock("payouts"); try { await fn() } finally { await lock.release() } }',
     ].join("\n")
 
     const out = await dbFrameworkPlugin.verify({
@@ -290,15 +436,49 @@ describe("Database & Workflows framework plugin", () => {
       expect(res.receipt).toBeDefined()
     }, 45_000)
 
-    test("db/TransactionKernel refutes mutant dropping rollback on throw", async () => {
+    test("db/TransactionKernel refutes mutant dropping rollback on throw in pool", async () => {
       const source = readFileSync(KERNEL_PATH, "utf8")
-      const target = "if s.hasRollbackHandler then\n              TxState(RolledBack, s.leakedOpen, s.queryAfterTerminal, s.hasRollbackHandler)"
-      const replacement = "if s.hasRollbackHandler then\n              TxState(InTx, true, s.queryAfterTerminal, s.hasRollbackHandler)"
+      const target = "if hasRollbackHandler then\n            PoolState(p.checkedOut[c := RolledBack], p.savepointDepth[c := 0], p.leaked, p.terminalQueries)"
+      const replacement = "if hasRollbackHandler then\n            PoolState(p.checkedOut, p.savepointDepth, p.leaked + {c}, p.terminalQueries)"
       expect(source.split(target).length - 1).toBe(1)
       const mutated = source.replace(target, replacement)
       const res = await proveDafnyWithBayleaf(mutated, {
-        fileName: "DbTransactionKernel_mutant.dfy",
-        ruleId: "screenproof/framework-spec/db/TransactionKernel/mutant",
+        fileName: "DbTransactionKernel_mutant_pool.dfy",
+        ruleId: "screenproof/framework-spec/db/TransactionKernel/mutant-pool",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("db/TransactionKernel refutes mutant dropping version check in OptimisticCas", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "case OptimisticCas =>\n            if s.version == ws.snapshotVersion then"
+      const replacement = "case OptimisticCas =>\n            if true then"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "DbTransactionKernel_mutant_cas.dfy",
+        ruleId: "screenproof/framework-spec/db/TransactionKernel/mutant-cas",
+        backend: "native",
+        bayleafPath: nativeBayleaf,
+        timeoutMs: 30_000,
+      })
+      expect(res.status).toBe("sat")
+      expect(res.backendUsed).toBe("native")
+    }, 45_000)
+
+    test("db/TransactionKernel refutes mutant dropping fencing token check on writes", async () => {
+      const source = readFileSync(KERNEL_PATH, "utf8")
+      const target = "case WriteFenced(_, token) =>\n        if token <= ls.storageMaxToken || token > ls.currentToken then"
+      const replacement = "case WriteFenced(_, token) =>\n        if token > ls.currentToken then"
+      expect(source.split(target).length - 1).toBe(1)
+      const mutated = source.replace(target, replacement)
+      const res = await proveDafnyWithBayleaf(mutated, {
+        fileName: "DbTransactionKernel_mutant_fence.dfy",
+        ruleId: "screenproof/framework-spec/db/TransactionKernel/mutant-fence",
         backend: "native",
         bayleafPath: nativeBayleaf,
         timeoutMs: 30_000,

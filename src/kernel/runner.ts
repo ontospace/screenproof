@@ -20,17 +20,22 @@ export interface EngineProviders {
   readonly ast?: (relPath: string, source: string) => unknown
   readonly hir?: (relPath: string, source: string) => unknown
   readonly viewIr?: (relPath: string, source: string) => unknown
-  readonly smtCheck?: (smt2: string, opts: Required<SmtCheckOptions>) => Promise<Omit<EngineCheckResult, "receipt">>
-  readonly bayleafProve?: (dfySource: string, opts: { readonly timeoutMs: number }) => Promise<Omit<EngineCheckResult, "receipt">>
+  readonly smtCheck?: (smt2: string, opts: Omit<Required<SmtCheckOptions>, "timeoutMs"> & { readonly timeoutMs?: number }) => Promise<Omit<EngineCheckResult, "receipt">>
+  readonly bayleafProve?: (dfySource: string, opts: { readonly timeoutMs?: number }) => Promise<Omit<EngineCheckResult, "receipt">>
   readonly browser?: RuleContext["browser"]
   readonly solverVersionTag?: string
 }
 
-const freezeDeep = <T>(val: T): T => {
+const DEFAULT_MAX_STATES = 50_000
+const DEFAULT_MAX_ZONES = 10_000
+
+const freezeShallow = <T>(val: T): T => {
   if (typeof val !== "object" || val === null) return val
   if (Object.isFrozen(val)) return val
   return Object.freeze(val)
 }
+
+const isSolverUnavailable = (status: EngineCheckResult["status"]): boolean => status === "unavailable" || status === "timeout" || status === "unknown"
 
 const severityCode = (s: "off" | "warn" | "error"): number => (s === "off" ? 0 : s === "warn" ? 1 : 2)
 const proofCode = (level: string): number => (level === "smt-proved" ? 1 : 0)
@@ -42,6 +47,16 @@ const allowedEnginesForLevel = (level: string): readonly EngineKind[] => {
   return ["bayleaf", "smt", "interval", "model-checker", "dfa", "browser"]
 }
 
+const buildReceiptFinding = (rule: ScreenproofRule, diag: RuleDiagnostic, message: string, level: RuleDiagnostic["proofLevel"]): ReceiptFinding => ({
+  severity: diag.severity === "off" || diag.severity === "warn" ? "warning" : diag.severity,
+  code: rule.id,
+  location: diag.location,
+  message,
+  level,
+  ...(diag.counterexample !== undefined ? { counterexample: diag.counterexample } : {}),
+  ...(diag.replayToken !== undefined ? { replayToken: diag.replayToken } : {}),
+})
+
 const enforceProofReceipt = (rule: ScreenproofRule, diag: RuleDiagnostic, trustBoundary: TrustBoundaryItem[]): ReceiptFinding => {
   if (requiresSolverReceipt(proofCode(diag.proofLevel))) {
     const check = verifyEngineReceipt(diag.receipt, rule.id, allowedEnginesForLevel(diag.proofLevel))
@@ -51,29 +66,13 @@ const enforceProofReceipt = (rule: ScreenproofRule, diag: RuleDiagnostic, trustB
         reason: `Downgraded smt-proved claim: ${check.reason}.`,
         mitigation: "Attach an EngineReceipt minted by ctx.bayleaf or ctx.smt with assertionCount >= 1.",
       })
-      return {
-        severity: diag.severity === "off" ? "warning" : diag.severity === "warn" ? "warning" : diag.severity,
-        code: rule.id,
-        location: diag.location,
-        message: `${diag.message} [downgraded from smt-proved: ${check.reason}]`,
-        level: "static-ir-proved",
-        ...(diag.counterexample !== undefined ? { counterexample: diag.counterexample } : {}),
-        ...(diag.replayToken !== undefined ? { replayToken: diag.replayToken } : {}),
-      }
+      return buildReceiptFinding(rule, diag, `${diag.message} [downgraded from smt-proved: ${check.reason}]`, "static-ir-proved")
     }
   }
-  return {
-    severity: diag.severity === "off" ? "warning" : diag.severity === "warn" ? "warning" : diag.severity,
-    code: rule.id,
-    location: diag.location,
-    message: diag.message,
-    level: diag.proofLevel,
-    ...(diag.counterexample !== undefined ? { counterexample: diag.counterexample } : {}),
-    ...(diag.replayToken !== undefined ? { replayToken: diag.replayToken } : {}),
-  }
+  return buildReceiptFinding(rule, diag, diag.message, diag.proofLevel)
 }
 
-const createContextCache = (project: ProjectSnapshot, providers: EngineProviders, defaultTimeoutMs: number) => {
+const createContextCache = (project: ProjectSnapshot, providers: EngineProviders, defaultTimeoutMs: number | undefined) => {
   const astCache = new Map<string, unknown>()
   const hirCache = new Map<string, unknown>()
   const viewCache = new Map<string, unknown>()
@@ -83,18 +82,19 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
   const readCached = (cache: Map<string, unknown>, rel: string, fn: EngineProviders["ast"]): unknown => {
     if (cache.has(rel)) return cache.get(rel)
     const src = project.readFile(rel) ?? ""
-    const parsed = freezeDeep(fn ? fn(rel, src) : { file: rel, source: src })
+    const parsed = freezeShallow(fn ? fn(rel, src) : { file: rel, source: src })
     cache.set(rel, parsed)
     return parsed
   }
   const runSmt = (smt2: string, opts?: SmtCheckOptions): Promise<Omit<EngineCheckResult, "receipt">> => {
-    const full: Required<SmtCheckOptions> = {
+    const resolvedTimeout = opts?.timeoutMs ?? defaultTimeoutMs
+    const full = {
       logic: opts?.logic ?? "QF_LRA",
-      timeoutMs: opts?.timeoutMs ?? defaultTimeoutMs,
+      ...(resolvedTimeout !== undefined ? { timeoutMs: resolvedTimeout } : {}),
       seed: opts?.seed ?? 0,
       solverVersionTag: opts?.solverVersionTag ?? versionTag,
     }
-    const key = computeDigest(`${full.logic}|${full.timeoutMs}|${full.seed}|${full.solverVersionTag}|${smt2}`)
+    const key = computeDigest(`${full.logic}|${full.timeoutMs ?? "default"}|${full.seed}|${full.solverVersionTag}|${smt2}`)
     const existing = smtCache.get(key)
     if (existing !== undefined) return existing
     const next = providers.smtCheck ? providers.smtCheck(smt2, full) : Promise.resolve({ status: "unavailable" as const, reason: "solver-unavailable" })
@@ -130,46 +130,41 @@ const buildRuleContext = (
   cache: ReturnType<typeof createContextCache>,
   tracker: RuleTracker
 ): RuleContext => {
-  const timeoutMs = config.engines?.smtTimeoutMs ?? 5000
-  const maxStates = config.engines?.maxStates ?? 50_000
-  const maxZones = config.engines?.maxZones ?? 10_000
+  const timeoutMs = config.engines?.smtTimeoutMs
+  const maxStates = config.engines?.maxStates ?? DEFAULT_MAX_STATES
+  const maxZones = config.engines?.maxZones ?? DEFAULT_MAX_ZONES
   const browserEngine = config.engines?.browserEngine ?? "off"
+  const browser = providers.browser
   const needSet = new Set(rule.needs)
   const checkNeed = (need: string): void => {
     if (!needSet.has(need as never)) throw new Error(`Rule ${rule.id} used undeclared engine "${need}"`)
   }
+  const readIr = (need: "ast" | "hir" | "view-ir", rel: string, reader: (r: string) => unknown): unknown => {
+    checkNeed(need)
+    tracker.checkedCount += 1
+    return reader(rel)
+  }
+  const recordEngineReceipt = (engine: EngineKind, status: EngineReceipt["status"], digestSource: string, assertionCount: number): EngineReceipt => {
+    const receipt = mintEngineReceipt({ ruleId: rule.id, engine, status, queryDigest: computeDigest(digestSource), assertionCount })
+    tracker.mintedReceipts.push(receipt)
+    tracker.checkedCount += 1
+    return receipt
+  }
   return {
     ruleId: rule.id,
     project,
-    engines: { smtTimeoutMs: timeoutMs, maxStates, maxZones, browserEngine },
-    ast: (rel) => {
-      checkNeed("ast")
-      tracker.checkedCount += 1
-      return cache.ast(rel)
-    },
-    hir: (rel) => {
-      checkNeed("hir")
-      tracker.checkedCount += 1
-      return cache.hir(rel)
-    },
-    viewIr: (rel) => {
-      checkNeed("view-ir")
-      tracker.checkedCount += 1
-      return cache.viewIr(rel)
-    },
+    engines: { ...(timeoutMs !== undefined ? { smtTimeoutMs: timeoutMs } : {}), maxStates, maxZones, browserEngine },
+    ast: (rel) => readIr("ast", rel, cache.ast),
+    hir: (rel) => readIr("hir", rel, cache.hir),
+    viewIr: (rel) => readIr("view-ir", rel, cache.viewIr),
     smt: {
       check: async (smt2, opts) => {
         checkNeed("smt")
         const res = await cache.runSmt(smt2, opts)
-        if (res.status === "unavailable" || res.status === "timeout" || res.status === "unknown") {
-          tracker.solverUnavailable = true
-        }
+        if (isSolverUnavailable(res.status)) tracker.solverUnavailable = true
         if (res.status === "unsat") {
           const assertionCount = (stripSmtCommentsAndStrings(smt2).match(/\(assert\b/g) ?? []).length
-          const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "smt", status: "unsat", queryDigest: computeDigest(smt2), assertionCount })
-          tracker.mintedReceipts.push(receipt)
-          tracker.checkedCount += 1
-          return { ...res, receipt }
+          return { ...res, receipt: recordEngineReceipt("smt", "unsat", smt2, assertionCount) }
         }
         return res
       },
@@ -181,16 +176,12 @@ const buildRuleContext = (
           tracker.solverUnavailable = true
           return { status: "unavailable", reason: "bayleaf-unavailable" }
         }
-        const res = await providers.bayleafProve(dfy, { timeoutMs: opts?.timeoutMs ?? timeoutMs })
-        if (res.status === "unavailable" || res.status === "timeout" || res.status === "unknown") {
-          tracker.solverUnavailable = true
-        }
+        const resolvedTimeout = opts?.timeoutMs ?? timeoutMs
+        const res = await providers.bayleafProve(dfy, resolvedTimeout !== undefined ? { timeoutMs: resolvedTimeout } : {})
+        if (isSolverUnavailable(res.status)) tracker.solverUnavailable = true
         if (res.status === "verified" || res.status === "proved") {
           const assertionCount = (stripDafnyComments(dfy).match(/\b(ensures|assert)\b/g) ?? []).length
-          const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "bayleaf", status: res.status, queryDigest: computeDigest(dfy), assertionCount })
-          tracker.mintedReceipts.push(receipt)
-          tracker.checkedCount += 1
-          return { ...res, receipt }
+          return { ...res, receipt: recordEngineReceipt("bayleaf", res.status, dfy, assertionCount) }
         }
         return res
       },
@@ -198,42 +189,33 @@ const buildRuleContext = (
     interval: {
       verify: (label, ok, assertionCount) => {
         checkNeed("interval")
-        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "interval", status: ok ? "verified" : "inconclusive", queryDigest: computeDigest(label), assertionCount })
-        tracker.mintedReceipts.push(receipt)
-        tracker.checkedCount += 1
-        return receipt
+        return recordEngineReceipt("interval", ok ? "verified" : "inconclusive", label, assertionCount)
       },
     },
     modelChecker: {
       record: (label, assertionCount, status = "verified") => {
         checkNeed("model-checker")
-        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "model-checker", status, queryDigest: computeDigest(label), assertionCount })
-        tracker.mintedReceipts.push(receipt)
-        tracker.checkedCount += 1
-        return receipt
+        return recordEngineReceipt("model-checker", status, label, assertionCount)
       },
     },
     dfa: {
       record: (label, assertionCount) => {
         checkNeed("dfa")
-        const receipt = mintEngineReceipt({ ruleId: rule.id, engine: "dfa", status: "verified", queryDigest: computeDigest(label), assertionCount })
-        tracker.mintedReceipts.push(receipt)
-        tracker.checkedCount += 1
-        return receipt
+        return recordEngineReceipt("dfa", "verified", label, assertionCount)
       },
     },
     memo: cache.memo,
     markChecked: (count = 1) => {
       if (count > 0) tracker.checkedCount += count
     },
-    ...(providers.browser !== undefined
+    ...(browser !== undefined
       ? {
           browser: {
-            engine: providers.browser.engine,
+            engine: browser.engine,
             snapshot: async (url: string) => {
               checkNeed("browser")
               tracker.checkedCount += 1
-              return providers.browser!.snapshot(url)
+              return browser.snapshot(url)
             },
           },
         }
@@ -246,6 +228,36 @@ const hasValidReceiptForRule = (rule: ScreenproofRule, tracker: RuleTracker): bo
   return tracker.mintedReceipts.some((r) => verifyEngineReceipt(r, rule.id, allowed).ok)
 }
 
+const recordPassingRuleClaim = (rule: ScreenproofRule, tracker: RuleTracker, trustBoundary: TrustBoundaryItem[], proved: ReceiptClaim[]): void => {
+  const needsEngineReceipt = requiresSolverReceipt(proofCode(rule.proofLevel)) || rule.proofLevel === "interval-proved" || rule.proofLevel === "model-checked"
+  const hasReceipt = hasValidReceiptForRule(rule, tracker)
+  if (needsEngineReceipt && !hasReceipt) {
+    trustBoundary.push({
+      surface: rule.id,
+      reason: tracker.solverUnavailable ? "Solver unavailable or inconclusive; not recorded as proved." : `No verified receipt minted for ${rule.proofLevel} rule.`,
+      mitigation: "Provide a matching input model and ensure bundled @ontoapp/bayleaf (auto-download or BAYLEAF_MODE=wasm; optional Z3_PATH) runs at least one assertion.",
+    })
+    return
+  }
+  if (tracker.mintedReceipts.length > 0 && !hasReceipt) {
+    trustBoundary.push({
+      surface: rule.id,
+      reason: "Engine ran without a passing receipt (inconclusive or assertionCount < 1).",
+      mitigation: "Inspect the rule input model or solver availability.",
+    })
+    return
+  }
+  if (tracker.checkedCount === 0) {
+    trustBoundary.push({
+      surface: rule.id,
+      reason: "Rule inspected 0 targets; not recorded as proved.",
+      mitigation: "Provide matching source files/specs or call ctx.markChecked() once targets are inspected.",
+    })
+    return
+  }
+  proved.push({ subject: rule.id, property: rule.title, level: rule.proofLevel, detail: rule.trustBoundary })
+}
+
 /** Run all active rules in `config` against `project` and return a `VerificationReceipt`. */
 export const runRules = async (input: {
   readonly target: string
@@ -255,7 +267,7 @@ export const runRules = async (input: {
   readonly providers?: EngineProviders
 }): Promise<VerificationReceipt> => {
   const providers = input.providers ?? {}
-  const cache = createContextCache(input.project, providers, input.config.engines?.smtTimeoutMs ?? 5000)
+  const cache = createContextCache(input.project, providers, input.config.engines?.smtTimeoutMs)
   const plans = resolveConfigRules(input.config, input.builtInPlugins)
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
@@ -271,31 +283,7 @@ export const runRules = async (input: {
     const ctx = buildRuleContext(plan.rule, input.project, input.config, providers, cache, tracker)
     const diags = await plan.rule.run(ctx, plan.options)
     if (diags.length === 0) {
-      const needsSolver = requiresSolverReceipt(proofCode(plan.rule.proofLevel))
-      const needsEngineReceipt = needsSolver || plan.rule.proofLevel === "interval-proved" || plan.rule.proofLevel === "model-checked"
-      const hasReceipt = hasValidReceiptForRule(plan.rule, tracker)
-      if (needsEngineReceipt && !hasReceipt) {
-        trustBoundary.push({
-          surface: plan.rule.id,
-          reason: tracker.solverUnavailable ? "Solver unavailable or inconclusive; not recorded as proved." : `No verified receipt minted for ${plan.rule.proofLevel} rule.`,
-          mitigation: "Provide a matching input model or install z3 / @ontoapp/bayleaf so the engine checks at least one assertion.",
-        })
-      } else if (tracker.mintedReceipts.length > 0 && !hasReceipt) {
-        trustBoundary.push({
-          surface: plan.rule.id,
-          reason: "Engine ran without a passing receipt (inconclusive or assertionCount < 1).",
-          mitigation: "Inspect the rule input model or solver availability.",
-        })
-      } else if (tracker.checkedCount === 0) {
-        trustBoundary.push({
-          surface: plan.rule.id,
-          reason: "Rule inspected 0 targets; not recorded as proved.",
-          mitigation: "Provide matching source files/specs or call ctx.markChecked() once targets are inspected.",
-        })
-      } else {
-        const level = plan.rule.proofLevel === "smt-proved" && !hasReceipt ? "static-ir-proved" : plan.rule.proofLevel
-        proved.push({ subject: plan.rule.id, property: plan.rule.title, level, detail: plan.rule.trustBoundary })
-      }
+      recordPassingRuleClaim(plan.rule, tracker, trustBoundary, proved)
     } else {
       for (const d of diags) findings.push(enforceProofReceipt(plan.rule, { ...d, severity: d.severity === "error" ? plan.severity : d.severity }, trustBoundary))
     }

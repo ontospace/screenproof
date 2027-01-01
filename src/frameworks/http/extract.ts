@@ -1,5 +1,23 @@
 // AST extractor for HTTP double-response, unauthenticated mutation, and error-middleware order obligations.
-import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { lineOf, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { analyzeDoubleResponse, isHandlerFn } from "./extract-double-response"
+import {
+  classifyAuthMiddleware,
+  collectAuthBranchRoles,
+  collectLocalAuthFns,
+  hasDominatingAuthGuard,
+  isVerifiedAuthCall,
+  type LocalAuthFnMap,
+} from "../../verify/auth-guard-analysis"
+import {
+  findFailingBranchAssignment,
+  formatBranchCounterexample,
+  lowerBodyToCfg,
+  type CfgBranchRole,
+  type CfgClassifier,
+  type CfgLowering,
+  type CfgStmt,
+} from "../../verify/symbolic-cfg"
 
 export type HttpAstRuleId = "http/double-response" | "http/unauthenticated-mutation"
 export type HttpVerb = "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -15,16 +33,14 @@ export interface HttpAstObligation {
   readonly errOrder?: number
   readonly lastRouteOrder?: number
   readonly counterexample?: string
+  readonly cfg?: CfgLowering
+  readonly hasMiddlewareAuth?: boolean
 }
 
 const HTTP_IMPORT_RE = /["'](?:express|fastify|hono|koa|@trpc\/server)(?:\/[^"']*)?["']/
 const ALL_ROUTE_METHODS = new Set(["get", "post", "put", "patch", "delete", "all"])
 const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"])
-const RESP_SEND_METHODS = new Set(["send", "json", "end", "redirect", "sendStatus", "sendFile"])
-const HONO_RESP_METHODS = new Set(["json", "text", "html", "redirect"])
-const AUTH_MW_RE = /(?:auth|session|jwt|token|bearer|basic|protect|passport|requireuser|requireadmin|requirerole|verifyjwt|requireauth|isauthenticated)/i
-const AUTH_CALL_RE = /\b(?:requireAuth|requireSession|requireUser|requireAdmin|authenticate|verifyJwt|verifyToken|ensureAuth|checkAuth|authorize|getSession)\s*\(/
-const AUTH_CHECK_RE = /(?:req\.user|req\.session|ctx\.session|ctx\.user|c\.get\(\s*["'](?:user|session)|!session\b|!user\b|auth|isauthenticated)/i
+const AUTH_EXPR_RE = /\b(?:req\.(?:user|session|auth)|ctx\.(?:user|session|auth)|c\.get\(\s*["'](?:user|session)["']|isAuthenticated)\b/
 const WRITE_METHOD_NAMES = new Set([
   "create",
   "insert",
@@ -50,131 +66,9 @@ const any = (xs: readonly boolean[]): boolean => xs.some(Boolean)
 /** Fast predicate checking whether a source file imports Express, Fastify, Hono, Koa, or tRPC. */
 export const hasHttpImportCue = (code: string): boolean => HTTP_IMPORT_RE.test(code)
 
-const isHandlerFn = (ts: TsModule, node: TsNode): node is import("typescript").ArrowFunction | import("typescript").FunctionExpression =>
-  any([ts.isArrowFunction(node), ts.isFunctionExpression(node)])
-
-const rootName = (ts: TsModule, expr: TsExpression): string | undefined => {
-  const e = unwrapExpr(ts, expr)
-  if (ts.isIdentifier(e)) return e.text
-  if (ts.isPropertyAccessExpression(e)) return rootName(ts, e.expression)
-  return ts.isCallExpression(e) ? rootName(ts, e.expression) : undefined
-}
-
-const isRecvSend = (recv: string | undefined, name: string): boolean => any([all([recv === "res", RESP_SEND_METHODS.has(name)]), all([recv === "c", HONO_RESP_METHODS.has(name)])])
-
-const isResSendCall = (ts: TsModule, raw: TsExpression): boolean => {
-  const e = unwrapExpr(ts, raw)
-  if (!ts.isCallExpression(e)) return false
-  if (!ts.isPropertyAccessExpression(e.expression)) return false
-  return isRecvSend(rootName(ts, e.expression.expression), e.expression.name.text)
-}
-
-const exprContainsResSend = (ts: TsModule, node: TsNode): boolean => {
-  let found = false
-  const visit = (n: TsNode): void => {
-    if (any([found, isHandlerFn(ts, n)])) return
-    if (all([ts.isCallExpression(n), isResSendCall(ts, n as TsExpression)])) {
-      found = true
-      return
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(node)
-  return found
-}
-
-interface FlowState {
-  readonly sent: "none" | "maybe" | "definitely"
-  readonly exited: boolean
-  readonly doubleLine?: number
-}
-
-const NONE_FLOW: FlowState = { sent: "none", exited: false }
-const withLine = (line: number | undefined): { readonly doubleLine?: number } => (line !== undefined ? { doubleLine: line } : {})
-const firstLine = (a: FlowState, b: FlowState): number | undefined => (a.doubleLine !== undefined ? a.doubleLine : b.doubleLine)
-
-const combineSeq = (a: FlowState, b: FlowState): FlowState => {
-  if (a.exited) return a
-  const sent = b.sent === "none" ? a.sent : b.sent
-  return { sent, exited: b.exited, ...withLine(firstLine(a, b)) }
-}
-
-const mergeBothLive = (a: FlowState, b: FlowState): FlowState => {
-  const sent = all([a.sent === "none", b.sent === "none"]) ? "none" : "maybe"
-  return { sent, exited: false, ...withLine(firstLine(a, b)) }
-}
-
-const mergeBranches = (a: FlowState, b: FlowState): FlowState => {
-  const dl = withLine(firstLine(a, b))
-  if (all([a.exited, b.exited])) return { sent: "none", exited: true, ...dl }
-  if (a.exited) return { sent: b.sent, exited: false, ...dl }
-  return b.exited ? { sent: a.sent, exited: false, ...dl } : mergeBothLive(a, b)
-}
-
-const nextDoubleLine = (sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): number | undefined => {
-  if (prior.doubleLine !== undefined) return prior.doubleLine
-  return prior.sent !== "none" ? lineOf(sf, stmt.getStart(sf)) : undefined
-}
-
-const checkSimpleStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): FlowState => {
-  if (any([ts.isReturnStatement(stmt), ts.isThrowStatement(stmt)])) return { ...prior, exited: true }
-  const isSend = all([ts.isExpressionStatement(stmt), ts.isExpressionStatement(stmt) && exprContainsResSend(ts, stmt.expression)])
-  if (!isSend) return prior
-  return { sent: "definitely", exited: false, ...withLine(nextDoubleLine(sf, stmt, prior)) }
-}
-
-const analyzeIfStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").IfStatement, prior: FlowState): FlowState => {
-  const thenRes = analyzeStmt(ts, sf, stmt.thenStatement, prior)
-  const elseRes = stmt.elseStatement !== undefined ? analyzeStmt(ts, sf, stmt.elseStatement, prior) : prior
-  return mergeBranches(thenRes, elseRes)
-}
-
-const analyzeStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): FlowState => {
-  if (prior.exited) return prior
-  if (ts.isBlock(stmt)) return analyzeStmts(ts, sf, stmt.statements, prior)
-  return ts.isIfStatement(stmt) ? analyzeIfStmt(ts, sf, stmt, prior) : checkSimpleStmt(ts, sf, stmt, prior)
-}
-
-const analyzeStmts = (ts: TsModule, sf: TsSourceFile, stmts: readonly import("typescript").Statement[], start: FlowState): FlowState => {
-  let state = start
-  for (const stmt of stmts) state = combineSeq(state, analyzeStmt(ts, sf, stmt, state))
-  return state
-}
-
-const countResSends = (ts: TsModule, body: TsNode): number => {
-  let n = 0
-  const visit = (cur: TsNode): void => {
-    if (isHandlerFn(ts, cur)) return
-    if (all([ts.isCallExpression(cur), isResSendCall(ts, cur as TsExpression)])) n += 1
-    ts.forEachChild(cur, visit)
-  }
-  visit(body)
-  return n
-}
-
 const emitDoubleResponse = (ts: TsModule, sf: TsSourceFile, filePath: string, symbol: string, body: import("typescript").Block, out: HttpAstObligation[]): void => {
-  if (countResSends(ts, body) < 2) return
-  const res = analyzeStmts(ts, sf, body.statements, NONE_FLOW)
-  if (res.doubleLine !== undefined) {
-    out.push({
-      ruleId: "http/double-response",
-      file: filePath,
-      line: res.doubleLine,
-      symbol,
-      safe: false,
-      message: `Handler "${symbol}" may invoke a response-terminating write twice on the same execution path (missing return?).`,
-      counterexample: "First response sent without returning; execution falls through to a second send.",
-    })
-    return
-  }
-  out.push({
-    ruleId: "http/double-response",
-    file: filePath,
-    line: lineOf(sf, body.getStart(sf)),
-    symbol,
-    safe: true,
-    message: `Handler "${symbol}" terminates after sending each response.`,
-  })
+  const res = analyzeDoubleResponse(ts, sf, symbol, body)
+  if (res !== undefined) out.push({ ruleId: "http/double-response", file: filePath, symbol, ...res })
 }
 
 const isWriteCall = (ts: TsModule, n: TsNode): boolean => {
@@ -194,18 +88,8 @@ const hasDataWrite = (ts: TsModule, body: TsNode): boolean => {
   return found
 }
 
-const isAuthMiddlewareArg = (arg: TsExpression): boolean => AUTH_MW_RE.test(arg.getText())
-
-const isAuthCheckIf = (ts: TsModule, stmt: import("typescript").IfStatement): boolean => {
-  const thenTxt = stmt.thenStatement.getText()
-  const exits = any([thenTxt.includes("return"), thenTxt.includes("throw")])
-  return all([exits, AUTH_CHECK_RE.test(stmt.expression.getText())])
-}
-
-const isAuthStmt = (ts: TsModule, s: import("typescript").Statement): boolean =>
-  any([all([ts.isIfStatement(s), ts.isIfStatement(s) && isAuthCheckIf(ts, s)]), all([ts.isExpressionStatement(s), AUTH_CALL_RE.test(s.getText())])])
-
-const hasInHandlerAuthCheck = (ts: TsModule, body: import("typescript").Block): boolean => body.statements.some((s) => isAuthStmt(ts, s))
+const isAuthMiddlewareArg = (ts: TsModule, sf: TsSourceFile, arg: TsExpression, localFns: LocalAuthFnMap, authFns?: ReadonlySet<string>): boolean =>
+  classifyAuthMiddleware(ts, sf, arg, localFns, authFns) === "verified-guard"
 
 const isTrpcProtected = (call: import("typescript").CallExpression): boolean => /(?:protected|authed|admin)Procedure|\.use\([^)]*auth/i.test(call.getText())
 
@@ -213,6 +97,53 @@ const mutationMessage = (method: HttpVerb, symbol: string, safe: boolean): strin
   safe
     ? `Mutating route ${method} "${symbol}" is guarded by auth middleware or in-handler check.`
     : `Mutating route ${method} "${symbol}" writes data without dominating authentication middleware or check.`
+
+const makeHttpAuthClassifier = (localFns: LocalAuthFnMap, branchRoles: ReadonlyMap<TsExpression, CfgBranchRole>, authFns?: ReadonlySet<string>): CfgClassifier => ({
+  classifyNode: (ts, sf, n) => {
+    if (!ts.isCallExpression(n)) return []
+    if (isVerifiedAuthCall(ts, sf, n, localFns, authFns)) return [{ kind: "event", event: "auth-check", line: lineOf(sf, n), label: n.expression.getText(sf).replace(/\s+/g, " ") }]
+    if (isWriteCall(ts, n)) return [{ kind: "event", event: "db-write", line: lineOf(sf, n), label: n.expression.getText(sf).replace(/\s+/g, " ") }]
+    return []
+  },
+  classifyBranchRole: (_ts, _sf, cond) => branchRoles.get(cond) ?? "none",
+})
+
+const simulateHttpAuth = (stmts: readonly CfgStmt[], env: ReadonlyMap<string, boolean>, initAuth: boolean): { line: number; label: string } | undefined => {
+  let auth = initAuth
+  let exited = false
+  let hit: { line: number; label: string } | undefined
+  const run = (list: readonly CfgStmt[]): void => {
+    for (const s of list) {
+      if (s.kind === "event") {
+        if (exited) continue
+        if (s.event === "auth-check") auth = true
+        if (s.event === "db-write" && !auth && hit === undefined) hit = { line: s.line, label: s.label }
+      } else if (s.kind === "return" || s.kind === "throw") {
+        exited = true
+      } else if (s.kind === "if") {
+        if (exited) continue
+        const take = env.get(s.branch.varName) === true
+        if (take) {
+          if (s.branch.role === "auth-guard-positive") auth = true
+          run(s.thenBody)
+        } else {
+          if (s.branch.role === "auth-guard-negated") auth = true
+          run(s.elseBody)
+        }
+      } else if (s.kind === "switch") {
+        if (exited) continue
+        const c = s.cases.find((item) => env.get(item.branch.varName) === true)
+        run(c !== undefined ? c.body : s.defaultBody)
+      } else if (s.kind === "try") {
+        if (exited) continue
+        if (env.get(s.catchBranch.varName) === true && s.catchBody.length > 0) run(s.catchBody)
+        else run(s.tryBody)
+      }
+    }
+  }
+  run(stmts)
+  return hit
+}
 
 const emitMutationObligation = (
   ts: TsModule,
@@ -223,10 +154,17 @@ const emitMutationObligation = (
   body: import("typescript").Block,
   authProtected: boolean,
   line: number,
-  out: HttpAstObligation[]
+  localFns: LocalAuthFnMap,
+  out: HttpAstObligation[],
+  authFns?: ReadonlySet<string>
 ): void => {
   if (!hasDataWrite(ts, body)) return
-  const safe = any([authProtected, hasInHandlerAuthCheck(ts, body)])
+  const branchRoles = collectAuthBranchRoles(ts, sf, body, AUTH_EXPR_RE)
+  const cfg = lowerBodyToCfg(ts, sf, body, makeHttpAuthClassifier(localFns, branchRoles, authFns))
+  const failingEnv = findFailingBranchAssignment(cfg, (env) => simulateHttpAuth(cfg.stmts, env, authProtected) !== undefined)
+  const safe = cfg.overBudget ? any([authProtected, hasDominatingAuthGuard(ts, sf, body, localFns, (n) => isWriteCall(ts, n), authFns)]) : failingEnv === undefined
+  const hit = failingEnv !== undefined ? simulateHttpAuth(cfg.stmts, failingEnv, authProtected) : undefined
+  const summary = hit !== undefined ? `line ${hit.line} ${hit.label} runs unauthenticated` : `Unauthenticated ${method} request reaches data write in "${symbol}".`
   out.push({
     ruleId: "http/unauthenticated-mutation",
     file: filePath,
@@ -234,8 +172,10 @@ const emitMutationObligation = (
     symbol,
     method,
     safe,
+    cfg,
+    hasMiddlewareAuth: authProtected,
     message: mutationMessage(method, symbol, safe),
-    ...(!safe ? { counterexample: `Unauthenticated ${method} request reaches data write in "${symbol}".` } : {}),
+    ...(!safe ? { counterexample: formatBranchCounterexample(cfg, undefined, summary, failingEnv) } : {}),
   })
 }
 
@@ -268,30 +208,40 @@ const inspectRouteCall = (
   filePath: string,
   call: import("typescript").CallExpression & { readonly expression: import("typescript").PropertyAccessExpression },
   globalAuth: boolean,
-  out: HttpAstObligation[]
+  localFns: LocalAuthFnMap,
+  out: HttpAstObligation[],
+  authFns?: ReadonlySet<string>
 ): void => {
   const m = call.expression.name.text
   if (!ALL_ROUTE_METHODS.has(m)) return
   const handlers = call.arguments.filter((a) => isHandlerFn(ts, a))
   const handler = handlers[handlers.length - 1]
   if (!isBlockHandler(ts, handler)) return
-  const routeAuth = any([globalAuth, call.arguments.slice(1, call.arguments.length - 1).some(isAuthMiddlewareArg)])
+  const routeAuth = any([globalAuth, call.arguments.slice(1, call.arguments.length - 1).some((a) => isAuthMiddlewareArg(ts, sf, a, localFns, authFns))])
   const rawPath = routePathLabel(call)
   const label = `${m.toUpperCase()} ${rawPath}`
   emitDoubleResponse(ts, sf, filePath, label, handler.body, out)
   if (MUTATING_METHODS.has(m) && !PUBLIC_ROUTE_RE.test(rawPath)) {
-    emitMutationObligation(ts, sf, filePath, verbFor(m), label, handler.body, routeAuth, lineOf(sf, call.getStart(sf)), out)
+    emitMutationObligation(ts, sf, filePath, verbFor(m), label, handler.body, routeAuth, lineOf(sf, call.getStart(sf)), localFns, out, authFns)
   }
 }
 
 const isTrpcMutationCall = (ts: TsModule, call: import("typescript").CallExpression): boolean =>
   all([ts.isPropertyAccessExpression(call.expression), ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "mutation"])
 
-const inspectTrpcMutation = (ts: TsModule, sf: TsSourceFile, filePath: string, call: import("typescript").CallExpression, out: HttpAstObligation[]): void => {
+const inspectTrpcMutation = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  filePath: string,
+  call: import("typescript").CallExpression,
+  localFns: LocalAuthFnMap,
+  out: HttpAstObligation[],
+  authFns?: ReadonlySet<string>
+): void => {
   if (!isTrpcMutationCall(ts, call)) return
   const handler = call.arguments.find((a) => isHandlerFn(ts, a))
   if (handler === undefined || !ts.isBlock(handler.body)) return
-  emitMutationObligation(ts, sf, filePath, "POST", "tRPC.mutation", handler.body, isTrpcProtected(call), lineOf(sf, call.getStart(sf)), out)
+  emitMutationObligation(ts, sf, filePath, "POST", "tRPC.mutation", handler.body, isTrpcProtected(call), lineOf(sf, call.getStart(sf)), localFns, out, authFns)
 }
 
 const errorOrderMessage = (safe: boolean): string =>
@@ -320,29 +270,49 @@ interface ScanState {
   lastRouteIdx: number
   errLines: { idx: number; line: number }[]
 }
-
-const trackUseCall = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression, state: ScanState): void => {
+const trackUseCall = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  call: import("typescript").CallExpression,
+  localFns: LocalAuthFnMap,
+  state: ScanState,
+  authFns?: ReadonlySet<string>
+): void => {
   if (!isUseCall(ts, call)) return
-  if (call.arguments.some(isAuthMiddlewareArg)) state.globalAuth = true
+  if (call.arguments.some((a) => isAuthMiddlewareArg(ts, sf, a, localFns, authFns))) state.globalAuth = true
   if (call.arguments.some((a) => isErrorHandlerFn(ts, a))) state.errLines.push({ idx: state.idx, line: lineOf(sf, call.getStart(sf)) })
 }
-
-const collectTopCall = (ts: TsModule, sf: TsSourceFile, filePath: string, call: import("typescript").CallExpression, state: ScanState, out: HttpAstObligation[]): void => {
+const collectTopCall = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  filePath: string,
+  call: import("typescript").CallExpression,
+  localFns: LocalAuthFnMap,
+  state: ScanState,
+  out: HttpAstObligation[],
+  authFns?: ReadonlySet<string>
+): void => {
   state.idx += 1
-  trackUseCall(ts, sf, call, state)
+  trackUseCall(ts, sf, call, localFns, state, authFns)
   if (isRouteCall(ts, call)) {
     if (ALL_ROUTE_METHODS.has(call.expression.name.text)) state.lastRouteIdx = state.idx
-    inspectRouteCall(ts, sf, filePath, call, state.globalAuth, out)
+    inspectRouteCall(ts, sf, filePath, call, state.globalAuth, localFns, out, authFns)
   }
-  inspectTrpcMutation(ts, sf, filePath, call, out)
+  inspectTrpcMutation(ts, sf, filePath, call, localFns, out, authFns)
 }
-
 /** Extract HTTP double-response, unauthenticated mutation, and error-middleware order obligations from one file. */
-export const extractHttpAstObligations = (ts: TsModule, sf: TsSourceFile, filePath: string): readonly HttpAstObligation[] => {
+export const extractHttpAstObligations = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  filePath: string,
+  opts?: { readonly authFunctions?: readonly string[] }
+): readonly HttpAstObligation[] => {
   const out: HttpAstObligation[] = []
+  const localFns = collectLocalAuthFns(ts, sf)
+  const authFns = opts?.authFunctions !== undefined && opts.authFunctions.length > 0 ? new Set(opts.authFunctions) : undefined
   const state: ScanState = { idx: 0, globalAuth: false, lastRouteIdx: -1, errLines: [] }
   const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) collectTopCall(ts, sf, filePath, n, state, out)
+    if (ts.isCallExpression(n)) collectTopCall(ts, sf, filePath, n, localFns, state, out, authFns)
     ts.forEachChild(n, visit)
   }
   visit(sf)

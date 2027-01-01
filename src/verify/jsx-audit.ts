@@ -1,26 +1,12 @@
 // Fast JSX/TSX AST static audit sharing scanned snapshots with O(N) import scanning and Set-based resolution.
+/** Issue reported by `auditJsxDirectory` or `auditBundleSecurity`. */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache } from "./ast-utils"
 import { exceedsBranchBudget, hasJavascriptUrl, isNativeInteractiveTag } from "./audit-rules"
+import { scanImportSpecifiersLinear } from "./import-scan"
 
-/** Issue reported by `auditJsxDirectory` or `auditBundleSecurity`. */
-export interface AuditIssue {
-  readonly severity: "error" | "warning"
-  readonly code:
-    | "non-control-click"
-    | "dangerous-html"
-    | "javascript-url"
-    | "branch-budget"
-    | "dead-component"
-    | "forbidden-import"
-    | "leaked-secret"
-    | "inline-script"
-    | "missing-csp"
-  readonly file: string
-  readonly line?: number
-  readonly message: string
-}
+export { scanImportSpecifiersLinear }
 
 /** Options controlling `auditJsxDirectory`. */
 export interface JsxAuditOptions {
@@ -70,6 +56,23 @@ const URL_ATTRS = new Set(["href", "src", "action", "formAction"])
 const CLICK_ATTRS = new Set(["onClick", "onDoubleClick", "onPress"])
 const INTERACTIVE_ROLES = new Set("button link menuitem tab option checkbox radio switch gridcell treeitem combobox listbox textbox slider".split(" "))
 const NON_APP_DEAD_RE = /(?:^|\/)(?:e2e|playground|examples?|stories|fixtures?|__tests__|\.worktrees)\//
+export interface AuditIssue {
+  readonly severity: "error" | "warning"
+  readonly code:
+    | "non-control-click"
+    | "dangerous-html"
+    | "javascript-url"
+    | "branch-budget"
+    | "dead-component"
+    | "forbidden-import"
+    | "leaked-secret"
+    | "inline-script"
+    | "missing-csp"
+  readonly file: string
+  readonly line?: number
+  readonly level?: "static-ir-proved"
+  readonly message: string
+}
 const isInteractiveRoleAttr = (ts: typeof import("typescript"), p: import("typescript").JsxAttribute): boolean =>
   p.name.getText() === "role" && INTERACTIVE_ROLES.has(getStringLiteralValue(ts, p.initializer) ?? "")
 const isA11yAttr = (ts: typeof import("typescript"), p: import("typescript").JsxAttributeLike): boolean =>
@@ -88,138 +91,6 @@ const walkFiles = (root: string, dir: string, out: string[]): void => {
     const rel = relative(root, join(dir, entry.name)).replaceAll("\\", "/")
     if (isAuditableCodeFile(rel)) out.push(rel)
   }
-}
-
-/**
- * O(N) linear import/export specifier scanner with zero catastrophic regex backtracking.
- * Extracts `import ... from "..."`, `import "..."`, `export ... from "..."`, and `import("...")`.
- */
-export const scanImportSpecifiersLinear = (source: string): string[] => {
-  const specs: string[] = []
-  const n = source.length
-  let i = 0
-
-  const skipWsAndComments = (): void => {
-    while (i < n) {
-      const ch = source.charCodeAt(i)
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i += 1
-      else if (ch === 47 && source.charCodeAt(i + 1) === 47) {
-        i += 2
-        while (i < n && source.charCodeAt(i) !== 10) i += 1
-      } else if (ch === 47 && source.charCodeAt(i + 1) === 42) {
-        i += 2
-        while (i < n && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) i += 1
-        i += 2
-      } else break
-    }
-  }
-
-  const readQuoted = (): string | undefined => {
-    const q = source.charCodeAt(i)
-    if (q !== 34 && q !== 39) return undefined
-    i += 1
-    const start = i
-    while (i < n) {
-      const c = source.charCodeAt(i)
-      if (c === 92) {
-        i += 2
-        continue
-      }
-      if (c === q) {
-        const val = source.slice(start, i)
-        i += 1
-        return val
-      }
-      if (c === 10 || c === 13) return undefined
-      i += 1
-    }
-    return undefined
-  }
-
-  const isIdentChar = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36
-
-  while (i < n) {
-    skipWsAndComments()
-    if (i >= n) break
-    const c = source.charCodeAt(i)
-    if (c === 34 || c === 39) {
-      readQuoted()
-      continue
-    }
-    if (c === 96) {
-      i += 1
-      while (i < n && source.charCodeAt(i) !== 96) {
-        if (source.charCodeAt(i) === 92) i += 1
-        i += 1
-      }
-      i += 1
-      continue
-    }
-    if (isIdentChar(c)) {
-      const start = i
-      while (i < n && isIdentChar(source.charCodeAt(i))) i += 1
-      const word = source.slice(start, i)
-      const prev = start > 0 ? source.charCodeAt(start - 1) : 0
-      if ((word === "import" || word === "export") && prev !== 46) {
-        skipWsAndComments()
-        if (word === "import" && source.charCodeAt(i) === 40) {
-          i += 1
-          skipWsAndComments()
-          const dyn = readQuoted()
-          if (dyn) specs.push(dyn)
-          continue
-        }
-        const direct = word === "import" ? readQuoted() : undefined
-        if (direct) {
-          specs.push(direct)
-          continue
-        }
-        let braceDepth = 0
-        while (i < n) {
-          skipWsAndComments()
-          const ch = source.charCodeAt(i)
-          if (ch === 59) break
-          if (ch === 123) {
-            braceDepth += 1
-            i += 1
-            continue
-          }
-          if (ch === 125) {
-            if (braceDepth === 0) break
-            braceDepth -= 1
-            i += 1
-            continue
-          }
-          if (ch === 34 || ch === 39) {
-            readQuoted()
-            continue
-          }
-          if (braceDepth === 0 && (ch === 61 || ch === 40)) break
-          if (braceDepth === 0 && isIdentChar(ch)) {
-            const ws = i
-            while (i < n && isIdentChar(source.charCodeAt(i))) i += 1
-            const kw = source.slice(ws, i)
-            if (kw === "from") {
-              skipWsAndComments()
-              const fromSpec = readQuoted()
-              if (fromSpec) specs.push(fromSpec)
-              break
-            }
-            if (
-              word === "export" &&
-              (kw === "const" || kw === "let" || kw === "var" || kw === "function" || kw === "class" || kw === "interface" || kw === "enum" || kw === "default")
-            )
-              break
-            continue
-          }
-          i += 1
-        }
-      }
-      continue
-    }
-    i += 1
-  }
-  return specs
 }
 
 const countBranchesWithScanner = (ts: typeof import("typescript"), source: string): number => {
@@ -254,6 +125,48 @@ const isJsUrl = (value: string | undefined): boolean => value !== undefined && v
 const isLogicalBranchOp = (ts: typeof import("typescript"), kind: import("typescript").SyntaxKind): boolean =>
   kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
 
+const isInteractiveTag = (tag: string): boolean => isNativeInteractiveTag(tag) || tag === "ion-button"
+
+const collectStaticStrings = (ts: typeof import("typescript"), sf: import("typescript").SourceFile): Map<string, boolean> => {
+  const out = new Map<string, boolean>()
+  const isStatic = (e: import("typescript").Expression): boolean => {
+    const u = ts.isParenthesizedExpression(e) || ts.isAsExpression(e) ? e.expression : e
+    if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return true
+    if (ts.isIdentifier(u)) return out.get(u.text) === true
+    if (ts.isTemplateExpression(u)) return u.templateSpans.every((s) => isStatic(s.expression))
+    if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.PlusToken) return isStatic(u.left) && isStatic(u.right)
+    return false
+  }
+  const visit = (n: import("typescript").Node): void => {
+    if (ts.isVariableStatement(n) && (n.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const d of n.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && isStatic(d.initializer)) out.set(d.name.text, true)
+      }
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return out
+}
+
+const isStaticHtmlExpr = (ts: typeof import("typescript"), expr: import("typescript").Node | undefined, statics: ReadonlyMap<string, boolean>): boolean => {
+  if (!expr) return false
+  const e = ts.isJsxExpression(expr) ? expr.expression : expr
+  if (!e || !ts.isObjectLiteralExpression(e)) return false
+  const htmlProp = e.properties.find((p) => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) ? p.name.text : p.name.getText()) === "__html")
+  if (!htmlProp || !ts.isPropertyAssignment(htmlProp)) return false
+  const v = ts.isParenthesizedExpression(htmlProp.initializer) || ts.isAsExpression(htmlProp.initializer) ? htmlProp.initializer.expression : htmlProp.initializer
+  if (ts.isStringLiteral(v) || ts.isNoSubstitutionTemplateLiteral(v)) return true
+  if (ts.isIdentifier(v)) return statics.get(v.text) === true
+  if (ts.isTemplateExpression(v))
+    return v.templateSpans.every((s) => ts.isStringLiteral(s.expression) || (ts.isIdentifier(s.expression) && statics.get(s.expression.text) === true))
+  return false
+}
+
+const isJsonLdAttrs = (ts: typeof import("typescript"), tag: string, attrs: import("typescript").JsxAttributes): boolean =>
+  tag === "script" &&
+  attrs.properties.some((p) => ts.isJsxAttribute(p) && ts.isIdentifier(p.name) && p.name.text === "type" && getStringLiteralValue(ts, p.initializer) === "application/ld+json")
+
 const scanAstSafetyAndBranches = (
   ts: typeof import("typescript"),
   sf: import("typescript").SourceFile,
@@ -264,11 +177,16 @@ const scanAstSafetyAndBranches = (
 ): number => {
   let branches = 0
   const lineAt = (node: import("typescript").Node): number => lineOf(sf, node)
+  const statics = checkSafety ? collectStaticStrings(ts, sf) : new Map<string, boolean>()
+
+  const pushIssue = (code: AuditIssue["code"], node: import("typescript").Node, message: string): void => {
+    issues.push({ severity: "error", code, file: relFile, line: lineAt(node), level: "static-ir-proved", message })
+  }
 
   const visit = (node: import("typescript").Node): void => {
-    if (countBranchNodes) {
-      if (
-        ts.isIfStatement(node) ||
+    if (
+      countBranchNodes &&
+      (ts.isIfStatement(node) ||
         ts.isConditionalExpression(node) ||
         ts.isCaseClause(node) ||
         ts.isCatchClause(node) ||
@@ -277,10 +195,9 @@ const scanAstSafetyAndBranches = (
         ts.isForStatement(node) ||
         ts.isForInStatement(node) ||
         ts.isForOfStatement(node) ||
-        (ts.isBinaryExpression(node) && isLogicalBranchOp(ts, node.operatorToken.kind))
-      ) {
-        branches += 1
-      }
+        (ts.isBinaryExpression(node) && isLogicalBranchOp(ts, node.operatorToken.kind)))
+    ) {
+      branches += 1
     }
 
     if (checkSafety) {
@@ -291,49 +208,32 @@ const scanAstSafetyAndBranches = (
           if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue
           const name = attr.name.text
           if (name === "dangerouslySetInnerHTML") {
-            issues.push({ severity: "error", code: "dangerous-html", file: relFile, line: lineAt(attr), message: "dangerouslySetInnerHTML is forbidden in audited UI components." })
-          } else if (URL_ATTRS.has(name) && isJsUrl(getStringLiteralValue(ts, attr.initializer))) {
-            issues.push({ severity: "error", code: "javascript-url", file: relFile, line: lineAt(attr), message: "javascript: URLs are forbidden." })
-          } else if (CLICK_ATTRS.has(name) && isLower && !isNativeInteractiveTag(tag) && !hasKeyboardOrRole(ts, node.attributes, tag)) {
-            issues.push({
-              severity: "error",
-              code: "non-control-click",
-              file: relFile,
-              line: lineAt(attr),
-              message: `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`,
-            })
-          }
+            const isSafeStatic = (tag === "style" || tag === "script") && isStaticHtmlExpr(ts, attr.initializer, statics)
+            if (!isJsonLdAttrs(ts, tag, node.attributes) && !isSafeStatic) pushIssue("dangerous-html", attr, "dangerouslySetInnerHTML is forbidden in audited UI components.")
+          } else if (URL_ATTRS.has(name) && isJsUrl(getStringLiteralValue(ts, attr.initializer))) pushIssue("javascript-url", attr, "javascript: URLs are forbidden.")
+          else if (CLICK_ATTRS.has(name) && isLower && !isInteractiveTag(tag) && !hasKeyboardOrRole(ts, node.attributes, tag))
+            pushIssue("non-control-click", attr, `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`)
         }
       } else if (ts.isCallExpression(node)) {
         const callee = ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : ""
-        if (callee === "createElement" && node.arguments.length >= 2) {
-          const tag = getStringLiteralValue(ts, node.arguments[0])
-          const props = node.arguments[1]
-          if (props !== undefined && ts.isObjectLiteralExpression(props)) {
-            const isLower = tag !== undefined && tag.length > 0 && tag.charCodeAt(0) >= 97 && tag.charCodeAt(0) <= 122
-            for (const prop of props.properties) {
-              if (!ts.isPropertyAssignment(prop)) continue
-              const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : ""
-              if (key === "dangerouslySetInnerHTML") {
-                issues.push({
-                  severity: "error",
-                  code: "dangerous-html",
-                  file: relFile,
-                  line: lineAt(prop),
-                  message: "dangerouslySetInnerHTML is forbidden in audited UI components.",
-                })
-              } else if (URL_ATTRS.has(key) && isJsUrl(getStringLiteralValue(ts, prop.initializer))) {
-                issues.push({ severity: "error", code: "javascript-url", file: relFile, line: lineAt(prop), message: "javascript: URLs are forbidden." })
-              } else if (CLICK_ATTRS.has(key) && isLower && !isNativeInteractiveTag(tag!)) {
-                issues.push({
-                  severity: "error",
-                  code: "non-control-click",
-                  file: relFile,
-                  line: lineAt(prop),
-                  message: `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`,
-                })
-              }
-            }
+        const props = callee === "createElement" && node.arguments.length >= 2 ? node.arguments[1] : undefined
+        if (props !== undefined && ts.isObjectLiteralExpression(props)) {
+          const tag = getStringLiteralValue(ts, node.arguments[0]) ?? ""
+          const isLower = tag.length > 0 && tag.charCodeAt(0) >= 97 && tag.charCodeAt(0) <= 122
+          const isJsonLd =
+            tag === "script" &&
+            props.properties.some(
+              (p) => ts.isPropertyAssignment(p) && p.name.getText().replace(/['"]/g, "") === "type" && getStringLiteralValue(ts, p.initializer) === "application/ld+json"
+            )
+          for (const prop of props.properties) {
+            if (!ts.isPropertyAssignment(prop)) continue
+            const key = ts.isIdentifier(prop.name) ? prop.name.text : ts.isStringLiteral(prop.name) ? prop.name.text : ""
+            if (key === "dangerouslySetInnerHTML") {
+              const isSafeStatic = (tag === "style" || tag === "script") && isStaticHtmlExpr(ts, prop.initializer, statics)
+              if (!isJsonLd && !isSafeStatic) pushIssue("dangerous-html", prop, "dangerouslySetInnerHTML is forbidden in audited UI components.")
+            } else if (URL_ATTRS.has(key) && isJsUrl(getStringLiteralValue(ts, prop.initializer))) pushIssue("javascript-url", prop, "javascript: URLs are forbidden.")
+            else if (CLICK_ATTRS.has(key) && isLower && !isInteractiveTag(tag))
+              pushIssue("non-control-click", prop, `Click handler attached to non-interactive element <${tag}>. Use <button> or <a>.`)
           }
         }
       }

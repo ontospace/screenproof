@@ -2,6 +2,7 @@
 import { verifyStatechart, verifyTemporalProperties, type Statechart } from "../../../check/statechart/index"
 import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
 import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../../ast-utils"
+import { checkBlurClickSmt, checkDoubleSubmitSmt, type ConcurrencySmtOptions } from "./interleaving-z3"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -24,7 +25,7 @@ export interface EventLoopFinding {
   readonly trace?: readonly string[]
 }
 
-export interface EventLoopOptions {
+export interface EventLoopOptions extends ConcurrencySmtOptions {
   readonly fileName?: string
   readonly sourceFile?: TsSourceFile
   readonly usesShadowDom?: boolean
@@ -152,7 +153,13 @@ const modelCheckBlur = (line: number, tag: string, clickLine: number, guarded: b
   }
 }
 
-const checkBlurUnmountsClick = (ts: TsModule, sf: TsSourceFile, fnMap: ReadonlyMap<string, string>, findings: EventLoopFinding[]): number => {
+const checkBlurUnmountsClick = (
+  ts: TsModule,
+  sf: TsSourceFile,
+  fnMap: ReadonlyMap<string, string>,
+  findings: EventLoopFinding[],
+  guardedSmt: Set<EventLoopFindingCode>
+): number => {
   let checked = 0
   const evaluateScope = (root: TsNode, stopAtNested: boolean): void => {
     const { blurNodes, clickItems } = scanBlurScope(ts, sf, root, fnMap, stopAtNested)
@@ -164,6 +171,7 @@ const checkBlurUnmountsClick = (ts: TsModule, sf: TsSourceFile, fnMap: ReadonlyM
       const guarded = relatedGuard || unguardedClick === undefined
       const f = modelCheckBlur(b.line, unguardedClick?.tag ?? clickItems[0]!.tag, unguardedClick?.line ?? clickItems[0]!.line, guarded)
       if (f !== undefined) findings.push(f)
+      else guardedSmt.add("blur-unmounts-click")
     }
   }
   let sawFn = false
@@ -199,7 +207,7 @@ const isSubmitGuarded = (text: string): boolean => {
   return hasRefLock || /\bflushSync\s*\(/.test(text) || /idempotency[-_]?key/i.test(text)
 }
 
-const checkDoubleSubmit = (ts: TsModule, sf: TsSourceFile, findings: EventLoopFinding[]): number => {
+const checkDoubleSubmit = (ts: TsModule, sf: TsSourceFile, findings: EventLoopFinding[], guardedSmt: Set<EventLoopFindingCode>): number => {
   let checked = 0
   const visit = (n: TsNode): void => {
     const isFn = ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)
@@ -221,7 +229,7 @@ const checkDoubleSubmit = (ts: TsModule, sf: TsSourceFile, findings: EventLoopFi
             witness: formatPath(res.trace),
             ...(res.trace !== undefined ? { trace: res.trace } : {}),
           })
-        }
+        } else guardedSmt.add("double-submit-before-commit")
       }
     }
     ts.forEachChild(n, visit)
@@ -436,17 +444,39 @@ export const verifyEventLoop = async (source: string, opts: EventLoopOptions = {
   const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
   const fnMap = collectLocalFunctions(ts, sf)
   const findings: EventLoopFinding[] = []
+  const guardedSmt = new Set<EventLoopFindingCode>()
   let checkedModels = 0
-  checkedModels += checkBlurUnmountsClick(ts, sf, fnMap, findings)
-  checkedModels += checkDoubleSubmit(ts, sf, findings)
+  checkedModels += checkBlurUnmountsClick(ts, sf, fnMap, findings, guardedSmt)
+  checkedModels += checkDoubleSubmit(ts, sf, findings, guardedSmt)
   checkedModels += checkPortalBubble(ts, sf, fnMap, findings)
   checkedModels += checkShadowDomRetargeting(ts, sf, opts.usesShadowDom === true, findings)
   checkedModels += checkImeComposition(ts, sf, fnMap, findings)
   checkedModels += checkUrlSyncBackButton(ts, sf, findings)
 
+  const smtReceipts: EngineReceipt[] = []
+  let usedSmt = false
+  if (opts.useSmt === true && checkedModels > 0 && opts.signal?.aborted !== true) {
+    for (const [idx, f] of findings.entries()) {
+      if (f.code !== "double-submit-before-commit" && f.code !== "blur-unmounts-click") continue
+      const smt = f.code === "double-submit-before-commit" ? await checkDoubleSubmitSmt(false, opts) : await checkBlurClickSmt(false, opts)
+      if (smt.status === "sat" && smt.witness !== undefined) {
+        usedSmt = true
+        findings[idx] = { ...f, level: "smt-proved", witness: smt.witness }
+      }
+    }
+    for (const code of guardedSmt) {
+      const smt = code === "double-submit-before-commit" ? await checkDoubleSubmitSmt(true, opts) : await checkBlurClickSmt(true, opts)
+      if (smt.status === "unsat" && smt.receipt !== undefined) {
+        usedSmt = true
+        smtReceipts.push(smt.receipt)
+      }
+    }
+  }
+
   const ok = findings.every((f) => f.severity !== "error")
-  const receipts: EngineReceipt[] =
-    ok && checkedModels > 0
+  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "model-checked"
+  const mcReceipts: EngineReceipt[] =
+    ok && checkedModels > 0 && smtReceipts.length === 0
       ? [
           mintEngineReceipt({
             ruleId: "screenproof/event-loop",
@@ -457,5 +487,5 @@ export const verifyEventLoop = async (source: string, opts: EventLoopOptions = {
           }),
         ]
       : []
-  return { ok, proofLevel: "model-checked", checkedModels, findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  return { ok, proofLevel, checkedModels, findings, receipts: [...smtReceipts, ...mcReceipts], trustBoundary: TRUST_BOUNDARY }
 }
