@@ -5,6 +5,7 @@ import { parseSource } from "../lang/ts/client"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { loadTypeScript } from "../verify/ast-utils"
+import { isScriptFile } from "../verify/script-files"
 import { hasContractDirective, parseContracts } from "../verify/ts-dafny/contracts"
 import { EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { scanProjectFiles } from "./fs-scan"
@@ -173,7 +174,7 @@ const formatGuardCheck = (fnName: string, reqExpr: string, mode: GuardMode): str
 
 const buildImportSpecifier = (sourceAbs: string, outputAbs: string): string => {
   let rel = relative(dirname(outputAbs), sourceAbs).replaceAll("\\", "/")
-  rel = rel.replace(/\.(?:tsx?|mts|cts)$/, "")
+  if (/\.(?:tsx?|mts|cts)$/.test(rel)) rel = rel.replace(/\.(?:tsx?|mts|cts)$/, "")
   return rel.startsWith(".") ? rel : `./${rel}`
 }
 
@@ -186,6 +187,7 @@ const buildGuardedSource = async (
 ): Promise<GeneratedGuardFile | undefined> => {
   if (targets.length === 0) return undefined
   const warnings = targets.flatMap((t) => t.warnings)
+  const isJs = /\.(?:jsx?|mjs|cjs)$/i.test(sourceAbs)
   const wrappers = targets.map((t) => {
     const sigParams = t.params.map((p) => p.decl).join(", ")
     const callArgs = t.params.map((p) => p.name).join(", ")
@@ -197,8 +199,9 @@ const buildGuardedSource = async (
     const checks = [...numChecks, ...t.requires.map((expr) => formatGuardCheck(t.exportName, expr, mode))].join("\n")
     const callee = t.isDefault ? "raw.default" : `raw.${t.exportName}`
     const body = [checks, `  return ${callee}(${callArgs})`].filter((l) => l.length > 0).join("\n")
-    if (t.isDefault) return `export default function ${t.name}(${sigParams}): ReturnType<typeof raw.default> {\n${body}\n}`
-    return `export function ${t.exportName}(${sigParams}): ReturnType<typeof raw.${t.exportName}> {\n${body}\n}`
+    const ret = isJs ? "" : t.isDefault ? ": ReturnType<typeof raw.default>" : `: ReturnType<typeof raw.${t.exportName}>`
+    if (t.isDefault) return `export default function ${t.name}(${sigParams})${ret} {\n${body}\n}`
+    return `export function ${t.exportName}(${sigParams})${ret} {\n${body}\n}`
   })
   const importSpec = buildImportSpecifier(sourceAbs, outputAbs)
   const header = [
@@ -217,7 +220,9 @@ const buildGuardedSource = async (
 }
 
 const outputPathFor = (sourceAbs: string, rootDir: string, outDir: string | undefined): string => {
-  const base = sourceAbs.replace(/\.(?:tsx?|mts|cts)$/, ".guarded.ts")
+  const base = /\.(?:jsx?|mjs|cjs)$/i.test(sourceAbs)
+    ? sourceAbs.replace(/\.(?:jsx?|mjs|cjs)$/i, (ext) => `.guarded${ext.toLowerCase().replace("jsx", "js")}`)
+    : sourceAbs.replace(/\.(?:tsx?|mts|cts)$/i, ".guarded.ts")
   if (outDir === undefined) return base
   const rel = relative(rootDir, base)
   return join(resolve(outDir), rel.startsWith("..") ? basename(base) : rel)
@@ -237,7 +242,7 @@ export const generateGuardFiles = async (opts: GenerateGuardsOptions): Promise<G
   let skippedCount = 0
 
   for (const rel of relFiles) {
-    if (!/\.(?:tsx?|mts|cts)$/i.test(rel) || /\.guarded\.ts$/i.test(rel)) continue
+    if (!isScriptFile(rel) || /\.guarded\.(?:ts|js|mjs|cjs)$/i.test(rel)) continue
     const sourceAbs = resolve(rootDir, rel)
     const code = readFileSync(sourceAbs, "utf8")
     if (!hasContractDirective(code) && !/\/\/@\s*requires\b|@screenproof-requires\b/.test(code)) {

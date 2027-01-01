@@ -279,6 +279,8 @@ export interface IrFunction {
   readonly hasContracts: boolean
   readonly explicitReal?: boolean
   readonly hasReferenceModel?: boolean
+  /** An input or result of a JavaScript function that needs a JSDoc type. */
+  readonly missingType?: string
   /** Original calls replaced by their source frames. Contracts on these callees remain separate proof obligations. */
   readonly expandedCalls?: readonly string[]
   /** The source parameter list needs JavaScript binding semantics beyond positional assignment. */

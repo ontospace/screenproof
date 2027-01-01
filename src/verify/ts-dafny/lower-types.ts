@@ -344,7 +344,8 @@ export const lowerTypeNode = async (ts: TsModule, node: TypeNode | undefined, en
       return nullType
   }
   if (ts.isFunctionTypeNode(node)) return await predicateType(ts, node, env)
-  if (ts.isParenthesizedTypeNode(node)) return await lowerTypeNode(ts, node.type, env, preferReal)
+  // JSDoc `number=` and `!number` add no value. The parameter itself records the optional part.
+  if (ts.isParenthesizedTypeNode(node) || ts.isJSDocOptionalType(node) || ts.isJSDocNonNullableType(node)) return await lowerTypeNode(ts, node.type, env, preferReal)
   if (ts.isIndexedAccessTypeNode(node)) return await indexedType(ts, node, env, preferReal)
   if (ts.isArrayTypeNode(node)) {
     const elem = await lowerTypeNode(ts, node.elementType, env, preferReal)

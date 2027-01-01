@@ -4,6 +4,7 @@ import { FlowHeap } from "./float-heap-store"
 import type { TsExpression } from "../ast-utils"
 import { textValue, selectValue, nullish, type Value, type FlowState, type FloatModel } from "./float-model"
 import { constOf, type Scalar } from "./float-terms"
+import { excludesType } from "./float-untyped"
 export const concreteValue = (v: Value): Scalar | string | null | undefined => {
   if (constOf(v.nil) === true) return null
   if (constOf(v.undef) === true || constOf(nullish(v)) !== false) return undefined
@@ -57,6 +58,7 @@ export const runtimeType = (m: FloatModel, v: Value): Value => {
   let tag = textValue(ty)
   if (v.kind === "opaque" || m.runtimeInputs.has(v)) {
     for (const k of ["function", "boolean", "symbol", "bigint", "number", "string"]) {
+      if (excludesType(v, k)) continue
       tag = selectValue(m.fresh("runtime type " + k, "Bool", false), textValue(k), tag)!
     }
   }

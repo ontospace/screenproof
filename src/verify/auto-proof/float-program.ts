@@ -11,6 +11,7 @@ import { classInputNeedsHistory, classOwnerOf, classResultPermitsAbsence, visitC
 import { classModuleHistory } from "./float-class-module"
 import type { ClassHistory } from "./float-class-history"
 import { hoistNamespaces, moduleClassValues } from "./float-class-exports"
+import { deferredFiles, hoistCommonJs, isCommonJs, loadCommonJs, runModule } from "./float-commonjs"
 import type { ClassScope } from "./float-class-scope"
 import { bindPattern } from "./float-binding"
 import type { TsSourceFile } from "../ast-utils"
@@ -38,7 +39,7 @@ import {
   type Frame,
   type Value,
 } from "./float-model"
-import { hoistFunctions, runStatement, runStatements, type StatementHost } from "./float-stmt"
+import { hoistFunctions, runStatements, type StatementHost } from "./float-stmt"
 import { unfoldCalls, type RecursiveContext } from "./float-unfold"
 import { FALSE, literal } from "./float-terms"
 import { symbolConstructor } from "./float-symbols"
@@ -85,17 +86,20 @@ const lowerGraph = async (
   const studies: LoopStudy[] = []
   const moduleState = emptyFlow()
   await hoistNamespaces(m, moduleState, allFiles)
+  m.hasCommonJs = allFiles.some((sf) => isCommonJs(ts, sf))
+  hoistCommonJs(m, moduleState, allFiles)
   if (symbolGlobal) {
     const intrinsic = symbolConstructor(m, moduleState)
     const cell = await symbolCell(m, symbolGlobal)
     if (cell !== undefined) moduleState.cells.set(cell, intrinsic)
   }
-  for (const sf of allFiles) await hoistFunctions({ model: m, invoke: async () => [] }, sf.statements, moduleState)
+  for (const sf of allFiles) await hoistFunctions({ model: m, load: async () => [], invoke: async () => [] }, sf.statements, moduleState)
   const used = new Set<Fn>()
   const contexts = new Map<Fn, RecursiveContext[]>()
   const activeCalls = new Set<string>()
   const host: StatementHost = {
     model: m,
+    load: async (sf, s) => await loadCommonJs(host, sf, s),
     loop: async (node, s, frame, label) => await lowerLoop(host, studies, node, s, frame, label),
     staticBlock: async (node, s, lexical, frame) => {
       const scoped: StatementHost = { ...host, lexical, loop: async (n, st, f, label) => await lowerLoop(scoped, studies, n, st, f, label) }
@@ -285,19 +289,20 @@ const lowerGraph = async (
 
   // Initialize module bindings before checking exported entry points.
   let modules: FlowState[] = [moduleState]
+  const deferred = deferredFiles(prog, allFiles)
   for (const sf of allFiles) {
     if (opts.signal?.aborted) break
+    if (deferred.has(sf)) continue
     m.steps = m.loopCount = 0
-    for (const stmt of sf.statements) {
-      if (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt) || ts.isModuleDeclaration(stmt) || ts.isEnumDeclaration(stmt)) continue
-      modules = await flatMapAsync(modules, async (s) => (await runStatement(host, stmt, s)).filter((p) => p.completion === "next").map((p) => p.state))
-      if (modules.length > 4)
-        modules = compress(
-          m,
-          modules.map((state) => ({ state, completion: "next" as const })),
-          4
-        ).map((p) => p.state)
-    }
+    const loaded = isCommonJs(ts, sf)
+      ? (await flatMapAsync(modules, async (s) => await loadCommonJs(host, sf, s))).filter((p) => !p.thrown)
+      : (await runModule(host, sf, modules)).filter((p) => p.completion === "next")
+    modules = loaded.map((p) => p.state)
+  }
+  if (!modules.length && !opts.signal?.aborted) {
+    // No modeled path completes startup. Keep every function in the report.
+    moduleState.gaps.add("module initialization throws on every modeled path")
+    modules = [moduleState]
   }
   for (const [cell, v] of moduleState.cells) if (v.kind === "fn") m.moduleCells.set(cell, v)
 

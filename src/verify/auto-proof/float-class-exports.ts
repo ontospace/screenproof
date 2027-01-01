@@ -5,6 +5,7 @@ import { hasIndex, readIndexed } from "./float-array"
 import { classCallableCaptures, classRefGraph } from "./float-class-graph"
 import { symbolCell, UNDEF, value, type FloatModel, type FlowState, type Value } from "./float-model"
 import { constOf, literal } from "./float-terms"
+import { exported, isCommonJs } from "./float-commonjs"
 
 const namespaceCell = (file: TsSourceFile): string => "module-namespace:" + file.fileName
 
@@ -150,7 +151,7 @@ export const moduleClassValues = async (m: FloatModel, s: FlowState, file: TsSou
         return sym.valueDeclaration ?? sym.declarations?.[0] ?? []
       })
     : file.statements.flatMap<TsNode>((n) => (ts.isVariableStatement(n) ? n.declarationList.declarations : n))
-  const roots = await flatMapAsync(declarations, async (d) => (await declarationValue(m, s, d)) ?? [])
+  const roots = isCommonJs(ts, file) ? [await exported(m, s, file)] : await flatMapAsync(declarations, async (d) => (await declarationValue(m, s, d)) ?? [])
   const reached = new Set<number>()
   const classes: Value[] = []
   const visit = async (v: Value) => {

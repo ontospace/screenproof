@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
 import { createModuleHost, ModuleKind, ModuleResolutionKind, type CompilerOptions } from "../../lang/ts"
+import { isScriptFile } from "../script-files"
 
 const PACKAGE_OPTIONS: CompilerOptions = { module: ModuleKind.ESNext, moduleResolution: ModuleResolutionKind.Bundler, resolvePackageJsonExports: true }
 
@@ -128,7 +129,7 @@ export const workspaceResolver = (read: Read, virtual?: ReadonlyMap<string, stri
     }
     const host = createModuleHost(content)
     const resolved = await host.resolve(spec, dirname(from), PACKAGE_OPTIONS).finally(host.dispose)
-    if (!resolved || !/\.[cm]?tsx?$/.test(resolved.resolvedFileName) || DECLARATION.test(resolved.resolvedFileName)) return
+    if (!resolved || !isScriptFile(resolved.resolvedFileName)) return
     return map(resolved.resolvedFileName)
   }
 }

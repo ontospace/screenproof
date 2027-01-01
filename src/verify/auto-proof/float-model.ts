@@ -334,6 +334,7 @@ export class FloatModel {
   compactPaths = false
   exhausted = false
   hasClasses = false
+  hasCommonJs = false
 
   constructor(prog: DataflowProgram, opts: AutoProofOptions, runtimeCheck = false) {
     this.runtimeCheck = runtimeCheck

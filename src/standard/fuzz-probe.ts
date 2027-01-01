@@ -5,8 +5,8 @@ import type { ProjectSnapshot } from "../kernel/types"
 import type { UiMachineModule } from "../machine"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { fuzzUiMachine, type MessageGenerator } from "../testing/index"
+import { isScriptFile } from "../verify/script-files"
 
-const FUZZABLE_EXT_RE = /\.(?:ts|tsx|mts|cts)$/
 const EXPORT_INIT_RE = /\bexport\s+(?:const|let|var|function|async\s+function)\s+init\b|\bexport\s*\{[^}]*\binit\b[^}]*\}/
 const EXPORT_UPDATE_RE = /\bexport\s+(?:const|let|var|function|async\s+function)\s+update\b|\bexport\s*\{[^}]*\bupdate\b[^}]*\}/
 const EXPORT_GEN_RE =
@@ -111,7 +111,7 @@ export const runAutoFuzzAudit = async (opts: {
   const trustBoundary: TrustBoundaryItem[] = []
   for (const rel of opts.project.files) {
     if (opts.signal?.aborted) break
-    if (!FUZZABLE_EXT_RE.test(rel) || rel.endsWith(".d.ts")) continue
+    if (!isScriptFile(rel)) continue
     if (opts.onlyFiles !== undefined && !opts.onlyFiles.has(rel)) continue
     const source = opts.project.readFile(rel)
     if (source === undefined || !isFuzzableMachineSource(source)) continue

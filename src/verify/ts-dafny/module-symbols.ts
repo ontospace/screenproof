@@ -1,5 +1,6 @@
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow/program"
+import { isExportLiteral } from "./commonjs-exports"
 import type { FnNode } from "./lower-stmt-decls"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_REAL, PRIM_STRING, UNKNOWN_TYPE } from "./lower-types"
 import { hasOpaqueBigIntCarrier } from "./opaque-bigint"
@@ -32,6 +33,9 @@ export const createModuleSymbols = (ts: TsModule, ast: () => CheckerIndex | Prom
     const visited = new Set<Symbol>()
     while (sym && sym.flags & ts.SymbolFlags.Alias) {
       if (visited.has(sym) || (!type && sym.declarations?.some((d) => ts.isTypeOnlyImportOrExportDeclaration(d)))) return undefined
+      // A `require` result in a `let` or `var` binding can change.
+      const binding = sym.declarations?.[0]
+      if (binding && (ts.isVariableDeclaration(binding) || ts.isBindingElement(binding)) && !(ts.getCombinedNodeFlags(binding) & ts.NodeFlags.Const)) return undefined
       visited.add(sym)
       sym = await checker.getImmediateAliasedSymbol(sym)
     }
@@ -51,6 +55,15 @@ export const createModuleSymbols = (ts: TsModule, ast: () => CheckerIndex | Prom
   }
   const value = async (sym: Symbol | undefined) => {
     let decl = sym?.valueDeclaration
+    if (decl && (ts.isShorthandPropertyAssignment(decl) || ts.isPropertyAssignment(decl)) && isExportLiteral(ts, decl.parent)) {
+      const { checker } = (await ast()).program
+      const local = ts.isShorthandPropertyAssignment(decl)
+        ? await checker.getShorthandAssignmentValueSymbol(decl)
+        : ts.isIdentifier(decl.initializer)
+          ? await checker.getSymbolAtLocation(decl.initializer)
+          : undefined
+      decl = (await deref(local))?.valueDeclaration
+    }
     const seen = new Set<Declaration>()
     while (decl && ts.isVariableDeclaration(decl) && decl.initializer) {
       if (seen.has(decl) || !ts.isVariableDeclarationList(decl.parent) || !(decl.parent.flags & ts.NodeFlags.Const)) return undefined
@@ -175,6 +188,11 @@ export const createModuleSymbols = (ts: TsModule, ast: () => CheckerIndex | Prom
     const sig = await checker.getSignatureFromDeclaration(copy)
     return sig ? scalar(await checker.getReturnTypeOfSignature(sig), preferReal) : UNKNOWN_TYPE
   }
+  /** Scalar type of a parameter that has no annotation of its own, such as one under a JSDoc `@type`. */
+  const parameterType = async (p: import("../../lang/ts").ParameterDeclaration, preferReal: boolean): Promise<IrType> => {
+    const copy = (await ast()).nodes.get(p.getSourceFile().fileName)?.get(p.name.getStart())
+    return copy ? scalar(await (await ast()).program.checker.getTypeAtLocation(copy), preferReal) : UNKNOWN_TYPE
+  }
   const opaqueBigInt = async (node: import("../../lang/ts").TypeAliasDeclaration) => await hasOpaqueBigIntCarrier(ts, node, await ast())
-  return { opaqueBigInt, expression, contract, enumObject, enumMember, enumContract, typeDeclaration, typeImport, declaredBrand, returnType }
+  return { opaqueBigInt, expression, contract, enumObject, enumMember, enumContract, typeDeclaration, typeImport, declaredBrand, returnType, parameterType }
 }

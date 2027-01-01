@@ -1,4 +1,4 @@
-import { flatMapAsync, forEachChildAsync } from "../../lang/ts/async"
+import { flatMapAsync, forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
 import { parameterValues } from "./float-arguments"
 import { parameters } from "./float-functions"
@@ -7,10 +7,12 @@ import { liveBuiltin } from "./float-primitives"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { constOf } from "./float-terms"
 import { symbolReceiver } from "./float-symbols"
+import { allKinds, inJavaScript, isUntyped, numberOrOther } from "./float-untyped"
 
 export const rootArguments = async (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): Promise<{ state: FlowState; args: Value[] }[]> => {
   let entries: { state: FlowState; args: Value[] }[] = [{ state: entry, args: [] }]
   const alternatives: { index: number; label: string; choices: NonNullable<Awaited<ReturnType<typeof primitiveChoices>>> }[] = []
+  const untyped: { index: number; label: string }[] = []
   for (const [i, p] of parameters(m.ts, fn).entries()) {
     if (i < head.length && !p.dotDotDotToken) {
       for (const row of entries) row.args.push(head[i]!)
@@ -22,6 +24,7 @@ export const rootArguments = async (m: FloatModel, fn: Fn, entry: FlowState, hea
     const label = own === undefined ? p.name.getText() : `${own}.${method}.${p.name.getText()}`
     const choices = !p.dotDotDotToken && (await primitiveChoices(m, t, !!p.initializer || !!p.questionToken))
     if (choices) alternatives.push({ index: i, label, choices })
+    else if (isUntyped(m, p, t)) untyped.push({ index: i, label })
     entries = await flatMapAsync(entries, async ({ state, args }) => {
       const distinct = cloneFlow(state)
       let next = await m.fromAnnotation(distinct, t, p.type, label, true, p.questionToken !== undefined)
@@ -75,7 +78,24 @@ export const rootArguments = async (m: FloatModel, fn: Fn, entry: FlowState, hea
       (await choices.split(state, label)).map(({ state: next, item }) => ({ state: next, args: args.with(index, item) }))
     )
   }
+  // Use all kinds when one input is untyped. More inputs use the two-way split.
+  // An input past the limit stays opaque, and each rule on it gives a reason.
+  for (const { index, label } of untyped) {
+    const partitions = untyped.length === 1 && entries.length === 1 ? allKinds(m) : numberOrOther(m)
+    if (entries.length * partitions.length > Math.min(8, m.pathLimit)) break
+    entries = await flatMapAsync(entries, async ({ state, args }) =>
+      mapAsync(partitions, async (partition) => {
+        const next = cloneFlow(state)
+        return { state: next, args: args.with(index, await partition(next, label)) }
+      })
+    )
+  }
   return entries
+}
+
+const usesReceiver = (ts: FloatModel["ts"], fn: Fn): boolean => {
+  const visit = (n: TsNode): boolean => n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword || ts.forEachChild(n, visit) === true
+  return visit(fn)
 }
 
 export const externallyMutableBindings = async (m: FloatModel, functions: readonly Fn[], snapshot: FlowState): Promise<Set<number>> => {
@@ -108,7 +128,9 @@ export const externallyMutableBindings = async (m: FloatModel, functions: readon
         if (ts.isPropertyAccessExpression(callee) && !/^(?:slice|at|indexOf|lastIndexOf|has|get|join|includes|keys|values|entries)$/.test(callee.name.text)) {
           const id = await refOf(callee.expression)
           const method = id !== undefined && symbolReceiver(snapshot, id) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined
-          if (!(method?.kind === "known-object" && method.symbolMethod)) await note(callee.expression)
+          // A known function that never uses `this` cannot write its receiver.
+          const own = id !== undefined && inJavaScript(callee) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined
+          if (!(method?.kind === "known-object" && method.symbolMethod) && !(own?.kind === "fn" && !usesReceiver(ts, own.fn))) await note(callee.expression)
         }
       }
     } else if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {

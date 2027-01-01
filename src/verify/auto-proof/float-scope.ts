@@ -1,6 +1,7 @@
 import { isTypeOnlyImport } from "../../lang/ts/compat"
 import type { TsSourceFile } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow"
+import { requiredFiles } from "./float-commonjs"
 
 /** A source file is an entry point to its own dependency graph. Unrelated
  * scripts neither supply branch conditions nor prevent module execution. */
@@ -9,7 +10,7 @@ export const entryGraphs = async (prog: DataflowProgram, files: readonly TsSourc
   const known = new Set(files)
   const edges = new Map<TsSourceFile, TsSourceFile[]>()
   for (const sf of files) {
-    const imports: TsSourceFile[] = []
+    const imports = requiredFiles(prog, sf).filter((dependency) => known.has(dependency))
     for (const stmt of sf.statements) {
       if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue
       if (ts.isImportDeclaration(stmt) ? isTypeOnlyImport(stmt.importClause) : stmt.isTypeOnly) continue

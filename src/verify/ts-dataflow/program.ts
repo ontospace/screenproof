@@ -18,6 +18,8 @@ export interface DataflowProgram {
   readonly resolveSourceFile: (from: string, specifier: string) => TsSourceFile | undefined
   readonly symbolOf: (node: TsNode) => Promise<import("../../lang/ts").Symbol | undefined>
   readonly symbolId: (node: TsNode) => Promise<string | undefined>
+  /** True for a JavaScript variable that copies a `require` result. The checker reports it as an alias of the export. */
+  readonly isRequireBinding: (node: TsNode) => Promise<boolean>
   readonly isPromiseType: (exprOrType: TsExpression | import("../../lang/ts").Type) => Promise<boolean>
   readonly isNumericType: (expr: TsExpression) => Promise<boolean>
   readonly isMutableCollection: (expr: TsExpression) => Promise<boolean>
@@ -197,8 +199,16 @@ export const createDataflowProgram = async (ts: TsModule, files: readonly Datafl
     return sym
   }
 
+  // `const { x } = require(...)` copies a value. It is not a live binding, so it needs its own identity.
+  const requireBinding = async (node: TsNode): Promise<import("../../lang/ts").Symbol | undefined> => {
+    const sym = await checker.getSymbolAtLocation(node)
+    const decl = sym && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? sym.declarations?.[0] : undefined
+    return decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl)) ? sym : undefined
+  }
+  const isRequireBinding = async (node: TsNode): Promise<boolean> => (await requireBinding(node)) !== undefined
+
   const symbolId = async (node: TsNode): Promise<string | undefined> => {
-    const sym = await symbolOf(node)
+    const sym = (await requireBinding(node)) ?? (await symbolOf(node))
     if (!sym) return undefined
     const cached = symIds.get(sym)
     if (cached) return cached
@@ -286,7 +296,21 @@ export const createDataflowProgram = async (ts: TsModule, files: readonly Datafl
     const path = sourcePath(from, spec)
     return path ? getSourceFile(path) : undefined
   }
-  return { ts, program, checker, getSourceFile, resolveSourceFile, symbolOf, symbolId, isPromiseType, isNumericType, isMutableCollection, resolveCalleeDecl, isKnownConstantBool }
+  return {
+    ts,
+    program,
+    checker,
+    getSourceFile,
+    resolveSourceFile,
+    symbolOf,
+    symbolId,
+    isRequireBinding,
+    isPromiseType,
+    isNumericType,
+    isMutableCollection,
+    resolveCalleeDecl,
+    isKnownConstantBool,
+  }
 }
 
 const filesKey = (files: readonly DataflowFile[]): string =>

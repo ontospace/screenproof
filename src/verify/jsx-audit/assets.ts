@@ -1,12 +1,13 @@
 import { syntaxErrorsOf } from "../../lang/ts"
 import { parseSource } from "../../lang/ts/client"
+import parseContentSecurityPolicy from "content-security-policy-parser"
 import { parseSrcset } from "srcset"
 import type { Expression } from "../../lang/ts"
 import { unwrapExpr, type TsModule, loadTypeScript } from "../ast-utils"
 import { cssUrls, styleAttributeUrls, type AssetUrl } from "./css-urls"
 import { assetLocator, AuditResults } from "./findings"
 import { lowerHtml, type HtmlElement } from "./html"
-import { asciiLower, findSecretTokens, hasJavascriptScheme, isAsciiSpace } from "./languages"
+import { findSecretTokens, hasJavascriptScheme } from "./languages"
 import type { BuiltAsset, BundleSecurityReport } from "./types"
 
 const JAVASCRIPT_MIMES = new Set([
@@ -44,20 +45,9 @@ const isUrlField = ({ tag, namespace }: HtmlElement, name: string): boolean => {
   return fields?.has(tag) ?? false
 }
 
-const trimAscii = (value: string): string => {
-  let start = 0
-  let end = value.length
-  while (isAsciiSpace(value.charCodeAt(start))) start++
-  while (end > start && isAsciiSpace(value.charCodeAt(end - 1))) end--
-  return value.slice(start, end)
-}
+const trimAscii = (value: string): string => value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
 
-const hasDirective = (policy: string): boolean =>
-  policy.split(";").some((raw) => {
-    const directive = trimAscii(raw)
-    const first = asciiLower(directive.charCodeAt(0))
-    return (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
-  })
+const hasDirective = (policy: string): boolean => [...parseContentSecurityPolicy(policy).keys()].some((name) => /^[a-z0-9]/i.test(name))
 
 const sourceSetUrls = (value: string): string[] => parseSrcset(value).map(({ url }) => url)
 

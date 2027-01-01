@@ -1,5 +1,5 @@
 import type { Node, SourceFile } from "../../lang/ts"
-import { resolveLocalTsImport, type TsModule } from "../ast-utils"
+import { isTsxRel, resolveLocalTsImport, type TsModule } from "../ast-utils"
 import { asConstant, collectTerms, equal, evaluate, literal, op, or, type Term } from "../hydration/terms"
 import { exceedsBranchBudget } from "../audit-rules"
 import { DecisionEngine, formatWitness } from "./decision"
@@ -9,7 +9,20 @@ import type { Model } from "./model"
 import { knownInState } from "./operators"
 import { importsOf } from "./source-index"
 
-const DEFAULT_ENTRIES = ["src/main.tsx", "src/main.ts", "src/index.tsx", "src/index.ts", "main.tsx", "index.tsx"]
+const DEFAULT_ENTRIES = [
+  "src/main.tsx",
+  "src/main.ts",
+  "src/index.tsx",
+  "src/index.ts",
+  "main.tsx",
+  "index.tsx",
+  "src/main.jsx",
+  "src/main.js",
+  "src/index.jsx",
+  "src/index.js",
+  "main.jsx",
+  "index.jsx",
+]
 const NON_APP = new Set(["e2e", "playground", "example", "examples", "story", "stories", "fixture", "fixtures", "__tests__", ".worktrees"])
 const RESOURCE_EXTENSIONS = new Set(["css", "scss", "sass", "less", "json", "svg", "png", "jpg", "jpeg", "webp", "gif", "woff", "woff2", "ttf", "txt", "wasm", "ico"])
 
@@ -45,7 +58,7 @@ export const branchInventory = (ts: TsModule, source: SourceFile): BranchInvento
 
 export const checkBranchBudget = (ts: TsModule, source: SourceFile, max: number, results: AuditResults, severity: "warning" | "error") => {
   const file = relativeSourcePath(source)
-  if (!file.endsWith(".tsx") || !results.has("branch-budget")) return
+  if (!isTsxRel(file) || !results.has("branch-budget")) return
   const { decisions } = branchInventory(ts, source)
   if (exceedsBranchBudget(decisions, max))
     results.issue({
@@ -53,7 +66,7 @@ export const checkBranchBudget = (ts: TsModule, source: SourceFile, max: number,
       code: "branch-budget",
       severity,
       level: "unverified",
-      message: `TSX file has ${decisions} branch nodes (budget ${max}). Move state logic into a pure UI machine module.`,
+      message: `${file.endsWith(".jsx") ? "JSX" : "TSX"} file has ${decisions} branch nodes (budget ${max}). Move state logic into a pure UI machine module.`,
     })
 }
 
@@ -82,7 +95,7 @@ const canEscapeRelativeGraph = (specifier: string): boolean => {
 }
 
 const inApplication = (file: string): boolean =>
-  file.endsWith(".tsx") &&
+  isTsxRel(file) &&
   !file
     .split("/")
     .slice(0, -1)

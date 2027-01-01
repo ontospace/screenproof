@@ -18,6 +18,10 @@ export const defaultParameter = (ts: TsModule, p: import("../../lang/ts").Parame
   return UNKNOWN_TYPE
 }
 
+/** JSDoc writes a defaulted parameter as `[n=1]`, which also marks it optional.
+ * The default removes undefined before the body runs. */
+export const acceptsUndefined = (p: import("../../lang/ts").ParameterDeclaration): boolean => p.questionToken !== undefined && p.initializer === undefined
+
 // Root postconditions relate the body to its effective parameter values.
 // Quantifying the widened primitive already includes every default result.
 // Calls to this function still need JS parameter binding and argument order.
@@ -30,7 +34,7 @@ export const inertDefaultBindings = async (
 ): Promise<boolean> => {
   if (!fn.parameters.some((p) => p.initializer)) return false
   return await everyAsync(fn.parameters, async (p, i) => {
-    if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.questionToken) return false
+    if (!ts.isIdentifier(p.name) || p.dotDotDotToken || acceptsUndefined(p)) return false
     const init = p.initializer
     if (!init) return true
     const effective = params[i]?.type

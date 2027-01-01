@@ -7,6 +7,7 @@ import { capturedValue } from "./float-class-scope"
 import { classAt, classWrite, propertyKey } from "./float-classes"
 import { readElement, writeIndex, setProperty } from "./float-collections"
 import { demand } from "./float-demand"
+import { commonJsBinding } from "./float-commonjs"
 import { choosePath, evaluate, one, readProperty, step, type ExprHost } from "./float-expr"
 import { cloneFlow, fork, nullish, num, OBJECT, symbolCell, UNDEF, type ExprFlow, type FlowState, type Frame, type Value } from "./float-model"
 import { dynamicProperty, fieldHistory, literalKey } from "./float-records"
@@ -27,7 +28,7 @@ export const reference = async (host: ExprHost, s: FlowState, expr: TsExpression
   if (ts.isIdentifier(n)) {
     const key = await symbolCell(m, n)
     const scope = host.lexical?.scope ?? frame?.scope
-    const old = read && key !== undefined ? (capturedValue(m, s, scope, key) ?? s.cells.get(key)) : undefined
+    const old = read && key !== undefined ? (capturedValue(m, s, scope, key) ?? s.cells.get(key) ?? (await commonJsBinding(m, s, n))) : undefined
     return [
       {
         state: s,
@@ -61,18 +62,20 @@ export const reference = async (host: ExprHost, s: FlowState, expr: TsExpression
         const branches: RefFlow[] = read && empty === undefined ? [failed(fork(st, absent))] : []
         const prior = !read
           ? await one(recorded, UNDEF)
-          : key === undefined
-            ? await one(
-                recorded,
-                index === undefined
-                  ? dynamic && receiver.kind === "ref" && recorded.heap.has(receiver.id) && !classAt(recorded, receiver)
-                    ? fieldHistory(m, recorded.heap.get(receiver.id)!, dynamic)
-                    : m.unknown("computed assignment target")
-                  : ts.isElementAccessExpression(n)
-                    ? await readElement(m, recorded, n, receiver, num(index), frame)
-                    : m.unknown("numeric assignment target")
-              )
-            : await readProperty(host, recorded, receiver, key, n, frame, privateName)
+          : dynamic && receiver.kind === "opaque" && ts.isElementAccessExpression(n)
+            ? await one(recorded, await readElement(m, recorded, n, receiver, dynamic, frame))
+            : key === undefined
+              ? await one(
+                  recorded,
+                  index === undefined
+                    ? dynamic && receiver.kind === "ref" && recorded.heap.has(receiver.id) && !classAt(recorded, receiver)
+                      ? fieldHistory(m, recorded.heap.get(receiver.id)!, dynamic)
+                      : m.unknown("computed assignment target")
+                    : ts.isElementAccessExpression(n)
+                      ? await readElement(m, recorded, n, receiver, num(index), frame)
+                      : m.unknown("numeric assignment target")
+                )
+              : await readProperty(host, recorded, receiver, key, n, frame, privateName)
         for (const path of prior) {
           if (path.thrown) {
             branches.push(failed(path.state, path.value))

@@ -16,6 +16,7 @@ import type { TsExpression } from "../ast-utils"
 import { spreadLiteral } from "./float-spread"
 import { readObjectField } from "./float-alias"
 import { assertNonNull, readElement, readIndexed } from "./float-collections"
+import { commonJsBinding, importedCommonJs } from "./float-commonjs"
 import { lowerCall } from "./float-invoke"
 import { lowerNew } from "./float-new"
 import { classAt, classRead, defineClass, privateAccessValid, propertyKey } from "./float-classes"
@@ -56,6 +57,8 @@ export interface ExprHost {
   readonly model: FloatModel
   readonly lexical?: ClassLexical
   readonly staticBlock?: (node: import("../../lang/ts").ClassStaticBlockDeclaration, state: FlowState, lexical: ClassLexical, frame?: Frame) => Promise<readonly ExprFlow[]>
+  /** Run a CommonJS file on its first `require`, and give its exports. */
+  readonly load: (file: import("../ast-utils").TsSourceFile, state: FlowState) => Promise<readonly ExprFlow[]>
   readonly invoke: (
     callee: Fn,
     call: import("./float-model").CallNode,
@@ -301,9 +304,11 @@ export const evaluate = async (host: ExprHost, node: TsExpression, s: FlowState,
   if (ts.isIdentifier(node)) {
     const key = await symbolCell(m, node)
     const old =
-      key !== undefined
+      (await importedCommonJs(m, s, node)) ??
+      (key !== undefined
         ? (capturedValue(m, s, host.lexical?.scope ?? frame?.scope, key) ?? s.cells.get(key) ?? (s.startupProjection ? undefined : m.moduleCells.get(key)))
-        : undefined
+        : undefined) ??
+      (await commonJsBinding(m, s, node))
     const imported = old ?? (await linkedClassValue(m, s, node)) ?? (await moduleNamespace(m, s, node))
     if (imported !== undefined) return await readBinding(m, s, node, imported)
     if (key !== undefined && s.startupProjection?.has(key)) return await one(s, missingStartupBinding(m, s, node.text))

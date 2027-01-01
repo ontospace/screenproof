@@ -5,6 +5,7 @@ import { initializeError } from "./float-error"
 import { fromIteration } from "./float-cardinality"
 import { bindFunction, applyFunction } from "./float-functions"
 import { capturedValue } from "./float-class-scope"
+import { commonJsBinding, importedCommonJs, requireCall } from "./float-commonjs"
 import { classAt, propertyKey } from "./float-classes"
 import { symbolicClassMethod } from "./float-class-keys"
 import { literalKey } from "./float-records"
@@ -30,7 +31,7 @@ const resolvedLocal = async (host: ExprHost, node: import("../../lang/ts").CallE
   // have been reassigned and must use the actual value in the store.
   const { prog, ts } = host.model
   const expr = unwrapExpr(ts, node.expression)
-  if (!ts.isIdentifier(expr)) return undefined
+  if (!ts.isIdentifier(expr) || (await prog.isRequireBinding(expr))) return undefined
   const decl = (await prog.symbolOf(expr))?.valueDeclaration
   if (decl && ts.isExportAssignment(decl)) {
     const body = unwrapExpr(ts, decl.expression)
@@ -72,6 +73,8 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
     const initialized = await initializeError(host, node, state, frame)
     if (initialized) return initialized
   }
+  const loaded = await requireCall(host, node, state, frame)
+  if (loaded) return loaded
   const member = ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr) ? expr : undefined
   const receiver = member?.expression
   const scope = host.lexical?.scope ?? frame?.scope
@@ -318,7 +321,10 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
 
   if (ts.isIdentifier(expr) && node.questionDotToken === undefined) {
     const id = await m.prog.symbolId(expr)
-    const bound = id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined
+    const bound =
+      (await importedCommonJs(m, state, expr)) ??
+      (id !== undefined ? (capturedValue(m, state, scope, id) ?? state.cells.get(id) ?? m.moduleCells.get(id)) : undefined) ??
+      (await commonJsBinding(m, state, expr))
     // Built-ins and declared/local functions are resolved in perform; no evaluation
     // of an unresolved symbol is needed before argument evaluation in this fragment.
     return await perform(state, bound ?? m.unknown(`callee ${expr.text}`))

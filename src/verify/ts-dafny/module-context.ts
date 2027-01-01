@@ -1,6 +1,7 @@
 import { forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { JS_VALUE_SYMBOLS } from "./js-value-model"
 import { unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
+import { isExportTarget } from "./commonjs-exports"
 import { parseContracts } from "./contracts"
 import type { ImportBindings } from "./cross-module"
 import { fpPredicate, fpUnary } from "./fp-numeric"
@@ -14,6 +15,7 @@ import { lowerConstants } from "./module-constants"
 import { mutableEnumObjects } from "./module-enum-reads"
 import { externalTypeModels } from "./module-external-types"
 import { declarationKey, type EnumMemberSite } from "./module-symbols"
+import { acceptsUndefined } from "./parameter-defaults"
 import { PRELUDE_SNIPPETS } from "./prelude-snippets"
 import { configureTypeAnnotations } from "./type-annotations"
 import type { ContractFinding, IrConst, IrType } from "./types"
@@ -124,7 +126,8 @@ export const createModuleContext = async (
   const writtenFunctions = new Set<string>()
   const markWrite = async (target: import("../../lang/ts").Expression): Promise<void> => {
     const e = unwrapExpr(ts, target)
-    if (ts.isIdentifier(e)) {
+    if (isExportTarget(ts, e)) return
+    if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const site = await symbols.expression(e)
       if (site && functionBindings.has(site)) writtenFunctions.add(site)
     } else if (ts.isArrayLiteralExpression(e)) {
@@ -215,9 +218,9 @@ export const createModuleContext = async (
           name: dafnyName,
           parameters: await mapAsync(fn.parameters, async (p) => {
             const type = await lowerTypeNode(ts, p.type, env)
-            return p.questionToken ? allowUndefined(type, env.decls) : type
+            return acceptsUndefined(p) ? allowUndefined(type, env.decls) : type
           }),
-          ...(fn.parameters.some((p) => p.questionToken) ? { optional: fn.parameters.map((p) => p.questionToken !== undefined) } : {}),
+          ...(fn.parameters.some(acceptsUndefined) ? { optional: fn.parameters.map(acceptsUndefined) } : {}),
           ...(fn.typeParameters?.length ? { typeParameters: fn.typeParameters.map((p) => p.name.text), returnType: await returnType(fn, false) } : {}),
         })
       })
@@ -239,6 +242,7 @@ export const createModuleContext = async (
     consts,
     fnReturnTypes,
     returnType,
+    parameterType: symbols.parameterType,
     root: scopes[0]!,
     constTypes: new Map(consts.map((c) => [c.name, c.type])),
     constNames: new Set([...declaredConstants, ...consts.map((c) => c.name)]),

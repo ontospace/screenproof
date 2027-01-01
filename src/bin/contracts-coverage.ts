@@ -3,7 +3,8 @@ import { join, resolve } from "node:path"
 import { getCachedAst, type AstCache, type TsModule } from "../verify/ast-utils"
 import { parseContracts } from "../verify/ts-dafny/contracts"
 import type { ContractKind } from "../verify/ts-dafny/types"
-import { contractDisplayPath, isTypeScriptImplementation, isWithinContractRoot } from "./contracts-targets"
+import { isScriptFile } from "../verify/script-files"
+import { contractDisplayPath, isWithinContractRoot } from "./contracts-targets"
 
 export interface ContractCoverageIssue {
   readonly code: "unlisted-contracts" | "coverage-error" | "coverage-unavailable"
@@ -44,7 +45,7 @@ export const checkContractCoverage = async (
           filePath: display(path),
           line: marker.line,
           column: marker.column,
-          message: "Add this annotated TypeScript file to the manifest.",
+          message: "Add this annotated source file to the manifest.",
         })
     } catch (error: unknown) {
       if (!signal.aborted) coverageError(path, `Cannot read coverage file (${(error as NodeJS.ErrnoException).code ?? "read error"}).`)
@@ -63,12 +64,12 @@ export const checkContractCoverage = async (
           if (signal.aborted) return
           const path = join(dir, entry.name)
           if (entry.isDirectory() && !ignoredDirectories.has(entry.name)) dirs.push(path)
-          else if (entry.isFile() && isTypeScriptImplementation(entry.name)) await checkFile(path)
-          else if (entry.isSymbolicLink() && isTypeScriptImplementation(entry.name)) {
+          else if (entry.isFile() && isScriptFile(entry.name)) await checkFile(path)
+          else if (entry.isSymbolicLink() && isScriptFile(entry.name)) {
             try {
               const resolved = await realpath(path)
-              if (!isWithinContractRoot(root, resolved) || !(await stat(resolved)).isFile() || !isTypeScriptImplementation(resolved)) {
-                coverageError(path, "Coverage symlink must resolve to a TypeScript implementation inside the manifest directory.")
+              if (!isWithinContractRoot(root, resolved) || !(await stat(resolved)).isFile() || !isScriptFile(resolved)) {
+                coverageError(path, "Coverage symlink must resolve to a TypeScript or JavaScript implementation inside the manifest directory.")
               } else await checkFile(resolved)
             } catch {
               coverageError(path, "Cannot resolve coverage symlink.")
@@ -92,8 +93,8 @@ export const checkContractCoverage = async (
       }
       const entry = await stat(resolved)
       if (entry.isDirectory()) await visitDirectory(resolved)
-      else if (entry.isFile() && isTypeScriptImplementation(resolved)) await checkFile(resolved)
-      else coverageError(path, "Coverage scope must be a directory or a TypeScript implementation.")
+      else if (entry.isFile() && isScriptFile(resolved)) await checkFile(resolved)
+      else coverageError(path, "Coverage scope must be a directory or a TypeScript or JavaScript implementation.")
     } catch (error: unknown) {
       coverageError(path, `Cannot access coverage scope (${(error as NodeJS.ErrnoException).code ?? "access error"}).`)
     }

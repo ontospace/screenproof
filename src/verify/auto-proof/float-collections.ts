@@ -4,6 +4,7 @@ import { replaceLiteral } from "./float-string-code"
 import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise, typedRange } from "./float-array"
 export { readIndexed } from "./float-array"
 import type { TsExpression } from "../ast-utils"
+import { mayReadPosition, OPEN_LENGTH, openSlice } from "./float-open-sites"
 import { demand, observe, tagRead, type Lookup } from "./float-demand"
 import type { StoredObject } from "./float-heap-store"
 import { keyValue, symbolReadOnly, symbolReceiver, type JsPropertyKey } from "./float-symbols"
@@ -54,7 +55,7 @@ export const readElement = async (m: FloatModel, s: FlowState, node: import("../
       const object = s.heap.get(recv.id)
       if (object !== undefined) return await m.getField(s, recv.id, key)
     }
-    return m.unknown(`indexed read ${node.getText()}`)
+    if (recv.kind !== "opaque" || !(await mayReadPosition(m, node, ix))) return m.unknown(`indexed read ${node.getText()}`)
   }
   // Property keys are strings. In particular, null, undefined, false and "01" are
   // not equivalent to the numeric indices that Number(...) would produce.
@@ -69,7 +70,11 @@ export const readElement = async (m: FloatModel, s: FlowState, node: import("../
       node,
       code: "ts/bounds-out-of-range",
       lookup,
-      ...(index !== undefined ? { bad: not(validIndex(index, len)), witness: { index, [`${t}.length`]: len } } : { why: "index property-key conversion is unmodelled" }),
+      ...(len === undefined
+        ? { why: OPEN_LENGTH }
+        : index === undefined
+          ? { why: "index property-key conversion is unmodelled" }
+          : { bad: not(validIndex(index, len)), witness: { index, [`${t}.length`]: len } }),
       property: `0 <= ${node.argumentExpression.getText()} < ${t}.length and the index is integral`,
       message: `Index \`${node.argumentExpression.getText()}\` can be fractional or outside \`${t}\` in \`${node.getText()}\`.`,
       remediation: "Require Number.isInteger(index) and 0 <= index < length before indexing.",
@@ -249,7 +254,7 @@ export const collectionCall = async (
   const o = recv.kind === "ref" ? s.heap.get(recv.id) : undefined
   if (recv.kind === "ref" && o?.kind === "map") return await mapCall(m, s, s.heap.edit(recv.id), recv, method, args)
   const len = lengthsOf(recv, s)
-  if (len === undefined) return undefined
+  if (len === undefined) return void (await openSlice(m, s, node, recv, method, args, OPEN_LENGTH, frame))
   if (method === "at") {
     const n = args[0] !== undefined ? toNumber(args[0]) : ZERO
     if (n === undefined) return undefined
@@ -278,7 +283,7 @@ export const collectionCall = async (
   if (live || method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
     const a = args[0] === undefined ? ZERO : toNumber(args[0])
     const b = args[1] === undefined ? len : toNumber(args[1])
-    if (a === undefined || b === undefined) return undefined
+    if (a === undefined || b === undefined) return void (await openSlice(m, s, node, recv, method, args, "slice endpoint coercion is unmodelled", frame))
     const sub = method === "substring"
     const start = sub ? clip(truncated(a), ZERO, len) : relative(a, len)
     if (method === "substr" && recv.kind === "string") {

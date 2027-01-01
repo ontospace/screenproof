@@ -1,5 +1,7 @@
 // Resolve imports using TypeScript's extension substitution, paths and JSONC parser.
 // The same graph drives the checker and lowering, including synthetic file maps.
+import { escapingModules, hasExportsObject, hasStableExports, requireSpecifiers } from "./commonjs-exports"
+import { isJavaScript } from "./untyped-params"
 import { workspaceResolver } from "./workspace-import"
 import { readFileSync } from "node:fs"
 import { dirname, relative, resolve } from "node:path"
@@ -87,27 +89,44 @@ export const resolveCrossModuleUnit = async (opts: CrossModuleOptions): Promise<
     const unresolvedImports: string[] = []
     const bindings = new Map<string, Map<string, string>>()
     const queue = [{ sf: entry, depth: 0 }]
+    // JavaScript files whose exports can have more than one value have no source to inline.
+    const scripts = new Set<string>()
+    const unstable = new Set<string>()
+    let anyModule = false
     for (const { sf, depth } of queue) {
       const edges = new Map<string, string>()
       bindings.set(sf.fileName, edges)
       if (opts.maxDepth !== undefined && depth >= opts.maxDepth) continue
-      for (const stmt of sf.statements) {
-        if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue
-        if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
-        const spec = stmt.moduleSpecifier.text
+      const required = requireSpecifiers(ts, sf)
+      const escapes = escapingModules(ts, sf)
+      anyModule ||= isJavaScript(sf) && escapes.all
+      const imported = sf.statements.flatMap((stmt) => {
+        if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) return []
+        return stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) ? [stmt.moduleSpecifier.text] : []
+      })
+      for (const spec of [...imported, ...required]) {
         const hit = await resolver.getModule(sf.fileName, spec)
         if (hit === undefined) {
           if (spec.startsWith(".") || spec.startsWith("@") || spec.startsWith("~/")) unresolvedImports.push(spec)
           continue
         }
+        const child = await getCachedAst(ts, astCache, hit.path, hit.code)
+        const script = hasExportsObject(ts, child)
+        if (script) scripts.add(hit.path)
+        if (script && (escapes.specifiers.has(spec) || !hasStableExports(ts, child))) unstable.add(hit.path)
         edges.set(spec, hit.path)
         if (visited.has(resolve(hit.path))) continue
         visited.add(resolve(hit.path))
-        const child = await getCachedAst(ts, astCache, hit.path, hit.code)
         dependencies.push(child)
         queue.push({ sf: child, depth: depth + 1 })
       }
     }
+    for (const edges of bindings.values())
+      for (const [spec, path] of edges) {
+        if (!unstable.has(path) && !(anyModule && scripts.has(path))) continue
+        edges.delete(spec)
+        unresolvedImports.push(spec)
+      }
     return { entry, dependencies, unresolvedImports, bindings }
   } finally {
     await resolver.dispose()

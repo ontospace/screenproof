@@ -98,7 +98,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     const finding: ContractFinding = {
       ruleId: "ts/contract-error",
       severity: "inconclusive",
-      message: `Cannot soundly verify "${first.name}": module contains unlowered types or expressions.`,
+      message: `Cannot soundly verify "${first.name}": ${first.missingType ?? "module contains unlowered types or expressions."}`,
       filePath,
       line: first.line,
       column: 1,

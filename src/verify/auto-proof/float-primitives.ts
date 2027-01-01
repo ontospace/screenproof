@@ -22,6 +22,7 @@ import {
   type Value,
 } from "./float-model"
 import { all, any, choose, constOf, FALSE, literal, not, ONE, term, TRUE, validLength, ZERO, type Term } from "./float-terms"
+import { excludesType } from "./float-untyped"
 
 const arithmetic = new Map([
   ["+", "plus"],
@@ -168,13 +169,13 @@ export const applyBinary = (m: FloatModel, s: FlowState, node: TsExpression, tok
   }
   if (token === "===" || token === "!==" || token === "==" || token === "!=") {
     const eq = token.length === 2 ? equalValues(a, b, "loose") : (equalValues(a, b) ?? strictNumericComparison(m, a, b))
-    if ((token === "===" || token === "==") && a === b && a.kind === "number") {
+    if ((token === "===" || token === "==") && a === b && (a.kind === "number" || a.kind === "opaque")) {
       m.offer(
         s,
         {
           node,
           code: "ts/integer-overflow-nan",
-          bad: all([not(nullish(a)), term("nan", a.scalar)]),
+          ...(a.kind === "number" ? { bad: all([not(nullish(a)), term("nan", a.scalar)]) } : { why: "operand type is unmodelled" }),
           property: `${node.getText()} is reflexive`,
           message: `Self-equality \`${node.getText()}\` can be false for NaN.`,
           remediation: "Use Number.isNaN to test for NaN or narrow the value to a finite number.",
@@ -419,11 +420,16 @@ export const callPrimitive = async (
   if ((await liveBuiltin(m, base, "Number")) && args[0] !== undefined) {
     const a = args[0]
     const op = name === "isFinite" ? "finite" : name === "isNaN" ? "nan" : name === "isInteger" ? "integer" : name === "isSafeInteger" ? "safe" : undefined
-    if (op !== undefined && a.kind !== "opaque") return a.kind === "number" ? bool(all([not(nullish(a)), term(op, a.scalar)])) : bool(FALSE)
+    if (op !== undefined && (a.kind !== "opaque" || excludesType(a, "number"))) return a.kind === "number" ? bool(all([not(nullish(a)), term(op, a.scalar)])) : bool(FALSE)
   }
   if (!(await liveBuiltin(m, base, "Math"))) return undefined
   const operands = args.map(toNumber)
-  if (!operands.every((a): a is Term => a !== undefined)) return m.unknown(`Math.${name} argument coercion`)
+  const sqrt = { node, code: "ts/integer-overflow-nan", property: "square root operand is non-negative" } as const
+  const negative = { message: `\`${node.getText()}\` can evaluate to NaN on a negative operand.`, remediation: "Guard the square root operand against negative values." }
+  if (!operands.every((a): a is Term => a !== undefined)) {
+    if (name === "sqrt") m.offer(s, { ...sqrt, ...negative, why: "square root operand coercion is unmodelled" }, frame)
+    return m.unknown(`Math.${name} argument coercion`)
+  }
   if (name === "max" || name === "min") {
     return num(operands.reduce((x, y) => term(name, x, y), literal(name === "max" ? -Infinity : Infinity)))
   }
@@ -433,21 +439,7 @@ export const callPrimitive = async (
     const op = intMath.get(name as "floor")
     if (op !== undefined) {
       const result = term(op, a)
-      if (op === "sqrt") {
-        m.offer(
-          s,
-          {
-            node,
-            code: "ts/integer-overflow-nan",
-            bad: term("lt", a, ZERO),
-            property: "square root operand is non-negative",
-            message: `\`${node.getText()}\` can evaluate to NaN on a negative operand.`,
-            remediation: "Guard the square root operand against negative values.",
-            witness: { operand: a },
-          },
-          frame
-        )
-      }
+      if (op === "sqrt") m.offer(s, { ...sqrt, ...negative, bad: term("lt", a, ZERO), witness: { operand: a } }, frame)
       return num(result)
     }
     const x = constOf(a)

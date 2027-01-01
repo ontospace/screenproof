@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto"
 import { readFile, realpath, stat } from "node:fs/promises"
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path"
+import { languageOf } from "../lang/registry"
+import { isScriptFile } from "../verify/script-files"
 import { parseTimeoutFlag } from "../verify/timeouts"
 import type { ParsedCli } from "./cli-args"
 
@@ -27,7 +29,6 @@ export interface ContractShard {
   readonly total: number
 }
 
-export const isTypeScriptImplementation = (path: string): boolean => /\.(?:ts|tsx|mts|cts)$/i.test(path) && !/\.d\.(?:ts|mts|cts)$/i.test(path)
 export const contractDisplayPath = (root: string, path: string): string => relative(root, path).split(sep).join("/") || "."
 export const isWithinContractRoot = (root: string, path: string): boolean => {
   const name = relative(root, path)
@@ -80,7 +81,7 @@ const parseManifest = (manifest: string, content: string): readonly TargetInput[
     }
     inputs.push({ path, manifestLine: line, isolateAssertions: flags.length === 1, ...(timeoutMs !== undefined ? { timeoutMs } : {}) })
   }
-  if (inputs.length === 0) throw new Error(`${manifest} has no TypeScript files.`)
+  if (inputs.length === 0) throw new Error(`${manifest} has no TypeScript files or JavaScript files.`)
   return inputs
 }
 
@@ -88,12 +89,18 @@ const validateTarget = async (target: ContractTarget, root: string, isManifest: 
   try {
     const absolutePath = await realpath(target.absolutePath)
     if (isManifest && !isWithinContractRoot(root, absolutePath)) return { ...target, error: "The symlink resolves outside the manifest directory." }
-    if (!(await stat(absolutePath)).isFile()) return { ...target, error: "Expected a regular TypeScript file." }
-    if (!isTypeScriptImplementation(absolutePath)) return { ...target, error: "The resolved file must be a TypeScript implementation." }
+    if (!(await stat(absolutePath)).isFile()) return { ...target, error: "Expected a regular source file." }
+    if (!isScriptFile(absolutePath)) return { ...target, error: "The resolved file must be a TypeScript or JavaScript implementation." }
     return { ...target, absolutePath }
   } catch (error: unknown) {
     const code = (error as NodeJS.ErrnoException).code
-    return { ...target, error: code === "ENOENT" || code === "ENOTDIR" ? "TypeScript file does not exist." : `Cannot access TypeScript file${code ? ` (${code})` : ""}.` }
+    return {
+      ...target,
+      error:
+        code === "ENOENT" || code === "ENOTDIR"
+          ? `${languageOf(target.filePath)?.displayName ?? "Source"} file does not exist.`
+          : `Cannot access source file${code ? ` (${code})` : ""}.`,
+    }
   }
 }
 
@@ -118,7 +125,7 @@ export const resolveContractTargets = async (
   readonly targets: readonly ContractTarget[]
 }> => {
   const manifest = cli.manifest
-  if (manifest === undefined && cli.positionals.length === 0) throw new Error("Supply TypeScript files or use --manifest FILE.")
+  if (manifest === undefined && cli.positionals.length === 0) throw new Error("Supply TypeScript or JavaScript files, or use --manifest FILE.")
   if (manifest === undefined && cli.coverage?.length) throw new Error("--coverage requires --manifest.")
   if (manifest === "") throw new Error("--manifest requires a file path.")
 
@@ -134,8 +141,8 @@ export const resolveContractTargets = async (
     const label = describeTarget(manifest, input.manifestLine, input.path)
     const path = manifest === undefined ? input.path : input.path.replaceAll("\\", "/")
     const absolutePath = resolve(rootDir, path)
-    if ([...path].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || !isTypeScriptImplementation(path)) {
-      throw new Error(`${label} must name a TypeScript implementation (.ts, .tsx, .mts or .cts).`)
+    if ([...path].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || !isScriptFile(path)) {
+      throw new Error(`${label} must name a TypeScript or JavaScript implementation (.ts, .tsx, .mts, .cts, .js, .jsx, .mjs or .cjs).`)
     }
     if (manifest !== undefined && (isAbsolute(path) || /^[A-Za-z]:/.test(path) || !isWithinContractRoot(rootDir, absolutePath))) {
       throw new Error(`${label} must be a path inside the manifest directory.`)

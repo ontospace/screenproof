@@ -2,7 +2,8 @@ import { syntaxErrorsOf } from "../lang/ts"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import type { SourceFile } from "../lang/ts"
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "./ast-utils"
+import { getCachedAst, isCodeRel, loadTypeScript, type SharedAstCache } from "./ast-utils"
+import { isScriptFile } from "./script-files"
 import { DecisionEngine, type DecisionOptions } from "./jsx-audit/decision"
 import { gapTouchesSites, makeModel, propagateAuditRoots, SourceExecution } from "./jsx-audit/execution"
 import { AuditResults, sourceLocation } from "./jsx-audit/findings"
@@ -47,8 +48,7 @@ export interface JsxAuditReport extends AuditEvidence {
 }
 
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", ".lemmascript", ".screenproof-cache", ".cache", ".next", "build", "out", "coverage", ".turbo"])
-const SKIP_FILE_RE = /\.(?:test|spec|d)\.(?:ts|tsx|mts|cts)$/
-const auditable = (file: string): boolean => /\.(?:ts|tsx|mts|cts)$/.test(file) && !SKIP_FILE_RE.test(file)
+const auditable = (file: string): boolean => isScriptFile(file) && isCodeRel(file)
 const normalized = (file: string): string => file.replaceAll("\\", "/").replace(/^\.\//, "")
 
 const walkFiles = (root: string, dir: string, out: string[]): void => {
@@ -80,7 +80,7 @@ const incompleteFile = (results: AuditResults, options: JsxAuditOptions, file: s
   }
 }
 
-/** Audit emitted element configurations and module edges in a TypeScript source snapshot. */
+/** Audit emitted element configurations and module edges in a TypeScript or JavaScript source snapshot. */
 export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = {}): Promise<JsxAuditReport> => {
   const abs = resolve(dir)
   const results = new AuditResults(options.enabledRuleIds)
@@ -125,7 +125,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
     const source = await getCachedAst(ts, options.astCache, file, code)
     const error = parseErrors(source)[0]
     if (error) {
-      incompleteFile(results, options, file, `Cannot lower malformed TypeScript: ${error.text}`)
+      incompleteFile(results, options, file, `Cannot lower malformed source: ${error.text}`)
       continue
     }
     parsed.push(source)

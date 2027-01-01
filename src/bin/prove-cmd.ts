@@ -6,6 +6,7 @@ import { createVcCache, resolveDefaultVcCacheDir, type VcCache } from "../verify
 import { proveUiMachineSource } from "../verify/core"
 import { isUiMachineSource } from "../verify/harness"
 import { runPool } from "../verify/pool"
+import { isScriptFile } from "../verify/script-files"
 import { hasContractDirective, verifyTsFilesWithBayleaf } from "../verify/ts-dafny/index"
 import { EXIT_CANCELLED, type ParsedCli } from "./cli-args"
 import { emitReceipt } from "./commands"
@@ -23,13 +24,12 @@ const MAX_MACHINE_BYTES = 2 * 1024 * 1024
 
 const collectCandidates = (
   scan: { readonly rootDir: string; readonly files: readonly string[] },
-  extRe: RegExp,
   predicate: (source: string) => boolean,
   onlyFiles?: ReadonlySet<string>
 ): string[] => {
   const out: string[] = []
   for (const rel of scan.files) {
-    if (!extRe.test(rel)) continue
+    if (!isScriptFile(rel)) continue
     if (onlyFiles !== undefined && !onlyFiles.has(rel)) continue
     const abs = join(scan.rootDir, rel)
     try {
@@ -55,7 +55,7 @@ export const findMachineCandidates = (
       return []
     }
   }
-  return collectCandidates(scan, /\.(?:ts|tsx)$/, isUiMachineSource, opts.onlyFiles)
+  return collectCandidates(scan, isUiMachineSource, opts.onlyFiles)
 }
 
 export const proveCandidateMachines = async (
@@ -129,7 +129,7 @@ const findContractCandidates = (
       return []
     }
   }
-  return collectCandidates(scan, /\.(?:ts|tsx|mts|cts)$/, hasContractDirective, opts.onlyFiles)
+  return collectCandidates(scan, hasContractDirective, opts.onlyFiles)
 }
 
 const proveContractCandidates = async (
@@ -188,7 +188,7 @@ const proveContractCandidates = async (
   return { proved, findings }
 }
 
-/** Run `screenproof prove [PATH]` using the zero-`lsc` TypeScript -> HIR/Dafny -> Bayleaf pipelines. */
+/** Run `screenproof prove [PATH]` using the zero-`lsc` source -> HIR/Dafny -> Bayleaf pipelines. */
 export const runProveCommand = async (cli: ParsedCli, callerSignal: AbortSignal): Promise<number> => {
   const startMs = performance.now()
   const target = cli.positionals[0] ?? "."
@@ -227,7 +227,7 @@ export const runProveCommand = async (cli: ParsedCli, callerSignal: AbortSignal)
     proved.push(...contracts.proved)
     findings.push(...contracts.findings)
     if (machineCandidates.length === 0 && contractCandidates.length === 0) {
-      findings.push({ severity: "inconclusive", code: "prove/no-machines", location: target, message: "No flat-export UI machines or contract-bearing TypeScript modules found." })
+      findings.push({ severity: "inconclusive", code: "prove/no-machines", location: target, message: "No flat-export UI machines or contract-bearing modules found." })
     }
     const receipt = createReceipt({ target, proved, findings, engine: "bayleaf" })
     const exitCode = exitCodeForReceipt(

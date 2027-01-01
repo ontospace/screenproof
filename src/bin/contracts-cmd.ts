@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import { setImmediate } from "node:timers/promises"
+import { languageOf } from "../lang/registry"
 import { computeDigest } from "../receipt"
 import { createAstCache, loadTypeScript, type AstCache, type TsModule, type TsSourceFile } from "../verify/ast-utils"
 import { createVcCache, type VcCache } from "../verify/cache"
@@ -84,7 +85,12 @@ const directiveIssue = (filePath: string, directive: ContractDirective, function
     return { ...location, ruleId: "ts/trust-boundary", severity: "inconclusive", message: `The ${directive.kind} directive leaves this target incomplete.` }
   }
   if (directive.kind === "verify" && !functionDirectives.has(directive)) {
-    return { ...location, ruleId: "ts/contract-error", severity: "inconclusive", message: "Attach the verify directive to a supported TypeScript function." }
+    return {
+      ...location,
+      ruleId: "ts/contract-error",
+      severity: "inconclusive",
+      message: `Attach the verify directive to a supported ${languageOf(filePath)?.displayName ?? "TypeScript"} function.`,
+    }
   }
   const option = directive.expr.replaceAll(/\s+/g, " ")
   const unsupported =
@@ -145,9 +151,9 @@ const runFile = async (
   try {
     code = readFile(target.absolutePath)
   } catch (error: unknown) {
-    return noResult(run, "invalid", `Cannot read TypeScript source (${(error as NodeJS.ErrnoException).code ?? "read error"}).`)
+    return noResult(run, "invalid", `Cannot read source (${(error as NodeJS.ErrnoException).code ?? "read error"}).`)
   }
-  if (code === undefined) return noResult(run, "invalid", "Cannot read TypeScript source.")
+  if (code === undefined) return noResult(run, "invalid", "Cannot read source.")
 
   const sf = await astCache.get(target.absolutePath, code)
   const directives = strictDirectiveIssues(ts, sf, target.filePath)
