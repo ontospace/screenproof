@@ -351,6 +351,12 @@ export class TypeChecker {
   async getNumberType(): Promise<Type> {
     return this.type(await this.remote.getNumberType())
   }
+  async getBigIntType(): Promise<Type> {
+    return this.type(await this.remote.getBigIntType())
+  }
+  async getBaseConstraintOfType(type: Type): Promise<Maybe<Type>> {
+    return this.maybeType(await this.remote.getBaseConstraintOfType(remoteType(type)))
+  }
   async getUndefinedType(): Promise<Type> {
     return this.type(await this.remote.getUndefinedType())
   }

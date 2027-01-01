@@ -97,3 +97,13 @@ test.each(["bun", "node"])(
   },
   30_000
 )
+
+test("heritage elements, and JSX text keep their TypeScript 5 meaning", async () => {
+  const file = await lang.parseSource("a.ts", "class A extends f(x) implements C {}\ninterface I extends n.J<string> {}")
+  const bases = file.statements
+    .flatMap((s) => (lang.isClassDeclaration(s) || lang.isInterfaceDeclaration(s) ? (s.heritageClauses ?? []) : []))
+    .flatMap((c) => c.types.map((t) => lang.heritageExpression(t).getText()))
+  expect(bases).toEqual(["f(x)", "C", "n.J"])
+  const emitted = await lang.transpileModule("const v = <div>a &amp;\n  b</div>", "t.tsx", { jsx: lang.JsxEmit.React, jsxFactory: "el", target: lang.ScriptTarget.ES2022 })
+  expect(emitted).toContain('"a & b"')
+})

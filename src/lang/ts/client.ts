@@ -90,6 +90,12 @@ export const closeCompiler = async (): Promise<void> => {
   await Promise.all([current?.then(({ api }) => api.close()), closeResolver()])
 }
 
+/** JavaScript that the compiler emits for one file, without type checks. */
+export const transpileModule = async (code: string, fileName: string, compilerOptions: CompilerOptions): Promise<string> => {
+  const { api } = await compilerApi()
+  return (await api.transpileModule(code, { fileName, compilerOptions })).outputText
+}
+
 const errorsByFile = new WeakMap<ast.SourceFile, readonly Diagnostic[]>()
 /** Syntax errors of a file that this module parsed. */
 export const syntaxErrorsOf = (file: ast.SourceFile): readonly Diagnostic[] => {

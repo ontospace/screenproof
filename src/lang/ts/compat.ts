@@ -61,3 +61,7 @@ export const questionTokenOf = (node: ast.Node): ast.Node | undefined => {
 export type BindingElement = ast.BindingElement & { readonly name: ast.BindingName }
 export const isBindingElement = (node: ast.Node): node is BindingElement => ast.isBindingElement(node) && node.name !== undefined
 export const isOmittedExpression = (node: ast.Node): node is ast.OmittedExpression => ast.isOmittedExpression(node) || (ast.isBindingElement(node) && node.name === undefined)
+
+/** What a class or interface extends. tsrs gives a type reference for `implements` and for interface bases. */
+export const heritageExpression = (element: ast.HeritageClauseElement): ast.Expression | ast.EntityName =>
+  ast.isTypeReferenceNode(element) ? element.typeName : element.expression
