@@ -245,6 +245,11 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
   // An extremal instance of the prefix theorem gives the prover a ground
   // term when the predicate is independent of the array's contents. There
   // may then be no array read in the caller to trigger the universal.
+  // A payload read already supplies that trigger, so avoid deriving a
+  // second copy of the predicate at a computed index in that case.
+  const predicateVars = new Set<string>()
+  collectFreeVars(bodyIr, new Set(), predicateVars)
+  const readsPayload = names[0] !== undefined && predicateVars.has(names[0])
   const stop: IrExpr = {
     kind: "ternary",
     cond: { kind: "binop", op: ">=", left: { kind: "result" }, right: { kind: "int", value: 0 } },
@@ -289,7 +294,7 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
         left: { kind: "binop", op: "==", left: { kind: "result" }, right: { kind: "int", value: -1 } },
         right: noMatchesBefore({ kind: "len", target: sVar }),
       },
-      lastMiss,
+      ...(readsPayload ? [] : [lastMiss]),
     ],
     decreases: [{ kind: "binop", op: "-", left: { kind: "len", target: sVar }, right: fVar }],
     body: [],

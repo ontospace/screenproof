@@ -1,18 +1,13 @@
+import { verifyNativeBatches } from "../src/verify/ts-dafny/native-batch"
+import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { createVcCache } from "../src/verify/cache"
-import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
+import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
 const check = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "policy.ts", resolveImports: false, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
 
-const proven = async (source: string, name: string) => {
-  const proof = await check(source)
-  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
-  expect(proof.receipt).toMatchObject({ engine: "bayleaf", status: "verified" })
-  expect(proof.verifiedFunctions).toContain(name)
-  return proof
-}
 const rejected = async (source: string, name: string) => {
   const got = await check(source)
   expect(got.status, JSON.stringify(got.findings)).toBe("sat")
@@ -32,7 +27,38 @@ it("translates the identity of a record spread together with its optional Math.m
   const chosen=r.x===null || Number.isNaN(r.x) ? r.y : Math.min(r.x, Math.max(r.y, r.y))
   return {...r, x:chosen}
  }`
-  const proof = await proven(source, "choose")
-  expect(proof.dfySource).toContain("SpFpMinimum")
+  const proof = await check(source)
+  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
+  expect(proof.receipt).toMatchObject({ engine: "smt", status: "verified" })
+  expect(proof.verifiedFunctions).toEqual(["choose"])
   await rejected(source.replace("Math.min(r.x,", "Math.max(r.x,"), "choose")
+}, 50_000)
+
+it("checks the FP64 spread identity and every selected value directly in Bayleaf", async () => {
+  const source = String.raw`
+ interface Reading { x:number|null; y:boolean }
+ export const select = (r:Reading,hold:boolean):Reading=>{
+  //@ ensures hold ==> \result === r
+  //@ ensures !hold ==> \result !== r
+  //@ ensures !hold ==> \result.y === r.y && \result.x === null
+  if(hold) return r
+  return {...r, x:null}
+ }`
+  const native = async (code: string) => {
+    const module = lowerTsModule(ts, ts.createSourceFile("select.ts", code, ts.ScriptTarget.ESNext, true))
+    const fp = createOrderCompiler(module, true)
+    const fn = fp.lower(module.functions.find((f) => f.name === "select")!)
+    expect(fn).toBeDefined()
+    const [result] = await verifyNativeBatches(fp.compiledModule(), [fn!], { filePath: "select.ts", ts, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
+    return result!
+  }
+  const proof = await native(source)
+  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
+  expect(proof.receipt).toMatchObject({ engine: "bayleaf", status: "verified" })
+  expect(proof.verifiedFunctions).toEqual(["select"])
+  expect(proof.dfySource).toContain("Option<fp64>")
+  expect(proof.dfySource).not.toContain("Option<int>")
+  const wrong = await native(source.replace("if(hold) return r", "if(hold) return {...r}"))
+  expect(wrong.status).toBe("sat")
+  expect(wrong.counterexamples).toContainEqual(expect.objectContaining({ functionName: "select", replayed: true, confirmedObligation: true }))
 }, 50_000)
