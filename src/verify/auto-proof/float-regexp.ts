@@ -1,6 +1,8 @@
 // Lower the standard RegExp match result shape, including captures that an alternative can omit.
-import { bool, nullish, NULL, num, textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
+import { bool, nullish, NULL, UNDEF, num, textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
 import { all, constOf, FALSE, literal, not, term, ZERO } from "./float-terms"
+
+import { concreteMatch } from "./float-regexp-match"
 
 interface CaptureShape {
   readonly groups: number
@@ -95,46 +97,24 @@ const matchShape = (m: FloatModel, s: FlowState, source: string, flags: string, 
   return m.allocate(s, "array", label, { length: literal(shape.groups + 1), fields })
 }
 
-// A stateless expression with fixed width can start at any offset. Allow
-// one repetition for anchored expressions only. Its fixed suffix keeps
-// evaluation linear. Captures, alternation and backreferences stay opaque.
-const exactMatch = (text: string, source: string, flags: string): RegExpExecArray | null | undefined => {
-  if (source.length > 128 || /[^is]/.test(flags)) return
-  let repeated = false
-  for (let k = 0; k < source.length; k++) {
-    const c = source[k]!
-    if (c === "\\") {
-      if (!/^[bBdDsSwWtnrvf\\.$^*+?()[\]{}|/-]$/.test(source[++k] ?? "")) return
-    } else if (c === "*" || c === "+" || c === "?") {
-      if (source[0] !== "^" || repeated) return
-      repeated = true
-      if (source[k + 1] === "?") k++
-    } else if ("[]{}()|".includes(c)) return
-  }
-  try {
-    return new RegExp(source, flags).exec(text)
-  } catch {
-    return
-  }
-}
-
 const foldMatch = (m: FloatModel, s: FlowState, text: string, source: string, flags: string, label: string): Value | undefined => {
-  const matched = exactMatch(text, source, flags)
+  const matched = concreteMatch(text, source, flags)
   if (matched === undefined) return
   if (!matched) return NULL
   const fields = new Map([
-    ["0", textValue(matched[0])],
+    ["groups", UNDEF],
     ["input", textValue(text)],
     ["index", num(matched.index)],
   ])
-  return m.allocate(s, "array", label, { length: literal(1), fields })
+  matched.fields.forEach((v, i) => fields.set(String(i), v === undefined ? UNDEF : textValue(v)))
+  return m.allocate(s, "array", label, { length: literal(matched.fields.length), fields })
 }
 
 export const regexMethod = (m: FloatModel, s: FlowState, recv: Value, name: string, args: readonly Value[], label: string): Value | undefined => {
   const regex = recv.kind === "regex" ? recv : args[0]?.kind === "regex" ? args[0] : undefined
   if (regex === undefined) return undefined
   if (recv.kind === "regex" && name === "test" && args[0]?.kind === "string" && args[0].text !== undefined && constOf(nullish(args[0])) === false) {
-    const matched = exactMatch(args[0].text, regex.source, regex.flags)
+    const matched = concreteMatch(args[0].text, regex.source, regex.flags)
     if (matched !== undefined) return bool(literal(matched !== null))
   }
   if (recv.kind === "string" && name === "match" && !regex.flags.includes("g")) {
@@ -146,6 +126,11 @@ export const regexMethod = (m: FloatModel, s: FlowState, recv: Value, name: stri
     return result === undefined ? m.unknown("regular expression capture structure") : value(result, not(m.fresh(label + " matches", "Bool", false)), FALSE)
   }
   if (recv.kind === "regex" && name === "exec") {
+    const arg = args[0]
+    if (arg?.kind === "string" && arg.text !== undefined && constOf(nullish(arg)) === false) {
+      const folded = foldMatch(m, s, arg.text, regex.source, regex.flags, label)
+      if (folded) return folded
+    }
     const result = matchShape(m, s, regex.source, regex.flags, label)
     return result === undefined ? m.unknown("regular expression capture structure") : value(result, not(m.fresh(`${label} matches`, "Bool", false)), FALSE)
   }

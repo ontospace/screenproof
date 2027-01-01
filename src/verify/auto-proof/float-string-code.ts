@@ -64,7 +64,7 @@ export const repeatText = (s: FlowState, text: Text, arg?: Value): ExprFlow[] | 
 export const stringCall = (m: FloatModel, s: FlowState, text: Text, method: string, args: readonly Value[]): Value | undefined => {
   const arg = args[0]
   if (text.text !== undefined) {
-    if (method === "trim") return textValue(text.text.trim())
+    if (method === "trim" || method === "trimStart" || method === "trimEnd") return textValue(text.text[method]())
     if (method === "toLowerCase") return textValue(text.text.toLowerCase())
     if (method === "toUpperCase") return textValue(text.text.toUpperCase())
     if (
