@@ -150,3 +150,22 @@ test("a repeated question does not reach the compiler process again", async () =
   expect(program.checker.getSymbolAtLocation(names[0]!)).toBe(first)
   expect(await program.checker.getSymbolAtLocation(names.at(-1)!)).toBe((await first)!)
 })
+
+test("code from another file type keeps its name and uses the given language", async () => {
+  const page = await parseSource("/index.html", "const a = <b>x</b>", ".tsx")
+  expect<string>(page.fileName).toBe("/index.html")
+  expect(syntaxErrorsOf(page)).toEqual([])
+  expect(syntaxErrorsOf(await parseSource("/other.html", "const a = <b>x</b>"))).not.toEqual([])
+  const program = await createProgram(
+    [
+      { path: "/a.ts", code: 'import { b } from "./B.vue"; b' },
+      { path: "/B.vue", code: "export const b = 1" },
+    ],
+    options,
+    [{ directory: "/", specifier: "./B.vue", target: "/B.vue" }]
+  )
+  const use = (program.getSourceFile("/a.ts")!.statements[1] as ast.ExpressionStatement).expression
+  const symbol = await program.checker.getAliasedSymbol((await program.checker.getSymbolAtLocation(use))!)
+  expect<string | undefined>(symbol.declarations?.[0]?.getSourceFile().fileName).toBe("/B.vue")
+  expect(symbol.declarations?.[0]?.getSourceFile()).toBe(program.getSourceFile("/B.vue")!)
+})

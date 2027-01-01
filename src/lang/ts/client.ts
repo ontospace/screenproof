@@ -10,6 +10,8 @@ export type { Diagnostic }
 export interface SourceInput {
   readonly path: string
   readonly code: string
+  /** The language of code from another file type, such as a script of an HTML file. The default is `.ts`. */
+  readonly as?: ".ts" | ".tsx" | ".js" | ".jsx"
 }
 
 /** One import edge that the caller already resolved. */
@@ -101,10 +103,14 @@ export const transpileModule = async (code: string, fileName: string, compilerOp
   return (await api.transpileModule(code, { fileName, compilerOptions })).outputText
 }
 
-// The server makes paths absolute and shares one tree between equal inputs. Relative
-// inputs get a directory of their own, so a tree that reports a relative path is never
-// the tree of a program.
-const internalPath = (path: string): string => (path.startsWith("/") ? path : `/__sp_relative__/${path.replaceAll("../", "__up__/")}`)
+// The server reads the language from the extension, makes paths absolute, and shares one
+// tree between equal inputs. A name that the server would change gets a name of its own,
+// so a tree that reports another name is never the tree of a real path.
+const compiled = /\.(?:[cm]?[jt]s|[jt]sx|json)$/i
+const compilerPath = (path: string, as: SourceInput["as"] = ".ts"): string => {
+  const rooted = path.startsWith("/") ? path : `/__sp_relative__/${path.replaceAll("../", "__up__/")}`
+  return compiled.test(path) ? rooted : `${rooted}.__sp${as}`
+}
 
 const errorsByFile = new WeakMap<ast.SourceFile, readonly Diagnostic[]>()
 /** Syntax errors of a file that this module parsed. */
@@ -124,24 +130,26 @@ interface Opened {
 const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOptions, options?: CreateProgramOptions): Promise<Opened> => {
   const { api, createFileSystem } = await compilerApi()
   const snapshot = await api.createSnapshot({
-    fileSystem: createFileSystem(sources.map(({ path, code }) => [path, code] as const)),
-    createPrograms: [{ rootFiles: sources.map(({ path }) => path), compilerOptions, ...(options === undefined ? {} : { options }) }],
+    fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(path, as), code] as const)),
+    createPrograms: [{ rootFiles: sources.map(({ path, as }) => compilerPath(path, as)), compilerOptions, ...(options === undefined ? {} : { options }) }],
   })
   try {
     const program = snapshot.operation.createdPrograms[0] as RemoteProgram
     const [errors, files] = await Promise.all([
       program.getSyntacticDiagnostics(),
       Promise.all(
-        sources.map(async ({ path }) => {
-          const file = await program.getSourceFile(path)
+        sources.map(async ({ path, as }) => {
+          const file = await program.getSourceFile(compilerPath(path, as))
           if (file === undefined) throw new Error(`tsrs did not return a tree for ${path}`)
+          if (file.fileName !== path) Object.defineProperty(file, "fileName", { value: path, enumerable: true, configurable: true })
           return [path, file] as const
         })
       ),
     ])
+    const byPath = new Map(files)
     const grouped = Map.groupBy(errors, (error) => String(error.fileName))
-    for (const [path, file] of files) errorsByFile.set(file, grouped.get(path) ?? [])
-    return { snapshot, program, files: new Map(files), errors }
+    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(compilerPath(path, as)) ?? [])
+    return { snapshot, program, files: byPath, errors }
   } catch (error) {
     await snapshot.dispose()
     throw error
@@ -151,20 +159,13 @@ const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOp
 /** Parse many files with one request. The trees stay valid after the snapshot is released. */
 export const parseSources = async (sources: readonly SourceInput[]): Promise<ReadonlyMap<string, ast.SourceFile>> => {
   if (sources.length === 0) return new Map()
-  const inputs = sources.map(({ path, code }) => ({ path: internalPath(path), code }))
-  const opened = await open(inputs, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
+  const opened = await open(sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
   await opened.snapshot.dispose()
-  return new Map(
-    sources.map(({ path }) => {
-      const file = opened.files.get(internalPath(path))!
-      if (file.fileName !== path) Object.defineProperty(file, "fileName", { value: path, enumerable: true, configurable: true })
-      return [path, file]
-    })
-  )
+  return opened.files
 }
 
-/** Parse one file. The extension of `path` selects the language. */
-export const parseSource = async (path: string, code: string): Promise<ast.SourceFile> => (await parseSources([{ path, code }])).get(path)!
+/** Parse one file. The extension of `path` selects the language, and `as` selects it for code from another file type. */
+export const parseSource = async (path: string, code: string, as?: SourceInput["as"]): Promise<ast.SourceFile> => (await parseSources([{ path, code, as }])).get(path)!
 
 // Callers share cached programs, so no caller can know when the last one is finished.
 const abandoned = new FinalizationRegistry<Snapshot>((snapshot) => {
@@ -183,7 +184,7 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
             entries: [...new Map(edges.map((edge) => [`${edge.directory}\0${edge.specifier}`, edge])).values()].map(({ directory, specifier, target }) => ({
               moduleName: specifier,
               containingDirectory: directory,
-              result: { resolvedFileName: target },
+              result: { resolvedFileName: compilerPath(target) },
             })),
           },
         })
