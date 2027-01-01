@@ -321,6 +321,18 @@ const lowerGraph = (
     return { model: m, studies, groups, sources: allFiles }
   }
   const written = new Set([...m.writes.values()].flatMap((ids) => [...ids]))
+  // assignedCells includes bases of property writes. Changing the
+  // elements of a const typed array cannot replace its binding.
+  const immutable = new Set<string>()
+  for (const sf of allFiles)
+    for (const stmt of sf.statements) {
+      if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isNewExpression(decl.initializer)) continue
+        const id = symbolCell(m, decl.name)
+        if (id && written.has(id)) immutable.add(id)
+      }
+    }
   const rootSet = new Set(roots)
   const incompleteRoots = new Set<Fn>()
   const mutableBindings = new WeakMap<FlowState, Set<number>>()
@@ -401,6 +413,10 @@ const lowerGraph = (
       initial.escapedRefs = sharedRefs
       for (const id of written) {
         if (!history?.tracksBinding(id) && initial.cells.has(id) && initial.cells.get(id)?.kind !== "fn") {
+          const current = initial.cells.get(id)
+          // Retain identity only after widening the mutable store, including
+          // its length. A detached view can have length zero.
+          if (immutable.has(id) && current?.kind === "ref" && mutable.has(current.id) && !history?.tracksRef(current.id) && initial.heap.get(current.id)?.typedArrayKind) continue
           initial.cells.set(id, m.unknown(`mutable module or captured binding ${id.split(":").at(-1)}`))
         }
       }

@@ -6,6 +6,7 @@ import { liveBuiltin } from "./float-primitives"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { constOf } from "./float-terms"
 import { symbolReceiver } from "./float-symbols"
+import { constantTable } from "./float-constant-table"
 
 export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): { state: FlowState; args: Value[] }[] => {
   let entries: { state: FlowState; args: Value[] }[] = [{ state: entry, args: [] }]
@@ -78,6 +79,7 @@ export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: rea
 export const externallyMutableBindings = (m: FloatModel, functions: readonly Fn[], snapshot: FlowState): Set<number> => {
   const { ts } = m
   const out = new Set<number>()
+  const reads = new Map<number, boolean>()
   const refOf = (expr: TsExpression, seen = new Set<TsNode>()): number | undefined => {
     const n = unwrapExpr(ts, expr)
     if (seen.has(n) || !ts.isIdentifier(n)) return undefined
@@ -101,7 +103,13 @@ export const externallyMutableBindings = (m: FloatModel, functions: readonly Fn[
         ((liveBuiltin(m, callee.expression, "Object") && ["keys", "getOwnPropertyNames", "getOwnPropertySymbols"].includes(callee.name.text)) ||
           (liveBuiltin(m, callee.expression, "Reflect") && callee.name.text === "ownKeys"))
       if (!isConsole && !readKeys) {
-        for (const arg of n.arguments ?? []) note(arg)
+        for (const arg of n.arguments ?? []) {
+          const id = refOf(arg)
+          if (id === undefined || snapshot.heap.get(id)?.frozen) continue
+          const stable = reads.get(id) ?? constantTable(m, snapshot, arg, id)
+          reads.set(id, stable)
+          if (!stable) out.add(id)
+        }
         if (ts.isPropertyAccessExpression(callee) && !/^(?:slice|at|indexOf|lastIndexOf|has|get|join|includes|keys|values|entries)$/.test(callee.name.text)) {
           const id = refOf(callee.expression)
           const method = id !== undefined && symbolReceiver(snapshot, id) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined

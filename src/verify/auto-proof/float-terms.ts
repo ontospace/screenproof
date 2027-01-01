@@ -1,4 +1,5 @@
 // Symbolic JavaScript scalars. Each operator has both an SMT encoding and a native JS interpretation.
+import { intervalGuard } from "./float-guard-range"
 import { FP_SORT as floatSort, encodeFloat64Smt as float64, emitRemainder as rem, emitExtremum as extremum, fpUnary } from "../ts-dafny/fp-numeric"
 export { decodeFloat64Smt as decodeScalar, encodeFloat64Smt as float64 } from "../ts-dafny/fp-numeric"
 
@@ -227,6 +228,7 @@ export const knownGuard = (facts: readonly Term[], test: Term): boolean | undefi
     if (t === key) return !negated
     if (t.kind === "op" && t.op === "not" && t.args[0] === key) return negated
   }
+  if (test.kind === "op" && facts.length) return intervalGuard(facts, test)
   return undefined
 }
 export const any = (terms: readonly Term[]): Term => terms.reduce((a, b) => term("or", a, b), FALSE)
