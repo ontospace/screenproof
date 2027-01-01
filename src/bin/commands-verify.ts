@@ -424,7 +424,7 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
           ...crawlTrust,
           ...rawReceipt.trustBoundary,
         ]
-        if (reuse && !deadline.signal.aborted && !callerSignal.aborted && reuse.unchanged()) {
+        if (reuse && !deadline.signal.aborted && !callerSignal.aborted && !findings.some((f) => f.meta?.analysisFailure) && reuse.unchanged()) {
           writeAnalysisCache(reuse.dir, reuse.key, { findings, proved, trustBoundary, runnerInconclusive })
         }
       }

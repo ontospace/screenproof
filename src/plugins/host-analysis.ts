@@ -71,8 +71,9 @@ export const hostAnalyses = (solve?: ProtoClobberOptions["solve"]) => {
       const pcFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles))
       if (pcFiles.length > 0) {
         const report = await verifyPortableObjectFlow(
-          pcFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
+          codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
           {
+            ...(onlyFiles ? { onlyFiles } : {}),
             solve,
             signal: opts.signal,
             useSmt: opts.skipSmt !== true,

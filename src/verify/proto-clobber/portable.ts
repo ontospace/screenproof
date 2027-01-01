@@ -78,6 +78,7 @@ export interface ProtoClobberSourceInput {
 }
 
 export interface ProtoClobberOptions {
+  readonly onlyFiles?: ReadonlySet<string>
   /** Use Z3 `QF_S` to confirm non-literal string guards (`startsWith`, regex, `replace`); literal sets stay deterministic. */
   readonly solve?: typeof import("../smt").runZ3Smt2
   readonly signal?: AbortSignal
@@ -135,6 +136,7 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
   }
 
   for (const { src, sf } of parsedSources) {
+    if (options.onlyFiles && !options.onlyFiles.has(src.path)) continue
     const meta = collectModuleMeta(ts, sf, src.path, exportsByBase)
     const { safeContainerTypes, zodSafeProps, assignmentsByFn } = meta
 

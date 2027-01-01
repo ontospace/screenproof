@@ -1,3 +1,4 @@
+import { analysisFailure } from "../kernel/analysis-isolation"
 import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
 import { sourceIndex } from "../kernel/sources"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
@@ -28,7 +29,6 @@ export const verifySources = async (
     const { codeFiles: projectFiles, missing } = sourceIndex(input)
     for (const location of missing) incomplete(location, "Source unavailable during lowering.")
     const program = getOrCreateDataflowProgram(ts, projectFiles)
-    const obligations = { program, projectFiles, findings, proved, boundary }
     for (const file of projectFiles) {
       if (input.onlyFiles && !input.onlyFiles.has(file.path)) continue
       if (input.signal?.aborted) {
@@ -39,7 +39,17 @@ export const verifySources = async (
         incomplete(file.path, "The compiler snapshot does not contain this version of the source.")
         continue
       }
-      await visit(file, obligations)
+      // Commit a file's evidence only after its visitor finishes.
+      const pending: SourceObligations = { program, projectFiles, findings: [], proved: [], boundary: new Map() }
+      try {
+        await visit(file, pending)
+      } catch (error) {
+        findings.push(analysisFailure(code, file.path, error))
+        continue
+      }
+      for (const finding of pending.findings) findings.push(finding)
+      for (const claim of pending.proved) proved.push(claim)
+      for (const [key, item] of pending.boundary) boundary.set(key, item)
     }
     coveredRuleIds.add(code)
   }
