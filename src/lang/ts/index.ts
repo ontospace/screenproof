@@ -1,6 +1,9 @@
 // The TypeScript and JavaScript front end. Syntax is synchronous plain data; every type query is a promise.
 export * from "tsrs/ast"
 export * from "./compat"
+// These replace the tsrs exports of the same name.
+export { isBindingElement, isOmittedExpression } from "./compat"
+export type { BindingElement } from "./compat"
 export type { IndexInfo, Signature, Symbol, Type } from "./checker"
 export { TypeChecker } from "./checker"
 export { closeCompiler, createProgram, parseSources, syntaxErrorsOf } from "./client"

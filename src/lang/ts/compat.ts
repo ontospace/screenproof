@@ -55,3 +55,8 @@ export const questionTokenOf = (node: ast.Node): ast.Node | undefined => {
   const { questionToken, postfixToken } = node as ast.Node & { readonly questionToken?: ast.Node; readonly postfixToken?: ast.Node }
   return questionToken ?? (postfixToken?.kind === ast.SyntaxKind.QuestionToken ? postfixToken : undefined)
 }
+
+/** A binding with a name. tsrs also uses this node kind, without a name, for a hole in an array pattern. */
+export type BindingElement = ast.BindingElement & { readonly name: ast.BindingName }
+export const isBindingElement = (node: ast.Node): node is BindingElement => ast.isBindingElement(node) && node.name !== undefined
+export const isOmittedExpression = (node: ast.Node): node is ast.OmittedExpression => ast.isOmittedExpression(node) || (ast.isBindingElement(node) && node.name === undefined)

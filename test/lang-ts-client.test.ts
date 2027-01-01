@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test"
 import { resolve } from "node:path"
 import * as ast from "tsrs/ast"
+import * as lang from "../src/lang/ts"
 import { isTypeOnlyImport, questionTokenOf } from "../src/lang/ts/compat"
 import { closeCompiler, createProgram, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
 
@@ -60,7 +61,7 @@ test("a query accepts a node of another tree with the same text, and rejects oth
   const symbol = await program.checker.getSymbolAtLocation(await nameIn(code))
   expect(symbol!.valueDeclaration).toBe(initializer(program.getSourceFile("/a.ts")!, 1))
   const stale = await nameIn(`\n${code}`)
-  expect(program.checker.getSymbolAtLocation(stale)).rejects.toThrow("does not contain this version")
+  await expect(program.checker.getSymbolAtLocation(stale)).rejects.toThrow("does not contain this version")
   await program.dispose()
 })
 
@@ -71,6 +72,17 @@ test("optional members and type-only imports read through the renamed fields", a
   expect([isTypeOnlyImport(clause(0)), isTypeOnlyImport(clause(1))]).toEqual([true, false])
   const members = [...(file.statements[2] as ast.InterfaceDeclaration).members, ...(file.statements[3] as ast.ClassDeclaration).members]
   expect(members.map((member) => questionTokenOf(member) !== undefined)).toEqual([true, false, true, true, false])
+})
+
+test("a hole in an array pattern is an omitted expression, not a binding", async () => {
+  const file = (await parseSources([{ path: "/a.ts", code: "const [, a] = x\nconst y = [, 1]" }])).get("/a.ts")!
+  const pattern = initializer(file, 0).name as ast.ArrayBindingPattern
+  const list = initializer(file, 1).initializer as ast.ArrayLiteralExpression
+  expect(pattern.elements.map((item) => [lang.isOmittedExpression(item), lang.isBindingElement(item)])).toEqual([
+    [true, false],
+    [false, true],
+  ])
+  expect(list.elements.map((item) => lang.isOmittedExpression(item))).toEqual([true, false])
 })
 
 test.each(["bun", "node"])(
