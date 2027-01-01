@@ -98,7 +98,6 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@ast-grep/napi": "0.51.4",
     "@eslint-community/regexpp": "4.12.4",
     "@messageformat/parser": "5.2.0",
     "@ontoapp/bayleaf": "^0.10.1",
@@ -106,6 +105,7 @@
     "@rgrove/parse-xml": "5.2.1",
     "@vue/compiler-sfc": "3.5.49",
     "content-security-policy-parser": "0.6.0",
+    "css-tree": "3.2.1",
     "data-urls": "9.0.1",
     "image-size": "2.4.0",
     "libpg-query": "18.3.0",
@@ -144,6 +144,7 @@
   },
   "devDependencies": {
     "@types/bun": "^1.4.4",
+    "@types/css-tree": "^3.2.0",
     "@types/node": "^22.0.0",
     "lint-staged": "^17.6.0",
     "oxfmt": "0.83.0",
