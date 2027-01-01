@@ -45,7 +45,7 @@ Only two custom grammars/readers remain by design (allow-listed in `scripts/cust
 1. **`//@` contract expressions and `@screenproof-*` directives** (`src/verify/ts-dafny/contract-expr.ts`, `src/verify/ts-dafny/contracts.ts`).
 2. **Shared SMT-LIB Z3 output reader** (`src/verify/smt-output.ts`).
 
-The `css/*` plugin pack (`src/plugins/css.ts`) currently ships **14 stylesheet-only rules** over the typed CSS model (markup-aware and cross-language CSS rules are in progress).
+The `css/*` plugin packs (`src/plugins/css.ts` and `src/plugins/css-markup.ts`) ship **24 rules**: **14 stylesheet-only** rules over the typed CSS model and **10 markup/cross-language** rules (`css/target-size`, `css/text-spacing-clip`, `css/orientation-lock`, `css/container-no-ancestor`, `css/sticky-clipped`, `css/undefined-class`, `css/unused-selector`, `css/module-missing-export`, `css/custom-property-mismatch`, `css/transition-listener-mismatch`).
 
 ## Proof levels
 

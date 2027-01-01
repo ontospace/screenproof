@@ -65,7 +65,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 ### Key paths
 
 - `src/lang/` — Language registry ([`registry.ts`](./src/lang/registry.ts)), lazy `ctx.source` adapters ([`sources.ts`](./src/lang/sources.ts)), and parser wrappers for TypeScript/JavaScript (`tsrs` async), CSS (`lightningcss` + `css-tree`), SCSS/Sass (`sass-embedded`), Tailwind (`tailwindcss`), HTML (`parse5`), Vue (`@vue/compiler-sfc`), Svelte (`svelte/compiler`), Prisma (`@prisma/prisma-schema-wasm`), and SQL (`libpg-query`).
-- `src/plugins/` — Built-in rule packs (8 packs, including `css.ts` with 14 stylesheet-only `css/*` rules).
+- `src/plugins/` — Built-in rule packs (9 packs, including `css.ts` with 14 stylesheet-only and `css-markup.ts` with 10 markup/cross-language `css/*` rules).
 - `src/check/` — Portable checkers (`statechart/`, `layout/`, `focus/`, `color/`, `i18n/`, `routing/`, `protocol/`, `sanitizer/`, `headers/`, and more). `src/check/statechart/` is canonical; `src/statechart/` only re-exports it.
 - `src/verify/` — Node/Bun verifiers, AST-to-HIR lowering, Dafny emission, Bayleaf/Z3 providers, shared AST utilities ([`ast-utils.ts`](./src/verify/ast-utils.ts)), and `verifyProject`.
 - `src/verify/deep/` — 5 deep verification suites (`react-tree/`, `concurrency/`, `security/`, `systems/`, `jank/`) plus live CDP CEGAR ([`cegar.ts`](./src/verify/deep/cegar.ts)).

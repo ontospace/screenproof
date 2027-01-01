@@ -53,7 +53,7 @@ Rules and plugins can declare `languages` (`ts`, `js`, `css`, `scss`, `sass`, `h
 
 ### `css/*` rule pack
 
-A new built-in `css` rule pack (`src/plugins/css.ts`) brings Screenproof to **8 built-in rule packs**. It currently registers **14 stylesheet-only rules** (conditions, overridden declarations, undefined/cyclic variables, property syntax, layer order, ineffective properties, breakpoint gaps, impossible selectors, animations, focus indicator, scheme contrast, and fonts). Markup-aware and cross-language CSS rules are in progress.
+A new built-in `css` rule set (`src/plugins/css.ts` and `src/plugins/css-markup.ts`) brings Screenproof to **9 built-in rule packs** and **24 `css/*` rules**: **14 stylesheet-only rules** (conditions, overridden declarations, undefined/cyclic variables, property syntax, layer order, ineffective properties, breakpoint gaps, impossible selectors, animations, focus indicator, scheme contrast, and fonts) and **10 markup/cross-language rules** (target size, text-spacing clip, orientation lock, container ancestor, sticky clipping, undefined classes, unused selectors, missing CSS Module exports, custom-property mismatches, and transition/animation listener mismatches).
 
 ### Optional `sass-embedded` peer dependency and `sassLoadPaths`
 
