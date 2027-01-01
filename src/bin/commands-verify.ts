@@ -32,6 +32,7 @@ import { EXIT_CANCELLED, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { createDeadlineSignal, hasEnabledDeepPrefix } from "./commands-doctor"
 import { isStrict } from "./commands-extra"
 import { browser, fuzz } from "../standard/runtime"
+import { scanCoverage, scanFailures } from "./scan-coverage"
 import { buildProjectSnapshot, detectProjectFeatures, scanProjectFiles } from "./fs-scan"
 import { getStandardPlugins, portableModels } from "../standard/index"
 import { findMachineCandidates, proveCandidateMachines, resolveCache, runProveCommand } from "./prove-cmd"
@@ -236,13 +237,13 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
 
   const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
   try {
-    const rawScan = scanProjectFiles(absTarget, {
+    const ignorePatterns = loaded.config.ignore ?? []
+    const scan = scanProjectFiles(absTarget, {
+      ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
       ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
       ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
       signal: deadline.signal,
     })
-    const ignorePatterns = loaded.config.ignore ?? []
-    const scan = ignorePatterns.length > 0 ? { ...rawScan, files: rawScan.files.filter((rel) => !ignorePatterns.some((pat) => matchGlob(pat, rel))) } : rawScan
     if (callerSignal.aborted) {
       process.stderr.write("Cancelled.\n")
       return EXIT_CANCELLED
@@ -424,17 +425,27 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
           ...crawlTrust,
           ...rawReceipt.trustBoundary,
         ]
-        if (reuse && !deadline.signal.aborted && !callerSignal.aborted && !findings.some((f) => f.meta?.analysisFailure) && reuse.unchanged()) {
+        if (
+          reuse &&
+          !scan.exclusions.readFailures.size &&
+          !deadline.signal.aborted &&
+          !callerSignal.aborted &&
+          !findings.some((f) => f.meta?.analysisFailure) &&
+          reuse.unchanged()
+        ) {
           writeAnalysisCache(reuse.dir, reuse.key, { findings, proved, trustBoundary, runnerInconclusive })
         }
       }
 
+      const coverage = scanCoverage(scan.files, scan.exclusions, onlyFiles)
       return finalizeCheckRun({
         sources,
         cli,
         target,
         rootDir: scan.rootDir,
-        fileCount: scan.files.length,
+        fileCount: coverage.selectedFiles,
+        coverage,
+        scanFailures: scanFailures(scan.exclusions),
         capHit: scan.capHit,
         didTimeout: deadline.didTimeout(),
         loaded,

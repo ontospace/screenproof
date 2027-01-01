@@ -53,6 +53,17 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 | `--no-cache`, `--cache-dir <dir>`                                                  | Control verification and analysis cache                                            |
 | `--config <file>`, `--no-config`                                                   | Load an explicit config file or ignore local config                                |
 
+## File selection
+
+`check --format json` reports the number of source files in scope as `scannedFiles`. A selected file can have no applicable rules. The count says nothing about how many obligations were proved.
+
+- `scan.discoveredFiles` counts eligible files seen before config and change filters. If a cap stops the walk, it covers only the part visited.
+- `scan.configExcludedFiles` counts config exclusions. `scan.outsideScopeFiles` counts context files outside the Git selection. `scan.selectedFiles` is the difference.
+- `scan.skippedDirectories` lists each directory omitted from the walk and its reason. `scan.skippedFiles` counts individual test, generated and ignored files encountered. It does not estimate the contents of skipped directories.
+- `scan.unreadable` lists input failures, including files that exceed the 2 MiB snapshot limit when read. They produce an inconclusive result.
+
+Directories named `build`, `dist`, `out`, `vendor`, `coverage` or `storybook-static` can contain source. Screenproof walks them unless excluded. In a Git checkout it includes indexed files even under an ignored path. Use the config `ignore` list to exclude tracked output. Source archives without a Git index use the available `.gitignore` files.
+
 ## Exit codes
 
 | Code  | Meaning                                           |
