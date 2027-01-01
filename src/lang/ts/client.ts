@@ -137,7 +137,10 @@ const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOp
   const { api, createFileSystem } = await compilerApi()
   const snapshot = await api.createSnapshot({
     fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(path, as), code] as const)),
-    createPrograms: [{ rootFiles: sources.map(({ path, as }) => compilerPath(path, as)), compilerOptions, ...(options === undefined ? {} : { options }) }],
+    // TypeScript 7 switches `strict` on by default. Callers name the checks that they want.
+    createPrograms: [
+      { rootFiles: sources.map(({ path, as }) => compilerPath(path, as)), compilerOptions: { strict: false, ...compilerOptions }, ...(options === undefined ? {} : { options }) },
+    ],
   })
   try {
     const program = snapshot.operation.createdPrograms[0] as RemoteProgram

@@ -225,8 +225,9 @@ export class TypeChecker {
       symbol,
       aliasSymbol,
       types: members,
-      value: raw.isLiteralType() ? raw.value : undefined,
-      intrinsicName: raw.isIntrinsicType() ? raw.intrinsicName : undefined,
+      value: raw.isLiteralType() && !is(TypeFlags.BooleanLiteral) ? raw.value : undefined,
+      // tsrs gives a boolean literal a value. TypeScript gives it an intrinsic name.
+      intrinsicName: raw.isIntrinsicType() ? raw.intrinsicName : is(TypeFlags.BooleanLiteral) ? String((raw as { readonly value?: unknown }).value) : undefined,
       tuple: target === undefined ? undefined : tupleShape(target),
       getSymbol: () => symbol,
       getFlags: () => raw.flags,

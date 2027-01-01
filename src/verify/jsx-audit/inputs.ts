@@ -24,7 +24,7 @@ import {
 export const inputValue = async (model: Model, state: State, type: Type, label: string, depth = 0): Promise<Path[]> => {
   const { ts } = model.program
   const flags = type.flags
-  if (flags & ts.TypeFlags.BooleanLiteral) return done(state, scalar(literal((type as Type & { readonly intrinsicName: string }).intrinsicName === "true")))
+  if (flags & ts.TypeFlags.BooleanLiteral) return done(state, scalar(literal(type.intrinsicName === "true")))
   if (flags & ts.TypeFlags.Boolean) return done(state, scalar(model.terms.variable("Bool", label)))
   if (type.isStringLiteral() || type.isNumberLiteral()) return done(state, scalar(literal(type.value)))
   if (flags & ts.TypeFlags.String) return done(state, scalar(model.terms.variable("String", label)))

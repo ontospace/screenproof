@@ -103,7 +103,7 @@ const scalarDomain = (rt: Runtime, t: TypeScript.Type): readonly Primitive[] | u
   const f = rt.program.ts.TypeFlags
   for (const branch of t.isUnion() ? t.types : [t]) {
     if (branch.isNumberLiteral() || branch.isStringLiteral()) result.push(branch.value)
-    else if (branch.flags & f.BooleanLiteral) result.push((branch as TypeScript.Type & { intrinsicName: string }).intrinsicName === "true")
+    else if (branch.flags & f.BooleanLiteral) result.push(branch.intrinsicName === "true")
     else if (branch.flags & f.Undefined) result.push(undefined)
     else if (branch.flags & f.Null) result.push(null)
     else return undefined

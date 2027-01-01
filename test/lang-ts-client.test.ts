@@ -169,3 +169,9 @@ test("code from another file type keeps its name and uses the given language", a
   expect<string | undefined>(symbol.declarations?.[0]?.getSourceFile().fileName).toBe("/B.vue")
   expect(symbol.declarations?.[0]?.getSourceFile()).toBe(program.getSourceFile("/B.vue")!)
 })
+
+test("a boolean type has the members true and false by name", async () => {
+  const program = await createProgram([{ path: "/a.ts", code: "declare const flag: boolean; flag" }], options)
+  const type = await program.checker.getTypeAtLocation((program.getSourceFile("/a.ts")!.statements[1] as ast.ExpressionStatement).expression)
+  expect(type.isUnion() && type.types.map((member) => member.intrinsicName)).toEqual(["false", "true"])
+})
