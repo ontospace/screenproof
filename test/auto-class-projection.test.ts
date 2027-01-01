@@ -21,8 +21,40 @@ const check = async (source: string, change = "", claim = "line !== row.start") 
 const pure = "return this.table.read(this.index)"
 test("a class factory lowering composes the getter through a typed array and bitwise mask", async () => {
   const r = await check(pure)
-  expect(r.findings).toContainEqual(expect.objectContaining({ location: "model.ts:9", severity: "error", message: expect.stringContaining("class implementations") }))
+  expect(r.findings).toContainEqual(
+    expect.objectContaining({
+      location: "model.ts:9",
+      severity: "error",
+      level: "smt-proved",
+      meta: expect.objectContaining({ logic: "QF_LIA" }),
+      message: expect.stringContaining("class implementations"),
+    })
+  )
   expect(r.branches?.find((b) => b.arm === "then")?.status).toBe("unreachable")
+})
+
+test("a write to the masked operand preserves both outcomes of the reversed comparison", async () => {
+  const path = "changed.ts"
+  const code = `export function compare(x:number, expected:number, flip:boolean){
+    if((x & 255)===expected){
+      if(flip)x=x^1
+      if(expected!==(x & 255))return 1
+      return 0
+    }
+    return -1
+  }`
+  const r = await runAutoProofs([{ path, code }], { enabledRuleIds: new Set([rule]), explainBranches: new Set([path + ":4"]) })
+  expect(r.findings.filter((f) => f.location === path + ":4")).toEqual([])
+  const arms = r.branches!
+  expect(arms.map((b) => b.arm).sort()).toEqual(["else", "then"])
+  const js = new Bun.Transpiler({ loader: "ts" }).transformSync(code)
+  const { compare } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`)
+  for (const arm of arms) {
+    if (arm.status !== "reachable") throw new Error(JSON.stringify(arm))
+    expect(arm.level).toBe("smt-proved")
+    const input = Object.fromEntries(arm.witness.flatMap((w) => w.split(", ")).map((w) => w.split(" = ")))
+    expect(compare(Number(input.x), Number(input.expected), input.flip === "true")).toBe(arm.arm === "then" ? 1 : 0)
+  }
 })
 
 test("separate heap versions and side-effecting getters cannot certify the same value", async () => {

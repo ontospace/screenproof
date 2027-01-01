@@ -50,7 +50,7 @@ const rightShift = (x: string, scale: unknown, unsigned: boolean, result: string
 
 /** Project the violation and its path to ordered ranks. The caller
  * checks feasibility separately in the original model. */
-export const encodeFloatOrder = (facts: readonly Term[], goal: Term): string | undefined => {
+export const encodeFloatOrder = (facts: readonly Term[], goal: Term, compareRanks = false): string | undefined => {
   if (goal.kind !== "op") return
   const ids = new Map<Term, string>()
   const definitions: string[] = []
@@ -131,7 +131,7 @@ export const encodeFloatOrder = (facts: readonly Term[], goal: Term): string | u
     }
   }
   const target = emit(goal)
-  if (!usedProjection) return
+  if (!usedProjection && !compareRanks) return
   const assumptions = facts.map((fact) => `(assert ${emit(fact)})`)
   for (const args of offsets) {
     const bounds = encloseOffset(...args)

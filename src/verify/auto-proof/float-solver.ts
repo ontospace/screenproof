@@ -71,17 +71,29 @@ const replays = (facts: readonly Term[], goal: Term, model: ReadonlyMap<string, 
   return facts.every((f) => evalTerm(f, model, memo) === true) && evalTerm(goal, model, memo) === true
 }
 
-const opposingGuards = (facts: readonly Term[]): [Term, Term] | undefined => {
+// Strict numeric equality is symmetric even for NaN and signed zero.
+// Untyped entry checks wrap it with a definedness test. Keep that test
+// intact, normalizing only the lookup key for the equality.
+const comparisonKey = (test: Term): string => {
+  if (test.kind === "op" && test.op === "eq") return "eq:" + test.args.map(keyOfTerm).sort().join(":")
+  return keyOfTerm(test)
+}
+const opposingGuards = (facts: readonly Term[], goal: Term): [Term, Term] | undefined => {
   const seen = new Map<string, Term>()
-  for (const fact of facts) {
+  let conflict: [Term, Term] | undefined
+  for (const fact of [...facts, goal]) {
     if (fact.kind !== "op") continue
     const negated = fact.op === "not"
-    const key = keyOfTerm(negated ? fact.args[0]! : fact)
+    const test = negated ? fact.args[0]! : fact
+    const key = test.kind === "op" && test.op === "and" ? "and:" + test.args.map(comparisonKey).join(":") : comparisonKey(test)
     const previous = seen.get(key)
-    if (previous?.kind === "op" && (previous.op === "not") !== negated) return [previous, fact]
+    if (previous?.kind === "op" && (previous.op === "not") !== negated) {
+      if (fact === goal) return [previous, fact]
+      conflict ??= [previous, fact]
+    }
     seen.set(key, fact)
   }
-  return undefined
+  return conflict
 }
 
 const concreteCandidate = (facts: readonly Term[], goal: Term, vars: readonly SymbolTerm[], allowOpaque: boolean): Map<string, Scalar> | undefined => {
@@ -288,9 +300,17 @@ const solveFormula = async (opts: SolverOptions, code: AutoProofRuleId, facts: r
     // Separate occurrences of a test can have congruent operands. Try
     // their conjunction in isolation before bit-blasting unrelated terms.
     // Shape is only a search key. The solver checks both actual predicates.
-    const pair = opposingGuards(facts)
+    const pair = opposingGuards(facts, goal)
     if (pair) {
       const part = encodeTerms([pair[0]], pair[1])
+      if (part.logic === "QF_FPBV") {
+        // Repeated observations of a word share a numeric rank. Its
+        // precise bits do not matter if the comparisons alone conflict.
+        const ranks = encodeFloatOrder([pair[0]], pair[1], true)
+        if (ranks && (await query(ranks, "QF_LIA")).status === "unsat") {
+          return { status: "unsat", level: "smt-proved", digest: computeDigest(ranks), logic: "QF_LIA" }
+        }
+      }
       const script = part.script(undefined, false)
       if (!part.refuteOnly && (await query(script, part.logic)).status === "unsat") {
         return { status: "unsat", level: "smt-proved", digest: computeDigest(script), logic: "QF_FP", ...(part.logic === "QF_FPBV" ? { encoding: part.logic } : {}) }
