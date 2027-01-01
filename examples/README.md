@@ -1,6 +1,6 @@
 # Screenproof Examples
 
-Curated full-stack TypeScript, TSX, Vue, and Svelte bugs caught by Screenproof with formal proofs, inter-component cycle analysis, bounded model checking, symbolic CSS solving, automata synthesis, and data-flow verification. In CI, TypeScript/TSX fixtures typecheck against minimal ambient framework declarations (`tsconfig.examples.json` and `examples/ambient.d.ts`), and `oxlint` checks `.ts`, `.tsx`, `.vue`, and `.svelte` files (upstream framework packages, `vue-tsc`/`svelte-check`, and `eslint-plugin-react-hooks` are not installed in CI).
+Curated full-stack TypeScript, JavaScript, TSX, Vue, Svelte, and CSS examples caught by Screenproof with formal proofs, inter-component cycle analysis, bounded model checking, symbolic CSS solving, automata synthesis, and data-flow verification. In CI, TypeScript/TSX fixtures typecheck against minimal ambient framework declarations (`tsconfig.examples.json` and `examples/ambient.d.ts`), and `oxlint` checks `.ts`, `.tsx`, `.vue`, and `.svelte` files (upstream framework packages, `vue-tsc`/`svelte-check`, and `eslint-plugin-react-hooks` are not installed in CI).
 
 Browse the breakdown at [onto.space/screenproof](https://onto.space/screenproof).
 
@@ -69,13 +69,24 @@ bunx screenproof check examples/ --format sarif > screenproof.sarif
 | [`TabSelection.ts`](./machines/TabSelection.ts)   | UI machine | Clean pure reducer; bug needs `open -> selectNext -> close` sequence     | `prove/refuted`                                              | `Start { count: 1, selected: 0 } -> open -> selectNext -> close -> { selected: 1 }` |
 | [`EscrowLedger.ts`](./machines/EscrowLedger.ts)   | UI machine | Every arm checks non-negative amounts; breaks `available+reserved+spent` | `prove/refuted`                                              | `Start { available: 100, reserved: 0, ... } -> reserve(1) -> release(5)`            |
 
-## Pure TypeScript Safety & Contracts
+## Pure TypeScript & JavaScript Safety & Contracts
 
 | File                                                              | Area             | Why linters miss it                                               | Check                                                                                                                         | Counterexample / finding                                                            |
 | ----------------------------------------------------------------- | ---------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | [`BillingProration.ts`](./typescript/BillingProration.ts)         | Auto-proof       | Zero annotations; valid TypeScript compiles with `strict` enabled | `ts/div-by-zero`, `ts/bounds-out-of-range`, `ts/unsafe-non-null-assertion`, `ts/integer-overflow-nan`, `ts/non-termination`   | `billingDays = 0`; `tiers[tiers.length]`; unguarded `Map.get!`; overflow; loop      |
 | [`EscrowSplitContracts.ts`](./typescript/EscrowSplitContracts.ts) | Contracts        | Native `//@` contracts compiled to Dafny and checked with Bayleaf | `ts/contract-violation`                                                                                                       | Proves `allocatePlatformFee`; refutes `splitEscrow` cent conservation on odd totals |
 | [`CheckoutPricingCrdt.ts`](./typescript/CheckoutPricingCrdt.ts)   | Financial / CRDT | Raw float tax, stacked coupons, and `>=` CRDT tie-breaking        | `deep/systems/financial-float-arithmetic`, `deep/systems/financial-negative-total`, `deep/systems/crdt-merge-non-commutative` | `subtotal=0, fixedCoupon=1`; non-commutative merge when `a.ts === b.ts`             |
+| [`plain/proration.js`](./javascript/plain/proration.js)           | Untyped JS       | No types; callers can pass zero, `null`, or out-of-range values   | Auto-proofs across unknown JS values                                                                                          | `dailyRate` divides by zero; `tierSum` reads past `TIERS.length`                    |
+| [`jsdoc/escrow.js`](./javascript/jsdoc/escrow.js)                 | JSDoc JS         | JSDoc types paired with native `//@` contracts                    | `ts/contract-violation`                                                                                                       | Refutes `chargeWithFee` (`cents - 1 < cents`); proves `safeChargeWithFee`           |
+| [`commonjs/server.js`](./javascript/commonjs/server.js)           | CommonJS         | Bug crosses a `require("./ledger")` / `module.exports` edge       | Inter-file call & contract checks                                                                                             | `emptyShare` calls `share(100, 0)`; `invoice` fee is 1 cent, not 2                  |
+
+## Custom Multi-Language Plugins
+
+See [`plugins/README.md`](./plugins/README.md) for three runnable plugins built on `languages`, `extensions`, and `ctx.source(path)`:
+
+- [`js-timer-delay`](./plugins/js-timer-delay/plugin.ts) — JavaScript only, Z3 integer proof that `setTimeout` delays fit in 32 bits.
+- [`css-clamp-bounds`](./plugins/css-clamp-bounds/plugin.ts) — CSS only, interval proof that `clamp()` max is never below min.
+- [`undefined-class`](./plugins/undefined-class/plugin.ts) — Cross-language JS/TS + CSS, Z3 string proof that each `classList` class matches a selector.
 
 ## Security, CSS & Jank
 

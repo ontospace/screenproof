@@ -9,7 +9,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 **Do the lowering.** This rule applies to every verifier, framework, plugin, adapter, and path that produces a claim or finding. A passing test, a solver call, or an existing shortcut in the codebase does not excuse an unsound result.
 
 1. **State the property.** Identify the inputs, assumptions, reachable behaviors, and violation condition. Trace one real input from source through the model and the engine to the public result.
-2. **Model the program.** Use the AST to locate candidates and lower expressions, bindings, and control flow. Resolve symbols and aliases. Preserve relevant branches, exits, side effects, mutation, and async ordering. Reuse the shared [TypeScript data flow](./src/verify/ts-dataflow/index.ts) where applicable. A matching name, a guard somewhere in the file, or a nearby cleanup call proves nothing about the path to a use.
+2. **Model the program.** Use the language's AST or parsed model (`src/lang/`) to locate candidates and lower expressions, bindings, and control flow. Resolve symbols and aliases. Preserve relevant branches, exits, side effects, mutation, and async ordering. Reuse the shared [TypeScript data flow](./src/verify/ts-dataflow/index.ts) where applicable. A matching name, a guard somewhere in the file, or a nearby cleanup call proves nothing about the path to a use.
 3. **Preserve runtime semantics.** Justify each abstraction. Before modeling JavaScript `number` as mathematical integers, establish that inputs and intermediate results are safe integers and each operation agrees with JavaScript. Account for fractions, rounding, NaN, infinities, and signed zero where relevant. Preserve object identity for `===`. Two separately allocated arrays with equal contents compare unequal.
 4. **Let the engine decide.** Lower the actual constraints or transitions into Dafny with Bayleaf, Z3, explicit or DPOR model checking, DBM timed automata, a CFG fixed point, or an interval or automata solver. For framework proofs, compose the extracted program with its kernel via [kernel-compose.ts](./src/verify/kernel-compose.ts). A proof of the kernel alone says nothing about a user's code.
 5. **Report only what ran.** Bind evidence to the exact input, property, assumptions, and bounds. Check for contradictory preconditions and vacuous proofs. Require every necessary obligation to succeed before claiming the whole property. Distinguish a bounded search, a runtime observation, a static analysis, and a solver proof. Keep the API, CLI, receipts, catalog, and docs consistent.
@@ -46,6 +46,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 | `bun run typecheck`            | Run `tsrs --noEmit -p tsconfig.json`                                            |
 | `bun run loc:check`            | Check that source and script files stay at or under 500 lines                   |
 | `bun run check:ts-lemmascript` | Block `.js`, `.jsx`, `.mjs`, and `.cjs` files under `src/` and `scripts/`       |
+| `bun run check:parsers`        | Fail when `src/` adds a hand-written custom parser outside the allow-list       |
 | `bun run verify`               | Self-verify `src/` with Screenproof and prove `specs/` with Bayleaf             |
 | `bun run build`                | Build `dist/` bundles and type declarations                                     |
 | `bun run test`                 | Run `bun test test`                                                             |
@@ -63,7 +64,8 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 
 ### Key paths
 
-- `src/plugins/` — Built-in rule packs (8 packs).
+- `src/lang/` — Language registry ([`registry.ts`](./src/lang/registry.ts)), lazy `ctx.source` adapters ([`sources.ts`](./src/lang/sources.ts)), and parser wrappers for TypeScript/JavaScript (`tsrs` async), CSS (`lightningcss` + `css-tree`), SCSS/Sass (`sass-embedded`), Tailwind (`tailwindcss`), HTML (`parse5`), Vue (`@vue/compiler-sfc`), Svelte (`svelte/compiler`), Prisma (`@prisma/prisma-schema-wasm`), and SQL (`libpg-query`).
+- `src/plugins/` — Built-in rule packs (8 packs, including `css.ts` with 14 stylesheet-only `css/*` rules).
 - `src/check/` — Portable checkers (`statechart/`, `layout/`, `focus/`, `color/`, `i18n/`, `routing/`, `protocol/`, `sanitizer/`, `headers/`, and more). `src/check/statechart/` is canonical; `src/statechart/` only re-exports it.
 - `src/verify/` — Node/Bun verifiers, AST-to-HIR lowering, Dafny emission, Bayleaf/Z3 providers, shared AST utilities ([`ast-utils.ts`](./src/verify/ast-utils.ts)), and `verifyProject`.
 - `src/verify/deep/` — 5 deep verification suites (`react-tree/`, `concurrency/`, `security/`, `systems/`, `jank/`) plus live CDP CEGAR ([`cegar.ts`](./src/verify/deep/cegar.ts)).
@@ -74,7 +76,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 - `src/react/`, `src/expo/`, `src/effect/`, `src/bundler/` — Framework and bundler adapters.
 - `src/frameworks/` — Modular framework plugin registry ([`types.ts`](./src/frameworks/types.ts), [`registry.ts`](./src/frameworks/registry.ts), [`index.ts`](./src/frameworks/index.ts), [`sdk.ts`](./src/frameworks/sdk.ts)) and 13 per-framework plugins (`react/`, `expo/`, `vue/`, `svelte/`, `solid/`, `angular/`, `nextjs/`, `http/`, `db/`, `prisma/`, `effect/`, `web/`, `node/`) backed by 26 Dafny kernels (1 core + 25 frameworks) under `specs/`. Adding a new framework requires one folder under `src/frameworks/<name>/` and one entry in `BUILTIN_FRAMEWORK_PLUGINS`.
 - `assets/` — Brand SVGs and PNGs ([`mark.svg`](./assets/mark.svg), [`logo-light.svg`](./assets/logo-light.svg), [`logo-dark.svg`](./assets/logo-dark.svg), [`logo-light.png`](./assets/logo-light.png), [`logo-dark.png`](./assets/logo-dark.png), [`icon.png`](./assets/icon.png), [`social-card.png`](./assets/social-card.png)).
-- `docs/` — User documentation ([cli.md](./docs/cli.md), [frameworks.md](./docs/frameworks.md), [engines.md](./docs/engines.md), [authoring.md](./docs/authoring.md), [integrations.md](./docs/integrations.md)).
+- `docs/` — User documentation ([cli.md](./docs/cli.md), [frameworks.md](./docs/frameworks.md), [engines.md](./docs/engines.md), [authoring.md](./docs/authoring.md), [integrations.md](./docs/integrations.md), [migration-v3.md](./docs/migration-v3.md)).
 - `skill/` — Bundled agent reference loaded by `screenproof skill` (15 topics).
 
 ## Running Screenproof on a project
@@ -82,7 +84,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 ### Common commands
 
 ```sh
-# Check full-stack TypeScript (uses screenproof.config.* if present, else recommended rules)
+# Check TypeScript, JavaScript, CSS, SCSS/Sass, and Tailwind (uses screenproof.config.* if present, else recommended rules)
 bunx screenproof check src/
 
 # Library mode, watch loop, incremental git scope, baseline, or CI strict/SARIF
@@ -96,7 +98,7 @@ bunx screenproof check . --profile strict --strict --baseline screenproof.baseli
 bunx screenproof check src/ --fix --dry-run
 bunx screenproof check src/ --fix --diff
 
-# Verify environment (runtime, z3, bayleaf, typescript, browsers, config)
+# Verify environment (runtime, z3, bayleaf, compiler, browsers, config)
 bunx screenproof doctor --json
 
 # Crawl an explicit running dev server URL (never guess ports)
@@ -148,3 +150,4 @@ bunx screenproof skill [react|expo|vue|svelte|solid|angular|nextjs|http|db|prism
 - [Engines, proof levels, and browser oracle](./docs/engines.md)
 - [Authoring plugins, kernels, and library contracts](./docs/authoring.md)
 - [Integrations (ESLint/Oxlint, bundlers, CI)](./docs/integrations.md)
+- [Migrating to v3.0.0](./docs/migration-v3.md)

@@ -6,8 +6,8 @@ Screenproof combines formal solvers, model checkers, static IR/data-flow analyze
 
 Each verification stage maps explicitly to an assurance tier:
 
-- **Solver-backed formal proofs (`smt-proved`):** Bayleaf verifies Dafny `//@` TypeScript contracts and the 26 Dafny kernels (1 core + 25 across 13 frameworks). Z3 (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order/bailout/concurrent checks, RSC flight-taint and cache-invalidation checks, tenant-purge non-interference, SSRF/path-traversal/origin/proto-clobber string guards, schema containment, loop-carried layout-thrash dependencies, CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
-- **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive statechart/protocol checkers verify all reachable finite states; bounded explorers check up to a stated depth/state bound; the integer-hundredths interval engine proves exact contrast and touch-target bounds.
+- **Solver-backed formal proofs (`smt-proved`):** Bayleaf verifies Dafny `//@` TypeScript and JavaScript contracts and the 26 Dafny kernels (1 core + 25 across 13 frameworks). Z3 (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order/bailout/concurrent checks, RSC flight-taint and cache-invalidation checks, tenant-purge non-interference, SSRF/path-traversal/origin/proto-clobber string guards, schema containment, loop-carried layout-thrash dependencies, CSS stacking/cascade/condition and frame-budget checks, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
+- **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive statechart/protocol checkers verify all reachable finite states; bounded explorers check up to a stated depth/state bound; the integer-hundredths interval engine proves exact contrast, breakpoint, and touch-target bounds.
 - **Structural IR & data-flow passes (`static-ir-proved`, `ast-pattern`):** AST/HIR structural, dominance, taint, purity, and syntax passes verify fast framework, sanitizer, and JSX invariants. Seeded fuzzing emits `property-checked`.
 - **Optional live browser oracle (`oracle-checked`):** `--crawl <url>` verifies real rendered geometry, focus, reflow, CLS, contrast, security headers, and `rAF` frame drops over CDP.
 
@@ -22,6 +22,30 @@ On `standard`, `strict`, and `all` profiles (skipped on `--profile fast` or `--n
 | `deep/jank/*`        | Forced reflow loops, non-composited animations, frame-budget overruns, high-frequency listener costs                                                                                            |
 
 Cross-cutting verifiers run alongside these suites: `core/postmessage-sandbox` (NFA/DFA + Z3 origin synthesis), `core/proto-clobber` (Z3 `QF_S` guard dominance), `core/sanitizer-safety`, `core/hydration-proof`, `core/signal-proof`, `core/storage-lenses`, `core/jsdoc-*` (`@screenproof-*` contracts), and auto-discovered `prove/*` UI state machines.
+
+## Native and established parser layer
+
+Screenproof enforces a no-custom-parsers rule (`bun run check:parsers`, `scripts/check-custom-parsers.ts`). Every source language and embedded format uses an established or native parser behind `src/lang/`:
+
+| Format / domain      | Parser package(s)                                                     | Notes & trust boundaries                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TypeScript & JS      | `tsrs` (async front end)                                              | Plain `tsrs/ast` syntax is synchronous; type queries are async. Missing compiler binary or cancellation emits `inconclusive` (replaces `typescript`).                        |
+| CSS                  | `lightningcss` / `lightningcss-wasm`, `css-tree`                      | Node/Bun load native `lightningcss` automatically. Browser callers of `@ontoapp/screenproof/check` must `await color.loadCssParser()` before parsing.                        |
+| SCSS / Sass          | `sass-embedded` (optional peer `>=1.80.0`)                            | Compiled with source maps (`@jridgewell/trace-mapping`) to authored lines. Runs with `sassLoadPaths` only and no custom JS functions/importers; recorded in `trustBoundary`. |
+| Tailwind v4          | Project's `tailwindcss` compile API                                   | Expands utilities from HTML, SFC, JS, and TS class candidates. Build-specific scan roots or plugins may emit different CSS; recorded in `trustBoundary`.                     |
+| HTML / XML / SVG     | `parse5`, `@rgrove/parse-xml`                                         | Parses HTML documents, inline style/script tags, SVG, and XML payloads.                                                                                                      |
+| Vue / Svelte SFC     | `@vue/compiler-sfc`, `svelte/compiler`                                | Prefers the project's installed SFC compiler where available; extracts scripts, templates, and style blocks.                                                                 |
+| Prisma schema        | `@prisma/prisma-schema-wasm`                                          | Parses multi-file Prisma schemas and DMMF models without executing user code.                                                                                                |
+| SQL                  | `libpg-query`                                                         | Parses PostgreSQL statements and tokens for `ctx.source` and DB checks.                                                                                                      |
+| RegExp & ICU         | `@eslint-community/regexpp`, `@messageformat/parser`                  | Parses regex ASTs (schema/origin/auto-proof checks) and ICU MessageFormat catalogs.                                                                                          |
+| Web headers & assets | `content-security-policy-parser`, `srcset`, `image-size`, `data-urls` | Parses CSP directives, `srcset` descriptors, image dimensions, and `data:` URLs.                                                                                             |
+
+Only two custom grammars/readers remain by design (allow-listed in `scripts/custom-parsers-allowed.ts`):
+
+1. **`//@` contract expressions and `@screenproof-*` directives** (`src/verify/ts-dafny/contract-expr.ts`, `src/verify/ts-dafny/contracts.ts`).
+2. **Shared SMT-LIB Z3 output reader** (`src/verify/smt-output.ts`).
+
+The `css/*` plugin pack (`src/plugins/css.ts`) currently ships **14 stylesheet-only rules** over the typed CSS model (markup-aware and cross-language CSS rules are in progress).
 
 ## Proof levels
 

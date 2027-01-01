@@ -117,7 +117,7 @@ This repository publishes `@ontoapp/screenproof` from GitHub Actions using npm O
 
 ```sh
 bun run format:check && bun run lint && bun run typecheck && bun run loc:check
-bun run check:ts-lemmascript && bun run verify && bun run check:docs
+bun run check:ts-lemmascript && bun run check:parsers && bun run verify && bun run check:docs
 bun run verify:frameworks && bun run verify:drift --offline
 bun run build && bun run pack:check && bun run test
 ```

@@ -10,7 +10,7 @@ Five ways to extend `@ontoapp/screenproof` for your own libraries, internal conv
 
 ## 1. Zero-plugin JSDoc contracts
 
-Add tags directly to exported TypeScript functions, hooks, or composables (also read from installed `.d.ts` files in `node_modules`):
+Add tags directly to exported TypeScript or JavaScript functions, hooks, or composables (also read from installed `.d.ts` files in `node_modules`):
 
 | Tag                             | Rule emitted                      | What it verifies                                                                      |
 | ------------------------------- | --------------------------------- | ------------------------------------------------------------------------------------- |
@@ -65,16 +65,16 @@ The project scan includes the extensions of each language that an active plugin 
 
 `await ctx.source(path)` parses a file with the parser of its language. Use `switch (source.language)` to get the model:
 
-| `language`          | Model                                                         | Parser                      |
-| ------------------- | ------------------------------------------------------------- | --------------------------- |
-| `"ts"`, `"js"`      | `ast`, a `PluginAstFile`                                      | tsrs                        |
-| `"css"`             | `stylesheet`, with each `@import` and the Tailwind utilities  | lightningcss, css-tree      |
-| `"scss"`, `"sass"`  | `stylesheet`, compiled, with authored positions               | sass-embedded               |
-| `"html"`            | `tree`                                                        | parse5                      |
-| `"vue"`, `"svelte"` | `sfc`, with `scripts` and `styles`                            | The compiler of the project |
-| `"prisma"`          | `schema`, the complete schema that the file belongs to        | Prisma schema engine        |
-| `"sql"`             | `statements` and `tokens`                                     | libpg-query                 |
-| `"unavailable"`     | `reason`, and no model                                        |                             |
+| `language`          | Model                                                        | Parser                      |
+| ------------------- | ------------------------------------------------------------ | --------------------------- |
+| `"ts"`, `"js"`      | `ast`, a `PluginAstFile`                                     | tsrs                        |
+| `"css"`             | `stylesheet`, with each `@import` and the Tailwind utilities | lightningcss, css-tree      |
+| `"scss"`, `"sass"`  | `stylesheet`, compiled, with authored positions              | sass-embedded               |
+| `"html"`            | `tree`                                                       | parse5                      |
+| `"vue"`, `"svelte"` | `sfc`, with `scripts` and `styles`                           | The compiler of the project |
+| `"prisma"`          | `schema`, the complete schema that the file belongs to       | Prisma schema engine        |
+| `"sql"`             | `statements` and `tokens`                                    | libpg-query                 |
+| `"unavailable"`     | `reason`, and no model                                       |                             |
 
 Each model also has `path`, `text` and `issues`. The rules of one run share each model, so do not change it. A Sass partial has the rules that other stylesheets generate from it, and the receipt states the Sass options as a trust boundary. A parser failure is not cached, and the next call tries again.
 

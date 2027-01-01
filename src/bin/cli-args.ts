@@ -26,7 +26,7 @@ const VALID_ENGINES = ["auto", "blood", "chromium"] as const
 const VALID_FORMATS = ["pretty", "compact", "json", "sarif", "github"] as const
 const VALID_CHECK_STEPS = ["static", "formal", "extract", "deep", "smt", "prove", "fuzz", "plugins", "crawl"] as const
 
-const FALLBACK_CLI_VERSION = "2.3.0"
+const FALLBACK_CLI_VERSION = "3.0.0"
 const VALID_GUARD_MODES = ["throw", "log"] as const
 
 const NO_STEP_FLAGS: ReadonlyArray<readonly ["no-deep" | "no-smt" | "no-prove" | "no-fuzz" | "no-extract" | "no-plugins", CheckStep]> = [
@@ -118,7 +118,7 @@ export const getCliVersion = (): string => {
 }
 
 /** Build the top-level CLI help text with current version. */
-export const formatHelp = (): string => `screenproof v${getCliVersion()} — Formal verification for TypeScript
+export const formatHelp = (): string => `screenproof v${getCliVersion()} — Formal verification for TypeScript, JavaScript, CSS, SCSS/Sass, and Tailwind
 
 Usage:
   screenproof check [PATH] [--crawl <url>] [--skip <step>] [options]
@@ -180,7 +180,7 @@ const COMMAND_HELP: Readonly<Record<string, string>> = {
   prove:
     "Usage: screenproof prove [PATH] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--seed N] [--no-cache|--cache-dir DIR]\n  [--format pretty|compact|json|sarif|github] [--strict] [--receipt FILE] [--json|--agent]",
   contracts:
-    "Usage: screenproof contracts <FILE...> | screenproof contracts --manifest FILE [FILE...] [--seed N]\n  [--coverage PATH ...] [--jobs N] [--shard INDEX/TOTAL] [--isolate-assertions]\n  [--timeout MS|Ns] [--max-duration MS] [--no-cache|--cache-dir DIR] [--json|--format pretty|json]\n  Every selected file must contain a complete native TypeScript contract proof.",
+    "Usage: screenproof contracts <FILE...> | screenproof contracts --manifest FILE [FILE...] [--seed N]\n  [--coverage PATH ...] [--jobs N] [--shard INDEX/TOTAL] [--isolate-assertions]\n  [--timeout MS|Ns] [--max-duration MS] [--no-cache|--cache-dir DIR] [--json|--format pretty|json]\n  Every selected file must contain a complete native TypeScript/JavaScript contract proof.",
   guard: "Usage: screenproof guard [PATH] [--out DIR] [--mode throw|log] [--dry-run] [--json]",
   fuzz: "Usage: screenproof fuzz <file> [--runs N] [--seed N] [--twice] [--format ...] [--receipt FILE] [--json|--agent]",
   diff: "Usage: screenproof diff <git-ref> [statechart.json] [--since REF] [--statechart FILE] [--json|--agent]",

@@ -42,7 +42,7 @@ const formatSkillCommands = (frameworks: readonly string[]): string[] => {
 }
 
 const buildAgentsBlock = (frameworks: readonly string[], mode: "app" | "library"): string => {
-  const stackLine = frameworks.length > 0 ? frameworks.join(", ") : "TypeScript"
+  const stackLine = frameworks.length > 0 ? frameworks.join(", ") : "TypeScript / JavaScript"
   const skillList = formatSkillCommands(frameworks).join(", ")
   const modeFlag = mode === "library" ? " --library" : ""
   return [
@@ -209,7 +209,7 @@ const formatActionLine = (item: PlannedFile): string => `${item.mode === "append
 const writeCreatedText = (planned: readonly PlannedFile[], skipped: readonly string[], mode: "app" | "library", frameworks: readonly string[]): void => {
   for (const item of planned) process.stdout.write(formatActionLine(item))
   for (const path of skipped) process.stdout.write(`Skipped existing ${path}\n`)
-  const stack = frameworks.length > 0 ? frameworks.join(", ") : "generic TypeScript"
+  const stack = frameworks.length > 0 ? frameworks.join(", ") : "generic TypeScript / JavaScript"
   process.stdout.write(`Detected: ${stack} (mode=${mode}).\nNext: run \`screenproof check\` or add @ontoapp/screenproof/eslint (withScreenproof) to your ESLint/Oxlint config.\n`)
 }
 
