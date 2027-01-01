@@ -35,5 +35,15 @@ export const specializeLiteralFlatMaps = (fn: IrFunction, projections: WeakMap<I
     return stmt
   })
   if (body.every((s, i) => s === fn.body[i]) && (!fn.bodyExpr || !projections.has(fn.bodyExpr))) return fn
-  return { ...fn, body, ...(fn.bodyExpr ? { bodyExpr: expand(fn.bodyExpr) } : {}) }
+  const bodyExpr = fn.bodyExpr && expand(fn.bodyExpr)
+  const last = body.at(-1)
+  const output = bodyExpr ?? (last?.kind === "return" && body.slice(0, -1).every((stmt) => stmt.kind === "varDecl") ? last.value : undefined)
+  // Postcondition indexing must be well-defined even for an arbitrary
+  // result satisfying earlier clauses. Prove the output size from the
+  // expanded traversal as an extra obligation before checking user clauses.
+  const ensures = [...fn.ensures]
+  if (output?.kind === "seq" && fn.returnType.kind === "seq" && fn.ensuresText?.length) {
+    ensures.unshift({ kind: "binop", op: "==", left: { kind: "len", target: { kind: "result" } }, right: { kind: "int", value: output.elems.length } })
+  }
+  return { ...fn, body, ensures, ...(bodyExpr ? { bodyExpr } : {}) }
 }
