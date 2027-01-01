@@ -4,110 +4,84 @@ import { all, constOf, FALSE, literal, not, term, ZERO } from "./float-terms"
 
 import { concreteMatch } from "./float-regexp-match"
 
-interface CaptureShape {
-  readonly groups: number
-  readonly required: ReadonlySet<number>
-}
-const shapeOf = (source: string, flags: string): CaptureShape | undefined => {
-  if (flags.includes("v")) return undefined
-  let offset = 0
-  let groups = 0
-  let depth = 0
-  const captures = (): Set<number> => {
-    const choices: Set<number>[] = []
-    let sequence = new Set<number>()
-    while (offset < source.length && source[offset] !== ")") {
-      const next = source[offset++]!
-      if (next === "|") {
-        choices.push(sequence)
-        sequence = new Set()
-        continue
-      }
-      let mandatory = new Set<number>()
-      if (next === "\\") offset++
-      else if (next === "[") {
-        while (offset < source.length && source[offset] !== "]") {
-          if (source[offset] === "\\") offset++
-          offset++
-        }
-        offset++
-      } else if (next === "(") {
-        if (++depth > 100) throw Error("regex nesting depth")
-        const kind = source.slice(offset, offset + 3)
-        const named = kind.startsWith("?<") && kind !== "?<=" && kind !== "?<!"
-        const capturing = source[offset] !== "?" || named
-        const group = capturing ? ++groups : undefined
-        const negative = kind.startsWith("?!") || kind === "?<!"
-        if (named) {
-          const end = source.indexOf(">", offset + 2)
-          if (end < 0) throw Error("regex capture name")
-          offset = end + 1
-        } else if (kind.startsWith("?")) {
-          if (kind.startsWith("?<")) offset += 3
-          else if (kind.startsWith("?:") || kind.startsWith("?=") || kind.startsWith("?!")) offset += 2
-          else throw Error("unsupported regex group prefix")
-        }
-        mandatory = captures()
-        if (source[offset] !== ")") throw Error("regex group was not closed")
-        offset++
-        depth--
-        if (negative) mandatory.clear()
-        if (group !== undefined) mandatory.add(group)
-      }
-      const quantifier = source[offset]
-      if (quantifier === "?" || quantifier === "*" || quantifier === "+") {
-        if (quantifier !== "+") mandatory.clear()
-        offset++
-        if (source[offset] === "?") offset++
-      } else if (quantifier === "{") {
-        const q = /^\{(\d+)(?:,\d*)?\}\??/.exec(source.slice(offset))
-        if (q !== null) {
-          if (Number(q[1]) === 0) mandatory.clear()
-          offset += q[0].length
-        }
-      }
-      for (const id of mandatory) sequence.add(id)
-    }
-    choices.push(sequence)
-    return new Set([...choices[0]!].filter((group) => choices.every((arm) => arm.has(group))))
-  }
-  try {
-    const required = captures()
-    return { groups, required }
-  } catch {
-    return undefined
-  }
-}
-
+import { captureShape, type CaptureShape } from "./float-regexp-shape"
+import type { Match } from "./float-regexp-match"
 const abstractString = (m: FloatModel, s: FlowState, label: string): Value => {
   const length = m.fresh(`${label}.length`, "Float64", false)
   s.domains.push(all([term("integer", length), term("ge", length, ZERO), term("le", length, literal(Number.MAX_SAFE_INTEGER))]))
   return value({ kind: "string", length, key: label })
 }
 
-const matchShape = (m: FloatModel, s: FlowState, source: string, flags: string, label: string): Value | undefined => {
-  const shape = shapeOf(source, flags)
-  if (shape === undefined) return undefined
-  const fields = new Map<string, Value>()
-  for (let i = 0; i <= shape.groups; i++) {
-    const labelAt = `${label}[${i}]`
-    const c = abstractString(m, s, labelAt)
-    fields.set(String(i), value(c, FALSE, i === 0 || shape.required.has(i) ? FALSE : m.fresh(`${labelAt} did not capture`, "Bool", false)))
+const numericOffset = (m: FloatModel, s: FlowState, label: string) => {
+  const offset = m.fresh(label, "Float64", false)
+  s.domains.push(all([term("integer", offset), term("ge", offset, ZERO), term("le", offset, literal(Number.MAX_SAFE_INTEGER))]))
+  return num(offset)
+}
+const captureNames = (m: FloatModel, s: FlowState, label: string, shape: CaptureShape, fields: Map<string, Value>) => {
+  if (!shape.names.size) return UNDEF
+  const names = new Map<string, Value>()
+  for (const [key, ids] of shape.names) {
+    const slots = ids.map((id) => fields.get(String(id))!)
+    const selected = slots.find((slot) => constOf(slot.undef) === false)
+    if (selected) names.set(key, selected)
+    else if (slots.length === 1) names.set(key, slots[0]!)
+    else if (slots.every((slot) => constOf(slot.undef) === true)) names.set(key, UNDEF)
+    else names.set(key, m.unknown("disjoint named capture alternatives"))
   }
-  return m.allocate(s, "array", label, { length: literal(shape.groups + 1), fields })
+  return m.allocate(s, "record", label + ".groups", { fields: names })
+}
+
+const matchShape = (m: FloatModel, s: FlowState, source: string, flags: string, label: string, input?: Value, match?: Match): Value | undefined => {
+  const shape = captureShape(source, flags)
+  if (shape === undefined) return
+  const fields = new Map<string, Value>()
+  const pairs = new Map<string, Value>()
+  for (let i = 0; i <= shape.groups; i++) {
+    const slot = String(i),
+      name = `${label}[${i}]`
+    const text = match?.fields[i]
+    const omitted = i !== 0 && !shape.possible.has(i)
+    const captured = match
+      ? text === undefined
+        ? UNDEF
+        : textValue(text)
+      : omitted
+        ? UNDEF
+        : value(abstractString(m, s, name), FALSE, i === 0 || shape.required.has(i) ? FALSE : m.fresh(name + " did not capture", "Bool", false))
+    fields.set(slot, captured)
+    if (shape.indices) {
+      if (constOf(captured.undef) === true) pairs.set(slot, UNDEF)
+      else {
+        const offsets = match?.indices?.[i]
+        const start = offsets ? num(offsets[0]) : numericOffset(m, s, name + " start")
+        const end = offsets ? num(offsets[1]) : numericOffset(m, s, name + " end")
+        const pair = m.allocate(s, "array", name + " indices", {
+          length: literal(2),
+          fields: new Map([
+            ["0", start],
+            ["1", end],
+          ]),
+        })
+        pairs.set(slot, value(pair, FALSE, captured.undef))
+      }
+    }
+  }
+  fields.set("groups", captureNames(m, s, label, shape, fields))
+  fields.set("index", match ? num(match.index) : numericOffset(m, s, label + " index"))
+  fields.set("input", input?.kind === "string" ? value(input) : abstractString(m, s, label + " input"))
+  const length = literal(shape.groups + 1)
+  if (shape.indices) {
+    pairs.set("groups", captureNames(m, s, label + ".indices", shape, pairs))
+    fields.set("indices", m.allocate(s, "array", label + ".indices", { length, fields: pairs }))
+  }
+  return m.allocate(s, "array", label, { length, fields })
 }
 
 const foldMatch = (m: FloatModel, s: FlowState, text: string, source: string, flags: string, label: string): Value | undefined => {
   const matched = concreteMatch(text, source, flags)
   if (matched === undefined) return
   if (!matched) return NULL
-  const fields = new Map([
-    ["groups", UNDEF],
-    ["input", textValue(text)],
-    ["index", num(matched.index)],
-  ])
-  matched.fields.forEach((v, i) => fields.set(String(i), v === undefined ? UNDEF : textValue(v)))
-  return m.allocate(s, "array", label, { length: literal(matched.fields.length), fields })
+  return matchShape(m, s, source, flags, label, textValue(text), matched)
 }
 
 export const regexMethod = (m: FloatModel, s: FlowState, recv: Value, name: string, args: readonly Value[], label: string): Value | undefined => {
@@ -122,7 +96,7 @@ export const regexMethod = (m: FloatModel, s: FlowState, recv: Value, name: stri
       const folded = foldMatch(m, s, recv.text, regex.source, regex.flags, label)
       if (folded) return folded
     }
-    const result = matchShape(m, s, regex.source, regex.flags, label)
+    const result = matchShape(m, s, regex.source, regex.flags, label, recv)
     return result === undefined ? m.unknown("regular expression capture structure") : value(result, not(m.fresh(label + " matches", "Bool", false)), FALSE)
   }
   if (recv.kind === "regex" && name === "exec") {
@@ -131,11 +105,11 @@ export const regexMethod = (m: FloatModel, s: FlowState, recv: Value, name: stri
       const folded = foldMatch(m, s, arg.text, regex.source, regex.flags, label)
       if (folded) return folded
     }
-    const result = matchShape(m, s, regex.source, regex.flags, label)
+    const result = matchShape(m, s, regex.source, regex.flags, label, arg && constOf(nullish(arg)) === false ? arg : undefined)
     return result === undefined ? m.unknown("regular expression capture structure") : value(result, not(m.fresh(`${label} matches`, "Bool", false)), FALSE)
   }
   if (recv.kind === "string" && name === "matchAll") {
-    const sample = matchShape(m, s, regex.source, regex.flags, label)
+    const sample = matchShape(m, s, regex.source, regex.flags, label, recv)
     if (sample === undefined || !regex.flags.includes("g")) return m.unknown("matchAll pattern or flags")
     const length = m.fresh(`${label} iterator length`, "Float64", false)
     s.domains.push(all([term("integer", length), term("ge", length, ZERO), term("le", length, term("plus", recv.length, literal(1)))]))

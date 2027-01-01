@@ -12,6 +12,7 @@ type Step =
 type Thread = { at: Step; marks: readonly number[] }
 export interface Match {
   readonly index: number
+  readonly indices?: readonly (readonly [number, number] | undefined)[]
   readonly fields: readonly (string | undefined)[]
 }
 const parser = new RegExpParser({ ecmaVersion: 2025 })
@@ -45,7 +46,6 @@ const compile = (source: string, flags: string) => {
         if (part.kind === "word") return { kind: part.negate ? "nonword" : "word", next }
         break
       case "CapturingGroup": {
-        if (part.name !== null) break
         const slot = groups.get(part)! * 2
         return { kind: "save", slot, next: alternatives(part.alternatives, { kind: "save", slot: slot + 1, next }) }
       }
@@ -75,10 +75,10 @@ const compile = (source: string, flags: string) => {
 const word = (ch: string | undefined) => ch !== undefined && /\w/.test(ch)
 
 export const concreteMatch = (text: string, source: string, flags: string): Match | null | undefined => {
-  if (source.length > 128 || /[^is]/.test(flags)) return
+  if (source.length > 128 || /[^dis]/.test(flags)) return
   let program: ReturnType<typeof compile>
   try {
-    program = compile(source, flags)
+    program = compile(source, flags.replace("d", ""))
   } catch {
     return
   }
@@ -123,5 +123,8 @@ export const concreteMatch = (text: string, source: string, flags: string): Matc
       end = result[index * 2 + 1]
     return start === undefined || end === undefined ? undefined : text.slice(start, end)
   })
-  return { fields, index: result[0]! }
+  const index = result[0]!
+  if (!flags.includes("d")) return { fields, index }
+  const indices = fields.map((v, i) => (v === undefined ? undefined : ([result![2 * i]!, result![2 * i + 1]!] as const)))
+  return { fields, index, indices }
 }

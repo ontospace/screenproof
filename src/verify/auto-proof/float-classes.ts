@@ -1,6 +1,7 @@
 import type { ClassLikeDeclaration, ClassStaticBlockDeclaration, ConstructorDeclaration, ParameterDeclaration, PropertyDeclaration } from "typescript"
 import type { TsNode } from "../ast-utils"
 import { classScope, inferredClassName, type ClassScope } from "./float-class-scope"
+import { errorInitializer } from "./float-error"
 import { choosePath, evaluate, one, step, type ExprHost } from "./float-expr"
 import { parameters, type Callable } from "./float-functions"
 import type { StoredObject } from "./float-heap-store"
@@ -38,6 +39,7 @@ export interface ClassDefinition {
   readonly prototype: number
   readonly scope: ClassScope
   readonly ctor?: ConstructorDeclaration
+  readonly errorInit?: import("typescript").CallExpression
   readonly instanceFields: readonly ClassField[]
   readonly instanceInit: readonly FieldInit[]
   readonly staticFields: readonly ClassField[]
@@ -64,6 +66,7 @@ export const enumerableClassFields = (o: StoredObject): Map<JsPropertyKey, Value
     [...o.fields].filter(
       ([key]) =>
         publicClassKey(key) &&
+        !(role === "instance" && o.classObject?.definition.errorInit && key === "message") &&
         !(role === "prototype" && (key === "constructor" || o.classMembers?.has(key))) &&
         !(
           role === "constructor" &&
@@ -172,6 +175,11 @@ export const classData = (m: FloatModel, s: FlowState, v: Ref, name: JsPropertyK
       return m.unknown("inherited static property")
     }
     if (publicClassKey(name) && base?.fields.has(name)) return base.fields.get(name)
+  }
+  if (state.classObject.definition.errorInit) {
+    if (state.classObject.role !== "constructor" && name === "name") return textValue("Error")
+    if (state.classObject.role !== "constructor" && name === "message") return textValue("")
+    if (name === "stack" || state.classObject.role === "constructor") return m.unknown("host Error property")
   }
   if (name === Symbol.hasInstance && state.classObject.role === "constructor") return value({ kind: "known-object", callable: true, defaultHasInstance: true })
   // Object and Function prototype properties can be supplied by the runtime.
@@ -349,7 +357,8 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
       const members = new Map<JsPropertyKey, ClassMember>(),
         statics = new Map<JsPropertyKey, ClassMember>()
       const keys = new Map(plan.keys.map((key) => [key.element, key.name]))
-      let reason = base ? "class inheritance is unmodelled" : undefined
+      const errorInit = base && errorInitializer(m, base, node, ctor)
+      let reason = base && !errorInit ? "class inheritance is unmodelled" : undefined
       const unknownKeys = plan.unknown.map(({ element, domain, value }): UnknownMemberKey => ({
         role: hasClassModifier(m, element, ts.ModifierFlags.Static) ? "constructor" : ts.isPropertyDeclaration(element) ? "instance" : "prototype",
         domain,
@@ -411,6 +420,7 @@ export const defineClass = (host: ExprHost, node: ClassLikeDeclaration, s: FlowS
         prototype: prototype.id,
         scope,
         ctor,
+        errorInit,
         instanceFields,
         instanceInit,
         staticFields,
@@ -455,7 +465,7 @@ export const constructClass = (
   }
   const label = definition.node.name?.text ?? "class instance"
   const instance = m.allocate(s, "record", label, { classObject: { role: "instance", definition }, ...(options.subclass ? { classOpenDispatch: true } : {}) })
-  return step(fieldInit(host, one(s, instance), definition.instanceInit, definition.scope, options.frame), (at) => {
+  return step(fieldInit(host, one(s, instance), definition.errorInit ? [] : definition.instanceInit, definition.scope, options.frame), (at) => {
     const ctor = definition.ctor
     if (!ctor) return one(at, instance)
     const paths = options.enter

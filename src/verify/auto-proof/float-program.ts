@@ -250,7 +250,8 @@ const lowerGraph = (
     const body = fn.body
     const exits = states.flatMap((st): Flow[] => {
       if (st.thrown) return [{ state: st.state, completion: "throw", value: st.value }]
-      if (ts.isConstructorDeclaration(fn)) classParameterProperties(m, st.state, fn, ownReceiver)
+      if (ts.isConstructorDeclaration(fn) && !(ownReceiver?.kind === "ref" && st.state.heap.get(ownReceiver.id)?.classObject?.definition.errorInit))
+        classParameterProperties(m, st.state, fn, ownReceiver)
       if (ts.isBlock(body)) return runStatements(host, body.statements, st.state, frame)
       return evaluate(host, body, st.state, frame).map((p) => ({ state: p.state, completion: p.thrown ? "throw" : "return", value: p.value }))
     })

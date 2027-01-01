@@ -1,5 +1,6 @@
 import { retainClassResult } from "./float-class-projection"
 import { fromCharCodes, repeatText, stringCall } from "./float-string-code"
+import { initializeError } from "./float-error"
 import { fromIteration } from "./float-cardinality"
 import { bindFunction, applyFunction } from "./float-functions"
 import { capturedValue } from "./float-class-scope"
@@ -66,6 +67,10 @@ export const lowerCall = (host: ExprHost, node: import("typescript").CallExpress
   const { model: m } = host
   const { ts } = m
   const expr = unwrapExpr(ts, node.expression)
+  if (expr.kind === ts.SyntaxKind.SuperKeyword) {
+    const initialized = initializeError(host, node, state, frame)
+    if (initialized) return initialized
+  }
   const member = ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr) ? expr : undefined
   const receiver = member?.expression
   const scope = host.lexical?.scope ?? frame?.scope
