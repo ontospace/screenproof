@@ -35,6 +35,7 @@ interface Refable {
 }
 type Send = (...args: readonly unknown[]) => Promise<unknown>
 interface ClientInternals {
+  readonly failure?: Error
   apiRequest: Send
   apiRequestBinary: Send
   readonly process?: Refable & { readonly stdin?: Refable | null; readonly stdout?: Refable | null }
@@ -75,8 +76,12 @@ const load = async (): Promise<Loaded> => {
   return { api, createFileSystem }
 }
 
-/** Start the server on first use. A failed start rejects, and the next call tries again. */
-export const compilerApi = (): Promise<Loaded> => {
+const isLost = ({ api }: Loaded): boolean => (api as unknown as { readonly client: ClientInternals }).client.failure !== undefined
+
+/** Start the server on first use. After a failed start or a lost server, the next call starts a new one. */
+export const compilerApi = async (): Promise<Loaded> => {
+  const current = loaded
+  if (current !== undefined && isLost(await current) && loaded === current) loaded = undefined
   loaded ??= load().catch((error: unknown) => {
     loaded = undefined
     throw error
@@ -95,6 +100,11 @@ export const transpileModule = async (code: string, fileName: string, compilerOp
   const { api } = await compilerApi()
   return (await api.transpileModule(code, { fileName, compilerOptions })).outputText
 }
+
+// The server makes paths absolute and shares one tree between equal inputs. Relative
+// inputs get a directory of their own, so a tree that reports a relative path is never
+// the tree of a program.
+const internalPath = (path: string): string => (path.startsWith("/") ? path : `/__sp_relative__/${path.replaceAll("../", "__up__/")}`)
 
 const errorsByFile = new WeakMap<ast.SourceFile, readonly Diagnostic[]>()
 /** Syntax errors of a file that this module parsed. */
@@ -141,11 +151,16 @@ const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOp
 /** Parse many files with one request. The trees stay valid after the snapshot is released. */
 export const parseSources = async (sources: readonly SourceInput[]): Promise<ReadonlyMap<string, ast.SourceFile>> => {
   if (sources.length === 0) return new Map()
-  const opened = await open(sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
+  const inputs = sources.map(({ path, code }) => ({ path: internalPath(path), code }))
+  const opened = await open(inputs, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
   await opened.snapshot.dispose()
-  // The server makes paths absolute. Reports use the path that the caller gave.
-  for (const [path, file] of opened.files) Object.defineProperty(file, "fileName", { value: path, enumerable: true })
-  return opened.files
+  return new Map(
+    sources.map(({ path }) => {
+      const file = opened.files.get(internalPath(path))!
+      if (file.fileName !== path) Object.defineProperty(file, "fileName", { value: path, enumerable: true, configurable: true })
+      return [path, file]
+    })
+  )
 }
 
 /** Parse one file. The extension of `path` selects the language. */
@@ -165,7 +180,11 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
       : await api.createModuleResolver(options, {
           moduleResolutions: {
             fallback: "unresolved",
-            entries: edges.map(({ directory, specifier, target }) => ({ moduleName: specifier, containingDirectory: directory, result: { resolvedFileName: target } })),
+            entries: [...new Map(edges.map((edge) => [`${edge.directory}\0${edge.specifier}`, edge])).values()].map(({ directory, specifier, target }) => ({
+              moduleName: specifier,
+              containingDirectory: directory,
+              result: { resolvedFileName: target },
+            })),
           },
         })
   try {

@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 import * as ast from "tsrs/ast"
 import * as lang from "../src/lang/ts"
 import { isTypeOnlyImport, questionTokenOf } from "../src/lang/ts/compat"
-import { closeCompiler, createProgram, parseSource, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
+import { closeCompiler, compilerApi, createProgram, parseSource, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
 
 afterAll(closeCompiler)
 const options = { target: 9, module: 99, moduleResolution: 100, strictNullChecks: true, noLib: true, allowJs: true, noEmit: true } as const
@@ -112,6 +112,30 @@ test("a parsed file keeps the relative path of its caller", async () => {
   const file = await parseSource("deep/a.ts", "export const a = 1")
   expect<string>(file.fileName).toBe("deep/a.ts")
   expect<string>(file.statements[0]!.getSourceFile().fileName).toBe("deep/a.ts")
+  expect<string>((await parseSource("deep/a.ts", "export const a = 1")).fileName).toBe("deep/a.ts")
+  const program = await createProgram([{ path: "/deep/a.ts", code: "export const a = 1" }], options)
+  expect<string>(program.getSourceFile("/deep/a.ts")!.fileName).toBe("/deep/a.ts")
+  expect<string>((await parseSource("../up.ts", "1")).fileName).toBe("../up.ts")
+})
+
+test("two imports of one module give one resolution entry", async () => {
+  const edge = { directory: "/", specifier: "./b", target: "/b.ts" }
+  const program = await createProgram(
+    [
+      { path: "/a.ts", code: 'import { b } from "./b"; import * as all from "./b"; b' },
+      { path: "/b.ts", code: "export const b = 1" },
+    ],
+    options,
+    [edge, edge]
+  )
+  expect(program.getSourceFile("/a.ts")).toBeDefined()
+})
+
+test("a new server starts after the old one is lost", async () => {
+  const { api } = await compilerApi()
+  ;(api as unknown as { client: { process: { kill: () => void } } }).client.process.kill()
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect((await parseSource("again.ts", "const a = 1")).statements).toHaveLength(1)
 })
 
 test("a repeated question does not reach the compiler process again", async () => {
