@@ -1,5 +1,6 @@
 // Collection models use reference identity, current length, and per-key map presence/value.
 import { cardinality, constrainEntries, containsKey, updateCount } from "./float-cardinality"
+import { replaceLiteral } from "./float-string-code"
 import { convertElement, readIndexed, keyOfTerm, projectedArray, snapshotArray, revise } from "./float-array"
 export { readIndexed } from "./float-array"
 import type { TsExpression } from "../ast-utils"
@@ -8,11 +9,13 @@ import type { StoredObject } from "./float-heap-store"
 import { keyValue, symbolReadOnly, symbolReceiver, type JsPropertyKey } from "./float-symbols"
 import {
   bool,
+  concreteValue,
   equalValues,
   lengthsOf,
   nullish,
   num,
   selectValue,
+  textValue,
   toNumber,
   UNDEF,
   value,
@@ -254,12 +257,39 @@ export const collectionCall = (
     const idx = choose(term("lt", i, ZERO), term("plus", len, i), i)
     return readIndexed(m, s, recv, idx)
   }
-  if (method === "slice" || (method === "substring" && recv.kind === "string")) {
+  if (recv.kind === "string" && recv.text !== undefined && (method === "replace" || method === "replaceAll")) return replaceLiteral(m, node, recv.text, method, args)
+  if (recv.kind === "string" && recv.text !== undefined && (method === "indexOf" || method === "lastIndexOf" || method === "split")) {
+    const needle = args[0] ?? UNDEF
+    const position = args[1] ?? UNDEF
+    const part = concreteValue(needle)
+    const omitted = constOf(position.undef) === true
+    const offset = omitted ? undefined : constOf(toNumber(position))
+    if ((part !== undefined || constOf(needle.undef) === true) && ((omitted && offset === undefined) || typeof offset === "number")) {
+      if (method === "split") {
+        // split("") produces individual UTF-16 code units, unlike string
+        // iteration. Missing separator and empty separator are distinct.
+        const fields = part === undefined ? (offset !== undefined && offset >>> 0 === 0 ? [] : [recv.text]) : recv.text.split(String(part), offset)
+        return m.allocate(s, "array", node.getText(), { length: literal(fields.length), dense: TRUE, fields: new Map(fields.map((f, i) => [String(i), textValue(f)])) })
+      }
+      return num(recv.text[method](String(part), offset))
+    }
+  }
+  if (method === "slice" || ((method === "substring" || method === "substr") && recv.kind === "string")) {
     const a = args[0] === undefined ? ZERO : toNumber(args[0])
     const b = args[1] === undefined ? len : toNumber(args[1])
     if (a === undefined || b === undefined) return undefined
     const sub = method === "substring"
     const start = sub ? clip(truncated(a), ZERO, len) : relative(a, len)
+    if (method === "substr" && recv.kind === "string") {
+      // Annex B substr takes a length, not an end offset. Compute the
+      // available suffix first to avoid rounding a large start + length.
+      const available = term("minus", len, start)
+      const size = args[1] === undefined ? available : choose(args[1].undef, available, clip(truncated(b), ZERO, available))
+      const p = constOf(start),
+        n = constOf(size)
+      if (recv.text !== undefined && typeof p === "number" && typeof n === "number") return textValue(recv.text.slice(p, p + n))
+      return value({ kind: "string", length: size, key: `substr:${recv.key}:${keyOfTerm(start)}:${keyOfTerm(size)}` })
+    }
     const end = args[1] === undefined ? len : choose(args[1].undef, len, sub ? clip(truncated(b), ZERO, len) : relative(b, len))
     const difference = term("minus", end, start)
     const size = sub ? term("abs", difference) : term("max", ZERO, difference)
@@ -280,9 +310,9 @@ export const collectionCall = (
     }
     if (recv.kind === "string") {
       const ac = constOf(a),
-        bc = constOf(b)
+        bc = args[1] !== undefined && constOf(args[1].undef) === true ? undefined : constOf(b)
       const text =
-        recv.text !== undefined && typeof ac === "number" && (args[1] === undefined || typeof bc === "number")
+        recv.text !== undefined && typeof ac === "number" && (args[1] === undefined || constOf(args[1].undef) === true || typeof bc === "number")
           ? sub
             ? recv.text.substring(ac, bc as number | undefined)
             : recv.text.slice(ac, bc as number | undefined)

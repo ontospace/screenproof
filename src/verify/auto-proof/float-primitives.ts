@@ -355,6 +355,12 @@ export const callPrimitive = (m: FloatModel, s: FlowState, node: import("typescr
   const callee = unwrapExpr(ts, node.expression)
   if (ts.isIdentifier(callee)) {
     if (liveBuiltin(m, callee, "Boolean") && args[0] !== undefined) return bool(truthOf(observe(args[0])))
+    if (liveBuiltin(m, callee, "isNaN") || liveBuiltin(m, callee, "isFinite")) {
+      // The global predicates apply ToNumber. The Number methods below
+      // instead reject inputs of a different type without coercion.
+      const n = toNumber(args[0] ?? UNDEF)
+      return n === undefined ? undefined : bool(term(callee.text === "isNaN" ? "nan" : "finite", n))
+    }
     if (liveBuiltin(m, callee, "Number")) {
       const n = args[0] === undefined ? ZERO : toNumber(args[0])
       if (n === undefined) return m.unknown("Number coercion")

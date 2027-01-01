@@ -107,7 +107,15 @@ export const lowerCall = (host: ExprHost, node: import("typescript").CallExpress
       else demand(st, target)
       const symbolic = callSymbol(m, st, target, r.values[0])
       if (symbolic) return symbolic
-      if (r.values[0] && nonNullSymbol(r.values[0]) && (liveBuiltin(m, expr, "Number") || liveBuiltin(m, expr, "parseFloat") || liveBuiltin(m, expr, "parseInt")))
+      if (
+        r.values[0] &&
+        nonNullSymbol(r.values[0]) &&
+        (liveBuiltin(m, expr, "Number") ||
+          liveBuiltin(m, expr, "parseFloat") ||
+          liveBuiltin(m, expr, "parseInt") ||
+          liveBuiltin(m, expr, "isNaN") ||
+          liveBuiltin(m, expr, "isFinite"))
+      )
         return [{ state: st, value: OBJECT, thrown: true }]
       const primitive = callPrimitive(m, st, node, r.values, frame)
       if (primitive !== undefined) return one(st, primitive)
