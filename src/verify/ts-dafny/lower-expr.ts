@@ -1,6 +1,7 @@
 import { invokeObservation, type Observation } from "./lower-observation"
 import type { FlatMapProjection } from "./literal-flat-map"
 import { callbackContext, conditionalArrayCallback } from "./lower-array-presence"
+import { indexedOrBlock, lowerMappedCallback } from "./lower-array-callback"
 import { liftReferenceOption } from "./reference-targets"
 import { lowerJsCondition } from "./lower-js-condition"
 import { ownRecordProperty, projectAccess, requiredReceiver } from "./projection"
@@ -176,7 +177,8 @@ const lowerMemberCall = (node: import("typescript").CallExpression, obj: TsExpre
     const receiver = requiredReceiver(target, ctx)
     const array = resolveTypeAlias(inferExprType(receiver, operandCtx), ctx.typeDecls)
     ctx.readArraySlot?.(array.kind === "seq" ? array.elem : { kind: "unknown" })
-    const ho = lowerArrayHigherOrder(node, method, receiver, operandCtx)
+    const ho =
+      method === "map" && indexedOrBlock(node.arguments[0], ctx) ? lowerMappedCallback(node, receiver, ctx, lowerTsExpr) : lowerArrayHigherOrder(node, method, receiver, operandCtx)
     if (ho !== undefined) return ho
   } else {
     const args = lowerMethodArguments(method, target, node.arguments, operandCtx, lowerTsExpr)
