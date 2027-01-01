@@ -58,7 +58,7 @@ type ExpressionHooks = {
 }
 const sequenceCopies = new Set(["SeqCopy", "SeqSlice", "SeqTake", "SeqDrop", "SeqReverse"])
 const sequenceConcat = new Set(["SeqAppendJs", "SeqConcat"])
-const freshSequences = new Set(["StrSplit", "StrSplitMaybe", "SpWrapSlots", "SeqConcat", ...sequenceCopies])
+const freshSequences = new Set(["StrSplit", "StrSplitMaybe", "SpWrapSlots", "SpLiteralKeys", "SeqConcat", ...sequenceCopies])
 const referenceSearch = new Set(["SeqIncludes", "SeqIncludesFrom", "SeqIndexOf", "SeqIndexOfClamp", "SeqLastIndexOf", "SeqLastIndexOfAt", "SeqLastIndexOfClamp"])
 const compare = new Set(["==", "!="])
 const unknown = { kind: "unknown" } as const

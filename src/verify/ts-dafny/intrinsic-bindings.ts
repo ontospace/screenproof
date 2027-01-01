@@ -13,7 +13,7 @@ export interface IntrinsicRef {
   readonly member?: string
 }
 
-const GLOBALS = new Set(["Math", "Number", "BigInt", "Object", "String", "Array", "Map", "Set", "Infinity", "NaN", "undefined"])
+const GLOBALS = new Set(["Math", "Number", "BigInt", "Object", "String", "Symbol", "Array", "Map", "Set", "Infinity", "NaN", "undefined"])
 const SCALAR_GLOBALS = new Set(["Infinity", "NaN", "undefined"])
 const SCALAR_NUMBER_MEMBERS: Readonly<Record<string, number>> = {
   NaN,

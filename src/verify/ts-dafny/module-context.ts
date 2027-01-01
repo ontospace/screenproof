@@ -104,7 +104,8 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
     const entries = collectFnEntries(ts, sf, parsed)
     const throwingFns = collectThrowingFunctions(
       ts,
-      entries.map((e) => ({ name: e.name, body: e.fn.body }))
+      entries.map((e) => ({ name: e.name, body: e.fn.body })),
+      intrinsics.resolve
     )
     const prefix = index === 0 ? "" : "spImport" + index + "_"
     const fnNameMap = new Map(entries.map((e) => [e.name, fresh(prefix + e.name)]))

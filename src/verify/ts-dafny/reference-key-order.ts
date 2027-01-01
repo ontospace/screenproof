@@ -12,7 +12,7 @@ export const checkKeyOperands = (left: IrExpr, right: IrExpr, comparison: IrExpr
   [left, right].reduceRight<IrExpr>((body, value) => {
     let readsKeys = false
     visitDistinctExpressions(value, (e) => {
-      if (e.kind === "call" && (e.name === "SpObjectKeys" || e.name === "SpFromEntries")) readsKeys = true
+      if (e.kind === "call" && ["SpObjectKeys", "SpLiteralKeys", "SpFromEntries"].includes(e.name)) readsKeys = true
     })
     return readsKeys ? { kind: "let", name: fresh(), value, body } : body
   }, comparison)

@@ -114,7 +114,7 @@ export const lowerTsModule = (
       trustNotes.push({ name, dafnyName, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
       continue
     }
-    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body, throwingFns) : undefined
+    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body, throwingFns, intrinsics.resolve) : undefined
     if (externDir !== undefined) {
       markBodyDirectivesRead()
       trustNotes.push({ name, dafnyName, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })

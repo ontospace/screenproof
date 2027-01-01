@@ -29,6 +29,10 @@ export const RECORD_KEY_PRELUDE = {
     deps: [],
     code: "function SpObjectKeys<T>(data: map<string,T>, keys: seq<string>): seq<string> { keys }",
   },
+  SpLiteralKeys: {
+    deps: [],
+    code: "function SpLiteralKeys(keys: seq<string>): seq<string> { keys }",
+  },
   SpFromEntries: {
     deps: [],
     code: "function SpFromEntries<T>(entries: map<string,T>): map<string,T> { entries }",

@@ -200,6 +200,8 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return a instanceof Map && [...a.keys()].every((k) => typeof k === "string") ? Object.fromEntries(a as Map<string, Value>) : noReplay()
     case "SpObjectKeys":
       return Object.keys(row(a))
+    case "SpInsertKey":
+      return Object.keys(Object.fromEntries([...array(a).map((k) => [text(k), true]), [text(b), true]]))
     case "SetCopy":
       return a instanceof Set ? new Set(a) : noReplay()
     case "SeqDrop":
@@ -208,6 +210,7 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return array(a).slice(0, Math.max(0, numeric(b)))
     case "SeqAppendJs":
       return replayBinary("+", array(a), array(b), true)
+    case "SpLiteralKeys":
     case "SeqCopy":
       return array(a).slice()
     case "SeqToSet":

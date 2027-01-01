@@ -19,6 +19,7 @@ import { inferExprType, isMapExpr, isOptionExpr, isSetExpr, lowerArrayIsArray, l
 import { lowerMathCall, lowerMethodArguments, lowerMethodCall, lowerNumberStaticCall, lowerSameValueCall, lowerStringConversion } from "./lower-methods"
 import { lowerReferenceArrayEdit } from "./lower-reference-array-edit"
 import { lowerMapConstruction } from "./lower-reference-map"
+import { literalOwnKeys } from "./lower-key-literals"
 import { lowerRecordOperation } from "./lower-record-keys"
 import { lowerScalarSetCopy } from "./lower-reference-set"
 import { extractNotNullGuardPaths, substExprDeep } from "./lower-soundness"
@@ -202,6 +203,10 @@ const lowerCallExpr = (node: import("typescript").CallExpression, ctx: ExprLower
   if (ctx.observation?.bound && ctx.observation.call === node) return invokeObservation(ctx, lowerTsExpr(node.arguments[0]!, operandCtx))
   const intrinsic = ctx.resolveIntrinsic?.(node.expression)
   if (intrinsic !== undefined) {
+    if (intrinsic.owner === "Object" && intrinsic.member === "keys" && node.arguments.length === 1) {
+      const literal = literalOwnKeys(node.arguments[0]!, operandCtx, lowerTsExpr)
+      if (literal) return literal
+    }
     const args = node.arguments.map((a) => lowerTsExpr(a, operandCtx))
     const lowered = lowerIntrinsicCall(intrinsic, args, ctx)
     if (lowered !== undefined) return lowered
