@@ -157,6 +157,7 @@ export interface RecursiveEdge {
   readonly captured: ReadonlyMap<string, Value>
 }
 export interface Frame {
+  readonly invocation?: CallNode
   readonly entry: FlowState
   readonly fn: Fn
   readonly params: readonly Value[]
@@ -301,7 +302,7 @@ const selectPayload = (guard: Term, yes: Value, no: Value): Value | undefined =>
   return undefined
 }
 
-const STEP_LIMIT = 18_000
+export const STEP_LIMIT = 18_000
 export class FloatModel {
   readonly prog: DataflowProgram
   readonly opts: AutoProofOptions
@@ -313,6 +314,7 @@ export class FloatModel {
   readonly runtimeCheck: boolean
   replayingInput = false
   replayStarted = false
+  compareInput?: (node: TsNode, op: string, a: Value, b: Value, result: Value, caller?: CallNode) => void
   readonly incompleteSites = new WeakSet<TsNode>()
   readonly classGaps = new Map<import("typescript").ClassLikeDeclaration, string>()
   readonly entered = new WeakSet<TsNode>()

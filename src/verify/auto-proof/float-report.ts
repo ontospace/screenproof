@@ -1,6 +1,6 @@
 import { loopDemand } from "./float-safety-plan"
 import { projectArrayOperations } from "./float-local-arrays"
-import { auditBranches } from "./float-reachability"
+import { checkedPair, explainWithInputs } from "./float-input-witness"
 import { demands } from "./float-demand"
 import { availableParallelism } from "node:os"
 // Report a site once. Positive proof claims require all modeled paths to discharge the same obligation.
@@ -383,6 +383,7 @@ export const reportFloatProgram = async (
     }
     reportTermination(m, out, termResults, files, startup)
   }
+  const branches = m.opts.explainBranches ? await explainWithInputs(m, sources, files) : undefined
   const byNode = new Map<string, Obligation[]>()
   for (const offered of m.obligations)
     for (const o of demands(offered)) {
@@ -424,7 +425,11 @@ export const reportFloatProgram = async (
     for (let i = next++; i < sites.length && !m.opts.signal?.aborted; i = next++) {
       const result = emptyResults()
       const [key, paths] = sites[i]!
-      if (paths.length) await reportObligations(m, result, paths, files, replay)
+      const pair = paths.length && branches ? checkedPair(paths, branches.get(paths[0]!.node)) : undefined
+      if (pair) {
+        result.proved.push(pair)
+        result.coveredRuleIds.add("ts/unreachable-or-assertion-fail")
+      } else if (paths.length) await reportObligations(m, result, paths, files, replay)
       const alternate = byKey.get(key)
       if (alternate && !result.proved.length && !result.findings.some((f) => f.severity === "error")) {
         const projection = emptyResults()
@@ -460,5 +465,5 @@ export const reportFloatProgram = async (
       reason: "Auto-proof was cancelled before all obligations ran.",
       mitigation: "Run the analysis again without cancellation.",
     })
-  return m.opts.explainBranches ? { ...out, branches: await auditBranches(m, files) } : out
+  return branches ? { ...out, branches: [...branches.values()].flat() } : out
 }

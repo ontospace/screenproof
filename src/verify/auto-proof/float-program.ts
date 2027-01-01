@@ -32,6 +32,7 @@ import {
   THIS_CELL,
   UNDEF,
   value,
+  type CallNode,
   type ExprFlow,
   type Flow,
   type FlowState,
@@ -150,7 +151,7 @@ const lowerGraph = (
           const locals = activationCells(m, callee)
           const entering = cloneFlow(s)
           for (const name of locals) entering.cells.delete(name)
-          const calls = execute(callee, args, entering, frame, true, receiver, packed, scope)
+          const calls = execute(callee, args, entering, frame, true, receiver, packed, scope, call)
           activeCalls.delete(key)
           if (calls.length && calls.every((p) => !p.state.gaps.size)) m.inlinedEdges.add(edge)
           return calls.map((p) => {
@@ -176,13 +177,13 @@ const lowerGraph = (
       if (detached && hasSuspension(m, callee)) {
         const isolated = cloneFlow(s)
         isolated.concrete = false
-        execute(callee, args, isolated, frame, true, receiver, packed, scope)
+        execute(callee, args, isolated, frame, true, receiver, packed, scope, call)
         m.opaqueEffects(s, "unawaited async call", [...args, value({ kind: "fn", fn: callee })], false)
         return one(s, m.unknown("unawaited async result"))
       }
       const before = m.obligations.length
       plan.enter(call, callee)
-      const paths = compress(m, joinPaths(execute(callee, args, s, frame, true, receiver, packed, scope)))
+      const paths = compress(m, joinPaths(execute(callee, args, s, frame, true, receiver, packed, scope, call)))
       const more = m.obligations.slice(before).filter((o) => o.code === "ts/div-by-zero" || o.code === "ts/bounds-out-of-range")
       for (const o of more) {
         if (o.callerOnly || o.node.getSourceFile() === call.getSourceFile()) continue
@@ -197,7 +198,17 @@ const lowerGraph = (
     },
   }
 
-  const execute = (fn: Fn, args: readonly Value[], s: FlowState, parent?: Frame, secondary = false, receiver?: Value, packed = false, scope?: ClassScope): Flow[] => {
+  const execute = (
+    fn: Fn,
+    args: readonly Value[],
+    s: FlowState,
+    parent?: Frame,
+    secondary = false,
+    receiver?: Value,
+    packed = false,
+    scope?: ClassScope,
+    invocation?: CallNode
+  ): Flow[] => {
     if (fn.body === undefined || !m.canStep(s)) return [{ state: s, completion: "next", value: m.unknown("function body unavailable") }]
     used.add(fn)
     const input = cloneFlow(s)
@@ -218,6 +229,7 @@ const lowerGraph = (
       depth: (parent?.depth ?? -1) + 1,
       secondary,
       captured: input.cells.fork(),
+      ...(m.compareInput && invocation ? { invocation } : {}),
       ...(ownReceiver !== undefined ? { receiver: ownReceiver } : {}),
       ...(scope !== undefined ? { scope } : {}),
     }

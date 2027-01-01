@@ -141,6 +141,12 @@ const strictNumericComparison = (m: FloatModel, a: Value, b: Value): Term | unde
 }
 
 export const applyBinary = (m: FloatModel, s: FlowState, node: TsExpression, token: string, a: Value, b: Value, frame?: Frame): Value => {
+  const result = evaluateBinary(m, s, node, token, a, b, frame)
+  if (result.kind === "bool" && m.compareInput && s.concrete && !s.gaps.size && !s.effects) m.compareInput(node, token, a, b, result, frame?.invocation)
+  return result
+}
+
+const evaluateBinary = (m: FloatModel, s: FlowState, node: TsExpression, token: string, a: Value, b: Value, frame?: Frame): Value => {
   if (["===", "!==", "==", "!="].includes(token) && (a.kind === "nil" || b.kind === "nil")) {
     observe(a)
     observe(b)
