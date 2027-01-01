@@ -323,6 +323,7 @@ export class FloatModel {
   readonly enclosing = new Map<Fn, Fn>()
   readonly callEdges = new Map<Fn, Set<Fn>>()
   readonly writes = new Map<Fn, ReadonlySet<string>>()
+  readonly sharedBindings = new Set<string>()
   readonly ambient = new WeakMap<Value, Term>()
   readonly moduleCells = new Map<string, Value>()
   nextPromise = 0

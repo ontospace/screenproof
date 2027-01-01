@@ -46,6 +46,26 @@ export const readCells = (m: FloatModel, n: TsNode): Set<string> => {
 export const assignedCells = (m: FloatModel, n: TsNode): Set<string> => {
   const { ts } = m
   const writes = new Set<string>()
+  const add = (expr: TsExpression): void => {
+    const operand = unwrapExpr(ts, expr)
+    if (ts.isArrayLiteralExpression(operand)) {
+      for (const item of operand.elements) if (!ts.isOmittedExpression(item)) add(ts.isSpreadElement(item) ? item.expression : item)
+    } else if (ts.isObjectLiteralExpression(operand)) {
+      for (const item of operand.properties) {
+        if (ts.isPropertyAssignment(item)) add(item.initializer)
+        if (ts.isSpreadAssignment(item)) add(item.expression)
+        if (ts.isShorthandPropertyAssignment(item)) {
+          const decl = m.prog.checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration
+          if (decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl)) && ts.isIdentifier(decl.name)) add(decl.name)
+        }
+      }
+    } else if (ts.isBinaryExpression(operand) && operand.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(operand.left)
+    else {
+      const root = nearestVariable(m, operand)
+      const key = root && symbolCell(m, root)
+      if (key !== undefined) writes.add(key)
+    }
+  }
   const visit = (x: TsNode): void => {
     if (ts.isFunctionLike(x)) return
     const left =
@@ -54,11 +74,8 @@ export const assignedCells = (m: FloatModel, n: TsNode): Set<string> => {
         : (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)
           ? x.operand
           : undefined
-    if (left !== undefined) {
-      const root = nearestVariable(m, left)
-      const k = root !== undefined ? symbolCell(m, root) : undefined
-      if (k !== undefined) writes.add(k)
-    }
+    if (left !== undefined) add(left)
+    if ((ts.isForOfStatement(x) || ts.isForInStatement(x)) && !ts.isVariableDeclarationList(x.initializer)) add(x.initializer)
     ts.forEachChild(x, visit)
   }
   visit(n)

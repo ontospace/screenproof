@@ -1,4 +1,5 @@
 import { entryPlan } from "./float-entries"
+import { moduleWrites } from "./float-reentry"
 import { parameters } from "./float-functions"
 import { externallyMutableBindings, rootArguments } from "./float-root-inputs"
 import { finishJobs, settledPromise, hasSuspension } from "./float-promises"
@@ -76,6 +77,7 @@ const lowerGraph = (
   const { ts } = m
   const { roots, all, symbolGlobal } = functionsIn(m, allFiles)
   const groups = callGraph(m, all)
+  moduleWrites(m, allFiles)
   const groupOf = new Map(groups.flatMap((g) => g.functions.map((f) => [f, g] as const)))
   const plan = entryPlan(m, files, roots, groupOf)
   for (const fn of replay ? all : plan.privateCalls.keys()) m.directHelpers.add(fn)
