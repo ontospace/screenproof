@@ -174,7 +174,8 @@ export class TypeChecker {
   private async makeSymbol(raw: RemoteSymbol): Promise<Symbol> {
     const found = (await Promise.all(raw.declarations.map((handle) => this.node(handle)))).filter((node): node is ast.Declaration => node !== undefined)
     const value = (await this.node(raw.valueDeclaration)) as Maybe<ast.Declaration>
-    const declarations = found.length === 0 ? undefined : found
+    // As in TypeScript, only the global `undefined` has an empty list, and other symbols without a declaration have none.
+    const declarations = found.length === 0 && raw.name !== "undefined" ? undefined : found
     const table = async (entries: ReadonlyMap<unknown, RemoteSymbol>): Promise<ReadonlyMap<string, Symbol>> =>
       new Map(await Promise.all([...entries].map(async ([name, symbol]) => [String(name), await this.symbol(symbol)] as const)))
     const name = this.text(raw.name)

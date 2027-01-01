@@ -206,7 +206,7 @@ const checkBayleaf = async (): Promise<DoctorCheck> => {
 }
 
 const checkTypeScript = async (): Promise<DoctorCheck> => {
-  const name = "TypeScript and JavaScript compiler"
+  const name = "TypeScript"
   try {
     const { compilerVersion } = await import("../lang/ts")
     return { name, status: "pass", detail: await compilerVersion() }

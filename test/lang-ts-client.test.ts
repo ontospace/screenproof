@@ -196,3 +196,9 @@ test("emit starts a script with a directive and leaves a module as it is", async
   expect(await transpileModule("const a: number = 1", "a.ts", { target: 9 })).toBe('"use strict";\nconst a = 1;\n')
   expect(await transpileModule("export const a: number = 1", "a.ts", { target: 9, module: 99 })).toBe("export const a = 1;\n")
 })
+
+test("the global undefined has an empty declaration list", async () => {
+  const program = await createProgram([{ path: "/a.ts", code: "undefined" }], options)
+  const symbol = await program.checker.getSymbolAtLocation((program.getSourceFile("/a.ts")!.statements[0] as ast.ExpressionStatement).expression)
+  expect(symbol?.declarations).toEqual([])
+})
