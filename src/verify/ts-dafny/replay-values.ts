@@ -191,6 +191,10 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return a instanceof Map ? a.get(b) : noReplay()
     case "MapCopy":
       return a instanceof Map ? new Map(a) : noReplay()
+    case "SpFromEntries":
+      return a instanceof Map && [...a.keys()].every((k) => typeof k === "string") ? Object.fromEntries(a as Map<string, Value>) : noReplay()
+    case "SpObjectKeys":
+      return Object.keys(row(a))
     case "SetCopy":
       return a instanceof Set ? new Set(a) : noReplay()
     case "SeqDrop":

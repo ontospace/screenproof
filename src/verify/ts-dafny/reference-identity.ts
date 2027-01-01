@@ -5,6 +5,7 @@ import { modelTypeRefinements } from "./lower-type-refinements"
 import { referenceDefinedness } from "./reference-definedness"
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
+import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
@@ -83,6 +84,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   let entry: Scope = { refs: new Map(), types: new Map(fn.params.map((p) => [p.name, p.type])), entryOnly: true }
   const ex = referenceExpressions({
     ctx,
+    trackKeyOrder: observesKeyOrder(fn),
     returnType: fn.returnType,
     resultName: resultIdentity,
     entry: () => entry,
@@ -214,10 +216,8 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
         fail("The Map edit has no model for its changed key domain.")
         return
       }
-      if (edge) {
-        if (!next) fail("The Map edit cannot preserve the identities of stored values.")
-        else metadata = metadataOf(shape, tagOf(shape, metadata), [next])
-      }
+      if (edge && !next) fail("The Map edit cannot preserve the identities of stored values.")
+      else metadata = updateMapMetadata(shape, metadata, value, edge && next ? [next] : [], fail)
     } else if (form.kind === "record" && s.value.kind === "recordUpdate") {
       const updates = new Map(s.value.updates.map((u) => [u.name, u.value]))
       fields = s.value.updates.filter((update) => update.ownKey === undefined).map((update) => update.name)

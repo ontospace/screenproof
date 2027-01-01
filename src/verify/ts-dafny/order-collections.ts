@@ -123,6 +123,9 @@ type Call = Extract<IrExpr, { kind: "call" }>
 export const aggregateCall = (e: Call, args: readonly Term[], ctx: NumericContext): Term | undefined => {
   const [subject, key, from] = args
   const t = ctx.base(subject?.type)
+  if (e.returnType && ["SpKeySnapshot", "SpObjectKeys", "SpFromEntries", "SpInsertKey", "SpDeleteKey"].includes(e.name)) {
+    return term({ ...e, args: args.map(aggregate) }, "other", e.returnType)
+  }
   if (
     subject &&
     e.returnType &&

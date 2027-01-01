@@ -19,6 +19,7 @@ import { inferExprType, isMapExpr, isOptionExpr, isSetExpr, lowerArrayIsArray, l
 import { lowerMathCall, lowerMethodArguments, lowerMethodCall, lowerNumberStaticCall, lowerSameValueCall, lowerStringConversion } from "./lower-methods"
 import { lowerReferenceArrayEdit } from "./lower-reference-array-edit"
 import { lowerMapConstruction } from "./lower-reference-map"
+import { lowerRecordOperation } from "./lower-record-keys"
 import { lowerScalarSetCopy } from "./lower-reference-set"
 import { extractNotNullGuardPaths, substExprDeep } from "./lower-soundness"
 import { PRIM_BIGINT, PRIM_INT, resolveTypeAlias, type TypeEnv } from "./lower-types"
@@ -155,6 +156,7 @@ const lowerIntrinsicCall = (ref: IntrinsicRef, args: readonly IrExpr[], ctx: Exp
   if (owner === "Number" && member !== undefined) return lowerNumberStaticCall(member, args, ctx)
   if (owner === "Object" && member === "is") return (args.length === 2 ? lowerUtf16SameValue(args[0]!, args[1]!, ctx) : undefined) ?? lowerSameValueCall(args)
   if (owner === "Object" && member === "hasOwn" && args.length === 2) return ownRecordProperty(args[0]!, args[1]!, ctx)
+  if (owner === "Object" && args.length === 1 && (member === "keys" || member === "fromEntries")) return lowerRecordOperation(member, args[0]!, ctx)
   if (owner === "Array" && member === "isArray" && args.length === 1) return lowerArrayIsArray(args[0]!, ctx)
   return undefined
 }
@@ -374,8 +376,8 @@ export const lowerTsExpr = (expr: TsExpression, ctx: ExprLowerCtx): IrExpr => {
       const leftIr = lowerTsExpr(expr.left, ctx)
       const rightIr = lowerTsExpr(expr.right, ctx)
       if (op === "in") {
-        const rt = inferExprType(rightIr, ctx)
-        if (rt.kind !== "set" && rt.kind !== "map" && !isMapExpr(rightIr, ctx) && !isSetExpr(rightIr, ctx)) {
+        const rt = resolveTypeAlias(inferExprType(rightIr, ctx), ctx.typeDecls)
+        if (rt.kind === "map" ? rt.objectProperties : rt.kind !== "set" && !isMapExpr(rightIr, ctx) && !isSetExpr(rightIr, ctx)) {
           ctx.addTrustNote({
             name: expr.getText().slice(0, 40),
             reason: 'JS "in" operator checks property keys, not array/seq values; only Set/Map membership can be soundly lowered.',

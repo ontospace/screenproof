@@ -196,7 +196,13 @@ export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Itera
         ]
         break
       case "map": {
-        if (type.objectProperties) break
+        if (type.objectProperties) {
+          const keys = down(type.key).filter((key): key is string => typeof key === "string")
+          const items = down(type.value)
+          values = [{}, ...Array.from(products([keys, items], 32), ([k, v]) => Object.fromEntries([[k, v]]))]
+          if (items.length && keys.length > 1) values.push(Object.fromEntries(keys.map((k) => [k, items[0]])))
+          break
+        }
         const keys = down(type.key).slice(0, 16)
         const items = down(type.value).slice(0, 12)
         const pairs = products([keys, items], 32)

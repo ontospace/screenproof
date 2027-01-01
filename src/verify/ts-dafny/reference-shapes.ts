@@ -36,6 +36,7 @@ export interface ReferenceShape {
   readonly option?: Option
   readonly metadata: IrType
   readonly slots: readonly IrType[]
+  readonly orderSlot?: number
   readonly unmodeledChildren: boolean
   readonly noCollectionReads?: true
   readonly form: ShapeForm
@@ -108,7 +109,7 @@ const noCollectionReads = (type: IrType, decls: ReadonlyMap<string, IrTypeDecl>)
   return closed(type)
 }
 
-export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | undefined) => {
+export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | undefined, trackKeyOrder = false) => {
   const resolve = (type: IrType): IrType => resolveTypeAlias(type, decls)
   const maybeUnmodeled = (type: IrType): boolean => {
     const value = resolve(type)
@@ -125,6 +126,8 @@ export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | u
     const visitKey = type.kind === "named" ? `record:${type.name}` : key
     const innerSeen = new Set(seen).add(visitKey)
     const slots: IrType[] = []
+    const mapKey = type.kind === "map" ? resolve(type.key) : undefined
+    const ordered = trackKeyOrder && mapKey?.kind === "prim" && mapKey.name === "string"
     let unmodeledChildren = false
     const child = (childType: IrType, wrap = (metadata: IrType) => metadata): ReferenceEdge | undefined => {
       const shape = inspect(childType, innerSeen)
@@ -148,7 +151,7 @@ export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | u
         return edge ? [{ ...edge, position }] : []
       })
       form = { kind: "tuple", edges, elems: type.elems }
-    } else if (type.kind === "map" && !type.objectProperties && hasScalarKeyEquality(type.key, decls)) {
+    } else if (type.kind === "map" && (!type.objectProperties || ordered) && hasScalarKeyEquality(type.key, decls)) {
       const edge = child(type.value, (metadata) => ({ kind: "map", key: type.key, value: metadata }))
       form = { kind: "map", key: type.key, value: type.value, ...(edge ? { edge } : {}) }
     } else if (type.kind === "set" && hasScalarKeyEquality(type.elem, decls)) {
@@ -196,8 +199,10 @@ export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | u
     } else {
       return undefined
     }
+    const orderSlot = ordered && form.kind === "map" ? slots.push(asSequence({ kind: "prim", name: "string" })) : undefined
     return {
       type,
+      ...(orderSlot ? { orderSlot } : {}),
       key,
       ...(option ? { option } : {}),
       form,
@@ -229,7 +234,7 @@ export const metadataOf = (shape: ReferenceShape, tag: IrExpr, children: readonl
 export const absentMetadata = (shape: ReferenceShape, tag: IrExpr): IrExpr => {
   const form = shape.form
   if (form.kind === "array" && form.edge) return metadataOf(shape, tag, [seq([])])
-  if (form.kind === "map" && form.edge) return metadataOf(shape, tag, [{ kind: "map", entries: [] }])
+  if (form.kind === "map") return metadataOf(shape, tag, [...(form.edge ? [{ kind: "map" as const, entries: [] }] : []), ...(shape.orderSlot ? [seq([])] : [])])
   const children = form.kind === "record" || form.kind === "tuple" || form.kind === "discriminated" ? form.edges.map((edge) => absentMetadata(edge.shape, undefinedId)) : []
   return metadataOf(shape, tag, children)
 }

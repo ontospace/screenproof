@@ -94,6 +94,10 @@ const inspect = (
   }
 
   const present = shape.option ? [...guards, presentGuard] : guards
+  if (shape.orderSlot) {
+    const keys = slotOf(shape, metadata, shape.orderSlot)
+    conditions.push(forall(bindings, present, { kind: "call", name: "SpKeySnapshot", args: [unwrapped, keys], returnType: { kind: "prim", name: "bool" } }))
+  }
   if (allocationFloor) {
     const dynamic = binary("&&", binary("<", tag, nullId), binary("!=", binary("%", tag, integer(2)), integer(0)))
     conditions.push(forall(bindings, [...present, dynamic], binary(">=", tag, allocationFloor)))

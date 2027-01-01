@@ -65,7 +65,14 @@ const projectObservedAccess = (receiver: IrExpr, key: string | IrExpr, optional:
   const type = owner.kind === "option" ? resolveTypeAlias(owner.inner, ctx.typeDecls) : owner
   const target: IrExpr = owner.kind === "option" ? { kind: "field", target: receiver, field: "value", unwrapOption: true } : receiver
   const decl = type.kind === "named" ? ctx.typeDecls?.get(type.name) : undefined
-  const selector = typeof key !== "string" && key.kind === "string" && (decl?.kind === "record" || decl?.kind === "datatype") ? key.value : key
+  // A string dictionary does not have a built-in size or length. Ordinary
+  // property access must prove that the key belongs to its data projection.
+  const selector =
+    type.kind === "map" && type.objectProperties && typeof key === "string"
+      ? { kind: "string" as const, value: key }
+      : typeof key !== "string" && key.kind === "string" && (decl?.kind === "record" || decl?.kind === "datatype")
+        ? key.value
+        : key
   const fields = decl?.kind === "record" ? decl.fields : decl?.kind === "datatype" ? decl.variants.flatMap((variant) => variant.fields) : []
   if (fields.some((field) => field.ownKey !== undefined && field.name === selector)) {
     ctx.addTrustNote({
