@@ -54,6 +54,7 @@ export class FpTerms {
   private readonly named = new Map<string, string>()
   private variables = 0
   private hasText = false
+  private hasRemainder = false
   private readonly lengths = new Map<string, string>()
   private readonly textInputs = new Map<string, string>()
   private readonly inverse = new WeakMap<FpBool, FpBool>()
@@ -115,6 +116,7 @@ export class FpTerms {
 
   numericOperation(source: string, op: string, x: FpNum, y?: FpNum): FpNum {
     const result: FpNum = { kind: "num", text: this.intern("num", source, true) }
+    if (op === "%") this.hasRemainder = true
     this.enclosures.track(op, x, y, result)
     return result
   }
@@ -176,8 +178,8 @@ export class FpTerms {
     return { kind: "choice", cond, yes, no }
   }
 
-  get logic(): "QF_FP" | "ALL" {
-    return this.hasText ? "ALL" : "QF_FP"
+  get logic(): "QF_FP" | "QF_FPBV" | "ALL" {
+    return this.hasText ? "ALL" : this.hasRemainder ? "QF_FPBV" : "QF_FP"
   }
 
   script(assertions: readonly FpBool[], getModel: boolean, enclose = false): string {

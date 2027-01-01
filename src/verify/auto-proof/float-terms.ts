@@ -329,8 +329,9 @@ export const encodeTerms = (facts: readonly Term[], goal: Term, projectWords = f
       known.set(t, word)
       return word
     }
-    if (["int8", "int16", "uint8", "uint16", "uint32", "bitAnd", "bitOr", "bitXor", "int32", "leftShift", "signedShift", "unsignedShift"].includes(t.op)) logic = "QF_FPBV"
-    const e = wordShift(t.op, t.args, args[0]!) ?? operation.smt(...args)
+    if (["mod", "int8", "int16", "uint8", "uint16", "uint32", "bitAnd", "bitOr", "bitXor", "int32", "leftShift", "signedShift", "unsignedShift"].includes(t.op)) logic = "QF_FPBV"
+    const divisor = t.op === "mod" ? constOf(t.args[1]) : undefined
+    const e = typeof divisor === "number" ? rem(args[0]!, divisor) : (wordShift(t.op, t.args, args[0]!) ?? operation.smt(...args))
     const id = `v${definitions.length}`
     definitions.push(`(define-fun ${id} () ${sortName(t.sort)} ${e})`)
     known.set(t, id)

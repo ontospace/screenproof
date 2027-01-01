@@ -181,7 +181,7 @@ export class FpExpressions {
         const x = this.numeric(left, when)
         const y = this.numeric(right, when)
         if (op === "<" || op === "<=" || op === ">" || op === ">=") return this.compare(op, x, y)
-        return this.terms.numericOperation(op === "%" ? emitRemainder(x.text, y.text) : `(${arithmetic[op]} RNE ${x.text} ${y.text})`, op, x, y)
+        return this.terms.numericOperation(op === "%" ? emitRemainder(x.text, y.literal ?? y.text) : `(${arithmetic[op]} RNE ${x.text} ${y.text})`, op, x, y)
       })
     )
   }
