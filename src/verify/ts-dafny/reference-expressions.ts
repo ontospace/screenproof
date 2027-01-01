@@ -67,6 +67,8 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
   const { ctx, returnType, resultName, allocation, fail } = hooks
   const { shapeOf, resolve, maybeUnmodeled } = createReferenceShapes(ctx.typeDecls, hooks.trackKeyOrder)
   let inElementMetadata = false
+  let readsMapValue = false
+  const observesMapValue = () => readsMapValue
   const typeOf = (expr: IrExpr, scope: Scope): IrType => {
     if (expr.kind === "let" && expr.structuralView) return expr.structuralView.target
     if (expr.kind === "tupleItem") return expr.type
@@ -274,6 +276,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
           return index(slotOf(from.shape, from.metadata, form.edge.slot), read(expr.index, scope, spec))
         }
         if (form.kind === "map" && form.edge && expr.kind === "index" && sameView(form.edge.shape, expected)) {
+          readsMapValue = true
           return index(slotOf(from.shape, from.metadata, form.edge.slot), read(expr.index, scope, spec))
         }
         const pos = expr.kind === "tupleItem" ? expr.position : expr.index.kind === "int" ? expr.index.value : undefined
@@ -298,6 +301,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
           return choose(inBounds(first.value, relative), index(slotOf(first.shape, first.metadata, edge.slot), relative), absentMetadata(expected, undefinedId))
         }
         if ((expr.name === "MapGet" || expr.name === "MapGetOption") && expr.args.length === 2 && expected.option) {
+          readsMapValue = true
           const owner = own(expr.args[0]!, scope, spec)
           if (!owner || owner.shape.option || owner.shape.form.kind !== "map") return undefined
           const edge = owner.shape.form.edge
@@ -490,5 +494,5 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
     isAllocated(expr, scope) ||
     ((expr.kind === "ternary" || (expr.kind === "call" && expr.name === "Some")) && childrenOf(expr).some((arg) => concealedReference(arg, scope)))
 
-  return { typeOf, shapeOf, shapeFor, resolve, origin, own, meta, read, sequenceSlots, concealedReference, maybeUnmodeled }
+  return { typeOf, shapeOf, shapeFor, resolve, origin, own, meta, read, sequenceSlots, concealedReference, maybeUnmodeled, observesMapValue }
 }

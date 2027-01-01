@@ -78,10 +78,13 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     if (physical(t) === "rank") return optionalOperand(v, { base, physical })?.payload.expr ?? rank(v)
     return as(physical(t), v)
   }
-  const build = (fn: IrFunction): Compiled => {
+  const build = (fn: IrFunction, expanded = false): Compiled => {
+    // Only inlined calls already have concrete instantiations in the caller.
+    // Their own generic contracts must still check on the abstract payload.
+    if (fn.typeParams.length && !expanded) return cannotEncode()
     const done = built.get(fn.dafnyName)
     if (done) return done
-    if (busy.has(fn.dafnyName) || fn.isExtern || fn.typeParams.length) return cannotEncode()
+    if (busy.has(fn.dafnyName) || fn.isExtern) return cannotEncode()
     busy.add(fn.dafnyName)
     try {
       const compiled = translate(fn)
@@ -99,7 +102,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     for (const name of fn.expandedCalls ?? []) {
       const helper = available.get(name)
       if (!helper) return cannotEncode()
-      used = build(helper).used || used
+      used = build(helper, true).used || used
     }
     let result: Binding | undefined = fn.integerResult
       ? { type: fn.returnType, form: "integer" }
@@ -215,7 +218,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           const l = operand(e.left)
           const collection = collectionOperation(e, l, context)
           if (collection) return collection
-          const r = operand(e.right)
+          const r = (e.op === "==" || e.op === "!=") && l.type?.kind === "tuple" ? value(e.right, l.type) : operand(e.right)
           const optionalComparison = compareOptionalNumbers(e.op, l, r, context, compare, literal)
           if (optionalComparison) {
             used = true

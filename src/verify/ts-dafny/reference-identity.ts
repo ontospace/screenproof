@@ -51,6 +51,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const resultIdentity = fresh()
   const allocationCounter = fresh()
   const dynamicTags = new Set<string>()
+  const existingAtAllocation = new WeakMap<IrExpr, Scope["refs"]>()
   type Evaluation = { readonly ids: WeakMap<IrExpr, IrExpr>; readonly statements?: IrStmt[] }
   let activeEvaluation: Evaluation = { ids: new WeakMap() }
   const evaluate = <T>(produce: () => T, statements?: IrStmt[]): T => {
@@ -253,6 +254,20 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     const assignments: IrStmt[] = []
     for (const [name, ref] of scope.refs) {
       if (ref.frozen || (entryPristine && ref.origin === "entry")) continue
+      // Avoid havocing older flat arrays at loop heads by proving separation.
+      // Nested views, rebindings and later aliases keep the full update.
+      if (
+        loopDepth &&
+        form.kind === "array" &&
+        !form.edge &&
+        sameView(ref.shape, shape) &&
+        !rebindings.has(name) &&
+        existingAtAllocation.get(receiver.metadata)?.get(name) === ref
+      ) {
+        const disjoint = binary("!=", tagOf(ref.shape, ref.metadata), tagOf(shape, receiver.metadata))
+        out.push({ kind: "assert", expr: ref.ready ? binary("==>", variable(ref.ready), disjoint) : disjoint })
+        continue
+      }
       const delta = propagateHeapWrite(ref, { receiver, updated, ...(fields ? { fields } : {}) }, fresh, fail)
       const whenReady = (next: IrExpr, prior: IrExpr) => (ref.ready ? choose(variable(ref.ready), next, prior) : next)
       for (const check of delta.disjoint ?? []) {
@@ -324,10 +339,12 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
             const name = fresh()
             result.push(local(name, shape.metadata, metadata, s.mutable || (tracksMutation && !s.frozenReference)))
             const origin = rebindings.has(s.name) ? undefined : ex.origin(s.init, scope)
+            const shadow = variable(name)
+            if (origin === "fresh" && metadata.kind === "int" && metadata.value < -2) existingAtAllocation.set(shadow, scope.refs)
             scope = bindScope(scope, s.name, type, {
               shape,
               value: variable(s.name),
-              metadata: variable(name),
+              metadata: shadow,
               ...(origin ? { origin } : {}),
               ...(s.frozenReference ? { frozen: true as const } : {}),
             })
@@ -462,15 +479,14 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const ensures = loweredEnsures.flatMap((expr) => [...referenceDefinedness(expr, (part) => ex.typeOf(part, outputScope), ex.resolve), expr])
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
+  const input = trackKeyOrder && !observesReferenceIdentity && !ex.observesMapValue() && (!tracksMutation || entryPristine) ? "keys" : true
   return {
     fn: {
       ...original,
       isMethod: true,
       params: [...fn.params, ...extraParams],
-      // Tag and shape constraints still cover all concrete inputs. If source
-      // code never compares identities, checking the mutation over arbitrary
-      // well-shaped entry views can avoid quantified alias premises.
-      requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input: true, aliasRelations: observesReferenceIdentity }), ...requires],
+      // Unobserved aliases are arbitrary, retaining every concrete input.
+      requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
       ensures,
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],

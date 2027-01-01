@@ -76,7 +76,7 @@ const inspect = (
   bindings: readonly Binder[],
   guards: readonly IrExpr[],
   fresh: () => string,
-  input: boolean,
+  input: boolean | "keys",
   conditions: IrExpr[],
   sites: QuantifiedSite[],
   allocationFloor?: IrExpr
@@ -149,6 +149,10 @@ const inspect = (
     const name = fresh()
     const key = variable(name)
     conditions.push(forall(bindings, present, binary("==", field(items, "Keys"), field(unwrapped, "Keys"))))
+    // Enumeration observes the key order and domain. If no value identity
+    // is read, quantify over arbitrary child shadows. This is a stronger
+    // obligation and leaves every source value refinement in place.
+    if (input === "keys" && shape.orderSlot) return
     inspect(
       { shape: form.edge.shape, value: index(unwrapped, key), metadata: index(items, key) },
       [...bindings, { name, type: form.key }],
@@ -166,13 +170,13 @@ export const referenceShapeInvariants = (
   snapshots: readonly Snapshot[],
   fresh: () => string,
   options: {
-    readonly input?: true
+    readonly input?: true | "keys"
     readonly aliasRelations?: boolean
     readonly allocationFloor?: IrExpr | undefined
     readonly tagSites?: ReferenceTagSite[]
   } = {}
 ): IrExpr[] => {
-  const { input = false, aliasRelations = input, allocationFloor, tagSites } = options
+  const { input = false, aliasRelations = input === true, allocationFloor, tagSites } = options
   const out: IrExpr[] = []
   const left: QuantifiedSite[] = []
   for (const snapshot of snapshots) inspect(snapshot, [], snapshot.ready ? [variable(snapshot.ready)] : [], fresh, input, out, left, allocationFloor)
