@@ -132,6 +132,10 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return undefined
     case "Null":
       return null
+    case "SpInvokedAnswer":
+      return typeof b === "string" ? truth(a) : noReplay()
+    case "SpObservedAnswer":
+      return b === true && typeof c === "string" && c === args[3] ? truth(a) : noReplay()
     case "SpJsIsTruthy":
     case "SpTextIsTruthy":
       return Boolean(a)

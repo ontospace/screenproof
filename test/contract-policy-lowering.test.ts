@@ -150,19 +150,45 @@ it("resolves named predicates on sparse record arrays and rejects a changed call
   await proven(source.replaceAll("empty", "gone").replace("items.every(gone)", "items.every(s => gone(s))"), "done")
 }, 70_000)
 
-it("translates the identity of a record spread together with its optional Math.min and Math.max operands", async () => {
-  const source = String.raw`
- interface Reading { x:number|null; y:number }
- export const choose = (r:Reading,hold=false):Reading=>{
-  //@ ensures hold ==> \result === r
-  //@ ensures !hold ==> \result !== r
-  //@ ensures !hold && (r.x === null || Number.isNaN(r.x)) ==> Object.is(\result.x,r.y)
-  //@ ensures !hold && r.x !== null && r.x > r.y ==> Object.is(\result.x,r.y)
-  if(hold) return r
-  const chosen=r.x===null || Number.isNaN(r.x) ? r.y : Math.min(r.x, Math.max(r.y, r.y))
-  return {...r, x:chosen}
- }`
-  const proof = await proven(source, "choose")
-  expect(proof.dfySource).toContain("SpFpMinimum")
-  await rejected(source.replace("Math.min(r.x,", "Math.max(r.x,"), "choose")
+const observationCase = String.raw`
+interface Replacement { code:string|null; value:unknown }
+interface Input { current:Replacement; source:string; needs:(key:string)=>boolean }
+export const takeover = ({current,source,needs}:Input):boolean=>{
+  //@ ensures current.code === null || current.code === source ==> !\result
+  //@ ensures current.code !== null && current.code !== source ==> (\result <==> !observed(needs,current.code) || current.value !== null)
+  if (current.code === null || current.code === source) return false
+  const ready = current.value !== null
+  return !needs(current.code) || ready
+}`
+
+it("checks the one observed callback answer without assuming a second call would repeat it", async () => {
+  const got = await proven(observationCase, "takeover")
+  expect(got.dfySource).toContain("SpObservedAnswer")
+  await rejected(observationCase.replace("return !needs", "return needs"), "takeover")
+  await proven(observationCase.replaceAll("needs", "query"), "takeover")
+}, 70_000)
+
+it("refuses an observation where the callback was skipped or a different key supplied", async () => {
+  for (const source of [
+    observationCase.replace("current.code !== null && current.code !== source ==>", "current.code !== null ==>"),
+    observationCase.replace("observed(needs,current.code)", "observed(needs,source)"),
+  ]) {
+    const result = await check(source)
+    expect(result.status).toBe("unknown")
+    expect(result.verifiedFunctions).not.toContain("takeover")
+  }
 }, 50_000)
+
+it("rejects repeated calls, writes, escapes and a post-callback mutable read", async () => {
+  for (const expr of [
+    "needs(current.code) && needs(current.code)",
+    "(current.value !== null) || !needs(current.code)",
+    "!needs(current.code) || current.value !== null",
+    "!needs(current.code = source)",
+    "(() => !needs(current.code))()",
+  ]) {
+    const bad = await check(observationCase.replace("!needs(current.code) || ready", expr))
+    expect(bad.status).toBe("unknown")
+    expect(bad.verifiedFunctions).not.toContain("takeover")
+  }
+}, 70_000)

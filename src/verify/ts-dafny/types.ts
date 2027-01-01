@@ -89,7 +89,7 @@ export type IrType =
   | { readonly kind: "tuple"; readonly elems: readonly IrType[] }
   | { readonly kind: "named"; readonly name: string; readonly typeArgs?: readonly IrType[] }
   | { readonly kind: "literal"; readonly value: string | number | boolean }
-  | { readonly kind: "unknown" }
+  | { readonly kind: "unknown"; readonly observation?: "text-boolean" }
 
 export interface IrField {
   readonly name: string

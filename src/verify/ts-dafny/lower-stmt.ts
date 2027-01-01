@@ -4,6 +4,7 @@ import { extractPureReturn } from "./fp-control"
 import type { ImportBindings } from "./cross-module"
 import { createModuleContext } from "./module-context"
 import { constantIntegerBounds } from "./module-constants"
+import { observationSite, observationParam, bindObservation } from "./lower-observation"
 import { extractPureBodyExpr } from "./lower-control"
 import { lowerStmt } from "./lower-statement"
 import { lowerTsExpr, parseContractExpr, type ExprLowerCtx } from "./lower-expr"
@@ -160,6 +161,7 @@ export const lowerTsModule = (
     const rawParamNames = new Set<string>()
     const allocLocal = createLocalAllocator()
     const destructuredSpecs: { readonly paramName: string; readonly paramType: IrType; readonly pattern: import("typescript").ObjectBindingPattern }[] = []
+    const observation = contractDirs.length && contractDirs.every((d) => d.kind === "ensures") ? observationSite(ts, fn) : undefined
     const params: IrParam[] = fn.parameters.map((p) => {
       const rawName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
       rawParamNames.add(rawName)
@@ -169,7 +171,7 @@ export const lowerTsModule = (
         destructuredMap.set(rawName, { kind: "var", name: pName })
       }
       const baseType = p.type ? lowerTypeNode(ts, p.type, env, fnReal && p.type.kind === ts.SyntaxKind.NumberKeyword) : defaultParameter(ts, p)
-      const finalType = resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true)
+      const finalType = observationParam(ts, p, resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true), observation, env)
       if (ts.isObjectBindingPattern(p.name)) {
         destructuredSpecs.push({ paramName: pName, paramType: finalType, pattern: p.name })
       }
@@ -201,6 +203,7 @@ export const lowerTsModule = (
     const referenceMutationSites = new Set<number>()
     const implicitReads = new Set<IrType>()
     const exprCtx: ExprLowerCtx = {
+      ...(observation?.bound ? { observation } : {}),
       readArraySlot: (type) => implicitReads.add(type),
       ts,
       filePath: sf.fileName,
@@ -274,7 +277,9 @@ export const lowerTsModule = (
     const ensDirs = contractDirs.filter((d) => d.kind === "ensures")
     const ensExprCtx: ExprLowerCtx =
       !rawParamNames.has("result") && !destructuredMap.has("result") && !constNames.has("result") && !knownFns.has("result") ? { ...exprCtx, allowBareResult: true } : exprCtx
-    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen), ...ensDirs.map((d) => substExpr(parseContractExpr(d.expr, ensExprCtx)))]
+    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen)]
+    const lowerEnsures = (rewrite: (e: IrExpr) => IrExpr) => enss.push(...ensDirs.map((d) => rewrite(parseContractExpr(d.expr, ensExprCtx))))
+    if (!observation?.bound) lowerEnsures(substExpr)
     const ensuresText = ensDirs.map((d) => d.expr)
     const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))
 
@@ -297,6 +302,7 @@ export const lowerTsModule = (
       ? lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
       : [{ kind: "return", value: projectUtf16Value(lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
     const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
+    if (observation?.bound) lowerEnsures(bindObservation(bodyExprCtx, body, substExpr))
     const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
 
     utf16StringBindings.set(dafnyName, stringIndexBindings(irVarTypes, returnType))
@@ -367,7 +373,7 @@ export const lowerTsModule = (
       filePath: sf.fileName,
       hasContracts: ownsContract && (contractDirs.length > 0 || proofBody || directives.some((d) => d.kind === "verify")),
       ...(explicitReal ? { explicitReal: true } : {}),
-      ...(fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
+      ...(observation?.bound || fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
     }

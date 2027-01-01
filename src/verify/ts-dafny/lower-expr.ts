@@ -1,3 +1,4 @@
+import { invokeObservation, type Observation } from "./lower-observation"
 import { callbackContext, conditionalArrayCallback } from "./lower-array-presence"
 import { liftReferenceOption } from "./reference-targets"
 import { lowerJsCondition } from "./lower-js-condition"
@@ -24,6 +25,7 @@ import { deferUtf16, isUtf16ClampedMethod, isUtf16Method, isUtf16SearchMethod, l
 import type { IrBinOp, IrExpr, IrFunction, IrType, IrTypeDecl, TrustBoundaryNote } from "./types"
 
 export interface ExprLowerCtx {
+  readonly observation?: Observation
   readonly readArraySlot?: (elem: IrType) => void
   readonly ts: TsModule
   readonly filePath: string
@@ -193,6 +195,7 @@ const lowerMemberCall = (node: import("typescript").CallExpression, obj: TsExpre
 const lowerCallExpr = (node: import("typescript").CallExpression, ctx: ExprLowerCtx): IrExpr => {
   const { ts } = ctx
   const operandCtx = { ...ctx, expectedType: undefined }
+  if (ctx.observation?.bound && ctx.observation.call === node) return invokeObservation(ctx, lowerTsExpr(node.arguments[0]!, operandCtx))
   const intrinsic = ctx.resolveIntrinsic?.(node.expression)
   if (intrinsic !== undefined) {
     const args = node.arguments.map((a) => lowerTsExpr(a, operandCtx))

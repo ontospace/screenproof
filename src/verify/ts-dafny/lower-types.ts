@@ -5,7 +5,7 @@ import { lowerEnum, type EnumMemberInfo } from "./lower-enums"
 import { primitiveBrandCarrier } from "./lower-primitive-brand"
 import { arraySlotType } from "./slot-layout"
 import { allowUndefined, resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
-import { intersectFields, lowerDiscriminated, lowerInterfaceMembers, lowerMembers, propertyName, recordDecl, supportedFieldName } from "./lower-type-members"
+import { intersectFields, lowerDiscriminated, lowerInterfaceMembers, lowerMembers, predicateType, propertyName, recordDecl, supportedFieldName } from "./lower-type-members"
 import { constLiteral, queriedConst } from "./lower-type-query"
 import { internLiterals, internRecord, toDafnyIdent, typeKey, typeParamNames } from "./lower-type-shapes"
 import { fieldLayouts } from "./record-own-properties"
@@ -342,6 +342,7 @@ export const lowerTypeNode = (ts: TsModule, node: TypeNode | undefined, env: Typ
     case ts.SyntaxKind.NullKeyword:
       return nullType
   }
+  if (ts.isFunctionTypeNode(node)) return predicateType(ts, node, env)
   if (ts.isParenthesizedTypeNode(node)) return lowerTypeNode(ts, node.type, env, preferReal)
   if (ts.isIndexedAccessTypeNode(node)) return indexedType(ts, node, env, preferReal)
   if (ts.isArrayTypeNode(node)) {
