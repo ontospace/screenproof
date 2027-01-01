@@ -1,6 +1,6 @@
 // Runtime values admitted by TypeScript primitive, literal and tuple types.
 import type { DataflowProgram } from "../ts-dataflow"
-import { textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
+import { cloneFlow, NULL, UNDEF, textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
 import { all, any, literal, term, ZERO } from "./float-terms"
 type TsType = import("typescript").Type
 const primitiveOf = (ts: DataflowProgram["ts"], type: TsType): "number" | "bool" | "string" | undefined => {
@@ -53,4 +53,37 @@ export const tupleShape = (m: FloatModel, type: TsType) => {
   const at = elementFlags.findIndex((f) => (f & m.ts.ElementFlags.Variable) !== 0)
   const maximum = at < 0 ? fixedLength : undefined
   return { minimum: minLength, maximum, exact: maximum === minLength ? minLength : undefined, elements: checker.getTypeArguments(tuple).slice(0, at < 0 ? fixedLength : at) }
+}
+
+/** Primitive alternatives have distinct JavaScript conversions. Preserve
+ * each carrier and its literal restrictions separately, so Number(x) can
+ * use the input Float64 when x is numeric without assuming that it is. */
+export const primitiveChoices = (m: FloatModel, type: TsType, acceptsOmission: boolean) => {
+  if (!type.isUnion() || m.runtimeCheck) return
+  const groups = new Map<string, TsType[]>()
+  let nullable = false
+  let optional = acceptsOmission
+  for (const member of type.types) {
+    if (member.flags & m.ts.TypeFlags.Null) nullable = true
+    else if (member.flags & (m.ts.TypeFlags.Undefined | m.ts.TypeFlags.Void)) optional = true
+    else {
+      const prim = primitiveOf(m.ts, member)
+      if (!prim) return
+      const group = groups.get(prim) ?? []
+      group.push(member)
+      groups.set(prim, group)
+    }
+  }
+  if (groups.size < 2) return
+  const partitions = [...groups.values()].map((members) => (s: FlowState, label: string) => scalarInput(m, s, members, label, true)!)
+  if (nullable) partitions.push(() => NULL)
+  if (optional) partitions.push(() => UNDEF)
+  return {
+    count: partitions.length,
+    split: (s: FlowState, label: string) =>
+      partitions.map((partition) => {
+        const state = cloneFlow(s)
+        return { state, item: partition(state, label) }
+      }),
+  }
 }

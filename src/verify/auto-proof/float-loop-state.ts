@@ -222,7 +222,7 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
           ts.forEachChild(n, visit)
           return
         }
-        if (/^(?:push|pop|unshift|shift|splice|sort|reverse|fill|copyWithin|delete|set|clear)$/.test(name)) markObject(e.expression, false)
+        if (/^(?:push|pop|unshift|shift|splice|sort|reverse|fill|copyWithin|delete|set|add|clear)$/.test(name)) markObject(e.expression, false)
         else if (
           !/^(?:length|at|slice|substring|indexOf|lastIndexOf|findIndex|findLastIndex|find|findLast|has|get|log|warn|debug|error|info|isNaN|isFinite|isSafeInteger|isInteger|min|max|abs|ceil|floor|trunc|sqrt|resolve)$/.test(
             name
@@ -238,7 +238,18 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
         const id = symbolCell(m, e)
         const bound = id !== undefined ? initial.cells.get(id) : undefined
         const fn = bound?.kind === "fn" ? bound.fn : m.prog.resolveCalleeDecl(n)
-        if (fn?.body !== undefined) for (const k of assignedCells(m, fn.body)) cells.add(k)
+        // A helper can mutate a captured collection without assigning to
+        // its binding. Include transitive writes even on paths first taken
+        // after the exact prefix. Resolve the closure's own lexical scope.
+        if (fn?.body !== undefined && !inlined.has(fn)) {
+          inlined.add(fn)
+          const oldLexical = lexical
+          if (bound?.kind === "fn") lexical = bound.scope
+          for (const k of assignedCells(m, fn.body)) cells.add(k)
+          visit(fn.body)
+          lexical = oldLexical
+          inlined.delete(fn)
+        }
         for (const [ref, o] of initial.heap)
           if (!o.archived && o.external) {
             objects.add(ref)

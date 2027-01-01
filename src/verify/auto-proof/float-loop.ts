@@ -232,16 +232,35 @@ const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNod
     prefix.push(...next)
     pending = next.flatMap((p) => p.iteration.back)
   }
+  // A split in the final body can leave many stores but no more elements.
+  // Use each store's current length (the body may have resized the array).
+  if (iterator)
+    pending = pending.filter((entry) => {
+      const cursor = entry.cells.get(iterator.cell)
+      const length = effectiveLength(entry, iterator.source)
+      if (cursor?.kind !== "number" || length === undefined || constOf(term("lt", cursor.scalar, length)) !== false) return true
+      prefix.push({ entry, iteration: iterate(host, node, cloneFlow(entry), frame, label, iterator) })
+      return false
+    })
   const facts: LoopFacts = { accepted: [], proved: false }
   // Helper calls can write through aliases nested inside their arguments.
   // Retain the union of all such writes to objects that existed at entry.
-  for (const continued of pending)
+  for (const continued of pending) {
+    for (const id of continued.heap.changesFrom(initial.heap) ?? [...initial.heap].map(([id]) => id)) {
+      const prior = initial.heap.get(id)
+      const store = continued.heap.get(id)
+      if (prior && store?.written && (prior.kind === "map" || prior.kind === "array") && store !== prior && !writes.objects.has(id)) {
+        writes.objects.add(id)
+        writes.mayMakeHoles.add(id)
+      }
+    }
     for (const edit of continued.edits.slice(initial.edits.length)) {
       if (initial.heap.get(edit.id)?.kind !== "record" || writes.objects.has(edit.id)) continue
       const fields = writes.recordFields.get(edit.id) ?? new Map<JsPropertyKey, boolean>()
       if (!fields.has(edit.key)) fields.set(edit.key, false)
       writes.recordFields.set(edit.id, fields)
     }
+  }
   const widened = widenLoop(m, initial, writes)
   const head = cloneFlow(widened.state)
   const prefixComplete = pending.length === 0
