@@ -46,6 +46,14 @@ export class FpEnclosures {
       // divisor returns the finite dividend. Both signed zeros satisfy <=.
       clauses.push(rule(`(and ${finite(a)} ${le(zero, a)} (fp.gt ${b} ${zero}))`, `(fp.lt ${z} ${b})`))
       clauses.push(rule(`(and ${finite(a)} ${le(zero, a)} (fp.gt ${b} ${zero}))`, range(z, a)))
+    } else if (op === "+" && b) {
+      // Binary64 round-to-nearest is monotone. Adding finite ±0 leaves
+      // numeric order unchanged, including infinities and both zero signs.
+      // These inequalities never assert SameValue for equal numeric zeros.
+      const valid = `(and (not (fp.isNaN ${a})) ${finite(b)})`
+      clauses.push(rule(`(and ${valid} ${le(zero, b)})`, le(a, z)))
+      clauses.push(rule(`(and ${valid} ${le(b, zero)})`, le(z, a)))
+      clauses.push(rule(`(or (fp.isNaN ${a}) (fp.isNaN ${b}))`, `(fp.isNaN ${z})`))
     } else if (op === "-" && b) {
       clauses.push(rule(`(and ${finite(a)} ${range(b, a)})`, range(z, a)))
     } else if (op === "MathFloor" || op === "MathTrunc") {

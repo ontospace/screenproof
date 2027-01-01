@@ -130,6 +130,8 @@ export const enumerateOwn = (m: FloatModel, s: FlowState, v: Value, method: "own
     if (v.kind === "ref") {
       const cls = s.heap.get(v.id)
       if (cls?.classObject) {
+        if (cls.classObject.role === "instance" && cls.classObject.definition.errorInit && method !== "getOwnPropertySymbols")
+          s.gaps.add("Error stack descriptors depend on the host")
         const prior = cls.classObject.role === "constructor" ? ["length", "name", "prototype"] : cls.classObject.role === "prototype" ? ["constructor"] : []
         own.splice(0, own.length, ...new Set([...prior, ...(cls.classMembers?.keys() ?? []), ...cls.fields.keys()].filter(publicClassKey)))
       }

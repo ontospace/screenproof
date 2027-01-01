@@ -44,5 +44,8 @@ export const liftReferenceOption = (value: IrExpr, expected: IrType, ctx: ExprLo
   if (value.kind === "ternary") {
     return { ...value, thenExpr: liftReferenceOption(value.thenExpr, expected, ctx), elseExpr: liftReferenceOption(value.elseExpr, expected, ctx) }
   }
-  return { kind: "call", name: "Some", args: [value] }
+  // Keep the exact slot layout on literals. Otherwise inference turns
+  // the outer presence bit into an ordinary nullable reference and the
+  // fresh sequence loses its child identity shadow on assignment.
+  return { kind: "call", name: "Some", args: [value], ...(expected.kind === "option" && expected.holeOnly ? { returnType: expected } : {}) }
 }

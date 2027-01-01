@@ -62,9 +62,9 @@ export const hasSourceWitness = (mod: IrModule, root: IrFunction): boolean => so
 
 /** A failed VC can reflect a weak invariant or a missing extensionality
  * lemma. Replay an actual input before calling it a contract violation. */
-const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome): TranslatedCounterexample | undefined => {
+const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkResult = false): TranslatedCounterexample | undefined => {
   const failure = m?.failures ?? []
-  const post = failure.some((f) => f.includes("postcondition could not be proved"))
+  const post = checkResult || failure.some((f) => f.includes("postcondition could not be proved"))
   const assertion = failure.some((f) => f.includes("assertion might not hold") || f.includes("assertion could not be proved"))
   const requirement = failure.some((f) => f.includes("precondition"))
   const invariant = failure.some((f) => f.includes("invariant"))
@@ -82,6 +82,9 @@ const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome): Transl
         const saved = structuredClone(args)
         const failed = machine.attempt(fn, args, false, false, definedness)
         if (!failed) continue
+        // A preflight failure must identify an explicit source clause.
+        // Domain refinements are separately checked by the heap solver.
+        if (checkResult && failed.kind === "postcondition" && !fn.ensuresText?.[failed.index ?? -1]) continue
         const confirmed = { assertion, postcondition: post, invariant, precondition: requirement || assertion, cycle: false, progress: false, definedness }
         if (!confirmed[failed.kind]) continue
         const bindings = displayArguments(
@@ -122,12 +125,12 @@ const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome): Transl
   return undefined
 }
 
-/** The source interpreter can establish a failing read independently of
- * an SMT result. A search without a witness never authorizes a proof. */
-export const replayUndefinedAccess = (mod: IrModule, root: IrFunction): ContractFinding | undefined => {
+/** A source execution can refute a definedness or explicit result
+ * obligation. A search without a witness never authorizes a proof. */
+export const replaySourceFailure = (mod: IrModule, root: IrFunction, checkResult = false): ContractFinding | undefined => {
   const fn = mod.sourceFunctions?.get(root.dafnyName)
   if (!fn) return undefined
-  const witness = replay(mod, fn)
+  const witness = replay(mod, fn, undefined, checkResult)
   if (!witness) return undefined
   return {
     ruleId: "ts/contract-violation",

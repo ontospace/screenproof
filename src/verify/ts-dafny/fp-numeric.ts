@@ -66,7 +66,10 @@ export const fpPredicate: Readonly<Record<string, NumericPredicate>> = {
 }
 
 export const emitExtremum = (isMax: boolean, left: string, right: string): string => {
-  const bothZero = isMax ? `(ite (and (fp.isNegative a) (fp.isNegative b)) (_ -zero 11 53) ${zero})` : `(ite (or (fp.isNegative a) (fp.isNegative b)) (_ -zero 11 53) ${zero})`
-  return `(let ((a ${left}) (b ${right})) (ite (or (fp.isNaN a) (fp.isNaN b)) (_ NaN 11 53)
-    (ite (and (fp.isZero a) (fp.isZero b)) ${bothZero} (fp.${isMax ? "max" : "min"} a b))))`
+  // Select an operand exactly as the native FP helpers do. If b is NaN
+  // both comparisons are false, and a NaN wins immediately. On a tie,
+  // min chooses negative zero and max chooses positive zero.
+  const comparison = isMax ? "fp.gt" : "fp.lt"
+  const winsTie = isMax ? "(not (fp.isNegative a))" : "(fp.isNegative a)"
+  return `(let ((a ${left}) (b ${right})) (ite (or (fp.isNaN a) (${comparison} a b) (and (fp.eq a b) ${winsTie})) a b))`
 }

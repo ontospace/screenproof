@@ -1,7 +1,7 @@
 import type { TsModule } from "../ast-utils"
 import type { Discriminant } from "./lower-discriminant"
 import { dafnySafeName } from "./lower-stmt-helpers"
-import { allowUndefined, checkTypeRef, finiteTypeValues, lowerTypeNode, lookupTypeDecl, typeReferenceScope, type TypeEnv } from "./lower-types"
+import { allowUndefined, checkTypeRef, finiteTypeValues, lowerTypeNode, resolveTypeAlias, lookupTypeDecl, typeReferenceScope, type TypeEnv } from "./lower-types"
 import { carrierKey, fieldsKey, freshTypeName, instDecl, toDafnyIdent, typeKey, typeParamNames } from "./lower-type-shapes"
 import { fieldLayouts, logicalFields } from "./record-own-properties"
 import type { IrField, IrType, IrTypeDecl } from "./types"
@@ -157,4 +157,15 @@ export const lowerDiscriminated = (
     env.unionShapes?.set(key, name)
   }
   return d
+}
+
+// Keep function values unlowered. The marker records just the signature
+// eligible for the separately checked single-observation transformation.
+export const predicateType = (ts: TsModule, node: import("typescript").FunctionTypeNode, env: TypeEnv): IrType => {
+  if (node.type.kind === ts.SyntaxKind.BooleanKeyword && node.parameters.length === 1 && !node.typeParameters) {
+    const arg = node.parameters[0]!
+    const input = resolveTypeAlias(lowerTypeNode(ts, arg.type, env), env.decls)
+    if (!arg.questionToken && !arg.dotDotDotToken && input.kind === "prim" && input.name === "string") return { kind: "unknown", observation: "text-boolean" }
+  }
+  return { kind: "unknown" }
 }

@@ -1,10 +1,11 @@
 // Project verification runner using out-of-repo default VC cache, AbortSignal, and Gradual Ladder checks.
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { ALWAYS_SKIP_DIRS, SKIP_FILE_RE, isMinifiedOrEmscriptenPublicAsset } from "../bin/fs-scan"
+import { scanProjectFiles } from "../bin/fs-scan"
+import { scanFailures } from "../bin/scan-coverage"
 import { getCliVersion } from "../bin/cli-args"
 import { selectGradualLevel } from "../machine-rules"
 import { createReceipt, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../receipt"
@@ -267,24 +268,6 @@ export const verifyMachineFile = (modulePath: string, options: { readonly cacheD
 
 const TS_PARSE_EXT_RE = /\.[cm]?[jt]sx?$/
 
-const collectTsFiles = (root: string, dir: string, out: string[]): void => {
-  let entries: import("node:fs").Dirent[]
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const entry of entries) {
-    if (entry.isDirectory()) {
-      if (!ALWAYS_SKIP_DIRS.has(entry.name) && (!entry.name.startsWith(".") || entry.name === ".github")) collectTsFiles(root, join(dir, entry.name), out)
-    } else if (entry.isFile() && TS_PARSE_EXT_RE.test(entry.name) && !SKIP_FILE_RE.test(entry.name)) {
-      const abs = join(dir, entry.name)
-      const rel = relative(root, abs).replaceAll("\\", "/")
-      if (!isMinifiedOrEmscriptenPublicAsset(abs, rel)) out.push(abs)
-    }
-  }
-}
-
 /** Run statechart verification, JSX static audit, and UI machine checks to emit one `VerificationReceipt`. */
 export const verifyProject = async (options: VerifyProjectOptions): Promise<{ receipt: VerificationReceipt; inconclusive: boolean }> => {
   const dir = resolve(options.dir)
@@ -336,9 +319,12 @@ export const verifyProject = async (options: VerifyProjectOptions): Promise<{ re
   const selected: string[] = []
   if (options.jsx?.files) selected.push(...options.jsx.files)
   else if (existsSync(dir)) {
-    const found: string[] = []
-    collectTsFiles(dir, dir, found)
-    selected.push(...found.map((path) => relative(dir, path).replaceAll("\\", "/")))
+    const scan = scanProjectFiles(dir, { includeTests: true, ...(options.signal ? { signal: options.signal } : {}) })
+    selected.push(...scan.files.filter((file) => TS_PARSE_EXT_RE.test(file)))
+    if (scan.exclusions.readFailures.size > 0) {
+      inconclusive = true
+      findings.push(...scanFailures(scan.exclusions))
+    }
   }
   const machines = new Set<string>()
   for (const file of options.machines ?? []) {

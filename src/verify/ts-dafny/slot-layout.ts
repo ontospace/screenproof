@@ -4,18 +4,16 @@ import type { IrExpr, IrType, IrTypeDecl } from "./types"
 
 type Option = Extract<IrType, { kind: "option" }>
 
-/** A sparse primitive array needs a presence bit independent of its value
+/** A sparse array needs a presence bit independent of its value
  * if the element type admits undefined. The outer None is a hole. An own
  * undefined property is Some(None), and an own null is Some(Null). */
-export const arraySlotType = (elem: IrType, decls?: ReadonlyMap<string, IrTypeDecl>): IrType => {
+export const arraySlotType = (elem: IrType, decls?: ReadonlyMap<string, IrTypeDecl>, materialize = false): IrType => {
   const value = resolveTypeAlias(elem, decls)
   if (value.kind === "option") {
-    const inner = resolveTypeAlias(value.inner, decls)
-    if (inner.kind === "prim" || inner.kind === "literal") return { kind: "option", inner: value, holeOnly: true }
-    // Reference-valued arrays also carry an identity shadow. Do not
-    // equate None with a hole when that shadow lacks the presence bit.
-    return allowUndefined(value, decls)
+    if (materialize && value.absence === "null") return { kind: "option", inner: allowUndefined(value, decls), holeOnly: true, inputDefined: true }
+    return { kind: "option", inner: value, holeOnly: true }
   }
+  if (materialize) return { kind: "option", inner: allowUndefined(elem, decls), holeOnly: true, inputDefined: true }
   return { kind: "option", inner: elem, holeOnly: true }
 }
 

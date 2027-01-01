@@ -26,6 +26,7 @@ import {
 } from "./reference-shapes"
 import type { IrExpr, IrType } from "./types"
 import { unresolvedSetSpread } from "./reference-spreads"
+import { referenceSearchArguments, slotSource } from "./reference-slot-search"
 
 export interface Scope {
   readonly refs: ReadonlyMap<string, Snapshot>
@@ -134,9 +135,13 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
 
   const collectionSearch = (expr: Extract<IrExpr, { kind: "call" }>, scope: Scope, spec: boolean): IrExpr | undefined => {
     if (expr.args.length < 2 || !referenceSearch.has(expr.name)) return undefined
-    const receiver = expr.args[0]!
+    const receiver = slotSource(expr.args[0]!)
     const receiverShape = shapeFor(receiver, scope)
     const edge = receiverShape?.form.kind === "array" ? receiverShape.form.edge : undefined
+    if (!edge && receiverShape?.form.kind === "array" && maybeUnmodeled(receiverShape.form.elem)) {
+      hooks.observe()
+      fail("Array search needs an identity shadow for reference-valued slots.")
+    }
     if (!receiverShape || !edge) return undefined
     hooks.observe()
     const shadow = meta(receiver, receiverShape, scope, spec)
@@ -148,14 +153,9 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
       return undefined
     }
     const items = slotOf(receiverShape, shadow, edge.slot)
-    const ids: IrExpr = edge.shape.slots.length
-      ? (() => {
-          const name = hooks.fresh()
-          const i = variable(name)
-          return { kind: "seqInit", len: length(items), name, guard: inBounds(items, i), body: tagOf(edge.shape, index(items, i)), elemType: intType }
-        })()
-      : items
-    return { ...expr, args: [ids, search.kind === "null" ? needle : tagOf(searchShape, needle), ...expr.args.slice(2).map((arg) => read(arg, scope, spec))] }
+    const tag = search.kind === "null" ? needle : tagOf(searchShape, needle)
+    const args = referenceSearchArguments(expr.name, edge.shape, items, tag, () => read(receiver, scope, spec), hooks.fresh)
+    return { ...expr, args: [...args, ...expr.args.slice(2).map((arg) => read(arg, scope, spec))] }
   }
 
   const own = (expr: IrExpr, scope: Scope, spec: boolean): Snapshot | undefined => {
@@ -204,6 +204,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
       const base = from(expr.args[0]!)
       return base ? call(expr.name, base, ...expr.args.slice(1).map((arg) => read(arg, scope, spec))) : undefined
     }
+    if (expr.kind === "call" && expr.name === "SpWrapSlots" && expr.args[0]) return from(slotSource(expr.args[0]))
     return isAllocated(expr, scope) ? undefined : source(expr)
   }
 
@@ -277,7 +278,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
         return edge ? slotOf(from.shape, from.metadata, edge.slot) : undefined
       }
       case "call": {
-        if (expr.name === "Some" && expr.args.length === 1) return meta(expr.args[0]!, expected, scope, spec)
+        if ((expr.name === "Some" || expr.name === "SpReadSlot") && expr.args.length === 1) return meta(expr.args[0]!, expected, scope, spec)
         if (expr.name === "OptionGetOr" && expr.args.length === 2) {
           const first = own(expr.args[0]!, scope, spec)
           const fallback = meta(expr.args[1]!, expected, scope, spec)
@@ -285,7 +286,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
           return choose(variant(first.value, "Some"), first.metadata, fallback)
         }
         if ((expr.name === "SeqAt" || expr.name === "SeqAtOption") && expr.args.length === 2 && expected.option) {
-          const first = own(expr.args[0]!, scope, spec)
+          const first = own(slotSource(expr.args[0]!), scope, spec)
           const idx = read(expr.args[1]!, scope, spec)
           if (!first || first.shape.form.kind !== "array" || !first.shape.form.edge || first.shape.option) return undefined
           const edge = first.shape.form.edge

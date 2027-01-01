@@ -7,19 +7,22 @@ type Evaluate = (e: IrExpr, scope: Scope) => Value
 type Quant = Extract<IrExpr, { kind: "quant" }>
 type Point = { column: number; offset: number }
 
-const inBinderDomain = (value: Value, type: IrType | undefined): boolean => {
+const inBinderDomain = (value: Value, type: IrType | undefined, element: boolean): boolean => {
   if (type?.kind === "literal") return value === type.value
   if (type && type.kind !== "prim") return noReplay()
   if (type?.runtime === "bigint") return typeof value === "bigint"
   if (type?.name === "string") return typeof value === "string"
   if (type?.name === "bool") return typeof value === "boolean"
+  // Type refinements bind real collection keys, including NaN and fractions.
+  // A user-written int quantifier still ranges over mathematical integers.
+  if (element && type?.name === "int" && !type.mathematical) return typeof value === "number"
   if (type?.name === "real" || type?.name === "unit") return noReplay()
   if (typeof value !== "number" || !Number.isInteger(value)) return false
   if (!Number.isSafeInteger(value)) return noReplay()
   return type?.name !== "nat" || value >= 0
 }
 
-const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, body: IrExpr, scope: Scope, evaluate: Evaluate, all: boolean): boolean => {
+const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, body: IrExpr, scope: Scope, evaluate: Evaluate, all: boolean, element: boolean): boolean => {
   if (!guard) return noReplay()
   const domains: Extract<IrExpr, { kind: "binop" }>[] = []
   const search = (e: IrExpr): void => {
@@ -30,7 +33,8 @@ const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, b
     } else if (e.op === "in") domains.push(e)
   }
   search(guard)
-  const passiveProjection = (e: IrExpr): boolean => e.kind === "var" || (e.kind === "field" && passiveProjection(e.target)) || (e.kind === "old" && passiveProjection(e.expr))
+  const passiveProjection = (e: IrExpr): boolean =>
+    e.kind === "var" || e.kind === "result" || (e.kind === "field" && passiveProjection(e.target)) || (e.kind === "old" && passiveProjection(e.expr))
   const range = (name: string, env: Scope): Iterable<Value> => {
     for (const domain of domains) {
       if (domain.left.kind !== "var" || domain.left.name !== name || !passiveProjection(domain.right)) continue
@@ -49,7 +53,7 @@ const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, b
     if (!binding) return truth(evaluate(body, env))
     const values = binding.type?.kind === "prim" && binding.type.name === "bool" ? [false, true] : range(binding.name, env)
     for (const value of values) {
-      if (inBinderDomain(value, binding.type) && visit(i + 1, new Map(env).set(binding.name, value)) !== all) return !all
+      if (inBinderDomain(value, binding.type, element) && visit(i + 1, new Map(env).set(binding.name, value)) !== all) return !all
     }
     return all
   }
@@ -72,8 +76,9 @@ export const replayQuantifier = (e: Quant, scope: Scope, evaluate: Evaluate): bo
   const outer = new Map(scope)
   if (new Set(variables.map((variable) => variable.name)).size !== variables.length) return noReplay()
   for (const variable of variables) outer.delete(variable.name)
-  if (variables.some(({ type }) => type && (type.kind !== "prim" || !["int", "nat"].includes(type.name)))) {
-    return replayFiniteKeys(variables, guard, body, outer, evaluate, all)
+  const keyRefinement = !!e.elementRefinement && guard?.kind === "binop" && guard.op === "in"
+  if (keyRefinement || variables.some(({ type }) => type && (type.kind !== "prim" || type.runtime === "bigint" || !["int", "nat"].includes(type.name)))) {
+    return replayFiniteKeys(variables, guard, body, outer, evaluate, all, keyRefinement)
   }
   const columns = new Map<string, number>()
   const dbm = createInitialDbm(variables.length)

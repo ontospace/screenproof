@@ -1,9 +1,11 @@
 // Lowers TypeScript functions, statements, loops, and mixed-IO modules to Dafny IR.
 import { lineOf, type TsModule, type TsSourceFile } from "./../ast-utils"
 import { extractPureReturn } from "./fp-control"
+import { specializeLiteralFlatMaps, type FlatMapProjection } from "./literal-flat-map"
 import type { ImportBindings } from "./cross-module"
 import { createModuleContext } from "./module-context"
 import { constantIntegerBounds } from "./module-constants"
+import { observationSite, observationParam, bindObservation } from "./lower-observation"
 import { extractPureBodyExpr } from "./lower-control"
 import { lowerStmt } from "./lower-statement"
 import { lowerTsExpr, parseContractExpr, type ExprLowerCtx } from "./lower-expr"
@@ -13,7 +15,8 @@ import { recursiveTypeBoundaries } from "./lower-recursive-types"
 import { collectLiteralUnionRequires, lowerObjectBindingInit, modelTypeRefinements, resolveRecordFieldType } from "./lower-stmt-decls"
 import { collectExprsFromStmts, arrayElementReads, detectAliasedMutation, detectFloatIntSoundnessIssues, detectParamMutation, substExprDeep } from "./lower-soundness"
 import { allReturnsAreIntMath, createLocalAllocator, detectImperativeFeatures, detectMixedIo, hasAsyncModifier, moduleNameFromPath } from "./lower-stmt-helpers"
-import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, UNKNOWN_TYPE, allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
+import { defaultParameter, inertDefaultBindings } from "./parameter-defaults"
+import { allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
 import { projectUtf16Value } from "./lower-utf16"
 import { lowerReferenceCalls } from "./reference-call-graph"
 import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
@@ -21,24 +24,18 @@ import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBounda
 import { numericDomain } from "./numeric-domain"
 import { createUtf16IndexCertification } from "./utf16-integers"
 
-// An unannotated literal default widens to its primitive type. The body
-// runs on the effective value, whether supplied by the caller or by the
-// default. Calls still need to account for omitted arguments separately.
-const defaultParameter = (ts: TsModule, p: import("typescript").ParameterDeclaration): IrType => {
-  const init = p.initializer
-  if (!init || !ts.isIdentifier(p.name)) return UNKNOWN_TYPE
-  if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) return PRIM_BOOL
-  if (ts.isStringLiteralLike(init)) return PRIM_STRING
-  if (ts.isNumericLiteral(init)) return PRIM_INT
-  if (ts.isBigIntLiteral(init)) return PRIM_BIGINT
-  return UNKNOWN_TYPE
-}
-
 const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
-export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: readonly TsSourceFile[] = [], bindings?: ImportBindings, slotValues = false): IrModule => {
-  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues)
+export const lowerTsModule = (
+  ts: TsModule,
+  main: TsSourceFile,
+  extraFiles: readonly TsSourceFile[] = [],
+  bindings?: ImportBindings,
+  slotValues = false,
+  materializeSlots = false
+): IrModule => {
+  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues, materializeSlots)
   const { env, intrinsics, consts, constTypes, constNames, fnReturnTypes, root } = moduleContext
   const constantBounds = constantIntegerBounds(consts)
   const stringIndexBindings = (bindings: Iterable<readonly [string, IrType]>, result: IrType): ReadonlySet<string> => {
@@ -84,6 +81,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
 
   const functions: IrFunction[] = []
   const sourceFunctions = new Map<string, IrFunction>()
+  const flatMaps = new WeakMap<IrExpr, FlatMapProjection>()
   const referenceContexts = new Map<string, ExprLowerCtx>()
 
   for (const { scope, entry, dafnyName } of moduleContext.work) {
@@ -153,6 +151,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
     const rawParamNames = new Set<string>()
     const allocLocal = createLocalAllocator()
     const destructuredSpecs: { readonly paramName: string; readonly paramType: IrType; readonly pattern: import("typescript").ObjectBindingPattern }[] = []
+    const observation = contractDirs.length && contractDirs.every((d) => d.kind === "ensures") ? observationSite(ts, fn) : undefined
     const params: IrParam[] = fn.parameters.map((p) => {
       const rawName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
       rawParamNames.add(rawName)
@@ -162,7 +161,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
         destructuredMap.set(rawName, { kind: "var", name: pName })
       }
       const baseType = p.type ? lowerTypeNode(ts, p.type, env, fnReal && p.type.kind === ts.SyntaxKind.NumberKeyword) : defaultParameter(ts, p)
-      const finalType = resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true)
+      const finalType = observationParam(ts, p, resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true), observation, env)
       if (ts.isObjectBindingPattern(p.name)) {
         destructuredSpecs.push({ paramName: pName, paramType: finalType, pattern: p.name })
       }
@@ -194,6 +193,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
     const referenceMutationSites = new Set<number>()
     const implicitReads = new Set<IrType>()
     const exprCtx: ExprLowerCtx = {
+      ...(observation?.bound ? { observation } : {}),
       readArraySlot: (type) => implicitReads.add(type),
       ts,
       filePath: sf.fileName,
@@ -215,6 +215,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
       typeEnv: env,
       fnReturnTypes,
       helperReturnTypes: new Map(),
+      flatMaps,
       expectedType: returnType,
       resultType: returnType,
       variableTypeHint: annotations.variable,
@@ -267,7 +268,9 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
     const ensDirs = contractDirs.filter((d) => d.kind === "ensures")
     const ensExprCtx: ExprLowerCtx =
       !rawParamNames.has("result") && !destructuredMap.has("result") && !constNames.has("result") && !knownFns.has("result") ? { ...exprCtx, allowBareResult: true } : exprCtx
-    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen), ...ensDirs.map((d) => substExpr(parseContractExpr(d.expr, ensExprCtx)))]
+    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen)]
+    const lowerEnsures = (rewrite: (e: IrExpr) => IrExpr) => enss.push(...ensDirs.map((d) => rewrite(parseContractExpr(d.expr, ensExprCtx))))
+    if (!observation?.bound) lowerEnsures(substExpr)
     const ensuresText = ensDirs.map((d) => d.expr)
     const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))
 
@@ -290,6 +293,7 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
       ? lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
       : [{ kind: "return", value: projectUtf16Value(lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
     const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
+    if (observation?.bound) lowerEnsures(bindObservation(bodyExprCtx, body, substExpr))
     const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
 
     utf16StringBindings.set(dafnyName, stringIndexBindings(irVarTypes, returnType))
@@ -360,13 +364,14 @@ export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: read
       filePath: sf.fileName,
       hasContracts: ownsContract && (contractDirs.length > 0 || proofBody || directives.some((d) => d.kind === "verify")),
       ...(explicitReal ? { explicitReal: true } : {}),
-      ...(fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
+      ...(!observation?.bound && inertDefaultBindings(ts, fn, params, moduleContext.resolveValue, consts) ? { inertDefaultBindings: true as const } : {}),
+      ...(observation?.bound || fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
     }
     sourceFunctions.set(dafnyName, semantics)
     referenceContexts.set(dafnyName, exprCtx)
-    functions.push(semantics)
+    functions.push(specializeLiteralFlatMaps(semantics, flatMaps))
   }
 
   findings.push(...rootParsed.getUnreadFindings(main.fileName))

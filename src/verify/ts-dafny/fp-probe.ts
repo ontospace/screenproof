@@ -249,7 +249,7 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
   if (limits.stop()) return inconclusive(fn, limits.reason())
   const query = makeQuery(opts, limits)
   const root = mod.sourceFunctions?.get(fn.dafnyName) ?? fn
-  if (root.unresolvedCallParameters) return inconclusive(fn, "default or rest parameters need a JavaScript parameter binding model.")
+  if (root.unresolvedCallParameters && !root.inertDefaultBindings) return inconclusive(fn, "default or rest parameters need a JavaScript parameter binding model.")
   if (root.ensures.length === 0 && !hasBodyContract(root.body)) return inconclusive(fn, "no result, assertion, or loop contract was supplied.")
   const program = new FpProgram(root, mod)
   const evidence: QueryEvidence[] = []

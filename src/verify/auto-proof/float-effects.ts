@@ -1,4 +1,5 @@
 import { namespaceExportValues } from "./float-class-exports"
+import { invalidateShared } from "./float-reentry"
 import { capturedCells, classRefGraph } from "./float-class-graph"
 import { value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { TRUE } from "./float-terms"
@@ -53,7 +54,7 @@ const captureGraph = (m: FloatModel, s: FlowState, roots: Value[]) => {
   return { reachable, written: plan?.writes }
 }
 
-export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly: boolean): void => {
+export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly: boolean, reentrant = true): void => {
   s.effects++
   s.heap.invalidateObservations()
   const roots = [...callbacks]
@@ -100,4 +101,5 @@ export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callb
     }
   }
   if (escaped) s.escapedRefs = escaped
+  if (reentrant) invalidateShared(m, s)
 }

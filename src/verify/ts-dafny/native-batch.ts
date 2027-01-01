@@ -60,6 +60,7 @@ const proveReferenceWitness = async (mod: IrModule, fn: IrFunction, opts: TsDafn
     fileName: `${mod.name}_witness.dfy`,
     timeoutMs: Math.min(opts.timeoutMs ?? 6_000, 6_000),
     ruleId: "ts-dafny/reference-feasibility",
+    allowWarnings: true,
     utf16: /["]|\bstring\b/.test(dfySource),
     backend: opts.backend ?? "auto",
     ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),
@@ -106,7 +107,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     return incompleteBatch(finding, "")
   }
 
-  const numberOptions = mod.orderedNumbers ? { arithmeticSolver: 6 as const } : {}
+  const numberOptions = { allowWarnings: true, ...(mod.orderedNumbers ? { arithmeticSolver: 6 as const } : {}) }
   const utf16 = /["]|\bstring\b/.test(activeEmitted.dfySource)
   if (!opts.skipVacuityCheck) {
     const vac = checkDafnyVacuity(activeEmitted.dfySource)

@@ -43,6 +43,11 @@ export const textObjectUnion = (types: readonly IrType[], env: TypeEnv): IrType 
 const predicate = (name: string, params: string, body: string) => ({ deps: ["Option"], code: `predicate ${name}(${params}) { ${body} }` })
 const pair = "x: Option<SpJsPayload>, y: Option<SpJsPayload>"
 export const JS_VALUE_PRELUDE = {
+  SpInvokedAnswer: { deps: ["Option"], code: "predicate SpInvokedAnswer(reply:bool, key:Option<string>) requires key.Some? {reply}" },
+  SpObservedAnswer: {
+    deps: ["Option"],
+    code: "predicate SpObservedAnswer(reply:bool, reached:bool, actual:Option<string>, requested:Option<string>) requires reached && actual.Some? && actual == requested {reply}",
+  },
   SpJsSameValue: predicate("SpJsSameValue", pair, "x == y"),
   SpJsStrictEqual: predicate(
     "SpJsStrictEqual",

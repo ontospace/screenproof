@@ -364,7 +364,7 @@ const strPredCallClause = (
   arg0: import("typescript").Expression | undefined,
   neg: boolean
 ): readonly [string, string] | undefined => {
-  const mk = STR_PRED_FNS[method]
+  const mk = Object.hasOwn(STR_PRED_FNS, method) ? STR_PRED_FNS[method] : undefined
   return mk !== undefined && isStrLitNode(ts, arg0) ? [getExprKeyText(ts, sf, recv), wrapNeg(mk(escapeSmtString(arg0.text)), neg)] : undefined
 }
 const callSmtClause = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").CallExpression, neg: boolean): readonly [string, string] | undefined => {

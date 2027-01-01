@@ -1,4 +1,6 @@
 import { applyFunction, type Callable } from "./float-functions"
+import { invalidateShared, schedules } from "./float-reentry"
+import { opaqueEffects } from "./float-effects"
 // The microtask queue is part of the symbolic store. Subscribing to a pending
 // promise does not enqueue a job until settlement. Subscribing to a settled
 // promise always queues, even when the handler is missing.
@@ -67,6 +69,18 @@ const thenable = (s: FlowState, v: Value) => {
   if (!obj || obj.getters?.has("then") || obj.openFields || obj.computed?.length) return true
   if (obj.fields.has("then")) return ["fn", "opaque", "known-object"].includes(obj.fields.get("then")!.kind)
   return obj.kind === "record" && obj.external && (!obj.type || !!obj.type.getProperty("then"))
+}
+
+// Awaiting an already evaluated, non-thenable module still yields to
+// queued jobs. If a job enqueues more work while the host resolves the
+// import, the resulting ordering is outside this single replay schedule.
+export const awaitNamespace = (host: ExprHost, s: FlowState, ns: Value, call: CallNode, frame?: Frame): ExprFlow[] => {
+  const id = make(host.model, s)
+  settle(s, id, fulfill(ns))
+  return suspend(host, s, asValue(id), call, frame).map((p) => {
+    if (queue(p.state).tasks.length) p.state.gaps.add("nested jobs race the dynamic import continuation")
+    return p
+  })
 }
 
 // Resolving with another native promise adopts its eventual outcome in an
@@ -198,7 +212,7 @@ const processJob = (host: ExprHost, s: FlowState, task: Job, frame?: Frame): Flo
 
 // Stop at the continuation job. Jobs enqueued by earlier handlers can remain
 // pending across this await, and run only after the next suspension.
-const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false): ExprFlow[] => {
+const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false, arbitrary = false): ExprFlow[] => {
   const m = host.model
   const todo = [s],
     exits: ExprFlow[] = []
@@ -213,6 +227,10 @@ const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false): E
       continue
     }
     current.jobs = { ...q, tasks: q.tasks.slice(1) }
+    if (arbitrary) {
+      invalidateShared(m, current)
+      current.concrete = false
+    }
     if (task.op.kind === "resume") {
       exits.push({ state: current, value: task.result.item, ...(task.result.rejected ? { thrown: true as const } : {}) })
     } else todo.push(...processJob(host, current, task, frame))
@@ -220,7 +238,7 @@ const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false): E
   return exits
 }
 export const finishJobs = (host: ExprHost, s: FlowState) => {
-  if (s.jobs?.tasks.length) drain(host, s, undefined, true)
+  if (s.jobs?.tasks.length) drain(host, s, undefined, true, !host.model.replayingInput && !!host.model.sharedBindings.size)
 }
 
 export const suspend = (host: ExprHost, s: FlowState, v: Value, call: CallNode, frame?: Frame): ExprFlow[] => {
@@ -228,19 +246,22 @@ export const suspend = (host: ExprHost, s: FlowState, v: Value, call: CallNode, 
   const local = v.kind === "promise" || !!ownThen(s, v)
   if (local) register(s, adopt(m, s, v, call), { kind: "resume" })
   else schedule(s, { kind: "resume" }, fulfill(v))
-  return drain(host, s, frame).flatMap((p) => {
-    const st = p.state
-    m.opaqueEffects(st, "await", [], true)
-    if (local || !thenable(st, v)) return [p]
-    const next = m.unknown("suspension value")
-    if (st.jobs?.tasks.length) st.gaps.add("external suspension may reorder pending reactions")
-    return st.catchDepth
-      ? [
-          { state: st, value: next },
-          { state: cloneFlow(st), value: m.unknown("rejection"), thrown: true as const },
-        ]
-      : [{ state: st, value: next }]
-  })
+  return schedules(host, s, call, frame, local || !thenable(s, v))
+    .flatMap(({ state, arbitrary }) => drain(host, state, frame, false, arbitrary))
+    .flatMap((p) => {
+      const st = p.state
+      if (!m.replayingInput) opaqueEffects(m, st, "await", [], true, false, false)
+      else if (!local && thenable(st, v)) m.opaqueEffects(st, "external suspension", [], false)
+      if (local || !thenable(st, v)) return [p]
+      const next = m.unknown("suspension value")
+      if (st.jobs?.tasks.length) st.gaps.add("external suspension may reorder pending reactions")
+      return st.catchDepth
+        ? [
+            { state: st, value: next },
+            { state: cloneFlow(st), value: m.unknown("rejection"), thrown: true as const },
+          ]
+        : [{ state: st, value: next }]
+    })
 }
 
 const suspends = new WeakMap<import("./float-model").Fn, boolean>()

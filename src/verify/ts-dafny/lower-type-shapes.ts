@@ -29,7 +29,7 @@ export const typeKey = (type: IrType): string => {
     case "literal":
       return JSON.stringify([type.kind, type.value])
     case "unknown":
-      return "unknown"
+      return type.observation ?? "unknown"
   }
 }
 

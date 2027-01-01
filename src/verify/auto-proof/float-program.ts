@@ -1,4 +1,5 @@
 import { entryPlan } from "./float-entries"
+import { moduleWrites } from "./float-reentry"
 import { parameters } from "./float-functions"
 import { externallyMutableBindings, rootArguments } from "./float-root-inputs"
 import { finishJobs, settledPromise, hasSuspension } from "./float-promises"
@@ -76,6 +77,7 @@ const lowerGraph = (
   const { ts } = m
   const { roots, all, symbolGlobal } = functionsIn(m, allFiles)
   const groups = callGraph(m, all)
+  moduleWrites(m, allFiles)
   const groupOf = new Map(groups.flatMap((g) => g.functions.map((f) => [f, g] as const)))
   const plan = entryPlan(m, files, roots, groupOf)
   for (const fn of replay ? all : plan.privateCalls.keys()) m.directHelpers.add(fn)
@@ -248,7 +250,8 @@ const lowerGraph = (
     const body = fn.body
     const exits = states.flatMap((st): Flow[] => {
       if (st.thrown) return [{ state: st.state, completion: "throw", value: st.value }]
-      if (ts.isConstructorDeclaration(fn)) classParameterProperties(m, st.state, fn, ownReceiver)
+      if (ts.isConstructorDeclaration(fn) && !(ownReceiver?.kind === "ref" && st.state.heap.get(ownReceiver.id)?.classObject?.definition.errorInit))
+        classParameterProperties(m, st.state, fn, ownReceiver)
       if (ts.isBlock(body)) return runStatements(host, body.statements, st.state, frame)
       return evaluate(host, body, st.state, frame).map((p) => ({ state: p.state, completion: p.thrown ? "throw" : "return", value: p.value }))
     })
@@ -295,6 +298,7 @@ const lowerGraph = (
   if (replay) {
     // One explicit input trace starts from the real startup store. Its finite
     // observations never participate in universal proof discharge.
+    m.replayStarted = true
     for (const s of modules) {
       if (opts.signal?.aborted) break
       m.steps = m.loopCount = 0

@@ -1,12 +1,15 @@
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
 import { parameterValues } from "./float-arguments"
 import { parameters } from "./float-functions"
+import { primitiveChoices } from "./float-domains"
+import { liveBuiltin } from "./float-primitives"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { constOf } from "./float-terms"
 import { symbolReceiver } from "./float-symbols"
 
 export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): { state: FlowState; args: Value[] }[] => {
   let entries: { state: FlowState; args: Value[] }[] = [{ state: entry, args: [] }]
+  const alternatives: { index: number; label: string; choices: NonNullable<ReturnType<typeof primitiveChoices>> }[] = []
   for (const [i, p] of parameters(m.ts, fn).entries()) {
     if (i < head.length && !p.dotDotDotToken) {
       for (const row of entries) row.args.push(head[i]!)
@@ -16,6 +19,8 @@ export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: rea
     const own = m.ts.isClassLike(fn.parent) ? (fn.parent.name?.text ?? "class") : undefined
     const method = m.ts.isConstructorDeclaration(fn) ? "constructor" : (fn.name?.getText() ?? "method")
     const label = own === undefined ? p.name.getText() : `${own}.${method}.${p.name.getText()}`
+    const choices = !p.dotDotDotToken && primitiveChoices(m, t, !!p.initializer || !!p.questionToken)
+    if (choices) alternatives.push({ index: i, label, choices })
     entries = entries.flatMap(({ state, args }) => {
       const distinct = cloneFlow(state)
       let next = m.fromAnnotation(distinct, t, p.type, label, true, p.questionToken !== undefined)
@@ -61,6 +66,12 @@ export const rootArguments = (m: FloatModel, fn: Fn, entry: FlowState, head: rea
       break
     }
   }
+  // Preserve all legal aliasings first. If a further primitive split
+  // does not fit, retain the original conservative union abstraction.
+  for (const { index, label, choices } of alternatives) {
+    if (entries.length * choices.count > m.pathLimit) continue
+    entries = entries.flatMap(({ state, args }) => choices.split(state, label).map(({ state: next, item }) => ({ state: next, args: args.with(index, item) })))
+  }
   return entries
 }
 
@@ -85,7 +96,11 @@ export const externallyMutableBindings = (m: FloatModel, functions: readonly Fn[
     if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
       const callee = unwrapExpr(ts, n.expression)
       const isConsole = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "console"
-      if (!isConsole) {
+      const readKeys =
+        ts.isPropertyAccessExpression(callee) &&
+        ((liveBuiltin(m, callee.expression, "Object") && ["keys", "getOwnPropertyNames", "getOwnPropertySymbols"].includes(callee.name.text)) ||
+          (liveBuiltin(m, callee.expression, "Reflect") && callee.name.text === "ownKeys"))
+      if (!isConsole && !readKeys) {
         for (const arg of n.arguments ?? []) note(arg)
         if (ts.isPropertyAccessExpression(callee) && !/^(?:slice|at|indexOf|lastIndexOf|has|get|join|includes|keys|values|entries)$/.test(callee.name.text)) {
           const id = refOf(callee.expression)

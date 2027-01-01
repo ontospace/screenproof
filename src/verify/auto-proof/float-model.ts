@@ -311,6 +311,7 @@ export class FloatModel {
   readonly runtimeInputs = new WeakSet<Value>()
   readonly runtimeCheck: boolean
   replayingInput = false
+  replayStarted = false
   readonly incompleteSites = new WeakSet<TsNode>()
   readonly classGaps = new Map<import("typescript").ClassLikeDeclaration, string>()
   readonly entered = new WeakSet<TsNode>()
@@ -323,6 +324,7 @@ export class FloatModel {
   readonly enclosing = new Map<Fn, Fn>()
   readonly callEdges = new Map<Fn, Set<Fn>>()
   readonly writes = new Map<Fn, ReadonlySet<string>>()
+  readonly sharedBindings = new Set<string>()
   readonly ambient = new WeakMap<Value, Term>()
   readonly moduleCells = new Map<string, Value>()
   nextPromise = 0

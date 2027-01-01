@@ -47,6 +47,7 @@ const summarizeMissing = (host: ExprHost, n: TsNode, s: FlowState, reason: strin
       s,
       {
         node: ts.isIfStatement(n) ? n.expression : n,
+        ...(ts.isIfStatement(n) ? { branchGuard: true as const } : {}),
         code,
         property: n.getText(),
         message: reason,

@@ -1,6 +1,7 @@
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { resolveTypeAlias } from "./lower-type-aliases"
+import { typeKey } from "./lower-type-shapes"
 import { PRIM_STRING } from "./lower-types"
 import { hasSlotPayload, readSlots } from "./slot-layout"
 import { evaluateSourceOnce, observeOption } from "./source-evaluation"
@@ -43,8 +44,9 @@ export const splitString = (receiver: IrExpr, separator: IrExpr | undefined, ctx
   return hasSlotPayload(expected.elem) ? asOptions(lifted, expected.elem.inner, ctx) : lifted
 }
 
-const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLowerCtx, visited: ReadonlySet<IrType>): IrExpr | undefined => {
-  if (visited.has(elem)) return
+const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLowerCtx, visited: ReadonlySet<string>): IrExpr | undefined => {
+  const keyType = typeKey(elem)
+  if (visited.has(keyType)) return
   ctx.readArraySlot?.(elem)
   const items = readSlots(receiver, elem, ctx)
   const payload = elem.kind === "option" ? resolveTypeAlias(elem.inner, ctx.typeDecls) : elem
@@ -57,7 +59,7 @@ const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLower
     const mapped = evaluateSourceOnce(items, ctx, "spJoinInput", (value) => {
       const slot: IrExpr = { kind: "index", target: value, index: key }
       const nested: IrExpr = elem.kind === "option" ? { kind: "field", target: slot, field: "value", unwrapOption: true } : slot
-      const part = renderItems(nested, resolveTypeAlias(payload.elem, ctx.typeDecls), literal(","), ctx, new Set([...visited, elem]))
+      const part = renderItems(nested, resolveTypeAlias(payload.elem, ctx.typeDecls), literal(","), ctx, new Set([...visited, keyType]))
       if (!part) {
         supported = false
         return value

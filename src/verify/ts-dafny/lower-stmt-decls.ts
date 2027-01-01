@@ -48,7 +48,7 @@ export const lowerObjectBindingInit = (
 
 /** Derive the input refinements from the same types used to lower the body. */
 export const collectLiteralUnionRequires = (params: readonly import("./types").IrParam[], env: TypeEnv, fresh: (prefix: string) => string): IrExpr[] =>
-  params.flatMap((param) => modelTypeRefinements({ kind: "var", name: param.name }, param.type, env, fresh))
+  params.flatMap((param) => modelTypeRefinements({ kind: "var", name: param.name }, param.type, env, fresh, new Set(), true))
 
 /** Advance block expression context with local renamings and inferred types from a variable statement. */
 export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").VariableStatement, lowered: readonly IrStmt[], curCtx: ExprLowerCtx, env: TypeEnv): ExprLowerCtx => {

@@ -1,3 +1,4 @@
+import { recoverAnalysis } from "./analysis-isolation"
 import type { RuleContext, ProjectSnapshot, ScreenproofPlugin, ScreenproofRule } from "./types"
 import { checkAnalysisEvidence, compilerAnalysis, isCompilerAnalysis } from "./analysis-evidence"
 import { receiptCursor, scopedClaims, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem } from "../receipt"
@@ -159,18 +160,20 @@ export const runAnalyses = async (rules: readonly ScreenproofRule[], input: Anal
       const raw = await analysis.run({ ...input, enabledRuleIds: new Set(enabledRuleIds) })
       report = isCompilerAnalysis(analysis) ? raw : checkAnalysisEvidence(raw, enabledRuleIds, start)
     } catch (error) {
-      if (!input.signal?.aborted) throw error
-      reports.push({
-        ...emptyAnalysis(),
-        findings: [...enabledRuleIds].map((code) => ({
-          code,
-          location: input.project.rootDir,
-          severity: "inconclusive",
-          level: "unverified",
-          message: "Analysis cancelled during verification.",
-        })),
-      })
-      break
+      if (input.signal?.aborted) {
+        reports.push({
+          ...emptyAnalysis(),
+          findings: [...enabledRuleIds].map((code) => ({
+            code,
+            location: input.project.rootDir,
+            severity: "inconclusive",
+            level: "unverified",
+            message: "Analysis cancelled during verification.",
+          })),
+        })
+        break
+      }
+      report = mergeAnalyses(await recoverAnalysis(analysis, { ...input, enabledRuleIds }, error, isCompilerAnalysis(analysis)))
     }
     const findings = report.findings.filter((f) => enabledRuleIds.has(f.code))
     const blocked = new Set(findings.map((f) => f.code))

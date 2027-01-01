@@ -6,6 +6,7 @@ import { collectFreeVars, inferSeqElemType, isSafeFilterBody } from "./lower-exp
 import { inferExprType } from "./lower-expr-types"
 import { substExprDeep } from "./lower-soundness"
 import { allowUndefined, irTypeToClass, resolveTypeAlias } from "./lower-types"
+import { arraySlotType, hasSlotPayload, readSlot } from "./slot-layout"
 import { liftReferenceOption } from "./reference-targets"
 import { lowerJsCondition } from "./lower-js-condition"
 import { referenceDefinedness } from "./reference-definedness"
@@ -164,7 +165,7 @@ export const lowerFindCall = (node: import("typescript").CallExpression, target:
     body: {
       kind: "ternary",
       cond: { kind: "binop", op: ">=", left: ref, right: { kind: "int", value: 0 } },
-      thenExpr: elem?.kind === "option" ? value : { kind: "call", name: "Some", args: [value] },
+      thenExpr: elem?.kind === "option" ? readSlot(value, elem, ctx) : { kind: "call", name: "Some", args: [value] },
       elseExpr: { kind: "null", isUndefined: true },
     },
   }
@@ -189,7 +190,11 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
   if (!isConcreteType(elemType)) return undefined
 
   const seqType: IrType = { kind: "seq", elem: elemType }
-  const positions: IrType[] = [elemType, { kind: "prim", name: "nat" }, seqType]
+  // find and findIndex perform Get on every index, including holes. The
+  // callback receives undefined for a missing key or an own undefined.
+  // Its third argument still carries the array's true key membership.
+  const payloadType = hasSlotPayload(elemType) ? allowUndefined(elemType.inner, ctx.typeDecls) : elemType
+  const positions: IrType[] = [payloadType, { kind: "prim", name: "nat" }, seqType]
   const trustOut: TrustBoundaryNote[] = []
   const predCtx = makePredCtx(
     ctx,
@@ -214,7 +219,7 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
   const sVar: IrExpr = { kind: "var", name: sName }
   const fVar: IrExpr = { kind: "var", name: fName }
   const instantiate = (index: IrExpr, expr: IrExpr): IrExpr => {
-    const args: IrExpr[] = [{ kind: "index", target: sVar, index }, index, sVar]
+    const args: IrExpr[] = [readSlot({ kind: "index", target: sVar, index }, elemType, ctx), index, sVar]
     return substExprDeep(expr, new Map(names.map((name, i) => [name, args[i]!])))
   }
   // Partial callbacks must be defined only on the prefix actually visited.
@@ -240,6 +245,11 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
   // An extremal instance of the prefix theorem gives the prover a ground
   // term when the predicate is independent of the array's contents. There
   // may then be no array read in the caller to trigger the universal.
+  // A payload read already supplies that trigger, so avoid deriving a
+  // second copy of the predicate at a computed index in that case.
+  const predicateVars = new Set<string>()
+  collectFreeVars(bodyIr, new Set(), predicateVars)
+  const readsPayload = names[0] !== undefined && predicateVars.has(names[0])
   const stop: IrExpr = {
     kind: "ternary",
     cond: { kind: "binop", op: ">=", left: { kind: "result" }, right: { kind: "int", value: 0 } },
@@ -284,7 +294,7 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
         left: { kind: "binop", op: "==", left: { kind: "result" }, right: { kind: "int", value: -1 } },
         right: noMatchesBefore({ kind: "len", target: sVar }),
       },
-      lastMiss,
+      ...(readsPayload ? [] : [lastMiss]),
     ],
     decreases: [{ kind: "binop", op: "-", left: { kind: "len", target: sVar }, right: fVar }],
     body: [],
@@ -351,7 +361,7 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   if (sparse && rawBodyIr.kind !== "seq") return
   const elem = rawBodyType.kind === "seq" ? rawBodyType.elem : rawBodyType
   if (!isConcreteType(elem)) return
-  const outSeqType: IrType = { kind: "seq", elem: sparse ? allowUndefined(elem, ctx.typeDecls) : elem }
+  const outSeqType: IrType = { kind: "seq", elem: sparse ? arraySlotType(elem, ctx.typeDecls, ctx.typeEnv?.materializeSlots) : elem }
   const bodyIr: IrExpr =
     sparse && rawBodyIr.kind === "seq"
       ? { kind: "seq", elems: rawBodyIr.elems.map((x) => liftReferenceOption(x, outSeqType.elem, predCtx)) }
@@ -392,5 +402,9 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   }
   ctx.helperReturnTypes?.set(fnName, outSeqType)
   ctx.registerHelper(helper, build("source"))
-  return { kind: "call", name: fnName, args: [target, ...captured.args] }
+  const call: IrExpr = { kind: "call", name: fnName, args: [target, ...captured.args] }
+  if (!sparse && bodyIr.kind === "seq" && (elem.kind === "prim" || elem.kind === "literal")) {
+    ctx.flatMaps?.set(call, { parameter: paramName, outputs: bodyIr.elems })
+  }
+  return call
 }

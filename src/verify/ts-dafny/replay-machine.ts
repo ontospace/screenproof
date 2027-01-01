@@ -147,6 +147,7 @@ export const createReplay = (mod: IrModule) => {
           case "call": {
             const helper = functions.get(e.name)
             const values = e.args.map((arg, i) => (i === 0 && e.sourceMethod ? receiver(val(arg), "." + e.sourceMethod + "()") : val(arg)))
+            if (e.materializeHoles) values[0] = [...array(receiver(values[0], "array iteration"))]
             if (e.ownSlotTest) {
               const [items, key] = values
               receiver(items, "own property lookup")
@@ -199,7 +200,7 @@ export const createReplay = (mod: IrModule) => {
               key = val(e.index),
               value = val(e.value)
             if (base instanceof Map) return new Map(base).set(key, value)
-            const result = [...array(base)]
+            const result = array(base).slice()
             result[boundedLength(numeric(key))] = value
             return result
           }
@@ -279,7 +280,10 @@ export const createReplay = (mod: IrModule) => {
         const value = evalExpr(s.value)
         if (s.mutatesReference === "array-edit") {
           const a = array(base)
-          a.splice(0, a.length, ...array(value))
+          const changed = array(value).slice()
+          a.length = 0
+          a.length = changed.length
+          for (let i = 0; i < changed.length; i++) if (Object.hasOwn(changed, i)) a[i] = changed[i]
         } else if (s.mutatesReference === "record-field") {
           for (const [key, v] of Object.entries(row(value))) Object.defineProperty(row(base), key, { value: v, writable: true, enumerable: true, configurable: true })
         } else if (s.index) {

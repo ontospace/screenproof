@@ -254,6 +254,26 @@ export class FpInputs {
     return result
   }
 
+  /** Propose discarding an unobserved suffix of a model. This can change
+   * the result of a length test. Only an independent replay can accept it. */
+  trimSuffixes(bindings: ReadonlyMap<string, Scalar>): ReadonlyMap<string, Scalar> {
+    const locations = this.concreteLocations(bindings)
+    const needed = new Map<string, number>()
+    for (const { location } of locations.values()) {
+      const last = location.at(-1)
+      if (last?.[0] !== "index" || typeof last[1] !== "number") continue
+      const key = keyFor(location.slice(0, -1), ".length")
+      needed.set(key, Math.max(needed.get(key) ?? 0, last[1] + 1))
+    }
+    let shorter: Map<string, Scalar> | undefined
+    for (const [key, minimum] of needed) {
+      const name = locations.get(key)?.term.text
+      const length = name && bindings.get(name)
+      if (name && typeof length === "number" && minimum < length) (shorter ??= new Map(bindings)).set(name, minimum)
+    }
+    return shorter ?? bindings
+  }
+
   reconstruct(bindings: ReadonlyMap<string, Scalar>): Value[] {
     const slots = this.concreteLocations(bindings)
     const observed = (location: FpLocation, aspect: string): Scalar | undefined => {

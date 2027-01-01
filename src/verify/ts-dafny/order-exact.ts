@@ -23,9 +23,17 @@ const interval = (e: IrExpr, env: Facts): Bounds => {
     const [lo, hi] = interval(e.expr, env)
     return [-hi, -lo]
   }
-  if (e.kind === "binop" && (e.op === "+" || e.op === "-")) {
+  if (e.kind === "binop" && (e.op === "+" || e.op === "-" || e.op === "*")) {
     const [a, b] = interval(e.left, env)
     const [c, d] = interval(e.right, env)
+    if (e.op === "*") {
+      // Both intervals may cross zero. Avoid expanding out-of-range
+      // approximations through repeated squaring. The general rounding
+      // path remains available whenever this estimate is insufficient.
+      if (!exact([a, b]) || !exact([c, d])) return unknown
+      const products = [a * c, a * d, b * c, b * d]
+      return [products.reduce(min), products.reduce(max)]
+    }
     return e.op === "+" ? [a + c, b + d] : [a - d, b - c]
   }
   if (e.kind === "call" && (e.name === "SpExactNumber" || e.name === "SpIntegralNumber") && e.args[0]) {
@@ -52,13 +60,46 @@ const learn = (e: IrExpr, env: Map<string, Bounds>) => {
   if (e.op === ">=" || e.op === ">" || e.op === "==") less(e.right, e.left, e.op === ">" ? 1n : 0n)
 }
 
+// If every predicted magnitude falls in a single binary64 binade, the
+// representable numbers are spaced exactly 2^(exponent-52) apart. Verify
+// membership at the use site before rounding, including on the negative
+// side. A nearest-even tie can round up to the next binade.
+const roundBinade = (n: IrExpr, [lo, hi]: Bounds): IrExpr | undefined => {
+  const negative = hi < 0n
+  const low = negative ? -hi : lo
+  const high = negative ? -lo : hi
+  if (low < exactLimit || high > BigInt(Number.MAX_VALUE) || low > high) return undefined
+  const exponent = BigInt(low.toString(2).length - 1)
+  const step = 1n << (exponent - 52n)
+  const upper = min((step << 53n) - 1n, BigInt(Number.MAX_VALUE))
+  if (high > upper) return undefined
+  const int = (x: bigint): IrExpr => ({ kind: "int", value: Number(x), raw: x.toString() })
+  const sign = (expr: IrExpr): IrExpr => (negative ? { kind: "unop", op: "-", expr } : expr)
+  const name = "spRoundedMagnitude"
+  const magnitude: IrExpr = { kind: "var", name }
+  return {
+    kind: "let",
+    name,
+    value: sign(n),
+    checks: [
+      { kind: "binop", op: "<=", left: int(step << 52n), right: magnitude },
+      { kind: "binop", op: "<=", left: magnitude, right: int(upper) },
+    ],
+    body: sign({ kind: "call", name: "SpNearestEven", args: [magnitude, int(step)] }),
+  }
+}
+
 const translate = (facts: Facts) => {
   const seen = new Map<IrExpr, IrExpr>()
   const map = (expr: IrExpr): IrExpr => {
     const prior = seen.get(expr)
     if (prior) return prior
     const e = mapOperands(expr, map)
-    const out: IrExpr = e.kind === "call" && e.name === "SpIntegralNumber" && e.args[0] && exact(interval(e.args[0], facts)) ? { ...e, name: "SpExactNumber" } : e
+    let out = e
+    if (e.kind === "call" && e.name === "SpIntegralNumber" && e.args[0]) {
+      const range = interval(e.args[0], facts)
+      out = exact(range) ? { ...e, name: "SpExactNumber" } : (roundBinade(e.args[0], range) ?? e)
+    }
     seen.set(expr, out)
     return out
   }
@@ -134,4 +175,14 @@ export const specializeExact = (fn: IrFunction): IrFunction => {
   for (const requirement of fn.requires) learn(requirement, env)
   const map = translate(env)
   return { ...fn, body: block(fn.body, env), ensures: fn.ensures.map(map), decreases: fn.decreases.map(map), ...(fn.bodyExpr ? { bodyExpr: map(fn.bodyExpr) } : {}) }
+}
+
+// Checking a postcondition's arithmetic must use the returned value, not an
+// arbitrary member of the return type. Prove the defining equation first,
+// including the definedness conditions in the body itself. This equation is
+// an additional obligation, never a precondition on the caller.
+export const withResultEquation = (fn: IrFunction): IrFunction => {
+  if (!fn.bodyExpr || fn.isRecursive || fn.isMethod || fn.isExtern || !fn.ensuresText?.length) return fn
+  const equation: IrExpr = { kind: "binop", op: "==", left: { kind: "result" }, right: fn.bodyExpr }
+  return { ...fn, ensures: [equation, ...fn.ensures] }
 }

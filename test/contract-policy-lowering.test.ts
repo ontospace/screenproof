@@ -136,3 +136,59 @@ it("does not claim unknown inputs are never arrays", async () => {
   expect(result.status).toBe("unknown")
   expect(result.verifiedFunctions).not.toContain("list")
 }, 25_000)
+
+it("resolves named predicates on sparse record arrays and rejects a changed callback", async () => {
+  const source = String.raw`
+ interface Slot { value: unknown; pending:boolean }
+ const empty = (entry: Slot):boolean => entry.value === undefined && !entry.pending
+ export const done = (items:readonly Slot[]):boolean=>{
+  //@ ensures \result <==> forall(i, 0 <= i && i < items.length && items[i] !== undefined ==> items[i].value === undefined && !items[i].pending)
+  return items.every(empty)
+ }`
+  await proven(source, "done")
+  await rejected(source.replace("&& !entry.pending", "&& entry.pending"), "done")
+  await proven(source.replaceAll("empty", "gone").replace("items.every(gone)", "items.every(s => gone(s))"), "done")
+}, 70_000)
+
+const observationCase = String.raw`
+interface Replacement { code:string|null; value:unknown }
+interface Input { current:Replacement; source:string; needs:(key:string)=>boolean }
+export const takeover = ({current,source,needs}:Input):boolean=>{
+  //@ ensures current.code === null || current.code === source ==> !\result
+  //@ ensures current.code !== null && current.code !== source ==> (\result <==> !observed(needs,current.code) || current.value !== null)
+  if (current.code === null || current.code === source) return false
+  const ready = current.value !== null
+  return !needs(current.code) || ready
+}`
+
+it("checks the one observed callback answer without assuming a second call would repeat it", async () => {
+  const got = await proven(observationCase, "takeover")
+  expect(got.dfySource).toContain("SpObservedAnswer")
+  await rejected(observationCase.replace("return !needs", "return needs"), "takeover")
+  await proven(observationCase.replaceAll("needs", "query"), "takeover")
+}, 70_000)
+
+it("refuses an observation where the callback was skipped or a different key supplied", async () => {
+  for (const source of [
+    observationCase.replace("current.code !== null && current.code !== source ==>", "current.code !== null ==>"),
+    observationCase.replace("observed(needs,current.code)", "observed(needs,source)"),
+  ]) {
+    const result = await check(source)
+    expect(result.status).toBe("unknown")
+    expect(result.verifiedFunctions).not.toContain("takeover")
+  }
+}, 50_000)
+
+it("rejects repeated calls, writes, escapes and a post-callback mutable read", async () => {
+  for (const expr of [
+    "needs(current.code) && needs(current.code)",
+    "(current.value !== null) || !needs(current.code)",
+    "!needs(current.code) || current.value !== null",
+    "!needs(current.code = source)",
+    "(() => !needs(current.code))()",
+  ]) {
+    const bad = await check(observationCase.replace("!needs(current.code) || ready", expr))
+    expect(bad.status).toBe("unknown")
+    expect(bad.verifiedFunctions).not.toContain("takeover")
+  }
+}, 70_000)

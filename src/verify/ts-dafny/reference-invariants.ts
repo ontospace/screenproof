@@ -12,13 +12,14 @@ import {
   item,
   length,
   nullId,
+  presentReference,
   presentValue,
   sameView,
   slotOf,
   tagOf,
   undefinedId,
+  undefinedReference,
   variable,
-  variant,
   variantFieldGuard,
   type Snapshot,
 } from "./reference-shapes"
@@ -38,6 +39,8 @@ export interface ReferenceTagSite {
 }
 
 const and = (operands: readonly IrExpr[]): IrExpr => operands.reduce((left, right) => binary("&&", left, right))
+const primitiveElements = (type: IrType): boolean =>
+  type.kind === "option" ? primitiveElements(type.inner) : type.kind === "literal" || (type.kind === "prim" && type.name !== "unit")
 const guarded = (guards: readonly IrExpr[], body: IrExpr): IrExpr => (guards.length ? binary("==>", and(guards), body) : body)
 const forall = (bindings: readonly Binder[], guards: readonly IrExpr[], body: IrExpr): IrExpr => {
   const expr = guarded(guards, body)
@@ -81,10 +84,10 @@ const inspect = (
   const { shape, value, metadata } = node
   const tag = tagOf(shape, metadata)
   const objectTag = input ? binary(">=", tag, integer(0)) : binary("&&", binary("!=", tag, undefinedId), binary("!=", tag, nullId))
-  const presentGuard = variant(value, "Some")
+  const presentGuard = presentReference(shape, value)
   const unwrapped = presentValue(shape, value)
   if (shape.option) {
-    const expected = choose(variant(value, "None"), absentMetadata(shape, undefinedId), absentMetadata(shape, nullId))
+    const expected = choose(undefinedReference(shape, value), absentMetadata(shape, undefinedId), absentMetadata(shape, nullId))
     conditions.push(forall(bindings, guards, choose(presentGuard, objectTag, binary("==", metadata, expected))))
   } else {
     conditions.push(forall(bindings, guards, objectTag))
@@ -118,6 +121,15 @@ const inspect = (
     const name = fresh()
     const idx = variable(name)
     conditions.push(forall(bindings, present, binary("==", length(items), length(unwrapped))))
+    // A child array with only primitive elements cannot be its parent.
+    // Otherwise this same occupied key in the child would hold an array.
+    // Siblings can still alias, and no distinction follows from a hole.
+    const child = form.edge.shape
+    if (input && child.form.kind === "array" && primitiveElements(child.form.elem)) {
+      const active = [...present, inBounds(unwrapped, idx)]
+      if (child.option) active.push(presentReference(child, index(unwrapped, idx)))
+      conditions.push(forall([...bindings, { name, type: intType }], active, binary("!=", tag, tagOf(child, index(items, idx)))))
+    }
     inspect(
       { shape: form.edge.shape, value: index(unwrapped, idx), metadata: index(items, idx) },
       [...bindings, { name, type: intType }],

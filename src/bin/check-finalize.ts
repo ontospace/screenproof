@@ -14,6 +14,7 @@ import { applyBaseline, matchesRulePatterns, writeBaselineFile } from "./command
 import { exitCodeForReceipt, isStrict } from "./commands-extra"
 import { isValidHttpUrl } from "../standard/crawl-probe"
 import { formatReceiptOutput, type OutputFormat } from "./format"
+import type { ScanCoverage } from "./scan-coverage"
 import { listDetectedFrameworks, type ProjectFeatures } from "./fs-scan"
 
 type LoadedCfg = Parameters<typeof appendCheckMetadata>[6]
@@ -23,6 +24,8 @@ export interface FinalizeCheckInput {
   readonly target: string
   readonly rootDir: string
   readonly fileCount: number
+  readonly coverage?: ScanCoverage
+  readonly scanFailures?: readonly ReceiptFinding[]
   readonly capHit: "max-files" | "max-duration" | "cancelled" | undefined
   readonly didTimeout: boolean
   readonly loaded: LoadedCfg
@@ -123,7 +126,7 @@ const applyFilters = (input: FinalizeCheckInput, mode: "app" | "library", trust:
     "Run without --library to enforce app-entry checks."
   )
   let findings: ReceiptFinding[] = dedupeExactFindings(libFiltered.kept)
-  if (input.cli.rules.length > 0) findings = findings.filter((f) => matchesRulePatterns(f.code, input.cli.rules))
+  if (input.cli.rules.length > 0) findings = findings.filter((f) => f.meta?.analysisFailure === true || matchesRulePatterns(f.code, input.cli.rules))
   if (input.cli.updateBaseline !== undefined && !(input.cli.fix && !input.cli.dryRun)) {
     process.stderr.write(`Updated baseline ${input.cli.updateBaseline} with ${writeBaselineFile(input.cli.updateBaseline, findings, input.rootDir)} fingerprint(s).\n`)
   }
@@ -138,6 +141,7 @@ const applyFilters = (input: FinalizeCheckInput, mode: "app" | "library", trust:
       "Run without --baseline to inspect full backlog."
     )
   }
+  if (input.scanFailures?.length) findings.push(...input.scanFailures)
   return findings
 }
 
@@ -273,7 +277,7 @@ export const finalizeCheckRun = (input: FinalizeCheckInput): number => {
   const durationMs = performance.now() - input.startMs
   if ((input.cli.json || input.cli.format === "json") && !input.cli.agent) {
     writeReceiptFile(input.cli.receipt, receipt)
-    const jsonPayload = { ...receipt, mode, detectedFrameworks, scannedFiles: input.fileCount, durationMs: Math.round(durationMs) }
+    const jsonPayload = { ...receipt, scan: input.coverage, mode, detectedFrameworks, scannedFiles: input.fileCount, durationMs: Math.round(durationMs) }
     process.stdout.write(`${JSON.stringify(jsonPayload, null, 2)}\n`)
     return exitCode
   }

@@ -47,7 +47,7 @@ export const conditionalArrayCallback = (
   }
   if (method !== "map") return
   const result = inferExprType(body, ctx)
-  const elemType = conditional ? arraySlotType(result, ctx.typeDecls) : result
+  const elemType = conditional ? arraySlotType(result, ctx.typeDecls, ctx.typeEnv?.materializeSlots) : result
   const mapped: IrExpr = conditional
     ? {
         kind: "ternary",
