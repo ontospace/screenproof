@@ -1,10 +1,11 @@
 import type { EngineReceipt, ProofLevel, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
+import { parseColor } from "../../../check/color/parse"
 import { runZ3Smt2 } from "../../smt"
 import { missingSystemEvidence } from "./evidence"
 import { collectCssAtoms, extractJsxTrees, lowerStyleTree, parentsOf, type DomNode } from "./symbolic-css-dom"
-import { lowerCssExprToSmt, parseCssRules, parseSmtReal } from "./symbolic-css-parse"
+import { lengthToSmt, parseSmtReal, readSymbolicRules } from "./symbolic-css-rules"
 
 type TsSourceFile = import("typescript").SourceFile
 
@@ -68,7 +69,7 @@ const max = (a: string, b: string): string => `(ite (> ${a} ${b}) ${a} ${b})`
 const contentSize = (node: DomNode, axis: "x" | "y", basis: string | undefined): string | undefined => {
   const { style } = node
   const [size, minSize, maxSize] = axis === "x" ? [style.width, style.minWidth, style.maxWidth] : [style.height, style.minHeight, style.maxHeight]
-  const lower = (value: string | undefined) => lowerCssExprToSmt(value, basis ?? "unknownBasis")
+  const lower = (value: string | undefined) => lengthToSmt(value, basis ?? "unknownBasis")
   if (!size || style.geometryUnknown || style.paddingX !== undefined || node.dynamic) return undefined
   let result = lower(size)
   if (!result) return undefined
@@ -86,7 +87,7 @@ const contentSize = (node: DomNode, axis: "x" | "y", basis: string | undefined):
 }
 
 const offset = (raw: string | undefined, basis: string | undefined): string | undefined => {
-  const expression = lowerCssExprToSmt(raw, basis ?? "unknownBasis")
+  const expression = lengthToSmt(raw, basis ?? "unknownBasis")
   return expression?.includes("unknownBasis") ? undefined : expression
 }
 const clips = (n: DomNode, axis: "x" | "y"): boolean => {
@@ -139,11 +140,8 @@ const intersects = (a: Bounds, b: Bounds): string =>
 
 const stackLevel = (n: DomNode): number => (pos(n) !== "static" && typeof n.style.zIndex === "number" ? n.style.zIndex : 0)
 const opaqueBackground = (n: DomNode): boolean => {
-  const paint = n.style.background?.trim().toLowerCase() ?? ""
-  return (
-    /^(?:#[0-9a-f]{3}|#[0-9a-f]{6}|black|white|red|blue|green|yellow|gray|grey)$/.test(paint) &&
-    [...parentsOf(n), n].every((a) => (a.style.opacity ?? 1) >= 1 && (a.style.filter === undefined || a.style.filter === "none"))
-  )
+  const paint = parseColor(n.style.background ?? "unknown")
+  return paint.ok && paint.value.a.lo >= 1 && [...parentsOf(n), n].every((a) => (a.style.opacity ?? 1) >= 1 && (a.style.filter === undefined || a.style.filter === "none"))
 }
 
 const witnessFromModel = (model: string | undefined) => {
@@ -186,7 +184,7 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
     for (const code of CODES) problem(code, trees[0]?.[0]?.line ?? 1, "CSS verification was interrupted.")
     return result()
   }
-  const { rules, unsupported } = parseCssRules(input.css ?? "")
+  const { rules, unsupported } = readSymbolicRules(input.css ?? "")
   const solve = async (code: SymbolicCssFindingCode, node: DomNode, condition: string, media: readonly string[], message: string, kind: CegarCssWitness["kind"]): Promise<void> => {
     if (findings.some((f) => f.code === code && f.line === node.line && f.selector === node.selector)) return
     if (unsupported.length > 0) {

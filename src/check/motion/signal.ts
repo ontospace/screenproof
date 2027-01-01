@@ -1,3 +1,4 @@
+import { componentValues, cssText, cssWords, isIdent, isSymbol, matchingEnd } from "../../lang/css/tokens"
 import { linearizeInterval, parseColor, relativeLuminanceInterval, type ColorInput, type RgbaInterval } from "../color/contrast"
 import { cssNamedColor } from "../color/names"
 import { decimal } from "../color/power"
@@ -22,10 +23,22 @@ const exactGray = (color: ColorInput, parsed: RgbaInterval): boolean => {
     const raw = color.trim().toLowerCase()
     const hex = raw.startsWith("#") ? raw : cssNamedColor(raw)
     if (hex !== undefined) return sameBytes(hex)
-    const components = /^(?:rgba?\(|color\(\s*srgb\s+)([+-]?[\w.%+-]+)[\s,]+([+-]?[\w.%+-]+)[\s,]+([+-]?[\w.%+-]+)(?:[\s,/]+[^)]+)?\)$/.exec(raw)
-    if (components !== null && components[1] === components[2] && components[2] === components[3]) return true
+    const tokens = componentValues(raw) ?? []
+    if (["rgb", "rgba", "color"].includes(tokens[0]?.value ?? "") && matchingEnd(tokens, 1) === tokens.length - 1) {
+      const body = tokens.slice(2, -1).map((token) => (isSymbol(token, ",") ? { ...token, kind: "space" as const, text: " ", value: " " } : token))
+      const words = cssWords(body).map(cssText)
+      const [first, second, third] = words[0] === "srgb" ? words.slice(1) : words
+      if (first !== undefined && first === second && second === third) return true
+    }
   }
   return [parsed.r, parsed.g, parsed.b].every((channel) => channel.lo === channel.hi && channel.lo === parsed.r.lo)
+}
+
+/** Only legacy color syntax interpolates in sRGB. Relative colors, color-mix(), and OKLab colors use another space. */
+const legacyColor = (raw: string): boolean => {
+  if (raw.startsWith("#")) return true
+  const tokens = componentValues(raw) ?? []
+  return ["rgb", "rgba", "hsl", "hsla", "hwb"].includes(tokens[0]?.value ?? "") && !tokens.some((token) => isIdent(token, "none") || isIdent(token, "from"))
 }
 
 export const flashSignal = (color: ColorInput | undefined, luminance?: number): FlashSignal | undefined => {
@@ -43,7 +56,7 @@ export const flashSignal = (color: ColorInput | undefined, luminance?: number): 
   const comparable = srgb.every((channel) => channel.lo === channel.hi)
   const raw = typeof color === "string" ? color.trim().toLowerCase() : undefined
   const identity = comparable ? JSON.stringify(srgb.map((channel) => channel.lo)) : raw === undefined ? undefined : (cssNamedColor(raw) ?? raw)
-  const nativeSrgb = raw === undefined || (!/^color\(/.test(raw) && !/\bnone\b/.test(raw))
+  const nativeSrgb = raw === undefined || cssNamedColor(raw) !== undefined || legacyColor(raw)
   return { srgb, linear, luminance: relativeLuminanceInterval(rgba), gray: exactGray(color, rgba), nativeSrgb, ...(identity === undefined ? {} : { identity }) }
 }
 

@@ -1,10 +1,11 @@
+import { parseSrcset } from "srcset"
 import type { Expression } from "typescript"
 import { unwrapExpr, type TsModule } from "../ast-utils"
 import { loadTypeScriptSync } from "../autofix-ast"
-import { cssUrls, type AssetUrl } from "./css-urls"
+import { cssUrls, styleAttributeUrls, type AssetUrl } from "./css-urls"
 import { assetLocator, AuditResults } from "./findings"
 import { lowerHtml, type HtmlElement } from "./html"
-import { asciiLower, findSecretTokens, hasJavascriptScheme, isAsciiSpace, javascriptSchemePrefix } from "./languages"
+import { asciiLower, findSecretTokens, hasJavascriptScheme, isAsciiSpace } from "./languages"
 import type { BuiltAsset, BundleSecurityReport } from "./types"
 
 const JAVASCRIPT_MIMES = new Set([
@@ -57,29 +58,7 @@ const hasDirective = (policy: string): boolean =>
     return (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
   })
 
-const sourceSetUrls = (value: string): string[] => {
-  const urls: string[] = []
-  let i = 0
-  while (i < value.length) {
-    while (isAsciiSpace(value.charCodeAt(i)) || value[i] === ",") i++
-    if (i >= value.length) break
-    const start = i
-    while (i < value.length && !isAsciiSpace(value.charCodeAt(i))) i++
-    let end = i
-    while (value[end - 1] === ",") end--
-    if (end > start) urls.push(value.slice(start, end))
-    if (end !== i) continue
-    // Skip optional descriptor tokens up to the next top-level comma.
-    let depth = 0
-    while (i < value.length) {
-      const ch = value[i++]
-      if (ch === "," && depth === 0) break
-      if (ch === "(") depth++
-      if (ch === ")" && depth > 0) depth--
-    }
-  }
-  return urls
-}
+const sourceSetUrls = (value: string): string[] => parseSrcset(value).map(({ url }) => url)
 
 type Locator = ReturnType<typeof assetLocator>
 
@@ -98,8 +77,7 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
   const model = lowerHtml(asset.content)
   const headerCsp = Object.entries(asset.headers ?? {}).some(([name, value]) => name.toLowerCase() === "content-security-policy" && hasDirective(value))
   let metaCsp = false
-  let cspUnknown = Boolean(model.gap)
-  let scriptUnknown = Boolean(model.gap)
+  const scriptUnknown = Boolean(model.gap)
   let urlUnknown = Boolean(model.gap)
   let scripts = 0
   let urls = 0
@@ -107,6 +85,10 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
   let badUrl = false
   const textOperands: AssetUrl[] = []
   const file = { file: asset.path }
+  const unreadableCss = (at: number): void => {
+    urlUnknown = true
+    results.inconclusive("javascript-url", location(at), "The embedded CSS could not be parsed for URL operands.")
+  }
   if (model.gap) {
     const at = location(model.gap.offset)
     results.inconclusive("inline-script", at, model.gap.reason)
@@ -117,20 +99,14 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
     if (tag === "meta" && inHead) {
       const httpEquiv = attributes.get("http-equiv")
       const content = attributes.get("content")
-      if (content && httpEquiv && (hasDirective(content.value) || content.unresolvedAt !== undefined)) {
-        if (httpEquiv.value.toLowerCase() === "content-security-policy" && content.unresolvedAt === undefined) metaCsp = true
-        else if (httpEquiv.unresolvedAt !== undefined || (httpEquiv.value.toLowerCase() === "content-security-policy" && content.unresolvedAt !== undefined)) cspUnknown = true
-      }
+      if (content && httpEquiv?.value.toLowerCase() === "content-security-policy" && hasDirective(content.value)) metaCsp = true
     }
     if (tag === "script" && element.namespace === "html") {
       scripts++
       const type = attributes.get("type")
       if (!attributes.has("src")) {
         const mime = type ? trimAscii(type.value).toLowerCase() : ""
-        if (type?.unresolvedAt !== undefined) {
-          scriptUnknown = true
-          results.inconclusive("inline-script", location(type.offset), "The script type contains an unmodeled named character reference.")
-        } else if (mime === "" || mime === "module" || JAVASCRIPT_MIMES.has(mime)) {
+        if (mime === "" || mime === "module" || JAVASCRIPT_MIMES.has(mime)) {
           badScript = true
           results.issue({
             ...location(offset),
@@ -153,25 +129,22 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
     }
     for (const [name, attr] of attributes) {
       if (name === "style") {
-        if (attr.unresolvedAt !== undefined) {
-          urlUnknown = true
-          results.inconclusive("javascript-url", location(attr.offset), "The inline CSS contains an unmodeled named character reference.")
-        } else textOperands.push(...cssUrls(attr.value).map(({ value }) => ({ value, offset: attr.offset })))
+        const operands = styleAttributeUrls(attr.value)
+        if (operands) textOperands.push(...operands.map(({ value }) => ({ value, offset: attr.offset })))
+        else unreadableCss(attr.offset)
       }
       const set = (tag === "img" || tag === "source") && name === "srcset"
       if (!set && !isUrlField(element, name)) continue
       urls++
-      const values = set ? sourceSetUrls(attr.value) : [attr.value]
-      const prefix = attr.unresolvedAt === undefined ? undefined : javascriptSchemePrefix(attr.value.slice(0, attr.unresolvedAt))
-      if (attr.unresolvedAt !== undefined && (set || prefix === "prefix")) {
-        urlUnknown = true
-        results.inconclusive("javascript-url", location(attr.offset), "The URL attribute contains an unmodeled named character reference.")
-      } else if (prefix === "accept" || (attr.unresolvedAt === undefined && values.some(hasJavascriptScheme))) {
-        badUrl = true
-        recordUrl(results, location, attr.offset, `<${tag}> ${name}`)
-      }
+      if (!(set ? sourceSetUrls(attr.value) : [attr.value]).some(hasJavascriptScheme)) continue
+      badUrl = true
+      recordUrl(results, location, attr.offset, `<${tag}> ${name}`)
     }
-    if (tag === "style" && raw) textOperands.push(...cssUrls(asset.content.slice(raw.from, raw.to)).map(({ value, offset: i }) => ({ value, offset: raw.from + i })))
+    if (tag === "style" && raw) {
+      const operands = cssUrls(asset.content.slice(raw.from, raw.to))
+      if (operands) textOperands.push(...operands.map(({ value, offset: i }) => ({ value, offset: raw.from + i })))
+      else unreadableCss(offset)
+    }
   }
   for (const item of textOperands) {
     urls++
@@ -180,7 +153,7 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
     recordUrl(results, location, item.offset, "Embedded HTML asset operand")
   }
   if (!headerCsp && !metaCsp) {
-    if (cspUnknown) results.inconclusive("missing-csp", file, model.gap?.reason ?? "A head CSP declaration contains an unmodeled character reference.")
+    if (model.gap) results.inconclusive("missing-csp", file, model.gap.reason)
     else
       results.issue({
         ...file,
@@ -263,7 +236,11 @@ const auditTextAsset = (results: AuditResults, asset: BuiltAsset, location: Loca
   const subject = { file: asset.path }
   const values = fileKind === "css" ? cssUrls(asset.content) : jsStrings(asset.path, asset.content)
   if (!values) {
-    results.inconclusive("javascript-url", subject, "The built JavaScript could not be parsed for static string operands.")
+    results.inconclusive(
+      "javascript-url",
+      subject,
+      `The built ${fileKind === "css" ? "CSS" : "JavaScript"} could not be parsed for static ${fileKind === "css" ? "URL" : "string"} operands.`
+    )
     return []
   }
   const origin = fileKind === "css" ? "CSS URL operand" : "Static JavaScript string"

@@ -7,7 +7,7 @@ import {
   mayMatchType,
   matchDocumentSelector,
   matchSelector,
-  parseSelectorList,
+  compileSelector,
   ROOT_SELECTOR,
   selectorHasKnownAncestry,
   selectorHasKnownSyntax,
@@ -16,6 +16,7 @@ import {
   type DocumentInteraction,
   type Match,
   type Selector,
+  type StateMarkers,
 } from "./selectors"
 import { cssText, isIdent, type CssContext, type CssToken, type Declaration, type KeyframesRule, type StyleRule, type Stylesheets } from "./syntax"
 
@@ -23,7 +24,8 @@ export interface StyledRule extends StyleRule {
   readonly selectors: readonly Selector[]
 }
 
-export const indexStyleRules = (sheet: Stylesheets): readonly StyledRule[] => sheet.rules.map((rule) => ({ ...rule, selectors: parseSelectorList(rule.selector) }))
+export const indexStyleRules = (sheet: Stylesheets, markers?: StateMarkers): readonly StyledRule[] =>
+  sheet.rules.map((rule) => ({ ...rule, selectors: rule.selector.map((selector) => compileSelector(selector, markers)) }))
 
 export interface StyleAnchor {
   readonly selector: Selector
@@ -35,7 +37,7 @@ export const styleAnchors = (rules: readonly StyledRule[], relevant: (property: 
   for (const rule of rules) {
     if (!rule.declarations.some((decl) => relevant(decl.property))) continue
     for (const selector of rule.selectors) {
-      const key = JSON.stringify([selector.text, rule.file, rule.line, rule.layer, rule.opaque, rule.media.map(cssText)])
+      const key = JSON.stringify([selector.text, rule.file, rule.line, rule.layer, rule.opaque.map(({ text }) => text), rule.media.map(({ text }) => text)])
       if (!anchors.has(key)) anchors.set(key, { selector, rule })
     }
   }

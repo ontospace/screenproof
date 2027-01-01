@@ -174,11 +174,12 @@ export const cssValueText = (tokens: readonly CssToken[]): string => {
 }
 
 export const nonnegativePx = (tokens: readonly CssToken[]): Reading<number> => {
+  const [number, unit] = tokens
   const raw = cssValueText(tokens)
-  const match = /^([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)(px)?$/i.exec(raw)
-  if (match?.[0] !== raw) return unknown(`length '${raw}' does not reduce to CSS pixels`)
-  const amount = Number(match[1])
-  if (!Number.isFinite(amount) || Math.abs(amount) > 1e9 || (match[2] === undefined && amount !== 0)) return unknown(`unsupported length '${raw}'`)
+  if (number?.kind !== "number" || tokens.length > 2 || (unit !== undefined && (unit.gap === true || !isIdent(unit, "px"))))
+    return unknown(`length '${raw}' does not reduce to CSS pixels`)
+  const amount = Number(number.value)
+  if (!Number.isFinite(amount) || Math.abs(amount) > 1e9 || (unit === undefined && amount !== 0)) return unknown(`unsupported length '${raw}'`)
   return valueOf(amount)
 }
 

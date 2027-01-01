@@ -1,9 +1,12 @@
+import type { FontSize, FontWeight } from "lightningcss"
 import type { checkContrast, ColorInput } from "../../check/color/contrast"
 import { parseColor } from "../../check/color/contrast"
+import { typedValue } from "../../lang/css/declaration"
+import { authoredNumbers, type AuthoredNumbers } from "../../lang/css/math"
 import { cssWide, invalid, styleAnchors, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
 import { colorPropertyValue, effectiveColorInput, paintIssue, readBackgroundColor, singleColor } from "./color"
 import { caseId, lowerCases, type CssCaseSite, type Modeled, type ModelInput } from "./model"
-import { cssWords, isSymbol, splitCss, type CssToken, type Declaration } from "./syntax"
+import { cssText, type CssToken, type Declaration } from "./syntax"
 import { cssValueText, type StyleValues } from "./values"
 
 export type ContrastCheckInput = Parameters<typeof checkContrast>[0]
@@ -15,50 +18,21 @@ export interface CssContrastCase {
 }
 
 const colorProperties = new Set(["color", "background", "background-color", "-webkit-text-fill-color"])
-const numericSize = /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|pt)$/i
-const sizeUnits = /^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:%|[a-z]+)$/i
-const sizeKeywords = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "larger", "smaller"]
+const fontSize = (size: FontSize | undefined, numbers: AuthoredNumbers): Reading<number> => {
+  const length = size?.type === "length" && size.value.type === "dimension" ? size.value.value : undefined
+  if (length?.value === 0) return valueOf(0)
+  const amount = length !== undefined && (length.unit === "px" || length.unit === "pt") ? numbers.decimal(length.value, length.unit) : undefined
+  if (amount === undefined || length === undefined) return unknown("font size needs computed text metrics")
+  if (length.value < 0) return invalid
+  return valueOf(length.unit === "pt" ? (Number(amount) * 4) / 3 : Number(amount))
+}
 
-const parseFont = (tokens: readonly CssToken[]): Reading<{ readonly size: string; readonly weight: number }> => {
-  const words = cssWords(tokens)
-  let weight: number | undefined
-  const flags = new Set<string>()
-  for (let i = 0; i < words.length; i += 1) {
-    const word = words[i]!
-    const slots = splitCss(word, (token) => isSymbol(token, "/"))
-    const size = cssValueText(slots[0]!).toLowerCase()
-    if (sizeUnits.test(size) || sizeKeywords.includes(size) || size === "0" || size.startsWith("calc(")) {
-      let familyAt = i + 1
-      if (slots.length > 2) return invalid
-      let lineHeight = slots[1] === undefined ? undefined : cssValueText(slots[1])
-      const next = words[familyAt]
-      if ((lineHeight === "" || lineHeight === undefined) && isSymbol(next?.[0], "/")) {
-        lineHeight = cssValueText(next!.slice(1))
-        familyAt += 1
-      }
-      if (lineHeight === "") {
-        const unit = words[familyAt]
-        if (unit === undefined) return invalid
-        lineHeight = cssValueText(unit)
-        familyAt += 1
-      }
-      if (lineHeight !== undefined && !/^((?:\d*\.\d+|\d+)(?:%|[a-z]+)?|normal)$/i.test(lineHeight)) return unknown("font shorthand line height needs CSS value resolution")
-      const families = words.slice(familyAt).flat()
-      if (families.length === 0 || families.some((token) => token.kind !== "ident" && token.kind !== "string" && !isSymbol(token, ","))) return invalid
-      if (isSymbol(families[0], ",") || isSymbol(families.at(-1), ",")) return invalid
-      return valueOf({ size, weight: weight ?? 400 })
-    }
-    if (size === "normal") continue
-    if (size === "bold" || (/^\d+(?:\.\d+)?$/.test(size) && Number(size) >= 1 && Number(size) <= 1000)) {
-      if (weight !== undefined) return invalid
-      weight = size === "bold" ? 700 : Number(size)
-    } else if (["italic", "oblique", "small-caps"].includes(size)) {
-      const group = size === "small-caps" ? "variant" : "style"
-      if (flags.has(group)) return invalid
-      flags.add(group)
-    } else return unknown("font shorthand needs computed font-size and font-weight")
-  }
-  return invalid
+const fontWeight = (weight: FontWeight | undefined, numbers: AuthoredNumbers): Reading<number> => {
+  if (weight?.type !== "absolute") return unknown("font weight needs computed text metrics")
+  if (weight.value.type !== "weight") return valueOf(weight.value.type === "bold" ? 700 : 400)
+  const amount = numbers.decimal(weight.value.value, "")
+  if (amount === undefined) return unknown("font weight needs computed text metrics")
+  return Number(amount) >= 1 && Number(amount) <= 1000 ? valueOf(Number(amount)) : invalid
 }
 
 const fontValue = (tokens: readonly CssToken[], declaration: Declaration, weight: boolean): Reading<number> => {
@@ -66,20 +40,12 @@ const fontValue = (tokens: readonly CssToken[], declaration: Declaration, weight
   if (wide === "initial") return weight ? valueOf(400) : unknown("initial font size depends on browser and user defaults")
   if (wide === "inherit" || wide === "unset") return unset
   if (wide !== undefined) return unknown(`font depends on ${wide}`)
-  const shorthand = declaration.property === "font" ? parseFont(tokens) : undefined
-  if (shorthand !== undefined && shorthand.kind !== "value") return shorthand
-  if (weight && shorthand?.kind === "value") return valueOf(shorthand.value.weight)
-  const raw = shorthand?.kind === "value" ? shorthand.value.size : cssValueText(tokens).toLowerCase()
-  if (weight) {
-    if (raw === "bold") return valueOf(700)
-    if (raw === "normal") return valueOf(400)
-    if (/^\d+(?:\.\d+)?$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 1000) return valueOf(Number(raw))
-  } else {
-    const size = numericSize.exec(raw)
-    if (size !== null) return valueOf(size[2]!.toLowerCase() === "pt" ? (Number(size[1]) * 4) / 3 : Number(size[1]))
-    if (raw === "0") return valueOf(0)
-  }
-  return unknown(`font ${weight ? "weight" : "size"} needs computed text metrics`)
+  const text = cssText(tokens)
+  const numbers = authoredNumbers(tokens)
+  if (declaration.property !== "font") return weight ? fontWeight(typedValue("font-weight", text), numbers) : fontSize(typedValue("font-size", text), numbers)
+  const font = typedValue("font", text)
+  if (font === undefined) return unknown("font shorthand needs computed font-size and font-weight")
+  return weight ? fontWeight(font.weight, numbers) : fontSize(font.size, numbers)
 }
 
 const classifyText = (values: StyleValues): CssContrastCase["textSize"] => {

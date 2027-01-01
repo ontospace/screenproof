@@ -93,61 +93,6 @@ const exported = (program: DataflowProgram, source: SourceFile, path: string): R
   return result
 }
 
-const nameCharacters = "abcdefghijklmnopqrstuvwxyz0123456789:-"
-const rawElements = new Set(["script", "style", "textarea", "title", "xmp", "plaintext"])
-
-/** The tree parser has already matched start/end tags. Recover start offsets
- * from the original bytes so sibling elements on one line have distinct sites. */
-const markupOffsets = (source: string): ReadonlyMap<string, readonly number[]> => {
-  const result = new Map<string, number[]>()
-  const lower = source.toLowerCase()
-  let position = 0
-  let line = 1
-  const move = (next: number): void => {
-    for (let index = position; index < next; index += 1) {
-      if (source[index] === "\n" || (source[index] === "\r" && source[index + 1] !== "\n")) line += 1
-    }
-    position = next
-  }
-  while (position < source.length) {
-    const start = source.indexOf("<", position)
-    if (start < 0) break
-    move(start)
-    if (source.startsWith("<!--", start)) {
-      const close = source.indexOf("-->", start + 4)
-      if (close < 0) break
-      move(close + 3)
-      continue
-    }
-    let end = start + 1
-    while (end < source.length && nameCharacters.includes(lower[end]!)) end += 1
-    const tag = lower.slice(start + 1, end)
-    if (tag === "") {
-      move(end)
-      continue
-    }
-    const key = `${line}:${tag}`
-    const matches = result.get(key) ?? []
-    matches.push(start)
-    result.set(key, matches)
-    let quote = ""
-    while (end < source.length) {
-      const char = source[end++]!
-      if (quote !== "") {
-        if (char === quote) quote = ""
-      } else if (char === '"' || char === "'") quote = char
-      else if (char === ">") break
-    }
-    move(end)
-    if (rawElements.has(tag)) {
-      const close = lower.indexOf("</" + tag, position)
-      if (close < 0) break
-      move(close)
-    }
-  }
-  return result
-}
-
 export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Project => {
   const project = lowerProject(ctx)
   const { program, paths } = project
@@ -226,14 +171,9 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
     for (const file of graph.files) attached.add(file.fileName.slice(1))
     const source = ctx.opts.project.readFile(html.path) ?? ""
     const sourceSite = ts.createSourceFile(html.path, source, ts.ScriptTarget.ES2022, true)
-    const positions = markupOffsets(source)
     const mapped = new Map<DocumentElement, Node>()
-    const occurrences = new Map<string, number>()
     for (const element of html.html?.elements ?? []) {
-      const key = `${element.line}:${element.tag}`
-      const count = occurrences.get(key) ?? 0
-      occurrences.set(key, count + 1)
-      const offset = positions.get(key)?.[count] ?? 0
+      const offset = element.offset ?? 0
       const { character } = sourceSite.getLineAndCharacterOfPosition(offset)
       const node = ts.factory.createIdentifier(element.tag)
       siteOverrides.set(node, { file: html.path, line: element.line, column: character + 1, offset })

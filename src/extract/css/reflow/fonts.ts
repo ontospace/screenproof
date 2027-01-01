@@ -1,4 +1,5 @@
-import { cssText, isIdent, isSymbol, matchingEnd, splitCss, tokenizeCss, type CssToken, type FontFaceRule } from "../syntax"
+import { typedValue } from "../../../lang/css/declaration"
+import { cssText, isIdent, isSymbol, matchingEnd, tokenizeCss, type CssToken, type FontFaceRule } from "../syntax"
 
 export interface FontAdvances {
   readonly unitsPerEm: number
@@ -141,12 +142,7 @@ const dataSource = (tokens: readonly CssToken[]): Uint8Array | undefined => {
   }
 }
 
-export const firstFontFamily = (tokens: readonly CssToken[]): string | undefined => {
-  const value = splitCss(tokens, (token) => isSymbol(token, ","))[0]?.filter((token) => token.kind !== "space")
-  if (value === undefined || value.length === 0) return undefined
-  if (value.length === 1 && value[0]?.kind === "string") return value[0].value.toLowerCase()
-  return value.every((token) => token.kind === "ident") ? value.map((token) => token.value.toLowerCase()).join(" ") : undefined
-}
+export const firstFontFamily = (tokens: readonly CssToken[]): string | undefined => typedValue("font-family", cssText(tokens))?.[0]?.toLowerCase()
 
 export const embeddedFonts = (rules: readonly FontFaceRule[]): ReadonlyMap<string, FontAdvances> => {
   const candidates = new Map<string, FontFaceRule[]>()

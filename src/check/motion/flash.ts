@@ -1,3 +1,4 @@
+import { componentValues } from "../../lang/css/tokens"
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { ColorInput } from "../color/contrast"
 import { compareRat, decimalRational, formatRat, mulRat, parseRat, ZERO, type Rational } from "../layout/rational"
@@ -228,18 +229,19 @@ export const analyzeMotionFlash = (spec: MotionAnimationSpec): MotionAnalysisRes
   }
 }
 
-/** Parse a CSS percentage as an exact normalized offset without rounding it through a float. */
+/** Read a keyframe offset as an exact normalized ratio without rounding it through a float. */
 export const parseAnimationOffset = (text: string): Rational | undefined => {
   const lower = text.toLowerCase()
   if (lower === "from") return ZERO
   if (lower === "to") return [1n, 1n]
-  if (!lower.endsWith("%") || lower.length > 80) return undefined
-  const decimal = /^([+-]?)(\d*)(?:\.(\d+))?(?:e([+-]?\d+))?$/.exec(lower.slice(0, -1))
-  if (decimal === null || decimal[2]!.length + (decimal[3]?.length ?? 0) === 0) return undefined
-  const [, sign, integral, fractional = "", exponent] = decimal
-  const shift = Number(exponent ?? 0) - fractional.length - 2
+  const tokens = lower.length > 80 ? undefined : componentValues(lower)
+  const [number, unit] = tokens ?? []
+  if (tokens?.length !== 2 || number?.kind !== "number" || unit?.value !== "%" || unit.gap === true) return undefined
+  const [mantissa = "", exponent = "0"] = number.value.split("e")
+  const [integral = "", fractional = ""] = mantissa.replace("+", "").split(".")
+  const shift = Number(exponent) - fractional.length - 2
   if (!Number.isSafeInteger(shift) || Math.abs(shift) > 80) return undefined
-  const coefficient = BigInt((sign === "-" ? "-" : "") + (integral + fractional))
+  const coefficient = BigInt(integral === "-" ? `-${fractional}` : integral + fractional)
   const result: Rational = shift < 0 ? [coefficient, 10n ** BigInt(-shift)] : [coefficient * 10n ** BigInt(shift), 1n]
   return result[0] >= 0n && result[0] <= result[1] ? parseRat(`${result[0]}/${result[1]}`) : undefined
 }

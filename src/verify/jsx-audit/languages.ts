@@ -33,54 +33,15 @@ export const javascriptSchemeRegex = (): string => {
   return `(re.++ ${leading} ${scheme.join(` ${ignored} `)} ${SMT_UTF16})`
 }
 
-const digit = (code: number): boolean => code >= 48 && code <= 57
-const upper = (code: number): boolean => code >= 65 && code <= 90
-const alphanumeric = (code: number): boolean => digit(code) || upper(code) || (code >= 97 && code <= 122)
-const word = (code: number): boolean => alphanumeric(code) || code === 95
-
-interface TokenLanguage {
-  readonly name: string
-  readonly prefix: readonly string[]
-  readonly size?: number
-  readonly tail?: (code: number) => boolean
-  readonly fixed?: boolean
-}
-
-const SECRET_LANGUAGES: readonly TokenLanguage[] = [
-  { name: "AWS access key", prefix: ["AKIA"], size: 16, fixed: true, tail: (ch) => upper(ch) || digit(ch) },
-  { name: "OpenAI-style secret key", prefix: ["sk-"], size: 20, tail: alphanumeric },
-  {
-    name: "Private key block",
-    prefix: ["-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----", "-----BEGIN EC PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"],
-  },
+const SECRET_LANGUAGES: readonly { readonly name: string; readonly pattern: RegExp }[] = [
+  { name: "AWS access key", pattern: /\bAKIA[A-Z0-9]{16}\b/ },
+  { name: "OpenAI-style secret key", pattern: /\bsk-[A-Za-z0-9]{20,}\b/ },
+  { name: "Private key block", pattern: /-----BEGIN (?:(?:RSA|EC|OPENSSH) )?PRIVATE KEY-----/ },
 ]
 
-const acceptToken = (source: string, offset: number, language: TokenLanguage): boolean => {
-  const { tail, size } = language
-  if (tail && word(source.charCodeAt(offset - 1))) return false
-  for (const prefix of language.prefix) {
-    if (!source.startsWith(prefix, offset)) continue
-    if (!tail || size === undefined) return true
-    let end = offset + prefix.length
-    const minimum = end + size
-    while (end < minimum && tail(source.charCodeAt(end))) end++
-    if (end !== minimum) continue
-    if (!language.fixed) while (tail(source.charCodeAt(end))) end++
-    if (!word(source.charCodeAt(end))) return true
-  }
-  return false
-}
-
-/** Recognize the configured token languages. Never return their matching text. */
-export const findSecretTokens = (source: string): readonly { readonly name: string; readonly offset: number }[] => {
-  const seen = new Set<TokenLanguage>()
-  const matches: { name: string; offset: number }[] = []
-  for (let offset = 0; offset < source.length && seen.size < SECRET_LANGUAGES.length; offset++) {
-    for (const language of SECRET_LANGUAGES) {
-      if (seen.has(language) || !acceptToken(source, offset, language)) continue
-      seen.add(language)
-      matches.push({ name: language.name, offset })
-    }
-  }
-  return matches
-}
+/** Find the first token of each configured language, in source order. Never return the matching text. */
+export const findSecretTokens = (source: string): readonly { readonly name: string; readonly offset: number }[] =>
+  SECRET_LANGUAGES.flatMap(({ name, pattern }) => {
+    const offset = source.search(pattern)
+    return offset < 0 ? [] : [{ name, offset }]
+  }).sort((a, b) => a.offset - b.offset)

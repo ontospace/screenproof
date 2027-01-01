@@ -6,7 +6,8 @@ import { lowerReactiveProgram } from "../../verify/symbolic-reactive-source"
 // TypeScript AST extractor for Vue 3 reactivity obligations across SFCs and composables.
 import { getCachedAst, type SharedAstCache, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { VUE_RULE_IDS, mappedLine, scanImports, type FnNode, type VueCtx, type VueObligation, type VueRuleId } from "./extract-helpers"
-import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath } from "./sfc"
+import { SfcRejectedError, type SfcRejection } from "../../lang/vue/project-package"
+import { extractVueScriptBlocks, mapSfcLine, syntheticSfcPath, type VueScriptBlock } from "./sfc"
 
 export { VUE_RULE_IDS, type VueObligation, type VueRuleId }
 
@@ -84,9 +85,26 @@ export const extractVueObligationsFromCodeFile = (
   return imp.hasVue ? runAnalysis(makeCtx(ts, sf, filePath, 0, false, false, imp)) : []
 }
 
-/** Extract Vue 3 reactivity obligations from all `<script>` / `<script setup>` blocks of a `.vue` SFC with exact line mapping. */
-export const extractVueObligationsFromSfc = (ts: TsModule, astCache: SharedAstCache | undefined, vuePath: string, source: string): readonly VueObligation[] =>
-  extractVueScriptBlocks(source).flatMap((block) => {
+/** One undecided obligation per rule, so that a component the compiler rejects never counts as checked. */
+const rejectedObligations = (file: string, { reason, line }: SfcRejection): readonly VueObligation[] =>
+  VUE_RULE_IDS.map((ruleId) => {
+    const ob: VueObligation = { ruleId, file, line, subject: "component", safe: false, message: reason }
+    setReactiveCycleDecision(ob, { status: "unknown", level: "unverified", detail: reason })
+    return ob
+  })
+
+/** Extract Vue 3 reactivity obligations from all `<script>` / `<script setup>` blocks of a `.vue` SFC with exact line mapping.
+ * `root` is the project directory whose Vue compiler has priority. */
+export const extractVueObligationsFromSfc = (ts: TsModule, astCache: SharedAstCache | undefined, vuePath: string, source: string, root?: string): readonly VueObligation[] => {
+  let blocks: readonly VueScriptBlock[]
+  try {
+    blocks = extractVueScriptBlocks(source, vuePath, root)
+  } catch (error) {
+    if (error instanceof SfcRejectedError) return rejectedObligations(vuePath, error.rejection)
+    throw error
+  }
+  return blocks.flatMap((block) => {
     const sf = getCachedAst(ts, astCache, syntheticSfcPath(vuePath, block), block.content)
     return runAnalysis(makeCtx(ts, sf, vuePath, mapSfcLine(block, 1) - 1, true, block.isSetup, scanImports(ts, sf)))
   })
+}

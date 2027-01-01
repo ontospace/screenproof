@@ -1,3 +1,4 @@
+import { typedValue } from "../../../lang/css/declaration"
 import { lConst, normalizeExactExpr } from "../../../check/layout/constraints"
 import { cssWide, unknown, unset, valueOf, type CssValue, type Reading } from "../cascade"
 import type { DocumentElement } from "../document"
@@ -116,20 +117,15 @@ const cssWideTokens = (tokens: readonly CssToken[]): Reading<readonly CssToken[]
 const shorthandSlots = (
   tokens: readonly CssToken[]
 ): { readonly size: readonly CssToken[]; readonly height?: readonly CssToken[]; readonly families: string; readonly regular: boolean } | undefined => {
+  if (typedValue("font", cssText(tokens)) === undefined) return undefined
   const parts = cssWords(tokens)
-  let start = 0
-  while (start < parts.length) {
-    const part = parts[start]!
-    const first = part[0]
-    const optional =
-      (part.length === 1 &&
-        first?.kind === "ident" &&
-        ["normal", "italic", "oblique", "small-caps", "bold", "bolder", "lighter", "condensed", "expanded"].includes(first.value.toLowerCase())) ||
-      (part.length === 1 && first?.kind === "number" && Number(first.value) >= 1 && Number(first.value) <= 1000)
-    if (!optional) break
-    start += 1
+  const beforeSlash = (part: readonly CssToken[]): readonly CssToken[] => {
+    const slash = topLevelIndex(part, 0, (token) => isSymbol(token, "/"))
+    return slash < 0 ? part : part.slice(0, slash)
   }
-  const body = trimCss(tokens.slice(tokens.indexOf(parts[start]?.[0] ?? tokens[0]!) + (start === parts.length ? tokens.length : 0)))
+  const start = parts.findIndex((part) => typedValue("font-size", cssText(beforeSlash(part))) !== undefined)
+  if (start < 0) return undefined
+  const body = trimCss(tokens.slice(tokens.indexOf(parts[start]![0]!)))
   const sizePart = cssWords(body)[0]
   if (sizePart === undefined) return undefined
   const slash = topLevelIndex(sizePart, 0, (token) => isSymbol(token, "/"))

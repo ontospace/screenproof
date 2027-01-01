@@ -1,9 +1,11 @@
+import { typedValue } from "../../../lang/css/declaration"
+import { authoredNumbers, decimalOr } from "../../../lang/css/math"
 import { lConst } from "../../../check/layout/constraints"
 import { cssWide, invalid, unknown, unset, valueOf, type Reading } from "../cascade"
 import type { DocumentElement } from "../document"
 import type { Side } from "../focus-box"
 import { cssExactNumber } from "../scalar"
-import { cssText, cssWords, isIdent, isSymbol, type CssToken } from "../syntax"
+import { cssText, cssWords, type CssToken } from "../syntax"
 import { LayoutUnsupported, minus, plus, scale, sum, type Dimension, zero } from "./geometry"
 import type { ElementStyles, Overflow } from "./styles"
 
@@ -134,14 +136,18 @@ const aspectRatio = (styles: ElementStyles, node: DocumentElement): BoxStyle["ra
     const height = sizeAttribute(node, "height")
     return width !== undefined && width > 0 && height !== undefined && height > 0 ? { width, height, preferNatural: true } : undefined
   }
-  const available = tokens.filter((token) => token.kind !== "space" && !isIdent(token, "auto"))
-  if (available.length === 0 || ["initial", "unset"].includes(cssText(available))) return undefined
-  const [x, slash, y] = available
-  const width = x?.kind === "number" ? cssExactNumber(x.value, 0, 1e9) : undefined
-  const height = available.length === 1 ? 1 : available.length === 3 && isSymbol(slash, "/") && y?.kind === "number" ? cssExactNumber(y.value, 0, 1e9) : undefined
+  const text = cssText(tokens)
+  if (["initial", "unset"].includes(text)) return undefined
+  const typed = typedValue("aspect-ratio", text)
+  if (typed !== undefined && !typed.ratio) return undefined
+  const numbers = authoredNumbers(tokens)
+  const [width, height] = (typed?.ratio ?? []).map((part, index) => {
+    const lexeme = index === 0 ? numbers.decimal(part, "") : decimalOr(numbers, part, 1)
+    return lexeme === undefined ? undefined : cssExactNumber(lexeme, 0, 1e9)
+  })
   if (width === undefined || height === undefined || width <= 0 || height <= 0)
     throw new LayoutUnsupported(node, "The preferred aspect ratio is outside the supported positive range.")
-  return { width, height, preferNatural: tokens.some((token) => isIdent(token, "auto")) }
+  return { width, height, preferNatural: typed!.auto }
 }
 
 const controlProfile = (

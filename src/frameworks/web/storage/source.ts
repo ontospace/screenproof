@@ -1,10 +1,10 @@
 import { URL } from "node:url"
 import type { Expression, Node, SourceFile } from "typescript"
 import type { SourceBatch, SourceInput } from "../../../standard/define"
-import { readCssDocument } from "../../../extract/css/document"
+import { readCssDocument, type DocumentElement } from "../../../extract/css/document"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
-import { atDocumentOffset, scriptBodies } from "./html-scripts"
+import { atDocumentOffset } from "./html-scripts"
 import { IDB, LOCK, RACE, STORAGE, TRANSFER, WAIT, inDocument, type StorageRule } from "./model"
 
 export const origin = "https://screenproof.invalid"
@@ -254,17 +254,24 @@ const resourceReferences = (df: DataflowProgram, sf: SourceFile, asset: Project[
   return { scripts, documents }
 }
 
+/** Template contents are inert: their scripts do not run and their frames do not load. */
+const isInert = (element: DocumentElement): boolean => {
+  for (let owner = element.parent; owner !== undefined; owner = owner.parent) if (owner.tag === "template") return true
+  return false
+}
+
 const docPlan = (path: string, html: string, asset: Project["asset"], inline: SourceInput[]): DocumentPlan => {
   const parsed = readCssDocument({ filePath: path, source: html }, new Map())
   if (parsed === undefined) return { path, scripts: [], incomplete: "The document's script entries could not be resolved." }
   let incomplete: string | undefined
   const classic: Script[] = []
   const deferred: Script[] = []
-  const bodies = scriptBodies(html)
   let index = 0
   for (const element of parsed.elements) {
     if (element.tag !== "script") continue
-    const body = bodies[index++]
+    index += 1
+    if (isInert(element)) continue
+    const body = element.raw
     const type = element.attributes.get("type")?.toLowerCase().trim()
     if (type !== undefined && type !== "module" && type !== "" && type !== "text/javascript" && type !== "application/javascript") continue
     const src = element.attributes.get("src")
@@ -282,7 +289,7 @@ const docPlan = (path: string, html: string, asset: Project["asset"], inline: So
   if (parsed.elements.some((element) => element.tag === "base")) incomplete = "A document base URL changes runtime resource resolution."
   if (parsed.elements.some((element) => element.attributes.has("onload"))) incomplete = "An inline load handler requires full DOM event registration."
   const frames: string[] = []
-  for (const frame of parsed.elements.filter((element) => element.tag === "iframe")) {
+  for (const frame of parsed.elements.filter((element) => element.tag === "iframe" && !isInert(element))) {
     const src = frame.attributes.get("src")
     const resolved = src === undefined ? undefined : relativeUrl(path, src)
     if (

@@ -1,5 +1,6 @@
 // Built-in Svelte 5 framework plugin wrapping SFC extraction, rune AST analysis, and batched Bayleaf kernel verification.
 import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
+import { readSvelteSfc } from "../../lang/svelte/parse"
 import { pickFrameworkCounterexample } from "../ce-clean"
 import { formatFailureMessage, optCounterexample } from "../compose-helpers"
 import { emptyVerifyOutput, inScope, makePluginComposeOpts } from "../plugin-helpers"
@@ -118,9 +119,15 @@ const recordVerified = (entry: SvelteVerifiedObligation, findings: ReceiptFindin
   }
 }
 
-const collectAllObligations = (ts: typeof import("typescript"), ctx: FrameworkVerifyContext): readonly SvelteObligation[] => {
+const collectAllObligations = async (ts: typeof import("typescript"), ctx: FrameworkVerifyContext): Promise<readonly SvelteObligation[]> => {
   const types = svelteTypeContext(ts, ctx)
-  return collectSvelteSources(ctx).flatMap((src) => extractSvelteObligations(ts, src.path, src.code, types))
+  const obligations = await Promise.all(
+    collectSvelteSources(ctx).map(async ({ path, code }) => {
+      const component = isSvelteSfcPath(path) ? await readSvelteSfc(code, path, ctx.project?.rootDir) : undefined
+      return extractSvelteObligations(ts, path, code, types, component)
+    })
+  )
+  return obligations.flat()
 }
 
 const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
@@ -131,7 +138,7 @@ const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
   const coveredRuleIds = new Set<string>()
-  const obligations = collectAllObligations(ts, ctx)
+  const obligations = await collectAllObligations(ts, ctx)
   const batch = await verifySvelteObligationsWithBayleaf(
     obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),
     { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }

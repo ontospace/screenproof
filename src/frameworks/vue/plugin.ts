@@ -73,7 +73,7 @@ const collectFromSfcFiles = (
   for (const rel of new Set([...ctx.allProjectPaths, ...byPath.keys()])) {
     if (!inScope(rel, ctx.onlyFiles) || !isVueFile(rel)) continue
     const content = byPath.get(rel) ?? ctx.project?.readFile(rel)
-    if (content !== undefined) out.push(...extractSfc(ts, ctx.astCache, rel, content))
+    if (content !== undefined) out.push(...extractSfc(ts, ctx.astCache, rel, content, ctx.project?.rootDir))
   }
   return out
 }

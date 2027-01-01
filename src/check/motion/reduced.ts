@@ -2,8 +2,8 @@ import { isInactiveAnimation, resolvedAnimations } from "../../extract/css/anima
 import { indexStyleRules, styleAnchors } from "../../extract/css/cascade"
 import { buildMediaModel } from "../../extract/css/media"
 import { lowerCases } from "../../extract/css/model"
-import { selectorSpecificity } from "../../extract/css/selectors"
-import { tokenizeCss, type Declaration, type StyleRule, type Stylesheets } from "../../extract/css/syntax"
+import { parseCssSelectors, selectorSpecificity } from "../../extract/css/selectors"
+import { parseMediaCondition, tokenizeCss, type Declaration, type StyleRule, type Stylesheets } from "../../extract/css/syntax"
 
 export interface MotionStyleRule {
   readonly selector: string
@@ -55,11 +55,11 @@ export const checkReducedMotionNeutralized = (input: readonly MotionStyleRule[])
     return {
       file,
       line,
-      selector: tokenizeCss(rule.selector),
+      selector: parseCssSelectors(rule.selector),
       declarations,
       layer: [],
       opaque: [],
-      media: rule.inReducedMotionMedia ? [tokenizeCss("(prefers-reduced-motion: reduce)")] : [],
+      media: rule.inReducedMotionMedia ? [parseMediaCondition("(prefers-reduced-motion: reduce)")] : [],
     }
   })
   const sheet: Stylesheets = { rules, keyframes: [], issues: [], registeredProperties: new Set() }

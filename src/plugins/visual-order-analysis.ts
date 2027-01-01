@@ -1,4 +1,3 @@
-import { documentContainers } from "../frameworks/web/dom/html"
 import { readCssDocument, type CssDocument } from "../extract/css/document"
 import { resolveCssPath } from "../extract/css/paths"
 import type { Budget } from "../extract/css/reflow/geometry"
@@ -118,7 +117,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     }
     const doc: CssSource = { filePath: file, source: code }
     const parseOptions = { allowInlineStyle: true, collectText: true }
-    const parsed = readCssDocument(doc, styleFiles, parseOptions) ?? readCssDocument({ ...doc, source: documentContainers(code) }, styleFiles, parseOptions)
+    const parsed = readCssDocument(doc, styleFiles, parseOptions)
     if (parsed === undefined) {
       if (selected(file) || [...(input.onlyFiles ?? [])].some(isCssRel)) note(file, "HTML needs a supported standards-mode document and browser tree-construction semantics.")
       continue

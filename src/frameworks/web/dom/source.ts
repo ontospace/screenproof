@@ -4,7 +4,6 @@ import { readCssDocument } from "../../../extract/css/document"
 import { isCodeRel, resolveLocalTsImport } from "../../../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
 import type { SourceBatch } from "../../../standard/define"
-import { documentContainers } from "./html"
 import { parseStylesheets, type CssSource } from "../../../extract/css/syntax"
 import { FIXED, FOCUS, LIVE, SHADOW, WAIT, type DomRule, type DomSite, type InputDocument } from "./model"
 
@@ -74,25 +73,6 @@ export const moduleImports = (program: DataflowProgram, source: SourceFile): str
   })
 }
 
-const htmlScripts = (input: CssSource): readonly { readonly start: number; readonly body: string }[] => {
-  // Locate raw-text script bodies. The validated document tree provides tag
-  // order and attributes, so this scanner neither classifies scripts nor infers behavior.
-  const scripts: { start: number; body: string }[] = []
-  const tokens = /<!--[\s\S]*?-->|<(script|style|textarea|title)\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi
-  for (let match = tokens.exec(input.source); match !== null; match = tokens.exec(input.source)) {
-    const tag = match[1]?.toLowerCase()
-    if (tag === undefined) continue
-    const start = tokens.lastIndex
-    const close = new RegExp(`</${tag}[\\t\\n\\f\\r ]*>`, "gi")
-    close.lastIndex = start
-    const end = close.exec(input.source)
-    if (end === null) break
-    tokens.lastIndex = close.lastIndex
-    if (tag === "script") scripts.push({ start, body: input.source.slice(start, end.index) })
-  }
-  return scripts
-}
-
 const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPaths: ReadonlySet<string>, css: ReadonlyMap<string, CssSource>): CssSource[] => {
   const imported = new Map<string, CssSource>()
   const seen = new Set<string>()
@@ -124,8 +104,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
     const source = ctx.opts.project.readFile(path)
     if (source === undefined) continue
     const input = { filePath: path, source }
-    const explicit = readCssDocument(input, sources)
-    const parsed = explicit?.root.children.some((node) => node.tag === "head") ? explicit : readCssDocument({ ...input, source: documentContainers(source) }, sources)
+    const parsed = readCssDocument(input, sources)
     if (parsed === undefined) {
       html.push({ path, scripts: [], styleSources: [], styleOrderKnown: true, assumptions: [], issues: ["The HTML document is outside the validated document tree grammar."] })
       continue
@@ -155,7 +134,6 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
     )
       issues.push("Stylesheets inside declarative shadow roots need a separate stylesheet scope.")
     const scripts: string[] = []
-    const bodies = htmlScripts(input)
     let index = 0
     for (const node of parsed.elements) {
       let template = false
@@ -166,7 +144,8 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
       }
       if ([...node.attributes.keys()].some((key) => key.startsWith("on"))) issues.push("HTML event handler attributes require inline handler compilation.")
       if (node.tag !== "script") continue
-      const body = bodies[index++]
+      index += 1
+      const body = node.raw
       const type = node.attributes.get("type")?.trim().toLowerCase() ?? ""
       if (type === "application/json" || type === "application/ld+json") continue
       if (type !== "" && type !== "text/javascript" && type !== "module") {
@@ -194,7 +173,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
         const prefix = "\n".repeat(preceding.length - 1) + " ".repeat(preceding.at(-1)!.length)
         inlinePaths.set(synthetic, path)
         scripts.push(synthetic)
-        code.push({ path: synthetic, code: prefix + body.body })
+        code.push({ path: synthetic, code: prefix + body.text })
       } else issues.push("Inline script text was not associated with its document node.")
     }
     html.push({

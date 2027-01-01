@@ -7,6 +7,8 @@ import { domStorage } from "./dom-storage"
 import type { SvelteTypeContext } from "./type-context"
 // AST extractor for Svelte 5 runes obligations across .svelte scripts and .svelte.ts/.js modules.
 import type { RawWriteOp } from "./extract-checks"
+import { parseSvelteSfc, type SvelteSfcResult } from "../../lang/svelte/parse"
+import type { SfcRejection } from "../../lang/vue/project-package"
 import { extractSvelteScripts, isSvelteSfcPath, mapScriptLineToSfc } from "./sfc"
 
 type TS = typeof import("typescript")
@@ -17,6 +19,14 @@ export type SvelteRuleId =
   | "svelte/effect-async-tracking-loss"
   | "svelte/state-raw-inplace-mutation"
   | "svelte/effect-missing-cleanup"
+
+export const SVELTE_RULE_IDS: readonly SvelteRuleId[] = [
+  "svelte/effect-state-cycle",
+  "svelte/derived-impure-write",
+  "svelte/effect-async-tracking-loss",
+  "svelte/state-raw-inplace-mutation",
+  "svelte/effect-missing-cleanup",
+]
 
 export interface SvelteObligation {
   readonly id: string
@@ -58,12 +68,12 @@ const extractFromSource = (
   mapLine: (l: number) => number,
   out: SvelteObligation[],
   types?: SvelteTypeContext,
-  template?: string
+  bindings?: ReadonlyMap<string, string | undefined>
 ): void => {
   const path = isSvelteSfcPath(file) ? `${file}.${kind === ts.ScriptKind.TS ? "ts" : "js"}` : file
   const sf = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true, kind)
   const program = lowerReactiveProgram(ts, sf, "svelte", false, new Set(), types?.(sf))
-  const dom = template ? domStorage(program, template) : new Map<string, string>()
+  const dom = bindings ? domStorage(program, bindings) : new Map<string, string>()
   for (const site of analyzeReactiveCycles(program)) {
     const graph = projectFeedback(program, site, dom)
     const decision = graph?.replay ?? site.decision
@@ -126,18 +136,36 @@ const extractFromSource = (
   }
 }
 
-const extractSfc = (ts: TS, file: string, code: string, out: SvelteObligation[], types?: SvelteTypeContext): void =>
-  extractSvelteScripts(code).forEach((b) =>
-    extractFromSource(ts, file, b.code, b.scriptKind === "ts" ? ts.ScriptKind.TS : ts.ScriptKind.JS, (l) => mapScriptLineToSfc(b, l), out, types, b.isModule ? undefined : code)
-  )
+/** One undecided obligation per rule, so that a component the compiler rejects never counts as checked. */
+const rejectedObligations = (file: string, { reason, line }: SfcRejection): readonly SvelteObligation[] =>
+  SVELTE_RULE_IDS.map((ruleId, index) => {
+    const ob: SvelteObligation = {
+      id: `${ruleId}:${index + 1}`,
+      ruleId,
+      file,
+      line,
+      status: "violation",
+      subject: "component",
+      message: reason,
+      detail: { kind: "effect-cycle", edge: "acyclic", hasGuard: false },
+    }
+    setReactiveCycleDecision(ob, { status: "unknown", level: "unverified", detail: reason })
+    return ob
+  })
 
-/** Extract Svelte 5 rune obligations from a `.svelte` SFC, `.svelte.ts`/`.svelte.js` module, or `.ts` file with rune calls. */
-export const extractSvelteObligations = (ts: TS, file: string, code: string, types?: SvelteTypeContext): readonly SvelteObligation[] => {
+/** Extract Svelte 5 rune obligations from a `.svelte` SFC, `.svelte.ts`/`.svelte.js` module, or `.ts` file with rune calls.
+ * `parsed` is the component model when the caller already read the file. */
+export const extractSvelteObligations = (ts: TS, file: string, code: string, types?: SvelteTypeContext, parsed?: SvelteSfcResult): readonly SvelteObligation[] => {
   const out: SvelteObligation[] = []
-  if (isSvelteSfcPath(file)) {
-    extractSfc(ts, file, code, out, types)
+  if (!isSvelteSfcPath(file)) {
+    extractFromSource(ts, file, code, file.endsWith(".js") ? ts.ScriptKind.JS : ts.ScriptKind.TS, (l) => l, out, types)
     return out
   }
-  extractFromSource(ts, file, code, file.endsWith(".js") ? ts.ScriptKind.JS : ts.ScriptKind.TS, (l) => l, out, types)
+  const component = parsed ?? parseSvelteSfc(code)
+  if (component.rejected) return rejectedObligations(file, component.rejected)
+  for (const block of extractSvelteScripts(code, component)) {
+    const kind = block.scriptKind === "ts" ? ts.ScriptKind.TS : ts.ScriptKind.JS
+    extractFromSource(ts, file, block.code, kind, (l) => mapScriptLineToSfc(block, l), out, types, block.isModule ? undefined : component.sfc.elementBindings)
+  }
   return out
 }

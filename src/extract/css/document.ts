@@ -1,3 +1,4 @@
+import { readHtmlTree, type HtmlNode } from "../../lang/html/parse"
 import { resolveCssPath } from "./paths"
 import { parseStylesheets, type CssSite, type CssSource, type Declaration } from "./syntax"
 
@@ -8,6 +9,12 @@ export interface DocumentElement extends CssSite {
   readonly previous?: DocumentElement
   readonly children: DocumentElement[]
   readonly order: number
+  /** Start of the tag in the source. Absent for an implied element. */
+  readonly offset?: number
+  /** True when the tree builder implied this element. Its line is then the line of its nearest written ancestor. */
+  readonly implied?: true
+  /** Source text between the tags of a script or style element, with its UTF-16 offset. */
+  readonly raw?: { readonly start: number; readonly text: string }
 }
 
 export interface CssDocument {
@@ -32,177 +39,94 @@ export interface CssDocumentOptions {
   readonly allowInlineStyle?: boolean
 }
 
-const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"])
-const implicitTreeTags = new Set(["html", "head", "body", "table", "tbody", "thead", "tfoot", "tr", "td", "th", "colgroup", "option", "optgroup", "p", "li", "dt", "dd"])
 const opaqueTreeTags = new Set(["svg", "math", "template", "iframe", "object", "dialog", "noscript", "slot", "select"])
-const rawTextTags = new Set(["style", "script", "textarea", "title", "xmp", "plaintext"])
+/** Elements whose text is not rendered as document text. */
+const hiddenTextTags = new Set(["html", "head", "script", "style", "title", "noscript", "iframe", "noembed", "noframes"])
+/** Elements whose markup stays text while scripting is enabled. */
+const unparsedTags = new Set(["noscript", "iframe", "noembed", "noframes"])
 
 const spaces = /[\t\n\f\r ]/
-const empty = (text: string): boolean => !/[^\t\n\f\r ]/.test(text)
-
-const readAttributes = (input: string): { readonly attributes: ReadonlyMap<string, string>; readonly valid: boolean } => {
-  const attributes = new Map<string, string>()
-  let i = 0
-  while (i < input.length) {
-    while (i < input.length && spaces.test(input[i]!)) i += 1
-    if (i === input.length) break
-    const name = /^[^\t\n\f\r "'<>/=]+/.exec(input.slice(i))?.[0]?.toLowerCase()
-    if (name === undefined) return { attributes, valid: false }
-    i += name.length
-    while (i < input.length && spaces.test(input[i]!)) i += 1
-    let value = ""
-    if (input[i] === "=") {
-      i += 1
-      while (i < input.length && spaces.test(input[i]!)) i += 1
-      const quote = input[i] === '"' || input[i] === "'" ? input[i]! : undefined
-      if (quote !== undefined) {
-        const end = input.indexOf(quote, i + 1)
-        if (end < 0) return { attributes, valid: false }
-        value = input.slice(i + 1, end)
-        i = end + 1
-      } else {
-        value = /^[^\t\n\f\r "'`<>=]+/.exec(input.slice(i))?.[0] ?? ""
-        if (value === "") return { attributes, valid: false }
-        i += value.length
-      }
-    }
-    if (value.includes("&")) return { attributes, valid: false }
-    if (!attributes.has(name)) attributes.set(name, value)
-  }
-  return { attributes, valid: true }
-}
 
 const isAncestor = (ancestor: DocumentElement, node: DocumentElement): boolean => {
   for (let cursor = node.parent; cursor !== undefined; cursor = cursor.parent) if (cursor === ancestor) return true
   return false
 }
 
+const depthOf = (node: HtmlNode): number => {
+  let depth = 0
+  for (let cursor: HtmlNode | undefined = node; cursor !== undefined; cursor = cursor.parent) depth += 1
+  return depth
+}
+
+/** Project the browser tree of one standards-mode document. A document in quirks mode, a frameset document
+ * and a document over the size limits have no projection. */
 export const readCssDocument = (html: CssSource, files: ReadonlyMap<string, CssSource>, options: CssDocumentOptions = {}): CssDocument | undefined => {
-  const text = html.source
-  const doctype = /^\s*<!doctype[\t\n\f\r ]+html[\t\n\f\r ]*>/i.exec(text)
-  if (doctype === null) return undefined
-  const stack: DocumentElement[] = []
+  const tree = readHtmlTree(html.source)
+  if (!tree.standards || tree.elements.length > 4096) return undefined
   const elements: DocumentElement[] = []
+  const projected = new Map<HtmlNode, DocumentElement>()
   const issues = new Set<string>()
   const sheets: CssSource[] = []
-  const chunks = new Map<DocumentElement, DocumentText[]>()
-  let line = 1
-  let i = 0
-  const consume = (end: number): void => {
-    line += (text.slice(i, end).match(/\r\n|[\n\r]/g) ?? []).length
-    i = end
-  }
-  const addText = (end: number): boolean => {
-    if (!options.collectText || end === i) return true
-    const parent = stack.at(-1)
-    const value = text.slice(i, end)
-    if (parent === undefined || parent.tag === "html" || parent.tag === "head") return empty(value)
-    const existing = chunks.get(parent) ?? []
-    existing.push({ beforeChild: parent.children.length, line, value })
-    chunks.set(parent, existing)
-    return true
-  }
-  consume(doctype[0].length)
-  while (i < text.length) {
-    const tagStart = text.indexOf("<", i)
-    if (tagStart < 0) {
-      if (!addText(text.length)) return undefined
-      break
-    }
-    if (stack.length === 0 && !empty(text.slice(i, tagStart))) return undefined
-    if (!addText(tagStart)) return undefined
-    consume(tagStart)
-    if (text.startsWith("<!--", i)) {
-      const end = text.indexOf("-->", i + 4)
-      if (end < 0) return undefined
-      consume(end + 3)
-      continue
-    }
-    const start = /^<(\/?)([A-Za-z][\w:-]*)/.exec(text.slice(i))
-    if (start === null) return undefined
-    const tag = start[2]!.toLowerCase()
-    let end = i + start[0].length
-    let quote: string | undefined
-    for (; end < text.length; end += 1) {
-      const char = text[end]!
-      if (quote !== undefined) {
-        if (char === quote) quote = undefined
-      } else if (char === '"' || char === "'") quote = char
-      else if (char === ">") break
-    }
-    if (end === text.length) return undefined
-    const attributes = readAttributes(text.slice(i + start[0].length, end))
-    const site = { file: html.filePath, line }
-    consume(end + 1)
-    if (start[1] === "/") {
-      if (stack.at(-1)?.tag !== tag || attributes.attributes.size > 0 || !attributes.valid) return undefined
-      stack.pop()
-      continue
-    }
-    const parent = stack.at(-1)
+  const chunks = new Map<DocumentElement, readonly DocumentText[]>()
+  for (const source of tree.elements) {
+    const { tag, raw } = source
+    // A browser does not run an unclosed script, and markup inside unparsed text is not a script entry.
+    if (depthOf(source) > 80 || raw?.closed === false) return undefined
+    // The text of an SVG or MathML script is parsed markup, which has no exact source slice.
+    if (tag === "script" && raw === undefined) return undefined
+    if (unparsedTags.has(tag) && source.text.some(({ value }) => value.toLowerCase().includes("<script"))) return undefined
+    const parent = source.parent && projected.get(source.parent)
+    const previous = parent?.children.at(-1)
+    const attributes = new Map([...source.attributes].map(([name, { value }]) => [name, value] as const))
     const node: DocumentElement = {
-      ...site,
+      file: html.filePath,
+      line: source.source?.line ?? parent?.line ?? 1,
       tag,
-      attributes: attributes.attributes,
+      attributes,
       children: [],
       order: elements.length,
-      ...(parent === undefined ? {} : { parent, ...(parent.children.length === 0 ? {} : { previous: parent.children.at(-1)! }) }),
+      ...(source.source ? { offset: source.source.offset } : { implied: true as const }),
+      ...(parent ? { parent } : {}),
+      ...(previous ? { previous } : {}),
+      ...(raw ? { raw: { start: raw.from, text: html.source.slice(raw.from, raw.to) } } : {}),
     }
-    if (opaqueTreeTags.has(tag) || tag.includes("-") || tag.includes(":")) issues.add(`element <${tag}> needs generated, foreign, or interactive DOM semantics`)
-    if (!attributes.valid || (implicitTreeTags.has(tag) && stack.some((item) => tag !== "html" && tag !== "head" && tag !== "body" && item.tag === tag))) return undefined
-    if ((!options.allowInlineStyle && node.attributes.has("style")) || [...node.attributes.keys()].some((key) => key.startsWith("on")))
-      issues.add("inline styling or event handlers are outside the static document model")
-    if (tag === "base" || tag === "script") issues.add(`<${tag}> can change stylesheet or document state`)
+    projected.set(source, node)
     elements.push(node)
     parent?.children.push(node)
-    if (tag === "link" && node.attributes.get("rel")?.toLowerCase().split(spaces).includes("stylesheet")) {
-      if (node.attributes.get("rel")?.includes("alternate") || node.attributes.has("disabled")) {
+    if (opaqueTreeTags.has(tag) || tag.includes("-") || tag.includes(":")) issues.add(`element <${tag}> needs generated, foreign, or interactive DOM semantics`)
+    if ((!options.allowInlineStyle && attributes.has("style")) || [...attributes.keys()].some((key) => key.startsWith("on")))
+      issues.add("inline styling or event handlers are outside the static document model")
+    if (tag === "base" || tag === "script") issues.add(`<${tag}> can change stylesheet or document state`)
+    if (options.collectText && !hiddenTextTags.has(tag) && source.text.length > 0)
+      chunks.set(
+        node,
+        source.text.map(({ beforeChild, line, value }) => ({ beforeChild, line, value }))
+      )
+    const media = attributes.get("media")
+    const condition = media ? { media } : {}
+    const relations = attributes.get("rel")?.toLowerCase().split(spaces) ?? []
+    if (tag === "link" && source.namespace === "html" && relations.includes("stylesheet")) {
+      if (relations.includes("alternate") || attributes.has("disabled")) {
         issues.add("an alternate or disabled stylesheet needs an active stylesheet selection")
       } else {
-        const reference = node.attributes.get("href")
+        const reference = attributes.get("href")
         const path = reference === undefined ? undefined : resolveCssPath(html.filePath, reference)
         const file = path === undefined ? undefined : files.get(path)
-        const media = node.attributes.get("media")
         if (file === undefined) issues.add(`stylesheet '${reference ?? ""}' is missing from the local snapshot`)
-        else sheets.push({ ...file, ...(media === undefined || media.length === 0 ? {} : { media }) })
+        else sheets.push({ ...file, ...condition })
       }
     }
-    if (voidTags.has(tag)) continue
-    if (rawTextTags.has(tag)) {
-      const close = new RegExp(`</${tag}[\\t\\n\\f\\r ]*>`, "ig")
-      close.lastIndex = i
-      const result = close.exec(text)
-      if (result === null) return undefined
-      if (tag === "style") {
-        const media = node.attributes.get("media")
-        const type = node.attributes.get("type")
-        if (type === undefined || type.toLowerCase() === "text/css")
-          sheets.push({
-            filePath: html.filePath,
-            source: "\n".repeat(line - 1) + text.slice(i, result.index),
-            ...(media === undefined || media.length === 0 ? {} : { media }),
-          })
-      }
-      if (options.collectText && tag === "textarea") chunks.set(node, [{ beforeChild: 0, line, value: text.slice(i, result.index) }])
-      consume(result.index + result[0].length)
-      continue
+    if (tag === "style") {
+      const type = attributes.get("type")
+      if (type !== undefined && type !== "" && type.toLowerCase() !== "text/css") continue
+      const line = raw?.line ?? source.text[0]?.line ?? node.line
+      sheets.push({ filePath: html.filePath, source: "\n".repeat(line - 1) + source.text.map(({ value }) => value).join(""), ...condition })
     }
-    stack.push(node)
-    if (stack.length > 80 || elements.length > 4096) return undefined
   }
-  const roots = elements.filter(({ parent }) => parent === undefined)
-  const root = roots.length === 1 && roots[0]?.tag === "html" ? roots[0] : undefined
+  const root = elements[0]
   const body = root?.children.find(({ tag }) => tag === "body")
-  if (stack.length > 0 || root === undefined || body === undefined || root.children.filter(({ tag }) => tag === "body").length !== 1) return undefined
-  if (!root.children.every(({ tag }) => tag === "head" || tag === "body")) return undefined
-  if (
-    elements.some(
-      (node) =>
-        node.tag !== "head" && node.tag !== "html" && node.tag !== "body" && node.parent?.tag === "head" && !["meta", "base", "link", "title", "style", "script"].includes(node.tag)
-    )
-  )
-    return undefined
-  return { file: html.filePath, root, body, elements, sheets, issues: [...issues], ...(options.collectText ? { text: chunks } : {}) }
+  if (root === undefined || body === undefined) return undefined
+  return { file: html.filePath, root, body, elements, sheets, issues: [...issues], ...(options.collectText ? { text: chunks, textIsDecoded: true } : {}) }
 }
 
 const formControls = new Set(["button", "input", "select", "textarea"])
@@ -219,6 +143,7 @@ export const canKeyboardFocus = (node: DocumentElement): boolean => {
 
 export const documentElementId = (node: DocumentElement): string => {
   const id = node.attributes.get("id")
+  if (node.implied) return `implied ${node.tag} in ${node.file}`
   return id === undefined ? `${node.tag} at ${node.file}:${node.line}` : `#${id}`
 }
 

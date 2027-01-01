@@ -11,3 +11,5 @@ export {
   wcagContrastInterval,
 } from "./contrast"
 export type { ColorInput, ContrastCheckResult, CvdKind, CvdStatePair, RgbaColor, RgbaInterval } from "./contrast"
+
+export { loadCssParser } from "../../lang/css/engine"

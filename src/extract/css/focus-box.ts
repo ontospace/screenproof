@@ -1,7 +1,7 @@
-import { singleColor } from "./color"
+import { typedValue } from "../../lang/css/declaration"
 import { cssWide, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
 import { addLengths, boundLength, cssLength, px, type CssLength, type LengthReferences } from "./lengths"
-import { cssWords, isIdent, type CssToken, type Declaration } from "./syntax"
+import { cssText, cssWords, isIdent, isSymbol, type CssToken, type Declaration } from "./syntax"
 import { cssValueText, type StyleValues } from "./values"
 
 export type Side = "top" | "right" | "bottom" | "left"
@@ -116,34 +116,13 @@ const borderComponent = (tokens: readonly CssToken[], declaration: Declaration, 
   }
   if (declaration.property.endsWith(`-${what}`)) return what === "style" ? wordValue(tokens, borderStyles) : length(tokens)
 
-  const cluster = cssWords(tokens)
-  let style: string | undefined
-  let width: readonly CssToken[] | undefined
-  let painted = false
-  for (const part of cluster) {
-    if (part.length === 1 && borderStyles.some((candidate) => isIdent(part[0], candidate))) {
-      if (style !== undefined) return invalid
-      style = part[0]!.value.toLowerCase()
-    } else if (part[0]?.kind === "number" || (part[0]?.kind === "ident" && ["thin", "medium", "thick", "calc", "min", "max", "clamp"].includes(part[0].value.toLowerCase()))) {
-      if (width !== undefined) return invalid
-      width = part
-    } else {
-      const color = singleColor(part)
-      if (painted || color.kind === "invalid") return invalid
-      if (color.kind !== "value") return unknown("border color needs value validation before the shorthand can be used")
-      painted = true
-    }
-  }
-  if (context !== undefined && width !== undefined) {
-    const value = length(width)
-    if (value.kind === "invalid" || value.kind === "unknown") return value
-  }
-  if (what === "style") return valueOf(style ?? "none")
-  return width === undefined
-    ? context?.borderKeywords === undefined
-      ? unknown("border uses the user-agent medium width")
-      : valueOf(px(context.borderKeywords.medium))
-    : length(width)
+  const border = typedValue("border", cssText(tokens))
+  if (border === undefined) return tokens.some((token) => isSymbol(token, "(")) ? unknown("border shorthand needs value validation") : invalid
+  if (what === "style") return valueOf(border.style)
+  // The component that reads as a width carries the exact authored number.
+  const width = cssWords(tokens).find((part) => typedValue("border-top-width", cssText(part)) !== undefined)
+  if (width !== undefined) return length(width)
+  return context?.borderKeywords === undefined ? unknown("border uses the user-agent medium width") : valueOf(px(context.borderKeywords.medium))
 }
 
 export const borderWidth = (values: StyleValues, side: Side, context?: BoxEdgeContext): CssValue<CssLength> => {

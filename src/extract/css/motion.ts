@@ -33,7 +33,6 @@ interface Frame {
 }
 
 const mergeFrames = (keyframes: KeyframesRule): CssValue<readonly Frame[]> => {
-  if (keyframes.syntaxIssue !== undefined) return unknown(keyframes.syntaxIssue)
   const frames = new Map<string, Frame>()
   for (const { offsets, declarations } of keyframes.frames) {
     const parsed = offsets.map(parseAnimationOffset)

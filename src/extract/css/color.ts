@@ -1,32 +1,9 @@
+import { typedValue } from "../../lang/css/declaration"
 import { compositeOverInterval, parseColor, type ColorInput } from "../../check/color/contrast"
 import { pointInterval } from "../../check/layout/interval"
 import { cssWide, invalid, unknown, unset, valueOf, type CssValue, type Reading } from "./cascade"
-import { cssWords, isIdent, isSymbol, splitCss, type CssToken, type Declaration } from "./syntax"
+import { cssText, cssWords, isSymbol, splitCss, type CssToken, type Declaration } from "./syntax"
 import { cssValueText, sameWord, type StyleValues } from "./values"
-
-const colorFunction = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|device-cmyk|contrast-color)\(/
-const imageFunction = /^(?:url|(?:repeating-)?(?:linear|radial|conic)-gradient|image|image-set|cross-fade|element|paint)\(/
-const namedSystemColor = new Set([
-  "accentcolor",
-  "accentcolortext",
-  "activetext",
-  "buttonborder",
-  "buttonface",
-  "buttontext",
-  "canvas",
-  "canvastext",
-  "field",
-  "fieldtext",
-  "graytext",
-  "highlight",
-  "highlighttext",
-  "linktext",
-  "mark",
-  "marktext",
-  "selecteditem",
-  "selecteditemtext",
-  "visitedtext",
-])
 
 export const singleColor = (tokens: readonly CssToken[]): Reading<string> => {
   const keyword = cssWide(tokens)
@@ -35,14 +12,12 @@ export const singleColor = (tokens: readonly CssToken[]): Reading<string> => {
   if (keyword === "unset") return unset
   if (keyword !== undefined) return unknown(`color uses ${keyword}`)
   const raw = tokens.length === 1 && tokens[0]?.kind === "ident" ? tokens[0].value : cssValueText(tokens)
-  const normalized = raw.toLowerCase()
-  if (normalized === "currentcolor") return valueOf("currentcolor")
+  if (raw.toLowerCase() === "currentcolor") return valueOf("currentcolor")
   const parsed = parseColor(raw)
   if (parsed.ok) return valueOf(raw)
-  if (parsed.malformed && (raw.startsWith("#") || /^rgba?\([^()]*\)$/i.test(raw) || /^color\(srgb [^()]*\)$/i.test(raw))) return invalid
-  if (cssWords(tokens).length !== 1) return invalid
-  if (normalized.includes("(") || namedSystemColor.has(normalized) || normalized.startsWith("-")) return unknown(`unsupported CSS paint '${raw}' (${parsed.reason})`)
-  return invalid
+  const functions = tokens.filter((token) => isSymbol(token, "(")).length
+  if ((parsed.malformed && functions <= 1) || cssWords(tokens).length !== 1) return invalid
+  return functions > 0 || typedValue("color", raw) !== undefined || raw.startsWith("-") ? unknown(`unsupported CSS paint '${raw}' (${parsed.reason})`) : invalid
 }
 
 interface BackgroundValue {
@@ -56,40 +31,13 @@ const background = (tokens: readonly CssToken[]): Reading<BackgroundValue> => {
   if (wide === "inherit") return unknown("background is explicitly inherited from an unmodeled parent")
   if (wide === "initial" || wide === "unset") return unset
   if (wide !== undefined) return unknown(`background uses ${wide}`)
-  const layers = splitCss(tokens, (token) => isSymbol(token, ","))
-  let color = "transparent"
-  let colored = false
-  let image = false
-  let clipText = false
-  for (let i = 0; i < layers.length; i += 1) {
-    const layer = layers[i]!
-    const pieces = cssWords(layer)
-    if (pieces.length === 0) return invalid
-    const components = new Set<string>()
-    for (const piece of pieces) {
-      const raw = cssValueText(piece).toLowerCase()
-      const resolved = singleColor(piece)
-      let component: string
-      if (resolved.kind === "value") {
-        if (colored || i !== layers.length - 1 || cssWide(piece) !== undefined) return invalid
-        color = resolved.value
-        colored = true
-        component = "color"
-      } else if (imageFunction.test(raw) || raw.startsWith("-webkit-image-set(") || raw === "none") {
-        image ||= raw !== "none"
-        component = "image"
-      } else if (["repeat", "space", "round", "no-repeat", "repeat-x", "repeat-y"].includes(raw)) component = "repeat"
-      else if (["scroll", "fixed", "local"].includes(raw)) component = "attachment"
-      else if (["border-box", "padding-box", "content-box", "text"].includes(raw)) {
-        clipText ||= raw === "text"
-        component = "clip/origin"
-      } else if (resolved.kind === "unknown" && colorFunction.test(raw)) return resolved
-      else return unknown(`background shorthand component '${raw}' needs CSS value and position resolution`)
-      if (components.has(component)) return unknown(`multiple background ${component} components need CSS shorthand validation`)
-      components.add(component)
-    }
-  }
-  return valueOf({ color, image, clipText })
+  const typed = typedValue("background", cssText(tokens))
+  if (typed === undefined) return unknown(`background shorthand '${cssValueText(tokens)}' needs CSS value and position resolution`)
+  const last = splitCss(tokens, (token) => isSymbol(token, ",")).at(-1) ?? []
+  const painted = cssWords(last).find((piece) => typedValue("color", cssText(piece)) !== undefined)
+  const color = painted === undefined ? valueOf("transparent") : singleColor(painted)
+  if (color.kind !== "value") return color
+  return valueOf({ color: color.value, image: typed.some((layer) => layer.image.type !== "none"), clipText: typed.some((layer) => layer.clip === "text") })
 }
 
 export const readBackgroundColor = (tokens: readonly CssToken[], declaration: Declaration): Reading<string> => {
@@ -109,10 +57,8 @@ export const readBackgroundImage = (tokens: readonly CssToken[], declaration: De
   }
   if (sameWord(tokens, "none")) return valueOf(false)
   if (cssWide(tokens) !== undefined) return readReset(tokens)
-  const layers = splitCss(tokens, (token) => isSymbol(token, ","))
-  return layers.every((layer) => sameWord(layer, "none") || imageFunction.test(cssValueText(layer).toLowerCase()))
-    ? valueOf(layers.some((layer) => !sameWord(layer, "none")))
-    : unknown(`cannot resolve background image '${cssValueText(tokens)}'`)
+  const layers = typedValue("background-image", cssText(tokens))
+  return layers === undefined ? unknown(`cannot resolve background image '${cssValueText(tokens)}'`) : valueOf(layers.some((layer) => layer.type !== "none"))
 }
 
 const readReset = (tokens: readonly CssToken[]): Reading<never> => {
@@ -127,7 +73,8 @@ const readBackgroundClip = (tokens: readonly CssToken[], declaration: Declaratio
     return result.kind === "value" ? valueOf(result.value.clipText) : result
   }
   if (cssWide(tokens) !== undefined) return readReset(tokens)
-  return valueOf(tokens.some((token) => isIdent(token, "text")))
+  const clips = typedValue("background-clip", cssText(tokens))
+  return clips === undefined ? unknown(`cannot resolve background clip '${cssValueText(tokens)}'`) : valueOf(clips.includes("text"))
 }
 
 const readTokenValue = (tokens: readonly CssToken[]): Reading<string> => {

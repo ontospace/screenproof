@@ -1,22 +1,10 @@
+import type { SupportsCondition } from "lightningcss"
 import { Cascade, cssWide, emptyCell, indexStyleRules, invalid, unknown, valueOf, type StyledRule } from "../cascade"
 import { readInlineDeclarations, type CssDocument, type DocumentElement, type DocumentText } from "../document"
-import { buildMediaModel, type MediaEnvironment, type MediaModel } from "../media"
+import { andTruth, buildMediaModel, negateTruth, orTruth, type MediaEnvironment, type MediaModel, type Truth } from "../media"
 import { LayoutUnsupported } from "../reflow/geometry"
 import { ROOT_SELECTOR, type DocumentInteraction } from "../selectors"
-import {
-  cssText,
-  isIdent,
-  isSymbol,
-  matchingEnd,
-  parseStylesheets,
-  tokenizeCss,
-  topLevelIndex,
-  trimCss,
-  type CssSource,
-  type CssToken,
-  type Declaration,
-  type Stylesheets,
-} from "../syntax"
+import { cssText, isIdent, parseStylesheets, tokenizeCss, type CssSource, type CssToken, type Declaration, type Stylesheets } from "../syntax"
 import { StyleValues } from "../values"
 
 export const readingFlows = ["normal", "source-order", "flex-visual", "flex-flow", "grid-rows", "grid-columns", "grid-order"] as const
@@ -52,39 +40,27 @@ export const withDirection = (document: CssDocument, direction: Direction): CssD
   return { ...document, root, body: elements.find((node) => node.tag === "body")!, elements, text }
 }
 
-const featureDeclaration = (tokens: readonly CssToken[], readingFlowSupported: boolean): boolean | undefined => {
-  const colon = topLevelIndex(tokens, 0, (token) => isSymbol(token, ":"))
-  if (colon < 1) return undefined
-  const property = cssText(trimCss(tokens.slice(0, colon))).toLowerCase()
-  const value = cssText(trimCss(tokens.slice(colon + 1))).toLowerCase()
+const plainDisplays = ["block", "inline", "inline-block", "none", "contents", "flow-root", "flex", "inline-flex", "grid", "inline-grid"]
+
+const featureDeclaration = (property: string, raw: string, readingFlowSupported: boolean): boolean | undefined => {
+  const value = raw.trim().toLowerCase()
   if (property === "reading-flow") return readingFlowSupported && readingFlows.some((flow) => flow === value)
-  if (property === "reading-order") {
-    const parsed = integer(trimCss(tokens.slice(colon + 1)))
-    return parsed === undefined ? undefined : readingFlowSupported
+  if (property === "reading-order") return integer(tokenizeCss(value)) === undefined ? undefined : readingFlowSupported
+  return property === "display" && plainDisplays.includes(value) ? true : undefined
+}
+
+const supportCondition = (condition: SupportsCondition | undefined, readingFlowSupported: boolean): Truth => {
+  if (condition?.type === "not") return negateTruth(supportCondition(condition.value, readingFlowSupported))
+  if (condition?.type === "and" || condition?.type === "or") {
+    const terms = condition.value.map((term) => supportCondition(term, readingFlowSupported))
+    return condition.type === "and" ? andTruth(terms) : orTruth(terms)
   }
-  if (property === "display" && ["block", "inline", "inline-block", "none", "contents", "flow-root", "flex", "inline-flex", "grid", "inline-grid"].includes(value)) return true
-  return undefined
-}
-
-const featureTest = (tokens: readonly CssToken[], readingFlowSupported: boolean): boolean | undefined => {
-  const terms = trimCss(tokens)
-  if (terms.length === 0) return undefined
-  const not = isIdent(terms[0], "not")
-  const query = not ? trimCss(terms.slice(1)) : terms
-  if (!isSymbol(query[0], "(") || matchingEnd(query, 0) !== query.length - 1) return undefined
-  const value = featureDeclaration(trimCss(query.slice(1, -1)), readingFlowSupported)
-  return value === undefined ? undefined : not ? !value : value
-}
-
-const supportCondition = (raw: string, readingFlowSupported: boolean): boolean | undefined => {
-  const tokens = tokenizeCss(raw)
-  if (!isSymbol(tokens[0], "@") || !isIdent(tokens[1], "supports")) return undefined
-  return featureTest(tokens.slice(2), readingFlowSupported)
+  return condition?.type === "declaration" ? featureDeclaration(condition.propertyId.property.toLowerCase(), condition.value, readingFlowSupported) : undefined
 }
 
 const supportRules = (rules: readonly StyledRule[], readingFlowSupported: boolean): readonly StyledRule[] =>
   rules.flatMap((rule) => {
-    const opaque = rule.opaque.map((value) => ({ value, applies: supportCondition(value, readingFlowSupported) }))
+    const opaque = rule.opaque.map((value) => ({ value, applies: supportCondition(value.supports, readingFlowSupported) }))
     if (opaque.some(({ applies }) => applies === false)) return []
     return [{ ...rule, opaque: opaque.filter(({ applies }) => applies === undefined).map(({ value }) => value) }]
   })

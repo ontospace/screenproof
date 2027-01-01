@@ -235,6 +235,16 @@ test("does not share a block or infer a main-thread wait across a shared worker 
   expect(waited.subject).toMatch(/^agent\.ts:5:\d+$/)
 }, 70_000)
 
+test("pairs each inline script with its own text after an abruptly closed comment", async () => {
+  const document = (order: string) =>
+    `<!doctype html><html><head><!--><script type="module">\n${connect} ${order}\n</script><!-- note --><script type="application/json">{}</script><template><script>throw 1</script></template></head><body></body></html>`
+  const agent = `self.addEventListener("message", ({data: message}) => { const view = new Uint8Array(message.payload, 1, 1); const result = view[0]; console.log(result); });`
+  const unsafe = await run(RACE, { "index.html": document("tube.postMessage({payload:data}); Atomics.store(ints, 0, 514);"), "agent.ts": agent })
+  expect(finding(unsafe, RACE).location).toMatch(/^(?:index\.html:2|agent\.ts:1):\d+$/)
+  const safe = await run(RACE, { "index.html": document("Atomics.store(ints, 0, 514); tube.postMessage({payload:data});"), "agent.ts": agent })
+  proof(safe, RACE, "RaceFree")
+}, 70_000)
+
 test("uses a real same-tab iframe and task boundary for sessionStorage conflicts", async () => {
   const files = {
     "index.html": `<!doctype html><html><head><script type="module" src="/home.js"></script></head><body><iframe src="frame.html"></iframe></body></html>`,

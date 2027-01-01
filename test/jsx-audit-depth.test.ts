@@ -162,13 +162,19 @@ describe("HTML and artifact language contexts", () => {
   })
 
   test("keeps unmodeled HTML contexts outside claims", () => {
-    const report = auditBundleSecurity([{ path: "legacy.html", content: '<frameset><frame src="old.html"></frameset>' }])
+    const report = auditBundleSecurity([{ path: "legacy.html", content: "<svg><script>run()</script></svg>" }])
     expect(report.issues.map(({ code, severity, level }) => [code, severity, level]).sort()).toEqual([
       ["inline-script", "inconclusive", "unverified"],
       ["javascript-url", "inconclusive", "unverified"],
       ["missing-csp", "inconclusive", "unverified"],
     ])
     expect(report.proved).toEqual([expect.objectContaining({ ruleId: "leaked-secret", level: "static-ir-proved" })])
+  })
+
+  test("reads frames from the browser tree of a frameset document", () => {
+    const audit = (url: string) => auditBundleSecurity([{ path: "legacy.html", content: `<frameset><frame src="${url}"></frameset>` }], new Set(["javascript-url"]))
+    expect(audit("old.html")).toMatchObject({ issues: [], proved: [{ ruleId: "javascript-url", level: "static-ir-proved" }] })
+    expect(audit("java&Tab;script:x")).toMatchObject({ issues: [{ code: "javascript-url", severity: "error", line: 1 }], proved: [] })
   })
 
   test("lowers static inline script and stylesheet operands without treating comments as URLs", () => {

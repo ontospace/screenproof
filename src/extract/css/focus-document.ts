@@ -1,3 +1,4 @@
+import { typedValue } from "../../lang/css/declaration"
 import { emitLayoutSmt2, lAdd, lConst, linearConstraint, lowerLinearSpec, lSub, lVar, type LinearConstraint, type LinearSpec } from "../../check/layout/constraints"
 import { checkExactLayout, formatLinearWitness, type LinearWitness } from "../../check/layout/linear-proof"
 import { parseColor } from "../../check/color/contrast"
@@ -61,8 +62,8 @@ const displayWords = [
   "list-item",
 ]
 const transparent = (values: StyleValues): boolean => {
-  const opacity = values.read("opacity", [], (tokens) => ({ kind: "value", value: cssValueText(tokens) }))
-  return opacity.kind === "value" && /^(?:[+-]?0+(?:\.0+)?|\.0+)%?$/.test(opacity.value)
+  const opacity = values.read("opacity", [], (tokens) => ({ kind: "value", value: typedValue("opacity", cssValueText(tokens)) }))
+  return opacity.kind === "value" && opacity.value === 0
 }
 
 const value = <T>(result: CssValue<T>, fallback: string): T | string => (result.kind === "value" ? result.value : result.kind === "unknown" ? result.reason : fallback)
@@ -162,7 +163,8 @@ const box = (input: ModelInput, document: CssDocument, node: DocumentElement, fo
   const zIndex = values.read<number>("z-index", [], (tokens) => {
     const raw = cssValueText(tokens)
     if (raw === "auto" || raw === "initial" || raw === "unset") return { kind: "value", value: 0 }
-    if (/^[+-]?\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) && Math.abs(Number(raw)) < 1e9) return { kind: "value", value: Number(raw) }
+    const index = typedValue("z-index", raw)
+    if (index?.type === "integer" && Math.abs(index.value) < 1e9) return { kind: "value", value: index.value }
     return { kind: "unknown", reason: `z-index '${raw}' needs computed stacking evidence` }
   })
   if (zIndex.kind === "unknown") return zIndex.reason

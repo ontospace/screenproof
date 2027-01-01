@@ -1,3 +1,4 @@
+import { decodeHtmlText } from "../../../lang/html/parse"
 import type { DocumentElement } from "../document"
 import { LayoutUnsupported, minus, plus, scale, sum, zero, type Dimension } from "./geometry"
 import type { ElementStyles, TextStyle } from "./styles"
@@ -50,43 +51,8 @@ export interface InlineGeometry<T> {
 }
 
 const nbsp = "\u00a0"
-const namedEntities: Readonly<Record<string, string>> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp, euro: "€", pound: "£", cent: "¢", yen: "¥" }
-const digits = "0123456789abcdef"
 const asciiLetter = (char: string): boolean => (char >= "a" && char <= "z") || (char >= "A" && char <= "Z")
 const space = (char: string): boolean => char === " " || char === "\t" || char === "\n" || char === "\f" || char === "\r"
-
-const decode = (node: DocumentElement, raw: string): string => {
-  let output = ""
-  for (let i = 0; i < raw.length; i += 1) {
-    const char = raw[i]!
-    if (char === "\r") {
-      output += "\n"
-      if (raw[i + 1] === "\n") i += 1
-    } else if (char === "\0") {
-      throw new LayoutUnsupported(node, "An HTML null character needs tokenizer error recovery.")
-    } else if (char !== "&" || (raw[i + 1] !== "#" && !asciiLetter(raw[i + 1] ?? ""))) output += char
-    else {
-      const end = raw.indexOf(";", i + 1)
-      if (end < 0 || end - i > 32) throw new LayoutUnsupported(node, "An HTML character reference needs entity decoding.")
-      const ref = raw.slice(i + 1, end)
-      let resolved = Object.hasOwn(namedEntities, ref) ? namedEntities[ref] : undefined
-      if (ref.startsWith("#")) {
-        const hex = ref[1]?.toLowerCase() === "x"
-        const body = ref.slice(hex ? 2 : 1)
-        const radix = hex ? 16 : 10
-        if (body.length > 0 && body.length < 9 && [...body.toLowerCase()].every((digit) => digits.indexOf(digit) >= 0 && digits.indexOf(digit) < radix)) {
-          const codePoint = Number.parseInt(body, radix)
-          if (codePoint > 0 && codePoint <= 0x10ffff && !(codePoint >= 0x80 && codePoint <= 0x9f) && !(codePoint >= 0xd800 && codePoint <= 0xdfff))
-            resolved = String.fromCodePoint(codePoint)
-        }
-      }
-      if (resolved === undefined) throw new LayoutUnsupported(node, `HTML reference '&${ref};' needs the complete named-entity or compatibility mapping.`)
-      output += resolved
-      i = end
-    }
-  }
-  return output
-}
 
 export class TextGeometry {
   readonly #growth = new Map<Dimension, Dimension>()
@@ -164,7 +130,7 @@ export class TextGeometry {
       if (input.kind !== "text") continue
       const { node } = input
       const text = this.styles.text(node)
-      const value = this.textIsDecoded ? input.value.replaceAll("\r\n", "\n").replaceAll("\r", "\n") : decode(node, input.value)
+      const value = this.textIsDecoded ? input.value.replaceAll("\r\n", "\n").replaceAll("\r", "\n") : decodeHtmlText(input.value)
       if (value.length === 0) continue
       const multiline = text.whiteSpace !== "nowrap" && text.whiteSpace !== "pre"
       const preserve = text.whiteSpace === "pre" || text.whiteSpace === "pre-wrap" || text.whiteSpace === "break-spaces"

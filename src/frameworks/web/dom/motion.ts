@@ -1,9 +1,11 @@
 import { cssText, cssWords, isIdent, isSymbol, splitCss, type CssToken, type Declaration } from "../../../extract/css/syntax"
-import { cssWide, invalid, unset, valueOf, type Reading } from "../../../extract/css/cascade"
-import { timingFunction } from "../../../extract/css/animation-values"
+import { cssWide, invalid, unknown, unset, valueOf, type Reading } from "../../../extract/css/cascade"
+import { propertyName, typedValue } from "../../../lang/css/declaration"
+import { authoredNumbers } from "../../../lang/css/math"
+import { easing, exactTime, inexactTime } from "../../../extract/css/animation-values"
 import { addRat, decimalRational, mulRat, type Rational } from "../../../check/layout/rational"
 import { type DomNode, type DomSnapshot, Unsupported } from "./model"
-import { displayOf, cssTime, type DomStyles } from "./styles"
+import { displayOf, type DomStyles } from "./styles"
 import { cssDecimal } from "../../../extract/css/scalar"
 
 interface Transition {
@@ -15,47 +17,52 @@ interface Transition {
 
 const defaults: Transition = { property: "all", duration: 0, delay: 0, behavior: "normal" }
 
+const lowerName = (id: object): string => {
+  const name = propertyName(id)
+  return name.startsWith("--") ? name : name.toLowerCase()
+}
+
+const needsMath = (tokens: readonly CssToken[], subject: string): Reading<never> =>
+  tokens.some((token) => isSymbol(token, "(")) ? unknown(`A CSS ${subject} expression needs browser computation.`) : invalid
+
 const transitionItem = (tokens: readonly CssToken[]): Reading<Transition> => {
-  let property: string | undefined
-  let duration: number | undefined
-  let delay: number | undefined
-  let behavior: Transition["behavior"] | undefined
-  let easing = false
-  for (const component of cssWords(tokens)) {
-    const time = cssTime(component)
-    if (time.kind === "unknown") return time
-    if (time.kind === "value") {
-      if (duration === undefined && time.value >= 0) duration = time.value
-      else if (duration !== undefined && delay === undefined) delay = time.value
-      else return invalid
-      continue
-    }
-    if (component.length === 1 && (isIdent(component[0], "normal") || isIdent(component[0], "allow-discrete")) && behavior === undefined) {
-      behavior = isIdent(component[0], "normal") ? "normal" : "allow-discrete"
-      continue
-    }
-    const timing = timingFunction(component)
-    if (timing.kind === "value" || timing.kind === "unknown") {
-      if (easing) return invalid
-      easing = true
-      continue
-    }
-    if (property !== undefined || component.length !== 1 || component[0]?.kind !== "ident") return invalid
-    property = component[0].value.startsWith("--") ? component[0].value : component[0].value.toLowerCase()
-  }
-  return valueOf({ property: property ?? defaults.property, duration: duration ?? 0, delay: delay ?? 0, behavior: behavior ?? "normal" })
+  // lightningcss has no transition-behavior component. It can appear once, in any position.
+  const isBehavior = (word: readonly CssToken[]): boolean => word.length === 1 && (isIdent(word[0], "normal") || isIdent(word[0], "allow-discrete"))
+  const words = cssWords(tokens)
+  const behaviors = words.filter(isBehavior)
+  if (behaviors.length > 1) return invalid
+  const behavior = isIdent(behaviors[0]?.[0], "allow-discrete") ? "allow-discrete" : "normal"
+  // The output stops of linear() do not change the time of an event.
+  const rest = words.filter((word) => !isBehavior(word)).map((word) => (isIdent(word[0], "linear") && isSymbol(word[1], "(") ? "linear" : cssText(word)))
+  if (rest.length === 0) return valueOf({ ...defaults, behavior })
+  const items = typedValue("transition", rest.join(" "))
+  const item = items?.[0]
+  if (item === undefined || items?.length !== 1) return needsMath(tokens, "transition")
+  const numbers = authoredNumbers(tokens)
+  if (easing(item.timingFunction, numbers).kind === "invalid") return invalid
+  const duration = item.duration.value === 0 ? 0 : exactTime(item.duration, numbers)
+  const delay = item.delay.value === 0 ? 0 : exactTime(item.delay, numbers)
+  if (duration === undefined || delay === undefined) return inexactTime
+  return duration < 0 ? invalid : valueOf({ property: lowerName(item.property), duration, delay, behavior })
 }
 
 const longhand = <K extends keyof Transition>(key: K, tokens: readonly CssToken[]): Reading<Transition[K]> => {
-  if (key === "delay" || key === "duration") {
-    const time = cssTime(tokens)
-    if (time.kind === "value" && key === "duration" && time.value < 0) return invalid
-    return time as Reading<Transition[K]>
+  const text = cssText(tokens)
+  const read = (): Reading<Transition[keyof Transition]> => {
+    if (key === "delay" || key === "duration") {
+      const [time] = typedValue(key === "delay" ? "transition-delay" : "transition-duration", text) ?? []
+      if (time === undefined) return needsMath(tokens, "time")
+      const value = exactTime(time, authoredNumbers(tokens))
+      return value === undefined ? inexactTime : key === "duration" && value < 0 ? invalid : valueOf(value)
+    }
+    if (key === "property") {
+      const [id] = typedValue("transition-property", text) ?? []
+      return id === undefined ? invalid : valueOf(lowerName(id))
+    }
+    const word = tokens.length === 1 ? text.toLowerCase() : ""
+    return word === "normal" || word === "allow-discrete" ? valueOf(word) : invalid
   }
-  if (tokens.length !== 1 || tokens[0]?.kind !== "ident") return invalid
-  const value = tokens[0].value.startsWith("--") ? tokens[0].value : tokens[0].value.toLowerCase()
-  if (key === "behavior" && value !== "normal" && value !== "allow-discrete") return invalid
-  return valueOf(value as Transition[K])
+  return read() as Reading<Transition[K]>
 }
 
 const listReader = <K extends keyof Transition>(key: K, tokens: readonly CssToken[], declaration: Declaration): Reading<readonly Transition[K][]> => {
@@ -205,7 +212,6 @@ export const motionEvents = (
       const frame = styles.keyframes(state, node, item.name)
       if (frame.kind === "unknown") throw new Unsupported(node.site, frame.reason)
       if (frame.kind !== "value") continue
-      if (frame.value.syntaxIssue !== undefined) throw new Unsupported(node.site, frame.value.syntaxIssue)
       const previousSlot = oldAnimations[instance]
       if (previousSlot?.name !== item.name && oldAnimations.some((old) => old.name === item.name))
         throw new Unsupported(node.site, "An existing CSS animation moved to a new slot; its current playback clock must be remapped.")

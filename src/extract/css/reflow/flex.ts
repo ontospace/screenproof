@@ -1,10 +1,12 @@
 import { normalizeExactExpr } from "../../../check/layout/constraints"
 import { addRat, compareRat, decimalRational, divRat, mulRat, ONE, ZERO, type Rational } from "../../../check/layout/rational"
+import { typedValue } from "../../../lang/css/declaration"
+import { authoredNumbers, decimalOr } from "../../../lang/css/math"
 import { cssWide, unknown, unset, valueOf, type Reading } from "../cascade"
 import type { DocumentElement } from "../document"
 import { cssLength } from "../lengths"
 import { cssExactNumber } from "../scalar"
-import { cssText, cssWords, isIdent, type CssToken } from "../syntax"
+import { cssText, cssWords, isIdent, tokenizeCss, type CssToken } from "../syntax"
 import { blockEdges, constrainedSize, contentSize, decorationHeight, decorationWidth, inlineEdges, type BoxInput, type BoxStyle } from "./box-model"
 import type { ContentFlow, FlowLayout, LocalBox, PositionedBox } from "./flow"
 import { LayoutUnsupported, minus, plus, scale, sum, zero, type Dimension } from "./geometry"
@@ -57,27 +59,14 @@ const readPart = <T>(
 const numeric = (part: readonly CssToken[]): number | undefined => (part.length === 1 && part[0]?.kind === "number" ? cssExactNumber(part[0].value, 0, 1e6) : undefined)
 
 const flexShorthand = (parts: readonly (readonly CssToken[])[]): readonly [number, number, readonly CssToken[] | undefined] | undefined => {
-  if (parts.length === 0 || parts.length > 3) return undefined
-  const first = parts[0]!
-  if (first.length === 1 && parts.length === 1) {
-    if (isIdent(first[0], "none")) return [0, 0, undefined]
-    if (isIdent(first[0], "auto")) return [1, 1, undefined]
-  }
-  const factors: number[] = []
-  let basis: readonly CssToken[] | undefined
-  for (const part of parts) {
-    const value = numeric(part)
-    if (value !== undefined && factors.length < 2) {
-      if (value < 0) return undefined
-      factors.push(value)
-    } else if (basis === undefined && (value === undefined || value === 0)) basis = part
-    else return undefined
-  }
-  const percentage: readonly CssToken[] = [
-    { kind: "number", value: "0", text: "0", line: first[0]?.line ?? 1 },
-    { kind: "symbol", value: "%", text: "%", line: first[0]?.line ?? 1 },
-  ]
-  return [factors[0] ?? 1, factors[1] ?? 1, basis ?? percentage]
+  const typed = typedValue("flex", parts.map(cssText).join(" "))
+  if (typed === undefined) return undefined
+  const numbers = authoredNumbers(parts.flat())
+  const [grow, shrink] = [typed.grow, typed.shrink].map((factor) => decimalOr(numbers, factor, factor === 0 ? 0 : 1))
+  if (grow === undefined || shrink === undefined || Number(grow) < 0 || Number(shrink) < 0) return undefined
+  if (typed.basis.type === "auto") return [Number(grow), Number(shrink), undefined]
+  const basis = parts.find((part) => numeric(part) === undefined) ?? (typed.basis.value.type === "percentage" ? tokenizeCss("0%") : tokenizeCss("0"))
+  return [Number(grow), Number(shrink), basis]
 }
 
 const flexFactor = (flow: FlowLayout, node: DocumentElement, factor: "grow" | "shrink"): number => {

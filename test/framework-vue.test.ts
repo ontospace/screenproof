@@ -40,12 +40,12 @@ describe("Vue 3 framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThanOrEqual(15)
   })
 
-  test("SFC extractor maps exact line offsets and skips comments and src scripts", () => {
+  test("SFC extractor maps exact line offsets and skips comments", () => {
     const sfc = [
       "<!--",
       '<script lang="ts">const ignored = 1</script>',
       "-->",
-      '<script src="./external.ts"></script>',
+      "",
       '<script lang="ts">',
       "export interface Props { count: number }",
       "</script>",
@@ -65,6 +65,9 @@ describe("Vue 3 framework plugin", () => {
     expect(blocks[1]!.lang).toBe("ts")
     expect(mapSfcLine(blocks[1]!, 3)).toBe(10)
     expect(syntheticSfcPath("src/App.vue", blocks[1]!)).toBe("src/App.vue.__script1.ts")
+    expect(extractVueScriptBlocks('<script src="./external.ts"></script>\n<template><p /></template>')).toEqual([])
+    // Vue permits one normal script, so a src script beside an inline script is an invalid component.
+    expect(() => extractVueScriptBlocks('<script src="./external.ts"></script>\n<script>\nexport default {}\n</script>')).toThrow("rejected this component")
   })
 
   test("cue returns false quickly on non-Vue projects and true for .vue or Pinia imports", () => {

@@ -215,7 +215,6 @@ const spans = (styles: DomStyles, state: DomSnapshot, nodes: readonly DomNode[])
       const keyframes = styles.keyframes(state, node, anim.name)
       if (keyframes.kind === "unknown") throw new Unsupported(node.site, keyframes.reason)
       if (keyframes.kind !== "value") continue
-      if (keyframes.value.syntaxIssue !== undefined) throw new Unsupported(node.site, keyframes.value.syntaxIssue)
       const flags = new Set<string>()
       for (const frame of keyframes.value.frames)
         for (const decl of frame.declarations) {

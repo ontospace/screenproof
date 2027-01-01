@@ -1,3 +1,4 @@
+import { readSmtInteger } from "../../smt-output"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -327,13 +328,13 @@ export const analyzeCompositorAnimations = async (
         if (result.status !== "unsat") incomplete.add(`Layer budget at line ${target.line}: ${result.reason ?? result.status}.`)
         continue
       }
-      const count = /\(define-fun\s+layers\s+\(\)\s+Int\s+(\d+)\)/.exec(result.model ?? "")?.[1]
-      if (count === undefined || BigInt(count) > BigInt(target.maxLayers) || BigInt(count) * bytesPerLayer <= BigInt(budgetBytes)) {
+      const count = readSmtInteger(result.model, "layers")
+      if (count === undefined || count > BigInt(target.maxLayers) || count * bytesPerLayer <= BigInt(budgetBytes)) {
         incomplete.add(`Layer counterexample at line ${target.line} could not be replayed.`)
         continue
       }
       smtQuery = query
-      const bytes = BigInt(count) * bytesPerLayer
+      const bytes = count * bytesPerLayer
       const witness = `${target.origin}: ${count} simultaneous ${width}×${height} RGBA layers require ${bytes} bytes (budget ${budgetBytes} bytes).`
       record({
         code: "gpu-layer-explosion",
