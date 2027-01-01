@@ -1,72 +1,51 @@
 // P7 declarative RouteTable verifier (shadowing, ambiguity, auth-gate reachability, redirect allowlist, round-trip).
 import { always, both, searchCondition } from "./condition"
 import { isRouteReportClean, sameSegmentCount, shadowsEarlier } from "./rules"
-import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteTable } from "./types"
+import { optionalVariants, publicSegments, routeSegments, splitPattern } from "./segments"
+import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteSegment, RouteTable } from "./types"
 
-type Segment = { readonly kind: "static"; readonly value: string } | { readonly kind: "param"; readonly name: string; readonly optional: boolean } | { readonly kind: "wildcard" }
+type Segment = RouteSegment
 
 const splitPath = (raw: string): string[] => {
   const clean = raw.split("?")[0]?.split("#")[0] ?? raw
   return clean.split("/").filter((s) => s.length > 0)
 }
 
-const parsePattern = (pattern: string): Segment[] => {
-  if (pattern === "/" || pattern === "") return []
-  return splitPath(pattern).map((seg): Segment => {
-    if (seg === "*" || seg.startsWith("*")) return { kind: "wildcard" }
-    if (seg.startsWith(":")) {
-      const optional = seg.endsWith("?")
-      const name = optional ? seg.slice(1, -1) : seg.slice(1)
-      return { kind: "param", name, optional }
+const matchVariant = (segments: readonly Segment[], pathParts: readonly string[]): Record<string, string> | undefined => {
+  const params: Record<string, string> = {}
+  for (const [i, seg] of segments.entries()) {
+    if (seg.kind === "wildcard") {
+      params["*"] = pathParts.slice(i).map(decodeURIComponent).join("/")
+      return params
     }
-    return { kind: "static", value: seg }
-  })
+    const part = pathParts[i]
+    if (part === undefined) return undefined
+    if (seg.kind === "param") params[seg.name] = decodeURIComponent(part)
+    else if (part !== seg.value) return undefined
+  }
+  return segments.length === pathParts.length ? params : undefined
 }
 
 const matchSegments = (segments: readonly Segment[], pathParts: readonly string[]): Record<string, string> | undefined => {
-  const params: Record<string, string> = {}
-  let si = 0
-  let pi = 0
-  while (si < segments.length) {
-    const seg = segments[si]
-    if (seg === undefined) break
-    if (seg.kind === "wildcard") {
-      params["*"] = pathParts.slice(pi).map(decodeURIComponent).join("/")
-      return params
-    }
-    const part = pathParts[pi]
-    if (seg.kind === "static") {
-      if (part === undefined || part !== seg.value) return undefined
-      si += 1
-      pi += 1
-    } else if (part === undefined) {
-      if (seg.optional) {
-        si += 1
-      } else {
-        return undefined
-      }
-    } else {
-      params[seg.name] = decodeURIComponent(part)
-      si += 1
-      pi += 1
-    }
+  for (const variant of optionalVariants(segments)) {
+    const params = matchVariant(variant, pathParts)
+    if (params !== undefined) return params
   }
-  return pi === pathParts.length ? params : undefined
+  return undefined
 }
 
 const isRouteGroup = (part: string): boolean => part.startsWith("(") && part.endsWith(")")
 
-const qualifiedSegments = (pattern: string, pathParts: readonly string[]): readonly Segment[] | undefined => {
-  const patternParts = splitPath(pattern)
+const qualifiedSegments = (segments: readonly Segment[], pathParts: readonly string[]): readonly Segment[] | undefined => {
   let index = 0
-  for (const patternPart of patternParts) {
+  for (const segment of segments) {
     const actual = pathParts[index]
-    if (isRouteGroup(patternPart)) {
+    if (segment.kind === "group") {
       if (actual !== undefined && isRouteGroup(actual)) {
-        if (actual !== patternPart) return undefined
+        if (actual !== segment.value) return undefined
         index += 1
       }
-    } else if (patternPart.startsWith("*")) {
+    } else if (segment.kind === "wildcard") {
       if (pathParts.slice(index).some(isRouteGroup)) return undefined
       index = pathParts.length
     } else if (actual !== undefined) {
@@ -75,7 +54,7 @@ const qualifiedSegments = (pattern: string, pathParts: readonly string[]): reado
     }
   }
   if (pathParts.slice(index).some(isRouteGroup)) return undefined
-  return parsePattern(`/${patternParts.filter((part) => !isRouteGroup(part)).join("/")}`)
+  return segments.filter((segment) => segment.kind !== "group")
 }
 
 /** Parse a concrete URL path against a `RouteTable` in declaration order. */
@@ -83,7 +62,7 @@ export const parseRoute = (table: RouteTable, path: string): ParsedRoute | undef
   const parts = splitPath(path)
   for (const route of table.routes) {
     const qualified = route.qualifiedPattern !== undefined && parts.some(isRouteGroup)
-    const segments = qualified ? qualifiedSegments(route.qualifiedPattern!, parts) : parsePattern(route.pattern)
+    const segments = qualified ? qualifiedSegments(route.qualifiedSegments ?? splitPattern(route.qualifiedPattern!), parts) : routeSegments(route)
     if (segments === undefined) continue
     const params = matchSegments(segments, qualified ? parts.filter((part) => !isRouteGroup(part)) : parts)
     if (params !== undefined) return { routeId: route.id, pattern: route.pattern, params }
@@ -92,12 +71,13 @@ export const parseRoute = (table: RouteTable, path: string): ParsedRoute | undef
 }
 
 /** Format a route pattern with concrete parameter values. */
-export const formatRoute = (pattern: string, params: Readonly<Record<string, string>>): string => {
-  const segs = parsePattern(pattern)
+export const formatRoute = (pattern: string, params: Readonly<Record<string, string>>): string => formatSegments(publicSegments(pattern), pattern, params)
+
+const formatSegments = (segs: readonly Segment[], pattern: string, params: Readonly<Record<string, string>>): string => {
   if (segs.length === 0) return "/"
   const out: string[] = []
   for (const seg of segs) {
-    if (seg.kind === "static") out.push(seg.value)
+    if (seg.kind === "static" || seg.kind === "group") out.push(seg.value)
     else if (seg.kind === "wildcard") {
       const val = params["*"] ?? ""
       if (val.length > 0) out.push(...val.split("/").map(encodeURIComponent))
@@ -113,44 +93,39 @@ export const formatRoute = (pattern: string, params: Readonly<Record<string, str
   return `/${out.join("/")}`
 }
 
-const minLen = (segs: readonly Segment[]): number => segs.filter((s) => s.kind === "static" || (s.kind === "param" && !s.optional)).length
-const hasWildcard = (segs: readonly Segment[]): boolean => segs.some((s) => s.kind === "wildcard")
-
-const patternsOverlap = (a: readonly Segment[], b: readonly Segment[]): boolean => {
-  const aWild = hasWildcard(a)
-  const bWild = hasWildcard(b)
-  if (!aWild && !bWild) {
-    const aMin = minLen(a)
-    const bMin = minLen(b)
-    if (a.length < bMin || b.length < aMin) return false
-  }
-  const limit = Math.max(a.length, b.length)
-  for (let i = 0; i < limit; i += 1) {
+const variantsOverlap = (a: readonly Segment[], b: readonly Segment[]): boolean => {
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
     const sa = a[i]
     const sb = b[i]
     if (sa?.kind === "wildcard" || sb?.kind === "wildcard") return true
-    if (sa === undefined && sb !== undefined) return sb.kind === "param" && sb.optional
-    if (sb === undefined && sa !== undefined) return sa.kind === "param" && sa.optional
-    if (sa?.kind === "static" && sb?.kind === "static" && sa.value !== sb.value) return false
+    if (sa === undefined || sb === undefined) return false
+    if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
+  }
+  return true
+}
+
+const patternsOverlap = (a: readonly Segment[], b: readonly Segment[]): boolean => {
+  const others = optionalVariants(b)
+  return optionalVariants(a).some((variant) => others.some((other) => variantsOverlap(variant, other)))
+}
+
+const variantSubsumes = (earlier: readonly Segment[], later: readonly Segment[]): boolean => {
+  for (let i = 0; i < Math.max(earlier.length, later.length); i += 1) {
+    const se = earlier[i]
+    const sl = later[i]
+    if (se?.kind === "wildcard") return true
+    if (se === undefined || sl === undefined || sl.kind === "wildcard") return false
+    if (se.kind === "static" && (sl.kind !== "static" || sl.value !== se.value)) return false
   }
   return true
 }
 
 const subsumes = (earlier: readonly Segment[], later: readonly Segment[]): boolean => {
-  for (let i = 0; i < Math.max(earlier.length, later.length); i += 1) {
-    const se = earlier[i]
-    const sl = later[i]
-    if (se?.kind === "wildcard") return true
-    if (se === undefined) return sl === undefined || (sl.kind === "param" && sl.optional)
-    if (sl === undefined) return se.kind === "param" && se.optional
-    if (se.kind === "static") {
-      if (sl.kind !== "static" || sl.value !== se.value) return false
-    } else if (sl.kind === "wildcard") {
-      return false
-    }
-  }
-  return true
+  const covers = optionalVariants(earlier)
+  return optionalVariants(later).every((variant) => covers.some((cover) => variantSubsumes(cover, variant)))
 }
+
+const isOptional = (segment: Segment): boolean => "optional" in segment && segment.optional === true
 
 const isExactSameShape = (a: readonly Segment[], b: readonly Segment[]): boolean => {
   if (!sameSegmentCount(a.length, b.length)) return false
@@ -158,7 +133,7 @@ const isExactSameShape = (a: readonly Segment[], b: readonly Segment[]): boolean
     const sa = a[i]
     const sb = b[i]
     if (sa === undefined || sb === undefined) return false
-    if (sa.kind !== sb.kind) return false
+    if (sa.kind !== sb.kind || isOptional(sa) !== isOptional(sb)) return false
     if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
   }
   return true
@@ -221,9 +196,8 @@ const checkRedirectTarget = (
 const isFileSystemRoute = (route: RouteEntry): boolean => route.id.startsWith("nextjs-app:") || route.id.startsWith("nextjs-pages:") || route.id.startsWith("expo-router:")
 
 const segmentSpecificity = (seg: Segment): number => {
-  if (seg.kind === "static") return 3
   if (seg.kind === "param") return seg.optional ? 1 : 2
-  return 0
+  return seg.kind === "wildcard" ? 0 : 3
 }
 
 /** Return true when two file-system routes differ at their first non-equal segment by specificity (static > param > wildcard). */
@@ -245,7 +219,7 @@ const hasClearFsPrecedence = (a: readonly Segment[], b: readonly Segment[]): boo
 export const verifyRouteTable = (table: RouteTable): RouteReport => {
   const findings: RouteFinding[] = []
   const routeById = new Map<string, RouteEntry>()
-  const parsed = table.routes.map((r) => ({ route: r, segs: parsePattern(r.pattern) }))
+  const parsed = table.routes.map((r) => ({ route: r, segs: routeSegments(r) }))
 
   for (const r of table.routes) {
     if (routeById.has(r.id)) {
@@ -353,7 +327,7 @@ export const verifyRouteRoundTrip = (table: RouteTable, cases: readonly RoundTri
     }
     let formatted: string
     try {
-      formatted = formatRoute(route.pattern, c.params)
+      formatted = formatSegments(routeSegments(route), route.pattern, c.params)
     } catch (err) {
       findings.push({
         severity: "error",

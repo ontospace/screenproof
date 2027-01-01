@@ -1,6 +1,7 @@
 // Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
 import type { RouteCondition } from "../check/routing/condition"
-import type { RouteEntry, RouteTable } from "../check/routing/types"
+import { publicSegments } from "../check/routing/segments"
+import type { RouteEntry, RouteSegment, RouteTable } from "../check/routing/types"
 import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
 import { getCalleeName, getObjProp } from "./ast-helpers"
 import { expoAppPath, expandExpoGroups, enrichExpoRoutes, expoPlatformSuffix, type ExpoRouteMetadata } from "./routes-expo"
@@ -12,6 +13,7 @@ type TsSourceFile = import("typescript").SourceFile
 export interface ExtractedRouteMeta {
   readonly id: string
   readonly pattern: string
+  readonly segments: readonly RouteSegment[]
   readonly file: string
   readonly line?: number
   readonly source: "react-router" | "nextjs-app" | "nextjs-pages" | "expo-router"
@@ -56,49 +58,41 @@ const joinRoutePaths = (parent: string, child: string): string => {
   return normalizePath(`${base}/${child}`)
 }
 
-const fsSegmentToPattern = (seg: string): string | undefined => {
-  if (seg.startsWith("(") && seg.endsWith(")")) return undefined
-  if (seg.startsWith("@")) return undefined
-  const catchAllOpt = /^\[\[\.\.\.([^\]]+)\]\]$/.exec(seg)
-  if (catchAllOpt !== null) return "*"
-  const catchAll = /^\[\.\.\.([^\]]+)\]$/.exec(seg)
-  if (catchAll !== null) return "*"
-  const dyn = /^\[([^\]]+)\]$/.exec(seg)
-  if (dyn !== null && dyn[1] !== undefined) return `:${dyn[1]}`
-  return seg
+/** One folder or file name of a file-system router. A parallel slot (`@name`) has no segment. */
+const fileSegment = (name: string): RouteSegment | undefined => {
+  if (name.startsWith("(") && name.endsWith(")")) return { kind: "group", value: name }
+  if (name.startsWith("@")) return undefined
+  if (/^\[\[\.\.\.[^\]]+\]\]$/.test(name)) return { kind: "wildcard" }
+  if (/^\[\.\.\.[^\]]+\]$/.test(name)) return { kind: "wildcard", required: true }
+  const param = /^\[([^\]]+)\]$/.exec(name)?.[1]
+  return param === undefined ? { kind: "static", value: name } : { kind: "param", name: param, optional: false }
 }
 
-const segmentsToPattern = (segs: readonly string[]): string => {
-  const mapped: string[] = []
-  for (const s of segs) {
-    const conv = fsSegmentToPattern(s)
-    if (conv !== undefined) mapped.push(conv)
-  }
-  if (mapped.length === 0) return "/"
-  return normalizePath(`/${mapped.join("/")}`)
+const segmentText = (segment: RouteSegment): string =>
+  segment.kind === "wildcard" ? "*" : segment.kind === "param" ? `:${segment.name}${segment.optional ? "?" : ""}` : segment.value
+
+const fileRoute = (names: readonly string[]): { readonly pattern: string; readonly segments: readonly RouteSegment[] } => {
+  const segments = names.flatMap((name) => fileSegment(name) ?? []).filter((segment) => segment.kind !== "group")
+  return { pattern: `/${segments.map(segmentText).join("/")}`, segments }
 }
 
-const patternCounts = (pattern: string): readonly [number, number, number] => {
-  if (pattern === "/") return [0, 0, 0]
-  const segs = pattern.split("/").filter((s) => s.length > 0)
-  let stat = 0
-  let dyn = 0
-  let wild = 0
-  for (const seg of segs) {
-    if (seg === "*") wild += 1
-    else if (seg.startsWith(":")) dyn += 1
-    else stat += 1
-  }
-  return [stat, dyn, wild]
+const qualifiedName = (name: string): string => {
+  const segment = fileSegment(name)
+  return segment === undefined ? name : segmentText(segment)
 }
 
-const comparePatterns = (a: string, b: string): number => {
-  const [as, ad, aw] = patternCounts(a)
-  const [bs, bd, bw] = patternCounts(b)
+const segmentCounts = (segments: readonly RouteSegment[]): readonly [number, number, number] => {
+  const count = (kind: RouteSegment["kind"]): number => segments.filter((segment) => segment.kind === kind).length
+  return [count("static") + count("group"), count("param"), count("wildcard")]
+}
+
+const compareRoutes = (a: ExtractedRouteMeta, b: ExtractedRouteMeta): number => {
+  const [as, ad, aw] = segmentCounts(a.segments)
+  const [bs, bd, bw] = segmentCounts(b.segments)
   if (aw !== bw) return aw - bw
   if (as !== bs) return bs - as
   if (ad !== bd) return ad - bd
-  return a.localeCompare(b)
+  return a.pattern.localeCompare(b.pattern)
 }
 
 const makeRouteId = (prefix: string, pattern: string, index: number): string => {
@@ -112,12 +106,19 @@ const makeRouteId = (prefix: string, pattern: string, index: number): string => 
   return `${prefix}:${slug || "root"}_${index}`
 }
 
+// An index file has no segment of its own, so `qualified` can be shorter than `segments`.
+export const qualifiedRoute = (expo: ExpoRouteMetadata): readonly RouteSegment[] =>
+  expo.segments.slice(0, expo.qualified.length).map((name) => fileSegment(name) ?? { kind: "static", value: name })
+
 const buildResult = (entries: readonly ExtractedRouteMeta[]): ExtractRoutesResult => {
   const routes: RouteEntry[] = entries.map((e) => ({
     id: e.id,
     pattern: e.pattern,
+    segments: e.segments,
     ...(e.activeWhen !== undefined ? { activeWhen: e.activeWhen } : {}),
-    ...(e.expo !== undefined ? { routeGroup: e.expo.segments.filter((s) => s.startsWith("(")).join("/"), qualifiedPattern: `/${e.expo.qualified.join("/")}` } : {}),
+    ...(e.expo !== undefined
+      ? { routeGroup: e.expo.segments.filter((s) => s.startsWith("(")).join("/"), qualifiedPattern: `/${e.expo.qualified.join("/")}`, qualifiedSegments: qualifiedRoute(e.expo) }
+      : {}),
     ...(e.redirectTo !== undefined ? { redirectTo: e.redirectTo } : {}),
     ...(e.requiresAuth !== undefined ? { requiresAuth: e.requiresAuth } : {}),
   }))
@@ -154,13 +155,13 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
       const sub = appPageMatch !== null ? (appPageMatch[1] ?? "") : ""
       const kind = appPageMatch !== null ? appPageMatch[2] : appRootPageMatch?.[1]
       const segs = sub.length > 0 ? sub.split("/") : []
-      const pattern = segmentsToPattern(segs)
+      const { pattern, segments } = fileRoute(segs)
       const source: ExtractedRouteMeta["source"] = kind === "+api" ? "expo-router" : "nextjs-app"
       const expo =
         source === "expo-router" && expoPath !== undefined
-          ? { root: expoPath.root, segments: segs, disk: expoPath.stem.split("/"), qualified: segs.map((seg) => fsSegmentToPattern(seg) ?? seg), api: true }
+          ? { root: expoPath.root, segments: segs, disk: expoPath.stem.split("/"), qualified: segs.map(qualifiedName), api: true }
           : undefined
-      entries.push({ id: makeRouteId(source, pattern, entries.length), pattern, file, source, ...(expo === undefined ? {} : { expo }) })
+      entries.push({ id: makeRouteId(source, pattern, entries.length), pattern, segments, file, source, ...(expo === undefined ? {} : { expo }) })
       continue
     }
 
@@ -170,8 +171,8 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
       const last = segs[segs.length - 1]
       if (last === undefined || NEXT_PAGES_SKIP.has(last)) continue
       if (last === "index") segs.pop()
-      const pattern = segmentsToPattern(segs)
-      entries.push({ id: makeRouteId("nextjs-pages", pattern, entries.length), pattern, file, source: "nextjs-pages" })
+      const { pattern, segments } = fileRoute(segs)
+      entries.push({ id: makeRouteId("nextjs-pages", pattern, entries.length), pattern, segments, file, source: "nextjs-pages" })
       continue
     }
 
@@ -188,11 +189,12 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
       }
       for (const variant of expandExpoGroups(screen)) {
         const segs = !api && last === "index" ? variant.slice(0, -1) : variant
-        const pattern = segmentsToPattern(segs)
-        const qualified = segs.map((seg) => fsSegmentToPattern(seg) ?? seg)
+        const { pattern, segments } = fileRoute(segs)
+        const qualified = segs.map(qualifiedName)
         entries.push({
           id: makeRouteId("expo-router", pattern, entries.length),
           pattern,
+          segments,
           file,
           source: "expo-router",
           expo: { root: expoPath.root, segments: variant, disk, qualified, api },
@@ -202,7 +204,7 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
   }
 
   // File-system routers match static before dynamic before catch-all; preserve duplicates!
-  const sorted = [...entries].sort((a, b) => comparePatterns(a.pattern, b.pattern))
+  const sorted = [...entries].sort(compareRoutes)
   return buildResult(sorted)
 }
 
@@ -262,6 +264,7 @@ export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promis
         entries.push({
           id: makeRouteId("rr", fullPath, entries.length),
           pattern: fullPath,
+          segments: publicSegments(fullPath),
           file: options.filePath,
           line: lineOf(sf, obj.getStart(sf)),
           source: "react-router",
@@ -284,6 +287,7 @@ export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promis
         entries.push({
           id: makeRouteId("rr", fullPath, entries.length),
           pattern: fullPath,
+          segments: publicSegments(fullPath),
           file: options.filePath,
           line: lineOf(sf, node.getStart(sf)),
           source: "react-router",
@@ -304,6 +308,7 @@ export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promis
         entries.push({
           id: makeRouteId("rr", fullPath, entries.length),
           pattern: fullPath,
+          segments: publicSegments(fullPath),
           file: options.filePath,
           line: lineOf(sf, node.getStart(sf)),
           source: "react-router",

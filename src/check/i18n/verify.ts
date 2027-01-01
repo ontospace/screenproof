@@ -217,13 +217,7 @@ const checkEntry = (
     const parsed = parseMessage(message)
     count(1)
     if (parsed.problem) {
-      examined(
-        parsed.problem.startsWith("Message nesting exceeds") || parsed.problem.startsWith("Unsupported format") ? "incomplete-i18n" : "invalid-message",
-        form,
-        parsed.problem,
-        { message },
-        parsed.problem.startsWith("Message nesting exceeds") || parsed.problem.startsWith("Unsupported format") ? "inconclusive" : "error"
-      )
+      examined(parsed.incomplete ? "incomplete-i18n" : "invalid-message", form, parsed.problem, { message }, parsed.incomplete ? "inconclusive" : "error")
       continue
     }
     forms.set(form, parsed.parts)

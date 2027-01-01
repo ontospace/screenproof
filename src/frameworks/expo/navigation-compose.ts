@@ -1,4 +1,6 @@
 import { always, searchCondition, type RouteCondition } from "../../check/routing/condition"
+import { optionalVariants, splitPattern } from "../../check/routing/segments"
+import type { RouteSegment } from "../../check/routing/types"
 import { safeDafnyIdent, type FrameworkComposeOptions } from "../compose-helpers"
 import { routeGuardDafny } from "./guard-dafny"
 import { composeProof, dafnyString, missingProof, navigationRule, type ExpoKernelComposeResult, type FrameworkObligation } from "./proof"
@@ -19,9 +21,12 @@ export interface ExpoNavActionSpec {
     | { readonly kind: "reset"; readonly index: number; readonly targets: readonly string[]; readonly declared: readonly string[] }
 }
 
+/** A route pattern, or the segments that an extractor read from file names. */
+export type ExpoKnownRoute = string | { readonly pattern: string; readonly segments: readonly RouteSegment[] }
+
 export interface ExpoNavGraphInput {
   readonly name: string
-  readonly knownRoutes: readonly string[]
+  readonly knownRoutes: readonly ExpoKnownRoute[]
   readonly tabCount?: number
   readonly deepLinks?: readonly ExpoDeepLinkSpec[]
   readonly actions?: readonly ExpoNavActionSpec[]
@@ -40,14 +45,13 @@ const splitParts = (path: string): string[] =>
     .split("/")
     .filter((part) => part !== "")
 const isGroup = (part: string): boolean => part.startsWith("(") && part.endsWith(")")
-const parsePattern = (path: string): PatternPart[] =>
-  splitParts(path).map((part) => {
-    if (isGroup(part)) return { kind: "group", value: part }
-    if (part === "*") return { kind: "rest", optional: true }
-    if (part === "*+") return { kind: "rest", optional: false }
-    if (part.startsWith(":")) return { kind: "parameter" }
-    return { kind: "literal", value: decodeURIComponent(part) }
-  })
+const patternPart = (segment: RouteSegment): PatternPart => {
+  if (segment.kind === "group") return { kind: "group", value: segment.value }
+  if (segment.kind === "wildcard") return { kind: "rest", optional: segment.required !== true }
+  if (segment.kind === "param") return { kind: "parameter" }
+  return { kind: "literal", value: decodeURIComponent(segment.value) }
+}
+const routeText = (route: ExpoKnownRoute): string => (typeof route === "string" ? route : route.pattern)
 const parseHref = (path: string): HrefPart[] => splitParts(path).map((part) => ({ kind: isGroup(part) ? "group" : "literal", value: decodeURIComponent(part) }))
 const strSeq = (parts: readonly PatternPart[]): string =>
   `[${parts
@@ -93,13 +97,16 @@ export const verifyExpoNavigationWithBayleaf = async (input: ExpoNavGraphInput, 
   if (tabs !== undefined && (!Number.isSafeInteger(tabs) || tabs <= 0)) return absent("The Expo tab count must be a positive safe integer.")
   if (input.knownRoutes.length === 0) return absent("No screen route catalogue is available for these Expo navigation actions.")
   if (allActions.length > 200 || input.knownRoutes.length > 600) return absent("The route catalogue or action set exceeds the navigation solver budget.")
+  const routes = input.knownRoutes.map((route) => (typeof route === "string" ? splitPattern(route) : route.segments))
+  if (routes.some((segments) => segments.length > 24)) return absent("A registered Expo path exceeds the supported 24 segments.")
+  const variants = (segments: readonly RouteSegment[]): number => 2 ** segments.filter((segment) => "optional" in segment && segment.optional === true).length
+  if (routes.reduce((total, segments) => total + variants(segments), 0) > 600) return absent("The optional route segments exceed the navigation solver budget.")
   let patterns: PatternPart[][]
   try {
-    patterns = input.knownRoutes.map(parsePattern)
+    patterns = routes.flatMap(optionalVariants).map((segments) => segments.map(patternPart))
   } catch {
     return absent("A registered Expo path has an invalid percent escape.")
   }
-  if (patterns.some((pattern) => pattern.length > 24)) return absent("A registered Expo path exceeds the supported 24 segments.")
   const obligations: FrameworkObligation[] = []
   const lemmas: string[] = []
   for (const action of allActions) {
@@ -170,7 +177,7 @@ export const verifyExpoNavigationWithBayleaf = async (input: ExpoNavGraphInput, 
           tabIdx: action.tabIdx,
           tabOperation: action.tabOperation,
           guard: [...reach.assignment],
-          knownRoutes: input.knownRoutes,
+          knownRoutes: input.knownRoutes.map(routeText),
         })
       : undefined
     obligations.push({ member, location: action.location ?? subject, message, ...(witness === undefined ? {} : { witness }) })
@@ -180,7 +187,7 @@ export const verifyExpoNavigationWithBayleaf = async (input: ExpoNavGraphInput, 
     if (tabs === undefined) return absent("The custom Expo pop/switch transition needs a finite tab model.")
     if (input.allowEmptyStackPop) {
       const member = "CustomPopPreservesNavigation"
-      const witness = JSON.stringify({ actions: ["initialize", "pop"], stackBefore: [input.knownRoutes[0]], stackAfter: [] })
+      const witness = JSON.stringify({ actions: ["initialize", "pop"], stackBefore: [routeText(input.knownRoutes[0]!)], stackAfter: [] })
       obligations.push({ member, location: subject, message: "The custom Expo pop removes the root screen.", witness })
       lemmas.push(`  function CustomPop(s: NavState): NavState requires ValidNav(s) {
     var tab := s.tabs[s.activeTab];

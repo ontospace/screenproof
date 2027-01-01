@@ -1,3 +1,4 @@
+import { metaPolicy, splitHeaderPolicies } from "../../../check/headers/csp"
 import { seq, set, term, textTerm } from "./model"
 
 export interface Csp {
@@ -13,7 +14,6 @@ export interface Csp {
 }
 
 const asciiWhitespace = new Set([" ", "\t", "\r", "\n", "\f"])
-const asciiName = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
 const policyCharacters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-#=_/@.%"
 
 export const words = (text: string): string[] => {
@@ -30,22 +30,11 @@ export const words = (text: string): string[] => {
 
 export const validPolicyName = (name: string): boolean => name !== "" && [...name].every((char) => policyCharacters.includes(char))
 
-const directives = (serialized: string): ReadonlyMap<string, readonly string[]> => {
-  const parsed = new Map<string, readonly string[]>()
-  for (const part of serialized.split(";")) {
-    const [raw, ...values] = words(part)
-    if (raw === undefined || ![...raw].every((char) => asciiName.includes(char))) continue
-    const name = raw.toLowerCase()
-    if (!parsed.has(name)) parsed.set(name, values)
-  }
-  return parsed
-}
-
 export const parseCsp = (headers: readonly string[], enforce: boolean, meta = false): Csp[] =>
   headers
-    .flatMap((header) => header.split(","))
+    .flatMap((text) => (meta ? [text] : splitHeaderPolicies(text)))
     .map((serialized) => {
-      const parsed = directives(serialized)
+      const parsed = metaPolicy(serialized)
       const trusted = parsed.get("trusted-types")
       const sources = parsed.get("script-src") ?? parsed.get("default-src")
       return {

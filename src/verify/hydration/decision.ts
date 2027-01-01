@@ -1,3 +1,4 @@
+import { readSmtModel, smtBoolean, smtFloat64, smtInteger, smtString, type SmtNode } from "../smt-output"
 import { computeDigest, verifyEngineReceipt, type EngineReceipt, type ProofLevel } from "../../receipt"
 import type { VcCache } from "../cache"
 import type { SmtRunOptions, SmtRunResult } from "../smt"
@@ -27,58 +28,20 @@ const defaultValue = (variable: Variable): Scalar => {
   return variable.sort === "Int" ? BigInt(Math.max(0, min)) : Math.max(0, min)
 }
 
-const unescapeString = (source: string): string | undefined => {
-  if (!source.startsWith('"') || !source.endsWith('"')) return undefined
-  const out = source.slice(1, -1).replace(/""|\\u\{([a-fA-F\d]+)\}|\\u([a-fA-F\d]{4})/g, (match, long: string | undefined, short: string | undefined) => {
-    if (match === '""') return '"'
-    return String.fromCharCode(Number.parseInt(long ?? short ?? "", 16))
-  })
-  return out
+const modelScalar = (sort: Sort, value: SmtNode): Scalar | undefined => {
+  if (sort === "Bool") return smtBoolean(value)
+  if (sort === "String") return smtString(value)
+  return sort === "Int" ? smtInteger(value) : smtFloat64(value)
 }
 
-const readFpBits = (token: string): bigint | undefined => {
-  if (token.startsWith("#b")) return BigInt(`0b${token.slice(2)}`)
-  if (token.startsWith("#x")) return BigInt(`0x${token.slice(2)}`)
-  return undefined
-}
-
-const readValue = (sort: Sort, source: string): Scalar | undefined => {
-  const text = source.trim()
-  if (sort === "Bool") return text === "true" ? true : text === "false" ? false : undefined
-  if (sort === "String") return unescapeString(text)
-  if (sort === "Int") {
-    if (/^\d+$/.test(text)) return BigInt(text)
-    const negative = /^\(-\s+(\d+)\)$/.exec(text)
-    return negative ? -BigInt(negative[1]!) : undefined
-  }
-  const special = /^\(_\s+(NaN|[+-](?:oo|zero))\s+11\s+53\)$/.exec(text)?.[1]
-  switch (special) {
-    case "NaN":
-      return NaN
-    case "+oo":
-      return Infinity
-    case "-oo":
-      return -Infinity
-    case "+zero":
-      return 0
-    case "-zero":
-      return -0
-  }
-  const parts = /^\(fp\s+(#[bx]\w+)\s+(#[bx]\w+)\s+(#[bx]\w+)\)$/.exec(text)
-  if (!parts) return undefined
-  const [sign, exponent, mantissa] = parts.slice(1).map(readFpBits)
-  if (sign === undefined || exponent === undefined || mantissa === undefined) return undefined
-  const view = new DataView(new ArrayBuffer(8))
-  view.setBigUint64(0, (sign << 63n) | (exponent << 52n) | mantissa, false)
-  return view.getFloat64(0, false)
-}
-
-const modelValues = (variables: readonly Variable[], model: string): Map<string, Scalar> | undefined => {
+const modelValues = (variables: readonly Variable[], source: string): Map<string, Scalar> | undefined => {
+  const model = readSmtModel(source)
+  if (model === undefined) return undefined
   const assignments = new Map<string, Scalar>()
   for (const variable of variables) {
-    const pattern = new RegExp(`\\(define-fun\\s+${variable.id}\\s+\\(\\)\\s+(?:Bool|Int|String|\\(_ FloatingPoint 11 53\\))\\s+("(?:[^"]|"")*"|\\([^()]*\\)|[^()\\s]+)\\s*\\)`)
-    const term = pattern.exec(model)?.[1]
-    const value = term === undefined ? defaultValue(variable) : readValue(variable.sort, term)
+    // The solver may omit an unconstrained variable. The caller replays the full assignment.
+    const binding = model.get(variable.id)
+    const value = binding === undefined ? defaultValue(variable) : modelScalar(variable.sort, binding.value)
     if (value === undefined) return undefined
     assignments.set(variable.id, value)
   }

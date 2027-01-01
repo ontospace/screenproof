@@ -11,6 +11,7 @@ import { killProcessTree, spawnNativeBayleaf } from "./bayleaf-spawn"
 import type { VcCache } from "./cache"
 import { PoolAbortedError, runPool } from "./pool"
 import { getZ3Version, runZ3Smt2 } from "./smt"
+import { readSmtModel, smtBoolean } from "./smt-output"
 import { DEFAULT_SOLVER_TIMEOUT_MS } from "./timeouts"
 import { checkDafnyVacuity } from "./vacuity"
 
@@ -322,12 +323,12 @@ const runWasmBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promi
         if (res.status === "unsat") return { outcome: { name: vc.member, kind: vc.kind, outcome: "Correct" } }
         if (res.status === "sat") {
           const ce = res.model ? await formatCounterexample(res.model) : undefined
-          const activeFlags = new Set([...(res.model ?? "").matchAll(/\(define-fun\s+(?:\|([^|]+)\||([^\s()]+))\s+\(\)\s+Bool\s+true\s*\)/g)].map((match) => match[1] ?? match[2]))
+          const solverModel = readSmtModel(res.model)
           const failures =
             vc.assertions?.length === 1
               ? [vc.assertions[0]!.message]
-              : vc.assertions?.length === vc.flag_names?.length
-                ? vc.assertions?.filter((_, index) => activeFlags.has(vc.flag_names?.[index])).map((a) => a.message)
+              : solverModel !== undefined && vc.assertions?.length === vc.flag_names?.length
+                ? vc.assertions?.filter((_, index) => smtBoolean(solverModel.get(vc.flag_names?.[index] ?? "")?.value) === true).map((a) => a.message)
                 : undefined
           return {
             outcome: { name: vc.member, kind: vc.kind, outcome: "Errors", ...(ce !== undefined ? { counterexample: ce } : {}), ...(failures !== undefined ? { failures } : {}) },

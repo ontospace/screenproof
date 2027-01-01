@@ -1,4 +1,5 @@
 // Cache-tag QF_SLIA SMT builders and Flight taint-reachability QF_LIA graph/SMT verifier helpers.
+import { readSmtModel, smtBoolean, smtInteger, smtString } from "../../smt-output"
 import type tsModule from "typescript"
 import { getCachedAst, lineOf, unwrapExpr, type SharedAstCache } from "../../ast-utils"
 
@@ -111,9 +112,9 @@ export const buildCacheSmt = (readTag: SymbolicTagPattern, invTags: readonly Sym
 }
 export const fmtSliaWitness = (model: string | undefined, readRaw: string, invRaw: readonly string[]): string => {
   const bindings: string[] = []
-  if (model) {
-    const re = /\(define-fun\s+(sym_\w+)\s+\(\)\s+String\s+"([^"]*)"\)/g
-    for (let m = re.exec(model); m !== null; m = re.exec(model)) bindings.push(`${m[1]}="${m[2]}"`)
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const text = name.startsWith("sym_") ? smtString(value) : undefined
+    if (text !== undefined) bindings.push(`${name}=${JSON.stringify(text)}`)
   }
   return bindings.length > 0
     ? `Z3 QF_SLIA counterexample: with ${bindings.join(", ")}, invalidated tags [${invRaw.join(", ")}] do not match ${readRaw}.`
@@ -340,9 +341,11 @@ export const buildTaintSmt = (graph: TaintGraph, sinkId: number): { readonly smt
 export const reconstructTaintPath = (graph: TaintGraph, sinkId: number, model: string | undefined): string => {
   const tainted = new Set<number>(),
     dist = new Map<number, number>()
-  if (model) {
-    for (let m = /\(define-fun\s+t_(\d+)\s+\(\)\s+Bool\s+true\)/g, r = m.exec(model); r !== null; r = m.exec(model)) tainted.add(Number(r[1]))
-    for (let m = /\(define-fun\s+d_(\d+)\s+\(\)\s+Int\s+(\d+)\)/g, r = m.exec(model); r !== null; r = m.exec(model)) dist.set(Number(r[1]), Number(r[2]))
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const id = Number(name.slice(2))
+    const distance = name.startsWith("d_") ? smtInteger(value) : undefined
+    if (name.startsWith("t_") && smtBoolean(value) === true) tainted.add(id)
+    if (distance !== undefined) dist.set(id, Number(distance))
   }
   const path = [sinkId],
     seen = new Set<number>([sinkId])

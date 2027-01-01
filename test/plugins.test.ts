@@ -236,6 +236,15 @@ describe("verify tear, diff, bundle, and differential modules", () => {
     expect(() => diffGitBehavior({ cwd: ".", baseRef: "--exec=evil", headRef: "HEAD" })).toThrow()
   })
 
+  test("auditBuiltBundle reads scripts and policies from the browser tree", () => {
+    const policy = "script-src 'self'; object-src 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+    const codes = (content: string) => auditBuiltBundle([{ path: "index.html", content }]).issues.map(({ code, line }) => [code, line])
+    const meta = `<meta content="${policy.replaceAll("'", "&#39;")}" http-equiv=content-security-policy>`
+    expect(codes(`${meta}<!-- <script>1</script> --><script data-a=">" src="/a.js"></script><textarea><script></textarea>`)).toEqual([])
+    expect(codes(`${meta}\n<script data-note=" src=x">1</script>`)).toEqual([["inline-script", 2]])
+    expect(codes(`<p>text</p>${meta}`)).toEqual([["missing-csp", undefined]])
+  })
+
   test("auditBuiltBundle catches XSS, secrets, weak CSP, use-client leaks, and Bun.* leaks", () => {
     const report = auditBuiltBundle([
       {

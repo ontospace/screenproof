@@ -176,20 +176,23 @@ const numericDomain = (field: FieldSchema, client: ClientField): { client: strin
   return { client: c, server: s, parse: (model) => extractModelNum(model, "v")?.toString() }
 }
 
-const stringDomain = (field: FieldSchema, client: ClientField): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | undefined => {
+const stringDomain = (
+  field: FieldSchema,
+  client: ClientField
+): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | { readonly unsupported: string } | undefined => {
   const inputType = client.attrs.get("type") ?? "text"
   if (!["text", "search", "email", "password", "tel"].includes(inputType) || client.tag !== "input") return undefined
   const min = numericAttr(client.attrs, "minLength")
   const max = numericAttr(client.attrs, "maxLength")
   const required = client.attrs.has("required") && client.attrs.get("required") !== "false"
   const pattern = client.attrs.get("pattern")
-  const regex = pattern !== undefined ? lowerPattern(pattern) : undefined
-  if (pattern !== undefined && regex === undefined) return undefined
+  const lowered = pattern !== undefined ? lowerPattern(pattern) : undefined
+  if (lowered !== undefined && "unsupported" in lowered) return lowered
   const clientBounds = and([
     `(str.in_re v ${INPUT_STRING})`,
     ...(min !== undefined && min >= 0 ? [`(>= (str.len v) ${Math.trunc(min)})`] : []),
     ...(max !== undefined && max >= 0 ? [`(<= (str.len v) ${Math.trunc(max)})`] : []),
-    ...(regex ? [`(str.in_re v ${regex})`] : []),
+    ...(lowered ? [`(str.in_re v ${lowered.regex})`] : []),
     ...(inputType === "email" ? [`(str.in_re v ${EMAIL})`] : []),
   ])
   const c = required ? `(and (> (str.len v) 0) ${clientBounds})` : `(or (= v "") ${clientBounds})`
@@ -386,8 +389,16 @@ export const verifySchemaRefinement = async (input: SchemaRefinementInput): Prom
             : field.type === "string"
               ? stringDomain(field, client)
               : undefined
-      if (!domain || client.dynamic || client.attrs.get("disabled") === "true" || client.attrs.get("readOnly") === "true" || client.attrs.get("multiple") === "true") {
-        for (const code of CODES.slice(0, 2)) problem(code, client.line, `Cannot lower all client constraints for field '${field.name}'.`)
+      const unsupported = domain && "unsupported" in domain ? `: pattern has unsupported ${domain.unsupported}` : ""
+      if (
+        !domain ||
+        "unsupported" in domain ||
+        client.dynamic ||
+        client.attrs.get("disabled") === "true" ||
+        client.attrs.get("readOnly") === "true" ||
+        client.attrs.get("multiple") === "true"
+      ) {
+        for (const code of CODES.slice(0, 2)) problem(code, client.line, `Cannot lower all client constraints for field '${field.name}'${unsupported}.`)
         continue
       }
       const logic = numeric ? "QF_LIRA" : "QF_SLIA"

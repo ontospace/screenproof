@@ -1,10 +1,20 @@
 // Type contracts for P7 declarative RouteTable verifier.
 import type { RouteCondition } from "./condition"
 
+/** One segment of a route pattern. `group` is an Expo route group, which is absent from the public URL. */
+export type RouteSegment =
+  | { readonly kind: "static"; readonly value: string; readonly optional?: boolean }
+  | { readonly kind: "group"; readonly value: string }
+  | { readonly kind: "param"; readonly name: string; readonly optional: boolean }
+  /** `required` means that the wildcard needs at least one path segment. */
+  | { readonly kind: "wildcard"; readonly required?: boolean }
+
 /** One declarative route entry evaluated in table order. */
 export interface RouteEntry {
   readonly id: string
   readonly pattern: string
+  /** Structured form of `pattern`. Extractors supply it. Without it, `pattern` is split at `/`. */
+  readonly segments?: readonly RouteSegment[]
   readonly requiresAuth?: boolean
   readonly authRedirect?: string
   readonly redirectTo?: string
@@ -12,6 +22,8 @@ export interface RouteEntry {
   /** Group-qualified path. A group changes route identity but is absent from the public URL. */
   readonly routeGroup?: string
   readonly qualifiedPattern?: string
+  /** Structured form of `qualifiedPattern`, with its groups. */
+  readonly qualifiedSegments?: readonly RouteSegment[]
   readonly groupGated?: boolean
   /** Conditions under which the router registers this route. */
   readonly activeWhen?: RouteCondition

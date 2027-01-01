@@ -1,4 +1,5 @@
 // Z3 invariant compilation and Bayleaf Dafny CFG disposal verification for JSDoc contracts.
+import { readSmtModel, smtScalarText } from "./smt-output"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { lineOf, unwrapExpr, type TsModule, type TsSourceFile } from "./ast-utils"
 import { proveDafnyWithBayleaf } from "./bayleaf"
@@ -136,9 +137,9 @@ const compileInvariantQuery = (ts: TsModule, invExpr: string, fnNode: FnLike): {
 const formatInvCounterexample = (model: string | undefined, invExpr: string): string | undefined => {
   if (model === undefined) return undefined
   const assigns: string[] = []
-  for (const m of model.matchAll(/\(define-fun\s+([A-Za-z_]\w*)\s+\(\)\s+(?:Int|Bool)\s+(?:\(-\s*(\d+)\)|(-?\d+|true|false))\)/g)) {
-    const val = m[2] !== undefined ? `-${m[2]}` : m[3]
-    if (val !== undefined) assigns.push(`${m[1]} = ${val}`)
+  for (const [name, { value }] of readSmtModel(model) ?? []) {
+    const val = smtScalarText(value)
+    if (val !== undefined) assigns.push(`${name} = ${val}`)
   }
   return assigns.length > 0 ? `For ${assigns.join(", ")}, the invariant "${invExpr}" does not hold.` : undefined
 }

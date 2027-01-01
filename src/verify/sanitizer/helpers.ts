@@ -59,19 +59,6 @@ export const isCreateDomPurifyCall = (ts: TsModule, expr: import("typescript").E
 
 export const isConstantSafeString = (ts: TsModule, expr: import("typescript").Expression): boolean => ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)
 
-export const parseCspDirective = (csp: string, name: string): string | undefined => {
-  for (const part of csp.split(";")) {
-    const trimmed = part.trim()
-    if (trimmed.length === 0) continue
-    const space = trimmed.search(/\s/)
-    const key = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase()
-    if (key === name.toLowerCase()) {
-      return space === -1 ? "" : trimmed.slice(space).trim()
-    }
-  }
-  return undefined
-}
-
 export const isIdentityCallback = (ts: TsModule, rawFn: import("typescript").Expression): boolean => {
   const fn = unwrapExpr(ts, rawFn)
   if (ts.isIdentifier(fn) && fn.text === "String") return true

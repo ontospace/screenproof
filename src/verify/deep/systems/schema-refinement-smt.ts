@@ -1,7 +1,8 @@
+import { readSmtModel, readSmtString, smtReal } from "../../smt-output"
 import { lineOf, unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
 import { formatIntLit, formatRealLit } from "../../auto-proof/smt-numbers"
 import type { DataflowProgram } from "../../ts-dataflow"
-import { jsString } from "./financial-model"
+import { decodeUtf16, jsString } from "./financial-model"
 
 export { lineOf }
 
@@ -233,21 +234,6 @@ export const lowerSchemaObject = (p: DataflowProgram, sf: import("typescript").S
 }
 
 export const fmtNum = (n: number, useReal: boolean): string => (useReal ? formatRealLit(n) : formatIntLit(n))!
-export const extractModelNum = (model: string | undefined, name: string): number | undefined => {
-  const declaration = model && new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+(?:Int|Real)\\s+`).exec(model)
-  if (!declaration || !model) return undefined
-  const body = model.slice(declaration.index + declaration[0].length)
-  const fraction = /^(\(-\s+)?\(\/\s+(-?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\)/.exec(body)
-  const number = /^(\(-\s+)?(-?\d+(?:\.\d+)?)/.exec(body)
-  if (fraction) return ((fraction[1] ? -1 : 1) * Number(fraction[2])) / Number(fraction[3])
-  return number ? (number[1] ? -1 : 1) * Number(number[2]) : undefined
-}
+export const extractModelNum = (model: string | undefined, name: string): number | undefined => smtReal(readSmtModel(model)?.get(name)?.value)
 export const smtStr = jsString
-export const extractModelString = (model: string | undefined, name: string): string | undefined => {
-  const m = model && new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+String\\s+"((?:[^"]|"")*)"\\)`).exec(model)
-  if (!m) return undefined
-  const raw = m[1]!.replace(/""/g, '"').replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
-  return Array.from(raw)
-    .map((cp) => String.fromCharCode(cp.codePointAt(0)! - 0x10000))
-    .join("")
-}
+export const extractModelString = (model: string | undefined, name: string): string | undefined => decodeUtf16(readSmtString(model, name))

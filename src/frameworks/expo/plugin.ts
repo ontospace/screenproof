@@ -1,4 +1,4 @@
-import { extractRoutes, type ExtractedRouteMeta } from "../../extract/routes"
+import { extractRoutes, qualifiedRoute, type ExtractedRouteMeta } from "../../extract/routes"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { createVcCache } from "../../verify/cache"
 import { getOrCreateDataflowProgram } from "../../verify/ts-dataflow"
@@ -6,6 +6,7 @@ import { inScope, makePluginComposeOpts } from "../plugin-helpers"
 import { expoRules } from "../rule-definitions"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { verifyExpoNavigationWithBayleaf, verifyExpoOfflineSyncWithBayleaf } from "./compose"
+import type { ExpoKnownRoute } from "./navigation-compose"
 import { extractSourceNavigation } from "./navigation-extract"
 import { extractOfflineModel } from "./offline-extract"
 import { missingProof, navigationRule, offlineRule, recordProof, type ExpoKernelComposeResult } from "./proof"
@@ -23,19 +24,13 @@ const unavailable = (subject: string, ruleId: string, reason: string): ExpoKerne
   return missingProof({ kernelId, property, ruleId, subject }, nav ? "ExpoNavigationLifecycle" : "ExpoOfflineSync", reason)
 }
 
-const catalogueFor = (path: string, routes: readonly ExtractedRouteMeta[]): string[] | undefined => {
-  const groups = new Map<string, string[]>()
+const catalogueFor = (path: string, routes: readonly ExtractedRouteMeta[]): ExpoKnownRoute[] | undefined => {
+  const groups = new Map<string, ExpoKnownRoute[]>()
   for (const route of routes) {
     if (route.source !== "expo-router" || route.expo?.api === true) continue
     const root = route.expo?.root ?? ""
     const catalogue = groups.get(root) ?? []
-    const qualified = route.expo?.qualified
-      .map((part, index) => {
-        if (part === "*" && route.expo?.segments[index]?.startsWith("[...")) return "*+"
-        return part
-      })
-      .join("/")
-    catalogue.push(qualified === undefined ? route.pattern : `/${qualified}`)
+    catalogue.push(route.expo === undefined ? route : { pattern: `/${route.expo.qualified.join("/")}`, segments: qualifiedRoute(route.expo) })
     groups.set(root, catalogue)
   }
   if (groups.size <= 1) return [...(groups.values().next().value ?? [])]

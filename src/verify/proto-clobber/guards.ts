@@ -1,5 +1,6 @@
 // P23 prototype pollution guard extraction, hasOwn helpers, numeric/container checks, and SMT-LIB2 QF_S guard solver.
 
+import { readSmtString } from "../smt-output"
 import { unwrapExpr } from "../ast-utils"
 import type { VcCache } from "../cache"
 import type { SmtRunResult } from "../smt"
@@ -471,8 +472,7 @@ export const extractReplaceGuardClause = (ts: TsModule, rawExpr: import("typescr
   return ts.isCallExpression(expr) ? extractReplaceFromCall(ts, expr) : undefined
 }
 /** Extract a counterexample string for `k` from a Z3 model, if present. */
-export const extractBypassKeyFromModel = (model: string | undefined): string | undefined =>
-  model?.match(/\(define-fun\s+k\s+\(\)\s+String\s+"((?:""|[^"])*)"\)/)?.[1]?.replaceAll('""', '"')
+export const extractBypassKeyFromModel = (model: string | undefined): string | undefined => readSmtString(model, "k")
 const buildGuardZ3Opts = (opts: { readonly cache?: VcCache; readonly z3Path?: string; readonly smtTimeoutMs?: number }) => ({
   logic: "ALL",
   ruleId: "core/proto-clobber",

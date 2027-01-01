@@ -1,5 +1,6 @@
 // P22 WebSpec/XSinator multi-header composition checker and SMT2 policy model emitter.
 import type { ProofLevel } from "../../receipt"
+import { cspValues, headerPolicies } from "./csp"
 
 export type InclusionOracle = "img" | "script" | "iframe" | "window.open" | "fetch-no-cors"
 
@@ -44,19 +45,6 @@ const normalizeHeaders = (headers: Readonly<Record<string, string | undefined>>)
     if (v !== undefined) out.set(k.trim().toLowerCase(), v.trim())
   }
   return out
-}
-
-const parseCspDirective = (csp: string, name: string): string | undefined => {
-  for (const part of csp.split(";")) {
-    const trimmed = part.trim()
-    if (trimmed.length === 0) continue
-    const space = trimmed.search(/\s/)
-    const key = (space === -1 ? trimmed : trimmed.slice(0, space)).toLowerCase()
-    if (key === name.toLowerCase()) {
-      return space === -1 ? "" : trimmed.slice(space).trim().toLowerCase()
-    }
-  }
-  return undefined
 }
 
 const sanitizeSmtId = (raw: string): string => raw.replace(/[^a-zA-Z0-9_]/g, "_")
@@ -128,25 +116,30 @@ export const verifyHeaderPolicies = (routes: readonly RouteHeaderPolicy[]): Head
     const acao = (h.get("access-control-allow-origin") ?? "").trim()
     const acac = (h.get("access-control-allow-credentials") ?? "").toLowerCase() === "true"
     const setCookie = h.get("set-cookie") ?? ""
-    const frameAncestors = parseCspDirective(csp, "frame-ancestors")
+    // Every policy applies, so the strictest list decides. An empty list permits no ancestor.
+    const ancestorLists = headerPolicies(csp).flatMap((policy) => {
+      const values = cspValues(policy, "frame-ancestors")
+      return values === undefined ? [] : [values.join(" ")]
+    })
     const secFetch = route.enforcesSecFetchSite === true
 
     const corpStrict = corp === "same-origin"
     const coopStrict = coop === "same-origin"
-    const frameBlocked = frameAncestors === "'none'" || frameAncestors === "'self'" || xfo === "deny" || xfo === "sameorigin"
+    // Browsers ignore X-Frame-Options when a policy has frame-ancestors.
+    const frameBlocked = ancestorLists.length === 0 ? xfo === "deny" || xfo === "sameorigin" : ancestorLists.some((list) => ["", "'none'", "'self'"].includes(list))
     const corsSafe = !(acao === "*" && acac)
 
     const blocked: InclusionOracle[] = []
     const exposed: InclusionOracle[] = []
 
     if (route.sensitive) {
-      if (frameAncestors !== undefined && frameAncestors.includes("*")) {
+      if (ancestorLists.length > 0 && ancestorLists.every((list) => list.includes("*"))) {
         findings.push({
           code: "csp-unsafe-frame-ancestors",
           severity: "error",
           route: route.route,
           oracle: "iframe",
-          message: `Sensitive route "${route.route}" allows wildcard CSP frame-ancestors (${frameAncestors}).`,
+          message: `Sensitive route "${route.route}" allows wildcard CSP frame-ancestors (${ancestorLists.join(", ")}).`,
         })
       }
 

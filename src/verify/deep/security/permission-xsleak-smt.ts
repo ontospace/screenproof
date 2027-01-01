@@ -1,4 +1,5 @@
 // Guard predicate lowering and Z3 QF_LIA SMT builders for RBAC dominance and XS-Leak checks.
+import { readSmtModel, smtInteger } from "../../smt-output"
 import type tsModule from "typescript"
 
 export type TsModule = typeof tsModule
@@ -19,9 +20,11 @@ export const TRUE_PRED: GuardPred = { kind: "bool", value: true }
 
 export const lower = (s: string): string => s.trim().toLowerCase()
 export const stripQ = (s: string): string => s.replaceAll(/["'`]/g, "")
-export const roleNameFromModel = (model: string | undefined, fallback: string): string => {
-  const m = model !== undefined ? /\(define-fun\s+r\s+\(\)\s+Int\s+(\d+)\)/.exec(model) : null
-  return ROLE_NAMES[m?.[1] !== undefined ? Number(m[1]) : -1] ?? fallback
+export const roleNameFromModel = (source: string | undefined, unconstrained: string): string => {
+  const model = readSmtModel(source)
+  if (model === undefined) return "unknown"
+  const role = model.get("r")
+  return role === undefined ? unconstrained : (ROLE_NAMES[Number(smtInteger(role.value) ?? -1)] ?? "unknown")
 }
 const permSym = (name: string): string => `perm_${name.toLowerCase().replaceAll(/[^a-z0-9]+/g, "_")}`
 export const inferRequiredPerm = (endpoint: string, requiredRole: string, isSsr = false): string | undefined => {

@@ -1,4 +1,4 @@
-import { decodeFloat64Smt } from "../../ts-dafny/fp-numeric"
+import { readSmtModel, smtFloat64Bits, smtScalarText, smtString } from "../../smt-output"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
 import type { DataflowProgram } from "../../ts-dataflow"
 
@@ -32,6 +32,12 @@ export const bitsOf = (n: number): string => {
   return `#x${bytes.getBigUint64(0, false).toString(16).padStart(16, "0")}`
 }
 const fp = (n: number): string => `((_ to_fp 11 53) ${bitsOf(n)})`
+/** Inverse of `jsString`: each UTF-16 unit is one solver character at 0x10000 + unit. */
+export const decodeUtf16 = (text: string | undefined): string | undefined => {
+  const units = Array.from(text ?? "", (char) => char.codePointAt(0)! - 0x10000)
+  return text === undefined || units.some((unit) => unit < 0 || unit > 0xffff) ? undefined : units.map((unit) => String.fromCharCode(unit)).join("")
+}
+
 export const jsString = (text: string): string =>
   '"' +
   text
@@ -116,27 +122,16 @@ export const createFinancialModel = (prog: DataflowProgram) => {
     }),
   ]
   const modelText = (raw: string | undefined): string | undefined => {
-    if (!raw) return undefined
+    const model = readSmtModel(raw)
+    if (model === undefined) return undefined
     const decoded: string[] = []
-    for (const [id, value] of inputs) {
-      const ref = new RegExp(
-        `\\(define-fun\\s+${id}\\s+\\(\\)\\s+(?:\\(_ BitVec 64\\)|Bool|Int|String)\\s+("(?:[^"]|"")*"|#x[0-9a-fA-F]{16}|#b[01]{64}|\\(_\\s+bv\\d+\\s+64\\)|\\(- \\d+\\)|[^\\s()]+)`
-      ).exec(raw)?.[1]
-      if (ref === undefined) continue
-      // A shared Z3 process may print a 64-bit value as decimal rather
-      // than hex. Decode the bit pattern without rounding it via Number.
-      const data =
-        value.sort === "number"
-          ? decodeFloat64Smt("((_ to_fp 11 53) " + ref + ")")
-          : ref.startsWith('"')
-            ? JSON.stringify(
-                Array.from(ref.slice(1, -1).replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, code: string) => String.fromCodePoint(Number.parseInt(code, 16))))
-                  .map((cp) => String.fromCharCode(cp.codePointAt(0)! - 0x10000))
-                  .join("")
-              )
-            : ref.replace(/^\(- (\d+)\)$/, "-$1")
-      if (data === undefined) continue
-      decoded.push(`${value.label}=${Object.is(data, -0) ? "-0" : data}`)
+    for (const [id, { sort, label }] of inputs) {
+      const term = model.get(id)?.value
+      const text = sort === "string" ? decodeUtf16(smtString(term)) : undefined
+      const number = sort === "number" ? smtFloat64Bits(term) : undefined
+      const data = sort === "string" ? text && JSON.stringify(text) : sort === "number" ? number : smtScalarText(term)
+      if (sort === "string" && text === "") decoded.push(`${label}=""`)
+      else if (data !== undefined) decoded.push(`${label}=${Object.is(data, -0) ? "-0" : data}`)
     }
     return decoded.join(", ") || undefined
   }

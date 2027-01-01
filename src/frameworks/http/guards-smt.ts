@@ -1,4 +1,5 @@
 // Z3 QF_S query builders and memoized witness synthesis helpers for HTTP SSRF and path traversal guards.
+import { readSmtString } from "../../verify/smt-output"
 import type tsM from "typescript"
 import type { ProofLevel } from "../../receipt"
 import { unwrapExpr, type TsExpression, type TsModule } from "../../verify/ast-utils"
@@ -33,11 +34,7 @@ const GUARD_SMT_OPS: Readonly<Record<WeakStringGuard["kind"], (v: string, lit: s
 const guardClauseSmt = (v: string, g: WeakStringGuard): string => GUARD_SMT_OPS[g.kind](v, escapeSmt(g.value))
 
 /** Extract a string variable assignment from a Z3 `(get-model)` output. */
-export const extractSmtModelVar = (model: string | undefined, name: string): string | undefined => {
-  if (model === undefined) return undefined
-  const raw = model.match(new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+String\\s+"((?:""|[^"])*)"\\)`))?.[1]
-  return raw?.replaceAll('""', '"')
-}
+export const extractSmtModelVar = readSmtString
 
 const extractTrustedHost = (guards: readonly WeakStringGuard[]): string | undefined => extractTrustedHosts(guards)[0]
 
