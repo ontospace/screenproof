@@ -327,6 +327,32 @@ export const collectionCall = (
     return num(result)
   }
   if (recv.kind !== "ref" || o?.kind !== "array") return undefined
+  if (method === "join") {
+    // Primitive coercions are pure. An object separator or element can run
+    // arbitrary code, including writes to slots that have yet to be read.
+    const n = constOf(len)
+    if (typeof n !== "number" || o.external || o.getters || o.openFields || o.computed || o.view || n > o.fields.size + (o.holes?.length ?? 0)) return undefined
+    const separator = args[0] ?? UNDEF
+    const raw = concreteValue(separator)
+    if (raw === undefined && constOf(separator.undef) !== true) return undefined
+    const parts: string[] = []
+    for (let i = 0; i < n; i++) {
+      const item = readIndexed(m, s, recv, literal(i))
+      if (constOf(nullish(item)) === true) {
+        parts.push("")
+        continue
+      }
+      const element = concreteValue(item)
+      if (element === undefined) return undefined
+      parts.push(String(element))
+    }
+    try {
+      return textValue(parts.join(raw === undefined ? "," : String(raw)))
+    } catch {
+      // The target may throw a RangeError on a string too large to allocate.
+      return undefined
+    }
+  }
   if (method === "push" || method === "unshift" || method === "splice" || method === "fill") {
     const offset = method === "splice" ? 2 : 0
     for (const item of args.slice(offset, method === "fill" ? 1 : undefined)) storeElement(m, s, o, item)
