@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Every push runs the complete matrix for the latest revision of its ref.
+concurrency:
+  group: screenproof-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     strategy:
