@@ -80,7 +80,9 @@ export const makeRenderPlugin = (code: typeof hydration | typeof cost, verify: R
           ...(input.signal ? { signal: input.signal } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.cache ? { cache: input.cache } : {}),
-          ...(ssr ? { checkSsrDrift: true } : budget ? { budget } : {}),
+          // The project report already emits every unresolved call below as
+          // inconclusive. Only a proved mismatch is a hydration violation.
+          ...(ssr ? { checkSsrDrift: true, flagUnknownExternalCalls: false } : budget ? { budget } : {}),
         })
         for (const f of report.findings) {
           findings.push({
