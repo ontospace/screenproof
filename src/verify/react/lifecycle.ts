@@ -202,11 +202,15 @@ export const runTask = (s: RunState, task: Deferred, phase: "callback" | "after-
 
 export interface BatchResult {
   readonly changed: readonly string[]
+}
+export interface QueueComparison {
   readonly comparisons: readonly { readonly slot: string; readonly site: TsNode; readonly actual: Value; readonly sequential: Value }[]
 }
 
 /** Apply React's ordered replacement/updater queue. The second queue replay changes only stale value updates. */
-export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRenderUpdates = false): readonly Outcome<BatchResult>[] => {
+export function applyBatch(rt: Runtime, s: RunState, compare: true, dropRenderUpdates?: boolean): readonly Outcome<QueueComparison>[]
+export function applyBatch(rt: Runtime, s: RunState, compare: false, dropRenderUpdates?: boolean): readonly Outcome<BatchResult>[]
+export function applyBatch(rt: Runtime, s: RunState, compare: boolean, dropRenderUpdates = false): readonly Outcome<BatchResult | QueueComparison>[] {
   s.phase = "updater"
   const updates = s.updates.filter((u) => !dropRenderUpdates || u.phase !== "render")
   s.updates = []
@@ -261,7 +265,20 @@ export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRende
       update.node
     )
   }
-  return chain(paths, (a, sequential) => {
+  // The property compares the two final values. React's later bailout
+  // cannot affect those results. Quantify over both outcomes in one query,
+  // including replacements that leave the old value unchanged.
+  if (compare)
+    return chain(paths, (a, sequential) =>
+      done(a, {
+        comparisons: [...last].flatMap(([slot, site]) => {
+          const actual = a.stateSlots.get(slot)
+          const wanted = sequential.get(slot)
+          return actual !== undefined && wanted !== undefined ? [{ slot, site, actual, sequential: wanted }] : []
+        }),
+      })
+    )
+  return chain(paths, (a) => {
     let differences = done(a, [] as readonly string[])
     for (const [slot, site] of last) {
       differences = limitPaths(
@@ -271,18 +288,7 @@ export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRende
         site
       )
     }
-    return chain(differences, (b, changed) =>
-      done(b, {
-        changed,
-        comparisons: compare
-          ? [...last].flatMap(([slot, site]) => {
-              const actual = b.stateSlots.get(slot)
-              const wanted = sequential.get(slot)
-              return actual !== undefined && wanted !== undefined ? [{ slot, site, actual, sequential: wanted }] : []
-            })
-          : [],
-      })
-    )
+    return chain(differences, (b, changed) => done(b, { changed }))
   })
 }
 

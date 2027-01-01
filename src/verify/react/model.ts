@@ -120,7 +120,15 @@ export interface SetterEvent {
   readonly phase: Phase
   readonly owner?: string
 }
+export interface MemoEntry {
+  readonly value: Value
+  readonly deps: readonly Value[]
+  readonly captured?: readonly ReadEvent[]
+}
 export interface HookEffect {
+  readonly reused?: MemoEntry
+  readonly atMemo?: Pick<RunState, "env" | "heap">
+
   readonly node: TsNode
   readonly slot: string
   readonly callback: Value
@@ -244,7 +252,7 @@ export interface ModelState {
   stateSlots: Map<string, Value>
   stateLabels: Map<string, string>
   refSlots: Map<string, Value>
-  memoSlots: Map<string, { readonly value: Value; readonly deps: readonly Value[] }>
+  memoSlots: Map<string, MemoEntry>
   compilerCacheIndex: number
   resumeRender: boolean
   trace: string[]
@@ -262,6 +270,7 @@ export interface Component {
 }
 
 export interface Runtime {
+  readonly captureDependencies?: true
   readonly program: DataflowProgram
   readonly options: ReactVerifyOptions
   readonly onRenderLimit?: (state: RunState, update: SetterEvent) => void

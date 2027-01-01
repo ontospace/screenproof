@@ -1,7 +1,8 @@
 import type { TsNode } from "../ast-utils"
 import { arrayValue, heapAlloc, HOOKS, knownArray, readMember } from "./bindings"
 import { invoke } from "./calls"
-import { atom, chain, done, gap, literal, loc, opaque, UNDEFINED, type Frame, type Outcome, type RunState, type Runtime, type Value } from "./model"
+import { resultReads } from "./result-reads"
+import { atom, chain, done, fork, gap, literal, loc, opaque, UNDEFINED, type Frame, type Outcome, type RunState, type Runtime, type Value } from "./model"
 import { calc, choose, concrete, valueKey } from "./values"
 
 const EFFECTS = new Set(["useEffect", "useLayoutEffect", "useInsertionEffect"])
@@ -89,20 +90,39 @@ export const executeHook = (rt: Runtime, s: RunState, frame: Frame, n: TsNode, n
     const callback = arg ?? UNDEFINED
     const role = EFFECTS.has(name) ? "effect" : name === "useMemo" ? "memo" : "callback"
     const timing = name === "useInsertionEffect" ? "insertion" : name === "useLayoutEffect" ? "layout" : "passive"
+    const index = s.effects.length
     s.effects.push({ node: n, slot, callback, deps, frame, role, timing })
     if (role === "effect") return done(s, UNDEFINED)
     const computeValue = (a: RunState): readonly Outcome<Value>[] => {
       const phase = a.phase
+      const start = a.observed.length
       if (role === "memo") a.phase = "memo"
       return chain(role === "memo" ? invoke(rt, a, frame, n, callback, []) : done(a, callback), (b, value) => {
         b.phase = phase
-        if (deps !== undefined) b.memoSlots.set(slot, { deps, value })
+        if (deps !== undefined) {
+          if (rt.captureDependencies && role === "memo") {
+            const returned = resultReads(b, value, (reason) => gap(b, n, reason, "react/effect-termination"))
+            b.memoSlots.set(slot, { deps, value, captured: [...b.observed.slice(start), ...returned] })
+          } else b.memoSlots.set(slot, { deps, value })
+        }
         return done(b, value)
       })
     }
     const before = s.memoSlots.get(slot)
     if (before === undefined || deps === undefined) return computeValue(s)
-    return chain(depsMatch(s, before.deps, deps), (a, matches) => (matches ? done(a, before.value) : computeValue(a)))
+    return chain(depsMatch(s, before.deps, deps), (a, matches) => {
+      if (!matches) return computeValue(a)
+      if (rt.captureDependencies) {
+        // A memo factory runs at the hook, before subsequent writes in the
+        // component. A saved callback instead observes the invocation heap.
+        const h = a.effects[index]!
+        if (role === "memo") {
+          const { env, heap } = fork(a)
+          a.effects[index] = { ...h, reused: before, atMemo: { env, heap } }
+        } else a.effects[index] = { ...h, reused: before }
+      }
+      return done(a, before.value)
+    })
   }
   if (name === "useSyncExternalStore") {
     s.stores.push({ node: n, read: second ?? UNDEFINED, server: false })

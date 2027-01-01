@@ -1,7 +1,8 @@
 import type { EngineReceipt } from "../../receipt"
 import type { TsNode } from "../ast-utils"
 import { invoke } from "./calls"
-import { findPathWitness, type ReactEvidence } from "./evidence"
+import { resultReads } from "./result-reads"
+import { findPathWitness, replayValue, type ReactEvidence } from "./evidence"
 import { decideFloatPaths, type DecisionOptions } from "./fp"
 import { eventInput } from "./lifecycle"
 import { describeValue, finding, fork, loc, type ReadEvent, type Choice, type HookEffect, type RunState, type Runtime, type Value } from "./model"
@@ -51,8 +52,8 @@ interface Observation {
 // the *same* update heap. Ref reads therefore see the latest cell in both
 // runs. Event arguments, promises and the external call order are shared.
 const observations = (rt: Runtime, evidence: ReactEvidence, state: RunState, effect: HookEffect): Observation[] => {
-  const s = fork(state)
-  s.phase = "setup"
+  const s = fork(effect.atMemo ? { ...state, ...effect.atMemo } : state)
+  s.phase = effect.role === "memo" ? "memo" : effect.role === "callback" ? "callback" : "setup"
   s.observed = []
   s.updates = []
   s.deferred = []
@@ -66,7 +67,7 @@ const observations = (rt: Runtime, evidence: ReactEvidence, state: RunState, eff
       evidence.incomplete(RULE_DEPS, "hook callback has an unresolved return path")
       continue
     }
-    save("invoke", row.state, [...row.state.observed, { site: "result", value: row.value }])
+    save("invoke", row.state, [...row.state.observed, ...resultReads(row.state, row.value, (reason) => evidence.incomplete(RULE_DEPS, reason))])
     if (effect.role === "effect" && row.value.kind === "function")
       for (const disposed of invoke(rt, fork(row.state), effect.frame, effect.node, row.value, [])) {
         if (disposed.kind !== "done") evidence.incomplete(RULE_DEPS, "cleanup has an unresolved return path")
@@ -135,7 +136,13 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
       }
       if (oldDeps.some((v, i) => knownSame(v, newDeps[i]!) === false)) continue
       const stable = oldDeps.map((v, i) => ({ test: calc("same", v, newDeps[i]!), positive: true })).filter((g) => g.test.kind !== "literal")
-      const oldTrace = observations(rt, evidence, state, before)
+      // Only a hit can retain stale state. A cached value may be several
+      // renders old. Re-running its factory on the current heap would compare
+      // two new results and erase the original ref or mutable field read.
+      if (effect.role !== "effect" && !effect.reused) continue
+      const oldTrace: Observation[] = effect.reused?.captured
+        ? [{ channel: "invoke", reads: effect.reused.captured, choices: [...state.choices.values()] }]
+        : observations(rt, evidence, state, effect.reused ? { ...before, callback: effect.reused.value } : before)
       const newTrace = observations(rt, evidence, state, effect)
       if (oldTrace.length * newTrace.length > 2048) {
         evidence.incomplete(RULE_DEPS, "paired hook traces exceeded 2048 paths")
@@ -167,7 +174,9 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
                 evidence.incomplete(RULE_DEPS, "an unresolved value controls the paired hook observation")
                 continue
               }
-              let witness = findPathWitness(guard, goals)?.inputs
+              const concreteWitness = findPathWitness(guard, goals)
+              let assignments = concreteWitness?.assignments
+              let witness = concreteWitness?.inputs
               let level: "smt-proved" | "static-ir-proved" = "static-ir-proved"
               if (witness === undefined) {
                 const decision = await decideFloatPaths(rt, opts, RULE_DEPS, guard, goals, "witness")
@@ -177,9 +186,12 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
                 }
                 if (decision.receipt) receipts.push(decision.receipt)
                 if (decision.status === "unsat") continue
+                assignments = decision.assignments
                 witness = decision.witness ?? ""
                 if (decision.receipt) level = "smt-proved"
               }
+              const display = (v: Value) => describeValue(assignments ? replayValue(v, assignments) : v)
+              const site = left.site.startsWith("result/") ? left.site : a.channel
               reported.add(id)
               evidence.add(
                 finding(
@@ -189,7 +201,7 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
                   effect.role === "effect" ? "error" : "warning",
                   `The ${effect.role} observes reactive binding "${label}" while its dependency tuple can stay unchanged.`,
                   level,
-                  `Same dependency tuple under Object.is. Captured value ${describeValue(value)} differs from ${describeValue(next)} during ${a.channel}. ${witness}`
+                  `Same dependency tuple under Object.is. During ${site}, the retained value is ${display(value)} and the new value is ${display(next)}. ${witness}`
                 )
               )
             }
