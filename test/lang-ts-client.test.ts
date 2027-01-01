@@ -192,6 +192,7 @@ test("equal files in two programs have trees, symbols and names of their own", a
   expect(await one.checker.typeToString(await one.checker.getTypeAtLocation(use))).toBe('typeof import("/b")')
 })
 
-test("emit adds no directive that the source does not have", async () => {
-  expect(await transpileModule("const a: number = 1", "a.ts", { target: 9 })).toBe("const a = 1;\n")
+test("emit starts a script with a directive and leaves a module as it is", async () => {
+  expect(await transpileModule("const a: number = 1", "a.ts", { target: 9 })).toBe('"use strict";\nconst a = 1;\n')
+  expect(await transpileModule("export const a: number = 1", "a.ts", { target: 9, module: 99 })).toBe("export const a = 1;\n")
 })

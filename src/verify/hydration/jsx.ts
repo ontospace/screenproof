@@ -17,8 +17,8 @@ const decodeText = async (ex: Execution, text: string, attr: boolean): Promise<s
   const synthetic = attr ? `const v = <div data-value="${text}" />` : `const v = <div>${text}</div>`
   const emitted = await ts.transpileModule(synthetic, "text.tsx", { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, jsxFactory: "element" })
   const file = await parseSource("text.js", emitted)
-  const stmt = file.statements[0]
-  const decl = stmt && ts.isVariableStatement(stmt) ? stmt.declarationList.declarations[0] : undefined
+  const stmt = file.statements.find(ts.isVariableStatement)
+  const decl = stmt?.declarationList.declarations[0]
   const call = decl?.initializer
   let result = text
   if (call && ts.isCallExpression(call)) {

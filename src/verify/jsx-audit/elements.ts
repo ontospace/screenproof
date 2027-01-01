@@ -18,8 +18,8 @@ const jsxString = async (ex: Execution, raw: string, text: string, attribute: bo
   const fixture = attribute ? `const p = <div x=${raw} />` : `const p = <div>${raw}</div>`
   const emitted = await ts.transpileModule(fixture, "literal.tsx", { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, jsxFactory: "el" })
   const source = await parseSource("literal.js", emitted)
-  const statement = source.statements[0]
-  const initializer = statement && ts.isVariableStatement(statement) ? statement.declarationList.declarations[0]?.initializer : undefined
+  const statement = source.statements.find(ts.isVariableStatement)
+  const initializer = statement?.declarationList.declarations[0]?.initializer
   const call = initializer && ts.isCallExpression(initializer) ? initializer : undefined
   const props = call?.arguments[1]
   const field = props && ts.isObjectLiteralExpression(props) ? props.properties[0] : undefined

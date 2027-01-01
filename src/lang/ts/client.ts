@@ -104,9 +104,10 @@ export const closeCompiler = async (): Promise<void> => {
 }
 
 /** TypeScript 7 switches `strict` on by default. Callers name the checks that they want. */
-const withOldDefaults = (options: CompilerOptions): CompilerOptions => ({ strict: false, alwaysStrict: false, ...options })
+const withOldDefaults = (options: CompilerOptions): CompilerOptions => ({ strict: false, ...options })
 
 /** JavaScript that the compiler emits for one file, without type checks. */
+/** Emit JavaScript. A file without imports or exports starts with a `"use strict"` directive. */
 export const transpileModule = async (code: string, fileName: string, compilerOptions: CompilerOptions): Promise<string> => {
   const { api } = await compilerApi()
   return (await api.transpileModule(code, { fileName, compilerOptions: withOldDefaults(compilerOptions) })).outputText
