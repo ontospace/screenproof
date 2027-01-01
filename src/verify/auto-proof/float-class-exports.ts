@@ -7,6 +7,19 @@ import { constOf, literal } from "./float-terms"
 
 const namespaceCell = (file: TsSourceFile): string => "module-namespace:" + file.fileName
 
+// Only static dependencies have run before a supplied call. A module
+// outside that graph still needs its load, link, and evaluation effects.
+export const initializedNamespace = (m: FloatModel, s: FlowState, from: TsSourceFile, specifier: string): Value | undefined => {
+  const target = m.prog.resolveSourceFile(from.fileName, specifier)
+  if (!target || !m.replayStarted) return
+  const namespace = s.cells.get(namespaceCell(target))
+  const symbol = namespace?.kind === "ref" && s.heap.get(namespace.id)?.namespace
+  // Promise resolution looks up "then" on the namespace object. Avoid
+  // inferring its absence through a possibly unresolved wildcard export.
+  if (!symbol || namespaceTable(m, symbol).has("then") || target.statements.some((n) => m.ts.isExportDeclaration(n) && !n.exportClause && !n.isTypeOnly)) return
+  return namespace
+}
+
 export const hoistNamespaces = (m: FloatModel, s: FlowState, files: readonly TsSourceFile[]): void => {
   for (const sf of files) {
     const symbol = m.prog.checker.getSymbolAtLocation(sf)

@@ -69,7 +69,7 @@ export const auditBranches = async (m: FloatModel, files: ReadonlyMap<TsSourceFi
   const evidence: BranchEvidence[] = []
   for (const [node, { site, paths }] of sites) {
     if (m.opts.signal?.aborted) break
-    let gap = m.incompleteSites.has(node) ? "incomplete predecessor coverage" : undefined
+    let gap = m.incompleteSites.has(node) ? (paths.find((o) => o.why)?.why ?? "incomplete predecessor coverage") : undefined
     for (let n: TsNode | undefined = node; n; n = n.parent) if (m.ts.isClassLike(n)) gap ??= m.classGaps.get(n)
     paths.sort((a, b) => Number(b.state.concrete) - Number(a.state.concrete))
     for (const arm of ["then", "else"] as const) evidence.push(await checkArm(m, site, paths, arm, gap))

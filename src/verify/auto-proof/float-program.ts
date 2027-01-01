@@ -297,6 +297,7 @@ const lowerGraph = (
   if (replay) {
     // One explicit input trace starts from the real startup store. Its finite
     // observations never participate in universal proof discharge.
+    m.replayStarted = true
     for (const s of modules) {
       if (opts.signal?.aborted) break
       m.steps = m.loopCount = 0

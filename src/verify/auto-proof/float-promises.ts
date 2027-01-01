@@ -71,6 +71,18 @@ const thenable = (s: FlowState, v: Value) => {
   return obj.kind === "record" && obj.external && (!obj.type || !!obj.type.getProperty("then"))
 }
 
+// Awaiting an already evaluated, non-thenable module still yields to
+// queued jobs. If a job enqueues more work while the host resolves the
+// import, the resulting ordering is outside this single replay schedule.
+export const awaitNamespace = (host: ExprHost, s: FlowState, ns: Value, call: CallNode, frame?: Frame): ExprFlow[] => {
+  const id = make(host.model, s)
+  settle(s, id, fulfill(ns))
+  return suspend(host, s, asValue(id), call, frame).map((p) => {
+    if (queue(p.state).tasks.length) p.state.gaps.add("nested jobs race the dynamic import continuation")
+    return p
+  })
+}
+
 // Resolving with another native promise adopts its eventual outcome in an
 // assimilation job. Resolving with the promise itself rejects with TypeError.
 const resolve = (m: FloatModel, s: FlowState, id: number, item: Value, call: CallNode) => {

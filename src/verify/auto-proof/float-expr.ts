@@ -1,7 +1,7 @@
 import { withSpread, type Applied } from "./float-arguments"
 import { typedWidths } from "./float-types"
 import { readBinding } from "./float-ambient"
-import { suspend } from "./float-promises"
+import { awaitNamespace, suspend } from "./float-promises"
 import { demand, observe } from "./float-demand"
 import { runtimeType } from "./float-values"
 import { membership } from "./float-membership"
@@ -23,7 +23,7 @@ import { missingStartupBinding } from "./float-startup"
 import { classInstanceof } from "./float-class-instanceof"
 import { symbolicClassMethod } from "./float-class-keys"
 import { primitiveKey } from "./float-property-key"
-import { linkedClassValue, moduleNamespace } from "./float-class-exports"
+import { initializedNamespace, linkedClassValue, moduleNamespace } from "./float-class-exports"
 import { capturedValue, type ClassLexical, type ClassScope } from "./float-class-scope"
 import {
   bool,
@@ -381,6 +381,20 @@ export const evaluate = (host: ExprHost, node: TsExpression, s: FlowState, frame
   if (ts.isCallExpression(node)) return lowerCall(host, node, s, frame)
   if (ts.isNewExpression(node)) return lowerNew(host, node, s, frame)
   if (ts.isAwaitExpression(node) || ts.isYieldExpression(node)) {
+    if (
+      m.replayStarted &&
+      ts.isAwaitExpression(node) &&
+      ts.isCallExpression(node.expression) &&
+      node.expression.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.expression.arguments.length === 1
+    ) {
+      return step(evaluate(host, node.expression.arguments[0]!, s, frame), (st, v) => {
+        const ns = v.kind === "string" && v.text !== undefined && constOf(nullish(v)) === false ? initializedNamespace(m, st, node.getSourceFile(), v.text) : undefined
+        if (ns) return awaitNamespace(host, st, ns, node, frame)
+        m.opaqueEffects(st, "dynamic import requires an initialized non-thenable module", [v], false)
+        return one(st, m.unknown("dynamic module namespace"))
+      })
+    }
     const arg = node.expression !== undefined ? evaluate(host, node.expression, s, frame) : one(s, UNDEF)
     return step(arg, (st, v) => {
       if (ts.isAwaitExpression(node)) return suspend(host, st, v, node, frame)
