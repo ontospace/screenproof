@@ -60,6 +60,34 @@ export function publicCall(text:string){return classify(text.trim())}`
   expect(compile(changed, "publicCall")(" ")).toBe(true)
 })
 
+test("an exception after a parser branch preserves the visit, but one before it blocks that visit", async () => {
+  const source = `export function parse(raw:string) {
+  if(raw.length===0)return false
+  let i=0
+  while(i<raw.length && /\\s/.test(raw[i]))i++
+  if(i>=raw.length)return true
+  throw new Error("invalid")
+}`
+  const changed = source.replace("if(i>=raw.length)", 'if (i<raw.length)throw new Error("invalid"); if(i>=raw.length)')
+  const live = await inspect(source, 5)
+  const guard = "i>=raw.length"
+  const before = await inspect(changed, 5)
+  const arm = (result: typeof live, direction: "then" | "else") => result.branches!.find((b) => b.condition === guard && b.arm === direction)
+  expect(arm(live, "then")).toMatchObject({ status: "reachable", level: "static-ir-proved", witness: ['parse(" ")'] })
+  expect(arm(live, "else")).toMatchObject({ status: "reachable", level: "static-ir-proved", witness: ['parse("!")'] })
+  expect(arm(before, "then")).toMatchObject({ status: "reachable", level: "static-ir-proved", witness: ['parse(" ")'] })
+  expect(arm(before, "else")).toMatchObject({ status: "unreachable", level: "smt-proved" })
+  for (const body of [source, changed]) {
+    const instrumented = body.replace("if(i>=raw.length)", "hits.push(i>=raw.length); if(i>=raw.length)")
+    const hits: boolean[] = []
+    const js = new Bun.Transpiler({ loader: "ts" }).transformSync(instrumented.replace("export ", ""))
+    const parse = Function("hits", js + "\nreturn parse")(hits)
+    expect(parse(" ")).toBe(true)
+    expect(() => parse("!")).toThrow("invalid")
+    expect(hits).toEqual(body === source ? [true, false] : [true])
+  }
+})
+
 test("a concrete sibling cannot close a path through an opaque operation", async () => {
   const source = `declare function external(text:string):boolean
 export function inspect(text:string) {
