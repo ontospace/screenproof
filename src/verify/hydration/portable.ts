@@ -160,6 +160,11 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
       pureHelpers: new Set(opts.pureHelpers),
       contextValues: new Map(),
       maxPaths: opts.maxPaths ?? 96,
+      onPathLimit: (site, reason) => addIssue(site, subject, reason),
+    }
+    if (!Number.isSafeInteger(context.maxPaths) || context.maxPaths < 1) {
+      addIssue(entry.site, subject, "The render path limit must be a positive safe integer.")
+      continue
     }
     if (opts.signal?.aborted) {
       addIssue(entry.site, subject, "Verification was cancelled.")

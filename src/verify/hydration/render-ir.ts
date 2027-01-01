@@ -1,6 +1,6 @@
 import type { FunctionLikeDeclaration, Node, Type } from "typescript"
 import type { DataflowProgram } from "../ts-dataflow"
-import { asConstant, not, type Origin, type Term, type Terms } from "./terms"
+import { asConstant, equalTerms, not, type Origin, type Term, type Terms } from "./terms"
 
 export type World = "ssr" | "csr"
 export interface Site {
@@ -45,6 +45,7 @@ export interface RenderContext {
   readonly pureHelpers: ReadonlySet<string>
   readonly contextValues: ReadonlyMap<string, Value>
   readonly maxPaths: number
+  readonly onPathLimit: (site: Site, reason: string) => void
 }
 
 export interface Branch<T> {
@@ -146,7 +147,15 @@ export const allocate = (ctx: RenderContext, state: RenderState, node: Node): Br
 export const addGuard = (state: RenderState, condition: Term): RenderState | undefined => {
   const known = asConstant(condition)
   if (known === false) return undefined
-  return known === true ? state : { ...state, guards: [...state.guards, condition] }
+  if (known === true) return state
+  // A lowered guard and its negation cannot hold on the same trace.
+  // Compare terms from this execution, never the source expression.
+  const opposite = not(condition)
+  for (const guard of state.guards) {
+    if (equalTerms(guard, opposite)) return undefined
+    if (equalTerms(guard, condition)) return state
+  }
+  return { ...state, guards: [...state.guards, condition] }
 }
 
 export const select = <T>(
@@ -167,8 +176,8 @@ export const writeMember = (state: RenderState, ref: string, name: string, value
 
 export const cap = <T>(ctx: RenderContext, at: Node, branches: Branch<T>[]): Branch<T>[] => {
   if (branches.length <= ctx.maxPaths) return branches
-  const kept = branches.slice(0, ctx.maxPaths)
-  const last = kept[kept.length - 1]!
-  kept[kept.length - 1] = branch(attachIssue(last.state, sourceSite(at), "Render path limit exceeded."), last.value)
-  return kept
+  // Coverage belongs to the entire entry. The last retained branch
+  // may itself be pruned by a later guard or another path split.
+  ctx.onPathLimit(sourceSite(at), `Render path limit exceeded. The limit is ${ctx.maxPaths} paths.`)
+  return branches.slice(0, ctx.maxPaths)
 }

@@ -2,7 +2,7 @@ import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt
 import { renderDecider, formatAssignment, type Decision, type DecisionOptions } from "../hydration/decision"
 import type { RenderContext, Site } from "../hydration/render-ir"
 import { entrySubject, executeRender, prepareRender, type ProjectRenderOptions, type RenderInconclusive, type RenderProof } from "../hydration/render-source"
-import { and, integerAtLeast, integerGreater, literal, Terms, TRUE } from "../hydration/terms"
+import { and, type Term, integerAtLeast, integerGreater, literal, Terms, TRUE } from "../hydration/terms"
 import type { RenderCostBudgetSpec } from "./budget"
 import { COST_RULE_ID, validCount } from "./policy"
 import { renderCostCases, replayCost } from "./cardinality"
@@ -124,6 +124,11 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
       pureHelpers: new Set(),
       maxPaths: opts.maxPaths ?? 96,
       ...(budget ? { maxArrayLength: budget.maxListLength } : {}),
+      onPathLimit: (site, reason) => issue(site, subject, reason),
+    }
+    if (!Number.isSafeInteger(context.maxPaths) || context.maxPaths < 1) {
+      issue(entry.site, subject, "The render path limit must be a positive safe integer.")
+      continue
     }
     if (engineOptions.signal?.aborted) {
       issue(entry.site, subject, "Verification was cancelled.")
@@ -139,10 +144,24 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
     for (const tree of initial) {
       for (const costs of renderCostCases(tree)) {
         let complete = true
+        const paths = new Map<readonly Term[] | undefined, Decision>()
         for (const reason of costs.reasons) {
-          const reachable = await decide([...costs.conditions, ...(reason.conditions ?? [])], TRUE)
-          remember(subject, reachable)
-          if (reachable.status !== "unsat" || reason.reason.includes("limit exceeded")) {
+          // Without a numerical or fan-out obligation, reachability has
+          // just one consumer: whether to record this gap at this site.
+          // A different path may still prove a violation of either cost.
+          if (!budget && !costs.fanOut.length && issueKeys.has(`${subject}:${reason.site.key}:${reason.reason}`)) continue
+          if (reason.reason.includes("limit exceeded")) {
+            complete = false
+            issue(reason.site, subject, reason.reason)
+            continue
+          }
+          let reachable = paths.get(reason.conditions)
+          if (!reachable) {
+            reachable = await decide([...costs.conditions, ...(reason.conditions ?? [])], TRUE)
+            paths.set(reason.conditions, reachable)
+            remember(subject, reachable)
+          }
+          if (reachable.status !== "unsat") {
             complete = false
             issue(reason.site, subject, reason.reason)
           }
