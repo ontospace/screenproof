@@ -307,7 +307,7 @@ const projectedWord = (op: Op, args: readonly Term[], x: string, result: string)
 export const encodeTerms = (facts: readonly Term[], goal: Term, projectWords = false): FloatEncoding => {
   const symbols = new Map<string, SymbolTerm>()
   const known = new Map<Term, string>()
-  const definitions: string[] = []
+  const definitions: (string | ((pins?: ReadonlyMap<string, Scalar>) => string))[] = []
   const words: string[] = []
   const restrictions: string[] = []
   let refuteOnly = false
@@ -332,25 +332,35 @@ export const encodeTerms = (facts: readonly Term[], goal: Term, projectWords = f
       return word
     }
     if (["mod", "int8", "int16", "uint8", "uint16", "uint32", "bitAnd", "bitOr", "bitXor", "int32", "leftShift", "signedShift", "unsignedShift"].includes(t.op)) logic = "QF_FPBV"
-    const divisor = t.op === "mod" ? constOf(t.args[1]) : undefined
-    const e = typeof divisor === "number" ? rem(args[0]!, divisor) : (wordShift(t.op, t.args, args[0]!) ?? operation.smt(...args))
     const id = `v${definitions.length}`
-    definitions.push(`(define-fun ${id} () ${sortName(t.sort)} ${e})`)
+    const define = (body: string) => `(define-fun ${id} () ${sortName(t.sort)} ${body})`
+    if (t.op === "mod") {
+      // Substitute only operands constrained by an asserted SMT equality.
+      // Z3 can then simplify the exact significand arithmetic before bit
+      // blasting. An unrestricted retry always uses the original terms.
+      definitions.push((pins) => {
+        const operand = (index: number) => {
+          const value = t.args[index]!
+          const n = value.kind === "symbol" ? pins?.get(value.id) : constOf(value)
+          return typeof n === "number" ? n : args[index]!
+        }
+        const left = operand(0)
+        return define(rem(typeof left === "number" ? smtLiteral(left) : left, operand(1)))
+      })
+    } else {
+      definitions.push(define(wordShift(t.op, t.args, args[0]!) ?? operation.smt(...args)))
+    }
     known.set(t, id)
     return id
   }
   const assumptions = facts.map(encode)
   const target = encode(goal)
-  const prefix = [
-    `(set-logic ${logic})`,
-    ...[...symbols.values()].map((s) => `(declare-const ${s.id} ${sortName(s.sort)})`),
-    ...words,
-    ...definitions,
-    ...restrictions.map((p) => `(assert ${p})`),
-  ]
+  const prefix = [`(set-logic ${logic})`, ...[...symbols.values()].map((s) => `(declare-const ${s.id} ${sortName(s.sort)})`), ...words]
   const script = (pins?: ReadonlyMap<string, Scalar>, model = true) =>
     [
       ...prefix,
+      ...definitions.map((d) => (typeof d === "string" ? d : d(pins))),
+      ...restrictions.map((p) => `(assert ${p})`),
       ...assumptions.map((x) => `(assert ${x})`),
       "; @goal",
       `(assert ${target})`,

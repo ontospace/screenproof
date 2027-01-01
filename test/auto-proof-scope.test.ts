@@ -136,3 +136,34 @@ test("bit-vector projections agree with native Int32 truncation and both Z3 mode
     expect(result.status, String(n) + " " + result.reason).toBe("unsat")
   }
 }, 12_000)
+
+test("pinned remainder witnesses preserve JavaScript signs and cannot narrow a later symbolic proof", async () => {
+  const x: Term = { kind: "symbol", sort: "Float64", id: "spv_0", label: "x", input: true }
+  const y: Term = { kind: "symbol", sort: "Float64", id: "spv_1", label: "y", input: true }
+  const z: Term = { kind: "symbol", sort: "Float64", id: "spv_2", label: "z", input: true }
+  const encoded = encodeTerms([], term("same", term("mod", x, y), z))
+  const retry = encoded.script()
+  expect(encoded.logic).toBe("QF_FPBV")
+  for (const [a, b] of [
+    [5.75, 2],
+    [-4, 2],
+    [0, -3.25],
+    [Number.MIN_VALUE, 1],
+    [7, 0],
+    [Infinity, -2],
+    [-0, Infinity],
+    [Number.MAX_VALUE, 7.25],
+  ] as const) {
+    const expected = a % b
+    const pins = new Map([
+      [x.id, a],
+      [y.id, b],
+      [z.id, expected],
+    ])
+    const options = { logic: encoded.logic, ruleId: "deep/react/identity-leak-missing-key" }
+    expect((await runZ3Smt2(encoded.script(pins, false), options)).status).toBe("sat")
+    pins.set(z.id, expected === 0 ? -expected : 0)
+    expect((await runZ3Smt2(encoded.script(pins, false), options)).status).toBe("unsat")
+    expect(encoded.script()).toBe(retry)
+  }
+})

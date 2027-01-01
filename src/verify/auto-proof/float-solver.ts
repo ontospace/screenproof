@@ -345,7 +345,9 @@ const solveFormula = async (opts: SolverOptions, code: AutoProofRuleId, facts: r
   const exactScript = encoded.script(pins, mode === "witness")
   let usedScript = exactScript
   let result = await query(exactScript, encoded.logic)
-  if (pins !== undefined && result.status !== "sat" && !opts.signal?.aborted) {
+  if (pins !== undefined && result.status !== "sat") {
+    // Rejecting one candidate never discharges the unrestricted obligation.
+    if (opts.signal?.aborted) return { status: "inconclusive", reason: "cancelled before solving the unrestricted path" }
     usedScript = encoded.script(undefined, mode === "witness")
     result = await query(usedScript, encoded.logic)
   }
