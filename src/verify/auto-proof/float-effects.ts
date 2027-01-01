@@ -4,6 +4,7 @@ import { capturedCells, classRefGraph } from "./float-class-graph"
 import { value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { TRUE } from "./float-terms"
 import { lengthDomain } from "./float-types"
+import type { StoredObject } from "./float-heap-store"
 
 interface EscapePlan {
   readonly fns: Set<Fn>
@@ -54,9 +55,7 @@ const captureGraph = (m: FloatModel, s: FlowState, roots: Value[]) => {
   return { reachable, written: plan?.writes }
 }
 
-export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly: boolean, reentrant = true): void => {
-  s.effects++
-  s.heap.invalidateObservations()
+const effectTargets = (m: FloatModel, s: FlowState, callbacks: readonly Value[], reachableOnly: boolean) => {
   const roots = [...callbacks]
   // Retain alias edges across calls. An object reachable through an external
   // input can escape even if it was never passed as a top-level argument.
@@ -74,14 +73,36 @@ export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callb
   // A retained handler can call a captured callback, register another
   // closure, or mutate a captured object after the initiating call returns.
   // Resolve identities before invalidating any bindings.
-  const { reachable, written } = captureGraph(m, s, roots)
+  return captureGraph(m, s, roots)
+}
+const writable = (o: StoredObject) => !o.archived && (o.classObject !== undefined || !o.frozen || o.kind === "map")
+
+/** Class induction needs only the cells and object versions an
+ * arbitrary reentrant call invalidates. Resolve the same alias closure
+ * as the ordinary call. The callback-retention update stays local. */
+export const externalWrites = (m: FloatModel, s: FlowState) => {
+  const { reachable, written } = effectTargets(m, { ...s }, [], false)
+  const cells = new Set(written)
+  for (const key of m.sharedBindings) cells.add(key)
+  for (const key of cells) if (!s.cells.has(key)) cells.delete(key)
+  for (const id of reachable) {
+    const object = s.heap.get(id)
+    if (!object || !writable(object)) reachable.delete(id)
+  }
+  return { cells, stores: reachable }
+}
+
+export const opaqueEffects = (m: FloatModel, s: FlowState, reason: string, callbacks: readonly Value[], allowWitness: boolean, reachableOnly: boolean, reentrant = true): void => {
+  s.effects++
+  s.heap.invalidateObservations()
+  const { reachable, written } = effectTargets(m, s, callbacks, reachableOnly)
   for (const key of written ?? []) if (s.cells.has(key)) s.cells.set(key, m.unknown(`captured variable ${key.split(":").at(-1)} after ${reason}`))
   let escaped: Set<number> | undefined
   for (const id of reachable) {
     const prior = s.heap.get(id)
     if (!prior || prior.archived) continue
     if (!s.escapedRefs.has(id)) (escaped ??= new Set(s.escapedRefs)).add(id)
-    if (!prior.classObject && prior.frozen && prior.kind !== "map") continue
+    if (!writable(prior)) continue
     const object = s.heap.edit(id)
     if (object.classObject) object.classInvalidated = true
     delete object.view

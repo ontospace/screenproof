@@ -1,5 +1,5 @@
 import { ClassHistory, replayableExit } from "./float-class-history"
-import { opaqueEffects } from "./float-effects"
+import { externalWrites } from "./float-effects"
 import { markClassMissing } from "./float-class-entries"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState } from "./float-model"
 import type { StatementHost } from "./float-stmt"
@@ -47,10 +47,7 @@ export const classModuleHistory = (host: StatementHost, module: FlowState, proje
   // interference step in the fixed point, never in the witness prefix.
   const environment = (source: FlowState) => {
     if (!(source.escapedRefs.size || source.escapedFns.size || (projected && source.heap.externalIds().size))) return
-    const transition = cloneFlow(source)
-    transition.concrete = false
-    opaqueEffects(m, transition, "another module's external call", [], false, false)
-    history.transfer(source, transition)
+    history.interfere(externalWrites(m, source))
   }
   const transfer = (source: FlowState, next: FlowState) => {
     history.transfer(source, next)

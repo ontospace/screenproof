@@ -120,6 +120,20 @@ export class ClassHistory {
     return this.#revision
   }
 
+  /** An opaque write creates an unknown cell or increments the heap
+   * version. These are precisely the two top cases in transfer. Join
+   * them directly instead of cloning and comparing a discarded heap. */
+  interfere({ cells, stores }: { cells: ReadonlySet<string>; stores: ReadonlySet<number> }): void {
+    let changed = false
+    for (const key of cells) if (this.#bindings.has(key)) changed = remember(this.#cells, key, { sort: "unknown" }) || changed
+    for (const id of stores)
+      if (this.#persistent.has(id) && !this.#stores.has(id)) {
+        this.#stores.add(id)
+        changed = true
+      }
+    if (changed) this.#revision++
+  }
+
   differs(from: FlowState, to: FlowState): boolean {
     for (const key of from.cells.changesFrom(to.cells) ?? this.#bindings) if (this.#bindings.has(key) && from.cells.get(key) !== to.cells.get(key)) return true
     for (const id of from.heap.changesFrom(to.heap) ?? this.#persistent) {

@@ -137,3 +137,31 @@ ${field ? "" : "export let rate=2;"}export class Dial {
     }
   })
 }
+
+test("a later public write into an escaped record changes the alias closure", async () => {
+  const save = "declare function save(x:unknown):void"
+  for (const item of ["rate", "{nested:rate}", "{value:2}"]) {
+    const source = `export const rate={value:3}
+const holder:{x?:unknown}={}
+${save}
+save(holder)
+rate.value=2
+export class Dial { set() { holder.x=${item} } }`
+    const result = await analyze(source, "rate.value")
+    const actual = source.replace(save, "let held; function save(x){held=x} export function resume(){(held.x.nested ?? held.x).value=0}")
+    const js = new Bun.Transpiler({ loader: "ts" }).transformSync(actual)
+    const app = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`)
+    new app.Dial().set()
+    expect(app.rate.value).toBe(2)
+    app.resume()
+    if (item === "{value:2}") {
+      expect(1 / app.rate.value).toBe(0.5)
+      expect(result.findings).toEqual([])
+      expect(result.proved).toEqual([expect.objectContaining({ subject: path + ":2", ruleId: "ts/div-by-zero", level: "static-ir-proved" })])
+    } else {
+      expect(1 / app.rate.value).toBe(Infinity)
+      expect(result.proved).toEqual([])
+      expect(result.findings).toEqual([expect.objectContaining({ location: path + ":2", code: "ts/div-by-zero", severity: "inconclusive" })])
+    }
+  }
+})
