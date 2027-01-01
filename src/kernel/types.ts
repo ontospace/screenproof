@@ -1,11 +1,14 @@
 // Type definitions for Screenproof plugin, rule, config, preset, and RuleContext contracts.
+import type { Analysis } from "./analysis"
+import type { ProofOperations } from "./operations"
+import type { PluginAstFile } from "../plugins/ast"
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../receipt"
 
 export type ProjectMode = "auto" | "app" | "library"
 export type RuleCategory = "correctness" | "policy"
 export type RuleSeverity = "off" | "warn" | "error"
 export type PresetName = "recommended" | "strict" | "backend" | "frontend" | "contracts" | "a11yStrict" | "securityStrict" | "compliance" | "agentic" | "performance" | "all"
-export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "dfa" | "browser"
+export type EngineNeed = "ast" | "hir" | "view-ir" | "smt" | "bayleaf" | "interval" | "model-checker" | "dfa" | "browser" | "native"
 
 export type OptionSchemaType = "boolean" | "number" | "string" | "array" | "object"
 
@@ -80,7 +83,11 @@ export interface RuleContext {
     readonly maxZones: number
     readonly browserEngine: "auto" | "blood" | "chromium" | "off"
   }
+  readonly check: ProofOperations
+  readonly signal?: AbortSignal
   readonly ast: (relPath: string) => unknown
+  /** Parse a project source file into a cached TypeScript AST with ergonomic query helpers. */
+  readonly parseAst?: (relPath: string) => PluginAstFile | undefined
   readonly hir: (relPath: string) => unknown
   readonly viewIr: (relPath: string) => unknown
   readonly smt: {
@@ -89,12 +96,15 @@ export interface RuleContext {
   readonly bayleaf: {
     readonly prove: (dfySource: string, opts?: { readonly timeoutMs?: number }) => Promise<EngineCheckResult>
   }
+  /** @deprecated An observation alone cannot certify a result. Use ctx.check for checked obligations. */
   readonly interval: {
     readonly verify: (label: string, ok: boolean, assertionCount: number) => EngineReceipt
   }
+  /** @deprecated An observation alone cannot certify a result. Use ctx.check for checked obligations. */
   readonly modelChecker: {
-    readonly record: (label: string, assertionCount: number, status?: "verified" | "inconclusive") => EngineReceipt
+    readonly record: (label: string, assertionCount: number, status?: "verified" | "refuted" | "inconclusive") => EngineReceipt
   }
+  /** @deprecated An observation alone cannot certify a result. Use ctx.check for checked obligations. */
   readonly dfa: {
     readonly record: (label: string, assertionCount: number) => EngineReceipt
   }
@@ -109,6 +119,12 @@ export interface RuleContext {
 }
 
 export interface ScreenproofRule<TOptions = Readonly<Record<string, unknown>>> {
+  readonly pack?: string
+  readonly summary?: string
+  readonly remediation?: string
+  readonly analysis?: Analysis
+  /** Also run the portable model implementation when an explicit model exists. */
+  readonly explicitModels?: boolean
   readonly id: string
   readonly title: string
   readonly category: RuleCategory
@@ -140,10 +156,12 @@ export interface ScreenproofOverride {
 export interface FrameworkRuleSpec {
   readonly id: string
   readonly pack: string
-  readonly category: "correctness" | "a11y" | "security" | "compliance" | "performance"
+  readonly summary?: string
+  readonly trustBoundary?: string
+  readonly category: RuleCategory | "a11y" | "security" | "compliance" | "performance"
   readonly severity: "error" | "warning" | "inconclusive"
   readonly proofLevel: ProofLevel
-  readonly needs: readonly ("ast" | "smt" | "bayleaf" | "chromium")[]
+  readonly needs: readonly (EngineNeed | "chromium")[]
   readonly title: string
   readonly remediation: string
   readonly preset?: PresetName

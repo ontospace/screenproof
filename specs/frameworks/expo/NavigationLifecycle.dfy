@@ -378,4 +378,47 @@ module ExpoNavigationLifecycle {
     ensures AbortReplace(f).activeTreeId == f.activeTreeId
   {
   }
+  // An Expo group is addressable in a qualified href, but contributes no URL part.
+  datatype RoutePart = RouteLiteral(value: string) | RouteParameter | RouteGroup(group: string) | RouteRest(optional: bool)
+  datatype HrefPart = HrefLiteral(value: string) | HrefGroup(group: string)
+
+  predicate {:fuel 32, 33} MatchesExpoHref(pattern: seq<RoutePart>, href: seq<HrefPart>)
+    decreases |pattern|
+  {
+    if |pattern| == 0 then |href| == 0
+    else match pattern[0] {
+      case RouteGroup(group) =>
+        if |href| > 0 && href[0].HrefGroup? then
+          href[0].group == group && MatchesExpoHref(pattern[1..], href[1..])
+        else MatchesExpoHref(pattern[1..], href)
+      case RouteLiteral(value) =>
+        |href| > 0 && href[0].HrefLiteral? && href[0].value == value && MatchesExpoHref(pattern[1..], href[1..])
+      case RouteParameter =>
+        |href| > 0 && href[0].HrefLiteral? && MatchesExpoHref(pattern[1..], href[1..])
+      case RouteRest(optional) =>
+        |pattern| == 1 && (optional || |href| > 0) && (forall i :: 0 <= i < |href| ==> href[i].HrefLiteral?)
+    }
+  }
+
+  predicate ExpoTabDeclared(tabs: seq<string>, destination: string) { destination in tabs }
+
+  predicate ExpoTabResetValid(tabs: seq<string>, selected: seq<string>, index: int) {
+    0 <= index < |selected| && (forall name :: name in selected ==> ExpoTabDeclared(tabs, name))
+  }
+
+  function ExpoRootOnly(s: NavState): NavState
+    requires ValidNav(s)
+  {
+    var active := s.tabs[s.activeTab];
+    NavState(s.tabs[s.activeTab := TabState(active.stack[..1], active.focused)], s.activeTab, s.knownRoutes)
+  }
+
+  lemma ExpoRootOnlyPreservesValid(s: NavState)
+    requires ValidNav(s)
+    ensures ValidNav(ExpoRootOnly(s))
+  {
+    var active := s.tabs[s.activeTab];
+    CountFocusedUpdate(s.tabs, s.activeTab, TabState(active.stack[..1], active.focused));
+  }
+
 }

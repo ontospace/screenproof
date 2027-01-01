@@ -1,267 +1,283 @@
-// Double-response control-flow analysis and CFG simulation helpers for HTTP route handlers.
-import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+// Lower registered response receivers and middleware continuations into the HTTP kernel protocol.
+import type ts from "typescript"
+import type { DataflowProgram } from "../../verify/ts-dataflow"
+import { describePath, emitServerFlowMethod } from "../server-flow/evidence"
+import { executeServerEntry, invokeFunction } from "../server-flow/execute"
+import { freshInput } from "../server-flow/expressions"
+import { isTrue, truth } from "../server-flow/conditions"
 import {
-  DEFAULT_MAX_BRANCHES,
-  findFailingBranchAssignment,
-  formatBranchCounterexample,
-  type CfgBranchVar,
-  type CfgEvent,
-  type CfgLowering,
-  type CfgStmt,
-} from "../../verify/symbolic-cfg"
+  asEval,
+  event,
+  isFunction,
+  lineOfNode,
+  lit,
+  siteOf,
+  setBinding,
+  stop,
+  UNDEFINED,
+  type Call,
+  type Evaluation,
+  type FlowContext,
+  type FlowFunction,
+  type FlowState,
+  type ServerFlow,
+  type ServerFlowSpec,
+  type Value,
+} from "../server-flow/types"
+import type { HttpDialect, RegisteredRoute } from "./registrations"
+import { combineServerSpecs, declaredMemberIdentity } from "../server-flow/auth-flow"
 
 export interface DoubleResponseResult {
   readonly safe: boolean
   readonly line: number
-  readonly cfg: CfgLowering
+  readonly flow: ServerFlow
+  readonly evidenceSite: string
   readonly message: string
   readonly counterexample?: string
+  readonly responseDialect: HttpDialect
+  readonly incompleteReason?: string
 }
 
-const RESP_SEND_METHODS = new Set(["send", "json", "end", "redirect", "sendStatus", "sendFile"])
-const HONO_RESP_METHODS = new Set(["json", "text", "html", "redirect", "body"])
-const RES_CHAIN_METHODS = new Set(["status", "set", "setHeader", "type", "header", "cookie", "clearCookie", "append", "vary", "links", "location", "attachment"])
+const EXPRESS_SENDS = new Set(["send", "json", "jsonp", "end", "redirect", "sendStatus", "sendFile"])
+const EXPRESS_CHAIN = new Set(["status", "set", "setHeader", "type", "header", "cookie", "clearCookie", "append", "vary", "links", "location", "attachment"])
+const FASTIFY_SENDS = new Set(["send", "redirect"])
+const FASTIFY_CHAIN = new Set(["code", "status", "headers", "header", "removeHeader", "type", "serializer"])
+const HONO_CONSTRUCT = new Set(["json", "text", "html", "redirect", "body", "newResponse", "notFound"])
+const HONO_CONFIG = new Set(["header", "status", "set"])
+const REQUEST_FIELDS = new Set(["params", "query", "headers", "cookies", "body", "req", "request"])
+const REQUEST_READS = new Set(["get", "header", "param", "query", "queries"])
+const ALL_RESPONSE_CUES = new Set([...EXPRESS_SENDS, ...FASTIFY_SENDS, ...HONO_CONSTRUCT])
 
-const all = (xs: readonly boolean[]): boolean => xs.every(Boolean)
-const any = (xs: readonly boolean[]): boolean => xs.some(Boolean)
+const host = (role: string, id: string): Value => ({ kind: "host", id, role })
+const input = (id: string, label = id): Value => ({ kind: "input", id, label })
 
-/** Return true when a node is an arrow function or function expression handler. */
-export const isHandlerFn = (ts: TsModule, node: TsNode): node is import("typescript").ArrowFunction | import("typescript").FunctionExpression =>
-  any([ts.isArrowFunction(node), ts.isFunctionExpression(node)])
+const hostRead = (receiver: Extract<Value, { kind: "host" }>, prop: string): Value | undefined => {
+  const { id, role } = receiver
+  if (role === "hono-request" && REQUEST_READS.has(prop)) return { kind: "member", receiver, name: prop }
+  if (role === "request" || role === "hono-request") {
+    if (REQUEST_FIELDS.has(prop)) return host("request-data", `${id}.${prop}`)
+    if (REQUEST_READS.has(prop)) return { kind: "member", receiver, name: prop }
+    return input(`${id}.${prop}`)
+  }
+  if (role === "request-data") {
+    if (REQUEST_READS.has(prop)) return { kind: "member", receiver, name: prop }
+    return input(`${id}.${prop}`)
+  }
+  if (role === "hono-context" || role === "koa-context") {
+    if (prop === "req" || prop === "request") return host(role === "hono-context" ? "hono-request" : "request", "request")
+    if (prop === "body" && role === "koa-context") return input(`${id}.${prop}`)
+  }
+  return undefined
+}
 
-const isRespReceiver = (ts: TsModule, expr: TsExpression, method: string): boolean => {
-  const e = unwrapExpr(ts, expr)
-  if (ts.isIdentifier(e)) return (e.text === "res" && RESP_SEND_METHODS.has(method)) || (e.text === "c" && HONO_RESP_METHODS.has(method))
-  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && RES_CHAIN_METHODS.has(e.expression.name.text)) {
-    return RESP_SEND_METHODS.has(method) && isRespReceiver(ts, e.expression.expression, "send")
+interface PipelinePolicy {
+  readonly spec: ServerFlowSpec
+  readonly verifiesMiddleware: (expr: ts.Expression) => boolean
+}
+
+const tailContinuation = (mod: typeof import("typescript"), call: ts.Node): boolean => {
+  let node = call
+  while (node.parent !== undefined) {
+    const parent = node.parent
+    if (isFunction(mod, parent)) return true
+    if (mod.isTryStatement(parent) || mod.isIterationStatement(parent, false) || mod.isSwitchStatement(parent)) return false
+    if (mod.isBlock(parent) && parent.statements.at(-1) !== node) return false
+    if (!(mod.isReturnStatement(parent) || mod.isExpressionStatement(parent) || mod.isBlock(parent) || mod.isIfStatement(parent) || mod.isAwaitExpression(parent))) return false
+    node = parent
   }
   return false
 }
 
-const isResSendCall = (ts: TsModule, raw: TsExpression): boolean => {
-  const e = unwrapExpr(ts, raw)
-  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return false
-  return isRespReceiver(ts, e.expression.expression, e.expression.name.text)
-}
-
-const exprContainsResSend = (ts: TsModule, node: TsNode): boolean => {
-  let found = false
-  const visit = (n: TsNode): void => {
-    if (any([found, isHandlerFn(ts, n)])) return
-    if (all([ts.isCallExpression(n), isResSendCall(ts, n as TsExpression)])) {
-      found = true
-      return
-    }
-    ts.forEachChild(n, visit)
+export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, policy?: PipelinePolicy): ServerFlow => {
+  const handlers = [...route.middleware, route.handler]
+  const request = host("request", "request")
+  const response = host("response", "response")
+  const context = host(`${route.dialect}-context`, "context")
+  const args = (index: number): readonly Value[] => {
+    const next = host("next", String(index))
+    if (route.dialect === "trpc") return [host("trpc-options", String(index))]
+    if (route.dialect === "hono" || route.dialect === "koa") return [context, next]
+    return [request, response, next]
   }
-  visit(node)
-  return found
-}
-
-interface FlowState {
-  readonly sent: "none" | "maybe" | "definitely"
-  readonly exited: boolean
-  readonly doubleLine?: number
-}
-
-const NONE_FLOW: FlowState = { sent: "none", exited: false }
-const withLine = (line: number | undefined): { readonly doubleLine?: number } => (line !== undefined ? { doubleLine: line } : {})
-const firstLine = (a: FlowState, b: FlowState): number | undefined => (a.doubleLine !== undefined ? a.doubleLine : b.doubleLine)
-
-const combineSeq = (a: FlowState, b: FlowState): FlowState => {
-  if (a.exited) return a
-  const sent = b.sent === "none" ? a.sent : b.sent
-  return { sent, exited: b.exited, ...withLine(firstLine(a, b)) }
-}
-
-const mergeBothLive = (a: FlowState, b: FlowState): FlowState => {
-  const sent = all([a.sent === "none", b.sent === "none"]) ? "none" : "maybe"
-  return { sent, exited: false, ...withLine(firstLine(a, b)) }
-}
-
-const mergeBranches = (a: FlowState, b: FlowState): FlowState => {
-  const dl = withLine(firstLine(a, b))
-  if (all([a.exited, b.exited])) return { sent: "none", exited: true, ...dl }
-  if (a.exited) return { sent: b.sent, exited: false, ...dl }
-  return b.exited ? { sent: a.sent, exited: false, ...dl } : mergeBothLive(a, b)
-}
-
-const nextDoubleLine = (sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): number | undefined => {
-  if (prior.doubleLine !== undefined) return prior.doubleLine
-  return prior.sent !== "none" ? lineOf(sf, stmt.getStart(sf)) : undefined
-}
-
-const checkSimpleStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): FlowState => {
-  if (any([ts.isReturnStatement(stmt), ts.isThrowStatement(stmt)])) return { ...prior, exited: true }
-  const isSend = all([ts.isExpressionStatement(stmt), ts.isExpressionStatement(stmt) && exprContainsResSend(ts, stmt.expression)])
-  if (!isSend) return prior
-  return { sent: "definitely", exited: false, ...withLine(nextDoubleLine(sf, stmt, prior)) }
-}
-
-const analyzeIfStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").IfStatement, prior: FlowState): FlowState => {
-  const thenRes = analyzeStmt(ts, sf, stmt.thenStatement, prior)
-  const elseRes = stmt.elseStatement !== undefined ? analyzeStmt(ts, sf, stmt.elseStatement, prior) : prior
-  return mergeBranches(thenRes, elseRes)
-}
-
-const analyzeTryStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").TryStatement, prior: FlowState): FlowState => {
-  const tryRes = analyzeStmts(ts, sf, stmt.tryBlock.statements, prior)
-  const merged = stmt.catchClause !== undefined ? mergeBranches(tryRes, analyzeStmts(ts, sf, stmt.catchClause.block.statements, prior)) : tryRes
-  if (stmt.finallyBlock === undefined) return merged
-  const finRes = analyzeStmts(ts, sf, stmt.finallyBlock.statements, { sent: merged.sent, exited: false, ...withLine(merged.doubleLine) })
-  return { sent: finRes.sent, exited: merged.exited || finRes.exited, ...withLine(firstLine(merged, finRes)) }
-}
-
-const analyzeStmt = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").Statement, prior: FlowState): FlowState => {
-  if (prior.exited) return prior
-  if (ts.isBlock(stmt)) return analyzeStmts(ts, sf, stmt.statements, prior)
-  if (ts.isTryStatement(stmt)) return analyzeTryStmt(ts, sf, stmt, prior)
-  return ts.isIfStatement(stmt) ? analyzeIfStmt(ts, sf, stmt, prior) : checkSimpleStmt(ts, sf, stmt, prior)
-}
-
-const analyzeStmts = (ts: TsModule, sf: TsSourceFile, stmts: readonly import("typescript").Statement[], start: FlowState): FlowState => {
-  let state = start
-  for (const stmt of stmts) state = combineSeq(state, analyzeStmt(ts, sf, stmt, state))
-  return state
-}
-
-const countResSends = (ts: TsModule, body: TsNode): number => {
-  let n = 0
-  const visit = (cur: TsNode): void => {
-    if (isHandlerFn(ts, cur)) return
-    if (all([ts.isCallExpression(cur), isResSendCall(ts, cur as TsExpression)])) n += 1
-    ts.forEachChild(cur, visit)
+  const responseCall = (call: Call, state: FlowState, receiver: Value, method: string) => {
+    if (route.dialect === "express" && EXPRESS_SENDS.has(method))
+      return [asEval(event(state, "response-attempt", call.node), method === "redirect" || method === "sendFile" ? undefined : receiver)]
+    if (route.dialect === "fastify" && FASTIFY_SENDS.has(method)) return [asEval(event(state, "response-attempt", call.node), receiver)]
+    if (route.dialect === "express" && EXPRESS_CHAIN.has(method)) return [asEval(state, receiver)]
+    if (route.dialect === "fastify" && FASTIFY_CHAIN.has(method)) return [asEval(state, receiver)]
+    return undefined
   }
-  visit(body)
-  return n
-}
-
-const isLoopStmt = (ts: TsModule, s: import("typescript").Statement): s is import("typescript").IterationStatement =>
-  ts.isForStatement(s) || ts.isForOfStatement(s) || ts.isForInStatement(s) || ts.isWhileStatement(s) || ts.isDoStatement(s)
-
-const compactCond = (sf: TsSourceFile, node: TsNode): string => {
-  const flat = node.getText(sf).replace(/\s+/g, " ").trim()
-  return flat.length <= 64 ? flat : `${flat.slice(0, 61)}...`
-}
-
-const lowerHttpRespCfg = (ts: TsModule, sf: TsSourceFile, body: import("typescript").Block): CfgLowering => {
-  const branches: CfgBranchVar[] = []
-  let overBudget = false
-  const alloc = (line: number, condText: string): CfgBranchVar => {
-    const idx = branches.length
-    if (idx >= DEFAULT_MAX_BRANCHES) overBudget = true
-    const b: CfgBranchVar = { varName: `b${idx}`, line, condText }
-    branches.push(b)
-    return b
-  }
-  const scanEvents = (root: TsNode): CfgEvent[] => {
-    const out: CfgEvent[] = []
-    const visit = (n: TsNode): void => {
-      if (n !== root && isHandlerFn(ts, n)) return
-      if (ts.isCallExpression(n) && isResSendCall(ts, n)) {
-        out.push({ kind: "event", event: "res-send", line: lineOf(sf, n), label: n.expression.getText(sf).replace(/\s+/g, " ") })
+  const stage = (ctx: FlowContext, state: FlowState, index: number, site: ts.Node, awaitStage: boolean): readonly Evaluation[] => {
+    const target = handlers[index]
+    if (target === undefined) return [asEval(stop(state, site, "next() escapes the modeled handler pipeline"))]
+    if (target.fn === undefined) {
+      if (index === handlers.length - 1 || policy?.verifiesMiddleware(target.expression) !== true) {
+        return [asEval(stop(state, site, "registered middleware or handler cannot be resolved"))]
       }
-      ts.forEachChild(n, visit)
+      const choice = freshInput(target.expression, state, `${target.expression.getText()} accepts the caller`, true)
+      return truth(choice, state, target.expression).flatMap((choiceResult) => {
+        if (!isTrue(choiceResult.value)) return [asEval(choiceResult.state)]
+        const verified = event(choiceResult.state, "identity-verified", target.expression, "declared middleware verifies caller identity before dispatch")
+        return stage(ctx, verified, index + 1, site, awaitStage)
+      })
     }
-    visit(root)
-    return out
+    const calls = invokeFunction(ctx, state, target.fn, args(index), site, awaitStage)
+    const autoNext = route.dialect === "fastify" && index < handlers.length - 1 && target.fn.parameters.length < 3
+    if (!autoNext) return calls
+    return calls.flatMap((out) => {
+      if (out.state.completion.kind !== "normal" || out.state.events.some((e) => e.kind === "response-attempt")) return [out]
+      if (out.value.kind === "promise" && out.value.rejected) return [out]
+      return stage(ctx, out.state, index + 1, site, true)
+    })
   }
-  const lowerStmt = (stmt: import("typescript").Statement): CfgStmt[] => {
-    if (ts.isBlock(stmt)) return stmt.statements.flatMap(lowerStmt)
-    if (ts.isIfStatement(stmt)) {
-      const branch = alloc(lineOf(sf, stmt.expression), compactCond(sf, stmt.expression))
-      return [
-        ...scanEvents(stmt.expression),
-        { kind: "if", branch, thenBody: lowerStmt(stmt.thenStatement), elseBody: stmt.elseStatement !== undefined ? lowerStmt(stmt.elseStatement) : [] },
-      ]
-    }
-    if (isLoopStmt(ts, stmt)) {
-      const branch = alloc(lineOf(sf, stmt), "loop enters")
-      return [{ kind: "if", branch, thenBody: lowerStmt(stmt.statement), elseBody: [] }]
-    }
-    if (ts.isSwitchStatement(stmt)) {
-      const cases: { branch: CfgBranchVar; body: CfgStmt[] }[] = []
-      let defaultBody: CfgStmt[] = []
-      for (const clause of stmt.caseBlock.clauses) {
-        const cBody = clause.statements.flatMap(lowerStmt)
-        if (ts.isDefaultClause(clause)) defaultBody = cBody
-        else cases.push({ branch: alloc(lineOf(sf, clause), `case ${compactCond(sf, clause.expression)}`), body: cBody })
+  const continuePipeline = (ctx: FlowContext, call: Call, state: FlowState, index: number): readonly Evaluation[] => {
+    if (call.args.length !== 0 || !ctx.prog.ts.isCallExpression(call.node)) return [asEval(stop(state, call.node, "route/error continuation is outside the modeled pipeline"))]
+    const continued = event(state, "http-next", call.node, "dispatch the next registered handler")
+    const nested = stage(ctx, continued, index + 1, call.node, call.awaited || tailContinuation(ctx.prog.ts, call.node))
+    if (route.dialect !== "express") return nested
+    return nested.map((result) => {
+      if (result.state.completion.kind === "incomplete") return result
+      // Express catches downstream errors in its dispatcher instead of throwing them from next().
+      return asEval({ ...result.state, completion: { kind: "normal" } })
+    })
+  }
+  const spec: ServerFlowSpec = {
+    member: (receiver, name, state, node) => {
+      if (receiver.kind !== "host") return undefined
+      if (receiver.role === "trpc-options") {
+        if (name === "next") return host("next", receiver.id)
+        if (name === "ctx") return host("request", "rpc.context")
+        if (name === "input") return host("request-data", "rpc.input")
       }
-      return [...scanEvents(stmt.expression), { kind: "switch", cases, defaultBody }]
-    }
-    if (ts.isTryStatement(stmt)) {
-      const tryBody = stmt.tryBlock.statements.flatMap(lowerStmt)
-      const catchBody = stmt.catchClause !== undefined ? stmt.catchClause.block.statements.flatMap(lowerStmt) : []
-      const finallyBody = stmt.finallyBlock !== undefined ? stmt.finallyBlock.statements.flatMap(lowerStmt) : []
-      const catchBranch = alloc(stmt.catchClause !== undefined ? lineOf(sf, stmt.catchClause) : lineOf(sf, stmt), "exception thrown inside try")
-      return [{ kind: "try", tryBody, catchBranch, catchBody, finallyBody }]
-    }
-    if (ts.isReturnStatement(stmt)) return [...(stmt.expression !== undefined ? scanEvents(stmt.expression) : []), { kind: "return", line: lineOf(sf, stmt), label: "return" }]
-    if (ts.isThrowStatement(stmt)) return [...scanEvents(stmt.expression), { kind: "throw", line: lineOf(sf, stmt), label: "throw" }]
-    if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) return []
-    return scanEvents(stmt)
-  }
-  return { stmts: body.statements.flatMap(lowerStmt), branches, overBudget }
-}
-
-const simulateDoubleResp = (stmts: readonly CfgStmt[], env: ReadonlyMap<string, boolean>): number | undefined => {
-  let sent = 0
-  let exited = false
-  let secondLine: number | undefined
-  const run = (list: readonly CfgStmt[]): void => {
-    for (const s of list) {
-      if (s.kind === "event") {
-        if (exited || s.event !== "res-send") continue
-        sent += 1
-        if (sent > 1 && secondLine === undefined) secondLine = s.line
-      } else if (s.kind === "return" || s.kind === "throw") {
-        exited = true
-      } else if (s.kind === "if") {
-        if (exited) continue
-        run(env.get(s.branch.varName) === true ? s.thenBody : s.elseBody)
-      } else if (s.kind === "switch") {
-        if (exited) continue
-        const hit = s.cases.find((c) => env.get(c.branch.varName) === true)
-        run(hit !== undefined ? hit.body : s.defaultBody)
-      } else if (s.kind === "try") {
-        if (exited) continue
-        if (env.get(s.catchBranch.varName) === true && s.catchBody.length > 0) run(s.catchBody)
-        else run(s.tryBody)
-        if (s.finallyBody.length > 0) {
-          const saved = exited
-          exited = false
-          run(s.finallyBody)
-          exited = saved || exited
+      if (receiver.role === "response" && (name === "headersSent" || (name === "sent" && route.dialect === "fastify"))) {
+        return lit(state.events.some((e) => e.kind === "response-attempt" || (name === "headersSent" && e.kind === "headers-started")))
+      }
+      const value = hostRead(receiver, name)
+      return value === undefined || policy === undefined ? value : (declaredMemberIdentity(prog, node, value) ?? value)
+    },
+    call: (call, state, ctx) => {
+      const callee = call.callee
+      if (callee.kind === "host" && callee.role === "next") return continuePipeline(ctx, call, state, Number(callee.id))
+      if (callee.kind !== "member" || callee.receiver.kind !== "host") return undefined
+      const receiver = callee.receiver
+      if (receiver.role === "response") {
+        const action = responseCall(call, state, receiver, callee.name)
+        if (action !== undefined) return action
+        if (route.dialect === "express" && ["write", "writeHead", "flushHeaders"].includes(callee.name)) {
+          return [
+            asEval(
+              event(state, "headers-started", call.node),
+              callee.name === "writeHead" ? receiver : callee.name === "write" ? freshInput(call.node, state, "response backpressure", true) : undefined
+            ),
+          ]
+        }
+        return undefined
+      }
+      if (receiver.role === "hono-context") {
+        if (callee.name === "set") {
+          const name = call.args[0]
+          if (name?.kind !== "literal" || typeof name.value !== "string") return [asEval(stop(state, call.node, "dynamic Hono context assignment"))]
+          return [asEval(setBinding(state, `hono-context:${name.value}`, call.args[1] ?? UNDEFINED))]
+        }
+        if (HONO_CONFIG.has(callee.name)) return [asEval(state)]
+        if (HONO_CONSTRUCT.has(callee.name)) {
+          return [asEval(event(state, "response-constructed", call.node), host("hono-response", `${siteOf(call.node)}@${state.steps}`))]
+        }
+        if (callee.name === "get") {
+          const selector = call.args[0]
+          if (selector?.kind !== "literal" || typeof selector.value !== "string") return [asEval(stop(state, call.node, "dynamic Hono context lookup"))]
+          const key = `hono-context:${selector.value}`
+          const existing = state.bindings.get(key)
+          if (existing !== undefined) return [asEval(state, existing)]
+          const candidate = { kind: "input" as const, id: key, label: selector.value }
+          return [asEval(state, ["user", "auth", "session"].includes(selector.value) ? { ...candidate, unknownIdentity: call.node.getText() } : candidate)]
         }
       }
-    }
+      if ((receiver.role === "request" || receiver.role === "request-data" || receiver.role === "hono-request") && REQUEST_READS.has(callee.name)) {
+        const selector = call.args[0]
+        if (selector?.kind !== "literal" || typeof selector.value !== "string") return [asEval(stop(state, call.node, "request accessor needs a fixed field name"))]
+        return [asEval(state, input(`${receiver.id}.${callee.name}(${JSON.stringify(selector.value)})`))]
+      }
+      return undefined
+    },
   }
-  run(stmts)
-  return secondLine
+  const model = policy === undefined ? spec : combineServerSpecs(spec, policy.spec)
+  return executeServerEntry(prog, model, (ctx, start) =>
+    stage(ctx, start, 0, route.call, true).map((out) => (out.state.completion.kind === "normal" ? { ...out.state, completion: { kind: "return", value: out.value } } : out.state))
+  )
 }
 
-/** Check a route handler body for paths that send more than one HTTP response. */
-export const analyzeDoubleResponse = (ts: TsModule, sf: TsSourceFile, symbol: string, body: import("typescript").Block): DoubleResponseResult | undefined => {
-  if (countResSends(ts, body) < 2) return undefined
-  const cfg = lowerHttpRespCfg(ts, sf, body)
-  const failingEnv = findFailingBranchAssignment(cfg, (env) => simulateDoubleResp(cfg.stmts, env) !== undefined)
-  const res = analyzeStmts(ts, sf, body.statements, NONE_FLOW)
-  const isUnsafe = cfg.overBudget ? res.doubleLine !== undefined : failingEnv !== undefined
-  if (isUnsafe) {
-    const line = (failingEnv !== undefined ? simulateDoubleResp(cfg.stmts, failingEnv) : undefined) ?? res.doubleLine ?? lineOf(sf, body.getStart(sf))
-    const summary = `response is sent a second time at line ${line} without returning`
+const attemptEvents = (path: FlowState) => path.events.filter((item) => item.kind === "response-attempt")
+
+const responseLocations = (flow: ServerFlow): ReadonlySet<string> =>
+  new Set(flow.paths.flatMap((path) => path.events.filter((e) => e.kind === "response-attempt" || e.kind === "response-constructed").map((e) => e.site)))
+
+const countResponseCues = (prog: DataflowProgram, fns: readonly FlowFunction[]): number => {
+  const { ts } = prog
+  let count = 0
+  for (const fn of fns) {
+    if (fn.body === undefined) continue
+    const visit = (n: ts.Node): void => {
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ALL_RESPONSE_CUES.has(n.expression.name.text)) count++
+      ts.forEachChild(n, visit)
+    }
+    visit(fn.body)
+  }
+  return count
+}
+
+/** Compose every response attempt, in source order, with the HTTP response state machine. */
+export const emitDoubleResponseMethod = (name: string, flow: ServerFlow): string =>
+  emitServerFlowMethod(name, flow, (path) => {
+    const actions = attemptEvents(path)
+    const value = path.completion.kind === "return" ? path.completion.value : undefined
+    const returned = value?.kind === "promise" && !value.rejected ? value.value : value
+    const commitsConstructed = returned?.kind === "host" && returned.role === "hono-response"
+    if (actions.length === 0 && !commitsConstructed) return undefined
+    return [
+      "var state := InitResp();",
+      ...actions.map(() => "state := StepResp(state, SendAndEnd);"),
+      ...(commitsConstructed ? ["state := StepResp(state, SendAndEnd);"] : []),
+      "assert SingleResponseSafe(state);",
+    ]
+  })
+
+export const analyzeDoubleResponse = (prog: DataflowProgram, label: string, route: RegisteredRoute): DoubleResponseResult | undefined => {
+  const handler = route.handler.fn
+  if (handler === undefined || handler.body === undefined) return undefined
+  const chain = [...route.middleware, route.handler]
+  const fns = chain.flatMap(({ fn }) => (fn === undefined ? [] : [fn]))
+  const flow = runHttpPipeline(prog, route)
+  const violating = flow.paths.find((p) => attemptEvents(p).length >= 2)
+  const locations = responseLocations(flow)
+  const uncertain = [...flow.reasons, ...(route.registrationUncertainty === undefined ? [] : [route.registrationUncertainty])]
+  const directCues = countResponseCues(prog, fns)
+  if (violating === undefined && locations.size < 2 && (uncertain.length === 0 || directCues < 2)) return undefined
+  const firstLine = lineOfNode(handler)
+  const message = `Handler "${label}" invokes at most one response-terminating write on each execution path.`
+  if (violating !== undefined && route.registrationUncertainty === undefined) {
+    const attempts = attemptEvents(violating)
+    const line = attempts[1]!.line
     return {
       line,
       safe: false,
-      cfg,
-      message: `Handler "${symbol}" may invoke a response-terminating write twice on the same execution path (missing return?).`,
-      counterexample: formatBranchCounterexample(cfg, undefined, summary, failingEnv),
+      flow,
+      responseDialect: route.dialect,
+      evidenceSite: attempts[1]!.site,
+      message: `Handler "${label}" may invoke a response-terminating write twice on the same execution path.`,
+      counterexample: describePath(
+        { ...violating, tests: violating.tests.slice(0, attempts[1]!.testsAt) },
+        `line ${attempts[0]!.line} ${attempts[0]!.label} sends the first response; line ${line} ${attempts[1]!.label} attempts the second response`
+      ),
     }
   }
   return {
-    line: lineOf(sf, body.getStart(sf)),
-    safe: true,
-    cfg,
-    message: `Handler "${symbol}" terminates after sending each response.`,
+    line: firstLine,
+    safe: uncertain.length === 0,
+    flow,
+    responseDialect: route.dialect,
+    evidenceSite: siteOf(handler),
+    message,
+    ...(uncertain.length === 0 ? {} : { incompleteReason: [...new Set(uncertain)].join("; ") }),
   }
 }

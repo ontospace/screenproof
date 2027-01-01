@@ -98,7 +98,8 @@ describe("Vue 3 framework plugin", () => {
   test("rule 1: reactive-destructure-loss detects raw destructure and proves toRefs/storeToRefs safe", () => {
     const bad = [
       'import { reactive } from "vue"',
-      'import { useUserStore } from "./stores/user"',
+      'import { defineStore } from "pinia"',
+      'const useUserStore = defineStore("user", { state: () => ({name: "Ada"}) })',
       "const state = reactive({ count: 0 })",
       "const { count } = state",
       "const { name } = useUserStore()",
@@ -108,8 +109,8 @@ describe("Vue 3 framework plugin", () => {
 
     const good = [
       'import { reactive, toRefs } from "vue"',
-      'import { storeToRefs } from "pinia"',
-      'import { useUserStore } from "./stores/user"',
+      'import { storeToRefs, defineStore } from "pinia"',
+      'const useUserStore = defineStore("user", { state: () => ({name: "Ada"}) })',
       "const state = reactive({ count: 0 })",
       "const { count } = toRefs(state)",
       "const store = useUserStore()",
@@ -154,8 +155,32 @@ describe("Vue 3 framework plugin", () => {
 
     const storeLoopSource = readFileSync(resolve(REPO_ROOT, "examples/vue/ReactiveStoreLoop.vue"), "utf8")
     const storeLoopObs = extractVueObligationsFromSfc(ts, undefined, "examples/vue/ReactiveStoreLoop.vue", storeLoopSource)
-    expect(storeLoopObs.filter((o) => o.ruleId === "vue/reactive-destructure-loss" && !o.safe).length).toBe(2)
+    expect(storeLoopObs.filter((o) => o.ruleId === "vue/reactive-destructure-loss" && !o.safe).length).toBe(3)
     expect(storeLoopObs.filter((o) => o.ruleId === "vue/watch-cycle-divergence" && !o.safe).length).toBe(2)
+  })
+
+  test("the immediate tax watcher repeats the same state, while the rounded tax calculation converges", async () => {
+    const rule = "vue/watch-cycle-divergence"
+    const code = readFileSync(resolve(REPO_ROOT, "examples/vue/ReactiveStoreLoop.vue"), "utf8")
+    const rounded = code.replace("next >= 100 ? 8 : 0", "Math.round(next * 0.08)").replace("100 - next", "next * 12")
+    const files = {
+      "loop.vue": code,
+      "rounded.vue": rounded.replace("subtotal.value += 10", "void subtotal.value"),
+      "external.vue": rounded.replace(", { immediate: true }", ""),
+    }
+    const out = await vueFrameworkPlugin.verify({ project: makeProject(files), codeFiles: [], tsxFiles: [], allProjectPaths: Object.keys(files), enabledRuleIds: new Set([rule]) })
+    const cycles = out.findings.filter((f) => f.code === rule && f.location.startsWith("loop.vue"))
+    expect(cycles).toHaveLength(2)
+    for (const cycle of cycles) {
+      expect(cycle).toMatchObject({ severity: "error", level: "model-checked" })
+      expect(cycle.counterexample).toMatch(/subtotal 100 → 92.*tax 8 → 0.*subtotal 92 → 100.*tax 0 → 8/)
+    }
+    const safe = out.proved.filter((p) => p.ruleId === rule)
+    expect(safe).toHaveLength(2)
+    expect(safe.every((p) => p.level === "model-checked" && p.property.includes("rounded.vue"))).toBe(true)
+    const external = out.findings.filter((f) => f.code === rule && f.location.startsWith("external.vue"))
+    expect(external).toHaveLength(2)
+    expect(external.every((f) => f.severity === "inconclusive" && f.message.includes("outside the modeled flush"))).toBe(true)
   })
 
   test("rule 2: watch-effect-async-tracking-loss flags post-await reads and late lifecycle hooks", () => {
@@ -172,7 +197,7 @@ describe("Vue 3 framework plugin", () => {
       "</script>",
     ].join("\n")
     const badObs = extractVueObligationsFromSfc(ts, undefined, "Bad.vue", bad).filter((o) => o.ruleId === "vue/watch-effect-async-tracking-loss")
-    expect(badObs.filter((o) => !o.safe).map((o) => o.line)).toEqual([6, 9])
+    expect(badObs.filter((o) => !o.safe).map((o) => o.line)).toEqual([4])
 
     const good = [
       '<script setup lang="ts">',
@@ -210,14 +235,16 @@ describe("Vue 3 framework plugin", () => {
       "  const ctrl = new AbortController()",
       "  onCleanup(() => ctrl.abort())",
       "  const res = await fetch(`/api/${next}`, { signal: ctrl.signal })",
-      "  if (!ctrl.signal.aborted) data.value = await res.text()",
+      "  const content = await res.text()",
+      "  if (!ctrl.signal.aborted) data.value = content",
       "})",
       "watchEffect(async (onCleanup) => {",
       "  let cancelled = false",
       "  onCleanup(() => { cancelled = true })",
       "  const cur = id.value",
       "  const res = await fetch(`/api/${cur}`)",
-      "  if (!cancelled) data.value = await res.text()",
+      "  const content = await res.text()",
+      "  if (!cancelled) data.value = content",
       "})",
     ].join("\n")
     const goodObs = extractVueObligationsFromCodeFile(ts, undefined, "safe-race.ts", good).filter((o) => o.ruleId === "vue/watch-async-stale-race")
@@ -274,7 +301,7 @@ describe("Vue 3 framework plugin", () => {
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
 
-  test("plugin verifies examples/vue/WatchAsyncLeak.vue in one batched Bayleaf call covering all 5 rules", async () => {
+  test("plugin checks all five rules on WatchAsyncLeak.vue", async () => {
     const vueSource = readFileSync(EXAMPLE_VUE_PATH, "utf8")
     const out = await vueFrameworkPlugin.verify({
       project: makeProject({ "examples/vue/WatchAsyncLeak.vue": vueSource }),
@@ -294,12 +321,12 @@ describe("Vue 3 framework plugin", () => {
     expect(destructure?.level).toBe("smt-proved")
 
     const impure = out.findings.find((f) => f.code === "vue/computed-impure-write")
-    expect(impure?.location).toBe("examples/vue/WatchAsyncLeak.vue:17")
-    expect(impure?.level).toBe("smt-proved")
+    expect(impure?.location).toBe("examples/vue/WatchAsyncLeak.vue:16")
+    expect(impure?.level).toBe("model-checked")
 
     const asyncRace = out.findings.find((f) => f.code === "vue/watch-async-stale-race")
-    expect(asyncRace?.location).toBe("examples/vue/WatchAsyncLeak.vue:25")
-    expect(asyncRace?.level).toBe("smt-proved")
+    expect(asyncRace?.location).toBe("examples/vue/WatchAsyncLeak.vue:21")
+    expect(asyncRace?.level).toBe("model-checked")
   }, 45_000)
 
   test("plugin proves clean Vue SFC safe via Bayleaf", async () => {
@@ -315,7 +342,8 @@ describe("Vue 3 framework plugin", () => {
       "  const ctrl = new AbortController()",
       "  onCleanup(() => ctrl.abort())",
       "  const res = await fetch(`/api/${next}`, { signal: ctrl.signal })",
-      "  if (!ctrl.signal.aborted) out.value = await res.text()",
+      "  const content = await res.text()",
+      "  if (!ctrl.signal.aborted) out.value = content",
       "})",
       "</script>",
       "<template><p>{{ doubled }} {{ out }}</p></template>",
@@ -331,7 +359,7 @@ describe("Vue 3 framework plugin", () => {
 
     expect(out.findings).toEqual([])
     expect(out.proved.length).toBeGreaterThanOrEqual(4)
-    expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
+    expect(out.proved.every((p) => p.ruleId !== undefined && (p.level === "smt-proved" || p.level === "model-checked"))).toBe(true)
   }, 45_000)
 
   const nativeBayleaf = findBayleafBinary()

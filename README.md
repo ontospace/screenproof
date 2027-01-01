@@ -20,7 +20,7 @@
 
 Linters check one syntax pattern at a time. Unit and E2E tests sample a handful of paths and viewports. Screenproof pairs formal solvers with structural static analysis and optional live browser checks, and stamps every claim and finding with its exact `ProofLevel`.
 
-- **Solver-backed formal proofs (`smt-proved`):** **Bayleaf** verifies Dafny `//@` TypeScript contracts and **19 Dafny kernels** (1 core + 18 across 12 frameworks: **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers**, **DB & queues**, **Prisma**, **Effect**, and **Exact**), kept current by weekly conformance CI. **Z3** (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order and concurrent bailout checks, RSC/tenant/cache isolation, SSRF/path-traversal/origin/proto-clobber string guards, loop-carried layout thrash, symbolic CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
+- **Solver-backed formal proofs (`smt-proved`):** **Bayleaf** verifies Dafny `//@` TypeScript contracts and **19 Dafny kernels** (1 core + 18 across 12 frameworks: **React**, **Expo**, **Vue 3**, **Svelte 5**, **SolidJS**, **Angular**, **Next.js Server**, **HTTP servers**, **DB & queues**, **Prisma**, **Effect**, and **Exact**), with weekly CI checking npm `latest` version tags against `specs/frameworks/versions.json`, re-verifying local kernels, and running repo conformance tests (it does not install upstream releases). **Z3** (`QF_LIA`, `QF_LRA`, `QF_FP`, `QF_S`, `QF_SLIA`, `QF_LIRA`, `QF_NIA`/`QF_NRA`) discharges symbolic obligations across IEEE-754 float contracts, React ping-pong/identity/commit-order and concurrent bailout checks, RSC/tenant/cache isolation, SSRF/path-traversal/origin/proto-clobber string guards, loop-carried layout thrash, symbolic CSS stacking and frame-budget thresholds, TOCTOU double-spend interleavings, financial conservation, and zero-annotation auto-proofs.
 - **Model checking & exact bounds (`model-checked`, `bounded-model-checked`, `interval-proved`):** Exhaustive finite-state statechart and protocol checkers verify reachable states; bounded explorers check deeper traces; the integer-hundredths interval engine proves exact contrast and touch-target bounds.
 - **Structural IR & data-flow passes (`static-ir-proved`, `ast-pattern`):** AST/HIR structural, dominance, taint, purity, and syntax passes verify fast framework, sanitizer, and JSX invariants where finite data-flow or syntactic checks apply. Seeded fuzzing emits `property-checked`.
 - **Optional live browser oracle (`oracle-checked`):** `--crawl <url>` checks rendered geometry, focus, reflow, CLS, security headers, and `rAF` frame drops against a real rendered page (via `blood-browser` or Chromium over CDP).
@@ -64,7 +64,7 @@ Shorthand `screenproof src/` omits `check`; add `--skip deep,fuzz` or `--no-smt 
 
 ## Heisenbugs linters miss
 
-Every example below compiles cleanly and passes standard lint rules.
+Every TypeScript/TSX example below typechecks against minimal ambient framework stubs (`tsconfig.examples.json`, `examples/ambient.d.ts`) and passes the repo's `oxlint` config in CI. `.vue` and `.svelte` script blocks are linted by `oxlint` (not typechecked by `vue-tsc`/`svelte-check`), and upstream framework packages and `eslint-plugin-react-hooks` are not installed in this repo's CI.
 
 ### Cross-component render loop (React)
 
@@ -124,14 +124,14 @@ TabSelection.ts  error  prove/refuted
 
 ### Uncancelled async switch race (Effect)
 
-[PaymentRuntime.ts](./examples/effect/PaymentRuntime.ts) allows an older in-flight `switch` request to resolve after a newer request and overwrite fresh state.
+[PaymentRuntime.ts](./examples/effect/PaymentRuntime.ts) requests switch semantics but dispatches concurrently. An older result can arrive after a newer request starts.
 
 ```text
-PaymentRuntime.ts:17  error  screenproof/effect-command-switch-race
+PaymentRuntime.ts:14  error  screenproof/effect-command-switch-race
 
-  Mode:  switch
-  Cause: older request can finish after a newer request and overwrite state.
-  Fix:   cancel the previous request before starting the next one.
+  submit 1 (group 0): running → submit 2 (group 0): running → settle 1 → deliver result of 1
+
+Set mode to "switch" so the previous request is cancelled.
 ```
 
 ### Spoofable `postMessage` origin (TypeScript)
@@ -151,7 +151,7 @@ OriginBridge.ts:6  error  core/postmessage-sandbox
 
 ### Backend auth & Prisma schema invariants
 
-[BillingServerAction.ts](./examples/nextjs/BillingServerAction.ts) and [api/billing/route.ts](./examples/nextjs/api/billing/route.ts) catch unauthenticated Next.js Server Action and App Router mutations; [UserSignupRace.ts](./examples/prisma/UserSignupRace.ts) catches `findUnique`-then-`create` races and unredacted `passwordHash` / `refreshToken` returns against `schema.prisma`.
+[BillingServerAction.ts](./examples/nextjs/BillingServerAction.ts) and [app/api/billing/route.ts](./examples/nextjs/app/api/billing/route.ts) catch unauthenticated Next.js Server Action and App Router mutations; [UserSignupRace.ts](./examples/prisma/UserSignupRace.ts) catches `findUnique`-then-`create` races and unredacted `passwordHash` / `refreshToken` returns against `schema.prisma`.
 
 Browse the breakdown of every example at [onto.space/screenproof](https://onto.space/screenproof), or run `bunx screenproof check examples/` locally to reproduce them across all 12 frameworks, backend layers, pure TypeScript auto-proofs, and jank/security suites (see [examples/README.md](./examples/README.md)).
 
@@ -190,6 +190,8 @@ bunx screenproof check src/ --fix --diff                               # preview
 bunx screenproof check src/ --format sarif > screenproof.sarif         # GitHub Code Scanning
 bunx screenproof check src/ --rule 'deep/concurrency/*' --rule 'http/*'
 ```
+
+> **CI & exit codes:** Security-rule `inconclusive` checks (for example, unrecognised auth helpers not yet listed in `authFunctions`, unlowered SSRF/path/tenant-purge/RSC/permission checks, or unmodeled race checks) fail closed with `passed: false` and exit `3` by default. Parse errors (`core/parse-error`) exit `1`, non-security `inconclusive` checks exit `0` by default, and `--strict` fails (exit `3`) on all inconclusive checks.
 
 Create `screenproof.config.json` (or `.jsonc`, `.mjs`, `.ts`, `.mts`, `.cts`) with `bunx screenproof init`:
 

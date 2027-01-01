@@ -1,9 +1,10 @@
+import { appliesToReflow, reflowAnalysis } from "./reflow-analysis"
 // Built-in compliancePlugin pack (category policy, preset compliance) covering P20 and P18b.
-import { checkDarkPatterns, type DarkPatternSpec } from "../check/compliance/index"
-import { checkCriticalFieldNonClipping, type CriticalFieldSpec } from "../check/layout/index"
+import type { DarkPatternSpec } from "../check/compliance/index"
+import type { CriticalFieldSpec, LinearConstraint, LinearVar, ViewportRange } from "../check/layout/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCssFile, isTsxFile, readMatchingJson, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { hasAnyFile, readMatchingJson } from "./shared"
 
 const consentCancelSymmetryRule = defineRule({
   id: "compliance/consent-cancel-symmetry",
@@ -17,14 +18,12 @@ const consentCancelSymmetryRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.consentFsm === undefined && data.cancelFsm === undefined) continue
-      const report = checkDarkPatterns({
+      const { result: report, receipt } = ctx.check.consent({
         ...(data.consentFsm !== undefined ? { consentFsm: data.consentFsm } : {}),
         ...(data.cancelFsm !== undefined ? { cancelFsm: data.cancelFsm } : {}),
       })
-      const count = (data.consentFsm?.transitions.length ?? 0) + (data.cancelFsm?.transitions.length ?? 0)
-      const receipt = ctx.modelChecker.record(`compliance-symmetry:${path}`, Math.max(1, count))
       for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
@@ -43,10 +42,9 @@ const prominenceParityRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.prominencePair === undefined) continue
-      const report = checkDarkPatterns({ prominencePair: data.prominencePair })
-      const receipt = ctx.interval.verify(`compliance-prominence:${path}`, report.ok, 4)
+      const { result: report, receipt } = ctx.check.prominence(data.prominencePair)
       for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
@@ -61,18 +59,18 @@ const preConsentSilenceRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
   trustBoundary: "declared pre-consent request/cookie lists and unchecked toggle checks",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.preConsentRequests === undefined && data.preConsentCookies === undefined && data.toggles === undefined) continue
-      const report = checkDarkPatterns({
+      const { result: report, receipt } = ctx.check.consent({
         ...(data.preConsentRequests !== undefined ? { preConsentRequests: data.preConsentRequests } : {}),
         ...(data.preConsentCookies !== undefined ? { preConsentCookies: data.preConsentCookies } : {}),
         ...(data.toggles !== undefined ? { toggles: data.toggles } : {}),
       })
-      for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}` })
+      for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: path + ":" + d.location, receipt })
     }
     return out
   },
@@ -90,10 +88,9 @@ const zeroDripPricingRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx.project, /compliance\.json$/i, ctx)) {
+    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.pricing === undefined) continue
-      const report = checkDarkPatterns({ pricing: data.pricing })
-      const receipt = ctx.interval.verify(`compliance-pricing:${path}`, report.ok, Math.max(1, (data.pricing.lineItems?.length ?? 0) + 1))
+      const { result: report, receipt } = ctx.check.pricing(data.pricing)
       for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
@@ -107,26 +104,24 @@ const criticalFieldNonClippingRule = defineRule({
   preset: "compliance",
   defaultSeverity: "error",
   proofLevel: "interval-proved",
-  trustBoundary: "declared critical field boxes and static CSS truncation hazards",
+  trustBoundary: "Declared field boxes and the geometry of marked critical fields and checkout prices.",
   needs: ["interval"],
-  appliesTo: (p) => hasAnyFile(p, (f) => /critical-fields\.json$/i.test(f) || isCssFile(f) || isTsxFile(f)),
+  analysis: reflowAnalysis,
+  explicitModels: true,
+  appliesTo: (p) => appliesToReflow(p) || hasAnyFile(p, (f) => /critical-fields\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly fields: readonly CriticalFieldSpec[] }>(ctx.project, /critical-fields\.json$/i)) {
+    for (const { path, data } of readMatchingJson<{
+      readonly fields: readonly CriticalFieldSpec[]
+      readonly viewport?: ViewportRange
+      readonly textExpansionFactor?: number
+      readonly variables?: readonly LinearVar[]
+      readonly extraConstraints?: readonly LinearConstraint[]
+    }>(ctx, /critical-fields\.json$/i, out)) {
       if (!Array.isArray(data.fields)) continue
-      const res = checkCriticalFieldNonClipping(data.fields)
-      const receipt = ctx.interval.verify(`critical-fields:${path}`, res.ok, Math.max(1, data.fields.length))
+      const { result: res, receipt } = ctx.check.criticalFields(data.fields, data.viewport, data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, (f) => isCssFile(f) || isTsxFile(f)),
-        pattern: /(?:price|total|fee|consent|terms|legal)[^{;]{0,80}(?:text-overflow\s*:\s*ellipsis|line-clamp)/i,
-        message: () => "Critical pricing or legal/consent field appears truncated via ellipsis or line-clamp.",
-        severity: "warn",
-      })
-    )
     return out
   },
 })

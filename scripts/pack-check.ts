@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
+import { solverCheck } from "./check-solver"
+
 const ROOT = resolve(import.meta.dir, "..")
 const PKG = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { readonly version: string }
 
@@ -14,6 +16,7 @@ const CODE_SUBPATHS = [
   "@ontoapp/screenproof/verify",
   "@ontoapp/screenproof/browser",
   "@ontoapp/screenproof/plugins",
+  "@ontoapp/screenproof/authoring",
   "@ontoapp/screenproof/eslint",
   "@ontoapp/screenproof/react",
   "@ontoapp/screenproof/expo",
@@ -39,6 +42,20 @@ const execOrThrow = (cmd: string, args: readonly string[], cwd: string): string 
   return res.stdout
 }
 
+const pluginSource = `
+import { definePlugin, defineSourceRule, gt } from "@ontoapp/screenproof/authoring";
+const retry = definePlugin({
+  name: "example", version: "1.0.0",
+  rules: [defineSourceRule({
+    id: "example/delay", title: "Positive retry delay", engine: "z3",
+    trustBoundary: "Safe integer delays on imported calls",
+    check({ calls, prove }) {
+      for (const call of calls({ from: "client", name: "retry" })) prove(call, gt(call.integer(0, "delay"), 0));
+    }
+  })]
+});
+`
+
 const buildResolveScript = (): string => `
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
@@ -63,6 +80,22 @@ for (const spec of metadataSubpaths) {
   if (content.trim().length === 0) throw new Error("Empty metadata export for " + spec);
 }
 
+${pluginSource}
+import {runPlugin} from "@ontoapp/screenproof/authoring";
+import {verifyEngineReceipt} from "@ontoapp/screenproof";
+import {a11yStrictPlugin} from "@ontoapp/screenproof/plugins";
+const id = "a11y/aria-live-anti-storm";
+const source = 'export function Region(){return <div aria-live="assertive">Saved</div>}';
+const {proved,findings} = await runPlugin(a11yStrictPlugin,{"Live.tsx": source},{config:{extends:[],rules:{[id]:"error"}}});
+const token = proved.find(p => p.ruleId === id)?.receipt;
+if (findings.length || !verifyEngineReceipt(token,id,["model-checker"]).ok)
+  throw new Error("Package subpaths lost engine identity " + JSON.stringify({proved,findings}));
+if (verifyEngineReceipt({...token},id,["model-checker"]).ok)
+  throw new Error("Cloned evidence passed validation");
+const retryResult = await runPlugin(retry, { "app.ts": 'import {retry as run} from "client"; const base = 8; run({delay: base - 4});' });
+const retryToken = retryResult.proved.find(p => p.subject === "example/delay")?.receipt;
+if (retryResult.findings.length || !verifyEngineReceipt(retryToken, "example/delay", ["smt"]).ok)
+  throw new Error("Authoring smoke failed " + JSON.stringify(retryResult));
 console.log("RESOLVE_OK:" + codeSubpaths.length + ":" + metadataSubpaths.length);
 `
 
@@ -126,7 +159,9 @@ export type CheckTypes = [
   ScreenproofConfig["frameworkPlugins"],
 ];
 
+${pluginSource}
 export const checkValues = {
+  retry,
   bindUiMachine,
   defineConfig,
   hasFramework,
@@ -282,7 +317,8 @@ const verifyTypecheck = (consumer: string): void => {
             strict: true,
             noUncheckedIndexedAccess: true,
             noEmit: true,
-            skipLibCheck: true,
+            types: [],
+            skipLibCheck: false,
           },
           include: ["index.ts"],
         },
@@ -322,6 +358,8 @@ const main = (): void => {
       const nodeOut = execOrThrow("node", ["resolve-check.mjs"], consumer)
       if (!nodeOut.includes(`RESOLVE_OK:${CODE_SUBPATHS.length}:${METADATA_SUBPATHS.length}`)) throw new Error(`Unexpected Node resolve output: ${nodeOut}`)
 
+      writeFileSync(join(consumer, "solver-check.mjs"), solverCheck("@ontoapp/screenproof/verify"), "utf8")
+      process.stdout.write(execOrThrow("node", ["solver-check.mjs"], consumer))
       verifyTypecheck(consumer)
       verifyCli(consumer)
       verifyOxlintJsPlugin(consumer)

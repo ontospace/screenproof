@@ -1,202 +1,145 @@
-// Conservative, TypeScript-AST-backed auto-fix engine with syntax validation, dry-run diff preview, and atomic writes.
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+// Apply conservative AST-backed repair plans to the source analyzed by Screenproof.
+import { join, resolve, sep } from "node:path"
 import type { ReceiptFinding } from "../receipt"
-import { parseSourceFile } from "./ast-utils"
-import { applyTextEdits, dedupeNonOverlappingEdits, editLinePreview, hasSyntaxErrors, loadTypeScriptSync, type FixContext, type TextEdit } from "./autofix-ast"
-import { fixAllTargetBlank, fixButtonTypeAtLine, fixNonPassiveScrollListener, fixTargetBlankAtLine } from "./autofix-rules-dom"
-import { fixAsyncUnmountRaceAtLine, fixLostUpdatesAtLine, fixStrictModeIdempotencyAtLine } from "./autofix-rules-react"
-import { fixNegativeTotalAtLine, fixPostMessageOriginAtLine, fixProtoClobberAtLine } from "./autofix-rules-security"
+import { applyTextEdits, hasParseErrors, hasSyntaxErrors, loadTypeScriptSync, type FindingSite, type FixContext, type TextEdit, type TsModule } from "./autofix-ast"
+import { composeEdits, previewEdits, type AutofixDiff, type FixPlan } from "./autofix-edits"
+import { canonicalDirectory, readSourceSnapshot, replaceSource, sourcePathInBase } from "./autofix-file"
+import { fixMissingButtonType, fixNonControlClick, fixPlainTextHtml, fixTargetBlank } from "./autofix-rules-dom"
+import { fixAsyncUnmountRace, fixStrictModeIdempotency } from "./autofix-rules-react"
+import { fixJsdocCleanup, fixListKey } from "./autofix-rules-react-extras"
+import { fixNonPassiveScrollListener } from "./autofix-rules-scroll"
+import { fixPostMessageOrigin, fixPrototypeWrite } from "./autofix-rules-security"
+import { fixLostUpdates } from "./autofix-rules-state"
+import { createDataflowProgram } from "./ts-dataflow"
 
-export interface AutofixDiff {
-  readonly file: string
-  readonly line: number
-  readonly code: string
-  readonly before: string
-  readonly after: string
-}
+export { formatUnifiedAutofixDiff, type AutofixDiff } from "./autofix-edits"
 
 export interface AutofixResult {
   readonly appliedCount: number
   readonly fixedFiles: readonly string[]
   readonly diffs: readonly AutofixDiff[]
+  /** Findings with a complete repair in this batch. */
+  readonly fixableKeys: ReadonlySet<string>
 }
 
 export interface AutofixOptions {
   readonly baseDir: string
   readonly dryRun?: boolean
+  /** Checked source text keyed by project-relative path. Skip missing and changed sources when supplied. */
+  readonly sources?: ReadonlyMap<string, string>
+  /** The explicit allowlist used to check incoming postMessage guards. */
+  readonly allowedOrigins?: readonly string[]
 }
 
-type RuleHandler = (ctx: FixContext, line: number, code: string) => TextEdit[]
-
-const asList = (edit: TextEdit | undefined): TextEdit[] => (edit === undefined ? [] : [edit])
-const fixTargetAndButton: RuleHandler = (ctx, line, code) => [...asList(fixTargetBlankAtLine(ctx, line, code)), ...asList(fixButtonTypeAtLine(ctx, line, code))]
-const fixButtonOnly: RuleHandler = (ctx, line, code) => asList(fixButtonTypeAtLine(ctx, line, code))
+type RuleHandler = (ctx: FixContext, site: FindingSite, finding: ReceiptFinding) => TextEdit[]
 
 const RULE_HANDLERS = new Map<string, RuleHandler>([
-  ["deep/jank/non-passive-scroll-listener", (ctx, line, code) => asList(fixNonPassiveScrollListener(ctx, line, code))],
-  ["react/lost-updates", fixLostUpdatesAtLine],
-  ["react/async-unmount-race", fixAsyncUnmountRaceAtLine],
-  ["react/strict-mode-idempotency", fixStrictModeIdempotencyAtLine],
-  ["core/postmessage-sandbox", (ctx, line, code) => asList(fixPostMessageOriginAtLine(ctx, line, code))],
-  ["core/proto-clobber", (ctx, line, code) => asList(fixProtoClobberAtLine(ctx, line, code))],
-  ["deep/systems/financial-negative-total", (ctx, line, code) => asList(fixNegativeTotalAtLine(ctx, line, code))],
-  ["security/noopener", fixTargetAndButton],
-  ["jsx-audit/target-blank", fixTargetAndButton],
-  ["non-control-click", fixTargetAndButton],
-  ["a11y/button-type", fixButtonOnly],
-  ["a11y/missing-button-type", fixButtonOnly],
-  ["jsx-audit/button-type", fixButtonOnly],
-  ["jsx-audit/missing-button-type", fixButtonOnly],
-  ["button-type", fixButtonOnly],
-  ["missing-button-type", fixButtonOnly],
+  ["deep/jank/non-passive-scroll-listener", fixNonPassiveScrollListener],
+  ["react/lost-updates", fixLostUpdates],
+  ["react/async-unmount-race", fixAsyncUnmountRace],
+  ["react/strict-mode-idempotency", fixStrictModeIdempotency],
+  ["react/unstable-list-key", fixListKey],
+  ["core/postmessage-sandbox", fixPostMessageOrigin],
+  ["core/proto-clobber", fixPrototypeWrite],
+  ["core/jsdoc-cleanup-leak", fixJsdocCleanup],
+  ["non-control-click", fixNonControlClick],
+  ["dangerous-html", fixPlainTextHtml],
+  ["security/noopener", fixTargetBlank],
+  ["jsx-audit/target-blank", fixTargetBlank],
+  ["a11y/button-type", fixMissingButtonType],
+  ["a11y/missing-button-type", fixMissingButtonType],
+  ["jsx-audit/button-type", fixMissingButtonType],
+  ["jsx-audit/missing-button-type", fixMissingButtonType],
+  ["button-type", fixMissingButtonType],
+  ["missing-button-type", fixMissingButtonType],
 ])
 
-const validLine = (raw: string): number | undefined => {
-  const ln = Number(raw)
-  return Number.isInteger(ln) && ln >= 1 ? ln : undefined
-}
-
-const parseLoc = (raw: string): { readonly file: string; readonly line: number | undefined } => {
-  const m = /^(.*?):(\d+)(?::\d+)?$/.exec(raw)
-  if (!m) return { file: raw, line: undefined }
-  return { file: m[1] ?? raw, line: validLine(m[2] ?? "") }
-}
-
-const writeFileAtomic = (absPath: string, content: string): void => {
-  const tmp = join(dirname(absPath), `.screenproof-fix.${process.pid}.${Date.now()}.tmp`)
-  writeFileSync(tmp, content, "utf8")
-  renameSync(tmp, absPath)
-}
-
-const collectEditsForFinding = (ctx: FixContext, line: number, code: string): TextEdit[] => {
-  const handler = RULE_HANDLERS.get(code)
-  return handler === undefined ? [] : handler(ctx, line, code)
-}
-
-const groupFindingsByFile = (findings: readonly ReceiptFinding[]): Map<string, ReceiptFinding[]> => {
-  const byFile = new Map<string, ReceiptFinding[]>()
-  for (const f of findings) {
-    const loc = parseLoc(f.location)
-    if (/^https?:\/\//.test(loc.file)) continue
-    const list = byFile.get(loc.file) ?? []
-    list.push(f)
-    byFile.set(loc.file, list)
-  }
-  return byFile
-}
-
-const readFileSafe = (absPath: string): string | undefined => {
-  if (!existsSync(absPath)) return undefined
-  try {
-    return readFileSync(absPath, "utf8")
-  } catch {
-    return undefined
-  }
-}
-
-const isInsideBase = (baseAbs: string, absPath: string): boolean => {
-  const relFromBase = relative(baseAbs, absPath)
-  return !relFromBase.startsWith("..") && !isAbsolute(relFromBase)
-}
-
-const TARGET_BLANK_CODES = new Set(["security/noopener", "jsx-audit/target-blank"])
-
-const collectFileEdits = (ctx: FixContext, relFile: string, fileFindings: readonly ReceiptFinding[]): TextEdit[] => {
-  const sorted = [...fileFindings].sort((a, b) => (parseLoc(b.location).line ?? 0) - (parseLoc(a.location).line ?? 0))
-  const edits: TextEdit[] = []
-  for (const f of sorted) {
-    const ln = parseLoc(f.location).line
-    if (ln !== undefined) edits.push(...collectEditsForFinding(ctx, ln, f.code))
-  }
-  const hasTargetBlankFinding = fileFindings.some((f) => TARGET_BLANK_CODES.has(f.code))
-  if (hasTargetBlankFinding && /\.(?:tsx|jsx)$/i.test(relFile)) edits.push(...fixAllTargetBlank(ctx, "security/noopener"))
-  return dedupeNonOverlappingEdits(edits)
-}
-
-const formatEditDiffs = (relFile: string, raw: string, edits: readonly TextEdit[]): AutofixDiff[] =>
-  edits.map((edit) => {
-    const preview = editLinePreview(raw, edit)
-    return { file: relFile, line: edit.line, code: edit.code, before: preview.before, after: preview.after }
-  })
-
-const commitFileEdits = (ts: NonNullable<ReturnType<typeof loadTypeScriptSync>>, absPath: string, raw: string, edits: readonly TextEdit[], dryRun: boolean): boolean => {
-  const next = applyTextEdits(raw, edits)
-  if (next === raw || hasSyntaxErrors(ts, absPath, next)) return false
-  if (!dryRun) writeFileAtomic(absPath, next)
-  return true
-}
-
-const loadCleanSource = (
-  ts: NonNullable<ReturnType<typeof loadTypeScriptSync>>,
-  baseAbs: string,
-  relFile: string
-): { readonly absPath: string; readonly raw: string } | undefined => {
-  const absPath = resolve(baseAbs, relFile)
-  if (!isInsideBase(baseAbs, absPath)) return undefined
-  const raw = readFileSafe(absPath)
-  if (raw === undefined || hasSyntaxErrors(ts, absPath, raw)) return undefined
-  return { absPath, raw }
-}
-
-const applyFileFixes = (
-  ts: NonNullable<ReturnType<typeof loadTypeScriptSync>>,
-  baseAbs: string,
-  relFile: string,
-  fileFindings: readonly ReceiptFinding[],
-  dryRun: boolean
-): AutofixDiff[] => {
-  const loaded = loadCleanSource(ts, baseAbs, relFile)
-  if (loaded === undefined) return []
-  const ctx: FixContext = { ts, sf: parseSourceFile(ts, loaded.absPath, loaded.raw), code: loaded.raw, file: relFile }
-  const edits = collectFileEdits(ctx, relFile, fileFindings)
-  if (edits.length === 0) return []
-  return commitFileEdits(ts, loaded.absPath, loaded.raw, edits, dryRun) ? formatEditDiffs(relFile, loaded.raw, edits) : []
-}
-
-/** Return true when `ruleId` has a registered safe AST auto-fix handler. */
+/** Return true for a rule with an autofix handler. The handler can decline an individual finding. */
 export const isAutofixableRule = (ruleId: string): boolean => RULE_HANDLERS.has(ruleId)
 
-const groupDiffsByFile = (diffs: readonly AutofixDiff[]): Map<string, AutofixDiff[]> => {
-  const byFile = new Map<string, AutofixDiff[]>()
-  for (const d of diffs) {
-    const list = byFile.get(d.file) ?? []
-    list.push(d)
-    byFile.set(d.file, list)
+export const autofixFindingKey = (finding: ReceiptFinding): string => JSON.stringify([finding.code, finding.location, finding.column ?? null, finding.message])
+
+interface LocatedFinding {
+  readonly finding: ReceiptFinding
+  readonly site: FindingSite
+}
+
+const positiveInteger = (value: number): boolean => Number.isSafeInteger(value) && value >= 1
+
+const groupFindings = (base: string, canonicalBase: string, findings: readonly ReceiptFinding[]): Map<string, LocatedFinding[]> => {
+  const groups = new Map<string, LocatedFinding[]>()
+  for (const finding of findings) {
+    if (finding.severity === "inconclusive" || !isAutofixableRule(finding.code)) continue
+    const match = /^(.+?):(\d+)(?::(\d+))?$/.exec(finding.location)
+    if (!match) continue
+    const line = Number(match[2])
+    const embeddedColumn = match[3] === undefined ? undefined : Number(match[3])
+    const column = finding.column ?? embeddedColumn
+    if (!positiveInteger(line) || (column !== undefined && !positiveInteger(column))) continue
+    if (finding.column !== undefined && embeddedColumn !== undefined && finding.column !== embeddedColumn) continue
+    const file = sourcePathInBase(base, match[1]!) ?? sourcePathInBase(canonicalBase, match[1]!)
+    if (file === undefined) continue
+    const located: LocatedFinding = { finding, site: { line, ...(column !== undefined ? { column } : {}) } }
+    const group = groups.get(file) ?? []
+    group.push(located)
+    groups.set(file, group)
   }
-  return byFile
+  return groups
 }
 
-/** Format proposed or applied autofixes as a unified diff. */
-export const formatUnifiedAutofixDiff = (diffs: readonly AutofixDiff[]): string => {
-  if (diffs.length === 0) return ""
-  const sorted = [...groupDiffsByFile(diffs).entries()].sort((a, b) => a[0].localeCompare(b[0]))
-  const chunks = sorted.flatMap(([file, items]) => [`--- a/${file}`, `+++ b/${file}`, ...items.flatMap(formatDiffHunk)])
-  return `${chunks.join("\n")}\n`
+const collectPlans = (ctx: FixContext, findings: readonly LocatedFinding[]): FixPlan[] => {
+  const plans: FixPlan[] = []
+  for (const { finding, site } of findings) {
+    const handler = RULE_HANDLERS.get(finding.code)
+    const edits = handler?.(ctx, site, finding) ?? []
+    if (edits.length > 0) plans.push({ code: finding.code, edits, key: autofixFindingKey(finding) })
+  }
+  return plans
 }
 
-const formatDiffHunk = (d: AutofixDiff): string[] => {
-  const beforeLines = d.before.split(/\r?\n/)
-  const afterLines = d.after.split(/\r?\n/)
-  const header = `@@ -${d.line},${beforeLines.length} +${d.line},${afterLines.length} @@ [${d.code}]`
-  return [header, ...beforeLines.map((l) => `-${l}`), ...afterLines.map((l) => `+${l}`)]
+interface FileResult {
+  readonly count: number
+  readonly diffs: readonly AutofixDiff[]
+  readonly keys: readonly string[]
 }
 
-/**
- * Apply conservative, semantics-preserving, TypeScript-AST-backed auto-fixes for supported findings.
- * Skips unsafe/ambiguous sites and files with syntax errors; validates zero parse diagnostics after edits.
- */
+const applyFile = (ts: TsModule, root: string, file: string, findings: readonly LocatedFinding[], opts: AutofixOptions): FileResult | undefined => {
+  const path = join(root, file)
+  const relativePath = file.split(sep).join("/")
+  const checkedSource = opts.sources?.get(relativePath)
+  if (opts.sources !== undefined && checkedSource === undefined) return undefined
+  const snapshot = readSourceSnapshot(path)
+  if (snapshot === undefined || (checkedSource !== undefined && checkedSource !== snapshot.source)) return undefined
+  const program = createDataflowProgram(ts, [{ path: relativePath, code: snapshot.source }])
+  const sf = program.getSourceFile(relativePath)
+  if (sf === undefined || hasParseErrors(sf)) return undefined
+  const ctx = { ts, sf, program, allowedOrigins: opts.allowedOrigins ?? [] }
+  const { edits, keys } = composeEdits(snapshot.source, collectPlans(ctx, findings))
+  if (edits.length === 0) return undefined
+  const next = applyTextEdits(snapshot.source, edits)
+  if (next === snapshot.source || hasSyntaxErrors(ts, path, next)) return undefined
+  if (opts.dryRun !== true && !replaceSource(path, snapshot, next)) return undefined
+  return { count: edits.length, diffs: previewEdits(relativePath, snapshot.source, edits), keys }
+}
+
+/** Apply supported findings, or report their edits without writing when dryRun is enabled. */
 export const applyAutofixes = (findings: readonly ReceiptFinding[], opts: AutofixOptions): AutofixResult => {
+  const base = resolve(opts.baseDir)
+  const canonical = canonicalDirectory(base)
   const ts = loadTypeScriptSync()
-  if (ts === undefined) return { appliedCount: 0, fixedFiles: [], diffs: [] }
-  const byFile = groupFindingsByFile(findings)
+  const fixableKeys = new Set<string>()
+  if (canonical === undefined || ts === undefined) return { appliedCount: 0, fixedFiles: [], diffs: [], fixableKeys }
+  const groups = groupFindings(base, canonical, findings)
   const diffs: AutofixDiff[] = []
   const fixedFiles: string[] = []
-  const baseAbs = resolve(opts.baseDir)
-  for (const [relFile, fileFindings] of [...byFile.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const fileDiffs = applyFileFixes(ts, baseAbs, relFile, fileFindings, opts.dryRun === true)
-    if (fileDiffs.length > 0) fixedFiles.push(relFile)
-    diffs.push(...fileDiffs)
+  let appliedCount = 0
+  for (const [file, group] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+    const result = applyFile(ts, canonical, file, group, opts)
+    if (result === undefined) continue
+    appliedCount += result.count
+    diffs.push(...result.diffs)
+    fixedFiles.push(file.split(sep).join("/"))
+    for (const key of result.keys) fixableKeys.add(key)
   }
-  return { appliedCount: diffs.length, fixedFiles, diffs }
+  return { appliedCount, fixedFiles, diffs, fixableKeys }
 }

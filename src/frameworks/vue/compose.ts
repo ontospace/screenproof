@@ -1,20 +1,14 @@
+import { decideReactiveObligation } from "../../verify/symbolic-reactive-analysis"
 // Batches Vue 3 reactivity obligations into one Bayleaf verification call with symbolic reactive-graph & async-race methods.
-import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
+import type { ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { ComposeKernelResult } from "../../verify/kernel-compose"
-import {
-  emitAsyncBoundaryMethod,
-  emitAsyncRaceMethod,
-  emitPurityCfgMethod,
-  emitReactiveCycleMethod,
-  formatReactiveCounterexample,
-  type ReactiveCeContext,
-} from "../../verify/symbolic-reactive"
+import { formatReactiveCounterexample, type ReactiveCeContext } from "../../verify/symbolic-reactive"
 import { pickFrameworkCounterexample } from "../ce-clean"
 import { findBayleafMember, formatFailureMessage, optCounterexample, runFrameworkKernel, type FrameworkComposeOptions } from "../compose-helpers"
 import type { VueObligation, VueRuleId } from "./extract"
 
-export type VueComposeOptions = FrameworkComposeOptions
+export type VueComposeOptions = FrameworkComposeOptions & { readonly skipSmt?: boolean }
 
 export interface VueKernelBatchResult {
   readonly result?: ComposeKernelResult
@@ -33,8 +27,9 @@ const RULE_TAGS: Readonly<Record<VueRuleId, string>> = {
 
 const lemmaNameFor = (ob: VueObligation, idx: number): string => `Obl_${idx}_${RULE_TAGS[ob.ruleId]}`
 
-const buildDestructureMethod = (name: string, ob: VueObligation): string => {
-  const steps = ob.symbolic?.kind === "destructure" ? ob.symbolic.steps : [{ isStore: false, usesRefHelper: ob.safe }]
+const buildDestructureMethod = (name: string, ob: VueObligation): string | undefined => {
+  if (ob.symbolic?.kind !== "destructure" || ob.symbolic.steps.length === 0) return undefined
+  const steps = ob.symbolic.steps
   const replay = steps.map((s) => (s.isStore ? `    b := DestructureStore(${s.usesRefHelper});` : `    b := DestructureBinding(b, ${s.usesRefHelper});`))
   return [
     `  method ${name}(v0: int, v1: int) returns (tracked: bool, observed: int)`,
@@ -49,53 +44,15 @@ const buildDestructureMethod = (name: string, ob: VueObligation): string => {
   ].join("\n")
 }
 
-const buildSymbolicMember = (name: string, ob: VueObligation): string => {
-  const sym = ob.symbolic
-  if (sym?.kind === "cycle") return emitReactiveCycleMethod({ id: name, nodes: sym.nodes, edges: sym.edges, guards: sym.guards })
-  if (sym?.kind === "async-race") {
-    return emitAsyncRaceMethod({
-      id: name,
-      writeTarget: ob.subject,
-      awaitCount: sym.awaitCount,
-      hasCleanup: sym.hasCleanup,
-      hasAbortCheck: sym.hasAbortCheck,
-      hasEpochCheck: sym.hasEpochCheck,
-    })
-  }
-  if (sym?.kind === "async-boundary") return emitAsyncBoundaryMethod({ id: name, subject: ob.subject, branches: sym.branches })
-  if (sym?.kind === "purity") return emitPurityCfgMethod({ id: name, subject: ob.subject, branches: sym.branches })
-  if (ob.ruleId === "vue/watch-cycle-divergence") {
-    return emitReactiveCycleMethod({
-      id: name,
-      nodes: [ob.subject],
-      edges: ob.safe ? [{ from: ob.subject, to: `${ob.subject}_out`, guarded: true }] : [{ from: ob.subject, to: ob.subject, guarded: false }],
-    })
-  }
-  if (ob.ruleId === "vue/watch-async-stale-race") {
-    return emitAsyncRaceMethod({ id: name, writeTarget: ob.subject, awaitCount: 1, hasCleanup: ob.safe, hasAbortCheck: ob.safe, hasEpochCheck: false })
-  }
-  if (ob.ruleId === "vue/watch-effect-async-tracking-loss") {
-    return emitAsyncBoundaryMethod({
-      id: name,
-      subject: ob.subject,
-      branches: [{ label: ob.subject, preAwaitReads: 1, postAwaitReads: ob.safe ? 0 : 1, postAwaitCleanup: false }],
-    })
-  }
-  return emitPurityCfgMethod({
-    id: name,
-    subject: ob.subject,
-    branches: [{ label: "getter", reads: 1, writes: ob.safe ? 0 : 1, ...(!ob.safe ? { writeTarget: ob.subject } : {}) }],
-  })
-}
-
-const buildMember = (ob: VueObligation, idx: number): string => {
-  const name = lemmaNameFor(ob, idx)
-  return ob.ruleId === "vue/reactive-destructure-loss" ? buildDestructureMethod(name, ob) : buildSymbolicMember(name, ob)
-}
+const buildMember = (ob: VueObligation, idx: number): string | undefined =>
+  ob.ruleId === "vue/reactive-destructure-loss" ? buildDestructureMethod(lemmaNameFor(ob, idx), ob) : undefined
 
 /** Build a single batched Dafny module checking all Vue obligations against `VueReactivityKernel`. */
 export const buildVueBatchModule = (moduleName: string, obligations: readonly VueObligation[]): string => {
-  const body = obligations.map((ob, idx) => buildMember(ob, idx)).join("\n\n")
+  const body = obligations
+    .map((ob, idx) => buildMember(ob, idx))
+    .filter((m): m is string => m !== undefined)
+    .join("\n\n")
   return `module ${moduleName} {\n  import opened VueReactivityKernel\n\n${body}\n}\n`
 }
 
@@ -117,50 +74,36 @@ const cleanCounterexample = (ob: VueObligation, member: BayleafMemberOutcome | u
   return pickFrameworkCounterexample(member?.counterexample, ob.counterexample)
 }
 
-const proofLevelFor = (_ob: VueObligation, member: BayleafMemberOutcome | undefined): ProofLevel =>
-  member?.outcome === "Correct" || member?.outcome === "Errors" ? "smt-proved" : "static-ir-proved"
-
-const pushSafeOutcome = (ob: VueObligation, member: BayleafMemberOutcome | undefined, proved: ReceiptClaim[], findings: ReceiptFinding[]): void => {
-  const level = proofLevelFor(ob, member)
-  if (member?.outcome === "Correct") {
+const recordMember = async (
+  ob: VueObligation,
+  member: BayleafMemberOutcome | undefined,
+  proved: ReceiptClaim[],
+  findings: ReceiptFinding[],
+  opts: VueComposeOptions
+): Promise<void> => {
+  const cycle = await decideReactiveObligation(ob, ob.ruleId, opts)
+  const status = cycle?.status ?? (member?.outcome === "Correct" ? "proved" : member?.outcome === "Errors" ? "refuted" : "unknown")
+  const level = cycle?.level ?? (status === "unknown" ? "unverified" : "smt-proved")
+  if (status === "proved") {
     proved.push({
+      ruleId: ob.ruleId,
       subject: ob.ruleId,
-      property: ob.message,
+      property: `${ob.file}:${ob.line} ${ob.subject}`,
       level,
-      detail:
-        level === "smt-proved" ? "AST/CFG obligation verified by Bayleaf + Z3 against vue/ReactivityKernel." : "AST obligation checked against vue/ReactivityKernel specification.",
+      detail: cycle?.detail ?? "Lowered source obligation verified by Bayleaf against vue/ReactivityKernel.",
     })
-    return
-  }
-  if (member?.outcome === "Errors") {
-    const ce = cleanCounterexample(ob, member)
+  } else {
+    const ce = cycle?.counterexample ?? (status === "refuted" ? cleanCounterexample(ob, member) : undefined)
+    const message = cycle?.detail ?? (status === "unknown" ? `No verified model for "${ob.subject}" at this site.` : ob.message)
     findings.push({
-      severity: "error",
+      severity: status === "unknown" ? "inconclusive" : "error",
       code: ob.ruleId,
       location: `${ob.file}:${ob.line}`,
-      message: formatFailureMessage(ob.message, ce),
+      message: formatFailureMessage(message, ce),
       level,
       ...optCounterexample(ce),
     })
   }
-}
-
-const pushBugOutcome = (ob: VueObligation, member: BayleafMemberOutcome | undefined, findings: ReceiptFinding[]): void => {
-  const ce = cleanCounterexample(ob, member)
-  const level = proofLevelFor(ob, member)
-  findings.push({
-    severity: "error",
-    code: ob.ruleId,
-    location: `${ob.file}:${ob.line}`,
-    message: formatFailureMessage(ob.message, ce),
-    level,
-    ...optCounterexample(ce),
-  })
-}
-
-const recordMember = (ob: VueObligation, member: BayleafMemberOutcome | undefined, proved: ReceiptClaim[], findings: ReceiptFinding[]): void => {
-  if (ob.safe) pushSafeOutcome(ob, member, proved, findings)
-  else pushBugOutcome(ob, member, findings)
 }
 
 /** Verify all extracted Vue 3 reactivity obligations in ONE batched Bayleaf kernel call. */
@@ -168,9 +111,13 @@ export const verifyVueObligationsWithBayleaf = async (obligations: readonly VueO
   const coveredRuleIds = new Set<string>(obligations.map((ob) => ob.ruleId))
   if (obligations.length === 0) return { findings: [], proved: [], coveredRuleIds }
   const userModuleName = "VueProjectObligations"
-  const result = await runFrameworkKernel("vue/ReactivityKernel", userModuleName, buildVueBatchModule(userModuleName, obligations), "vue/reactivity-kernel", opts)
+  const source = buildVueBatchModule(userModuleName, obligations)
+  const result =
+    !opts.skipSmt && obligations.some((ob, i) => buildMember(ob, i) !== undefined)
+      ? await runFrameworkKernel("vue/ReactivityKernel", userModuleName, source, "vue/reactive-destructure-loss", opts)
+      : undefined
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
-  obligations.forEach((ob, i) => recordMember(ob, findBayleafMember(result.members, lemmaNameFor(ob, i)), proved, findings))
-  return { result, findings, proved, coveredRuleIds }
+  for (const [i, ob] of obligations.entries()) await recordMember(ob, findBayleafMember(result?.members ?? [], lemmaNameFor(ob, i), userModuleName), proved, findings, opts)
+  return { ...(result !== undefined ? { result } : {}), findings, proved, coveredRuleIds }
 }

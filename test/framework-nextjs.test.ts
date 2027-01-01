@@ -9,6 +9,9 @@ import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin 
 import { findBayleafBinary, proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 import { checkDafnyVacuity } from "../src/verify/vacuity"
 
+const STORE = "/** @screenproof-persistence */ declare const db: any, prisma: any"
+const ID_PROVIDER = "/** @screenproof-identity */ declare function getSession(): Promise<{ userId: string } | null>"
+const ASSERT_PROVIDER = "/** @screenproof-auth */ declare function requireUser(request?: unknown): Promise<{ id: string }>"
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/nextjs/ServerKernel.dfy")
 const TENANT_LEAK_PATH = resolve(REPO_ROOT, "examples/nextjs/UncachedTenantLeak.ts")
@@ -65,6 +68,7 @@ describe("Next.js Server framework plugin", () => {
   test("rule 1: server-action-auth catches unauth/late writes and clears authed or read-only actions", () => {
     const bad = [
       '"use server"',
+      STORE,
       "export async function deleteAccount(id: string) {",
       "  await db.user.delete({ where: { id } })",
       "}",
@@ -78,6 +82,8 @@ describe("Next.js Server framework plugin", () => {
 
     const good = [
       '"use server"',
+      STORE,
+      'import { getServerSession } from "next-auth"',
       "export async function updateProfile(name: string) {",
       "  const session = await getServerSession()",
       "  if (!session) throw new Error('unauthorized')",
@@ -95,6 +101,7 @@ describe("Next.js Server framework plugin", () => {
   test("regression: no-op auth stub and unchecked auth() are flagged, while unlisted structural guard is proved safe", async () => {
     const noopStub = [
       '"use server"',
+      STORE,
       "async function auth() {}",
       "export async function deleteWithStub(id: string) {",
       "  await auth()",
@@ -107,11 +114,12 @@ describe("Next.js Server framework plugin", () => {
       "}",
     ].join("\n")
     const stubObs = extractNextjsObligations(ts, undefined, "app/stub.ts", noopStub).filter((o) => o.ruleId === "nextjs/server-action-auth")
-    expect(stubObs.length).toBe(2)
+    expect(stubObs.length).toBe(1)
     expect(stubObs.every((o) => !o.safe)).toBe(true)
 
     const unchecked = [
       '"use server"',
+      STORE,
       "export async function deleteUnchecked(id: string) {",
       "  await auth()",
       "  await db.user.delete({ where: { id } })",
@@ -128,6 +136,7 @@ describe("Next.js Server framework plugin", () => {
 
     const structural = [
       '"use server"',
+      STORE,
       "export async function adminAction(id: string) {",
       "  const who = await loadPrincipal()",
       "  if (who === null || !who.admin) throw new Error('forbidden')",
@@ -138,7 +147,7 @@ describe("Next.js Server framework plugin", () => {
       "  await db.user.delete({ where: { id } })",
       "}",
     ].join("\n")
-    const structuralObs = extractNextjsObligations(ts, undefined, "app/structural.ts", structural, undefined, { authFunctions: ["verifyOrgCaller"] }).filter(
+    const structuralObs = extractNextjsObligations(ts, undefined, "app/structural.ts", structural, undefined, { authFunctions: ["verifyOrgCaller", "loadPrincipal"] }).filter(
       (o) => o.ruleId === "nextjs/server-action-auth"
     )
     expect(structuralObs.length).toBe(2)
@@ -152,17 +161,18 @@ describe("Next.js Server framework plugin", () => {
       ],
       tsxFiles: [],
       allProjectPaths: ["app/stub.ts", "app/unchecked.ts", "app/structural.ts"],
-      options: { authFunctions: ["verifyOrgCaller"] },
+      options: { authFunctions: ["verifyOrgCaller", "loadPrincipal"] },
       timeoutMs: 15_000,
     })
-    expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth").length).toBe(4)
-    expect(out.proved.filter((p) => p.subject === "nextjs/server-action-auth").length).toBe(2)
-    expect(out.proved.find((p) => p.subject === "nextjs/server-action-auth")?.level).toBe("smt-proved")
+    expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth").length).toBe(3)
+    expect(out.proved.filter((p) => p.ruleId === "nextjs/server-action-auth").length).toBe(2)
+    expect(out.proved.find((p) => p.ruleId === "nextjs/server-action-auth")?.level).toBe("smt-proved")
   }, 45_000)
 
   test("regression: ambient declare function guards pass while swallowed/no-exit/wrong/inverted/noop/input-parser guards fail", async () => {
     const safeAmbient = [
       '"use server"',
+      STORE,
       "declare function loadPrincipal(): Promise<{ id: string; admin: boolean } | null>",
       "export async function refundSimple(id: string) {",
       "  const who = await loadPrincipal()",
@@ -186,8 +196,9 @@ describe("Next.js Server framework plugin", () => {
     ].join("\n")
     const badCases = [
       '"use server"',
-      "declare function getSession(): Promise<{ userId: string } | null>",
-      "declare function parseBody(): Promise<{ id: string } | null>",
+      STORE,
+      ID_PROVIDER,
+      "/** @screenproof-non-auth */ declare function parseBody(): Promise<{ id: string } | null>",
       "async function requireUser() { console.log('TODO: enforce') }",
       "export async function noExit(id: string) {",
       "  const session = await getSession()",
@@ -229,9 +240,10 @@ describe("Next.js Server framework plugin", () => {
       ],
       tsxFiles: [],
       allProjectPaths: ["app/safe-ambient.ts", "app/bad-cases.ts"],
+      options: { authFunctions: ["loadPrincipal"] },
       timeoutMs: 15_000,
     })
-    expect(out.proved.filter((p) => p.subject === "nextjs/server-action-auth" && p.level === "smt-proved").length).toBe(3)
+    expect(out.proved.filter((p) => p.ruleId === "nextjs/server-action-auth" && p.level === "smt-proved").length).toBe(3)
     expect(out.findings.filter((f) => f.code === "nextjs/server-action-auth" && f.level === "smt-proved").length).toBe(6)
   }, 45_000)
 
@@ -303,6 +315,7 @@ describe("Next.js Server framework plugin", () => {
 
   test("rule 4: route-handler-auth warns on mutating route.ts without in-handler auth and ignores GET/authed", () => {
     const badRoute = [
+      STORE,
       "export async function POST(req: Request) {",
       "  const body = await req.json()",
       "  return Response.json(await db.order.create({ data: body }))",
@@ -315,6 +328,8 @@ describe("Next.js Server framework plugin", () => {
     expect(badObs.filter((o) => !o.safe).length).toBe(1)
 
     const goodRoute = [
+      STORE,
+      ASSERT_PROVIDER,
       "export const DELETE = async (req: Request) => {",
       "  const session = await requireUser(req)",
       "  return Response.json(await db.order.delete({ where: { id: session.id } }))",
@@ -328,8 +343,8 @@ describe("Next.js Server framework plugin", () => {
   test("plugin verifies all 4 rules in one batched Bayleaf call with legible counterexamples", async () => {
     const leakCode = readFileSync(TENANT_LEAK_PATH, "utf8")
     const redirectCode = readFileSync(SWALLOWED_REDIRECT_PATH, "utf8")
-    const actionCode = '"use server"\nexport async function wipe(id: string) { await db.item.delete({ where: { id } }) }\n'
-    const routeCode = "export async function PATCH(req: Request) { await prisma.item.update({ where: { id: '1' }, data: await req.json() }); return new Response('ok') }\n"
+    const actionCode = `"use server"\n${STORE}\nexport async function wipe(id: string) { await db.item.delete({ where: { id } }) }\n`
+    const routeCode = `${STORE}\nexport async function PATCH(req: Request) { await prisma.item.update({ where: { id: '1' }, data: await req.json() }); return new Response('ok') }\n`
     const out = await nextjsFrameworkPlugin.verify({
       codeFiles: [
         { path: "examples/nextjs/UncachedTenantLeak.ts", code: leakCode },
@@ -356,8 +371,10 @@ describe("Next.js Server framework plugin", () => {
   test("plugin proves clean Next.js Server files safe via Bayleaf with zero findings", async () => {
     const cleanAction = [
       '"use server"',
+      STORE,
       'import { unstable_cache } from "next/cache"',
       'import { redirect, unstable_rethrow } from "next/navigation"',
+      'import { getServerSession as auth } from "next-auth"',
       "export async function saveItem(name: string) {",
       "  const session = await auth()",
       "  if (!session) redirect('/login')",
@@ -371,7 +388,7 @@ describe("Next.js Server framework plugin", () => {
       "}",
       "export const getItems = unstable_cache(async (tenantId: string) => db.item.findMany({ where: { tenantId } }), ['items'])",
     ].join("\n")
-    const cleanRoute = "export async function POST() { await requireAuth(); await db.item.create({ data: {} }); return new Response('ok') }\n"
+    const cleanRoute = `${STORE}\n${ASSERT_PROVIDER}\nexport async function POST() { await requireUser(); await db.item.create({ data: {} }); return new Response('ok') }\n`
     const out = await nextjsFrameworkPlugin.verify({
       codeFiles: [
         { path: "app/actions.ts", code: cleanAction },

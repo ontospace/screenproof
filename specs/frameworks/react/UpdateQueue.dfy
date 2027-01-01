@@ -355,4 +355,89 @@ module ReactUpdateQueue {
   {
     assert UnguardedStep(s0, k + 1) == UnguardedStep(s0, k) + 1;
   }
+
+  // A reducer may write through any alias. An address is a receiver and
+  // property in the input heap. Absence is different from own undefined.
+  datatype HeapEntry = Absent | Own(value: nat)
+  datatype Edit = WriteCell(address: nat, content: HeapEntry)
+
+  function EditStep(memory: map<nat, HeapEntry>, e: Edit): map<nat, HeapEntry>
+  {
+    memory[e.address := e.content]
+  }
+
+  function ApplyEdits(memory: map<nat, HeapEntry>, log: seq<Edit>): map<nat, HeapEntry>
+    decreases |log|
+  {
+    if |log| == 0 then memory
+    else ApplyEdits(EditStep(memory, log[0]), log[1..])
+  }
+
+  predicate StateConsistent(previous: Value, returned: Value, initial: map<nat, HeapEntry>, result: map<nat, HeapEntry>)
+  {
+    ShouldBailout(previous, returned) ==> result == initial
+  }
+
+  predicate BailoutPreservesState(previous: Value, returned: Value, heap: map<nat, HeapEntry>, log: seq<Edit>)
+  {
+    StateConsistent(previous, returned, heap, ApplyEdits(heap, log))
+  }
+
+  // A shape is an ordered traversal of the state graph. Its entries name
+  // fields, scalar domains, array slots and alias targets, never scalar values.
+  datatype ReducerExit = ReducerExit(
+    nextShape: seq<nat>, prior: Value, returned: Value,
+    before: map<nat, HeapEntry>, after: map<nat, HeapEntry>)
+
+  predicate InductiveExit(shape: seq<nat>, e: ReducerExit)
+  {
+    e.nextShape == shape && StateConsistent(e.prior, e.returned, e.before, e.after)
+  }
+
+  predicate ConsistentHistory(shape: seq<nat>, path: seq<ReducerExit>)
+    decreases |path|
+  {
+    |path| == 0 ||
+      (StateConsistent(path[0].prior, path[0].returned, path[0].before, path[0].after) &&
+       path[0].nextShape == shape && ConsistentHistory(path[0].nextShape, path[1..]))
+  }
+
+  lemma AllActionPrefixes(shape: seq<nat>, path: seq<ReducerExit>)
+    requires forall i :: 0 <= i < |path| ==> InductiveExit(shape, path[i])
+    ensures ConsistentHistory(shape, path)
+    decreases |path|
+  {
+    if |path| > 0 {
+      assert InductiveExit(shape, path[0]);
+      forall i | 0 <= i < |path|-1
+        ensures InductiveExit(shape, path[1..][i])
+      {
+        assert path[1..][i] == path[i+1];
+      }
+      AllActionPrefixes(shape, path[1..]);
+    }
+  }
+
+  lemma RestoreInputCell(state: Value, heap: map<nat, HeapEntry>, slot: nat, temp: HeapEntry)
+    requires slot in heap
+    ensures BailoutPreservesState(state, state, heap, [WriteCell(slot, temp), WriteCell(slot, heap[slot])])
+  {
+    var updated := heap[slot := temp][slot := heap[slot]];
+    assert updated == heap;
+    var a := WriteCell(slot, temp);
+    var b := WriteCell(slot, heap[slot]);
+    var middle := EditStep(heap, a);
+    assert EditStep(middle, b) == updated;
+    assert ApplyEdits(middle, [b]) == updated;
+    assert [a,b][1..] == [b];
+    assert ApplyEdits(heap,[a,b]) == ApplyEdits(middle,[b]);
+  }
+
+  lemma HiddenWrite(slot: nat, r: nat, prior: HeapEntry, next: HeapEntry)
+    requires next != prior
+    ensures !BailoutPreservesState(Ref(r), Ref(r), map[slot := prior], [WriteCell(slot, next)])
+  {
+    var updated := ApplyEdits(map[slot := prior], [WriteCell(slot, next)]);
+    assert updated[slot] == next;
+  }
 }

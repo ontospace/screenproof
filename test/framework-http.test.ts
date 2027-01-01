@@ -40,7 +40,7 @@ describe("HTTP server framework plugin", () => {
     expect(httpFrameworkPlugin.id).toBe("http")
     expect(httpFrameworkPlugin.displayName).toBe("HTTP Server (Express/Hono/Fastify/tRPC)")
     expect(httpFrameworkPlugin.phase).toBe("extract")
-    expect(httpFrameworkPlugin.packages).toEqual(["express", "fastify", "hono", "koa", "@trpc/server"])
+    expect(httpFrameworkPlugin.packages).toEqual(["express", "fastify", "hono", "koa", "@koa/router", "koa-router", "@trpc/server"])
     expect(httpFrameworkPlugin.kernels[0]?.id).toBe("http/MiddlewareAuthKernel")
     expect(httpFrameworkPlugin.kernels[0]?.moduleName).toBe("HttpMiddlewareAuthKernel")
     expect(HTTP_CATALOG_RULES.map((r) => ("id" in r ? r.id : r[0]))).toEqual([
@@ -49,7 +49,7 @@ describe("HTTP server framework plugin", () => {
       "http/ssrf-url-bypass",
       "http/path-traversal-bypass",
     ])
-    expect(HTTP_CATALOG_RULES.every((r) => r.proofLevel === "smt-proved")).toBe(true)
+    expect(HTTP_CATALOG_RULES.map((r) => r.proofLevel)).toEqual(["smt-proved", "smt-proved", "static-ir-proved", "static-ir-proved"])
   })
 
   test("MiddlewareAuthKernel.dfy passes static Dafny vacuity guard and Bayleaf verify", async () => {
@@ -126,6 +126,7 @@ app.post("/mcp", (c) => { if (!c.req.header("authorization")) return c.body(null
     const bad = `
 import express from "express"
 const app = express()
+/** @screenproof-persistence */ declare const db: any
 app.post("/items", async (req, res) => {
   await db.items.create(req.body)
   res.status(201).json({ ok: true })
@@ -134,8 +135,10 @@ app.delete("/items/:id", async (req, res) => {
   await db.items.delete(req.params.id)
   res.end()
 })
+import { initTRPC } from "@trpc/server"
+const trpc = initTRPC.create()
 const r = trpc.router({
-  remove: publicProcedure.mutation(async () => {
+  remove: trpc.procedure.mutation(async () => {
     await db.items.delete("1")
   }),
 })
@@ -146,6 +149,8 @@ const r = trpc.router({
     const good = `
 import express from "express"
 const app = express()
+/** @screenproof-persistence */ declare const db: any
+/** @screenproof-identity */ declare function getCaller(): Promise<{ id: string } | null>
 app.get("/items", async (req, res) => {
   res.json(await db.items.findMany())
 })
@@ -154,12 +159,16 @@ app.post("/items", requireAuth, async (req, res) => {
   res.status(201).json({ ok: true })
 })
 app.put("/items/:id", async (req, res) => {
-  if (!req.user) return res.status(401).json({ error: "unauthorized" })
+  if (!(await getCaller())) return res.status(401).json({ error: "unauthorized" })
   await db.items.update(req.body)
   res.json({ ok: true })
 })
+import { initTRPC } from "@trpc/server"
+const trpc = initTRPC.create()
+const guardedProcedure = trpc.procedure.use(async opts => { await verifyRpc(); return opts.next() })
+/** @screenproof-auth */ declare function verifyRpc(): Promise<void>
 const r = trpc.router({
-  update: protectedProcedure.mutation(async () => {
+  update: guardedProcedure.mutation(async () => {
     await db.items.update({ ok: true })
   }),
 })
@@ -176,6 +185,7 @@ app.patch("/profile", async (req, res) => {
     expect(goodObs.filter((o) => o.safe).length).toBe(4)
 
     const bypassCode = `import express from "express"\nimport { requireFormat } from "./fmt"\nconst app = express()
+/** @screenproof-persistence */ declare const db: any
 function healthBypassMw(req, res, next) { if (req.path === "/health") return res.json({ ok: true }); next() }
 app.post("/users/fmt", requireFormat, async (req, res) => { await db.users.delete(req.params.id); res.end() })
 app.use(healthBypassMw)
@@ -189,6 +199,7 @@ app.post("/users/delete", async (req, res) => { await db.users.delete(req.params
     const noopCode = `
 import express from "express"
 const app = express()
+/** @screenproof-persistence */ declare const db: any
 function authMiddleware(req, res, next) { next() }
 app.post("/items", authMiddleware, async (req, res) => {
   await db.items.create(req.body)
@@ -203,9 +214,11 @@ app.post("/items", authMiddleware, async (req, res) => {
 import express from "express"
 import { Hono } from "hono"
 const app = express()
+/** @screenproof-persistence */ declare const db: any
 const api = new Hono()
+/** @screenproof-identity */ declare function getVerifiedCaller(): { id: string } | null
 function verifyCaller(req, res, next) {
-  if (!req.headers.authorization) return res.status(401).end()
+  if (!getVerifiedCaller()) return res.status(401).end()
   next()
 }
 function noopHelper(req, res, next) { next() }
@@ -229,7 +242,7 @@ app.post("/principal-safe", async (req, res) => {
   await db.items.update(req.body)
   res.json({ ok: true })
 })
-api.post("/hono-noop", noopHelper, async (c) => {
+api.post("/hono-noop", (_ctx, next) => next(), async (c) => {
   await db.items.create({})
   return c.json({ ok: true })
 })
@@ -239,12 +252,17 @@ api.post("/hono-noop", noopHelper, async (c) => {
     expect(bySymbol.get("POST /mw-safe")).toBe(true)
     expect(bySymbol.get("POST /wrap-safe")).toBe(true)
     expect(bySymbol.get("POST /wrap-noop")).toBe(false)
-    expect(bySymbol.get("POST /principal-safe")).toBe(true)
+    expect(bySymbol.get("POST /principal-safe")).toBe(false)
     expect(bySymbol.get("POST /hono-noop")).toBe(false)
+    const configuredPrincipal = extractHttpAstObligations(ts, parse("custom.ts", customCode), "custom.ts", { authFunctions: ["loadPrincipal"] }).filter(
+      (o) => o.ruleId === "http/unauthenticated-mutation"
+    )
+    expect(new Map(configuredPrincipal.map((o) => [o.symbol, o.safe])).get("POST /principal-safe")).toBe(true)
 
     const configuredCode = `
 import express from "express"
 const app = express()
+/** @screenproof-persistence */ declare const db: any
 app.post("/configured", verifyOrgCaller, async (req, res) => {
   await db.items.create(req.body)
   res.status(201).end()

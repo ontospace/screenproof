@@ -45,7 +45,7 @@ describe("v2 public API surface", () => {
   })
 
   test("all built-in framework plugins declare apiVersion: 1 and structured FrameworkRuleSpec rules", () => {
-    expect(BUILTIN_FRAMEWORK_PLUGINS.length).toBe(12)
+    expect(BUILTIN_FRAMEWORK_PLUGINS.length).toBe(14)
     for (const plugin of BUILTIN_FRAMEWORK_PLUGINS) {
       expect(plugin.apiVersion).toBe(1)
       for (const rule of plugin.rules) {

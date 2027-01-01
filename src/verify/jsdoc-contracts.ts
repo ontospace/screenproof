@@ -269,7 +269,13 @@ const verifyPureFn = (ctx: VerifyCtx, sf: TsSourceFile, info: JsdocContractInfo,
     })
     return
   }
-  ctx.proved.push({ subject: `${sf.fileName}:${info.name}`, property: "pure (no global mutation or nondeterminism)", level: "ast-pattern", detail: "@screenproof-pure AST check" })
+  ctx.proved.push({
+    ruleId: "core/jsdoc-purity-violation",
+    subject: `${sf.fileName}:${info.name}`,
+    property: "pure (no global mutation or nondeterminism)",
+    level: "ast-pattern",
+    detail: "@screenproof-pure AST check",
+  })
 }
 
 const isUsingDecl = (ts: TsModule, d: import("typescript").VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && (d.parent.flags & ts.NodeFlags.Using) !== 0

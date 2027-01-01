@@ -8,6 +8,7 @@ import {
   type IframeSpec,
   type OAuthTraceEvent,
   type OriginGuardCheckResult,
+  type OutboundPostMessageCall,
   type PostMessageFinding,
   type WebAuthnEvent,
   type WebAuthnPolicy,
@@ -24,7 +25,7 @@ export interface CrossOriginSourceInput {
 }
 
 export interface CrossOriginOptions {
-  readonly allowedOrigins: readonly string[]
+  readonly allowedOrigins?: readonly string[]
   readonly webAuthnPolicy?: WebAuthnPolicy
   readonly extraOAuthEvents?: readonly OAuthTraceEvent[]
   readonly extraWebAuthnEvents?: readonly WebAuthnEvent[]
@@ -40,6 +41,7 @@ export interface CrossOriginFinding {
 }
 
 export interface CrossOriginReport {
+  readonly obligations: number
   readonly ok: boolean
   readonly inconclusive: boolean
   readonly proofLevel: ProofLevel
@@ -58,14 +60,16 @@ export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput
   const findings: CrossOriginFinding[] = []
   const guardChecks: { location: string; result: OriginGuardCheckResult }[] = []
   const ignoredNonWindowCalls: string[] = []
-  const allOutbound: { location: string; targetOrigin: string; validatedOrigin?: boolean }[] = []
+  const allOutbound: OutboundPostMessageCall[] = []
   const allIframes: IframeSpec[] = []
   const allOAuth: OAuthTraceEvent[] = [...(options.extraOAuthEvents ?? [])]
   const allWebAuthn: WebAuthnEvent[] = [...(options.extraWebAuthnEvents ?? [])]
 
+  let checks = 0
   for (const src of sources) {
     const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
     const ext = extractCrossOriginFromSource(ts, src.path, src.code, sf, options.astCache)
+    checks += ext.guards.length + ext.iframes.length
     ignoredNonWindowCalls.push(...ext.ignoredNonWindowCalls)
     allOutbound.push(...ext.outboundWindowCalls)
     allOAuth.push(...ext.oauthEvents)
@@ -132,12 +136,14 @@ export const verifyCrossOrigin = async (sources: readonly CrossOriginSourceInput
     }
   }
 
+  const obligations = checks + allOutbound.length + Number(allOAuth.length > 0) + Number(allWebAuthn.length > 0 && options.webAuthnPolicy !== undefined)
   const hasError = findings.some((f) => f.severity === "error")
   const inconclusive = findings.some((f) => f.severity === "inconclusive")
   return {
-    ok: !hasError,
+    obligations,
+    ok: !hasError && !inconclusive,
     inconclusive,
-    proofLevel: "static-ir-proved",
+    proofLevel: obligations === 0 || inconclusive ? "unverified" : "static-ir-proved",
     guardChecks,
     ignoredNonWindowCalls,
     findings,

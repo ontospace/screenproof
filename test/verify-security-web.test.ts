@@ -6,23 +6,25 @@ import { verifyOcapConfinement } from "../src/verify/ocap/index"
 import { verifyProtoClobber } from "../src/verify/proto-clobber/index"
 import { verifySanitizerDominance } from "../src/verify/sanitizer/index"
 
-describe("P28 hydration Z3 UFLIA self-composition", () => {
-  test("executes Z3 UFLIA query on SSR-drifting component and skips on pure SSR component", async () => {
+describe("P28 hydration Z3 self-composition", () => {
+  test("executes Z3 query on SSR-drifting component and proves equality with shared SSR inputs", async () => {
     const bad = await verifyHydration(`
       "use client"
       export const Clock = () => <span>{Date.now()}</span>
     `)
     expect(bad.ok).toBe(false)
     expect(bad.proofLevel).toBe("smt-proved")
-    expect(bad.smtQuery).toContain("(set-logic UFLIA)")
-    expect(bad.findings.some((f) => f.counterexample?.includes("Z3 UFLIA sat"))).toBe(true)
+    expect(bad.smtQuery).toContain("(set-logic ALL)")
+    expect(bad.findings.some((f) => f.code === "hydration-clock-mismatch" && /SSR .+, CSR .+/.test(f.counterexample ?? ""))).toBe(true)
 
     const pure = await verifyHydration(`
       "use client"
       export const Pure = ({ name }: { name: string }) => <span>{name}</span>
     `)
     expect(pure.ok).toBe(true)
-    expect(pure.smtQuery).toBeUndefined()
+    expect(pure.inconclusive).toEqual([])
+    expect(pure.queries.some((q) => q.result === "unsat")).toBe(true)
+    expect(pure.proved).toMatchObject([{ subject: "component.tsx:Pure", level: "smt-proved" }])
   })
 })
 

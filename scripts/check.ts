@@ -7,6 +7,8 @@ const STEPS: readonly (readonly [string, string])[] = [
   ["format:check", "bun run format:check"],
   ["lint", "bun run lint"],
   ["typecheck", "bun run typecheck"],
+  ["typecheck:examples", "bun run --bun tsrs --noEmit -p tsconfig.examples.json"],
+  ["check:solver", "bun run check:solver"],
   ["loc:check", "bun run loc:check"],
   ["check:ts-lemmascript", "bun run check:ts-lemmascript"],
   ["verify", "bun run verify"],

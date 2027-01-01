@@ -36,7 +36,7 @@ export type HirExpr =
   | { readonly kind: "array"; readonly items: readonly HirExpr[] }
   | { readonly kind: "call"; readonly name: string; readonly args: readonly HirExpr[] }
   | { readonly kind: "quant"; readonly quantifier: "forall" | "exists"; readonly param: string; readonly source: HirExpr; readonly body: HirExpr }
-  | { readonly kind: "let"; readonly name: string; readonly value: HirExpr; readonly body: HirExpr }
+  | { readonly kind: "let"; readonly name: string; readonly value: HirExpr; readonly valueType?: HirType; readonly body: HirExpr }
 
 export interface HirParam {
   readonly name: string

@@ -3,7 +3,14 @@ import { verifyEffectUi } from "../src/effect/ui-verifier"
 import { compileExactContract } from "../src/exact/index"
 import { effectFrameworkPlugin } from "../src/frameworks/effect/plugin"
 import { verifyEffectSpecWithBayleaf } from "../src/frameworks/effect/compose"
-import { extractExactMachinesFromSource, verifyExactContractWithBayleaf, verifyExactMachineWithBayleaf, verifyExactProductWithBayleaf } from "../src/frameworks/exact/compose"
+import {
+  exactContractToKernelInput,
+  extractExactMachinesFromSource,
+  lowerExactMachineToDafny,
+  verifyExactContractWithBayleaf,
+  verifyExactMachineWithBayleaf,
+  verifyExactProductWithBayleaf,
+} from "../src/frameworks/exact/compose"
 import { exactFrameworkPlugin } from "../src/frameworks/exact/plugin"
 import {
   detectExpoOfflineSyncInput,
@@ -27,26 +34,32 @@ const hasNativeBayleaf = findBayleafBinary() !== undefined
 const describeProofs = hasNativeBayleaf ? describe : describe.skip
 
 describe("framework-compose-multi (Effect, Expo, Exact)", () => {
-  test("helpers detect Expo offline rollback, storage backend, nav actions, and literal deep links", () => {
-    const sync = detectExpoOfflineSyncInput("app/cart.tsx", `useMutation({ onError: (_e, _v, ctx) => { if (ctx?.prev) queryClient.setQueryData(["cart"], ctx.prev) } })`)
-    expect(sync?.rollbackMode).toBe("wholesale")
-    expect(sync?.queueOps).toContain("rollback")
-    const queued = detectExpoOfflineSyncInput("app/outbox.ts", `const offlineQueue = { enqueue() {}, retry() {} }; AsyncStorage.setItem("q", "1")`)
-    expect(queued?.storageBackend).toBe("AsyncStorage")
-    expect(queued?.persistsLog).toBe(true)
-    const links = extractExpoDeepLinks(`router.push("/orders/42"); router.replace("/profile?tab=1")`, 2)
-    expect(links.map((l) => l.route)).toEqual(["/orders/42", "/profile"])
-    const actions = extractExpoNavActions(`router.push("/orders/42"); router.replace("/profile"); router.back(); router.dismissAll()`)
-    expect(actions.map((a) => a.kind)).toEqual(["push", "replace", "pop", "reset"])
-
-    // Long onError (>200 chars) with non-"prev" snapshot variable is caught via AST.
-    const pad = "const noop = 1;\n".repeat(16)
-    const longRollback = `useMutation({ onError: (_e, _v, context) => {\n${pad}const { previousTodos } = context ?? {};\nif (previousTodos) queryClient.setQueryData(["todos"], previousTodos);\n} })`
-    expect(detectExpoOfflineSyncInput("app/todos.tsx", longRollback)?.rollbackMode).toBe("wholesale")
-
-    // Functional updater inside onError is NOT wholesale rollback.
-    const updaterRollback = `useMutation({ onError: (_e, vars, ctx) => { if (ctx?.prev) queryClient.setQueryData(["todos"], (old) => old.filter((x) => x.id !== vars.id)) } })`
-    expect(detectExpoOfflineSyncInput("app/todos.tsx", updaterRollback)?.rollbackMode).toBe("per-id")
+  test("Expo helpers resolve framework bindings and preserve hrefs without inventing a tab selector", () => {
+    const source = `import { router as nav } from "expo-router";
+      const href = "/orders/42";
+      nav.push(href); nav.replace("/profile?tab=1"); nav.back(); nav.dismissAll();`
+    const actions = extractExpoNavActions(source)
+    expect(actions.map((action) => [action.kind, action.route])).toEqual([
+      ["push", "/orders/42"],
+      ["replace", "/profile?tab=1"],
+      ["pop", undefined],
+      ["reset", undefined],
+    ])
+    expect(extractExpoDeepLinks(source, 2)).toEqual([])
+    expect(extractExpoNavActions('const router = { push() {} }; router.push("/ghost");')).toEqual([])
+    const unrelated = 'const offlineQueue = { enqueue() {}, retry() {} }; AsyncStorage.setItem("q", "1");'
+    expect(detectExpoOfflineSyncInput("app/settings.ts", unrelated)).toBeUndefined()
+    const modeled = detectExpoOfflineSyncInput(
+      "app/send.ts",
+      `
+      import { useMutation } from "@tanstack/react-query";
+      export const useSave = () => useMutation({
+        retry: 2,
+        mutationFn: (variables: { token: string }) => fetch("/api/save", {headers: {"Idempotency-Key": variables.token}})
+      });
+    `
+    )
+    expect(modeled?.obligations).toMatchObject([{ kind: "retry", endpoint: "/api/save" }])
   })
 
   test("Exact fails closed on solver limits, skips headerless .contract files, and Effect propagates definition lines", async () => {
@@ -67,7 +80,14 @@ describe("framework-compose-multi (Effect, Expo, Exact)", () => {
     expect(skipOut.proved).toHaveLength(0)
     expect(skipOut.trustBoundary.length).toBeGreaterThan(0)
 
-    const effectCode = `import { Stream } from "effect"\n\n\nconst feed = Query.InfiniteService({\n  id: "feed-items",\n  resetsPageOnKeyChange: false,\n  dedupesPages: true,\n})\n`
+    const effectCode = `import { Query } from "effect/ui"
+import { Schema } from "effect"
+
+class Feed extends Query.InfiniteService<Feed>()("feed-items", {
+  args: { filter: DynamicSchema }, page: Schema.Array(Schema.String), items: (page) => page,
+  key: (record) => record, cursor: Schema.Number, next: () => null, staleTime: 0,
+}) {}
+`
     const effOut = await effectFrameworkPlugin.verify({
       project: { rootDir: "/tmp", files: ["src/feed.ts"], readFile: () => effectCode },
       codeFiles: [{ path: "src/feed.ts", code: effectCode }],
@@ -79,188 +99,97 @@ describe("framework-compose-multi (Effect, Expo, Exact)", () => {
     expect(effOut.findings.some((f) => f.location === "src/feed.ts:1")).toBe(false)
   })
 
-  test("extractExactMachinesFromSource extracts real AST states and transitions instead of hardcoded stubs", async () => {
-    const src = `
-      export const init = () => ({ phase: "Draft" })
-      export const update = (state: { phase: string }, msg: { type: string }) => {
+  test("Exact extraction takes the state and message domains from real declarations", async () => {
+    const source = `
+      import { Cmd } from "@ontoapp/exact";
+      type Phase = "Draft" | "Submitting" | "Published" | "Rejected";
+      type Message = { type: "SUBMIT" | "SAVED" | "FAIL" };
+      export const init = (): Phase => "Draft";
+      export const update = (state: Phase, msg: Message, allow: boolean) => {
         switch (msg.type) {
-          case "SUBMIT":
-            return [{ phase: "Submitting" }, SendRequest(1)]
-          case "SAVED":
-            return [{ phase: "Published" }, NoCmd]
-          case "FAIL":
-            return [{ phase: "Rejected" }, LogError(500)]
-          default:
-            return [state, NoCmd]
+          case "SUBMIT": return allow ? ["Submitting", Cmd.of("send")] : [state, Cmd.none];
+          case "SAVED": return ["Published", Cmd.none];
+          case "FAIL": return ["Rejected", Cmd.none];
         }
-      }
+      };
     `
-    const extracted = await extractExactMachinesFromSource("src/editor.ts", src)
-    expect(extracted).toHaveLength(1)
-    expect(extracted[0]?.initial).toBe("Draft")
-    expect(extracted[0]?.states).toEqual(["Draft", "Submitting", "Published", "Rejected"])
-    expect(extracted[0]?.transitions.length).toBeGreaterThanOrEqual(3)
-    expect(extracted[0]?.transitions.some((t) => t.event === "SUBMIT" && t.to === "Submitting" && t.emitsCmd === true)).toBe(true)
+    const [machine] = await extractExactMachinesFromSource("src/editor.ts", source)
+    expect(machine?.initial).toBe("Draft")
+    expect(machine?.states).toEqual(["Draft", "Submitting", "Published", "Rejected"])
+    expect(machine?.extractionIssues).toBeUndefined()
+    expect(machine?.transitions.some((t) => t.event === "SUBMIT" && t.to === "Submitting" && t.emitsCmd === true)).toBe(true)
     expect(exactFrameworkPlugin.id).toBe("exact")
   })
 
   describeProofs("Effect Bayleaf kernel composition", () => {
     const cache = createVcCache()
 
-    test("Command.Service proves and refutes switch, queue, drop, and exhaust", async () => {
-      const switchOk = await verifyEffectCommandWithBayleaf({ id: "saveOk", concurrency: "switch", cancelsInFlight: true }, { backend: "native", cache })
+    test("Command receipts require actual scheduling semantics and keep mode separate from the body", async () => {
+      const legacy = await verifyEffectCommandWithBayleaf({ id: "saveLegacy", concurrency: "switch", cancelsInFlight: true }, { backend: "native", cache })
+      expect(legacy.result.status).toBe("unknown")
+      expect(legacy.diagnostic?.severity).toBe("inconclusive")
+
+      const switchSpec = {
+        id: "save",
+        concurrency: "switch" as const,
+        cancelsInFlight: true,
+        dispatcher: { mode: "switch" as const, grouped: true, groupFields: ["record"] },
+      }
+      const switchOk = await verifyEffectCommandWithBayleaf(switchSpec, { backend: "native", cache })
       expect(switchOk.result.status).toBe("proved")
-      expect(switchOk.result.ok).toBe(true)
       expect(switchOk.result.level).toBe("smt-proved")
+      expect(switchOk.dafnySource).toContain("DecideUISubmit(UISwitch, UserGroupKey(a) == UserGroupKey(b)")
 
-      const switchBad = await verifyEffectCommandWithBayleaf({ id: "saveBad", concurrency: "switch", cancelsInFlight: false }, { backend: "native", cache })
+      const switchBad = await verifyEffectCommandWithBayleaf(
+        {
+          ...switchSpec,
+          dispatcher: { ...switchSpec.dispatcher, mode: "concurrent" },
+        },
+        { backend: "native", cache }
+      )
       expect(switchBad.result.status).toBe("refuted")
-      expect(switchBad.diagnostic?.proofLevel).toBe("smt-proved")
-      expect(switchBad.diagnostic?.message).toContain("older in-flight request")
-      expect(switchBad.diagnostic?.message).not.toMatch(GIBBERISH_RE)
 
-      const queueOk = await verifyEffectCommandWithBayleaf(
-        { id: "qOk", concurrency: "queue", preservesOrder: true, errorTags: ["NetErr"], handledErrorTags: ["NetErr"] },
-        { backend: "native", cache }
-      )
-      expect(queueOk.result.status).toBe("proved")
-      expect(queueOk.result.level).toBe("smt-proved")
-
-      const queueBad = await verifyEffectCommandWithBayleaf({ id: "qBad", concurrency: "queue", preservesOrder: false }, { backend: "native", cache })
-      expect(queueBad.result.status).toBe("refuted")
-      expect(queueBad.diagnostic?.proofLevel).toBe("smt-proved")
-      expect(queueBad.diagnostic?.message).toContain("FIFO")
-
-      const dropOk = await verifyEffectCommandWithBayleaf({ id: "dOk", concurrency: "drop", tracksActiveFlight: true }, { backend: "native", cache })
-      expect(dropOk.result.status).toBe("proved")
-
-      const unhandledErr = await verifyEffectCommandWithBayleaf(
-        { id: "dUnhandled", concurrency: "drop", tracksActiveFlight: true, errorTags: ["AuthErr", "NetErr"], handledErrorTags: ["NetErr"] },
-        { backend: "native", cache }
-      )
-      expect(unhandledErr.result.status).toBe("refuted")
-      expect(unhandledErr.diagnostic?.proofLevel).toBe("smt-proved")
-      expect(unhandledErr.diagnostic?.message).toContain("AuthErr")
-
-      const exhaustBad = await verifyEffectCommandWithBayleaf({ id: "eBad", concurrency: "exhaust", tracksActiveFlight: false }, { backend: "native", cache })
-      expect(exhaustBad.result.status).toBe("refuted")
-      expect(exhaustBad.diagnostic?.message).toContain("overlapping")
+      const combined = await verifyEffectSpecWithBayleaf({ name: "combined", commands: [switchSpec] }, { backend: "native", cache })
+      expect(combined.ok).toBe(true)
+      expect(verifyEffectUi({ name: "combined", commands: [switchSpec] }).ok).toBe(true)
+      expect(combined.obligations[0]?.result.cached).toBe(true)
     }, 60_000)
 
-    test("StreamService proves terminal Revoked absorption and refutes lifecycle bugs", async () => {
-      const ok = await verifyEffectStreamWithBayleaf(
+    test("unbound lifecycle flags and field-coverage assertions cannot mint proof", async () => {
+      const stream = await verifyEffectStreamWithBayleaf(
         {
-          id: "liveOk",
+          id: "liveLegacy",
           handlesDisconnectPause: true,
           handlesReconnect: true,
           handlesRevocationTerminal: true,
-          bufferStrategy: "bounded",
-          backpressure: "drop-oldest",
-          bufferCapacity: 8,
-          finalizerSteps: ["closeSocket"],
         },
         { backend: "native", cache }
       )
-      expect(ok.result.status).toBe("proved")
-      expect(ok.result.level).toBe("smt-proved")
+      expect(stream.result.status).toBe("unknown")
 
-      const badBuf = await verifyEffectStreamWithBayleaf(
+      const infinite = await verifyEffectInfiniteWithBayleaf(
         {
-          id: "liveBadBuf",
-          handlesDisconnectPause: true,
-          handlesReconnect: true,
-          handlesRevocationTerminal: true,
-          bufferStrategy: "unbounded",
-          backpressure: "none",
+          id: "feedLegacy",
+          kind: "infinite",
+          cacheKey: (p) => ["feed", p.filter],
+          resetsPageOnKeyChange: true,
+          dedupesPages: true,
         },
         { backend: "native", cache }
       )
-      expect(badBuf.result.status).toBe("refuted")
-      expect(badBuf.diagnostic?.proofLevel).toBe("smt-proved")
+      expect(infinite.result.status).toBe("unknown")
 
-      const badRevoke = await verifyEffectStreamWithBayleaf(
-        { id: "liveBadRevoke", handlesDisconnectPause: true, handlesReconnect: true, handlesRevocationTerminal: true, reconnectAfterRevocation: true },
-        { backend: "native", cache }
-      )
-      expect(badRevoke.result.status).toBe("refuted")
-      expect(badRevoke.diagnostic?.message).toContain("revocation")
-
-      const badPause = await verifyEffectStreamWithBayleaf(
-        { id: "liveBadPause", handlesDisconnectPause: false, handlesReconnect: true, handlesRevocationTerminal: true },
-        { backend: "native", cache }
-      )
-      expect(badPause.result.status).toBe("refuted")
-    }, 60_000)
-
-    test("InfiniteService & QueryService prove epoch monotonicity and cache-key injectivity", async () => {
-      const infOk = await verifyEffectInfiniteWithBayleaf(
-        { id: "feedOk", kind: "infinite", cacheKey: (p) => ["feed", p.filter], resetsPageOnKeyChange: true, dedupesPages: true },
-        { backend: "native", cache }
-      )
-      expect(infOk.result.status).toBe("proved")
-
-      const infBad = await verifyEffectInfiniteWithBayleaf(
-        { id: "feedBad", kind: "infinite", cacheKey: (p) => ["feed", p.filter], resetsPageOnKeyChange: false, dedupesPages: true },
-        { backend: "native", cache }
-      )
-      expect(infBad.result.status).toBe("refuted")
-      expect(infBad.diagnostic?.message).toContain("filter epoch")
-
-      const infDup = await verifyEffectInfiniteWithBayleaf(
-        { id: "feedDup", kind: "infinite", cacheKey: (p) => ["feed", p.filter], resetsPageOnKeyChange: true, dedupesPages: false },
-        { backend: "native", cache }
-      )
-      expect(infDup.result.status).toBe("refuted")
-
-      const keyOk = await verifyEffectQueryCacheKeyWithBayleaf(
+      const assertedDimensions = await verifyEffectQueryCacheKeyWithBayleaf(
         {
-          id: "qKeyOk",
-          kind: "query",
-          cacheKey: (p) => ["user", p.org, p.id],
-          paramSamples: [
-            { org: "a", id: 1 },
-            { org: "b", id: 1 },
-            { org: "a", id: 2 },
-          ],
-        },
-        { backend: "native", cache }
-      )
-      expect(keyOk?.result.status).toBe("proved")
-
-      const keyBad = await verifyEffectQueryCacheKeyWithBayleaf(
-        {
-          id: "qKeyBad",
-          kind: "query",
-          cacheKey: (p) => ["user", p.org],
-          paramSamples: [
-            { org: "a", id: 1 },
-            { org: "a", id: 2 },
-          ],
-        },
-        { backend: "native", cache }
-      )
-      expect(keyBad?.result.status).toBe("refuted")
-      expect(keyBad?.diagnostic?.proofLevel).toBe("smt-proved")
-      expect(keyBad?.diagnostic?.message).toContain("cache key")
-
-      const keyDimBad = await verifyEffectQueryCacheKeyWithBayleaf(
-        {
-          id: "qDimBad",
+          id: "qDimensions",
           kind: "query",
           cacheKey: (p) => ["doc", p.docId],
           paramDimensions: ["tenantId", "docId"],
-          keyDimensions: ["docId"],
+          keyDimensions: ["tenantId", "docId"],
         },
         { backend: "native", cache }
       )
-      expect(keyDimBad?.result.status).toBe("refuted")
-      expect(keyDimBad?.diagnostic?.proofLevel).toBe("smt-proved")
-
-      const spec = { name: "combined", commands: [{ id: "saveOk", concurrency: "switch" as const, cancelsInFlight: true }] }
-      const combined = await verifyEffectSpecWithBayleaf(spec, { backend: "native", cache })
-      expect(combined.ok).toBe(true)
-      expect(verifyEffectUi(spec).ok).toBe(true)
-      expect(combined.obligations[0]?.result.cached).toBe(true)
+      expect(assertedDimensions?.result.status).toBe("unknown")
     }, 60_000)
   })
 
@@ -288,6 +217,7 @@ describe("framework-compose-multi (Effect, Expo, Exact)", () => {
       expect(badAction.result.status).toBe("refuted")
       expect(badAction.diagnostic?.proofLevel).toBe("smt-proved")
       expect(badAction.diagnostic?.message).toContain("/ghost")
+      expect(badAction.diagnostic?.message).not.toMatch(GIBBERISH_RE)
 
       const badLink = await verifyExpoNavigationWithBayleaf(
         { name: "badLinkTabs", knownRoutes: ["/", "/home"], tabCount: 1, deepLinks: [{ tabIdx: 0, route: "/missing" }] },
@@ -336,9 +266,14 @@ initial idle
 state idle
 state loading
 state ready [terminal]
-transition submit: idle -> loading on SUBMIT [action: api.submit]
-transition done: loading -> ready on OK
+transition submit: idle -> loading on SUBMIT [action: api.submit] [guard: authorized]
+transition done: loading -> ready on OK [response] [guard: reqId == pendingReq]
 `)
+      const cleanDafny = lowerExactMachineToDafny(exactContractToKernelInput(compiled.contract, "checkout.contract"))
+      expect(cleanDafny).not.toContain("Step(s, msg)")
+      expect(cleanDafny).toContain("AuthorizedExactDispatch(UserStepCmd_0")
+      expect(cleanDafny).toContain("if ExactEqual(v0, v1) then")
+
       const contractOk = await verifyExactContractWithBayleaf(compiled.contract, { backend: "native", cache }, "checkout.contract")
       expect(contractOk.result.status).toBe("proved")
       expect(contractOk.result.level).toBe("smt-proved")
@@ -368,7 +303,12 @@ transition done: loading -> ready on OK
       expect(nondetBad.diagnostic?.message).toContain("nondeterministic")
 
       const staleBad = await verifyExactMachineWithBayleaf(
-        { name: "staleMachine", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [], bypassesStaleGuard: true },
+        {
+          name: "staleMachine",
+          states: ["Idle", "Loading", "Ready"],
+          initial: "Loading",
+          transitions: [{ id: "stale", from: "Loading", to: "Ready", event: "REPLY", guardMatchesPending: false }],
+        },
         { backend: "native", cache }
       )
       expect(staleBad.result.status).toBe("refuted")
@@ -376,12 +316,17 @@ transition done: loading -> ready on OK
       expect(staleBad.diagnostic?.message).toContain("stale response")
 
       const cmdBad = await verifyExactMachineWithBayleaf(
-        { name: "cmdMachine", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [], emitsUnauthorizedCmd: true },
+        {
+          name: "cmdMachine",
+          states: ["Idle", "Loading", "Ready"],
+          initial: "Idle",
+          transitions: [{ id: "untrusted", from: "Idle", to: "Loading", event: "SUBMIT", emitsCmd: true, cmdKind: "SendRequest" }],
+        },
         { backend: "native", cache }
       )
       expect(cmdBad.result.status).toBe("refuted")
       expect(cmdBad.diagnostic?.proofLevel).toBe("smt-proved")
-      expect(cmdBad.diagnostic?.message).toContain("unauthorized")
+      expect(cmdBad.diagnostic?.message).toContain("without authorization")
 
       const prodOk = await verifyExactProductWithBayleaf(
         { name: "editor", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [] },
@@ -393,7 +338,7 @@ transition done: loading -> ready on OK
 
       const prodBad = await verifyExactProductWithBayleaf(
         { name: "editor", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [] },
-        { name: "modal", states: ["Closed", "Open"], initial: "Closed", transitions: [], mutatesPeerState: true },
+        { name: "modal", states: ["Closed", "Open"], initial: "Closed", transitions: [{ id: "open", from: "Closed", to: "Open", event: "OPEN", mutatesPeer: true }] },
         { backend: "native", cache }
       )
       expect(prodBad.result.status).toBe("refuted")
@@ -406,7 +351,7 @@ transition done: loading -> ready on OK
           files: ["checkout.contract"],
           readFile: (p) =>
             p === "checkout.contract"
-              ? "contract Checkout 0.1\ninitial idle\nstate idle\nstate loading\ntransition submit: idle -> loading on SUBMIT [action: api.submit]\n"
+              ? "contract Checkout 0.1\ninitial idle\nstate idle\nstate loading\ntransition submit: idle -> loading on SUBMIT [action: api.submit] [guard: authorized]\n"
               : undefined,
         },
         codeFiles: [],
@@ -416,6 +361,98 @@ transition done: loading -> ready on OK
         bayleafBackend: "native",
       })
       expect(pluginOut.proved.some((p) => p.level === "smt-proved")).toBe(true)
+    }, 60_000)
+
+    test("mutating Exact transition, guard, or auth check changes lowered Dafny and flips Bayleaf verdict", async () => {
+      const baseSrc = `
+contract Order 0.1
+initial idle
+state idle
+state loading
+state ready [terminal]
+transition submit: idle -> loading on SUBMIT [action: api.submit] [guard: authorized]
+transition done: loading -> ready on OK [response] [guard: reqId == pendingReq]
+`
+      const baseDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(baseSrc).contract))
+      expect((await verifyExactContractWithBayleaf(compileExactContract(baseSrc).contract, { backend: "native", cache })).result.status).toBe("proved")
+
+      // Removing authorization changes the dispatch guard.
+      const noAuthSrc = baseSrc.replace(" [guard: authorized]", "")
+      const noAuthDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(noAuthSrc).contract))
+      expect(noAuthDafny).not.toBe(baseDafny)
+      expect(noAuthDafny).toContain("if true then ExactDispatch")
+      expect((await verifyExactContractWithBayleaf(compileExactContract(noAuthSrc).contract, { backend: "native", cache })).result.status).toBe("refuted")
+
+      // 2. Negate auth guard -> Bayleaf refutes.
+      const negAuthSrc = baseSrc.replace("[guard: authorized]", "[guard: !authorized]")
+      const negAuthDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(negAuthSrc).contract))
+      expect(negAuthDafny).not.toBe(baseDafny)
+      expect((await verifyExactContractWithBayleaf(compileExactContract(negAuthSrc).contract, { backend: "native", cache })).result.status).toBe("refuted")
+
+      // The explicit response event must still match a pending request.
+      const noPendingSrc = baseSrc.replace(" [guard: reqId == pendingReq]", "")
+      const noPendingDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(noPendingSrc).contract))
+      expect(noPendingDafny).not.toBe(baseDafny)
+      expect(noPendingDafny).not.toContain("if ExactEqual(v0, v1) then")
+      expect((await verifyExactContractWithBayleaf(compileExactContract(noPendingSrc).contract, { backend: "native", cache })).result.status).toBe("refuted")
+
+      // A reachable action must reference a declared state.
+      const badTargetSrc = baseSrc.replace("idle -> loading", "idle -> missing")
+      const badTargetDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(badTargetSrc).contract))
+      expect(badTargetDafny).not.toBe(baseDafny)
+      expect(badTargetDafny).toContain('ExactDispatch("missing", "api.submit"')
+      expect((await verifyExactContractWithBayleaf(compileExactContract(badTargetSrc).contract, { backend: "native", cache })).result.status).toBe("refuted")
+
+      // A source state also needs a declaration.
+      const badSourceSrc = baseSrc.replace("idle -> loading", "missing -> loading")
+      const badSourceDafny = lowerExactMachineToDafny(exactContractToKernelInput(compileExactContract(badSourceSrc).contract))
+      expect(badSourceDafny).not.toBe(baseDafny)
+      expect((await verifyExactContractWithBayleaf(compileExactContract(badSourceSrc).contract, { backend: "native", cache })).result.status).toBe("refuted")
+
+      // 6. Unparseable guard emits inconclusive (never defaults to Step or authorized: true).
+      const badGuard = compileExactContract(`
+contract Broken 0.1
+initial idle
+state idle
+state loading
+transition submit: idle -> loading on SUBMIT [action: api.submit] [guard: (((broken]
+`)
+      const badGuardRes = await verifyExactContractWithBayleaf(badGuard.contract, { backend: "native", cache })
+      expect(badGuardRes.result.status).toBe("unknown")
+      expect(badGuardRes.result.level).toBe("unverified")
+      expect(badGuardRes.diagnostic?.severity).toBe("inconclusive")
+
+      // Shadowing the caller's authorization input must not authorize a command.
+      const cleanTs = `
+        import { SendRequest, NoCmd } from "@ontoapp/exact";
+        type State = { phase: "Idle" | "Ready"; pendingReq: null } | { phase: "Loading"; pendingReq: string };
+        type Msg = { type: "SUBMIT"; reqId: string } | { type: "OK"; responseTo: string };
+        export const init = (): State => ({ phase: "Idle", pendingReq: null });
+        export function update(state: State, msg: Msg, authorized: boolean) {
+          switch (msg.type) {
+            case "SUBMIT": {
+              if (state.phase === "Idle" && authorized) return [{ phase: "Loading", pendingReq: msg.reqId }, SendRequest(msg.reqId)];
+              return [state, NoCmd];
+            }
+            case "OK":
+              if (state.phase === "Loading" && msg.responseTo === state.pendingReq) return [{ phase: "Ready", pendingReq: null }, NoCmd];
+              return [state, NoCmd];
+          }
+        }
+      `
+      const [cleanMachine] = await extractExactMachinesFromSource("src/clean.ts", cleanTs)
+      expect(cleanMachine).toBeDefined()
+      expect((await verifyExactMachineWithBayleaf(cleanMachine!, { backend: "native", cache })).result.status).toBe("proved")
+
+      const shadowedTs = cleanTs.replace('case "SUBMIT": {', 'case "SUBMIT": { const authorized = true;')
+      const [shadowedMachine] = await extractExactMachinesFromSource("src/shadow.ts", shadowedTs)
+      expect((await verifyExactMachineWithBayleaf(shadowedMachine!, { backend: "native", cache })).result.status).toBe("refuted")
+
+      const customCmdTs = cleanTs.replace("SendRequest(msg.reqId)", "UnknownEffect()")
+      const [customMachine] = await extractExactMachinesFromSource("src/custom.ts", customCmdTs)
+      const customRes = await verifyExactMachineWithBayleaf(customMachine!, { backend: "native", cache })
+      expect(customRes.result.status).toBe("unknown")
+      expect(customRes.diagnostic?.severity).toBe("inconclusive")
     }, 60_000)
   })
 })

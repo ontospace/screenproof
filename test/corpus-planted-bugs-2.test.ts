@@ -231,6 +231,8 @@ describe("Planted-bug regression corpus (P19-P32)", () => {
     expect(costBudget.findings.some((f) => f.code === "dom-cardinality-exceeds-budget")).toBe(true)
 
     const costSrc = await verifyRenderCostSource(`
+      import {createContext} from "react"
+      const ThemeContext = createContext({mode:"light"})
       export function Grid({ rows }: { rows: { cells: string[] }[] }) {
         return <ThemeContext.Provider value={{ mode: "dark" }}>{rows.map((r) => <div>{r.cells.map((c) => <span>{c}</span>)}</div>)}</ThemeContext.Provider>
       }

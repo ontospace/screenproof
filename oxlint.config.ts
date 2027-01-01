@@ -7,7 +7,7 @@ export default defineConfig({
   options: { typeAware: true },
   env: { es2024: true, browser: false, node: false },
   globals: { console: "readonly" },
-  ignorePatterns: ["node_modules/**", "dist/**", "coverage/**", ".lemmascript/**", ".screenproof-cache/**", ".cache/**", ".claude/**", "fixtures/**", "examples/**"],
+  ignorePatterns: ["node_modules/**", "dist/**", "coverage/**", ".lemmascript/**", ".screenproof-cache/**", ".cache/**", ".claude/**", "fixtures/**"],
   rules: {
     "constructor-super": "error",
     "for-direction": "error",
@@ -110,6 +110,19 @@ export default defineConfig({
       env: { node: true, browser: true },
       globals: { Bun: "readonly" },
       rules: { "no-console": "off", "max-lines": "off" },
+    },
+    {
+      files: ["examples/**/*.{ts,tsx,vue,svelte}"],
+      env: { browser: true, node: true },
+      rules: { "func-style": "off", "no-console": "off" },
+    },
+    {
+      files: ["examples/**/*.svelte"],
+      globals: { $state: "readonly", $derived: "readonly", $effect: "readonly" },
+    },
+    {
+      files: ["examples/**/*.d.ts"],
+      rules: { "typescript/no-namespace": "off" },
     },
     {
       files: ["src/index.ts", "src/machine.ts", "src/surface.ts", "src/certifying.ts", "src/react/**/*.{ts,tsx}", "src/expo/**/*.{ts,tsx}"],

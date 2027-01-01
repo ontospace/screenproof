@@ -1,3 +1,4 @@
+import { isCatalogRuleInPresets } from "./presets"
 // Declarative plugin, rule, config, preset builders and zero-dep option validation.
 import { allowsAdditionalProperty, isNumberInBounds, satisfiesRequired } from "./options-rules"
 import type { OptionPropertySchema, OptionSchema, PresetName, ProjectSnapshot, RuleSetting, RuleSeverity, ScreenproofConfig, ScreenproofPlugin, ScreenproofRule } from "./types"
@@ -84,6 +85,7 @@ export interface ResolvedRulePlan {
 }
 
 const defaultPresetEnabled = (rule: ScreenproofRule, activePresets: ReadonlySet<PresetName>): boolean => {
+  if (rule.pack) return isCatalogRuleInPresets({ id: rule.id, preset: rule.preset, pack: rule.pack }, activePresets)
   if (activePresets.has("all")) return true
   if (activePresets.has(rule.preset)) return true
   return rule.category === "correctness" && activePresets.has("recommended")

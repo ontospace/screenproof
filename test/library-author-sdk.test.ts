@@ -37,7 +37,16 @@ const makeDummyPlugin = (overrides: Partial<FrameworkPlugin> = {}): FrameworkPlu
     phase: "deep",
     packages: ["demo-fw"],
     kernels: [],
-    rules: [],
+    rules: ["demo/bad-pattern", "demo/noisy"].map((id) => ({
+      id,
+      pack: "demo",
+      category: "correctness" as const,
+      severity: "error" as const,
+      proofLevel: "unverified" as const,
+      needs: [],
+      title: id,
+      remediation: "Inspect the fixture.",
+    })),
     cue: () => true,
     verify: async (ctx) => {
       const bad = ctx.codeFiles.filter((f) => f.code.includes("BAD_PATTERN"))
@@ -93,6 +102,25 @@ describe("frameworks/sdk", () => {
     })
     expect(report.ok).toBe(true)
     expect(report.failures).toEqual([])
+  })
+
+  test("the harness rejects a fabricated proof level and an empty negative run", async () => {
+    const sample = makeDummyPlugin()
+    const plugin = makeDummyPlugin({
+      rules: sample.rules.map((r) => ({ ...r, proofLevel: "smt-proved" })),
+      verify: async (ctx) => {
+        const out = await sample.verify(ctx)
+        return { ...out, findings: out.findings.map((f) => ({ ...f, level: "smt-proved" })) }
+      },
+    })
+    const report = await testFrameworkPlugin(plugin, {
+      assert: false,
+      positive: [{ name: "fake", files: [{ path: "x.ts", code: "BAD_PATTERN" }], expectedRuleIds: ["demo/bad-pattern"] }],
+      negative: [{ name: "silent", files: [{ path: "y.ts", code: "true" }] }],
+    })
+    expect(report.ok).toBe(false)
+    expect(report.failures.some((x) => x.includes("fake"))).toBe(true)
+    expect(report.failures.some((x) => x.includes("silent"))).toBe(true)
   })
 
   test("testFrameworkPlugin detects missing rule, raw solver noise, and false positives", async () => {

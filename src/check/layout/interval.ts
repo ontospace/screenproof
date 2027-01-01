@@ -80,11 +80,12 @@ export const intervalMul = (a: Interval, b: Interval): Interval => {
 
 /** Outward-rounded interval division (returns `[-Infinity, +Infinity]` when divisor contains 0). */
 export const intervalDiv = (a: Interval, b: Interval): Interval => {
-  if (b.lo <= 0 && b.hi >= 0) return { lo: Number.NEGATIVE_INFINITY, hi: Number.POSITIVE_INFINITY }
+  if (!(a.lo <= a.hi && b.lo <= b.hi) || (b.lo <= 0 && b.hi >= 0)) return { lo: Number.NEGATIVE_INFINITY, hi: Number.POSITIVE_INFINITY }
   const q1 = a.lo / b.lo
   const q2 = a.lo / b.hi
   const q3 = a.hi / b.lo
   const q4 = a.hi / b.hi
+  if ([q1, q2, q3, q4].some(Number.isNaN)) return { lo: -Infinity, hi: Infinity }
   return {
     lo: nextDown(Math.min(q1, q2, q3, q4)),
     hi: nextUp(Math.max(q1, q2, q3, q4)),
@@ -100,24 +101,101 @@ export const intervalClamp = (a: Interval, min: number, max: number): Interval =
   hi: Math.max(min, Math.min(max, a.hi)),
 })
 
-/** Outward-rounded monotonic power `x^p` for non-negative intervals and `p > 0`. */
-export const intervalPowNonNeg = (a: Interval, p: number): Interval => {
-  const loBase = Math.max(0, a.lo)
-  const hiBase = Math.max(0, a.hi)
-  const loRaw = Math.pow(loBase, p)
-  const hiRaw = Math.pow(hiBase, p)
-  // Guard against libm 1-2 ULP inaccuracies in Math.pow by expanding 2 ULPs outward.
+const dyadic = (value: number): { readonly significand: bigint; readonly power: bigint } => {
+  F64_VIEW.setFloat64(0, value, false)
+  const bits = F64_VIEW.getBigUint64(0, false)
+  const exponent = (bits >> 52n) & 0x7ffn
+  const fraction = bits & 0xfffffffffffffn
+  return exponent === 0n ? { significand: fraction, power: -1074n } : { significand: fraction | 0x10000000000000n, power: exponent - 1075n }
+}
+
+const compareSquare = (candidate: number, target: ReturnType<typeof dyadic>): number => {
+  const value = dyadic(candidate)
+  const square = value.significand * value.significand
+  const shift = value.power * 2n - target.power
+  const left = shift >= 0n ? square << shift : square
+  const right = shift >= 0n ? target.significand : target.significand << -shift
+  return left === right ? 0 : left < right ? -1 : 1
+}
+
+const numberAt = (bits: bigint): number => {
+  F64_VIEW.setBigUint64(0, bits, false)
+  return F64_VIEW.getFloat64(0, false)
+}
+
+const rootBounds = (value: number): Interval => {
+  if (value === 0 || !Number.isFinite(value)) return pointInterval(value)
+  const target = dyadic(value)
+  const estimate = Math.sqrt(value)
+  if (estimate > 0 && Number.isFinite(estimate)) {
+    const relation = compareSquare(estimate, target)
+    if (relation === 0) return pointInterval(estimate)
+    const lo = relation < 0 ? estimate : nextDown(estimate)
+    const hi = relation > 0 ? estimate : nextUp(estimate)
+    if (Number.isFinite(hi) && compareSquare(lo, target) <= 0 && compareSquare(hi, target) >= 0) return { lo, hi }
+  }
+
+  // Search the ordered positive float encodings if the estimate did not bracket the root.
+  let lower = 0n
+  let upper = 0x7fefffffffffffffn
+  while (upper - lower > 1n) {
+    const mid = (upper + lower) >> 1n
+    if (compareSquare(numberAt(mid), target) <= 0) lower = mid
+    else upper = mid
+  }
+  return { lo: numberAt(lower), hi: numberAt(upper) }
+}
+
+/** Square-root enclosure checked by exact comparisons of binary64 endpoints. */
+export const intervalSqrt = (a: Interval): Interval => ({
+  lo: rootBounds(Math.max(0, a.lo)).lo,
+  hi: rootBounds(Math.max(0, a.hi)).hi,
+})
+
+const positiveProduct = (a: Interval, b: Interval): Interval => {
+  const lo = a.lo * b.lo
+  const hi = a.hi * b.hi
   return {
-    lo: Math.max(0, nextDown(nextDown(loRaw))),
-    hi: nextUp(nextUp(hiRaw)),
+    lo: Number.isNaN(lo) ? 0 : Math.max(0, nextDown(lo)),
+    hi: Number.isNaN(hi) ? Infinity : nextUp(hi),
   }
 }
 
-/** Outward-rounded square root for non-negative intervals. */
-export const intervalSqrt = (a: Interval): Interval => ({
-  lo: Math.max(0, nextDown(Math.sqrt(Math.max(0, a.lo)))),
-  hi: nextUp(Math.sqrt(Math.max(0, a.hi))),
-})
+const powerBounds = (base: number, exponent: number): Interval => {
+  if (base === 0 || base === 1 || !Number.isFinite(base)) return pointInterval(base)
+  const integral = Math.floor(exponent)
+  let power = BigInt(integral)
+  let fraction = exponent - integral
+  let factor = pointInterval(base)
+  let result = pointInterval(1)
+
+  // The integer part uses binary exponentiation. The fractional part reads the
+  // exact binary digits of the exponent using successive square roots.
+  while (power > 0n) {
+    if ((power & 1n) !== 0n) result = positiveProduct(result, factor)
+    power >>= 1n
+    if (power > 0n) factor = positiveProduct(factor, factor)
+  }
+  factor = pointInterval(base)
+  while (fraction > 0) {
+    factor = intervalSqrt(factor)
+    fraction *= 2
+    if (fraction >= 1) {
+      result = positiveProduct(result, factor)
+      fraction -= 1
+    }
+  }
+  return result
+}
+
+/** Enclose `x^p` for a nonnegative interval and a finite positive binary64 exponent. */
+export const intervalPowNonNeg = (a: Interval, p: number): Interval => {
+  if (!Number.isFinite(p) || p <= 0) return pointInterval(Number.NaN)
+  return {
+    lo: powerBounds(Math.max(0, a.lo), p).lo,
+    hi: powerBounds(Math.max(0, a.hi), p).hi,
+  }
+}
 
 /** Outward-rounded product of a list of non-negative intervals (e.g., ancestor opacity chain). */
 export const intervalProduct = (items: readonly Interval[]): Interval => {

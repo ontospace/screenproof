@@ -1,356 +1,240 @@
-// React 19 transitions, Suspense, ErrorBoundary, and effect cleanup static contract verifier.
-import { getCachedAst, lineOf, loadTypeScript, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
-import type { EngineReceipt, ProofLevel, ReceiptClaim } from "../../../receipt"
-import { upgradeResultWithReceipts } from "./bayleaf-lower"
-import { createSharedKernelBatch, isKernelResActive, receiptOf, type SharedKernelBatch } from "./kernel-batch"
-import { fastCalleeName, type ReactTreeCheckResult, type ReactTreeDeepFinding, type ReactTreeDeepOptions, type ReactTreeSourceFile } from "./index"
-import {
-  SETTER_RE,
-  applyBatchedTransFindings,
-  collectTransitionBindings,
-  componentNameOf,
-  enqueueTransitionObs,
-  failedMemberSet,
-  hasAwaitInSubtree,
-  isAsyncNode,
-  isCallWithArg,
-  isFnNode,
-  isNamedHook,
-  isTransitionName,
-  mkFinding,
-  shouldSkipFn,
-  someSubtree,
-  type CallExpr,
-  type FnLike,
-  type ScanCtx,
-  type TransBatchAcc,
-} from "./transitions-suspense-lower"
+import { registeredEvent } from "../../react/host-events"
+import { runTreePass } from "./pass"
+import { handlerStack } from "./concurrent-promises"
+import { invoke } from "../../react/calls"
+import { render } from "../../react/lifecycle"
+import { atom, describeValue, done, fork, literal, loc, type Outcome, type RunState, type RuntimeEvent, type Value } from "../../react/model"
+import { readSettlement } from "../../react/promises"
+import { calc, concrete } from "../../react/values"
+import type { TransitionStep } from "../../symbolic-reactive"
+import { ASYNC_BOUND, exploreAsync } from "./async-paths"
+import { isCallable, mountTree, withHostEvent } from "./commit-runtime"
+import { type DeepEvidence, withInputs } from "./evidence"
+import type { ReactTreeCheckResult, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
+import { apiName, calls, type Fiber, type TreePath } from "./runtime"
+const KERNEL = "react/TransitionsSuspense"
 
-const CUE_RE = /\b(?:startTransition|useTransition|useDeferredValue|useActionState|ErrorBoundary|componentDidCatch|useEffect|useLayoutEffect)\b/
-const ROUTE_VIEW_RE = /(?:Route|Page|View|Detail|Entity|Outlet|Screen|Panel)$/
-const EVENT_ATTR_RE = /^on[A-Z]/
-const COMMENT_BOUNDARY_RE = /(?:error\s*boundary|ErrorBoundary)[^\n]*(?:catch|handle|trap)[^\n]*(?:async|promise|reject|fetch|event|onClick|onSubmit|setTimeout)/i
-const MEMO_CALLEE_RE = /^(?:useMemo|useCallback|useRef|React\.useMemo|React\.useCallback|React\.useRef)$/
-const ENTITY_PROPS = new Set(["entityId", "routeId", "id"])
-const RESET_PROPS = new Set(["resetKeys", "key"])
+const SCOPE = "react-transition-post-await-scope-loss"
+const DEFER = "react-deferred-value-unstable-input"
+const ACTION = "react-action-unhandled-failure"
+const BOUNDARY = "react-error-boundary-async-or-event"
 
-type JsxAttr = import("typescript").JsxAttribute
+type Call = Extract<RuntimeEvent, { kind: "call" }>
 
-const isTryWithCatch = (ts: TsModule, n: TsNode): boolean => ts.isTryStatement(n) && n.catchClause !== undefined
-const isErrorBoundaryTag = (tag: string): boolean => tag === "ErrorBoundary" || tag.endsWith("ErrorBoundary")
-const isJsxTagNode = (ts: TsModule, n: TsNode): n is import("typescript").JsxOpeningLikeElement => ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)
-const isAttrNamed = (ts: TsModule, n: TsNode, names: ReadonlySet<string>): boolean => ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && names.has(n.name.text)
-const isExprAttr = (ts: TsModule, a: JsxAttr): TsExpression | undefined => (a.initializer !== undefined && ts.isJsxExpression(a.initializer) ? a.initializer.expression : undefined)
+const outcomeEvents = (out: Outcome<Value>, from: RunState): readonly RuntimeEvent[] => out.state.events?.slice(from.events?.length ?? 0) ?? []
 
-const registerVarDecl = (ts: TsModule, decl: import("typescript").VariableDeclaration, map: Map<string, TsNode>): void => {
-  if (ts.isIdentifier(decl.name) && decl.initializer !== undefined) map.set(decl.name.text, decl.initializer)
-}
+const unresolved = (initial: RunState, result: RunState): string | undefined => [...result.gaps].find(([key]) => !initial.gaps.has(key))?.[1].reason
 
-const registerTopFn = (ts: TsModule, stmt: TsNode, map: Map<string, TsNode>): void => {
-  if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
-    map.set(stmt.name.text, stmt)
-    return
+const evaluateDeferred = async (fiber: Fiber, evidence: DeepEvidence, opts: ReactTreeDeepOptions): Promise<void> => {
+  const observations = calls(fiber.renderEvents).filter((event) => apiName(event.target) === "react:useDeferredValue")
+  if (observations.length === 0) return
+  const next = fork(fiber.state)
+  next.updates = []
+  for (const out of render(fiber.rt, next, fiber.view.args, fiber.closure)) {
+    const gap = unresolved(fiber.state, out.state)
+    const callsAgain = calls(out.state.events?.slice(fiber.state.events?.length ?? 0)).filter((event) => apiName(event.target) === "react:useDeferredValue")
+    for (const [i, previous] of observations.entries()) {
+      const match = callsAgain[i]
+      if (out.kind !== "done" || gap !== undefined || match?.node !== previous.node) {
+        evidence.incomplete(DEFER, previous.node, fiber.rt.component.name, gap ?? "The repeated render does not reach the same deferred value slot.")
+        continue
+      }
+      const first = concrete(previous.args[0] ?? literal(undefined))
+      const second = concrete(match.args[0] ?? literal(undefined))
+      await evidence.obligation(
+        fiber.rt,
+        opts,
+        DEFER,
+        previous.node,
+        out.state,
+        calc("!", calc("same", first, second)),
+        "The deferred input is Object.is-stable across repeated renders with unchanged props and state.",
+        (inputs) => ({
+          message: "useDeferredValue receives different input identities under unchanged render inputs.",
+          counterexample: withInputs(`render -> ${describeValue(first)}; repeat the same render -> ${describeValue(second)}.`, inputs),
+        })
+      )
+    }
   }
-  if (ts.isVariableStatement(stmt)) stmt.declarationList.declarations.forEach((d) => registerVarDecl(ts, d, map))
 }
 
-const collectTopFunctions = (ts: TsModule, sf: TsSourceFile): Map<string, TsNode> => {
-  const map = new Map<string, TsNode>()
-  sf.statements.forEach((stmt) => registerTopFn(ts, stmt, map))
-  return map
-}
-
-const isFetchCall = (ts: TsModule, n: TsNode): boolean => ts.isCallExpression(n) && fastCalleeName(ts, n.expression) === "fetch"
-const isCatchOrAllSettled = (ts: TsModule, n: TsNode): boolean =>
-  ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["catch", "allSettled"].includes(n.expression.name.text)
-const hasErrorHandling = (ts: TsModule, root: TsNode): boolean => someSubtree(ts, root, false, (n) => isTryWithCatch(ts, n) || isCatchOrAllSettled(ts, n))
-const hasFetchInSubtree = (ts: TsModule, root: TsNode): boolean => someSubtree(ts, root, false, (n) => isFetchCall(ts, n))
-
-const handleTransitionCall = (ctx: ScanCtx, call: CallExpr, seenAwait: boolean, comp: string): boolean => {
-  const callee = fastCalleeName(ctx.ts, call.expression)
-  if (isTransitionName(callee, ctx.transitionNames)) return true
-  if (!seenAwait || !SETTER_RE.test(callee)) return false
-  ctx.findings.push(
-    mkFinding(
-      "react-transition-post-await-scope-loss",
-      comp,
-      ctx.file,
-      lineOf(ctx.sf, call),
-      `State update "${callee}" runs after await inside an async transition without wrapping it in startTransition.`,
-      `After await resumes, React leaves the transition scope. Wrap "${callee}(...)" inside startTransition(() => { ... }) so it stays non-urgent.`
-    )
+const checkScope = async (fiber: Fiber, before: RunState, end: Outcome<Value>, evidence: DeepEvidence, opts: ReactTreeDeepOptions, capped: boolean): Promise<void> => {
+  const events = outcomeEvents(end, before)
+  const origins = new Set(
+    events.flatMap((event) => {
+      if (event.transitionOrigin !== undefined) return [event.transitionOrigin]
+      return event.kind === "call" && apiName(event.target) === "react:startTransition" ? [event.node] : []
+    })
   )
-  return false
-}
-
-const isHandledTransition = (ctx: ScanCtx, node: TsNode, seenAwait: boolean, comp: string): boolean =>
-  ctx.ts.isCallExpression(node) && handleTransitionCall(ctx, node, seenAwait, comp)
-
-const scanPostAwaitSetters = (ctx: ScanCtx, callback: TsNode, comp: string): void => {
-  const state = { seenAwait: false }
-  const walk = (node: TsNode): void => {
-    if (shouldSkipFn(ctx.ts, true, node, callback)) return
-    if (isHandledTransition(ctx, node, state.seenAwait, comp)) return
-    ctx.ts.forEachChild(node, walk)
-    if (ctx.ts.isAwaitExpression(node)) state.seenAwait = true
+  for (const origin of origins) {
+    const trail = events.filter((event) => event.transitionOrigin === origin)
+    const steps: TransitionStep[] = []
+    const bare: Call[] = []
+    let suspended = false
+    for (const event of trail) {
+      if (event.kind === "resume") {
+        suspended = true
+        steps.push("AwaitBoundary")
+      }
+      if (event.kind !== "call" || (event.target.kind !== "setter" && apiName(event.target) !== "host:optimistic")) continue
+      if (suspended && event.transitionScope !== undefined) steps.push("RewrapTransitionWrite")
+      else steps.push("SyncWrite")
+      if (suspended && event.transitionScope === undefined) bare.push(event)
+    }
+    const incomplete = unresolved(before, end.state)
+    if (incomplete !== undefined || capped) {
+      evidence.incomplete(SCOPE, origin, fiber.rt.component.name, incomplete ?? `Transition scheduling exceeded ${ASYNC_BOUND} or has a blocked continuation.`)
+    }
+    if (!suspended || steps.every((step) => step === "AwaitBoundary")) continue
+    const write = bare[0]?.node.getText() ?? "the update"
+    await evidence.project(
+      fiber.rt,
+      opts,
+      SCOPE,
+      origin,
+      end.state,
+      KERNEL,
+      "WritesInScope([" + steps.join(", ") + "], true)",
+      `The authored transition rewraps its reachable post-await setters over ${ASYNC_BOUND}.`,
+      (inputs) => ({
+        message: `State update ${write} loses its transition scope after an asynchronous continuation.`,
+        counterexample: withInputs(`Enter startTransition -> suspend -> resume outside the transition -> ${write} executes as an urgent update.`, inputs),
+        witness: ["Enter startTransition", "Resume outside transition scope", write],
+      })
+    )
   }
-  walk(callback)
 }
 
-const checkStartTransition = (ctx: ScanCtx, call: CallExpr): void => {
-  const arg = isCallWithArg(ctx.ts, call, (c) => isTransitionName(c, ctx.transitionNames))
-  if (arg !== undefined && isFnNode(ctx.ts, arg) && isAsyncNode(ctx.ts, arg)) scanPostAwaitSetters(ctx, arg, componentNameOf(ctx.ts, call))
-}
-
-const isUnstableDeferredExpr = (ts: TsModule, expr: TsExpression): boolean => {
-  const u = unwrapExpr(ts, expr)
-  if ([ts.isObjectLiteralExpression, ts.isArrayLiteralExpression, ts.isNewExpression].some((p) => p(u))) return true
-  return ts.isCallExpression(u) && !MEMO_CALLEE_RE.test(fastCalleeName(ts, u.expression))
-}
-
-const checkDeferredValue = (ctx: ScanCtx, call: CallExpr): void => {
-  const arg = isCallWithArg(ctx.ts, call, (c) => isNamedHook(c, "useDeferredValue"))
-  if (arg === undefined || !isUnstableDeferredExpr(ctx.ts, arg)) return
-  const comp = componentNameOf(ctx.ts, call)
-  ctx.findings.push(
-    mkFinding(
-      "react-deferred-value-unstable-input",
-      comp,
-      ctx.file,
-      lineOf(ctx.sf, call),
-      `useDeferredValue receives a fresh inline object, array, or call expression on every render in ${comp}.`,
-      `Because the reference changes on every render, React keeps re-rendering the deferred tree endlessly. Memoize the value with useMemo or pass a stable reference.`
-    )
-  )
-}
-
-const resolveActionTarget = (ctx: ScanCtx, arg: TsExpression): TsNode | undefined => {
-  const u = unwrapExpr(ctx.ts, arg)
-  if (isFnNode(ctx.ts, u)) return u
-  return ctx.ts.isIdentifier(u) ? ctx.topFns.get(u.text) : undefined
-}
-
-const isAsyncOrFetchTarget = (ts: TsModule, target: TsNode): boolean => [isAsyncNode, hasAwaitInSubtree, hasFetchInSubtree].some((p) => p(ts, target))
-
-const isUnhandledAsyncAction = (ts: TsModule, target: TsNode | undefined): boolean => target !== undefined && isAsyncOrFetchTarget(ts, target) && !hasErrorHandling(ts, target)
-
-const checkActionState = (ctx: ScanCtx, call: CallExpr): void => {
-  const arg = isCallWithArg(ctx.ts, call, (c) => isNamedHook(c, "useActionState"))
-  const target = arg !== undefined ? resolveActionTarget(ctx, arg) : undefined
-  if (!isUnhandledAsyncAction(ctx.ts, target)) return
-  const comp = componentNameOf(ctx.ts, call)
-  ctx.findings.push(
-    mkFinding(
-      "react-action-unhandled-failure",
-      comp,
-      ctx.file,
-      lineOf(ctx.sf, call),
-      `Async action passed to useActionState in ${comp} has no try/catch or .catch error path.`,
-      `If the request or awaited operation rejects, the action throws out of the form state transition instead of returning an error state.`
-    )
-  )
-}
-
-const isRouteTagName = (tag: string): boolean => tag !== "View" && !tag.endsWith(".View") && ROUTE_VIEW_RE.test(tag)
-const hasRouteTag = (ts: TsModule, n: TsNode): boolean => isJsxTagNode(ts, n) && isRouteTagName(n.tagName.getText())
-const hasRouteEntityChild = (ts: TsModule, node: TsNode): boolean => someSubtree(ts, node, false, (n) => hasRouteTag(ts, n) || isAttrNamed(ts, n, ENTITY_PROPS))
-const hasResetKeyAttr = (ts: TsModule, attrs: import("typescript").JsxAttributes): boolean => attrs.properties.some((p) => isAttrNamed(ts, p, RESET_PROPS))
-
-const isUnguardedRouteBoundary = (ctx: ScanCtx, node: import("typescript").JsxElement, tag: string): boolean => {
-  if (!isErrorBoundaryTag(tag) || hasResetKeyAttr(ctx.ts, node.openingElement.attributes)) return false
-  return ctx.hasRouteCue || hasRouteEntityChild(ctx.ts, node)
-}
-
-const checkErrorBoundaryJsx = (ctx: ScanCtx, node: import("typescript").JsxElement): void => {
-  const tag = node.openingElement.tagName.getText(ctx.sf)
-  if (!isUnguardedRouteBoundary(ctx, node, tag)) return
-  ctx.findings.push(
-    mkFinding(
-      "react-error-boundary-async-or-event",
-      tag,
-      ctx.file,
-      lineOf(ctx.sf, node),
-      `<${tag}> wraps a route or entity view without resetKeys or a key prop.`,
-      `When the user navigates to a different route or entity after an error, the boundary stays stuck showing the fallback UI.`
-    )
-  )
-}
-
-const isThrowStop = (ts: TsModule, node: TsNode, body: TsNode): boolean => node !== body && (isFnNode(ts, node) || isTryWithCatch(ts, node))
-
-const hasUncaughtThrow = (ts: TsModule, body: TsNode): boolean => {
-  let found = false
-  const step = (node: TsNode): void => {
-    if (isThrowStop(ts, node, body)) return
-    if (ts.isThrowStatement(node)) found = true
-    else ts.forEachChild(node, visit)
-  }
-  const visit = (node: TsNode): void => {
-    if (!found) step(node)
-  }
-  visit(body)
-  return found
-}
-
-const isEventJsxAttr = (ts: TsModule, attr: JsxAttr): boolean => ts.isIdentifier(attr.name) && EVENT_ATTR_RE.test(attr.name.text)
-const unwrapFnNode = (ts: TsModule, expr: TsExpression | undefined): FnLike | undefined => {
-  const u = expr !== undefined ? unwrapExpr(ts, expr) : undefined
-  return u !== undefined && isFnNode(ts, u) ? u : undefined
-}
-const eventHandlerFnOf = (ts: TsModule, attr: JsxAttr): FnLike | undefined => unwrapFnNode(ts, isEventJsxAttr(ts, attr) ? isExprAttr(ts, attr) : undefined)
-
-const checkEventAttrBoundaryThrow = (ctx: ScanCtx, attr: JsxAttr): void => {
-  const handler = ctx.hasErrorBoundary ? eventHandlerFnOf(ctx.ts, attr) : undefined
-  if (handler === undefined || !hasUncaughtThrow(ctx.ts, handler)) return
-  ctx.findings.push(
-    mkFinding(
-      "react-error-boundary-async-or-event",
-      componentNameOf(ctx.ts, attr),
-      ctx.file,
-      lineOf(ctx.sf, attr),
-      `Event handler "${attr.name.getText(ctx.sf)}" throws without local handling in a file using an ErrorBoundary.`,
-      `React ErrorBoundary components only catch render and lifecycle errors. Throws inside event handlers bypass the boundary.`
-    )
-  )
-}
-
-const isEffectHook = (callee: string): boolean => isNamedHook(callee, "useEffect") || isNamedHook(callee, "useLayoutEffect")
-
-const cleanupBodyOf = (ts: TsModule, stmt: TsNode): TsNode | undefined => unwrapFnNode(ts, ts.isReturnStatement(stmt) ? stmt.expression : undefined)?.body
-
-const checkReturnForThrowingCleanup = (ctx: ScanCtx, stmt: TsNode, callee: string): void => {
-  const body = cleanupBodyOf(ctx.ts, stmt)
-  if (body === undefined || !hasUncaughtThrow(ctx.ts, body)) return
-  ctx.findings.push(
-    mkFinding(
-      "react-effect-cleanup-throw",
-      componentNameOf(ctx.ts, stmt),
-      ctx.file,
-      lineOf(ctx.sf, stmt),
-      `Cleanup function returned from ${callee} throws synchronously without a try/catch guard.`,
-      `A throw inside an effect cleanup aborts the remaining cleanup list during unmount or re-execution, leaking sibling subscriptions.`
-    )
-  )
-}
-
-const asBlock = (ts: TsModule, body: TsNode | undefined): import("typescript").Block | undefined => (body !== undefined && ts.isBlock(body) ? body : undefined)
-const fnBlockBody = (ts: TsModule, n: TsNode | undefined): import("typescript").Block | undefined => asBlock(ts, n !== undefined && isFnNode(ts, n) ? n.body : undefined)
-const effectBlockOf = (ts: TsModule, arg: TsExpression | undefined): import("typescript").Block | undefined => fnBlockBody(ts, arg)
-
-const checkCleanupThrow = (ctx: ScanCtx, call: CallExpr): void => {
-  const callee = fastCalleeName(ctx.ts, call.expression)
-  const block = isEffectHook(callee) ? effectBlockOf(ctx.ts, call.arguments[0]) : undefined
-  if (block !== undefined) block.statements.forEach((stmt) => checkReturnForThrowingCleanup(ctx, stmt, callee))
-}
-
-const scanBoundaryCommentLine = (ctx: ScanCtx, line: string, idx: number): void => {
-  if (!COMMENT_BOUNDARY_RE.test(line)) return
-  ctx.findings.push(
-    mkFinding(
-      "react-error-boundary-async-or-event",
-      "<module>",
-      ctx.file,
-      idx + 1,
-      `Comment expects an ErrorBoundary to catch an async rejection or event handler throw.`,
-      `React ErrorBoundary only catches synchronous render and lifecycle errors. Handle async and event failures with try/catch or error state.`
-    )
-  )
-}
-
-const scanCallExpr = (ctx: ScanCtx, node: CallExpr): void => {
-  checkStartTransition(ctx, node)
-  checkDeferredValue(ctx, node)
-  checkActionState(ctx, node)
-  checkCleanupThrow(ctx, node)
-}
-
-const scanNode = (ctx: ScanCtx, node: TsNode): void => {
-  if (ctx.ts.isCallExpression(node)) scanCallExpr(ctx, node)
-  if (ctx.ts.isJsxElement(node)) checkErrorBoundaryJsx(ctx, node)
-  if (ctx.ts.isJsxAttribute(node)) checkEventAttrBoundaryThrow(ctx, node)
-  ctx.ts.forEachChild(node, (child) => scanNode(ctx, child))
-}
-
-const analyzeFile = (ts: TsModule, file: ReactTreeSourceFile, opts: ReactTreeDeepOptions, findings: ReactTreeDeepFinding[]): TsSourceFile | undefined => {
-  if (!CUE_RE.test(file.code)) return undefined
-  const sf = file.sourceFile ?? getCachedAst(ts, opts.astCache, file.path, file.code)
-  const ctx: ScanCtx = {
-    ts,
-    sf,
-    file: file.path,
-    transitionNames: collectTransitionBindings(ts, sf),
-    topFns: collectTopFunctions(ts, sf),
-    hasErrorBoundary: /\bErrorBoundary\b|\bcomponentDidCatch\b|\bgetDerivedStateFromError\b/.test(file.code),
-    hasRouteCue: /\buseParams\b|\buseSearchParams\b/.test(file.code),
-    findings,
-  }
-  file.code.split(/\r?\n/).forEach((line, idx) => scanBoundaryCommentLine(ctx, line, idx))
-  scanNode(ctx, sf)
-  return sf
-}
-
-const buildProvedClaims = (files: readonly ReactTreeSourceFile[], findings: readonly ReactTreeDeepFinding[], hasSymbolic: boolean): ReceiptClaim[] =>
-  findings.length > 0
-    ? []
-    : [
-        {
-          subject: `${files.length} file(s)`,
-          property: "React 19 transitions, Suspense actions, ErrorBoundary resets, and effect cleanup safety",
-          level: (hasSymbolic ? "smt-proved" : "static-ir-proved") satisfies ProofLevel,
-          detail: hasSymbolic
-            ? "Symbolic async startTransition branch CFG proved by Bayleaf + Z3 with no escaped setState."
-            : "No post-await scope loss, unstable deferred values, unhandled action errors, missing boundary reset keys, or cleanup throws found.",
-        },
-      ]
-
-const finishTransResult = (files: readonly ReactTreeSourceFile[], findings: ReactTreeDeepFinding[], receipts: EngineReceipt[], hasSymbolic: boolean): ReactTreeCheckResult => {
-  const proved = buildProvedClaims(files, findings, hasSymbolic)
-  return upgradeResultWithReceipts(findings, proved, receipts, hasSymbolic)
-}
-
-const emptyTransResult = (): ReactTreeCheckResult => ({ ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [] })
-
-const markMatchedTransSmt = (findings: readonly ReactTreeDeepFinding[], hasSymbolic: boolean): ReactTreeDeepFinding[] =>
-  hasSymbolic ? findings.map((f) => (f.code === "react-transition-post-await-scope-loss" ? { ...f, level: "smt-proved" as const } : f)) : [...findings]
-
-const collectTransFile = (
-  ts: TsModule,
-  f: ReactTreeSourceFile,
+type Delivery = Extract<RuntimeEvent, { kind: "action-result" }>["delivery"] | "FormAction" | "EventCallback"
+const checkDelivery = async (
+  fiber: Fiber,
+  node: Call["node"],
+  delivery: Delivery,
+  result: Value,
+  threw: boolean,
+  start: RunState,
+  end: Outcome<Value>,
+  evidence: DeepEvidence,
   opts: ReactTreeDeepOptions,
-  batch: SharedKernelBatch,
-  findings: ReactTreeDeepFinding[],
-  acc: TransBatchAcc
-): void => {
-  const sf = analyzeFile(ts, f, opts, findings)
-  if (sf !== undefined) enqueueTransitionObs(ts, sf, f.path, batch, acc)
+  capped: boolean
+) => {
+  const event = delivery === "EventCallback"
+  const code = event ? BOUNDARY : ACTION
+  const value = concrete(result)
+  const promise = value.kind === "promise" ? value : undefined
+  const settled = promise ? readSettlement(end.state, promise) : undefined
+  const failure = threw ? "SyncFailure" : (settled ? settled.kind === "rejected" : promise?.rejected) ? "AsyncFailure" : "Completed"
+  const gap = unresolved(start, end.state)
+  const uncertain = !threw && ((!event && value.kind === "atom" && (value.type === "unknown" || value.intrinsic === "external-promise")) || (promise?.pending && !settled))
+  if (gap || capped || uncertain) {
+    evidence.incomplete(code, node, fiber.rt.component.name, gap ?? "The callback's final completion was not resolved.")
+    if (failure === "Completed" || gap) return
+  }
+  const reason = describeValue(settled?.value ?? promise?.result ?? value)
+  const standalone = delivery === "StandaloneTransition"
+  await evidence.project(
+    fiber.rt,
+    opts,
+    code,
+    node,
+    end.state,
+    KERNEL,
+    "ReportFailure(" + delivery + ", " + failure + ", " + handlerStack(fiber.boundaries) + ") != Bubble",
+    event ? "No unhandled event failure escapes the explored continuations." : "The action completes or a render boundary handles its failure at the owner.",
+    (inputs) => ({
+      message: event
+        ? "An event handler fails outside the enclosing React error boundary's render and lifecycle phases."
+        : standalone
+          ? "The standalone startTransition callback fails outside a render error boundary."
+          : "A mounted React Action fails with no enclosing error boundary at its owner.",
+      counterexample: withInputs(
+        (event ? "Dispatch the event" : standalone ? "Call startTransition" : "Invoke the Action") +
+          " -> " +
+          (threw ? "throws " : "rejects with ") +
+          reason +
+          " -> " +
+          (standalone ? "React reports the failure to the host." : "No render boundary handles the failure."),
+        inputs
+      ),
+    })
+  )
 }
 
-const finalizeTrans = (files: readonly ReactTreeSourceFile[], acc: TransBatchAcc, findings: ReactTreeDeepFinding[], batch: SharedKernelBatch): ReactTreeCheckResult => {
-  const res = batch.resultOf("react/TransitionsSuspense")
-  const hasSymbolic = acc.hasSymbolic && isKernelResActive(res)
-  if (res !== undefined) applyBatchedTransFindings(failedMemberSet(res), acc, findings, res.counterexample)
-  return finishTransResult(files, hasSymbolic ? markMatchedTransSmt(findings, true) : findings, receiptOf(res), hasSymbolic)
-}
-
-/** Collect transition/Suspense obligations across matched files into a shared `TransitionsSuspense` kernel batch. */
-export const prepareTransitionsSuspense = async (
-  files: readonly ReactTreeSourceFile[],
+const checkActionFailure = async (
+  path: TreePath,
+  fiber: Fiber,
+  start: RunState,
+  end: Outcome<Value>,
+  evidence: DeepEvidence,
   opts: ReactTreeDeepOptions,
-  batch: SharedKernelBatch
-): Promise<() => ReactTreeCheckResult> => {
-  if (!files.some((f) => CUE_RE.test(f.code))) return emptyTransResult
-  const ts = await loadTypeScript()
-  if (ts === undefined) return emptyTransResult
-  const findings: ReactTreeDeepFinding[] = []
-  const acc: TransBatchAcc = { meta: new Map(), matched: new Set(), hasSymbolic: false }
-  files.forEach((f) => collectTransFile(ts, f, opts, batch, findings, acc))
-  return () => finalizeTrans(files, acc, findings, batch)
+  capped: boolean
+): Promise<void> => {
+  for (const result of outcomeEvents(end, start)) {
+    if (result.kind !== "action-result") continue
+    const owner = result.owner === undefined ? fiber : path.fibers.find((f) => f.id === result.owner)
+    if (!owner) {
+      evidence.incomplete(ACTION, result.node, fiber.rt.component.name, "Cannot resolve the hook's mounted owner.")
+      continue
+    }
+    await checkDelivery(owner, result.node, result.delivery, result.value, result.threw, start, end, evidence, opts, capped)
+  }
 }
 
-/** Verify React 19 transitions, deferred values, action error handling, error boundaries, and effect cleanup safety. */
-export const verifyTransitionsSuspense = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> => {
-  const batch = createSharedKernelBatch()
-  const finish = await prepareTransitionsSuspense(files, opts, batch)
-  await batch.flush(opts)
-  return finish()
+const checkMountedActions = async (path: TreePath, evidence: DeepEvidence, opts: ReactTreeDeepOptions): Promise<void> => {
+  for (const mounted of mountTree(path)) {
+    if (mounted.kind !== "done") continue
+    const state = mounted.state
+    const setupEntry = mounted.value.stages.find((stage) => calls(stage.events).some((call) => apiName(call.target) === "react:startTransition"))
+    if (setupEntry !== undefined) {
+      const result = done(state, literal(undefined))[0]!
+      const explored = exploreAsync(result, path.state, opts.signal)
+      for (const end of explored.outcomes) {
+        await checkScope(setupEntry.fiber, path.state, end, evidence, opts, explored.incomplete)
+        await checkActionFailure(path, setupEntry.fiber, path.state, end, evidence, opts, explored.incomplete)
+      }
+    }
+    for (const host of path.hosts) {
+      if (host.hidden) continue
+      for (const [attr, handler] of host.node.props) {
+        if ((!registeredEvent(host.node, attr) && attr !== "action" && attr !== "formAction") || !isCallable(handler)) continue
+        const owner = { ...host.fiber, boundaries: host.boundaries }
+        const form = attr === "action" || attr === "formAction"
+        const dispatch = apiName(handler) === "host:action"
+        const direct = form
+          ? invoke(host.fiber.rt, { ...fork(state), phase: "callback" }, host.fiber.rt.global, host.node.node, handler, [
+              atom(`form:${loc(host.node.node)}`, "submitted form", "input"),
+            ])
+          : withHostEvent(host, attr, handler, state)
+        for (const origin of direct) {
+          const explored = exploreAsync(origin, state, opts.signal)
+          for (const end of explored.outcomes) {
+            await checkScope(host.fiber, state, end, evidence, opts, explored.incomplete)
+            await checkActionFailure(path, owner, state, end, evidence, opts, explored.incomplete)
+            if (!dispatch && (form || owner.boundaries.includes("host:ErrorBoundary")) && origin.kind !== "await") {
+              await checkDelivery(
+                owner,
+                host.node.node,
+                form ? "FormAction" : "EventCallback",
+                origin.value,
+                origin.kind === "throw",
+                state,
+                end,
+                evidence,
+                opts,
+                explored.incomplete
+              )
+            }
+          }
+        }
+      }
+    }
+  }
 }
+
+export const verifyTransitionsSuspense = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+  runTreePass(files, opts, "concurrent", [DEFER, ACTION, SCOPE, BOUNDARY], async (source, evidence) => {
+    for (const path of source.paths) {
+      for (const fiber of path.fibers) await evaluateDeferred(fiber, evidence, opts)
+      if (!(path.server && opts.renderEnvironment === "server")) await checkMountedActions(path, evidence, opts)
+    }
+  })

@@ -327,7 +327,8 @@ export const findConcreteMachineCounterexample = (hir: HirModule): HumanMachineC
   })
 }
 
-const SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
+const SOLVER_NOISE_RE =
+  /DafnyDt!|DafnySeq!|poly!|\bv_\d+__|\bdecr_\d+__\d+\b|\bres_\d+__\d+\b|\bstep_\d+_[ga]_\d+\b|\bsp(?:_|Sv_|K_|Filter_|Reduce_|Find_|FindIndexFrom_|FlatMap_|TryRet_|Vac_|Do_|Nc_)\w*|\bcall_arg_\w+|\b[wq]_\d+!|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
 
 /** Strip raw Z3/Boogie internal tokens from a solver counterexample so CLI output stays legible. */
 export const sanitizeSolverCounterexample = (raw: string | undefined): string | undefined => {

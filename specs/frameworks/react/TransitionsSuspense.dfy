@@ -262,4 +262,97 @@ module ReactTransitionsSuspense {
     ensures RouteRenderOutcome(RenderThrew(errId), ancestors).Uncaught? <==> |ancestors| == 0
   {
   }
+
+  // A promise's JS settlement and React's observed .status are distinct.
+  // A previously untracked native promise can suspend even if fulfilled.
+  datatype UseEvent = WaitForThenable | UseRejection | UseValue
+  datatype Handler = PendingBoundary(id: nat) | RejectionBoundary(id: nat)
+  datatype Destination = RenderChild | RenderPlaceholder(atId: nat) | RenderFailure(atId: nat) | Bubble
+
+  function Dispatch(event: UseEvent, stack: seq<Handler>): Destination
+    decreases |stack|
+  {
+    if event == UseValue then RenderChild
+    else if |stack| == 0 then Bubble
+    else if event == WaitForThenable && stack[0].PendingBoundary? then RenderPlaceholder(stack[0].id)
+    else if event == UseRejection && stack[0].RejectionBoundary? then RenderFailure(stack[0].id)
+    else Dispatch(event, stack[1..])
+  }
+
+  predicate Covered(event: UseEvent, outcomes: seq<UseEvent>, stack: seq<Handler>)
+  {
+    event !in outcomes || Dispatch(event, stack) != Bubble
+  }
+
+  lemma OtherBoundaryDoesNotCatch(event: UseEvent, h: Handler, rest: seq<Handler>)
+    requires (event == WaitForThenable && h.RejectionBoundary?) ||
+             (event == UseRejection && h.PendingBoundary?)
+    ensures Dispatch(event, [h] + rest) == Dispatch(event, rest)
+  {
+  }
+
+  // React tracks a thenable by its ordinal slot, even across distinct
+  // expressions in conditional branches. A fresh input at that slot can
+  // be discarded by the retry, which is an identity fault, not divergence.
+  datatype Retry = SameThenable | ReplacedThenable(first: nat, second: nat) | MissingSlot
+  function RetrySlot(prev: seq<nat>, next: seq<nat>, slot: nat): Retry
+  {
+    if slot >= |prev| || slot >= |next| then MissingSlot
+    else if prev[slot] == next[slot] then SameThenable
+    else ReplacedThenable(prev[slot], next[slot])
+  }
+
+  lemma ReuseBySlot(prev: seq<nat>, next: seq<nat>, slot: nat)
+    requires slot < |prev| && slot < |next|
+    ensures (RetrySlot(prev,next,slot) == SameThenable) <==> prev[slot] == next[slot]
+  {
+  }
+
+  // A write after suspension needs a new synchronous transition scope.
+  predicate WritesInScope(steps: seq<AsyncStep>, active: bool)
+    decreases |steps|
+  {
+    |steps| == 0 ||
+      ((steps[0] == AwaitBoundary || StepPriority(active, steps[0]) == Transition) &&
+       WritesInScope(steps[1..], StepScope(active, steps[0])))
+  }
+
+  lemma RejectLostScope(prefix: seq<AsyncStep>, suffix: seq<AsyncStep>, active: bool)
+    ensures !WritesInScope(prefix + [AwaitBoundary, SyncWrite] + suffix, active)
+    decreases |prefix|
+  {
+    var steps := prefix + [AwaitBoundary, SyncWrite] + suffix;
+    if |prefix| == 0 {
+      assert steps[0] == AwaitBoundary;
+      assert StepScope(active, steps[0]) == false;
+      var later := steps[1..];
+      assert |later| > 0 && later[0] == SyncWrite;
+      assert StepPriority(false, later[0]) == Urgent;
+      assert !WritesInScope(later, false);
+    } else {
+      assert steps[0] == prefix[0];
+      assert steps[1..] == prefix[1..] + [AwaitBoundary, SyncWrite] + suffix;
+      RejectLostScope(prefix[1..], suffix, StepScope(active, prefix[0]));
+      assert !WritesInScope(steps[1..], StepScope(active, steps[0]));
+    }
+  }
+
+  // Only failures rethrown during a render use a render error boundary.
+  datatype Delivery = ActionHook | TransitionHook | StandaloneTransition | FormAction | EventCallback
+  datatype Completion = Completed | SyncFailure | AsyncFailure
+
+  function ReportFailure(route: Delivery, outcome: Completion, stack: seq<Handler>): Destination
+  {
+    if outcome == Completed then RenderChild
+    else if route == EventCallback || route == StandaloneTransition then Bubble
+    else Dispatch(UseRejection, stack)
+  }
+
+  lemma RenderOnly(stack: seq<Handler>, failure: Completion)
+    requires failure != Completed
+    ensures ReportFailure(EventCallback, failure, stack) == Bubble
+    ensures ReportFailure(StandaloneTransition, failure, stack) == Bubble
+    ensures ReportFailure(TransitionHook, failure, stack) == Dispatch(UseRejection, stack)
+  {
+  }
 }

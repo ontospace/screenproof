@@ -21,8 +21,8 @@ const SOLID_RULES: readonly FrameworkRuleSpec[] = [
     pack: "solid",
     category: "correctness",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "bayleaf"],
+    proofLevel: "model-checked",
+    needs: ["ast"],
     title: "createEffect forms an unguarded signal read/write cycle",
     remediation: "Wrap non-tracking reads in untrack() or add a converging guard before calling the signal setter inside createEffect.",
   },
@@ -74,8 +74,11 @@ const verifySolid = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
   const obligations = await collectObligations(ctx, ts)
-  const report = await verifySolidObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
-  const coveredRuleIds = new Set<string>(obligations.map((ob) => ob.ruleId))
+  const report = await verifySolidObligationsWithBayleaf(
+    obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),
+    { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
+  )
+  const coveredRuleIds = new Set<string>(report.obligations.map(({ obligation }) => obligation.ruleId))
   return { findings: report.findings, proved: report.proved, coveredRuleIds, trustBoundary: [] }
 }
 

@@ -1,6 +1,7 @@
 "use server"
 
 /**
+ * @screenproof-persistence
  * Next.js Server Action missing auth guard (`nextjs/server-action-auth`):
  * Server Actions are public HTTP endpoints; any caller can invoke
  * `refundInvoice` without verifying a session first.

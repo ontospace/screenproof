@@ -1,239 +1,101 @@
-// Auto-extracts FocusGraph models from dialog/modal/tabIndex/Escape cues in TSX ASTs.
 import type { FocusEdge, FocusGraph, FocusNode } from "../check/focus/types"
-import { lineOf, loadTypeScript, parseSourceFile, type TsModule } from "../verify/ast-utils"
-import { findEnclosingFunction } from "./ast-helpers"
+import type { FocusLifecycleModel } from "../check/focus/lifecycle"
+import { computeDigest } from "../receipt"
+import { loadTypeScript, type TsModule } from "../verify/ast-utils"
+import { getOrCreateDataflowProgram, type DataflowFile } from "../verify/ts-dataflow"
+import { exploreFocus } from "./focus/explore"
+import { focusEntries } from "./focus/roots"
 
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
-type TsJsxAttrs = import("typescript").JsxAttributes
-
-/** Extracted `FocusGraph` paired with source metadata. */
+/** Source location and finite focus graph for one dialog site in one render entry. */
 export interface ExtractedFocusGraph {
   readonly name: string
   readonly file: string
   readonly line: number
+  readonly column: number
   readonly graph: FocusGraph
 }
 
-/** Input options for AST-based focus graph extraction. */
 export interface ExtractFocusOptions {
   readonly filePath: string
   readonly source?: string
-  readonly sourceFile?: TsSourceFile
+  readonly sourceFile?: import("typescript").SourceFile
   readonly ts?: TsModule
+  readonly projectFiles?: readonly DataflowFile[]
+  readonly maxStates?: number
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
-const MODAL_TAG_NAMES = new Set(["dialog", "Modal", "Dialog", "AlertDialog", "Drawer", "Sheet"])
-const FOCUSABLE_TAGS = new Set(["button", "input", "select", "textarea", "summary", "Button", "Input", "Select", "Textarea"])
-const CLOSE_LABEL_RE = /\b(close|cancel|dismiss|done)\b/i
-
-const getAttr = (ts: TsModule, attrs: TsJsxAttrs, name: string): import("typescript").JsxAttribute | undefined => {
-  for (const prop of attrs.properties) {
-    if (ts.isJsxAttribute(prop) && ts.isIdentifier(prop.name) && prop.name.text === name) return prop
-  }
-  return undefined
+export interface ExtractProjectFocusOptions {
+  readonly files: readonly DataflowFile[]
+  readonly selectedFiles: ReadonlySet<string>
+  readonly ts: TsModule
+  readonly maxStates?: number
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
 }
 
-const getAttrString = (ts: TsModule, attrs: TsJsxAttrs, name: string): string | undefined => {
-  const attr = getAttr(ts, attrs, name)
-  if (attr === undefined || attr.initializer === undefined) return undefined
-  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text
-  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression !== undefined) {
-    const e = attr.initializer.expression
-    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text
-  }
-  return undefined
+const graphFrom = (model: FocusLifecycleModel): FocusGraph => {
+  const name = (id: number): string => `focus-state:${id}`
+  const initial = model.initial.find((step) => step.to !== undefined)?.to
+  const nodes: FocusNode[] = model.states.map((state) => ({ id: name(state.id), kind: "control" }))
+  const edges: FocusEdge[] = model.steps.flatMap((step): FocusEdge[] => {
+    if (step.to === undefined) return []
+    const kind =
+      step.action === "tab" || step.action === "shift-tab" || step.action === "escape"
+        ? step.action
+        : step.action === "request-close" || step.action === "activate"
+          ? "close"
+          : "programmatic"
+    return [{ from: name(step.from), to: name(step.to), kind }]
+  })
+  return { initialFocusId: initial === undefined ? "" : name(initial), nodes, edges, lifecycle: model }
 }
 
-const getAttrBoolOrTrue = (ts: TsModule, attrs: TsJsxAttrs, name: string): boolean => {
-  const attr = getAttr(ts, attrs, name)
-  if (attr === undefined) return false
-  if (attr.initializer === undefined) return true
-  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text === "true"
-  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression !== undefined) {
-    return attr.initializer.expression.kind === ts.SyntaxKind.TrueKeyword
-  }
-  return false
-}
-
-const getTabIndex = (ts: TsModule, attrs: TsJsxAttrs): number | undefined => {
-  const attr = getAttr(ts, attrs, "tabIndex")
-  if (attr === undefined || attr.initializer === undefined) return undefined
-  if (ts.isStringLiteral(attr.initializer)) {
-    const n = Number(attr.initializer.text)
-    return Number.isFinite(n) ? n : undefined
-  }
-  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression !== undefined) {
-    const e = attr.initializer.expression
-    if (ts.isNumericLiteral(e)) return Number(e.text)
-    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(e.operand)) {
-      return -Number(e.operand.text)
+export const extractProjectFocusGraphs = (options: ExtractProjectFocusOptions): readonly ExtractedFocusGraph[] => {
+  const { ts, files } = options
+  if (options.selectedFiles.size === 0) return []
+  const program = getOrCreateDataflowProgram(ts, files)
+  const fileNames = new Map(
+    files.flatMap((file) => {
+      const source = program.getSourceFile(file.path)
+      return source ? [[source.fileName, file.path] as const] : []
+    })
+  )
+  const selected = new Set([...fileNames].filter(([, path]) => options.selectedFiles.has(path)).map(([name]) => name))
+  const sourceFiles = [...fileNames.keys()].flatMap((name) => {
+    const file = program.getSourceFile(name)
+    return file ? [file] : []
+  })
+  const entries = focusEntries(program, sourceFiles, selected)
+  if (entries.length === 0) return []
+  const sourceDigest = computeDigest(JSON.stringify([...files].sort((a, b) => a.path.localeCompare(b.path))))
+  const maxStates = options.maxStates === undefined ? 1024 : Number.isSafeInteger(options.maxStates) && options.maxStates >= 0 ? options.maxStates : 0
+  const timeoutMs = options.timeoutMs ?? 5_000
+  const deadline = Date.now() + timeoutMs
+  const result: ExtractedFocusGraph[] = []
+  for (const entry of entries) {
+    const lowered = exploreFocus(entry.renderers, { maxStates, deadline, signal: options.signal })
+    const sites = new Map(lowered.sites)
+    if ([...lowered.initial, ...lowered.steps].some((step) => step.reason !== undefined)) {
+      // A failed render can obscure a candidate's reachability. Preserve that incomplete obligation.
+      for (const [id, site] of entry.sites) if (!sites.has(id)) sites.set(id, site)
+    }
+    for (const site of sites.values()) {
+      const file = fileNames.get(`/${site.file}`) ?? site.file
+      if (!options.selectedFiles.has(file) && !selected.has(entry.at.getSourceFile().fileName)) continue
+      const model: FocusLifecycleModel = { site: site.id, sourceDigest, maxStates, timeoutMs, initial: lowered.initial, states: lowered.states, steps: lowered.steps }
+      result.push({ name: `${file}:${site.line}:${site.column}`, file, line: site.line, column: site.column, graph: graphFrom(model) })
     }
   }
-  return undefined
+  return result
 }
 
-const isModalElement = (ts: TsModule, tag: string, attrs: TsJsxAttrs): boolean => {
-  if (MODAL_TAG_NAMES.has(tag)) return true
-  const role = getAttrString(ts, attrs, "role")
-  if (role === "dialog" || role === "alertdialog") return true
-  if (getAttrBoolOrTrue(ts, attrs, "aria-modal")) return true
-  return false
-}
-
-const containsEscapeCheck = (node: TsNode): boolean => {
-  const text = node.getText()
-  return /["']Escape["']|["']Esc["']|keyCode\s*===?\s*27/i.test(text)
-}
-
-const containsFocusRestore = (node: TsNode): boolean => {
-  const text = node.getText()
-  return /\.focus\s*\(|returnFocus|finalFocusRef|returnTarget|restoreFocus/i.test(text)
-}
-
-const collectJsxText = (ts: TsModule, node: TsNode): string => {
-  if (ts.isJsxText(node)) return node.text
-  let acc = ""
-  ts.forEachChild(node, (c) => {
-    acc += collectJsxText(ts, c)
-  })
-  return acc
-}
-
-interface ChildControl {
-  readonly id: string
-  readonly line: number
-  readonly autoFocus: boolean
-  readonly isCloseControl: boolean
-  readonly focusable: boolean
-}
-
-/** Extract `FocusGraph` models from `<dialog>`, `role="dialog"`, `aria-modal="true"`, and modal components in TSX AST. */
+/** Lower JSX rendered by the selected source and its local component dependencies. */
 export const extractFocusGraphs = async (options: ExtractFocusOptions): Promise<readonly ExtractedFocusGraph[]> => {
   const ts = await loadTypeScript(options.ts)
-  if (ts === undefined) return []
-  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
-  if (sf === undefined) return []
-
-  const results: ExtractedFocusGraph[] = []
-  let modalIdx = 0
-
-  const analyzeModal = (modalNode: TsNode, tag: string, attrs: TsJsxAttrs, bodyChildren: readonly TsNode[]): void => {
-    modalIdx += 1
-    const line = lineOf(sf, modalNode.getStart(sf))
-    const rawId = getAttrString(ts, attrs, "id") ?? getAttrString(ts, attrs, "aria-label") ?? `${tag}_${modalIdx}`
-    const modalId = `modal:${rawId.replaceAll(/[^A-Za-z0-9_-]+/g, "_")}`
-    const openerId = `trigger:${modalId}`
-    const isNativeDialog = tag === "dialog"
-    const scope = findEnclosingFunction(ts, modalNode, sf)
-
-    let hasEscapeHandler =
-      getAttr(ts, attrs, "onCancel") !== undefined ||
-      getAttr(ts, attrs, "onClose") !== undefined ||
-      getAttr(ts, attrs, "onEscapeKeyDown") !== undefined ||
-      getAttr(ts, attrs, "onOpenChange") !== undefined ||
-      isNativeDialog
-    const onKeyDown = getAttr(ts, attrs, "onKeyDown")
-    if (onKeyDown !== undefined && containsEscapeCheck(onKeyDown)) hasEscapeHandler = true
-    if (!hasEscapeHandler && containsEscapeCheck(scope)) hasEscapeHandler = true
-
-    const hasExplicitReturn =
-      getAttr(ts, attrs, "finalFocusRef") !== undefined ||
-      getAttr(ts, attrs, "returnFocus") !== undefined ||
-      getAttr(ts, attrs, "returnTarget") !== undefined ||
-      containsFocusRestore(scope)
-    const hasReturnTarget = hasExplicitReturn || isNativeDialog
-
-    const controls: ChildControl[] = []
-    let ctrlIdx = 0
-    const walkBody = (n: TsNode): void => {
-      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
-        const cTag = n.tagName.getText()
-        const cAttrs = n.attributes
-        const tabIdx = getTabIndex(ts, cAttrs)
-        const isAnchor = cTag === "a" && getAttr(ts, cAttrs, "href") !== undefined
-        const isFocusable = FOCUSABLE_TAGS.has(cTag) || isAnchor || (tabIdx !== undefined && tabIdx >= 0)
-        if (isFocusable) {
-          ctrlIdx += 1
-          const ariaLabel = getAttrString(ts, cAttrs, "aria-label") ?? ""
-          const txt = ts.isJsxOpeningElement(n) && ts.isJsxElement(n.parent) ? collectJsxText(ts, n.parent) : ""
-          const onClickAttr = getAttr(ts, cAttrs, "onClick")
-          const onClickText = onClickAttr !== undefined ? onClickAttr.getText() : ""
-          const isClose = CLOSE_LABEL_RE.test(ariaLabel) || CLOSE_LABEL_RE.test(txt) || /close|dismiss|cancel/i.test(onClickText)
-          const label = getAttrString(ts, cAttrs, "id") ?? (ariaLabel.length > 0 ? ariaLabel : `${cTag}_${ctrlIdx}`)
-          controls.push({
-            id: `${modalId}:${label.replaceAll(/[^A-Za-z0-9_-]+/g, "_")}`,
-            line: lineOf(sf, n.getStart(sf)),
-            autoFocus: getAttrBoolOrTrue(ts, cAttrs, "autoFocus"),
-            isCloseControl: isClose,
-            focusable: tabIdx === undefined || tabIdx >= 0,
-          })
-        }
-      }
-      ts.forEachChild(n, walkBody)
-    }
-    for (const child of bodyChildren) walkBody(child)
-
-    const hasCloseControl = controls.some((c) => c.isCloseControl)
-    const nodes: FocusNode[] = [
-      { id: openerId, kind: "control", focusable: true },
-      {
-        id: modalId,
-        kind: "dialog",
-        focusable: false,
-        triggerId: openerId,
-        ...(hasReturnTarget ? { returnTarget: openerId } : {}),
-      },
-      ...controls.map((c): FocusNode => ({
-        id: c.id,
-        kind: "control",
-        parent: modalId,
-        scope: modalId,
-        focusable: c.focusable,
-      })),
-    ]
-
-    const edges: FocusEdge[] = []
-    const firstFocusable = controls.find((c) => c.autoFocus && c.focusable) ?? controls.find((c) => c.focusable)
-    if (firstFocusable !== undefined) {
-      edges.push({ from: openerId, to: firstFocusable.id, kind: "open" })
-      const focusables = controls.filter((c) => c.focusable)
-      if (focusables.length > 0) {
-        for (let i = 0; i < focusables.length; i += 1) {
-          const cur = focusables[i]!
-          const next = focusables[(i + 1) % focusables.length]!
-          if (focusables.length > 1) edges.push({ from: cur.id, to: next.id, kind: "tab" })
-          if (hasEscapeHandler) edges.push({ from: cur.id, to: openerId, kind: "escape" })
-          if (cur.isCloseControl && hasCloseControl) edges.push({ from: cur.id, to: openerId, kind: "close" })
-        }
-      }
-    }
-
-    const graph: FocusGraph = {
-      initialFocusId: openerId,
-      nodes,
-      edges,
-    }
-    results.push({ name: `${options.filePath}:${line} (${rawId})`, file: options.filePath, line, graph })
-  }
-
-  const visit = (node: TsNode): void => {
-    if (ts.isJsxElement(node)) {
-      const tag = node.openingElement.tagName.getText()
-      if (isModalElement(ts, tag, node.openingElement.attributes)) {
-        analyzeModal(node, tag, node.openingElement.attributes, node.children)
-        return
-      }
-    }
-    if (ts.isJsxSelfClosingElement(node)) {
-      const tag = node.tagName.getText()
-      if (isModalElement(ts, tag, node.attributes)) {
-        analyzeModal(node, tag, node.attributes, [])
-        return
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(sf)
-  return results
+  const code = options.sourceFile?.text ?? options.source
+  if (!ts || code === undefined) return []
+  const files = [...(options.projectFiles ?? []).filter(({ path }) => path !== options.filePath), { path: options.filePath, code }]
+  return extractProjectFocusGraphs({ ...options, ts, files, selectedFiles: new Set([options.filePath]) })
 }

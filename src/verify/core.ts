@@ -1,7 +1,9 @@
 // Core verification facade wiring lazy EngineProviders, shared TS AST cache, and zero-lsc proveUiMachineSource.
 import type { EngineProviders } from "../kernel/runner"
+import { createPluginAstSync } from "../plugins/ast"
 import type { EngineReceipt, ProofLevel } from "../receipt"
-import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend } from "./bayleaf"
+import type { SharedAstCache, TsModule } from "./ast-utils"
+import { getBayleafVersion, proveDafnyWithBayleaf, type BayleafBackend, type BayleafMemberOutcome } from "./bayleaf"
 import { createVcCache, type VcCache } from "./cache"
 import { findConcreteMachineCounterexample, sanitizeSolverCounterexample } from "./counterexample-human"
 import { emitDafnyFromHir } from "./emitter"
@@ -12,6 +14,8 @@ import { checkDafnyVacuity } from "./vacuity"
 export interface VerifyProvidersOptions {
   readonly cache?: VcCache
   readonly cacheDir?: string
+  readonly astCache?: SharedAstCache
+  readonly ts?: TsModule
   readonly z3Path?: string
   readonly bayleafPath?: string
   readonly bayleafBackend?: BayleafBackend
@@ -28,8 +32,12 @@ export const createVerifyProviders = (opts: VerifyProvidersOptions = {}): Engine
     }
     return cachedVersionTag
   }
+  const tsMod = opts.ts
   return {
     solverVersionTag: "lazy",
+    ...(opts.signal ? { signal: opts.signal } : {}),
+    ...(opts.astCache !== undefined ? { astCache: opts.astCache } : {}),
+    ...(tsMod !== undefined ? { ts: tsMod, parseAst: (rel: string, source: string) => createPluginAstSync(tsMod, rel, source, undefined, opts.astCache) } : {}),
     smtCheck: async (smt2, smtOpts) => {
       const res = await runZ3Smt2(smt2, {
         logic: smtOpts.logic,
@@ -91,6 +99,14 @@ export interface ProveUiMachineResult {
   readonly unsupported: readonly string[]
 }
 
+const SAFE_INT_LEMMA_RE = /(?:^|\.)UiMachine(?:Init|Update)SafeIntegers(?:$|\.)/
+const SAFE_INT_BOUND_MSG = "Safe-integer representation bound exceeded; invariant not refuted."
+
+const isSafeIntOnlyFailure = (members: readonly BayleafMemberOutcome[]): boolean => {
+  const failed = members.filter((m) => m.outcome === "Errors")
+  return failed.length > 0 && members.every((m) => m.outcome === "Correct" || (m.outcome === "Errors" && SAFE_INT_LEMMA_RE.test(m.name)))
+}
+
 /**
  * Prove a flat-export UI machine directly from TypeScript source with ZERO `lsc` dependency:
  * TypeScript AST -> SSA-HIR -> Dafny `.dfy` -> vacuity check -> Bayleaf proof + receipt.
@@ -123,6 +139,21 @@ export const proveUiMachineSource = async (source: string, opts: ProveUiMachineO
   }
   const emitted = emitDafnyFromHir(hir, { emitPreservationLemmas: true, emitLawLemmas: true })
   if (!emitted.ok) {
+    // Failure to encode all JavaScript inputs in Dafny leaves the universal
+    // claim open. A concrete reachable violation of the source HIR is still
+    // decisive. Absence of a witness in this search proves nothing.
+    const witness = opts.signal?.aborted ? undefined : findConcreteMachineCounterexample(hir)
+    if (witness)
+      return {
+        ok: false,
+        status: "refuted",
+        level: "bounded-model-checked",
+        hir,
+        dfy: emitted.dfy,
+        reason: witness.summary,
+        counterexample: witness.trace,
+        unsupported: emitted.unsupported,
+      }
     return {
       ok: false,
       status: "unsupported",
@@ -171,6 +202,19 @@ export const proveUiMachineSource = async (source: string, opts: ProveUiMachineO
   }
   const mappedStatus = proof.status === "sat" ? "refuted" : proof.status === "timeout" ? "timeout" : proof.status === "unavailable" ? "unavailable" : "unknown"
   const humanCe = mappedStatus === "refuted" ? findConcreteMachineCounterexample(hir) : undefined
+  if (mappedStatus === "refuted" && humanCe === undefined && isSafeIntOnlyFailure(proof.members)) {
+    return {
+      ok: false,
+      status: "unsupported",
+      level: "unverified",
+      hir,
+      dfy: emitted.dfy,
+      reason: SAFE_INT_BOUND_MSG,
+      ...(proof.backendUsed !== undefined ? { backendUsed: proof.backendUsed } : {}),
+      cached: proof.cached ?? false,
+      unsupported: [SAFE_INT_BOUND_MSG],
+    }
+  }
   const fallbackCe = sanitizeSolverCounterexample(proof.counterexample)
   const cleanReason =
     humanCe !== undefined

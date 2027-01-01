@@ -1,11 +1,17 @@
+import { liveAnalysis } from "../extract/aria-live"
+import { visualOrderAnalysis, appliesToVisualOrder } from "./visual-order-analysis"
+import { sourceHandler } from "../kernel/analysis"
+import { appliesToReflow, reflowAnalysis } from "./reflow-analysis"
 // Built-in a11yStrictPlugin pack (category policy, preset a11yStrict) covering P8b, P12, P13a, P14, P15, P16b, P18a, P18c.
-import { verifyAriaLiveTrace, type AriaLiveEvent } from "../check/aria-live/index"
-import { checkContrast, checkCvdNonDependence, type ColorInput, type CvdStatePair } from "../check/color/index"
-import { checkFocusNotObscured, checkRtlMirror, checkVisualFocusOrder, type FocusNotObscuredSpec, type RtlMirrorPair, type VisualOrderItem } from "../check/layout/index"
-import { analyzeMotionFlash, type MotionAnimationSpec } from "../check/motion/index"
+import type { AriaLivePolicy, AriaLiveAutomaton, AriaLiveEvent } from "../check/aria-live/index"
+import { type ColorInput, type CvdStatePair } from "../check/color/index"
+import { type FocusNotObscuredSpec, type RtlMirrorPair, type VisualOrderItem } from "../check/layout/index"
+import type { MotionAnimationSpec } from "../check/motion/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCssFile, isTsxFile, makeDiag, readMatchingJson, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { hasAnyFile, isCssFile, isTsxFile, makeDiag, readMatchingJson } from "./shared"
+
+import { appliesToCss, appliesToCssGeometry, cssSourceAnalysis } from "./style-analysis"
 
 const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   id: "a11y/text-expansion",
@@ -13,24 +19,16 @@ const textExpansionRule = defineRule<{ readonly expansionFactor?: number }>({
   category: "policy",
   preset: "a11yStrict",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
-  trustBoundary: "static CSS fixed-width clipping heuristics",
-  needs: [],
+  proofLevel: "interval-proved",
+  trustBoundary: "Inline text advances and line breaks over the configured expansion and viewport ranges.",
+  needs: ["interval"],
   optionsSchema: {
     type: "object",
     properties: { expansionFactor: { type: "number", min: 1.0, max: 2.5 } },
     additionalProperties: false,
   },
-  appliesTo: (p) => hasAnyFile(p, isCssFile),
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isCssFile),
-      precheck: "overflow",
-      pattern: /\{[^}]*\bwidth\s*:\s*\d+(?:\.\d+)?px\b[^}]*\boverflow\s*:\s*hidden\b[^}]*\}/,
-      message: () => "Fixed pixel width paired with overflow: hidden risks clipping text under 40% localization expansion.",
-      severity: "warn",
-    }),
+  appliesTo: appliesToReflow,
+  ...sourceHandler(reflowAnalysis),
 })
 
 const reflowRule = defineRule({
@@ -39,17 +37,11 @@ const reflowRule = defineRule({
   category: "policy",
   preset: "a11yStrict",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
-  trustBoundary: "static CSS min-width and flex-wrap heuristics",
-  needs: [],
-  appliesTo: (p) => hasAnyFile(p, isCssFile),
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isCssFile),
-      pattern: /\bmin-width\s*:\s*([4-9]\d{2,}|\d{4,})px\b/,
-      message: (m) => `min-width: ${m[1]}px exceeds 320px reflow viewport and forces horizontal scrolling at 400% zoom.`,
-    }),
+  proofLevel: "interval-proved",
+  trustBoundary: "Computed box and scroll inequalities for a 320 CSS-pixel content viewport.",
+  needs: ["interval"],
+  appliesTo: appliesToReflow,
+  ...sourceHandler(reflowAnalysis),
 })
 
 const focusNotObscuredRule = defineRule({
@@ -59,27 +51,16 @@ const focusNotObscuredRule = defineRule({
   preset: "a11yStrict",
   defaultSeverity: "error",
   proofLevel: "interval-proved",
-  trustBoundary: "declarative stacking specs or static CSS header checks",
-  needs: [],
-  appliesTo: (p) => hasAnyFile(p, (f) => /focus-obscured\.json$/i.test(f) || isCssFile(f)),
+  trustBoundary: "declarative stacking specs, authored CSS scroll alignment, and supported fixed overlay geometry in static documents",
+  needs: ["interval"],
+  analysis: cssSourceAnalysis,
+  explicitModels: true,
+  appliesTo: (p) => appliesToCssGeometry(p) || hasAnyFile(p, (f) => /focus-obscured\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<FocusNotObscuredSpec>(ctx.project, /focus-obscured\.json$/i)) {
-      const res = checkFocusNotObscured(data)
-      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: res.receipt })
-    }
-    const cssFiles = readTextFiles(ctx.project, isCssFile)
-    const hasScrollPad = cssFiles.some((f) => /\bscroll-(?:padding|margin)-top\s*:/.test(f.content))
-    if (!hasScrollPad) {
-      out.push(
-        ...scanRegexDiagnostics({
-          ctx,
-          files: cssFiles,
-          pattern: /\bposition\s*:\s*(?:sticky|fixed)\b/,
-          message: () => "Sticky/fixed positioning found without scroll-padding-top or scroll-margin-top; focused elements may be obscured.",
-          severity: "warn",
-        })
-      )
+    for (const { path, data } of readMatchingJson<FocusNotObscuredSpec>(ctx, /focus-obscured\.json$/i, out)) {
+      const { result: res, receipt } = ctx.check.focusObscured(data)
+      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
   },
@@ -92,8 +73,8 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
   preset: "a11yStrict",
   defaultSeverity: "error",
   proofLevel: "interval-proved",
-  trustBoundary: "palette color pairs declared in contrast.json",
-  needs: [],
+  trustBoundary: "authored CSS text paint and palette color pairs declared in contrast.json",
+  needs: ["interval"],
   optionsSchema: {
     type: "object",
     properties: {
@@ -104,16 +85,18 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
     },
     additionalProperties: false,
   },
-  appliesTo: (p) => hasAnyFile(p, (f) => /contrast\.json$/i.test(f)),
+  analysis: cssSourceAnalysis,
+  explicitModels: true,
+  appliesTo: (p) => appliesToCss(p) || hasAnyFile(p, (f) => /contrast\.json$/i.test(f)),
   run: (ctx, options) => {
     const out: RuleDiagnostic[] = []
     const includeApca = options.mode === "apca"
     for (const { path, data } of readMatchingJson<{
       readonly pairs?: readonly { readonly id: string; readonly foreground: ColorInput; readonly background: ColorInput; readonly isLargeText?: boolean }[]
       readonly cvdPairs?: readonly CvdStatePair[]
-    }>(ctx.project, /contrast\.json$/i)) {
+    }>(ctx, /contrast\.json$/i, out)) {
       for (const pair of data.pairs ?? []) {
-        const res = checkContrast({
+        const { result: res, receipt } = ctx.check.contrast({
           id: pair.id,
           foreground: pair.foreground,
           background: pair.background,
@@ -122,78 +105,96 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
           includeApca,
           ...(options.minLc !== undefined ? { minApcaLc: options.minLc } : {}),
         })
-        for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: res.receipt })
+        for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
       }
       if (options.checkCvd !== false && data.cvdPairs !== undefined && data.cvdPairs.length > 0) {
-        const cvdRes = checkCvdNonDependence(data.cvdPairs)
-        for (const d of cvdRes.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: cvdRes.receipt })
+        const { result: cvdRes, receipt: cvdReceipt } = ctx.check.cvd(data.cvdPairs)
+        for (const d of cvdRes.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: cvdReceipt })
       }
     }
     return out
   },
 })
 
-const readingFlowRule = defineRule({
+const readingFlowRule = defineRule<{ readonly readingFlowSupported?: boolean }>({
   id: "a11y/reading-flow",
   title: "P15 visual/DOM reading-flow and tab order alignment",
   category: "policy",
   preset: "a11yStrict",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
-  trustBoundary: "declared visual order specs and CSS flex-direction/order hazards",
-  needs: [],
-  appliesTo: (p) => hasAnyFile(p, (f) => /reading-flow\.json$/i.test(f) || isCssFile(f)),
+  proofLevel: "model-checked",
+  trustBoundary: "Visual and reading order in rendered DOM states across 320–2560 CSS pixels, under the selected reading-flow support profile.",
+  needs: ["interval", "model-checker"],
+  analysis: visualOrderAnalysis,
+  explicitModels: true,
+  optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" } }, additionalProperties: false },
+  appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /reading-flow\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx.project, /reading-flow\.json$/i)) {
+    for (const { path, data } of readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx, /reading-flow\.json$/i, out)) {
       if (!Array.isArray(data.items)) continue
-      const res = checkVisualFocusOrder(data.items)
-      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}` })
+      const { result: res, receipt } = ctx.check.focusOrder(data.items)
+      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: path + ":" + d.location, receipt })
     }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, isCssFile),
-        pattern: /\bflex-direction\s*:\s*(?:row|column)-reverse\b|\border\s*:\s*-?[1-9]\d*\b/,
-        message: (m) => `CSS "${m[0]}" may diverge visual order from DOM tab/reading order unless paired with reading-flow.`,
-        severity: "warn",
-      })
-    )
     return out
   },
 })
 
-const ariaLiveAntiStormRule = defineRule({
+const ariaLiveAntiStormRule = defineRule<AriaLivePolicy>({
   id: "a11y/aria-live-anti-storm",
   title: "P16b aria-live pre-mount persistence and anti-storm throttling",
   category: "policy",
   preset: "a11yStrict",
   defaultSeverity: "error",
   proofLevel: "model-checked",
-  trustBoundary: "aria-live event traces and static JSX live-region checks",
+  trustBoundary: "Timed traces, reachable lifecycle automata and bounded React client update schedules.",
+  analysis: liveAnalysis,
+  explicitModels: true,
+  optionsSchema: {
+    type: "object",
+    properties: {
+      minPreMountLeadMs: { type: "number", min: 0 },
+      minPostAnnouncePersistMs: { type: "number", min: 0 },
+      windowMs: { type: "number", min: Number.MIN_VALUE },
+      dedupeWindowMs: { type: "number", min: 0 },
+      maxAnnouncementsPerWindow: { type: "number", min: 0 },
+      maxAssertivePerWindow: { type: "number", min: 0 },
+      disallowOffAnnounce: { type: "boolean" },
+    },
+    additionalProperties: false,
+  },
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /aria-live\.json$/i.test(f) || isTsxFile(f)),
-  run: (ctx) => {
+  run: (ctx, options) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly events: readonly AriaLiveEvent[] }>(ctx.project, /aria-live\.json$/i)) {
-      if (!Array.isArray(data.events)) continue
-      const report = verifyAriaLiveTrace(data.events)
-      const receipt = ctx.modelChecker.record(`aria-live:${path}`, Math.max(1, data.events.length))
-      for (const f of report.findings) {
-        out.push(
-          makeDiag({ ctx, location: `${path}:${f.regionId}`, message: f.message, proofLevel: "model-checked", severity: f.severity === "error" ? "error" : "warn", receipt })
-        )
+    for (const { path, data } of readMatchingJson<{
+      readonly events?: readonly AriaLiveEvent[]
+      readonly automaton?: AriaLiveAutomaton
+      readonly regionId?: string
+      readonly policy?: AriaLivePolicy
+    }>(ctx, /aria-live\.json$/i, out)) {
+      const policy = { ...options, ...data.policy }
+      const reports = []
+      if (data.events) reports.push(ctx.check.ariaLive(data.events, policy))
+      if (data.automaton) reports.push(ctx.check.ariaLiveAutomaton(data.automaton, data.regionId, policy))
+      if (!reports.length)
+        out.push(makeDiag({ ctx, location: path, message: "Provide live region events or a lifecycle automaton.", proofLevel: "unverified", severity: "inconclusive" }))
+      for (const { result, receipt } of reports) {
+        if (result.reason) out.push(makeDiag({ ctx, location: path, message: result.reason, proofLevel: "unverified", severity: "inconclusive" }))
+        for (const f of result.findings)
+          out.push(
+            makeDiag({
+              ctx,
+              location: path + ":" + f.regionId,
+              message: f.message,
+              proofLevel: "model-checked",
+              severity: f.severity,
+              receipt,
+              ...(f.counterexample ? { counterexample: f.counterexample } : {}),
+            })
+          )
       }
     }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, isTsxFile),
-        pattern: /aria-live\s*=\s*["']assertive["']/,
-        message: () => 'aria-live="assertive" interrupts screen reader speech; prefer "polite" unless urgent.',
-        severity: "warn",
-      })
-    )
     return out
   },
 })
@@ -204,28 +205,17 @@ const motionFlashRule = defineRule({
   category: "policy",
   preset: "a11yStrict",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
-  trustBoundary: "motion keyframe specs and CSS animation rules",
-  needs: [],
+  proofLevel: "interval-proved",
+  trustBoundary: "Declared sample traces, motion preferences and bounded CSS animation timelines.",
+  needs: ["interval"],
+  analysis: cssSourceAnalysis,
+  explicitModels: true,
   appliesTo: (p) => hasAnyFile(p, (f) => /motion\.json$/i.test(f) || isCssFile(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<MotionAnimationSpec>(ctx.project, /motion\.json$/i)) {
-      const res = analyzeMotionFlash(data)
-      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}` })
-    }
-    const cssFiles = readTextFiles(ctx.project, isCssFile)
-    const hasReducedMotion = cssFiles.some((f) => f.content.includes("prefers-reduced-motion"))
-    if (!hasReducedMotion) {
-      out.push(
-        ...scanRegexDiagnostics({
-          ctx,
-          files: cssFiles,
-          pattern: /@keyframes\s+[\w-]+/,
-          message: (m) => `Animation "${m[0]}" lacks a @media (prefers-reduced-motion: reduce) neutralization rule.`,
-          severity: "warn",
-        })
-      )
+    for (const { path, data } of readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
+      const { result: res, receipt } = ctx.check.motion(data)
+      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
   },
@@ -238,25 +228,18 @@ const rtlBidiRule = defineRule({
   preset: "a11yStrict",
   defaultSeverity: "error",
   proofLevel: "interval-proved",
-  trustBoundary: "RTL mirror geometry specs and physical CSS property checks",
-  needs: [],
-  appliesTo: (p) => hasAnyFile(p, (f) => /rtl\.json$/i.test(f) || isCssFile(f)),
+  trustBoundary: "Mirror geometry of matched boxes and text in horizontal writing mode under a root direction change.",
+  needs: ["interval"],
+  analysis: visualOrderAnalysis,
+  explicitModels: true,
+  appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /rtl\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx.project, /rtl\.json$/i)) {
+    for (const { path, data } of readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx, /rtl\.json$/i, out)) {
       if (!Array.isArray(data.pairs)) continue
-      const res = checkRtlMirror(data.pairs, data.viewportWidth ?? 1024)
-      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: res.receipt })
+      const { result: res, receipt } = ctx.check.rtlMirror(data.pairs, data.viewportWidth ?? 1024)
+      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, isCssFile),
-        pattern: /\b(?:margin|padding)-(?:left|right)\s*:|\btext-align\s*:\s*(?:left|right)\b/,
-        message: (m) => `Physical CSS property "${m[0]}" breaks RTL mirroring; use logical properties (inline-start/end).`,
-        severity: "warn",
-      })
-    )
     return out
   },
 })

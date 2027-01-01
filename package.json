@@ -1,6 +1,6 @@
 {
   "name": "@ontoapp/screenproof",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Formal verification for the rest of us — zero-setup formal verification for TypeScript across React, Expo, Vue 3, Svelte 5, SolidJS, Angular, Effect, Exact, Next.js, HTTP servers, DB, and Prisma",
   "license": "MIT",
   "homepage": "https://onto.space/screenproof",
@@ -34,6 +34,10 @@
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.mjs"
+    },
+    "./authoring": {
+      "types": "./dist/authoring/index.d.ts",
+      "default": "./dist/authoring/index.mjs"
     },
     "./verify": {
       "types": "./dist/verify/index.d.ts",
@@ -98,7 +102,8 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@ontoapp/bayleaf": "^0.9.0",
+    "@eslint-community/regexpp": "4.12.4",
+    "@ontoapp/bayleaf": "^0.10.1",
     "tsrs": "7.1.0",
     "typescript": "^5.9.0"
   },
@@ -154,6 +159,7 @@
     "build": "bun scripts/build.ts",
     "test": "bun test test",
     "pack:check": "bun scripts/pack-check.ts",
+    "check:solver": "bun scripts/check-solver.ts",
     "check:docs": "bun scripts/check-docs.ts",
     "check:full": "bun scripts/check.ts"
   },

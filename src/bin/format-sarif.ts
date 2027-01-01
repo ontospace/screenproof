@@ -157,7 +157,7 @@ export const toSarifLog = (receipt: VerificationReceipt, findings: readonly Rece
           ]
         : undefined
 
-    const proofLevel = f.level ?? findRuleById(f.code)?.proofLevel ?? "ast-pattern"
+    const proofLevel = f.level ?? "unverified"
     results.push({
       ruleId: f.code,
       level: toSarifLevel(f.severity),

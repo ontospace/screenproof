@@ -33,18 +33,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
-      - name: Detect optional native bayleaf
-        id: bayleaf
-        run: |
-          bayleaf_bin="${BAYLEAF_PATH:-$(command -v bayleaf || true)}"
-          if [ -n "$bayleaf_bin" ] && [ -x "$bayleaf_bin" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "Found native bayleaf at $bayleaf_bin"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Native bayleaf binary not installed; vacuity checks run and proof verification reports skipped-no-bayleaf."
-          fi
+      # Z3 is bundled in-process by @ontoapp/bayleaf (native addon auto-download + WASM fallback).
+      # Scope disclosure:
+      # - Weekly schedule/dispatch checks npm latest versions against specs/frameworks/versions.json
+      #   (skipped via --offline on PRs), runs vacuity guards and Bayleaf verification on all 19 .dfy
+      #   kernels under specs/, and runs each framework's local conformanceTestCommand under --strict.
+      # - It does NOT install upstream latest framework packages or execute extractors/runtime checks
+      #   against live upstream releases.
       - run: bun install --frozen-lockfile
+      - name: Verify in-process Bayleaf and Z3 before running checks
+        run: bun run check:solver
       - name: Run uniform framework drift check
         id: drift_check
         continue-on-error: ${{ github.event_name != 'pull_request' }}
@@ -53,7 +51,7 @@ jobs:
           FRAMEWORK_FILTER: ${{ inputs.framework }}
         run: |
           set -o pipefail
-          args=(--run-tests --json)
+          args=(--run-tests --strict --json)
           if [ "$EVENT_NAME" = "pull_request" ]; then
             args+=(--offline)
           fi
@@ -68,7 +66,6 @@ jobs:
           FRAMEWORK_FILTER: ${{ inputs.framework }}
           TARGET_VERSION: ${{ inputs.target_version }}
           DRIFT_OUTCOME: ${{ steps.drift_check.outcome }}
-          BAYLEAF_AVAILABLE: ${{ steps.bayleaf.outputs.available }}
         with:
           script: |
             const fs = require("node:fs")
@@ -87,14 +84,18 @@ jobs:
             let failingContracts = "- No failing `.dfy` modules reported."
             let failingTests = "- No conformance test failures reported."
             let checkedFrameworks = "all"
+            let bayleafAvailable = "unknown"
 
             if (fs.existsSync("framework-drift-report.json")) {
               try {
                 const report = JSON.parse(fs.readFileSync("framework-drift-report.json", "utf8"))
+                if (typeof report.specReport?.bayleafAvailable === "boolean") {
+                  bayleafAvailable = String(report.specReport.bayleafAvailable)
+                }
                 if (Array.isArray(report.frameworks) && report.frameworks.length > 0) {
                   checkedFrameworks = report.frameworks.join(", ")
                 }
-                const drifted = (report.versionDrift || []).filter((d) => d.drifted || d.status === "fetch-error")
+                const drifted = (report.versionDrift || []).filter((d) => d.drifted || d.status === "fetch-error" || d.status === "error" || d.status === "unavailable")
                 if (drifted.length > 0) {
                   versionDriftSection = drifted
                     .map((d) => `- \`${d.framework}\` / \`${d.package}\` (${d.status}): expected \`${d.verifiedVersion}\`, latest \`${d.latestVersion || "unknown"}\`${d.reason ? ` — ${d.reason}` : ""}`)
@@ -128,8 +129,10 @@ jobs:
               `- Trigger: \`${context.eventName}\``,
               `- ${scopeLine}`,
               `- ${versionLine}`,
-              `- Native bayleaf available: \`${process.env.BAYLEAF_AVAILABLE}\``,
+              `- Bayleaf available: \`${bayleafAvailable}\``,
               `- Drift check outcome: \`${process.env.DRIFT_OUTCOME}\``,
+              "",
+              "_Note: weekly conformance checks npm latest versions against `specs/frameworks/versions.json`, verifies local `.dfy` kernels with Bayleaf, and runs repo conformance tests. It does not install upstream latest framework packages or execute runtime tests against them._",
               "",
               "## Upstream version drift",
               "",

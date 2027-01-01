@@ -3,13 +3,52 @@ import { unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../as
 import type { ParsedContracts } from "./contracts"
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
+import { modelTypeRefinements } from "./lower-type-refinements"
+import { instDecl } from "./lower-type-shapes"
 import { dafnySafeName } from "./lower-stmt-helpers"
-import { irTypeToClass, lowerTypeNode, type TypeEnv } from "./lower-types"
-import type { ContractDirective, IrStmt, IrType } from "./types"
+import { irTypeToClass, lowerTypeNode, resolveTypeAlias, type TypeEnv } from "./lower-types"
+import { isUtf16Number } from "./lower-utf16"
+import type { ContractDirective, IrExpr, IrStmt, IrType } from "./types"
+import { UTF16_NUMBER } from "./utf16-model"
 
 export type FnNode = import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
 
 export type VarTypeClass = "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown"
+
+export { modelTypeRefinements } from "./lower-type-refinements"
+
+export const resolveRecordFieldType = (ownerType: IrType, fieldName: string, env: TypeEnv): IrType | undefined => {
+  const decl = instDecl(ownerType, env.decls)
+  return decl?.kind === "record" ? decl.fields.find((f) => f.name === fieldName)?.type : undefined
+}
+
+/** Lower an object-binding element initializer, guarding optional fields with `.Some?` when a default exists. */
+export const lowerObjectBindingInit = (
+  rawAccess: IrExpr,
+  fieldType: IrType | undefined,
+  defaultExpr: IrExpr | undefined,
+  ctx: ExprLowerCtx
+): { readonly expr: IrExpr; readonly type: IrType | undefined } => {
+  const option = resolveTypeAlias(fieldType ?? { kind: "unknown" }, ctx.typeDecls, true)
+  if (defaultExpr !== undefined && option.kind === "option" && option.absence !== "null") {
+    ctx.usePrelude("Option")
+    const mayBeNull = option.absence === "both"
+    return {
+      expr: {
+        kind: "ternary",
+        cond: { kind: "isVariant", target: rawAccess, ctorName: mayBeNull ? "None" : "Some" },
+        thenExpr: mayBeNull ? defaultExpr : { kind: "field", target: rawAccess, field: "value", unwrapOption: true },
+        elseExpr: mayBeNull ? rawAccess : defaultExpr,
+      },
+      type: mayBeNull ? { ...option, absence: "null" } : option.inner,
+    }
+  }
+  return { expr: rawAccess, type: fieldType }
+}
+
+/** Derive the input refinements from the same types used to lower the body. */
+export const collectLiteralUnionRequires = (params: readonly import("./types").IrParam[], env: TypeEnv, fresh: (prefix: string) => string): IrExpr[] =>
+  params.flatMap((param) => modelTypeRefinements({ kind: "var", name: param.name }, param.type, env, fresh))
 
 /** Advance block expression context with local renamings and inferred types from a variable statement. */
 export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").VariableStatement, lowered: readonly IrStmt[], curCtx: ExprLowerCtx, env: TypeEnv): ExprLowerCtx => {
@@ -26,6 +65,7 @@ export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").Varia
   const varDecls = lowered.filter((ls): ls is Extract<IrStmt, { kind: "varDecl" }> => ls.kind === "varDecl" && !ls.name.startsWith("sp_"))
   let vdIdx = 0
   for (const d of stmt.declarationList.declarations) {
+    if (curCtx.isIntrinsicAliasDeclaration?.(d)) continue
     if (ts.isIdentifier(d.name)) {
       const loweredDecl = varDecls[vdIdx++]
       const safe = loweredDecl?.name ?? dafnySafeName(d.name.text)
@@ -33,7 +73,8 @@ export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").Varia
         nextMap = nextMap ?? new Map(curCtx.localNameMap)
         nextMap.set(d.name.text, safe)
       }
-      if (d.type !== undefined) recordType(safe, lowerTypeNode(ts, d.type, env, curCtx.realMode))
+      if (loweredDecl?.type !== undefined) recordType(safe, loweredDecl.type)
+      else if (d.type !== undefined) recordType(safe, lowerTypeNode(ts, d.type, env, curCtx.realMode))
       else if (loweredDecl?.init !== undefined) recordType(safe, inferExprType(loweredDecl.init, curCtx))
     } else if (ts.isObjectBindingPattern(d.name)) {
       for (const el of d.name.elements) {
@@ -46,7 +87,8 @@ export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").Varia
         }
         const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
         const tmpDecl = lowered.find((ls) => ls.kind === "varDecl" && ls.name.startsWith("sp_"))
-        if (tmpDecl?.kind === "varDecl" && tmpDecl.init !== undefined) {
+        if (loweredDecl?.type !== undefined) recordType(safe, loweredDecl.type)
+        else if (tmpDecl?.kind === "varDecl" && tmpDecl.init !== undefined) {
           recordType(safe, inferExprType({ kind: "field", target: tmpDecl.init, field: prop }, curCtx))
         }
       }
@@ -55,6 +97,7 @@ export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").Varia
         if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
           const loweredDecl = varDecls[vdIdx++]
           const safe = loweredDecl?.name ?? dafnySafeName(el.name.text)
+          if (loweredDecl?.init !== undefined) recordType(safe, inferExprType(loweredDecl.init, curCtx))
           if (safe !== el.name.text) {
             nextMap = nextMap ?? new Map(curCtx.localNameMap)
             nextMap.set(el.name.text, safe)
@@ -72,6 +115,55 @@ export const updateBlockVarCtx = (ts: TsModule, stmt: import("typescript").Varia
   }
 }
 
+const lowerLiteralObjectBinding = (
+  pattern: import("typescript").ObjectBindingPattern,
+  literal: import("typescript").ObjectLiteralExpression,
+  ctx: ExprLowerCtx,
+  tempGen: (prefix?: string) => string,
+  allocate: (name: string) => string,
+  mutable: boolean,
+  lowerExpr: (expr: import("typescript").Expression, ctx: ExprLowerCtx) => IrExpr
+): readonly IrStmt[] | undefined => {
+  const { ts } = ctx
+  const propertyText = (node: import("typescript").BindingName | import("typescript").PropertyName): string | undefined =>
+    ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) ? node.text : undefined
+  const keys = new Set<string>()
+  for (const p of literal.properties) {
+    if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return undefined
+    const key = propertyText(p.name)
+    if (key === undefined || key === "__proto__") return undefined
+    keys.add(key)
+  }
+  if (
+    pattern.elements.some(
+      (el) => !ts.isIdentifier(el.name) || el.dotDotDotToken !== undefined || el.initializer !== undefined || !keys.has(propertyText(el.propertyName ?? el.name) ?? "")
+    )
+  ) {
+    return undefined
+  }
+  const out: IrStmt[] = []
+  const values = new Map<string, { readonly name: string; readonly type: IrType }>()
+  for (const p of literal.properties) {
+    if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) return undefined
+    const init = lowerExpr(ts.isPropertyAssignment(p) ? p.initializer : p.name, ctx)
+    const type = inferExprType(init, ctx)
+    const name = tempGen()
+    out.push({ kind: "varDecl", name, init, mutable: false })
+    values.set(propertyText(p.name)!, { name, type })
+  }
+  for (const bound of pattern.elements) {
+    const value = values.get(propertyText(bound.propertyName ?? bound.name)!)!
+    out.push({
+      kind: "varDecl",
+      name: allocate((bound.name as import("typescript").Identifier).text),
+      init: { kind: "var", name: value.name },
+      mutable,
+      ...(value.type.kind !== "unknown" ? { type: value.type } : {}),
+    })
+  }
+  return out
+}
+
 /** Lower a `var`/`let`/`const` statement including object and array destructuring patterns. */
 export const lowerVariableStatement = (
   stmt: import("typescript").VariableStatement,
@@ -85,22 +177,58 @@ export const lowerVariableStatement = (
   const out: IrStmt[] = []
   const alloc = (raw: string): string => (exprCtx.allocLocal ? exprCtx.allocLocal(raw) : dafnySafeName(raw))
   for (const d of stmt.declarationList.declarations) {
+    if (exprCtx.isIntrinsicAliasDeclaration?.(d)) continue
     if (ts.isIdentifier(d.name)) {
-      const type = d.type !== undefined ? lowerTypeNode(ts, d.type, env, exprCtx.realMode) : undefined
-      const initCtx = type !== undefined ? { ...exprCtx, expectedType: type } : exprCtx
+      const declared = d.type !== undefined ? lowerTypeNode(ts, d.type, env, exprCtx.realMode) : undefined
+      const hint = exprCtx.variableTypeHint?.(d, declared) ?? declared
+      const type = hint === undefined ? undefined : resolveTypeAlias(hint, env.decls, true)
+      const initCtx = { ...exprCtx, expectedType: type }
       const init = d.initializer !== undefined ? lowerExpr(d.initializer, initCtx) : undefined
-      out.push({ kind: "varDecl", name: alloc(d.name.text), ...(type !== undefined ? { type } : {}), ...(init !== undefined ? { init } : {}), mutable })
+      const modeledType = d.type?.kind === ts.SyntaxKind.NumberKeyword && init !== undefined && isUtf16Number(init, initCtx) ? UTF16_NUMBER : type
+      const name = alloc(d.name.text)
+      out.push({ kind: "varDecl", name, ...(modeledType !== undefined ? { type: modeledType } : {}), ...(init !== undefined ? { init } : {}), mutable })
+      if (init !== undefined && modeledType !== undefined) {
+        const target: IrExpr = { kind: "var", name }
+        out.push(...modelTypeRefinements(target, modeledType, env, tempGen).map((expr): IrStmt => ({ kind: "assert", expr })))
+      }
     } else if (ts.isObjectBindingPattern(d.name) && d.initializer !== undefined) {
+      const initializer = unwrapExpr(ts, d.initializer)
+      const literal = ts.isObjectLiteralExpression(initializer) ? lowerLiteralObjectBinding(d.name, initializer, exprCtx, tempGen, alloc, mutable, lowerExpr) : undefined
+      if (literal !== undefined) {
+        out.push(...literal)
+        continue
+      }
       const base = lowerExpr(d.initializer, exprCtx)
+      const baseType = inferExprType(base, exprCtx)
       const tmp = tempGen()
       out.push({ kind: "varDecl", name: tmp, init: base, mutable: false })
       for (const el of d.name.elements) {
         if (ts.isIdentifier(el.name)) {
           const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
-          out.push({ kind: "varDecl", name: alloc(el.name.text), init: { kind: "field", target: { kind: "var", name: tmp }, field: prop }, mutable })
+          const rawAccess: IrExpr = { kind: "field", target: { kind: "var", name: tmp }, field: prop }
+          const fieldType = resolveRecordFieldType(baseType, prop, env)
+          const defaultExpr = el.initializer !== undefined ? lowerExpr(el.initializer, exprCtx) : undefined
+          const { expr: initExpr } = lowerObjectBindingInit(rawAccess, fieldType, defaultExpr, exprCtx)
+          out.push({ kind: "varDecl", name: alloc(el.name.text), init: initExpr, mutable })
         }
       }
     } else if (ts.isArrayBindingPattern(d.name) && d.initializer !== undefined) {
+      const initializer = unwrapExpr(ts, d.initializer)
+      if (
+        ts.isArrayLiteralExpression(initializer) &&
+        initializer.elements.every(ts.isIdentifier) &&
+        d.name.elements.every(
+          (el, index) =>
+            ts.isOmittedExpression(el) || (ts.isIdentifier(el.name) && el.initializer === undefined && el.dotDotDotToken === undefined && index < initializer.elements.length)
+        )
+      ) {
+        d.name.elements.forEach((el, index) => {
+          if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+            out.push({ kind: "varDecl", name: alloc(el.name.text), init: lowerExpr(initializer.elements[index]!, exprCtx), mutable })
+          }
+        })
+        continue
+      }
       const base = lowerExpr(d.initializer, exprCtx)
       const tmp = tempGen()
       out.push({ kind: "varDecl", name: tmp, init: base, mutable: false })

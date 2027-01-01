@@ -22,6 +22,7 @@ export { verifyHydration } from "./hydration/index"
 export { verifyStorageLensMigration } from "./lens/index"
 export { verifyOcapConfinement } from "./ocap/index"
 export { verifyProtoClobber } from "./proto-clobber/index"
+export type { ReactRuleCheck, ReactComponentAnalysisOptions, ReactTreeAnalysisOptions } from "./react/index"
 export { verifyReactComponent, verifyReactTree } from "./react/index"
 export { verifyRenderCostBudget, verifyRenderCostSource } from "./render-cost/index"
 export { verifySanitizerDominance } from "./sanitizer/index"
@@ -72,8 +73,9 @@ export { matchSystemsCues, verifySystemsDeep } from "./deep/systems/index"
 export type { SystemsDeepFinding, SystemsDeepInput, SystemsDeepReport, SystemsEngineCues } from "./deep/systems/index"
 export { createTsrsTypeOracle } from "./tsrs-oracle"
 export type { TsrsTypeOracle } from "./tsrs-oracle"
+export { replayBranchInputs, type BranchInput, type BranchCase, type BranchTrace, type RecursiveCallTrace } from "./auto-proof/float-replay"
 export { AUTO_PROOF_RULE_IDS, runAutoProofs } from "./auto-proof/index"
-export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId } from "./auto-proof/index"
+export type { AutoProofFile, AutoProofOptions, AutoProofResult, AutoProofRuleId, BranchEvidence } from "./auto-proof/index"
 export {
   checkContractMutations,
   emitTsModuleDafny,

@@ -1,0 +1,6 @@
+{
+  "extends": ["recommended"],
+  "rules": {
+    "core/postmessage-sandbox": ["error", { "allowedOrigins": ["https://app.example.com"] }]
+  }
+}

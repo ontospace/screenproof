@@ -58,8 +58,16 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
 
     const res = await verifyTsModuleWithBayleaf(code, { filePath: "transitive.ts", resolveImports: false, timeoutMs: 15_000 })
     if (HAS_BAYLEAF) {
-      expect(res.status).toBe("verified")
-      expect(res.verifiedCount).toBe(1)
+      expect(res.status, res.reason).toBe("sat")
+      expect(res.counterexamples[0]).toMatchObject({ replayed: true, bindings: expect.stringContaining("NaN") })
+      const positive = await verifyTsModuleWithBayleaf(code.replace("== w.leaf.value", "== w.leaf.value || (Number.isNaN(w.leaf.value) && Number.isNaN(\\result))"), {
+        filePath: "transitive.ts",
+        resolveImports: false,
+        timeoutMs: 15000,
+      })
+      expect(positive.status, positive.reason).toBe("verified")
+      expect(positive.verifiedCount).toBe(1)
+      expect(positive.dfySource).not.toContain("Poison")
     }
   }, 20_000)
 
@@ -79,8 +87,12 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
     expect(res.dfySource).not.toContain("brokenSibling")
     expect(res.dfySource).not.toContain("__Unlowerable__")
     if (HAS_BAYLEAF) {
-      expect(res.status).toBe("verified")
-      expect(res.verifiedCount).toBe(1)
+      expect(res.status, res.reason).toBe("sat")
+      expect(res.counterexamples[0]).toMatchObject({ replayed: true, bindings: expect.stringContaining("NaN") })
+      const positive = await verifyTsModuleWithBayleaf(code.replace("x < 0 ? 0 : x", "x >= 0 ? x : 0"), { filePath: "sibling.ts", resolveImports: false, timeoutMs: 15000 })
+      expect(positive.status, positive.reason).toBe("verified")
+      expect(positive.verifiedCount).toBe(1)
+      expect(positive.dfySource).not.toContain("brokenSibling")
     }
   }, 20_000)
 
@@ -105,8 +117,10 @@ describe("ts-dafny reachability tree-shaking and string indexing", () => {
       }
     `
     const res = await verifyTsModuleWithBayleaf(indexCode, { filePath: "str-index.ts", resolveImports: false, timeoutMs: 15_000 })
-    expect(res.dfySource).toContain("s[0..1]")
+    expect(res.dfySource).toContain('SpUtf16StringEq(SpUtf16Index(s, 0), "{")')
+    expect(res.dfySource).toContain("SpUtf16Index(s, SpUtf16OrderKey(i))")
     expect(res.dfySource).toContain("s[i..i + 1]")
+    expect(res.dfySource).toContain("s.Some? && s.value == expected")
     expect(res.dfySource).toContain("StrCharAt(s, 0)")
     if (HAS_BAYLEAF) {
       expect(res.status).toBe("verified")

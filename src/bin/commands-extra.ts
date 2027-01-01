@@ -7,21 +7,29 @@ import { createReceipt } from "../receipt"
 import { diffStatecharts } from "../statechart/diff"
 import type { Statechart } from "../statechart/types"
 import { EXIT_CANCELLED, EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
-import { emitReceipt, readJsonFile } from "./commands"
-import { isValidHttpUrl, runCrawlProbe } from "./crawl-probe"
-import { fuzzMachineFile } from "./fuzz-probe"
+import { decodeChart, emitReceipt, readChart } from "./commands"
+import { isValidHttpUrl, runCrawlProbe } from "../standard/crawl-probe"
+import { fuzzMachineFile } from "../standard/fuzz-probe"
 
 const DEFAULT_FUZZ_RUNS = 1000
 const DEFAULT_FUZZ_SEED = 1337
 
 export const isStrict = (cli: ParsedCli): boolean => cli.strict || cli.profile === "strict"
 
-export const exitCodeForReceipt = (passed: boolean, inconclusive: boolean, strict: boolean, aborted: boolean, warningCount = 0, maxWarnings?: number): number => {
+export const exitCodeForReceipt = (
+  passed: boolean,
+  inconclusive: boolean,
+  strict: boolean,
+  aborted: boolean,
+  warningCount = 0,
+  maxWarnings?: number,
+  inconclusiveFailure = false
+): number => {
   if (aborted) return EXIT_CANCELLED
-  if (!passed) return EXIT_FAIL
+  if (!passed && !inconclusiveFailure) return EXIT_FAIL
   if (strict && warningCount > 0) return EXIT_FAIL
   if (maxWarnings !== undefined && warningCount > maxWarnings) return EXIT_FAIL
-  if (inconclusive && strict) return EXIT_INCONCLUSIVE
+  if (inconclusiveFailure || (inconclusive && strict)) return EXIT_INCONCLUSIVE
   return EXIT_OK
 }
 
@@ -64,7 +72,7 @@ export const runCrawlCommand = async (cli: ParsedCli, signal: AbortSignal): Prom
   let chart: Statechart | undefined
   if (cli.statechart !== undefined) {
     try {
-      chart = readJsonFile<Statechart>(cli.statechart)
+      chart = readChart(cli.statechart)
     } catch (err: unknown) {
       process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
       return EXIT_USAGE
@@ -109,22 +117,24 @@ const diffStatechartAtRef = (cli: ParsedCli, ref: string, chartPath: string): nu
     return EXIT_USAGE
   }
   let before: Statechart
+  let after: Statechart
   try {
-    before = JSON.parse(shown.stdout) as Statechart
+    before = decodeChart(JSON.parse(shown.stdout), rel)
+    after = readChart(chartPath)
   } catch (err: unknown) {
     process.stderr.write(`Invalid JSON in ${ref}:${rel}: ${err instanceof Error ? err.message : String(err)}\n`)
     return EXIT_USAGE
   }
-  const diff = diffStatecharts(before, readJsonFile<Statechart>(chartPath))
+  const diff = diffStatecharts(before, after)
   if (cli.json || cli.agent) {
     process.stdout.write(`${JSON.stringify({ ref, file: rel, diff }, null, cli.json ? 2 : 0)}\n`)
   } else {
     process.stdout.write(
-      `Diff ${ref}..HEAD (${rel}): ${diff.equivalent ? "EQUIVALENT" : "CHANGED"} ` +
+      `Diff ${ref}..HEAD (${rel}): ${diff.inconclusive ? "INCONCLUSIVE" : diff.equivalent ? "EQUIVALENT" : "CHANGED"} ` +
         `(+${diff.addedStates.length}/-${diff.removedStates.length} states, +${diff.addedDeadEnds.length} dead-end(s))\n`
     )
   }
-  return diff.addedDeadEnds.length > 0 ? EXIT_FAIL : EXIT_OK
+  return diff.addedDeadEnds.length > 0 ? EXIT_FAIL : diff.inconclusive ? EXIT_INCONCLUSIVE : EXIT_OK
 }
 
 const listChangedFilesSince = (cli: ParsedCli, ref: string): number => {

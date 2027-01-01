@@ -3,7 +3,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
+import { buildPrismaRaceSmt2, verifyPrismaObligationsWithBayleaf } from "../src/frameworks/prisma/compose"
 import { extractPrismaObligationsFromCodeFile, PRISMA_RULE_IDS } from "../src/frameworks/prisma/extract"
+import type { PrismaRaceIr } from "../src/frameworks/prisma/extract-helpers"
+import { runZ3Smt2 } from "../src/verify/smt"
 import { prismaFrameworkPlugin } from "../src/frameworks/prisma/plugin"
 import { isTenantCompositeKey, loadPrismaSchemaFromContext, lookupPrismaModel, parsePrismaSchemaText } from "../src/frameworks/prisma/schema"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
@@ -74,7 +77,7 @@ describe("Prisma ORM framework plugin", () => {
     const single = parsePrismaSchemaText(readFileSync(SCHEMA_PATH, "utf8"), "examples/prisma/schema.prisma")
     const user = lookupPrismaModel(single, "user")
     expect(user?.modelName).toBe("User")
-    expect(user?.uniqueFields).toEqual(["email"])
+    expect(user?.uniqueFields).toEqual(["id", "email"])
     expect(user?.sensitiveFields).toEqual(["passwordHash", "refreshToken"])
     expect(user?.tenantFields).toEqual([])
 
@@ -220,8 +223,8 @@ describe("Prisma ORM framework plugin", () => {
     ].join("\n")
     const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "bypass.ts", code, schema)
     const tenantObs = obs.filter((o) => o.ruleId === "prisma/tenant-scope-missing")
-    expect(tenantObs.filter((o) => !o.safe && o.inconclusive !== true).length).toBe(5)
-    expect(tenantObs.filter((o) => o.inconclusive === true).length).toBe(1)
+    expect(tenantObs.filter((o) => !o.safe && o.inconclusive !== true).length).toBe(4)
+    expect(tenantObs.filter((o) => o.inconclusive === true).map((o) => o.incomplete)).toEqual(["unsupported Prisma equality filter in", "dynamic Prisma object extra"])
     const leakObs = obs.filter((o) => o.ruleId === "prisma/sensitive-field-leak")
     expect(leakObs.filter((o) => !o.safe).length).toBe(2)
     const raceObs = obs.filter((o) => o.ruleId === "prisma/find-then-create-race")
@@ -382,8 +385,8 @@ describe("Prisma ORM framework plugin", () => {
     expect(out.findings).toEqual([])
     expect(out.proved.length).toBeGreaterThanOrEqual(4)
     expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
-    expect(out.proved.find((p) => p.subject === "prisma/find-then-create-race")?.detail).toContain("unsat")
-    expect(out.proved.find((p) => p.subject === "prisma/find-then-create-race")?.detail).toContain("interleaving model for")
+    expect(out.proved.find((p) => p.ruleId === "prisma/find-then-create-race")?.detail).toContain("unsat")
+    expect(out.proved.find((p) => p.ruleId === "prisma/find-then-create-race")?.detail).toContain("interleaving model for")
   }, 45_000)
 
   test("regression (P0-4): undefined tenant filter in full verify produces finding, never proved safe", async () => {
@@ -404,9 +407,174 @@ describe("Prisma ORM framework plugin", () => {
       allProjectPaths: ["prisma/schema.prisma", "src/bad-tenant.ts"],
       timeoutMs: 15_000,
     })
-    expect(out.proved.filter((p) => p.subject === "prisma/tenant-scope-missing")).toEqual([])
+    expect(out.proved.filter((p) => p.ruleId === "prisma/tenant-scope-missing")).toEqual([])
     expect(out.findings.some((f) => f.code === "prisma/tenant-scope-missing" && f.severity === "error")).toBe(true)
     expect(out.findings.some((f) => f.code === "prisma/tenant-scope-missing" && f.severity === "inconclusive")).toBe(true)
+  }, 45_000)
+
+  test("regression (R4 P0-1, P1-1): race SMT2 mutation flips and P2002 catch guard requires .code === P2002 with recovery", async () => {
+    const baseSerIr: PrismaRaceIr = {
+      model: "user",
+      findMethod: "findUnique",
+      findVar: "existing",
+      findWhereKeys: ["email"],
+      createDataKeys: ["email"],
+      isUpsert: false,
+      inTransaction: true,
+      txIsolation: "Serializable",
+      findUsesTxClient: true,
+      createUsesTxClient: true,
+      guardChecksAbsent: true,
+      catchInfo: { present: false, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: false },
+    }
+    const readCommittedIr: PrismaRaceIr = { ...baseSerIr, txIsolation: "ReadCommitted" }
+    const escapedCreateIr: PrismaRaceIr = { ...baseSerIr, createUsesTxClient: false }
+    const p2002RetryIr: PrismaRaceIr = {
+      ...baseSerIr,
+      inTransaction: false,
+      txIsolation: "none",
+      findUsesTxClient: false,
+      createUsesTxClient: false,
+      catchInfo: { present: true, catchParam: "err", checksCodeEq: true, comparedCode: "P2002", recoveryAction: "return", fallsThroughToRethrow: false },
+    }
+    const p2025Ir: PrismaRaceIr = { ...p2002RetryIr, catchInfo: { ...p2002RetryIr.catchInfo, comparedCode: "P2025" } }
+    const rethrowIr: PrismaRaceIr = { ...p2002RetryIr, catchInfo: { ...p2002RetryIr.catchInfo, recoveryAction: "rethrow" } }
+
+    expect(buildPrismaRaceSmt2(baseSerIr)).toContain("(assert (= isoLevel 4))")
+    expect(buildPrismaRaceSmt2(readCommittedIr)).toContain("(assert (= isoLevel 2))")
+    expect(buildPrismaRaceSmt2(p2002RetryIr)).toContain("(assert (= catchErrCode 2002))")
+    expect(buildPrismaRaceSmt2(p2025Ir)).toContain("(assert (= catchErrCode 2025))")
+    expect(buildPrismaRaceSmt2(rethrowIr)).toContain("(assert (= catchAction 1))")
+
+    const [rSer, rRc, rEsc, rP2002, rP2025, rRethrow] = await Promise.all([
+      runZ3Smt2(buildPrismaRaceSmt2(baseSerIr), { logic: "QF_LIA", ruleId: "test/prisma-ser" }),
+      runZ3Smt2(buildPrismaRaceSmt2(readCommittedIr), { logic: "QF_LIA", ruleId: "test/prisma-rc" }),
+      runZ3Smt2(buildPrismaRaceSmt2(escapedCreateIr), { logic: "QF_LIA", ruleId: "test/prisma-esc" }),
+      runZ3Smt2(buildPrismaRaceSmt2(p2002RetryIr), { logic: "QF_LIA", ruleId: "test/prisma-p2002" }),
+      runZ3Smt2(buildPrismaRaceSmt2(p2025Ir), { logic: "QF_LIA", ruleId: "test/prisma-p2025" }),
+      runZ3Smt2(buildPrismaRaceSmt2(rethrowIr), { logic: "QF_LIA", ruleId: "test/prisma-rethrow" }),
+    ])
+    expect(rSer.status).toBe("unsat")
+    expect(rRc.status).toBe("sat")
+    expect(rEsc.status).toBe("sat")
+    expect(rP2002.status).toBe("unsat")
+    expect(rP2025.status).toBe("sat")
+    expect(rRethrow.status).toBe("sat")
+
+    const missingIr = await verifyPrismaObligationsWithBayleaf([
+      { ruleId: "prisma/find-then-create-race", file: "syn.ts", line: 1, subject: "prisma.user.create", safe: true, createMode: "UniqueConstraintRetry", message: "synthetic" },
+    ])
+    expect(missingIr.proved).toEqual([])
+    expect(missingIr.findings[0]?.severity).toBe("inconclusive")
+    expect(missingIr.findings[0]?.level).toBe("unverified")
+
+    const code = [
+      'import type { PrismaClient } from "@prisma/client"',
+      "export async function logLiteralOnly(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e) { console.log("TODO: handle P2002 later"); throw e }',
+      "}",
+      "export async function rethrowOnP2002(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code === "P2002") throw e }',
+      "}",
+      "export async function wrongCode(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code === "P2025") return prisma.user.findUnique({ where: { email } }); throw e }',
+      "}",
+      "export async function logOnlyBranch(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code === "P2002") { console.log("dup") } throw e }',
+      "}",
+      "export async function negatedGuardRecover(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code !== "P2002") throw e; return prisma.user.findUnique({ where: { email } }) }',
+      "}",
+    ].join("\n")
+    const out = await prismaFrameworkPlugin.verify({
+      codeFiles: [{ path: "src/p2002-cases.ts", code }],
+      tsxFiles: [],
+      allProjectPaths: ["src/p2002-cases.ts"],
+      timeoutMs: 15_000,
+    })
+    expect(out.findings.filter((f) => f.code === "prisma/find-then-create-race").length).toBe(4)
+    expect(out.proved.filter((p) => p.ruleId === "prisma/find-then-create-race").length).toBe(1)
+  }, 45_000)
+
+  test("final pass: P2002 rejects const-false conjunct, fallthrough retry, and incompatible find/create keys in Z3", async () => {
+    const baseIr: PrismaRaceIr = {
+      model: "invoice",
+      findMethod: "findUnique",
+      findWhereKeys: ["organizationId_slug"],
+      createDataKeys: ["organizationId", "slug", "amountCents"],
+      isUpsert: false,
+      inTransaction: false,
+      txIsolation: "none",
+      findUsesTxClient: false,
+      createUsesTxClient: false,
+      guardChecksAbsent: true,
+      catchInfo: { present: true, catchParam: "e", checksCodeEq: true, comparedCode: "P2002", recoveryAction: "return", fallsThroughToRethrow: false },
+    }
+    const mismatchIr: PrismaRaceIr = { ...baseIr, createDataKeys: ["organizationId", "title"] }
+    const emptyKeysIr: PrismaRaceIr = { ...baseIr, findWhereKeys: [] }
+    expect(buildPrismaRaceSmt2(baseIr)).toContain("(assert (= keysMatch")
+    const [rCompat, rMismatch, rEmpty] = await Promise.all([
+      runZ3Smt2(buildPrismaRaceSmt2(baseIr), { logic: "QF_LIA", ruleId: "test/prisma-key-compat" }),
+      runZ3Smt2(buildPrismaRaceSmt2(mismatchIr), { logic: "QF_LIA", ruleId: "test/prisma-key-mismatch" }),
+      runZ3Smt2(buildPrismaRaceSmt2(emptyKeysIr), { logic: "QF_LIA", ruleId: "test/prisma-key-empty" }),
+    ])
+    expect(rCompat.status).toBe("unsat")
+    expect(rMismatch.status).toBe("sat")
+    expect(rEmpty.status).toBe("sat")
+
+    const code = [
+      'import type { PrismaClient } from "@prisma/client"',
+      "const ENABLE_RETRY = false",
+      "export async function constFalseConjunct(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (ENABLE_RETRY && e?.code === "P2002") return prisma.user.findUnique({ where: { email } }); throw e }',
+      "}",
+      "export async function retryFallsThroughToThrow(prisma: PrismaClient, email: string) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code === "P2002") { await prisma.user.findUnique({ where: { email } }) } throw e }',
+      "}",
+      "export async function condReturnNoElse(prisma: PrismaClient, email: string, ok: boolean) {",
+      "  try {",
+      "    const existing = await prisma.user.findUnique({ where: { email } })",
+      "    if (!existing) return await prisma.user.create({ data: { email } })",
+      "    return existing",
+      '  } catch (e: any) { if (e?.code === "P2002") { if (ok) return prisma.user.findUnique({ where: { email } }) } throw e }',
+      "}",
+    ].join("\n")
+    const out = await prismaFrameworkPlugin.verify({
+      codeFiles: [{ path: "src/p2002-final.ts", code }],
+      tsxFiles: [],
+      allProjectPaths: ["src/p2002-final.ts"],
+      timeoutMs: 15_000,
+    })
+    expect(out.findings.filter((f) => f.code === "prisma/find-then-create-race").length).toBe(3)
+    expect(out.proved.filter((p) => p.ruleId === "prisma/find-then-create-race")).toEqual([])
   }, 45_000)
 
   const nativeBayleaf = findBayleafBinary()

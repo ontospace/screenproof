@@ -2,137 +2,25 @@
 import type { RuleDiagnostic } from "../../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../../receipt"
 import type { EngineReceipt } from "../../receipt"
-import {
-  interval,
-  intervalAdd,
-  intervalClamp,
-  intervalDiv,
-  intervalHull,
-  intervalMul,
-  intervalPowNonNeg,
-  intervalScale,
-  intervalSqrt,
-  intervalSub,
-  pointInterval,
-} from "../layout/interval"
+import { interval, intervalAdd, intervalClamp, intervalDiv, intervalHull, isFiniteInterval, intervalMul, intervalScale, intervalSub, pointInterval } from "../layout/interval"
 import type { Interval } from "../layout/interval"
 
-/** Concrete sRGB color with channels in `[0, 1]` and optional alpha in `[0, 1]`. */
-export interface RgbaColor {
-  readonly r: number
-  readonly g: number
-  readonly b: number
-  readonly a: number
-}
+import { parseColor, type ColorInput, type RgbaInterval } from "./parse"
+import { decimal, rationalPower } from "./power"
 
-/** Outward-rounded sRGB color interval for conservative compositing and dynamic/animated colors. */
-export interface RgbaInterval {
-  readonly r: Interval
-  readonly g: Interval
-  readonly b: Interval
-  readonly a: Interval
-}
+export { parseColor } from "./parse"
+export type { ColorInput, RgbaColor, RgbaInterval } from "./parse"
 
-/** Input accepted by color contrast and CVD verifiers. */
-export type ColorInput = string | RgbaColor | RgbaInterval | "currentColor" | "unknown"
-
-const clamp01 = (value: number): number => Math.max(0, Math.min(1, value))
-
-const isRgbaColor = (input: RgbaColor | RgbaInterval): input is RgbaColor => typeof input.r === "number"
-
-/** Parse `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, or `rgba()` into normalized `[0, 1]` RGBA. */
-export const parseColor = (input: ColorInput): { readonly ok: true; readonly value: RgbaInterval } | { readonly ok: false; readonly reason: string } => {
-  if (input === "currentColor" || input === "unknown") return { ok: false, reason: `unresolved color token '${input}'` }
-  if (typeof input !== "string") {
-    if (isRgbaColor(input)) {
-      return {
-        ok: true,
-        value: {
-          r: pointInterval(clamp01(input.r)),
-          g: pointInterval(clamp01(input.g)),
-          b: pointInterval(clamp01(input.b)),
-          a: pointInterval(clamp01(input.a)),
-        },
-      }
-    }
-    return {
-      ok: true,
-      value: {
-        r: intervalClamp(input.r, 0, 1),
-        g: intervalClamp(input.g, 0, 1),
-        b: intervalClamp(input.b, 0, 1),
-        a: intervalClamp(input.a, 0, 1),
-      },
-    }
-  }
-  const s = input.trim().toLowerCase()
-  if (s === "transparent") return { ok: true, value: { r: pointInterval(0), g: pointInterval(0), b: pointInterval(0), a: pointInterval(0) } }
-  if (s === "currentcolor" || s === "inherit" || s === "unknown") {
-    return { ok: false, reason: `unresolved CSS color keyword '${s}'` }
-  }
-  if (s.startsWith("#")) {
-    const hex = s.slice(1)
-    if (!/^[0-9a-f]+$/i.test(hex)) return { ok: false, reason: `invalid hex color '${input}'` }
-    if (hex.length === 3 || hex.length === 4) {
-      const r = Number.parseInt(hex[0]! + hex[0]!, 16) / 255
-      const g = Number.parseInt(hex[1]! + hex[1]!, 16) / 255
-      const b = Number.parseInt(hex[2]! + hex[2]!, 16) / 255
-      const a = hex.length === 4 ? Number.parseInt(hex[3]! + hex[3]!, 16) / 255 : 1
-      return { ok: true, value: { r: pointInterval(r), g: pointInterval(g), b: pointInterval(b), a: pointInterval(a) } }
-    }
-    if (hex.length === 6 || hex.length === 8) {
-      const r = Number.parseInt(hex.slice(0, 2), 16) / 255
-      const g = Number.parseInt(hex.slice(2, 4), 16) / 255
-      const b = Number.parseInt(hex.slice(4, 6), 16) / 255
-      const a = hex.length === 8 ? Number.parseInt(hex.slice(6, 8), 16) / 255 : 1
-      return { ok: true, value: { r: pointInterval(r), g: pointInterval(g), b: pointInterval(b), a: pointInterval(a) } }
-    }
-    return { ok: false, reason: `invalid hex color '${input}'` }
-  }
-  const fnMatch = /^rgba?\(([^)]+)\)$/.exec(s)
-  if (fnMatch !== null) {
-    const fnBody = fnMatch[1] ?? ""
-    const parts = fnBody
-      .split(/[,/]/)
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0)
-    if (parts.length < 3 || parts.length > 4) return { ok: false, reason: `invalid rgb/rgba syntax '${input}'` }
-    const nums = parts.map((p, idx) => {
-      const n = Number.parseFloat(p)
-      if (p.endsWith("%")) return n / 100
-      return idx < 3 ? n / 255 : n
-    })
-    if (nums.some((n) => !Number.isFinite(n))) return { ok: false, reason: `non-numeric channel in '${input}'` }
-    const r = nums[0] ?? 0
-    const g = nums[1] ?? 0
-    const b = nums[2] ?? 0
-    const a = nums[3] ?? 1
-    return {
-      ok: true,
-      value: {
-        r: pointInterval(clamp01(r)),
-        g: pointInterval(clamp01(g)),
-        b: pointInterval(clamp01(b)),
-        a: pointInterval(clamp01(a)),
-      },
-    }
-  }
-  return { ok: false, reason: `unsupported color format '${input}'` }
-}
-
-/** Outward-rounded sRGB-to-linear transfer function (WCAG 2.x threshold `0.04045`). */
-const linearizeScalar = (c: number): Interval => {
-  const x = clamp01(c)
-  if (x <= 0.04045) return intervalDiv(pointInterval(x), pointInterval(12.92))
-  const shifted = intervalDiv(intervalAdd(pointInterval(x), pointInterval(0.055)), pointInterval(1.055))
-  return intervalPowNonNeg(shifted, 2.4)
-}
-
-/** Outward-rounded monotonic sRGB linearization over a channel interval. */
+/** Enclose both sRGB transfer branches when the channel interval crosses the cutoff. */
 export const linearizeInterval = (ch: Interval): Interval => {
-  const loIv = linearizeScalar(ch.lo)
-  const hiIv = linearizeScalar(ch.hi)
-  return intervalClamp(intervalHull(loIv, hiIv), 0, 1)
+  const { lo, hi } = intervalClamp(ch, 0, 1)
+  if (lo === hi && (lo === 0 || lo === 1)) return pointInterval(lo)
+  const cutoff = decimal(0.04045)
+  const linear = lo <= cutoff.hi ? intervalDiv(interval(lo, Math.min(hi, cutoff.hi)), decimal(12.92)) : undefined
+  const shifted = hi >= cutoff.lo ? intervalDiv(intervalAdd(interval(Math.max(lo, cutoff.lo), hi), decimal(0.055)), decimal(1.055)) : undefined
+  const nonlinear = shifted === undefined ? undefined : rationalPower(shifted, 12, 5)
+  const enclosure = linear === undefined ? nonlinear! : nonlinear === undefined ? linear : intervalHull(linear, nonlinear)
+  return intervalClamp(enclosure, 0, 1)
 }
 
 /** Conservative outward-rounded alpha compositing `fg OVER bg`. */
@@ -148,9 +36,12 @@ export const compositeOverInterval = (fg: RgbaInterval, bg: RgbaInterval): RgbaI
 
 /** Outward-rounded WCAG 2.1/2.2 relative luminance interval `L in [0, 1]`. */
 export const relativeLuminanceInterval = (c: RgbaInterval): Interval => {
-  const r = intervalScale(linearizeInterval(c.r), 0.2126)
-  const g = intervalScale(linearizeInterval(c.g), 0.7152)
-  const b = intervalScale(linearizeInterval(c.b), 0.0722)
+  const channels = [c.r, c.g, c.b]
+  if (channels.every((ch) => ch.hi === 0)) return pointInterval(0)
+  if (channels.every((ch) => ch.lo === 1)) return pointInterval(1)
+  const r = intervalMul(linearizeInterval(c.r), decimal(0.2126))
+  const g = intervalMul(linearizeInterval(c.g), decimal(0.7152))
+  const b = intervalMul(linearizeInterval(c.b), decimal(0.0722))
   return intervalClamp(intervalAdd(intervalAdd(r, g), b), 0, 1)
 }
 
@@ -158,33 +49,48 @@ export const relativeLuminanceInterval = (c: RgbaInterval): Interval => {
 export const wcagContrastInterval = (l1: Interval, l2: Interval): Interval => {
   const lighter = interval(Math.max(l1.lo, l2.lo), Math.max(l1.hi, l2.hi))
   const darker = interval(Math.min(l1.lo, l2.lo), Math.min(l1.hi, l2.hi))
-  const raw = intervalDiv(intervalAdd(lighter, pointInterval(0.05)), intervalAdd(darker, pointInterval(0.05)))
-  return interval(Math.max(1, raw.lo), Math.max(1, raw.hi))
+  if (lighter.lo === 1 && darker.hi === 0) return pointInterval(21)
+  const offset = decimal(0.05)
+  const raw = intervalDiv(intervalAdd(lighter, offset), intervalAdd(darker, offset))
+  return intervalClamp(raw, 1, 21)
 }
 
-/** Opt-in WCAG 3.0 APCA perceptual contrast (`Lc` signed interval, 0.0.98G-4g constants). */
+const apcaLuminance = (c: RgbaInterval): Interval => {
+  const r = intervalMul(rationalPower(c.r, 12, 5), decimal(0.2126729))
+  const g = intervalMul(rationalPower(c.g, 12, 5), decimal(0.7151522))
+  const b = intervalMul(rationalPower(c.b, 12, 5), decimal(0.072175))
+  const sum = intervalAdd(intervalAdd(r, g), b)
+  const y = interval(Math.max(0, sum.lo), Math.max(0, sum.hi))
+  const black = decimal(0.022)
+  if (y.lo >= black.hi) return y
+  const dim = interval(y.lo, Math.min(y.hi, black.hi))
+  const soft = intervalAdd(dim, rationalPower(intervalSub(black, dim), 707, 500))
+  return y.hi < black.lo ? soft : intervalHull(soft, interval(Math.max(y.lo, black.lo), y.hi))
+}
+
+/** Opt-in APCA signed contrast (0.0.98G-4g constants). Each possible polarity and
+ * clipping branch contributes to the enclosure, including interior zero contrast.
+ */
 export const apcaContrastInterval = (fg: RgbaInterval, bg: RgbaInterval): Interval => {
-  const apcaY = (c: RgbaInterval): Interval => {
-    const r = intervalScale(intervalPowNonNeg(c.r, 2.4), 0.2126729)
-    const g = intervalScale(intervalPowNonNeg(c.g, 2.4), 0.7151522)
-    const b = intervalScale(intervalPowNonNeg(c.b, 2.4), 0.072175)
-    const y = intervalAdd(intervalAdd(r, g), b)
-    const softClamp = (v: number): number => (v < 0.022 ? v + Math.pow(0.022 - v, 1.414) : v)
-    return interval(softClamp(Math.max(0, y.lo)), softClamp(Math.max(0, y.hi)))
+  const yt = apcaLuminance(fg)
+  const yb = apcaLuminance(bg)
+  const delta = intervalSub(yb, yt)
+  const cutoff = decimal(0.0005)
+  const clip = decimal(0.1)
+  const offset = decimal(0.027)
+  const options: Interval[] = []
+  if (delta.lo <= cutoff.hi && delta.hi >= -cutoff.hi) options.push(pointInterval(0))
+  if (delta.hi >= cutoff.lo) {
+    const raw = intervalMul(intervalSub(rationalPower(yb, 14, 25), rationalPower(yt, 57, 100)), decimal(1.14))
+    if (raw.lo < clip.hi) options.push(pointInterval(0))
+    if (raw.hi >= clip.lo) options.push(intervalScale(intervalSub(interval(Math.max(raw.lo, clip.lo), raw.hi), offset), 100))
   }
-  const calc = (yt: number, yb: number): number => {
-    if (Math.abs(yb - yt) < 0.0005) return 0
-    if (yb > yt) {
-      const sapc = (Math.pow(yb, 0.56) - Math.pow(yt, 0.57)) * 1.14
-      return sapc < 0.1 ? 0 : (sapc - 0.027) * 100
-    }
-    const sapc = (Math.pow(yb, 0.65) - Math.pow(yt, 0.62)) * 1.14
-    return sapc > -0.1 ? 0 : (sapc + 0.027) * 100
+  if (delta.lo <= -cutoff.lo) {
+    const raw = intervalMul(intervalSub(rationalPower(yb, 13, 20), rationalPower(yt, 31, 50)), decimal(1.14))
+    if (raw.hi > -clip.hi) options.push(pointInterval(0))
+    if (raw.lo <= -clip.lo) options.push(intervalScale(intervalAdd(interval(raw.lo, Math.min(raw.hi, -clip.lo)), offset), 100))
   }
-  const ytIv = apcaY(fg)
-  const ybIv = apcaY(bg)
-  const corners = [calc(ytIv.lo, ybIv.lo), calc(ytIv.lo, ybIv.hi), calc(ytIv.hi, ybIv.lo), calc(ytIv.hi, ybIv.hi)]
-  return interval(Math.min(...corners), Math.max(...corners))
+  return options.reduce((hull, part) => intervalHull(hull, part), { lo: Infinity, hi: -Infinity })
 }
 
 /** Result of P14 contrast verification. */
@@ -196,10 +102,38 @@ export interface ContrastCheckResult {
   readonly receipt?: EngineReceipt
 }
 
-/**
- * P14: Legally normative WCAG 2.1/2.2 contrast verifier (default in `a11yStrict`) with opt-in APCA.
- * Uses outward-rounded interval arithmetic for conservative alpha compositing and returns `inconclusive` when backdrop or `currentColor` is unknown.
- */
+const validationFailure = (id: string, reason: string, malformed: boolean): ContrastCheckResult => ({
+  status: malformed ? "failed" : "inconclusive",
+  ratio: interval(1, 21),
+  diagnostics: [
+    {
+      ruleId: "screenproof/color-contrast",
+      severity: malformed ? "error" : "inconclusive",
+      location: id,
+      message: `Contrast check for '${id}' could not evaluate the model (${reason}).`,
+      proofLevel: "unverified",
+    },
+  ],
+})
+
+const showColor = (color: RgbaInterval): readonly number[] => [color.r.lo, color.g.lo, color.b.lo, color.a.lo]
+
+const colorSamples = (raw: ColorInput, color: RgbaInterval): readonly RgbaInterval[] => {
+  if (typeof raw === "string") return [color]
+  const sample = (side: keyof Interval): RgbaInterval => ({
+    r: pointInterval(color.r[side]),
+    g: pointInterval(color.g[side]),
+    b: pointInterval(color.b[side]),
+    a: pointInterval(color.a[side]),
+  })
+  return [sample("lo"), sample("hi")]
+}
+
+const effective = (fg: RgbaInterval, bg: RgbaInterval): RgbaInterval => (fg.a.lo < 1 ? compositeOverInterval(fg, bg) : fg)
+
+const maxAbs = (range: Interval): number => Math.max(Math.abs(range.lo), Math.abs(range.hi))
+
+/** Verify WCAG 2.1/2.2 contrast and optional APCA over conservative sRGB intervals. */
 export const checkContrast = (input: {
   readonly id: string
   readonly foreground: ColorInput
@@ -209,77 +143,83 @@ export const checkContrast = (input: {
   readonly includeApca?: boolean
   readonly minApcaLc?: number
 }): ContrastCheckResult => {
-  const minRatio = input.minRatio ?? (input.isLargeText === true ? 3.0 : 4.5)
+  const minRatio = input.minRatio === undefined ? (input.isLargeText === true ? 3 : 4.5) : input.minRatio
+  if (!Number.isFinite(minRatio) || minRatio < 1 || minRatio > 21) {
+    return validationFailure(input.id, "minimum WCAG ratio must be finite and in [1, 21]", true)
+  }
+  const minApca = input.minApcaLc
+  if (minApca !== undefined && (!Number.isFinite(minApca) || minApca < 0)) {
+    return validationFailure(input.id, "minimum absolute APCA Lc must be finite and nonnegative", true)
+  }
   const fg = parseColor(input.foreground)
   const bg = parseColor(input.background)
-  if (!fg.ok || !bg.ok || bg.value.a.lo < 1) {
-    const reason = !fg.ok ? `foreground: ${fg.reason}` : !bg.ok ? `background: ${bg.reason}` : `background: translucent or transparent backdrop (alpha ${bg.value.a.lo})`
+  if (!fg.ok) return validationFailure(input.id, `foreground: ${fg.reason}`, fg.malformed)
+  if (!bg.ok) return validationFailure(input.id, `background: ${bg.reason}`, bg.malformed)
+  if (bg.value.a.lo < 1) return validationFailure(input.id, "backdrop behind the translucent background is unknown", false)
+
+  const effectiveFg = effective(fg.value, bg.value)
+  const ratio = wcagContrastInterval(relativeLuminanceInterval(effectiveFg), relativeLuminanceInterval(bg.value))
+  const apcaLc = input.includeApca === true || minApca !== undefined ? apcaContrastInterval(effectiveFg, bg.value) : undefined
+  if (!isFiniteInterval(ratio) || (apcaLc !== undefined && !isFiniteInterval(apcaLc))) {
+    return validationFailure(input.id, "interval arithmetic produced an invalid enclosure", false)
+  }
+  const measurements = { ratio, ...(apcaLc === undefined ? {} : { apcaLc }) }
+  if (ratio.lo < minRatio) {
+    const failed = ratio.hi < minRatio
     return {
-      status: "inconclusive",
-      ratio: interval(1, 21),
+      status: failed ? "failed" : "inconclusive",
+      ...measurements,
       diagnostics: [
         {
           ruleId: "screenproof/color-contrast",
-          severity: "inconclusive",
+          severity: failed ? "error" : "inconclusive",
           location: input.id,
-          message: `Contrast check for '${input.id}' is inconclusive (${reason}).`,
-          proofLevel: "interval-proved",
+          message: `WCAG contrast interval [${ratio.lo.toFixed(2)}, ${ratio.hi.toFixed(2)}] ${failed ? "is below" : "straddles"} required ${minRatio}:1.`,
+          proofLevel: failed ? "interval-proved" : "unverified",
         },
       ],
     }
   }
-  const effectiveFg = fg.value.a.lo < 1 ? compositeOverInterval(fg.value, bg.value) : fg.value
-  const lf = relativeLuminanceInterval(effectiveFg)
-  const lb = relativeLuminanceInterval(bg.value)
-  const ratio = wcagContrastInterval(lf, lb)
-  const apcaLc = input.includeApca === true || input.minApcaLc !== undefined ? apcaContrastInterval(effectiveFg, bg.value) : undefined
-  const diagnostics: RuleDiagnostic[] = []
 
-  if (ratio.hi < minRatio) {
-    diagnostics.push({
-      ruleId: "screenproof/color-contrast",
-      severity: "error",
-      location: input.id,
-      message: `WCAG contrast [${ratio.lo.toFixed(2)}, ${ratio.hi.toFixed(2)}] is below required ${minRatio}:1.`,
-      proofLevel: "interval-proved",
-    })
-    return { status: "failed", ratio, ...(apcaLc !== undefined ? { apcaLc } : {}), diagnostics }
-  }
-  if (ratio.lo < minRatio) {
-    diagnostics.push({
-      ruleId: "screenproof/color-contrast",
-      severity: "inconclusive",
-      location: input.id,
-      message: `WCAG contrast interval [${ratio.lo.toFixed(2)}, ${ratio.hi.toFixed(2)}] straddles required ${minRatio}:1.`,
-      proofLevel: "interval-proved",
-    })
-    return { status: "inconclusive", ratio, ...(apcaLc !== undefined ? { apcaLc } : {}), diagnostics }
-  }
-  if (input.minApcaLc !== undefined && apcaLc !== undefined) {
-    const minAbsApcaLc = apcaLc.lo <= 0 && apcaLc.hi >= 0 ? 0 : Math.min(Math.abs(apcaLc.lo), Math.abs(apcaLc.hi))
-    if (minAbsApcaLc < input.minApcaLc) {
-      diagnostics.push({
-        ruleId: "screenproof/color-apca",
-        severity: "error",
-        location: input.id,
-        message: `Opt-in APCA Lc interval [${apcaLc.lo.toFixed(1)}, ${apcaLc.hi.toFixed(1)}] has worst-case |Lc|=${minAbsApcaLc.toFixed(1)} below |${input.minApcaLc}|.`,
-        proofLevel: "interval-proved",
-      })
-      return { status: "failed", ratio, apcaLc, diagnostics }
+  if (minApca !== undefined && apcaLc !== undefined) {
+    const minAbs = apcaLc.lo <= 0 && apcaLc.hi >= 0 ? 0 : Math.min(Math.abs(apcaLc.lo), Math.abs(apcaLc.hi))
+    if (minAbs < minApca) {
+      const fgChoices = colorSamples(input.foreground, fg.value)
+      const bgChoices = colorSamples(input.background, bg.value)
+      const counterexample = fgChoices.flatMap((f) => bgChoices.map((b) => ({ f, b }))).find(({ f, b }) => maxAbs(apcaContrastInterval(effective(f, b), b)) < minApca)
+      const failed = maxAbs(apcaLc) < minApca || counterexample !== undefined
+      const message = failed
+        ? `Opt-in APCA found a color pair below the required |Lc| of ${minApca}.`
+        : `Opt-in APCA Lc interval [${apcaLc.lo.toFixed(1)}, ${apcaLc.hi.toFixed(1)}] cannot establish |Lc| of at least ${minApca}.`
+      return {
+        status: failed ? "failed" : "inconclusive",
+        ...measurements,
+        diagnostics: [
+          {
+            ruleId: "screenproof/color-apca",
+            severity: failed ? "error" : "inconclusive",
+            location: input.id,
+            message,
+            proofLevel: failed ? "interval-proved" : "unverified",
+            ...(counterexample !== undefined && typeof input.foreground !== "string" && typeof input.background !== "string"
+              ? { counterexample: JSON.stringify({ foreground: showColor(counterexample.f), background: showColor(counterexample.b) }) }
+              : {}),
+          },
+        ],
+      }
     }
   }
 
   return {
     status: "proved",
-    ratio,
-    ...(apcaLc !== undefined ? { apcaLc } : {}),
+    ...measurements,
     diagnostics: [],
     receipt: mintEngineReceipt({
       ruleId: "screenproof/color-contrast",
       engine: "interval",
       status: "proved",
-      queryDigest: computeDigest(`contrast:${input.id}:${ratio.lo}:${ratio.hi}`),
-      assertionCount: 1,
+      queryDigest: computeDigest(JSON.stringify({ check: "srgb-wcag-apca", id: input.id, foreground: fg.value, background: bg.value, minRatio, minApca, ...measurements })),
+      assertionCount: minApca === undefined ? 1 : 2,
     }),
   }
 }
@@ -309,7 +249,7 @@ const MACHADO_MATRICES: Readonly<Record<CvdKind, readonly [readonly [number, num
 export const simulateCvdInterval = (c: RgbaInterval, kind: CvdKind): RgbaInterval => {
   const m = MACHADO_MATRICES[kind]
   const applyRow = (row: readonly [number, number, number]): Interval => {
-    const sum = intervalAdd(intervalAdd(intervalScale(c.r, row[0]), intervalScale(c.g, row[1])), intervalScale(c.b, row[2]))
+    const sum = intervalAdd(intervalAdd(intervalMul(c.r, decimal(row[0])), intervalMul(c.g, decimal(row[1]))), intervalMul(c.b, decimal(row[2])))
     return intervalClamp(sum, 0, 1)
   }
   return { r: applyRow(m[0]), g: applyRow(m[1]), b: applyRow(m[2]), a: c.a }
@@ -329,9 +269,9 @@ const colorDistanceInterval = (a: RgbaInterval, b: RgbaInterval): Interval => {
     if (diff.lo <= 0 && diff.hi >= 0) return interval(0, sq.hi)
     return interval(Math.max(0, sq.lo), sq.hi)
   }
-  // Normalized redmean-weighted Euclidean distance in [0, 1] space (max weights sum = 9).
+  // Fixed channel weights sum to 9, so the normalized distance lies in [0, 1].
   const sum = intervalAdd(intervalAdd(intervalScale(d(a.r, b.r), 2), intervalScale(d(a.g, b.g), 4)), intervalScale(d(a.b, b.b), 3))
-  return intervalSqrt(intervalDiv(sum, pointInterval(9)))
+  return rationalPower(intervalDiv(sum, pointInterval(9)), 1, 2)
 }
 
 /** Pair of UI state colors checked for CVD non-color-dependence. */
@@ -352,20 +292,34 @@ export const checkCvdNonDependence = (
   let assertions = 0
   const kinds: readonly CvdKind[] = ["protanopia", "deuteranopia", "tritanopia"]
 
-  for (const pair of pairs) {
-    if (pair.hasNonColorIndicator === true) {
-      assertions += 1
-      continue
+  if (!Number.isFinite(minDistance) || minDistance < 0) {
+    return {
+      ok: false,
+      diagnostics: [
+        {
+          ruleId: "screenproof/cvd-non-dependence",
+          severity: "error",
+          location: "minDistance",
+          message: "Minimum CVD distance must be finite and nonnegative.",
+          proofLevel: "unverified",
+        },
+      ],
     }
+  }
+
+  for (const pair of pairs) {
+    if (pair.hasNonColorIndicator === true) continue
     const ca = parseColor(pair.colorA)
     const cb = parseColor(pair.colorB)
-    if (!ca.ok || !cb.ok) {
+    if (!ca.ok || !cb.ok || ca.value.a.lo < 1 || cb.value.a.lo < 1) {
+      const invalid = (!ca.ok && ca.malformed) || (!cb.ok && cb.malformed)
+      const reason = !ca.ok ? ca.reason : !cb.ok ? cb.reason : "unknown backdrop behind a translucent color"
       diagnostics.push({
         ruleId: "screenproof/cvd-non-dependence",
-        severity: "inconclusive",
+        severity: invalid ? "error" : "inconclusive",
         location: pair.id,
-        message: `CVD check for '${pair.id}' is inconclusive due to unresolved color token.`,
-        proofLevel: "interval-proved",
+        message: `CVD check for '${pair.id}' could not evaluate the model (${reason}).`,
+        proofLevel: "unverified",
       })
       continue
     }
@@ -376,13 +330,14 @@ export const checkCvdNonDependence = (
       const sa = simulateCvdInterval(linA, kind)
       const sb = simulateCvdInterval(linB, kind)
       const dist = colorDistanceInterval(sa, sb)
-      if (dist.lo < minDistance) {
+      if (!isFiniteInterval(dist) || dist.lo < minDistance) {
+        const failed = isFiniteInterval(dist) && dist.hi < minDistance
         diagnostics.push({
           ruleId: "screenproof/cvd-non-dependence",
-          severity: "error",
+          severity: failed ? "error" : "inconclusive",
           location: `${pair.id}:${kind}`,
-          message: `States in '${pair.id}' are indistinguishable under ${kind} (distance [${dist.lo.toFixed(3)}, ${dist.hi.toFixed(3)}] < ${minDistance}) with no non-color indicator.`,
-          proofLevel: "interval-proved",
+          message: `Distance [${dist.lo.toFixed(3)}, ${dist.hi.toFixed(3)}] under ${kind} ${failed ? "is below" : "cannot establish"} required distance ${minDistance}.`,
+          proofLevel: failed ? "interval-proved" : "unverified",
         })
       }
     }
@@ -398,7 +353,7 @@ export const checkCvdNonDependence = (
             ruleId: "screenproof/cvd-non-dependence",
             engine: "interval",
             status: "proved",
-            queryDigest: computeDigest(`cvd:${assertions}`),
+            queryDigest: computeDigest(JSON.stringify({ check: "machado-cvd-1.0", pairs, minDistance })),
             assertionCount: assertions,
           })
         : undefined,

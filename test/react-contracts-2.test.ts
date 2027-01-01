@@ -1,5 +1,6 @@
 // React contract verification tests: transitions and Suspense.
 import { describe, expect, test } from "bun:test"
+import { verifyRefsLifecycle } from "../src/verify/deep/react-tree/refs-lifecycle"
 import { verifyTransitionsSuspense } from "../src/verify/deep/react-tree/transitions-suspense"
 import { assertLegibleResult } from "./helpers/react-contract-asserts"
 
@@ -15,6 +16,8 @@ describe("verifyTransitionsSuspense", () => {
       {
         path: "src/Search.tsx",
         code: `
+          import {startTransition,useTransition,useState} from "react"
+          const loadRows=()=>Promise.resolve(["result"])
           export function Search() {
             const [, setResults] = useState<string[]>([])
             const run = () => {
@@ -36,6 +39,8 @@ describe("verifyTransitionsSuspense", () => {
       {
         path: "src/Search.tsx",
         code: `
+          import {startTransition,useTransition,useState} from "react"
+          const loadRows=()=>Promise.resolve(["result"])
           export function Search() {
             const [, setResults] = useState<string[]>([])
             const [, startNav] = useTransition()
@@ -95,6 +100,7 @@ describe("verifyTransitionsSuspense", () => {
       {
         path: "src/Form.tsx",
         code: `
+          import {useActionState} from "react"
           export function Form() {
             const [state, action] = useActionState(async (_prev: unknown, fd: FormData) => {
               const res = await fetch("/api/save", { method: "POST", body: fd })
@@ -113,6 +119,7 @@ describe("verifyTransitionsSuspense", () => {
       {
         path: "src/Form.tsx",
         code: `
+          import {useActionState} from "react"
           export function Form() {
             const [state, action] = useActionState(async (_prev: unknown, fd: FormData) => {
               try {
@@ -131,67 +138,38 @@ describe("verifyTransitionsSuspense", () => {
     expect(good.findings).toEqual([])
   })
 
-  test("react-error-boundary-async-or-event: flags missing resetKeys, event throws, and async expectations", async () => {
-    const badRoute = await verifyTransitionsSuspense([
-      {
-        path: "src/Order.tsx",
-        code: `
-          export function Order({ entityId }: { entityId: string }) {
-            return (
-              <ErrorBoundary fallback={<p>Oops</p>}>
-                <OrderDetail entityId={entityId} />
-              </ErrorBoundary>
-            )
+  test("react-error-boundary-async-or-event: checks synchronous and asynchronous handlers, including a boundary declared in the handler's own component", async () => {
+    const testHandlers = (handlers: string) =>
+      verifyTransitionsSuspense([
+        {
+          path: "src/Save.tsx",
+          code: `
+          import {ErrorBoundary} from "react-error-boundary"
+          export function Save(){
+            return <ErrorBoundary fallback={<p>Oops</p>}>
+              ${handlers}
+            </ErrorBoundary>
           }
-        `,
-      },
-    ])
-    expect(badRoute.ok).toBe(false)
-    expect(badRoute.findings.some((f) => f.code === "react-error-boundary-async-or-event")).toBe(true)
-    assertLegibleResult(badRoute)
-
-    const badEvent = await verifyTransitionsSuspense([
-      {
-        path: "src/Save.tsx",
-        code: `
-          export function Save() {
-            // ErrorBoundary will catch async fetch rejections here
-            return (
-              <ErrorBoundary resetKeys={["save"]} fallback={<p>Err</p>}>
-                <button onClick={() => { throw new Error("boom") }}>Save</button>
-              </ErrorBoundary>
-            )
-          }
-        `,
-      },
-    ])
-    expect(badEvent.ok).toBe(false)
-    expect(badEvent.findings.filter((f) => f.code === "react-error-boundary-async-or-event").length).toBeGreaterThanOrEqual(2)
-    assertLegibleResult(badEvent)
-
-    const good = await verifyTransitionsSuspense([
-      {
-        path: "src/Order.tsx",
-        code: `
-          export function Order({ entityId }: { entityId: string }) {
-            return (
-              <ErrorBoundary resetKeys={[entityId]} fallback={<p>Oops</p>}>
-                <OrderDetail entityId={entityId} />
-              </ErrorBoundary>
-            )
-          }
-        `,
-      },
-    ])
-    expect(good.ok).toBe(true)
+      `,
+        },
+      ])
+    const bad = await testHandlers(`
+      <button onClick={()=>{throw new Error("boom")}}>Throw</button>
+      <button onClick={async()=>{await Promise.resolve();throw new Error("late")}}>Reject</button>
+    `)
+    expect(bad.findings.filter((f) => f.code === "react-error-boundary-async-or-event" && f.severity === "error")).toHaveLength(2)
+    assertLegibleResult(bad)
+    const good = await testHandlers(`<button onClick={async()=>{try{await Promise.reject("oops")}catch{return}}}>Caught</button>`)
     expect(good.findings).toEqual([])
+    expect(good.proved.some((p) => p.ruleId === "deep/react/react-error-boundary-async-or-event")).toBe(true)
   })
 
   test("react-effect-cleanup-throw: flags synchronous throw in cleanup and passes guarded cleanup", async () => {
-    const bad = await verifyTransitionsSuspense([
+    const bad = await verifyRefsLifecycle([
       {
         path: "src/Socket.tsx",
         code: `
+          import {useEffect,useLayoutEffect} from "react"
           export function Socket() {
             useEffect(() => {
               return () => {
@@ -207,15 +185,16 @@ describe("verifyTransitionsSuspense", () => {
     expect(bad.findings.some((f) => f.code === "react-effect-cleanup-throw")).toBe(true)
     assertLegibleResult(bad)
 
-    const good = await verifyTransitionsSuspense([
+    const good = await verifyRefsLifecycle([
       {
         path: "src/Socket.tsx",
         code: `
+          import {useEffect,useLayoutEffect} from "react"
           export function Socket() {
             useLayoutEffect(() => {
               return () => {
                 try {
-                  closeSocket()
+                  throw new Error("close failed")
                 } catch (err) {
                   console.error(err)
                 }

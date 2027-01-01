@@ -132,10 +132,36 @@ export const treeShakeIrModule = (mod: IrModule): IrModule => {
         visitExpr(e.target, locals)
         visitExpr(e.index, locals)
         return
+      case "indexUpdate":
+        visitExpr(e.target, locals)
+        visitExpr(e.index, locals)
+        visitExpr(e.value, locals)
+        return
+      case "tupleItem":
+        visitType(e.type)
+        visitExpr(e.target, locals)
+        return
+      case "seqInit": {
+        visitType(e.elemType)
+        visitExpr(e.len, locals)
+        const next = new Set(locals).add(e.name)
+        visitExpr(e.guard, next)
+        visitExpr(e.body, next)
+        return
+      }
+      case "mapInit": {
+        visitType(e.keyType)
+        visitType(e.valueType)
+        visitExpr(e.target, locals)
+        visitExpr(e.body, new Set(locals).add(e.name))
+        return
+      }
       case "let": {
+        if (e.bindingType !== undefined) visitType(e.bindingType)
         visitExpr(e.value, locals)
         const next = new Set(locals)
         next.add(e.name)
+        for (const check of e.checks ?? []) visitExpr(check, next)
         visitExpr(e.body, next)
         return
       }
@@ -201,11 +227,13 @@ export const treeShakeIrModule = (mod: IrModule): IrModule => {
           locals.add(s.name)
           break
         case "assign":
+          if (s.referenceTarget !== undefined) visitExpr(s.referenceTarget, locals)
           if (s.index !== undefined) visitExpr(s.index, locals)
           visitExpr(s.value, locals)
           break
         case "return":
           if (s.value !== undefined) visitExpr(s.value, locals)
+          if (s.identity !== undefined) visitExpr(s.identity, locals)
           break
         case "assert":
         case "expr":
@@ -216,7 +244,8 @@ export const treeShakeIrModule = (mod: IrModule): IrModule => {
           locals.add(s.target)
           break
         case "ghost":
-          scanRaw(s.code, locals)
+          visitExpr(s.expr, locals)
+          if (s.declare) locals.add(s.name)
           break
         case "block":
           visitStmts(s.stmts, new Set(locals))
@@ -247,6 +276,10 @@ export const treeShakeIrModule = (mod: IrModule): IrModule => {
   while (fnQueue.length > 0 || typeQueue.length > 0 || constQueue.length > 0) {
     while (fnQueue.length > 0) {
       const fn = fnQueue.shift()!
+      for (const callee of fn.expandedCalls ?? []) {
+        const dependency = fnByDafny.get(callee)
+        if (dependency?.ensures.length) enqueueFn(dependency)
+      }
       const locals = new Set(fn.params.map((p) => p.name))
       for (const p of fn.params) visitType(p.type)
       visitType(fn.returnType)

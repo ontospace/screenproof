@@ -1,282 +1,195 @@
-// P10 weak (observational) bisimulation via partition refinement abstracting silent tau steps.
+// Weak bisimulation on the reachable disjoint union, with separate may/must guard relations.
+import { guaranteed } from "../statechart/guards"
 import { expandStatechart } from "../statechart/expand"
-import type { Statechart } from "../statechart/types"
+import type { ExpandedEdge, Statechart, StatechartFinding } from "../statechart/types"
+import { shortestWitness, surface, type Graph, type Surface } from "./graph"
 import { isPlasticityClean, isSameBlock } from "./rules"
 import type { MultiSurfacePlasticityReport, PlasticityLts, PlasticityOptions, PlasticityReport } from "./types"
 
-const TAU = "tau"
-
-/** Convert a hierarchical/parallel `Statechart` into a `PlasticityLts` (unguarded/unkeyed transitions become `tau`). */
-export const statechartToPlasticityLts = (chart: Statechart): PlasticityLts => {
-  const expanded = expandStatechart(chart)
-  const states = expanded.configurations.map((cfg) => cfg.key)
-  const recoveryTargets = expanded.configurations.filter((cfg) => cfg.isRecoveryTarget).map((cfg) => cfg.key)
-  const transitions = expanded.edges.map((edge) => ({
-    from: edge.fromKey,
-    to: edge.toKey,
-    label: edge.actionKey ?? (edge.kind === "recovery" ? `recovery:${edge.event}` : TAU),
-    isRecovery: edge.kind === "recovery",
-  }))
+/** Convert a hierarchical chart. An unkeyed, non-recovery transition is internal. */
+export const statechartToPlasticityLts = (chart: Statechart, options?: PlasticityOptions): PlasticityLts => {
+  const findings: StatechartFinding[] = []
+  const expanded = expandStatechart(chart, options, findings)
+  const alternatives = new Map<string, ExpandedEdge[]>()
+  const label = (edge: ExpandedEdge) => edge.actionKey ?? (edge.kind === "recovery" ? "recovery:" + edge.event : "tau")
+  for (const edge of expanded.edges) {
+    const key = JSON.stringify([edge.fromKey, edge.toKey, label(edge), edge.kind === "recovery"])
+    const group = alternatives.get(key) ?? []
+    group.push(edge)
+    alternatives.set(key, group)
+  }
+  const transitions = [...alternatives.values()].map((group) => {
+    const edge = group[0]!
+    return { from: edge.fromKey, to: edge.toKey, label: label(edge), isRecovery: edge.kind === "recovery", ...(guaranteed(group) ? {} : { optional: true }) }
+  })
   return {
     id: chart.id,
     initial: expanded.initialKey ?? chart.initial,
-    states,
-    recoveryTargets,
+    states: expanded.configurations.map((cfg) => cfg.key),
+    recoveryTargets: expanded.configurations.filter((cfg) => cfg.isRecoveryTarget).map((cfg) => cfg.key),
     transitions,
+    ...(expanded.inconclusive ? { incompleteReason: findings.map((f) => f.message).join(" ") || "Incomplete source expansion." } : {}),
   }
 }
 
-interface WeakModel {
-  readonly id: string
-  readonly initial: number
-  readonly count: number
-  readonly recoveryFlag: Uint8Array
-  readonly tauClosure: number[][]
-  readonly weakSteps: Map<string, number[][]>
-  readonly observableActions: Set<string>
-  readonly recoveryActions: Set<string>
+// Partition refinement is monotone. Include the old block in each signature so a split
+// can never be undone. Labels are untrusted strings, including separators and control bytes.
+const partition = (a: Graph, b: Graph, preserveRecovery: boolean): { equivalent: boolean; count: number } => {
+  const n = a.count + b.count
+  const blocks = new Int32Array(n)
+  if (preserveRecovery) {
+    for (const state of a.recovery) blocks[state] = 1
+    for (const state of b.recovery) blocks[state + a.count] = 1
+  }
+  let count = new Set(blocks).size
+  for (;;) {
+    const next = new Int32Array(n)
+    const signatures = new Map<string, number>()
+    for (let state = 0; state < n; state += 1) {
+      const offset = state < a.count ? 0 : a.count
+      const steps = (state < a.count ? a : b).steps(state - offset)
+      const signature = [...steps.keys()].sort().map((key) => {
+        const destinations = new Set<number>()
+        for (const dest of steps.get(key) ?? []) destinations.add(blocks[dest + offset]!)
+        return [key, [...destinations].sort((x, y) => x - y)]
+      })
+      const key = JSON.stringify([blocks[state], signature])
+      const block = signatures.get(key) ?? signatures.size
+      signatures.set(key, block)
+      next[state] = block
+    }
+    blocks.set(next)
+    if (signatures.size === count) return { count, equivalent: isSameBlock(blocks[a.initial]!, blocks[a.count + b.initial]!) }
+    count = signatures.size
+  }
 }
 
-const buildWeakModel = (lts: PlasticityLts, offset: number): WeakModel => {
-  const stateIndex = new Map<string, number>()
-  lts.states.forEach((s, i) => stateIndex.set(s, i))
-  const n = lts.states.length
-  const recoverySet = new Set(lts.recoveryTargets ?? [])
-  const recoveryFlag = new Uint8Array(n)
-  lts.states.forEach((s, i) => {
-    if (recoverySet.has(s)) recoveryFlag[i] = 1
-  })
+interface Position {
+  readonly left: number
+  readonly right: number
+  readonly usedBy: ReplySet[]
+  lost: boolean
+}
 
-  const tauAdj: number[][] = Array.from({ length: n }, () => [])
-  const actionAdj = new Map<string, number[][]>()
-  const observableActions = new Set<string>()
-  const recoveryActions = new Set<string>()
+interface ReplySet {
+  readonly position: Position
+  remaining: number
+}
 
-  for (const tx of lts.transitions) {
-    const u = stateIndex.get(tx.from)
-    const v = stateIndex.get(tx.to)
-    if (u === undefined || v === undefined) continue
-    if (tx.label === TAU || tx.label.length === 0) {
-      tauAdj[u]?.push(v)
-    } else {
-      observableActions.add(tx.label)
-      if (tx.isRecovery === true) recoveryActions.add(tx.label)
-      let adj = actionAdj.get(tx.label)
-      if (adj === undefined) {
-        adj = Array.from({ length: n }, () => [])
-        actionAdj.set(tx.label, adj)
-      }
-      adj[u]?.push(v)
+// Every concrete weak step lies between the mandatory and possible relations. A winning
+// defender against any possible challenge using only mandatory replies proves equivalence.
+// Losing even with possible replies against mandatory challenges refutes it. Compute the
+// greatest fixed point by propagating losses through the reachable game arena.
+const defend = (a: Surface, b: Surface, robust: boolean, preserveRecovery: boolean): boolean => {
+  const arena = new Map<string, Position>()
+  const pending: Position[] = []
+  const position = (left: number, right: number): Position => {
+    const key = left + "," + right
+    const existing = arena.get(key)
+    if (existing) return existing
+    const pair: Position = { left, right, usedBy: [], lost: false }
+    arena.set(key, pair)
+    return pair
+  }
+  const lose = (pair: Position): void => {
+    if (!pair.lost) {
+      pair.lost = true
+      pending.push(pair)
     }
   }
-
-  // Reflexive-transitive tau closure per state.
-  const tauClosure: number[][] = Array.from({ length: n }, (_, start) => {
-    const visited = new Set<number>([start])
-    const queue = [start]
-    let head = 0
-    while (head < queue.length) {
-      const cur = queue[head]
-      head += 1
-      if (cur === undefined) break
-      for (const nxt of tauAdj[cur] ?? []) {
-        if (!visited.has(nxt)) {
-          visited.add(nxt)
-          queue.push(nxt)
-        }
+  const start = position(a.may.initial, b.may.initial)
+  const challenge = (pair: Position, reverse: boolean): void => {
+    const source = reverse ? b : a
+    const target = reverse ? a : b
+    const attacks = (robust ? source.may : source.must).steps(reverse ? pair.right : pair.left)
+    const replies = (robust ? target.must : target.may).steps(reverse ? pair.left : pair.right)
+    for (const [key, moves] of attacks) {
+      const choices = replies.get(key)
+      if (choices === undefined) {
+        lose(pair)
+        return
       }
-    }
-    return [...visited].map((i) => i + offset)
-  })
-
-  // Weak observable steps: tau* · a · tau*
-  const weakSteps = new Map<string, number[][]>()
-  for (const action of observableActions) {
-    const adj = actionAdj.get(action)
-    const perState: number[][] = Array.from({ length: n }, (_, s) => {
-      const afterFirstTau = tauClosure[s] ?? []
-      const targets = new Set<number>()
-      for (const midGlobal of afterFirstTau) {
-        const mid = midGlobal - offset
-        for (const afterAct of adj?.[mid] ?? []) {
-          for (const endGlobal of tauClosure[afterAct] ?? []) {
-            targets.add(endGlobal)
-          }
-        }
-      }
-      return [...targets]
-    })
-    weakSteps.set(action, perState)
-  }
-
-  return {
-    id: lts.id,
-    initial: (stateIndex.get(lts.initial) ?? 0) + offset,
-    count: n,
-    recoveryFlag,
-    tauClosure,
-    weakSteps,
-    observableActions,
-    recoveryActions,
-  }
-}
-
-const getWeakSteps = (modelA: WeakModel, modelB: WeakModel, globalState: number, action: string): number[] =>
-  globalState < modelA.count ? (modelA.weakSteps.get(action)?.[globalState] ?? []) : (modelB.weakSteps.get(action)?.[globalState - modelA.count] ?? [])
-
-const findDistinguishingTrace = (modelA: WeakModel, modelB: WeakModel, partition: Int32Array, alphabet: readonly string[], maxDepth: number): string[] | undefined => {
-  const visited = new Set<string>([`${modelA.initial}|${modelB.initial}`])
-  const queue: { a: number; b: number; trace: string[] }[] = [{ a: modelA.initial, b: modelB.initial, trace: [] }]
-  let head = 0
-  while (head < queue.length) {
-    const cur = queue[head]
-    head += 1
-    if (cur === undefined) break
-    if (cur.trace.length >= maxDepth) continue
-
-    for (const action of alphabet) {
-      const nextA = getWeakSteps(modelA, modelB, cur.a, action)
-      const nextB = getWeakSteps(modelA, modelB, cur.b, action)
-      const blocksA = new Set(nextA.map((s) => partition[s] ?? -1))
-      const blocksB = new Set(nextB.map((s) => partition[s] ?? -1))
-      const onlyA = nextA.find((s) => !blocksB.has(partition[s] ?? -1))
-      if (onlyA !== undefined) return [...cur.trace, action]
-      const onlyB = nextB.find((s) => !blocksA.has(partition[s] ?? -1))
-      if (onlyB !== undefined) return [...cur.trace, action]
-
-      for (const sa of nextA) {
-        const ba = partition[sa] ?? -1
-        for (const sb of nextB) {
-          const bb = partition[sb] ?? -1
-          if (isSameBlock(ba, bb)) continue
-          const pairKey = `${sa}|${sb}`
-          if (!visited.has(pairKey)) {
-            visited.add(pairKey)
-            queue.push({ a: sa, b: sb, trace: [...cur.trace, action] })
-          }
-        }
+      for (const x of moves) {
+        const set: ReplySet = { position: pair, remaining: choices.size }
+        for (const y of choices) (reverse ? position(y, x) : position(x, y)).usedBy.push(set)
       }
     }
   }
-  return undefined
+  for (const pair of arena.values()) {
+    if (preserveRecovery && a.may.recovery.has(pair.left) !== b.may.recovery.has(pair.right)) lose(pair)
+    if (!pair.lost) challenge(pair, false)
+    if (!pair.lost) challenge(pair, true)
+  }
+  for (const pair of pending) {
+    for (const set of pair.usedBy) {
+      set.remaining -= 1
+      if (set.remaining === 0) lose(set.position)
+    }
+  }
+  return !start.lost
 }
 
-/** Check P10 weak (observational) bisimulation via partition refinement between two LTS models. */
-export const checkWeakBisimulation = (surfaceA: PlasticityLts, surfaceB: PlasticityLts, options?: PlasticityOptions): PlasticityReport => {
-  const preserveRecovery = options?.preserveRecoveryTargets ?? true
-  const maxWitnessDepth = options?.maxWitnessDepth ?? 12
+const missing = (a: Surface, b: Surface): string[] => {
+  const possible = new Set([...b.may.actions.values()].map((x) => x.label))
+  return [...new Set([...a.must.actions.values()].map((x) => x.label).filter((label) => !possible.has(label)))].sort()
+}
 
-  const modelA = buildWeakModel(surfaceA, 0)
-  const modelB = buildWeakModel(surfaceB, modelA.count)
-  const total = modelA.count + modelB.count
-  const alphabet = [...new Set([...modelA.observableActions, ...modelB.observableActions])].sort()
+const recoveryDifferences = (a: Surface, b: Surface): string[] =>
+  [...a.must.actions].filter(([key, action]) => action.isRecovery && !b.may.actions.has(key)).map(([, action]) => action.label)
 
-  const missingInB = [...modelA.observableActions].filter((a) => !modelB.observableActions.has(a)).sort()
-  const missingInA = [...modelB.observableActions].filter((a) => !modelA.observableActions.has(a)).sort()
-  const recoveryMismatch = [
-    ...new Set([...[...modelA.recoveryActions].filter((a) => !modelB.recoveryActions.has(a)), ...[...modelB.recoveryActions].filter((a) => !modelA.recoveryActions.has(a))]),
-  ].sort()
-
-  if ((modelA.count === 0) !== (modelB.count === 0)) {
+/** Decide weak bisimulation. An incomplete source or unresolved guard dependency is never a proof. */
+export const checkWeakBisimulation = (left: PlasticityLts, right: PlasticityLts, options?: PlasticityOptions): PlasticityReport => {
+  const a = surface(left, options?.maxConfigurations)
+  const b = surface(right, options?.maxConfigurations)
+  const ids = { surfaceA: left.id, surfaceB: right.id }
+  if (typeof a === "string" || typeof b === "string") {
     return {
+      ...ids,
       ok: false,
       equivalent: false,
-      surfaceA: surfaceA.id,
-      surfaceB: surfaceB.id,
+      inconclusive: true,
       partitionCount: 0,
-      missingInB,
-      missingInA,
-      recoveryMismatch,
-      reason: "One surface has no reachable states while the other is non-empty.",
+      missingInA: [],
+      missingInB: [],
+      recoveryMismatch: [],
+      reason: [a, b].filter((x) => typeof x === "string").join(" "),
     }
   }
-
-  // Initial partition: optionally separate recovery targets from non-recovery states.
-  const partition = new Int32Array(total)
-  if (preserveRecovery) {
-    for (let i = 0; i < modelA.count; i += 1) partition[i] = modelA.recoveryFlag[i] ?? 0
-    for (let i = 0; i < modelB.count; i += 1) partition[modelA.count + i] = modelB.recoveryFlag[i] ?? 0
-  }
-
-  const getTau = (s: number): number[] => (s < modelA.count ? (modelA.tauClosure[s] ?? []) : (modelB.tauClosure[s - modelA.count] ?? []))
-
-  // Iterative partition refinement until fixed point.
-  const initialBlocks = new Set<number>()
-  for (let i = 0; i < total; i += 1) initialBlocks.add(partition[i] ?? 0)
-  let changed = true
-  let blockCount = initialBlocks.size
-  while (changed) {
-    changed = false
-    const nextPartition = new Int32Array(total)
-    const sigToBlock = new Map<string, number>()
-    let nextId = 0
-
-    for (let s = 0; s < total; s += 1) {
-      const curBlock = partition[s] ?? 0
-      const parts: string[] = [`b:${curBlock}`]
-
-      // Tau closure reachability blocks.
-      const tauBlocks = [...new Set(getTau(s).map((t) => partition[t] ?? 0))].sort((x, y) => x - y)
-      parts.push(`t:${tauBlocks.join(",")}`)
-
-      // Weak observable transition blocks per action.
-      for (const action of alphabet) {
-        const destBlocks = [...new Set(getWeakSteps(modelA, modelB, s, action).map((t) => partition[t] ?? 0))].sort((x, y) => x - y)
-        if (destBlocks.length > 0) parts.push(`${action}:${destBlocks.join(",")}`)
-      }
-
-      const sig = parts.join("|")
-      let assigned = sigToBlock.get(sig)
-      if (assigned === undefined) {
-        assigned = nextId
-        sigToBlock.set(sig, assigned)
-        nextId += 1
-      }
-      nextPartition[s] = assigned
-    }
-
-    if (nextId !== blockCount) {
-      changed = true
-      blockCount = nextId
-    }
-    partition.set(nextPartition)
-  }
-
-  const equiv = total === 0 || (isSameBlock(partition[modelA.initial] ?? -1, partition[modelB.initial] ?? -2) && isPlasticityClean(recoveryMismatch.length))
-
-  const distinguishingTrace = equiv ? undefined : findDistinguishingTrace(modelA, modelB, partition, alphabet, maxWitnessDepth)
-  const reason = equiv
-    ? undefined
-    : recoveryMismatch.length > 0
-      ? `Recovery action mismatch: [${recoveryMismatch.join(", ")}].`
-      : distinguishingTrace !== undefined && distinguishingTrace.length > 0
-        ? `Observable behavior diverges after trace [${distinguishingTrace.join(" -> ")}].`
-        : "Initial states fall into different weak-bisimulation equivalence blocks."
-
-  return {
-    ok: equiv,
-    equivalent: equiv,
-    surfaceA: surfaceA.id,
-    surfaceB: surfaceB.id,
-    partitionCount: blockCount,
-    missingInB,
-    missingInA,
+  const preserve = options?.preserveRecoveryTargets ?? true
+  const exact = a.may === a.must && b.may === b.must
+  const recoveryMismatch = [...new Set([...recoveryDifferences(a, b), ...recoveryDifferences(b, a)])].sort()
+  const base = partition(a.may, b.may, preserve)
+  const equivalent = isPlasticityClean(recoveryMismatch.length) && base.equivalent && (exact || defend(a, b, true, preserve))
+  const inconclusive = !exact && !equivalent && defend(a, b, false, preserve)
+  const common = {
+    ...ids,
+    ok: equivalent,
+    equivalent,
+    inconclusive,
+    partitionCount: base.count,
+    exploredStates: a.may.count + b.may.count,
+    missingInA: missing(b, a),
+    missingInB: missing(a, b),
     recoveryMismatch,
-    ...(distinguishingTrace !== undefined ? { distinguishingTrace } : {}),
-    ...(reason !== undefined ? { reason } : {}),
   }
+  if (equivalent) return common
+  if (inconclusive) return { ...common, reason: "Bisimulation depends on unresolved transition guards." }
+  const ab = shortestWitness(a, b, options)
+  const ba = shortestWitness(b, a, options)
+  const witness = ab && (!ba || ab.steps.length <= ba.steps.length) ? ab : ba
+  if (witness) {
+    const distinguishingTrace = witness.steps.map((step) => step.label)
+    return { ...common, witness, distinguishingTrace, reason: "Only " + witness.surface + " can perform the trace " + JSON.stringify(witness.steps) + "." }
+  }
+  return { ...common, reason: "The initial states have different branching behavior or recovery targets under weak bisimulation." }
 }
 
-/** Check plasticity equivalence directly between two `Statechart` models using weak bisimulation. */
+/** Compare two expanded charts under the same exploration bound. */
 export const checkPlasticityEquivalence = (surfaceA: Statechart, surfaceB: Statechart, options?: PlasticityOptions): PlasticityReport =>
-  checkWeakBisimulation(statechartToPlasticityLts(surfaceA), statechartToPlasticityLts(surfaceB), options)
+  checkWeakBisimulation(statechartToPlasticityLts(surfaceA, options), statechartToPlasticityLts(surfaceB, options), options)
 
-/** Check weak bisimulation equivalence for multiple platform surfaces (e.g. mobile, narrow) against a reference surface (e.g. web). */
+/** Compare multiple platform surfaces with a reference. */
 export const checkMultiSurfacePlasticity = (reference: PlasticityLts, variants: readonly PlasticityLts[], options?: PlasticityOptions): MultiSurfacePlasticityReport => {
   const pairs = variants.map((v) => checkWeakBisimulation(reference, v, options))
-  return {
-    ok: pairs.every((p) => p.ok),
-    referenceSurface: reference.id,
-    pairs,
-  }
+  return { ok: pairs.length > 0 && pairs.every((p) => p.ok), referenceSurface: reference.id, pairs }
 }

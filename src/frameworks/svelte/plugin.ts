@@ -7,6 +7,7 @@ import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkVerifyContext, Framew
 import { SVELTE_KERNEL_ID, SVELTE_KERNEL_MODULE, verifySvelteObligationsWithBayleaf, type SvelteVerifiedObligation } from "./compose"
 import { extractSvelteObligations, type SvelteObligation } from "./extract"
 import { hasSvelteRuneCue, isSvelteRuneModulePath, isSvelteSfcPath } from "./sfc"
+import { svelteTypeContext } from "./type-context"
 
 const isSveltePath = (rel: string): boolean => isSvelteSfcPath(rel) || isSvelteRuneModulePath(rel)
 const isRelevantCodeFile = (path: string, code: string): boolean => isSveltePath(path) || hasSvelteRuneCue(code)
@@ -17,8 +18,8 @@ const SVELTE_RULES: readonly FrameworkRuleSpec[] = [
     pack: "deep/svelte",
     category: "correctness",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "bayleaf"],
+    proofLevel: "model-checked",
+    needs: ["ast"],
     title: "$effect reads and writes $state in an unguarded cycle",
     remediation: "Add a converging guard or read the previous value inside untrack(() => ...).",
   },
@@ -92,25 +93,35 @@ const severityFor = (ob: SvelteObligation): ReceiptFinding["severity"] => (ob.ru
 const recordVerified = (entry: SvelteVerifiedObligation, findings: ReceiptFinding[], proved: ReceiptClaim[], covered: Set<string>): void => {
   const { obligation, outcome, proofLevel } = entry
   covered.add(obligation.ruleId)
-  if (obligation.status === "safe" && outcome === "proved") {
-    proved.push({ subject: SVELTE_KERNEL_ID, property: `${obligation.ruleId} (${obligation.file}:${obligation.line})`, level: proofLevel, detail: obligation.message })
+  if (outcome === "proved") {
+    proved.push({
+      ruleId: obligation.ruleId,
+      subject: SVELTE_KERNEL_ID,
+      property:
+        `${obligation.ruleId} (${obligation.file}:${obligation.line})` +
+        (obligation.stores?.length ? ` through stores at ${obligation.stores.map((line) => obligation.file + ":" + line).join(", ")}` : ""),
+      level: proofLevel,
+      detail: entry.verifiedDetail ?? obligation.message,
+    })
     return
   }
-  if (obligation.status === "violation") {
-    const ce = pickFrameworkCounterexample(entry.counterexample, obligation.counterexample)
+  {
+    const ce = outcome === "refuted" ? pickFrameworkCounterexample(entry.counterexample, obligation.counterexample) : entry.counterexample
     findings.push({
-      severity: severityFor(obligation),
+      severity: outcome === "unknown" ? "inconclusive" : severityFor(obligation),
       code: obligation.ruleId,
       location: `${obligation.file}:${obligation.line}`,
-      message: formatFailureMessage(obligation.message, ce),
+      message: formatFailureMessage(entry.verifiedDetail ?? obligation.message, ce),
       level: proofLevel,
       ...optCounterexample(ce),
     })
   }
 }
 
-const collectAllObligations = (ts: typeof import("typescript"), ctx: FrameworkVerifyContext): readonly SvelteObligation[] =>
-  collectSvelteSources(ctx).flatMap((src) => extractSvelteObligations(ts, src.path, src.code))
+const collectAllObligations = (ts: typeof import("typescript"), ctx: FrameworkVerifyContext): readonly SvelteObligation[] => {
+  const types = svelteTypeContext(ts, ctx)
+  return collectSvelteSources(ctx).flatMap((src) => extractSvelteObligations(ts, src.path, src.code, types))
+}
 
 const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { loadTypeScript } = await import("../../verify/ast-utils")
@@ -121,7 +132,10 @@ const verifySvelte = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
   const proved: ReceiptClaim[] = []
   const coveredRuleIds = new Set<string>()
   const obligations = collectAllObligations(ts, ctx)
-  const batch = await verifySvelteObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifySvelteObligationsWithBayleaf(
+    obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),
+    { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
+  )
   for (const entry of batch.verified) recordVerified(entry, findings, proved, coveredRuleIds)
   return { findings, proved, coveredRuleIds, trustBoundary: [] }
 }

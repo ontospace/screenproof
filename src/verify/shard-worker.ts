@@ -2,14 +2,14 @@
 import { readFileSync, statSync } from "node:fs"
 import { resolve } from "node:path"
 import { parentPort, workerData } from "node:worker_threads"
-import { runAutoFuzzAudit } from "../bin/fuzz-probe"
+import { fuzz } from "../standard/runtime"
 import type { ProjectCapabilities, ProjectMode, ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { runAutoExtractAudit } from "./auto-extract-audit"
 import { createVcCache } from "./cache"
 import { runDeepAudit } from "./deep-audit"
 import { runFormalVerifiers } from "./formal-verifiers"
-import { auditJsxDirectory } from "./jsx-audit"
+import { syntax } from "../standard/syntax"
 import { shutdownSmtPool } from "./smt"
 
 export interface WorkerExtractPayload {
@@ -34,8 +34,10 @@ export interface ShardWorkerInput {
     readonly capabilities: ProjectCapabilities
     readonly mode?: ProjectMode
   }
+  readonly options?: NonNullable<import("../kernel/analysis").AnalysisInput["options"]>
   readonly enabledRuleIds: readonly string[]
   readonly deepEnabledRuleIds: readonly string[]
+  readonly allProjectPaths?: readonly string[]
   readonly skipSmt: boolean
   readonly skipFormal?: boolean
   readonly reactTreeGroup?: "a" | "b"
@@ -94,11 +96,6 @@ const makeSnapshot = (input: ShardWorkerInput): ProjectSnapshot => {
 }
 
 const EMPTY_AUDIT = { findings: [] as ReceiptFinding[], proved: [] as ReceiptClaim[], trustBoundary: [] as TrustBoundaryItem[], coveredRuleIds: new Set<string>() }
-const EMPTY_JSX = {
-  issues: [] as { severity: "error" | "warning"; code: string; file: string; line?: number; level?: "static-ir-proved"; message: string }[],
-  filesScanned: 0,
-  ok: true,
-}
 
 /** Omit optional object properties when their value is `undefined`. */
 export const opt = <K extends string, V>(key: K, value: V | undefined): { readonly [P in K]?: V } => (value === undefined ? {} : ({ [key]: value } as { readonly [P in K]?: V }))
@@ -122,6 +119,8 @@ const runWorkerExtract = async (
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<WorkerExtractPayload> => {
   const rep = await runAutoExtractAudit({
+    ...opt("options", input.options),
+    skipSmt: input.skipSmt,
     project,
     enabledRuleIds: new Set(input.enabledRuleIds),
     astCache,
@@ -136,7 +135,7 @@ const runWorkerExtract = async (
 }
 
 const runWorkerFuzz = (project: ProjectSnapshot, input: ShardWorkerInput, onlyFiles: ReadonlySet<string> | undefined): Promise<WorkerFuzzPayload> =>
-  runAutoFuzzAudit({
+  fuzz.runMachines({
     project,
     runs: input.fuzzRuns ?? 200,
     seed: input.fuzzSeed ?? 1337,
@@ -152,8 +151,9 @@ const runDeepDedicated = async (
   onlyFiles: ReadonlySet<string> | undefined
 ): Promise<ShardWorkerOutput> => {
   const rep = await runDeepAudit({
+    ...opt("options", input.options),
     project,
-    skipSmt: false,
+    skipSmt: input.skipSmt,
     astCache,
     enabledRuleIds: new Set(input.deepEnabledRuleIds),
     ...opt("cache", vcCache),
@@ -225,15 +225,21 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
     const deepEnabledRuleIds = new Set(input.deepEnabledRuleIds)
     const [jsxRep, formalRep, deepRep, extractResult, fuzzResult] = await Promise.all([
       input.skipStatic === true
-        ? Promise.resolve(EMPTY_JSX)
-        : auditJsxDirectory(input.rootDir, {
-            files: input.files,
-            readFile: project.readFile,
+        ? Promise.resolve(EMPTY_AUDIT)
+        : syntax.inspect({
+            ...opt("options", input.options),
+            project,
+            enabledRuleIds,
             astCache,
+            skipSmt: input.skipSmt,
+            ...opt("onlyFiles", onlyFiles),
+            ...opt("timeoutMs", input.timeoutMs),
+            ...opt("maxStates", input.maxStates),
           }),
       input.skipFormal === true
         ? Promise.resolve(EMPTY_AUDIT)
         : runFormalVerifiers({
+            ...opt("options", input.options),
             project,
             enabledRuleIds,
             ...opt("cache", vcCache),
@@ -244,13 +250,15 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
             passMode: "per-file",
             ...opt("onlyFiles", onlyFiles),
           }),
-      input.skipSmt || deepEnabledRuleIds.size === 0
+      deepEnabledRuleIds.size === 0
         ? Promise.resolve(EMPTY_AUDIT)
         : runDeepAudit({
+            ...opt("options", input.options),
             project,
-            skipSmt: false,
+            skipSmt: input.skipSmt,
             astCache,
             enabledRuleIds: deepEnabledRuleIds,
+            ...opt("allProjectPaths", input.allProjectPaths),
             ...opt("cache", vcCache),
             ...opt("timeoutMs", input.timeoutMs),
             ...opt("onlyFiles", onlyFiles),
@@ -259,23 +267,15 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
       input.runFuzz === true ? runWorkerFuzz(project, input, onlyFiles) : Promise.resolve(undefined),
     ])
 
-    const jsxIssues = onlyFiles !== undefined ? jsxRep.issues.filter((issue) => onlyFiles.has(issue.file.replaceAll("\\", "/"))) : jsxRep.issues
-    const jsxFindings: ReceiptFinding[] = jsxIssues.map((issue) => ({
-      severity: issue.severity,
-      code: issue.code,
-      location: issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file,
-      message: issue.message,
-      ...(issue.level !== undefined ? { level: issue.level } : {}),
-    }))
-    const covered = new Set<string>([...formalRep.coveredRuleIds, ...deepRep.coveredRuleIds])
+    const covered = new Set<string>([...formalRep.coveredRuleIds, ...deepRep.coveredRuleIds, ...jsxRep.coveredRuleIds])
     return {
       kind: "shard",
-      findings: [...formalRep.findings, ...deepRep.findings, ...jsxFindings],
-      proved: [...formalRep.proved, ...deepRep.proved],
-      trustBoundary: [...formalRep.trustBoundary, ...deepRep.trustBoundary],
+      findings: [...formalRep.findings, ...deepRep.findings, ...jsxRep.findings],
+      proved: [...formalRep.proved, ...deepRep.proved, ...jsxRep.proved],
+      trustBoundary: [...formalRep.trustBoundary, ...deepRep.trustBoundary, ...jsxRep.trustBoundary],
       coveredRuleIds: [...covered],
-      jsxFilesScanned: jsxRep.filesScanned,
-      jsxOk: jsxRep.ok,
+      jsxFilesScanned: input.skipStatic ? 0 : input.files.length,
+      jsxOk: !jsxRep.findings.some((f) => f.severity !== "warning"),
       ...opt("extractResult", extractResult),
       ...opt("fuzzResult", fuzzResult),
     }

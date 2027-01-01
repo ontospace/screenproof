@@ -9,7 +9,6 @@ import { verifyRouteTable } from "../src/check/routing/verify"
 import { verifyStatechart } from "../src/check/statechart/verify"
 import { verifySseAbortFsm } from "../src/check/stream/index"
 import { verifyTimedAutomaton } from "../src/check/timing/verify"
-import { verifyEffectUi } from "../src/effect/ui-verifier"
 import {
   buildI18nVerifyInput,
   extractAstRoutes,
@@ -342,25 +341,33 @@ describe("extract/effect-ui", () => {
     expect(res.hazards).toEqual([])
   })
 
-  it("extracts EffectUiSpec, unguarded Stream, missing Layer dep, and unhandled TaggedError", async () => {
+  it("checks Effect runtime dependencies and owned stream cleanup without inventing an EffectUiSpec", async () => {
     const source = `
-      import { Effect, Schema, Stream } from "effect"
-      class AuthError extends Schema.TaggedError<AuthError>()("AuthError", { reason: Schema.String }) {}
-      export const live = Stream.fromEventListener(globalThis, "message")
-      export const program = Effect.gen(function* () {
-        const db = yield* MissingDb
-        return db
-      })
-      export const run = () => Effect.runPromise(program)
+      import { Context, Effect, Layer, Schema, Stream } from "effect"
+      class AuthError extends Schema.TaggedErrorClass<AuthError>()("AuthError", { reason: Schema.String }) {}
+      class SmallDb extends Context.Service<SmallDb, { id: string }>()("SmallDb") {}
+      const listener = () => {}
+      export const builtin = (target: EventTarget) => Stream.fromEventListener(target, "message").pipe(Stream.runDrain)
+      export const guarded = (target: EventTarget) => Stream.callback(() =>
+        Effect.acquireRelease(
+          Effect.sync(() => target.addEventListener("message", listener)),
+          () => Effect.sync(() => target.removeEventListener("message", listener))
+        )).pipe(Stream.runDrain)
+      export const unguarded = (target: EventTarget) => Stream.callback(() =>
+        Effect.sync(() => target.addEventListener("message", listener))).pipe(Stream.runDrain)
+      const program = Effect.gen(function* () { return yield* SmallDb })
+      const missing = () => Effect.runPromise(program)
+      const provided = () => Effect.runPromise(program.pipe(Effect.provide(Layer.succeed(SmallDb, { id: "ok" }))))
+      const opaque = () => Effect.runPromise(Effect.gen(function* () { return yield* Unbound }))
     `
     const res = await extractEffectUi({ filePath: "app-effect.ts", source })
     expect(res.importsEffect).toBe(true)
-    expect(res.hazards.some((h) => h.code === "unguarded-stream")).toBe(true)
-    expect(res.hazards.some((h) => h.code === "missing-layer-dependency" && h.name === "MissingDb")).toBe(true)
-    expect(res.spec).toBeDefined()
-    const report = verifyEffectUi(res.spec!)
-    expect(report.ok).toBe(false)
-    expect(report.diagnostics.some((d) => d.ruleId === "screenproof/effect-tagged-error-non-exhaustive")).toBe(true)
+    expect(res.hazards.map((h) => [h.code, h.name])).toEqual([
+      ["unguarded-stream", "unguarded"],
+      ["missing-layer-dependency", "SmallDb"],
+    ])
+    expect(res.incomplete?.some((reason) => reason.includes("Unbound"))).toBe(true)
+    expect(res.spec).toBeUndefined()
   })
 
   it("extractTiming handles pre-parsed SourceFiles with setParentNodes=false without crashing", async () => {
@@ -378,7 +385,7 @@ describe("extract/effect-ui", () => {
     expect(Array.isArray(res.automata)).toBe(true)
   })
 
-  it("regression: skips .worktrees/android Gradle app and deduplicates Expo Router parallel route groups", () => {
+  it("regression: skips .worktrees/android Gradle app and retains overlapping Expo Router groups", () => {
     const routes = extractFileSystemRoutes([
       "mobile/app/(tabs)/(home)/index.tsx",
       "mobile/app/(tabs)/(profile)/index.tsx",
@@ -387,7 +394,7 @@ describe("extract/effect-ui", () => {
       ".worktrees/feature/mobile/app/index.tsx",
       "mobile/android/app/src/main.ts",
     ])
-    expect(verifyRouteTable(routes.routeTable).findings.filter((f) => f.code === "duplicate-route")).toHaveLength(0)
+    expect(verifyRouteTable(routes.routeTable).findings.filter((f) => f.code === "duplicate-route")).toHaveLength(2)
   })
 
   it("regression: recognizes module-level clearInterval on singleton ticker and ignores non-SSE request body option", async () => {

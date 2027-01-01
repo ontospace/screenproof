@@ -5,6 +5,7 @@ import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { BayleafMemberOutcome, BayleafRunOptions, BayleafRunResult } from "./bayleaf"
 import type { SmtRunOptions } from "./smt"
+import { filterMembersByPrefixes, solverSelection } from "./bayleaf-selection"
 import { DEFAULT_SOLVER_TIMEOUT_MS } from "./timeouts"
 
 interface NodeBayleafMember {
@@ -12,6 +13,7 @@ interface NodeBayleafMember {
   readonly kind: string
   readonly outcome: BayleafMemberOutcome["outcome"]
   readonly counterexample?: { readonly raw: string } | null
+  readonly assertions?: readonly { readonly failed: boolean; readonly message: string }[]
 }
 
 interface NodeVerifyDafnyResult {
@@ -124,7 +126,7 @@ export const getBayleafNodeVersionTag = (): string | undefined => {
   if (isBayleafNodeEnvDisabled() || isAddonOverrideMissing()) return undefined
   if (cachedMod !== null && cachedMod !== undefined) {
     try {
-      if (cachedMod.isNativeAddonAvailable()) return `bayleaf-node-${cachedMod.bayleafVersion()}`
+      if (cachedMod.isNativeAddonAvailable()) return `bayleaf-node-${cachedMod.bayleafVersion()}+z3-${cachedMod.z3Version()}`
     } catch {
       return undefined
     }
@@ -199,6 +201,62 @@ const raceWithAbortAndTimeout = <T>(
   })
 }
 
+// Only the package can initialize a cold N-API addon. Share one bootstrap across
+// competing proof requests so they do not download and unpack the same archive.
+// This is a health check only. It never mints receipts or enters a VC cache.
+let bootstrap: Promise<boolean> | undefined
+let lastFailure = 0
+export const prepareBayleafNode = async (signal?: AbortSignal): Promise<boolean> => {
+  if (signal?.aborted || isBayleafNodeEnvDisabled() || isAddonOverrideMissing()) return false
+  const mod = await loadBayleafNode()
+  if (!mod || signal?.aborted) return false
+  if (getBayleafNodeZ3VersionTag() !== undefined && getBayleafNodeVersionTag() !== undefined) return true
+  if (process.env.BAYLEAF_NO_DOWNLOAD === "1" || Date.now() - lastFailure < 30000) return false
+  if (!bootstrap) {
+    bootstrap = mod
+      .solveSmt2("(set-logic QF_LIA)\n(declare-const n Int)\n(assert (= n 1))\n(check-sat)\n", { timeoutMs: 1000 })
+      .then((result) => result.status === "sat" && getBayleafNodeZ3VersionTag() !== undefined && getBayleafNodeVersionTag() !== undefined)
+      .catch(() => false)
+      .then((ok) => {
+        if (!ok) lastFailure = Date.now()
+        return ok
+      })
+      .finally(() => {
+        bootstrap = undefined
+      })
+  }
+  if (!signal) return bootstrap
+  const raced = await raceWithAbortAndTimeout(bootstrap, 35000, signal)
+  return raced.ok && raced.value
+}
+
+let arithmeticCapability: Promise<boolean> | undefined
+
+// Older addons silently ignored unknown options. Check that the binary's
+// request parser actually recognizes the option before relying on it.
+export const supportsBayleafNodeArithmetic = async (signal?: AbortSignal): Promise<boolean> => {
+  if (signal?.aborted) return false
+  const mod = await loadBayleafNode()
+  if (!mod) return false
+  arithmeticCapability ??= raceWithAbortAndTimeout(mod.verifyDafny("lemma SpSolverOption() ensures true {}", { arithmeticSolver: "invalid", timeoutSecs: 2 }), 2500, undefined)
+    .then((probe) => probe.ok && probe.value.status === "Error" && !!probe.value.reason?.includes("arithmeticSolver"))
+    .catch(() => false)
+  return arithmeticCapability
+}
+
+let utf16Capability: Promise<boolean> | undefined
+
+/** Check the addon behavior before sending a user VC in UTF-16 mode. */
+export const supportsBayleafNodeUtf16 = async (signal?: AbortSignal): Promise<boolean> => {
+  if (signal?.aborted) return false
+  const mod = await loadBayleafNode()
+  if (mod === undefined) return false
+  utf16Capability ??= raceWithAbortAndTimeout(mod.verifyDafny('lemma SpUtf16Mode() ensures |"😀"| == 2 {}', { unicodeChar: false, timeoutSecs: 2 }), 2500, undefined)
+    .then((probe) => probe.ok && probe.value.status === "Correct" && probe.value.members.some((m) => m.outcome === "Correct"))
+    .catch(() => false)
+  return utf16Capability
+}
+
 const mapDafnyStatus = (status: NodeVerifyDafnyResult["status"]): BayleafRunResult["status"] => {
   if (status === "Correct") return "verified"
   if (status === "Errors") return "sat"
@@ -211,11 +269,9 @@ const mapMembers = (members: readonly NodeBayleafMember[]): BayleafMemberOutcome
     name: m.name,
     kind: m.kind,
     outcome: m.outcome,
+    ...(m.assertions !== undefined ? { failures: m.assertions.filter((a) => a.failed).map((a) => a.message) } : {}),
     ...(m.counterexample?.raw ? { counterexample: m.counterexample.raw.trim() } : {}),
   }))
-
-const filterMembersByPrefixes = (members: readonly BayleafMemberOutcome[], prefixes: readonly string[]): BayleafMemberOutcome[] =>
-  prefixes.length === 0 ? [...members] : members.filter((m) => prefixes.some((p) => m.name.startsWith(p)))
 
 const summarizeFilteredMembers = (filtered: readonly BayleafMemberOutcome[], overallStatus: NodeVerifyDafnyResult["status"]): BayleafRunResult["status"] => {
   if (overallStatus === "Error") return "unknown"
@@ -232,15 +288,24 @@ const summarizeFilteredMembers = (filtered: readonly BayleafMemberOutcome[], ove
  */
 export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions): Promise<BayleafRunResult | undefined> => {
   if (!canUseBayleafNodeForDafny(opts)) return undefined
+  if (opts.utf16 && !(await supportsBayleafNodeUtf16(opts.signal))) return undefined
+  if (opts.arithmeticSolver && !(await supportsBayleafNodeArithmetic(opts.signal))) return undefined
   const mod = await loadBayleafNode()
   if (mod === undefined) return undefined
   const startedAt = Date.now()
   const timeoutMs = Math.max(10, opts.timeoutMs ?? DEFAULT_SOLVER_TIMEOUT_MS)
   const timeoutSecs = Math.max(1, Math.ceil(timeoutMs / 1000))
   const seed = Math.max(0, Math.floor(Number.isFinite(opts.seed ?? 0) ? (opts.seed ?? 0) : 0)) >>> 0
+  const prefixes = opts.memberPrefixes ?? []
+  const filterSymbol = solverSelection(prefixes)
+  const flags = {
+    ...(opts.arithmeticSolver ? { arithmeticSolver: opts.arithmeticSolver } : {}),
+    ...(opts.utf16 ? { unicodeChar: false } : {}),
+    ...(filterSymbol === undefined ? {} : { filterSymbol }),
+  }
   let pass1: NodeVerifyDafnyResult
   try {
-    const raced = await raceWithAbortAndTimeout(mod.verifyDafny(dfySource, { timeoutSecs, seed, extractCounterexample: false }), timeoutMs + 500, opts.signal)
+    const raced = await raceWithAbortAndTimeout(mod.verifyDafny(dfySource, { timeoutSecs, seed, ...flags, extractCounterexample: false }), timeoutMs + 500, opts.signal)
     if (!raced.ok) {
       return {
         status: "timeout",
@@ -256,7 +321,6 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
   } catch {
     return undefined
   }
-  const prefixes = opts.memberPrefixes ?? []
   const members = filterMembersByPrefixes(mapMembers(pass1.members), prefixes)
   const status = prefixes.length > 0 ? summarizeFilteredMembers(members, pass1.status) : mapDafnyStatus(pass1.status)
   let firstCe =
@@ -269,13 +333,17 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
       const ceTimeoutMs = Math.min(10_000, Math.max(1_000, remainingMs))
       const ceTimeoutSecs = Math.max(1, Math.ceil(ceTimeoutMs / 1000))
       try {
-        const ceRaced = await raceWithAbortAndTimeout(mod.verifyDafny(dfySource, { timeoutSecs: ceTimeoutSecs, seed, extractCounterexample: true }), ceTimeoutMs + 500, opts.signal)
+        const ceRaced = await raceWithAbortAndTimeout(
+          mod.verifyDafny(dfySource, { timeoutSecs: ceTimeoutSecs, seed, ...flags, extractCounterexample: true }),
+          ceTimeoutMs + 500,
+          opts.signal
+        )
         if (ceRaced.ok) {
           const ceMembers = filterMembersByPrefixes(mapMembers(ceRaced.value.members), prefixes)
           for (const ceM of ceMembers) {
             if (!ceM.counterexample) continue
-            const idx = members.findIndex((m) => m.name === ceM.name)
-            if (idx >= 0) members[idx] = { ...members[idx]!, counterexample: ceM.counterexample }
+            const idx = members.findIndex((m) => m.name === ceM.name && m.kind === ceM.kind && m.outcome === "Errors")
+            if (idx >= 0) members[idx] = { ...members[idx]!, ...(ceM.failures?.length ? { failures: ceM.failures } : {}), counterexample: ceM.counterexample }
           }
           firstCe =
             prefixes.length > 0
@@ -287,7 +355,7 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
       }
     }
   }
-  const solverVersionTag = `bayleaf-node-${pass1.solverVersion}`
+  const solverVersionTag = getBayleafNodeVersionTag() ?? `bayleaf-node-z3-${pass1.solverVersion}`
   const assertionCount = prefixes.length > 0 ? members.length : pass1.assertionCount > 0 ? pass1.assertionCount : members.length
   const fallbackReason = prefixes.length > 0 && status === "sat" ? firstCe || `bayleaf status ${status}` : pass1.reason?.trim() || firstCe || `bayleaf status ${pass1.status}`
   const reason = status !== "verified" ? fallbackReason.slice(0, 400) : undefined

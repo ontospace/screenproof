@@ -28,6 +28,14 @@ export type BuiltinKernelId =
   | "http/MiddlewareAuthKernel"
   | "db/TransactionKernel"
   | "prisma/PrismaKernel"
+  | "web/DomLayoutFocusKernel"
+  | "web/SecurityActivationPolicyKernel"
+  | "web/EventLoopCausalityKernel"
+  | "web/FetchStreamsAbortKernel"
+  | "web/StorageWorkerMemoryKernel"
+  | "web/NavigationHistoryFormsKernel"
+  | "node/NodeHostStreamsKernel"
+  | "web/JsRuntimeSemanticsKernel"
 
 export type KernelId = BuiltinKernelId | (string & {})
 
@@ -50,6 +58,14 @@ export const KERNEL_MODULE_NAMES: Readonly<Record<BuiltinKernelId, string>> = {
   "http/MiddlewareAuthKernel": "HttpMiddlewareAuthKernel",
   "db/TransactionKernel": "DbTransactionKernel",
   "prisma/PrismaKernel": "PrismaKernel",
+  "web/DomLayoutFocusKernel": "WebDomLayoutFocusKernel",
+  "web/SecurityActivationPolicyKernel": "WebSecurityActivationPolicyKernel",
+  "web/EventLoopCausalityKernel": "WebEventLoopCausalityKernel",
+  "web/FetchStreamsAbortKernel": "WebFetchStreamsAbortKernel",
+  "web/StorageWorkerMemoryKernel": "WebStorageWorkerMemoryKernel",
+  "web/NavigationHistoryFormsKernel": "WebNavigationHistoryFormsKernel",
+  "node/NodeHostStreamsKernel": "NodeHostStreamsKernel",
+  "web/JsRuntimeSemanticsKernel": "WebJsRuntimeSemanticsKernel",
 }
 
 export interface ComposeKernelOptions {
@@ -85,7 +101,7 @@ export interface ComposeKernelResult {
 
 const kernelCache = new Map<KernelId, string>()
 
-const resolveKernelModuleName = (kernelId: KernelId): string => {
+export const resolveKernelModuleName = (kernelId: KernelId): string => {
   const registered = getAllFrameworkKernelSpecs().find((k) => k.id === kernelId)
   if (registered !== undefined) return registered.moduleName
   const builtin = (KERNEL_MODULE_NAMES as Readonly<Record<string, string>>)[kernelId]

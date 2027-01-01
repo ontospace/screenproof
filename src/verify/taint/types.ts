@@ -44,6 +44,7 @@ export interface FunctionTaintSummary {
 }
 
 export interface TaintReport {
+  readonly obligations: number
   readonly ok: boolean
   readonly proofLevel: ProofLevel
   readonly findings: readonly TaintFinding[]

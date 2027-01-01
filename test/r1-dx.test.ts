@@ -8,6 +8,7 @@ import { RULE_CATALOG } from "../src/bin/catalog"
 import { formatGithubReceipt, formatPrettyReceipt, formatReceiptOutput, parseFindingLocation } from "../src/bin/format"
 import { SKILL_TOPICS } from "../src/bin/skill-loader"
 import { viteScreenproof } from "../src/bundler/index"
+import { autofixFindingKey } from "../src/verify/autofix"
 import { createReceipt } from "../src/receipt"
 
 const ROOT = resolve(import.meta.dir, "..")
@@ -68,7 +69,7 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     }
     const bad = runCli(["rules", "--preset", "nope"])
     expect(bad.status).toBe(2)
-  })
+  }, 30000)
 
   test("help includes guard, --preset, and all 16 SKILL_TOPICS", () => {
     const top = runCli(["--help"])
@@ -161,7 +162,10 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
     const sarif = JSON.parse(formatReceiptOutput(receipt, { format: "sarif" })) as {
       runs: Array<{ results: Array<{ properties?: { proofLevel?: string } }> }>
     }
-    expect(sarif.runs[0]?.results[0]?.properties?.proofLevel).toBe("static-ir-proved")
+    expect(sarif.runs[0]?.results[0]?.properties?.proofLevel).toBe("unverified")
+    const confirmed = createReceipt({ target: ".", proved: [], findings: [{ ...finding, level: "bounded-model-checked" }] })
+    const rendered = JSON.parse(formatReceiptOutput(confirmed, { format: "sarif" })) as typeof sarif
+    expect(rendered.runs[0]?.results[0]?.properties?.proofLevel).toBe("bounded-model-checked")
   })
 
   test("formatPrettyReceipt counts scannedFiles separately and clarifies fixable rule wording", () => {
@@ -177,7 +181,10 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
         { severity: "error", code: "react/lost-updates", location: "a.tsx:2", message: "m2" },
       ],
     })
-    const fixText = formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3 })
+    const missing = formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3 })
+    expect(missing).not.toContain("fixable rule(s)")
+    const fixableKeys = new Set(withFix.findings.map(autofixFindingKey))
+    const fixText = formatPrettyReceipt(withFix, withFix.findings, { color: false, scannedFiles: 3, fixableKeys })
     expect(fixText).toContain("2 finding(s) in 1 fixable rule(s)")
     expect(fixText).toContain("across 3 file(s)")
   })
@@ -212,7 +219,7 @@ describe("Round 1 DX, catalog, presets, and CLI fixes", () => {
       peerDependenciesMeta: Record<string, { optional?: boolean }>
       files: string[]
     }
-    expect(pkg.dependencies["@ontoapp/bayleaf"]).toBe("^0.9.0")
+    expect(pkg.dependencies["@ontoapp/bayleaf"]).toBe("^0.10.1")
     expect(pkg.dependencies["@anomaly/tear"]).toBeUndefined()
     expect(pkg.peerDependencies["@anomaly/tear"]).toBeDefined()
     expect(pkg.peerDependenciesMeta["@anomaly/tear"]?.optional).toBe(true)

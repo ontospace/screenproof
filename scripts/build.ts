@@ -1,6 +1,7 @@
-// Bundle all 14 exported code subpaths plus shard-worker and CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
+// Bundle all exported code subpaths plus shard-worker and CLI bin with code splitting, nodenext .d.ts imports, use-client banners, and zero Bun globals.
 import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { isBuiltin } from "node:module"
 import { dirname, join, relative, resolve } from "node:path"
 
 const ROOT = resolve(import.meta.dir, "..")
@@ -25,6 +26,7 @@ const ENTRIES: readonly BuildItem[] = [
   { entry: "src/expo/index.ts", out: "expo/index.mjs", target: "browser", useClient: true },
   { entry: "src/effect/index.ts", out: "effect/index.mjs", target: "browser" },
   { entry: "src/exact/index.ts", out: "exact/index.mjs", target: "browser" },
+  { entry: "src/authoring/index.ts", out: "authoring/index.mjs", target: "node" },
   { entry: "src/verify/index.ts", out: "verify/index.mjs", target: "node" },
   { entry: "src/verify/shard-worker.ts", out: "verify/shard-worker.mjs", target: "node" },
   { entry: "src/browser/index.ts", out: "browser/index.mjs", target: "node" },
@@ -52,40 +54,55 @@ const EXTERNAL_SPECS = [
   "eslint",
 ]
 
-const NODE_IMPORT_RE = /(?:from|import)\s+["']node:|import\s*\(\s*["']node:|require\s*\(\s*["']node:/
-
-const verifyOutputSafety = (relPath: string, code: string, target: "browser" | "node"): void => {
-  if (/\bBun\.[A-Za-z_]/.test(code)) throw new Error(`Built bundle ${relPath} leaked a Bun.* global`)
-  if (target === "browser" && NODE_IMPORT_RE.test(code)) throw new Error(`Browser bundle ${relPath} leaked a node:* import`)
+// All entry points must share the same private receipt and compiler registries.
+// Traversing the actual emitted chunks also covers imports added by bundling.
+const checkPortableEntries = (chunks: ReadonlyMap<string, string>): void => {
+  const scan = new Bun.Transpiler({ loader: "js" })
+  const seen = new Set<string>()
+  const visit = (file: string, via: string): void => {
+    if (seen.has(file)) return
+    seen.add(file)
+    const js = chunks.get(file)
+    if (js === undefined) throw new Error("Missing browser dependency " + via)
+    for (const item of scan.scanImports(js)) {
+      if (isBuiltin(item.path) || item.path.startsWith("node:")) throw new Error("Browser bundle imports Node via " + via + " -> " + item.path)
+      if (!item.path.startsWith(".")) continue
+      const path = resolve(dirname(file), item.path)
+      visit(path, via + " -> " + relative(DIST, path))
+    }
+  }
+  for (const item of ENTRIES) if (item.target === "browser") visit(join(DIST, item.out), item.out)
 }
 
-const buildTargetGroup = async (target: "browser" | "node", items: readonly BuildItem[]): Promise<number> => {
-  const present = items.filter((item) => existsSync(join(ROOT, item.entry)))
-  if (present.length === 0) return 0
+const buildEntries = async (): Promise<void> => {
   const result = await Bun.build({
-    entrypoints: present.map((item) => join(ROOT, item.entry)),
+    throw: false,
+    entrypoints: ENTRIES.map((item) => join(ROOT, item.entry)),
     root: SRC,
     outdir: DIST,
-    target,
+    target: "node",
     format: "esm",
     splitting: true,
     minify: true,
     naming: {
       entry: "[dir]/[name].mjs",
-      chunk: `chunks/${target}-[name]-[hash].mjs`,
+      chunk: "chunks/[name]-[hash].mjs",
     },
     external: EXTERNAL_SPECS,
     define: { __SCREENPROOF_VERSION__: JSON.stringify(PKG.version) },
   })
-  if (!result.success) throw new Error(`Build failed for ${target} target: ${result.logs.map(String).join("\n")}`)
+  if (!result.success) throw new Error(`Build failed: ${result.logs.map(String).join("\n")}`)
 
+  const chunks = new Map<string, string>()
   for (const output of result.outputs) {
     const relOut = relative(DIST, output.path).replaceAll("\\", "/")
     const code = readFileSync(output.path, "utf8")
-    verifyOutputSafety(relOut, code, target)
+    if (/\bBun\.[A-Za-z_]/.test(code)) throw new Error("Built bundle " + relOut + " leaked a Bun.* global")
+    chunks.set(join(DIST, relOut), code)
   }
 
-  for (const item of present) {
+  checkPortableEntries(chunks)
+  for (const item of ENTRIES) {
     const outPath = join(DIST, item.out)
     if (!existsSync(outPath)) throw new Error(`Expected output missing for ${item.entry} at ${item.out}`)
     let code = readFileSync(outPath, "utf8")
@@ -94,7 +111,6 @@ const buildTargetGroup = async (target: "browser" | "node", items: readonly Buil
     writeFileSync(outPath, code, "utf8")
     if (item.isBin) chmodSync(outPath, 0o755)
   }
-  return present.length
 }
 
 const rewriteDeclImports = (dir: string): void => {
@@ -107,7 +123,7 @@ const rewriteDeclImports = (dir: string): void => {
     }
     if (!entry.name.endsWith(".d.ts")) continue
     const raw = readFileSync(full, "utf8")
-    const next = raw.replace(/(from\s+["'])(\.\.?\/[^"']+)(["'])/g, (_m, p1: string, spec: string, p3: string) => {
+    const next = raw.replace(/((?:\bfrom\s+|\bimport\s*(?:\(\s*)?)["'])(\.\.?(?:\/[^"']+)?)(["'])/g, (_m, p1: string, spec: string, p3: string) => {
       if (/\.(js|mjs|cjs|json|css|svg)$/.test(spec)) return `${p1}${spec}${p3}`
       const target = join(dirname(full), spec)
       if (existsSync(join(target, "index.d.ts"))) return `${p1}${spec}/index.js${p3}`
@@ -124,18 +140,10 @@ const emitDecl = (configFile: string): void => {
 
 const run = async (): Promise<void> => {
   if (existsSync(DIST)) rmSync(DIST, { recursive: true, force: true })
-  const browserCount = await buildTargetGroup(
-    "browser",
-    ENTRIES.filter((e) => e.target === "browser")
-  )
-  const nodeCount = await buildTargetGroup(
-    "node",
-    ENTRIES.filter((e) => e.target === "node")
-  )
-  emitDecl("tsconfig.build-browser.json")
-  emitDecl("tsconfig.build-node.json")
+  await buildEntries()
+  emitDecl("tsconfig.build.json")
   rewriteDeclImports(DIST)
-  console.log(`build: emitted ${browserCount + nodeCount} split bundle(s) and nodenext declarations into dist/`)
+  console.log(`build: emitted ${ENTRIES.length} split bundle(s) and nodenext declarations into dist/`)
 }
 
 run().catch((err: unknown) => {

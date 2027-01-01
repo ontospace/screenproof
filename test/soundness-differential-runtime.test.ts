@@ -135,16 +135,23 @@ describe("Part D — Mutation soundness matrix", () => {
 
   it("produces zero false survived warnings for absVal and maxOf", async () => {
     if (!HAS_SOLVER) return
-    const absCode = [
+    const unrestricted = [
       `//@ ensures \\result >= 0`,
       `//@ ensures \\result == x || \\result == -x`,
       `export function absVal(x: number): number { if (x < 0) return -x; return x }`,
     ].join("\n")
+    const negative = await verifyTsModuleWithBayleaf(unrestricted, { filePath: "abs-nan.ts", resolveImports: false })
+    expect(negative.status).toBe("sat")
+    expect(negative.findings[0]?.counterexample).toContain("NaN")
+    // The boundary mutation swaps +0 and -0. JS callers can distinguish
+    // those values, even though === and the magnitude conditions cannot.
+    const absCode = "//@ requires !Number.isNaN(x)\n//@ ensures x == 0 ==> Object.is(\\result,x)\n" + unrestricted
     const absRes = await checkContractMutations(absCode, { filePath: "abs.ts", resolveImports: false, timeoutMs: 15_000 })
     expect(absRes.originalVerified).toBe(true)
     expect(absRes.survived).toBe(0)
 
     const maxCode = [
+      `//@ ensures a == 0 && b == 0 ==> Object.is(\\result,a)`,
       `//@ requires Number.isSafeInteger(a) && Number.isSafeInteger(b)`,
       `//@ ensures \\result >= a && \\result >= b`,
       `//@ ensures \\result == a || \\result == b`,
@@ -220,7 +227,9 @@ describe("Part E — Sound positive upgrades (filter, switch fallthrough, counte
     expect(res.status).toBe("verified")
 
     const loose = await verifyTsModuleWithBayleaf(code.replace("!== undefined", "!= null"), { filePath: "opt_loose.ts", resolveImports: false, timeoutMs: 10_000 })
-    expect(loose.status).toBe("unknown")
+    expect(loose.status).toBe("verified")
+    const missing = await verifyTsModuleWithBayleaf(code.replace("return 0", "return -1"), { filePath: "opt-negative.ts", resolveImports: false })
+    expect(missing.status).toBe("sat")
   }, 20_000)
 })
 

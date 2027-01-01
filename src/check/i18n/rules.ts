@@ -1,15 +1,8 @@
-/**
- * Pure LemmaScript-proved rules for P8a i18n catalog and CLDR plural verification.
- */
-
-/** Return true when an i18n verification report has zero errors. */
-export const isI18nReportClean = (errorCount: number): boolean => {
-  //@ ensures \result == (errorCount <= 0)
-  return errorCount <= 0
-}
-
-/** Return true when `presentCount` covers at least `requiredCount` items. */
-export const hasEnoughEntries = (presentCount: number, requiredCount: number): boolean => {
-  //@ ensures \result == (presentCount >= requiredCount)
-  return presentCount >= requiredCount
+/** A report needs positive coverage and no failed or unresolved obligations.
+ * Warnings alone do not block an otherwise complete report. */
+export const canCertifyCatalog = (checked: number, hasBlocker: boolean): boolean => {
+  //@ ensures \result ==> checked > 0
+  //@ ensures \result ==> !hasBlocker
+  //@ ensures checked > 0 && !hasBlocker ==> \result
+  return checked > 0 && !hasBlocker
 }

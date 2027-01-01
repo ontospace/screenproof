@@ -1,24 +1,21 @@
+import { loadTypeScript } from "../../verify/ast-utils"
+import { projectPaths } from "../../verify/ts-dataflow/project-paths"
+import { isSelected } from "../../kernel/analysis"
+import { reactTreeRules } from "../rule-definitions"
 // Built-in React framework plugin wrapping all 5 React Dafny kernels and deep React tree verification.
 import type { ReceiptFinding } from "../../receipt"
 import { optCounterexample } from "../compose-helpers"
 import { inScope } from "../plugin-helpers"
-import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
+import type { FrameworkPlugin, FrameworkSourceFile, FrameworkVerifyContext, FrameworkVerifyOutput, InternalFrameworkVerifyContext } from "../types"
 
-const REACT_TREE_CUE_RE =
-  /\b(?:useState|useEffect|useLayoutEffect|useOptimistic|startTransition|useTransition|useDeferredValue|useActionState|useSyncExternalStore|useReducer|useImperativeHandle|useRef|ErrorBoundary|componentDidCatch|flushSync|createContext)\b|<Activity\b|\.Provider\b|\bmemo\s*\(|["']use client["']|["']use server["']/
-
-const isEnabled = (enabled: ReadonlySet<string> | undefined, prefix: string): boolean => {
-  if (enabled === undefined) return true
-  return [...enabled].some((id) => id === prefix || id === `${prefix}/*` || id.startsWith(`${prefix}/`))
-}
-
-const hasReactCue = (ctx: FrameworkVerifyContext): boolean => isEnabled(ctx.enabledRuleIds, "deep/react") && ctx.tsxFiles.some((f) => REACT_TREE_CUE_RE.test(f.code))
+const selected = (ctx: FrameworkVerifyContext, id: string) => !ctx.enabledRuleIds || isSelected(id, ctx.enabledRuleIds)
+const hasSources = (ctx: FrameworkVerifyContext) => (ctx.codeFiles.length > 0 || ctx.tsxFiles.length > 0) && reactTreeRules.some((r) => selected(ctx, r.id))
 
 const readCachedAst = (astCache: import("../../verify/ast-utils").SharedAstCache | undefined, path: string): import("typescript").SourceFile | undefined =>
   astCache instanceof Map ? astCache.get(path) : undefined
 
 const attachCachedSourceFile = (
-  f: import("../types").FrameworkSourceFile,
+  f: FrameworkSourceFile,
   astCache: import("../../verify/ast-utils").SharedAstCache | undefined
 ): { readonly path: string; readonly code: string; readonly sourceFile?: import("typescript").SourceFile } => {
   const cached = f.sourceFile ?? readCachedAst(astCache, f.path)
@@ -35,10 +32,15 @@ const makeReactDeepOpts = (ctx: InternalFrameworkVerifyContext) => ({
 
 const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
   const { verifyReactTreeDeep } = await import("../../verify/deep/react-tree/index")
-  const parsed = ctx.tsxFiles.filter((f) => REACT_TREE_CUE_RE.test(f.code)).map((f) => attachCachedSourceFile(f, ctx.astCache))
-  const rep = await verifyReactTreeDeep(parsed, makeReactDeepOpts(ctx))
+  // Resolve all local aliases, re-exports and child bindings in one graph.
+  // A helper or a component with no hook of its own can affect a parent.
+  const modules = new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((f) => [f.path, f]))
+  const parsed = [...modules.values()].map((f) => attachCachedSourceFile(f, ctx.astCache))
+  const ts = await loadTypeScript()
+  const files = ctx.project && ts ? projectPaths(ts, parsed, ctx.project.readFile, ctx.astCache) : parsed
+  const rep = await verifyReactTreeDeep(files, makeReactDeepOpts(ctx))
   const findings: ReceiptFinding[] = rep.findings
-    .filter((f) => inScope(f.file, ctx.onlyFiles))
+    .filter((f) => selected(ctx, "deep/react/" + f.code) && inScope(f.file, ctx.onlyFiles))
     .map((f) => ({
       severity: f.severity,
       code: `deep/react/${f.code}`,
@@ -47,7 +49,21 @@ const verifyReact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerify
       level: f.level,
       ...optCounterexample(f.counterexample),
     }))
-  return { findings, proved: rep.proved, coveredRuleIds: new Set(["deep/react"]), trustBoundary: rep.trustBoundary }
+  const proved = rep.proved.filter((p) => p.ruleId !== undefined && selected(ctx, p.ruleId) && (!ctx.onlyFiles || (p.file !== undefined && ctx.onlyFiles.has(p.file))))
+  const coveredRuleIds = new Set([...findings.map((f) => f.code), ...proved.flatMap((p) => (p.ruleId ? [p.ruleId] : []))])
+  if (!ctx.onlyFiles) for (const checked of rep.checked) if (checked.count > 0 && selected(ctx, checked.ruleId)) coveredRuleIds.add(checked.ruleId)
+  // Individual sites may discharge while another entry in the same
+  // program is incomplete. Carry the aggregate gap through plugin receipts.
+  const trustBoundary = [...rep.trustBoundary]
+  for (const check of rep.checked) {
+    if (!check.incomplete || !selected(ctx, check.ruleId)) continue
+    trustBoundary.push({
+      surface: check.ruleId + " render coverage",
+      reason: check.reasons?.join(" ") || "At least one render entry was incomplete.",
+      mitigation: "Review the incomplete render entries. Each proof covers only its reported subject.",
+    })
+  }
+  return { findings, proved, coveredRuleIds, trustBoundary }
 }
 
 export const reactFrameworkPlugin: FrameworkPlugin = {
@@ -63,7 +79,7 @@ export const reactFrameworkPlugin: FrameworkPlugin = {
     { id: "react/TransitionsSuspense", moduleName: "ReactTransitionsSuspense" },
     { id: "react/ReconcileHydration", moduleName: "ReactReconcileHydration" },
   ],
-  rules: [],
-  cue: hasReactCue,
+  rules: reactTreeRules,
+  cue: hasSources,
   verify: verifyReact,
 }

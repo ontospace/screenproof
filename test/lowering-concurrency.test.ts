@@ -1,4 +1,4 @@
-// Tests verifying real symbolic 2-request / 2-tab Z3 QF_LIA concurrency lowering, receipts, caching, and abort handling.
+// Tests for bounded concurrency schedule lowering and property-bound evidence.
 import { describe, expect, test } from "bun:test"
 import { verifyEngineReceipt } from "../src/receipt"
 import { createVcCache } from "../src/verify/cache"
@@ -23,8 +23,8 @@ describe("concurrency Z3 QF_LIA model parser", () => {
   })
 })
 
-describe("concurrency Z3 QF_LIA: promise-graph", () => {
-  test("refutes unguarded async races with concrete English Z3 witnesses and smt-proved level", async () => {
+describe("bounded concurrency: promise-graph", () => {
+  test("refutes unguarded async races with concrete schedule witnesses", async () => {
     const buggy = `
       const fetchInner = (q, signal) => fetch("/api?q=" + q)
       const search = async (q) => {
@@ -42,24 +42,29 @@ describe("concurrency Z3 QF_LIA: promise-graph", () => {
     `
     const report = await verifyPromiseGraph(buggy, { useSmt: true })
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
 
     const stale = report.findings.find((f) => f.code === "stale-response-overwrite")
     const fin = report.findings.find((f) => f.code === "premature-finally-loading")
-    const abortErr = report.findings.find((f) => f.code === "unhandled-abort-error")
+    const aborted = await verifyPromiseGraph(
+      buggy.replace('fetch("/api?q=" + q)', 'fetch("/api?q=" + q, { signal })').replace("const ac = new AbortController()", "const ac = new AbortController(); ac.abort()"),
+      { useSmt: true }
+    )
+    const abortErr = aborted.findings.find((f) => f.code === "unhandled-abort-error")
+    expect(report.findings.some((f) => f.code === "unhandled-abort-error")).toBe(false)
     const sigDrop = report.findings.find((f) => f.code === "abortsignal-not-threaded")
 
     for (const f of [stale, fin, abortErr, sigDrop]) {
       expect(f).toBeDefined()
-      expect(f?.level).toBe("smt-proved")
+      expect(f?.level).toBe("bounded-model-checked")
     }
-    expect(stale?.witness).toMatch(/Request #1 \(epoch \d+, started at t=\d+, aborted=\d+\) resolves at t=\d+ after Request #2/)
-    expect(fin?.witness).toMatch(/enters finally at t=\d+ while Request #2.*inFlight=1/)
-    expect(abortErr?.witness).toMatch(/aborted=1.*enters catch at t=\d+/)
-    expect(sigDrop?.witness).toMatch(/without forwarding AbortSignal.*keeps running at t=\d+/)
+    expect(stale?.witness).toContain("Request #1 writes setResults after request #2")
+    expect(fin?.witness).toContain("peer's in-flight request")
+    expect(abortErr?.witness).toContain("rejects with AbortError")
+    expect(sigDrop?.witness).toContain("does not receive the active AbortSignal")
   })
 
-  test("proves guarded async handler safe with Z3 unsat EngineReceipts", async () => {
+  test("proves guarded async handler safe with model-checker receipts", async () => {
     const clean = `
       const fetchItems = (q, signal) => fetch("/api/items?q=" + q, { signal })
       const load = async (q) => {
@@ -79,17 +84,19 @@ describe("concurrency Z3 QF_LIA: promise-graph", () => {
         }
       }
     `
-    const report = await verifyPromiseGraph(clean, { useSmt: true })
+    expect((await verifyPromiseGraph(clean)).incomplete[0]?.code).toBe("deep/concurrency/stale-response-overwrite")
+    const initialized = "const reqIdRef = useRef(0); const inFlightRef = useRef(0);" + clean
+    const report = await verifyPromiseGraph(initialized, { useSmt: true })
     expect(report.ok).toBe(true)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.receipts.length).toBeGreaterThanOrEqual(3)
-    expect(report.receipts.every((r) => r.engine === "smt" && r.status === "unsat")).toBe(true)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/promise-graph/stale-overwrite", ["smt"]).ok).toBe(true)
+    expect(report.receipts.every((r) => r.engine === "model-checker" && r.status === "checked")).toBe(true)
+    expect(verifyEngineReceipt(report.receipts[0], "deep/concurrency/stale-response-overwrite", ["model-checker"]).ok).toBe(true)
   })
 })
 
-describe("concurrency Z3 QF_LIA: query-cache", () => {
-  test("refutes prefix mismatch, wholesale rollback, and missing cancelQueries with smt-proved witnesses", async () => {
+describe("bounded concurrency: query-cache", () => {
+  test("refutes prefix mismatch, wholesale rollback, and missing cancelQueries with explicit witnesses", async () => {
     const buggy = `
       function ItemsList() {
         const q = useQuery({ queryKey: ["items", { tab: "active", page: 1 }], queryFn: fetchItems })
@@ -116,24 +123,24 @@ describe("concurrency Z3 QF_LIA: query-cache", () => {
     `
     const report = await verifyQueryCache(buggy, { useSmt: true })
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
 
     const prefix = report.findings.find((f) => f.code === "query-prefix-key-mismatch")
     const rollback = report.findings.find((f) => f.code === "optimistic-wholesale-rollback")
     const missingCancel = report.findings.find((f) => f.code === "optimistic-missing-cancel")
 
-    expect(prefix?.level).toBe("smt-proved")
+    expect(prefix?.level).toBe("static-ir-proved")
     expect(prefix?.witness).toContain('["items", "active"]')
-    expect(prefix?.witness).toMatch(/GET \(t=\d+\) survives mutation write \(t=\d+\)/)
+    expect(prefix?.witness).toContain("does not match")
 
-    expect(rollback?.level).toBe("smt-proved")
-    expect(rollback?.witness).toMatch(/Mutation #1 \(epoch \d+, snapshot at t=\d+\).*wholesale rollback at t=\d+/)
+    expect(rollback?.level).toBe("bounded-model-checked")
+    expect(rollback?.witness).toContain("Mutation #1 rollback erases committed Mutation #2")
 
-    expect(missingCancel?.level).toBe("smt-proved")
-    expect(missingCancel?.witness).toMatch(/without cancelQueries/)
+    expect(missingCancel?.level).toBe("bounded-model-checked")
+    expect(missingCancel?.witness).toContain("survives the write")
   })
 
-  test("proves prefix coverage, functional rollback, and cancelQueries safe with Z3 unsat receipts", async () => {
+  test("proves prefix coverage, functional rollback, and cancelQueries safe with model-checker receipts", async () => {
     const clean = `
       function ItemsList() {
         const q = useQuery({ queryKey: ["items", { tab: "active", page: 1 }], queryFn: fetchItems })
@@ -152,15 +159,15 @@ describe("concurrency Z3 QF_LIA: query-cache", () => {
     `
     const report = await verifyQueryCache(clean, { useSmt: true })
     expect(report.ok).toBe(true)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.findings).toHaveLength(0)
     expect(report.receipts.length).toBeGreaterThanOrEqual(3)
-    expect(report.receipts.every((r) => r.engine === "smt" && r.status === "unsat")).toBe(true)
+    expect(report.receipts.every((r) => r.engine === "model-checker" && r.status === "checked")).toBe(true)
   })
 })
 
-describe("concurrency Z3 QF_LIA: sw-multitab", () => {
-  test("refutes IDB tx auto-commit, SW split-brain, missing versionchange, and auth resurrection with smt-proved witnesses", async () => {
+describe("bounded concurrency: sw-multitab", () => {
+  test("refutes IDB tx auto-commit, SW split-brain, missing versionchange, and auth resurrection with explicit witnesses", async () => {
     const buggy = `
       async function save(db, url) {
         const tx = db.transaction("docs", "readwrite")
@@ -180,7 +187,7 @@ describe("concurrency Z3 QF_LIA: sw-multitab", () => {
     `
     const report = await verifySwMultitab(buggy, { useSmt: true })
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
 
     const tx = report.findings.find((f) => f.code === "idb-tx-auto-commit")
     const sw = report.findings.find((f) => f.code === "sw-split-brain-chunk-skew")
@@ -189,15 +196,15 @@ describe("concurrency Z3 QF_LIA: sw-multitab", () => {
 
     for (const f of [tx, sw, vc, auth]) {
       expect(f).toBeDefined()
-      expect(f?.level).toBe("smt-proved")
+      expect(f?.level).toBe("bounded-model-checked")
     }
-    expect(tx?.witness).toMatch(/txAutoCommitted=1/)
-    expect(sw?.witness).toMatch(/Tab #\d+.*Tab #\d+ != Tab #\d+.*split-brain 404/)
-    expect(vc?.witness).toMatch(/Tab #\d+.*!= Tab #\d+.*upgrade deadlock/)
-    expect(auth?.witness).toMatch(/Tab #\d+ \(epoch \d+.*Tab #\d+ \(!= Tab #\d+\).*epoch \d+/)
+    expect(tx?.witness).toContain("commits during an external wait")
+    expect(sw?.witness).toContain("old page relies on deleted cache")
+    expect(vc?.witness).toContain("blocks the upgrade requested by tab 2")
+    expect(auth?.witness).toContain("recreates cleared key")
   })
 
-  test("proves safe IDB tx, onversionchange close, and session-epoch auth refresh via Z3 unsat", async () => {
+  test("proves safe IDB tx, onversionchange close, and session-epoch auth refresh with model-checker receipts", async () => {
     const clean = `
       async function save(db, url) {
         const body = await fetch(url)
@@ -222,14 +229,14 @@ describe("concurrency Z3 QF_LIA: sw-multitab", () => {
     `
     const report = await verifySwMultitab(clean, { useSmt: true })
     expect(report.ok).toBe(true)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.receipts.length).toBeGreaterThanOrEqual(3)
-    expect(report.receipts.every((r) => r.engine === "smt" && r.status === "unsat")).toBe(true)
+    expect(report.receipts.every((r) => r.engine === "model-checker" && r.status === "checked")).toBe(true)
   })
 })
 
-describe("concurrency Z3 QF_LIA: event-loop, cache, signal, and fast bail-out", () => {
-  test("refutes and proves double-submit and blur-unmounts-click via Z3 QF_LIA", async () => {
+describe("bounded concurrency: event-loop, cache, signal, and fast bail-out", () => {
+  test("refutes and proves double-submit and blur-unmounts-click with bounded exploration", async () => {
     const buggy = `
       function Form() {
         const submit = async () => {
@@ -244,10 +251,14 @@ describe("concurrency Z3 QF_LIA: event-loop, cache, signal, and fast bail-out", 
         )
       }
     `
-    const rBuggy = await verifyEventLoop(buggy, { useSmt: true })
-    expect(rBuggy.proofLevel).toBe("smt-proved")
-    expect(rBuggy.findings.find((f) => f.code === "double-submit-before-commit")?.level).toBe("smt-proved")
-    expect(rBuggy.findings.find((f) => f.code === "blur-unmounts-click")?.level).toBe("smt-proved")
+    expect((await verifyEventLoop(buggy)).findings.some((f) => f.code === "blur-unmounts-click")).toBe(false)
+    const mounted = buggy
+      .replace("function Form() {", "function Form() { const [open, setOpen] = useState(true)")
+      .replace("<li onClick={submit}>Submit</li>", "{open && <li onClick={submit}>Submit</li>}")
+    const rBuggy = await verifyEventLoop(mounted, { useSmt: true })
+    expect(rBuggy.proofLevel).toBe("bounded-model-checked")
+    expect(rBuggy.findings.find((f) => f.code === "double-submit-before-commit")?.level).toBe("bounded-model-checked")
+    expect(rBuggy.findings.find((f) => f.code === "blur-unmounts-click")?.level).toBe("bounded-model-checked")
 
     const clean = `
       function Form() {
@@ -263,18 +274,22 @@ describe("concurrency Z3 QF_LIA: event-loop, cache, signal, and fast bail-out", 
         )
       }
     `
-    const rClean = await verifyEventLoop(clean, { useSmt: true })
+    expect((await verifyEventLoop(clean)).findings[0]?.code).toBe("double-submit-before-commit")
+    const checked = clean
+      .replace("function Form() {", "function Form() { const [busy, setBusy] = useState(false)")
+      .replace("<li onClick={submit}>Submit</li>", "<li onClick={submit} disabled={busy}>Submit</li>")
+    const rClean = await verifyEventLoop(checked, { useSmt: true })
     expect(rClean.ok).toBe(true)
-    expect(rClean.proofLevel).toBe("smt-proved")
+    expect(rClean.proofLevel).toBe("bounded-model-checked")
     expect(rClean.receipts.length).toBe(2)
-    expect(rClean.receipts.every((r) => r.engine === "smt" && r.status === "unsat")).toBe(true)
+    expect(rClean.receipts.every((r) => r.engine === "model-checker" && r.status === "checked")).toBe(true)
   })
 
-  test("forwards cache & signal in verifyConcurrencyDeep and skips Z3 on trivial files", async () => {
+  test("accepts solver options without promoting finite checks and respects interruption", async () => {
     const trivial = `export const add = (a: number, b: number) => a + b\n`
     const rTrivial = await verifyConcurrencyDeep(trivial, { fileName: "math.ts", useSmt: true })
     expect(rTrivial.ok).toBe(true)
-    expect(rTrivial.proofLevel).not.toBe("smt-proved")
+    expect(rTrivial.proofLevel).toBe("unverified")
     expect(rTrivial.receipts.filter((r) => r.engine === "smt")).toHaveLength(0)
 
     const clean = `
@@ -286,16 +301,18 @@ describe("concurrency Z3 QF_LIA: event-loop, cache, signal, and fast bail-out", 
       }
     `
     const cache = createVcCache()
-    const r1 = await verifyConcurrencyDeep(clean, { fileName: "loader.ts", useSmt: true, cache })
+    expect((await verifyConcurrencyDeep(clean, { fileName: "loader.ts" })).incomplete[0]?.code).toBe("deep/concurrency/stale-response-overwrite")
+    const bound = "const reqIdRef = useRef(0);" + clean
+    const r1 = await verifyConcurrencyDeep(bound, { fileName: "loader.ts", useSmt: true, cache })
     expect(r1.ok).toBe(true)
-    expect(r1.proofLevel).toBe("smt-proved")
-    expect(cache.size()).toBeGreaterThan(0)
-    const r2 = await verifyConcurrencyDeep(clean, { fileName: "loader.ts", useSmt: true, cache })
-    expect(r2.proofLevel).toBe("smt-proved")
+    expect(r1.proofLevel).toBe("bounded-model-checked")
+    expect(cache.size()).toBe(0)
+    const r2 = await verifyConcurrencyDeep(bound, { fileName: "loader.ts", useSmt: true, cache })
+    expect(r2.proofLevel).toBe("bounded-model-checked")
 
     const ac = new AbortController()
     ac.abort()
-    const rAborted = await verifyConcurrencyDeep(clean, { fileName: "loader.ts", useSmt: true, signal: ac.signal })
-    expect(rAborted.proofLevel).not.toBe("smt-proved")
+    const rAborted = await verifyConcurrencyDeep(bound, { fileName: "loader.ts", useSmt: true, signal: ac.signal })
+    expect(rAborted.proofLevel).toBe("unverified")
   })
 })

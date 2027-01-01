@@ -25,13 +25,24 @@ Add tags directly to exported TypeScript functions, hooks, or composables (also 
  * @screenproof-cleanup
  */
 export function watchWorkspace(id: string): () => void {
-  // ...
+  return () => {}
 }
 ```
 
 ## 2. Custom proof rules (`defineRule` / `definePlugin`)
 
-Write rules in `screenproof.config.ts` using `ctx.smt.check(...)` (Z3) or `ctx.bayleaf.prove(...)` (Dafny):
+Write rules in `screenproof.config.ts` using `ctx.parseAst(...)` (cached TypeScript AST with lazy query helpers, immune to comments and strings) together with `ctx.smt.check(...)` (Z3) or `ctx.bayleaf.prove(...)` (Dafny). Avoid regex or substring matching on raw source text.
+
+`ctx.parseAst(relPath)` returns a `PluginAstFile` (or `undefined` when the file is missing) with:
+
+- `imports` / `exports` — lazily collected top-level declarations (`specifier`, `isTypeOnly`, `defaultName`, `namespaceName`, `named`).
+- `hasImportFrom(pkgOrPrefix, opts?)` — exact or `pkg/...` subpath check over real `import` statements only. Returns `false` for empty strings. Matches type-only imports by default; pass `{ includeTypeOnly: false }` to exclude them.
+- `findCalls(matcher?)` — filter `CallExpression` and tagged template literal nodes by string (`"db.query"` or `"query"`, matching optional chains like `db?.query(...)`), `RegExp`, or predicate `(call) => boolean`.
+- `findJsxElements(tag?)` — filter JSX opening and self-closing elements with an `attributes` map (last wins), `allAttributes` (preserves duplicates), and `hasSpread`.
+- `findFunctions()` — find declarations, arrows (including variable, object property, and class field names), function expressions, methods, getters, setters, and constructors (including `isAsync`, `params`, and `body`).
+- `lowerCfg(body, classifier)` — lower a function body (`Block | Expression | Statement`) into a bounded symbolic CFG for proof emission. `CfgEvent.event` uses the closed 13-member `CfgEventKind` union: `"auth-check"`, `"db-write"`, `"res-send"`, `"tx-open"`, `"tx-close"`, `"tx-query"`, `"tx-escape"`, `"signal-throw"`, `"catch-swallow"`, `"find-op"`, `"create-op"`, `"upsert-op"`, `"rethrow"`.
+
+Standalone helpers `createPluginAst` (async) and `createPluginAstSync` are exported from `@ontoapp/screenproof`, `@ontoapp/screenproof/plugins`, and `@ontoapp/screenproof/frameworks`. The legacy `ctx.ast(relPath)` remains available for backward compatibility.
 
 ```ts
 import { defineConfig, definePlugin, defineRule, presets } from "@ontoapp/screenproof"
@@ -43,27 +54,33 @@ const retryFloorRule = defineRule({
   preset: presets.recommended,
   defaultSeverity: "error",
   proofLevel: "smt-proved",
-  trustBoundary: "Checks literal retry baseMs assignments inside retry config files.",
-  needs: ["smt"],
-  appliesTo: (project) => project.files.some((f) => f.includes("retry")),
+  trustBoundary: "Checks literal baseMs arguments passed to configureRetry().",
+  needs: ["ast", "smt"],
+  appliesTo: (project) => project.files.some((f) => /\.[cm]?[jt]sx?$/.test(f)),
   run: async (ctx) => {
     const out = []
     for (const file of ctx.project.files) {
-      if (!file.includes("retry")) continue
-      const src = ctx.project.readFile(file) ?? ""
-      const m = /baseMs\s*:\s*(-?\d+)/.exec(src)
-      if (!m) continue
-      const smt = `(set-logic QF_LIA)\n(declare-const base Int)\n(assert (= base ${m[1]}))\n(assert (not (> base 0)))\n(check-sat)`
-      const res = await ctx.smt.check(smt, { logic: "QF_LIA" })
-      if (res.status === "sat") {
-        out.push({
-          ruleId: ctx.ruleId,
-          severity: "error" as const,
-          location: file,
-          message: `Retry baseMs=${m[1]} can violate strictly positive backoff.`,
-          proofLevel: "smt-proved" as const,
-          ...(res.receipt ? { receipt: res.receipt } : {}),
-        })
+      const ast = ctx.parseAst?.(file)
+      if (!ast || !ast.hasImportFrom("@acme/retry")) continue
+      for (const call of ast.findCalls("configureRetry")) {
+        const arg = call.args[0]
+        if (!arg || !ast.ts.isObjectLiteralExpression(arg)) continue
+        const prop = arg.properties.find((p) => ast.ts.isPropertyAssignment(p) && p.name.getText(ast.sourceFile) === "baseMs")
+        if (!prop || !ast.ts.isPropertyAssignment(prop)) continue
+        const literal = ast.textOf(ast.unwrap(prop.initializer))
+        if (!/^-?\d+$/.test(literal)) continue
+        const smt = `(set-logic QF_LIA)\n(declare-const base Int)\n(assert (= base ${literal}))\n(assert (not (> base 0)))\n(check-sat)`
+        const res = await ctx.smt.check(smt, { logic: "QF_LIA" })
+        if (res.status === "sat") {
+          out.push({
+            ruleId: ctx.ruleId,
+            severity: "error" as const,
+            location: `${file}:${call.line}`,
+            message: `Retry baseMs=${literal} violates strictly positive backoff.`,
+            proofLevel: "smt-proved" as const,
+            ...(res.receipt ? { receipt: res.receipt } : {}),
+          })
+        }
       }
     }
     return out
@@ -105,15 +122,31 @@ export const myFrameworkPlugin = defineFrameworkPlugin({
       remediation: "Return a disposer.",
     },
   ],
-  cue: (ctx) => ctx.codeFiles.some((f) => f.code.includes("my-framework")),
+  cue: (ctx) => ctx.codeFiles.some((f) => ctx.parseAst?.(f)?.hasImportFrom("my-framework") ?? false),
   verify: async (ctx) => {
-    const res = await composeWithKernel({
-      kernelId: "my-framework/Kernel",
-      userModuleName: "Check",
-      userModuleSource: "module Check { /* extracted obligation */ }",
-      ...(ctx.cache ? { cache: ctx.cache } : {}),
-    })
-    return { findings: [], proved: [], trustBoundary: res.ok ? [] : [] }
+    for (const file of ctx.codeFiles) {
+      const ast = ctx.parseAst?.(file)
+      if (!ast || !ast.hasImportFrom("my-framework")) continue
+      const jsx = ast.findJsxElements(/^MyWidget/)
+      for (const fn of ast.findFunctions()) {
+        if (!fn.body || !ast.ts.isBlock(fn.body)) continue
+        const cfg = ast.lowerCfg(fn.body, {
+          classifyNode: (ts, sf, node) =>
+            ts.isCallExpression(node) && node.expression.getText(sf) === "openResource"
+              ? [{ kind: "event", event: "tx-open", line: ast.lineOf(node), label: "openResource()" }]
+              : [],
+        })
+        if (cfg.stmts.length === 0 && jsx.length === 0) continue
+        const res = await composeWithKernel({
+          kernelId: "my-framework/Kernel",
+          userModuleName: "Check",
+          userModuleSource: "module Check { /* emitted from cfg */ }",
+          ...(ctx.cache ? { cache: ctx.cache } : {}),
+        })
+        if (!res.ok) return { findings: [], proved: [], trustBoundary: [] }
+      }
+    }
+    return { findings: [], proved: [], trustBoundary: [] }
   },
 })
 

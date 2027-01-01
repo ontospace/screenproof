@@ -74,9 +74,26 @@ const lowerTypeNode = (ctx: LowerCtx, node: TsTypeNode | undefined): HirType => 
   }
   if (ts.isTypeLiteralNode(node)) {
     const fields: { name: string; type: HirType; optional?: boolean }[] = []
+    let tagField: string | undefined
+    let tagValue: string | undefined
+    let tagCount = 0
     for (const m of node.members) {
-      if (ts.isPropertySignature(m) && m.name) fields.push({ name: m.name.getText(ctx.sf), type: lowerTypeNode(ctx, m.type), ...(m.questionToken ? { optional: true } : {}) })
-      else ctx.unsupported.push(`line ${lineOf(ctx, m)}: unsupported object type member`)
+      if (ts.isPropertySignature(m) && m.name) {
+        const mName = m.name.getText(ctx.sf)
+        if (m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal)) {
+          tagCount += 1
+          if (tagField === undefined || mName === "kind" || mName === "type" || mName === "tag") {
+            if (tagField !== undefined && tagField !== mName && tagValue !== undefined) fields.push({ name: tagField, type: { kind: "string" } })
+            tagField = mName
+            tagValue = m.type.literal.text
+            continue
+          }
+        }
+        fields.push({ name: mName, type: lowerTypeNode(ctx, m.type), ...(m.questionToken ? { optional: true } : {}) })
+      } else ctx.unsupported.push(`line ${lineOf(ctx, m)}: unsupported object type member`)
+    }
+    if (tagCount === 1 && tagField !== undefined && tagValue !== undefined && fields.every((f) => !f.optional)) {
+      return { kind: "union", tagField, variants: [{ tag: tagValue, fields: fields.map((f) => ({ name: f.name, type: f.type })) }] }
     }
     return { kind: "record", fields }
   }
@@ -130,6 +147,8 @@ const lowerCall = (ctx: LowerCtx, node: import("typescript").CallExpression): Hi
     const method = node.expression.name.text
     if (callee === "Math" && (method === "min" || method === "max" || method === "abs"))
       return { kind: "call", name: `Math.${method}`, args: node.arguments.map((a) => lowerExpr(ctx, a)) }
+    if (callee === "Number" && method === "isSafeInteger" && node.arguments.length === 1)
+      return { kind: "call", name: "Number.isSafeInteger", args: [lowerExpr(ctx, node.arguments[0]!)] }
     if (callee === "Math" && method === "random") return fail(ctx, node, "nondeterministic Math.random()")
     if (callee === "Date" && method === "now") return fail(ctx, node, "nondeterministic Date.now()")
     if (callee === "Reflect") return fail(ctx, node, "unsupported Reflect call")
@@ -197,7 +216,12 @@ const lowerExpr = (ctx: LowerCtx, node: TsExpression): HirExpr => {
   }
   if (ts.isNumericLiteral(node)) {
     const val = Number(node.text)
-    return Number.isInteger(val) && !node.text.includes(".") ? { kind: "int", value: val } : { kind: "real", value: val }
+    if (!Number.isFinite(val)) return fail(ctx, node, `non-finite numeric literal '${node.text}'`)
+    if (Number.isInteger(val) && !node.text.includes(".") && !/[eE]/.test(node.text)) {
+      if (!Number.isSafeInteger(val)) return fail(ctx, node, `numeric literal '${node.text}' is outside IEEE-754 safe integer range`)
+      return { kind: "int", value: val }
+    }
+    return { kind: "real", value: val }
   }
   if (node.kind === ts.SyntaxKind.TrueKeyword) return { kind: "bool", value: true }
   if (node.kind === ts.SyntaxKind.FalseKeyword) return { kind: "bool", value: false }
@@ -241,13 +265,17 @@ const lowerStmts = (ctx: LowerCtx, stmts: readonly TsStatement[], cont: readonly
   if (ts.isVariableStatement(head)) {
     const decls = head.declarationList.declarations
     if (decls.length === 0) return fail(ctx, head, "empty variable declaration")
-    const lowered: { name: string; value: HirExpr }[] = []
+    const lowered: { name: string; value: HirExpr; valueType?: HirType }[] = []
     for (const d of decls) {
       if (!ts.isIdentifier(d.name) || d.initializer === undefined) return fail(ctx, d, "unsupported variable declaration")
-      lowered.push({ name: bindSsa(ctx, d.name.text), value: lowerExpr(ctx, d.initializer) })
+      const valueType = d.type !== undefined ? lowerTypeNode(ctx, d.type) : undefined
+      lowered.push({ name: bindSsa(ctx, d.name.text), value: lowerExpr(ctx, d.initializer), ...(valueType !== undefined ? { valueType } : {}) })
     }
     let body = lowerStmts(ctx, rest, cont)
-    for (let i = lowered.length - 1; i >= 0; i -= 1) body = { kind: "let", name: lowered[i]!.name, value: lowered[i]!.value, body }
+    for (let i = lowered.length - 1; i >= 0; i -= 1) {
+      const entry = lowered[i]!
+      body = { kind: "let", name: entry.name, value: entry.value, ...(entry.valueType !== undefined ? { valueType: entry.valueType } : {}), body }
+    }
     return body
   }
   if (ts.isIfStatement(head)) {

@@ -1,124 +1,250 @@
-// Extracts AST-derived Exact machine descriptors from `init`/`update` tuple or reducer source files.
-import { extractReducers } from "../../extract/reducers"
-import { loadTypeScript, parseSourceFile, unwrapExpr } from "../../verify/ast-utils"
-import type { ExactMachineKernelInput, ExactTransitionInput } from "./compose"
+// Interpret typed Exact reducer entry points with symbol identity, path conditions,
+// returned commands, and explicit gaps for incomplete source models.
+import { basename, extname } from "node:path"
+import type TS from "typescript"
+import { getOrCreateDataflowProgram, type DataflowFile, type DataflowProgram } from "../../verify/ts-dataflow"
+import { declarationValue, exported, loadSourceCompiler, resolveFunction, sourceImports } from "../expo/source-bindings"
+import { createFlowRuntime } from "../expo/source-flow"
+import {
+  at,
+  empty,
+  external,
+  field,
+  fields,
+  freshState,
+  keyOf,
+  one,
+  referencedObjects,
+  stringOf,
+  type Datum,
+  type FlowRuntime,
+  type FlowState,
+  type FunctionNode,
+} from "../expo/source-values"
+import { bindShape, shapeOf, taggedShapes, type ExactShape } from "./extract-types"
+import type { ExactMachineKernelInput, ExactTransitionInput } from "./model"
+import { datumExactTerm, flowExactTerm, termEq, termLiteral, termNot, type ExactParameter, type ExactTerm } from "./terms"
 
-type Ts = typeof import("typescript")
-type TsExpr = import("typescript").Expression
-type TsNode = import("typescript").Node
-const PHASE_KEY_RE = /^(?:phase|status|state|kind|tag|mode)$/
-const CMD_CALL_RE = /\b(?:SendRequest|LogError)\b/
+const moduleName = "@ontoapp/exact"
 
-const isStrLit = (ts: Ts, e: TsExpr): e is import("typescript").StringLiteralLike => ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)
-const readObjPhase = (ts: Ts, obj: import("typescript").ObjectLiteralExpression): string | undefined => {
-  const hit = obj.properties.find((p): p is import("typescript").PropertyAssignment => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && PHASE_KEY_RE.test(p.name.text))
-  const v = hit !== undefined ? unwrapExpr(ts, hit.initializer) : undefined
-  return v !== undefined && isStrLit(ts, v) ? v.text : undefined
-}
-const readPhaseNonStr = (ts: Ts, u: TsExpr): string | undefined => {
-  const target = ts.isArrayLiteralExpression(u) ? u.elements[0] : undefined
-  if (target !== undefined) return readPhaseExpr(ts, target)
-  return ts.isObjectLiteralExpression(u) ? readObjPhase(ts, u) : undefined
-}
-const readPhaseExpr = (ts: Ts, expr: TsExpr): string | undefined => {
-  const u = unwrapExpr(ts, expr)
-  return isStrLit(ts, u) ? u.text : readPhaseNonStr(ts, u)
-}
-const retExprOf = (ts: Ts, body: import("typescript").ConciseBody): TsExpr | undefined =>
-  ts.isBlock(body) ? body.statements.find((s): s is import("typescript").ReturnStatement => ts.isReturnStatement(s) && s.expression !== undefined)?.expression : body
-const tupleHasCmd = (ts: Ts, sf: import("typescript").SourceFile, expr: TsExpr): boolean => {
-  const u = unwrapExpr(ts, expr)
-  return ts.isArrayLiteralExpression(u) && CMD_CALL_RE.test(u.elements[1]?.getText(sf) ?? "")
-}
-const isFnExpr = (ts: Ts, e: TsExpr): e is import("typescript").ArrowFunction | import("typescript").FunctionExpression => ts.isArrowFunction(e) || ts.isFunctionExpression(e)
-const initPhaseOf = (ts: Ts, init: TsExpr): string | undefined => {
-  const u = unwrapExpr(ts, init)
-  const ret = isFnExpr(ts, u) ? retExprOf(ts, u.body) : u
-  return ret !== undefined ? readPhaseExpr(ts, ret) : undefined
-}
+const exactRuntime = (program: DataflowProgram): FlowRuntime =>
+  createFlowRuntime(program, {
+    call(api, args, state) {
+      if (api.module !== moduleName) return undefined
+      const name = api.names.join(".")
+      if (name === "SendRequest" || name === "LogError" || name === "Cmd.send" || name === "Cmd.of") {
+        return one(state, { ...external(moduleName, "command", name), ...(args[0] === undefined ? {} : { recv: args[0] }) })
+      }
+      if (name === "NoCmd" || name === "Cmd.none") return one(state, external(moduleName, "NoCmd"))
+      return undefined
+    },
+  })
 
-const collectTupleDecls = (ts: Ts, sf: import("typescript").SourceFile): { initial?: string; updateBody?: import("typescript").ConciseBody } => {
-  const out: { initial?: string; updateBody?: import("typescript").ConciseBody } = {}
-  const noteFn = (n: import("typescript").FunctionDeclaration): void => {
-    const body = n.body
-    if (body === undefined) return
-    if (n.name?.text === "update") out.updateBody = body
-    if (n.name?.text === "init") out.initial = initPhaseOf(ts, retExprOf(ts, body) as TsExpr)
-  }
-  const assignVar = (name: string, u: TsExpr): void => {
-    if (name === "update" && isFnExpr(ts, u)) out.updateBody = u.body
-    if (name === "init") out.initial = initPhaseOf(ts, u)
-  }
-  const noteVar = (n: import("typescript").VariableDeclaration): void => {
-    if (ts.isIdentifier(n.name) && n.initializer !== undefined) assignVar(n.name.text, unwrapExpr(ts, n.initializer))
-  }
-  const scan = (n: TsNode): void => {
-    if (ts.isFunctionDeclaration(n)) noteFn(n)
-    else if (ts.isVariableDeclaration(n)) noteVar(n)
-    ts.forEachChild(n, scan)
-  }
-  scan(sf)
-  return out
+const unpack = (state: FlowState, v: Datum): { model: Datum; cmd: Datum } => {
+  const obj = v.kind === "object" ? state.heap.get(v.id) : undefined
+  if (obj?.array !== true) return { model: v, cmd: empty }
+  return { model: obj.fields.get("0") ?? empty, cmd: obj.fields.get("1") ?? empty }
 }
 
-const collectTupleTransitions = (
-  ts: Ts,
-  sf: import("typescript").SourceFile,
-  root: TsNode,
-  initial: string | undefined
-): { states: string[]; transitions: ExactTransitionInput[] } => {
-  const states = new Set<string>(initial !== undefined ? [initial] : [])
+const command = (state: FlowState, v: Datum): string | undefined => {
+  if (v.kind === "literal" && v.value == null) return ""
+  if (v.kind === "api" && v.module === moduleName) {
+    const name = v.names.join(".")
+    if (name === "NoCmd" || name === "Cmd.none") return ""
+    if (v.names[0] === "command") return v.names[1]
+  }
+  return stringOf(field(state, v, "type"))
+}
+
+const phase = (state: FlowState, model: Datum, key: string | undefined): Datum | undefined => (key === undefined ? model : field(state, model, key))
+const invokeInit = (rt: FlowRuntime, init: TS.Expression | FunctionNode) => {
+  const fn = resolveFunction(rt.program, init)
+  const state = freshState()
+  if (fn !== undefined) return fn.parameters.length === 0 ? rt.invoke(state, fn, []) : undefined
+  if (rt.program.ts.isFunctionDeclaration(init) || rt.program.ts.isMethodDeclaration(init)) return undefined
+  return rt.evaluate(state, init)
+}
+
+interface ResponseSpec {
+  readonly event: string
+  readonly requestProperty: string
+  readonly pendingProperty: string
+}
+
+const declaredResponses = (ts: typeof TS, update: FunctionNode): readonly ResponseSpec[] => {
+  const tags = [...ts.getJSDocTags(update), ...(ts.isVariableDeclaration(update.parent) ? ts.getJSDocTags(update.parent) : [])]
+  return tags.flatMap((tag) => {
+    if (tag.tagName.text !== "screenproof-response" || typeof tag.comment !== "string") return []
+    const [event, requestProperty, pendingProperty, extra] = tag.comment.trim().split(/\s+/)
+    return event && requestProperty && pendingProperty && !extra ? [{ event, requestProperty, pendingProperty }] : []
+  })
+}
+
+const outputFields = (rt: FlowRuntime, state: FlowState, v: Datum, shape: ExactShape, path = ""): NonNullable<ExactTransitionInput["outputFields"]> | undefined => {
+  if (shape.kind === "scalar") {
+    const result = datumExactTerm(rt, v)
+    return result === undefined
+      ? undefined
+      : [{ name: path || "state", value: result, domain: { key: path, label: path, types: shape.types, ...(shape.literals === undefined ? {} : { literals: shape.literals }) } }]
+  }
+  const values = fields(state, v)
+  const domains = [...shape.fields].map(([key, item]) => outputFields(rt, state, values?.get(key) ?? empty, item, path.length === 0 ? key : `${path}.${key}`))
+  return domains.some((item) => item === undefined) ? undefined : domains.flatMap((item) => item!)
+}
+
+const flatMachine = (program: DataflowProgram, sf: TS.SourceFile): { readonly init: TS.Expression | FunctionNode; readonly update: FunctionNode } | undefined => {
+  const init = declarationValue(program, exported(program, sf, "init"))
+  const update = resolveFunction(program, declarationValue(program, exported(program, sf, "update")))
+  return init !== undefined && update !== undefined ? { init, update } : undefined
+}
+
+export const hasExactProgramCue = (program: DataflowProgram, sf: TS.SourceFile): boolean =>
+  sourceImports(program.ts, sf).has(moduleName) || (flatMachine(program, sf) !== undefined && /\b(?:NoCmd|SendRequest|LogError|Cmd)\b/.test(sf.text))
+
+export const extractProgramExactMachines = (program: DataflowProgram, filePath: string, exactOnly = true): readonly ExactMachineKernelInput[] => {
+  const sf = program.getSourceFile(filePath)
+  if (sf === undefined || (exactOnly && !hasExactProgramCue(program, sf))) return []
+  const name = basename(filePath, extname(filePath))
   const transitions: ExactTransitionInput[] = []
-  const pushReturn = (expr: TsExpr, ev: string): void => {
-    const to = readPhaseExpr(ts, expr)
-    if (to === undefined) return
-    states.add(to)
-    transitions.push({ id: `t_${transitions.length}`, from: initial ?? to, to, event: ev, ...(tupleHasCmd(ts, sf, expr) ? { emitsCmd: true, authorized: true } : {}) })
+  const extractionIssues: string[] = []
+  const machine = flatMachine(program, sf)
+  const base = { name, file: filePath, semantics: "reducer" as const, transitions }
+  const unavailable = (reason: string): readonly ExactMachineKernelInput[] => [{ ...base, initial: "", states: [], extractionIssues: [reason] }]
+  if (machine === undefined) {
+    // Exact imports alone may only be used by a view.
+    return []
   }
-  const walkClause = (cl: import("typescript").CaseOrDefaultClause, ev: string): void => {
-    const nextEv = ts.isCaseClause(cl) && ts.isStringLiteral(cl.expression) ? cl.expression.text : ev
-    cl.statements.forEach((s) => collect(s, nextEv))
+  const { init, update } = machine
+  const stateParam = update.parameters[0],
+    eventParam = update.parameters[1],
+    envParam = update.parameters[2]
+  if (stateParam === undefined || eventParam === undefined || update.parameters.length > 3)
+    return unavailable("Exact source needs a state, an event, and at most one environment parameter.")
+  const stateShape = taggedShapes(program, stateParam),
+    eventShape = taggedShapes(program, eventParam)
+  if (stateShape === undefined || eventShape === undefined)
+    return unavailable("Exact state and event types need a finite, unambiguous string discriminant and modeled payload fields.")
+  const envShape = envParam === undefined ? undefined : shapeOf(program, program.checker.getTypeAtLocation(envParam), envParam)
+  if (envParam !== undefined && envShape === undefined) return unavailable("Exact environment has an unsupported field type.")
+  if (stateShape.cases.length * eventShape.cases.length > 100) return unavailable("Exact state and message product exceeds the source lowering budget.")
+  const rt = exactRuntime(program)
+  const states = stateShape.cases.map((shape) => shape.name)
+  const initialized = invokeInit(rt, init)
+  if (initialized === undefined || initialized.length !== 1) return unavailable("Exact init must produce one concrete initial state.")
+  const initResult = initialized[0]!
+  const initializedVal = unpack(initResult.state, initResult.value)
+  if (initResult.state.issues.length > 0) return unavailable(`${at(initResult.state.issues[0]!.node)}: ${initResult.state.issues[0]!.reason}`)
+  if (command(initResult.state, initializedVal.cmd) !== "") return unavailable("Exact init emits a command without a declared initialization effect policy.")
+  const initialValue = phase(initResult.state, initializedVal.model, stateShape.tag)
+  const initial = stringOf(initialValue)
+  if (initial === undefined) return unavailable("Exact init does not return a concrete state discriminant.")
+  const initialShape = stateShape.cases.find((item) => item.name === initial)
+  if (initialShape !== undefined) {
+    const initialFields = outputFields(rt, initResult.state, initializedVal.model, initialShape.shape)
+    if (initialFields === undefined) return unavailable("Exact init includes an unmodeled state payload.")
+    transitions.push({ id: "init", from: initial, event: "@init", to: initial, changed: false, outputFields: initialFields, parameters: [], location: at(init) })
   }
-  const collect = (n: TsNode, ev: string): void => {
-    if (ts.isSwitchStatement(n)) return n.caseBlock.clauses.forEach((cl) => walkClause(cl, ev))
-    if (ts.isReturnStatement(n) && n.expression !== undefined) return pushReturn(n.expression, ev)
-    ts.forEachChild(n, (c) => collect(c, ev))
+  const responses = declaredResponses(program.ts, update)
+  for (const { name: from, shape } of stateShape.cases) {
+    for (const { name: event, shape: message } of eventShape.cases) {
+      const state = freshState()
+      const parameters = new Map<string, ExactParameter>()
+      const model = bindShape(rt, state, stateParam, shape, "state", parameters)
+      const msg = bindShape(rt, state, eventParam, message, "event", parameters)
+      const env = envShape === undefined || envParam === undefined ? undefined : bindShape(rt, state, envParam, envShape, "environment", parameters)
+      const authorized =
+        env === undefined
+          ? field(state, model, "authorized")
+          : envShape?.kind === "scalar" && envShape.types.every((type) => type === "boolean")
+            ? env
+            : field(state, env, "authorized")
+      const authorization = authorized === undefined ? undefined : datumExactTerm(rt, authorized)
+      const responseSpec = responses.find((item) => item.event === event)
+      const standardResponse = field(state, msg, "responseTo") !== undefined && field(state, model, "pendingReq") !== undefined
+      const eventReq = responseSpec === undefined ? (standardResponse ? field(state, msg, "responseTo") : undefined) : field(state, msg, responseSpec.requestProperty)
+      const pendingReq = responseSpec === undefined ? (standardResponse ? field(state, model, "pendingReq") : undefined) : field(state, model, responseSpec.pendingProperty)
+      const request = eventReq === undefined ? undefined : datumExactTerm(rt, eventReq)
+      const pending = pendingReq === undefined ? undefined : datumExactTerm(rt, pendingReq)
+      if (responseSpec !== undefined && (request === undefined || pending === undefined))
+        extractionIssues.push(`Exact response "${event}" refers to missing or unsupported request fields.`)
+      const requestSlots = [...new Set(responses.map((item) => item.pendingProperty))]
+      const requiredPending = requestSlots.length === 1 ? requestSlots[0] : field(state, model, "pendingReq") !== undefined ? "pendingReq" : undefined
+      const previousPending = requiredPending === undefined ? undefined : field(state, model, requiredPending)
+      for (const outcome of rt.invoke(state, update, env === undefined ? [model, msg] : [model, msg, env])) {
+        const issue = outcome.state.issues[0]
+        if (issue !== undefined) {
+          extractionIssues.push(`${at(issue.node)}: ${issue.reason}`)
+          continue
+        }
+        const guard = flowExactTerm(rt, outcome.state.guard)
+        const values = unpack(outcome.state, outcome.value)
+        const cmd = command(outcome.state, values.cmd)
+        if (guard === undefined || cmd === undefined || (cmd !== "" && authorization === undefined)) {
+          extractionIssues.push(`${at(update)}: Exact transition "${from}/${event}" has an unmodeled guard, command, or authorization input.`)
+          continue
+        }
+        const requested = values.cmd.kind === "api" && values.cmd.names.join(".") === "command.SendRequest" ? values.cmd.recv : undefined
+        const nextPending = requiredPending === undefined ? undefined : field(outcome.state, values.model, requiredPending)
+        const requestInput = requested === undefined ? undefined : datumExactTerm(rt, requested)
+        const before = previousPending === undefined ? undefined : datumExactTerm(rt, previousPending)
+        const after = nextPending === undefined ? undefined : datumExactTerm(rt, nextPending)
+        if (requested !== undefined && (requestInput === undefined || before === undefined || after === undefined)) {
+          extractionIssues.push(`${at(update)}: SendRequest needs a modeled pending-request slot and scalar request identifier.`)
+          continue
+        }
+        const possible = phase(outcome.state, values.model, stateShape.tag)
+        const selected = stringOf(possible)
+        const phaseTerm = possible === undefined ? undefined : datumExactTerm(rt, possible)
+        const writes = outcome.state.events.filter((effect) => effect.kind === "object-write")
+        const modelObjects = referencedObjects(outcome.state, model)
+        const peerObjects = new Set([...outcome.state.globalObjects, ...referencedObjects(outcome.state, msg), ...(env === undefined ? [] : referencedObjects(outcome.state, env))])
+        const writeModel = writes.some((effect) => effect.values[0]?.kind === "object" && modelObjects.has(effect.values[0].id))
+        const mutatesPeer = writes.some((effect) => effect.values[0]?.kind === "object" && peerObjects.has(effect.values[0].id))
+        const changed = keyOf(model) !== keyOf(values.model) || writeModel
+        const append = (target: string, conditions: ExactTerm, validShape?: ExactShape) => {
+          const emitted = validShape === undefined ? [] : outputFields(rt, outcome.state, values.model, validShape)
+          if (emitted === undefined) {
+            extractionIssues.push(`Exact transition "${from}/${event}" returns an unmodeled field in "${target}".`)
+            return
+          }
+          transitions.push({
+            id: `case_${transitions.length}`,
+            from,
+            to: target,
+            event,
+            action: cmd,
+            emitsCmd: cmd !== "",
+            conditions,
+            parameters: [...parameters.values()],
+            outputFields: emitted,
+            changed,
+            mutatesPeer,
+            location: at(update),
+            ...(authorization === undefined ? {} : { authorization }),
+            ...(request === undefined || pending === undefined ? {} : { response: { request, pending } }),
+            ...(requestInput === undefined || before === undefined || after === undefined ? {} : { request: { requested: requestInput, previous: before, next: after } }),
+          })
+        }
+        const missingState = states.includes("<missing return>") ? "<missing return value>" : "<missing return>"
+        if (selected !== undefined || phaseTerm === undefined || phaseTerm.kind === "scalar") {
+          const target = selected ?? missingState
+          append(target, guard, stateShape.cases.find((candidate) => candidate.name === target)?.shape)
+          continue
+        }
+        const isKnown: ExactTerm[] = []
+        for (const candidate of stateShape.cases) {
+          const match = termEq(phaseTerm, termLiteral(candidate.name))
+          isKnown.push(match)
+          append(candidate.name, { kind: "logic", op: "and", operands: [guard, match] }, candidate.shape)
+        }
+        append(missingState, { kind: "logic", op: "and", operands: [guard, termNot({ kind: "logic", op: "or", operands: isKnown })] })
+      }
+    }
   }
-  collect(root, "UPDATE")
-  return { states: [...states], transitions }
+  return [{ ...base, initial, states, ...(extractionIssues.length === 0 ? {} : { extractionIssues: [...new Set(extractionIssues)] }) }]
 }
 
-const fileStemOf = (p: string): string => (p.split("/").pop() ?? p).replace(/\.[jt]sx?$/, "")
-const buildTupleMachine = (
-  filePath: string,
-  initial: string | undefined,
-  states: readonly string[],
-  transitions: readonly ExactTransitionInput[]
-): ExactMachineKernelInput | undefined => (states.length === 0 ? undefined : { name: fileStemOf(filePath), states, initial: initial ?? states[0]!, transitions, file: filePath })
-
-const extractTupleExactMachine = async (filePath: string, code: string): Promise<ExactMachineKernelInput | undefined> => {
-  const ts = await loadTypeScript()
-  if (ts === undefined) return undefined
-  const sf = parseSourceFile(ts, filePath, code)
-  const { initial, updateBody } = collectTupleDecls(ts, sf)
-  if (updateBody === undefined) return undefined
-  const { states, transitions } = collectTupleTransitions(ts, sf, updateBody, initial)
-  return buildTupleMachine(filePath, initial, states, transitions)
-}
-
-/** Extract real AST-derived Exact machine descriptors from `init`/`update` or reducer source files. */
-export const extractExactMachinesFromSource = async (filePath: string, code: string): Promise<readonly ExactMachineKernelInput[]> => {
-  const charts = await extractReducers({ filePath, source: code })
-  if (charts.length > 0) {
-    return charts.map((c) => ({
-      name: c.name,
-      states: c.chart.nodes.map((n) => n.id),
-      initial: c.chart.initial,
-      ...(c.chart.errorStates !== undefined ? { errorStates: c.chart.errorStates } : {}),
-      transitions: c.chart.transitions.map((t) => ({ id: t.id, from: t.from, to: t.to, event: t.event })),
-      file: filePath,
-    }))
-  }
-  const fallback = await extractTupleExactMachine(filePath, code)
-  return fallback !== undefined ? [fallback] : []
+export const extractExactMachinesFromSource = async (filePath: string, code: string, files?: readonly DataflowFile[]): Promise<readonly ExactMachineKernelInput[]> => {
+  const compiler = loadSourceCompiler()
+  return compiler === undefined ? [] : extractProgramExactMachines(getOrCreateDataflowProgram(compiler, files ?? [{ path: filePath, code }]), filePath, false)
 }

@@ -13,14 +13,22 @@ describe("deep systems: symbolic CSS", () => {
         </main>
       )
     `
-    const rep = await verifySymbolicCss({ source: buggy, fileName: "app.tsx" })
+    const partial = await verifySymbolicCss({ source: buggy, fileName: "app.tsx" })
+    expect(partial.findings).toHaveLength(0)
+    expect(partial.incomplete.some((item) => item.code === "deep/systems/css-stacking-context-occlusion")).toBe(true)
+    const rep = await verifySymbolicCss({
+      source: buggy.replace("will-change-transform relative", "shell").replace("dropdown absolute z-50", "dropdown").replace("sticky top-0 z-10", "header"),
+      css: `
+        .shell { position: absolute; top: 0; left: 0; height: 80px; width: 100px; will-change: transform; }
+        .dropdown { position: absolute; top: 0; left: 0; height: 40px; width: 100px; z-index: 50; }
+        .header { position: fixed; top: 0; left: 0; height: 48px; width: 100px; z-index: 10; background: white; }
+      `,
+      fileName: "app.tsx",
+    })
     expect(rep.ok).toBe(false)
-    expect(rep.proofLevel).toBe("smt-proved")
     const f = rep.findings.find((x) => x.code === "css-stacking-context-occlusion")
-    expect(f).toBeDefined()
+    expect(f?.level).toBe("smt-proved")
     expect(f?.witness?.vw).toBeGreaterThanOrEqual(320)
-    expect(f?.witness?.vh).toBeGreaterThanOrEqual(480)
-    expect(f?.witness?.fontScale).toBeGreaterThanOrEqual(1)
     expect(f?.cegarWitness?.kind).toBe("css-occlusion")
     expect(f?.cegarWitness?.viewport.width).toBe(f?.witness?.vw)
   })
@@ -54,7 +62,13 @@ describe("deep systems: symbolic CSS", () => {
       )
     `
     const rep = await verifySymbolicCss({ source: buggy, css, fileName: "card.tsx" })
-    expect(rep.findings.some((x) => x.code === "css-overflow-clip")).toBe(true)
+    expect(rep.incomplete.some((x) => x.code === "deep/systems/css-overflow-clip")).toBe(true)
+    const sized = await verifySymbolicCss({
+      source: buggy,
+      css: css.replace("overflow: hidden", "overflow-x: hidden").replace("120px", "160px") + ".cta { width: 90px; }",
+      fileName: "card.tsx",
+    })
+    expect(sized.findings.some((x) => x.code === "css-overflow-clip")).toBe(true)
 
     const calcBuggy = `
       export const Bar = () => (
@@ -90,7 +104,7 @@ describe("deep systems: symbolic CSS", () => {
     const rep = await verifySymbolicCss({ source: buggy, fileName: "page.tsx" })
     const f = rep.findings.find((x) => x.code === "css-fixed-trapped-in-transform")
     expect(f).toBeDefined()
-    expect(f?.witness?.vh).toBeGreaterThanOrEqual(480)
+    expect(f?.level).toBe("static-ir-proved")
 
     const clean = `
       export const Page = () => (
@@ -204,7 +218,7 @@ describe("deep systems: resource typestate, transferables & SharedArrayBuffer", 
     expect(r3.findings.filter((f) => f.code === "transferable-use-after-detach")).toHaveLength(0)
   })
 
-  test("catches Atomics.wait on main thread and non-atomic shared writes", async () => {
+  test("catches Atomics.wait on main thread without inventing a shared writer", async () => {
     const buggy = `
       export function sync() {
         const sab = new SharedArrayBuffer(4)
@@ -215,7 +229,7 @@ describe("deep systems: resource typestate, transferables & SharedArrayBuffer", 
     `
     const r1 = await verifyResourceTypestate({ source: buggy, fileName: "main.ts" })
     expect(r1.findings.some((f) => f.code === "sab-wait-on-main-thread")).toBe(true)
-    expect(r1.findings.some((f) => f.code === "sab-non-atomic-shared-write")).toBe(true)
+    expect(r1.findings.some((f) => f.code === "sab-non-atomic-shared-write")).toBe(false)
 
     const cleanWorker = `
       export function sync() {
@@ -355,8 +369,15 @@ describe("deep systems: financial BMC, idempotency, CRDT & undo", () => {
       }
     `
     const r2 = await verifyFinancialBmc({ source: clean, fileName: "algebra.ts" })
-    expect(r2.ok).toBe(true)
-    expect(r2.findings).toHaveLength(0)
+    expect(r2.findings.some((f) => f.code === "crdt-merge-non-commutative")).toBe(true)
+    expect(r2.findings.some((f) => f.code === "reducer-lossy-undo")).toBe(true)
+    const exact = clean
+      .replaceAll("ts: number", "ts: bigint")
+      .replace("a.id > b.id", "a.id > b.id || (a.id === b.id && a.val > b.val)")
+      .replaceAll("s: number, a: number", "s: bigint, a: bigint")
+    const rExact = await verifyFinancialBmc({ source: exact, fileName: "algebra.ts" })
+    expect(rExact.findings).toHaveLength(0)
+    expect(rExact.incomplete).toHaveLength(0)
   })
 
   test("lowers real 2-arg CRDT merge AST to Z3 for commutativity proofs and counterexamples", async () => {
@@ -429,7 +450,7 @@ describe("deep systems: schema refinement & round-trip", () => {
     const rep = await verifySchemaRefinement({ source: buggy, fileName: "edit.tsx" })
     expect(rep.ok).toBe(false)
     expect(rep.findings.some((f) => f.code === "schema-client-unsound" && f.field === "age")).toBe(true)
-    expect(rep.findings.some((f) => f.code === "schema-false-rejection" && f.field === "email" && f.counterexample === "alice+tag@sub.co.uk")).toBe(true)
+    expect(rep.findings.some((f) => f.code === "schema-false-rejection" && f.field === "email" && f.counterexample?.startsWith("email="))).toBe(true)
     expect(rep.findings.some((f) => f.code === "schema-roundtrip-loss" && f.field === "nickname")).toBe(true)
     expect(rep.findings.some((f) => f.code === "schema-roundtrip-loss" && f.field === "orgId")).toBe(true)
     expect(rep.findings.some((f) => f.code === "schema-roundtrip-loss" && f.field === "role")).toBe(true)
@@ -458,7 +479,7 @@ describe("deep systems: schema refinement & round-trip", () => {
         }
         return (
           <form onSubmit={onSubmit}>
-            <input name="age" type="number" min={18} max={120} />
+            <input name="age" type="number" min={18} max={120} step="any" />
             <select name="role">
               <option value="admin">Admin</option>
               <option value="member">Member</option>

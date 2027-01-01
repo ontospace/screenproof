@@ -19,6 +19,8 @@ export interface TimedLocation {
   readonly isTerminal?: boolean
   readonly isCleanup?: boolean
   readonly activeTimers?: readonly string[]
+  readonly urgent?: boolean
+  readonly committed?: boolean
 }
 
 /** One discrete edge of a timed automaton. */
@@ -59,7 +61,11 @@ export type TimingFindingCode =
   | "liveness-violation"
   | "deadline-exceeded"
   | "timer-leak"
+  | "deadlock"
   | "zone-cap-exceeded"
+  | "zeno-only"
+  | "witness-inconclusive"
+  | "invalid-model"
   | "invalid-initial"
   | "invalid-target"
   | "unknown-clock"
@@ -72,6 +78,11 @@ export interface TimingFinding {
   readonly location: string
   readonly message: string
   readonly counterexample?: readonly string[]
+  readonly counterexampleTransitions?: readonly string[]
+  /** Exact clock valuation at the end of a replayed path, in decimal integers or fractions. */
+  readonly clockWitness?: Readonly<Record<string, string>>
+  readonly cycle?: readonly string[]
+  readonly cycleTransitions?: readonly string[]
   readonly zenoExcludedCount?: number
 }
 

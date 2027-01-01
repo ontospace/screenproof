@@ -1,0 +1,146 @@
+import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
+import { typeKey } from "./lower-type-shapes"
+import { mapOperands } from "./reference-call-ir"
+import type { IrExpr, IrFunction, IrStmt, IrType, IrTypeDecl } from "./types"
+
+/** Match the typed argument views against the helper's generic parameters.
+ * Keep a binding only when each occurrence determines the same payload shape.
+ * Unresolved overloads and unions do not get a guessed instantiation. */
+export const callTypeBindings = (
+  params: readonly string[],
+  formals: readonly IrType[],
+  actuals: readonly IrType[],
+  declared: ReadonlyMap<string, IrTypeDecl> | undefined,
+  explicit?: readonly IrType[]
+): ReadonlyMap<string, IrType> | undefined => {
+  if (explicit?.length) return typeBindings(params, explicit)
+  if (params.length === 0) return new Map()
+  const names = new Set(params)
+  const bindings = new Map<string, IrType>()
+  let incompatible = false
+  const resolve = (t: IrType): IrType => resolveTypeAlias(t, declared)
+  const match = (source: IrType, actual: IrType): void => {
+    const to = resolve(actual)
+    if (to.kind === "unknown" || (to.kind === "option" && to.absentOnly)) return
+    if (source.kind === "named" && source.typeArgs === undefined && names.has(source.name)) {
+      const existing = bindings.get(source.name)
+      if (existing && typeKey(existing) !== typeKey(to)) incompatible = true
+      else bindings.set(source.name, to)
+      return
+    }
+    const from = resolve(source)
+    switch (from.kind) {
+      case "option":
+        match(from.inner, to.kind === "option" ? to.inner : to)
+        break
+      case "seq":
+      case "set":
+        if (to.kind === from.kind) match(from.elem, to.elem)
+        break
+      case "tuple":
+        if (to.kind === "tuple" && from.elems.length === to.elems.length) from.elems.forEach((elem, i) => match(elem, to.elems[i]!))
+        break
+      case "map":
+        if (to.kind === "map") {
+          match(from.key, to.key)
+          match(from.value, to.value)
+        }
+        break
+      case "result":
+        if (to.kind === "result") {
+          match(from.ok, to.ok)
+          match(from.err, to.err)
+        }
+        break
+      case "named":
+        if (to.kind === "named" && from.name === to.name && from.typeArgs?.length === to.typeArgs?.length) {
+          from.typeArgs?.forEach((arg, i) => match(arg, to.typeArgs![i]!))
+        }
+        break
+    }
+  }
+  for (const [i, actual] of actuals.entries()) {
+    const formal = formals[i]
+    if (formal) match(formal, actual)
+  }
+  return !incompatible && bindings.size === params.length ? bindings : undefined
+}
+
+export const instantiateReferenceFunction = (fn: IrFunction, bindings: ReadonlyMap<string, IrType>): IrFunction => {
+  if (!bindings.size) return fn
+  const type = (t: IrType): IrType => substituteType(t, bindings)
+  const expression = (expr: IrExpr, replace?: { readonly from: IrExpr; readonly to: IrExpr }): IrExpr => {
+    if (replace && expr === replace.from) return replace.to
+    const e = mapOperands(expr, (part) => expression(part, replace))
+    switch (e.kind) {
+      case "let":
+        return {
+          ...e,
+          ...(e.bindingType ? { bindingType: type(e.bindingType) } : {}),
+          ...(e.structuralView ? { structuralView: { ...e.structuralView, source: type(e.structuralView.source), target: type(e.structuralView.target) } } : {}),
+        }
+      case "seqInit":
+        return { ...e, elemType: type(e.elemType) }
+      case "tupleItem":
+        return { ...e, type: type(e.type) }
+      case "quant":
+        return { ...e, vars: e.vars.map((v) => (v.type ? { ...v, type: type(v.type) } : v)) }
+      case "call":
+        return {
+          ...e,
+          ...(e.parameterTypes ? { parameterTypes: e.parameterTypes.map(type) } : {}),
+          ...(e.typeArguments ? { typeArguments: e.typeArguments.map(type) } : {}),
+          ...(e.returnType ? { returnType: type(e.returnType) } : {}),
+        }
+      default:
+        return e
+    }
+  }
+  const statements = (body: readonly IrStmt[]): readonly IrStmt[] =>
+    body.map((s) => {
+      switch (s.kind) {
+        case "varDecl":
+          return { ...s, ...(s.type ? { type: type(s.type) } : {}), ...(s.init ? { init: expression(s.init) } : {}) }
+        case "havoc":
+          return s.type ? { ...s, type: type(s.type) } : s
+        case "return":
+          return s.value ? { ...s, value: expression(s.value) } : s
+        case "assign": {
+          const receiver = s.referenceTarget && expression(s.referenceTarget)
+          const value = expression(s.value, s.referenceTarget && receiver ? { from: s.referenceTarget, to: receiver } : undefined)
+          return { ...s, ...(receiver ? { referenceTarget: receiver } : {}), ...(s.index ? { index: expression(s.index) } : {}), value }
+        }
+        case "assert":
+        case "expr":
+        case "ghost":
+          return { ...s, expr: expression(s.expr) }
+        case "if":
+          return { ...s, cond: expression(s.cond), thenBranch: statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: statements(s.elseBranch) } : {}) }
+        case "while":
+          return {
+            ...s,
+            cond: expression(s.cond),
+            invariants: s.invariants.map((e) => expression(e)),
+            decreases: s.decreases.map((e) => expression(e)),
+            body: statements(s.body),
+            ...(s.step ? { step: statements(s.step) } : {}),
+          }
+        case "block":
+          return { ...s, stmts: statements(s.stmts) }
+        case "break":
+        case "continue":
+          return s
+      }
+    })
+  return {
+    ...fn,
+    params: fn.params.map((p) => ({ ...p, type: type(p.type) })),
+    returnType: type(fn.returnType),
+    typeParams: [],
+    requires: fn.requires.map((e) => expression(e)),
+    ensures: fn.ensures.map((e) => expression(e)),
+    decreases: fn.decreases.map((e) => expression(e)),
+    body: statements(fn.body),
+    ...(fn.bodyExpr ? { bodyExpr: expression(fn.bodyExpr) } : {}),
+  }
+}

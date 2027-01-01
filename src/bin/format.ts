@@ -1,10 +1,12 @@
 // Multi-format CLI output renderer (pretty with code frames & ANSI gating, compact, json, sarif, github).
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import type { ReceiptFinding, VerificationReceipt } from "../receipt"
-import { isAutofixableRule } from "../verify/autofix"
+import { formatProofBounds, type ReceiptClaim, type ReceiptFinding, type VerificationReceipt } from "../receipt"
+import { plannedKeys } from "./fix-hints"
+import { autofixFindingKey } from "../verify/autofix"
 import { findRuleById } from "./catalog"
-import { isValidHttpUrl } from "./crawl-probe"
+import { isValidHttpUrl, parseFindingLocation, type ParsedLocation } from "../kernel/severity"
+export { parseFindingLocation, type ParsedLocation }
 import { formatSarifReceipt } from "./format-sarif"
 
 const MAX_CARET_LEN = 60
@@ -57,38 +59,6 @@ const makePalette = (enabled: boolean): Palette => {
     cyan: (s) => wrap("36", s),
     green: (s) => wrap("32", s),
     magenta: (s) => wrap("35", s),
-  }
-}
-
-export interface ParsedLocation {
-  readonly file: string
-  readonly line?: number
-  readonly col?: number
-  readonly entity?: string
-}
-
-const splitEntitySuffix = (raw: string): { readonly file: string; readonly entity?: string } => {
-  const m = /^(.+):([^/\\:]+)$/.exec(raw)
-  if (!m) return { file: raw }
-  const prefix = m[1] ?? raw
-  const suffix = m[2]
-  if (/^[A-Za-z]$/.test(prefix) || suffix === undefined) return { file: raw }
-  return { file: prefix, entity: suffix }
-}
-
-/** Parse `file`, `file:line`, `file:line:col`, or `file:entity` safely (handles Windows drive letters and URLs). */
-export const parseFindingLocation = (raw: string): ParsedLocation => {
-  if (isValidHttpUrl(raw)) return { file: raw }
-  const m = /^(.*?):(\d+)(?::(\d+))?$/.exec(raw)
-  if (!m) return splitEntitySuffix(raw)
-  const filePart = splitEntitySuffix(m[1] ?? raw)
-  const line = Number(m[2])
-  const col = m[3] !== undefined ? Number(m[3]) : undefined
-  return {
-    file: filePart.file,
-    ...(filePart.entity !== undefined ? { entity: filePart.entity } : {}),
-    ...(Number.isInteger(line) && line >= 1 ? { line } : {}),
-    ...(col !== undefined && Number.isInteger(col) && col >= 1 ? { col } : {}),
   }
 }
 
@@ -176,10 +146,25 @@ export const stripRedundantCounterexample = (message: string, counterexample: st
 const escapeGithubData = (text: string): string => collapseSingleLine(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")
 const escapeGithubProp = (text: string): string => escapeGithubData(text).replace(/:/g, "%3A").replace(/,/g, "%2C")
 
+const proofLabel = (item: ReceiptClaim): string => {
+  const bounds = formatProofBounds(item)
+  return bounds ? `[${item.level}, ${bounds}]` : `[${item.level}]`
+}
+
+// Keep the scope visible in the default report without having to open the full receipt.
+const scopeSummary = (receipt: VerificationReceipt) => {
+  const groups = new Map<string, number>()
+  for (const claim of receipt.proved) {
+    const scope = formatProofBounds(claim) || (claim.level === "bounded-model-checked" ? claim.detail : "")
+    if (scope) groups.set(scope, (groups.get(scope) ?? 0) + 1)
+  }
+  return [...groups].map(([scope, count]) => `${count} proved within ${scope}`)
+}
+
 /** Format findings as one-line-per-finding `compact` output. */
 export const formatCompactReceipt = (findings: readonly ReceiptFinding[], receipt: VerificationReceipt): string => {
   if (findings.length === 0) {
-    return `${receipt.target}: 0 findings (${receipt.proved.length} proved)\n`
+    return [`${receipt.target}: 0 findings (${receipt.proved.length} proved)`, ...scopeSummary(receipt), ""].join("\n")
   }
   const lines = findings.map((f) => {
     const loc = parseFindingLocation(f.location)
@@ -187,7 +172,7 @@ export const formatCompactReceipt = (findings: readonly ReceiptFinding[], receip
     const line = loc.line ?? 1
     return `${loc.file}:${line}:${col}: ${f.severity} [${f.code}] ${collapseSingleLine(f.message)}`
   })
-  return `${lines.join("\n")}\n`
+  return [...lines, ...scopeSummary(receipt), ""].join("\n")
 }
 
 /** Format findings as GitHub Actions workflow annotations. */
@@ -218,7 +203,8 @@ const formatPrettyHeader = (opts: Omit<FormatOptions, "format">, p: Palette): st
 
 const formatFixHintLine = (findings: readonly ReceiptFinding[], opts: Omit<FormatOptions, "format">, p: Palette): string | undefined => {
   if (opts.suppressFixHint === true) return undefined
-  const fixable = opts.fixableKeys !== undefined ? findings.filter((f) => opts.fixableKeys!.has(`${f.code}\0${f.location}`)) : findings.filter((f) => isAutofixableRule(f.code))
+  const keys = opts.fixableKeys ?? plannedKeys(findings, opts.baseDir)
+  const fixable = findings.filter((f) => keys.has(autofixFindingKey(f)))
   if (fixable.length === 0) return undefined
   const ruleCount = new Set(fixable.map((f) => f.code)).size
   return p.green(`${fixable.length} finding(s) in ${ruleCount} fixable rule(s). Run with --fix --dry-run to preview edits.`)
@@ -229,55 +215,61 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
   const p = makePalette(shouldUseColor(opts.color))
   const baseDir = opts.baseDir ?? process.cwd()
   const fileCache = new Map<string, readonly string[] | null>()
-  const groups = new Map<string, Array<{ readonly finding: ReceiptFinding; readonly loc: ParsedLocation }>>()
-
-  for (const finding of findings) {
-    const loc = parseFindingLocation(finding.location)
-    const bucket = groups.get(loc.file) ?? []
-    bucket.push({ finding, loc })
-    groups.set(loc.file, bucket)
-  }
-
-  const sortedFiles = [...groups.keys()].sort((a, b) => a.localeCompare(b))
   const out: string[] = []
   const header = formatPrettyHeader(opts, p)
   if (header !== undefined && !opts.quiet) out.push(header)
 
-  for (const file of sortedFiles) {
-    const list = groups.get(file) ?? []
-    list.sort((a, b) => {
-      return (a.loc.line ?? 0) - (b.loc.line ?? 0) || (a.finding.column ?? a.loc.col ?? 0) - (b.finding.column ?? b.loc.col ?? 0) || a.finding.code.localeCompare(b.finding.code)
-    })
-    out.push(p.bold(file))
-    const sourceLines = readSourceLines(fileCache, baseDir, file)
-    for (const { finding: f, loc } of list) {
-      const lineStr = loc.line !== undefined ? `:${loc.line}` : ""
-      const colVal = f.column ?? loc.col
-      const colStr = colVal !== undefined && loc.line !== undefined ? `:${colVal}` : ""
-      const locTag = p.dim(`${lineStr}${colStr}`)
-      const headline = collapseSingleLine(stripRedundantCounterexample(f.message, f.counterexample))
-      out.push(`  ${severityBadge(f.severity, p)} ${p.cyan(`[${f.code}]`)}${locTag} ${headline}`)
-      if (sourceLines !== null && loc.line !== undefined) {
-        out.push(...renderCodeFrame(sourceLines, f, loc.line, colVal, p))
-      }
-      out.push(...renderTraceBox(f, p))
-      const help = formatHelpHint(f)
-      if (help !== undefined) {
-        out.push(`    ${p.green("help:")} ${help}`)
-      }
-    }
-    out.push("")
-  }
+  const violations = findings.filter((f) => f.severity !== "inconclusive")
+  const unresolved = findings.filter((f) => f.severity === "inconclusive")
+  for (const batch of [violations, unresolved]) {
+    if (!batch.length) continue
+    if (unresolved.length) out.push(p.bold(batch === violations ? "Violations (" + batch.length + ")" : "Inconclusive (" + batch.length + ")"))
+    const groups = new Map<string, Array<{ readonly finding: ReceiptFinding; readonly loc: ParsedLocation }>>()
 
+    for (const finding of batch) {
+      const loc = parseFindingLocation(finding.location)
+      const bucket = groups.get(loc.file) ?? []
+      bucket.push({ finding, loc })
+      groups.set(loc.file, bucket)
+    }
+
+    const sortedFiles = [...groups.keys()].sort((a, b) => a.localeCompare(b))
+    for (const file of sortedFiles) {
+      const list = groups.get(file) ?? []
+      list.sort((a, b) => {
+        return (a.loc.line ?? 0) - (b.loc.line ?? 0) || (a.finding.column ?? a.loc.col ?? 0) - (b.finding.column ?? b.loc.col ?? 0) || a.finding.code.localeCompare(b.finding.code)
+      })
+      out.push(p.bold(file))
+      const sourceLines = readSourceLines(fileCache, baseDir, file)
+      for (const { finding: f, loc } of list) {
+        const lineStr = loc.line !== undefined ? `:${loc.line}` : ""
+        const colVal = f.column ?? loc.col
+        const colStr = colVal !== undefined && loc.line !== undefined ? `:${colVal}` : ""
+        const locTag = p.dim(`${lineStr}${colStr}`)
+        const headline = collapseSingleLine(stripRedundantCounterexample(f.message, f.counterexample))
+        out.push(`  ${severityBadge(f.severity, p)} ${p.cyan(`[${f.code}]`)}${locTag} ${headline}`)
+        if (sourceLines !== null && loc.line !== undefined) {
+          out.push(...renderCodeFrame(sourceLines, f, loc.line, colVal, p))
+        }
+        out.push(...renderTraceBox(f, p))
+        const help = formatHelpHint(f)
+        if (help !== undefined) {
+          out.push(`    ${p.green("help:")} ${help}`)
+        }
+      }
+      out.push("")
+    }
+  }
   if (!opts.quiet && receipt.proved.length > 0) {
     if (opts.verbose) {
       out.push(p.bold(`Proved (${receipt.proved.length} claim(s)):`))
       for (const item of receipt.proved) {
-        out.push(`  ${p.green("✓")} ${p.dim(`[${item.level}]`)} ${item.subject}: ${item.property}`)
+        out.push(`  ${p.green("✓")} ${p.dim(proofLabel(item))} ${item.subject}: ${item.property}`)
       }
       out.push("")
     } else {
       out.push(`${p.green("Proved:")} ${receipt.proved.length} claim(s) ${p.dim("(run with --verbose to list)")}`)
+      for (const bound of scopeSummary(receipt)) out.push("  " + bound)
     }
   }
 
@@ -290,7 +282,7 @@ export const formatPrettyReceipt = (receipt: VerificationReceipt, findings: read
     else inconclusive += 1
   }
   const elapsed = ((opts.durationMs ?? 0) / 1000).toFixed(2)
-  const fileCount = opts.scannedFiles ?? sortedFiles.length
+  const fileCount = opts.scannedFiles ?? new Set(findings.map((f) => parseFindingLocation(f.location).file)).size
   const errText = errors > 0 ? p.red(`${errors} error(s)`) : `${errors} error(s)`
   const warnText = warnings > 0 ? p.yellow(`${warnings} warning(s)`) : `${warnings} warning(s)`
   const incText = inconclusive > 0 ? `, ${p.cyan(`${inconclusive} inconclusive`)}` : ""

@@ -1,6 +1,15 @@
 // Module-level metadata collection, cross-file exports, and guard-helper analysis for proto-clobber.
-import { extractZodEnumSchemaProps, getSafeTuplePositions, hasGltfDocumentImport, isSafeEnumDecl, isSafeKeyTypeNode, isSafeNumericArrayLiteral } from "./dom-globals"
-import { DANGEROUS_KEYS, collectAllExcludedKeysFromCond, extractStringSetValues, isNumericTypeNode, isSafeArrayOrMapType } from "./guards"
+import {
+  extractObjectArrayNumericProps,
+  extractZodEnumSchemaProps,
+  getInterfaceSafeElemProps,
+  getSafeTuplePositions,
+  hasGltfDocumentImport,
+  isSafeEnumDecl,
+  isSafeKeyTypeNode,
+  isSafeNumericArrayLiteral,
+} from "./dom-globals"
+import { DANGEROUS_KEYS, collectAllExcludedKeysFromCond, extractStringSetValues, isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerInit } from "./guards"
 import {
   extractRegexExecCaptureSafeProto,
   getInterfaceNumericProps,
@@ -9,32 +18,45 @@ import {
   recordFnAssignment,
   unwrapExpr,
   type GuardHelperInfo,
+  type WalkEnv,
 } from "./local-scope"
-import { isSafeStringLiteralInit, isSymbolExpr, isSymbolTypeNode } from "./safe-types"
+import { isSafeContainerElemType, isSafeStringLiteralInit, isSymbolExpr, isSymbolTypeNode, unwrapSingleTypeRefName } from "./safe-types"
 
 export interface ExportedProtoMeta {
   readonly safeKeys: Set<string>
   readonly constSets: Map<string, Set<string>>
   readonly safeTupleArrays: Map<string, ReadonlySet<number>>
   readonly numericArrays: Set<string>
+  readonly objectArrayNumericProps: Map<string, Set<string>>
+  readonly numericFns: Set<string>
+  readonly safeContainerFns: Set<string>
+  readonly safePrefixFns: Set<string>
   readonly guardHelpers: Map<string, GuardHelperInfo>
+  readonly classSafeProps: Map<string, Set<string>>
+  readonly classNumericFns: Map<string, Set<string>>
 }
 
 export interface ModuleMeta {
   readonly moduleConstSets: Map<string, Set<string>>
   readonly moduleNumericArrays: Set<string>
+  readonly moduleObjectArrayNumericProps: Map<string, Set<string>>
   readonly moduleSafeTupleArrays: Map<string, ReadonlySet<number>>
   readonly moduleNumericFns: Set<string>
+  readonly moduleSafeContainerFns: Set<string>
+  readonly moduleSafePrefixFns: Set<string>
   readonly moduleConstSafeKeys: Set<string>
   readonly moduleGuardHelpers: Map<string, GuardHelperInfo>
   readonly gltfDocImported: boolean
   readonly typeSafeProps: Map<string, Set<string>>
+  readonly typeSafeElemProps: Map<string, Set<string>>
   readonly typeNumericProps: Map<string, Set<string>>
   readonly safeContainerTypes: Set<string>
   readonly moduleSafeKeyTypes: Set<string>
   readonly zodSafeProps: Set<string>
   readonly classSafeProps: Set<string>
+  readonly classSafeElemProps: Set<string>
   readonly classNumericProps: Set<string>
+  readonly classPropTypes: Map<string, string>
   readonly assignmentsByFn: Map<import("typescript").Node, { readonly pos: number; readonly name: string }[]>
 }
 
@@ -42,12 +64,39 @@ const resolveRelImportPath = (fromPath: string, spec: string): string | undefine
   if (!spec.startsWith(".")) return undefined
   const baseParts = fromPath.replaceAll("\\", "/").split("/")
   baseParts.pop()
-  for (const part of spec.replace(/\.(?:js|jsx|mjs|cjs)$/, "").split("/")) {
+  for (const part of spec.replace(/\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, "").split("/")) {
     if (part === "" || part === ".") continue
     if (part === "..") baseParts.pop()
     else baseParts.push(part)
   }
   return baseParts.join("/")
+}
+
+const isSafePrefixConcatReturn = (ts: typeof import("typescript"), raw: import("typescript").Expression, paramName: string): boolean => {
+  const e = unwrapExpr(ts, raw)
+  if (ts.isTemplateExpression(e)) {
+    const hasSep = e.head.text.includes("_") || e.templateSpans.some((s) => s.literal.text.includes("_"))
+    return hasSep && e.templateSpans.some((s) => ts.isIdentifier(s.expression) && s.expression.text === paramName)
+  }
+  const terms: import("typescript").Expression[] = []
+  const flat = (x: import("typescript").Expression): void => {
+    const i = unwrapExpr(ts, x)
+    if (ts.isBinaryExpression(i) && i.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      flat(i.left)
+      flat(i.right)
+    } else terms.push(i)
+  }
+  flat(e)
+  return terms.length >= 2 && terms.some((t) => ts.isStringLiteral(t) && t.text.includes("_")) && terms.some((t) => ts.isIdentifier(t) && t.text === paramName)
+}
+
+const isSafePrefixConcatFn = (ts: typeof import("typescript"), fn: import("typescript").FunctionLikeDeclarationBase): boolean => {
+  const p0 = fn.parameters[0]
+  if (p0 === undefined || !ts.isIdentifier(p0.name) || fn.body === undefined) return false
+  const pName = p0.name.text
+  if (!ts.isBlock(fn.body)) return isSafePrefixConcatReturn(ts, fn.body, pName)
+  const rets = fn.body.statements.filter(ts.isReturnStatement)
+  return rets.length > 0 && rets.every((r) => r.expression !== undefined && isSafePrefixConcatReturn(ts, r.expression, pName))
 }
 
 const isSafeReturnUnionType = (ts: typeof import("typescript"), t: import("typescript").TypeNode | undefined): boolean => {
@@ -126,11 +175,26 @@ export const collectExportedProtoMeta = (ts: typeof import("typescript"), sf: im
   const constSets = new Map<string, Set<string>>()
   const safeTupleArrays = new Map<string, ReadonlySet<number>>()
   const numericArrays = new Set<string>()
+  const objectArrayNumericProps = new Map<string, Set<string>>()
+  const numericFns = new Set<string>()
+  const safeContainerFns = new Set<string>()
+  const safePrefixFns = new Set<string>()
   const guardHelpers = new Map<string, GuardHelperInfo>()
+  const classSafeProps = new Map<string, Set<string>>()
+  const classNumericFns = new Map<string, Set<string>>()
   for (const stmt of sf.statements) {
     const hasExport = ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
     if (!hasExport) continue
-    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+    if (ts.isClassDeclaration(stmt) && stmt.name !== undefined) {
+      const safeP = new Set<string>()
+      const numM = new Set<string>()
+      for (const m of stmt.members) {
+        if (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && isSafeArrayOrMapType(ts, m.type)) safeP.add(m.name.text)
+        if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name) && isNumericTypeNode(ts, m.type)) numM.add(m.name.text)
+      }
+      if (safeP.size > 0) classSafeProps.set(stmt.name.text, safeP)
+      if (numM.size > 0) classNumericFns.set(stmt.name.text, numM)
+    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
       for (const d of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue
         const n = d.name.text
@@ -140,17 +204,37 @@ export const collectExportedProtoMeta = (ts: typeof import("typescript"), sf: im
         const tupPos = getSafeTuplePositions(ts, d.initializer)
         if (tupPos.size > 0) safeTupleArrays.set(n, tupPos)
         if (isSafeNumericArrayLiteral(ts, d.initializer)) numericArrays.add(n)
+        const objNum = extractObjectArrayNumericProps(ts, sf, d.type, d.initializer)
+        if (objNum.size > 0) objectArrayNumericProps.set(n, objNum)
         if (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer)) {
+          if (isNumericTypeNode(ts, d.initializer.type)) numericFns.add(n)
+          if (isSafeArrayOrMapType(ts, d.initializer.type)) safeContainerFns.add(n)
+          if (isSafePrefixConcatFn(ts, d.initializer)) safePrefixFns.add(n)
           const info = analyzeGuardHelperFn(ts, sf, d.initializer, constSets)
           if (info !== undefined) guardHelpers.set(n, info)
         }
       }
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined) {
+      if (isNumericTypeNode(ts, stmt.type)) numericFns.add(stmt.name.text)
+      if (isSafeArrayOrMapType(ts, stmt.type)) safeContainerFns.add(stmt.name.text)
+      if (isSafePrefixConcatFn(ts, stmt)) safePrefixFns.add(stmt.name.text)
       const info = analyzeGuardHelperFn(ts, sf, stmt, constSets)
       if (info !== undefined) guardHelpers.set(stmt.name.text, info)
     }
   }
-  return { safeKeys, constSets, safeTupleArrays, numericArrays, guardHelpers }
+  return {
+    safeKeys,
+    constSets,
+    safeTupleArrays,
+    numericArrays,
+    objectArrayNumericProps,
+    numericFns,
+    safeContainerFns,
+    safePrefixFns,
+    guardHelpers,
+    classSafeProps,
+    classNumericFns,
+  }
 }
 
 const seedImports = (
@@ -176,6 +260,15 @@ const seedImports = (
       const tup = meta.safeTupleArrays.get(expName)
       if (tup !== undefined) target.moduleSafeTupleArrays.set(localName, tup)
       if (meta.numericArrays.has(expName)) target.moduleNumericArrays.add(localName)
+      const objNum = meta.objectArrayNumericProps.get(expName)
+      if (objNum !== undefined) target.moduleObjectArrayNumericProps.set(localName, new Set(objNum))
+      if (meta.numericFns.has(expName)) target.moduleNumericFns.add(localName)
+      if (meta.safeContainerFns.has(expName)) target.moduleSafeContainerFns.add(localName)
+      if (meta.safePrefixFns.has(expName)) target.moduleSafePrefixFns.add(localName)
+      const csp = meta.classSafeProps.get(expName)
+      if (csp !== undefined) target.typeSafeProps.set(localName, new Set(csp))
+      const cnf = meta.classNumericFns.get(expName)
+      if (cnf !== undefined) for (const mn of cnf) target.moduleNumericFns.add(mn)
       const helper = meta.guardHelpers.get(expName)
       if (helper !== undefined) target.moduleGuardHelpers.set(localName, helper)
     }
@@ -246,6 +339,45 @@ export const isSafeContainerExpr = (
   return isMemberInTypeMap(ts, inner, varTypes, typeSafeProps)
 }
 
+/** Return true if `rawExpr` is a safe container initializer, member, call returning a safe container, or 2D safe-container element access. */
+export const isSafeContainerExprFull = (
+  ts: typeof import("typescript"),
+  sf: import("typescript").SourceFile,
+  rawExpr: import("typescript").Expression,
+  env: WalkEnv,
+  meta: ModuleMeta
+): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (isSafeContainerInit(ts, sf, expr)) return true
+  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword && meta.classSafeProps.has(expr.name.text)) return true
+  if (isSafeContainerExpr(ts, expr, env.safeContainers, env.varTypes, meta.typeSafeProps, env.refArrayVars)) return true
+  if (ts.isCallExpression(expr)) {
+    const cname = ts.isIdentifier(expr.expression) ? expr.expression.text : ts.isPropertyAccessExpression(expr.expression) ? expr.expression.name.text : undefined
+    if (cname !== undefined && env.safeContainerFns.has(cname)) return true
+  }
+  if (ts.isElementAccessExpression(expr)) {
+    const base = unwrapExpr(ts, expr.expression)
+    if (ts.isPropertyAccessExpression(base) && base.expression.kind === ts.SyntaxKind.ThisKeyword && meta.classSafeElemProps.has(base.name.text)) return true
+    if (isMemberInTypeMap(ts, base, env.varTypes, meta.typeSafeElemProps)) return true
+  }
+  return false
+}
+
+/** Infer a named type for `const b = this.active` or `const c = new ModelBatch(...)`. */
+export const inferAssignedTypeName = (ts: typeof import("typescript"), rawExpr: import("typescript").Expression, meta: ModuleMeta): string | undefined => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword) return meta.classPropTypes.get(expr.name.text)
+  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression)) return expr.expression.text
+  return undefined
+}
+
+/** Return true if `expr` reads a numeric member property (`this.row`, `b.col`). */
+export const isNumericMemberExpr = (ts: typeof import("typescript"), rawExpr: import("typescript").Expression, env: WalkEnv, meta: ModuleMeta): boolean => {
+  const expr = unwrapExpr(ts, rawExpr)
+  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword && meta.classNumericProps.has(expr.name.text)) return true
+  return isMemberInTypeMap(ts, expr, env.varTypes, meta.typeNumericProps)
+}
+
 /** Collect module-level type properties, safe containers, constant sets, enums, symbols, guard helpers, and per-function assignments. */
 export const collectModuleMeta = (
   ts: typeof import("typescript"),
@@ -256,18 +388,24 @@ export const collectModuleMeta = (
   const meta: ModuleMeta = {
     moduleConstSets: new Map(),
     moduleNumericArrays: new Set(),
+    moduleObjectArrayNumericProps: new Map(),
     moduleSafeTupleArrays: new Map(),
     moduleNumericFns: new Set(),
+    moduleSafeContainerFns: new Set(),
+    moduleSafePrefixFns: new Set(),
     moduleConstSafeKeys: new Set(),
     moduleGuardHelpers: new Map(),
     gltfDocImported: hasGltfDocumentImport(ts, sf),
     typeSafeProps: new Map(),
+    typeSafeElemProps: new Map(),
     typeNumericProps: new Map(),
     safeContainerTypes: new Set(),
     moduleSafeKeyTypes: new Set(),
     zodSafeProps: new Set(),
     classSafeProps: new Set(),
+    classSafeElemProps: new Set(),
     classNumericProps: new Set(),
+    classPropTypes: new Map(),
     assignmentsByFn: new Map(),
   }
   if (filePath.length > 0 && exportsByBase.size > 0) seedImports(ts, sf, filePath, exportsByBase, meta)
@@ -277,23 +415,36 @@ export const collectModuleMeta = (
     if (ts.isClassDeclaration(node)) {
       for (const m of node.members) {
         if (ts.isMethodDeclaration(m) && ts.isIdentifier(m.name)) {
+          if (isNumericTypeNode(ts, m.type)) meta.moduleNumericFns.add(m.name.text)
+          if (isSafeArrayOrMapType(ts, m.type, meta.safeContainerTypes)) meta.moduleSafeContainerFns.add(m.name.text)
           const info = analyzeGuardHelperFn(ts, sf, m, meta.moduleConstSets)
           if (info !== undefined) meta.moduleGuardHelpers.set(m.name.text, info)
+        }
+        if (ts.isGetAccessorDeclaration(m) && ts.isIdentifier(m.name)) {
+          const ref = unwrapSingleTypeRefName(ts, m.type)
+          if (ref !== undefined) meta.classPropTypes.set(m.name.text, ref)
         }
         if (!ts.isPropertyDeclaration(m) || !ts.isIdentifier(m.name)) continue
         if (isSafeArrayOrMapType(ts, m.type, meta.safeContainerTypes)) meta.classSafeProps.add(m.name.text)
         else if (m.initializer !== undefined && ts.isArrayLiteralExpression(unwrapExpr(ts, m.initializer))) meta.classSafeProps.add(m.name.text)
+        if (isSafeContainerElemType(ts, m.type, meta.safeContainerTypes)) meta.classSafeElemProps.add(m.name.text)
         if (isNumericTypeNode(ts, m.type)) meta.classNumericProps.add(m.name.text)
+        const propRef = unwrapSingleTypeRefName(ts, m.type)
+        if (propRef !== undefined) meta.classPropTypes.set(m.name.text, propRef)
       }
     } else if (ts.isInterfaceDeclaration(node)) {
       const props = getInterfaceSafeProps(ts, sf, node.members, meta.safeContainerTypes)
       if (props.size > 0) meta.typeSafeProps.set(node.name.text, props)
+      const elems = getInterfaceSafeElemProps(ts, sf, node.members, meta.safeContainerTypes)
+      if (elems.size > 0) meta.typeSafeElemProps.set(node.name.text, elems)
       const numProps = getInterfaceNumericProps(ts, sf, node.members)
       if (numProps.size > 0) meta.typeNumericProps.set(node.name.text, numProps)
     } else if (ts.isTypeAliasDeclaration(node)) {
       if (ts.isTypeLiteralNode(node.type)) {
         const props = getInterfaceSafeProps(ts, sf, node.type.members, meta.safeContainerTypes)
         if (props.size > 0) meta.typeSafeProps.set(node.name.text, props)
+        const elems = getInterfaceSafeElemProps(ts, sf, node.type.members, meta.safeContainerTypes)
+        if (elems.size > 0) meta.typeSafeElemProps.set(node.name.text, elems)
         const numProps = getInterfaceNumericProps(ts, sf, node.type.members)
         if (numProps.size > 0) meta.typeNumericProps.set(node.name.text, numProps)
       } else if (isSafeArrayOrMapType(ts, node.type, meta.safeContainerTypes)) meta.safeContainerTypes.add(node.name.text)
@@ -302,6 +453,8 @@ export const collectModuleMeta = (
       meta.moduleSafeKeyTypes.add(node.name.text)
     } else if (atTop && ts.isFunctionDeclaration(node) && node.name) {
       if (isNumericTypeNode(ts, node.type)) meta.moduleNumericFns.add(node.name.text)
+      if (isSafeArrayOrMapType(ts, node.type, meta.safeContainerTypes)) meta.moduleSafeContainerFns.add(node.name.text)
+      if (isSafePrefixConcatFn(ts, node)) meta.moduleSafePrefixFns.add(node.name.text)
       const info = analyzeGuardHelperFn(ts, sf, node, meta.moduleConstSets)
       if (info !== undefined) meta.moduleGuardHelpers.set(node.name.text, info)
     } else if (atTop && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
@@ -311,11 +464,15 @@ export const collectModuleMeta = (
       const set = extractStringSetValues(ts, node.initializer)
       if (set.size > 0) meta.moduleConstSets.set(node.name.text, set)
       if (isSafeNumericArrayLiteral(ts, node.initializer)) meta.moduleNumericArrays.add(node.name.text)
+      const objNum = extractObjectArrayNumericProps(ts, sf, node.type, node.initializer)
+      if (objNum.size > 0) meta.moduleObjectArrayNumericProps.set(node.name.text, objNum)
       const tupPos = getSafeTuplePositions(ts, node.initializer)
       if (tupPos.size > 0) meta.moduleSafeTupleArrays.set(node.name.text, tupPos)
       extractZodEnumSchemaProps(ts, node.initializer, meta.moduleConstSets, meta.zodSafeProps)
       if (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) {
         if (isNumericTypeNode(ts, node.initializer.type)) meta.moduleNumericFns.add(node.name.text)
+        if (isSafeArrayOrMapType(ts, node.initializer.type, meta.safeContainerTypes)) meta.moduleSafeContainerFns.add(node.name.text)
+        if (isSafePrefixConcatFn(ts, node.initializer)) meta.moduleSafePrefixFns.add(node.name.text)
         const info = analyzeGuardHelperFn(ts, sf, node.initializer, meta.moduleConstSets)
         if (info !== undefined) meta.moduleGuardHelpers.set(node.name.text, info)
       }

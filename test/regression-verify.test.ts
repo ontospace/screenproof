@@ -26,7 +26,7 @@ describe("Phase 1 verify soundness regressions", () => {
       type State = { count: number }
       export const init = (): State => ({ count: 0 })
       export const update = (state: State, msg: { kind: "inc" } | { kind: "reset" }) =>
-        msg.kind === "inc" ? { state: { count: state.count + 1 } } : { state: { count: 0 } }
+        msg.kind === "inc" ? { state: { count: state.count < 1000 ? state.count + 1 : state.count } } : { state: { count: 0 } }
       export const invariant = (state: State): boolean => state.count >= 0
     `
     const res = await proveUiMachineSource(src, { fileName: "inline-msg.ts", backend: "wasm", timeoutMs: 15_000 })
@@ -37,12 +37,25 @@ describe("Phase 1 verify soundness regressions", () => {
       type State = { count: number }
       export const init = (): State => ({ count: 0 })
       export const update = (state: State, delta: number) =>
-        delta >= 0 ? { state: { count: state.count + delta } } : { state }
+        Number.isSafeInteger(delta) && delta >= 0 && state.count <= 1000 && delta <= 1000
+          ? { state: { count: state.count + delta } }
+          : { state }
       export const invariant = (state: State): boolean => state.count >= 0
     `
     const primRes = await proveUiMachineSource(primSrc, { fileName: "prim-msg.ts", backend: "wasm", timeoutMs: 15_000 })
     expect(primRes.dfy).toContain("lemma UiMachineUpdatePreservesInvariant")
     expect(primRes.ok).toBe(true)
+
+    const unguardedPrimSrc = `
+      type State = { count: number }
+      export const init = (): State => ({ count: 0 })
+      export const update = (state: State, delta: number) =>
+        delta >= 0 ? { state: { count: state.count + delta } } : { state }
+      export const invariant = (state: State): boolean => state.count >= 0
+    `
+    const unguardedPrimRes = await proveUiMachineSource(unguardedPrimSrc, { fileName: "unguarded-prim-msg.ts", backend: "wasm", timeoutMs: 15_000 })
+    expect(unguardedPrimRes.ok).toBe(false)
+    expect(unguardedPrimRes.status).toBe("unsupported")
   }, 30_000)
 
   test("P0-2: Dafny vacuity rejects 0-VC, assume false, {:axiom}, bodyless lemma, and handles char-literal quotes", async () => {

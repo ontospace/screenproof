@@ -16,17 +16,17 @@ export const EXIT_INCONCLUSIVE = 3
 export const EXIT_CANCELLED = 130
 
 type CliProfile = "fast" | "standard" | "strict" | "all"
-export type CliEngine = "auto" | "blood" | "chromium"
+export type CliEngine = import("../standard/crawl-probe").CrawlEngine
 type CliFormat = "pretty" | "compact" | "json" | "sarif" | "github"
 type CheckStep = "static" | "formal" | "extract" | "deep" | "smt" | "prove" | "fuzz" | "plugins" | "crawl"
 
-export const KNOWN_COMMANDS = ["check", "prove", "guard", "fuzz", "diff", "statechart", "crawl", "doctor", "replay", "rules", "explain", "init", "skill"] as const
+export const KNOWN_COMMANDS = ["check", "prove", "contracts", "guard", "fuzz", "diff", "statechart", "crawl", "doctor", "replay", "rules", "explain", "init", "skill"] as const
 const VALID_PROFILES = ["fast", "standard", "strict", "all"] as const
 const VALID_ENGINES = ["auto", "blood", "chromium"] as const
 const VALID_FORMATS = ["pretty", "compact", "json", "sarif", "github"] as const
 const VALID_CHECK_STEPS = ["static", "formal", "extract", "deep", "smt", "prove", "fuzz", "plugins", "crawl"] as const
 
-const FALLBACK_CLI_VERSION = "2.2.0"
+const FALLBACK_CLI_VERSION = "2.3.0"
 const VALID_GUARD_MODES = ["throw", "log"] as const
 
 const NO_STEP_FLAGS: ReadonlyArray<readonly ["no-deep" | "no-smt" | "no-prove" | "no-fuzz" | "no-extract" | "no-plugins", CheckStep]> = [
@@ -76,6 +76,11 @@ export interface ParsedCli {
   readonly maxFiles?: number
   readonly maxDuration?: number
   readonly timeout?: number
+  readonly manifest?: string
+  readonly jobs?: number
+  readonly shard?: string
+  readonly coverage?: readonly string[]
+  readonly isolateAssertions?: boolean
   readonly runs?: number
   readonly seed?: number
   readonly seeds?: number
@@ -128,6 +133,7 @@ Utilities:
 
 Standalone step aliases:
   screenproof prove [PATH] | guard [PATH] [--out DIR] [--mode throw|log] [--dry-run]
+  screenproof contracts <FILE...> | contracts --manifest FILE
   screenproof fuzz <file> [--runs N] [--seed N] [--twice]
   screenproof crawl <url> [--engine auto|blood|chromium] [--strict-layout] [--html FILE]
   screenproof diff <git-ref> [PATH] [--statechart FILE] [--since REF] | statechart [PATH] [--mermaid]
@@ -147,7 +153,8 @@ Options:
   --baseline <file> / --update-baseline <file> / --max-warnings <n>
   --no-cache / --cache-dir <dir> / --receipt <file> / --html <file>
   --strict                     Fail on warnings; exit 2 if Chromium missing; exit 3 on inconclusive
-  --fix / --diff / --dry-run   Apply safe auto-fixes or preview unified diff
+  --diff / --dry-run           Preview edits. --diff prints a unified diff
+  --fix                        Apply edits and recheck. --dry-run prevents writes
   --library / --watch          Library mode (suppress app-entry rules) / warm watch loop
   --agents / --ci              Emit AGENTS.md snippet / GitHub Actions workflow in init
   --engine <mode>              auto | blood | chromium (default: auto)
@@ -169,9 +176,11 @@ Exit codes:
 
 const COMMAND_HELP: Readonly<Record<string, string>> = {
   check:
-    "Usage: screenproof check [PATH] [--crawl URL] [--skip STEP] [--no-deep|--no-smt|--no-prove|--no-fuzz|--no-extract|--no-plugins]\n  [--profile fast|standard|strict|all] [--format pretty|compact|json|sarif|github] [--changed|--staged|--since REF]\n  [--rule PATTERN] [--baseline FILE] [--update-baseline FILE] [--fix [--dry-run]] [--strict] [--max-warnings N]\n  [--quiet] [--verbose] [--no-cache|--cache-dir DIR] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--runs N] [--seed N] [--twice]\n  [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood] [--config FILE|--no-config]\n  [--statechart FILE] [--entry FILE] [--machine FILE] [--receipt FILE] [--html FILE] [--json|--agent]",
+    "Usage: screenproof check [PATH] [--crawl URL] [--skip STEP] [--no-deep|--no-smt|--no-prove|--no-fuzz|--no-extract|--no-plugins]\n  [--profile fast|standard|strict|all] [--format pretty|compact|json|sarif|github] [--changed|--staged|--since REF]\n  [--rule PATTERN] [--baseline FILE] [--update-baseline FILE] [--fix] [--diff] [--dry-run] [--strict] [--max-warnings N]\n  [--quiet] [--verbose] [--no-cache|--cache-dir DIR] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--runs N] [--seed N] [--twice]\n  [--engine auto|blood|chromium] [--strict-layout] [--allow-remote-blood] [--config FILE|--no-config]\n  [--statechart FILE] [--entry FILE] [--machine FILE] [--receipt FILE] [--html FILE] [--json|--agent]",
   prove:
     "Usage: screenproof prove [PATH] [--max-files N] [--max-duration MS] [--timeout MS|Ns] [--seed N] [--no-cache|--cache-dir DIR]\n  [--format pretty|compact|json|sarif|github] [--strict] [--receipt FILE] [--json|--agent]",
+  contracts:
+    "Usage: screenproof contracts <FILE...> | screenproof contracts --manifest FILE [FILE...] [--seed N]\n  [--coverage PATH ...] [--jobs N] [--shard INDEX/TOTAL] [--isolate-assertions]\n  [--timeout MS|Ns] [--max-duration MS] [--no-cache|--cache-dir DIR] [--json|--format pretty|json]\n  Every selected file must contain a complete native TypeScript contract proof.",
   guard: "Usage: screenproof guard [PATH] [--out DIR] [--mode throw|log] [--dry-run] [--json]",
   fuzz: "Usage: screenproof fuzz <file> [--runs N] [--seed N] [--twice] [--format ...] [--receipt FILE] [--json|--agent]",
   diff: "Usage: screenproof diff <git-ref> [statechart.json] [--since REF] [--statechart FILE] [--json|--agent]",
@@ -226,6 +235,11 @@ const OPTIONS_SPEC = {
   "max-files": { type: "string" },
   "max-duration": { type: "string" },
   timeout: { type: "string" },
+  manifest: { type: "string" },
+  jobs: { type: "string" },
+  shard: { type: "string" },
+  coverage: { type: "string", multiple: true },
+  "isolate-assertions": { type: "boolean" },
   runs: { type: "string" },
   seed: { type: "string" },
   seeds: { type: "string" },
@@ -250,6 +264,8 @@ const OPTIONS_SPEC = {
 
 const ALL_LONG_FLAGS = Object.keys(OPTIONS_SPEC).map((k) => `--${k}`)
 const VALID_STEP_SET: ReadonlySet<string> = new Set(VALID_CHECK_STEPS)
+const CONTRACTS_FLAGS = ["manifest", "jobs", "shard", "coverage", "isolate-assertions"] as const
+const CONTRACTS_ALLOWED_FLAGS = new Set<string>([...CONTRACTS_FLAGS, "seed", "help", "version", "format", "json", "timeout", "max-duration", "cache-dir", "no-cache"])
 
 const levenshtein = (a: string, b: string): number => {
   const prev = Array.from({ length: b.length + 1 }, (_, j) => j)
@@ -334,6 +350,14 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   }
 
   const v = parsed.values
+  const [command, ...rest] = parsed.positionals
+  if (command === "contracts") {
+    const invalid = Object.keys(v).find((flag) => !CONTRACTS_ALLOWED_FLAGS.has(flag))
+    if (invalid !== undefined) throw new Error(`The contracts command does not accept --${invalid}. See screenproof contracts --help.`)
+  } else {
+    const invalid = CONTRACTS_FLAGS.find((flag) => v[flag] !== undefined)
+    if (invalid !== undefined) throw new Error(`--${invalid} requires the contracts command.`)
+  }
   const profile = assertOneOf(v.profile ?? "standard", VALID_PROFILES, "--profile")
   const preset = v.preset !== undefined ? assertOneOf(v.preset, VALID_PRESETS, "--preset") : undefined
   const engine = assertOneOf(v.engine ?? "auto", VALID_ENGINES, "--engine")
@@ -352,9 +376,10 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
   const maxWarnings = parseIntMin(v["max-warnings"], "--max-warnings", 0)
   const runs = parseIntMin(v.runs, "--runs", 1)
   const seed = parseIntMin(v.seed, "--seed", 0)
+  if (command === "contracts" && seed !== undefined && seed > 0xffffffff) throw new Error("--seed must be an unsigned 32-bit integer.")
   const seeds = parseIntMin(v.seeds, "--seeds", 1)
+  const jobs = parseIntMin(v.jobs, "--jobs", 1)
   const guardMode = v.mode !== undefined ? assertOneOf(v.mode, VALID_GUARD_MODES, "--mode") : undefined
-  const [command, ...rest] = parsed.positionals
 
   return {
     command,
@@ -373,9 +398,9 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     ...(v.receipt !== undefined ? { receipt: v.receipt } : {}),
     ...(v.html !== undefined ? { html: v.html } : {}),
     strict: v.strict === true,
-    fix: v.fix === true,
+    fix: v.fix === true || (command === "check" && (v.diff === true || v["dry-run"] === true)),
     diff: v.diff === true,
-    dryRun: v["dry-run"] === true,
+    dryRun: v["dry-run"] === true || (command === "check" && v.diff === true && !v.fix),
     library: v.library === true,
     watch: v.watch === true,
     agents: v.agents === true,
@@ -394,6 +419,11 @@ export const parseCliArgs = (argv: readonly string[]): ParsedCli => {
     ...(maxFiles !== undefined ? { maxFiles } : {}),
     ...(maxDuration !== undefined ? { maxDuration } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
+    ...(v.manifest !== undefined ? { manifest: v.manifest } : {}),
+    ...(jobs !== undefined ? { jobs } : {}),
+    ...(v.shard !== undefined ? { shard: v.shard } : {}),
+    ...(v.coverage !== undefined ? { coverage: v.coverage } : {}),
+    ...(v["isolate-assertions"] !== undefined ? { isolateAssertions: v["isolate-assertions"] } : {}),
     ...(runs !== undefined ? { runs } : {}),
     ...(seed !== undefined ? { seed } : {}),
     ...(seeds !== undefined ? { seeds } : {}),

@@ -112,7 +112,7 @@ export function Child() {
     assertCleanEnglish(res.findings)
   }, 30_000)
 
-  test("uses explicit fallback to static-ir-proved when solver is aborted/unavailable", async () => {
+  test("never certifies an aborted commit-order check", async () => {
     const ac = new AbortController()
     ac.abort()
     const res = await verifyCommitOrder(
@@ -120,6 +120,7 @@ export function Child() {
         {
           path: "Fallback.tsx",
           code: `
+import { useLayoutEffect, useRef } from "react"
 export const Parent = () => {
   const boxRef = useRef(null)
   useLayoutEffect(() => { boxRef.current = 1 }, [])
@@ -134,28 +135,37 @@ export const Child = ({ boxRef }) => {
       ],
       { z3Path: "/nonexistent/z3", signal: ac.signal }
     )
-    expect(res.ok).toBe(false)
-    expect(res.proofLevel).toBe("static-ir-proved")
+    expect(res.proofLevel).toBe("unverified")
+    expect(res.receipts).toEqual([])
+    expect(res.proved).toEqual([])
+    expect(res.findings.every((f) => f.severity === "inconclusive")).toBe(true)
   })
 })
 
 describe("L5 lowering: identity-leak (Z3 2-safety)", () => {
   test("synthesizes colliding userA/userB witness on unkeyed tree and lossy modulo key", async () => {
     const unkeyed = await verifyIdentityLeak([
-      { path: "App.tsx", code: `export const App = ({ userId }: { userId: number }) => <Editor userId={userId} />` },
-      { path: "Editor.tsx", code: `export const Editor = ({ userId }: { userId: number }) => { const [draft] = useState(userId); return <input value={String(draft)} /> }` },
+      { path: "App.tsx", code: `import {Editor} from "./Editor";export const App = ({ userId }: { userId: number }) => <Editor userId={userId} />` },
+      {
+        path: "Editor.tsx",
+        code: `import {useState} from "react";export const Editor = ({ userId }: { userId: number }) => { const [draft] = useState(userId); return <input value={String(draft)} /> }`,
+      },
     ])
     expect(unkeyed.ok).toBe(false)
     expect(unkeyed.proofLevel).toBe("smt-proved")
     const leak = unkeyed.findings.find((f) => f.code === "identity-leak-missing-key")
     expect(leak?.level).toBe("smt-proved")
-    expect(leak?.counterexample).toMatch(/userA=-?\d+/)
-    expect(leak?.counterexample).toMatch(/userB=-?\d+/)
+    expect(leak?.counterexample).toMatch(/userId: -?\d+ -> -?\d+/)
+    expect(leak?.counterexample).toContain("fresh mount")
+    expect(unkeyed.receipts.some((r) => r.engine === "smt" && r.ruleId === "deep/react/identity-leak-missing-key")).toBe(true)
     assertCleanEnglish(unkeyed.findings)
 
     const lossy = await verifyIdentityLeak([
-      { path: "App.tsx", code: `export const App = ({ userId }: { userId: number }) => <Editor key={userId % 2} userId={userId} />` },
-      { path: "Editor.tsx", code: `export const Editor = ({ userId }: { userId: number }) => { const [draft] = useState(userId); return <input value={String(draft)} /> }` },
+      { path: "App.tsx", code: `import {Editor} from "./Editor";export const App = ({ userId }: { userId: number }) => <Editor key={userId % 2} userId={userId} />` },
+      {
+        path: "Editor.tsx",
+        code: `import {useState} from "react";export const Editor = ({ userId }: { userId: number }) => { const [draft] = useState(userId); return <input value={String(draft)} /> }`,
+      },
     ])
     expect(lossy.ok).toBe(false)
     expect(lossy.proofLevel).toBe("smt-proved")
@@ -165,8 +175,11 @@ describe("L5 lowering: identity-leak (Z3 2-safety)", () => {
 
   test("proves identity isolation for injective key={userId} and template key with Z3 receipt", async () => {
     const keyed = await verifyIdentityLeak([
-      { path: "App.tsx", code: `export const App = ({ userId }: { userId: string }) => <Editor key={\`user-\${userId}\`} userId={userId} />` },
-      { path: "Editor.tsx", code: `export const Editor = ({ userId }: { userId: string }) => { const [draft] = useState(userId); return <input value={draft} /> }` },
+      { path: "App.tsx", code: `import {Editor} from "./Editor";export const App = ({ userId }: { userId: string }) => <Editor key={\`user-\${userId}\`} userId={userId} />` },
+      {
+        path: "Editor.tsx",
+        code: `import {useState} from "react";export const Editor = ({ userId }: { userId: string }) => { const [draft] = useState(userId); return <input value={draft} /> }`,
+      },
     ])
     expect(keyed.ok).toBe(true)
     expect(keyed.proofLevel).toBe("smt-proved")
@@ -178,8 +191,11 @@ describe("L5 lowering: identity-leak (Z3 2-safety)", () => {
   test("uses explicit fallback to static-ir-proved when z3 is unavailable", async () => {
     const res = await verifyIdentityLeak(
       [
-        { path: "App.tsx", code: `export const App = ({ userId }: { userId: string }) => <Editor userId={userId} />` },
-        { path: "Editor.tsx", code: `export const Editor = ({ userId }: { userId: string }) => { const [draft] = useState(userId); return <input value={draft} /> }` },
+        { path: "App.tsx", code: `import {Editor} from "./Editor";export const App = ({ userId }: { userId: string }) => <Editor userId={userId} />` },
+        {
+          path: "Editor.tsx",
+          code: `import {useState} from "react";export const Editor = ({ userId }: { userId: string }) => { const [draft] = useState(userId); return <input value={draft} /> }`,
+        },
       ],
       { z3Path: "/nonexistent/z3" }
     )

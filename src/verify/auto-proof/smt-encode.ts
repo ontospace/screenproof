@@ -1,9 +1,6 @@
-// SMT-LIB2 QF_LIA/QF_LIRA encoding, constant/NaN folding, and human counterexample formatting for auto-proof.
+// Scalar SMT expression encoder. Production IEEE-754 obligations use float-terms.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode } from "../ast-utils"
-import type { VcCache } from "../cache"
-import { sanitizeSolverCounterexample } from "../counterexample-human"
-import { runZ3Smt2 } from "../smt"
-import { MAX_SAFE_INT, MIN_SAFE_INT, type AutoProofRuleId, type FunctionSummary } from "./types"
+import { encodeBitShiftSmt, formatIntLit, formatRealLit } from "./smt-numbers"
 
 export type SmtSort = "Int" | "Real" | "Bool"
 
@@ -12,17 +9,25 @@ export interface SmtEnv {
   readonly rev: Map<string, string>
   readonly lengths: Set<string>
   readonly types: Map<string, SmtSort>
+  readonly extraAsserts: string[]
   readonly knownCollections?: ReadonlySet<string>
   readonly knownTypes?: ReadonlyMap<string, SmtSort>
+  readonly numBounds?: ReadonlyMap<string, { readonly min?: number; readonly max?: number }>
 }
 
-export const createSmtEnv = (knownCollections?: ReadonlySet<string>, knownTypes?: ReadonlyMap<string, SmtSort>): SmtEnv => ({
+export const createSmtEnv = (
+  knownCollections?: ReadonlySet<string>,
+  knownTypes?: ReadonlyMap<string, SmtSort>,
+  numBounds?: ReadonlyMap<string, { readonly min?: number; readonly max?: number }>
+): SmtEnv => ({
   vars: new Set(),
   rev: new Map(),
   lengths: new Set(),
   types: new Map(),
+  extraAsserts: [],
   ...(knownCollections !== undefined ? { knownCollections } : {}),
   ...(knownTypes !== undefined ? { knownTypes } : {}),
+  ...(numBounds !== undefined ? { numBounds } : {}),
 })
 
 export const symKey = (ts: TsModule, expr: TsExpression): string | undefined => {
@@ -50,8 +55,6 @@ export const toSmtSym = (raw: string): string =>
     .replaceAll(".", "_dot_")
     .replace(/[^A-Za-z0-9_]/g, (ch) => `_x${ch.charCodeAt(0).toString(16)}_`)}`
 
-const decodeSmtSym = (smt: string): string => smt.replace(/^sp_/, "").replaceAll("_dot_", ".").replaceAll("__", "_")
-
 /** Canonicalize an AST expression key by removing comments and non-essential whitespace. */
 export const canonKey = (node: TsNode): string =>
   node
@@ -78,9 +81,109 @@ const binSmtOp = (ts: TsModule, k: number): string | undefined => {
 
 const isBoolLikeSmt = (f: string | undefined): boolean => f === "true" || f === "false" || (f !== undefined && /^\((?:not|and|or|<|<=|>|>=|=|distinct)(?:\s|$)/.test(f))
 
-const formatRealLit = (n: number): string => {
-  const s = Number.isInteger(n) ? `${n}.0` : String(n)
-  return s.startsWith("-") ? `(- ${s.slice(1)})` : s
+const INDEX_SEARCH_SET = new Set(["indexOf", "lastIndexOf", "findIndex", "findLastIndex", "search"])
+const SHRINK_LEN_METHODS = new Set(["filter", "slice", "splice", "match", "flat", "flatMap", "map"])
+
+const ensureIntVar = (env: SmtEnv, raw: string, nonNeg = false): string => {
+  const smt = toSmtSym(raw)
+  env.vars.add(smt)
+  env.rev.set(smt, raw)
+  if (!env.types.has(smt)) env.types.set(smt, "Int")
+  if (nonNeg) env.lengths.add(smt)
+  return smt
+}
+
+const numericBoundsOf = (ts: TsModule, expr: TsExpression, env: SmtEnv): { readonly min?: number; readonly max?: number } | undefined => {
+  const u = unwrapExpr(ts, expr)
+  if (ts.isNumericLiteral(u)) {
+    const n = Number(u.text)
+    return Number.isFinite(n) ? { min: n, max: n } : undefined
+  }
+  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(unwrapExpr(ts, u.operand))) {
+    const n = -Number((unwrapExpr(ts, u.operand) as import("typescript").NumericLiteral).text)
+    return Number.isFinite(n) ? { min: n, max: n } : undefined
+  }
+  const k = symKey(ts, u)
+  if (k !== undefined) {
+    const b = env.numBounds?.get(k)
+    if (b !== undefined) return b
+    if (k.endsWith(".length") || k.endsWith(".size")) {
+      const base = k.slice(0, k.endsWith(".length") ? -7 : -5)
+      if (env.knownCollections?.has(base)) return { min: 0 }
+    }
+  }
+  if (ts.isBinaryExpression(u) && u.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const l = numericBoundsOf(ts, u.left, env)
+    const r = numericBoundsOf(ts, u.right, env)
+    if (l?.min !== undefined && r?.min !== undefined) {
+      return { min: l.min + r.min, ...(l.max !== undefined && r.max !== undefined ? { max: l.max + r.max } : {}) }
+    }
+  }
+  return undefined
+}
+
+const evalSmallInt = (ts: TsModule, expr: TsExpression): number | undefined => {
+  const u = unwrapExpr(ts, expr)
+  if (ts.isNumericLiteral(u)) {
+    const n = Number(u.text)
+    return Number.isFinite(n) && Number.isInteger(n) ? n : undefined
+  }
+  if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.MinusToken) {
+    const inner = evalSmallInt(ts, u.operand)
+    return inner !== undefined ? -inner : undefined
+  }
+  return undefined
+}
+
+const callToSmt = (ts: TsModule, u: import("typescript").CallExpression, env: SmtEnv): string | undefined => {
+  if (!ts.isPropertyAccessExpression(u.expression)) return undefined
+  const m = u.expression.name.text
+  const recvText = u.expression.expression.getText()
+  if (recvText === "Math") {
+    if ((m === "floor" || m === "trunc") && u.arguments.length === 1) {
+      const inner = unwrapExpr(ts, u.arguments[0]!)
+      if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+        const den = evalSmallInt(ts, inner.right)
+        if (den !== undefined && den >= 1) {
+          const denStr = formatIntLit(den)
+          const nSmt = exprToSmt(ts, inner.left, env)
+          if (denStr === undefined || nSmt === undefined || env.types.get(nSmt) === "Real") return undefined
+          if (m === "floor") return `(div ${nSmt} ${denStr})`
+          const b = numericBoundsOf(ts, inner.left, env)
+          if (b?.min !== undefined && b.min >= 0) return `(div ${nSmt} ${denStr})`
+          return `(ite (>= ${nSmt} 0) (div ${nSmt} ${denStr}) (- (div (- ${nSmt}) ${denStr})))`
+        }
+      }
+      return undefined
+    }
+    if (m === "abs" && u.arguments.length === 1) {
+      const a = exprToSmt(ts, u.arguments[0]!, env)
+      return a !== undefined ? `(ite (>= ${a} 0) ${a} (- ${a}))` : undefined
+    }
+    if ((m === "max" || m === "min") && u.arguments.length >= 2) {
+      let acc = exprToSmt(ts, u.arguments[0]!, env)
+      if (acc === undefined) return undefined
+      const cmp = m === "max" ? ">=" : "<="
+      for (let i = 1; i < u.arguments.length; i += 1) {
+        const next = exprToSmt(ts, u.arguments[i]!, env)
+        if (next === undefined) return undefined
+        acc = `(ite (${cmp} ${acc} ${next}) ${acc} ${next})`
+      }
+      return acc
+    }
+  }
+  if (INDEX_SEARCH_SET.has(m)) {
+    const raw = canonKey(u)
+    const smt = ensureIntVar(env, raw, false)
+    env.extraAsserts.push(`(>= ${smt} (- 1))`)
+    const recvKey = symKey(ts, u.expression.expression)
+    if (recvKey !== undefined) {
+      const lenSmt = ensureIntVar(env, `${recvKey}.length`, true)
+      env.extraAsserts.push(`(< ${smt} ${lenSmt})`)
+    }
+    return smt
+  }
+  return undefined
 }
 
 export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string | undefined => {
@@ -88,8 +191,7 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
   if (ts.isNumericLiteral(u)) {
     const n = Number(u.text)
     if (!Number.isFinite(n)) return undefined
-    if (!Number.isInteger(n)) return formatRealLit(n)
-    return n < 0 ? `(- ${Math.abs(n)})` : String(n)
+    return Number.isInteger(n) ? formatIntLit(n) : formatRealLit(n)
   }
   if (u.kind === ts.SyntaxKind.TrueKeyword) return "true"
   if (u.kind === ts.SyntaxKind.FalseKeyword) return "false"
@@ -110,6 +212,19 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
     }
     return undefined
   }
+  if (ts.isCallExpression(u)) return callToSmt(ts, u, env)
+  if (ts.isPropertyAccessExpression(u) && u.name.text === "length") {
+    const obj = unwrapExpr(ts, u.expression)
+    if (ts.isCallExpression(obj) && ts.isPropertyAccessExpression(obj.expression)) {
+      const m = obj.expression.name.text
+      if (m === "split") {
+        const smt = ensureIntVar(env, canonKey(u), true)
+        env.extraAsserts.push(`(>= ${smt} 1)`)
+        return smt
+      }
+      if (SHRINK_LEN_METHODS.has(m)) return ensureIntVar(env, canonKey(u), true)
+    }
+  }
   const key = symKey(ts, u)
   if (key !== undefined && key !== "undefined" && key !== "NaN" && key !== "Infinity") {
     const smt = toSmtSym(key)
@@ -128,7 +243,43 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
     return smt
   }
   if (ts.isBinaryExpression(u)) {
-    const op = binSmtOp(ts, u.operatorToken.kind)
+    const kind = u.operatorToken.kind
+    if (kind === ts.SyntaxKind.BarToken && evalSmallInt(ts, u.right) === 0) {
+      const inner = unwrapExpr(ts, u.left)
+      if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+        const den = evalSmallInt(ts, inner.right)
+        if (den !== undefined && den >= 1) {
+          const denStr = formatIntLit(den)
+          const nSmt = exprToSmt(ts, inner.left, env)
+          if (denStr === undefined || nSmt === undefined || env.types.get(nSmt) === "Real") return undefined
+          const b = numericBoundsOf(ts, inner.left, env)
+          if (b?.min !== undefined && b.min >= 0) return `(div ${nSmt} ${denStr})`
+          return `(ite (>= ${nSmt} 0) (div ${nSmt} ${denStr}) (- (div (- ${nSmt}) ${denStr})))`
+        }
+      }
+      return undefined
+    }
+    if (kind === ts.SyntaxKind.GreaterThanGreaterThanToken || kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken) {
+      const shift = evalSmallInt(ts, u.right)
+      if (shift !== undefined && shift >= 0 && shift <= 31) {
+        const nSmt = exprToSmt(ts, u.left, env)
+        if (nSmt === undefined || env.types.get(nSmt) === "Real") return undefined
+        const b = numericBoundsOf(ts, u.left, env)
+        const unsigned = kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+        return encodeBitShiftSmt(nSmt, shift, unsigned, b)
+      }
+      return undefined
+    }
+    if (kind === ts.SyntaxKind.QuestionQuestionToken) {
+      const l = exprToSmt(ts, u.left, env)
+      const r = exprToSmt(ts, u.right, env)
+      if (l === undefined || r === undefined) return undefined
+      if (env.types.get(l) === "Bool" || env.types.get(r) === "Bool") return undefined
+      const tmp = ensureIntVar(env, canonKey(u), false)
+      env.extraAsserts.push(`(or (= ${tmp} ${l}) (= ${tmp} ${r}))`)
+      return tmp
+    }
+    const op = binSmtOp(ts, kind)
     if (op === undefined) return undefined
     let l = exprToSmt(ts, u.left, env)
     let r = exprToSmt(ts, u.right, env)
@@ -138,6 +289,9 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
       if (env.vars.has(r) && env.knownTypes?.get(r) === "Bool") env.types.set(r, "Bool")
       const lBool = isBoolLikeSmt(l) || env.types.get(l) === "Bool"
       const rBool = isBoolLikeSmt(r) || env.types.get(r) === "Bool"
+      if (op === "or" && !lBool && !rBool && env.types.get(l) !== "Real" && env.types.get(r) !== "Real") {
+        return `(ite (distinct ${l} 0) ${l} ${r})`
+      }
       if (!lBool || !rBool) return undefined
     } else if (op === "=" || op === "distinct") {
       const lIsBool = isBoolLikeSmt(l) || env.types.get(l) === "Bool"
@@ -147,11 +301,18 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
       else if (lIsBool !== rIsBool) return undefined
     } else {
       if (env.types.get(l) === "Bool" || env.types.get(r) === "Bool") return undefined
+      const promoteIntToReal = (s: string): string => {
+        if (/^\d+$/.test(s)) return `${s}.0`
+        const neg = /^\(-\s+(\d+)\)$/.exec(s)
+        if (neg?.[1] !== undefined) return `(- ${neg[1]}.0)`
+        if (/^-\d+$/.test(s)) return `(- ${s.slice(1)}.0)`
+        return s
+      }
       if (env.types.get(l) === "Real" || env.types.get(r) === "Real" || /\d+\.\d+/.test(l) || /\d+\.\d+/.test(r)) {
         if (env.vars.has(l)) env.types.set(l, "Real")
         if (env.vars.has(r)) env.types.set(r, "Real")
-        if (/^-?\d+$/.test(l)) l = formatRealLit(Number(l))
-        if (/^-?\d+$/.test(r)) r = formatRealLit(Number(r))
+        l = promoteIntToReal(l)
+        r = promoteIntToReal(r)
       }
     }
     return `(${op} ${l} ${r})`
@@ -159,219 +320,4 @@ export const exprToSmt = (ts: TsModule, expr: TsExpression, env: SmtEnv): string
   return undefined
 }
 
-export const isPureSmt = (ts: TsModule, expr: TsExpression): boolean => {
-  const u = unwrapExpr(ts, expr)
-  if (ts.isCallExpression(u) || ts.isNewExpression(u) || ts.isAwaitExpression(u)) return false
-  if (ts.isNumericLiteral(u) || u.kind === ts.SyntaxKind.TrueKeyword || u.kind === ts.SyntaxKind.FalseKeyword) return true
-  if (ts.isIdentifier(u) || ts.isPropertyAccessExpression(u)) return symKey(ts, u) !== undefined
-  if (ts.isPrefixUnaryExpression(u)) return isPureSmt(ts, u.operand)
-  return ts.isBinaryExpression(u) && isPureSmt(ts, u.left) && isPureSmt(ts, u.right)
-}
-
-export const isPredFormula = (f: string | undefined): f is string =>
-  f !== undefined &&
-  (f === "true" ||
-    f === "false" ||
-    f.includes("<") ||
-    f.includes(">") ||
-    f.includes("=") ||
-    f.includes("distinct") ||
-    f.startsWith("(not ") ||
-    f.startsWith("(and ") ||
-    f.startsWith("(or "))
-
-export const formatCounterexampleHuman = (model: string | undefined, rev: ReadonlyMap<string, string>): string | undefined => {
-  if (model === undefined) return undefined
-  const out: string[] = []
-  const re = /\(define-fun\s+(sp_[A-Za-z0-9_]+)\s+\(\)\s+(?:Int|Bool|Real)\s+(\(-\s*(?:\d+(?:\.\d+)?|\(\/\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\))\)|-?\d+(?:\.\d+)?|true|false)\)/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(model)) !== null && out.length < 4) {
-    const smt = m[1] ?? ""
-    const rawVal = m[2] ?? ""
-    const val = rawVal.replace(/\(\s*-\s*(\d+(?:\.\d+)?)\s*\)/, "-$1")
-    out.push(`${rev.get(smt) ?? decodeSmtSym(smt)} = ${val}`)
-  }
-  return out.length > 0 ? out.join(", ") : sanitizeSolverCounterexample(model)
-}
-
-export const buildSmtQuery = (
-  conds: readonly string[],
-  vars: ReadonlyMap<string, string>,
-  lengths: ReadonlySet<string>,
-  extra?: { readonly f: string; readonly env: SmtEnv },
-  types?: ReadonlyMap<string, SmtSort>
-): string => {
-  const vMap = new Map(vars)
-  const lSet = new Set(lengths)
-  const tMap = new Map(types)
-  if (extra !== undefined) {
-    for (const v of extra.env.vars) vMap.set(v, extra.env.rev.get(v) ?? v)
-    for (const l of extra.env.lengths) lSet.add(l)
-    for (const [k, s] of extra.env.types) {
-      if (tMap.get(k) !== "Real") tMap.set(k, s)
-    }
-  }
-  const hasReal = [...tMap.values()].includes("Real") || conds.some((c) => /\d+\.\d+/.test(c)) || (extra !== undefined && /\d+\.\d+/.test(extra.f))
-  const logic = hasReal ? "QF_LIRA" : "QF_LIA"
-  return [
-    `(set-logic ${logic})`,
-    ...[...vMap.keys()].map((v) => `(declare-const ${v} ${tMap.get(v) ?? "Int"})`),
-    ...[...lSet].filter((l) => (tMap.get(l) ?? "Int") === "Int").map((l) => `(assert (>= ${l} 0))`),
-    ...conds.map((c) => `(assert ${c})`),
-    ...(extra !== undefined ? [`(assert ${extra.f})`] : []),
-    "(check-sat)",
-  ].join("\n")
-}
-
-export const runAutoProofSmt = async (
-  opts: {
-    readonly skipSmt: boolean
-    readonly smtTimeoutMs?: number
-    readonly cache?: VcCache
-    readonly signal?: AbortSignal
-  },
-  ruleId: AutoProofRuleId,
-  smt2: string,
-  rev: ReadonlyMap<string, string>
-): Promise<{ readonly status: "unsat" | "sat" | "unknown" | "timeout" | "unavailable"; readonly humanCe: string | undefined }> => {
-  if (opts.skipSmt || opts.signal?.aborted) return { status: "unknown", humanCe: undefined }
-  const logic = smt2.includes("QF_LIRA") ? "QF_LIRA" : "QF_LIA"
-  const res = await runZ3Smt2(smt2, {
-    logic,
-    ...(opts.smtTimeoutMs !== undefined ? { timeoutMs: opts.smtTimeoutMs } : {}),
-    ruleId,
-    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-  })
-  return { status: res.status, humanCe: formatCounterexampleHuman(res.model, rev) }
-}
-
-export const isZeroVal = (v: unknown): boolean => typeof v === "number" && v === 0
-
-export const evalConstExpr = (
-  ts: TsModule,
-  expr: TsExpression,
-  consts: ReadonlyMap<string, number | string | boolean | null | undefined>,
-  summaries: ReadonlyMap<string, FunctionSummary>
-): number | string | boolean | null | undefined => {
-  const u = unwrapExpr(ts, expr)
-  if (ts.isNumericLiteral(u)) return Number(u.text)
-  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) return u.text
-  if (u.kind === ts.SyntaxKind.TrueKeyword || u.kind === ts.SyntaxKind.FalseKeyword) return u.kind === ts.SyntaxKind.TrueKeyword
-  if (u.kind === ts.SyntaxKind.NullKeyword) return null
-  if (ts.isPropertyAccessExpression(u) && u.expression.getText() === "Number") {
-    if (u.name.text === "MAX_SAFE_INTEGER") return MAX_SAFE_INT
-    if (u.name.text === "MIN_SAFE_INTEGER") return MIN_SAFE_INT
-  }
-  if (ts.isIdentifier(u)) {
-    if (u.text === "NaN") return Number.NaN
-    if (u.text === "Infinity") return Number.POSITIVE_INFINITY
-    return consts.get(u.text)
-  }
-  if (ts.isPrefixUnaryExpression(u)) {
-    const inner = evalConstExpr(ts, u.operand, consts, summaries)
-    if (typeof inner === "number") return u.operator === ts.SyntaxKind.MinusToken ? -inner : u.operator === ts.SyntaxKind.PlusToken ? inner : undefined
-    if (typeof inner === "boolean" && u.operator === ts.SyntaxKind.ExclamationToken) return !inner
-  }
-  if (ts.isCallExpression(u)) {
-    if (ts.isIdentifier(u.expression)) return summaries.get(u.expression.text)?.constantReturn
-    const fnText = u.expression.getText()
-    if (fnText === "Math.pow" && u.arguments.length === 2) {
-      const a = evalConstExpr(ts, u.arguments[0]!, consts, summaries)
-      const b = evalConstExpr(ts, u.arguments[1]!, consts, summaries)
-      if (typeof a === "number" && typeof b === "number") return a ** b
-    }
-  }
-  if (ts.isBinaryExpression(u)) {
-    const l = evalConstExpr(ts, u.left, consts, summaries)
-    const r = evalConstExpr(ts, u.right, consts, summaries)
-    if (typeof l === "number" && typeof r === "number") {
-      const op = u.operatorToken.kind
-      if (op === ts.SyntaxKind.PlusToken) return l + r
-      if (op === ts.SyntaxKind.MinusToken) return l - r
-      if (op === ts.SyntaxKind.AsteriskToken) return l * r
-      if (op === ts.SyntaxKind.AsteriskAsteriskToken) return l ** r
-      if (op === ts.SyntaxKind.SlashToken) return r === 0 ? undefined : l / r
-      if (op === ts.SyntaxKind.PercentToken) return r === 0 ? undefined : l % r
-    }
-  }
-  return undefined
-}
-
-export const getGuaranteedNanReason = (
-  ts: TsModule,
-  expr: TsExpression,
-  consts: ReadonlyMap<string, number | string | boolean | null | undefined>,
-  summaries: ReadonlyMap<string, FunctionSummary>
-): string | undefined => {
-  const u = unwrapExpr(ts, expr)
-  if (ts.isBinaryExpression(u)) {
-    const op = u.operatorToken.kind
-    const l = evalConstExpr(ts, u.left, consts, summaries)
-    const r = evalConstExpr(ts, u.right, consts, summaries)
-    if ((op === ts.SyntaxKind.SlashToken || op === ts.SyntaxKind.PercentToken) && isZeroVal(l) && isZeroVal(r)) {
-      return `\`${u.getText()}\` evaluates to NaN (0 / 0)`
-    }
-    if (typeof l === "number" && typeof r === "number") {
-      if (op === ts.SyntaxKind.MinusToken && !Number.isFinite(l) && !Number.isFinite(r) && l === r) {
-        return `\`${u.getText()}\` evaluates to NaN (Infinity - Infinity)`
-      }
-      if (op === ts.SyntaxKind.AsteriskToken && ((!Number.isFinite(l) && r === 0) || (l === 0 && !Number.isFinite(r)))) {
-        return `\`${u.getText()}\` evaluates to NaN (0 * Infinity)`
-      }
-      if (op === ts.SyntaxKind.SlashToken && !Number.isFinite(l) && !Number.isFinite(r)) {
-        return `\`${u.getText()}\` evaluates to NaN (Infinity / Infinity)`
-      }
-      if (op === ts.SyntaxKind.AsteriskAsteriskToken && Number.isNaN(l ** r)) {
-        return `\`${u.getText()}\` always produces NaN`
-      }
-    }
-    const isArith =
-      op === ts.SyntaxKind.PlusToken ||
-      op === ts.SyntaxKind.MinusToken ||
-      op === ts.SyntaxKind.AsteriskToken ||
-      op === ts.SyntaxKind.SlashToken ||
-      op === ts.SyntaxKind.PercentToken
-    if (isArith && ((typeof l === "number" && Number.isNaN(l)) || (typeof r === "number" && Number.isNaN(r)))) {
-      return `arithmetic expression \`${u.getText()}\` propagates NaN`
-    }
-  }
-  if (ts.isCallExpression(u) && u.arguments.length >= 1) {
-    const fn = u.expression.getText()
-    const a = unwrapExpr(ts, u.arguments[0]!)
-    if (fn === "Number" && ts.isStringLiteral(a) && a.text.trim().length > 0 && Number.isNaN(Number(a.text))) {
-      return `\`Number(${JSON.stringify(a.text)})\` always produces NaN`
-    }
-    if (fn === "parseInt" && ts.isStringLiteral(a)) {
-      const radixRaw = u.arguments.length >= 2 ? evalConstExpr(ts, u.arguments[1]!, consts, summaries) : 10
-      const radix = typeof radixRaw === "number" ? radixRaw : 10
-      const parsed = Number.parseInt(a.text, radix)
-      if (Number.isNaN(parsed)) return `\`parseInt(${JSON.stringify(a.text)}${u.arguments.length >= 2 ? `, ${radix}` : ""})\` always produces NaN`
-    }
-    if (fn === "parseFloat" && ts.isStringLiteral(a) && Number.isNaN(Number.parseFloat(a.text))) {
-      return `\`parseFloat(${JSON.stringify(a.text)})\` always produces NaN`
-    }
-    const v = evalConstExpr(ts, u.arguments[0]!, consts, summaries)
-    if (typeof v === "number") {
-      if ((fn === "Math.sqrt" || fn === "Math.log" || fn === "Math.log10" || fn === "Math.log2") && v < 0) {
-        return `\`${fn}(${v})\` always produces NaN`
-      }
-      if ((fn === "Math.acos" || fn === "Math.asin") && Math.abs(v) > 1) {
-        return `\`${fn}(${v})\` always produces NaN`
-      }
-      if (fn === "Math.acosh" && v < 1) {
-        return `\`${fn}(${v})\` always produces NaN`
-      }
-      if (fn === "Math.atanh" && Math.abs(v) >= 1) {
-        return `\`${fn}(${v})\` always produces NaN`
-      }
-      if (fn === "Math.pow" && u.arguments.length === 2) {
-        const exp = evalConstExpr(ts, u.arguments[1]!, consts, summaries)
-        if (typeof exp === "number" && Number.isNaN(v ** exp)) {
-          return `\`Math.pow(${v}, ${exp})\` always produces NaN`
-        }
-      }
-    }
-  }
-  return undefined
-}
+export { encodeBitShiftSmt, formatIntLit, formatRealLit } from "./smt-numbers"

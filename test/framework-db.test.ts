@@ -3,8 +3,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
-import { buildDbBatchModule } from "../src/frameworks/db/compose"
-import { DB_RULE_IDS, extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
+import { buildDbBatchModule, buildToctouSmt2, verifyDbObligationsWithBayleaf } from "../src/frameworks/db/compose"
+import { DB_RULE_IDS, extractDbObligationsFromCodeFile, type ToctouFacts } from "../src/frameworks/db/extract"
+import { runZ3Smt2 } from "../src/verify/smt"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
 import { findBayleafBinary, proveDafnyWithBayleaf } from "../src/verify/bayleaf"
@@ -57,18 +58,23 @@ describe("Database & Workflows framework plugin", () => {
     }
   })
 
-  test("rule 1: db/transaction-leak flags manual BEGIN without ROLLBACK and query after COMMIT, ignores callback db.transaction", () => {
+  test("rule 1: db/transaction-leak distinguishes an open transaction from using a released client, ignores callback db.transaction", async () => {
     const bad = [
       'import type { Pool } from "pg"',
       "async function transfer(pool: Pool) {",
       '  const client = await pool.connect(); await client.query("BEGIN")',
-      '  try { await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1"); await client.query("COMMIT"); await client.query("SELECT * FROM accounts WHERE id = 1") }',
+      '  try { await client.query("UPDATE accounts SET balance = balance - 10 WHERE id = 1"); await client.query("COMMIT"); const alias = client; client.release(); await alias.query("SELECT * FROM accounts WHERE id = 1") }',
       "  catch (err) { console.error(err); throw err }",
       "}",
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-tx.ts", bad).filter((o) => o.ruleId === "db/transaction-leak")
-    expect(badObs.some((o) => !o.safe && o.queryAfterEnd === false)).toBe(true)
-    expect(badObs.some((o) => !o.safe && o.queryAfterEnd === true)).toBe(true)
+    const failures = await verifyDbObligationsWithBayleaf(badObs)
+    expect(failures.findings).toHaveLength(2)
+    expect(failures.findings.map((x) => x.counterexample)).toEqual(expect.arrayContaining([expect.stringContaining("reject at"), expect.stringMatching(/drop at .*query at/)]))
+    const afterCommit = bad.replace("client.release(); await alias.query", "await alias.query").replace("console.error(err)", 'await client.query("ROLLBACK")')
+    const continued = await verifyDbObligationsWithBayleaf(extractDbObligationsFromCodeFile(ts, undefined, "continued.ts", afterCommit))
+    expect(continued.findings).toEqual([])
+    expect(continued.proved).toHaveLength(1)
 
     const good = [
       'import type { Pool } from "pg"',
@@ -81,8 +87,9 @@ describe("Database & Workflows framework plugin", () => {
       'async function transferCallback(pool: Pool) { const db = drizzle(pool); await db.transaction(async (tx) => { await tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1") }) }',
     ].join("\n")
     const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-tx.ts", good).filter((o) => o.ruleId === "db/transaction-leak")
-    expect(goodObs.filter((o) => !o.safe)).toEqual([])
-    expect(goodObs.filter((o) => o.safe).length).toBe(1)
+    const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
+    expect(safeBatch.findings).toEqual([])
+    expect(safeBatch.proved).toHaveLength(1)
   })
 
   test("emitTxTry models sequential throw points without forcing txOpen before tx-open", () => {
@@ -102,8 +109,9 @@ describe("Database & Workflows framework plugin", () => {
     const obs = extractDbObligationsFromCodeFile(ts, undefined, "try-begin.ts", code).filter((o) => o.ruleId === "db/transaction-leak")
     expect(obs.length).toBeGreaterThanOrEqual(1)
     const dfy = buildDbBatchModule("TrySeqCheck", obs)
-    expect(dfy).toContain("throwAt_b0: nat")
-    expect(dfy).not.toMatch(/if b0 \{\s*txOpen := true;/)
+    expect(dfy).toContain("StepPool(pool, BeginTx(0))")
+    expect(dfy).toContain("StepPool(pool, QueryClient(0))")
+    expect(dfy).toContain("pool.checkedOut[0].InTx?")
   })
 
   test("rule 2: db/toctou-double-spend flags bare $transaction and allows Serializable / atomic WHERE / FOR UPDATE", async () => {
@@ -116,8 +124,8 @@ describe("Database & Workflows framework plugin", () => {
       "}",
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-spend.ts", bad).filter((o) => o.ruleId === "db/toctou-double-spend")
-    expect(badObs.filter((o) => !o.safe).length).toBe(1)
-    expect(badObs[0]?.counterexample).toBeUndefined()
+    expect(badObs[0]?.toctouFacts).toBeDefined()
+    expect(badObs[0]).not.toHaveProperty("safe")
 
     const bareTx = [
       'import type { PrismaClient } from "@prisma/client"',
@@ -131,7 +139,7 @@ describe("Database & Workflows framework plugin", () => {
     ].join("\n")
     const bareTxObs = extractDbObligationsFromCodeFile(ts, undefined, "bare-tx-spend.ts", bareTx).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(bareTxObs.length).toBe(1)
-    expect(bareTxObs[0]?.safe).toBe(false)
+    expect(bareTxObs[0]?.guardMode).toBe("Unguarded")
     expect(bareTxObs[0]?.guardMode).toBe("Unguarded")
 
     const serializableTx = [
@@ -146,7 +154,6 @@ describe("Database & Workflows framework plugin", () => {
     ].join("\n")
     const serObs = extractDbObligationsFromCodeFile(ts, undefined, "ser-tx-spend.ts", serializableTx).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(serObs.length).toBe(1)
-    expect(serObs[0]?.safe).toBe(true)
     expect(serObs[0]?.guardMode).toBe("SerializableTx")
 
     const out = await dbFrameworkPlugin.verify({
@@ -166,7 +173,7 @@ describe("Database & Workflows framework plugin", () => {
     expect(bareFinding?.counterexample).not.toContain("Initial balance 100")
     expect(bareFinding?.counterexample).not.toContain("A=70")
 
-    const serClaim = out.proved.find((p) => p.subject === "db/toctou-double-spend")
+    const serClaim = out.proved.find((p) => p.ruleId === "db/toctou-double-spend")
     expect(serClaim).toBeDefined()
     expect(serClaim?.level).toBe("smt-proved")
     expect(serClaim?.detail).toContain("unsat")
@@ -180,8 +187,9 @@ describe("Database & Workflows framework plugin", () => {
       "}",
     ].join("\n")
     const atomicObs = extractDbObligationsFromCodeFile(ts, undefined, "good-atomic.ts", goodAtomic).filter((o) => o.ruleId === "db/toctou-double-spend")
-    expect(atomicObs.filter((o) => !o.safe)).toEqual([])
-    expect(atomicObs.filter((o) => o.safe).length).toBe(1)
+    const atomicProof = await verifyDbObligationsWithBayleaf(atomicObs)
+    expect(atomicProof.findings).toEqual([])
+    expect(atomicProof.proved).toHaveLength(1)
   }, 45_000)
 
   test("regression: TOCTOU resolves const tx options, rejects comment/ReadCommitted spoofing, handles arbitrary fields and 1-hop helpers, avoids non-numeric false positives", async () => {
@@ -245,12 +253,12 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
 }`
 
     expect(extractDbObligationsFromCodeFile(ts, undefined, "non-toctou.ts", nonToctou).filter((o) => o.ruleId === "db/toctou-double-spend")).toEqual([])
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "comment-spoof.ts", commentSpoof)[0]?.safe).toBe(false)
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "read-committed.ts", readCommitted)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "comment-spoof.ts", commentSpoof)[0]?.guardMode).toBe("Unguarded")
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "read-committed.ts", readCommitted)[0]?.guardMode).toBe("Unguarded")
     expect(extractDbObligationsFromCodeFile(ts, undefined, "const-opts.ts", constOptsSafe)[0]?.guardMode).toBe("SerializableTx")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "sql-comment.ts", sqlCommentSpoof)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "sql-comment.ts", sqlCommentSpoof)[0]?.guardMode).toBe("Unguarded")
     expect(extractDbObligationsFromCodeFile(ts, undefined, "points.ts", pointsBug)[0]?.subject).toBe("points")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "helper.ts", helperBug)[0]?.safe).toBe(false)
+    expect(extractDbObligationsFromCodeFile(ts, undefined, "helper.ts", helperBug)[0]?.guardMode).toBe("Unguarded")
 
     const out = await dbFrameworkPlugin.verify({
       codeFiles: [
@@ -267,10 +275,10 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
       timeoutMs: 15_000,
     })
     expect(out.findings.filter((f) => f.code === "db/toctou-double-spend" && f.level === "smt-proved").length).toBe(5)
-    expect(out.proved.filter((p) => p.subject === "db/toctou-double-spend" && p.level === "smt-proved").length).toBe(1)
+    expect(out.proved.filter((p) => p.ruleId === "db/toctou-double-spend" && p.level === "smt-proved").length).toBe(1)
   }, 45_000)
 
-  test("rule 3: db/webhook-non-idempotent flags unguarded mutation and accepts processedEvent / ON CONFLICT", () => {
+  test("rule 3: db/webhook-non-idempotent flags unguarded mutation and accepts processedEvent / ON CONFLICT", async () => {
     const bad = [
       'import type Stripe from "stripe"',
       'import type { PrismaClient } from "@prisma/client"',
@@ -280,7 +288,8 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
       "}",
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-hook.ts", bad).filter((o) => o.ruleId === "db/webhook-non-idempotent")
-    expect(badObs.filter((o) => !o.safe).length).toBe(1)
+    const badBatch = await verifyDbObligationsWithBayleaf(badObs)
+    expect(badBatch.findings).toEqual([expect.objectContaining({ severity: "error", level: "smt-proved" })])
 
     const good = [
       'import type Stripe from "stripe"',
@@ -299,12 +308,11 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
       "}",
     ].join("\n")
     const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-hook.ts", good).filter((o) => o.ruleId === "db/webhook-non-idempotent")
-    expect(goodObs.filter((o) => !o.safe)).toEqual([])
-    expect(goodObs.filter((o) => o.safe).length).toBe(2)
-    expect(goodObs.every((o) => o.webhookCfg !== undefined && !o.webhookCfg.overBudget)).toBe(true)
-    const hookDfy = buildDbBatchModule("WebhookCfgCheck", goodObs)
-    expect(hookDfy).toContain("seenHit := ev in seen;")
-    expect(hookDfy).toContain("if redeliver {")
+    const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
+    expect(safeBatch.findings).toEqual([])
+    expect(safeBatch.proved).toHaveLength(2)
+    expect(goodObs.every((o) => o.webhookModel?.paths.some((path) => path.events.some((event) => event.operation === "effect")))).toBe(true)
+    expect(goodObs[0]?.webhookModel?.paths.some((path) => path.events.some((event) => event.operation === "unique-create"))).toBe(true)
   })
 
   test("regression (P1-1, P2-3): unrelated/ungated ON CONFLICT, comment bypass message, and seen === null polarity", async () => {
@@ -333,10 +341,10 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
     const hookFindings = out.findings.filter((f) => f.code === "db/webhook-non-idempotent")
     expect(hookFindings.length).toBe(3)
     expect(hookFindings.every((f) => !f.message.includes("checks or records an idempotency/event ID"))).toBe(true)
-    expect(out.proved.filter((p) => p.subject === "db/webhook-non-idempotent").length).toBe(1)
+    expect(out.proved.filter((p) => p.ruleId === "db/webhook-non-idempotent").length).toBe(1)
   }, 45_000)
 
-  test("rule 4: db/lock-unreleased flags missing finally release and accepts release in finally", () => {
+  test("rule 4: db/lock-unreleased flags missing finally release and accepts release in finally", async () => {
     const bad = [
       'import type { Redis } from "ioredis"',
       "async function work(redis: Redis, fn: () => Promise<void>) {",
@@ -347,7 +355,8 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
       "}",
     ].join("\n")
     const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-lock.ts", bad).filter((o) => o.ruleId === "db/lock-unreleased")
-    expect(badObs.filter((o) => !o.safe).length).toBe(1)
+    const badBatch = await verifyDbObligationsWithBayleaf(badObs)
+    expect(badBatch.findings).toEqual([expect.objectContaining({ severity: "error", level: "smt-proved" })])
 
     const good = [
       'import type { Redis } from "ioredis"',
@@ -361,8 +370,9 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
       "}",
     ].join("\n")
     const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-lock.ts", good).filter((o) => o.ruleId === "db/lock-unreleased")
-    expect(goodObs.filter((o) => !o.safe)).toEqual([])
-    expect(goodObs.filter((o) => o.safe).length).toBe(1)
+    const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
+    expect(safeBatch.findings).toEqual([])
+    expect(safeBatch.proved).toHaveLength(1)
   })
 
   test("plugin verifies examples/db/* in one batched Bayleaf call covering all 4 rules with clean counterexamples", async () => {
@@ -415,6 +425,131 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
     expect(out.findings).toEqual([])
     expect(out.proved.length).toBeGreaterThanOrEqual(4)
     expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
+  }, 45_000)
+
+  test("regression (R4 P0-1, P0-5, P1-4): TOCTOU SMT2 mutation flips, static ON CONFLICT rejected, try/finally preserves side effects", async () => {
+    const safeFacts: ToctouFacts = {
+      readField: "balance",
+      checkOp: "<",
+      checkRhs: { kind: "literal", value: 50 },
+      writeOp: "sub",
+      writeOperand: { kind: "literal", value: 50 },
+      whereGuard: { op: ">=", rhsKind: "literal", rhsValue: 50 },
+      hasRowLockSqlLiteral: false,
+      hasSerializableTx: false,
+      hasOptimisticVersionWhere: false,
+    }
+    const weakGuardFacts: ToctouFacts = { ...safeFacts, whereGuard: { op: ">=", rhsKind: "literal", rhsValue: 49 } }
+    const zeroGuardFacts: ToctouFacts = { ...safeFacts, whereGuard: { op: ">=", rhsKind: "literal", rhsValue: 0 } }
+    const lockedFacts: ToctouFacts = {
+      readField: "balance",
+      checkOp: "<",
+      checkRhs: { kind: "param", name: "amount" },
+      writeOp: "sub",
+      writeOperand: { kind: "param", name: "amount" },
+      hasRowLockSqlLiteral: true,
+      hasSerializableTx: false,
+      hasOptimisticVersionWhere: false,
+    }
+    const unboundPlaceholderFacts: ToctouFacts = { ...lockedFacts, writeOperand: { kind: "param", name: "$1", key: "sql:$1" } }
+    const invertedCheckFacts: ToctouFacts = { ...lockedFacts, checkNegated: false }
+    const unlockedFacts: ToctouFacts = { ...lockedFacts, hasRowLockSqlLiteral: false }
+    const addSafeFacts: ToctouFacts = {
+      readField: "seatsUsed",
+      checkOp: ">=",
+      checkRhs: { kind: "literal", value: 10 },
+      writeOp: "add",
+      writeOperand: { kind: "literal", value: 1 },
+      hasRowLockSqlLiteral: false,
+      hasSerializableTx: true,
+      hasOptimisticVersionWhere: false,
+    }
+    const addUnsafeFacts: ToctouFacts = { ...addSafeFacts, hasSerializableTx: false }
+
+    expect(buildToctouSmt2(safeFacts)).toContain("(assert (= guardRhsB 50))")
+    expect(buildToctouSmt2(weakGuardFacts)).toContain("(assert (= guardRhsB 49))")
+    expect(buildToctouSmt2(zeroGuardFacts)).toContain("(assert (= guardRhsB 0))")
+    expect(buildToctouSmt2(lockedFacts)).toContain("(assert (= hasRowLock 1))")
+    expect(buildToctouSmt2(unlockedFacts)).toContain("(assert (= hasRowLock 0))")
+
+    const [rSafe, rWeak, rZero, rLocked, rUnbound, rInverted, rUnlocked, rAddSafe, rAddUnsafe] = await Promise.all([
+      runZ3Smt2(buildToctouSmt2(safeFacts), { logic: "QF_LIA", ruleId: "test/toctou-safe" }),
+      runZ3Smt2(buildToctouSmt2(weakGuardFacts), { logic: "QF_LIA", ruleId: "test/toctou-weak" }),
+      runZ3Smt2(buildToctouSmt2(zeroGuardFacts), { logic: "QF_LIA", ruleId: "test/toctou-zero" }),
+      runZ3Smt2(buildToctouSmt2(lockedFacts), { logic: "QF_LIA", ruleId: "test/toctou-locked" }),
+      runZ3Smt2(buildToctouSmt2(unboundPlaceholderFacts), { logic: "QF_LIA", ruleId: "test/toctou-unbound" }),
+      runZ3Smt2(buildToctouSmt2(invertedCheckFacts), { logic: "QF_LIA", ruleId: "test/toctou-inverted" }),
+      runZ3Smt2(buildToctouSmt2(unlockedFacts), { logic: "QF_LIA", ruleId: "test/toctou-unlocked" }),
+      runZ3Smt2(buildToctouSmt2(addSafeFacts), { logic: "QF_LIA", ruleId: "test/toctou-add-safe" }),
+      runZ3Smt2(buildToctouSmt2(addUnsafeFacts), { logic: "QF_LIA", ruleId: "test/toctou-add-unsafe" }),
+    ])
+    expect(rSafe.status).toBe("unsat")
+    expect(rWeak.status).toBe("sat")
+    expect(rZero.status).toBe("sat")
+    expect(rLocked.status).toBe("unsat")
+    expect(rUnbound.status).toBe("sat")
+    expect(rInverted.status).toBe("sat")
+    expect(rUnlocked.status).toBe("sat")
+    expect(rAddSafe.status).toBe("unsat")
+    expect(rAddUnsafe.status).toBe("sat")
+
+    const missingFacts = await verifyDbObligationsWithBayleaf([{ ruleId: "db/toctou-double-spend", file: "syn.ts", line: 1, subject: "balance", guardMode: "AtomicConditional" }])
+    expect(missingFacts.proved).toEqual([])
+    expect(missingFacts.findings[0]?.severity).toBe("inconclusive")
+    expect(missingFacts.findings[0]?.level).toBe("unverified")
+
+    const webhookCode = `import type { Pool } from "pg"
+export async function handleStripeWebhookStatic(pool: Pool, event: { id: string }) {
+  const res = await pool.query("INSERT INTO processed_events (msg) VALUES ('static') ON CONFLICT DO NOTHING")
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookStaticArg(pool: Pool, event: { id: string }) {
+  const res = await pool.query("INSERT INTO processed_events (id) VALUES ($1) ON CONFLICT DO NOTHING", ["static"])
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookUnusedArg(pool: Pool, event: { id: string }) {
+  const res = await pool.query("INSERT INTO processed_events (msg) VALUES ('static') ON CONFLICT DO NOTHING", [event.id])
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookLiteralVar(pool: Pool, event: { id: string }) {
+  const eventId = "static"
+  const res = await pool.query("INSERT INTO processed_events (id) VALUES ($1) ON CONFLICT DO NOTHING", [eventId])
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookTemplateStatic(pool: Pool, event: { id: string }) {
+  const res = await pool.query(\`INSERT INTO processed_events (id) VALUES (\${"static"}) ON CONFLICT DO NOTHING\`)
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookTemplateSafe(pool: Pool, event: { id: string }) {
+  const res = await pool.query(\`INSERT INTO processed_events (id) VALUES (\${event.id}) ON CONFLICT DO NOTHING\`)
+  if (res.rowCount === 0) return
+  await pool.query("UPDATE accounts SET balance = balance + 100")
+}
+export async function handleWebhookTryFinally(pool: Pool, event: { id: string }) {
+  try {
+    return
+  } finally {
+    await pool.query("UPDATE accounts SET balance = balance + 100")
+  }
+}`
+    const hookObs = extractDbObligationsFromCodeFile(ts, undefined, "r4-hooks.ts", webhookCode).filter((o) => o.ruleId === "db/webhook-non-idempotent")
+    const finallyModel = hookObs.find((o) => o.subject === "handleWebhookTryFinally")?.webhookModel
+    expect(finallyModel?.paths.some((path) => path.events.some((event) => event.operation === "effect"))).toBe(true)
+
+    const out = await dbFrameworkPlugin.verify({
+      codeFiles: [{ path: "r4-hooks.ts", code: webhookCode }],
+      tsxFiles: [],
+      allProjectPaths: ["r4-hooks.ts"],
+      timeoutMs: 15_000,
+    })
+    const hookFindings = out.findings.filter((f) => f.code === "db/webhook-non-idempotent")
+    expect(hookFindings.length).toBe(6)
+    expect(out.proved.filter((p) => p.ruleId === "db/webhook-non-idempotent").length).toBe(1)
   }, 45_000)
 
   const nativeBayleaf = findBayleafBinary()

@@ -34,6 +34,8 @@ const dispatch = async (cli: ParsedCli, signal: AbortSignal): Promise<number> =>
       return (await import("./commands-verify")).runCheckCommand(cli, signal)
     case "prove":
       return (await import("./commands-verify")).runProveCommand(cli, signal)
+    case "contracts":
+      return (await import("./contracts-cmd")).runContractsCommand(cli, signal)
     case "guard":
       return (await import("./guard-cmd")).runGuardCommand(cli)
     case "fuzz":

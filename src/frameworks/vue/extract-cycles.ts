@@ -1,6 +1,6 @@
 // Cycle-detection and computed-purity helpers for Vue 3 reactivity extraction.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import type { AsyncBoundaryBranchSpec, PurityBranchSpec, ReactiveEdge } from "../../verify/symbolic-reactive"
+import { type AsyncBoundaryBranchSpec, type AsyncBoundaryOp, type AsyncRaceStep, type PurityBranchSpec, type PurityOp, type ReactiveEdge } from "../../verify/symbolic-reactive"
 import type { VueObligation } from "./extract"
 
 export interface VueDestructureStep {
@@ -11,7 +11,14 @@ export interface VueDestructureStep {
 export type VueSymbolicMeta =
   | { readonly kind: "destructure"; readonly steps: readonly VueDestructureStep[] }
   | { readonly kind: "cycle"; readonly nodes: readonly string[]; readonly edges: readonly ReactiveEdge[]; readonly guards: readonly string[] }
-  | { readonly kind: "async-race"; readonly awaitCount: number; readonly hasCleanup: boolean; readonly hasAbortCheck: boolean; readonly hasEpochCheck: boolean }
+  | {
+      readonly kind: "async-race"
+      readonly awaitCount: number
+      readonly hasCleanup: boolean
+      readonly hasAbortCheck: boolean
+      readonly hasEpochCheck: boolean
+      readonly steps?: readonly AsyncRaceStep[]
+    }
   | { readonly kind: "async-boundary"; readonly branches: readonly AsyncBoundaryBranchSpec[] }
   | { readonly kind: "purity"; readonly branches: readonly PurityBranchSpec[] }
 
@@ -51,14 +58,6 @@ export const isInsideReactiveCallback = (
     cur = cur.parent
   }
   return false
-}
-
-export interface WatcherRec {
-  readonly line: number
-  readonly subject: string
-  readonly reads: Set<string>
-  readonly writes: Set<string>
-  readonly guarded: Set<string>
 }
 
 const propAssignFnBody = (ts: TsModule, prop: PropLike, isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration): TsNode | undefined => {
@@ -102,64 +101,16 @@ export const findVueComputedGetter = (
   return ts.isObjectLiteralExpression(inner) ? findObjGetter(ts, sf, inner, isFn) : undefined
 }
 
-const sharesEdge = (a: WatcherRec, b: WatcherRec): boolean => [...a.writes].some((w) => b.reads.has(w))
-const neighborsOf = (ws: readonly WatcherRec[], i: number): number[] => ws.flatMap((w, j) => (sharesEdge(ws[i]!, w) ? [j] : []))
-
-const inCycle = (ws: readonly WatcherRec[], start: number): boolean => {
-  const seen = new Set<number>()
-  const stack = neighborsOf(ws, start)
-  while (stack.length > 0) {
-    const cur = stack.pop()!
-    if (cur === start) return true
-    if (seen.has(cur)) continue
-    seen.add(cur)
-    stack.push(...neighborsOf(ws, cur))
+const branchSpec = (label: string, ws: readonly { readonly target: string; readonly node: TsNode }[]): PurityBranchSpec => {
+  const ops: PurityOp[] = [{ kind: "read" }, ...ws.map((w): PurityOp => ({ kind: "write", target: w.target }))]
+  return {
+    label,
+    reads: 1,
+    writes: ws.length,
+    ...(ws[0] !== undefined ? { writeTarget: ws[0].target } : {}),
+    ops,
   }
-  return false
 }
-
-const buildCycleGraph = (ws: readonly WatcherRec[]): { readonly nodes: string[]; readonly edges: ReactiveEdge[]; readonly guards: string[] } => {
-  const nodes = [...new Set(ws.flatMap((w) => [...w.reads, ...w.writes]))]
-  const edges: ReactiveEdge[] = []
-  const guards: string[] = []
-  for (const w of ws) {
-    for (const r of w.reads) {
-      for (const wr of w.writes) {
-        const guarded = w.guarded.has(wr)
-        edges.push({ from: r, to: wr, guarded })
-        if (guarded) guards.push(wr)
-      }
-    }
-  }
-  return { nodes, edges, guards }
-}
-
-const pushCycleOb = (obs: VueObligation[], file: string, w: WatcherRec, allWs: readonly WatcherRec[]): void => {
-  const unguarded = [...w.writes].filter((v) => !w.guarded.has(v))
-  const safe = unguarded.length === 0
-  const msg = safe
-    ? `Cyclic watcher "${w.subject}" guards reactive write(s) with a converging condition.`
-    : `Cyclic watcher "${w.subject}" mutates tracked state "${unguarded.join(", ")}" without a converging guard.`
-  const ce = safe ? undefined : `Each update writes "${unguarded[0]}" unconditionally, re-triggering the watcher in a loop with no exit condition.`
-  const graph = buildCycleGraph(allWs)
-  obs.push({
-    ruleId: "vue/watch-cycle-divergence",
-    file,
-    line: w.line,
-    subject: w.subject,
-    safe,
-    message: msg,
-    ...(ce !== undefined ? { counterexample: ce } : {}),
-    symbolic: { kind: "cycle", ...graph },
-  })
-}
-
-const branchSpec = (label: string, ws: readonly { readonly target: string; readonly node: TsNode }[]): PurityBranchSpec => ({
-  label,
-  reads: 1,
-  writes: ws.length,
-  ...(ws[0] !== undefined ? { writeTarget: ws[0].target } : {}),
-})
 
 const collectSwitchBranches = (
   ts: TsModule,
@@ -197,7 +148,11 @@ const collectGetterBranches = (
     if (ts.isIfStatement(n)) {
       const label = n.expression.getText(sf).trim() || "if"
       out.push(branchSpec(label, collectWrites(n.thenStatement)))
-      out.push(n.elseStatement !== undefined ? branchSpec(`else (${label})`, collectWrites(n.elseStatement)) : { label: `fallthrough (${label})`, reads: 1, writes: 0 })
+      out.push(
+        n.elseStatement !== undefined
+          ? branchSpec(`else (${label})`, collectWrites(n.elseStatement))
+          : { label: `fallthrough (${label})`, reads: 1, writes: 0, ops: [{ kind: "read" }] }
+      )
       return
     }
     if (ts.isSwitchStatement(n)) {
@@ -251,13 +206,13 @@ export const collectVueAsyncBranches = (
   sf: TsSourceFile,
   body: TsNode,
   label: string,
-  countPrePostReads: (n: TsNode, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postHook: boolean }
+  countPrePostReads: (n: TsNode, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postHook: boolean; readonly ops: readonly AsyncBoundaryOp[] }
 ): readonly AsyncBoundaryBranchSpec[] => {
   const out: AsyncBoundaryBranchSpec[] = []
   let seenAwait = false
   const pushNode = (lbl: string, node: TsNode, after: boolean): void => {
     const r = countPrePostReads(node, after)
-    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: false, ...(r.postHook ? { postAwaitHook: true } : {}) })
+    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: false, ...(r.postHook ? { postAwaitHook: true } : {}), ops: r.ops })
   }
   const stmts: readonly TsNode[] = ts.isBlock(body) ? body.statements : [body]
   for (const st of stmts) {
@@ -266,7 +221,8 @@ export const collectVueAsyncBranches = (
       const thAfter = seenAwait || hasAwaitInside(ts, st.thenStatement)
       pushNode(cond, st.thenStatement, seenAwait)
       if (st.elseStatement !== undefined) pushNode(`else (${cond})`, st.elseStatement, seenAwait)
-      else if (hasReturnInside(ts, st.thenStatement) && !thAfter) out.push({ label: `fallthrough (${cond})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false })
+      else if (hasReturnInside(ts, st.thenStatement) && !thAfter)
+        out.push({ label: `fallthrough (${cond})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false, ops: [] })
       if (thAfter || (st.elseStatement !== undefined && hasAwaitInside(ts, st.elseStatement))) seenAwait = true
     } else if (ts.isTryStatement(st)) {
       pushNode("try", st.tryBlock, seenAwait)
@@ -299,55 +255,15 @@ export const inspectVueComputedCall = (
   const writes = collectWrites(getter)
   const branches = collectGetterBranches(ts, sf, getter, collectWrites)
   const symbolic: VueSymbolicMeta = { kind: "purity", branches }
-  if (writes.length === 0) return pushOb("vue/computed-impure-write", call, "computed", true, "computed() getter performs zero reactive writes.", undefined, symbolic)
+  const firstWrite = writes[0]
+  if (firstWrite === undefined) return pushOb("vue/computed-impure-write", call, "computed", true, "computed() getter performs zero reactive writes.", undefined, symbolic)
   pushOb(
     "vue/computed-impure-write",
-    writes[0]!.node,
-    writes[0]!.target,
+    firstWrite.node,
+    firstWrite.target,
     false,
-    `computed() getter mutates reactive state "${writes[0]!.target}". Move side effects to watch/event handlers.`,
-    `Evaluating this computed getter writes "${writes[0]!.target}" (${writes.length} mutation(s)), triggering reactive side effects during read.`,
+    `computed() getter mutates reactive state "${firstWrite.target}". Move side effects to watch/event handlers.`,
+    `Evaluating this computed getter writes "${firstWrite.target}" (${writes.length} mutation(s)), triggering reactive side effects during read.`,
     symbolic
   )
-}
-
-/** Detect cyclic watcher dependency SCCs and record convergence obligations. */
-export const checkVueWatcherCycles = (watchers: readonly WatcherRec[], obs: VueObligation[], file: string): void => {
-  const cyclic = watchers.filter((_, i) => inCycle(watchers, i))
-  cyclic.forEach((w) => pushCycleOb(obs, file, w, watchers))
-  const first = watchers[0]
-  if (cyclic.length === 0 && first !== undefined) {
-    obs.push({
-      ruleId: "vue/watch-cycle-divergence",
-      file,
-      line: first.line,
-      subject: first.subject,
-      safe: true,
-      message: "Watcher dependency graph is acyclic.",
-      symbolic: { kind: "cycle", ...buildCycleGraph(watchers) },
-    })
-  }
-}
-
-type AccessPred = (ts: TsModule, n: TsNode) => n is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression
-type UnaryNode = import("typescript").PrefixUnaryExpression | import("typescript").PostfixUnaryExpression
-type UnaryPred = (ts: TsModule, n: TsNode) => n is UnaryNode
-
-/** Return true when an identifier is the root target of a plain `=` write or mutating method call, not a read. */
-export const isVueWriteTargetIdent = (
-  ts: TsModule,
-  n: TsNode,
-  isAccess: AccessPred,
-  isUnary: UnaryPred,
-  isStep: (ts: TsModule, n: UnaryNode) => boolean,
-  mutMethods: ReadonlySet<string>
-): boolean => {
-  if (!ts.isIdentifier(n)) return false
-  let cur: TsNode = n
-  while (cur.parent !== undefined && isAccess(ts, cur.parent) && cur.parent.expression === cur) cur = cur.parent
-  const p = cur.parent
-  if (p === undefined) return false
-  if (ts.isBinaryExpression(p) && p.left === cur && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) return true
-  if (isUnary(ts, p) && p.operand === cur && isStep(ts, p)) return false
-  return ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && p.expression.expression === cur && mutMethods.has(p.expression.name.text)
 }

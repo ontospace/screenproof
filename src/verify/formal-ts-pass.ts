@@ -4,24 +4,15 @@ import { resolve } from "node:path"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { SharedAstCache, TsSourceFile } from "./ast-utils"
-import { runAutoProofs } from "./auto-proof/index"
+import { AUTO_PROOF_RULE_IDS, runAutoProofs } from "./auto-proof/index"
 import type { VcCache } from "./cache"
 import { hasJsdocContractCue, verifyJsdocContracts } from "./jsdoc-contracts"
 import { hasContractDirective } from "./ts-dafny/contracts"
 import { checkContractMutations, verifyTsFilesWithBayleaf } from "./ts-dafny/index"
 import { scrubDafnyTempPaths } from "./ts-dafny/verify-helpers"
 
-const SEV_MAP: Readonly<Record<string, "error" | "warning" | "inconclusive">> = {
-  warn: "warning",
-  warning: "warning",
-  info: "warning",
-  inconclusive: "inconclusive",
-}
-export const mapSeverity = (sev: "error" | "warn" | "warning" | "info" | "inconclusive" | undefined): "error" | "warning" | "inconclusive" =>
-  (sev !== undefined ? SEV_MAP[sev] : undefined) ?? "error"
-
-export const shouldIncludeFile = (rel: string, onlyFiles: ReadonlySet<string> | undefined): boolean => onlyFiles === undefined || onlyFiles.has(rel)
-export const stripLoc = (loc: string): string => loc.replace(/:\d+(?::\d+)?$/, "")
+import { mapSeverity, shouldIncludeFile, stripLoc } from "../kernel/location"
+export { mapSeverity, shouldIncludeFile, stripLoc } from "../kernel/location"
 
 export interface FormalTsPassInput {
   readonly project: ProjectSnapshot
@@ -29,6 +20,7 @@ export interface FormalTsPassInput {
   readonly astCache: SharedAstCache
   readonly getAst: (path: string, code: string) => TsSourceFile
   readonly onlyFiles?: ReadonlySet<string>
+  readonly enabledRuleIds?: ReadonlySet<string>
   readonly skipSmt?: boolean
   readonly skipProve?: boolean
   readonly timeoutMs?: number
@@ -44,10 +36,12 @@ export interface FormalTsPassInput {
 
 /** Run JSDoc `@screenproof-*`, native `//@` TS-to-Dafny contracts, and zero-annotation auto-proofs. */
 export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput): Promise<void> => {
-  const { project, codeFiles, astCache, getAst, onlyFiles, findings, proved, trustBoundary, coveredRuleIds } = input
+  const { project, codeFiles, astCache, getAst, onlyFiles, enabledRuleIds, findings, proved, trustBoundary, coveredRuleIds } = input
   if (codeFiles.length === 0) return
+  const jsdocEnabled = enabledRuleIds === undefined || [...enabledRuleIds].some((id) => id.startsWith("core/jsdoc-"))
+  const nativeContractsEnabled = enabledRuleIds === undefined || [...enabledRuleIds].some((id) => id.startsWith("ts/contract-") || id === "ts/trust-boundary")
 
-  if (codeFiles.some((f) => hasJsdocContractCue(f.code))) {
+  if (jsdocEnabled && codeFiles.some((f) => hasJsdocContractCue(f.code))) {
     const jsdocReport = await verifyJsdocContracts(
       codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
       {
@@ -72,9 +66,10 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
     }
     proved.push(...jsdocReport.proved)
     trustBoundary.push(...jsdocReport.trustBoundary)
+    for (const id of jsdocReport.coveredRuleIds) coveredRuleIds.add(id)
   }
 
-  if (input.skipProve !== true) {
+  if (nativeContractsEnabled && input.skipProve !== true) {
     const contractFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && hasContractDirective(f.code))
     if (contractFiles.length > 0) {
       const fileMap = new Map(codeFiles.map((f) => [f.path, f.code]))
@@ -154,7 +149,7 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
             location: `${f.filePath}:${f.line}`,
             column: f.column,
             message: scrubDafnyTempPaths(f.message),
-            ...(f.ruleId === "ts/contract-violation" && f.counterexample !== undefined ? { level: "smt-proved" as const } : {}),
+            ...(f.ruleId === "ts/contract-violation" && f.level !== undefined ? { level: f.level } : {}),
             ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
           })
           coveredRuleIds.add(f.ruleId)
@@ -172,9 +167,10 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
           coveredRuleIds.add("ts/contract-violation")
           proved.push({
             subject: res.filePath,
+            ruleId: "ts/contract-violation",
             property: "Native //@ contract verification",
             level: "smt-proved",
-            detail: res.receipt?.engine === "smt" ? "Verified via Z3 QF_FP." : `Verified ${res.verifiedCount} member(s) via Bayleaf.`,
+            detail: res.receipt?.engine === "smt" ? "Verified via Z3 QF_FP." : `Verified ${res.verifiedCount} member(s) via the verifier.`,
           })
         }
         for (const tb of res.trustBoundary) {
@@ -184,8 +180,10 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
     }
   }
 
+  if (enabledRuleIds !== undefined && AUTO_PROOF_RULE_IDS.every((id) => !enabledRuleIds.has(id))) return
   const autoRes = await runAutoProofs(codeFiles, {
     astCache,
+    ...(enabledRuleIds !== undefined ? { enabledRuleIds } : {}),
     skipSmt: input.skipSmt === true,
     ...(input.timeoutMs !== undefined ? { smtTimeoutMs: input.timeoutMs } : {}),
     ...(onlyFiles !== undefined ? { onlyFiles } : {}),

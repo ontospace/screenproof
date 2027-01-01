@@ -64,6 +64,7 @@ export const runFormalMachineAndLensPasses = async (ctx: FormalMachinePassContex
           code: "prove/refuted",
           location: path,
           message: cleanMsg,
+          level: res.level,
           ...(res.counterexample !== undefined ? { counterexample: res.counterexample } : {}),
         })
       } else {
@@ -73,6 +74,7 @@ export const runFormalMachineAndLensPasses = async (ctx: FormalMachinePassContex
           code: "prove/inconclusive",
           location: path,
           message: `UI machine proof unavailable or inconclusive: ${reason}`,
+          level: "unverified",
         })
         trustBoundary.push({
           surface: `machine:${path}`,

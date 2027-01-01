@@ -1,21 +1,14 @@
+import { decideReactiveObligation } from "../../verify/symbolic-reactive-analysis"
 // Batches SolidJS reactive obligations into one Bayleaf call with symbolic reactive-graph, cleanup, and purity methods.
 import type { ProofLevel, ReceiptClaim, ReceiptFinding } from "../../receipt"
 import type { BayleafMemberOutcome } from "../../verify/bayleaf"
 import type { ComposeKernelResult } from "../../verify/kernel-compose"
-import {
-  emitAsyncBoundaryMethod,
-  emitCleanupBalanceMethod,
-  emitPurityCfgMethod,
-  emitReactiveCycleMethod,
-  formatReactiveCounterexample,
-  type ReactiveCeContext,
-  type ReactiveEdge,
-} from "../../verify/symbolic-reactive"
+import { formatReactiveCounterexample, type ReactiveCeContext } from "../../verify/symbolic-reactive"
 import { pickFrameworkCounterexample } from "../ce-clean"
 import { findBayleafMember, optCounterexample, runFrameworkKernel, type FrameworkComposeOptions } from "../compose-helpers"
 import type { SolidObligation, SolidRuleId } from "./extract"
 
-export type SolidComposeOptions = FrameworkComposeOptions
+export type SolidComposeOptions = FrameworkComposeOptions & { readonly skipSmt?: boolean }
 
 export interface SolidVerifiedObligation {
   readonly obligation: SolidObligation
@@ -24,6 +17,7 @@ export interface SolidVerifiedObligation {
   readonly status: "proved" | "refuted" | "unknown"
   readonly proofLevel: ProofLevel
   readonly counterexample?: string
+  readonly verifiedDetail?: string
 }
 
 export interface SolidBayleafReport {
@@ -48,12 +42,9 @@ const RULE_SEVERITY: Readonly<Record<SolidRuleId, ReceiptFinding["severity"]>> =
 
 const isSymbolicOb = (ob: SolidObligation): boolean => ob.kind !== "props-tracking"
 
-const emitPropsMethod = (name: string, ob: SolidObligation): string => {
-  const fallbackOps =
-    ob.detailKind === "tracked-access"
-      ? [{ access: "TrackedPropAccess", site: "ReactiveTracking" }]
-      : [{ access: ob.detailKind === "top-level-signal" ? "TopLevelSignalRead" : "DestructuredParam", site: "TopLevelBody" }]
-  const ops = ob.propsOps !== undefined && ob.propsOps.length > 0 ? ob.propsOps : fallbackOps
+const emitPropsMethod = (name: string, ob: SolidObligation): string | undefined => {
+  const ops = ob.propsOps
+  if (ops === undefined || ops.length === 0) return undefined
   const checks = ops.flatMap((op, i) => [
     `    var obs${i} := ReadPropSnapshot(PropUpdate(oldVal, newVal), ${op.access}, ${op.site});`,
     `    if obs${i} != newVal { allTracked := false; }`,
@@ -69,51 +60,9 @@ const emitPropsMethod = (name: string, ob: SolidObligation): string => {
   ].join("\n")
 }
 
-const cycleSpecOf = (name: string, ob: SolidObligation) => {
-  if (ob.detailKind === "direct-cycle") {
-    return { id: name, nodes: [ob.symbol], edges: [{ from: ob.symbol, to: ob.symbol, guarded: false }] as readonly ReactiveEdge[] }
-  }
-  if (ob.detailKind === "two-node-cycle") {
-    const peer = ob.partnerSymbol ?? `${ob.symbol}_peer`
-    return {
-      id: name,
-      nodes: [ob.symbol, peer],
-      edges: [
-        { from: ob.symbol, to: peer, guarded: false },
-        { from: peer, to: ob.symbol, guarded: false },
-      ] as readonly ReactiveEdge[],
-    }
-  }
-  const guarded = ob.hasGuard === true
-  const edges: readonly ReactiveEdge[] = guarded ? [{ from: ob.symbol, to: ob.symbol, guarded: true }] : [{ from: ob.symbol, to: `${ob.symbol}_out`, guarded: false }]
-  return { id: name, nodes: [ob.symbol], edges, guards: guarded ? [ob.symbol] : [] }
-}
-
-const emitSymbolicMember = (name: string, ob: SolidObligation): string => {
-  if (ob.kind === "effect-cycle") return emitReactiveCycleMethod(cycleSpecOf(name, ob))
-  if (ob.kind === "memo-purity") {
-    const branches = ob.branches ?? [{ label: "createMemo", reads: 1, writes: ob.ok ? 0 : 1 }]
-    return emitPurityCfgMethod({ id: name, subject: ob.symbol, branches })
-  }
-  if (ob.kind === "async-owner") {
-    return emitAsyncBoundaryMethod({
-      id: name,
-      subject: ob.symbol,
-      branches: ob.asyncBranches ?? [
-        { label: ob.symbol, preAwaitReads: ob.ok ? 1 : 0, postAwaitReads: ob.detailKind === "async-read" ? 1 : 0, postAwaitCleanup: ob.detailKind === "async-cleanup" },
-      ],
-    })
-  }
-  return emitCleanupBalanceMethod({
-    id: name,
-    resource: ob.symbol,
-    branches: ob.cleanupBranches ?? [{ label: ob.symbol, acquires: true, disposes: ob.ok }],
-  })
-}
-
-const emitMember = (ob: SolidObligation, index: number): { readonly lemmaName: string; readonly source: string } => {
+const emitMember = (ob: SolidObligation, index: number): { readonly lemmaName: string; readonly source: string | undefined } => {
   const lemmaName = `Check_${index}`
-  return { lemmaName, source: isSymbolicOb(ob) ? emitSymbolicMember(lemmaName, ob) : emitPropsMethod(lemmaName, ob) }
+  return { lemmaName, source: isSymbolicOb(ob) ? undefined : emitPropsMethod(lemmaName, ob) }
 }
 
 /** Build a single Dafny module batching all extracted SolidJS obligations against `SolidSignalsKernel`. */
@@ -121,7 +70,11 @@ export const buildSolidBatchModule = (
   obligations: readonly SolidObligation[]
 ): { readonly moduleName: string; readonly source: string; readonly lemmaNames: readonly string[] } => {
   const emitted = obligations.map((ob, i) => emitMember(ob, i))
-  const source = `module ${SOLID_MODULE} {\n  import opened SolidSignalsKernel\n\n${emitted.map((e) => e.source).join("\n\n")}\n}`
+  const body = emitted
+    .map((e) => e.source)
+    .filter((s): s is string => s !== undefined)
+    .join("\n\n")
+  const source = `module ${SOLID_MODULE} {\n  import opened SolidSignalsKernel\n\n${body}\n}`
   return { moduleName: SOLID_MODULE, source, lemmaNames: emitted.map((e) => e.lemmaName) }
 }
 
@@ -138,44 +91,41 @@ const ceContextFor = (ob: SolidObligation): ReactiveCeContext => {
   return { kind, subject: ob.symbol, ...(branchLabels !== undefined ? { branchLabels } : {}), fallback: ob.counterexample ?? ob.detail }
 }
 
-const classifyFallback = (ob: SolidObligation, hasMember: boolean): Pick<SolidVerifiedObligation, "status" | "proofLevel" | "counterexample"> => {
-  const fallback = ob.ok ? "proved" : "refuted"
-  return { status: hasMember ? fallback : "unknown", proofLevel: "static-ir-proved", ...optCounterexample(ob.counterexample) }
-}
-
-const classifyOutcome = (ob: SolidObligation, member: BayleafMemberOutcome | undefined): Pick<SolidVerifiedObligation, "status" | "proofLevel" | "counterexample"> => {
+const classifyOutcome = async (
+  ob: SolidObligation,
+  member: BayleafMemberOutcome | undefined,
+  opts: SolidComposeOptions
+): Promise<Pick<SolidVerifiedObligation, "status" | "proofLevel" | "counterexample" | "verifiedDetail">> => {
+  const cycle = await decideReactiveObligation(ob, ob.ruleId, opts)
+  if (cycle !== undefined) return { status: cycle.status, proofLevel: cycle.level, verifiedDetail: cycle.detail, ...optCounterexample(cycle.counterexample) }
   if (member?.outcome === "Correct") return { status: "proved", proofLevel: "smt-proved" }
   if (member?.outcome === "Errors") {
     const ce = isSymbolicOb(ob) ? formatReactiveCounterexample(member.counterexample, ceContextFor(ob)) : pickFrameworkCounterexample(member.counterexample, ob.counterexample)
     return { status: "refuted", proofLevel: "smt-proved", ...optCounterexample(ce) }
   }
-  return classifyFallback(ob, member !== undefined)
+  return { status: "unknown", proofLevel: "unverified" }
 }
 
 const toFinding = (v: SolidVerifiedObligation): ReceiptFinding => ({
-  severity: RULE_SEVERITY[v.obligation.ruleId],
+  severity: v.status === "unknown" ? "inconclusive" : RULE_SEVERITY[v.obligation.ruleId],
   code: v.obligation.ruleId,
   location: `${v.obligation.file}:${v.obligation.line}`,
-  message: v.obligation.detail,
+  message: v.verifiedDetail ?? v.obligation.detail,
   level: v.proofLevel,
   ...optCounterexample(v.counterexample),
 })
 
 const toClaim = (v: SolidVerifiedObligation): ReceiptClaim => ({
+  ruleId: v.obligation.ruleId,
   subject: SOLID_KERNEL_ID,
   property: `${v.obligation.ruleId} (${v.obligation.file}:${v.obligation.line} ${v.obligation.symbol})`,
   level: v.proofLevel,
-  detail:
-    v.proofLevel === "smt-proved"
-      ? `AST/CFG obligation verified by Bayleaf + Z3 against ${SOLID_KERNEL_ID} (${v.lemmaName}).`
-      : `AST obligation checked against ${SOLID_KERNEL_ID} (${v.lemmaName}).`,
+  detail: v.proofLevel === "smt-proved" ? `AST/CFG obligation verified by Bayleaf + Z3 against ${SOLID_KERNEL_ID} (${v.lemmaName}).` : v.obligation.detail,
 })
 
-const isReportableFinding = (v: SolidVerifiedObligation): boolean => !v.obligation.ok || v.status === "refuted"
-
 const buildReport = (verified: readonly SolidVerifiedObligation[], kernelResult?: ComposeKernelResult): SolidBayleafReport => {
-  const findings = verified.filter(isReportableFinding).map(toFinding)
-  const proved = verified.filter((v) => v.status === "proved" && v.obligation.ok).map(toClaim)
+  const findings = verified.filter((v) => v.status !== "proved").map(toFinding)
+  const proved = verified.filter((v) => v.status === "proved").map(toClaim)
   return { ok: findings.length === 0, kernelId: SOLID_KERNEL_ID, ...(kernelResult !== undefined ? { kernelResult } : {}), obligations: verified, findings, proved }
 }
 
@@ -183,11 +133,16 @@ const buildReport = (verified: readonly SolidVerifiedObligation[], kernelResult?
 export const verifySolidObligationsWithBayleaf = async (obligations: readonly SolidObligation[], opts: SolidComposeOptions = {}): Promise<SolidBayleafReport> => {
   if (obligations.length === 0) return buildReport([])
   const batch = buildSolidBatchModule(obligations)
-  const kernelResult = await runFrameworkKernel(SOLID_KERNEL_ID, batch.moduleName, batch.source, "screenproof/solid-kernel-batch", opts)
-  const verified: SolidVerifiedObligation[] = obligations.map((ob, i) => {
-    const lemmaName = batch.lemmaNames[i]!
-    const member = findBayleafMember(kernelResult.members, lemmaName, SOLID_MODULE)
-    return { obligation: ob, kernelId: SOLID_KERNEL_ID, lemmaName, ...classifyOutcome(ob, member) }
-  })
+  const kernelResult =
+    !opts.skipSmt && obligations.some((ob, i) => emitMember(ob, i).source !== undefined)
+      ? await runFrameworkKernel(SOLID_KERNEL_ID, batch.moduleName, batch.source, "solid/props-destructure-reactivity-loss", opts)
+      : undefined
+  const verified: SolidVerifiedObligation[] = await Promise.all(
+    obligations.map(async (ob, i) => {
+      const lemmaName = batch.lemmaNames[i] ?? `Check_${i}`
+      const member = findBayleafMember(kernelResult?.members ?? [], lemmaName, SOLID_MODULE)
+      return { obligation: ob, kernelId: SOLID_KERNEL_ID, lemmaName, ...(await classifyOutcome(ob, member, opts)) }
+    })
+  )
   return buildReport(verified, kernelResult)
 }

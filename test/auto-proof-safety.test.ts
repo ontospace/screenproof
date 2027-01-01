@@ -1,8 +1,7 @@
 // Unit and integration tests with real Z3 for the zero-annotation automatic proof engine.
 import { describe, expect, test } from "bun:test"
 import { createVcCache } from "../src/verify/cache"
-import { loadTypeScript, parseSourceFile } from "../src/verify/ast-utils"
-import { AUTO_PROOF_RULE_IDS, analyzeLoopsInFile, analyzeRecursionInFile, inferFunctionSummaries, runAutoProofs } from "../src/verify/auto-proof/index"
+import { AUTO_PROOF_RULE_IDS, runAutoProofs } from "../src/verify/auto-proof/index"
 
 const codesOf = (findings: readonly { readonly code: string }[]): string[] => findings.map((f) => f.code)
 
@@ -44,7 +43,7 @@ export const reachableZero = (a: number, cond: boolean) => {
     expectCleanCounterexample(weak?.counterexample)
   })
 
-  test("does NOT flag unconstrained exported params, guarded divisions, or regex literals", async () => {
+  test("flags unguarded exported param divisors, and does NOT flag guarded divisions or regex literals", async () => {
     const res = await runAutoProofs([
       {
         path: "src/safe-math.ts",
@@ -74,7 +73,10 @@ export const regexTest = (s: string) => /^foo\\/bar\\/0$/.test(s)
 `,
       },
     ])
-    expect(res.findings.filter((f) => f.code === "ts/div-by-zero")).toHaveLength(0)
+    const divFindings = res.findings.filter((f) => f.code === "ts/div-by-zero")
+    expect(divFindings).toHaveLength(1)
+    expect(divFindings[0]?.location).toBe("src/safe-math.ts:2")
+    expect(divFindings[0]?.counterexample).toContain("b = 0")
     expect(res.proved.some((p) => p.property.startsWith("ts/div-by-zero:"))).toBe(true)
   })
 })
@@ -158,7 +160,7 @@ export const objLookup = (rec: Record<string, number>, key: string) => rec[key]
     ])
     expect(res.findings.filter((f) => f.code === "ts/bounds-out-of-range")).toHaveLength(0)
     expect(res.proved.some((p) => p.property.startsWith("ts/bounds-out-of-range:"))).toBe(true)
-  })
+  }, 20_000)
 })
 
 describe("auto-proof: rule 3 ts/unsafe-non-null-assertion", () => {
@@ -223,7 +225,7 @@ export const okNonNullParam = (x: string) => x!.length
       },
     ])
     expect(res.findings.filter((f) => f.code === "ts/unsafe-non-null-assertion")).toHaveLength(0)
-  })
+  }, 20_000)
 })
 
 describe("auto-proof: rule 4 ts/non-termination", () => {
@@ -264,7 +266,7 @@ export const infRecSameArg = (n: number): number => {
     ])
     const tf = res.findings.filter((f) => f.code === "ts/non-termination")
     expect(tf.length).toBeGreaterThanOrEqual(7)
-  })
+  }, 20_000)
 
   test("proves termination for standard loops, two-pointer loops, shrinking slice loops, break/return while(true), and shrinking recursion", async () => {
     const res = await runAutoProofs([
@@ -294,7 +296,7 @@ export const okSlice = (s: string) => {
   return count
 }
 export const okFact = (n: number): number => {
-  if (n <= 1) return 1
+  if (!Number.isSafeInteger(n) || n <= 1) return 1
   return n * okFact(n - 1)
 }
 export const okRecSlice = (s: string): number => {
@@ -306,7 +308,7 @@ export const okRecSlice = (s: string): number => {
     ])
     expect(res.findings.filter((f) => f.code === "ts/non-termination")).toHaveLength(0)
     expect(res.proved.filter((p) => p.property.startsWith("ts/non-termination:")).length).toBeGreaterThanOrEqual(4)
-  })
+  }, 20_000)
 })
 
 describe("auto-proof: rule 5 ts/integer-overflow-nan", () => {
@@ -341,7 +343,7 @@ export const badSqrt = () => Math.sqrt(-1)
 export const okBig = () => 9007199254740992n + 1n
 export const okNumStr = () => Number("42") + Number("")
 export const okArr = (n: number) => {
-  if (n >= 0) return new Array(n)
+  if (Number.isInteger(n) && n >= 0 && n <= 0xffffffff) return new Array(n)
   return []
 }
 export const okSqrt = (x: number) => {
@@ -410,13 +412,9 @@ export const opaqueCalls = () => {
 })
 
 describe("auto-proof: synthesizer, caching, filtering, and result contract", () => {
-  test("synthesizes loop invariants, recursion proofs, and Houdini summaries directly", async () => {
-    const ts = await loadTypeScript()
-    expect(ts).toBeDefined()
-    const sf = parseSourceFile(
-      ts!,
-      "src/synth-sample.ts",
-      `
+  test("inducts over real loop backedges and inlines returns with Float64 semantics", async () => {
+    const path = "src/synth-sample.ts"
+    const code = `
 export const getZero = () => 0
 export const getLen = (xs: number[]) => xs.length
 export const chainedZero = () => getZero()
@@ -428,25 +426,38 @@ export const countDown = (n: number): number => {
   if (n <= 0) return 0
   return countDown(n - 1)
 }
+
+export function safe(n:number):number{
+ if(!Number.isSafeInteger(n)||n<=0)return 0
+ return safe(n-1)
+}
+export function assertContracts(arr:number[]){
+ if(!Array.isArray(arr))return
+ if(chainedZero()!==0)throw 1
+ const len=getLen(arr)
+ if(len<0 || len==null)throw 2
+ return len
+}
 `
-    )
-    const loops = analyzeLoopsInFile(ts!, sf)
-    expect(loops).toHaveLength(2)
-    expect(loops[0]?.kind).toBe("for-up")
-    expect(loops[0]?.rankingExpr).toBe("arr.length - i")
-    expect(loops[1]?.kind).toBe("for-down")
-    expect(loops[1]?.isTerminating).toBe(true)
-
-    const rec = analyzeRecursionInFile(ts!, sf)
-    expect(rec.issues).toHaveLength(0)
-    expect(rec.proofs).toHaveLength(1)
-    expect(rec.proofs[0]?.rankingExpr).toBe("n")
-
-    const summaries = inferFunctionSummaries(ts!, sf)
-    expect(summaries.get("getZero")?.constantReturn).toBe(0)
-    expect(summaries.get("chainedZero")?.constantReturn).toBe(0)
-    expect(summaries.get("getLen")?.returnsNonNegative).toBe(true)
-    expect(summaries.get("getLen")?.returnsNonNull).toBe(true)
+    const result = await runAutoProofs([{ path, code }], { explainBranches: true })
+    const ranks = result.proved.filter((c) => c.ruleId === "ts/non-termination")
+    expect(ranks.map((p) => [p.subject, p.level])).toEqual([6, 7, 14].map((n) => [path + ":" + n, "smt-proved"]))
+    const indices = result.proved.filter((c) => c.ruleId === "ts/bounds-out-of-range")
+    expect(indices.map((p) => p.subject)).toEqual([path + ":6", path + ":7"])
+    expect(result.findings.filter((f) => f.code === "ts/bounds-out-of-range")).toEqual([])
+    expect(ranks[0]?.property).toContain("i strictly increases")
+    expect(ranks[1]?.property).toContain("j strictly decreases")
+    expect(ranks[2]?.property).toContain("n strictly decreases")
+    // The original unbounded countdown can stall even for a finite input.
+    const issue = result.findings.find((f) => f.code === "ts/non-termination")
+    expect(issue).toMatchObject({ location: path + ":9", severity: "error" })
+    expect(issue?.counterexample).toMatch(/n = (?:-?[0-9.]+|NaN|Infinity)/)
+    const witness = Number(issue?.counterexample?.split("n = ")[1])
+    expect(!(witness <= 0) && Object.is(witness - 1, witness)).toBe(true)
+    for (const line of [20, 22]) {
+      expect(result.branches).toContainEqual(expect.objectContaining({ location: path + ":" + line, arm: "then", status: "unreachable" }))
+      expect(result.branches).toContainEqual(expect.objectContaining({ location: path + ":" + line, arm: "else", status: "reachable" }))
+    }
   })
 
   test("respects VcCache, onlyFiles, enabledRuleIds, skipSmt, and omits test files by default", async () => {

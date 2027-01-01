@@ -4,6 +4,30 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 
 ## Working in this repo
 
+### Formal verification comes first
+
+**Do the lowering.** This rule applies to every verifier, framework, plugin, adapter, and path that produces a claim or finding. A passing test, a solver call, or an existing shortcut in the codebase does not excuse an unsound result.
+
+1. **State the property.** Identify the inputs, assumptions, reachable behaviors, and violation condition. Trace one real input from source through the model and the engine to the public result.
+2. **Model the program.** Use the AST to locate candidates and lower expressions, bindings, and control flow. Resolve symbols and aliases. Preserve relevant branches, exits, side effects, mutation, and async ordering. Reuse the shared [TypeScript data flow](./src/verify/ts-dataflow/index.ts) where applicable. A matching name, a guard somewhere in the file, or a nearby cleanup call proves nothing about the path to a use.
+3. **Preserve runtime semantics.** Justify each abstraction. Before modeling JavaScript `number` as mathematical integers, establish that inputs and intermediate results are safe integers and each operation agrees with JavaScript. Account for fractions, rounding, NaN, infinities, and signed zero where relevant. Preserve object identity for `===`. Two separately allocated arrays with equal contents compare unequal.
+4. **Let the engine decide.** Lower the actual constraints or transitions into Dafny with Bayleaf, Z3, explicit or DPOR model checking, DBM timed automata, a CFG fixed point, or an interval or automata solver. For framework proofs, compose the extracted program with its kernel via [kernel-compose.ts](./src/verify/kernel-compose.ts). A proof of the kernel alone says nothing about a user's code.
+5. **Report only what ran.** Bind evidence to the exact input, property, assumptions, and bounds. Check for contradictory preconditions and vacuous proofs. Require every necessary obligation to succeed before claiming the whole property. Distinguish a bounded search, a runtime observation, a static analysis, and a solver proof. Keep the API, CLI, receipts, catalog, and docs consistent.
+
+### Shortcuts that block acceptance
+
+- Keep syntax-only rules in `src/eslint/`. Never compute a verdict with AST patterns, regexes, filenames, or fixture strings and pass it to a solver as a Boolean, constant assertion, or preselected trace. Never attach a proof level from an unrelated or trivial query.
+- For example, `assert(hasGuard)` with a Boolean from an AST search is a shortcut. For division safety, lower the branch conditions and all writes that can reach the division. Ask whether a feasible path allows the divisor to be zero. A write through an alias can invalidate an earlier guard.
+- Never skip a difficult case, assume the conclusion, silently drop a path, or treat a missing model, timeout, unsupported construct, or zero exit code as proof. Report incomplete analysis as inconclusive with the specific reason. Keep it out of `proved`.
+- An inconclusive result prevents a false claim. **It does not finish a requested implementation.** Extend the model for the requested cases. Do not replace the work with a weaker label, a narrower detector, a new ignore, a baseline, a disabled test, or a change to the advertised scope.
+
+### Evidence required for a verifier change
+
+- Add a failing regression through the public entry point. Pair it with a safe case that must still succeed. Change behavior while keeping similar syntax, then preserve behavior while changing names or syntax. Check the exact verdict, proof level, subject, and relevant witness. A test that accepts either a proof or an inconclusive result cannot establish support.
+- Inspect the generated constraints, graph, or transitions. Show which fact changes the verdict. Replay concrete counterexamples against the original semantics in a controlled fixture. For example, a loop with a conditional increment must account for the path that skips it.
+- Test an unsupported case and an interrupted or unavailable engine where applicable. Check that a successful sibling cannot hide the missing result. Run the relevant real engine with a cold cache. Mocks alone cannot establish correctness.
+- In the handoff, name the lowering and decision procedure, show the paired results, and state remaining bounds or unsupported behavior. If the requested property still lacks evidence, report the gap and keep working.
+
 ### Tooling
 
 - Package manager and runtime: `bun` (`>= 1.4.0`), Node (`>= 22.5.0`). Use `bun` and `bunx`, not `npm`, `npx`, or `pnpm`.
@@ -36,11 +60,6 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 - Screenproof verifies itself natively with `bun run verify` (zero-annotation auto-proofs, native `//@` / `@screenproof-*` contracts, and 19 Dafny kernels (1 core + 18 frameworks)). No `// lemmascript-exempt` headers or `LemmaScript-files.txt` are used.
 - Prove contracts with Bayleaf only (`bun run verify` or `BAYLEAF_PATH=/path/to/bayleaf bun run verify`). Never use .NET Dafny.
 - Never use `git stash` in a shared checkout.
-
-### Formal verification rule
-
-- Verifiers under `src/verify/` and `src/check/` must perform real formal verification: lower user code into Dafny (composed with `specs/frameworks/` kernels via `src/verify/kernel-compose.ts`), Z3 SMT, explicit/DPOR model checking, DBM timed automata, CFG fixed-point lattices, or interval/automata solvers.
-- Never ship pure AST or regex matchers as formal verification in `src/verify/`. Pure syntactic checks belong exclusively in `src/eslint/`.
 
 ### Key paths
 
@@ -100,10 +119,10 @@ bunx screenproof skill [react|expo|vue|svelte|solid|angular|nextjs|http|db|prism
 
 ### Exit codes
 
-- `0`: Pass (or non-strict inconclusive warning recorded in receipt).
+- `0`: The configured checks passed. Inspect the receipt for inconclusive items and the claims that were actually proved.
 - `1`: Verification failure, warnings under `--strict` or `--max-warnings`, invariant counterexample, geometry failure, or added statechart dead end.
 - `2`: Usage error, invalid flag or config, unknown rule or topic, or missing Chromium under `--strict`.
-- `3`: Solver inconclusive, timeout, or `--max-files` / `--max-duration` cap hit under `--strict`.
+- `3`: A security check that fails closed was inconclusive, or an inconclusive check, timeout, or cap triggered `--strict`.
 - `130`: Cancelled by `SIGINT` or `SIGTERM`.
 
 ### Package subpaths

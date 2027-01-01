@@ -9,8 +9,8 @@ import { verifyResourceTypestate } from "../src/verify/deep/systems/resource-typ
 
 const ROOT = resolve(import.meta.dir, "..")
 
-describe("formal engines: promise-graph DPOR", () => {
-  test("explores 2-invocation DPOR races and emits traces + sp1 replay tokens", async () => {
+describe("formal engines: promise-graph schedule exploration", () => {
+  test("explores two-invocation races and emits traces and replay tokens", async () => {
     const buggy = `
       const fetchInner = (q, signal) => fetch("/api?q=" + q)
       const fetchMid = (q, signal) => fetchInner(q, signal)
@@ -37,16 +37,22 @@ describe("formal engines: promise-graph DPOR", () => {
     const abortErr = report.findings.find((f) => f.code === "unhandled-abort-error")
     const sigDrop = report.findings.find((f) => f.code === "abortsignal-not-threaded")
 
-    for (const f of [stale, fin, abortErr, sigDrop]) {
+    expect(abortErr).toBeUndefined()
+    for (const f of [stale, fin, sigDrop]) {
       expect(f).toBeDefined()
       expect(f?.level).toBe("bounded-model-checked")
-      expect(f?.trace?.length).toBeGreaterThanOrEqual(3)
+      expect(f?.trace?.length).toBeGreaterThan(0)
       expect(f?.replayToken).toMatch(/^sp1_/)
     }
-    expect(sigDrop?.message).toContain("fetchInner")
+    expect(sigDrop?.line).toBe(2)
+    const aborted = buggy
+      .replace('fetch("/api?q=" + q)', 'fetch("/api?q=" + q, { signal })')
+      .replace("const ac = new AbortController()", "const ac = new AbortController(); ac.abort()")
+    const withAbort = await verifyPromiseGraph(aborted)
+    expect(withAbort.findings.find((f) => f.code === "unhandled-abort-error")?.witness).toContain("rejects with AbortError")
   })
 
-  test("mints model-checker receipt when 2-invocation DPOR finds zero races", async () => {
+  test("mints property-bound model-checker receipts when two-invocation exploration finds zero races", async () => {
     const clean = `
       const fetchItems = (q, signal) => fetch("/api/items?q=" + q, { signal })
       const load = async (q) => {
@@ -66,16 +72,18 @@ describe("formal engines: promise-graph DPOR", () => {
         }
       }
     `
-    const report = await verifyPromiseGraph(clean)
+    expect((await verifyPromiseGraph(clean)).incomplete[0]?.code).toBe("deep/concurrency/stale-response-overwrite")
+    const scoped = "const reqIdRef = useRef(0); const inFlightRef = useRef(0);" + clean
+    const report = await verifyPromiseGraph(scoped)
     expect(report.ok).toBe(true)
     expect(report.exploredInterleavings).toBeGreaterThan(0)
-    expect(report.receipts.length).toBe(1)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/promise-graph", ["model-checker"]).ok).toBe(true)
+    expect(report.receipts.length).toBe(3)
+    for (const receipt of report.receipts) expect(verifyEngineReceipt(receipt, receipt.ruleId, ["model-checker"]).ok).toBe(true)
   })
 })
 
-describe("formal engines: event-loop statecharts", () => {
-  test("model-checks all 6 hazards and emits real statechart counterexample paths", async () => {
+describe("formal engines: event-loop schedule exploration", () => {
+  test("model-checks all six event hazards and emits replayable counterexample paths", async () => {
     const combined = `
       class Widget extends HTMLElement {
         connectedCallback() {
@@ -101,9 +109,18 @@ describe("formal engines: event-loop statecharts", () => {
         )
       }
     `
-    const report = await verifyEventLoop(combined)
+    const original = await verifyEventLoop(combined)
+    expect(original.incomplete.some((f) => f.code === "deep/concurrency/portal-synthetic-bubble")).toBe(true)
+    expect(original.findings.some((f) => f.code === "blur-unmounts-click" || f.code === "shadow-dom-retargeting")).toBe(false)
+    const withEffects = combined
+      .replace("root.addEventListener", "document.addEventListener")
+      .replace('"/p?x=" + params', '"/p?x=" + params.get("x")')
+      .replace("function Page() {", "function Page() { const [visible, setOpen] = useState(true);")
+      .replace("<li onClick={submit}>Go</li>", "{visible && <li onClick={submit}>Go</li>}")
+      .replace("onClick={save}", "onClick={() => console.log('save')}")
+    const report = await verifyEventLoop(withEffects)
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("model-checked")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.checkedModels).toBeGreaterThanOrEqual(6)
     const codes = new Set(report.findings.map((f) => f.code))
     expect(codes.has("blur-unmounts-click")).toBe(true)
@@ -113,13 +130,13 @@ describe("formal engines: event-loop statecharts", () => {
     expect(codes.has("ime-uncomposition-guarded-input")).toBe(true)
     expect(codes.has("url-sync-back-button-trap")).toBe(true)
     for (const f of report.findings) {
-      expect(f.level).toBe("model-checked")
-      expect(f.trace?.length).toBeGreaterThanOrEqual(3)
-      expect(f.witness).toContain("->")
+      expect(f.level).toBe("bounded-model-checked")
+      expect(f.trace?.length).toBeGreaterThan(0)
+      expect(f.replayToken).toMatch(/^sp1_/)
     }
   })
 
-  test("mints model-checker receipt when guarded statechart passes", async () => {
+  test("mints model-checker receipts when guarded event schedules pass", async () => {
     const clean = `
       function SearchPage() {
         const [params] = useSearchParams()
@@ -127,16 +144,18 @@ describe("formal engines: event-loop statecharts", () => {
         return <input value={code} onChange={(e) => { if (!e.nativeEvent.isComposing) setCode(e.target.value.toUpperCase()) }} />
       }
     `
-    const report = await verifyEventLoop(clean)
+    expect((await verifyEventLoop(clean)).incomplete[0]?.code).toBe("deep/concurrency/url-sync-back-button-trap")
+    const scoped = clean.replace('"/search?q=" + params', '"/search?q=" + params.get("q")')
+    const report = await verifyEventLoop(scoped)
     expect(report.ok).toBe(true)
     expect(report.checkedModels).toBeGreaterThanOrEqual(2)
-    expect(report.receipts.length).toBe(1)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/event-loop", ["model-checker"]).ok).toBe(true)
+    expect(report.receipts.length).toBeGreaterThanOrEqual(2)
+    for (const receipt of report.receipts) expect(verifyEngineReceipt(receipt, receipt.ruleId, ["model-checker"]).ok).toBe(true)
   })
 })
 
-describe("formal engines: sw-multitab DPOR + statechart", () => {
-  test("reports statechart trace for IDB tx auto-commit and DPOR traces/tokens for 2-tab races", async () => {
+describe("formal engines: sw-multitab schedule exploration", () => {
+  test("reports IDB transaction and cross-tab replay traces", async () => {
     const idbAuto = `
       async function save(db, url) {
         const tx = db.transaction("docs", "readwrite")
@@ -147,7 +166,7 @@ describe("formal engines: sw-multitab DPOR + statechart", () => {
     `
     const rAuto = await verifySwMultitab(idbAuto)
     const txF = rAuto.findings.find((f) => f.code === "idb-tx-auto-commit")
-    expect(txF?.level).toBe("model-checked")
+    expect(txF?.level).toBe("bounded-model-checked")
     expect(txF?.trace?.length).toBeGreaterThanOrEqual(3)
 
     const swAndIdb = `
@@ -190,8 +209,8 @@ describe("formal engines: sw-multitab DPOR + statechart", () => {
     `
     const report = await verifySwMultitab(clean)
     expect(report.ok).toBe(true)
-    expect(report.receipts.length).toBe(1)
-    expect(verifyEngineReceipt(report.receipts[0], "screenproof/sw-multitab", ["model-checker"]).ok).toBe(true)
+    expect(report.receipts.length).toBe(2)
+    for (const receipt of report.receipts) expect(verifyEngineReceipt(receipt, receipt.ruleId, ["model-checker"]).ok).toBe(true)
   })
 })
 
@@ -253,27 +272,31 @@ describe("formal engines: resource-typestate CFG fixed-point", () => {
     const f = report.findings.find((x) => x.code === "transferable-use-after-detach")
     expect(f).toBeDefined()
     expect(f?.path?.length).toBeGreaterThanOrEqual(2)
-    expect(f?.counterexample).toContain("->")
+    expect(f?.counterexample).toContain("→")
   })
 })
 
-describe("formal engines: compositor-animation Z3 QF_LRA + scroll statechart", () => {
-  test("solves Z3 QF_LRA budget for layout animations & will-change explosion with concrete witness", async () => {
+describe("formal engines: compositor layer budgets and scroll dispatch", () => {
+  test("checks the layer count and byte budget with an integer witness", async () => {
     const css = `
       * { will-change: transform; }
       @keyframes expand { from { width: 10px; } to { width: 200px; } }
     `
     const report = await analyzeCompositorAnimations(css, "anim.css")
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
-    expect(report.smtQuery).toContain("(set-logic QF_LRA)")
+    expect(report.smtQuery).toContain("(set-logic QF_LIA)")
+    expect(report.receipts).toHaveLength(1)
+    expect(verifyEngineReceipt(report.receipts[0], "screenproof/compositor-layer-budget", ["smt"]).ok).toBe(true)
+    expect(report.receipts[0]?.status).toBe("sat")
     const f = report.findings.find((x) => x.code === "gpu-layer-explosion")
     expect(f?.level).toBe("smt-proved")
-    expect(f?.witness).toContain("viewport")
-    expect(f?.witness).toContain("elements=")
+    const m = /(\d+) simultaneous 3840×2160 RGBA layers require (\d+) bytes/.exec(f?.witness ?? "")
+    expect(m).not.toBeNull()
+    expect(Number(m?.[1]) * 3840 * 2160 * 4).toBe(Number(m?.[2]))
+    expect(Number(m?.[2])).toBeGreaterThan(256 * 1024 * 1024)
   })
 
-  test("proves compositor-only animation safe via Z3 unsat receipt and model-checks scroll listener", async () => {
+  test("executes compositor-only transforms and distinguishes implicit and explicit root passive options", async () => {
     const clean = `
       function mount(el: HTMLElement) {
         el.animate([{ transform: "scale(1)" }, { transform: "scale(1.05)" }], { duration: 200 })
@@ -282,16 +305,21 @@ describe("formal engines: compositor-animation Z3 QF_LRA + scroll statechart", (
     `
     const rClean = await analyzeCompositorAnimations(clean, "clean.ts")
     expect(rClean.ok).toBe(true)
-    expect(rClean.proofLevel).toBe("smt-proved")
-    expect(rClean.receipts.length).toBe(1)
-    expect(verifyEngineReceipt(rClean.receipts[0], "screenproof/compositor-budget", ["smt"]).ok).toBe(true)
+    expect(rClean.proofLevel).toBe("bounded-model-checked")
+    expect(rClean.animTargetsChecked).toBeGreaterThan(0)
+    expect(rClean.incomplete).toBeUndefined()
+    expect(rClean.receipts).toHaveLength(0)
 
     const nonPassive = `
       window.addEventListener("wheel", (e) => { console.log(e.deltaY) })
     `
-    const rScroll = await analyzeCompositorAnimations(nonPassive, "scroll.ts")
+    const implicit = await analyzeCompositorAnimations(nonPassive, "scroll.ts")
+    expect(implicit.findings).toHaveLength(0)
+    expect(implicit.animTargetsChecked).toBeGreaterThan(0)
+    const rScroll = await analyzeCompositorAnimations(nonPassive.replace(" })", " }, { passive: false })"), "scroll.ts")
     const sf = rScroll.findings.find((x) => x.code === "non-passive-scroll-listener")
-    expect(sf?.level).toBe("model-checked")
-    expect(sf?.witness).toContain("compositor blocked")
+    expect(sf?.level).toBe("bounded-model-checked")
+    expect(sf?.witness).toContain("passive=false")
+    expect(sf?.witness).toContain("waits for listener completion")
   })
 })

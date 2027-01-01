@@ -77,9 +77,8 @@ const isValidMemberOutcome = (outcome: string): boolean => {
 }
 
 const shouldCacheEntry = (status: string, cacheTimeouts: boolean): boolean => {
-  //@ ensures (status == "timeout" && !cacheTimeouts) ==> !\result
-  //@ ensures (status != "timeout" || cacheTimeouts) ==> \result
-  return status !== "timeout" || cacheTimeouts
+  //@ ensures \result == (status != "unknown" && (status != "timeout" || cacheTimeouts))
+  return status !== "unknown" && (status !== "timeout" || cacheTimeouts)
 }
 
 const shouldEvictOldest = (size: number, maxMemory: number): boolean => {
@@ -111,7 +110,8 @@ const isValidCacheMember = (raw: unknown): raw is VcCacheMember => {
 }
 
 /** Monotonic schema version included in every VC cache key to invalidate stale serialized entries. */
-export const VC_CACHE_SCHEMA_VERSION = 2
+// Retire earlier results obtained with unrestricted cross-sort boxing.
+export const VC_CACHE_SCHEMA_VERSION = 4
 
 /** Compute a deterministic SHA-256 hex digest over all VC cache key fields. */
 export const computeVcCacheKey = (key: VcCacheKey): string => {
@@ -135,18 +135,22 @@ const isValidCacheEntry = (raw: unknown): raw is VcCacheEntry => {
   if (rec.model !== undefined && typeof rec.model !== "string") return false
   if (rec.counterexample !== undefined && typeof rec.counterexample !== "string") return false
   if (rec.reason !== undefined && typeof rec.reason !== "string") return false
-  if (rec.assertionCount !== undefined && typeof rec.assertionCount !== "number") return false
+  if (rec.assertionCount !== undefined && (typeof rec.assertionCount !== "number" || !Number.isSafeInteger(rec.assertionCount) || rec.assertionCount < 0)) return false
   if (rec.backend !== undefined && typeof rec.backend !== "string") return false
   if (rec.members !== undefined && (!Array.isArray(rec.members) || !rec.members.every(isValidCacheMember))) return false
   return true
 }
+
+const freezeEntry = (entry: VcCacheEntry): VcCacheEntry =>
+  Object.freeze({ ...entry, ...(entry.members ? { members: Object.freeze(entry.members.map((member) => Object.freeze({ ...member }))) } : {}) })
 
 const readDiskEntry = (diskDir: string, id: string): VcCacheEntry | undefined => {
   const filePath = join(diskDir, `${id}.json`)
   if (!existsSync(filePath)) return undefined
   try {
     const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"))
-    return isValidCacheEntry(parsed) ? parsed : undefined
+    if (typeof parsed !== "object" || parsed === null || !("id" in parsed) || parsed.id !== id || !("entry" in parsed) || !isValidCacheEntry(parsed.entry)) return undefined
+    return freezeEntry(parsed.entry)
   } catch {
     return undefined
   }
@@ -157,7 +161,7 @@ const writeDiskEntry = (diskDir: string, id: string, entry: VcCacheEntry): void 
   const target = join(diskDir, `${id}.json`)
   const nonce = randomBytes(4).toString("hex")
   const tmp = join(diskDir, `.${id}.${process.pid}.${threadId}.${Date.now()}.${nonce}.tmp`)
-  writeFileSync(tmp, JSON.stringify(entry), "utf8")
+  writeFileSync(tmp, JSON.stringify({ id, entry }), "utf8")
   renameSync(tmp, target)
 }
 
@@ -194,7 +198,7 @@ export const createVcCache = (opts: VcCacheOptions = {}): VcCache => {
   }
 
   const set = (key: VcCacheKey, raw: Omit<VcCacheEntry, "cachedAtMs">): VcCacheEntry => {
-    const entry: VcCacheEntry = { ...raw, cachedAtMs: Date.now() }
+    const entry = freezeEntry({ ...raw, cachedAtMs: Date.now() })
     if (!shouldCacheEntry(entry.status, cacheTimeouts)) return entry
     const id = computeVcCacheKey(key)
     remember(id, entry)

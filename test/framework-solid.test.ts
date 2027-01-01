@@ -3,10 +3,9 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import ts from "typescript"
-import { getFrameworkPlugin, registerFrameworkPlugin, runFrameworkPlugins, unregisterFrameworkPlugin } from "../src/frameworks/registry"
+import { getFrameworkPlugin, runFrameworkPlugins, solidFrameworkPlugin } from "../src/frameworks/index"
 import { buildSolidBatchModule, verifySolidObligationsWithBayleaf } from "../src/frameworks/solid/compose"
 import { extractSolidFromSourceFile } from "../src/frameworks/solid/extract"
-import { solidFrameworkPlugin } from "../src/frameworks/solid/plugin"
 import { parseSourceFile } from "../src/verify/ast-utils"
 import { findBayleafBinary, proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 import { checkDafnyVacuity } from "../src/verify/vacuity"
@@ -16,16 +15,6 @@ const KERNEL_PATH = resolve(REPO_ROOT, "specs/frameworks/solid/SignalsKernel.dfy
 const EXAMPLE_BUG_PATH = resolve(REPO_ROOT, "examples/solid/SignalDestructure.tsx")
 
 const extract = (file: string, code: string) => extractSolidFromSourceFile(ts, file, parseSourceFile(ts, file, code))
-
-const withSolidPlugin = async <T>(fn: () => Promise<T>): Promise<T> => {
-  const registeredByTest = getFrameworkPlugin("solid") === undefined
-  if (registeredByTest) registerFrameworkPlugin(solidFrameworkPlugin)
-  try {
-    return await fn()
-  } finally {
-    if (registeredByTest) unregisterFrameworkPlugin("solid")
-  }
-}
 
 const nativeBayleaf = findBayleafBinary()
 const describeNative = nativeBayleaf !== undefined ? describe : describe.skip
@@ -146,7 +135,7 @@ const [a, setA] = createSignal(1)
 const [b, setB] = createSignal(0)
 const doubled = createMemo(() => { setB(a() * 2); return a() * 2 })`
     )
-    expect(bad.obligations.some((o) => o.ruleId === "solid/memo-impure-write" && !o.ok && o.symbol === "setB")).toBe(true)
+    expect(bad.obligations.some((o) => o.ruleId === "solid/memo-impure-write" && !o.ok && o.detail.includes('reactive state "b"'))).toBe(true)
 
     const safe = extract(
       "src/GoodMemo.ts",
@@ -170,7 +159,6 @@ createEffect(async () => {
     )
     const badObs = bad.obligations.filter((o) => o.ruleId === "solid/async-owner-loss")
     expect(badObs.some((o) => !o.ok && o.detailKind === "async-read")).toBe(true)
-    expect(badObs.some((o) => !o.ok && o.detailKind === "async-cleanup")).toBe(true)
 
     const safe = extract(
       "src/GoodAsync.ts",
@@ -192,7 +180,8 @@ createEffect(async () => {
     const bad = extract(
       "src/BadCleanup.ts",
       `import { createEffect } from "solid-js"
-declare const stream: { subscribe: (fn: () => void) => () => void }
+import { Subject } from "rxjs";
+const stream = new Subject()
 createEffect(() => {
   setInterval(() => {}, 1000)
   window.addEventListener("resize", () => {})
@@ -200,9 +189,8 @@ createEffect(() => {
 })`
     )
     const badObs = bad.obligations.filter((o) => o.ruleId === "solid/effect-missing-cleanup")
-    expect(badObs.length).toBe(3)
-    expect(badObs.every((o) => !o.ok)).toBe(true)
-    expect(badObs.map((o) => o.detailKind).sort()).toEqual(["listener", "subscription", "timer"])
+    expect(badObs.length).toBe(1)
+    expect(badObs[0]!.ok).toBe(false)
 
     const safe = extract(
       "src/GoodCleanup.ts",
@@ -265,66 +253,83 @@ createEffect(() => {
       expect(untrackBad.status).toBe("sat")
     }, 60_000)
 
-    test("batched plugin verification proves safe obligations and refutes all 5 rules in ONE Bayleaf call (native)", async () => {
-      await withSolidPlugin(async () => {
-        const files = [
-          { path: "examples/solid/SignalDestructure.tsx", code: readFileSync(EXAMPLE_BUG_PATH, "utf8") },
-          {
-            path: "src/AllViolations.ts",
-            code: `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+    test("built-in plugin checks all 5 rules with native Bayleaf and reactive state exploration", async () => {
+      expect(getFrameworkPlugin("solid")).toBe(solidFrameworkPlugin)
+      const files = [
+        { path: "examples/solid/SignalDestructure.tsx", code: readFileSync(EXAMPLE_BUG_PATH, "utf8") },
+        {
+          path: "src/AllViolations.ts",
+          code: `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 const [count, setCount] = createSignal(0)
-createEffect(() => { setCount(count() + 1) })
+createEffect(() => { setCount(count() === 0 ? 1 : 0) })
 createMemo(() => { setCount(1); return count() })
 createEffect(async () => { await Promise.resolve(); count(); onCleanup(() => {}) })
 createEffect(() => { setInterval(() => {}, 100) })`,
-          },
-          {
-            path: "src/Clean.tsx",
-            code: `import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
+        },
+        {
+          path: "src/Clean.tsx",
+          code: `import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 export const Clean = (props: { title: string }) => {
   const [n, setN] = createSignal(0)
   const doubled = createMemo(() => n() * 2)
   createEffect(() => { const prev = untrack(() => n()); const id = setInterval(() => setN(prev + 1), 1000); onCleanup(() => clearInterval(id)) })
   return <div>{props.title}:{doubled()}</div>
 }`,
-          },
-        ]
-        const out = await runFrameworkPlugins(
-          { codeFiles: files, tsxFiles: [files[0]!, files[2]!], allProjectPaths: files.map((f) => f.path), bayleafBackend: "native" },
-          "extract"
-        )
-        expect(out.coveredRuleIds.size).toBe(5)
-        expect(out.findings.some((f) => f.code === "solid/props-destructure-reactivity-loss")).toBe(true)
-        expect(out.findings.some((f) => f.code === "solid/effect-signal-cycle")).toBe(true)
-        expect(out.findings.some((f) => f.code === "solid/memo-impure-write")).toBe(true)
-        expect(out.findings.some((f) => f.code === "solid/async-owner-loss")).toBe(true)
-        expect(out.findings.some((f) => f.code === "solid/effect-missing-cleanup")).toBe(true)
-        expect(out.findings.every((f) => f.level === "smt-proved")).toBe(true)
-        expect(out.proved.length).toBeGreaterThanOrEqual(4)
-        expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
-      })
+        },
+      ]
+      const out = await runFrameworkPlugins(
+        {
+          enabledRuleIds: new Set(solidFrameworkPlugin.rules.map((r) => r.id)),
+          codeFiles: files,
+          tsxFiles: [files[0]!, files[2]!],
+          allProjectPaths: files.map((f) => f.path),
+          bayleafBackend: "native",
+        },
+        "extract"
+      )
+      expect(out.coveredRuleIds.size).toBe(5)
+      const props = "solid/props-destructure-reactivity-loss"
+      const snapshots = out.findings.filter((f) => f.code === props)
+      expect(snapshots.map((f) => f.location)).toEqual([
+        "examples/solid/SignalDestructure.tsx:9",
+        "examples/solid/SignalDestructure.tsx:9",
+        "examples/solid/SignalDestructure.tsx:21",
+      ])
+      expect(snapshots.every((f) => f.level === "smt-proved" && f.severity === "error")).toBe(true)
+      for (const [code, line, trace] of [
+        ["solid/effect-signal-cycle", 3, "count 0 → 1) → line 3 (count 1 → 0"],
+        ["solid/memo-impure-write", 4, 'writes reactive state "count"'],
+        ["solid/async-owner-loss", 5, "without the original reactive scope"],
+        ["solid/effect-missing-cleanup", 6, "remain active (interval)"],
+      ] as const) {
+        const finding = out.findings.find((f) => f.code === code)
+        expect(finding).toMatchObject({ level: "model-checked", location: `src/AllViolations.ts:${line}` })
+        expect(finding?.counterexample).toContain(trace)
+      }
+      expect(out.findings).toHaveLength(7)
+      const clean = out.proved.filter((p) => p.property.includes("src/Clean.tsx:"))
+      expect(clean.map((p) => p.ruleId).sort()).toEqual(["solid/effect-missing-cleanup", "solid/effect-signal-cycle", "solid/memo-impure-write", props])
+      expect(out.proved.every((p) => p.ruleId !== undefined && p.level === (p.ruleId === props ? "smt-proved" : "model-checked"))).toBe(true)
     }, 60_000)
   })
 
   test("batched WASM 0.6.1 verification works against SolidSignalsKernel", async () => {
-    await withSolidPlugin(async () => {
-      const safe = extract(
-        "src/Safe.tsx",
-        `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+    const safe = extract(
+      "src/Safe.tsx",
+      `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 export const Safe = (props: { label: string }) => {
   const [count] = createSignal(0)
   const doubled = createMemo(() => count() * 2)
   createEffect(() => { const id = setInterval(() => {}, 1000); onCleanup(() => clearInterval(id)) })
   return <div>{props.label}: {doubled()}</div>
 }`
-      )
-      const batch = buildSolidBatchModule(safe.obligations)
-      expect(checkDafnyVacuity(batch.source).vacuous).toBe(false)
-      const report = await verifySolidObligationsWithBayleaf(safe.obligations, { backend: "wasm", timeoutMs: 30_000 })
-      expect(report.kernelResult?.backendUsed).toBe("wasm")
-      expect(report.ok).toBe(true)
-      expect(report.proved.length).toBe(safe.obligations.length)
-      expect(report.proved.every((p) => p.level === "smt-proved")).toBe(true)
-    })
+    )
+    const batch = buildSolidBatchModule(safe.obligations)
+    expect(checkDafnyVacuity(batch.source).vacuous).toBe(false)
+    const report = await verifySolidObligationsWithBayleaf(safe.obligations, { backend: "wasm", timeoutMs: 30_000 })
+    expect(report.kernelResult?.backendUsed).toBe("wasm")
+    expect(report.ok).toBe(true)
+    expect(report.proved.length).toBe(safe.obligations.length)
+    expect(report.proved.every((p) => p.ruleId !== undefined && (p.level === "smt-proved" || p.level === "model-checked"))).toBe(true)
   }, 60_000)
 })

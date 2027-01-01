@@ -1,3 +1,4 @@
+import { dedupeExactFindings } from "./receipt-findings"
 // ProofLevel taxonomy, opaque WeakMap-backed EngineReceipt tokens, and VerificationReceipt formatting.
 import { receiptPassed } from "./machine-rules"
 
@@ -13,6 +14,8 @@ export type ProofLevel =
   | "runtime-monitored"
   | "oracle-checked"
   | "ast-pattern"
+  /** Diagnostic only. No verification result exists for this target. */
+  | "unverified"
 
 /** Execution engine identifier recorded in a receipt. */
 export type ReceiptEngine = "blood-browser" | "chromium" | "bayleaf" | "z3" | "native" | "headless"
@@ -25,7 +28,8 @@ export interface EngineReceipt {
   readonly __engineReceipt: unique symbol
   readonly ruleId: string
   readonly engine: EngineKind
-  readonly status: "unsat" | "verified" | "proved" | "checked" | "inconclusive"
+  readonly status: "unsat" | "sat" | "verified" | "proved" | "checked" | "inconclusive"
+  readonly projection?: "holds" | "violated"
   readonly queryDigest: string
   readonly assertionCount: number
 }
@@ -33,12 +37,15 @@ export interface EngineReceipt {
 interface ReceiptMeta {
   readonly ruleId: string
   readonly engine: EngineKind
-  readonly status: "unsat" | "verified" | "proved" | "checked" | "inconclusive"
+  readonly status: "unsat" | "sat" | "verified" | "proved" | "checked" | "inconclusive"
+  readonly projection?: "holds" | "violated"
   readonly queryDigest: string
   readonly assertionCount: number
 }
 
-const RECEIPT_STORE = new WeakMap<object, ReceiptMeta>()
+let issued = 0
+const RECEIPT_STORE = new WeakMap<object, ReceiptMeta & { readonly issued: number }>()
+export const receiptCursor = (): number => issued
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -140,17 +147,21 @@ const sha256Hex = (text: string): string => {
 /** Compute a deterministic SHA-256 digest for receipt and cache keying (`sp1-` prefix preserved for compatibility). */
 export const computeDigest = (text: string): string => `sp1-${sha256Hex(text)}`
 
+const isEngineReceipt = (value: unknown): value is EngineReceipt => typeof value === "object" && value !== null && RECEIPT_STORE.has(value)
+
 /** Mint a frozen `EngineReceipt` token bound to one rule and engine result. */
 export const mintEngineReceipt = (meta: ReceiptMeta): EngineReceipt => {
   const raw = Object.freeze({
     ruleId: meta.ruleId,
+    ...(meta.projection === undefined ? {} : { projection: meta.projection }),
     engine: meta.engine,
     status: meta.status,
     queryDigest: meta.queryDigest,
     assertionCount: meta.assertionCount,
   })
-  RECEIPT_STORE.set(raw, { ...meta })
-  return raw as unknown as EngineReceipt
+  RECEIPT_STORE.set(raw, { ...meta, issued: ++issued })
+  if (!isEngineReceipt(raw)) throw new Error("Failed to mint EngineReceipt.")
+  return raw
 }
 
 const classifyReceiptMetaFailure = (ruleId: string, expectedRuleId: string, engineAllowed: boolean, assertionCount: number, status: string): string => {
@@ -170,21 +181,43 @@ const classifyReceiptMetaFailure = (ruleId: string, expectedRuleId: string, engi
 export const verifyEngineReceipt = (
   receipt: unknown,
   expectedRuleId: string,
-  allowedEngines: readonly EngineKind[]
+  allowedEngines: readonly EngineKind[],
+  issuedAfter = 0
 ): { readonly ok: true; readonly meta: ReceiptMeta } | { readonly ok: false; readonly reason: string } => {
   if (typeof receipt !== "object" || receipt === null) return { ok: false, reason: "missing engine receipt" }
   const meta = RECEIPT_STORE.get(receipt)
   if (meta === undefined) return { ok: false, reason: "forged or untrusted engine receipt" }
+  if (meta.issued <= issuedAfter) return { ok: false, reason: "receipt predates the current invocation" }
+  if (!Number.isSafeInteger(meta.assertionCount)) return { ok: false, reason: "invalid assertion count" }
   const verdict = classifyReceiptMetaFailure(meta.ruleId, expectedRuleId, allowedEngines.includes(meta.engine), meta.assertionCount, meta.status)
   if (verdict === "rule-mismatch") return { ok: false, reason: `receipt rule mismatch (${meta.ruleId} !== ${expectedRuleId})` }
   if (verdict === "disallowed-engine") return { ok: false, reason: `engine ${meta.engine} cannot back this proof level` }
   if (verdict === "vacuous") return { ok: false, reason: "vacuous receipt with assertionCount < 1" }
   if (verdict === "inconclusive") return { ok: false, reason: "inconclusive engine status" }
-  return { ok: true, meta }
+  const { issued: _issued, ...evidence } = meta
+  return { ok: true, meta: evidence }
 }
 
 /** One item verified by Screenproof. */
+export type ProofBound = { readonly dimension: string; readonly min: number; readonly max: number } | { readonly dimension: string; readonly values: readonly number[] }
+
+export const formatProofBounds = (item: ReceiptClaim): string =>
+  (item.bounds ?? [])
+    .map((b) => ("values" in b ? `${b.dimension} in {${b.values.join(", ")}}` : b.min === 0 ? `${b.dimension} ≤ ${b.max}` : `${b.min} ≤ ${b.dimension} ≤ ${b.max}`))
+    .join(", ")
+
 export interface ReceiptClaim {
+  /** Domain restrictions carried from the engine, distinct from an interrupted search. */
+  readonly bounds?: readonly ProofBound[]
+  /** Evidence from a concrete solver invocation, where applicable. */
+  readonly receipt?: EngineReceipt
+  /** All checked obligations for a claim spanning more than one query. */
+  readonly receipts?: readonly EngineReceipt[]
+  /** The owning rule when the subject identifies a site or a model. */
+  readonly ruleId?: string
+  /** Structured source location for incremental verification and review. */
+  readonly file?: string
+  readonly line?: number
   readonly subject: string
   readonly property: string
   readonly level: ProofLevel
@@ -200,6 +233,8 @@ export interface TrustBoundaryItem {
 
 /** One finding attached to a verification receipt. */
 export interface ReceiptFinding {
+  /** Evidence from a concrete solver invocation, where applicable. */
+  readonly receipt?: EngineReceipt
   readonly severity: "error" | "warning" | "inconclusive"
   readonly code: string
   readonly location: string
@@ -241,7 +276,27 @@ export const DEFAULT_UI_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   },
 ]
 
-/** Build a `VerificationReceipt` with a proved pass/fail verdict and deterministic digest. */
+const cmpCodeUnits = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+const claimKey = (c: ReceiptClaim): string => JSON.stringify([c.subject, c.property, c.level, c.detail, c.ruleId, c.file, c.line, c.bounds])
+const boundaryKey = (t: TrustBoundaryItem): string => JSON.stringify([t.surface, t.reason, t.mitigation])
+const sortByKey = <T>(items: readonly T[], key: (item: T) => string): readonly T[] =>
+  items
+    .map((item) => [key(item), item] as const)
+    .sort((a, b) => cmpCodeUnits(a[0], b[0]))
+    .map(([, item]) => item)
+
+/** Keep per-site results when independent inputs disagree. A claim for the
+ * entire rule can only survive if all contributing phases have passed. */
+export const scopedClaims = (claims: readonly ReceiptClaim[], findings: readonly ReceiptFinding[]): readonly ReceiptClaim[] => {
+  if (findings.length === 0) return claims
+  const blocked = new Set(findings.map((f) => f.code))
+  return claims.filter((claim) => {
+    const id = claim.ruleId ?? claim.subject
+    return claim.subject !== id || (!blocked.has(id) && !blocked.has(id + "/invalid-options"))
+  })
+}
+
+/** Build a `VerificationReceipt` with a proved pass/fail verdict and a digest independent of claim arrival order. */
 export const createReceipt = (input: {
   readonly target: string
   readonly proved: readonly ReceiptClaim[]
@@ -250,7 +305,7 @@ export const createReceipt = (input: {
   readonly failedCheckCount?: number
   readonly engine?: ReceiptEngine
 }): VerificationReceipt => {
-  const findings = input.findings ?? []
+  const findings = dedupeExactFindings(input.findings ?? [])
   let errors = 0
   let inconclusive = false
   for (const f of findings) {
@@ -258,7 +313,9 @@ export const createReceipt = (input: {
     if (f.severity === "inconclusive") inconclusive = true
   }
   const passed = receiptPassed(errors, input.failedCheckCount ?? 0)
-  const digest = computeDigest(JSON.stringify({ target: input.target, passed, inconclusive, engine: input.engine, proved: input.proved, findings }))
+  const proved = sortByKey(scopedClaims(input.proved, findings), claimKey)
+  const trustBoundary = sortByKey(input.trustBoundary ?? DEFAULT_UI_TRUST_BOUNDARY, boundaryKey)
+  const digest = computeDigest(JSON.stringify({ target: input.target, passed, inconclusive, engine: input.engine, proved, trustBoundary, findings }))
   return {
     schemaVersion: 1,
     target: input.target,
@@ -266,8 +323,8 @@ export const createReceipt = (input: {
     inconclusive,
     ...(input.engine !== undefined ? { engine: input.engine } : {}),
     digest,
-    proved: input.proved,
-    trustBoundary: input.trustBoundary ?? DEFAULT_UI_TRUST_BOUNDARY,
+    proved,
+    trustBoundary,
     findings,
   }
 }
@@ -288,7 +345,10 @@ export const formatReceiptMarkdown = (receipt: VerificationReceipt): string => {
   const lines: string[] = [`# Screenproof Receipt: ${receipt.target} (${status})`, ""]
   lines.push(`Digest: \`${receipt.digest}\``, "", "## Proved claims", "")
   lines.push("| Subject | Property | Level | Detail |", "| --- | --- | --- | --- |")
-  for (const item of receipt.proved) lines.push(`| ${item.subject} | ${item.property} | \`${item.level}\` | ${item.detail} |`)
+  for (const item of receipt.proved) {
+    const limits = formatProofBounds(item)
+    lines.push(`| ${item.subject} | ${item.property} | \`${item.level}\`${limits ? " (" + limits + ")" : ""} | ${item.detail} |`)
+  }
   lines.push("", "## Trust boundary", "")
   lines.push("| Surface | Reason | Mitigation |", "| --- | --- | --- |")
   for (const item of receipt.trustBoundary) lines.push(`| ${item.surface} | ${item.reason} | ${item.mitigation} |`)
@@ -303,7 +363,10 @@ export const formatReceiptMarkdown = (receipt: VerificationReceipt): string => {
 export const formatReceiptText = (receipt: VerificationReceipt): string => {
   const status = formatReceiptStatus(receipt.passed, receipt.inconclusive, true)
   const lines: string[] = [`Screenproof ${status}: ${receipt.target} (${receipt.proved.length} claim(s), ${receipt.findings.length} finding(s))`]
-  for (const item of receipt.proved) lines.push(`  [${item.level}] ${item.subject}: ${item.property}`)
+  for (const item of receipt.proved) {
+    const scope = formatProofBounds(item)
+    lines.push(`  [${item.level}${scope ? ", " + scope : ""}] ${item.subject}: ${item.property}`)
+  }
   for (const f of receipt.findings) lines.push(`  ${f.severity.toUpperCase()} ${f.code} (${f.location}): ${f.message}`)
   return `${lines.join("\n")}\n`
 }

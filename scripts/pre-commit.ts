@@ -18,7 +18,7 @@ if (files.length === 0) process.exit(0)
 const existing = files.filter((file) => existsSync(resolve(ROOT, file)))
 const codeFiles = existing.filter((file) => /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/i.test(file))
 
-run(["bunx", "--bun", "lint-staged"])
+run(["bunx", "--bun", "lint-staged", "--no-stash"])
 if (codeFiles.length > 0) {
   run(["bun", "scripts/check-ts-lemmascript.ts", ...codeFiles])
 }

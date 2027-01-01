@@ -4,9 +4,10 @@ import { lineOf, unwrapExpr, type TsModule } from "../ast-utils"
 
 export { lineOf, type TsModule }
 
-export type HtmlState = "clean" | "sanitized" | "sanitized-mutated" | "tainted"
+export type HtmlState = "pending" | "clean" | "sanitized" | "sanitized-mutated" | "tainted"
 
 const HTML_STATE_RANK: Readonly<Record<HtmlState, number>> = {
+  pending: -1,
   clean: 0,
   sanitized: 1,
   "sanitized-mutated": 2,

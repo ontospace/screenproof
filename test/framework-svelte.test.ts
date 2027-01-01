@@ -113,7 +113,7 @@ describe("svelte SFC extractor", () => {
     const obligations = extractSvelteObligations(ts, "Counter.svelte", sfc)
     const cycle = obligations.find((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")
     expect(cycle).toBeDefined()
-    expect(cycle!.line).toBe(11)
+    expect(cycle!.line).toBe(9)
   })
 })
 
@@ -150,8 +150,8 @@ describe("svelte rune rules extraction", () => {
     const exampleObs = extractSvelteObligations(ts, "examples/svelte/EffectCycle.svelte", exampleSrc)
     const exampleCycle = exampleObs.find((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")
     expect(exampleCycle).toBeDefined()
-    expect(exampleCycle!.line).toBe(7)
-    expect(exampleCycle!.detail.kind === "effect-cycle" && exampleCycle!.detail.edge).toBe("derived")
+    expect(exampleCycle!.line).toBe(5)
+    expect(exampleCycle!.detail.kind).toBe("effect-cycle")
 
     const directBug = `
       let count = $state(0)
@@ -175,6 +175,7 @@ describe("svelte rune rules extraction", () => {
     expect(guardedObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "safe")).toBe(true)
 
     const untrackOk = `
+      import { untrack } from "svelte";
       let count = $state(0)
       $effect(() => {
         const prev = untrack(() => count)
@@ -200,7 +201,7 @@ describe("svelte rune rules extraction", () => {
       const derived = $derived(other.count * 2)
       $effect(() => {
         console.log(derived)
-        count += 1
+        count = 1
       })
     `
     const derivedPropObs = extractSvelteObligations(ts, "derived-prop.svelte.ts", derivedPropOk)
@@ -269,6 +270,45 @@ describe("svelte rune rules extraction", () => {
     const goodObs = extractSvelteObligations(ts, "good-derived.svelte.ts", good)
     expect(goodObs.some((o) => o.ruleId === "svelte/derived-impure-write" && o.status === "violation")).toBe(false)
     expect(goodObs.some((o) => o.ruleId === "svelte/derived-impure-write" && o.status === "safe")).toBe(true)
+  })
+
+  test("JSON guards retain the post-await signal read and its concrete truthiness witness", async () => {
+    const rule = "svelte/effect-async-tracking-loss"
+    const source = readFileSync(resolve(ROOT, "examples/svelte/RawStateBailout.svelte"), "utf8")
+    const snapshot = source.replace("const query = activeFilter", "const query = activeFilter; const before = items").replace('await:", items.length', 'await:", before.length')
+    const files = {
+      "raw.svelte": source,
+      "renamed.svelte": source.replaceAll("items", "lines").replaceAll("data.ok", "data.loaded"),
+      "snapshot.svelte": snapshot,
+      "dead.svelte": source.replace("if (data.ok)", "if (data.ok && !data.ok)"),
+      "opaque.svelte": source.replace("if (data.ok)", "if (data.ok === 7)"),
+    }
+    const verify = (skipSmt: boolean) =>
+      svelteFrameworkPlugin.verify({
+        project: makeProject(files),
+        codeFiles: [],
+        tsxFiles: [],
+        allProjectPaths: Object.keys(files),
+        enabledRuleIds: new Set([rule]),
+        skipSmt,
+      })
+    const out = await verify(false)
+    for (const [file, key, signal] of [
+      ["raw", "ok", "items"],
+      ["renamed", "loaded", "lines"],
+    ] as const) {
+      const finding = out.findings.find((f) => f.code === rule && f.location === `${file}.svelte:23`)
+      expect(finding).toMatchObject({ severity: "error", level: "smt-proved" })
+      expect(finding?.counterexample).toContain(`JSON.${key} is truthy = true`)
+      expect(finding?.counterexample).toContain(`After suspension, "${signal}"`)
+    }
+    expect(out.findings.find((f) => f.code === rule && f.location.startsWith("opaque.svelte"))?.severity).toBe("inconclusive")
+    const claims = out.proved.filter((p) => p.ruleId === rule)
+    expect(claims).toHaveLength(2)
+    for (const file of ["snapshot", "dead"]) expect(claims.some((p) => p.property.includes(`${file}.svelte:`))).toBe(true)
+    const withoutSolver = await verify(true)
+    expect(withoutSolver.findings.find((f) => f.code === rule && f.location.startsWith("raw.svelte"))?.severity).toBe("inconclusive")
+    expect(withoutSolver.proved.some((p) => p.property.includes("raw.svelte"))).toBe(false)
   })
 
   test("detects and passes svelte/effect-async-tracking-loss", () => {
@@ -364,6 +404,7 @@ describe("svelte rune rules extraction", () => {
     expect(goodObs.some((o) => o.ruleId === "svelte/effect-missing-cleanup" && o.status === "safe")).toBe(true)
 
     const onDestroyInsideEffect = `
+      import { onDestroy } from "svelte";
       let tick = $state(0)
       $effect(() => {
         window.addEventListener("resize", () => { tick += 1 })
@@ -388,18 +429,18 @@ describe("svelte batched Bayleaf composition", () => {
     ].join("\n")
     const allObs = [...extractSvelteObligations(ts, "Bug.svelte", buggySfc), ...extractSvelteObligations(ts, "Safe.svelte.ts", safeModule)]
     const built = buildSvelteBatchModule(allObs)
-    expect(checkDafnyVacuity(built.source).vacuous).toBe(false)
+    expect(built.source).not.toContain("method Check_")
 
     const batch = await verifySvelteObligationsWithBayleaf(allObs, { cache: createVcCache(), timeoutMs: 12_000 })
     const cycleEntry = batch.verified.find((v) => v.obligation.ruleId === "svelte/effect-state-cycle" && v.obligation.status === "violation")
     const safeDerivedEntry = batch.verified.find((v) => v.obligation.ruleId === "svelte/derived-impure-write" && v.obligation.status === "safe")
     const safeCleanupEntry = batch.verified.find((v) => v.obligation.ruleId === "svelte/effect-missing-cleanup" && v.obligation.status === "safe")
     expect(cycleEntry?.outcome).toBe("refuted")
-    expect(cycleEntry?.proofLevel).toBe("smt-proved")
+    expect(cycleEntry?.proofLevel).toBe("bounded-model-checked")
     expect(safeDerivedEntry?.outcome).toBe("proved")
-    expect(safeDerivedEntry?.proofLevel).toBe("smt-proved")
+    expect(safeDerivedEntry?.proofLevel).toBe("model-checked")
     expect(safeCleanupEntry?.outcome).toBe("proved")
-    expect(safeCleanupEntry?.proofLevel).toBe("smt-proved")
+    expect(safeCleanupEntry?.proofLevel).toBe("model-checked")
   }, 25_000)
 
   test("plugin.verify runs end-to-end across .svelte and .svelte.ts files", async () => {

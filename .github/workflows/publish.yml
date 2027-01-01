@@ -55,11 +55,18 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor HEAD origin/main
       - run: bun install --frozen-lockfile
+      - name: Verify in-process Bayleaf and Z3 before running checks
+        run: bun run check:solver
+      - run: bun run format:check
       - run: bun run lint
       - run: bun run typecheck
-      - run: bun run test
+      - run: bun run --bun tsrs --noEmit -p tsconfig.examples.json
+      - run: bun run loc:check
+      - run: bun run check:ts-lemmascript
+      - run: bun run verify
       - run: bun run check:docs
       - run: bun run build
+      - run: bun run test
       - run: bun run pack:check
       - name: Pack tarball and generate SHA256SUMS
         id: pack

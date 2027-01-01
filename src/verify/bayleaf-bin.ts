@@ -11,6 +11,7 @@ import { findExecutableOnPath, isExecutable } from "./smt"
 export interface BayleafWasmGlue {
   readonly version: () => string
   readonly compile_to_vcs_session_parts: (source: string, filename: string, timeoutSecs: number, memberPrefixesCsv: string, onPart: (partJson: string) => void) => string
+  readonly compile_project_to_vcs_session_parts: (filesJson: string, filename: string, optionsJson: string, onPart: (partJson: string) => void) => string
   readonly format_counterexample: (modelSmt2: string) => string
   readonly finalize_report: (filename: string, verdictsTsv: string) => string
   readonly __wbg_set_wasm: (exports: WebAssembly.Exports) => void
@@ -31,7 +32,7 @@ const BAYLEAF_TARGET_MAP: Readonly<Record<string, string>> = {
 const resolveBundledBayleafInfo = (): { readonly version?: string; readonly wrapperPath?: string } => {
   try {
     const req = createRequire(import.meta.url)
-    const pkgPath = req.resolve("@ontoapp/bayleaf/package.json")
+    const pkgPath = resolve(dirname(req.resolve("@ontoapp/bayleaf/node")), "..", "package.json")
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { readonly version?: string }
     const wrapper = join(dirname(pkgPath), "bin", "bayleaf.mjs")
     return {

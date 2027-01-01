@@ -1,0 +1,55 @@
+import { observe } from "./float-demand"
+import { ForkStore } from "./float-store"
+import { FlowHeap } from "./float-heap-store"
+import type { TsExpression } from "../ast-utils"
+import { textValue, selectValue, nullish, type Value, type FlowState, type FloatModel } from "./float-model"
+import { constOf, type Scalar } from "./float-terms"
+export const concreteValue = (v: Value): Scalar | string | null | undefined => {
+  if (constOf(v.nil) === true) return null
+  if (constOf(v.undef) === true || constOf(nullish(v)) !== false) return undefined
+  if (v.kind === "number" || v.kind === "bool") return constOf(v.scalar)
+  return v.kind === "string" ? v.text : undefined
+}
+
+export const symbolCell = (m: FloatModel, node: TsExpression | import("typescript").Identifier): string | undefined => m.prog.symbolId(node)
+
+// Verification conditions need the path and domain, never the lowering heap.
+export const snapshotObligation = (s: FlowState): FlowState => ({
+  ...s,
+  cells: new ForkStore(),
+  heap: new FlowHeap(),
+  edits: [],
+  escapedFns: new Set(),
+  escapedRefs: new Set(),
+  facts: [...s.facts],
+  domains: s.domains.fork(),
+  notes: [...s.notes],
+  gaps: new Set(s.gaps),
+  loopFacts: [...s.loopFacts],
+})
+
+// A typeof expression is total even on undefined. Keep its cases in the
+// data domain instead of multiplying the entire CFG by three at each read.
+const tags = new WeakMap<Value, Value>()
+export const runtimeType = (m: FloatModel, v: Value): Value => {
+  observe(v)
+  const prior = tags.get(v)
+  if (prior) return prior
+  const ty =
+    v.kind === "bool"
+      ? "boolean"
+      : v.kind === "fn" || v.kind === "settler" || (v.kind === "known-object" && v.callable)
+        ? "function"
+        : v.kind === "number" || v.kind === "string" || v.kind === "symbol"
+          ? v.kind
+          : "object"
+  let tag = textValue(ty)
+  if (v.kind === "opaque" || m.runtimeInputs.has(v)) {
+    for (const k of ["function", "boolean", "symbol", "bigint", "number", "string"]) {
+      tag = selectValue(m.fresh("runtime type " + k, "Bool", false), textValue(k), tag)!
+    }
+  }
+  const result = selectValue(v.undef, textValue("undefined"), selectValue(v.nil, textValue("object"), tag)!)!
+  if (v.kind === "opaque" || m.runtimeInputs.has(v)) tags.set(v, result)
+  return result
+}

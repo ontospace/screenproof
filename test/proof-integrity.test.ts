@@ -11,10 +11,11 @@ import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { buildSsrfSmt } from "../src/frameworks/http/guards-smt"
 import { httpFrameworkPlugin } from "../src/frameworks/http/plugin"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
-import type { ProofLevel, VerificationReceipt } from "../src/receipt"
+import { receiptCursor, verifyEngineReceipt, type ProofLevel, type VerificationReceipt } from "../src/receipt"
 import { getActiveBayleafChildCount, proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
 import { verifyJankDeep } from "../src/verify/deep/jank/index"
+import { verifySyncStore } from "../src/verify/deep/react-tree/store-runtime"
 import { verifyPingPong } from "../src/verify/deep/react-tree/ping-pong"
 import { verifyPermissionXsLeak } from "../src/verify/deep/security/permission-xsleak"
 import { findZ3Binary, getActiveSmtChildCount, runZ3Smt2 } from "../src/verify/smt"
@@ -38,13 +39,6 @@ const RAW_DAFNY_TOKENS = [
   "effectsApplied ==",
   "leakedOpen =",
 ] as const
-
-const PURE_SYNTACTIC_FW_RULES = new Set([
-  "react-sync-store-subscribe-leak",
-  "react-sync-store-unstable-snapshot",
-  "react-sync-store-missing-server-snapshot",
-  "react-sync-store-commit-write",
-])
 
 const BANNED_GROUND_LEMMAS = [
   "IsTxClientCallSafe(true)",
@@ -79,15 +73,6 @@ const runDistCli = (args: readonly string[], env?: NodeJS.ProcessEnv, timeout = 
   }
 }
 
-const isPureSyntacticFrameworkRule = (id: string): boolean => PURE_SYNTACTIC_FW_RULES.has(id)
-
-const matchesPureSyntacticRuleId = (text: string): boolean => {
-  for (const id of PURE_SYNTACTIC_FW_RULES) {
-    if (text.includes(id)) return true
-  }
-  return false
-}
-
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -119,10 +104,11 @@ describe("built-CLI proof integrity across examples/", () => {
 
     const vlsJankFindings = r.findings.filter((f) => f.location.includes("VirtualListScroller.tsx") && f.code.startsWith("deep/jank"))
     expect(vlsJankFindings.length).toBeGreaterThan(0)
+    // The directory name "jank/" is also part of unrelated React subjects.
     const vlsJankProved = r.proved.filter(
       (p) =>
-        (p.subject.includes("VirtualListScroller.tsx") || p.property.includes("VirtualListScroller.tsx")) &&
-        (p.subject.includes("jank") || p.property.includes("jank") || p.property.includes("layout") || p.property.includes("compositor") || p.property.includes("T_frame"))
+        (p.file?.endsWith("VirtualListScroller.tsx") || p.subject.includes("VirtualListScroller.tsx") || p.property.includes("VirtualListScroller.tsx")) &&
+        (p.ruleId?.startsWith("deep/jank/") || /jank|layout|compositor|T_frame/.test(p.property))
     )
     expect(vlsJankProved).toEqual([])
 
@@ -138,13 +124,35 @@ describe("built-CLI proof integrity across examples/", () => {
     expect(signalFinProved).toEqual([])
   }, 60_000)
 
-  test("never stamps smt-proved on purely syntactic framework rules and has zero ground-constant lemmas", () => {
+  test("backs external-store SMT claims with real engine receipts and excludes ground-constant lemmas", async () => {
     const r = getExamplesReceipt()
-    const badFindings = r.findings.filter((f) => f.level === "smt-proved" && isPureSyntacticFrameworkRule(f.code))
-    expect(badFindings).toEqual([])
-
-    const badProved = r.proved.filter((p) => p.level === "smt-proved" && (matchesPureSyntacticRuleId(p.subject) || matchesPureSyntacticRuleId(p.property)))
-    expect(badProved).toEqual([])
+    const file = "react/SyncStoreTear.tsx"
+    // JSON does not preserve the WeakMap-backed capability. Replay the exact
+    // module and authenticate fresh receipts for the same rules and outcomes.
+    const cursor = receiptCursor()
+    const replay = await verifySyncStore([{ path: file, code: readFileSync(join(EXAMPLES, file), "utf8") }])
+    const snapshot = "deep/react/react-sync-store-unstable-snapshot"
+    const subscribe = "deep/react/react-sync-store-subscribe-leak"
+    const isStore = (id: string) => /^(?:deep\/react\/)?react-sync-store-/.test(id)
+    const errors = r.findings.filter((f) => f.level === "smt-proved" && isStore(f.code))
+    const claims = r.proved.filter((p) => p.level === "smt-proved" && (isStore(p.ruleId ?? "") || isStore(p.property)))
+    expect(errors).toContainEqual(expect.objectContaining({ code: snapshot, location: file + ":29" }))
+    expect(claims).toContainEqual(expect.objectContaining({ ruleId: subscribe, file, line: 29 }))
+    for (const finding of errors) {
+      expect(
+        replay.findings.some(
+          (f) => "deep/react/" + f.code === finding.code && f.file + ":" + f.line === finding.location && f.level === finding.level && f.counterexample === finding.counterexample
+        )
+      ).toBe(true)
+      const token = replay.receipts.find((x) => x.ruleId === finding.code && x.projection === "violated")
+      expect(verifyEngineReceipt(token, finding.code, ["bayleaf"], cursor)).toMatchObject({ ok: true, meta: { status: "verified", projection: "violated" } })
+    }
+    for (const claim of claims) {
+      const rule = claim.ruleId ?? claim.property
+      expect(replay.proved).toContainEqual(expect.objectContaining({ ruleId: rule, file: claim.file, line: claim.line, level: claim.level, detail: claim.detail }))
+      const token = replay.receipts.find((x) => x.ruleId === rule && x.projection === "holds")
+      expect(verifyEngineReceipt(token, rule, ["bayleaf"], cursor)).toMatchObject({ ok: true, meta: { status: "verified", projection: "holds" } })
+    }
 
     const composeDirs = ["nextjs", "http", "db", "prisma", "vue", "svelte", "solid", "angular"]
     const bannedHits: string[] = []
@@ -221,13 +229,22 @@ describe("built-CLI proof integrity across examples/", () => {
 })
 
 describe("fail-closed syntax and solver checks via built CLI", () => {
-  test("unparseable .ts emits inconclusive core/parse-error, exits 3 under --strict, and never emits oracle-checked", () => {
+  test("unparseable .ts emits core/parse-error with passed=false and exits 1 (even without --strict)", () => {
     const dir = makeTempDir("sp-pi-parse-")
     writeFileSync(join(dir, "broken.ts"), "export function broken((a: number, b: { return a +\n", "utf8")
 
+    const defaultRes = runDistCli(["check", dir, "--json", "--no-cache"])
+    expect(defaultRes.status).toBe(1)
+    const defaultParsed = JSON.parse(defaultRes.stdout) as VerificationReceipt
+    expect(defaultParsed.passed).toBe(false)
+    expect(defaultParsed.inconclusive).toBe(true)
+    expect(defaultParsed.findings.some((f) => f.code === "core/parse-error" && f.severity === "inconclusive")).toBe(true)
+    expect(defaultParsed.proved.some((p) => p.level === "oracle-checked")).toBe(false)
+
     const strictRes = runDistCli(["check", dir, "--strict", "--json", "--no-cache"])
-    expect(strictRes.status).toBe(3)
+    expect(strictRes.status).toBe(1)
     const parsed = JSON.parse(strictRes.stdout) as VerificationReceipt
+    expect(parsed.passed).toBe(false)
     expect(parsed.inconclusive).toBe(true)
     expect(parsed.findings.some((f) => f.code === "core/parse-error" && f.severity === "inconclusive")).toBe(true)
     expect(parsed.proved.some((p) => p.level === "oracle-checked")).toBe(false)
@@ -237,7 +254,6 @@ describe("fail-closed syntax and solver checks via built CLI", () => {
     const dir = makeTempDir("sp-pi-nosolver-")
     const escrowContract = readFileSync(join(EXAMPLES, "typescript/EscrowSplitContracts.ts"), "utf8")
     const tabMachine = readFileSync(join(EXAMPLES, "exact/TabSelection.ts"), "utf8")
-    writeFileSync(join(dir, "EscrowSplitContracts.ts"), escrowContract, "utf8")
     writeFileSync(join(dir, "TabSelection.ts"), tabMachine, "utf8")
 
     const isolatedEnv: NodeJS.ProcessEnv = {
@@ -248,17 +264,37 @@ describe("fail-closed syntax and solver checks via built CLI", () => {
       BAYLEAF_NATIVE_ADDON_PATH: "/nonexistent/bayleaf.node",
     }
 
-    const proveRes = runDistCli(["prove", dir, "--strict", "--json", "--no-cache"], isolatedEnv)
-    expect(proveRes.status).not.toBe(0)
-    expect(proveRes.status).toBe(3)
-    const proveReceipt = JSON.parse(proveRes.stdout) as VerificationReceipt
-    expect(proveReceipt.findings.some((f) => f.severity === "inconclusive")).toBe(true)
+    for (const cmd of ["prove", "check"]) {
+      const result = runDistCli([cmd, dir, "--strict", "--json", "--no-cache"], isolatedEnv)
+      expect(result.status).toBe(3)
+      const receipt = JSON.parse(result.stdout) as VerificationReceipt
+      expect(receipt.inconclusive).toBe(true)
+      expect(receipt.findings).toContainEqual(expect.objectContaining({ location: "TabSelection.ts", severity: "inconclusive" }))
+      expect(receipt.proved.some((c) => c.subject === "TabSelection.ts")).toBe(false)
+    }
 
-    const checkRes = runDistCli(["check", dir, "--strict", "--json", "--no-cache"], isolatedEnv)
-    expect(checkRes.status).not.toBe(0)
-    expect(checkRes.status).toBe(3)
-    const checkReceipt = JSON.parse(checkRes.stdout) as VerificationReceipt
-    expect(checkReceipt.findings.some((f) => f.severity === "inconclusive")).toBe(true)
+    // An independent concrete Float64 counterexample still fails the run
+    // when the machine proof and other contract remain undecided.
+    writeFileSync(join(dir, "EscrowSplitContracts.ts"), escrowContract, "utf8")
+    for (const cmd of ["prove", "check"]) {
+      const result = runDistCli([cmd, dir, "--strict", "--json", "--no-cache"], isolatedEnv)
+      expect(result.status).toBe(1)
+      const receipt = JSON.parse(result.stdout) as VerificationReceipt
+      expect(receipt.passed).toBe(false)
+      expect(receipt.inconclusive).toBe(true)
+      expect(receipt.findings).toContainEqual(expect.objectContaining({ location: "TabSelection.ts", severity: "inconclusive" }))
+      expect(receipt.findings).toContainEqual(expect.objectContaining({ location: "EscrowSplitContracts.ts:9", severity: "inconclusive", code: "ts/contract-error" }))
+      expect(receipt.findings).toContainEqual(
+        expect.objectContaining({
+          location: "EscrowSplitContracts.ts:18",
+          severity: "error",
+          code: "ts/contract-violation",
+          level: "property-checked",
+          counterexample: expect.stringContaining("totalCents = 1, result = 0"),
+        })
+      )
+      expect(receipt.proved.some((c) => c.level === "smt-proved")).toBe(false)
+    }
   }, 45_000)
 
   test("zero-install check passes without z3 or bayleaf on PATH and direct calls avoid child processes", async () => {
@@ -350,21 +386,25 @@ describe("feedback probe regressions (auth, TOCTOU, ping-pong, jank, cache, vacu
       codeFiles: [
         {
           path: "app/noop.ts",
-          code: `"use server"\nasync function auth() {}\nexport async function a(id: string) { await auth(); await prisma.billing.update({ where: { id }, data: { paid: true } }) }`,
+          code: `"use server"\n/** @screenproof-persistence */ declare const prisma: any\nasync function auth() {}\nexport async function a(id: string) { await auth(); await prisma.billing.update({ where: { id }, data: { paid: true } }) }`,
         },
-        { path: "app/unchecked.ts", code: `"use server"\nexport async function b(id: string) { await auth(); await prisma.user.delete({ where: { id } }) }` },
+        {
+          path: "app/unchecked.ts",
+          code: `"use server"\n/** @screenproof-persistence */ declare const prisma: any\nexport async function b(id: string) { await auth(); await prisma.user.delete({ where: { id } }) }`,
+        },
         {
           path: "app/safe.ts",
-          code: `"use server"\nexport async function c(id: string) { const who = await loadPrincipal(); if (who === null || !who.admin) throw new Error("forbidden"); await prisma.audit.create({ data: { id } }) }`,
+          code: `"use server"\n/** @screenproof-persistence */ declare const prisma: any\ndeclare function loadPrincipal(): Promise<{admin:boolean} | null>\nexport async function c(id: string) { const who = await loadPrincipal(); if (who === null || !who.admin) throw new Error("forbidden"); await prisma.audit.create({ data: { id } }) }`,
         },
       ],
       tsxFiles: [],
       allProjectPaths: ["app/noop.ts", "app/unchecked.ts", "app/safe.ts"],
+      options: { authFunctions: ["loadPrincipal"] },
     })
     expect(nextRes.findings.some((f) => f.location.startsWith("app/noop.ts"))).toBe(true)
     expect(nextRes.findings.some((f) => f.location.startsWith("app/unchecked.ts"))).toBe(true)
     expect(nextRes.findings.some((f) => f.location.startsWith("app/safe.ts"))).toBe(false)
-    expect(nextRes.proved.some((p) => p.subject === "nextjs/server-action-auth" && p.level === "smt-proved")).toBe(true)
+    expect(nextRes.proved.some((p) => p.ruleId === "nextjs/server-action-auth" && p.file === "app/safe.ts" && p.level === "smt-proved")).toBe(true)
 
     const rscBad = await verifyPermissionXsLeak([
       {
@@ -378,7 +418,7 @@ describe("feedback probe regressions (auth, TOCTOU, ping-pong, jank, cache, vacu
     const rscSafe = await verifyPermissionXsLeak([
       {
         path: "app/admin/page.tsx",
-        code: `export async function AdminPage() { const who = await loadPrincipal(); if (who === null || !who.admin) throw new Error("forbidden"); const rows = await prisma.auditLog.findMany(); return <AdminGuard>{rows}</AdminGuard> }`,
+        code: `export async function AdminPage() { const who = await getSession(); if (who === null || !who.admin) throw new Error("forbidden"); const rows = await prisma.auditLog.findMany(); return <AdminGuard>{rows}</AdminGuard> }`,
       },
     ])
     expect(rscSafe.ok).toBe(true)
@@ -388,11 +428,11 @@ describe("feedback probe regressions (auth, TOCTOU, ping-pong, jank, cache, vacu
       codeFiles: [
         {
           path: "src/express.ts",
-          code: `import express from "express"\nconst app = express()\nfunction authMiddleware(req: any, res: any, next: any) { next() }\napp.post("/bad", authMiddleware, async (req, res) => { await db.item.create({ data: req.body }); res.json({ ok: true }) })\nasync function verifyCaller(req: any) { if (!req.headers.authorization) throw new Error("401") }\napp.post("/good", async (req, res) => { await verifyCaller(req); await db.item.create({ data: req.body }); res.json({ ok: true }) })`,
+          code: `import express from "express"\n/** @screenproof-persistence */ declare const db: any\n/** @screenproof-auth */ declare function validateSession(token: string): Promise<void>\nconst app = express()\nfunction authMiddleware(req: any, res: any, next: any) { next() }\napp.post("/bad", authMiddleware, async (req, res) => { await db.item.create({ data: req.body }); res.json({ ok: true }) })\nasync function verifyCaller(req: any) { if (!req.headers.authorization) throw new Error("401"); await validateSession(req.headers.authorization) }\napp.post("/good", async (req, res) => { await verifyCaller(req); await db.item.create({ data: req.body }); res.json({ ok: true }) })`,
         },
         {
           path: "src/hono.ts",
-          code: `import { Hono } from "hono"\nconst app = new Hono()\nasync function authMiddleware(c: any, next: any) { await next() }\napp.post("/hono-bad", authMiddleware, async (c) => { await db.item.create({ data: {} }); return c.json({ ok: true }) })`,
+          code: `import { Hono } from "hono"\n/** @screenproof-persistence */ declare const db: any\nconst app = new Hono()\nasync function authMiddleware(c: any, next: any) { await next() }\napp.post("/hono-bad", authMiddleware, async (c) => { await db.item.create({ data: {} }); return c.json({ ok: true }) })`,
         },
       ],
       tsxFiles: [],
@@ -400,7 +440,7 @@ describe("feedback probe regressions (auth, TOCTOU, ping-pong, jank, cache, vacu
     })
     expect(httpRes.findings.some((f) => f.code === "http/unauthenticated-mutation" && f.location.startsWith("src/express.ts"))).toBe(true)
     expect(httpRes.findings.some((f) => f.code === "http/unauthenticated-mutation" && f.location.startsWith("src/hono.ts"))).toBe(true)
-    expect(httpRes.proved.some((p) => p.subject === "http/unauthenticated-mutation" && p.level === "smt-proved")).toBe(true)
+    expect(httpRes.proved.some((p) => p.ruleId === "http/unauthenticated-mutation" && p.file === "src/express.ts" && p.level === "smt-proved")).toBe(true)
   }, 45_000)
 
   test("Probe 2: bare prisma.$transaction flagged with real Z3 witness; Serializable proved unsat", async () => {
@@ -424,32 +464,34 @@ describe("feedback probe regressions (auth, TOCTOU, ping-pong, jank, cache, vacu
     expect(bad?.counterexample).toMatch(/balance\s*=\s*\d+/)
     expect(bad?.counterexample ?? "").not.toContain("Initial balance 100")
     expect(dbRes.findings.some((f) => f.location.startsWith("src/good.ts"))).toBe(false)
-    expect(dbRes.proved.some((p) => p.subject === "db/toctou-double-spend" && p.level === "smt-proved")).toBe(true)
+    expect(dbRes.proved.some((p) => p.ruleId === "db/toctou-double-spend" && p.level === "smt-proved")).toBe(true)
   }, 30_000)
 
   test("Probe 3: guarded ping-pong proved smt-proved; helper-cloned ping-pong caught", async () => {
+    const cursor = receiptCursor()
     const guarded = await verifyPingPong([
       {
         path: "SearchPage.tsx",
-        code: `export function SearchPage() { const [filters, setFilters] = useState({ page: 1 }); return <FilterBar filters={filters} onChange={(next) => setFilters({ ...next })} /> }`,
+        code: `import { useState } from "react"\nimport { FilterBar } from "./FilterBar"\nexport function SearchPage() { const [filters, setFilters] = useState({ page: 1 }); return <FilterBar filters={filters} onChange={(next) => setFilters({ ...next })} /> }`,
       },
       {
         path: "FilterBar.tsx",
-        code: `export function FilterBar({ filters, onChange }: any) { useEffect(() => { if (filters.page !== 1) onChange({ ...filters, page: 1 }) }, [filters, onChange]); return null }`,
+        code: `import { useEffect } from "react"\nexport function FilterBar({ filters, onChange }: any) { useEffect(() => { if (filters.page !== 1) onChange({ ...filters, page: 1 }) }, [filters, onChange]); return null }`,
       },
     ])
     expect(guarded.ok).toBe(true)
     expect(guarded.proofLevel).toBe("smt-proved")
     expect(guarded.findings).toHaveLength(0)
+    expect(verifyEngineReceipt(guarded.receipts[0], "deep/react/react-tree-ping-pong-divergence", ["smt"], cursor)).toMatchObject({ ok: true, meta: { status: "unsat" } })
 
     const cloned = await verifyPingPong([
       {
         path: "SearchPage.tsx",
-        code: `const clone = (o: any) => ({ ...o })\nexport function SearchPage() { const [filters, setFilters] = useState({ page: 1 }); return <FilterBar filters={filters} onChange={(next) => setFilters(clone(next))} /> }`,
+        code: `import { useState } from "react"\nimport { FilterBar } from "./FilterBar"\nconst clone = (o: any) => ({ ...o })\nexport function SearchPage() { const [filters, setFilters] = useState({ page: 1 }); return <FilterBar filters={filters} onChange={(next) => setFilters(clone(next))} /> }`,
       },
       {
         path: "FilterBar.tsx",
-        code: `const clone = (o: any) => ({ ...o })\nexport function FilterBar({ filters, onChange }: any) { useEffect(() => { onChange(clone(filters)) }, [filters, onChange]); return null }`,
+        code: `import { useEffect } from "react"\nconst clone = (o: any) => ({ ...o })\nexport function FilterBar({ filters, onChange }: any) { useEffect(() => { onChange(clone(filters)) }, [filters, onChange]); return null }`,
       },
     ])
     expect(cloned.ok).toBe(false)

@@ -145,6 +145,12 @@ module ReactReconcileHydration {
     ActivityState(nextMode, s.preservedState, nextMode == Visible, s.mounted)
   }
 
+  predicate ResourcePaused(s: ActivityState, target: ActivityMode, owned: nat, liveAfterCleanup: set<nat>)
+  {
+    var next := ToggleActivity(s, target);
+    ActivityInv(s) && ActivityInv(next) && (next.effectsActive || owned !in liveAfterCleanup)
+  }
+
   function RunActivityToggles(s: ActivityState, modes: seq<ActivityMode>): ActivityState
     decreases |modes|
   {
@@ -218,14 +224,21 @@ module ReactReconcileHydration {
   {
   }
 
-  // 4. INV-WIRE: RSC Flight serializable boundary safety.
+  // 4. Flight value algebra. Scalar payloads are interned by the front end.
+  // This models structured values and reference tokens, independent of chunk
+  // order and the spelling/compression of bytes on the transport.
+  datatype WireToken = UndefinedToken | BigIntToken | DateToken | NumberToken
+                     | RegistryToken | ActionToken | BinaryToken | BackReference
   datatype WireVal =
     | WNull
     | WBool(b: bool)
     | WInt(i: int)
     | WString(s: int)
+    | WToken(ty: WireToken, id: int)
     | WArray(elems: seq<WireVal>)
     | WObject(keys: seq<int>, vals: seq<WireVal>)
+    | WSet(members: seq<WireVal>)
+    | WMap(domain: seq<WireVal>, range: seq<WireVal>)
     | WFunction(fnId: nat)
     | WClassInst(clsId: nat)
     | WSymbol(symId: nat)
@@ -233,43 +246,142 @@ module ReactReconcileHydration {
   predicate AllSerializable(vs: seq<WireVal>)
     decreases vs
   {
-    if |vs| == 0 then true
-    else IsSerializable(vs[0]) && AllSerializable(vs[1..])
+    |vs| == 0 || (IsSerializable(vs[0]) && AllSerializable(vs[1..]))
   }
 
   predicate IsSerializable(v: WireVal)
     decreases v
   {
     match v {
-      case WNull => true
-      case WBool(_) => true
-      case WInt(_) => true
-      case WString(_) => true
       case WArray(es) => AllSerializable(es)
       case WObject(ks, vs) => |ks| == |vs| && AllSerializable(vs)
+      case WSet(es) => AllSerializable(es)
+      case WMap(ks, vs) => |ks| == |vs| && AllSerializable(ks) && AllSerializable(vs)
       case WFunction(_) => false
       case WClassInst(_) => false
       case WSymbol(_) => false
+      case _ => true
     }
   }
 
-  datatype FlightResult = FlightOk(payload: WireVal) | FlightRejected
+  datatype Packet =
+    | PNull
+    | PBit(bit: int)
+    | PInteger(num: int)
+    | PText(text: int)
+    | PToken(kind: WireToken, ident: int)
+    | PList(unique: bool, items: seq<Packet>)
+    | PFields(names: seq<int>, fields: seq<Packet>)
+    | PTable(indices: seq<Packet>, entries: seq<Packet>)
+    | PUnsupported
+
+  function EncodeValues(vs: seq<WireVal>): seq<Packet>
+    decreases vs
+  {
+    if |vs| == 0 then [] else [EncodeValue(vs[0])] + EncodeValues(vs[1..])
+  }
+
+  function EncodeValue(v: WireVal): Packet
+    decreases v
+  {
+    match v {
+      case WNull => PNull
+      case WBool(b) => PBit(if b then 1 else 0)
+      case WInt(i) => PInteger(i)
+      case WString(s) => PText(s)
+      case WToken(t, i) => PToken(t, i)
+      case WArray(es) => PList(false, EncodeValues(es))
+      case WSet(es) => PList(true, EncodeValues(es))
+      case WObject(ks, vs) => PFields(ks, EncodeValues(vs))
+      case WMap(ks, vs) => PTable(EncodeValues(ks), EncodeValues(vs))
+      case _ => PUnsupported
+    }
+  }
+
+  predicate ValidPackets(ps: seq<Packet>)
+    decreases ps
+  {
+    |ps| == 0 || (ValidPacket(ps[0]) && ValidPackets(ps[1..]))
+  }
+
+  predicate ValidPacket(p: Packet)
+    decreases p
+  {
+    match p {
+      case PUnsupported => false
+      case PBit(i) => i == 0 || i == 1
+      case PList(_, ps) => ValidPackets(ps)
+      case PFields(names, ps) => |names| == |ps| && ValidPackets(ps)
+      case PTable(ks, vs) => |ks| == |vs| && ValidPackets(ks) && ValidPackets(vs)
+      case _ => true
+    }
+  }
+
+  function DecodeValues(ps: seq<Packet>): seq<WireVal>
+    decreases ps
+  {
+    if |ps| == 0 then [] else [DeserializeFlight(ps[0])] + DecodeValues(ps[1..])
+  }
+
+  function DeserializeFlight(p: Packet): WireVal
+    decreases p
+  {
+    match p {
+      case PNull => WNull
+      case PBit(i) => WBool(i == 1)
+      case PInteger(i) => WInt(i)
+      case PText(s) => WString(s)
+      case PToken(t, i) => WToken(t, i)
+      case PList(u, ps) => if u then WSet(DecodeValues(ps)) else WArray(DecodeValues(ps))
+      case PFields(ks, vs) => WObject(ks, DecodeValues(vs))
+      case PTable(ks, vs) => WMap(DecodeValues(ks), DecodeValues(vs))
+      case PUnsupported => WNull
+    }
+  }
+
+  datatype FlightResult = FlightOk(payload: Packet) | FlightRejected
 
   function SerializeFlight(v: WireVal): FlightResult
   {
-    if IsSerializable(v) then FlightOk(v) else FlightRejected
+    var p := EncodeValue(v);
+    if ValidPacket(p) then FlightOk(p) else FlightRejected
   }
 
-  function DeserializeFlight(p: WireVal): WireVal
+  lemma FlightSequenceRoundTrip(vs: seq<WireVal>)
+    ensures |EncodeValues(vs)| == |vs|
+    ensures ValidPackets(EncodeValues(vs)) <==> AllSerializable(vs)
+    ensures AllSerializable(vs) ==> DecodeValues(EncodeValues(vs)) == vs
+    decreases vs
   {
-    p
+    if |vs| > 0 {
+      FlightValueRoundTrip(vs[0]);
+      FlightSequenceRoundTrip(vs[1..]);
+      var ps := EncodeValues(vs);
+      assert ps[0] == EncodeValue(vs[0]);
+      assert ps[1..] == EncodeValues(vs[1..]);
+      assert [vs[0]] + vs[1..] == vs;
+    }
   }
 
-  // INV-WIRE: Boundary accepts if and only if value is recursively serializable, preserving value on roundtrip.
+  lemma FlightValueRoundTrip(v: WireVal)
+    ensures ValidPacket(EncodeValue(v)) <==> IsSerializable(v)
+    ensures IsSerializable(v) ==> DeserializeFlight(EncodeValue(v)) == v
+    decreases v
+  {
+    match v {
+      case WArray(es) => FlightSequenceRoundTrip(es);
+      case WSet(es) => FlightSequenceRoundTrip(es);
+      case WObject(ks, vs) => FlightSequenceRoundTrip(vs);
+      case WMap(ks, vs) => FlightSequenceRoundTrip(ks); FlightSequenceRoundTrip(vs);
+      case _ =>
+    }
+  }
+
   lemma FlightBoundarySound(v: WireVal)
     ensures SerializeFlight(v).FlightOk? <==> IsSerializable(v)
     ensures IsSerializable(v) ==> DeserializeFlight(SerializeFlight(v).payload) == v
   {
+    FlightValueRoundTrip(v);
   }
 
   // Nesting a function at any depth inside arrays/objects is always rejected.
@@ -285,8 +397,50 @@ module ReactReconcileHydration {
     ensures SerializeFlight(NestInArrays(WFunction(fnId), depth)) == FlightRejected
     decreases depth
   {
+    FlightBoundarySound(NestInArrays(WFunction(fnId), depth));
     if depth > 0 {
       NestedFunctionAlwaysRejected(fnId, depth - 1);
+    }
+  }
+
+  // A checked value controls a checkbox or radio. Other input types
+  // and text fields take their control mode from the value property.
+  datatype FieldKind = ValueField | CheckField
+  datatype Presence = Missing | Supplied
+  datatype FormInput = FormInput(kind: FieldKind, value: Presence, checked: Presence)
+  function BindingOf(input: FormInput): Presence
+  {
+    if input.kind.CheckField? then input.checked else input.value
+  }
+
+  predicate StableBinding(previous: FormInput, following: FormInput)
+  {
+    BindingOf(previous) == BindingOf(following)
+  }
+
+  lemma ValueDoesNotControlChecks(left: Presence, right: Presence, checked: Presence)
+    ensures StableBinding(FormInput(CheckField,left,checked),FormInput(CheckField,right,checked))
+    ensures !StableBinding(FormInput(CheckField,left,Missing),FormInput(CheckField,right,Supplied))
+  {
+  }
+
+  predicate PairwiseKeys(left: Child, right: Child)
+  {
+    left.key != right.key
+  }
+
+  lemma PairwiseUnique(left: Child, right: Child)
+    ensures PairwiseKeys(left,right) <==> UniqueKeys([left,right])
+  {
+    var siblings := [left,right];
+    if PairwiseKeys(left,right) {
+      forall i,j | 0 <= i < j < |siblings|
+        ensures siblings[i].key != siblings[j].key
+      {
+        assert i == 0 && j == 1;
+      }
+    } else if UniqueKeys(siblings) {
+      assert siblings[0].key != siblings[1].key;
     }
   }
 }

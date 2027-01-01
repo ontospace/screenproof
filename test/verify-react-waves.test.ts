@@ -138,6 +138,7 @@ describe("P32 RenderCostProof verification", () => {
 
   test("statically detects broken memo props, inline Context Provider value, and nested maps", async () => {
     const badSrc = `
+      const ThemeContext = React.createContext({})
       const Row = React.memo(({ style, onClick }: { style: object; onClick: () => void }) => <div />)
       export function Grid({ rows }: { rows: { cells: string[] }[] }) {
         return (

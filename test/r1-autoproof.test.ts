@@ -11,22 +11,26 @@ const ROOT = resolve(import.meta.dir, "..")
 
 describe("Round 1: P0 auto-proof fixes", () => {
   test("P0-1: no false proved claims on mutated/multiplicative for loops", async () => {
-    const cases = [
+    const nonTermCases = [
       { path: "src/loop-dec.ts", code: `export function f(n: number) { for (let i = 0; i < n; i++) { i--; } }` },
-      { path: "src/loop-pop.ts", code: `export function f(arr: number[]) { for (let i = 0; i < arr.length; i++) { arr.pop(); arr[i]!; } }` },
       { path: "src/loop-assign.ts", code: `export function f(arr: number[]) { for (let i = 0; i < arr.length; i++) { i = 100; arr[i]!; } }` },
       { path: "src/loop-mul.ts", code: `export function f(n: number) { for (let i = 0; i < n; i *= 2) {} }` },
     ]
-    for (const c of cases) {
+    for (const c of nonTermCases) {
       const res = await runAutoProofs([c])
       expect(res.proved.some((p) => p.property.startsWith("ts/non-termination:"))).toBe(false)
       expect(res.proved.some((p) => p.property.startsWith("ts/bounds-out-of-range:"))).toBe(false)
     }
-    const dec = await runAutoProofs([cases[0]!])
+    // `arr.pop()` in `for (let i = 0; i < arr.length; i++)` strictly shrinks `arr.length - i` (terminates),
+    // while `arr[i]!` remains out of bounds and must never be proved safe.
+    const popRes = await runAutoProofs([{ path: "src/loop-pop.ts", code: `export function f(arr: number[]) { for (let i = 0; i < arr.length; i++) { arr.pop(); arr[i]!; } }` }])
+    expect(popRes.proved.some((p) => p.property.startsWith("ts/bounds-out-of-range:"))).toBe(false)
+    expect(popRes.findings.some((f) => f.code === "ts/bounds-out-of-range")).toBe(true)
+    const dec = await runAutoProofs([nonTermCases[0]!])
     expect(dec.findings.some((f) => f.code === "ts/non-termination")).toBe(true)
-    const assign = await runAutoProofs([cases[2]!])
+    const assign = await runAutoProofs([nonTermCases[1]!])
     expect(assign.findings.some((f) => f.code === "ts/non-termination")).toBe(true)
-    const mul = await runAutoProofs([cases[3]!])
+    const mul = await runAutoProofs([nonTermCases[2]!])
     expect(mul.findings.some((f) => f.code === "ts/non-termination")).toBe(true)
   })
 
@@ -222,11 +226,19 @@ export function exhaustiveNum(x: number) { if (x >= 0) return 1; if (x < 0) retu
 export function exhaustiveBool(b: boolean) { if (b) return 1; else if (!b) return 2; else return 3; }
 export function afterReturn() { return 1; const x = 2; return x; }
 export function afterFail() { fail(); return 1; }
+export function exhaustiveWithNaN(x: number) { if (Number.isNaN(x)) return 2; if (x >= 0) return 1; if (x < 0) return -1; return 0; }
+export function exhaustiveChecked(x:number){if(typeof x!=="number")return 3;if(Number.isNaN(x))return 2;if(x>=0)return 1;if(x<0)return -1;return 0;}
 `,
       },
     ])
     const unr = res.findings.filter((f) => f.code === "ts/unreachable-or-assertion-fail")
-    expect(unr.length).toBeGreaterThanOrEqual(6)
+    expect(new Set(unr.map((f) => f.location))).toEqual(new Set([3, 4, 6, 7, 8, 10].map((line) => "src/unr.ts:" + line)))
+    // NaN reaches exhaustiveNum's fallback. An omitted argument also
+    // reaches exhaustiveWithNaN's fallback after type erasure.
+    const fallback = (x?: number) => (Number.isNaN(x) ? 2 : x! >= 0 ? 1 : x! < 0 ? -1 : 0)
+    expect(fallback()).toBe(0)
+    expect(res.proved.some((p) => p.subject === "src/unr.ts:9" && p.ruleId === "ts/unreachable-or-assertion-fail" && p.property.includes("declared input types"))).toBe(true)
+    expect(unr.every((f) => f.severity === "error")).toBe(true)
   })
 
   test("P1-8: zero false positives on 8 idiomatic safe TypeScript snippets", async () => {
@@ -331,7 +343,7 @@ export function run(cb: (fn: () => void) => void) {
     expect(res.findings.filter((f) => f.code === "ts/unreachable-or-assertion-fail")).toHaveLength(0)
   })
 
-  test("multi-offset bounds guards do not emit false ts/bounds-out-of-range", async () => {
+  test("multi-offset bounds require a lower bound and integral offsets", async () => {
     const res = await runAutoProofs([
       {
         path: "src/multi-offset.ts",
@@ -348,13 +360,26 @@ export function upperOnly(arr: number[], i: number) {
   if (i + 3 < arr.length) return arr[i + 1]! + arr[i + 2]! + arr[i + 3]!;
   return 0;
 }
+export function completeGuard(arr: number[], i: number) {
+  if (Number.isInteger(i) && i >= 0 && i + 3 < arr.length) return arr[i+1]! + arr[i+2]! + arr[i+3]!;
+  return 0;
+}
 `,
       },
     ])
-    expect(res.findings.filter((f) => f.code === "ts/bounds-out-of-range")).toHaveLength(0)
-  })
+    const bounds = res.findings.filter((f) => f.code === "ts/bounds-out-of-range")
+    expect(bounds.map((f) => f.location)).toEqual([3, 3, 3, 7, 7, 7, 11, 11, 11].map((n) => "src/multi-offset.ts:" + n))
+    for (const f of bounds) {
+      expect(f.severity).toBe("error")
+      const index = Number(f.counterexample?.match(/index = ([^,]+)/)?.[1])
+      expect(f.counterexample).toContain("index = ")
+      expect(!Number.isInteger(index) || index < 0).toBe(true)
+    }
+    expect(res.proved.filter((p) => p.subject === "src/multi-offset.ts:15" && p.ruleId === "ts/bounds-out-of-range")).toHaveLength(3)
+    expect(res.findings.filter((f) => f.location === "src/multi-offset.ts:15")).toHaveLength(0)
+  }, 25_000)
 
-  test("implicit-void recursive fallthrough does not emit false ts/non-termination", async () => {
+  test("implicit void fallthrough allows a recursive link, while a guarded depth bounds recursion", async () => {
     const res = await runAutoProofs([
       {
         path: "src/implicit-void-rec.ts",
@@ -366,13 +391,25 @@ export function run(root: Node, cond: boolean) {
   };
   visit(root);
 }
+export function safe(root: Node, cond: boolean, depth:number) {
+  const visit = (n: Node,k:number) => {
+    if (cond && Number.isSafeInteger(k) && k>0 && n.next) return visit(n.next,k-1);
+  };
+  visit(root,depth);
+}
 `,
       },
     ])
-    expect(res.findings.filter((f) => f.code === "ts/non-termination")).toHaveLength(0)
-  })
+    const cycles = res.findings.filter((f) => f.code === "ts/non-termination")
+    expect(cycles).toHaveLength(1)
+    expect(cycles[0]).toMatchObject({ severity: "error", location: "src/implicit-void-rec.ts:4", level: "smt-proved" })
+    expect(cycles[0]?.counterexample).toContain("root.next === root")
+    expect(cycles[0]?.counterexample).toContain("cond = true")
+    expect(res.findings.some((f) => f.code === "ts/unsafe-non-null-assertion" && f.severity === "error" && f.location.endsWith(":5"))).toBe(true)
+    expect(res.proved.some((p) => p.ruleId === "ts/non-termination" && p.subject.endsWith(":10"))).toBe(true)
+  }, 15_000)
 
-  test("|| and && guarded mutual recursion does not emit false ts/non-termination", async () => {
+  test("mutual recursion stalls on large values and decreases on the safe integer domain", async () => {
     const res = await runAutoProofs([
       {
         path: "src/guarded-mutual.ts",
@@ -383,16 +420,30 @@ export function isA(n: number): boolean {
 export function isB(n: number): boolean {
   return n > 0 && isA(n - 1);
 }
+export function safeA(n: number) { if (!Number.isSafeInteger(n)) return false; return n <= 0 || safeB(n-1); }
+export function safeB(n: number) { if (!Number.isSafeInteger(n)) return false; return n > 0 && safeA(n-1); }
 `,
       },
     ])
-    expect(res.findings.filter((f) => f.code === "ts/non-termination")).toHaveLength(0)
-  })
+    const cycles = res.findings.filter((f) => f.code === "ts/non-termination")
+    expect(cycles.map((f) => f.location).sort()).toEqual(["src/guarded-mutual.ts:2", "src/guarded-mutual.ts:5"])
+    for (const f of cycles) {
+      expect(f.severity).toBe("error")
+      expect(f.counterexample).toContain("isA -> isB -> isA")
+      const n = Number(f.counterexample?.match(/n = ([^,]+)/)?.[1])
+      expect(n > 0 && n - 1 === n).toBe(true)
+    }
+    expect(
+      res.proved
+        .filter((p) => p.ruleId === "ts/non-termination")
+        .map((p) => p.subject)
+        .sort()
+    ).toEqual(["src/guarded-mutual.ts:8", "src/guarded-mutual.ts:9"])
+  }, 15_000)
 
   test("non-terminating and OOB for loops emit zero bogus proved claims", async () => {
     const cases = [
       { path: "src/bad-dec.ts", code: `export function f(n: number) { for (let i = 0; i < n; i++) { i--; } }` },
-      { path: "src/bad-pop.ts", code: `export function f(arr: number[]) { for (let i = 0; i < arr.length; i++) { arr.pop(); arr[i]!; } }` },
       { path: "src/bad-mul.ts", code: `export function f(n: number) { for (let i = 0; i < n; i *= 2) {} }` },
     ]
     for (const c of cases) {
@@ -400,5 +451,7 @@ export function isB(n: number): boolean {
       expect(res.proved.some((p) => p.property.startsWith("ts/non-termination:"))).toBe(false)
       expect(res.proved.some((p) => p.property.startsWith("ts/bounds-out-of-range:"))).toBe(false)
     }
+    const popRes = await runAutoProofs([{ path: "src/bad-pop.ts", code: `export function f(arr: number[]) { for (let i = 0; i < arr.length; i++) { arr.pop(); arr[i]!; } }` }])
+    expect(popRes.proved.some((p) => p.property.startsWith("ts/bounds-out-of-range:"))).toBe(false)
   })
 })

@@ -161,7 +161,7 @@ export const verifyJsdocInvariant = async (ctx: JsdocSmtCtx, sf: TsSourceFile, f
     ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
   })
   if (res.status === "unsat") {
-    ctx.proved.push({ subject: `${sf.fileName}:${fnName}`, property: invExpr, level: "smt-proved", detail: "Verified via Z3 QF_LIA" })
+    ctx.proved.push({ ruleId: "core/jsdoc-invariant-violation", subject: `${sf.fileName}:${fnName}`, property: invExpr, level: "smt-proved", detail: "Verified via Z3 QF_LIA" })
     return
   }
   if (res.status === "sat") {
@@ -221,6 +221,7 @@ export const verifyJsdocCleanupBatch = async (ctx: JsdocSmtCtx, obligations: rea
       })
     } else {
       ctx.proved.push({
+        ruleId: "core/jsdoc-cleanup-leak",
         subject: `${ob.fileName}:${ob.line}:${ob.fnName}`,
         property: "cleanup disposer invoked on every exit path",
         level,

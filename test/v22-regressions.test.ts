@@ -73,10 +73,10 @@ describe("v2.2.0 regressions", () => {
     expect(emitted.dfySource).not.toContain("__sp_")
     expect(emitted.dfySource).toContain("type_: string")
     expect(emitted.dfySource).toContain("match_: int")
-    expect(emitted.dfySource).toContain("at: int")
+    expect(emitted.dfySource).toContain("at: Date")
     expect(emitted.dfySource).toContain("as real")
     expect(emitted.dfySource).toContain("i := (i + 1);\n        continue;")
-    expect(emitted.dfySource).toContain("forall c ::")
+    expect(emitted.dfySource).toContain("forall c: int ::")
     expect(emitted.dfySource).not.toContain("(forall c :: :)")
   })
 

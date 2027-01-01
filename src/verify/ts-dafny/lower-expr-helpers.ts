@@ -1,11 +1,15 @@
+import { callbackContext, presentSlot, slotPayload } from "./lower-array-presence"
+import { ownSlot } from "./slot-layout"
 // Helper functions for emitting compact IR snippets, variable substitution, and sound filter lowering.
 import type { TsExpression } from "./../ast-utils"
 import type { ExprLowerCtx } from "./lower-expr"
 import { substExprDeep } from "./lower-soundness"
-import { irTypeToClass } from "./lower-types"
 import type { IrExpr, IrFunction, IrParam, IrType, TrustBoundaryNote } from "./types"
 
 const ALLOWED_FILTER_CALLS = new Set([
+  "SpUtf16MaybeStringEq",
+  "SpUtf16StringEq",
+  "SpUtf16StringOrder",
   "MathMin",
   "MathMax",
   "MathAbs",
@@ -33,6 +37,9 @@ const ALLOWED_FILTER_CALLS = new Set([
   "StrPadStart",
   "StrPadEnd",
   "StrJoin",
+  "StrJoinSlots",
+  "SpReadSlot",
+  "SpReadSlots",
   "IntToString",
   "BoolToString",
   "SeqIncludes",
@@ -42,7 +49,10 @@ const ALLOWED_FILTER_CALLS = new Set([
   "SeqSlice",
   "SeqReverse",
   "SeqAt",
+  "SeqAtOption",
   "MapGet",
+  "MapGetOption",
+  "Some",
   "OptionIsSome",
   "OptionGetOr",
   "IsSafeInt",
@@ -64,6 +74,7 @@ export const isSafeFilterBody = (e: IrExpr): boolean => {
     case "ternary":
       return isSafeFilterBody(e.cond) && isSafeFilterBody(e.thenExpr) && isSafeFilterBody(e.elseExpr)
     case "field":
+    case "isVariant":
     case "len":
       return isSafeFilterBody(e.target)
     case "index":
@@ -99,6 +110,7 @@ export const collectFreeVars = (e: IrExpr, bound: ReadonlySet<string>, out: Set<
       collectFreeVars(e.elseExpr, bound, out)
       return
     case "field":
+    case "isVariant":
     case "len":
       collectFreeVars(e.target, bound, out)
       return
@@ -184,17 +196,11 @@ export const lowerFilterCall = (
 
   const paramName = param.name.text
   const predTrust: TrustBoundaryNote[] = []
-  const predNarrow = new Set(ctx.narrowedOptions)
-  predNarrow.delete(paramName)
-  const predVarTypes = new Map(ctx.varTypes)
-  predVarTypes.set(paramName, irTypeToClass(elemType))
-  const predIrTypes = new Map(ctx.irVarTypes)
-  predIrTypes.set(paramName, elemType)
+  const guarded = ctx.typeEnv?.slotValues === true
+  if (guarded && (elemType.kind !== "option" || !elemType.holeOnly)) return
+  const valueType = elemType.kind === "option" && elemType.holeOnly ? elemType.inner : elemType
   const predCtx: ExprLowerCtx = {
-    ...ctx,
-    varTypes: predVarTypes,
-    irVarTypes: predIrTypes,
-    narrowedOptions: predNarrow,
+    ...callbackContext(ctx, paramName, valueType),
     addTrustNote: (n) => {
       predTrust.push(n)
     },
@@ -220,9 +226,16 @@ export const lowerFilterCall = (
   const seqType: IrType = { kind: "seq", elem: elemType }
   const sVar: IrExpr = { kind: "var", name: sName }
   const headExpr: IrExpr = { kind: "index", target: sVar, index: { kind: "int", value: 0 } }
-  const predHead = substExprDeep(bodyIr, new Map([[paramName, headExpr]]))
-  const predResultAtK = substExprDeep(bodyIr, new Map([[paramName, { kind: "index", target: { kind: "result" }, index: { kind: "var", name: kName } }]]))
-  const recArgs: IrExpr[] = [{ kind: "raw", code: `${sName}[1..]` }, ...capturedArgs]
+  const predicate = (slot: IrExpr): IrExpr => {
+    const value = guarded ? slotPayload(slot) : slot
+    const test = substExprDeep(bodyIr, new Map([[paramName, value]]))
+    if (slot.kind !== "index") return test
+    return { kind: "binop", op: "&&", left: guarded ? presentSlot(slot) : ownSlot(slot.target, slot.index, false), right: test }
+  }
+  const predHead = predicate(headExpr)
+  const predResultAtK = predicate({ kind: "index", target: { kind: "result" }, index: { kind: "var", name: kName } })
+  ctx.usePrelude("SeqDrop")
+  const recArgs: IrExpr[] = [{ kind: "call", name: "SeqDrop", args: [sVar, { kind: "int", value: 1 }] }, ...capturedArgs]
   const recCall: IrExpr = { kind: "call", name: fnName, args: recArgs }
 
   const helper: IrFunction = {
@@ -294,6 +307,7 @@ export const replaceVarInExpr = (expr: IrExpr, name: string, replacement: IrExpr
       return { ...expr, target: replaceVarInExpr(expr.target, name, replacement), index: replaceVarInExpr(expr.index, name, replacement) }
     case "field":
       return { ...expr, target: replaceVarInExpr(expr.target, name, replacement) }
+    case "isVariant":
     case "len":
       return { ...expr, target: replaceVarInExpr(expr.target, name, replacement) }
     case "quant":

@@ -1,7 +1,7 @@
 // React 18/19 render-commit publication, effect phase ordering, and ref lifecycle kernel.
 // Contracts:
 // - INV-ATOMIC: WIP renders never leak to committed tree; commit swaps atomically.
-// - INV-EFFECTS: mutation -> layout cleanup -> layout setup -> paint -> passive cleanup -> passive setup.
+// - INV-EFFECTS: mutation -> layout cleanup -> layout setup -> optional paint -> passive cleanup -> passive setup.
 // - Cleanup-before-setup ordering per fiber generation.
 // - INV-REFS: balanced attach/detach pairs and unmounted fibers hold no live ref.
 // - Deleted subtree cleanup follows pre-order (parent-before-child) traversal.
@@ -11,7 +11,7 @@ module ReactRenderCommit {
     | Mutation
     | LayoutCleanup
     | LayoutSetup
-    | Paint
+    | YieldPoint
     | PassiveCleanup
     | PassiveSetup
 
@@ -21,7 +21,7 @@ module ReactRenderCommit {
       case Mutation => 0
       case LayoutCleanup => 1
       case LayoutSetup => 2
-      case Paint => 3
+      case YieldPoint => 3
       case PassiveCleanup => 4
       case PassiveSetup => 5
     }
@@ -59,7 +59,9 @@ module ReactRenderCommit {
     }
   }
 
-  // Full commit log emitted for a single commit generation.
+  // YieldPoint marks the boundary at which the browser may get a paint
+  // opportunity. Discrete input and synchronous flushes can run passive
+  // effects before the first paint. The commit log orders effects only.
   function BuildCommitLog(
     cid: nat,
     gen: nat,
@@ -73,12 +75,12 @@ module ReactRenderCommit {
     MakeEntries(cid, Mutation, mutated, gen)
     + MakeEntries(cid, LayoutCleanup, layoutClean, if gen > 0 then gen - 1 else 0)
     + MakeEntries(cid, LayoutSetup, layoutSetup, gen)
-    + [CommitEntry(cid, Paint, 0, gen)]
+    + [CommitEntry(cid, YieldPoint, 0, gen)]
     + MakeEntries(cid, PassiveCleanup, passiveClean, if gen > 0 then gen - 1 else 0)
     + MakeEntries(cid, PassiveSetup, passiveSetup, gen)
   }
 
-  // INV-EFFECTS: Every commit strictly orders Mutation <= LayoutCleanup <= LayoutSetup < Paint < PassiveCleanup <= PassiveSetup.
+  // INV-EFFECTS: Every commit strictly orders Mutation <= LayoutCleanup <= LayoutSetup < YieldPoint < PassiveCleanup <= PassiveSetup.
   lemma BuildCommitLogPreservesPhaseOrder(
     cid: nat,
     gen: nat,
@@ -352,5 +354,104 @@ module ReactRenderCommit {
       var offset := |PreOrder(cs[0])|;
       assert PreOrderList(cs)[offset + k] == cs[idx].id;
     }
+  }
+
+  datatype PaintSchedule = InterveningPaint | SynchronousEffects
+  datatype PaintOrder = BeforePassive | AfterPassive
+  function FirstPaint(policy: PaintSchedule): PaintOrder
+  {
+    if policy.InterveningPaint? then BeforePassive else AfterPassive
+  }
+
+  // Initial commit. Track one concrete receiver/slot at a time.
+  // Ordinals break ties inside the same phase (e.g. descendant layouts).
+  datatype Access = Inspect(at: nat) | Publish | Clear
+  datatype Cell = Cell(present: bool, sampled: bool, available: bool, rank: nat, ordered: bool)
+  function Advance(cell: Cell, target: nat, phaseRank: nat, event: Access): Cell
+  {
+    var inOrder := cell.ordered && cell.rank <= phaseRank;
+    match event {
+      case Inspect(at) =>
+        if at == target then Cell(cell.present, true, cell.present, phaseRank, inOrder)
+        else cell.(rank := phaseRank, ordered := inOrder)
+      case Publish => cell.(present := true, rank := phaseRank, ordered := inOrder)
+      case Clear => cell.(present := false, rank := phaseRank, ordered := inOrder)
+    }
+  }
+
+  predicate PublishedByRead(cell: Cell)
+  {
+    cell.ordered && cell.sampled && cell.available
+  }
+
+  lemma LatePublication(target: nat, r: nat, w: nat)
+    requires r <= w
+    ensures var init := Cell(false,false,false,0,true);
+      var read := Advance(init,target,r,Inspect(target));
+      !PublishedByRead(Advance(read,target,w,Publish))
+  {
+  }
+
+  lemma TimelyPublication(target: nat, r: nat, w: nat)
+    requires w <= r
+    ensures var init := Cell(false,false,false,0,true);
+      var published := Advance(init,target,w,Publish);
+      PublishedByRead(Advance(published,target,r,Inspect(target)))
+  {
+  }
+
+  datatype WorkFrame = IdleFrame | Rendering | Committing | EffectCleanup
+  predicate FlushAllowed(frame: WorkFrame)
+  {
+    frame == IdleFrame
+  }
+
+  datatype Returned = VoidResult | CallbackResult | ObjectResult | ScalarResult | PromiseResult
+  predicate ValidRefReturn(result: Returned)
+  {
+    result.VoidResult? || result.CallbackResult?
+  }
+
+  datatype Completion = Normal | Exceptional | Suspended
+  predicate CompletesOnUnmount(exit: Completion)
+  {
+    exit.Normal?
+  }
+
+  // Each generation starts with the object or imperative handle assigned
+  // at mount. Only reads of the original address depend on detachment.
+  datatype Binding = Binding(address: nat, generation: nat, detached: bool, stable: bool)
+  datatype RefEvent = DetachAt(address: nat) | InspectAt(cell: nat, identity: nat)
+  function Sample(binding: Binding, event: RefEvent): Binding
+  {
+    match event {
+      case DetachAt(address) =>
+        if address == binding.address then binding.(detached := true) else binding
+      case InspectAt(cell, identity) =>
+        if cell == binding.address && binding.detached && identity != binding.generation
+        then binding.(stable := false) else binding
+    }
+  }
+
+  lemma CapturedReadSurvivesDetach(slot: nat, local: nat, mounted: nat)
+    requires local != slot
+    ensures var live := Binding(slot,mounted,false,true);
+      var detached := Sample(live,DetachAt(slot));
+      Sample(detached,InspectAt(local,mounted)).stable
+    ensures var live := Binding(slot,mounted,false,true);
+      var detached := Sample(live,DetachAt(slot));
+      forall v :: v >= 0 && v != mounted ==> !Sample(detached,InspectAt(slot,v)).stable
+  {
+  }
+
+  datatype Dependencies = AlwaysRun | EqualDependencies | ChangedDependencies
+  function NextHandle(previous: nat, replacement: nat, deps: Dependencies): nat
+  {
+    if deps.EqualDependencies? then previous else replacement
+  }
+
+  predicate HandleStable(previous: nat, replacement: nat, deps: Dependencies)
+  {
+    deps.ChangedDependencies? || previous == NextHandle(previous, replacement, deps)
   }
 }

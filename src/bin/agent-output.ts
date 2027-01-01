@@ -2,16 +2,18 @@
 import { existsSync, readFileSync } from "node:fs"
 import { isAbsolute, relative, resolve } from "node:path"
 import type { ReceiptFinding, VerificationReceipt } from "../receipt"
-import { isAutofixableRule } from "../verify/autofix"
+import { autofixFindingKey } from "../verify/autofix"
+import { fixCommand, pathArgument, plannedKeys } from "./fix-hints"
 import { findRuleById } from "./catalog"
 import { EXIT_INCONCLUSIVE, EXIT_OK } from "./cli-args"
-import { isValidHttpUrl } from "./crawl-probe"
+import { isValidHttpUrl } from "../standard/crawl-probe"
 import { parseFindingLocation } from "./format"
 
 const AGENT_FINDINGS_LIMIT = 20
 const MAX_NEXT_FILES = 3
 
 export interface AgentFormatMeta {
+  readonly cli?: import("./cli-args").ParsedCli
   readonly baseDir?: string
   readonly mode?: "app" | "library"
   readonly detectedFrameworks?: readonly string[]
@@ -21,8 +23,8 @@ export interface AgentFormatMeta {
 
 const isFindingFixable = (finding: ReceiptFinding, meta: AgentFormatMeta): boolean => {
   if (meta.suppressFixHint === true) return false
-  if (meta.fixableKeys !== undefined) return meta.fixableKeys.has(`${finding.code}\0${finding.location}`)
-  return isAutofixableRule(finding.code)
+  if (meta.fixableKeys !== undefined) return meta.fixableKeys.has(autofixFindingKey(finding))
+  return false
 }
 
 const agentStatus = (receipt: VerificationReceipt, exitCode: number): string => {
@@ -111,12 +113,13 @@ const collectUniqueFiles = (findings: readonly ReceiptFinding[]): string[] => {
 const buildNextCommands = (findings: readonly ReceiptFinding[], target: string, meta: AgentFormatMeta): string[] => {
   if (findings.length === 0) return []
   const cmds: string[] = []
-  if (meta.suppressFixHint !== true && findings.some((f) => isFindingFixable(f, meta))) {
-    cmds.push(`screenproof check ${target} --fix --dry-run --diff`)
-    cmds.push(`screenproof check ${target} --fix`)
+  const rules = findings.filter((f) => isFindingFixable(f, meta)).map((f) => f.code)
+  if (rules.length > 0) {
+    const command = fixCommand(target, rules, meta.cli)
+    cmds.push(command + " --dry-run --diff", command)
   }
   for (const file of collectUniqueFiles(findings)) {
-    cmds.push(`screenproof check ${file} --agent`)
+    cmds.push(`screenproof check ${pathArgument(file)} --agent`)
   }
   return cmds
 }
@@ -128,9 +131,12 @@ const optionalAgentMeta = (receipt: VerificationReceipt, meta: AgentFormatMeta) 
 
 /** Format enriched structured JSON output designed for coding agents (`--agent`). */
 export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): string => {
+  if (!meta.suppressFixHint && !meta.fixableKeys) meta = { ...meta, fixableKeys: plannedKeys(receipt.findings, meta.baseDir) }
   const baseDir = meta.baseDir ?? process.cwd()
   const cache = new Map<string, readonly string[] | null>()
-  const shown = receipt.findings.slice(0, AGENT_FINDINGS_LIMIT).map((f) => enrichAgentFinding(f, baseDir, cache, meta))
+  const violations = receipt.findings.filter((f) => f.severity !== "inconclusive")
+  const unresolved = receipt.findings.filter((f) => f.severity === "inconclusive")
+  const shown = [...violations, ...unresolved].slice(0, AGENT_FINDINGS_LIMIT).map((f) => enrichAgentFinding(f, baseDir, cache, meta))
   const payload = {
     schemaVersion: receipt.schemaVersion,
     status: agentStatus(receipt, exitCode),
@@ -140,7 +146,12 @@ export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode:
     ...optionalAgentMeta(receipt, meta),
     detectedFrameworks: meta.detectedFrameworks ?? [],
     provedCount: receipt.proved.length,
+    boundedClaims: receipt.proved.filter((item) => item.bounds?.length || item.level === "bounded-model-checked"),
     findingCount: receipt.findings.length,
+    violationCount: violations.length,
+    inconclusiveCount: unresolved.length,
+    violationsByRule: buildSummaryByRule(violations),
+    inconclusiveByRule: buildSummaryByRule(unresolved),
     truncatedCount: Math.max(0, receipt.findings.length - shown.length),
     summaryByRule: buildSummaryByRule(receipt.findings),
     trustBoundaryCount: receipt.trustBoundary.length,

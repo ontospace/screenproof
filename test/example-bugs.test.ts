@@ -19,7 +19,7 @@ const findBy = (receipt: VerificationReceipt, prefix: string, code: string) => r
 
 describe("examples showcase", () => {
   test("catches curated un-lintable bugs across all frameworks and TypeScript", () => {
-    const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--json", "--no-cache"], {
+    const res = spawnSync(process.execPath, [CLI_PATH, "check", EXAMPLES_DIR, "--config", join(EXAMPLES_DIR, "screenproof.config.json"), "--json", "--no-cache"], {
       cwd: ROOT,
       encoding: "utf8",
       timeout: 45_000,
@@ -29,29 +29,54 @@ describe("examples showcase", () => {
     expect(receipt.passed).toBe(false)
 
     // React (cross-component ping-pong, concurrent useOptimistic, React 19 contracts)
-    expect(findBy(receipt, "react/FilterBar.tsx", "deep/react/react-tree-ping-pong-divergence")?.message).toContain("SearchPage -> FilterBar")
-    expect(findBy(receipt, "react/ConcurrentFeed.tsx", "deep/react/concurrent-optimistic-rollback-clobber")?.counterexample).toMatch(
-      /Deleting at index \d+ before replacing at index \d+|deleteAt\(\d+\)/
-    )
+    expect(findBy(receipt, "react/FilterBar.tsx", "deep/react/react-tree-ping-pong-divergence")).toMatchObject({
+      location: "react/FilterBar.tsx:18",
+      level: "bounded-model-checked",
+      message: expect.stringContaining("SearchPage -> FilterBar"),
+      counterexample: expect.stringContaining("react/FilterBar.tsx:18 -> react/SearchPage.tsx:18"),
+    })
+    const optimistic = findBy(receipt, "react/ConcurrentFeed.tsx", "deep/react/concurrent-optimistic-rollback-clobber")
+    expect(optimistic?.level).toBe("smt-proved")
+    expect(optimistic?.counterexample).toMatch(/Reapplying .* to the same row after a list edit changes its projected value/)
+    const position = /original position=(\d+).*action.index=(\d+).*replayed position=(\d+)/.exec(optimistic?.counterexample ?? "")
+    expect(position).not.toBeNull()
+    expect(position![1]).not.toBe(position![3])
+    expect([position![1], position![3]]).toContain(position![2])
     expect(findBy(receipt, "react/SyncStoreTear.tsx", "deep/react/react-sync-store-unstable-snapshot")).toBeDefined()
     expect(findBy(receipt, "react/TransitionScopeLoss.tsx", "deep/react/react-transition-post-await-scope-loss")).toBeDefined()
     expect(findBy(receipt, "react/ReducerBailout.tsx", "deep/react/react-reducer-inplace-mutation-bailout")).toBeDefined()
 
     // Expo / React Native (identity leak + optimistic cache linearizability)
-    expect(findBy(receipt, "expo/AccountSheet.tsx", "deep/react/identity-leak-missing-key")?.counterexample).toMatch(
-      /selectedUserId="bob"|e\.g\. "bob".*add key=\{selectedUserId\}/
-    )
+    const draft = findBy(receipt, "expo/AccountSheet.tsx", "deep/react/identity-leak-missing-key")
+    expect(draft?.level).toBe("smt-proved")
+    const reused = /initialNote: ("[^"]*") -> ("[^"]*"). The reused NotesDraft renders \1, while a fresh mount renders \2/.exec(draft?.counterexample ?? "")
+    expect(reused).not.toBeNull()
+    expect(reused![1]).not.toBe(reused![2])
     expect(findBy(receipt, "expo/OfflineCartSync.tsx", "deep/concurrency/optimistic-wholesale-rollback")?.counterexample).toMatch(
       /M1 500 rollback erases M2|erases committed Mutation #2/
     )
 
-    // Effect UI (human-legible descriptions, no raw http:cmd jargon)
-    expect(findBy(receipt, "effect/InfiniteFeed.ts", "screenproof/effect-infinite-duplicate-page")).toBeDefined()
-    expect(findBy(receipt, "effect/InfiniteFeed.ts", "screenproof/effect-infinite-page-reset-race")?.message).toContain("previous filter")
-    expect(findBy(receipt, "effect/InfiniteFeed.ts", "screenproof/effect-stream-no-disconnect-pause")).toBeDefined()
-    expect(findBy(receipt, "effect/InfiniteFeed.ts", "screenproof/effect-stream-revocation-not-terminal")).toBeDefined()
-    expect(findBy(receipt, "effect/PaymentRuntime.ts", "effect/missing-layer-dependency")).toBeDefined()
-    expect(findBy(receipt, "effect/PaymentRuntime.ts", "screenproof/effect-command-switch-race")?.message).toContain("older in-flight request")
+    // Effect UI. Require counterexamples from the actual query and dispatch models.
+    const feed = "effect/InfiniteFeed.ts"
+    const payment = "effect/PaymentRuntime.ts"
+    expect(findBy(receipt, feed, "screenproof/effect-infinite-duplicate-page")).toMatchObject({
+      level: "bounded-model-checked",
+      counterexample: 'item from page 1: key "1" → item from page 2: key "2"',
+    })
+    expect(findBy(receipt, feed, "screenproof/effect-infinite-page-reset-race")).toMatchObject({
+      level: "bounded-model-checked",
+      message: expect.stringContaining("new filter"),
+      counterexample: expect.stringContaining("filter.page: undefined → null"),
+    })
+    expect(findBy(receipt, feed, "screenproof/effect-stream-no-disconnect-pause")?.counterexample).toContain("streaming:disconnect")
+    expect(findBy(receipt, feed, "screenproof/effect-stream-revocation-not-terminal")?.counterexample).toContain("revoked:retry")
+    expect(findBy(receipt, feed, "effect/unguarded-stream")?.counterexample).toContain("EventTarget.removeEventListener")
+    expect(findBy(receipt, payment, "effect/missing-layer-dependency")?.counterexample).toContain('Context service lookup "PaymentGateway"')
+    expect(findBy(receipt, payment, "screenproof/effect-command-switch-race")).toMatchObject({
+      level: "bounded-model-checked",
+      message: expect.stringContaining("newer same-group dispatch"),
+      counterexample: expect.stringMatching(/submit 1 .*submit 2 .*deliver result of 1/),
+    })
 
     // Exact (Bayleaf UI machines with concrete readable traces)
     if (hasBayleaf) {
@@ -134,7 +159,11 @@ describe("examples showcase", () => {
     expect(findBy(receipt, "react/CheckoutCart.tsx", "react/lost-updates")).toBeDefined()
     expect(findBy(receipt, "react/CheckoutCart.tsx", "react/async-unmount-race")).toBeDefined()
     expect(findBy(receipt, "nextjs/BillingServerAction.ts", "nextjs/server-action-auth")).toBeDefined()
-    expect(findBy(receipt, "nextjs/api/billing/route.ts", "nextjs/route-handler-auth")).toBeDefined()
+    expect(findBy(receipt, "nextjs/app/api/billing/route.ts", "nextjs/route-handler-auth")).toMatchObject({
+      severity: "warning",
+      level: "smt-proved",
+      counterexample: expect.stringContaining("db.invoice.create begins without verified caller identity"),
+    })
     expect(findBy(receipt, "http/WebhookPayloadMerge.ts", "core/proto-clobber")).toBeDefined()
     expect(findBy(receipt, "prisma/UserSignupRace.ts", "prisma/find-then-create-race")).toBeDefined()
     expect(findBy(receipt, "prisma/UserSignupRace.ts", "prisma/sensitive-field-leak")).toBeDefined()

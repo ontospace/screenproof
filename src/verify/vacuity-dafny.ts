@@ -1,87 +1,8 @@
 // Dafny-specific static vacuity checker (comments, obligations, axioms, contradictions, tautologies).
 import type { VacuityReport } from "./vacuity"
 
-/** Strip Dafny line/block comments, regular strings, verbatim @"..." strings, and '...' char literals while keeping newlines. */
-export const stripDafnyComments = (dfy: string): string => {
-  const len = dfy.length
-  let out = ""
-  let i = 0
-  while (i < len) {
-    const ch = dfy[i]
-    const next = i + 1 < len ? dfy[i + 1] : ""
-    if (ch === "/" && next === "/") {
-      while (i < len && dfy[i] !== "\n") i += 1
-      continue
-    }
-    if (ch === "/" && next === "*") {
-      i += 2
-      while (i < len && !(dfy[i] === "*" && i + 1 < len && dfy[i + 1] === "/")) {
-        if (dfy[i] === "\n") out += "\n"
-        i += 1
-      }
-      i += 2
-      continue
-    }
-    if (ch === "@" && next === '"') {
-      out += '""'
-      i += 2
-      while (i < len) {
-        if (dfy[i] === '"' && i + 1 < len && dfy[i + 1] === '"') {
-          i += 2
-          continue
-        }
-        if (dfy[i] === '"') {
-          i += 1
-          break
-        }
-        if (dfy[i] === "\n") out += "\n"
-        i += 1
-      }
-      continue
-    }
-    if (ch === '"') {
-      out += '""'
-      i += 1
-      while (i < len) {
-        if (dfy[i] === "\\") {
-          i += 2
-          continue
-        }
-        if (dfy[i] === '"') {
-          i += 1
-          break
-        }
-        if (dfy[i] === "\n") out += "\n"
-        i += 1
-      }
-      continue
-    }
-    if (ch === "'" && (i === 0 || !/[A-Za-z0-9_?']/.test(dfy[i - 1] ?? ""))) {
-      out += "''"
-      i += 1
-      while (i < len) {
-        if (dfy[i] === "\\") {
-          i += 2
-          continue
-        }
-        if (dfy[i] === "'") {
-          i += 1
-          break
-        }
-        if (dfy[i] === "\n") {
-          out += "\n"
-          i += 1
-          break
-        }
-        i += 1
-      }
-      continue
-    }
-    out += ch ?? ""
-    i += 1
-  }
-  return out
-}
+import { stripDafnyComments } from "./dafny-strip-comments"
+export { stripDafnyComments } from "./dafny-strip-comments"
 
 const NON_BODY_BRACE_KEYWORDS = new Set(["in", "set", "iset", "map", "imap", "multiset", "then", "else", "requires", "ensures", "decreases", "reads", "modifies", "invariant"])
 
@@ -155,7 +76,7 @@ const extractDeclHeader = (cleaned: string, start: number, end: number): string 
 
 const findBodylessLemmaOrMethod = (cleaned: string): string | undefined => {
   const len = cleaned.length
-  const declRe = /\b(lemma|method|function|predicate)\s+([A-Za-z_][A-Za-z0-9_']*)/g
+  const declRe = /\b(lemma|method|function|predicate)\s+(?:\{:isolate_assertions\}\s+)?([A-Za-z_][A-Za-z0-9_']*)/g
   const boundaryRe = /^(?:lemma|method|function|predicate|datatype|codatatype|class|trait|module|const|type|newtype|import|export)\b/
   for (const m of cleaned.matchAll(declRe)) {
     const kind = m[1] ?? ""
@@ -295,13 +216,66 @@ const isLiteralFalseAssert = (expr: string): boolean => {
   return expr === "false" || expr === "!true" || expr === "(false)"
 }
 
+const evalConstArith = (raw: string): number | undefined => {
+  const tokens = raw.match(/\d+(?:\.\d+)?|[()+\-*/%]/g)
+  if (tokens === null || tokens.join("") !== raw.replaceAll(/\s+/g, "")) return undefined
+  let i = 0
+  const parseBin = (ops: readonly string[], next: () => number | undefined): number | undefined => {
+    let l = next()
+    while (l !== undefined && ops.includes(tokens[i] ?? "")) {
+      const op = tokens[i++] ?? ""
+      const r = next()
+      if (r === undefined || ((op === "/" || op === "%") && (r === 0 || (op === "/" && l % r !== 0)))) return undefined
+      l = op === "+" ? l + r : op === "-" ? l - r : op === "*" ? l * r : op === "/" ? l / r : l % r
+    }
+    return l
+  }
+  const parseUnary = (): number | undefined => {
+    const t = tokens[i++]
+    if (t === "+") return parseUnary()
+    if (t === "-") {
+      const v = parseUnary()
+      return v === undefined ? undefined : -v
+    }
+    if (t === "(") {
+      const v = parseBin(["+", "-"], () => parseBin(["*", "/", "%"], parseUnary))
+      return tokens[i++] === ")" ? v : undefined
+    }
+    return t !== undefined && /^\d/.test(t) ? Number(t) : undefined
+  }
+  const res = parseBin(["+", "-"], () => parseBin(["*", "/", "%"], parseUnary))
+  return i === tokens.length && res !== undefined && Number.isFinite(res) ? res : undefined
+}
+
 const evalConstCmp = (e: string): boolean | undefined => {
-  const m = /^(-?\d+(?:\.\d+)?)\s*(==|!=|<|<=|>|>=)\s*(-?\d+(?:\.\d+)?)$/.exec(e)
-  if (m === null) return undefined
-  const l = Number(m[1] ?? "")
-  const r = Number(m[3] ?? "")
-  const op = m[2] ?? ""
-  return op === "==" ? l === r : op === "!=" ? l !== r : op === "<" ? l < r : op === "<=" ? l <= r : op === ">" ? l > r : l >= r
+  for (const op of ["==", "!=", "<=", ">=", "<", ">"] as const) {
+    const pair = splitTopOp(e, op)
+    if (pair.length !== 2) continue
+    const l = evalConstArith(pair[0] ?? ""),
+      r = evalConstArith(pair[1] ?? "")
+    if (l === undefined || r === undefined) return undefined
+    return op === "==" ? l === r : op === "!=" ? l !== r : op === "<" ? l < r : op === "<=" ? l <= r : op === ">" ? l > r : l >= r
+  }
+  return undefined
+}
+
+const evalConstBool = (raw: string): boolean | undefined => {
+  const e = unwrapParens(raw.replaceAll(/\s+/g, " "))
+  if (e === "true" || e === "false") return e === "true"
+  if (e.startsWith("!") && !e.startsWith("!=")) {
+    const v = evalConstBool(e.slice(1))
+    return v === undefined ? undefined : !v
+  }
+  for (const [op, shortVal] of [
+    ["||", true],
+    ["&&", false],
+  ] as const) {
+    const parts = splitTopOp(e, op)
+    if (parts.length < 2) continue
+    const vals = parts.map(evalConstBool)
+    return vals.includes(shortVal) ? shortVal : vals.every((v) => v === !shortVal) ? !shortVal : undefined
+  }
+  return evalConstCmp(e)
 }
 
 const stripZeroIdentity = (raw: string): string => {
@@ -315,13 +289,7 @@ const stripZeroIdentity = (raw: string): string => {
 
 const isTautologyExpr = (raw: string): boolean => {
   const e = unwrapParens(raw.replaceAll(/\s+/g, " "))
-  if (e === "true") return true
-  if (e.startsWith("!")) {
-    const inner = unwrapParens(e.slice(1))
-    if (inner === "false") return true
-    if (evalConstCmp(inner) === false) return true
-  }
-  if (evalConstCmp(e) === true) return true
+  if (evalConstBool(e) === true) return true
   const ors = splitTopOp(e, "||").map(unwrapParens)
   if (ors.length >= 2) {
     const set = new Set(ors)
@@ -342,7 +310,9 @@ const isTautologyExpr = (raw: string): boolean => {
   if (ands.length >= 2) return ands.every(isTautologyExpr)
   for (const op of ["==", ">=", "<="] as const) {
     const pair = splitTopOp(e, op)
-    if (pair.length === 2 && stripZeroIdentity(pair[0] ?? "") === stripZeroIdentity(pair[1] ?? "")) return true
+    if (pair.length !== 2) continue
+    const norm = (x: string): string => stripZeroIdentity(x).replace(/^([A-Za-z_][A-Za-z0-9_.'[\]]*)\s*-\s*\1$/, "0")
+    if (norm(pair[0] ?? "") === norm(pair[1] ?? "")) return true
   }
   return false
 }
@@ -355,14 +325,7 @@ const hasContradictoryConjuncts = (requiresExprs: readonly string[]): string | u
   for (const a of atoms) {
     if (a === "false" || a === "!true") return `requires ${a}`
     if (a.startsWith("!") && seen.has(unwrapParens(a.slice(1)))) return `${a} && ${unwrapParens(a.slice(1))}`
-    const constCmp = /^(-?\d+(?:\.\d+)?)\s*(==|!=|<|<=|>|>=)\s*(-?\d+(?:\.\d+)?)$/.exec(a)
-    if (constCmp !== null) {
-      const l = Number(constCmp[1] ?? "")
-      const r = Number(constCmp[3] ?? "")
-      const op = constCmp[2] ?? ""
-      const ok = op === "==" ? l === r : op === "!=" ? l !== r : op === "<" ? l < r : op === "<=" ? l <= r : op === ">" ? l > r : l >= r
-      if (!ok) return a
-    }
+    if (evalConstBool(a) === false) return a
     const eqPair = /^([A-Za-z_][A-Za-z0-9_.]*)\s*==\s*([A-Za-z_][A-Za-z0-9_.]*)$/.exec(a)
     if (eqPair !== null) {
       const lhs = eqPair[1] ?? ""
@@ -401,7 +364,7 @@ const hasContradictoryConjuncts = (requiresExprs: readonly string[]): string | u
 }
 
 const checkMemberVacuity = (cleaned: string, reasons: string[]): void => {
-  const declRe = /\b(?:method|function|predicate|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)/g
+  const declRe = /\b(?:method|function|predicate|lemma)\s+(?:\{:isolate_assertions\}\s+)?([A-Za-z_][A-Za-z0-9_']*)/g
   const matches = [...cleaned.matchAll(declRe)]
   for (let i = 0; i < matches.length; i += 1) {
     const cur = matches[i]
@@ -411,8 +374,8 @@ const checkMemberVacuity = (cleaned: string, reasons: string[]): void => {
     const end = nextMatch !== undefined ? (nextMatch.index ?? cleaned.length) : cleaned.length
     const header = extractDeclHeader(cleaned, start, end)
     const name = cur[1] ?? ""
-    const reqs = [...header.matchAll(/\brequires\s+([^\n;]+?)(?=\s+(?:requires|ensures|decreases|modifies|reads)\b|\s*$)/g)].map((m) => (m[1] ?? "").trim())
-    const enss = [...header.matchAll(/\bensures\s+([^\n;]+?)(?=\s+(?:requires|ensures|decreases|modifies|reads)\b|\s*$)/g)].map((m) => (m[1] ?? "").trim())
+    const reqs = [...header.matchAll(/\brequires\s+([^;]+?)(?=\s+(?:requires|ensures|decreases|modifies|reads)\b|\s*$)/g)].map((m) => (m[1] ?? "").trim())
+    const enss = [...header.matchAll(/\bensures\s+([^;]+?)(?=\s+(?:requires|ensures|decreases|modifies|reads)\b|\s*$)/g)].map((m) => (m[1] ?? "").trim())
     const contra = reqs.length > 0 ? hasContradictoryConjuncts(reqs) : undefined
     if (contra !== undefined) {
       reasons.push(`Member '${name}' has contradictory precondition: ${contra}`)
@@ -425,12 +388,31 @@ const checkMemberVacuity = (cleaned: string, reasons: string[]): void => {
   }
 }
 
+/** Loop initiation and preservation are checked even in a method without
+ * postconditions. Only count a real loop header with a body. Comments,
+ * strings, unproved (free) clauses and invariant true provide no evidence.
+ * Bayleaf must still discharge the VCs and return the checked member. */
+const loopObligations = (source: string): number => {
+  let count = 0
+  for (const match of source.matchAll(/\b(?:while|for)\b/g)) {
+    const start = match.index
+    const header = extractDeclHeader(source, start, source.length)
+    if (source[start + header.length] !== "{" || /[;}](?!\s*(?:invariant|decreases|modifies)\b)/.test(header)) continue
+    for (const clause of header.matchAll(/\b(free\s+)?invariant\s+(.+?)(?=\s+(?:invariant|decreases|modifies)\b|\s*$)/gs)) {
+      const expr = (clause[2] ?? "").trim()
+      if (!clause[1] && expr && !isTautologyExpr(expr)) count++
+    }
+  }
+  return count
+}
+
 /** Statically detect vacuous Dafny files: zero obligations, contradictory preconditions, `assert false`, `assume`, `expect`, `{:axiom}`, `{:verify false}`, bodyless lemma/method, or tautological `ensures`. */
 export const checkDafnyVacuity = (dfy: string): VacuityReport => {
   const cleaned = stripDafnyComments(dfy)
   const ensuresMatches = [...cleaned.matchAll(/\bensures\s+([^;\n{]+)/g)]
   const assertMatches = [...cleaned.matchAll(/\bassert\s+([^;\n{]+)/g)]
-  const totalObligations = ensuresMatches.length + assertMatches.length
+  const invariants = loopObligations(cleaned)
+  const totalObligations = ensuresMatches.length + assertMatches.length + invariants
   const reasons: string[] = []
 
   if (/\bassume\b/.test(cleaned)) reasons.push("Dafny program contains assume statement")
@@ -439,13 +421,16 @@ export const checkDafnyVacuity = (dfy: string): VacuityReport => {
   if (/\{\s*:verify\s+false\s*\}/.test(cleaned)) reasons.push("Dafny program contains {:verify false} attribute")
   const bodyless = findBodylessLemmaOrMethod(cleaned)
   if (bodyless !== undefined) reasons.push(`Dafny declaration '${bodyless}' has no body`)
-  if (totalObligations === 0) reasons.push("Dafny program contains zero ensures/assert obligations")
+  if (totalObligations === 0) reasons.push("Dafny program contains zero ensures/assert obligations or substantive loop invariants")
   for (const m of assertMatches) {
     const expr = (m[1] ?? "").replaceAll(/\s+/g, " ").trim()
     if (isLiteralFalseAssert(expr)) {
       reasons.push(`Dafny assertion is literal false: assert ${expr}`)
       break
     }
+  }
+  if (invariants === 0 && assertMatches.length > 0 && ensuresMatches.length === 0 && assertMatches.every((m) => isTautologyExpr((m[1] ?? "").replaceAll(/\s+/g, " ").trim()))) {
+    reasons.push("Dafny assertions are all trivially tautological")
   }
   checkMemberVacuity(cleaned, reasons)
   return { vacuous: reasons.length > 0, assertionCount: totalObligations, reasons }

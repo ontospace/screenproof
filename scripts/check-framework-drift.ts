@@ -17,14 +17,14 @@ interface FrameworkManifest {
   readonly frameworks: Readonly<Record<string, FrameworkManifestEntry>>
 }
 
-type DriftStatus = "ok" | "drifted" | "skipped-offline" | "fetch-error"
+export type DriftStatus = "ok" | "drifted" | "skipped-offline" | "fetch-error"
 
-interface VersionDriftEntry {
+export interface VersionDriftEntry {
   readonly framework: string
   readonly package: string
   readonly verifiedVersion: string
   readonly latestVersion: string | null
-  readonly status: DriftStatus
+  readonly status: DriftStatus | "error" | "unavailable"
   readonly drifted: boolean
   readonly reason?: string
 }
@@ -38,7 +38,7 @@ interface SpecModuleReport {
   readonly reason?: string
 }
 
-interface SpecReport {
+export interface SpecReport {
   readonly ok: boolean
   readonly strict: boolean
   readonly bayleafAvailable: boolean
@@ -54,7 +54,7 @@ interface SpecReport {
   readonly results: readonly SpecModuleReport[]
 }
 
-interface TestResultEntry {
+export interface TestResultEntry {
   readonly framework: string
   readonly command: string
   readonly ok: boolean
@@ -171,7 +171,7 @@ const makeDriftEntry = (framework: string, pkg: string, verifiedVersion: string,
   }
 }
 
-const checkPackageDrift = async (framework: string, pkg: string, verifiedVersion: string, offline: boolean): Promise<VersionDriftEntry> => {
+export const checkPackageDrift = async (framework: string, pkg: string, verifiedVersion: string, offline: boolean): Promise<VersionDriftEntry> => {
   if (offline) return { framework, package: pkg, verifiedVersion, latestVersion: null, status: "skipped-offline", drifted: false }
   const fetched = await fetchLatestVersion(pkg)
   if (fetched.version === undefined) {
@@ -248,12 +248,16 @@ const runFrameworkTests = (manifest: FrameworkManifest, selected: readonly strin
 
 const testsAllPassed = (results: readonly TestResultEntry[] | undefined): boolean => results === undefined || results.every((r) => r.ok)
 
-const hasStrictFailure = (strict: boolean, specReport: SpecReport, versionDrift: readonly VersionDriftEntry[]): boolean => {
+const STRICT_FAIL_DRIFT_STATUSES = new Set<string>(["drifted", "fetch-error", "error", "unavailable"])
+
+export const isStrictDriftFailure = (entry: VersionDriftEntry): boolean => entry.drifted || STRICT_FAIL_DRIFT_STATUSES.has(entry.status)
+
+export const hasStrictFailure = (strict: boolean, specReport: SpecReport, versionDrift: readonly VersionDriftEntry[]): boolean => {
   if (!strict) return false
-  return !specReport.bayleafAvailable || versionDrift.some((d) => d.drifted)
+  return !specReport.bayleafAvailable || versionDrift.some(isStrictDriftFailure)
 }
 
-const computeOverallOk = (strict: boolean, specReport: SpecReport, versionDrift: readonly VersionDriftEntry[], testResults?: readonly TestResultEntry[]): boolean =>
+export const computeOverallOk = (strict: boolean, specReport: SpecReport, versionDrift: readonly VersionDriftEntry[], testResults?: readonly TestResultEntry[]): boolean =>
   specReport.ok && testsAllPassed(testResults) && !hasStrictFailure(strict, specReport, versionDrift)
 
 const formatDriftLine = (entry: VersionDriftEntry): string =>
@@ -291,10 +295,12 @@ const main = async (): Promise<number> => {
   return ok ? 0 : 1
 }
 
-main().then(
-  (code) => process.exit(code),
-  (err: unknown) => {
-    console.error(`framework-drift: ${err instanceof Error ? err.message : String(err)}`)
-    process.exit(1)
-  }
-)
+if (import.meta.main) {
+  main().then(
+    (code) => process.exit(code),
+    (err: unknown) => {
+      console.error(`framework-drift: ${err instanceof Error ? err.message : String(err)}`)
+      process.exit(1)
+    }
+  )
+}

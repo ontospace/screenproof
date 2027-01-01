@@ -190,6 +190,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
     const hit = bad.findings.find((f) => f.code === "react-transition-post-await-scope-loss")
     expect(hit).toBeDefined()
     expect(hit?.level).toBe("smt-proved")
+    expect(bad.findings).toContainEqual(expect.objectContaining({ code: "react-action-unhandled-failure", level: "smt-proved" }))
     assertLegible(bad)
 
     const good = await verifyTransitionsSuspense(
@@ -204,7 +205,13 @@ describe("React Bayleaf & Z3 kernel composition", () => {
               const [, setError] = useState("")
               const submit = () => {
                 startTransition(async () => {
-                  const res = await save()
+                  let res
+                  try {
+                    res = await save()
+                  } catch {
+                    startTransition(() => setError("Could not save"))
+                    return
+                  }
                   if (res.ok) {
                     startTransition(() => setStatus("saved"))
                   } else {
@@ -330,7 +337,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(goodRefs.ok).toBe(true)
-    expect(goodRefs.proofLevel).toBe("static-ir-proved")
+    expect(goodRefs.proofLevel).toBe("smt-proved")
     expect(goodRefs.receipts.length).toBeGreaterThan(0)
   }, 30_000)
 
@@ -350,7 +357,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(badHyd.ok).toBe(false)
-    expect(badHyd.proofLevel).toBe("static-ir-proved")
+    expect(badHyd.proofLevel).toBe("smt-proved")
     assertLegible(badHyd)
 
     const goodRecon = await verifyReconcileHydration(
@@ -363,7 +370,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { cache: sharedCache }
     )
     expect(goodRecon.ok).toBe(true)
-    expect(goodRecon.proofLevel).toBe("static-ir-proved")
+    expect(goodRecon.proofLevel).toBe("smt-proved")
     expect(goodRecon.receipts.length).toBeGreaterThanOrEqual(2)
 
     const goodIdent = await verifyIdentityLeak(
@@ -392,7 +399,7 @@ describe("React Bayleaf & Z3 kernel composition", () => {
       { path: "CleanPage.tsx", code: `export function CleanPage({ items }: { items: { id: string }[] }) { return <ul>{items.map((x) => <li key={x.id}>{x.id}</li>)}</ul> }` },
     ])
     expect(combined.ok).toBe(true)
-    expect(combined.proofLevel).toBe("static-ir-proved")
+    expect(combined.proofLevel).toBe("smt-proved")
     expect(combined.receipts.length).toBeGreaterThan(0)
   }, 30_000)
 

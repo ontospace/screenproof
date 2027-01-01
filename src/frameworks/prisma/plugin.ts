@@ -62,11 +62,18 @@ const collectPrismaObligations = (
   ctx: FrameworkVerifyContext,
   ts: typeof import("typescript"),
   schema: PrismaSchemaInfo | undefined,
-  extractCode: typeof import("./extract").extractPrismaObligationsFromCodeFile
+  extractCode: typeof import("./extract").extractPrismaObligationsFromCodeFile,
+  createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
 ): PrismaObligation[] => {
   const out: PrismaObligation[] = []
-  for (const f of ctx.codeFiles.filter((file) => isPrismaCodeInScope(file, ctx.onlyFiles))) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile))
+  const inScopeFiles = ctx.codeFiles.filter((file) => isPrismaCodeInScope(file, ctx.onlyFiles))
+  if (inScopeFiles.length === 0) return out
+  const prog = createProgram(
+    ts,
+    ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
+  )
+  for (const f of inScopeFiles) {
+    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog))
   }
   return out
 }
@@ -78,8 +85,24 @@ const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
   if (ts === undefined) return emptyVerifyOutput()
   const schema = loadPrismaSchemaFromContext(ctx)
   const { extractPrismaObligationsFromCodeFile } = await import("./extract")
-  const obligations = collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile)
+  const { createDataflowProgram } = await import("../../verify/ts-dataflow")
+  const obligations = collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile, createDataflowProgram).filter(
+    (ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true
+  )
   if (obligations.length === 0) return emptyVerifyOutput()
+  if (ctx.skipSmt === true)
+    return {
+      findings: obligations.map((ob) => ({
+        code: ob.ruleId,
+        severity: "inconclusive" as const,
+        level: "unverified" as const,
+        location: `${ob.file}:${ob.line}`,
+        message: `Solver disabled for "${ob.subject}".`,
+      })),
+      proved: [],
+      coveredRuleIds: new Set(obligations.map((ob) => ob.ruleId)),
+      trustBoundary: [],
+    }
   const { verifyPrismaObligationsWithBayleaf } = await import("./compose")
   const batch = await verifyPrismaObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }

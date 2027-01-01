@@ -2,6 +2,7 @@
 
 import { unwrapExpr } from "../ast-utils"
 import { DANGEROUS_KEY_SET, SAFE_GLOBALS, type TsModule } from "./guards"
+import { isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerElemType } from "./safe-types"
 
 type TsExpr = import("typescript").Expression
 type TsNode = import("typescript").Node
@@ -71,9 +72,114 @@ export const hasGltfDocumentImport = (ts: TsModule, sf: import("typescript").Sou
   return false
 }
 
+const isNumericLitOrSigned = (ts: TsModule, expr: TsExpr): boolean => {
+  const inner = unwrapExpr(ts, expr)
+  if (ts.isNumericLiteral(inner)) return true
+  return (
+    ts.isPrefixUnaryExpression(inner) &&
+    (inner.operator === ts.SyntaxKind.MinusToken || inner.operator === ts.SyntaxKind.PlusToken) &&
+    ts.isNumericLiteral(unwrapExpr(ts, inner.operand))
+  )
+}
+
 export const isSafeNumericArrayLiteral = (ts: TsModule, expr: TsExpr): boolean => {
   const inner = unwrapExpr(ts, expr)
-  return ts.isArrayLiteralExpression(inner) && inner.elements.length > 0 && inner.elements.every((el) => ts.isNumericLiteral(unwrapExpr(ts, el)))
+  return ts.isArrayLiteralExpression(inner) && inner.elements.length > 0 && inner.elements.every((el) => isNumericLitOrSigned(ts, el))
+}
+
+const unwrapArrayElemType = (ts: TsModule, t: TsTypeNode | undefined): TsTypeNode | undefined => {
+  if (t === undefined) return undefined
+  if (ts.isParenthesizedTypeNode(t)) return unwrapArrayElemType(ts, t.type)
+  if (ts.isTypeOperatorNode(t) && t.operator === ts.SyntaxKind.ReadonlyKeyword) return unwrapArrayElemType(ts, t.type)
+  if (ts.isArrayTypeNode(t)) return t.elementType
+  return getArrayRefElemType(ts, t)
+}
+
+/** Extract numeric property names from an array of typed/literal objects (e.g. `readonly { side: number }[]`). */
+export const extractObjectArrayNumericProps = (ts: TsModule, sf: import("typescript").SourceFile, t: TsTypeNode | undefined, init: TsExpr | undefined): Set<string> => {
+  const out = new Set<string>()
+  const elem = unwrapArrayElemType(ts, t)
+  if (elem !== undefined && ts.isTypeLiteralNode(elem)) {
+    for (const m of elem.members) {
+      if (ts.isPropertySignature(m) && isNumericTypeNode(ts, m.type)) out.add(ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))
+    }
+    if (out.size > 0) return out
+  }
+  const inner = init !== undefined ? unwrapExpr(ts, init) : undefined
+  if (inner === undefined || !ts.isArrayLiteralExpression(inner) || inner.elements.length === 0) return out
+  const first = unwrapExpr(ts, inner.elements[0]!)
+  if (!ts.isObjectLiteralExpression(first)) return out
+  for (const p of first.properties) {
+    if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name)) continue
+    const key = p.name.text
+    const allNum = inner.elements.every((el) => {
+      const obj = unwrapExpr(ts, el)
+      if (!ts.isObjectLiteralExpression(obj)) return false
+      const found = obj.properties.find((q) => ts.isPropertyAssignment(q) && ts.isIdentifier(q.name) && q.name.text === key)
+      return found !== undefined && ts.isPropertyAssignment(found) && isNumericLitOrSigned(ts, found.initializer)
+    })
+    if (allNum) out.add(key)
+  }
+  return out
+}
+
+/** Extract destructured numeric variable names from `for (const { side } of AXES)`. */
+export const getObjectNumericForOfKeys = (ts: TsModule, stmt: import("typescript").ForOfStatement, objectArrayNumericProps: ReadonlyMap<string, ReadonlySet<string>>): string[] => {
+  const decl = getSingleForOfDecl(ts, stmt)
+  if (decl === undefined || !ts.isObjectBindingPattern(decl.name)) return []
+  const inner = unwrapExpr(ts, stmt.expression)
+  const props = ts.isIdentifier(inner) ? objectArrayNumericProps.get(inner.text) : undefined
+  if (props === undefined || props.size === 0) return []
+  const out: string[] = []
+  for (const el of decl.name.elements) {
+    if (!ts.isIdentifier(el.name)) continue
+    const propName = el.propertyName !== undefined && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+    if (props.has(propName)) out.push(el.name.text)
+  }
+  return out
+}
+
+/** Collect 2D safe-container property names (e.g. `grid: Cell[][]`) from interface/type literal members. */
+export const getInterfaceSafeElemProps = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  members: import("typescript").NodeArray<import("typescript").TypeElement>,
+  safeAliases?: ReadonlySet<string>
+): Set<string> => {
+  const out = new Set<string>()
+  for (const m of members) {
+    if (ts.isPropertySignature(m) && isSafeContainerElemType(ts, m.type, safeAliases)) out.add(ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))
+  }
+  return out
+}
+
+/** Register an inline `TypeLiteralNode` parameter/variable type into safe/numeric property maps and return its synthetic key. */
+export const registerInlineTypeLiteral = (
+  ts: TsModule,
+  sf: import("typescript").SourceFile,
+  rawType: TsTypeNode | undefined,
+  safeAliases: ReadonlySet<string>,
+  typeSafeProps: Map<string, Set<string>>,
+  typeNumericProps: Map<string, Set<string>>,
+  typeSafeElemProps: Map<string, Set<string>>
+): string | undefined => {
+  if (rawType === undefined || !ts.isTypeLiteralNode(rawType)) return undefined
+  const key = `__inline_${rawType.pos}`
+  const safe = new Set<string>()
+  const nums = new Set<string>()
+  const elems = new Set<string>()
+  for (const m of rawType.members) {
+    if (!ts.isPropertySignature(m)) continue
+    const name = ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf)
+    if (isSafeArrayOrMapType(ts, m.type, safeAliases)) safe.add(name)
+    if (isSafeContainerElemType(ts, m.type, safeAliases)) elems.add(name)
+    if (isNumericTypeNode(ts, m.type)) nums.add(name)
+  }
+  if (safe.size === 0 && nums.size === 0 && elems.size === 0) return undefined
+  if (safe.size > 0) typeSafeProps.set(key, safe)
+  if (nums.size > 0) typeNumericProps.set(key, nums)
+  if (elems.size > 0) typeSafeElemProps.set(key, elems)
+  return key
 }
 
 export const getNumericForOfKeyVar = (ts: TsModule, stmt: import("typescript").ForOfStatement, numericArrays: ReadonlySet<string>): string | undefined => {

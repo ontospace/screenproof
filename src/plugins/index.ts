@@ -10,6 +10,8 @@ import { securityStrictPlugin } from "./security-strict"
 
 export { a11yStrictPlugin } from "./a11y-strict"
 export { agenticPlugin } from "./agentic"
+export { createPluginAst, createPluginAstSync } from "./ast"
+export type { PluginAstCall, PluginAstExport, PluginAstFile, PluginAstFunction, PluginAstImport, PluginAstJsxElement, PluginAstOptions } from "./ast"
 export { compliancePlugin } from "./compliance"
 export { corePlugin } from "./core"
 export { performancePlugin } from "./performance"

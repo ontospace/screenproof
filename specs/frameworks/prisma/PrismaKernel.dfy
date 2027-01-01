@@ -91,6 +91,22 @@ module PrismaKernel {
     else ops[0].client == TxScoped && AllTxScoped(ops[1..])
   }
 
+  datatype TxSourceOp = ReadThrough(origin: TxClientKind) | WriteThrough(op: TxOp)
+
+  function SourceClient(op: TxSourceOp): TxClientKind
+  {
+    match op {
+      case ReadThrough(client) => client
+      case WriteThrough(write) => write.client
+    }
+  }
+
+  predicate AllSourceOpsScoped(ops: seq<TxSourceOp>)
+    decreases |ops|
+  {
+    |ops| == 0 || (SourceClient(ops[0]) == TxScoped && AllSourceOpsScoped(ops[1..]))
+  }
+
   lemma MergeOverlayWrite(base: map<nat, Row>, overlay: map<nat, Row>, deleted: set<nat>, r: Row)
     ensures MergeOverlay(base, overlay[r.id := r], deleted - {r.id}) ==
             MergeOverlay(base, overlay, deleted)[r.id := r]
@@ -237,6 +253,55 @@ module PrismaKernel {
     ensures ApplyMutation(table, Unscoped, newVal)[foreignId] != table[foreignId]
     ensures foreignId !in ApplyDelete(table, Unscoped)
   {
+  }
+
+  // Three outcomes distinguish an omitted Prisma selector from false.
+  datatype WhereResult = Omitted | Rejected | Matched
+  datatype SourceWhere =
+    | FieldEquals(column: nat, value: int)
+    | WhereAnd(parts: seq<SourceWhere>)
+    | WhereOr(parts: seq<SourceWhere>)
+    | WhereNot(inner: SourceWhere)
+
+  function PrismaWhere(row: map<nat, int>, filter: SourceWhere): WhereResult
+    decreases filter, 0
+  {
+    match filter {
+      case FieldEquals(c, v) =>
+        if v == -1 then Omitted else if c in row && row[c] == v then Matched else Rejected
+      case WhereAnd(parts) => PrismaWhereGroup(row, parts, false)
+      case WhereOr(parts) => OrWhereResult(PrismaWhereGroup(row, parts, true))
+      case WhereNot(inner) => NotWhereResult(PrismaWhere(row, inner))
+    }
+  }
+
+  function PrismaWhereGroup(row: map<nat, int>, parts: seq<SourceWhere>, disjoin: bool): WhereResult
+    decreases parts, 1
+  {
+    if |parts| == 0 then Omitted
+    else CombineWhereResult(PrismaWhere(row, parts[0]), PrismaWhereGroup(row, parts[1..], disjoin), disjoin)
+  }
+
+  function OrWhereResult(r: WhereResult): WhereResult
+  {
+    if r.Omitted? then Rejected else r
+  }
+
+  function NotWhereResult(r: WhereResult): WhereResult
+  {
+    match r {
+      case Omitted => Omitted
+      case Rejected => Matched
+      case Matched => Rejected
+    }
+  }
+
+  function CombineWhereResult(head: WhereResult, tail: WhereResult, disjoin: bool): WhereResult
+  {
+    if head.Omitted? then tail
+    else if tail.Omitted? then head
+    else if disjoin then (if head.Matched? || tail.Matched? then Matched else Rejected)
+    else if head.Rejected? || tail.Rejected? then Rejected else Matched
   }
 
   // ---- 3. Real 2-worker interleaved findUnique + create vs upsert / P2002 retry ----

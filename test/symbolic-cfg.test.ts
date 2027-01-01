@@ -10,7 +10,9 @@ import { extractNextjsObligations } from "../src/frameworks/nextjs/extract"
 import { buildPrismaBatchModule, verifyPrismaObligationsWithBayleaf } from "../src/frameworks/prisma/compose"
 import { extractPrismaObligationsFromCodeFile } from "../src/frameworks/prisma/extract"
 import { parsePrismaSchemaText } from "../src/frameworks/prisma/schema"
+import { classifyAuthFnBody, classifyExternalAuthCall } from "../src/verify/auth-guard-analysis"
 import { formatBranchCounterexample, lowerBodyToCfg } from "../src/verify/symbolic-cfg"
+import { checkDafnyVacuity } from "../src/verify/vacuity-dafny"
 
 const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
 
@@ -41,6 +43,10 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
   test("Next.js server-action-auth emits real branch CFG and earns smt-proved on safe and buggy multi-branch actions", async () => {
     const code = [
       '"use server"',
+      "/** @screenproof-persistence */ declare const db: { billing: { update(value: unknown): Promise<void> } }",
+      "/** @screenproof-auth */ declare function requireAuth(): Promise<void>",
+      "/** @screenproof-auth */ declare function requireUser(): Promise<void>",
+      "/** @screenproof-identity */ declare function auth(): Promise<{ id: string } | null>",
       "export async function buggyBranchAction(isAdmin: boolean, id: string) {",
       "  if (isAdmin) {",
       "    await requireAuth()",
@@ -64,8 +70,8 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(obs.length).toBe(2)
     const dfy = buildNextjsBatchModule("TestNextAuth", obs)
     expectNoGroundLemmas(dfy)
-    expect(dfy).toContain("(b0: bool)")
-    expect(dfy).toContain("ensures !mutatedWithoutAuth")
+    expect(dfy).toContain("SourcePersistentWrite")
+    expect(dfy).toContain("SourceWritesAuthorized")
 
     const batch = await verifyNextjsObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
     expect(batch.findings.length).toBe(1)
@@ -74,10 +80,10 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(batch.proved[0]!.level).toBe("smt-proved")
     expectCleanEnglishCe(batch.findings[0]!.counterexample)
     expect(batch.findings[0]!.counterexample!).toContain("isAdmin")
-    expect(batch.findings[0]!.counterexample!).toContain("false")
+    expect(batch.findings[0]!.counterexample!).toContain("falsy")
   }, 30_000)
 
-  test("Next.js redirect-swallowed and cache-tenant-isolation emit symbolic try/catch and t1 != t2 set checks", async () => {
+  test("Next.js redirect-swallowed and cache-tenant-isolation compose signal tokens and actual key expressions", async () => {
     const code = [
       'import { redirect, unstable_rethrow } from "next/navigation"',
       'import { unstable_cache } from "next/cache"',
@@ -102,15 +108,15 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     const obs = extractNextjsObligations(ts, undefined, "app/flow.ts", code)
     const dfy = buildNextjsBatchModule("TestNextMisc", obs)
     expectNoGroundLemmas(dfy)
-    expect(dfy).toContain("t1 != t2")
-    expect(dfy).toContain("var bodyTenantRefs: set<string>")
-    expect(dfy).toContain("ensures !signalSwallowed")
+    expect(dfy).toContain("SourceCacheKey")
+    expect(dfy).toContain("CacheKeyPreservesTenant")
+    expect(dfy).toContain("SourceSignalPreserved")
 
     const batch = await verifyNextjsObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
     expect(batch.findings.filter((f) => f.code === "nextjs/redirect-swallowed").length).toBe(1)
-    expect(batch.proved.filter((p) => p.subject === "nextjs/redirect-swallowed").length).toBe(1)
+    expect(batch.proved.filter((p) => p.ruleId === "nextjs/redirect-swallowed").length).toBe(1)
     expect(batch.findings.filter((f) => f.code === "nextjs/cache-tenant-isolation").length).toBe(1)
-    expect(batch.proved.filter((p) => p.subject === "nextjs/cache-tenant-isolation").length).toBe(1)
+    expect(batch.proved.filter((p) => p.ruleId === "nextjs/cache-tenant-isolation").length).toBe(1)
     for (const f of batch.findings) {
       expect(f.level).toBe("smt-proved")
       expectCleanEnglishCe(f.counterexample)
@@ -123,6 +129,8 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
   test("HTTP double-response and unauthenticated-mutation emit real symbolic CFG methods", async () => {
     const code = [
       'import express from "express"',
+      "/** @screenproof-persistence */ declare const db: { items: { create(value: unknown): Promise<void> } }",
+      "/** @screenproof-identity */ declare function identity(): Promise<{ id: string } | null>",
       "const app = express()",
       'app.get("/bug", (req, res) => {',
       "  if (!req.query.id) {",
@@ -137,14 +145,16 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  res.json({ ok: true })",
       "})",
       'app.post("/auth-bug", async (req, res) => {',
-      "  if (!req.user) {",
+      "  const person = await identity()",
+      "  if (!person) {",
       "    res.status(401).json({ error: 'no' })",
       "  }",
       "  await db.items.create(req.body)",
       "  res.end()",
       "})",
       'app.post("/auth-safe", async (req, res) => {',
-      "  if (!req.user) {",
+      "  const person = await identity()",
+      "  if (!person) {",
       "    return res.status(401).json({ error: 'no' })",
       "  }",
       "  await db.items.create(req.body)",
@@ -154,8 +164,8 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     const obs = extractHttpAstObligations(ts, parse("routes.ts", code), "routes.ts")
     const dfy = buildHttpBatchModule("TestHttpCfg", obs)
     expectNoGroundLemmas(dfy)
-    expect(dfy).toContain("ensures sentCount <= 1")
-    expect(dfy).toContain("ensures !mutatedWithoutAuth")
+    expect(dfy).toContain("StepResp(state, SendAndEnd)")
+    expect(dfy).toContain("SourceWritesAuthorized")
 
     const batch = await verifyHttpObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
     const doubleBugs = batch.findings.filter((f) => f.code === "http/double-response")
@@ -166,8 +176,8 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(authBugs[0]!.level).toBe("smt-proved")
     for (const f of doubleBugs) expectCleanEnglishCe(f.counterexample)
     expectCleanEnglishCe(authBugs[0]!.counterexample)
-    expect(doubleBugs.some((f) => f.counterexample!.includes("!req.query.id"))).toBe(true)
-    expect(authBugs[0]!.counterexample!).toContain("!req.user")
+    expect(doubleBugs.some((f) => f.counterexample!.includes("request.query.id"))).toBe(true)
+    expect(authBugs[0]!.counterexample!).toContain("identity")
     expect(batch.proved.length).toBeGreaterThanOrEqual(2)
     expect(batch.proved.every((p) => p.level === "smt-proved")).toBe(true)
   }, 30_000)
@@ -200,20 +210,24 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     const obs = extractDbObligationsFromCodeFile(ts, undefined, "tx.ts", code)
     const dfy = buildDbBatchModule("TestDbCfg", obs)
     expectNoGroundLemmas(dfy)
-    expect(dfy).toContain("ensures !txOpen")
+    expect(dfy).toContain("ensures !bad")
+    expect(dfy).toContain("StepPool(pool, BeginTx(0))")
+    expect(dfy).toContain("StepPool(pool, RollbackTx(0))")
+    expect(dfy).toContain("pool.checkedOut[0].InTx?")
 
     const batch = await verifyDbObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
     expect(batch.findings.filter((f) => f.code === "db/transaction-leak").length).toBe(1)
-    expect(batch.proved.filter((p) => p.subject === "db/transaction-leak").length).toBe(1)
+    expect(batch.proved.filter((p) => p.ruleId === "db/transaction-leak").length).toBe(1)
     expect(batch.findings[0]!.level).toBe("smt-proved")
     expect(batch.proved[0]!.level).toBe("smt-proved")
     expectCleanEnglishCe(batch.findings[0]!.counterexample)
   }, 30_000)
 
-  test("Prisma emits symbolic tx-escape CFG, 2-thread find-then-create race, and set<string> tenant/sensitive checks", async () => {
+  test("Prisma emits symbolic tx-escape CFG, 2-thread find-then-create race, and tenant predicates and sensitive field sets", async () => {
     const schema = parsePrismaSchemaText(
       [
-        "model User { id String @id\n email String @unique\n passwordHash String\n refreshToken String }",
+        'datasource db { provider = "postgresql" }',
+        "model User { id String @id @default(cuid())\n email String @unique\n passwordHash String?\n refreshToken String? }",
         "model Invoice { id String @id\n organizationId String\n amountCents Int }",
       ].join("\n")
     )
@@ -231,7 +245,7 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
       "  return existing",
       "}",
       "export async function safeUpsert(prisma: PrismaClient, email: string) {",
-      "  return prisma.user.upsert({ where: { email }, create: { email }, update: {}, select: { id: true, email: true } })",
+      "  return prisma.user.upsert({ where: { email }, create: { email }, update: { email }, select: { id: true, email: true } })",
       "}",
       "export async function partialOmitLeak(prisma: PrismaClient, id: string) {",
       "  return prisma.user.findUnique({ where: { id }, omit: { passwordHash: true } })",
@@ -246,18 +260,32 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "svc.ts", code, schema)
     const dfy = buildPrismaBatchModule("TestPrismaSym", obs)
     expectNoGroundLemmas(dfy)
-    expect(dfy).toContain("TenantRow")
-    expect(dfy).toContain("ExcludesSensitive(")
-    expect(dfy).toContain("ensures !escaped")
+    expect(dfy).toContain("if branch0 {")
+    expect(dfy).toContain("WriteThrough(TxWrite(OuterClient,")
+    expect(dfy).toContain("safe := safe && AllSourceOpsScoped(operations)")
+    expect(dfy).toContain("var row: map<nat, int>")
+    expect(dfy).toContain("PrismaWhere(row, FieldEquals(")
+    expect(dfy).toContain("ensures !foreignAffected")
+    expect(dfy).toContain("foreignAffected := column0 != owner && !filter1.Rejected?")
+    expect(dfy).toContain("ExcludesSensitive({0, 1, 2, 3}, {2, 3}, Select(exposed))")
 
     const batch = await verifyPrismaObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
-    expect(batch.findings.some((f) => f.code === "prisma/tx-client-escape")).toBe(true)
-    expect(batch.findings.some((f) => f.code === "prisma/find-then-create-race")).toBe(true)
-    expect(batch.findings.some((f) => f.code === "prisma/tenant-scope-missing")).toBe(true)
-    expect(batch.findings.some((f) => f.code === "prisma/sensitive-field-leak")).toBe(true)
-    expect(batch.proved.some((p) => p.subject === "prisma/find-then-create-race")).toBe(true)
-    expect(batch.proved.some((p) => p.subject === "prisma/sensitive-field-leak")).toBe(true)
-    expect(batch.proved.some((p) => p.subject === "prisma/tenant-scope-missing")).toBe(true)
+    for (const [code, line, trace] of [
+      ["prisma/tx-client-escape", 5, "outer client"],
+      ["prisma/find-then-create-race", 10, "create receives P2002"],
+      ["prisma/tenant-scope-missing", 23, "organizationId="],
+      ["prisma/sensitive-field-leak", 17, "refreshToken"],
+      ["prisma/sensitive-field-leak", 9, "passwordHash"],
+    ] as const) {
+      expect(batch.findings.find((f) => f.code === code && f.location === `svc.ts:${line}`)?.counterexample).toContain(trace)
+    }
+    expect(batch.proved).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ruleId: "prisma/find-then-create-race", subject: "prisma.user.upsert" }),
+        expect.objectContaining({ ruleId: "prisma/sensitive-field-leak", subject: "prisma.user.findUnique" }),
+        expect.objectContaining({ ruleId: "prisma/tenant-scope-missing", subject: "tx.invoice.update" }),
+      ])
+    )
     for (const f of batch.findings) {
       expect(f.level).toBe("smt-proved")
       expectCleanEnglishCe(f.counterexample)
@@ -267,15 +295,18 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     }
   }, 30_000)
 
-  test("branch budget overflow (> 10 branches) degrades cleanly to static-ir-proved", async () => {
-    const ifs = Array.from({ length: 12 }, (_, i) => `  if (c${i}) { await db.item.update({ where: { id: "${i}" }, data: {} }) }`).join("\n")
-    const code = `"use server"\nexport async function manyBranches() {\n  await requireAuth()\n${ifs}\n}\n`
+  test("an unfinished source exploration cannot borrow a sibling proof", async () => {
+    const bools = Array.from({ length: 12 }, (_, i) => `c${i}: boolean`).join(", ")
+    const ifs = Array.from({ length: 12 }, (_, i) => `  if (c${i}) { await db.item.update({ id: "${i}" }) }`).join("\n")
+    const code = `"use server"\n/** @screenproof-auth */ declare function requireAuth(): Promise<void>\n/** @screenproof-persistence */ declare const db: { item: { update(data: unknown): Promise<void> } }\nexport async function manyBranches(${bools}) {\n  await requireAuth()\n${ifs}\n}\nexport async function short() { await requireAuth(); await db.item.update({ id: "short" }) }`
     const obs = extractNextjsObligations(ts, undefined, "app/big.ts", code).filter((o) => o.ruleId === "nextjs/server-action-auth")
-    expect(obs.length).toBe(1)
-    expect(obs[0]!.cfg?.overBudget).toBe(true)
+    expect(obs.length).toBe(2)
+    expect(obs[0]!.authFlow?.status).toBe("inconclusive")
+    expect(obs[0]!.incompleteReason).toContain("budget")
     const batch = await verifyNextjsObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
-    expect(batch.proved.length).toBe(1)
-    expect(batch.proved[0]!.level).toBe("static-ir-proved")
+    expect(batch.proved.map((p) => [p.subject, p.level])).toEqual([["short", "smt-proved"]])
+    expect(batch.findings).toHaveLength(1)
+    expect(batch.findings[0]?.severity).toBe("inconclusive")
   }, 30_000)
 
   test("formatBranchCounterexample translates Bayleaf v_i__0 bindings into English source-line paths", () => {
@@ -288,5 +319,118 @@ describe("symbolic CFG, 2-thread interleaving, and set<string> verification", ()
     expect(formatted).toContain("a at line 1 is false")
     expect(formatted).toContain("b at line 1 is true")
     expect(formatted).toContain("line 17 db.billing.update runs unauthenticated")
+  })
+
+  test("R4 P0-2: rejects non-auth throw, if-next fallthrough, and .protect auto-trust", () => {
+    const debugThrowCode = `function debugThrowMw(req: any, res: any, next: any) { if (req.query.debug) throw new Error("debug disabled"); next(); }`
+    const debugThrowSf = parse("dt.ts", debugThrowCode)
+    const debugThrowFn = debugThrowSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, debugThrowSf, debugThrowFn.body!, new Map())).toBe("noop-stub")
+
+    const spoofThrowCode = `function spoofMw(req: any, res: any, next: any) { if (req.query.debug) throw new Error("401"); next(); }`
+    const spoofThrowSf = parse("sp.ts", spoofThrowCode)
+    const spoofThrowFn = spoofThrowSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, spoofThrowSf, spoofThrowFn.body!, new Map())).toBe("noop-stub")
+
+    const realThrowCode = `function verifyMw(req: any, res: any, next: any) { if (!req.headers.authorization) throw new Error("401"); next(); }`
+    const realThrowSf = parse("rt.ts", realThrowCode)
+    const realThrowFn = realThrowSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, realThrowSf, realThrowFn.body!, new Map())).toBe("verified-guard")
+
+    const ifNextCode = `function passAllMw(req: any, res: any, next: any) { if (req.path) return next(); return res.status(401).end(); }`
+    const ifNextSf = parse("in.ts", ifNextCode)
+    const ifNextFn = ifNextSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, ifNextSf, ifNextFn.body!, new Map())).toBe("noop-stub")
+
+    expect(classifyExternalAuthCall("logger.protect", { isGuardedReturn: false })).toBe("unchecked-call")
+    expect(classifyExternalAuthCall("logger.protect", { isGuardedReturn: false, authFunctions: new Set(["logger.protect"]) })).toBe("verified-guard")
+
+    const flagsCode = `async function flagsMw(req: any, res: any, next: any) { const flags = await fetchFeatureFlags(); if (!flags) throw new Error("unauthorized"); next(); }`
+    const flagsSf = parse("fl.ts", flagsCode)
+    const flagsFn = flagsSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, flagsSf, flagsFn.body!, new Map())).toBe("unknown")
+
+    const principalCode = `async function principalMw(req: any, res: any, next: any) { const who = await loadPrincipal(req); if (!who) return res.status(403).end(); next(); }`
+    const principalSf = parse("pr.ts", principalCode)
+    const principalFn = principalSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map())).toBe("unknown")
+    expect(classifyAuthFnBody(ts, principalSf, principalFn.body!, new Map(), { authFunctions: new Set(["loadPrincipal"]) })).toBe("verified-guard")
+
+    const takeTokenCode = `async function tokMw(req: any, res: any, next: any) { const t = takeToken(); if (!t) throw new Error("unauthorized"); next(); }`
+    const takeTokenSf = parse("tt.ts", takeTokenCode)
+    const takeTokenFn = takeTokenSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, takeTokenSf, takeTokenFn.body!, new Map())).toBe("unknown")
+
+    const warnOnlyCode = `function warnMw(req: any, res: any, next: any) { console.warn("check"); next(); }`
+    const warnOnlySf = parse("wo.ts", warnOnlyCode)
+    const warnOnlyFn = warnOnlySf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, warnOnlySf, warnOnlyFn.body!, new Map())).toBe("noop-stub")
+
+    const bareUserCode = `function userMw(user: any, res: any, next: any) { if (!user) return res.status(401).end(); next(); }`
+    const bareUserSf = parse("bu.ts", bareUserCode)
+    const bareUserFn = bareUserSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, bareUserSf, bareUserFn.body!, new Map())).toBe("noop-stub")
+
+    const flag401Code = `function flag401Mw(req: any, res: any, next: any) { if (someFlag) return res.status(401).end(); next(); }`
+    const flag401Sf = parse("f401.ts", flag401Code)
+    const flag401Fn = flag401Sf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, flag401Sf, flag401Fn.body!, new Map())).toBe("noop-stub")
+
+    const session401Code = `async function sessionMw(req: any, res: any, next: any) { const session = await getSession(req); if (!session) return res.status(401).end(); next(); }`
+    const session401Sf = parse("s401.ts", session401Code)
+    const session401Fn = session401Sf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, session401Sf, session401Fn.body!, new Map())).toBe("verified-guard")
+
+    const header401Code = `function headerMw(req: any, res: any, next: any) { if (!req.header("authorization")) return res.status(401).end(); next(); }`
+    const header401Sf = parse("h401.ts", header401Code)
+    const header401Fn = header401Sf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, header401Sf, header401Fn.body!, new Map())).toBe("verified-guard")
+
+    const customAuthCode = `async function customMw(req: any, res: any, next: any) { const ok = await verifyTenant(req); if (!ok) throw new Error("unauthorized"); next(); }`
+    const customAuthSf = parse("ca.ts", customAuthCode)
+    const customAuthFn = customAuthSf.statements[0] as ts.FunctionDeclaration
+    expect(classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map())).toBe("unknown")
+    expect(classifyAuthFnBody(ts, customAuthSf, customAuthFn.body!, new Map(), { authFunctions: new Set(["verifyTenant"]) })).toBe("verified-guard")
+  })
+
+  test("R4 P1-3: lowers loops, ternaries, and logical short-circuit expressions into CFG branches", () => {
+    const code = [
+      "function withLoop(db: any, req: any) {",
+      "  for (let i = 0; i < 1; i++) {",
+      "    if (false) { requireAuth(); }",
+      "    db.write();",
+      "  }",
+      "  const y = req.ok ? requireAuth() : null;",
+      "  const z = req.a && requireAuth();",
+      "  const w = req.b || requireAuth();",
+      "  const q = req.c ?? requireAuth();",
+      "  while (req.loop) { requireAuth(); }",
+      "  db.write();",
+      "}",
+    ].join("\n")
+    const sf = parse("loop.ts", code)
+    const fn = sf.statements[0] as ts.FunctionDeclaration
+    const cfg = lowerBodyToCfg(ts, sf, fn.body!, {
+      classifyNode: (t, s, n) => {
+        if (!t.isCallExpression(n)) return []
+        const name = n.expression.getText(s)
+        if (name === "requireAuth") return [{ kind: "event", event: "auth-check", line: 1, label: name }]
+        if (name === "db.write") return [{ kind: "event", event: "db-write", line: 1, label: name }]
+        return []
+      },
+    })
+    // 2-iteration unrolling duplicates the `for` body (iter2 + inner `if`) and the `while` loop guard: 7 + 2 + 1 = 10.
+    expect(cfg.branches.length).toBe(10)
+    expect(cfg.stmts.filter((s) => s.kind === "event" && s.event === "auth-check")).toEqual([])
+    expect(cfg.stmts[cfg.stmts.length - 1]).toEqual({ kind: "event", event: "db-write", line: 1, label: "db.write" })
+  })
+
+  test("R4 P2-2: catches !!true, multiline contradictory requires, and constant arithmetic tautologies", () => {
+    expect(checkDafnyVacuity("method M(x: int) ensures !!true {}").vacuous).toBe(true)
+    expect(checkDafnyVacuity("method M(x: int)\n  requires x > 10\n  && x < 5\n  ensures x == 0\n{}").vacuous).toBe(true)
+    expect(checkDafnyVacuity("method M(x: int) ensures 1 + 1 == 2 {}").vacuous).toBe(true)
+    expect(checkDafnyVacuity("method M(x: int) ensures (1 + 2) * 3 >= 9 {}").vacuous).toBe(true)
+    expect(checkDafnyVacuity("method M(x: int) requires 2 * 2 == 5 ensures x == 0 {}").vacuous).toBe(true)
+    expect(checkDafnyVacuity("method M(x: int) returns (y: int)\n  requires x > 0\n  && x < 10\n  ensures y == x + 1\n{ y := x + 1; }").vacuous).toBe(false)
   })
 })

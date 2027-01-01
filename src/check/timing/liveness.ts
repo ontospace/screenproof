@@ -1,188 +1,150 @@
-// Non-Zeno cycle filtering and timed liveness checker over DBM zone graphs.
+// AF fails on a finite deadlock, an unbounded delay, or a target-free accepting cycle.
 import { computeTarjanSccs } from "../statechart/expand"
-import type { Dbm } from "./dbm"
-import type { ClockConstraint, TimedLocation, TimedTransition } from "./types"
+import type { ZoneEdge, ZoneState } from "./graph"
 
-/** One reachable zone graph vertex. */
-export interface ZoneState {
-  readonly id: string
-  readonly locationId: string
-  readonly dbm: Dbm
-  readonly path?: readonly string[]
-  readonly parent?: ZoneState
+interface Trace {
+  readonly counterexample: readonly string[]
+  readonly counterexampleTransitions: readonly string[]
 }
 
-/** Reconstruct location path for a zone vertex using parent back-pointers when needed. */
-export const reconstructZonePath = (zone: ZoneState): readonly string[] => {
-  if (zone.path !== undefined) return zone.path
-  const out: string[] = []
-  let cur: ZoneState | undefined = zone
-  while (cur !== undefined) {
-    out.push(cur.locationId)
-    cur = cur.parent
-  }
-  out.reverse()
-  return out
+export interface LivenessViolation extends Trace {
+  readonly location: string
+  readonly message: string
+  readonly cycle?: readonly string[]
+  readonly cycleTransitions?: readonly string[]
 }
 
-/** One directed transition between zone vertices. */
-export interface ZoneEdge {
-  readonly fromId: string
-  readonly toId: string
-  readonly transition: TimedTransition
+const edgePath = (end: ZoneState, previous: (state: ZoneState) => ZoneEdge | undefined): ZoneEdge[] => {
+  const path: ZoneEdge[] = []
+  let edge = previous(end)
+  while (edge !== undefined) {
+    path.push(edge)
+    edge = previous(edge.from)
+  }
+  return path.reverse()
 }
 
-const hasFiniteUpperInvariant = (loc: TimedLocation | undefined): boolean =>
-  (loc?.invariants ?? []).some((c) => c.minusClock === undefined && (c.op === "<=" || c.op === "<" || c.op === "==") && Number.isFinite(c.value))
+const locationPath = (start: ZoneState, path: readonly ZoneEdge[]): string[] => [start.location.source.id, ...path.map((edge) => edge.to.location.source.id)]
 
-export const isUrgentOrCommitted = (loc: TimedLocation | undefined): boolean =>
-  loc?.tags?.includes("urgent") === true ||
-  loc?.tags?.includes("committed") === true ||
-  (loc as { readonly urgent?: boolean } | undefined)?.urgent === true ||
-  (loc as { readonly committed?: boolean } | undefined)?.committed === true
-
-const isPositiveLowerBound = (c: ClockConstraint): boolean => (c.op === ">=" || c.op === ">" || c.op === "==") && c.value > 0
-
-/** Return true when an SCC admits positive divergent time progress (not a Zeno cycle). */
-export const isSccNonZeno = (
-  scc: readonly string[],
-  edges: readonly ZoneEdge[],
-  zoneMap: ReadonlyMap<string, ZoneState>,
-  locMap: ReadonlyMap<string, TimedLocation>,
-  edgesByFrom?: ReadonlyMap<string, readonly ZoneEdge[]>
-): boolean => {
-  const sccSet = new Set(scc)
-  const resetClocks = new Set<string>()
-  const positiveLowerBoundedClocks = new Set<string>()
-  let hasUpperBoundConstraint = false
-
-  const inspectEdge = (e: ZoneEdge): void => {
-    for (const r of e.transition.resets ?? []) resetClocks.add(r)
-    for (const g of e.transition.guards ?? []) {
-      if (isPositiveLowerBound(g)) positiveLowerBoundedClocks.add(g.clock)
-      if (g.op === "<=" || g.op === "<" || g.op === "==") hasUpperBoundConstraint = true
-    }
+export const reconstructZonePath = (state: ZoneState, suffix: readonly ZoneEdge[] = []): Trace => {
+  const prefix = edgePath(state, (zone) => zone.parent)
+  const path = [...prefix, ...suffix]
+  return {
+    counterexample: locationPath(path[0]?.from ?? state, path),
+    counterexampleTransitions: path.map((edge) => edge.transition),
   }
-
-  if (edgesByFrom !== undefined) {
-    for (const id of scc) {
-      for (const e of edgesByFrom.get(id) ?? []) {
-        if (sccSet.has(e.toId)) inspectEdge(e)
-      }
-    }
-  } else {
-    for (const e of edges) {
-      if (sccSet.has(e.fromId) && sccSet.has(e.toId)) inspectEdge(e)
-    }
-  }
-
-  for (const id of scc) {
-    const loc = locMap.get(zoneMap.get(id)?.locationId ?? "")
-    for (const inv of loc?.invariants ?? []) {
-      if (isPositiveLowerBound(inv)) positiveLowerBoundedClocks.add(inv.clock)
-      if (inv.minusClock === undefined && (inv.op === "<=" || inv.op === "<" || inv.op === "==")) hasUpperBoundConstraint = true
-    }
-  }
-
-  for (const c of resetClocks) {
-    if (positiveLowerBoundedClocks.has(c)) return true
-  }
-
-  const hasUnboundedLoc = scc.some((id) => {
-    const loc = locMap.get(zoneMap.get(id)?.locationId ?? "")
-    return !hasFiniteUpperInvariant(loc) && !isUrgentOrCommitted(loc)
-  })
-  if (resetClocks.size === 0 && hasUnboundedLoc) return true
-  if (!hasUpperBoundConstraint && hasUnboundedLoc) return true
-  return false
 }
 
-/** Check timed AF(`targetPred`) from `startId`, flagging reachable ¬target sinks, unbounded non-target locations, and non-Zeno cycles. */
-export const findTimedLivenessViolation = (
-  startId: string,
-  targetPred: (locId: string) => boolean,
-  adj: ReadonlyMap<string, readonly string[]>,
-  edges: readonly ZoneEdge[],
-  zoneMap: ReadonlyMap<string, ZoneState>,
-  locMap: ReadonlyMap<string, TimedLocation>
-): { readonly violation?: { readonly message: string; readonly counterexample: readonly string[] }; readonly zenoExcluded: number } => {
-  if (targetPred(zoneMap.get(startId)?.locationId ?? "")) return { zenoExcluded: 0 }
+const reachable = (
+  start: ZoneState,
+  allows: (zone: ZoneState) => boolean
+): {
+  readonly states: ZoneState[]
+  readonly previous: ReadonlyMap<ZoneState, ZoneEdge | undefined>
+} => {
+  const states = [start]
+  const previous = new Map<ZoneState, ZoneEdge | undefined>([[start, undefined]])
+  for (const state of states) {
+    for (const edge of state.edges) {
+      if (previous.has(edge.to) || !allows(edge.to)) continue
+      previous.set(edge.to, edge)
+      states.push(edge.to)
+    }
+  }
+  return { states, previous }
+}
 
-  const subIds: string[] = [startId]
-  const seen = new Set<string>([startId])
-  let head = 0
-  while (head < subIds.length) {
-    const cur = subIds[head]
-    head += 1
-    if (cur === undefined) break
-    const curZone = zoneMap.get(cur)
-    const nexts = adj.get(cur) ?? []
-    if (nexts.length === 0 && curZone !== undefined) {
-      return {
-        zenoExcluded: 0,
-        violation: {
-          message: `Reachable timed sink location "${curZone.locationId}" never satisfies target.`,
-          counterexample: reconstructZonePath(curZone),
-        },
-      }
-    }
-    if (curZone !== undefined) {
-      const curLoc = locMap.get(curZone.locationId)
-      if (!hasFiniteUpperInvariant(curLoc) && !isUrgentOrCommitted(curLoc)) {
-        return {
-          zenoExcluded: 0,
-          violation: {
-            message: `Reachable non-target location "${curZone.locationId}" lacks a finite upper clock invariant and can stall forever.`,
-            counterexample: reconstructZonePath(curZone),
-          },
-        }
-      }
-    }
-    for (const next of nexts) {
-      if (targetPred(zoneMap.get(next)?.locationId ?? "")) continue
-      if (!seen.has(next)) {
-        seen.add(next)
-        subIds.push(next)
+interface LivenessResult {
+  readonly violation?: LivenessViolation
+  readonly replay?: { readonly state: ZoneState; readonly suffix: readonly ZoneEdge[]; readonly reason: "stall" | "blocked" | "cycle" }
+  readonly zenoOnly?: LivenessViolation
+  readonly zenoExcluded: number
+}
+
+/** Find a reachable zone from which every abstract continuation remains outside the target. */
+const withoutRouteToTarget = (states: readonly ZoneState[], target: (state: ZoneState) => boolean): ZoneState | undefined => {
+  const reverse = new Map<ZoneState, ZoneState[]>()
+  const route = new Set<ZoneState>()
+  for (const state of states) {
+    for (const edge of state.edges) {
+      if (target(edge.to)) route.add(state)
+      else {
+        const predecessors = reverse.get(edge.to)
+        if (predecessors === undefined) reverse.set(edge.to, [state])
+        else predecessors.push(state)
       }
     }
   }
-
-  const subAdj = new Map<string, string[]>()
-  for (const id of subIds) {
-    subAdj.set(
-      id,
-      (adj.get(id) ?? []).filter((n) => seen.has(n))
-    )
+  for (const state of route) {
+    for (const previous of reverse.get(state) ?? []) route.add(previous)
   }
+  return states.find((state) => !route.has(state))
+}
 
-  const edgesByFrom = new Map<string, ZoneEdge[]>()
-  for (const e of edges) {
-    if (!seen.has(e.fromId) || !seen.has(e.toId)) continue
-    const list = edgesByFrom.get(e.fromId)
-    if (list !== undefined) list.push(e)
-    else edgesByFrom.set(e.fromId, [e])
-  }
-
-  const sccs = computeTarjanSccs(subIds, subAdj)
-  let zenoExcluded = 0
-  for (const scc of sccs) {
-    const first = scc[0]
-    if (first === undefined) continue
-    const isCyclic = scc.length > 1 || (subAdj.get(first) ?? []).includes(first)
-    if (!isCyclic) continue
-    if (!isSccNonZeno(scc, edges, zoneMap, locMap, edgesByFrom)) {
-      zenoExcluded += 1
-      continue
-    }
-    const z = zoneMap.get(first)
+export const findTimedLivenessViolation = (start: ZoneState, target: (state: ZoneState) => boolean): LivenessResult => {
+  if (target(start)) return { zenoExcluded: 0 }
+  const { states, previous } = reachable(start, (state) => !target(state))
+  for (const state of states) {
+    if (!state.blocked && !state.canStall) continue
+    const location = state.location.source.id
+    const suffix = edgePath(state, (zone) => previous.get(zone))
     return {
-      zenoExcluded,
+      zenoExcluded: 0,
+      replay: { state, suffix, reason: state.canStall ? "stall" : "blocked" },
       violation: {
-        message: `Reachable non-Zeno cycle through "${z?.locationId ?? first}" avoids target forever.`,
-        counterexample: z !== undefined ? reconstructZonePath(z) : [first],
+        location,
+        message: state.canStall
+          ? `Reachable non-target location "${location}" admits an unbounded delay.`
+          : `Reachable finite timed deadlock or terminal location "${location}" never satisfies target.`,
+        ...reconstructZonePath(start, suffix),
       },
     }
   }
 
+  const adjacency = new Map(states.map((s) => [s.id, s.edges.filter((e) => previous.has(e.to)).map((e) => e.to.id)]))
+  const byId = new Map(states.map((s) => [s.id, s]))
+  let zenoExcluded = 0
+  for (const component of computeTarjanSccs([...byId.keys()], adjacency)) {
+    const first = component[0]!
+    if (component.length === 1 && !adjacency.get(first)?.includes(first)) continue
+    const members = new Set(component)
+    const progressEdges = component.flatMap((id) => byId.get(id)!.edges).filter((edge) => edge.progress && members.has(edge.to.id))
+    const progress = progressEdges.find((edge) => edge.from === edge.to) ?? progressEdges[0]
+    if (progress === undefined) {
+      zenoExcluded += 1
+      continue
+    }
+    const back = reachable(progress.to, (zone) => members.has(zone.id)).previous
+    const cycle = [progress, ...edgePath(progress.from, (zone) => back.get(zone))]
+    const prefix = edgePath(progress.from, (zone) => previous.get(zone))
+    const location = progress.from.location.source.id
+    return {
+      zenoExcluded,
+      replay: { state: progress.from, suffix: [...prefix, ...cycle], reason: "cycle" },
+      violation: {
+        location,
+        message: `Reachable time-divergent cycle through "${location}" avoids target forever.`,
+        ...reconstructZonePath(start, prefix),
+        cycle: locationPath(progress.from, cycle),
+        cycleTransitions: cycle.map((edge) => edge.transition),
+      },
+    }
+  }
+
+  const zenoOnly = zenoExcluded === 0 ? undefined : withoutRouteToTarget(states, target)
+  if (zenoOnly !== undefined) {
+    const location = zenoOnly.location.source.id
+    return {
+      zenoExcluded,
+      zenoOnly: {
+        location,
+        message: `Location "${location}" has no route to the target and only Zeno continuations.`,
+        ...reconstructZonePath(
+          start,
+          edgePath(zenoOnly, (zone) => previous.get(zone))
+        ),
+      },
+    }
+  }
   return { zenoExcluded }
 }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { encodeReplayToken } from "../src/testing/index"
@@ -236,7 +236,7 @@ describe("screenproof CLI", () => {
     mkdirSync(join(dir, "src"), { recursive: true })
     writeFileSync(
       join(dir, "src/CartButton.tsx"),
-      `import { useState } from "react"\nexport function CartButton() {\n  const [count, setCount] = useState(0)\n  const add = () => setCount(count + 1)\n  return <button type="button" onClick={add}>{count}</button>\n}\n`,
+      `import { useState } from "react"\nexport function CartButton() {\n  const [count, setCount] = useState(0)\n  const add = () => setCount(count + 1)\n  return <button type="button" onClick={add}>{count}</button>\n}\nexport function DoubleAdd() {\n  const [count, setCount] = useState(0)\n  const twice = () => { setCount(count + 1); setCount(count + 1) }\n  return <button type="button" onClick={twice}>{count}</button>\n}\n`,
       "utf8"
     )
     writeFileSync(
@@ -249,9 +249,11 @@ describe("screenproof CLI", () => {
     const reportPath = join(dir, "report.html")
     const res = runCli(["check", "src/", "--no-config", "--html", reportPath, "--json"], dir)
     expect(res.status).toBe(1)
-    const receipt = JSON.parse(res.stdout) as { passed: boolean; findings: Array<{ code: string }> }
+    const receipt = JSON.parse(res.stdout) as { passed: boolean; findings: Array<{ code: string; location: string }> }
     expect(receipt.passed).toBe(false)
     const codes = receipt.findings.map((f) => f.code)
+    // Only DoubleAdd queues two replacements in the same click.
+    expect(receipt.findings.filter((f) => f.code === "react/lost-updates").map((f) => f.location)).toEqual(["CartButton.tsx:9"])
     expect(codes).toContain("react/lost-updates")
     expect(codes).toContain("react/async-unmount-race")
     expect(codes).toContain("core/postmessage-sandbox")
@@ -286,23 +288,10 @@ describe("screenproof CLI", () => {
     expect(offFindings.some((f) => f.code === "non-control-click")).toBe(false)
   }, 20_000)
 
-  test("src/bin contains zero Bun.* globals and keeps files under 400 lines", () => {
-    for (const file of [
-      "catalog.ts",
-      "catalog-extra.ts",
-      "cli-args.ts",
-      "commands.ts",
-      "commands-doctor.ts",
-      "commands-extra.ts",
-      "commands-verify.ts",
-      "crawl-probe.ts",
-      "format.ts",
-      "format-sarif.ts",
-      "fs-scan.ts",
-      "fuzz-probe.ts",
-      "screenproof.ts",
-      "skill-loader.ts",
-    ]) {
+  test("src/bin contains zero Bun.* globals and keeps files at or under 500 lines", () => {
+    const files = readdirSync(join(ROOT, "src/bin"), { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".ts"))
+    expect(files).toContain("screenproof.ts")
+    for (const file of files) {
       const content = readFileSync(join(ROOT, "src/bin", file), "utf8")
       expect(/\bBun\.[A-Za-z_]/.test(content)).toBe(false)
       expect(content.split(/\r?\n/).length).toBeLessThanOrEqual(500)

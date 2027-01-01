@@ -26,12 +26,16 @@ const tax = ref(8)
 
 // BUG 3: Two watchers mutate each other's tracked source without a converging guard.
 watch(subtotal, (next) => {
-  tax.value = Math.round(next * 0.08)
+  tax.value = next >= 100 ? 8 : 0
 })
 
-watch(tax, (next) => {
-  subtotal.value = next * 12
-})
+watch(
+  tax,
+  (next) => {
+    subtotal.value = 100 - next
+  },
+  { immediate: true }
+)
 
 const applyPromo = () => {
   void storeToRefs(cart)

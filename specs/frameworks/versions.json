@@ -131,6 +131,30 @@
       "specDir": "specs/frameworks/prisma",
       "modules": ["PrismaKernel.dfy"],
       "conformanceTestCommand": "bun test test/framework-prisma.test.ts"
+    },
+    "web": {
+      "packages": [],
+      "verifiedVersions": {},
+      "peerRanges": {},
+      "specDir": "specs/frameworks/web",
+      "modules": [
+        "DomLayoutFocusKernel.dfy",
+        "EventLoopCausalityKernel.dfy",
+        "FetchStreamsAbortKernel.dfy",
+        "JsRuntimeSemanticsKernel.dfy",
+        "NavigationHistoryFormsKernel.dfy",
+        "SecurityActivationPolicyKernel.dfy",
+        "StorageWorkerMemoryKernel.dfy"
+      ],
+      "conformanceTestCommand": "bun test test/web-dom-native.test.ts test/web-dom.test.ts test/web-fetch-native.test.ts test/web-fetch.test.ts test/web-js-native.test.ts test/web-js.test.ts test/web-loop-native.test.ts test/web-loop.test.ts test/web-nav-native.test.ts test/web-nav.test.ts test/web-policy-native.test.ts test/web-policy.test.ts test/web-storage-native.test.ts test/web-storage.test.ts"
+    },
+    "node": {
+      "packages": [],
+      "verifiedVersions": {},
+      "peerRanges": {},
+      "specDir": "specs/frameworks/node",
+      "modules": ["NodeHostStreamsKernel.dfy"],
+      "conformanceTestCommand": "bun test test/node-host-native.test.ts test/node-host.test.ts"
     }
   }
 }

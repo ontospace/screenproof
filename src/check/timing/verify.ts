@@ -1,324 +1,195 @@
-// P9 timed automaton verifier using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering.
-import {
-  canClockExceed,
-  canonicalizeDbm,
-  cloneDbm,
-  createInitialDbm,
-  dbmKey,
-  delayUpDbm,
-  extrapolateDbm,
-  intersectConstraint,
-  isDbmEmpty,
-  isDbmIncluded,
-  resetClockDbm,
-} from "./dbm"
-import type { Dbm } from "./dbm"
-import { findTimedLivenessViolation, isUrgentOrCommitted, reconstructZonePath, type ZoneEdge, type ZoneState } from "./liveness"
-import { isTimingClean, isZoneCapExceeded } from "./rules"
-import type { ClockConstraint, TimedAutomaton, TimedLocation, TimedTransition, TimingFinding, TimingOptions, TimingProperty, TimingReport } from "./types"
+// Continuous-time automaton verification over DBM zones and a time-progress observer.
+import { canExceed, exactBoundValue, hasUnboundedDelay, intersect, sampleZone, type ExactZone } from "./exact-zone"
+import { exploreTiming, findBlocked, replayTimingPath, type ZoneState } from "./graph"
+import { findTimedLivenessViolation, reconstructZonePath } from "./liveness"
+import { lowerTiming, validateTiming } from "./model"
+import type { TimedAutomaton, TimingFinding, TimingOptions, TimingProperty, TimingReport } from "./types"
 
 const DEFAULT_MAX_ZONES = 1000
 
-const computeCMax = (auto: TimedAutomaton, properties: readonly TimingProperty[]): { cMax: number[]; cMaxByName: Record<string, number>; clockIndex: Map<string, number> } => {
-  const clockIndex = new Map<string, number>()
-  const cMax: number[] = [0]
-  auto.clocks.forEach((name, idx) => {
-    clockIndex.set(name, idx + 1)
-    cMax.push(0)
-  })
-  const bump = (c: ClockConstraint): void => {
-    const ci = clockIndex.get(c.clock)
-    if (ci !== undefined && Math.abs(c.value) > (cMax[ci] ?? 0)) cMax[ci] = Math.abs(c.value)
-    if (c.minusClock !== undefined) {
-      const cj = clockIndex.get(c.minusClock)
-      if (cj !== undefined && Math.abs(c.value) > (cMax[cj] ?? 0)) cMax[cj] = Math.abs(c.value)
-    }
-  }
-  for (const loc of auto.locations) {
-    for (const inv of loc.invariants ?? []) bump(inv)
-  }
-  for (const tx of auto.transitions) {
-    for (const g of tx.guards ?? []) bump(g)
-  }
-  for (const prop of properties) {
-    if (prop.kind === "deadline") {
-      const ci = clockIndex.get(prop.clock)
-      if (ci !== undefined && Math.abs(prop.maxValue) > (cMax[ci] ?? 0)) cMax[ci] = Math.abs(prop.maxValue)
-    }
-  }
-  const cMaxByName: Record<string, number> = {}
-  auto.clocks.forEach((name, idx) => {
-    cMaxByName[name] = cMax[idx + 1] ?? 0
-  })
-  return { cMax, cMaxByName, clockIndex }
-}
+const hasTag = (state: ZoneState, tag: string): boolean => state.location.source.id === tag || state.location.source.tags?.includes(tag) === true
 
-const applyConstraints = (dbm: Dbm, constraints: readonly ClockConstraint[], clockIndex: ReadonlyMap<string, number>): boolean => {
-  if (constraints.length === 0) return true
-  for (const c of constraints) {
-    if (!intersectConstraint(dbm, c, clockIndex)) return false
-  }
-  canonicalizeDbm(dbm)
-  return !isDbmEmpty(dbm)
-}
+const failure = (finding: Pick<TimingFinding, "code" | "propertyId" | "message">, state: ZoneState): TimingFinding => ({
+  severity: "error",
+  location: state.location.source.id,
+  ...finding,
+  ...reconstructZonePath(state),
+})
 
-/** Verify P9 continuous-time automaton using DBM zones, M-extrapolation, maxZones cap, and non-Zeno cycle filtering. */
+/** Verify safety, discrete deadlock freedom, and eventuality along maximal non-Zeno runs. */
 export const verifyTimedAutomaton = (automaton: TimedAutomaton, properties: readonly TimingProperty[], options?: TimingOptions): TimingReport => {
   const maxZones = options?.maxZones ?? DEFAULT_MAX_ZONES
-  const findings: TimingFinding[] = []
-  const locMap = new Map<string, TimedLocation>()
-  for (const loc of automaton.locations) locMap.set(loc.id, loc)
+  const { findings, cMax } = validateTiming(automaton, properties, maxZones)
+  if (findings.length > 0) return { ok: false, inconclusive: false, zoneCount: 0, zenoCyclesExcluded: 0, cMax, findings }
 
-  const { cMax, cMaxByName, clockIndex } = computeCMax(automaton, properties)
-  const hasDiagonalConstraints =
-    automaton.locations.some((l) => (l.invariants ?? []).some((c) => c.minusClock !== undefined)) ||
-    automaton.transitions.some((t) => (t.guards ?? []).some((c) => c.minusClock !== undefined))
-  const hasLivenessProperty = properties.some((p) => p.kind === "af" || p.kind === "liveness")
-
-  const initLoc = locMap.get(automaton.initial)
-  if (initLoc === undefined) {
+  const model = lowerTiming(automaton, cMax)
+  const graph = exploreTiming(model, maxZones, false)
+  const zoneCount = graph.states.length
+  if (graph.invalidInitial === true) {
     findings.push({
       severity: "error",
       code: "invalid-initial",
       propertyId: "structure",
       location: automaton.initial,
-      message: `Initial location "${automaton.initial}" does not exist.`,
+      message: `Initial location "${automaton.initial}" does not admit the all-zero clock valuation at time 0.`,
     })
-    return { ok: false, inconclusive: false, zoneCount: 0, zenoCyclesExcluded: 0, cMax: cMaxByName, findings }
+    return { ok: false, inconclusive: false, zoneCount, zenoCyclesExcluded: 0, cMax, findings }
   }
 
-  // Validate transition targets and clock references.
-  for (const tx of automaton.transitions) {
-    if (!locMap.has(tx.from) || !locMap.has(tx.to)) {
-      findings.push({
-        severity: "error",
-        code: "invalid-target",
-        propertyId: "structure",
-        location: tx.id,
-        message: `Transition "${tx.id}" references unknown location.`,
-      })
-    }
-    for (const r of tx.resets ?? []) {
-      if (!clockIndex.has(r)) {
-        findings.push({
-          severity: "error",
-          code: "unknown-clock",
-          propertyId: "structure",
-          location: tx.id,
-          message: `Transition "${tx.id}" resets unknown clock "${r}".`,
-        })
-      }
-    }
+  const cap = (reason: string, propertyId: string, progress: boolean): void => {
+    findings.push({
+      severity: "inconclusive",
+      code: "zone-cap-exceeded",
+      propertyId,
+      location: automaton.id,
+      message: `${progress ? "Time-progress DBM" : "DBM"} exploration reached maxZones=${maxZones} (${reason}).`,
+    })
+  }
+  // A prefix may refute a universal property. Keep checked outgoing edges and replay
+  // their witnesses before reporting which obligations remain unresolved.
+  if (graph.cap !== undefined) cap(graph.cap, automaton.id, false)
+
+  const clockWitness = (zone: ExactZone): Readonly<Record<string, string>> => {
+    const values = sampleZone(zone)
+    return Object.fromEntries(automaton.clocks.map((name, index) => [name, values[index]!]))
+  }
+  const missingWitness = (state: ZoneState, propertyId: string): void => {
+    findings.push({
+      severity: "inconclusive",
+      code: "witness-inconclusive",
+      propertyId,
+      location: state.location.source.id,
+      message: "Could not replay a candidate violation with exact clock constraints.",
+    })
   }
 
-  const outMap = new Map<string, TimedTransition[]>()
-  for (const loc of automaton.locations) outMap.set(loc.id, [])
-  for (const tx of automaton.transitions) outMap.get(tx.from)?.push(tx)
-
-  // Zone graph BFS: reachability uses subsumption; liveness SCC graph uses exact zone equality (dbmKey).
-  // When diagonal constraints (minusClock) are present, skip M-extrapolation and explore bounded exact zones.
-  const zones: ZoneState[] = []
-  const zoneMap = new Map<string, ZoneState>()
-  const zonesByLoc = new Map<string, ZoneState[]>()
-  const exactZonesByKey = new Map<string, ZoneState>()
-  const edges: ZoneEdge[] = []
-  const adj = new Map<string, string[]>()
-  let inconclusive = false
-
-  const initDbm = createInitialDbm(automaton.clocks.length)
-  if (!isUrgentOrCommitted(initLoc)) delayUpDbm(initDbm)
-  if (applyConstraints(initDbm, initLoc.invariants ?? [], clockIndex)) {
-    if (!hasDiagonalConstraints) extrapolateDbm(initDbm, cMax)
-    const z0: ZoneState = { id: `z0:${initLoc.id}`, locationId: initLoc.id, dbm: initDbm }
-    zones.push(z0)
-    zoneMap.set(z0.id, z0)
-    zonesByLoc.set(initLoc.id, [z0])
-    exactZonesByKey.set(`${initLoc.id}|${dbmKey(initDbm)}`, z0)
-    adj.set(z0.id, [])
-  }
-
-  let head = 0
-  while (head < zones.length && !inconclusive) {
-    const cur = zones[head]
-    head += 1
-    if (cur === undefined) break
-
-    for (const tx of outMap.get(cur.locationId) ?? []) {
-      const targetLoc = locMap.get(tx.to)
-      if (targetLoc === undefined) continue
-
-      const nextDbm = cloneDbm(cur.dbm)
-      if (!applyConstraints(nextDbm, tx.guards ?? [], clockIndex)) continue
-      // resetClockDbm preserves canonical form.
-      for (const r of tx.resets ?? []) {
-        const ci = clockIndex.get(r)
-        if (ci !== undefined) resetClockDbm(nextDbm, ci)
-      }
-      const targetInvs = targetLoc.invariants ?? []
-      if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
-      if (!isUrgentOrCommitted(targetLoc)) {
-        delayUpDbm(nextDbm)
-        if (!applyConstraints(nextDbm, targetInvs, clockIndex)) continue
-      }
-      if (!hasDiagonalConstraints) extrapolateDbm(nextDbm, cMax)
-
-      const exactKey = `${targetLoc.id}|${dbmKey(nextDbm)}`
-      const exactMatch = exactZonesByKey.get(exactKey)
-      if (exactMatch !== undefined) {
-        edges.push({ fromId: cur.id, toId: exactMatch.id, transition: tx })
-        adj.get(cur.id)?.push(exactMatch.id)
-        continue
-      }
-
-      const existingList = zonesByLoc.get(targetLoc.id) ?? []
-      if (!hasLivenessProperty && existingList.some((z) => isDbmIncluded(nextDbm, z.dbm))) {
-        continue
-      }
-
-      if (isZoneCapExceeded(zones.length, maxZones)) {
-        inconclusive = true
-        findings.push({
-          severity: "inconclusive",
-          code: "zone-cap-exceeded",
-          propertyId: automaton.id,
-          location: automaton.id,
-          message: hasDiagonalConstraints
-            ? `Exact DBM exploration (diagonal constraints disabled M-extrapolation) hit maxZones=${maxZones}; result is inconclusive.`
-            : `DBM exploration hit maxZones=${maxZones}; result is inconclusive.`,
-        })
-        break
-      }
-
-      const nextZone: ZoneState = {
-        id: `z${zones.length}:${targetLoc.id}`,
-        locationId: targetLoc.id,
-        dbm: nextDbm,
-        parent: cur,
-      }
-      zones.push(nextZone)
-      zoneMap.set(nextZone.id, nextZone)
-      existingList.push(nextZone)
-      zonesByLoc.set(targetLoc.id, existingList)
-      exactZonesByKey.set(exactKey, nextZone)
-      adj.set(nextZone.id, [])
-      edges.push({ fromId: cur.id, toId: nextZone.id, transition: tx })
-      adj.get(cur.id)?.push(nextZone.id)
-    }
-  }
-
-  const hasTag = (locId: string, tag: string): boolean => {
-    if (locId === tag) return true
-    return locMap.get(locId)?.tags?.includes(tag) === true
-  }
-
-  let zenoCyclesExcluded = 0
-  for (const prop of properties) {
-    if (inconclusive) {
-      findings.push({
-        severity: "inconclusive",
-        code: "zone-cap-exceeded",
-        propertyId: prop.id,
-        location: automaton.id,
-        message: `Property "${prop.id}" skipped because maxZones=${maxZones} was exceeded.`,
-      })
+  const deadlocks = new Set<string>()
+  for (const state of graph.states) {
+    const { id, isTerminal } = state.location.source
+    if (!state.blocked || isTerminal === true || deadlocks.has(id)) continue
+    deadlocks.add(id)
+    const exact = replayTimingPath(state, model)
+    const blocked = exact === undefined ? undefined : findBlocked(state, maxZones, exact)
+    if (blocked === undefined || blocked === "cap") {
+      missingWitness(state, "deadlock-freedom")
       continue
     }
+    findings.push({
+      ...failure(
+        {
+          code: "deadlock",
+          propertyId: "deadlock-freedom",
+          message: `Reachable nonterminal location "${id}" admits a clock valuation with no transition now or after any legal delay.`,
+        },
+        state
+      ),
+      clockWitness: clockWitness(blocked),
+    })
+  }
 
+  const needsProgress = properties.some((p) => p.kind === "af" || p.kind === "liveness")
+  const progress = needsProgress ? exploreTiming(model, maxZones, true) : undefined
+  let zenoCyclesExcluded = 0
+  for (const prop of properties) {
     if (prop.kind === "invariant") {
-      const hit = zones.find((z) => hasTag(z.locationId, prop.forbiddenTag))
+      const hit = graph.states.find((state) => hasTag(state, prop.forbiddenTag))
       if (hit !== undefined) {
-        findings.push({
-          severity: "error",
-          code: "forbidden-reachable",
-          propertyId: prop.id,
-          location: hit.locationId,
-          message: `Forbidden tag "${prop.forbiddenTag}" is reachable at "${hit.locationId}".`,
-          counterexample: reconstructZonePath(hit),
-        })
+        findings.push(
+          failure(
+            {
+              code: "forbidden-reachable",
+              propertyId: prop.id,
+              message: `Forbidden tag "${prop.forbiddenTag}" is reachable at "${hit.location.source.id}".`,
+            },
+            hit
+          )
+        )
       }
     } else if (prop.kind === "deadline") {
-      const ci = clockIndex.get(prop.clock)
-      if (ci === undefined) {
-        findings.push({
-          severity: "error",
-          code: "unknown-clock",
-          propertyId: prop.id,
-          location: automaton.id,
-          message: `Deadline property "${prop.id}" references unknown clock "${prop.clock}".`,
-        })
-        continue
-      }
-      const hit = zones.find((z) => hasTag(z.locationId, prop.tag) && canClockExceed(z.dbm, ci, prop.maxValue))
+      const clock = model.clockIndex.get(prop.clock)!
+      const limit = exactBoundValue(prop.maxValue)
+      const hit = graph.states.find((state) => hasTag(state, prop.tag) && canExceed(state.zone, clock, limit))
       if (hit !== undefined) {
+        const exact = replayTimingPath(hit, model)
+        const exceeded = exact === undefined ? undefined : intersect(exact, { i: 0, j: clock, value: -limit, strict: true })
+        if (exceeded === undefined) {
+          missingWitness(hit, prop.id)
+          continue
+        }
         findings.push({
-          severity: "error",
-          code: "deadline-exceeded",
-          propertyId: prop.id,
-          location: hit.locationId,
-          message: `Location "${hit.locationId}" allows clock "${prop.clock}" to exceed deadline ${prop.maxValue}.`,
-          counterexample: reconstructZonePath(hit),
+          ...failure(
+            {
+              code: "deadline-exceeded",
+              propertyId: prop.id,
+              message: `Location "${hit.location.source.id}" allows clock "${prop.clock}" to exceed deadline ${prop.maxValue}.`,
+            },
+            hit
+          ),
+          clockWitness: clockWitness(exceeded),
         })
       }
     } else if (prop.kind === "timerCleanup") {
-      const leak = zones.find((z) => {
-        if (!hasTag(z.locationId, prop.cleanupTag)) return false
-        const loc = locMap.get(z.locationId)
-        return (loc?.activeTimers ?? []).some((t) => prop.timerClocks.includes(t))
-      })
+      const leak = graph.states.find((state) => hasTag(state, prop.cleanupTag) && state.location.source.activeTimers?.some((timer) => prop.timerClocks.includes(timer)) === true)
       if (leak !== undefined) {
-        findings.push({
-          severity: "error",
-          code: "timer-leak",
-          propertyId: prop.id,
-          location: leak.locationId,
-          message: `Cleanup location "${leak.locationId}" still retains active timer(s).`,
-          counterexample: reconstructZonePath(leak),
-        })
-      }
-    } else if (prop.kind === "af") {
-      const first = zones[0]
-      if (first === undefined) continue
-      const res = findTimedLivenessViolation(first.id, (id) => hasTag(id, prop.targetTag), adj, edges, zoneMap, locMap)
-      zenoCyclesExcluded += res.zenoExcluded
-      if (res.violation !== undefined) {
-        findings.push({
-          severity: "error",
-          code: "liveness-violation",
-          propertyId: prop.id,
-          location: res.violation.counterexample[res.violation.counterexample.length - 1] ?? first.locationId,
-          message: res.violation.message,
-          counterexample: res.violation.counterexample,
-          zenoExcludedCount: res.zenoExcluded,
-        })
+        findings.push(
+          failure(
+            {
+              code: "timer-leak",
+              propertyId: prop.id,
+              message: `Cleanup location "${leak.location.source.id}" still retains active timer(s).`,
+            },
+            leak
+          )
+        )
       }
     } else {
-      for (const z of zones) {
-        if (!hasTag(z.locationId, prop.triggerTag)) continue
-        const res = findTimedLivenessViolation(z.id, (id) => hasTag(id, prop.targetTag), adj, edges, zoneMap, locMap)
-        zenoCyclesExcluded += res.zenoExcluded
-        if (res.violation !== undefined) {
-          findings.push({
+      const candidates = progress!.states
+      const starts = prop.kind === "af" ? candidates.slice(0, 1) : candidates.filter((state) => hasTag(state, prop.triggerTag))
+      let livenessFinding: TimingFinding | undefined
+      for (const start of starts) {
+        const result = findTimedLivenessViolation(start, (state) => hasTag(state, prop.targetTag))
+        zenoCyclesExcluded += result.zenoExcluded
+        if (result.zenoOnly !== undefined && progress?.cap === undefined) {
+          livenessFinding = {
+            severity: "inconclusive",
+            code: "zeno-only",
+            propertyId: prop.id,
+            ...result.zenoOnly,
+            zenoExcludedCount: result.zenoExcluded,
+          }
+        }
+        if (result.violation !== undefined && result.replay !== undefined) {
+          const { state, suffix, reason } = result.replay
+          const exact = replayTimingPath(start, model, suffix)
+          const witness = exact !== undefined && reason === "blocked" ? findBlocked(state, maxZones, exact) : undefined
+          if (exact === undefined || (reason === "stall" && !hasUnboundedDelay(exact)) || (reason === "blocked" && (witness === undefined || witness === "cap"))) {
+            missingWitness(state, prop.id)
+            continue
+          }
+          livenessFinding = {
             severity: "error",
             code: "liveness-violation",
             propertyId: prop.id,
-            location: z.locationId,
-            message: res.violation.message,
-            counterexample: res.violation.counterexample,
-            zenoExcludedCount: res.zenoExcluded,
-          })
+            ...result.violation,
+            zenoExcludedCount: result.zenoExcluded,
+            ...(witness === undefined || witness === "cap" ? {} : { clockWitness: clockWitness(witness) }),
+          }
           break
         }
       }
+      if (livenessFinding !== undefined) findings.push(livenessFinding)
+      else if (progress?.cap !== undefined) cap(progress.cap, prop.id, true)
+      continue
     }
+    if (graph.cap !== undefined && !findings.some((f) => f.propertyId === prop.id && f.severity === "error")) cap(graph.cap, prop.id, false)
   }
 
-  const errorCount = findings.filter((f) => f.severity === "error").length
   return {
-    ok: !inconclusive && isTimingClean(errorCount),
-    inconclusive,
-    zoneCount: zones.length,
+    ok: findings.length === 0,
+    inconclusive: findings.some((finding) => finding.severity === "inconclusive"),
+    zoneCount,
     zenoCyclesExcluded,
-    cMax: cMaxByName,
+    cMax,
     findings,
   }
 }

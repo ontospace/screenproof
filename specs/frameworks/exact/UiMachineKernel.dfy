@@ -303,4 +303,61 @@ module ExactUiMachineKernel {
       ProductTracePreservesValid(ps1, trace[1..]);
     }
   }
+  // Scalar and dispatch relations used by extracted reducer and contract models.
+  datatype ExactScalar =
+    ExactUndefined | ExactNull | ExactBoolean(boolean: bool) | ExactText(text: string) |
+    ExactNumber(bits: int) | ExactBigInt(integer: int)
+
+  function MagnitudeBits(bits: int): int { if bits >= 9223372036854775808 then bits - 9223372036854775808 else bits }
+
+  predicate ExactNaN(bits: int) { MagnitudeBits(bits) > 9218868437227405312 }
+
+  predicate ExactNullish(value: ExactScalar) { value.ExactNull? || value.ExactUndefined? }
+
+  predicate ExactTruth(value: ExactScalar) {
+    match value {
+      case ExactUndefined => false
+      case ExactNull => false
+      case ExactBoolean(b) => b
+      case ExactText(t) => |t| != 0
+      case ExactNumber(n) => MagnitudeBits(n) != 0 && !ExactNaN(n)
+      case ExactBigInt(n) => n != 0
+    }
+  }
+
+  predicate ExactEqual(left: ExactScalar, right: ExactScalar) {
+    if left.ExactNumber? && right.ExactNumber? then
+      !ExactNaN(left.bits) && !ExactNaN(right.bits) &&
+      (left.bits == right.bits || (MagnitudeBits(left.bits) == 0 && MagnitudeBits(right.bits) == 0))
+    else left == right
+  }
+
+  predicate ExactLess(left: ExactScalar, right: ExactScalar) {
+    if left.ExactNumber? && right.ExactNumber? then
+      var l := left.bits;
+      var r := right.bits;
+      !ExactNaN(l) && !ExactNaN(r) &&
+      !(MagnitudeBits(l) == 0 && MagnitudeBits(r) == 0) &&
+      (if l >= 9223372036854775808 then r < 9223372036854775808 || l > r
+       else r < 9223372036854775808 && l < r)
+    else if left.ExactBigInt? && right.ExactBigInt? then left.integer < right.integer
+    else false
+  }
+
+  datatype ExactDispatch = ExactDispatch(target: string, command: string, changed: bool, modifiesPeer: bool)
+
+  predicate InsideModel(states: set<string>, step: ExactDispatch) { step.target in states }
+
+  predicate AuthorizedExactDispatch(step: ExactDispatch, authorized: bool) { step.command == "" || authorized }
+
+  predicate FreshExactDispatch(step: ExactDispatch, origin: string, request: ExactScalar, pending: ExactScalar) {
+    (!ExactNullish(pending) && ExactEqual(request, pending)) || (step.target == origin && step.command == "" && !step.changed)
+  }
+
+  predicate TracksExactRequest(request: ExactScalar, previous: ExactScalar, pending: ExactScalar) {
+    ExactNullish(previous) && !ExactNullish(request) && ExactEqual(request, pending)
+  }
+
+  predicate ProductFrameUnchanged(step: ExactDispatch) { !step.modifiesPeer }
+
 }

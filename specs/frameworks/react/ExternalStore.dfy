@@ -229,4 +229,133 @@ module ReactExternalStore {
       StoreWellFormed(afterUnmount)
   {
   }
+
+  // Keys denote SameValue equivalence classes of projected JS values.
+  // A listener can observe only publications before its own notification.
+  datatype StoreEvent = PublishAt(address: nat) | Deliver(listener: nat)
+
+  function NotifyStep(dirty: bool, consumer: nat, event: StoreEvent): bool
+  {
+    if event.PublishAt? then true
+    else if event.listener == consumer then false else dirty
+  }
+
+  function NeedsDelivery(log: seq<StoreEvent>, consumer: nat, dirty: bool): bool
+    decreases |log|
+  {
+    if |log| == 0 then dirty
+    else NeedsDelivery(log[1..], consumer, NotifyStep(dirty, consumer, log[0]))
+  }
+
+  predicate SnapshotConsistent(snapshots: seq<nat>)
+  {
+    |snapshots| >= 2 && forall i :: 0 <= i < |snapshots| ==> snapshots[i] == snapshots[0]
+  }
+
+  predicate StablePair(first: nat, second: nat)
+  {
+    first == second
+  }
+
+  lemma PairIsConsistent(first: nat, second: nat)
+    ensures StablePair(first,second) <==> SnapshotConsistent([first, second])
+  {
+    var samplePair := [first, second];
+    if StablePair(first,second) {
+      forall i | 0 <= i < |samplePair|
+        ensures samplePair[i] == samplePair[0]
+      {
+        assert i == 0 || i == 1;
+      }
+    } else if SnapshotConsistent(samplePair) {
+      assert samplePair[1] == samplePair[0];
+    }
+  }
+
+  predicate ObservationCurrent(dirty: bool, observed: nat, terminal: nat)
+  {
+    !dirty || observed == terminal
+  }
+
+  predicate SubscriberCurrent(log: seq<StoreEvent>, consumer: nat, observed: nat, terminal: nat)
+  {
+    ObservationCurrent(NeedsDelivery(log, consumer, false), observed, terminal)
+  }
+
+  lemma TwoEvents(a: StoreEvent, b: StoreEvent, consumer: nat)
+    ensures NeedsDelivery([a,b],consumer,false) ==
+      NotifyStep(NotifyStep(false,consumer,a),consumer,b)
+  {
+    var afterFirst := NotifyStep(false,consumer,a);
+    assert NeedsDelivery([b],consumer,afterFirst) == NotifyStep(afterFirst,consumer,b);
+    assert [a,b][1..] == [b];
+    assert NeedsDelivery([a,b],consumer,false) == NeedsDelivery([b],consumer,afterFirst);
+  }
+
+  lemma LastPublicationNeedsDelivery(address: nat, consumer: nat, other: nat, x: nat, y: nat)
+    requires consumer != other && x != y
+    ensures !SubscriberCurrent([PublishAt(address), Deliver(other)],consumer,x,y)
+    ensures !SubscriberCurrent([Deliver(consumer), PublishAt(address)],consumer,x,y)
+    ensures SubscriberCurrent([PublishAt(address), Deliver(consumer)],consumer,x,y)
+  {
+    TwoEvents(PublishAt(address),Deliver(consumer),consumer);
+    TwoEvents(PublishAt(address),Deliver(other),consumer);
+    TwoEvents(Deliver(consumer),PublishAt(address),consumer);
+  }
+
+  lemma DeliveryClosesWrite(log: seq<StoreEvent>, consumer: nat, dirty: bool)
+    ensures !NeedsDelivery(log + [Deliver(consumer)], consumer, dirty)
+    decreases |log|
+  {
+    var events := log + [Deliver(consumer)];
+    if |log| > 0 {
+      assert events[0] == log[0];
+      assert events[1..] == log[1..] + [Deliver(consumer)];
+      var dirtyNow := if log[0].PublishAt? then true
+        else if log[0].listener == consumer then false else dirty;
+      DeliveryClosesWrite(log[1..], consumer, dirtyNow);
+      assert !NeedsDelivery(events[1..], consumer, dirtyNow);
+    }
+  }
+
+  datatype CallbackKind = FunctionValue | UndefinedValue | NonCallable
+  datatype Registration = Register(key: nat) | Remove(key: nat)
+
+  function RegistrationStep(active: set<nat>, event: Registration): set<nat>
+  {
+    match event {
+      case Register(id) => active + {id}
+      case Remove(id) => active - {id}
+    }
+  }
+
+  predicate TeardownComplete(initial: set<nat>, first: set<nat>, last: set<nat>,
+                             cleanup: CallbackKind, remountCleanup: CallbackKind)
+  {
+    cleanup != NonCallable && remountCleanup != NonCallable &&
+    first <= initial && last <= initial
+  }
+
+  predicate HydrationCanRead(server: bool, getServerSnapshot: CallbackKind)
+  {
+    !server || getServerSnapshot == FunctionValue
+  }
+
+  lemma DetachedCycle(active: set<nat>, first: nat, second: nat)
+    requires first !in active && second !in active
+    ensures var detached := RegistrationStep(RegistrationStep(active, Register(first)), Remove(first));
+      var unmounted := RegistrationStep(RegistrationStep(detached, Register(second)), Remove(second));
+      TeardownComplete(active, detached, unmounted, FunctionValue, FunctionValue)
+  {
+  }
+
+  lemma DifferentListenerStaysRegistered(active: set<nat>, id: nat, other: nat, last: set<nat>)
+    requires id !in active && id != other
+    ensures var leaked := RegistrationStep(RegistrationStep(active, Register(id)), Remove(other));
+      !TeardownComplete(active, leaked, last, FunctionValue, FunctionValue)
+  {
+    var leaked := RegistrationStep(RegistrationStep(active, Register(id)), Remove(other));
+    assert id in leaked;
+    assert !(leaked <= active);
+  }
 }

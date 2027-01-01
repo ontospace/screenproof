@@ -1,0 +1,98 @@
+import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
+import type { ReceiptFinding } from "../receipt"
+import { getCachedAst, loadTypeScript } from "../verify/ast-utils"
+import { auditBundleSecurity, auditJsxDirectory, type AuditIssue } from "../verify/jsx-audit"
+import { SOURCE_RULES } from "../verify/jsx-audit/types"
+import { batch, packs, rules } from "./define"
+
+const parseDiagnostics = async ({ project, astCache, onlyFiles }: Pick<AnalysisInput, "project" | "astCache" | "onlyFiles">, findings: ReceiptFinding[]): Promise<void> => {
+  const ts = await loadTypeScript()
+  if (!ts) {
+    findings.push({ severity: "inconclusive", code: "core/parse-error", location: project.rootDir, message: "The TypeScript parser is unavailable.", level: "unverified" })
+    return
+  }
+  for (const file of project.files) {
+    if (!/\.[cm]?[jt]sx?$/.test(file) || (onlyFiles && !onlyFiles.has(file))) continue
+    const source = project.readFile(file)
+    if (source === undefined) {
+      findings.push({ severity: "inconclusive", code: "core/parse-error", location: file, message: "Cannot read source in project snapshot.", level: "unverified" })
+      continue
+    }
+    const sf = getCachedAst(ts, astCache, file, source)
+    const first = (sf as { readonly parseDiagnostics?: readonly import("typescript").DiagnosticWithLocation[] }).parseDiagnostics?.[0]
+    if (!first) continue
+    const { line, character } = sf.getLineAndCharacterOfPosition(first.start ?? 0)
+    findings.push({
+      severity: "inconclusive",
+      code: "core/parse-error",
+      location: `${file}:${line + 1}`,
+      column: character + 1,
+      message: ts.flattenDiagnosticMessageText(first.messageText, " "),
+      level: "unverified",
+    })
+  }
+}
+
+const toFinding = (issue: AuditIssue): ReceiptFinding => ({
+  severity: issue.severity,
+  code: issue.code,
+  location: issue.line === undefined ? issue.file : `${issue.file}:${issue.line}`,
+  ...(issue.column === undefined ? {} : { column: issue.column }),
+  message: issue.message,
+  level: issue.level ?? "unverified",
+  ...(issue.counterexample === undefined ? {} : { counterexample: issue.counterexample }),
+})
+
+const definitions = [...packs("jsx-audit"), ...rules("core/parse-error")]
+
+const syntaxPass = async (input: AnalysisInput): Promise<AnalysisReport> => {
+  const { project, enabledRuleIds, assets, onlyFiles } = input
+  const findings: ReceiptFinding[] = []
+  const astCache = input.astCache ?? new Map<string, import("typescript").SourceFile>()
+  if (enabledRuleIds.has("core/parse-error")) await parseDiagnostics({ ...input, astCache }, findings)
+  const sourceRules = input.capHit ? new Set([...enabledRuleIds].filter((id) => id !== "dead-component")) : enabledRuleIds
+  const source = SOURCE_RULES.some((rule) => sourceRules.has(rule))
+    ? await auditJsxDirectory(project.rootDir, {
+        ...input.jsx,
+        ...(input.entry === undefined ? {} : { entry: input.entry }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        ...(input.skipSmt === undefined ? {} : { skipSmt: input.skipSmt }),
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        ...(input.maxStates === undefined ? {} : { maxStates: input.maxStates }),
+        astCache,
+        files: project.files,
+        readFile: project.readFile,
+        enabledRuleIds: sourceRules,
+      })
+    : undefined
+  const built = assets === undefined ? undefined : auditBundleSecurity(assets, enabledRuleIds)
+  const reports = [source, built].flatMap((report) => (report ? [report] : []))
+  if (input.capHit) {
+    for (const code of SOURCE_RULES) {
+      if (
+        !enabledRuleIds.has(code) ||
+        (code === "branch-budget" && input.jsx?.maxTsxBranches === undefined) ||
+        (code === "forbidden-import" && !input.jsx?.forbiddenImports?.length)
+      )
+        continue
+      findings.push({ severity: "inconclusive", code, location: project.rootDir, level: "unverified", message: `JSX project input was truncated by ${input.capHit}.` })
+    }
+  }
+  const issues = reports.flatMap((report) => report.issues)
+  findings.push(...issues.filter((issue) => !onlyFiles || onlyFiles.has(issue.file)).map(toFinding))
+  const incomplete = new Set([
+    ...issues.filter(({ severity }) => severity === "inconclusive").map(({ code }) => code),
+    ...findings.filter(({ severity }) => severity === "inconclusive").map(({ code }) => code),
+  ])
+  const proved = reports
+    .flatMap((report) => report.proved)
+    .filter((claim) => claim.ruleId !== undefined && !incomplete.has(claim.ruleId) && (!onlyFiles || (claim.file !== undefined && onlyFiles.has(claim.file))))
+  const coveredRuleIds = new Set<string>(reports.flatMap((report) => report.coveredRuleIds).filter((code) => !incomplete.has(code)))
+  return { findings, proved, trustBoundary: reports.flatMap((report) => report.trustBoundary), coveredRuleIds }
+}
+
+export const syntax = Object.assign(batch("syntax", definitions, "syntax", syntaxPass), {
+  inspect: (input: Omit<AnalysisInput, "enabledRuleIds"> & { readonly enabledRuleIds?: ReadonlySet<string> }) =>
+    syntaxPass({ ...input, enabledRuleIds: input.enabledRuleIds ?? new Set(definitions.map(({ id }) => id)) }),
+  inspectAssets: auditBundleSecurity,
+})

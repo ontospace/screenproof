@@ -24,32 +24,17 @@ jobs:
         with:
           node-version: "24"
       # Z3 is bundled in-process by @ontoapp/bayleaf (native addon auto-download + WASM fallback).
-      - name: Detect optional native bayleaf
-        id: bayleaf
-        run: |
-          bayleaf_bin="${BAYLEAF_PATH:-$(command -v bayleaf || true)}"
-          if [ -n "$bayleaf_bin" ] && [ -x "$bayleaf_bin" ]; then
-            mkdir -p .cache/bayleaf-bin
-            ln -sf "$bayleaf_bin" .cache/bayleaf-bin/dafny
-            echo "$PWD/.cache/bayleaf-bin" >> "$GITHUB_PATH"
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "Found native bayleaf at $bayleaf_bin"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Native bayleaf binary not installed; skipping verify and proof:mutation steps on ${{ matrix.os }}."
-          fi
       - run: bun install --frozen-lockfile
+      - name: Verify in-process Bayleaf and Z3 before running checks
+        run: bun run check:solver
       - run: bun run format:check
       - run: bun run lint
       - run: bun run typecheck
+      - run: bun run --bun tsrs --noEmit -p tsconfig.examples.json
       - run: bun run loc:check
       - run: bun run check:ts-lemmascript
-      - name: Self-verify Screenproof with Screenproof (native bayleaf)
-        if: steps.bayleaf.outputs.available == 'true'
+      - name: Self-verify Screenproof and prove core/framework kernels
         run: bun run verify
-      - name: Run core/framework spec proofs (no bayleaf fallback)
-        if: steps.bayleaf.outputs.available != 'true'
-        run: bun run verify:frameworks
       - run: bun run check:docs
       - run: bun run build
       - run: bun run test

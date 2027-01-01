@@ -283,4 +283,58 @@ module EffectStreamAndQuery {
       }
     }
   }
+  // A Query definition owns a distinct entry per canonical encoded argument key.
+  predicate UserKeysSeparate(left: seq<int>, right: seq<int>, leftKey: seq<int>, rightKey: seq<int>)
+  {
+    left != right ==> leftKey != rightKey
+  }
+
+  function WriteUserPage(entries: map<seq<int>, seq<int>>, key: seq<int>, page: int): map<seq<int>, seq<int>>
+  {
+    var held := if key in entries then entries[key] else [];
+    entries[key := held + [page]]
+  }
+
+  predicate DistinctItemKeys(keys: seq<int>)
+  {
+    forall i, j :: 0 <= i < j < |keys| ==> keys[i] != keys[j]
+  }
+
+  function InsertItemKey(keys: seq<int>, key: int): seq<int>
+  {
+    if key in keys then keys else keys + [key]
+  }
+
+  lemma InsertPreservesItemKeys(keys: seq<int>, key: int)
+    requires DistinctItemKeys(keys)
+    ensures DistinctItemKeys(InsertItemKey(keys, key))
+  {
+  }
+
+  datatype UserStreamEdge = UserStreamEdge(from: int, event: int, to: int)
+
+  function UserReachable(edges: seq<UserStreamEdge>, start: int, rounds: nat): set<int>
+    decreases rounds
+  {
+    if rounds == 0 then {start}
+    else
+      var previous := UserReachable(edges, start, rounds - 1);
+      previous + (set edge | edge in edges && edge.from in previous :: edge.to)
+  }
+
+  predicate UserLifecycleValid(edges: seq<UserStreamEdge>, initial: int, nodes: nat,
+                               streaming: int, paused: int, connecting: int, revoked: int,
+                               disconnect: int, reconnect: int, revoke: int)
+  {
+    var reachable := UserReachable(edges, initial, nodes);
+    streaming in reachable && paused in reachable && connecting in reachable && revoked in reachable &&
+    (exists edge :: edge in edges && edge.from == streaming && edge.event == disconnect && edge.to == paused) &&
+    (forall edge :: edge in edges && edge.from == streaming && edge.event == disconnect ==> edge.to == paused) &&
+    (exists edge :: edge in edges && edge.from == paused && edge.event == reconnect &&
+      (edge.to == connecting || edge.to == streaming)) &&
+    (exists edge :: edge in edges && edge.from == streaming && edge.event == revoke && edge.to == revoked) &&
+    (forall edge :: edge in edges && edge.from in reachable && edge.event == revoke ==> edge.to == revoked) &&
+    (forall edge :: edge in edges ==> edge.from != revoked)
+  }
+
 }

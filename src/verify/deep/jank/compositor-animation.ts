@@ -1,33 +1,30 @@
-// Compositor animation verifier backed by Z3 QF_LRA frame-time/VRAM budget solving and event-loop scroll-blocking statecharts.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { lineOf, parseSourceFile, unwrapExpr } from "../../ast-utils"
-import { loadTypeScript } from "../../hir"
+import { loadTypeScript, type TsSourceFile } from "../../ast-utils"
+import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
-import {
-  attachSmtWitness,
-  buildCompositorSmtQuery,
-  classifyCompositorProperty,
-  makeScrollChart,
-  parseSmtReal,
-  type CompositorFinding,
-  type CompositorFindingCode,
-  type CompositorMetrics,
-  type CompositorTier,
-} from "./compositor-animation-model"
+import { cancelableScroll, nodeLine, siteId, type UiRun } from "./browser-schedule"
+import { isLayerHint, lowerCss, type AnimationTarget, type LayerTarget } from "./compositor-css"
+import { classifyCompositorProperty, type CompositorFinding } from "./compositor-animation-model"
+import { LAYOUT_ITEM_BOUND } from "./execution"
+import { describeFacts, isReference, isScalar, type Effect, type Heap, type Value } from "./execution-values"
+import { browserProgram, runBrowserProgram, type BrowserProgram } from "./source-model"
 
-export { classifyCompositorProperty, type CompositorFinding, type CompositorFindingCode, type CompositorTier }
-
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
+export { classifyCompositorProperty, type CompositorFinding, type CompositorFindingCode, type CompositorTier } from "./compositor-animation-model"
 
 export interface CompositorAnimationOptions {
   readonly sourceFile?: TsSourceFile
   readonly flagPaintAnimations?: boolean
   readonly z3Path?: string
   readonly timeoutMs?: number
+  readonly cache?: VcCache
+  readonly signal?: AbortSignal
+  /** Maximum element count for CSS selector cardinality. */
+  readonly maxItems?: number
+  /** Modeled maximum per-layer dimensions in device pixels. */
+  readonly layerSizePx?: { readonly width: number; readonly height: number }
+  /** Layer memory budget in MiB. */
+  readonly layerBudgetMb?: number
 }
-
 export interface CompositorAnimationReport {
   readonly ok: boolean
   readonly file: string
@@ -37,420 +34,330 @@ export interface CompositorAnimationReport {
   readonly receipts: readonly EngineReceipt[]
   readonly smtQuery?: string
   readonly trustBoundary: readonly TrustBoundaryItem[]
+  readonly incomplete?: readonly string[]
 }
-
-interface AnimTargetCounter {
-  count: number
-}
-
-const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
+const TRUST: readonly TrustBoundaryItem[] = [
   {
-    surface: "Z3 QF_LRA compositor frame/VRAM cost model",
-    reason: "Linearized per-property frame cost and per-layer RGBA VRAM budgets model browser compositor limits across symbolic viewports and element counts.",
-    mitigation: "Confirm compositor frame pacing with auditPageJank in Chromium.",
+    surface: "CSS, animation and listener model",
+    reason:
+      "CSS rules are checked for possible property changes when applicable. Browser eligibility, computed values, cascade across selectors, event listener defaults and registration APIs are modeled within the included CSS and JavaScript execution bounds.",
+    mitigation: "Use the browser oracle to confirm timing and effective style on the rendered page.",
+  },
+  {
+    surface: "Compositor layer budget",
+    reason:
+      "The model allocates one RGBA backing store of the configured size per simultaneously live promotion hint. The browser may choose a different layer policy or allocate different surface sizes.",
+    mitigation: "Use measured layer dimensions to configure layerSizePx and verify browser layer allocation when needed.",
   },
 ]
+const KEYFRAME_METADATA = new Set(["offset", "easing", "composite", "computedOffset"])
+const exactFile = (name: string): boolean => /\.css$/i.test(name)
+const VALID_ARRAY_CARDINALITY = 4294967295
+const MAX_JS_LAYER_ITEMS = 16
+export const layerItemCounts = (maxItems: number) => [
+  ...new Set([
+    ...Array.from({ length: LAYOUT_ITEM_BOUND + 1 }, (_, i) => i),
+    ...(Number.isSafeInteger(maxItems) && maxItems > 0 && maxItems <= VALID_ARRAY_CARDINALITY ? [Math.min(maxItems, MAX_JS_LAYER_ITEMS)] : []),
+  ]),
+]
 
-const SCROLL_EVENTS = new Set(["scroll", "wheel", "touchstart", "touchmove"])
-const ONE_SHOT_PAINT_PROPS = new Set(["background-color", "background", "color", "border-color", "box-shadow", "fill", "stroke"])
-const LIST_SELECTOR_RE = /(?:^|[\s,>+~])(?:li|tr|\.item|\.row|\.card|\.cell|\[data-item)/i
-const UNIVERSAL_SELECTOR_RE = /^\s*\*\s*(?:,|$)/
+type Call = Extract<Effect, { kind: "call" }>
+type AnimSite = AnimationTarget & { readonly level: ProofLevel; readonly witness?: string }
 
-const lineAt = (text: string, offset: number): number => {
-  let line = 1
-  for (let i = 0; i < offset && i < text.length; i += 1) if (text.charCodeAt(i) === 10) line += 1
-  return line
+const ownValues = (heap: Heap, value: Value): ReadonlyMap<string, Value> | undefined =>
+  isReference(value) && (value.kind === "array" || value.kind === "object") ? (heap.get(value.id) ?? new Map()) : undefined
+const arrayValues = (heap: Heap, v: Value): readonly Value[] =>
+  isReference(v) && v.kind === "array" ? Array.from({ length: v.length ?? 0 }, (_, i) => heap.get(v.id)?.get(String(i))) : [v]
+const cssProperty = (name: string): boolean => name === "all" || classifyCompositorProperty(name) !== "unknown"
+
+const lowerWaapi = (effect: Call, incomplete: Set<string>): AnimSite[] => {
+  if (effect.api !== "dom.animate") return []
+  const animation = effect.args[0]
+  const opts = effect.args[1]
+  const duration = typeof opts === "number" ? opts : (ownValues(effect.heap, opts)?.get("duration") ?? (opts === undefined ? 0 : undefined))
+  const line = nodeLine(effect.node)
+  if (typeof duration !== "number") {
+    incomplete.add(`WAAPI duration at line ${line} is unresolved.`)
+    return []
+  }
+  if (!Number.isFinite(duration) || duration <= 0) return []
+  const rows = arrayValues(effect.heap, animation)
+  const props = new Map<string, Value[]>()
+  for (const row of rows) {
+    const values = ownValues(effect.heap, row)
+    if (values === undefined) {
+      incomplete.add(`WAAPI keyframes at line ${line} are unresolved.`)
+      continue
+    }
+    for (const [key, value] of values) {
+      if (KEYFRAME_METADATA.has(key) || !cssProperty(key)) continue
+      const list = arrayValues(effect.heap, value)
+      props.set(key, [...(props.get(key) ?? []), ...list])
+    }
+  }
+  return [...props].flatMap(([property, values]) => {
+    if (values.some((value) => !isScalar(value))) {
+      incomplete.add(`WAAPI value of ${property} at line ${line} is unresolved.`)
+      return []
+    }
+    if (values.length === 0 || (values.length > 1 && new Set(values.map(String)).size === 1)) return []
+    return [{ property, line, origin: "WAAPI animate()", level: "bounded-model-checked", witness: `${values.map(String).join(" -> ")} over ${duration}ms` }]
+  })
 }
 
-const recordTierFinding = (
-  tier: CompositorTier | "unknown",
-  prop: string,
-  file: string,
-  line: number,
-  origin: string,
-  flagPaint: boolean,
-  metrics: CompositorMetrics,
-  targets: AnimTargetCounter,
-  findings: CompositorFinding[]
-): void => {
-  metrics.hasAnimCue = true
-  targets.count += 1
-  if (tier === "LayoutTriggering") {
-    metrics.layoutProps += 1
-    findings.push({
-      code: "layout-triggering-animation",
-      severity: "error",
-      file,
-      line,
-      property: prop,
-      tier,
-      message: `${origin} animates LayoutTriggering property "${prop}", forcing main-thread layout and paint every frame.`,
-      level: "static-ir-proved",
-    })
-  } else if (tier === "PaintTriggering" && flagPaint) {
-    metrics.paintProps += 1
-    findings.push({
-      code: "paint-triggering-animation",
-      severity: "warning",
-      file,
-      line,
-      property: prop,
-      tier,
-      message: `${origin} animates PaintTriggering property "${prop}", causing main-thread repaints every frame.`,
-      level: "static-ir-proved",
-    })
+type StyleWrite = { readonly property: string; readonly value: Value; readonly target: string; readonly prior?: Value }
+const styleWrite = (effect: Effect): StyleWrite | undefined => {
+  if (effect.kind === "write" && effect.receiver.kind === "style") return { property: effect.key, value: effect.value, prior: effect.prior, target: effect.receiver.id }
+  if (effect.kind === "call" && (effect.api === "style.setProperty" || effect.api === "style.removeProperty") && typeof effect.args[0] === "string" && effect.receiver) {
+    return { property: effect.args[0], value: effect.api === "style.removeProperty" ? "" : effect.args[1], target: effect.receiver.id }
   }
+  return undefined
+}
+const detectPromotions = (run: UiRun): LayerTarget | undefined => {
+  const live = new Map<string, { line: number; property: string }>()
+  const key = (target: string, property: string): string => `${target}:${property === "willChange" ? "will-change" : property}`
+  const use = (target: string, property: string, value: Value, line: number): void => {
+    if (typeof value === "string" && isLayerHint(property, value)) live.set(key(target, property), { line, property })
+    else live.delete(key(target, property))
+  }
+  for (const event of run.state.effects) {
+    const write = styleWrite(event)
+    if (write) use(write.target, write.property, write.value, nodeLine(event.node))
+    if (event.kind === "jsx" && event.property === "style" && isReference(event.value)) {
+      const style = event.value
+      for (const [property, value] of ownValues(event.heap, style) ?? []) use(style.id, property, value, nodeLine(event.node))
+    }
+  }
+  const returned = run.state.value
+  if (isReference(returned) && returned.kind === "array") {
+    for (const row of arrayValues(run.state.heap, returned)) {
+      const props = ownValues(run.state.heap, row)
+      const style = props?.get("style")
+      if (!isReference(style)) continue
+      const effect = run.state.effects.findLast((e) => e.kind === "iteration")
+      for (const [property, value] of ownValues(run.state.heap, style) ?? []) use(style.id, property, value, effect ? nodeLine(effect.node) : 1)
+    }
+  }
+  const first = live.values().next().value
+  if (!first) return undefined
+  const targets = new Set([...live.keys()].map((id) => id.slice(0, id.lastIndexOf(":"))))
+  return { ...first, maxLayers: targets.size, origin: run.name }
 }
 
-const analyzeCssText = (
-  css: string,
-  file: string,
-  baseLine: number,
-  findings: CompositorFinding[],
-  flagPaint: boolean,
-  metrics: CompositorMetrics,
-  targets: AnimTargetCounter
-): void => {
-  const keyframeRe = /@keyframes\s+([\w-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/gi
-  for (let m = keyframeRe.exec(css); m !== null; m = keyframeRe.exec(css)) {
-    const kfName = m[1] ?? "anonymous"
-    const body = m[2] ?? ""
-    const bodyOffset = m.index + m[0].indexOf(body)
-    const declRe = /([a-z-]+)\s*:\s*([^;}\n]+)/gi
-    const seenKfProps = new Set<string>()
-    for (let d = declRe.exec(body); d !== null; d = declRe.exec(body)) {
-      const prop = (d[1] ?? "").toLowerCase()
-      if (seenKfProps.has(prop)) continue
-      seenKfProps.add(prop)
-      recordTierFinding(
-        classifyCompositorProperty(prop),
-        prop,
-        file,
-        baseLine + lineAt(css, bodyOffset + d.index) - 1,
-        `@keyframes ${kfName}`,
-        flagPaint,
-        metrics,
-        targets,
-        findings
-      )
-    }
+const scrollFinding = (run: UiRun, file: string, issues: Set<string>): CompositorFinding | undefined => {
+  const listener = run.listener
+  if (!listener || !run.origin || !cancelableScroll(listener.event, listener.target)) return undefined
+  const line = nodeLine(run.origin)
+  if (listener.passive === undefined) {
+    issues.add(`Passive option for ${listener.event} at line ${line} cannot be resolved.`)
+    return undefined
   }
-  const transitionRe = /\b(transition(?:-property)?)\s*:\s*([^;}\n]+)/gi
-  for (let m = transitionRe.exec(css); m !== null; m = transitionRe.exec(css)) {
-    const line = baseLine + lineAt(css, m.index) - 1
-    for (const part of (m[2] ?? "").trim().split(",")) {
-      const token = part.trim().split(/\s+/)[0]?.toLowerCase() ?? ""
-      if (token.length === 0 || token === "none") continue
-      if (token === "all") {
-        metrics.hasAnimCue = true
-        targets.count += 1
-        findings.push({
-          code: "transition-all",
-          severity: "warning",
-          file,
-          line,
-          property: "all",
-          message: `CSS "${m[1]}: all" can implicitly animate LayoutTriggering properties; list compositor-only properties explicitly.`,
-          level: "static-ir-proved",
-        })
-      } else {
-        const tier = classifyCompositorProperty(token)
-        if (tier !== "PaintTriggering" || !ONE_SHOT_PAINT_PROPS.has(token)) {
-          recordTierFinding(tier, token, file, line, "CSS transition", flagPaint, metrics, targets, findings)
-        }
-      }
-    }
-  }
-  const ruleRe = /([^{}@]+)\{([^{}]+)\}/g
-  for (let m = ruleRe.exec(css); m !== null; m = ruleRe.exec(css)) {
-    const selector = (m[1] ?? "").trim()
-    const body = m[2] ?? ""
-    const hasPromote =
-      /will-change\s*:\s*[^;}\n]*\b(?:transform|opacity|filter|all)\b/i.test(body) ||
-      /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)/i.test(body)
-    if (!hasPromote) continue
-    metrics.hasAnimCue = true
-    targets.count += 1
-    const line = baseLine + lineAt(css, m.index) - 1
-    if (UNIVERSAL_SELECTOR_RE.test(selector) || selector === "*") {
-      metrics.universalGpu += 1
-      findings.push({
-        code: "gpu-layer-explosion",
-        severity: "error",
-        file,
-        line,
-        property: "will-change/translateZ",
-        message: `Universal selector "${selector}" promotes every element to its own GPU compositor layer, risking layer explosion and VRAM exhaustion.`,
-        level: "smt-proved",
-      })
-    } else if (LIST_SELECTOR_RE.test(selector)) {
-      metrics.listGpu += 1
-      findings.push({
-        code: "gpu-layer-explosion",
-        severity: "warning",
-        file,
-        line,
-        property: "will-change/translateZ",
-        message: `List-item selector "${selector}" eagerly promotes repeated items to GPU layers; apply will-change only during active animation.`,
-        level: "smt-proved",
-      })
-    }
+  if (listener.passive) return undefined
+  const beforeYield = run.state.effects.findIndex((effect) => effect.kind === "yield")
+  const dispatch = beforeYield < 0 ? run.state.effects : run.state.effects.slice(0, beforeYield)
+  const cancellation = dispatch.find((effect) => effect.kind === "call" && effect.api === "event.preventDefault" && effect.receiver?.id === listener.eventId)
+  const facts = describeFacts(run.state)
+  const outcome = cancellation ? `preventDefault() at line ${nodeLine(cancellation.node)} cancels dispatch` : "default action waits for listener completion"
+  const witness = `register ${listener.event} at line ${line}, passive=false, capture=${listener.capture} -> dispatch at ${listener.target} -> ${outcome}${facts ? `; ${facts}` : ""}`
+  return {
+    code: cancellation ? "scroll-blocking-prevent-default" : "non-passive-scroll-listener",
+    severity: cancellation ? "warning" : "error",
+    file,
+    line,
+    property: listener.event,
+    message: `Cancelable ${listener.event}: ${witness}.`,
+    level: "bounded-model-checked",
+    witness,
   }
 }
 
-const isPassiveTrue = (ts: TsModule, optNode: import("typescript").Expression | undefined): boolean => {
-  if (optNode === undefined) return false
-  const opt = unwrapExpr(ts, optNode)
-  if (!ts.isObjectLiteralExpression(opt)) return false
-  return opt.properties.some(
-    (p) => ts.isPropertyAssignment(p) && p.name.getText().replace(/['"]/g, "") === "passive" && unwrapExpr(ts, p.initializer).kind === ts.SyntaxKind.TrueKeyword
-  )
-}
-
-const isPreventDefaultCall = (ts: TsModule, n: TsNode): boolean =>
-  ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "preventDefault"
-
-const bodyCallsPreventDefault = (ts: TsModule, node: TsNode): boolean => {
-  let found = false
-  const visit = (n: TsNode): void => {
-    if (found) return
-    if (isPreventDefaultCall(ts, n)) found = true
-    ts.forEachChild(n, visit)
-  }
-  visit(node)
-  return found
-}
-
-const inspectKeyframeObj = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  file: string,
-  obj: import("typescript").ObjectLiteralExpression,
-  findings: CompositorFinding[],
-  flagPaint: boolean,
-  metrics: CompositorMetrics,
-  targets: AnimTargetCounter
-): void => {
-  for (const prop of obj.properties) {
-    if (!ts.isPropertyAssignment(prop)) continue
-    const rawName = prop.name.getText(sf).replace(/['"]/g, "")
-    recordTierFinding(classifyCompositorProperty(rawName), rawName, file, lineOf(sf, prop), "WAAPI animate()", flagPaint, metrics, targets, findings)
+const checkedTarget = (site: AnimSite, file: string, flagPaint: boolean): CompositorFinding | undefined => {
+  const tier = classifyCompositorProperty(site.property.replace(/^style\./, ""))
+  const code =
+    site.property === "all"
+      ? "transition-all"
+      : tier === "LayoutTriggering"
+        ? "layout-triggering-animation"
+        : tier === "PaintTriggering" && flagPaint
+          ? "paint-triggering-animation"
+          : undefined
+  if (!code) return undefined
+  return {
+    code,
+    severity: code === "layout-triggering-animation" ? "error" : "warning",
+    file,
+    line: site.line,
+    property: site.property,
+    ...(tier === "unknown" ? {} : { tier }),
+    level: site.level,
+    message:
+      site.property === "all"
+        ? `${site.origin} includes a positive-duration transition for all animatable properties.`
+        : `${site.origin} can change ${site.property}, which requires ${tier === "LayoutTriggering" ? "layout" : "paint"} in the property model.`,
+    ...(site.witness ? { witness: site.witness } : {}),
   }
 }
 
-const inspectRafBody = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  file: string,
-  body: TsNode,
-  findings: CompositorFinding[],
-  flagPaint: boolean,
-  metrics: CompositorMetrics,
-  targets: AnimTargetCounter
-): void => {
-  const visit = (n: TsNode): void => {
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      const left = unwrapExpr(ts, n.left)
-      if (ts.isPropertyAccessExpression(left) && ts.isPropertyAccessExpression(unwrapExpr(ts, left.expression))) {
-        const inner = unwrapExpr(ts, left.expression) as import("typescript").PropertyAccessExpression
-        if (inner.name.text === "style")
-          recordTierFinding(
-            classifyCompositorProperty(left.name.text),
-            `style.${left.name.text}`,
-            file,
-            lineOf(sf, n),
-            "requestAnimationFrame",
-            flagPaint,
-            metrics,
-            targets,
-            findings
-          )
-      }
-    }
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setProperty") {
-      const recv = unwrapExpr(ts, n.expression.expression)
-      if (ts.isPropertyAccessExpression(recv) && recv.name.text === "style" && n.arguments[0] && ts.isStringLiteral(n.arguments[0])) {
-        recordTierFinding(
-          classifyCompositorProperty(n.arguments[0].text),
-          `style.${n.arguments[0].text}`,
-          file,
-          lineOf(sf, n),
-          "requestAnimationFrame",
-          flagPaint,
-          metrics,
-          targets,
-          findings
-        )
-      }
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(body)
+const layerQuery = (maxLayers: number, bytesPerLayer: bigint, budgetBytes: bigint): string => {
+  return [
+    "(set-logic QF_LIA)",
+    "(declare-const layers Int)",
+    "(declare-const bytes Int)",
+    `(assert (and (>= layers 0) (<= layers ${maxLayers})))`,
+    `(assert (= bytes (* layers ${bytesPerLayer})))`,
+    `(assert (> bytes ${budgetBytes}))`,
+    "(check-sat)",
+    "(get-model)",
+  ].join("\n")
 }
 
-const analyzeTsAst = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  file: string,
-  findings: CompositorFinding[],
-  flagPaint: boolean,
-  metrics: CompositorMetrics,
-  targets: AnimTargetCounter
-): void => {
-  const fnBodies = new Map<string, TsNode>()
-  const visualViewportVars = new Set<string>(/\bvisualViewport\b/.test(sf.text) ? ["vv"] : [])
-  const indexFns = (n: TsNode): void => {
-    if (ts.isFunctionDeclaration(n) && n.name && n.body) fnBodies.set(n.name.text, n.body)
-    else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-      if (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer)) fnBodies.set(n.name.text, n.initializer.body)
-      if (/visualViewport\b/.test(n.initializer.getText(sf))) visualViewportVars.add(n.name.text)
-    }
-    ts.forEachChild(n, indexFns)
-  }
-  indexFns(sf)
-
-  const checkScrollListener = (node: import("typescript").CallExpression): void => {
-    if (!node.arguments[0]) return
-    const recvText = ts.isPropertyAccessExpression(node.expression) ? unwrapExpr(ts, node.expression.expression).getText(sf) : ""
-    if (/visualViewport\b/.test(recvText) || visualViewportVars.has(recvText)) return
-    const evArg = unwrapExpr(ts, node.arguments[0])
-    if (!(ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) || !SCROLL_EVENTS.has(evArg.text)) return
-    metrics.hasAnimCue = true
-    targets.count += 1
-    if (isPassiveTrue(ts, node.arguments[2])) return
-    const handlerArg = node.arguments[1]
-    const handlerBody = handlerArg && ts.isIdentifier(unwrapExpr(ts, handlerArg)) ? fnBodies.get((unwrapExpr(ts, handlerArg) as import("typescript").Identifier).text) : handlerArg
-    const prevents = handlerBody !== undefined && bodyCallsPreventDefault(ts, handlerBody)
-    const chartRes = makeScrollChart(evArg.text, false, prevents)
-    if (chartRes.violated) {
-      findings.push({
-        code: prevents ? "scroll-blocking-prevent-default" : "non-passive-scroll-listener",
-        severity: prevents ? "warning" : "error",
-        file,
-        line: lineOf(sf, node),
-        property: evArg.text,
-        message: prevents
-          ? `Listener for "${evArg.text}" calls preventDefault() without { passive: true }, blocking compositor scrolling.`
-          : `Scroll-blocking "${evArg.text}" listener registered without { passive: true }; add { passive: true } to keep scrolling on the compositor thread.`,
-        level: "model-checked",
-        ...(chartRes.witness !== undefined ? { witness: chartRes.witness } : {}),
-      })
-    }
-  }
-
-  const visit = (node: TsNode, inListLoop: boolean): void => {
-    let nextInList = inListLoop
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapExpr(ts, node.expression)
-      if (ts.isPropertyAccessExpression(callee)) {
-        const m = callee.name.text
-        if (m === "map" || m === "flatMap" || m === "forEach") nextInList = true
-        if (m === "animate" && node.arguments[0]) {
-          const kf = unwrapExpr(ts, node.arguments[0])
-          if (ts.isArrayLiteralExpression(kf))
-            for (const item of kf.elements)
-              if (ts.isObjectLiteralExpression(unwrapExpr(ts, item)))
-                inspectKeyframeObj(ts, sf, file, unwrapExpr(ts, item) as import("typescript").ObjectLiteralExpression, findings, flagPaint, metrics, targets)
-              else if (ts.isObjectLiteralExpression(kf)) inspectKeyframeObj(ts, sf, file, kf, findings, flagPaint, metrics, targets)
-        }
-        if (m === "addEventListener") checkScrollListener(node)
-      }
-      const isRaf = (ts.isIdentifier(callee) && callee.text === "requestAnimationFrame") || (ts.isPropertyAccessExpression(callee) && callee.name.text === "requestAnimationFrame")
-      if (isRaf && node.arguments[0]) {
-        const cb = node.arguments[0]
-        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) inspectRafBody(ts, sf, file, cb.body, findings, flagPaint, metrics, targets)
-        else if (ts.isIdentifier(cb)) {
-          const fnBody = fnBodies.get(cb.text)
-          if (fnBody !== undefined) inspectRafBody(ts, sf, file, fnBody, findings, flagPaint, metrics, targets)
-        }
-      }
-    }
-    if (inListLoop && ts.isPropertyAssignment(node)) {
-      const k = node.name.getText(sf).replace(/['"]/g, "")
-      const valText = node.initializer.getText(sf)
-      if ((k === "willChange" && /transform|opacity|filter|all/i.test(valText)) || (k === "transform" && /translateZ\s*\(\s*0|translate3d\s*\(/i.test(valText))) {
-        metrics.hasAnimCue = true
-        targets.count += 1
-        metrics.listGpu += 1
-        findings.push({
-          code: "gpu-layer-explosion",
-          severity: "error",
-          file,
-          line: lineOf(sf, node),
-          property: k,
-          message: `Repeated list item promotes GPU layer via "${k}: ${valText.slice(0, 48)}", causing GPU layer explosion on large lists.`,
-          level: "smt-proved",
-        })
-      }
-    }
-    if (
-      (ts.isNoSubstitutionTemplateLiteral(node) || ts.isStringLiteral(node)) &&
-      !node.text.includes("`") &&
-      /\{[^{}]*:\s*[^;{}]+\s*;?/.test(node.text) &&
-      /@keyframes\s+[\w-]+\s*\{|\btransition(?:-property)?\s*:|\bwill-change\s*:|translateZ\s*\(/i.test(node.text)
-    ) {
-      analyzeCssText(node.text, file, lineOf(sf, node), findings, flagPaint, metrics, targets)
-    }
-    ts.forEachChild(node, (child) => visit(child, nextInList))
-  }
-  visit(sf, false)
-}
-
-/** Verify CSS/TS/TSX animations, GPU layer promotions, and scroll listeners via Z3 QF_LRA budget solving and event-loop statecharts. */
-export const analyzeCompositorAnimations = async (source: string, fileName = "module.ts", opts: CompositorAnimationOptions = {}): Promise<CompositorAnimationReport> => {
-  let findings: CompositorFinding[] = []
-  const flagPaint = opts.flagPaintAnimations ?? true
-  const metrics: CompositorMetrics = { layoutProps: 0, paintProps: 0, universalGpu: 0, listGpu: 0, hasAnimCue: false }
-  const targets: AnimTargetCounter = { count: 0 }
-  if (fileName.endsWith(".css")) {
-    analyzeCssText(source, fileName, 1, findings, flagPaint, metrics, targets)
-  } else {
-    const ts = await loadTypeScript()
-    if (ts !== undefined) {
-      const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
-      analyzeTsAst(ts, sf, fileName, findings, flagPaint, metrics, targets)
-    }
-  }
-  const dedupedFindings: CompositorFinding[] = []
-  const seenFindingKeys = new Set<string>()
-  for (const f of findings) {
-    const key = `${f.file}:${f.line}:${f.property}:${f.code}`
-    if (seenFindingKeys.has(key)) continue
-    seenFindingKeys.add(key)
-    dedupedFindings.push(f)
-  }
-  findings = dedupedFindings
-  let proofLevel: ProofLevel = findings.some((f) => f.level === "model-checked") ? "model-checked" : "static-ir-proved"
+export const analyzeCompositorAnimations = async (
+  source: string,
+  fileName = "module.ts",
+  opts: CompositorAnimationOptions = {},
+  shared?: BrowserProgram
+): Promise<CompositorAnimationReport> => {
+  const checked = new Set<string>()
+  const incomplete = new Set<string>()
+  const findings = new Map<string, CompositorFinding>()
+  const layers = new Map<string, LayerTarget>()
   const receipts: EngineReceipt[] = []
   let smtQuery: string | undefined
-  if (metrics.hasAnimCue) {
-    smtQuery = buildCompositorSmtQuery(metrics)
-    const smt = await runZ3Smt2(smtQuery, {
-      logic: "QF_LRA",
-      ruleId: "screenproof/compositor-budget",
-      ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-    })
-    if (smt.status === "sat" || smt.status === "unsat") proofLevel = "smt-proved"
-    if (smt.receipt !== undefined) receipts.push(smt.receipt)
-    if (smt.status === "sat") {
-      const vw = Math.round(parseSmtReal(smt.model, "vw") ?? 320)
-      const vh = Math.round(parseSmtReal(smt.model, "vh") ?? 480)
-      const nItems = Math.round(parseSmtReal(smt.model, "n_items") ?? 1)
-      const frameMs = (parseSmtReal(smt.model, "frame_ms") ?? 17.0).toFixed(2)
-      const vramMb = (parseSmtReal(smt.model, "vram_mb") ?? 0).toFixed(1)
-      const witness = `Z3 counterexample at viewport ${vw}x${vh}, elements=${nItems}: frame=${frameMs}ms (budget 16.67ms), vram=${vramMb}MB (budget 256MB)`
-      findings = attachSmtWitness(findings, witness)
+  let usedBoundedModel = false
+  const maxItems = opts.maxItems ?? 500
+  const validCount = Number.isSafeInteger(maxItems) && maxItems > 0 && maxItems <= VALID_ARRAY_CARDINALITY
+  if (!validCount) incomplete.add("Layer item bound must be a positive JavaScript array length.")
+  const record = (finding: CompositorFinding): void => {
+    findings.set(`${finding.code}:${finding.line}:${finding.property}`, finding)
+  }
+  const addTarget = (target: AnimSite): void => {
+    checked.add(`${target.line}:${target.property}:${target.origin}`)
+    const finding = checkedTarget(target, fileName, opts.flagPaintAnimations ?? true)
+    if (finding) record(finding)
+  }
+  const addLayer = (target: LayerTarget): void => {
+    const key = `${target.line}:${target.property}:${target.origin}`
+    checked.add(key)
+    if ((layers.get(key)?.maxLayers ?? -1) < target.maxLayers) layers.set(key, target)
+  }
+  if (exactFile(fileName)) {
+    if (validCount) {
+      const model = lowerCss(source, maxItems)
+      model.animations.forEach((target) => addTarget({ ...target, level: "static-ir-proved" }))
+      model.layers.forEach(addLayer)
+      model.incomplete.forEach((message) => incomplete.add(message))
+    }
+  } else {
+    const ts = await loadTypeScript()
+    if (!ts) incomplete.add("TypeScript is unavailable.")
+    else {
+      const model = shared ?? browserProgram(ts, [{ path: fileName, code: opts.sourceFile?.text ?? source }])
+      const counts = layerItemCounts(maxItems)
+      for (const count of model.hasCandidates ? counts : []) {
+        const schedule = runBrowserProgram(model, count, opts.signal)
+        schedule.issues.forEach((message) => incomplete.add(message))
+        for (const run of schedule.runs) {
+          const unresolvedGuard = run.state.issues.filter((reason) => reason.startsWith("Guard depends on an opaque value"))
+          if (unresolvedGuard.length > 0) {
+            unresolvedGuard.forEach((reason) => incomplete.add(reason))
+            continue
+          }
+          let relevant = false
+          if (run.listener && run.origin) {
+            checked.add(siteId(run.origin))
+            relevant = true
+            const finding = scrollFinding(run, fileName, incomplete)
+            if (finding) record(finding)
+          }
+          const promotions = detectPromotions(run)
+          if (promotions) {
+            relevant = true
+            addLayer(promotions)
+          }
+          for (const effect of run.state.effects) {
+            if (effect.kind === "call" && effect.api === "dom.animate") {
+              relevant = true
+              lowerWaapi(effect, incomplete).forEach(addTarget)
+            }
+            if (run.kind !== "raf") continue
+            const write = styleWrite(effect)
+            if (!write || !cssProperty(write.property)) continue
+            relevant = true
+            if (write.value === write.prior) continue
+            addTarget({
+              property: `style.${write.property}`,
+              line: nodeLine(effect.node),
+              origin: "requestAnimationFrame",
+              level: "bounded-model-checked",
+              witness: `${write.target} changes ${write.property} on a reachable animation-frame callback`,
+            })
+          }
+          if (relevant) {
+            usedBoundedModel = true
+            run.state.issues.filter((message) => !message.includes("controls a branch across iterations")).forEach((message) => incomplete.add(message))
+          }
+        }
+      }
     }
   }
+  const { width, height } = opts.layerSizePx ?? { width: 3840, height: 2160 }
+  const budgetBytes = (opts.layerBudgetMb ?? 256) * 1048576
+  if (layers.size > 0 && (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0 || !Number.isSafeInteger(budgetBytes) || budgetBytes < 0)) {
+    incomplete.add("Layer dimensions and layer budget must resolve to finite integer pixels and bytes.")
+  } else if (layers.size > 0) {
+    const bytesPerLayer = BigInt(width) * BigInt(height) * 4n
+    const results = await Promise.all(
+      [...layers.values()].map(async (target) => {
+        const query = layerQuery(target.maxLayers, bytesPerLayer, BigInt(budgetBytes))
+        const result = await runZ3Smt2(query, {
+          logic: "QF_LIA",
+          ruleId: "deep/jank/gpu-layer-explosion",
+          ...(opts.z3Path === undefined ? {} : { z3Path: opts.z3Path }),
+          ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+          ...(opts.cache === undefined ? {} : { cache: opts.cache }),
+          ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+        })
+        return { target, query, result }
+      })
+    )
+    for (const { target, query, result } of results) {
+      smtQuery ??= query
+      if (result.receipt) receipts.push(result.receipt)
+      if (result.status !== "sat") {
+        if (result.status !== "unsat") incomplete.add(`Layer budget at line ${target.line}: ${result.reason ?? result.status}.`)
+        continue
+      }
+      const count = /\(define-fun\s+layers\s+\(\)\s+Int\s+(\d+)\)/.exec(result.model ?? "")?.[1]
+      if (count === undefined || BigInt(count) > BigInt(target.maxLayers) || BigInt(count) * bytesPerLayer <= BigInt(budgetBytes)) {
+        incomplete.add(`Layer counterexample at line ${target.line} could not be replayed.`)
+        continue
+      }
+      smtQuery = query
+      const bytes = BigInt(count) * bytesPerLayer
+      const witness = `${target.origin}: ${count} simultaneous ${width}×${height} RGBA layers require ${bytes} bytes (budget ${budgetBytes} bytes).`
+      record({
+        code: "gpu-layer-explosion",
+        file: fileName,
+        line: target.line,
+        property: target.property,
+        severity: target.universal || !exactFile(fileName) ? "error" : "warning",
+        message: witness,
+        witness,
+        level: "smt-proved",
+      })
+    }
+  }
+  if (opts.signal?.aborted === true) incomplete.add("Analysis was cancelled.")
+  const items = [...findings.values()]
   return {
-    ok: findings.every((f) => f.severity !== "error"),
+    ok: items.every((f) => f.severity !== "error"),
     file: fileName,
-    proofLevel,
-    animTargetsChecked: targets.count,
-    findings,
+    proofLevel: incomplete.size > 0 ? "property-checked" : usedBoundedModel ? "bounded-model-checked" : checked.size > 0 ? "static-ir-proved" : "property-checked",
+    animTargetsChecked: checked.size,
+    findings: items,
     receipts,
-    ...(smtQuery !== undefined ? { smtQuery } : {}),
-    trustBoundary: TRUST_BOUNDARY,
+    ...(smtQuery ? { smtQuery } : {}),
+    trustBoundary: checked.size > 0 ? TRUST : [],
+    ...(incomplete.size > 0 ? { incomplete: [...incomplete] } : {}),
   }
 }

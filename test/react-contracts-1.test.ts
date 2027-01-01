@@ -1,8 +1,8 @@
 // React contract verification tests: sync store and memo bailout contracts.
 import { describe, expect, test } from "bun:test"
 import { verifyBailoutContracts } from "../src/verify/deep/react-tree/bailout-contracts"
-import { lowerMemoComparatorToSmt } from "../src/verify/deep/react-tree/bailout-contracts-lower"
-import { checkMemoComparatorZ3 } from "../src/verify/deep/react-tree/bayleaf-lower"
+import { integerRecordEquivalence, compileObligation } from "../src/authoring"
+import { runZ3Smt2 } from "../src/verify/smt"
 import { loadTypeScript, parseSourceFile } from "../src/verify/ast-utils"
 import { verifySyncStore } from "../src/verify/deep/react-tree/sync-store"
 import { assertLegibleFinding as assertLegible } from "./helpers/react-contract-asserts"
@@ -56,16 +56,18 @@ describe("verifySyncStore", () => {
     expect(good.findings.filter((f) => f.code === "react-sync-store-unstable-snapshot")).toHaveLength(0)
   }, 15_000)
 
-  test("flags missing getServerSnapshot under SSR cues only", async () => {
+  test("flags a missing getServerSnapshot at a real server entry, not an isolated client directive", async () => {
     const bad = await verifySyncStore([
       {
         path: "ClientComp.tsx",
         code: `
           "use client"
+          import {renderToString} from "react-dom/server"
           import { useSyncExternalStore } from "react"
           const subscribe = (cb: () => void) => () => {}
           const getSnapshot = () => 1
           export const C = () => <div>{useSyncExternalStore(subscribe, getSnapshot)}</div>
+          renderToString(<C/>)
         `,
       },
     ])
@@ -77,6 +79,7 @@ describe("verifySyncStore", () => {
       {
         path: "SpaOnly.tsx",
         code: `
+          "use client"
           import { useSyncExternalStore } from "react"
           const subscribe = (cb: () => void) => () => {}
           const getSnapshot = () => 1
@@ -276,6 +279,8 @@ describe("verifyBailoutContracts", () => {
       {
         path: "CtxBad.tsx",
         code: `
+          import {createContext} from "react"
+          const UserCtx=createContext(null)
           export const App = ({ children, user }: any) => (
             <UserCtx.Provider value={{ user }}>{children}</UserCtx.Provider>
           )
@@ -290,7 +295,8 @@ describe("verifyBailoutContracts", () => {
       {
         path: "CtxOk.tsx",
         code: `
-          import { useMemo } from "react"
+          import { createContext,useMemo } from "react"
+          const UserCtx=createContext(null)
           export const App = ({ children, user }: any) => {
             const value = useMemo(() => ({ user }), [user])
             return <UserCtx.Provider value={value}>{children}</UserCtx.Provider>
@@ -334,15 +340,17 @@ describe("verifyBailoutContracts", () => {
     expect(good.findings.filter((f) => f.code === "react-memo-unsafe-comparator")).toHaveLength(0)
   })
 
-  test("lowers real React.memo comparator AST into Z3 QF_LIA checking reflexivity, symmetry, and transitivity", async () => {
+  test("checks equivalence of safe integer record predicates with Z3 across three independent inputs", async () => {
     const ts = (await loadTypeScript())!
     const evalCmp = async (arrowSrc: string) => {
       const sf = parseSourceFile(ts, "cmp.ts", `const cmp = ${arrowSrc}`)
       const stmt = sf.statements[0]! as import("typescript").VariableStatement
       const fn = stmt.declarationList.declarations[0]!.initializer! as import("typescript").ArrowFunction
-      const lowered = lowerMemoComparatorToSmt(ts, fn)
-      expect(lowered).toBeDefined()
-      return checkMemoComparatorZ3({ constTrue: false, constFalse: false, unsafeNested: false, symmetric: true, lowered }, "test/memo-ast", {})
+      const laws = integerRecordEquivalence(ts, fn)
+      if (!laws) throw new Error("Expected a supported integer relation")
+      const result = compileObligation(laws)
+      if (!result.ok) throw new Error("Unsupported goal")
+      return runZ3Smt2(result.smt2, { ruleId: "test/record-relation", logic: result.logic })
     }
 
     const eqRes = await evalCmp("(prev, next) => prev.id === next.id && prev.version === next.version")

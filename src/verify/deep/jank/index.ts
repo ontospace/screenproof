@@ -1,7 +1,9 @@
 // Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
 import { createReceipt, type EngineReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
-import { getCachedAst, loadTypeScript } from "../../ast-utils"
-import { analyzeCompositorAnimations, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"
+import { loadTypeScript } from "../../ast-utils"
+import { LAYOUT_ITEM_BOUND } from "./execution"
+import { browserProgram } from "./source-model"
+import { analyzeCompositorAnimations, layerItemCounts, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"
 import { analyzeFrameBudget, type FrameBudgetFinding, type FrameBudgetOptions, type FrameBudgetReport } from "./frame-budget"
 import { analyzeLayoutThrash, type LayoutThrashFinding, type LayoutThrashOptions, type LayoutThrashReport } from "./layout-thrash"
 
@@ -19,6 +21,7 @@ export interface JankDeepReport {
   readonly findings: readonly JankDeepFinding[]
   readonly proved: readonly ReceiptClaim[]
   readonly receipts: readonly EngineReceipt[]
+  readonly incomplete: readonly ReceiptFinding[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
   readonly verificationReceipt: VerificationReceipt
   readonly layoutThrash: LayoutThrashReport
@@ -26,120 +29,101 @@ export interface JankDeepReport {
   readonly frameBudget: FrameBudgetReport
 }
 
-const LAYOUT_CUE_RE = /\b(?:getBoundingClientRect|offsetWidth|offsetHeight|offsetTop|offsetLeft|clientWidth|clientHeight|scrollTop|scrollLeft|getComputedStyle|style\.|classList)\b/
-const ANIM_CUE_RE = /\b(?:will-change|@keyframes|transition|animation|requestAnimationFrame|addEventListener)\b|\.animate\s*\(/
-const FRAME_CUE_RE =
-  /\b(?:requestAnimationFrame|useLayoutEffect|JSON\.parse|localStorage|sessionStorage|querySelectorAll|onScroll|onResize|onWheel|onTouchMove|onMouseMove|onPointerMove)\b/
+/** Check the rendering pipeline, compositor and hot frame execution from the same bound program. */
+export const verifyJankDeep = async (source: string, fileName = "module.ts", opts: JankDeepOptions = {}): Promise<JankDeepReport> => verifyJankModule(source, fileName, opts)
 
-const emptyLayoutReport = (file: string): LayoutThrashReport => ({
-  ok: true,
-  file,
-  proofLevel: "static-ir-proved",
-  loopsChecked: 0,
-  findings: [],
-  loopReflowCount: 0,
-  hotPathReflowCount: 0,
-  trustBoundary: [],
-})
+export const verifyJankModule = async (source: string, fileName: string, opts: JankDeepOptions, shared?: import("../../ts-dataflow").DataflowProgram): Promise<JankDeepReport> => {
+  const isCss = /\.css$/i.test(fileName)
+  const ts = isCss ? undefined : await loadTypeScript()
+  const model =
+    ts === undefined
+      ? undefined
+      : browserProgram(
+          ts,
+          [
+            { path: fileName, code: opts.sourceFile?.text ?? source },
+            ...(opts.peerModules ?? []).map((peer) => ({ path: peer.fileName, code: peer.sourceFile?.text ?? peer.source })),
+          ],
+          true,
+          shared
+        )
+  const layout = isCss
+    ? Promise.resolve<LayoutThrashReport>({
+        ok: true,
+        file: fileName,
+        proofLevel: "property-checked",
+        loopsChecked: 0,
+        findings: [],
+        loopReflowCount: 0,
+        hotPathReflowCount: 0,
+        trustBoundary: [],
+      })
+    : analyzeLayoutThrash(source, fileName, opts, model)
+  const animation = analyzeCompositorAnimations(source, fileName, opts, model)
+  const frame = isCss
+    ? Promise.resolve<FrameBudgetReport>({
+        ok: true,
+        file: fileName,
+        budgetMs: opts.budgetMs ?? (opts.targetFps === 120 ? 8.33 : 16.67),
+        maxItems: opts.maxItems ?? 1000,
+        proofLevel: "property-checked",
+        solverStatus: "unknown",
+        hotspots: [],
+        findings: [],
+        receipts: [],
+        trustBoundary: [],
+      })
+    : analyzeFrameBudget(source, fileName, opts, model)
+  const [layoutThrash, compositorAnimation, frameBudget] = await Promise.all([layout, animation, frame])
 
-const emptyCompositorReport = (file: string): CompositorAnimationReport => ({
-  ok: true,
-  file,
-  proofLevel: "static-ir-proved",
-  animTargetsChecked: 0,
-  findings: [],
-  receipts: [],
-  trustBoundary: [],
-})
-
-const emptyFrameReport = (file: string, budgetMs: number, maxItems: number): FrameBudgetReport => ({
-  ok: true,
-  file,
-  budgetMs,
-  maxItems,
-  proofLevel: "static-ir-proved",
-  solverStatus: "unsat",
-  hotspots: [],
-  findings: [],
-  receipts: [],
-  trustBoundary: [],
-})
-
-/** Run layout-thrashing typestate, compositor-animation lattice, and linear frame-budget verification together. */
-export const verifyJankDeep = async (source: string, fileName = "module.ts", opts: JankDeepOptions = {}): Promise<JankDeepReport> => {
-  const hasLayoutCue = LAYOUT_CUE_RE.test(source)
-  const hasAnimCue = ANIM_CUE_RE.test(source)
-  const hasFrameCue = hasLayoutCue || hasAnimCue || FRAME_CUE_RE.test(source)
-  const budgetMs = opts.budgetMs ?? (opts.targetFps === 120 ? 8.33 : 16.67)
-  const maxItems = Math.max(1, opts.maxItems ?? 1000)
-
-  let sharedSf = opts.sourceFile
-  if (sharedSf === undefined && hasFrameCue && !fileName.endsWith(".css")) {
-    const ts = await loadTypeScript()
-    if (ts !== undefined) {
-      sharedSf = getCachedAst(ts, opts.astCache, fileName, source)
-    }
-  }
-
-  const [layoutThrash, compositorAnimation, frameBudget] = await Promise.all([
-    hasLayoutCue
-      ? analyzeLayoutThrash(source, fileName, {
-          ...(sharedSf ? { sourceFile: sharedSf } : {}),
-          ...(opts.astCache ? { astCache: opts.astCache } : {}),
-          ...(opts.peerModules ? { peerModules: opts.peerModules } : {}),
-        })
-      : Promise.resolve(emptyLayoutReport(fileName)),
-    hasAnimCue
-      ? analyzeCompositorAnimations(source, fileName, {
-          ...(sharedSf ? { sourceFile: sharedSf } : {}),
-          ...(opts.flagPaintAnimations !== undefined ? { flagPaintAnimations: opts.flagPaintAnimations } : {}),
-        })
-      : Promise.resolve(emptyCompositorReport(fileName)),
-    hasFrameCue
-      ? analyzeFrameBudget(source, fileName, {
-          ...(sharedSf ? { sourceFile: sharedSf } : {}),
-          ...(opts.astCache ? { astCache: opts.astCache } : {}),
-          ...(opts.budgetMs !== undefined ? { budgetMs: opts.budgetMs } : {}),
-          ...(opts.targetFps !== undefined ? { targetFps: opts.targetFps } : {}),
-          ...(opts.maxItems !== undefined ? { maxItems: opts.maxItems } : {}),
-          ...(opts.costModel !== undefined ? { costModel: opts.costModel } : {}),
-          ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-          ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-          ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
-        })
-      : Promise.resolve(emptyFrameReport(fileName, budgetMs, maxItems)),
-  ])
-
-  const findings: readonly JankDeepFinding[] = [...layoutThrash.findings, ...compositorAnimation.findings, ...frameBudget.findings]
-  const receipts: readonly EngineReceipt[] = [...frameBudget.receipts]
-  const trustBoundary: readonly TrustBoundaryItem[] = [...layoutThrash.trustBoundary, ...compositorAnimation.trustBoundary, ...frameBudget.trustBoundary]
+  const findings = [...layoutThrash.findings, ...compositorAnimation.findings, ...frameBudget.findings]
+  const receipts = [...frameBudget.receipts, ...compositorAnimation.receipts]
+  const trustBoundary = [...layoutThrash.trustBoundary, ...compositorAnimation.trustBoundary, ...frameBudget.trustBoundary]
+  const incomplete: ReceiptFinding[] = [
+    ...evidenceGaps(fileName, ["forced-reflow-loop-cycle", "forced-style-recalc-loop", "forced-reflow-hot-path"], layoutThrash.incomplete),
+    ...evidenceGaps(
+      fileName,
+      ["layout-triggering-animation", "paint-triggering-animation", "transition-all", "gpu-layer-explosion", "non-passive-scroll-listener", "scroll-blocking-prevent-default"],
+      compositorAnimation.incomplete
+    ),
+    ...evidenceGaps(fileName, ["frame-budget-exceeded", "nested-loop-hot-path", "sync-blocker-hot-path"], frameBudget.incomplete),
+  ]
   const proved: ReceiptClaim[] = []
-  if (layoutThrash.loopsChecked > 0 && layoutThrash.ok) {
+  if (layoutThrash.loopsChecked > 0 && layoutThrash.loopReflowCount === 0 && layoutThrash.incomplete === undefined) {
     proved.push({
+      ruleId: "deep/jank/forced-reflow-loop-cycle",
+      bounds: [{ dimension: "list length", min: 0, max: LAYOUT_ITEM_BOUND }],
       subject: `${fileName} rendering pipeline`,
       property: "no loop-carried forced synchronous layout",
       level: layoutThrash.proofLevel,
-      detail: `0 forced reflow loop cycles detected across ${layoutThrash.loopsChecked} loop(s).`,
+      detail: `Checked ${layoutThrash.loopsChecked} reachable loop site(s) at modeled collection sizes N=0 through N=${LAYOUT_ITEM_BOUND}.`,
     })
   }
-  if (compositorAnimation.animTargetsChecked > 0 && compositorAnimation.ok) {
+  if (
+    compositorAnimation.animTargetsChecked > 0 &&
+    compositorAnimation.findings.length === 0 &&
+    compositorAnimation.incomplete === undefined &&
+    opts.flagPaintAnimations !== false
+  ) {
     proved.push({
+      ruleId: "deep/jank/gpu-layer-explosion",
+      bounds: isCss ? [{ dimension: "items", min: 0, max: opts.maxItems ?? 500 }] : [{ dimension: "list length", values: layerItemCounts(opts.maxItems ?? 500) }],
       subject: `${fileName} compositor layer`,
       property: "compositor-safe animations, bounded layers, passive scroll listeners",
       level: compositorAnimation.proofLevel,
-      detail: `0 compositor error findings across ${compositorAnimation.animTargetsChecked} target(s).`,
+      detail: `Checked ${compositorAnimation.animTargetsChecked} target(s) in the CSS and browser execution models.`,
     })
   }
-  if (frameBudget.hotspots.length > 0 && frameBudget.ok && frameBudget.thresholdN === undefined && frameBudget.solverStatus === "unsat") {
+  if (frameBudget.hotspots.length > 0 && frameBudget.solverStatus === "unsat" && frameBudget.proofLevel === "smt-proved" && frameBudget.incomplete === undefined) {
     proved.push({
-      subject: `${fileName} frame budget`,
-      property: `T_frame(N) <= ${frameBudget.budgetMs}ms for N in [1, ${frameBudget.maxItems}]`,
+      ruleId: "deep/jank/frame-budget-exceeded",
+      bounds: [{ dimension: "items", min: 1, max: frameBudget.maxItems }],
+      subject: `${fileName} modeled hot scopes`,
+      property: `T_frame(N) <= ${frameBudget.budgetMs}ms for integer N in [1, ${frameBudget.maxItems}]`,
       level: frameBudget.proofLevel,
-      detail: `Solver status: ${frameBudget.solverStatus} across ${frameBudget.hotspots.length} hot scope(s).`,
+      detail: `Checked the modeled cost of ${frameBudget.hotspots.length} distinct hot scope(s).`,
     })
   }
-
   const receiptFindings: ReceiptFinding[] = findings.map((f) => ({
     severity: f.severity,
     code: f.code,
@@ -147,8 +131,15 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
     message: f.message,
     level: f.level,
   }))
-  const verificationReceipt = createReceipt({ target: fileName, proved, trustBoundary, findings: receiptFindings })
-  const proofLevel: ProofLevel = frameBudget.proofLevel === "smt-proved" ? "smt-proved" : "static-ir-proved"
+  const verificationReceipt = createReceipt({ target: fileName, proved, trustBoundary, findings: [...receiptFindings, ...incomplete] })
+  const proofLevel: ProofLevel =
+    incomplete.length > 0
+      ? "property-checked"
+      : frameBudget.proofLevel === "smt-proved" || compositorAnimation.findings.some((f) => f.level === "smt-proved")
+        ? "smt-proved"
+        : layoutThrash.proofLevel === "bounded-model-checked" || compositorAnimation.proofLevel === "bounded-model-checked"
+          ? "bounded-model-checked"
+          : compositorAnimation.proofLevel
 
   return {
     ok: findings.every((f) => f.severity !== "error"),
@@ -157,12 +148,34 @@ export const verifyJankDeep = async (source: string, fileName = "module.ts", opt
     findings,
     proved,
     receipts,
+    incomplete,
     trustBoundary,
     verificationReceipt,
     layoutThrash,
     compositorAnimation,
     frameBudget,
   }
+}
+
+const evidenceGaps = (file: string, codes: readonly string[], reasons: readonly string[] | undefined): ReceiptFinding[] => {
+  return (reasons ?? []).flatMap((message) =>
+    codesForReason(codes, message).map((code) => ({
+      severity: "inconclusive",
+      code: `deep/jank/${code}`,
+      location: file,
+      message,
+      level: "unverified",
+    }))
+  )
+}
+
+const codesForReason = (codes: readonly string[], reason: string): readonly string[] => {
+  if (!codes.includes("gpu-layer-explosion")) return codes
+  if (/layer/i.test(reason)) return ["gpu-layer-explosion"]
+  if (/listener|passive|cancel|capture/i.test(reason)) return ["non-passive-scroll-listener", "scroll-blocking-prevent-default"]
+  if (/transition/i.test(reason)) return ["transition-all", "layout-triggering-animation", "paint-triggering-animation"]
+  if (/WAAPI/i.test(reason)) return ["layout-triggering-animation", "paint-triggering-animation"]
+  return codes
 }
 
 export {

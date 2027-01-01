@@ -1,8 +1,10 @@
 // Z3 QF_S query builders and memoized witness synthesis helpers for HTTP SSRF and path traversal guards.
+import type tsM from "typescript"
 import type { ProofLevel } from "../../receipt"
 import { unwrapExpr, type TsExpression, type TsModule } from "../../verify/ast-utils"
 import type { VcCache } from "../../verify/cache"
 import { runZ3Smt2, type SmtRunResult } from "../../verify/smt"
+import { extractTrustedHosts, validateDynamicBaseWitness, validatePathWitness, validateSsrfWitness } from "./witness-replay"
 
 export type HttpGuardRuleId = "http/ssrf-url-bypass" | "http/path-traversal-bypass"
 
@@ -12,6 +14,7 @@ export interface WeakStringGuard {
 }
 
 export interface HttpGuardOptions {
+  readonly enabledRuleIds?: ReadonlySet<string>
   readonly skipSmt?: boolean
   readonly cache?: VcCache
   readonly timeoutMs?: number
@@ -36,19 +39,21 @@ export const extractSmtModelVar = (model: string | undefined, name: string): str
   return raw?.replaceAll('""', '"')
 }
 
-const extractTrustedHost = (guards: readonly WeakStringGuard[]): string | undefined => {
-  for (const g of guards) {
-    if (g.kind !== "startsWith") continue
-    const m = /^https?:\/\/([^/?#@:\s]+)\//.exec(g.value)
-    if (m?.[1] !== undefined && m[1].length > 0) return m[1]
-  }
-  return undefined
-}
+const extractTrustedHost = (guards: readonly WeakStringGuard[]): string | undefined => extractTrustedHosts(guards)[0]
 
-// RFC 3986 printable ASCII authority characters excluding "/", "?", "#", whitespace, and quote.
-const AUTH_CHAR_RE = '(re.union (re.range "!" "!") (re.range "$" ".") (re.range "0" ">") (re.range "@" "~"))'
-const AUTH_START_RE = '(re.union (re.range "!" "!") (re.range "$" "-") (re.range "0" ">") (re.range "@" "~"))'
-const REST_RE = '(re.union (str.to_re "") (re.++ (re.union (str.to_re "/") (str.to_re "?") (str.to_re "#")) (re.* (re.range " " "~"))))'
+// RFC 3986 printable ASCII authority characters (prefer readable hostname/userinfo chars; exclude uppercase to avoid case-aliasing trusted host).
+const AUTH_CHAR_RE = '(re.union (re.range "-" ".") (re.range "0" "9") (re.range "@" "@") (re.range "_" "_") (re.range "a" "z"))'
+const AUTH_EDGE_RE = '(re.union (re.range "0" "9") (re.range "a" "z"))'
+const REST_RE = '(re.union (str.to_re "") (re.++ (re.union (str.to_re "/") (str.to_re "?") (str.to_re "#")) (re.* (re.range "!" "~"))))'
+
+const excludedAuthoritiesRe = (hosts: readonly string[]): string => {
+  const items: string[] = []
+  for (const h of hosts) {
+    const e = escapeSmt(h)
+    items.push(`(str.to_re "${e}")`, `(str.to_re "${e}:80")`, `(str.to_re "${e}:443")`)
+  }
+  return items.length === 1 ? items[0]! : `(re.union ${items.join(" ")})`
+}
 
 const guardRegexSmt = (g: WeakStringGuard): string => {
   const lit = `(str.to_re "${escapeSmt(g.value)}")`
@@ -62,17 +67,49 @@ const guardRegexSmt = (g: WeakStringGuard): string => {
 export const buildSsrfSmt = (guards: readonly WeakStringGuard[]): string => {
   const isHttp = guards.some((g) => g.kind === "startsWith" && g.value.startsWith("http://"))
   const scheme = isHttp ? "http://" : "https://"
-  const trustedHost = escapeSmt(extractTrustedHost(guards) ?? "trusted.example")
-  const urlRe = `(re.++ (str.to_re "${scheme}") (re.diff (re.++ ${AUTH_START_RE} (re.* ${AUTH_CHAR_RE})) (str.to_re "${trustedHost}")) ${REST_RE})`
+  const hosts = extractTrustedHosts(guards)
+  const trustedHosts = hosts.length > 0 ? hosts : ["trusted.example"]
+  const urlRe = `(re.++ (str.to_re "${scheme}") (re.diff (re.++ ${AUTH_EDGE_RE} (re.* ${AUTH_CHAR_RE}) ${AUTH_EDGE_RE}) ${excludedAuthoritiesRe(trustedHosts)}) ${REST_RE})`
   const targetRe = guards.length === 0 ? urlRe : `(re.inter ${urlRe} ${guards.map(guardRegexSmt).join(" ")})`
   return ["(set-logic QF_S)", "(declare-const u String)", `(assert (str.in_re u ${targetRe}))`, "(check-sat)", "(get-model)"].join("\n")
 }
 
 /** Build a QF_S SMT query seeking a path escaping `base` despite weak prefix/contains guards. */
-export const buildPathSmt = (base: string, guards: readonly WeakStringGuard[], usesResolve: boolean): string => {
+export const buildPathSmt = (base: string, guards: readonly WeakStringGuard[], isNormalized: boolean): string => {
   const b = escapeSmt(base.endsWith("/") ? base.slice(0, -1) : base)
-  const esc = usesResolve ? `(assert (or (str.prefixof "${b}-secret/" p) (str.prefixof "/etc/" p)))` : `(assert (or (str.prefixof "${b}-secret/" p) (str.contains p "/../")))`
+  if (isNormalized) {
+    const segChar = '(re.union (re.range "a" "z") (re.range "0" "9") (str.to_re "-") (str.to_re "_"))'
+    const segRe = `(re.+ ${segChar})`
+    const normEscapeRe = `(re.++ (re.union (str.to_re "${b}-secret/") (str.to_re "/etc/")) ${segRe} (re.* (re.++ (str.to_re "/") ${segRe})))`
+    const targetRe = guards.length === 0 ? normEscapeRe : `(re.inter ${normEscapeRe} ${guards.map(guardRegexSmt).join(" ")})`
+    return ["(set-logic QF_S)", "(declare-const p String)", `(assert (str.in_re p ${targetRe}))`, "(check-sat)", "(get-model)"].join("\n")
+  }
+  const esc = `(assert (or (str.prefixof "${b}-secret/" p) (str.contains p "/../")))`
   return ["(set-logic QF_S)", "(declare-const p String)", esc, ...guards.map((g) => guardClauseSmt("p", g)), "(check-sat)", "(get-model)"].join("\n")
+}
+
+/** Build a QF_S SMT query proving an attacker-controlled base dir satisfies `startsWith(base + "/")` while escaping `intendedBase`. */
+export const buildDynamicBasePathSmt = (intendedBase: string | undefined): string => {
+  const safeSeg = '(re.+ (re.union (re.range "a" "z") (re.range "0" "9") (str.to_re "-") (str.to_re "_")))'
+  const baseRe = `(re.++ (str.to_re "/") ${safeSeg})`
+  const escapeClause =
+    intendedBase !== undefined
+      ? (() => {
+          const b = escapeSmt(intendedBase.endsWith("/") ? intendedBase.slice(0, -1) : intendedBase)
+          return `(assert (and (not (= (str.++ base "/" name) "${b}")) (not (str.prefixof "${b}/" (str.++ base "/" name)))))`
+        })()
+      : '(assert (not (= base "/")))'
+  return [
+    "(set-logic QF_S)",
+    "(declare-const base String)",
+    "(declare-const name String)",
+    `(assert (str.in_re base ${baseRe}))`,
+    `(assert (str.in_re name ${safeSeg}))`,
+    escapeClause,
+    '(assert (str.prefixof (str.++ base "/") (str.++ base "/" name)))',
+    "(check-sat)",
+    "(get-model)",
+  ].join("\n")
 }
 
 const optSmtFields = (opts: HttpGuardOptions): { readonly timeoutMs?: number; readonly cache?: VcCache; readonly signal?: AbortSignal } => ({
@@ -87,9 +124,11 @@ export interface HttpGuardObligation {
   readonly line: number
   readonly symbol: string
   readonly safe: boolean
+  readonly inconclusive?: boolean
   readonly message: string
   readonly counterexample?: string
   readonly proofLevel?: ProofLevel
+  readonly defensiveEvidence?: string
 }
 
 /** Run a QF_S SMT query with per-file memoization. */
@@ -129,7 +168,6 @@ export const solveSsrfObs = async (
     return
   }
   const res = await runHttpGuardSmtMemo(buildSsrfSmt(guards), "http/ssrf-url-bypass", memo, opts)
-  const proofLevel: ProofLevel = res.status === "unsat" || res.status === "sat" ? "smt-proved" : "static-ir-proved"
   if (res.status === "unsat") {
     out.push({
       ruleId: "http/ssrf-url-bypass",
@@ -137,22 +175,46 @@ export const solveSsrfObs = async (
       line,
       symbol: exprText,
       safe: true,
-      proofLevel,
+      proofLevel: "smt-proved",
       message: `Z3 QF_S proved URL guard on "${exprText}" blocks URL authority spoofing.`,
     })
     return
   }
-  const rawWitness = extractSmtModelVar(res.model, "u") ?? "https://trusted.example@evil.example/"
-  const witness = polishSsrfWitness(rawWitness, guards)
+  if (res.status === "sat") {
+    const rawWitness = extractSmtModelVar(res.model, "u")
+    const witness = rawWitness !== undefined ? polishSsrfWitness(rawWitness, guards) : undefined
+    if (witness === undefined || !validateSsrfWitness(witness, guards)) {
+      out.push({
+        ruleId: "http/ssrf-url-bypass",
+        file: filePath,
+        line,
+        symbol: exprText,
+        safe: false,
+        inconclusive: true,
+        message: `SSRF URL allowlist check on "${exprText}" is inconclusive (solver candidate failed concrete URL replay validation).`,
+      })
+      return
+    }
+    out.push({
+      ruleId: "http/ssrf-url-bypass",
+      file: filePath,
+      line,
+      symbol: exprText,
+      safe: false,
+      proofLevel: "smt-proved",
+      message: `SSRF URL allowlist bypass on "${exprText}": weak string guard allows attacker-controlled authority.`,
+      counterexample: witness,
+    })
+    return
+  }
   out.push({
     ruleId: "http/ssrf-url-bypass",
     file: filePath,
     line,
     symbol: exprText,
     safe: false,
-    proofLevel,
-    message: `SSRF URL allowlist bypass on "${exprText}": weak string guard allows attacker-controlled authority.`,
-    counterexample: witness,
+    inconclusive: true,
+    message: `SSRF URL allowlist check on "${exprText}" is inconclusive (Z3 status: ${res.status}).`,
   })
 }
 
@@ -180,7 +242,6 @@ export const solvePathObs = async (
     return
   }
   const res = await runHttpGuardSmtMemo(buildPathSmt(baseDir, guards, usesResolve), "http/path-traversal-bypass", memo, opts)
-  const proofLevel: ProofLevel = res.status === "unsat" || res.status === "sat" ? "smt-proved" : "static-ir-proved"
   if (res.status === "unsat") {
     out.push({
       ruleId: "http/path-traversal-bypass",
@@ -188,67 +249,243 @@ export const solvePathObs = async (
       line,
       symbol: exprText,
       safe: true,
-      proofLevel,
+      proofLevel: "smt-proved",
       message: `Z3 QF_S proved path guard on "${exprText}" prevents directory escape.`,
     })
     return
   }
-  const witness = extractSmtModelVar(res.model, "p") ?? "/srv/uploads/../etc/passwd"
+  if (res.status === "sat") {
+    const witness = extractSmtModelVar(res.model, "p")
+    if (witness === undefined || !validatePathWitness(witness, baseDir, guards, usesResolve)) {
+      out.push({
+        ruleId: "http/path-traversal-bypass",
+        file: filePath,
+        line,
+        symbol: exprText,
+        safe: false,
+        inconclusive: true,
+        message: `Path traversal guard check on "${exprText}" is inconclusive (solver candidate failed concrete path replay validation).`,
+      })
+      return
+    }
+    out.push({
+      ruleId: "http/path-traversal-bypass",
+      file: filePath,
+      line,
+      symbol: exprText,
+      safe: false,
+      proofLevel: "smt-proved",
+      message: `Path traversal guard bypass on "${exprText}": weak check permits escaping base directory.`,
+      counterexample: witness,
+    })
+    return
+  }
   out.push({
     ruleId: "http/path-traversal-bypass",
     file: filePath,
     line,
     symbol: exprText,
     safe: false,
-    proofLevel,
-    message: `Path traversal guard bypass on "${exprText}": weak check permits escaping base directory.`,
-    counterexample: witness,
+    inconclusive: true,
+    message: `Path traversal guard check on "${exprText}" is inconclusive (Z3 status: ${res.status}).`,
   })
 }
 
-const isNewUrlExpr = (ts: TsModule, raw: TsExpression): raw is import("typescript").NewExpression => {
-  const e = unwrapExpr(ts, raw)
-  return ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "URL"
-}
-
-const rootIdentOf = (ts: TsModule, raw: TsExpression): string | undefined => {
-  const e = unwrapExpr(ts, raw)
-  if (ts.isIdentifier(e)) return e.text
-  return ts.isPropertyAccessExpression(e) ? rootIdentOf(ts, e.expression) : undefined
-}
-
-const originTargetOfExpr = (ts: TsModule, raw: TsExpression): string | undefined => {
-  const e = unwrapExpr(ts, raw)
-  if (!ts.isPropertyAccessExpression(e)) return undefined
-  if (e.name.text !== "origin" && e.name.text !== "hostname") return undefined
-  const obj = unwrapExpr(ts, e.expression)
-  if (ts.isIdentifier(obj)) return obj.text
-  if (isNewUrlExpr(ts, obj) && obj.arguments?.[0] !== undefined) {
-    const arg0 = unwrapExpr(ts, obj.arguments[0])
-    return ts.isIdentifier(arg0) ? arg0.text : arg0.getText()
+/** Solve dynamic attacker-controlled base directory path traversal obligation with Z3 QF_S and replay validation. */
+export const solveDynamicBasePathObs = async (
+  filePath: string,
+  line: number,
+  exprText: string,
+  intendedBase: string | undefined,
+  memo: Map<string, SmtRunResult>,
+  opts: HttpGuardOptions,
+  out: HttpGuardObligation[]
+): Promise<void> => {
+  if (opts.skipSmt) {
+    out.push({
+      ruleId: "http/path-traversal-bypass",
+      file: filePath,
+      line,
+      symbol: exprText,
+      safe: false,
+      message: `Path "${exprText}" checks containment against an attacker-controlled base directory.`,
+    })
+    return
   }
-  return rootIdentOf(ts, obj)
+  const res = await runHttpGuardSmtMemo(buildDynamicBasePathSmt(intendedBase), "http/path-traversal-bypass", memo, opts)
+  if (res.status === "sat") {
+    const base = extractSmtModelVar(res.model, "base")
+    const name = extractSmtModelVar(res.model, "name")
+    if (base !== undefined && name !== undefined && validateDynamicBaseWitness(base, name, intendedBase)) {
+      out.push({
+        ruleId: "http/path-traversal-bypass",
+        file: filePath,
+        line,
+        symbol: exprText,
+        safe: false,
+        proofLevel: "smt-proved",
+        message: `Path traversal guard bypass on "${exprText}": attacker-controlled base directory satisfies startsWith(base + "/") while escaping intended root.`,
+        counterexample: `${base}/${name}`,
+      })
+      return
+    }
+  }
+  out.push({
+    ruleId: "http/path-traversal-bypass",
+    file: filePath,
+    line,
+    symbol: exprText,
+    safe: false,
+    inconclusive: true,
+    message: `Path traversal guard check on "${exprText}" is inconclusive (dynamic base directory; Z3 status: ${res.status}).`,
+  })
 }
 
-const originOpPolarity = (ts: TsModule, op: import("typescript").SyntaxKind): boolean | undefined => {
+export { extractTrustedHost }
+
+/** Constant allowlist contents plus the symbol keys whose immutability the allowlist depends on. */
+export interface AllowlistInfo {
+  readonly kind: "set" | "array"
+  readonly entries: readonly string[]
+  readonly keys: readonly string[]
+}
+
+/** Symbol-aware resolution hooks used by guard condition matchers. */
+export interface GuardResolver {
+  readonly keyOf: (node: TsExpression) => string | undefined
+  readonly constStr: (node: TsExpression) => string | undefined
+  readonly allowlist?: (node: TsExpression) => AllowlistInfo | undefined
+  readonly isStandard?: (node: TsExpression, name: "URL" | "Set") => boolean
+  readonly isParsedUrl?: (node: TsExpression) => boolean
+}
+
+const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/
+const ORIGIN_RE = /^https?:\/\/([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*)(?::(\d{1,5}))?$/
+
+const isStrLitLike = (ts: TsModule, e: tsM.Node | undefined): e is tsM.StringLiteralLike => e !== undefined && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
+
+/** Resolver keyed by identifier text that only trusts inline string literals. */
+export const syntacticResolver = (ts: TsModule): GuardResolver => ({
+  keyOf: (n) => {
+    const e = unwrapExpr(ts, n)
+    return ts.isIdentifier(e) ? e.text : undefined
+  },
+  constStr: (n) => {
+    const e = unwrapExpr(ts, n)
+    return isStrLitLike(ts, e) ? e.text : undefined
+  },
+})
+
+/** Validate a single allowlist hostname or origin literal (rejecting wildcards, empty strings, and leading dots). */
+export const isValidAllowlistEntry = (val: string, kind: "hostname" | "origin"): boolean => {
+  if (val.length === 0 || val.trim() !== val || val.includes("*") || val.startsWith(".")) return false
+  if (kind === "hostname") return HOSTNAME_RE.test(val) && !val.includes("..")
+  const m = ORIGIN_RE.exec(val)
+  if (m === null || m[1] === undefined || m[1].includes("..")) return false
+  return m[2] === undefined || Number(m[2]) <= 65535
+}
+
+const arrayEntries = (ts: TsModule, arr: tsM.ArrayLiteralExpression, r: GuardResolver): readonly string[] | undefined => {
+  const out: string[] = []
+  for (const elem of arr.elements) {
+    if (ts.isSpreadElement(elem) || ts.isOmittedExpression(elem)) return undefined
+    const str = r.constStr(elem)
+    if (str === undefined) return undefined
+    out.push(str)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/** Extract a constant Set or Array allowlist from an inline initializer or a resolver-bound reference. */
+export const extractAllowlistInit = (ts: TsModule, raw: TsExpression, r: GuardResolver): AllowlistInfo | undefined => {
+  const e = unwrapExpr(ts, raw)
+  if (ts.isArrayLiteralExpression(e)) {
+    const entries = arrayEntries(ts, e, r)
+    return entries !== undefined ? { kind: "array", entries, keys: [] } : undefined
+  }
+  if (ts.isNewExpression(e) && (r.isStandard?.(e.expression, "Set") ?? (ts.isIdentifier(e.expression) && e.expression.text === "Set")) && e.arguments?.length === 1) {
+    const arg = unwrapExpr(ts, e.arguments[0]!)
+    if (ts.isArrayLiteralExpression(arg)) {
+      const entries = arrayEntries(ts, arg, r)
+      return entries !== undefined ? { kind: "set", entries, keys: [] } : undefined
+    }
+    const ref = r.allowlist?.(arg)
+    return ref !== undefined ? { kind: "set", entries: ref.entries, keys: ref.keys } : undefined
+  }
+  return r.allowlist?.(e)
+}
+
+const isNewUrlExpr = (ts: TsModule, raw: TsExpression, r: GuardResolver): raw is tsM.NewExpression => {
+  const e = unwrapExpr(ts, raw)
+  return ts.isNewExpression(e) && (r.isStandard?.(e.expression, "URL") ?? (ts.isIdentifier(e.expression) && e.expression.text === "URL"))
+}
+
+const rootNodeOf = (ts: TsModule, raw: TsExpression): TsExpression | undefined => {
+  const e = unwrapExpr(ts, raw)
+  if (ts.isIdentifier(e)) return e
+  return ts.isPropertyAccessExpression(e) ? rootNodeOf(ts, e.expression) : undefined
+}
+
+const originAccessOfExpr = (ts: TsModule, raw: TsExpression, r: GuardResolver): { readonly target: string; readonly kind: "hostname" | "origin" } | undefined => {
+  const e = unwrapExpr(ts, raw)
+  if (!ts.isPropertyAccessExpression(e) || (e.name.text !== "origin" && e.name.text !== "hostname")) return undefined
+  const kind = e.name.text
+  const obj = unwrapExpr(ts, e.expression)
+  if (isNewUrlExpr(ts, obj, r)) {
+    if (obj.arguments?.length !== 1) return undefined
+    const arg0 = obj.arguments?.[0]
+    const key = arg0 !== undefined ? r.keyOf(arg0) : undefined
+    return key !== undefined ? { target: key, kind } : undefined
+  }
+  if (r.isParsedUrl !== undefined && !r.isParsedUrl(obj)) return undefined
+  const root = rootNodeOf(ts, obj)
+  const key = root !== undefined ? r.keyOf(root) : undefined
+  return key !== undefined ? { target: key, kind } : undefined
+}
+
+const originOpPolarity = (ts: TsModule, op: tsM.SyntaxKind): boolean | undefined => {
   if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) return true
   if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken) return false
   return undefined
 }
 
-/** Return the URL variable proven equal to an allowlist origin/hostname under branch polarity `invert`. */
-export const matchSafeOriginTarget = (ts: TsModule, cond: TsExpression, invert: boolean): string | undefined => {
+const isTrustedOriginConst = (raw: TsExpression, kind: "hostname" | "origin", r: GuardResolver): boolean => {
+  const val = r.constStr(raw)
+  return val !== undefined && isValidAllowlistEntry(val, kind)
+}
+
+/** Return the URL key proven equal to a trusted constant origin/hostname under branch polarity `invert`. */
+export const matchSafeOriginTarget = (ts: TsModule, cond: TsExpression, invert: boolean, r: GuardResolver = syntacticResolver(ts)): string | undefined => {
   if (!ts.isBinaryExpression(cond)) return undefined
   const opIsEq = originOpPolarity(ts, cond.operatorToken.kind)
   if (opIsEq === undefined || opIsEq === invert) return undefined
-  return originTargetOfExpr(ts, cond.left) ?? originTargetOfExpr(ts, cond.right)
+  const lhs = originAccessOfExpr(ts, cond.left, r)
+  if (lhs !== undefined && isTrustedOriginConst(cond.right, lhs.kind, r)) return lhs.target
+  const rhs = originAccessOfExpr(ts, cond.right, r)
+  return rhs !== undefined && isTrustedOriginConst(cond.left, rhs.kind, r) ? rhs.target : undefined
+}
+
+/** Return the URL key and allowlist proven by a positive `Set.has` / `Array.includes` hostname or origin check. */
+export const matchSafeOriginAllowlistCall = (
+  ts: TsModule,
+  call: tsM.CallExpression,
+  invert: boolean,
+  r: GuardResolver
+): { readonly target: string; readonly info: AllowlistInfo } | undefined => {
+  if (invert || !ts.isPropertyAccessExpression(call.expression) || call.arguments.length !== 1) return undefined
+  const method = call.expression.name.text
+  if (method !== "has" && method !== "includes") return undefined
+  const access = originAccessOfExpr(ts, call.arguments[0]!, r)
+  const info = access !== undefined ? extractAllowlistInit(ts, call.expression.expression, r) : undefined
+  if (access === undefined || info === undefined) return undefined
+  if ((method === "has") !== (info.kind === "set")) return undefined
+  return info.entries.every((e) => isValidAllowlistEntry(e, access.kind)) ? { target: access.target, info } : undefined
 }
 
 /** Check whether a `startsWith(lit)` literal is a non-root trailing-slash prefix matching the resolved base dir. */
 export const matchesResolvedBaseDir = (recv: string, lit: string, resolvedBases: ReadonlyMap<string, string>): boolean => {
   if (lit.length <= 1 || !lit.endsWith("/")) return false
   const base = resolvedBases.get(recv)
-  if (base === undefined) return /^\/[^/]+\//.test(lit)
-  const expected = base.endsWith("/") ? base : `${base}/`
-  return lit === expected
+  if (base === undefined || base.length <= 1) return false
+  return lit === (base.endsWith("/") ? base : `${base}/`)
 }

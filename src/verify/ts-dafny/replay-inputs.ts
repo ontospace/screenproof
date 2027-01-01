@@ -1,0 +1,264 @@
+import { childrenOf } from "./ir-children"
+import { collectExprsFromStmts } from "./lower-soundness"
+import { instDecl } from "./lower-type-shapes"
+import { createTypeEnv, finiteTypeValues, resolveTypeAlias } from "./lower-types"
+import { logicalFields } from "./record-own-properties"
+import type { Value } from "./replay-values"
+import type { IrExpr, IrField, IrFunction, IrModule, IrType } from "./types"
+
+// Model names and version numbers are suggestions for replay, never evidence
+// of a source binding. In particular method outputs can have several versions.
+const modelScalars = (raw: string | undefined): (number | bigint)[] => {
+  const values: (number | bigint)[] = []
+  for (const line of raw?.split(/\r?\n/) ?? []) {
+    const m = /^\s*\w+\s*=\s*(?:\(-\s+(\d+)\)|(-?\d+))\s*$/.exec(line)
+    if (!m || line.length > 512) continue
+    const x = BigInt(m[1] === undefined ? m[2]! : "-" + m[1])
+    values.push(x)
+    if (Number.isSafeInteger(Number(x))) values.push(Number(x))
+  }
+  return values
+}
+
+/** Diagonal enumeration ensures that a large last domain cannot hide a
+ * single-parameter counterexample. Incomplete search never establishes safety. */
+const products = function* (sets: readonly Value[][], limit: number, finite: ReadonlySet<number> = new Set()): Generator<Value[]> {
+  if (sets.some((s) => s.length === 0)) return
+  const base = sets.map((s) => s[0])
+  yield base
+  if (!sets.length) return
+  const sizes = sets.map((s) => s.length)
+  let budget = limit - 1
+  for (let i = 1; i < Math.max(...sizes); i++) {
+    if (sets.length > 1) {
+      if (--budget < 0) return
+      yield sets.map((s) => s[i % s.length])
+    }
+    for (const [j, s] of sets.entries()) {
+      if (i >= s.length) continue
+      if (--budget < 0) return
+      yield base.map((v, k) => (k === j ? s[i] : v))
+    }
+  }
+  // Cycle finite selectors before advancing a large numeric domain. Otherwise
+  // several integer parameters can exhaust the product before the second
+  // enum value is paired with a feasible numeric tuple.
+  const order = sizes.map((_, i) => i).sort((a, b) => Number(finite.has(b)) - Number(finite.has(a)))
+  const digits = sizes.map(() => 0)
+  while (budget > 0) {
+    let pos = 0
+    while (pos < sizes.length && digits[order[pos]!]! + 1 === sizes[order[pos]!]) {
+      digits[order[pos]!] = 0
+      pos++
+    }
+    if (pos === sizes.length) return
+    const index = order[pos]!
+    digits[index] = digits[index]! + 1
+    if (digits.filter((n) => n > 0).length < 2) continue
+    budget--
+    yield sets.map((s, i) => s[digits[i]!])
+  }
+}
+
+export const replayInputs = (mod: IrModule, fn: IrFunction, raw?: string): Iterable<Value[]> => {
+  const env = createTypeEnv()
+  for (const d of mod.sourceTypes ?? mod.types) env.decls.set(d.name, d)
+  const literals = new Set<Value>(modelScalars(raw))
+  const lengths = new Set<number>()
+  const seen = new Set<IrExpr>()
+  const collect = (e: IrExpr): void => {
+    if (seen.has(e)) return
+    seen.add(e)
+    if (e.kind === "call" && e.name === "SpUtf16NumberFromInt" && e.args[0]?.kind === "int") {
+      // Probe the boundary and adjacent UTF-16 code units. A range guard
+      // on charCodeAt need not contain a literal string.
+      const unit = e.args[0].value
+      for (const code of [unit, unit - 1, unit + 1]) if (code >= 0 && code <= 65535) literals.add(String.fromCharCode(code))
+    }
+    if (e.kind === "int" && e.raw !== undefined) literals.add(BigInt(e.raw))
+    else if (e.kind === "int" || e.kind === "real" || e.kind === "string") literals.add(e.value)
+    if (e.kind === "binop" && (e.left.kind === "len" || e.right.kind === "len")) {
+      const other = e.left.kind === "len" ? e.right : e.left
+      if (other.kind === "int" && other.value >= 0 && other.value < 256) lengths.add(other.value)
+    }
+    for (const child of childrenOf(e)) collect(child)
+  }
+  for (const expr of [...fn.requires, ...fn.ensures, ...collectExprsFromStmts(fn.body)]) collect(expr)
+  const numbers = new Set<number>([0, 1, -1, 2])
+  for (const x of [NaN, Infinity, -Infinity, -0.5, 0.5, -0, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE, Number.MIN_VALUE]) numbers.add(x)
+  const bigints = new Set<bigint>([0n, 1n, -1n, 2n])
+  const strings = new Set<string>()
+  for (const literal of literals) {
+    if (typeof literal === "string") strings.add(literal)
+    if (typeof literal === "number" && Number.isFinite(literal)) {
+      numbers.add(literal)
+      const data = new DataView(new ArrayBuffer(8))
+      data.setFloat64(0, literal)
+      const bits = data.getBigUint64(0)
+      for (const delta of [-1n, 1n]) {
+        data.setBigUint64(0, bits + delta)
+        numbers.add(data.getFloat64(0))
+      }
+    }
+    if (typeof literal === "number" && Number.isSafeInteger(literal)) {
+      for (const n of [literal, -literal, literal + 1, literal - 1]) if (Number.isSafeInteger(n)) numbers.add(n)
+    }
+    if (typeof literal === "bigint") for (const n of [literal, -literal, literal + 1n, literal - 1n]) bigints.add(n)
+  }
+  strings.add("")
+  strings.add("a")
+  for (const n of lengths) for (const size of [n, n + 1, Math.max(n - 1, 0)]) strings.add("a".repeat(size))
+  for (const str of ["x", "0", " ", "ß", "😀", "\u0000"]) strings.add(str)
+  const fieldRows = (fields: readonly IrField[], depth: number): Value[] => {
+    const absentProperty = Object.freeze({})
+    const source = logicalFields(fields)
+    const fieldsByType = source.map((f) => (f.optional ? [absentProperty, ...samples(f.type, depth)] : samples(f.type, depth)))
+    return Array.from(products(fieldsByType, 32), (values) => Object.fromEntries(source.flatMap((f, i) => (values[i] === absentProperty ? [] : [[f.name, values[i]]]))))
+  }
+  const requiredConstructors = new Map<string, string>()
+  const collectConstructor = (requirement: IrExpr): void => {
+    if (requirement.kind === "binop" && requirement.op === "&&") {
+      collectConstructor(requirement.left)
+      collectConstructor(requirement.right)
+    } else if (requirement.kind === "isVariant" && requirement.target.kind === "var") {
+      requiredConstructors.set(requirement.target.name, requirement.ctorName)
+    }
+  }
+  fn.requires.forEach(collectConstructor)
+  const memo = new Map<string, Value[]>()
+  const samples = (t: IrType, depth: number): Value[] => {
+    if (depth > 7) return []
+    const element = t.kind === "seq" ? resolveTypeAlias(t.elem, env.decls) : undefined
+    const holes = element?.kind === "option" && element.holeOnly
+    // Slot presence belongs to the source domain even in nested arrays.
+    const key = JSON.stringify(t)
+    const cached = memo.get(key)
+    if (cached) return cached
+    const finite = finiteTypeValues(t, env)
+    if (finite !== undefined) return [...finite]
+    const type = resolveTypeAlias(t, env.decls)
+    const down = (v: IrType) => samples(v, depth + 1)
+    memo.set(key, [])
+    let values: Value[] = []
+    switch (type.kind) {
+      case "prim":
+        if (type.runtime === "bigint") values = [...bigints]
+        else if (type.name === "bool") values = [false, true]
+        else if (type.name === "string") values = [...strings]
+        else if (type.name === "nat") values = [...numbers].filter((n) => Number.isSafeInteger(n) && n >= 0)
+        else if (type.name !== "unit") values = [...numbers]
+        break
+      case "option":
+        if (type.absence !== "null") values.push(undefined)
+        if (type.absence === "both" || type.absence === "null") values.push(null)
+        if (!type.absentOnly) values.push(...down(type.inner))
+        break
+      case "literal":
+        values = [type.value]
+        break
+      case "tuple":
+        values = [...products(type.elems.map(down), 32)]
+        break
+      case "seq": {
+        // A lifted slot's None stands for an absent own property.
+        // Replaying it as a present undefined would change every/some/map.
+        const domain = down(holes ? element.inner : type.elem).slice(0, 16)
+        values = [[], ...domain.map((v) => [v]), ...products([domain, domain], 128)]
+        const sizes = new Set([1, 3, 4, ...lengths])
+        for (const n of sizes) {
+          if (n > 1 && domain.length)
+            values.push(
+              Array.from({ length: n }, () => domain[0]),
+              Array.from({ length: n }, (_, i) => domain[i % domain.length])
+            )
+        }
+        for (const n of sizes) {
+          values.push(new Array<Value>(n))
+          if (n > 1 && domain.length) {
+            const first = new Array<Value>(n),
+              last = new Array<Value>(n)
+            first[0] = domain[0]
+            last[n - 1] = domain[0]
+            values.push(first, last)
+          }
+        }
+        break
+      }
+      case "set":
+        values = [
+          new Set<Value>(),
+          ...down(type.elem)
+            .slice(0, 8)
+            .map((v) => new Set([v])),
+        ]
+        break
+      case "map": {
+        if (type.objectProperties) break
+        const keys = down(type.key).slice(0, 16)
+        const items = down(type.value).slice(0, 12)
+        const pairs = products([keys, items], 32)
+        values = [new Map<Value, Value>(), ...Array.from(pairs, ([k, v]) => new Map([[k, v]]))]
+        // A delete can preserve another key and two entries can own the
+        // same object. Single-entry examples cannot replay either effect.
+        if (items.length) {
+          for (const [i, key] of keys.entries()) {
+            for (const other of keys.slice(i + 1)) {
+              const shared = new Map([
+                [key, items[0]],
+                [other, items[0]],
+              ])
+              if (shared.size !== 2) continue
+              values.push(shared)
+              if (items.length > 1)
+                values.push(
+                  new Map([
+                    [key, items[0]],
+                    [other, items[1]],
+                  ])
+                )
+            }
+          }
+        }
+        break
+      }
+      case "named": {
+        if (type.name === "SpJsObject") values = [{}, [], {}]
+        if (type.name === "SpTextOrObject") values = ["", "a"]
+        if (type.name === "SpJsPayload") values = [Number.NaN, 0, -0, false, "", 0n, "ok", 1, {}, [], {}]
+        const decl = instDecl(type, env.decls)
+        if (decl?.kind === "record") values = fieldRows(decl.fields, depth + 1)
+        if (decl?.kind === "datatype" && decl.tagField) {
+          const tag = decl.tagField
+          for (const variant of decl.variants) {
+            if (variant.tag === undefined) continue
+            for (const v of fieldRows(variant.fields, depth + 1)) values.push({ ...(v as object), [tag]: variant.tag })
+          }
+        }
+        break
+      }
+    }
+    memo.set(key, values)
+    return values
+  }
+  return products(
+    fn.params.map((param) => {
+      const values = samples(param.type, 0)
+      const required = requiredConstructors.get(param.name)
+      const decl = required && instDecl(param.type, env.decls)
+      if (!decl || decl.kind !== "datatype" || !decl.tagField) return values
+      const variant = decl.variants.find(({ name }) => name === required)
+      if (variant?.tag === undefined) return values
+      const preferred: Value[] = []
+      const others: Value[] = []
+      for (const value of values) {
+        const key = value !== null && typeof value === "object" ? (value as Record<string, Value>)[decl.tagField] : undefined
+        if (key === variant.tag) preferred.push(value)
+        else others.push(value)
+      }
+      // Order candidates only. The source evaluator still checks every requirement.
+      return [...preferred, ...others]
+    }),
+    2048,
+    new Set(fn.params.flatMap((p, i) => (finiteTypeValues(p.type, env) !== undefined ? [i] : [])))
+  )
+}

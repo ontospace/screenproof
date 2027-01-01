@@ -71,7 +71,7 @@ const DIFF_CASES: readonly DifferentialCase[] = [
   },
   {
     name: "array alias push",
-    tsCode: `//@ ensures \\result == a.length\nexport function arrPush(a: number[]): number { const b = a; b.push(42); return a.length }`,
+    tsCode: `//@ ensures \\result == old(a.length)\nexport function arrPush(a: number[]): number { const b = a; b.push(42); return a.length }`,
     jsOracle: () => {
       const a = [1]
       const origLen = a.length
@@ -92,7 +92,7 @@ const DIFF_CASES: readonly DifferentialCase[] = [
   },
   {
     name: "dropped a.pop()",
-    tsCode: `//@ requires a.length == 2\n//@ ensures \\result == a.length\nexport function dropPop(a: number[]): number { a.pop(); return a.length }`,
+    tsCode: `//@ requires a.length == 2\n//@ ensures \\result == old(a.length)\nexport function dropPop(a: number[]): number { a.pop(); return a.length }`,
     jsOracle: () => {
       const a = [10, 20]
       const origLen = a.length

@@ -226,7 +226,7 @@ describe("rsc-boundary cache invalidation, authority, Flight leak, and idempoten
     expect(report.findings).toHaveLength(0)
     expect(report.proofLevel).toBe("smt-proved")
   })
-  test("structural auth: flags empty auth() stub and proves guarded loadPrincipal() safe", async () => {
+  test("structural auth: flags empty auth() stub and proves guarded getSession() safe", async () => {
     const stub = await verifyRscBoundary([
       { path: "app/actions/stub.ts", code: `"use server"\nasync function auth() {}\nexport async function act(id: string) { await auth(); await db.update("items").set({ id }) }` },
     ])
@@ -234,7 +234,7 @@ describe("rsc-boundary cache invalidation, authority, Flight leak, and idempoten
     const safe = await verifyRscBoundary([
       {
         path: "app/actions/safe.ts",
-        code: `"use server"\nexport async function act(id: string) { const who = await loadPrincipal(); if (who === null || !who.admin) throw new Error("denied"); await db.update("items").set({ id, userId: who.id }) }`,
+        code: `"use server"\nexport async function act(id: string) { const who = await getSession(); if (who === null || !who.admin) throw new Error("denied"); await db.update("items").set({ id, userId: who.id }) }`,
       },
     ])
     expect(safe.mutations[0]?.hasAuthDominance).toBe(true)

@@ -16,7 +16,7 @@ import { runDeepAudit } from "../src/verify/deep-audit"
 import { verifyProject } from "../src/verify/runner"
 import { findZ3Binary, runZ3Smt2 } from "../src/verify/smt"
 import { loadTypeScript } from "../src/verify/ast-utils"
-import type { VerificationReceipt } from "../src/receipt"
+import type { ProofLevel, VerificationReceipt } from "../src/receipt"
 
 const ROOT = resolve(import.meta.dir, "..")
 const EXAMPLES = join(ROOT, "examples")
@@ -52,8 +52,11 @@ describe("R1 engine accuracy fixes", () => {
       expect(report.proved.some((p) => p.property.includes("T_frame(N)"))).toBe(false)
     }
 
-    const waapiLeftWarnings = report.compositorAnimation.findings.filter((f) => f.code === "layout-triggering-animation" && f.property === "left" && f.line === 17)
+    const waapiLeftWarnings = report.compositorAnimation.findings.filter((f) => f.code === "layout-triggering-animation" && f.property === "left")
     expect(waapiLeftWarnings.length).toBe(1)
+    const location = waapiLeftWarnings[0]!.line
+    expect(src.split("\n")[location - 1]).toContain("container.animate")
+    expect(waapiLeftWarnings[0]!.witness).toContain("0px -> 24px")
   })
 
   test("verifyProject emits inconclusive core/parse-error on unparseable TS and never labels static checks oracle-checked", async () => {
@@ -70,7 +73,8 @@ describe("R1 engine accuracy fixes", () => {
 
     const cleanDir = mkdtempSync(join(tmpdir(), "sp-r1-clean-"))
     try {
-      writeFileSync(join(cleanDir, "App.tsx"), "export const App = () => <button type='button'>Hi</button>\n", "utf8")
+      const component = (tag: string) => `export const App = () => <${tag} onClick={() => {}}>Hi</${tag}>\n`
+      writeFileSync(join(cleanDir, "App.tsx"), component("button"), "utf8")
       const res = await verifyProject({
         dir: cleanDir,
         noCache: true,
@@ -83,9 +87,14 @@ describe("R1 engine accuracy fixes", () => {
         },
       })
       const scClaim = res.receipt.proved.find((p) => p.subject === "statechart:demo")
-      const jsxClaim = res.receipt.proved.find((p) => p.subject === "jsx-audit")
+      const jsxClaim = res.receipt.proved.find((p) => p.ruleId === "non-control-click")
       expect(scClaim?.level).toBe("model-checked")
-      expect(jsxClaim?.level).toBe("ast-pattern")
+      expect(jsxClaim).toMatchObject({ file: "App.tsx", line: 1, level: "static-ir-proved" })
+      expect(res.receipt.proved.some((p) => p.level === "oracle-checked")).toBe(false)
+      writeFileSync(join(cleanDir, "App.tsx"), component("div"), "utf8")
+      const unsafe = await verifyProject({ dir: cleanDir, noCache: true, skipSmt: true })
+      expect(unsafe.receipt.findings).toContainEqual(expect.objectContaining({ code: "non-control-click", location: "App.tsx:1", level: "static-ir-proved" }))
+      expect(unsafe.receipt.proved.some((p) => p.ruleId === "non-control-click")).toBe(false)
     } finally {
       rmSync(cleanDir, { recursive: true, force: true })
     }
@@ -99,7 +108,21 @@ describe("R1 engine accuracy fixes", () => {
       tsxFiles: [],
       allProjectPaths: [path],
     })
-    expect(out.findings.some((f) => f.code === "screenproof/effect-stream-revocation-not-terminal")).toBe(true)
+    const rule = "screenproof/effect-stream-revocation-not-terminal"
+    const retry = out.findings.find((f) => f.code === rule)
+    expect(retry).toMatchObject({ severity: "error", level: "model-checked", location: `${path}:24` })
+    expect(retry?.counterexample).toContain("revoked:retry")
+    const guarded = code
+      .replace("() => Effect.void", "() => Query.reconnecting")
+      .replace('Schedule.spaced("1 seconds")', 'Schedule.spaced("1 seconds").pipe(Schedule.while(({ input }) => input._tag === "Disconnected"))')
+    const safe = await effectFrameworkPlugin.verify({
+      codeFiles: [{ path, code: guarded }],
+      tsxFiles: [],
+      allProjectPaths: [path],
+      enabledRuleIds: new Set([rule]),
+    })
+    expect(safe.findings).toEqual([])
+    expect(safe.proved).toMatchObject([{ ruleId: rule, level: "model-checked", subject: expect.stringContaining("notifications") }])
     expect(out.findings.some((f) => f.code === "screenproof/effect-stream-statechart" && f.message.includes('Atomic state "revoked"'))).toBe(false)
     for (const f of out.findings) {
       expect(f.location).not.toContain(":activity-feed")
@@ -191,9 +214,22 @@ describe("R1 engine accuracy fixes", () => {
       allProjectPaths: [rel],
     })
     expect(out.findings.some((f) => f.code === "vue/watch-cycle-divergence" && f.location.endsWith(":21"))).toBe(false)
-    expect(out.findings.some((f) => f.code === "vue/watch-cycle-divergence")).toBe(true)
+    const cycles = out.findings.filter((f) => f.code === "vue/watch-cycle-divergence")
+    expect(cycles.map((f) => f.location).sort()).toEqual([`${rel}:30`, `${rel}:33`])
+    for (const f of cycles) {
+      expect(f.message).toContain("scheduler recursion limit")
+      expect(f.counterexample).toMatch(/sourceB 0 → 1.*sourceA 0 → 2/)
+    }
+    const levels = new Map<string, ProofLevel>([
+      ["vue/reactive-destructure-loss", "smt-proved"],
+      ["vue/watch-cycle-divergence", "bounded-model-checked"],
+      ["vue/computed-impure-write", "model-checked"],
+      ["vue/watch-effect-async-tracking-loss", "model-checked"],
+      ["vue/watch-async-stale-race", "model-checked"],
+    ])
+    expect(new Set(out.findings.map((f) => f.code))).toEqual(new Set(levels.keys()))
     for (const f of out.findings) {
-      expect(["smt-proved", "static-ir-proved"]).toContain(f.level ?? "")
+      expect(f.level).toBe(levels.get(f.code))
       for (const tok of RAW_DAFNY_TOKENS) {
         expect(f.message).not.toContain(tok)
         expect(f.counterexample ?? "").not.toContain(tok)
@@ -227,18 +263,37 @@ describe("R1 engine accuracy fixes", () => {
       timeout: 30_000,
     })
     const receipt = JSON.parse(res.stdout) as VerificationReceipt
-    const solverFwPrefixes = ["vue/", "svelte/", "angular/", "nextjs/", "prisma/", "db/", "solid/"]
+    expect(res.status).toBe(1)
+    const frameworks = ["vue/", "svelte/", "angular/", "nextjs/", "prisma/", "db/", "solid/", "http/"]
+    const explored = new Set([
+      "vue/watch-cycle-divergence",
+      "vue/computed-impure-write",
+      "vue/watch-effect-async-tracking-loss",
+      "vue/watch-async-stale-race",
+      "svelte/derived-impure-write",
+      "svelte/state-raw-inplace-mutation",
+      "solid/memo-impure-write",
+      "solid/async-owner-loss",
+      "solid/effect-missing-cleanup",
+      "angular/subscription-lifecycle-leak",
+      "angular/effect-signal-cycle",
+      "angular/computed-impure-write",
+      "angular/onpush-inplace-mutation-bailout",
+    ])
+    const seen = new Set<string>()
     for (const f of receipt.findings) {
-      if (solverFwPrefixes.some((p) => f.code.startsWith(p))) {
-        expect(f.level).toBe("smt-proved")
-      }
-      if (f.code === "http/double-response" || f.code === "http/unauthenticated-mutation") {
-        expect(f.level).toBe("smt-proved")
+      if (frameworks.some((p) => f.code.startsWith(p))) {
+        seen.add(f.code)
+        const bounded = f.code === "svelte/effect-state-cycle" || (f.code === "vue/watch-cycle-divergence" && f.location.startsWith("vue/WatchAsyncLeak.vue:"))
+        expect(f.severity).not.toBe("inconclusive")
+        expect(f.level).toBe(bounded ? "bounded-model-checked" : explored.has(f.code) ? "model-checked" : "smt-proved")
       }
       for (const tok of RAW_DAFNY_TOKENS) {
         expect(f.message).not.toContain(tok)
         expect(f.counterexample ?? "").not.toContain(tok)
       }
     }
+    for (const id of [...explored, "svelte/effect-async-tracking-loss", "svelte/effect-state-cycle", "http/double-response", "http/unauthenticated-mutation"])
+      expect(seen.has(id)).toBe(true)
   }, 35_000)
 })

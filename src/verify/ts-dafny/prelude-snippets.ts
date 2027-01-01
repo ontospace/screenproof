@@ -1,5 +1,15 @@
-// Exact verified helper snippets copied from specs/core/TsPrelude.dfy so emitted .dfy files are 100% self-contained.
+import { JS_VALUE_PRELUDE } from "./js-value-model"
+// Self-contained helpers for the TypeScript model. Bayleaf checks the emitted definitions with the module.
+import { lowerCaseDefinition, upperCaseDefinition, UTF16_CASE_DECODER } from "./case-conversion"
+import { NUMBER_ORDER_INFINITY, NUMBER_ORDER_UNIT, NUMBER_ORDER_NAN, numberOrderCode } from "./number-order"
+import { NATIVE_FLOAT_PRELUDE } from "./native-float"
+import { INTEGER_FLOAT_PRELUDE } from "./number-rounding"
+import { UTF16_PRELUDE } from "./utf16-model"
 export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly string[]; readonly code: string }>> = {
+  ...JS_VALUE_PRELUDE,
+  ...UTF16_PRELUDE,
+  ...INTEGER_FLOAT_PRELUDE,
+  ...NATIVE_FLOAT_PRELUDE,
   MIN_SAFE_INT: {
     deps: [],
     code: "const MIN_SAFE_INT: int := -9007199254740991",
@@ -15,6 +25,34 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   IsNat: {
     deps: [],
     code: "predicate IsNat(x: int) { x >= 0 }",
+  },
+  SpBigIntOfNumber: {
+    deps: ["IsSafeInt"],
+    code: "function SpBigIntOfNumber(x: int): int requires IsSafeInt(x) { x }",
+  },
+  SpNumberOfBigInt: {
+    deps: ["IsSafeInt"],
+    code: "function SpNumberOfBigInt(x: int): int requires IsSafeInt(x) { x }",
+  },
+  SpOrderMeasure: {
+    deps: [],
+    code: `function SpOrderMeasure(n: int): int
+  requires n != ${NUMBER_ORDER_NAN} && -${NUMBER_ORDER_INFINITY} < n < ${NUMBER_ORDER_INFINITY}
+  { n }`,
+  },
+  SpTruncFiniteOrder: {
+    deps: ["SpUtf16OrderTrunc"],
+    code: `function SpTruncFiniteOrder(n: int): int
+  requires n != ${NUMBER_ORDER_NAN} && -${NUMBER_ORDER_INFINITY} < n < ${NUMBER_ORDER_INFINITY}
+  { SpUtf16OrderTrunc(n) }`,
+  },
+  SpBigIntOfRank: {
+    deps: ["IsSafeInt", "JsMod"],
+    code: `function SpBigIntOfRank(r: int): (v: int)
+  requires r != ${NUMBER_ORDER_NAN} && -${numberOrderCode(Number.MAX_SAFE_INTEGER)} <= r <= ${numberOrderCode(Number.MAX_SAFE_INTEGER)}
+  requires JsMod(r, ${NUMBER_ORDER_UNIT}) == 0
+  ensures IsSafeInt(v) && v * ${NUMBER_ORDER_UNIT} == r
+  { JsIntDiv(r, ${NUMBER_ORDER_UNIT}) }`,
   },
   JsIntDiv: {
     deps: [],
@@ -58,7 +96,7 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   Option: {
     deps: [],
-    code: "datatype Option<T> = None | Some(value: T)",
+    code: "datatype Option<T> = None | Null | Some(value: T)",
   },
   Result: {
     deps: [],
@@ -66,15 +104,45 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   OptionGetOr: {
     deps: ["Option"],
-    code: "function OptionGetOr<T>(o: Option<T>, fallback: T): T { match o { case Some(v) => v case None => fallback } }",
+    code: "function OptionGetOr<T>(o: Option<T>, fallback: T): T { if o.Some? then o.value else fallback }",
   },
   OptionIsSome: {
     deps: ["Option"],
     code: "predicate OptionIsSome<T>(o: Option<T>) { o.Some? }",
   },
+  SpReadSlot: {
+    deps: ["Option"],
+    code: "function SpReadSlot<T>(slot: Option<Option<T>>): Option<T> { if slot.Some? then slot.value else None }",
+  },
+  SpReadSlots: {
+    deps: ["SpReadSlot"],
+    code: `function SpReadSlots<T>(items: seq<Option<Option<T>>>): seq<Option<T>>
+    ensures |SpReadSlots(items)| == |items|
+    ensures forall i :: 0 <= i < |items| ==> SpReadSlots(items)[i] == SpReadSlot(items[i])
+  { seq(|items|, i requires 0 <= i < |items| => SpReadSlot(items[i])) }`,
+  },
+  SpWrapSlots: {
+    deps: ["Option"],
+    code: `function SpWrapSlots<T>(items: seq<T>): seq<Option<T>>
+    ensures |SpWrapSlots(items)| == |items|
+    ensures forall i :: 0 <= i < |items| ==> SpWrapSlots(items)[i] == Some(items[i])
+  { seq(|items|, i requires 0 <= i < |items| => Some(items[i])) }`,
+  },
   MapGet: {
     deps: ["Option"],
     code: "function MapGet<K, V>(m: map<K, V>, k: K): Option<V> ensures (k in m) ==> MapGet(m, k) == Some(m[k]) ensures (k !in m) ==> MapGet(m, k) == None { if k in m then Some(m[k]) else None }",
+  },
+  MapGetOption: {
+    deps: ["Option"],
+    code: "function MapGetOption<K, V>(m: map<K, Option<V>>, k: K): Option<V> { if k in m then m[k] else None }",
+  },
+  MapCopy: {
+    deps: [],
+    code: "function MapCopy<K, V>(m: map<K, V>): map<K, V> { m }",
+  },
+  SetCopy: {
+    deps: [],
+    code: "function SetCopy<T>(s: set<T>): set<T> { s }",
   },
   MathMin: {
     deps: [],
@@ -114,11 +182,27 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   SeqAt: {
     deps: ["Option"],
-    code: "function SeqAt<T>(s: seq<T>, i: int): Option<T> { if 0 <= i && i < |s| then Some(s[i]) else None }",
+    code: "function SeqAt<T>(s: seq<T>, i: int): Option<T> { var j := if i < 0 then |s| + i else i; if 0 <= j && j < |s| then Some(s[j]) else None }",
+  },
+  SeqAtOption: {
+    deps: ["Option"],
+    code: "function SeqAtOption<T>(s: seq<Option<T>>, i: int): Option<T> { var j := if i < 0 then |s| + i else i; if 0 <= j && j < |s| then s[j] else None }",
+  },
+  SeqCopy: {
+    deps: [],
+    code: "function SeqCopy<T>(s: seq<T>): seq<T> { s }",
+  },
+  SeqAppendJs: {
+    deps: [],
+    code: "function SeqAppendJs<T>(s: seq<T>, more: seq<T>): seq<T> { s + more }",
   },
   SeqIncludes: {
     deps: [],
     code: "predicate SeqIncludes<T(==)>(s: seq<T>, x: T) { x in s }",
+  },
+  SeqIncludesFrom: {
+    deps: ["SeqClampIndex"],
+    code: "predicate SeqIncludesFrom<T(==)>(s: seq<T>, x: T, from: int) { x in s[SeqClampIndex(|s|, from)..] }",
   },
   SeqIndexOfFrom: {
     deps: [],
@@ -140,33 +224,54 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
     deps: ["SeqLastIndexOfAt"],
     code: "function SeqLastIndexOf<T(==)>(s: seq<T>, x: T): int ensures SeqLastIndexOf(s, x) == -1 || (0 <= SeqLastIndexOf(s, x) && SeqLastIndexOf(s, x) < |s|) { SeqLastIndexOfAt(s, x, |s| - 1) }",
   },
+  SeqLastIndexOfClamp: {
+    deps: ["SeqLastIndexOfAt"],
+    code: "function SeqLastIndexOfClamp<T(==)>(s: seq<T>, x: T, from: int): int { var j := if from < 0 then |s| + from else from; SeqLastIndexOfAt(s, x, if j < |s| then j else |s| - 1) }",
+  },
   StrStartsWith: {
     deps: [],
     code: "predicate StrStartsWith(s: string, prefix: string) { |prefix| <= |s| && s[..|prefix|] == prefix }",
   },
   StrStartsWithAt: {
-    deps: ["StrStartsWith"],
-    code: "function StrStartsWithAt(s: string, prefix: string, pos: int): bool { var p := if pos < 0 then 0 else if pos > |s| then |s| else pos; StrStartsWith(s[p..], prefix) }",
+    deps: ["StrSearchClamp", "StrSearchMatch"],
+    code: "function StrStartsWithAt(s: string, prefix: string, pos: int): bool { StrSearchMatch(s, prefix, StrSearchClamp(s, pos)) }",
   },
   StrEndsWith: {
     deps: [],
     code: "predicate StrEndsWith(s: string, suffix: string) { |suffix| <= |s| && s[|s| - |suffix|..] == suffix }",
   },
   StrEndsWithAt: {
-    deps: ["StrEndsWith"],
-    code: "function StrEndsWithAt(s: string, suffix: string, endPos: int): bool { var e := if endPos < 0 then 0 else if endPos > |s| then |s| else endPos; StrEndsWith(s[..e], suffix) }",
+    deps: ["StrSearchClamp", "StrSearchMatch"],
+    code: "function StrEndsWithAt(s: string, suffix: string, endPos: int): bool { StrSearchMatch(s, suffix, StrSearchClamp(s, endPos) - |suffix|) }",
   },
   StrIndexOfFrom: {
-    deps: [],
-    code: "function StrIndexOfFrom(s: string, sub: string, from: nat): int requires from <= |s| ensures StrIndexOfFrom(s, sub, from) == -1 || (from <= StrIndexOfFrom(s, sub, from) && StrIndexOfFrom(s, sub, from) + |sub| <= |s|) decreases |s| - from { if from + |sub| > |s| then -1 else if s[from..from + |sub|] == sub then from else StrIndexOfFrom(s, sub, from + 1) }",
+    deps: ["StrSearchMatch"],
+    code: `function StrIndexOfFrom(s: string, sub: string, from: nat): (found: int)
+  requires from <= |s|
+  ensures found == -1 || (from <= found && found + |sub| <= |s|)
+  ensures found >= 0 ==> StrSearchMatch(s, sub, found)
+  ensures forall j :: from <= j && StrSearchMatch(s, sub, j) ==> from <= found <= j
+  decreases |s| - from
+  { if |sub| == 0 then from else if from + |sub| > |s| then -1 else if StrSearchMatch(s, sub, from) then from else StrIndexOfFrom(s, sub, from + 1) }`,
   },
   StrIndexOf: {
     deps: ["StrIndexOfFrom"],
-    code: "function StrIndexOf(s: string, sub: string): int ensures StrIndexOf(s, sub) == -1 || (0 <= StrIndexOf(s, sub) && StrIndexOf(s, sub) + |sub| <= |s|) { StrIndexOfFrom(s, sub, 0) }",
+    code: `function StrIndexOf(s: string, sub: string): (found: int)
+  ensures found == -1 || (0 <= found && found + |sub| <= |s|)
+  ensures found >= 0 ==> StrSearchMatch(s, sub, found)
+  ensures forall j :: StrSearchMatch(s, sub, j) ==> 0 <= found <= j
+  ensures |sub| == 1 ==> forall j :: 0 <= j < |s| && s[j] == sub[0] ==> 0 <= found <= j
+  { var pos := StrIndexOfFrom(s, sub, 0);
+    assert |sub| == 1 ==> forall j :: 0 <= j < |s| && s[j] == sub[0] ==> StrSearchMatch(s, sub, j);
+    pos }`,
   },
   StrIndexOfClamp: {
-    deps: ["StrIndexOfFrom"],
-    code: "function StrIndexOfClamp(s: string, sub: string, from: int): int ensures StrIndexOfClamp(s, sub, from) == -1 || (0 <= StrIndexOfClamp(s, sub, from) && StrIndexOfClamp(s, sub, from) + |sub| <= |s|) { var p := if from < 0 then 0 else if from > |s| then |s| else from; StrIndexOfFrom(s, sub, p) }",
+    deps: ["StrIndexOfFrom", "StrSearchClamp"],
+    code: `function StrIndexOfClamp(s: string, sub: string, from: int): (found: int)
+  ensures found == -1 || (StrSearchClamp(s, from) <= found && found + |sub| <= |s|)
+  ensures found >= 0 ==> StrSearchMatch(s, sub, found)
+  ensures forall j :: StrSearchClamp(s, from) <= j && StrSearchMatch(s, sub, j) ==> StrSearchClamp(s, from) <= found <= j
+  { StrIndexOfFrom(s, sub, StrSearchClamp(s, from)) }`,
   },
   StrIncludes: {
     deps: ["StrIndexOf"],
@@ -194,7 +299,7 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   StrSubstring: {
     deps: [],
-    code: "function StrSubstring(s: string, start: int, end: int): string ensures |StrSubstring(s, start, end)| <= |s| { var a := if start < 0 then 0 else if start > |s| then |s| else start; var b := if end < 0 then 0 else if end > |s| then |s| else end; if a <= b then s[a..b] else s[b..a] }",
+    code: "function StrSubstring(s: string, start: int, end: int): string ensures |StrSubstring(s, start, end)| <= |s| { var a := if start < 0 then 0 else if start > |s| then |s| else start; var b := if end < 0 then 0 else if end > |s| then |s| else end; var lo := if a <= b then a else b; var hi := if a <= b then b else a; if hi == lo + 1 then [s[lo]] else s[lo..hi] }",
   },
   StrCharAt: {
     deps: [],
@@ -202,7 +307,7 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   StrRepeat: {
     deps: [],
-    code: 'function StrRepeat(s: string, n: int): string requires n >= 0 ensures |StrRepeat(s, n)| == |s| * n decreases n { if n == 0 then "" else s + StrRepeat(s, n - 1) }',
+    code: 'function StrRepeat(s: string, n: int): string requires n >= 0 && |s| * n <= 9007199254740991 ensures |StrRepeat(s, n)| == |s| * n decreases n { if n == 0 then "" else s + StrRepeat(s, n - 1) }',
   },
   StrFillTo: {
     deps: [],
@@ -234,7 +339,33 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
   },
   StrJoin: {
     deps: [],
-    code: 'function StrJoin(parts: seq<string>, sep: string): string decreases |parts| { if |parts| == 0 then "" else if |parts| == 1 then parts[0] else parts[0] + sep + StrJoin(parts[1..], sep) }',
+    code: `function StrJoin(parts: seq<string>, sep: string): string
+    ensures |parts| == 1 ==> StrJoin(parts, sep) == parts[0]
+    decreases |parts|
+  {
+    if |parts| == 0 then "" else if |parts| == 1 then parts[0]
+    else parts[0] + sep + parts[1] + (if |parts| == 2 then "" else sep + StrJoin(parts[2..], sep))
+  }`,
+  },
+  SpJoinItem: {
+    deps: ["Option"],
+    code: 'function SpJoinItem(part: Option<string>): string { if part.Some? then part.value else "" }',
+  },
+  SpJoinSeparator: {
+    deps: ["Option"],
+    code: 'function SpJoinSeparator(s: Option<string>): string { if s.Some? then s.value else if s.Null? then "null" else "," }',
+  },
+  StrJoinSlots: {
+    deps: ["SpJoinItem"],
+    // Expose two slots per unfolding. Empty payloads still contribute a
+    // separator, including at the boundary of the remaining suffix.
+    code: `function StrJoinSlots(parts: seq<Option<string>>, sep: string): string
+    ensures |parts| == 1 ==> StrJoinSlots(parts, sep) == SpJoinItem(parts[0])
+    decreases |parts|
+  {
+    if |parts| == 0 then "" else if |parts| == 1 then SpJoinItem(parts[0])
+    else SpJoinItem(parts[0]) + sep + SpJoinItem(parts[1]) + (if |parts| == 2 then "" else sep + StrJoinSlots(parts[2..], sep))
+  }`,
   },
   StrSplitNonEmpty: {
     deps: ["StrIndexOf"],
@@ -248,12 +379,24 @@ export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly
     deps: ["StrSplitNonEmpty", "StrSplitChars"],
     code: "function StrSplit(s: string, sep: string): seq<string> { if |sep| == 0 then StrSplitChars(s) else StrSplitNonEmpty(s, sep) }",
   },
+  StrSplitMaybe: {
+    deps: ["StrSplit", "Option"],
+    code: 'function StrSplitMaybe(s: string, sep: Option<string>): seq<string> { if sep.None? then [s] else StrSplit(s, if sep.Some? then sep.value else "null") }',
+  },
   StrToLower: {
-    deps: [],
-    code: "function StrToLower(s: string): string",
+    deps: ["StrCodeUnits"],
+    get code() {
+      return lowerCaseDefinition()
+    },
   },
   StrToUpper: {
+    deps: ["StrCodeUnits"],
+    get code() {
+      return upperCaseDefinition()
+    },
+  },
+  StrCodeUnits: {
     deps: [],
-    code: "function StrToUpper(s: string): string",
+    code: UTF16_CASE_DECODER,
   },
 }

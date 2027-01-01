@@ -1,0 +1,472 @@
+import type { FunctionLikeDeclaration, Identifier, Node, ParameterDeclaration, SourceFile, Type } from "typescript"
+import type { SourceBatch } from "../../../standard/define"
+import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
+import { getOrCreateDataflowProgram, type DataflowProgram } from "../../../verify/ts-dataflow"
+import { SYNTHETIC_LIB_PATH } from "../../../verify/ts-dataflow/lib-source"
+import { Boundary, Branch, Decisions, location, type Site } from "../nav/model"
+import { BrowserPromise, JavaScriptThrow, RecordValue, type Value } from "../nav/values"
+import { ByteValue, BodyValue } from "./streams"
+import { OriginPart } from "./origins"
+import { FetchHost } from "./host"
+import type { FetchConfiguration } from "./configuration"
+import { ABORT, BODY, CORS, LOCK, ORIGIN, STATUS, TEXT, type FetchRule, type Issue, type Row } from "./model"
+
+interface Candidate {
+  readonly node: Node
+  readonly rules: readonly FetchRule[]
+}
+interface Root {
+  readonly source: SourceFile
+  readonly node: FunctionLikeDeclaration
+  readonly binding?: Identifier
+}
+interface Plan {
+  readonly source: SourceFile
+  readonly files: readonly SourceFile[]
+  readonly roots: readonly Root[]
+  readonly candidates: readonly Candidate[]
+  readonly unavailable: readonly string[]
+}
+
+export interface Project {
+  readonly ctx: SourceBatch
+  readonly program: DataflowProgram
+  readonly plans: readonly Plan[]
+  readonly site: (node: Node) => Site
+  readonly active: ReadonlySet<FetchRule>
+}
+
+const edges = (program: DataflowProgram, source: SourceFile): string[] => {
+  const { ts } = program
+  return source.statements.flatMap((node) => {
+    if (!(ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) || node.moduleSpecifier === undefined || !ts.isStringLiteralLike(node.moduleSpecifier)) return []
+    if (ts.isExportDeclaration(node) && node.isTypeOnly) return []
+    if (ts.isImportDeclaration(node)) {
+      const clause = node.importClause
+      if (clause?.isTypeOnly) return []
+      if (
+        !clause?.name &&
+        clause?.namedBindings &&
+        ts.isNamedImports(clause.namedBindings) &&
+        clause.namedBindings.elements.length !== 0 &&
+        clause.namedBindings.elements.every((element) => element.isTypeOnly)
+      )
+        return []
+    }
+    return [node.moduleSpecifier.text]
+  })
+}
+
+const hints = new Map<string, readonly FetchRule[]>([
+  ["fetch", [BODY, STATUS, CORS, ABORT]],
+  ["Request", [BODY, CORS, ABORT]],
+  ["Response", [BODY, STATUS]],
+  ["ReadableStream", [LOCK, TEXT]],
+  ["getReader", [LOCK, STATUS]],
+  ["bodyUsed", [BODY]],
+  ["body", [BODY, LOCK, STATUS]],
+  ["status", [STATUS]],
+  ["json", [BODY, STATUS]],
+  ["text", [BODY]],
+  ["arrayBuffer", [BODY]],
+  ["bytes", [BODY]],
+  ["blob", [BODY]],
+  ["clone", [BODY]],
+  ["URL", [ORIGIN]],
+  ["origin", [ORIGIN]],
+  ["AbortController", [ABORT]],
+  ["AbortSignal", [ABORT]],
+  ["aborted", [ABORT]],
+  ["throwIfAborted", [ABORT]],
+  ["TextDecoder", [TEXT]],
+  ["decode", [TEXT]],
+  ["MessageEvent", [ORIGIN]],
+])
+
+const candidates = (program: DataflowProgram, source: SourceFile, active: ReadonlySet<FetchRule>): Candidate[] => {
+  const out: Candidate[] = []
+  const { ts } = program
+  const walk = (node: Node): void => {
+    if (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) {
+      const name = node.text
+      const declaration = ts.isIdentifier(node) ? program.symbolOf(node)?.declarations?.[0] : undefined
+      const userDefined = declaration !== undefined && declaration.getSourceFile().fileName !== SYNTHETIC_LIB_PATH
+      const global = ["window", "globalThis", "self"].includes(name)
+      const selected = global && !userDefined ? [...active] : (hints.get(name) ?? []).filter((rule) => active.has(rule))
+      if (selected.length !== 0) out.push({ node, rules: selected })
+    }
+    ts.forEachChild(node, walk)
+  }
+  walk(source)
+  return out
+}
+
+const functionEntry = (program: DataflowProgram, node: Node): node is FunctionLikeDeclaration =>
+  program.ts.isArrowFunction(node) || program.ts.isFunctionDeclaration(node) || program.ts.isFunctionExpression(node)
+
+const roots = (program: DataflowProgram, source: SourceFile, called: ReadonlySet<Node>): Root[] => {
+  const { checker, ts } = program
+  const symbol = checker.getSymbolAtLocation(source)
+  const result = new Map<Node, Root>()
+  const add = (declaration: Node, exported: boolean): void => {
+    const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer : ts.isExportAssignment(declaration) ? declaration.expression : declaration
+    if (fn === undefined) return
+    const possible = ts.isExpression(fn) ? unwrapExpr(ts, fn) : fn
+    if (!functionEntry(program, possible) || possible.body === undefined || (called.has(possible) && !exported)) return
+    const name = ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration) ? declaration.name : undefined
+    if (possible.getSourceFile() === source) result.set(possible, { source, node: possible, binding: name !== undefined && ts.isIdentifier(name) ? name : undefined })
+  }
+  if (symbol !== undefined) {
+    for (const exported of checker.getExportsOfModule(symbol)) {
+      const actual = (exported.flags & ts.SymbolFlags.Alias) === 0 ? exported : checker.getAliasedSymbol(exported)
+      const declaration = actual.valueDeclaration ?? actual.declarations?.[0]
+      if (
+        declaration !== undefined &&
+        !called.has(declaration) &&
+        !(ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && called.has(declaration.initializer))
+      )
+        add(declaration, true)
+    }
+  }
+  for (const node of source.statements) {
+    if (ts.isFunctionDeclaration(node)) add(node, false)
+    if (ts.isVariableStatement(node)) for (const declaration of node.declarationList.declarations) add(declaration, false)
+    if (ts.isExportAssignment(node)) add(node, true)
+  }
+  return [...result.values()]
+}
+
+export const lowerProject = (ctx: SourceBatch, active: ReadonlySet<FetchRule>): Project => {
+  const program = getOrCreateDataflowProgram(ctx.ts, ctx.codeFiles)
+  const { ts } = program
+  const paths = new Set(ctx.codeFiles.map(({ path }) => path))
+  const sourcePaths = new Map(
+    ctx.codeFiles.flatMap(({ path }) => {
+      const source = program.getSourceFile(path)
+      return source === undefined ? [] : [[source, path] as const]
+    })
+  )
+  const site = (node: Node): Site => {
+    const file = node.getSourceFile()
+    const offset = node.getStart(file)
+    const position = file.getLineAndCharacterOfPosition(offset)
+    return { file: sourcePaths.get(file) ?? file.fileName, line: position.line + 1, column: position.character + 1, offset }
+  }
+  const found = new Map([...sourcePaths.keys()].map((source) => [source, candidates(program, source, active)]))
+  const called = new Set<Node>()
+  for (const source of sourcePaths.keys()) {
+    const walk = (node: Node): void => {
+      if (ts.isCallExpression(node)) {
+        const target = program.resolveCalleeDecl(node)
+        if (target?.body !== undefined) called.add(target)
+      }
+      ts.forEachChild(node, walk)
+    }
+    walk(source)
+  }
+  const plans: Plan[] = []
+  const imported = new Set<string>()
+  for (const [source, path] of sourcePaths)
+    for (const dependency of edges(program, source)) {
+      const target = resolveLocalTsImport(path, dependency, paths)
+      if (target !== undefined) imported.add(target)
+    }
+  for (const [source, path] of sourcePaths) {
+    const files: SourceFile[] = []
+    const unavailable = new Set<string>()
+    const seen = new Set<string>()
+    const visiting = new Set<string>()
+    const visit = (current: SourceFile, relative: string): void => {
+      if (visiting.has(relative)) {
+        unavailable.add(`Cyclic runtime module initialization involves '${relative}'.`)
+        return
+      }
+      if (seen.has(relative)) return
+      seen.add(relative)
+      visiting.add(relative)
+      for (const dependency of edges(program, current)) {
+        const target = resolveLocalTsImport(relative, dependency, paths)
+        const local = target === undefined ? undefined : program.getSourceFile(target)
+        if (local !== undefined && target !== undefined) visit(local, target)
+        else unavailable.add(`Runtime module '${dependency}' is outside the local Fetch projection.`)
+      }
+      visiting.delete(relative)
+      files.push(current)
+    }
+    visit(source, path)
+    const candidatesInPlan = files.flatMap((file) => found.get(file) ?? []).filter(({ node }) => ctx.opts.onlyFiles === undefined || ctx.opts.onlyFiles.has(site(node).file))
+    if (candidatesInPlan.length === 0) continue
+    const entries = roots(program, source, called)
+    if (imported.has(path) && entries.length === 0) continue
+    plans.push({ source, files, roots: entries, candidates: candidatesInPlan, unavailable: [...unavailable] })
+  }
+  return { ctx, program, plans, site, active }
+}
+
+interface Inputs {
+  readonly recorded: Map<string, unknown>
+  sampled: boolean
+}
+
+const ambientType = (host: FetchHost, site: Node): string | undefined => {
+  const ts = host.program.ts
+  if (!ts.isTypeReferenceNode(site) || !ts.isIdentifier(site.typeName)) return undefined
+  const symbol = host.program.symbolOf(site.typeName)
+  const declaration = symbol?.declarations?.[0]
+  const checkerSymbol = host.program.checker.getSymbolAtLocation(site.typeName)
+  if (declaration === undefined && checkerSymbol !== undefined) return undefined
+  if (declaration !== undefined && declaration.getSourceFile().fileName !== SYNTHETIC_LIB_PATH) return undefined
+  return site.typeName.text
+}
+
+const parameter = (host: FetchHost, type: Type, name: string, at: Node, inputs: Inputs, depth = 0): Value => {
+  const { ts, checker } = host.program
+  if (depth > 4) throw new Boundary("This function argument type exceeds the finite property depth.", at)
+  const flag = type.flags
+  if (type.isStringLiteral() || type.isNumberLiteral()) {
+    inputs.recorded.set(name, type.value)
+    return type.value
+  }
+  if ((flag & ts.TypeFlags.BooleanLiteral) !== 0) {
+    const value = checker.typeToString(type) === "true"
+    inputs.recorded.set(name, value)
+    return value
+  }
+  if (type.isUnion()) {
+    const choices = type.types.filter((value) => (value.flags & ts.TypeFlags.Never) === 0)
+    if (choices.length === 0 || choices.length > 16) throw new Boundary("This function argument needs a finite union of at most 16 members.", at)
+    return parameter(host, choices[host.decisions.select(choices.length, `argument union ${name}`)]!, name, at, inputs, depth)
+  }
+  if ((flag & ts.TypeFlags.Boolean) !== 0) {
+    const value = host.decisions.select(2, `boolean argument ${name}`) === 0
+    inputs.recorded.set(name, value)
+    return value
+  }
+  if ((flag & ts.TypeFlags.Null) !== 0) return null
+  if ((flag & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) return undefined
+  if ((flag & (ts.TypeFlags.String | ts.TypeFlags.Number)) !== 0) {
+    inputs.sampled = true
+    const words = ["", "ok", "null", "data:text/plain,apple", "data:text/plain,berry", host.config.base.href, "https://different.invalid/data"]
+    const numbers = [0, 1, 2, 3, 5, 10, 100, 1000]
+    const samples = (flag & ts.TypeFlags.String) !== 0 ? words : numbers
+    const value = samples[host.decisions.select(samples.length, `sample argument ${name}`)]!
+    inputs.recorded.set(name, value)
+    return value
+  }
+  if (ts.isParameter(at) && at.type !== undefined) {
+    const role = ambientType(host, at.type)
+    const native = nativeInput(host, role, name, at, inputs)
+    if (native !== undefined) return native
+  }
+  if (checker.isTupleType(type)) {
+    return checker.getTypeArguments(type as import("typescript").TypeReference).map((member, index) => parameter(host, member, name + "." + index, at, inputs, depth + 1))
+  }
+  if ((flag & ts.TypeFlags.Object) !== 0 && type.getCallSignatures().length === 0 && !checker.isArrayType(type) && checker.getIndexInfosOfType(type).length === 0) {
+    const fields = checker.getPropertiesOfType(type)
+    if (fields.length > 12) throw new Boundary("This input record exceeds twelve fields.", at)
+    const record = new RecordValue()
+    for (const field of fields) {
+      const decl = field.valueDeclaration ?? field.declarations?.[0]
+      if (decl === undefined) throw new Boundary("An input property declaration is unresolved.", at)
+      if ((field.flags & ts.SymbolFlags.Optional) !== 0 && host.decisions.select(2, `optional field ${name}.${field.name}`) === 0) continue
+      record.fields.set(field.name, parameter(host, checker.getTypeOfSymbolAtLocation(field, decl), name + "." + field.name, decl, inputs, depth + 1))
+    }
+    return record
+  }
+  throw new Boundary(`Entry argument '${name}' has no supported runtime domain.`, at)
+}
+
+const nativeInput = (host: FetchHost, role: string | undefined, name: string, site: Node, inputs: Inputs): Value => {
+  if (role === "AbortSignal") {
+    const mode = host.decisions.select(4, `input AbortSignal state and schedule ${name}`)
+    const signal = mode < 2 ? host.abort.signal() : host.abort.timeout(mode === 2 ? 0 : 8, site)
+    if (mode === 1) host.abort.abort(signal, undefined, site)
+    signal.outlives = true
+    inputs.recorded.set(name, { native: role, aborted: mode === 1, deadline: mode === 2 ? 0 : mode === 3 ? 8 : null })
+    return signal
+  }
+  if (role === "Response" || role === "ReadableStream" || role === "Uint8Array") {
+    const mode = host.decisions.select(4, `input ${role} byte chunks`)
+    const chunks = mode === 0 ? [[0xe2], [0x82, 0xac]] : mode === 1 ? [[0x61], [0x62]] : mode === 2 ? [[0xe2, 0x82, 0xac]] : []
+    const projected = chunks.map((part) => new ByteValue(new Uint8Array(part)))
+    inputs.recorded.set(name, { native: role, chunks })
+    if (role === "Uint8Array") return new ByteValue(new Uint8Array(chunks.flat()))
+    if (role === "ReadableStream") return host.streams.makeClosed(projected)
+    const status = mode === 3 ? 204 : 200
+    return new BodyValue(host.id(), "Response", mode === 3 ? null : host.streams.makeClosed(projected), status, "Basic", "", undefined, false)
+  }
+  if (role === "URL" || role === "MessageEvent") {
+    const mode = host.decisions.select(3, `input ${role} origin`)
+    const href = mode === 0 ? host.config.base.href : mode === 1 ? "data:text/plain,source" : "blob:https://other.invalid/example"
+    inputs.recorded.set(name, { native: role, href })
+    const target = host.origins.url(href, undefined, site)
+    if (role === "URL") return target
+    const event = new RecordValue()
+    event.fields.set("origin", new OriginPart(target, host.origins.info(target)))
+    event.fields.set("data", undefined)
+    return event
+  }
+  return undefined
+}
+
+const argument = (host: FetchHost, item: ParameterDeclaration, inputs: Inputs): Value => {
+  const name = item.name.getText()
+  if (item.dotDotDotToken) throw new Boundary("The entry has an unbounded rest parameter.", item)
+  if (item.initializer !== undefined && host.decisions.select(2, `default value ${name}`) === 0) return undefined
+  return parameter(host, host.program.checker.getTypeAtLocation(item.name), name, item, inputs)
+}
+
+const surface = (host: FetchHost, file: SourceFile): void => {
+  const { checker, ts } = host.program
+  const module = checker.getSymbolAtLocation(file)
+  if (module === undefined) return
+  for (const binding of checker.getExportsOfModule(module)) {
+    const resolved = (binding.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(binding) : binding
+    const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0]
+    if (declaration === undefined || !ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name)) continue
+    const id = host.program.symbolId(declaration.name)
+    const frame = host.vm.frame(declaration.getSourceFile())
+    if (id === undefined) continue
+    host.publicCells.add(id)
+    if (frame.scope.has(id)) host.expose(frame.scope.get(id), true)
+  }
+}
+
+const forScope = (project: Project, plan: Plan, root: Root | undefined): readonly Candidate[] => {
+  const { ts } = project.program
+  if (root === undefined)
+    return plan.candidates.filter(({ node }) => {
+      for (let cur = node.parent; cur !== undefined; cur = cur.parent)
+        if (ts.isFunctionLike(cur)) return ts.isArrowFunction(cur) || ts.isFunctionExpression(cur) || ts.isMethodDeclaration(cur)
+      return true
+    })
+  const direct = new Set<Node>()
+  const visited = new Set<Node>()
+  const trace = (node: Node): void => {
+    if (visited.has(node)) return
+    visited.add(node)
+    direct.add(node)
+    if (ts.isCallExpression(node)) {
+      const fn = project.program.resolveCalleeDecl(node)
+      if (fn?.body !== undefined) trace(fn)
+    }
+    if (ts.isIdentifier(node)) {
+      const binding = project.program.symbolOf(node)?.valueDeclaration
+      if (binding !== undefined && ts.isVariableDeclaration(binding) && binding.initializer !== undefined) trace(binding.initializer)
+    }
+    ts.forEachChild(node, trace)
+  }
+  trace(root.node)
+  const result = plan.candidates.filter((item) => direct.has(item.node))
+  if (result.length !== 0) return result
+  return []
+}
+
+export const candidateIssues = (project: Project, reason: string): Issue[] =>
+  project.plans.flatMap((plan) => plan.candidates.flatMap(({ node, rules }) => rules.map((rule) => ({ rule, site: project.site(node), reason }))))
+
+export const explore = (project: Project, config: FetchConfiguration): { rows: Row[]; issues: Issue[] } => {
+  const { opts } = project.ctx
+  const rows: Row[] = []
+  const issues: Issue[] = []
+  const pathCap = Math.max(1, Math.min(224, opts.maxStates ?? 224))
+  const fuel = Math.max(64, Math.min(20000, (opts.maxStates ?? 512) * 32))
+  for (const plan of project.plans) {
+    const limited = plan.roots.slice(0, 24)
+    if (plan.roots.length > limited.length)
+      issues.push(
+        ...plan.candidates.flatMap(({ node, rules }) => rules.map((rule) => ({ rule, site: project.site(node), reason: "The module has more than 24 candidate entry functions." })))
+      )
+    for (const root of [undefined, ...limited]) {
+      const scoped = forScope(project, plan, root)
+      const scopeIssues = (reason: string): void => {
+        for (const candidate of scoped) for (const rule of candidate.rules) issues.push({ rule, site: project.site(candidate.node), reason })
+      }
+      if (scoped.length === 0) continue
+      const entry = root === undefined ? project.site(plan.source).file : location(project.site(root.node))
+      const work: number[][] = [[]]
+      let seen = 0
+      const reached: Row[] = []
+      let incomplete = false
+      const block = (reason: string): void => {
+        incomplete = true
+        scopeIssues(reason)
+      }
+      for (const failure of plan.unavailable) block(failure)
+      while (work.length !== 0 && seen < pathCap && plan.unavailable.length === 0) {
+        if (opts.signal?.aborted) {
+          block("The Fetch exploration was cancelled.")
+          break
+        }
+        const decisions = new Decisions(work.pop()!)
+        const host = new FetchHost(project.program, config, decisions, project.site, project.active, opts.signal, fuel)
+        const inputs: Inputs = { recorded: new Map(), sampled: false }
+        seen += 1
+        try {
+          run(host, plan, root, entry, inputs)
+          if (inputs.sampled) block("Some primitive entry arguments have an open domain. Concrete failures replay, but sampled inputs cannot establish a universal claim.")
+        } catch (error) {
+          if (error instanceof Branch) {
+            for (let index = error.count - 1; index >= 0; index -= 1) work.push([...decisions.path, index])
+            continue
+          }
+          if (!(error instanceof Boundary)) throw error
+          block(error.message)
+        }
+        issues.push(...host.issues)
+        const input = {
+          entry,
+          args: Object.fromEntries(inputs.recorded),
+          choices: [...decisions.trace],
+          jobs: [...host.schedule.trace],
+          origins: { base: config.base.href, opaque: config.sandboxed },
+        }
+        for (const { node, ...row } of host.rows) {
+          const site = project.site(node)
+          if (opts.onlyFiles === undefined || opts.onlyFiles.has(site.file)) reached.push({ ...row, site, input })
+        }
+      }
+      if (work.length !== 0 && !opts.signal?.aborted && plan.unavailable.length === 0) block(`The Fetch decision frontier exceeded ${pathCap} states.`)
+      if (incomplete) for (const row of reached) issues.push({ rule: row.rule, site: row.site, reason: "An execution lane at this obligation remains unresolved." })
+      rows.push(...reached)
+    }
+  }
+  return { rows, issues: opts.onlyFiles === undefined ? issues : issues.filter((item) => opts.onlyFiles?.has(item.site.file)) }
+}
+
+const run = (host: FetchHost, plan: Plan, root: Root | undefined, entry: string, inputs: Inputs): void => {
+  let result: Value
+  let thrown = false
+  host.schedule.within({ effect: entry }, () => {
+    for (const file of plan.files) surface(host, file)
+    for (const file of plan.files) {
+      const loaded = host.vm.module(file)
+      if (loaded.state === "pending") host.schedule.drain()
+      if (loaded.state === "pending") throw new Boundary("A module waits on an unmodeled completion.", file)
+      if (loaded.state === "rejected") {
+        thrown = true
+        break
+      }
+    }
+    if (root === undefined || thrown) return
+    const args = root.node.parameters.map((item) => argument(host, item, inputs))
+    for (const value of args) host.expose(value, true)
+    const callable = root.binding === undefined ? host.vm.callable(root.node) : host.vm.lookup(root.binding, host.vm.frame(root.source))
+    try {
+      result = host.vm.invoke(callable, args, root.node)
+    } catch (error) {
+      if (!(error instanceof JavaScriptThrow)) throw error
+      thrown = true
+    }
+  })
+  if (result instanceof BrowserPromise) {
+    const pending = result
+    host.schedule.wait(pending, "operation completion", () => host.finishLifecycle(pending.state === "fulfilled" ? pending.value : undefined))
+    host.schedule.drain()
+    if (pending.state === "pending") throw new Boundary("An operation waits on a stream or promise that never settles in this schedule.", root?.node)
+  } else {
+    host.finishLifecycle(thrown ? undefined : result)
+    host.schedule.drain()
+  }
+  host.finishBehavior()
+}

@@ -1,28 +1,28 @@
-import { Context, Effect } from "effect"
+import { Context, Effect, Schema } from "effect"
+import { Command } from "effect/ui"
 
-interface CommandNamespace {
-  readonly Service: (config: { readonly id: string; readonly concurrency: "switch" | "queue" | "drop" | "exhaust" }) => unknown
+interface Gateway {
+  readonly charge: (cents: number) => Effect.Effect<void>
 }
 
-declare const Command: CommandNamespace
+const PaymentGateway = Context.Service<Gateway>("PaymentGateway")
+const SandboxGateway = Context.Service<Gateway>("SandboxGateway")
 
-class PaymentGateway extends Context.Tag("PaymentGateway")<PaymentGateway, { readonly charge: (cents: number) => Effect.Effect<void> }>() {}
+// The caller expects switch semantics, but the dispatcher uses concurrent mode.
+// An older result can arrive after a newer request has completed.
+const dispatch = { args: { name: Schema.String, delayMs: Schema.Number }, mode: "concurrent", concurrency: "switch" } as const
+export const saveProfile = Command.make("save-profile", dispatch, ({ name, delayMs }) => Effect.delay(Effect.succeed({ _tag: "Saved", name }), delayMs))
 
-/**
- * Effect runtime and concurrency bugs:
- * 1. Command.Service with `concurrency: "switch"` does not cancel in-flight requests,
- *    allowing an older request to overwrite a newer commit.
- * 2. PaymentGateway is yielded before Effect.runPromise with no matching Layer/provideService.
- */
-export const saveProfile = Command.Service({
-  id: "save-profile",
-  concurrency: "switch",
-})
-
+// Both keys have the same service type. Providing the sandbox key satisfies
+// that type, but the checkout still looks up the missing production key.
 export const runCheckout = (cents: number): Promise<void> =>
   Effect.runPromise(
-    Effect.gen(function* () {
-      const gateway = yield* PaymentGateway
-      yield* gateway.charge(cents)
-    })
+    Effect.provideService(
+      Effect.gen(function* () {
+        const gateway = yield* PaymentGateway
+        yield* gateway.charge(cents)
+      }),
+      SandboxGateway,
+      { charge: () => Effect.void }
+    )
   )

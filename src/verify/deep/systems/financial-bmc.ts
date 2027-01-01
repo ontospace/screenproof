@@ -1,10 +1,11 @@
-// Financial conservation, display-vs-payload TOCTOU, idempotency key stability, and CRDT/undo Z3 verifier.
-import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../ast-utils"
+import type { EngineReceipt, ProofLevel, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
+import { lineOf, loadTypeScript, unwrapExpr, type SharedAstCache, type TsExpression, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
-import { checkCrdtMerge } from "./financial-crdt"
-import { escRe, FINANCIAL_TRUST_BOUNDARY as TRUST_BOUNDARY, formatReal, hasVarConflict, isRetWithExpr, makeSmtVars, type LoweredSmt, type SmtVars } from "./financial-helpers"
+import { createDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
+import { missingSystemEvidence } from "./evidence"
+import { createFinancialModel, dataEquals, knownGlobal, owningFunction, ZERO, type FinancialFunction } from "./financial-model"
+import { checkRoundingWitness } from "./financial-rounding"
 
 export interface FinancialBmcInput {
   readonly source: string
@@ -28,6 +29,7 @@ export type FinancialBmcFindingCode =
 export interface FinancialBmcFinding {
   readonly code: FinancialBmcFindingCode
   readonly severity: "error" | "warning"
+  readonly level: ProofLevel
   readonly line: number
   readonly subject: string
   readonly message: string
@@ -37,418 +39,383 @@ export interface FinancialBmcFinding {
 export interface FinancialBmcReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
-  readonly checked?: boolean
+  readonly checked: boolean
   readonly findings: readonly FinancialBmcFinding[]
+  readonly incomplete: readonly ReceiptFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
-const MONEY_NAME = /(total|subtotal|price|amount|discount|coupon|charge|fee|tax|balance|cost|cents)/i
-const STRONG_MONEY_NAME = /(subtotal|price|discount|coupon|fee|tax|cents|invoice|escrow|ledger|wallet|payment|usd|eur|gbp)/i
-const MONEY_CONTEXT_RE =
-  /\b(?:currency|price|pricing|cents?|usd|eur|gbp|jpy|cad|aud|fees?|tax(?:es)?|invoice|escrow|ledger|wallet|payment|checkout|cart|subtotal|discount|coupon|billing|stripe|refund|payout|salary|revenue|costPer\w+)\b/i
-const NON_MONEY_NAME = /(?:glow|alpha|opacity|luminance|brightness|offset|index|slot|angle|radius|scale|progress|duration|elapsed|count|frame|pixel|width|height)/i
-const NON_MONEY_PATH_RE = /(?:^|[/\\])(?:scene|renderer|shaders?|three|webgl|canvas|animation|particles?)(?:[/\\]|[-_.])/i
-const PCT_NAME = /(pct|percent|rate|ratio|discountPct|percentOff)/i
-const SUBMIT_NAME = /(submit|checkout|pay|charge|purchase|placeOrder|onSubmit|handleSubmit)/i
-
-const isBoolSyntax = (ts: TsModule, e: TsExpression): boolean =>
-  e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
-
-const lowerExprToSmt = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  expr: TsExpression,
-  env: ReadonlyMap<string, TsExpression>,
-  vars: SmtVars,
-  depth = 0,
-  mode: "Real" | "Bool" = "Real"
-): LoweredSmt | undefined => {
-  if (depth > 8) return undefined
-  if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
-    return lowerExprToSmt(ts, sf, expr.expression, env, vars, depth + 1, mode)
-  }
-  if (expr.kind === ts.SyntaxKind.TrueKeyword) return mode === "Bool" ? { smt: "true", sort: "Bool" } : undefined
-  if (expr.kind === ts.SyntaxKind.FalseKeyword) return mode === "Bool" ? { smt: "false", sort: "Bool" } : undefined
-  if (ts.isNumericLiteral(expr)) {
-    const n = Number(expr.text)
-    return mode === "Bool" ? { smt: n !== 0 ? "true" : "false", sort: "Bool" } : { smt: formatReal(n), sort: "Real" }
-  }
-  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
-    const inner = lowerExprToSmt(ts, sf, expr.operand, env, vars, depth + 1, "Bool")
-    return inner && mode === "Bool" ? { smt: `(not ${inner.smt})`, sort: "Bool" } : undefined
-  }
-  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken && mode === "Real") {
-    const inner = lowerExprToSmt(ts, sf, expr.operand, env, vars, depth + 1, "Real")
-    return inner ? { smt: `(- ${inner.smt})`, sort: "Real" } : undefined
-  }
-  if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
-    const name = ts.isIdentifier(expr) ? expr.text : expr.getText(sf).replaceAll(".", "_")
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return undefined
-    const bound = ts.isIdentifier(expr) ? env.get(name) : undefined
-    if (bound) return lowerExprToSmt(ts, sf, bound, env, vars, depth + 1, mode)
-    if (mode === "Bool") {
-      if (vars.real.has(name)) return { smt: `(not (= ${name} 0.0))`, sort: "Bool" }
-      vars.bool.add(name)
-      return { smt: name, sort: "Bool" }
-    }
-    if (vars.bool.has(name)) return undefined
-    vars.real.add(name)
-    return { smt: name, sort: "Real" }
-  }
-  if (ts.isBinaryExpression(expr)) {
-    const k = expr.operatorToken.kind
-    if (k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken) {
-      if (mode !== "Bool") return undefined
-      const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, "Bool")
-      const r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, "Bool")
-      return l && r ? { smt: `(${k === ts.SyntaxKind.AmpersandAmpersandToken ? "and" : "or"} ${l.smt} ${r.smt})`, sort: "Bool" } : undefined
-    }
-    const isEq =
-      k === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      k === ts.SyntaxKind.EqualsEqualsToken ||
-      k === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-      k === ts.SyntaxKind.ExclamationEqualsToken
-    const operandMode: "Real" | "Bool" = isEq && (isBoolSyntax(ts, expr.left) || isBoolSyntax(ts, expr.right)) ? "Bool" : "Real"
-    const l = lowerExprToSmt(ts, sf, expr.left, env, vars, depth + 1, operandMode),
-      r = lowerExprToSmt(ts, sf, expr.right, env, vars, depth + 1, operandMode)
-    if (!l || !r) return undefined
-    const arithOp =
-      k === ts.SyntaxKind.PlusToken ? "+" : k === ts.SyntaxKind.MinusToken ? "-" : k === ts.SyntaxKind.AsteriskToken ? "*" : k === ts.SyntaxKind.SlashToken ? "/" : undefined
-    if (arithOp !== undefined)
-      return mode === "Bool" ? { smt: `(not (= (${arithOp} ${l.smt} ${r.smt}) 0.0))`, sort: "Bool" } : { smt: `(${arithOp} ${l.smt} ${r.smt})`, sort: "Real" }
-    if (mode !== "Bool") return undefined
-    const cmp =
-      k === ts.SyntaxKind.GreaterThanToken
-        ? ">"
-        : k === ts.SyntaxKind.GreaterThanEqualsToken
-          ? ">="
-          : k === ts.SyntaxKind.LessThanToken
-            ? "<"
-            : k === ts.SyntaxKind.LessThanEqualsToken
-              ? "<="
-              : undefined
-    if (cmp) return { smt: `(${cmp} ${l.smt} ${r.smt})`, sort: "Bool" }
-    if (k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken) return { smt: `(= ${l.smt} ${r.smt})`, sort: "Bool" }
-    if (k === ts.SyntaxKind.ExclamationEqualsEqualsToken || k === ts.SyntaxKind.ExclamationEqualsToken) return { smt: `(not (= ${l.smt} ${r.smt}))`, sort: "Bool" }
-    return undefined
-  }
-  if (ts.isConditionalExpression(expr)) {
-    const c = lowerExprToSmt(ts, sf, expr.condition, env, vars, depth + 1, "Bool")
-    const t = lowerExprToSmt(ts, sf, expr.whenTrue, env, vars, depth + 1, mode)
-    const e = lowerExprToSmt(ts, sf, expr.whenFalse, env, vars, depth + 1, mode)
-    return c && t && e && t.sort === e.sort ? { smt: `(ite ${c.smt} ${t.smt} ${e.smt})`, sort: t.sort } : undefined
-  }
-  if (mode === "Real" && ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) && expr.expression.expression.getText(sf) === "Math") {
-    const m = expr.expression.name.text
-    if ((m === "max" || m === "min") && expr.arguments.length === 2) {
-      const a = lowerExprToSmt(ts, sf, expr.arguments[0]!, env, vars, depth + 1, "Real")
-      const b = lowerExprToSmt(ts, sf, expr.arguments[1]!, env, vars, depth + 1, "Real")
-      if (!a || !b) return undefined
-      return { smt: m === "max" ? `(ite (>= ${a.smt} ${b.smt}) ${a.smt} ${b.smt})` : `(ite (<= ${a.smt} ${b.smt}) ${a.smt} ${b.smt})`, sort: "Real" }
-    }
-    if (m === "round" && expr.arguments[0]) return lowerExprToSmt(ts, sf, expr.arguments[0], env, vars, depth + 1, "Real")
-  }
-  return undefined
-}
-
-const buildVarDecls = (vars: SmtVars, exprText: string): readonly string[] => [
-  ...[...vars.real].map((v) => `(declare-const ${v} Real)`),
-  ...[...vars.bool].filter((v) => !vars.real.has(v)).map((v) => `(declare-const ${v} Bool)`),
-  ...[...vars.real].map((v) => domainAssertForVar(v, exprText)),
+const CODES = [
+  "financial-negative-total",
+  "financial-display-payload-toctou",
+  "financial-float-arithmetic",
+  "checkout-non-stable-idempotency-key",
+  "crdt-merge-non-commutative",
+  "reducer-lossy-undo",
+] as const
+const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
+  {
+    surface: "Server-side payments, input contracts and pipeline scope",
+    reason:
+      "Financial predicates compare JavaScript binary64 values and typed, plain immutable records. Pricing uses all typed inputs, with guards taken from the source. The rounding comparison checks rational intended decimal calculations and concrete binary64 evaluations. The checkout model covers statically linked JSX displays and fetch payloads or keys in the same source unit.",
+    mitigation: "Validate posted amounts and idempotency keys on the server. Inspect each reported input model and form data flow.",
+  },
 ]
 
-const isFloatLiteral = (ts: TsModule, e: TsExpression): boolean => ts.isNumericLiteral(e) && e.text.includes(".") && !Number.isInteger(Number(e.text))
+const PRICE_FN = /(?:total|price|pricing|discount|coupon|^checkout(?:amount|cost)$)/i
+const PRICE_VAR = /(?:price|subtotal|discount|coupon|tax|fee|amount|cost|balance|cents|total)/i
+const MONEY_CONTEXT = /(?:price|pricing|discount|coupon|tax|fee|currency|ledger|wallet|cents|invoice|payment|checkout)/i
+const CHECKOUT_ENDPOINT = /(?:checkout|pay|order|charge|purchase)/i
+const PAYLOAD_TOTAL = /^(?:total|amount|price|totalCents|amountCents|checkoutTotal)$/i
+const KEY_NAME = /^(?:x-)?idempotency(?:-?key)?$/i
 
-const isMathRoundCall = (ts: TsModule, sf: TsSourceFile, n: TsNode): boolean =>
-  ts.isCallExpression(n) &&
-  ts.isPropertyAccessExpression(n.expression) &&
-  n.expression.expression.getText(sf) === "Math" &&
-  /^(round|floor|ceil|trunc)$/.test(n.expression.name.text)
-const containsRounding = (ts: TsModule, sf: TsSourceFile, node: TsNode): boolean => {
-  let ok = false
-  const visit = (n: TsNode): void => {
-    if (isMathRoundCall(ts, sf, n)) ok = true
-    else ts.forEachChild(n, visit)
-  }
-  visit(node)
-  return ok
-}
-const pctDomain = (v: string, t: string): string => `(assert (and (>= ${v} 0.0) (<= ${v} ${/\/\s*100(?:\.0+)?\b|\(\/\s+[^)]*\s+100(?:\.0+)?\)/.test(t) ? "100.0" : "1.0"})))`
-const domainAssertForVar = (v: string, t: string): string =>
-  PCT_NAME.test(v)
-    ? pctDomain(v, t)
-    : `(assert (and (>= ${v} 0.0) (<= ${v} ${/(fixed|coupon|flat)/i.test(v) ? "500.0" : /(subtotal|price|amount|total|balance)/i.test(v) ? "10000.0" : "1000.0"})))`
-const extractReturnExpr = (
-  ts: TsModule,
-  fn: import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
-): TsExpression | undefined => (!fn.body ? undefined : !ts.isBlock(fn.body) ? fn.body : fn.body.statements.find((s) => isRetWithExpr(ts, s))?.expression)
+type Expr = TsExpression
+type Property = import("typescript").PropertyAssignment | import("typescript").ShorthandPropertyAssignment
+type Call = import("typescript").CallExpression
+type Scope = ReturnType<typeof owningFunction>
 
-const FRESH_KEY_CALLS = new Set(["crypto.randomUUID", "randomUUID", "uuid", "uuidv4", "nanoid"])
-const hasFreshKeyCall = (ts: TsModule, sf: TsSourceFile, node: TsNode): TsNode | undefined => {
-  let hit: TsNode | undefined
-  const visit = (n: TsNode): void => {
-    if (hit !== undefined) return
-    if (ts.isCallExpression(n) && FRESH_KEY_CALLS.has(n.expression.getText(sf))) {
-      hit = n
-      return
+const objectFields = (prog: DataflowProgram, expr: Expr): Map<string, Property> | undefined => {
+  const { ts } = prog
+  const props = new Map<string, Property>()
+  const object = resolveConst(prog, expr)
+  if (!ts.isObjectLiteralExpression(object)) return undefined
+  for (const p of object.properties) {
+    if (ts.isSpreadAssignment(p)) {
+      const nested = objectFields(prog, p.expression)
+      if (!nested) return undefined
+      for (const [key, value] of nested) props.set(key, value)
+      continue
     }
-    ts.forEachChild(n, visit)
+    if ((!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) || (!ts.isIdentifier(p.name) && !ts.isStringLiteral(p.name))) return undefined
+    props.set(p.name.text, p)
   }
-  visit(node)
-  return hit
+  return props
+}
+const propValue = (prog: DataflowProgram, property: Property): Expr => (prog.ts.isPropertyAssignment(property) ? property.initializer : property.name)
+
+const constDecl = (prog: DataflowProgram, expr: import("typescript").Identifier) => {
+  const { ts } = prog
+  const parent = expr.parent
+  const sym = parent && ts.isShorthandPropertyAssignment(parent) ? prog.checker.getShorthandAssignmentValueSymbol(parent) : prog.symbolOf(expr)
+  const dec = sym?.valueDeclaration
+  return dec && ts.isVariableDeclaration(dec) && dec.initializer && dec.getEnd() <= expr.getStart() && (dec.parent.flags & ts.NodeFlags.Const) !== 0 ? dec : undefined
+}
+const resolveConst = (prog: DataflowProgram, raw: Expr, depth = 0): Expr => {
+  const expr = unwrapExpr(prog.ts, raw)
+  if (depth >= 32 || !prog.ts.isIdentifier(expr)) return expr
+  const dec = constDecl(prog, expr)
+  return dec?.initializer ? resolveConst(prog, dec.initializer, depth + 1) : expr
 }
 
-const stripMathMaxZero = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): TsExpression | undefined => {
-  if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression) || expr.expression.getText(sf) !== "Math.max" || expr.arguments.length !== 2) return undefined
-  const [a, b] = [expr.arguments[0]!, expr.arguments[1]!]
-  return ts.isNumericLiteral(a) && Number(a.text) === 0 ? b : ts.isNumericLiteral(b) && Number(b.text) === 0 ? a : undefined
-}
-const extractBindings = (ts: TsModule, scope: TsNode): Map<string, TsExpression> => {
-  const env = new Map<string, TsExpression>()
-  const visit = (n: TsNode): void => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) env.set(n.name.text, n.initializer)
-    ts.forEachChild(n, visit)
-  }
-  visit(scope)
-  return env
-}
-const compactModel = (model: string | undefined): string => {
-  if (!model) return "witness found"
-  const pairs = [...model.matchAll(/\(define-fun\s+([A-Za-z0-9_]+)\s+\(\)\s+(?:Real|Int)\s+([^)]*(?:\([^)]*\)[^)]*)*)\)/g)].map((m) => `${m[1]}=${m[2]!.trim()}`)
-  return pairs.slice(0, 6).join(", ") || "witness found"
+const ancestorScope = (prog: DataflowProgram, node: Scope, target: Scope): boolean => {
+  for (let scope = node; scope !== undefined; scope = owningFunction(prog, scope)) if (scope === target) return true
+  return node === undefined && target === undefined
 }
 
-/** Verify pricing conservation, display-vs-payload TOCTOU, float money ops, idempotency key stability, CRDT commutativity, and undo invertibility. */
+const stableKey = (prog: DataflowProgram, raw: Expr, sender: Scope): "fresh" | "caller" | "module" | "unknown" => {
+  const { ts } = prog
+  const expr = resolveConst(prog, raw)
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return "module"
+  if (ts.isIdentifier(expr)) {
+    const dec = prog.symbolOf(expr)?.valueDeclaration
+    return dec && ts.isParameter(dec) ? "caller" : "unknown"
+  }
+  if (!ts.isCallExpression(expr)) return "unknown"
+  const callee = resolveConst(prog, expr.expression)
+  const cryptoMethod =
+    ts.isPropertyAccessExpression(callee) && callee.name.text === "randomUUID" && ts.isIdentifier(callee.expression) && knownGlobal(prog, callee.expression, "crypto")
+  const imported =
+    ts.isIdentifier(callee) &&
+    (prog.symbolOf(callee)?.declarations ?? []).some(
+      (decl) =>
+        ts.isImportSpecifier(decl) &&
+        ts.isImportDeclaration(decl.parent.parent.parent) &&
+        ts.isStringLiteral(decl.parent.parent.parent.moduleSpecifier) &&
+        (decl.parent.parent.parent.moduleSpecifier.text === "nanoid" ||
+          decl.parent.parent.parent.moduleSpecifier.text === "uuid" ||
+          ((decl.parent.parent.parent.moduleSpecifier.text === "node:crypto" || decl.parent.parent.parent.moduleSpecifier.text === "crypto") &&
+            (decl.propertyName ?? decl.name).text === "randomUUID"))
+    )
+  if (!cryptoMethod && !imported) return "unknown"
+  const owner = owningFunction(prog, expr)
+  return owner === sender ? "fresh" : owner === undefined ? "module" : "unknown"
+}
+
+const straightline = (prog: DataflowProgram, point: TsNode, scope: Scope): boolean => {
+  const { ts } = prog
+  const plain = (s: import("typescript").Statement): boolean =>
+    ts.isVariableStatement(s) ||
+    ts.isExpressionStatement(s) ||
+    ts.isFunctionDeclaration(s) ||
+    ts.isTypeAliasDeclaration(s) ||
+    ts.isInterfaceDeclaration(s) ||
+    ts.isEmptyStatement(s)
+  for (let node = point; node.parent && node.parent !== scope; node = node.parent) {
+    const parent = node.parent
+    if (
+      ts.isConditionalExpression(parent) ||
+      ts.isIfStatement(parent) ||
+      ts.isSwitchStatement(parent) ||
+      ts.isForStatement(parent) ||
+      ts.isForOfStatement(parent) ||
+      ts.isForInStatement(parent) ||
+      ts.isWhileStatement(parent) ||
+      ts.isDoStatement(parent)
+    )
+      return false
+    if (ts.isBlock(parent) && !parent.statements.slice(0, parent.statements.indexOf(node as import("typescript").Statement)).every(plain)) return false
+  }
+  return true
+}
+
+const fetchOptions = (prog: DataflowProgram, call: Call): Map<string, Property> | undefined => {
+  const endpoint = call.arguments[0] && resolveConst(prog, call.arguments[0])
+  const callee = resolveConst(prog, call.expression)
+  return endpoint &&
+    prog.ts.isStringLiteral(endpoint) &&
+    CHECKOUT_ENDPOINT.test(endpoint.text) &&
+    prog.ts.isIdentifier(callee) &&
+    knownGlobal(prog, callee, "fetch") &&
+    call.arguments[1]
+    ? objectFields(prog, call.arguments[1])
+    : undefined
+}
+
+const payloadFields = (prog: DataflowProgram, body: Property): Map<string, Property> | undefined => {
+  const expr = resolveConst(prog, propValue(prog, body))
+  const { ts } = prog
+  if (
+    !ts.isCallExpression(expr) ||
+    !ts.isPropertyAccessExpression(expr.expression) ||
+    expr.expression.name.text !== "stringify" ||
+    !ts.isIdentifier(expr.expression.expression) ||
+    !knownGlobal(prog, expr.expression.expression, "JSON") ||
+    expr.arguments.length !== 1
+  )
+    return undefined
+  return objectFields(prog, expr.arguments[0]!)
+}
+
+/** Verify pricing, posted totals, merge commutativity, and undo on values lowered from TypeScript. */
 export const verifyFinancialBmc = async (input: FinancialBmcInput): Promise<FinancialBmcReport> => {
-  const ts = await loadTypeScript()
-  if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
   const fileName = input.fileName ?? "checkout.tsx"
-  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
-  const smtShared = {
-    z3Path: input.z3Path,
-    timeoutMs: input.timeoutMs,
-    ...(input.cache !== undefined ? { cache: input.cache } : {}),
-    ...(input.signal !== undefined ? { signal: input.signal } : {}),
-  }
   const findings: FinancialBmcFinding[] = []
+  const incomplete: ReceiptFinding[] = []
   const receipts: EngineReceipt[] = []
-  const env = extractBindings(ts, sf)
-  let z3Used = false
-  let checkedAny = false
-
-  const displayClamped = new Map<string, { readonly raw: TsExpression; readonly clamped: TsExpression; readonly line: number }>()
-  const payloadAmounts: { readonly name: string; readonly expr: TsExpression; readonly line: number }[] = []
-  const namedFns = new Map<string, import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression>()
-
-  const hasMoneyContext = MONEY_CONTEXT_RE.test(input.source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, ""))
-  const visit = (n: TsNode): void => {
-    if (ts.isFunctionDeclaration(n) && n.name) namedFns.set(n.name.text, n)
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-      if (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer)) namedFns.set(n.name.text, n.initializer)
-      const unwrapped = stripMathMaxZero(ts, sf, n.initializer)
-      if (unwrapped) displayClamped.set(unwrapped.getText(sf), { raw: unwrapped, clamped: n.initializer, line: lineOf(sf, n) })
-      const skipFloatForFile = NON_MONEY_PATH_RE.test(input.fileName ?? "")
-      const isMoneyVar = STRONG_MONEY_NAME.test(n.name.text) || (MONEY_NAME.test(n.name.text) && hasMoneyContext)
-      if (!skipFloatForFile && isMoneyVar && !NON_MONEY_NAME.test(n.name.text)) {
-        const text = n.initializer.getText(sf)
-        if (!containsRounding(ts, sf, n.initializer)) {
-          let hasFloatOp = false
-          const scanFloat = (sub: TsNode): void => {
-            if (
-              ts.isBinaryExpression(sub) &&
-              (sub.operatorToken.kind === ts.SyntaxKind.AsteriskToken || sub.operatorToken.kind === ts.SyntaxKind.PlusToken || sub.operatorToken.kind === ts.SyntaxKind.MinusToken)
-            ) {
-              if (isFloatLiteral(ts, sub.left) || isFloatLiteral(ts, sub.right)) hasFloatOp = true
-            }
-            ts.forEachChild(sub, scanFloat)
-          }
-          scanFloat(n.initializer)
-          if (hasFloatOp) {
-            checkedAny = true
+  let smt = false
+  let modelChecked = false
+  const problem = (code: FinancialBmcFindingCode, line: number, message: string): void => {
+    incomplete.push(missingSystemEvidence(fileName, line, code, message))
+  }
+  const report = (): FinancialBmcReport => ({
+    ok: findings.every((f) => f.severity !== "error"),
+    checked: smt || modelChecked,
+    proofLevel: modelChecked ? "bounded-model-checked" : smt ? "smt-proved" : "unverified",
+    findings,
+    incomplete,
+    receipts,
+    trustBoundary: TRUST_BOUNDARY,
+  })
+  const ts = await loadTypeScript()
+  if (!ts) {
+    for (const code of CODES) problem(code, 1, "TypeScript source parser is unavailable.")
+    return report()
+  }
+  const program = createDataflowProgram(ts, [{ path: fileName, code: input.source }])
+  const sf = program.getSourceFile(fileName)
+  if (!sf) return report()
+  const functions: { name: string; fn: FinancialFunction }[] = []
+  const displays: Expr[] = []
+  const calls: Call[] = []
+  const visit = (node: TsNode): void => {
+    if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name)) functions.push({ name: node.name.text, fn: node })
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      if (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) functions.push({ name: node.name.text, fn: node.initializer })
+      else if (PRICE_VAR.test(node.name.text) && (MONEY_CONTEXT.test(node.name.text) || MONEY_CONTEXT.test(owningFunction(program, node)?.getText(sf) ?? ""))) {
+        const rounding = checkRoundingWitness(program, node.initializer)
+        if (rounding.applicable) {
+          const line = lineOf(sf, node)
+          if (!straightline(program, node, owningFunction(program, node))) {
+            problem("financial-float-arithmetic", line, `Cannot derive feasible input paths to monetary calculation ${node.name.text}.`)
+          } else if (rounding.witness) {
+            modelChecked = true
             findings.push({
               code: "financial-float-arithmetic",
               severity: "warning",
-              line: lineOf(sf, n),
-              subject: n.name.text,
-              message: `Monetary calculation '${n.name.text}' uses raw IEEE-754 float arithmetic (${text}) without integer-cents rounding.`,
-              counterexample: `IEEE-754 float expression '${text}' can introduce binary rounding error; compute in integer cents and round explicitly.`,
+              level: "bounded-model-checked",
+              line,
+              subject: node.name.text,
+              message: `Binary64 evaluation of '${node.name.text}' disagrees with exact decimal arithmetic.`,
+              counterexample: rounding.witness,
             })
-          }
+          } else if (rounding.complete) modelChecked = true
+          else problem("financial-float-arithmetic", line, `Bounded decimal comparison did not establish exact rounding for '${node.name.text}' on all inputs.`)
         }
       }
     }
-    if (ts.isJsxExpression(n) && n.expression) {
-      const unwrapped = stripMathMaxZero(ts, sf, n.expression)
-      if (unwrapped) displayClamped.set(unwrapped.getText(sf), { raw: unwrapped, clamped: n.expression, line: lineOf(sf, n) })
-    }
-    if (ts.isCallExpression(n) && /\b(fetch|post|put)\b/.test(n.expression.getText(sf))) {
-      const argText = n.arguments.map((a) => a.getText(sf)).join(" ")
-      if (/(pay|checkout|order|charge|purchase|idempotenc)/i.test(argText)) {
-        const noteProp = (sub: TsNode): void => {
-          if (ts.isPropertyAssignment(sub) && MONEY_NAME.test(sub.name.getText(sf)))
-            payloadAmounts.push({ name: sub.name.getText(sf), expr: sub.initializer, line: lineOf(sf, sub) })
-        }
-        const noteShort = (sub: TsNode): void => {
-          if (ts.isShorthandPropertyAssignment(sub) && MONEY_NAME.test(sub.name.text)) payloadAmounts.push({ name: sub.name.text, expr: sub.name, line: lineOf(sf, sub) })
-        }
-        const collectPayload = (sub: TsNode): void => {
-          noteProp(sub)
-          noteShort(sub)
-          ts.forEachChild(sub, collectPayload)
-        }
-        for (const a of n.arguments) collectPayload(a)
-      }
-    }
-    ts.forEachChild(n, visit)
+    if (ts.isJsxExpression(node) && node.expression && ts.isJsxElement(node.parent)) displays.push(node.expression)
+    if (ts.isCallExpression(node)) calls.push(node)
+    ts.forEachChild(node, visit)
   }
   visit(sf)
-
-  // (a) Negative total check
-  for (const [name, fn] of namedFns) {
-    if (/(total|price|checkout|discount|coupon)/i.test(name)) {
-      const ret = extractReturnExpr(ts, fn)
-      if (!ret) continue
-      const vars = makeSmtVars()
-      const lowered = lowerExprToSmt(ts, sf, ret, extractBindings(ts, fn), vars, 0, "Real")
-      if (lowered && lowered.sort === "Real" && !hasVarConflict(vars) && vars.real.size + vars.bool.size > 0) {
-        const smtExpr = lowered.smt
-        const retText = ret.getText(sf)
-        const logic = smtExpr.includes("(* ") || smtExpr.includes("(/ ") ? "QF_NRA" : "QF_LRA"
-        const smt = [`(set-logic ${logic})`, ...buildVarDecls(vars, `${retText}\n${smtExpr}`), `(assert (< ${smtExpr} 0.0))`, "(check-sat)", "(get-model)"].join("\n")
-        const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/nonneg", ...smtShared })
-        if (res.status === "sat" || res.status === "unsat") {
-          z3Used = true
-          checkedAny = true
-        }
-        if (res.receipt) receipts.push(res.receipt)
-        if (res.status === "sat")
-          findings.push({
-            code: "financial-negative-total",
-            severity: "error",
-            line: lineOf(sf, fn),
-            subject: name,
-            message: `Pricing function '${name}' can produce a negative total under valid discounts.`,
-            counterexample: compactModel(res.model),
-          })
-      }
+  const solve = async (
+    code: FinancialBmcFindingCode,
+    node: TsNode,
+    subject: string,
+    message: string,
+    model: ReturnType<typeof createFinancialModel>,
+    violation: string | undefined,
+    sampleFirst = false
+  ): Promise<void> => {
+    const line = lineOf(sf, node)
+    if (violation === undefined || violation.length > 250_000) {
+      problem(code, line, `Cannot lower all expressions, bindings, and return paths for '${subject}'.`)
+      return
     }
-    if (SUBMIT_NAME.test(name)) {
-      const bodyText = fn.body?.getText(sf) ?? ""
-      if (/(fetch|post|charge|pay|checkout|idempotenc)/i.test(bodyText) && /(idempotenc|x-idempotency|requestId)/i.test(bodyText)) {
-        const keyCall = hasFreshKeyCall(ts, sf, fn.body ?? fn)
-        if (keyCall) {
-          checkedAny = true
+    const query = (restrictions: readonly string[]) =>
+      ["(set-logic ALL)", ...model.declarations(), `(assert (and ${violation} ${restrictions.join(" ")}))`, "(check-sat)", "(get-model)"].join("\n")
+    const invoke = (conditions: readonly string[]) =>
+      runZ3Smt2(query(conditions), {
+        logic: "ALL",
+        ruleId: `deep/systems/${code}`,
+        z3Path: input.z3Path,
+        timeoutMs: input.timeoutMs,
+        skipVacuityCheck: !model.hasInput(),
+        ...(input.cache ? { cache: input.cache } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
+      })
+    const samples = sampleFirst ? model.numericSamples() : []
+    const restricted = samples.length > 0 ? await invoke(samples) : undefined
+    const res = restricted?.status === "sat" || restricted?.status === "unavailable" ? restricted : await invoke([])
+    if (res.receipt) receipts.push(res.receipt)
+    if (res.status === "sat" || res.status === "unsat") smt = true
+    else problem(code, line, `Solver could not decide '${subject}' (${res.status}${res.reason ? `: ${res.reason}` : ""}).`)
+    if (res.status === "sat") {
+      const counterexample = model.modelText(res.model)
+      if (!counterexample && model.hasInput()) {
+        problem(code, line, `Cannot decode the input model for '${subject}'.`)
+        return
+      }
+      findings.push({
+        code,
+        severity: "error",
+        level: "smt-proved",
+        line,
+        subject,
+        message,
+        counterexample: counterexample ?? "No input assignments; the violation follows from the literal values.",
+      })
+    }
+  }
+
+  for (const { name, fn } of functions) {
+    if (!fn.body) continue
+    if (
+      PRICE_FN.test(name) &&
+      (!ts.isBlock(fn.body) || !fn.body.statements.some((stmt) => ts.isReturnStatement(stmt) && stmt.expression && ts.isJsxElement(unwrapExpr(ts, stmt.expression))))
+    ) {
+      const model = createFinancialModel(program)
+      const args = model.params(fn)
+      const v = args && model.fnValue(fn, args)
+      if (v && v.sort !== "number" && v.sort !== "bigint") continue
+      const bad = v?.sort === "number" ? `(fp.lt ${v.term} ${ZERO})` : v?.sort === "bigint" ? `(< ${v.term} 0)` : undefined
+      await solve("financial-negative-total", fn, name, `Pricing function '${name}' can return a negative amount.`, model, bad, true)
+    }
+    if (/merge/i.test(name) && fn.parameters.length === 2) {
+      const model = createFinancialModel(program)
+      const args = model.params(fn)
+      const ab = args && model.fnValue(fn, args)
+      const ba = args && model.fnValue(fn, [...args].reverse())
+      const equals = ab && ba ? dataEquals(ab, ba) : undefined
+      await solve(
+        "crdt-merge-non-commutative",
+        fn,
+        name,
+        `Merge '${name}' can return different state when the replicas are swapped.`,
+        model,
+        equals && `(not ${equals})`,
+        equals !== "true"
+      )
+    }
+  }
+  const doAction = functions.find(({ name }) => /^(?:doAction|apply|applyDelta)$/.test(name))
+  const undo = functions.find(({ name }) => /^(?:undo|undoAction)$/.test(name))
+  if (doAction && undo) {
+    const model = createFinancialModel(program)
+    const args = model.params(doAction.fn)
+    const applied = args && model.fnValue(doAction.fn, args)
+    const reversed = args && applied && model.fnValue(undo.fn, [applied, ...args.slice(1, undo.fn.parameters.length)])
+    const equal = reversed && args?.[0] ? dataEquals(reversed, args[0]) : undefined
+    await solve(
+      "reducer-lossy-undo",
+      doAction.fn,
+      "undo(do(s, a))",
+      `Undo '${undo.name}' does not restore state returned by reversing '${doAction.name}'.`,
+      model,
+      equal && `(not ${equal})`,
+      true
+    )
+  }
+  for (const call of calls) {
+    const options = fetchOptions(program, call)
+    if (!options) continue
+    const sender = owningFunction(program, call)
+    const headers = options.get("headers")
+    const entries = headers && objectFields(program, propValue(program, headers))
+    const key = entries && [...entries].find(([name]) => KEY_NAME.test(name))
+    if (key) {
+      const stability = stableKey(program, propValue(program, key[1]), sender)
+      const line = lineOf(sf, key[1])
+      if (stability === "caller")
+        problem("checkout-non-stable-idempotency-key", line, "The caller supplies the transmitted idempotency key; reuse across retries is outside this source model.")
+      else if (stability === "unknown" || !straightline(program, call, sender))
+        problem("checkout-non-stable-idempotency-key", line, "Cannot lower the transmitted idempotency key and request reachability across two submit attempts.")
+      else {
+        modelChecked = true
+        const keys = [1, 2].map((attempt) => (stability === "fresh" ? attempt : 0))
+        if (keys[0] !== keys[1])
           findings.push({
             code: "checkout-non-stable-idempotency-key",
             severity: "error",
-            line: lineOf(sf, keyCall),
-            subject: name,
-            message: `Fresh idempotency key generated inside submit handler '${name}' causes double-charge on 504 -> Back -> Remount -> Submit or double-click.`,
-            counterexample: "submit() #1 -> 504 timeout -> submit() #2 generates new UUID",
+            level: "bounded-model-checked",
+            line,
+            subject: key[0],
+            message: "The transmitted idempotency key can change on a retry of the same submit operation.",
+            counterexample: `First request sends generated key #${keys[0]}; retry sends generated key #${keys[1]}.`,
           })
-        }
       }
     }
-    if (/merge/i.test(name) && (await checkCrdtMerge(ts, sf, name, fn, findings, receipts, smtShared))) {
-      z3Used = true
-      checkedAny = true
-    }
-  }
-
-  // (b) Display-vs-payload TOCTOU
-  for (const p of payloadAmounts) {
-    const pText = p.expr.getText(sf)
-    const bound = env.get(pText)
-    const match = displayClamped.get(pText) ?? (bound ? displayClamped.get(bound.getText(sf)) : undefined)
-    if (!match) continue
-    const vars = makeSmtVars()
-    const dispLower = lowerExprToSmt(ts, sf, match.clamped, env, vars, 0, "Real")
-    const payLower = lowerExprToSmt(ts, sf, p.expr, env, vars, 0, "Real")
-    if (dispLower && payLower && !hasVarConflict(vars)) {
-      const dispSmt = dispLower.smt
-      const paySmt = payLower.smt
-      const rawTxt = match.raw.getText(sf)
-      const logic = dispSmt.includes("(* ") || paySmt.includes("(* ") ? "QF_NRA" : "QF_LRA"
-      const smt = [
-        `(set-logic ${logic})`,
-        ...buildVarDecls(vars, `${rawTxt}\n${dispSmt}\n${paySmt}`),
-        `(assert (not (= ${dispSmt} ${paySmt})))`,
-        "(check-sat)",
-        "(get-model)",
-      ].join("\n")
-      const res = await runZ3Smt2(smt, { logic, ruleId: "screenproof/financial/toctou", ...smtShared })
-      if (res.status !== "unavailable") {
-        z3Used = true
-        checkedAny = true
-      }
-      if (res.receipt) receipts.push(res.receipt)
-      if (res.status === "sat" || res.status === "unavailable")
-        findings.push({
-          code: "financial-display-payload-toctou",
-          severity: "error",
-          line: p.line,
-          subject: p.name,
-          message: `Display clamps '${rawTxt}' via Math.max(0, ...) at line ${match.line}, while POST payload '${p.name}' sends unclamped '${pText}'.`,
-          counterexample: compactModel(res.model),
-        })
-    }
-  }
-
-  // (d) Static Z3 undo(do(s, a)) != s check
-  const doFn = namedFns.get("doAction") ?? namedFns.get("apply") ?? namedFns.get("applyDelta")
-  const undoFn = namedFns.get("undo") ?? namedFns.get("undoAction")
-  if (doFn && undoFn && doFn.parameters.length >= 2 && undoFn.parameters.length >= 1) {
-    const doRet = extractReturnExpr(ts, doFn)
-    const undoRet = extractReturnExpr(ts, undoFn)
-    if (doRet && undoRet && !ts.isObjectLiteralExpression(doRet)) {
-      const vars = makeSmtVars()
-      const doLower = lowerExprToSmt(ts, sf, doRet, new Map(), vars, 0, "Real")
-      const sParam = ts.isIdentifier(doFn.parameters[0]!.name) ? doFn.parameters[0]!.name.text : undefined
-      const aParam = ts.isIdentifier(doFn.parameters[1]!.name) ? doFn.parameters[1]!.name.text : undefined
-      const uSParam = ts.isIdentifier(undoFn.parameters[0]!.name) ? undoFn.parameters[0]!.name.text : undefined
-      const uAParam = undoFn.parameters[1] && ts.isIdentifier(undoFn.parameters[1].name) ? undoFn.parameters[1].name.text : undefined
-      const uVars = makeSmtVars()
-      const undoLower = lowerExprToSmt(ts, sf, undoRet, new Map(), uVars, 0, "Real")
-      if (sParam && aParam && uSParam && doLower && undoLower && !hasVarConflict(vars) && !hasVarConflict(uVars)) {
-        let appliedUndo = undoLower.smt.replace(new RegExp(`\\b${escRe(uSParam)}\\b`, "g"), doLower.smt)
-        if (uAParam && uAParam !== aParam && uAParam !== uSParam) appliedUndo = appliedUndo.replace(new RegExp(`\\b${escRe(uAParam)}\\b`, "g"), aParam)
-        const smt = [
-          "(set-logic QF_LRA)",
-          `(declare-const ${sParam} Real)`,
-          `(declare-const ${aParam} Real)`,
-          `(assert (and (>= ${sParam} 0.0) (<= ${sParam} 100.0)))`,
-          `(assert (and (>= ${aParam} (- 200.0)) (<= ${aParam} 200.0)))`,
-          `(assert (not (= ${appliedUndo} ${sParam})))`,
-          "(check-sat)",
-          "(get-model)",
-        ].join("\n")
-        const res = await runZ3Smt2(smt, { logic: "QF_LRA", ruleId: "screenproof/financial/undo", ...smtShared })
-        if (res.status === "sat" || res.status === "unsat") {
-          z3Used = true
-          checkedAny = true
+    const body = options.get("body")
+    const payload = body && payloadFields(program, body)
+    for (const [name, property] of payload ?? []) {
+      if (!PAYLOAD_TOTAL.test(name)) continue
+      for (const display of displays) {
+        if (!ancestorScope(program, sender, owningFunction(program, display))) continue
+        const model = createFinancialModel(program)
+        const ui = model.lower(display)
+        const dto = ts.isShorthandPropertyAssignment(property) ? model.shorthand(property, new Map()) : model.lower(property.initializer)
+        if (ui?.sort !== "number" || dto?.sort !== "number") continue
+        const uiArgs = new Set(ui.term.match(/input_[\w]+/g))
+        const dtoArgs = new Set(dto.term.match(/input_[\w]+/g))
+        if (uiArgs.size !== dtoArgs.size || [...uiArgs].some((arg) => !dtoArgs.has(arg))) continue
+        if (!straightline(program, call, sender) || !straightline(program, display, owningFunction(program, display))) {
+          problem("financial-display-payload-toctou", lineOf(sf, property), "Cannot establish that the compared amount is displayed and posted on a feasible checkout path.")
+          continue
         }
-        if (res.receipt) receipts.push(res.receipt)
-        if (res.status === "sat") {
-          findings.push({
-            code: "reducer-lossy-undo",
-            severity: "error",
-            line: lineOf(sf, doFn),
-            subject: "undo(do(s, a))",
-            message: `Reducer pair '${doFn.name?.getText(sf) ?? "do"}' / 'undo' is lossy: undo(do(s, a)) != s.`,
-            counterexample: compactModel(res.model),
-          })
-        }
+        const finite = (v: string): string => `(and (not (fp.isNaN ${v})) (not (fp.isInfinite ${v})))`
+        const violation = `(and ${finite(ui.term)} ${finite(dto.term)} (not (fp.eq ${ui.term} ${dto.term})))`
+        await solve(
+          "financial-display-payload-toctou",
+          property,
+          name,
+          `Displayed amount and posted '${name}' can differ on the same checkout input.`,
+          model,
+          violation,
+          ui.term !== dto.term
+        )
       }
     }
   }
-
-  return {
-    ok: findings.every((f) => f.severity !== "error"),
-    proofLevel: z3Used ? "smt-proved" : "static-ir-proved",
-    checked: checkedAny || findings.length > 0,
-    findings,
-    receipts,
-    trustBoundary: TRUST_BOUNDARY,
-  }
+  return report()
 }

@@ -1,7 +1,9 @@
 // Auto-extracts RouteTable entries from React Router ASTs and Next.js/Expo file-system routes.
+import type { RouteCondition } from "../check/routing/condition"
 import type { RouteEntry, RouteTable } from "../check/routing/types"
 import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } from "../verify/ast-utils"
 import { getCalleeName, getObjProp } from "./ast-helpers"
+import { expoAppPath, expandExpoGroups, enrichExpoRoutes, expoPlatformSuffix, type ExpoRouteMetadata } from "./routes-expo"
 
 type TsNode = import("typescript").Node
 type TsSourceFile = import("typescript").SourceFile
@@ -13,6 +15,8 @@ export interface ExtractedRouteMeta {
   readonly file: string
   readonly line?: number
   readonly source: "react-router" | "nextjs-app" | "nextjs-pages" | "expo-router"
+  readonly expo?: ExpoRouteMetadata
+  readonly activeWhen?: RouteCondition
   readonly redirectTo?: string
   readonly requiresAuth?: boolean
 }
@@ -112,6 +116,8 @@ const buildResult = (entries: readonly ExtractedRouteMeta[]): ExtractRoutesResul
   const routes: RouteEntry[] = entries.map((e) => ({
     id: e.id,
     pattern: e.pattern,
+    ...(e.activeWhen !== undefined ? { activeWhen: e.activeWhen } : {}),
+    ...(e.expo !== undefined ? { routeGroup: e.expo.segments.filter((s) => s.startsWith("(")).join("/"), qualifiedPattern: `/${e.expo.qualified.join("/")}` } : {}),
     ...(e.redirectTo !== undefined ? { redirectTo: e.redirectTo } : {}),
     ...(e.requiresAuth !== undefined ? { requiresAuth: e.requiresAuth } : {}),
   }))
@@ -126,19 +132,35 @@ const SKIP_ROUTE_PATH_RE = /(?:^|\/)(?:\.worktrees|\.git|node_modules|android\/a
 /** Extract Next.js App Router, Next.js Pages Router, and Expo Router file-system routes. */
 export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRoutesResult => {
   const normalized = filePaths.map((p) => p.replaceAll("\\", "/")).filter((p) => !SKIP_ROUTE_PATH_RE.test(p))
-  const hasNextAppPages = normalized.some((p) => /(?:^|\/)app\/(?:.*\/)?page\.(?:ts|tsx|js|jsx|mdx)$/.test(p))
+  const expoRoots = new Set(
+    normalized.flatMap((path) => {
+      const app = expoAppPath(path)
+      return app?.stem.split("/").at(-1) === "_layout" ? [app.root] : []
+    })
+  )
+  const nextRoots = new Set(
+    normalized.flatMap((path) => {
+      const app = expoAppPath(path)
+      return app?.stem.split("/").at(-1) === "page" && !expoRoots.has(app.root) ? [app.root] : []
+    })
+  )
   const entries: ExtractedRouteMeta[] = []
 
   for (const file of normalized) {
+    const expoPath = expoAppPath(file)
     const appPageMatch = /^(?:.*\/)?app\/(.*)\/(page|route|\+api)\.(?:ts|tsx|js|jsx|mdx)$/.exec(file)
     const appRootPageMatch = /^(?:.*\/)?app\/(page|route|\+api)\.(?:ts|tsx|js|jsx|mdx)$/.exec(file)
-    if (appPageMatch !== null || appRootPageMatch !== null) {
+    if ((appPageMatch !== null || appRootPageMatch !== null) && !expoRoots.has(expoPath?.root ?? "")) {
       const sub = appPageMatch !== null ? (appPageMatch[1] ?? "") : ""
       const kind = appPageMatch !== null ? appPageMatch[2] : appRootPageMatch?.[1]
       const segs = sub.length > 0 ? sub.split("/") : []
       const pattern = segmentsToPattern(segs)
       const source: ExtractedRouteMeta["source"] = kind === "+api" ? "expo-router" : "nextjs-app"
-      entries.push({ id: makeRouteId(source, pattern, entries.length), pattern, file, source })
+      const expo =
+        source === "expo-router" && expoPath !== undefined
+          ? { root: expoPath.root, segments: segs, disk: expoPath.stem.split("/"), qualified: segs.map((seg) => fsSegmentToPattern(seg) ?? seg), api: true }
+          : undefined
+      entries.push({ id: makeRouteId(source, pattern, entries.length), pattern, file, source, ...(expo === undefined ? {} : { expo }) })
       continue
     }
 
@@ -153,24 +175,28 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
       continue
     }
 
-    if (!hasNextAppPages) {
-      const expoMatch = /^(?:.*\/)?app\/(.+)\.(?:ts|tsx|js|jsx)$/.exec(file)
-      if (expoMatch !== null && expoMatch[1] !== undefined) {
-        const segs = expoMatch[1].split("/")
-        const last = segs[segs.length - 1]
-        if (last === undefined || EXPO_SKIP_FILES.has(last) || last.startsWith("_")) continue
-        if (last.endsWith("+api")) {
-          const base = last.slice(0, -4)
-          if (base.length > 0) segs[segs.length - 1] = base
-          else segs.pop()
-        } else if (last === "index") {
-          segs.pop()
-        }
+    if (expoPath !== undefined && !nextRoots.has(expoPath.root) && !file.endsWith(".mdx") && expoPlatformSuffix(expoPath.stem) === undefined) {
+      const disk = expoPath.stem.split("/")
+      const last = disk.at(-1)
+      if (last === undefined || EXPO_SKIP_FILES.has(last) || last.startsWith("_")) continue
+      const api = last.endsWith("+api")
+      const screen = disk.slice()
+      if (api) {
+        const base = last.slice(0, -4)
+        if (base.length > 0) screen[screen.length - 1] = base
+        else screen.pop()
+      }
+      for (const variant of expandExpoGroups(screen)) {
+        const segs = !api && last === "index" ? variant.slice(0, -1) : variant
         const pattern = segmentsToPattern(segs)
-        const hasGroup = segs.some((s) => s.startsWith("(") && s.endsWith(")"))
-        // Expo Router allows the same URL pattern inside distinct parallel route groups (tabs/stacks).
-        if (hasGroup && entries.some((e) => e.source === "expo-router" && e.pattern === pattern)) continue
-        entries.push({ id: makeRouteId("expo-router", pattern, entries.length), pattern, file, source: "expo-router" })
+        const qualified = segs.map((seg) => fsSegmentToPattern(seg) ?? seg)
+        entries.push({
+          id: makeRouteId("expo-router", pattern, entries.length),
+          pattern,
+          file,
+          source: "expo-router",
+          expo: { root: expoPath.root, segments: variant, disk, qualified, api },
+        })
       }
     }
   }
@@ -318,8 +344,10 @@ export const extractRoutes = async (options: ExtractRoutesOptions): Promise<Extr
     entries.push(...extractFileSystemRoutes(options.filePaths).entries)
   }
   for (const file of options.files ?? []) {
+    const content = file.source ?? file.sourceFile?.text
+    if (content !== undefined && !/create(?:Browser|Hash|Memory)Router|<Route\b/.test(content)) continue
     const res = await extractAstRoutes({ ...file, ...(options.ts !== undefined ? { ts: options.ts } : {}) })
     entries.push(...res.entries)
   }
-  return buildResult(entries)
+  return buildResult(await enrichExpoRoutes(entries, options))
 }

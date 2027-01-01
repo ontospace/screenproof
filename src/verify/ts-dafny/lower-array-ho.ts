@@ -1,10 +1,14 @@
+import { reduceBody, flatMapBody } from "./lower-array-chunks"
 // Sound recursive helper lowering for array higher-order methods: reduce, find, findIndex, flatMap.
 import type { TsExpression } from "./../ast-utils"
 import type { ExprLowerCtx } from "./lower-expr"
 import { collectFreeVars, inferSeqElemType, isSafeFilterBody } from "./lower-expr-helpers"
 import { inferExprType } from "./lower-expr-types"
 import { substExprDeep } from "./lower-soundness"
-import { irTypeToClass } from "./lower-types"
+import { allowUndefined, irTypeToClass, resolveTypeAlias } from "./lower-types"
+import { liftReferenceOption } from "./reference-targets"
+import { lowerJsCondition } from "./lower-js-condition"
+import { referenceDefinedness } from "./reference-definedness"
 import type { IrExpr, IrFunction, IrParam, IrType, TrustBoundaryNote } from "./types"
 
 type LowerExprFn = (expr: TsExpression, c: ExprLowerCtx) => IrExpr
@@ -23,7 +27,7 @@ const captureFreeVars = (bodyIr: IrExpr, boundNames: readonly string[], ctx: Exp
   const params: IrParam[] = []
   const args: IrExpr[] = []
   for (const fv of freeSet) {
-    if (ctx.constNames.has(fv)) continue
+    if (ctx.constNames.has(fv) && !ctx.irVarTypes?.has(fv)) continue
     const fType = ctx.irVarTypes?.get(fv)
     if (!isConcreteType(fType)) return undefined
     params.push({ name: fv, type: fType })
@@ -36,13 +40,16 @@ const makePredCtx = (ctx: ExprLowerCtx, bindings: readonly { readonly name: stri
   const predNarrow = new Set(ctx.narrowedOptions)
   const predVarTypes = new Map(ctx.varTypes)
   const predIrTypes = new Map(ctx.irVarTypes)
+  const lexical = new Map(ctx.localNameMap)
   for (const b of bindings) {
+    lexical.delete(b.name)
     predNarrow.delete(b.name)
     predVarTypes.set(b.name, irTypeToClass(b.type))
     predIrTypes.set(b.name, b.type)
   }
   return {
     ...ctx,
+    localNameMap: lexical,
     varTypes: predVarTypes,
     irVarTypes: predIrTypes,
     narrowedOptions: predNarrow,
@@ -59,7 +66,14 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
   const cb = node.arguments[0]!
   const initNode = node.arguments[1]!
   if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) return undefined
-  if (cb.parameters.length !== 2) return undefined
+  if (
+    !ctx.freshTemp ||
+    cb.parameters.length !== 2 ||
+    cb.asteriskToken ||
+    cb.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+    cb.parameters.some((p) => p.initializer)
+  )
+    return undefined
   const accParam = cb.parameters[0]!
   const elemParam = cb.parameters[1]!
   if (!ts.isIdentifier(accParam.name) || !ts.isIdentifier(elemParam.name) || accParam.dotDotDotToken !== undefined || elemParam.dotDotDotToken !== undefined) return undefined
@@ -71,6 +85,9 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
   const accType = inferExprType(initIr, ctx)
   if (!isConcreteType(elemType) || !isConcreteType(accType)) return undefined
 
+  const sparse = ctx.typeEnv?.slotValues === true
+  if (sparse && (elemType.kind !== "option" || !elemType.holeOnly)) return
+  ctx.usePrelude("SeqDrop")
   const accName = accParam.name.text
   const elemName = elemParam.name.text
   const trustOut: TrustBoundaryNote[] = []
@@ -78,7 +95,7 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
     ctx,
     [
       { name: accName, type: accType },
-      { name: elemName, type: elemType },
+      { name: elemName, type: elemType.kind === "option" && elemType.holeOnly ? elemType.inner : elemType },
     ],
     trustOut
   )
@@ -94,15 +111,17 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
   const seqType: IrType = { kind: "seq", elem: elemType }
   const sVar: IrExpr = { kind: "var", name: sName }
   const aVar: IrExpr = { kind: "var", name: aName }
-  const headExpr: IrExpr = { kind: "index", target: sVar, index: { kind: "int", value: 0 } }
-  const stepExpr = substExprDeep(
-    bodyIr,
-    new Map<string, IrExpr>([
-      [accName, aVar],
-      [elemName, headExpr],
-    ])
-  )
-
+  const fresh = ctx.freshTemp
+  const build = (mode: "dense" | "sparse" | "source") =>
+    reduceBody({ source: sVar, mode, helper: fnName, captured: captured.args }, aVar, fresh, (acc, item) =>
+      substExprDeep(
+        bodyIr,
+        new Map([
+          [accName, acc],
+          [elemName, item],
+        ])
+      )
+    )
   const helper: IrFunction = {
     name: fnName,
     dafnyName: fnName,
@@ -117,142 +136,127 @@ export const lowerReduceCall = (node: import("typescript").CallExpression, targe
     ensures: [],
     decreases: [{ kind: "len", target: sVar }],
     body: [],
-    bodyExpr: {
-      kind: "ternary",
-      cond: { kind: "binop", op: "==", left: { kind: "len", target: sVar }, right: { kind: "int", value: 0 } },
-      thenExpr: aVar,
-      elseExpr: { kind: "call", name: fnName, args: [{ kind: "raw", code: `${sName}[1..]` }, stepExpr, ...captured.args] },
-    },
+    bodyExpr: build(sparse ? "sparse" : "dense"),
     line: ctx.lineOfPos(node.getStart()),
     filePath: ctx.filePath,
     hasContracts: false,
     trustNotes: [],
     usesPrelude: false,
   }
-  ctx.registerHelper(helper)
+  ctx.registerHelper(helper, build("source"))
   return { kind: "call", name: fnName, args: [target, initIr, ...captured.args] }
 }
 
-/** Lower a pure `arr.find(x => pred)` call to a verified recursive helper returning `Option<T>`. */
+/** Find uses the same first-match proof as findIndex. The result is the
+ * element at the selected index, or undefined if the search exhausted it. */
 export const lowerFindCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
-  const { ts } = ctx
-  if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
-  const cb = node.arguments[0]!
-  if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) return undefined
-  if (cb.parameters.length !== 1) return undefined
-  const param = cb.parameters[0]!
-  if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return undefined
-  const bodyNode = extractSingleExprBody(ctx, cb)
-  if (bodyNode === undefined) return undefined
-
-  const elemType = inferSeqElemType(target, ctx)
-  if (!isConcreteType(elemType)) return undefined
-
-  const paramName = param.name.text
-  const trustOut: TrustBoundaryNote[] = []
-  const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType }], trustOut)
-  const bodyIr = lowerExpr(bodyNode, predCtx)
-  if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
-
-  const captured = captureFreeVars(bodyIr, [paramName], ctx)
-  if (captured === undefined) return undefined
-
+  const index = lowerFindIndexCall(node, target, ctx, lowerExpr)
+  if (!index) return
   ctx.usePrelude("Option")
-  const fnName = ctx.freshTemp ? ctx.freshTemp("spFind") : "spFind_1"
-  const sName = ctx.freshTemp ? ctx.freshTemp("spS") : "spS"
-  const seqType: IrType = { kind: "seq", elem: elemType }
-  const retType: IrType = { kind: "option", inner: elemType }
-  const sVar: IrExpr = { kind: "var", name: sName }
-  const headExpr: IrExpr = { kind: "index", target: sVar, index: { kind: "int", value: 0 } }
-  const predHead = substExprDeep(bodyIr, new Map([[paramName, headExpr]]))
-  const predRes = substExprDeep(bodyIr, new Map([[paramName, { kind: "field", target: { kind: "result" }, field: "value" }]]))
-
-  const helper: IrFunction = {
-    name: fnName,
-    dafnyName: fnName,
-    params: [{ name: sName, type: seqType }, ...captured.params],
-    returnType: retType,
-    typeParams: [],
-    isMethod: false,
-    isPure: true,
-    isExtern: false,
-    isRecursive: true,
-    requires: [],
-    ensures: [
-      {
-        kind: "binop",
-        op: "==>",
-        left: { kind: "isVariant", target: { kind: "result" }, ctorName: "Some" },
-        right: {
-          kind: "binop",
-          op: "&&",
-          left: predRes,
-          right: { kind: "binop", op: "in", left: { kind: "field", target: { kind: "result" }, field: "value" }, right: sVar },
-        },
-      },
-    ],
-    decreases: [{ kind: "len", target: sVar }],
-    body: [],
-    bodyExpr: {
+  const name = ctx.freshTemp?.("spMatchedIndex") ?? "spMatchedIndex"
+  const ref: IrExpr = { kind: "var", name }
+  const elem = inferSeqElemType(target, ctx)
+  const value: IrExpr = { kind: "index", target, index: ref }
+  return {
+    kind: "let",
+    name,
+    value: index,
+    body: {
       kind: "ternary",
-      cond: { kind: "binop", op: "==", left: { kind: "len", target: sVar }, right: { kind: "int", value: 0 } },
-      thenExpr: { kind: "null" },
-      elseExpr: {
-        kind: "ternary",
-        cond: predHead,
-        thenExpr: { kind: "call", name: "Some", args: [headExpr] },
-        elseExpr: { kind: "call", name: fnName, args: [{ kind: "raw", code: `${sName}[1..]` }, ...captured.args] },
-      },
+      cond: { kind: "binop", op: ">=", left: ref, right: { kind: "int", value: 0 } },
+      thenExpr: elem?.kind === "option" ? value : { kind: "call", name: "Some", args: [value] },
+      elseExpr: { kind: "null", isUndefined: true },
     },
-    line: ctx.lineOfPos(node.getStart()),
-    filePath: ctx.filePath,
-    hasContracts: false,
-    trustNotes: [],
-    usesPrelude: true,
   }
-  ctx.registerHelper(helper)
-  return { kind: "call", name: fnName, args: [target, ...captured.args] }
 }
 
-/** Lower a pure `arr.findIndex(x => pred)` call to a verified recursive helper returning `-1` or valid index. */
+/** Recursive search with an inductive absence-of-earlier-matches invariant. */
 export const lowerFindIndexCall = (node: import("typescript").CallExpression, target: IrExpr, ctx: ExprLowerCtx, lowerExpr: LowerExprFn): IrExpr | undefined => {
   const { ts } = ctx
   if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
   const cb = node.arguments[0]!
   if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) return undefined
-  if (cb.parameters.length !== 1) return undefined
-  const param = cb.parameters[0]!
-  if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return undefined
+  if (cb.parameters.length > 3 || cb.asteriskToken || cb.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return
+  const names: string[] = []
+  for (const p of cb.parameters) {
+    if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer) return
+    names.push(p.name.text)
+  }
   const bodyNode = extractSingleExprBody(ctx, cb)
   if (bodyNode === undefined) return undefined
 
   const elemType = inferSeqElemType(target, ctx)
   if (!isConcreteType(elemType)) return undefined
 
-  const paramName = param.name.text
+  const seqType: IrType = { kind: "seq", elem: elemType }
+  const positions: IrType[] = [elemType, { kind: "prim", name: "nat" }, seqType]
   const trustOut: TrustBoundaryNote[] = []
-  const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType }], trustOut)
-  const bodyIr = lowerExpr(bodyNode, predCtx)
+  const predCtx = makePredCtx(
+    ctx,
+    names.map((name, i) => ({ name, type: positions[i]! })),
+    trustOut
+  )
+  const bodyIr = lowerJsCondition(lowerExpr(bodyNode, predCtx), predCtx)
   if (trustOut.length > 0 || !isSafeFilterBody(bodyIr)) return undefined
-
-  const captured = captureFreeVars(bodyIr, [paramName], ctx)
+  const checks = referenceDefinedness(
+    bodyIr,
+    (e) => inferExprType(e, predCtx),
+    (t) => resolveTypeAlias(t, ctx.typeDecls)
+  )
+  const defined = checks.reduce<IrExpr>((left, right) => ({ kind: "binop", op: "&&", left, right }), { kind: "bool", value: true })
+  const captured = captureFreeVars(bodyIr, names, ctx)
   if (captured === undefined) return undefined
 
   const fnName = ctx.freshTemp ? ctx.freshTemp("spFindIndexFrom") : "spFindIndexFrom_1"
   const sName = ctx.freshTemp ? ctx.freshTemp("spS") : "spS"
   const fName = ctx.freshTemp ? ctx.freshTemp("spFrom") : "spFrom"
   const kName = ctx.freshTemp ? ctx.freshTemp("spK") : "spK"
-  const seqType: IrType = { kind: "seq", elem: elemType }
   const sVar: IrExpr = { kind: "var", name: sName }
   const fVar: IrExpr = { kind: "var", name: fName }
-  const predAtF = substExprDeep(bodyIr, new Map([[paramName, { kind: "index", target: sVar, index: fVar }]]))
-  const predAtRes = substExprDeep(bodyIr, new Map([[paramName, { kind: "index", target: sVar, index: { kind: "result" } }]]))
-  const predAtK = substExprDeep(bodyIr, new Map([[paramName, { kind: "index", target: sVar, index: { kind: "var", name: kName } }]]))
+  const instantiate = (index: IrExpr, expr: IrExpr): IrExpr => {
+    const args: IrExpr[] = [{ kind: "index", target: sVar, index }, index, sVar]
+    return substExprDeep(expr, new Map(names.map((name, i) => [name, args[i]!])))
+  }
+  // Partial callbacks must be defined only on the prefix actually visited.
+  // Totalize individual occurrences in the result theorem and discharge the
+  // original partial operation separately via the recursive domain below.
+  const at = (index: IrExpr): IrExpr =>
+    checks.length ? { kind: "binop", op: "&&", left: instantiate(index, defined), right: instantiate(index, bodyIr) } : instantiate(index, bodyIr)
+  const predAtF = at(fVar)
+  const predAtRes = at({ kind: "result" })
+  const k: IrExpr = { kind: "var", name: kName }
+  const noMatchesBefore = (limit: IrExpr): IrExpr => ({
+    kind: "quant",
+    quantifier: "forall",
+    vars: [{ name: kName, type: { kind: "prim", name: "nat" } }],
+    body: {
+      kind: "binop",
+      op: "==>",
+      left: { kind: "binop", op: "&&", left: { kind: "binop", op: "<=", left: fVar, right: k }, right: { kind: "binop", op: "<", left: k, right: limit } },
+      right: { kind: "unop", op: "!", expr: at(k) },
+    },
+  })
 
+  // An extremal instance of the prefix theorem gives the prover a ground
+  // term when the predicate is independent of the array's contents. There
+  // may then be no array read in the caller to trigger the universal.
+  const stop: IrExpr = {
+    kind: "ternary",
+    cond: { kind: "binop", op: ">=", left: { kind: "result" }, right: { kind: "int", value: 0 } },
+    thenExpr: { kind: "result" },
+    elseExpr: { kind: "len", target: sVar },
+  }
+  const lastMiss: IrExpr = {
+    kind: "binop",
+    op: "==>",
+    left: { kind: "binop", op: "<", left: fVar, right: stop },
+    right: { kind: "unop", op: "!", expr: at({ kind: "binop", op: "-", left: stop, right: { kind: "int", value: 1 } }) },
+  }
   const helper: IrFunction = {
     name: fnName,
     dafnyName: fnName,
-    params: [{ name: sName, type: seqType }, { name: fName, type: { kind: "prim", name: "nat" } }, ...captured.params],
+    params: [{ name: sName, type: seqType }, { name: fName, type: { kind: "prim", name: "nat", mathematical: true } }, ...captured.params],
+    integerResult: true,
     returnType: { kind: "prim", name: "int" },
     typeParams: [],
     isMethod: false,
@@ -273,27 +277,14 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
         },
       },
       { kind: "binop", op: "==>", left: { kind: "binop", op: ">=", left: { kind: "result" }, right: { kind: "int", value: 0 } }, right: predAtRes },
+      noMatchesBefore({ kind: "result" }),
       {
         kind: "binop",
         op: "==>",
         left: { kind: "binop", op: "==", left: { kind: "result" }, right: { kind: "int", value: -1 } },
-        right: {
-          kind: "quant",
-          quantifier: "forall",
-          vars: [{ name: kName, type: { kind: "prim", name: "nat" } }],
-          body: {
-            kind: "binop",
-            op: "==>",
-            left: {
-              kind: "binop",
-              op: "&&",
-              left: { kind: "binop", op: "<=", left: fVar, right: { kind: "var", name: kName } },
-              right: { kind: "binop", op: "<", left: { kind: "var", name: kName }, right: { kind: "len", target: sVar } },
-            },
-            right: { kind: "unop", op: "!", expr: predAtK },
-          },
-        },
+        right: noMatchesBefore({ kind: "len", target: sVar }),
       },
+      lastMiss,
     ],
     decreases: [{ kind: "binop", op: "-", left: { kind: "len", target: sVar }, right: fVar }],
     body: [],
@@ -314,7 +305,19 @@ export const lowerFindIndexCall = (node: import("typescript").CallExpression, ta
     trustNotes: [],
     usesPrelude: false,
   }
-  ctx.registerHelper(helper)
+  if (checks.length) {
+    const domain = ctx.freshTemp?.("spSearchDefined") ?? "spSearchDefined"
+    const recurse: IrExpr = { kind: "call", name: domain, args: [sVar, { kind: "binop", op: "+", left: fVar, right: { kind: "int", value: 1 } }, ...captured.args] }
+    const bodyExpr: IrExpr = {
+      kind: "binop",
+      op: "||",
+      left: { kind: "binop", op: "==", left: fVar, right: { kind: "len", target: sVar } },
+      right: { kind: "binop", op: "&&", left: instantiate(fVar, defined), right: { kind: "binop", op: "||", left: instantiate(fVar, bodyIr), right: recurse } },
+    }
+    const { integerResult: _integer, ...common } = helper
+    ctx.registerHelper({ ...common, bodyExpr, name: domain, dafnyName: domain, returnType: { kind: "prim", name: "bool" }, ensures: [] })
+    ctx.registerHelper({ ...helper, requires: [...helper.requires, { kind: "call", name: domain, args: [sVar, fVar, ...captured.args] }] })
+  } else ctx.registerHelper(helper)
   return { kind: "call", name: fnName, args: [target, { kind: "int", value: 0 }, ...captured.args] }
 }
 
@@ -324,7 +327,7 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   if (ctx.registerHelper === undefined || node.arguments.length !== 1) return undefined
   const cb = node.arguments[0]!
   if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) return undefined
-  if (cb.parameters.length !== 1) return undefined
+  if (cb.parameters.length !== 1 || cb.asteriskToken || cb.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) || cb.parameters[0]?.initializer) return undefined
   const param = cb.parameters[0]!
   if (!ts.isIdentifier(param.name) || param.dotDotDotToken !== undefined) return undefined
   const bodyNode = extractSingleExprBody(ctx, cb)
@@ -333,17 +336,28 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   const elemType = inferSeqElemType(target, ctx)
   if (!isConcreteType(elemType)) return undefined
 
+  const sparse = ctx.typeEnv?.slotValues === true
+  if (sparse && (elemType.kind !== "option" || !elemType.holeOnly)) return
   const paramName = param.name.text
   const trustOut: TrustBoundaryNote[] = []
-  const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType }], trustOut)
+  const predCtx = makePredCtx(ctx, [{ name: paramName, type: elemType.kind === "option" && elemType.holeOnly ? elemType.inner : elemType }], trustOut)
   const rawBodyIr = lowerExpr(bodyNode, predCtx)
   if (trustOut.length > 0 || !isSafeFilterBody(rawBodyIr)) return undefined
 
   const rawBodyType = inferExprType(rawBodyIr, predCtx)
   if (!isConcreteType(rawBodyType)) return undefined
-  const bodyIr: IrExpr = rawBodyType.kind === "seq" ? rawBodyIr : { kind: "seq", elems: [rawBodyIr] }
-  const outSeqType: IrType = rawBodyType.kind === "seq" ? rawBodyType : { kind: "seq", elem: rawBodyType }
-  if (outSeqType.kind === "seq" && !isConcreteType(outSeqType.elem)) return undefined
+  // A nonliteral returned array can itself have holes. Its second traversal
+  // needs a distinct presence check before flattening.
+  if (sparse && rawBodyIr.kind !== "seq") return
+  const elem = rawBodyType.kind === "seq" ? rawBodyType.elem : rawBodyType
+  if (!isConcreteType(elem)) return
+  const outSeqType: IrType = { kind: "seq", elem: sparse ? allowUndefined(elem, ctx.typeDecls) : elem }
+  const bodyIr: IrExpr =
+    sparse && rawBodyIr.kind === "seq"
+      ? { kind: "seq", elems: rawBodyIr.elems.map((x) => liftReferenceOption(x, outSeqType.elem, predCtx)) }
+      : rawBodyType.kind === "seq"
+        ? rawBodyIr
+        : { kind: "seq", elems: [rawBodyIr] }
 
   const captured = captureFreeVars(bodyIr, [paramName], ctx)
   if (captured === undefined) return undefined
@@ -352,9 +366,9 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
   const sName = ctx.freshTemp ? ctx.freshTemp("spS") : "spS"
   const seqType: IrType = { kind: "seq", elem: elemType }
   const sVar: IrExpr = { kind: "var", name: sName }
-  const headExpr: IrExpr = { kind: "index", target: sVar, index: { kind: "int", value: 0 } }
-  const mappedHead = substExprDeep(bodyIr, new Map([[paramName, headExpr]]))
-
+  ctx.usePrelude("SeqDrop")
+  const build = (mode: "dense" | "sparse" | "source") =>
+    flatMapBody({ source: sVar, mode, helper: fnName, captured: captured.args }, (item) => substExprDeep(bodyIr, new Map([[paramName, item]])))
   const helper: IrFunction = {
     name: fnName,
     dafnyName: fnName,
@@ -369,12 +383,7 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
     ensures: [],
     decreases: [{ kind: "len", target: sVar }],
     body: [],
-    bodyExpr: {
-      kind: "ternary",
-      cond: { kind: "binop", op: "==", left: { kind: "len", target: sVar }, right: { kind: "int", value: 0 } },
-      thenExpr: { kind: "seq", elems: [] },
-      elseExpr: { kind: "binop", op: "+", left: mappedHead, right: { kind: "call", name: fnName, args: [{ kind: "raw", code: `${sName}[1..]` }, ...captured.args] } },
-    },
+    bodyExpr: build(sparse ? "sparse" : "dense"),
     line: ctx.lineOfPos(node.getStart()),
     filePath: ctx.filePath,
     hasContracts: false,
@@ -382,6 +391,6 @@ export const lowerFlatMapCall = (node: import("typescript").CallExpression, targ
     usesPrelude: false,
   }
   ctx.helperReturnTypes?.set(fnName, outSeqType)
-  ctx.registerHelper(helper)
+  ctx.registerHelper(helper, build("source"))
   return { kind: "call", name: fnName, args: [target, ...captured.args] }
 }

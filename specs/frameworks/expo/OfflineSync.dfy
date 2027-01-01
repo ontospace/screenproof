@@ -349,4 +349,38 @@ module ExpoOfflineSync {
     assert ApplySeq(base, [m2]) == base[2 := 20];
     assert reverted.cache == base[2 := 20];
   }
+  function RetainCacheRows(rows: seq<int>, keep: int -> bool): seq<int>
+    decreases |rows|
+  {
+    if |rows| == 0 then []
+    else if keep(rows[0]) then [rows[0]] + RetainCacheRows(rows[1..], keep)
+    else RetainCacheRows(rows[1..], keep)
+  }
+
+  lemma RetainCacheMembership(rows: seq<int>, keep: int -> bool, key: int)
+    ensures key in RetainCacheRows(rows, keep) <==> key in rows && keep(key)
+    decreases |rows|
+  {
+    if |rows| > 0 {
+      RetainCacheMembership(rows[1..], keep, key);
+    }
+  }
+
+  datatype WireIdempotencyKey = NoWireKey | WireKey(text: string)
+
+  predicate StableReplayKey(first: WireIdempotencyKey, retried: WireIdempotencyKey)
+  { first.WireKey? && first == retried }
+
+  datatype JournalWrite = JournalWrite(key: string, items: seq<int>, completeBeforeAck: bool)
+  function AtQueueAcknowledgment(log: map<string, seq<int>>, write: JournalWrite, finished: bool): map<string, seq<int>>
+  {
+    if write.completeBeforeAck || finished then log[write.key := write.items] else log
+  }
+
+  datatype JournalRead = JournalRead(key: string, decode: bool, awaited: bool)
+  function RestoreAcknowledgedQueue(log: map<string, seq<int>>, reader: JournalRead): seq<int>
+  {
+    if reader.decode && reader.awaited && reader.key in log then log[reader.key] else []
+  }
+
 }

@@ -108,6 +108,7 @@ interface LowerCtx {
   readonly classifier: CfgClassifier
   readonly maxBranches: number
   readonly branches: CfgBranchVar[]
+  loopDepth: number
   overBudget: boolean
 }
 
@@ -147,31 +148,128 @@ const allocBranch = (ctx: LowerCtx, line: number, condText: string, role?: CfgBr
   return b
 }
 
-const scanExprEvents = (ctx: LowerCtx, root: TsNode): CfgEvent[] => {
-  const out: CfgEvent[] = []
+const exprContainsEvents = (ctx: LowerCtx, root: TsNode): boolean => {
+  let hit = false
   const visit = (n: TsNode): void => {
-    if (n !== root && isNestedFn(ctx.ts, n)) return
-    const hits = ctx.classifier.classifyNode(ctx.ts, ctx.sf, n)
-    if (hits.length > 0) out.push(...hits)
+    if (hit || (n !== root && isNestedFn(ctx.ts, n))) return
+    if (ctx.classifier.classifyNode(ctx.ts, ctx.sf, n).length > 0) {
+      hit = true
+      return
+    }
     ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return hit
+}
+
+const stmtHasCfgContent = (ctx: LowerCtx, root: TsNode): boolean => {
+  let hit = false
+  const visit = (n: TsNode): void => {
+    if (hit || (n !== root && isNestedFn(ctx.ts, n))) return
+    if (ctx.ts.isReturnStatement(n) || ctx.ts.isThrowStatement(n) || ctx.classifier.classifyNode(ctx.ts, ctx.sf, n).length > 0) {
+      hit = true
+      return
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return hit
+}
+
+const isShortCircuitOp = (ts: TsModule, kind: TsNode["kind"]): boolean =>
+  kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken || kind === ts.SyntaxKind.QuestionQuestionToken
+
+const lowerExpr = (ctx: LowerCtx, root: TsNode): CfgStmt[] => {
+  const { ts, sf } = ctx
+  const out: CfgStmt[] = []
+  const visit = (n: TsNode): void => {
+    if (n !== root && isNestedFn(ts, n)) return
+    if (ts.isConditionalExpression(n)) {
+      visit(n.condition)
+      if (exprContainsEvents(ctx, n.whenTrue) || exprContainsEvents(ctx, n.whenFalse)) {
+        const branch = allocBranch(ctx, lineOf(sf, n.condition), compactText(sf, n.condition))
+        out.push({ kind: "if", branch, thenBody: lowerExpr(ctx, n.whenTrue), elseBody: lowerExpr(ctx, n.whenFalse) })
+      }
+      return
+    }
+    if (ts.isBinaryExpression(n) && isShortCircuitOp(ts, n.operatorToken.kind)) {
+      visit(n.left)
+      if (exprContainsEvents(ctx, n.right)) {
+        const branch = allocBranch(ctx, lineOf(sf, n.left), compactText(sf, n.left))
+        const rightBody = lowerExpr(ctx, n.right)
+        const isAnd = n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+        out.push({ kind: "if", branch, thenBody: isAnd ? rightBody : [], elseBody: isAnd ? [] : rightBody })
+      }
+      return
+    }
+    if ((ts.isCallExpression(n) || ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && n.questionDotToken !== undefined) {
+      if (exprContainsEvents(ctx, n)) {
+        const branch = allocBranch(ctx, lineOf(sf, n.expression), compactText(sf, n.expression))
+        const body: CfgStmt[] = []
+        const savedOut = out.length
+        ts.forEachChild(n, visit)
+        body.push(...out.splice(savedOut))
+        body.push(...ctx.classifier.classifyNode(ts, sf, n))
+        out.push({ kind: "if", branch, thenBody: body, elseBody: [] })
+      }
+      return
+    }
+    ts.forEachChild(n, visit)
+    const hits = ctx.classifier.classifyNode(ts, sf, n)
+    if (hits.length > 0) out.push(...hits)
   }
   visit(root)
   return out
 }
 
+const lowerLoop = (ctx: LowerCtx, _stmt: TsStatement, preStmts: CfgStmt[], bodyNode: TsStatement, lineNode: TsNode, label: string, incr?: TsExpression): CfgStmt[] => {
+  const hasContent = stmtHasCfgContent(ctx, bodyNode) || (incr !== undefined && exprContainsEvents(ctx, incr))
+  if (!hasContent) return preStmts
+  const branch = allocBranch(ctx, lineOf(ctx.sf, lineNode), label)
+  const iter1 = [...lowerStmt(ctx, bodyNode), ...(incr !== undefined ? lowerExpr(ctx, incr) : [])]
+  // Bounded 2-iteration unrolling (0, 1, or 2 iterations) exposes repeated-effect and close-then-query loop bugs.
+  if (ctx.loopDepth > 0 || collectCfgEvents(iter1).length === 0 || ctx.overBudget) {
+    return [...preStmts, { kind: "if", branch, thenBody: iter1, elseBody: [] }]
+  }
+  const branch2 = allocBranch(ctx, lineOf(ctx.sf, lineNode), `${label} (iteration 2)`)
+  ctx.loopDepth += 1
+  const iter2 = [...lowerStmt(ctx, bodyNode), ...(incr !== undefined ? lowerExpr(ctx, incr) : [])]
+  ctx.loopDepth -= 1
+  return [...preStmts, { kind: "if", branch, thenBody: [...iter1, { kind: "if", branch: branch2, thenBody: iter2, elseBody: [] }], elseBody: [] }]
+}
+
 const lowerStmt = (ctx: LowerCtx, stmt: TsStatement): CfgStmt[] => {
   const { ts, sf } = ctx
   if (ts.isBlock(stmt)) return stmt.statements.flatMap((s) => lowerStmt(ctx, s))
+  if (ts.isLabeledStatement(stmt)) return lowerStmt(ctx, stmt.statement)
   if (ts.isIfStatement(stmt)) {
-    const condEvents = scanExprEvents(ctx, stmt.expression)
+    const condEvents = lowerExpr(ctx, stmt.expression)
     const role = ctx.classifier.classifyBranchRole?.(ts, sf, stmt.expression)
     const branch = allocBranch(ctx, lineOf(sf, stmt.expression), compactText(sf, stmt.expression), role)
     const thenBody = lowerStmt(ctx, stmt.thenStatement)
     const elseBody = stmt.elseStatement !== undefined ? lowerStmt(ctx, stmt.elseStatement) : []
     return [...condEvents, { kind: "if", branch, thenBody, elseBody }]
   }
+  if (ts.isForStatement(stmt)) {
+    const pre = [...(stmt.initializer !== undefined ? lowerExpr(ctx, stmt.initializer) : []), ...(stmt.condition !== undefined ? lowerExpr(ctx, stmt.condition) : [])]
+    const label = stmt.condition !== undefined ? compactText(sf, stmt.condition) : "for-loop"
+    return lowerLoop(ctx, stmt, pre, stmt.statement, stmt.condition ?? stmt, label, stmt.incrementor)
+  }
+  if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
+    const pre = lowerExpr(ctx, stmt.expression)
+    return lowerLoop(ctx, stmt, pre, stmt.statement, stmt, compactText(sf, stmt.expression))
+  }
+  if (ts.isWhileStatement(stmt)) {
+    const pre = lowerExpr(ctx, stmt.expression)
+    return lowerLoop(ctx, stmt, pre, stmt.statement, stmt.expression, compactText(sf, stmt.expression))
+  }
+  if (ts.isDoStatement(stmt)) {
+    // The body runs once unconditionally; later iterations reuse the bounded 2-iteration unrolling.
+    const first = [...lowerStmt(ctx, stmt.statement), ...lowerExpr(ctx, stmt.expression)]
+    return lowerLoop(ctx, stmt, first, stmt.statement, stmt.expression, compactText(sf, stmt.expression))
+  }
   if (ts.isSwitchStatement(stmt)) {
-    const exprEvents = scanExprEvents(ctx, stmt.expression)
+    const exprEvents = lowerExpr(ctx, stmt.expression)
     const cases: { branch: CfgBranchVar; body: CfgStmt[] }[] = []
     let defaultBody: CfgStmt[] = []
     for (const clause of stmt.caseBlock.clauses) {
@@ -190,21 +288,21 @@ const lowerStmt = (ctx: LowerCtx, stmt: TsStatement): CfgStmt[] => {
     return [{ kind: "try", tryBody, catchBranch, catchBody, finallyBody }]
   }
   if (ts.isReturnStatement(stmt)) {
-    const exprEvents = stmt.expression !== undefined ? scanExprEvents(ctx, stmt.expression) : []
+    const exprEvents = stmt.expression !== undefined ? lowerExpr(ctx, stmt.expression) : []
     return [...exprEvents, { kind: "return", line: lineOf(sf, stmt), label: "return" }]
   }
   if (ts.isThrowStatement(stmt)) {
-    const exprEvents = scanExprEvents(ctx, stmt.expression)
+    const exprEvents = lowerExpr(ctx, stmt.expression)
     return [...exprEvents, { kind: "throw", line: lineOf(sf, stmt), label: `throw ${compactText(sf, stmt.expression, 36)}` }]
   }
   if (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt)) return []
-  return scanExprEvents(ctx, stmt)
+  return lowerExpr(ctx, stmt)
 }
 
 /** Lower a TS block, statement, or expression body into a bounded symbolic CFG IR. */
 export const lowerBodyToCfg = (ts: TsModule, sf: TsSourceFile, body: TsNode, classifier: CfgClassifier, maxBranches = DEFAULT_MAX_BRANCHES): CfgLowering => {
-  const ctx: LowerCtx = { ts, sf, classifier, maxBranches, branches: [], overBudget: false }
-  const stmts = ts.isBlock(body) ? body.statements.flatMap((s) => lowerStmt(ctx, s)) : ts.isStatement(body) ? lowerStmt(ctx, body) : scanExprEvents(ctx, body)
+  const ctx: LowerCtx = { ts, sf, classifier, maxBranches, branches: [], loopDepth: 0, overBudget: false }
+  const stmts = ts.isBlock(body) ? body.statements.flatMap((s) => lowerStmt(ctx, s)) : ts.isStatement(body) ? lowerStmt(ctx, body) : lowerExpr(ctx, body)
   return { stmts, branches: ctx.branches, overBudget: ctx.overBudget }
 }
 

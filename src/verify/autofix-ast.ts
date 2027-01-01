@@ -1,256 +1,232 @@
-// Synchronous TypeScript AST helpers, edit validation, and syntax verification for Screenproof autofixes.
+// Source locations, bindings and text edits shared by the autofix rules.
 import { createRequire } from "node:module"
-import { parseSourceFile, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
+import type { ArrowFunction, CallExpression, Expression, FunctionExpression, Identifier, ImportDeclaration, Node, SourceFile, Symbol } from "typescript"
+import { parseSourceFile, type TsModule, type TsNode } from "./ast-utils"
+import type { DataflowProgram } from "./ts-dataflow"
+import { SYNTHETIC_LIB_PATH } from "./ts-dataflow/lib-source"
 
-export type { TsExpression, TsModule, TsNode, TsSourceFile }
+export type { TsExpression, TsModule, TsNode, TsSourceFile } from "./ast-utils"
 
 export interface TextEdit {
   readonly start: number
   readonly end: number
   readonly replacement: string
-  readonly code: string
-  readonly line: number
 }
 
 export interface FixContext {
   readonly ts: TsModule
-  readonly sf: TsSourceFile
-  readonly code: string
-  readonly file: string
+  readonly sf: SourceFile
+  readonly program: DataflowProgram
+  readonly allowedOrigins: readonly string[]
 }
 
-interface WithParseDiagnostics {
-  readonly parseDiagnostics?: readonly object[]
+export interface FindingSite {
+  readonly line: number
+  readonly column?: number
 }
 
 const req = createRequire(import.meta.url)
 let cachedTs: TsModule | null | undefined
 
-const resolveTsModule = (): TsModule | undefined => {
-  try {
-    const mod = req("typescript") as TsModule & { readonly default?: TsModule }
-    return mod.default ?? mod
-  } catch {
-    return undefined
-  }
-}
-
-/** Synchronously load the optional `typescript` peer dependency without failing at import time. */
+/** Load TypeScript without an eager dependency for users of the receipt formatter. */
 export const loadTypeScriptSync = (): TsModule | undefined => {
-  if (cachedTs !== undefined) return cachedTs ?? undefined
-  const resolved = resolveTsModule()
-  cachedTs = resolved ?? null
-  return resolved
-}
-
-/** Parse a file and return true when TypeScript reports any syntactic diagnostics. */
-export const hasSyntaxErrors = (ts: TsModule, fileName: string, code: string): boolean => {
-  const sf = parseSourceFile(ts, fileName, code)
-  const withDiags = sf as TsSourceFile & WithParseDiagnostics
-  return (withDiags.parseDiagnostics?.length ?? 0) > 0
-}
-
-/** Return the 1-indexed line number for a character offset. */
-export const lineAtOffset = (sf: TsSourceFile, offset: number): number => sf.getLineAndCharacterOfPosition(offset).line + 1
-
-/** Return the 1-indexed start and end line numbers for an AST node. */
-export const nodeLineSpan = (sf: TsSourceFile, node: TsNode): readonly [number, number] => {
-  const start = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
-  const end = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1
-  return [start, end]
-}
-
-/** Return true when `line` falls inside the node's 1-indexed line span. */
-export const nodeCoversLine = (sf: TsSourceFile, node: TsNode, line: number): boolean => {
-  const [start, end] = nodeLineSpan(sf, node)
-  return line >= start && line <= end
-}
-
-/** Return the character offset of the start of the line containing `pos`. */
-export const lineStartOf = (code: string, pos: number): number => {
-  const idx = code.lastIndexOf("\n", Math.max(0, pos - 1))
-  return idx + 1
-}
-
-/** Return the character offset of the end of the line containing `pos` (excluding line break). */
-export const lineEndOf = (code: string, pos: number): number => {
-  const idx = code.indexOf("\n", pos)
-  const rawEnd = idx === -1 ? code.length : idx
-  return rawEnd > 0 && code[rawEnd - 1] === "\r" ? rawEnd - 1 : rawEnd
-}
-
-/** Return leading spaces/tabs of the line containing `pos`. */
-export const indentAt = (code: string, pos: number): string => {
-  const start = lineStartOf(code, pos)
-  const match = /^[ \t]*/.exec(code.slice(start))
-  return match?.[0] ?? ""
-}
-
-const overlapsPrev = (prev: TextEdit | undefined, edit: TextEdit, cursor: number): boolean => {
-  if (edit.start < cursor) return true
-  if (prev === undefined) return false
-  return prev.start === edit.start && prev.end === edit.end
-}
-
-/** Sort edits ascending and discard any overlapping or duplicate edit after the first kept edit. */
-export const dedupeNonOverlappingEdits = (edits: readonly TextEdit[]): TextEdit[] => {
-  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end)
-  const kept: TextEdit[] = []
-  let cursor = -1
-  for (const edit of sorted) {
-    if (overlapsPrev(kept[kept.length - 1], edit, cursor)) continue
-    kept.push(edit)
-    cursor = Math.max(edit.end, edit.start)
-  }
-  return kept
-}
-
-/** Apply non-overlapping text edits in reverse order. */
-export const applyTextEdits = (code: string, edits: readonly TextEdit[]): string => {
-  const ordered = dedupeNonOverlappingEdits(edits).sort((a, b) => b.start - a.start || b.end - a.end)
-  let out = code
-  for (const edit of ordered) {
-    out = `${out.slice(0, edit.start)}${edit.replacement}${out.slice(edit.end)}`
-  }
-  return out
-}
-
-/** Extract the affected line slice before and after a single edit. */
-export const editLinePreview = (code: string, edit: TextEdit): { readonly before: string; readonly after: string } => {
-  const start = lineStartOf(code, edit.start)
-  const end = lineEndOf(code, edit.end)
-  const before = code.slice(start, end)
-  const after = `${code.slice(start, edit.start)}${edit.replacement}${code.slice(edit.end, end)}`
-  return { before, after }
-}
-
-/** Return string text if `expr` (after unwrapping) is a string literal or no-substitution template literal. */
-export const getStaticStringText = (ts: TsModule, expr: TsExpression | undefined): string | undefined => {
-  if (expr === undefined) return undefined
-  const inner = unwrapExpr(ts, expr)
-  return ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner) ? inner.text : undefined
-}
-
-/** Return quote character used by a literal expression, defaulting to double quotes. */
-export const literalQuote = (raw: string): '"' | "'" => (raw.startsWith("'") ? "'" : '"')
-
-/** Return true when `node` contains a call to `.preventDefault()`. */
-export const containsPreventDefaultCall = (ts: TsModule, root: TsNode): boolean => {
-  let found = false
-  const visit = (node: TsNode): void => {
-    if (found) return
-    if (isPreventDefaultCall(ts, node)) {
-      found = true
-      return
+  if (cachedTs === undefined) {
+    try {
+      const mod = req("typescript") as TsModule & { readonly default?: TsModule }
+      cachedTs = mod.default ?? mod
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error
+      cachedTs = null
     }
-    ts.forEachChild(node, visit)
   }
-  visit(root)
-  return found
+  return cachedTs ?? undefined
 }
 
-const isPreventDefaultCall = (ts: TsModule, node: TsNode): boolean =>
-  ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "preventDefault"
+export const hasParseErrors = (sf: SourceFile): boolean => ((sf as SourceFile & { readonly parseDiagnostics?: readonly object[] }).parseDiagnostics?.length ?? 0) > 0
 
-/** Find the body of a local variable arrow/function declaration or function declaration by name. */
-export const findLocalFunctionBody = (ctx: FixContext, name: string): TsNode | undefined => {
-  let found: TsNode | undefined
-  const visit = (node: TsNode): void => {
-    if (found !== undefined) return
-    const body = matchLocalFnBody(ctx.ts, node, name)
-    if (body !== undefined) {
-      found = body
-      return
-    }
+export const hasSyntaxErrors = (ts: TsModule, file: string, text: string): boolean => hasParseErrors(parseSourceFile(ts, file, text))
+
+export const collectNodes = <T extends Node>(ctx: FixContext, root: Node, matches: (node: Node) => node is T): T[] => {
+  const nodes: T[] = []
+  const visit = (node: Node): void => {
+    if (matches(node)) nodes.push(node)
     ctx.ts.forEachChild(node, visit)
   }
-  visit(ctx.sf)
-  return found
-}
-
-const matchVarFnBody = (ts: TsModule, node: TsNode, name: string): TsNode | undefined => {
-  if (!ts.isVariableDeclaration(node) || !ts.isIdentifier(node.name)) return undefined
-  return node.name.text === name ? fnInitBody(ts, node.initializer) : undefined
-}
-
-const matchLocalFnBody = (ts: TsModule, node: TsNode, name: string): TsNode | undefined => {
-  if (ts.isFunctionDeclaration(node)) return node.name?.text === name ? node.body : undefined
-  return matchVarFnBody(ts, node, name)
-}
-
-const fnInitBody = (ts: TsModule, init: TsExpression | undefined): TsNode | undefined => {
-  if (init === undefined) return undefined
-  const inner = unwrapExpr(ts, init)
-  return ts.isArrowFunction(inner) || ts.isFunctionExpression(inner) ? inner.body : undefined
-}
-
-/** Walk up parent pointers to find the nearest matching ancestor node. */
-export const findAncestor = <T extends TsNode>(node: TsNode, predicate: (cur: TsNode) => cur is T): T | undefined => {
-  let cur: TsNode | undefined = node
-  while (cur !== undefined) {
-    if (predicate(cur)) return cur
-    cur = cur.parent
-  }
-  return undefined
-}
-
-/** Find all AST nodes matching `predicate` in source order. */
-export const collectNodes = <T extends TsNode>(ts: TsModule, root: TsNode, predicate: (node: TsNode) => node is T): T[] => {
-  const out: T[] = []
-  const visit = (node: TsNode): void => {
-    if (predicate(node)) out.push(node)
-    ts.forEachChild(node, visit)
-  }
   visit(root)
-  return out
+  return nodes
 }
 
-/** Find the innermost node matching `predicate` whose span covers `line`. */
-export const findInnermostAtLine = <T extends TsNode>(ctx: FixContext, line: number, predicate: (node: TsNode) => node is T): T | undefined => {
-  const matches = collectNodes(ctx.ts, ctx.sf, predicate).filter((n) => nodeCoversLine(ctx.sf, n, line))
-  matches.sort((a, b) => a.getEnd() - a.getStart(ctx.sf) - (b.getEnd() - b.getStart(ctx.sf)))
-  return matches[0]
+/** Match a diagnostic against the start of the node the detector reports. */
+export const atSite = (ctx: FixContext, node: Node, site: FindingSite): boolean => {
+  const start = ctx.sf.getLineAndCharacterOfPosition(node.getStart(ctx.sf))
+  return start.line + 1 === site.line && (site.column === undefined || start.character + 1 === site.column)
 }
 
-const isBlockChildStmt = (ts: TsModule, cur: TsNode, parent: TsNode | undefined): boolean => parent !== undefined && ts.isBlock(parent) && ts.isStatement(cur)
+export const only = <T>(values: readonly T[]): T | undefined => (values.length === 1 ? values[0] : undefined)
 
-/** Find a statement directly inside a Block enclosing `node`. */
-export const findEnclosingBlockStmt = (ts: TsModule, node: TsNode): import("typescript").Statement | undefined => {
-  let cur: TsNode | undefined = node
-  while (cur !== undefined) {
-    const parent: TsNode | undefined = cur.parent
-    if (isBlockChildStmt(ts, cur, parent)) return cur as import("typescript").Statement
-    cur = parent
+export const uniqueAtSite = <T extends Node>(ctx: FixContext, site: FindingSite, matches: (node: Node) => node is T): T | undefined =>
+  only(collectNodes(ctx, ctx.sf, matches).filter((node) => atSite(ctx, node, site)))
+
+export const insert = (at: number, replacement: string): TextEdit => ({ start: at, end: at, replacement })
+
+export const replaceNode = (ctx: FixContext, node: Node, replacement: string): TextEdit => ({
+  start: node.getStart(ctx.sf),
+  end: node.end,
+  replacement,
+})
+
+export const applyTextEdits = (source: string, edits: readonly TextEdit[]): string => {
+  const ordered = [...edits].sort((a, b) => a.start - b.start || a.end - b.end)
+  let cursor = 0
+  const pieces: string[] = []
+  for (const edit of ordered) {
+    pieces.push(source.slice(cursor, edit.start), edit.replacement)
+    cursor = edit.end
   }
-  return undefined
+  pieces.push(source.slice(cursor))
+  return pieces.join("")
 }
 
-/** Return true when `node` is a function-like node introducing a new scope. */
-export const isFunctionLikeNode = (ts: TsModule, node: TsNode): boolean =>
-  ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)
+/** Comments in source trivia intersecting a range that would be removed by a rewrite. */
+export const hasCommentsBetween = (ctx: FixContext, start: number, end: number): boolean => {
+  const scanner = ctx.ts.createScanner(ctx.ts.ScriptTarget.ES2024, false, ctx.ts.LanguageVariant.Standard, ctx.sf.text, undefined, start, end - start)
+  for (let token = scanner.scan(); token !== ctx.ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+    if (token === ctx.ts.SyntaxKind.SingleLineCommentTrivia || token === ctx.ts.SyntaxKind.MultiLineCommentTrivia) return true
+  }
+  return false
+}
 
-/** Return true when `name` is declared or used as an identifier inside `root`. */
-export const hasIdentifierNamed = (ts: TsModule, root: TsNode, name: string): boolean => {
-  let found = false
-  const visit = (node: TsNode): void => {
-    if (found) return
-    if (ts.isIdentifier(node) && node.text === name) {
-      found = true
-      return
+export const isBinding = (ctx: FixContext, name: Identifier, symbol: Symbol): boolean => {
+  if (ctx.ts.isShorthandPropertyAssignment(name.parent) && name.parent.name === name) {
+    return ctx.program.checker.getShorthandAssignmentValueSymbol(name.parent) === symbol
+  }
+  return ctx.program.checker.getSymbolAtLocation(name) === symbol
+}
+
+const isGlobalSymbol = (symbol: Symbol | undefined): boolean =>
+  symbol === undefined || (symbol.declarations?.every((decl) => decl.getSourceFile().fileName === SYNTHETIC_LIB_PATH) ?? false)
+
+export const isGlobalIdentifier = (ctx: FixContext, node: TsNode, name: string): boolean =>
+  ctx.ts.isIdentifier(node) && node.text === name && isGlobalSymbol(ctx.program.checker.getSymbolAtLocation(node)) && !hasMemberWrite(ctx, name)
+
+export const globalNameIsAvailable = (ctx: FixContext, node: Node, name: string): boolean =>
+  isGlobalSymbol(ctx.program.checker.resolveName(name, node, ctx.ts.SymbolFlags.Value, false))
+
+const isWriteTarget = (ctx: FixContext, expr: Expression): boolean => {
+  const { ts } = ctx
+  const parent = expr.parent
+  if (ts.isBinaryExpression(parent) && parent.left === expr) {
+    const kind = parent.operatorToken.kind
+    return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
+  }
+  if (ts.isDeleteExpression(parent)) return true
+  if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === expr) return true
+  if (ts.isArrayLiteralExpression(parent) || ts.isParenthesizedExpression(parent) || ts.isSpreadElement(parent)) return isWriteTarget(ctx, parent)
+  if ((ts.isPropertyAssignment(parent) && parent.initializer === expr) || (ts.isShorthandPropertyAssignment(parent) && parent.name === expr) || ts.isSpreadAssignment(parent)) {
+    return ts.isObjectLiteralExpression(parent.parent) && isWriteTarget(ctx, parent.parent)
+  }
+  return (
+    (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+    (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken)
+  )
+}
+
+const writesTo = new WeakMap<SourceFile, Set<string>>()
+
+/** Reject a native member assumption when a visible write replaces an API of that name. */
+export const hasMemberWrite = (ctx: FixContext, member: string): boolean => {
+  let names = writesTo.get(ctx.sf)
+  if (names === undefined) {
+    const { ts } = ctx
+    const accesses = collectNodes(
+      ctx,
+      ctx.sf,
+      (node): node is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression =>
+        ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+    )
+    names = new Set<string>()
+    for (const node of accesses) {
+      if (!isWriteTarget(ctx, node)) continue
+      if (ts.isPropertyAccessExpression(node)) names.add(node.name.text)
+      else if (ts.isStringLiteralLike(node.argumentExpression)) names.add(node.argumentExpression.text)
     }
-    ts.forEachChild(node, visit)
+    writesTo.set(ctx.sf, names)
   }
-  visit(root)
-  return found
+  return names.has(member)
 }
 
-/** Return true when a React `useEffect` call wraps the given call expression. */
-export const isUseEffectCall = (ts: TsModule, node: TsNode): node is import("typescript").CallExpression => {
-  if (!ts.isCallExpression(node)) return false
-  const expr = node.expression
-  if (ts.isIdentifier(expr)) return expr.text === "useEffect"
-  return ts.isPropertyAccessExpression(expr) && expr.name.text === "useEffect"
+export const isUnassignedBinding = (ctx: FixContext, symbol: Symbol): boolean =>
+  collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier).every((id) => !isBinding(ctx, id, symbol) || !isWriteTarget(ctx, id))
+
+const enclosingImport = (ctx: FixContext, node: Node): ImportDeclaration | undefined => {
+  let cur: Node | undefined = node
+  while (cur && !ctx.ts.isImportDeclaration(cur)) cur = cur.parent
+  return cur
 }
 
-/** Re-export `unwrapExpr` for convenience inside autofix rule modules. */
-export { unwrapExpr }
+const isReactImport = (ctx: FixContext, declaration: Node): boolean => {
+  const statement = enclosingImport(ctx, declaration)
+  return statement !== undefined && ctx.ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text === "react" && statement.importClause?.isTypeOnly !== true
+}
+
+/** Recognize named imports, their aliases, and default or namespace React imports. */
+export const isReactCall = (ctx: FixContext, call: CallExpression, hook: string): boolean => {
+  if (call.questionDotToken !== undefined) return false
+  const { ts } = ctx
+  const callee = call.expression
+  if (ts.isIdentifier(callee)) {
+    const declaration = ctx.program.checker.getSymbolAtLocation(callee)?.declarations?.[0]
+    return (
+      declaration !== undefined &&
+      ts.isImportSpecifier(declaration) &&
+      !declaration.isTypeOnly &&
+      (declaration.propertyName ?? declaration.name).text === hook &&
+      isReactImport(ctx, declaration)
+    )
+  }
+  if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken !== undefined || callee.name.text !== hook || !ts.isIdentifier(callee.expression)) return false
+  const declaration = ctx.program.checker.getSymbolAtLocation(callee.expression)?.declarations?.[0]
+  return declaration !== undefined && (ts.isImportClause(declaration) || ts.isNamespaceImport(declaration)) && isReactImport(ctx, declaration) && !hasMemberWrite(ctx, hook)
+}
+
+export const isInlineFunction = (ts: TsModule, node: Node | undefined): node is ArrowFunction | FunctionExpression =>
+  node !== undefined && (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
+
+export const isSynchronousCallback = (ts: TsModule, callback: ArrowFunction | FunctionExpression): boolean =>
+  !callback.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword) && (!ts.isFunctionExpression(callback) || callback.asteriskToken === undefined)
+
+export const freshName = (ctx: FixContext, stem: string): string => {
+  const used = new Set(collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier).map((name) => name.text))
+  let name = stem
+  for (let suffix = 2; used.has(name); suffix++) name = `${stem}${suffix}`
+  return name
+}
+
+const horizontalPrefix = (text: string): string => /^[ \t]*/.exec(text)?.[0] ?? ""
+
+/** Match the nearest existing line ending when adding a line. */
+export const newlineNear = (ctx: FixContext, offset: number): string => {
+  const line = ctx.sf.getLineAndCharacterOfPosition(offset).line
+  const starts = ctx.sf.getLineStarts()
+  const next = (starts[line + 1] ?? starts[line] ?? 0) - 1
+  if (next < 0) return "\n"
+  const char = ctx.sf.text[next]!
+  return char === "\n" && ctx.sf.text[next - 1] === "\r" ? "\r\n" : char
+}
+
+/** Insert a final statement without replacing the block's comments, spacing, or line endings. */
+export const appendStatement = (ctx: FixContext, block: import("typescript").Block, statement: string): TextEdit => {
+  const text = ctx.sf.text
+  const close = block.end - 1
+  const line = ctx.sf.getLineAndCharacterOfPosition(close).line
+  const lineStart = ctx.sf.getLineStarts()[line]!
+  const beforeClose = text.slice(lineStart, close)
+  const lastStmt = block.statements.at(-1)
+  if (lastStmt !== undefined && beforeClose.trim() === "") {
+    const lastStart = ctx.sf.getLineAndCharacterOfPosition(lastStmt.getStart(ctx.sf)).line
+    const statementIndent = horizontalPrefix(text.slice(ctx.sf.getLineStarts()[lastStart]))
+    return insert(lineStart, `${statementIndent}${statement}${newlineNear(ctx, close)}`)
+  }
+  const separator = lastStmt !== undefined && text[lastStmt.end - 1] !== ";" ? ";" : ""
+  return insert(close, `${separator} ${statement} `)
+}

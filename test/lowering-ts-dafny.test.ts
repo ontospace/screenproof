@@ -16,7 +16,11 @@ describe("L4 ts-dafny full lowering — Arrays", () => {
     expect(ok.verifiedCount).toBe(1)
     const bad = await verify(`//@ ensures \\result == 0\nexport function sumBad(xs: number[]): number { return xs.reduce((acc, x) => acc + x, 0) }`, "arr_reduce_bad")
     expect(bad.status).toBe("sat")
-  })
+    expect(ok.verifiedFunctions).toEqual(["sumLit"])
+    expect(ok.receipt?.engine).toBe("bayleaf")
+    expect(ok.dfySource).toContain("SpFpAdd")
+    expect(bad.counterexamples[0]).toMatchObject({ functionName: "sumBad", replayed: true })
+  }, 32_000)
 
   it("verifies and refutes find returning Option<T>", async () => {
     if (!HAS_BAYLEAF) return
@@ -41,13 +45,21 @@ describe("L4 ts-dafny full lowering — Arrays", () => {
 
   it("verifies and refutes includes and indexOf (including fromIndex)", async () => {
     if (!HAS_BAYLEAF) return
-    const ok = await verify(`//@ ensures \\result == (xs.indexOf(x) >= 0)\nexport function hasViaIdx(xs: number[], x: number): boolean { return xs.includes(x) }`, "arr_inc_idx_ok")
+    const search = `//@ ensures \\result == (xs.indexOf(x) >= 0)\nexport function hasViaIdx(xs: number[], x: number): boolean { return xs.includes(x) }`
+    const nan = await verify(search, "arr_inc_idx_nan")
+    expect(nan.status).toBe("sat")
+    expect(nan.counterexamples[0]).toMatchObject({ functionName: "hasViaIdx", replayed: true, bindings: expect.stringContaining("x = NaN, result = true") })
+    expect([NaN].includes(NaN)).toBe(true)
+    expect([NaN].indexOf(NaN)).toBe(-1)
+    const ok = await verify("//@ requires !Number.isNaN(x)\n" + search, "arr_inc_idx_ok")
     expect(ok.status).toBe("verified")
+    expect(ok.receipt?.engine).toBe("bayleaf")
     const okFrom = await verify(
       `//@ ensures \\result == -1 || (0 <= \\result && \\result < xs.length)\nexport function idxFrom(xs: number[], x: number, from: number): number { return xs.indexOf(x, from) }`,
       "arr_idx_from_ok"
     )
     expect(okFrom.status).toBe("verified")
+    expect(okFrom.dfySource).toContain("SpUtf16OrderTrunc(from)")
     const bad = await verify(`//@ ensures \\result >= 0\nexport function idxBad(xs: number[], x: number): number { return xs.indexOf(x) }`, "arr_idx_bad")
     expect(bad.status).toBe("sat")
   })
@@ -75,10 +87,11 @@ describe("L4 ts-dafny full lowering — Arrays", () => {
 
   it("verifies pure toReversed, copy.reverse, unaliased reverse stmt, and rejects aliased reverse", async () => {
     if (!HAS_BAYLEAF) return
-    const pureOk = await verify(
-      `//@ ensures \\result.length == xs.length\n//@ ensures forall(i: nat, i < xs.length ==> \\result[i] == xs[xs.length - 1 - i])\nexport function revPure(xs: number[]): number[] { return xs.toReversed() }`,
-      "arr_rev_pure_ok"
-    )
+    const reverse = `//@ ensures \\result.length == xs.length\n//@ ensures forall(i: nat, i < xs.length ==> \\result[i] == xs[xs.length - 1 - i])\nexport function revPure(xs: number[]): number[] { return xs.toReversed() }`
+    const nan = await verify(reverse, "arr_rev_pure_nan")
+    expect(nan.status).toBe("sat")
+    expect(nan.counterexamples[0]).toMatchObject({ functionName: "revPure", replayed: true, bindings: expect.stringContaining("NaN") })
+    const pureOk = await verify(reverse.replace("\\result[i] == xs[xs.length - 1 - i]", "Object.is(\\result[i], xs[xs.length - 1 - i])"), "arr_rev_pure_ok")
     expect(pureOk.status).toBe("verified")
     expect(
       (await verify(`//@ ensures \\result.length == xs.length\nexport function revCopy(xs: number[]): number[] { return xs.slice().reverse() }`, "arr_rev_copy_ok")).status
@@ -97,12 +110,19 @@ describe("L4 ts-dafny full lowering — Arrays", () => {
 
   it("verifies and refutes flatMap and join", async () => {
     if (!HAS_BAYLEAF) return
+    const flat = `//@ ensures \\result == [1, 2, 2, 4]\nexport function dup(): number[] { const xs: number[] = [1, 2]; return xs.flatMap((x) => [x, x * 2]) }`
+    const identity = await verify(flat, "arr_flatmap_identity")
+    expect(identity.status).toBe("sat")
+    expect(identity.counterexamples[0]).toMatchObject({ functionName: "dup", replayed: true, bindings: "result = [1, 2, 2, 4]" })
+    expect([1, 2].flatMap((x) => [x, x * 2])).not.toBe([1, 2, 2, 4])
     const fmOk = await verify(
-      `//@ ensures \\result == [1, 2, 2, 4]\nexport function dup(): number[] { const xs: number[] = [1, 2]; return xs.flatMap((x) => [x, x * 2]) }`,
+      flat.replace("\\result == [1, 2, 2, 4]", "\\result.length == 4 && \\result[0] == 1 && \\result[1] == 2 && \\result[2] == 2 && \\result[3] == 4"),
       "arr_flatmap_ok"
     )
     expect(fmOk.status).toBe("verified")
     expect(fmOk.verifiedCount).toBe(1)
+    expect(fmOk.verifiedFunctions).toEqual(["dup"])
+    expect(fmOk.receipt?.engine).toBe("bayleaf")
     expect(
       (await verify(`//@ ensures \\result.length == 0\nexport function dupBad(): number[] { const xs: number[] = [1, 2]; return xs.flatMap((x) => [x, x]) }`, "arr_flatmap_bad"))
         .status
@@ -130,17 +150,19 @@ describe("L4 ts-dafny full lowering — Strings", () => {
     expect((await verify(`//@ ensures \\result.length <= 1\nexport function firstChar(s: string, i: number): string { return s.charAt(i) }`, "str_charat_ok")).status).toBe(
       "verified"
     )
-    expect(
-      (
-        await verify(
-          `//@ requires Number.isSafeInteger(n) && n >= 0 && n <= 100\n//@ ensures \\result.length == s.length * n\nexport function rep(s: string, n: number): string { return s.repeat(n) }`,
-          "str_repeat_ok"
-        )
-      ).status
-    ).toBe("verified")
-    expect((await verify(`//@ ensures \\result.length >= 0\nexport function repNeg(s: string, n: number): string { return s.repeat(n) }`, "str_repeat_neg")).status).not.toBe(
-      "verified"
-    )
+    const repeat = `//@ requires Number.isSafeInteger(n) && n >= 0 && n <= 100\n//@ ensures \\result.length == s.length * n\nexport function rep(s: string, n: number): string { return s.repeat(n) }`
+    const oversized = await verify(repeat, "str_repeat_oversized")
+    expect(oversized.status).toBe("unknown")
+    expect(oversized.receipt).toBeUndefined()
+    // floor((2^53 - 1) / 100) keeps every result in the ECMAScript string domain.
+    const safe = await verify("//@ requires s.length <= 90071992547409\n" + repeat, "str_repeat_ok")
+    expect(safe.status).toBe("verified")
+    expect(safe.dfySource).toContain("|s| * n <= 9007199254740991")
+    const negative = await verify(`//@ ensures \\result.length >= 0\nexport function repNeg(s: string, n: number): string { return s.repeat(n) }`, "str_repeat_neg")
+    expect(negative.status).toBe("sat")
+    expect(negative.findings[0]?.message).toContain("RangeError")
+    expect(() => "a".repeat(-1)).toThrow(RangeError)
+    expect(() => "ab".repeat(Number.MAX_SAFE_INTEGER)).toThrow(RangeError)
     expect(
       (await verify(`//@ ensures \\result.length == 5\nexport function pad(s: string): string { return s.length >= 5 ? s.slice(0, 5) : s.padStart(5, "0") }`, "str_pad_ok")).status
     ).toBe("verified")
@@ -164,7 +186,12 @@ describe("L4 ts-dafny full lowering — Math & Numeric", () => {
   it("verifies and refutes Math.sign, Math.pow, and ** operator", async () => {
     if (!HAS_BAYLEAF) return
     expect(
-      (await verify(`//@ ensures \\result == -1 || \\result == 0 || \\result == 1\nexport function sgn(x: number): number { return Math.sign(x) }`, "math_sign_ok")).status
+      (
+        await verify(
+          `//@ requires !Number.isNaN(x)\n//@ ensures \\result == -1 || \\result == 0 || \\result == 1\nexport function sgn(x: number): number { return Math.sign(x) }`,
+          "math_sign_ok"
+        )
+      ).status
     ).toBe("verified")
     expect((await verify(`//@ ensures \\result >= 0\nexport function sgnBad(x: number): number { return Math.sign(x) }`, "math_sign_bad")).status).toBe("sat")
     expect((await verify(`//@ ensures \\result == 8\nexport function cubeTwo(): number { return Math.pow(2, 3) }`, "math_pow_ok")).status).toBe("verified")
@@ -176,15 +203,29 @@ describe("L4 ts-dafny full lowering — Math & Numeric", () => {
         )
       ).status
     ).toBe("verified")
-    expect((await verify(`//@ ensures \\result == x * x\nexport function sqUnbounded(x: number): number { return x ** 2 }`, "math_star_unbounded")).status).toBe("unknown")
+    const unbounded = await verify(`//@ ensures \\result == x * x\nexport function sqUnbounded(x: number): number { return x ** 2 }`, "math_star_unbounded")
+    expect(unbounded.status).toBe("sat")
+    expect(unbounded.counterexamples[0]).toMatchObject({ functionName: "sqUnbounded", replayed: true, bindings: "x = NaN, result = NaN" })
     expect((await verify(`//@ ensures \\result == 0\nexport function sqBad(x: number): number { return x ** 2 }`, "math_star_bad")).status).toBe("sat")
   })
 
   it("verifies and refutes Number.isInteger, Number.isFinite, Number.isSafeInteger", async () => {
     if (!HAS_BAYLEAF) return
     expect(
-      (await verify(`//@ requires x >= 0 && x <= 100\n//@ ensures \\result == true\nexport function safeOk(x: number): boolean { return Number.isSafeInteger(x) }`, "num_safe_ok"))
-        .status
+      (
+        await verify(
+          `//@ requires x >= 0 && x <= 100\n//@ ensures \\result == true\nexport function safeRangeOnly(x: number): boolean { return Number.isSafeInteger(x) }`,
+          "num_safe_range_only"
+        )
+      ).status
+    ).toBe("sat")
+    expect(
+      (
+        await verify(
+          `//@ requires Number.isSafeInteger(x) && x >= 0 && x <= 100\n//@ ensures \\result == true\nexport function safeOk(x: number): boolean { return Number.isSafeInteger(x) }`,
+          "num_safe_ok"
+        )
+      ).status
     ).toBe("verified")
     expect(
       (
@@ -193,7 +234,7 @@ describe("L4 ts-dafny full lowering — Math & Numeric", () => {
           "num_checks_ok"
         )
       ).status
-    ).toBe("unknown")
+    ).toBe("sat")
     expect((await verify(`//@ ensures \\result == true\nexport function safeBad(x: number): boolean { return Number.isSafeInteger(x) }`, "num_safe_bad")).status).toBe("sat")
   })
 })
@@ -230,14 +271,13 @@ describe("L4 ts-dafny full lowering — Maps, Sets, Records, Option, Control, En
 
   it("verifies object spread, ?? and ?. on Option<T>", async () => {
     if (!HAS_BAYLEAF) return
-    expect(
-      (
-        await verify(
-          `interface Point { x: number; y: number }\n//@ ensures \\result.x == nx && \\result.y == p.y\nexport function withX(p: Point, nx: number): Point { return { ...p, x: nx } }`,
-          "rec_spread_ok"
-        )
-      ).status
-    ).toBe("verified")
+    const source = `interface Point { x: number; y: number }\n//@ ensures \\result.x == nx && \\result.y == p.y\nexport function withX(p: Point, nx: number): Point { return { ...p, x: nx } }`
+    const nan = await verify(source, "rec_spread_nan")
+    expect(nan.status).toBe("sat")
+    expect(nan.counterexamples[0]).toMatchObject({ functionName: "withX", replayed: true, bindings: expect.stringContaining("NaN") })
+    const valid = await verify(source.replace("\\result.x == nx && \\result.y == p.y", "Object.is(\\result.x, nx) && Object.is(\\result.y, p.y)"), "rec_spread_ok")
+    expect(valid.status).toBe("verified")
+    expect(valid.verifiedFunctions).toEqual(["withX"])
     expect(
       (
         await verify(
@@ -304,14 +344,13 @@ describe("L4 ts-dafny full lowering — Type Narrowing & Utility Types", () => {
 
   it("verifies discriminated union narrowing and construction", async () => {
     if (!HAS_BAYLEAF) return
-    expect(
-      (
-        await verify(
-          `type Msg = { kind: "inc"; n: number } | { kind: "reset" }\n//@ ensures \\result == 0 || (msg.kind == "inc" && \\result == msg.n)\nexport function evalMsg(msg: Msg): number { if (msg.kind === "inc") return msg.n; return 0 }`,
-          "du_narrow_ok"
-        )
-      ).status
-    ).toBe("verified")
+    const source = `type Msg = { kind: "inc"; n: number } | { kind: "reset" }\n//@ ensures \\result == 0 || (msg.kind == "inc" && \\result == msg.n)\nexport function evalMsg(msg: Msg): number { if (msg.kind === "inc") return msg.n; return 0 }`
+    const nan = await verify(source, "du_narrow_nan")
+    expect(nan.status).toBe("sat")
+    expect(nan.counterexamples[0]).toMatchObject({ functionName: "evalMsg", replayed: true, bindings: expect.stringContaining("NaN") })
+    const valid = await verify(source.replace("\\result == msg.n", "Object.is(\\result, msg.n)"), "du_narrow_ok")
+    expect(valid.status).toBe("verified")
+    expect(valid.verifiedFunctions).toEqual(["evalMsg"])
     expect(
       (
         await verify(
@@ -343,7 +382,7 @@ describe("L4 ts-dafny full lowering — Type Narrowing & Utility Types", () => {
     expect(
       (
         await verify(
-          `interface Cfg { host?: string; port: number }\n//@ ensures \\result >= 0\nexport function getPort(r: Readonly<Required<Cfg>>, p: Partial<Cfg>, m: Record<string, number>): number { const sum = r.port + (m.get("port") ?? 0) + (p.port ?? 0); return sum >= 0 ? sum : 0 }`,
+          `interface Cfg { host?: string; port: number }\n//@ ensures \\result >= 0\nexport function getPort(r: Readonly<Required<Cfg>>, p: Partial<Cfg>, m: Map<string, number>): number { const sum = r.port + (m.get("port") ?? 0) + (p.port ?? 0); return sum >= 0 ? sum : 0 }`,
           "util_types_ok"
         )
       ).status

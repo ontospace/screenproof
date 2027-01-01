@@ -70,7 +70,18 @@ const collectEmittedDeepCodes = (): Map<string, string> => {
           if (ts.isStringLiteral(n.initializer.whenFalse)) add(n.initializer.whenFalse.text)
         }
       }
-      if (ts.isStringLiteral(n) && suite === "react-tree" && knownPrefixes.some((p) => n.text.startsWith(p))) add(n.text)
+      if (ts.isStringLiteral(n) && suite === "react-tree" && knownPrefixes.some((p) => n.text.startsWith(p))) {
+        // Import resolver comparisons refer to module specifiers, not diagnostic codes.
+        const p = n.parent
+        const resolver = ts.isBinaryExpression(p) && p.left.getText(sf) === "module"
+        const imports =
+          ts.isArrayLiteralExpression(p) &&
+          ts.isPropertyAccessExpression(p.parent) &&
+          p.parent.name.text === "includes" &&
+          ts.isCallExpression(p.parent.parent) &&
+          p.parent.parent.arguments.some((arg) => ts.isPropertyAccessExpression(arg) && arg.expression.getText(sf).endsWith(".moduleSpecifier"))
+        if (!resolver && !imports) add(n.text)
+      }
       if (ts.isStringLiteral(n) && suite === "systems" && n.text.startsWith("resource-leak-")) add(n.text)
       ts.forEachChild(n, visit)
     }

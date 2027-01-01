@@ -1,4 +1,6 @@
-// Built-in framework plugin registry barrel registering all 12 frontend, server, and data-layer plugins.
+import { nodeFrameworkPlugin } from "./node/plugin"
+// Built-in framework plugin registry barrel registering frontend, server, platform, and data-layer plugins.
+import { webFrameworkPlugin } from "./web/plugin"
 import { angularFrameworkPlugin } from "./angular/plugin"
 import { dbFrameworkPlugin } from "./db/plugin"
 import { effectFrameworkPlugin } from "./effect/plugin"
@@ -8,7 +10,7 @@ import { httpFrameworkPlugin } from "./http/plugin"
 import { nextjsFrameworkPlugin } from "./nextjs/plugin"
 import { prismaFrameworkPlugin } from "./prisma/plugin"
 import { reactFrameworkPlugin } from "./react/plugin"
-import { registerFrameworkPlugin } from "./registry"
+import { installFramework } from "./registry"
 import { solidFrameworkPlugin } from "./solid/plugin"
 import { svelteFrameworkPlugin } from "./svelte/plugin"
 import type { FrameworkPlugin } from "./types"
@@ -27,11 +29,16 @@ export const BUILTIN_FRAMEWORK_PLUGINS: readonly FrameworkPlugin[] = [
   httpFrameworkPlugin,
   dbFrameworkPlugin,
   prismaFrameworkPlugin,
+  webFrameworkPlugin,
+  nodeFrameworkPlugin,
 ]
 
-for (const plugin of BUILTIN_FRAMEWORK_PLUGINS) registerFrameworkPlugin(plugin)
+for (const plugin of BUILTIN_FRAMEWORK_PLUGINS) installFramework(plugin)
 
+export { defineSourceFramework, type SourceGroup, type SourceFrameworkDefinition } from "./source"
 export {
+  webFrameworkPlugin,
+  nodeFrameworkPlugin,
   angularFrameworkPlugin,
   dbFrameworkPlugin,
   effectFrameworkPlugin,

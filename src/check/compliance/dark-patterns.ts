@@ -1,8 +1,9 @@
 // P20 anti-dark-pattern consent/cancel FSM symmetry, prominence parity, pre-consent silence, and drip-pricing checks.
 import type { RuleDiagnostic } from "../../kernel/types"
 import type { TrustBoundaryItem } from "../../receipt"
-import { emitLayoutDafny, emitLayoutSmt2, lConst, lScale, linearConstraint } from "../layout/constraints"
-import type { LinearConstraint, LinearSpec } from "../layout/constraints"
+import { checkProminence, checkPricing } from "./geometry"
+import type { LinearSpec } from "../layout/constraints"
+import { modelIssue } from "../layout/proof-result"
 
 /** Explicit trust-boundary disclosure required for every P20 compliance report. */
 export const P20_COPYWRITING_TRUST_BOUNDARY: TrustBoundaryItem = {
@@ -102,6 +103,9 @@ const checkSymmetryFsm = (fsm: SymmetryFsmSpec): readonly RuleDiagnostic[] => {
   const posDist = posPath !== undefined ? posPath.length - 1 : Number.POSITIVE_INFINITY
   const negDist = negPath !== undefined ? negPath.length - 1 : Number.POSITIVE_INFINITY
 
+  if (!posPath || fsm.positiveGoal === fsm.negativeGoal) {
+    return [modelIssue("screenproof/compliance-fsm-asymmetry", fsm.name, "Symmetry requires distinct choices and a reachable positive goal.")]
+  }
   if (negDist > posDist) {
     diagnostics.push({
       ruleId: "screenproof/compliance-fsm-asymmetry",
@@ -124,6 +128,9 @@ export const checkDarkPatterns = (
   spec: DarkPatternSpec
 ): {
   readonly ok: boolean
+  readonly checkedCount: number
+  readonly inconclusive: boolean
+  readonly pricingSpec?: LinearSpec
   readonly prominenceSpec?: LinearSpec
   readonly prominenceSmt2?: string
   readonly prominenceDafny?: string
@@ -135,67 +142,17 @@ export const checkDarkPatterns = (
   if (spec.consentFsm !== undefined) diagnostics.push(...checkSymmetryFsm(spec.consentFsm))
   if (spec.cancelFsm !== undefined) diagnostics.push(...checkSymmetryFsm(spec.cancelFsm))
 
-  let prominenceSpec: LinearSpec | undefined
-  let prominenceSmt2: string | undefined
-  let prominenceDafny: string | undefined
-
-  if (spec.prominencePair !== undefined) {
-    const pp = spec.prominencePair
-    const tol = pp.maxRelativeDelta ?? 0.15
-    const posArea = pp.positive.width * pp.positive.height
-    const negArea = pp.negative.width * pp.negative.height
-    const minFactor = 1 - tol
-
-    const minPct = (minFactor * 100).toFixed(0)
-    const parityChecks = [
-      {
-        id: `${pp.name}_area_parity`,
-        ruleId: "screenproof/compliance-prominence-area",
-        label: "area",
-        unit: "",
-        description: "Reject/Cancel area parity",
-        neg: negArea,
-        pos: posArea,
-      },
-      {
-        id: `${pp.name}_font_parity`,
-        ruleId: "screenproof/compliance-prominence-font",
-        label: "font size",
-        unit: "px",
-        description: "Reject/Cancel font-size parity",
-        neg: pp.negative.fontSizePx,
-        pos: pp.positive.fontSizePx,
-      },
-      {
-        id: `${pp.name}_contrast_parity`,
-        ruleId: "screenproof/compliance-prominence-contrast",
-        label: "contrast",
-        unit: ":1",
-        description: "Reject/Cancel contrast parity",
-        neg: pp.negative.contrastRatio,
-        pos: pp.positive.contrastRatio,
-      },
-    ] as const
-
-    const constraints: LinearConstraint[] = parityChecks.map((check) =>
-      linearConstraint(check.id, lConst(check.neg), ">=", lScale(minFactor, lConst(check.pos)), check.description)
-    )
-    prominenceSpec = { name: `prominence_${pp.name}`, logic: "QF_LRA", variables: [], constraints }
-    prominenceSmt2 = emitLayoutSmt2(prominenceSpec)
-    prominenceDafny = emitLayoutDafny(prominenceSpec)
-
-    for (const check of parityChecks) {
-      if (check.neg < check.pos * minFactor) {
-        diagnostics.push({
-          ruleId: check.ruleId,
-          severity: "error",
-          location: pp.name,
-          message: `Negative CTA ${check.label} (${check.neg}${check.unit}) is below ${minPct}% of positive CTA${check.label === "area" ? " area" : ""} (${check.pos}${check.unit}).`,
-          proofLevel: "interval-proved",
-        })
-      }
-    }
-  }
+  const prominence = spec.prominencePair ? checkProminence(spec.prominencePair) : undefined
+  const pricing = spec.pricing ? checkPricing(spec.pricing) : undefined
+  diagnostics.push(...(prominence?.diagnostics ?? []), ...(pricing?.diagnostics ?? []))
+  const checkedCount =
+    (prominence?.checkedCount ?? 0) +
+    (pricing?.checkedCount ?? 0) +
+    Number(spec.consentFsm !== undefined) +
+    Number(spec.cancelFsm !== undefined) +
+    Number(spec.preConsentRequests !== undefined) +
+    Number(spec.preConsentCookies !== undefined) +
+    (spec.toggles?.length ?? 0)
 
   for (const req of spec.preConsentRequests ?? []) {
     diagnostics.push({
@@ -227,45 +184,12 @@ export const checkDarkPatterns = (
     }
   }
 
-  if (spec.pricing !== undefined) {
-    const p = spec.pricing
-    if (p.chargeTotalCents > p.displayedTotalCents) {
-      diagnostics.push({
-        ruleId: "screenproof/compliance-drip-pricing",
-        severity: "error",
-        location: p.name,
-        message: `Drip-pricing escalation in '${p.name}': chargeTotal (${p.chargeTotalCents}c) > displayedTotal (${p.displayedTotalCents}c).`,
-        proofLevel: "interval-proved",
-        counterexample: `charge=${p.chargeTotalCents}, displayed=${p.displayedTotalCents}`,
-      })
-    }
-    if (p.lineItems !== undefined) {
-      const hiddenFees = p.lineItems.filter((li) => !li.disclosedUpfront && li.amountCents > 0)
-      for (const fee of hiddenFees) {
-        diagnostics.push({
-          ruleId: "screenproof/compliance-hidden-fee",
-          severity: "error",
-          location: `${p.name}:${fee.label}`,
-          message: `Undisclosed fee '${fee.label}' (${fee.amountCents}c) added after initial displayed total.`,
-          proofLevel: "interval-proved",
-        })
-      }
-      const sumCents = p.lineItems.reduce((acc, li) => acc + li.amountCents, 0)
-      if (sumCents !== p.chargeTotalCents) {
-        diagnostics.push({
-          ruleId: "screenproof/compliance-price-sum-mismatch",
-          severity: "error",
-          location: p.name,
-          message: `Line-item sum (${sumCents}c) does not equal chargeTotal (${p.chargeTotalCents}c).`,
-          proofLevel: "interval-proved",
-        })
-      }
-    }
-  }
-
   return {
     ok: diagnostics.length === 0,
-    ...(prominenceSpec !== undefined ? { prominenceSpec, prominenceSmt2, prominenceDafny } : {}),
+    checkedCount,
+    inconclusive: diagnostics.some((d) => d.severity === "inconclusive"),
+    ...(prominence ? { prominenceSpec: prominence.spec, prominenceSmt2: prominence.smt2, prominenceDafny: prominence.dafny } : {}),
+    ...(pricing ? { pricingSpec: pricing.spec } : {}),
     trustBoundary: [P20_COPYWRITING_TRUST_BOUNDARY],
     diagnostics,
   }

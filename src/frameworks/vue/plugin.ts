@@ -43,8 +43,8 @@ export const VUE_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     pack: "framework/vue",
     category: "correctness",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "bayleaf"],
+    proofLevel: "model-checked",
+    needs: ["ast"],
     title: "Watcher dependency cycle mutates tracked state without converging guard",
     remediation: "Break the cycle with a computed() derivation or guard every cycle-closing write with a converging condition.",
   },
@@ -69,8 +69,10 @@ const collectFromSfcFiles = (
   extractSfc: typeof import("./extract").extractVueObligationsFromSfc
 ): VueObligation[] => {
   const out: VueObligation[] = []
-  for (const rel of ctx.allProjectPaths.filter((p) => inScope(p, ctx.onlyFiles) && isVueFile(p))) {
-    const content = ctx.project?.readFile(rel)
+  const byPath = new Map(ctx.codeFiles.filter((f) => isVueFile(f.path)).map((f) => [f.path, f.code]))
+  for (const rel of new Set([...ctx.allProjectPaths, ...byPath.keys()])) {
+    if (!inScope(rel, ctx.onlyFiles) || !isVueFile(rel)) continue
+    const content = byPath.get(rel) ?? ctx.project?.readFile(rel)
     if (content !== undefined) out.push(...extractSfc(ts, ctx.astCache, rel, content))
   }
   return out
@@ -82,7 +84,7 @@ const collectFromCodeFiles = (
   extractCode: typeof import("./extract").extractVueObligationsFromCodeFile
 ): VueObligation[] => {
   const out: VueObligation[] = []
-  for (const f of ctx.codeFiles.filter((file: FrameworkSourceFile) => inScope(file.path, ctx.onlyFiles) && isVueImportText(file.code))) {
+  for (const f of ctx.codeFiles.filter((file: FrameworkSourceFile) => inScope(file.path, ctx.onlyFiles) && !isVueFile(file.path) && isVueImportText(file.code))) {
     out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile))
   }
   return out
@@ -97,7 +99,10 @@ const verifyVue = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOu
   const obligations = [...collectFromSfcFiles(ctx, ts, extractVueObligationsFromSfc), ...collectFromCodeFiles(ctx, ts, extractVueObligationsFromCodeFile)]
   if (obligations.length === 0) return emptyVerifyOutput()
   const { verifyVueObligationsWithBayleaf } = await import("./compose")
-  const batch = await verifyVueObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifyVueObligationsWithBayleaf(
+    obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),
+    { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
+  )
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }
 }
 

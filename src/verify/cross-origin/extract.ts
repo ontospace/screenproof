@@ -1,6 +1,7 @@
 // P21 AST extractor distinguishing Window.postMessage from Worker/MessagePort/BroadcastChannel and extracting origin guards and iframe sandboxes.
 import type { IframeSpec, OAuthTraceEvent, OriginGuardSpec, OutboundPostMessageCall, WebAuthnEvent } from "../../check/postmessage/index"
 import { getCachedAst, lineOf, unwrapExpr as unwrap, type SharedAstCache, type TsModule } from "../ast-utils"
+import { WORKER_SELF_IDS, isWorkerGlobalScopeModule } from "./worker-scope"
 
 export type { TsModule }
 
@@ -357,6 +358,7 @@ export const extractCrossOriginFromSource = (
 ): ExtractedSourceCrossOrigin => {
   const sf = sourceFile ?? getCachedAst(ts, astCache, path, code)
   const nonWindowIds = collectNonWindowReceivers(ts, sf)
+  const isWorkerScope = isWorkerGlobalScopeModule(ts, sf)
 
   const guards: ExtractedOriginGuard[] = []
   const outboundWindowCalls: OutboundPostMessageCall[] = []
@@ -381,11 +383,11 @@ export const extractCrossOriginFromSource = (
     return k === ts.SyntaxKind.TrueKeyword ? true : k === ts.SyntaxKind.FalseKeyword ? false : undefined
   }
 
-  const pushOutbound = (loc: string, targetArg: import("typescript").Expression | undefined): void => {
-    if (targetArg === undefined) outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false })
+  const pushOutbound = (loc: string, targetArg: import("typescript").Expression | undefined, argCount: number, isWorker = false): void => {
+    if (targetArg === undefined) outboundWindowCalls.push({ location: loc, targetOrigin: "", validatedOrigin: false, argCount, isWorker })
     else if (ts.isStringLiteral(targetArg) || ts.isNoSubstitutionTemplateLiteral(targetArg))
-      outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*" })
-    else outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false })
+      outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.text, validatedOrigin: targetArg.text !== "*", argCount, isWorker })
+    else outboundWindowCalls.push({ location: loc, targetOrigin: targetArg.getText(sf), validatedOrigin: false, argCount, isWorker })
   }
 
   const visit = (node: import("typescript").Node): void => {
@@ -411,9 +413,10 @@ export const extractCrossOriginFromSource = (
         const loc = `${path}:${lineOf(sf, node.getStart(sf))}`
         const recvText = node.expression.expression.getText(sf)
         const isExplicitWindow = /^(?:window|globalThis|parent|top|opener|frames\[.+\]|.+\.contentWindow)$/.test(recvText)
+        const isWorkerSelfCall = isWorkerScope && WORKER_SELF_IDS.has(recvText)
         const targetArg = node.arguments[1]
-        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds) || (targetArg === undefined && !isExplicitWindow)) ignoredNonWindowCalls.push(loc)
-        else pushOutbound(loc, targetArg)
+        if (isNonWindowReceiver(ts, node.expression.expression, nonWindowIds) || isWorkerSelfCall || (targetArg === undefined && !isExplicitWindow)) ignoredNonWindowCalls.push(loc)
+        else pushOutbound(loc, targetArg, node.arguments.length, false)
       }
 
       // 3. OAuth URLSearchParams / authorize / tokenExchange hints
@@ -449,9 +452,11 @@ export const extractCrossOriginFromSource = (
       }
     }
 
-    // 4. Bare postMessage(...) calls target global Window
+    // 4. Bare postMessage(...) calls target global Window unless inside a dedicated Worker global scope
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "postMessage") {
-      pushOutbound(`${path}:${lineOf(sf, node.getStart(sf))}`, node.arguments[1])
+      const loc = `${path}:${lineOf(sf, node.getStart(sf))}`
+      if (isWorkerScope) ignoredNonWindowCalls.push(loc)
+      else pushOutbound(loc, node.arguments[1], node.arguments.length, false)
     }
 
     // 5. Query-string SPA OAuth response_type=code check (URL literals or navigation/fetch expressions only)

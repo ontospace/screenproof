@@ -1,7 +1,7 @@
 import express from "express"
 
 const app = express()
-const db = { users: { create: async (data: { name: string }) => ({ id: "1", ...data }) } }
+/** @screenproof-persistence */ declare const db: { users: { create(data: { name: string }): Promise<{ id: string; name: string }> } }
 
 app.get("/users/:id", (req, res) => {
   if (!req.params.id) {

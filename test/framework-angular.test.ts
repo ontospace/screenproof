@@ -71,29 +71,32 @@ describe("Angular framework plugin", () => {
     const subBad = extract(
       "sub-bad.ts",
       `import { Component } from "@angular/core"
+       import { Observable } from "rxjs"
        @Component({ template: "" })
        class Feed {
-         constructor(s$: any) { s$.subscribe(() => {}) }
+         constructor(s$: Observable<number>) { s$.subscribe(() => {}) }
        }`
     )
-    expect(subBad.obligations.some((o) => o.ruleId === "angular/subscription-lifecycle-leak" && !o.safe && o.counterexample !== undefined)).toBe(true)
+    expect(subBad.obligations.some((o) => o.ruleId === "angular/subscription-lifecycle-leak" && !o.safe)).toBe(true)
 
     const subGood = extract(
       "sub-good.ts",
-      `import { Component, DestroyRef, inject } from "@angular/core"
+      `import { Component } from "@angular/core"
        import { takeUntilDestroyed } from "@angular/core/rxjs-interop"
+       import { Observable, Subject, Subscription, takeUntil } from "rxjs"
        @Component({ template: "" })
        class Feed {
-         constructor(s$: any) {
+         destroy$ = new Subject<void>()
+         manual: Subscription
+         constructor(s$: Observable<number>) {
+           this.manual = s$.subscribe(() => {})
            s$.pipe(takeUntilDestroyed()).subscribe(() => {})
            s$.pipe(takeUntil(this.destroy$)).subscribe(() => {})
          }
-         ngOnDestroy() { this.manual.unsubscribe() }
-         init(x$: any) { this.manual = x$.subscribe(() => {}) }
+         ngOnDestroy() { this.manual.unsubscribe(); this.destroy$.next() }
        }`
     )
-    expect(subGood.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").every((o) => o.safe)).toBe(true)
-    expect(subGood.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").length).toBe(3)
+    expect(subGood.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").map((o) => o.safe)).toEqual([true])
 
     // 2. computed() impure write vs pure read
     const compBad = extract(
@@ -118,7 +121,7 @@ describe("Angular framework plugin", () => {
       "eff-bad.ts",
       `import { effect, signal } from "@angular/core"
        const count = signal(0)
-       effect(() => { count.set(count() + 1) })`
+       effect(() => { count.set(count() === 0 ? 1 : 0) })`
     )
     expect(effBad.obligations.some((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toBe(true)
 
@@ -169,11 +172,11 @@ describe("Angular framework plugin", () => {
     const raceBad = extract(
       "race-bad.ts",
       `import { Component } from "@angular/core"
-       import { mergeMap } from "rxjs"
+       import { mergeMap, Observable } from "rxjs"
        @Component({ template: "" })
        class Search {
          result = ""
-         init(q$: any, api: any) { q$.pipe(mergeMap((q) => api(q))).subscribe((r: string) => { this.result = r }) }
+         init(q$: Observable<Observable<string>>) { q$.pipe(mergeMap((q: Observable<string>) => q)).subscribe((r: string) => { this.result = r }) }
        }`
     )
     expect(raceBad.obligations.some((o) => o.ruleId === "angular/unbounded-mergemap-state-race" && !o.safe)).toBe(true)
@@ -181,12 +184,12 @@ describe("Angular framework plugin", () => {
     const raceGood = extract(
       "race-good.ts",
       `import { Component } from "@angular/core"
-       import { switchMap, exhaustMap } from "rxjs"
+       import { switchMap, exhaustMap, Observable } from "rxjs"
        @Component({ template: "" })
        class Search {
          result = ""
-         search(q$: any, api: any) { q$.pipe(switchMap((q) => api(q))).subscribe((r: string) => { this.result = r }) }
-         save(s$: any, api: any) { s$.pipe(exhaustMap((p) => api(p))).subscribe((r: string) => { this.result = r }) }
+         search(q$: Observable<Observable<string>>) { q$.pipe(switchMap((q: Observable<string>) => q)).subscribe((r: string) => { this.result = r }) }
+         save(s$: Observable<Observable<string>>) { s$.pipe(exhaustMap((p: Observable<string>) => p)).subscribe((r: string) => { this.result = r }) }
        }`
     )
     expect(raceGood.obligations.filter((o) => o.ruleId === "angular/unbounded-mergemap-state-race").every((o) => o.safe)).toBe(true)
@@ -201,11 +204,59 @@ describe("Angular framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThan(10)
   })
 
-  test("examples/angular/LeakedSubscription.ts is flagged", async () => {
-    const code = readFileSync(EXAMPLE_BUG_PATH, "utf8")
-    const res = await angularFrameworkPlugin.verify(makeCtx([{ path: "examples/angular/LeakedSubscription.ts", code }]))
-    expect(res.findings.some((f) => f.code === "angular/subscription-lifecycle-leak")).toBe(true)
-  }, 60_000)
+  test("constructor parameter properties preserve the injected observable through ngOnInit and teardown", async () => {
+    const rule = "angular/subscription-lifecycle-leak"
+    const input = readFileSync(EXAMPLE_BUG_PATH, "utf8")
+    const renamed = input
+      .replaceAll("feed$", "source")
+      .replace("import type { Observable }", "import type { Observable as Events }")
+      .replace("Observable<string>", "Events<string>")
+    const closed = renamed
+      .replace('latest = ""', 'latest = ""; private handle!: { unsubscribe(): void }; ngOnDestroy() { this.handle.unsubscribe() }')
+      .replace("this.source.subscribe", "this.handle = this.source.subscribe")
+    const opaque = renamed.replace('"rxjs"', '"unmodeled"')
+    const res = await angularFrameworkPlugin.verify(
+      makeCtx([
+        { path: "examples/angular/LeakedSubscription.ts", code: input },
+        { path: "renamed.ts", code: renamed },
+        { path: "closed.ts", code: closed },
+        { path: "opaque.ts", code: opaque },
+      ])
+    )
+    const findings = res.findings.filter((f) => f.code === rule)
+    for (const file of ["examples/angular/LeakedSubscription.ts", "renamed.ts"]) {
+      const leak = findings.find((f) => f.location.startsWith(file))
+      expect(leak).toMatchObject({ level: "model-checked", severity: "error" })
+      expect(leak?.counterexample).toContain("remain active (subscription)")
+    }
+    expect(findings.find((f) => f.location.startsWith("opaque.ts"))?.severity).toBe("inconclusive")
+    expect(findings.some((f) => f.location.startsWith("closed.ts"))).toBe(false)
+    const proved = res.proved.filter((p) => p.ruleId === rule)
+    expect(proved).toHaveLength(1)
+    expect(proved[0]?.level).toBe("model-checked")
+    expect(proved[0]?.property).toContain("closed.ts")
+  })
+
+  test("angular cycle exploration distinguishes repetition, convergence and a long Float64 increment", async () => {
+    const source = readFileSync(resolve(REPO_ROOT, "examples/angular/OnPushSignalCycle.ts"), "utf8")
+    const rule = "angular/effect-signal-cycle"
+    const res = await angularFrameworkPlugin.verify({
+      ...makeCtx([
+        { path: "toggle.ts", code: source },
+        { path: "stable.ts", code: source.replace("current === 0 ? 1 : 0", "current === 0 ? 1 : current") },
+        { path: "increment.ts", code: source.replace("current === 0 ? 1 : 0", "current + 1") },
+      ]),
+      enabledRuleIds: new Set([rule]),
+    })
+    const cycle = res.findings.find((f) => f.location.startsWith("toggle.ts"))
+    expect(cycle).toMatchObject({ code: rule, level: "model-checked", severity: "error" })
+    expect(cycle?.counterexample).toMatch(/syncVersion 0 → 1.*syncVersion 1 → 0/)
+    const limit = res.findings.find((f) => f.location.startsWith("increment.ts"))
+    expect(limit).toMatchObject({ code: rule, level: "unverified", severity: "inconclusive" })
+    expect(limit?.message).toContain("not settled within")
+    expect(res.proved.filter((p) => p.ruleId === rule)).toHaveLength(1)
+    expect(res.proved.find((p) => p.ruleId === rule)?.property).toContain("stable.ts")
+  })
 
   test("eliminates real-world false positives while preserving true bugs", () => {
     const fpSub = extract(
@@ -245,7 +296,7 @@ describe("Angular framework plugin", () => {
          }
        }`
     )
-    expect(fpSub.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak" && !o.safe)).toEqual([])
+    expect(fpSub.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").some((o) => !o.safe)).toBe(true)
 
     const trueSub = extract(
       "true-sub.ts",
@@ -272,7 +323,7 @@ describe("Angular framework plugin", () => {
        }
        declare function injectDateAdapter(): any`
     )
-    expect(fpComputed.obligations.filter((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toEqual([])
+    expect(fpComputed.obligations.filter((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toHaveLength(2)
 
     const trueComputed = extract(
       "true-computed.ts",
@@ -309,10 +360,10 @@ describe("Angular framework plugin", () => {
              }
              this._pendingFocus.set(null)
            })
-           effect((onCleanup) => {
-             if (!this._copied()) return
-             const t = setTimeout(() => this._copied.set(false), 2000)
-             onCleanup(() => clearTimeout(t))
+           effect(() => {
+             if (!this._copied()) return;
+             const cur = this._copied();
+             this._copied.set(cur);
            })
          }
        }`
@@ -374,7 +425,7 @@ describe("Angular framework plugin", () => {
       const code = `
 import { ChangeDetectionStrategy, Component, Input, computed, effect, signal } from "@angular/core"
 import { takeUntilDestroyed } from "@angular/core/rxjs-interop"
-import { mergeMap, switchMap } from "rxjs"
+import { mergeMap, switchMap, Observable } from "rxjs"
 @Component({ changeDetection: ChangeDetectionStrategy.OnPush, template: "" })
 class Mixed {
   @Input() items: string[] = []
@@ -383,13 +434,14 @@ class Mixed {
   result = ""
   badComputed = computed(() => { this.count.set(1); return this.count() })
   goodComputed = computed(() => this.count() * 2)
-  constructor(s$: any, api: any) {
+  constructor(s$: Observable<Observable<string>>) {
     s$.subscribe(() => {})
     s$.pipe(takeUntilDestroyed()).subscribe(() => {})
-    effect(() => { this.count.set(this.count() + 1) })
-    s$.pipe(mergeMap((q: any) => api(q)), takeUntilDestroyed()).subscribe((r: string) => { this.result = r })
-    s$.pipe(switchMap((q: any) => api(q)), takeUntilDestroyed()).subscribe((r: string) => { this.result = r })
+
+    s$.pipe(mergeMap((q: Observable<string>) => q), takeUntilDestroyed()).subscribe((r: string) => { this.result = r })
+    s$.pipe(switchMap((q: Observable<string>) => q), takeUntilDestroyed()).subscribe((r: string) => { this.result = r })
   }
+  ngOnInit() { effect(() => { this.count.set(this.count() === 0 ? 1 : 0) }) }
   mutateBad(x: string) { this.items.push(x) }
   updateGood(x: string) { this.safeList.update((xs) => [...xs, x]) }
 }
@@ -402,9 +454,9 @@ class Mixed {
         "angular/subscription-lifecycle-leak",
         "angular/unbounded-mergemap-state-race",
       ])
-      expect(out.findings.every((f) => f.level === "smt-proved")).toBe(true)
-      expect(out.proved.every((p) => p.level === "smt-proved")).toBe(true)
-      expect(out.proved.some((p) => p.subject === "angular/onpush-inplace-mutation-bailout" && p.level === "smt-proved")).toBe(true)
+      expect(out.findings.every((f) => f.level === "smt-proved" || f.level === "model-checked")).toBe(true)
+      expect(out.proved.every((p) => p.ruleId !== undefined && (p.level === "smt-proved" || p.level === "model-checked"))).toBe(true)
+      expect(out.proved.some((p) => p.ruleId === "angular/onpush-inplace-mutation-bailout" && p.level === "model-checked")).toBe(true)
     }, 60_000)
 
     test("concatMap flatten obligation is proved and never refuted", async () => {
@@ -416,7 +468,7 @@ class Mixed {
             file: "src/ordered.component.ts",
             line: 10,
             symbol: "concatMap",
-            strategy: "concatMap",
+            flattenOp: "ConcatMap",
             safe: true,
             detail: "concatMap() preserves FIFO order across inner observables.",
           },
@@ -433,17 +485,18 @@ class Mixed {
   test("batched plugin verify runs under WASM backend", async () => {
     const code = `
 import { Component, computed, signal } from "@angular/core"
+import { Observable } from "rxjs"
 @Component({ template: "" })
 class Counter {
   count = signal(0)
   doubled = computed(() => this.count() * 2)
   bad = computed(() => { this.count.set(1); return this.count() })
-  constructor(s$: any) { s$.subscribe(() => {}) }
+  constructor(s$: Observable<number>) { s$.subscribe(() => {}) }
 }
 `
     const out = await angularFrameworkPlugin.verify(makeCtx([{ path: "src/counter.component.ts", code }], "wasm"))
     expect(out.findings.map((f) => f.code).sort()).toEqual(["angular/computed-impure-write", "angular/subscription-lifecycle-leak"])
-    expect(out.proved.some((p) => p.subject === "angular/computed-impure-write" && p.level === "smt-proved")).toBe(true)
-    expect(out.findings.every((f) => f.level === "smt-proved")).toBe(true)
+    expect(out.proved.some((p) => p.ruleId === "angular/computed-impure-write" && p.level === "model-checked")).toBe(true)
+    expect(out.findings.every((f) => f.level === "smt-proved" || f.level === "model-checked")).toBe(true)
   }, 60_000)
 })

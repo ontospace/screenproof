@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
+import { sanitizeSolverCounterexample } from "../src/verify/counterexample-human"
 import {
   checkContractMutations,
   emitTsModuleDafny,
@@ -13,6 +14,7 @@ import {
   verifyTsFilesWithBayleaf,
   verifyTsModuleWithBayleaf,
 } from "../src/verify/ts-dafny"
+import { humanizeDafnyDiagnostic } from "../src/verify/ts-dafny/verify-helpers"
 
 const ROOT = join(import.meta.dir, "..")
 const HAS_NATIVE_BAYLEAF = findBayleafBinary() !== undefined
@@ -105,7 +107,7 @@ describe("ts-dafny lowering and emission", () => {
     const sf = ts.createSourceFile("types.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
     const mod = lowerTsModule(ts, sf)
     const emitted = emitTsModuleDafny(mod)
-    expect(emitted.dfySource).toContain("datatype Point = Point(x: int, y: Option<int>)")
+    expect(emitted.dfySource).toContain("datatype Point = Point(x: int, y: Option<int>, spOwn_y: bool)")
     expect(emitted.dfySource).toContain("datatype Msg = Msg_Inc(n: int) | Msg_Reset")
     expect(emitted.dfySource).toContain("MathMin(a, b)")
     expect(emitted.dfySource).toContain("StrTrim")
@@ -190,11 +192,18 @@ describe("ts-dafny real Bayleaf verification", () => {
        * @screenproof-ensures lo <= \\result && \\result <= hi
        */
       export const clamp = (x: number, lo: number, hi: number): number => {
-        if (x < lo) return lo
+        if (!(x >= lo)) return lo
         if (x > hi) return hi
         return x
       }
     `
+    if (HAS_NATIVE_BAYLEAF) {
+      // x < lo and x > hi are both false for NaN. The original fixture
+      // returned x and did not satisfy its interval postcondition.
+      const invalid = await verifyTsModuleWithBayleaf(code.replace("!(x >= lo)", "x < lo"), { filePath: "unguarded-clamp.ts", cache })
+      expect(invalid.status).toBe("sat")
+      expect(invalid.findings[0]?.counterexample).toContain("x = NaN")
+    }
     const first = await verifyTsModuleWithBayleaf(code, { filePath: "clamp.ts", cache, seeds: [0], timeoutMs: 15_000 })
     if (HAS_NATIVE_BAYLEAF) {
       expect(first.status).toBe("verified")
@@ -283,6 +292,71 @@ describe("ts-dafny real Bayleaf verification", () => {
           console.error(`FAILED ${r.filePath}: status=${r.status} reason=${r.reason}\n${r.dfySource}`)
         }
         expect(r.status).toBe("verified")
+      }
+    }
+  })
+})
+
+describe("ts-dafny diagnostic and counterexample hygiene", () => {
+  it("humanizes raw verifier compiler leaks, orphan locations, .dfy tails, and trustBoundary wording", () => {
+    const samples = [
+      "/private/var/folders/ab/cd/T/screenproof-bayleaf-XYZ/SP_Foo.dfy(12,66): Error: Type or type parameter is not declared in this scope: GameId",
+      ",66): Error: Type or type parameter is not declared in this scope: PushPermissionState",
+      ",72): Error: unresolved member 'Some?' on type 'int' | 14 | (if (|vial| > 0) then (var spNc_1 := vial[0]; spNc_1) else 0)",
+      ",35): Error: incorrect argument type at index 1 for function parameter 'b' (expected int, found real)",
+      ",43): Error: integer literal used as if it had type real",
+      ',40): Error: string literal " " used as if it had type char',
+      ",13): Error: size operator expects a collection argument (instead got real)",
+      ",24): Error: arguments to >= must be of a numeric type (instead got string and string)",
+      ",11): Error: RHS (of type set<string>) not assignable to LHS (of type seq<string>) | 1 resolution/type errors detected in .dfy",
+      ",38): Error: cannot declare identifier beginning with underscore | 1 parse errors detected in .dfy",
+      ',13): Error: invalid Suffix | 12 | "worklet"; | ^ 1 parse errors detected in .dfy',
+      ",82): Error: invalid UnaryExpression | 1 parse errors detected in .dfy",
+    ]
+    const leakRe = /\.dfy|,\d+\):\s*Error:|\bDafny\b|\bBayleaf\b|parse errors? detected|resolution\/type|spNc_|spSv_/i
+    for (const raw of samples) {
+      const clean = humanizeDafnyDiagnostic(raw)
+      expect(clean).toMatch(/^Cannot soundly verify: /)
+      expect(clean).not.toMatch(leakRe)
+    }
+
+    const withFn = humanizeDafnyDiagnostic('Cannot soundly verify "pushGate": ,66): Error: Type or type parameter is not declared in this scope: PushPermissionState')
+    expect(withFn).toBe('Cannot soundly verify "pushGate": unresolved type or member during lowering.')
+
+    expect(humanizeDafnyDiagnostic("Untyped object literal cannot be lowered to a nominal Dafny record safely.")).toBe(
+      "Untyped object literal cannot be lowered to a nominal verifier record safely."
+    )
+    expect(humanizeDafnyDiagnostic("Paths are lowered to Bayleaf Dafny.")).toBe("Paths are lowered to verifier.")
+  })
+
+  it("scrubs synthetic solver variable names while keeping readable bindings", () => {
+    for (const noise of ["sp_1 = true", "spSv_2 = foo", "spK_1 = 0", "call_arg_18__1 = 0", "decr_13__1 = 0", "res_1__1 = DafnySeq!val!3"]) {
+      expect(sanitizeSolverCounterexample(noise)).toBeUndefined()
+    }
+    expect(sanitizeSolverCounterexample("sp_1 = true\namount = 5\ncall_arg_18__1 = 0\nresult = false")).toBe("amount = 5; result = false")
+  })
+
+  it("scrubs trustBoundary reasons and avoids synthetic sp_1 bindings or duplicate error entries per function", async () => {
+    const code = `
+      interface Input { a: number; b?: number }
+      export const mk = (x: number): { x: number } => ({ x })
+      //@ verify
+      export const check = ({ a, b = 10 }: Input): boolean => {
+        //@ ensures b <= 0 ==> \\result
+        //@ ensures b > 0 ==> (\\result <==> a >= b)
+        if (b <= 0) return true
+        return a >= b
+      }
+    `
+    const res = await verifyTsModuleWithBayleaf(code, { filePath: "quiet-check.ts", resolveImports: false, skipVacuityCheck: true, timeoutMs: 15_000 })
+    for (const note of res.trustBoundary) {
+      expect(note.reason).not.toMatch(/\b(?:Dafny|Bayleaf)\b|\.dfy/i)
+    }
+    const forCheck = res.findings.filter((f) => f.functionName === "check")
+    expect(forCheck.length).toBeLessThanOrEqual(1)
+    for (const f of res.findings) {
+      if (f.counterexample !== undefined) {
+        expect(f.counterexample).not.toMatch(/\b(?:sp_\d+|spSv_\d+|call_arg_\w+)\b/)
       }
     }
   })

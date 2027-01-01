@@ -1,10 +1,15 @@
-// P6 declarative async session-type FSM verifier (dual send/recv, deadlock, orphan messages, completeness).
-import { isDualDirection, isProtocolClean, isQueueCapExceeded } from "./rules"
-import type { ProtocolFinding, ProtocolReport, SessionProtocolOptions, SessionRole, SessionStep } from "./types"
+// Explicit reachability over two finite roles and their ordered asynchronous channels.
+import { isDualDirection, isQueueCapExceeded } from "./rules"
+import type { ProtocolFinding, ProtocolReport, ProtocolTraceStep, SessionProtocolOptions, SessionRole, SessionStep } from "./types"
 
 interface QueuedMessage {
   readonly message: string
   readonly payloadType?: string
+}
+
+interface TraceNode {
+  readonly previous: TraceNode | undefined
+  readonly step: ProtocolTraceStep
 }
 
 interface ProductState {
@@ -12,7 +17,22 @@ interface ProductState {
   readonly stateB: string
   readonly qAB: readonly QueuedMessage[]
   readonly qBA: readonly QueuedMessage[]
-  readonly trace: readonly string[]
+  readonly trace?: TraceNode
+}
+
+interface IndexedStep {
+  readonly index: number
+  readonly step: SessionStep
+}
+
+interface RoleModel {
+  readonly role: SessionRole
+  readonly partner: SessionRole
+  readonly side: ProtocolTraceStep["role"]
+  readonly outgoing: ReadonlyMap<string, readonly IndexedStep[]>
+  readonly terminals: ReadonlySet<string>
+  readonly seenStates: Set<string>
+  readonly usedSteps: Set<number>
 }
 
 const DEFAULT_MAX_QUEUE_DEPTH = 4
@@ -20,258 +40,215 @@ const DEFAULT_MAX_PRODUCT_STATES = 2000
 
 const fmtMsg = (m: QueuedMessage): string => (m.payloadType !== undefined ? `${m.message}:${m.payloadType}` : m.message)
 
-const productKey = (s: ProductState): string => `${s.stateA}|${s.stateB}|[${s.qAB.map(fmtMsg).join(",")}]|[${s.qBA.map(fmtMsg).join(",")}]`
-
-const buildOutgoing = (role: SessionRole): Map<string, SessionStep[]> => {
-  const map = new Map<string, SessionStep[]>()
-  for (const st of role.states) map.set(st, [])
-  for (const step of role.steps) {
-    const list = map.get(step.from)
-    if (list !== undefined) list.push(step)
-  }
-  return map
+const productKey = ({ stateA, stateB, qAB, qBA }: ProductState): string => {
+  const encodeQueue = (queue: readonly QueuedMessage[]) => queue.map(({ message, payloadType }) => [message, payloadType ?? null])
+  return JSON.stringify([stateA, stateB, encodeQueue(qAB), encodeQueue(qBA)])
 }
 
-const validateRole = (role: SessionRole, findings: ProtocolFinding[]): void => {
-  const stateSet = new Set(role.states)
-  if (!stateSet.has(role.initial)) {
+const matchesPayload = (sent: QueuedMessage, received: QueuedMessage): boolean =>
+  received.payloadType === undefined || sent.payloadType === undefined || sent.payloadType === received.payloadType
+
+const modelRole = (role: SessionRole, partner: SessionRole, side: RoleModel["side"], findings: ProtocolFinding[]): RoleModel => {
+  const states = new Set(role.states)
+  const terminals = new Set(role.terminalStates)
+  const outgoing = new Map<string, IndexedStep[]>()
+  if (states.size !== role.states.length) {
+    findings.push({ severity: "error", code: "duplicate-state", location: role.name, message: `Role "${role.name}" declares duplicate state IDs.` })
+  }
+  if (!states.has(role.initial)) {
     findings.push({
       severity: "error",
       code: "invalid-initial",
       location: role.name,
-      message: `Role "${role.name}" initial state "${role.initial}" is not in states.`,
+      message: `Role "${role.name}" initial state "${role.initial}" is not declared.`,
     })
   }
-  for (const step of role.steps) {
-    if (!stateSet.has(step.from) || !stateSet.has(step.to)) {
-      findings.push({
-        severity: "error",
-        code: "invalid-target",
-        location: `${role.name}:${step.from}->${step.to}`,
-        message: `Role "${role.name}" step "${step.message}" references unknown state.`,
-      })
+  for (const id of terminals) {
+    if (states.has(id)) continue
+    findings.push({
+      severity: "error",
+      code: "invalid-terminal",
+      location: `${role.name}:${id}`,
+      message: `Role "${role.name}" terminal state "${id}" is not declared.`,
+    })
+  }
+  for (const [index, step] of role.steps.entries()) {
+    const location = `${role.name}:${step.from}->${step.to}`
+    if (!states.has(step.from) || !states.has(step.to)) {
+      findings.push({ severity: "error", code: "invalid-target", location, message: `Step "${step.message}" references an undeclared state.` })
     }
+    if (terminals.has(step.from)) {
+      findings.push({ severity: "error", code: "invalid-terminal", location, message: `Terminal state "${step.from}" declares an outgoing step.` })
+    }
+    if (step.direction !== "send" && step.direction !== "recv") {
+      findings.push({ severity: "error", code: "invalid-step", location, message: `Step "${step.message}" must send or receive.` })
+    }
+    const available = outgoing.get(step.from) ?? []
+    available.push({ index, step })
+    outgoing.set(step.from, available)
+  }
+  return { role, partner, side, outgoing, terminals, seenStates: new Set(), usedSteps: new Set() }
+}
+
+const witness = (trace: TraceNode | undefined, roleA: SessionRole, roleB: SessionRole): Pick<ProtocolFinding, "trace" | "steps"> => {
+  const steps: ProtocolTraceStep[] = []
+  for (let node = trace; node !== undefined; node = node.previous) steps.push(node.step)
+  steps.reverse()
+  return {
+    steps,
+    trace: steps.map(({ role, index }) => {
+      const actor = role === "A" ? roleA : roleB
+      const step = actor.steps[index]!
+      return `${actor.name}${step.direction === "send" ? "!" : "?"}${fmtMsg(step)}`
+    }),
   }
 }
 
-const checkRecvMatch = (expected: SessionStep, head: QueuedMessage, receiverName: string, trace: readonly string[], findings: ProtocolFinding[]): boolean => {
-  if (expected.message !== head.message) {
+const unreachableStates = (m: RoleModel, findings: ProtocolFinding[]): string[] => {
+  const unreachable = m.role.states.filter((state) => !m.seenStates.has(state)).sort()
+  for (const state of unreachable) {
     findings.push({
       severity: "error",
-      code: "unexpected-message",
-      location: `${receiverName}:${expected.from}`,
-      message: `Role "${receiverName}" expects "${expected.message}" but received "${head.message}".`,
-      trace,
+      code: "unreachable-branch",
+      location: `${m.role.name}:${state}`,
+      message: `Role "${m.role.name}" state "${state}" is never reached in paired composition.`,
     })
-    return false
   }
-  if (expected.payloadType !== undefined && head.payloadType !== undefined && expected.payloadType !== head.payloadType) {
+  for (const [index, step] of m.role.steps.entries()) {
+    if (m.usedSteps.has(index) || !m.seenStates.has(step.from) || !m.seenStates.has(step.to)) continue
     findings.push({
       severity: "error",
-      code: "type-mismatch",
-      location: `${receiverName}:${expected.from}`,
-      message: `Message "${head.message}" payload type "${head.payloadType}" does not match expected "${expected.payloadType}".`,
-      trace,
+      code: "unreachable-branch",
+      location: `${m.role.name}:${step.from}`,
+      message: `Role "${m.role.name}" step "${step.id ?? index}" (${step.direction} ${fmtMsg(step)}) never executes in paired composition.`,
     })
-    return false
   }
-  return true
+  return unreachable
 }
 
-/** Verify composition of two async session-type FSM roles for duality, deadlock, orphan messages, and completeness. */
+/** Verify FIFO composition for duality, deadlock, orphan messages, and branch reachability. */
 export const verifySessionProtocol = (roleA: SessionRole, roleB: SessionRole, options?: SessionProtocolOptions): ProtocolReport => {
   const maxQueueDepth = options?.maxQueueDepth ?? DEFAULT_MAX_QUEUE_DEPTH
   const maxProductStates = options?.maxProductStates ?? DEFAULT_MAX_PRODUCT_STATES
   const findings: ProtocolFinding[] = []
-  validateRole(roleA, findings)
-  validateRole(roleB, findings)
+  const a = modelRole(roleA, roleB, "A", findings)
+  const b = modelRole(roleB, roleA, "B", findings)
+  const productLocation = `${roleA.name}×${roleB.name}`
+  for (const [name, value] of [
+    ["maxQueueDepth", maxQueueDepth],
+    ["maxProductStates", maxProductStates],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      findings.push({ severity: "inconclusive", code: "invalid-bound", location: productLocation, message: `${name} must be a nonnegative safe integer.` })
+    }
+  }
+  if (findings.length > 0) {
+    return { ok: false, inconclusive: true, exploredStates: 0, unreachableStatesA: [], unreachableStatesB: [], findings }
+  }
 
-  const outA = buildOutgoing(roleA)
-  const outB = buildOutgoing(roleB)
-  const termA = new Set(roleA.terminalStates)
-  const termB = new Set(roleB.terminalStates)
-  const seenA = new Set<string>([roleA.initial])
-  const seenB = new Set<string>([roleB.initial])
-  const deadlockedKeys = new Set<string>()
-  const orphanKeys = new Set<string>()
-  let inconclusive = false
-
-  const start: ProductState = { stateA: roleA.initial, stateB: roleB.initial, qAB: [], qBA: [], trace: [] }
-  const visited = new Set<string>([productKey(start)])
-  const queue: ProductState[] = [start]
-  let head = 0
-
-  const enqueue = (next: ProductState): boolean => {
+  const visited = new Set<string>()
+  const queue: ProductState[] = []
+  const caps = new Set<"queue-cap-exceeded" | "state-cap-exceeded">()
+  const reportCap = (code: "queue-cap-exceeded" | "state-cap-exceeded", location: string, message: string, trace: TraceNode | undefined): void => {
+    if (caps.has(code)) return
+    caps.add(code)
+    findings.push({ severity: "inconclusive", code, location, message, ...witness(trace, roleA, roleB) })
+  }
+  const enqueue = (next: ProductState): void => {
     const key = productKey(next)
-    if (visited.has(key)) return true
+    if (visited.has(key)) return
     if (visited.size >= maxProductStates) {
-      inconclusive = true
-      findings.push({
-        severity: "inconclusive",
-        code: "state-cap-exceeded",
-        location: `${roleA.name}×${roleB.name}`,
-        message: `Protocol exploration hit maxProductStates=${maxProductStates}; result is inconclusive.`,
-      })
-      return false
+      reportCap("state-cap-exceeded", productLocation, `Protocol exploration reached maxProductStates=${maxProductStates}.`, next.trace)
+      return
     }
     visited.add(key)
-    seenA.add(next.stateA)
-    seenB.add(next.stateB)
+    a.seenStates.add(next.stateA)
+    b.seenStates.add(next.stateB)
     queue.push(next)
-    return true
   }
+  enqueue({ stateA: roleA.initial, stateB: roleB.initial, qAB: [], qBA: [] })
 
-  const stepRole = (
-    cur: ProductState,
-    curKey: string,
-    role: SessionRole,
-    peerRole: SessionRole,
-    steps: readonly SessionStep[],
-    ownEnd: boolean,
-    peerEnd: boolean,
-    isA: boolean
-  ): { readonly moved: boolean; readonly recvMismatch: boolean } => {
-    const outQueue = isA ? cur.qAB : cur.qBA
-    const inQueue = isA ? cur.qBA : cur.qAB
-    let moved = false
-    let recvMismatch = false
-
-    for (const step of steps) {
-      if (inconclusive) break
-      if (step.direction === "send") {
-        if (isQueueCapExceeded(outQueue.length + 1, maxQueueDepth)) {
-          inconclusive = true
-          findings.push({
-            severity: "inconclusive",
-            code: "queue-cap-exceeded",
-            location: `${role.name}:${step.from}`,
-            message: `Channel ${role.name}->${peerRole.name} exceeded maxQueueDepth=${maxQueueDepth}.`,
-            trace: cur.trace,
-          })
-          break
-        }
-        moved = true
-        const msg: QueuedMessage = { message: step.message, ...(step.payloadType !== undefined ? { payloadType: step.payloadType } : {}) }
-        const nextOut = [...outQueue, msg]
-        const nextState: ProductState = {
-          stateA: isA ? step.to : cur.stateA,
-          stateB: isA ? cur.stateB : step.to,
-          qAB: isA ? nextOut : inQueue,
-          qBA: isA ? inQueue : nextOut,
-          trace: [...cur.trace, `${role.name}!${fmtMsg(msg)}`],
-        }
-        if (!enqueue(nextState)) break
-      } else if (inQueue.length > 0) {
-        const incoming = inQueue[0]
-        if (incoming !== undefined && incoming.message === step.message) {
-          if (checkRecvMatch(step, incoming, role.name, cur.trace, findings)) {
-            moved = true
-            const nextIn = inQueue.slice(1)
-            const nextState: ProductState = {
-              stateA: isA ? step.to : cur.stateA,
-              stateB: isA ? cur.stateB : step.to,
-              qAB: isA ? outQueue : nextIn,
-              qBA: isA ? nextIn : outQueue,
-              trace: [...cur.trace, `${role.name}?${fmtMsg(incoming)}`],
-            }
-            if (!enqueue(nextState)) break
-          } else {
-            recvMismatch = true
-          }
-        }
-      }
-    }
-
-    if (!inconclusive && inQueue.length > 0) {
-      const incoming = inQueue[0]
-      const recvSteps = steps.filter((s) => s.direction === "recv")
-      if (incoming !== undefined && recvSteps.length > 0 && !recvSteps.some((s) => s.message === incoming.message) && !recvMismatch) {
-        if (peerEnd || !steps.some((s) => s.direction === "send")) {
-          const firstRecv = recvSteps[0]
-          if (firstRecv !== undefined) {
-            checkRecvMatch(firstRecv, incoming, role.name, cur.trace, findings)
-            recvMismatch = true
-          }
-        }
-      } else if (incoming !== undefined && ownEnd && !orphanKeys.has(curKey)) {
-        orphanKeys.add(curKey)
-        findings.push({
-          severity: "error",
-          code: "orphan-message",
-          location: `${role.name}:${isA ? cur.stateA : cur.stateB}`,
-          message: `Role "${role.name}" terminated while message "${fmtMsg(incoming)}" remained unconsumed.`,
-          trace: cur.trace,
-        })
-      }
-    }
-
-    return { moved, recvMismatch }
-  }
-
-  while (head < queue.length && !inconclusive) {
-    const cur = queue[head]
-    head += 1
-    if (cur === undefined) break
-    const curKey = productKey(cur)
-    const stepsA = outA.get(cur.stateA) ?? []
-    const stepsB = outB.get(cur.stateB) ?? []
-    const isEndA = termA.has(cur.stateA)
-    const isEndB = termB.has(cur.stateB)
-
-    // Both terminal with pending messages => orphan message!
-    if (isEndA && isEndB && (cur.qAB.length > 0 || cur.qBA.length > 0)) {
-      if (!orphanKeys.has(curKey)) {
-        orphanKeys.add(curKey)
-        const pending = [...cur.qAB.map((m) => `A->B:${fmtMsg(m)}`), ...cur.qBA.map((m) => `B->A:${fmtMsg(m)}`)]
-        findings.push({
-          severity: "error",
-          code: "orphan-message",
-          location: `${cur.stateA}|${cur.stateB}`,
-          message: `Protocol terminated with unconsumed message(s): ${pending.join(", ")}.`,
-          trace: cur.trace,
-        })
-      }
-      continue
-    }
-
-    const resA = stepRole(cur, curKey, roleA, roleB, stepsA, isEndA, isEndB, true)
-    const resB = stepRole(cur, curKey, roleB, roleA, stepsB, isEndB, isEndA, false)
-
-    // Deadlock: no progress possible and not both terminal.
-    if (!resA.moved && !resB.moved && !resA.recvMismatch && !resB.recvMismatch && !(isEndA && isEndB) && !deadlockedKeys.has(curKey) && !orphanKeys.has(curKey)) {
-      deadlockedKeys.add(curKey)
+  const stepRole = (cur: ProductState, m: RoleModel): { readonly moved: boolean; readonly blocked: boolean } => {
+    const isA = m.side === "A"
+    const state = isA ? cur.stateA : cur.stateB
+    const out = isA ? cur.qAB : cur.qBA
+    const incoming = isA ? cur.qBA : cur.qAB
+    const head = incoming[0]
+    const location = `${m.role.name}:${state}`
+    if (m.terminals.has(state)) {
+      if (head === undefined) return { moved: false, blocked: false }
       findings.push({
         severity: "error",
-        code: "deadlock",
-        location: `${cur.stateA}|${cur.stateB}`,
-        message: `Session deadlock at (${roleA.name}=${cur.stateA}, ${roleB.name}=${cur.stateB}) with pending A->B=${cur.qAB.length}, B->A=${cur.qBA.length}.`,
-        trace: cur.trace,
+        code: "orphan-message",
+        location,
+        message: `Role "${m.role.name}" terminated with message "${fmtMsg(head)}" still in its incoming queue.`,
+        ...witness(cur.trace, roleA, roleB),
+      })
+      return { moved: false, blocked: true }
+    }
+
+    const available = m.outgoing.get(state) ?? []
+    let moved = false
+    for (const { index, step } of available) {
+      const isSend = step.direction === "send"
+      if (!isSend && (head === undefined || head.message !== step.message || !matchesPayload(head, step))) continue
+      moved = true
+      m.usedSteps.add(index)
+      const trace: TraceNode = { previous: cur.trace, step: { role: m.side, index } }
+      if (isSend && isQueueCapExceeded(out.length + 1, maxQueueDepth)) {
+        reportCap("queue-cap-exceeded", location, `Channel ${m.role.name}->${m.partner.name} reached maxQueueDepth=${maxQueueDepth}.`, trace)
+        continue
+      }
+
+      const newOut = isSend ? [...out, { message: step.message, ...(step.payloadType !== undefined ? { payloadType: step.payloadType } : {}) }] : out
+      const newIncoming = isSend ? incoming : incoming.slice(1)
+      enqueue({
+        stateA: isA ? step.to : cur.stateA,
+        stateB: isA ? cur.stateB : step.to,
+        qAB: isA ? newOut : newIncoming,
+        qBA: isA ? newIncoming : newOut,
+        trace,
       })
     }
+
+    // A receive-only role cannot move past an incompatible FIFO head.
+    if (!moved && head !== undefined && available.length > 0) {
+      const expected = available.map(({ step }) => step)
+      const named = expected.filter((step) => step.message === head.message)
+      const typeMismatch = named.length > 0
+      findings.push({
+        severity: "error",
+        code: typeMismatch ? "type-mismatch" : "unexpected-message",
+        location,
+        message: typeMismatch
+          ? `Message "${head.message}" payload type "${head.payloadType}" matches none of the expected types [${named.map((step) => step.payloadType).join(", ")}].`
+          : `Role "${m.role.name}" cannot receive "${head.message}" before [${[...new Set(expected.map((step) => step.message))].join(", ")}].`,
+        ...witness(cur.trace, roleA, roleB),
+      })
+      return { moved: false, blocked: true }
+    }
+    return { moved, blocked: false }
   }
 
-  const unreachableStatesA = inconclusive ? [] : roleA.states.filter((s) => !seenA.has(s)).sort()
-  const unreachableStatesB = inconclusive ? [] : roleB.states.filter((s) => !seenB.has(s)).sort()
-  for (const s of unreachableStatesA) {
+  for (let head = 0; head < queue.length; head += 1) {
+    const cur = queue[head]!
+    const resA = stepRole(cur, a)
+    const resB = stepRole(cur, b)
+    if (resA.moved || resB.moved || resA.blocked || resB.blocked || (a.terminals.has(cur.stateA) && b.terminals.has(cur.stateB))) continue
     findings.push({
       severity: "error",
-      code: "unreachable-branch",
-      location: `${roleA.name}:${s}`,
-      message: `Role "${roleA.name}" state "${s}" is never reached in paired composition (incomplete protocol).`,
-    })
-  }
-  for (const s of unreachableStatesB) {
-    findings.push({
-      severity: "error",
-      code: "unreachable-branch",
-      location: `${roleB.name}:${s}`,
-      message: `Role "${roleB.name}" state "${s}" is never reached in paired composition (incomplete protocol).`,
+      code: "deadlock",
+      location: `${cur.stateA}|${cur.stateB}`,
+      message: `Session deadlock at (${roleA.name}=${cur.stateA}, ${roleB.name}=${cur.stateB}) with pending A->B=${cur.qAB.length}, B->A=${cur.qBA.length}.`,
+      ...witness(cur.trace, roleA, roleB),
     })
   }
 
-  const errorCount = findings.filter((f) => f.severity === "error").length
+  const inconclusive = caps.size > 0
+  const unreachableStatesA = inconclusive ? [] : unreachableStates(a, findings)
+  const unreachableStatesB = inconclusive ? [] : unreachableStates(b, findings)
   return {
-    ok: !inconclusive && isProtocolClean(errorCount),
+    ok: !inconclusive && findings.every((f) => f.severity !== "error"),
     inconclusive,
     exploredStates: visited.size,
     unreachableStatesA,
@@ -282,6 +259,4 @@ export const verifySessionProtocol = (roleA: SessionRole, roleB: SessionRole, op
 
 /** Check direct syntactic duality of two single-step session labels. */
 export const areDualSteps = (stepA: SessionStep, stepB: SessionStep): boolean =>
-  isDualDirection(stepA.direction, stepB.direction) &&
-  stepA.message === stepB.message &&
-  (stepA.payloadType === undefined || stepB.payloadType === undefined || stepA.payloadType === stepB.payloadType)
+  isDualDirection(stepA.direction, stepB.direction) && stepA.message === stepB.message && matchesPayload(stepA, stepB)

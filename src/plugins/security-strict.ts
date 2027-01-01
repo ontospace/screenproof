@@ -1,10 +1,12 @@
+import { portableHost } from "./host-analysis"
+import { sourceHandler } from "../kernel/analysis"
 // Built-in securityStrictPlugin pack (category policy, preset securityStrict) covering P13b, P19, P22, P24b, P25, P26.
 import { verifyCssExfilSurface, type CssExfilPolicy } from "../check/css-exfil/index"
-import { verifyHeaderPolicies, type RouteHeaderPolicy } from "../check/headers/index"
-import { checkInContextClickjacking, type ClickjackingSpec } from "../check/layout/index"
+import { type RouteHeaderPolicy } from "../check/headers/index"
+import { type ClickjackingSpec } from "../check/layout/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { RuleDiagnostic } from "../kernel/types"
-import { hasAnyFile, isCodeFile, isCssFile, isHtmlFile, makeDiag, readMatchingJson, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { hasAnyFile, isCodeFile, isCssFile, isHtmlFile, makeDiag, readMatchingJson, readTextFiles } from "./shared"
 
 const inContextClickjackingRule = defineRule({
   id: "security/incontext-clickjacking",
@@ -14,13 +16,13 @@ const inContextClickjackingRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "interval-proved",
   trustBoundary: "declarative stacking specs for sensitive actions",
-  needs: [],
+  needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /clickjacking\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<ClickjackingSpec>(ctx.project, /clickjacking\.json$/i)) {
-      const res = checkInContextClickjacking(data)
-      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt: res.receipt })
+    for (const { path, data } of readMatchingJson<ClickjackingSpec>(ctx, /clickjacking\.json$/i, out)) {
+      const { result: res, receipt } = ctx.check.clickjacking(data)
+      for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
     return out
   },
@@ -33,17 +35,10 @@ const piiTaintRule = defineRule({
   preset: "securityStrict",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static identifier taint patterns; full inter-procedural analysis runs in @ontoapp/screenproof/verify",
-  needs: [],
+  trustBoundary: "Resolved call graph and fixed point over the configured source and sink labels.",
+  needs: ["ast"],
   appliesTo: (p) => hasAnyFile(p, isCodeFile),
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isCodeFile),
-      pattern:
-        /\b(?:console\.(?:log|info|debug)|analytics\.track|localStorage\.setItem|sessionStorage\.setItem)\([^)]*\b(?:password|ssn|creditCard|apiKey|accessToken|secret|privateKey)\b/i,
-      message: (m) => `Potential PII/secret taint leak into sink: ${m[0].slice(0, 60)}.`,
-    }),
+  ...sourceHandler(portableHost.taint),
 })
 
 const xsLeakHeadersRule = defineRule({
@@ -54,15 +49,17 @@ const xsLeakHeadersRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
   trustBoundary: "declared route header policy specs",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /headers\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly routes: readonly RouteHeaderPolicy[] }>(ctx.project, /headers\.json$/i)) {
+    for (const { path, data } of readMatchingJson<{ readonly routes: readonly RouteHeaderPolicy[] }>(ctx, /headers\.json$/i, out)) {
       if (!Array.isArray(data.routes)) continue
-      const report = verifyHeaderPolicies(data.routes)
+      const { result: report, receipt } = ctx.check.headers(data.routes)
       for (const f of report.findings) {
-        out.push(makeDiag({ ctx, location: `${path}:${f.route}`, message: f.message, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" }))
+        out.push(
+          makeDiag({ ctx, location: `${path}:${f.route}`, message: f.message, receipt, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" })
+        )
       }
     }
     return out
@@ -76,34 +73,10 @@ const trustedTypesRule = defineRule({
   preset: "securityStrict",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static CSP header and HTML/code sink checks",
-  needs: [],
+  trustBoundary: "HTML policy declarations and Trusted Types factory flows in the loaded code.",
+  needs: ["ast"],
   appliesTo: (p) => hasAnyFile(p, (f) => isHtmlFile(f) || isCodeFile(f)),
-  run: (ctx) => {
-    const out: RuleDiagnostic[] = []
-    for (const file of readTextFiles(ctx.project, isHtmlFile)) {
-      if (/Content-Security-Policy/i.test(file.content) && !/require-trusted-types-for\s+['"]script['"]/i.test(file.content)) {
-        out.push(
-          makeDiag({
-            ctx,
-            location: `${file.path}:1`,
-            message: "CSP meta tag omits require-trusted-types-for 'script'.",
-            proofLevel: "static-ir-proved",
-            severity: "warn",
-          })
-        )
-      }
-    }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, isCodeFile),
-        pattern: /\.insertAdjacentHTML\s*\(|\brange\.createContextualFragment\s*\(/,
-        message: (m) => `Sink "${m[0].trim()}" requires a TrustedHTML policy under Trusted Types.`,
-      })
-    )
-    return out
-  },
+  ...sourceHandler(portableHost.sinks),
 })
 
 const ocapRule = defineRule({
@@ -113,17 +86,10 @@ const ocapRule = defineRule({
   preset: "securityStrict",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static ambient capability reference scan; full reachability runs in @ontoapp/screenproof/verify",
-  needs: [],
+  trustBoundary: "Reachable imports and transitive capabilities from the selected entry.",
+  needs: ["ast"],
   appliesTo: (p) => hasAnyFile(p, isCodeFile),
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isCodeFile),
-      pattern: /\b(?:document\.cookie|navigator\.clipboard|navigator\.geolocation|globalThis\.eval)\b/,
-      message: (m) => `Ambient capability "${m[0]}" violates oCap confinement; pass an explicit capability handle instead.`,
-      severity: "warn",
-    }),
+  ...sourceHandler(portableHost.capabilities),
 })
 
 const cssExfilRule = defineRule({

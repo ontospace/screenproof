@@ -4,7 +4,7 @@ import { parseCspDirective } from "./helpers"
 
 export interface CspSanitizerFinding {
   readonly code: "custom-sanitizer-unsafe" | "csp-trusted-types-wildcard" | "missing-require-trusted-types" | "csp-trusted-types-mismatch"
-  readonly severity: "error" | "warn"
+  readonly severity: "error" | "warn" | "inconclusive"
   readonly location: string
   readonly message: string
 }
@@ -18,6 +18,8 @@ export const verifyCustomSanitizers = (specs: readonly SanitizerSpec[], trustedS
     if (rep.ok) {
       trustedSanitizers.add(spec.name)
     } else {
+      if (rep.inconclusive)
+        findings.push({ code: "custom-sanitizer-unsafe", severity: "inconclusive", location: `sanitizer:${spec.name}`, message: rep.reason ?? "Incomplete rewrite check." })
       for (const f of rep.findings) {
         findings.push({
           code: "custom-sanitizer-unsafe",
@@ -35,25 +37,22 @@ export const verifyCustomSanitizers = (specs: readonly SanitizerSpec[], trustedS
 export const checkCspTrustedTypes = (cspHeaders: readonly string[], createdPolicies: readonly string[]): CspSanitizerFinding[] => {
   const findings: CspSanitizerFinding[] = []
   let hasRequire = false
-  const allowedPolicies = new Set<string>()
-  for (const csp of cspHeaders) {
+  // Enforcing policies apply together. A missing list is unrestricted,
+  // while an empty list permits no names.
+  const lists: Set<string>[] = []
+  let wildcard = false
+  const tokens = (value: string) => value.split(/[\t\n\f\r ]+/).filter(Boolean)
+  for (const csp of cspHeaders.flatMap((header) => header.split(","))) {
     const req = parseCspDirective(csp, "require-trusted-types-for")
-    if (req !== undefined && req.toLowerCase().includes("'script'")) hasRequire = true
+    if (req !== undefined && tokens(req).some((token) => token.toLowerCase() === "'script'")) hasRequire = true
     const tt = parseCspDirective(csp, "trusted-types")
-    if (tt !== undefined) {
-      for (const tok of tt.split(/\s+/).filter((t) => t.length > 0)) {
-        if (tok === "*") {
-          findings.push({
-            code: "csp-trusted-types-wildcard",
-            severity: "error",
-            location: "csp:trusted-types",
-            message: "CSP trusted-types directive uses wildcard '*', defeating policy allowlisting.",
-          })
-        }
-        allowedPolicies.add(tok)
-      }
-    }
+    if (tt === undefined) continue
+    const names = new Set(tokens(tt))
+    if (names.has("*")) wildcard = true
+    else lists.push(names)
   }
+  if (wildcard && lists.length === 0)
+    findings.push({ code: "csp-trusted-types-wildcard", severity: "error", location: "csp:trusted-types", message: "The effective Trusted Types policy permits any policy name." })
   if (!hasRequire) {
     findings.push({
       code: "missing-require-trusted-types",
@@ -63,7 +62,7 @@ export const checkCspTrustedTypes = (cspHeaders: readonly string[], createdPolic
     })
   }
   for (const p of createdPolicies) {
-    if (p !== "<dynamic>" && allowedPolicies.size > 0 && !allowedPolicies.has(p) && !allowedPolicies.has("*")) {
+    if (p !== "<dynamic>" && lists.some((names) => !names.has(p))) {
       findings.push({
         code: "csp-trusted-types-mismatch",
         severity: "error",

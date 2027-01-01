@@ -14,7 +14,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
-    title: "Manual database transaction leaks on throw or queries after terminal commit/rollback",
+    title: "Open manual transactions and queries on released clients",
     remediation: "Roll back manual transactions inside catch/finally on every error path, or prefer callback-scoped db.transaction().",
   },
   {
@@ -47,7 +47,7 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     severity: "error",
     proofLevel: "smt-proved",
     needs: ["ast", "bayleaf"],
-    title: "Distributed lock acquired without release in a finally block",
+    title: "Lock ownership can survive a function exit",
     remediation: "Release the acquired lock inside a finally block so thrown errors cannot leave it held.",
   },
 ]
@@ -57,11 +57,18 @@ const hasDbCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f
 const collectDbObligations = (
   ctx: FrameworkVerifyContext,
   ts: typeof import("typescript"),
-  extractCode: typeof import("./extract").extractDbObligationsFromCodeFile
+  extractCode: typeof import("./extract").extractDbObligationsFromCodeFile,
+  createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
 ): DbObligation[] => {
   const out: DbObligation[] = []
-  for (const f of ctx.codeFiles.filter((file) => isDbFileInScope(file, ctx.onlyFiles))) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile))
+  const inScope = ctx.codeFiles.filter((file) => isDbFileInScope(file, ctx.onlyFiles))
+  if (inScope.length === 0) return out
+  const prog = createProgram(
+    ts,
+    ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
+  )
+  for (const f of inScope) {
+    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile, prog))
   }
   return out
 }
@@ -72,8 +79,22 @@ const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOut
   const ts = await loadTypeScript()
   if (ts === undefined) return emptyVerifyOutput()
   const { extractDbObligationsFromCodeFile } = await import("./extract")
-  const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile)
+  const { createDataflowProgram } = await import("../../verify/ts-dataflow")
+  const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile, createDataflowProgram).filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true)
   if (obligations.length === 0) return emptyVerifyOutput()
+  if (ctx.skipSmt === true)
+    return {
+      findings: obligations.map((ob) => ({
+        code: ob.ruleId,
+        severity: "inconclusive" as const,
+        level: "unverified" as const,
+        location: `${ob.file}:${ob.line}`,
+        message: `Solver disabled for "${ob.subject}".`,
+      })),
+      proved: [],
+      coveredRuleIds: new Set(obligations.map((ob) => ob.ruleId)),
+      trustBoundary: [],
+    }
   const { verifyDbObligationsWithBayleaf } = await import("./compose")
   const batch = await verifyDbObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }

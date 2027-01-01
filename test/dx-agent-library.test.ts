@@ -154,16 +154,17 @@ describe("upgraded --agent JSON and pretty header", () => {
     expect(out.summaryByRule["core/postmessage-sandbox"]).toBe(3)
     expect(out.detectedFrameworks).toEqual(["react"])
     expect(out.mode).toBe("library")
-    expect(out.findings[0]?.fixable).toBe(true)
+    // A rule with an edit handler does not make this unrelated button editable.
+    expect(out.findings[0]?.fixable).toBe(false)
     expect(out.findings[0]?.remediation).toBeTruthy()
     expect(out.findings[0]?.codeFrame).toContain("> 2 | export const Btn")
-    expect(out.nextCommands.some((c) => c.includes("--fix"))).toBe(true)
+    expect(out.nextCommands.some((c) => c.includes("--fix"))).toBe(false)
     expect(out.nextCommands.some((c) => c.includes("Btn.tsx --agent"))).toBe(true)
 
     const pretty = formatPrettyReceipt(receipt, findings.slice(0, 1), { baseDir: dir, color: false, detectedFrameworks: ["react"], mode: "library" })
     expect(pretty).toContain("frameworks: react")
     expect(pretty).toContain("mode: library")
-    expect(pretty).toContain("Run with --fix")
+    expect(pretty).not.toContain("Run with --fix")
   })
 })
 
@@ -195,13 +196,14 @@ describe("smart init, --fix --diff, and --watch", () => {
     mkdirSync(join(dir, "src"), { recursive: true })
     const file = join(dir, "src/Btn.tsx")
     const orig =
-      'import { useState } from "react"\nexport function Counter() {\n  const [count, setCount] = useState(0)\n  return <button type="button" onClick={() => setCount(count + 1)}>{count}</button>\n}\n'
+      'import { useState } from "react"\nexport function Counter() {\n  const [count, setCount] = useState(0)\n  return <button type="button" onClick={() => { setCount(count + 1); setCount(count + 1) }}>{count}</button>\n}\n'
     writeFileSync(file, orig, "utf8")
 
     const res = runCli(["check", "src/", "--no-config", "--fix", "--dry-run", "--diff"], dir)
     expect(res.stdout).toContain("--- a/")
     expect(res.stdout).toContain("+++ b/")
     expect(res.stdout).toContain("@@ -")
+    expect(res.stdout).toContain("Run with --fix")
     expect(readFileSync(file, "utf8")).toBe(orig)
 
     const unit = formatUnifiedAutofixDiff([{ file: "a.tsx", line: 3, code: "security/noopener", before: "old", after: "new" }])

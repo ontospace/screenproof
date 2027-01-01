@@ -5,7 +5,8 @@
     "": {
       "name": "@ontoapp/screenproof",
       "dependencies": {
-        "@ontoapp/bayleaf": "^0.9.0",
+        "@eslint-community/regexpp": "4.12.4",
+        "@ontoapp/bayleaf": "^0.10.1",
         "tsrs": "7.1.0",
         "typescript": "^5.9.0",
       },
@@ -33,7 +34,9 @@
     },
   },
   "packages": {
-    "@ontoapp/bayleaf": ["@ontoapp/bayleaf@0.9.0", "", { "bin": { "dafny": "bin/bayleaf.mjs", "bayleaf": "bin/bayleaf.mjs" } }, "sha512-2wb/3ln2SD7e+4uPmyBZxTWzLa9xMQaeWp0aU02Fj487KqN46gowGC/lBi5vPSJNwoF7f/jlZuSKyq4jxE/eDA=="],
+    "@eslint-community/regexpp": ["@eslint-community/regexpp@4.12.4", "", {}, "sha512-1qH3WeISXHFS8P3QI0lntHlMrlfTh1OarxlRbPNDEkSCqoyXC3apBE7MDyRKOL8HpuW48aQtff30wvEFww/4ww=="],
+
+    "@ontoapp/bayleaf": ["@ontoapp/bayleaf@0.10.1", "", { "bin": { "dafny": "bin/bayleaf.mjs", "bayleaf": "bin/bayleaf.mjs" } }, "sha512-trSiC4YLVmoZVqoun4GY0FeUgQkBdR2DZqpSSd+GlMaN13lNrteV2V6V05LbCg6i8O+R/DFs/3bZe+p3TrxJ2A=="],
 
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.83.0", "", { "os": "android", "cpu": "arm" }, "sha512-4VohJpL1r/O4fGE1jMOQvyDIAw59BTcQP/Y2k4McA+3TuI0xLX8osXPm5q18+B6KrMJ7xhPWiVgcYKQbkCBfPA=="],
 

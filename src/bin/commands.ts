@@ -2,12 +2,13 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { formatReceiptMarkdown, type VerificationReceipt } from "../receipt"
-import type { Statechart } from "../statechart/types"
-import { exportStatechartMermaid, verifyStatechart } from "../statechart/verify"
+import { checkDeclaredChart, type DeclaredChart } from "../check/statechart/report"
+import { chartSchema } from "../plugins/model-core"
+import { exportStatechartMermaid } from "../statechart/verify"
 import { decodeReplayToken } from "../testing/index"
 import { formatAgentReceiptOutput as formatAgentReceipt, type AgentFormatMeta } from "./agent-output"
 import { filterRulesByPreset, filterRulesByProfile, findRuleById } from "./catalog"
-import { EXIT_FAIL, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
+import { EXIT_FAIL, EXIT_INCONCLUSIVE, EXIT_OK, EXIT_USAGE, type ParsedCli } from "./cli-args"
 import { formatReceiptOutput, type OutputFormat } from "./format"
 import { runSmartInitCommand as runInitCommand } from "./init-cmd"
 import { loadSkillDoc } from "./skill-loader"
@@ -28,6 +29,14 @@ export const readJsonFile = <T>(filePath: string): T => {
     throw new Error(`Invalid JSON in ${filePath}: ${err instanceof Error ? err.message : String(err)}`)
   }
 }
+
+export const decodeChart = (data: unknown, file: string): DeclaredChart => {
+  const error = chartSchema.validate(data, file)
+  if (error) throw new Error("Invalid statechart. " + error)
+  return data as DeclaredChart
+}
+
+export const readChart = (file: string): DeclaredChart => decodeChart(readJsonFile<unknown>(file), file)
 
 /** Write a `VerificationReceipt` to disk when `--receipt` is provided. */
 export const writeReceiptFile = (receiptPath: string | undefined, receipt: VerificationReceipt): void => {
@@ -156,9 +165,9 @@ export const runStatechartCommand = (cli: ParsedCli): number => {
     process.stderr.write("Missing statechart JSON file. Usage: screenproof statechart <file> [--mermaid]\n")
     return EXIT_USAGE
   }
-  let chart: Statechart
+  let chart: DeclaredChart
   try {
-    chart = readJsonFile<Statechart>(file)
+    chart = readChart(file)
   } catch (err: unknown) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
     return EXIT_USAGE
@@ -167,14 +176,16 @@ export const runStatechartCommand = (cli: ParsedCli): number => {
     process.stdout.write(exportStatechartMermaid(chart))
     return EXIT_OK
   }
-  const report = verifyStatechart(chart)
+  const report = checkDeclaredChart(chart)
+  const failed = report.findings.some((f) => f.severity === "error")
+  const status = failed ? "FAIL" : report.inconclusive ? "INCONCLUSIVE" : "PASS"
   if (cli.json || cli.agent) {
     writeCliJson(cli, report)
   } else {
-    process.stdout.write(`Statechart ${report.ok ? "PASS" : "FAIL"}: ${chart.id} (${report.reachableNodes.length} reachable, ${report.findings.length} finding(s))\n`)
+    process.stdout.write(`Statechart ${status}: ${chart.id} (${report.reachableNodes.length} reachable, ${report.findings.length} finding(s))\n`)
     for (const f of report.findings) {
       process.stdout.write(`  ${f.severity.toUpperCase()} ${f.code} (${f.nodeId}): ${f.message}\n`)
     }
   }
-  return report.ok ? EXIT_OK : EXIT_FAIL
+  return failed ? EXIT_FAIL : report.inconclusive ? EXIT_INCONCLUSIVE : EXIT_OK
 }

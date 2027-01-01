@@ -1,0 +1,142 @@
+import { unwrapExpr, type TsExpression } from "../ast-utils"
+import { lowerExprStmt, lowerIncrement } from "./lower-control"
+import { lowerTsExpr, type ExprLowerCtx } from "./lower-expr"
+import { lowerNullishEquality } from "./lower-expr-guards"
+import { inferExprType } from "./lower-expr-types"
+import { resolveTypeAlias } from "./lower-types"
+import { lowerUtf16Binary } from "./lower-utf16"
+import { forkFlow, pendingCondition, unsupportedStatement, type FlowScope } from "./statement-transfers"
+import { prepareSwitchBindings, type SwitchBindings, type SwitchSymbol } from "./switch-bindings"
+import type { IrExpr, IrStmt, IrType } from "./types"
+
+type Switch = import("typescript").SwitchStatement
+type Clause = import("typescript").CaseOrDefaultClause
+type Fresh = (prefix: string) => string
+
+const variable = (name: string): IrExpr => ({ kind: "var", name })
+const bool = (value: boolean): IrExpr => ({ kind: "bool", value })
+const not = (expr: IrExpr): IrExpr => ({ kind: "unop", op: "!", expr })
+const set = (target: string, value: IrExpr): IrStmt => ({ kind: "assign", target, value })
+const flag = (name: string): IrStmt => ({ kind: "varDecl", name, type: { kind: "prim", name: "bool" }, init: bool(false), mutable: true })
+
+interface Operand {
+  readonly value: IrExpr
+  readonly steps: readonly IrStmt[]
+}
+
+const save = (value: IrExpr, name: string, type: IrType): IrStmt => ({
+  kind: "varDecl",
+  name,
+  init: value,
+  ...(type.kind === "unknown" ? {} : { type }),
+  mutable: false,
+})
+
+/** Selector effects happen before comparison and only when reached. Calls
+ * keep the same IR as ordinary expressions, including reference effects. */
+const lowerSelector = (source: TsExpression, ctx: ExprLowerCtx, fresh: Fresh): Operand => {
+  const { ts } = ctx
+  const expr = unwrapExpr(ts, source)
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    const right = lowerSelector(expr.right, ctx, fresh)
+    return { value: right.value, steps: [...lowerExprStmt(expr.left, ts, ctx), ...right.steps] }
+  }
+
+  if (ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr) || ts.isBinaryExpression(expr)) {
+    const steps = lowerIncrement(expr, ts, ctx)
+    const assignment = steps[0]
+    if (assignment?.kind === "assign") {
+      const current = variable(assignment.target)
+      if (!ts.isPostfixUnaryExpression(expr)) return { value: current, steps }
+      const type = inferExprType(current, ctx)
+      const before = fresh("spSwitchOld")
+      return { value: variable(before), steps: [save(current, before, type), ...steps] }
+    }
+  }
+  return { steps: [], value: lowerTsExpr(source, ctx) }
+}
+
+const family = (type: IrType, ctx: ExprLowerCtx): string | undefined => {
+  const resolved = resolveTypeAlias(type, ctx.typeDecls)
+  if (resolved.kind === "option") return resolved.absentOnly ? undefined : family(resolved.inner, ctx)
+  if (resolved.kind === "literal") return typeof resolved.value
+  if (resolved.kind !== "prim") return undefined
+  if (resolved.runtime === "bigint") return "bigint"
+  if (resolved.name === "int" || resolved.name === "real" || resolved.name === "nat") return "number"
+  return resolved.name === "bool" ? "boolean" : resolved.name
+}
+
+const strictEqual = (left: IrExpr, right: IrExpr, ctx: ExprLowerCtx): IrExpr => {
+  const utf16 = lowerUtf16Binary(left, right, "==", true, ctx)
+  if (utf16) return utf16
+  const nullish = lowerNullishEquality(left, right, "==", true, ctx)
+  if (nullish) return nullish
+  const leftType = resolveTypeAlias(inferExprType(left, ctx), ctx.typeDecls)
+  const rightType = resolveTypeAlias(inferExprType(right, ctx), ctx.typeDecls)
+  const l = family(leftType, ctx)
+  const r = family(rightType, ctx)
+  if (l && r && l !== r && (leftType.kind !== "option" || rightType.kind !== "option")) return bool(false)
+  return { kind: "binop", op: "==", strict: true, left, right }
+}
+
+/** Evaluate the discriminant once, then find the first matching selector.
+ * The default is a fallback entry, independent of its position. The body
+ * executes each reached clause once, without evaluating its selector again. */
+export const lowerSwitchStmt = (
+  stmt: Switch,
+  ctx: ExprLowerCtx,
+  fresh: Fresh,
+  scope: FlowScope,
+  lowerClause: (clause: Clause, scope: FlowScope, bindings: SwitchBindings) => readonly IrStmt[],
+  symbolOf: SwitchSymbol
+): readonly IrStmt[] => {
+  const bindings = prepareSwitchBindings(stmt.caseBlock.clauses, ctx, fresh, symbolOf)
+  if (typeof bindings === "string") return [unsupportedStatement(stmt, ctx, bindings)]
+  const { ts } = ctx
+  const locals = new Map(bindings.ctx.irVarTypes)
+  const exprCtx: ExprLowerCtx = { ...bindings.ctx, irVarTypes: locals }
+  const capture = ({ value, steps }: Operand, prefix: string, context: ExprLowerCtx): Operand => {
+    if (value.kind === "null" || value.kind === "int" || value.kind === "real" || value.kind === "string" || value.kind === "bool") return { value, steps }
+    const type = inferExprType(value, context)
+    const name = fresh(prefix)
+    locals.set(name, type)
+    return { value: variable(name), steps: [...steps, save(value, name, type)] }
+  }
+  const disc = capture(lowerSelector(stmt.expression, ctx, fresh), "spSwitchValue", ctx)
+  if (!stmt.caseBlock.clauses.length) return disc.steps
+
+  const matched = fresh("spSwitchMatched")
+  const active = fresh("spSwitchActive")
+  const selectors: IrStmt[] = [flag(matched), flag(active)]
+  const clauses: { readonly starts: IrExpr; readonly body: readonly IrStmt[]; readonly escaped: IrExpr | undefined }[] = []
+  const clauseEffects = forkFlow(scope)
+  for (const clause of stmt.caseBlock.clauses) {
+    let starts: IrExpr = not(variable(matched))
+    if (ts.isCaseClause(clause)) {
+      const name = fresh("spSwitchEntry")
+      starts = variable(name)
+      const value = capture(lowerSelector(clause.expression, exprCtx, fresh), "spSwitchCase", exprCtx)
+      const compare = strictEqual(disc.value, value.value, exprCtx)
+      selectors.push(flag(name), {
+        kind: "if",
+        cond: not(variable(matched)),
+        thenBranch: [...value.steps, set(name, compare), set(matched, variable(name))],
+      })
+    }
+    const flow = forkFlow(scope)
+    const body = lowerClause(clause, flow, bindings)
+    clauses.push({ starts, body, escaped: pendingCondition(flow.pending) })
+    for (const transfer of flow.pending) clauseEffects.pending.add(transfer)
+  }
+  for (const transfer of clauseEffects.pending) scope.pending.add(transfer)
+  const stopped = clauseEffects.pending.size ? fresh("spSwitchStopped") : undefined
+  const execution = clauses.map(({ starts, body, escaped }): IrStmt => {
+    const reached: IrExpr = { kind: "binop", op: "||", left: variable(active), right: starts }
+    return {
+      kind: "if",
+      cond: stopped ? { kind: "binop", op: "&&", left: not(variable(stopped)), right: reached } : reached,
+      thenBranch: [set(active, bool(true)), ...body, ...(stopped && escaped ? [set(stopped, escaped)] : [])],
+    }
+  })
+  return [{ kind: "block", stmts: [...disc.steps, ...bindings.prelude, ...bindings.lower([...selectors, ...(stopped ? [flag(stopped)] : []), ...execution])] }]
+}

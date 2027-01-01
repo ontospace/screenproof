@@ -639,4 +639,64 @@ module NextjsServerKernel {
       }
     }
   }
+
+  // Source composition binds each observed throw to its allocation token.
+  datatype SourceSignalOp = RaisedSourceSignal(token: nat) | FinishSourceThrow(token: nat) | FinishSourceNormally
+  datatype SourceSignalState = SourceSignalState(raised: set<nat>, delivered: Option<nat>)
+
+  function InitSourceSignal(): SourceSignalState {
+    SourceSignalState({}, None)
+  }
+
+  function StepSourceSignal(s: SourceSignalState, op: SourceSignalOp): SourceSignalState {
+    match op
+      case RaisedSourceSignal(token) => SourceSignalState(s.raised + {token}, s.delivered)
+      case FinishSourceThrow(token) => SourceSignalState(s.raised, Some(token))
+      case FinishSourceNormally => SourceSignalState(s.raised, None)
+  }
+
+  predicate SourceSignalPreserved(s: SourceSignalState, token: nat) {
+    token !in s.raised || s.delivered == Some(token)
+  }
+
+  // Logical input partitions of a single cache site before storage. Argument and bound-value
+  // entries are serializable strings. The extra unstable_cache component is its actual join.
+  datatype SourceCacheKey = SourceCacheKey(arguments: seq<seq<int>>, bound: seq<seq<int>>, extra: seq<int>)
+
+  predicate CacheKeyPreservesTenant(a: SourceCacheKey, b: SourceCacheKey, tenantA: seq<seq<int>>, tenantB: seq<seq<int>>) {
+    a == b ==> tenantA == tenantB
+  }
+
+  // A source identity check takes effect only on the modeled success continuation.
+  datatype SourceAuthOp = SourceIdentityCheck(token: nat, verified: bool) | SourceIdentityChanged(token: nat) | SourcePersistentWrite
+  datatype SourceAuthState = SourceAuthState(authenticated: set<nat>, writesBeforeAuth: nat)
+
+  function InitSourceAuth(): SourceAuthState {
+    SourceAuthState({}, 0)
+  }
+
+  function StepSourceAuth(s: SourceAuthState, op: SourceAuthOp): SourceAuthState {
+    match op
+      case SourceIdentityCheck(token, verified) => SourceAuthState(if verified then s.authenticated + {token} else s.authenticated, s.writesBeforeAuth)
+      case SourceIdentityChanged(token) => SourceAuthState(s.authenticated - {token}, s.writesBeforeAuth)
+      case SourcePersistentWrite => SourceAuthState(s.authenticated, s.writesBeforeAuth + (if s.authenticated != {} then 0 else 1))
+  }
+
+  predicate SourceWritesAuthorized(s: SourceAuthState) {
+    s.writesBeforeAuth == 0
+  }
+
+  lemma SameFixedFrameImpliesSameSegment(prefix: seq<int>, first: seq<int>, second: seq<int>, suffix: seq<int>)
+    requires prefix + first + suffix == prefix + second + suffix
+    ensures first == second
+  {
+    assert |prefix + first + suffix| == |prefix| + |first| + |suffix|;
+    assert |prefix + second + suffix| == |prefix| + |second| + |suffix|;
+    assert |first| == |second|;
+    assert (prefix + first + suffix)[..|prefix| + |first|] == prefix + first;
+    assert (prefix + second + suffix)[..|prefix| + |second|] == prefix + second;
+    assert prefix + first == prefix + second;
+    assert (prefix + first)[|prefix|..] == first;
+    assert (prefix + second)[|prefix|..] == second;
+  }
 }

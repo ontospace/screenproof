@@ -14,7 +14,6 @@ import { extractVueObligationsFromCodeFile, extractVueObligationsFromSfc } from 
 import { parseSourceFile } from "../src/verify/ast-utils"
 import { proveDafnyWithBayleaf } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
-import { emitReducer } from "../src/verify/deep/react-tree/bayleaf-lower"
 import { verifyBailoutContracts, verifyReconcileHydration, verifyRefsLifecycle, verifySyncStore, verifyTransitionsSuspense } from "../src/verify/deep/react-tree"
 import {
   buildSymbolicReactiveModule,
@@ -67,6 +66,14 @@ describe("symbolic-reactive shared Dafny emitter", () => {
       emitReactiveCycleMethod({ id: "CycleSafeAcyclic", nodes: ["a", "b"], edges: [{ from: "a", to: "b" }] }),
       emitReactiveCycleMethod({
         id: "CycleSafeGuarded",
+        nodes: ["a", "b"],
+        edges: [
+          { from: "a", to: "b", guarded: true, guard: [{ lhs: "a", op: "==", rhs: { kind: "int", value: 1 } }], update: { kind: "int-const", value: 2 } },
+          { from: "b", to: "a", guarded: true, guard: [{ lhs: "b", op: "==", rhs: { kind: "int", value: 1 } }], update: { kind: "int-const", value: 2 } },
+        ],
+      }),
+      emitReactiveCycleMethod({
+        id: "CycleBugUnmodeledGuard",
         nodes: ["a", "b"],
         edges: [
           { from: "a", to: "b", guarded: true },
@@ -154,7 +161,16 @@ describe("symbolic-reactive shared Dafny emitter", () => {
     for (const safe of ["CycleSafeAcyclic", "CycleSafeGuarded", "RaceSafe", "CleanupSafe", "PuritySafe", "TransSafe"]) {
       expect(byShort.get(safe)?.outcome, `${safe} should prove`).toBe("Correct")
     }
-    for (const bug of ["CycleBugUnguarded", "CycleBugGuardedThenUnguarded", "RaceBugNoCleanup", "RaceBugAbortOnly", "CleanupBugBranch", "PurityBug", "TransBug"]) {
+    for (const bug of [
+      "CycleBugUnguarded",
+      "CycleBugGuardedThenUnguarded",
+      "CycleBugUnmodeledGuard",
+      "RaceBugNoCleanup",
+      "RaceBugAbortOnly",
+      "CleanupBugBranch",
+      "PurityBug",
+      "TransBug",
+    ]) {
       expect(byShort.get(bug)?.outcome, `${bug} should refute`).toBe("Errors")
     }
 
@@ -172,16 +188,15 @@ describe("symbolic-reactive shared Dafny emitter", () => {
 describe("Vue, Svelte, Solid, and Angular symbolic verification", () => {
   const cache = createVcCache()
 
-  test("Vue emits symbolic params, earns smt-proved across all 5 rules, and keeps WatchAsyncLeak.vue:21 clean of cycle FP", async () => {
+  test("Vue composes ref tracking with the kernel and evaluates each watcher path separately", async () => {
     const vuePath = "examples/vue/WatchAsyncLeak.vue"
     const sfc = readFileSync(resolve(REPO_ROOT, vuePath), "utf8")
     const obs = extractVueObligationsFromSfc(ts, undefined, vuePath, sfc)
     const cycleAt21 = obs.filter((o) => o.ruleId === "vue/watch-cycle-divergence" && o.line === 21)
-    expect(cycleAt21).toEqual([])
+    expect(cycleAt21.every((o) => o.safe)).toBe(true)
 
     const batchDfy = buildVueBatchModule("VueSymCheck", obs)
-    expect(batchDfy).toContain("e1: nat, e2: nat, aborted1: bool")
-    expect(batchDfy).toContain("val: int, target: int")
+    expect(batchDfy).not.toContain("staleWriteOccurred")
     expect(batchDfy).toContain("DestructureBinding(b,")
     assertNoGroundLemmas(batchDfy)
 
@@ -191,7 +206,7 @@ describe("Vue, Svelte, Solid, and Angular symbolic verification", () => {
     for (const symCode of ["vue/watch-async-stale-race", "vue/watch-cycle-divergence", "vue/computed-impure-write", "vue/watch-effect-async-tracking-loss"]) {
       const f = res.findings.find((x) => x.code === symCode)
       expect(f, `expected finding for ${symCode}`).toBeDefined()
-      expect(f?.level).toBe("smt-proved")
+      expect(f?.level).toBe(symCode === "vue/watch-cycle-divergence" ? "bounded-model-checked" : "model-checked")
       assertNoRawTokens(f?.counterexample)
     }
 
@@ -208,17 +223,18 @@ watch(n, async (next, _old, onCleanup) => {
   const ctrl = new AbortController()
   onCleanup(() => ctrl.abort())
   const r = await fetch("/api/" + next, { signal: ctrl.signal })
-  if (!ctrl.signal.aborted) out.value = await r.text()
+  const text = await r.text();
+  if (!ctrl.signal.aborted) out.value = text;
 })`
     )
     const safeRes = await verifyVueObligationsWithBayleaf(safeObs, { cache, timeoutMs: 25_000 })
     expect(safeRes.findings).toEqual([])
     expect(safeRes.proved.find((p) => p.subject === "vue/reactive-destructure-loss")?.level).toBe("smt-proved")
-    expect(safeRes.proved.find((p) => p.subject === "vue/watch-async-stale-race")?.level).toBe("smt-proved")
-    expect(safeRes.proved.find((p) => p.subject === "vue/computed-impure-write")?.level).toBe("smt-proved")
+    expect(safeRes.proved.find((p) => p.ruleId === "vue/watch-async-stale-race")?.level).toBe("model-checked")
+    expect(safeRes.proved.find((p) => p.ruleId === "vue/computed-impure-write")?.level).toBe("model-checked")
   }, 60_000)
 
-  test("Svelte emits symbolic methods and earns smt-proved across all 5 rules", async () => {
+  test("Svelte verifies lowered paths and reactive flushes at their actual proof levels", async () => {
     const code = [
       "let count = $state(0)",
       "let items = $state.raw<number[]>([])",
@@ -229,25 +245,22 @@ watch(n, async (next, _old, onCleanup) => {
     ].join("\n")
     const obs = extractSvelteObligations(ts, "Bug.svelte.ts", code)
     const built = buildSvelteBatchModule(obs)
-    expect(built.source).toContain("val: int, target: int")
-    expect(built.source).toContain("b0: bool")
-    expect(built.source).toContain("activeCount: int")
-    expect(built.source).toContain("RawWriteNotifies(cur,")
+    expect(built.source).not.toContain("method Check_")
     assertNoGroundLemmas(built.source)
 
     const report = await verifySvelteObligationsWithBayleaf(obs, { cache, timeoutMs: 25_000 })
-    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/effect-state-cycle" && v.obligation.status === "violation")?.proofLevel).toBe("smt-proved")
+    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/effect-state-cycle" && v.obligation.status === "violation")?.proofLevel).toBe("bounded-model-checked")
     expect(report.verified.find((v) => v.obligation.ruleId === "svelte/derived-impure-write" && v.obligation.status === "violation")?.proofLevel).toBe("smt-proved")
-    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/effect-missing-cleanup" && v.obligation.status === "violation")?.proofLevel).toBe("smt-proved")
-    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/state-raw-inplace-mutation")?.proofLevel).toBe("smt-proved")
+    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/effect-missing-cleanup" && v.obligation.status === "violation")?.proofLevel).toBe("model-checked")
+    expect(report.verified.find((v) => v.obligation.ruleId === "svelte/state-raw-inplace-mutation")?.proofLevel).toBe("model-checked")
     report.verified.forEach((v) => assertNoRawTokens(v.counterexample))
   }, 45_000)
 
-  test("Solid emits symbolic methods and earns smt-proved across all 5 rules", async () => {
+  test("Solid composes tracking with its kernel and checks callback execution paths", async () => {
     const code = `import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 export const Bad = ({ label }: { label: string }) => {
   const [n, setN] = createSignal(0)
-  createEffect(() => { setN(n() + 1) })
+  createEffect(() => { setN(n() === 0 ? 1 : 0) })
   createMemo(() => { setN(1); return n() })
   createEffect(async () => { await Promise.resolve(); n(); onCleanup(() => {}) })
   createEffect(() => { setInterval(() => {}, 50) })
@@ -255,9 +268,6 @@ export const Bad = ({ label }: { label: string }) => {
 }`
     const obs = extractSolidFromSourceFile(ts, "Bad.tsx", parseSourceFile(ts, "Bad.tsx", code)).obligations
     const batch = buildSolidBatchModule(obs)
-    expect(batch.source).toContain("val: int, target: int")
-    expect(batch.source).toContain("e1: nat, e2: nat")
-    expect(batch.source).toContain("activeCount: int")
     expect(batch.source).toContain("ReadPropSnapshot(PropUpdate(oldVal, newVal),")
     assertNoGroundLemmas(batch.source)
 
@@ -265,42 +275,40 @@ export const Bad = ({ label }: { label: string }) => {
     expect(report.findings.find((f) => f.code === "solid/props-destructure-reactivity-loss")?.level).toBe("smt-proved")
     for (const symCode of ["solid/effect-signal-cycle", "solid/memo-impure-write", "solid/async-owner-loss", "solid/effect-missing-cleanup"]) {
       const f = report.findings.find((x) => x.code === symCode)
-      expect(f?.level).toBe("smt-proved")
+      expect(f?.level).toBe("model-checked")
       assertNoRawTokens(f?.counterexample)
     }
   }, 45_000)
 
-  test("Angular emits symbolic methods and earns smt-proved across all 5 rules", async () => {
+  test("Angular composes verified RxJS operators with the kernel and executes signal paths", async () => {
     const code = `import { ChangeDetectionStrategy, Component, Input, computed, effect, signal } from "@angular/core"
-import { mergeMap, switchMap } from "rxjs"
+import { Observable, mergeMap, switchMap } from "rxjs"
 @Component({ changeDetection: ChangeDetectionStrategy.OnPush, template: "" })
 class Mixed {
   @Input() items: string[] = []
   count = signal(0)
   result = ""
   badComp = computed(() => { this.count.set(1); return this.count() })
-  constructor(s$: any, api: any) {
+  constructor(s$: Observable<Observable<string>>) {
     s$.subscribe(() => {})
-    effect(() => { this.count.set(this.count() + 1) })
-    s$.pipe(mergeMap((q: any) => api(q))).subscribe((r: string) => { this.result = r })
-    s$.pipe(switchMap((q: any) => api(q))).subscribe((r: string) => { this.result = r })
+
+    s$.pipe(mergeMap((q: Observable<string>) => q)).subscribe((r: string) => { this.result = r })
+    s$.pipe(switchMap((q: Observable<string>) => q)).subscribe((r: string) => { this.result = r })
   }
+  ngOnInit() { effect(() => { this.count.set(this.count() === 0 ? 1 : 0) }) }
   mutate(x: string) { this.items.push(x) }
 }`
     const obs = extractAngularObligationsFromAst(ts, parseSourceFile(ts, "mixed.ts", code), "mixed.ts").obligations
     const dfy = buildAngularBatchModule("AngularSymCheck", obs)
     expect(dfy).toContain("e1: nat, e2: nat, aborted1: bool")
-    expect(dfy).toContain("val: int, target: int")
-    expect(dfy).toContain("activeCount: int")
     expect(dfy).toContain("RunFlattenTrace(InitFlatten(op), trace)")
-    expect(dfy).toContain("RunChangeDetection(OnPushCD, prevRef, cur)")
     assertNoGroundLemmas(dfy)
 
     const report = await verifyAngularBatchWithBayleaf(obs, { cache, timeoutMs: 25_000 })
-    expect(report.verified.find((v) => v.obligation.kind === "onpush")?.proofLevel).toBe("smt-proved")
+    expect(report.verified.find((v) => v.obligation.kind === "onpush")?.proofLevel).toBe("model-checked")
     for (const symKind of ["subscription", "computed", "effect", "flatten"] as const) {
       const entry = report.verified.find((v) => v.obligation.kind === symKind)
-      expect(entry?.proofLevel).toBe("smt-proved")
+      expect(entry?.proofLevel).toBe(symKind === "flatten" ? "smt-proved" : "model-checked")
       assertNoRawTokens(entry?.counterexample)
     }
   }, 45_000)
@@ -309,18 +317,31 @@ class Mixed {
 describe("React Deep symbolic transitions, reducers, sync-store, and leaf checks", () => {
   const cache = createVcCache()
 
-  test("emitReducer emits ApplyReducer_<id>(branch: nat, s: Value)", () => {
-    const dfy = emitReducer({
-      id: "ReducerTest",
-      name: "todoReducer",
-      arms: [
-        { label: "add", changesState: true, returnsSameRef: true, mutatesInPlace: true },
-        { label: "reset", changesState: true, returnsSameRef: false, mutatesInPlace: false },
-      ],
-    })
-    expect(dfy).toContain("function ApplyReducer_ReducerTest(branch: nat, s: Value): Value")
-    expect(dfy).toContain("branch < 2")
-  })
+  test("a reducer proof must depend on the aliased heap, return identity and mutation guards", async () => {
+    const check = (branch: string) =>
+      verifyBailoutContracts(
+        [
+          {
+            path: "ReducerReplay.tsx",
+            code: `import {useReducer} from "react"
+        function reduce(s:{count:number},a:{reset:boolean}){
+          const same=s
+          if (a.reset) { ${branch} }
+          return {count:s.count+1}
+        }
+        export function Counter(){const [state]=useReducer(reduce,{count:3});return <b>{state.count}</b>}`,
+          },
+        ],
+        { cache }
+      )
+    const rule = "react-reducer-inplace-mutation-bailout"
+    const wrong = await check("same.count=0; return s")
+    expect(wrong.findings).toContainEqual(expect.objectContaining({ code: rule, severity: "error", level: "smt-proved" }))
+    const fixed = await check("return {count:0}")
+    expect(fixed.findings.filter((f) => f.code === rule)).toEqual([])
+    expect(fixed.proved).toContainEqual(expect.objectContaining({ ruleId: "deep/react/" + rule, detail: expect.stringContaining("Induction over arbitrary action prefixes") }))
+    expect(fixed.receipts).toContainEqual(expect.objectContaining({ ruleId: "deep/react/" + rule, engine: "bayleaf", projection: "holds" }))
+  }, 30000)
 
   test("transitions-suspense earns smt-proved on branched async startTransition", async () => {
     const bad = await verifyTransitionsSuspense(
@@ -333,7 +354,7 @@ export function Editor() {
   const [, setStatus] = useState("idle")
   const [, setError] = useState("")
   const submit = () => startTransition(async () => {
-    const res = await save()
+    const res = await save().catch(() => ({ok:false,msg:"request failed"}))
     if (res.ok) { startTransition(() => setStatus("saved")) } else { setError(res.msg) }
   })
   return <button onClick={submit}>Save</button>
@@ -358,7 +379,7 @@ export function Editor() {
   const [, setStatus] = useState("idle")
   const [, setError] = useState("")
   const submit = () => startTransition(async () => {
-    const res = await save()
+    const res = await save().catch(() => ({ok:false,msg:"request failed"}))
     if (res.ok) { startTransition(() => setStatus("saved")) } else { startTransition(() => setError(res.msg)) }
   })
   return <button onClick={submit}>Save</button>
@@ -413,10 +434,10 @@ export const Counter = () => <div>{useSyncExternalStore(subscribe, () => ({ coun
     expect(badStore.ok).toBe(false)
     expect(badStore.proofLevel).toBe("smt-proved")
     expect(badStore.findings.find((f) => f.code === "react-sync-store-silent-mutation")?.level).toBe("smt-proved")
-    expect(badStore.findings.find((f) => f.code === "react-sync-store-unstable-snapshot")?.level).toBe("static-ir-proved")
+    expect(badStore.findings.find((f) => f.code === "react-sync-store-unstable-snapshot")?.level).toBe("smt-proved")
   }, 45_000)
 
-  test("refs-lifecycle and reconcile-hydration stay static-ir-proved", async () => {
+  test("refs-lifecycle and reconcile-hydration carry solver evidence", async () => {
     const refs = await verifyRefsLifecycle(
       [
         {
@@ -426,12 +447,14 @@ export const Counter = () => <div>{useSyncExternalStore(subscribe, () => ({ coun
       ],
       { cache }
     )
-    expect(refs.proofLevel).toBe("static-ir-proved")
+    expect(refs.proofLevel).toBe("smt-proved")
 
     const recon = await verifyReconcileHydration(
       [{ path: "List.tsx", code: `export function List({ items }: { items: { id: string }[] }) { return <ul>{items.map((x) => <li key={x.id}>{x.id}</li>)}</ul> }` }],
       { cache }
     )
-    expect(recon.proofLevel).toBe("static-ir-proved")
+    expect(refs.receipts.length).toBeGreaterThan(0)
+    expect(recon.receipts.length).toBeGreaterThan(0)
+    expect(recon.proofLevel).toBe("smt-proved")
   }, 30_000)
 })

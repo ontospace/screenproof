@@ -1,0 +1,498 @@
+import { JS_VALUE_PRELUDE } from "./js-value-model"
+import { safeIntegerInput, scalarConversion } from "./order-bigint"
+import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
+import { withSlotObligations } from "./slot-invariants"
+import { specializeExact } from "./order-exact"
+import { inferCounterBounds } from "./order-loop-induction"
+import { createNumberDomainGuard } from "./number-domain-guard"
+import { collectionOperation } from "./order-map-keys"
+import { aggregateCall, aggregateValue, boundQuantifier, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
+import { nativeFloatDecl, nativeFloatType, nativeValueType, fpBinary, fpConstant, fpUnary, fpExtremum, fpSameValue, fpValue } from "./native-float"
+import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
+import { cannotEncode, encodeNumber, orderedComparison, orderedExtremum, orderedUnary, orderedUtf16Arguments, rank as orderRank, term, type Form, type Term } from "./number-order"
+import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
+import { floatUtf16Arguments, floatUtf16Comparison } from "./utf16-fp"
+import { UTF16_RETURN_TYPES } from "./utf16-model"
+
+interface Binding {
+  readonly form: Form
+  readonly type?: IrType
+}
+interface Signature {
+  readonly paramForms: readonly Form[]
+  readonly result: Binding
+  readonly used: boolean
+}
+interface Compiled extends Signature {
+  readonly fn: IrFunction
+}
+const numericOps = new Set(["+", "-", "*", "/", "%"])
+const raw = (v: Term): IrExpr => (v.form === "rank" ? cannotEncode() : v.expr)
+const num = (expr: IrExpr): Term => term(expr, "integer", PRIM_INT)
+const bool = (expr: IrExpr): Term => term(expr, "other", PRIM_BOOL)
+/** Translate a dependency closure as a unit. Unsupported arithmetic must go
+ * to the Float64 solver. Arithmetic on array indices remains mathematical
+ * integer arithmetic, separated from the ordered elements they select. */
+export const createOrderCompiler = (mod: IrModule, fp = false) => {
+  const rank = fp ? fpValue : orderRank
+  const literal = fp ? fpConstant : encodeNumber
+  const compare = fp ? fpBinary : orderedComparison
+  const unary = fp ? fpUnary : orderedUnary
+  const extremum = fp ? fpExtremum : orderedExtremum
+  const typed = (t: IrType, form: Form): IrType => (fp ? nativeValueType(t, form) : t)
+  const as = (expected: Form, v: Term): IrExpr => {
+    if (expected === "rank") return rank(v)
+    if (expected === v.form) return v.expr
+    return cannotEncode()
+  }
+
+  const guard = createNumberDomainGuard(mod)
+  const decls = new Map(mod.types.map((d) => [d.name, d]))
+  const base = (t?: IrType) => (t ? resolveTypeAlias(t, decls) : undefined)
+  const constants = new Map(mod.consts.map((c) => [c.name, c.value]))
+  const available = new Map([...mod.functions, ...(mod.helperFunctions ?? [])].map((fn) => [fn.dafnyName, fn]))
+  const built = new Map<string, Compiled>()
+  const busy = new Set<string>()
+  const physical = (t?: IrType): Form => {
+    const b = base(t)
+    if (b?.kind === "literal" && typeof b.value === "number") return "rank"
+    if (b?.kind === "prim") {
+      if (b.runtime === "bigint") return "bigint"
+      if (b.name === "nat" || b.mathematical) return "integer"
+      if (b.name === "int") return "rank"
+      if (b.name === "real") return fp ? "rank" : cannotEncode()
+    }
+    return "other"
+  }
+  const index = (x: Term): IrExpr => {
+    if (fp && x.form === "rank") return { kind: "call", name: "SpFpIndex", args: [x.expr] }
+    return as("integer", x)
+  }
+  const select = (t: IrType, v: Term): IrExpr => {
+    const target = base(t)
+    if (target?.kind === "option") {
+      if (v.expr.kind === "null" || base(v.type)?.kind === "option") return v.expr
+      return { kind: "call", name: "Some", args: [as(physical(target.inner), v)] }
+    }
+    if (physical(t) === "rank") return optionalOperand(v, { base, physical })?.payload.expr ?? rank(v)
+    return as(physical(t), v)
+  }
+  const build = (fn: IrFunction): Compiled => {
+    const done = built.get(fn.dafnyName)
+    if (done) return done
+    if (busy.has(fn.dafnyName) || fn.isExtern || fn.typeParams.length) return cannotEncode()
+    busy.add(fn.dafnyName)
+    try {
+      const compiled = translate(fn)
+      built.set(fn.dafnyName, compiled)
+      return compiled
+    } finally {
+      busy.delete(fn.dafnyName)
+    }
+  }
+  const translate = (fn: IrFunction): Compiled => {
+    const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
+    let used = fp || mixed || guard.needs(fn)
+    // A helper inlined for alias tracking still has its own checked body.
+    // Lower that obligation with the same numeric and collection domains.
+    for (const name of fn.expandedCalls ?? []) {
+      const helper = available.get(name)
+      if (!helper) return cannotEncode()
+      used = build(helper).used || used
+    }
+    let result: Binding | undefined = fn.integerResult
+      ? { type: fn.returnType, form: "integer" }
+      : fn.isRecursive && (fn.returnType.kind === "seq" || (fn.returnType.kind === "prim" && (fn.returnType.name === "bool" || fn.returnType.name === "string")))
+        ? { type: fn.returnType, form: "other" }
+        : undefined
+    if (fn.isRecursive && !result && physical(fn.returnType) === "bigint") result = { type: fn.returnType, form: "bigint" }
+    // A recursive fold needs the accumulator ABI before compiling its own call.
+    if (fn.isRecursive && !result && fp && physical(fn.returnType) === "rank") result = { type: fn.returnType, form: "rank" }
+    const paramForms = fn.params.map((p) => (safeIntegerInput(fn, p.name) ? "integer" : physical(p.type)))
+    const vars = new Map<string, Binding>(fn.params.map((p, i) => [p.name, { form: paramForms[i]!, type: p.type }]))
+    for (const p of fn.postStateOutputs ?? []) vars.set(p.name, { type: p.type, form: physical(p.type) })
+    if (fn.resultIdentity && fn.resultIdentityType) vars.set(fn.resultIdentity, { type: fn.resultIdentityType, form: physical(fn.resultIdentityType) })
+    const scoped = (name: string, b: Binding, f: () => Term) => {
+      const prev = vars.get(name)
+      vars.set(name, b)
+      const term = f()
+      if (prev) vars.set(name, prev)
+      else vars.delete(name)
+      return term
+    }
+    const context: NumericContext = { fp, decls, base, physical, index, select, value: (e, hint) => value(e, hint) }
+    const value = (e: IrExpr, expected?: IrType): Term => {
+      switch (e.kind) {
+        case "int":
+          if (e.raw !== undefined) return term(e, "bigint", { kind: "prim", name: "int", runtime: "bigint" })
+          return Number.isSafeInteger(e.value) ? num(e) : literal(e.value)
+        case "real":
+          used = true
+          return literal(e.value)
+        case "bool":
+          return bool(e)
+        case "string":
+          return term(e, "other", PRIM_STRING)
+        case "null":
+          return term(e)
+        case "result":
+          return result ? term(e, result.form, result.type) : cannotEncode()
+        case "var": {
+          const local = vars.get(e.name)
+          if (local) return term(e, local.form, local.type)
+          const c = constants.get(e.name)
+          if (c) return value(c)
+          return cannotEncode()
+        }
+        case "old": {
+          const child = value(e.expr)
+          return term({ ...e, expr: child.expr }, child.form, child.type)
+        }
+        case "len":
+          return num({ ...e, target: raw(value(e.target)) })
+        case "field":
+        case "record":
+        case "recordUpdate":
+        case "seq":
+        case "tuple":
+        case "map":
+        case "set":
+        case "datatypeCtor":
+        case "tupleItem":
+        case "indexUpdate":
+        case "index":
+          return aggregateValue(e, expected, context)
+        case "seqInit": {
+          const len = index(value(e.len))
+          return scoped(e.name, { form: "integer", type: PRIM_INT }, () => {
+            const guard = expression(e.guard)
+            const body = select(e.elemType, value(e.body, e.elemType))
+            return term({ ...e, len, body, guard, elemType: typed(e.elemType, physical(e.elemType)) }, "other", { kind: "seq", elem: e.elemType })
+          })
+        }
+        case "mapInit": {
+          const target = raw(value(e.target))
+          const keyForm = physical(e.keyType)
+          return scoped(e.name, { form: keyForm, type: e.keyType }, () => {
+            const body = select(e.valueType, value(e.body, e.valueType))
+            const keyType = typed(e.keyType, keyForm)
+            const valueType = typed(e.valueType, physical(e.valueType))
+            return term({ ...e, target, body, keyType, valueType }, "other", { kind: "map", key: e.keyType, value: e.valueType })
+          })
+        }
+        case "let": {
+          const init = value(e.value, e.bindingType)
+          const body = scoped(e.name, e.bindingType ? { ...init, type: e.bindingType } : init, () => {
+            const checks = e.checks?.map(expression)
+            const mapped = value(e.body, expected)
+            return term(
+              { ...e, ...(e.bindingType ? { bindingType: typed(e.bindingType, init.form) } : {}), value: init.expr, body: mapped.expr, ...(checks ? { checks } : {}) },
+              mapped.form,
+              mapped.type
+            )
+          })
+          return body
+        }
+        case "isVariant": {
+          const target = value(e.target)
+          if (["None", "Some", "Null"].includes(e.ctorName) && base(target.type)?.kind !== "option") return cannotEncode()
+          return bool({ ...e, target: raw(target) })
+        }
+        case "quant": {
+          const bind = (i: number): Term => {
+            const v = e.vars[i]
+            if (!v) return value(e.body)
+            const t = v.type ?? PRIM_INT
+            const integral = t.kind === "prim" && t.runtime !== "bigint" && (t.name === "int" || t.name === "nat")
+            if (!integral && guard.numberIn(t)) return cannotEncode()
+            return scoped(v.name, { form: integral ? "integer" : physical(t), type: t }, () => bind(i + 1))
+          }
+          return bool(boundQuantifier(e, raw(bind(0)), context))
+        }
+        case "unop": {
+          const operand = value(e.expr)
+          const arg = e.op === "-" ? numericOperand(operand, context, literal) : operand
+          if (arg.form === "rank") {
+            used = true
+            return unary(e.op, arg)
+          }
+          return term({ ...e, expr: arg.expr }, e.op === "-" ? arg.form : "other", arg.type)
+        }
+        case "binop": {
+          const operand = (node: IrExpr) => (numericOps.has(e.op) ? numericOperand(value(node), context, literal) : value(node))
+          const l = operand(e.left)
+          const collection = collectionOperation(e, l, context)
+          if (collection) return collection
+          const r = operand(e.right)
+          const optionalComparison = compareOptionalNumbers(e.op, l, r, context, compare, literal)
+          if (optionalComparison) {
+            used = true
+            return optionalComparison
+          }
+          if (e.snapshotEquality) {
+            if (l.form !== r.form) return cannotEncode()
+            return bool({ ...e, left: l.expr, right: r.expr })
+          }
+          if (e.op === "==" || e.op === "!=") {
+            const eq = optionalNumericEquality(l, r, context, e.strict === true, (a, b) => compare("==", a, b))
+            if (eq) return e.op === "==" ? eq : bool({ kind: "unop", op: "!", expr: eq.expr })
+          }
+          if (l.form === "rank" || r.form === "rank") {
+            used = true
+            return compare(e.op, l, r)
+          }
+          if ((l.form === "bigint") !== (r.form === "bigint")) return cannotEncode()
+          const expr = { ...e, left: l.expr, right: r.expr }
+          if (!numericOps.has(e.op)) return bool(expr)
+          if (l.form === "bigint") {
+            // Both operands have the BigInt carrier, including when a
+            // distinct Number index occurs elsewhere in the same function.
+            return term(e.op === "/" ? { ...expr, division: "bigint" } : expr, "bigint", PRIM_BIGINT)
+          }
+          if (l.form === "integer" && r.form === "integer") {
+            if (e.op === "/" || e.op === "%") {
+              if (fp) return compare(e.op, l, r)
+              const divisor = r.expr.kind === "unop" && r.expr.op === "-" ? r.expr.expr : r.expr
+              // A nonzero safe integer divisor bounds the exact signed
+              // remainder to a representable integer. Division and Object.is
+              // still require Float64, which retains the sign of zero.
+              if (e.op === "%" && divisor.kind === "int" && divisor.raw === undefined && Number.isSafeInteger(divisor.value) && divisor.value !== 0) return num(expr)
+              return cannotEncode()
+            }
+            // Mathematical IDs never flow into user arithmetic. For actual
+            // Number operands even a pair of safe integers can lose precision.
+            if ((l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
+            return num({ kind: "call", name: "SpIntegralNumber", args: [expr] })
+          }
+          if (l.form !== "other" || r.form !== "other") return cannotEncode()
+          return term(expr, "other", l.type)
+        }
+        case "ternary": {
+          const cond = raw(value(e.cond)),
+            t = value(e.thenExpr, expected),
+            f = value(e.elseExpr, expected)
+          const optional = optionBranches(cond, t, f, base(expected), context)
+          if (optional) return optional
+          if (t.form === "rank" || f.form === "rank") {
+            used = true
+            return term({ ...e, cond, thenExpr: rank(t), elseExpr: rank(f) }, "rank", PRIM_INT)
+          }
+          if (t.form !== f.form) return cannotEncode()
+          return term({ ...e, cond, thenExpr: t.expr, elseExpr: f.expr }, t.form, t.type ?? f.type)
+        }
+        case "call": {
+          const floatComparison = fp ? floatUtf16Comparison(e.name, e.args, value) : undefined
+          if (floatComparison !== undefined) return floatComparison
+          const args = e.args.map((arg) => value(arg))
+          const predicate = args.length === 1 && optionalPredicate(e.name, args[0]!, context, unary)
+          if (predicate) {
+            used = true
+            return predicate
+          }
+          if (e.ownSlotTest && args.length === 2) return bool({ ...e, args: [raw(args[0]!), index(args[1]!)] })
+          const callee = available.get(e.name)
+          if (callee) {
+            const sig: Signature = callee === fn && result ? { paramForms, result, used } : build(callee)
+            if (args.length !== sig.paramForms.length) return cannotEncode()
+            used ||= sig.used || sig.paramForms.includes("rank")
+            const passed = args.map((v, i) => as(sig.paramForms[i]!, v))
+            return term({ ...e, args: passed }, sig.result.form, sig.result.type)
+          }
+          if (args.length === 1 && (e.name === "SpBigIntOfNumber" || e.name === "SpNumberOfBigInt")) {
+            return scalarConversion(e, args[0]!, base(args[0]!.type), fp)
+          }
+          if (e.name === "IntPow" && args.length === 2 && args[0]?.form === "integer" && args[1]?.form === "integer" && args[1].expr.kind === "int" && args[1].expr.value === 2)
+            return num({ kind: "call", name: "SpSafeSquare", args: [args[0].expr] })
+          const projection = aggregateCall(e, args, context)
+          if (projection) return projection
+          if (fp && e.name === "JsSameValue" && args.length === 2) return optionalNumericEquality(args[0]!, args[1]!, context, true, fpSameValue) ?? fpSameValue(args[0]!, args[1]!)
+          if (e.name === "SpUtf16IndexInput" && args.length === 1) {
+            const input = args[0]!
+            if (input.form === "rank") return input
+            if (input.form === "integer") return input
+            return cannotEncode()
+          }
+          if (e.name === "Some" && args.length === 1) {
+            const child = args[0]!
+            const t = child.type ?? (child.form === "rank" ? PRIM_INT : undefined)
+            if (!t) return cannotEncode()
+            return term({ ...e, args: [as(physical(t), child)] }, "other", { kind: "option", inner: t })
+          }
+          if (args.length === 1 && args[0]?.form === "integer" && ["IsNaN", "IsFinite", "IsInteger"].includes(e.name)) {
+            // Keep all operand definedness obligations, including array bounds
+            // and integral overflow, even when its sort fixes the predicate.
+            return bool({ kind: "let", name: "spObservedInteger", value: args[0].expr, body: { kind: "bool", value: e.name !== "IsNaN" } })
+          }
+          const utf16Args = fp ? floatUtf16Arguments(e.name, args) : orderedUtf16Arguments(e.name, args)
+          if (utf16Args !== undefined) used = true
+          if (utf16Args === undefined && args.some((arg) => arg.form === "rank")) {
+            used = true
+            if (args.length === 1) return unary(e.name, args[0]!)
+            if (args.length === 2 && (e.name === "MathMax" || e.name === "MathMin")) return extremum(e.name === "MathMax", args[0]!, args[1]!)
+            return cannotEncode()
+          }
+          if (mixed && args.some((arg) => arg.form === "bigint")) return cannotEncode()
+          const call = { ...e, args: utf16Args ?? args.map(raw) }
+          if (Object.hasOwn(JS_VALUE_PRELUDE, e.name)) return bool(call)
+          const utf16Type = UTF16_RETURN_TYPES[e.name]
+          if (utf16Type !== undefined) return utf16Type.kind === "prim" && utf16Type.name === "int" ? num(call) : term(call, "other", utf16Type)
+          if (
+            ["OptionIsSome", "IsSafeInt", "IsFinite", "IsInteger", "IsNaN", "StrIncludes", "StrStartsWith", "StrEndsWith", "SpUtf16StringEq", "SpUtf16MaybeStringEq"].includes(
+              e.name
+            )
+          )
+            return bool(call)
+          if (["MathMin", "MathMax", "MathAbs", "MathSign", "MathClamp"].includes(e.name) && args.every((x) => x.form === "integer")) return num(call)
+          if (e.name === "StrSplit") return term(call, "other", { kind: "seq", elem: PRIM_STRING })
+          if (
+            [
+              "StrTrim",
+              "StrTrimLeft",
+              "StrTrimRight",
+              "StrToLower",
+              "StrToUpper",
+              "StrJoin",
+              "StrCharAt",
+              "StrSlice",
+              "StrSubstring",
+              "StrRepeat",
+              "StrPadStart",
+              "StrPadEnd",
+              "BoolToString",
+              "IntToString",
+            ].includes(e.name)
+          )
+            return term(call, "other", PRIM_STRING)
+          if (["SeqSlice", "SeqCopy", "SeqTake", "SeqDrop", "SeqReverse", "SeqAppendJs", "SeqConcat", "MapCopy", "SetCopy"].includes(e.name))
+            return term(call, "other", args[0]?.type)
+          if (["StrIndexOf", "StrIndexOfClamp", "StrLastIndexOf", "StrLastIndexOfClamp"].includes(e.name)) return num(call)
+          return cannotEncode()
+        }
+        default:
+          return cannotEncode()
+      }
+    }
+    const expression = (e: IrExpr) => raw(value(e))
+    const measure = (e: IrExpr): IrExpr => {
+      const v = value(e)
+      // The order embedding is strictly increasing on finite numbers.
+      // Do not use the unsigned bits of a float, or round away a step.
+      if (!fp && v.form === "rank") return { kind: "call", name: "SpOrderMeasure", args: [v.expr] }
+      return raw(v)
+    }
+    const returns = new Map<IrStmt, Term>()
+    const statements = (body: readonly IrStmt[]): IrStmt[] =>
+      body.map((s): IrStmt => {
+        switch (s.kind) {
+          case "varDecl":
+          case "ghost": {
+            const init = s.kind === "ghost" ? s.expr : s.init
+            const declared = s.kind === "varDecl" ? s.type : undefined
+            if (!init) {
+              // Inlined calls write their result before setting the ready
+              // flag. Preserve the uninitialized local and the independent
+              // definite-assignment obligation in the translated program.
+              if (s.kind !== "varDecl" || !s.ready || !declared) return cannotEncode()
+              const form = physical(declared)
+              vars.set(s.name, { type: declared, form })
+              return { ...s, type: typed(declared, form) }
+            }
+            const v = value(init, declared)
+            vars.set(s.name, declared ? { ...v, type: declared } : v)
+            return s.kind === "ghost" ? { ...s, expr: v.expr } : { ...s, init: v.expr, ...(declared ? { type: typed(declared, v.form) } : {}) }
+          }
+          case "assign": {
+            if (s.index || s.mutatesReference) return cannotEncode()
+            const target = vars.get(s.target)
+            if (!target) return cannotEncode()
+            const v = value(s.value, target.type)
+            return { ...s, value: target.type && base(target.type)?.kind === "option" ? select(target.type, v) : as(target.form, v) }
+          }
+          case "block":
+            return { ...s, stmts: statements(s.stmts) }
+          case "if":
+            return { ...s, cond: expression(s.cond), thenBranch: statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: statements(s.elseBranch) } : {}) }
+          case "while":
+            return {
+              ...s,
+              cond: expression(s.cond),
+              body: statements(s.body),
+              invariants: withSlotObligations(s.invariants.map(expression)),
+              decreases: s.decreases.map(measure),
+              ...(s.step ? { step: statements(s.step) } : {}),
+            }
+          case "return": {
+            if (!s.value) return s
+            const v = value(s.value, fn.returnType)
+            returns.set(s, v)
+            return s
+          }
+          case "expr":
+          case "assert":
+            return { ...s, expr: expression(s.expr) }
+          case "continue":
+          case "break":
+            return s
+          case "havoc":
+            return cannotEncode()
+        }
+      })
+    const requires = fn.requires.map(expression)
+    const body = statements(fn.body)
+    const bodyValue = fn.bodyExpr ? value(fn.bodyExpr, fn.returnType) : undefined
+    const terms = [...returns.values(), ...(bodyValue ? [bodyValue] : [])]
+    const optionResult = base(fn.returnType)?.kind === "option"
+    const form = optionResult ? "other" : terms.some((t) => t.form === "rank") ? "rank" : (terms[0]?.form ?? "other")
+    if (fn.integerResult && form !== "integer") return cannotEncode()
+    result = { type: fn.returnType, form }
+    const finalizeValue = (v: Term) => (optionResult ? select(fn.returnType, v) : as(form, v))
+    const finalize = (s: IrStmt): IrStmt => {
+      switch (s.kind) {
+        case "return":
+          return s.value ? { ...s, value: finalizeValue(returns.get(s)!) } : s
+        case "block":
+          return { ...s, stmts: s.stmts.map(finalize) }
+        case "if":
+          return { ...s, thenBranch: s.thenBranch.map(finalize), ...(s.elseBranch ? { elseBranch: s.elseBranch.map(finalize) } : {}) }
+        case "while":
+          return { ...s, body: s.body.map(finalize), ...(s.step ? { step: s.step.map(finalize) } : {}) }
+        default:
+          return s
+      }
+    }
+    const mapped = {
+      ...fn,
+      params: fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })),
+      returnType: typed(fn.returnType, form),
+      ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
+      requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context)), ...requires],
+      body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
+      ensures: withSlotObligations(fn.ensures.map(expression)),
+      decreases: fn.decreases.map(measure),
+      ...(bodyValue ? { bodyExpr: finalizeValue(bodyValue) } : {}),
+    }
+    return { fn: used ? specializeExact(mapped) : mapped, result, paramForms, used }
+  }
+  const lower = (fn: IrFunction): IrFunction | undefined => {
+    try {
+      const compiled = build(fn)
+      return compiled.used ? compiled.fn : undefined
+    } catch (error) {
+      if (error instanceof RangeError) return undefined
+      throw error
+    }
+  }
+  const compiledModule = (): IrModule => {
+    const compiled = (f: IrFunction) => built.get(f.dafnyName)?.fn ?? f
+    return {
+      ...mod,
+      name: mod.name + (fp ? "_Float64" : "_Order"),
+      types: fp ? mod.types.map(nativeFloatDecl) : mod.types,
+      sourceTypes: mod.sourceTypes ?? mod.types,
+      orderedNumbers: true,
+      functions: mod.functions.map(compiled),
+      ...(mod.helperFunctions ? { helperFunctions: mod.helperFunctions.map(compiled) } : {}),
+    }
+  }
+  return { lower, compiledModule, needsNumberModel: guard.needs }
+}

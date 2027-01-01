@@ -1,12 +1,18 @@
+import { portableHost } from "./host-analysis"
+import { sourceHandler } from "../kernel/analysis"
+import { makeRenderPlugin } from "./render-source"
+import { verifyHydration } from "../verify/hydration/portable"
+import { signalSourcePlugin } from "./signal-source"
+import { jsonRuntimePlugin } from "./json-runtime"
 // Platform/runtime core rules (P21, P23, P24a, P28, P29, P30a, P31) for corePlugin.
-import { verifyEditLens, type EditLens } from "../check/lenses/index"
-import { checkIframeSandbox, checkOutboundPostMessage, type IframeSpec, type OutboundPostMessageCall } from "../check/postmessage/index"
-import { verifySanitizer, type SanitizerSpec } from "../check/sanitizer/index"
-import { verifySignalGraph, type SignalGraph } from "../check/signals/index"
-import { verifySseAbortFsm, type SseFsmSpec } from "../check/stream/index"
+import { type EditLens } from "../check/lenses/index"
+import { type IframeSpec, type OutboundPostMessageCall } from "../check/postmessage/index"
+import type { SanitizerSpec } from "../check/sanitizer/index"
+import { type SignalGraph } from "../check/signals/index"
+import { type SseFsmSpec } from "../check/stream/index"
 import { defineRule } from "../kernel/define"
 import type { RuleDiagnostic, ScreenproofRule } from "../kernel/types"
-import { hasAnyFile, isCodeFile, isHtmlFile, isTsxFile, makeDiag, readMatchingJson, readTextFiles, scanRegexDiagnostics } from "./shared"
+import { hasAnyFile, isCodeFile, isHtmlFile, makeDiag, readMatchingJson } from "./shared"
 
 const postMessageSandboxRule = defineRule({
   id: "core/postmessage-sandbox",
@@ -15,44 +21,32 @@ const postMessageSandboxRule = defineRule({
   preset: "recommended",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static source patterns and declared postmessage/iframe specs",
-  needs: [],
+  trustBoundary: "Lowered messaging calls, finite origin languages, explicit sandbox tokens and declared iframe models.",
+  needs: ["ast", "dfa", "model-checker"],
+  analysis: portableHost.origins,
+  explicitModels: true,
+  optionsSchema: { type: "object", properties: { allowedOrigins: { type: "array" } }, additionalProperties: false },
   appliesTo: (p) => hasAnyFile(p, (f) => isCodeFile(f) || isHtmlFile(f) || /postmessage\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
     for (const { path, data } of readMatchingJson<{ readonly outbound?: readonly OutboundPostMessageCall[]; readonly iframes?: readonly IframeSpec[] }>(
-      ctx.project,
-      /postmessage\.json$/i
+      ctx,
+      /postmessage\.json$/i,
+      out
     )) {
       if (data.outbound !== undefined) {
-        for (const f of checkOutboundPostMessage(data.outbound).findings) {
-          out.push(makeDiag({ ctx, location: `${path}:${f.location}`, message: f.message, proofLevel: "static-ir-proved" }))
+        const { result, receipt } = ctx.check.messages(data.outbound)
+        for (const f of result.findings) {
+          out.push(makeDiag({ ctx, receipt, location: `${path}:${f.location}`, message: f.message, proofLevel: "static-ir-proved" }))
         }
       }
       if (data.iframes !== undefined) {
-        for (const f of checkIframeSandbox(data.iframes).findings) {
-          out.push(makeDiag({ ctx, location: `${path}:${f.location}`, message: f.message, proofLevel: "static-ir-proved" }))
+        const { result, receipt } = ctx.check.iframes(data.iframes)
+        for (const f of result.findings) {
+          out.push(makeDiag({ ctx, receipt, location: `${path}:${f.location}`, message: f.message, proofLevel: "static-ir-proved" }))
         }
       }
     }
-    const files = readTextFiles(ctx.project, (f) => isCodeFile(f) || isHtmlFile(f))
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files,
-        pattern: /\.postMessage\([^,]+,\s*["']\*["']\s*\)/,
-        message: () => 'postMessage() uses wildcard targetOrigin "*". Specify an exact origin.',
-      })
-    )
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files,
-        precheck: "sandbox",
-        pattern: /sandbox\s*=\s*["'][^"']*allow-scripts[^"']*allow-same-origin[^"']*["']/,
-        message: () => "iframe combines allow-scripts with allow-same-origin, defeating sandbox isolation.",
-      })
-    )
     return out
   },
 })
@@ -64,16 +58,10 @@ const protoClobberRule = defineRule({
   preset: "recommended",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static source pattern analysis",
-  needs: [],
+  trustBoundary: "Property writes and reads under the modeled control flow and key constraints.",
+  needs: ["ast", "smt"],
   appliesTo: (p) => hasAnyFile(p, isCodeFile),
-  run: (ctx) =>
-    scanRegexDiagnostics({
-      ctx,
-      files: readTextFiles(ctx.project, isCodeFile),
-      pattern: /\.__proto__\b|\[["']__proto__["']\]|\[["']constructor["']\]\s*\[["']prototype["']\]/,
-      message: (m) => `Prototype mutation hazard "${m[0]}" may allow prototype pollution.`,
-    }),
+  ...sourceHandler(portableHost.objects),
 })
 
 const sanitizerSafetyRule = defineRule({
@@ -83,60 +71,31 @@ const sanitizerSafetyRule = defineRule({
   preset: "recommended",
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
-  trustBoundary: "static source sinks and sanitizer transducer specs",
-  needs: [],
+  trustBoundary: "HTML-state data flow and supplied rewrite transducers under their declared output constraints.",
+  needs: ["ast", "model-checker"],
+  analysis: portableHost.sinks,
+  explicitModels: true,
   appliesTo: (p) => hasAnyFile(p, (f) => isCodeFile(f) || isHtmlFile(f) || /sanitizer\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SanitizerSpec>(ctx.project, /sanitizer\.json$/i)) {
-      for (const f of verifySanitizer(data).findings) {
-        out.push(makeDiag({ ctx, location: `${path}:${f.code}`, message: f.message, proofLevel: "static-ir-proved" }))
+    for (const { path, data } of readMatchingJson<SanitizerSpec>(ctx, /sanitizer\.json$/i, out)) {
+      const { result, receipt } = ctx.check.transducer(data)
+      for (const f of result.findings) {
+        out.push({
+          ...makeDiag({ ctx, receipt, location: `${path}:${f.code}`, message: f.message, proofLevel: result.proofLevel }),
+          counterexample: JSON.stringify({ input: f.witness, output: f.output, twice: f.secondOutput }),
+        })
       }
+      if (result.inconclusive)
+        out.push(makeDiag({ ctx, location: path, severity: "inconclusive", message: result.reason ?? "Incomplete transducer check.", proofLevel: "unverified" }))
     }
-    out.push(
-      ...scanRegexDiagnostics({
-        ctx,
-        files: readTextFiles(ctx.project, (f) => isCodeFile(f) || isHtmlFile(f)),
-        pattern: /\bdangerouslySetInnerHTML\b|\binnerHTML\s*=|\bouterHTML\s*=|\bdocument\.write\s*\(|\beval\s*\(|\bnew\s+Function\s*\(|javascript:/,
-        message: (m) => `Unsafe HTML/code execution sink "${m[0].trim()}" bypasses sanitizer dominance.`,
-      })
-    )
     return out
   },
 })
 
-const hydrationProofRule = defineRule({
-  id: "core/hydration-proof",
-  title: "P28 HydrationProof SSR/CSR determinism and valid HTML nesting",
-  category: "correctness",
-  preset: "recommended",
-  defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
-  trustBoundary: "static SSR/JSX render nondeterminism and nesting checks",
-  needs: [],
-  appliesTo: (p) => p.capabilities?.ssr === true || hasAnyFile(p, isTsxFile),
-  run: (ctx) => {
-    const files = readTextFiles(ctx.project, isTsxFile)
-    return [
-      ...scanRegexDiagnostics({
-        ctx,
-        files,
-        pattern: /\b(?:Date\.now\(\)|new\s+Date\(\)|Math\.random\(\)|crypto\.randomUUID\(\))/,
-        message: (m) => `Nondeterministic call "${m[0]}" during SSR/CSR render can cause hydration mismatch.`,
-        severity: "warn",
-        filter: (_, __, line) => !line.includes("suppressHydrationWarning"),
-      }),
-      ...scanRegexDiagnostics({
-        ctx,
-        files,
-        pattern: /<p\b[^>]*>\s*<div\b|<button\b[^>]*>[\s\S]{0,80}<button\b|<a\b[^>]*>[\s\S]{0,80}<a\b/,
-        message: () => "Invalid nested HTML element can cause browser auto-correction and hydration mismatch.",
-      }),
-    ]
-  },
-})
+const hydrationProofRule = makeRenderPlugin("core/hydration-proof", verifyHydration, true).rules[0]!
 
-const signalProofRule = defineRule({
+const signalGraphRule = defineRule({
   id: "core/signal-proof",
   title: "P29 SignalProof acyclicity, glitch freedom, and pure computed signals",
   category: "correctness",
@@ -144,19 +103,27 @@ const signalProofRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "static-ir-proved",
   trustBoundary: "declared signal graphs and computed/signal source files",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /signals\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SignalGraph>(ctx.project, /signals\.json$/i)) {
-      const report = verifySignalGraph(data)
+    for (const { path, data } of readMatchingJson<SignalGraph>(ctx, /signals\.json$/i, out)) {
+      const { result: report, receipt } = ctx.check.signals(data)
       for (const f of report.findings) {
-        out.push(makeDiag({ ctx, location: `${path}:${f.nodeId ?? f.code}`, message: f.message, proofLevel: "static-ir-proved" }))
+        out.push(makeDiag({ ctx, receipt, location: `${path}:${f.nodeId ?? f.code}`, message: f.message, proofLevel: report.proofLevel }))
       }
     }
     return out
   },
 })
+
+const signalRule = signalSourcePlugin.rules[0]!
+const signalProofRule: ScreenproofRule = {
+  ...signalRule,
+  explicitModels: true,
+  run: signalGraphRule.run,
+  appliesTo: (p) => signalRule.appliesTo(p) || signalGraphRule.appliesTo(p),
+}
 
 const streamingCrashFreeRule = defineRule({
   id: "core/streaming-crash-free",
@@ -170,11 +137,10 @@ const streamingCrashFreeRule = defineRule({
   appliesTo: (p) => hasAnyFile(p, (f) => /stream\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SseFsmSpec>(ctx.project, /stream\.json$/i)) {
-      const report = verifySseAbortFsm(data)
-      const receipt = ctx.modelChecker.record(`stream:${path}`, Math.max(1, data.transitions.length))
+    for (const { path, data } of readMatchingJson<SseFsmSpec>(ctx, /stream\.json$/i, out)) {
+      const { result: report, receipt } = ctx.check.stream(data)
       for (const f of report.findings) {
-        out.push(makeDiag({ ctx, location: `${path}:${f.location}`, message: f.message, proofLevel: "model-checked", receipt }))
+        out.push(makeDiag({ ctx, receipt, location: `${path}:${f.location}`, message: f.message, proofLevel: "model-checked" }))
       }
     }
     return out
@@ -189,7 +155,7 @@ const storageLensesRule = defineRule({
   defaultSeverity: "error",
   proofLevel: "property-checked",
   trustBoundary: "storage lens migration specs",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /lenses\.json$/i.test(f)),
   run: (ctx) => {
     const out: RuleDiagnostic[] = []
@@ -197,7 +163,7 @@ const storageLensesRule = defineRule({
       readonly get?: readonly string[]
       readonly sources?: readonly Record<string, unknown>[]
       readonly views?: readonly Record<string, unknown>[]
-    }>(ctx.project, /lenses\.json$/i, ctx)) {
+    }>(ctx, /lenses\.json$/i, out)) {
       if (data.sources === undefined || data.views === undefined || data.sources.length === 0) continue
       const keys = data.get
       if (keys === undefined || keys.length === 0) continue
@@ -210,10 +176,9 @@ const storageLensesRule = defineRule({
         },
         put: (s, v) => ({ ...s, ...v }),
       }
-      const report = verifyEditLens(projectLens, data.sources, data.views)
-      ctx.markChecked?.(data.sources.length)
+      const { result: report, receipt } = ctx.check.lens(projectLens, data.sources, data.views)
       for (const f of report.findings) {
-        out.push(makeDiag({ ctx, location: `${path}:${f.subject}`, message: f.message, proofLevel: "property-checked" }))
+        out.push(makeDiag({ ctx, receipt, location: `${path}:${f.subject}`, message: f.message, proofLevel: "property-checked" }))
       }
     }
     return out
@@ -221,6 +186,7 @@ const storageLensesRule = defineRule({
 })
 
 export const corePlatformRules: readonly ScreenproofRule[] = [
+  jsonRuntimePlugin.rules[0]!,
   postMessageSandboxRule,
   protoClobberRule,
   sanitizerSafetyRule,

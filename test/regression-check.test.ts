@@ -16,8 +16,7 @@ import { expandStatechart } from "../src/check/statechart/expand"
 import { verifyTemporalProperties } from "../src/check/statechart/temporal"
 import type { Statechart } from "../src/check/statechart/types"
 import { createInitialDbm, delayUpDbm, isDbmIncluded, resetClockDbm } from "../src/check/timing/dbm"
-import { isSccNonZeno, type ZoneEdge, type ZoneState } from "../src/check/timing/liveness"
-import type { TimedAutomaton, TimedLocation } from "../src/check/timing/types"
+import type { TimedAutomaton } from "../src/check/timing/types"
 import { verifyTimedAutomaton } from "../src/check/timing/verify"
 import { emitNonInterferenceDafny, emitNonInterferenceSmt2 } from "../src/check/view/noninterference"
 
@@ -110,43 +109,27 @@ describe("P0-11 timing liveness & strict Zeno check", () => {
     expect(report.ok).toBe(true)
   })
 
-  test("rejects x > 0 as non-Zeno progress (strictly requires value > 0)", () => {
-    const dbm = createInitialDbm(1)
-    delayUpDbm(dbm)
-    const locMap = new Map<string, TimedLocation>([["loop", { id: "loop", invariants: [{ clock: "x", op: "<=", value: 1 }] }]])
-    const z: ZoneState = { id: "z0", locationId: "loop", dbm }
-    const zoneMap = new Map<string, ZoneState>([["z0", z]])
-    const edges: ZoneEdge[] = [
-      {
-        fromId: "z0",
-        toId: "z0",
-        transition: {
-          id: "e1",
-          from: "loop",
-          to: "loop",
-          event: "TICK",
-          guards: [{ clock: "x", op: ">", value: 0 }],
-          resets: ["x"],
-        },
-      },
-    ]
-    expect(isSccNonZeno(["z0"], edges, zoneMap, locMap)).toBe(false)
-
-    const edgesStrictPos: ZoneEdge[] = [
-      {
-        fromId: "z0",
-        toId: "z0",
-        transition: {
-          id: "e2",
-          from: "loop",
-          to: "loop",
-          event: "TICK",
-          guards: [{ clock: "x", op: ">", value: 1 }],
-          resets: ["x"],
-        },
-      },
-    ]
-    expect(isSccNonZeno(["z0"], edgesStrictPos, zoneMap, locMap)).toBe(true)
+  test("distinguishes feasible strict progress from an impossible positive guard", () => {
+    const base: TimedAutomaton = {
+      id: "strict-progress",
+      clocks: ["x"],
+      initial: "loop",
+      locations: [
+        { id: "loop", invariants: [{ clock: "x", op: "<=", value: 1 }] },
+        { id: "done", isTerminal: true },
+      ],
+      transitions: [{ id: "exit", from: "loop", to: "done", event: "EXIT" }],
+    }
+    const properties = [{ kind: "af", id: "target", targetTag: "done" }] as const
+    const loop = (value: number): TimedAutomaton => ({
+      ...base,
+      transitions: [...base.transitions, { id: "spin", from: "loop", to: "loop", event: "SPIN", guards: [{ clock: "x", op: ">", value }], resets: ["x"] }],
+    })
+    const actualCycle = verifyTimedAutomaton(loop(0), properties)
+    expect(actualCycle.findings).toMatchObject([{ code: "liveness-violation", propertyId: "target" }])
+    expect(actualCycle.findings[0]?.cycleTransitions?.length).toBeGreaterThanOrEqual(1)
+    expect(actualCycle.findings[0]?.cycleTransitions?.every((edge) => edge === "spin")).toBe(true)
+    expect(verifyTimedAutomaton(loop(1), properties)).toMatchObject({ ok: true, inconclusive: false, findings: [] })
   })
 
   test("resetClockDbm preserves canonical form without extra closure", () => {
@@ -255,7 +238,7 @@ describe("P0-14 layout assumptions vs proof obligations & P2-5 decimal formattin
       targets: [{ id: "t1", x: 0, y: 100, width: 100, height: 40 }],
     })
     expect(focus.linearSpec.constraints).toHaveLength(0)
-    expect(focus.linearSpec.properties?.length).toBe(3)
+    expect(focus.linearSpec.properties?.map((property) => property.id)).toEqual(["scroll_pad_top", "scroll_pad_bottom", "t1_fits_scrollport", "t1_clear_top", "t1_clear_bottom"])
     expect(focus.dafny).not.toContain("ensures true")
 
     const cj = checkInContextClickjacking({

@@ -627,4 +627,23 @@ module HttpMiddlewareAuthKernel {
       !CanonicalPathContained(base, target)
   {
   }
+
+  // A source identity check takes effect only on the modeled success continuation.
+  datatype SourceAuthOp = SourceIdentityCheck(token: nat, verified: bool) | SourceIdentityChanged(token: nat) | SourcePersistentWrite
+  datatype SourceAuthState = SourceAuthState(authenticated: set<nat>, writesBeforeAuth: nat)
+
+  function InitSourceAuth(): SourceAuthState {
+    SourceAuthState({}, 0)
+  }
+
+  function StepSourceAuth(s: SourceAuthState, op: SourceAuthOp): SourceAuthState {
+    match op
+      case SourceIdentityCheck(token, verified) => SourceAuthState(if verified then s.authenticated + {token} else s.authenticated, s.writesBeforeAuth)
+      case SourceIdentityChanged(token) => SourceAuthState(s.authenticated - {token}, s.writesBeforeAuth)
+      case SourcePersistentWrite => SourceAuthState(s.authenticated, s.writesBeforeAuth + (if s.authenticated != {} then 0 else 1))
+  }
+
+  predicate SourceWritesAuthorized(s: SourceAuthState) {
+    s.writesBeforeAuth == 0
+  }
 }

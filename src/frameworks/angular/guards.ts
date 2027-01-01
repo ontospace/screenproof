@@ -1,6 +1,6 @@
 // AST guard helpers for Angular subscription cleanup, signal identity, and effect convergence.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import type { CleanupBranchSpec, RxFlattenOp } from "../../verify/symbolic-reactive"
+import type { CleanupBranchSpec, CleanupOp, PurityBranchSpec, PurityOp, RxFlattenOp } from "../../verify/symbolic-reactive"
 
 const FINITE_PIPE_RE = /\b(?:takeUntilDestroyed|takeUntil|first|single|last|takeWhile)\s*\(|\btake\s*\(\s*\d+\s*\)/
 const FINITE_ONLY_RE = /\b(?:takeUntilDestroyed|first|single|last|takeWhile)\s*\(|\btake\s*\(\s*\d+\s*\)/
@@ -39,8 +39,8 @@ const isRootProvidedService = (decTexts: readonly string[]): boolean => decTexts
 
 const hasCompletedDestroyNotifier = (clsText: string, fieldText: string): boolean => {
   const m = TAKE_UNTIL_RE.exec(fieldText)
-  if (m === null) return false
-  return new RegExp(`\\b${escapeRe(m[1]!)}\\.complete\\s*\\(`).test(clsText)
+  if (m === null || m[1] === undefined) return false
+  return new RegExp(`\\b${escapeRe(m[1])}\\.complete\\s*\\(`).test(clsText)
 }
 
 const isNamedProp = (ts: TsModule, m: import("typescript").ClassElement, name: string): m is import("typescript").PropertyDeclaration =>
@@ -325,39 +325,43 @@ export const collectAngularComputedBranches = (
   nonSignalNames: ReadonlySet<string>,
   collectCalls: (ts: TsModule, root: TsNode) => readonly import("typescript").CallExpression[],
   writerNames: ReadonlySet<string>
-): readonly { readonly label: string; readonly reads: number; readonly writes: number }[] => {
-  const out: { label: string; reads: number; writes: number }[] = []
-  const countW = (root: TsNode): number => collectCalls(ts, root).filter((c) => isProbableSignalWrite(ts, c, writerNames, nonSignalNames)).length
+): readonly PurityBranchSpec[] => {
+  const out: PurityBranchSpec[] = []
+  const branchSpec = (label: string, ws: readonly import("typescript").CallExpression[]): PurityBranchSpec => ({
+    label,
+    reads: 1,
+    writes: ws.length,
+    ops: [{ kind: "read" }, ...ws.map((): PurityOp => ({ kind: "write" }))],
+  })
+  const callsW = (root: TsNode) => collectCalls(ts, root).filter((c) => isProbableSignalWrite(ts, c, writerNames, nonSignalNames))
   const visit = (n: TsNode): void => {
     if (ts.isIfStatement(n)) {
       const lbl = n.expression.getText(sf).trim() || "if"
-      out.push(
-        { label: lbl, reads: 1, writes: countW(n.thenStatement) },
-        { label: n.elseStatement ? `else (${lbl})` : `fallthrough (${lbl})`, reads: 1, writes: n.elseStatement ? countW(n.elseStatement) : 0 }
-      )
+      out.push(branchSpec(lbl, callsW(n.thenStatement)), n.elseStatement ? branchSpec(`else (${lbl})`, callsW(n.elseStatement)) : branchSpec(`fallthrough (${lbl})`, []))
       return
     }
     if (ts.isSwitchStatement(n)) {
       for (const cl of n.caseBlock.clauses) {
         const lbl = ts.isCaseClause(cl) ? `case ${cl.expression.getText(sf).trim()}` : "default"
-        out.push({
-          label: lbl,
-          reads: 1,
-          writes: cl.statements.flatMap((st) => collectCalls(ts, st).filter((c) => isProbableSignalWrite(ts, c, writerNames, nonSignalNames))).length,
-        })
+        out.push(
+          branchSpec(
+            lbl,
+            cl.statements.flatMap((st) => callsW(st))
+          )
+        )
       }
       return
     }
     if (ts.isTryStatement(n)) {
-      out.push({ label: "try", reads: 1, writes: countW(n.tryBlock) })
-      if (n.catchClause !== undefined) out.push({ label: "catch", reads: 1, writes: countW(n.catchClause.block) })
-      if (n.finallyBlock !== undefined) out.push({ label: "finally", reads: 1, writes: countW(n.finallyBlock) })
+      out.push(branchSpec("try", callsW(n.tryBlock)))
+      if (n.catchClause !== undefined) out.push(branchSpec("catch", callsW(n.catchClause.block)))
+      if (n.finallyBlock !== undefined) out.push(branchSpec("finally", callsW(n.finallyBlock)))
       return
     }
     ts.forEachChild(n, visit)
   }
   visit(body)
-  return out.length > 0 ? out : [{ label: "computed", reads: 1, writes: countW(body) }]
+  return out.length > 0 ? out : [branchSpec("computed", callsW(body))]
 }
 
 /** Extract real acquire/dispose branches across if, try/catch/finally, and early return around subscribe(). */
@@ -369,9 +373,10 @@ export const collectAngularSubscriptionBranches = (
   strategy: string | undefined
 ): readonly CleanupBranchSpec[] => {
   const label = strategy ?? "subscribe"
+  const subOps: readonly CleanupOp[] = disposes ? ["acquire", "dispose"] : ["acquire"]
   let owner: TsNode | undefined = call.parent
   while (owner !== undefined && !ts.isBlock(owner)) owner = owner.parent
-  if (owner === undefined || !ts.isBlock(owner)) return [{ label, acquires: true, disposes }]
+  if (owner === undefined || !ts.isBlock(owner)) return [{ label, acquires: true, disposes, ops: subOps }]
   const out: CleanupBranchSpec[] = []
   const stmts = owner.statements
   const callStart = call.getStart(sf)
@@ -384,13 +389,13 @@ export const collectAngularSubscriptionBranches = (
       })
       if (hasRet) {
         const lbl = st.expression.getText(sf).trim() || "guard"
-        out.push({ label: lbl, acquires: false, disposes: false })
-        out.push({ label: `fallthrough (${lbl})`, acquires: true, disposes })
+        out.push({ label: lbl, acquires: false, disposes: false, ops: [] })
+        out.push({ label: `fallthrough (${lbl})`, acquires: true, disposes, ops: subOps })
         return out
       }
     }
   }
-  return [{ label, acquires: true, disposes }]
+  return [{ label, acquires: true, disposes, ops: subOps }]
 }
 
 export type OnPushOp = "mutate-in-place" | "replace-ref"

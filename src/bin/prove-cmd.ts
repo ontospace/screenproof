@@ -169,7 +169,14 @@ const proveContractCandidates = async (
       }
     } else if (res.status === "sat" || res.status === "error") {
       for (const f of res.findings) {
-        findings.push({ severity: f.severity === "error" ? "error" : "warning", code: f.ruleId, location: `${f.filePath}:${f.line}`, message: f.message })
+        findings.push({
+          severity: f.severity === "info" ? "warning" : f.severity,
+          ...(f.level === undefined ? {} : { level: f.level }),
+          code: f.ruleId,
+          location: `${f.filePath}:${f.line}`,
+          message: f.message,
+          ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
+        })
       }
       if (res.findings.length === 0) findings.push({ severity: "error", code: "ts/contract-violation", location: res.filePath, message: reason })
     } else if (res.status === "unavailable") {

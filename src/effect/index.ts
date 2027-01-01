@@ -140,7 +140,7 @@ export const verifyEffectMachine = (spec: EffectMachineSpec): EffectMachineRepor
     })
   }
 
-  const ok = diagnostics.every((d) => d.severity !== "error")
+  const ok = !statechartReport.inconclusive && !statechartReport.guardAbstracted && diagnostics.every((d) => d.severity !== "error")
   const assertionCount = spec.stateVariants.length + spec.messageVariants.length + (spec.commandErrorTags?.length ?? 0) + transitions.length
   const receipt =
     ok && assertionCount > 0
@@ -148,7 +148,16 @@ export const verifyEffectMachine = (spec: EffectMachineSpec): EffectMachineRepor
           ruleId: "screenproof/effect-machine",
           engine: "model-checker",
           status: "verified",
-          queryDigest: computeDigest(`effect-machine:${spec.id}:${assertionCount}`),
+          queryDigest: computeDigest(
+            JSON.stringify({
+              statechart,
+              messageVariants: spec.messageVariants,
+              handledMessages: spec.handledMessages,
+              errorTags: spec.commandErrorTags,
+              handledErrors: spec.handledCommandErrorTags,
+              reachable: statechartReport.reachableNodes,
+            })
+          ),
           assertionCount,
         })
       : undefined

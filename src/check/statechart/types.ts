@@ -29,6 +29,7 @@ export interface Transition {
   readonly from: string
   readonly to: string
   readonly event: string
+  /** Boolean literals/connectives are interpreted. Other guard conditions remain opaque. */
   readonly guard?: string
   readonly kind: TransitionKind
   readonly actionKey?: string
@@ -51,6 +52,7 @@ export interface StatechartOptions {
 
 /** One reachable expanded state configuration (parallel regions + history memory). */
 export interface ExpandedConfiguration {
+  /** Opaque, collision-free identity for the active leaves and history. */
   readonly key: string
   readonly activeLeaves: readonly string[]
   readonly activeNodes: readonly string[]
@@ -81,6 +83,8 @@ export interface ExpandedStatechart {
   readonly guardAbstracted: boolean
   readonly inconclusive: boolean
   readonly maxConfigurations: number
+  /** Sources with an enabled successor outside the explored prefix. These are never sinks. */
+  readonly frontier?: readonly string[]
 }
 
 /** Machine-readable finding codes reported by `verifyStatechart`. */
@@ -91,9 +95,16 @@ export type StatechartFindingCode =
   | "unrecoverable-error"
   | "invalid-initial"
   | "invalid-target"
+  | "invalid-transition"
+  | "invalid-hierarchy"
+  | "invalid-bound"
+  | "duplicate-node"
+  | "duplicate-transition"
   | "orphan-parent"
+  | "parent-cycle"
   | "initial-cycle"
   | "empty-parallel-region"
+  | "nondeterministic-transition"
   | "configuration-cap-exceeded"
   | "guard-abstracted"
 
@@ -104,6 +115,7 @@ export interface StatechartFinding {
   readonly nodeId: string
   readonly message: string
   readonly path?: readonly string[]
+  readonly transitionIds?: readonly string[]
   readonly guardAbstracted?: boolean
 }
 
@@ -135,10 +147,11 @@ export type TemporalProperty =
 /** Result of checking one temporal property. */
 export interface TemporalFinding {
   readonly propertyId: string
-  readonly kind: TemporalProperty["kind"]
+  readonly kind: TemporalProperty["kind"] | "invalid"
   readonly ok: boolean
   readonly message: string
   readonly counterexample?: readonly string[]
+  /** Ordered cycle. Its last configuration transitions back to its first, where the prefix ends. */
   readonly cycle?: readonly string[]
   readonly reason?: "sink" | "cycle" | "invariant" | "next" | "forbidden" | "inconclusive"
   readonly guardAbstracted?: boolean
@@ -158,12 +171,15 @@ export interface TemporalReport {
 export interface StatechartDiff {
   readonly addedStates: readonly string[]
   readonly removedStates: readonly string[]
+  readonly changedStates?: readonly string[]
+  readonly initialChanged?: boolean
   readonly addedActions: readonly string[]
   readonly removedActions: readonly string[]
   readonly addedDeadEnds: readonly string[]
   readonly resolvedDeadEnds: readonly string[]
   readonly addedTransitions: readonly string[]
   readonly removedTransitions: readonly string[]
+  readonly inconclusive?: boolean
   readonly equivalent: boolean
 }
 

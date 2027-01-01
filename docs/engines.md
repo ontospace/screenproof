@@ -25,18 +25,20 @@ Cross-cutting verifiers run alongside these suites: `core/postmessage-sandbox` (
 
 ## Proof levels
 
-| Level                   | Engine / source                          | Guarantee                                                          |
-| ----------------------- | ---------------------------------------- | ------------------------------------------------------------------ |
-| `smt-proved`            | Dafny prover or Z3 (signed receipt)      | Universal claim over all inputs inside the modeled subset          |
-| `interval-proved`       | Integer-hundredths interval engine       | Exact numeric bounds (WCAG AA contrast, touch-target minimums)     |
-| `model-checked`         | Exhaustive statechart / focus / protocol | All reachable finite states satisfy the property                   |
-| `bounded-model-checked` | Depth-bounded explorer                   | No violation up to the stated state/depth bound                    |
-| `static-ir-proved`      | AST / HIR structural and data-flow pass  | Dominance, taint, purity, origin-guard, or deep suite invariant    |
-| `ast-pattern`           | Concrete syntax check                    | Syntax pattern match (JSX audits); not full data-flow proof        |
-| `certifying-runtime`    | Runtime witness check                    | Executed transition satisfied the check                            |
-| `property-checked`      | Seeded fuzzer + delta-shrinker           | No failure across the reported `runs` and `seed`                   |
-| `runtime-monitored`     | `bindUiMachine` invariant hook           | Active state stayed valid on observed dispatches                   |
-| `oracle-checked`        | Live DOM geometry / jank oracle          | Observed rendered page met geometry, reflow, focus, or jank checks |
+| Level                   | Engine / source                                  | Guarantee                                                          |
+| ----------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
+| `smt-proved`            | Dafny prover or Z3 (in-process capability token) | Universal claim over all inputs inside the modeled subset          |
+| `interval-proved`       | Integer-hundredths interval engine               | Exact numeric bounds (WCAG AA contrast, touch-target minimums)     |
+| `model-checked`         | Exhaustive statechart / focus / protocol         | All reachable finite states satisfy the property                   |
+| `bounded-model-checked` | Depth-bounded explorer                           | No violation up to the stated state/depth bound                    |
+| `static-ir-proved`      | AST / HIR structural and data-flow pass          | Dominance, taint, purity, origin-guard, or deep suite invariant    |
+| `ast-pattern`           | Concrete syntax check                            | Syntax pattern match (JSX audits); not full data-flow proof        |
+| `certifying-runtime`    | Runtime witness check                            | Executed transition satisfied the check                            |
+| `property-checked`      | Seeded fuzzer + delta-shrinker                   | No failure across the reported `runs` and `seed`                   |
+| `runtime-monitored`     | `bindUiMachine` invariant hook                   | Active state stayed valid on observed dispatches                   |
+| `oracle-checked`        | Live DOM geometry / jank oracle                  | Observed rendered page met geometry, reflow, focus, or jank checks |
+
+`EngineReceipt` tokens are in-process `WeakMap`-backed capability tokens that prevent accidental cross-rule reuse; they are not cryptographic signatures. `interval`, `modelChecker`, and `dfa` records are deterministic engine records, not external solver certificates. If a passing rule records any incomplete, `timeout`, `unknown`, `sat`, `unavailable`, or failed obligation, Screenproof omits the blanket `proved` claim and records exact verified/incomplete counts in `trustBoundary`.
 
 Timeouts, caps, or missing solvers emit `severity: "inconclusive"` (exit `3` under `--strict`) instead of silently passing.
 

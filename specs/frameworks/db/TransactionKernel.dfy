@@ -255,6 +255,7 @@ module DbTransactionKernel {
     | Checkout(conn: nat)
     | BeginTx(conn: nat)
     | QueryTx(conn: nat)
+    | QueryClient(conn: nat)
     | Savepoint(conn: nat)
     | ReleaseSavepoint(conn: nat)
     | RollbackSavepoint(conn: nat)
@@ -285,10 +286,15 @@ module DbTransactionKernel {
         if c in p.checkedOut then p
         else PoolState(p.checkedOut[c := Idle], p.savepointDepth[c := 0], p.leaked, p.terminalQueries)
       case BeginTx(c) =>
-        if c in p.checkedOut && p.checkedOut[c] == Idle then
+        if c in p.checkedOut && p.checkedOut[c] != InTx then
           PoolState(p.checkedOut[c := InTx], p.savepointDepth[c := 0], p.leaked, p.terminalQueries)
         else
           p
+      // A statement on a live connection can start an implicit transaction
+      // after COMMIT. The client lease itself ends only on release.
+      case QueryClient(c) =>
+        if c in p.checkedOut then p
+        else PoolState(p.checkedOut, p.savepointDepth, p.leaked, p.terminalQueries + 1)
       case QueryTx(c) =>
         if c in p.checkedOut && IsTerminalPhase(p.checkedOut[c]) then
           PoolState(p.checkedOut, p.savepointDepth, p.leaked, p.terminalQueries + 1)
@@ -362,6 +368,7 @@ module DbTransactionKernel {
   predicate IsSafePoolOp(p: PoolState, op: PoolOp)
   {
     match op {
+      case QueryClient(c) => c in p.checkedOut
       case QueryTx(c) => !(c in p.checkedOut && IsTerminalPhase(p.checkedOut[c]))
       case ThrowInTx(_, hasRollbackHandler) => hasRollbackHandler
       case ReleaseConn(c, hasFinallyRelease) =>

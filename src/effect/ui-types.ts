@@ -11,6 +11,8 @@ export interface EffectQuerySpec {
   readonly cacheKey: (params: Readonly<Record<string, unknown>>) => readonly unknown[]
   readonly paramSamples?: readonly Readonly<Record<string, unknown>>[]
   readonly resetsPageOnKeyChange?: boolean
+  /** Overrides the stale-response part of the legacy reset-and-reject switch. */
+  readonly rejectsStalePages?: boolean
   readonly dedupesPages?: boolean
 }
 
@@ -27,7 +29,7 @@ export interface EffectStreamSpec {
   readonly customStatechart?: Statechart
 }
 
-/** Concurrency strategy supported by Effect 4.2 `Command.Service`. */
+/** Modeled admission policies. Effect UI supplies queue and switch. Applications implement drop and exhaust in their update function. */
 export type EffectCommandConcurrency = "queue" | "drop" | "exhaust" | "switch"
 
 /** Structural specification for `Command.Service`. */
@@ -119,9 +121,33 @@ export const makeEffectDiagnostic = (ruleId: string, location: string, message: 
   ...(replayToken !== undefined ? { replayToken } : {}),
 })
 
-export const stableStringify = (value: unknown): string => {
-  if (value === null || typeof value !== "object") return JSON.stringify(value)
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableStringify(v)}`).join(",")}}`
+export const stableStringify = (value: unknown, seen = new Set<object>()): string => {
+  if (value === undefined) return "undefined"
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value)
+  if (typeof value === "number") return Object.is(value, -0) ? "-0" : String(value)
+  if (typeof value === "bigint") return `bigint(${String(value)})`
+  if (typeof value !== "object" || seen.has(value)) throw new TypeError("Expected an acyclic structural sample")
+  const next = new Set([...seen, value])
+  if (Array.isArray(value)) {
+    const fields = Array.from({ length: value.length }, (_, index) => {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index)
+      if (descriptor === undefined) return "hole"
+      if (!("value" in descriptor)) throw new TypeError("Sample array contains an accessor")
+      return stableStringify(descriptor.value, next)
+    })
+    return `[${fields.join(",")}]`
+  }
+  const prototype = Object.getPrototypeOf(value)
+  if ((prototype !== Object.prototype && prototype !== null) || Object.getOwnPropertySymbols(value).length !== 0) {
+    throw new TypeError("Expected a structural sample object")
+  }
+  const fields = Object.getOwnPropertyDescriptors(value)
+  const entries = Object.keys(fields)
+    .sort()
+    .map((key) => {
+      const descriptor = fields[key]!
+      if (!("value" in descriptor)) throw new TypeError("Sample contains a property accessor")
+      return `${JSON.stringify(key)}:${stableStringify(descriptor.value, next)}`
+    })
+  return `{${entries.join(",")}}`
 }

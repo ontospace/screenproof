@@ -1,4 +1,5 @@
 // P7 declarative RouteTable verifier (shadowing, ambiguity, auth-gate reachability, redirect allowlist, round-trip).
+import { always, both, searchCondition } from "./condition"
 import { isRouteReportClean, sameSegmentCount, shadowsEarlier } from "./rules"
 import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteTable } from "./types"
 
@@ -53,12 +54,38 @@ const matchSegments = (segments: readonly Segment[], pathParts: readonly string[
   return pi === pathParts.length ? params : undefined
 }
 
+const isRouteGroup = (part: string): boolean => part.startsWith("(") && part.endsWith(")")
+
+const qualifiedSegments = (pattern: string, pathParts: readonly string[]): readonly Segment[] | undefined => {
+  const patternParts = splitPath(pattern)
+  let index = 0
+  for (const patternPart of patternParts) {
+    const actual = pathParts[index]
+    if (isRouteGroup(patternPart)) {
+      if (actual !== undefined && isRouteGroup(actual)) {
+        if (actual !== patternPart) return undefined
+        index += 1
+      }
+    } else if (patternPart.startsWith("*")) {
+      if (pathParts.slice(index).some(isRouteGroup)) return undefined
+      index = pathParts.length
+    } else if (actual !== undefined) {
+      if (isRouteGroup(actual)) return undefined
+      index += 1
+    }
+  }
+  if (pathParts.slice(index).some(isRouteGroup)) return undefined
+  return parsePattern(`/${patternParts.filter((part) => !isRouteGroup(part)).join("/")}`)
+}
+
 /** Parse a concrete URL path against a `RouteTable` in declaration order. */
 export const parseRoute = (table: RouteTable, path: string): ParsedRoute | undefined => {
   const parts = splitPath(path)
   for (const route of table.routes) {
-    const segs = parsePattern(route.pattern)
-    const params = matchSegments(segs, parts)
+    const qualified = route.qualifiedPattern !== undefined && parts.some(isRouteGroup)
+    const segments = qualified ? qualifiedSegments(route.qualifiedPattern!, parts) : parsePattern(route.pattern)
+    if (segments === undefined) continue
+    const params = matchSegments(segments, qualified ? parts.filter((part) => !isRouteGroup(part)) : parts)
     if (params !== undefined) return { routeId: route.id, pattern: route.pattern, params }
   }
   return undefined
@@ -214,13 +241,6 @@ const hasClearFsPrecedence = (a: readonly Segment[], b: readonly Segment[]): boo
   return false
 }
 
-const isGatedExpoRouteGroupPair = (a: RouteEntry, b: RouteEntry): boolean => {
-  if (!a.id.startsWith("expo-router:") || !b.id.startsWith("expo-router:")) return false
-  if (a.groupGated === true || b.groupGated === true) return true
-  if (a.routeGroup !== undefined && b.routeGroup !== undefined && a.routeGroup !== b.routeGroup) return true
-  return false
-}
-
 /** Verify P7 declarative RouteTable for ambiguity, shadowing, auth-gate reachability, redirect allowlist, and cycles. */
 export const verifyRouteTable = (table: RouteTable): RouteReport => {
   const findings: RouteFinding[] = []
@@ -243,7 +263,11 @@ export const verifyRouteTable = (table: RouteTable): RouteReport => {
       if (b === undefined) continue
       if (!shadowsEarlier(i, j)) continue
       if (isFileSystemRoute(a.route) && isFileSystemRoute(b.route) && hasClearFsPrecedence(a.segs, b.segs)) continue
-      if (isGatedExpoRouteGroupPair(a.route, b.route)) continue
+      if (
+        (a.route.activeWhen !== undefined || b.route.activeWhen !== undefined) &&
+        searchCondition(both(a.route.activeWhen ?? always, b.route.activeWhen ?? always)).status === "unsat"
+      )
+        continue
       if (isExactSameShape(a.segs, b.segs)) {
         findings.push({
           severity: "error",

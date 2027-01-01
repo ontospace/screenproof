@@ -1,347 +1,195 @@
-// True CTL/LTL temporal model checker with Tarjan SCC cycles and reachable sink checks for AF/AG(p->AF q)/strong U.
-import { buildParentMap, computeTarjanSccs, expandStatechart, reconstructFromParents } from "./expand"
-import type { ExpandedConfiguration, ExpandedStatechart, Statechart, StatechartOptions, TemporalFinding, TemporalProperty, TemporalReport } from "./types"
+// Universal temporal properties over reachable configurations, with replayable finite and lasso witnesses.
+import { expandStatechart } from "./expand"
+import { buildParentMap, computeTarjanSccs, indexExpandedStatechart, reconstructFromParents, type GraphProjection } from "./graph"
+import { temporalRequests } from "./property-schema"
+import type { Statechart, StatechartFinding, StatechartOptions, TemporalFinding, TemporalProperty, TemporalReport } from "./types"
 
-interface IndexedGraph {
-  readonly cfgMap: Map<string, ExpandedConfiguration>
-  readonly adj: Map<string, string[]>
-  readonly parents: Map<string, string | undefined>
-  readonly reachable: string[]
-  readonly tagMap: Map<string, Set<string>>
-  readonly guardedEdges: Set<string>
+interface PropertyGraph extends GraphProjection {
+  readonly initial: string
+  readonly hasTag: (key: string, tag: string) => boolean
 }
 
-const buildIndexedGraph = (expanded: ExpandedStatechart): IndexedGraph => {
-  const cfgMap = new Map<string, ExpandedConfiguration>()
-  const adj = new Map<string, string[]>()
-  const tagMap = new Map<string, Set<string>>()
-  const guardedEdges = new Set<string>()
-  for (const cfg of expanded.configurations) {
-    cfgMap.set(cfg.key, cfg)
-    adj.set(cfg.key, [])
-    tagMap.set(cfg.key, new Set(cfg.tags))
-  }
-  for (const edge of expanded.edges) {
-    adj.get(edge.fromKey)?.push(edge.toKey)
-    if (edge.guardAbstracted) guardedEdges.add(`${edge.fromKey}->${edge.toKey}`)
-  }
-  const parents = buildParentMap(expanded.initialKey, adj)
-  const reachable = [...parents.keys()]
-  return { cfgMap, adj, parents, reachable, tagMap, guardedEdges }
+type Violation = Pick<TemporalFinding, "counterexample" | "cycle" | "message"> & {
+  readonly reason: Exclude<NonNullable<TemporalFinding["reason"]>, "inconclusive">
 }
 
-const hasTag = (g: IndexedGraph, key: string, tag: string): boolean => g.tagMap.get(key)?.has(tag) === true
+const byTag = (g: PropertyGraph, tag: string): string[] => [...g.parents.keys()].filter((key) => g.hasTag(key, tag))
 
-const pathUsesGuard = (g: IndexedGraph, path: readonly string[]): boolean => {
-  for (let i = 0; i + 1 < path.length; i += 1) {
-    const a = path[i]
-    const b = path[i + 1]
-    if (a !== undefined && b !== undefined && g.guardedEdges.has(`${a}->${b}`)) return true
-  }
-  return false
-}
-
-const findAfViolation = (
-  startKey: string,
-  g: IndexedGraph,
-  keepPredicate: (key: string) => boolean,
-  targetPredicate: (key: string) => boolean,
-  basePath: () => readonly string[]
-): { readonly reason: "sink" | "cycle"; readonly counterexample: string[]; readonly cycle?: string[] } | undefined => {
-  if (targetPredicate(startKey)) return undefined
-
-  // BFS strictly through ¬target nodes reachable from startKey while staying in keepPredicate (parent pointers).
-  const subParents = new Map<string, string | undefined>([[startKey, undefined]])
-  const subNodes: string[] = [startKey]
-  let head = 0
-  while (head < subNodes.length) {
-    const cur = subNodes[head]!
-    head += 1
-    const nexts = g.adj.get(cur) ?? []
-    if (nexts.length === 0) {
-      return { reason: "sink", counterexample: reconstructFromParents(subParents, cur, basePath()) }
-    }
-    for (const next of nexts) {
-      if (targetPredicate(next)) continue
-      if (!keepPredicate(next)) continue
-      if (!subParents.has(next)) {
-        subParents.set(next, cur)
-        subNodes.push(next)
-      }
+/** Search suffixes beginning at any trigger, up to but excluding release. */
+const visitBefore = (
+  g: PropertyGraph,
+  starts: readonly string[],
+  targetTag: string,
+  inspect: (key: string, path: () => string[]) => Violation | undefined
+): { readonly violation?: Violation; readonly parents: ReadonlyMap<string, string | undefined> } => {
+  const queue = starts.filter((key) => !g.hasTag(key, targetTag))
+  const parents = new Map<string, string | undefined>(queue.map((key) => [key, undefined]))
+  for (let head = 0; head < queue.length; head += 1) {
+    const key = queue[head]!
+    const violation = inspect(key, () => prefixAndSuffix(g, parents, key))
+    if (violation !== undefined) return { violation, parents }
+    for (const next of g.adj.get(key) ?? []) {
+      if (parents.has(next) || g.hasTag(next, targetTag)) continue
+      parents.set(next, key)
+      queue.push(next)
     }
   }
+  return { parents }
+}
 
-  // Build restricted adjacency over reachable ¬target nodes and run Tarjan SCC.
-  const subAdj = new Map<string, string[]>()
-  for (const node of subNodes) {
-    subAdj.set(
-      node,
-      (g.adj.get(node) ?? []).filter((n) => subParents.has(n))
-    )
-  }
+const prefixAndSuffix = (g: PropertyGraph, parents: ReadonlyMap<string, string | undefined>, key: string): string[] => {
+  const suffix = reconstructFromParents(parents, key)
+  const prefix = reconstructFromParents(g.parents, suffix[0]!)
+  return [...prefix, ...suffix.slice(1)]
+}
 
-  const sccs = computeTarjanSccs(subNodes, subAdj)
-  for (const scc of sccs) {
-    const only = scc[0]
-    const hasCycle = scc.length > 1 || (only !== undefined && (subAdj.get(only) ?? []).includes(only))
-    if (hasCycle && only !== undefined) {
-      return {
-        reason: "cycle",
-        counterexample: reconstructFromParents(subParents, only, basePath()),
-        cycle: [...scc].sort(),
-      }
+/** An SCC is an existence certificate. Extract the actual directed cycle used in the witness. */
+const cycleIn = (scc: readonly string[], adj: ReadonlyMap<string, readonly string[]>): string[] | undefined => {
+  const start = [...scc].sort()[0]!
+  const neighbors = adj.get(start) ?? []
+  if (neighbors.includes(start)) return [start]
+  if (scc.length <= 1) return undefined
+
+  const members = new Set(scc)
+  const within = new Map(scc.map((id) => [id, (adj.get(id) ?? []).filter((next) => members.has(next))]))
+  const successor = within.get(start)![0]!
+  const backToStart = reconstructFromParents(buildParentMap(successor, within), start)
+  return [start, ...backToStart.slice(0, -1)]
+}
+
+const findLivenessViolation = (g: PropertyGraph, starts: readonly string[], target: string, property: string): Violation | undefined => {
+  const { violation, parents } = visitBefore(g, starts, target, (key, path) =>
+    g.canStop(key) ? { reason: "sink", counterexample: path(), message: `${property} fails: a path stops before reaching "${target}".` } : undefined
+  )
+  if (violation !== undefined) return violation
+
+  const avoidingTarget = new Map([...parents.keys()].map((key) => [key, (g.adj.get(key) ?? []).filter((next) => parents.has(next))]))
+  for (const scc of computeTarjanSccs([...parents.keys()], avoidingTarget)) {
+    const cycle = cycleIn(scc, avoidingTarget)
+    if (cycle === undefined) continue
+    return {
+      reason: "cycle",
+      message: `${property} fails: a reachable cycle avoids "${target}".`,
+      counterexample: prefixAndSuffix(g, parents, cycle[0]!),
+      cycle,
     }
   }
   return undefined
 }
 
-const checkAlways = (prop: Extract<TemporalProperty, { kind: "always" }>, g: IndexedGraph): TemporalFinding => {
-  for (const key of g.reachable) {
-    if (!hasTag(g, key, prop.tag)) {
-      const path = reconstructFromParents(g.parents, key)
-      const guarded = pathUsesGuard(g, path)
-      return {
-        propertyId: prop.id,
-        kind: prop.kind,
-        ok: false,
-        reason: "invariant",
-        message: `Configuration "${key}" violates ALWAYS(${prop.tag}).`,
-        counterexample: path,
-        ...(guarded ? { guardAbstracted: true } : {}),
+const findViolation = (prop: TemporalProperty, g: PropertyGraph): Violation | undefined => {
+  switch (prop.kind) {
+    case "always":
+    case "neverTogether": {
+      const label = prop.kind === "always" ? `ALWAYS(${prop.tag})` : `NEVER(${prop.tagA} && ${prop.tagB})`
+      for (const key of g.parents.keys()) {
+        const fails = prop.kind === "always" ? !g.hasTag(key, prop.tag) : g.hasTag(key, prop.tagA) && g.hasTag(key, prop.tagB)
+        if (fails) return { reason: "invariant", message: `Configuration "${key}" violates ${label}.`, counterexample: reconstructFromParents(g.parents, key) }
       }
+      return undefined
     }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `ALWAYS(${prop.tag}) holds on all reachable configurations.` }
-}
-
-const checkNeverTogether = (prop: Extract<TemporalProperty, { kind: "neverTogether" }>, g: IndexedGraph): TemporalFinding => {
-  for (const key of g.reachable) {
-    if (hasTag(g, key, prop.tagA) && hasTag(g, key, prop.tagB)) {
-      const path = reconstructFromParents(g.parents, key)
-      const guarded = pathUsesGuard(g, path)
-      return {
-        propertyId: prop.id,
-        kind: prop.kind,
-        ok: false,
-        reason: "invariant",
-        message: `Configuration "${key}" violates NEVER(${prop.tagA} && ${prop.tagB}).`,
-        counterexample: path,
-        ...(guarded ? { guardAbstracted: true } : {}),
-      }
+    case "af":
+      return findLivenessViolation(g, [g.initial], prop.tag, `AF(${prop.tag})`)
+    case "agImpliesAf":
+    case "eventuallyAfter":
+      return findLivenessViolation(g, byTag(g, prop.triggerTag), prop.targetTag, `AG(${prop.triggerTag} -> AF ${prop.targetTag})`)
+    case "strongUntil": {
+      const label = `Strong UNTIL (${prop.holdTag} U ${prop.targetTag})`
+      const { violation } = visitBefore(g, [g.initial], prop.targetTag, (key, path) =>
+        !g.hasTag(key, prop.holdTag) ? { reason: "invariant", message: `${label} fails: "${prop.holdTag}" dropped before "${prop.targetTag}".`, counterexample: path() } : undefined
+      )
+      return violation ?? findLivenessViolation(g, [g.initial], prop.targetTag, label)
     }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `NEVER(${prop.tagA} && ${prop.tagB}) holds.` }
-}
-
-const checkAf = (prop: Extract<TemporalProperty, { kind: "af" }>, initialKey: string | undefined, g: IndexedGraph): TemporalFinding => {
-  if (initialKey === undefined) {
-    return { propertyId: prop.id, kind: prop.kind, ok: false, reason: "inconclusive", message: "Statechart has no valid initial configuration." }
-  }
-  const violation = findAfViolation(
-    initialKey,
-    g,
-    () => true,
-    (k) => hasTag(g, k, prop.tag),
-    () => [initialKey]
-  )
-  if (violation !== undefined) {
-    const guarded = pathUsesGuard(g, violation.counterexample)
-    return {
-      propertyId: prop.id,
-      kind: prop.kind,
-      ok: false,
-      reason: violation.reason,
-      message:
-        violation.reason === "sink"
-          ? `AF(${prop.tag}) fails: reachable sink state never satisfies "${prop.tag}".`
-          : `AF(${prop.tag}) fails: reachable cycle stays forever outside "${prop.tag}".`,
-      counterexample: violation.counterexample,
-      ...(violation.cycle !== undefined ? { cycle: violation.cycle } : {}),
-      ...(guarded ? { guardAbstracted: true } : {}),
-    }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `AF(${prop.tag}) holds on all maximal paths.` }
-}
-
-const checkAgImpliesAf = (
-  prop: { readonly id: string; readonly kind: "agImpliesAf" | "eventuallyAfter"; readonly triggerTag: string; readonly targetTag: string },
-  g: IndexedGraph
-): TemporalFinding => {
-  for (const key of g.reachable) {
-    if (!hasTag(g, key, prop.triggerTag)) continue
-    const violation = findAfViolation(
-      key,
-      g,
-      () => true,
-      (k) => hasTag(g, k, prop.targetTag),
-      () => reconstructFromParents(g.parents, key)
-    )
-    if (violation !== undefined) {
-      const guarded = pathUsesGuard(g, violation.counterexample)
-      return {
-        propertyId: prop.id,
-        kind: prop.kind,
-        ok: false,
-        reason: violation.reason,
-        message:
-          violation.reason === "sink"
-            ? `AG(${prop.triggerTag} -> AF ${prop.targetTag}) fails: reachable sink state never reaches "${prop.targetTag}".`
-            : `AG(${prop.triggerTag} -> AF ${prop.targetTag}) fails: reachable cycle after "${prop.triggerTag}" avoids "${prop.targetTag}" forever.`,
-        counterexample: violation.counterexample,
-        ...(violation.cycle !== undefined ? { cycle: violation.cycle } : {}),
-        ...(guarded ? { guardAbstracted: true } : {}),
-      }
-    }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `AG(${prop.triggerTag} -> AF ${prop.targetTag}) holds.` }
-}
-
-const checkStrongUntil = (prop: Extract<TemporalProperty, { kind: "strongUntil" }>, initialKey: string | undefined, g: IndexedGraph): TemporalFinding => {
-  if (initialKey === undefined) {
-    return { propertyId: prop.id, kind: prop.kind, ok: false, reason: "inconclusive", message: "Statechart has no valid initial configuration." }
-  }
-  // Check no reachable path hits !(hold || target) before target (parent pointers).
-  const localParents = new Map<string, string | undefined>([[initialKey, undefined]])
-  const queue: string[] = [initialKey]
-  let head = 0
-  while (head < queue.length) {
-    const cur = queue[head]!
-    head += 1
-    if (hasTag(g, cur, prop.targetTag)) continue
-    if (!hasTag(g, cur, prop.holdTag)) {
-      const trail = reconstructFromParents(localParents, cur)
-      const guarded = pathUsesGuard(g, trail)
-      return {
-        propertyId: prop.id,
-        kind: prop.kind,
-        ok: false,
-        reason: "invariant",
-        message: `Strong UNTIL (${prop.holdTag} U ${prop.targetTag}) fails: "${prop.holdTag}" dropped before "${prop.targetTag}".`,
-        counterexample: trail,
-        ...(guarded ? { guardAbstracted: true } : {}),
-      }
-    }
-    for (const next of g.adj.get(cur) ?? []) {
-      if (!localParents.has(next)) {
-        localParents.set(next, cur)
-        queue.push(next)
-      }
-    }
-  }
-  // Check eventuality: no sink or cycle staying in (hold && ¬target).
-  const violation = findAfViolation(
-    initialKey,
-    g,
-    (k) => hasTag(g, k, prop.holdTag),
-    (k) => hasTag(g, k, prop.targetTag),
-    () => [initialKey]
-  )
-  if (violation !== undefined) {
-    const guarded = pathUsesGuard(g, violation.counterexample)
-    return {
-      propertyId: prop.id,
-      kind: prop.kind,
-      ok: false,
-      reason: violation.reason,
-      message:
-        violation.reason === "sink"
-          ? `Strong UNTIL (${prop.holdTag} U ${prop.targetTag}) fails: reachable sink stays in "${prop.holdTag}" without reaching "${prop.targetTag}".`
-          : `Strong UNTIL (${prop.holdTag} U ${prop.targetTag}) fails: reachable cycle stays in "${prop.holdTag}" without reaching "${prop.targetTag}".`,
-      counterexample: violation.counterexample,
-      ...(violation.cycle !== undefined ? { cycle: violation.cycle } : {}),
-      ...(guarded ? { guardAbstracted: true } : {}),
-    }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `Strong UNTIL (${prop.holdTag} U ${prop.targetTag}) holds.` }
-}
-
-const checkNextMustBe = (prop: Extract<TemporalProperty, { kind: "nextMustBe" }>, g: IndexedGraph): TemporalFinding => {
-  for (const key of g.reachable) {
-    if (!hasTag(g, key, prop.fromTag)) continue
-    for (const next of g.adj.get(key) ?? []) {
-      if (!prop.allowedNextTags.some((t) => hasTag(g, next, t))) {
-        const trail = [...reconstructFromParents(g.parents, key), next]
-        const guarded = pathUsesGuard(g, trail)
-        return {
-          propertyId: prop.id,
-          kind: prop.kind,
-          ok: false,
-          reason: "next",
-          message: `Transition from "${key}" enters "${next}", outside allowed next tags [${prop.allowedNextTags.join(", ")}].`,
-          counterexample: trail,
-          ...(guarded ? { guardAbstracted: true } : {}),
+    case "nextMustBe":
+      for (const key of byTag(g, prop.fromTag)) {
+        for (const next of g.adj.get(key) ?? []) {
+          if (prop.allowedNextTags.some((tag) => g.hasTag(next, tag))) continue
+          return {
+            reason: "next",
+            message: `Transition from "${key}" enters "${next}", outside allowed next tags [${prop.allowedNextTags.join(", ")}].`,
+            counterexample: [...reconstructFromParents(g.parents, key), next],
+          }
         }
       }
-    }
+      return undefined
+    case "forbiddenUntil":
+      return visitBefore(g, byTag(g, prop.startTag), prop.releaseTag, (key, path) =>
+        g.hasTag(key, prop.forbiddenTag)
+          ? {
+              reason: "forbidden",
+              message: `Reached forbidden "${prop.forbiddenTag}" before "${prop.releaseTag}" after "${prop.startTag}".`,
+              counterexample: path(),
+            }
+          : undefined
+      ).violation
   }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `NEXT constraint for "${prop.fromTag}" holds.` }
 }
 
-const checkForbiddenUntil = (prop: Extract<TemporalProperty, { kind: "forbiddenUntil" }>, g: IndexedGraph): TemporalFinding => {
-  for (const key of g.reachable) {
-    if (!hasTag(g, key, prop.startTag)) continue
-    const localParents = new Map<string, string | undefined>([[key, undefined]])
-    const queue: string[] = [key]
-    let head = 0
-    while (head < queue.length) {
-      const cur = queue[head]!
-      head += 1
-      if (hasTag(g, cur, prop.forbiddenTag) && !hasTag(g, cur, prop.releaseTag)) {
-        const trail = reconstructFromParents(localParents, cur, reconstructFromParents(g.parents, key))
-        const guarded = pathUsesGuard(g, trail)
-        return {
-          propertyId: prop.id,
-          kind: prop.kind,
-          ok: false,
-          reason: "forbidden",
-          message: `Reached forbidden "${prop.forbiddenTag}" before "${prop.releaseTag}" after "${prop.startTag}".`,
-          counterexample: trail,
-          ...(guarded ? { guardAbstracted: true } : {}),
-        }
-      }
-      if (hasTag(g, cur, prop.releaseTag)) continue
-      for (const next of g.adj.get(cur) ?? []) {
-        if (!localParents.has(next)) {
-          localParents.set(next, cur)
-          queue.push(next)
-        }
-      }
-    }
-  }
-  return { propertyId: prop.id, kind: prop.kind, ok: true, message: `NOT(${prop.forbiddenTag}) UNTIL ${prop.releaseTag} holds.` }
-}
-
-/** Verify CTL/LTL temporal properties over the expanded statechart Kripke structure. */
+/** Verify the requested properties, separating actual witnesses from guard-dependent alternatives. */
 export const verifyTemporalProperties = (chart: Statechart, properties: readonly TemporalProperty[], options?: StatechartOptions): TemporalReport => {
-  const expanded = expandStatechart(chart, options)
-  const g = buildIndexedGraph(expanded)
-  const findings: TemporalFinding[] = []
-  for (const prop of properties) {
+  const expansionFindings: StatechartFinding[] = []
+  const expanded = expandStatechart(chart, options, expansionFindings)
+  const summary = { configurationCount: expanded.configurations.length, guardAbstracted: expanded.guardAbstracted }
+  const requests = temporalRequests(properties)
+  if (expanded.initialKey === undefined) {
+    const cause = expansionFindings[0]?.message ?? "Statechart has no valid initial configuration."
+    return {
+      ...summary,
+      ok: false,
+      inconclusive: true,
+      checkedCount: 0,
+      findings: requests.map((request) =>
+        "failure" in request
+          ? request.failure
+          : {
+              propertyId: request.property.id,
+              kind: request.property.kind,
+              ok: false,
+              reason: "inconclusive",
+              message: `Cannot check "${request.property.id}". ${cause}`,
+              ...(expanded.guardAbstracted ? { guardAbstracted: true } : {}),
+            }
+      ),
+    }
+  }
+
+  const g = indexExpandedStatechart(expanded)
+  const tags = new Map(expanded.configurations.map((cfg) => [cfg.key, new Set(cfg.tags)]))
+  const common = { initial: expanded.initialKey, hasTag: (key: string, tag: string) => tags.get(key)?.has(tag) === true }
+  const definite = { ...common, ...g.definite }
+  const possible = { ...common, ...g.possible }
+  let checkedCount = 0
+  const findings = requests.map((request): TemporalFinding => {
+    if ("failure" in request) return request.failure
+    const prop = request.property
+    const base = { propertyId: prop.id, kind: prop.kind }
+    const violation = findViolation(prop, definite)
+    if (violation !== undefined) {
+      checkedCount += 1
+      return { ...base, ...violation, ok: false }
+    }
     if (expanded.inconclusive) {
-      findings.push({
-        propertyId: prop.id,
-        kind: prop.kind,
+      return { ...base, ok: false, reason: "inconclusive", message: "No counterexample in the explored prefix. " + expansionFindings[0]?.message }
+    }
+    checkedCount += 1
+    const possibleViolation = expanded.guardAbstracted ? findViolation(prop, possible) : undefined
+    if (possibleViolation !== undefined) {
+      return {
+        ...base,
+        ...possibleViolation,
         ok: false,
         reason: "inconclusive",
-        message: `Skipped "${prop.id}" because product expansion exceeded maxConfigurations=${expanded.maxConfigurations}.`,
-        ...(expanded.guardAbstracted ? { guardAbstracted: true } : {}),
-      })
-      continue
+        guardAbstracted: true,
+        message: `Opaque guards prevent deciding "${prop.id}". Possible violation: ${possibleViolation.message}`,
+      }
     }
-    if (prop.kind === "always") findings.push(checkAlways(prop, g))
-    else if (prop.kind === "neverTogether") findings.push(checkNeverTogether(prop, g))
-    else if (prop.kind === "af") findings.push(checkAf(prop, expanded.initialKey, g))
-    else if (prop.kind === "agImpliesAf" || prop.kind === "eventuallyAfter") findings.push(checkAgImpliesAf(prop, g))
-    else if (prop.kind === "strongUntil") findings.push(checkStrongUntil(prop, expanded.initialKey, g))
-    else if (prop.kind === "nextMustBe") findings.push(checkNextMustBe(prop, g))
-    else findings.push(checkForbiddenUntil(prop, g))
-  }
+    return { ...base, ok: true, message: `Property "${prop.id}" holds on all modeled paths.` }
+  })
   return {
+    ...summary,
     ok: !expanded.inconclusive && findings.every((f) => f.ok),
-    inconclusive: expanded.inconclusive,
-    guardAbstracted: expanded.guardAbstracted,
-    configurationCount: expanded.configurations.length,
-    checkedCount: properties.length,
+    inconclusive: expanded.inconclusive || findings.some((f) => f.reason === "inconclusive"),
+    checkedCount,
     findings,
   }
 }

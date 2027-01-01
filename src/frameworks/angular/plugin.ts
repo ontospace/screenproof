@@ -34,8 +34,8 @@ const ANGULAR_RULES: readonly FrameworkRuleSpec[] = [
     pack: "angular",
     category: "correctness",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "bayleaf"],
+    proofLevel: "model-checked",
+    needs: ["ast"],
     title: "effect() forms an unguarded signal read/write cycle",
     remediation: "Wrap reads or writes in untracked() or guard the write with a converging condition.",
   },
@@ -70,16 +70,16 @@ const hasAngularCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.so
 const pushVerified = (entry: AngularVerifiedObligation, findings: ReceiptFinding[], proved: ReceiptClaim[], covered: Set<string>): void => {
   const ob = entry.obligation
   covered.add(ob.ruleId)
-  if (ob.safe) {
-    proved.push({ subject: ob.ruleId, property: ob.detail, level: entry.proofLevel, detail: `Verified ${entry.memberName} against angular/SignalsRxKernel.` })
+  if (entry.outcome === "proved") {
+    proved.push({ ruleId: ob.ruleId, subject: ob.ruleId, property: `${ob.file}:${ob.line} ${ob.symbol}`, level: entry.proofLevel, detail: entry.verifiedDetail ?? ob.detail })
     return
   }
-  const ce = entry.counterexample ?? ob.counterexample
+  const ce = entry.counterexample
   findings.push({
-    severity: findingSeverity(ob.ruleId),
+    severity: entry.outcome === "unverified" ? "inconclusive" : findingSeverity(ob.ruleId),
     code: ob.ruleId,
     location: `${ob.file}:${ob.line}`,
-    message: ob.detail,
+    message: entry.verifiedDetail ?? ob.detail,
     level: entry.proofLevel,
     ...optCounterexample(ce),
   })
@@ -112,7 +112,10 @@ const verifyAngular = async (ctx: FrameworkVerifyContext): Promise<FrameworkVeri
   if (ts === undefined) return emptyVerifyOutput()
   const obligations = ctx.codeFiles.filter((f) => isAngularFileInScope(f, ctx.onlyFiles)).flatMap((f) => extractFile(ts, f, ctx, getCachedAst, extractAngularObligationsFromAst))
   if (obligations.length === 0) return emptyVerifyOutput()
-  const batch = await verifyAngularBatchWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
+  const batch = await verifyAngularBatchWithBayleaf(
+    obligations.filter((ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true),
+    { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
+  )
   return collectVerifiedOutput(batch.verified)
 }
 

@@ -1,224 +1,101 @@
 // Lowers TypeScript functions, statements, loops, and mixed-IO modules to Dafny IR.
-import { lineOf, unwrapExpr, type TsModule, type TsSourceFile, type TsStatement } from "./../ast-utils"
-import { parseContracts, type ParsedContracts } from "./contracts"
-import { extractLoopContracts, extractPureBodyExpr, lowerDoStmt, lowerExprStmt, lowerForOfStmt, lowerForStmt, lowerSwitchStmt } from "./lower-control"
+import { lineOf, type TsModule, type TsSourceFile } from "./../ast-utils"
+import { extractPureReturn } from "./fp-control"
+import type { ImportBindings } from "./cross-module"
+import { createModuleContext } from "./module-context"
+import { constantIntegerBounds } from "./module-constants"
+import { extractPureBodyExpr } from "./lower-control"
+import { lowerStmt } from "./lower-statement"
 import { lowerTsExpr, parseContractExpr, type ExprLowerCtx } from "./lower-expr"
 import { rewriteContractExpr } from "./lower-expr-guards"
-import { collectFnEntries, lowerVariableStatement, updateBlockVarCtx } from "./lower-stmt-decls"
-import {
-  collectExprsFromStmts,
-  detectAliasedMutation,
-  detectFloatIntSoundnessIssues,
-  detectNullUndefinedMix,
-  detectParamMutation,
-  extractNotNullGuardPaths,
-  substExprDeep,
-} from "./lower-soundness"
-import {
-  allReturnsAreIntMath,
-  collectThrowingFunctions,
-  createLocalAllocator,
-  dafnySafeName,
-  detectImperativeFeatures,
-  detectMixedIo,
-  hasAsyncModifier,
-  isSafeTryFinally,
-  moduleNameFromPath,
-} from "./lower-stmt-helpers"
-import { collectTypeDecls, createTypeEnv, irTypeToClass, lowerTypeNode, subtreeHasFloatLiteral, type TypeEnv } from "./lower-types"
-import type { ContractFinding, IrConst, IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
+import { inferExprType } from "./lower-expr-types"
+import { recursiveTypeBoundaries } from "./lower-recursive-types"
+import { collectLiteralUnionRequires, lowerObjectBindingInit, modelTypeRefinements, resolveRecordFieldType } from "./lower-stmt-decls"
+import { collectExprsFromStmts, arrayElementReads, detectAliasedMutation, detectFloatIntSoundnessIssues, detectParamMutation, substExprDeep } from "./lower-soundness"
+import { allReturnsAreIntMath, createLocalAllocator, detectImperativeFeatures, detectMixedIo, hasAsyncModifier, moduleNameFromPath } from "./lower-stmt-helpers"
+import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, UNKNOWN_TYPE, allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
+import { projectUtf16Value } from "./lower-utf16"
+import { lowerReferenceCalls } from "./reference-call-graph"
+import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
-const lowerStmt = (
-  stmt: TsStatement,
-  ts: TsModule,
-  parsed: ParsedContracts,
-  exprCtx: ExprLowerCtx,
-  tempGen: (prefix?: string) => string,
-  env: TypeEnv,
-  throwingFns: ReadonlySet<string>
-): readonly IrStmt[] => {
-  const lead = parsed.forNodeLeading(stmt)
-  const asserts: IrStmt[] = []
-  for (const d of lead) {
-    if (d.kind === "assert") {
-      parsed.markRead([d])
-      asserts.push({ kind: "assert", expr: rewriteContractExpr(parseContractExpr(d.expr, exprCtx), exprCtx) })
-    } else if (d.kind === "ghost") {
-      parsed.markRead([d])
-      asserts.push({ kind: "ghost", code: d.expr })
-    }
-  }
-  if (ts.isBlock(stmt)) {
-    let curCtx = exprCtx
-    const out: IrStmt[] = [...asserts]
-    for (const s of stmt.statements) {
-      const lowered = lowerStmt(s, ts, parsed, curCtx, tempGen, env, throwingFns)
-      out.push(...lowered)
-      if (ts.isVariableStatement(s)) {
-        curCtx = updateBlockVarCtx(ts, s, lowered, curCtx, env)
-      }
-    }
-    return out
-  }
-  if (ts.isReturnStatement(stmt)) {
-    return [...asserts, stmt.expression !== undefined ? { kind: "return", value: lowerTsExpr(stmt.expression, exprCtx) } : { kind: "return" }]
-  }
-  if (ts.isBreakStatement(stmt)) return [...asserts, { kind: "break" }]
-  if (ts.isContinueStatement(stmt)) return [...asserts, { kind: "continue" }]
-  if (ts.isVariableStatement(stmt)) {
-    return [...asserts, ...lowerVariableStatement(stmt, ts, exprCtx, tempGen, env, lowerTsExpr)]
-  }
-  if (ts.isIfStatement(stmt)) {
-    const cond = lowerTsExpr(stmt.expression, exprCtx)
-    const guardPaths = extractNotNullGuardPaths(cond)
-    const thenCtx = guardPaths.length > 0 ? { ...exprCtx, narrowedOptions: new Set([...(exprCtx.narrowedOptions ?? []), ...guardPaths]) } : exprCtx
-    const elseNarrow = cond.kind === "unop" && cond.op === "!" ? extractNotNullGuardPaths(cond.expr) : []
-    const elseCtx = elseNarrow.length > 0 ? { ...exprCtx, narrowedOptions: new Set([...(exprCtx.narrowedOptions ?? []), ...elseNarrow]) } : exprCtx
-    const thenBranch = lowerStmt(stmt.thenStatement, ts, parsed, thenCtx, tempGen, env, throwingFns)
-    const elseBranch = stmt.elseStatement !== undefined ? lowerStmt(stmt.elseStatement, ts, parsed, elseCtx, tempGen, env, throwingFns) : undefined
-    return [...asserts, { kind: "if", cond, thenBranch, ...(elseBranch !== undefined ? { elseBranch } : {}) }]
-  }
-  const boundLowerStmt = (s: TsStatement, t: TsModule, p: ParsedContracts, c: ExprLowerCtx, tg: () => string, e: TypeEnv): readonly IrStmt[] =>
-    lowerStmt(s, t, p, c, tg, e, throwingFns)
-  if (ts.isSwitchStatement(stmt)) return [...asserts, ...lowerSwitchStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
-  if (ts.isForStatement(stmt)) return [...asserts, ...lowerForStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
-  if (ts.isForOfStatement(stmt)) return [...asserts, ...lowerForOfStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
-  if (ts.isForInStatement(stmt)) {
-    exprCtx.addTrustNote({
-      name: "for-in",
-      reason: "for...in loop cannot be soundly lowered to Dafny.",
-      line: exprCtx.lineOfPos(stmt.getStart()),
-      filePath: exprCtx.filePath,
-      kind: "unsupported-stmt",
-    })
-    return [...asserts, { kind: "expr", expr: { kind: "raw", code: "/* unsupported-stmt: for-in */ __Unlowerable__" } }]
-  }
-  if (ts.isWhileStatement(stmt)) {
-    const { invs, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx, stmt)
-    const cond = lowerTsExpr(stmt.expression, exprCtx)
-    const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env, throwingFns)
-    return [...asserts, { kind: "while", cond, invariants: invs, decreases: decs, body }]
-  }
-  if (ts.isDoStatement(stmt)) return [...asserts, ...lowerDoStmt(stmt, ts, parsed, exprCtx, tempGen, env, boundLowerStmt)]
-  if (ts.isTryStatement(stmt)) {
-    if (isSafeTryFinally(ts, stmt, exprCtx.knownFns, throwingFns)) {
-      const tryStmts = stmt.tryBlock.statements
-      const last = tryStmts[tryStmts.length - 1]
-      const finBody = stmt.finallyBlock!.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
-      if (last !== undefined && ts.isReturnStatement(last) && last.expression !== undefined) {
-        const initBody = tryStmts.slice(0, -1).flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
-        const retTmp = tempGen("spTryRet")
-        const retVal = lowerTsExpr(last.expression, exprCtx)
-        return [...asserts, ...initBody, { kind: "varDecl", name: retTmp, init: retVal, mutable: false }, ...finBody, { kind: "return", value: { kind: "var", name: retTmp } }]
-      }
-      const tryBody = tryStmts.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
-      return [...asserts, ...tryBody, ...finBody]
-    }
-    exprCtx.addTrustNote({
-      name: "try-catch-finally",
-      reason: "try/catch/finally cannot be soundly lowered (dropping catch/finally changes semantics).",
-      line: exprCtx.lineOfPos(stmt.getStart()),
-      filePath: exprCtx.filePath,
-      kind: "unsupported-stmt",
-    })
-    const tryBody = stmt.tryBlock.statements.flatMap((s) => lowerStmt(s, ts, parsed, exprCtx, tempGen, env, throwingFns))
-    return [...asserts, ...tryBody]
-  }
-  if (ts.isExpressionStatement(stmt)) return [...asserts, ...lowerExprStmt(stmt.expression, ts, exprCtx)]
-  return asserts
+import { numericDomain } from "./numeric-domain"
+import { createUtf16IndexCertification } from "./utf16-integers"
+
+// An unannotated literal default widens to its primitive type. The body
+// runs on the effective value, whether supplied by the caller or by the
+// default. Calls still need to account for omitted arguments separately.
+const defaultParameter = (ts: TsModule, p: import("typescript").ParameterDeclaration): IrType => {
+  const init = p.initializer
+  if (!init || !ts.isIdentifier(p.name)) return UNKNOWN_TYPE
+  if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) return PRIM_BOOL
+  if (ts.isStringLiteralLike(init)) return PRIM_STRING
+  if (ts.isNumericLiteral(init)) return PRIM_INT
+  if (ts.isBigIntLiteral(init)) return PRIM_BIGINT
+  return UNKNOWN_TYPE
 }
 
+const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
+
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
-export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readonly TsSourceFile[] = []): IrModule => {
-  const parsed = parseContracts(ts, sf)
-  const findings: ContractFinding[] = [...parsed.findings]
+export const lowerTsModule = (ts: TsModule, main: TsSourceFile, extraFiles: readonly TsSourceFile[] = [], bindings?: ImportBindings, slotValues = false): IrModule => {
+  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues)
+  const { env, intrinsics, consts, constTypes, constNames, fnReturnTypes, root } = moduleContext
+  const constantBounds = constantIntegerBounds(consts)
+  const stringIndexBindings = (bindings: Iterable<readonly [string, IrType]>, result: IrType): ReadonlySet<string> => {
+    const names = new Set<string>()
+    const add = (name: string, value: IrType): void => {
+      const type = resolveTypeAlias(value, env.decls)
+      if (type.kind === "prim" && type.name === "string") names.add(name)
+    }
+    for (const [name, value] of bindings) add(name, value)
+    add("\\result", result)
+    return names
+  }
+  const { findings, parsed: rootParsed } = root
   const trustNotes: TrustBoundaryNote[] = []
   const options: Record<string, string> = {}
   const preludeSet = new Set<string>()
-  const env = createTypeEnv()
   let backend: string | undefined
   let hasMixedIo = false
   let tempCounter = 0
   const tempGen = (prefix = "sp"): string => `${prefix}_${(tempCounter += 1)}`
   const helperFunctions: IrFunction[] = []
+  const utf16StringBindings = new Map<string, ReadonlySet<string>>()
 
-  // Process module-level directives (header directives before first function or declare-type / option / backend).
-  for (const d of parsed.directives) {
-    if (d.kind === "declare-type" && d.typeName !== undefined) {
-      env.opaqueTypes.add(d.typeName)
-      env.decls.set(d.typeName, { kind: "opaque", name: d.typeName })
-      parsed.markRead([d])
-    } else if (d.kind === "option") {
+  for (const d of rootParsed.directives) {
+    if (d.kind === "option") {
       const [k, v] = d.expr.split(/\s+/)
       if (k !== undefined) options[k] = v ?? "true"
-      parsed.markRead([d])
+      rootParsed.markRead([d])
     } else if (d.kind === "backend") {
       backend = d.expr.trim()
-      parsed.markRead([d])
-    } else if (d.kind === "type") {
-      if (d.varName !== undefined && (d.typeName === "nat" || d.typeName === "int" || d.typeName === "real")) env.typeHints.set(d.varName, d.typeName)
-      parsed.markRead([d])
+      rootParsed.markRead([d])
     } else if (d.kind === "extern" && d.expr.length > 0) {
-      parsed.markRead([d])
+      rootParsed.markRead([d])
     }
   }
   // Mark valid LemmaScript annotations attached to non-function top-level declarations (const/type/interface/enum/class).
-  for (const stmt of sf.statements) {
+  for (const stmt of main.statements) {
     if (ts.isVariableStatement(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isEnumDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
-      const lead = parsed.forNodeLeading(stmt)
-      parsed.markRead(lead.filter((d) => d.kind === "skip" || d.kind === "type" || d.kind === "extern" || d.kind === "verify"))
+      const lead = rootParsed.forNodeLeading(stmt)
+      rootParsed.markRead(lead.filter((d) => d.kind === "skip" || d.kind === "extern" || d.kind === "verify"))
     }
   }
 
-  for (const extra of extraFiles) collectTypeDecls(ts, extra, env)
-  collectTypeDecls(ts, sf, env)
-
-  const consts: IrConst[] = []
-  const constNames = new Set<string>()
-  for (const stmt of sf.statements) {
-    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
-      for (const d of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name) || d.initializer === undefined) continue
-        const init = unwrapExpr(ts, d.initializer)
-        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) continue
-        if (ts.isNumericLiteral(init) || ts.isStringLiteral(init) || init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) {
-          const val: IrExpr = ts.isNumericLiteral(init)
-            ? init.text.includes(".")
-              ? { kind: "real", value: Number(init.text), raw: init.text }
-              : { kind: "int", value: Number(init.text) }
-            : ts.isStringLiteral(init)
-              ? { kind: "string", value: init.text }
-              : { kind: "bool", value: init.kind === ts.SyntaxKind.TrueKeyword }
-          const t: IrType = ts.isNumericLiteral(init)
-            ? { kind: "prim", name: init.text.includes(".") ? "real" : "int" }
-            : ts.isStringLiteral(init)
-              ? { kind: "prim", name: "string" }
-              : { kind: "prim", name: "bool" }
-          consts.push({ name: d.name.text, type: t, value: val, line: lineOf(sf, d) })
-          constNames.add(d.name.text)
-        }
-      }
-    }
-  }
-
-  const allEntries = [...extraFiles.flatMap((extra) => collectFnEntries(ts, extra, parseContracts(ts, extra))), ...collectFnEntries(ts, sf, parsed)]
-  const throwingFns = collectThrowingFunctions(
-    ts,
-    allEntries.map((e) => ({ name: e.name, body: e.fn.body }))
-  )
-  const knownFns = new Set(allEntries.map((e) => e.name))
-  const fnNameMap = new Map(allEntries.map((e) => [e.name, dafnySafeName(e.name)]))
-  const fnReturnTypes = new Map(allEntries.map((e) => [dafnySafeName(e.name), lowerTypeNode(ts, e.fn.type, env, false)]))
   const functions: IrFunction[] = []
+  const sourceFunctions = new Map<string, IrFunction>()
+  const referenceContexts = new Map<string, ExprLowerCtx>()
 
-  for (const entry of collectFnEntries(ts, sf, parsed)) {
+  for (const { scope, entry, dafnyName } of moduleContext.work) {
+    const { sf, parsed, annotations, knownFns, fnNameMap, throwingFns } = scope
+    const ownsContract = sf === main
     const { name, fn, leadNode, directives } = entry
     const line = lineOf(sf, leadNode)
     const isSkip = directives.some((d) => d.kind === "skip")
     const externDir = directives.find((d) => d.kind === "extern")
     const contractDirs = directives.filter((d) => d.kind === "requires" || d.kind === "ensures" || d.kind === "decreases")
     const typeDirs = directives.filter((d) => d.kind === "type")
-    parsed.markRead(directives.filter((d) => d.kind !== "assume"))
+    parsed.markRead([...contractDirs, ...directives.filter((d) => d.kind === "verify" || d.kind === "skip" || d.kind === "extern")])
 
     const markBodyDirectivesRead = (): void => {
       if (fn.body === undefined) return
@@ -236,36 +113,46 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
 
     if (isSkip) {
       markBodyDirectivesRead()
-      trustNotes.push({ name, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
+      trustNotes.push({ name, dafnyName, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
       continue
     }
     const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body, throwingFns) : undefined
     if (externDir !== undefined) {
       markBodyDirectivesRead()
-      trustNotes.push({ name, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })
+      trustNotes.push({ name, dafnyName, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })
       continue
     }
     if (ioReason !== undefined) {
+      if (
+        ownsContract &&
+        (contractDirs.length > 0 ||
+          directives.some((d) => d.kind === "verify") ||
+          (fn.body && parsed.forStatementInline(fn.body).some((d) => d.kind === "assert" || d.kind === "invariant")))
+      ) {
+        findings.push({
+          ruleId: "ts/contract-error",
+          severity: "inconclusive",
+          line,
+          column: 1,
+          functionName: name,
+          filePath: sf.fileName,
+          message: "The proof requires a model for " + ioReason + " in " + name + ".",
+        })
+      }
       markBodyDirectivesRead()
       hasMixedIo = true
-      trustNotes.push({ name, reason: `Mixed-IO extraction skipped "${name}" (${ioReason}).`, line, filePath: sf.fileName, kind: "mixed-io" })
+      trustNotes.push({ name, dafnyName, reason: `Mixed-IO extraction skipped "${name}" (${ioReason}).`, line, filePath: sf.fileName, kind: "mixed-io" })
       continue
     }
 
     const fnReal = (fn.body !== undefined && subtreeHasFloatLiteral(ts, fn.body)) || directives.some((d) => /\d+\.\d+/.test(d.expr))
-    const localHints = new Map(env.typeHints)
-    for (const td of typeDirs) {
-      if (td.varName !== undefined && (td.typeName === "nat" || td.typeName === "int" || td.typeName === "real")) localHints.set(td.varName, td.typeName)
-    }
-    const explicitReal =
-      typeDirs.some((td) => td.typeName === "real") ||
-      env.typeHints.get("\\result") === "real" ||
-      fn.parameters.some((p) => ts.isIdentifier(p.name) && env.typeHints.get(p.name.text) === "real")
+    const explicitReal = typeDirs.some((td) => td.varName !== undefined && td.expr.slice(td.varName.length).trim() === "real")
     const destructuredMap = new Map<string, IrExpr>()
     const destructuredDecls: IrStmt[] = []
     const paramNameMap = new Map<string, string>()
     const rawParamNames = new Set<string>()
     const allocLocal = createLocalAllocator()
+    const destructuredSpecs: { readonly paramName: string; readonly paramType: IrType; readonly pattern: import("typescript").ObjectBindingPattern }[] = []
     const params: IrParam[] = fn.parameters.map((p) => {
       const rawName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
       rawParamNames.add(rawName)
@@ -274,40 +161,46 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
         paramNameMap.set(rawName, pName)
         destructuredMap.set(rawName, { kind: "var", name: pName })
       }
-      const hint = localHints.get(rawName)
-      const baseType = lowerTypeNode(ts, p.type, env, hint === "real" || (hint === undefined && fnReal && p.type?.kind === ts.SyntaxKind.NumberKeyword))
-      const finalType: IrType =
-        hint === "nat" ? { kind: "prim", name: "nat" } : hint === "real" ? { kind: "prim", name: "real" } : hint === "int" ? { kind: "prim", name: "int" } : baseType
+      const baseType = p.type ? lowerTypeNode(ts, p.type, env, fnReal && p.type.kind === ts.SyntaxKind.NumberKeyword) : defaultParameter(ts, p)
+      const finalType = resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true)
       if (ts.isObjectBindingPattern(p.name)) {
-        for (const el of p.name.elements) {
-          if (!ts.isIdentifier(el.name)) continue
-          const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
-          const localEl = allocLocal(el.name.text)
-          const access: IrExpr = { kind: "field", target: { kind: "var", name: pName }, field: prop }
-          destructuredMap.set(el.name.text, access)
-          destructuredDecls.push({ kind: "varDecl", name: localEl, init: access, mutable: false })
-        }
+        destructuredSpecs.push({ paramName: pName, paramType: finalType, pattern: p.name })
       }
-      return { name: pName, type: finalType }
+      return { name: pName, type: p.questionToken !== undefined ? allowUndefined(finalType, env.decls) : finalType }
     })
-    const retHint = localHints.get("\\result")
-    const returnType: IrType =
-      retHint === "nat"
-        ? { kind: "prim", name: "nat" }
-        : retHint === "real"
-          ? { kind: "prim", name: "real" }
-          : retHint === "int"
-            ? { kind: "prim", name: "int" }
-            : lowerTypeNode(ts, fn.type, env, fnReal && !allReturnsAreIntMath(ts, fn.body))
+    const inferredReturn = moduleContext.returnType(fn, fnReal && !allReturnsAreIntMath(ts, fn.body))
+    const returnType = resolveTypeAlias(annotations.result(fn, inferredReturn, typeDirs), env.decls, true)
     const varTypes = new Map(params.map((p) => [p.name, irTypeToClass(p.type)]))
     const irVarTypes = new Map(params.map((p) => [p.name, p.type]))
     const fnTrust: TrustBoundaryNote[] = []
+    const unresolvedParameter = (p: import("typescript").ParameterDeclaration): boolean => {
+      if (p.initializer || p.dotDotDotToken) return true
+      if (ts.isIdentifier(p.name)) return false
+      if (!ts.isObjectBindingPattern(p.name)) return true
+      return p.name.elements.some((el) => el.dotDotDotToken || !ts.isIdentifier(el.name) || (el.propertyName && !ts.isIdentifier(el.propertyName)))
+    }
+    if (moduleContext.functionMayRebind(fn)) {
+      const note: TrustBoundaryNote = {
+        name,
+        dafnyName,
+        line,
+        filePath: sf.fileName,
+        kind: "unlowerable-call",
+        reason: `A write can replace the implementation bound to "${name}".`,
+      }
+      fnTrust.push(note)
+      trustNotes.push(note)
+    }
+    const referenceMutationSites = new Set<number>()
+    const implicitReads = new Set<IrType>()
     const exprCtx: ExprLowerCtx = {
+      readArraySlot: (type) => implicitReads.add(type),
       ts,
       filePath: sf.fileName,
       knownFns,
       fnNameMap,
       constNames,
+      constTypes,
       usePrelude: (h) => {
         preludeSet.add(h)
       },
@@ -320,11 +213,26 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       irVarTypes,
       typeDecls: env.decls,
       typeEnv: env,
-      enums: env.enums,
       fnReturnTypes,
       helperReturnTypes: new Map(),
       expectedType: returnType,
-      registerHelper: (h) => {
+      resultType: returnType,
+      variableTypeHint: annotations.variable,
+      resolveValue: moduleContext.resolveValue,
+      resolveContractValue: (key, member) => moduleContext.resolveContractValue(fn, key, member),
+      resolveIntrinsic: intrinsics.resolve,
+      resolveContractIntrinsic: (name, member) => intrinsics.resolveContract(fn, name, member),
+      isIntrinsicAliasDeclaration: intrinsics.isAliasDeclaration,
+      referenceMutationSites,
+      registerHelper: (h, sourceBody) => {
+        utf16StringBindings.set(
+          h.dafnyName,
+          stringIndexBindings(
+            h.params.map(({ name, type }) => [name, type] as const),
+            h.returnType
+          )
+        )
+        sourceFunctions.set(h.dafnyName, sourceBody ? { ...h, bodyExpr: sourceBody } : h)
         helperFunctions.push(h)
       },
       realMode: fnReal,
@@ -333,29 +241,45 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       ...(paramNameMap.size > 0 ? { localNameMap: paramNameMap } : {}),
     }
 
-    const substExpr = (e: IrExpr, dLine = line): IrExpr => rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx, dLine)
-    const reqs = contractDirs.filter((d) => d.kind === "requires").map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
+    for (const spec of destructuredSpecs) {
+      for (const el of spec.pattern.elements) {
+        if (!ts.isIdentifier(el.name)) continue
+        const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
+        const localEl = allocLocal(el.name.text)
+        const rawAccess: IrExpr = { kind: "field", target: { kind: "var", name: spec.paramName }, field: prop }
+        const fieldType = resolveRecordFieldType(spec.paramType, prop, env)
+        const rawDefault = el.initializer !== undefined ? substExprDeep(lowerTsExpr(el.initializer, exprCtx), destructuredMap) : undefined
+        const { expr: access, type: resolvedType } = lowerObjectBindingInit(rawAccess, fieldType, rawDefault, exprCtx)
+        if (localEl !== el.name.text) paramNameMap.set(el.name.text, localEl)
+        destructuredMap.set(el.name.text, access)
+        destructuredDecls.push({ kind: "varDecl", name: localEl, init: access, mutable: false })
+        if (resolvedType !== undefined && resolvedType.kind !== "unknown") {
+          irVarTypes.set(localEl, resolvedType)
+          varTypes.set(localEl, irTypeToClass(resolvedType))
+        }
+      }
+    }
+    const bodyExprCtx: ExprLowerCtx = paramNameMap.size > 0 ? { ...exprCtx, localNameMap: paramNameMap } : exprCtx
+    const literalReqs = collectLiteralUnionRequires(params, env, tempGen)
+    const substExpr = (e: IrExpr): IrExpr => rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx)
+    const reqDirs = contractDirs.filter((d) => d.kind === "requires")
+    const reqs = [...literalReqs, ...reqDirs.map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))]
     const ensDirs = contractDirs.filter((d) => d.kind === "ensures")
-    const enss = ensDirs.map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
+    const ensExprCtx: ExprLowerCtx =
+      !rawParamNames.has("result") && !destructuredMap.has("result") && !constNames.has("result") && !knownFns.has("result") ? { ...exprCtx, allowBareResult: true } : exprCtx
+    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen), ...ensDirs.map((d) => substExpr(parseContractExpr(d.expr, ensExprCtx)))]
     const ensuresText = ensDirs.map((d) => d.expr)
-    const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx), d.line))
+    const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))
 
     const bodyNode = fn.body
-    if (bodyNode === undefined) continue
-    const paramMutIssue = detectParamMutation(ts, rawParamNames, bodyNode)
-    if (paramMutIssue !== undefined) {
-      const note: TrustBoundaryNote = { name, reason: paramMutIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
-      fnTrust.push(note)
-      trustNotes.push(note)
+    if (bodyNode === undefined) {
+      trustNotes.push({ name, dafnyName, reason: `No implementation is available for the call to "${name}".`, line, filePath: sf.fileName, kind: "unlowerable-call" })
+      continue
     }
-    const aliasIssue = detectAliasedMutation(ts, bodyNode)
-    if (aliasIssue !== undefined) {
-      const note: TrustBoundaryNote = { name, reason: aliasIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
-      fnTrust.push(note)
-      trustNotes.push(note)
-    }
+    const proofBody = parsed.forStatementInline(bodyNode).some((d) => d.kind === "assert" || d.kind === "invariant" || d.kind === "decreases" || d.kind === "ghost")
     const features = detectImperativeFeatures(ts, bodyNode, name)
     const isMethod =
+      proofBody ||
       destructuredDecls.length > 0 ||
       features.hasLoop ||
       features.hasMutation ||
@@ -363,34 +287,70 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
 
     const rawBody: readonly IrStmt[] = ts.isBlock(bodyNode)
-      ? lowerStmt(bodyNode, ts, parsed, exprCtx, tempGen, env, throwingFns)
-      : [{ kind: "return", value: lowerTsExpr(bodyNode, exprCtx) }]
+      ? lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
+      : [{ kind: "return", value: projectUtf16Value(lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
     const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
     const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
 
-    const allBodyExprs = collectExprsFromStmts(rawBody)
-    const nullMixIssue = detectNullUndefinedMix(ts, fn, reqs, enss, allBodyExprs)
-    if (nullMixIssue !== undefined) {
-      const note: TrustBoundaryNote = { name, reason: nullMixIssue, line, filePath: sf.fileName, kind: "unsupported-stmt" }
+    utf16StringBindings.set(dafnyName, stringIndexBindings(irVarTypes, returnType))
+
+    const paramMutIssue = detectParamMutation(ts, rawParamNames, bodyNode, referenceMutationSites)
+    if (paramMutIssue !== undefined) {
+      const note: TrustBoundaryNote = { name, reason: paramMutIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
       fnTrust.push(note)
       trustNotes.push(note)
     }
-    for (const fi of detectFloatIntSoundnessIssues(name, line, sf.fileName, varTypes, reqs, enss, allBodyExprs, rawBody)) {
-      fnTrust.push(fi)
-      trustNotes.push(fi)
+    const aliasIssue = detectAliasedMutation(ts, bodyNode, referenceMutationSites)
+    if (aliasIssue !== undefined) {
+      const note: TrustBoundaryNote = { name, reason: aliasIssue, line, filePath: sf.fileName, kind: "aliasing-mutation" }
+      fnTrust.push(note)
+      trustNotes.push(note)
     }
+    const allBodyExprs = collectExprsFromStmts(rawBody)
+    const resolvedBody = bodyExpr ?? extractPureReturn(body)
+    const typeOf = (e: IrExpr): IrType => resolveTypeAlias(inferExprType(e, exprCtx), exprCtx.typeDecls)
+    const reads = [...arrayElementReads([...reqs, ...enss, ...decs, ...allBodyExprs], typeOf), ...implicitReads]
+    if (reads.length && !slotValues) {
+      exprCtx.addTrustNote({
+        name,
+        dafnyName,
+        line,
+        filePath: sf.fileName,
+        kind: "float-semantics",
+        check: "array-presence",
+        reason: "An array read requires slot presence and JavaScript absence semantics.",
+      })
+    }
+    const domain = numericDomain(exprCtx, [...reqs, ...enss, ...allBodyExprs])
+    if (domain === "mixed") {
+      exprCtx.addTrustNote({
+        name,
+        line,
+        filePath: sf.fileName,
+        kind: "mixed-numeric",
+        reason: "A proof over mixed BigInt and Number operands requires separate numeric domains.",
+      })
+    }
+    if (domain === "number")
+      for (const fi of detectFloatIntSoundnessIssues(name, line, sf.fileName, varTypes, constantBounds, reqs, enss, allBodyExprs, rawBody, resolvedBody, typeOf)) {
+        fnTrust.push(fi)
+        trustNotes.push(fi)
+      }
 
-    functions.push({
+    const semantics: IrFunction = {
+      ...(reads.length ? { arrayElementReads: reads } : {}),
       name,
-      dafnyName: fnNameMap.get(name) ?? dafnySafeName(name),
+      dafnyName,
       params,
       returnType,
       typeParams: (fn.typeParameters ?? []).map((tp) => tp.name.text),
+      ...(domain === "bigint" ? { bigintArithmetic: true } : {}),
       isMethod: isMethod || bodyExpr === undefined,
       isPure: fnTrust.length === 0,
       isExtern: false,
       isRecursive: features.isRecursive,
       requires: reqs,
+      ...(reqDirs.length > 0 ? { requiresText: reqDirs.map((d) => d.expr) } : {}),
       ensures: enss,
       ...(ensuresText.length > 0 ? { ensuresText } : {}),
       decreases: decs,
@@ -398,22 +358,47 @@ export const lowerTsModule = (ts: TsModule, sf: TsSourceFile, extraFiles: readon
       ...(bodyExpr !== undefined ? { bodyExpr } : {}),
       line,
       filePath: sf.fileName,
-      hasContracts: contractDirs.length > 0,
+      hasContracts: ownsContract && (contractDirs.length > 0 || proofBody || directives.some((d) => d.kind === "verify")),
       ...(explicitReal ? { explicitReal: true } : {}),
+      ...(fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
-    })
+    }
+    sourceFunctions.set(dafnyName, semantics)
+    referenceContexts.set(dafnyName, exprCtx)
+    functions.push(semantics)
   }
 
-  findings.push(...parsed.getUnreadFindings(sf.fileName))
+  findings.push(...rootParsed.getUnreadFindings(main.fileName))
+  const certifyIndexInputs = createUtf16IndexCertification(sourceFunctions, utf16StringBindings)
+  const withIndexCertification = (fn: IrFunction): IrFunction => {
+    const uncertifiedUtf16Inputs = certifyIndexInputs(fn)
+    if (uncertifiedUtf16Inputs.size === 0) return fn
+    const { name, dafnyName, line, filePath } = fn
+    const note: TrustBoundaryNote = { name, dafnyName, line, filePath, kind: "utf16-index", reason: utf16IndexReason }
+    trustNotes.push(note)
+    const checked = { ...fn, uncertifiedUtf16Inputs, isPure: false, trustNotes: [...fn.trustNotes, note] }
+    sourceFunctions.set(dafnyName, { ...sourceFunctions.get(dafnyName)!, uncertifiedUtf16Inputs, isPure: false, trustNotes: checked.trustNotes })
+    return checked
+  }
+  const indexedFunctions = functions.map(withIndexCertification)
+  const indexedHelpers = helperFunctions.map(withIndexCertification)
+  const referenceFunctions = lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes)
+  const recursiveNotes = recursiveTypeBoundaries(referenceFunctions, env)
+  trustNotes.push(...recursiveNotes.values())
+  const loweredFunctions = referenceFunctions.map((fn) => {
+    const note = recursiveNotes.get(fn.dafnyName)
+    return note === undefined ? fn : { ...fn, isPure: false, trustNotes: [...fn.trustNotes, note] }
+  })
 
   return {
-    name: moduleNameFromPath(sf.fileName),
-    filePath: sf.fileName,
+    name: moduleNameFromPath(main.fileName),
+    filePath: main.fileName,
     types: [...env.decls.values()],
     consts,
-    functions,
-    ...(helperFunctions.length > 0 ? { helperFunctions } : {}),
+    sourceFunctions,
+    functions: loweredFunctions,
+    ...(indexedHelpers.length > 0 ? { helperFunctions: indexedHelpers } : {}),
     trustNotes,
     findings,
     options,

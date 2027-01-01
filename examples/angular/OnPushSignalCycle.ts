@@ -25,7 +25,7 @@ export class BoardFiltersComponent {
     // BUG 2: effect() reads and writes syncVersion without untracked() or a converging guard.
     effect(() => {
       const current = this.syncVersion()
-      this.syncVersion.set(current + 1)
+      this.syncVersion.set(current === 0 ? 1 : 0)
     })
   }
 

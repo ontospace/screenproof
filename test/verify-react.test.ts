@@ -250,7 +250,8 @@ describe("P11 Deep Idiomatic React verification", () => {
       rootComponent: "App",
       components: [{ name: "App", source: lazyRoot }],
     })
-    expect(lazyTree.proofLevel).toBe("oracle-checked")
+    expect(lazyTree.proofLevel).toBe("unverified")
+    expect(lazyTree.checked.find((rule) => rule.ruleId === "react/provider-key-composition")?.incomplete).toBe(true)
     expect(lazyTree.inconclusive).toBe(true)
   })
 })
@@ -266,7 +267,7 @@ describe("P28 HydrationProof verification", () => {
         const ext = fetchThemeToken(id)
         return (
           <div>
-            <p><div>{now}{label}{width}{ext}</div></p>
+            <p><div>{now}{label}{id}{width}{ext}</div></p>
             <table><tr><td>row</td></tr></table>
           </div>
         )
@@ -274,7 +275,7 @@ describe("P28 HydrationProof verification", () => {
     `
     const res = await verifyHydration(buggy)
     expect(res.ok).toBe(false)
-    expect(res.smtQuery).toContain("(declare-sort Env 0)")
+    expect(res.smtQuery).toContain("(set-logic ALL)")
     expect(res.smtQuery).toContain("env_ssr")
     expect(res.smtQuery).toContain("env_csr")
     expect(res.findings.some((f) => f.code === "hydration-clock-mismatch")).toBe(true)
@@ -369,6 +370,43 @@ describe("P28 HydrationProof verification", () => {
     const res = await verifyHydration(code, { flagUnknownExternalCalls: false })
     expect(res.ok).toBe(true)
     expect(res.findings).toHaveLength(0)
+  })
+
+  test("does not leak component SSR-drift scope into handlers, helpers, or useCallback, and allows <li> inside custom wrappers", async () => {
+    const code = `
+      const SetCard = ({ children }: { children: unknown }) => <ul>{children}</ul>
+      export function Panel() {
+        const useWidth = () => {
+          const [width, setWidth] = useState(0)
+          const handleResize = () => setWidth(window.innerWidth)
+          useEffect(() => {
+            window.addEventListener("resize", handleResize)
+            return () => window.removeEventListener("resize", handleResize)
+          }, [handleResize])
+          return width
+        }
+        const width = useWidth()
+        function chooseLines() {
+          return window.getSelection()?.toString() ?? ""
+        }
+        function clearAttempt(id: string) {
+          sessionStorage.removeItem(id)
+        }
+        const retainedRequest = () => ({ id: crypto.randomUUID() })
+        const notify = useCallback((msg: string) => ({ id: Date.now(), msg }), [])
+        return (
+          <SetCard>
+            <li data-w={width} onClick={() => { chooseLines(); clearAttempt("x"); retainedRequest(); notify("ok") }}>Item</li>
+          </SetCard>
+        )
+      }
+    `
+    const res = await verifyHydration(code, { flagUnknownExternalCalls: false })
+    expect(res.ok).toBe(true)
+    expect(res.findings).toHaveLength(0)
+
+    const badNesting = await verifyHydration(`export function Bad() { return <div><li>orphan</li></div> }`, { flagUnknownExternalCalls: false })
+    expect(badNesting.findings.some((f) => f.code === "hydration-invalid-html-nesting")).toBe(true)
   })
 
   test("Round 3 regressions: AST guards, implicit cleanup, proto deps, const setter, abort/close, static keys, concurrent, commit-order, CSR hydration", async () => {

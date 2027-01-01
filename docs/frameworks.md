@@ -40,4 +40,4 @@ bun run verify:drift --offline                # check manifest, kernel files, an
 bun run verify:drift --run-tests              # also run each framework's conformance tests
 ```
 
-[framework-conformance.yml](../.github/workflows/framework-conformance.yml) runs on pull requests touching `specs/frameworks/**` or `src/frameworks/**`, on manual dispatch, and weekly (Mondays 09:00 UTC) to check upstream npm versions against [versions.json](../specs/frameworks/versions.json) and open a `framework-drift` issue if a contract drifts.
+[framework-conformance.yml](../.github/workflows/framework-conformance.yml) runs on pull requests touching `specs/frameworks/**` or `src/frameworks/**`, on manual dispatch, and weekly (Mondays 09:00 UTC) to check upstream npm `latest` version tags against [versions.json](../specs/frameworks/versions.json), re-verify local `.dfy` kernels, run repo conformance tests (it does not install upstream releases), and open a `framework-drift` issue if a check fails or drifts.

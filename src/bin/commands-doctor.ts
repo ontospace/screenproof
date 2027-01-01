@@ -11,7 +11,7 @@ import { findBayleafBinary, getBayleafVersion, loadBayleafWasm } from "../verify
 import { probeBayleafNodeStatus } from "../verify/bayleaf-node"
 import { findZ3Binary, getZ3Version } from "../verify/smt"
 import { EXIT_FAIL, EXIT_OK, type ParsedCli } from "./cli-args"
-import { isValidHttpUrl } from "./crawl-probe"
+import { isValidHttpUrl } from "../standard/crawl-probe"
 import { parseFindingLocation } from "./format"
 
 export interface DoctorCheck {

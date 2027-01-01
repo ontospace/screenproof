@@ -1,10 +1,19 @@
+import { payloadModel } from "./js-value-model"
 // Type inference, narrowing (typeof, Array.isArray, discriminated unions), and object-literal lowering for ts-dafny.
 import type { TsExpression, TsModule } from "./../ast-utils"
+import { discriminantValue, modelFieldType } from "./lower-discriminant"
 import type { ExprLowerCtx } from "./lower-expr"
-import { PRIM_BOOL, PRIM_INT, PRIM_REAL, PRIM_STRING, UNKNOWN_TYPE } from "./lower-types"
+import { lowerRecordExpression } from "./lower-record-expression"
+import { runtimeValueType } from "./lower-record-field"
+import { instDecl, typeKey } from "./lower-type-shapes"
+import { conditionalType } from "./lower-value-types"
+import { evaluateSourceOnce, observeOption } from "./source-evaluation"
+import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_REAL, PRIM_STRING, resolveTypeAlias, UNKNOWN_TYPE } from "./lower-types"
 import type { IrBinOp, IrExpr, IrType, IrTypeDecl } from "./types"
+import { UTF16_RETURN_TYPES } from "./utf16-model"
 
 const PRELUDE_RETURN_TYPES: Readonly<Record<string, IrType>> = {
+  ...UTF16_RETURN_TYPES,
   MathMin: PRIM_INT,
   MathMax: PRIM_INT,
   MathAbs: PRIM_INT,
@@ -19,13 +28,19 @@ const PRELUDE_RETURN_TYPES: Readonly<Record<string, IrType>> = {
   JsIntDiv: PRIM_INT,
   JsMod: PRIM_INT,
   IsSafeInt: PRIM_BOOL,
+  IsFinite: PRIM_BOOL,
+  IsNaN: PRIM_BOOL,
+  IsInteger: PRIM_BOOL,
+  JsSameValue: PRIM_BOOL,
   IsNat: PRIM_BOOL,
   OptionIsSome: PRIM_BOOL,
   SeqIncludes: PRIM_BOOL,
+  SeqIncludesFrom: PRIM_BOOL,
   SeqIndexOf: PRIM_INT,
   SeqIndexOfFrom: PRIM_INT,
   SeqIndexOfClamp: PRIM_INT,
   SeqLastIndexOf: PRIM_INT,
+  SeqLastIndexOfClamp: PRIM_INT,
   SeqLastIndexOfAt: PRIM_INT,
   StrStartsWith: PRIM_BOOL,
   StrStartsWithAt: PRIM_BOOL,
@@ -45,6 +60,7 @@ const PRELUDE_RETURN_TYPES: Readonly<Record<string, IrType>> = {
   StrPadStart: PRIM_STRING,
   StrPadEnd: PRIM_STRING,
   StrJoin: PRIM_STRING,
+  StrJoinSlots: PRIM_STRING,
   StrToLower: PRIM_STRING,
   StrToUpper: PRIM_STRING,
   IntToString: PRIM_STRING,
@@ -67,7 +83,7 @@ const isStringAlias = (t: IrType, ctx: ExprLowerCtx): boolean => {
 export const inferExprType = (e: IrExpr, ctx: ExprLowerCtx): IrType => {
   switch (e.kind) {
     case "int":
-      return PRIM_INT
+      return e.raw !== undefined ? PRIM_BIGINT : PRIM_INT
     case "real":
       return PRIM_REAL
     case "bool":
@@ -75,34 +91,24 @@ export const inferExprType = (e: IrExpr, ctx: ExprLowerCtx): IrType => {
     case "string":
       return PRIM_STRING
     case "var":
-      return ctx.irVarTypes?.get(e.name) ?? UNKNOWN_TYPE
+      return ctx.irVarTypes?.get(e.name) ?? ctx.constTypes?.get(e.name) ?? UNKNOWN_TYPE
     case "result":
-      return ctx.expectedType ?? UNKNOWN_TYPE
+      return ctx.resultType ?? ctx.expectedType ?? UNKNOWN_TYPE
+    case "null":
+      return runtimeValueType(e, UNKNOWN_TYPE)
     case "len":
       return PRIM_INT
+    case "old":
+      return inferExprType(e.expr, ctx)
     case "field": {
-      if (e.field === "value") {
-        const owner = inferExprType(e.target, ctx)
-        if (owner.kind === "option") return owner.inner
-      }
-      const owner = inferExprType(e.target, ctx)
-      if (owner.kind === "named" && ctx.typeDecls) {
-        const decl = ctx.typeDecls.get(owner.name)
-        if (decl?.kind === "record") {
-          const f = decl.fields.find((fl) => fl.name === e.field)
-          if (f !== undefined) return f.type
-        }
-        if (decl?.kind === "datatype") {
-          for (const v of decl.variants) {
-            const f = v.fields.find((fl) => fl.name === e.field)
-            if (f !== undefined) return f.type
-          }
-        }
-      }
-      return UNKNOWN_TYPE
+      // Contract expressions are typed before option projection inserts
+      // the checked receiver. Resolve member types on the same payload.
+      const owner = resolveTypeAlias(inferExprType(e.target, ctx), ctx.typeDecls, true)
+      if (owner.kind === "option" && e.field === "value" && e.unwrapOption) return owner.inner
+      return modelFieldType(owner.kind === "option" ? owner.inner : owner, e.field, ctx.typeDecls) ?? UNKNOWN_TYPE
     }
     case "index": {
-      const targetT = inferExprType(e.target, ctx)
+      const targetT = resolveTypeAlias(inferExprType(e.target, ctx), ctx.typeDecls)
       if (targetT.kind === "seq") return targetT.elem
       if (targetT.kind === "map") return targetT.value
       if (targetT.kind === "prim" && targetT.name === "string") return PRIM_STRING
@@ -127,8 +133,9 @@ export const inferExprType = (e: IrExpr, ctx: ExprLowerCtx): IrType => {
       ) {
         return PRIM_BOOL
       }
-      const lt = inferExprType(e.left, ctx)
-      const rt = inferExprType(e.right, ctx)
+      const lt = resolveTypeAlias(inferExprType(e.left, ctx), ctx.typeDecls)
+      const rt = resolveTypeAlias(inferExprType(e.right, ctx), ctx.typeDecls)
+      if (lt.kind === "prim" && lt.runtime === "bigint" && rt.kind === "prim" && rt.runtime === "bigint") return PRIM_BIGINT
       if (e.op === "+") {
         if (isStringAlias(lt, ctx) || isStringAlias(rt, ctx)) return PRIM_STRING
         if (lt.kind === "seq") return lt
@@ -146,18 +153,24 @@ export const inferExprType = (e: IrExpr, ctx: ExprLowerCtx): IrType => {
       }
       return UNKNOWN_TYPE
     }
-    case "ternary": {
-      const tt = inferExprType(e.thenExpr, ctx)
-      return tt.kind !== "unknown" ? tt : inferExprType(e.elseExpr, ctx)
+    case "ternary":
+      return conditionalType(e, inferExprType(e.thenExpr, ctx), inferExprType(e.elseExpr, ctx), ctx.typeDecls)
+    case "let": {
+      const locals = new Map(ctx.irVarTypes).set(e.name, e.bindingType ?? inferExprType(e.value, ctx))
+      return inferExprType(e.body, { ...ctx, irVarTypes: locals })
     }
-    case "let":
-      return inferExprType(e.body, ctx)
     case "seq": {
       if (e.elems.length === 0) return UNKNOWN_TYPE
       const t0 = inferExprType(e.elems[0]!, ctx)
       if (t0.kind === "unknown") return UNKNOWN_TYPE
-      return e.elems.every((el) => inferExprType(el, ctx).kind === t0.kind) ? { kind: "seq", elem: t0 } : UNKNOWN_TYPE
+      return e.elems.every((el) => typeKey(inferExprType(el, ctx)) === typeKey(t0)) ? { kind: "seq", elem: t0 } : UNKNOWN_TYPE
     }
+    case "tuple":
+      return { kind: "tuple", elems: e.elems.map((elem) => inferExprType(elem, ctx)) }
+    case "tupleItem":
+      return e.type
+    case "seqInit":
+      return { kind: "seq", elem: e.elemType }
     case "set": {
       if (e.elems.length === 0) return UNKNOWN_TYPE
       const t0 = inferExprType(e.elems[0]!, ctx)
@@ -168,10 +181,16 @@ export const inferExprType = (e: IrExpr, ctx: ExprLowerCtx): IrType => {
     case "recordUpdate":
       return inferExprType(e.base, ctx)
     case "call": {
+      if (e.returnType !== undefined) return e.returnType
+      if (e.name === "Some" && e.args[0] !== undefined) return { kind: "option", inner: inferExprType(e.args[0], ctx) }
+      if (e.name === "SeqToSet" && e.args[0] !== undefined) {
+        const source = inferExprType(e.args[0], ctx)
+        return source.kind === "seq" ? { kind: "set", elem: source.elem } : UNKNOWN_TYPE
+      }
       const known = PRELUDE_RETURN_TYPES[e.name]
       if (known !== undefined) return known
       if (e.name === "OptionGetOr" && e.args[1] !== undefined) return inferExprType(e.args[1], ctx)
-      if (e.name === "SeqSlice" || e.name === "SeqTake" || e.name === "SeqDrop" || e.name === "SeqReverse" || e.name === "SeqConcat") {
+      if (e.name === "SeqCopy" || e.name === "SeqSlice" || e.name === "SeqTake" || e.name === "SeqDrop" || e.name === "SeqReverse" || e.name === "SeqConcat") {
         return e.args[0] !== undefined ? inferExprType(e.args[0], ctx) : UNKNOWN_TYPE
       }
       if (e.name === "SeqAt" && e.args[0] !== undefined) {
@@ -216,7 +235,7 @@ export const isStringExpr = (target: IrExpr, ctx: ExprLowerCtx): boolean => {
   return isStringAlias(t, ctx)
 }
 
-export const isOptionExpr = (target: IrExpr, ctx: ExprLowerCtx): boolean => inferExprType(target, ctx).kind === "option"
+export const isOptionExpr = (target: IrExpr, ctx: ExprLowerCtx): boolean => resolveTypeAlias(inferExprType(target, ctx), ctx.typeDecls, true).kind === "option"
 
 export const isMapExpr = (target: IrExpr, ctx: ExprLowerCtx): boolean => {
   if (target.kind === "map") return true
@@ -233,6 +252,7 @@ export const isSetExpr = (target: IrExpr, ctx: ExprLowerCtx): boolean => {
 const matchesJsTypeof = (t: IrType, typeName: string, ctx: ExprLowerCtx): boolean | undefined => {
   if (t.kind === "unknown") return undefined
   if (t.kind === "prim") {
+    if (t.runtime === "bigint") return typeName === "bigint"
     if (typeName === "string") return t.name === "string"
     if (typeName === "number") return t.name === "int" || t.name === "nat" || t.name === "real"
     if (typeName === "boolean") return t.name === "bool"
@@ -241,6 +261,7 @@ const matchesJsTypeof = (t: IrType, typeName: string, ctx: ExprLowerCtx): boolea
     return false
   }
   if (t.kind === "named") {
+    if (payloadModel(t, ctx.typeDecls)) return undefined
     if (isStringAlias(t, ctx)) return typeName === "string"
     const decl = ctx.typeDecls?.get(t.name)
     if (decl?.kind === "alias") return matchesJsTypeof(decl.target, typeName, ctx)
@@ -266,20 +287,37 @@ export const lowerTypeofCheck = (
   if (typeofNode === undefined || tagNode === undefined) return undefined
 
   const target = lowerExpr(typeofNode.expression, { ...ctx, narrowedOptions: undefined })
-  const t = inferExprType(target, ctx)
+  const t = resolveTypeAlias(inferExprType(target, ctx), ctx.typeDecls, true)
   const tag = tagNode.text
   const negate = op === "!="
+  const constant = (value: boolean): IrExpr => evaluateSourceOnce(target, ctx, "spTypeof", () => ({ kind: "bool", value }), t)
 
   if (t.kind === "option") {
     const innerMatch = matchesJsTypeof(t.inner, tag, ctx)
     const targetKey = target.kind === "var" ? target.name : target.kind === "field" && target.target.kind === "var" ? `${target.target.name}.${target.field}` : undefined
-    if (tag === "undefined") {
-      ctx.usePrelude("OptionIsSome")
-      const isNone: IrExpr = { kind: "unop", op: "!", expr: { kind: "call", name: "OptionIsSome", args: [target] } }
-      return {
-        expr: negate ? { kind: "call", name: "OptionIsSome", args: [target] } : isNone,
-        ...(targetKey !== undefined ? { narrowPath: targetKey, narrowInvert: !negate } : {}),
-      }
+    if (tag === "undefined" || tag === "object") {
+      const absent: IrExpr = { kind: "isVariant", target, ctorName: tag === "undefined" ? "None" : "Null" }
+      if (tag === "object" && innerMatch === undefined) return undefined
+      const positive: IrExpr =
+        tag === "object" && innerMatch
+          ? evaluateSourceOnce(
+              target,
+              ctx,
+              "spTypeof",
+              (observed) => ({
+                kind: "binop",
+                op: "||",
+                left: { ...absent, target: observed },
+                right: { kind: "isVariant", target: observed, ctorName: "Some" },
+              }),
+              t
+            )
+          : absent
+      const canNarrow = tag === "undefined" && (t.absence ?? "undefined") === "undefined" && targetKey !== undefined
+      if (canNarrow) ctx.usePrelude("OptionIsSome")
+      const expr =
+        canNarrow && negate ? ({ kind: "call", name: "OptionIsSome", args: [target] } as const) : negate ? ({ kind: "unop", op: "!", expr: positive } as const) : positive
+      return { expr, ...(canNarrow ? { narrowPath: targetKey, narrowInvert: !negate } : {}) }
     }
     if (innerMatch === true) {
       ctx.usePrelude("OptionIsSome")
@@ -289,40 +327,45 @@ export const lowerTypeofCheck = (
         ...(targetKey !== undefined ? { narrowPath: targetKey, narrowInvert: negate } : {}),
       }
     }
-    if (innerMatch === false) return { expr: { kind: "bool", value: negate } }
+    if (innerMatch === false) return { expr: constant(negate) }
     return undefined
   }
 
   const m = matchesJsTypeof(t, tag, ctx)
   if (m === undefined) return undefined
-  return { expr: { kind: "bool", value: negate ? !m : m } }
+  if (t.kind === "prim" && t.name === "unit") return { expr: constant(negate ? !m : m) }
+  if (!m && tag !== "undefined") return { expr: constant(negate) }
+  const present: IrExpr = { kind: "isVariant", target: observeOption(target, t, ctx), ctorName: "Some" }
+  return { expr: (tag === "undefined") === negate ? present : { kind: "unop", op: "!", expr: present } }
 }
 
 /** Lower `Array.isArray(x)` using known static types. */
 export const lowerArrayIsArray = (arg: IrExpr, ctx: ExprLowerCtx): IrExpr | undefined => {
   const t = inferExprType(arg, ctx)
-  if (t.kind === "unknown") return undefined
-  if (t.kind === "seq") return { kind: "bool", value: true }
+  if (t.kind === "unknown" || payloadModel(t, ctx.typeDecls)) return undefined
+  if (t.kind === "seq") return { kind: "isVariant", target: observeOption(arg, t, ctx), ctorName: "Some" }
   if (t.kind === "option" && t.inner.kind === "seq") {
     ctx.usePrelude("OptionIsSome")
     return { kind: "call", name: "OptionIsSome", args: [arg] }
   }
-  return { kind: "bool", value: false }
+  return evaluateSourceOnce(arg, ctx, "spIsArray", () => ({ kind: "bool", value: false }), t)
 }
 
 /** Resolve a discriminated union check like `msg.kind === "inc"` into `msg.Msg_Inc?`. */
 export const resolveDiscriminatedCheck = (left: IrExpr, right: IrExpr, op: IrBinOp, ctx: ExprLowerCtx): IrExpr | undefined => {
   if ((op !== "==" && op !== "!=") || !ctx.typeDecls) return undefined
-  const propExpr = left.kind === "field" && right.kind === "string" ? left : right.kind === "field" && left.kind === "string" ? right : undefined
-  const strExpr = left.kind === "field" && right.kind === "string" ? right : right.kind === "field" && left.kind === "string" ? left : undefined
-  if (propExpr === undefined || strExpr === undefined) return undefined
+  const propExpr = left.kind === "field" ? left : right.kind === "field" ? right : undefined
+  const tag = propExpr === undefined ? undefined : discriminantValue(propExpr === left ? right : left)
+  if (propExpr === undefined || tag === undefined) return undefined
 
-  const ownerType = inferExprType(propExpr.target, ctx)
-  if (ownerType.kind !== "named") return undefined
-  const decl = ctx.typeDecls.get(ownerType.name)
+  const decl = instDecl(inferExprType(propExpr.target, ctx), ctx.typeDecls)
   if (decl?.kind !== "datatype" || decl.tagField !== propExpr.field) return undefined
-  const variant = decl.variants.find((v) => v.tag === strExpr.value)
-  if (variant === undefined) return undefined
+  const variant = decl.variants.find((v) => v.tag === tag)
+  if (variant === undefined) {
+    const unknownTag = decl.variants.map((v): IrExpr => ({ kind: "isVariant", target: propExpr.target, ctorName: v.name }))
+    const known = unknownTag.reduce((a, b): IrExpr => ({ kind: "binop", op: "||", left: a, right: b }))
+    return op === "!=" ? known : { kind: "unop", op: "!", expr: known }
+  }
   const isVar: IrExpr = { kind: "isVariant", target: propExpr.target, ctorName: variant.name }
   return op === "!=" ? { kind: "unop", op: "!", expr: isVar } : isVar
 }
@@ -333,96 +376,15 @@ export const resolveSwitchDiscriminatedVariant = (
   ctx: ExprLowerCtx
 ): { readonly target: IrExpr; readonly decl: IrTypeDecl & { readonly kind: "datatype" } } | undefined => {
   if (disc.kind !== "field" || !ctx.typeDecls) return undefined
-  const ownerType = inferExprType(disc.target, ctx)
-  if (ownerType.kind !== "named") return undefined
-  const decl = ctx.typeDecls.get(ownerType.name)
+  const decl = instDecl(inferExprType(disc.target, ctx), ctx.typeDecls)
   if (decl?.kind !== "datatype" || decl.tagField !== disc.field) return undefined
   return { target: disc.target, decl }
 }
 
-/** Lower object literals: `{ ...rec, k: v }` record updates, discriminated unions, and typed records. */
+/** Lower a JavaScript object literal with its contextual type, if any. */
 export const lowerObjectLiteral = (
-  ts: TsModule,
+  _ts: TsModule,
   expr: import("typescript").ObjectLiteralExpression,
   ctx: ExprLowerCtx,
   lowerExpr: (e: TsExpression, c: ExprLowerCtx) => IrExpr
-): IrExpr => {
-  const spreads: IrExpr[] = []
-  const fields: { name: string; value: IrExpr }[] = []
-  let unsupportedProp = false
-  for (const prop of expr.properties) {
-    if (ts.isSpreadAssignment(prop)) {
-      spreads.push(lowerExpr(prop.expression, ctx))
-    } else if (ts.isPropertyAssignment(prop)) {
-      const name = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : undefined
-      if (name === undefined) unsupportedProp = true
-      else fields.push({ name, value: lowerExpr(prop.initializer, ctx) })
-    } else if (ts.isShorthandPropertyAssignment(prop)) {
-      const mapped = ctx.localNameMap?.get(prop.name.text) ?? prop.name.text
-      fields.push({ name: prop.name.text, value: { kind: "var", name: mapped } })
-    } else {
-      unsupportedProp = true
-    }
-  }
-
-  // Case 1: Object spread `{ ...rec, field: val }` on a known nominal record type.
-  if (!unsupportedProp && spreads.length === 1 && ctx.typeDecls) {
-    const base = spreads[0]!
-    const baseType = inferExprType(base, ctx)
-    if (baseType.kind === "named") {
-      const decl = ctx.typeDecls.get(baseType.name)
-      if (decl?.kind === "record" && fields.every((f) => decl.fields.some((df) => df.name === f.name))) {
-        if (fields.length === 0) return base
-        return { kind: "recordUpdate", base, updates: fields }
-      }
-    }
-  }
-
-  // Case 2: Discriminated union constructor `{ kind: "inc", n: 5 }`.
-  if (!unsupportedProp && spreads.length === 0 && ctx.typeDecls) {
-    for (const decl of ctx.typeDecls.values()) {
-      if (decl.kind !== "datatype" || decl.tagField === undefined) continue
-      const tagProp = fields.find((f) => f.name === decl.tagField && f.value.kind === "string")
-      if (tagProp === undefined || tagProp.value.kind !== "string") continue
-      const tagVal = tagProp.value.value
-      const variant = decl.variants.find((v) => v.tag === tagVal)
-      if (variant === undefined) continue
-      const nonTag = new Map(fields.filter((f) => f.name !== decl.tagField).map((f) => [f.name, f.value]))
-      if (variant.fields.every((vf) => nonTag.has(vf.name) || vf.optional)) {
-        const args = variant.fields.map((vf) => ({
-          name: vf.name,
-          value: nonTag.get(vf.name) ?? ({ kind: "null", isUndefined: true } as IrExpr),
-        }))
-        return { kind: "datatypeCtor", ctorName: variant.name, args }
-      }
-    }
-  }
-
-  // Case 3: Exact match against an expected record type.
-  if (!unsupportedProp && spreads.length === 0 && ctx.expectedType?.kind === "named" && ctx.typeDecls) {
-    const decl = ctx.typeDecls.get(ctx.expectedType.name)
-    if (decl?.kind === "record") {
-      const map = new Map(fields.map((f) => [f.name, f.value]))
-      if (decl.fields.every((df) => map.has(df.name) || df.optional)) {
-        const ordered = decl.fields.map((df) => {
-          const rawVal = map.get(df.name)
-          if (rawVal === undefined) return { name: df.name, value: { kind: "null", isUndefined: true } as IrExpr }
-          if (df.optional && df.type.kind === "option" && rawVal.kind !== "null" && inferExprType(rawVal, ctx).kind !== "option") {
-            return { name: df.name, value: { kind: "call", name: "Some", args: [rawVal] } as IrExpr }
-          }
-          return { name: df.name, value: rawVal }
-        })
-        return { kind: "record", typeName: decl.name, fields: ordered }
-      }
-    }
-  }
-
-  ctx.addTrustNote({
-    name: expr.getText().slice(0, 40),
-    reason: "Untyped object literal cannot be lowered to a nominal Dafny record safely.",
-    line: ctx.lineOfPos(expr.getStart()),
-    filePath: ctx.filePath,
-    kind: "unlowerable-expr",
-  })
-  return { kind: "record", typeName: "", fields }
-}
+): IrExpr => lowerRecordExpression(expr, ctx, lowerExpr, inferExprType)

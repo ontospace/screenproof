@@ -267,4 +267,41 @@ module EffectCommandConcurrency {
     ensures StrictlyIncreasingSeq(RunDropTrace(InitCommand(Drop), events).committed)
   {
   }
+  // Result of one sequential Effect region. Environments are lexical inputs, so a
+  // provider can neither discharge an earlier run nor leak its service to a sibling.
+  datatype EffectExit = Continue | Returned | Interrupted | Failed(errorTag: int) | Missing(serviceTag: int)
+
+  function EffectRequire(available: set<int>, service: int): EffectExit
+  {
+    if service in available then Continue else Missing(service)
+  }
+
+  function EffectReturn(exit: EffectExit): EffectExit
+  {
+    if exit == Returned then Continue else exit
+  }
+
+  predicate EffectHandled(exit: EffectExit)
+  {
+    !exit.Failed?
+  }
+
+  predicate EffectProvided(exit: EffectExit)
+  {
+    !exit.Missing?
+  }
+
+  // Effect UI retains a stopping fiber in its dispatch group until cleanup exits.
+  datatype UICommandMode = UIQueue | UISwitch | UIConcurrent
+  datatype UIFlightStatus = UIRunning | UIStopping | UIAwaiting | UIQueued | UIDelivered
+  datatype UICommandDecision = UICommandDecision(startNext: bool, stopPrevious: bool)
+
+  function DecideUISubmit(mode: UICommandMode, sameGroup: bool, previous: UIFlightStatus): UICommandDecision
+  {
+    var holds := sameGroup && (previous == UIRunning || previous == UIStopping);
+    var cancel := sameGroup && mode == UISwitch &&
+      (previous == UIRunning || previous == UIQueued || previous == UIAwaiting);
+    UICommandDecision(mode == UIConcurrent || !holds, cancel)
+  }
+
 }

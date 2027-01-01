@@ -60,8 +60,8 @@ describe("P16b aria-live temporal verifier", () => {
         states: ["idle", "mounted", "ready"],
         transitions: [
           { from: "idle", to: "mounted", event: "mount" },
-          { from: "mounted", to: "ready", event: "tick" },
-          { from: "ready", to: "ready", event: "announce" },
+          { from: "mounted", to: "ready", event: "tick", dtMs: 16 },
+          { from: "ready", to: "ready", event: "announce", dtMs: 400 },
         ],
       },
       "toast"
@@ -218,15 +218,20 @@ describe("P24a sanitizer FST output-safety & scoped idempotence checker", () => 
     expect(buggy.ok).toBe(false)
     expect(buggy.findings.some((f) => f.witness === ">")).toBe(true)
 
-    const badNorm = verifySanitizer({
+    const normalize = {
       name: "stripScriptOnce",
       kind: "normalizer",
       rules: [{ from: "<script>", to: "" }],
-    })
+    } as const
+    const badNorm = verifySanitizer(normalize)
     expect(badNorm.ok).toBe(false)
     expect(badNorm.idempotence.checked).toBe(true)
     expect(badNorm.idempotence.ok).toBe(false)
-    expect(badNorm.idempotence.witness).toBe("<scr<script>ipt>")
+    const witness = badNorm.idempotence.witness!
+    expect(witness).toHaveLength(2 * normalize.rules[0].from.length)
+    expect(applyTransducer(normalize, witness)).toBe(badNorm.idempotence.firstOutput!)
+    expect(applyTransducer(normalize, badNorm.idempotence.firstOutput!)).toBe(badNorm.idempotence.secondOutput!)
+    expect(applyTransducer(normalize, "<scr<script>ipt>")).toBe("<script>")
     expect(badNorm.idempotence.firstOutput).toBe("<script>")
     expect(badNorm.idempotence.secondOutput).toBe("")
   })

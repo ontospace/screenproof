@@ -1,26 +1,13 @@
-// Zod/TypeBox/Valibot/JSON-Schema to UI refinement verifier using Z3 QF_LIRA and QF_S containment queries.
-import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../receipt"
-import { getCachedAst, loadTypeScript, type SharedAstCache } from "../../ast-utils"
+import type { EngineReceipt, ProofLevel, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
+import { lineOf, loadTypeScript, unwrapExpr, type SharedAstCache, type TsExpression, type TsNode, type TsSourceFile } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { runZ3Smt2 } from "../../smt"
-import {
-  EMAIL_RE_SMT,
-  extractModelNum,
-  extractModelString,
-  fmtNum,
-  lineOf,
-  parseJsonSchemaProps,
-  parseSchemaObjectCall,
-  safeRegexTest,
-  smtStr,
-  VALID_EMAIL_PROBES,
-  type ClientFieldConstraints,
-  type FieldSchema,
-} from "./schema-refinement-smt"
-
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
+import { createDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
+import { missingSystemEvidence } from "./evidence"
+import { knownGlobal, owningFunction } from "./financial-model"
+import { EMAIL, INPUT_STRING, SCHEMA_STRING, lowerPattern } from "./schema-pattern"
+import { extractModelNum, extractModelString, fmtNum, lowerSchemaObject, smtStr, type FieldSchema } from "./schema-refinement-smt"
+import { checkSubmitStatus } from "./schema-status"
 
 export interface SchemaRefinementInput {
   readonly source: string
@@ -36,6 +23,7 @@ export type SchemaRefinementFindingCode = "schema-client-unsound" | "schema-fals
 export interface SchemaRefinementFinding {
   readonly code: SchemaRefinementFindingCode
   readonly severity: "error" | "warning"
+  readonly level: ProofLevel
   readonly line: number
   readonly field: string
   readonly message: string
@@ -43,369 +31,413 @@ export interface SchemaRefinementFinding {
 }
 export interface SchemaRefinementReport {
   readonly ok: boolean
+  readonly checked: boolean
   readonly proofLevel: ProofLevel
   readonly findings: readonly SchemaRefinementFinding[]
+  readonly incomplete: readonly ReceiptFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
+const CODES = ["schema-client-unsound", "schema-false-rejection", "schema-roundtrip-loss", "schema-unhandled-error-status"] as const
 const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
-    surface: "Server-side schema validation and dynamic regex semantics",
-    reason: "Zod/TypeBox/Valibot/JSON-Schema containment queries run in Z3 QF_LIRA and QF_S with canonical email witness probing for ECMA regex patterns.",
-    mitigation: "Share compiled schemas across client and server and keep server validation authoritative.",
+    surface: "Form and server schema validation",
+    reason:
+      "Schema comparison uses declared bounds, finite enum alternatives, UTF-16 string lengths and a supported ASCII HTML pattern subset. Email declarations use the stated conventional email model and do not establish exact library-version or deployment-specific formats. Number inputs model user-entered finite values, step constraints and explicit bounds.",
+    mitigation: "Run the installed server validator and browser form tests to confirm application-specific formats and serialization.",
   },
 ]
+type Fn = import("typescript").FunctionLikeDeclaration
+type Symbol = import("typescript").Symbol
+interface ClientField {
+  readonly line: number
+  readonly tag: string
+  readonly attrs: ReadonlyMap<string, string>
+  readonly options: readonly string[]
+  readonly dynamic: boolean
+}
+type PayloadValue = { readonly expr: TsExpression; readonly symbol?: Symbol }
 
-const getAttrValue = (ts: TsModule, attr: import("typescript").JsxAttribute): string | undefined => {
-  if (!attr.initializer) return "true"
-  if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text
-  if (ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
-    const e = attr.initializer.expression
-    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isNumericLiteral(e)) return e.text
-    if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(e.operand)) return `-${e.operand.text}`
-    if (e.kind === ts.SyntaxKind.TrueKeyword) return "true"
-    if (e.kind === ts.SyntaxKind.FalseKeyword) return "false"
-  }
+const attrText = (p: DataflowProgram, a: import("typescript").JsxAttribute): string | undefined => {
+  const { ts } = p
+  if (!a.initializer) return "true"
+  if (ts.isStringLiteral(a.initializer)) return a.initializer.text
+  const expr = ts.isJsxExpression(a.initializer) && a.initializer.expression ? unwrapExpr(ts, a.initializer.expression) : undefined
+  if (!expr) return undefined
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr) || ts.isNumericLiteral(expr)) return expr.text
+  if (expr.kind === ts.SyntaxKind.FalseKeyword || expr.kind === ts.SyntaxKind.TrueKeyword) return expr.kind === ts.SyntaxKind.FalseKeyword ? "false" : "true"
+  if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(expr.operand)) return `-${expr.operand.text}`
   return undefined
 }
 
-const hasUiFormCue = (fileName: string, source: string): boolean =>
-  /\.(?:tsx|jsx)$/i.test(fileName) || /<(?:form|input|select|textarea)\b|\b(?:useForm|defaultValues|useState)\b/.test(source)
+const literalObj = (p: DataflowProgram, raw: TsExpression, depth = 0): import("typescript").ObjectLiteralExpression | undefined => {
+  const { ts } = p
+  if (depth > 20) return undefined
+  const e = unwrapExpr(ts, raw)
+  if (ts.isObjectLiteralExpression(e)) return e
+  const def = ts.isIdentifier(e) ? p.symbolOf(e)?.valueDeclaration : undefined
+  return def && ts.isVariableDeclaration(def) && def.initializer && (def.parent.flags & ts.NodeFlags.Const) !== 0 ? literalObj(p, def.initializer, depth + 1) : undefined
+}
 
-/** Verify Zod/TypeBox/Valibot/JSON-Schema to UI refinement, lossless round-trips, and error status handling via Z3. */
-export const verifySchemaRefinement = async (input: SchemaRefinementInput): Promise<SchemaRefinementReport> => {
-  const ts = await loadTypeScript()
-  if (!ts) return { ok: false, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
-  const fileName = input.fileName ?? "form.tsx"
-  if (!hasUiFormCue(fileName, input.source)) {
-    return { ok: true, proofLevel: "static-ir-proved", findings: [], receipts: [], trustBoundary: TRUST_BOUNDARY }
+const payload = (p: DataflowProgram, raw: TsExpression): Map<string, PayloadValue> | undefined => {
+  const { ts } = p
+  const obj = literalObj(p, raw)
+  if (!obj) return undefined
+  const fields = new Map<string, PayloadValue>()
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return undefined
+    if (!ts.isIdentifier(prop.name) && !ts.isStringLiteral(prop.name)) return undefined
+    if (ts.isShorthandPropertyAssignment(prop)) {
+      const symbol = p.checker.getShorthandAssignmentValueSymbol(prop)
+      fields.set(prop.name.text, { expr: prop.name, ...(symbol !== undefined ? { symbol } : {}) })
+    } else {
+      const expr = unwrapExpr(ts, prop.initializer)
+      const symbol = ts.isIdentifier(expr) ? p.symbolOf(expr) : undefined
+      fields.set(prop.name.text, { expr, ...(symbol !== undefined ? { symbol } : {}) })
+    }
   }
-  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
-  const schemas = new Map<string, FieldSchema>()
-  const client = new Map<string, ClientFieldConstraints>()
+  return fields
+}
+
+const nullDecode = (p: DataflowProgram, expr: TsExpression): string | undefined => {
+  const { ts } = p
+  const e = unwrapExpr(ts, expr)
+  if (
+    !ts.isBinaryExpression(e) ||
+    e.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken ||
+    !ts.isStringLiteral(e.right) ||
+    e.right.text !== "" ||
+    !ts.isPropertyAccessExpression(e.left)
+  )
+    return undefined
+  return e.left.name.text
+}
+const checkNullableEncode = (p: DataflowProgram, field: string, raw: PayloadValue): { applicable: boolean; restore: boolean; incomplete: boolean } => {
+  const { ts } = p
+  const bindingField = (symbol: Symbol | undefined): string | undefined => {
+    const decl = symbol?.valueDeclaration
+    if (decl && ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) return nullDecode(p, decl.initializer)
+    if (
+      decl &&
+      ts.isBindingElement(decl) &&
+      ts.isArrayBindingPattern(decl.parent) &&
+      decl.parent.elements[0] === decl &&
+      ts.isVariableDeclaration(decl.parent.parent) &&
+      decl.parent.parent.initializer &&
+      ts.isCallExpression(decl.parent.parent.initializer)
+    ) {
+      const call = decl.parent.parent.initializer
+      if (ts.isIdentifier(call.expression) && call.expression.text === "useState" && call.arguments[0]) return nullDecode(p, call.arguments[0])
+    }
+    return undefined
+  }
+  if (bindingField(raw.symbol) === field || nullDecode(p, raw.expr) === field) return { applicable: true, restore: false, incomplete: false }
+  const exp = raw.expr
+  if (ts.isConditionalExpression(exp) && ts.isBinaryExpression(exp.condition)) {
+    const { left, right, operatorToken } = exp.condition
+    const pair = ts.isStringLiteral(left) && left.text === "" ? right : ts.isStringLiteral(right) && right.text === "" ? left : undefined
+    if (pair && ts.isIdentifier(pair) && bindingField(p.symbolOf(pair)) === field) {
+      const positive = operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
+      const negative = operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
+      const nullArm = positive ? exp.whenTrue : exp.whenFalse
+      const valueArm = positive ? exp.whenFalse : exp.whenTrue
+      const own = (positive || negative) && ts.isIdentifier(valueArm) && p.symbolOf(pair) === p.symbolOf(valueArm)
+      return { applicable: true, restore: own && nullArm.kind === ts.SyntaxKind.NullKeyword, incomplete: !own || nullArm.kind !== ts.SyntaxKind.NullKeyword }
+    }
+  }
+  return { applicable: false, restore: false, incomplete: false }
+}
+
+const and = (parts: readonly string[]): string => (parts.length ? `(and ${parts.join(" ")})` : "true")
+const enumDomain = (values: readonly string[]): string => (values.length ? `(or ${values.map((v) => `(= v ${smtStr(v)})`).join(" ")})` : "false")
+const numericAttr = (attrs: ReadonlyMap<string, string>, name: string): number | undefined => {
+  const text = attrs.get(name)
+  return text !== undefined && /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) && Number.isFinite(Number(text)) ? Number(text) : undefined
+}
+
+const numericDomain = (field: FieldSchema, client: ClientField): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | undefined => {
+  if (client.tag !== "input" || client.attrs.get("type") !== "number") return undefined
+  const min = numericAttr(client.attrs, "min")
+  const max = numericAttr(client.attrs, "max")
+  const defaultValue = numericAttr(client.attrs, "value")
+  const step = client.attrs.get("step") === "any" ? undefined : (numericAttr(client.attrs, "step") ?? 1)
+  const exact = (n: number): string => fmtNum(n, true)
+  const s = and([
+    ...(field.min !== undefined ? [`(${field.exMin ? ">" : ">="} v ${exact(field.min)})`] : []),
+    ...(field.max !== undefined ? [`(${field.exMax ? "<" : "<="} v ${exact(field.max)})`] : []),
+    ...(field.type === "integer" ? ["(is_int v)"] : []),
+  ])
+  const c = and([
+    ...(min !== undefined ? [`(>= v ${exact(min)})`] : []),
+    ...(max !== undefined ? [`(<= v ${exact(max)})`] : []),
+    ...(step !== undefined ? [`(is_int (/ (- v ${exact(min ?? defaultValue ?? 0)}) ${exact(step > 0 ? step : 1)}))`] : []),
+  ])
+  return { client: c, server: s, parse: (model) => extractModelNum(model, "v")?.toString() }
+}
+
+const stringDomain = (field: FieldSchema, client: ClientField): { client: string; server: string; parse: (model: string | undefined) => string | undefined } | undefined => {
+  const inputType = client.attrs.get("type") ?? "text"
+  if (!["text", "search", "email", "password", "tel"].includes(inputType) || client.tag !== "input") return undefined
+  const min = numericAttr(client.attrs, "minLength")
+  const max = numericAttr(client.attrs, "maxLength")
+  const required = client.attrs.has("required") && client.attrs.get("required") !== "false"
+  const pattern = client.attrs.get("pattern")
+  const regex = pattern !== undefined ? lowerPattern(pattern) : undefined
+  if (pattern !== undefined && regex === undefined) return undefined
+  const clientBounds = and([
+    `(str.in_re v ${INPUT_STRING})`,
+    ...(min !== undefined && min >= 0 ? [`(>= (str.len v) ${Math.trunc(min)})`] : []),
+    ...(max !== undefined && max >= 0 ? [`(<= (str.len v) ${Math.trunc(max)})`] : []),
+    ...(regex ? [`(str.in_re v ${regex})`] : []),
+    ...(inputType === "email" ? [`(str.in_re v ${EMAIL})`] : []),
+  ])
+  const c = required ? `(and (> (str.len v) 0) ${clientBounds})` : `(or (= v "") ${clientBounds})`
+  const s = and([
+    ...(field.minLength !== undefined ? [`(>= (str.len v) ${field.minLength})`] : []),
+    ...(field.maxLength !== undefined ? [`(<= (str.len v) ${field.maxLength})`] : []),
+    ...(field.isEmail ? [`(str.in_re v ${EMAIL})`] : []),
+  ])
+  return { client: c, server: s, parse: (model) => extractModelString(model, "v") }
+}
+
+/** Lower schemas and form contracts, check both inclusions, and explore submit outcomes. */
+export const verifySchemaRefinement = async (input: SchemaRefinementInput): Promise<SchemaRefinementReport> => {
+  const fileName = input.fileName ?? "form.tsx"
   const findings: SchemaRefinementFinding[] = []
   const receipts: EngineReceipt[] = []
-  let z3Used = false
-  const mergeClient = (field: string, patch: Partial<ClientFieldConstraints>, line: number): void => {
-    client.set(field, { ...(client.get(field) ?? { line }), ...patch })
+  const incomplete: ReceiptFinding[] = []
+  let smt = false
+  let modeled = false
+  const report = (): SchemaRefinementReport => ({
+    ok: findings.length === 0,
+    checked: smt || modeled,
+    proofLevel: modeled ? "model-checked" : smt ? "smt-proved" : "unverified",
+    findings,
+    receipts,
+    incomplete,
+    trustBoundary: TRUST_BOUNDARY,
+  })
+  const problem = (code: SchemaRefinementFindingCode, line: number, message: string): void => {
+    incomplete.push(missingSystemEvidence(fileName, line, code, message))
   }
-  const runZ3 = async (smt: string, logic: "QF_LIRA" | "QF_S", ruleId: string) => {
-    const res = await runZ3Smt2(smt, {
-      logic,
-      ruleId,
-      z3Path: input.z3Path,
-      timeoutMs: input.timeoutMs,
-      ...(input.cache !== undefined ? { cache: input.cache } : {}),
-      ...(input.signal !== undefined ? { signal: input.signal } : {}),
-    })
-    if (res.status === "sat" || res.status === "unsat") z3Used = true
-    if (res.receipt) receipts.push(res.receipt)
-    return res
+  const ts = await loadTypeScript()
+  if (!ts) {
+    for (const code of CODES) problem(code, 1, "TypeScript source parser is unavailable.")
+    return report()
   }
-
-  let hasSubmitPayload = false
-  const payloadFields = new Set<string>()
-  let payloadHasSpread = false
-  let payloadLine = 1
-  const payloadNullRestored = new Set<string>()
-
-  const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) parseSchemaObjectCall(ts, sf, n, schemas)
-    if (ts.isObjectLiteralExpression(n) && /\bproperties\s*:/.test(n.getText(sf))) {
-      for (const f of parseJsonSchemaProps(ts, sf, n)) if (!schemas.has(f.name)) schemas.set(f.name, f)
+  const program = createDataflowProgram(ts, [{ path: fileName, code: input.source }])
+  const sf = program.getSourceFile(fileName)
+  if (!sf) return report()
+  const definitions: NonNullable<ReturnType<typeof lowerSchemaObject>>[] = []
+  const clients = new Map<string, ClientField[]>()
+  const handlers = new Set<Fn>()
+  const functions = new Set<Fn>()
+  const posts: { owner: Fn | undefined; expr: TsExpression; line: number }[] = []
+  const returns: { owner: Fn | undefined; expr: TsExpression; line: number }[] = []
+  const visit = (node: TsNode): void => {
+    if (ts.isCallExpression(node) || ts.isObjectLiteralExpression(node)) {
+      const definition = lowerSchemaObject(program, sf, node)
+      if (definition) definitions.push(definition)
     }
-    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n)) {
-      const open = ts.isJsxElement(n) ? n.openingElement : n
+    if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node)) functions.add(node)
+    if (ts.isReturnStatement(node) && node.expression) returns.push({ owner: owningFunction(program, node), expr: node.expression, line: lineOf(sf, node) })
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && knownGlobal(program, node.expression, "fetch") && node.arguments[1]) {
+      const opts = payload(program, node.arguments[1])
+      const body = opts?.get("body")?.expr
+      if (
+        body &&
+        ts.isCallExpression(body) &&
+        ts.isPropertyAccessExpression(body.expression) &&
+        body.expression.name.text === "stringify" &&
+        ts.isIdentifier(body.expression.expression) &&
+        knownGlobal(program, body.expression.expression, "JSON") &&
+        body.arguments.length === 1
+      )
+        posts.push({ owner: owningFunction(program, node), expr: body.arguments[0]!, line: lineOf(sf, node) })
+    }
+    if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const open = ts.isJsxElement(node) ? node.openingElement : node
       const tag = open.tagName.getText(sf)
-      if (tag === "input" || tag === "textarea" || tag === "select") {
-        let name: string | undefined
-        const patch: {
-          hasInput: boolean
-          inputType?: string
-          min?: number
-          max?: number
-          minLength?: number
-          maxLength?: number
-          required?: boolean
-          pattern?: string
-          options?: string[]
-        } = {
-          hasInput: true,
-        }
+      if (tag === "form")
         for (const attr of open.attributes.properties) {
-          if (!ts.isJsxAttribute(attr)) continue
-          const k = attr.name.getText(sf)
-          const v = getAttrValue(ts, attr)
-          if (k === "name" && v) name = v
-          else if (k === "type" && v) patch.inputType = v
-          else if (k === "min" && v !== undefined && Number.isFinite(Number(v))) patch.min = Number(v)
-          else if (k === "max" && v !== undefined && Number.isFinite(Number(v))) patch.max = Number(v)
-          else if (k === "minLength" && v !== undefined && Number.isFinite(Number(v))) patch.minLength = Number(v)
-          else if (k === "maxLength" && v !== undefined && Number.isFinite(Number(v))) patch.maxLength = Number(v)
-          else if (k === "required" && v !== "false") patch.required = true
-          else if (k === "pattern" && v) patch.pattern = v
+          if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== "onSubmit" || !attr.initializer || !ts.isJsxExpression(attr.initializer)) continue
+          const expr = attr.initializer.expression
+          if (!expr) continue
+          const decl = ts.isIdentifier(expr) ? program.symbolOf(expr)?.valueDeclaration : undefined
+          const fn = decl && ts.isVariableDeclaration(decl) ? decl.initializer : (decl ?? expr)
+          if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn))) handlers.add(fn)
         }
-        if (tag === "select" && ts.isJsxElement(n)) {
-          const opts = n.children
-            .filter((c) => ts.isJsxElement(c) && c.openingElement.tagName.getText(sf) === "option")
-            .flatMap((c) =>
-              ts.isJsxElement(c)
-                ? c.openingElement.attributes.properties
-                    .filter((a) => ts.isJsxAttribute(a) && a.name.getText(sf) === "value")
-                    .map((a) => (ts.isJsxAttribute(a) ? getAttrValue(ts, a) : undefined))
-                    .filter((v): v is string => v !== undefined)
-                : []
-            )
-          if (opts.length > 0) patch.options = opts
+      if (["input", "select", "textarea"].includes(tag)) {
+        const attrs = new Map<string, string>()
+        let dynamic = false
+        for (const attr of open.attributes.properties) {
+          if (!ts.isJsxAttribute(attr)) {
+            dynamic = true
+            continue
+          }
+          const key = attr.name.getText(sf)
+          const val = attrText(program, attr)
+          if (val !== undefined) attrs.set(key, val)
+          else if (/^(?:name|type|step|min|max|minLength|maxLength|required|pattern|multiple|disabled|readOnly|value)$/.test(key)) dynamic = true
         }
-        if (name) mergeClient(name, patch, lineOf(sf, open))
-      }
-    }
-    if (
-      ts.isBinaryExpression(n) &&
-      (n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || n.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
-      ts.isStringLiteral(n.right) &&
-      n.right.text === "" &&
-      ts.isPropertyAccessExpression(n.left)
-    ) {
-      mergeClient(n.left.name.text, { nullToEmpty: true }, lineOf(sf, n))
-    }
-    if (
-      ts.isCallExpression(n) &&
-      ts.isPropertyAccessExpression(n.expression) &&
-      n.expression.name.text === "test" &&
-      ts.isRegularExpressionLiteral(n.expression.expression) &&
-      n.arguments[0]
-    ) {
-      const target = ts.isPropertyAccessExpression(n.arguments[0]) ? n.arguments[0].name.text : ts.isIdentifier(n.arguments[0]) ? n.arguments[0].text : undefined
-      if (target) {
-        const rawRe = n.expression.expression.getText(sf)
-        mergeClient(target, { pattern: rawRe.slice(1, rawRe.lastIndexOf("/")) }, lineOf(sf, n))
-      }
-    }
-    if (
-      ts.isVariableDeclaration(n) &&
-      ts.isIdentifier(n.name) &&
-      /^(payload|body|submitBody|dataToSend)$/i.test(n.name.text) &&
-      n.initializer &&
-      ts.isObjectLiteralExpression(n.initializer)
-    ) {
-      hasSubmitPayload = true
-      payloadLine = lineOf(sf, n)
-      for (const p of n.initializer.properties) {
-        if (ts.isSpreadAssignment(p)) payloadHasSpread = true
-        else if (ts.isShorthandPropertyAssignment(p)) payloadFields.add(p.name.text)
-        else if (ts.isPropertyAssignment(p)) {
-          const k = p.name.getText(sf).replace(/["']/g, "")
-          payloadFields.add(k)
-          if (/===\s*["']["']\s*\?\s*null/.test(p.initializer.getText(sf))) payloadNullRestored.add(k)
+        const name = attrs.get("name")
+        if (name) {
+          const options: string[] = []
+          if (tag === "select" && ts.isJsxElement(node))
+            for (const child of node.children) {
+              if (ts.isJsxText(child)) continue
+              if (!ts.isJsxElement(child) || child.openingElement.tagName.getText(sf) !== "option") {
+                dynamic = true
+                continue
+              }
+              const attrs = child.openingElement.attributes.properties
+              const value = attrs.find((a) => ts.isJsxAttribute(a) && a.name.getText(sf) === "value")
+              const disabled = attrs.find((a) => ts.isJsxAttribute(a) && a.name.getText(sf) === "disabled")
+              if (disabled && ts.isJsxAttribute(disabled) && attrText(program, disabled) !== "false") continue
+              const txt = value && ts.isJsxAttribute(value) ? attrText(program, value) : child.children.map((c) => (ts.isJsxText(c) ? c.getText(sf).trim() : "")).join("")
+              if (txt === undefined || attrs.some(ts.isJsxSpreadAttribute)) dynamic = true
+              else options.push(txt)
+            }
+          const fields = clients.get(name) ?? []
+          fields.push({ line: lineOf(sf, open), tag, attrs, options, dynamic })
+          clients.set(name, fields)
         }
       }
     }
-    if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && n.body && ts.isBlock(n.body)) {
-      const text = n.body.getText(sf)
-      if (/set(?:Is)?(?:Submitting|Loading|Saving)\(\s*true\s*\)/.test(text)) {
-        const hasFinally = /finally\s*\{[\s\S]*?set(?:Is)?(?:Submitting|Loading|Saving)\(\s*false\s*\)/.test(text)
-        const statuses = [...text.matchAll(/status\s*===\s*(\d{3})/g)].map((m) => Number(m[1]))
-        const hasCatch = /catch[\s\S]*?set(?:Is)?(?:Submitting|Loading|Saving)\(\s*false\s*\)/.test(text)
-        const hasElse = /else\s*\{[\s\S]*?set(?:Is)?(?:Submitting|Loading|Saving)\(\s*false\s*\)/.test(text)
-        if (!hasFinally && statuses.length > 0 && !hasElse) {
-          findings.push({
-            code: "schema-unhandled-error-status",
-            severity: "error",
-            line: lineOf(sf, n),
-            field: "isSubmitting",
-            message: `Submit handler branches only on HTTP status [${statuses.join(", ")}] without a finally/fallback reset; unhandled statuses (e.g. 409) leave isSubmitting=true.`,
-            counterexample: "HTTP 409 -> no branch calls setIsSubmitting(false)",
-          })
-        } else if (!hasFinally && !hasCatch && /await\s+fetch/.test(text)) {
-          findings.push({
-            code: "schema-unhandled-error-status",
-            severity: "error",
-            line: lineOf(sf, n),
-            field: "isSubmitting",
-            message: "Submit handler sets isSubmitting=true before await fetch without catch/finally reset.",
-            counterexample: "network error / HTTP 500 -> isSubmitting remains true",
-          })
-        }
-      }
-    }
-    ts.forEachChild(n, visit)
+    ts.forEachChild(node, visit)
   }
   visit(sf)
-
-  for (const [name, s] of schemas) {
-    const c = client.get(name)
-    if (hasSubmitPayload && !payloadHasSpread && !s.optional && !payloadFields.has(name)) {
-      findings.push({
-        code: "schema-roundtrip-loss",
-        severity: "error",
-        line: payloadLine,
-        field: name,
-        message: `Required schema field '${name}' is dropped from submit payload S(D(y)) != y.`,
-        counterexample: `y.${name} preserved -> payload omits '${name}'`,
-      })
-    }
-    if (!c) continue
-    if (s.nullable && c.nullToEmpty && !payloadNullRestored.has(name)) {
-      const failsMinLen = s.minLength !== undefined && s.minLength > 0
-      findings.push({
-        code: "schema-roundtrip-loss",
-        severity: "error",
-        line: c.line,
-        field: name,
-        message: `Nullable field '${name}' is decoded via ?? "" without restoring null on submit${failsMinLen ? ` and "" fails minLength ${s.minLength}` : ""}.`,
-        counterexample: failsMinLen ? `y=null -> D(y)="" -> len("")=0 < minLength ${s.minLength}` : `y=null -> D(y)="" -> S("")="" != null`,
-      })
-    }
-    if ((s.type === "number" || s.type === "integer") && c.hasInput && (s.min !== undefined || s.max !== undefined)) {
-      const useReal = s.type === "number" || [s.min, s.max, c.min, c.max].some((x) => x !== undefined && !Number.isInteger(x))
-      const sort = useReal ? "Real" : "Int"
-      const cBounds = [...(c.min !== undefined ? [`(>= v ${fmtNum(c.min, useReal)})`] : []), ...(c.max !== undefined ? [`(<= v ${fmtNum(c.max, useReal)})`] : [])]
-      const sReject = [
-        ...(s.min !== undefined ? [`(${s.exMin ? "<=" : "<"} v ${fmtNum(s.min, useReal)})`] : []),
-        ...(s.max !== undefined ? [`(${s.exMax ? ">=" : ">"} v ${fmtNum(s.max, useReal)})`] : []),
-      ]
-      const smtUnsound = `(set-logic QF_LIRA)\n(declare-const v ${sort})\n${cBounds.length > 0 ? `(assert (and ${cBounds.join(" ")}))\n` : ""}(assert (or ${sReject.join(" ")}))\n(check-sat)\n(get-model)`
-      const r1 = await runZ3(smtUnsound, "QF_LIRA", "screenproof/schema/soundness")
-      if (
-        r1.status === "sat" ||
-        (r1.status === "unavailable" && ((s.min !== undefined && (c.min === undefined || c.min < s.min)) || (s.max !== undefined && (c.max === undefined || c.max > s.max))))
-      ) {
-        const w = extractModelNum(r1.model, "v") ?? (s.min !== undefined && (c.min === undefined || c.min < s.min) ? s.min - 1 : (s.max ?? 0) + 1)
+  for (const fn of functions) {
+    for (const status of checkSubmitStatus(program, fn)) {
+      modeled ||= status.checked
+      const line = lineOf(sf, fn)
+      if (status.incomplete) problem("schema-unhandled-error-status", line, "An opaque operation or exploration bound prevents complete submit-status analysis.")
+      if (status.witness)
         findings.push({
-          code: "schema-client-unsound",
+          code: "schema-unhandled-error-status",
           severity: "error",
-          line: c.line,
-          field: name,
-          message: `Client input '${name}' accepts value ${w} rejected by schema bounds ${s.exMin ? "(" : "["}${s.min ?? "-inf"}, ${s.max ?? "inf"}${s.exMax ? ")" : "]"}.`,
-          counterexample: `${name}=${w}`,
+          level: "model-checked",
+          line,
+          field: status.setter,
+          message: `Submit can exit while '${status.setter}' still leaves the form busy.`,
+          counterexample: status.witness,
         })
-      }
-      if (c.min !== undefined || c.max !== undefined) {
-        const sBounds = [
-          ...(s.min !== undefined ? [`(${s.exMin ? ">" : ">="} v ${fmtNum(s.min, useReal)})`] : []),
-          ...(s.max !== undefined ? [`(${s.exMax ? "<" : "<="} v ${fmtNum(s.max, useReal)})`] : []),
-        ]
-        const cReject = [...(c.min !== undefined ? [`(< v ${fmtNum(c.min, useReal)})`] : []), ...(c.max !== undefined ? [`(> v ${fmtNum(c.max, useReal)})`] : [])]
-        const smtFalseRej = `(set-logic QF_LIRA)\n(declare-const v ${sort})\n${sBounds.length > 0 ? `(assert (and ${sBounds.join(" ")}))\n` : ""}(assert (or ${cReject.join(" ")}))\n(check-sat)\n(get-model)`
-        const r2 = await runZ3(smtFalseRej, "QF_LIRA", "screenproof/schema/completeness")
-        if (r2.status === "sat") {
-          const w = extractModelNum(r2.model, "v") ?? (c.min !== undefined && s.min !== undefined && c.min > s.min ? s.min : (s.max ?? c.max ?? 0))
-          findings.push({
-            code: "schema-false-rejection",
-            severity: "error",
-            line: c.line,
-            field: name,
-            message: `Client input '${name}' rejects valid schema value ${w}.`,
-            counterexample: `${name}=${w}`,
-          })
-        }
-      }
     }
-    if (s.type === "string") {
-      if (c.hasInput && (s.minLength !== undefined || s.maxLength !== undefined || (s.isEmail && c.inputType !== "email" && !c.pattern))) {
-        const cMinLen = c.minLength ?? (c.required ? 1 : 0)
-        const cBounds = [`(>= (str.len s) ${cMinLen})`, ...(c.maxLength !== undefined ? [`(<= (str.len s) ${c.maxLength})`] : [])]
-        const sReject = [
-          ...(s.minLength !== undefined ? [`(< (str.len s) ${s.minLength})`] : []),
-          ...(s.maxLength !== undefined ? [`(> (str.len s) ${s.maxLength})`] : []),
-          ...(s.isEmail && c.inputType !== "email" && !c.pattern ? [`(not (str.in_re s ${EMAIL_RE_SMT}))`] : []),
-        ]
-        if (sReject.length > 0) {
-          const smtStrUnsound = `(set-logic QF_S)\n(declare-const s String)\n(assert (str.in_re s (re.* (re.range "a" "z"))))\n(assert (and ${cBounds.join(" ")}))\n(assert (or ${sReject.join(" ")}))\n(check-sat)\n(get-model)`
-          const r1 = await runZ3(smtStrUnsound, "QF_S", "screenproof/schema/string-soundness")
-          if (
-            r1.status === "sat" ||
-            (r1.status === "unavailable" &&
-              ((s.minLength !== undefined && cMinLen < s.minLength) || (s.maxLength !== undefined && (c.maxLength === undefined || c.maxLength > s.maxLength))))
-          ) {
-            const witness = extractModelString(r1.model, "s") ?? "x".repeat(s.minLength !== undefined && cMinLen < s.minLength ? cMinLen : (s.maxLength ?? 0) + 1)
-            findings.push({
-              code: "schema-client-unsound",
-              severity: "error",
-              line: c.line,
-              field: name,
-              message: `Client input '${name}' accepts invalid string ${JSON.stringify(witness)} (length ${witness.length}) rejected by schema.`,
-              counterexample: `${name}=${JSON.stringify(witness)}`,
-            })
-          }
-        }
-        if (c.minLength !== undefined || c.maxLength !== undefined) {
-          const sBounds = [
-            ...(s.minLength !== undefined ? [`(>= (str.len s) ${s.minLength})`] : []),
-            ...(s.maxLength !== undefined ? [`(<= (str.len s) ${s.maxLength})`] : []),
-            ...(s.isEmail ? [`(str.in_re s ${EMAIL_RE_SMT})`] : []),
-          ]
-          const cReject = [...(c.minLength !== undefined ? [`(< (str.len s) ${c.minLength})`] : []), ...(c.maxLength !== undefined ? [`(> (str.len s) ${c.maxLength})`] : [])]
-          const smtStrRej = `(set-logic QF_S)\n(declare-const s String)\n${sBounds.length > 0 ? `(assert (and ${sBounds.join(" ")}))\n` : ""}(assert (or ${cReject.join(" ")}))\n(check-sat)\n(get-model)`
-          const r2 = await runZ3(smtStrRej, "QF_S", "screenproof/schema/string-completeness")
-          if (r2.status === "sat") {
-            const witness = extractModelString(r2.model, "s") ?? "x".repeat(s.minLength ?? 0)
-            findings.push({
-              code: "schema-false-rejection",
-              severity: "error",
-              line: c.line,
-              field: name,
-              message: `Client input '${name}' falsely rejects valid schema string ${JSON.stringify(witness)} (length ${witness.length}).`,
-              counterexample: `${name}=${JSON.stringify(witness)}`,
-            })
-          }
-        }
-      }
-      if (s.isEmail && c.pattern) {
-        const rejected = VALID_EMAIL_PROBES.find((probe) => safeRegexTest(c.pattern!, probe) === false)
-        if (rejected !== undefined) {
-          findings.push({
-            code: "schema-false-rejection",
-            severity: "error",
-            line: c.line,
-            field: name,
-            message: `Client pattern /${c.pattern}/ rejects valid email '${rejected}' allowed by schema.`,
-            counterexample: rejected,
-          })
-        }
-      }
+  }
+
+  if ((clients.size === 0 && handlers.size === 0) || definitions.length === 0) return report()
+  if (definitions.length !== 1) {
+    for (const code of CODES.slice(0, 3)) problem(code, 1, "Multiple schemas are in scope and the form does not have an unambiguous schema binding.")
+    return report()
+  }
+  const [schema] = definitions
+  for (const item of schema!.unsupported) for (const code of CODES.slice(0, 3)) problem(code, item.line, `Cannot lower schema declaration for '${item.field}'.`)
+  const outgoing = posts.filter((p) => p.owner !== undefined && (handlers.has(p.owner) || handlers.size === 0))
+  const submits = outgoing.length > 0 ? outgoing : returns.filter((r) => r.owner !== undefined && handlers.has(r.owner))
+  for (const submit of submits) {
+    const serialized = payload(program, submit.expr)
+    if (!serialized) {
+      problem("schema-roundtrip-loss", submit.line, "Cannot resolve the serialized form object.")
+      continue
     }
-    if (s.type === "enum" && s.enumValues && s.enumValues.length > 0 && c.options && c.options.length > 0) {
-      const sOr = `(or ${s.enumValues.map((v) => `(= v ${smtStr(v)})`).join(" ")})`
-      const cOr = `(or ${c.options.map((v) => `(= v ${smtStr(v)})`).join(" ")})`
-      const rDrop = await runZ3(
-        `(set-logic QF_S)\n(declare-const v String)\n(assert ${sOr})\n(assert (not ${cOr}))\n(check-sat)\n(get-model)`,
-        "QF_S",
-        "screenproof/schema/union-coverage"
-      )
-      if (rDrop.status === "sat" || (rDrop.status === "unavailable" && s.enumValues.some((v) => !c.options!.includes(v)))) {
-        const missing = s.enumValues.filter((v) => !c.options!.includes(v))
-        const witness = extractModelString(rDrop.model, "v") ?? missing[0] ?? ""
+    for (const field of schema!.fields) {
+      const entry = serialized.get(field.name)
+      if (!entry && !field.optional) {
+        modeled = true
         findings.push({
           code: "schema-roundtrip-loss",
           severity: "error",
-          line: c.line,
-          field: name,
-          message: `Client select for '${name}' narrows enum union and drops [${missing.join(", ")}].`,
-          counterexample: witness,
+          level: "model-checked",
+          line: submit.line,
+          field: field.name,
+          message: `Required schema field '${field.name}' is absent from the submitted object.`,
+          counterexample: `Submit omits '${field.name}' regardless of its decoded value.`,
         })
       }
-      const rExtra = await runZ3(
-        `(set-logic QF_S)\n(declare-const v String)\n(assert ${cOr})\n(assert (not ${sOr}))\n(check-sat)\n(get-model)`,
-        "QF_S",
-        "screenproof/schema/union-soundness"
-      )
-      if (rExtra.status === "sat") {
-        const witness = extractModelString(rExtra.model, "v") ?? c.options.find((v) => !s.enumValues!.includes(v)) ?? c.options[0]!
-        findings.push({
-          code: "schema-client-unsound",
-          severity: "error",
-          line: c.line,
-          field: name,
-          message: `Client select for '${name}' accepts invalid option '${witness}' rejected by schema union.`,
-          counterexample: `${name}=${JSON.stringify(witness)}`,
-        })
+      if (!entry || !field.nullable) continue
+      const check = checkNullableEncode(program, field.name, entry)
+      if (check.incomplete) problem("schema-roundtrip-loss", submit.line, `Cannot lower the inverse conversion for '${field.name}'.`)
+      else if (check.applicable) {
+        modeled = true
+        if (!check.restore || (field.type === "string" && (field.minLength ?? 0) === 0))
+          findings.push({
+            code: "schema-roundtrip-loss",
+            severity: "error",
+            level: "model-checked",
+            line: submit.line,
+            field: field.name,
+            message: `The decoder and encoder for '${field.name}' do not preserve both null and empty input values.`,
+            counterexample: check.restore ? 'y="" → D(y)="" → S(D(y))=null' : 'y=null → D(y)="" → S(D(y))=""',
+          })
       }
     }
   }
 
-  return { ok: findings.every((f) => f.severity !== "error"), proofLevel: z3Used ? "smt-proved" : "static-ir-proved", findings, receipts, trustBoundary: TRUST_BOUNDARY }
+  for (const field of schema!.fields)
+    for (const client of clients.get(field.name) ?? []) {
+      const enumCase = field.type === "enum"
+      const numeric = field.type === "number" || field.type === "integer"
+      const domain =
+        enumCase && client.tag === "select" && field.enumValues
+          ? { server: enumDomain(field.enumValues), client: enumDomain(client.options), parse: (m: string | undefined) => extractModelString(m, "v") }
+          : numeric
+            ? numericDomain(field, client)
+            : field.type === "string"
+              ? stringDomain(field, client)
+              : undefined
+      if (!domain || client.dynamic || client.attrs.get("disabled") === "true" || client.attrs.get("readOnly") === "true" || client.attrs.get("multiple") === "true") {
+        for (const code of CODES.slice(0, 2)) problem(code, client.line, `Cannot lower all client constraints for field '${field.name}'.`)
+        continue
+      }
+      const logic = numeric ? "QF_LIRA" : "QF_SLIA"
+      const solve = async (code: SchemaRefinementFindingCode, allow: string, exclude: string): Promise<void> => {
+        const query = [
+          `(set-logic ${logic})`,
+          `(declare-const v ${numeric ? "Real" : "String"})`,
+          `(assert (and ${numeric ? "true" : `(str.in_re v ${SCHEMA_STRING})`} ${allow} (not ${exclude})))`,
+          "(check-sat)",
+          "(get-model)",
+        ].join("\n")
+        const res = await runZ3Smt2(query, {
+          logic,
+          ruleId: `deep/systems/${code}`,
+          z3Path: input.z3Path,
+          timeoutMs: input.timeoutMs,
+          ...(input.cache ? { cache: input.cache } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        })
+        if (res.receipt) receipts.push(res.receipt)
+        if (res.status !== "sat" && res.status !== "unsat") {
+          problem(code, client.line, `Containment for '${field.name}' was ${res.status}${res.reason ? `: ${res.reason}` : ""}.`)
+          return
+        }
+        smt = true
+        if (res.status === "unsat") return
+        const witness = domain.parse(res.model)
+        if (witness === undefined) {
+          problem(code, client.line, `Containment for '${field.name}' is satisfiable but its model value could not be decoded.`)
+          return
+        }
+        findings.push({
+          code,
+          severity: "error",
+          level: "smt-proved",
+          line: client.line,
+          field: field.name,
+          message:
+            code === "schema-client-unsound" ? `Client accepts '${field.name}' input outside the schema domain.` : `Client cannot submit a valid schema value for '${field.name}'.`,
+          counterexample: code === "schema-roundtrip-loss" ? witness : `${field.name}=${numeric ? witness : JSON.stringify(witness)}`,
+        })
+      }
+      await solve("schema-client-unsound", domain.client, domain.server)
+      await solve(enumCase ? "schema-roundtrip-loss" : "schema-false-rejection", domain.server, domain.client)
+      if (field.isEmail || client.attrs.get("type") === "email")
+        problem(
+          "schema-false-rejection",
+          client.line,
+          `Email syntax for '${field.name}' depends on the deployed server validator and browser; the containment model uses a conventional grammar.`
+        )
+    }
+  return report()
 }

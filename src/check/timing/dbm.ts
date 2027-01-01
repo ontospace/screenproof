@@ -17,27 +17,46 @@ export interface Dbm {
 
 export const INF_BOUND: Bound = { v: Number.POSITIVE_INFINITY, strict: true }
 
-const idx = (size: number, i: number, j: number): number => i * size + j
+// Use exact integer offsets and require storage for every pair. Checking
+// only the final offset would let column n alias column 0 in the next row.
+const cells = (size: number): number => {
+  if (!Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(size * size * Float64Array.BYTES_PER_ELEMENT)) throw new RangeError("Invalid DBM dimension")
+  return size * size
+}
+
+const dimension = (dbm: Dbm): number => {
+  const size = dbm.size
+  const count = cells(size)
+  if (dbm.values.length !== count || dbm.strict.length !== count) throw new RangeError("DBM backing arrays must match the square dimension")
+  return size
+}
+
+const validClock = (size: number, index: number) => Number.isInteger(index) && index >= 0 && index < size
+const idx = (size: number, i: number, j: number): number => {
+  if (!validClock(size, i) || !validClock(size, j)) throw new RangeError("Clock index outside DBM")
+  return i * size + j
+}
 
 export const getBound = (dbm: Dbm, i: number, j: number): Bound => {
-  const k = idx(dbm.size, i, j)
+  const k = idx(dimension(dbm), i, j)
   return { v: dbm.values[k] ?? Number.POSITIVE_INFINITY, strict: (dbm.strict[k] ?? 1) === 1 }
 }
 
 export const setBound = (dbm: Dbm, i: number, j: number, bound: Bound): void => {
-  const k = idx(dbm.size, i, j)
+  const k = idx(dimension(dbm), i, j)
+  if (Number.isNaN(bound.v) || bound.v === Number.NEGATIVE_INFINITY) throw new RangeError("Invalid DBM bound")
   dbm.values[k] = bound.v
   dbm.strict[k] = bound.strict ? 1 : 0
 }
 
 export const cloneDbm = (dbm: Dbm): Dbm => ({
-  size: dbm.size,
+  size: dimension(dbm),
   values: new Float64Array(dbm.values),
   strict: new Uint8Array(dbm.strict),
 })
 
 const tighten = (dbm: Dbm, i: number, j: number, v: number, strict: number): void => {
-  const k = i * dbm.size + j
+  const k = idx(dbm.size, i, j)
   const curV = dbm.values[k]!
   if (v < curV || (v === curV && strict === 1 && dbm.strict[k]! === 0)) {
     dbm.values[k] = v
@@ -47,13 +66,15 @@ const tighten = (dbm: Dbm, i: number, j: number, v: number, strict: number): voi
 
 /** Create the initial DBM where all clocks are equal to `0`. */
 export const createInitialDbm = (clockCount: number): Dbm => {
+  if (!Number.isSafeInteger(clockCount) || clockCount < 0) throw new RangeError("Invalid clock count")
   const size = clockCount + 1
-  return { size, values: new Float64Array(size * size), strict: new Uint8Array(size * size) }
+  const count = cells(size)
+  return { size, values: new Float64Array(count), strict: new Uint8Array(count) }
 }
 
 /** Canonicalize a DBM using Floyd-Warshall shortest-path closure (allocation-free). */
 export const canonicalizeDbm = (dbm: Dbm): void => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
   for (let k = 0; k < n; k += 1) {
@@ -83,7 +104,7 @@ export const canonicalizeDbm = (dbm: Dbm): void => {
 
 /** Return true when the DBM represents an empty (unsatisfiable) clock zone. */
 export const isDbmEmpty = (dbm: Dbm): boolean => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
   for (let i = 0; i < n; i += 1) {
@@ -100,7 +121,10 @@ export const intersectConstraint = (dbm: Dbm, constraint: ClockConstraint, clock
   if (ci === undefined) return false
   const cj = constraint.minusClock !== undefined ? clockIndex.get(constraint.minusClock) : 0
   if (cj === undefined) return false
+  const n = dimension(dbm)
+  if (!validClock(n, ci) || ci === 0 || !validClock(n, cj) || (constraint.minusClock !== undefined && cj === 0)) return false
   const val = constraint.value
+  if (!Number.isFinite(val)) return false
 
   if (constraint.op === "<=") {
     tighten(dbm, ci, cj, val, 0)
@@ -110,16 +134,16 @@ export const intersectConstraint = (dbm: Dbm, constraint: ClockConstraint, clock
     tighten(dbm, cj, ci, -val, 0)
   } else if (constraint.op === ">") {
     tighten(dbm, cj, ci, -val, 1)
-  } else {
+  } else if (constraint.op === "==") {
     tighten(dbm, ci, cj, val, 0)
     tighten(dbm, cj, ci, -val, 0)
-  }
+  } else return false
   return true
 }
 
 /** Let time elapse arbitrarily by removing upper bounds `x_i - x_0 <= ∞` (preserves canonical form). */
 export const delayUpDbm = (dbm: Dbm): void => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
   for (let i = 1; i < n; i += 1) {
@@ -131,10 +155,10 @@ export const delayUpDbm = (dbm: Dbm): void => {
 
 /** Reset clock `c` to `0` while keeping relationships among all other clocks intact (preserves canonical form). */
 export const resetClockDbm = (dbm: Dbm, clockIdx: number): void => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
-  const cRow = clockIdx * n
+  const cRow = idx(n, clockIdx, 0)
   for (let j = 0; j < n; j += 1) {
     const jc = j * n + clockIdx
     const j0 = j * n
@@ -149,9 +173,10 @@ export const resetClockDbm = (dbm: Dbm, clockIdx: number): void => {
 
 /** Apply `M`-extrapolation (`c_max` normalization) so the zone graph is guaranteed finite. */
 export const extrapolateDbm = (dbm: Dbm, cMax: readonly number[]): void => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
+  for (const maximum of cMax) if (!Number.isFinite(maximum) || maximum < 0) throw new RangeError("Invalid DBM clock maximum")
   let changed = false
   for (let i = 0; i < n; i += 1) {
     const mi = cMax[i] ?? 0
@@ -178,8 +203,8 @@ export const extrapolateDbm = (dbm: Dbm, cMax: readonly number[]): void => {
 
 /** Return true when zone `a` is completely contained inside zone `b`. */
 export const isDbmIncluded = (a: Dbm, b: Dbm): boolean => {
-  if (a.size !== b.size) return false
-  const len = a.size * a.size
+  if (dimension(a) !== dimension(b)) return false
+  const len = a.values.length
   const av = a.values
   const as = a.strict
   const bv = b.values
@@ -192,7 +217,7 @@ export const isDbmIncluded = (a: Dbm, b: Dbm): boolean => {
 
 /** Compute deterministic canonical key for a normalized DBM zone. */
 export const dbmKey = (dbm: Dbm): string => {
-  const n = dbm.size
+  const n = dimension(dbm)
   const vals = dbm.values
   const str = dbm.strict
   const parts: string[] = []
@@ -210,7 +235,7 @@ export const dbmKey = (dbm: Dbm): string => {
 
 /** Return true when the DBM permits clock `clockIdx` to exceed `maxValue`. */
 export const canClockExceed = (dbm: Dbm, clockIdx: number, maxValue: number): boolean => {
-  const v = dbm.values[clockIdx * dbm.size]!
+  const v = dbm.values[idx(dimension(dbm), clockIdx, 0)]!
   if (!Number.isFinite(v)) return true
   return v > maxValue
 }

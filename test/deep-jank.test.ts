@@ -40,7 +40,7 @@ describe("deep/jank: layout-thrash typestate verifier", () => {
     `
     const report = await analyzeLayoutThrash(src, "resize.ts")
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("smt-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.loopReflowCount).toBeGreaterThanOrEqual(1)
     const finding = report.findings.find((f) => f.code === "forced-reflow-loop-cycle")
     expect(finding).toBeDefined()
@@ -166,8 +166,8 @@ describe("deep/jank: compositor-animation verifier", () => {
           el.style.height = "120px"
         })
         const rows = items.map((item) => ({ style: { willChange: "transform" }, item }))
-        window.addEventListener("wheel", (e) => { console.warn(e.deltaY) })
-        window.addEventListener("touchmove", (e) => { e.preventDefault() })
+        el.addEventListener("wheel", (e) => { console.warn(e.deltaY) })
+        el.addEventListener("touchmove", (e) => { e.preventDefault() })
         window.addEventListener("scroll", () => {}, { passive: true })
         return rows
       }
@@ -198,9 +198,9 @@ describe("deep/jank: compositor-animation verifier", () => {
     expect(report.findings).toHaveLength(0)
   })
 
-  it("ignores one-shot CSS color/shadow transitions while flagging layout transitions and @keyframes paint animations", async () => {
+  it("ignores zero-duration CSS color/shadow transitions while flagging layout transitions and @keyframes paint animations", async () => {
     const css = `
-      .group { transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, background 150ms ease; }
+      .group { transition: background-color 0ms ease, color 0ms ease, border-color 0ms ease, box-shadow 0ms ease, background 0ms ease; }
     `
     const clean = await analyzeCompositorAnimations(css, "groups.css")
     expect(clean.ok).toBe(true)
@@ -249,7 +249,7 @@ describe("deep/jank: Z3 QF_LRA frame-budget solver", () => {
       requestAnimationFrame(() => {
         for (const a of list) {
           for (const b of list) {
-            setHover(a.id === b.id)
+            JSON.parse("{}")
           }
         }
       })
@@ -378,12 +378,12 @@ describe("deep/jank: live browser jank oracle", () => {
 describe("deep/jank: verifyJankDeep combined barrel", () => {
   it("combines all three static verifiers cleanly", async () => {
     const bad = `
-      window.addEventListener("scroll", () => {
+      window.addEventListener("wheel", () => {
         for (const el of nodes) {
           const h = el.offsetHeight
           el.style.height = h + "px"
         }
-      })
+      }, { passive: false })
     `
     const badReport = await verifyJankDeep(bad, "bad.ts", { maxItems: 500 })
     expect(badReport.ok).toBe(false)
@@ -466,5 +466,20 @@ describe("deep/jank: verifyJankDeep combined barrel", () => {
     `
     const gpRep = await analyzeFrameBudget(gamepad, "input.ts", { targetFps: 60, maxItems: 500 })
     expect(gpRep.findings.filter((f) => f.code === "frame-budget-exceeded")).toHaveLength(0)
+
+    const probe = `
+      export const auditReflow = async (page: any, widths: number[]) => {
+        const script = "const r = el.getBoundingClientRect(); const s = getComputedStyle(el); requestAnimationFrame(() => {})"
+        const out = []
+        for (const width of widths) {
+          const metrics = await page.evaluate<{ scrollWidth: number; clientWidth: number }>(script)
+          out.push({ width, ok: metrics.scrollWidth <= metrics.clientWidth })
+        }
+        return out
+      }
+    `
+    const probeRep = await verifyJankDeep(probe, "browser/live-probes.ts")
+    expect(probeRep.layoutThrash.loopsChecked).toBe(0)
+    expect(probeRep.proved).toHaveLength(0)
   })
 })

@@ -34,9 +34,9 @@ describe("R1 ts-dafny soundness — all 15 exploit families fail closed", () => 
     ["E07b unbounded inc", `//@ ensures \\result > x\nexport function inc(x: number): number { return x + 1 }`],
     ["E08 NaN refl", `//@ ensures \\result == true\nexport function self(x: number): boolean { return x === x }`],
     ["E09 array alias mut", `//@ requires a.length > 0 && a[0] == 1\n//@ ensures \\result == 1\nexport function am(a: number[]): number { const b = a; b[0] = 99; return a[0]! }`],
-    ["E10 array alias push", `//@ ensures \\result == a.length\nexport function ap(a: number[]): number { const b = a; b.push(42); return a.length }`],
+    ["E10 array alias push", `//@ ensures \\result == old(a.length)\nexport function ap(a: number[]): number { const b = a; b.push(42); return a.length }`],
     ["E48 obj alias mut", `interface B { n: number }\n//@ requires x.n == 1\n//@ ensures \\result == 1\nexport function om(x: B): number { const y = x; y.n = 9; return x.n }`],
-    ["E11 dropped pop", `//@ requires a.length == 2\n//@ ensures \\result == a.length\nexport function pl(a: number[]): number { a.pop(); return a.length }`],
+    ["E11 dropped pop", `//@ requires a.length == 2\n//@ ensures \\result == old(a.length)\nexport function pl(a: number[]): number { a.pop(); return a.length }`],
     [
       "E12 dropped prop assign",
       `interface C { count: number }\n//@ requires b.count == 1\n//@ ensures \\result == 1\nexport function pa(b: C): number { b.count = 99; return b.count }`,
@@ -144,16 +144,23 @@ describe("R1 mutation checker", () => {
 
   it("does not report false survived warnings on equivalent boundary mutants (absVal, maxOf)", async () => {
     if (!HAS_BAYLEAF) return
-    const absCode = [
+    const unrestricted = [
       `//@ ensures \\result >= 0`,
       `//@ ensures \\result == x || \\result == -x`,
       `export function absVal(x: number): number { if (x < 0) return -x; return x }`,
     ].join("\n")
+    const negative = await verifyTsModuleWithBayleaf(unrestricted, { filePath: "abs-nan.ts", resolveImports: false })
+    expect(negative.status).toBe("sat")
+    expect(negative.findings[0]?.counterexample).toContain("NaN")
+    // The boundary mutation swaps +0 and -0. JS callers can distinguish
+    // those values, even though === and the magnitude conditions cannot.
+    const absCode = "//@ requires !Number.isNaN(x)\n//@ ensures x == 0 ==> Object.is(\\result,x)\n" + unrestricted
     const absMut = await checkContractMutations(absCode, { filePath: "abs.ts", resolveImports: false, timeoutMs: 15_000 })
     expect(absMut.originalVerified).toBe(true)
     expect(absMut.survived).toBe(0)
 
     const maxCode = [
+      `//@ ensures a == 0 && b == 0 ==> Object.is(\\result,a)`,
       `//@ requires a >= -1000000 && a <= 1000000 && b >= -1000000 && b <= 1000000`,
       `//@ ensures \\result >= a && \\result >= b`,
       `//@ ensures \\result == a || \\result == b`,
@@ -246,8 +253,8 @@ describe("R1 prove-cmd and parity fixes", () => {
     expect(emitted.dfySource).toContain("function pureHelper(")
     expect(emitted.dfySource).toContain("forall i: nat ::")
     expect(emitted.dfySource).toContain("var map_ :=")
-    expect(emitted.dfySource).toContain("datatype Pick_Obj_a")
-    expect(emitted.dfySource).toContain("datatype Omit_Obj_c")
+    expect(emitted.dfySource).toMatch(/datatype (spRecord_\d+) = \1\(a: int\)\s+type OnlyA = \1\b/)
+    expect(emitted.dfySource).toMatch(/datatype (spRecord_\d+) = \1\(a: int, b: string\)\s+type WithoutC = \1\b/)
     expect(emitted.dfySource).toContain("m.awayDays.value")
     expect(emitted.dfySource).not.toContain("$actors:")
     expect(dafnySafeName("opened")).toBe("opened_")

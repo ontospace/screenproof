@@ -15,7 +15,7 @@ export const REACT_CODE_TO_RULE: Readonly<Record<ReactFindingCode, string>> = {
   "sync-store-unstable-snapshot": "react/sync-external-store-stability",
   "sync-store-opaque-selector": "react/sync-external-store-stability",
   "missing-context-provider": "react/provider-key-composition",
-  "unstable-list-key": "react/provider-key-composition",
+  "unstable-list-key": "react/unstable-list-key",
   "dynamic-tree-boundary": "react/provider-key-composition",
 }
 

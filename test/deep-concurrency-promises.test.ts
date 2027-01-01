@@ -56,7 +56,8 @@ describe("deep/concurrency/promise-graph", () => {
       }
     `
     expect((await verifyPromiseGraph(buggy)).findings.some((f) => f.code === "premature-finally-loading")).toBe(true)
-    expect((await verifyPromiseGraph(fixed)).ok).toBe(true)
+    expect((await verifyPromiseGraph(fixed)).incomplete[0]?.code).toBe("deep/concurrency/stale-response-overwrite")
+    expect((await verifyPromiseGraph("const reqIdRef = useRef(0); const inFlightRef = useRef(0);" + fixed)).ok).toBe(true)
   })
 
   test("catches unhandled AbortError in catch and passes AbortError check", async () => {
@@ -83,8 +84,10 @@ describe("deep/concurrency/promise-graph", () => {
         }
       }
     `
-    expect((await verifyPromiseGraph(buggy)).findings.some((f) => f.code === "unhandled-abort-error")).toBe(true)
-    expect((await verifyPromiseGraph(fixed)).ok).toBe(true)
+    const aborts = (source: string) => source.replace("const ac = new AbortController()", "const ac = new AbortController(); ac.abort()")
+    expect((await verifyPromiseGraph(buggy)).findings.some((f) => f.code === "unhandled-abort-error")).toBe(false)
+    expect((await verifyPromiseGraph(aborts(buggy))).findings.some((f) => f.code === "unhandled-abort-error")).toBe(true)
+    expect((await verifyPromiseGraph(aborts(fixed))).ok).toBe(true)
   })
 
   test("catches AbortSignal not threaded directly and through helper", async () => {
@@ -123,7 +126,15 @@ describe("deep/concurrency/promise-graph", () => {
     `
     expect((await verifyPromiseGraph(directBuggy)).findings.some((f) => f.code === "abortsignal-not-threaded")).toBe(true)
     expect((await verifyPromiseGraph(helperBuggy)).findings.some((f) => f.code === "abortsignal-not-threaded")).toBe(true)
-    expect((await verifyPromiseGraph(fixed)).ok).toBe(true)
+    const threaded = await verifyPromiseGraph(fixed)
+    expect(threaded.findings.some((f) => f.code === "abortsignal-not-threaded")).toBe(false)
+    expect(threaded.findings.some((f) => f.code === "stale-response-overwrite")).toBe(true)
+    const ordered =
+      "const sequence = useRef(0);" +
+      fixed
+        .replace("const ac = new AbortController()", "const ac = new AbortController(); const id = ++sequence.current")
+        .replace("if (!ac.signal.aborted)", "if (id === sequence.current && !ac.signal.aborted)")
+    expect((await verifyPromiseGraph(ordered)).ok).toBe(true)
   })
 
   test("excludes non-state setters (setTimeout, setStringAsync, setItem, setAttribute, setHeader, map.set, Date.set*) while catching real state writes", async () => {
@@ -292,7 +303,9 @@ describe("deep/concurrency/index", () => {
       }
       const req = indexedDB.open("app", 1)
     `
-    const report = await verifyConcurrencyDeep(combinedBuggy, { fileName: "App.tsx", useSmt: true })
+    expect((await verifyConcurrencyDeep(combinedBuggy, { fileName: "App.tsx" })).incomplete.some((f) => f.code === "deep/concurrency/portal-synthetic-bubble")).toBe(true)
+    const localCallbacks = combinedBuggy.replace("onClick={save}", "onClick={() => console.log('save')}")
+    const report = await verifyConcurrencyDeep(localCallbacks, { fileName: "App.tsx", useSmt: true })
     expect(report.ok).toBe(false)
     expect(report.findings.some((f) => f.code === "query-prefix-key-mismatch")).toBe(true)
     expect(report.findings.some((f) => f.code === "portal-synthetic-bubble")).toBe(true)

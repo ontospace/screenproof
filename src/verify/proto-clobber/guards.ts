@@ -2,7 +2,7 @@
 
 import { unwrapExpr } from "../ast-utils"
 import type { VcCache } from "../cache"
-import { runZ3Smt2, type SmtRunResult } from "../smt"
+import type { SmtRunResult } from "../smt"
 
 export { lineOf } from "../ast-utils"
 export { isNumericExpr, isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerInit, isSafeIndexExpr } from "./safe-types"
@@ -475,7 +475,7 @@ export const extractBypassKeyFromModel = (model: string | undefined): string | u
   model?.match(/\(define-fun\s+k\s+\(\)\s+String\s+"((?:""|[^"])*)"\)/)?.[1]?.replaceAll('""', '"')
 const buildGuardZ3Opts = (opts: { readonly cache?: VcCache; readonly z3Path?: string; readonly smtTimeoutMs?: number }) => ({
   logic: "ALL",
-  ruleId: "core/proto-clobber/guard",
+  ruleId: "core/proto-clobber",
   ...(opts.smtTimeoutMs !== undefined ? { timeoutMs: opts.smtTimeoutMs } : {}),
   ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
   ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
@@ -485,12 +485,13 @@ export const solveGuardWithZ3 = async (
   excluded: ReadonlySet<string>,
   extraClauses: readonly string[],
   memo: Map<string, SmtRunResult>,
-  opts: { readonly cache?: VcCache; readonly z3Path?: string; readonly smtTimeoutMs?: number }
+  opts: import("./portable").ProtoClobberOptions
 ): Promise<SmtRunResult> => {
   const smt2 = buildGuardSmt2(excluded, extraClauses),
     hit = memo.get(smt2)
   if (hit !== undefined) return hit
-  const res = await runZ3Smt2(smt2, buildGuardZ3Opts(opts))
+  if (!opts.solve) throw new Error("Missing SMT provider for a queued object-flow obligation")
+  const res = await opts.solve(smt2, { ...buildGuardZ3Opts(opts), signal: opts.signal })
   memo.set(smt2, res)
   return res
 }

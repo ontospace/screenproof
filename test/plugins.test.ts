@@ -89,7 +89,7 @@ describe("first-party declarative plugin packs", () => {
         import { useState } from "react"
         export const Counter = () => {
           const [count, setCount] = useState(0)
-          return <button onClick={() => setCount(count + 1)}>{count}</button>
+          return <button onClick={() => { setCount(count + 1); setCount(count + 1) }}>{count}</button>
         }
       `,
       "styles.css": `.box { min-width: 800px; background: url("https://evil.example/exfil.png"); }`,

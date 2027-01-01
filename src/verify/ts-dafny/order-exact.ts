@@ -1,0 +1,137 @@
+// Route integral expressions through the cheap exactness lemma when interval
+// propagation predicts they fit a binary64 mantissa. Every such replacement
+// carries its own checked precondition. The estimates are never assumptions.
+import { mapOperands } from "./reference-call-ir"
+import { assignedIn } from "./utf16-integers"
+import type { IrExpr, IrFunction, IrStmt } from "./types"
+
+type Bounds = readonly [bigint, bigint]
+type Facts = ReadonlyMap<string, Bounds>
+const exactLimit = 1n << 53n
+const maxLength = exactLimit - 1n
+const large = 1n << 1024n
+const min = (a: bigint, b: bigint) => (a < b ? a : b)
+const max = (a: bigint, b: bigint) => (a > b ? a : b)
+const exact = (x: Bounds): boolean => x[0] >= -exactLimit && x[1] <= exactLimit
+const unknown: Bounds = [-large, large]
+
+const interval = (e: IrExpr, env: Facts): Bounds => {
+  if (e.kind === "var") return env.get(e.name) ?? unknown
+  if (e.kind === "int" && Number.isSafeInteger(e.value) && e.raw === undefined) return [BigInt(e.value), BigInt(e.value)]
+  if (e.kind === "len") return [0n, maxLength]
+  if (e.kind === "unop" && e.op === "-") {
+    const [lo, hi] = interval(e.expr, env)
+    return [-hi, -lo]
+  }
+  if (e.kind === "binop" && (e.op === "+" || e.op === "-")) {
+    const [a, b] = interval(e.left, env)
+    const [c, d] = interval(e.right, env)
+    return e.op === "+" ? [a + c, b + d] : [a - d, b - c]
+  }
+  if (e.kind === "call" && (e.name === "SpExactNumber" || e.name === "SpIntegralNumber") && e.args[0]) {
+    const range = interval(e.args[0], env)
+    if (exact(range)) return range
+  }
+  return unknown
+}
+
+const learn = (e: IrExpr, env: Map<string, Bounds>) => {
+  if (e.kind !== "binop") return
+  if (e.op === "&&") {
+    learn(e.left, env)
+    learn(e.right, env)
+    return
+  }
+  const less = (l: IrExpr, r: IrExpr, gap: bigint) => {
+    const a = interval(l, env),
+      b = interval(r, env)
+    if (l.kind === "var") env.set(l.name, [a[0], min(a[1], b[1] - gap)])
+    if (r.kind === "var") env.set(r.name, [max(b[0], a[0] + gap), b[1]])
+  }
+  if (e.op === "<=" || e.op === "<" || e.op === "==") less(e.left, e.right, e.op === "<" ? 1n : 0n)
+  if (e.op === ">=" || e.op === ">" || e.op === "==") less(e.right, e.left, e.op === ">" ? 1n : 0n)
+}
+
+const translate = (facts: Facts) => {
+  const seen = new Map<IrExpr, IrExpr>()
+  const map = (expr: IrExpr): IrExpr => {
+    const prior = seen.get(expr)
+    if (prior) return prior
+    const e = mapOperands(expr, map)
+    const out: IrExpr = e.kind === "call" && e.name === "SpIntegralNumber" && e.args[0] && exact(interval(e.args[0], facts)) ? { ...e, name: "SpExactNumber" } : e
+    seen.set(expr, out)
+    return out
+  }
+  return map
+}
+
+const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
+  const env = new Map(facts)
+  return list.map((s): IrStmt => {
+    const rewrite = translate(env)
+    switch (s.kind) {
+      case "ghost":
+      case "varDecl": {
+        const init = s.kind === "ghost" ? s.expr : s.init
+        if (!init) {
+          env.delete(s.name)
+          return s
+        }
+        const value = rewrite(init)
+        env.set(s.name, interval(value, env))
+        return s.kind === "ghost" ? { ...s, expr: value } : { ...s, init: value }
+      }
+      case "assign": {
+        const value = rewrite(s.value)
+        if (!s.mutatesReference && !s.index) env.set(s.target, interval(value, env))
+        else env.delete(s.target)
+        return { ...s, value }
+      }
+      case "havoc":
+        env.delete(s.target)
+        return s
+      case "block": {
+        const stmts = block(s.stmts, env)
+        for (const x of assignedIn(stmts)) env.delete(x)
+        return { ...s, stmts }
+      }
+      case "if": {
+        const cond = rewrite(s.cond)
+        const yes = new Map(env)
+        learn(cond, yes)
+        const thenBranch = block(s.thenBranch, yes)
+        const elseBranch = s.elseBranch && block(s.elseBranch, env)
+        for (const x of assignedIn([s])) env.delete(x)
+        return { ...s, cond, thenBranch, ...(elseBranch ? { elseBranch } : {}) }
+      }
+      case "while": {
+        for (const x of assignedIn([s])) env.delete(x)
+        const head = new Map(env)
+        for (const invariant of s.invariants) learn(invariant, head)
+        const map = translate(head)
+        const cond = map(s.cond)
+        const invariants = s.invariants.map(map)
+        const decreases = s.decreases.map(map)
+        learn(cond, head)
+        const body = block(s.body, head)
+        for (const x of assignedIn(body)) head.delete(x)
+        return { ...s, cond, body, invariants, decreases, ...(s.step ? { step: block(s.step, head) } : {}) }
+      }
+      case "assert":
+      case "expr":
+        return { ...s, expr: rewrite(s.expr) }
+      case "return":
+        return s.value ? { ...s, value: rewrite(s.value) } : s
+      case "break":
+      case "continue":
+        return s
+    }
+  })
+}
+
+export const specializeExact = (fn: IrFunction): IrFunction => {
+  const env = new Map<string, Bounds>()
+  for (const requirement of fn.requires) learn(requirement, env)
+  const map = translate(env)
+  return { ...fn, body: block(fn.body, env), ensures: fn.ensures.map(map), decreases: fn.decreases.map(map), ...(fn.bodyExpr ? { bodyExpr: map(fn.bodyExpr) } : {}) }
+}

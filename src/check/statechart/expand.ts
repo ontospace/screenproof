@@ -1,352 +1,176 @@
-// Hierarchical/parallel statechart product expansion with shallow/deep history and Tarjan SCC utility.
+// Reachability of hierarchical configurations, including parallel leaves and saved history.
+import { classifyGuard } from "./guards"
 import { isConfigurationCapExceeded } from "./rules"
-import type { ExpandedConfiguration, ExpandedEdge, ExpandedStatechart, StateNode, Statechart, StatechartFinding, StatechartOptions, Transition } from "./types"
+import { validateStatechartTopology, type StatechartTopology } from "./structure"
+import type { ExpandedConfiguration, ExpandedEdge, ExpandedStatechart, Statechart, StatechartFinding, StatechartOptions, Transition } from "./types"
+
+export { buildParentMap, computeTarjanSccs, reconstructFromParents } from "./graph"
 
 export const DEFAULT_MAX_CONFIGURATIONS = 2000
 
+type History = Readonly<Record<string, readonly string[]>>
+
 const dedupeSort = (values: readonly string[]): string[] => [...new Set(values)].sort()
 
-export const buildNodeMap = (nodes: readonly StateNode[]): Map<string, StateNode> => {
-  const map = new Map<string, StateNode>()
-  for (const node of nodes) map.set(node.id, node)
-  return map
-}
+const lineage = (topology: StatechartTopology, id: string): readonly string[] => [id, ...topology.ancestors(id)]
 
-export const buildChildrenMap = (nodes: readonly StateNode[]): Map<string, StateNode[]> => {
-  const map = new Map<string, StateNode[]>()
-  for (const node of nodes) {
-    if (node.parent === undefined) continue
-    const list = map.get(node.parent)
-    if (list !== undefined) list.push(node)
-    else map.set(node.parent, [node])
-  }
-  return map
-}
+const isWithin = (topology: StatechartTopology, id: string, ancestor: string): boolean => id === ancestor || topology.ancestors(id).includes(ancestor)
 
-export const ancestorsOf = (nodeMap: ReadonlyMap<string, StateNode>, nodeId: string, cache?: Map<string, string[]>): string[] => {
-  if (cache !== undefined) {
-    const cached = cache.get(nodeId)
-    if (cached !== undefined) return cached
+/** Enter from the indicated ancestor to the target, filling all orthogonal regions along the way. */
+const enter = (topology: StatechartTopology, ancestor: string, target: string, history: History, useHistory: boolean): string[] => {
+  const path = new Map<string, string>()
+  let id = target
+  while (id !== ancestor) {
+    const parent = topology.nodes.get(id)!.parent!
+    path.set(parent, id)
+    id = parent
   }
-  const out: string[] = []
-  const seen = new Set<string>([nodeId])
-  let cursor = nodeMap.get(nodeId)?.parent
-  while (cursor !== undefined && !seen.has(cursor)) {
-    seen.add(cursor)
-    out.push(cursor)
-    cursor = nodeMap.get(cursor)?.parent
-  }
-  cache?.set(nodeId, out)
-  return out
-}
-
-export const buildTransitionsByFrom = (transitions: readonly Transition[]): Map<string, Transition[]> => {
-  const map = new Map<string, Transition[]>()
-  for (const tx of transitions) {
-    const list = map.get(tx.from)
-    if (list !== undefined) list.push(tx)
-    else map.set(tx.from, [tx])
-  }
-  return map
-}
-
-export const buildParentMap = (initialKey: string | undefined, adj: ReadonlyMap<string, readonly string[]>): Map<string, string | undefined> => {
-  const parents = new Map<string, string | undefined>()
-  if (initialKey === undefined) return parents
-  parents.set(initialKey, undefined)
-  const queue: string[] = [initialKey]
-  let head = 0
-  while (head < queue.length) {
-    const cur = queue[head]
-    head += 1
-    if (cur === undefined) break
-    for (const next of adj.get(cur) ?? []) {
-      if (!parents.has(next)) {
-        parents.set(next, cur)
-        queue.push(next)
-      }
-    }
-  }
-  return parents
-}
-
-export const reconstructFromParents = (parents: ReadonlyMap<string, string | undefined>, targetKey: string, prefix?: readonly string[]): string[] => {
-  const tail: string[] = []
-  let cur: string | undefined = targetKey
-  while (cur !== undefined) {
-    tail.push(cur)
-    cur = parents.get(cur)
-  }
-  tail.reverse()
-  if (prefix !== undefined && prefix.length > 0) {
-    return [...prefix.slice(0, -1), ...tail]
-  }
-  return tail
-}
-
-const regionIdsFor = (node: StateNode, childrenMap: ReadonlyMap<string, StateNode[]>, nodeMap: ReadonlyMap<string, StateNode>): string[] => {
-  if (node.regions !== undefined && node.regions.length > 0) {
-    return node.regions.filter((id) => nodeMap.has(id))
-  }
-  return (childrenMap.get(node.id) ?? []).map((child) => child.id)
-}
-
-const expandEntry = (
-  nodeId: string,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  childrenMap: ReadonlyMap<string, StateNode[]>,
-  history: Readonly<Record<string, readonly string[]>>,
-  findings: StatechartFinding[] | undefined,
-  visiting: Set<string>,
-  useHistory: boolean
-): string[] => {
-  if (visiting.has(nodeId)) {
-    findings?.push({
-      severity: "error",
-      code: "initial-cycle",
-      nodeId,
-      message: `Initial child cycle detected at state "${nodeId}".`,
-    })
-    return []
-  }
-  const node = nodeMap.get(nodeId)
-  if (node === undefined) return []
-  visiting.add(nodeId)
-
-  let leaves: string[] = []
-  if (node.kind === "atomic") {
-    leaves = [node.id]
-  } else if (useHistory && node.history !== undefined && history[node.id] !== undefined) {
-    const remembered = history[node.id] ?? []
-    for (const target of remembered) {
-      if (node.history === "deep" && nodeMap.get(target)?.kind === "atomic") {
-        leaves.push(target)
-      } else {
-        leaves.push(...expandEntry(target, nodeMap, childrenMap, history, findings, visiting, node.history === "deep"))
-      }
-    }
-  } else if (node.kind === "parallel") {
-    const regions = regionIdsFor(node, childrenMap, nodeMap)
-    if (regions.length === 0) {
-      findings?.push({
-        severity: "error",
-        code: "empty-parallel-region",
-        nodeId: node.id,
-        message: `Parallel state "${node.id}" has no valid regions.`,
-      })
-      leaves = [node.id]
+  const leaves: string[] = []
+  const pending = [{ id: ancestor, restore: useHistory }]
+  while (pending.length > 0) {
+    const { id: next, restore } = pending.pop()!
+    const node = topology.nodes.get(next)!
+    const selected = path.get(next)
+    const remembered = restore && selected === undefined && Object.hasOwn(history, next) ? history[next] : undefined
+    if (node.kind === "atomic") {
+      leaves.push(next)
+    } else if (remembered !== undefined && node.history === "deep") {
+      leaves.push(...remembered)
+    } else if (remembered !== undefined && node.history === "shallow") {
+      for (const child of remembered) pending.push({ id: child, restore: false })
+    } else if (node.kind === "parallel") {
+      for (const child of topology.children.get(next) ?? []) pending.push({ id: child, restore })
     } else {
-      for (const regionId of regions) {
-        leaves.push(...expandEntry(regionId, nodeMap, childrenMap, history, findings, visiting, useHistory))
-      }
+      pending.push({ id: selected ?? node.initialChild!, restore })
     }
-  } else if (node.initialChild !== undefined) {
-    if (!nodeMap.has(node.initialChild)) {
-      findings?.push({
-        severity: "error",
-        code: "invalid-initial",
-        nodeId: node.id,
-        message: `State "${node.id}" declares unknown initialChild "${node.initialChild}".`,
-      })
-      leaves = [node.id]
-    } else {
-      leaves = expandEntry(node.initialChild, nodeMap, childrenMap, history, findings, visiting, useHistory)
-    }
-  } else {
-    leaves = [node.id]
   }
-
-  visiting.delete(nodeId)
-  return dedupeSort(leaves)
+  return leaves
 }
 
-const activeNodesFromLeaves = (leaves: readonly string[], nodeMap: ReadonlyMap<string, StateNode>, ancCache?: Map<string, string[]>): string[] => {
-  const all = new Set<string>()
+const makeConfig = (activeLeaves: readonly string[], history: History, topology: StatechartTopology): ExpandedConfiguration => {
+  const leaves = dedupeSort(activeLeaves)
+  const active = new Set<string>()
   for (const leaf of leaves) {
-    all.add(leaf)
-    for (const anc of ancestorsOf(nodeMap, leaf, ancCache)) all.add(anc)
+    for (const id of lineage(topology, leaf)) active.add(id)
   }
-  return [...all].sort()
-}
-
-const tagsFromActiveNodes = (activeNodes: readonly string[], nodeMap: ReadonlyMap<string, StateNode>): string[] => {
-  const tags = new Set<string>()
+  const activeNodes = [...active].sort()
+  const tags = new Set<string>(activeNodes)
   for (const id of activeNodes) {
-    tags.add(id)
-    const node = nodeMap.get(id)
-    if (node?.tags !== undefined) {
-      for (const tag of node.tags) tags.add(tag)
-    }
+    for (const tag of topology.nodes.get(id)?.tags ?? []) tags.add(tag)
   }
-  return [...tags].sort()
-}
-
-const buildConfigKey = (activeLeaves: readonly string[], history: Readonly<Record<string, readonly string[]>>): string => {
-  const hKeys = Object.keys(history).sort()
-  if (hKeys.length === 0) return activeLeaves.join("|")
-  const hParts = hKeys.map((k) => `${k}=[${(history[k] ?? []).join(",")}]`)
-  return `${activeLeaves.join("|")}::${hParts.join(";")}`
-}
-
-const makeConfig = (
-  activeLeaves: readonly string[],
-  history: Readonly<Record<string, readonly string[]>>,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  ancCache?: Map<string, string[]>
-): ExpandedConfiguration => {
-  const sortedLeaves = dedupeSort(activeLeaves)
-  const activeNodes = activeNodesFromLeaves(sortedLeaves, nodeMap, ancCache)
-  const tags = tagsFromActiveNodes(activeNodes, nodeMap)
-  const isTerminal = sortedLeaves.length > 0 && sortedLeaves.every((id) => nodeMap.get(id)?.isTerminal === true)
-  const isRecoveryTarget = activeNodes.some((id) => nodeMap.get(id)?.isRecoveryTarget === true)
+  const historyEntries = Object.keys(history)
+    .sort()
+    .map((id) => [id, history[id]])
+  const first = leaves[0]
+  const key = leaves.length === 1 && first !== undefined && !first.startsWith("#") && historyEntries.length === 0 ? first : `#${JSON.stringify([leaves, historyEntries])}`
   return {
-    key: buildConfigKey(sortedLeaves, history),
-    activeLeaves: sortedLeaves,
+    key,
+    activeLeaves: leaves,
     activeNodes,
     history,
-    tags,
-    isTerminal,
-    isRecoveryTarget,
+    tags: [...tags].sort(),
+    isTerminal: leaves.every((id) => topology.nodes.get(id)?.isTerminal === true),
+    isRecoveryTarget: activeNodes.some((id) => topology.nodes.get(id)?.isRecoveryTarget === true),
   }
 }
 
-const isDescendantOrSelf = (candidate: string, ancestorId: string, nodeMap: ReadonlyMap<string, StateNode>, ancCache?: Map<string, string[]>): boolean =>
-  candidate === ancestorId || ancestorsOf(nodeMap, candidate, ancCache).includes(ancestorId)
-
-const updateHistoryOnExit = (
-  prevLeaves: readonly string[],
-  prevNodes: readonly string[],
-  nextNodes: ReadonlySet<string>,
-  prevHistory: Readonly<Record<string, readonly string[]>>,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  ancCache?: Map<string, string[]>
-): Record<string, readonly string[]> => {
-  const nextHistory: Record<string, readonly string[]> = { ...prevHistory }
-  for (const id of prevNodes) {
-    const node = nodeMap.get(id)
-    if (node?.history === undefined) continue
-    if (nextNodes.has(id)) continue
-    if (node.history === "deep") {
-      const deepLeaves = prevLeaves.filter((leaf) => isDescendantOrSelf(leaf, id, nodeMap, ancCache))
-      if (deepLeaves.length > 0) nextHistory[id] = dedupeSort(deepLeaves)
-    } else {
-      const directChildren = prevNodes.filter((n) => nodeMap.get(n)?.parent === id)
-      if (directChildren.length > 0) nextHistory[id] = dedupeSort(directChildren)
-    }
+const rememberHistory = (configuration: ExpandedConfiguration, exited: ReadonlySet<string>, topology: StatechartTopology): History => {
+  const next = new Map(Object.entries(configuration.history))
+  for (const id of exited) {
+    const mode = topology.nodes.get(id)?.history
+    if (mode === undefined) continue
+    const remembered =
+      mode === "deep"
+        ? configuration.activeLeaves.filter((leaf) => isWithin(topology, leaf, id))
+        : configuration.activeNodes.filter((node) => topology.nodes.get(node)?.parent === id)
+    next.set(id, remembered)
   }
-  return nextHistory
+  return Object.fromEntries(next)
 }
 
-const branchUnder = (nodeId: string, ancestorId: string, nodeMap: ReadonlyMap<string, StateNode>, ancCache: Map<string, string[]>): string | undefined => {
-  if (nodeMap.get(nodeId)?.parent === ancestorId) return nodeId
-  const ancs = ancestorsOf(nodeMap, nodeId, ancCache)
-  for (let i = 0; i < ancs.length; i += 1) {
-    const id = ancs[i]!
-    if (nodeMap.get(id)?.parent === ancestorId) return id
-  }
-  return undefined
+const applyTransition = (config: ExpandedConfiguration, tx: Transition, topology: StatechartTopology): ExpandedConfiguration => {
+  const targetLineage = lineage(topology, tx.to)
+  const targetAncestors = new Set(targetLineage)
+  const scope = lineage(topology, tx.from).find((id) => targetAncestors.has(id))
+  const exitScope = tx.to === scope || (tx.from === scope && tx.kind === "external")
+  const exited = new Set(config.activeNodes.filter((id) => scope === undefined || (isWithin(topology, id, scope) && (id !== scope || exitScope))))
+  const history = rememberHistory(config, exited, topology)
+  const kept = config.activeLeaves.filter((leaf) => !exited.has(leaf))
+  const entered = enter(topology, scope ?? targetLineage.at(-1)!, tx.to, history, true)
+  return makeConfig([...kept, ...entered], history, topology)
 }
 
-const applyTransition = (
-  config: ExpandedConfiguration,
-  tx: Transition,
-  nodeMap: ReadonlyMap<string, StateNode>,
-  childrenMap: ReadonlyMap<string, StateNode[]>,
-  ancCache: Map<string, string[]>
-): ExpandedConfiguration | undefined => {
-  if (!nodeMap.has(tx.to)) return undefined
-
-  const fromAncs = [tx.from, ...ancestorsOf(nodeMap, tx.from, ancCache)]
-  const toAncSet = new Set([tx.to, ...ancestorsOf(nodeMap, tx.to, ancCache)])
-  const lca = fromAncs.find((anc) => toAncSet.has(anc))
-
-  let entryHistory: Readonly<Record<string, readonly string[]>> = config.history
-  if (tx.from === tx.to && nodeMap.get(tx.from)?.history !== undefined) {
-    entryHistory = updateHistoryOnExit(config.activeLeaves, config.activeNodes, new Set(), config.history, nodeMap, ancCache)
-  }
-  const enteredLeaves = expandEntry(tx.to, nodeMap, childrenMap, entryHistory, undefined, new Set<string>(), true)
-  if (enteredLeaves.length === 0) return undefined
-
-  let nextLeaves: string[]
-  if (lca !== undefined) {
-    const lcaNode = nodeMap.get(lca)
-    if (lcaNode?.kind === "parallel") {
-      const fromBranch = branchUnder(tx.from, lca, nodeMap, ancCache)
-      const toBranch = branchUnder(tx.to, lca, nodeMap, ancCache)
-      if (fromBranch !== undefined && fromBranch === toBranch) {
-        // Same parallel region branch: replace leaves inside that branch and preserve sibling regions.
-        const kept = config.activeLeaves.filter((leaf) => !isDescendantOrSelf(leaf, fromBranch, nodeMap, ancCache))
-        nextLeaves = dedupeSort([...kept, ...enteredLeaves])
-      } else {
-        // Cross-region or parent->child transition inside a parallel state: preserve sibling regions cleanly.
-        const regions = regionIdsFor(lcaNode, childrenMap, nodeMap)
-        const reentered: string[] = []
-        for (const r of regions) {
-          if (r === toBranch) reentered.push(...enteredLeaves)
-          else reentered.push(...expandEntry(r, nodeMap, childrenMap, entryHistory, undefined, new Set<string>(), true))
-        }
-        const kept = config.activeLeaves.filter((leaf) => !isDescendantOrSelf(leaf, lca, nodeMap, ancCache))
-        nextLeaves = dedupeSort([...kept, ...reentered])
-      }
-    } else {
-      // Compound/root LCCA: exit all active descendants of LCCA (prevents dual-active exclusive siblings) and preserve sibling parallel regions.
-      const kept = config.activeLeaves.filter((leaf) => !isDescendantOrSelf(leaf, lca, nodeMap, ancCache))
-      nextLeaves = dedupeSort([...kept, ...enteredLeaves])
-    }
-  } else {
-    nextLeaves = enteredLeaves
-  }
-
-  const nextNodes = new Set(activeNodesFromLeaves(nextLeaves, nodeMap, ancCache))
-  const nextHistory = updateHistoryOnExit(config.activeLeaves, config.activeNodes, nextNodes, entryHistory, nodeMap, ancCache)
-  return makeConfig(nextLeaves, nextHistory, nodeMap, ancCache)
-}
-
-/** Expand a hierarchical/parallel statechart into reachable configurations with shallow/deep history. */
-export const expandStatechart = (chart: Statechart, options?: StatechartOptions, findings?: StatechartFinding[]): ExpandedStatechart => {
+/**
+ * Expand one declared transition at a time. Transitions from active leaves and ancestors
+ * are alternatives for the same event. An opaque guard represents a possible transition.
+ */
+export const expandStatechart = (chart: Statechart, options?: StatechartOptions, findings: StatechartFinding[] = []): ExpandedStatechart => {
   const maxConfigurations = options?.maxConfigurations ?? DEFAULT_MAX_CONFIGURATIONS
-  const nodeMap = buildNodeMap(chart.nodes)
-  const childrenMap = buildChildrenMap(chart.nodes)
-  const txByFrom = buildTransitionsByFrom(chart.transitions)
-  const ancCache = new Map<string, string[]>()
-  const configs: ExpandedConfiguration[] = []
-  const configMap = new Map<string, ExpandedConfiguration>()
+  const configurations: ExpandedConfiguration[] = []
   const edges: ExpandedEdge[] = []
   const usedActions = new Set<string>()
+  const frontier = new Set<string>()
   let guardAbstracted = false
-  let inconclusive = false
-
-  if (!nodeMap.has(chart.initial)) {
-    return { configurations: [], edges: [], usedActions: [], guardAbstracted: false, inconclusive: false, maxConfigurations }
+  const summarize = (inconclusive: boolean, initialKey?: string): ExpandedStatechart => ({
+    ...(initialKey !== undefined ? { initialKey } : {}),
+    configurations,
+    edges,
+    ...(frontier.size ? { frontier: [...frontier] } : {}),
+    usedActions: [...usedActions].sort(),
+    guardAbstracted,
+    inconclusive,
+    maxConfigurations,
+  })
+  if (!Number.isSafeInteger(maxConfigurations) || maxConfigurations < 0) {
+    findings.push({
+      severity: "inconclusive",
+      code: "invalid-bound",
+      nodeId: chart.id,
+      message: "maxConfigurations must be a nonnegative safe integer.",
+    })
+    return summarize(true)
+  }
+  const cap = (initialKey?: string): ExpandedStatechart => {
+    findings.push({
+      severity: "inconclusive",
+      code: "configuration-cap-exceeded",
+      nodeId: chart.id,
+      message: `Product expansion stopped at maxConfigurations=${maxConfigurations}; result is inconclusive.`,
+    })
+    return summarize(true, initialKey)
   }
 
-  const initLeaves = expandEntry(chart.initial, nodeMap, childrenMap, {}, findings, new Set<string>(), false)
-  if (initLeaves.length === 0) {
-    return { configurations: [], edges: [], usedActions: [], guardAbstracted: false, inconclusive: false, maxConfigurations }
+  const topology = validateStatechartTopology(chart, findings)
+  if (topology === undefined) return summarize(true)
+  if (maxConfigurations === 0) return cap()
+
+  const outgoing = new Map<string, { readonly tx: Transition; readonly opaque: boolean }[]>()
+  for (const tx of chart.transitions) {
+    const guard = classifyGuard(tx.guard)
+    if (guard === "never") continue
+    const list = outgoing.get(tx.from) ?? []
+    list.push({ tx, opaque: guard === "opaque" })
+    outgoing.set(tx.from, list)
   }
 
-  const initConfig = makeConfig(initLeaves, {}, nodeMap, ancCache)
-  configs.push(initConfig)
-  configMap.set(initConfig.key, initConfig)
-  const queue: ExpandedConfiguration[] = [initConfig]
-  let head = 0
-
-  while (head < queue.length) {
-    const current = queue[head]
-    head += 1
-    if (current === undefined) break
-
-    for (const activeId of current.activeNodes) {
-      const outgoing = txByFrom.get(activeId)
-      if (outgoing === undefined) continue
-      for (const tx of outgoing) {
-        const isGuarded = tx.guard !== undefined && tx.guard.length > 0
-        if (isGuarded) guardAbstracted = true
-
-        const next = applyTransition(current, tx, nodeMap, childrenMap, ancCache)
-        if (next === undefined) continue
+  const initial = makeConfig(enter(topology, lineage(topology, chart.initial).at(-1)!, chart.initial, {}, false), {}, topology)
+  configurations.push(initial)
+  const seen = new Set([initial.key])
+  for (let head = 0; head < configurations.length; head += 1) {
+    const current = configurations[head]!
+    for (const id of current.activeNodes) {
+      for (const { tx, opaque } of outgoing.get(id) ?? []) {
+        guardAbstracted ||= opaque
+        const next = applyTransition(current, tx, topology)
+        if (!seen.has(next.key)) {
+          if (isConfigurationCapExceeded(configurations.length, maxConfigurations)) {
+            frontier.add(current.key)
+            continue
+          }
+          seen.add(next.key)
+          configurations.push(next)
+        }
         if (tx.actionKey !== undefined) usedActions.add(tx.actionKey)
-
         edges.push({
           fromKey: current.key,
           toKey: next.key,
@@ -354,110 +178,11 @@ export const expandStatechart = (chart: Statechart, options?: StatechartOptions,
           event: tx.event,
           kind: tx.kind,
           ...(tx.actionKey !== undefined ? { actionKey: tx.actionKey } : {}),
-          guardAbstracted: isGuarded,
+          guardAbstracted: opaque,
           ...(tx.guard !== undefined ? { guard: tx.guard } : {}),
         })
-
-        if (!configMap.has(next.key)) {
-          if (isConfigurationCapExceeded(configs.length, maxConfigurations)) {
-            inconclusive = true
-            findings?.push({
-              severity: "inconclusive",
-              code: "configuration-cap-exceeded",
-              nodeId: chart.id,
-              message: `Product expansion stopped at maxConfigurations=${maxConfigurations}; result is inconclusive.`,
-            })
-            return {
-              initialKey: initConfig.key,
-              configurations: configs,
-              edges,
-              usedActions: [...usedActions].sort(),
-              guardAbstracted,
-              inconclusive,
-              maxConfigurations,
-            }
-          }
-          configMap.set(next.key, next)
-          configs.push(next)
-          queue.push(next)
-        }
       }
     }
   }
-
-  return {
-    initialKey: initConfig.key,
-    configurations: configs,
-    edges,
-    usedActions: [...usedActions].sort(),
-    guardAbstracted,
-    inconclusive,
-    maxConfigurations,
-  }
-}
-
-/** Iterative-safe Tarjan strongly connected components over an arbitrary directed graph. */
-export const computeTarjanSccs = (nodes: readonly string[], adj: ReadonlyMap<string, readonly string[]>): string[][] => {
-  let nextIndex = 0
-  const index = new Map<string, number>()
-  const lowlink = new Map<string, number>()
-  const onStack = new Set<string>()
-  const stack: string[] = []
-  const sccs: string[][] = []
-
-  const visit = (start: string): void => {
-    const frames: { node: string; neighborIdx: number }[] = [{ node: start, neighborIdx: 0 }]
-    index.set(start, nextIndex)
-    lowlink.set(start, nextIndex)
-    nextIndex += 1
-    stack.push(start)
-    onStack.add(start)
-
-    while (frames.length > 0) {
-      const frame = frames[frames.length - 1]
-      if (frame === undefined) break
-      const neighbors = adj.get(frame.node) ?? []
-      if (frame.neighborIdx < neighbors.length) {
-        const next = neighbors[frame.neighborIdx]
-        frame.neighborIdx += 1
-        if (next === undefined) continue
-        if (!index.has(next)) {
-          index.set(next, nextIndex)
-          lowlink.set(next, nextIndex)
-          nextIndex += 1
-          stack.push(next)
-          onStack.add(next)
-          frames.push({ node: next, neighborIdx: 0 })
-        } else if (onStack.has(next)) {
-          const curLow = lowlink.get(frame.node) ?? 0
-          const nextIdx = index.get(next) ?? 0
-          if (nextIdx < curLow) lowlink.set(frame.node, nextIdx)
-        }
-      } else {
-        frames.pop()
-        const parent = frames.length > 0 ? frames[frames.length - 1] : undefined
-        if (parent !== undefined) {
-          const parentLow = lowlink.get(parent.node) ?? 0
-          const curLow = lowlink.get(frame.node) ?? 0
-          if (curLow < parentLow) lowlink.set(parent.node, curLow)
-        }
-        if ((lowlink.get(frame.node) ?? -1) === (index.get(frame.node) ?? -2)) {
-          const scc: string[] = []
-          while (true) {
-            const popped = stack.pop()
-            if (popped === undefined) break
-            onStack.delete(popped)
-            scc.push(popped)
-            if (popped === frame.node) break
-          }
-          sccs.push(scc)
-        }
-      }
-    }
-  }
-
-  for (const node of nodes) {
-    if (!index.has(node)) visit(node)
-  }
-  return sccs
+  return frontier.size > 0 ? cap(initial.key) : summarize(false, initial.key)
 }

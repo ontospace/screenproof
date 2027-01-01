@@ -1,7 +1,11 @@
 // Shared types, constants, AST helpers, and transaction-escape checks for Prisma obligation extraction.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import { lowerBodyToCfg, type CfgLowering } from "../../verify/symbolic-cfg"
+import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { isSerializableOptsExpr } from "../db/toctou-extract"
+import { accessOf, constInitializer, stableAccess } from "../db/source-identity"
+import type { RacePlan } from "./race-terms"
+import { lowerProjectionFlow, type ProjectionPath } from "./projection-flow"
+import type { TenantModel } from "./tenant-model"
 import { lookupPrismaModel, type PrismaModelSchema, type PrismaSchemaInfo } from "./schema"
 
 export type PrismaRuleId = "prisma/tx-client-escape" | "prisma/tenant-scope-missing" | "prisma/find-then-create-race" | "prisma/sensitive-field-leak"
@@ -10,7 +14,32 @@ export type TenantScopeMode = "UnscopedTenant" | "TenantScopedField" | "Composit
 export type CreateConcurrencyMode = "UnguardedFindThenCreate" | "AtomicUpsert" | "SerializableTransaction" | "UniqueConstraintRetry"
 export type FieldProjectionMode = "FullModelReturn" | "SelectExcludesSensitive" | "OmitExcludesSensitive" | "MappedSafeReturn"
 export type ProjectionKind = "select" | "omit" | "destructure" | "full"
+export type TxIsolationLevel = "none" | "default" | "ReadUncommitted" | "ReadCommitted" | "RepeatableRead" | "Serializable" | "Snapshot"
+export type CatchRecoveryAction = "none" | "rethrow" | "return" | "retry-read" | "continue"
 
+export interface PrismaCatchIr {
+  readonly present: boolean
+  readonly catchParam?: string
+  readonly checksCodeEq: boolean
+  readonly comparedCode?: string
+  readonly recoveryAction: CatchRecoveryAction
+  readonly fallsThroughToRethrow: boolean
+}
+export interface PrismaRaceIr {
+  readonly model: string
+  readonly findMethod: string
+  readonly findVar?: string
+  readonly findWhereKeys: readonly string[]
+  readonly createDataKeys: readonly string[]
+  readonly isUpsert: boolean
+  readonly inTransaction: boolean
+  readonly txIsolation: TxIsolationLevel
+  readonly findUsesTxClient: boolean
+  readonly createUsesTxClient: boolean
+  readonly guardChecksAbsent: boolean
+  readonly catchInfo: PrismaCatchIr
+  readonly plan?: RacePlan
+}
 export interface PrismaObligation {
   readonly ruleId: PrismaRuleId
   readonly file: string
@@ -22,9 +51,15 @@ export interface PrismaObligation {
   readonly counterexample?: string
   readonly tenantScopeMode?: TenantScopeMode
   readonly createMode?: CreateConcurrencyMode
+  readonly raceIr?: PrismaRaceIr
   readonly projectionMode?: FieldProjectionMode
   readonly sensitiveCount?: number
-  readonly cfg?: CfgLowering
+  readonly paths?: readonly ProjectionPath[]
+  readonly projectionSite?: string
+  readonly txClient?: string
+  readonly txTarget?: string
+  readonly tenantModel?: TenantModel
+  readonly incomplete?: string
   readonly whereKeys?: readonly string[]
   readonly tenantFields?: readonly string[]
   readonly compositeKeys?: readonly string[]
@@ -46,19 +81,17 @@ export type ExtractCtx = {
   readonly file: string
   readonly schema: PrismaSchemaInfo | undefined
   readonly obs: PrismaObligation[]
+  readonly prog?: DataflowProgram
 }
-export type PrismaCall = { readonly node: CallNode; readonly clientText: string; readonly model: string; readonly method: string }
+export type PrismaCall = { readonly node: CallNode; readonly receiver: TsExpression; readonly clientText: string; readonly model: string; readonly method: string }
 export type ModelCall = { readonly call: PrismaCall; readonly model: PrismaModelSchema }
 export type FindBinding = { readonly varName: string; readonly call: PrismaCall; readonly pos: number }
 type TxInfo = { readonly call: CallNode; readonly outerText: string; readonly cb: FnNode; readonly cbParam: string }
-type TxScanState = { usedTx: boolean; escaped: number }
 
 export const PRISMA_CUE_RE =
   /["'](?:@prisma\/client|prisma)(?:\/[^"']*)?["']|\bPrismaClient\b|\.\$transaction\s*\(|\b(?:prisma|db)\.[a-z]\w*\.(?:findUnique|findFirst|findMany|create|update|upsert|delete)/
 const PRISMA_MODEL_METHOD_RE = /^(?:find(?:Unique|First)(?:OrThrow)?|findMany|create(?:Many(?:AndReturn)?)?|update(?:Many)?|upsert|delete(?:Many)?|count|aggregate|groupBy)$/
-const PRISMA_RAW_METHOD_RE = /^\$(?:executeRaw|queryRaw)(?:Unsafe)?$/
 const TX_METHOD_RE = /^\$transaction$/
-const KNOWN_OUTER_CLIENTS = new Set(["prisma", "db", "this.prisma", "this.db"])
 const IGNORE_COMMENT_RE = /\bscreenproof-ignore\b/i
 
 export const isFn = (ts: TsModule, n: TsNode): n is FnNode => ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
@@ -88,18 +121,14 @@ export const objPropExpr = (ts: TsModule, obj: ObjNode, key: string): TsExpressi
 export const hasSpreadProp = (ts: TsModule, obj: ObjNode): boolean => obj.properties.some((p) => ts.isSpreadAssignment(p))
 export const isKeywordKind = (expr: TsExpression | undefined, kind: import("typescript").SyntaxKind): boolean => expr !== undefined && expr.kind === kind
 
-const lineCommentText = (line: string): string => {
-  const slash = line.indexOf("//")
-  if (slash !== -1) return line.slice(slash)
-  const block = line.indexOf("/*")
-  return block !== -1 ? line.slice(block) : ""
-}
-const commentAtLine = (ctx: ExtractCtx, lineNum: number): string => lineCommentText(ctx.lines[lineNum - 1] ?? "")
-const leadingComments = (ctx: ExtractCtx, node: TsNode): string =>
-  (ctx.ts.getLeadingCommentRanges(ctx.sf.text, node.getFullStart()) ?? []).map((r) => ctx.sf.text.slice(r.pos, r.end)).join("\n")
 export const hasIgnoreComment = (ctx: ExtractCtx, node: TsNode): boolean => {
-  const line = lineOf(ctx.sf, node)
-  return IGNORE_COMMENT_RE.test(`${commentAtLine(ctx, line)}\n${commentAtLine(ctx, line - 1)}\n${leadingComments(ctx, node)}`)
+  const { ts, sf } = ctx
+  for (let cur: TsNode | undefined = node; cur !== undefined && !ts.isSourceFile(cur); cur = cur.parent) {
+    const ranges = [...(ts.getLeadingCommentRanges(sf.text, cur.getFullStart()) ?? []), ...(ts.getTrailingCommentRanges(sf.text, cur.getEnd()) ?? [])]
+    if (ranges.some((range) => IGNORE_COMMENT_RE.test(sf.text.slice(range.pos, range.end)))) return true
+    if (ts.isStatement(cur)) return false
+  }
+  return false
 }
 export const eitherIgnored = (ctx: ExtractCtx, a: TsNode, b: TsNode): boolean => hasIgnoreComment(ctx, a) || hasIgnoreComment(ctx, b)
 export const findAncestor = (node: TsNode, pred: (n: TsNode) => boolean): TsNode | undefined => {
@@ -124,22 +153,29 @@ const asPropAccess = (ts: TsModule, expr: TsExpression, re: RegExp): PropAccess 
   const inner = unwrapExpr(ts, expr)
   return ts.isPropertyAccessExpression(inner) && re.test(inner.name.text) ? inner : undefined
 }
-const buildModelCall = (ctx: ExtractCtx, node: CallNode, expr: PropAccess): PrismaCall | undefined => {
-  const base = unwrapExpr(ctx.ts, expr.expression)
-  if (!ctx.ts.isPropertyAccessExpression(base)) return undefined
-  return base.name.text.startsWith("$") ? undefined : { node, clientText: normText(ctx, base.expression), model: base.name.text, method: expr.name.text }
-}
 export const parsePrismaCall = (ctx: ExtractCtx, node: TsNode): PrismaCall | undefined => {
   if (!ctx.ts.isCallExpression(node)) return undefined
-  const expr = asPropAccess(ctx.ts, node.expression, PRISMA_MODEL_METHOD_RE)
-  return expr === undefined ? undefined : buildModelCall(ctx, node, expr)
+  if (ctx.prog === undefined) {
+    const expr = asPropAccess(ctx.ts, node.expression, PRISMA_MODEL_METHOD_RE)
+    const delegate = expr !== undefined ? unwrapExpr(ctx.ts, expr.expression) : undefined
+    return expr !== undefined && delegate !== undefined && ctx.ts.isPropertyAccessExpression(delegate) && !delegate.name.text.startsWith("$")
+      ? { node, receiver: delegate.expression, clientText: normText(ctx, delegate.expression), model: delegate.name.text, method: expr.name.text }
+      : undefined
+  }
+  const prog = ctx.prog
+  const member = accessOf(prog, node.expression)
+  if (member === undefined || !PRISMA_MODEL_METHOD_RE.test(member.key)) return undefined
+  const follow = (raw: TsExpression, seen = new Set<TsExpression>()): TsExpression => {
+    const expr = unwrapExpr(ctx.ts, raw)
+    if (!ctx.ts.isIdentifier(expr) || seen.has(expr)) return expr
+    const it = constInitializer(prog, expr)
+    return it !== undefined ? follow(it, new Set([...seen, expr])) : expr
+  }
+  const delegate = accessOf(prog, follow(member.object))
+  return delegate !== undefined && !delegate.key.startsWith("$")
+    ? { node, receiver: delegate.object, clientText: normText(ctx, delegate.object), model: delegate.key, method: member.key }
+    : undefined
 }
-const parsePrismaRawCall = (ctx: ExtractCtx, node: TsNode): { readonly node: CallNode; readonly clientText: string; readonly method: string } | undefined => {
-  if (!ctx.ts.isCallExpression(node)) return undefined
-  const expr = asPropAccess(ctx.ts, node.expression, PRISMA_RAW_METHOD_RE)
-  return expr === undefined ? undefined : { node, clientText: normText(ctx, expr.expression), method: expr.name.text }
-}
-
 const txParamInfo = (ts: TsModule, cb: FnNode): { readonly cb: FnNode; readonly cbParam: string } | undefined => {
   const param0 = cb.parameters[0]?.name
   return param0 !== undefined && ts.isIdentifier(param0) ? { cb, cbParam: param0.text } : undefined
@@ -153,67 +189,142 @@ const isTxCall = (ctx: ExtractCtx, node: TsNode): TxInfo | undefined => {
   const info = txCallbackInfo(ctx.ts, node.arguments[0])
   return info === undefined ? undefined : { call: node, outerText: normText(ctx, expr.expression), ...info }
 }
+const parseIsolationName = (raw: string): TxIsolationLevel => {
+  const m: Readonly<Record<string, TxIsolationLevel>> = {
+    serializable: "Serializable",
+    repeatableread: "RepeatableRead",
+    readcommitted: "ReadCommitted",
+    readuncommitted: "ReadUncommitted",
+    snapshot: "Snapshot",
+  }
+  return m[raw.toLowerCase()] ?? "default"
+}
+const findConstObjInScope = (ctx: ExtractCtx, name: string, fromNode: TsNode): TsExpression | undefined => {
+  for (let cur: TsNode | undefined = fromNode; cur !== undefined; cur = cur.parent) {
+    if (!ctx.ts.isBlock(cur) && !ctx.ts.isSourceFile(cur)) continue
+    for (const s of cur.statements) {
+      if (!ctx.ts.isVariableStatement(s) || (s.declarationList.flags & ctx.ts.NodeFlags.Const) === 0) continue
+      const hit = s.declarationList.declarations.find((d) => ctx.ts.isIdentifier(d.name) && d.name.text === name && d.initializer !== undefined)
+      if (hit?.initializer !== undefined) return unwrapExpr(ctx.ts, hit.initializer)
+    }
+  }
+  return undefined
+}
+
+const readIsolationFromOpts = (ctx: ExtractCtx, opts: TsExpression, scopeNode: TsNode): TxIsolationLevel | undefined => {
+  let obj = unwrapExpr(ctx.ts, opts)
+  if (ctx.ts.isIdentifier(obj)) obj = findConstObjInScope(ctx, obj.text, scopeNode) ?? obj
+  if (!ctx.ts.isObjectLiteralExpression(obj)) return undefined
+  const iso = objPropExpr(ctx.ts, obj, "isolationLevel")
+  if (iso === undefined) return undefined
+  const val = unwrapExpr(ctx.ts, iso)
+  if (ctx.ts.isStringLiteral(val) || ctx.ts.isNoSubstitutionTemplateLiteral(val)) return parseIsolationName(val.text)
+  return ctx.ts.isPropertyAccessExpression(val) ? parseIsolationName(val.name.text) : "default"
+}
+
+export interface EnclosingTxInfo {
+  readonly inTransaction: boolean
+  readonly txIsolation: TxIsolationLevel
+  readonly cbParam?: string
+  readonly callbackKey?: string
+  readonly callerKey?: string
+}
+
+export const enclosingTxInfo = (ctx: ExtractCtx, node: TsNode): EnclosingTxInfo => {
+  const hit = findAncestor(node, (cur) => {
+    if (!isFn(ctx.ts, cur) || cur.parent === undefined) return false
+    const tx = isTxCall(ctx, cur.parent)
+    return tx !== undefined && tx.cb === cur
+  })
+  if (hit === undefined || hit.parent === undefined) return { inTransaction: false, txIsolation: "none" }
+  const tx = isTxCall(ctx, hit.parent)
+  if (tx === undefined) return { inTransaction: false, txIsolation: "none" }
+  const param = tx.cb.parameters[0]?.name
+  const expression = unwrapExpr(ctx.ts, tx.call.expression)
+  const callbackKey = ctx.prog !== undefined && param !== undefined && ctx.ts.isIdentifier(param) ? stableAccess(ctx.prog, param) : undefined
+  const callerKey = ctx.prog !== undefined && ctx.ts.isPropertyAccessExpression(expression) ? stableAccess(ctx.prog, expression.expression) : undefined
+  const fields = { inTransaction: true, cbParam: tx.cbParam, callbackKey, callerKey }
+  if (tx.call.arguments.slice(1).some((a) => isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))) {
+    return { ...fields, txIsolation: "Serializable" }
+  }
+  for (const arg of tx.call.arguments.slice(1)) {
+    const iso = readIsolationFromOpts(ctx, arg, tx.call)
+    if (iso !== undefined) return { ...fields, txIsolation: iso }
+  }
+  return { ...fields, txIsolation: "default" }
+}
+
 const isSerializableTxCbNode = (ctx: ExtractCtx, cur: TsNode): boolean => {
   if (!isFn(ctx.ts, cur) || cur.parent === undefined) return false
   const tx = isTxCall(ctx, cur.parent)
   if (tx === undefined || tx.cb !== cur) return false
-  return tx.call.arguments.slice(1).some((a) => isSerializableOptsExpr(ctx.ts, a, tx.call))
+  return tx.call.arguments.slice(1).some((a) => isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))
 }
 export const isInTxCallback = (ctx: ExtractCtx, node: TsNode): boolean => findAncestor(node, (cur) => isSerializableTxCbNode(ctx, cur)) !== undefined
-const isEscapedClient = (clientText: string, outerText: string, cbParam: string): boolean =>
-  clientText !== cbParam && (clientText === outerText || KNOWN_OUTER_CLIENTS.has(clientText))
 
-const emitTxEscape = (ctx: ExtractCtx, node: CallNode, label: string, outer: string, cbParam: string, cfg: CfgLowering): void => {
-  if (hasIgnoreComment(ctx, node)) return
-  const msg = `Operation "${label}" inside $transaction uses outer client "${outer}" instead of "${cbParam}".`
-  const ce = `Transaction callback uses "${cbParam}", but "${label}" runs on "${outer}"; on rollback this operation is not undone.`
-  pushOb(ctx, { ruleId: "prisma/tx-client-escape", subject: label, safe: false, message: msg, counterexample: ce, cfg }, node)
+const resolveObjArg = (ctx: ExtractCtx, raw: TsExpression | undefined): ObjNode | undefined => {
+  if (raw === undefined) return undefined
+  let obj = unwrapExpr(ctx.ts, raw)
+  if (ctx.ts.isIdentifier(obj)) obj = findConstObjInScope(ctx, obj.text, raw) ?? obj
+  return ctx.ts.isObjectLiteralExpression(obj) ? obj : undefined
 }
-const recordTxTarget = (ctx: ExtractCtx, node: CallNode, clientText: string, label: string, tx: TxInfo, state: TxScanState, cfg: CfgLowering): void => {
-  if (clientText === tx.cbParam) state.usedTx = true
-  else if (isEscapedClient(clientText, tx.outerText, tx.cbParam)) {
-    state.escaped += 1
-    emitTxEscape(ctx, node, label, clientText, tx.cbParam, cfg)
-  }
+export const extractCallSubKeys = (ctx: ExtractCtx, call: CallNode, prop: "where" | "data" | "create"): readonly string[] => {
+  const a0 = resolveObjArg(ctx, call.arguments[0])
+  const obj = a0 !== undefined ? resolveObjArg(ctx, objPropExpr(ctx.ts, a0, prop)) : undefined
+  return obj !== undefined ? obj.properties.map((p) => propKeyName(ctx.ts, p)).filter((k): k is string => k !== undefined) : []
 }
-const checkTxBodyNode = (ctx: ExtractCtx, n: TsNode, tx: TxInfo, state: TxScanState, cfg: CfgLowering): void => {
-  const pCall = parsePrismaCall(ctx, n)
-  if (pCall !== undefined) return recordTxTarget(ctx, pCall.node, pCall.clientText, `${pCall.clientText}.${pCall.model}.${pCall.method}`, tx, state, cfg)
-  const raw = parsePrismaRawCall(ctx, n)
-  if (raw !== undefined) recordTxTarget(ctx, raw.node, raw.clientText, `${raw.clientText}.${raw.method}`, tx, state, cfg)
-}
-const emitTxSafeIfClean = (ctx: ExtractCtx, call: CallNode, tx: TxInfo, state: TxScanState, cfg: CfgLowering): void => {
-  if (!state.usedTx || state.escaped !== 0) return
-  pushOb(
-    ctx,
-    {
-      ruleId: "prisma/tx-client-escape",
-      subject: `${tx.outerText}.$transaction`,
-      safe: true,
-      message: `All operations inside ${tx.outerText}.$transaction use callback client "${tx.cbParam}".`,
-      cfg,
-    },
-    call
-  )
-}
-const txEscapeClassifier = (ctx: ExtractCtx, tx: TxInfo) => ({
-  classifyNode: (ts: TsModule, sf: TsSourceFile, n: TsNode) => {
-    const p = parsePrismaCall(ctx, n)
-    if (p !== undefined && isEscapedClient(p.clientText, tx.outerText, tx.cbParam))
-      return [{ kind: "event" as const, event: "tx-escape" as const, line: lineOf(sf, n), label: `${p.clientText}.${p.model}.${p.method}` }]
-    const r = parsePrismaRawCall(ctx, n)
-    if (r !== undefined && isEscapedClient(r.clientText, tx.outerText, tx.cbParam))
-      return [{ kind: "event" as const, event: "tx-escape" as const, line: lineOf(sf, n), label: `${r.clientText}.${r.method}` }]
-    return []
-  },
-})
 export const checkTxClientEscape = (ctx: ExtractCtx, call: CallNode): void => {
   const tx = isTxCall(ctx, call)
-  if (tx === undefined || tx.cb.body === undefined) return
-  const cfg = lowerBodyToCfg(ctx.ts, ctx.sf, tx.cb.body, txEscapeClassifier(ctx, tx))
-  const state: TxScanState = { usedTx: false, escaped: 0 }
-  walkLocal(ctx.ts, tx.cb.body, (n) => checkTxBodyNode(ctx, n, tx, state, cfg))
-  emitTxSafeIfClean(ctx, call, tx, state, cfg)
+  const prog = ctx.prog
+  if (tx === undefined || prog === undefined) return
+  const name = tx.cb.parameters[0]?.name
+  const member = unwrapExpr(ctx.ts, call.expression)
+  const callback = name !== undefined && ctx.ts.isIdentifier(name) ? stableAccess(prog, name) : undefined
+  const outer = ctx.ts.isPropertyAccessExpression(member) ? stableAccess(prog, member.expression) : undefined
+  if (callback === undefined || outer === undefined) return
+  const flow = lowerProjectionFlow(ctx, tx.cb, { callback, outer })
+  if (flow === undefined) return
+  const ops = new Map(flow.paths.flatMap((p) => p.operations).map((op) => [op.site, op]))
+  const outerOps = [...ops.values()].filter((op) => op.client !== callback)
+  for (const op of outerOps) {
+    const anchor = findAnchor(ctx, tx.cb, op.site) ?? call
+    if (hasIgnoreComment(ctx, anchor)) continue
+    pushOb(
+      ctx,
+      {
+        ruleId: "prisma/tx-client-escape",
+        subject: op.label,
+        safe: false,
+        txClient: callback,
+        txTarget: op.site,
+        paths: flow.paths,
+        message: `Operation "${op.label}" can route to an outer Prisma client.`,
+      },
+      anchor
+    )
+  }
+  if (outerOps.length === 0 && (ops.size > 0 || flow.paths.some((p) => p.reason !== undefined))) {
+    pushOb(
+      ctx,
+      {
+        ruleId: "prisma/tx-client-escape",
+        subject: `${tx.outerText}.$transaction`,
+        safe: true,
+        txClient: callback,
+        paths: flow.paths,
+        message: `Operations inside ${tx.outerText}.$transaction use the callback client.`,
+      },
+      call
+    )
+  }
+}
+
+const findAnchor = (ctx: ExtractCtx, scope: TsNode, at: string): TsNode | undefined => {
+  let node: TsNode | undefined
+  walkLocal(ctx.ts, scope, (n) => {
+    if (`${n.getSourceFile().fileName}:${n.getStart()}:${n.getEnd()}` === at) node = n
+  })
+  return node
 }
 
 export const exprMentionsIdent = (ts: TsModule, root: TsNode, ident: string): boolean => {

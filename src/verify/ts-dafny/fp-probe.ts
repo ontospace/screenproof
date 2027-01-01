@@ -1,395 +1,455 @@
-// Unconstrained symbolic Z3 QF_FP (IEEE-754 Float64, RNE) verifier and refuter for TypeScript number contracts.
+// Float64 contracts over the typed TypeScript IR. Text equality adds UTF-16 sequences to the Z3 query.
 import { computeDigest } from "../../receipt"
 import type { VcCache } from "../cache"
-import { runZ3Smt2 } from "../smt"
-import type { ContractFinding, IrExpr, IrFunction, IrStmt } from "./types"
-
-const FP_SORT = "(_ FloatingPoint 11 53)"
-const f64Buf = new ArrayBuffer(8)
-const f64View = new DataView(f64Buf)
-const MIN_SAFE_INT_SMT = "(-9007199254740991)"
-const MAX_SAFE_INT_SMT = "9007199254740991"
-
-/** Encode a JS IEEE-754 Float64 as an exact SMT-LIB2 `(_ FloatingPoint 11 53)` literal. */
-const encodeFloat64Smt = (n: number): string => {
-  if (Number.isNaN(n)) return "(_ NaN 11 53)"
-  if (n === Number.POSITIVE_INFINITY) return "(_ +oo 11 53)"
-  if (n === Number.NEGATIVE_INFINITY) return "(_ -oo 11 53)"
-  if (n === 0) return Object.is(n, -0) ? "(_ -zero 11 53)" : "(_ +zero 11 53)"
-  f64View.setFloat64(0, n, false)
-  const bits = f64View.getBigUint64(0, false)
-  const sign = (bits >> 63n) & 1n
-  const exp = ((bits >> 52n) & 0x7ffn).toString(2).padStart(11, "0")
-  const man = (bits & 0xfffffffffffffn).toString(16).padStart(13, "0")
-  return `(fp #b${sign} #b${exp} #x${man})`
-}
-
-const MIN_SAFE_INT_FP = encodeFloat64Smt(-9007199254740991)
-const MAX_SAFE_INT_FP = encodeFloat64Smt(9007199254740991)
-
-const parseBitVec = (tok: string): bigint | undefined => {
-  if (tok.startsWith("#b")) return BigInt(`0b${tok.slice(2)}`)
-  if (tok.startsWith("#x")) return BigInt(`0x${tok.slice(2)}`)
-  return undefined
-}
-
-/** Decode an SMT-LIB2 Float64 literal back to a readable JS number string. */
-const decodeFloat64Smt = (raw: string): string => {
-  const s = raw.replace(/\s+/g, " ").trim()
-  if (/^(?:true|false)$/i.test(s)) return s.toLowerCase()
-  if (s.includes("NaN")) return "NaN"
-  if (s.includes("+oo")) return "Infinity"
-  if (s.includes("-oo")) return "-Infinity"
-  if (s.includes("-zero")) return "-0"
-  if (s.includes("+zero")) return "0"
-  const m = /\(fp\s+(#[bx][0-9a-fA-F]+)\s+(#[bx][0-9a-fA-F]+)\s+(#[bx][0-9a-fA-F]+)\)/.exec(s)
-  if (m === null) return s
-  const sign = parseBitVec(m[1]!)
-  const exp = parseBitVec(m[2]!)
-  const man = parseBitVec(m[3]!)
-  if (sign === undefined || exp === undefined || man === undefined) return s
-  const bits = (sign << 63n) | (exp << 52n) | man
-  f64View.setBigUint64(0, bits, false)
-  const val = f64View.getFloat64(0, false)
-  return Object.is(val, -0) ? "-0" : String(val)
-}
-
-interface FpCtx {
-  readonly numVars: ReadonlySet<string>
-  readonly boolVars: ReadonlySet<string>
-  readonly resultExpr?: string
-}
-
-const encBool = (e: IrExpr, ctx: FpCtx): string | undefined => {
-  if (e.kind === "bool") return e.value ? "true" : "false"
-  if (e.kind === "var" && ctx.boolVars.has(e.name)) return `fpv_${e.name}`
-  if (e.kind === "result" && ctx.resultExpr !== undefined) return ctx.resultExpr
-  if (e.kind === "unop" && e.op === "!") {
-    const x = encBool(e.expr, ctx)
-    return x !== undefined ? `(not ${x})` : undefined
-  }
-  if (e.kind === "call" && e.name === "IsSafeInt" && e.args.length === 1) {
-    const arg = encNum(e.args[0]!, ctx)
-    if (arg === undefined) return undefined
-    return `(and (fp.geq ${arg} ${MIN_SAFE_INT_FP}) (fp.leq ${arg} ${MAX_SAFE_INT_FP}) (fp.eq ${arg} (fp.roundToIntegral RTZ ${arg})))`
-  }
-  if (e.kind === "binop") {
-    if (e.op === "&&" || e.op === "||" || e.op === "==>" || e.op === "<==>") {
-      const l = encBool(e.left, ctx)
-      const r = encBool(e.right, ctx)
-      if (l === undefined || r === undefined) return undefined
-      const op = e.op === "&&" ? "and" : e.op === "||" ? "or" : e.op === "==>" ? "=>" : "="
-      return `(${op} ${l} ${r})`
-    }
-    if (e.op === "==" || e.op === "!=" || e.op === "<" || e.op === "<=" || e.op === ">" || e.op === ">=") {
-      const lf = encNum(e.left, ctx)
-      const rf = encNum(e.right, ctx)
-      if (lf !== undefined && rf !== undefined) {
-        if (e.op === "==") return `(fp.eq ${lf} ${rf})`
-        if (e.op === "!=") return `(not (fp.eq ${lf} ${rf}))`
-        const op = e.op === "<" ? "fp.lt" : e.op === "<=" ? "fp.leq" : e.op === ">" ? "fp.gt" : "fp.geq"
-        return `(${op} ${lf} ${rf})`
-      }
-      if (e.op === "==" || e.op === "!=") {
-        const lb = encBool(e.left, ctx)
-        const rb = encBool(e.right, ctx)
-        if (lb !== undefined && rb !== undefined) return e.op === "==" ? `(= ${lb} ${rb})` : `(not (= ${lb} ${rb}))`
-      }
-    }
-  }
-  if (e.kind === "ternary") {
-    const c = encBool(e.cond, ctx)
-    const t = encBool(e.thenExpr, ctx)
-    const f = encBool(e.elseExpr, ctx)
-    return c !== undefined && t !== undefined && f !== undefined ? `(ite ${c} ${t} ${f})` : undefined
-  }
-  return undefined
-}
-
-const encNum = (e: IrExpr, ctx: FpCtx): string | undefined => {
-  switch (e.kind) {
-    case "int":
-    case "real":
-      return encodeFloat64Smt(e.value)
-    case "result":
-      return ctx.resultExpr
-    case "var":
-      return ctx.numVars.has(e.name) ? `fpv_${e.name}` : undefined
-    case "unop": {
-      if (e.op !== "-") return undefined
-      const x = encNum(e.expr, ctx)
-      return x !== undefined ? `(fp.neg ${x})` : undefined
-    }
-    case "binop": {
-      const l = encNum(e.left, ctx)
-      const r = encNum(e.right, ctx)
-      if (l === undefined || r === undefined) return undefined
-      const op = e.op === "+" ? "fp.add" : e.op === "-" ? "fp.sub" : e.op === "*" ? "fp.mul" : e.op === "/" ? "fp.div" : undefined
-      return op !== undefined ? `(${op} RNE ${l} ${r})` : undefined
-    }
-    case "call": {
-      if (e.args.length !== 1) return undefined
-      const a0 = encNum(e.args[0]!, ctx)
-      if (a0 === undefined) return undefined
-      if (e.name === "MathFloor") return `(fp.roundToIntegral RTN ${a0})`
-      if (e.name === "MathCeil") return `(fp.roundToIntegral RTP ${a0})`
-      if (e.name === "MathTrunc") return `(fp.roundToIntegral RTZ ${a0})`
-      if (e.name === "MathAbs") return `(fp.abs ${a0})`
-      if (e.name === "MathSqrt") return `(fp.sqrt RNE ${a0})`
-      return undefined
-    }
-    case "ternary": {
-      const c = encBool(e.cond, ctx)
-      const t = encNum(e.thenExpr, ctx)
-      const f = encNum(e.elseExpr, ctx)
-      return c !== undefined && t !== undefined && f !== undefined ? `(ite ${c} ${t} ${f})` : undefined
-    }
-    default:
-      return undefined
-  }
-}
-
-const substSimple = (e: IrExpr, env: ReadonlyMap<string, IrExpr>): IrExpr => {
-  if (env.size === 0) return e
-  if (e.kind === "var") return env.get(e.name) ?? e
-  if (e.kind === "unop") return { ...e, expr: substSimple(e.expr, env) }
-  if (e.kind === "binop") return { ...e, left: substSimple(e.left, env), right: substSimple(e.right, env) }
-  if (e.kind === "call") return { ...e, args: e.args.map((a) => substSimple(a, env)) }
-  if (e.kind === "ternary") return { ...e, cond: substSimple(e.cond, env), thenExpr: substSimple(e.thenExpr, env), elseExpr: substSimple(e.elseExpr, env) }
-  return e
-}
-
-const extractPureReturn = (stmts: readonly IrStmt[], env: ReadonlyMap<string, IrExpr>): IrExpr | undefined => {
-  if (stmts.length === 0) return undefined
-  const [first, ...rest] = stmts
-  if (first!.kind === "varDecl" && !first!.mutable && first!.init !== undefined) {
-    const next = new Map(env)
-    next.set(first!.name, substSimple(first!.init, env))
-    return extractPureReturn(rest, next)
-  }
-  if (first!.kind === "return" && first!.value !== undefined) return substSimple(first!.value, env)
-  if (first!.kind === "if") {
-    const t = extractPureReturn(first!.thenBranch, env)
-    const e = extractPureReturn(first!.elseBranch && first!.elseBranch.length > 0 ? first!.elseBranch : rest, env)
-    if (t === undefined || e === undefined) return undefined
-    return { kind: "ternary", cond: substSimple(first!.cond, env), thenExpr: t, elseExpr: e }
-  }
-  return undefined
-}
-
-const skipWs = (s: string, i: number): number => {
-  let idx = i
-  while (idx < s.length && /\s/.test(s[idx]!)) idx += 1
-  return idx
-}
-
-const readSexpForm = (s: string, start: number): { readonly text: string; readonly end: number } | undefined => {
-  const i = skipWs(s, start)
-  if (i >= s.length) return undefined
-  if (s[i] !== "(") {
-    let j = i
-    while (j < s.length && !/[\s()]/.test(s[j]!)) j += 1
-    return { text: s.slice(i, j), end: j }
-  }
-  let depth = 0
-  let j = i
-  while (j < s.length) {
-    if (s[j] === "(") depth += 1
-    else if (s[j] === ")") {
-      depth -= 1
-      if (depth === 0) return { text: s.slice(i, j + 1), end: j + 1 }
-    }
-    j += 1
-  }
-  return undefined
-}
-
-const parseModelBindings = (model: string, params: readonly string[]): string | undefined => {
-  const map = new Map<string, string>()
-  const headRe = /\(define-fun\s+(fpv_[A-Za-z0-9_]+|fp_result)\s+/g
-  let m: RegExpExecArray | null
-  while ((m = headRe.exec(model)) !== null) {
-    const sym = m[1]!
-    const argsForm = readSexpForm(model, m.index + m[0].length)
-    if (argsForm === undefined) continue
-    const sortForm = readSexpForm(model, argsForm.end)
-    if (sortForm === undefined) continue
-    const valForm = readSexpForm(model, sortForm.end)
-    if (valForm === undefined) continue
-    map.set(sym, decodeFloat64Smt(valForm.text))
-  }
-  const parts: string[] = []
-  for (const p of params) {
-    const v = map.get(`fpv_${p}`)
-    if (v !== undefined) parts.push(`${p} = ${v}`)
-  }
-  return parts.length > 0 ? parts.join(", ") : undefined
-}
-
-const buildDeclLines = (fn: IrFunction): string[] => {
-  const lines = ["(set-logic QF_FP)"]
-  for (const p of fn.params) {
-    const sort = p.type.kind === "prim" && p.type.name === "bool" ? "Bool" : FP_SORT
-    lines.push(`(declare-const fpv_${p.name} ${sort})`)
-  }
-  return lines
-}
-
-const buildSymbolicFpQuery = (fn: IrFunction, reqs: readonly string[], ens: readonly string[], resultEnc: string): string => {
-  const lines = buildDeclLines(fn)
-  lines.push(`(declare-const fp_result ${fn.returnType.kind === "prim" && fn.returnType.name === "bool" ? "Bool" : FP_SORT})`)
-  lines.push(`(assert (= fp_result ${resultEnc}))`)
-  for (const r of reqs) lines.push(`(assert ${r})`)
-  const post = ens.length === 1 ? ens[0]! : `(and ${ens.join(" ")})`
-  lines.push(`(assert (not ${post}))`)
-  lines.push("(check-sat)", "(get-model)")
-  return lines.join("\n")
-}
-
-const buildPrecondSatQuery = (fn: IrFunction, reqs: readonly string[]): string => {
-  const lines = buildDeclLines(fn)
-  for (const r of reqs) lines.push(`(assert ${r})`)
-  lines.push("(check-sat)")
-  return lines.join("\n")
-}
+import { readFloatBindings } from "../float-bindings"
+import { runZ3Smt2, type SmtRunResult } from "../smt"
+import type { FpObligation } from "./fp-induction"
+import { FpProgram, FpProgramLimit } from "./fp-program"
+import { utf16Term } from "./fp-utf16"
+import { type FpBool, numberLiteral } from "./fp-terms"
+import { floatModel, sampleFloatBindings, witnessReplay, type FpWitness } from "./fp-witness"
+import { childrenOf } from "./ir-children"
+import { collectExprsFromStmts } from "./lower-soundness"
+import type { ContractFinding, IrExpr, IrFunction, IrModule, IrStmt } from "./types"
 
 export type FpProbeVerdict = "proved" | "refuted" | "inconclusive"
-
 export interface FpProbeOutcome {
   readonly functionName: string
   readonly filePath: string
   readonly line: number
   readonly verdict: FpProbeVerdict
+  readonly failureKind?: FpWitness["failure"]["kind"]
   readonly counterexample?: string
   readonly reason?: string
   readonly finding?: ContractFinding
   readonly queryDigest?: string
   readonly assertionCount?: number
 }
-
 export interface FpProbeOptions {
+  readonly seed?: number
   readonly z3Path?: string
   readonly cache?: VcCache
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
+  readonly module?: IrModule
+  readonly isolateAssertions?: boolean
+}
+interface QueryEvidence {
+  readonly script: string
+  readonly result: SmtRunResult
 }
 
-const makeInconclusive = (fn: IrFunction, reason: string): FpProbeOutcome => ({
-  functionName: fn.name,
-  filePath: fn.filePath,
-  line: fn.line,
+const subject = (fn: IrFunction) => ({ functionName: fn.name, filePath: fn.filePath, line: fn.line })
+
+const inconclusive = (fn: IrFunction, reason: string): FpProbeOutcome => ({
+  ...subject(fn),
   verdict: "inconclusive",
   reason,
   finding: {
+    ...subject(fn),
     ruleId: "ts/contract-error",
     severity: "inconclusive",
     message: `Cannot soundly verify "${fn.name}" under IEEE-754 Float64 semantics: ${reason}`,
-    filePath: fn.filePath,
-    line: fn.line,
     column: 1,
-    functionName: fn.name,
   },
 })
 
-/** Run unconstrained symbolic Z3 `QF_FP` IEEE-754 Float64 verification on float-flagged contract functions. */
-export const probeFloat64Contracts = async (fns: readonly IrFunction[], opts: FpProbeOptions = {}): Promise<readonly FpProbeOutcome[]> => {
-  const outcomes: FpProbeOutcome[] = []
-  const runOpts = {
-    logic: "QF_FP",
-    ruleId: "ts-dafny/fp-probe",
-    skipVacuityCheck: true,
-    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-    ...(opts.z3Path !== undefined ? { z3Path: opts.z3Path } : {}),
-    ...(opts.cache !== undefined ? { cache: opts.cache } : {}),
-    ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+const refuted = (fn: IrFunction, witness: FpWitness, solverModel: boolean): FpProbeOutcome => {
+  const { bindingText, failure } = witness
+  const line = failure.clause?.line ?? fn.line
+  const column = failure.clause?.column ?? 1
+  const index = failure.kind === "postcondition" ? failure.index : undefined
+  const ensures = index === undefined ? undefined : fn.ensuresText?.[index]
+  const property =
+    failure.kind === "cycle" || failure.kind === "progress"
+      ? "loop progress"
+      : failure.kind === "invariant"
+        ? `loop invariant ${failure.clause?.expr ?? ""}`.trim() +
+          (failure.iteration === undefined
+            ? ""
+            : failure.iteration === 0
+              ? " on loop entry"
+              : " after " + failure.iteration + (failure.iteration === 1 ? " loop iteration" : " loop iterations"))
+        : failure.kind === "assertion"
+          ? "source assertion"
+          : failure.kind === "precondition"
+            ? `precondition of ${failure.callee ?? "called function"}${failure.requirement === undefined ? "" : ` (${failure.requirement})`}`
+            : failure.kind === "definedness"
+              ? (failure.detail ?? "access through a nullish value")
+              : ensures === undefined
+                ? "postcondition"
+                : `ensures ${ensures}`
+  const message = `Contract violated in ${fn.name} under IEEE-754 Float64 semantics: ${property}${bindingText ? ` (${bindingText})` : ""}`
+  return {
+    ...subject(fn),
+    verdict: "refuted",
+    failureKind: failure.kind,
+    counterexample: bindingText,
+    reason: message,
+    finding: {
+      ...subject(fn),
+      line,
+      column,
+      ruleId: "ts/contract-violation",
+      severity: "error",
+      message,
+      level: solverModel ? "smt-proved" : "property-checked",
+      counterexample: bindingText,
+    },
   }
-  for (const fn of fns) {
-    if (fn.ensures.length === 0) continue
-    const numParams = fn.params.filter((p) => p.type.kind === "prim" && (p.type.name === "int" || p.type.name === "real")).map((p) => p.name)
-    const boolParams = fn.params.filter((p) => p.type.kind === "prim" && p.type.name === "bool").map((p) => p.name)
-    if (numParams.length === 0 || numParams.length + boolParams.length !== fn.params.length) {
-      outcomes.push(makeInconclusive(fn, "unsupported parameter types for symbolic QF_FP encoding."))
-      continue
-    }
-    const bodyIr = fn.bodyExpr ?? extractPureReturn(fn.body, new Map())
-    if (bodyIr === undefined) {
-      outcomes.push(makeInconclusive(fn, "function body is outside the pure symbolic QF_FP fragment."))
-      continue
-    }
-    const baseCtx: FpCtx = { numVars: new Set(numParams), boolVars: new Set(boolParams) }
-    const isBoolRet = fn.returnType.kind === "prim" && fn.returnType.name === "bool"
-    const resEnc = isBoolRet ? encBool(bodyIr, baseCtx) : encNum(bodyIr, baseCtx)
-    if (resEnc === undefined) {
-      outcomes.push(makeInconclusive(fn, "function body expression is outside the symbolic QF_FP fragment."))
-      continue
-    }
-    const postCtx: FpCtx = { ...baseCtx, resultExpr: "fp_result" }
-    const reqEnc = fn.requires.map((r) => encBool(r, baseCtx))
-    const ensEnc = fn.ensures.map((e) => encBool(e, postCtx))
-    if (reqEnc.some((x) => x === undefined) || ensEnc.some((x) => x === undefined)) {
-      outcomes.push(makeInconclusive(fn, "contract expression is outside the symbolic QF_FP fragment."))
-      continue
-    }
+}
 
-    const reqList = reqEnc as string[]
-    const ensList = ensEnc as string[]
-    const smt2 = buildSymbolicFpQuery(fn, reqList, ensList, resEnc)
-    const res = await runZ3Smt2(smt2, runOpts)
-    if (res.status === "sat") {
-      const bindings = res.model
-        ? parseModelBindings(
-            res.model,
-            fn.params.map((p) => p.name)
-          )
-        : undefined
-      const ensText = fn.ensuresText?.length ? ` ensures ${fn.ensuresText.join(" && ")}` : ""
-      const ceText = bindings !== undefined ? ` (IEEE-754 Float64 counterexample: ${bindings})` : ""
-      const message = `Contract violated in ${fn.name} under IEEE-754 Float64 semantics:${ensText}${ceText}`
-      outcomes.push({
-        functionName: fn.name,
-        filePath: fn.filePath,
-        line: fn.line,
-        verdict: "refuted",
-        ...(bindings !== undefined ? { counterexample: bindings } : {}),
-        reason: message,
-        finding: {
-          ruleId: "ts/contract-violation",
-          severity: "error",
-          message,
-          filePath: fn.filePath,
-          line: fn.line,
-          column: 1,
-          functionName: fn.name,
-          ...(bindings !== undefined ? { counterexample: bindings } : {}),
-        },
-      })
-      continue
+const expensive = (expr: IrExpr): boolean =>
+  (expr.kind === "binop" && (expr.op === "/" || expr.op === "*" || expr.op === "+" || expr.op === "-")) ||
+  (expr.kind === "call" && expr.name === "MathSqrt") ||
+  childrenOf(expr).some(expensive)
+
+const hasBodyContract = (statements: readonly IrStmt[]): boolean =>
+  statements.some((stmt) => {
+    if (stmt.kind === "assert") return true
+    if (stmt.kind === "block") return hasBodyContract(stmt.stmts)
+    if (stmt.kind === "if") return hasBodyContract(stmt.thenBranch) || hasBodyContract(stmt.elseBranch ?? [])
+    if (stmt.kind === "while") return (stmt.invariantClauses?.length ?? 0) > 0 || stmt.decreases.length > 0 || hasBodyContract(stmt.body)
+    return false
+  })
+
+const errorReason = (result: SmtRunResult, next: string): string => `${next} ${result.reason ?? `returned ${result.status}`}`
+
+const limitsOf = (opts: FpProbeOptions) => {
+  const end = Date.now() + (opts.timeoutMs ?? 5_000)
+  return {
+    remaining: () => end - Date.now(),
+    stop: () => opts.signal?.aborted === true || Date.now() >= end,
+    reason: () => (opts.signal?.aborted ? "Z3 proof aborted by caller signal." : "Z3 Float64 proof deadline exceeded."),
+  }
+}
+
+const makeQuery =
+  (opts: FpProbeOptions, limits: ReturnType<typeof limitsOf>) =>
+  async (program: FpProgram, assertions: readonly FpBool[], model = true, budget?: number, enclose = false): Promise<QueryEvidence> => {
+    const script = program.terms.script(assertions, model, enclose)
+    const timeoutMs = Math.min(budget ?? Number.POSITIVE_INFINITY, limits.remaining())
+    if (limits.stop()) throw new FpProgramLimit(limits.reason())
+    const result = await runZ3Smt2(script, {
+      seed: opts.seed ?? 0,
+      logic: program.terms.logic,
+      ruleId: "ts-dafny/fp-probe",
+      skipVacuityCheck: true,
+      timeoutMs,
+      ...(opts.z3Path === undefined ? {} : { z3Path: opts.z3Path }),
+      ...(opts.cache === undefined ? {} : { cache: opts.cache }),
+      ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+    })
+    if (limits.stop()) throw new FpProgramLimit(limits.reason())
+    return { script, result }
+  }
+type Query = ReturnType<typeof makeQuery>
+
+const candidateSettings = async (
+  program: FpProgram,
+  query: Query,
+  limits: ReturnType<typeof limitsOf>
+): Promise<{ readonly assumptions: readonly FpBool[]; readonly evidence?: QueryEvidence }> => {
+  const { terms, candidates } = program
+  const active = new Set(candidates)
+  const settings = () => candidates.map((candidate) => (active.has(candidate) ? candidate.enabled : terms.not(candidate.enabled)))
+  if (active.size === 0) return { assumptions: settings() }
+  const failures = candidates.map((candidate) => {
+    const flag = terms.placeholder("bool", "fpd")
+    const violation = terms.or(...candidate.failures)
+    return { candidate, flag, equality: terms.bool(`(= ${flag.text} ${violation.text})`) }
+  })
+  while (active.size > 0) {
+    const enabled = failures.filter((failure) => active.has(failure.candidate))
+    const evidence = await query(
+      program,
+      [...settings(), ...enabled.map((f) => f.equality), terms.or(...enabled.map((f) => f.flag))],
+      true,
+      Math.max(20, Math.floor(limits.remaining() / 4))
+    )
+    if (evidence.result.status === "unsat") return { assumptions: settings(), evidence }
+    if (evidence.result.status !== "sat") break
+    const values = readFloatBindings(evidence.result.model ?? "", "fpd_")
+    const removed = enabled.filter((f) => values.get(f.flag.text.slice(4)) === true)
+    if (removed.length === 0) break
+    for (const item of removed) active.delete(item.candidate)
+  }
+  // Optional facts without an induction proof do not constrain the program.
+  active.clear()
+  return { assumptions: settings() }
+}
+
+const obligationQuery = (program: FpProgram, obligations: readonly FpObligation[], assumptions: readonly FpBool[], query: Query, isolated?: QueryEvidence[]) => {
+  const { terms } = program
+  if (isolated && obligations.length) {
+    let failed: FpObligation | undefined
+    const solve = async (): Promise<QueryEvidence> => {
+      // Every check retains its complete path condition and all proved
+      // inductive facts. Commit each discharged VC to the final receipt.
+      for (const [i, obligation] of obligations.entries()) {
+        const proof = await query(program, [...assumptions, obligation.violation])
+        if (proof.result.status === "sat") failed = obligation
+        if (proof.result.status !== "unsat" || i === obligations.length - 1) return proof
+        isolated.push(proof)
+      }
+      throw new FpProgramLimit("missing isolated verification condition")
     }
-    if (res.status === "unsat") {
-      if (reqList.length > 0) {
-        const preRes = await runZ3Smt2(buildPrecondSatQuery(fn, reqList), runOpts)
-        if (preRes.status === "unsat") {
-          outcomes.push(
-            makeInconclusive(fn, `vacuous contract rejected: preconditions are unsatisfiable (range outside [${MIN_SAFE_INT_SMT}, ${MAX_SAFE_INT_SMT}] or contradictory).`)
-          )
-          continue
-        }
-        if (preRes.status !== "sat") {
-          outcomes.push(makeInconclusive(fn, preRes.reason ?? `precondition satisfiability check returned ${preRes.status}.`))
-          continue
+    return { solve, failed: () => (failed ? [failed] : []) }
+  }
+  const flags = obligations.map((obligation) => {
+    const flag = terms.placeholder("bool", "fpo")
+    return { obligation, flag, equation: terms.bool(`(= ${flag.text} ${obligation.violation.text})`) }
+  })
+  const solve = async () => {
+    // A large set of label equalities can force the solver to bit-blast
+    // irrelevant alternatives. Discharge the same disjunction directly.
+    // Keep the labeled run for SAT so replay can identify the failing VC.
+    if (flags.length > 8) {
+      const result = await query(program, [...assumptions, terms.or(...obligations.map((o) => o.violation))], false)
+      if (result.result.status !== "sat") return result
+    }
+    return query(program, [...assumptions, ...flags.map((f) => f.equation), terms.or(...flags.map((f) => f.flag))])
+  }
+  const failed = (model: string | undefined): readonly FpObligation[] => {
+    const values = readFloatBindings(model ?? "", "fpo_")
+    return flags.filter((f) => values.get(f.flag.text.slice(4)) === true).map((f) => f.obligation)
+  }
+  return { solve, failed }
+}
+
+const matchesObligation = (fn: IrFunction, witness: FpWitness, obligations: readonly FpObligation[]): boolean => {
+  const { failure } = witness
+  return obligations.some((obligation) => {
+    if (failure.kind === "postcondition" && obligation.kind === "postcondition") {
+      const clause = failure.index === undefined ? undefined : fn.ensuresText?.[failure.index]
+      return obligation.detail === (clause ?? "modeled result type")
+    }
+    if (failure.kind === "invariant" && obligation.kind === "invariant") return failure.clause?.pos === obligation.clause?.pos
+    if (failure.kind === "precondition" && obligation.kind === "requires") return obligation.detail === `precondition of ${failure.callee}`
+    return (failure.kind === "assertion" && obligation.kind === "assertion") || (failure.kind === "definedness" && obligation.kind === "definedness")
+  })
+}
+
+const getModule = (fn: IrFunction, opts: FpProbeOptions): IrModule =>
+  opts.module ?? {
+    name: fn.name,
+    filePath: fn.filePath,
+    types: [],
+    consts: [],
+    functions: [fn],
+    trustNotes: [],
+    findings: [],
+    options: {},
+    hasMixedIo: false,
+    preludeHelpers: [],
+  }
+
+const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions): Promise<FpProbeOutcome> => {
+  const limits = limitsOf(opts)
+  if (limits.stop()) return inconclusive(fn, limits.reason())
+  const query = makeQuery(opts, limits)
+  const root = mod.sourceFunctions?.get(fn.dafnyName) ?? fn
+  if (root.unresolvedCallParameters) return inconclusive(fn, "default or rest parameters need a JavaScript parameter binding model.")
+  if (root.ensures.length === 0 && !hasBodyContract(root.body)) return inconclusive(fn, "no result, assertion, or loop contract was supplied.")
+  const program = new FpProgram(root, mod)
+  const evidence: QueryEvidence[] = []
+
+  // A concrete, independently replayed violation can avoid an expensive
+  // floating-point query. All proofs and normal refutations use the engine.
+  if (
+    (program.loops.length === 0 || [...program.inputs.slots.values()].some(({ term }) => term.kind === "utf16")) &&
+    ((program.inlinedCalls > 0 && program.terms.enclosures.bounds.size !== 0) ||
+      [...program.root.requires, ...program.root.ensures, ...collectExprsFromStmts(program.root.body)].some(expensive))
+  ) {
+    const speculative = witnessReplay(program, mod)
+    const candidate = sampleFloatBindings(
+      program,
+      (values) => {
+        const witness = speculative.witness(values)
+        return witness ? { witness, values: new Map(values) } : undefined
+      },
+      undefined,
+      2048,
+      limits.stop
+    )
+    if (candidate && !limits.stop()) {
+      // Constrain the exact formula to the sampled input. The model must
+      // independently replay the corresponding failing source obligation.
+      // A free induction head does not certify reachability. For a loop,
+      // ask for a concrete prefix and replay its failing obligation.
+      let exact = program
+      if (program.loops.length) {
+        try {
+          const steps = candidate.witness.failure.iteration ?? 4
+          exact = new FpProgram(root, mod, Math.min(steps + 1, 12))
+        } catch (error) {
+          if (error instanceof FpProgramLimit) return refuted(fn, candidate.witness, false)
+          throw error
         }
       }
-      outcomes.push({
-        functionName: fn.name,
-        filePath: fn.filePath,
-        line: fn.line,
-        verdict: "proved",
-        queryDigest: computeDigest(smt2),
-        assertionCount: Math.max(1, res.assertionCount),
-      })
-      continue
+      const violations = exact.obligations.filter((o) => matchesObligation(fn, candidate.witness, [o]))
+      if (violations.length && limits.remaining() > 100) {
+        const pins: FpBool[] = []
+        for (const [key, { term }] of exact.inputs.slots) {
+          const source = program.inputs.slots.get(key)
+          if (!source) continue
+          const value = candidate.values.get(source.term.text)
+          const literal =
+            term.kind === "utf16" && typeof value === "string"
+              ? utf16Term(value)
+              : term.kind === "num" && typeof value === "number"
+                ? numberLiteral(value).text
+                : term.kind === "bool" && typeof value === "boolean"
+                  ? String(value)
+                  : undefined
+          if (literal !== undefined) pins.push({ kind: "bool", text: `(= ${term.text} ${literal})` })
+        }
+        const constraints = [exact.precondition, ...pins, exact.terms.or(...violations.map((o) => o.violation))]
+        const check = await query(exact, constraints, true, Math.min(1200, Math.floor(limits.remaining() / 4)))
+        if (check.result.status === "sat") {
+          const confirmed = witnessReplay(exact, mod).witness(floatModel(check.result.model))
+          if (confirmed && matchesObligation(fn, confirmed, violations)) return refuted(fn, confirmed, true)
+        }
+      }
+      return refuted(fn, candidate.witness, false)
     }
-    outcomes.push(makeInconclusive(fn, res.reason ?? `Z3 QF_FP returned ${res.status}.`))
+  }
+  // Speculative searches cannot exhaust the replay budget used to certify the solver result.
+  const replay = witnessReplay(program, mod)
+  const preErrors = program.obligations.slice(0, program.preObligations)
+  if (preErrors.length !== 0) {
+    const preCheck = obligationQuery(program, preErrors, [], query, opts.isolateAssertions ? evidence : undefined)
+    const proof = await preCheck.solve()
+    if (proof.result.status !== "unsat") {
+      const failed = preCheck.failed(proof.result.model)
+      const witness = proof.result.status === "sat" ? replay.witness(floatModel(proof.result.model)) : undefined
+      if (witness?.failure.kind === "definedness" && matchesObligation(fn, witness, failed)) return refuted(fn, witness, true)
+      return inconclusive(fn, failed[0]?.detail ?? errorReason(proof.result, "precondition definedness check"))
+    }
+    evidence.push(proof)
+  }
+
+  const feasibility = await query(program, [program.precondition])
+  if (feasibility.result.status === "unsat") return inconclusive(fn, "vacuous contract rejected: preconditions are unsatisfiable.")
+  if (feasibility.result.status !== "sat") return inconclusive(fn, errorReason(feasibility.result, "precondition satisfiability check"))
+  const feasibleModel = floatModel(feasibility.result.model)
+  if (!replay.feasible(feasibleModel) && sampleFloatBindings(program, (values) => (replay.feasible(values) ? true : undefined), feasibleModel, 512, limits.stop) !== true) {
+    return inconclusive(fn, "the precondition model could not be realized by a typed JavaScript input.")
+  }
+  evidence.push(feasibility)
+
+  const settings = await candidateSettings(program, query, limits)
+  if (settings.evidence !== undefined) evidence.push(settings.evidence)
+  const proof = obligationQuery(program, program.obligations.slice(program.preObligations), settings.assumptions, query, opts.isolateAssertions ? evidence : undefined)
+  const summary =
+    program.terms.enclosures.bounds.size > 0 && !opts.isolateAssertions && limits.remaining() > 250
+      ? await query(
+          program,
+          [...settings.assumptions, program.terms.or(...program.obligations.slice(program.preObligations).map((o) => o.violation))],
+          false,
+          Math.min(1500, Math.floor(limits.remaining() / 4)),
+          true
+        )
+      : undefined
+  const discharge = summary?.result.status === "unsat" ? summary : await proof.solve()
+  if (discharge.result.status !== "unsat") {
+    const model = discharge.result.status === "sat" ? floatModel(discharge.result.model) : feasibleModel
+    const witness = discharge.result.status === "sat" ? replay.witness(model) : undefined
+    const failures = proof.failed(discharge.result.model)
+    if (witness !== undefined) {
+      // Prefer a completed postcondition witness when one exists with all
+      // intervening source invariants holding. Keep any confirmed failure
+      // if this secondary reachability search cannot find one.
+      if (witness.failure.kind === "invariant" && program.loops.length > 0 && root.ensures.length > 0) {
+        const reachable = await reachableRefutation(root, mod, query, true)
+        if (reachable !== undefined) return refuted(fn, reachable.witness, reachable.matches)
+      }
+      return refuted(fn, witness, matchesObligation(fn, witness, failures))
+    }
+    const violation = failures[0]
+    if (program.loops.length > 0 && discharge.result.status === "sat" && violation?.kind !== "unsupported") {
+      const reachable = await reachableRefutation(program.root, mod, query)
+      if (reachable !== undefined) return refuted(fn, reachable.witness, reachable.matches)
+    }
+    const sampled = sampleFloatBindings(program, replay.witness, model, 1024, limits.stop)
+    if (sampled !== undefined && !limits.stop()) return refuted(fn, sampled, false)
+    return inconclusive(
+      fn,
+      violation === undefined ? errorReason(discharge.result, "Float64 obligation check") : `${violation.detail} could not be certified, and no violating execution was replayed.`
+    )
+  }
+  evidence.push(discharge)
+
+  for (const loop of program.loops) {
+    let proved: QueryEvidence | undefined
+    let failure: string | undefined
+    for (const rank of loop.alternatives) {
+      const attempt = await query(program, [...settings.assumptions, program.terms.or(...rank.failures)])
+      if (attempt.result.status === "unsat") {
+        proved = attempt
+        break
+      }
+      if (attempt.result.status === "sat") {
+        const witness = replay.witness(floatModel(attempt.result.model))
+        if (witness !== undefined) return refuted(fn, witness, rank.declared && witness.failure.kind === "progress")
+      }
+      failure = `${rank.detail}: ${attempt.result.reason ?? attempt.result.status}`
+    }
+    if (proved === undefined) {
+      const witness = sampleFloatBindings(program, replay.witness, feasibleModel, 512, limits.stop)
+      if (witness !== undefined && !limits.stop()) return refuted(fn, witness, false)
+      return inconclusive(fn, `loop progress could not be established${failure === undefined ? "." : ` (${failure}).`}`)
+    }
+    evidence.push(proved)
+  }
+
+  return {
+    ...subject(fn),
+    verdict: "proved",
+    queryDigest: computeDigest(JSON.stringify(evidence.map((item) => item.script))),
+    assertionCount: evidence.reduce((total, item) => total + item.result.assertionCount, 0),
+  }
+}
+
+const reachableRefutation = async (
+  root: IrFunction,
+  mod: IrModule,
+  query: Query,
+  postOnly = false
+): Promise<{ readonly witness: FpWitness; readonly matches: boolean } | undefined> => {
+  let program: FpProgram
+  try {
+    program = new FpProgram(root, mod, postOnly ? 8 : 24)
+  } catch (error) {
+    if (error instanceof FpProgramLimit) return undefined
+    throw error
+  }
+  const obligations = program.obligations.filter(
+    (item) => item.kind === "postcondition" || (!postOnly && (item.kind === "assertion" || item.kind === "definedness" || (item.kind === "invariant" && item.clause !== undefined)))
+  )
+  if (obligations.length === 0) return undefined
+  const proof = obligationQuery(program, obligations, [], query)
+  try {
+    const attempt = await proof.solve()
+    if (attempt.result.status !== "sat") return undefined
+    const witness = witnessReplay(program, mod).witness(floatModel(attempt.result.model))
+    if (witness === undefined || (postOnly && witness.failure.kind !== "postcondition")) return undefined
+    return { witness, matches: matchesObligation(root, witness, proof.failed(attempt.result.model)) }
+  } catch (error) {
+    if (error instanceof FpProgramLimit) return undefined
+    throw error
+  }
+}
+
+export const probeFloat64Contracts = async (fns: readonly IrFunction[], opts: FpProbeOptions = {}): Promise<readonly FpProbeOutcome[]> => {
+  const outcomes: FpProbeOutcome[] = []
+  for (const fn of fns) {
+    try {
+      outcomes.push(await verifyFloat64(fn, getModule(fn, opts), opts))
+    } catch (error) {
+      if (!(error instanceof FpProgramLimit)) throw error
+      outcomes.push(inconclusive(fn, error.message))
+    }
   }
   return outcomes
 }

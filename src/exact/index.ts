@@ -45,6 +45,9 @@ export interface ExactContract {
   readonly layoutConstraints: readonly LinearConstraint[]
   readonly views: Readonly<Record<string, ViewNode>>
   readonly hasContractHeader?: boolean
+  readonly explicitInitial?: boolean
+  readonly responseTransitions?: readonly string[]
+  readonly proofIssues?: readonly string[]
 }
 
 /** Full result of parsing and compiling an Exact `0.x` `.contract` document. */
@@ -216,6 +219,7 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
   let initial = ""
   const nodes: StateNode[] = []
   const transitions: Transition[] = []
+  const responseTransitions: string[] = []
   const errorStates: string[] = []
   const expectedActions: string[] = []
   let viewportMin = DEFAULT_VIEWPORT_MIN
@@ -257,6 +261,7 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
     }
 
     if (directive === "initial") {
+      if (initial.length > 0) pushSyntaxError(diagnostics, lineNo, directive, raw, "An Exact contract can declare only one initial state.")
       initial = rest
       continue
     }
@@ -272,6 +277,10 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
         .split(",")
         .map((f) => f.trim())
         .filter((f) => f.length > 0)
+      const unknownFlags = flags.filter((flag) => !["compound", "parallel", "terminal", "recovery", "error"].includes(flag))
+      if (unknownFlags.length > 0) {
+        diagnostics.push({ code: "unmodeled", severity: "warning", line: lineNo, directive, raw, message: `Unsupported Exact state flags: ${unknownFlags.join(", ")}.` })
+      }
       nodes.push({
         id,
         kind: flags.includes("compound") ? "compound" : flags.includes("parallel") ? "parallel" : "atomic",
@@ -295,6 +304,14 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
       const tail = m[5] ?? ""
       const actionMatch = /\[\s*action\s*:\s*([A-Za-z0-9_.-]+)\s*\]/.exec(tail)
       const guardMatch = /\[\s*guard\s*:\s*([^\]]+)\s*\]/.exec(tail)
+      const responseMatch = /\[\s*response\s*\]/.exec(tail)
+      const clauseMatches = tail.match(/\[\s*(?:action\s*:\s*[A-Za-z0-9_.-]+|guard\s*:\s*[^\]]+|recovery|response)\s*\]/g) ?? []
+      const unsupportedTail = tail.replace(/\[\s*(?:action\s*:\s*[A-Za-z0-9_.-]+|guard\s*:\s*[^\]]+|recovery|response)\s*\]/g, "").trim()
+      const clauseKinds = new Set(clauseMatches.map((clause) => /^\[\s*([a-z]+)/.exec(clause)?.[1]))
+      if (unsupportedTail.length > 0 || clauseKinds.size !== clauseMatches.length) {
+        diagnostics.push({ code: "unmodeled", severity: "warning", line: lineNo, directive, raw, message: "Unsupported or repeated transition clause." })
+      }
+      if (responseMatch !== null) responseTransitions.push(txId)
       transitions.push({
         id: txId,
         from,
@@ -388,6 +405,9 @@ export const parseExactContract = (source: string): { readonly contract: ExactCo
       layoutConstraints,
       views,
       hasContractHeader,
+      explicitInitial: initial.length > 0,
+      responseTransitions,
+      ...(diagnostics.length === 0 ? {} : { proofIssues: diagnostics.map((item) => `Line ${item.line}: ${item.message}`) }),
     },
     diagnostics,
   }

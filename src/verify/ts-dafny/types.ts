@@ -47,10 +47,13 @@ export interface ContractFinding {
   readonly column: number
   readonly functionName?: string
   readonly counterexample?: string
+  readonly level?: "smt-proved" | "property-checked"
 }
 
 export interface TrustBoundaryNote {
   readonly name: string
+  readonly dafnyName?: string
+  readonly check?: "number-truthiness" | "array-presence"
   readonly reason: string
   readonly line: number
   readonly filePath: string
@@ -64,16 +67,18 @@ export interface TrustBoundaryNote {
     | "aliasing-mutation"
     | "unlowerable-expr"
     | "loose-equality"
+    | "mixed-numeric"
     | "utf16-surrogate-pair"
+    | "utf16-index"
 }
 
 export type IrType =
-  | { readonly kind: "prim"; readonly name: "int" | "real" | "bool" | "string" | "nat" | "unit" }
-  | { readonly kind: "option"; readonly inner: IrType }
+  | { readonly kind: "prim"; readonly name: "int" | "real" | "bool" | "string" | "nat" | "unit"; readonly runtime?: "bigint"; readonly mathematical?: true }
+  | { readonly kind: "option"; readonly holeOnly?: true; readonly inner: IrType; readonly absence?: "undefined" | "null" | "both"; readonly absentOnly?: true }
   | { readonly kind: "result"; readonly ok: IrType; readonly err: IrType }
   | { readonly kind: "seq"; readonly elem: IrType }
   | { readonly kind: "set"; readonly elem: IrType }
-  | { readonly kind: "map"; readonly key: IrType; readonly value: IrType }
+  | { readonly kind: "map"; readonly key: IrType; readonly value: IrType; readonly objectProperties?: true }
   | { readonly kind: "tuple"; readonly elems: readonly IrType[] }
   | { readonly kind: "named"; readonly name: string; readonly typeArgs?: readonly IrType[] }
   | { readonly kind: "literal"; readonly value: string | number | boolean }
@@ -83,11 +88,14 @@ export interface IrField {
   readonly name: string
   readonly type: IrType
   readonly optional?: boolean
+  /** Type before the optional modifier added the missing-key undefined. */
+  readonly requiredType?: IrType
+  readonly ownKey?: string
 }
 
 export interface IrVariant {
   readonly name: string
-  readonly tag?: string
+  readonly tag?: string | number | boolean
   readonly fields: readonly IrField[]
 }
 
@@ -105,53 +113,120 @@ export type IrTypeDecl =
 
 export type IrBinOp = "+" | "-" | "*" | "/" | "%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "==>" | "<==>" | "in" | "!in"
 
+export type IrArrayEdit = {
+  readonly operation: "push" | "unshift" | "pop" | "shift" | "reverse"
+  readonly spread: readonly number[]
+}
+
+export type IrRecordProperty = { readonly name: string; readonly value: IrExpr; readonly ownKey?: string }
+
 export type IrExpr =
   | { readonly kind: "int"; readonly value: number; readonly raw?: string }
-  | { readonly kind: "real"; readonly value: number; readonly raw?: string }
+  | { readonly kind: "real"; readonly value: number; readonly raw?: string; readonly binary64?: true }
   | { readonly kind: "bool"; readonly value: boolean }
   | { readonly kind: "string"; readonly value: string }
   | { readonly kind: "null"; readonly isUndefined?: boolean }
   | { readonly kind: "result" }
   | { readonly kind: "var"; readonly name: string }
   | { readonly kind: "old"; readonly expr: IrExpr }
-  | { readonly kind: "field"; readonly target: IrExpr; readonly field: string }
-  | { readonly kind: "index"; readonly target: IrExpr; readonly index: IrExpr }
+  | { readonly kind: "field"; readonly target: IrExpr; readonly field: string; readonly ownKey?: string; readonly unwrapOption?: true; readonly access?: "required" | "optional" }
+  | { readonly kind: "index"; readonly target: IrExpr; readonly index: IrExpr; readonly arraySlot?: IrType; readonly access?: "required" | "optional" }
+  | { readonly kind: "indexUpdate"; readonly target: IrExpr; readonly index: IrExpr; readonly value: IrExpr }
+  | { readonly kind: "tupleItem"; readonly target: IrExpr; readonly position: number; readonly type: IrType }
+  | { readonly kind: "seqInit"; readonly mapSlots?: true; readonly len: IrExpr; readonly name: string; readonly guard: IrExpr; readonly body: IrExpr; readonly elemType: IrType }
+  | { readonly kind: "mapInit"; readonly target: IrExpr; readonly name: string; readonly keyType: IrType; readonly body: IrExpr; readonly valueType: IrType }
   | { readonly kind: "len"; readonly target: IrExpr }
-  | { readonly kind: "binop"; readonly op: IrBinOp; readonly left: IrExpr; readonly right: IrExpr }
+  | {
+      readonly kind: "binop"
+      readonly op: IrBinOp
+      readonly left: IrExpr
+      readonly right: IrExpr
+      readonly strict?: boolean
+      readonly snapshotEquality?: true
+      readonly division?: "number" | "bigint"
+    }
   | { readonly kind: "unop"; readonly op: "!" | "-"; readonly expr: IrExpr }
   | { readonly kind: "ternary"; readonly cond: IrExpr; readonly thenExpr: IrExpr; readonly elseExpr: IrExpr }
-  | { readonly kind: "let"; readonly name: string; readonly value: IrExpr; readonly body: IrExpr }
-  | { readonly kind: "call"; readonly name: string; readonly args: readonly IrExpr[] }
+  | {
+      readonly kind: "let"
+      readonly name: string
+      readonly value: IrExpr
+      readonly body: IrExpr
+      readonly bindingType?: IrType
+      readonly checks?: readonly IrExpr[]
+      readonly structuralView?: { readonly source: IrType; readonly target: IrType; readonly fields: readonly string[] }
+    }
+  | {
+      readonly kind: "call"
+      readonly name: string
+      readonly args: readonly IrExpr[]
+      readonly parameterTypes?: readonly IrType[]
+      readonly typeParameters?: readonly string[]
+      readonly typeArguments?: readonly IrType[]
+      readonly returnType?: IrType
+      readonly arrayEdit?: IrArrayEdit
+      /** Source method lookup must complete before evaluating any arguments. */
+      readonly sourceMethod?: string
+      readonly ownSlotTest?: true
+      readonly integerToBinary64?: true
+      readonly numberTruthiness?: true
+    }
   | { readonly kind: "seq"; readonly elems: readonly IrExpr[] }
   | { readonly kind: "set"; readonly elems: readonly IrExpr[] }
   | { readonly kind: "map"; readonly entries: readonly { readonly key: IrExpr; readonly value: IrExpr }[] }
   | { readonly kind: "tuple"; readonly elems: readonly IrExpr[] }
-  | { readonly kind: "record"; readonly typeName: string; readonly fields: readonly { readonly name: string; readonly value: IrExpr }[] }
-  | { readonly kind: "recordUpdate"; readonly base: IrExpr; readonly updates: readonly { readonly name: string; readonly value: IrExpr }[] }
-  | { readonly kind: "datatypeCtor"; readonly ctorName: string; readonly args: readonly { readonly name: string; readonly value: IrExpr }[] }
+  | { readonly kind: "record"; readonly typeName: string; readonly fields: readonly IrRecordProperty[] }
+  | { readonly kind: "recordUpdate"; readonly base: IrExpr; readonly updates: readonly IrRecordProperty[] }
+  | { readonly kind: "datatypeCtor"; readonly ctorName: string; readonly args: readonly IrRecordProperty[] }
   | { readonly kind: "isVariant"; readonly target: IrExpr; readonly ctorName: string }
-  | { readonly kind: "quant"; readonly quantifier: "forall" | "exists"; readonly vars: readonly { readonly name: string; readonly type?: IrType }[]; readonly body: IrExpr }
+  | {
+      readonly kind: "quant"
+      readonly elementRefinement?: true
+      readonly quantifier: "forall" | "exists"
+      readonly vars: readonly { readonly name: string; readonly type?: IrType }[]
+      readonly body: IrExpr
+    }
   | { readonly kind: "raw"; readonly code: string }
 
 export type IrStmt =
-  | { readonly kind: "varDecl"; readonly name: string; readonly type?: IrType; readonly init?: IrExpr; readonly mutable: boolean }
-  | { readonly kind: "assign"; readonly target: string; readonly value: IrExpr; readonly index?: IrExpr }
+  | {
+      readonly kind: "varDecl"
+      readonly name: string
+      readonly type?: IrType
+      readonly init?: IrExpr
+      readonly mutable: boolean
+      readonly ready?: string
+      readonly frozenReference?: true
+    }
+  | {
+      readonly kind: "assign"
+      readonly target: string
+      readonly value: IrExpr
+      readonly index?: IrExpr
+      readonly mutatesReference?: "array-write" | "array-edit" | "record-field" | "map-write" | "map-edit" | "set-edit"
+      readonly referenceTarget?: IrExpr
+      /** Original collection mutation for edits lowered as a local value assignment. */
+      readonly collectionEdit?: "set-edit" | "map-edit"
+    }
   | { readonly kind: "if"; readonly cond: IrExpr; readonly thenBranch: readonly IrStmt[]; readonly elseBranch?: readonly IrStmt[] }
   | {
       readonly kind: "while"
       readonly cond: IrExpr
       readonly invariants: readonly IrExpr[]
+      /** Source invariants follow any compiler-generated bounds in the same order. */
+      readonly invariantClauses?: readonly ContractDirective[]
+      readonly explicitDecreases?: boolean
       readonly decreases: readonly IrExpr[]
       readonly body: readonly IrStmt[]
       readonly step?: readonly IrStmt[]
     }
-  | { readonly kind: "return"; readonly value?: IrExpr }
+  | { readonly kind: "return"; readonly value?: IrExpr; readonly identity?: IrExpr }
   | { readonly kind: "break" }
   | { readonly kind: "continue" }
-  | { readonly kind: "assert"; readonly expr: IrExpr }
+  | { readonly kind: "assert"; readonly expr: IrExpr; readonly errorMessage?: string }
   | { readonly kind: "block"; readonly stmts: readonly IrStmt[] }
   | { readonly kind: "expr"; readonly expr: IrExpr }
-  | { readonly kind: "ghost"; readonly code: string }
+  | { readonly kind: "ghost"; readonly name: string; readonly declare: boolean; readonly expr: IrExpr }
   | { readonly kind: "havoc"; readonly target: string; readonly type?: IrType }
 
 export interface IrParam {
@@ -167,16 +242,24 @@ export interface IrConst {
 }
 
 export interface IrFunction {
+  readonly arrayElementReads?: readonly IrType[]
   readonly name: string
   readonly dafnyName: string
   readonly params: readonly IrParam[]
   readonly returnType: IrType
   readonly typeParams: readonly string[]
+  readonly bigintArithmetic?: boolean
+  /** Generated integer result, including recursive index searches. */
+  readonly integerResult?: true
   readonly isMethod: boolean
+  /** The emitted function body is an exact scalar specification. Dafny must
+   * independently verify the imperative implementation against that body. */
+  readonly byMethod?: true
   readonly isPure: boolean
   readonly isExtern: boolean
   readonly isRecursive: boolean
   readonly requires: readonly IrExpr[]
+  readonly requiresText?: readonly string[]
   readonly ensures: readonly IrExpr[]
   readonly ensuresText?: readonly string[]
   readonly decreases: readonly IrExpr[]
@@ -186,6 +269,16 @@ export interface IrFunction {
   readonly filePath: string
   readonly hasContracts: boolean
   readonly explicitReal?: boolean
+  readonly hasReferenceModel?: boolean
+  /** Original calls replaced by their source frames. Contracts on these callees remain separate proof obligations. */
+  readonly expandedCalls?: readonly string[]
+  /** The source parameter list needs JavaScript binding semantics beyond positional assignment. */
+  readonly unresolvedCallParameters?: boolean
+  /** Integer-position operands that must use the ordered Number representation. */
+  readonly uncertifiedUtf16Inputs?: ReadonlySet<IrExpr>
+  readonly resultIdentity?: string
+  readonly resultIdentityType?: IrType
+  readonly postStateOutputs?: readonly IrParam[]
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly usesPrelude: boolean
 }
@@ -197,6 +290,11 @@ export interface IrModule {
   readonly consts: readonly IrConst[]
   readonly functions: readonly IrFunction[]
   readonly helperFunctions?: readonly IrFunction[]
+  /** Typed source bodies before identity ghosts and mutation snapshots. */
+  readonly sourceFunctions?: ReadonlyMap<string, IrFunction>
+  /** Parameter domains before Number fields are translated to solver carriers. */
+  readonly sourceTypes?: readonly IrTypeDecl[]
+  readonly orderedNumbers?: boolean
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly findings: readonly ContractFinding[]
   readonly options: Readonly<Record<string, string>>
@@ -225,6 +323,8 @@ export interface EmitDafnyResult {
 export interface TsDafnyVerifyOptions {
   readonly filePath?: string
   readonly timeoutMs?: number
+  /** Split the proof's verification conditions so the solver checks each assertion independently. */
+  readonly isolateAssertions?: boolean
   readonly seeds?: readonly number[]
   readonly backend?: BayleafBackend
   readonly bayleafPath?: string
@@ -244,6 +344,9 @@ export interface TranslatedCounterexample {
   readonly line?: number
   readonly bindings?: string
   readonly hasRawCounterexample?: boolean
+  readonly confirmedObligation?: boolean
+  readonly replayed?: true
+  readonly filePath?: string
   readonly message: string
 }
 
@@ -252,6 +355,7 @@ export interface TsDafnyVerifyResult {
   readonly status: "verified" | "sat" | "unknown" | "timeout" | "unavailable" | "error" | "skipped"
   readonly backendUsed?: "native" | "wasm"
   readonly verifiedCount: number
+  readonly verifiedFunctions?: readonly string[]
   readonly failedCount: number
   readonly members: readonly BayleafMemberOutcome[]
   readonly findings: readonly ContractFinding[]

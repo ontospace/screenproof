@@ -150,7 +150,7 @@ const isEquivalentMutant = async (ts: TsModule, origCode: string, mutCode: strin
   const combined = `${origDfy.slice(0, closeIdx)}\n  ${mutFnMatch[0].trim()}\n\n${lemma}\n}\n`
   const res = await proveDafnyWithBayleaf(combined, {
     fileName: `${origMod.name}_eq.dfy`,
-    ...(opts.timeoutMs !== undefined ? { timeoutMs: Math.min(opts.timeoutMs, 15_000) } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     ruleId: "ts-dafny/mutant-eq",
     backend: opts.backend ?? "auto",
     ...(opts.bayleafPath !== undefined ? { bayleafPath: opts.bayleafPath } : {}),

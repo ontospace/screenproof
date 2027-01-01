@@ -17,6 +17,15 @@ export const substExprDeep = (e: IrExpr, map: ReadonlyMap<string, IrExpr>): IrEx
       return { ...e, target: substExprDeep(e.target, map) }
     case "index":
       return { ...e, target: substExprDeep(e.target, map), index: substExprDeep(e.index, map) }
+    case "indexUpdate":
+      return { ...e, target: substExprDeep(e.target, map), index: substExprDeep(e.index, map), value: substExprDeep(e.value, map) }
+    case "tupleItem":
+      return { ...e, target: substExprDeep(e.target, map) }
+    case "seqInit": {
+      const filtered = new Map(map)
+      filtered.delete(e.name)
+      return { ...e, len: substExprDeep(e.len, map), guard: substExprDeep(e.guard, filtered), body: substExprDeep(e.body, filtered) }
+    }
     case "len":
       return { ...e, target: substExprDeep(e.target, map) }
     case "old":
@@ -89,6 +98,7 @@ export const collectExprsFromStmts = (stmts: readonly IrStmt[]): readonly IrExpr
         if (s.init !== undefined) out.push(s.init)
         break
       case "assign":
+        if (s.referenceTarget !== undefined) out.push(s.referenceTarget)
         if (s.index !== undefined) out.push(s.index)
         out.push(s.value)
         break
@@ -104,6 +114,7 @@ export const collectExprsFromStmts = (stmts: readonly IrStmt[]): readonly IrExpr
         if (s.value !== undefined) out.push(s.value)
         break
       case "assert":
+      case "ghost":
       case "expr":
         out.push(s.expr)
         break
@@ -114,5 +125,66 @@ export const collectExprsFromStmts = (stmts: readonly IrStmt[]): readonly IrExpr
         break
     }
   }
+  return out
+}
+
+const flattenConj = (e: IrExpr, out: IrExpr[]): void => {
+  if (e.kind === "binop" && e.op === "&&") {
+    flattenConj(e.left, out)
+    flattenConj(e.right, out)
+  } else out.push(e)
+}
+
+const unwrapDoWhileInv = (e: IrExpr): IrExpr => (e.kind === "binop" && e.op === "||" && e.left.kind === "var" && /^sp_do_\d+$/.test(e.left.name) ? e.right : e)
+
+const FLIP_BOUND_OP: Readonly<Record<string, string>> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=" }
+
+const boundLitOrVar = (e: IrExpr, env: ReadonlyMap<string, readonly [bigint, bigint]>): readonly [bigint, bigint] | undefined => {
+  if (e.kind === "int") return [BigInt(e.value), BigInt(e.value)]
+  if (e.kind === "unop" && e.op === "-" && e.expr.kind === "int") return [-BigInt(e.expr.value), -BigInt(e.expr.value)]
+  if (e.kind === "var") return env.get(e.name)
+  return undefined
+}
+
+/** Extend `baseRanges` with loop variables explicitly bounded by safe-int `while`/`do...while` invariants (verified by Dafny). */
+export const collectLoopSafeRanges = (stmts: readonly IrStmt[], baseRanges: ReadonlyMap<string, readonly [bigint, bigint]>): Map<string, readonly [bigint, bigint]> => {
+  const out = new Map<string, readonly [bigint, bigint]>(baseRanges)
+  const visit = (list: readonly IrStmt[]): void => {
+    for (const s of list) {
+      if (s.kind === "while") {
+        const conj: IrExpr[] = []
+        for (const inv of s.invariants) flattenConj(unwrapDoWhileInv(inv), conj)
+        const los = new Map<string, bigint>()
+        const his = new Map<string, bigint>()
+        for (const c of conj) {
+          if (c.kind !== "binop") continue
+          const lb = boundLitOrVar(c.left, out),
+            rb = boundLitOrVar(c.right, out)
+          const [v, op, b] =
+            c.left.kind === "var" && rb !== undefined && !out.has(c.left.name)
+              ? [c.left.name, c.op, rb]
+              : c.right.kind === "var" && lb !== undefined && !out.has(c.right.name)
+                ? [c.right.name, FLIP_BOUND_OP[c.op] ?? "", lb]
+                : []
+          if (v === undefined || b === undefined) continue
+          if (op === ">=") los.set(v, los.has(v) && los.get(v)! > b[0] ? los.get(v)! : b[0])
+          else if (op === ">") los.set(v, los.has(v) && los.get(v)! > b[0] + 1n ? los.get(v)! : b[0] + 1n)
+          else if (op === "<=") his.set(v, his.has(v) && his.get(v)! < b[1] ? his.get(v)! : b[1])
+          else if (op === "<") his.set(v, his.has(v) && his.get(v)! < b[1] - 1n ? his.get(v)! : b[1] - 1n)
+        }
+        for (const [v, lo] of los) {
+          const hi = his.get(v)
+          if (hi !== undefined && lo <= hi && lo >= -9007199254740991n && hi <= 9007199254740991n) out.set(v, [lo, hi])
+        }
+        visit(s.body)
+      } else if (s.kind === "if") {
+        visit(s.thenBranch)
+        if (s.elseBranch !== undefined) visit(s.elseBranch)
+      } else if (s.kind === "block") {
+        visit(s.stmts)
+      }
+    }
+  }
+  visit(stmts)
   return out
 }

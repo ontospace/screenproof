@@ -4,8 +4,12 @@ import { nextScreenproof, viteScreenproof, withExpoScreenproof } from "../src/bu
 import type { BundlerVerifyReport, VitePluginContextLike } from "../src/bundler/index"
 import { createTestHostBridge, fromEffectUiComponent, verifyEffectMachine, verifyEffectUi } from "../src/effect/index"
 import { compileExactContract, createExactAdapter, createExactDriver } from "../src/exact/index"
+import { verifyExactProductWithBayleaf } from "../src/frameworks/exact/compose"
+import { parseGuardAnalysis } from "../src/frameworks/exact/guards"
 import { verifyStatechart } from "../src/statechart/verify"
 import { verifyEngineReceipt } from "../src/receipt"
+import { findBayleafBinary } from "../src/verify/bayleaf"
+import { createVcCache } from "../src/verify/cache"
 
 describe("Effect 4.2 (effect/ui) and Effect 3 adapter", () => {
   test("verifies clean Query, Stream, Command concurrency, Subscription, Clock retry, and Schema specs", () => {
@@ -24,6 +28,7 @@ describe("Effect 4.2 (effect/ui) and Effect 3 adapter", () => {
           cacheKey: (p) => ["feed", p["filter"]],
           paramSamples: [{ filter: "all" }, { filter: "open" }],
           resetsPageOnKeyChange: true,
+          rejectsStalePages: true,
           dedupesPages: true,
         },
       ],
@@ -137,6 +142,16 @@ describe("Effect 4.2 (effect/ui) and Effect 3 adapter", () => {
     expect(rules.has("screenproof/effect-schema-roundtrip")).toBe(true)
     expect(rules.has("screenproof/effect-tagged-error-non-exhaustive")).toBe(true)
     expect(report.raceReports["command:bad_switch"]?.replayToken).toBeDefined()
+  })
+
+  test("clearing displayed pages does not prevent an earlier fetch from settling", () => {
+    const report = verifyEffectUi({
+      name: "feed",
+      queries: [{ id: "clear-only", kind: "infinite", cacheKey: (p) => [p.filter], resetsPageOnKeyChange: true, rejectsStalePages: false }],
+    })
+    expect(report.ok).toBe(false)
+    expect(report.diagnostics.find((d) => d.ruleId === "screenproof/effect-infinite-page-reset-race")?.replayToken).toBeDefined()
+    expect(report.receipt).toBeUndefined()
   })
 
   test("verifies Effect 3/4 TaggedEnum machines, component adapter, and TestHostBridge", async () => {
@@ -263,6 +278,46 @@ describe("Exact 0.x adapter", () => {
     expect(adapter.framework).toBe("exact")
     expect(await adapter.createDriver?.()).toBeDefined()
   })
+
+  test("keeps guard inspection tied to the declared authorization input", () => {
+    expect(parseGuardAnalysis("authorized").hasAuthGuard).toBe(true)
+    expect(parseGuardAnalysis("feature && authorized").hasAuthGuard).toBe(true)
+    expect(parseGuardAnalysis("feature || authorized").hasAuthGuard).toBe(false)
+    expect(parseGuardAnalysis("msg.isAuthorized").hasAuthGuard).toBe(false)
+    expect(parseGuardAnalysis("user.hasPermission('write')").parseError).toBeDefined()
+  })
+
+  const hasNativeBayleaf = findBayleafBinary() !== undefined
+  ;(hasNativeBayleaf ? test : test.skip)(
+    "product composition checks authorization and the actual pending request update",
+    async () => {
+      const cache = createVcCache()
+      const left = { name: "editor", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [] }
+      const id = { kind: "scalar", value: "request-1" } as const
+      const empty = { kind: "scalar", value: null } as const
+      const command = {
+        id: "fetch",
+        from: "Idle",
+        to: "Loading",
+        event: "FETCH",
+        emitsCmd: true,
+        cmdKind: "SendRequest" as const,
+        authorized: true,
+        request: { requested: id, previous: empty, next: id },
+      }
+      const rightValidCmd = { name: "sidebar", states: ["Idle", "Loading", "Ready"], initial: "Idle", transitions: [command] }
+      const rightUnauthCmd = { ...rightValidCmd, name: "sidebarBad", transitions: [{ ...command, authorized: false }] }
+      const rightBadPhaseCmd = { ...rightValidCmd, name: "sidebarBadPhase", transitions: [{ ...command, to: "Ready", request: { ...command.request, next: empty } }] }
+      const okRes = await verifyExactProductWithBayleaf(left, rightValidCmd, { backend: "native", cache })
+      const unauthRes = await verifyExactProductWithBayleaf(left, rightUnauthCmd, { backend: "native", cache })
+      const badPhaseRes = await verifyExactProductWithBayleaf(left, rightBadPhaseCmd, { backend: "native", cache })
+      expect(okRes.result.status).toBe("proved")
+      expect(okRes.result.level).toBe("smt-proved")
+      expect(unauthRes.result.status).toBe("refuted")
+      expect(badPhaseRes.result.status).toBe("refuted")
+    },
+    60_000
+  )
 })
 
 describe("Bundler build-time plugins (zero runtime overlays)", () => {

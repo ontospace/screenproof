@@ -185,8 +185,8 @@ describe("L3 lowering: rsc-boundary Z3 Flight taint reachability", () => {
   })
 })
 
-describe("L3 lowering: layout-thrash Z3 loop-carried dependency", () => {
-  test("proves loop-invariant mutually exclusive branches are thrash-free (smt-proved)", async () => {
+describe("L3 lowering: bounded layout pipeline execution", () => {
+  test("checks mutually exclusive loop-invariant branches at each modeled array size", async () => {
     const src = `
       function applyPhase(items: HTMLElement[], mode: string) {
         for (const el of items) {
@@ -207,7 +207,7 @@ describe("L3 lowering: layout-thrash Z3 loop-carried dependency", () => {
     const report = await analyzeLayoutThrash(src, "guarded.ts")
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)
-    expect(report.proofLevel).toBe(expectedSmt)
+    expect(report.proofLevel).toBe("bounded-model-checked")
   })
 
   test("catches loop-carried dependency when branch guard variable is mutated across iterations", async () => {
@@ -226,10 +226,10 @@ describe("L3 lowering: layout-thrash Z3 loop-carried dependency", () => {
     `
     const report = await analyzeLayoutThrash(src, "alternating.ts")
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe(expectedSmt)
+    expect(report.proofLevel).toBe("bounded-model-checked")
     const finding = report.findings.find((f) => f.code === "forced-reflow-loop-cycle")
     expect(finding).toBeDefined()
-    expect(finding?.level).toBe(expectedSmt)
+    expect(finding?.level).toBe("bounded-model-checked")
     expect(finding?.loopCarried).toBe(true)
     expect(finding?.cycleWitness).toContain("back-edge")
     expect(finding?.cycleWitness).toContain("dirty")
@@ -237,15 +237,15 @@ describe("L3 lowering: layout-thrash Z3 loop-carried dependency", () => {
     expect(finding?.cycleWitness ?? "").not.toMatch(RAW_SOLVER_RE)
   })
 
-  test("VirtualListScroller.tsx still fails loudly with smt-proved reflow cycle and zero contradictory proved claims", async () => {
+  test("VirtualListScroller.tsx exposes the loop-carried reflow and frame cost without a passing claim", async () => {
     const vlsPath = resolve(ROOT, "examples/jank/VirtualListScroller.tsx")
     const vlsCode = readFileSync(vlsPath, "utf8")
     const thrash = await analyzeLayoutThrash(vlsCode, "examples/jank/VirtualListScroller.tsx")
     expect(thrash.ok).toBe(false)
-    expect(thrash.proofLevel).toBe(expectedSmt)
+    expect(thrash.proofLevel).toBe("bounded-model-checked")
     const cycle = thrash.findings.find((f) => f.code === "forced-reflow-loop-cycle")
     expect(cycle).toBeDefined()
-    expect(cycle?.level).toBe(expectedSmt)
+    expect(cycle?.level).toBe("bounded-model-checked")
     expect(cycle?.loopCarried).toBe(true)
     expect(cycle?.cycleWitness).toContain("back-edge")
     expect(cycle?.cycleWitness ?? "").not.toMatch(RAW_SOLVER_RE)
@@ -257,11 +257,11 @@ describe("L3 lowering: layout-thrash Z3 loop-carried dependency", () => {
     expect(deep.verificationReceipt.proved).toEqual([])
   })
 
-  test("uses explicit fallback to static-ir-proved when z3 is unavailable", async () => {
+  test("the layout state model runs independently of Z3", async () => {
     const src = `function f(items: HTMLElement[]) { for (const el of items) { const h = el.offsetHeight; el.style.width = h + "px" } }`
     const report = await analyzeLayoutThrash(src, "fallback.ts", { z3Path: "/nonexistent/z3" })
     expect(report.ok).toBe(false)
-    expect(report.proofLevel).toBe("static-ir-proved")
+    expect(report.proofLevel).toBe("bounded-model-checked")
     expect(report.findings.some((f) => f.code === "forced-reflow-loop-cycle")).toBe(true)
   })
 })

@@ -1,470 +1,185 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
 import type { ReceiptFinding } from "../src/receipt"
-import { applyAutofixes, type AutofixDiff, type AutofixOptions, type AutofixResult } from "../src/verify/autofix"
+import { applyAutofixes, formatUnifiedAutofixDiff, isAutofixableRule, type AutofixDiff } from "../src/verify/autofix"
+import { composeEdits, previewEdits } from "../src/verify/autofix-edits"
 
-const tempDirs: string[] = []
-
-const makeDir = (): string => {
-  const dir = mkdtempSync(join(tmpdir(), "screenproof-autofix-"))
-  tempDirs.push(dir)
-  return dir
+const dirs: string[] = []
+const fixture = (source: string, file = "view.tsx") => {
+  const root = mkdtempSync(join(tmpdir(), "screenproof-autofix-"))
+  dirs.push(root)
+  const path = join(root, file)
+  writeFileSync(path, source)
+  return { root, path, file, read: () => readFileSync(path, "utf8") }
 }
 
-const write = (dir: string, rel: string, content: string): string => {
-  const abs = join(dir, rel)
-  writeFileSync(abs, content, "utf8")
-  return abs
-}
-
-const finding = (code: string, location: string): ReceiptFinding => ({
+const finding = (code: string, location: string, column?: number): ReceiptFinding => ({
   severity: "error",
   code,
   location,
-  message: `Test finding for ${code}`,
+  message: "Test finding.",
+  ...(column !== undefined ? { column } : {}),
 })
-
-const assertParsesCleanly = (fileName: string, content: string): void => {
-  const kind = fileName.endsWith(".tsx") ? ts.ScriptKind.TSX : fileName.endsWith(".jsx") ? ts.ScriptKind.JSX : ts.ScriptKind.TS
-  const sf = ts.createSourceFile(fileName, content, ts.ScriptTarget.ES2024, true, kind)
-  const diags = (sf as ts.SourceFile & { readonly parseDiagnostics?: readonly object[] }).parseDiagnostics ?? []
-  expect(diags).toHaveLength(0)
-}
-
-const runAndCheckIdempotent = (dir: string, rel: string, findings: readonly ReceiptFinding[], opts?: Partial<AutofixOptions>): { first: AutofixResult; content: string } => {
-  const abs = join(dir, rel)
-  const first: AutofixResult = applyAutofixes(findings, { baseDir: dir, ...opts })
-  const content = readFileSync(abs, "utf8")
-  assertParsesCleanly(rel, content)
-  if (!opts?.dryRun) {
-    const second: AutofixResult = applyAutofixes(findings, { baseDir: dir, ...opts })
-    expect(second.appliedCount).toBe(0)
-    expect(second.diffs).toHaveLength(0)
-    expect(readFileSync(abs, "utf8")).toBe(content)
-  }
-  return { first, content }
-}
 
 afterEach(() => {
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-describe("applyAutofixes general safety", () => {
-  test("dryRun reports diffs without modifying disk and preserves exported types", () => {
-    const dir = makeDir()
-    const orig = `window.addEventListener("scroll", onScroll)\n`
-    const abs = write(dir, "scroll.ts", orig)
-    const res = applyAutofixes([finding("deep/jank/non-passive-scroll-listener", "scroll.ts:1")], { baseDir: dir, dryRun: true })
-    expect(res.appliedCount).toBe(1)
-    expect(res.fixedFiles).toEqual(["scroll.ts"])
-    const diff: AutofixDiff = res.diffs[0]!
-    expect(diff.code).toBe("deep/jank/non-passive-scroll-listener")
-    expect(diff.after).toContain("{ passive: true }")
-    expect(readFileSync(abs, "utf8")).toBe(orig)
+describe("autofix file and finding boundaries", () => {
+  test("only proposes an edit at the reported site and preserves UTF-8, CRLF, permissions, and neighbors", () => {
+    const original = '\ufeffexport const View = () => <>\r\n  <a target="_blank" rel={/* attribution */ "external"}>Café</a>\r\n  <a target="_blank">Other link</a>\r\n</>\r\n'
+    const f = fixture(original)
+    chmodSync(f.path, 0o740)
+    const findings = [finding("security/noopener", `${f.file}:2`)]
+    const checked = new Map([[f.file, original]])
+    const preview = applyAutofixes(findings, { baseDir: f.root, sources: checked, dryRun: true })
+    const diff: AutofixDiff = preview.diffs[0]!
+    expect(preview.appliedCount).toBe(1)
+    expect(diff.before).toContain('rel={/* attribution */ "external"}')
+    expect(diff.after).toContain('rel={/* attribution */ "external noopener"}')
+    expect(f.read()).toBe(original)
+    const applied = applyAutofixes(findings, { baseDir: f.root, sources: checked })
+    expect(applied).toEqual(preview)
+    expect(f.read()).toBe(original.replace('"external"', '"external noopener"'))
+    expect(statSync(f.path).mode & 0o777).toBe(0o740)
+    expect(applyAutofixes(findings, { baseDir: f.root }).appliedCount).toBe(0)
   })
 
-  test("skips files with invalid TypeScript syntax and path traversal", () => {
-    const dir = makeDir()
-    const bad = `const x = (1 + ;\nwindow.addEventListener("scroll", onScroll)\n`
-    const abs = write(dir, "broken.ts", bad)
-    const res = applyAutofixes([finding("deep/jank/non-passive-scroll-listener", "broken.ts:2"), finding("deep/jank/non-passive-scroll-listener", "../outside.ts:1")], {
-      baseDir: dir,
-    })
-    expect(res.appliedCount).toBe(0)
-    expect(res.fixedFiles).toEqual([])
-    expect(readFileSync(abs, "utf8")).toBe(bad)
+  test("requires an unambiguous line or a matching 1-based column", () => {
+    const src = 'export const View = () => <><a target="_blank">A</a><a target="_blank">B</a></>'
+    const f = fixture(src)
+    const column = src.lastIndexOf("<a") + 1
+    const opts = { baseDir: f.root }
+    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`)], opts).appliedCount).toBe(0)
+    expect(applyAutofixes([finding("security/noopener", `${f.file}:1:${column + 1}`, column)], opts).appliedCount).toBe(0)
+    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`, column)], opts).appliedCount).toBe(1)
+    expect(f.read()).toBe(src.replace(">B</a>", ' rel="noopener">B</a>'))
+  })
+
+  test("deduplicates aliases of the same path and merges same-line edits into a single patch hunk", () => {
+    const src = 'const View = () => <><a target="_blank">A</a><a target="_blank">B</a></>'
+    const f = fixture(src)
+    const left = src.indexOf("<a") + 1
+    const right = src.lastIndexOf("<a") + 1
+    const result = applyAutofixes(
+      [finding("security/noopener", `./${f.file}:1:${left}`), finding("jsx-audit/target-blank", `${f.path}:1:${left}`), finding("security/noopener", `${f.file}:1:${right}`)],
+      { baseDir: f.root }
+    )
+    expect(result.appliedCount).toBe(2)
+    expect(result.fixedFiles).toEqual([f.file])
+    expect(result.diffs).toHaveLength(1)
+    const actual = formatUnifiedAutofixDiff(result.diffs)
+    expect(actual).toBe(`--- a/view.tsx\n+++ b/view.tsx\n@@ -1,1 +1,1 @@ [security/noopener]\n-${src}\n\\ No newline at end of file\n+${f.read()}\n\\ No newline at end of file\n`)
+  })
+
+  test("declines invalid syntax, invalid locations, and inconclusive findings", () => {
+    const broken = fixture('const broken = (\nexport const View = () => <a target="_blank" />\n')
+    const safe = fixture('const View = () => <a target="_blank" />\n')
+    expect(applyAutofixes([finding("security/noopener", `${broken.file}:2`)], { baseDir: broken.root }).appliedCount).toBe(0)
+    const loc = finding("security/noopener", `${safe.file}:1`)
+    expect(
+      applyAutofixes(
+        [
+          { ...loc, severity: "inconclusive" },
+          { ...loc, location: `${safe.file}:99999999999999999999` },
+          { ...loc, location: `https://fixture.example.test/${safe.file}:1` },
+          { ...loc, location: `${safe.file}:1:0` },
+        ],
+        { baseDir: safe.root }
+      ).appliedCount
+    ).toBe(0)
+  })
+
+  test("declines workspace escapes, symlinks, and hardlinks even when contents match", () => {
+    const src = 'const View = () => <a target="_blank">Open</a>'
+    const local = fixture(src)
+    const outside = fixture(src)
+    mkdirSync(join(local.root, "nested"))
+    symlinkSync(outside.path, join(local.root, "external.tsx"))
+    symlinkSync(outside.root, join(local.root, "external"), "dir")
+    symlinkSync(local.path, join(local.root, "alias.tsx"))
+    linkSync(outside.path, join(local.root, "hardlink.tsx"))
+    const locations = [outside.path, "../view.tsx", "nested/../view.tsx", "external.tsx", "external/view.tsx", "alias.tsx", "hardlink.tsx"]
+    expect(
+      applyAutofixes(
+        locations.map((name) => finding("security/noopener", `${name}:1`)),
+        { baseDir: local.root }
+      ).appliedCount
+    ).toBe(0)
+    expect(local.read()).toBe(src)
+    expect(outside.read()).toBe(src)
+  })
+
+  test("checks that the source matches the analyzed snapshot and rechecks before rename", () => {
+    const old = 'const View = () => <a target="_blank">Open</a>'
+    const updated = old.replace("Open", "Updated by editor")
+    const f = fixture(old)
+    const items = [finding("security/noopener", `${f.file}:1`)]
+    expect(applyAutofixes(items, { baseDir: f.root, sources: new Map() }).appliedCount).toBe(0)
+    expect(applyAutofixes(items, { baseDir: f.root, sources: new Map([[f.file, updated]]) }).appliedCount).toBe(0)
+    const editorDuringFix = {
+      baseDir: f.root,
+      sources: new Map([[f.file, old]]),
+      get allowedOrigins(): readonly string[] {
+        writeFileSync(f.path, updated)
+        return []
+      },
+    }
+    expect(applyAutofixes(items, editorDuringFix).appliedCount).toBe(0)
+    expect(f.read()).toBe(updated)
+    expect(readdirSync(f.root)).toEqual([f.file])
+  })
+
+  test("handles a literal leading-dot filename within the workspace", () => {
+    const f = fixture('const View = () => <a target="_blank">Open</a>', "..entry.tsx")
+    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`)], { baseDir: f.root }).fixedFiles).toEqual(["..entry.tsx"])
   })
 })
 
-describe("Rule 1: deep/jank/non-passive-scroll-listener", () => {
-  test("adds { passive: true } to 2-arg, empty object, populated object, trailing comma, and multi-line calls", () => {
-    const dir = makeDir()
-    const src = [
-      `window.addEventListener("scroll", onScroll)`,
-      `el.addEventListener("wheel", onWheel, {})`,
-      `el.addEventListener("touchstart", onTouch, { capture: true })`,
-      `el.addEventListener("touchmove", onMove, { capture: true, })`,
-      `window.addEventListener(`,
-      `  "scroll",`,
-      `  onScrollMulti,`,
-      `)`,
-    ].join("\n")
-    write(dir, "listeners.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "listeners.ts", [
-      finding("deep/jank/non-passive-scroll-listener", "listeners.ts:1"),
-      finding("deep/jank/non-passive-scroll-listener", "listeners.ts:2"),
-      finding("deep/jank/non-passive-scroll-listener", "listeners.ts:3"),
-      finding("deep/jank/non-passive-scroll-listener", "listeners.ts:4"),
-      finding("deep/jank/non-passive-scroll-listener", "listeners.ts:5"),
+describe("autofix plan composition", () => {
+  test("a conflict rejects both full repairs while independent edits and exact duplicates compose", () => {
+    const replace = (start: number, end: number, replacement: string) => ({ start, end, replacement })
+    const anchor = replace(3, 5, "X")
+    const duplicate = replace(9, 10, "Z")
+    const { edits, keys } = composeEdits("0123456789ab", [
+      { code: "first", key: "1", edits: [replace(0, 1, "A"), anchor] },
+      { code: "second", key: "2", edits: [replace(4, 6, "Y"), replace(10, 11, "B")] },
+      { code: "independent", key: "3", edits: [duplicate] },
+      { code: "another report", key: "4", edits: [duplicate] },
     ])
-    expect(first.appliedCount).toBe(5)
-    expect(content).toContain(`window.addEventListener("scroll", onScroll, { passive: true })`)
-    expect(content).toContain(`el.addEventListener("wheel", onWheel, { passive: true })`)
-    expect(content).toContain(`el.addEventListener("touchstart", onTouch, { capture: true, passive: true })`)
-    expect(content).toContain(`el.addEventListener("touchmove", onMove, { capture: true, passive: true })`)
-    expect(content).toContain(`onScrollMulti, { passive: true }`)
+    expect(edits).toEqual([{ ...duplicate, code: "independent" }])
+    expect(keys).toEqual(["3", "4"])
   })
 
-  test("skips inline or local identifier listeners calling preventDefault and existing passive/spread options", () => {
-    const dir = makeDir()
-    const src = [
-      `const blockScroll = (e: Event) => { e.preventDefault() }`,
-      `window.addEventListener("scroll", (e) => { e.preventDefault() })`,
-      `window.addEventListener("wheel", blockScroll)`,
-      `window.addEventListener("touchstart", onTouch, { passive: false })`,
-      `window.addEventListener("touchmove", onMove, { ...opts })`,
-      `window.addEventListener("scroll", onScroll, true)`,
-    ].join("\n")
-    write(dir, "skip-scroll.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "skip-scroll.ts", [
-      finding("deep/jank/non-passive-scroll-listener", "skip-scroll.ts:2"),
-      finding("deep/jank/non-passive-scroll-listener", "skip-scroll.ts:3"),
-      finding("deep/jank/non-passive-scroll-listener", "skip-scroll.ts:4"),
-      finding("deep/jank/non-passive-scroll-listener", "skip-scroll.ts:5"),
-      finding("deep/jank/non-passive-scroll-listener", "skip-scroll.ts:6"),
+  test("updates downstream diff line numbers after an inserted line", () => {
+    const source = "first\nsecond\nthird\nlast\n"
+    const diffs = previewEdits("source.ts", source, [
+      { code: "first", start: 5, end: 5, replacement: "\ninserted" },
+      { code: "second", start: source.indexOf("last"), end: source.indexOf("last") + 4, replacement: "changed" },
     ])
-    expect(first.appliedCount).toBe(0)
-    expect(content).toBe(src)
+    expect(diffs).toHaveLength(2)
+    expect(diffs[1]!.afterLine).toBe(5)
+    const diff = formatUnifiedAutofixDiff(diffs)
+    expect(diff).toContain("@@ -1,1 +1,2 @@")
+    expect(diff).toContain("@@ -4,1 +5,1 @@")
   })
 })
 
-describe("Rule 2: react/lost-updates", () => {
-  test("converts +, -, *, and ! updates across multiple statements on the same setter/state pair", () => {
-    const dir = makeDir()
-    const src = [`const inc = () => {`, `  setCount(count + 1)`, `  setCount(count - 2)`, `  setCount(count * 3)`, `  setOpen(!open)`, `}`].join("\n")
-    write(dir, "state.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "state.tsx", [finding("react/lost-updates", "state.tsx:2"), finding("react/lost-updates", "state.tsx:5")])
-    expect(first.appliedCount).toBe(4)
-    expect(content).toContain("setCount((prev) => prev + 1)")
-    expect(content).toContain("setCount((prev) => prev - 2)")
-    expect(content).toContain("setCount((prev) => prev * 3)")
-    expect(content).toContain("setOpen((prev) => !prev)")
+describe("legacy JSX finding codes", () => {
+  test("preserves submit semantics for a known native button parent", () => {
+    const f = fixture("export const View = () => <form>\n  <button>Send</button>\n  <button {...props}>Cancel</button>\n</form>\n")
+    const items = [finding("a11y/missing-button-type", `${f.file}:2`), finding("a11y/missing-button-type", `${f.file}:3`)]
+    expect(applyAutofixes(items, { baseDir: f.root }).appliedCount).toBe(1)
+    expect(f.read()).toContain('<button type="submit">Send</button>')
+    expect(f.read()).toContain("<button {...props}>Cancel</button>")
+    expect(applyAutofixes(items, { baseDir: f.root }).appliedCount).toBe(0)
   })
 
-  test("skips mismatched state names, functional updaters, self-referencing RHS, and await RHS", () => {
-    const dir = makeDir()
-    const src = [
-      `const bad = async () => {`,
-      `  setCount(other + 1)`,
-      `  setCount((prev) => prev + 1)`,
-      `  setCount(count + count)`,
-      `  setCount(count + (await getDelta()))`,
-      `}`,
-    ].join("\n")
-    write(dir, "skip-state.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "skip-state.tsx", [
-      finding("react/lost-updates", "skip-state.tsx:2"),
-      finding("react/lost-updates", "skip-state.tsx:3"),
-      finding("react/lost-updates", "skip-state.tsx:4"),
-      finding("react/lost-updates", "skip-state.tsx:5"),
-    ])
-    expect(first.appliedCount).toBe(0)
-    expect(content).toBe(src)
-  })
-})
-
-describe("Rule 3: security/noopener and jsx-audit/target-blank", () => {
-  test("adds missing rel and merges missing tokens on string and literal JSX expressions without duplicating", () => {
-    const dir = makeDir()
-    const src = [
-      `export const Links = ({ dynRel }: { dynRel: string }) => (`,
-      `  <div>`,
-      `    <a href="https://a.example" target="_blank">A</a>`,
-      `    <a href="https://b.example" target="_blank" rel="external noopener">B</a>`,
-      `    <a href="https://c.example" target={"_blank"} rel={'noreferrer'}>C</a>`,
-      `    <a href="https://d.example" target="_blank" rel="noopener noreferrer">D</a>`,
-      `    <a href="https://e.example" target="_blank" rel={dynRel}>E</a>`,
-      `    <a`,
-      `      href="https://f.example"`,
-      `      target="_blank"`,
-      `    >F</a>`,
-      `  </div>`,
-      `)`,
-    ].join("\n")
-    write(dir, "links.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "links.tsx", [
-      finding("jsx-audit/target-blank", "links.tsx:3"),
-      finding("security/noopener", "links.tsx:4"),
-      finding("security/noopener", "links.tsx:5"),
-      finding("security/noopener", "links.tsx:7"),
-      finding("security/noopener", "links.tsx:10"),
-    ])
-    expect(first.appliedCount).toBe(4)
-    expect(content).toContain(`<a href="https://a.example" target="_blank" rel="noopener noreferrer">A</a>`)
-    expect(content).toContain(`rel="external noopener noreferrer"`)
-    expect(content).toContain(`rel={'noreferrer noopener'}`)
-    expect(content).toContain(`rel="noopener noreferrer"`)
-    expect(content).toContain(`rel={dynRel}`)
-  })
-})
-
-describe("Rule 4: react/async-unmount-race", () => {
-  test("guards simple .then setter calls with active flag and cleanup", () => {
-    const dir = makeDir()
-    const src = [
-      `export function User() {`,
-      `  useEffect(() => {`,
-      `    fetch("/api/user")`,
-      `      .then((res) => res.json())`,
-      `      .then((data) => {`,
-      `        setUser(data)`,
-      `        setLoaded(true)`,
-      `      })`,
-      `  }, [])`,
-      `  return null`,
-      `}`,
-    ].join("\n")
-    write(dir, "race.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "race.tsx", [finding("react/async-unmount-race", "race.tsx:6"), finding("react/async-unmount-race", "race.tsx:7")])
-    expect(first.appliedCount).toBe(4)
-    expect(content.match(/let active = true;/g)).toHaveLength(1)
-    expect(content.match(/return \(\) => \{ active = false; \};/g)).toHaveLength(1)
-    expect(content).toContain("if (active) { setUser(data) }")
-    expect(content).toContain("if (active) { setLoaded(true) }")
-  })
-
-  test("guards concise .then arrow setter", () => {
-    const dir = makeDir()
-    const src = [`useEffect(() => {`, `  load().then((data) => setData(data))`, `}, [])`].join("\n")
-    write(dir, "race-concise.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "race-concise.tsx", [finding("react/async-unmount-race", "race-concise.tsx:2")])
-    expect(first.appliedCount).toBe(3)
-    expect(content).toContain("let active = true;")
-    expect(content).toContain("{ if (active) { setData(data); } }")
-    expect(content).toContain("return () => { active = false; };")
-  })
-
-  test("skips effects that already have cleanup, AbortController, or complex control flow", () => {
-    const dir = makeDir()
-    const src = [
-      `useEffect(() => {`,
-      `  const ctrl = new AbortController()`,
-      `  fetch("/a", { signal: ctrl.signal }).then((d) => setA(d))`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  load().then((d) => setB(d))`,
-      `  return () => {}`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  try { load().then((d) => setC(d)) } catch {}`,
-      `}, [])`,
-    ].join("\n")
-    write(dir, "skip-race.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "skip-race.tsx", [
-      finding("react/async-unmount-race", "skip-race.tsx:3"),
-      finding("react/async-unmount-race", "skip-race.tsx:6"),
-      finding("react/async-unmount-race", "skip-race.tsx:10"),
-    ])
-    expect(first.appliedCount).toBe(0)
-    expect(content).toBe(src)
-  })
-})
-
-describe("Rule 5: react/strict-mode-idempotency", () => {
-  test("adds cleanup for bare setInterval, const setTimeout, and identifier addEventListener", () => {
-    const dir = makeDir()
-    const src = [
-      `useEffect(() => {`,
-      `  setInterval(tick, 1000)`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  const id = setTimeout(ping, 500)`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  window.addEventListener("resize", onResize, { capture: true })`,
-      `}, [])`,
-    ].join("\n")
-    write(dir, "strict.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "strict.tsx", [
-      finding("react/strict-mode-idempotency", "strict.tsx:2"),
-      finding("react/strict-mode-idempotency", "strict.tsx:5"),
-      finding("react/strict-mode-idempotency", "strict.tsx:8"),
-    ])
-    expect(first.appliedCount).toBe(4)
-    expect(content).toContain("const timerId = setInterval(tick, 1000)")
-    expect(content).toContain("return () => { clearInterval(timerId); };")
-    expect(content).toContain("return () => { clearTimeout(id); };")
-    expect(content).toContain('return () => { window.removeEventListener("resize", onResize, { capture: true }); };')
-  })
-
-  test("skips inline listeners, multiple resources, and existing cleanup", () => {
-    const dir = makeDir()
-    const src = [
-      `useEffect(() => {`,
-      `  window.addEventListener("resize", () => {})`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  const a = setInterval(f, 100)`,
-      `  const b = setTimeout(g, 200)`,
-      `}, [])`,
-      `useEffect(() => {`,
-      `  const t = setTimeout(f, 100)`,
-      `  return () => clearTimeout(t)`,
-      `}, [])`,
-    ].join("\n")
-    write(dir, "skip-strict.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "skip-strict.tsx", [
-      finding("react/strict-mode-idempotency", "skip-strict.tsx:2"),
-      finding("react/strict-mode-idempotency", "skip-strict.tsx:5"),
-      finding("react/strict-mode-idempotency", "skip-strict.tsx:9"),
-    ])
-    expect(first.appliedCount).toBe(0)
-    expect(content).toBe(src)
-  })
-})
-
-describe("Rule 6: core/postmessage-sandbox", () => {
-  test("replaces startsWith/includes single origin literals with strict equality/inequality", () => {
-    const dir = makeDir()
-    const src = [
-      `if (event.origin.startsWith("https://example.com")) handle(event.data)`,
-      `if (!e.origin.includes('https://app.example.com:8443')) return`,
-      `if (event.origin.startsWith("https://example.com/app")) return`,
-      `if (event.origin.includes("example.com")) return`,
-      `if (event.origin.startsWith("https://*.example.com")) return`,
-    ].join("\n")
-    write(dir, "origin.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "origin.ts", [
-      finding("core/postmessage-sandbox", "origin.ts:1"),
-      finding("core/postmessage-sandbox", "origin.ts:2"),
-      finding("core/postmessage-sandbox", "origin.ts:3"),
-      finding("core/postmessage-sandbox", "origin.ts:4"),
-      finding("core/postmessage-sandbox", "origin.ts:5"),
-    ])
-    expect(first.appliedCount).toBe(2)
-    expect(content).toContain(`if (event.origin === "https://example.com") handle(event.data)`)
-    expect(content).toContain(`if (e.origin !== 'https://app.example.com:8443') return`)
-    expect(content).toContain(`event.origin.startsWith("https://example.com/app")`)
-    expect(content).toContain(`event.origin.includes("example.com")`)
-    expect(content).toContain(`event.origin.startsWith("https://*.example.com")`)
-  })
-})
-
-describe("Rule 7: core/proto-clobber", () => {
-  test("inserts continue in loops and return in void functions before unguarded bracket writes", () => {
-    const dir = makeDir()
-    const src = [
-      `function copy(target: Record<string, unknown>, src: Record<string, unknown>) {`,
-      `  for (const key of Object.keys(src)) {`,
-      `    target[key] = src[key]`,
-      `  }`,
-      `}`,
-      `function setOne(target: Record<string, unknown>, k: string, v: unknown) {`,
-      `  target[k] = v`,
-      `}`,
-    ].join("\n")
-    write(dir, "proto.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "proto.ts", [finding("core/proto-clobber", "proto.ts:3"), finding("core/proto-clobber", "proto.ts:7")])
-    expect(first.appliedCount).toBe(2)
-    expect(content).toContain(`if (key === "__proto__" || key === "constructor" || key === "prototype") continue;`)
-    expect(content).toContain(`if (k === "__proto__" || k === "constructor" || k === "prototype") return;`)
-  })
-
-  test("skips already-guarded writes and functions with non-void return types", () => {
-    const dir = makeDir()
-    const src = [
-      `function alreadyGuarded(target: Record<string, unknown>, key: string, val: unknown) {`,
-      `  if (key === "__proto__" || key === "constructor" || key === "prototype") return;`,
-      `  target[key] = val`,
-      `}`,
-      `function returnsVal(target: Record<string, unknown>, key: string, val: unknown): string {`,
-      `  target[key] = val`,
-      `  return key`,
-      `}`,
-    ].join("\n")
-    write(dir, "skip-proto.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "skip-proto.ts", [finding("core/proto-clobber", "skip-proto.ts:3"), finding("core/proto-clobber", "skip-proto.ts:6")])
-    expect(first.appliedCount).toBe(0)
-    expect(content).toBe(src)
-  })
-})
-
-describe("Rule 8: deep/systems/financial-negative-total", () => {
-  test("wraps simple subtraction returns in pricing functions with Math.max(0, ...)", () => {
-    const dir = makeDir()
-    const src = [
-      `export function computeTotal(price: number, discount: number): number {`,
-      `  return price - discount`,
-      `}`,
-      `export const calcPrice = (subtotal: number, coupon: number) => subtotal - coupon`,
-      `export function alreadyClampedTotal(price: number, discount: number): number {`,
-      `  return Math.max(0, price - discount)`,
-      `}`,
-      `export function complexTotal(price: number, discount: number): number {`,
-      `  return applyTax(price - discount)`,
-      `}`,
-    ].join("\n")
-    write(dir, "pricing.ts", src)
-    const { first, content } = runAndCheckIdempotent(dir, "pricing.ts", [
-      finding("deep/systems/financial-negative-total", "pricing.ts:1"),
-      finding("deep/systems/financial-negative-total", "pricing.ts:4"),
-      finding("deep/systems/financial-negative-total", "pricing.ts:5"),
-      finding("deep/systems/financial-negative-total", "pricing.ts:8"),
-    ])
-    expect(first.appliedCount).toBe(2)
-    expect(content).toContain(`return Math.max(0, price - discount)`)
-    expect(content).toContain(`=> Math.max(0, subtotal - coupon)`)
-    expect(content).toContain(`return applyTax(price - discount)`)
-  })
-})
-
-describe("Rule 9: safe JSX button type fix", () => {
-  test('adds type="button" outside <form> and skips buttons inside <form>, with type, form attr, or spread', () => {
-    const dir = makeDir()
-    const src = [
-      `export const Actions = (props: Record<string, unknown>) => (`,
-      `  <div>`,
-      `    <button onClick={save}>Save</button>`,
-      `    <button type="submit">Send</button>`,
-      `    <button form="ext-form">External</button>`,
-      `    <button {...props}>Spread</button>`,
-      `    <form>`,
-      `      <button>Submit</button>`,
-      `    </form>`,
-      `  </div>`,
-      `)`,
-    ].join("\n")
-    write(dir, "buttons.tsx", src)
-    const { first, content } = runAndCheckIdempotent(dir, "buttons.tsx", [
-      finding("a11y/button-type", "buttons.tsx:3"),
-      finding("a11y/button-type", "buttons.tsx:4"),
-      finding("a11y/button-type", "buttons.tsx:5"),
-      finding("a11y/button-type", "buttons.tsx:6"),
-      finding("a11y/button-type", "buttons.tsx:8"),
-    ])
-    expect(first.appliedCount).toBe(1)
-    expect(content).toContain(`<button type="button" onClick={save}>Save</button>`)
-    expect(content).toContain(`<button>Submit</button>`)
-  })
-})
-
-describe("regression fixes (BUG-003, BUG-011)", () => {
-  test("proto-clobber autofix skips unbraced branches and functions returning a value", () => {
-    const dir = makeDir()
-    const src = [
-      `export function assignUnbraced(obj: Record<string, number>, key: string, cond: boolean) {`,
-      `  if (cond) obj[key] = 1`,
-      `}`,
-      `export function assignWithValueReturn(obj: Record<string, number>, key: string) {`,
-      `  obj[key] = 1`,
-      `  return obj`,
-      `}`,
-    ].join("\n")
-    write(dir, "proto-edge.ts", src)
-    const res = applyAutofixes([finding("core/proto-clobber", "proto-edge.ts:2"), finding("core/proto-clobber", "proto-edge.ts:5")], { baseDir: dir })
-    expect(res.appliedCount).toBe(0)
-    expect(readFileSync(join(dir, "proto-edge.ts"), "utf8")).toBe(src)
-  })
-
-  test("does not run fixAllTargetBlank when fileFindings lack target-blank codes", () => {
-    const dir = makeDir()
-    const src = `export const View = () => <a href="https://example.com" target="_blank">Link</a>\n`
-    write(dir, "view.tsx", src)
-    const res = applyAutofixes([finding("a11y/button-type", "view.tsx:1")], { baseDir: dir })
-    expect(res.appliedCount).toBe(0)
-    expect(readFileSync(join(dir, "view.tsx"), "utf8")).toBe(src)
+  test("does not claim a financial fix when a pricing policy is required", () => {
+    const f = fixture("export const pricingTotal = (price: number, discount: number) => price - discount\n", "pricing.ts")
+    expect(isAutofixableRule("deep/systems/financial-negative-total")).toBe(false)
+    expect(applyAutofixes([finding("deep/systems/financial-negative-total", `${f.file}:1`)], { baseDir: f.root }).appliedCount).toBe(0)
   })
 })

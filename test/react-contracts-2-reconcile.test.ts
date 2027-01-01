@@ -10,7 +10,7 @@ describe("verifyReconcileHydration", () => {
     expect(res.findings).toEqual([])
   })
 
-  test("react-unstable-or-duplicate-key: flags unstable keys, duplicates, and key after spread", async () => {
+  test("react-unstable-or-duplicate-key: proves unstable identities and collisions with last-write spread semantics", async () => {
     const bad = await verifyReconcileHydration([
       {
         path: "src/List.tsx",
@@ -31,7 +31,9 @@ describe("verifyReconcileHydration", () => {
       },
     ])
     expect(bad.ok).toBe(false)
-    expect(bad.findings.filter((f) => f.code === "react-unstable-or-duplicate-key").length).toBe(5)
+    const keys = bad.findings.filter((f) => f.code === "react-unstable-or-duplicate-key")
+    expect(keys.map((f) => f.line).sort((x, y) => x - y)).toEqual([5, 6, 7, 9])
+    expect(keys.every((k) => k.severity === "error")).toBe(true)
     assertLegibleResult(bad)
 
     const good = await verifyReconcileHydration([
@@ -59,6 +61,7 @@ describe("verifyReconcileHydration", () => {
       {
         path: "src/Rows.tsx",
         code: `
+          import {useState} from "react"
           function CustomRow({ label }: { label: string }) {
             const [open] = useState(false)
             return <div>{label}{String(open)}</div>
@@ -99,75 +102,73 @@ describe("verifyReconcileHydration", () => {
     expect(good.findings).toEqual([])
   })
 
-  test("react-hydration-nondeterministic-render: flags direct render reads and passes effect/handler reads", async () => {
-    const bad = await verifyReconcileHydration([
-      {
-        path: "src/Clock.tsx",
-        code: `
-          export function Clock() {
-            const now = Date.now()
-            const dt = new Date()
-            const r = Math.random()
-            const w = window.innerWidth
-            const host = navigator.userAgent
-            const saved = localStorage.getItem("k")
-            const title = document.title
-            return <div>{now}{dt.toISOString()}{r}{w}{host}{saved}{title}</div>
-          }
-        `,
-      },
-    ])
-    expect(bad.ok).toBe(false)
-    expect(bad.findings.filter((f) => f.code === "react-hydration-nondeterministic-render").length).toBe(7)
+  test("react-hydration-nondeterministic-render isolates each observation on an executable SSR and browser path", async () => {
+    // An unguarded first window read stops SSR, so put each cause in its own root.
+    const readings = [
+      "Date.now()",
+      "new Date().toISOString()",
+      "Math.random()",
+      'typeof window==="undefined"?0:window.innerWidth',
+      'typeof navigator==="undefined"?"":navigator.userAgent',
+      'typeof localStorage==="undefined"?null:localStorage.getItem("k")',
+      'typeof document==="undefined"?"":document.title',
+    ]
+    const bad = await verifyReconcileHydration(
+      [
+        {
+          path: "src/Clock.tsx",
+          code: readings
+            .map(
+              (expr, i) => `
+      export function Clock${i}(){const value=${expr};return <div>{value}</div>}`
+            )
+            .join("\n"),
+        },
+      ],
+      { renderEnvironment: "both" }
+    )
+    const failures = bad.findings.filter((f) => f.code === "react-hydration-nondeterministic-render" && f.severity === "error")
+    expect(failures.map((f) => f.component).sort()).toEqual(readings.map((_, i) => "Clock" + i))
     assertLegibleResult(bad)
 
-    const good = await verifyReconcileHydration([
-      {
-        path: "src/Clock.tsx",
-        code: `
-          export function Clock({ iso }: { iso: string }) {
-            useEffect(() => {
-              void window.innerWidth
-              void document.title
-            }, [])
-            const handleSave = () => {
-              localStorage.setItem("k", iso)
-            }
-            const copy = async () => {
-              await navigator.clipboard.writeText(iso)
-            }
-            return <button onClick={handleSave} onDoubleClick={copy}>{new Date(iso).toUTCString()}</button>
-          }
-        `,
-      },
-      {
-        path: "src/NativeClock.tsx",
-        code: `
-          import { Text } from "react-native"
-          export function NativeClock() {
-            return <Text>{Date.now()}</Text>
-          }
-        `,
-      },
-    ])
-    expect(good.ok).toBe(true)
+    const good = await verifyReconcileHydration(
+      [
+        {
+          path: "src/Clock.tsx",
+          code: `
+        import {useEffect} from "react"
+        export function Clock({stamp}:{stamp:number}){
+          useEffect(()=>{void window.innerWidth; void document.title},[])
+          const save=()=>localStorage.setItem("k",String(stamp))
+          const copy=async()=>{await navigator.clipboard.writeText(String(stamp))}
+          return <button onClick={save} onDoubleClick={copy}>{new Date(stamp).toUTCString()}</button>
+        }`,
+        },
+      ],
+      { renderEnvironment: "both" }
+    )
     expect(good.findings).toEqual([])
-  })
+    expect(good.proved.some((p) => p.ruleId === "deep/react/react-hydration-nondeterministic-render")).toBe(true)
+    const native = await verifyReconcileHydration([
+      { path: "NativeClock.tsx", code: 'import {Text} from "react-native";export function NativeClock(){return <Text>{Date.now()}</Text>}' },
+    ])
+    expect(native.findings).toEqual([])
+  }, 60000)
 
-  test("react-activity-hidden-effect-assumption: flags timer child without mode awareness and passes aware child", async () => {
+  test("react-activity-hidden-effect-assumption: hiding a visible subtree must release timers, without requiring a mode prop", async () => {
     const bad = await verifyReconcileHydration([
       {
         path: "src/Poller.tsx",
         code: `
+          import {Activity,useEffect} from "react"
           function PollingWidget() {
             useEffect(() => {
-              const id = setInterval(() => {}, 1000)
-              return () => clearInterval(id)
+              setInterval(() => {}, 1000)
             }, [])
             return <div>poll</div>
           }
-          export function App() {
-            return <Activity mode="hidden"><PollingWidget /></Activity>
+          export function App({hidden}:{hidden:boolean}) {
+            return <Activity mode={hidden?"hidden":"visible"}><PollingWidget /></Activity>
           }
         `,
       },
@@ -180,22 +181,23 @@ describe("verifyReconcileHydration", () => {
       {
         path: "src/Poller.tsx",
         code: `
-          function PollingWidget({ mode }: { mode: string }) {
+          import {Activity,useEffect} from "react"
+          function PollingWidget() {
             useEffect(() => {
-              if (mode === "hidden") return
               const id = setInterval(() => {}, 1000)
               return () => clearInterval(id)
-            }, [mode])
+            }, [])
             return <div>poll</div>
           }
-          export function App() {
-            return <Activity mode="hidden"><PollingWidget mode="hidden" /></Activity>
+          export function App({hidden}:{hidden:boolean}) {
+            return <Activity mode={hidden?"hidden":"visible"}><PollingWidget /></Activity>
           }
         `,
       },
     ])
     expect(good.ok).toBe(true)
     expect(good.findings).toEqual([])
+    expect(good.proved.some((p) => p.ruleId === "deep/react/react-activity-hidden-effect-assumption")).toBe(true)
   })
 
   test("react-flight-non-serializable-prop: flags non-serializable RSC props and passes JSON / server actions", async () => {
@@ -215,7 +217,10 @@ describe("verifyReconcileHydration", () => {
       },
     ])
     expect(bad.ok).toBe(false)
-    expect(bad.findings.filter((f) => f.code === "react-flight-non-serializable-prop").length).toBe(5)
+    const rejected = bad.findings.filter((f) => f.code === "react-flight-non-serializable-prop")
+    expect(rejected).toHaveLength(3)
+    for (const name of ["onDone", "wm", "tok"]) expect(rejected.some((f) => f.severity === "error" && f.message.includes("as " + name + " "))).toBe(true)
+    for (const name of ["map", "set"]) expect(bad.proved.some((p) => p.detail?.includes("as " + name + "."))).toBe(true)
     assertLegibleResult(bad)
 
     const good = await verifyReconcileHydration([
@@ -242,6 +247,8 @@ describe("verifyReconcileHydration", () => {
       {
         path: "src/Sync.tsx",
         code: `
+          import {flushSync} from 'react-dom'
+          import {useEffect} from 'react'
           export function Sync() {
             useEffect(() => {
               flushSync(() => {})
@@ -259,6 +266,8 @@ describe("verifyReconcileHydration", () => {
       {
         path: "src/Sync.tsx",
         code: `
+          import {flushSync} from 'react-dom'
+          import {useEffect} from 'react'
           export function Sync() {
             const handleClick = () => {
               flushSync(() => {})

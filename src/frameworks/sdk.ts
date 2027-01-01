@@ -1,10 +1,13 @@
 // Public SDK for authoring, composing, and testing Screenproof framework plugins.
 import { existsSync, readFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
+import { createPluginAst, createPluginAstSync } from "../plugins/ast"
+import type { PluginAstCall, PluginAstExport, PluginAstFile, PluginAstFunction, PluginAstImport, PluginAstJsxElement, PluginAstOptions } from "../plugins/ast"
+import { loadTypeScript, type TsModule } from "../verify/ast-utils"
 import { proveDafnyWithBayleaf, type BayleafBackend } from "../verify/bayleaf"
 import { proveAgainstFrameworkKernel, type BuiltinKernelId, type ComposeKernelOptions, type ComposeKernelResult, type KernelId } from "../verify/kernel-compose"
 import { checkDafnyVacuity } from "../verify/vacuity"
-import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin } from "./registry"
+import { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin, runFramework, withFrameworkParseAst } from "./registry"
 import type {
   FrameworkKernelSpec,
   FrameworkPhase,
@@ -16,7 +19,7 @@ import type {
   FrameworkVerifyOutput,
 } from "./types"
 
-export { getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin }
+export { createPluginAst, createPluginAstSync, getFrameworkPlugin, getFrameworkPlugins, registerFrameworkPlugin, unregisterFrameworkPlugin }
 export type {
   BuiltinKernelId,
   ComposeKernelOptions,
@@ -30,6 +33,13 @@ export type {
   FrameworkVerifyContext,
   FrameworkVerifyOutput,
   KernelId,
+  PluginAstCall,
+  PluginAstExport,
+  PluginAstFile,
+  PluginAstFunction,
+  PluginAstImport,
+  PluginAstJsxElement,
+  PluginAstOptions,
 }
 
 export interface FrameworkPluginFixture {
@@ -78,7 +88,8 @@ export interface FrameworkPluginTestReport {
   readonly failures: readonly string[]
 }
 
-const RAW_SOLVER_NOISE_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
+const RAW_SOLVER_NOISE_RE =
+  /DafnyDt!|poly!|\bv_\d+__|\bcall_arg_[A-Za-z0-9_]+|_module\.|\(define-fun|\(declare-|\(assert\b|\(check-sat|\(get-model|\$Is_|\$Heap|CanCall|!val!|[∀∃⇒¬∧∨⊢λ]/i
 
 const normalizeVerify =
   (verify: FrameworkPluginInput["verify"]): FrameworkPlugin["verify"] =>
@@ -106,14 +117,18 @@ const isTsxPath = (filePath: string): boolean => /\.[jt]sx$/.test(filePath)
 const optTimeout = (ms: number | undefined): { readonly timeoutMs?: number } => (ms !== undefined ? { timeoutMs: ms } : {})
 const optBackend = (b: BayleafBackend | undefined): { readonly bayleafBackend?: BayleafBackend } => (b !== undefined ? { bayleafBackend: b } : {})
 
-const buildFixtureContext = (fixture: FrameworkPluginFixture, defaults: FrameworkPluginTestFixtures): FrameworkVerifyContext => ({
-  codeFiles: fixture.files,
-  tsxFiles: fixture.files.filter((f) => isTsxPath(f.path)),
-  allProjectPaths: fixture.files.map((f) => f.path),
-  skipSmt: fixture.skipSmt ?? false,
-  ...optTimeout(fixture.timeoutMs ?? defaults.timeoutMs),
-  ...optBackend(fixture.bayleafBackend ?? defaults.bayleafBackend),
-})
+const buildFixtureContext = (fixture: FrameworkPluginFixture, defaults: FrameworkPluginTestFixtures, ts: TsModule | undefined): FrameworkVerifyContext =>
+  withFrameworkParseAst(
+    {
+      codeFiles: fixture.files,
+      tsxFiles: fixture.files.filter((f) => isTsxPath(f.path)),
+      allProjectPaths: fixture.files.map((f) => f.path),
+      skipSmt: fixture.skipSmt ?? false,
+      ...optTimeout(fixture.timeoutMs ?? defaults.timeoutMs),
+      ...optBackend(fixture.bayleafBackend ?? defaults.bayleafBackend),
+    },
+    ts
+  )
 
 const checkCounterexampleClean = (ce: string | undefined): boolean => ce === undefined || !RAW_SOLVER_NOISE_RE.test(ce)
 
@@ -181,20 +196,52 @@ const emptyFailure = (fixture: FrameworkPluginFixture, firedIds: readonly string
 const noiseFailure = (name: string, unclean: readonly string[]): readonly string[] =>
   unclean.length > 0 ? [`positive fixture "${name}" emitted raw solver noise in counterexample(s): ${unclean.join(" | ")}`] : []
 
-const runPositiveFixture = async (plugin: FrameworkPlugin, fixture: FrameworkPluginFixture, opts: FrameworkPluginTestFixtures): Promise<FixtureCheckResult> => {
-  const output = await plugin.verify(buildFixtureContext(fixture, opts))
-  const firedRuleIds = [...new Set(output.findings.map((f) => f.code))]
+const runPositiveFixture = async (
+  plugin: FrameworkPlugin,
+  fixture: FrameworkPluginFixture,
+  opts: FrameworkPluginTestFixtures,
+  ts: TsModule | undefined
+): Promise<FixtureCheckResult> => {
+  const output = await runFramework(plugin, buildFixtureContext(fixture, opts, ts))
+  const rules = new Map(plugin.rules.map((r) => [r.id, r]))
+  const firedRuleIds = [
+    ...new Set(
+      output.findings
+        .filter((f) => {
+          const rule = rules.get(f.code)
+          return (
+            rule &&
+            f.severity !== "inconclusive" &&
+            (rule.proofLevel === "unverified" || rule.proofLevel === "ast-pattern" || (f.level !== undefined && f.level !== "unverified" && f.level !== "ast-pattern"))
+          )
+        })
+        .map((f) => f.code)
+    ),
+  ]
   const missingRuleIds = checkPositiveMissing(fixture, new Set(firedRuleIds))
   const uncleanCounterexamples = findUncleanCounterexamples(output)
   const failures = [...missingFailure(fixture.name, missingRuleIds), ...emptyFailure(fixture, firedRuleIds), ...noiseFailure(fixture.name, uncleanCounterexamples)]
   return { kind: "positive", name: fixture.name, ok: failures.length === 0, firedRuleIds, missingRuleIds, uncleanCounterexamples, failures }
 }
 
-const runNegativeFixture = async (plugin: FrameworkPlugin, fixture: FrameworkPluginFixture, opts: FrameworkPluginTestFixtures): Promise<FixtureCheckResult> => {
-  const output = await plugin.verify(buildFixtureContext(fixture, opts))
+const runNegativeFixture = async (
+  plugin: FrameworkPlugin,
+  fixture: FrameworkPluginFixture,
+  opts: FrameworkPluginTestFixtures,
+  ts: TsModule | undefined
+): Promise<FixtureCheckResult> => {
+  const output = await runFramework(plugin, buildFixtureContext(fixture, opts, ts))
   const firedRuleIds = [...new Set(output.findings.map((f) => f.code))]
   const failures = firedRuleIds.length > 0 ? [`negative fixture "${fixture.name}" reported false positive(s): ${firedRuleIds.join(", ")}`] : []
-  return { kind: "negative", name: fixture.name, ok: failures.length === 0, firedRuleIds, missingRuleIds: [], uncleanCounterexamples: [], failures }
+  const required = fixture.expectedRuleIds ?? plugin.rules.map((rule) => rule.id)
+  const missingRuleIds = required.filter((id) => {
+    const rule = plugin.rules.find((r) => r.id === id)
+    if (!rule || !output.coveredRuleIds.has(id)) return true
+    return rule.proofLevel !== "unverified" && rule.proofLevel !== "ast-pattern" && !output.proved.some((c) => (c.ruleId ?? c.subject) === id)
+  })
+  if (!required.length || missingRuleIds.length)
+    failures.push(`negative fixture "${fixture.name}" did not establish coverage for ${missingRuleIds.join(", ") || "any declared rule"}`)
+  return { kind: "negative", name: fixture.name, ok: failures.length === 0, firedRuleIds, missingRuleIds, uncleanCounterexamples: [], failures }
 }
 
 const collectKernelFailures = (kernels: readonly KernelCheckResult[]): readonly string[] =>
@@ -203,11 +250,12 @@ const collectKernelFailures = (kernels: readonly KernelCheckResult[]): readonly 
 const runFixtureList = async (
   plugin: FrameworkPlugin,
   list: readonly FrameworkPluginFixture[],
-  runner: (p: FrameworkPlugin, f: FrameworkPluginFixture, o: FrameworkPluginTestFixtures) => Promise<FixtureCheckResult>,
-  opts: FrameworkPluginTestFixtures
+  runner: (p: FrameworkPlugin, f: FrameworkPluginFixture, o: FrameworkPluginTestFixtures, ts: TsModule | undefined) => Promise<FixtureCheckResult>,
+  opts: FrameworkPluginTestFixtures,
+  ts: TsModule | undefined
 ): Promise<readonly FixtureCheckResult[]> => {
   const out: FixtureCheckResult[] = []
-  for (const fixture of list) out.push(await runner(plugin, fixture, opts))
+  for (const fixture of list) out.push(await runner(plugin, fixture, opts, ts))
   return out
 }
 
@@ -223,9 +271,10 @@ const maybeThrowReport = (report: FrameworkPluginTestReport, shouldAssert: boole
  * Throws a clear assertion error when `fixtures.assert !== false` and any check fails.
  */
 export const testFrameworkPlugin = async (plugin: FrameworkPlugin, fixtures: FrameworkPluginTestFixtures): Promise<FrameworkPluginTestReport> => {
+  const ts = await loadTypeScript()
   const kernels = await runKernelChecks(plugin, fixtures)
-  const positives = await runFixtureList(plugin, fixtures.positive ?? [], runPositiveFixture, fixtures)
-  const negatives = await runFixtureList(plugin, fixtures.negative ?? [], runNegativeFixture, fixtures)
+  const positives = await runFixtureList(plugin, fixtures.positive ?? [], runPositiveFixture, fixtures, ts)
+  const negatives = await runFixtureList(plugin, fixtures.negative ?? [], runNegativeFixture, fixtures, ts)
   const allFixtures = [...positives, ...negatives]
   const failures = [...collectKernelFailures(kernels), ...allFixtures.flatMap((f) => f.failures)]
   const report: FrameworkPluginTestReport = { schemaVersion: 1, pluginId: plugin.id, ok: failures.length === 0, kernels, fixtures: allFixtures, failures }

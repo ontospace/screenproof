@@ -136,7 +136,23 @@ describe("stress: statechart and temporal configuration bounds", () => {
     expect(temporal.inconclusive).toBe(true)
     expect(temporal.configurationCount).toBe(500)
     expect(temporal.findings).toHaveLength(3)
-    expect(temporal.findings.every((f) => !f.ok && f.reason === "inconclusive")).toBe(true)
+    expect(temporal.checkedCount).toBe(1)
+    expect(temporal.findings.map((f) => [f.propertyId, f.ok, f.reason])).toEqual([
+      ["always-alive", false, "inconclusive"],
+      ["never-impossible", false, "inconclusive"],
+      ["eventually-done", false, "cycle"],
+    ])
+    // A closed B-only cycle can avoid a_done forever. Replay the prefix
+    // and closing edge inside the explored subgraph despite the cap.
+    const { counterexample: prefix, cycle } = temporal.findings[2]!
+    expect(prefix?.[0]).toBe(expanded.initialKey)
+    expect(cycle?.length).toBeGreaterThan(0)
+    expect(prefix?.at(-1)).toBe(cycle![0])
+    const path = [...prefix!, ...cycle!.slice(1), cycle![0]!]
+    for (const [i, key] of path.entries()) {
+      expect(expanded.configurations.find((c) => c.key === key)?.tags).not.toContain("a_done")
+      if (i > 0) expect(expanded.edges.some((e) => e.fromKey === path[i - 1] && e.toKey === key && !e.guardAbstracted)).toBe(true)
+    }
   })
 
   test("500-state ring completes at cap=500 and flags inconclusive below cap", () => {
@@ -182,7 +198,23 @@ describe("stress: DBM timed automaton maxZones cap", () => {
     const uncapped = verifyTimedAutomaton(automaton, [{ kind: "invariant", id: "no-forbidden", forbiddenTag: "forbidden" }], { maxZones: 500 })
     expect(uncapped.inconclusive).toBe(false)
     expect(uncapped.zoneCount).toBeGreaterThanOrEqual(60)
-    expect(uncapped.ok).toBe(true)
+    expect(uncapped.ok).toBe(false)
+    expect(uncapped.findings).toContainEqual(
+      expect.objectContaining({
+        code: "deadlock",
+        location: "L5",
+        counterexampleTransitions: ["t_fast_0", "t_fast_1", "t_fast_2", "t_fast_3", "t_fast_4"],
+      })
+    )
+    expect(uncapped.findings).toContainEqual(expect.objectContaining({ code: "deadlock", location: "L59" }))
+
+    const fixed: TimedAutomaton = {
+      ...automaton,
+      locations: automaton.locations.map((loc) => ({ ...loc, isTerminal: loc.tags?.includes("done") })),
+      transitions: automaton.transitions.map((tx) => ({ ...tx, resets: ["x", "y"] })),
+    }
+    const verified = verifyTimedAutomaton(fixed, [{ kind: "invariant", id: "no-forbidden", forbiddenTag: "forbidden" }], { maxZones: 500 })
+    expect(verified).toMatchObject({ inconclusive: false, ok: true, zoneCount: 60, findings: [] })
   })
 })
 

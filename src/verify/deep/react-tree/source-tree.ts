@@ -1,0 +1,262 @@
+import { loadTypeScript, type TsNode, type TsSourceFile } from "../../ast-utils"
+import { findComponents, JSX_RUNTIMES, functionValue, typedInput, isNonReact, readName } from "../../react/bindings"
+import { sliceModule } from "../../react/module-slice"
+import { initializeModule, moduleDefaultKey } from "../../react/imports"
+import { createState, fork, loc, ReactExplorationLimit, type Component, type FnValue, type RunState, type Runtime, type Value } from "../../react/model"
+import { concrete } from "../../react/values"
+import { getOrCreateDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
+import type { ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
+import { deepReactHost } from "./host"
+import {
+  apiName,
+  asComponent,
+  buildPath,
+  calls,
+  childrenProps,
+  elementComponent,
+  rememberSourcePath,
+  type RootEnvironment,
+  type SourceTree,
+  type TreePath,
+  TREE_PATH_LIMIT,
+} from "./runtime"
+
+const seedCandidate = (program: DataflowProgram, sf: TsSourceFile): Component | undefined => findComponents(program, sf)[0]
+const exportsOf = (program: DataflowProgram, sf: TsSourceFile) => {
+  const mod = program.checker.getSymbolAtLocation(sf)
+  return mod === undefined
+    ? []
+    : program.checker.getExportsOfModule(mod).map((sym) => ((sym.flags & program.ts.SymbolFlags.Alias) !== 0 ? program.checker.getAliasedSymbol(sym) : sym))
+}
+
+const exportedComponents = (program: DataflowProgram, sf: TsSourceFile): readonly Component[] => {
+  const exported = exportsOf(program, sf)
+  return findComponents(program, sf).filter((c) => {
+    if (program.ts.isExportAssignment(c.node)) return true
+    return exported.some((item) => item.valueDeclaration === c.node || item.declarations?.some((decl) => decl === c.node) === true)
+  })
+}
+
+const exportedRenderBindings = (rt: Runtime, state: RunState, sf: TsSourceFile): readonly RootEnvironment[] => {
+  const { ts } = rt.program
+  return exportsOf(rt.program, sf).flatMap((sym): RootEnvironment[] => {
+    const decl = sym.valueDeclaration ?? sym.declarations?.[0]
+    if (decl === undefined || decl.getSourceFile() !== sf || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)) return []
+    const value = readName(rt, state, rt.global, decl.name)
+    if (value.kind !== "component") return []
+    const component = asComponent(value.fn, decl.name.text)
+    return [{ rt: { ...rt, component }, closure: value.fn, state: fork(state), wrapper: value, server: false }]
+  })
+}
+
+const entryCandidate = (sf: TsSourceFile, program: DataflowProgram): Component | undefined => {
+  const { ts } = program
+  const visit = (node: TsNode): Component | undefined => {
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || (ts.isFunctionDeclaration(node) && node.body !== undefined)) return { name: "module entry", node, fn: node }
+    return ts.forEachChild(node, visit)
+  }
+  return seedCandidate(program, sf) ?? visit(sf)
+}
+
+const entrySurface = (sf: TsSourceFile, program: DataflowProgram): boolean => {
+  const { ts } = program
+  const visit = (n: TsNode): true | undefined =>
+    ts.isJsxElement(n) ||
+    ts.isJsxFragment(n) ||
+    ts.isJsxSelfClosingElement(n) ||
+    (ts.isImportDeclaration(n) &&
+      ts.isStringLiteralLike(n.moduleSpecifier) &&
+      (JSX_RUNTIMES.has(n.moduleSpecifier.text) || ["react", "react-dom", "react-dom/client", "react-dom/server"].includes(n.moduleSpecifier.text)))
+      ? true
+      : ts.forEachChild(n, visit)
+  return visit(sf) === true
+}
+
+const exportedRoot = (rt: Runtime, state: RunState, comp: Component, server: boolean): RootEnvironment | undefined => {
+  const { ts } = rt.program
+  const name =
+    (ts.isFunctionDeclaration(comp.node) || ts.isVariableDeclaration(comp.node)) && comp.node.name !== undefined && ts.isIdentifier(comp.node.name) ? comp.node.name : undefined
+  const raw = name === undefined ? state.env.get(moduleDefaultKey(comp.node.getSourceFile().fileName)) : readName(rt, state, rt.global, name)
+  const fn =
+    raw?.kind === "function"
+      ? raw
+      : raw?.kind === "component"
+        ? raw.fn
+        : raw === undefined && ts.isFunctionDeclaration(comp.node)
+          ? functionValue(state, comp.fn, rt.global, comp.name)
+          : undefined
+  return fn === undefined
+    ? undefined
+    : {
+        rt: { ...rt, component: comp },
+        state,
+        closure: fn,
+        server,
+        ...(raw?.kind === "component" ? { wrapper: raw } : {}),
+      }
+}
+
+export const runtimeFor = (program: DataflowProgram, component: Component, opts: ReactTreeDeepOptions): Runtime => ({
+  program,
+  component,
+  global: { id: 0 },
+  scopeIds: new WeakMap(),
+  adapter: deepReactHost,
+  options: {
+    ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+    ...(opts.z3Path === undefined ? {} : { z3Path: opts.z3Path }),
+    ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+  },
+})
+
+export const symbolicArgs = (rt: Runtime, fn: FnValue, origin: string): readonly Value[] =>
+  fn.node.parameters.map((p, i) => typedInput(rt, p.name, `${origin}:${loc(fn.node)}:${i}`, `${origin}.${p.name.getText()}`, "input"))
+
+export const exportedFunctions = (rt: Runtime, state: RunState): readonly FnValue[] => {
+  const values = new Map<TsNode, FnValue>()
+  const { ts, program } = rt.program
+  for (const sf of program.getSourceFiles()) {
+    if (!state.initializedModules.has(sf.fileName)) continue
+    for (const item of exportsOf(rt.program, sf)) {
+      const declaration = item.valueDeclaration ?? item.declarations?.[0]
+      if (declaration === undefined) continue
+      const raw =
+        (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration)) && declaration.name !== undefined && ts.isIdentifier(declaration.name)
+          ? readName(rt, state, rt.global, declaration.name)
+          : ts.isExportAssignment(declaration)
+            ? state.env.get(moduleDefaultKey(sf.fileName))
+            : undefined
+      if (raw?.kind === "function") values.set(raw.node, raw)
+    }
+  }
+  return [...values.values()]
+}
+
+/** Lower only composed source roots to render paths. An exported component is an open entry when no concrete root host call is supplied. */
+export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
+  const ts = await loadTypeScript()
+  if (ts === undefined) return undefined
+  const program = getOrCreateDataflowProgram(ts, files)
+  const roots: RootEnvironment[] = []
+  const entryFiles = new WeakMap<Runtime, TsSourceFile>()
+  const explicit: RootEnvironment[] = []
+  const incomplete: SourceTree["incomplete"][number][] = []
+  const fallback = files.flatMap((file) => {
+    const sf = program.getSourceFile(file.path)
+    const found = sf === undefined ? undefined : seedCandidate(program, sf)
+    return found === undefined ? [] : [found]
+  })[0]
+  for (const file of files) {
+    if (opts.signal?.aborted === true) break
+    const sf = program.getSourceFile(file.path)
+    if (sf === undefined || isNonReact(program, sf)) continue
+    rememberSourcePath(sf, file.path)
+    if (!entrySurface(sf, program)) continue
+    const component = entryCandidate(sf, program) ?? fallback
+    if (component === undefined) continue
+    const rt = runtimeFor(program, component, opts)
+    const state = createState()
+    state.events = []
+    state.work = { remaining: opts.maxStateCells ?? 1_000_000, signal: opts.signal }
+    try {
+      const projection = sliceModule(rt, sf, findComponents(program, sf), true)
+      for (const loaded of initializeModule(rt, state, sf, projection)) {
+        if (loaded.kind !== "done") {
+          incomplete.push({ entry: sf, rt, state: loaded.state, reason: "Module setup did not complete." })
+          continue
+        }
+        for (const call of calls(loaded.state.events)) {
+          const target = apiName(call.target)
+          const isClientMount = target === "host:mount" || target === "host:hydrateRoot"
+          const isServerMount = target?.startsWith("host:renderTo") === true
+          if (!isClientMount && !isServerMount) continue
+          const raw = call.args[target === "host:hydrateRoot" ? 1 : 0]
+          const element = raw === undefined ? undefined : concrete(raw)
+          const closure = element?.kind === "jsx" ? elementComponent(element) : undefined
+          if (element?.kind !== "jsx" || closure === undefined) {
+            incomplete.push({ entry: sf, rt, state: loaded.state, reason: "The host render entry has no resolved root component." })
+            continue
+          }
+          const s = fork(loaded.state)
+          const server = isServerMount || target === "host:hydrateRoot"
+          const mounted = { ...rt, component: asComponent(closure, element.tag) }
+          entryFiles.set(mounted, sf)
+          explicit.push({
+            renderer: isServerMount ? "server" : target === "host:hydrateRoot" ? "hydrate" : "client",
+            rt: mounted,
+            state: s,
+            closure,
+            element,
+            input: [childrenProps(s, element)],
+            server,
+          })
+        }
+        for (const comp of exportedComponents(program, sf)) {
+          const root = exportedRoot(rt, fork(loaded.state), comp, opts.renderEnvironment === "server" || opts.renderEnvironment === "both")
+          if (root !== undefined) {
+            entryFiles.set(root.rt, sf)
+            roots.push(root)
+          }
+        }
+        for (const wrapper of exportedRenderBindings(rt, loaded.state, sf))
+          if (!roots.some((prior) => prior.wrapper?.wrapper === wrapper.wrapper?.wrapper)) {
+            entryFiles.set(wrapper.rt, sf)
+            roots.push({ ...wrapper, server: opts.renderEnvironment === "server" || opts.renderEnvironment === "both" })
+          }
+      }
+    } catch (err) {
+      if (!(err instanceof ReactExplorationLimit)) throw err
+      incomplete.push({ entry: sf, rt, state, reason: err.message })
+    }
+  }
+  const selected = explicit.length === 0 ? roots : explicit
+  const paths: TreePath[] = []
+  for (const root of selected) {
+    const entry = entryFiles.get(root.rt) ?? root.rt.component.fn.getSourceFile()
+    if (opts.signal?.aborted === true) {
+      incomplete.push({ entry, phase: "tree", rt: root.rt, state: root.state, reason: "React tree verification was cancelled." })
+      break
+    }
+    let candidates
+    root.state.work = { remaining: opts.maxStateCells ?? 1_000_000, signal: opts.signal }
+    try {
+      candidates = buildPath(root)
+    } catch (err) {
+      if (!(err instanceof ReactExplorationLimit)) throw err
+      incomplete.push({ entry, phase: "tree", rt: root.rt, state: root.state, reason: err.message })
+      continue
+    }
+    if (candidates.length >= TREE_PATH_LIMIT)
+      incomplete.push({ entry, phase: "tree", renderLimit: true, rt: root.rt, state: root.state, reason: `React tree reached ${TREE_PATH_LIMIT} render paths.` })
+    for (const outcome of candidates.slice(0, TREE_PATH_LIMIT)) {
+      if (outcome.kind === "done") paths.push({ ...outcome.value, state: outcome.state, root: root.rt, server: root.server })
+      else incomplete.push({ entry, phase: "tree", rt: root.rt, state: outcome.state, reason: "The root render did not return a complete tree." })
+    }
+  }
+  if (explicit.length > 0) return { roots: selected, paths, incomplete, program }
+  const nested = new Set(paths.flatMap((path) => path.fibers.slice(1).map((fiber) => fiber.closure.node)))
+  const entries = selected.filter((root) => !nested.has(root.closure.node))
+  if (entries.length === 0) return { roots: selected, paths, incomplete, program }
+  const active = new Set(entries.map((root) => root.rt))
+  return {
+    roots: entries,
+    paths: paths.filter((path) => active.has(path.root)),
+    incomplete: incomplete.filter((row) => active.has(row.rt) || !selected.some((root) => row.rt === root.rt)),
+    program,
+  }
+}
+
+const treeCache = new WeakMap<ReactTreeDeepOptions, WeakMap<readonly ReactTreeSourceFile[], Promise<SourceTree | undefined>>>()
+
+export const sharedSourceTree = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
+  let byFiles = treeCache.get(opts)
+  if (byFiles === undefined) {
+    byFiles = new WeakMap()
+    treeCache.set(opts, byFiles)
+  }
+  const known = byFiles.get(files)
+  if (known !== undefined) return known
+  const result = sourceTree(files, opts)
+  byFiles.set(files, result)
+  return result
+}

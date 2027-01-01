@@ -1,5 +1,5 @@
 // Raw-state mutation and derived-purity obligation helpers for Svelte 5 rune extraction.
-import type { AsyncBoundaryBranchSpec, CleanupBranchSpec, PurityBranchSpec } from "../../verify/symbolic-reactive"
+import type { AsyncBoundaryBranchSpec, AsyncBoundaryOp, CleanupBranchSpec, CleanupOp, PurityBranchSpec, PurityOp } from "../../verify/symbolic-reactive"
 import type { SvelteObligation } from "./extract"
 
 type TS = typeof import("typescript")
@@ -46,6 +46,7 @@ const puritySpec = (label: string, ws: readonly { readonly name: string; readonl
   reads: 1,
   writes: ws.length,
   ...(ws[0] !== undefined ? { writeTarget: ws[0].name } : {}),
+  ops: [{ kind: "read" }, ...ws.map((w): PurityOp => ({ kind: "write", target: w.name }))],
 })
 
 const collectDerivedBranches = (unit: SvelteCheckUnit, body: N): readonly PurityBranchSpec[] => {
@@ -56,7 +57,9 @@ const collectDerivedBranches = (unit: SvelteCheckUnit, body: N): readonly Purity
       const lbl = node.expression.getText().trim() || "if"
       out.push(puritySpec(lbl, collectDerivedWrites(unit, node.thenStatement)))
       out.push(
-        node.elseStatement !== undefined ? puritySpec(`else (${lbl})`, collectDerivedWrites(unit, node.elseStatement)) : { label: `fallthrough (${lbl})`, reads: 1, writes: 0 }
+        node.elseStatement !== undefined
+          ? puritySpec(`else (${lbl})`, collectDerivedWrites(unit, node.elseStatement))
+          : { label: `fallthrough (${lbl})`, reads: 1, writes: 0, ops: [{ kind: "read" }] }
       )
       return
     }
@@ -201,6 +204,14 @@ const hasLocalNode = (ts: TS, root: N, pred: (n: N) => boolean): boolean => {
   return found
 }
 
+const cleanupOpsFor = (acquires: boolean, disposes: boolean, isAsync: boolean): readonly CleanupOp[] => {
+  const ops: CleanupOp[] = []
+  if (acquires) ops.push("acquire")
+  if (isAsync) ops.push("await")
+  if (disposes) ops.push("dispose")
+  return ops
+}
+
 /** Extract real acquire/dispose branches across if, try/catch/finally, and early return inside `$effect`. */
 export const collectSvelteCleanupBranches = (ts: TS, body: N, isAsync: boolean, hasResource: (n: N) => boolean, hasReturnExpr: (n: N) => boolean): readonly CleanupBranchSpec[] => {
   const out: CleanupBranchSpec[] = []
@@ -209,7 +220,8 @@ export const collectSvelteCleanupBranches = (ts: TS, body: N, isAsync: boolean, 
   const push = (label: string, n: N): void => {
     const acquires = priorAcq || hasResource(n)
     const disposes = hasReturnExpr(n)
-    out.push({ label, acquires, disposes: disposes || isAsync, afterAwait: isAsync })
+    const disp = disposes || isAsync
+    out.push({ label, acquires, disposes: disp, afterAwait: isAsync, ops: cleanupOpsFor(acquires, disp, isAsync) })
   }
   for (const st of stmts) {
     if (ts.isIfStatement(st)) {
@@ -217,7 +229,9 @@ export const collectSvelteCleanupBranches = (ts: TS, body: N, isAsync: boolean, 
       push(lbl, st.thenStatement)
       if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement)
       else if (hasLocalNode(ts, st.thenStatement, (n) => ts.isReturnStatement(n))) {
-        out.push({ label: `fallthrough (${lbl})`, acquires: priorAcq || hasResource(body), disposes: hasReturnExpr(body), afterAwait: isAsync })
+        const acquires = priorAcq || hasResource(body)
+        const disposes = hasReturnExpr(body)
+        out.push({ label: `fallthrough (${lbl})`, acquires, disposes, afterAwait: isAsync, ops: cleanupOpsFor(acquires, disposes, isAsync) })
       }
     } else if (ts.isTryStatement(st)) {
       push("try", st.tryBlock)
@@ -227,7 +241,11 @@ export const collectSvelteCleanupBranches = (ts: TS, body: N, isAsync: boolean, 
       priorAcq = true
     }
   }
-  if (out.length === 0) out.push({ label: "effect", acquires: hasResource(body), disposes: hasReturnExpr(body), afterAwait: isAsync })
+  if (out.length === 0) {
+    const acquires = hasResource(body)
+    const disposes = hasReturnExpr(body)
+    out.push({ label: "effect", acquires, disposes, afterAwait: isAsync, ops: cleanupOpsFor(acquires, disposes, isAsync) })
+  }
   return out
 }
 
@@ -236,14 +254,14 @@ export const collectSvelteAsyncBranches = (
   ts: TS,
   body: N,
   label: string,
-  scanBranch: (n: N, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postCleanup: boolean }
+  scanBranch: (n: N, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postCleanup: boolean; readonly ops: readonly AsyncBoundaryOp[] }
 ): readonly AsyncBoundaryBranchSpec[] => {
   const out: AsyncBoundaryBranchSpec[] = []
   const stmts: readonly N[] = ts.isBlock(body) ? body.statements : [body]
   let seenAwait = false
   const push = (lbl: string, n: N, after: boolean): void => {
     const r = scanBranch(n, after)
-    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: r.postCleanup })
+    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: r.postCleanup, ops: r.ops })
   }
   for (const st of stmts) {
     if (ts.isIfStatement(st)) {
@@ -251,7 +269,7 @@ export const collectSvelteAsyncBranches = (
       push(lbl, st.thenStatement, seenAwait)
       if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement, seenAwait)
       else if (hasLocalNode(ts, st.thenStatement, (n) => ts.isReturnStatement(n)) && !seenAwait) {
-        out.push({ label: `fallthrough (${lbl})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false })
+        out.push({ label: `fallthrough (${lbl})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false, ops: [] })
       }
       if (hasLocalNode(ts, st, (n) => ts.isAwaitExpression(n))) seenAwait = true
     } else if (ts.isTryStatement(st)) {

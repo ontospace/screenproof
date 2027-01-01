@@ -21,73 +21,20 @@ export interface AutoProofFile {
   readonly code: string
 }
 
-/** Closed/half-open numeric interval (`null` means unbounded). */
-export interface NumericInterval {
-  readonly min: number | null
-  readonly max: number | null
-}
-
-/** Synthesized loop invariant and termination measure for a single loop statement. */
-export interface LoopInvariant {
-  readonly kind: "for-up" | "for-down" | "while-bound" | "while-two-pointer" | "while-shrink" | "generic"
-  readonly line: number
+/** An optional per-arm audit. A reachable arm has a replayed input model.
+ * Abstract feasibility is kept separate from a demonstrated execution. */
+export type BranchEvidence = {
+  readonly location: string
   readonly column: number
-  readonly indexVar: string
-  readonly lowerBound?: string
-  readonly upperBound?: string
-  readonly upperInclusive?: boolean
-  readonly lowerInclusive?: boolean
-  readonly targetCollection?: string
-  readonly step?: number
-  readonly bodyMutated?: boolean
-  readonly collectionMutated?: boolean
-  readonly rankingExpr: string
-  readonly isTerminating: boolean
-  readonly nonTerminationReason?: string
-}
-
-/** Detected non-terminating recursion site. */
-export interface RecursionIssue {
-  readonly fnName: string
-  readonly line: number
-  readonly column: number
-  readonly reason: string
-}
-
-/** Detected terminating recursive function with a structural or numeric decrease measure. */
-export interface RecursionProof {
-  readonly fnName: string
-  readonly line: number
-  readonly rankingExpr: string
-}
-
-/** Call site observed inside a function body for intra-module summary propagation. */
-export interface CallSummary {
-  readonly callee: string
-  readonly line: number
-  readonly column: number
-  readonly args: readonly (number | string | boolean | null | "empty-array" | undefined)[]
-}
-
-/** Lightweight Houdini / abstract-interpretation summary inferred for a function. */
-export interface FunctionSummary {
-  readonly name: string
-  readonly line: number
-  readonly filePath: string
-  readonly isExported: boolean
-  readonly params: readonly string[]
-  readonly paramNonNullGuards: ReadonlySet<string>
-  readonly paramNonZeroGuards: ReadonlySet<string>
-  readonly paramNonEmptyGuards: ReadonlySet<string>
-  readonly dividesByParams: ReadonlySet<string>
-  readonly indexesZeroParams: ReadonlySet<string>
-  readonly returnsNonNull: boolean
-  readonly returnsNonNegative: boolean
-  readonly returnInterval?: NumericInterval
-  readonly constantReturn?: number | string | boolean | null
-  readonly alwaysThrows: boolean
-  readonly calls: readonly CallSummary[]
-}
+  readonly condition: string
+  readonly arm: "then" | "else"
+} & (
+  | { readonly status: "inconclusive"; readonly reason: string; readonly abstractFeasible: boolean }
+  | ({ readonly level: "smt-proved" | "static-ir-proved"; readonly queryDigests: readonly string[] } & (
+      | { readonly status: "reachable"; readonly witness: readonly string[] }
+      | { readonly status: "unreachable" }
+    ))
+)
 
 /** Options controlling `runAutoProofs`. */
 export interface AutoProofOptions {
@@ -99,10 +46,13 @@ export interface AutoProofOptions {
   readonly astCache?: SharedAstCache
   readonly smtTimeoutMs?: number
   readonly includeTests?: boolean
+  /** Audit both arms of every if, or restrict the audit to file:line locations. */
+  readonly explainBranches?: true | ReadonlySet<string>
 }
 
 /** Result matching Screenproof's `FormalAuditResult` shape. */
 export interface AutoProofResult {
+  readonly branches?: readonly BranchEvidence[]
   readonly findings: readonly ReceiptFinding[]
   readonly proved: readonly ReceiptClaim[]
   readonly trustBoundary: readonly TrustBoundaryItem[]

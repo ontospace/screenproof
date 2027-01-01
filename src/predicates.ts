@@ -34,20 +34,20 @@ export const isSortedAsc = (items: readonly number[]): boolean => {
   for (let i = 1; i < items.length; i += 1) {
     //@ invariant 1 <= i && i <= items.length
     //@ invariant forall(k, (1 <= k && k < i) ==> items[k - 1] <= items[k])
-    if (items[i - 1]! > items[i]!) return false
+    if (!(items[i - 1]! <= items[i]!)) return false
   }
   return true
 }
 
 /** Return true when all strings in `items` are pairwise distinct. */
 export const allUniqueStrings = (items: readonly string[]): boolean => {
-  //@ ensures \result == forall(a, forall(b, (0 <= a && a < b && b < items.length) ==> items[a] != items[b]))
+  //@ ensures \result == forall(a, forall(b, (0 <= a && a < b && b < items.length) ==> items[a] !== items[b]))
   for (let i = 0; i < items.length; i += 1) {
     //@ invariant 0 <= i && i <= items.length
-    //@ invariant forall(a, forall(b, (0 <= a && a < i && a < b && b < items.length) ==> items[a] != items[b]))
+    //@ invariant forall(a, forall(b, (0 <= a && a < i && a < b && b < items.length) ==> items[a] !== items[b]))
     for (let j = i + 1; j < items.length; j += 1) {
       //@ invariant i + 1 <= j && j <= items.length
-      //@ invariant forall(b, (i + 1 <= b && b < j) ==> items[i] != items[b])
+      //@ invariant forall(b, (i + 1 <= b && b < j) ==> items[i] !== items[b])
       if (items[i] === items[j]) return false
     }
   }

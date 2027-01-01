@@ -1,10 +1,9 @@
-// Schema parsers (Zod/TypeBox/Valibot/JSON-Schema) and Z3 QF_LIRA/QF_S formatting & model parsing helpers.
-import { lineOf } from "../../ast-utils"
+import { lineOf, unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
+import { formatIntLit, formatRealLit } from "../../auto-proof/smt-numbers"
+import type { DataflowProgram } from "../../ts-dataflow"
+import { jsString } from "./financial-model"
 
 export { lineOf }
-type TsModule = typeof import("typescript")
-type TsSourceFile = import("typescript").SourceFile
-type TsObj = import("typescript").ObjectLiteralExpression
 
 export interface FieldSchema {
   readonly name: string
@@ -21,253 +20,234 @@ export interface FieldSchema {
   readonly enumValues?: readonly string[]
   readonly line: number
 }
-export interface ClientFieldConstraints {
-  readonly hasInput?: boolean
-  readonly inputType?: string
-  readonly min?: number
-  readonly max?: number
-  readonly minLength?: number
-  readonly maxLength?: number
-  readonly required?: boolean
-  readonly pattern?: string
-  readonly options?: readonly string[]
-  readonly nullToEmpty?: boolean
-  readonly line: number
+
+type Family = "zod" | "typebox" | "valibot"
+type Fields = Omit<FieldSchema, "name" | "line">
+interface SchemaDefinition {
+  readonly fields: readonly FieldSchema[]
+  readonly unsupported: readonly { field: string; line: number }[]
 }
 
-export const VALID_EMAIL_PROBES = ["alice+tag@sub.co.uk", "user.name@example.org", "a@b.co"]
-export const EMAIL_RE_SMT =
-  '(re.++ (re.+ (re.union (re.range "a" "z") (re.range "0" "9") (str.to_re ".") (str.to_re "_") (str.to_re "+") (str.to_re "-"))) (str.to_re "@") (re.+ (re.union (re.range "a" "z") (re.range "0" "9") (str.to_re "-"))) (re.+ (re.++ (str.to_re ".") (re.+ (re.union (re.range "a" "z") (re.range "0" "9") (str.to_re "-"))))))'
-const numMatch = (re: RegExp, text: string): number | undefined => {
-  const m = re.exec(text)
-  return m ? Number(m[1]) : undefined
-}
-const extractLiterals = (text: string): string[] => {
-  const out: string[] = []
-  for (const m of text.matchAll(/(?:(?:z|Type|v)\.[Ll]iteral\(\s*)?["']([^"']+)["']/g)) {
-    if (m[1] !== undefined) out.push(m[1])
+const namespace = (program: DataflowProgram, e: TsExpression, depth = 0): Family | undefined => {
+  if (depth > 16 || !program.ts.isIdentifier(e)) return undefined
+  const { ts } = program
+  const symbol = program.symbolOf(e)
+  const decl = symbol?.declarations?.[0]
+  if (decl && ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0)
+    return namespace(program, unwrapExpr(ts, decl.initializer), depth + 1)
+  let cursor: TsNode | undefined = decl
+  while (cursor && !ts.isImportDeclaration(cursor)) cursor = cursor.parent
+  if (cursor && ts.isImportDeclaration(cursor) && ts.isStringLiteral(cursor.moduleSpecifier)) {
+    const src = cursor.moduleSpecifier.text
+    if (/^(?:zod|@zod\/zod)(?:\/|$)/.test(src)) return "zod"
+    if (/^(?:@sinclair\/typebox|typebox)(?:\/|$)/.test(src)) return "typebox"
+    if (/^valibot(?:\/|$)/.test(src)) return "valibot"
   }
-  return out
-}
-export const smtStr = (s: string): string => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '""')}"`
-export const fmtNum = (n: number, useReal: boolean): string => {
-  if (!useReal) return n < 0 ? `(- ${Math.abs(Math.trunc(n))})` : `${Math.trunc(n)}`
-  const raw = Math.abs(n).toString()
-  const body = raw.includes(".") ? raw : `${raw}.0`
-  return n < 0 ? `(- ${body})` : body
+  if (decl) return undefined
+  return e.text === "z" ? "zod" : e.text === "Type" ? "typebox" : e.text === "v" ? "valibot" : undefined
 }
 
-const parseUnionLiterals = (text: string, re: RegExp, litRe: RegExp): string[] | undefined => {
-  const m = re.exec(text)
-  if (!m) return undefined
-  const body = m[1]
-  if (body === undefined) return undefined
-  const vals = [...body.matchAll(litRe)].flatMap((x) => (x[1] !== undefined ? [x[1]] : []))
-  return vals.length > 0 ? vals : undefined
+const numberLiteral = (program: DataflowProgram, e: TsExpression | undefined): number | undefined => {
+  if (!e) return undefined
+  const { ts } = program
+  const n = unwrapExpr(ts, e)
+  if (ts.isNumericLiteral(n)) return Number.isFinite(Number(n.text)) ? Number(n.text) : undefined
+  if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(n.operand))
+    return Number.isFinite(Number(n.operand.text)) ? -Number(n.operand.text) : undefined
+  return undefined
 }
 
-const makeNumField = (
-  name: string,
-  type: "number" | "integer",
-  nullable: boolean,
-  optional: boolean,
-  line: number,
-  min?: number,
-  max?: number,
-  exMin?: boolean,
-  exMax?: boolean
-): FieldSchema => ({
-  name,
-  type,
-  nullable,
-  optional,
-  line,
-  ...(min !== undefined ? { min } : {}),
-  ...(max !== undefined ? { max } : {}),
-  ...(exMin ? { exMin } : {}),
-  ...(exMax ? { exMax } : {}),
-})
-
-const makeStrField = (name: string, nullable: boolean, optional: boolean, line: number, isEmail: boolean, minLength?: number, maxLength?: number): FieldSchema => ({
-  name,
-  type: "string",
-  nullable,
-  optional,
-  line,
-  isEmail,
-  ...(minLength !== undefined ? { minLength } : {}),
-  ...(maxLength !== undefined ? { maxLength } : {}),
-})
-
-const parseZodField = (name: string, text: string, line: number): FieldSchema | undefined => {
-  if (!/\bz\./.test(text)) return undefined
-  const nullable = /\.(?:nullable|nullish)\(\)/.test(text) || /\bz\.null\(\)/.test(text)
-  const optional = /\.(?:optional|nullish)\(\)/.test(text)
-  if (/\bz\.string\(\)/.test(text)) {
-    const exact = numMatch(/\.length\(\s*(\d+)\s*\)/, text)
-    return makeStrField(
-      name,
-      nullable,
-      optional,
-      line,
-      /\.email\(\)/.test(text),
-      exact ?? numMatch(/\.min\(\s*(\d+)\s*\)/, text) ?? (/\.nonempty\(\)/.test(text) ? 1 : undefined),
-      exact ?? numMatch(/\.max\(\s*(\d+)\s*\)/, text)
-    )
-  }
-  if (/\bz\.number\(\)/.test(text)) {
-    const gt = numMatch(/\.gt\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text)
-    const lt = numMatch(/\.lt\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text)
-    const min = gt ?? numMatch(/\.(?:min|gte)\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text) ?? (/\.(?:positive|nonnegative)\(\)/.test(text) ? 0 : undefined)
-    const max = lt ?? numMatch(/\.(?:max|lte)\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text)
-    return makeNumField(
-      name,
-      /\.int\(\)/.test(text) ? "integer" : "number",
-      nullable,
-      optional,
-      line,
-      min,
-      max,
-      gt !== undefined || (/\.positive\(\)/.test(text) && min === 0),
-      lt !== undefined
-    )
-  }
-  const enumM = /z\.enum\(\s*\[([^\]]*)\]\s*\)/.exec(text)
-  if (enumM) return { name, type: "enum", nullable, optional, enumValues: extractLiterals(enumM[1]!), line }
-  const unionVals = parseUnionLiterals(text, /z\.union\(\s*\[([\s\S]*)\]\s*\)/, /z\.literal\(\s*["']([^"']+)["']\s*\)/g)
-  if (unionVals) return { name, type: "enum", nullable, optional, enumValues: unionVals, line }
-  return /\bz\.boolean\(\)/.test(text) ? { name, type: "boolean", nullable, optional, line } : undefined
+const constExpr = (program: DataflowProgram, raw: TsExpression, depth = 0): TsExpression => {
+  const { ts } = program
+  const expr = unwrapExpr(ts, raw)
+  if (!ts.isIdentifier(expr) || depth > 20) return expr
+  const declaration = program.symbolOf(expr)?.valueDeclaration
+  return declaration && ts.isVariableDeclaration(declaration) && declaration.initializer && (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+    ? constExpr(program, declaration.initializer, depth + 1)
+    : expr
 }
 
-const parseTypeBoxField = (name: string, text: string, line: number): FieldSchema | undefined => {
-  if (!/\bType\./.test(text)) return undefined
-  const optional = /\bType\.Optional\(/.test(text)
-  const nullable = /\bType\.Null\(/.test(text)
-  if (/\bType\.String\(/.test(text))
-    return makeStrField(name, nullable, optional, line, /format\s*:\s*["']email["']/.test(text), numMatch(/minLength\s*:\s*(\d+)/, text), numMatch(/maxLength\s*:\s*(\d+)/, text))
-  if (/\bType\.(?:Number|Integer)\(/.test(text)) {
-    const exMinVal = numMatch(/exclusiveMinimum\s*:\s*(-?\d+(?:\.\d+)?)/, text)
-    const exMaxVal = numMatch(/exclusiveMaximum\s*:\s*(-?\d+(?:\.\d+)?)/, text)
-    return makeNumField(
-      name,
-      /\bType\.Integer\(/.test(text) ? "integer" : "number",
-      nullable,
-      optional,
-      line,
-      exMinVal ?? numMatch(/\bminimum\s*:\s*(-?\d+(?:\.\d+)?)/, text),
-      exMaxVal ?? numMatch(/\bmaximum\s*:\s*(-?\d+(?:\.\d+)?)/, text),
-      exMinVal !== undefined,
-      exMaxVal !== undefined
-    )
-  }
-  const unionVals = parseUnionLiterals(text, /\bType\.Union\(\s*\[([\s\S]*)\]\s*\)/, /\bType\.Literal\(\s*["']([^"']+)["']\s*\)/g)
-  if (unionVals) return { name, type: "enum", nullable, optional, enumValues: unionVals, line }
-  return /\bType\.Boolean\(/.test(text) ? { name, type: "boolean", nullable, optional, line } : undefined
-}
-
-const parseValibotField = (name: string, text: string, line: number): FieldSchema | undefined => {
-  if (!/\bv\./.test(text)) return undefined
-  const optional = /\bv\.(?:optional|nullish)\(/.test(text)
-  const nullable = /\bv\.(?:nullable|nullish)\(/.test(text) || /\bv\.null_\(/.test(text)
-  if (/\bv\.string\(/.test(text))
-    return makeStrField(
-      name,
-      nullable,
-      optional,
-      line,
-      /v\.email\(/.test(text),
-      numMatch(/v\.minLength\(\s*(\d+)\s*\)/, text) ?? (/v\.nonEmpty\(/.test(text) ? 1 : undefined),
-      numMatch(/v\.maxLength\(\s*(\d+)\s*\)/, text)
-    )
-  if (/\bv\.number\(/.test(text))
-    return makeNumField(
-      name,
-      /v\.integer\(/.test(text) ? "integer" : "number",
-      nullable,
-      optional,
-      line,
-      numMatch(/v\.minValue\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text),
-      numMatch(/v\.maxValue\(\s*(-?\d+(?:\.\d+)?)\s*\)/, text)
-    )
-  const pickM = /v\.picklist\(\s*\[([^\]]*)\]\s*\)/.exec(text)
-  if (pickM) return { name, type: "enum", nullable, optional, enumValues: extractLiterals(pickM[1]!), line }
-  const unionVals = parseUnionLiterals(text, /v\.union\(\s*\[([\s\S]*)\]\s*\)/, /v\.literal\(\s*["']([^"']+)["']\s*\)/g)
-  if (unionVals) return { name, type: "enum", nullable, optional, enumValues: unionVals, line }
-  return /\bv\.boolean\(/.test(text) ? { name, type: "boolean", nullable, optional, line } : undefined
-}
-
-export const parseJsonSchemaProps = (ts: TsModule, sf: TsSourceFile, node: TsObj): FieldSchema[] => {
-  const propsProp = node.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf).replace(/["']/g, "") === "properties")
-  if (!propsProp || !ts.isPropertyAssignment(propsProp) || !ts.isObjectLiteralExpression(propsProp.initializer)) return []
-  const reqProp = node.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf).replace(/["']/g, "") === "required")
-  const required = new Set<string>()
-  if (reqProp && ts.isPropertyAssignment(reqProp) && ts.isArrayLiteralExpression(reqProp.initializer)) {
-    for (const el of reqProp.initializer.elements) if (ts.isStringLiteral(el)) required.add(el.text)
-  }
-  const fields: FieldSchema[] = []
-  for (const p of propsProp.initializer.properties) {
-    if (!ts.isPropertyAssignment(p) || !ts.isObjectLiteralExpression(p.initializer)) continue
-    const name = p.name.getText(sf).replace(/["']/g, "")
-    const txt = p.initializer.getText(sf)
-    const getNum = (k: string): number | undefined => numMatch(new RegExp(`["']?${k}["']?\\s*:\\s*(-?\\d+(?:\\.\\d+)?)`), txt)
-    const typeM = /["']?type["']?\s*:\s*["'](string|number|integer|boolean)["']/.exec(txt)
-    const enumM = /["']?enum["']?\s*:\s*\[([^\]]*)\]/.exec(txt)
-    const [min, max, minLength, maxLength] = [getNum("minimum"), getNum("maximum"), getNum("minLength"), getNum("maxLength")]
-    fields.push({
-      name,
-      type: enumM ? "enum" : ((typeM?.[1] as "string" | "number" | "integer" | "boolean") ?? "string"),
-      nullable: /["']?nullable["']?\s*:\s*true/.test(txt) || /type["']?\s*:\s*\[[^\]]*["']null["']/.test(txt),
-      optional: !required.has(name),
-      ...(min !== undefined ? { min } : {}),
-      ...(max !== undefined ? { max } : {}),
-      ...(minLength !== undefined ? { minLength } : {}),
-      ...(maxLength !== undefined ? { maxLength } : {}),
-      isEmail: /["']?format["']?\s*:\s*["']email["']/.test(txt),
-      ...(enumM ? { enumValues: extractLiterals(enumM[1]!) } : {}),
-      line: lineOf(sf, p),
-    })
+const objectFields = (program: DataflowProgram, raw: TsExpression, depth = 0): Map<string, TsExpression> | undefined => {
+  const { ts } = program
+  const expr = constExpr(program, raw)
+  if (!ts.isObjectLiteralExpression(expr) || depth > 24) return undefined
+  const fields = new Map<string, TsExpression>()
+  for (const p of expr.properties) {
+    if (ts.isSpreadAssignment(p)) {
+      const nested = objectFields(program, p.expression, depth + 1)
+      if (!nested) return undefined
+      for (const [key, value] of nested) fields.set(key, value)
+    } else if (ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) fields.set(p.name.text, p.initializer)
+    else if (ts.isShorthandPropertyAssignment(p)) {
+      const d = program.checker.getShorthandAssignmentValueSymbol(p)?.valueDeclaration
+      if (!d || !ts.isVariableDeclaration(d) || !d.initializer || (d.parent.flags & ts.NodeFlags.Const) === 0) return undefined
+      fields.set(p.name.text, d.initializer)
+    } else return undefined
   }
   return fields
 }
 
-export const parseSchemaObjectCall = (ts: TsModule, sf: TsSourceFile, n: import("typescript").CallExpression, out: Map<string, FieldSchema>): void => {
-  if (!ts.isPropertyAccessExpression(n.expression) || !n.arguments[0] || !ts.isObjectLiteralExpression(n.arguments[0])) return
-  const callee = n.expression.getText(sf)
-  const parser = callee === "z.object" ? parseZodField : callee === "Type.Object" ? parseTypeBoxField : callee === "v.object" ? parseValibotField : undefined
-  if (!parser) return
-  for (const p of n.arguments[0].properties) {
-    if (!ts.isPropertyAssignment(p)) continue
-    const f = parser(p.name.getText(sf).replace(/["']/g, ""), p.initializer.getText(sf), lineOf(sf, p))
-    if (f) out.set(f.name, f)
+const stringValues = (program: DataflowProgram, raw: TsExpression): string[] | undefined => {
+  const e = constExpr(program, raw)
+  return program.ts.isArrayLiteralExpression(e) && e.elements.every(program.ts.isStringLiteral)
+    ? e.elements.flatMap((v) => (program.ts.isStringLiteral(v) ? [v.text] : []))
+    : undefined
+}
+const simple = (type: Fields["type"]): Fields => ({ type, optional: false, nullable: false })
+
+const bounds = (field: Fields, mode: string, value: number | undefined): Fields | undefined => {
+  if (mode === "int" || mode === "integer") return field.type === "number" ? { ...field, type: "integer" } : undefined
+  if (mode === "email") return field.type === "string" ? { ...field, isEmail: true } : undefined
+  if (mode === "nonempty" || mode === "nonEmpty") return field.type === "string" ? { ...field, minLength: Math.max(field.minLength ?? 0, 1) } : undefined
+  if (mode === "optional" || mode === "nullable" || mode === "nullish")
+    return { ...field, optional: field.optional || mode !== "nullable", nullable: field.nullable || mode !== "optional" }
+  if ((mode === "nonnegative" || mode === "positive") && (field.type === "number" || field.type === "integer")) return bounds(field, mode === "positive" ? "gt" : "gte", 0)
+  if (value === undefined || !Number.isFinite(value)) return undefined
+  if (field.type === "string" && Number.isSafeInteger(value) && value >= 0) {
+    if (mode === "min" || mode === "minLength") return { ...field, minLength: Math.max(field.minLength ?? 0, value) }
+    if (mode === "max" || mode === "maxLength") return { ...field, maxLength: Math.min(field.maxLength ?? Infinity, value) }
+    if (mode === "length") return { ...field, minLength: Math.max(field.minLength ?? 0, value), maxLength: Math.min(field.maxLength ?? Infinity, value) }
   }
+  if (field.type === "number" || field.type === "integer") {
+    if (["min", "minimum", "gte", "gt", "minValue", "exclusiveMinimum"].includes(mode)) {
+      if (field.min !== undefined && field.min > value) return field
+      const exMin = mode === "gt" || mode === "exclusiveMinimum" || (!!field.exMin && field.min === value)
+      return { ...field, min: value, exMin }
+    }
+    if (["max", "maximum", "lte", "lt", "maxValue", "exclusiveMaximum"].includes(mode)) {
+      if (field.max !== undefined && field.max < value) return field
+      const exMax = mode === "lt" || mode === "exclusiveMaximum" || (!!field.exMax && field.max === value)
+      return { ...field, max: value, exMax }
+    }
+  }
+  return undefined
 }
 
+const parseOptions = (p: DataflowProgram, field: Fields, expr: TsExpression | undefined): Fields | undefined => {
+  if (!expr) return field
+  const opts = objectFields(p, expr)
+  if (!opts) return undefined
+  let result: Fields | undefined = field
+  for (const [key, value] of opts) {
+    if (!result) return undefined
+    const resolved = constExpr(p, value)
+    if (key === "format" && p.ts.isStringLiteral(resolved) && resolved.text === "email") result = bounds(result, "email", undefined)
+    else if (key === "nullable" && resolved.kind === p.ts.SyntaxKind.TrueKeyword) result = bounds(result, key, undefined)
+    else if (key !== "type" && key !== "enum" && key !== "description" && key !== "title" && key !== "default") result = bounds(result, key, numberLiteral(p, resolved))
+  }
+  return result
+}
+
+const parseField = (p: DataflowProgram, raw: TsExpression, family: Family, depth = 0): Fields | undefined => {
+  if (depth > 32) return undefined
+  const { ts } = p
+  const e = constExpr(p, raw)
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(e.expression)) return undefined
+  const method = e.expression.name.text
+  const source = constExpr(p, e.expression.expression)
+  const args = e.arguments
+  const from = namespace(p, source)
+  if (family === "zod" && from === undefined && ts.isCallExpression(source)) {
+    const field = parseField(p, source, family, depth + 1)
+    return field ? bounds(field, method, numberLiteral(p, args[0] && constExpr(p, args[0]))) : undefined
+  }
+  if (from !== family) return undefined
+  const normalized = method.toLowerCase()
+  if (["string", "number", "integer", "boolean"].includes(normalized)) return parseOptions(p, simple(normalized as Fields["type"]), args[0])
+  if ((method === "enum" || method === "picklist") && args[0]) {
+    const vals = stringValues(p, args[0])
+    return vals?.length ? { ...simple("enum"), enumValues: vals } : undefined
+  }
+  if (normalized === "literal" && args[0] && ts.isStringLiteral(args[0])) return { ...simple("enum"), enumValues: [args[0].text] }
+  if (normalized === "union" && args[0]) {
+    const list = constExpr(p, args[0])
+    if (!ts.isArrayLiteralExpression(list)) return undefined
+    const vals: string[] = []
+    let nullable = false
+    for (const rawItem of list.elements) {
+      const item = constExpr(p, rawItem)
+      if (
+        ts.isCallExpression(item) &&
+        ts.isPropertyAccessExpression(item.expression) &&
+        ["null", "Null", "null_"].includes(item.expression.name.text) &&
+        namespace(p, item.expression.expression) === family
+      )
+        nullable = true
+      else {
+        const member = parseField(p, item, family, depth + 1)
+        if (member?.type !== "enum" || !member.enumValues) return undefined
+        vals.push(...member.enumValues)
+      }
+    }
+    return vals.length > 0 ? { ...simple("enum"), enumValues: vals, nullable } : undefined
+  }
+  if (["optional", "nullable", "nullish"].includes(normalized) && args[0]) {
+    const inner = parseField(p, args[0], family, depth + 1)
+    return inner && bounds(inner, normalized, undefined)
+  }
+  if (method === "pipe" && args[0]) {
+    let field = parseField(p, args[0], family, depth + 1)
+    for (const rawStep of args.slice(1)) {
+      const step = constExpr(p, rawStep)
+      if (!field || !ts.isCallExpression(step) || !ts.isPropertyAccessExpression(step.expression) || namespace(p, step.expression.expression) !== family) return undefined
+      field = bounds(field, step.expression.name.text, numberLiteral(p, step.arguments[0] && constExpr(p, step.arguments[0])))
+    }
+    return field
+  }
+  return undefined
+}
+
+export const lowerSchemaObject = (p: DataflowProgram, sf: import("typescript").SourceFile, n: TsExpression): SchemaDefinition | undefined => {
+  const { ts } = p
+  const recognized = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ["object", "Object", "strictObject"].includes(n.expression.name.text)
+  const family = recognized && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) ? namespace(p, n.expression.expression) : undefined
+  const obj = ts.isObjectLiteralExpression(n) ? objectFields(p, n) : undefined
+  const jsonType = obj?.get("type")
+  const jsonSchema = obj?.get("properties") && jsonType && ts.isStringLiteral(jsonType) && jsonType.text === "object" ? obj : undefined
+  if (family === undefined && jsonSchema === undefined) return undefined
+  const rawFields = family !== undefined && ts.isCallExpression(n) ? n.arguments[0] : jsonSchema?.get("properties")
+  const shape = rawFields && objectFields(p, rawFields)
+  const fields: FieldSchema[] = []
+  const unsupported: { field: string; line: number }[] = []
+  if (!shape) return { fields, unsupported: [{ field: "<dynamic object>", line: lineOf(sf, n) }] }
+  const rawRequired = jsonSchema?.get("required")
+  const required = rawRequired ? stringValues(p, rawRequired) : []
+  if (!required) unsupported.push({ field: "<dynamic required fields>", line: lineOf(sf, n) })
+  for (const [name, value] of shape) {
+    let lowered: Fields | undefined
+    if (family !== undefined) lowered = parseField(p, value, family)
+    else {
+      const options = objectFields(p, value)
+      const rawType = options?.get("type")
+      const listed = options?.get("enum")
+      const enumValues = listed && stringValues(p, listed)
+      if (enumValues?.length) lowered = { ...simple("enum"), enumValues }
+      else if (rawType && ts.isStringLiteral(rawType) && ["string", "number", "integer", "boolean"].includes(rawType.text))
+        lowered = parseOptions(p, simple(rawType.text as Fields["type"]), value)
+      if (lowered) lowered = { ...lowered, optional: !required?.includes(name) }
+    }
+    if (lowered) fields.push({ ...lowered, name, line: lineOf(sf, value) })
+    else unsupported.push({ field: name, line: lineOf(sf, value) })
+  }
+  return { fields, unsupported }
+}
+
+export const fmtNum = (n: number, useReal: boolean): string => (useReal ? formatRealLit(n) : formatIntLit(n))!
 export const extractModelNum = (model: string | undefined, name: string): number | undefined => {
-  const m = model ? new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+(?:Int|Real)\\s+([^)]*(?:\\([^)]*\\)[^)]*)*)\\)`).exec(model) : null
-  if (!m || m[1] === undefined) return undefined
-  const expr = m[1].trim()
-  const neg = /^\(-\s+(\d+(?:\.\d+)?)\)$/.exec(expr)
-  if (neg) return -Number(neg[1])
-  const frac = /^\(\/\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\)$/.exec(expr)
-  if (frac) return Number(frac[1]) / Number(frac[2])
-  const negFrac = /^\(-\s+\(\/\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\)\)$/.exec(expr)
-  return negFrac ? -Number(negFrac[1]) / Number(negFrac[2]) : Number.isFinite(Number(expr)) ? Number(expr) : undefined
+  const declaration = model && new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+(?:Int|Real)\\s+`).exec(model)
+  if (!declaration || !model) return undefined
+  const body = model.slice(declaration.index + declaration[0].length)
+  const fraction = /^(\(-\s+)?\(\/\s+(-?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\)/.exec(body)
+  const number = /^(\(-\s+)?(-?\d+(?:\.\d+)?)/.exec(body)
+  if (fraction) return ((fraction[1] ? -1 : 1) * Number(fraction[2])) / Number(fraction[3])
+  return number ? (number[1] ? -1 : 1) * Number(number[2]) : undefined
 }
-
+export const smtStr = jsString
 export const extractModelString = (model: string | undefined, name: string): string | undefined => {
-  const m = model ? new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+String\\s+"((?:[^"]|"")*)"\\)`).exec(model) : null
-  if (!m || m[1] === undefined) return undefined
-  const raw = m[1].replace(/""/g, '"')
-  return raw.replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex: string) => {
-    const code = Number.parseInt(hex, 16)
-    return code >= 32 && code <= 126 ? String.fromCharCode(code) : "x"
-  })
-}
-
-export const safeRegexTest = (pattern: string, sample: string): boolean | undefined => {
-  try {
-    return new RegExp(pattern).test(sample)
-  } catch {
-    return undefined
-  }
+  const m = model && new RegExp(`\\(define-fun\\s+${name}\\s+\\(\\)\\s+String\\s+"((?:[^"]|"")*)"\\)`).exec(model)
+  if (!m) return undefined
+  const raw = m[1]!.replace(/""/g, '"').replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+  return Array.from(raw)
+    .map((cp) => String.fromCharCode(cp.codePointAt(0)! - 0x10000))
+    .join("")
 }

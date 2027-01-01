@@ -1,7 +1,7 @@
 // Effect 4.2 (effect/ui) structural verifier using DPOR exploreRaces and Statechart verification.
 import type { RuleDiagnostic } from "../kernel/types"
 import { computeDigest, mintEngineReceipt } from "../receipt"
-import { verifyStatechart } from "../statechart/verify"
+import { runLifecycleModel, streamLifecycleGraph } from "./lifecycle"
 import type { Statechart } from "../statechart/types"
 import { exploreRaces } from "../testing/race-explorer"
 import type { RaceOperation, RaceReport } from "../testing/race-explorer"
@@ -36,21 +36,40 @@ export type {
 const DEFAULT_BACKOFF_FACTOR = 2
 const DEFAULT_MAX_RACE_INTERLEAVINGS = 200
 
-const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDiagnostic[], raceReports: Record<string, RaceReport<unknown>>, maxInterleavings: number): number => {
+const verifyQueries = (
+  queries: readonly EffectQuerySpec[],
+  diagnostics: RuleDiagnostic[],
+  raceReports: Record<string, RaceReport<unknown>>,
+  maxInterleavings: number,
+  evidence: string[]
+): number => {
   let assertions = 0
   for (const q of queries) {
     const seen = new Map<string, string>()
     for (const sample of q.paramSamples ?? []) {
-      assertions += 1
-      const paramKey = stableStringify(sample)
-      const cacheKey = stableStringify(q.cacheKey(sample))
-      const prev = seen.get(cacheKey)
-      if (prev !== undefined && prev !== paramKey) {
-        diagnostics.push(
-          diag("screenproof/effect-query-cache-key-collision", q.id, `Cache key "${cacheKey}" collides for distinct params ${prev} and ${paramKey}.`, "bounded-model-checked")
-        )
-      } else {
-        seen.set(cacheKey, paramKey)
+      try {
+        const paramKey = stableStringify(sample)
+        const cacheKey = stableStringify(q.cacheKey(sample))
+        if (stableStringify(q.cacheKey(sample)) !== cacheKey) {
+          diagnostics.push({
+            ...diag("screenproof/effect-query-cache-key-collision", q.id, "The same sample produced different cache keys.", "property-checked"),
+            severity: "inconclusive",
+          })
+          continue
+        }
+        assertions += 1
+        evidence.push(stableStringify([q.id, paramKey, cacheKey]))
+        const prev = seen.get(cacheKey)
+        if (prev !== undefined && prev !== paramKey) {
+          diagnostics.push(
+            diag("screenproof/effect-query-cache-key-collision", q.id, `Cache key "${cacheKey}" collides for distinct params ${prev} and ${paramKey}.`, "property-checked")
+          )
+        } else seen.set(cacheKey, paramKey)
+      } catch {
+        diagnostics.push({
+          ...diag("screenproof/effect-query-cache-key-collision", q.id, "The key callback or sample could not be evaluated.", "property-checked"),
+          severity: "inconclusive",
+        })
       }
     }
     if (q.kind !== "infinite") continue
@@ -63,6 +82,7 @@ const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDia
       readonly pages: readonly string[]
     }
     const resets = q.resetsPageOnKeyChange === true
+    const rejects = q.rejectsStalePages ?? resets
     const race = exploreRaces<PageState>({
       init: () => ({ activeFilter: "a", pages: ["a:1"] }),
       maxInterleavings,
@@ -74,7 +94,7 @@ const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDia
           channel: "http",
           reads: ["filter"],
           writes: ["pages"],
-          apply: (s) => ({ ...s, pages: resets && s.activeFilter === "b" ? s.pages : [...s.pages, "a:2"] }),
+          apply: (s) => ({ ...s, pages: rejects && s.activeFilter === "b" ? s.pages : [...s.pages, "a:2"] }),
         },
       ],
     })
@@ -97,16 +117,6 @@ const verifyQueries = (queries: readonly EffectQuerySpec[], diagnostics: RuleDia
 const verifyStreams = (streams: readonly EffectStreamSpec[], diagnostics: RuleDiagnostic[]): number => {
   let assertions = 0
   for (const s of streams) {
-    assertions += 4
-    if (!s.handlesDisconnectPause) {
-      diagnostics.push(diag("screenproof/effect-stream-no-disconnect-pause", s.id, `StreamService "${s.id}" does not pause cleanly on disconnect.`, "model-checked"))
-    }
-    if (!s.handlesReconnect) {
-      diagnostics.push(diag("screenproof/effect-stream-no-reconnect", s.id, `StreamService "${s.id}" has no reconnect transition from disconnect/paused.`, "model-checked"))
-    }
-    if (!s.handlesRevocationTerminal || s.reconnectAfterRevocation === true) {
-      diagnostics.push(diag("screenproof/effect-stream-revocation-not-terminal", s.id, `StreamService "${s.id}" does not treat revocation as a terminal state.`, "model-checked"))
-    }
     const chart: Statechart = s.customStatechart ?? {
       id: `stream:${s.id}`,
       initial: "connecting",
@@ -125,17 +135,17 @@ const verifyStreams = (streams: readonly EffectStreamSpec[], diagnostics: RuleDi
         ...(s.reconnectAfterRevocation === true ? [{ id: "bad_retry", from: "revoked", to: "connecting", event: "retry", kind: "normal" as const }] : []),
       ],
     }
-    const scReport = verifyStatechart(chart)
-    if (!scReport.ok) {
-      diagnostics.push(
-        diag(
-          "screenproof/effect-stream-statechart",
-          s.id,
-          `StreamService "${s.id}" lifecycle statechart failed: ${scReport.findings.map((f) => f.message).join("; ")}`,
-          "model-checked"
-        )
-      )
+    const model = streamLifecycleGraph(chart)
+    const report = model === undefined ? undefined : runLifecycleModel(model)
+    if (report === undefined || report.incomplete) {
+      diagnostics.push({
+        ...diag("screenproof/effect-stream-statechart", s.id, "The descriptor does not establish a complete stream lifecycle graph.", "model-checked"),
+        severity: "inconclusive",
+      })
+      continue
     }
+    assertions += 4
+    for (const item of report.issues) diagnostics.push(diag(item.ruleId, s.id, item.message, "model-checked", item.trace.length > 0 ? item.trace.join(" → ") : undefined))
   }
   return assertions
 }
@@ -157,39 +167,39 @@ const verifyCommands = (
       }
     }
     interface CmdState {
-      readonly active: number
+      readonly active: readonly number[]
+      readonly wait: readonly number[]
       readonly committed: readonly number[]
-      readonly staleOverwrite: boolean
+      readonly latest: number
+      readonly stale: boolean
     }
-    const ops: readonly RaceOperation<CmdState>[] =
-      cmd.concurrency === "queue"
-        ? [
-            { id: "cmd1_run", channel: "http", writes: ["slot"], apply: (s) => ({ ...s, committed: [...s.committed, 1] }) },
-            {
-              id: "cmd2_run",
-              channel: "http",
-              writes: ["slot"],
-              ...(cmd.preservesOrder !== false ? { dependsOn: ["cmd1_run"] } : {}),
-              apply: (s) => ({ ...s, committed: [...s.committed, 2] }),
-            },
-          ]
-        : cmd.concurrency === "switch"
-          ? [
-              {
-                id: "cmd1_commit",
-                channel: "http",
-                writes: ["latest"],
-                apply: (s) => ({ ...s, committed: [...s.committed, 1], staleOverwrite: cmd.cancelsInFlight !== false ? false : s.committed.includes(2) }),
-              },
-              { id: "cmd2_commit", channel: "http", writes: ["latest"], apply: (s) => ({ ...s, committed: [...s.committed, 2] }) },
-            ]
-          : [
-              { id: "cmd1_start", channel: "http", writes: ["active"], apply: (s) => (cmd.tracksActiveFlight !== false && s.active >= 1 ? s : { ...s, active: s.active + 1 }) },
-              { id: "cmd2_start", channel: "http", writes: ["active"], apply: (s) => (cmd.tracksActiveFlight !== false && s.active >= 1 ? s : { ...s, active: s.active + 1 }) },
-            ]
+    const issue = (state: CmdState, request: number): CmdState => {
+      if (cmd.concurrency === "switch") return { ...state, latest: request, active: cmd.cancelsInFlight === true ? [request] : [...state.active, request] }
+      if (cmd.concurrency === "queue" && cmd.preservesOrder === true && state.active.length > 0) return { ...state, wait: [...state.wait, request] }
+      if ((cmd.concurrency === "drop" || cmd.concurrency === "exhaust") && cmd.tracksActiveFlight === true && state.active.length > 0) return state
+      return { ...state, active: [...state.active, request] }
+    }
+    const settle = (state: CmdState, request: number): CmdState => {
+      if (!state.active.includes(request)) return state
+      const active = state.active.filter((id) => id !== request)
+      const head = state.wait[0]
+      return {
+        active: active.length === 0 && head !== undefined ? [head] : active,
+        wait: active.length === 0 ? state.wait.slice(1) : state.wait,
+        committed: [...state.committed, request],
+        latest: state.latest,
+        stale: state.stale || (cmd.concurrency === "switch" && request !== state.latest),
+      }
+    }
+    const ops: readonly RaceOperation<CmdState>[] = [
+      { id: "first_submit", channel: "http", writes: ["dispatch"], apply: (s) => issue(s, 1) },
+      { id: "second_submit", channel: "http", writes: ["dispatch"], dependsOn: ["first_submit"], apply: (s) => issue(s, 2) },
+      { id: "first_complete", channel: "http", writes: ["dispatch"], dependsOn: ["first_submit"], apply: (s) => settle(s, 1) },
+      { id: "second_complete", channel: "http", writes: ["dispatch"], dependsOn: ["second_submit"], apply: (s) => settle(s, 2) },
+    ]
     const invariant = (s: CmdState): boolean =>
-      cmd.concurrency === "queue" ? !(s.committed.length === 2 && s.committed[0] === 2) : cmd.concurrency === "switch" ? !s.staleOverwrite : s.active <= 1
-    const race = exploreRaces<CmdState>({ init: () => ({ active: 0, committed: [], staleOverwrite: false }), operations: ops, maxInterleavings, invariant })
+      cmd.concurrency === "switch" ? !s.stale : cmd.concurrency === "queue" ? !(s.committed.length === 2 && s.committed[0] === 2) : s.active.length <= 1
+    const race = exploreRaces<CmdState>({ init: () => ({ active: [], wait: [], committed: [], latest: 0, stale: false }), operations: ops, maxInterleavings, invariant })
     raceReports[`command:${cmd.id}`] = race as RaceReport<unknown>
     if (race.status === "violated") {
       const detail =
@@ -264,12 +274,36 @@ const verifyRetries = (
     }
     const factor = r.backoffFactor ?? DEFAULT_BACKOFF_FACTOR
     const maxDelay = r.maxDelayMs ?? Number.POSITIVE_INFINITY
+    if (
+      !Number.isSafeInteger(r.maxRetries) ||
+      r.maxRetries < 0 ||
+      r.maxRetries > 10_000 ||
+      !Number.isFinite(r.baseDelayMs) ||
+      r.baseDelayMs < 0 ||
+      !Number.isFinite(factor) ||
+      factor <= 0 ||
+      Number.isNaN(maxDelay) ||
+      maxDelay < 0
+    ) {
+      diagnostics.push({
+        ...diag("screenproof/effect-retry-nondeterministic-clock", r.id, "Retry delays or retry count are outside the supported finite schedule model.", "bounded-model-checked"),
+        severity: "inconclusive",
+      })
+      continue
+    }
     const delays: number[] = []
     let total = 0
-    for (let i = 0; i < Math.max(0, r.maxRetries); i += 1) {
+    for (let i = 0; i < r.maxRetries; i += 1) {
       const next = Math.min(maxDelay, r.baseDelayMs * Math.pow(factor, i))
       delays.push(next)
       total += next
+    }
+    if (!Number.isFinite(total)) {
+      diagnostics.push({
+        ...diag("screenproof/effect-retry-nondeterministic-clock", r.id, "The modeled retry delays do not have a finite total.", "bounded-model-checked"),
+        severity: "inconclusive",
+      })
+      continue
     }
     retrySchedules.push({ id: r.id, delaysMs: delays, totalDelayMs: total })
 
@@ -277,11 +311,11 @@ const verifyRetries = (
     if (layers.length < 2) continue
     assertions += 1
     interface LayerState {
-      readonly order: readonly string[]
+      readonly writes: Readonly<Record<string, string>>
       readonly conflicted: boolean
     }
     const race = exploreRaces<LayerState>({
-      init: () => ({ order: [], conflicted: false }),
+      init: () => ({ writes: {}, conflicted: false }),
       maxInterleavings,
       invariant: (s) => !s.conflicted,
       operations: layers.map((layer) => ({
@@ -289,7 +323,16 @@ const verifyRetries = (
         channel: "timer" as const,
         reads: layer.reads ?? [],
         writes: layer.writes ?? [],
-        apply: (s) => ({ order: [...s.order, layer.name], conflicted: s.conflicted || (layer.modifiesSharedState === true && s.order.length > 0) }),
+        apply: (state) => {
+          if (layer.modifiesSharedState !== true) return state
+          const writes = { ...state.writes }
+          let conflicted = state.conflicted
+          for (const key of layer.writes ?? []) {
+            conflicted ||= Object.hasOwn(writes, key) && writes[key] !== layer.name
+            Object.defineProperty(writes, key, { value: layer.name, enumerable: true, configurable: true })
+          }
+          return { writes, conflicted }
+        },
       })),
     })
     raceReports[`layer:${r.id}`] = race as RaceReport<unknown>
@@ -342,22 +385,41 @@ export const verifyEffectUi = (spec: EffectUiSpec): EffectUiReport => {
   const diagnostics: RuleDiagnostic[] = []
   const raceReports: Record<string, RaceReport<unknown>> = {}
   const retrySchedules: RetrySchedule[] = []
+  const evidence: string[] = []
   const maxInterleavings = spec.maxRaceInterleavings ?? DEFAULT_MAX_RACE_INTERLEAVINGS
   const assertions =
-    verifyQueries(spec.queries ?? [], diagnostics, raceReports, maxInterleavings) +
+    verifyQueries(spec.queries ?? [], diagnostics, raceReports, maxInterleavings, evidence) +
     verifyStreams(spec.streams ?? [], diagnostics) +
     verifyCommands(spec.commands ?? [], diagnostics, raceReports, maxInterleavings) +
     verifySubscriptions(spec.subscriptions ?? [], diagnostics) +
     verifyRetries(spec.retries ?? [], diagnostics, raceReports, retrySchedules, maxInterleavings) +
     verifySchemas(spec.schemas ?? [], diagnostics)
+  const explored = Object.entries(raceReports)
+  const complete = explored.every(([, report]) => report.status === "ok" || report.status === "violated")
+  if (!complete)
+    diagnostics.push({
+      ...diag("screenproof/effect-ui", spec.name, "At least one descriptor race did not complete within the exploration budget.", "bounded-model-checked"),
+      severity: "inconclusive",
+    })
   const ok = diagnostics.length === 0
   const receipt =
-    ok && assertions > 0
+    ok && assertions > 0 && (evidence.length > 0 || explored.length > 0 || (spec.streams ?? []).some((stream) => stream.customStatechart !== undefined))
       ? mintEngineReceipt({
           ruleId: "screenproof/effect-ui",
           engine: "model-checker",
           status: "verified",
-          queryDigest: computeDigest(`effect-ui:${spec.name}:${assertions}`),
+          queryDigest: computeDigest(
+            JSON.stringify({
+              name: spec.name,
+              evidence,
+              maxInterleavings,
+              queries: spec.queries?.map(({ cacheKey: _cacheKey, paramSamples: _samples, ...protocol }) => protocol),
+              commands: spec.commands,
+              streams: spec.streams,
+              retrySchedules,
+              explored: explored.map(([subject, race]) => ({ subject, status: race.status, explored: race.explored })),
+            })
+          ),
           assertionCount: assertions,
         })
       : undefined

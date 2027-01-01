@@ -1,6 +1,6 @@
 // Shared types, constants, import resolution, and reactive read/write helpers for Vue 3 extraction.
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import type { VueSymbolicMeta, WatcherRec } from "./extract-cycles"
+import type { VueSymbolicMeta } from "./extract-cycles"
 
 export type VueRuleId =
   | "vue/reactive-destructure-loss"
@@ -40,7 +40,7 @@ export interface VueCtx {
   readonly reactiveVars: Set<string>
   readonly storeVars: Set<string>
   readonly refVars: Set<string>
-  readonly watchers: WatcherRec[]
+  readonly propVars: Set<string>
   readonly obs: VueObligation[]
 }
 
@@ -188,21 +188,39 @@ export const isSourceExpr = (ctx: VueCtx, e: TsExpression): boolean => isReactiv
 export const patNames = (pat: ObjPat, sf: TsSourceFile): string => pat.elements.map((el) => el.name.getText(sf)).join(", ")
 
 const isValueAccess = (ts: TsModule, n: TsNode): boolean => ts.isPropertyAccessExpression(n) && n.name.text === "value"
-const memberRoot = (ts: TsModule, expr: TsExpression): { readonly root: string; readonly hasValue: boolean } | undefined => {
+const memberInfo = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): { readonly root: string; readonly path: string; readonly hasValue: boolean } | undefined => {
+  const segs: string[] = []
   let cur = unwrapExpr(ts, expr)
   let hasValue = false
   while (isAccess(ts, cur)) {
     if (isValueAccess(ts, cur)) hasValue = true
+    if (ts.isPropertyAccessExpression(cur)) segs.push(cur.name.text)
+    else segs.push(`[${cur.argumentExpression.getText(sf).trim()}]`)
     cur = unwrapExpr(ts, cur.expression)
   }
-  return ts.isIdentifier(cur) ? { root: cur.text, hasValue } : undefined
+  if (!ts.isIdentifier(cur)) return undefined
+  const path = segs.length > 0 ? `${cur.text}.${segs.reverse().join(".")}` : cur.text
+  return { root: cur.text, path, hasValue }
+}
+
+const memberPath = (ts: TsModule, sf: TsSourceFile, expr: TsExpression): string | undefined => {
+  const info = memberInfo(ts, sf, expr)
+  return info?.path
+}
+
+const isMutatedInScope = (ctx: VueCtx, propName: string): boolean => ctx.propVars.has(propName)
+
+export const isPropPath = (ctx: VueCtx, name: string): boolean => {
+  const dot = name.indexOf(".")
+  return dot > 0 && isMutatedInScope(ctx, name.slice(0, dot))
 }
 
 const reactiveTarget = (ctx: VueCtx, expr: TsExpression): string | undefined => {
-  const info = memberRoot(ctx.ts, expr)
+  const info = memberInfo(ctx.ts, ctx.sf, expr)
   if (info === undefined) return undefined
   if (info.hasValue) return info.root
-  return isTrackedVar(ctx, info.root) ? info.root : undefined
+  if (isTrackedVar(ctx, info.root)) return info.root
+  return ctx.propVars.has(info.root) && info.path.includes(".") ? info.path : undefined
 }
 
 const binWrite = (ctx: VueCtx, n: BinNode): WriteHit | undefined => {
@@ -214,36 +232,75 @@ const unaryWrite = (ctx: VueCtx, n: UnaryNode): WriteHit | undefined => {
   const target = isStepUnary(ctx.ts, n) ? reactiveTarget(ctx, n.operand) : undefined
   return target === undefined ? undefined : { target, node: n }
 }
-const callWrite = (ctx: VueCtx, n: CallNode): WriteHit | undefined => {
+const assignCallWrites = (ctx: VueCtx, n: CallNode): readonly WriteHit[] => {
+  const tgtExpr = n.arguments[0]
+  if (tgtExpr === undefined) return []
+  const base = reactiveTarget(ctx, tgtExpr)
+  if (base === undefined) return []
+  const basePath = memberPath(ctx.ts, ctx.sf, tgtExpr)
+  const hits: WriteHit[] = []
+  if (basePath !== undefined && isPropPath(ctx, `${basePath}._`)) {
+    for (const arg of n.arguments.slice(1)) {
+      const u = unwrapExpr(ctx.ts, arg)
+      if (!ctx.ts.isObjectLiteralExpression(u)) return [{ target: base, node: n }]
+      for (const p of u.properties) {
+        if (ctx.ts.isPropertyAssignment(p) || ctx.ts.isShorthandPropertyAssignment(p)) {
+          hits.push({ target: `${basePath}.${p.name.getText(ctx.sf).trim()}`, node: n })
+        }
+      }
+    }
+  }
+  return hits.length > 0 ? hits : [{ target: base, node: n }]
+}
+const detectWrites = (ctx: VueCtx, n: TsNode): readonly WriteHit[] => {
+  if (ctx.ts.isBinaryExpression(n)) {
+    const w = binWrite(ctx, n)
+    return w !== undefined ? [w] : []
+  }
+  if (isUnaryNode(ctx.ts, n)) {
+    const w = unaryWrite(ctx, n)
+    return w !== undefined ? [w] : []
+  }
+  if (!ctx.ts.isCallExpression(n)) return []
   const callee = unwrapExpr(ctx.ts, n.expression)
+  if (ctx.ts.isPropertyAccessExpression(callee) && ctx.ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && callee.name.text === "assign") {
+    return assignCallWrites(ctx, n)
+  }
   const mut = ctx.ts.isPropertyAccessExpression(callee) && MUT_METHODS.has(callee.name.text)
   const target = mut ? reactiveTarget(ctx, callee.expression) : undefined
-  return target === undefined ? undefined : { target, node: n }
-}
-const detectWrite = (ctx: VueCtx, n: TsNode): WriteHit | undefined => {
-  if (ctx.ts.isBinaryExpression(n)) return binWrite(ctx, n)
-  if (isUnaryNode(ctx.ts, n)) return unaryWrite(ctx, n)
-  return ctx.ts.isCallExpression(n) ? callWrite(ctx, n) : undefined
+  return target === undefined ? [] : [{ target, node: n }]
 }
 
-const isAssignLhs = (ts: TsModule, n: TsNode): boolean => {
+const isPlainAssignLhs = (ts: TsModule, n: TsNode): boolean => {
   const p = n.parent
-  return ts.isBinaryExpression(p) && p.left === n && isAssign(ts, p.operatorToken.kind)
+  return ts.isBinaryExpression(p) && p.left === n && p.operatorToken.kind === ts.SyntaxKind.EqualsToken
+}
+const isInnerAccess = (ts: TsModule, n: TsNode): boolean => {
+  const p = n.parent
+  return p !== undefined && isAccess(ts, p) && p.expression === n
 }
 const readNameOf = (ctx: VueCtx, n: import("typescript").PropertyAccessExpression): string | undefined => {
-  const info = memberRoot(ctx.ts, n)
+  const info = memberInfo(ctx.ts, ctx.sf, n)
   if (info === undefined) return undefined
   if (n.name.text === "value") return info.root
-  return isTrackedVar(ctx, info.root) ? info.root : undefined
+  if (isTrackedVar(ctx, info.root)) return info.root
+  if (ctx.propVars.has(info.root) && !isInnerAccess(ctx.ts, n)) return info.path
+  return undefined
 }
-export const reactiveRead = (ctx: VueCtx, n: TsNode): string | undefined => (!ctx.ts.isPropertyAccessExpression(n) || isAssignLhs(ctx.ts, n) ? undefined : readNameOf(ctx, n))
+export const reactiveRead = (ctx: VueCtx, n: TsNode): string | undefined => (!ctx.ts.isPropertyAccessExpression(n) || isPlainAssignLhs(ctx.ts, n) ? undefined : readNameOf(ctx, n))
 export const collectWrites = (ctx: VueCtx, root: TsNode): WriteHit[] => {
   const out: WriteHit[] = []
   walkLocal(ctx.ts, root, (n) => {
-    const w = detectWrite(ctx, n)
-    if (w !== undefined) out.push(w)
+    for (const w of detectWrites(ctx, n)) out.push(w)
   })
   return out
+}
+
+export const isDefinePropsCall = (ts: TsModule, e: TsExpression): boolean => {
+  const u = unwrapExpr(ts, e)
+  if (!ts.isCallExpression(u)) return false
+  if (ts.isIdentifier(u.expression) && u.expression.text === "defineProps") return true
+  return ts.isIdentifier(u.expression) && u.expression.text === "withDefaults" && u.arguments[0] !== undefined && isDefinePropsCall(ts, u.arguments[0])
 }
 
 const isEarlier = (cur: number | undefined, next: number): boolean => cur === undefined || next < cur

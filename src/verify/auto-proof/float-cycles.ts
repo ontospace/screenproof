@@ -1,0 +1,196 @@
+import { parameters } from "./float-functions"
+// Solve a cycle over call-frame inputs. Each segment is a path in the
+// lowered function. The successor's parameters must equal the evaluated
+// arguments (including null tags, NaN and signed zero) at its predecessor.
+import type { TsNode } from "../ast-utils"
+import { sameRecordStore } from "./float-heap"
+import { factsOf } from "./float-loop"
+import { equalValues, nullish, type FloatModel, type Fn, type RecursiveEdge, type Value } from "./float-model"
+import { decideFloat, witnessText, type FpDecision } from "./float-solver"
+import { all, constOf, not, term, type Term } from "./float-terms"
+import { sameStore } from "./float-join"
+
+export interface CallCycle {
+  readonly members: ReadonlySet<Fn>
+  readonly decision: FpDecision
+  readonly trace: string
+}
+
+const name = (fn: Fn) => fn.name?.getText() ?? ("name" in fn.parent ? (fn.parent.name as import("typescript").Node | undefined)?.getText() : undefined) ?? "callback"
+
+const agree = (source: Value, target: Value, from: RecursiveEdge, sharedHeap: boolean): Term | undefined => {
+  if (source.kind === "ref" || target.kind === "ref") {
+    // Reference equality is meaningful only within one execution. The
+    // entire traversed heap stays intact across this recursive edge.
+    if (!sharedHeap || source.kind !== "ref" || target.kind !== "ref" || source.id !== target.id) return
+    const obj = from.state.heap.get(source.id)
+    if (!obj?.input || obj.epoch !== 0) return
+    return all([not(nullish(source)), not(nullish(target))])
+  }
+  if (source.kind === "opaque" || target.kind === "opaque" || source.kind === "fn" || target.kind === "fn") return
+  return equalValues(source, target, "same")
+}
+
+const lengthOnly = (m: FloatModel, fn: Fn, i: number): boolean => {
+  const { ts } = m
+  const p = parameters(ts, fn)[i]
+  if (p === undefined || !ts.isIdentifier(p.name)) return false
+  const id = m.prog.symbolId(p.name)
+  let only = true
+  const scan = (n: TsNode): void => {
+    if (!only || ts.isFunctionLike(n)) return
+    if (ts.isIdentifier(n) && m.prog.symbolId(n) === id) {
+      const expr = n.parent
+      if (
+        !ts.isPropertyAccessExpression(expr) ||
+        expr.expression !== n ||
+        (expr.name.text !== "length" && (expr.name.text !== "slice" || !ts.isCallExpression(expr.parent) || expr.parent.expression !== expr))
+      )
+        only = false
+    }
+    ts.forEachChild(n, scan)
+  }
+  if (fn.body === undefined) return false
+  scan(fn.body)
+  return only
+}
+
+const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): Promise<CallCycle | undefined> => {
+  const joins: Term[] = []
+  const sharedHeap = edges.every((e, i) => i === 0 || e.previous === edges[i - 1])
+  if (edges.some((e) => e.entry.edits.length !== e.state.edits.length)) {
+    if (!sharedHeap) return
+    const same = sameRecordStore(edges[0]!.entry, edges.at(-1)!.state)
+    if (same === undefined) return
+    joins.push(same)
+  }
+  const captures = new Map<string, Value>()
+  for (const edge of edges) {
+    for (const [symbol, v] of edge.captured) {
+      const first = captures.get(symbol)
+      if (first === undefined) captures.set(symbol, v)
+      else if (first !== v) {
+        if (v.kind === "ref" || first.kind === "ref" || v.kind === "opaque" || first.kind === "opaque") return
+        const consistent = equalValues(first, v, "same")
+        if (!consistent) return
+        joins.push(consistent)
+      }
+    }
+  }
+  for (const [i, edge] of edges.entries()) {
+    const next = edges[(i + 1) % edges.length]!
+    if (edge.to !== next.from || edge.args.length !== next.before.length || edge.to.parameters.length !== edge.args.length) return
+    if (edge.scope || next.sourceScope) {
+      if (edge.scope !== next.sourceScope) return
+      if (edge.receiver || next.sourceReceiver) {
+        if (!edge.receiver || !next.sourceReceiver) return
+        const receiver = equalValues(edge.receiver, next.sourceReceiver, "same")
+        if (!receiver) return
+        joins.push(receiver)
+      }
+    }
+    for (const [j, arg] of edge.args.entries()) {
+      const outLength = edge.afterLengths[j],
+        inLength = next.beforeLengths[j]
+      const before = next.before[j]!
+      if (outLength !== undefined && inLength !== undefined && lengthOnly(model, next.from, j)) {
+        joins.push(not(nullish(arg)), not(nullish(before)), term("same", outLength, inLength))
+        continue
+      }
+      const match = agree(arg, before, edge, sharedHeap)
+      if (!match) return
+      joins.push(match)
+    }
+  }
+  const goal = all(joins)
+  const facts = edges.flatMap((e) => factsOf(e.state, undefined, [goal]))
+  const decision = await decideFloat(model.opts, "ts/non-termination", facts, goal)
+  if (decision.status !== "sat") return
+  const path = [...edges.map((e) => name(e.from)), name(edges[0]!.from)].join(" -> ")
+  const literals = edges.flatMap((e) =>
+    e.before.flatMap((v, i) => {
+      const x = v.kind === "number" || v.kind === "bool" ? constOf(v.scalar) : undefined
+      return x === undefined ? [] : [`${name(e.from)}.${e.from.parameters[i]?.name.getText() ?? i} = ${Object.is(x, -0) ? "-0" : String(x)}`]
+    })
+  )
+  const bindings = [...new Set([witnessText(decision.witness), ...literals, ...edges.flatMap((e) => e.state.notes)].filter(Boolean))]
+  return { members: new Set(edges.map((e) => e.from)), decision, trace: [path, ...bindings].join(", ") }
+}
+
+export const replayableEdge = (e: RecursiveEdge): boolean => {
+  if (e.changedCapture || !e.state.concrete || e.state.effects !== e.entry.effects || e.state.gaps.size !== 0) return false
+  if (e.sourceScope || e.scope) {
+    // Receiver fields and collections can control the next invocation even
+    // when its arguments are constant. Require a preserved class heap.
+    for (const [id, before] of e.entry.heap) {
+      if (before.archived) continue
+      const after = e.state.heap.get(id)
+      if (!after || !sameStore(before, after)) return false
+    }
+  }
+  for (const o of e.state.heap.values()) if (o.input && o.written && o.kind !== "record") return false
+  return true
+}
+
+/** Absence of a short cycle cannot prove termination. The caller still
+ * has to prove a ranking across every feasible recursive edge. */
+export const recurrentCalls = async (model: FloatModel, candidates: readonly RecursiveEdge[]): Promise<CallCycle[]> => {
+  const bySource = Map.groupBy(
+    candidates.filter((e) => !e.previous),
+    (e) => e.from
+  )
+  const cycles: CallCycle[] = []
+  const covered = new Set<Fn>()
+  let remaining = 64
+  for (const [start, first] of bySource) {
+    if (covered.has(start)) continue
+    const queue = first.map((e) => [e])
+    for (let i = 0; i < queue.length && remaining > 0 && !model.opts.signal?.aborted; i++) {
+      const path = queue[i]!
+      const end = path[path.length - 1]!.to
+      if (end === start) {
+        remaining--
+        const result = await solveCycle(model, path)
+        if (!result) continue
+        cycles.push(result)
+        for (const fn of result.members) covered.add(fn)
+        break
+      }
+      if (path.some((e) => e.from === end)) continue
+      for (const next of bySource.get(end) ?? []) {
+        if (queue.length >= 1024) break
+        queue.push([...path, next])
+      }
+    }
+  }
+  // Paths reached by unfolding already share symbols and a single heap.
+  // This also permits reference cycles longer than one call frame.
+  const usable = new Set(candidates)
+  for (const last of candidates) {
+    if (!last.previous || covered.has(last.to) || !last.args.some((a) => a.kind === "ref")) continue
+    let first = last.previous
+    const path = [last]
+    while (usable.has(first)) {
+      path.unshift(first)
+      if (first.from === last.to) {
+        const cycle = await solveCycle(model, path)
+        if (cycle) {
+          cycles.push(cycle)
+          for (const fn of cycle.members) covered.add(fn)
+          break
+        }
+      }
+      if (!first.previous) break
+      first = first.previous
+    }
+  }
+  for (const edge of candidates) {
+    if (!edge.previous || edge.from !== edge.to || covered.has(edge.from)) continue
+    const cycle = await solveCycle(model, [edge])
+    if (cycle) {
+      cycles.push(cycle)
+      covered.add(edge.from)
+    }
+  }
+  return cycles
+}

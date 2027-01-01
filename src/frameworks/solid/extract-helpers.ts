@@ -1,6 +1,6 @@
 // Shared types, constants, import discovery, and AST helpers for SolidJS obligation extraction.
-import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
-import type { AsyncBoundaryBranchSpec, CleanupBranchSpec } from "../../verify/symbolic-reactive"
+import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import type { AsyncBoundaryBranchSpec, AsyncBoundaryOp, CleanupBranchSpec, CleanupOp, PurityBranchSpec, PurityOp } from "../../verify/symbolic-reactive"
 
 export type SolidRuleId =
   | "solid/props-destructure-reactivity-loss"
@@ -43,7 +43,7 @@ export interface SolidObligation {
   readonly detailKind: SolidDetailKind
   readonly hasGuard?: boolean
   readonly partnerSymbol?: string
-  readonly branches?: readonly { readonly label: string; readonly reads: number; readonly writes: number }[]
+  readonly branches?: readonly PurityBranchSpec[]
   readonly asyncBranches?: readonly AsyncBoundaryBranchSpec[]
   readonly cleanupBranches?: readonly CleanupBranchSpec[]
   readonly propsOps?: readonly SolidPropsOp[]
@@ -146,8 +146,16 @@ export const collectSolidCleanupBranches = (
   const out: CleanupBranchSpec[] = []
   const stmts: readonly TsNode[] = ts.isBlock(body) ? body.statements : [body]
   let priorAcq = false
+  const opsFor = (acquires: boolean, disposes: boolean): readonly CleanupOp[] => {
+    const ops: CleanupOp[] = []
+    if (acquires) ops.push("acquire")
+    if (disposes) ops.push("dispose")
+    return ops
+  }
   const push = (label: string, n: TsNode): void => {
-    out.push({ label, acquires: priorAcq || hasResource(n), disposes: hasCleanup(n) || hasCleanup(body) })
+    const acquires = priorAcq || hasResource(n)
+    const disposes = hasCleanup(n) || hasCleanup(body)
+    out.push({ label, acquires, disposes, ops: opsFor(acquires, disposes) })
   }
   for (const st of stmts) {
     if (ts.isIfStatement(st)) {
@@ -155,7 +163,9 @@ export const collectSolidCleanupBranches = (
       push(lbl, st.thenStatement)
       if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement)
       else if (hasLocalMatching(ts, st.thenStatement, (n) => ts.isReturnStatement(n))) {
-        out.push({ label: `fallthrough (${lbl})`, acquires: priorAcq || hasResource(body), disposes: hasCleanup(body) })
+        const acquires = priorAcq || hasResource(body)
+        const disposes = hasCleanup(body)
+        out.push({ label: `fallthrough (${lbl})`, acquires, disposes, ops: opsFor(acquires, disposes) })
       }
     } else if (ts.isTryStatement(st)) {
       push("try", st.tryBlock)
@@ -165,7 +175,11 @@ export const collectSolidCleanupBranches = (
       priorAcq = true
     }
   }
-  if (out.length === 0) out.push({ label: "createEffect", acquires: hasResource(body), disposes: hasCleanup(body) })
+  if (out.length === 0) {
+    const acquires = hasResource(body)
+    const disposes = hasCleanup(body)
+    out.push({ label: "createEffect", acquires, disposes, ops: opsFor(acquires, disposes) })
+  }
   return out
 }
 
@@ -175,14 +189,14 @@ export const collectSolidAsyncBranches = (
   sf: TsSourceFile,
   body: TsNode,
   label: string,
-  scanBranch: (n: TsNode, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postCleanup: boolean }
+  scanBranch: (n: TsNode, afterAwait: boolean) => { readonly pre: number; readonly post: number; readonly postCleanup: boolean; readonly ops: readonly AsyncBoundaryOp[] }
 ): readonly AsyncBoundaryBranchSpec[] => {
   const out: AsyncBoundaryBranchSpec[] = []
   const stmts: readonly TsNode[] = ts.isBlock(body) ? body.statements : [body]
   let seenAwait = false
   const push = (lbl: string, n: TsNode, after: boolean): void => {
     const r = scanBranch(n, after)
-    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: r.postCleanup })
+    out.push({ label: lbl, preAwaitReads: r.pre, postAwaitReads: r.post, postAwaitCleanup: r.postCleanup, ops: r.ops })
   }
   for (const st of stmts) {
     if (ts.isIfStatement(st)) {
@@ -190,7 +204,7 @@ export const collectSolidAsyncBranches = (
       push(lbl, st.thenStatement, seenAwait)
       if (st.elseStatement !== undefined) push(`else (${lbl})`, st.elseStatement, seenAwait)
       else if (hasLocalMatching(ts, st.thenStatement, (n) => ts.isReturnStatement(n)) && !seenAwait) {
-        out.push({ label: `fallthrough (${lbl})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false })
+        out.push({ label: `fallthrough (${lbl})`, preAwaitReads: 0, postAwaitReads: 0, postAwaitCleanup: false, ops: [] })
       }
       if (hasLocalMatching(ts, st, (n) => ts.isAwaitExpression(n))) seenAwait = true
     } else if (ts.isTryStatement(st)) {
@@ -302,4 +316,106 @@ export const hasGuardAncestor = (ts: TsModule, n: TsNode, stopAt: TsNode): boole
 export const callbackBodyOf = (ts: TsModule, call: CallExpr): FnLike | undefined => {
   const arg = call.arguments[0]
   return arg !== undefined && isFnLike(ts, arg) && arg.body !== undefined ? arg : undefined
+}
+
+const findMemoWrites = (ctx: ExtractCtx, root: TsNode): readonly { readonly setter: string; readonly line: number }[] => {
+  const hits: { setter: string; line: number }[] = []
+  const visit = (n: TsNode): void => {
+    if (ctx.ts.isCallExpression(n)) {
+      if (isSolidHook(ctx, n.expression, "onCleanup")) return
+      const setter = setterCallName(ctx, n)
+      if (setter !== undefined) hits.push({ setter, line: lineOf(ctx.sf, n) })
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return hits
+}
+
+const collectMemoBranches = (ctx: ExtractCtx, root: TsNode): readonly PurityBranchSpec[] => {
+  const out: PurityBranchSpec[] = []
+  const specFor = (label: string, ws: readonly { readonly setter: string; readonly line: number }[]): PurityBranchSpec => ({
+    label,
+    reads: 1,
+    writes: ws.length,
+    ops: [{ kind: "read" }, ...ws.map((w): PurityOp => ({ kind: "write", target: w.setter }))],
+  })
+  const visit = (n: TsNode): void => {
+    if (ctx.ts.isIfStatement(n)) {
+      const label = n.expression.getText(ctx.sf).trim() || "if"
+      out.push(
+        specFor(label, findMemoWrites(ctx, n.thenStatement)),
+        specFor(n.elseStatement ? `else (${label})` : `fallthrough (${label})`, n.elseStatement ? findMemoWrites(ctx, n.elseStatement) : [])
+      )
+      return
+    }
+    if (ctx.ts.isSwitchStatement(n)) {
+      for (const cl of n.caseBlock.clauses) {
+        const label = ctx.ts.isCaseClause(cl) ? `case ${cl.expression.getText(ctx.sf).trim()}` : "default"
+        out.push(
+          specFor(
+            label,
+            cl.statements.flatMap((st) => findMemoWrites(ctx, st))
+          )
+        )
+      }
+      return
+    }
+    if (ctx.ts.isTryStatement(n)) {
+      out.push(specFor("try", findMemoWrites(ctx, n.tryBlock)))
+      if (n.catchClause !== undefined) out.push(specFor("catch", findMemoWrites(ctx, n.catchClause.block)))
+      if (n.finallyBlock !== undefined) out.push(specFor("finally", findMemoWrites(ctx, n.finallyBlock)))
+      return
+    }
+    ctx.ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return out.length > 0 ? out : [specFor("createMemo", findMemoWrites(ctx, root))]
+}
+
+const pushMemoOb = (
+  ctx: ExtractCtx,
+  ok: boolean,
+  line: number,
+  symbol: string,
+  detailKind: SolidDetailKind,
+  detail: string,
+  branches: NonNullable<SolidObligation["branches"]>,
+  counterexample?: string
+): void => {
+  ctx.counter += 1
+  ctx.obligations.push({
+    id: `memo_purity_${ctx.counter}`,
+    ruleId: "solid/memo-impure-write",
+    kind: "memo-purity",
+    ok,
+    file: ctx.file,
+    line,
+    symbol,
+    detailKind,
+    detail,
+    branches,
+    ...(counterexample !== undefined ? { counterexample } : {}),
+  })
+}
+
+export const inspectSolidMemo = (ctx: ExtractCtx, call: CallExpr, inspectAsyncOwner: (ctx: ExtractCtx, fn: FnLike) => void): void => {
+  const fn = callbackBodyOf(ctx.ts, call)
+  if (fn?.body === undefined) return
+  const writes = findMemoWrites(ctx, fn.body)
+  const branches = collectMemoBranches(ctx, fn.body)
+  writes.forEach((w) =>
+    pushMemoOb(
+      ctx,
+      false,
+      w.line,
+      w.setter,
+      "impure-memo",
+      `createMemo calls signal setter "${w.setter}()" during reactive derivation.`,
+      branches,
+      `At ${ctx.file}:${w.line}, mutating state via ${w.setter}() inside createMemo violates glitch-free memo purity.`
+    )
+  )
+  if (writes.length === 0) pushMemoOb(ctx, true, lineOf(ctx.sf, call), "createMemo", "pure-memo", "createMemo performs no signal setter writes during evaluation.", branches)
+  inspectAsyncOwner(ctx, fn)
 }

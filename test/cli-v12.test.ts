@@ -62,8 +62,10 @@ describe("v1.2.0 CLI UX, contracts, and workflows", () => {
     expect(runCli(["check", dir, "--profile", "fast"], dir).status).toBe(0)
     expect(runCli(["check", dir, "--profile", "fast", "--strict"], dir).status).toBe(1)
     expect(runCli(["check", dir, "--profile", "fast", "--max-warnings", "0"], dir).status).toBe(1)
-    expect(runCli(["check", dir, "--profile", "fast", "--max-warnings", "5"], dir).status).toBe(0)
-  })
+    const allowed = runCli(["check", dir, "--profile", "fast", "--max-warnings", "5", "--json"], dir)
+    expect(allowed.status).toBe(0)
+    expect(JSON.parse(allowed.stdout).findings).toEqual([expect.objectContaining({ code: "non-control-click", severity: "warning" })])
+  }, 25_000)
 
   test("--format supports pretty, compact, sarif, and github without polluting target dir", () => {
     const dir = makeTempDir()

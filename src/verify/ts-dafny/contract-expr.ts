@@ -1,3 +1,4 @@
+import { NUMBER_PREDICATES } from "./number-predicates"
 // Tokenizer and recursive-descent parser for LemmaScript/Dafny contract expressions.
 import type { IrExpr } from "./types"
 
@@ -26,19 +27,19 @@ const unescapeChar = (src: string, idx: number): { readonly ch: string; readonly
     case "x": {
       const hex = src.slice(idx + 1, idx + 3)
       if (/^[0-9a-fA-F]{2}$/.test(hex)) return { ch: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 3 }
-      return { ch: esc, nextIdx: idx + 1 }
+      throw new SyntaxError("Invalid character escape")
     }
     case "u": {
       if (src[idx + 1] === "{") {
         const close = src.indexOf("}", idx + 2)
         if (close > idx + 2) {
           const hex = src.slice(idx + 2, close)
-          if (/^[0-9a-fA-F]+$/.test(hex)) return { ch: String.fromCodePoint(Number.parseInt(hex, 16)), nextIdx: close + 1 }
+          if (/^[0-9a-fA-F]+$/.test(hex) && Number.parseInt(hex, 16) <= 0x10ffff) return { ch: String.fromCodePoint(Number.parseInt(hex, 16)), nextIdx: close + 1 }
         }
       }
       const hex = src.slice(idx + 1, idx + 5)
       if (/^[0-9a-fA-F]{4}$/.test(hex)) return { ch: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 5 }
-      return { ch: esc, nextIdx: idx + 1 }
+      throw new SyntaxError("Invalid character escape")
     }
     default:
       return { ch: esc, nextIdx: idx + 1 }
@@ -68,6 +69,7 @@ const tokenizeContract = (src: string): readonly Tok[] => {
           i += 1
         }
       }
+      if (src[i] !== q) throw new SyntaxError("Unterminated string")
       i += 1
       tokens.push({ kind: "str", text: s })
       continue
@@ -90,18 +92,19 @@ const tokenizeContract = (src: string): readonly Tok[] => {
       continue
     }
     const two = src.slice(i, i + 2)
-    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === "::" || two === "??" || two === "**") {
+    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||" || two === "::" || two === "?." || two === "??" || two === "**") {
       tokens.push({ kind: "op", text: two })
       i += 2
       continue
     }
-    if (/[0-9]/.test(ch)) {
-      let n = ""
-      while (i < src.length && /[0-9.]/.test(src[i]!)) {
-        n += src[i]!
-        i += 1
-      }
-      tokens.push({ kind: "num", text: n })
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(src[i + 1] ?? ""))) {
+      const literal =
+        /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*n?|0[bB][01](?:_?[01])*n?|0[oO][0-7](?:_?[0-7])*n?|[0-9](?:_?[0-9])*n|(?:[0-9](?:_?[0-9])*(?:\.(?:[0-9](?:_?[0-9])*)?)?|\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?)/.exec(
+          src.slice(i)
+        )
+      if (literal === null) throw new SyntaxError("Invalid numeric literal")
+      tokens.push({ kind: "num", text: literal[0].replaceAll("_", "") })
+      i += literal[0].length
       continue
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -131,14 +134,17 @@ export type MethodLowerFn = (
 export interface ContractExprCtx {
   readonly usePrelude: (helper: string) => void
   readonly varTypes?: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown">
+  readonly allowBareResult?: boolean
   readonly lowerMethod?: MethodLowerFn
-  readonly lowerMath?: (method: string, args: readonly IrExpr[], usePrelude: (helper: string) => void) => IrExpr | undefined
+  readonly lowerIntrinsic?: (name: string, member: string | undefined, args: readonly IrExpr[]) => IrExpr | undefined
+  readonly lowerConstant?: (name: string, member?: string) => IrExpr | undefined
 }
 
 /** Parse a LemmaScript/Dafny contract expression string into an `IrExpr`. */
-export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => {
+const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
   const toks = tokenizeContract(src)
   let pos = 0
+  const boundVars = new Set<string>()
   const peek = (): Tok => toks[pos] ?? { kind: "eof", text: "" }
   const next = (): Tok => toks[pos++] ?? { kind: "eof", text: "" }
   const eatOp = (op: string): boolean => {
@@ -147,6 +153,10 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       return true
     }
     return false
+  }
+
+  const expectOp = (op: string): void => {
+    if (!eatOp(op)) throw new SyntaxError("Missing " + op)
   }
 
   const parseIff = (): IrExpr => {
@@ -160,10 +170,11 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
     return left
   }
   const parseTernary = (): IrExpr => {
-    const cond = parseOr()
+    let cond = parseOr()
+    while (eatOp("??")) cond = { kind: "call", name: "JsNullishCoalesce", args: [cond, parseOr()] }
     if (eatOp("?")) {
       const thenExpr = parseIff()
-      eatOp(":")
+      expectOp(":")
       const elseExpr = parseIff()
       return { kind: "ternary", cond, thenExpr, elseExpr }
     }
@@ -181,10 +192,9 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
   }
   const parseEq = (): IrExpr => {
     let left = parseRel()
-    while (true) {
-      if (eatOp("==") || eatOp("===")) left = { kind: "binop", op: "==", left, right: parseRel() }
-      else if (eatOp("!=") || eatOp("!==")) left = { kind: "binop", op: "!=", left, right: parseRel() }
-      else break
+    while (peek().kind === "op" && ["==", "===", "!=", "!=="].includes(peek().text)) {
+      const token = next().text
+      left = { kind: "binop", op: token.startsWith("!") ? "!=" : "==", left, right: parseRel(), strict: token.length === 3 }
     }
     return left
   }
@@ -243,7 +253,16 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
     if (trimmed === "nat" || trimmed === "int" || trimmed === "real" || trimmed === "bool" || trimmed === "string") {
       return { kind: "prim", name: trimmed }
     }
-    return undefined
+    if (trimmed === "number") return { kind: "prim", name: "int" }
+    if (/^[a-zA-Z][a-zA-Z0-9_]*$/.test(trimmed)) return { kind: "named", name: trimmed }
+    throw new SyntaxError("Unsupported quantifier type")
+  }
+  const withBoundVars = (vars: readonly { name: string }[], fn: () => IrExpr): IrExpr => {
+    const added = vars.map((v) => v.name).filter((n) => !boundVars.has(n))
+    for (const n of added) boundVars.add(n)
+    const body = fn()
+    for (const n of added) boundVars.delete(n)
+    return body
   }
   const parseQuant = (q: "forall" | "exists"): IrExpr => {
     if (eatOp("(")) {
@@ -265,9 +284,11 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
         const look = toks[pos + 1]
         if (!(peek().kind === "id" && look?.kind === "op" && (look.text === ":" || look.text === ","))) break
       }
-      const body = parseIff()
-      eatOp(")")
-      return { kind: "quant", quantifier: q, vars: vars.length > 0 ? vars : [{ name: "k" }], body }
+      if (vars.length === 0) throw new SyntaxError("Missing quantifier binder")
+      const qVars = vars
+      const body = withBoundVars(qVars, parseIff)
+      expectOp(")")
+      return { kind: "quant", quantifier: q, vars: qVars, body }
     }
     const vars: { name: string; type?: import("./types").IrType }[] = []
     while (peek().kind === "id") {
@@ -281,8 +302,9 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       vars.push(type !== undefined ? { name, type } : { name })
       if (!eatOp(",")) break
     }
-    eatOp("::")
-    return { kind: "quant", quantifier: q, vars, body: parseIff() }
+    if (vars.length === 0) throw new SyntaxError("Missing quantifier binder")
+    expectOp("::")
+    return { kind: "quant", quantifier: q, vars, body: withBoundVars(vars, parseIff) }
   }
   const parseArgs = (): IrExpr[] => {
     const args: IrExpr[] = []
@@ -290,7 +312,7 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       do {
         args.push(parseIff())
       } while (eatOp(","))
-      eatOp(")")
+      expectOp(")")
     }
     return args
   }
@@ -298,7 +320,13 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
     const tok = peek()
     if (tok.kind === "num") {
       next()
-      return tok.text.includes(".") ? { kind: "real", value: Number(tok.text), raw: tok.text } : { kind: "int", value: Number(tok.text) }
+      if (tok.text.endsWith("n")) {
+        const raw = BigInt(tok.text.slice(0, -1)).toString()
+        return { kind: "int", value: Number(raw), raw }
+      }
+      const value = Number(tok.text)
+      if (!Number.isFinite(value)) throw new SyntaxError("Nonfinite numeric literal")
+      return tok.text.includes(".") || !Number.isSafeInteger(value) ? { kind: "real", value, raw: String(value) } : { kind: "int", value }
     }
     if (tok.kind === "str") {
       next()
@@ -307,7 +335,7 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
     if (tok.kind === "op" && tok.text === "(") {
       next()
       const inner = parseIff()
-      eatOp(")")
+      expectOp(")")
       return inner
     }
     if (tok.kind === "op" && tok.text === "[") {
@@ -317,7 +345,7 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
         do {
           elems.push(parseIff())
         } while (eatOp(","))
-        eatOp("]")
+        expectOp("]")
       }
       return { kind: "seq", elems }
     }
@@ -328,19 +356,20 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
         do {
           elems.push(parseIff())
         } while (eatOp(","))
-        eatOp("}")
+        expectOp("}")
       }
       return { kind: "set", elems }
     }
     if (tok.kind === "op" && tok.text === "|") {
       next()
       const inner = parseIff()
-      eatOp("|")
+      expectOp("|")
       return { kind: "len", target: inner }
     }
     if (tok.kind === "id") {
       next()
       if (tok.text === "\\result") return { kind: "result" }
+      if (tok.text === "result" && ctx.allowBareResult && !boundVars.has("result") && !(peek().kind === "op" && peek().text === "(")) return { kind: "result" }
       if (tok.text === "true") return { kind: "bool", value: true }
       if (tok.text === "false") return { kind: "bool", value: false }
       if (tok.text === "null") return { kind: "null", isUndefined: false }
@@ -348,53 +377,91 @@ export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => 
       if (tok.text === "forall" || tok.text === "exists") return parseQuant(tok.text)
       if (tok.text === "old" && eatOp("(")) {
         const inner = parseIff()
-        eatOp(")")
+        expectOp(")")
         return { kind: "old", expr: inner }
       }
-      if (eatOp("(")) return { kind: "call", name: tok.text, args: parseArgs() }
+      if (eatOp("(")) {
+        const args = parseArgs()
+        const intrinsic = boundVars.has(tok.text) ? undefined : ctx.lowerIntrinsic?.(tok.text, undefined, args)
+        return intrinsic ?? { kind: "call", name: tok.text, args }
+      }
       return { kind: "var", name: tok.text }
     }
-    next()
-    return { kind: "raw", code: tok.text || "true" }
+    throw new SyntaxError("Expected a contract expression")
+  }
+  // Resolve the base before constructing a field, element or method. Once
+  // wrapped in a postfix expression a free variable no longer matches here.
+  const isLocal = (name: string) => boundVars.has(name) || ctx.varTypes?.has(name)
+  const resolveBase = (e: IrExpr): IrExpr => (e.kind === "var" && !isLocal(e.name) ? (ctx.lowerConstant?.(e.name) ?? e) : e)
+  const intrinsicMethod = (receiver: IrExpr, prop: string, args: readonly IrExpr[]): IrExpr | undefined => {
+    if (receiver.kind !== "var" || isLocal(receiver.name)) return undefined
+    if (ctx.lowerIntrinsic) return ctx.lowerIntrinsic(receiver.name, prop, args)
+    if (receiver.name !== "Number" || ctx.varTypes?.has(receiver.name) || args.length !== 1) return undefined
+    const name = NUMBER_PREDICATES[prop]
+    if (typeof name !== "string") return undefined
+    if (name === "IsSafeInt") ctx.usePrelude(name)
+    return { kind: "call", name, args }
   }
   const parsePostfix = (): IrExpr => {
     let expr = parsePrimary()
     while (true) {
-      if (eatOp(".")) {
+      // A TypeScript non-null assertion has no runtime effect. Leave
+      // the separate "! in" operator for the relational parser.
+      if (peek().text === "!" && toks[pos + 1]?.text !== "in") {
+        next()
+        continue
+      }
+      const optional = eatOp("?.")
+      const access = optional ? "optional" : "required"
+      if (optional ? peek().text !== "[" : eatOp(".")) {
+        if (peek().kind !== "id") throw new SyntaxError("Missing field name")
         const prop = next().text
         if (eatOp("(")) {
+          if (optional) throw new SyntaxError("Optional method calls need a conditional receiver")
           const args = parseArgs()
-          const mathLowered = expr.kind === "var" && expr.name === "Math" ? ctx.lowerMath?.(prop, args, ctx.usePrelude) : undefined
-          if (mathLowered !== undefined) {
-            expr = mathLowered
+          const builtin = intrinsicMethod(expr, prop, args)
+          if (builtin !== undefined) {
+            expr = builtin
             continue
           }
+          expr = resolveBase(expr)
           const lowered = ctx.lowerMethod?.(expr, prop, args, ctx.usePrelude, ctx.varTypes)
           if (lowered !== undefined) {
             expr = lowered
-          } else if (expr.kind === "var" && expr.name === "Number" && prop === "isSafeInteger" && args.length === 1) {
-            const arg = args[0]!
-            expr = {
-              kind: "binop",
-              op: "&&",
-              left: { kind: "binop", op: "<=", left: { kind: "int", value: -9007199254740991 }, right: arg },
-              right: { kind: "binop", op: "<=", left: arg, right: { kind: "int", value: 9007199254740991 } },
-            }
           } else {
             expr = { kind: "call", name: prop, args: [expr, ...args] }
           }
-        } else if (prop === "length" || prop === "size") {
-          expr = { kind: "len", target: expr }
         } else {
-          expr = { kind: "field", target: expr, field: prop }
+          const builtin = expr.kind === "var" && !isLocal(expr.name) ? ctx.lowerConstant?.(expr.name, prop) : undefined
+          expr = builtin ?? { kind: "field", target: resolveBase(expr), field: prop, access }
         }
       } else if (eatOp("[")) {
         const idx = parseIff()
-        eatOp("]")
-        expr = { kind: "index", target: expr, index: idx }
+        expectOp("]")
+        if (eatOp("(")) {
+          if (optional || idx.kind !== "string") throw new SyntaxError("Computed contract calls need a fixed method name")
+          const args = parseArgs()
+          const builtin = intrinsicMethod(expr, idx.value, args)
+          expr = resolveBase(expr)
+          expr = builtin ?? ctx.lowerMethod?.(expr, idx.value, args, ctx.usePrelude, ctx.varTypes) ?? { kind: "call", name: idx.value, args: [expr, ...args] }
+        } else {
+          expr = { kind: "index", target: resolveBase(expr), index: idx, access }
+        }
       } else break
     }
-    return expr
+    return resolveBase(expr)
   }
-  return parseIff()
+  const parsed = parseIff()
+  if (peek().kind !== "eof") throw new SyntaxError("Unexpected token in contract")
+  return parsed
+}
+
+/** Never prove a prefix of the property or turn a missing expression into true. */
+export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => {
+  try {
+    return parseExpression(src, ctx)
+  } catch (e) {
+    if (!(e instanceof SyntaxError)) throw e
+    return { kind: "raw", code: "/* unparsed contract */ __Unlowerable__" }
+  }
 }

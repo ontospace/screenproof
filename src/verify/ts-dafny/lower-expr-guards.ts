@@ -1,29 +1,17 @@
-// Expression-level soundness guards for loose equality, cross-family `as` casts, non-BMP strings, and contract rewriting.
+import { payloadEquality } from "./lower-js-value"
+// Expression-level soundness guards for loose equality and cross-family `as` casts, and contract rewriting.
+import { observeOption } from "./source-evaluation"
+import { projectAccess } from "./projection"
 import type { TsExpression, TsModule } from "./../ast-utils"
 import type { ExprLowerCtx } from "./lower-expr"
+import { lowerJsCondition } from "./lower-js-condition"
+import { extractNotNullGuardPaths } from "./lower-soundness-helpers"
 import { inferExprType, resolveDiscriminatedCheck } from "./lower-expr-types"
-import { lowerTypeNode, type TypeEnv } from "./lower-types"
-import type { IrExpr, IrType } from "./types"
-
-/** Return true when a JS string contains any code point above the BMP (`> 0xFFFF`, UTF-16 surrogate pair). */
-export const hasNonBmpCodePoint = (s: string): boolean => {
-  for (const ch of s) {
-    if ((ch.codePointAt(0) ?? 0) > 0xffff) return true
-  }
-  return false
-}
-
-/** Record a `utf16-surrogate-pair` trust note when a string literal contains non-BMP code points. */
-export const checkNonBmpString = (s: string, pos: number, ctx: ExprLowerCtx): void => {
-  if (!hasNonBmpCodePoint(s)) return
-  ctx.addTrustNote({
-    name: "string-literal",
-    reason: "String literal contains a non-BMP code point (UTF-16 surrogate pair); JS .length counts code units, not Dafny code points.",
-    line: ctx.lineOfPos(pos),
-    filePath: ctx.filePath,
-    kind: "utf16-surrogate-pair",
-  })
-}
+import { lowerMethodCall, lowerNumberStaticCall } from "./lower-methods"
+import { lowerTypeNode, resolveTypeAlias, type TypeEnv } from "./lower-types"
+import { lowerDeferredUtf16, lowerUtf16Binary, lowerUtf16Condition } from "./lower-utf16"
+import { lowerBoundCall } from "./module-call"
+import type { IrBinOp, IrExpr, IrType } from "./types"
 
 const irTypeFamily = (t: IrType): string | undefined => {
   switch (t.kind) {
@@ -49,6 +37,12 @@ const irTypeFamily = (t: IrType): string | undefined => {
   }
 }
 
+const castFamily = (type: IrType, ctx: ExprLowerCtx): string | undefined => {
+  const carrier = resolveTypeAlias(type, ctx.typeDecls)
+  if (carrier.kind !== "prim") return irTypeFamily(type)
+  return carrier.runtime === "bigint" ? "bigint" : irTypeFamily(carrier)
+}
+
 /** Check whether an `as` cast crosses incompatible type families (e.g. `string as number`, `x as unknown as number`). */
 export const checkCrossFamilyAsCast = (ts: TsModule, expr: import("typescript").AsExpression, loweredInner: IrExpr, ctx: ExprLowerCtx, env: TypeEnv | undefined): void => {
   const dstNode = expr.type
@@ -60,7 +54,7 @@ export const checkCrossFamilyAsCast = (ts: TsModule, expr: import("typescript").
     env ?? { decls: new Map(), opaqueTypes: new Set(), typeHints: new Map(), realVars: new Set(), stringLiteralUnions: new Set(), enums: new Map() },
     ctx.realMode
   )
-  const dstFam = irTypeFamily(dstIr)
+  const dstFam = castFamily(dstIr, ctx)
   if (dstFam === undefined) return
 
   let inner: TsExpression = expr.expression
@@ -72,7 +66,7 @@ export const checkCrossFamilyAsCast = (ts: TsModule, expr: import("typescript").
     inner = inner.expression
   }
   const srcIr = inferExprType(loweredInner, ctx)
-  const srcFam = irTypeFamily(srcIr)
+  const srcFam = castFamily(srcIr, ctx)
   if (throughTop && (srcFam === undefined || srcFam !== dstFam)) {
     ctx.addTrustNote({
       name: expr.getText().slice(0, 40),
@@ -84,7 +78,7 @@ export const checkCrossFamilyAsCast = (ts: TsModule, expr: import("typescript").
     return
   }
   if (srcFam !== undefined && srcFam !== dstFam) {
-    if (srcFam === "option" && irTypeFamily((srcIr as Extract<IrType, { kind: "option" }>).inner) === dstFam) return
+    if (srcFam === "option" && castFamily((srcIr as Extract<IrType, { kind: "option" }>).inner, ctx) === dstFam) return
     ctx.addTrustNote({
       name: expr.getText().slice(0, 40),
       reason: `Cross-family type assertion ("${expr.getText().slice(0, 40)}") changes "${srcFam}" to "${dstFam}" without runtime proof.`,
@@ -112,52 +106,130 @@ export const checkLooseEquality = (left: IrExpr, right: IrExpr, rawOp: string, p
   })
 }
 
-/** Rewrite enum/discriminated-union checks and flag non-BMP string literals inside a lowered contract expression. */
-export const rewriteContractExpr = (e: IrExpr, ctx: ExprLowerCtx, line = 1): IrExpr => {
+const negate = (expr: IrExpr): IrExpr => ({ kind: "unop", op: "!", expr })
+
+/** Lower strict nullish identity or JavaScript's loose nullish presence check. */
+export const lowerNullishEquality = (left: IrExpr, right: IrExpr, op: IrBinOp, strict: boolean, ctx: ExprLowerCtx): IrExpr | undefined => {
+  if (op !== "==" && op !== "!=") return undefined
+  const absent = left.kind === "null" ? left : right.kind === "null" ? right : undefined
+  if (absent === undefined) {
+    const equality = payloadEquality(left, right, false, ctx)
+    if (!equality) return undefined
+    if (!strict) return { kind: "raw", code: "/* loose dynamic equality */ __Unlowerable__" }
+    return op === "==" ? equality : negate(equality)
+  }
+  const value = left.kind === "null" ? right : left
+  const absentIsUndefined = absent.isUndefined !== false
+  if (value.kind === "null") return { kind: "bool", value: (op === "==") === (!strict || (value.isUndefined !== false) === absentIsUndefined) }
+  const type = resolveTypeAlias(inferExprType(value, ctx), ctx.typeDecls)
+  if (type.kind === "unknown") return undefined
+  const target = observeOption(value, type, ctx)
+  if (!strict || (absentIsUndefined && type.kind === "option" && (type.absence ?? "undefined") === "undefined")) {
+    ctx.usePrelude("OptionIsSome")
+    const present: IrExpr = { kind: "call", name: "OptionIsSome", args: [target] }
+    return op === "!=" ? present : negate(present)
+  }
+  // Array absence is undefined even for an array of nullable elements.
+  const isAbsent: IrExpr = { kind: "isVariant", target, ctorName: absentIsUndefined ? "None" : "Null" }
+  return op === "==" ? isAbsent : negate(isAbsent)
+}
+
+export const lowerNullishCoalesce = (left: IrExpr, fallback: () => IrExpr, ctx: ExprLowerCtx): IrExpr => {
+  if (left.kind === "null") return fallback()
+  const type = resolveTypeAlias(inferExprType(left, ctx), ctx.typeDecls)
+  const operand = observeOption(left, type, ctx)
+  const merge = (value: IrExpr): IrExpr => ({
+    kind: "ternary",
+    cond: { kind: "isVariant", target: value, ctorName: "Some" },
+    thenExpr: { kind: "field", target: value, field: "value", unwrapOption: true },
+    elseExpr: fallback(),
+  })
+  if (operand.kind === "var") return merge(operand)
+  const name = ctx.freshTemp?.("spNc") ?? "spNc_1"
+  return { kind: "let", name, value: operand, body: merge({ kind: "var", name }) }
+}
+
+export const lowerConditionalValue = (
+  node: import("typescript").ConditionalExpression,
+  ctx: ExprLowerCtx,
+  lower: (e: import("typescript").Expression, ctx: ExprLowerCtx) => IrExpr
+): IrExpr => {
+  const cond = lowerJsCondition(lower(node.condition, ctx), ctx)
+  const withGuard = (guard: IrExpr): ExprLowerCtx => {
+    const paths = extractNotNullGuardPaths(guard)
+    return paths.length ? { ...ctx, narrowedOptions: new Set([...(ctx.narrowedOptions ?? []), ...paths]) } : ctx
+  }
+  const otherwise = cond.kind === "unop" && cond.op === "!" ? withGuard(cond.expr) : ctx
+  return { kind: "ternary", cond, thenExpr: lower(node.whenTrue, withGuard(cond)), elseExpr: lower(node.whenFalse, otherwise) }
+}
+
+/** Rewrite operators and field/discriminant checks inside a contract expression. */
+export const rewriteContractExpr = (e: IrExpr, ctx: ExprLowerCtx): IrExpr => {
   switch (e.kind) {
-    case "string":
-      if (hasNonBmpCodePoint(e.value)) {
-        ctx.addTrustNote({
-          name: "string-literal",
-          reason: "Contract string literal contains a non-BMP code point (UTF-16 surrogate pair); JS .length counts code units, not Dafny code points.",
-          line,
-          filePath: ctx.filePath,
-          kind: "utf16-surrogate-pair",
-        })
-      }
-      return e
     case "field": {
-      if (e.target.kind === "var") {
-        const em = ctx.enums?.get(e.target.name)?.get(e.field)
-        if (em !== undefined) return { kind: "var", name: em.ctor }
-      }
-      return { ...e, target: rewriteContractExpr(e.target, ctx, line) }
+      const target = rewriteContractExpr(e.target, ctx)
+      return e.access ? projectAccess(target, e.field, e.access === "optional", ctx) : { ...e, target }
     }
     case "binop": {
-      const left = rewriteContractExpr(e.left, ctx, line)
-      const right = rewriteContractExpr(e.right, ctx, line)
+      const left = rewriteContractExpr(e.left, ctx)
+      const right = rewriteContractExpr(e.right, ctx)
       const disc = resolveDiscriminatedCheck(left, right, e.op, ctx)
-      return disc ?? { ...e, left, right }
+      return lowerUtf16Binary(left, right, e.op, e.strict === true, ctx) ?? lowerNullishEquality(left, right, e.op, e.strict === true, ctx) ?? disc ?? { ...e, left, right }
     }
-    case "unop":
-      return { ...e, expr: rewriteContractExpr(e.expr, ctx, line) }
+    case "unop": {
+      const expr = rewriteContractExpr(e.expr, ctx)
+      return { ...e, expr: e.op === "!" ? lowerUtf16Condition(expr, ctx) : expr }
+    }
     case "ternary":
       return {
         ...e,
-        cond: rewriteContractExpr(e.cond, ctx, line),
-        thenExpr: rewriteContractExpr(e.thenExpr, ctx, line),
-        elseExpr: rewriteContractExpr(e.elseExpr, ctx, line),
+        cond: lowerUtf16Condition(rewriteContractExpr(e.cond, ctx), ctx),
+        thenExpr: rewriteContractExpr(e.thenExpr, ctx),
+        elseExpr: rewriteContractExpr(e.elseExpr, ctx),
       }
-    case "call":
-      return { ...e, args: e.args.map((a) => rewriteContractExpr(a, ctx, line)) }
-    case "index":
-      return { ...e, target: rewriteContractExpr(e.target, ctx, line), index: rewriteContractExpr(e.index, ctx, line) }
+    case "call": {
+      if (e.name === "JsNullishCoalesce" && e.args.length === 2) return lowerNullishCoalesce(rewriteContractExpr(e.args[0]!, ctx), () => rewriteContractExpr(e.args[1]!, ctx), ctx)
+      const args = e.args.map((a) => rewriteContractExpr(a, ctx))
+      if (e.parameterTypes !== undefined)
+        return lowerBoundCall(
+          {
+            kind: "function",
+            name: e.name,
+            parameters: e.parameterTypes,
+            ...(e.typeParameters ? { typeParameters: e.typeParameters } : {}),
+            ...(e.returnType ? { returnType: e.returnType } : {}),
+          },
+          args,
+          ctx,
+          e.typeArguments
+        )!
+      return (
+        lowerDeferredUtf16(
+          e.name,
+          args,
+          ctx,
+          (target, method, parameters) => lowerMethodCall(target, method, parameters, ctx.usePrelude, ctx.varTypes, ctx),
+          (method, parameters) => lowerNumberStaticCall(method, parameters, ctx)
+        ) ?? { ...e, args }
+      )
+    }
+    case "index": {
+      const target = rewriteContractExpr(e.target, ctx)
+      const index = rewriteContractExpr(e.index, ctx)
+      return e.access ? projectAccess(target, index, e.access === "optional", ctx) : { ...e, target, index }
+    }
     case "len":
-      return { ...e, target: rewriteContractExpr(e.target, ctx, line) }
+      return { ...e, target: rewriteContractExpr(e.target, ctx) }
     case "old":
-      return { ...e, expr: rewriteContractExpr(e.expr, ctx, line) }
-    case "quant":
-      return { ...e, body: rewriteContractExpr(e.body, ctx, line) }
+      return { ...e, expr: rewriteContractExpr(e.expr, ctx) }
+    case "set":
+    case "seq":
+      return { ...e, elems: e.elems.map((item) => rewriteContractExpr(item, ctx)) }
+    case "quant": {
+      const irVarTypes = new Map(ctx.irVarTypes)
+      for (const v of e.vars) irVarTypes.set(v.name, v.type ?? { kind: "unknown" })
+      return { ...e, body: rewriteContractExpr(e.body, { ...ctx, irVarTypes }) }
+    }
     default:
       return e
   }

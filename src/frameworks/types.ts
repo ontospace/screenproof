@@ -1,6 +1,7 @@
 // Type contracts for modular Screenproof framework plugins.
 import type { ExtractedRouteMeta } from "../extract/routes"
 import type { FrameworkRuleSpec, ProjectMode, ProjectSnapshot } from "../kernel/types"
+import type { PluginAstFile } from "../plugins/ast"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import type { SharedAstCache } from "../verify/ast-utils"
 import type { BayleafBackend } from "../verify/bayleaf"
@@ -29,10 +30,15 @@ export interface FrameworkVerifyContext {
   readonly extractedRoutes?: readonly ExtractedRouteMeta[]
   readonly enabledRuleIds?: ReadonlySet<string>
   readonly onlyFiles?: ReadonlySet<string>
+  readonly skipProve?: boolean
+  readonly maxStates?: number
+  readonly maxZones?: number
   readonly skipSmt?: boolean
   readonly timeoutMs?: number
   readonly cache?: VcCache
   readonly astCache?: SharedAstCache
+  /** Parse a framework source file (or project path) into a cached TypeScript AST with ergonomic query helpers. */
+  readonly parseAst?: (file: string | FrameworkSourceFile) => PluginAstFile | undefined
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
   readonly mode?: ProjectMode

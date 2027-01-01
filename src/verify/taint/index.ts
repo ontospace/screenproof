@@ -45,8 +45,9 @@ export type { DeclassifiedFlow, FunctionTaintSummary, SourceInput, TaintAnalysis
 export const verifyTaintHygiene = async (sources: readonly SourceInput[], options: TaintAnalysisOptions = {}): Promise<TaintReport> => {
   const ts = await loadTypeScript()
   if (ts === undefined) {
-    return { ok: true, proofLevel: "static-ir-proved", findings: [], declassifiedFlows: [], functionSummaries: [] }
+    return { ok: false, proofLevel: "unverified", obligations: 0, findings: [], declassifiedFlows: [], functionSummaries: [] }
   }
+  let obligations = 0
   const declassifiers = options.declassifiers ?? DEFAULT_DECLASSIFIERS
   const sinkMaxRank = { ...DEFAULT_SINK_MAX_RANK, ...options.sinkMaxRank }
   const customSources = new Set((options.customSourceNames ?? []).map((s) => s.toLowerCase()))
@@ -271,6 +272,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
           }
         }
       }
+      if (emitFindings) obligations++
       if (!emitFindings || maxTaintRank(res.taint) <= sinkMaxRank[sinkKind]) return
       if (inlineDecl !== undefined) {
         const dk = `${inlineDecl}|${loc}`
@@ -400,16 +402,17 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
     scanCalls(body)
   }
 
-  const { maxVisits, worklist, inQueue, visits } = { maxVisits: 6, worklist: [...fnRecords], inQueue: new Set<FnRecord>(fnRecords), visits: new Map<FnRecord, number>() }
+  // Each change adds a source label, a parameter edge or a sink edge.
+  // All three universes are finite. Stop only at a fixed point.
+  const worklist = [...fnRecords],
+    inQueue = new Set(worklist)
   let wlIdx = 0
   while (wlIdx < worklist.length) {
     const fnRec = worklist[wlIdx++]!
     inQueue.delete(fnRec)
-    const count = (visits.get(fnRec) ?? 0) + 1
-    visits.set(fnRec, count)
     if (analyzeScope(fnRec.sf, fnRec.file, fnRec.node, fnRec, false)) {
       for (const caller of callersOf.get(fnRec) ?? []) {
-        if (!inQueue.has(caller) && (visits.get(caller) ?? 0) < maxVisits) {
+        if (!inQueue.has(caller)) {
           inQueue.add(caller)
           worklist.push(caller)
         }
@@ -424,6 +427,7 @@ export const verifyTaintHygiene = async (sources: readonly SourceInput[], option
     proofLevel: "static-ir-proved",
     findings,
     declassifiedFlows,
+    obligations,
     functionSummaries: fnRecords.map((f) => ({
       name: f.name,
       file: f.file,

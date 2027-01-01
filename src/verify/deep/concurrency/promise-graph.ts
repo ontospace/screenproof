@@ -1,482 +1,314 @@
-// Bounded 2-invocation DPOR async race verifier over extracted async CFGs and inter-procedural AbortSignal call graphs.
-import { computeDigest, mintEngineReceipt, type EngineReceipt, type ProofLevel, type TrustBoundaryItem } from "../../../receipt"
-import { lineOf, parseSourceFile } from "../../ast-utils"
-import { loadTypeScript } from "../../hir"
-import {
-  refinePromiseGraphWithSmt,
-  refineSignalDropWithSmt,
-  runAbortDpor,
-  runFinallyDpor,
-  runSignalDpor,
-  runStaleDpor,
-  type AsyncFnFacts,
-  type PromiseGraphFinding,
-  type PromiseGraphFindingCode,
-  type SignalDropSite,
-} from "./promise-graph-dpor"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import type { EngineReceipt, ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
+import { loadTypeScript } from "../../ast-utils"
 import type { ConcurrencySmtOptions } from "./interleaving-z3"
+import { certify, emptyEvidence, exploreSchedules, incomplete, observedLevel, type Actor, type ModelFinding, type Observation } from "./model-check"
+import { abortError, isTransport, network, parameter, ResponseValue, Signal } from "./network"
+import { runtime } from "./runtime"
+import { ApiValue, FunctionValue, JsThrow, ObjectValue, PromiseValue, runtimeHeap, UNMODELED, type RuntimeHooks, type Value } from "./runtime-values"
+import { isBody, ownNodes, sourceModel, type SourceModel } from "./source"
 
-export type { PromiseGraphFinding, PromiseGraphFindingCode }
-
-type TsModule = typeof import("typescript")
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
+export type PromiseGraphFindingCode = "stale-response-overwrite" | "premature-finally-loading" | "unhandled-abort-error" | "abortsignal-not-threaded"
+export type PromiseGraphFinding = ModelFinding<PromiseGraphFindingCode>
 
 export interface PromiseGraphOptions extends ConcurrencySmtOptions {
   readonly fileName?: string
-  readonly sourceFile?: TsSourceFile
+  readonly sourceFile?: SourceFile
 }
 export interface PromiseGraphReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
   readonly exploredInterleavings: number
   readonly findings: readonly PromiseGraphFinding[]
+  readonly proved: readonly ReceiptClaim[]
+  readonly incomplete: readonly ReceiptFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
 }
 
 const TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
-    surface: "External helper cancellation",
-    reason: "Inter-procedural AbortSignal call-graph reachability inspects calls to fetch/axios and local helpers in the same module.",
-    mitigation: "Thread AbortSignal through external API wrappers to leaf network calls.",
+    surface: "Async invocation bound",
+    reason: "The model explores two calls, the represented network outcomes, and one abort per externally controlled signal. Response bodies are distinct representative values.",
+    mitigation: "Use runtime coverage for application-specific data, callback APIs and larger overlap bounds.",
   },
   {
-    surface: "Bounded 2-invocation DPOR",
-    reason: "Model checks two overlapping async invocations (R1 and R2) per extracted handler CFG.",
-    mitigation: "Use monotonic reqId epochs or AbortController with AbortError guards in every async handler.",
+    surface: "Framework state bindings",
+    reason: "React hook setters use declaration identity. In standalone fragments, an unresolved conventional setX state setter is treated as a UI state binding.",
+    mitigation: "Verify code with its local hook bindings and network wrappers present.",
   },
 ]
 
-interface CallEdge {
-  readonly callee: string
-  readonly line: number
-  readonly passesSignal: boolean
+const OBLIGATIONS: Record<PromiseGraphFindingCode, string> = {
+  "stale-response-overwrite": "An older completion cannot replace newer data written to the same state binding",
+  "premature-finally-loading": "A finally block cannot clear loading while a peer request remains in flight",
+  "unhandled-abort-error": "An aborted request cannot publish application error state or escape unhandled",
+  "abortsignal-not-threaded": "A request in a cancellation scope forwards that scope's AbortSignal",
 }
-interface HelperSummary {
-  readonly name: string
-  readonly signalParamName: string | undefined
-  readonly leafFetches: readonly CallEdge[]
-  readonly helperCalls: readonly CallEdge[]
-}
-
-const isAsyncNode = (ts: TsModule, n: TsNode): boolean => ts.canHaveModifiers(n) && (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ?? false)
-const isLoadingSetter = (name: string): boolean => /^set(?:Is)?(?:Loading|Fetching|Busy|Pending|Searching)$/.test(name)
-const isErrorSetter = (name: string): boolean => /^set(?:Err|Error|Failure|ErrorMsg|ErrorMessage)$/.test(name)
-const isDirectFetchName = (name: string): boolean => name === "fetch" || name === "window.fetch" || /\baxios\.\w+$/.test(name)
-const hasEpochGuardText = (text: string): boolean =>
-  (/\b(reqId|requestId|epoch|seq|version|callId|gen|generation|latestReq|currentId|token)\b/i.test(text) || /\b\w*Ref\.current\b/.test(text)) && /!==|===|!=|==|<|>/.test(text)
-const hasAbortFlagText = (text: string): boolean =>
-  /\b(?:signal|controller|ac|abortController)(?:\.signal)?\??\.aborted\b|\bcancelled\b|\bcanceled\b|\bif\s*\(\s*!\s*(?:current|isCurrent|isActive|isMounted|mounted|alive)\s*\(\s*\)\s*\)\s*return\b|\bif\s*\(\s*(?:closed|disposed|unmounted|stale)\s*\)\s*return\b/.test(
-    text
-  )
-
-const NON_STATE_SETTER_NAMES = new Set(
-  "setTimeout setInterval setImmediate setStringAsync setItem setItemAsync setAttribute setAttributeNS setHeader setHeaders setProperty setSelectionRange setCookie setPrototypeOf setViewport setPosition setRemoteDescription setLocalDescription setTime setDate setFullYear setMonth setHours setMinutes setSeconds setMilliseconds setPlaybackRate setVolume".split(
-    " "
-  )
-)
-const NON_STATE_SETTER_RE =
-  /Async$|^set(?:Item|Attribute|Header|Property|SelectionRange|Uint|Int|Float|Big|UTC|LoggedInUserId|UserId|UserProperties|SuperProperties|Tag|Tags|Context|Extra|Level|Fingerprint|Breadcrumb|Analytics|Telemetry|Sentry|Posthog)/
-const GUARD_REF_RE = /^(?:reqId|requestId|epoch|seq|inFlight|pending|active|mounted|unmounted|cancel|abort|controller|timer|timeout|submitting|loading|busy|lock|closed)/i
-const HOOK_SETTER_CALLEES = new Set(["useState", "useReducer", "React.useState", "React.useReducer"])
-
-interface ModuleBindings {
-  readonly hookSetters: ReadonlySet<string>
-  readonly importedIds: ReadonlySet<string>
-  readonly localFnIds: ReadonlySet<string>
+const MESSAGES: Record<PromiseGraphFindingCode, string> = {
+  "stale-response-overwrite": "An older response replaces a newer value on the same state binding.",
+  "premature-finally-loading": "A finally block clears loading while another invocation is pending.",
+  "unhandled-abort-error": "An aborted request publishes application error state or escapes the handler.",
+  "abortsignal-not-threaded": "A network call does not forward the active AbortSignal to the transport.",
 }
 
-const isNonStateSetterName = (name: string): boolean => NON_STATE_SETTER_NAMES.has(name) || NON_STATE_SETTER_RE.test(name)
+const SINK_EXCLUSIONS =
+  /^(?:setTimeout|setInterval|setImmediate|setItem|setAttribute|setHeader|setProperty|set(?:Uint|Int|Float|Big|UTC)|set.*(?:Async|Telemetry|Context|SelectionRange))/
+const conventionalSetter = (name: string): boolean => /^set[A-Z]\w*$/.test(name) && !SINK_EXCLUSIONS.test(name)
+const setter = (name: string): boolean => name.startsWith("ReactState:") || conventionalSetter(name) || name.endsWith(".setState")
+const stateLoading = (name: string, args: readonly Value[]): boolean =>
+  name.startsWith("ReactState:") ? typeof args[0] === "boolean" : /^set(?:Is)?(?:Loading|Busy|Pending|Searching|Fetching|Submitting|Saving)$/.test(name)
+const stateError = (name: string): boolean => /^set(?:Err|Error|Failure|ErrorMsg|ErrorMessage)$/.test(name)
 
-const recordNamedBindings = (ts: TsModule, nb: import("typescript").NamedImportBindings, out: Set<string>): void => {
-  if (ts.isNamespaceImport(nb)) out.add(nb.name.text)
-  else for (const el of nb.elements) out.add(el.name.text)
-}
-
-const recordImportBindings = (ts: TsModule, clause: import("typescript").ImportClause, out: Set<string>): void => {
-  if (clause.name !== undefined) out.add(clause.name.text)
-  if (clause.namedBindings !== undefined) recordNamedBindings(ts, clause.namedBindings, out)
-}
-
-const getSecondArrayBindingId = (ts: TsModule, pat: import("typescript").ArrayBindingPattern): string | undefined => {
-  const second = pat.elements[1]
-  return second !== undefined && ts.isBindingElement(second) && ts.isIdentifier(second.name) ? second.name.text : undefined
-}
-
-const isHookSetterInit = (ts: TsModule, sf: TsSourceFile, init: import("typescript").Expression | undefined): boolean =>
-  init !== undefined && ts.isCallExpression(init) && HOOK_SETTER_CALLEES.has(init.expression.getText(sf))
-
-const getHookSetterName = (ts: TsModule, sf: TsSourceFile, decl: import("typescript").VariableDeclaration): string | undefined =>
-  ts.isArrayBindingPattern(decl.name) && isHookSetterInit(ts, sf, decl.initializer) ? getSecondArrayBindingId(ts, decl.name) : undefined
-
-const getFirstFnParamId = (ts: TsModule, arg: import("typescript").Expression | undefined): string | undefined => {
-  if (!isFnExprNode(ts, arg)) return undefined
-  const p0 = arg.parameters[0]
-  return p0 !== undefined && ts.isIdentifier(p0.name) ? p0.name.text : undefined
-}
-
-const getZustandSetterParam = (ts: TsModule, call: import("typescript").CallExpression): string | undefined =>
-  ts.isIdentifier(call.expression) && call.expression.text === "create" ? getFirstFnParamId(ts, call.arguments[0]) : undefined
-
-const isFnExprNode = (ts: TsModule, expr: import("typescript").Expression | undefined): expr is import("typescript").ArrowFunction | import("typescript").FunctionExpression =>
-  expr !== undefined && (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr))
-
-const isLocalFnVar = (ts: TsModule, decl: import("typescript").VariableDeclaration): boolean => ts.isIdentifier(decl.name) && isFnExprNode(ts, decl.initializer)
-
-const recordVarBinding = (ts: TsModule, sf: TsSourceFile, decl: import("typescript").VariableDeclaration, hookSetters: Set<string>, localFnIds: Set<string>): void => {
-  const hs = getHookSetterName(ts, sf, decl)
-  if (hs !== undefined) hookSetters.add(hs)
-  else if (isLocalFnVar(ts, decl)) localFnIds.add((decl.name as import("typescript").Identifier).text)
-}
-
-const recordCallBinding = (ts: TsModule, call: import("typescript").CallExpression, hookSetters: Set<string>): void => {
-  const zs = getZustandSetterParam(ts, call)
-  if (zs !== undefined) hookSetters.add(zs)
-}
-
-const recordDeclNode = (ts: TsModule, n: TsNode, importedIds: Set<string>): void => {
-  if (ts.isImportDeclaration(n) && n.importClause !== undefined) recordImportBindings(ts, n.importClause, importedIds)
-}
-
-const recordFnDeclNode = (ts: TsModule, n: TsNode, localFnIds: Set<string>): void => {
-  if (ts.isFunctionDeclaration(n) && n.name !== undefined) localFnIds.add(n.name.text)
-}
-
-const collectModuleBindings = (ts: TsModule, sf: TsSourceFile): ModuleBindings => {
-  const hookSetters = new Set<string>()
-  const importedIds = new Set<string>()
-  const localFnIds = new Set<string>()
-  const visit = (n: TsNode): void => {
-    recordDeclNode(ts, n, importedIds)
-    recordFnDeclNode(ts, n, localFnIds)
-    if (ts.isVariableDeclaration(n)) recordVarBinding(ts, sf, n, hookSetters, localFnIds)
-    else if (ts.isCallExpression(n)) recordCallBinding(ts, n, hookSetters)
-    ts.forEachChild(n, visit)
+const insideFinally = function (model: SourceModel, node: Node): boolean {
+  let child = node
+  let parent = node.parent
+  while (parent && !isBody(model.ts, parent)) {
+    if (model.ts.isTryStatement(parent) && parent.finallyBlock === child) return true
+    child = parent
+    parent = parent.parent
   }
-  visit(sf)
-  return { hookSetters, importedIds, localFnIds }
-}
-
-const isBoolOrNullKeyword = (ts: TsModule, k: import("typescript").SyntaxKind): boolean =>
-  k === ts.SyntaxKind.TrueKeyword || k === ts.SyntaxKind.FalseKeyword || k === ts.SyntaxKind.NullKeyword
-
-const isKeywordOrUndefLiteral = (ts: TsModule, arg: import("typescript").Expression): boolean =>
-  isBoolOrNullKeyword(ts, arg.kind) || (ts.isIdentifier(arg) && arg.text === "undefined")
-
-const isPrimitiveLiteralArg = (ts: TsModule, arg: import("typescript").Expression): boolean =>
-  ts.isStringLiteral(arg) || ts.isNumericLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg) || isKeywordOrUndefLiteral(ts, arg)
-
-const hasDynamicArg = (ts: TsModule, args: import("typescript").NodeArray<import("typescript").Expression>): boolean =>
-  args.length > 0 && args.some((a) => !isPrimitiveLiteralArg(ts, a))
-
-const matchPropertySetterCall = (ts: TsModule, sf: TsSourceFile, expr: import("typescript").PropertyAccessExpression): string | undefined => {
-  const prop = expr.name.text
-  if (prop === "setState") return expr.getText(sf)
-  return prop === "set" && /store/i.test(expr.expression.getText(sf)) ? expr.getText(sf) : undefined
-}
-
-const isCandidateFreeSetter = (name: string, bindings: ModuleBindings): boolean => /^set[A-Z]\w*$/.test(name) && !bindings.importedIds.has(name) && !bindings.localFnIds.has(name)
-
-const isExcludedSetter = (name: string): boolean => isNonStateSetterName(name) || isLoadingSetter(name) || isErrorSetter(name)
-
-const matchIdentifierSetterCall = (name: string, bindings: ModuleBindings): string | undefined => {
-  if (isExcludedSetter(name)) return undefined
-  if (bindings.hookSetters.has(name)) return name
-  return bindings.hookSetters.size === 0 && isCandidateFreeSetter(name, bindings) ? name : undefined
-}
-
-const matchStateWriteCall = (ts: TsModule, sf: TsSourceFile, call: import("typescript").CallExpression, bindings: ModuleBindings): string | undefined => {
-  if (!hasDynamicArg(ts, call.arguments)) return undefined
-  if (ts.isPropertyAccessExpression(call.expression)) return matchPropertySetterCall(ts, sf, call.expression)
-  return ts.isIdentifier(call.expression) ? matchIdentifierSetterCall(call.expression.text, bindings) : undefined
-}
-
-const isDataRefCurrent = (base: string, prop: string): boolean => prop === "current" && /Ref$/.test(base) && !GUARD_REF_RE.test(base)
-
-const matchStateTargetProp = (base: string, prop: string): string | undefined => {
-  if (base === "this.state") return `${base}.${prop}`
-  return isDataRefCurrent(base, prop) ? `${base}.current` : undefined
-}
-
-const matchStateAssign = (ts: TsModule, sf: TsSourceFile, bin: import("typescript").BinaryExpression): string | undefined => {
-  if (bin.operatorToken.kind !== ts.SyntaxKind.EqualsToken || isPrimitiveLiteralArg(ts, bin.right)) return undefined
-  return ts.isPropertyAccessExpression(bin.left) ? matchStateTargetProp(bin.left.expression.getText(sf), bin.left.name.text) : undefined
-}
-
-const argMatchesSignal = (text: string, sigNames: ReadonlySet<string>): boolean => /\bsignal\b/.test(text) || [...sigNames].some((name) => text.includes(name))
-
-const callHasSignalArg = (sf: TsSourceFile, call: import("typescript").CallExpression, sigNames: ReadonlySet<string>): boolean =>
-  call.arguments.some((arg) => argMatchesSignal(arg.getText(sf), sigNames))
-
-const findSignalParam = (sf: TsSourceFile, params: readonly import("typescript").ParameterDeclaration[]): string | undefined =>
-  params.find((p) => /signal/i.test(p.name.getText(sf)) || /AbortSignal/.test(p.type?.getText(sf) ?? ""))?.name.getText(sf)
-
-const collectHelpers = (ts: TsModule, sf: TsSourceFile): Map<string, HelperSummary> => {
-  const out = new Map<string, HelperSummary>()
-  const add = (name: string, params: readonly import("typescript").ParameterDeclaration[], body: TsNode): void => {
-    const signalParamName = findSignalParam(sf, params)
-    const sigSet = new Set(signalParamName !== undefined ? [signalParamName] : [])
-    const leafFetches: CallEdge[] = []
-    const helperCalls: CallEdge[] = []
-    const walk = (n: TsNode): void => {
-      if (ts.isCallExpression(n)) {
-        const edge: CallEdge = { callee: n.expression.getText(sf), line: lineOf(sf, n), passesSignal: callHasSignalArg(sf, n, sigSet) }
-        ;(isDirectFetchName(edge.callee) ? leafFetches : helperCalls).push(edge)
-      }
-      ts.forEachChild(n, walk)
-    }
-    walk(body)
-    out.set(name, { name, signalParamName, leafFetches, helperCalls })
+  if (parent && isBody(model.ts, parent) && model.ts.isCallExpression(parent.parent) && model.ts.isPropertyAccessExpression(parent.parent.expression)) {
+    return parent.parent.expression.name.text === "finally" && parent.parent.arguments[0] === parent
   }
-  const visit = (n: TsNode): void => {
-    if (ts.isFunctionDeclaration(n) && n.name && n.body) add(n.name.text, n.parameters, n.body)
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) {
-      add(n.name.text, n.initializer.parameters, n.initializer.body)
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-  return out
+  return false
 }
 
-const findControllers = (ts: TsModule, sf: TsSourceFile, scope: TsNode): string[] => {
-  const out: string[] = []
-  const isAcNew = (rhs: TsNode): boolean => ts.isNewExpression(rhs) && rhs.expression.getText(sf) === "AbortController"
-  const visit = (n: TsNode): void => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && isAcNew(n.initializer)) out.push(n.name.text)
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && isAcNew(n.right)) out.push(n.left.getText(sf))
-    ts.forEachChild(n, visit)
-  }
-  visit(scope)
-  return out
-}
-
-const traceHelperSignalDrop = (name: string, helpers: ReadonlyMap<string, HelperSummary>, visited: Set<string>, chain: readonly string[]): SignalDropSite | undefined => {
-  if (visited.has(name)) return undefined
-  visited.add(name)
-  const info = helpers.get(name)
-  if (!info?.signalParamName) return undefined
-  const leafDrop = info.leafFetches.find((f) => !f.passesSignal)
-  if (leafDrop)
-    return {
-      line: leafDrop.line,
-      chain: [...chain, name, leafDrop.callee].join(" -> "),
-      leafCallee: leafDrop.callee,
-      isHelperDrop: true,
-      helperName: name,
-      signalParam: info.signalParamName,
-    }
-  for (const hc of info.helperCalls) {
-    const calleeInfo = helpers.get(hc.callee)
-    if (calleeInfo === undefined) continue
-    if (!hc.passesSignal) {
-      if (calleeInfo.signalParamName !== undefined || calleeInfo.leafFetches.length > 0) {
-        return { line: hc.line, chain: [...chain, name, hc.callee].join(" -> "), leafCallee: hc.callee, isHelperDrop: true, helperName: name, signalParam: info.signalParamName }
-      }
-      continue
-    }
-    const nested = traceHelperSignalDrop(hc.callee, helpers, visited, [...chain, name])
-    if (nested) return nested
+const zustandSetter = function (model: SourceModel, fn: FunctionLikeDeclaration): string | undefined {
+  const { ts } = model
+  for (const call of model.calls) {
+    if (model.api(call.expression) !== "zustand.create") continue
+    const factory = model.fn(call.arguments[0])
+    if (!factory || fn.pos <= factory.pos || fn.end > factory.end) continue
+    const setter = factory.parameters[0]?.name
+    if (setter && ts.isIdentifier(setter)) return model.key(setter)
   }
   return undefined
 }
 
-const collectSignalVars = (ts: TsModule, sf: TsSourceFile, scope: TsNode, sigNames: ReadonlySet<string>): Set<string> => {
-  const vars = new Set<string>(sigNames)
-  const walk = (n: TsNode): void => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && argMatchesSignal(n.initializer.getText(sf), vars)) vars.add(n.name.text)
-    ts.forEachChild(n, walk)
+const candidateCodes = function (model: SourceModel, fn: FunctionLikeDeclaration): PromiseGraphFindingCode[] {
+  const { ts } = model
+  const ops = ownNodes(model, fn)
+  const calls = ops.filter(ts.isCallExpression)
+  const chains = calls.filter((call) => ts.isPropertyAccessExpression(call.expression) && ["then", "catch", "finally"].includes(call.expression.name.text))
+  if (!ops.some(ts.isAwaitExpression) && chains.length === 0) return []
+  for (const chain of chains)
+    for (const arg of chain.arguments) {
+      const cb = model.fn(arg)
+      if (cb) calls.push(...ownNodes(model, cb).filter(ts.isCallExpression))
+    }
+  const names = calls.flatMap((call) => {
+    const api = model.api(call.expression)
+    if (api !== undefined) return [api]
+    const callee = model.expression(call.expression)
+    if (ts.isIdentifier(callee)) return [callee.text]
+    if (ts.isPropertyAccessExpression(callee)) return [callee.name.text]
+    return []
+  })
+  const localCall = calls.some((call) => model.fn(call.expression) !== undefined)
+  const writes = calls.some((call) => {
+    const sym = model.program.symbolOf(model.expression(call.expression))
+    return sym?.declarations?.some((d) => ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent)) ?? false
+  })
+  const knownSetter = names.some(setter) || writes || localCall || zustandSetter(model, fn) !== undefined
+  const hasCancellation =
+    fn.parameters.some((p) => p.type?.getText() === "AbortSignal") || model.nodes.some((n) => ts.isNewExpression(n) && model.api(n.expression) === "AbortController")
+  const codes: PromiseGraphFindingCode[] = []
+  if (knownSetter || ops.some((n) => ts.isBinaryExpression(n) && ts.isPropertyAccessExpression(n.left) && n.left.name.text === "current")) codes.push("stale-response-overwrite")
+  if (knownSetter && (ops.some((op) => ts.isTryStatement(op) && op.finallyBlock) || chains.some((call) => call.expression.getText().endsWith(".finally"))))
+    codes.push("premature-finally-loading")
+  if (hasCancellation && (localCall || names.some(isTransport))) {
+    if (knownSetter || fn.parameters.some((p) => p.type?.getText() === "AbortSignal")) codes.push("unhandled-abort-error")
+    codes.push("abortsignal-not-threaded")
   }
-  walk(scope)
-  return vars
+  return codes
 }
 
-const collectSignalDrops = (ts: TsModule, sf: TsSourceFile, body: TsNode, controllers: readonly string[], helpers: ReadonlyMap<string, HelperSummary>): SignalDropSite[] => {
-  if (controllers.length === 0) return []
-  const sigNames = collectSignalVars(ts, sf, body, new Set(controllers.map((c) => `${c}.signal`)))
-  const drops: SignalDropSite[] = []
-  const walk = (n: TsNode): void => {
-    if (ts.isCallExpression(n)) {
-      const callee = n.expression.getText(sf)
-      const passes = callHasSignalArg(sf, n, sigNames)
-      const helper = helpers.get(callee)
-      if (isDirectFetchName(callee) && !passes) drops.push({ line: lineOf(sf, n), chain: `${controllers[0]}.abort() -> ${callee}`, leafCallee: callee, isHelperDrop: false })
-      else if (helper?.signalParamName) {
-        if (!passes) drops.push({ line: lineOf(sf, n), chain: `${controllers[0]}.abort() -> ${callee} (missing signal arg)`, leafCallee: callee, isHelperDrop: false })
-        else {
-          const inner = traceHelperSignalDrop(callee, helpers, new Set(), [`${controllers[0]}.signal`])
-          if (inner) drops.push(inner)
+interface Invocation {
+  readonly signals: Set<Signal>
+  readonly loading: Set<string>
+  pending: boolean
+  resumed: boolean
+  aborted: boolean
+}
+
+const invocation = (): Invocation => ({ signals: new Set(), loading: new Set(), pending: false, resumed: false, aborted: false })
+
+const scenario = function (model: SourceModel, fn: FunctionLikeDeclaration, booleans: ReadonlyMap<number, readonly [boolean, boolean]>) {
+  const heap = runtimeHeap()
+  const observations: Observation[] = []
+  const runs = [invocation(), invocation()] as const
+  const latest = new Map<string, { actor: number; value: Value }>()
+  const storeBinding = zustandSetter(model, fn)
+  const shared = new Map<number, ObjectValue>()
+  const report = (code: PromiseGraphFindingCode, node: Node, actual: number, detail: string): void => {
+    observations.push({ code, line: model.line(node), actual, limit: 0, message: MESSAGES[code], detail })
+  }
+  const actors: Actor[] = runs.map((run, index) => {
+    const peer = runs[index === 0 ? 1 : 0]
+    const net = network({
+      allowRejection: true,
+      onController: (controller) => {
+        run.signals.add(controller.signal)
+      },
+      onRequest: (request) => {
+        run.pending = true
+        if (run.signals.size > 0) {
+          const external = [...run.signals].find((signal) => signal.externallyControlled)
+          const matches = request.signal !== undefined && (external ? request.signal === external : run.signals.has(request.signal))
+          report(
+            "abortsignal-not-threaded",
+            request.node,
+            Number(!matches),
+            `${request.api} ${matches ? "receives the active AbortSignal" : "does not receive the active AbortSignal"}.`
+          )
+        }
+      },
+      onFailure: (reason) => {
+        if (reason instanceof Object && "properties" in reason && reason.properties instanceof Map) run.aborted = reason.properties.get("name") === "AbortError"
+      },
+    })
+    const sink = (name: string, value: Value, node: Node): void => {
+      if (stateLoading(name, [value])) {
+        if (value === true) run.loading.add(name)
+        if (value === false && run.loading.has(name) && insideFinally(model, node)) {
+          report("premature-finally-loading", node, Number(peer.pending && peer.loading.has(name)), `${name} clears the busy state while checking the peer's in-flight request.`)
+        }
+        return
+      }
+      if (run.aborted) {
+        report("unhandled-abort-error", node, 1, `${name} writes UI state following AbortError.`)
+        return
+      }
+      if (!run.resumed || stateError(name)) return
+      const prev = latest.get(name)
+      const overwritten = prev !== undefined && prev.actor > index && prev.value !== value
+      report("stale-response-overwrite", node, Number(overwritten), `Request #${index + 1} writes ${name}${overwritten ? ` after request #${prev.actor + 1}` : ""}.`)
+      latest.set(name, { actor: index, value })
+    }
+    const contextHooks: RuntimeHooks = {
+      ...net,
+      binding(_node, key) {
+        return storeBinding === key ? new ApiValue("Zustand.setState") : UNMODELED
+      },
+      read(recv, key, node, ctx) {
+        if (recv instanceof ObjectValue && recv.type === "ExternalStore" && key === "setState") return new ApiValue(`ExternalStore:${recv.properties.get("index")}.setState`, recv)
+        return net.read?.(recv, key, node, ctx) ?? UNMODELED
+      },
+      write(recv, key, value, node) {
+        if (recv instanceof ObjectValue && key === "current" && (value instanceof ResponseValue || (value instanceof ObjectValue && value.type === "Response payload"))) {
+          sink(`Ref:${recv.properties.get("index") ?? node.getText()}`, value, node)
+        }
+      },
+      call(api, args, node, ctx) {
+        if (setter(api.name)) {
+          sink(api.name, args[0], node)
+          return undefined
+        }
+        if (api.name === "queryClient.cancelQueries")
+          return new PromiseValue({
+            kind: "microtask",
+            label: "query cancellation",
+            resume: () => [{ label: "query cancellation completes", value: undefined }],
+          })
+        return net.call(api, args, node, ctx)
+      },
+      await() {
+        run.resumed = true
+      },
+    }
+    const ctx = runtime(model, heap, contextHooks, index)
+    const args = fn.parameters.map((p, i) => {
+      if (model.ts.isIdentifier(p.name) && conventionalSetter(p.name.text) && p.type && model.ts.isFunctionTypeNode(p.type)) return new ApiValue(p.name.text)
+      if (p.type && model.ts.isTypeLiteralNode(p.type)) {
+        const properties = new Set(p.type.members.map((member) => member.name?.getText()))
+        const kind = properties.has("setState") ? "ExternalStore" : properties.has("current") ? "ExternalRef" : undefined
+        if (kind !== undefined) {
+          const target = shared.get(i) ?? new ObjectValue(kind, { index: i })
+          shared.set(i, target)
+          return target
         }
       }
-    }
-    ts.forEachChild(n, walk)
-  }
-  walk(body)
-  return drops
-}
-
-const findAwaitStateWrite = (ts: TsModule, sf: TsSourceFile, body: TsNode, sigNames: ReadonlySet<string>, bindings: ModuleBindings) => {
-  let seenAwait = false
-  let passesSig = false
-  let hit: { readonly line: number; readonly setter: string; readonly passesSignal: boolean } | undefined
-  const walk = (n: TsNode): void => {
-    if (hit) return
-    if (n !== body && (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)) && isAsyncNode(ts, n)) return
-    if (ts.isAwaitExpression(n)) {
-      walk(n.expression)
-      if (ts.isCallExpression(n.expression)) {
-        seenAwait = true
-        passesSig = callHasSignalArg(sf, n.expression, sigNames)
-      }
-      return
-    }
-    if (seenAwait && ts.isCallExpression(n)) {
-      const setter = matchStateWriteCall(ts, sf, n, bindings)
-      if (setter !== undefined) hit = { line: lineOf(sf, n), setter, passesSignal: passesSig }
-    } else if (seenAwait && ts.isBinaryExpression(n)) {
-      const target = matchStateAssign(ts, sf, n)
-      if (target !== undefined) hit = { line: lineOf(sf, n), setter: target, passesSignal: passesSig }
-    }
-    ts.forEachChild(n, walk)
-  }
-  walk(body)
-  return hit
-}
-
-const findFinallyClear = (ts: TsModule, sf: TsSourceFile, body: TsNode, bodyText: string): { readonly line: number } | undefined => {
-  if (!/\bset(?:Is)?(?:Loading|Fetching|Busy|Pending|Searching)\s*\(\s*true\s*\)|\bloading\s*:\s*true\b/.test(bodyText)) return undefined
-  let hit: { readonly line: number; readonly text: string } | undefined
-  const checkFin = (n: TsNode): void => {
-    if (!ts.isTryStatement(n) || !n.finallyBlock) return
-    const text = n.finallyBlock.getText(sf)
-    if (/\bset(?:Is)?(?:Loading|Fetching|Busy|Pending|Searching)\s*\(\s*false\s*\)|\bloading\s*:\s*false\b/.test(text)) hit = { line: lineOf(sf, n.finallyBlock), text }
-  }
-  const walk = (n: TsNode): void => {
-    if (!hit) checkFin(n)
-    ts.forEachChild(n, walk)
-  }
-  walk(body)
-  if (hit === undefined) return undefined
-  const isGuarded = (t: string): boolean => /===\s*0|==\s*0|<=\s*0|!\s*\w*(?:inFlight|pending|active)/i.test(t) || hasEpochGuardText(t) || hasAbortFlagText(t)
-  return isGuarded(hit.text) ? undefined : { line: hit.line }
-}
-
-const findCatchSetError = (ts: TsModule, sf: TsSourceFile, body: TsNode) => {
-  let hit: { readonly line: number; readonly guarded: boolean } | undefined
-  const walk = (n: TsNode): void => {
-    if (!hit && ts.isCatchClause(n)) {
-      const text = n.block.getText(sf)
-      if (/\bset(?:Err|Error|Failure|ErrorMsg|ErrorMessage)\s*\(|\bset(?:State)?\s*\(\s*\{[^}]*\berror\s*:/.test(text)) {
-        hit = { line: lineOf(sf, n), guarded: /AbortError|\bsignal\??\.aborted\b|\bDOMException\b/.test(text) }
-      }
-    }
-    ts.forEachChild(n, walk)
-  }
-  walk(body)
-  return hit
-}
-
-const extractAsyncFacts = (
-  ts: TsModule,
-  sf: TsSourceFile,
-  body: TsNode,
-  moduleHasAbort: boolean,
-  helpers: ReadonlyMap<string, HelperSummary>,
-  bindings: ModuleBindings
-): AsyncFnFacts => {
-  const bodyText = body.getText(sf)
-  const controllers = findControllers(ts, sf, body)
-  const sigNames = new Set(controllers.map((c) => `${c}.signal`))
-  if (/\bsignal\b/.test(bodyText)) sigNames.add("signal")
-  const finallyClear = findFinallyClear(ts, sf, body, bodyText)
-  const catchHit = findCatchSetError(ts, sf, body)
-  const awaitWrite = findAwaitStateWrite(ts, sf, body, sigNames, bindings)
-  return {
-    hasAbortContext: controllers.length > 0 || moduleHasAbort,
-    hasEpochGuard: hasEpochGuardText(bodyText),
-    hasAbortFlagGuard: hasAbortFlagText(bodyText),
-    hasInFlightGuard: /\b(?:inFlight|pendingCount|activeCount|activeRequests)(?:Ref)?\b/i.test(bodyText) && !finallyClear,
-    hasAbortErrorGuard: catchHit?.guarded ?? true,
-    ...(awaitWrite ? { awaitWrite } : {}),
-    ...(finallyClear ? { finallyClear } : {}),
-    ...(catchHit ? { catchSetError: { line: catchHit.line } } : {}),
-    signalDrops: collectSignalDrops(ts, sf, body, controllers, helpers),
-  }
-}
-
-/**
- * Analyze async handlers, callbacks, thunks, and effects with bounded 2-invocation
- * DPOR over extracted async CFGs and inter-procedural AbortSignal call graphs.
- */
-export const verifyPromiseGraph = async (source: string, opts: PromiseGraphOptions = {}): Promise<PromiseGraphReport> => {
-  const ts = await loadTypeScript()
-  if (!ts) {
+      const value = booleans.get(i)?.[index] ?? parameter(p, i, index)
+      if (value instanceof Signal) run.signals.add(value)
+      return value
+    })
     return {
-      ok: false,
-      proofLevel: "bounded-model-checked",
-      exploredInterleavings: 0,
-      findings: [
-        { code: "stale-response-overwrite", severity: "warning", line: 1, level: "bounded-model-checked", message: "TypeScript compiler unavailable", witness: "missing-ts" },
-      ],
-      receipts: [],
-      trustBoundary: TRUST_BOUNDARY,
+      name: `Request #${index + 1} starts${booleans.size ? ` (${[...booleans].map(([param, pair]) => `${fn.parameters[param]!.name.getText()}=${pair[index]}`).join(", ")})` : ""}`,
+      initiallyEnabled: () => index === 0 || runs[0].pending || runs[0].resumed,
+      *run() {
+        try {
+          const result = yield* ctx.invoke(new FunctionValue(fn, ctx.ambientScope(fn)), args, fn)
+          if (result instanceof PromiseValue) yield* ctx.wait(result, fn)
+          if (run.aborted) report("unhandled-abort-error", fn, 0, "The aborted request exits without publishing UI error state.")
+        } catch (error) {
+          if (!(error instanceof JsThrow)) throw error
+          if (run.aborted) report("unhandled-abort-error", fn, 1, "The aborted request rejects without a handler.")
+        } finally {
+          run.pending = false
+        }
+      },
     }
+  })
+  for (const [index, run] of runs.entries()) {
+    const externalSignal = [...run.signals].find((signal) => signal.externallyControlled)
+    if (externalSignal)
+      actors.push({
+        name: `Caller aborts request #${index + 1}`,
+        initiallyEnabled: () => run.pending,
+        run() {
+          externalSignal.abort(abortError())
+        },
+      })
   }
+  return { actors, observations }
+}
+
+export const verifyPromiseGraph = async function (source: string, opts: PromiseGraphOptions = {}, shared?: SourceModel): Promise<PromiseGraphReport> {
   const fileName = opts.fileName ?? "async.tsx"
-  const sf = opts.sourceFile ?? parseSourceFile(ts, fileName, source)
-  const helpers = collectHelpers(ts, sf)
-  const bindings = collectModuleBindings(ts, sf)
-  const modText = sf.getFullText()
-  const moduleHasAbort = /\bnew\s+AbortController\s*\(|\buseRef\s*<\s*AbortController/.test(modText) && /\babort\s*\(/.test(modText)
-  const findings: PromiseGraphFinding[] = []
-  const smtReceipts: EngineReceipt[] = []
-  const reportedSig = new Set<number>()
-  let explored = 0
-  let usedSmt = false
-  const fns: import("typescript").FunctionLikeDeclarationBase[] = []
-  const isFn = (n: TsNode): n is import("typescript").FunctionLikeDeclarationBase =>
-    ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isMethodDeclaration(n)
-  const visit = (n: TsNode): void => {
-    if (isFn(n) && isAsyncNode(ts, n) && n.body) fns.push(n)
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-  for (const fn of fns) {
-    if (!fn.body) continue
-    const f = extractAsyncFacts(ts, sf, fn.body, moduleHasAbort, helpers, bindings)
-    const fnFindings: PromiseGraphFinding[] = []
-    for (const r of [runStaleDpor(f), runFinallyDpor(f), runAbortDpor(f)]) {
-      explored += r.explored
-      if (r.finding) fnFindings.push(r.finding)
-    }
-    const smtRes = await refinePromiseGraphWithSmt(f, fnFindings, opts)
-    usedSmt ||= smtRes.usedSmt
-    smtReceipts.push(...smtRes.receipts)
-    findings.push(...smtRes.findings)
-    for (const drop of f.signalDrops) {
-      if (reportedSig.has(drop.line)) continue
-      reportedSig.add(drop.line)
-      const sr = runSignalDpor(drop)
-      explored += sr.explored
-      const refined = await refineSignalDropWithSmt(drop, sr.finding, opts)
-      usedSmt ||= refined.usedSmt
-      if (refined.finding) findings.push(refined.finding)
+  const text = opts.sourceFile?.text ?? source
+  const evidence = emptyEvidence<PromiseGraphFindingCode>()
+  const ts = shared?.ts ?? (await loadTypeScript())
+  if (!ts) for (const code of Object.keys(OBLIGATIONS) as PromiseGraphFindingCode[]) incomplete(evidence, fileName, code, 1, "TypeScript compiler is unavailable.")
+  if (ts) {
+    const model = shared ?? sourceModel(ts, fileName, text)
+    for (const fn of model.functions.filter((node) => model.reachable(node))) {
+      const codes = candidateCodes(model, fn)
+      if (codes.length === 0) continue
+      const booleanParameters = fn.parameters.map((p, i) => (p.type?.kind === ts.SyntaxKind.BooleanKeyword ? i : -1)).filter((i) => i !== -1)
+      const inputs =
+        booleanParameters.length <= 2
+          ? booleanParameters.reduce<ReadonlyMap<number, readonly [boolean, boolean]>[]>(
+              (previous, name) =>
+                previous.flatMap((values) => [false, true].flatMap((first) => [false, true].map((second) => new Map([...values, [name, [first, second] as const]])))),
+              [new Map<number, readonly [boolean, boolean]>()]
+            )
+          : [new Map<number, readonly [boolean, boolean]>()]
+      const runs = inputs.map((input) => exploreSchedules(() => scenario(model, fn, input), opts.signal))
+      const run = {
+        explored: runs.reduce((count, item) => count + item.explored, 0),
+        snapshots: runs.flatMap((item) => item.snapshots).sort((a, b) => a.trace.length - b.trace.length),
+        issues: [...new Set(runs.flatMap((item) => item.issues))],
+      }
+      evidence.explored += run.explored
+      for (const code of codes) {
+        certify(
+          evidence,
+          run,
+          { code, line: model.line(fn), property: OBLIGATIONS[code], bound: "Two invocations and the represented transport outcomes" },
+          { fileName, source: text }
+        )
+      }
     }
   }
-  const ok = findings.every((f) => f.severity !== "error")
-  const proofLevel: ProofLevel = usedSmt ? "smt-proved" : "bounded-model-checked"
-  const mcReceipts: EngineReceipt[] =
-    ok && explored > 0 && smtReceipts.length === 0
-      ? [
-          mintEngineReceipt({
-            ruleId: "screenproof/promise-graph",
-            engine: "model-checker",
-            status: "proved",
-            queryDigest: computeDigest(`${fileName}:${explored}`),
-            assertionCount: explored,
-          }),
-        ]
-      : []
-  return { ok, proofLevel, exploredInterleavings: explored, findings, receipts: [...smtReceipts, ...mcReceipts], trustBoundary: TRUST_BOUNDARY }
+  return {
+    ok: evidence.findings.length === 0 && evidence.incomplete.length === 0,
+    proofLevel: observedLevel(evidence),
+    exploredInterleavings: evidence.explored,
+    findings: evidence.findings,
+    incomplete: evidence.incomplete,
+    proved: evidence.proved,
+    receipts: evidence.receipts,
+    trustBoundary: TRUST_BOUNDARY,
+  }
 }

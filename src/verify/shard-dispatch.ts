@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { isMainThread, Worker } from "node:worker_threads"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
-import { isCodeRel, isCssRel, isTsxRel } from "./ast-utils"
+import { isCodeRel, isCssRel } from "./ast-utils"
 import { emptyWorkerOutput, opt, type ShardWorkerInput, type ShardWorkerOutput } from "./shard-worker"
 
 const MIN_CODE_FILES_FOR_SHARDS = 60
@@ -13,6 +13,7 @@ const MIN_CODE_FILES_FOR_SHARDS = 60
 export interface ShardDispatchOptions {
   readonly rootDir: string
   readonly project: ProjectSnapshot
+  readonly options?: NonNullable<import("../kernel/analysis").AnalysisInput["options"]>
   readonly enabledRuleIds: ReadonlySet<string>
   readonly deepEnabledRuleIds: ReadonlySet<string>
   readonly skipSmt: boolean
@@ -61,6 +62,7 @@ const AGGREGATE_FORMAL_SUBJECTS = new Set([
   "react/ref-purity",
   "react/sync-external-store-stability",
   "react/provider-key-composition",
+  "react/unstable-list-key",
   "core/proto-clobber",
   "core/sanitizer-safety",
   "core/hydration-proof",
@@ -83,8 +85,8 @@ export const resolveWorkerUrl = (baseUrl: string | URL = import.meta.url): URL |
 }
 
 /** Return true when multi-core worker sharding should run for this scan. */
-export const shouldUseParallelShards = (files: readonly string[], isSingleFile: boolean, aborted: boolean): boolean => {
-  if (isSingleFile || aborted || !isMainThread) return false
+export const shouldUseParallelShards = (files: readonly string[], isSingleFile: boolean, aborted: boolean, hasCustomFrameworkPlugins = false): boolean => {
+  if (isSingleFile || aborted || !isMainThread || hasCustomFrameworkPlugins) return false
   if (process.env.SCREENPROOF_SHARDS === "0") return false
   if (resolveWorkerUrl() === undefined) return false
   if (cpus().length < 2) return false
@@ -105,9 +107,6 @@ const binPackFiles = (files: readonly string[], shardCount: number): string[][] 
   }
   return buckets.filter((b) => b.length > 0)
 }
-
-const DEEP_REACT_TS_CUE_RE =
-  /\b(?:createContext|useContext|useState|useReducer|useEffect|useLayoutEffect|useRef|useSyncExternalStore|useMemo|useCallback|useTransition|useDeferredValue|useOptimistic|Provider|Store)\b/
 
 const runWorker = (workerUrl: URL, input: ShardWorkerInput, signal: AbortSignal | undefined, activeWorkers: Set<Worker>): Promise<ShardWorkerOutput> =>
   new Promise((resolvePromise, rejectPromise) => {
@@ -251,6 +250,7 @@ const buildShardBaseFields = (opts: ShardDispatchOptions) => ({
   rootDir: opts.rootDir,
   features: buildFeatures(opts.project),
   enabledRuleIds: [...opts.enabledRuleIds],
+  ...opt("options", opts.options),
   skipSmt: opts.skipSmt,
   ...opt("skipFormal", opts.skipFormal),
   ...opt("skipStatic", opts.skipStatic),
@@ -276,24 +276,20 @@ export const runShardedCheck = async (opts: ShardDispatchOptions): Promise<Shard
   const singleShard = envShards === 1 || totalWorkers === 1
   const codeFiles = opts.project.files.filter((rel) => isCodeRel(rel))
   const cssFiles = opts.project.files.filter((rel) => isCssRel(rel))
-  const needDeep = !opts.skipSmt && opts.deepEnabledRuleIds.size > 0
-  const useDeepReact = !singleShard && needDeep && opts.deepEnabledRuleIds.has("deep/react")
-  const deepReactFiles = useDeepReact
-    ? codeFiles.filter((rel) => {
-        if (isTsxRel(rel)) return true
-        if (/(?:^|\/)(?:hooks?|context|stores?|providers?)\//i.test(rel)) return true
-        const src = opts.project.readFile(rel)
-        return src !== undefined && DEEP_REACT_TS_CUE_RE.test(src)
-      })
-    : []
+  const needDeep = opts.deepEnabledRuleIds.size > 0
+  const groupIds = (prefix: string) => [...opts.deepEnabledRuleIds].filter((id) => id === prefix || id.startsWith(prefix + "/"))
+  const reactIds = groupIds("deep/react")
+  const securityIds = groupIds("deep/security")
+  const useDeepReact = !singleShard && needDeep && reactIds.length > 0
+  const deepReactFiles = useDeepReact ? codeFiles : []
   const runDeepReactJob = useDeepReact && deepReactFiles.length > 0
-  const runDeepSecurityJob = !singleShard && needDeep && opts.deepEnabledRuleIds.has("deep/security") && codeFiles.length > 0
+  const runDeepSecurityJob = !singleShard && needDeep && securityIds.length > 0 && codeFiles.length > 0
   const runExtractJob = !singleShard && opts.runExtract === true
   const runFuzzStandaloneJob = !singleShard && !runExtractJob && opts.runFuzz === true
   const dedicatedCount = (runDeepReactJob ? 2 : 0) + (runDeepSecurityJob ? 1 : 0) + (runExtractJob ? 1 : 0) + (runFuzzStandaloneJob ? 1 : 0)
   const needShards = opts.skipFormal !== true || opts.skipStatic !== true || needDeep
   const shardWorkerCount = singleShard ? 1 : needShards ? Math.max(2, totalWorkers - dedicatedCount) : 0
-  const shardDeepRules = singleShard ? [...opts.deepEnabledRuleIds] : [...opts.deepEnabledRuleIds].filter((r) => r !== "deep/react" && r !== "deep/security")
+  const shardDeepRules = singleShard ? [...opts.deepEnabledRuleIds] : [...opts.deepEnabledRuleIds].filter((r) => !reactIds.includes(r) && !securityIds.includes(r))
 
   // Keep CSS files in shard 0 so deep/jank CSS checks run once across the project.
   const buckets = shardWorkerCount > 0 ? binPackFiles(codeFiles, shardWorkerCount) : []
@@ -307,15 +303,16 @@ export const runShardedCheck = async (opts: ShardDispatchOptions): Promise<Shard
     kind: "shard" as const,
     files: inlineExtract ? opts.project.files : bucket,
     deepEnabledRuleIds: shardDeepRules,
+    allProjectPaths: opts.project.files,
     ...(inlineExtract ? { runExtract: true } : {}),
     ...(inlineFuzz ? { runFuzz: true } : {}),
     ...baseFields,
   }))
   if (runDeepReactJob) {
-    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: ["deep/react"], reactTreeGroup: "a", ...baseFields })
-    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: ["deep/react"], reactTreeGroup: "b", ...baseFields })
+    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: reactIds, reactTreeGroup: "a", ...baseFields })
+    jobs.push({ kind: "deep-react", files: deepReactFiles, deepEnabledRuleIds: reactIds, reactTreeGroup: "b", ...baseFields })
   }
-  if (runDeepSecurityJob) jobs.push({ kind: "deep-security", files: codeFiles, deepEnabledRuleIds: ["deep/security"], ...baseFields })
+  if (runDeepSecurityJob) jobs.push({ kind: "deep-security", files: codeFiles, deepEnabledRuleIds: securityIds, ...baseFields })
   if (runExtractJob) {
     jobs.push({
       kind: "extract",

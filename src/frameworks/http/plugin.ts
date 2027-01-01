@@ -4,7 +4,9 @@ import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, Framework
 import { hasHttpImportCue, type HttpAstObligation } from "./extract"
 import type { HttpGuardObligation } from "./guards"
 
-const isHttpFile = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean => inScope(f.path, onlyFiles) && hasHttpImportCue(f.code)
+const ROUTE_CUE = /\b(?:get|head|options|post|put|patch|delete|all|use|route|mutation|addHook)\s*\(/
+const isHttpCandidate = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean =>
+  inScope(f.path, onlyFiles) && (hasHttpImportCue(f.code) || ROUTE_CUE.test(f.code))
 
 export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
   {
@@ -35,8 +37,8 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     category: "security",
     preset: "recommended",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "smt", "bayleaf"],
+    proofLevel: "static-ir-proved",
+    needs: ["ast"],
     title: "Weak string URL allowlist allows SSRF host bypass",
     remediation: "Parse with `new URL(input)` and enforce exact `parsed.origin === ALLOWED_ORIGIN` before calling fetch/axios/got.",
   },
@@ -46,17 +48,18 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
     category: "security",
     preset: "recommended",
     severity: "error",
-    proofLevel: "smt-proved",
-    needs: ["ast", "smt", "bayleaf"],
+    proofLevel: "static-ir-proved",
+    needs: ["ast"],
     title: "Weak path prefix or traversal check allows directory escape",
     remediation: "Resolve with `path.resolve(baseDir, input)` and check `resolved.startsWith(baseDir + path.sep)`.",
   },
 ]
 
-const hasHttpCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isHttpFile(f, ctx.onlyFiles))
+const hasHttpCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasHttpImportCue(f.code)) && ctx.codeFiles.some((f) => isHttpCandidate(f, ctx.onlyFiles))
 
 const makeGuardOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./guards").HttpGuardOptions => ({
   cache,
+  ...(ctx.enabledRuleIds !== undefined ? { enabledRuleIds: ctx.enabledRuleIds } : {}),
   ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}),
   ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
   ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
@@ -66,7 +69,8 @@ const extractFileObligations = async (
   ts: typeof import("typescript"),
   f: FrameworkSourceFile,
   ctx: FrameworkVerifyContext,
-  cache: import("../../verify/cache").VcCache
+  cache: import("../../verify/cache").VcCache,
+  projectFiles: readonly { readonly path: string; readonly code: string }[]
 ): Promise<readonly (HttpAstObligation | HttpGuardObligation)[]> => {
   const [{ getCachedAst }, { extractHttpAstObligations }, { extractHttpGuardObligations }] = await Promise.all([
     import("../../verify/ast-utils"),
@@ -75,9 +79,9 @@ const extractFileObligations = async (
   ])
   const sf = f.sourceFile ?? getCachedAst(ts, ctx.astCache, f.path, f.code)
   const authFunctions = readAuthFunctions(ctx)
-  const astObs = extractHttpAstObligations(ts, sf, f.path, authFunctions !== undefined ? { authFunctions } : undefined)
-  const guardObs = await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache))
-  return [...astObs, ...guardObs]
+  const astObs = extractHttpAstObligations(ts, sf, f.path, { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles })
+  const guardObs = hasHttpImportCue(f.code) ? await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache)) : []
+  return [...astObs, ...guardObs].filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
 }
 
 const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
@@ -87,10 +91,11 @@ const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined) return emptyVerifyOutput()
+  if (ts === undefined || !hasHttpCue(ctx)) return emptyVerifyOutput()
   const cache = ctx.cache ?? createVcCache()
-  const targets = ctx.codeFiles.filter((f) => isHttpFile(f, ctx.onlyFiles))
-  const perFile = await Promise.all(targets.map((f) => extractFileObligations(ts, f, ctx, cache)))
+  const projectFiles = ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
+  const targets = ctx.codeFiles.filter((f) => isHttpCandidate(f, ctx.onlyFiles))
+  const perFile = await Promise.all(targets.map((f) => extractFileObligations(ts, f, ctx, cache, projectFiles)))
   const obligations = perFile.flat()
   if (obligations.length === 0) return emptyVerifyOutput()
   const batch = await verifyHttpObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, cache))
@@ -102,7 +107,7 @@ export const httpFrameworkPlugin: FrameworkPlugin = {
   id: "http",
   displayName: "HTTP Server (Express/Hono/Fastify/tRPC)",
   phase: "extract",
-  packages: ["express", "fastify", "hono", "koa", "@trpc/server"],
+  packages: ["express", "fastify", "hono", "koa", "@koa/router", "koa-router", "@trpc/server"],
   kernels: [{ id: "http/MiddlewareAuthKernel", moduleName: "HttpMiddlewareAuthKernel", specPath: "specs/frameworks/http/MiddlewareAuthKernel.dfy" }],
   rules: HTTP_CATALOG_RULES,
   cue: hasHttpCue,

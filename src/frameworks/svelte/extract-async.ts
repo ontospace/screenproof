@@ -1,4 +1,5 @@
 // Async tracking-loss extraction helpers for Svelte 5 $effect blocks.
+import type { AsyncBoundaryOp } from "../../verify/symbolic-reactive"
 import { collectSvelteAsyncBranches, isReadIdent } from "./extract-checks"
 
 type TS = typeof import("typescript")
@@ -111,8 +112,28 @@ const asyncViolationMeta = (scan: AsyncScanResult, awaitLine: number): { readonl
 
 const scanBranchReads = (ctx: SvelteAsyncContext, n: N, after: boolean) => {
   const st: AsyncScanResult = { awaitLine: after ? 1 : undefined, preAwaitReads: 0, postAwaitReads: [], postAwaitCleanupLine: undefined }
-  scanAsyncExpr(ctx, n, st)
-  return { pre: st.preAwaitReads, post: st.postAwaitReads.length, postCleanup: st.postAwaitCleanupLine !== undefined }
+  const ops: AsyncBoundaryOp[] = after ? ["await"] : []
+  const visit = (node: N): void => {
+    if (ctx.isUntrack(ctx.ts, node) || ctx.isFn(ctx.ts, node)) return
+    if (ctx.ts.isAwaitExpression(node)) {
+      visit(node.expression)
+      st.awaitLine ??= ctx.getLine(node)
+      ops.push("await")
+      return
+    }
+    if (isPostAwaitReturn(ctx.ts, node, st)) {
+      st.postAwaitCleanupLine = ctx.getLine(node)
+      ops.push("cleanup")
+      return
+    }
+    if (isReadIdent(ctx.ts, node) && ctx.isReactive(node.text)) {
+      recordAsyncRead(ctx, node.text, node, st)
+      ops.push("read")
+    }
+    ctx.ts.forEachChild(node, visit)
+  }
+  visit(n)
+  return { pre: st.preAwaitReads, post: st.postAwaitReads.length, postCleanup: st.postAwaitCleanupLine !== undefined, ops }
 }
 
 const reportAsyncScan = (ctx: SvelteAsyncContext, scan: AsyncScanResult, effectLine: number, body: N): void => {

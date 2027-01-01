@@ -1,19 +1,19 @@
 // TypeScript AST extractor for Prisma tx escape, tenant scope, find-then-create race, and sensitive field leaks.
 import { getCachedAst, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
+import { createDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
+import { catchIrHandlesP2002, checkCreateFirstCatchRecovery, emitUpsertSafe, extractEnclosingCatchIr } from "./extract-catch"
 import {
   PRISMA_CUE_RE,
   PRISMA_RULE_IDS,
   checkTxClientEscape,
   eitherIgnored,
+  enclosingTxInfo,
   exprMentionsIdent,
-  findAncestor,
+  extractCallSubKeys,
   findVarBinding,
-  hasIgnoreComment,
   hasSpreadProp,
   hasTenantBypass,
   isFn,
-  isInTxCallback,
-  isKeywordKind,
   isValidCompositeFilter,
   isValidTenantFilterValue,
   objPropExpr,
@@ -22,8 +22,6 @@ import {
   propInitExpr,
   propKeyName,
   pushOb,
-  resolveModelCall,
-  unwrapAll,
   walkLocal,
   type CallNode,
   type CreateConcurrencyMode,
@@ -31,24 +29,24 @@ import {
   type FieldProjectionMode,
   type FindBinding,
   type FnNode,
-  type ModelCall,
   type ObjNode,
-  type PatNode,
   type PrismaCall,
   type PrismaObligation,
+  type PrismaRaceIr,
   type PrismaRuleId,
   type ProjectionKind,
   type PropNode,
   type TenantScopeMode,
 } from "./extract-helpers"
+import { extractRacePlan } from "./race-source"
+import { lowerProjectionFlow } from "./projection-flow"
+import { lowerTenantModel } from "./tenant-model"
 import { isTenantCompositeKey, lookupPrismaModel, type PrismaModelSchema, type PrismaSchemaInfo } from "./schema"
 
 export { PRISMA_RULE_IDS, type CreateConcurrencyMode, type FieldProjectionMode, type PrismaObligation, type PrismaRuleId, type ProjectionKind, type TenantScopeMode }
 
 const MUTATION_METHODS = new Set(["update", "updateMany", "delete", "deleteMany", "upsert"])
-const FIND_METHODS = new Set(["findUnique", "findUniqueOrThrow", "findFirst", "findFirstOrThrow", "findMany"])
 const FIND_ONE_METHODS = new Set(["findUnique", "findFirst"])
-const P2002_RE = /\bP2002\b/
 
 /** Fast predicate checking whether source text contains Prisma imports or client usage cues. */
 export const hasPrismaFileCue = (code: string): boolean => PRISMA_CUE_RE.test(code)
@@ -183,47 +181,82 @@ const emitTenantOb = (ctx: ExtractCtx, pCall: PrismaCall, model: PrismaModelSche
 const checkTenantScope = (ctx: ExtractCtx, pCall: PrismaCall): void => {
   const model = lookupTenantModel(ctx, pCall)
   if (model === undefined || hasTenantBypass(ctx, pCall.node)) return
+  const lowered = lowerTenantModel(ctx, pCall, model)
   const mode = evaluateMutationWhere(ctx, pCall.node, model)
-  if (mode === "inconclusive") emitTenantInconclusive(ctx, pCall, model)
-  else emitTenantOb(ctx, pCall, model, mode)
+  if (typeof lowered === "string") {
+    emitTenantInconclusive(ctx, pCall, model)
+    const last = ctx.obs.at(-1)!
+    ctx.obs[ctx.obs.length - 1] = { ...last, incomplete: lowered }
+  } else {
+    emitTenantOb(ctx, pCall, model, mode === "inconclusive" ? "UnscopedTenant" : mode)
+    const last = ctx.obs.at(-1)!
+    ctx.obs[ctx.obs.length - 1] = { ...last, tenantModel: lowered }
+  }
 }
 
-const blockHasP2002Literal = (ts: TsModule, block: TsNode): boolean => {
-  let found = false
-  walkLocal(ts, block, (n) => {
-    if (found) return
-    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && P2002_RE.test(n.text)) found = true
-  })
-  return found
-}
-const catchHasP2002 = (ctx: ExtractCtx, cur: TsNode): boolean => ctx.ts.isTryStatement(cur) && cur.catchClause !== undefined && blockHasP2002Literal(ctx.ts, cur.catchClause.block)
-const isHandledByP2002 = (ctx: ExtractCtx, node: TsNode): boolean => findAncestor(node, (cur) => catchHasP2002(ctx, cur)) !== undefined
 const isGuardIf = (ctx: ExtractCtx, n: TsNode, binding: FindBinding, createPos: number): boolean => {
   if (!ctx.ts.isIfStatement(n)) return false
   const pos = n.getStart(ctx.sf)
   return pos > binding.pos && pos <= createPos && exprMentionsIdent(ctx.ts, n.expression, binding.varName)
 }
-const hasGuardCheckBetween = (ctx: ExtractCtx, fnBody: TsNode, binding: FindBinding, createPos: number): boolean => {
-  let checked = false
+const isNullish = (ts: TsModule, e: TsExpression): boolean => {
+  const u = unwrapExpr(ts, e)
+  return u.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(u) && u.text === "undefined")
+}
+const exprChecksAbsent = (ts: TsModule, raw: TsExpression, varName: string): boolean => {
+  const e = unwrapExpr(ts, raw)
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) return exprMentionsIdent(ts, e.operand, varName)
+  if (!ts.isBinaryExpression(e)) return exprMentionsIdent(ts, e, varName)
+  const op = e.operatorToken.kind
+  const eq =
+    op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    op === ts.SyntaxKind.EqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+    op === ts.SyntaxKind.ExclamationEqualsToken
+  return eq && ((exprMentionsIdent(ts, e.left, varName) && isNullish(ts, e.right)) || (exprMentionsIdent(ts, e.right, varName) && isNullish(ts, e.left)))
+}
+const guardCheckKind = (ctx: ExtractCtx, fnBody: TsNode, binding: FindBinding, createPos: number): "absent" | "present" | "none" => {
+  let result: "absent" | "present" | "none" = "none"
   walkLocal(ctx.ts, fnBody, (n) => {
-    if (!checked && isGuardIf(ctx, n, binding, createPos)) checked = true
+    if (result === "absent" || !isGuardIf(ctx, n, binding, createPos) || !ctx.ts.isIfStatement(n)) return
+    result = exprChecksAbsent(ctx.ts, n.expression, binding.varName) ? "absent" : "present"
   })
-  return checked
+  return result
 }
-const classifyRaceSafety = (ctx: ExtractCtx, createNode: CallNode): CreateConcurrencyMode => {
-  if (isInTxCallback(ctx, createNode)) return "SerializableTransaction"
-  return isHandledByP2002(ctx, createNode) ? "UniqueConstraintRetry" : "UnguardedFindThenCreate"
+const buildRaceIr = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): PrismaRaceIr => {
+  const tx = enclosingTxInfo(ctx, createCall.node)
+  return {
+    model: createCall.model,
+    findMethod: binding.call.method,
+    findVar: binding.varName,
+    findWhereKeys: extractCallSubKeys(ctx, binding.call.node, "where"),
+    createDataKeys: extractCallSubKeys(ctx, createCall.node, "data"),
+    isUpsert: false,
+    inTransaction: tx.inTransaction,
+    txIsolation: tx.txIsolation,
+    findUsesTxClient: tx.cbParam !== undefined && binding.call.clientText === tx.cbParam,
+    createUsesTxClient: tx.cbParam !== undefined && createCall.clientText === tx.cbParam,
+    guardChecksAbsent,
+    catchInfo: extractEnclosingCatchIr(ctx, createCall.node),
+    plan: extractRacePlan(ctx, createCall),
+  }
 }
-const emitRaceForPair = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall): void => {
+const classifyRaceSafetyFromIr = (ir: PrismaRaceIr): CreateConcurrencyMode => {
+  if (ir.isUpsert) return "AtomicUpsert"
+  if (ir.inTransaction && ir.txIsolation === "Serializable" && ir.findUsesTxClient && ir.createUsesTxClient) return "SerializableTransaction"
+  return catchIrHandlesP2002(ir.catchInfo) ? "UniqueConstraintRetry" : "UnguardedFindThenCreate"
+}
+const emitRaceForPair = (ctx: ExtractCtx, binding: FindBinding, createCall: PrismaCall, guardChecksAbsent: boolean): void => {
   if (eitherIgnored(ctx, binding.call.node, createCall.node)) return
-  const mode = classifyRaceSafety(ctx, createCall.node)
-  const safe = mode !== "UnguardedFindThenCreate"
-  const subject = `${createCall.clientText}.${createCall.model}.create`
+  const raceIr = buildRaceIr(ctx, binding, createCall, guardChecksAbsent)
+  const mode = classifyRaceSafetyFromIr(raceIr),
+    safe = mode !== "UnguardedFindThenCreate",
+    subject = `${createCall.clientText}.${createCall.model}.create`
   const msg = safe
     ? `Find-then-create on "${createCall.model}" is protected by ${mode}.`
     : `Unguarded "${binding.call.method}" followed by "${createCall.model}.create" races under concurrency.`
   const ce = `Two concurrent requests both execute "${createCall.model}.${binding.call.method}(...)" and see null, then both call "${createCall.model}.create(...)"; one duplicates or fails with P2002.`
-  pushOb(ctx, { ruleId: "prisma/find-then-create-race", subject, safe, createMode: mode, message: msg, ...optCe(safe, ce) }, createCall.node)
+  pushOb(ctx, { ruleId: "prisma/find-then-create-race", subject, safe, createMode: mode, raceIr, message: msg, ...optCe(safe, ce) }, createCall.node)
 }
 const collectFindCreateNode = (ctx: ExtractCtx, n: TsNode, finds: FindBinding[], creates: PrismaCall[]): void => {
   const binding = findVarBinding(ctx, n, (p) => FIND_ONE_METHODS.has(p.method))
@@ -231,15 +264,17 @@ const collectFindCreateNode = (ctx: ExtractCtx, n: TsNode, finds: FindBinding[],
   const pCall = parsePrismaCall(ctx, n)
   if (pCall !== undefined && pCall.method === "create") creates.push(pCall)
 }
-const isMatchingFind = (ctx: ExtractCtx, body: TsNode, f: FindBinding, createCall: PrismaCall, createPos: number): boolean =>
-  f.call.model === createCall.model && f.pos < createPos && hasGuardCheckBetween(ctx, body, f, createPos)
 const matchCreateToFind = (ctx: ExtractCtx, body: TsNode, finds: readonly FindBinding[], createCall: PrismaCall, reported: Set<number>): void => {
   const createPos = createCall.node.getStart(ctx.sf)
   if (reported.has(createPos)) return
-  const hit = finds.find((f) => isMatchingFind(ctx, body, f, createCall, createPos))
-  if (hit === undefined) return
-  reported.add(createPos)
-  emitRaceForPair(ctx, hit, createCall)
+  for (const f of finds) {
+    if (f.call.model !== createCall.model || f.pos >= createPos) continue
+    const gk = guardCheckKind(ctx, body, f, createPos)
+    if (gk === "none") continue
+    reported.add(createPos)
+    emitRaceForPair(ctx, f, createCall, gk === "absent")
+    return
+  }
 }
 const checkFindCreateInFn = (ctx: ExtractCtx, fn: FnNode): void => {
   if (fn.body === undefined) return
@@ -248,179 +283,50 @@ const checkFindCreateInFn = (ctx: ExtractCtx, fn: FnNode): void => {
   const creates: PrismaCall[] = []
   walkLocal(ctx.ts, body, (n) => collectFindCreateNode(ctx, n, finds, creates))
   const reported = new Set<number>()
-  for (const c of creates) matchCreateToFind(ctx, body, finds, c, reported)
+  for (const c of creates) {
+    matchCreateToFind(ctx, body, finds, c, reported)
+    if (!reported.has(c.node.getStart(ctx.sf))) checkCreateFirstCatchRecovery(ctx, c)
+  }
 }
 
-const checkSelectProjection = (ctx: ExtractCtx, selObj: ObjNode, sensitive: readonly string[]): FieldProjectionMode => {
-  const leaks = sensitive.some((field) => {
-    const expr = objPropExpr(ctx.ts, selObj, field)
-    return expr !== undefined && !isKeywordKind(expr, ctx.ts.SyntaxKind.FalseKeyword)
-  })
-  return leaks ? "FullModelReturn" : "SelectExcludesSensitive"
-}
-const checkOmitProjection = (ctx: ExtractCtx, omitObj: ObjNode, sensitive: readonly string[]): FieldProjectionMode =>
-  sensitive.every((field) => isKeywordKind(objPropExpr(ctx.ts, omitObj, field), ctx.ts.SyntaxKind.TrueKeyword)) ? "OmitExcludesSensitive" : "FullModelReturn"
-const checkObjClause = (
-  ctx: ExtractCtx,
-  expr: TsExpression,
-  sensitive: readonly string[],
-  fn: (c: ExtractCtx, o: ObjNode, s: readonly string[]) => FieldProjectionMode
-): FieldProjectionMode | undefined => (ctx.ts.isObjectLiteralExpression(expr) ? fn(ctx, expr, sensitive) : undefined)
-const classifyArgProjection = (ctx: ExtractCtx, obj: ObjNode, sensitive: readonly string[]): FieldProjectionMode | undefined => {
-  if (hasSpreadProp(ctx.ts, obj)) return undefined
-  const selExpr = objPropExpr(ctx.ts, obj, "select")
-  if (selExpr !== undefined) return checkObjClause(ctx, selExpr, sensitive, checkSelectProjection)
-  const omitExpr = objPropExpr(ctx.ts, obj, "omit")
-  return omitExpr !== undefined ? checkObjClause(ctx, omitExpr, sensitive, checkOmitProjection) : "FullModelReturn"
-}
-const classifyFindProjection = (ctx: ExtractCtx, pCall: PrismaCall, model: PrismaModelSchema): FieldProjectionMode | undefined => {
-  const obj = pCall.node.arguments[0] !== undefined ? unwrapExpr(ctx.ts, pCall.node.arguments[0]) : undefined
-  return pCall.node.arguments[0] === undefined
-    ? "FullModelReturn"
-    : obj !== undefined && ctx.ts.isObjectLiteralExpression(obj)
-      ? classifyArgProjection(ctx, obj, model.sensitiveFields)
-      : undefined
-}
-const extractProjected = (ctx: ExtractCtx, pCall: PrismaCall, mode: FieldProjectionMode): { kind: ProjectionKind; fields: readonly string[] } => {
-  if (mode === "MappedSafeReturn") return { kind: "destructure", fields: [] }
-  const obj = pCall.node.arguments[0] !== undefined ? unwrapExpr(ctx.ts, pCall.node.arguments[0]) : undefined
-  if (obj === undefined || !ctx.ts.isObjectLiteralExpression(obj)) return { kind: "full", fields: [] }
-  const pick = (clause: string, isOmit: boolean): { kind: ProjectionKind; fields: readonly string[] } | undefined => {
-    const node = objPropExpr(ctx.ts, obj, clause)
-    if (node === undefined || !ctx.ts.isObjectLiteralExpression(node)) return undefined
-    const keep = (e: TsExpression | undefined) => (isOmit ? isKeywordKind(e, ctx.ts.SyntaxKind.TrueKeyword) : !isKeywordKind(e, ctx.ts.SyntaxKind.FalseKeyword))
-    return {
-      kind: isOmit ? "omit" : "select",
-      fields: node.properties.map((p) => (keep(propInitExpr(ctx.ts, p)) ? propKeyName(ctx.ts, p) : undefined)).filter((k): k is string => k !== undefined),
-    }
-  }
-  return pick("select", false) ?? pick("omit", true) ?? { kind: "full", fields: [] }
-}
-const emitSensitiveOb = (ctx: ExtractCtx, pCall: PrismaCall, model: PrismaModelSchema, mode: FieldProjectionMode, anchor: TsNode): void => {
-  if (eitherIgnored(ctx, pCall.node, anchor)) return
-  const safe = mode !== "FullModelReturn"
-  const fields = model.sensitiveFields.join(", ")
-  const subject = `${pCall.clientText}.${pCall.model}.${pCall.method}`
-  const msg = safe ? `Return of "${subject}" excludes sensitive field(s) [${fields}] via ${mode}.` : `Direct return of "${subject}" exposes sensitive field(s) [${fields}].`
-  const ce = `Direct return of "${pCall.model}.${pCall.method}(...)" exposes sensitive field(s) [${fields}] without select/omit exclusion.`
-  const proj = extractProjected(ctx, pCall, mode)
-  const projectedFields = mode === "MappedSafeReturn" ? model.sensitiveFields : proj.fields
-  pushOb(
-    ctx,
-    {
-      ruleId: "prisma/sensitive-field-leak",
-      subject,
-      safe,
-      projectionMode: mode,
-      sensitiveCount: model.sensitiveFields.length,
-      sensitiveFields: model.sensitiveFields,
-      projectedFields,
-      projectionKind: proj.kind,
-      message: msg,
-      ...optCe(safe, ce),
-    },
-    anchor
-  )
-}
-const directFindModelCall = (ctx: ExtractCtx, expr: TsExpression): ModelCall | undefined => {
-  const direct = parsePrismaCall(ctx, expr)
-  return direct !== undefined && FIND_METHODS.has(direct.method) ? resolveModelCall(ctx, direct) : undefined
-}
-const destructuredKeys = (pattern: PatNode): readonly string[] =>
-  pattern.elements.filter((el) => el.dotDotDotToken === undefined).map((el) => (el.propertyName !== undefined ? el.propertyName.getText() : el.name.getText()))
-const restVarOf = (ts: TsModule, pattern: PatNode): string | undefined => {
-  const rest = pattern.elements.find((el) => el.dotDotDotToken !== undefined)
-  return rest !== undefined && ts.isIdentifier(rest.name) ? rest.name.text : undefined
-}
-const isObjDestructDecl = (ts: TsModule, n: TsNode): n is import("typescript").VariableDeclaration & { readonly name: PatNode; readonly initializer: TsExpression } =>
-  ts.isVariableDeclaration(n) && ts.isObjectBindingPattern(n.name) && n.initializer !== undefined
-const destructureSource = (ctx: ExtractCtx, init: TsExpression, findVars: ReadonlyMap<string, ModelCall>): ModelCall | undefined => {
-  const direct = directFindModelCall(ctx, init)
-  if (direct !== undefined) return direct
-  return ctx.ts.isIdentifier(init) ? findVars.get(init.text) : undefined
-}
-const saveIfSensitiveDropped = (name: PatNode, restVar: string, source: ModelCall, safeVars: Map<string, ModelCall>): void => {
-  const dropped = new Set(destructuredKeys(name))
-  if (source.model.sensitiveFields.every((f) => dropped.has(f))) safeVars.set(restVar, source)
-}
-const recordDestructureSafe = (ctx: ExtractCtx, node: TsNode, findVars: ReadonlyMap<string, ModelCall>, safeVars: Map<string, ModelCall>): void => {
-  if (!isObjDestructDecl(ctx.ts, node)) return
-  const restVar = restVarOf(ctx.ts, node.name)
-  const source = restVar !== undefined ? destructureSource(ctx, unwrapAll(ctx.ts, node.initializer), findVars) : undefined
-  if (source !== undefined && restVar !== undefined) saveIfSensitiveDropped(node.name, restVar, source, safeVars)
-}
-const emitEntryProjection = (ctx: ExtractCtx, entry: ModelCall, anchor: TsNode): void => {
-  const mode = classifyFindProjection(ctx, entry.call, entry.model)
-  if (mode !== undefined) emitSensitiveOb(ctx, entry.call, entry.model, mode, anchor)
-}
-const checkIdentReturn = (ctx: ExtractCtx, name: string, anchor: TsNode, findVars: ReadonlyMap<string, ModelCall>, safeVars: ReadonlyMap<string, ModelCall>): void => {
-  const safeEntry = safeVars.get(name)
-  if (safeEntry !== undefined) {
-    emitSensitiveOb(ctx, safeEntry.call, safeEntry.model, "MappedSafeReturn", anchor)
-    return
-  }
-  const bound = findVars.get(name)
-  if (bound !== undefined) emitEntryProjection(ctx, bound, anchor)
-}
-const objReaddsSensitive = (ctx: ExtractCtx, obj: ObjNode, sensitive: readonly string[]): boolean => {
-  const sensSet = new Set(sensitive)
-  return obj.properties.some((p) => {
-    const k = propKeyName(ctx.ts, p)
-    return k !== undefined && sensSet.has(k)
-  })
-}
-const checkSpreadReturn = (ctx: ExtractCtx, obj: ObjNode, anchor: TsNode, findVars: ReadonlyMap<string, ModelCall>, safeVars: ReadonlyMap<string, ModelCall>): void => {
-  for (const prop of obj.properties) {
-    if (!ctx.ts.isSpreadAssignment(prop)) continue
-    const inner = unwrapAll(ctx.ts, prop.expression)
-    const direct = directFindModelCall(ctx, inner)
-    if (direct !== undefined) {
-      emitEntryProjection(ctx, direct, anchor)
-      continue
-    }
-    if (!ctx.ts.isIdentifier(inner)) continue
-    const safeEntry = safeVars.get(inner.text)
-    if (safeEntry !== undefined) {
-      const mode: FieldProjectionMode = objReaddsSensitive(ctx, obj, safeEntry.model.sensitiveFields) ? "FullModelReturn" : "MappedSafeReturn"
-      emitSensitiveOb(ctx, safeEntry.call, safeEntry.model, mode, anchor)
-      continue
-    }
-    const bound = findVars.get(inner.text)
-    if (bound !== undefined) emitEntryProjection(ctx, bound, anchor)
-  }
-}
-const checkReturnExpr = (ctx: ExtractCtx, expr: TsExpression, anchor: TsNode, findVars: ReadonlyMap<string, ModelCall>, safeVars: ReadonlyMap<string, ModelCall>): void => {
-  const inner = unwrapAll(ctx.ts, expr)
-  const direct = directFindModelCall(ctx, inner)
-  if (direct !== undefined) emitEntryProjection(ctx, direct, anchor)
-  else if (ctx.ts.isIdentifier(inner)) checkIdentReturn(ctx, inner.text, anchor, findVars, safeVars)
-  else if (ctx.ts.isObjectLiteralExpression(inner)) checkSpreadReturn(ctx, inner, anchor, findVars, safeVars)
-}
-const saveFindVar = (ctx: ExtractCtx, n: TsNode, findVars: Map<string, ModelCall>): void => {
-  const binding = findVarBinding(ctx, n, (p) => FIND_METHODS.has(p.method))
-  const entry = binding !== undefined ? resolveModelCall(ctx, binding.call) : undefined
-  if (binding !== undefined && entry !== undefined) findVars.set(binding.varName, entry)
-}
-const visitSensitiveNode = (ctx: ExtractCtx, n: TsNode, findVars: Map<string, ModelCall>, safeVars: Map<string, ModelCall>): void => {
-  saveFindVar(ctx, n, findVars)
-  recordDestructureSafe(ctx, n, findVars, safeVars)
-  if (ctx.ts.isReturnStatement(n) && n.expression !== undefined) checkReturnExpr(ctx, n.expression, n, findVars, safeVars)
-}
 const checkSensitiveInFn = (ctx: ExtractCtx, fn: FnNode): void => {
   if (ctx.schema === undefined || fn.body === undefined) return
-  const findVars = new Map<string, ModelCall>(),
-    safeVars = new Map<string, ModelCall>()
-  if (!ctx.ts.isBlock(fn.body)) {
-    checkReturnExpr(ctx, fn.body, fn.body, findVars, safeVars)
-    return
+  const flow = lowerProjectionFlow(ctx, fn)
+  if (flow === undefined) return
+  for (const [site, { call, model }] of flow.calls) {
+    if (eitherIgnored(ctx, call.node, fn)) continue
+    const paths = flow.paths.filter((p) => p.sources.includes(site) || p.reason !== undefined)
+    if (paths.length === 0) continue
+    const relevant = paths.flatMap((p) => p.fields.filter((f) => f.site === site && model.sensitiveFields.includes(f.column)))
+    const safe = relevant.every((origin) => origin.present.kind === "constant" && !origin.present.value)
+    const mode = paths.find((p) => p.sources.includes(site))?.mode
+    const projectionMode: FieldProjectionMode = !safe
+      ? "FullModelReturn"
+      : mode === "select"
+        ? "SelectExcludesSensitive"
+        : mode === "omit"
+          ? "OmitExcludesSensitive"
+          : "MappedSafeReturn"
+    const subject = `${call.clientText}.${call.model}.${call.method}`
+    pushOb(
+      ctx,
+      {
+        ruleId: "prisma/sensitive-field-leak",
+        subject,
+        safe,
+        projectionMode,
+        paths,
+        projectionSite: site,
+        sensitiveFields: model.sensitiveFields,
+        projectedFields: model.fields,
+        projectionKind: mode ?? "full",
+        message: `Returned data derived from "${subject}" exposes a schema-sensitive value.`,
+      },
+      call.node
+    )
   }
-  walkLocal(ctx.ts, fn.body, (n) => visitSensitiveNode(ctx, n, findVars, safeVars))
 }
-const emitUpsertSafe = (ctx: ExtractCtx, pCall: PrismaCall): void => {
-  if (pCall.method !== "upsert" || hasIgnoreComment(ctx, pCall.node)) return
-  const msg = `Atomic upsert on "${pCall.model}" avoids find-then-create race.`
-  pushOb(ctx, { ruleId: "prisma/find-then-create-race", subject: `${pCall.clientText}.${pCall.model}.upsert`, safe: true, createMode: "AtomicUpsert", message: msg }, pCall.node)
-}
+
 const visitNode = (ctx: ExtractCtx, node: TsNode): void => {
   if (ctx.ts.isCallExpression(node)) {
     checkTxClientEscape(ctx, node)
@@ -443,10 +349,14 @@ export const extractPrismaObligationsFromCodeFile = (
   file: string,
   code: string,
   schema: PrismaSchemaInfo | undefined,
-  existingSf?: TsSourceFile
+  existingSf?: TsSourceFile,
+  prog?: DataflowProgram
 ): readonly PrismaObligation[] => {
   if (!hasPrismaFileCue(code)) return []
-  const ctx: ExtractCtx = { ts, sf: existingSf ?? getCachedAst(ts, astCache, file, code), lines: code.split(/\r?\n/), file, schema, obs: [] }
+  const p = prog ?? createDataflowProgram(ts, [{ path: file, code }])
+  const progSf = p.getSourceFile(file)
+  const sf = progSf ?? existingSf ?? getCachedAst(ts, astCache, file, code)
+  const ctx: ExtractCtx = { ts, sf, lines: code.split(/\r?\n/), file, schema, obs: [], ...(progSf !== undefined ? { prog: p } : {}) }
   visitNode(ctx, ctx.sf)
   return ctx.obs
 }

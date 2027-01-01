@@ -65,6 +65,8 @@ export interface FrameBudgetHotspot {
   readonly baseMs: number
   readonly linearMsPerItem: number
   readonly quadMsPerItemSq: number
+  readonly traceAtItems?: number
+  readonly tracedFrameMs?: number
 }
 
 /** Structured finding emitted when Z3 proves a frame budget violation at `N*`. */
@@ -98,59 +100,14 @@ export interface FrameBudgetReport {
   readonly findings: readonly FrameBudgetFinding[]
   readonly receipts: readonly EngineReceipt[]
   readonly trustBoundary: readonly TrustBoundaryItem[]
+  readonly incomplete?: readonly string[]
 }
 
 export const FRAME_TRUST_BOUNDARY: readonly TrustBoundaryItem[] = [
   {
-    surface: "Calibrated linear/quadratic operation cost weights",
-    reason: "Z3 QF_LRA solves exact symbolic inequalities over modeled per-operation millisecond weights rather than CPU microarchitecture cycles.",
+    surface: "Calibrated operation cost weights",
+    reason:
+      "Z3 QF_LRA checks exact decimal operation costs for reachable paths in the modeled browser tasks and item-count domain. These weights estimate the cost of modeled operations.",
     mitigation: "Calibrate costModel from real profiles or confirm frame timings via auditPageJank.",
   },
 ]
-
-const fmtReal = (v: number): string => Math.max(0, v).toFixed(4)
-export const round2 = (v: number): number => Math.round(v * 100) / 100
-
-/** Build a `QF_LRA` SMT-LIB query checking if linear frame cost exceeds `budgetMs`. */
-export const buildLinearQuery = (baseMs: number, linMs: number, budgetMs: number, maxItems: number, exactN?: number): string => {
-  const lines = ["(set-logic QF_LRA)", "(declare-const N Real)"]
-  if (exactN !== undefined) lines.push(`(assert (= N ${exactN}.0))`)
-  else lines.push("(assert (>= N 1.0))", `(assert (<= N ${Math.max(1, maxItems)}.0))`)
-  const lhs = `(+ ${fmtReal(baseMs)} (* ${fmtReal(linMs)} N))`
-  lines.push(`(assert (> ${lhs} ${fmtReal(budgetMs)}))`, "(check-sat)")
-  return `${lines.join("\n")}\n`
-}
-
-/** Build a `QF_LRA` SMT-LIB query evaluating quadratic frame cost at a fixed item count `k`. */
-export const buildQuadPointQuery = (baseMs: number, linMs: number, quadMs: number, budgetMs: number, k: number): string => {
-  const k2 = k * k
-  return [
-    "(set-logic QF_LRA)",
-    "(declare-const N Real)",
-    "(declare-const N2 Real)",
-    `(assert (= N ${k}.0))`,
-    `(assert (= N2 ${k2}.0))`,
-    `(assert (> (+ ${fmtReal(baseMs)} (* ${fmtReal(linMs)} N) (* ${fmtReal(quadMs)} N2)) ${fmtReal(budgetMs)}))`,
-    "(check-sat)",
-    "",
-  ].join("\n")
-}
-
-/** Compute the smallest integer item count `N* <= maxItems` where frame cost exceeds `budgetMs`. */
-export const computeCandidateN = (baseMs: number, linMs: number, quadMs: number, budgetMs: number, maxItems: number): number | undefined => {
-  const rhs = budgetMs - baseMs
-  if (rhs < 0) return 1
-  const evalAt = (n: number): number => baseMs + linMs * n + quadMs * n * n
-  let cand: number
-  if (quadMs > 0) {
-    const disc = linMs * linMs + 4 * quadMs * rhs
-    cand = Math.max(1, Math.floor((-linMs + Math.sqrt(Math.max(0, disc))) / (2 * quadMs)) + 1)
-  } else if (linMs > 0) {
-    cand = Math.max(1, Math.floor(rhs / linMs) + 1)
-  } else {
-    return undefined
-  }
-  while (cand > 1 && evalAt(cand - 1) > budgetMs) cand -= 1
-  while (cand <= maxItems && evalAt(cand) <= budgetMs) cand += 1
-  return cand <= maxItems ? cand : undefined
-}

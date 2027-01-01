@@ -1,3 +1,5 @@
+import { getOrCreateDataflowProgram } from "../ts-dataflow/program"
+import { returnSummaries } from "./returns"
 // P24a/b inter-procedural sanitizer dominance, single-parse anti-mXSS, Trusted Types policy non-identity, and CSP alignment checker.
 import type { SanitizerReport, SanitizerSpec } from "../../check/sanitizer/index"
 import type { ProofLevel } from "../../receipt"
@@ -35,6 +37,7 @@ export interface SanitizerVerifyOptions {
 }
 
 export type SanitizerDomFindingCode =
+  | "unresolved-return"
   | "unsanitized-html-sink"
   | "post-sanitize-concat"
   | "post-sanitize-mutation"
@@ -46,12 +49,13 @@ export type SanitizerDomFindingCode =
 
 export interface SanitizerDomFinding {
   readonly code: SanitizerDomFindingCode
-  readonly severity: "error" | "warn"
+  readonly severity: "error" | "warn" | "inconclusive"
   readonly location: string
   readonly message: string
 }
 
 export interface SanitizerVerifyReport {
+  readonly obligations: number
   readonly ok: boolean
   readonly proofLevel: ProofLevel
   readonly findings: readonly SanitizerDomFinding[]
@@ -70,7 +74,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   const customSanitizerReports: SanitizerReport[] = []
   const createdPolicies: string[] = []
   if (ts === undefined) {
-    return { ok: true, proofLevel: "static-ir-proved", findings, customSanitizerReports, createdPolicies }
+    return { ok: false, proofLevel: "unverified", obligations: 0, findings, customSanitizerReports, createdPolicies }
   }
   const trustedSanitizers = new Set(DEFAULT_SANITIZERS)
 
@@ -80,12 +84,14 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   findings.push(...verifyCustomSanitizers(options.customSanitizers ?? [], trustedSanitizers, customSanitizerReports))
 
   // 2. Collect cross-file function return HTML-state summaries
+  let obligations = 0
+  const program = getOrCreateDataflowProgram(ts, sources)
   const sourceFiles = sources.map((s) => ({
     path: s.path,
-    sf: s.sourceFile ?? getCachedAst(ts, options.astCache, s.path, s.code),
+    sf: program.getSourceFile(s.path) ?? s.sourceFile ?? getCachedAst(ts, options.astCache, s.path, s.code),
   }))
 
-  const fnState = new Map<string, HtmlState>()
+  const summaries = returnSummaries(program)
 
   const isSanitizerCall = (expr: import("typescript").Expression, name: string): boolean =>
     trustedSanitizers.has(name) || (ts.isPropertyAccessExpression(expr) && expr.name.text === "sanitize" && isCreateDomPurifyCall(ts, expr.expression))
@@ -96,7 +102,14 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
     }
     if (isConstantSafeString(ts, expr)) return "clean"
     if (ts.isIdentifier(expr)) return lookupEnv(env, expr.text) ?? "tainted"
+    if (ts.isConditionalExpression(expr)) {
+      const known = program.isKnownConstantBool(expr.condition)
+      if (known !== undefined) return evalHtmlState(sf, known ? expr.whenTrue : expr.whenFalse, env)
+      return joinHtmlState(evalHtmlState(sf, expr.whenTrue, env), evalHtmlState(sf, expr.whenFalse, env))
+    }
     if (ts.isCallExpression(expr)) {
+      const summary = summaries.read(expr)
+      if (summary !== undefined) return summary
       const name = calleeText(ts, expr.expression)
       if (isSanitizerCall(expr.expression, name)) return "sanitized"
       if (
@@ -126,14 +139,12 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
           return lookupEnv(env, `${expr.expression.expression.getText(sf)}.createHTML`) ?? "tainted"
         }
       }
-      const short = name.split(".").pop() ?? name
-      const ret = !name.includes(".") ? fnState.get(short) : undefined
-      if (ret !== undefined) return ret
       return "tainted"
     }
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const l = evalHtmlState(sf, expr.left, env)
       const r = evalHtmlState(sf, expr.right, env)
+      if (l === "pending" || r === "pending") return "pending"
       if (l === "sanitized" || r === "sanitized" || l === "sanitized-mutated" || r === "sanitized-mutated") {
         return "sanitized-mutated"
       }
@@ -145,6 +156,7 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
       let sawTainted = false
       for (const span of expr.templateSpans) {
         const st = evalHtmlState(sf, span.expression, env)
+        if (st === "pending") return st
         if (st === "sanitized" || st === "sanitized-mutated") sawSanitized = true
         else if (st === "tainted") sawTainted = true
       }
@@ -155,9 +167,12 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   }
 
   const checkSinkExpr = (path: string, sf: import("typescript").SourceFile, sinkName: string, expr: import("typescript").Expression, env: HtmlScope): void => {
+    obligations++
     const state = evalHtmlState(sf, expr, env)
     const loc = `${path}:${lineOf(sf, expr.getStart(sf))}`
-    if (state === "sanitized-mutated") {
+    if (state === "pending") {
+      findings.push({ code: "unresolved-return", severity: "inconclusive", location: loc, message: "No reachable return value for this HTML expression could be established." })
+    } else if (state === "sanitized-mutated") {
       findings.push({
         code: "post-sanitize-concat",
         severity: "error",
@@ -203,20 +218,20 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   }
 
   // Pass 1: propagate return HTML states across helper functions with lexical scoping & lattice join
-  for (let iter = 0; iter < 4; iter += 1) {
-    for (const { sf } of sourceFiles) {
-      const scanFn = (node: import("typescript").Node): void => {
-        if (
-          (ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined) ||
-          (ts.isVariableDeclaration(node) &&
-            ts.isIdentifier(node.name) &&
-            node.initializer !== undefined &&
-            (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)))
-        ) {
-          const fname = ts.isFunctionDeclaration(node) ? (node.name?.text ?? "") : node.name.getText(sf)
-          const fnNode = ts.isFunctionDeclaration(node) ? node : (node.initializer as import("typescript").ArrowFunction | import("typescript").FunctionExpression)
-          const fnBody = fnNode.body
-          if (fname.length > 0 && fnBody !== undefined) {
+  for (const { sf } of sourceFiles) {
+    const scanFn = (node: import("typescript").Node): void => {
+      if (
+        (ts.isFunctionDeclaration(node) && node.name !== undefined && node.body !== undefined) ||
+        (ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer !== undefined &&
+          (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)))
+      ) {
+        const fname = ts.isFunctionDeclaration(node) ? (node.name?.text ?? "") : node.name.getText(sf)
+        const fnNode = ts.isFunctionDeclaration(node) ? node : (node.initializer as import("typescript").ArrowFunction | import("typescript").FunctionExpression)
+        const fnBody = fnNode.body
+        if (fname.length > 0 && fnBody !== undefined)
+          summaries.register(fnNode, () => {
             const rootScope = makeScope()
             bindFnParams(fnNode, rootScope)
             let retState: HtmlState | undefined
@@ -259,17 +274,14 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
             }
             if (ts.isBlock(fnBody)) collectBody(fnBody, rootScope, false)
             else retState = evalHtmlState(sf, fnBody, rootScope)
-            if (retState !== undefined) {
-              const prev = fnState.get(fname)
-              fnState.set(fname, prev === undefined ? retState : joinHtmlState(prev, retState))
-            }
-          }
-        }
-        ts.forEachChild(node, scanFn)
+            return retState
+          })
       }
-      scanFn(sf)
+      ts.forEachChild(node, scanFn)
     }
+    scanFn(sf)
   }
+  summaries.solve()
 
   // Pass 2: check sinks & Trusted Types policies with lexical function/block scoping
   for (const { path, sf } of sourceFiles) {
@@ -452,7 +464,8 @@ export const verifySanitizerDominance = async (sources: readonly SanitizerSource
   }
 
   return {
-    ok: findings.every((f) => f.severity !== "error"),
+    obligations,
+    ok: findings.every((f) => f.severity === "warn"),
     proofLevel: "static-ir-proved",
     findings,
     customSanitizerReports,

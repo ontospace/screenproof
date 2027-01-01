@@ -1,85 +1,66 @@
-// Built-in Exact framework plugin wrapping UiMachineKernel Bayleaf verification.
+import { compileExactContract } from "../../exact/index"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
-import { inScope, makePluginComposeOpts, pushKernelOutcome } from "../plugin-helpers"
+import { createVcCache } from "../../verify/cache"
+import { getOrCreateDataflowProgram } from "../../verify/ts-dataflow"
+import { exactRule, missingProof, recordProof, type ExpoKernelComposeResult } from "../expo/proof"
+import { loadSourceCompiler } from "../expo/source-bindings"
+import { inScope, makePluginComposeOpts } from "../plugin-helpers"
+import { exactRules } from "../rule-definitions"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
+import { verifyExactContractWithBayleaf, verifyExactMachineWithBayleaf } from "./compose"
+import { extractProgramExactMachines } from "./extract"
 
-const hasExactCmdCue = (code: string): boolean => /\b(?:SendRequest|NoCmd|LogError)\b/.test(code) && /\bupdate\s*[:=]/.test(code)
-
-const pushOutcome = (res: import("./compose").ExactKernelComposeResult, findings: ReceiptFinding[], proved: ReceiptClaim[]): void => {
-  pushKernelOutcome(
-    {
-      ...res,
-      provedDetail: `Verified extracted Exact transition machine against ${res.kernelId} via Bayleaf.`,
-      checkedDetail: `Checked extracted Exact descriptor against ${res.kernelId} specification.`,
-    },
-    findings,
-    proved
-  )
-}
-
+const isContract = (path: string): boolean => path.toLowerCase().endsWith(".contract")
 const hasExactCue = (ctx: FrameworkVerifyContext): boolean =>
-  ctx.allProjectPaths.some((rel) => inScope(rel, ctx.onlyFiles) && /\.contract$/i.test(rel)) || ctx.codeFiles.some((f) => inScope(f.path, ctx.onlyFiles) && hasExactCmdCue(f.code))
+  ctx.allProjectPaths.some((rel) => inScope(rel, ctx.onlyFiles) && isContract(rel)) ||
+  ctx.codeFiles.some((file) => inScope(file.path, ctx.onlyFiles) && /@ontoapp\/exact|\b(?:NoCmd|SendRequest|LogError|Cmd)\b/.test(file.code))
 
-const verifyContracts = async (
-  ctx: FrameworkVerifyContext,
-  composeOpts: import("./compose").ExactComposeOptions,
-  findings: ReceiptFinding[],
-  proved: ReceiptClaim[],
-  coveredRuleIds: Set<string>,
-  trustBoundary: TrustBoundaryItem[]
-): Promise<void> => {
-  const { compileExactContract } = await import("../../exact/index")
-  const { verifyExactContractWithBayleaf } = await import("./compose")
-  for (const rel of ctx.allProjectPaths.filter((p) => inScope(p, ctx.onlyFiles) && /\.contract$/i.test(p))) {
-    const content = ctx.project?.readFile(rel)
-    if (content === undefined) continue
-    const compiled = compileExactContract(content)
-    const hasBody = compiled.contract.nodes.length > 0 || compiled.contract.transitions.length > 0
-    if (!compiled.ok || compiled.contract.hasContractHeader !== true || compiled.diagnostics.length > 0 || !hasBody) {
-      const reason =
-        compiled.contract.hasContractHeader !== true
-          ? `Skipped Exact verification for "${rel}": missing valid Exact 0.x \`contract <Name> 0.x\` header.`
-          : compiled.diagnostics.length > 0
-            ? `Skipped Exact verification for "${rel}": contract emitted ${compiled.diagnostics.length} parse diagnostic(s).`
-            : `Skipped Exact verification for "${rel}": contract declares no states or transitions.`
-      trustBoundary.push({
-        surface: rel,
-        reason,
-        mitigation: "Use Exact 0.x syntax with a `contract <Name> 0.x` header and no unmodeled directives to enable UiMachineKernel verification.",
-      })
-      continue
-    }
-    pushOutcome(await verifyExactContractWithBayleaf(compiled.contract, composeOpts, rel), findings, proved)
-    coveredRuleIds.add("exact/machine-kernel")
-  }
-}
-
-const verifyCmdFiles = async (
-  ctx: FrameworkVerifyContext,
-  composeOpts: import("./compose").ExactComposeOptions,
-  findings: ReceiptFinding[],
-  proved: ReceiptClaim[],
-  coveredRuleIds: Set<string>
-): Promise<void> => {
-  const { extractExactMachinesFromSource, verifyExactMachineWithBayleaf } = await import("./compose")
-  for (const f of ctx.codeFiles.filter((file) => inScope(file.path, ctx.onlyFiles) && hasExactCmdCue(file.code))) {
-    const machines = await extractExactMachinesFromSource(f.path, f.code)
-    for (const machine of machines) {
-      pushOutcome(await verifyExactMachineWithBayleaf(machine, composeOpts), findings, proved)
-      coveredRuleIds.add("exact/machine-kernel")
-    }
-  }
-}
+const unknown = (subject: string, reason: string): ExpoKernelComposeResult =>
+  missingProof(
+    { kernelId: "exact/UiMachineKernel", ruleId: exactRule, subject, property: "Exact initialization and dispatch stay in the declared state model" },
+    "ExactUiMachineKernel",
+    reason
+  )
 
 const verifyExact = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
-  const { createVcCache } = await import("../../verify/cache")
   const findings: ReceiptFinding[] = []
   const proved: ReceiptClaim[] = []
   const coveredRuleIds = new Set<string>()
   const trustBoundary: TrustBoundaryItem[] = []
-  const composeOpts = makePluginComposeOpts(ctx, ctx.cache ?? createVcCache())
-  await verifyContracts(ctx, composeOpts, findings, proved, coveredRuleIds, trustBoundary)
-  await verifyCmdFiles(ctx, composeOpts, findings, proved, coveredRuleIds)
+  if (ctx.enabledRuleIds !== undefined && !ctx.enabledRuleIds.has(exactRule)) return { findings, proved, coveredRuleIds, trustBoundary }
+  const opts = makePluginComposeOpts(ctx, ctx.cache ?? createVcCache())
+  const outcomes: ExpoKernelComposeResult[] = []
+
+  for (const rel of ctx.allProjectPaths.filter((p) => inScope(p, ctx.onlyFiles) && isContract(p))) {
+    const content = ctx.project?.readFile(rel)
+    if (content === undefined) {
+      outcomes.push(unknown(rel, "Could not read the Exact contract."))
+      continue
+    }
+    const parsed = compileExactContract(content)
+    if (!parsed.contract.hasContractHeader || !parsed.ok || parsed.diagnostics.length > 0) {
+      const reason = parsed.diagnostics[0]?.message ?? "The file has no Exact 0.x contract header."
+      outcomes.push(unknown(rel, reason))
+      trustBoundary.push({ surface: rel, reason, mitigation: "Supply a complete, supported Exact 0.x contract." })
+      continue
+    }
+    outcomes.push(ctx.skipSmt === true ? unknown(rel, "SMT verification is disabled.") : await verifyExactContractWithBayleaf(parsed.contract, opts, rel))
+  }
+
+  const ts = loadSourceCompiler()
+  if (ts !== undefined && ctx.codeFiles.some((file) => file.code.includes("@ontoapp/exact") || /\b(?:NoCmd|SendRequest|LogError|Cmd)\b/.test(file.code))) {
+    const program = getOrCreateDataflowProgram(ts, ctx.codeFiles)
+    for (const file of ctx.codeFiles.filter((f) => inScope(f.path, ctx.onlyFiles))) {
+      const models = extractProgramExactMachines(program, file.path)
+      for (const model of models) {
+        outcomes.push(ctx.skipSmt === true ? unknown(file.path, "SMT verification is disabled.") : await verifyExactMachineWithBayleaf(model, opts))
+      }
+    }
+  } else if (ts === undefined && ctx.codeFiles.some((file) => file.code.includes("@ontoapp/exact"))) {
+    outcomes.push(unknown("@ontoapp/exact", "TypeScript is unavailable for Exact source lowering."))
+  }
+  for (const item of outcomes) recordProof(item, findings, proved)
+  if (outcomes.length > 0 && outcomes.every((item) => item.result.status === "proved" || item.result.status === "refuted")) coveredRuleIds.add(exactRule)
   return { findings, proved, coveredRuleIds, trustBoundary }
 }
 
@@ -90,7 +71,7 @@ export const exactFrameworkPlugin: FrameworkPlugin = {
   phase: "extract",
   packages: ["@ontoapp/exact"],
   kernels: [{ id: "exact/UiMachineKernel", moduleName: "ExactUiMachineKernel" }],
-  rules: [],
+  rules: exactRules,
   cue: hasExactCue,
   verify: verifyExact,
 }

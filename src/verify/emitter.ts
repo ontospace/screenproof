@@ -1,5 +1,10 @@
-// Unified HIR to Dafny .dfy emitter with zero lemmascript runtime dependency.
-import type { HirExpr, HirFunction, HirModule, HirType } from "./hir"
+// Unified HIR to Dafny .dfy emitter with expected-type propagation, ref-identity modeling, and safe-int obligations.
+import { fieldSig, registerRecordSig, renderExpr, renderType, sanitizeIdent, variantCtor, type EmitCtx } from "./emitter-expr"
+import { collectRefEqTypes, exprAllocatesRef, findAllocatingHelpers, isWrappedUpdateFn, renderIdsLtExpr, type RefTypeEntry } from "./emitter-refs"
+import { MAX_SAFE_INT, checkMessageNumberGuards, checkNoRealLiterals, collectFrameConstants, renderArithSafeExpr, renderSafeStateExpr } from "./emitter-safety"
+import type { HirFunction, HirModule, HirType } from "./hir"
+
+export { escapeDafnyString } from "./emitter-expr"
 
 /** Options for `emitDafnyFromHir`. */
 export interface EmitDafnyOptions {
@@ -17,272 +22,49 @@ export interface EmitDafnyResult {
   readonly unsupported: readonly string[]
 }
 
-const DAFNY_KEYWORDS = new Set([
-  "invariant",
-  "decreases",
-  "requires",
-  "ensures",
-  "reads",
-  "modifies",
-  "exists",
-  "forall",
-  "assert",
-  "assume",
-  "calc",
-  "match",
-  "case",
-  "type",
-  "datatype",
-  "newtype",
-  "const",
-  "function",
-  "predicate",
-  "lemma",
-  "method",
-  "class",
-  "trait",
-  "module",
-  "import",
-  "export",
-  "var",
-  "returns",
-  "yields",
-  "this",
-  "old",
-  "fresh",
-  "allocated",
-  "unchanged",
-  "null",
-  "true",
-  "false",
-  "in",
-  "is",
-  "as",
-  "label",
-  "expect",
-  "reveal",
-  "by",
-  "then",
-  "else",
-])
-
-const sanitizeIdent = (raw: string): string => {
-  const cleaned = raw.replaceAll(/[^A-Za-z0-9_]/g, "_")
-  if (cleaned.length === 0) return "v"
-  const valid = /^[A-Za-z_]/.test(cleaned) ? cleaned : `v_${cleaned}`
-  return DAFNY_KEYWORDS.has(valid) ? `sp_${valid}` : valid
-}
-
-const variantCtor = (typeName: string, tag: string): string => `${sanitizeIdent(typeName)}_${sanitizeIdent(tag)}`
-
-/** Escape special characters for inclusion inside a Dafny string literal (without surrounding quotes). */
-export const escapeDafnyString = (value: string): string =>
-  value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("\t", "\\t")
-
-interface EmitCtx {
-  readonly types: ReadonlyMap<string, HirType>
-  readonly unionTagFields: ReadonlyMap<string, { readonly typeName: string; readonly tagField: string; readonly tags: readonly string[] }>
-  readonly recordByFields: ReadonlyMap<string, string>
-  readonly paramTypes: Map<string, string>
-  readonly unsupported: string[]
-}
-
-const fieldSig = (names: readonly string[]): string => [...names].sort().join("|")
-
-const renderType = (t: HirType, unsupported?: string[]): string => {
-  switch (t.kind) {
-    case "int":
-      return "int"
-    case "real":
-      return "real"
-    case "bool":
-      return "bool"
-    case "string":
-      return "string"
-    case "void":
-      return "()"
-    case "ref":
-      return sanitizeIdent(t.name)
-    case "array":
-      return `seq<${renderType(t.element, unsupported)}>`
-    default:
-      unsupported?.push(`unlowerable type kind '${t.kind}'`)
-      return "int"
-  }
-}
-
-const inferUnionRef = (ctx: EmitCtx, expr: HirExpr): { readonly typeName: string; readonly tagField: string; readonly tags: readonly string[] } | undefined => {
-  if (expr.kind === "var") {
-    const tName = ctx.paramTypes.get(expr.name) ?? ctx.paramTypes.get(expr.name.replace(/_\d+$/, ""))
-    if (tName !== undefined) return ctx.unionTagFields.get(tName)
-  }
-  return undefined
-}
-
-const renderExpr = (ctx: EmitCtx, expr: HirExpr, expectedTypeName?: string): string => {
-  switch (expr.kind) {
-    case "int":
-      return String(Math.trunc(expr.value))
-    case "real":
-      return Number.isInteger(expr.value) ? `${expr.value}.0` : String(expr.value)
-    case "bool":
-      return expr.value ? "true" : "false"
-    case "string":
-      return `"${escapeDafnyString(expr.value)}"`
-    case "var":
-      return sanitizeIdent(expr.name)
-    case "len":
-      return `|${renderExpr(ctx, expr.target)}|`
-    case "index":
-      return `${renderExpr(ctx, expr.target)}[${renderExpr(ctx, expr.index)}]`
-    case "field":
-      return `${renderExpr(ctx, expr.target)}.${sanitizeIdent(expr.field)}`
-    case "unop":
-      return `(${expr.op}${renderExpr(ctx, expr.expr)})`
-    case "binop": {
-      if (expr.op === "==" || expr.op === "!=") {
-        const checkDisc = (side: HirExpr, other: HirExpr): string | undefined => {
-          if (side.kind === "field" && other.kind === "string") {
-            const info = inferUnionRef(ctx, side.target)
-            if (info !== undefined && side.field === info.tagField) {
-              const pred = `${renderExpr(ctx, side.target)}.${variantCtor(info.typeName, other.value)}?`
-              return expr.op === "==" ? pred : `!(${pred})`
-            }
-          }
-          return undefined
-        }
-        const disc = checkDisc(expr.left, expr.right) ?? checkDisc(expr.right, expr.left)
-        if (disc !== undefined) return disc
-      }
-      if (expr.op === "/" || expr.op === "%") {
-        ctx.unsupported.push(`unsupported binary operator '${expr.op}' (JS float/truncating semantics diverge from Dafny integer arithmetic)`)
-        return "0"
-      }
-      const left = renderExpr(ctx, expr.left)
-      const right = renderExpr(ctx, expr.right)
-      return `(${left} ${expr.op} ${right})`
-    }
-    case "if":
-      return `(if ${renderExpr(ctx, expr.cond)} then ${renderExpr(ctx, expr.thenExpr, expectedTypeName)} else ${renderExpr(ctx, expr.elseExpr, expectedTypeName)})`
-    case "let":
-      return `(var ${sanitizeIdent(expr.name)} := ${renderExpr(ctx, expr.value)}; ${renderExpr(ctx, expr.body, expectedTypeName)})`
-    case "array":
-      return `[${expr.items.map((item) => renderExpr(ctx, item)).join(", ")}]`
-    case "quant": {
-      const q = expr.quantifier
-      const op = q === "forall" ? "==>" : "&&"
-      return `(${q} ${sanitizeIdent(expr.param)} :: ${sanitizeIdent(expr.param)} in ${renderExpr(ctx, expr.source)} ${op} ${renderExpr(ctx, expr.body)})`
-    }
-    case "call": {
-      const args = expr.args.map((a) => renderExpr(ctx, a))
-      if (expr.name === "Math.min" && args.length === 2) return `(if ${args[0]} <= ${args[1]} then ${args[0]} else ${args[1]})`
-      if (expr.name === "Math.max" && args.length === 2) return `(if ${args[0]} >= ${args[1]} then ${args[0]} else ${args[1]})`
-      if (expr.name === "Math.abs" && args.length === 1) return `(if ${args[0]} >= 0 then ${args[0]} else -(${args[0]}))`
-      return `${sanitizeIdent(expr.name)}(${args.join(", ")})`
-    }
-    case "update": {
-      const base = renderExpr(ctx, expr.base, expectedTypeName)
-      const parts = expr.updates.map((u) => `${sanitizeIdent(u.name)} := ${renderExpr(ctx, u.value)}`)
-      return parts.length === 0 ? base : `${base}.(${parts.join(", ")})`
-    }
-    case "record": {
-      if (expectedTypeName !== undefined) {
-        const expected = ctx.types.get(expectedTypeName)
-        if (expected?.kind === "union") {
-          const tagEntry = expr.fields.find((f) => f.name === expected.tagField)
-          if (tagEntry?.value.kind === "string") {
-            const tagValue = tagEntry.value.value
-            const variant = expected.variants.find((v) => v.tag === tagValue)
-            if (variant !== undefined) {
-              const args = variant.fields.map((vf) => {
-                const hit = expr.fields.find((f) => f.name === vf.name)
-                return hit !== undefined ? renderExpr(ctx, hit.value) : defaultValue(vf.type)
-              })
-              return `${variantCtor(expectedTypeName, variant.tag)}(${args.join(", ")})`
-            }
-          }
-        }
-        if (expected?.kind === "record") {
-          const args = expected.fields.map((ef) => {
-            const hit = expr.fields.find((f) => f.name === ef.name)
-            return hit !== undefined ? renderExpr(ctx, hit.value, ef.type.kind === "ref" ? ef.type.name : undefined) : defaultValue(ef.type)
-          })
-          return `${sanitizeIdent(expectedTypeName)}(${args.join(", ")})`
-        }
-      }
-      const sig = fieldSig(expr.fields.map((f) => f.name))
-      const matchedName = ctx.recordByFields.get(sig)
-      if (matchedName !== undefined) {
-        const matched = ctx.types.get(matchedName)
-        if (matched?.kind === "record") {
-          const args = matched.fields.map((mf) => {
-            const hit = expr.fields.find((f) => f.name === mf.name)
-            return hit !== undefined ? renderExpr(ctx, hit.value, mf.type.kind === "ref" ? mf.type.name : undefined) : defaultValue(mf.type)
-          })
-          return `${sanitizeIdent(matchedName)}(${args.join(", ")})`
-        }
-      }
-      const stateField = expr.fields.find((f) => f.name === "state")
-      if (stateField !== undefined && expr.fields.length <= 2) {
-        return `TransitionResult(${renderExpr(ctx, stateField.value, expectedTypeName)})`
-      }
-      ctx.unsupported.push(`untyped record literal with fields [${expr.fields.map((f) => f.name).join(", ")}]`)
-      return "0"
-    }
-  }
-}
-
-const defaultValue = (t: HirType): string => {
-  switch (t.kind) {
-    case "int":
-      return "0"
-    case "real":
-      return "0.0"
-    case "bool":
-      return "false"
-    case "string":
-      return '""'
-    case "array":
-      return "[]"
-    default:
-      return "0"
-  }
-}
-
-const resolveReturnType = (fn: HirFunction, hir: HirModule, extraTransitionResult: boolean): string => {
-  if (hir.machine !== undefined && fn.name === hir.machine.updateName && hir.machine.updateWrapsState && extraTransitionResult) {
-    return "TransitionResult"
-  }
-  if (fn.returnType.kind !== "unknown") return renderType(fn.returnType)
+const resolveReturnType = (fn: HirFunction, hir: HirModule, extraTransitionResult: boolean, refs: ReadonlyMap<string, RefTypeEntry>): string => {
+  if (isWrappedUpdateFn(fn, hir) && extraTransitionResult) return "TransitionResult"
+  if (fn.returnType.kind !== "unknown") return renderType(fn.returnType, refs)
   if (hir.machine !== undefined && fn.name === hir.machine.initName) return sanitizeIdent(hir.machine.stateTypeName)
   if (hir.machine !== undefined && fn.name === hir.machine.invariantName) return "bool"
-  if (fn.body.kind === "bool" || fn.body.kind === "quant" || (fn.body.kind === "binop" && ["==", "!=", "<", "<=", ">", ">=", "&&", "||"].includes(fn.body.op))) {
-    return "bool"
-  }
+  if (fn.body.kind === "bool" || fn.body.kind === "quant" || (fn.body.kind === "binop" && ["==", "!=", "<", "<=", ">", ">=", "&&", "||"].includes(fn.body.op))) return "bool"
   return "int"
 }
 
 /** Emit standalone Dafny source (zero `lemmascript` runtime dependency) from a lowered `HirModule`. */
 export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): EmitDafnyResult => {
-  if (hir.unsupported.length > 0) {
-    return { ok: false, dfy: "", lemmaNames: [], assertionCount: 0, unsupported: [...hir.unsupported] }
-  }
+  if (hir.unsupported.length > 0) return { ok: false, dfy: "", lemmaNames: [], assertionCount: 0, unsupported: [...hir.unsupported] }
+
   const typeMap = new Map<string, HirType>()
   const unionTagFields = new Map<string, { typeName: string; tagField: string; tags: string[] }>()
-  const recordByFields = new Map<string, string>()
+  const recordByFields = new Map<string, string | null>()
   const declLines: string[] = [`// Emitted by @ontoapp/screenproof from ${hir.file} (zero lsc runtime dependency)`]
-
   const unsupported: string[] = []
   let synthCounter = 0
+
+  const isMachine = hir.machine !== undefined
+  const updateFn = hir.machine !== undefined ? hir.functions.find((f) => f.name === hir.machine!.updateName) : undefined
+  const initFn = hir.machine !== undefined ? hir.functions.find((f) => f.name === hir.machine!.initName) : undefined
+  const invFn = hir.machine !== undefined ? hir.functions.find((f) => f.name === hir.machine!.invariantName) : undefined
+
+  const rawTypeMap = new Map<string, HirType>(hir.types.map((d) => [d.name, d.type]))
+  const { refs, unsupported: refUnsupported } = collectRefEqTypes(hir, rawTypeMap, sanitizeIdent)
+  unsupported.push(...refUnsupported)
+
+  if (isMachine) {
+    unsupported.push(...checkNoRealLiterals(hir))
+    if (updateFn !== undefined) unsupported.push(...checkMessageNumberGuards(updateFn, rawTypeMap))
+    unsupported.push(...findAllocatingHelpers(hir, refs, rawTypeMap).map((name) => `helper function '${name}' allocates reference-tracked object/array (unsupported)`))
+  }
+
   const liftInlineType = (t: HirType, hint: string): HirType => {
     if (t.kind === "array") return { kind: "array", element: liftInlineType(t.element, `${hint}_Elem`) }
     if (t.kind === "record") {
       const name = sanitizeIdent(`${hint}_${synthCounter++}`)
       const liftedFields = t.fields.map((f) => ({ ...f, type: liftInlineType(f.type, `${name}_${f.name}`) }))
       typeMap.set(name, { kind: "record", fields: liftedFields })
-      recordByFields.set(fieldSig(liftedFields.map((f) => f.name)), name)
-      const fields = liftedFields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, unsupported)}`).join(", ")
-      declLines.push(`datatype ${name} = ${name}(${fields})`)
+      registerRecordSig(recordByFields, fieldSig(liftedFields.map((f) => f.name)), name)
+      declLines.push(`datatype ${name} = ${name}(${liftedFields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, refs, unsupported)}`).join(", ")})`)
       return { kind: "ref", name }
     }
     if (t.kind === "union") {
@@ -294,7 +76,7 @@ export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): E
       typeMap.set(name, { kind: "union", tagField: t.tagField, variants: liftedVariants })
       unionTagFields.set(name, { typeName: name, tagField: t.tagField, tags: liftedVariants.map((v) => v.tag) })
       const ctors = liftedVariants.map((v) => {
-        const fields = v.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, unsupported)}`).join(", ")
+        const fields = v.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, refs, unsupported)}`).join(", ")
         return fields.length > 0 ? `${variantCtor(name, v.tag)}(${fields})` : `${variantCtor(name, v.tag)}()`
       })
       declLines.push(`datatype ${name} = ${ctors.join(" | ")}`)
@@ -306,41 +88,104 @@ export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): E
   for (const decl of hir.types) {
     typeMap.set(decl.name, decl.type)
     if (decl.type.kind === "record") {
-      recordByFields.set(fieldSig(decl.type.fields.map((f) => f.name)), decl.name)
-      const fields = decl.type.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, unsupported)}`).join(", ")
-      declLines.push(`datatype ${sanitizeIdent(decl.name)} = ${sanitizeIdent(decl.name)}(${fields})`)
+      registerRecordSig(recordByFields, fieldSig(decl.type.fields.map((f) => f.name)), decl.name)
+      declLines.push(
+        `datatype ${sanitizeIdent(decl.name)} = ${sanitizeIdent(decl.name)}(${decl.type.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, refs, unsupported)}`).join(", ")})`
+      )
     } else if (decl.type.kind === "union") {
       unionTagFields.set(decl.name, { typeName: decl.name, tagField: decl.type.tagField, tags: decl.type.variants.map((v) => v.tag) })
       const ctors = decl.type.variants.map((v) => {
-        const fields = v.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, unsupported)}`).join(", ")
+        const fields = v.fields.map((f) => `${sanitizeIdent(f.name)}: ${renderType(f.type, refs, unsupported)}`).join(", ")
         return fields.length > 0 ? `${variantCtor(decl.name, v.tag)}(${fields})` : `${variantCtor(decl.name, v.tag)}()`
       })
       declLines.push(`datatype ${sanitizeIdent(decl.name)} = ${ctors.join(" | ")}`)
     }
   }
 
-  const updateFn = hir.machine !== undefined ? hir.functions.find((f) => f.name === hir.machine!.updateName) : undefined
+  for (const entry of refs.values()) {
+    const innerStr = renderType(entry.innerType, refs, unsupported, true)
+    declLines.push(`datatype ${entry.wrapperName} = ${entry.wrapperName}(id: int, val: ${innerStr})`)
+  }
+
+  if (isMachine) {
+    declLines.push(`const MAX_SAFE_INT: int := ${MAX_SAFE_INT}`, `predicate SpIsSafeInt(x: int) { -MAX_SAFE_INT <= x && x <= MAX_SAFE_INT }`)
+  }
+
   const needsTransitionResult =
     hir.machine !== undefined && hir.machine.updateWrapsState && updateFn !== undefined && (updateFn.returnType.kind === "unknown" || updateFn.returnType.kind === "record")
   if (needsTransitionResult && hir.machine !== undefined) {
     declLines.push(`datatype TransitionResult = TransitionResult(state: ${sanitizeIdent(hir.machine.stateTypeName)})`)
   }
 
+  const fnParams = new Map<string, HirType[]>()
+  const fnRets = new Map<string, HirType>()
+  const liftedParamsByFn = new Map<string, HirType[]>()
+  for (const fn of hir.functions) {
+    const lifted = fn.params.map((p, idx) =>
+      p.type.kind === "record" || p.type.kind === "union" || p.type.kind === "array" ? liftInlineType(p.type, `${fn.name}_P${idx}`) : p.type
+    )
+    liftedParamsByFn.set(fn.name, lifted)
+    fnParams.set(fn.name, lifted)
+    fnRets.set(fn.name, fn.returnType)
+  }
+
+  const updateAllocates =
+    updateFn !== undefined &&
+    refs.size > 0 &&
+    exprAllocatesRef(
+      updateFn.body,
+      isWrappedUpdateFn(updateFn, hir) ? undefined : { kind: "ref", name: hir.machine!.stateTypeName },
+      refs,
+      typeMap,
+      isWrappedUpdateFn(updateFn, hir) ? { kind: "ref", name: hir.machine!.stateTypeName } : undefined
+    )
+  const helperSafeNames = new Set<string>(
+    isMachine ? hir.functions.filter((f) => f.name !== hir.machine!.initName && f.name !== hir.machine!.updateName && f.name !== hir.machine!.invariantName).map((f) => f.name) : []
+  )
+
   const fnLines: string[] = []
   let liftedMsgType: HirType | undefined
   for (const fn of hir.functions) {
-    const paramTypes = new Map<string, string>()
+    const lifted = liftedParamsByFn.get(fn.name)!
+    const isUpd = isWrappedUpdateFn(fn, hir)
+    const freshBaseExpr = fn === updateFn && updateAllocates ? "sp_fresh" : undefined
+    const varTypes = new Map<string, HirType>()
     const params = fn.params.map((p, idx) => {
-      const loweredType = p.type.kind === "record" || p.type.kind === "union" || p.type.kind === "array" ? liftInlineType(p.type, `${fn.name}_P${idx}`) : p.type
+      const loweredType = lifted[idx]!
       if (hir.machine !== undefined && fn.name === hir.machine.updateName && idx === 1) liftedMsgType = loweredType
-      if (loweredType.kind === "ref") paramTypes.set(p.name, loweredType.name)
-      return `${sanitizeIdent(p.name)}: ${renderType(loweredType, unsupported)}`
+      varTypes.set(p.name, loweredType)
+      return `${sanitizeIdent(p.name)}: ${renderType(loweredType, refs, unsupported)}`
     })
-    const ctx: EmitCtx = { types: typeMap, unionTagFields, recordByFields, paramTypes, unsupported }
-    const retType = resolveReturnType(fn, hir, needsTransitionResult)
-    const expectedRet = hir.machine !== undefined && fn.name === hir.machine.initName ? hir.machine.stateTypeName : fn.returnType.kind === "ref" ? fn.returnType.name : undefined
+    if (freshBaseExpr !== undefined) params.push(`${freshBaseExpr}: int`)
+    const ctx: EmitCtx = {
+      types: typeMap,
+      unionTagFields,
+      recordByFields,
+      fnParams,
+      fnRets,
+      refs,
+      varTypes,
+      unsupported,
+      ...(freshBaseExpr !== undefined ? { freshBaseExpr } : {}),
+      ...(hir.machine !== undefined ? { stateTypeName: hir.machine.stateTypeName } : {}),
+      isWrappedUpdate: isUpd,
+      allocIndex: 0,
+    }
+    const retType = resolveReturnType(fn, hir, needsTransitionResult, refs)
+    const expectedRet =
+      hir.machine !== undefined && fn.name === hir.machine.initName
+        ? ({ kind: "ref", name: hir.machine.stateTypeName } as const)
+        : fn.returnType.kind !== "unknown" && !isUpd
+          ? fn.returnType
+          : undefined
     const body = renderExpr(ctx, fn.body, expectedRet)
     fnLines.push(`function ${sanitizeIdent(fn.name)}(${params.join(", ")}): ${retType}`, "{", `  ${body}`, "}", "")
+
+    if (isMachine) {
+      const safeCtx: EmitCtx = { ...ctx, varTypes: new Map(varTypes), allocIndex: 0 }
+      const safeBody = renderArithSafeExpr(fn.body, (e, exp) => renderExpr(safeCtx, e, exp), sanitizeIdent, helperSafeNames, expectedRet)
+      fnLines.push(`predicate SpArithSafe_${sanitizeIdent(fn.name)}(${params.join(", ")})`, "{", `  ${safeBody}`, "}", "")
+    }
   }
 
   const lemmaNames: string[] = []
@@ -357,15 +202,70 @@ export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): E
     if (updateFn === undefined || updateFn.params.length < 2 || rawMsgType === undefined || rawMsgType.kind === "unknown") {
       unsupported.push("cannot emit UiMachineUpdatePreservesInvariant: update function must have >= 2 params with a lowerable message type")
     } else {
-      const msgTypeStr = renderType(rawMsgType, unsupported)
-      lemmaNames.push("UiMachineInitPreservesInvariant")
-      lemmaLines.push(`lemma UiMachineInitPreservesInvariant()`, `  ensures ${invName}(${initName}())`, "{", "}", "")
+      const safeStateBody = renderSafeStateExpr("s", { kind: "ref", name: hir.machine.stateTypeName }, refs, typeMap, sanitizeIdent)
+      const frameConsts = initFn !== undefined ? collectFrameConstants(initFn, updateFn, hir.machine.updateWrapsState) : []
+      fnLines.push(`predicate SpSafeState(s: ${stateType})`, "{", `  ${safeStateBody}`, "}", "")
+      if (frameConsts.length > 0) {
+        fnLines.push(`predicate SpFrameConst(s: ${stateType})`, "{", `  ${frameConsts.map((c) => `s.${sanitizeIdent(c.name)} == ${c.value}`).join(" && ")}`, "}", "")
+      }
+      const msgTypeStr = renderType(rawMsgType, refs, unsupported)
+      const updArgs = updateAllocates ? "state, msg, sp_fresh" : "state, msg"
+      const nextState = hir.machine.updateWrapsState ? `${updateName}(${updArgs}).state` : `${updateName}(${updArgs})`
+      const freshReqs: string[] = []
+      if (updateAllocates) {
+        const sLt = renderIdsLtExpr("state", { kind: "ref", name: hir.machine.stateTypeName }, "sp_fresh", refs, typeMap, sanitizeIdent)
+        const mLt = renderIdsLtExpr("msg", rawMsgType, "sp_fresh", refs, typeMap, sanitizeIdent)
+        if (sLt !== undefined) freshReqs.push(`  requires ${sLt}`)
+        if (mLt !== undefined) freshReqs.push(`  requires ${mLt}`)
+      }
+      lemmaNames.push("UiMachineInitSafeIntegers")
+      lemmaLines.push(
+        `lemma UiMachineInitSafeIntegers()`,
+        ...(initFn !== undefined ? [`  ensures SpArithSafe_${initName}()`] : []),
+        `  ensures SpSafeState(${initName}())`,
+        ...(invFn !== undefined ? [`  ensures SpArithSafe_${invName}(${initName}())`] : []),
+        "{",
+        "}",
+        ""
+      )
       assertionCount += 1
-      const nextState = hir.machine.updateWrapsState ? `${updateName}(state, msg).state` : `${updateName}(state, msg)`
+      lemmaNames.push("UiMachineInitPreservesInvariant")
+      lemmaLines.push(
+        `lemma UiMachineInitPreservesInvariant()`,
+        ...(frameConsts.length > 0 ? [`  ensures SpFrameConst(${initName}())`] : []),
+        `  ensures ${invName}(${initName}())`,
+        "{",
+        "}",
+        ""
+      )
+      assertionCount += 1
+      const updBaseRequires = [
+        `  requires SpSafeState(state)`,
+        ...(frameConsts.length > 0 ? [`  requires SpFrameConst(state)`] : []),
+        ...(invFn !== undefined ? [`  requires SpArithSafe_${invName}(state)`] : []),
+        ...freshReqs,
+        `  requires ${invName}(state)`,
+      ]
+      lemmaNames.push("UiMachineUpdateSafeIntegers")
+      lemmaLines.push(
+        `lemma UiMachineUpdateSafeIntegers(state: ${stateType}, msg: ${msgTypeStr}${updateAllocates ? ", sp_fresh: int" : ""})`,
+        ...updBaseRequires,
+        `  ensures SpArithSafe_${updateName}(${updArgs})`,
+        `  ensures SpSafeState(${nextState})`,
+        ...(invFn !== undefined ? [`  ensures SpArithSafe_${invName}(${nextState})`] : []),
+        "{",
+        "}",
+        ""
+      )
+      assertionCount += 1
       lemmaNames.push("UiMachineUpdatePreservesInvariant")
       lemmaLines.push(
-        `lemma UiMachineUpdatePreservesInvariant(state: ${stateType}, msg: ${msgTypeStr})`,
-        `  requires ${invName}(state)`,
+        `lemma UiMachineUpdatePreservesInvariant(state: ${stateType}, msg: ${msgTypeStr}${updateAllocates ? ", sp_fresh: int" : ""})`,
+        ...updBaseRequires,
+        `  requires SpArithSafe_${updateName}(${updArgs})`,
+        `  requires SpSafeState(${nextState})`,
+        ...(invFn !== undefined ? [`  requires SpArithSafe_${invName}(${nextState})`] : []),
+        ...(frameConsts.length > 0 ? [`  ensures SpFrameConst(${nextState})`] : []),
         `  ensures ${invName}(${nextState})`,
         "{",
         "}",
@@ -379,7 +279,7 @@ export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): E
     for (const fn of hir.functions) {
       if (!fn.isLaw) continue
       const name = `Law_${sanitizeIdent(fn.name)}`
-      const params = fn.params.map((p) => `${sanitizeIdent(p.name)}: ${renderType(p.type, unsupported)}`).join(", ")
+      const params = fn.params.map((p) => `${sanitizeIdent(p.name)}: ${renderType(p.type, refs, unsupported)}`).join(", ")
       const args = fn.params.map((p) => sanitizeIdent(p.name)).join(", ")
       lemmaNames.push(name)
       lemmaLines.push(`lemma ${name}(${params})`, `  ensures ${sanitizeIdent(fn.name)}(${args})`, "{", "}", "")
@@ -387,10 +287,7 @@ export const emitDafnyFromHir = (hir: HirModule, opts: EmitDafnyOptions = {}): E
     }
   }
 
-  if (unsupported.length > 0) {
-    return { ok: false, dfy: "", lemmaNames: [], assertionCount: 0, unsupported }
-  }
-
+  if (unsupported.length > 0) return { ok: false, dfy: "", lemmaNames: [], assertionCount: 0, unsupported }
   const dfy =
     [...declLines, "", ...fnLines, ...lemmaLines]
       .join("\n")

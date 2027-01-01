@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve } from "node:path"
 import { collapseDoubleStars } from "../kernel/define"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
-const ALWAYS_SKIP_DIRS = new Set([
+export const ALWAYS_SKIP_DIRS = new Set([
   ".git",
   "node_modules",
   "dist",
@@ -28,13 +28,14 @@ const ALWAYS_SKIP_DIRS = new Set([
   ".codex",
   ".gemini",
 ])
-const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|contract|prisma)$/i
-const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
+const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|scss|html?|svg|contract|prisma)$/i
+export const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
 const SKIP_NON_CONTRACT_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
 const SKIP_NON_CONTRACT_FILE_RE = /\.(?:test|e2e)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
 const PUBLIC_JS_RE = /(?:^|\/)public\/.+\.(?:js|mjs|cjs)$/i
 const EMSCRIPTEN_RE = /EMSCRIPTEN_START_FUNCS|["'](?:almost|use) asm["']/
-const isMinifiedOrEmscriptenPublicAsset = (absPath: string, rel: string): boolean => {
+/** Return true for vendored/minified or Emscripten/WASM-wrapper JS assets under `public/`. */
+export const isMinifiedOrEmscriptenPublicAsset = (absPath: string, rel: string): boolean => {
   if (!PUBLIC_JS_RE.test(rel)) return false
   let fd: number | undefined
   try {

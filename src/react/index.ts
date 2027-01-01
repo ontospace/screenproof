@@ -123,6 +123,7 @@ export const isBoundUiMachine = <S, M, E>(input: BoundUiMachine<S, M, E> | UiMac
   "getState" in input && typeof input.getState === "function" && "dispatch" in input && typeof input.dispatch === "function"
 
 const defaultIsEqual = <T>(a: T, b: T): boolean => Object.is(a, b)
+// Required because `ReactSnapshotOptions<S, Selected = S>` is an extendable interface with an optional `selector`.
 const defaultSelect = <S, Selected>(state: S): Selected => state as unknown as Selected
 
 const buildReactSnapshotSource = <S, M, E = never, Selected = S>(

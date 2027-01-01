@@ -139,8 +139,10 @@ export const resolveLocalTsImport = (fromRel: string, specifier: string, fileSet
   parts.pop()
   for (const seg of specifier.split("/")) {
     if (seg === "." || seg.length === 0) continue
-    if (seg === "..") parts.pop()
-    else parts.push(seg)
+    if (seg === "..") {
+      if (parts.length === 0) return undefined
+      parts.pop()
+    } else parts.push(seg)
   }
   const base = parts.join("/")
   const stripped = base.replace(/\.(?:js|jsx|mjs|cjs)$/i, "")

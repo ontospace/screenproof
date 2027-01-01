@@ -1,168 +1,185 @@
-// P17 CLS=0 paired-state, P18b critical-field non-clipping with P8b text expansion, and P18c RTL mirror checks.
-import type { RuleDiagnostic } from "../../kernel/types"
-import type { EngineReceipt } from "../../receipt"
-import { emitLayoutDafny, emitLayoutSmt2, lConst, lScale, lSub, linearConstraint, mintLayoutIntervalReceipt, validateLinearSpec } from "./constraints"
-import type { LinearConstraint, LinearExpr, LinearSpec } from "./constraints"
-import { resolveNumAt, sampleWidths } from "./geometry"
-import type { LayoutCheckResult, ViewportRange } from "./geometry"
+import { lAdd, lConst, lMul, lSub, type LinearConstraint, type LinearExpr, type LinearVar } from "./constraints"
+import { DEFAULT_LAYOUT_VIEWPORT, validateViewport, viewportVariables, type ViewportRange } from "./geometry"
+import { atomGoal, checkHierarchy, finishLayoutProof, modelIssue, nonnegative, type LayoutCheckResult, type LayoutGoal } from "./proof-result"
+import { validRectangle, type Rectangle } from "./rectangles"
 
-/** Critical domain field (`Money`/`ID`/`Date`) checked for zero clipping across viewport range. */
+/** Critical domain field checked for zero clipping across the declared viewport. */
 export interface CriticalFieldSpec {
   readonly id: string
   readonly kind: "money" | "id" | "date"
   readonly minContentWidth: number
   readonly containerWidth: LinearExpr
+  /** False declares that this container permits visible overflow. Other ancestors are outside this model. */
   readonly clipsOverflow?: boolean
 }
 
-/**
- * P18b + P8b: `QF_LRA` critical-field non-clipping check with configurable text-expansion factor (default `0`, `0.4` opt-in).
- */
 export const checkCriticalFieldNonClipping = (
   fields: readonly CriticalFieldSpec[],
-  viewport: ViewportRange = { minWidth: 320, maxWidth: 2560 },
-  options?: { readonly textExpansionFactor?: number }
+  viewport: ViewportRange = DEFAULT_LAYOUT_VIEWPORT,
+  options: {
+    readonly textExpansionFactor?: number
+    readonly variables?: readonly LinearVar[]
+    readonly extraConstraints?: readonly LinearConstraint[]
+  } = {}
 ): LayoutCheckResult => {
-  const expansion = options?.textExpansionFactor ?? 0
-  const properties: LinearConstraint[] = []
-  const diagnostics: RuleDiagnostic[] = []
-  let assertions = 0
-
-  for (const f of fields) {
-    const requiredWidth = f.minContentWidth * (1 + expansion)
-    properties.push(linearConstraint(`${f.id}_no_clip`, f.containerWidth, ">=", lScale(1 + expansion, lConst(f.minContentWidth))))
-    for (const W of sampleWidths(viewport)) {
-      const cw = resolveNumAt(f.containerWidth, W)
-      if (cw === undefined) continue
-      assertions += 1
-      if (cw + 1e-6 < requiredWidth) {
-        diagnostics.push({
-          ruleId: "screenproof/critical-field-clipped",
-          severity: "error",
-          location: `${f.id}@W=${W}`,
-          message: `Critical ${f.kind} field '${f.id}' needs ${requiredWidth.toFixed(1)}px (expansion=${expansion}) but container is ${cw.toFixed(1)}px at W=${W}.`,
-          proofLevel: "interval-proved",
-          counterexample: `W=${W}`,
-        })
-      }
+  const ruleId = "screenproof/critical-field-clipped"
+  const name = "critical_field_non_clipping"
+  const expansion = options.textExpansionFactor ?? 0
+  const { diagnostics } = checkHierarchy(fields, () => undefined, ruleId)
+  diagnostics.push(...validateViewport(viewport, ruleId, name))
+  if (!nonnegative(expansion)) diagnostics.push(modelIssue(ruleId, name, "Text expansion must be a finite nonnegative factor."))
+  const goals: LayoutGoal[] = []
+  for (const field of fields) {
+    if (!nonnegative(field.minContentWidth)) {
+      diagnostics.push(modelIssue(ruleId, field.id, "The minimum content width must be finite and nonnegative."))
+      continue
     }
+    if (!nonnegative(expansion)) continue
+    const required = field.clipsOverflow === false ? lConst(0) : lMul(lAdd(lConst(1), lConst(expansion)), lConst(field.minContentWidth))
+    goals.push(
+      atomGoal(`${field.id}_no_clip`, field.containerWidth, ">=", required, {
+        ruleId,
+        location: field.id,
+        message:
+          field.clipsOverflow === false
+            ? `Critical ${field.kind} field '${field.id}' has a negative container width.`
+            : `Critical ${field.kind} field '${field.id}' may receive less than its content width of ${field.minContentWidth}px with expansion factor ${expansion}.`,
+      })
+    )
   }
-
-  const spec: LinearSpec = {
-    name: "critical_field_non_clipping",
-    logic: "QF_LRA",
-    variables: [{ name: "W", min: viewport.minWidth, max: viewport.maxWidth }],
-    constraints: [],
-    properties,
-  }
-  const nonlinear = validateLinearSpec(spec)
-  if (nonlinear.length > 0) return { ok: false, spec, smt2: "", dafny: "", diagnostics: nonlinear }
-  const ok = diagnostics.length === 0
-  return {
-    ok,
-    spec,
-    smt2: emitLayoutSmt2(spec),
-    dafny: emitLayoutDafny(spec),
+  return finishLayoutProof({
+    ruleId,
+    name,
+    variables: [...viewportVariables(viewport), ...(options.variables ?? [])],
+    constraints: options.extraConstraints ?? [],
+    goals,
     diagnostics,
-    receipt: ok && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/critical-field-clipped", "fields", true, assertions) : undefined,
-  }
+    details: { fields, viewport, options },
+  })
 }
 
-/** Paired LTR/RTL concrete rect for P18c mirror verification. */
+interface HorizontalBox {
+  readonly x: number
+  readonly width: number
+}
+
 export interface RtlMirrorPair {
   readonly id: string
-  readonly ltr: { readonly x: number; readonly width: number }
-  readonly rtl: { readonly x: number; readonly width: number }
+  readonly ltr: HorizontalBox
+  readonly rtl: HorizontalBox
   readonly symmetric?: boolean
 }
 
-/** P18c: `dir="rtl"` geometry mirror check. */
-export const checkRtlMirror = (
-  pairs: readonly RtlMirrorPair[],
-  viewportWidth: number,
-  tolerancePx = 1
-): { readonly ok: boolean; readonly diagnostics: readonly RuleDiagnostic[]; readonly receipt?: EngineReceipt } => {
-  const diagnostics: RuleDiagnostic[] = []
-  let assertions = 0
-  for (const p of pairs) {
-    if (p.symmetric === false) continue
-    const expectedX = viewportWidth - (p.ltr.x + p.ltr.width)
-    assertions += 2
-    if (Math.abs(p.rtl.x - expectedX) > tolerancePx) {
-      diagnostics.push({
-        ruleId: "screenproof/rtl-mirror-mismatch",
-        severity: "error",
-        location: p.id,
-        message: `Element '${p.id}' RTL x=${p.rtl.x} does not mirror LTR x=${p.ltr.x} (expected ${expectedX} ±${tolerancePx}px in ${viewportWidth}px viewport).`,
-        proofLevel: "interval-proved",
-      })
-    }
-    if (p.rtl.x < -tolerancePx || p.rtl.x + p.rtl.width > viewportWidth + tolerancePx) {
-      diagnostics.push({
-        ruleId: "screenproof/rtl-overflow",
-        severity: "error",
-        location: p.id,
-        message: `Element '${p.id}' overflows viewport in dir="rtl" mode.`,
-        proofLevel: "interval-proved",
-      })
-    }
+const differenceGoals = (id: string, lhs: LinearExpr, rhs: LinearExpr, tolerance: LinearExpr, failure: LayoutGoal["failure"]): readonly LayoutGoal[] => [
+  atomGoal(`${id}_upper`, lSub(lhs, rhs), "<=", tolerance, failure),
+  atomGoal(`${id}_lower`, lSub(rhs, lhs), "<=", tolerance, failure),
+]
+
+/** Check reflected edges, preserved width, and containment for the declared concrete LTR/RTL boxes. */
+export const checkRtlMirror = (pairs: readonly RtlMirrorPair[], viewportWidth: number, tolerancePx = 1): LayoutCheckResult => {
+  const ruleId = "screenproof/rtl-mirror"
+  const name = "rtl_mirror"
+  const { diagnostics } = checkHierarchy(pairs, () => undefined, ruleId)
+  if (!nonnegative(viewportWidth) || !nonnegative(tolerancePx)) {
+    diagnostics.push(modelIssue(ruleId, name, "Viewport width and mirror tolerance must be finite and nonnegative."))
   }
-  const ok = diagnostics.length === 0
-  return { ok, diagnostics, receipt: ok && assertions > 0 ? mintLayoutIntervalReceipt("screenproof/rtl-mirror", "rtl", true, assertions) : undefined }
+  const goals: LayoutGoal[] = []
+  const tolerance = lConst(tolerancePx)
+  const viewport = lConst(viewportWidth)
+  for (const pair of pairs) {
+    const { id, ltr, rtl } = pair
+    if (![ltr.x, rtl.x].every(Number.isFinite) || !nonnegative(ltr.width) || !nonnegative(rtl.width)) {
+      diagnostics.push(modelIssue(ruleId, id, "Mirror boxes require finite positions and finite nonnegative widths."))
+      continue
+    }
+    const leftLtr = lConst(ltr.x)
+    const widthLtr = lConst(ltr.width)
+    const leftRtl = lConst(rtl.x)
+    const widthRtl = lConst(rtl.width)
+    const rightLtr = lAdd(leftLtr, widthLtr)
+    const rightRtl = lAdd(leftRtl, widthRtl)
+    const bounds = [
+      ["ltr", leftLtr, rightLtr],
+      ["rtl", leftRtl, rightRtl],
+    ] as const
+    for (const [direction, left, right] of bounds) {
+      const overflow = {
+        ruleId: "screenproof/rtl-overflow",
+        location: id,
+        message: `Element '${id}' extends outside the declared ${direction.toUpperCase()} viewport, including the ${tolerancePx}px tolerance.`,
+      }
+      goals.push(
+        atomGoal(`${id}_${direction}_left`, left, ">=", lSub(lConst(0), tolerance), overflow),
+        atomGoal(`${id}_${direction}_right`, right, "<=", lAdd(viewport, tolerance), overflow)
+      )
+    }
+    if (pair.symmetric === false) continue
+    const geometry = `LTR x=${ltr.x}, width=${ltr.width}; RTL x=${rtl.x}, width=${rtl.width}; viewport width=${viewportWidth}`
+    const mismatch = {
+      ruleId: "screenproof/rtl-mirror-mismatch",
+      location: id,
+      message: `Element '${id}' does not preserve its reflected position and width within ${tolerancePx}px.`,
+      counterexample: geometry,
+    }
+    goals.push(
+      ...differenceGoals(`${id}_mirror_x`, leftRtl, lSub(viewport, rightLtr), tolerance, mismatch),
+      ...differenceGoals(`${id}_mirror_right`, rightRtl, lSub(viewport, leftLtr), tolerance, mismatch),
+      ...differenceGoals(`${id}_mirror_width`, widthRtl, widthLtr, tolerance, mismatch)
+    )
+  }
+  return finishLayoutProof({ ruleId, name, goals, diagnostics, details: { viewportWidth, tolerancePx, pairs } })
 }
 
-/** Paired-state box (e.g., skeleton → loaded) for P17 `CLS = 0` checks. */
+/** Declared before/after geometry for one transition, for example skeleton to loaded. */
 export interface ClsBoxPair {
   readonly id: string
-  readonly before: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-  readonly after: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+  readonly before: Rectangle<number>
+  readonly after: Rectangle<number>
   readonly isMedia?: boolean
 }
 
-/** P17: `CLS = 0` paired-state geometry and media `aspect-ratio` preservation check. */
-export const checkClsZero = (
-  pairs: readonly ClsBoxPair[],
-  tolerancePx = 0.5,
-  aspectTolerance = 0.01
-): { readonly ok: boolean; readonly spec: LinearSpec; readonly smt2: string; readonly dafny: string; readonly diagnostics: readonly RuleDiagnostic[] } => {
-  const diagnostics: RuleDiagnostic[] = []
-  const properties: LinearConstraint[] = []
-  const axes = [
-    ["dx", "x"],
-    ["dy", "y"],
-    ["dw", "width"],
-    ["dh", "height"],
-  ] as const
-  for (const p of pairs) {
-    let shifted = false
-    for (const [label, field] of axes) {
-      properties.push(linearConstraint(`${p.id}_${label}_upper`, lSub(lConst(p.after[field]), lConst(p.before[field])), "<=", lConst(tolerancePx)))
-      properties.push(linearConstraint(`${p.id}_${label}_lower`, lSub(lConst(p.before[field]), lConst(p.after[field])), "<=", lConst(tolerancePx)))
-      if (Math.abs(p.after[field] - p.before[field]) > tolerancePx) shifted = true
-    }
-    if (shifted) {
-      diagnostics.push({
-        ruleId: "screenproof/cls-shift",
-        severity: "error",
-        location: p.id,
-        message: `Paired state '${p.id}' shifts layout (CLS > 0): (${p.before.x},${p.before.y},${p.before.width}x${p.before.height}) -> (${p.after.x},${p.after.y},${p.after.width}x${p.after.height}).`,
-        proofLevel: "interval-proved",
-      })
-    }
-    if (p.isMedia === true && p.before.height > 0 && p.after.height > 0) {
-      const r1 = p.before.width / p.before.height
-      const r2 = p.after.width / p.after.height
-      if (Math.abs(r1 - r2) > aspectTolerance) {
-        diagnostics.push({
-          ruleId: "screenproof/cls-aspect-ratio",
-          severity: "error",
-          location: p.id,
-          message: `Media '${p.id}' aspect-ratio changed from ${r1.toFixed(3)} to ${r2.toFixed(3)}.`,
-          proofLevel: "interval-proved",
-        })
-      }
-    }
+/** Exact paired-box stability by default. Explicit tolerances bound deltas for this pair of states. */
+export const checkClsZero = (pairs: readonly ClsBoxPair[], tolerancePx = 0, aspectTolerance = 0): LayoutCheckResult => {
+  const ruleId = "screenproof/cls-zero"
+  const name = "cls_zero"
+  const { diagnostics } = checkHierarchy(pairs, () => undefined, ruleId)
+  if (!nonnegative(tolerancePx) || !nonnegative(aspectTolerance)) {
+    diagnostics.push(modelIssue(ruleId, name, "Geometry and aspect-ratio tolerances must be finite and nonnegative."))
   }
-  const spec: LinearSpec = { name: "cls_zero", logic: "QF_LRA", variables: [], constraints: [], properties }
-  return { ok: diagnostics.length === 0, spec, smt2: emitLayoutSmt2(spec), dafny: emitLayoutDafny(spec), diagnostics }
+  const goals: LayoutGoal[] = []
+  for (const { id, before, after, isMedia } of pairs) {
+    if (!validRectangle(before) || !validRectangle(after)) {
+      diagnostics.push(modelIssue(ruleId, id, "Before and after rectangles must have finite positions and finite nonnegative dimensions."))
+      continue
+    }
+    const geometry = `before=(${before.x},${before.y},${before.width},${before.height}); after=(${after.x},${after.y},${after.width},${after.height})`
+    const shift = {
+      ruleId: "screenproof/cls-shift",
+      location: id,
+      message: `Paired state '${id}' has a geometry delta greater than ${tolerancePx}px.`,
+      counterexample: geometry,
+    }
+    for (const dimension of ["x", "y", "width", "height"] as const) {
+      goals.push(...differenceGoals(`${id}_${dimension}`, lConst(after[dimension]), lConst(before[dimension]), lConst(tolerancePx), shift))
+    }
+    if (isMedia !== true) continue
+    if (before.width === 0 || before.height === 0 || after.width === 0 || after.height === 0) {
+      diagnostics.push(modelIssue("screenproof/cls-aspect-ratio", id, "Positive media dimensions are required to establish an aspect ratio for both states."))
+      continue
+    }
+    if (!nonnegative(aspectTolerance)) continue
+    // With positive heights, cross multiplication preserves the order and avoids rounded division.
+    const beforeRatio = lMul(lConst(before.width), lConst(after.height))
+    const afterRatio = lMul(lConst(after.width), lConst(before.height))
+    const tolerance = lMul(lMul(lConst(aspectTolerance), lConst(before.height)), lConst(after.height))
+    goals.push(
+      ...differenceGoals(`${id}_aspect`, afterRatio, beforeRatio, tolerance, {
+        ruleId: "screenproof/cls-aspect-ratio",
+        location: id,
+        message: `Media '${id}' changes aspect ratio by more than the declared tolerance of ${aspectTolerance}.`,
+        counterexample: geometry,
+      })
+    )
+  }
+  return finishLayoutProof({ ruleId, name, goals, diagnostics, details: { pairs, tolerancePx, aspectTolerance } })
 }

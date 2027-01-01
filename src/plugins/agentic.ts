@@ -1,24 +1,27 @@
 // Built-in agenticPlugin pack (category policy, preset agentic) covering P27 AgentUIProof rules.
-import { verifyAgentTrace, type AgentTraceInput } from "../check/agent/index"
+import type { AgentTraceInput } from "../check/agent/index"
 import { definePlugin, defineRule } from "../kernel/define"
 import type { ProjectSnapshot, RuleContext, RuleDiagnostic } from "../kernel/types"
 import { hasAnyFile, makeDiag, readMatchingJson } from "./shared"
 
 const appliesToAgentic = (p: ProjectSnapshot): boolean => p.capabilities?.aiBoundary === true || hasAnyFile(p, (f) => /agent-trace\.json$/i.test(f))
 
-const runTraceCodes = (ruleId: string, ctx: RuleContext, codes: ReadonlySet<string>): readonly RuleDiagnostic[] => {
+const runTraceCodes = (ruleId: string, ctx: RuleContext, property: Parameters<RuleContext["check"]["agentTrace"]>[1]): readonly RuleDiagnostic[] => {
   const out: RuleDiagnostic[] = []
-  for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx.project, /agent-trace\.json$/i, ctx)) {
-    const report = ctx.memo ? ctx.memo(`agent-trace:${path}`, () => verifyAgentTrace(data)) : verifyAgentTrace(data)
-    ctx.markChecked?.(1)
+  for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx, /agent-trace\.json$/i, out)) {
+    if (property === "dual-lattice-ifc" && !data.flows.length) continue
+    if (property === "monotonic-privilege" && !data.events.some((e) => e.kind === "privilege-change")) continue
+    if (property === "hitl-toctou" && !data.events.some((e) => e.kind === "action-exec" && e.privileged)) continue
+    if (property === "citation-grounding" && !data.claims?.length) continue
+    const { result: report, receipt } = ctx.check.agentTrace(data, property)
     for (const f of report.findings) {
-      if (!codes.has(f.code)) continue
       out.push(
         makeDiag({
           ctx: { ...ctx, ruleId },
           location: `${path}:${f.subject}`,
           message: f.message,
           proofLevel: report.proofLevel,
+          receipt,
           ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
         })
       )
@@ -33,11 +36,11 @@ const dualLatticeIfcRule = defineRule({
   category: "policy",
   preset: "agentic",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
+  proofLevel: "model-checked",
   trustBoundary: "agent trace artifacts, flows, and declared endorsement/declassification policies",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, new Set(["integrity-violation", "confidentiality-violation"])),
+  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "dual-lattice-ifc"),
 })
 
 const hitlToctouRule = defineRule({
@@ -46,11 +49,11 @@ const hitlToctouRule = defineRule({
   category: "policy",
   preset: "agentic",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
+  proofLevel: "model-checked",
   trustBoundary: "agent trace HITL approval and privileged action execution events",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, new Set(["hitl-missing-approval", "hitl-arg-digest-mismatch", "hitl-nonce-replay", "hitl-out-of-order"])),
+  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "hitl-toctou"),
 })
 
 const monotonicPrivilegeRule = defineRule({
@@ -59,11 +62,11 @@ const monotonicPrivilegeRule = defineRule({
   category: "policy",
   preset: "agentic",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
+  proofLevel: "model-checked",
   trustBoundary: "agent trace privilege change events",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, new Set(["privilege-escalation"])),
+  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "monotonic-privilege"),
 })
 
 const citationGroundingRule = defineRule({
@@ -72,11 +75,11 @@ const citationGroundingRule = defineRule({
   category: "policy",
   preset: "agentic",
   defaultSeverity: "error",
-  proofLevel: "static-ir-proved",
+  proofLevel: "model-checked",
   trustBoundary: "exact source ID and substring quote checks over agent trace documents",
-  needs: [],
+  needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, new Set(["citation-unknown-source", "citation-quote-mismatch", "citation-missing"])),
+  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "citation-grounding"),
 })
 
 /** Opt-in agentic AI UI safety policy plugin pack (`presets.agentic`). */

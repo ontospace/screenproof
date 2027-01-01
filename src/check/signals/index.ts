@@ -33,6 +33,7 @@ export interface SignalInvariant {
 export interface SignalUpdateBatch {
   readonly name: string
   readonly batched: boolean
+  readonly scenario?: string
   readonly writes: readonly { readonly signalId: string; readonly value: unknown }[]
 }
 
@@ -43,12 +44,20 @@ export interface SignalGraph {
   readonly updates?: readonly SignalUpdateBatch[]
 }
 
-export type SignalFindingCode = "signal-cycle" | "dynamic-signal-cycle" | "unknown-dependency" | "diamond-glitch-risk" | "diamond-glitch-witness" | "unbatched-invariant-violation"
+export type SignalFindingCode =
+  | "signal-model-incomplete"
+  | "signal-cycle"
+  | "dynamic-signal-cycle"
+  | "unknown-dependency"
+  | "diamond-glitch-risk"
+  | "diamond-glitch-witness"
+  | "unbatched-invariant-violation"
 
 export interface SignalFinding {
   readonly code: SignalFindingCode
-  readonly severity: "error" | "warn"
+  readonly severity: "error" | "warn" | "inconclusive"
   readonly nodeId: string
+  readonly level?: ProofLevel
   readonly message: string
   readonly counterexample?: string
 }
@@ -56,6 +65,7 @@ export interface SignalFinding {
 export interface SignalReport {
   readonly ok: boolean
   readonly proofLevel: ProofLevel
+  readonly complete: boolean
   readonly topologicalOrder: readonly string[]
   readonly diamonds: readonly { readonly source: string; readonly sink: string; readonly paths: readonly (readonly string[])[] }[]
   readonly findings: readonly SignalFinding[]
@@ -138,44 +148,37 @@ const evalTopological = (nodeMap: ReadonlyMap<string, SignalNode>, order: readon
 }
 
 const findDiamonds = (nodeMap: ReadonlyMap<string, SignalNode>): { source: string; sink: string; paths: string[][] }[] => {
-  const dependents = new Map<string, string[]>()
-  for (const id of nodeMap.keys()) dependents.set(id, [])
+  const dependents = new Map<string, Set<string>>([...nodeMap.keys()].map((id) => [id, new Set()]))
+  const indegree = new Map<string, number>()
   for (const node of nodeMap.values()) {
-    for (const dep of getAllDeps(node)) {
-      const list = dependents.get(dep)
-      if (list !== undefined && !list.includes(node.id)) list.push(node.id)
+    const deps = new Set(getAllDeps(node).filter((dep) => nodeMap.has(dep)))
+    indegree.set(node.id, deps.size)
+    for (const dep of deps) dependents.get(dep)?.add(node.id)
+  }
+  const order = [...indegree].flatMap(([id, count]) => (count === 0 ? [id] : []))
+  for (const parent of order) {
+    for (const next of dependents.get(parent) ?? []) {
+      const count = (indegree.get(next) ?? 1) - 1
+      indegree.set(next, count)
+      if (count === 0) order.push(next)
     }
   }
-
-  const results: { source: string; sink: string; paths: string[][] }[] = []
-  for (const source of nodeMap.keys()) {
-    const pathsToSink = new Map<string, string[][]>()
-    const stack: { id: string; path: string[] }[] = [{ id: source, path: [source] }]
-    let steps = 0
-    while (stack.length > 0 && steps < 2000) {
-      steps += 1
-      const cur = stack.pop()
-      if (cur === undefined) continue
-      for (const next of dependents.get(cur.id) ?? []) {
-        if (cur.path.includes(next)) continue
-        const nextPath = [...cur.path, next]
-        const existing = pathsToSink.get(next) ?? []
-        existing.push(nextPath)
-        pathsToSink.set(next, existing)
-        if (nextPath.length < 8) stack.push({ id: next, path: nextPath })
-      }
-    }
-    for (const [sink, paths] of pathsToSink) {
-      if (paths.length >= 2) {
-        // Confirm at least two paths are distinct after source and before sink
-        const distinct = new Set(paths.map((p) => p.join("->")))
-        if (distinct.size >= 2) {
-          results.push({ source, sink, paths })
+  const result: { source: string; sink: string; paths: string[][] }[] = []
+  for (const [i, source] of order.entries()) {
+    const witnesses = new Map<string, string[][]>([[source, [[source]]]])
+    for (const node of order.slice(i)) {
+      for (const path of witnesses.get(node) ?? []) {
+        for (const next of dependents.get(node) ?? []) {
+          const found = witnesses.get(next) ?? []
+          if (found.length < 2) witnesses.set(next, [...found, [...path, next]])
         }
       }
     }
+    for (const [sink, paths] of witnesses) {
+      if (paths.length > 1) result.push({ source, sink, paths })
+    }
   }
-  return results
+  return result
 }
 
 /**
@@ -185,8 +188,11 @@ const findDiamonds = (nodeMap: ReadonlyMap<string, SignalNode>): { source: strin
  */
 export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
   const nodeMap = new Map<string, SignalNode>()
-  for (const node of graph.nodes) nodeMap.set(node.id, node)
   const findings: SignalFinding[] = []
+  for (const node of graph.nodes) {
+    if (nodeMap.has(node.id)) findings.push({ code: "signal-model-incomplete", severity: "inconclusive", nodeId: node.id, message: "Two nodes share this signal graph identity." })
+    nodeMap.set(node.id, node)
+  }
 
   // 1. Validate dependencies
   for (const node of graph.nodes) {
@@ -251,9 +257,28 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
   for (const node of graph.nodes) {
     if (node.kind === "source") baseValues[node.id] = node.initialValue
   }
-  let state = evalTopological(nodeMap, order, baseValues)
+  const evalSnapshot = (base: Readonly<Record<string, unknown>>) => {
+    try {
+      return evalTopological(nodeMap, order, base)
+    } catch {
+      if (!findings.some((f) => f.code === "signal-model-incomplete" && f.nodeId === "<compute>")) {
+        findings.push({
+          code: "signal-model-incomplete",
+          severity: "inconclusive",
+          nodeId: "<compute>",
+          message: "A compute callback could not be evaluated for this graph snapshot.",
+        })
+      }
+      return { ...base }
+    }
+  }
+  let state = evalSnapshot(baseValues)
+  const initial = state
+  let scenario: string | undefined
 
   for (const update of graph.updates ?? []) {
+    if (update.scenario !== undefined && scenario !== update.scenario) state = initial
+    scenario = update.scenario
     const checkInvariants = (snapshot: Readonly<Record<string, unknown>>, label: string, extra?: Record<string, unknown>): void => {
       for (const inv of graph.invariants ?? []) {
         if (!inv.predicate(snapshot)) {
@@ -271,13 +296,13 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
     if (isEpochAtomic) {
       const nextBase = { ...state }
       for (const w of update.writes) nextBase[w.signalId] = w.value
-      const nextState = evalTopological(nodeMap, order, nextBase)
+      const nextState = evalSnapshot(nextBase)
       if (!update.batched && update.writes.length > 1) {
         // Even with epoch-atomic diamonds, separate unbatched source writes commit sequentially
         let stepState = { ...state }
         for (let i = 0; i < update.writes.length - 1; i += 1) {
           const w = update.writes[i]!
-          stepState = evalTopological(nodeMap, order, { ...stepState, [w.signalId]: w.value })
+          stepState = evalSnapshot({ ...stepState, [w.signalId]: w.value })
           checkInvariants(stepState, `Unbatched update "${update.name}" violates invariant "$INV" after writing "${w.signalId}".`, { afterWrite: w })
         }
       }
@@ -293,7 +318,7 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
     let stepState = { ...state }
     for (let wi = 0; wi < update.writes.length; wi += 1) {
       const w = update.writes[wi]!
-      const consistent = evalTopological(nodeMap, order, { ...stepState, [w.signalId]: w.value })
+      const consistent = evalSnapshot({ ...stepState, [w.signalId]: w.value })
       // Naive push along first branch before second branch updates
       for (const d of diamonds) {
         if (d.source !== w.signalId) continue
@@ -311,7 +336,7 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
         }
         const glitchValue = sinkNode.compute(glitchState)
         const trueValue = consistent[d.sink]
-        if (glitchValue !== trueValue) {
+        if (!Object.is(glitchValue, trueValue)) {
           findings.push({
             code: "diamond-glitch-witness",
             severity: "error",
@@ -334,7 +359,8 @@ export const verifySignalGraph = (graph: SignalGraph): SignalReport => {
   }
 
   return {
-    ok: findings.every((f) => f.severity !== "error"),
+    ok: findings.every((f) => f.severity === "warn"),
+    complete: findings.every((f) => f.severity !== "inconclusive"),
     proofLevel: "model-checked",
     topologicalOrder: order,
     diamonds,

@@ -5,7 +5,7 @@ import type { SmtRunResult } from "../smt"
 import { GLTF_DOCUMENT_METHODS, isDomGlobalName, isEnvMapTarget, isSafeDomGlobalRead } from "./dom-globals"
 import { DANGEROUS_KEYS, EMPTY_STRING_SET, SENSITIVE_SINKS, blocksAllDangerousKeys, extractBypassKeyFromModel, solveGuardWithZ3, type TsModule } from "./guards"
 import { getCallCalleeTail, isAssignmentOp, isLiteralDangerousKey, isNodeInSensitiveSink, unwrapExpr, type WalkEnv } from "./local-scope"
-import type { ProtoClobberFinding, ProtoClobberOptions } from "./index"
+import type { ProtoClobberFinding, ProtoClobberOptions } from "./portable"
 
 export interface PendingProtoSmt {
   readonly objText: string
@@ -44,7 +44,11 @@ const recordWriteOrQueue = (
   pendingSmt: PendingProtoSmt[],
   findings: ProtoClobberFinding[]
 ): void => {
-  if (smtEnabled && clauses !== undefined && clauses.length > 0) {
+  if (clauses !== undefined && clauses.length > 0) {
+    if (!smtEnabled) {
+      pushDedup(findings, sf, pos, { code: "proto-escape-inconclusive", severity: "inconclusive", location, message: "An unresolved string guard requires an SMT decision." })
+      return
+    }
     pendingSmt.push({ objText, keyText, opText, location, excluded: new Set(excluded), clauses: [...clauses] })
     return
   }
@@ -107,12 +111,13 @@ export const checkProtoWriteNode = (
   isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
   pendingSmt: PendingProtoSmt[],
   findings: ProtoClobberFinding[]
-): void => {
-  if (!isProtoWriteCandidate(ts, node) || isWriteTargetGuarded(ts, node.left, env, isKeySafeExpr, isSafeMemberExpr)) return
+): boolean => {
+  if (!isProtoWriteCandidate(ts, node)) return false
+  if (isWriteTargetGuarded(ts, node.left, env, isKeySafeExpr, isSafeMemberExpr)) return true
   const keyExpr = node.left.argumentExpression!
   const [objText, keyText] = [node.left.expression.getText(sf), keyExpr.getText(sf)]
   const excluded = getExcludedForKey(env, keyText)
-  if (blocksAllDangerousKeys(excluded)) return
+  if (blocksAllDangerousKeys(excluded)) return true
   recordWriteOrQueue(
     sf,
     node.getStart(sf),
@@ -126,6 +131,7 @@ export const checkProtoWriteNode = (
     pendingSmt,
     findings
   )
+  return true
 }
 
 const EVAL_CALLEES = new Set(["eval", "Function"])
@@ -249,6 +255,7 @@ const pushSmtBypassFinding = (res: SmtRunResult, p: PendingProtoSmt, findings: P
     code: "unguarded-proto-write",
     severity: "error",
     location: p.location,
+    receipt: res.receipt,
     keyExpr: p.keyText,
     missingKeys: missing,
     message: `Dynamic write "${p.objText}[${p.keyText}] ${p.opText} ..." can be bypassed by ${byText} despite non-literal guard.`,
@@ -257,7 +264,9 @@ const pushSmtBypassFinding = (res: SmtRunResult, p: PendingProtoSmt, findings: P
 
 const recordSmtOutcome = (res: SmtRunResult, p: PendingProtoSmt, receipts: EngineReceipt[], findings: ProtoClobberFinding[]): boolean => {
   if (res.receipt !== undefined) receipts.push(res.receipt)
-  if (res.status !== "unsat") pushSmtBypassFinding(res, p, findings)
+  if (res.status === "sat") pushSmtBypassFinding(res, p, findings)
+  else if (res.status !== "unsat")
+    findings.push({ location: p.location, code: "proto-escape-inconclusive", severity: "inconclusive", message: res.reason ?? "No solver decision for this string guard." })
   return res.status === "sat" || res.status === "unsat"
 }
 

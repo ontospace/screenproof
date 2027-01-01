@@ -8,7 +8,7 @@ export function SsrBanner() {
     <section>
       <p>
         <div>
-          {now} {formatted} {viewportWidth} {token}
+          {now} {formatted} {viewportWidth} {nonce} {token}
         </div>
       </p>
       <table>

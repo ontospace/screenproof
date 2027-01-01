@@ -20,13 +20,14 @@ const VALID_DIRECTIVES = new Set<ContractKind>([
 ])
 
 const SLASH_AT_RE = /^\s*\/\/@\s*([a-z-]+)(?:\s+(.*))?$/
-const JSDOC_TAG_RE = /@screenproof-(requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|verify|option|backend|assume)\b([^\r\n*]*)/g
+const JSDOC_TAG_RE = /(?:^|[\r\n])[ \t]*(?:\*[ \t]*)?@screenproof-([a-z-]+)(?=[\s]|$)/g
 
 export interface ParsedContracts {
   readonly directives: readonly ContractDirective[]
   readonly findings: readonly ContractFinding[]
   readonly readSet: Set<ContractDirective>
   readonly forNodeLeading: (node: TsNode) => readonly ContractDirective[]
+  readonly forBlockEnd: (block: import("typescript").Block) => readonly ContractDirective[]
   readonly forBlockStart: (block: import("typescript").Block) => readonly ContractDirective[]
   readonly forStatementInline: (node: TsNode) => readonly ContractDirective[]
   readonly markRead: (items: readonly ContractDirective[]) => void
@@ -108,13 +109,22 @@ const parseDirectiveLine = (sf: TsSourceFile, text: string, pos: number, end: nu
 
 const parseJsdocComment = (sf: TsSourceFile, text: string, pos: number, findings: ContractFinding[]): readonly ContractDirective[] => {
   const out: ContractDirective[] = []
-  JSDOC_TAG_RE.lastIndex = 0
-  let m: RegExpExecArray | null
-  while ((m = JSDOC_TAG_RE.exec(text)) !== null) {
+  // Read the complete expression, including multiplication signs. A new
+  // JSDoc tag starts on a fresh line. Only remove the comment delimiters.
+  const content = text.slice(3, text.endsWith("*/") ? -2 : undefined)
+  for (const m of content.matchAll(JSDOC_TAG_RE)) {
     const kind = m[1] as ContractKind
-    const expr = (m[2] ?? "").replace(/\*\/\s*$/, "").trim()
-    const startOffset = pos + m.index
-    const directive = buildDirective(sf, kind, expr, startOffset, startOffset + m[0].length, "jsdoc", m[0].trim())
+    if (!VALID_DIRECTIVES.has(kind)) continue
+    const start = m.index + m[0].indexOf("@")
+    const bodyAt = m.index + m[0].length
+    const tail = content.slice(bodyAt)
+    const boundary = /(?:\r?\n|\r)[ \t]*(?:\*[ \t]*)?@/.exec(tail)
+    const end = bodyAt + (boundary?.index ?? tail.length)
+    const expr = content
+      .slice(bodyAt, end)
+      .replace(/(?:\r?\n|\r)[ \t]*\*?[ \t]*/g, " ")
+      .trim()
+    const directive = buildDirective(sf, kind, expr, pos + 3 + start, pos + 3 + end, "jsdoc", content.slice(start, end).trim())
     if (kind === "assume") {
       findings.push({
         ruleId: "ts/contract-assume-forbidden",
@@ -130,67 +140,40 @@ const parseJsdocComment = (sf: TsSourceFile, text: string, pos: number, findings
   return out
 }
 
-const collectLiteralSpans = (ts: TsModule, sf: TsSourceFile): readonly (readonly [number, number])[] => {
-  const spans: (readonly [number, number])[] = []
-  const visit = (n: TsNode): void => {
-    if (
-      ts.isStringLiteral(n) ||
-      ts.isNoSubstitutionTemplateLiteral(n) ||
-      ts.isTemplateHead(n) ||
-      ts.isTemplateMiddle(n) ||
-      ts.isTemplateTail(n) ||
-      ts.isRegularExpressionLiteral(n)
-    ) {
-      spans.push([n.getStart(sf), n.getEnd()])
-      return
-    }
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-  return spans
-}
-
-const isInSpan = (pos: number, spans: readonly (readonly [number, number])[]): boolean => spans.some(([s, e]) => pos >= s && pos < e)
-
 const scanComments = (ts: TsModule, sf: TsSourceFile, findings: ContractFinding[]): readonly ContractDirective[] => {
   const directives: ContractDirective[] = []
-  const seenPos = new Set<number>()
   const text = sf.text
-  const literalSpans = collectLiteralSpans(ts, sf)
-
-  let offset = 0
-  while (offset < text.length) {
-    const nl = text.indexOf("\n", offset)
-    const lineEnd = nl === -1 ? text.length : nl
-    const line = text.slice(offset, lineEnd)
-    const m = /^\s*\/\/@/.exec(line)
-    if (m !== null) {
-      const pos = offset + line.indexOf("//@")
-      if (!seenPos.has(pos) && !isInSpan(pos, literalSpans)) {
-        seenPos.add(pos)
-        const d = parseDirectiveLine(sf, line.slice(line.indexOf("//@")), pos, lineEnd, findings)
-        if (d !== undefined) directives.push(d)
+  if (!text.includes("//@") && !text.includes("@screenproof-")) return directives
+  // TypeScript identifies the trivia before each token. This also covers the
+  // closing brace of an empty block and EOF. Text in a literal, JSX child
+  // or larger comment cannot turn into an extra proof obligation.
+  const visit = (node: TsNode): void => {
+    if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return
+    if (!ts.isToken(node)) {
+      for (const child of node.getChildren(sf)) visit(child)
+      return
+    }
+    if (ts.isJsxText(node)) return
+    const start = node.getFullStart()
+    const end = node.getStart(sf)
+    if (end <= start || !text.slice(start, end).includes("@")) return
+    const seen = new Set<number>()
+    const consume = ({ pos, end: until, kind }: import("typescript").CommentRange): void => {
+      if (until > end || seen.has(pos)) return
+      seen.add(pos)
+      const raw = text.slice(pos, until)
+      if (kind === ts.SyntaxKind.SingleLineCommentTrivia && raw.startsWith("//@")) {
+        const directive = parseDirectiveLine(sf, raw, pos, until, findings)
+        if (directive !== undefined) directives.push(directive)
+      } else if (raw.startsWith("/**") && raw.includes("@screenproof-")) {
+        directives.push(...parseJsdocComment(sf, raw, pos, findings))
       }
     }
-    offset = lineEnd + 1
+    ts.getLeadingCommentRanges(text, start)?.forEach(consume)
+    ts.getTrailingCommentRanges(text, start)?.forEach(consume)
   }
-
-  let jsdocStart = text.indexOf("/**")
-  while (jsdocStart !== -1) {
-    const jsdocEnd = text.indexOf("*/", jsdocStart + 3)
-    const endPos = jsdocEnd === -1 ? text.length : jsdocEnd + 2
-    if (!seenPos.has(jsdocStart) && !isInSpan(jsdocStart, literalSpans)) {
-      const raw = text.slice(jsdocStart, endPos)
-      if (raw.includes("@screenproof-")) {
-        seenPos.add(jsdocStart)
-        directives.push(...parseJsdocComment(sf, raw, jsdocStart, findings))
-      }
-    }
-    jsdocStart = text.indexOf("/**", endPos)
-  }
-
-  directives.sort((a, b) => a.pos - b.pos)
-  return directives
+  visit(sf)
+  return directives.sort((a, b) => a.pos - b.pos)
 }
 
 const findInRange = (directives: readonly ContractDirective[], start: number, end: number): readonly ContractDirective[] => directives.filter((d) => d.pos >= start && d.pos < end)
@@ -213,6 +196,9 @@ export const parseContracts = (ts: TsModule, sf: TsSourceFile): ParsedContracts 
     const searchEnd = firstStmt !== undefined ? firstStmt.getStart(sf) : block.getEnd() - 1
     return findInRange(directives, blockOpen, searchEnd)
   }
+
+  const forBlockEnd = (block: import("typescript").Block): readonly ContractDirective[] =>
+    findInRange(directives, block.statements.at(-1)?.getEnd() ?? block.getStart(sf) + 1, block.getEnd() - 1)
 
   const forStatementInline = (node: TsNode): readonly ContractDirective[] => {
     const start = node.getStart(sf)
@@ -240,7 +226,7 @@ export const parseContracts = (ts: TsModule, sf: TsSourceFile): ParsedContracts 
     return unread
   }
 
-  return { directives, findings, readSet, forNodeLeading, forBlockStart, forStatementInline, markRead, getUnreadFindings }
+  return { directives, findings, readSet, forNodeLeading, forBlockStart, forBlockEnd, forStatementInline, markRead, getUnreadFindings }
 }
 
 /** Convenience parser returning directives and findings directly from source text. */
@@ -256,6 +242,4 @@ export const parseContractLines = (
 
 /** Return true when source text contains any LemmaScript `//@` or `@screenproof-*` contract cue. */
 export const hasContractDirective = (code: string): boolean =>
-  /^\s*\/\/@\s+[a-z-]+|^\s*(?:\/\*\*|\*)?\s*@screenproof-(?:requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|verify|option|backend|assume)\b/m.test(
-    code
-  )
+  /\/\/@\s*[a-z-]+|@screenproof-(?:requires|ensures|invariant|decreases|assert|type|declare-type|ghost|extern|skip|verify|option|backend|assume)\b/m.test(code)

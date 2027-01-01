@@ -9,13 +9,14 @@ import {
   unregisterFrameworkPlugin,
   type FrameworkPlugin,
 } from "../src/frameworks/index"
+import { shouldUseParallelShards } from "../src/verify/shard-dispatch"
 
 describe("framework plugins", () => {
-  test("registers all 12 built-in framework plugins and 18 kernels", () => {
+  test("registers all 14 built-in framework plugins and 26 kernels", () => {
     const ids = BUILTIN_FRAMEWORK_PLUGINS.map((p) => p.id)
-    expect(ids).toEqual(["react", "effect", "expo", "exact", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma"])
+    expect(ids).toEqual(["react", "effect", "expo", "exact", "vue", "svelte", "solid", "angular", "nextjs", "http", "db", "prisma", "web", "node"])
     expect(getFrameworkPlugins().map((p) => p.id)).toEqual(expect.arrayContaining(ids))
-    expect(getAllFrameworkKernelSpecs().length).toBe(18)
+    expect(getAllFrameworkKernelSpecs().length).toBe(26)
   })
 
   test("supports registering and running a custom framework plugin without editing core files", async () => {
@@ -78,5 +79,10 @@ describe("framework plugins", () => {
 
     expect(getAllFrameworkKernelSpecs().some((k) => k.id === "vue/Reactivity")).toBe(false)
     expect(getExtraCatalogEntries().some((entry) => entry.id === ruleId)).toBe(false)
+  })
+
+  test("disables parallel worker sharding when custom framework plugins are registered", () => {
+    const manyFiles = Array.from({ length: 65 }, (_, i) => `file${i}.ts`)
+    expect(shouldUseParallelShards(manyFiles, false, false, true)).toBe(false)
   })
 })

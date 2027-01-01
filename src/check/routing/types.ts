@@ -1,4 +1,5 @@
 // Type contracts for P7 declarative RouteTable verifier.
+import type { RouteCondition } from "./condition"
 
 /** One declarative route entry evaluated in table order. */
 export interface RouteEntry {
@@ -8,8 +9,12 @@ export interface RouteEntry {
   readonly authRedirect?: string
   readonly redirectTo?: string
   readonly isAuthPage?: boolean
+  /** Group-qualified path. A group changes route identity but is absent from the public URL. */
   readonly routeGroup?: string
+  readonly qualifiedPattern?: string
   readonly groupGated?: boolean
+  /** Conditions under which the router registers this route. */
+  readonly activeWhen?: RouteCondition
 }
 
 /** Complete declarative route table with redirect allowlist configuration. */

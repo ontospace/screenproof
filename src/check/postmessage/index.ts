@@ -1,4 +1,5 @@
 // P21 postMessage origin guard refuter, outbound targetOrigin check, iframe sandbox check, and OAuth/WebAuthn trace verifiers.
+import { originLanguage } from "./language"
 import type { ProofLevel } from "../../receipt"
 import { compileSharedDfas, dfaAccepts, findProductWitness, type LangExpr } from "./dfa"
 
@@ -58,39 +59,55 @@ const candidateSpoofOrigins = (guard: OriginGuardSpec): string[] => {
  * using exact DFA product intersection/complement. Emits a concrete spoofed origin
  * witness whenever an unauthorized origin can pass the guard.
  */
-export const checkOriginGuard = (guard: OriginGuardSpec, allowedOrigins: readonly string[], opts?: { readonly maxStates?: number }): OriginGuardCheckResult => {
+export const checkOriginGuard = (guard: OriginGuardSpec, allowedOrigins: readonly string[] | undefined, opts?: { readonly maxStates?: number }): OriginGuardCheckResult => {
   const maxStates = opts?.maxStates ?? 4096
   const guardExpr = guardToExpr(guard)
-  const allowedExpr: LangExpr = { kind: "union", items: allowedOrigins.map((value) => ({ kind: "exact", value })) }
+  const allowedExpr: LangExpr = { kind: "union", items: (allowedOrigins ?? []).map((value) => ({ kind: "exact", value })) }
   const domainExpr: LangExpr = { kind: "origin" }
 
   const compiled = compileSharedDfas([guardExpr, domainExpr, allowedExpr], maxStates)
   if (!compiled.ok) {
-    return { ok: false, status: "inconclusive", proofLevel: "static-ir-proved", reason: compiled.reason, dfaStates: 0 }
+    return { ok: false, status: "inconclusive", proofLevel: "unverified", reason: compiled.reason, dfaStates: 0 }
   }
   const guardDfa = compiled.dfas[0]
   const domainDfa = compiled.dfas[1]
   const allowedDfa = compiled.dfas[2]
   if (guardDfa === undefined || domainDfa === undefined || allowedDfa === undefined) {
-    return { ok: false, status: "inconclusive", proofLevel: "static-ir-proved", reason: "internal DFA compilation error", dfaStates: 0 }
+    return { ok: false, status: "inconclusive", proofLevel: "unverified", reason: "internal DFA compilation error", dfaStates: 0 }
   }
   const totalStates = guardDfa.stateCount + domainDfa.stateCount + allowedDfa.stateCount
 
+  const language = originLanguage(guardDfa, domainDfa)
+  const unresolved = (reason: string): OriginGuardCheckResult => ({ ok: false, status: "inconclusive", proofLevel: "unverified", reason, dfaStates: totalStates })
+  if (language.kind === "inconclusive") return unresolved("The origin product exceeded the state budget.")
+  if (language.kind === "empty") return unresolved("The guard accepts no origin in the modeled domain. Check its reachability.")
+  if (allowedOrigins === undefined) {
+    if (language.kind === "unbounded") return unresolved("The guard admits an unbounded origin language. Configure allowedOrigins to check the application's trust policy.")
+    return {
+      ok: true,
+      status: "proved",
+      proofLevel: "static-ir-proved",
+      reason: "The guard admits a nonempty finite language of modeled origins. Authorization requires a separate allowlist.",
+      dfaStates: totalStates,
+    }
+  }
   const result = findProductWitness(guardDfa, domainDfa, allowedDfa)
   if (result.empty === "inconclusive") {
-    return { ok: false, status: "inconclusive", proofLevel: "static-ir-proved", reason: result.reason, dfaStates: totalStates }
+    return { ok: false, status: "inconclusive", proofLevel: "unverified", reason: result.reason, dfaStates: totalStates }
   }
   if (result.empty) {
     return { ok: true, status: "proved", proofLevel: "static-ir-proved", dfaStates: totalStates }
   }
 
+  const canonical = (value: string) => value === "null" || (URL.canParse(value) && new URL(value).origin === value)
   let readableWitness = result.witness
   for (const cand of candidateSpoofOrigins(guard)) {
-    if (dfaAccepts(guardDfa, cand) && dfaAccepts(domainDfa, cand) && !dfaAccepts(allowedDfa, cand)) {
+    if (canonical(cand) && dfaAccepts(guardDfa, cand) && dfaAccepts(domainDfa, cand) && !dfaAccepts(allowedDfa, cand)) {
       readableWitness = cand
       break
     }
   }
+  if (!canonical(readableWitness)) return unresolved("The product yielded a noncanonical serialization. No concrete origin was confirmed.")
   return {
     ok: false,
     status: "refuted",
@@ -140,7 +157,7 @@ export const checkOutboundPostMessage = (calls: readonly OutboundPostMessageCall
     if (call.isWorker === true) continue
     const trimmed = call.targetOrigin.trim()
     if (isWorkerTransferArg(trimmed)) continue
-    if (trimmed.length === 0 && call.argCount === 1) continue
+    if (trimmed.length === 0 && call.argCount === 1 && call.isWorker !== false) continue
     if (trimmed === "*") {
       findings.push({
         code: "wildcard-target-origin",

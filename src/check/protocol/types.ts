@@ -10,6 +10,7 @@ export interface SessionStep {
   readonly to: string
   readonly direction: SessionDirection
   readonly message: string
+  /** Omitted payload types match any declared type. */
   readonly payloadType?: string
 }
 
@@ -37,6 +38,10 @@ export type ProtocolFindingCode =
   | "unreachable-branch"
   | "invalid-initial"
   | "invalid-target"
+  | "invalid-terminal"
+  | "invalid-step"
+  | "invalid-bound"
+  | "duplicate-state"
   | "queue-cap-exceeded"
   | "state-cap-exceeded"
 
@@ -47,6 +52,14 @@ export interface ProtocolFinding {
   readonly message: string
   readonly location: string
   readonly trace?: readonly string[]
+  readonly steps?: readonly ProtocolTraceStep[]
+}
+
+/** One replayable role-local transition in a protocol witness. */
+export interface ProtocolTraceStep {
+  readonly role: "A" | "B"
+  /** Zero-based index in the declared role's steps. */
+  readonly index: number
 }
 
 /** Result of verifying two asynchronous session roles. */

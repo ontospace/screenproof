@@ -1,0 +1,65 @@
+import { encodeFloat64Smt as fp, fpPredicate } from "./fp-numeric"
+import type { FpNum } from "./fp-terms"
+
+const zero = fp(0)
+const le = (x: string, y: string) => `(fp.leq ${x} ${y})`
+const finite = (x: string) => `(and (not (fp.isNaN ${x})) (not (fp.isInfinite ${x})))`
+const range = (term: string, hi: string) => `(and ${le(zero, term)} ${le(term, hi)})`
+const rule = (when: string, consequent: string) => `(assert (=> ${when} ${consequent}))`
+
+// A second, weaker transition relation for proof by over-approximation. All
+// guards are logical hypotheses in the query. SAT/unknown always require the
+// exact IEEE-754 relation before they can affect a verdict.
+export class FpEnclosures {
+  private readonly products = new Map<string, readonly [FpNum, FpNum]>()
+  readonly bounds = new Map<string, string>()
+  track(op: string, x: FpNum, y: FpNum | undefined, result: FpNum): void {
+    const a = x.text
+    const b = y?.text
+    const z = result.text
+    const clauses: string[] = []
+    if (op === "*" && y && b) {
+      this.products.set(z, [x, y])
+      for (const [lhs, rhs] of [
+        [a, b],
+        [b, a],
+      ] as const) {
+        // Multiplication is monotone on nonnegative finite factors.
+        clauses.push(rule(`(and ${finite(lhs)} ${le(zero, lhs)} ${range(rhs, fp(1))})`, range(z, lhs)))
+      }
+    } else if (op === "/" && y?.literal !== undefined && Number.isSafeInteger(y.literal) && y.literal > 0) {
+      const d = y.literal
+      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, range(z, a)))
+      const product = this.products.get(a)
+      if (product) {
+        // For integral 0 <= n <= floor(MAX_SAFE_INTEGER / d), n*d is
+        // exactly representable. For 0 <= r <= d monotonic rounding gives
+        // RN(n*r) <= n*d and therefore RN(RN(n*r)/d) <= n, including zeros.
+        const bound = fp(Number(BigInt(Number.MAX_SAFE_INTEGER) / BigInt(d)))
+        for (const [n, r] of [product, [product[1], product[0]] as const]) {
+          clauses.push(rule(`(and ${fpPredicate.IsInteger!.smt(n.text)} ${range(n.text, bound)} ${range(r.text, fp(d))})`, range(z, n.text)))
+        }
+      }
+    } else if (op === "%" && b) {
+      // The magnitude of JS truncating remainder is at most the dividend
+      // and strictly less than the positive divisor. Positive infinity as
+      // divisor returns the finite dividend. Both signed zeros satisfy <=.
+      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)} (fp.gt ${b} ${zero}))`, `(fp.lt ${z} ${b})`))
+      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)} (fp.gt ${b} ${zero}))`, range(z, a)))
+    } else if (op === "-" && b) {
+      clauses.push(rule(`(and ${finite(a)} ${range(b, a)})`, range(z, a)))
+    } else if (op === "MathFloor" || op === "MathTrunc") {
+      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, range(z, a)))
+    } else if (op === "MathRound") {
+      clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, `(and ${le(zero, z)} ${fpPredicate.IsInteger!.smt(z)})`))
+      // Any fixed, integral upper bound on the operand is preserved by rounding.
+      const product = this.products.get(a)
+      for (const factor of product ?? []) {
+        if (factor.literal !== undefined && Number.isSafeInteger(factor.literal) && factor.literal >= 0) {
+          clauses.push(rule(range(a, factor.text), range(z, factor.text)))
+        }
+      }
+    }
+    if (clauses.length) this.bounds.set(z, clauses.join("\n"))
+  }
+}
