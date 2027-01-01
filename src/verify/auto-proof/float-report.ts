@@ -1,6 +1,6 @@
 import { loopDemand } from "./float-safety-plan"
 import { projectArrayOperations } from "./float-local-arrays"
-import { checkedPair, explainWithInputs } from "./float-input-witness"
+import { checkedPair, explainWithInputs, openGuard } from "./float-input-witness"
 import { demands } from "./float-demand"
 import { availableParallelism } from "node:os"
 // Report a site once. Positive proof claims require all modeled paths to discharge the same obligation.
@@ -383,7 +383,6 @@ export const reportFloatProgram = async (
     }
     reportTermination(m, out, termResults, files, startup)
   }
-  const branches = m.opts.explainBranches ? await explainWithInputs(m, sources, files) : undefined
   const byNode = new Map<string, Obligation[]>()
   for (const offered of m.obligations)
     for (const o of demands(offered)) {
@@ -425,11 +424,7 @@ export const reportFloatProgram = async (
     for (let i = next++; i < sites.length && !m.opts.signal?.aborted; i = next++) {
       const result = emptyResults()
       const [key, paths] = sites[i]!
-      const pair = paths.length && branches ? checkedPair(paths, branches.get(paths[0]!.node)) : undefined
-      if (pair) {
-        result.proved.push(pair)
-        result.coveredRuleIds.add("ts/unreachable-or-assertion-fail")
-      } else if (paths.length) await reportObligations(m, result, paths, files, replay)
+      if (paths.length) await reportObligations(m, result, paths, files, replay)
       const alternate = byKey.get(key)
       if (alternate && !result.proved.length && !result.findings.some((f) => f.severity === "error")) {
         const projection = emptyResults()
@@ -443,6 +438,26 @@ export const reportFloatProgram = async (
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, availableParallelism(), sites.length) }, solveSites))
+  // Replay only when a reachability diagnostic remains open or the
+  // caller asked to inspect the branch. Other properties keep their
+  // independent results, including gaps at the very same source line.
+  const open = new Map<TsNode, number>()
+  for (const [i, result] of completed.entries()) {
+    if (!result || result.findings.length !== 1 || result.findings[0]?.severity !== "inconclusive" || result.proved.length) continue
+    const paths = sites[i]![1]
+    if (openGuard(paths)) open.set(paths[0]!.node, i)
+  }
+  const evidence = m.opts.explainBranches || open.size ? await explainWithInputs(m, sources, files, m.opts.explainBranches ? undefined : new Set(open.keys())) : undefined
+  if (evidence)
+    for (const [node, i] of open) {
+      const claim = checkedPair(sites[i]![1], evidence.get(node))
+      if (claim) {
+        const result = emptyResults()
+        result.proved.push(claim)
+        result.coveredRuleIds.add("ts/unreachable-or-assertion-fail")
+        completed[i] = result
+      }
+    }
   for (const result of completed) {
     if (!result) continue
     out.findings.push(...result.findings)
@@ -465,5 +480,5 @@ export const reportFloatProgram = async (
       reason: "Auto-proof was cancelled before all obligations ran.",
       mitigation: "Run the analysis again without cancellation.",
     })
-  return branches ? { ...out, branches: [...branches.values()].flat() } : out
+  return m.opts.explainBranches && evidence ? { ...out, branches: [...evidence.values()].flat() } : out
 }

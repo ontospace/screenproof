@@ -91,10 +91,67 @@ export function evaluate(t:string){
     }),
   ])
   expect(result.findings).toEqual([expect.objectContaining({ code, location: path + ":5", column: 26, severity: "inconclusive" })])
+  const ordinary = await runAutoProofs([{ path, code: source }], { enabledRuleIds: new Set([code]) })
+  expect(ordinary.branches).toBeUndefined()
+  expect(ordinary.proved).toEqual(result.proved)
+  expect(ordinary.findings).toEqual(result.findings)
   expect(result.branches?.map((item) => [item.column, item.arm, item.status])).toEqual([
     [5, "then", "reachable"],
     [5, "else", "reachable"],
     [26, "then", "inconclusive"],
     [26, "else", "inconclusive"],
   ])
+}, 15000)
+
+for (const count of [6, 8])
+  test(`a numeric entry crosses a loop cutoff at ${count}`, async () => {
+    const source = `export function count(n:number){
+  if(n<${count})return "short"
+  let i=0
+  while(i<n&&i<10)i++
+  if(i===${count})return true
+  return false
+}`
+    const result = await inspect(source, 5)
+    const native = compile(source, "count") as unknown as (n: number) => unknown
+    expect(result.branches?.find((b) => b.arm === "then")).toMatchObject({
+      status: "reachable",
+      level: "static-ir-proved",
+      location: path + ":5",
+      witness: ["count(" + count + ")"],
+    })
+    // NaN passes the first comparison and never enters the loop.
+    // Keep this solver witness even when another concrete input works.
+    expect(result.branches?.find((b) => b.arm === "else")).toMatchObject({ status: "reachable", level: "smt-proved", location: path + ":5", witness: ["n = NaN"] })
+    expect(native(count)).toBe(true)
+    expect(native(count + 1)).toBe(false)
+    expect(native(Number.NaN)).toBe(false)
+    const ordered = source.replace(`n<${count}`, `!(n>=${count})`)
+    const changed = await inspect(ordered, 5)
+    expect(changed.branches?.find((b) => b.arm === "else")).toMatchObject({ status: "reachable", level: "static-ir-proved", witness: ["count(" + (count + 1) + ")"] })
+    expect((compile(ordered, "count") as unknown as (n: number) => unknown)(Number.NaN)).toBe("short")
+  }, 15000)
+
+test("a required byte-array field can exhaust a run without changing a previous element", async () => {
+  const source = `type Packet={bytes:Uint8Array}
+export function parse(packet:Packet){
+ const bytes=packet.bytes
+ if(bytes.length<6||bytes[0]!==8)return undefined
+ let i=1
+ while(i<bytes.length&&bytes[i]===7)i++
+ if(i===bytes.length)return true
+ return false
+}`
+  const result = await inspect(source, 7)
+  const native = compile(source, "parse") as unknown as (p: { bytes: Uint8Array }) => unknown
+  expect(result.branches?.find((b) => b.arm === "then")).toMatchObject({
+    status: "reachable",
+    location: path + ":7",
+    witness: expect.arrayContaining(["parse with packet.bytes = new Uint8Array([8,7,7,7,7,7])"]),
+  })
+  expect(result.branches?.find((b) => b.arm === "else")).toMatchObject({ status: "reachable", level: "smt-proved", location: path + ":7" })
+  const bytes = new Uint8Array([8, 7, 7, 7, 7, 7])
+  expect(native({ bytes })).toBe(true)
+  bytes[5] = 6
+  expect(native({ bytes })).toBe(false)
 }, 15000)

@@ -50,10 +50,10 @@ const checkArm = async (m: FloatModel, site: Site, paths: readonly Obligation[],
   return { ...base, status: "unreachable", level: digests.size ? "smt-proved" : "static-ir-proved", queryDigests: [...digests] }
 }
 
-export const auditBranchSites = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>) => {
+export const auditBranchSites = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>, open?: ReadonlySet<TsNode>) => {
   const evidence = new Map<TsNode, BranchEvidence[]>()
   const requested = m.opts.explainBranches
-  if (!requested) return evidence
+  if (!requested && !open?.size) return evidence
   const sites = new Map<TsNode, { site: Site; paths: Obligation[] }>()
   for (const o of m.obligations) {
     if (!o.branchGuard) continue
@@ -62,7 +62,7 @@ export const auditBranchSites = async (m: FloatModel, files: ReadonlyMap<TsSourc
     if (!file) continue
     const pos = sf.getLineAndCharacterOfPosition(o.node.getStart(sf))
     const location = file + ":" + (pos.line + 1)
-    if (requested !== true && !requested.has(location)) continue
+    if (requested !== true && !requested?.has(location) && !open?.has(o.node)) continue
     const group = sites.get(o.node) ?? { site: { location, column: pos.character + 1, condition: o.node.getText(sf) }, paths: [] }
     group.paths.push(o)
     sites.set(o.node, group)
