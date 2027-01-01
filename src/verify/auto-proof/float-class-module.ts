@@ -1,4 +1,4 @@
-import { ClassHistory } from "./float-class-history"
+import { ClassHistory, replayableExit } from "./float-class-history"
 import { opaqueEffects } from "./float-effects"
 import { markClassMissing } from "./float-class-entries"
 import { cloneFlow, symbolCell, value, type FloatModel, type FlowState } from "./float-model"
@@ -63,7 +63,7 @@ export const classModuleHistory = (host: StatementHost, module: FlowState, proje
   const replay: FlowState[] = []
   entries(cloneFlow(module), history, (exit) => {
     transfer(module, exit)
-    if (replay.length < 4 && exit.concrete && !exit.gaps.size && history.differs(module, exit)) replay.push(exit)
+    if (replay.length < 4 && replayableExit(module, exit) && history.differs(module, exit)) replay.push(exit)
   })
   const discarded = () => m.opts.signal?.aborted || (m.exhausted && !m.compactPaths)
   for (const state of replay) {

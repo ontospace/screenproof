@@ -8,6 +8,10 @@ import type { JsPropertyKey } from "./float-symbols"
 type Sort = "number" | "bool" | "unknown"
 type Slot = { readonly sort: Sort; readonly literals?: readonly Value[]; readonly nonzero?: boolean }
 type Ref = Extract<Value, { kind: "ref" }>
+// An unknown call can throw or diverge before the advertised write.
+// Offer that transfer to the invariant, but only an effect-complete
+// execution can witness the prefix of a later public call.
+export const replayableExit = (start: FlowState, exit: FlowState) => exit.concrete && !exit.gaps.size && start.effects === exit.effects
 const scalar = (v?: Value): Sort => (v && (v.kind === "number" || v.kind === "bool") && constOf(nullish(v)) === false ? v.kind : "unknown")
 const constant = (v: Value) => (v.kind === "number" || v.kind === "bool" ? constOf(v.scalar) : undefined)
 const promote = (a: Slot, b: Slot): Slot => {

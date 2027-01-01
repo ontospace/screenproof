@@ -86,3 +86,54 @@ function resume(){held.value=0}`
     }
   }
 })
+
+for (const field of [false, true]) {
+  test(`a later call needs a completed path to the ${field ? "private field" : "module binding"} write`, async () => {
+    const slot = field ? "this.#rate" : "rate"
+    const body = (prelude: string) => `${prelude}
+${field ? "" : "export let rate=2;"}export class Dial {
+  ${field ? "#rate=2" : ""}
+  reset() { before(); ${slot}=0 }
+  price() { return 1 / ${slot} }
+}`
+    const expected = field ? path + ":5" : path + ":2"
+    for (const [outcome, prelude] of [
+      ["returns", "function before(){}"],
+      ["throws", "function before(){ throw new Error('stopped') }"],
+      ["opaque", "declare function before():void"],
+    ] as const) {
+      const source = body(prelude)
+      const result = field ? await runAutoProofs([{ path, code: source }], { enabledRuleIds: new Set(["ts/div-by-zero"]) }) : await analyze(source, "rate")
+      if (outcome === "opaque") {
+        expect(result.findings).toEqual([
+          expect.objectContaining({ location: expected, code: "ts/div-by-zero", severity: "inconclusive", message: expect.stringContaining("without a reachable replay") }),
+        ])
+        expect(result.proved).toEqual([])
+        continue
+      }
+      const js = new Bun.Transpiler({ loader: "ts" }).transformSync(source)
+      const { Dial } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`)
+      const dial = new Dial()
+      expect(dial.price()).toBe(0.5)
+      if (outcome === "returns") {
+        dial.reset()
+        expect(dial.price()).toBe(Infinity)
+        expect(result.findings).toEqual([
+          expect.objectContaining({
+            location: expected,
+            code: "ts/div-by-zero",
+            severity: "error",
+            level: "static-ir-proved",
+            counterexample: expect.stringContaining("caller previously called reset"),
+          }),
+        ])
+        expect(result.proved).toEqual([])
+      } else {
+        expect(() => dial.reset()).toThrow("stopped")
+        expect(dial.price()).toBe(0.5)
+        expect(result.findings).toEqual([])
+        expect(result.proved).toEqual([expect.objectContaining({ subject: expected, ruleId: "ts/div-by-zero", level: "static-ir-proved" })])
+      }
+    }
+  })
+}
