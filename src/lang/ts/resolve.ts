@@ -1,5 +1,6 @@
 // Module resolution and tsconfig reading over a caller-supplied reader. A second tsrs server asks for each file
 // through callbacks. Every host has its own path prefix, and the callbacks use it to find the right reader.
+import { posix } from "node:path"
 import type { API, ModuleResolver, RawCompilerOptions, ResolveModuleNameResult } from "tsrs/async"
 import { holdHostWhilePending } from "./client"
 
@@ -65,12 +66,20 @@ export const parseJsonc = async (path: string, text: string): Promise<{ readonly
   return { config, error: error?.text }
 }
 
+/** tsrs keeps `baseUrl` but does not resolve with it. State the same lookups as `paths` from an absolute base. */
+const withoutBaseUrl = ({ baseUrl, ...options }: RawCompilerOptions): RawCompilerOptions => {
+  if (baseUrl === undefined) return options
+  const fromBase = (target: string): string => posix.resolve(baseUrl, target)
+  const paths = Object.fromEntries(Object.entries(options.paths ?? {}).map(([key, targets]) => [key, targets.map(fromBase)]))
+  return { ...options, paths: { ...paths, "*": [...(paths["*"] ?? []), fromBase("*")] } }
+}
+
 export const createModuleHost = (read: Read): ModuleHost => {
   const prefix = `${ROOT}/${nextHost}`
   readers.set(nextHost++, read)
   const resolvers = new Map<RawCompilerOptions, Promise<ModuleResolver>>()
   return {
-    readConfig: async (path) => (await (await running()).parseConfigFile(prefix + path)).options as RawCompilerOptions,
+    readConfig: async (path) => withoutBaseUrl((await (await running()).parseConfigFile(prefix + path)).options as RawCompilerOptions),
     resolve: async (specifier, fromDirectory, options) => {
       const api = await running()
       let resolver = resolvers.get(options)

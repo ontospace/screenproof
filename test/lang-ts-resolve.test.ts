@@ -26,6 +26,29 @@ test("resolves relative imports, inherited paths and package exports through the
   await host.dispose()
 })
 
+test("baseUrl anchors paths and bare imports, also through extends", async () => {
+  const host = createModuleHost(
+    reader({
+      "/w/tsconfig.json": '{ "compilerOptions": { "baseUrl": "./src", "paths": { "@/*": ["*"], "~x": ["./x.ts"] } }, "files": ["a.ts"] }',
+      "/w/p/tsconfig.json": '{ "extends": "../tsconfig.json", "files": ["a.ts"] }',
+      "/w/src/utils/y.ts": "",
+      "/w/src/x.ts": "",
+      "/w/node_modules/react/package.json": '{ "name": "react", "types": "i.d.ts" }',
+      "/w/node_modules/react/i.d.ts": "",
+    })
+  )
+  for (const directory of ["/w", "/w/p"]) {
+    const options = { ...(await host.readConfig(`${directory}/tsconfig.json`)), ...bundler }
+    const resolve = async (specifier: string) => (await host.resolve(specifier, directory, options))?.resolvedFileName
+    expect(await resolve("@/utils/y")).toBe("/w/src/utils/y.ts")
+    expect(await resolve("~x")).toBe("/w/src/x.ts")
+    expect(await resolve("utils/y")).toBe("/w/src/utils/y.ts")
+    expect(await resolve("react")).toBe("/w/node_modules/react/i.d.ts")
+    expect(await resolve("utils/none")).toBeUndefined()
+  }
+  await host.dispose()
+})
+
 test("two hosts with the same path read their own files", async () => {
   const first = createModuleHost(reader({ "/w/b.ts": "" }))
   const second = createModuleHost(reader({ "/w/b.tsx": "" }))
