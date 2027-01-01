@@ -134,16 +134,8 @@
   "devDependencies": {
     "@types/bun": "^1.4.4",
     "@types/node": "^22.0.0",
-    "lint-staged": "^17.6.0",
     "oxfmt": "0.83.0",
     "oxlint": "1.98.0"
-  },
-  "lint-staged": {
-    "*.{json,jsonc,yml,yaml,toml,html}": "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",
-    "*.{ts,tsx,mts,cts}": [
-      "bun run --bun oxfmt --write --no-error-on-unmatched-pattern",
-      "bun scripts/check-file-size.ts"
-    ]
   },
   "scripts": {
     "prepare": "if [ -f scripts/install-hooks.ts ] && git rev-parse --git-dir >/dev/null 2>&1; then bun scripts/install-hooks.ts; fi",

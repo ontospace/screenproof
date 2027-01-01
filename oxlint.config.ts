@@ -1,4 +1,4 @@
-// lemmascript-exempt(build-script): Root oxlint configuration for @ontoapp/screenproof.
+// Shared by the project lint command and the hk pre-commit hook.
 import { defineConfig } from "oxlint"
 
 export default defineConfig({
