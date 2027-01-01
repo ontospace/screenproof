@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url"
 import type { BayleafMemberOutcome, BayleafRunOptions, BayleafRunResult } from "./bayleaf"
 import type { SmtRunOptions } from "./smt"
 import { filterMembersByPrefixes, solverSelection } from "./bayleaf-selection"
+import { runNativeTask } from "./native-task"
 import { DEFAULT_SOLVER_TIMEOUT_MS } from "./timeouts"
 
 interface NodeBayleafMember {
@@ -160,47 +161,6 @@ export const probeBayleafNodeStatus = async (): Promise<{ readonly available: bo
   }
 }
 
-const raceWithAbortAndTimeout = <T>(
-  work: Promise<T>,
-  timeoutMs: number,
-  signal: AbortSignal | undefined
-): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly aborted: boolean }> => {
-  if (signal?.aborted) return Promise.resolve({ ok: false, aborted: true })
-  return new Promise((resolvePromise, rejectPromise) => {
-    let settled = false
-    const onAbort = (): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolvePromise({ ok: false, aborted: true })
-    }
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      signal?.removeEventListener("abort", onAbort)
-      resolvePromise({ ok: false, aborted: false })
-    }, timeoutMs)
-    timer.unref?.()
-    signal?.addEventListener("abort", onAbort, { once: true })
-    work.then(
-      (value) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        signal?.removeEventListener("abort", onAbort)
-        resolvePromise({ ok: true, value })
-      },
-      (err: unknown) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        signal?.removeEventListener("abort", onAbort)
-        rejectPromise(err)
-      }
-    )
-  })
-}
-
 // Only the package can initialize a cold N-API addon. Share one bootstrap across
 // competing proof requests so they do not download and unpack the same archive.
 // This is a health check only. It never mints receipts or enters a VC cache.
@@ -226,7 +186,8 @@ export const prepareBayleafNode = async (signal?: AbortSignal): Promise<boolean>
       })
   }
   if (!signal) return bootstrap
-  const raced = await raceWithAbortAndTimeout(bootstrap, 35000, signal)
+  const work = bootstrap
+  const raced = await runNativeTask(() => work, 35000, signal)
   return raced.ok && raced.value
 }
 
@@ -238,7 +199,7 @@ export const supportsBayleafNodeArithmetic = async (signal?: AbortSignal): Promi
   if (signal?.aborted) return false
   const mod = await loadBayleafNode()
   if (!mod) return false
-  arithmeticCapability ??= raceWithAbortAndTimeout(mod.verifyDafny("lemma SpSolverOption() ensures true {}", { arithmeticSolver: "invalid", timeoutSecs: 2 }), 2500, undefined)
+  arithmeticCapability ??= runNativeTask(() => mod.verifyDafny("lemma SpSolverOption() ensures true {}", { arithmeticSolver: "invalid", timeoutSecs: 2 }), 2500, undefined)
     .then((probe) => probe.ok && probe.value.status === "Error" && !!probe.value.reason?.includes("arithmeticSolver"))
     .catch(() => false)
   return arithmeticCapability
@@ -251,7 +212,7 @@ export const supportsBayleafNodeUtf16 = async (signal?: AbortSignal): Promise<bo
   if (signal?.aborted) return false
   const mod = await loadBayleafNode()
   if (mod === undefined) return false
-  utf16Capability ??= raceWithAbortAndTimeout(mod.verifyDafny('lemma SpUtf16Mode() ensures |"😀"| == 2 {}', { unicodeChar: false, timeoutSecs: 2 }), 2500, undefined)
+  utf16Capability ??= runNativeTask(() => mod.verifyDafny('lemma SpUtf16Mode() ensures |"😀"| == 2 {}', { unicodeChar: false, timeoutSecs: 2 }), 2500, undefined)
     .then((probe) => probe.ok && probe.value.status === "Correct" && probe.value.members.some((m) => m.outcome === "Correct"))
     .catch(() => false)
   return utf16Capability
@@ -305,7 +266,7 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
   }
   let pass1: NodeVerifyDafnyResult
   try {
-    const raced = await raceWithAbortAndTimeout(mod.verifyDafny(dfySource, { timeoutSecs, seed, ...flags, extractCounterexample: false }), timeoutMs + 500, opts.signal)
+    const raced = await runNativeTask((signal) => mod.verifyDafny(dfySource, { timeoutSecs, seed, ...flags, extractCounterexample: false, signal }), timeoutMs + 500, opts.signal)
     if (!raced.ok) {
       return {
         status: "timeout",
@@ -333,8 +294,8 @@ export const runNodeBayleaf = async (dfySource: string, opts: BayleafRunOptions)
       const ceTimeoutMs = Math.min(10_000, Math.max(1_000, remainingMs))
       const ceTimeoutSecs = Math.max(1, Math.ceil(ceTimeoutMs / 1000))
       try {
-        const ceRaced = await raceWithAbortAndTimeout(
-          mod.verifyDafny(dfySource, { timeoutSecs: ceTimeoutSecs, seed, ...flags, extractCounterexample: true }),
+        const ceRaced = await runNativeTask(
+          (signal) => mod.verifyDafny(dfySource, { timeoutSecs: ceTimeoutSecs, seed, ...flags, extractCounterexample: true, signal }),
           ceTimeoutMs + 500,
           opts.signal
         )
@@ -384,7 +345,7 @@ export const runNodeSmt2 = async (smt2: string, opts: SmtRunOptions): Promise<No
   const rlimit = opts.rlimit !== undefined && opts.rlimit > 0 ? Math.floor(opts.rlimit) : 0
   const callOpts: Record<string, unknown> = { timeoutMs, seed, ...(rlimit > 0 ? { rlimit } : {}) }
   try {
-    const raced = await raceWithAbortAndTimeout(mod.solveSmt2(smt2, callOpts), timeoutMs + 500, opts.signal)
+    const raced = await runNativeTask((signal) => mod.solveSmt2(smt2, { ...callOpts, signal }), timeoutMs, opts.signal)
     if (!raced.ok) {
       return {
         status: "timeout",
@@ -400,7 +361,7 @@ export const runNodeSmt2 = async (smt2: string, opts: SmtRunOptions): Promise<No
       return { status: "sat", ...(model ? { model } : {}), solverVersionTag }
     }
     if (res.status === "unknown") {
-      const isTimeout = Boolean(res.reason && /timeout|canceled|rlimit/i.test(res.reason))
+      const isTimeout = Boolean(res.reason && /timeout|cancelled|canceled|rlimit/i.test(res.reason))
       return {
         status: isTimeout ? "timeout" : "unknown",
         reason: (res.reason?.trim() || (isTimeout ? `z3 exceeded timeout of ${timeoutMs}ms` : "z3 returned unknown")).slice(0, 400),
