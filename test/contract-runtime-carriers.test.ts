@@ -65,3 +65,22 @@ it("propagates native collection edits through a copied record and a recursive s
   expect(bad.status, bad.reason).toBe("sat")
   expect(bad.counterexamples.some((c) => c.functionName === "add" && c.replayed)).toBeTrue()
 }, 45000)
+
+it("checks numeric map keys over declared element domains and replays the actual key", async () => {
+  const code = String.raw`
+ type Role = "source" | "target"
+ interface Cursor { roles:Map<number, Role>; position:number }
+ export function mark(state:Cursor, key:number, role:Role):Cursor {
+   //@ ensures Object.is(\result.position, state.position)
+   //@ ensures \result.roles.get(key) === role
+   const copy:Cursor = {...state}
+   copy.roles.set(key,role)
+   return copy
+ }`
+  const good = await verify(code)
+  expect(good.status, good.reason).toBe("verified")
+  expect(good.verifiedFunctions).toEqual(["mark"])
+  const bad = await verify(code.replace("copy.roles.set(key,role)", 'copy.roles.set(key, "target")'))
+  expect(bad.status, bad.reason).toBe("sat")
+  expect(bad.counterexamples.some((c) => c.functionName === "mark" && c.replayed && c.confirmedObligation)).toBeTrue()
+}, 45000)
