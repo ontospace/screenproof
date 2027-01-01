@@ -2,6 +2,7 @@
 import type * as ast from "tsrs/ast"
 import type { API, CreateProgramOptions, Diagnostic, Program as RemoteProgram, RawCompilerOptions, Snapshot } from "tsrs/async"
 import { TypeChecker } from "./checker"
+import { closeResolver } from "./resolve"
 
 export type CompilerOptions = RawCompilerOptions
 export type { Diagnostic }
@@ -21,8 +22,10 @@ export interface ImportEdge {
 export interface CompilerProgram {
   readonly checker: TypeChecker
   readonly getSourceFile: (path: string) => ast.SourceFile | undefined
-  readonly syntaxErrors: readonly Diagnostic[]
+  readonly getSourceFiles: () => readonly ast.SourceFile[]
+  readonly getSyntacticDiagnostics: (file?: ast.SourceFile) => readonly Diagnostic[]
   readonly getSemanticDiagnostics: () => Promise<readonly Diagnostic[]>
+  /** Release the server state now. A program that is not disposed is released after its checker is collected. */
   readonly dispose: () => Promise<void>
 }
 
@@ -38,7 +41,8 @@ interface ClientInternals {
 }
 
 /** The server must not keep an idle host alive, and the host must not exit while a request is pending. */
-const holdHostWhilePending = (client: ClientInternals): void => {
+export const holdHostWhilePending = (api: API): void => {
+  const { client } = api as unknown as { readonly client: ClientInternals }
   let pending = 0
   const each = (act: "ref" | "unref"): void => {
     const child = client.process
@@ -67,7 +71,7 @@ let loaded: Promise<Loaded> | undefined
 const load = async (): Promise<Loaded> => {
   const [{ API }, { createFileSystem }] = await Promise.all([import("tsrs/async"), import("tsrs/fs")])
   const api = new API({ cwd: "/" })
-  holdHostWhilePending((api as unknown as { readonly client: ClientInternals }).client)
+  holdHostWhilePending(api)
   return { api, createFileSystem }
 }
 
@@ -83,7 +87,7 @@ export const compilerApi = (): Promise<Loaded> => {
 export const closeCompiler = async (): Promise<void> => {
   const current = loaded
   loaded = undefined
-  if (current !== undefined) await (await current).api.close()
+  await Promise.all([current?.then(({ api }) => api.close()), closeResolver()])
 }
 
 const errorsByFile = new WeakMap<ast.SourceFile, readonly Diagnostic[]>()
@@ -136,6 +140,14 @@ export const parseSources = async (sources: readonly SourceInput[]): Promise<Rea
   return opened.files
 }
 
+/** Parse one file. The extension of `path` selects the language. */
+export const parseSource = async (path: string, code: string): Promise<ast.SourceFile> => (await parseSources([{ path, code }])).get(path)!
+
+// Callers share cached programs, so no caller can know when the last one is finished.
+const abandoned = new FinalizationRegistry<Snapshot>((snapshot) => {
+  if (loaded !== undefined && !snapshot.isDisposed()) snapshot.dispose().catch(() => undefined)
+})
+
 /** Create a type-checked program from in-memory files. `edges` replaces resolution when it is present. */
 export const createProgram = async (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
   const { api } = await compilerApi()
@@ -151,10 +163,13 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
   try {
     const opened = await open(sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
     const project = opened.program.getProject()
+    const checker = new TypeChecker(project.checker, project, opened.files)
+    abandoned.register(checker, opened.snapshot)
     return {
-      checker: new TypeChecker(project.checker, project, opened.files),
+      checker,
       getSourceFile: (path) => opened.files.get(path),
-      syntaxErrors: opened.errors,
+      getSourceFiles: () => [...opened.files.values()],
+      getSyntacticDiagnostics: (file) => (file === undefined ? opened.errors : syntaxErrorsOf(file)),
       getSemanticDiagnostics: () => opened.program.getSemanticDiagnostics(),
       dispose: () => opened.snapshot.dispose(),
     }

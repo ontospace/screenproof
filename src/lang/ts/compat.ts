@@ -1,5 +1,6 @@
 // Names that the verifiers use and tsrs spells differently. Everything here is pure syntax.
 import * as ast from "tsrs/ast"
+import type {} from "./augment"
 import { ElementFlags, IndexKind, JsxEmit, ModuleKind, ModuleResolutionKind, SignatureKind, SymbolFlags, TypeFlags } from "tsrs/async"
 
 export { ElementFlags, IndexKind, JsxEmit, ModuleKind, ModuleResolutionKind, SignatureKind, SymbolFlags, TypeFlags }
