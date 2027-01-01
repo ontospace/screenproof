@@ -65,7 +65,7 @@ export const unsupportedStatement = (stmt: TsStatement, ctx: ExprLowerCtx, reaso
 }
 
 export const lowerTransfer = (
-  stmt: import("typescript").BreakStatement | import("typescript").ContinueStatement,
+  stmt: import("../../lang/ts").BreakStatement | import("../../lang/ts").ContinueStatement,
   ctx: ExprLowerCtx,
   scope: FlowScope,
   fresh: (prefix: string) => string

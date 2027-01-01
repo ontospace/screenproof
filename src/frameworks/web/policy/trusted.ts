@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { Native, RecordValue, asPrimitive, type Value } from "../nav/values"
 import { isCallable, type VM } from "../nav/vm"
@@ -47,7 +47,7 @@ export class TrustedTypes {
     return value instanceof TrustedValue && value.kind === kind
   }
 
-  apply(input: Value, expected: TrustedKind, name: string, node: Node, compiles = false): string {
+  async apply(input: Value, expected: TrustedKind, name: string, node: Node, compiles = false): Promise<string> {
     const container = this.container
     if (container === undefined || this.supports === undefined) {
       this.sink.issue(TRUSTED, node, "Declare the effective CSP policies and whether this browser implements Trusted Types.")
@@ -61,7 +61,7 @@ export class TrustedTypes {
     if (this.supports && supplied !== expected && policies.some((policy) => policy.script)) {
       if (!this.defaultKnown && this.defaultPolicy === undefined) throw new Boundary("The default Trusted Types policy has not been declared or lowered.", node)
       const callback = Object.keys(methods).find((key) => methods[key] === expected)!
-      if (this.defaultPolicy !== undefined) converted = this.convert(this.defaultPolicy, callback, [toText(input, node), typeNames[expected], name], node)
+      if (this.defaultPolicy !== undefined) converted = await this.convert(this.defaultPolicy, callback, [toText(input, node), typeNames[expected], name], node)
     }
     const csp = containerTerm(container)
     const typed = supplied === expected || converted?.kind === expected
@@ -124,10 +124,10 @@ export class TrustedTypes {
     if (policies.some((policy) => policy.enforce && policy.denyEval && !(required && policy.trustedEval))) throw webError("EvalError")
   }
 
-  private convert(policy: PolicyValue, method: string, args: readonly Value[], node: Node): TrustedValue | undefined {
+  private async convert(policy: PolicyValue, method: string, args: readonly Value[], node: Node): Promise<TrustedValue | undefined> {
     const callback = policy.callbacks.get(method)
     if (callback === undefined) return undefined
-    const result = this.vm().invoke(callback, args, node, policy)
+    const result = await this.vm().invoke(callback, args, node, policy)
     if (result === undefined || result === null) return undefined
     return new TrustedValue(methods[method]!, toText(result, node), policy.name)
   }
@@ -179,7 +179,7 @@ export class TrustedTypes {
       }
       if (key === "createPolicy")
         return {
-          value: new Native("trustedTypes.createPolicy", ([name, callbacks], node, self) => {
+          value: new Native("trustedTypes.createPolicy", async ([name, callbacks], node, self) => {
             if (self !== target) throw webError("TypeError")
             return this.create(name, callbacks, node)
           }),
@@ -187,7 +187,7 @@ export class TrustedTypes {
       const kind = key === "isHTML" ? "Html" : key === "isScript" ? "Script" : key === "isScriptURL" ? "ScriptUrl" : undefined
       if (kind)
         return {
-          value: new Native(`trustedTypes.${key}`, ([value], _node, self) => {
+          value: new Native(`trustedTypes.${key}`, async ([value], _node, self) => {
             if (self !== target) throw webError("TypeError")
             return this.acceptsKind(kind, value)
           }),
@@ -197,9 +197,9 @@ export class TrustedTypes {
       if (key === "name") return { value: target.name }
       if (Object.hasOwn(methods, key))
         return {
-          value: new Native(`TrustedTypePolicy.${key}`, (args, node, self) => {
+          value: new Native(`TrustedTypePolicy.${key}`, async (args, node, self) => {
             if (self !== target) throw webError("TypeError")
-            const result = this.convert(target, key, [toText(args[0], node), ...args.slice(1)], node)
+            const result = await this.convert(target, key, [toText(args[0], node), ...args.slice(1)], node)
             if (!result) throw webError("TypeError")
             return result
           }),
@@ -207,7 +207,7 @@ export class TrustedTypes {
     }
     if (target instanceof TrustedValue && (key === "toString" || key === "toJSON"))
       return {
-        value: new Native(`${target.type}.${key}`, (_args, _node, self) => {
+        value: new Native(`${target.type}.${key}`, async (_args, _node, self) => {
           if (self !== target) throw webError("TypeError")
           return target.text
         }),

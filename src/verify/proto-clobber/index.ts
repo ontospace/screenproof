@@ -2,4 +2,4 @@
 import { runZ3Smt2 } from "../smt"
 import { verifyPortableObjectFlow } from "./portable"
 export type { ProtoClobberSourceInput, ProtoClobberOptions, ProtoClobberFinding, ProtoClobberReport } from "./portable"
-export const verifyProtoClobber: typeof verifyPortableObjectFlow = (sources, options = {}) => verifyPortableObjectFlow(sources, { solve: runZ3Smt2, ...options })
+export const verifyProtoClobber: typeof verifyPortableObjectFlow = async (sources, options = {}) => verifyPortableObjectFlow(sources, { solve: runZ3Smt2, ...options })

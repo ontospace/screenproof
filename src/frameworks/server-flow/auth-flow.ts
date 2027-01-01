@@ -1,5 +1,5 @@
 // Authenticate actual writes by executing the declared policy through source control flow.
-import type ts from "typescript"
+import type * as ts from "../../lang/ts"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { callIdentityContract, absenceFor, declaredNonIdentity, persistentRead, writeContract } from "./auth-policy"
 import { describePath, emitServerFlowMethod } from "./evidence"
@@ -14,12 +14,12 @@ const candidateName = (prog: DataflowProgram, node: ts.Node): string | undefined
   return ts.isPropertyAccessExpression(node) ? node.name.text : undefined
 }
 
-export const declaredMemberIdentity = (prog: DataflowProgram, node: ts.Node, value: Value): Value | undefined => {
+export const declaredMemberIdentity = async (prog: DataflowProgram, node: ts.Node, value: Value): Promise<Value | undefined> => {
   const { ts } = prog
   if (value.kind !== "input" || !ts.isPropertyAccessExpression(node)) return undefined
-  const decl = declarationOf(prog, node.name)
+  const decl = await declarationOf(prog, node.name)
   if (hasContractTag(prog, decl, "screenproof-identity")) {
-    return { ...value, identity: absenceFor(prog, prog.checker.getTypeAtLocation(node)) }
+    return { ...value, identity: absenceFor(prog, await prog.checker.getTypeAtLocation(node)) }
   }
   const name = candidateName(prog, node)
   return name === "user" || name === "session" || name === "auth" ? { ...value, unknownIdentity: node.getText() } : undefined
@@ -29,22 +29,22 @@ const issueEvent = (node: ts.Node, label: string): FlowEvent => ({ kind: "identi
 
 export const authSourceSpec = (prog: DataflowProgram, config: ReadonlySet<string>): ServerFlowSpec => ({
   unknownIdentity: true,
-  call: ({ node, awaited }, state) => {
+  call: async ({ node, awaited }, state) => {
     if (!prog.ts.isCallExpression(node)) return undefined
-    const write = writeContract(prog, node.expression)
+    const write = await writeContract(prog, node.expression)
     if (write !== undefined) {
       const kind = write === "write" ? "persistent-write" : "unresolved-write"
-      return undefinedWriteResult(prog, event(state, kind, node, node.expression.getText()), node, awaited)
+      return await undefinedWriteResult(prog, event(state, kind, node, node.expression.getText()), node, awaited)
     }
-    if (persistentRead(prog, node.expression) || declaredNonIdentity(prog, node.expression)) return undefinedWriteResult(prog, state, node, awaited)
-    const contract = callIdentityContract(prog, node, config)
+    if ((await persistentRead(prog, node.expression)) || (await declaredNonIdentity(prog, node.expression))) return await undefinedWriteResult(prog, state, node, awaited)
+    const contract = await callIdentityContract(prog, node, config)
     if (contract === undefined) return undefined
-    const t = prog.checker.getTypeAtLocation(node)
-    const isAsync = prog.isPromiseType(t) || (t.flags & (prog.ts.TypeFlags.Any | prog.ts.TypeFlags.Unknown)) !== 0
+    const t = await prog.checker.getTypeAtLocation(node)
+    const isAsync = (await prog.isPromiseType(t)) || (t.flags & (prog.ts.TypeFlags.Any | prog.ts.TypeFlags.Unknown)) !== 0
     const source = node.expression.getText()
     const observed = freshInput(node, state, source)
     const value = { ...observed, identity: contract.absent, ...(contract.boolean ? { identityBoolean: true as const } : {}) }
-    const awaitedType = prog.checker.getAwaitedType(t) ?? t
+    const awaitedType = (await prog.checker.getAwaitedType(t)) ?? t
     const returnsVoid = (awaitedType.flags & (prog.ts.TypeFlags.Void | prog.ts.TypeFlags.Undefined)) !== 0
     const output = returnsVoid ? UNDEFINED : observed
     if (contract.kind === "nullable") {
@@ -64,10 +64,10 @@ export const authSourceSpec = (prog: DataflowProgram, config: ReadonlySet<string
   },
 })
 
-const undefinedWriteResult = (prog: DataflowProgram, state: FlowState, node: ts.CallExpression, awaited: boolean) => {
+const undefinedWriteResult = async (prog: DataflowProgram, state: FlowState, node: ts.CallExpression, awaited: boolean) => {
   const result = freshInput(node, state, `${node.expression.getText()} result`)
   const choice = freshInput(node, state, `${node.expression.getText()} completes`, true)
-  const promise = awaited || prog.isPromiseType(node)
+  const promise = awaited || (await prog.isPromiseType(node))
   return truth(choice, state, node).map((tested) => {
     if (isTrue(tested.value)) return asEval(tested.state, promise ? { kind: "promise", value: result, rejected: false } : result)
     const error = { kind: "exception" as const, id: `${siteOf(node)}@${state.steps}` }
@@ -77,23 +77,23 @@ const undefinedWriteResult = (prog: DataflowProgram, state: FlowState, node: ts.
 
 export const combineServerSpecs = (...specs: readonly ServerFlowSpec[]): ServerFlowSpec => ({
   unknownIdentity: specs.some((spec) => spec.unknownIdentity === true),
-  binding: (id) => {
+  binding: async (id) => {
     for (const spec of specs) {
-      const binding = spec.binding?.(id)
+      const binding = await spec.binding?.(id)
       if (binding !== undefined) return binding
     }
     return undefined
   },
-  call: (call, state, ctx) => {
+  call: async (call, state, ctx) => {
     for (const spec of specs) {
-      const result = spec.call?.(call, state, ctx)
+      const result = await spec.call?.(call, state, ctx)
       if (result !== undefined) return result
     }
     return undefined
   },
-  member: (receiver, member, state, node) => {
+  member: async (receiver, member, state, node) => {
     for (const spec of specs) {
-      const result = spec.member?.(receiver, member, state, node)
+      const result = await spec.member?.(receiver, member, state, node)
       if (result !== undefined) return result
     }
     return undefined

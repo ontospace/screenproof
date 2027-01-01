@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { vueFrameworkPlugin } from "../src/frameworks/vue/plugin"
 
 const race = "vue/watch-async-stale-race"
-const check = (code: string, signal?: AbortSignal) =>
+const check = async (code: string, signal?: AbortSignal) =>
   vueFrameworkPlugin.verify({
     allProjectPaths: ["Panel.ts"],
     codeFiles: [{ path: "Panel.ts", code }],
@@ -90,8 +90,8 @@ watch(query,async value=>{if(value){text.value=value;await nextTick();if(cursor.
   expect(external.proved[0]?.detail).toContain("editor.position.value")
 })
 
-const replay = (guard: string) => {
-  const js = ts.transpileModule(setup(guard), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+const replay = async (guard: string) => {
+  const js = await ts.transpileModule(setup(guard), "sample.ts", { target: ts.ScriptTarget.ES2022 })
   const waiters = new Map<string, (value: unknown) => void>()
   let invoke!: () => Promise<void>
   const api = { left: (left: unknown) => ({ _tag: "Left", left }), right: (right: unknown) => ({ _tag: "Right", right }), isLeft: (r: { _tag: string }) => r._tag === "Left" }
@@ -117,7 +117,7 @@ const replay = (guard: string) => {
 }
 test("replay the same callback with controlled promises, including serial and failure paths", async () => {
   for (const guard of ["", current]) {
-    const run = replay(guard)
+    const run = await replay(guard)
     const a = run.start("A"),
       b = run.start("B")
     run.finish("B")

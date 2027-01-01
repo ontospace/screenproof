@@ -1,4 +1,5 @@
 // Parser for LemmaScript //@ directives and @screenproof-* JSDoc contract tags.
+import { parseSource } from "../../lang/ts/client"
 import type { TsModule, TsNode, TsSourceFile } from "./../ast-utils"
 import type { ContractDirective, ContractFinding, ContractKind } from "./types"
 
@@ -27,8 +28,8 @@ export interface ParsedContracts {
   readonly findings: readonly ContractFinding[]
   readonly readSet: Set<ContractDirective>
   readonly forNodeLeading: (node: TsNode) => readonly ContractDirective[]
-  readonly forBlockEnd: (block: import("typescript").Block) => readonly ContractDirective[]
-  readonly forBlockStart: (block: import("typescript").Block) => readonly ContractDirective[]
+  readonly forBlockEnd: (block: import("../../lang/ts").Block) => readonly ContractDirective[]
+  readonly forBlockStart: (block: import("../../lang/ts").Block) => readonly ContractDirective[]
   readonly forStatementInline: (node: TsNode) => readonly ContractDirective[]
   readonly markRead: (items: readonly ContractDirective[]) => void
   readonly getUnreadFindings: (filePath: string) => readonly ContractFinding[]
@@ -158,7 +159,7 @@ const scanComments = (ts: TsModule, sf: TsSourceFile, findings: ContractFinding[
     const end = node.getStart(sf)
     if (end <= start || !text.slice(start, end).includes("@")) return
     const seen = new Set<number>()
-    const consume = ({ pos, end: until, kind }: import("typescript").CommentRange): void => {
+    const consume = ({ pos, end: until, kind }: import("../../lang/ts").CommentRange): void => {
       if (until > end || seen.has(pos)) return
       seen.add(pos)
       const raw = text.slice(pos, until)
@@ -190,14 +191,14 @@ export const parseContracts = (ts: TsModule, sf: TsSourceFile): ParsedContracts 
     return findInRange(directives, start, end)
   }
 
-  const forBlockStart = (block: import("typescript").Block): readonly ContractDirective[] => {
+  const forBlockStart = (block: import("../../lang/ts").Block): readonly ContractDirective[] => {
     const blockOpen = block.getStart(sf) + 1
     const firstStmt = block.statements[0]
     const searchEnd = firstStmt !== undefined ? firstStmt.getStart(sf) : block.getEnd() - 1
     return findInRange(directives, blockOpen, searchEnd)
   }
 
-  const forBlockEnd = (block: import("typescript").Block): readonly ContractDirective[] =>
+  const forBlockEnd = (block: import("../../lang/ts").Block): readonly ContractDirective[] =>
     findInRange(directives, block.statements.at(-1)?.getEnd() ?? block.getStart(sf) + 1, block.getEnd() - 1)
 
   const forStatementInline = (node: TsNode): readonly ContractDirective[] => {
@@ -230,12 +231,12 @@ export const parseContracts = (ts: TsModule, sf: TsSourceFile): ParsedContracts 
 }
 
 /** Convenience parser returning directives and findings directly from source text. */
-export const parseContractLines = (
+export const parseContractLines = async (
   ts: TsModule,
   code: string,
   filePath = "input.ts"
-): { readonly directives: readonly ContractDirective[]; readonly findings: readonly ContractFinding[] } => {
-  const sf = ts.createSourceFile(filePath, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+): Promise<{ readonly directives: readonly ContractDirective[]; readonly findings: readonly ContractFinding[] }> => {
+  const sf = await parseSource(filePath, code)
   const parsed = parseContracts(ts, sf)
   return { directives: parsed.directives, findings: parsed.findings }
 }

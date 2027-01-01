@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import {
   EMITTER,
   RuntimeThrow,
@@ -40,7 +40,7 @@ const removed = (r: Runtime, ref: Ref, listener: Listener): void => {
   if (index >= 0) list.splice(index, 1)
 }
 
-const consume = function* (vm: Vm, ref: Ref, listener: Listener, node: Node): Code<void> {
+const consume = async function* (vm: Vm, ref: Ref, listener: Listener, node: Node): Code<void> {
   const r = vm.runtime
   removed(r, ref, listener)
   r.consumedListeners.add(listener.ticket)
@@ -48,7 +48,7 @@ const consume = function* (vm: Vm, ref: Ref, listener: Listener, node: Node): Co
   if (listeners(r, ref).some((entry) => entry.event === "removeListener")) yield* emit(vm, ref, "removeListener", [listener.event, listener.callback], node)
 }
 
-export const attach = function* (vm: Vm, ref: Ref, name: string, callback: Callable, node: Node, once = false, prepend = false, internal = false): Code<Ref> {
+export const attach = async function* (vm: Vm, ref: Ref, name: string, callback: Callable, node: Node, once = false, prepend = false, internal = false): Code<Ref> {
   const r = vm.runtime
   const list = listeners(r, ref)
   if (list.some((entry) => entry.event === "newListener")) yield* emit(vm, ref, "newListener", [name, callback], node)
@@ -72,7 +72,7 @@ export const attach = function* (vm: Vm, ref: Ref, name: string, callback: Calla
   return ref
 }
 
-const detach = function* (vm: Vm, ref: Ref, name: string, callback: Callable, node: Node): Code<void> {
+const detach = async function* (vm: Vm, ref: Ref, name: string, callback: Callable, node: Node): Code<void> {
   const r = vm.runtime
   const list = listeners(r, ref)
   const last = list.findLast((entry) => entry.event === name && vm.equal(entry.callback, callback))
@@ -82,7 +82,7 @@ const detach = function* (vm: Vm, ref: Ref, name: string, callback: Callable, no
   if (last !== undefined && list.some((entry) => entry.event === "removeListener")) yield* emit(vm, ref, "removeListener", [name, callback], node)
 }
 
-export const emit = function* (vm: Vm, ref: Ref, name: string, args: readonly Value[], node: Node): Code<boolean> {
+export const emit = async function* (vm: Vm, ref: Ref, name: string, args: readonly Value[], node: Node): Code<boolean> {
   const r = vm.runtime
   const entry = r.object(ref).emitter!
   const subscribers = entry.listeners.filter((listener) => listener.event === name)
@@ -114,7 +114,7 @@ export const emit = function* (vm: Vm, ref: Ref, name: string, args: readonly Va
       if (entry.captureRejections && isRef(returned)) {
         if (r.object(returned).promise !== undefined) {
           const forward = r.internal("internal captureRejections", [ref], (values) => {
-            const failed = r.internal("internal captured emitter rejection", [ref, values[0]], function* () {
+            const failed = r.internal("internal captured emitter rejection", [ref, values[0]], async function* () {
               const prior = entry.captureRejections
               entry.captureRejections = false
               try {
@@ -137,18 +137,18 @@ export const emit = function* (vm: Vm, ref: Ref, name: string, args: readonly Va
   return subscribers.length > 0
 }
 
-export const eventPromise = function* (vm: Vm, ref: Ref, name: string, node: Node): Code<Ref> {
+export const eventPromise = async function* (vm: Vm, ref: Ref, name: string, node: Node): Code<Ref> {
   const r = vm.runtime
   const result = newPromise(r)
   const stores = r.stores
   const expected = r.intended
-  const onError = r.internal("internal once error", [ref, result], function* (args) {
+  const onError = r.internal("internal once error", [ref, result], async function* (args) {
     yield* detach(vm, ref, name, onEvent, node)
     if (isRef(args[0])) r.handledErrors.add(args[0].id)
     settle(r, result, "rejected", args[0])
     return undefined
   })
-  const onEvent = r.internal("internal once completion", [ref, result], function* (args) {
+  const onEvent = r.internal("internal once completion", [ref, result], async function* (args) {
     if (name !== "error") yield* detach(vm, ref, "error", onError, node)
     settle(r, result, "resolved", r.alloc("array", { items: [...args] }))
     return undefined
@@ -177,7 +177,7 @@ export const emitterMethods = new Set([
   "getMaxListeners",
 ])
 
-export const invokeEmitter = function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
+export const invokeEmitter = async function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   const event = textOf(args[0])
   const list = listeners(r, ref)

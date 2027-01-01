@@ -1,6 +1,7 @@
 // Mutation and soundness tests for real CFG-to-SMT2 tenant-purge verification.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildAsyncCfgSmt2 } from "../src/verify/deep/security/tenant-purge-async-cfg"
 import { buildCellCfgSmt2 } from "../src/verify/deep/security/tenant-purge-cfg"
 import { collectBoundaryVarFacts, makeKeySite } from "../src/verify/deep/security/tenant-purge-paths"
@@ -15,22 +16,22 @@ const stripSmtComments = (smt2: string): string =>
     .filter((l) => l.length > 0)
     .join("\n")
 
-const parseSf = (code: string, path = "src/test.ts"): ts.SourceFile => ts.createSourceFile(path, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TSX)
+const parseSf = async (code: string, path = "src/test.ts"): Promise<ts.SourceFile> => await parseSource(path, code)
 
-const buildBoundaryCellSmt = (boundaryCode: string, cellName = "store", keyExpr?: string): string => {
-  const sf = parseSf(boundaryCode)
+const buildBoundaryCellSmt = async (boundaryCode: string, cellName = "store", keyExpr?: string): Promise<string> => {
+  const sf = await parseSf(boundaryCode)
   const boundaries = sf.statements
     .filter((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name !== undefined && s.body !== undefined)
     .map((s) => ({ name: s.name!.text, location: `src/test.ts:1`, statements: s.body!.statements, sourceFile: sf }))
   const keySites =
-    keyExpr !== undefined ? [makeKeySite(ts, sf, parseSf(`const __k = ${keyExpr}`).statements[0]!.getChildAt(0).getChildAt(0) as ts.Expression, "src/test.ts:1")] : []
+    keyExpr !== undefined ? [makeKeySite(ts, sf, (await parseSf(`const __k = ${keyExpr}`)).statements[0]!.getChildAt(0).getChildAt(0) as ts.Expression, "src/test.ts:1")] : []
   const built = buildCellCfgSmt2(ts, { name: cellName, kind: "zustand", keySites }, boundaries, sf)
   if (built.kind !== "ok") throw new Error(`Expected ok SMT2 build, got ${built.kind}: ${built.reason}`)
   return built.smt2
 }
 
-const buildAsyncSiteSmt = (code: string, mutSubstr: string, withFacts = true): string => {
-  const sf = parseSf(code)
+const buildAsyncSiteSmt = async (code: string, mutSubstr: string, withFacts = true): Promise<string> => {
+  const sf = await parseSf(code)
   const boundaries = sf.statements
     .filter((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name !== undefined && s.body !== undefined && /logout|switch/i.test(s.name.text))
     .map((s) => ({ name: s.name!.text, location: "src/test.ts:1", statements: s.body!.statements, sourceFile: sf }))
@@ -56,7 +57,7 @@ const buildAsyncSiteSmt = (code: string, mutSubstr: string, withFacts = true): s
   const fetchIdx = body.statements.findIndex((s) => s.getText(sf).includes("fetch("))
   const pre = fetchIdx >= 0 ? body.statements.slice(0, fetchIdx + 1) : []
   const cbStmts = fetchIdx >= 0 ? body.statements.slice(fetchIdx + 1) : body.statements
-  const facts = withFacts ? collectBoundaryVarFacts(ts, moduleLets, boundaries) : undefined
+  const facts = withFacts ? await collectBoundaryVarFacts(ts, moduleLets, boundaries) : undefined
   const built = buildAsyncCfgSmt2(ts, {
     location: "src/test.ts:1",
     source: "await",
@@ -73,9 +74,9 @@ const buildAsyncSiteSmt = (code: string, mutSubstr: string, withFacts = true): s
 }
 
 describe("tenant-purge real CFG-to-SMT2 lowering", () => {
-  test("never emits laundered boolean template variables", () => {
-    const cellSmt = buildBoundaryCellSmt(`export function logout(a: boolean) { if (a) store.clear(); else store.clear(); }`)
-    const asyncSmt = buildAsyncSiteSmt(
+  test("never emits laundered boolean template variables", async () => {
+    const cellSmt = await buildBoundaryCellSmt(`export function logout(a: boolean) { if (a) store.clear(); else store.clear(); }`)
+    const asyncSmt = await buildAsyncSiteSmt(
       `export async function load(url: string, ac: AbortController) { const r = await fetch(url, { signal: ac.signal }); if (ac.signal.aborted) return; store.setState(await r.json()); }`,
       "store.setState"
     )
@@ -98,7 +99,7 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
       export const store = create((set) => ({ rows: [], clear: () => set({ rows: [] }) }))
       export function logout(flag: boolean) { if (flag) { store.clear() } else { console.log("skip") } }
     `
-    expect(stripSmtComments(buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(buildBoundaryCellSmt(buggyCode)))
+    expect(stripSmtComments(await buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(await buildBoundaryCellSmt(buggyCode)))
     const clean = await verifyTenantPurge([{ path: "src/app.ts", code: cleanCode }])
     const buggy = await verifyTenantPurge([{ path: "src/app.ts", code: buggyCode }])
     expect(clean.ok).toBe(true)
@@ -127,8 +128,8 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
       export const store = create((set) => ({ rows: [], clear: () => set({ rows: [] }) }))
       export function switchTenant(mode: string) { switch (mode) { case "a": break; case "b": store.clear(); break; default: store.clear(); } }
     `
-    expect(stripSmtComments(buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(buildBoundaryCellSmt(dropDefault)))
-    expect(stripSmtComments(buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(buildBoundaryCellSmt(earlyBreak)))
+    expect(stripSmtComments(await buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(await buildBoundaryCellSmt(dropDefault)))
+    expect(stripSmtComments(await buildBoundaryCellSmt(cleanCode))).not.toBe(stripSmtComments(await buildBoundaryCellSmt(earlyBreak)))
     expect((await verifyTenantPurge([{ path: "src/app.ts", code: cleanCode }])).ok).toBe(true)
     const f1 = (await verifyTenantPurge([{ path: "src/app.ts", code: dropDefault }])).findings[0]!
     expect(f1.severity).toBe("error")
@@ -174,7 +175,7 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
       export function logout(mode: string) { if (mode === "full") store.clear(); if (mode !== "full") store.clear(); }
     `
     const mutated = clean.replace('mode !== "full"', 'mode === "full"')
-    expect(stripSmtComments(buildBoundaryCellSmt(clean))).not.toBe(stripSmtComments(buildBoundaryCellSmt(mutated)))
+    expect(stripSmtComments(await buildBoundaryCellSmt(clean))).not.toBe(stripSmtComments(await buildBoundaryCellSmt(mutated)))
     expect((await verifyTenantPurge([{ path: "src/app.ts", code: clean }])).ok).toBe(true)
     expect((await verifyTenantPurge([{ path: "src/app.ts", code: mutated }])).ok).toBe(false)
   })
@@ -264,8 +265,8 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
         if (ac.signal.aborted) return
       }
     `
-    expect(stripSmtComments(buildAsyncSiteSmt(abortClean, "store.setState"))).not.toBe(stripSmtComments(buildAsyncSiteSmt(abortNegated, "store.setState")))
-    expect(stripSmtComments(buildAsyncSiteSmt(abortClean, "store.setState"))).not.toBe(stripSmtComments(buildAsyncSiteSmt(abortNoRet, "store.setState")))
+    expect(stripSmtComments(await buildAsyncSiteSmt(abortClean, "store.setState"))).not.toBe(stripSmtComments(await buildAsyncSiteSmt(abortNegated, "store.setState")))
+    expect(stripSmtComments(await buildAsyncSiteSmt(abortClean, "store.setState"))).not.toBe(stripSmtComments(await buildAsyncSiteSmt(abortNoRet, "store.setState")))
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: abortClean }])).ok).toBe(true)
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: abortNegated }])).ok).toBe(false)
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: abortNoRet }])).ok).toBe(false)
@@ -283,8 +284,8 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
     `
     const epochFlippedOp = epochClean.replace("start !== gen", "start === gen")
     const epochNoBump = epochClean.replace("gen++", "console.log('forgot bump')")
-    expect(stripSmtComments(buildAsyncSiteSmt(epochClean, "store.setState"))).not.toBe(stripSmtComments(buildAsyncSiteSmt(epochFlippedOp, "store.setState")))
-    expect(stripSmtComments(buildAsyncSiteSmt(epochClean, "store.setState"))).not.toBe(stripSmtComments(buildAsyncSiteSmt(epochNoBump, "store.setState")))
+    expect(stripSmtComments(await buildAsyncSiteSmt(epochClean, "store.setState"))).not.toBe(stripSmtComments(await buildAsyncSiteSmt(epochFlippedOp, "store.setState")))
+    expect(stripSmtComments(await buildAsyncSiteSmt(epochClean, "store.setState"))).not.toBe(stripSmtComments(await buildAsyncSiteSmt(epochNoBump, "store.setState")))
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: epochClean }])).ok).toBe(true)
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: epochFlippedOp }])).ok).toBe(false)
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: epochNoBump }])).ok).toBe(false)
@@ -297,7 +298,7 @@ describe("tenant-purge real CFG-to-SMT2 lowering", () => {
       }
     `
     const tenantMut = tenantClean.replace("currentTenant !== startTenant", "currentTenant === startTenant")
-    expect(stripSmtComments(buildAsyncSiteSmt(tenantClean, "store.setState"))).not.toBe(stripSmtComments(buildAsyncSiteSmt(tenantMut, "store.setState")))
+    expect(stripSmtComments(await buildAsyncSiteSmt(tenantClean, "store.setState"))).not.toBe(stripSmtComments(await buildAsyncSiteSmt(tenantMut, "store.setState")))
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: tenantClean }])).ok).toBe(true)
     expect((await verifyTenantPurge([{ path: "src/a.ts", code: tenantMut }])).ok).toBe(false)
   })

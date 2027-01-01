@@ -1,5 +1,5 @@
 // Boundary-function epoch and tenant variable lowering into QF_LIA SMT2 for tenant-purge async verification.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { incrementDeltaOf, isLoopStatement, unwrapExpr, type BoundaryVarFacts } from "./tenant-purge-paths"
 
 type TsModule = typeof tsModule

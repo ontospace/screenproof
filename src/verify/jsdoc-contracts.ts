@@ -1,4 +1,6 @@
 // Verifies @screenproof-cleanup, @screenproof-no-destructure, @screenproof-pure, and @screenproof-invariant JSDoc contracts across source and .d.ts files.
+import { mapAsync } from "../lang/ts/async"
+import { parseSource } from "../lang/ts/client"
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
@@ -6,9 +8,9 @@ import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, unwrapExpr,
 import type { VcCache } from "./cache"
 import { verifyJsdocCleanupBatch, verifyJsdocInvariant, type CleanupObligation } from "./jsdoc-smt"
 
-type FnLike = import("typescript").FunctionLikeDeclarationBase
-type Expr = import("typescript").Expression
-type CallExpr = import("typescript").CallExpression
+type FnLike = import("../lang/ts").FunctionLikeDeclarationBase
+type Expr = import("../lang/ts").Expression
+type CallExpr = import("../lang/ts").CallExpression
 type ContractMap = ReadonlyMap<string, JsdocContractInfo>
 interface CollectedEntry {
   readonly info: JsdocContractInfo
@@ -92,7 +94,7 @@ const isExportedOrDeclared = (ts: TsModule, node: TsNode): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword || m.kind === ts.SyntaxKind.DeclareKeyword)
 const optFn = (fnNode: FnLike | undefined): { readonly fnNode?: FnLike } => (fnNode !== undefined ? { fnNode } : {})
 const isFnExpr = (ts: TsModule, node: TsNode): node is FnLike => ts.isArrowFunction(node) || ts.isFunctionExpression(node)
-const extractFnInit = (ts: TsModule, d: import("typescript").VariableDeclaration): FnLike | undefined => {
+const extractFnInit = (ts: TsModule, d: import("../lang/ts").VariableDeclaration): FnLike | undefined => {
   const init = d.initializer !== undefined ? unwrapExpr(ts, d.initializer) : undefined
   return init !== undefined && isFnExpr(ts, init) ? init : undefined
 }
@@ -100,17 +102,17 @@ const varDeclEntry = (
   ts: TsModule,
   sf: TsSourceFile,
   tags: Omit<JsdocContractInfo, "name" | "sourcePath">,
-  d: import("typescript").VariableDeclaration
+  d: import("../lang/ts").VariableDeclaration
 ): CollectedEntry | undefined => (ts.isIdentifier(d.name) ? { info: { name: d.name.text, sourcePath: sf.fileName, ...tags }, ...optFn(extractFnInit(ts, d)) } : undefined)
-const readVarContract = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").VariableStatement): readonly CollectedEntry[] => {
+const readVarContract = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").VariableStatement): readonly CollectedEntry[] => {
   const tags = parseTags(extractJsdoc(ts, sf, stmt))
   return tags === undefined ? [] : stmt.declarationList.declarations.map((d) => varDeclEntry(ts, sf, tags, d)).filter((e): e is CollectedEntry => e !== undefined)
 }
-const readFnContract = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").FunctionDeclaration): readonly CollectedEntry[] => {
+const readFnContract = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").FunctionDeclaration): readonly CollectedEntry[] => {
   const tags = stmt.name !== undefined ? parseTags(extractJsdoc(ts, sf, stmt)) : undefined
   return tags !== undefined && stmt.name !== undefined ? [{ info: { name: stmt.name.text, sourcePath: sf.fileName, ...tags }, fnNode: stmt }] : []
 }
-const readStmtContracts = (ts: TsModule, sf: TsSourceFile, stmt: import("typescript").Statement): readonly CollectedEntry[] => {
+const readStmtContracts = (ts: TsModule, sf: TsSourceFile, stmt: import("../lang/ts").Statement): readonly CollectedEntry[] => {
   if (ts.isFunctionDeclaration(stmt)) return readFnContract(ts, sf, stmt)
   return ts.isVariableStatement(stmt) ? readVarContract(ts, sf, stmt) : []
 }
@@ -161,46 +163,46 @@ const resolvePackageDts = (rootDir: string, spec: string): string | undefined =>
   }
   return undefined
 }
-const parseDtsContracts = (ts: TsModule, dtsPath: string, all: JsdocContractInfo[]): ContractMap => {
+const parseDtsContracts = async (ts: TsModule, dtsPath: string, all: JsdocContractInfo[]): Promise<ContractMap> => {
   const code = readFileSync(dtsPath, "utf8")
   const map = new Map<string, JsdocContractInfo>()
   if (!hasJsdocContractCue(code)) return map
-  for (const e of collectFileContracts(ts, ts.createSourceFile(dtsPath, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS), false)) {
+  for (const e of collectFileContracts(ts, await parseSource(dtsPath, code), false)) {
     map.set(e.info.name, e.info)
     all.push(e.info)
   }
   return map
 }
-const loadPkgDts = (ctx: VerifyCtx, spec: string, dtsCache: Map<string, ContractMap>): ContractMap => {
+const loadPkgDts = async (ctx: VerifyCtx, spec: string, dtsCache: Map<string, ContractMap>): Promise<ContractMap> => {
   if (dtsCache.has(spec)) return dtsCache.get(spec)!
   const dtsPath = resolvePackageDts(ctx.opts.rootDir!, spec)
-  const map = dtsPath !== undefined ? parseDtsContracts(ctx.ts, dtsPath, ctx.contracts) : new Map<string, JsdocContractInfo>()
+  const map = dtsPath !== undefined ? await parseDtsContracts(ctx.ts, dtsPath, ctx.contracts) : new Map<string, JsdocContractInfo>()
   dtsCache.set(spec, map)
   return map
 }
-const loadImportTarget = (
+const loadImportTarget = async (
   ctx: VerifyCtx,
   from: string,
   spec: string,
   fileSet: ReadonlySet<string>,
   byPath: ReadonlyMap<string, ContractMap>,
   dtsCache: Map<string, ContractMap>
-): ContractMap | undefined => {
+): Promise<ContractMap | undefined> => {
   const local = resolveLocalTsImport(from, spec, fileSet)
   if (local !== undefined) return byPath.get(local)
-  return ctx.opts.rootDir !== undefined && !spec.startsWith(".") ? loadPkgDts(ctx, spec, dtsCache) : undefined
+  return ctx.opts.rootDir !== undefined && !spec.startsWith(".") ? await loadPkgDts(ctx, spec, dtsCache) : undefined
 }
-const buildImportMap = (
+const buildImportMap = async (
   ctx: VerifyCtx,
   sf: TsSourceFile,
   fileSet: ReadonlySet<string>,
   byPath: ReadonlyMap<string, ContractMap>,
   dtsCache: Map<string, ContractMap>
-): ContractMap => {
+): Promise<ContractMap> => {
   const out = new Map<string, JsdocContractInfo>()
   for (const stmt of sf.statements) {
     if (!ctx.ts.isImportDeclaration(stmt) || !ctx.ts.isStringLiteral(stmt.moduleSpecifier)) continue
-    const target = loadImportTarget(ctx, sf.fileName, stmt.moduleSpecifier.text, fileSet, byPath, dtsCache)
+    const target = await loadImportTarget(ctx, sf.fileName, stmt.moduleSpecifier.text, fileSet, byPath, dtsCache)
     const named = stmt.importClause?.namedBindings
     if (target !== undefined && named !== undefined && ctx.ts.isNamedImports(named)) {
       for (const el of named.elements) {
@@ -212,7 +214,7 @@ const buildImportMap = (
   return out
 }
 
-const isMemberAccess = (ts: TsModule, e: Expr): e is import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression =>
+const isMemberAccess = (ts: TsModule, e: Expr): e is import("../lang/ts").PropertyAccessExpression | import("../lang/ts").ElementAccessExpression =>
   ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)
 const getRootIdent = (ts: TsModule, node: Expr): string | undefined => {
   let cur = unwrapExpr(ts, node)
@@ -278,7 +280,7 @@ const verifyPureFn = (ctx: VerifyCtx, sf: TsSourceFile, info: JsdocContractInfo,
   })
 }
 
-const isUsingDecl = (ts: TsModule, d: import("typescript").VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && (d.parent.flags & ts.NodeFlags.Using) !== 0
+const isUsingDecl = (ts: TsModule, d: import("../lang/ts").VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && (d.parent.flags & ts.NodeFlags.Using) !== 0
 const isCleanupRegistrar = (ts: TsModule, call: CallExpr): boolean => {
   const callee = getCalleeName(ts, call.expression)
   return callee !== undefined && (CLEANUP_REGISTRARS.has(callee) || callee.endsWith(".onDestroy"))
@@ -390,11 +392,11 @@ const mergeBindings = (imported: ContractMap, local: ContractMap | undefined): C
 const runVerification = async (ctx: VerifyCtx, files: readonly JsdocContractSourceFile[], opts: JsdocContractOptions): Promise<JsdocContractReport> => {
   const astCache = opts.astCache ?? new Map<string, TsSourceFile>()
   const fileSet = new Set(files.map((f) => f.path))
-  const parsed = files.map((f) => ({ path: f.path, code: f.code, sf: f.sourceFile ?? getCachedAst(ctx.ts, astCache, f.path, f.code) }))
+  const parsed = await mapAsync(files, async (f) => ({ path: f.path, code: f.code, sf: f.sourceFile ?? (await getCachedAst(ctx.ts, astCache, f.path, f.code)) }))
   const byPath = new Map<string, Map<string, JsdocContractInfo>>()
   for (const item of parsed) byPath.set(item.path, await indexSourceContracts(ctx, item))
   const dtsCache = new Map<string, ContractMap>()
-  for (const item of parsed) checkConsumerFile(ctx, item.sf, mergeBindings(buildImportMap(ctx, item.sf, fileSet, byPath, dtsCache), byPath.get(item.path)))
+  for (const item of parsed) checkConsumerFile(ctx, item.sf, mergeBindings(await buildImportMap(ctx, item.sf, fileSet, byPath, dtsCache), byPath.get(item.path)))
   await verifyJsdocCleanupBatch(makeSmtCtx(ctx), ctx.cleanupObligations)
   return { findings: ctx.findings, proved: ctx.proved, coveredRuleIds: ctx.coveredRuleIds, trustBoundary: ctx.trustBoundary, contracts: ctx.contracts }
 }

@@ -6,7 +6,7 @@ import { sourceBatch } from "../src/standard/define"
 import { verifyEngineReceipt } from "../src/receipt"
 
 const plugin = sourceBatch("web-dom-test", domRules, "source", runDom)
-const run = (files: Readonly<Record<string, string>>, code: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
+const run = async (files: Readonly<Record<string, string>>, code: string, options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
   plugin.rules
     .find((item) => item.id === code)!
     .analysis!.run({
@@ -19,7 +19,7 @@ const run = (files: Readonly<Record<string, string>>, code: string, options: Par
 
 const html = (markup: string, css = "", js = ""): string =>
   `<!doctype html><html><head><style>${css}</style></head><body>${markup}${js === "" ? "" : `<script type="module">${js}</script>`}</body></html>`
-const direct = (code: string, markup: string, css = "", js = "", options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
+const direct = async (code: string, markup: string, css = "", js = "", options: Partial<AnalysisInput> = {}): Promise<AnalysisReport> =>
   run({ "index.html": html(markup, css, js) }, code, options)
 
 const witness = (report: AnalysisReport, code: string): Record<string, unknown> => {

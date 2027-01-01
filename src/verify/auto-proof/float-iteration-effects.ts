@@ -2,16 +2,17 @@
 // rebound receivers and escaping state fall back to arbitrary effects.
 // This only limits which stores are widened. Each actual access still has
 // to discharge its own safety condition against the widened state.
+import { forEachChildAsync } from "../../lang/ts/async"
 import type { TsNode } from "../ast-utils"
 import { lengthDomain, symbolCell, value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { FALSE } from "./float-terms"
 
-export const widenPriorVisits = (m: FloatModel, s: FlowState, fn: Fn, source: Value, method: string): void => {
+export const widenPriorVisits = async (m: FloatModel, s: FlowState, fn: Fn, source: Value, method: string): Promise<void> => {
   const { ts } = m
   const arrays = new Set<number>()
   const bindings = new Set<string>()
   let unknown = false
-  const visit = (n: TsNode) => {
+  const visit = async (n: TsNode) => {
     if (unknown || ts.isFunctionLike(n)) return
     if (ts.isCallExpression(n)) {
       const e = n.expression
@@ -19,7 +20,7 @@ export const widenPriorVisits = (m: FloatModel, s: FlowState, fn: Fn, source: Va
         unknown = true
         return
       }
-      const key = symbolCell(m, e.expression)
+      const key = await symbolCell(m, e.expression)
       const v = key ? s.cells.get(key) : undefined
       if (!key || v?.kind !== "ref") {
         unknown = true
@@ -44,12 +45,12 @@ export const widenPriorVisits = (m: FloatModel, s: FlowState, fn: Fn, source: Va
       ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken))
     )
       unknown = true
-    ts.forEachChild(n, visit)
+    await forEachChildAsync(n, visit)
   }
-  for (const p of fn.parameters) visit(p)
-  if (fn.body) visit(fn.body)
+  for (const p of fn.parameters) await visit(p)
+  if (fn.body) await visit(fn.body)
   if (unknown || [...bindings].some((key) => m.writes.get(fn)?.has(key))) {
-    m.opaqueEffects(s, method + " callback", [source, value({ kind: "fn", fn })], false)
+    await m.opaqueEffects(s, method + " callback", [source, value({ kind: "fn", fn })], false)
     return
   }
   for (const id of arrays) {

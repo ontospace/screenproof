@@ -1,4 +1,5 @@
 // Extract the loop-carried store and its control dependencies using binder identities.
+import { forEachChildAsync } from "../../lang/ts/async"
 import { hasIndex, readIndexed } from "./float-array"
 import { sameRecordStore } from "./float-heap"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
@@ -19,7 +20,7 @@ export interface TrackedValue {
   readonly get: (s: FlowState) => Term | undefined
 }
 
-const nearestVariable = (m: FloatModel, n: TsExpression): import("typescript").Identifier | undefined => {
+const nearestVariable = (m: FloatModel, n: TsExpression): import("../../lang/ts").Identifier | undefined => {
   const { ts } = m
   const u = unwrapExpr(ts, n)
   if (ts.isIdentifier(u)) return u
@@ -27,46 +28,46 @@ const nearestVariable = (m: FloatModel, n: TsExpression): import("typescript").I
   return undefined
 }
 
-export const readCells = (m: FloatModel, n: TsNode): Set<string> => {
+export const readCells = async (m: FloatModel, n: TsNode): Promise<Set<string>> => {
   const { ts } = m
   const reads = new Set<string>()
-  const visit = (x: TsNode): void => {
+  const visit = async (x: TsNode): Promise<void> => {
     if (ts.isFunctionLike(x)) return
     if (x.kind === ts.SyntaxKind.ThisKeyword) reads.add(THIS_CELL)
     if (ts.isIdentifier(x)) {
-      const k = symbolCell(m, x)
+      const k = await symbolCell(m, x)
       if (k !== undefined) reads.add(k)
     }
-    ts.forEachChild(x, visit)
+    await forEachChildAsync(x, visit)
   }
-  visit(n)
+  await visit(n)
   return reads
 }
 
-export const assignedCells = (m: FloatModel, n: TsNode): Set<string> => {
+export const assignedCells = async (m: FloatModel, n: TsNode): Promise<Set<string>> => {
   const { ts } = m
   const writes = new Set<string>()
-  const add = (expr: TsExpression): void => {
+  const add = async (expr: TsExpression): Promise<void> => {
     const operand = unwrapExpr(ts, expr)
     if (ts.isArrayLiteralExpression(operand)) {
-      for (const item of operand.elements) if (!ts.isOmittedExpression(item)) add(ts.isSpreadElement(item) ? item.expression : item)
+      for (const item of operand.elements) if (!ts.isOmittedExpression(item)) await add(ts.isSpreadElement(item) ? item.expression : item)
     } else if (ts.isObjectLiteralExpression(operand)) {
       for (const item of operand.properties) {
-        if (ts.isPropertyAssignment(item)) add(item.initializer)
-        if (ts.isSpreadAssignment(item)) add(item.expression)
+        if (ts.isPropertyAssignment(item)) await add(item.initializer)
+        if (ts.isSpreadAssignment(item)) await add(item.expression)
         if (ts.isShorthandPropertyAssignment(item)) {
-          const decl = m.prog.checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration
-          if (decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl)) && ts.isIdentifier(decl.name)) add(decl.name)
+          const decl = (await m.prog.checker.getShorthandAssignmentValueSymbol(item))?.valueDeclaration
+          if (decl && (ts.isVariableDeclaration(decl) || ts.isBindingElement(decl) || ts.isParameter(decl)) && ts.isIdentifier(decl.name!)) await add(decl.name!)
         }
       }
-    } else if (ts.isBinaryExpression(operand) && operand.operatorToken.kind === ts.SyntaxKind.EqualsToken) add(operand.left)
+    } else if (ts.isBinaryExpression(operand) && operand.operatorToken.kind === ts.SyntaxKind.EqualsToken) await add(operand.left)
     else {
       const root = nearestVariable(m, operand)
-      const key = root && symbolCell(m, root)
+      const key = root && (await symbolCell(m, root))
       if (key !== undefined) writes.add(key)
     }
   }
-  const visit = (x: TsNode): void => {
+  const visit = async (x: TsNode): Promise<void> => {
     if (ts.isFunctionLike(x)) return
     const left =
       ts.isBinaryExpression(x) && x.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.operatorToken.kind <= ts.SyntaxKind.LastAssignment
@@ -74,11 +75,11 @@ export const assignedCells = (m: FloatModel, n: TsNode): Set<string> => {
         : (ts.isPrefixUnaryExpression(x) || ts.isPostfixUnaryExpression(x)) && (x.operator === ts.SyntaxKind.PlusPlusToken || x.operator === ts.SyntaxKind.MinusMinusToken)
           ? x.operand
           : undefined
-    if (left !== undefined) add(left)
-    if ((ts.isForOfStatement(x) || ts.isForInStatement(x)) && !ts.isVariableDeclarationList(x.initializer)) add(x.initializer)
-    ts.forEachChild(x, visit)
+    if (left !== undefined) await add(left)
+    if ((ts.isForOfStatement(x) || ts.isForInStatement(x)) && !ts.isVariableDeclarationList(x.initializer)) await add(x.initializer)
+    await forEachChildAsync(x, visit)
   }
-  visit(n)
+  await visit(n)
   return writes
 }
 
@@ -92,7 +93,7 @@ interface LoopWrites {
   readonly readsContents: boolean
 }
 
-export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, scope?: ClassScope): LoopWrites => {
+export const scanWrites = async (m: FloatModel, node: LoopNode, initial: FlowState, scope?: ClassScope): Promise<LoopWrites> => {
   const { ts } = m
   const cells = new Set<string>()
   const objects = new Set<number>()
@@ -102,8 +103,8 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
   const reasons = new Set<string>()
   const depends = new Map<string, Set<string>>()
   let readsContents = false
-  const ctrl = (cond: TsNode): void => {
-    for (const k of readCells(m, cond)) control.add(k)
+  const ctrl = async (cond: TsNode): Promise<void> => {
+    for (const k of await readCells(m, cond)) control.add(k)
     const read = (n: TsNode): void => {
       if (ts.isFunctionLike(n)) return
       if (
@@ -117,27 +118,27 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
     }
     read(cond)
   }
-  const key = (e: TsExpression): string | undefined => {
+  const key = async (e: TsExpression): Promise<string | undefined> => {
     const r = nearestVariable(m, e)
-    return r !== undefined ? symbolCell(m, r) : undefined
+    return r !== undefined ? await symbolCell(m, r) : undefined
   }
   let self = initial.cells.get(THIS_CELL)
   let lexical = scope
-  const resolveObject = (e: TsExpression): Value | undefined => {
+  const resolveObject = async (e: TsExpression): Promise<Value | undefined> => {
     const u = unwrapExpr(ts, e)
     if (u.kind === ts.SyntaxKind.ThisKeyword) return self
     if (ts.isPropertyAccessExpression(u)) {
-      const v = resolveObject(u.expression)
+      const v = await resolveObject(u.expression)
       if (v?.kind !== "ref") return
       const object = initial.heap.get(v.id)
-      if (object?.classObject) return object.fields.get(propertyKey(m, u.name, lexical))
-      if (object) return m.getField(initial, v.id, u.name.text)
+      if (object?.classObject) return object.fields.get(await propertyKey(m, u.name, lexical))
+      if (object) return await m.getField(initial, v.id, u.name.text)
     }
-    const k = key(u)
+    const k = await key(u)
     return k !== undefined ? (lexical?.bindings.get(k) ?? initial.cells.get(k)) : undefined
   }
-  const markObject = (e: TsExpression, mayIntroduceHoles: boolean): void => {
-    const ref = resolveObject(e)
+  const markObject = async (e: TsExpression, mayIntroduceHoles: boolean): Promise<void> => {
+    const ref = await resolveObject(e)
     if (ref?.kind === "ref") {
       objects.add(ref.id)
       if (mayIntroduceHoles) mayMakeHoles.add(ref.id)
@@ -148,60 +149,60 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
           if (mayIntroduceHoles) mayMakeHoles.add(id)
         }
   }
-  const mutate = (e: TsExpression, source?: TsExpression, numeric = false): void => {
+  const mutate = async (e: TsExpression, source?: TsExpression, numeric = false): Promise<void> => {
     const n = unwrapExpr(ts, e)
     if (ts.isIdentifier(n)) {
-      const k = symbolCell(m, n)
+      const k = await symbolCell(m, n)
       if (k === undefined) reasons.add("unresolved loop-carried write")
       else {
         cells.add(k)
         const deps = depends.get(k) ?? new Set()
-        if (source !== undefined) for (const r of readCells(m, source)) deps.add(r)
+        if (source !== undefined) for (const r of await readCells(m, source)) deps.add(r)
         depends.set(k, deps)
       }
     } else if (ts.isPropertyAccessExpression(n)) {
-      const ref = resolveObject(n.expression)
+      const ref = await resolveObject(n.expression)
       const stored = ref?.kind === "ref" ? initial.heap.get(ref.id) : undefined
       if (ref?.kind === "ref" && stored?.classObject) {
-        const name = propertyKey(m, n.name, lexical)
+        const name = await propertyKey(m, n.name, lexical)
         if (classMember(initial, ref, name)?.kind === "accessor") {
           reasons.add("loop assigns through a class accessor")
-          markObject(n.expression, true)
+          await markObject(n.expression, true)
           return
         }
         const fields = recordFields.get(ref.id) ?? new Map<JsPropertyKey, boolean>()
         fields.set(name, (fields.get(name) ?? true) && numeric)
         recordFields.set(ref.id, fields)
-      } else markObject(n.expression, true)
-    } else if (ts.isElementAccessExpression(n)) markObject(n.expression, true)
+      } else await markObject(n.expression, true)
+    } else if (ts.isElementAccessExpression(n)) await markObject(n.expression, true)
     else reasons.add("destructuring assignment in loop")
   }
   const inlined = new Set<TsNode>()
-  const visit = (n: TsNode): void => {
+  const visit = async (n: TsNode): Promise<void> => {
     if (ts.isFunctionLike(n)) return
-    if (ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isSwitchStatement(n)) ctrl(ts.isConditionalExpression(n) ? n.condition : n.expression)
+    if (ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isSwitchStatement(n)) await ctrl(ts.isConditionalExpression(n) ? n.condition : n.expression)
     if (
       ts.isBinaryExpression(n) &&
       (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
         n.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
         n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
     )
-      ctrl(n.left)
+      await ctrl(n.left)
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) {
-      const id = symbolCell(m, n.name)
-      if (id !== undefined) depends.set(id, readCells(m, n.initializer))
+      const id = await symbolCell(m, n.name)
+      if (id !== undefined) depends.set(id, await readCells(m, n.initializer))
     }
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) mutate(n.left, n.right)
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) await mutate(n.left, n.right)
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken))
-      mutate(n.operand, undefined, true)
+      await mutate(n.operand, undefined, true)
     if (ts.isCallExpression(n)) {
       const e = unwrapExpr(ts, n.expression)
       if (ts.isPropertyAccessExpression(e)) {
         const name = e.name.text
-        const owner = resolveObject(e.expression)
+        const owner = await resolveObject(e.expression)
         const object = owner?.kind === "ref" ? initial.heap.get(owner.id) : undefined
         if (owner?.kind === "ref" && object?.classObject) {
-          const key = propertyKey(m, e.name, lexical)
+          const key = await propertyKey(m, e.name, lexical)
           const method = classMember(initial, owner, key)
           const bound = object.fields.get(key)
           const fn = bound?.kind === "fn" ? bound : method?.kind === "method" ? method.method : undefined
@@ -213,16 +214,16 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
                 oldLexical = lexical
               self = fn.binding?.receiver ?? owner
               lexical = fn.scope
-              visit(fn.fn.body)
+              await visit(fn.fn.body)
               self = oldSelf
               lexical = oldLexical
               inlined.delete(fn.fn)
             } else reasons.add("loop contains recursively mutating class calls")
           } else reasons.add("loop has an unresolved class call target")
-          ts.forEachChild(n, visit)
+          await forEachChildAsync(n, visit)
           return
         }
-        if (/^(?:push|pop|unshift|shift|splice|sort|reverse|fill|copyWithin|delete|set|add|clear)$/.test(name)) markObject(e.expression, false)
+        if (/^(?:push|pop|unshift|shift|splice|sort|reverse|fill|copyWithin|delete|set|add|clear)$/.test(name)) await markObject(e.expression, false)
         else if (
           !/^(?:length|at|slice|substring|indexOf|lastIndexOf|findIndex|findLastIndex|find|findLast|has|get|log|warn|debug|error|info|isNaN|isFinite|isSafeInteger|isInteger|min|max|abs|ceil|floor|trunc|sqrt|resolve)$/.test(
             name
@@ -235,9 +236,9 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
             }
         }
       } else if (ts.isIdentifier(e)) {
-        const id = symbolCell(m, e)
+        const id = await symbolCell(m, e)
         const bound = id !== undefined ? initial.cells.get(id) : undefined
-        const fn = bound?.kind === "fn" ? bound.fn : m.prog.resolveCalleeDecl(n)
+        const fn = bound?.kind === "fn" ? bound.fn : await m.prog.resolveCalleeDecl(n)
         // A helper can mutate a captured collection without assigning to
         // its binding. Include transitive writes even on paths first taken
         // after the exact prefix. Resolve the closure's own lexical scope.
@@ -245,8 +246,8 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
           inlined.add(fn)
           const oldLexical = lexical
           if (bound?.kind === "fn") lexical = bound.scope
-          for (const k of assignedCells(m, fn.body)) cells.add(k)
-          visit(fn.body)
+          for (const k of await assignedCells(m, fn.body)) cells.add(k)
+          await visit(fn.body)
           lexical = oldLexical
           inlined.delete(fn)
         }
@@ -265,16 +266,16 @@ export const scanWrites = (m: FloatModel, node: LoopNode, initial: FlowState, sc
         }
       reasons.add("suspension in the loop may change captured state")
     }
-    ts.forEachChild(n, visit)
+    await forEachChildAsync(n, visit)
   }
   const guard = ts.isForStatement(node) ? node.condition : ts.isForOfStatement(node) || ts.isForInStatement(node) ? undefined : node.expression
   if (guard !== undefined) {
-    ctrl(guard)
-    visit(guard)
+    await ctrl(guard)
+    await visit(guard)
   }
-  if (ts.isForOfStatement(node) || ts.isForInStatement(node)) ctrl(node.expression)
-  visit(node.statement)
-  if (ts.isForStatement(node) && node.incrementor !== undefined) visit(node.incrementor)
+  if (ts.isForOfStatement(node) || ts.isForInStatement(node)) await ctrl(node.expression)
+  await visit(node.statement)
+  if (ts.isForStatement(node) && node.incrementor !== undefined) await visit(node.incrementor)
   for (const k of control) for (const d of depends.get(k) ?? []) control.add(d)
   return { cells, objects, recordFields, control, mayMakeHoles, reasons, readsContents }
 }
@@ -401,7 +402,7 @@ export const widenLoop = (m: FloatModel, state: FlowState, writes: LoopWrites): 
   return { state: wide, tracked }
 }
 
-export const controlTerms = (m: FloatModel, writes: LoopWrites, exact: FlowState, post: FlowState): readonly Term[] | undefined => {
+export const controlTerms = async (m: FloatModel, writes: LoopWrites, exact: FlowState, post: FlowState): Promise<readonly Term[] | undefined> => {
   const same: Term[] = []
   const binding = (a: Value, b: Value): boolean => {
     same.push(term("same", a.nil, b.nil), term("same", a.undef, b.undef))
@@ -442,8 +443,8 @@ export const controlTerms = (m: FloatModel, writes: LoopWrites, exact: FlowState
         const ptr = value({ kind: "ref", id })
         for (let k = 0; k < size; k++) {
           const pos = literal(k)
-          const was = readIndexed(m, exact, ptr, pos)
-          const now = readIndexed(m, post, ptr, pos)
+          const was = await readIndexed(m, exact, ptr, pos)
+          const now = await readIndexed(m, post, ptr, pos)
           const eq = equalValues(was, now, "same")
           if (!eq) return
           same.push(term("same", hasIndex(m, exact, ptr, pos), hasIndex(m, post, ptr, pos)), eq)

@@ -1,4 +1,4 @@
-import type { BinaryExpression, PostfixUnaryExpression, PrefixUnaryExpression } from "typescript"
+import type { BinaryExpression, PostfixUnaryExpression, PrefixUnaryExpression } from "../../../lang/ts"
 import type { CssSite } from "../../../extract/css/syntax"
 import { DomNode, Unsupported } from "./model"
 import { Collection, JsError, Native, UnknownValue, expectPrimitive, isPrimitive, truth, type Primitive, type Scope, type Value } from "./values"
@@ -81,7 +81,7 @@ const numeric = (left: Primitive, right: Primitive, operator: string, site: CssS
   }
 }
 
-export const binary = function* (vm: DomVm, e: BinaryExpression, scope: Scope): Eval {
+export const binary = async function* (vm: DomVm, e: BinaryExpression, scope: Scope): Eval {
   const site = vm.site(e)
   const op = e.operatorToken.getText()
   if (["=", "+=", "-=", "*=", "/=", "%=", "||=", "&&=", "??="].includes(op)) {
@@ -133,7 +133,7 @@ export const binary = function* (vm: DomVm, e: BinaryExpression, scope: Scope): 
   return result
 }
 
-export const unary = function* (vm: DomVm, e: PrefixUnaryExpression | PostfixUnaryExpression, scope: Scope): Eval {
+export const unary = async function* (vm: DomVm, e: PrefixUnaryExpression | PostfixUnaryExpression, scope: Scope): Eval {
   const { ts } = vm
   const site = vm.site(e)
   const K = ts.SyntaxKind

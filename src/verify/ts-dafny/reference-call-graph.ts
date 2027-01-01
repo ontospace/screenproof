@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { lowerExpressionMethods } from "./expression-methods"
 import type { ExprLowerCtx } from "./lower-expr"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
@@ -9,7 +10,11 @@ import type { IrFunction, TrustBoundaryNote } from "./types"
 
 /** Once lexical module resolution has found the bodies, close the set of
  * callers whose source needs to preserve identities across a boundary. */
-export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: ReadonlyMap<string, ExprLowerCtx>, trustNotes: TrustBoundaryNote[]): IrFunction[] => {
+export const lowerReferenceCalls = async (
+  functions: readonly IrFunction[],
+  contexts: ReadonlyMap<string, ExprLowerCtx>,
+  trustNotes: TrustBoundaryNote[]
+): Promise<IrFunction[]> => {
   const originals = new Map(functions.map((fn) => [fn.dafnyName, fn]))
   const shapes = createReferenceShapes(functions[0] ? contexts.get(functions[0].dafnyName)?.typeDecls : undefined)
   const used = new Set(originals.keys())
@@ -54,7 +59,7 @@ export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: 
   }
   const returnTypes = new Map(functions.map((fn) => [fn.dafnyName, fn.returnType]))
   const context = (fn: IrFunction): ExprLowerCtx => ({ ...contexts.get(fn.dafnyName)!, freshTemp: fresh, fnReturnTypes: returnTypes })
-  const previews = new Map(functions.map((fn) => [fn.dafnyName, lowerReferenceIdentity(fn, context(fn))]))
+  const previews = new Map(await mapAsync(functions, async (fn) => [fn.dafnyName, await lowerReferenceIdentity(fn, context(fn))]))
   const pending = functions
     .filter((fn) => {
       const preview = previews.get(fn.dafnyName)!
@@ -86,14 +91,14 @@ export const lowerReferenceCalls = (functions: readonly IrFunction[], contexts: 
     trustNotes.push(note)
     return { ...fn, trustNotes: [...fn.trustNotes, note] }
   }
-  const composedFunctions = functions.map((fn) => {
+  const composedFunctions = await mapAsync(functions, async (fn) => {
     const ctx = context(fn)
     const preview = previews.get(fn.dafnyName)!
     if (!localArrayEdits.has(fn.dafnyName) && ![...(calls.get(fn.dafnyName) ?? [])].some((name) => selected.has(name))) return finish(preview, "unsupported-stmt")
-    const composed = expandReferenceCalls(proveScalarCongruence(fn, ctx, find), ctx, find, expand, fresh)
+    const composed = await expandReferenceCalls(proveScalarCongruence(fn, ctx, find), ctx, find, expand, fresh)
     if (composed.reason !== undefined) return finish(composed, "unlowerable-call")
     for (const note of composed.fn.trustNotes) if (!fn.trustNotes.includes(note)) trustNotes.push(note)
-    return finish(composed.fn === fn ? preview : lowerReferenceIdentity(composed.fn, ctx), "unsupported-stmt")
+    return finish(composed.fn === fn ? preview : await lowerReferenceIdentity(composed.fn, ctx), "unsupported-stmt")
   })
   return lowerExpressionMethods(composedFunctions, fresh, functions[0] && contexts.get(functions[0].dafnyName)?.typeDecls)
 }

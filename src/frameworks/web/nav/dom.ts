@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { CssDocument, DocumentElement } from "../../../extract/css/document"
 import type { BlobStore } from "./blob"
 import { ElementValue, isForm } from "./elements"
@@ -163,14 +163,14 @@ export class DOM {
     if (!(target instanceof EventTargetValue)) return undefined
     if (eventMethods.has(key))
       return {
-        value: new Native(`${target.type}.${key}`, (args, at, self) => {
+        value: new Native(`${target.type}.${key}`, async (args, at, self) => {
           if (self !== target) throw new JavaScriptThrow(undefined, "TypeError")
           if (key === "dispatchEvent" && isForm(target) && args[0] instanceof EventValue && args[0].event === "submit") {
             const queue = this.vm().schedule
             const attempt = this.form.forms.newAttempt()
-            return queue.within({ ...queue.context, form: target.id, attempt }, () => this.events.invoke(target, key, args, at))
+            return await queue.within({ ...queue.context, form: target.id, attempt }, async () => await this.events.invoke(target, key, args, at))
           }
-          return this.events.invoke(target, key, args, at)
+          return await this.events.invoke(target, key, args, at)
         }),
       }
     if (localEventProperties.has(key)) return { value: target.fields.get(key) ?? null }
@@ -183,7 +183,7 @@ export class DOM {
       if (key === "readyState") return { value: "complete" }
       if (key === "createElement" || key === "getElementById")
         return {
-          value: new Native(`document.${key}`, ([value], at, self) => {
+          value: new Native(`document.${key}`, async ([value], at, self) => {
             if (self !== target) throw new JavaScriptThrow(undefined, "TypeError")
             const text = this.routes.text(value, at)
             if (key === "getElementById") return target.descendants.find((part) => part.attrs.get("id") === text) ?? null
@@ -199,16 +199,16 @@ export class DOM {
     }
     if (target.tag === "img" && key === "decode")
       return {
-        value: new Native("image.decode", (_args, _at, self) => {
+        value: new Native("image.decode", async (_args, _at, self) => {
           if (self !== target) throw new JavaScriptThrow(undefined, "TypeError")
           return this.resources.decode(target)
         }),
       }
     if (elementMethods.has(key) || nativeControlMethods.has(key))
       return {
-        value: new Native(`${target.tag}.${key}`, (args, at, self) => {
+        value: new Native(`${target.tag}.${key}`, async (args, at, self) => {
           if (self !== target) throw new JavaScriptThrow(undefined, "TypeError")
-          return this.elementCall(target, key, args, at)
+          return await this.elementCall(target, key, args, at)
         }),
       }
     if (key === "isConnected") return { value: target.connected }
@@ -233,11 +233,11 @@ export class DOM {
   formMethod(key: string): Native {
     const found = this.nativeFormMethods.get(key)
     if (found !== undefined) return found
-    const method = new Native(`HTMLFormElement.prototype.${key}`, ([value], at, self) => {
+    const method = new Native(`HTMLFormElement.prototype.${key}`, async ([value], at, self) => {
       if (!isForm(self)) throw new JavaScriptThrow(undefined, "TypeError")
-      if (key === "submit") this.form.submit(self, undefined, true, at)
-      else if (key === "requestSubmit") this.form.request(self, value, at)
-      else return this.form.valid(self, at)
+      if (key === "submit") await this.form.submit(self, undefined, true, at)
+      else if (key === "requestSubmit") await this.form.request(self, value, at)
+      else return await this.form.valid(self, at)
       return undefined
     })
     this.nativeFormMethods.set(key, method)
@@ -265,7 +265,7 @@ export class DOM {
     return true
   }
 
-  private elementCall(target: ElementValue, key: string, args: readonly Value[], node: Node): Value {
+  private async elementCall(target: ElementValue, key: string, args: readonly Value[], node: Node): Promise<Value> {
     const arg = args[0]
     switch (key) {
       case "append":
@@ -310,20 +310,20 @@ export class DOM {
         target.fields.set("customValidity", this.routes.text(arg, node))
         return undefined
       case "click":
-        this.click(target, node)
+        await this.click(target, node)
         return undefined
       default:
         throw new Boundary(`DOM method '${key}' is outside this lowering.`, node)
     }
   }
 
-  click(target: ElementValue, node: Node): void {
+  async click(target: ElementValue, node: Node): Promise<void> {
     const queue = this.vm().schedule
     if (target.clicking || this.form.disabled(target)) return
     target.clicking = true
     try {
       const event = new EventValue("click", true, true)
-      if (!this.events.dispatch(target, event, node)) return
+      if (!(await this.events.dispatch(target, event, node))) return
       if (target.tag === "a" && target.attrs.has("href")) {
         const input = target.attrs.get("href")
         const site = target.attrSites.get("href") ?? target.site
@@ -337,16 +337,16 @@ export class DOM {
       }
       if (this.form.submitter(target)) {
         const form = this.form.owner(target)
-        if (form !== undefined) this.form.submit(form, target, false, node, target.site)
+        if (form !== undefined) await this.form.submit(form, target, false, node, target.site)
       }
     } finally {
       target.clicking = false
     }
   }
 
-  mount(value: Value, root = "root"): void {
+  async mount(value: Value, root = "root"): Promise<void> {
     const rendered = new Set<string>()
-    this.reconcile(value, this.body, root, rendered)
+    await this.reconcile(value, this.body, root, rendered)
     for (const [key, element] of this.mounted) {
       if (!(key.startsWith(root + ".") || key.startsWith(root + ":")) || rendered.has(key)) continue
       element.detach()
@@ -354,9 +354,9 @@ export class DOM {
     }
   }
 
-  private reconcile(value: Value, parent: ElementValue, key: string, rendered: Set<string>): void {
+  private async reconcile(value: Value, parent: ElementValue, key: string, rendered: Set<string>): Promise<void> {
     if (Array.isArray(value)) {
-      for (const [index, item] of value.entries()) this.reconcile(item, parent, `${key}.${index}`, rendered)
+      for (const [index, item] of value.entries()) await this.reconcile(item, parent, `${key}.${index}`, rendered)
       return
     }
     if (!(value instanceof VirtualElement)) return
@@ -382,7 +382,7 @@ export class DOM {
       if (prop === "dangerouslySetInnerHTML") throw new Boundary("Injected JSX markup needs an HTML parse and mount projection.", value.node)
       if (prop === "ref") {
         if (input instanceof RecordValue) input.fields.set("current", element)
-        else if (isCallable(input)) this.vm().invoke(input, [element], value.node)
+        else if (isCallable(input)) await this.vm().invoke(input, [element], value.node)
         else if (input != null) throw new Boundary("The JSX ref needs a modeled object or callback.", value.node)
       } else if (prop.startsWith("on")) this.events.set(element, prop.slice(2).toLowerCase(), input, true)
       else if (prop === "className") this.attributes(element, "class", input, value.node)
@@ -392,7 +392,7 @@ export class DOM {
         else this.attributes(element, prop, input, value.node)
       }
     }
-    this.reconcile([...value.children], element, anchor, rendered)
+    await this.reconcile([...value.children], element, anchor, rendered)
   }
 
   userTasks(node: Node, formsEnabled: boolean, clicksEnabled: boolean): void {
@@ -400,19 +400,19 @@ export class DOM {
     for (const element of this.document.descendants) {
       if (formsEnabled && isForm(element) && !this.scheduledForms.has(element) && [element, ...element.ancestors, this.window].some((target) => target.listens("submit"))) {
         this.scheduledForms.add(element)
-        const fire = (): void => {
+        const fire = async (): Promise<void> => {
           if (!element.connected) return
           const buttons = this.form.associated(element).filter((target) => this.form.submitter(target))
           const button = buttons.find((target) => !this.form.disabled(target))
-          if (button !== undefined) this.click(button, node)
-          else if (buttons.length === 0) this.form.submit(element, undefined, false, node, element.site)
+          if (button !== undefined) await this.click(button, node)
+          else if (buttons.length === 0) await this.form.submit(element, undefined, false, node, element.site)
         }
         queue.task(
           "user",
           0,
           "first submit intent",
-          () => {
-            fire()
+          async () => {
+            await fire()
             queue.task("user", 0, "second submit intent", fire, {})
           },
           {}
@@ -424,8 +424,8 @@ export class DOM {
           "user",
           0,
           "click on registered target",
-          () => {
-            if (element.connected) this.click(element, element.originNode ?? node)
+          async () => {
+            if (element.connected) await this.click(element, element.originNode ?? node)
           },
           {}
         )

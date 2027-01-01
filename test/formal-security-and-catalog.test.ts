@@ -1,9 +1,10 @@
 // Formal Z3 security verifier and deep catalog completeness regression tests.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { RULE_CATALOG } from "../src/bin/catalog"
 import { verifyAuthProtocol, verifyPermissionXsLeak, verifyTenantPurge } from "../src/verify/deep/security/index"
 import { findZ3Binary } from "../src/verify/smt"
@@ -28,7 +29,7 @@ const collectLiteralStrings = (node: ts.TypeNode, out: Set<string>): void => {
   else if (ts.isUnionTypeNode(node)) for (const t of node.types) collectLiteralStrings(t, out)
 }
 
-const collectEmittedDeepCodes = (): Map<string, string> => {
+const collectEmittedDeepCodes = async (): Promise<Map<string, string>> => {
   const emitted = new Map<string, string>()
   const knownPrefixes = ["react-", "commit-order-", "concurrent-", "controlled-", "identity-leak-", "resource-leak-"]
   for (const abs of walkTsFiles(DEEP_DIR)) {
@@ -37,7 +38,7 @@ const collectEmittedDeepCodes = (): Map<string, string> => {
     if (!["react-tree", "security", "concurrency", "systems", "jank"].includes(suite)) continue
     const prefix = suite === "react-tree" ? "deep/react/" : `deep/${suite}/`
     const text = readFileSync(abs, "utf8")
-    const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, abs.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const sf = await parseSource(rel, text)
     const add = (raw: string): void => {
       if (
         raw.length > 0 &&
@@ -205,12 +206,12 @@ describe("formal Z3 deep security verifiers", () => {
 })
 
 describe("deep rule catalog completeness", () => {
-  test("every emitted code under src/verify/deep/ is registered in RULE_CATALOG with zero duplicates", () => {
+  test("every emitted code under src/verify/deep/ is registered in RULE_CATALOG with zero duplicates", async () => {
     const ids = RULE_CATALOG.map((r) => r.id)
     const unique = new Set(ids)
     expect(unique.size).toBe(ids.length)
 
-    const emitted = collectEmittedDeepCodes()
+    const emitted = await collectEmittedDeepCodes()
     expect(emitted.size).toBeGreaterThanOrEqual(105)
     const missing: string[] = []
     for (const [id, rel] of emitted) {

@@ -75,14 +75,14 @@ export const addThen = (rt: Runtime, s: RunState, f: Frame, at: TsNode, name: "t
     ...(s.effectOwner !== undefined ? { owner: s.effectOwner } : {}),
     ...(s.transitionOrigin === undefined ? {} : { transitionOrigin: s.transitionOrigin }),
     ...(waitsFor !== undefined ? { waitsFor } : {}),
-    run: (state) =>
-      chain(promisePossibilities(state, at, recv), (a, resolution) => {
+    run: async (state) =>
+      await chain(promisePossibilities(state, at, recv), async (a, resolution) => {
         const callback = name === "finally" ? args[0] : resolution.kind === "fulfilled" ? (name === "then" ? args[0] : undefined) : name === "then" ? args[1] : args[0]
         if (callback === undefined || callback.kind === "literal") {
           settle(a, id, resolution)
           return done(a, UNDEFINED)
         }
-        return invoke(rt, a, f, at, callback, name === "finally" ? [] : [resolution.value], true).flatMap((produced) => {
+        return (await invoke(rt, a, f, at, callback, name === "finally" ? [] : [resolution.value], true)).flatMap((produced) => {
           const result = asSettlement(produced, name === "finally" ? resolution : undefined)
           if (result === undefined) return [produced]
           settle(produced.state, id, result)

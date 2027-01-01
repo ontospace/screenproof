@@ -6,7 +6,7 @@ import { verifyEngineReceipt } from "../src/receipt"
 import { sourceBatch } from "../src/standard/define"
 
 const execute = sourceBatch("test-web-fetch", fetchRules, "source", runFetch).rules[0]!.analysis!.run
-const run = (
+const run = async (
   id: FetchRule,
   source: string | Readonly<Record<string, string>>,
   config: Readonly<Record<string, unknown>> = {},

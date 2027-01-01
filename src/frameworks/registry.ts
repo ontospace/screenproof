@@ -1,4 +1,5 @@
 // Registry and runner for modular Screenproof framework plugins.
+import { filterAsync } from "../lang/ts/async"
 import { createPluginAstSync, type PluginAstFile } from "../plugins/ast"
 import { checkAnalysisEvidence } from "../kernel/analysis-evidence"
 import { isSelected, mergeAnalyses } from "../kernel/analysis"
@@ -63,7 +64,7 @@ export const withFrameworkParseAst = (ctx: FrameworkVerifyContext, ts: TsModule 
   for (const f of ctx.tsxFiles) {
     if (!fileIndex.has(f.path)) fileIndex.set(f.path, f)
   }
-  const parsedCache = new Map<string, { readonly code: string; readonly ast: PluginAstFile }>()
+  const parsedCache = new Map<string, { readonly code: string; readonly ast: Promise<PluginAstFile> }>()
   const resolveFile = (fileOrPath: string | FrameworkSourceFile): FrameworkSourceFile | undefined => {
     if (typeof fileOrPath !== "string") return fileOrPath
     const indexed = fileIndex.get(fileOrPath)
@@ -71,14 +72,14 @@ export const withFrameworkParseAst = (ctx: FrameworkVerifyContext, ts: TsModule 
     const code = ctx.project?.readFile(fileOrPath)
     return code !== undefined ? { path: fileOrPath, code } : undefined
   }
-  const parseAst = (fileOrPath: string | FrameworkSourceFile): PluginAstFile | undefined => {
+  const parseAst = async (fileOrPath: string | FrameworkSourceFile): Promise<PluginAstFile | undefined> => {
     const file = resolveFile(fileOrPath)
     if (file === undefined) return undefined
     const hit = parsedCache.get(file.path)
-    if (hit !== undefined && hit.code === file.code) return hit.ast
+    if (hit !== undefined && hit.code === file.code) return await hit.ast
     const ast = createPluginAstSync(ts, file.path, file.code, file.sourceFile, sharedAstCache)
     parsedCache.set(file.path, { code: file.code, ast })
-    return ast
+    return await ast
   }
   return { ...ctx, astCache: sharedAstCache, parseAst }
 }
@@ -87,8 +88,8 @@ export const withFrameworkParseAst = (ctx: FrameworkVerifyContext, ts: TsModule 
 export const runFrameworkPlugins = async (ctx: FrameworkVerifyContext, phase?: FrameworkPhase): Promise<FrameworkVerifyOutput> => {
   const ts = ctx.parseAst !== undefined ? undefined : await loadTypeScript()
   const enriched = withFrameworkParseAst(ctx, ts)
-  const active = getFrameworkPlugins(phase).filter((plugin) => plugin.cue(enriched))
-  const results = await Promise.all(active.map((plugin) => runFramework(plugin, enriched)))
+  const active = await filterAsync(getFrameworkPlugins(phase), async (plugin) => await plugin.cue(enriched))
+  const results = await Promise.all(active.map(async (plugin) => runFramework(plugin, enriched)))
   const { findings, proved } = mergeAnalyses(results)
   const coveredRuleIds = new Set<string>()
   const trustBoundary: TrustBoundaryItem[] = []

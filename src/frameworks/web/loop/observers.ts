@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { ListValue, RecordValue, Scope, ScriptThrow, isScalar, scalar, string, truth, undef, type Realm, type Run, type Value } from "../storage/values"
 import { LoopElement, field } from "./dom-values"
@@ -179,7 +179,7 @@ export class LoopObservers {
     }
   }
 
-  *deliverMutations(): Run<void> {
+  async *deliverMutations(): Run<void> {
     this.mutationQueued = false
     const active = [...this.notify].sort((a, b) => a.created - b.created)
     this.notify.clear()
@@ -197,7 +197,7 @@ export class LoopObservers {
         "Deliver MutationObserver records",
         site,
         parent,
-        function* (this: LoopObservers) {
+        async function* (this: LoopObservers) {
           const { vm } = this
           vm.loop.mark("deliver mutation records", site, { count: rows.length })
           yield* this.call(handle.callback, [new ListValue(rows.map(({ record }) => record)), handle], handle, handle.node, handle.realm)
@@ -272,7 +272,7 @@ export class LoopObservers {
     this.requestRender(this.vm.site(observer.node), this.resizeCause)
   }
 
-  *deliverResize(): Run<void> {
+  async *deliverResize(): Run<void> {
     let shallowest = 0
     // Each delivery advances past a deeper observed target. A changed
     // shallower target is skipped and diagnosed for this render update.
@@ -339,9 +339,9 @@ export class LoopObservers {
           "Deliver resize observations",
           this.vm.site(handle.node),
           parent,
-          function* (this: LoopObservers) {
+          async function* (this: LoopObservers) {
             yield* this.call(handle.callback, [new ListValue(entries), handle], handle, handle.node, handle.realm)
-            this.vm.loop.callbackCheckpoint(handle.realm)
+            await this.vm.loop.callbackCheckpoint(handle.realm)
           }.bind(this)
         )
         if (this.vm.loop.stopped) return
@@ -349,7 +349,7 @@ export class LoopObservers {
     }
   }
 
-  *call(callback: Value, args: readonly Value[], receiver: Value, node: Node, realm: Realm): Run<void> {
+  async *call(callback: Value, args: readonly Value[], receiver: Value, node: Node, realm: Realm): Run<void> {
     try {
       yield* this.vm.invoke(callback, args, receiver, node, this.vm.frame(realm, new Scope()))
     } catch (error) {

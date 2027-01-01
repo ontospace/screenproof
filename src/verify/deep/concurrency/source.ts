@@ -1,4 +1,5 @@
-import type { CallExpression, Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { CallExpression, Expression, FunctionLikeDeclaration, Identifier, Node, SourceFile } from "../../../lang/ts"
 import { lineOf, unwrapExpr, type TsModule } from "../../ast-utils"
 import { createDataflowProgram, type DataflowProgram } from "../../ts-dataflow"
 
@@ -9,12 +10,12 @@ export interface SourceModel {
   readonly calls: readonly CallExpression[]
   readonly functions: readonly FunctionLikeDeclaration[]
   readonly nodes: readonly Node[]
-  readonly key: (node: Identifier) => string
-  readonly api: (expr: Expression, aliases?: ReadonlySet<Node>) => string | undefined
-  readonly expression: (expr: Expression, aliases?: ReadonlySet<Node>) => Expression
-  readonly fn: (node: Node | undefined) => FunctionLikeDeclaration | undefined
+  readonly key: (node: Identifier) => Promise<string>
+  readonly api: (expr: Expression, aliases?: ReadonlySet<Node>) => Promise<string | undefined>
+  readonly expression: (expr: Expression, aliases?: ReadonlySet<Node>) => Promise<Expression>
+  readonly fn: (node: Node | undefined) => Promise<FunctionLikeDeclaration | undefined>
   readonly line: (node: Node) => number
-  readonly reachable: (node: Node) => boolean
+  readonly reachable: (node: Node) => Promise<boolean>
 }
 
 export const isBody = (ts: TsModule, n: Node): n is FunctionLikeDeclaration =>
@@ -66,8 +67,8 @@ const ambientApis = new Map([
   ["client", "transport"],
 ])
 
-export const sourceModel = function (ts: TsModule, fileName: string, source: string): SourceModel {
-  const program = createDataflowProgram(ts, [{ path: fileName, code: source }])
+export const sourceModel = async function (ts: TsModule, fileName: string, source: string): Promise<SourceModel> {
+  const program = await createDataflowProgram(ts, [{ path: fileName, code: source }])
   const sf = program.getSourceFile(fileName)!
   const calls: CallExpression[] = []
   const functions: FunctionLikeDeclaration[] = []
@@ -80,19 +81,19 @@ export const sourceModel = function (ts: TsModule, fileName: string, source: str
     ts.forEachChild(node, visit)
   }
   visit(sf)
-  const declaration = (id: Identifier): Node | undefined => {
-    const sym = program.checker.getSymbolAtLocation(id)
+  const declaration = async (id: Identifier): Promise<Node | undefined> => {
+    const sym = await program.checker.getSymbolAtLocation(id)
     return sym?.valueDeclaration ?? sym?.declarations?.[0]
   }
   const constant = (decl: Node | undefined): Expression | undefined =>
     decl && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 ? decl.initializer : undefined
-  const expression: SourceModel["expression"] = (expr, aliases = new Set()) => {
+  const expression: SourceModel["expression"] = async (expr, aliases = new Set()) => {
     const value = unwrapExpr(ts, expr)
     if (!ts.isIdentifier(value)) return value
-    const decl = declaration(value)
+    const decl = await declaration(value)
     const init = constant(decl)
     if (!decl || !init || aliases.has(decl)) return value
-    return expression(init, new Set([...aliases, decl]))
+    return await expression(init, new Set([...aliases, decl]))
   }
   const importApi = function (decl: Node): string | undefined {
     let root: Node | undefined = decl
@@ -105,24 +106,24 @@ export const sourceModel = function (ts: TsModule, fileName: string, source: str
     if (ts.isImportClause(decl)) return pkg === "swr" ? "swr.useSWR" : pkg
     return undefined
   }
-  const api: SourceModel["api"] = (expr, aliases = new Set()) => {
+  const api: SourceModel["api"] = async (expr, aliases = new Set()) => {
     const e = unwrapExpr(ts, expr)
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       const prop = ts.isPropertyAccessExpression(e) ? e.name.text : ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression.text : undefined
-      const owner = api(e.expression, aliases)
+      const owner = await api(e.expression, aliases)
       if (prop === undefined || owner === undefined) return undefined
       if (["window", "globalThis", "self"].includes(owner)) return prop
       return `${owner}.${prop}`
     }
     if (ts.isCallExpression(e)) {
-      const target = api(e.expression, aliases)
+      const target = await api(e.expression, aliases)
       if (target === "query.useQueryClient" || target === "query.QueryClient") return "queryClient"
       if (target === "router.useRouter") return "router"
       if (target === "router.useNavigate") return "navigate"
       return undefined
     }
     if (!ts.isIdentifier(e)) return undefined
-    const decl = declaration(e)
+    const decl = await declaration(e)
     if (!decl || decl.getSourceFile() !== sf) return ambientApis.get(e.text) ?? e.text
     const declarationStatement = ts.isVariableDeclaration(decl) ? decl.parent.parent : decl
     if (
@@ -134,30 +135,30 @@ export const sourceModel = function (ts: TsModule, fileName: string, source: str
     if (imported !== undefined) return imported
     if (aliases.has(decl)) return undefined
     const init = constant(decl)
-    if (init !== undefined) return api(init, new Set([...aliases, decl]))
+    if (init !== undefined) return await api(init, new Set([...aliases, decl]))
     if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)) {
       const init = constant(decl.parent.parent)
-      const base = init ? api(init, new Set([...aliases, decl])) : undefined
-      const name = decl.propertyName ?? decl.name
+      const base = init ? await api(init, new Set([...aliases, decl])) : undefined
+      const name = decl.propertyName ?? decl.name!
       if (base && (ts.isIdentifier(name) || ts.isStringLiteralLike(name))) return `${base}.${name.text}`
     }
     return undefined
   }
-  const fn: SourceModel["fn"] = (node) => {
+  const fn: SourceModel["fn"] = async (node) => {
     if (!node) return undefined
     if (isBody(ts, node) && node.body) return node
     if (!ts.isExpression(node)) return undefined
-    const e = expression(node)
+    const e = await expression(node)
     if (isBody(ts, e) && e.body) return e
     if (!ts.isIdentifier(e)) return undefined
-    const decl = declaration(e)
+    const decl = await declaration(e)
     return decl && isBody(ts, decl) && decl.body ? decl : undefined
   }
-  const reachable: SourceModel["reachable"] = (node) => {
+  const reachable: SourceModel["reachable"] = async (node) => {
     let child = node
     for (let parent = node.parent; parent; parent = parent.parent) {
       if (ts.isIfStatement(parent) || ts.isConditionalExpression(parent)) {
-        const test = program.isKnownConstantBool(ts.isIfStatement(parent) ? parent.expression : parent.condition)
+        const test = await program.isKnownConstantBool(ts.isIfStatement(parent) ? parent.expression : parent.condition)
         if (ts.isIfStatement(parent)) {
           if ((child === parent.thenStatement && test === false) || (child === parent.elseStatement && test === true)) return false
         } else if ((child === parent.whenTrue && test === false) || (child === parent.whenFalse && test === true)) return false
@@ -172,7 +173,20 @@ export const sourceModel = function (ts: TsModule, fileName: string, source: str
     }
     return true
   }
-  return { ts, sf, program, calls, functions, nodes, api, expression, fn, reachable, key: (id) => program.symbolId(id) ?? `ambient:${id.text}`, line: (n) => lineOf(sf, n) }
+  return {
+    ts,
+    sf,
+    program,
+    calls,
+    functions,
+    nodes,
+    api,
+    expression,
+    fn,
+    reachable,
+    key: async (id) => (await program.symbolId(id)) ?? `ambient:${id.text}`,
+    line: (n) => lineOf(sf, n),
+  }
 }
 
 export const propertyName = function (ts: TsModule, name: Node): string | undefined {
@@ -181,14 +195,14 @@ export const propertyName = function (ts: TsModule, name: Node): string | undefi
   return undefined
 }
 
-export const ownNodes = function (model: SourceModel, root: Node): Node[] {
+export const ownNodes = async function (model: SourceModel, root: Node): Promise<Node[]> {
   const out: Node[] = []
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (node !== root && (isBody(model.ts, node) || model.ts.isTypeNode(node))) return
-    if (!model.reachable(node)) return
+    if (!(await model.reachable(node))) return
     out.push(node)
-    model.ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(root)
+  await walk(root)
   return out
 }

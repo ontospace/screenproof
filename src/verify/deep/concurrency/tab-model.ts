@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration, Node } from "typescript"
+import type { Expression, FunctionLikeDeclaration, Node } from "../../../lang/ts"
 import { ModelLimit, type Actor, type Observation } from "./model-check"
 import { network, parameter } from "./network"
 import { runtime } from "./runtime"
@@ -25,7 +25,7 @@ export const serviceWorkerScenario = function (model: SourceModel, install: Expr
         if (receiver instanceof ObjectValue && receiver.type === "ExtendableEvent" && key === "waitUntil") return new ApiValue("sw.waitUntil", receiver)
         return UNMODELED
       },
-      *call(api, args, node, context) {
+      async *call(api, args, node, context) {
         switch (api.name) {
           case "skipWaiting":
             skipped = true
@@ -63,7 +63,7 @@ export const serviceWorkerScenario = function (model: SourceModel, install: Expr
     {
       name: "New worker runs install",
       channel: "tab",
-      *run() {
+      async *run() {
         yield* ctx.invoke(yield* ctx.evaluate(install, ctx.ambientScope(install)), [new ObjectValue("ExtendableEvent")], install)
         installed = true
       },
@@ -72,7 +72,7 @@ export const serviceWorkerScenario = function (model: SourceModel, install: Expr
       name: "New worker runs activate while old page remains open",
       channel: "tab",
       initiallyEnabled: () => installed && skipped,
-      *run() {
+      async *run() {
         activationStarted = true
         yield* ctx.invoke(yield* ctx.evaluate(activate, ctx.ambientScope(activate)), [new ObjectValue("ExtendableEvent")], activate)
       },
@@ -165,7 +165,7 @@ export const authScenario = function (model: SourceModel, refresh: FunctionLikeD
     {
       name: "Tab 1 starts the refresh",
       channel: "tab",
-      *run() {
+      async *run() {
         const args = refresh.parameters.map((param, i) => parameter(param, i, 0))
         try {
           yield* refreshCtx.invoke(new FunctionValue(refresh, refreshCtx.ambientScope(refresh)), args, refresh)
@@ -180,8 +180,8 @@ export const authScenario = function (model: SourceModel, refresh: FunctionLikeD
       name: logout.delivered ? "Tab 1 receives Tab 2's logout message" : "Tab 2 clears shared session state",
       channel: "tab",
       initiallyEnabled: () => refreshWaiting && !refreshEnded,
-      *run() {
-        const callback = model.fn(logout.callback)
+      async *run() {
+        const callback = await model.fn(logout.callback)
         if (!callback) throw new ModelLimit("Cannot resolve the logout callback.")
         const event = new ObjectValue("LogoutEvent", { key: "token", newValue: null, data: new ObjectValue("object", { type: "logout", action: "logout" }) })
         const args = logout.delivered ? [event] : []

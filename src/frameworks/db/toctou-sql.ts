@@ -5,9 +5,9 @@ import type { SqlDialect } from "./sql-dialect"
 import { lowerSql, type SqlLowering, type SqlText } from "./sql-ir"
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode } from "../../verify/ast-utils"
 
-export const isStrLit = (ts: TsModule, n: TsNode): n is import("typescript").StringLiteralLike => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)
+export const isStrLit = (ts: TsModule, n: TsNode): n is import("../../lang/ts").StringLiteralLike => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)
 
-export const calleeName = (ts: TsModule, call: import("typescript").CallExpression): string | undefined => {
+export const calleeName = (ts: TsModule, call: import("../../lang/ts").CallExpression): string | undefined => {
   const c = unwrapExpr(ts, call.expression)
   if (ts.isIdentifier(c)) return c.text
   return ts.isPropertyAccessExpression(c) ? c.name.text : undefined
@@ -23,7 +23,7 @@ const SQL_METHODS = new Set(["query", "execute", "sql", "raw", "$queryRaw", "$ex
 const SQL_TAG_RE = /^(?:sql|raw|\$queryRaw|\$executeRaw)$/i
 export const SQL_METHOD_NAMES: ReadonlySet<string> = SQL_METHODS
 
-export const isFnNode = (ts: TsModule, n: TsNode): n is import("typescript").FunctionLikeDeclaration =>
+export const isFnNode = (ts: TsModule, n: TsNode): n is import("../../lang/ts").FunctionLikeDeclaration =>
   ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)
 
 export const unwrapConst = (ts: TsModule, expr: TsExpression): TsExpression => {
@@ -41,7 +41,7 @@ export const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void
   step(root)
 }
 
-export const keyText = (ts: TsModule, name: import("typescript").PropertyName): string | undefined => (ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined)
+export const keyText = (ts: TsModule, name: import("../../lang/ts").PropertyName): string | undefined => (ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined)
 
 export const findConstInit = (ts: TsModule, name: string, scope: TsNode): TsExpression | undefined => {
   for (let cur: TsNode | undefined = scope; cur !== undefined; cur = cur.parent) {
@@ -58,7 +58,7 @@ export const findConstInit = (ts: TsModule, name: string, scope: TsNode): TsExpr
 
 export const findProp = (
   ts: TsModule,
-  obj: import("typescript").ObjectLiteralExpression,
+  obj: import("../../lang/ts").ObjectLiteralExpression,
   key: string,
   scope: TsNode,
   seen = new Set<string>(),
@@ -69,7 +69,7 @@ export const findProp = (
     const p = obj.properties[i]!
     const pn = ts.isPropertyAssignment(p) ? keyText(ts, p.name) : ts.isShorthandPropertyAssignment(p) ? p.name.text : undefined
     if (pn !== undefined && (ci ? pn.toLowerCase() : pn) === target) {
-      return ts.isPropertyAssignment(p) ? p.initializer : (p as import("typescript").ShorthandPropertyAssignment).name
+      return ts.isPropertyAssignment(p) ? p.initializer : (p as import("../../lang/ts").ShorthandPropertyAssignment).name
     }
     if (ts.isSpreadAssignment(p)) {
       const sp = resolveConstExpr(ts, p.expression, scope, new Set(seen))
@@ -105,7 +105,7 @@ const isFragmentTag = (ts: TsModule, tag: TsExpression): boolean => {
   return ts.isPropertyAccessExpression(u) && u.name.text === "raw"
 }
 
-const sqlArgList = (ts: TsModule, call: import("typescript").CallExpression): readonly (TsExpression | undefined)[] => {
+const sqlArgList = (ts: TsModule, call: import("../../lang/ts").CallExpression): readonly (TsExpression | undefined)[] => {
   const a1 = call.arguments[1] !== undefined ? resolveConstExpr(ts, call.arguments[1], call) : undefined
   if (a1 !== undefined && ts.isArrayLiteralExpression(a1)) {
     return a1.elements.map((el) => (ts.isSpreadElement(el) ? undefined : el))
@@ -114,7 +114,7 @@ const sqlArgList = (ts: TsModule, call: import("typescript").CallExpression): re
   return []
 }
 
-const tplSqlCall = (t: import("typescript").TemplateLiteral, node: TsNode, isFragment: boolean): SqlCall =>
+const tplSqlCall = (t: import("../../lang/ts").TemplateLiteral, node: TsNode, isFragment: boolean): SqlCall =>
   "head" in t
     ? {
         sql: `${t.head.text}${t.templateSpans.map((s, i) => `$${i + 1}${s.literal.text}`).join("")}`,
@@ -160,18 +160,18 @@ export const sqlOperationsOf = (ts: TsModule, node: TsNode, dialect: SqlDialect)
     .filter(({ call, lowering }) => lowering.status !== "fragment" && (lowering.status !== "unparsed" || direct || call.node === node))
 }
 
-export const isSerializableOptsExpr = (ts: TsModule, expr: TsExpression, scope: TsNode, prog?: DataflowProgram): boolean => {
-  const resolve = (raw: TsExpression, visited = new Set<TsExpression>()): TsExpression => {
+export const isSerializableOptsExpr = async (ts: TsModule, expr: TsExpression, scope: TsNode, prog?: DataflowProgram): Promise<boolean> => {
+  const resolve = async (raw: TsExpression, visited = new Set<TsExpression>()): Promise<TsExpression> => {
     const val = unwrapConst(ts, raw)
     if (prog === undefined) return resolveConstExpr(ts, val, scope)
     if (!ts.isIdentifier(val) || visited.has(val)) return val
-    const init = constInitializer(prog, val)
-    return init !== undefined ? resolve(init, new Set([...visited, val])) : val
+    const init = await constInitializer(prog, val)
+    return init !== undefined ? await resolve(init, new Set([...visited, val])) : val
   }
-  const obj = resolve(expr)
+  const obj = await resolve(expr)
   if (!ts.isObjectLiteralExpression(obj) || obj.properties.some((p) => ts.isSpreadAssignment(p))) return false
   const iso = [...obj.properties].reverse().find((p) => p.name !== undefined && keyText(ts, p.name) === "isolationLevel")
-  const val = iso !== undefined && ts.isPropertyAssignment(iso) ? resolve(iso.initializer) : undefined
+  const val = iso !== undefined && ts.isPropertyAssignment(iso) ? await resolve(iso.initializer) : undefined
   if (val === undefined) return false
   if (isStrLit(ts, val)) return val.text.toLowerCase() === "serializable"
   if (!ts.isPropertyAccessExpression(val) || val.name.text !== "Serializable") return false
@@ -181,7 +181,7 @@ export const isSerializableOptsExpr = (ts: TsModule, expr: TsExpression, scope: 
   // containing the enum. This rules out any object with the same member name.
   const namespace = unwrapConst(ts, owner.expression)
   if (prog === undefined || !ts.isIdentifier(namespace)) return prog === undefined
-  const sym = prog.checker.getSymbolAtLocation(namespace)
+  const sym = await prog.checker.getSymbolAtLocation(namespace)
   for (const decl of sym?.declarations ?? []) {
     for (let cur: TsNode | undefined = decl; cur !== undefined; cur = cur.parent) {
       if (ts.isImportDeclaration(cur)) return ts.isStringLiteralLike(cur.moduleSpecifier) && cur.moduleSpecifier.text.startsWith("@prisma/client")

@@ -32,11 +32,11 @@ type StoreContext = {
 
 const gapsSince = (before: RunState, after: RunState): string[] => [...after.gaps].flatMap(([key, row]) => (before.gaps.has(key) ? [] : [row.reason]))
 
-const readSnapshot = (ctx: StoreContext, initial: RunState, reader: Value): readonly Outcome<Value>[] => {
+const readSnapshot = async (ctx: StoreContext, initial: RunState, reader: Value): Promise<readonly Outcome<Value>[]> => {
   const state = fork(initial)
   state.phase = "snapshot"
   state.fuel = 2500
-  return invoke(ctx.fiber.rt, state, ctx.hook.frame, ctx.hook.node, reader, [])
+  return await invoke(ctx.fiber.rt, state, ctx.hook.frame, ctx.hook.node, reader, [])
 }
 
 const incomplete = (ctx: StoreContext, code: string, reason: string): void => ctx.evidence.incomplete(code, ctx.hook.node, ctx.fiber.rt.component.name, reason)
@@ -47,7 +47,10 @@ const checkTwoReads = async (ctx: StoreContext, initial: RunState, reader: Value
     incomplete(ctx, SNAPSHOT, `${label} has no resolved function body.`)
     return
   }
-  const results = chain(readSnapshot(ctx, initial, reader), (s, first) => chain(readSnapshot(ctx, s, reader), (next, second) => done(next, [first, second] as const)))
+  const results = await chain(
+    await readSnapshot(ctx, initial, reader),
+    async (s, first) => await chain(await readSnapshot(ctx, s, reader), async (next, second) => done(next, [first, second] as const))
+  )
   for (const out of results) {
     const gaps = gapsSince(initial, out.state)
     if (out.kind !== "done" || gaps.length > 0 || out.value.some(hasOpaque)) {
@@ -100,28 +103,28 @@ interface Cycle {
   readonly cuts: readonly number[]
 }
 
-const lifecycleCycle = (ctx: StoreContext, base: RunState, subscribe: Value, listener: Value): readonly Outcome<Cycle>[] => {
+const lifecycleCycle = async (ctx: StoreContext, base: RunState, subscribe: Value, listener: Value): Promise<readonly Outcome<Cycle>[]> => {
   const { fiber, hook } = ctx
   const original = registrations(base, base)
-  const setup = (initial: RunState, callback: Value): readonly Outcome<Value>[] => {
+  const setup = async (initial: RunState, callback: Value): Promise<readonly Outcome<Value>[]> => {
     initial.phase = "setup"
-    return invoke(fiber.rt, initial, hook.frame, hook.node, subscribe, [callback])
+    return await invoke(fiber.rt, initial, hook.frame, hook.node, subscribe, [callback])
   }
-  const teardown = (state: RunState, cleanup: Value): readonly Outcome<Value>[] => {
+  const teardown = async (state: RunState, cleanup: Value): Promise<readonly Outcome<Value>[]> => {
     state.phase = "cleanup"
     if (!isCallable(cleanup)) return done(state, UNDEFINED)
-    return invoke(fiber.rt, state, hook.frame, hook.node, cleanup, [])
+    return await invoke(fiber.rt, state, hook.frame, hook.node, cleanup, [])
   }
-  return chain(setup(fork(base), listener), (first, cleanup1) => {
+  return await chain(await setup(fork(base), listener), async (first, cleanup1) => {
     const active1 = registrations(first, base)
     const cut1 = first.events?.length ?? 0
-    return chain(teardown(first, cleanup1), (unmounted) => {
+    return await chain(await teardown(first, cleanup1), async (unmounted) => {
       const active2 = registrations(unmounted, base)
       const cut2 = unmounted.events?.length ?? 0
-      return chain(setup(unmounted, newSubscriptionListener(unmounted)), (second, cleanup2) => {
+      return await chain(await setup(unmounted, newSubscriptionListener(unmounted)), async (second, cleanup2) => {
         const active3 = registrations(second, base)
         const cut3 = second.events?.length ?? 0
-        return chain(teardown(second, cleanup2), (ended) =>
+        return await chain(await teardown(second, cleanup2), async (ended) =>
           done(ended, {
             state: ended,
             first: added(original, active1).length,
@@ -146,7 +149,7 @@ const replaySubscription = async (ctx: StoreContext, initial: RunState, subscrib
   const { evidence, hook, fiber, opts } = ctx
   const input = fork(initial)
   const listener = newSubscriptionListener(input)
-  const results = lifecycleCycle(ctx, input, subscribe, listener)
+  const results = await lifecycleCycle(ctx, input, subscribe, listener)
   for (const result of results) {
     const gaps = gapsSince(input, result.state)
     if (gaps.length > 0 || result.kind !== "done") {
@@ -178,7 +181,7 @@ const replaySubscription = async (ctx: StoreContext, initial: RunState, subscrib
     )
   }
   input.phase = "setup"
-  const installed = invoke(fiber.rt, input, hook.frame, hook.node, subscribe, [listener])
+  const installed = await invoke(fiber.rt, input, hook.frame, hook.node, subscribe, [listener])
   return installed.flatMap((out) => (out.kind === "done" && gapsSince(initial, out.state).length === 0 ? [{ state: out.state, listener }] : []))
 }
 
@@ -189,11 +192,18 @@ const selectorAddresses = (base: RunState, observed: RunState): AddressSet =>
     )
   )
 
-const invokeMutation = (ctx: StoreContext, initial: RunState, fn: Value, args: readonly Value[], site: StoreHook["node"], frame: Frame): readonly Outcome<Value>[] => {
+const invokeMutation = async (
+  ctx: StoreContext,
+  initial: RunState,
+  fn: Value,
+  args: readonly Value[],
+  site: StoreHook["node"],
+  frame: Frame
+): Promise<readonly Outcome<Value>[]> => {
   const ready = fork(initial)
   ready.phase = "callback"
   ready.fuel = 2500
-  return invoke(ctx.fiber.rt, ready, frame, site, fn, args)
+  return await invoke(ctx.fiber.rt, ready, frame, site, fn, args)
 }
 
 const checkMutation = async (
@@ -240,7 +250,7 @@ const checkMutation = async (
   const observed = fork(after.state)
   observed.env = new Map((trace.observed ?? before).env)
   observed.heap = new Map((trace.observed ?? before).heap)
-  const snapshots = pairedSnapshots(observed, after.state, (s) => readSnapshot(ctx, s, reader))
+  const snapshots = await pairedSnapshots(observed, after.state, async (s) => await readSnapshot(ctx, s, reader))
   for (const outcome of snapshots) {
     if (outcome.kind !== "done" || gapsSince(after.state, outcome.state).length > 0 || !pureRead(observed, outcome.value[1].state) || !pureRead(after.state, outcome.state)) {
       evidence.incomplete(NOTIFY, subject, writer.component.name, "The selector did not complete repeatable reads without other store writes.")
@@ -264,7 +274,7 @@ const checkMutation = async (
 
 const checkWriters = async (ctx: StoreContext, path: TreePath, initial: RunState, listener: Value, reader: Value): Promise<void> => {
   const { fiber } = ctx
-  for (const snapshot of readSnapshot(ctx, initial, reader)) {
+  for (const snapshot of await readSnapshot(ctx, initial, reader)) {
     if (snapshot.kind !== "done" || hasOpaque(snapshot.value) || !pureRead(initial, snapshot.state) || gapsSince(initial, snapshot.state).length > 0) {
       incomplete(ctx, NOTIFY, "The mounted consumer's initial snapshot is unresolved.")
       continue
@@ -272,17 +282,17 @@ const checkWriters = async (ctx: StoreContext, path: TreePath, initial: RunState
     const addresses = selectorAddresses(initial, snapshot.state)
     const state = snapshot.state
     const components = new Set(path.fibers.map((f) => f.rt.component.fn))
-    const exports = exportedFunctions(fiber.rt, fork(state)).filter((fn) => !components.has(fn.node))
+    const exports = (await exportedFunctions(fiber.rt, fork(state))).filter((fn) => !components.has(fn.node))
     const eventHandlers = path.hosts.flatMap((host) => (host.hidden ? [] : eventKeys(host.eventPath).map((key) => ({ host, key }))))
     const actions = [
-      ...exports.map((fn) => ({ node: fn.node, run: () => invokeMutation(ctx, state, fn, symbolicArgs(fiber.rt, fn, "writer"), fn.node, fiber.rt.global) })),
-      ...eventHandlers.map(({ host, key }) => ({ node: host.node.node, run: () => dispatchReactEvent(state, host.eventPath, key) })),
+      ...exports.map((fn) => ({ node: fn.node, run: async () => await invokeMutation(ctx, state, fn, await symbolicArgs(fiber.rt, fn, "writer"), fn.node, fiber.rt.global) })),
+      ...eventHandlers.map(({ host, key }) => ({ node: host.node.node, run: async () => await dispatchReactEvent(state, host.eventPath, key) })),
     ]
     if (actions.length > ACTION_LIMIT) incomplete(ctx, NOTIFY, `The store has more than ${ACTION_LIMIT} modeled writer entry actions.`)
     for (const action of actions.slice(0, ACTION_LIMIT)) {
-      for (const result of action.run()) {
+      for (const result of await action.run()) {
         await checkMutation(ctx, state, result, listener, snapshot.value, reader, addresses, action.node)
-        const resumed = exploreAsync(result, state, ctx.opts.signal)
+        const resumed = await exploreAsync(result, state, ctx.opts.signal)
         if (resumed.incomplete)
           ctx.evidence.incomplete(NOTIFY, action.node, fiber.rt.component.name, `The writer's asynchronous paths exceed ${ASYNC_BOUND} or have unresolved work.`)
         for (const end of resumed.outcomes) if (end !== result) await checkMutation(ctx, state, end, listener, snapshot.value, reader, addresses, action.node)
@@ -292,14 +302,14 @@ const checkWriters = async (ctx: StoreContext, path: TreePath, initial: RunState
 }
 
 const checkCommitWrites = async (ctx: StoreContext, initial: RunState, path: TreePath, reader: Value): Promise<void> => {
-  for (const snapshot of readSnapshot(ctx, initial, reader)) {
+  for (const snapshot of await readSnapshot(ctx, initial, reader)) {
     if (snapshot.kind !== "done" || hasOpaque(snapshot.value)) {
       incomplete(ctx, COMMIT, "The snapshot read set is unresolved.")
       continue
     }
     const addresses = selectorAddresses(initial, snapshot.state)
     if (addresses.size === 0) continue
-    for (const mounted of mountTree(path)) {
+    for (const mounted of await mountTree(path)) {
       if (mounted.kind !== "done") continue
       for (const stage of mounted.value.stages) {
         if (stage.kind !== "layout" && stage.kind !== "insertion") continue
@@ -357,7 +367,7 @@ const checkStoreHook = async (ctx: StoreContext, path: TreePath): Promise<void> 
   await checkCommitWrites(ctx, path.state, path, client)
 }
 
-export const verifySyncStore = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifySyncStore = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "concurrent", [SNAPSHOT, SUBSCRIBE, NOTIFY, SSR, COMMIT], async (tree, evidence) => {
     for (const path of tree.paths)
       for (const fiber of path.fibers)

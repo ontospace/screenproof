@@ -139,7 +139,7 @@ describe("verifyTransitionsSuspense", () => {
   })
 
   test("react-error-boundary-async-or-event: checks synchronous and asynchronous handlers, including a boundary declared in the handler's own component", async () => {
-    const testHandlers = (handlers: string) =>
+    const testHandlers = async (handlers: string) =>
       verifyTransitionsSuspense([
         {
           path: "src/Save.tsx",

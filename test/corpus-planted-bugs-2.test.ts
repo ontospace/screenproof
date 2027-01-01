@@ -167,13 +167,13 @@ describe("Planted-bug regression corpus (P19-P32)", () => {
     expect(agentSrc.ok).toBe(false)
     expect(agentSrc.findings.some((f) => f.code === "hitl-arg-digest-mismatch")).toBe(true)
 
-    const sigGraph = verifySignalGraph({
+    const sigGraph = await verifySignalGraph({
       scheduler: "push-naive",
       nodes: [
         { id: "x", kind: "source", initialValue: 1 },
-        { id: "a", kind: "computed", deps: ["x"], compute: (v) => Number(v.x) * 2 },
-        { id: "b", kind: "computed", deps: ["x"], compute: (v) => Number(v.x) + 1 },
-        { id: "sum", kind: "computed", deps: ["a", "b"], compute: (v) => Number(v.a) + Number(v.b) },
+        { id: "a", kind: "computed", deps: ["x"], compute: async (v) => Number(v.x) * 2 },
+        { id: "b", kind: "computed", deps: ["x"], compute: async (v) => Number(v.x) + 1 },
+        { id: "sum", kind: "computed", deps: ["a", "b"], compute: async (v) => Number(v.a) + Number(v.b) },
       ],
       updates: [{ name: "setX", batched: true, writes: [{ signalId: "x", value: 2 }] }],
     })

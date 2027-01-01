@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { generateGuardFiles } from "../src/bin/guard-cmd"
 import { runAutoProofs } from "../src/verify/auto-proof/index"
 import { findBayleafBinary } from "../src/verify/bayleaf"
@@ -112,9 +112,9 @@ describe("Part C — screenproof guard live runtime matrix (G1–G8)", () => {
 })
 
 describe("Part D — Mutation soundness matrix", () => {
-  it("does not generate ill-typed a - b mutant for string concatenation", () => {
+  it("does not generate ill-typed a - b mutant for string concatenation", async () => {
     const code = `//@ ensures \\result.length >= 0\nexport function cat(a: string, b: string): string { return a + b }`
-    const muts = generateContractMutants(ts, code, "cat.ts")
+    const muts = await generateContractMutants(ts, code, "cat.ts")
     expect(muts.filter((m) => m.originalOp === "+" && m.mutatedOp === "-")).toHaveLength(0)
   })
 
@@ -125,7 +125,7 @@ describe("Part D — Mutation soundness matrix", () => {
       `//@ ensures \\result >= 0 || \\result < 0`,
       `export function weak(x: number): number { return x > 0 ? x : -x }`,
     ].join("\n")
-    const muts = generateContractMutants(ts, code, "per-fn.ts", 2)
+    const muts = await generateContractMutants(ts, code, "per-fn.ts", 2)
     expect(muts.filter((m) => m.functionName === "large").length).toBeLessThanOrEqual(2)
     expect(muts.some((m) => m.functionName === "weak")).toBe(true)
     if (!HAS_SOLVER) return

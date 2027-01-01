@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { dispatch } from "./events"
 import { requests, Transactions } from "./idb-transactions"
 import { Connection, Database, ObjectStore, RequestValue, Transaction, type OpenOperation, type StoreData, type TxMode } from "./idb-types"
@@ -143,7 +143,7 @@ export class IndexedDb {
     return wrapper ? request.promise : request
   }
 
-  private *begin(entry: OpenOperation, vm: Vm): Run<void> {
+  private async *begin(entry: OpenOperation, vm: Vm): Run<void> {
     const { database, frame, deleting } = entry
     entry.previousVersion = database.version
     entry.desiredVersion = deleting ? 0 : (entry.version ?? Math.max(1, database.version))
@@ -168,7 +168,7 @@ export class IndexedDb {
     })
   }
 
-  private *notify(entry: OpenOperation, connection: Connection, vm: Vm): Run<void> {
+  private async *notify(entry: OpenOperation, connection: Connection, vm: Vm): Run<void> {
     const { frame, node, database, deleting } = entry
     if (!connection.closed && !connection.closing) {
       const dispatcher = vm.frame(connection.realm, frame.scope)
@@ -179,7 +179,7 @@ export class IndexedDb {
     entry.notified -= 1
   }
 
-  private *afterNotify(entry: OpenOperation, vm: Vm): Run<void> {
+  private async *afterNotify(entry: OpenOperation, vm: Vm): Run<void> {
     const { database, frame, deleting, node, request } = entry
     if (database.connections.some((connection) => !connection.closed)) {
       const fields = { oldVersion: scalar(entry.previousVersion), newVersion: deleting ? scalar(null) : scalar(entry.desiredVersion) }
@@ -197,7 +197,7 @@ export class IndexedDb {
     })
   }
 
-  private *upgrade(entry: OpenOperation, vm: Vm): Run<void> {
+  private async *upgrade(entry: OpenOperation, vm: Vm): Run<void> {
     const { database, deleting, frame, node, request } = entry
     if (deleting) {
       database.stores.clear()
@@ -239,7 +239,7 @@ export class IndexedDb {
     }
   }
 
-  private *finishUpgrade(entry: OpenOperation, connection: Connection, previousStores: readonly [string, StoreData][], success: boolean, vm: Vm): Run<void> {
+  private async *finishUpgrade(entry: OpenOperation, connection: Connection, previousStores: readonly [string, StoreData][], success: boolean, vm: Vm): Run<void> {
     if (success) {
       yield* this.complete(entry, connection, vm)
       return
@@ -252,7 +252,7 @@ export class IndexedDb {
     yield* this.fail(entry, vm, new ScriptThrow(undefined, "AbortError", "Upgrade transaction aborted"))
   }
 
-  private *complete(entry: OpenOperation, result: Value, vm: Vm): Run<void> {
+  private async *complete(entry: OpenOperation, result: Value, vm: Vm): Run<void> {
     const { request, frame, node } = entry
     entry.stage = "FinishedOpen"
     request.done = true
@@ -269,7 +269,7 @@ export class IndexedDb {
     this.schedule.resolve(request.promise, result)
   }
 
-  private *fail(entry: OpenOperation, vm: Vm, error: ScriptThrow): Run<void> {
+  private async *fail(entry: OpenOperation, vm: Vm, error: ScriptThrow): Run<void> {
     entry.stage = "FailedOpen"
     entry.request.done = true
     entry.request.error = error.value

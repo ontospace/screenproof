@@ -86,11 +86,11 @@ const representative = (before: RunState, paths: readonly Outcome<Value>[]): Com
 // Execute the shared effect closures without any predicates introduced by
 // the JSX suffix. A commit which forks, depends on a new symbolic choice,
 // or fails to complete cannot be represented by one path.
-const deterministic = (path: TreePath): boolean => {
-  const mounted = mountTree(path)
+const deterministic = async (path: TreePath): Promise<boolean> => {
+  const mounted = await mountTree(path)
   const first = mounted[0]
   if (mounted.length !== 1 || first?.kind !== "done") return false
-  const unmounted = unmountTree(path, first.value)
+  const unmounted = await unmountTree(path, first.value)
   const last = unmounted[0]
   if (unmounted.length !== 1 || last?.kind !== "done") return false
   if (last.state.choices.size !== path.state.choices.size || !sameStore(path.state.choices, last.state.choices)) return false
@@ -99,7 +99,7 @@ const deterministic = (path: TreePath): boolean => {
   )
 }
 
-const compact = (root: RootEnvironment): TreePath | undefined => {
+const compact = async (root: RootEnvironment): Promise<TreePath | undefined> => {
   let witness: RunState | undefined
   const rt = {
     ...root.rt,
@@ -117,24 +117,24 @@ const compact = (root: RootEnvironment): TreePath | undefined => {
       },
     },
   }
-  const results = buildPath({ ...root, rt })
+  const results = await buildPath({ ...root, rt })
   const entry = results[0]
   if (!witness || results.length !== 1 || entry?.kind !== "done" || entry.value.fibers.length !== 1 || entry.state.pathLimitReached) return undefined
   if (calls(entry.state.events).some((e) => apiName(e.target) === "react:useImperativeHandle")) return undefined
   const path = { ...entry.value, state: entry.state, root: root.rt, server: root.server }
-  if (!deterministic(path)) return undefined
+  if (!(await deterministic(path))) return undefined
   // Reachability is still an obligation. Keep the actual source predicates
   // of one member for the solver and concrete replay of a violation.
   return { ...path, state: { ...fork(path.state), choices: new Map(witness.choices) } }
 }
 
-export const projectRefCommits = (source: SourceTree): SourceTree => {
+export const projectRefCommits = async (source: SourceTree): Promise<SourceTree> => {
   const replacements = new Map<RootEnvironment["rt"], TreePath>()
   for (const entry of source.incomplete) {
     if (!entry.renderLimit) continue
     const root = source.roots.find((r) => r.rt === entry.rt)
     if (!root) continue
-    const path = compact(root)
+    const path = await compact(root)
     if (path) replacements.set(root.rt, path)
   }
   if (!replacements.size) return source

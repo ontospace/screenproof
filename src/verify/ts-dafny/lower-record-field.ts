@@ -1,3 +1,4 @@
+import { everyAsync } from "../../lang/ts/async"
 import type { ExprLowerCtx } from "./lower-expr"
 import { carrierKey } from "./lower-type-shapes"
 import { resolveTypeAlias } from "./lower-type-aliases"
@@ -39,27 +40,33 @@ export const runtimeValueType = (expr: IrExpr, inferred: IrType): IrType => {
   return inferred
 }
 
-const coversValue = (source: RecordValue, target: IrType, ctx: ExprLowerCtx, infer: Infer): boolean => {
+const coversValue = async (source: RecordValue, target: IrType, ctx: ExprLowerCtx, infer: Infer): Promise<boolean> => {
   const env = ctx.typeEnv
   if (!env) return false
   const expected = resolveTypeAlias(target, env.decls)
   if (source.value.kind === "ternary") {
-    return [source.value.thenExpr, source.value.elseExpr].every((value) => coversValue({ value, type: infer(value, ctx) }, target, ctx, infer))
+    return await everyAsync([source.value.thenExpr, source.value.elseExpr], async (value) => await coversValue({ value, type: infer(value, ctx) }, target, ctx, infer))
   }
   if (source.value.kind === "seq" && expected.kind === "seq") {
-    return source.value.elems.every((value) => coversValue({ value, type: infer(value, ctx) }, expected.elem, ctx, infer))
+    return await everyAsync(source.value.elems, async (value) => await coversValue({ value, type: infer(value, ctx) }, expected.elem, ctx, infer))
   }
   if (source.value.kind === "tuple" && expected.kind === "tuple") {
     return (
-      source.value.elems.length === expected.elems.length && source.value.elems.every((value, i) => coversValue({ value, type: infer(value, ctx) }, expected.elems[i]!, ctx, infer))
+      source.value.elems.length === expected.elems.length &&
+      (await everyAsync(source.value.elems, async (value, i) => await coversValue({ value, type: infer(value, ctx) }, expected.elems[i]!, ctx, infer)))
     )
   }
-  return typeCovers(runtimeValueType(source.value, source.type), target, env)
+  return await typeCovers(runtimeValueType(source.value, source.type), target, env)
 }
 
 /** Use the proven UTF-16 conversion at a numeric field boundary. Retain a
  * separate obligation when the value's type does not cover the field domain. */
-export const modelRecordField = (source: RecordValue, target: IrType, ctx: ExprLowerCtx, infer: Infer): { readonly value: IrExpr; readonly check: boolean } | undefined => {
+export const modelRecordField = async (
+  source: RecordValue,
+  target: IrType,
+  ctx: ExprLowerCtx,
+  infer: Infer
+): Promise<{ readonly value: IrExpr; readonly check: boolean } | undefined> => {
   const env = ctx.typeEnv
   if (!env) return undefined
   const sourceCtx = source.value.kind === "var" ? { ...ctx, irVarTypes: new Map(ctx.irVarTypes).set(source.value.name, source.type) } : ctx
@@ -72,7 +79,7 @@ export const modelRecordField = (source: RecordValue, target: IrType, ctx: ExprL
   const projected = projectUtf16Value(selected, payload, sourceCtx)
   const actual = projected === source.value ? source.type : projected === selected && unwrap ? original.inner : infer(projected, sourceCtx)
   if (actual.kind !== "unknown" && !fieldCarriersFit(actual, payload, env.decls)) return undefined
-  const check = !coversValue({ value: projected, type: actual }, target, sourceCtx, infer)
+  const check = !(await coversValue({ value: projected, type: actual }, target, sourceCtx, infer))
   if (!lift) return { value: projected, check }
   ctx.usePrelude("Option")
   return { value: { kind: "call", name: "Some", args: [projected] }, check }

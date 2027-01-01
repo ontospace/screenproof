@@ -66,7 +66,7 @@ const SVELTE_RULES: readonly FrameworkRuleSpec[] = [
   },
 ]
 
-const hasSvelteCue = (ctx: FrameworkVerifyContext): boolean =>
+const hasSvelteCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
   ctx.allProjectPaths.some((rel) => inScope(rel, ctx.onlyFiles) && isSveltePath(rel)) || ctx.codeFiles.some((f) => inScope(f.path, ctx.onlyFiles) && hasSvelteRuneCue(f.code))
 
 const addSfcFiles = (ctx: FrameworkVerifyContext, byPath: Map<string, string>): void => {
@@ -119,12 +119,12 @@ const recordVerified = (entry: SvelteVerifiedObligation, findings: ReceiptFindin
   }
 }
 
-const collectAllObligations = async (ts: typeof import("typescript"), ctx: FrameworkVerifyContext): Promise<readonly SvelteObligation[]> => {
-  const types = svelteTypeContext(ts, ctx)
+const collectAllObligations = async (ts: typeof import("../../lang/ts"), ctx: FrameworkVerifyContext): Promise<readonly SvelteObligation[]> => {
+  const types = await svelteTypeContext(ts, ctx)
   const obligations = await Promise.all(
     collectSvelteSources(ctx).map(async ({ path, code }) => {
       const component = isSvelteSfcPath(path) ? await readSvelteSfc(code, path, ctx.project?.rootDir) : undefined
-      return extractSvelteObligations(ts, path, code, types, component)
+      return await extractSvelteObligations(ts, path, code, types, component)
     })
   )
   return obligations.flat()

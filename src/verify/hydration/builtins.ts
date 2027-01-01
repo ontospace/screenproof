@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import { runArrayMethod } from "./arrays"
 import { evaluateEnvironment } from "./environment"
 import { readObjectFields, type Execution } from "./execute"
@@ -94,13 +94,13 @@ const createElement = (ex: Execution, state: RenderState, args: readonly Value[]
   ]
 }
 
-const react = (ex: Execution, state: RenderState, name: string, args: readonly Value[], at: Node): Branch<Value>[] | undefined => {
+const react = async (ex: Execution, state: RenderState, name: string, args: readonly Value[], at: Node): Promise<Branch<Value>[] | undefined> => {
   const first = args[0] ?? UNDEFINED
   if (LATER_HOOKS.has(name)) return [branch(state, UNDEFINED)]
   if (name === "react.useState" || name === "react.useReducer") {
     const init = name === "react.useReducer" ? args[2] : first
     const input = name === "react.useReducer" ? [args[1] ?? UNDEFINED] : []
-    const initial = init && isFunction(init) ? ex.invoke(state, init, input, at) : [branch(state, name === "react.useReducer" ? (args[1] ?? UNDEFINED) : first)]
+    const initial = init && isFunction(init) ? await ex.invoke(state, init, input, at) : [branch(state, name === "react.useReducer" ? (args[1] ?? UNDEFINED) : first)]
     return initial.map((result) => {
       if (isError(result.value)) return result
       const stored = stabilized(result.state, result.value, hookKey(state, at))
@@ -110,7 +110,7 @@ const react = (ex: Execution, state: RenderState, name: string, args: readonly V
   if (name === "react.useMemo" || name === "react.useCallback") {
     const deps = args[1]
     const stable = deps?.tag === "array" && arrayItems(state, deps).every((value) => value !== undefined && stableDependency(value))
-    const results = name === "react.useMemo" ? ex.invoke(state, first, [], at) : [branch(state, first)]
+    const results = name === "react.useMemo" ? await ex.invoke(state, first, [], at) : [branch(state, first)]
     return results.map((result) => branch(result.state, stable ? stabilized(result.state, result.value, hookKey(state, at)) : result.value))
   }
   if (name === "react.useRef") {
@@ -125,10 +125,10 @@ const react = (ex: Execution, state: RenderState, name: string, args: readonly V
     const identity = allocate(ex.ctx, state, at)
     return [branch(identity.state, { tag: "context", ref: identity.value, defaultValue: first })]
   }
-  if (name === "react.useContext" && first.tag === "context") return materialize(ex.ctx, state, ex.ctx.contextValues.get(first.ref) ?? first.defaultValue, at)
+  if (name === "react.useContext" && first.tag === "context") return await materialize(ex.ctx, state, ex.ctx.contextValues.get(first.ref) ?? first.defaultValue, at)
   if (name === "react.useSyncExternalStore") {
     const snapshot = ex.ctx.purpose === "hydration" ? args[2] : args[1]
-    if (snapshot) return ex.invoke(state, snapshot, [], at)
+    if (snapshot) return await ex.invoke(state, snapshot, [], at)
     return [branch(state, { tag: "error", site: sourceSite(at), message: "This initial render has no required store snapshot function." })]
   }
   if (name === "react.createElement" || name === "react.jsx" || name === "react.jsxs" || name === "react.jsxDEV")
@@ -232,13 +232,13 @@ const scalarMethod = (ex: Execution, state: RenderState, name: string, receiver:
   return [branch(state, opaque(at, `Cannot lower primitive method ${operation} with these argument types.`))]
 }
 
-const callTrustedHelper = (ex: Execution, state: RenderState, label: string, args: readonly Value[], at: Node): Branch<Value>[] | undefined => {
+const callTrustedHelper = async (ex: Execution, state: RenderState, label: string, args: readonly Value[], at: Node): Promise<Branch<Value>[] | undefined> => {
   const { ts, checker } = ex.ctx.program
   const callee = ts.isCallExpression(at) ? at.expression.getText() : label
   if (!ex.ctx.pureHelpers.has(label) && !ex.ctx.pureHelpers.has(callee)) return undefined
-  const signature = ts.isCallExpression(at) ? checker.getResolvedSignature(at) : undefined
-  const type = signature && checker.getReturnTypeOfSignature(signature)
-  const typeTag = type && checker.typeToString(type)
+  const signature = ts.isCallExpression(at) ? await checker.getResolvedSignature(at) : undefined
+  const type = signature && (await checker.getReturnTypeOfSignature(signature))
+  const typeTag = type && (await checker.typeToString(type))
   const sort: Sort | undefined = typeTag === "string" ? "String" : typeTag === "number" ? "Float64" : typeTag === "boolean" ? "Bool" : undefined
   const scalarArgs = args.flatMap((argument) => (argument.tag === "scalar" ? [argument.term] : []))
   if (!sort || scalarArgs.length !== args.length) return [branch(state, opaque(at, "The declared pure helper has an unsupported input or result type."))]
@@ -256,10 +256,10 @@ const callTrustedHelper = (ex: Execution, state: RenderState, label: string, arg
   return [branch(state, scalar(value))]
 }
 
-export const runBuiltin = (ex: Execution, state: RenderState, fn: Extract<Value, { tag: "builtin" }>, args: readonly Value[], at: Node): Branch<Value>[] => {
+export const runBuiltin = async (ex: Execution, state: RenderState, fn: Extract<Value, { tag: "builtin" }>, args: readonly Value[], at: Node): Promise<Branch<Value>[]> => {
   const { name, receiver } = fn
   if (name.startsWith("react.")) {
-    const hook = react(ex, state, name, args, at)
+    const hook = await react(ex, state, name, args, at)
     if (hook) return hook
   }
   if (name.startsWith("browser.localStorage.") || name.startsWith("browser.sessionStorage.")) {
@@ -292,7 +292,7 @@ export const runBuiltin = (ex: Execution, state: RenderState, fn: Extract<Value,
   }
   const env = evaluateEnvironment(ex, state, name, receiver, args, at)
   if (env) return [env]
-  if (name.startsWith("array.") && receiver && isCollection(receiver)) return runArrayMethod(ex, state, receiver, name.slice(6), args, at)
+  if (name.startsWith("array.") && receiver && isCollection(receiver)) return await runArrayMethod(ex, state, receiver, name.slice(6), args, at)
   if (name.startsWith("scalar.") && receiver?.tag === "scalar") return scalarMethod(ex, state, name, receiver, args, at)
   if (name === "Boolean") {
     const term = conditionOf(args[0] ?? UNDEFINED)
@@ -328,7 +328,7 @@ export const runBuiltin = (ex: Execution, state: RenderState, fn: Extract<Value,
   }
   const location = sourceSite(at)
   const label = name.startsWith("external:") ? name.slice(9) : name
-  const pure = callTrustedHelper(ex, state, label, args, at)
+  const pure = await callTrustedHelper(ex, state, label, args, at)
   if (pure) return pure
   const next = attachIssue(state, location, `Effects of external render call ${label} are unresolved.`)
   return [branch(next, { tag: "assumed-external", site: location, label })]

@@ -1,8 +1,9 @@
 // Shared structural and 1-hop inter-procedural auth guard analyzer backed by the ts-dataflow dominance engine.
-import type tsModule from "typescript"
-import { resolveLocalTsImport, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
+import { isTypeOnlyImport } from "../lang/ts/compat"
+import type * as tsModule from "../lang/ts"
+import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
 import { analyzeAuthFn, dataflowNodeFor, posKey, type AuthCallInfo, type AuthDataflowSpec } from "./auth-guard-dataflow"
-import type { DataflowFile, DataflowProgram } from "./ts-dataflow"
+import type { DataflowProgram } from "./ts-dataflow"
 
 export type AuthGuardKind = "verified-guard" | "noop-stub" | "unchecked-call" | "unknown"
 export type AuthBranchRole = "auth-guard-negated" | "auth-guard-positive"
@@ -171,17 +172,26 @@ const isRejectReturnExpr = (ts: TsModule, sf: TsSourceFile, expr: TsExpression |
 const isFnLike = (ts: TsModule, node: TsNode | undefined): node is tsModule.FunctionLikeDeclaration =>
   node !== undefined && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node))
 
-const resolveFn = (ts: TsModule, name: string, localFns: LocalAuthFnMap, authFunctions: ReadonlySet<string> | undefined, depth: number, prog?: DataflowProgram): AuthGuardKind => {
+const resolveFn = async (
+  ts: TsModule,
+  name: string,
+  localFns: LocalAuthFnMap,
+  authFunctions: ReadonlySet<string> | undefined,
+  depth: number,
+  prog?: DataflowProgram
+): Promise<AuthGuardKind> => {
   const local = localFns.get(name) ?? localFns.get(leafOf(name))
   if (local !== undefined) {
-    return shouldFollowLocalAuthFn(depth) ? classifyAuthFnBody(ts, local.sf, local.body, localFns, { authFunctions, depth, ...(prog !== undefined ? { prog } : {}) }) : "noop-stub"
+    return shouldFollowLocalAuthFn(depth)
+      ? await classifyAuthFnBody(ts, local.sf, local.body, localFns, { authFunctions, depth, ...(prog !== undefined ? { prog } : {}) })
+      : "noop-stub"
   }
   return classifyExternalAuthCall(name, { isGuardedReturn: false, ...(authFunctions !== undefined ? { authFunctions } : {}) })
 }
 
 const makeCallClassifier =
   (ts: TsModule, sf: TsSourceFile, localFns: LocalAuthFnMap, authFunctions: ReadonlySet<string> | undefined, depth: number) =>
-  (call: tsModule.CallExpression): AuthCallInfo => {
+  async (call: tsModule.CallExpression): Promise<AuthCallInfo> => {
     const name = calleeNameOf(ts, call.expression, sf)
     if (name === undefined) return { kind: "non-auth", throwing: false, labels: [] }
     if (name === "next" || NON_AUTH_ROOTS.has(rootOf(name)) || NON_AUTH_CALLEES.has(leafOf(name))) {
@@ -190,7 +200,7 @@ const makeCallClassifier =
     if (isAuthHeaderAccess(ts, sf, call)) return { kind: "known", throwing: false, labels: [] }
     const local = localFns.get(name) ?? localFns.get(leafOf(name))
     if (local !== undefined) {
-      const kind = shouldFollowLocalAuthFn(depth) ? classifyAuthFnBody(ts, local.sf, local.body, localFns, { authFunctions, depth }) : "noop-stub"
+      const kind = shouldFollowLocalAuthFn(depth) ? await classifyAuthFnBody(ts, local.sf, local.body, localFns, { authFunctions, depth }) : "noop-stub"
       if (kind === "verified-guard") return { kind: "known", throwing: true, labels: [] }
       if (kind === "unknown") return { kind: "unknown", throwing: true, labels: [name] }
       return { kind: "non-auth", throwing: false, labels: [] }
@@ -286,43 +296,12 @@ export const collectLocalAuthFns = (ts: TsModule, sf: TsSourceFile, peers?: Read
 export const classifyExternalAuthCall = (calleeName: string, opts: ExternalAuthCallOptions): AuthGuardKind =>
   isExternalAuthCallVerified(opts.isGuardedReturn, opts.authFunctions?.has(calleeName) === true) ? "verified-guard" : "unchecked-call"
 
-const normRelPath = (p: string): string => p.replaceAll("\\", "/").replace(/^\/+/, "").replace(/^\.\//, "")
-const importSpecifiersIn = (ts: TsModule, sf: TsSourceFile): readonly string[] => {
+export const normRelPath = (p: string): string => p.replaceAll("\\", "/").replace(/^\/+/, "").replace(/^\.\//, "")
+export const importSpecifiersIn = (ts: TsModule, sf: TsSourceFile): readonly string[] => {
   const out: string[] = []
   for (const s of sf.statements) {
-    if (ts.isImportDeclaration(s) && !s.importClause?.isTypeOnly && ts.isStringLiteral(s.moduleSpecifier)) out.push(s.moduleSpecifier.text)
+    if (ts.isImportDeclaration(s) && !isTypeOnlyImport(s.importClause) && ts.isStringLiteral(s.moduleSpecifier)) out.push(s.moduleSpecifier.text)
     else if (ts.isExportDeclaration(s) && !s.isTypeOnly && s.moduleSpecifier && ts.isStringLiteral(s.moduleSpecifier)) out.push(s.moduleSpecifier.text)
-  }
-  return out
-}
-/** Transitively resolve relative value-imported local files for cross-file auth analysis (bounded BFS). */
-export const collectImportedProjectFiles = (
-  ts: TsModule,
-  entryPath: string,
-  entryCode: string,
-  projectFiles: readonly DataflowFile[] | undefined,
-  maxHops = 4
-): readonly DataflowFile[] => {
-  const entryNorm = normRelPath(entryPath)
-  if (!projectFiles || projectFiles.length === 0) return [{ path: entryPath, code: entryCode }]
-  const byRel = new Map<string, DataflowFile>(projectFiles.map((f) => [normRelPath(f.path), f]))
-  byRel.set(entryNorm, { path: entryPath, code: entryCode })
-  const relSet = new Set(byRel.keys())
-  const visited = new Set<string>([entryNorm])
-  const out: DataflowFile[] = [{ path: entryPath, code: entryCode }]
-  const queue: { readonly rel: string; readonly code: string; readonly depth: number }[] = [{ rel: entryNorm, code: entryCode, depth: 0 }]
-  while (queue.length > 0) {
-    const cur = queue.shift()!
-    if (cur.depth >= maxHops) continue
-    const sf = ts.createSourceFile(cur.rel, cur.code, ts.ScriptTarget.ES2022, true)
-    for (const spec of importSpecifiersIn(ts, sf)) {
-      const hit = resolveLocalTsImport(cur.rel, spec, relSet)
-      const f = hit !== undefined && !visited.has(hit) ? byRel.get(hit) : undefined
-      if (hit === undefined || f === undefined) continue
-      visited.add(hit)
-      out.push(f)
-      queue.push({ rel: hit, code: f.code, depth: cur.depth + 1 })
-    }
   }
   return out
 }
@@ -335,19 +314,19 @@ const fnBodyOfDecl = (ts: TsModule, d: TsNode): LocalAuthFn | undefined => {
   return undefined
 }
 /** Collect imported value functions referenced in `sf` by following TypeScript symbol aliases across `prog`. */
-export const collectImportedAuthFns = (prog: DataflowProgram, sf: TsSourceFile): LocalAuthFnMap => {
+export const collectImportedAuthFns = async (prog: DataflowProgram, sf: TsSourceFile): Promise<LocalAuthFnMap> => {
   const out = new Map<string, LocalAuthFn>()
-  const add = (ident: tsModule.Identifier): void => {
-    const sym = prog.symbolOf(ident)
+  const add = async (ident: tsModule.Identifier): Promise<void> => {
+    const sym = await prog.symbolOf(ident)
     const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
     const hit = decl !== undefined ? fnBodyOfDecl(prog.ts, decl) : undefined
     if (hit !== undefined) out.set(ident.text, hit)
   }
   for (const stmt of sf.statements) {
-    if (!prog.ts.isImportDeclaration(stmt) || !stmt.importClause || stmt.importClause.isTypeOnly) continue
-    if (stmt.importClause.name) add(stmt.importClause.name)
+    if (!prog.ts.isImportDeclaration(stmt) || !stmt.importClause || isTypeOnlyImport(stmt.importClause)) continue
+    if (stmt.importClause.name) await add(stmt.importClause.name)
     const nb = stmt.importClause.namedBindings
-    if (nb && prog.ts.isNamedImports(nb)) for (const el of nb.elements) if (!el.isTypeOnly) add(el.name)
+    if (nb && prog.ts.isNamedImports(nb)) for (const el of nb.elements) if (!el.isTypeOnly) await add(el.name)
   }
   return out
 }
@@ -364,28 +343,28 @@ const matchNodeInSf = <T extends TsNode>(ts: TsModule, psf: TsSourceFile, node: 
   return hit as T | undefined
 }
 /** Classify a function or middleware body via ts-dataflow dominance, following up to 1 hop of local helper calls. */
-export const classifyAuthFnBody = (
+export const classifyAuthFnBody = async (
   ts: TsModule,
   sf: TsSourceFile,
   body: tsModule.Block | TsExpression,
   localFns: LocalAuthFnMap,
   options: { readonly authFunctions?: ReadonlySet<string>; readonly depth?: number; readonly prog?: DataflowProgram } = {}
-): AuthGuardKind => {
+): Promise<AuthGuardKind> => {
   if (ts.isBlock(body) && body.statements.length === 0) return "noop-stub"
   const nextDepth = (options.depth ?? 0) + 1
   if (!ts.isBlock(body)) {
     const u = unwrapVal(ts, body)
     const name = ts.isCallExpression(u) ? calleeNameOf(ts, u.expression, sf) : undefined
-    return name !== undefined ? resolveFn(ts, name, localFns, options.authFunctions, nextDepth) : "noop-stub"
+    return name !== undefined ? await resolveFn(ts, name, localFns, options.authFunctions, nextDepth) : "noop-stub"
   }
   if (!isFnLike(ts, body.parent)) return "unknown"
   const optPsf = options.prog?.getSourceFile(sf.fileName)
-  const { prog, node: dfFn } = options.prog && optPsf ? { prog: options.prog, node: matchNodeInSf(ts, optPsf, body.parent) } : dataflowNodeFor(ts, sf, body.parent)
+  const { prog, node: dfFn } = options.prog && optPsf ? { prog: options.prog, node: matchNodeInSf(ts, optPsf, body.parent) } : await dataflowNodeFor(ts, sf, body.parent)
   const psf = prog.getSourceFile(sf.fileName)
   if (!dfFn || !psf) return "unknown"
   const hasNext = hasNextCall(ts, dfFn)
   const spec = makeSpec(ts, psf, localFns, options.authFunctions, nextDepth, (n) => hasNext && isZeroArgNext(ts, n), hasNext ? undefined : (e) => isRejectReturnExpr(ts, psf, e))
-  const res = analyzeAuthFn(prog, dfFn, spec, hasNext ? "ops" : "exits")
+  const res = await analyzeAuthFn(prog, dfFn, spec, hasNext ? "ops" : "exits")
   if (res.status === "inconclusive") return "unknown"
   if (res.status === "error") return "noop-stub"
   if (!hasNext && res.guardCalls.size === 0 && !scanReject(ts, sf, body).explicit) return "noop-stub"
@@ -393,58 +372,66 @@ export const classifyAuthFnBody = (
 }
 
 /** Classify a named local function definition, or return `undefined` when it has no local body. */
-export const classifyLocalAuthFn = (
+export const classifyLocalAuthFn = async (
   ts: TsModule,
   name: string,
   localFns: LocalAuthFnMap,
   options: { readonly authFunctions?: ReadonlySet<string>; readonly depth?: number } = {}
-): AuthGuardKind | undefined => {
+): Promise<AuthGuardKind | undefined> => {
   const local = localFns.get(name)
-  return local !== undefined ? classifyAuthFnBody(ts, local.sf, local.body, localFns, options) : undefined
+  return local !== undefined ? await classifyAuthFnBody(ts, local.sf, local.body, localFns, options) : undefined
 }
 
 /** Classify an Express/Hono/Fastify middleware argument (local fn, inline fn, call, or external name). */
-export const classifyAuthMiddleware = (
+export const classifyAuthMiddleware = async (
   ts: TsModule,
   sf: TsSourceFile,
   arg: TsExpression,
   localFns: LocalAuthFnMap,
   authFunctions?: ReadonlySet<string>,
   prog?: DataflowProgram
-): AuthGuardKind => {
+): Promise<AuthGuardKind> => {
   const e = unwrapExpr(ts, arg)
   if (ts.isArrowFunction(e) || ts.isFunctionExpression(e)) {
-    return classifyAuthFnBody(ts, sf, e.body, localFns, { ...(authFunctions !== undefined ? { authFunctions } : {}), ...(prog !== undefined ? { prog } : {}) })
+    return await classifyAuthFnBody(ts, sf, e.body, localFns, { ...(authFunctions !== undefined ? { authFunctions } : {}), ...(prog !== undefined ? { prog } : {}) })
   }
   const name = calleeNameOf(ts, ts.isCallExpression(e) ? e.expression : e, sf)
-  return name !== undefined ? resolveFn(ts, name, localFns, authFunctions, 0, prog) : "unknown"
+  return name !== undefined ? await resolveFn(ts, name, localFns, authFunctions, 0, prog) : "unknown"
 }
 
 /** Return true if a bare statement call satisfies auth via local guard body or explicit external assertion. */
-export const isVerifiedAuthCall = (ts: TsModule, sf: TsSourceFile, call: tsModule.CallExpression, localFns: LocalAuthFnMap, authFunctions?: ReadonlySet<string>): boolean => {
+export const isVerifiedAuthCall = async (
+  ts: TsModule,
+  sf: TsSourceFile,
+  call: tsModule.CallExpression,
+  localFns: LocalAuthFnMap,
+  authFunctions?: ReadonlySet<string>
+): Promise<boolean> => {
   const name = calleeNameOf(ts, call.expression, sf)
-  return name !== undefined && resolveFn(ts, name, localFns, authFunctions, 0) === "verified-guard"
+  return name !== undefined && (await resolveFn(ts, name, localFns, authFunctions, 0)) === "verified-guard"
 }
 
 /** Collect `if` condition branch roles for dominating return-value guards and auth checks inside a block. */
-export const collectAuthBranchRoles = (
+export const collectAuthBranchRoles = async (
   ts: TsModule,
   sf: TsSourceFile,
   body: tsModule.Block,
   extraAuthExprRe?: RegExp,
   authFunctions?: ReadonlySet<string>
-): ReadonlyMap<TsExpression, AuthBranchRole> => {
+): Promise<ReadonlyMap<TsExpression, AuthBranchRole>> => {
   const roles = new Map<TsExpression, AuthBranchRole>()
   let guardConds: ReadonlyMap<string, boolean> = new Map()
   if (isFnLike(ts, body.parent)) {
-    const { prog, node: dfFn } = dataflowNodeFor(ts, sf, body.parent)
+    const { prog, node: dfFn } = await dataflowNodeFor(ts, sf, body.parent)
     const psf = prog.getSourceFile(sf.fileName)
     if (dfFn !== undefined && psf !== undefined) {
-      guardConds = analyzeAuthFn(
-        prog,
-        dfFn,
-        makeSpec(ts, psf, new Map(), authFunctions, 1, () => false),
-        "ops"
+      guardConds = (
+        await analyzeAuthFn(
+          prog,
+          dfFn,
+          makeSpec(ts, psf, new Map(), authFunctions, 1, () => false),
+          "ops"
+        )
       ).guardConds
     }
   }
@@ -468,19 +455,19 @@ export const collectAuthBranchRoles = (
 }
 
 /** Check whether every write in `body` is dominated by a real guard call or guarded return-value check via ts-dataflow. */
-export const hasDominatingAuthGuard = (
+export const hasDominatingAuthGuard = async (
   ts: TsModule,
   sf: TsSourceFile,
   body: tsModule.Block,
   localFns: LocalAuthFnMap,
   isWrite: (n: TsNode) => boolean,
   authFunctions?: ReadonlySet<string>
-): boolean => {
+): Promise<boolean> => {
   const hasWrite = hasAnyWrite(ts, body, isWrite)
   if (!isFnLike(ts, body.parent)) return false
-  const { prog, node: dfFn } = dataflowNodeFor(ts, sf, body.parent)
+  const { prog, node: dfFn } = await dataflowNodeFor(ts, sf, body.parent)
   const psf = prog.getSourceFile(sf.fileName)
   if (dfFn === undefined || psf === undefined) return false
-  const res = analyzeAuthFn(prog, dfFn, makeSpec(ts, psf, localFns, authFunctions, 1, isWrite), "ops")
+  const res = await analyzeAuthFn(prog, dfFn, makeSpec(ts, psf, localFns, authFunctions, 1, isWrite), "ops")
   return isAuthGuardResultPassing(hasWrite, res.status === "proved", res.sinks.length === 0 && res.status === "proved")
 }

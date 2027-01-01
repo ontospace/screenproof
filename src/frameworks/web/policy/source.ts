@@ -1,4 +1,7 @@
-import type { FunctionLikeDeclaration, Identifier, Node, SourceFile } from "typescript"
+import { syntaxErrorsOf } from "../../../lang/ts"
+import { parseSource } from "../../../lang/ts/client"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { FunctionLikeDeclaration, Identifier, Node, SourceFile } from "../../../lang/ts"
 import type { DocumentElement } from "../../../extract/css/document"
 import type { SourceBatch } from "../../../standard/define"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
@@ -75,13 +78,13 @@ const scan = (ctx: SourceBatch, rules: ReadonlySet<Rule>, file: SourceFile): Can
   return found
 }
 
-const exported = (program: DataflowProgram, source: SourceFile, path: string): Root[] => {
+const exported = async (program: DataflowProgram, source: SourceFile, path: string): Promise<Root[]> => {
   const { ts, checker } = program
-  const module = checker.getSymbolAtLocation(source)
+  const module = await checker.getSymbolAtLocation(source)
   if (!module) return []
   const result: Root[] = []
-  for (const symbol of checker.getExportsOfModule(module)) {
-    const resolved = (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(symbol) : symbol
+  for (const symbol of await checker.getExportsOfModule(module)) {
+    const resolved = (symbol.flags & ts.SymbolFlags.Alias) !== 0 ? await checker.getAliasedSymbol(symbol) : symbol
     const decl = resolved.valueDeclaration
     if (!decl) continue
     const initializer = ts.isVariableDeclaration(decl) ? decl.initializer : ts.isExportAssignment(decl) ? decl.expression : decl
@@ -93,8 +96,8 @@ const exported = (program: DataflowProgram, source: SourceFile, path: string): R
   return result
 }
 
-export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Project => {
-  const project = lowerProject(ctx)
+export const sourceProject = async (ctx: SourceBatch, active: ReadonlySet<Rule>): Promise<Project> => {
+  const project = await lowerProject(ctx)
   const { program, paths } = project
   const { ts } = program
   const siteOverrides = new WeakMap<Node, Site>()
@@ -118,7 +121,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
       if (ts.isExportDeclaration(node)) return !node.isTypeOnly
       if (!ts.isImportDeclaration(node)) return false
       const clause = node.importClause
-      if (clause?.isTypeOnly) return false
+      if (isTypeOnlyImport(clause)) return false
       return (
         clause?.name !== undefined || !clause?.namedBindings || !ts.isNamedImports(clause.namedBindings) || clause.namedBindings.elements.some((element) => !element.isTypeOnly)
       )
@@ -142,8 +145,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
         problems.push(`The local module '${path}' is unavailable.`)
         return
       }
-      if ((file as SourceFile & { readonly parseDiagnostics?: readonly unknown[] }).parseDiagnostics?.length)
-        problems.push(`The module '${path}' contains TypeScript parse errors.`)
+      if (syntaxErrorsOf(file).length) problems.push(`The module '${path}' contains TypeScript parse errors.`)
       for (const specifier of moduleImports(program, file)) {
         const resolved = resolveLocalTsImport(path, specifier, paths)
         if (resolved !== undefined) load(resolved)
@@ -170,7 +172,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
     const graph = moduleGraph(html.scripts)
     for (const file of graph.files) attached.add(file.fileName.slice(1))
     const source = ctx.opts.project.readFile(html.path) ?? ""
-    const sourceSite = ts.createSourceFile(html.path, source, ts.ScriptTarget.ES2022, true)
+    const sourceSite = await parseSource(html.path, source, ".tsx")
     const mapped = new Map<DocumentElement, Node>()
     for (const element of html.html?.elements ?? []) {
       const offset = element.offset ?? 0
@@ -186,7 +188,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
       if ([...element.attributes.keys()].some((name) => name === "onunload") && active.has(BFCACHE)) hits.push({ rule: BFCACHE, node: markupSite(element) })
     }
     if (html.html === undefined && source !== "") {
-      const diagnostic = ts.createSourceFile(html.path, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+      const diagnostic = await parseSource(html.path, source, ".tsx")
       hits.push(...scan(ctx, active, diagnostic))
     }
     if (hits.length === 0) continue
@@ -224,7 +226,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
     for (const file of graph.files) loaded.add(file.fileName.slice(1))
     const hits = find(graph.files)
     if (hits.length === 0) continue
-    const roots = exported(program, source, path)
+    const roots = await exported(program, source, path)
     plans.push({ ...graph, path, roots, candidates: hits, document: undefined, markupSite: () => source, sourceSite: source })
   }
   for (const path of allCode) {

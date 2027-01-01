@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { readCssDocument } from "../src/extract/css/document"
 import { mediaInputs } from "../src/extract/css/visual-order/media"
 import { extractSvelteObligations } from "../src/frameworks/svelte/extract"
@@ -29,7 +29,7 @@ const context = (files: Readonly<Record<string, string>>): FrameworkVerifyContex
 })
 
 describe("HTML front end", () => {
-  test("marks an implied tbody and keeps a written one", () => {
+  test("marks an implied tbody and keeps a written one", async () => {
     const implied = documentOf("<!doctype html>\n<table id=t>\n<tr><td>a</table>")!.elements
     expect(implied.map(({ tag, line, implied: mark }) => [tag, line, mark ?? false])).toEqual([
       ["html", 1, true],
@@ -46,13 +46,13 @@ describe("HTML front end", () => {
     expect(written.implied).toBeUndefined()
   })
 
-  test("closes a paragraph before a block and keeps an inline child inside it", () => {
+  test("closes a paragraph before a block and keeps an inline child inside it", async () => {
     const parentOf = (source: string, tag: string) => documentOf(source)!.elements.find((node) => node.tag === tag)!.parent!.tag
     expect(parentOf("<!doctype html><p>a<div>b</div>", "div")).toBe("body")
     expect(parentOf("<!doctype html><p>a<span>b</span>", "span")).toBe("p")
   })
 
-  test("keeps markup in script text out of the tree, with exact offsets after CRLF and a byte order mark", () => {
+  test("keeps markup in script text out of the tree, with exact offsets after CRLF and a byte order mark", async () => {
     const source = "\ufeff<!doctype html>\r\n<div><script>const a = '</div>'</script><b>x</b></div>"
     const document = documentOf(source)!
     const script = document.elements.find(({ tag }) => tag === "script")!
@@ -63,7 +63,7 @@ describe("HTML front end", () => {
     expect(documentOf("<!doctype html><script>run()")).toBeUndefined()
   })
 
-  test("decodes character references and requires standards mode", () => {
+  test("decodes character references and requires standards mode", async () => {
     const document = documentOf("<!doctype html><p title='&copy;&#x41;'>a &amp; b</p>")!
     const p = document.elements.find(({ tag }) => tag === "p")!
     expect(p.attributes.get("title")).toBe("©A")
@@ -72,33 +72,33 @@ describe("HTML front end", () => {
     expect(documentOf("<p>quirks</p>")).toBeUndefined()
   })
 
-  test("decodes raw text with the complete entity table and keeps markup characters", () => {
+  test("decodes raw text with the complete entity table and keeps markup characters", async () => {
     expect(decodeHtmlText("a\r\n&hellip; &#x80; &notin; &lt <b> &unknown; &amp;lt;")).toBe("a\n\u2026 \u20ac \u2209 < <b> &unknown; &lt;")
   })
 
-  test("gives no projection for a script whose text is parsed markup", () => {
+  test("gives no projection for a script whose text is parsed markup", async () => {
     expect(documentOf("<!doctype html><svg><script>run()</script></svg>")).toBeUndefined()
     expect(documentOf("<!doctype html><svg></svg><script>run()</script>")!.elements.at(-1)!.raw!.text).toBe("run()")
   })
 
-  test("gives attributes of a repeated body tag their own position", () => {
+  test("gives attributes of a repeated body tag their own position", async () => {
     const source = "text<body background='javascript:x'>"
     expect(lowerHtml(source).elements).toMatchObject([{ tag: "body", offset: 4 }])
-    expect(auditBundleSecurity([{ path: "a.html", content: source }], new Set(["javascript-url"])).issues).toMatchObject([{ code: "javascript-url", column: 11 }])
+    expect((await auditBundleSecurity([{ path: "a.html", content: source }], new Set(["javascript-url"]))).issues).toMatchObject([{ code: "javascript-url", column: 11 }])
     expect(readHtmlTree("text").elements.every(({ source: position }) => position === undefined)).toBe(true)
   })
 
-  test("accepts a head policy, and rejects one that the browser moves to the body", () => {
-    const has = (content: string) => auditBundleSecurity([{ path: "a.html", content }], new Set(["missing-csp"])).issues.length === 0
+  test("accepts a head policy, and rejects one that the browser moves to the body", async () => {
+    const has = async (content: string) => (await auditBundleSecurity([{ path: "a.html", content }], new Set(["missing-csp"]))).issues.length === 0
     const meta = '<meta http-equiv="content-security-policy" content="default-src &apos;self&apos;">'
-    expect(has(`<title>x</title>${meta}`)).toBe(true)
-    expect(has(`<p>x</p>${meta}`)).toBe(false)
-    expect(has(`<template>${meta}</template>`)).toBe(false)
+    expect(await has(`<title>x</title>${meta}`)).toBe(true)
+    expect(await has(`<p>x</p>${meta}`)).toBe(false)
+    expect(await has(`<template>${meta}</template>`)).toBe(false)
   })
 })
 
 describe("URL operands in markup", () => {
-  test("reads CSS operands at exact offsets and ignores strings and comments", () => {
+  test("reads CSS operands at exact offsets and ignores strings and comments", async () => {
     const css = '@import "a.css";\r\n/* url(no) */ é { background: url("j\\61 vascript:x"); content: "url(no)"; --v: url(b.png) }'
     expect(cssUrls(css)).toEqual([
       { value: "a.css", offset: 0 },
@@ -108,13 +108,13 @@ describe("URL operands in markup", () => {
     expect(styleAttributeUrls("color: red; background: url(c)")).toEqual([{ value: "c", offset: 24 }])
   })
 
-  test("reads every srcset candidate", () => {
-    const issues = (srcset: string) => auditBundleSecurity([{ path: "a.html", content: `<img srcset="${srcset}">` }], new Set(["javascript-url"])).issues
-    expect(issues("a.png 1x, javascript:x 2x")).toMatchObject([{ code: "javascript-url", severity: "error" }])
-    expect(issues("a.png 1x, b.png?javascript:x 2x")).toEqual([])
+  test("reads every srcset candidate", async () => {
+    const issues = async (srcset: string) => (await auditBundleSecurity([{ path: "a.html", content: `<img srcset="${srcset}">` }], new Set(["javascript-url"]))).issues
+    expect(await issues("a.png 1x, javascript:x 2x")).toMatchObject([{ code: "javascript-url", severity: "error" }])
+    expect(await issues("a.png 1x, b.png?javascript:x 2x")).toEqual([])
   })
 
-  test("agrees with the built-in URL parser on the javascript: scheme", () => {
+  test("agrees with the built-in URL parser on the javascript: scheme", async () => {
     const samples = [
       "javascript:x",
       " \u0001JaVa\tScRi\npt\r:x",
@@ -130,7 +130,7 @@ describe("URL operands in markup", () => {
     for (const sample of samples) expect([sample, hasJavascriptScheme(sample)]).toEqual([sample, new URL(sample, "https://base.invalid/").protocol === "javascript:"])
   })
 
-  test("finds secret tokens only at token boundaries", () => {
+  test("finds secret tokens only at token boundaries", async () => {
     const key = "AKIA" + "A1".repeat(8)
     expect(findSecretTokens(`-----BEGIN EC PRIVATE KEY----- sk-${"a".repeat(24)} ${key}`).map(({ offset }) => offset)).toEqual([0, 31, 59])
     expect(findSecretTokens(`x${key} ${key}B sk-${"a".repeat(19)} sk-${"a".repeat(24)}_`)).toEqual([])
@@ -141,7 +141,7 @@ describe("image sizes", () => {
   const pixels = (src: string, file = "") => mediaInputs(documentOf(`<!doctype html><img src="${src}">`)!, () => file)[0]!.pixels
   const svg = (attributes: string, body = "") => `<svg xmlns="http://www.w3.org/2000/svg" ${attributes}>${body}</svg>`
 
-  test("reads an SVG root with whole pixel lengths and keeps other roots opaque", () => {
+  test("reads an SVG root with whole pixel lengths and keeps other roots opaque", async () => {
     expect(pixels("a.svg", `<?xml version="1.0"?><!-- c -->${svg('width="24" height="1e1px"')}`)).toEqual({ width: 24, height: 10 })
     for (const size of ['width="100%" height="1"', 'width="2;height:3" height="1"', 'width="0x10" height="1"', 'width="100.00000001" height="1"', 'viewBox="0 0 1 1"'])
       expect(pixels("a.svg", svg(size))).toBeUndefined()
@@ -151,7 +151,7 @@ describe("image sizes", () => {
     expect(pixels("a.svg", `<!DOCTYPE svg>${svg(sized)}`)).toBeUndefined()
   })
 
-  test("reads raster headers from data URLs when the type agrees", () => {
+  test("reads raster headers from data URLs when the type agrees", async () => {
     const gif = "R0lGODlhAwACAIAAAAAAAP///yH5BAEAAAAALAAAAAADAAIAAAIBRAA7"
     expect(pixels(`data:image/gif;base64,${gif}`)).toEqual({ width: 3, height: 2 })
     expect(pixels(`data:image/png;base64,${gif}`)).toBeUndefined()
@@ -172,16 +172,16 @@ describe("component front ends", () => {
     "</script>",
   ]
 
-  test("maps both Vue script blocks and exposes the style blocks", () => {
+  test("maps both Vue script blocks and exposes the style blocks", async () => {
     const { sfc } = parseVueSfc([...both, '<style lang="scss" scoped>', "$a: 1px;", "</style>"].join("\n"), "App.vue")
     expect(sfc!.scripts.map(({ isSetup, startLine }) => [isSetup, startLine])).toEqual([
       [false, 2],
       [true, 5],
     ])
     expect(sfc!.styles).toMatchObject([{ content: "\n$a: 1px;\n", lang: "scss", scoped: true, startLine: 10 }])
-    const cycle = (source: string) => extractVueObligationsFromSfc(ts, undefined, "App.vue", source).find(({ ruleId }) => ruleId === "vue/watch-cycle-divergence")
-    expect(cycle(both.join("\n"))).toMatchObject({ safe: false, line: 8 })
-    expect(cycle(both.join("\n").replace("n.value++", "console.log(n.value)"))?.safe ?? true).toBe(true)
+    const cycle = async (source: string) => (await extractVueObligationsFromSfc(ts, undefined, "App.vue", source)).find(({ ruleId }) => ruleId === "vue/watch-cycle-divergence")
+    expect(await cycle(both.join("\n"))).toMatchObject({ safe: false, line: 8 })
+    expect((await cycle(both.join("\n").replace("n.value++", "console.log(n.value)")))?.safe ?? true).toBe(true)
   })
 
   test("reports a rejected Vue component as inconclusive for every rule", async () => {
@@ -212,7 +212,7 @@ describe("component front ends", () => {
     expect((await verifyWith("2.7.16")).findings).toEqual([])
   })
 
-  test("reads bind:this targets from the Svelte tree", () => {
+  test("reads bind:this targets from the Svelte tree", async () => {
     const source = `<script>let a, b, c, d</script>{#if a}<section title={"<p bind:this={b}>"} bind:this={a}></section>{/if}<Widget bind:this={b}/><p bind:this={c}></p><b bind:this={c}></b><x-y bind:this={d}></x-y>`
     expect([...parseSvelteSfc(source).sfc!.elementBindings].sort()).toEqual([
       ["a", "section"],
@@ -225,14 +225,14 @@ describe("component front ends", () => {
   const component = (effect: string, style = "") =>
     `<script module lang="ts">\n  export const tag: string = "</div>"\n</script>\n<script lang="ts">\n  let n = $state(0)\n  $effect(() => { ${effect} })\n</script>\n<p>{n}</p>\n${style}`
 
-  test("maps a Svelte module script and instance script", () => {
+  test("maps a Svelte module script and instance script", async () => {
     expect(extractSvelteScripts(component("n++")).map(({ isModule, startLine, endLine, scriptKind }) => [isModule, startLine, endLine, scriptKind])).toEqual([
       [true, 1, 3, "ts"],
       [false, 4, 7, "ts"],
     ])
-    const cycle = (source: string) => extractSvelteObligations(ts, "A.svelte", source).find(({ ruleId }) => ruleId === "svelte/effect-state-cycle")
-    expect(cycle(component("n++"))).toMatchObject({ status: "violation", line: 6 })
-    expect(cycle(component("console.log(n)"))?.status ?? "safe").toBe("safe")
+    const cycle = async (source: string) => (await extractSvelteObligations(ts, "A.svelte", source)).find(({ ruleId }) => ruleId === "svelte/effect-state-cycle")
+    expect(await cycle(component("n++"))).toMatchObject({ status: "violation", line: 6 })
+    expect((await cycle(component("console.log(n)")))?.status ?? "safe").toBe("safe")
   })
 
   test("reads a component with SCSS and returns the original style text", async () => {

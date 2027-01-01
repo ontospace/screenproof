@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildPrismaRaceSmt2, verifyPrismaObligationsWithBayleaf } from "../src/frameworks/prisma/compose"
 import { extractPrismaObligationsFromCodeFile, PRISMA_RULE_IDS } from "../src/frameworks/prisma/extract"
 import type { PrismaRaceIr } from "../src/frameworks/prisma/extract-helpers"
@@ -46,9 +46,9 @@ describe("Prisma ORM framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThanOrEqual(15)
   })
 
-  test("cue returns false quickly on non-Prisma files and true for Prisma usage or schema.prisma", () => {
+  test("cue returns false quickly on non-Prisma files and true for Prisma usage or schema.prisma", async () => {
     const start = performance.now()
-    const noCue = prismaFrameworkPlugin.cue({
+    const noCue = await prismaFrameworkPlugin.cue({
       codeFiles: [{ path: "src/App.tsx", code: 'import { useState } from "react"\nexport const App = () => null' }],
       tsxFiles: [],
       allProjectPaths: ["src/App.tsx"],
@@ -57,7 +57,7 @@ describe("Prisma ORM framework plugin", () => {
     expect(performance.now() - start).toBeLessThan(10)
 
     expect(
-      prismaFrameworkPlugin.cue({
+      await prismaFrameworkPlugin.cue({
         codeFiles: [{ path: "src/users.ts", code: 'import type { PrismaClient } from "@prisma/client"' }],
         tsxFiles: [],
         allProjectPaths: ["src/users.ts"],
@@ -65,7 +65,7 @@ describe("Prisma ORM framework plugin", () => {
     ).toBe(true)
 
     expect(
-      prismaFrameworkPlugin.cue({
+      await prismaFrameworkPlugin.cue({
         codeFiles: [],
         tsxFiles: [],
         allProjectPaths: ["prisma/schema.prisma"],
@@ -104,7 +104,7 @@ describe("Prisma ORM framework plugin", () => {
     expect(lookupPrismaModel(multi, "billingEntry")?.tenantFields).toEqual(["tenantId"])
   })
 
-  test("rule 1: prisma/tx-client-escape catches outer client aliases and arbitrary tx params, ignores unrelated nested functions", () => {
+  test("rule 1: prisma/tx-client-escape catches outer client aliases and arbitrary tx params, ignores unrelated nested functions", async () => {
     const bad = [
       'import type { PrismaClient } from "@prisma/client"',
       "async function run(db: PrismaClient, id: string) {",
@@ -125,7 +125,7 @@ describe("Prisma ORM framework plugin", () => {
       "  }",
       "}",
     ].join("\n")
-    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "tx-bad.ts", bad, undefined).filter((o) => o.ruleId === "prisma/tx-client-escape")
+    const obs = (await extractPrismaObligationsFromCodeFile(ts, undefined, "tx-bad.ts", bad, undefined)).filter((o) => o.ruleId === "prisma/tx-client-escape")
     const bugs = obs.filter((o) => !o.safe)
     expect(bugs.length).toBe(2)
     expect(bugs.some((b) => b.subject === "db.auditLog.create")).toBe(true)
@@ -140,7 +140,7 @@ describe("Prisma ORM framework plugin", () => {
       "  })",
       "}",
     ].join("\n")
-    const goodObs = extractPrismaObligationsFromCodeFile(ts, undefined, "tx-good.ts", good, undefined).filter((o) => o.ruleId === "prisma/tx-client-escape")
+    const goodObs = (await extractPrismaObligationsFromCodeFile(ts, undefined, "tx-good.ts", good, undefined)).filter((o) => o.ruleId === "prisma/tx-client-escape")
     expect(goodObs.filter((o) => !o.safe)).toEqual([])
     expect(goodObs.filter((o) => o.safe).length).toBe(1)
   })
@@ -173,9 +173,9 @@ describe("Prisma ORM framework plugin", () => {
     ].join("\n")
 
     // Zero guessing when schema is missing.
-    expect(extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, undefined).filter((o) => o.ruleId === "prisma/tenant-scope-missing")).toEqual([])
+    expect((await extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, undefined)).filter((o) => o.ruleId === "prisma/tenant-scope-missing")).toEqual([])
 
-    const withSchema = extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, schema).filter((o) => o.ruleId === "prisma/tenant-scope-missing")
+    const withSchema = (await extractPrismaObligationsFromCodeFile(ts, undefined, "inv.ts", code, schema)).filter((o) => o.ruleId === "prisma/tenant-scope-missing")
     expect(withSchema.filter((o) => !o.safe).length).toBe(3)
     expect(withSchema.some((o) => o.safe && o.tenantScopeMode === "TenantScopedField")).toBe(true)
     expect(withSchema.some((o) => o.safe && o.tenantScopeMode === "CompositeUniqueWithTenant")).toBe(true)
@@ -223,7 +223,7 @@ describe("Prisma ORM framework plugin", () => {
       "  }",
       "}",
     ].join("\n")
-    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "bypass.ts", code, schema)
+    const obs = await extractPrismaObligationsFromCodeFile(ts, undefined, "bypass.ts", code, schema)
     const tenantObs = obs.filter((o) => o.ruleId === "prisma/tenant-scope-missing")
     expect(tenantObs.filter((o) => !o.safe && o.inconclusive !== true).length).toBe(4)
     expect(tenantObs.filter((o) => o.inconclusive === true).map((o) => o.incomplete)).toEqual(["unsupported Prisma equality filter in", "dynamic Prisma object extra"])
@@ -235,7 +235,7 @@ describe("Prisma ORM framework plugin", () => {
     expect(raceObs[0]?.createMode).toBe("UnguardedFindThenCreate")
   })
 
-  test("rule 3: prisma/find-then-create-race flags bare $transaction and skips upsert, Serializable $transaction, and P2002 handling", () => {
+  test("rule 3: prisma/find-then-create-race flags bare $transaction and skips upsert, Serializable $transaction, and P2002 handling", async () => {
     const code = [
       'import { Prisma, type PrismaClient } from "@prisma/client"',
       "const SERIAL_TX = { isolationLevel: 'Serializable' } as const",
@@ -279,7 +279,7 @@ describe("Prisma ORM framework plugin", () => {
       "}",
     ].join("\n")
 
-    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "race.ts", code, undefined).filter((o) => o.ruleId === "prisma/find-then-create-race")
+    const obs = (await extractPrismaObligationsFromCodeFile(ts, undefined, "race.ts", code, undefined)).filter((o) => o.ruleId === "prisma/find-then-create-race")
     expect(obs.filter((o) => !o.safe).length).toBe(2)
     expect(obs.some((o) => o.safe && o.createMode === "AtomicUpsert")).toBe(true)
     expect(obs.filter((o) => o.safe && o.createMode === "SerializableTransaction").length).toBe(2)
@@ -310,9 +310,9 @@ describe("Prisma ORM framework plugin", () => {
     ].join("\n")
 
     // Zero guessing when schema is missing.
-    expect(extractPrismaObligationsFromCodeFile(ts, undefined, "users.ts", code, undefined).filter((o) => o.ruleId === "prisma/sensitive-field-leak")).toEqual([])
+    expect((await extractPrismaObligationsFromCodeFile(ts, undefined, "users.ts", code, undefined)).filter((o) => o.ruleId === "prisma/sensitive-field-leak")).toEqual([])
 
-    const obs = extractPrismaObligationsFromCodeFile(ts, undefined, "users.ts", code, schema).filter((o) => o.ruleId === "prisma/sensitive-field-leak")
+    const obs = (await extractPrismaObligationsFromCodeFile(ts, undefined, "users.ts", code, schema)).filter((o) => o.ruleId === "prisma/sensitive-field-leak")
     expect(obs.filter((o) => !o.safe).length).toBe(2)
     expect(obs.some((o) => o.safe && o.projectionMode === "SelectExcludesSensitive")).toBe(true)
     expect(obs.some((o) => o.safe && o.projectionMode === "OmitExcludesSensitive")).toBe(true)

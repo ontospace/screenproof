@@ -11,7 +11,7 @@ interface Job {
   readonly upper: number
   readonly requested: number
   readonly context: BrowserContext
-  readonly run: () => void
+  readonly run: () => Promise<unknown>
   readonly timerNest: number
 }
 
@@ -48,7 +48,7 @@ export class FetchSchedule extends Scheduler {
     this.fuel = cap
   }
 
-  override task(queue: string, after: number, label: string, run: () => void, context = this.context): number {
+  override task(queue: string, after: number, label: string, run: () => Promise<unknown>, context = this.context): number {
     const isTimer = queue === "timer"
     const nominal = isTimer && this.timerNest > 5 ? Math.max(after, 4) : after
     if (!Number.isSafeInteger(nominal) || nominal < 0 || !Number.isSafeInteger(this.now + nominal + this.slack))
@@ -60,11 +60,11 @@ export class FetchSchedule extends Scheduler {
     return id
   }
 
-  override microtask(label: string, run: () => void, context = this.context): void {
+  override microtask(label: string, run: () => Promise<unknown>, context = this.context): void {
     this.microtasks.push({ id: ++this.serial, queue: "microtask", label, run, context, lower: this.now, upper: this.now, requested: 0, timerNest: 0 })
   }
 
-  override onIdle(label: string, run: () => void, context: BrowserContext = {}): void {
+  override onIdle(label: string, run: () => Promise<unknown>, context: BrowserContext = {}): void {
     this.idle.push({ id: ++this.serial, queue: "idle", label, run, context, lower: this.now, upper: this.now, requested: 0, timerNest: 0 })
   }
 
@@ -73,24 +73,24 @@ export class FetchSchedule extends Scheduler {
     if (index >= 0) this.tasks.splice(index, 1)
   }
 
-  override drain(): void {
+  override async drain(): Promise<void> {
     while (this.tasks.length > 0 || this.microtasks.length > 0 || this.idle.length > 0) {
       if (this.signal?.aborted) throw new Boundary("Fetch schedule verification was cancelled.")
       if (--this.fuel < 0) throw new Boundary("The job exploration reached its instruction budget.")
       const ready = this.microtasks.shift()
       if (ready !== undefined) {
-        this.dispatch(ready)
+        await this.dispatch(ready)
         continue
       }
       if (this.tasks.length === 0) {
-        this.dispatch(this.idle.shift()!)
+        await this.dispatch(this.idle.shift()!)
         continue
       }
-      this.advance()
+      await this.advance()
     }
   }
 
-  private advance(): void {
+  private async advance(): Promise<void> {
     const readyBy = Math.min(...this.tasks.map((job) => job.upper))
     const feasible: { job: Job; time: number; valuation: string }[] = []
     for (const job of this.tasks) {
@@ -110,15 +110,15 @@ export class FetchSchedule extends Scheduler {
     this.tasks.splice(this.tasks.indexOf(job), 1)
     this.now = time
     this.timing.push({ job: job.label, time, feasibleAt: valuation, window: [job.lower, job.upper], readyBy, queue: job.queue })
-    this.dispatch(job)
+    await this.dispatch(job)
   }
 
-  private dispatch(job: Job): void {
+  private async dispatch(job: Job): Promise<void> {
     this.trace.push({ time: this.now, queue: job.queue, job: job.label })
     const previous = this.timerNest
     this.timerNest = job.timerNest
     try {
-      this.within(job.context, job.run)
+      await this.within(job.context, job.run)
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
     } finally {

@@ -6,8 +6,8 @@ import { lineOf, loadTypeScript, parseSourceFile, unwrapExpr, type TsModule } fr
 import { getCalleeName, getObjProp } from "./ast-helpers"
 import { expoAppPath, expandExpoGroups, enrichExpoRoutes, expoPlatformSuffix, type ExpoRouteMetadata } from "./routes-expo"
 
-type TsNode = import("typescript").Node
-type TsSourceFile = import("typescript").SourceFile
+type TsNode = import("../lang/ts").Node
+type TsSourceFile = import("../lang/ts").SourceFile
 
 /** Source metadata accompanying an extracted route entry. */
 export interface ExtractedRouteMeta {
@@ -208,7 +208,7 @@ export const extractFileSystemRoutes = (filePaths: readonly string[]): ExtractRo
   return buildResult(sorted)
 }
 
-const getJsxAttrString = (ts: TsModule, attrs: import("typescript").JsxAttributes, name: string): string | undefined => {
+const getJsxAttrString = (ts: TsModule, attrs: import("../lang/ts").JsxAttributes, name: string): string | undefined => {
   for (const prop of attrs.properties) {
     if (!ts.isJsxAttribute(prop) || !ts.isIdentifier(prop.name) || prop.name.text !== name) continue
     const init = prop.initializer
@@ -222,10 +222,10 @@ const getJsxAttrString = (ts: TsModule, attrs: import("typescript").JsxAttribute
   return undefined
 }
 
-const hasJsxAttr = (ts: TsModule, attrs: import("typescript").JsxAttributes, name: string): boolean =>
+const hasJsxAttr = (ts: TsModule, attrs: import("../lang/ts").JsxAttributes, name: string): boolean =>
   attrs.properties.some((p) => ts.isJsxAttribute(p) && ts.isIdentifier(p.name) && p.name.text === name)
 
-const findNavigateTarget = (ts: TsModule, attrs: import("typescript").JsxAttributes): string | undefined => {
+const findNavigateTarget = (ts: TsModule, attrs: import("../lang/ts").JsxAttributes): string | undefined => {
   for (const prop of attrs.properties) {
     if (!ts.isJsxAttribute(prop) || !ts.isIdentifier(prop.name) || prop.name.text !== "element") continue
     if (prop.initializer === undefined || !ts.isJsxExpression(prop.initializer) || prop.initializer.expression === undefined) continue
@@ -240,12 +240,12 @@ const findNavigateTarget = (ts: TsModule, attrs: import("typescript").JsxAttribu
 export const extractAstRoutes = async (options: ExtractAstRoutesOptions): Promise<ExtractRoutesResult> => {
   const ts = await loadTypeScript(options.ts)
   if (ts === undefined) return buildResult([])
-  const sf = options.sourceFile ?? (options.source !== undefined ? parseSourceFile(ts, options.filePath, options.source) : undefined)
+  const sf = options.sourceFile ?? (options.source !== undefined ? await parseSourceFile(ts, options.filePath, options.source) : undefined)
   if (sf === undefined) return buildResult([])
 
   const entries: ExtractedRouteMeta[] = []
 
-  const visitRouterArray = (arr: import("typescript").ArrayLiteralExpression, parentPath: string): void => {
+  const visitRouterArray = (arr: import("../lang/ts").ArrayLiteralExpression, parentPath: string): void => {
     for (const el of arr.elements) {
       const obj = unwrapExpr(ts, el)
       if (!ts.isObjectLiteralExpression(obj)) continue

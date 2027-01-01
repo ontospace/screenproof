@@ -1,4 +1,6 @@
 // Generates zero-dependency `*.guarded.ts` runtime precondition validators from //@ requires / @screenproof-requires.
+import { syntaxErrorsOf } from "../lang/ts"
+import { parseSource } from "../lang/ts/client"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { loadTypeScript } from "../verify/ast-utils"
@@ -44,7 +46,7 @@ interface ExportedGuardTarget {
   readonly warnings: readonly string[]
 }
 
-const hasMod = (ts: typeof import("typescript"), node: import("typescript").Node, kind: import("typescript").SyntaxKind): boolean =>
+const hasMod = (ts: typeof import("../lang/ts"), node: import("../lang/ts").Node, kind: import("../lang/ts").SyntaxKind): boolean =>
   ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((m) => m.kind === kind) ?? false)
 
 const stripTrailingComment = (expr: string): string => {
@@ -149,9 +151,9 @@ const findUnsupportedDafnyOp = (expr: string): string | undefined => {
   return undefined
 }
 
-const hasFloatLiteral = (ts: typeof import("typescript"), node: import("typescript").Node): boolean => {
+const hasFloatLiteral = (ts: typeof import("../lang/ts"), node: import("../lang/ts").Node): boolean => {
   let found = false
-  const visit = (cur: import("typescript").Node): void => {
+  const visit = (cur: import("../lang/ts").Node): void => {
     if (found) return
     if (ts.isNumericLiteral(cur) && cur.text.includes(".")) {
       found = true
@@ -163,16 +165,16 @@ const hasFloatLiteral = (ts: typeof import("typescript"), node: import("typescri
   return found
 }
 
-const isNumericType = (ts: typeof import("typescript"), typeNode: import("typescript").TypeNode | undefined, init: import("typescript").Expression | undefined): boolean => {
+const isNumericType = (ts: typeof import("../lang/ts"), typeNode: import("../lang/ts").TypeNode | undefined, init: import("../lang/ts").Expression | undefined): boolean => {
   if (typeNode?.kind === ts.SyntaxKind.NumberKeyword) return true
   if (init !== undefined && ts.isNumericLiteral(init)) return true
   if (init !== undefined && ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(init.operand)) return true
   return false
 }
 
-const collectTargets = (ts: typeof import("typescript"), sf: import("typescript").SourceFile): readonly ExportedGuardTarget[] => {
+const collectTargets = (ts: typeof import("../lang/ts"), sf: import("../lang/ts").SourceFile): readonly ExportedGuardTarget[] => {
   const contracts = parseContracts(ts, sf)
-  const localFns = new Map<string, { readonly fn: import("typescript").FunctionLikeDeclarationBase; readonly anchor: import("typescript").Node }>()
+  const localFns = new Map<string, { readonly fn: import("../lang/ts").FunctionLikeDeclarationBase; readonly anchor: import("../lang/ts").Node }>()
   const reExports = new Map<string, string>()
 
   for (const stmt of sf.statements) {
@@ -184,7 +186,7 @@ const collectTargets = (ts: typeof import("typescript"), sf: import("typescript"
   }
 
   const out: ExportedGuardTarget[] = []
-  const pushTarget = (name: string, exportName: string, isDefault: boolean, fn: import("typescript").FunctionLikeDeclarationBase, anchor: import("typescript").Node): void => {
+  const pushTarget = (name: string, exportName: string, isDefault: boolean, fn: import("../lang/ts").FunctionLikeDeclarationBase, anchor: import("../lang/ts").Node): void => {
     const leading = contracts.forNodeLeading(anchor)
     const blockStart = fn.body !== undefined && ts.isBlock(fn.body) ? contracts.forBlockStart(fn.body) : []
     const allDirs = [...leading, ...blockStart]
@@ -267,13 +269,13 @@ const inferredNumericFromReqs = (paramName: string, reqs: readonly string[]): bo
   return reqs.some((r) => cmpRe.test(r))
 }
 
-const buildGuardedSource = (
-  ts: typeof import("typescript"),
+const buildGuardedSource = async (
+  ts: typeof import("../lang/ts"),
   sourceAbs: string,
   outputAbs: string,
   targets: readonly ExportedGuardTarget[],
   mode: GuardMode
-): GeneratedGuardFile | undefined => {
+): Promise<GeneratedGuardFile | undefined> => {
   if (targets.length === 0) return undefined
   const warnings = targets.flatMap((t) => t.warnings)
   const wrappers = targets.map((t) => {
@@ -297,10 +299,10 @@ const buildGuardedSource = (
     `export * from "${importSpec}"`,
   ].join("\n")
   const code = `${header}\n\n${wrappers.join("\n\n")}\n`
-  const checkSf = ts.createSourceFile(basename(outputAbs), code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-  const diags = (checkSf as { readonly parseDiagnostics?: readonly import("typescript").Diagnostic[] }).parseDiagnostics ?? []
+  const checkSf = await parseSource(basename(outputAbs), code)
+  const diags = syntaxErrorsOf(checkSf)
   if (diags.length > 0) {
-    const msg = ts.flattenDiagnosticMessageText(diags[0]!.messageText, "\n")
+    const msg = diags[0]!.text
     throw new Error(`Generated guard file "${outputAbs}" has a syntax error: ${msg}`)
   }
   return { sourcePath: sourceAbs, outputPath: outputAbs, functionNames: targets.map((t) => t.name), code, warnings }
@@ -334,8 +336,8 @@ export const generateGuardFiles = async (opts: GenerateGuardsOptions): Promise<G
       skippedCount += 1
       continue
     }
-    const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.ES2024, true, rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
-    const generated = buildGuardedSource(ts, sourceAbs, outputPathFor(sourceAbs, rootDir, opts.outDir), collectTargets(ts, sf), mode)
+    const sf = await parseSource(rel, code)
+    const generated = await buildGuardedSource(ts, sourceAbs, outputPathFor(sourceAbs, rootDir, opts.outDir), collectTargets(ts, sf), mode)
     if (generated === undefined) {
       skippedCount += 1
       continue

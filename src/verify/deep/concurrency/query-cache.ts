@@ -1,4 +1,5 @@
-import type { SourceFile } from "typescript"
+import { filterAsync, mapAsync } from "../../../lang/ts/async"
+import type { SourceFile } from "../../../lang/ts"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../ast-utils"
 import { cacheMutation, evaluateKeySites } from "./cache-model"
@@ -78,18 +79,18 @@ export const verifyQueryCache = async function (source: string, opts: QueryCache
   const ts = shared?.ts ?? (await loadTypeScript())
   if (!ts) for (const code of Object.keys(PROPERTIES) as QueryCacheFindingCode[]) incomplete(evidence, fileName, code, 1, "TypeScript compiler is unavailable.")
   if (ts) {
-    const model = shared ?? sourceModel(ts, fileName, text)
-    const calls = model.calls.filter(model.reachable).map((call) => ({ call, name: model.api(call.expression) ?? "" }))
+    const model = shared ?? (await sourceModel(ts, fileName, text))
+    const calls = await mapAsync(await filterAsync(model.calls, model.reachable), async (call) => ({ call, name: (await model.api(call.expression)) ?? "" }))
     const queries = calls.filter(({ name }) => QUERY_APIS.has(name))
     for (const { call, name } of calls) {
       const line = model.line(call)
-      const check = (run: ReturnType<typeof exploreSchedules>, code: QueryCacheFindingCode, bound: string, level?: ProofLevel) =>
+      const check = (run: Awaited<ReturnType<typeof exploreSchedules>>, code: QueryCacheFindingCode, bound: string, level?: ProofLevel) =>
         certify(evidence, run, { line, code, property: PROPERTIES[code], bound }, { fileName, source: text }, level)
       if (CACHE_OPS.has(name)) {
         const swr = name === "swr.mutate"
         for (const query of queries.filter((site) => site.name.startsWith("swr.") === swr)) {
           check(
-            exploreSchedules(() => evaluateKeySites(model, query.call, call, swr), opts.signal),
+            await exploreSchedules(async () => evaluateKeySites(model, query.call, call, swr), opts.signal),
             "query-prefix-key-mismatch",
             "Serialized keys in the same collection",
             "static-ir-proved"
@@ -97,7 +98,7 @@ export const verifyQueryCache = async function (source: string, opts: QueryCache
         }
       } else if (name === "query.useMutation") {
         const arg = call.arguments[0]
-        const options = arg ? model.expression(arg) : undefined
+        const options = arg ? await model.expression(arg) : undefined
         const callbacks =
           options && ts.isObjectLiteralExpression(options)
             ? options.properties.flatMap((prop) => {
@@ -106,21 +107,21 @@ export const verifyQueryCache = async function (source: string, opts: QueryCache
               })
             : undefined
         if (callbacks?.length === 0) continue
-        const run = exploreSchedules(() => cacheMutation(model, call, "tanstack"), opts.signal)
+        const run = await exploreSchedules(async () => cacheMutation(model, call, "tanstack"), opts.signal)
         if (callbacks === undefined || callbacks.some((prop) => propertyName(ts, prop.name!) === "onError"))
           check(run, "optimistic-wholesale-rollback", "Two distinct mutation IDs with one successful and one failed mutation")
         check(run, "optimistic-missing-cancel", "One older in-flight refetch and two optimistic mutations")
       } else if (name === "zustand.create") {
-        const factory = model.fn(call.arguments[0])
+        const factory = await model.fn(call.arguments[0])
         if (!factory) continue
         for (const fn of model.functions) {
           if (fn === factory || fn.getStart() < factory.getStart() || fn.end > factory.end) continue
-          if (!ownNodes(model, fn).some(ts.isAwaitExpression)) continue
+          if (!(await ownNodes(model, fn)).some(ts.isAwaitExpression)) continue
           const nameNode = fn.name ?? (ts.isPropertyAssignment(fn.parent) ? fn.parent.name : undefined)
           const action = nameNode ? propertyName(ts, nameNode) : undefined
           if (action === undefined) continue
           check(
-            exploreSchedules(() => cacheMutation(model, call, "zustand", action), opts.signal),
+            await exploreSchedules(async () => cacheMutation(model, call, "zustand", action), opts.signal),
             "optimistic-wholesale-rollback",
             "Two distinct overlapping store operations"
           )

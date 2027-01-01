@@ -1,11 +1,12 @@
 // Synthetic regression tests for HTTP SSRF and path guard ts-dataflow migration.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { extractHttpGuardObligations } from "../src/frameworks/http/guards"
 import { buildPathSmt, buildSsrfSmt, solvePathObs, solveSsrfObs, type HttpGuardObligation } from "../src/frameworks/http/guards-smt"
 import type { SmtRunResult } from "../src/verify/smt"
 
-const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parse = async (file: string, code: string): Promise<ts.SourceFile> => await parseSource(file, code)
 
 const mockSmtResult = (status: "unknown" | "timeout" | "unavailable"): SmtRunResult => ({
   status,
@@ -57,7 +58,7 @@ app.get("/path-alias", (req, res) => {
   res.send(fs.readFileSync(q, "utf8"))
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("dom.ts", code), "dom.ts", { skipSmt: true })
+    const obs = await extractHttpGuardObligations(ts, await parse("dom.ts", code), "dom.ts", { skipSmt: true })
     expect(obs.length).toBe(4)
     expect(obs[0]!.safe).toBe(false)
     expect(obs[0]!.inconclusive).toBeUndefined()
@@ -109,7 +110,7 @@ app.get("/escape-ext", async (req, res) => {
   res.send(await (await fetch(u)).text())
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("kill.ts", code), "kill.ts", { skipSmt: true })
+    const obs = await extractHttpGuardObligations(ts, await parse("kill.ts", code), "kill.ts", { skipSmt: true })
     expect(obs.length).toBe(5)
     expect(obs.every((o) => !o.safe)).toBe(true)
     expect(obs[4]!.inconclusive).toBe(true)
@@ -155,7 +156,7 @@ app.get("/derived", async (req, res) => {
   res.send(await (await fetch(u)).text())
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("col.ts", code), "col.ts", { skipSmt: true })
+    const obs = await extractHttpGuardObligations(ts, await parse("col.ts", code), "col.ts", { skipSmt: true })
     expect(obs.length).toBe(4)
     expect(obs.every((o) => !o.safe)).toBe(true)
   })
@@ -230,7 +231,7 @@ app.get("/join-not-resolve", (req, res) => {
   res.send(fs.readFileSync(p, "utf8"))
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("path.ts", code), "path.ts", { skipSmt: true })
+    const obs = await extractHttpGuardObligations(ts, await parse("path.ts", code), "path.ts", { skipSmt: true })
     expect(obs.length).toBe(9)
     expect(obs[0]!.safe).toBe(true)
     expect(obs[1]!.safe).toBe(true)
@@ -269,7 +270,7 @@ app.get("/unmod-path", (req, res) => {
   res.send(fs.readFileSync(p, "utf8"))
 })
 `
-    const obs = await extractHttpGuardObligations(ts, parse("unmod.ts", code), "unmod.ts", { skipSmt: true })
+    const obs = await extractHttpGuardObligations(ts, await parse("unmod.ts", code), "unmod.ts", { skipSmt: true })
     expect(obs.length).toBe(2)
     for (const o of obs) {
       expect(o.safe).toBe(false)

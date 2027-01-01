@@ -1,4 +1,5 @@
-import type { Expression, FunctionLikeDeclaration, JsxOpeningLikeElement, Node, ParameterDeclaration, SourceFile, Type } from "typescript"
+import { flatMapAsync, forEachAsync, forEachChildAsync, mapAsync } from "../../lang/ts/async"
+import type { Expression, FunctionLikeDeclaration, JsxOpeningLikeElement, Node, ParameterDeclaration, SourceFile, Type } from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { imported, isFunction, makeClosure } from "./bindings"
@@ -21,60 +22,63 @@ export interface FocusEntry {
   readonly at: Node
 }
 
-const declarationOf = (program: DataflowProgram, node: Node): Node | undefined => {
-  const symbol = program.symbolOf(node)
+const declarationOf = async (program: DataflowProgram, node: Node): Promise<Node | undefined> => {
+  const symbol = await program.symbolOf(node)
   return symbol?.valueDeclaration ?? symbol?.declarations?.[0]
 }
 
-const origin = (program: DataflowProgram, node: Node, seen = new Set<Node>()): PackageValue | undefined => {
+const origin = async (program: DataflowProgram, node: Node, seen = new Set<Node>()): Promise<PackageValue | undefined> => {
   if (seen.has(node)) return undefined
   seen.add(node)
   const { ts } = program
-  const raw = imported(program, node)
+  const raw = await imported(program, node)
   if (raw && !raw.from.startsWith(".")) return raw
   if (ts.isPropertyAccessExpression(node)) {
-    const base = origin(program, node.expression, seen)
+    const base = await origin(program, node.expression, seen)
     return base ? { ...base, names: [...base.names, node.name.text] } : undefined
   }
-  const decl = declarationOf(program, node)
-  if (decl && ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0) return origin(program, unwrapExpr(ts, decl.initializer), seen)
+  const decl = await declarationOf(program, node)
+  if (decl && ts.isVariableDeclaration(decl) && decl.initializer && (decl.parent.flags & ts.NodeFlags.Const) !== 0)
+    return await origin(program, unwrapExpr(ts, decl.initializer), seen)
   if (decl && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)) {
     const init = decl.parent.parent.initializer
-    const base = init && origin(program, unwrapExpr(ts, init), seen)
-    const member = decl.propertyName ?? decl.name
+    const base = init && (await origin(program, unwrapExpr(ts, init), seen))
+    const member = decl.propertyName ?? decl.name!
     if (base && (ts.isIdentifier(member) || ts.isStringLiteral(member))) return { ...base, names: [...base.names, member.text] }
   }
   return undefined
 }
 
-const renderFn = (program: DataflowProgram, node: Node | undefined, seen = new Set<Node>()): FunctionLikeDeclaration | undefined => {
+const renderFn = async (program: DataflowProgram, node: Node | undefined, seen = new Set<Node>()): Promise<FunctionLikeDeclaration | undefined> => {
   if (!node || seen.has(node)) return undefined
   seen.add(node)
   const { ts } = program
   if (isFunction(ts, node)) return node.body ? node : undefined
-  if (ts.isVariableDeclaration(node)) return renderFn(program, node.initializer, seen)
-  if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return renderFn(program, declarationOf(program, node), seen)
+  if (ts.isVariableDeclaration(node)) return await renderFn(program, node.initializer, seen)
+  if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return await renderFn(program, await declarationOf(program, node), seen)
   if (ts.isCallExpression(node)) {
-    const api = origin(program, node.expression)
-    if (api?.from === "react" && (api.names.at(-1) === "memo" || api.names.at(-1) === "forwardRef")) return renderFn(program, node.arguments[0], seen)
+    const api = await origin(program, node.expression)
+    if (api?.from === "react" && (api.names.at(-1) === "memo" || api.names.at(-1) === "forwardRef")) return await renderFn(program, node.arguments[0], seen)
   }
   if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node))
-    return renderFn(program, node.expression, seen)
+    return await renderFn(program, node.expression, seen)
   return undefined
 }
 
-const isDialogAlias = (program: DataflowProgram, node: Node, seen = new Set<Node>()): boolean => {
+const isDialogAlias = async (program: DataflowProgram, node: Node, seen = new Set<Node>()): Promise<boolean> => {
   if (seen.has(node)) return false
   seen.add(node)
   const { ts } = program
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text === "dialog"
-  if (ts.isConditionalExpression(node)) return isDialogAlias(program, node.whenTrue, seen) || isDialogAlias(program, node.whenFalse, seen)
-  if (ts.isAsExpression(node) || ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) return isDialogAlias(program, node.expression, seen)
-  const declaration = declarationOf(program, node)
-  return declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && isDialogAlias(program, declaration.initializer, seen)
+  if (ts.isConditionalExpression(node)) return (await isDialogAlias(program, node.whenTrue, seen)) || (await isDialogAlias(program, node.whenFalse, seen))
+  if (ts.isAsExpression(node) || ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) return await isDialogAlias(program, node.expression, seen)
+  const declaration = await declarationOf(program, node)
+  return (
+    declaration !== undefined && ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined && (await isDialogAlias(program, declaration.initializer, seen))
+  )
 }
 
-const hostCandidate = (program: DataflowProgram, element: JsxOpeningLikeElement): boolean => {
+const hostCandidate = async (program: DataflowProgram, element: JsxOpeningLikeElement): Promise<boolean> => {
   const { ts } = program
   const tag = element.tagName
   const intrinsic = ts.isIdentifier(tag) && /^[a-z]/.test(tag.text)
@@ -95,8 +99,8 @@ const hostCandidate = (program: DataflowProgram, element: JsxOpeningLikeElement)
     return !init || !ts.isStringLiteral(init) || init.text === "dialog" || init.text === "alertdialog"
   })
   if (explicitRole || intrinsic) return explicitRole
-  if (isDialogAlias(program, tag)) return true
-  const binding = origin(program, tag)
+  if (await isDialogAlias(program, tag)) return true
+  const binding = await origin(program, tag)
   if (!binding) return false
   const part = libraryPart(binding)
   if (part?.family === "radix" || part?.family === "alert") return part.part === "Content"
@@ -108,22 +112,22 @@ const hostCandidate = (program: DataflowProgram, element: JsxOpeningLikeElement)
   )
 }
 
-const entriesOf = (program: DataflowProgram, file: SourceFile): RenderEntry[] => {
+const entriesOf = async (program: DataflowProgram, file: SourceFile): Promise<RenderEntry[]> => {
   const { ts } = program
   const out: RenderEntry[] = []
-  const exported = (node: Node): boolean => (ts.getCombinedModifierFlags(node as import("typescript").Declaration) & ts.ModifierFlags.Export) !== 0
+  const exported = (node: Node): boolean => (ts.getCombinedModifierFlags(node as import("../../lang/ts").Declaration) & ts.ModifierFlags.Export) !== 0
   for (const stmt of file.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.body) out.push({ node: stmt, fn: stmt, name: stmt.name?.text ?? "default", exported: exported(stmt) })
     if (ts.isVariableStatement(stmt)) {
       for (const declaration of stmt.declarationList.declarations) {
         if (!declaration.initializer || !ts.isIdentifier(declaration.name)) continue
-        const fn = renderFn(program, declaration.initializer)
+        const fn = await renderFn(program, declaration.initializer)
         if (fn) out.push({ node: declaration, fn, name: declaration.name.text, exported: exported(stmt) })
         else if (exported(stmt)) out.push({ node: declaration, expression: declaration.initializer, name: declaration.name.text, exported: true })
       }
     }
     if (ts.isExportAssignment(stmt)) {
-      const fn = renderFn(program, stmt.expression)
+      const fn = await renderFn(program, stmt.expression)
       out.push({ node: stmt, fn, expression: fn ? undefined : stmt.expression, name: "default", exported: true })
     }
     if (
@@ -133,9 +137,9 @@ const entriesOf = (program: DataflowProgram, file: SourceFile): RenderEntry[] =>
       stmt.expression.expression.name.text === "render"
     ) {
       const receiver = stmt.expression.expression.expression
-      const initializer = ts.isIdentifier(receiver) ? declarationOf(program, receiver) : receiver
+      const initializer = ts.isIdentifier(receiver) ? await declarationOf(program, receiver) : receiver
       const root = initializer && ts.isVariableDeclaration(initializer) ? initializer.initializer : initializer
-      const api = root && ts.isCallExpression(root) ? origin(program, root.expression) : undefined
+      const api = root && ts.isCallExpression(root) ? await origin(program, root.expression) : undefined
       if (api?.from === "react-dom/client" && api.names.at(-1) === "createRoot" && stmt.expression.arguments[0])
         out.push({ node: stmt, expression: stmt.expression.arguments[0], name: "React root", exported: true })
     }
@@ -149,43 +153,43 @@ interface BodySites {
   readonly instances: Set<FunctionLikeDeclaration>
 }
 
-const bodySites = (program: DataflowProgram, root: Node): BodySites => {
+const bodySites = async (program: DataflowProgram, root: Node): Promise<BodySites> => {
   const { ts } = program
   const sites = new Map<string, SourceLocation>()
   const dependencies = new Set<FunctionLikeDeclaration>()
   const instances = new Set<FunctionLikeDeclaration>()
-  const visit = (node: Node): void => {
+  const visit = async (node: Node): Promise<void> => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      if (hostCandidate(program, node)) {
+      if (await hostCandidate(program, node)) {
         const site = siteOf(node)
         sites.set(site.id, site)
       }
       const tag = node.tagName
-      const fn = renderFn(program, tag)
+      const fn = await renderFn(program, tag)
       if (fn && fn !== root) {
         dependencies.add(fn)
         instances.add(fn)
       }
     }
     if (ts.isCallExpression(node)) {
-      const fn = renderFn(program, node.expression)
+      const fn = await renderFn(program, node.expression)
       if (fn && fn !== root) dependencies.add(fn)
     }
     if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
       const condition = ts.isIfStatement(node) ? node.expression : node.condition
-      const known = program.isKnownConstantBool(condition)
+      const known = await program.isKnownConstantBool(condition)
       if (known !== undefined) {
-        visit(condition)
+        await visit(condition)
         const branch = ts.isIfStatement(node) ? (known ? node.thenStatement : node.elseStatement) : known ? node.whenTrue : node.whenFalse
-        if (branch) visit(branch)
+        if (branch) await visit(branch)
         return
       }
     }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind
-      const known = program.isKnownConstantBool(node.left)
+      const known = await program.isKnownConstantBool(node.left)
       if ((known === false && op === ts.SyntaxKind.AmpersandAmpersandToken) || (known === true && op === ts.SyntaxKind.BarBarToken)) {
-        visit(node.left)
+        await visit(node.left)
         return
       }
     }
@@ -194,21 +198,21 @@ const bodySites = (program: DataflowProgram, root: Node): BodySites => {
       const call = node.parent
       if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression) || !new Set(["map", "flatMap"]).has(call.expression.name.text)) return
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(root)
+  await visit(root)
   return { sites, dependencies, instances }
 }
 
-const finite = (program: DataflowProgram, type: Type): readonly Scalar[] | undefined => {
+const finite = async (program: DataflowProgram, type: Type): Promise<readonly Scalar[] | undefined> => {
   const { ts } = program
   if (type.isUnion()) {
-    const values = type.types.map((part) => finite(program, part))
+    const values = await mapAsync(type.types, async (part) => await finite(program, part))
     if (values.some((part) => part === undefined)) return undefined
     return [...new Set(values.flatMap((part) => part!))]
   }
   if (type.isStringLiteral() || type.isNumberLiteral()) return [type.value]
-  if ((type.flags & ts.TypeFlags.BooleanLiteral) !== 0) return [program.checker.typeToString(type) === "true"]
+  if ((type.flags & ts.TypeFlags.BooleanLiteral) !== 0) return [(await program.checker.typeToString(type)) === "true"]
   if ((type.flags & ts.TypeFlags.Boolean) !== 0) return [false, true]
   if ((type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0) return [undefined]
   if ((type.flags & ts.TypeFlags.Null) !== 0) return [null]
@@ -220,28 +224,28 @@ interface Alternative {
   readonly tokens: readonly string[]
 }
 const MAX_INPUTS = 48
-const alternatives = (program: DataflowProgram, type: Type, path: string, depth: number): Alternative[] => {
-  const values = finite(program, type)
+const alternatives = async (program: DataflowProgram, type: Type, path: string, depth: number): Promise<Alternative[]> => {
+  const values = await finite(program, type)
   if (values) return values.map((value) => ({ value, tokens: values.length > 1 ? [`${path}=${String(value)}`] : [] }))
   if (depth < 4 && type.isUnion()) {
-    const cases = type.types.flatMap((part) => alternatives(program, part, path, depth + 1))
+    const cases = await flatMapAsync(type.types, async (part) => await alternatives(program, part, path, depth + 1))
     if (cases.length > MAX_INPUTS) throw new FocusUnsupported(undefined, `Focus inputs exceed the ${MAX_INPUTS}-variant bound.`)
     return cases
   }
   if (
     depth < 3 &&
     (type.flags & program.ts.TypeFlags.Object) !== 0 &&
-    type.getCallSignatures().length === 0 &&
-    !program.checker.isArrayType(type) &&
-    !program.checker.isTupleType(type)
+    (await type.getCallSignatures()).length === 0 &&
+    !(await program.checker.isArrayType(type)) &&
+    !(await program.checker.isTupleType(type))
   ) {
     let partial: { fields: Map<string, Value>; tokens: readonly string[] }[] = [{ fields: new Map(), tokens: [] }]
-    for (const property of program.checker.getPropertiesOfType(type)) {
+    for (const property of await program.checker.getPropertiesOfType(type)) {
       const declaration = property.valueDeclaration ?? property.declarations?.[0]
       if (!declaration) continue
       const nextPath = `${path}.${property.name}`
-      const propertyType = program.checker.getTypeOfSymbolAtLocation(property, declaration)
-      const choices = alternatives(program, propertyType, nextPath, depth + 1)
+      const propertyType = await program.checker.getTypeOfSymbolAtLocation(property, declaration)
+      const choices = await alternatives(program, propertyType, nextPath, depth + 1)
       if (partial.length * choices.length > MAX_INPUTS) throw new FocusUnsupported(undefined, `Focus inputs exceed the ${MAX_INPUTS}-variant bound.`)
       partial = partial.flatMap((row) => choices.map((choice) => ({ fields: new Map(row.fields).set(property.name, choice.value), tokens: [...row.tokens, ...choice.tokens] })))
     }
@@ -251,27 +255,27 @@ const alternatives = (program: DataflowProgram, type: Type, path: string, depth:
   return [{ value: unknown(`The input '${path}' has no finite focus model.`, scalarText), tokens: [] }]
 }
 
-const parameterAlternatives = (program: DataflowProgram, parameter: ParameterDeclaration, index: number): Alternative[] => {
+const parameterAlternatives = async (program: DataflowProgram, parameter: ParameterDeclaration, index: number): Promise<Alternative[]> => {
   if (parameter.initializer && !parameter.type) return [{ value: undefined, tokens: [] }]
-  const type = program.checker.getTypeAtLocation(parameter)
+  const type = await program.checker.getTypeAtLocation(parameter)
   const hostProps = index === 0 && (type.flags & program.ts.TypeFlags.Any) !== 0 && program.ts.isObjectBindingPattern(parameter.name)
   if (hostProps) {
     const props = new Map(
       parameter.name.elements.flatMap((element) => {
-        const key = element.propertyName ?? element.name
+        const key = element.propertyName ?? element.name!
         return program.ts.isIdentifier(key) || program.ts.isStringLiteral(key) ? [[key.text, unknown(`The input '${key.text}' has no finite focus model.`)] as const] : []
       })
     )
     return [{ value: record(props), tokens: [] }]
   }
-  return alternatives(program, type, program.ts.isIdentifier(parameter.name) ? parameter.name.text : `props${index + 1}`, 0)
+  return await alternatives(program, type, program.ts.isIdentifier(parameter.name) ? parameter.name.text : `props${index + 1}`, 0)
 }
 
-const renderers = (program: DataflowProgram, entry: RenderEntry): FocusEntry["renderers"] => {
+const renderers = async (program: DataflowProgram, entry: RenderEntry): Promise<FocusEntry["renderers"]> => {
   let args: { values: readonly Value[]; tokens: readonly string[] }[] = [{ values: [], tokens: [] }]
   try {
-    entry.fn?.parameters.forEach((parameter, index) => {
-      const candidates = parameterAlternatives(program, parameter, index)
+    await forEachAsync(entry.fn?.parameters ?? [], async (parameter, index) => {
+      const candidates = await parameterAlternatives(program, parameter, index)
       if (args.length * candidates.length > MAX_INPUTS) throw new FocusUnsupported(parameter, `Focus inputs exceed the ${MAX_INPUTS}-variant bound.`)
       args = args.flatMap((row) => candidates.map((item) => ({ values: [...row.values, item.value], tokens: [...row.tokens, ...item.tokens] })))
     })
@@ -295,34 +299,34 @@ const renderers = (program: DataflowProgram, entry: RenderEntry): FocusEntry["re
     source: {
       program,
       at: entry.node,
-      initialize: (rt) => initializeFocusModules(rt, entry.node.getSourceFile(), entry.node),
-      render: (rt) => {
+      initialize: async (rt) => await initializeFocusModules(rt, entry.node.getSourceFile(), entry.node),
+      render: async (rt) => {
         const env = new Environment()
         const instance = "root:entry"
         rt.view.instances.add(instance)
-        const value = entry.fn ? rt.call(makeClosure(entry.fn, env), values, entry.node, instance) : entry.expression ? rt.evaluate(entry.expression, env) : undefined
-        mountFocusTree(rt, value)
+        const value = entry.fn ? await rt.call(makeClosure(entry.fn, env), values, entry.node, instance) : entry.expression ? await rt.evaluate(entry.expression, env) : undefined
+        await mountFocusTree(rt, value)
       },
     },
   }))
 }
 
-export const focusEntries = (program: DataflowProgram, files: readonly SourceFile[], selected: ReadonlySet<string>): FocusEntry[] => {
-  const all = files.flatMap((file) => entriesOf(program, file))
+export const focusEntries = async (program: DataflowProgram, files: readonly SourceFile[], selected: ReadonlySet<string>): Promise<FocusEntry[]> => {
+  const all = await flatMapAsync(files, async (file) => await entriesOf(program, file))
   const cached = new Map<Node, BodySites>()
-  const info = (node: Node): BodySites => {
+  const info = async (node: Node): Promise<BodySites> => {
     let value = cached.get(node)
     if (!value) {
-      value = bodySites(program, node)
+      value = await bodySites(program, node)
       cached.set(node, value)
     }
     return value
   }
   const children = new Set<FunctionLikeDeclaration>()
   for (const entry of all) {
-    const index = info(entry.fn ?? entry.expression ?? entry.node)
+    const index = await info(entry.fn ?? entry.expression ?? entry.node)
     for (const child of index.instances) children.add(child)
-    for (const child of index.dependencies) if (info(child).sites.size > 0) children.add(child)
+    for (const child of index.dependencies) if ((await info(child)).sites.size > 0) children.add(child)
   }
   const result: FocusEntry[] = []
   const seen = new Set<Node>()
@@ -336,12 +340,12 @@ export const focusEntries = (program: DataflowProgram, files: readonly SourceFil
     for (const node of pending) {
       if (visited.has(node)) continue
       visited.add(node)
-      const direct = info(node)
+      const direct = await info(node)
       for (const [id, site] of direct.sites) sites.set(id, site)
       for (const child of direct.dependencies) pending.push(child)
     }
     if (sites.size === 0 || (!selected.has(entry.node.getSourceFile().fileName) && ![...sites.values()].some((site) => selected.has(`/${site.file}`)))) continue
-    result.push({ at: entry.node, sites, renderers: renderers(program, entry) })
+    result.push({ at: entry.node, sites, renderers: await renderers(program, entry) })
   }
   return result
 }

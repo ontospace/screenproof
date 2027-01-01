@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../lang/ts"
 import { FOCUS_BODY, FOCUS_BROWSER } from "../../check/focus/lifecycle"
 import {
   checked,
@@ -258,13 +258,13 @@ const domQuery = (rt: Runtime, root: string, query: Value, callAt: Node): HostNo
 }
 
 const listeners = (id: string, add: boolean): Value =>
-  native(([event, callback, options], at, rt) => {
+  native(async ([event, callback, options], at, rt) => {
     const type = scalar(event, at)
     if (typeof type !== "string" || (!is(callback, "closure") && !is(callback, "call"))) throw new FocusUnsupported(at, "The DOM listener cannot be identified or invoked.")
     const capture = is(options, "record") ? truth(options.fields.get("capture"), at) : truth(options, at)
     if (is(options, "record") && [...options.fields.keys()].some((key) => key !== "capture"))
       throw new FocusUnsupported(at, "Listener once, passive, or signal behavior is outside the focus model.")
-    rt.listen({ target: id, event: type, callback, capture }, add, at)
+    await rt.listen({ target: id, event: type, callback, capture }, add, at)
     return undefined
   })
 
@@ -272,26 +272,26 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
   const item = rt.view.hosts.get(id)
   switch (key) {
     case "focus":
-      return native((_, callAt, caller) => {
+      return native(async (_, callAt, caller) => {
         if (item?.family === "native") throw new FocusUnsupported(callAt, "Native .focus() depends on the host platform.")
-        caller.focus(id)
+        await caller.focus(id)
         return undefined
       })
     case "blur":
-      return native((_, callAt, caller) => {
-        caller.blur(id, callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.blur(id, callAt)
         return undefined
       })
     case "showModal":
     case "show":
-      return native((_, callAt, caller) => {
-        caller.open(id, key === "showModal" ? "modal" : "nonmodal", callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.open(id, key === "showModal" ? "modal" : "nonmodal", callAt)
         return undefined
       })
     case "close":
     case "requestClose":
-      return native((_, callAt, caller) => {
-        caller.close(id, key === "requestClose", callAt)
+      return native(async (_, callAt, caller) => {
+        await caller.close(id, key === "requestClose", callAt)
         return undefined
       })
     case "open":
@@ -304,7 +304,7 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
     case "document":
       return id === WINDOW ? host(DOCUMENT) : undefined
     case "getElementById":
-      return native(([requested], callAt, caller) => {
+      return native(async ([requested], callAt, caller) => {
         if (id !== DOCUMENT || caller.phase === "render") throw new FocusUnsupported(callAt, "Cannot resolve getElementById on this path.")
         const domId = String(scalar(requested, callAt))
         const found = [...caller.view.hosts.values()].find((node) => node.family === "dom" && htmlAttribute(caller, node, "id", callAt) === domId)
@@ -312,7 +312,7 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
       })
     case "querySelector":
     case "querySelectorAll":
-      return native(([query], callAt, caller) => {
+      return native(async ([query], callAt, caller) => {
         const found = domQuery(caller, id, query, callAt)
         return key === "querySelector" ? (found[0] ? host(found[0].id) : null) : found.map((node) => host(node.id))
       })
@@ -323,12 +323,12 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
       return child ? host(child.id) : null
     }
     case "contains":
-      return native(([value], callAt, caller) => {
+      return native(async ([value], callAt, caller) => {
         checked(value, callAt)
         return is(value, "host") && (id === FOCUS_BODY || id === DOCUMENT || ancestry(caller.view, value.id).some((node) => node.id === id))
       })
     case "matches":
-      return native(([query], callAt, caller) => !!item && selectors(query, callAt).some((matches) => matches(caller, item)))
+      return native(async ([query], callAt, caller) => !!item && selectors(query, callAt).some((matches) => matches(caller, item)))
     case "addEventListener":
       return listeners(id, true)
     case "removeEventListener":
@@ -358,9 +358,9 @@ export const readDomMember = (rt: Runtime, id: string, key: string, at: Node): V
         )
       )
     case "getAttribute":
-      return native(([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) : null))
+      return native(async ([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) : null))
     case "hasAttribute":
-      return native(([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) !== null : false))
+      return native(async ([name], callAt, caller) => (item ? htmlAttribute(caller, item, String(scalar(name, callAt)), callAt) !== null : false))
     default:
       return unknown(`${at.getSourceFile().fileName} uses unsupported DOM property '${key}' in a focus path.`)
   }

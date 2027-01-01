@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { type Csp, words } from "./csp"
 import { SANDBOX, seq, set, term, textTerm, type PolicySink } from "./model"

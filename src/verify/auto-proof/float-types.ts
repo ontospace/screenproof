@@ -20,15 +20,15 @@ export const typedWidths: Readonly<Record<string, number>> = {
 export const lengthDomain = (length: Term, typedLimit?: number): Term =>
   typedLimit === undefined ? validLength(length) : all([term("integer", length), term("ge", length, ZERO), term("le", length, literal(typedLimit))])
 
-export const typedArrayAnnotation = (p: DataflowProgram, node: import("typescript").TypeNode, seen = new Set<TsNode>()): string | undefined => {
+export const typedArrayAnnotation = async (p: DataflowProgram, node: import("../../lang/ts").TypeNode, seen = new Set<TsNode>()): Promise<string | undefined> => {
   if (seen.has(node)) return undefined
   seen.add(node)
   const { ts } = p
-  if (ts.isParenthesizedTypeNode(node)) return typedArrayAnnotation(p, node.type, seen)
+  if (ts.isParenthesizedTypeNode(node)) return await typedArrayAnnotation(p, node.type, seen)
   if (!ts.isTypeReferenceNode(node) || !ts.isIdentifier(node.typeName)) return undefined
-  const sym = p.symbolOf(node.typeName)
+  const sym = await p.symbolOf(node.typeName)
   const decl = sym?.declarations?.[0]
-  if (decl !== undefined && ts.isTypeAliasDeclaration(decl)) return typedArrayAnnotation(p, decl.type, seen)
+  if (decl !== undefined && ts.isTypeAliasDeclaration(decl)) return await typedArrayAnnotation(p, decl.type, seen)
   if (decl !== undefined) return undefined
   return Object.hasOwn(typedWidths, node.typeName.text) ? node.typeName.text : undefined
 }

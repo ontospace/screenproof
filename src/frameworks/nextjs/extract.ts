@@ -1,8 +1,8 @@
 // Bind App Router handlers and Server Actions, then lower guarded persistent writes, cache keys,
 // and Next.js signal completions using the same checker-backed source program.
-import type ts from "typescript"
+import { flatMapAsync, forEachChildAsync } from "../../lang/ts/async"
+import type * as ts from "../../lang/ts"
 import { getCachedAst, type SharedAstCache, type TsModule, type TsSourceFile } from "../../verify/ast-utils"
-import { collectImportedProjectFiles } from "../../verify/auth-guard-analysis"
 import { dataflowNodeFor } from "../../verify/auth-guard-dataflow"
 import { createDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
 import { authSourceSpec, combineServerSpecs, declaredMemberIdentity, summarizeAuthFlow } from "../server-flow/auth-flow"
@@ -13,6 +13,7 @@ import { fileOfSite, isFunction, lineOfNode, siteOf, type FlowFunction, type Ser
 import { collectNextCache } from "./cache-flow"
 import { NEXTJS_RULE_IDS, type NextjsAuthOptions, type NextjsObligation, type NextjsRuleId, type NextjsSignalKind } from "./extract-helpers"
 import { collectNextSignals, signalServerSpec } from "./signal-flow"
+import { collectImportedProjectFiles } from "../../verify/auth-guard-imports"
 
 export { NEXTJS_RULE_IDS, type NextjsAuthOptions, type NextjsObligation, type NextjsRuleId, type NextjsSignalKind }
 
@@ -31,18 +32,18 @@ const directive = (ts: TsModule, stmts: readonly ts.Statement[], text: string): 
   return false
 }
 
-const exportBindings = (prog: DataflowProgram, sf: TsSourceFile): readonly { readonly name: string; readonly fn: FlowFunction }[] => {
+const exportBindings = async (prog: DataflowProgram, sf: TsSourceFile): Promise<readonly { readonly name: string; readonly fn: FlowFunction }[]> => {
   const { ts } = prog
-  const symbol = prog.checker.getSymbolAtLocation(sf)
+  const symbol = await prog.checker.getSymbolAtLocation(sf)
   if (symbol === undefined) return []
-  return prog.checker.getExportsOfModule(symbol).flatMap((binding) => {
-    const resolved = (binding.flags & ts.SymbolFlags.Alias) === 0 ? binding : prog.checker.getAliasedSymbol(binding)
+  return await flatMapAsync(await prog.checker.getExportsOfModule(symbol), async (binding) => {
+    const resolved = (binding.flags & ts.SymbolFlags.Alias) === 0 ? binding : await prog.checker.getAliasedSymbol(binding)
     const declaration = resolved.valueDeclaration ?? resolved.declarations?.[0]
     if (declaration === undefined) return []
     let source: FlowFunction | undefined
     if (isFunction(ts, declaration)) source = declaration
-    else if (ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) source = resolveSourceFn(prog, declaration.initializer)
-    else if (ts.isExportAssignment(declaration)) source = resolveSourceFn(prog, declaration.expression)
+    else if (ts.isVariableDeclaration(declaration) && declaration.initializer !== undefined) source = await resolveSourceFn(prog, declaration.initializer)
+    else if (ts.isExportAssignment(declaration)) source = await resolveSourceFn(prog, declaration.expression)
     return source?.body === undefined ? [] : [{ name: binding.name, fn: source }]
   })
 }
@@ -62,53 +63,53 @@ const argsFor = (prog: DataflowProgram, fn: FlowFunction, handler: boolean): rea
   })
 
 const nextRequestSpec = (prog: DataflowProgram): ServerFlowSpec => ({
-  member: (receiver, name, _state, node) => {
+  member: async (receiver, name, _state, node) => {
     if (receiver.kind !== "host" || receiver.role !== "next-request") return undefined
     if (["json", "text", "formData", "arrayBuffer", "blob", "headers", "nextUrl", "cookies"].includes(name)) {
       return { kind: "member", receiver: { kind: "host", role: "opaque", id: receiver.id }, name }
     }
     const value = { kind: "input" as const, id: `${receiver.id}.${name}`, label: node.getText() }
-    return declaredMemberIdentity(prog, node, value) ?? value
+    return (await declaredMemberIdentity(prog, node, value)) ?? value
   },
 })
 
-const writeCandidate = (prog: DataflowProgram, fn: FlowFunction): boolean => {
+const writeCandidate = async (prog: DataflowProgram, fn: FlowFunction): Promise<boolean> => {
   const { ts } = prog
   let candidate = false
-  const visit = (n: ts.Node): void => {
+  const visit = async (n: ts.Node): Promise<void> => {
     if (candidate) return
-    if (ts.isCallExpression(n) && writeContract(prog, n.expression) !== undefined) candidate = true
-    else ts.forEachChild(n, visit)
+    if (ts.isCallExpression(n) && (await writeContract(prog, n.expression)) !== undefined) candidate = true
+    else await forEachChildAsync(n, visit)
   }
-  if (fn.body !== undefined) visit(fn.body)
+  if (fn.body !== undefined) await visit(fn.body)
   return candidate
 }
 
-export const extractNextjsObligations = (
+export const extractNextjsObligations = async (
   ts: TsModule,
   astCache: SharedAstCache | undefined,
   filePath: string,
   code: string,
   existingSf?: TsSourceFile,
   authOpts?: NextjsAuthOptions
-): readonly NextjsObligation[] => {
+): Promise<readonly NextjsObligation[]> => {
   if (!hasNextjsCue(filePath, code) && (authOpts?.projectFiles === undefined || !NEXTJS_IMPORT_CUE.test(code))) return []
-  const ast = existingSf ?? getCachedAst(ts, astCache, filePath, code)
-  const files = collectImportedProjectFiles(ts, filePath, ast.text, authOpts?.projectFiles)
-  const prog = files.length > 1 ? createDataflowProgram(ts, files) : dataflowNodeFor(ts, ast, ast).prog
+  const ast = existingSf ?? (await getCachedAst(ts, astCache, filePath, code))
+  const files = await collectImportedProjectFiles(ts, filePath, ast.text, authOpts?.projectFiles)
+  const prog = files.length > 1 ? await createDataflowProgram(ts, files) : (await dataflowNodeFor(ts, ast, ast)).prog
   const sf = prog.getSourceFile(filePath) ?? ast
   const obs: NextjsObligation[] = []
-  const exports = exportBindings(prog, sf)
+  const exports = await exportBindings(prog, sf)
   const fileServer = directive(ts, sf.statements, "use server")
   const config = new Set(authOpts?.authFunctions)
   const spec = combineServerSpecs(authSourceSpec(prog, config), signalServerSpec(prog), nextRequestSpec(prog))
   const actionFns = new Set<FlowFunction>()
 
-  const analyze = (fn: FlowFunction, name: string, ruleId: "nextjs/server-action-auth" | "nextjs/route-handler-auth"): void => {
+  const analyze = async (fn: FlowFunction, name: string, ruleId: "nextjs/server-action-auth" | "nextjs/route-handler-auth"): Promise<void> => {
     const route = ruleId === "nextjs/route-handler-auth"
     const kind = route ? "Route Handler" : "Server Action"
-    const flow = executeServerFunction(prog, fn, argsFor(prog, fn, route), spec)
-    const evidence = summarizeAuthFlow(flow, writeCandidate(prog, fn))
+    const flow = await executeServerFunction(prog, fn, argsFor(prog, fn, route), spec)
+    const evidence = summarizeAuthFlow(flow, await writeCandidate(prog, fn))
     if (evidence === undefined) return
     const verdict = evidence.status === "proved" ? "safe" : evidence.status === "refuted" ? "error" : "inconclusive"
     const message =
@@ -132,19 +133,19 @@ export const extractNextjsObligations = (
   }
   for (const { name, fn } of exports) {
     if (fileServer) {
-      analyze(fn, name, "nextjs/server-action-auth")
+      await analyze(fn, name, "nextjs/server-action-auth")
       actionFns.add(fn)
     }
-    if (ROUTE_FILE_RE.test(filePath.replaceAll("\\", "/")) && MUTATING_HTTP_METHODS.has(name)) analyze(fn, name, "nextjs/route-handler-auth")
+    if (ROUTE_FILE_RE.test(filePath.replaceAll("\\", "/")) && MUTATING_HTTP_METHODS.has(name)) await analyze(fn, name, "nextjs/route-handler-auth")
   }
-  const visit = (node: ts.Node): void => {
+  const visit = async (node: ts.Node): Promise<void> => {
     if (isFunction(ts, node) && node.body !== undefined && ts.isBlock(node.body) && directive(ts, node.body.statements, "use server") && !actionFns.has(node)) {
-      analyze(node, ownName(ts, node), "nextjs/server-action-auth")
+      await analyze(node, ownName(ts, node), "nextjs/server-action-auth")
       actionFns.add(node)
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(sf)
-  obs.push(...collectNextCache(prog, sf, filePath), ...collectNextSignals(prog, sf, filePath))
+  await visit(sf)
+  obs.push(...(await collectNextCache(prog, sf, filePath)), ...(await collectNextSignals(prog, sf, filePath)))
   return obs
 }

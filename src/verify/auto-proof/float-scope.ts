@@ -1,9 +1,10 @@
+import { isTypeOnlyImport } from "../../lang/ts/compat"
 import type { TsSourceFile } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow"
 
 /** A source file is an entry point to its own dependency graph. Unrelated
  * scripts neither supply branch conditions nor prevent module execution. */
-export const entryGraphs = (prog: DataflowProgram, files: readonly TsSourceFile[]) => {
+export const entryGraphs = async (prog: DataflowProgram, files: readonly TsSourceFile[]) => {
   const { ts } = prog
   const known = new Set(files)
   const edges = new Map<TsSourceFile, TsSourceFile[]>()
@@ -11,9 +12,9 @@ export const entryGraphs = (prog: DataflowProgram, files: readonly TsSourceFile[
     const imports: TsSourceFile[] = []
     for (const stmt of sf.statements) {
       if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) continue
-      if (ts.isImportDeclaration(stmt) ? stmt.importClause?.isTypeOnly : stmt.isTypeOnly) continue
+      if (ts.isImportDeclaration(stmt) ? isTypeOnlyImport(stmt.importClause) : stmt.isTypeOnly) continue
       if (!stmt.moduleSpecifier) continue
-      const sym = prog.symbolOf(stmt.moduleSpecifier)
+      const sym = await prog.symbolOf(stmt.moduleSpecifier)
       const dependency = (sym?.valueDeclaration ?? sym?.declarations?.[0])?.getSourceFile()
       if (dependency && known.has(dependency)) imports.push(dependency)
     }

@@ -1,13 +1,14 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsModule, type TsSourceFile, type TsNode, type TsExpression } from "../ast-utils"
 import { memberUses } from "./module-enum-reads"
 import { declarationKey } from "./module-symbols"
 
-type Declaration = import("typescript").VariableDeclaration
+type Declaration = import("../../lang/ts").VariableDeclaration
 const reads = new Set(["includes", "indexOf", "lastIndexOf", "at", "slice", "join"])
 
 /** Only a private array literal with no writes or escaping aliases can serve
  * as a fixed sequence. This establishes the frame, not any user contract. */
-export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: TsExpression) => string | undefined) => {
+export const immutableSequences = async (ts: TsModule, sf: TsSourceFile, binding: (e: TsExpression) => string | undefined | Promise<string | undefined>) => {
   const candidates = new Map<string, Declaration>()
   const arrays = new Map<Declaration, readonly TsExpression[]>()
   if (!ts.isExternalModule(sf)) return arrays
@@ -39,7 +40,7 @@ export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: 
     const access = valueUse(member)
     return reads.has(member.name.text) && ts.isCallExpression(access.parent) && access.parent.expression === access
   }
-  const visit = (node: TsNode): void => {
+  const visit = async (node: TsNode): Promise<void> => {
     if (!arrays.size || ts.isTypeNode(node) || ts.isImportDeclaration(node)) return
     if (ts.isIdentifier(node)) {
       const p = node.parent
@@ -54,12 +55,12 @@ export const immutableSequences = (ts: TsModule, sf: TsSourceFile, binding: (e: 
         arrays.delete(d)
         return
       }
-      const site = binding(node)
+      const site = await binding(node)
       if (site === undefined || (site === declarationKey(d) && !observed(node))) arrays.delete(d)
       return
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  if (arrays.size) visit(sf)
+  if (arrays.size) await visit(sf)
   return arrays
 }

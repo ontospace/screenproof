@@ -12,7 +12,7 @@ const fixture = (files: Readonly<Record<string, string>>) => ({
   readFile: (file: string) => files[file],
 })
 
-const audit = (sources: Readonly<Record<string, string>>, opts?: JsxAuditOptions) => {
+const audit = async (sources: Readonly<Record<string, string>>, opts?: JsxAuditOptions) => {
   const project = fixture(sources)
   return auditJsxDirectory(project.rootDir, { ...opts, files: project.files, readFile: project.readFile })
 }
@@ -189,9 +189,9 @@ describe("JSX module and browser artifact audit", () => {
     expect(code(report, "forbidden-import")).toEqual([expect.objectContaining({ severity: "inconclusive", level: "unverified" })])
   })
 
-  test("distinguishes parsed HTML contexts, CSP declarations, escaped CSS operands, and raw token languages", () => {
+  test("distinguishes parsed HTML contexts, CSP declarations, escaped CSS operands, and raw token languages", async () => {
     const marker = "AKIAXXXXXXXXXXXXXXXX"
-    const report = auditBundleSecurity([
+    const report = await auditBundleSecurity([
       {
         path: "clean.HTML",
         content:

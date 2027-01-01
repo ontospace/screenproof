@@ -22,7 +22,7 @@ const project = (files: Readonly<Record<string, string>>) => ({
   readFile: (file: string) => files[file],
 })
 
-const audit = (markup: string, code: string, factor?: number, maxStates?: number) =>
+const audit = async (markup: string, code: string, factor?: number, maxStates?: number) =>
   reflowAnalysis.run({
     project: project({ "index.html": markup }),
     enabledRuleIds: new Set([code]),
@@ -161,7 +161,7 @@ test("uses computed line breaks to find vertical loss from a line clamp", async 
 
 test("uses the option from explicit rule configuration at the public check entry point", async () => {
   const source = html("#label { width: 6ch; white-space: nowrap; overflow: hidden; }", '<div id="label">ABC12</div>')
-  const check = (expansionFactor: number) =>
+  const check = async (expansionFactor: number) =>
     runRules({
       target: "configured localization fixture",
       project: project({ "configuration.html": source }),
@@ -191,7 +191,7 @@ test("reflows explicit grid tracks and checks projected JSX branches", async () 
   const jsx = `export function Price({long}: {long:boolean}) {
     return <div id="price" data-screenproof-critical="money" style={{width:"6ch",fontFamily:"monospace",fontSize:16,lineHeight:"20px",overflow:"hidden",whiteSpace:"nowrap"}}>{long ? "1234567" : "1234"}</div>
   }`
-  const mount = (code: string) => reflowAnalysis.run({ project: project({ "price.tsx": code }), enabledRuleIds: new Set([criticalRule]) })
+  const mount = async (code: string) => reflowAnalysis.run({ project: project({ "price.tsx": code }), enabledRuleIds: new Set([criticalRule]) })
   const clipped = await mount(jsx)
   const finding = clipped.findings.find(({ severity }) => severity === "error")!
   expect(finding).toMatchObject({ code: criticalRule, level: "interval-proved", location: "price.tsx:2 (#price)" })
@@ -204,7 +204,7 @@ test("reflows explicit grid tracks and checks projected JSX branches", async () 
 })
 
 test("uses a live stylesheet dependency and a direction-specific inherited indent", async () => {
-  const check = (indent: number) =>
+  const check = async (indent: number) =>
     reflowAnalysis.run({
       project: project({
         "index.html":

@@ -1,3 +1,4 @@
+import { mapAsync } from "../lang/ts/async"
 import { resolveDeepInputs, workerSourceResolver } from "../verify/deep-input"
 import { shouldIncludeFile as inScope } from "../verify/formal-ts-pass"
 import { verifyConcurrencyDeep } from "../verify/deep/concurrency/index"
@@ -98,7 +99,7 @@ export const concurrency = sourceBatch("concurrency", packs("deep/concurrency"),
         path: f.path,
         rep: await verifyConcurrencyDeep(f.code, {
           fileName: f.path,
-          sourceFile: getAst(f.path, f.code),
+          sourceFile: await getAst(f.path, f.code),
           useSmt,
           ...(opts.timeoutMs !== undefined ? { smtTimeoutMs: opts.timeoutMs } : {}),
           astCache,
@@ -139,11 +140,11 @@ export const systems = sourceBatch("systems", packs("deep/systems"), "deep", asy
     const reports = await runPool(
       systemsFiles,
       async (f) => {
-        const { styles, missingStyles } = isTsxRel(f.path) ? imports(f.path) : { styles: undefined, missingStyles: [] }
+        const { styles, missingStyles } = isTsxRel(f.path) ? await imports(f.path) : { styles: undefined, missingStyles: [] }
         const rep = await verifySystemsDeep({
           source: f.code,
           fileName: f.path,
-          sourceFile: getAst(f.path, f.code),
+          sourceFile: await getAst(f.path, f.code),
           resolveWorkerSource: workerResolver(f.path),
           ...(styles !== undefined ? { css: styles } : {}),
           ...sharedDeepOpts,
@@ -209,11 +210,11 @@ export const jank = sourceBatch("jank", packs("deep/jank"), "deep", async (ctx) 
   const jankCssFiles = cssFiles.filter((f) => inScope(f.path, onlyFiles))
   if (jankCodeFiles.length > 0 || jankCssFiles.length > 0) {
     const jankItems = [...jankCodeFiles.map((f) => ({ path: f.path, code: f.code, isCss: false })), ...jankCssFiles.map((f) => ({ path: f.path, code: f.code, isCss: true }))]
-    const closures = new Map(jankCodeFiles.map((item) => [item.path, imports(item.path).peerModules]))
+    const closures = new Map(await mapAsync(jankCodeFiles, async (item) => [item.path, (await imports(item.path)).peerModules]))
     const sources = new Map(jankCodeFiles.map((item) => [item.path, item.code]))
     for (const peers of closures.values()) for (const peer of peers) sources.set(peer.fileName, peer.source)
     const shared = sources.size
-      ? createDataflowProgram(
+      ? await createDataflowProgram(
           ts,
           [...sources].map(([path, code]) => ({ path, code }))
         )
@@ -225,7 +226,7 @@ export const jank = sourceBatch("jank", packs("deep/jank"), "deep", async (ctx) 
         rep: await verifyJankModule(
           item.code,
           item.path,
-          item.isCss ? sharedDeepOpts : { sourceFile: getAst(item.path, item.code), peerModules: closures.get(item.path), ...sharedDeepOpts },
+          item.isCss ? sharedDeepOpts : { sourceFile: await getAst(item.path, item.code), peerModules: closures.get(item.path), ...sharedDeepOpts },
           shared
         ),
       }),

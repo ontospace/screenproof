@@ -68,7 +68,7 @@ export const collectLocalAliases = (ts: TsModule, root: TsNode, getterSet: Reado
   return map
 }
 
-const propPathOf = (ts: TsModule, expr: import("typescript").Expression): string | undefined => {
+const propPathOf = (ts: TsModule, expr: import("../../lang/ts").Expression): string | undefined => {
   const segs: string[] = []
   let cur = unwrapExpr(ts, expr)
   while (ts.isPropertyAccessExpression(cur)) {
@@ -78,7 +78,7 @@ const propPathOf = (ts: TsModule, expr: import("typescript").Expression): string
   return ts.isIdentifier(cur) && segs.length > 0 ? `${cur.text}.${segs.reverse().join(".")}` : undefined
 }
 
-const resolveSolidAtom = (ctx: ExtractCtx, expr: import("typescript").Expression, aliases: ReadonlyMap<string, string>): ReactiveGuardRhs | undefined => {
+const resolveSolidAtom = (ctx: ExtractCtx, expr: import("../../lang/ts").Expression, aliases: ReadonlyMap<string, string>): ReactiveGuardRhs | undefined => {
   const u = unwrapExpr(ctx.ts, expr)
   if (ctx.ts.isNumericLiteral(u)) return Number.isInteger(Number(u.text)) ? { kind: "int", value: Number(u.text) } : undefined
   if (ctx.ts.isPrefixUnaryExpression(u) && (u.operator === ctx.ts.SyntaxKind.MinusToken || u.operator === ctx.ts.SyntaxKind.PlusToken)) {
@@ -105,7 +105,7 @@ const resolveSolidAtom = (ctx: ExtractCtx, expr: import("typescript").Expression
   return undefined
 }
 
-const parseCondGuards = (ctx: ExtractCtx, expr: import("typescript").Expression, neg: boolean, aliases: ReadonlyMap<string, string>, out: ReactiveGuard[]): void => {
+const parseCondGuards = (ctx: ExtractCtx, expr: import("../../lang/ts").Expression, neg: boolean, aliases: ReadonlyMap<string, string>, out: ReactiveGuard[]): void => {
   const u = unwrapExpr(ctx.ts, expr)
   if (ctx.ts.isPrefixUnaryExpression(u) && u.operator === ctx.ts.SyntaxKind.ExclamationToken) return parseCondGuards(ctx, u.operand, !neg, aliases, out)
   if (ctx.ts.isBinaryExpression(u)) {
@@ -127,7 +127,7 @@ const parseCondGuards = (ctx: ExtractCtx, expr: import("typescript").Expression,
   if (atom?.kind === "node") out.push({ lhs: atom.name, op: neg ? "falsy" : "truthy" })
 }
 
-const stmtAlwaysExits = (ts: TsModule, s: import("typescript").Statement): boolean => {
+const stmtAlwaysExits = (ts: TsModule, s: import("../../lang/ts").Statement): boolean => {
   if (ts.isReturnStatement(s) || ts.isThrowStatement(s)) return true
   if (!ts.isBlock(s)) return false
   const last = s.statements[s.statements.length - 1]
@@ -171,7 +171,7 @@ export const extractSolidUpdate = (ctx: ExtractCtx, call: CallExpr, target: stri
     selfParam = identText(ctx.ts, e.parameters[0]?.name)
     e = unwrapExpr(ctx.ts, e.body)
   }
-  const isSelf = (x: import("typescript").Expression): boolean => {
+  const isSelf = (x: import("../../lang/ts").Expression): boolean => {
     const ux = unwrapExpr(ctx.ts, x)
     const id = identText(ctx.ts, ux)
     if (selfParam !== undefined && id === selfParam) return true

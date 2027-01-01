@@ -1,4 +1,4 @@
-import type * as TS from "typescript"
+import type * as TS from "../../../lang/ts"
 import { invoke } from "../../react/calls"
 import { api, atom, chain, done, fork, fresh, gap, literal, UNDEFINED, type FnValue, type RunState, type Runtime, type Value } from "../../react/model"
 import { calc, concrete, valueKey } from "../../react/values"
@@ -68,13 +68,13 @@ const pointwise = (rt: Runtime, side: string, row: Value): { rt: Runtime; input:
       }
       return rt.adapter?.iterate?.(s, target, node)
     },
-    call(runtime, s, frame, node, target, args) {
-      if (target.kind !== "api" || target.name !== "host:map-projection" || target.receiver !== input) return rt.adapter?.call?.(runtime, s, frame, node, target, args)
+    async call(runtime, s, frame, node, target, args) {
+      if (target.kind !== "api" || target.name !== "host:map-projection" || target.receiver !== input) return await rt.adapter?.call?.(runtime, s, frame, node, target, args)
       if (args.length !== 1 || args[0]?.kind !== "function") {
         gap(s, node, "Expected a source callback without a custom map receiver.")
         return done(s, UNDEFINED)
       }
-      return chain(invoke(runtime, s, frame, node, args[0], [row, index, input]), (computed, output) =>
+      return await chain(await invoke(runtime, s, frame, node, args[0], [row, index, input]), async (computed, output) =>
         done<Value>(computed, { kind: "list", id: fresh(computed, "projection"), site: input.id, trials: [{ item: row, index, output, choices: [...computed.choices.values()] }] })
       )
     },
@@ -95,22 +95,22 @@ export const replayIssue = (prior: RunState, state: RunState): string | undefine
   return undefined
 }
 
-export const parameterShapes = (rt: Runtime, seed: RunState, param: TS.ParameterDeclaration | undefined, name: string): Shape[] | undefined =>
-  param ? propShapes(rt, seed, rt.program.checker.getTypeAtLocation(param.name), param, name, 0) : [{ state: seed, value: UNDEFINED }]
+export const parameterShapes = async (rt: Runtime, seed: RunState, param: TS.ParameterDeclaration | undefined, name: string): Promise<Shape[] | undefined> =>
+  param ? await propShapes(rt, seed, await rt.program.checker.getTypeAtLocation(param.name), param, name, 0) : [{ state: seed, value: UNDEFINED }]
 
-export const projectRows = (rt: Runtime, call: Call, seed: RunState, reducer: FnValue, param: TS.ParameterDeclaration, rowType: TS.Type): ReplayPairs => {
+export const projectRows = async (rt: Runtime, call: Call, seed: RunState, reducer: FnValue, param: TS.ParameterDeclaration, rowType: TS.Type): Promise<ReplayPairs> => {
   const issues = new Set<string>()
   const pairs: Projection[] = []
   let count = 0
-  const shapes = (state: RunState, side: string) => propShapes(rt, state, rowType, param, side + " row", 0)
+  const shapes = async (state: RunState, side: string) => await propShapes(rt, state, rowType, param, side + " row", 0)
   const begin = (state: RunState) => {
     const s = fork(state)
     s.events = []
     return s
   }
-  const evaluate = (state: RunState, row: Value, action: Value, side: string) => {
+  const evaluate = async (state: RunState, row: Value, action: Value, side: string) => {
     const point = pointwise(rt, side, row)
-    return invoke(point.rt, begin(state), call.frame, call.node, reducer, [point.input, action]).flatMap((out) => {
+    return (await invoke(point.rt, begin(state), call.frame, call.node, reducer, [point.input, action])).flatMap((out) => {
       const issue = replayIssue(state, out.state)
       if (issue) {
         issues.add(issue)
@@ -124,22 +124,22 @@ export const projectRows = (rt: Runtime, call: Call, seed: RunState, reducer: Fn
       return [{ state: out.state, output: value.trials[0]!.output }]
     })
   }
-  const oldRows = shapes(seed, "original")
+  const oldRows = await shapes(seed, "original")
   if (!oldRows) issues.add("The declared row type is unresolved or exceeds the record domain.")
   for (const old of oldRows ?? []) {
-    const newRows = shapes(old.state, "replayed")
+    const newRows = await shapes(old.state, "replayed")
     if (!newRows) issues.add("The second row projection exceeds the record domain.")
     for (const next of newRows ?? []) {
       if (!preserve(next.state, old.value, next.value)) continue
-      const actions = parameterShapes(rt, next.state, reducer.node.parameters[1], "action")
+      const actions = await parameterShapes(rt, next.state, reducer.node.parameters[1], "action")
       if (!actions) issues.add("The optimistic action type is unresolved or outside the record domain.")
       for (const action of actions ?? []) {
         if (++count > MAX_SHAPES) {
           issues.add("The optimistic reducer exceeded the shape-pair budget.")
           return { issues, pairs }
         }
-        for (const before of evaluate(action.state, old.value, action.value, "original")) {
-          for (const after of evaluate(before.state, next.value, action.value, "replayed")) {
+        for (const before of await evaluate(action.state, old.value, action.value, "original")) {
+          for (const after of await evaluate(before.state, next.value, action.value, "replayed")) {
             pairs.push({ state: after.state, original: before.output, replay: after.output, action: action.value })
           }
         }

@@ -23,7 +23,7 @@ const focusDocument = (css: string) => ({
   "geometry.css": css,
 })
 
-const audit = (files: Readonly<Record<string, string>>, ids: readonly string[]) =>
+const audit = async (files: Readonly<Record<string, string>>, ids: readonly string[]) =>
   runAutoExtractAudit({ project: { rootDir: "/css-runtime-example", files: Object.keys(files), readFile: (path) => files[path] }, enabledRuleIds: new Set(ids) })
 
 const contrastCss = `

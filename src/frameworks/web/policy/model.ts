@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { JavaScriptThrow, RecordValue } from "../nav/values"
 import { location, seq, set, term, type Site } from "../nav/model"
 

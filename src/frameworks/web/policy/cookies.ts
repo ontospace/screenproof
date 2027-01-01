@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { asPrimitive, type Value } from "../nav/values"
 import { webError, COOKIE, term, textTerm, type PolicySink } from "./model"

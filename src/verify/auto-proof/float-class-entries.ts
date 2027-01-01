@@ -1,4 +1,5 @@
-import type { ClassLikeDeclaration } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { ClassLikeDeclaration } from "../../lang/ts"
 import {
   classAt,
   constructClass,
@@ -19,23 +20,23 @@ import { constOf, not } from "./float-terms"
 import { setProperty } from "./float-collections"
 
 type Ref = Extract<Value, { kind: "ref" }>
-type Inputs = (m: FloatModel, fn: Fn, state: FlowState, head?: readonly Value[]) => { state: FlowState; args: Value[] }[]
-type Execute = (fn: Fn, args: readonly Value[], state: FlowState, receiver: Value, scope?: ClassScope) => Flow[]
-type Returns = (paths: readonly Flow[], stack: readonly Fn[]) => readonly Flow[]
+type Inputs = (m: FloatModel, fn: Fn, state: FlowState, head?: readonly Value[]) => Promise<{ state: FlowState; args: Value[] }[]>
+type Execute = (fn: Fn, args: readonly Value[], state: FlowState, receiver: Value, scope?: ClassScope) => Promise<Flow[]>
+type Returns = (paths: readonly Flow[], stack: readonly Fn[]) => Promise<readonly Flow[]>
 type Entry = { readonly fn: Callable; readonly self: Value }
 
-const classDecl = (m: FloatModel, type: import("typescript").Type): ClassLikeDeclaration | undefined =>
+const classDecl = (m: FloatModel, type: import("../../lang/ts").Type): ClassLikeDeclaration | undefined =>
   type.getSymbol()?.declarations?.find((decl): decl is ClassLikeDeclaration => m.ts.isClassLike(decl))
 
 export const classOwnerOf = (m: FloatModel, fn: Fn): ClassLikeDeclaration | undefined => {
   for (let parent: import("../ast-utils").TsNode | undefined = fn.parent; parent; parent = parent.parent) if (m.ts.isClassLike(parent)) return parent
 }
 
-export const classInputNeedsHistory = (m: FloatModel, state: FlowState, argument: Value): boolean => {
+export const classInputNeedsHistory = async (m: FloatModel, state: FlowState, argument: Value): Promise<boolean> => {
   if (argument.kind !== "ref") return false
   const type = state.heap.get(argument.id)?.type
   if (type === undefined || classAt(state, argument) || !classDecl(m, type)) return false
-  return type.getProperties().some((p) => {
+  return (await type.getProperties()).some((p) => {
     const decl = p.valueDeclaration
     if (!decl) return false
     const name = "name" in decl ? (decl.name as import("../ast-utils").TsNode | undefined) : undefined
@@ -43,30 +44,30 @@ export const classInputNeedsHistory = (m: FloatModel, state: FlowState, argument
   })
 }
 
-export const classResultPermitsAbsence = (m: FloatModel, fn: Fn): boolean => {
+export const classResultPermitsAbsence = async (m: FloatModel, fn: Fn): Promise<boolean> => {
   if (!fn.type || !classOwnerOf(m, fn)) return false
   const { checker } = m.prog
-  return checker.isTypeAssignableTo(checker.getUndefinedType(), checker.getTypeFromTypeNode(fn.type))
+  return await checker.isTypeAssignableTo(await checker.getUndefinedType(), await checker.getTypeFromTypeNode(fn.type))
 }
 
-const entryArguments = (m: FloatModel, state: FlowState, self: Value, f: Callable, inputs: Inputs) => {
-  const out = inputs(m, f.fn, state, f.binding?.head)
+const entryArguments = async (m: FloatModel, state: FlowState, self: Value, f: Callable, inputs: Inputs) => {
+  const out = await inputs(m, f.fn, state, f.binding?.head)
   const cls = classAt(state, self)
   if (!cls || self.kind !== "ref") return out
   const { checker } = m.prog
-  const t = checker.getTypeAtLocation(cls.definition.node)
-  const selfType = cls.role === "constructor" ? t : (t.getConstructSignatures()[0]?.getReturnType() ?? t)
+  const t = await checker.getTypeAtLocation(cls.definition.node)
+  const selfType = cls.role === "constructor" ? t : ((await (await t.getConstructSignatures())[0]?.getReturnType()) ?? t)
   for (const path of out.slice()) {
     for (const [i, arg] of path.args.entries()) {
       if (arg.kind !== "ref" || constOf(nullish(arg)) === true) continue
       const argType = path.state.heap.get(arg.id)?.type
       if (argType === undefined) continue
-      if (checker.isTypeAssignableTo(selfType, argType)) {
+      if (await checker.isTypeAssignableTo(selfType, argType)) {
         const alias = cloneFlow(path.state)
         alias.notes.push(`${f.fn.parameters[i]?.name.getText() ?? "argument"} === this`)
         out.push({ state: alias, args: path.args.map((v) => (v.kind === "ref" && v.id === arg.id ? self : v)) })
       }
-      if (classInputNeedsHistory(m, path.state, arg)) {
+      if (await classInputNeedsHistory(m, path.state, arg)) {
         // Another caller-owned class instance need not have the receiver's
         // initialization or history. Keep its typed store as an overapproximation.
         path.state.concrete = false
@@ -133,20 +134,20 @@ const visibleFields = (m: FloatModel, s: FlowState, self: Ref, subclasses: boole
     (field) => publicClassKey(field.name) && (publiclyCallable(m, field.declaration) || (subclasses && hasClassModifier(m, field.declaration, m.ts.ModifierFlags.Protected)))
   )
 
-const typeOfField = (m: FloatModel, s: FlowState, { declaration, name }: ClassField) =>
-  m.fromAnnotation(s, m.prog.checker.getTypeAtLocation(declaration), declaration.type, `this.${String(name)} assigned by caller`, true)
+const typeOfField = async (m: FloatModel, s: FlowState, { declaration, name }: ClassField) =>
+  await m.fromAnnotation(s, await m.prog.checker.getTypeAtLocation(declaration), declaration.type, `this.${String(name)} assigned by caller`, true)
 
-const readonlyArrayType = (m: FloatModel, t: import("typescript").Type | undefined): boolean =>
-  t?.getSymbol()?.getName() === "ReadonlyArray" || (t !== undefined && m.prog.checker.isTupleType(t) && (t as import("typescript").TupleTypeReference).target.readonly)
+const readonlyArrayType = async (m: FloatModel, t: import("../../lang/ts").Type | undefined): Promise<boolean> =>
+  t?.getSymbol()?.getName() === "ReadonlyArray" || t?.tuple?.readonly === true
 
-const arrayAlias = (m: FloatModel, state: FlowState, ref: Value, type: import("typescript").Type | undefined, label: string): Flow[] => {
+const arrayAlias = async (m: FloatModel, state: FlowState, ref: Value, type: import("../../lang/ts").Type | undefined, label: string): Promise<Flow[]> => {
   if (ref.kind !== "ref" || constOf(nullish(ref)) !== false || !type) return []
   const { checker } = m.prog
-  if (!checker.isArrayType(type) || type.getSymbol()?.getName() === "ReadonlyArray") return []
+  if (!(await checker.isArrayType(type)) || type.getSymbol()?.getName() === "ReadonlyArray") return []
   const obj = state.heap.get(ref.id)
   if (obj?.kind !== "array" || obj.frozen || obj.typedArrayLimit !== undefined || constOf(obj.length) === 0) return []
   const next = cloneFlow(state)
-  if (constOf(setProperty(m, next, ref, "length", num(0))) !== true) return []
+  if (constOf(await setProperty(m, next, ref, "length", num(0))) !== true) return []
   next.notes.push(`caller set ${label}.length = 0`)
   return [{ state: next, completion: "next" }]
 }
@@ -155,7 +156,7 @@ const asFlows = (paths: readonly ExprFlow[]): Flow[] => paths.map(({ state, valu
 
 /** Check definite witnesses on a finite sequence of public calls. For the
  * remaining histories, close the same transfers under a widened heap. */
-export const visitClass = (
+export const visitClass = async (
   host: StatementHost,
   initial: FlowState,
   root: Value,
@@ -165,7 +166,7 @@ export const visitClass = (
   stack: readonly Fn[],
   runtimeRoot?: Fn,
   active: ReadonlySet<number> = new Set()
-): readonly Flow[] => {
+): Promise<readonly Flow[]> => {
   const { model: m } = host
   const { ts } = m
   if (root.kind !== "ref" || constOf(nullish(root)) === true || active.has(root.id) || m.opts.signal?.aborted) return []
@@ -188,18 +189,18 @@ export const visitClass = (
       const escaped = cloneFlow(initial)
       escaped.concrete = false
       escaped.gaps.add(unresolvedClassKey)
-      m.opaqueEffects(escaped, unresolvedClassKey, incompleteClassExports(escaped, root), false, true)
+      await m.opaqueEffects(escaped, unresolvedClassKey, incompleteClassExports(escaped, root), false, true)
       const outcomes: Flow[] = [{ state: escaped, completion: "next" }]
       if (canConstruct && !def.reason && !initial.heap.get(root.id)?.classInvalidated) {
         const source = cloneFlow(initial)
         source.concrete = false
-        const constructors = def.ctor ? inputs(m, def.ctor, source) : [{ state: source, args: [] }]
+        const constructors = def.ctor ? await inputs(m, def.ctor, source) : [{ state: source, args: [] }]
         for (const input of constructors) {
-          const paths = constructClass(host, input.state, undefined, def, input.args, {
-            enter: (fn, values, at, receiver, scope) => asExpr(execute(fn, values, at, receiver, scope)),
+          const paths = await constructClass(host, input.state, undefined, def, input.args, {
+            enter: async (fn, values, at, receiver, scope) => asExpr(await execute(fn, values, at, receiver, scope)),
           })
           for (const path of paths) {
-            if (!path.thrown && path.value.kind === "ref") m.opaqueEffects(path.state, unresolvedClassKey, incompleteClassExports(path.state, path.value), false, true)
+            if (!path.thrown && path.value.kind === "ref") await m.opaqueEffects(path.state, unresolvedClassKey, incompleteClassExports(path.state, path.value), false, true)
             outcomes.push({ state: path.state, completion: path.thrown ? "throw" : "next" })
           }
         }
@@ -209,21 +210,22 @@ export const visitClass = (
     return []
   }
   const canSubclass = cls.role === "constructor" && (!def.ctor || !hasClassModifier(m, def.ctor, ts.ModifierFlags.Private))
-  const drive = (self: Ref, start: FlowState, subclasses: boolean, allowConstruction = false, staticPeer?: Ref): Flow[] => {
+  const drive = async (self: Ref, start: FlowState, subclasses: boolean, allowConstruction = false, staticPeer?: Ref): Promise<Flow[]> => {
     if (m.opts.signal?.aborted) return []
-    const history = new ClassHistory(start, self)
+    const history = await ClassHistory.create(start, self)
     const fields = visibleFields(m, start, self, subclasses)
     const writes: ClassField[] = []
     for (const field of fields) {
       const item = start.heap.get(self.id)?.fields.get(field.name)
-      if (item !== undefined && publiclyCallable(m, field.declaration)) history.expose(start, item, readonlyArrayType(m, m.prog.checker.getTypeAtLocation(field.declaration)))
+      if (item !== undefined && publiclyCallable(m, field.declaration))
+        await history.expose(start, item, await readonlyArrayType(m, await m.prog.checker.getTypeAtLocation(field.declaration)))
       if (!hasClassModifier(m, field.declaration, ts.ModifierFlags.Readonly) || start.heap.get(self.id)?.classOpenDispatch) {
         writes.push(field)
-        history.mutable(field, self, typeOfField(m, cloneFlow(start), field))
+        history.mutable(field, self, await typeOfField(m, cloneFlow(start), field))
       }
     }
     history.externalAliases()
-    const transitions = (state: FlowState, forward: boolean): Flow[] => {
+    const transitions = async (state: FlowState, forward: boolean): Promise<Flow[]> => {
       const all: Flow[] = []
       const memberEntries = entriesOf(m, state, self, subclasses)
       if (staticPeer) memberEntries.push(...entriesOf(m, state, staticPeer, false))
@@ -239,25 +241,28 @@ export const visitClass = (
           markClassMissing(host, next, def, "public class state budget exhausted")
           break
         }
-        const outcomes = entryArguments(m, next, entry.self, entry.fn, inputs).flatMap((p) => execute(fn, p.args, p.state, entry.self, entry.fn.scope))
+        const outcomes = await flatMapAsync(
+          await entryArguments(m, next, entry.self, entry.fn, inputs),
+          async (p) => await execute(fn, p.args, p.state, entry.self, entry.fn.scope)
+        )
         for (const out of outcomes) {
           if (out.state.concrete && history.differs(next, out.state)) out.state.notes.push(`caller previously called ${fn.name?.getText() ?? "the class member"}`)
           if (out.value && out.completion === "return" && !ts.isSetAccessorDeclaration(fn)) {
-            const type = m.prog.checker.getSignatureFromDeclaration(fn)?.getReturnType()
-            history.expose(out.state, out.value, readonlyArrayType(m, type))
+            const type = await (await m.prog.checker.getSignatureFromDeclaration(fn))?.getReturnType()
+            await history.expose(out.state, out.value, await readonlyArrayType(m, type))
             if (forward && !classAt(out.state, out.value)) {
-              all.push(...arrayAlias(m, out.state, out.value, type, `${fn.name?.getText() ?? "call"}()`))
+              all.push(...(await arrayAlias(m, out.state, out.value, type, `${fn.name?.getText() ?? "call"}()`)))
             }
           }
           if (!ts.isSetAccessorDeclaration(fn) && out.value?.kind === "ref" && classAt(out.state, out.value) && out.value.id !== self.id)
-            all.push(...visitClass(host, out.state, out.value, inputs, execute, returned, [...stack, fn], runtimeRoot, entered))
+            all.push(...(await visitClass(host, out.state, out.value, inputs, execute, returned, [...stack, fn], runtimeRoot, entered)))
         }
         if (!ts.isSetAccessorDeclaration(fn))
           all.push(
-            ...returned(
+            ...(await returned(
               outcomes.filter((p) => !p.value || !classAt(p.state, p.value)),
               [...stack, fn]
-            )
+            ))
           )
         all.push(...outcomes)
       }
@@ -266,18 +271,18 @@ export const visitClass = (
           if (subclass ? !canSubclass : !canConstruct) continue
           const source = cloneFlow(state)
           if (subclass) source.concrete = false
-          const args = def.ctor ? inputs(m, def.ctor, source) : [{ state: source, args: [] }]
+          const args = def.ctor ? await inputs(m, def.ctor, source) : [{ state: source, args: [] }]
           for (const input of args) {
-            const outcomes = constructClass(host, input.state, undefined, def, input.args, {
-              enter: (fn, values, at, receiver, scope) => asExpr(execute(fn, values, at, receiver, scope)),
+            const outcomes = await constructClass(host, input.state, undefined, def, input.args, {
+              enter: async (fn, values, at, receiver, scope) => asExpr(await execute(fn, values, at, receiver, scope)),
               subclass,
             })
             all.push(...asFlows(outcomes))
             for (const result of outcomes) {
               if (result.thrown) continue
               if (result.value.kind === "ref" && classAt(result.state, result.value)?.role === "instance") {
-                if (!runtimeRoot || runtimeRoot !== def.ctor) all.push(...drive(result.value, result.state, subclass, false, root))
-              } else all.push(...returned(asFlows([result]), stack))
+                if (!runtimeRoot || runtimeRoot !== def.ctor) all.push(...(await drive(result.value, result.state, subclass, false, root)))
+              } else all.push(...(await returned(asFlows([result]), stack)))
             }
           }
         }
@@ -286,13 +291,13 @@ export const visitClass = (
         for (const field of fields) {
           const item = state.heap.get(self.id)?.fields.get(field.name)
           if (item !== undefined && publiclyCallable(m, field.declaration))
-            all.push(...arrayAlias(m, state, item, m.prog.checker.getTypeAtLocation(field.declaration), `this.${String(field.name)}`))
+            all.push(...(await arrayAlias(m, state, item, await m.prog.checker.getTypeAtLocation(field.declaration), `this.${String(field.name)}`)))
         }
         for (const field of writes) {
           const next = cloneFlow(state)
           const obj = next.heap.edit(self.id)
           if (obj.frozen) continue
-          obj.fields.set(field.name, typeOfField(m, next, field))
+          obj.fields.set(field.name, await typeOfField(m, next, field))
           next.notes.push(`caller assigned this.${String(field.name)}`)
           all.push({ state: next, completion: "next" })
         }
@@ -305,7 +310,7 @@ export const visitClass = (
     const limit = 20
     for (; i < frontier.length && i < limit; i++) {
       const current = frontier[i]!
-      for (const next of transitions(current, i === 0)) {
+      for (const next of await transitions(current, i === 0)) {
         history.transfer(current, next.state)
         visited.push(next)
         if (i === 0 && history.differs(current, next.state) && frontier.length < limit && next.state.concrete && !next.state.gaps.size) frontier.push(next.state)
@@ -315,7 +320,7 @@ export const visitClass = (
     for (let pass = 0; pass < 4; pass++) {
       const revision = history.revision
       for (const head of history.heads(m))
-        for (const next of transitions(head, false)) {
+        for (const next of await transitions(head, false)) {
           history.transfer(head, next.state)
           visited.push(next)
         }
@@ -325,7 +330,7 @@ export const visitClass = (
     return visited
   }
   const present = constOf(nullish(root)) === false ? initial : fork(initial, not(nullish(root)))
-  const main = drive(root, present, false, cls.role === "constructor")
+  const main = await drive(root, present, false, cls.role === "constructor")
   if (!canSubclass) return main
   const abstract = cloneFlow(present)
   abstract.concrete = false
@@ -337,7 +342,7 @@ export const visitClass = (
   if (stub.kind !== "ref") return main
   // A subclass may call an inherited static implementation with its own
   // constructor as this. The base constructor still owns its private brand.
-  return [...main, ...drive(stub, abstract, true)]
+  return [...main, ...(await drive(stub, abstract, true))]
 }
 
 const asExpr = (paths: readonly Flow[]): ExprFlow[] =>

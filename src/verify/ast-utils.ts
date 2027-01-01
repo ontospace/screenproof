@@ -1,10 +1,11 @@
 // Browser-safe lazy TypeScript AST parsing, caching, span, and local import resolution helpers.
 
-export type TsModule = typeof import("typescript")
-export type TsNode = import("typescript").Node
-export type TsSourceFile = import("typescript").SourceFile
-export type TsExpression = import("typescript").Expression
-export type TsStatement = import("typescript").Statement
+import { parseSource } from "../lang/ts/client"
+export type TsModule = typeof import("../lang/ts")
+export type TsNode = import("../lang/ts").Node
+export type TsSourceFile = import("../lang/ts").SourceFile
+export type TsExpression = import("../lang/ts").Expression
+export type TsStatement = import("../lang/ts").Statement
 
 export interface AstSourceSpan {
   readonly line: number
@@ -14,25 +15,26 @@ export interface AstSourceSpan {
 }
 
 export interface AstCache {
-  readonly get: (filePath: string, code: string) => import("typescript").SourceFile
+  readonly get: (filePath: string, code: string) => Promise<import("../lang/ts").SourceFile>
   readonly has: (filePath: string, code: string) => boolean
   readonly clear: () => void
   readonly size: () => number
 }
 
-export type SharedAstCache = AstCache | Map<string, import("typescript").SourceFile>
+export type SharedAstCache = AstCache | Map<string, import("../lang/ts").SourceFile>
 
 let cachedTs: TsModule | null | undefined
 
-/** Lazily load the optional `typescript` peer dependency (browser-safe, zero `node:*` imports). */
+/** Load the compiler on first use. */
 export const loadTypeScript = async (override?: TsModule): Promise<TsModule | undefined> => {
   if (override !== undefined) return override
   if (cachedTs !== undefined) return cachedTs ?? undefined
   try {
-    const mod = await import("typescript")
-    const resolved = (mod as { readonly default?: TsModule }).default ?? mod
-    cachedTs = resolved
-    return resolved
+    const compiler = await import("../lang/ts")
+    // The module loads without the native compiler. Start it here, so that a missing binary is reported once.
+    await compiler.compilerApi()
+    cachedTs = compiler
+    return compiler
   } catch {
     cachedTs = null
     return undefined
@@ -40,7 +42,7 @@ export const loadTypeScript = async (override?: TsModule): Promise<TsModule | un
 }
 
 /** Map a source file path to its TypeScript `ScriptKind`, including `.jsx` and `.mjs`/`.cjs`. */
-export const getScriptKind = (ts: TsModule, filePath: string): import("typescript").ScriptKind => {
+export const getScriptKind = (ts: TsModule, filePath: string): import("../lang/ts").ScriptKind => {
   const lower = filePath.toLowerCase()
   if (lower.endsWith(".tsx")) return ts.ScriptKind.TSX
   if (lower.endsWith(".jsx")) return ts.ScriptKind.JSX
@@ -50,19 +52,24 @@ export const getScriptKind = (ts: TsModule, filePath: string): import("typescrip
 }
 
 /** Parse a TypeScript/JavaScript/TSX/JSX file using `ScriptTarget.ES2024` and consistent `ScriptKind`. */
-export const parseSourceFile = (ts: TsModule, filePath: string, code: string): import("typescript").SourceFile =>
-  ts.createSourceFile(filePath, code, ts.ScriptTarget.ES2024, true, getScriptKind(ts, filePath))
+export const parseSourceFile = async (ts: TsModule, filePath: string, code: string): Promise<import("../lang/ts").SourceFile> => await parseSource(filePath, code)
 
 /** Create an AST cache memoized by `(filePath, code)` so stale text is never reused. */
 export const createAstCache = (ts: TsModule): AstCache => {
-  const entries = new Map<string, { readonly code: string; readonly sf: import("typescript").SourceFile }>()
+  // Parallel callers share one tree, because node identity matters to them.
+  const entries = new Map<string, { readonly code: string; readonly sf: Promise<import("../lang/ts").SourceFile> }>()
   return {
-    get: (filePath, code) => {
+    get: async (filePath, code) => {
       const hit = entries.get(filePath)
-      if (hit !== undefined && hit.code === code) return hit.sf
-      const sf = parseSourceFile(ts, filePath, code)
-      entries.set(filePath, { code, sf })
-      return sf
+      if (hit !== undefined && hit.code === code) return await hit.sf
+      const entry = { code, sf: parseSourceFile(ts, filePath, code) }
+      entries.set(filePath, entry)
+      try {
+        return await entry.sf
+      } catch (error) {
+        if (entries.get(filePath) === entry) entries.delete(filePath)
+        throw error
+      }
     },
     has: (filePath, code) => {
       const hit = entries.get(filePath)
@@ -76,12 +83,12 @@ export const createAstCache = (ts: TsModule): AstCache => {
 }
 
 /** Fetch or parse a `SourceFile` from either an `AstCache` or a plain `Map<string, SourceFile>`. */
-export const getCachedAst = (ts: TsModule, cache: SharedAstCache | undefined, filePath: string, code: string): import("typescript").SourceFile => {
-  if (cache === undefined) return parseSourceFile(ts, filePath, code)
-  if (!(cache instanceof Map)) return cache.get(filePath, code)
+export const getCachedAst = async (ts: TsModule, cache: SharedAstCache | undefined, filePath: string, code: string): Promise<import("../lang/ts").SourceFile> => {
+  if (cache === undefined) return await parseSourceFile(ts, filePath, code)
+  if (!(cache instanceof Map)) return await cache.get(filePath, code)
   const hit = cache.get(filePath)
   if (hit !== undefined && hit.text === code) return hit
-  const sf = parseSourceFile(ts, filePath, code)
+  const sf = await parseSourceFile(ts, filePath, code)
   cache.set(filePath, sf)
   return sf
 }
@@ -90,12 +97,12 @@ export const getCachedAst = (ts: TsModule, cache: SharedAstCache | undefined, fi
 export const unwrapExpr = (ts: TsModule, expr: TsExpression): TsExpression => {
   const kinds = new Set([ts.SyntaxKind.ParenthesizedExpression, ts.SyntaxKind.AsExpression, ts.SyntaxKind.NonNullExpression, ts.SyntaxKind.SatisfiesExpression])
   let cur = expr
-  while (kinds.has(cur.kind)) cur = (cur as import("typescript").ParenthesizedExpression).expression
+  while (kinds.has(cur.kind)) cur = (cur as import("../lang/ts").ParenthesizedExpression).expression
   return cur
 }
 
 /** Return the 1-indexed line number for an AST node or character offset. */
-export const lineOf = (sf: import("typescript").SourceFile, nodeOrPos: import("typescript").Node | number): number => {
+export const lineOf = (sf: import("../lang/ts").SourceFile, nodeOrPos: import("../lang/ts").Node | number): number => {
   const pos = typeof nodeOrPos === "number" ? nodeOrPos : nodeOrPos.getStart(sf)
   return sf.getLineAndCharacterOfPosition(pos).line + 1
 }

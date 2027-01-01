@@ -19,7 +19,7 @@ export interface FrameworkKernelSpec {
 export interface FrameworkSourceFile {
   readonly path: string
   readonly code: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../lang/ts").SourceFile
 }
 
 export interface FrameworkVerifyContext {
@@ -38,7 +38,7 @@ export interface FrameworkVerifyContext {
   readonly cache?: VcCache
   readonly astCache?: SharedAstCache
   /** Parse a framework source file (or project path) into a cached TypeScript AST with ergonomic query helpers. */
-  readonly parseAst?: (file: string | FrameworkSourceFile) => PluginAstFile | undefined
+  readonly parseAst?: (file: string | FrameworkSourceFile) => Promise<PluginAstFile | undefined>
   readonly signal?: AbortSignal
   readonly bayleafBackend?: BayleafBackend
   readonly mode?: ProjectMode
@@ -77,7 +77,7 @@ export interface FrameworkPlugin {
   readonly kernels: readonly FrameworkKernelSpec[]
   readonly rules: readonly FrameworkRuleSpec[]
   /** Fast predicate checking whether a project has cues relevant to this framework. */
-  readonly cue: (ctx: FrameworkVerifyContext) => boolean
+  readonly cue: (ctx: FrameworkVerifyContext) => boolean | Promise<boolean>
   readonly verify: (ctx: FrameworkVerifyContext) => Promise<FrameworkVerifyOutput>
 }
 

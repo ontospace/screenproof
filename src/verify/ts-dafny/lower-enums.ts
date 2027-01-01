@@ -8,7 +8,7 @@ export interface EnumMemberInfo {
   readonly stringValue?: string
 }
 
-export const lowerEnum = (ts: TsModule, stmt: import("typescript").EnumDeclaration, env: TypeEnv, name: string): IrTypeDecl => {
+export const lowerEnum = (ts: TsModule, stmt: import("../../lang/ts").EnumDeclaration, env: TypeEnv, name: string): IrTypeDecl => {
   const stringValues = stmt.members.map(({ initializer }) =>
     initializer && (ts.isStringLiteral(initializer) || ts.isNoSubstitutionTemplateLiteral(initializer)) ? initializer.text : undefined
   )
@@ -32,7 +32,7 @@ export const lowerEnum = (ts: TsModule, stmt: import("typescript").EnumDeclarati
     if (numericEnum) {
       const init = member.initializer
       const value =
-        init === undefined ? nextNumber : ts.isNumericLiteral(init) ? Number(init.text) : -Number((init as import("typescript").PrefixUnaryExpression).operand.getText())
+        init === undefined ? nextNumber : ts.isNumericLiteral(init) ? Number(init.text) : -Number((init as import("../../lang/ts").PrefixUnaryExpression).operand.getText())
       if (!Number.isSafeInteger(value) || numericValues.has(value)) return { kind: "alias", name, typeParams: [], target: UNKNOWN_TYPE }
       numericValues.add(value)
       nextNumber = value + 1

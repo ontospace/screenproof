@@ -37,7 +37,7 @@ export interface FormalAuditOptions {
 
 export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<FormalAuditResult> => {
   const rules = FORMAL_PLUGINS.flatMap((p) => p.rules)
-  const input = { ...opts, astCache: opts.astCache ?? new Map<string, import("typescript").SourceFile>() }
+  const input = { ...opts, astCache: opts.astCache ?? new Map<string, import("../lang/ts").SourceFile>() }
   const results: FormalAuditResult[] = []
   if (opts.passMode !== "global") results.push(await runAnalyses(rules, input, "source"))
   if (opts.passMode !== "per-file") results.push(await runAnalyses(rules, input, "project"))

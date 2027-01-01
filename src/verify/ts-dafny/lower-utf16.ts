@@ -15,20 +15,20 @@ const utf16Call = (ctx: ExprLowerCtx, name: string, ...args: readonly IrExpr[]):
 }
 
 const typeOf = (e: IrExpr, ctx: ExprLowerCtx): IrType => resolveTypeAlias(inferExprType(e, ctx), ctx.typeDecls)
-const singleReceiver = (expr: IrExpr, receiver: IrExpr, ctx: ExprLowerCtx): IrExpr => {
+const singleReceiver = async (expr: IrExpr, receiver: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr> => {
   let uses = 0
   visitExpression(expr, (part) => {
     if (part === receiver) uses++
   })
   return uses < 2
     ? expr
-    : evaluateSourceOnce(
+    : await evaluateSourceOnce(
         receiver,
         ctx,
         "spStrReceiver",
-        (value) => {
-          const replace = (part: IrExpr): IrExpr => (part === receiver ? value : mapOperands(part, replace))
-          return replace(expr)
+        async (value) => {
+          const replace = async (part: IrExpr): Promise<IrExpr> => (part === receiver ? value : await mapOperands(part, replace))
+          return await replace(expr)
         },
         typeOf(receiver, ctx)
       )
@@ -96,7 +96,7 @@ export const isUtf16Method = (method: string): boolean => Object.hasOwn(STRING_M
 export const isUtf16SearchMethod = (method: string): boolean => method === "indexOf" || method === "lastIndexOf" || method === "includes"
 export const isUtf16ClampedMethod = (method: string): boolean => method === "substring" || method === "startsWith" || method === "endsWith"
 
-export const lowerUtf16ClampedMethod = (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): IrExpr | undefined => {
+export const lowerUtf16ClampedMethod = async (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   if (!isString(typeOf(target, ctx)) || args.length > 2) return undefined
   const [first, second] = args
   const defaultEnd = second === undefined || (second.kind === "null" && second.isUndefined === true)
@@ -104,16 +104,16 @@ export const lowerUtf16ClampedMethod = (target: IrExpr, method: string, args: re
   if (method === "substring") {
     const start = first === undefined ? integer(0) : position(first)
     const end = defaultEnd ? { kind: "len" as const, target } : position(second)
-    return start === undefined || end === undefined ? undefined : singleReceiver(utf16Call(ctx, "StrSubstring", target, start, end), target, ctx)
+    return start === undefined || end === undefined ? undefined : await singleReceiver(utf16Call(ctx, "StrSubstring", target, start, end), target, ctx)
   }
   if ((method !== "startsWith" && method !== "endsWith") || first === undefined || !isString(typeOf(first, ctx))) return undefined
   const helper = method === "startsWith" ? "StrStartsWith" : "StrEndsWith"
   if (second === undefined || (method === "endsWith" && defaultEnd)) return utf16Call(ctx, helper, target, first)
   const offset = position(second)
-  return offset === undefined ? undefined : singleReceiver(utf16Call(ctx, `${helper}At`, target, first, offset), target, ctx)
+  return offset === undefined ? undefined : await singleReceiver(utf16Call(ctx, `${helper}At`, target, first, offset), target, ctx)
 }
 
-export const lowerUtf16Method = (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): IrExpr | undefined => {
+export const lowerUtf16Method = async (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const helper = STRING_METHODS[method]
   if (helper === undefined || args.length > 1) return undefined
   let source = target
@@ -124,10 +124,10 @@ export const lowerUtf16Method = (target: IrExpr, method: string, args: readonly 
   }
   if (type.kind !== "prim" || type.name !== "string") return undefined
   const pos = args[0] === undefined ? integer(0) : lowerUtf16Position(args[0], source, ctx)
-  return pos !== undefined ? singleReceiver(utf16Call(ctx, helper, source, pos), source, ctx) : undefined
+  return pos !== undefined ? await singleReceiver(utf16Call(ctx, helper, source, pos), source, ctx) : undefined
 }
 
-export const lowerUtf16Search = (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): IrExpr | undefined => {
+export const lowerUtf16Search = async (target: IrExpr, method: string, args: readonly IrExpr[], ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   if (args.length > 2) return undefined
   const [needle, offset] = args
   const constant = needle === undefined ? "undefined" : needle.kind === "null" ? (needle.isUndefined === false ? "null" : "undefined") : numberLiteral(needle)
@@ -145,7 +145,7 @@ export const lowerUtf16Search = (target: IrExpr, method: string, args: readonly 
   if (pos === undefined) return undefined
   const index = utf16Call(ctx, last ? "StrLastIndexOfClamp" : "StrIndexOfClamp", target, sub, pos)
   const result: IrExpr = method === "includes" ? { kind: "binop", op: ">=", left: index, right: integer(0) } : index
-  return singleReceiver(result, target, ctx)
+  return await singleReceiver(result, target, ctx)
 }
 
 const MAX_STRING_LENGTH = Number.MAX_SAFE_INTEGER
@@ -343,19 +343,19 @@ export const lowerUtf16Iterator = (target: IrExpr, ctx: ExprLowerCtx): IrExpr | 
 /** Methods in contract text are resolved after record projections and quantifier binders are typed. */
 export const deferUtf16 = (operation: string, args: readonly IrExpr[]): IrExpr => ({ kind: "call", name: `@utf16:${operation}`, args })
 
-export const lowerDeferredUtf16 = (
+export const lowerDeferredUtf16 = async (
   name: string,
   args: readonly IrExpr[],
   ctx: ExprLowerCtx,
-  lowerMethod: (target: IrExpr, member: string, args: readonly IrExpr[]) => IrExpr | undefined,
-  lowerNumber: (member: string, args: readonly IrExpr[]) => IrExpr | undefined
-): IrExpr | undefined => {
+  lowerMethod: (target: IrExpr, member: string, args: readonly IrExpr[]) => IrExpr | undefined | Promise<IrExpr | undefined>,
+  lowerNumber: (member: string, args: readonly IrExpr[]) => IrExpr | undefined | Promise<IrExpr | undefined>
+): Promise<IrExpr | undefined> => {
   if (!name.startsWith("@utf16:")) return undefined
   const operation = name.slice("@utf16:".length)
   const fail: IrExpr = { kind: "raw", code: "/* unlowerable UTF-16 contract operation */ __Unlowerable__" }
   if (operation === "String.fromCharCode") return lowerFromCharCode(args, ctx) ?? fail
-  if (operation.startsWith("Number.")) return lowerNumber(operation.slice("Number.".length), args) ?? fail
+  if (operation.startsWith("Number.")) return (await lowerNumber(operation.slice("Number.".length), args)) ?? fail
   if (operation === "Object.is" && args.length === 2) return lowerUtf16SameValue(args[0]!, args[1]!, ctx) ?? { kind: "call", name: "JsSameValue", args }
   if (args[0] === undefined) return fail
-  return lowerMethod(args[0], operation, args.slice(1)) ?? fail
+  return (await lowerMethod(args[0], operation, args.slice(1))) ?? fail
 }

@@ -1,8 +1,8 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join, resolve } from "node:path"
-import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { pickFrameworkCounterexample } from "../src/frameworks/ce-clean"
 import { effectFrameworkPlugin } from "../src/frameworks/effect/plugin"
@@ -155,7 +155,7 @@ describe("R1 engine accuracy fixes", () => {
         "  return res.send(await upstream.text())",
         "})",
       ].join("\n")
-      const sf = ts!.createSourceFile("ssrf.ts", trick, ts!.ScriptTarget.ES2024, true, ts!.ScriptKind.TS)
+      const sf = await parseSource("ssrf.ts", trick)
       const obs = await extractHttpGuardObligations(ts!, sf, "ssrf.ts", { timeoutMs: 4000 })
       expect(obs.some((o) => o.ruleId === "http/ssrf-url-bypass" && !o.safe)).toBe(true)
     }

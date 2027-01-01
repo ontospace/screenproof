@@ -7,7 +7,7 @@ import type { SmtRunResult } from "../smt"
 
 export { lineOf } from "../ast-utils"
 export { isNumericExpr, isNumericTypeNode, isSafeArrayOrMapType, isSafeContainerInit, isSafeIndexExpr } from "./safe-types"
-export type TsModule = typeof import("typescript")
+export type TsModule = typeof import("../../lang/ts")
 
 export const DANGEROUS_KEYS = ["__proto__", "constructor", "prototype"] as const
 
@@ -23,7 +23,8 @@ export const SAFE_GLOBALS = new Set(
   )
 )
 
-const getExprKeyText = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression): string => (ts.isIdentifier(expr) ? expr.text : expr.getText(sf))
+const getExprKeyText = (ts: TsModule, sf: import("../../lang/ts").SourceFile, expr: import("../../lang/ts").Expression): string =>
+  ts.isIdentifier(expr) ? expr.text : expr.getText(sf)
 
 const addToMapSet = (map: Map<string, Set<string>>, key: string, val: string): void => {
   let set = map.get(key)
@@ -34,12 +35,12 @@ const addToMapSet = (map: Map<string, Set<string>>, key: string, val: string): v
   set.add(val)
 }
 
-const isObjProto = (ts: TsModule, e: import("typescript").Expression): boolean =>
+const isObjProto = (ts: TsModule, e: import("../../lang/ts").Expression): boolean =>
   ts.isPropertyAccessExpression(e) && e.name.text === "prototype" && ts.isIdentifier(e.expression) && e.expression.text === "Object"
-const isHasOwnProp = (ts: TsModule, e: import("typescript").Expression): boolean =>
+const isHasOwnProp = (ts: TsModule, e: import("../../lang/ts").Expression): boolean =>
   ts.isPropertyAccessExpression(e) && e.name.text === "hasOwnProperty" && isObjProto(ts, e.expression)
-const isObjectIdent = (ts: TsModule, e: import("typescript").Expression): boolean => ts.isIdentifier(e) && e.text === "Object"
-const isHasOwnCall = (ts: TsModule, expr: import("typescript").Expression): boolean => {
+const isObjectIdent = (ts: TsModule, e: import("../../lang/ts").Expression): boolean => ts.isIdentifier(e) && e.text === "Object"
+const isHasOwnCall = (ts: TsModule, expr: import("../../lang/ts").Expression): boolean => {
   if (!ts.isPropertyAccessExpression(expr)) return false
   return expr.name.text === "hasOwn" ? isObjectIdent(ts, expr.expression) : expr.name.text === "call" && isHasOwnProp(ts, expr.expression)
 }
@@ -48,7 +49,7 @@ const isHasOwnCall = (ts: TsModule, expr: import("typescript").Expression): bool
 export const blocksAllDangerousKeys = (excluded: ReadonlySet<string>): boolean => DANGEROUS_KEYS.every((k) => excluded.has(k))
 
 /** Extract literal string members from an array literal, `new Set([...])`, or `z.enum([...])` expression. */
-export const extractStringSetValues = (ts: TsModule, rawExpr: import("typescript").Expression): Set<string> => {
+export const extractStringSetValues = (ts: TsModule, rawExpr: import("../../lang/ts").Expression): Set<string> => {
   const expr = unwrapExpr(ts, rawExpr)
   const out = new Set<string>()
   if (ts.isArrayLiteralExpression(expr)) {
@@ -76,14 +77,14 @@ export const extractStringSetValues = (ts: TsModule, rawExpr: import("typescript
 /** Collect all `keyExpr -> excluded key literals` guaranteed when `cond` holds in a single pass. */
 export const collectAllExcludedKeysFromCond = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  cond: import("typescript").Expression,
+  sf: import("../../lang/ts").SourceFile,
+  cond: import("../../lang/ts").Expression,
   negated: boolean,
   constSets: ReadonlyMap<string, ReadonlySet<string>>,
   out?: Map<string, Set<string>>
 ): Map<string, Set<string>> | undefined => {
   let acc = out
-  const visit = (expr: import("typescript").Expression, neg: boolean): void => {
+  const visit = (expr: import("../../lang/ts").Expression, neg: boolean): void => {
     if (ts.isParenthesizedExpression(expr)) {
       visit(expr.expression, neg)
       return
@@ -158,7 +159,7 @@ export const collectAllExcludedKeysFromCond = (
 }
 
 /** Extract `obj::key` pairs guarded by `Object.hasOwn` or `hasOwnProperty.call` inside a condition. */
-export const collectHasOwnPairs = (ts: TsModule, sf: import("typescript").SourceFile, cond: import("typescript").Expression, out: Set<string>, negated = false): void => {
+export const collectHasOwnPairs = (ts: TsModule, sf: import("../../lang/ts").SourceFile, cond: import("../../lang/ts").Expression, out: Set<string>, negated = false): void => {
   if (ts.isParenthesizedExpression(cond)) {
     collectHasOwnPairs(ts, sf, cond.expression, out, negated)
     return
@@ -296,7 +297,7 @@ const splitTopBranches = (pat: string): string[] => {
   while (i < pat.length) i = scanTopBranchStep(pat, i, st) + 1
   return [...st.out, pat.slice(st.start)]
 }
-const compileRegexToSmtRe = (pattern: string): string | undefined => {
+export const compileRegexToSmtRe = (pattern: string): string | undefined => {
   const compiled = splitTopBranches(pattern).map(compileRegexBranchToSmtRe)
   if (compiled.some((c) => c === undefined)) return undefined
   return compiled.length === 1 ? compiled[0]! : `(re.union ${compiled.join(" ")})`
@@ -314,12 +315,12 @@ const formatAnchoredRe = (raw: string): string | undefined => {
   const core = compileRegexToSmtRe(raw.slice(sA ? 1 : 0, eA ? -1 : undefined))
   return core === undefined ? undefined : `(str.in_re k ${anchorRe(core, sA, eA)})`
 }
-const regexLiteralToSmtMatch = (ts: TsModule, expr: import("typescript").Expression): string | undefined => {
+const regexLiteralToSmtMatch = (ts: TsModule, expr: import("../../lang/ts").Expression): string | undefined => {
   const raw = ts.isRegularExpressionLiteral(expr) ? regexBodyOf(expr.text) : undefined
   return raw === undefined ? undefined : formatAnchoredRe(raw)
 }
-const lenCmpSmt = (ts: TsModule, op: import("typescript").SyntaxKind, num: number, neg: boolean): string | undefined => {
-  const m: Partial<Record<import("typescript").SyntaxKind, readonly [string, string]>> = {
+const lenCmpSmt = (ts: TsModule, op: import("../../lang/ts").SyntaxKind, num: number, neg: boolean): string | undefined => {
+  const m: Partial<Record<import("../../lang/ts").SyntaxKind, readonly [string, string]>> = {
     [ts.SyntaxKind.LessThanToken]: ["<", ">="],
     [ts.SyntaxKind.LessThanEqualsToken]: ["<=", ">"],
     [ts.SyntaxKind.GreaterThanToken]: [">", "<="],
@@ -342,14 +343,14 @@ const STR_PRED_FNS: Readonly<Record<string, (lit: string) => string>> = {
   endsWith: (lit) => `(str.suffixof "${lit}" k)`,
   includes: (lit) => `(str.contains k "${lit}")`,
 }
-const isStrLitNode = (ts: TsModule, e: import("typescript").Expression | undefined): e is import("typescript").StringLiteralLike =>
+export const isStrLitNode = (ts: TsModule, e: import("../../lang/ts").Expression | undefined): e is import("../../lang/ts").StringLiteralLike =>
   e !== undefined && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))
 const wrapNeg = (pred: string, neg: boolean): string => (neg ? `(not ${pred})` : pred)
 const testCallClause = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  recv: import("typescript").Expression,
-  arg0: import("typescript").Expression | undefined,
+  sf: import("../../lang/ts").SourceFile,
+  recv: import("../../lang/ts").Expression,
+  arg0: import("../../lang/ts").Expression | undefined,
   neg: boolean
 ): readonly [string, string] | undefined => {
   if (arg0 === undefined) return undefined
@@ -358,47 +359,57 @@ const testCallClause = (
 }
 const strPredCallClause = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   method: string,
-  recv: import("typescript").Expression,
-  arg0: import("typescript").Expression | undefined,
+  recv: import("../../lang/ts").Expression,
+  arg0: import("../../lang/ts").Expression | undefined,
   neg: boolean
 ): readonly [string, string] | undefined => {
   const mk = Object.hasOwn(STR_PRED_FNS, method) ? STR_PRED_FNS[method] : undefined
   return mk !== undefined && isStrLitNode(ts, arg0) ? [getExprKeyText(ts, sf, recv), wrapNeg(mk(escapeSmtString(arg0.text)), neg)] : undefined
 }
-const callSmtClause = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").CallExpression, neg: boolean): readonly [string, string] | undefined => {
+const callSmtClause = (ts: TsModule, sf: import("../../lang/ts").SourceFile, expr: import("../../lang/ts").CallExpression, neg: boolean): readonly [string, string] | undefined => {
   if (!ts.isPropertyAccessExpression(expr.expression)) return undefined
   const m = expr.expression.name.text
   return m === "test"
     ? testCallClause(ts, sf, expr.expression.expression, expr.arguments[0], neg)
     : strPredCallClause(ts, sf, m, expr.expression.expression, expr.arguments[0], neg)
 }
-const isLengthExpr = (ts: TsModule, e: import("typescript").Expression): e is import("typescript").PropertyAccessExpression =>
+const isLengthExpr = (ts: TsModule, e: import("../../lang/ts").Expression): e is import("../../lang/ts").PropertyAccessExpression =>
   ts.isPropertyAccessExpression(e) && e.name.text === "length"
-const binLenSmtClause = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").BinaryExpression, neg: boolean): readonly [string, string] | undefined => {
+const binLenSmtClause = (
+  ts: TsModule,
+  sf: import("../../lang/ts").SourceFile,
+  expr: import("../../lang/ts").BinaryExpression,
+  neg: boolean
+): readonly [string, string] | undefined => {
   if (!isLengthExpr(ts, expr.left) || !ts.isNumericLiteral(expr.right)) return undefined
   const cmp = lenCmpSmt(ts, expr.operatorToken.kind, Number(expr.right.text), neg)
   return cmp === undefined ? undefined : [getExprKeyText(ts, sf, expr.left.expression), cmp]
 }
-const extractSingleSmtClause = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").Expression, neg: boolean): readonly [string, string] | undefined =>
+const extractSingleSmtClause = (
+  ts: TsModule,
+  sf: import("../../lang/ts").SourceFile,
+  expr: import("../../lang/ts").Expression,
+  neg: boolean
+): readonly [string, string] | undefined =>
   ts.isCallExpression(expr) ? callSmtClause(ts, sf, expr, neg) : ts.isBinaryExpression(expr) ? binLenSmtClause(ts, sf, expr, neg) : undefined
-const isConjOp = (ts: TsModule, op: import("typescript").SyntaxKind, neg: boolean): boolean => op === (neg ? ts.SyntaxKind.BarBarToken : ts.SyntaxKind.AmpersandAmpersandToken)
-const isDisjOp = (ts: TsModule, op: import("typescript").SyntaxKind, neg: boolean): boolean => op === (neg ? ts.SyntaxKind.AmpersandAmpersandToken : ts.SyntaxKind.BarBarToken)
-const addDisjClause = (ts: TsModule, sf: import("typescript").SourceFile, expr: import("typescript").BinaryExpression, neg: boolean, map: Map<string, string[]>): void => {
+const isConjOp = (ts: TsModule, op: import("../../lang/ts").SyntaxKind, neg: boolean): boolean => op === (neg ? ts.SyntaxKind.BarBarToken : ts.SyntaxKind.AmpersandAmpersandToken)
+const isDisjOp = (ts: TsModule, op: import("../../lang/ts").SyntaxKind, neg: boolean): boolean => op === (neg ? ts.SyntaxKind.AmpersandAmpersandToken : ts.SyntaxKind.BarBarToken)
+const addDisjClause = (ts: TsModule, sf: import("../../lang/ts").SourceFile, expr: import("../../lang/ts").BinaryExpression, neg: boolean, map: Map<string, string[]>): void => {
   const l = extractSingleSmtClause(ts, sf, expr.left, neg),
     r = extractSingleSmtClause(ts, sf, expr.right, neg)
   if (l !== undefined && r !== undefined && l[0] === r[0]) addClause(map, l[0], `(or ${l[1]} ${r[1]})`)
 }
-const isNotExpr = (ts: TsModule, e: import("typescript").Expression): e is import("typescript").PrefixUnaryExpression =>
+const isNotExpr = (ts: TsModule, e: import("../../lang/ts").Expression): e is import("../../lang/ts").PrefixUnaryExpression =>
   ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken
 const visitBinSmtCond = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  expr: import("typescript").BinaryExpression,
+  sf: import("../../lang/ts").SourceFile,
+  expr: import("../../lang/ts").BinaryExpression,
   neg: boolean,
   acc: Map<string, string[]>,
-  visit: (e: import("typescript").Expression, n: boolean) => void
+  visit: (e: import("../../lang/ts").Expression, n: boolean) => void
 ): void => {
   if (isConjOp(ts, expr.operatorToken.kind, neg)) {
     visit(expr.left, neg)
@@ -409,11 +420,11 @@ const visitBinSmtCond = (
 }
 const visitSmtCondNode = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  expr: import("typescript").Expression,
+  sf: import("../../lang/ts").SourceFile,
+  expr: import("../../lang/ts").Expression,
   neg: boolean,
   acc: Map<string, string[]>,
-  visit: (e: import("typescript").Expression, n: boolean) => void
+  visit: (e: import("../../lang/ts").Expression, n: boolean) => void
 ): void => {
   if (ts.isBinaryExpression(expr)) return visitBinSmtCond(ts, sf, expr, neg, acc, visit)
   const s = extractSingleSmtClause(ts, sf, expr, neg)
@@ -422,54 +433,18 @@ const visitSmtCondNode = (
 /** Collect sound SMT-LIB2 string guard clauses guaranteed for each key expression when `cond` holds. */
 export const collectSmtGuardClausesFromCond = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
-  cond: import("typescript").Expression,
+  sf: import("../../lang/ts").SourceFile,
+  cond: import("../../lang/ts").Expression,
   negated: boolean
 ): Map<string, string[]> | undefined => {
   const acc = new Map<string, string[]>()
-  const visit = (expr: import("typescript").Expression, neg: boolean): void => {
+  const visit = (expr: import("../../lang/ts").Expression, neg: boolean): void => {
     if (ts.isParenthesizedExpression(expr)) return visit(expr.expression, neg)
     if (isNotExpr(ts, expr)) return visit(expr.operand, !neg)
     visitSmtCondNode(ts, sf, expr, neg, acc, visit)
   }
   visit(cond, negated)
   return acc.size > 0 ? acc : undefined
-}
-const replaceAllGuard = (ts: TsModule, pat: import("typescript").Expression, repText: string): string | undefined =>
-  isStrLitNode(ts, pat) && pat.text.length > 0 && !repText.includes(pat.text) ? `(not (str.contains k "${escapeSmtString(pat.text)}"))` : undefined
-const isNegatedClassBody = (body: string): boolean => body.startsWith("[^") && body.endsWith("]")
-const isGlobalCaseSensitive = (flags: string): boolean => flags.includes("g") && !flags.includes("i")
-const negatedGlobalClass = (text: string): string | undefined => {
-  const slash = text.lastIndexOf("/")
-  if (slash <= 0) return undefined
-  const body = text.slice(1, slash)
-  return isGlobalCaseSensitive(text.slice(slash + 1)) && isNegatedClassBody(body) ? `[${body.slice(2)}` : undefined
-}
-const isEmptyRegexLit = (ts: TsModule, pat: import("typescript").Expression, repText: string): pat is import("typescript").RegularExpressionLiteral =>
-  repText.length === 0 && ts.isRegularExpressionLiteral(pat)
-const replaceRegexGuard = (ts: TsModule, pat: import("typescript").Expression, repText: string): string | undefined => {
-  const cls = isEmptyRegexLit(ts, pat, repText) ? negatedGlobalClass(pat.text) : undefined
-  const inner = cls !== undefined ? compileRegexToSmtRe(cls) : undefined
-  return inner === undefined ? undefined : `(str.in_re k (re.* ${inner}))`
-}
-const isReplaceMethod = (m: string): boolean => m === "replace" || m === "replaceAll"
-const isNonEmptyStrLit = (ts: TsModule, e: import("typescript").Expression | undefined): e is import("typescript").StringLiteralLike => isStrLitNode(ts, e)
-const isValidReplaceArgs = (
-  ts: TsModule,
-  m: string,
-  pat: import("typescript").Expression | undefined,
-  rep: import("typescript").Expression | undefined
-): rep is import("typescript").StringLiteralLike => isReplaceMethod(m) && pat !== undefined && isNonEmptyStrLit(ts, rep)
-const extractReplaceFromCall = (ts: TsModule, expr: import("typescript").CallExpression): string | undefined => {
-  const m = ts.isPropertyAccessExpression(expr.expression) ? expr.expression.name.text : ""
-  const pat = expr.arguments[0],
-    rep = expr.arguments[1]
-  return !isValidReplaceArgs(ts, m, pat, rep) ? undefined : m === "replaceAll" ? replaceAllGuard(ts, pat!, rep.text) : replaceRegexGuard(ts, pat!, rep.text)
-}
-/** Extract sound SMT-LIB2 string guard clauses produced by a `.replace(...)` / `.replaceAll(...)` initializer. */
-export const extractReplaceGuardClause = (ts: TsModule, rawExpr: import("typescript").Expression): string | undefined => {
-  const expr = unwrapExpr(ts, rawExpr)
-  return ts.isCallExpression(expr) ? extractReplaceFromCall(ts, expr) : undefined
 }
 /** Extract a counterexample string for `k` from a Z3 model, if present. */
 export const extractBypassKeyFromModel = (model: string | undefined): string | undefined => readSmtString(model, "k")

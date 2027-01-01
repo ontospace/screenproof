@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 import type { TsDafnyVerifyOptions, TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 
-const check = (name: string, code: string, opts: TsDafnyVerifyOptions = {}) =>
+const check = async (name: string, code: string, opts: TsDafnyVerifyOptions = {}) =>
   verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 12_000, ...opts })
 
 const proof = (result: TsDafnyVerifyResult, subject: string): void => {

@@ -2,10 +2,10 @@
 import { unwrapExpr } from "../../ast-utils"
 import { fastNodeText } from "./index"
 
-export type TsMod = typeof import("typescript")
-export type TsNode = import("typescript").Node
-export type TsSf = import("typescript").SourceFile
-export type TsExpr = import("typescript").Expression
+export type TsMod = typeof import("../../../lang/ts")
+export type TsNode = import("../../../lang/ts").Node
+export type TsSf = import("../../../lang/ts").SourceFile
+export type TsExpr = import("../../../lang/ts").Expression
 export type Op = "==" | "!=" | "<" | "<=" | ">" | ">=" | "truthy" | "falsy"
 export type GuardTransform = "len" | "trim" | "trimLen"
 export type LiteralVal = { readonly kind: "int"; readonly value: number } | { readonly kind: "str"; readonly value: string } | { readonly kind: "bool"; readonly value: boolean }
@@ -49,7 +49,7 @@ export const negateGuards = (guards: readonly Guard[]): readonly Guard[] => {
 }
 
 /** Return true when a statement definitely exits the enclosing block via return or throw. */
-export const stmtAlwaysExits = (ts: TsMod, stmt: import("typescript").Statement): boolean => {
+export const stmtAlwaysExits = (ts: TsMod, stmt: import("../../../lang/ts").Statement): boolean => {
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
   if (!ts.isBlock(stmt) || stmt.statements.length === 0) return false
   const last = stmt.statements[stmt.statements.length - 1]
@@ -125,7 +125,7 @@ const parseBailoutCond = (ts: TsMod, cond: TsExpr, prev: string, next: string): 
   return collect(u) && fields.length > 0 ? { fields, inv: isOr } : undefined
 }
 
-const retIdName = (ts: TsMod, stmt: import("typescript").Statement | undefined): string | undefined => {
+const retIdName = (ts: TsMod, stmt: import("../../../lang/ts").Statement | undefined): string | undefined => {
   const s = stmt && ts.isBlock(stmt) && stmt.statements.length === 1 ? stmt.statements[0] : stmt
   if (!s || !ts.isReturnStatement(s) || !s.expression) return undefined
   const e = unwrapExpr(ts, s.expression)

@@ -1,8 +1,8 @@
 // Cleanup CFG lowering, Dafny method emission, symbolic evaluation, and counterexample formatting for JSDoc contracts.
 import { lineOf, unwrapExpr, type TsModule, type TsNode, type TsStatement } from "./ast-utils"
 
-type Expr = import("typescript").Expression
-type CallExpr = import("typescript").CallExpression
+type Expr = import("../lang/ts").Expression
+type CallExpr = import("../lang/ts").CallExpression
 
 export interface CleanupObligation {
   readonly fileName: string

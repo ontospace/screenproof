@@ -1,10 +1,11 @@
 // Prisma schemas and SQL text go through the Prisma engine and the PostgreSQL parser. Each failing case has a safe pair.
+import { forEachChildAsync } from "../src/lang/ts/async"
 import { beforeAll, describe, expect, test } from "bun:test"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { lowerSql, type SqlStatement } from "../src/frameworks/db/sql-ir"
 import { dialectOf } from "../src/frameworks/db/sql-dialect"
 import { createDataflowProgram } from "../src/verify/ts-dataflow"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { prismaFrameworkPlugin } from "../src/frameworks/prisma/plugin"
 import { loadPrismaSchemaFromContext, lookupPrismaModel } from "../src/frameworks/prisma/schema"
 import type { FrameworkPlugin } from "../src/frameworks/types"
@@ -15,7 +16,7 @@ const TOCTOU = "db/toctou-double-spend"
 const WEBHOOK = "db/webhook-non-idempotent"
 const TENANT = "prisma/tenant-scope-missing"
 
-const check = (plugin: FrameworkPlugin, rule: string, files: Readonly<Record<string, string>>) => {
+const check = async (plugin: FrameworkPlugin, rule: string, files: Readonly<Record<string, string>>) => {
   const codeFiles = Object.entries(files).map(([path, code]) => ({ path, code }))
   return plugin.verify({ codeFiles, tsxFiles: [], allProjectPaths: Object.keys(files), enabledRuleIds: new Set([rule]), timeoutMs: 20_000 })
 }
@@ -301,7 +302,7 @@ export async function handleWebhook(prisma: PrismaClient, event: { id: string; a
   })
 }`
       const model = "model ProcessedEvent {\n  eventId String @id\n}\nmodel Totals {\n  id Int @id\n  amount Int\n}\n"
-      const run = (provider?: string) =>
+      const run = async (provider?: string) =>
         check(dbFrameworkPlugin, WEBHOOK, {
           "hook.ts": hook,
           ...(provider !== undefined ? { "schema.prisma": `datasource db {\n  provider = "${provider}"\n}\n${model}` } : {}),
@@ -330,7 +331,7 @@ export async function handleWebhook(prisma: PrismaClient, event: { id: string; a
     expect(reason(`SELECT a FROM t WHERE b = '"1" ||'`, "sqlite")).toBe("statement")
   })
 
-  test("the dialect comes from the resolved binding, not from names", () => {
+  test("the dialect comes from the resolved binding, not from names", async () => {
     const files = [
       { path: "db.ts", code: 'import { createPool } from "mysql2/promise"\nimport { Pool as P } from "pg"\nexport const pg = createPool({})\nexport const mysql = new P()' },
       {
@@ -347,14 +348,14 @@ export async function f(prisma: PrismaClient, pg: unknown) {
 }`,
       },
     ]
-    const prog = createDataflowProgram(ts, files)
+    const prog = await createDataflowProgram(ts, files)
     const out: Record<string, string> = {}
-    const visit = (node: ts.Node): void => {
+    const visit = async (node: ts.Node): Promise<void> => {
       const text = ts.isCallExpression(node) ? node.arguments[0] : ts.isTaggedTemplateExpression(node) ? node.template : undefined
-      if (text !== undefined && ts.isStringLiteralLike(text) && /^\d$/.test(text.text)) out[text.text] = dialectOf(prog, node)
-      ts.forEachChild(node, visit)
+      if (text !== undefined && ts.isStringLiteralLike(text) && /^\d$/.test(text.text)) out[text.text] = await dialectOf(prog, node)
+      await forEachChildAsync(node, visit)
     }
-    visit(prog.getSourceFile("use.ts")!)
+    await visit(prog.getSourceFile("use.ts")!)
     expect(out).toEqual({ "0": "mysql", "1": "postgresql", "2": "sqlite", "3": "postgresql", "4": "unresolved", "5": "unresolved", "6": "unresolved" })
   })
 })

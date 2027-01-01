@@ -110,11 +110,11 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
   return args.map(lower)
 }
 
-const resolveEntry = (prog: DataflowProgram, file: TsSourceFile, name: string): Fn => {
+const resolveEntry = async (prog: DataflowProgram, file: TsSourceFile, name: string): Promise<Fn> => {
   const { checker, ts } = prog
-  const mod = checker.getSymbolAtLocation(file)
-  const exp = mod && checker.getExportsOfModule(mod).find((item) => item.name === name)
-  const sym = exp && (exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp)
+  const mod = await checker.getSymbolAtLocation(file)
+  const exp = mod && (await checker.getExportsOfModule(mod)).find((item) => item.name === name)
+  const sym = exp && (exp.flags & ts.SymbolFlags.Alias ? await checker.getAliasedSymbol(exp) : exp)
   const decl = sym?.valueDeclaration
   if (decl && ts.isFunctionDeclaration(decl) && decl.body) return decl
   if (decl && ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && decl.parent.flags & ts.NodeFlags.Const) {
@@ -134,22 +134,22 @@ export const replayBranchInputs = async (
 ): Promise<BranchTrace[]> => {
   const ts = await loadTypeScript()
   if (!ts) throw new Error("TypeScript is required for branch replay")
-  const program = getOrCreateDataflowProgram(ts, files)
+  const program = await getOrCreateDataflowProgram(ts, files)
   const paths = new Map<TsSourceFile, string>()
   for (const file of files) {
     const sf = program.getSourceFile(file.path)
     if (sf) paths.set(sf, file.path)
   }
-  const link = entryGraphs(program, [...paths.keys()])
+  const link = await entryGraphs(program, [...paths.keys()])
   const options = beginQueries({ ...opts, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]), explainBranches: opts.explainBranches ?? true })
   const traces: BranchTrace[] = []
   for (const [caseIndex, input] of cases.entries()) {
     opts.signal?.throwIfAborted()
     const file = program.getSourceFile(input.file)
     if (!file) throw new TypeError("Unknown branch entry file: " + input.file)
-    const fn = resolveEntry(program, file, input.exportName)
+    const fn = await resolveEntry(program, file, input.exportName)
     const exits: Flow[] = []
-    const model = lowerReplay(program, link(file), options, { exits, fn, prepare: (m, s) => materialize(m, s, input.args) })
+    const model = await lowerReplay(program, link(file), options, { exits, fn, prepare: (m, s) => materialize(m, s, input.args) })
     const calls = await recursiveCalls(model, paths)
     const completion = await classifyCompletion(model, exits)
     const evidence = await auditBranches(model, paths)

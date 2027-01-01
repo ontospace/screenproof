@@ -303,7 +303,7 @@ describe("Phase 1 verify soundness regressions", () => {
   test("P2-3: worker pool handles synchronous throw inside task without stalling active slots", async () => {
     const pool = createWorkerPool({ concurrency: 1 })
     const err = await pool
-      .run(() => {
+      .run(async () => {
         throw new Error("boom")
       })
       .catch((e: unknown) => e)

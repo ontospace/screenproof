@@ -7,7 +7,7 @@ const hydration = "react-hydration-nondeterministic-render"
 
 test("the automatic JSX runtimes keep config children and the distinct positional key", async () => {
   for (const dev of [true, false]) {
-    const run = (property: string) => {
+    const run = async (property: string) => {
       const call = dev ? "jsxDEV" : "jsx"
       const args = dev ? ',false,{fileName:"view.tsx"},this' : ""
       const make = (tag: string, config: string, key: string) => `ui.${call}("${tag}",${config},${key}${args})`
@@ -39,7 +39,7 @@ export function Tile(){return ui.${dev ? "jsxDEV" : "jsxs"}(ui.Fragment,{childre
 })
 
 test("compiler output can use aliased automatic JSX imports across project path mappings", async () => {
-  const run = (request: string) => {
+  const run = async (request: string) => {
     const card = {
       path: "src/view/Card.js",
       code: `import {jsx as element} from "react/jsx-runtime"
@@ -87,7 +87,7 @@ test("compiler output can use aliased automatic JSX imports across project path 
 }, 30000)
 
 test("jsxDEV source metadata and positional keys cannot replace the children of a hydration entry", async () => {
-  const check = (label: string) =>
+  const check = async (label: string) =>
     verifyReconcileHydration([
       {
         path: "Badge.js",

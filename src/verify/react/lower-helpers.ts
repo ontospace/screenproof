@@ -1,24 +1,25 @@
 // Ref helpers retained for the separate deep React-tree adapter.
 import type { TsModule, TsNode } from "../ast-utils"
 
-const unwrapParens = (ts: TsModule, e: import("typescript").Expression): import("typescript").Expression => (ts.isParenthesizedExpression(e) ? unwrapParens(ts, e.expression) : e)
+const unwrapParens = (ts: TsModule, e: import("../../lang/ts").Expression): import("../../lang/ts").Expression =>
+  ts.isParenthesizedExpression(e) ? unwrapParens(ts, e.expression) : e
 
 const isRefCurrentProp = (ts: TsModule, n: TsNode, refName: string): boolean =>
   ts.isPropertyAccessExpression(n) && n.name.text === "current" && ts.isIdentifier(n.expression) && n.expression.text === refName
 
 const isNullishNode = (ts: TsModule, n: TsNode): boolean => n.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(n) && n.text === "undefined")
 
-const isEqKind = (ts: TsModule, k: import("typescript").SyntaxKind): boolean => k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken
+const isEqKind = (ts: TsModule, k: import("../../lang/ts").SyntaxKind): boolean => k === ts.SyntaxKind.EqualsEqualsEqualsToken || k === ts.SyntaxKind.EqualsEqualsToken
 
 const isRefAndNull = (ts: TsModule, a: TsNode, b: TsNode, refName: string): boolean => isRefCurrentProp(ts, a, refName) && isNullishNode(ts, b)
 
-const isNullishCompare = (ts: TsModule, e: import("typescript").BinaryExpression, refName: string): boolean =>
+const isNullishCompare = (ts: TsModule, e: import("../../lang/ts").BinaryExpression, refName: string): boolean =>
   isEqKind(ts, e.operatorToken.kind) && (isRefAndNull(ts, e.left, e.right, refName) || isRefAndNull(ts, e.right, e.left, refName))
 
-const isNegatedRefCurrent = (ts: TsModule, e: import("typescript").Expression, refName: string): boolean =>
+const isNegatedRefCurrent = (ts: TsModule, e: import("../../lang/ts").Expression, refName: string): boolean =>
   ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken && isRefCurrentProp(ts, e.operand, refName)
 
-const isLazyInitCond = (ts: TsModule, raw: import("typescript").Expression, refName: string): boolean => {
+const isLazyInitCond = (ts: TsModule, raw: import("../../lang/ts").Expression, refName: string): boolean => {
   const e = unwrapParens(ts, raw)
   if (isNegatedRefCurrent(ts, e, refName)) return true
   return ts.isBinaryExpression(e) && isNullishCompare(ts, e, refName)
@@ -36,7 +37,7 @@ const hasEnclosingLazyIf = (ts: TsModule, start: TsNode | undefined, refName: st
 }
 
 /** Return true if `assignNode` (`ref.current = ...` or `ref.current ??= ...`) is inside a React-allowed lazy-init guard. */
-export const isRefLazyInitWrite = (ts: TsModule, assignNode: import("typescript").BinaryExpression, refName: string, boundary: TsNode): boolean =>
+export const isRefLazyInitWrite = (ts: TsModule, assignNode: import("../../lang/ts").BinaryExpression, refName: string, boundary: TsNode): boolean =>
   assignNode.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken || hasEnclosingLazyIf(ts, assignNode.parent, refName, boundary)
 
 const exprMentionsIdent = (ts: TsModule, root: TsNode, ident: string): boolean => {
@@ -65,7 +66,7 @@ const hasTopLevelCall = (ts: TsModule, root: TsNode): boolean => {
 }
 
 /** Return true for idempotent latest-value / latest-callback ref sync (`onCloseRef.current = onClose`, `if (data) lastData.current = data`). */
-export const isIdempotentLatestRefSync = (ts: TsModule, assignNode: import("typescript").BinaryExpression, refName: string): boolean => {
+export const isIdempotentLatestRefSync = (ts: TsModule, assignNode: import("../../lang/ts").BinaryExpression, refName: string): boolean => {
   if (assignNode.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false
   if (exprMentionsIdent(ts, assignNode.right, refName)) return false
   return !hasTopLevelCall(ts, assignNode.right)

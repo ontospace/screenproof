@@ -1,3 +1,4 @@
+import { flatMapAsync, mapAsync } from "../../../lang/ts/async"
 import { loadTypeScript, type TsNode, type TsSourceFile } from "../../ast-utils"
 import { findComponents, JSX_RUNTIMES, functionValue, typedInput, isNonReact, readName } from "../../react/bindings"
 import { sliceModule } from "../../react/module-slice"
@@ -21,41 +22,43 @@ import {
   TREE_PATH_LIMIT,
 } from "./runtime"
 
-const seedCandidate = (program: DataflowProgram, sf: TsSourceFile): Component | undefined => findComponents(program, sf)[0]
-const exportsOf = (program: DataflowProgram, sf: TsSourceFile) => {
-  const mod = program.checker.getSymbolAtLocation(sf)
+const seedCandidate = async (program: DataflowProgram, sf: TsSourceFile): Promise<Component | undefined> => (await findComponents(program, sf))[0]
+const exportsOf = async (program: DataflowProgram, sf: TsSourceFile) => {
+  const mod = await program.checker.getSymbolAtLocation(sf)
   return mod === undefined
     ? []
-    : program.checker.getExportsOfModule(mod).map((sym) => ((sym.flags & program.ts.SymbolFlags.Alias) !== 0 ? program.checker.getAliasedSymbol(sym) : sym))
+    : await mapAsync(await program.checker.getExportsOfModule(mod), async (sym) =>
+        (sym.flags & program.ts.SymbolFlags.Alias) !== 0 ? await program.checker.getAliasedSymbol(sym) : sym
+      )
 }
 
-const exportedComponents = (program: DataflowProgram, sf: TsSourceFile): readonly Component[] => {
-  const exported = exportsOf(program, sf)
-  return findComponents(program, sf).filter((c) => {
+const exportedComponents = async (program: DataflowProgram, sf: TsSourceFile): Promise<readonly Component[]> => {
+  const exported = await exportsOf(program, sf)
+  return (await findComponents(program, sf)).filter((c) => {
     if (program.ts.isExportAssignment(c.node)) return true
     return exported.some((item) => item.valueDeclaration === c.node || item.declarations?.some((decl) => decl === c.node) === true)
   })
 }
 
-const exportedRenderBindings = (rt: Runtime, state: RunState, sf: TsSourceFile): readonly RootEnvironment[] => {
+const exportedRenderBindings = async (rt: Runtime, state: RunState, sf: TsSourceFile): Promise<readonly RootEnvironment[]> => {
   const { ts } = rt.program
-  return exportsOf(rt.program, sf).flatMap((sym): RootEnvironment[] => {
+  return await flatMapAsync(await exportsOf(rt.program, sf), async (sym): Promise<RootEnvironment[]> => {
     const decl = sym.valueDeclaration ?? sym.declarations?.[0]
     if (decl === undefined || decl.getSourceFile() !== sf || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)) return []
-    const value = readName(rt, state, rt.global, decl.name)
+    const value = await readName(rt, state, rt.global, decl.name)
     if (value.kind !== "component") return []
     const component = asComponent(value.fn, decl.name.text)
     return [{ rt: { ...rt, component }, closure: value.fn, state: fork(state), wrapper: value, server: false }]
   })
 }
 
-const entryCandidate = (sf: TsSourceFile, program: DataflowProgram): Component | undefined => {
+const entryCandidate = async (sf: TsSourceFile, program: DataflowProgram): Promise<Component | undefined> => {
   const { ts } = program
   const visit = (node: TsNode): Component | undefined => {
     if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || (ts.isFunctionDeclaration(node) && node.body !== undefined)) return { name: "module entry", node, fn: node }
     return ts.forEachChild(node, visit)
   }
-  return seedCandidate(program, sf) ?? visit(sf)
+  return (await seedCandidate(program, sf)) ?? visit(sf)
 }
 
 const entrySurface = (sf: TsSourceFile, program: DataflowProgram): boolean => {
@@ -72,11 +75,11 @@ const entrySurface = (sf: TsSourceFile, program: DataflowProgram): boolean => {
   return visit(sf) === true
 }
 
-const exportedRoot = (rt: Runtime, state: RunState, comp: Component, server: boolean): RootEnvironment | undefined => {
+const exportedRoot = async (rt: Runtime, state: RunState, comp: Component, server: boolean): Promise<RootEnvironment | undefined> => {
   const { ts } = rt.program
   const name =
     (ts.isFunctionDeclaration(comp.node) || ts.isVariableDeclaration(comp.node)) && comp.node.name !== undefined && ts.isIdentifier(comp.node.name) ? comp.node.name : undefined
-  const raw = name === undefined ? state.env.get(moduleDefaultKey(comp.node.getSourceFile().fileName)) : readName(rt, state, rt.global, name)
+  const raw = name === undefined ? state.env.get(moduleDefaultKey(comp.node.getSourceFile().fileName)) : await readName(rt, state, rt.global, name)
   const fn =
     raw?.kind === "function"
       ? raw
@@ -109,20 +112,20 @@ export const runtimeFor = (program: DataflowProgram, component: Component, opts:
   },
 })
 
-export const symbolicArgs = (rt: Runtime, fn: FnValue, origin: string): readonly Value[] =>
-  fn.node.parameters.map((p, i) => typedInput(rt, p.name, `${origin}:${loc(fn.node)}:${i}`, `${origin}.${p.name.getText()}`, "input"))
+export const symbolicArgs = async (rt: Runtime, fn: FnValue, origin: string): Promise<readonly Value[]> =>
+  await mapAsync(fn.node.parameters, async (p, i) => await typedInput(rt, p.name, `${origin}:${loc(fn.node)}:${i}`, `${origin}.${p.name.getText()}`, "input"))
 
-export const exportedFunctions = (rt: Runtime, state: RunState): readonly FnValue[] => {
+export const exportedFunctions = async (rt: Runtime, state: RunState): Promise<readonly FnValue[]> => {
   const values = new Map<TsNode, FnValue>()
   const { ts, program } = rt.program
   for (const sf of program.getSourceFiles()) {
     if (!state.initializedModules.has(sf.fileName)) continue
-    for (const item of exportsOf(rt.program, sf)) {
+    for (const item of await exportsOf(rt.program, sf)) {
       const declaration = item.valueDeclaration ?? item.declarations?.[0]
       if (declaration === undefined) continue
       const raw =
         (ts.isVariableDeclaration(declaration) || ts.isFunctionDeclaration(declaration)) && declaration.name !== undefined && ts.isIdentifier(declaration.name)
-          ? readName(rt, state, rt.global, declaration.name)
+          ? await readName(rt, state, rt.global, declaration.name)
           : ts.isExportAssignment(declaration)
             ? state.env.get(moduleDefaultKey(sf.fileName))
             : undefined
@@ -136,31 +139,33 @@ export const exportedFunctions = (rt: Runtime, state: RunState): readonly FnValu
 export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
   const ts = await loadTypeScript()
   if (ts === undefined) return undefined
-  const program = getOrCreateDataflowProgram(ts, files)
+  const program = await getOrCreateDataflowProgram(ts, files)
   const roots: RootEnvironment[] = []
   const entryFiles = new WeakMap<Runtime, TsSourceFile>()
   const explicit: RootEnvironment[] = []
   const incomplete: SourceTree["incomplete"][number][] = []
-  const fallback = files.flatMap((file) => {
-    const sf = program.getSourceFile(file.path)
-    const found = sf === undefined ? undefined : seedCandidate(program, sf)
-    return found === undefined ? [] : [found]
-  })[0]
+  const fallback = (
+    await flatMapAsync(files, async (file) => {
+      const sf = program.getSourceFile(file.path)
+      const found = sf === undefined ? undefined : await seedCandidate(program, sf)
+      return found === undefined ? [] : [found]
+    })
+  )[0]
   for (const file of files) {
     if (opts.signal?.aborted === true) break
     const sf = program.getSourceFile(file.path)
     if (sf === undefined || isNonReact(program, sf)) continue
     rememberSourcePath(sf, file.path)
     if (!entrySurface(sf, program)) continue
-    const component = entryCandidate(sf, program) ?? fallback
+    const component = (await entryCandidate(sf, program)) ?? fallback
     if (component === undefined) continue
     const rt = runtimeFor(program, component, opts)
     const state = createState()
     state.events = []
     state.work = { remaining: opts.maxStateCells ?? 1_000_000, signal: opts.signal }
     try {
-      const projection = sliceModule(rt, sf, findComponents(program, sf), true)
-      for (const loaded of initializeModule(rt, state, sf, projection)) {
+      const projection = await sliceModule(rt, sf, await findComponents(program, sf), true)
+      for (const loaded of await initializeModule(rt, state, sf, projection)) {
         if (loaded.kind !== "done") {
           incomplete.push({ entry: sf, rt, state: loaded.state, reason: "Module setup did not complete." })
           continue
@@ -191,14 +196,14 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
             server,
           })
         }
-        for (const comp of exportedComponents(program, sf)) {
-          const root = exportedRoot(rt, fork(loaded.state), comp, opts.renderEnvironment === "server" || opts.renderEnvironment === "both")
+        for (const comp of await exportedComponents(program, sf)) {
+          const root = await exportedRoot(rt, fork(loaded.state), comp, opts.renderEnvironment === "server" || opts.renderEnvironment === "both")
           if (root !== undefined) {
             entryFiles.set(root.rt, sf)
             roots.push(root)
           }
         }
-        for (const wrapper of exportedRenderBindings(rt, loaded.state, sf))
+        for (const wrapper of await exportedRenderBindings(rt, loaded.state, sf))
           if (!roots.some((prior) => prior.wrapper?.wrapper === wrapper.wrapper?.wrapper)) {
             entryFiles.set(wrapper.rt, sf)
             roots.push({ ...wrapper, server: opts.renderEnvironment === "server" || opts.renderEnvironment === "both" })
@@ -220,7 +225,7 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
     let candidates
     root.state.work = { remaining: opts.maxStateCells ?? 1_000_000, signal: opts.signal }
     try {
-      candidates = buildPath(root)
+      candidates = await buildPath(root)
     } catch (err) {
       if (!(err instanceof ReactExplorationLimit)) throw err
       incomplete.push({ entry, phase: "tree", rt: root.rt, state: root.state, reason: err.message })
@@ -248,7 +253,7 @@ export const sourceTree = async (files: readonly ReactTreeSourceFile[], opts: Re
 
 const treeCache = new WeakMap<ReactTreeDeepOptions, WeakMap<readonly ReactTreeSourceFile[], Promise<SourceTree | undefined>>>()
 
-export const sharedSourceTree = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
+export const sharedSourceTree = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions): Promise<SourceTree | undefined> => {
   let byFiles = treeCache.get(opts)
   if (byFiles === undefined) {
     byFiles = new WeakMap()

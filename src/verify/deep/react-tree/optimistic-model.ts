@@ -50,21 +50,24 @@ interface Pair {
   readonly actions: readonly Value[]
 }
 
-const scalarPairs = (fiber: Fiber, call: Call, seed: RunState, current: Value, reducer: FnValue) => {
+const scalarPairs = async (fiber: Fiber, call: Call, seed: RunState, current: Value, reducer: FnValue) => {
   const { rt } = fiber
   const param = reducer.node.parameters[1]
   const issues = new Set<string>()
   const pairs: Pair[] = []
-  const orders = (initial: RunState, first: Value, second: Value) => {
+  const orders = async (initial: RunState, first: Value, second: Value) => {
     const input = fork(initial)
     input.events = []
-    return chain(invoke(rt, input, call.frame, call.node, reducer, [current, first]), (state, value) => invoke(rt, state, call.frame, call.node, reducer, [value, second]))
+    return await chain(
+      await invoke(rt, input, call.frame, call.node, reducer, [current, first]),
+      async (state, value) => await invoke(rt, state, call.frame, call.node, reducer, [value, second])
+    )
   }
-  const actions = parameterShapes(rt, seed, param, "first action")
+  const actions = await parameterShapes(rt, seed, param, "first action")
   if (!actions) issues.add("The declared action type is unresolved or exceeds the record domain.")
   let count = 0
   for (const a of actions ?? []) {
-    const next = parameterShapes(rt, a.state, param, "second action")
+    const next = await parameterShapes(rt, a.state, param, "second action")
     if (!next) issues.add("The second action could not be lowered.")
     // Explore distinct alternatives of a discriminated union before same-variant pairs.
     for (const b of [...(next ?? [])].reverse()) {
@@ -72,7 +75,7 @@ const scalarPairs = (fiber: Fiber, call: Call, seed: RunState, current: Value, r
         issues.add("The optimistic reducer exceeded the action-pair budget.")
         return { issues, pairs }
       }
-      for (const left of orders(b.state, a.value, b.value)) {
+      for (const left of await orders(b.state, a.value, b.value)) {
         const issue = replayIssue(b.state, left.state)
         if (issue || left.kind !== "done") {
           issues.add(issue ?? "The reducer did not return a state in the first order.")
@@ -84,7 +87,7 @@ const scalarPairs = (fiber: Fiber, call: Call, seed: RunState, current: Value, r
         input.choices = new Map(left.state.choices)
         input.nextId = left.state.nextId
         input.heap = new Map(left.state.heap)
-        for (const right of orders(input, b.value, a.value)) {
+        for (const right of await orders(input, b.value, a.value)) {
           const gap = replayIssue(input, right.state)
           if (gap || right.kind !== "done") {
             issues.add(gap ?? "The reducer did not return a state in the reverse order.")
@@ -129,19 +132,19 @@ const checkCall = async (fiber: Fiber, call: Call, reducer: FnValue, e: DeepEvid
   base.phase = "updater"
   const param = reducer.node.parameters[0]
   const checker = rt.program.checker
-  const type = param && checker.getTypeAtLocation(param.name)
-  const row = type && checker.isArrayType(type) ? type.getNumberIndexType() : undefined
+  const type = param && (await checker.getTypeAtLocation(param.name))
+  const row = type && (await checker.isArrayType(type)) ? await type.getNumberIndexType() : undefined
   const issues = new Set<string>()
   let pairs: Pair[]
   if (param && row) {
-    const projected = projectRows(rt, call, base, reducer, param, row)
+    const projected = await projectRows(rt, call, base, reducer, param, row)
     pairs = projected.pairs.map((r) => ({ ...r, actions: [r.action] }))
     for (const issue of projected.issues) issues.add(issue)
   } else if (knownArray(base, current) !== undefined || (current.kind === "atom" && current.type === "unknown")) {
     e.incomplete(OPT, call.node, name, "The optimistic state type does not determine the row or scalar domain.")
     return
   } else {
-    const result = scalarPairs(fiber, call, base, current, reducer)
+    const result = await scalarPairs(fiber, call, base, current, reducer)
     pairs = result.pairs
     for (const issue of result.issues) issues.add(issue)
   }

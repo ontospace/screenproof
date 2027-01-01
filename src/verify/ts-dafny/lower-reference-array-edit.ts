@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { allowUndefined, resolveTypeAlias } from "./lower-type-aliases"
@@ -21,28 +22,28 @@ const operation = (name: string): IrArrayEdit["operation"] | undefined => {
 }
 
 /** Preserve the result of a dense array edit when it occurs in an expression. */
-export const lowerReferenceArrayEdit = (
-  node: import("typescript").CallExpression,
+export const lowerReferenceArrayEdit = async (
+  node: import("../../lang/ts").CallExpression,
   ctx: ExprLowerCtx,
-  lower: (e: import("typescript").Expression, ctx: ExprLowerCtx) => IrExpr
-): IrExpr | undefined => {
+  lower: (e: import("../../lang/ts").Expression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr | undefined> => {
   const { ts } = ctx
   const access = node.expression
   if (!ts.isPropertyAccessExpression(access) || access.questionDotToken || node.questionDotToken) return undefined
   const method = operation(access.name.text)
   if (!method) return undefined
-  const receiver = lower(access.expression, ctx)
+  const receiver = await lower(access.expression, ctx)
   const type = resolveTypeAlias(inferExprType(receiver, ctx), ctx.typeDecls)
   if (type.kind !== "seq") return undefined
   if (method === "pop" || method === "shift") ctx.readArraySlot?.(type.elem)
   const spread: number[] = []
-  const args = node.arguments.map((arg, i) => {
+  const args = await mapAsync(node.arguments, async (arg, i) => {
     if (ts.isSpreadElement(arg)) {
       spread.push(i)
-      const value = lower(arg.expression, ctx)
+      const value = await lower(arg.expression, ctx)
       return lowerSingleSpread(lowerUtf16Iterator(value, ctx) ?? value, ctx)
     }
-    const value = lower(arg, { ...ctx, expectedType: method === "push" || method === "unshift" ? type.elem : undefined })
+    const value = await lower(arg, { ...ctx, expectedType: method === "push" || method === "unshift" ? type.elem : undefined })
     return method === "push" || method === "unshift" ? liftReferenceOption(value, type.elem, ctx) : value
   })
   const returnType = method === "reverse" ? type : method === "pop" || method === "shift" ? allowUndefined(type.elem, ctx.typeDecls) : PRIM_INT

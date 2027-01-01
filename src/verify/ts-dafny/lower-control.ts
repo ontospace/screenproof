@@ -1,4 +1,5 @@
 // Statement lowering helpers for loops, expression statements, and pure body-expression extraction.
+import { mapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsModule, type TsStatement } from "./../ast-utils"
 import { childrenOf } from "./ir-children"
 import { lowerJsCondition } from "./lower-js-condition"
@@ -21,26 +22,26 @@ import type { ContractDirective, IrExpr, IrStmt } from "./types"
 const UNSUPPORTED_MUTATION_METHODS = new Set(["sort", "splice", "fill", "copyWithin"])
 const ARRAY_EDIT_METHODS = new Set(["push", "pop", "shift", "unshift", "reverse"])
 
-export const extractLoopContracts = (
+export const extractLoopContracts = async (
   body: TsStatement,
   ts: TsModule,
   parsed: ParsedContracts,
   exprCtx: ExprLowerCtx,
   loopNode?: TsStatement
-): { readonly invs: IrExpr[]; readonly invariantClauses: ContractDirective[]; readonly decs: IrExpr[] } => {
+): Promise<{ readonly invs: IrExpr[]; readonly invariantClauses: ContractDirective[]; readonly decs: IrExpr[] }> => {
   const invs: IrExpr[] = []
   const invariantClauses: ContractDirective[] = []
   const decs: IrExpr[] = []
-  const consume = (dirs: readonly import("./types").ContractDirective[]): void => {
+  const consume = async (dirs: readonly import("./types").ContractDirective[]): Promise<void> => {
     for (const d of dirs) {
       if (parsed.readSet.has(d)) continue
       if (d.kind === "invariant") {
         parsed.markRead([d])
         invariantClauses.push(d)
-        invs.push(rewriteContractExpr(parseContractExpr(d.expr, exprCtx), exprCtx))
+        invs.push(await rewriteContractExpr(await parseContractExpr(d.expr, exprCtx), exprCtx))
       } else if (d.kind === "decreases") {
         parsed.markRead([d])
-        decs.push(rewriteContractExpr(parseContractExpr(d.expr, exprCtx), exprCtx))
+        decs.push(await rewriteContractExpr(await parseContractExpr(d.expr, exprCtx), exprCtx))
       }
     }
   }
@@ -51,13 +52,13 @@ export const extractLoopContracts = (
       source = source.parent
       attached.push(source)
     }
-    for (const statement of attached.reverse()) consume(parsed.forNodeLeading(statement))
+    for (const statement of attached.reverse()) await consume(parsed.forNodeLeading(statement))
   }
-  if (ts.isBlock(body)) consume(parsed.forBlockStart(body))
+  if (ts.isBlock(body)) await consume(parsed.forBlockStart(body))
   return { invs, invariantClauses, decs }
 }
 
-export const lowerIncrement = (expr: import("typescript").Expression, ts: TsModule, exprCtx: ExprLowerCtx): readonly IrStmt[] => {
+export const lowerIncrement = async (expr: import("../../lang/ts").Expression, ts: TsModule, exprCtx: ExprLowerCtx): Promise<readonly IrStmt[]> => {
   if ((ts.isPostfixUnaryExpression(expr) || ts.isPrefixUnaryExpression(expr)) && ts.isIdentifier(expr.operand)) {
     if (expr.operator !== ts.SyntaxKind.PlusPlusToken && expr.operator !== ts.SyntaxKind.MinusMinusToken) return []
     const name = exprCtx.localNameMap?.get(expr.operand.text) ?? expr.operand.text
@@ -74,10 +75,10 @@ export const lowerIncrement = (expr: import("typescript").Expression, ts: TsModu
     if (k === ts.SyntaxKind.EqualsToken) {
       const type = inferExprType({ kind: "var", name }, exprCtx)
       const expected = resolveTypeAlias(type, exprCtx.typeDecls)
-      const value = lowerTsExpr(expr.right, { ...exprCtx, expectedType: expected.kind === "option" ? expected.inner : type })
+      const value = await lowerTsExpr(expr.right, { ...exprCtx, expectedType: expected.kind === "option" ? expected.inner : type })
       return [{ kind: "assign", target: name, value }]
     }
-    const rhs = lowerTsExpr(expr.right, exprCtx)
+    const rhs = await lowerTsExpr(expr.right, exprCtx)
     const op =
       k === ts.SyntaxKind.PlusEqualsToken
         ? "+"
@@ -95,26 +96,26 @@ export const lowerIncrement = (expr: import("typescript").Expression, ts: TsModu
   return []
 }
 
-export const lowerExprStmt = (source: import("typescript").Expression, ts: TsModule, exprCtx: ExprLowerCtx): readonly IrStmt[] => {
+export const lowerExprStmt = async (source: import("../../lang/ts").Expression, ts: TsModule, exprCtx: ExprLowerCtx): Promise<readonly IrStmt[]> => {
   const expr = unwrapExpr(ts, source)
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.CommaToken) {
-    return [...lowerExprStmt(expr.left, ts, exprCtx), ...lowerExprStmt(expr.right, ts, exprCtx)]
+    return [...(await lowerExprStmt(expr.left, ts, exprCtx)), ...(await lowerExprStmt(expr.right, ts, exprCtx))]
   }
-  const inc = lowerIncrement(expr, ts, exprCtx)
+  const inc = await lowerIncrement(expr, ts, exprCtx)
   if (inc.length > 0) return inc
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     if (ts.isElementAccessExpression(expr.left)) {
-      const receiver = referenceReceiver(expr.left.expression, ts, exprCtx)
+      const receiver = await referenceReceiver(expr.left.expression, ts, exprCtx)
       if (receiver && (receiver.type.kind === "seq" || (receiver.type.kind === "map" && receiver.base.kind === "var"))) {
         const array = receiver.type.kind === "seq"
         const elem = receiver.type.kind === "seq" ? receiver.type.elem : receiver.type.value
-        const value = liftReferenceOption(lowerTsExpr(expr.right, { ...exprCtx, expectedType: elem }), elem, exprCtx)
+        const value = liftReferenceOption(await lowerTsExpr(expr.right, { ...exprCtx, expectedType: elem }), elem, exprCtx)
         if (array) exprCtx.referenceMutationSites?.add(expr.getStart())
         return [
           {
             kind: "assign",
             target: receiver.name,
-            index: lowerTsExpr(expr.left.argumentExpression, exprCtx),
+            index: await lowerTsExpr(expr.left.argumentExpression, exprCtx),
             value,
             ...(array ? { mutatesReference: "array-write" as const, referenceTarget: receiver.base } : {}),
           },
@@ -122,12 +123,12 @@ export const lowerExprStmt = (source: import("typescript").Expression, ts: TsMod
       }
     }
     if (ts.isPropertyAccessExpression(expr.left)) {
-      const receiver = referenceReceiver(expr.left.expression, ts, exprCtx)
+      const receiver = await referenceReceiver(expr.left.expression, ts, exprCtx)
       const property = expr.left.name.text
       const fieldType = receiver ? referenceFieldType(receiver.type, property, exprCtx) : undefined
       if (receiver && fieldType) {
         exprCtx.referenceMutationSites?.add(expr.getStart())
-        const value = liftReferenceOption(lowerTsExpr(expr.right, { ...exprCtx, expectedType: fieldType }), fieldType, exprCtx)
+        const value = liftReferenceOption(await lowerTsExpr(expr.right, { ...exprCtx, expectedType: fieldType }), fieldType, exprCtx)
         const record = instDecl(receiver.type, exprCtx.typeDecls)
         const flag = record?.kind === "record" ? ownFlag(record.fields, property) : undefined
         const updates = [{ name: property, value }, ...(flag ? [ownProperty(flag, owned)] : [])]
@@ -148,10 +149,10 @@ export const lowerExprStmt = (source: import("typescript").Expression, ts: TsMod
     const method = expr.expression.name.text
     const isArrayChange = ARRAY_EDIT_METHODS.has(method)
     if (isArrayChange && !expr.questionDotToken && !expr.expression.questionDotToken && !expr.arguments.some(ts.isSpreadElement)) {
-      const receiver = referenceReceiver(expr.expression.expression, ts, exprCtx)
+      const receiver = await referenceReceiver(expr.expression.expression, ts, exprCtx)
       if (receiver?.type.kind === "seq") {
         const { base, name, type } = receiver
-        const args = expr.arguments.map((arg) => liftReferenceOption(lowerTsExpr(arg, { ...exprCtx, expectedType: type.elem }), type.elem, exprCtx))
+        const args = await mapAsync(expr.arguments, async (arg) => liftReferenceOption(await lowerTsExpr(arg, { ...exprCtx, expectedType: type.elem }), type.elem, exprCtx))
         const items: IrExpr = { kind: "seq", elems: args }
         const call = (helper: string, ...params: IrExpr[]): IrExpr => {
           exprCtx.usePrelude(helper)
@@ -177,14 +178,14 @@ export const lowerExprStmt = (source: import("typescript").Expression, ts: TsMod
       }
     }
     if (isArrayChange) {
-      const value = lowerReferenceArrayEdit(expr, exprCtx, lowerTsExpr)
+      const value = await lowerReferenceArrayEdit(expr, exprCtx, lowerTsExpr)
       if (value) return [{ kind: "expr", expr: value }]
     }
-    const collectionEdit = lowerReferenceMapEdit(expr, exprCtx, lowerTsExpr) ?? lowerScalarSetEdit(expr, exprCtx, lowerTsExpr)
+    const collectionEdit = (await lowerReferenceMapEdit(expr, exprCtx, lowerTsExpr)) ?? (await lowerScalarSetEdit(expr, exprCtx, lowerTsExpr))
     if (collectionEdit) return [collectionEdit]
     if (ts.isIdentifier(expr.expression.expression)) {
       const target = exprCtx.localNameMap?.get(expr.expression.expression.text) ?? expr.expression.expression.text
-      const args = expr.arguments.map((a) => lowerTsExpr(a, exprCtx))
+      const args = await mapAsync(expr.arguments, async (a) => await lowerTsExpr(a, exprCtx))
       if (method === "set" && args.length === 2) {
         return [{ kind: "assign", target, index: args[0]!, value: args[1]! }]
       }
@@ -223,7 +224,7 @@ export const lowerExprStmt = (source: import("typescript").Expression, ts: TsMod
       return [{ kind: "expr", expr: { kind: "raw", code: `/* unsupported-mutation: ${method} */ __Unlowerable__` } }]
     }
   }
-  const value = lowerTsExpr(source, exprCtx)
+  const value = await lowerTsExpr(source, exprCtx)
   if (value.kind === "bool" || value.kind === "int" || value.kind === "real" || value.kind === "string" || value.kind === "null") return []
   const type = inferExprType(value, exprCtx)
   const temp = exprCtx.freshTemp?.("spDiscard")
@@ -231,17 +232,17 @@ export const lowerExprStmt = (source: import("typescript").Expression, ts: TsMod
   return [{ kind: "varDecl", name: exprCtx.allocLocal?.(temp) ?? temp, init: value, mutable: false }]
 }
 
-export type LowerStmtFn = (stmt: TsStatement, ts: TsModule, parsed: ParsedContracts, exprCtx: ExprLowerCtx, tempGen: () => string, env: TypeEnv) => readonly IrStmt[]
+export type LowerStmtFn = (stmt: TsStatement, ts: TsModule, parsed: ParsedContracts, exprCtx: ExprLowerCtx, tempGen: () => string, env: TypeEnv) => Promise<readonly IrStmt[]>
 
-export const lowerForStmt = (
-  stmt: import("typescript").ForStatement,
+export const lowerForStmt = async (
+  stmt: import("../../lang/ts").ForStatement,
   ts: TsModule,
   parsed: ParsedContracts,
   exprCtx: ExprLowerCtx,
   tempGen: () => string,
   env: TypeEnv,
   lowerStmt: LowerStmtFn
-): readonly IrStmt[] => {
+): Promise<readonly IrStmt[]> => {
   const initStmts: IrStmt[] = []
   let bodyCtx = exprCtx
   if (stmt.initializer !== undefined) {
@@ -252,8 +253,8 @@ export const lowerForStmt = (
       for (const d of stmt.initializer.declarations) {
         if (!ts.isIdentifier(d.name)) return [unsupportedStatement(stmt, exprCtx, "A destructured for initializer needs a binding model.")]
         const safe = exprCtx.allocLocal ? exprCtx.allocLocal(d.name.text) : dafnySafeName(d.name.text)
-        const declared = d.type && lowerTypeNode(ts, d.type, env, exprCtx.realMode)
-        const init = d.initializer && lowerTsExpr(d.initializer, { ...bodyCtx, expectedType: declared })
+        const declared = d.type && (await lowerTypeNode(ts, d.type, env, exprCtx.realMode))
+        const init = d.initializer && (await lowerTsExpr(d.initializer, { ...bodyCtx, expectedType: declared }))
         const type = declared ?? (init && inferExprType(init, bodyCtx))
         initStmts.push({
           kind: "varDecl",
@@ -267,26 +268,26 @@ export const lowerForStmt = (
         bodyCtx = { ...exprCtx, localNameMap: nextMap, irVarTypes }
       }
     } else {
-      initStmts.push(...lowerExprStmt(stmt.initializer, ts, exprCtx))
+      initStmts.push(...(await lowerExprStmt(stmt.initializer, ts, exprCtx)))
     }
   }
-  const { invs, invariantClauses, decs } = extractLoopContracts(stmt.statement, ts, parsed, bodyCtx, stmt)
-  const cond: IrExpr = stmt.condition !== undefined ? lowerJsCondition(lowerTsExpr(stmt.condition, bodyCtx), bodyCtx) : { kind: "bool", value: true }
-  const body = lowerStmt(stmt.statement, ts, parsed, bodyCtx, tempGen, env)
-  const step = stmt.incrementor !== undefined ? lowerExprStmt(stmt.incrementor, ts, bodyCtx) : []
+  const { invs, invariantClauses, decs } = await extractLoopContracts(stmt.statement, ts, parsed, bodyCtx, stmt)
+  const cond: IrExpr = stmt.condition !== undefined ? await lowerJsCondition(await lowerTsExpr(stmt.condition, bodyCtx), bodyCtx) : { kind: "bool", value: true }
+  const body = await lowerStmt(stmt.statement, ts, parsed, bodyCtx, tempGen, env)
+  const step = stmt.incrementor !== undefined ? await lowerExprStmt(stmt.incrementor, ts, bodyCtx) : []
   return [...initStmts, { kind: "while", cond, invariants: invs, invariantClauses, explicitDecreases: decs.length > 0, decreases: decs, body, step }]
 }
 
-export const lowerForOfStmt = (
-  stmt: import("typescript").ForOfStatement,
+export const lowerForOfStmt = async (
+  stmt: import("../../lang/ts").ForOfStatement,
   ts: TsModule,
   parsed: ParsedContracts,
   exprCtx: ExprLowerCtx,
   tempGen: (prefix?: string) => string,
   env: TypeEnv,
   lowerStmt: LowerStmtFn
-): readonly IrStmt[] => {
-  const source = lowerTsExpr(stmt.expression, exprCtx)
+): Promise<readonly IrStmt[]> => {
+  const source = await lowerTsExpr(stmt.expression, exprCtx)
   const stringIterator = lowerUtf16Iterator(source, exprCtx)
   const sourceType = resolveTypeAlias(inferExprType(source, exprCtx), exprCtx.typeDecls)
   if (stmt.awaitModifier || (stringIterator === undefined && sourceType.kind !== "seq")) {
@@ -316,11 +317,11 @@ export const lowerForOfStmt = (
   } else {
     return [unsupportedStatement(stmt, exprCtx, "A compound for...of target needs an iteration binding model.")]
   }
-  const { invs, invariantClauses, decs } = extractLoopContracts(stmt.statement, ts, parsed, bodyCtx, stmt)
+  const { invs, invariantClauses, decs } = await extractLoopContracts(stmt.statement, ts, parsed, bodyCtx, stmt)
   // A write can shorten the same array between iterations. The current
   // length belongs in the guard; the iterator's index need not be below it.
   const boundInv: IrExpr = { kind: "binop", op: "<=", left: { kind: "int", value: 0 }, right: { kind: "var", name: idxName } }
-  const body: IrStmt[] = [binding, ...lowerStmt(stmt.statement, ts, parsed, bodyCtx, tempGen, env)]
+  const body: IrStmt[] = [binding, ...(await lowerStmt(stmt.statement, ts, parsed, bodyCtx, tempGen, env))]
   const step: IrStmt[] = [{ kind: "assign", target: idxName, value: { kind: "binop", op: "+", left: { kind: "var", name: idxName }, right: { kind: "int", value: 1 } } }]
   return [
     { kind: "varDecl", name: sourceName, type: { kind: "seq", elem: itemType }, init: stringIterator ?? source, mutable: false },
@@ -371,18 +372,18 @@ const mayCallSource = (expr: IrExpr, ctx: ExprLowerCtx): boolean =>
   (expr.kind === "call" && (expr.arrayEdit !== undefined || ctx.fnReturnTypes?.has(expr.name) === true)) || childrenOf(expr).some((child) => mayCallSource(child, ctx))
 
 /** The first iteration skips the test. Later iterations evaluate it at the loop head. */
-export const lowerDoStmt = (
-  stmt: import("typescript").DoStatement,
+export const lowerDoStmt = async (
+  stmt: import("../../lang/ts").DoStatement,
   ts: TsModule,
   parsed: ParsedContracts,
   exprCtx: ExprLowerCtx,
   tempGen: (prefix?: string) => string,
   env: TypeEnv,
   lowerStmt: LowerStmtFn
-): readonly IrStmt[] => {
-  const { invs, invariantClauses, decs } = extractLoopContracts(stmt.statement, ts, parsed, exprCtx, stmt)
-  const body = lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env)
-  const cond = lowerJsCondition(lowerTsExpr(stmt.expression, exprCtx), exprCtx)
+): Promise<readonly IrStmt[]> => {
+  const { invs, invariantClauses, decs } = await extractLoopContracts(stmt.statement, ts, parsed, exprCtx, stmt)
+  const body = await lowerStmt(stmt.statement, ts, parsed, exprCtx, tempGen, env)
+  const cond = await lowerJsCondition(await lowerTsExpr(stmt.expression, exprCtx), exprCtx)
   const flag = tempGen("sp_do")
   const flagVar: IrExpr = { kind: "var", name: flag }
   const mutated = new Set<string>()

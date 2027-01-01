@@ -1,5 +1,5 @@
 import { performance } from "node:perf_hooks"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { locationOf, siteOf } from "./model"
 import { Future, ScriptThrow, undef, type Completion, type Realm, type Run, type Value } from "./values"
 
@@ -161,7 +161,7 @@ export class Scheduler {
     job.generator = runJob(job.run)
   }
 
-  private slice(agent: Agent, job: Job): void {
+  private async slice(agent: Agent, job: Job): Promise<void> {
     this.currentAgent = agent
     this.currentJob = job
     const generator = job.generator!
@@ -169,14 +169,14 @@ export class Scheduler {
       const settled = job.settled
       delete job.blocked
       delete job.settled
-      const next = settled?.ok === false ? generator.throw(settled.error) : generator.next(settled?.value ?? undef)
+      const next = settled?.ok === false ? await generator.throw(settled.error) : await generator.next(settled?.value ?? undef)
       if (next.done) {
         delete agent.current
         this.finishTurn(agent)
       } else if (next.value.kind === "wait") {
         const wait = next.value.future
         this.observe(wait, (completion) => {
-          const resume: JobStart = function* () {
+          const resume: JobStart = async function* () {
             yield* continueRun(generator, completion)
           }
           this.microtask(job.realm, "Resume async job", resume)
@@ -223,7 +223,7 @@ export class Scheduler {
     return options
   }
 
-  drain(): void {
+  async drain(): Promise<void> {
     for (let index = 0; index < 180; index += 1) {
       this.tick()
       const pending = this.candidates()
@@ -236,22 +236,22 @@ export class Scheduler {
         this.note(job.label)
         this.currentAgent = undefined
       }
-      this.slice(agent, job)
+      await this.slice(agent, job)
     }
     throw new Bound("Browser scheduling reached the 180-step bound.")
   }
 }
 
-const runJob = function* (start: JobStart): Run<void> {
+const runJob = async function* (start: JobStart): Run<void> {
   const result = start()
   if (result !== undefined) yield* result
 }
 
-export const continueRun = function* <T>(run: Run<T>, completion: Completion): Run<T> {
+export const continueRun = async function* <T>(run: Run<T>, completion: Completion): Run<T> {
   let response = completion
   let result: IteratorResult<import("./values").Effect, T>
   while (true) {
-    result = response.ok ? run.next(response.value) : run.throw(response.error)
+    result = response.ok ? await run.next(response.value) : await run.throw(response.error)
     if (result.done) break
     try {
       response = { ok: true, value: yield result.value }

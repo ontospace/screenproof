@@ -15,8 +15,8 @@ import { mapOperands } from "./reference-call-ir"
 import { observeOption } from "./source-evaluation"
 import type { IrExpr, IrStmt, IrType } from "./types"
 
-type Call = import("typescript").CallExpression
-type Parameter = import("typescript").ParameterDeclaration
+type Call = import("../../lang/ts").CallExpression
+type Parameter = import("../../lang/ts").ParameterDeclaration
 export interface Observation {
   readonly callback: string
   readonly call: Call
@@ -24,7 +24,7 @@ export interface Observation {
   bound?: true
 }
 
-const terminalCall = (ts: TsModule, expr: import("typescript").Expression): Call | undefined => {
+const terminalCall = (ts: TsModule, expr: import("../../lang/ts").Expression): Call | undefined => {
   if (ts.isParenthesizedExpression(expr)) return terminalCall(ts, expr.expression)
   if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) return terminalCall(ts, expr.operand)
   if (ts.isCallExpression(expr) && !expr.questionDotToken && ts.isIdentifier(expr.expression) && expr.arguments.length === 1 && !expr.typeArguments) return expr
@@ -39,7 +39,7 @@ export const observationSite = (ts: TsModule, fn: FnNode): Observation | undefin
         p.dotDotDotToken ||
         p.initializer ||
         p.questionToken ||
-        (!ts.isIdentifier(p.name) && (!ts.isObjectBindingPattern(p.name) || p.name.elements.some((e) => e.initializer || e.dotDotDotToken || !ts.isIdentifier(e.name))))
+        (!ts.isIdentifier(p.name) && (!ts.isObjectBindingPattern(p.name) || p.name.elements.some((e) => e.initializer || e.dotDotDotToken || !ts.isIdentifier(e.name!))))
     )
   )
     return
@@ -91,7 +91,7 @@ export const observationSite = (ts: TsModule, fn: FnNode): Observation | undefin
   return { callback, call, captured }
 }
 
-export const observationParam = (ts: TsModule, p: Parameter, t: IrType, site: Observation | undefined, env: TypeEnv): IrType => {
+export const observationParam = async (ts: TsModule, p: Parameter, t: IrType, site: Observation | undefined, env: TypeEnv): Promise<IrType> => {
   if (!site) return t
   const isPredicate = (type: IrType) => type.kind === "unknown" && type.observation === "text-boolean"
   if (ts.isIdentifier(p.name) && p.name.text === site.callback && isPredicate(t)) {
@@ -99,10 +99,10 @@ export const observationParam = (ts: TsModule, p: Parameter, t: IrType, site: Ob
     return PRIM_BOOL
   }
   if (!ts.isObjectBindingPattern(p.name)) return t
-  const selected = p.name.elements.find((e) => ts.isIdentifier(e.name) && e.name.text === site.callback)
+  const selected = p.name.elements.find((e) => ts.isIdentifier(e.name!) && e.name!.text === site.callback)
   if (!selected || (selected.propertyName && !ts.isIdentifier(selected.propertyName))) return t
   const field = selected.propertyName?.text ?? site.callback
-  const d = recordDecl(t, env)
+  const d = await recordDecl(t, env)
   if (!d?.fields.some((f) => f.name === field && isPredicate(f.type))) return t
   site.bound = true
   return internRecord(
@@ -133,7 +133,7 @@ const findInvocation = (value: IrExpr): IrExpr | undefined => {
 
 /** Resolve the observation using the actual lowered early returns. The
  * precondition is a VC at every use, including uses inside implications. */
-export const bindObservation = (ctx: ExprLowerCtx, body: readonly IrStmt[], rewrite: (expr: IrExpr) => IrExpr): ((expr: IrExpr) => IrExpr) => {
+export const bindObservation = (ctx: ExprLowerCtx, body: readonly IrStmt[], rewrite: (expr: IrExpr) => IrExpr | Promise<IrExpr>): ((expr: IrExpr) => IrExpr | Promise<IrExpr>) => {
   const site = ctx.observation
   if (!site?.bound) return rewrite
   const reject = (reason: string) => {
@@ -161,15 +161,15 @@ export const bindObservation = (ctx: ExprLowerCtx, body: readonly IrStmt[], rewr
   }
   const key = snapshot(call.args[1])
   const reply = snapshot(call.args[0]!)
-  const visit = (e: IrExpr): IrExpr => {
+  const visit = async (e: IrExpr): Promise<IrExpr> => {
     if (e.kind === "call" && e.name === "observed" && e.args.length === 2) {
       const [fn, arg] = e.args
-      if (fn?.kind !== "var" || valueOf(fn.name) !== callback || !arg || ctx.resolveContractValue?.("observed")) return bad
-      return applied(ctx, "SpObservedAnswer", reply, reached, key, option(rewrite(arg), ctx))
+      if (fn?.kind !== "var" || valueOf(fn.name) !== callback || !arg || (await ctx.resolveContractValue?.("observed"))) return bad
+      return applied(ctx, "SpObservedAnswer", reply, reached, key, option(await rewrite(arg), ctx))
     }
     if (e.kind === "var" && valueOf(e.name) === callback) return bad
     if (e.kind === "quant" || e.kind === "let") return bad
-    return mapOperands(e, visit)
+    return await mapOperands(e, visit)
   }
-  return (expr) => rewrite(visit(expr))
+  return async (expr) => await rewrite(await visit(expr))
 }

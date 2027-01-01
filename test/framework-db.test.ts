@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildDbBatchModule, buildToctouSmt2, verifyDbObligationsWithBayleaf } from "../src/frameworks/db/compose"
 import { DB_RULE_IDS, extractDbObligationsFromCodeFile, type ToctouFacts } from "../src/frameworks/db/extract"
 import { runZ3Smt2 } from "../src/verify/smt"
@@ -40,9 +40,9 @@ describe("Database & Workflows framework plugin", () => {
     expect(vacuity.assertionCount).toBeGreaterThanOrEqual(15)
   })
 
-  test("cue returns false quickly on non-DB projects and true for pg/prisma/ioredis/stripe", () => {
+  test("cue returns false quickly on non-DB projects and true for pg/prisma/ioredis/stripe", async () => {
     const start = performance.now()
-    const noCue = dbFrameworkPlugin.cue({
+    const noCue = await dbFrameworkPlugin.cue({
       codeFiles: [{ path: "src/App.tsx", code: 'import { useState } from "react"\nexport const App = () => null' }],
       tsxFiles: [],
       allProjectPaths: ["src/App.tsx"],
@@ -52,7 +52,7 @@ describe("Database & Workflows framework plugin", () => {
 
     for (const pkg of ["drizzle-orm", "@prisma/client", "prisma", "pg", "mysql2", "ioredis", "stripe", "bullmq"]) {
       expect(
-        dbFrameworkPlugin.cue({
+        await dbFrameworkPlugin.cue({
           codeFiles: [{ path: "src/db.ts", code: `import type { X } from "${pkg}"` }],
           tsxFiles: [],
           allProjectPaths: ["src/db.ts"],
@@ -70,12 +70,12 @@ describe("Database & Workflows framework plugin", () => {
       "  catch (err) { console.error(err); throw err }",
       "}",
     ].join("\n")
-    const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-tx.ts", bad).filter((o) => o.ruleId === "db/transaction-leak")
+    const badObs = (await extractDbObligationsFromCodeFile(ts, undefined, "bad-tx.ts", bad)).filter((o) => o.ruleId === "db/transaction-leak")
     const failures = await verifyDbObligationsWithBayleaf(badObs)
     expect(failures.findings).toHaveLength(2)
     expect(failures.findings.map((x) => x.counterexample)).toEqual(expect.arrayContaining([expect.stringContaining("reject at"), expect.stringMatching(/drop at .*query at/)]))
     const afterCommit = bad.replace("client.release(); await alias.query", "await alias.query").replace("console.error(err)", 'await client.query("ROLLBACK")')
-    const continued = await verifyDbObligationsWithBayleaf(extractDbObligationsFromCodeFile(ts, undefined, "continued.ts", afterCommit))
+    const continued = await verifyDbObligationsWithBayleaf(await extractDbObligationsFromCodeFile(ts, undefined, "continued.ts", afterCommit))
     expect(continued.findings).toEqual([])
     expect(continued.proved).toHaveLength(1)
 
@@ -89,13 +89,13 @@ describe("Database & Workflows framework plugin", () => {
       "}",
       'async function transferCallback(pool: Pool) { const db = drizzle(pool); await db.transaction(async (tx) => { await tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1") }) }',
     ].join("\n")
-    const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-tx.ts", good).filter((o) => o.ruleId === "db/transaction-leak")
+    const goodObs = (await extractDbObligationsFromCodeFile(ts, undefined, "good-tx.ts", good)).filter((o) => o.ruleId === "db/transaction-leak")
     const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
     expect(safeBatch.findings).toEqual([])
     expect(safeBatch.proved).toHaveLength(1)
   })
 
-  test("emitTxTry models sequential throw points without forcing txOpen before tx-open", () => {
+  test("emitTxTry models sequential throw points without forcing txOpen before tx-open", async () => {
     const code = [
       'import type { Pool } from "pg"',
       "export async function tryAroundBeginAndCommit(pool: Pool) {",
@@ -109,7 +109,7 @@ describe("Database & Workflows framework plugin", () => {
       "  }",
       "}",
     ].join("\n")
-    const obs = extractDbObligationsFromCodeFile(ts, undefined, "try-begin.ts", code).filter((o) => o.ruleId === "db/transaction-leak")
+    const obs = (await extractDbObligationsFromCodeFile(ts, undefined, "try-begin.ts", code)).filter((o) => o.ruleId === "db/transaction-leak")
     expect(obs.length).toBeGreaterThanOrEqual(1)
     const dfy = buildDbBatchModule("TrySeqCheck", obs)
     expect(dfy).toContain("StepPool(pool, BeginTx(0))")
@@ -126,7 +126,7 @@ describe("Database & Workflows framework plugin", () => {
       "  await prisma.account.update({ where: { id }, data: { balance: { decrement: amount } } })",
       "}",
     ].join("\n")
-    const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-spend.ts", bad).filter((o) => o.ruleId === "db/toctou-double-spend")
+    const badObs = (await extractDbObligationsFromCodeFile(ts, undefined, "bad-spend.ts", bad)).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(badObs[0]?.toctouFacts).toBeDefined()
     expect(badObs[0]).not.toHaveProperty("safe")
 
@@ -140,7 +140,7 @@ describe("Database & Workflows framework plugin", () => {
       "  })",
       "}",
     ].join("\n")
-    const bareTxObs = extractDbObligationsFromCodeFile(ts, undefined, "bare-tx-spend.ts", bareTx).filter((o) => o.ruleId === "db/toctou-double-spend")
+    const bareTxObs = (await extractDbObligationsFromCodeFile(ts, undefined, "bare-tx-spend.ts", bareTx)).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(bareTxObs.length).toBe(1)
     expect(bareTxObs[0]?.guardMode).toBe("Unguarded")
     expect(bareTxObs[0]?.guardMode).toBe("Unguarded")
@@ -155,7 +155,7 @@ describe("Database & Workflows framework plugin", () => {
       '  }, { isolationLevel: "Serializable" })',
       "}",
     ].join("\n")
-    const serObs = extractDbObligationsFromCodeFile(ts, undefined, "ser-tx-spend.ts", serializableTx).filter((o) => o.ruleId === "db/toctou-double-spend")
+    const serObs = (await extractDbObligationsFromCodeFile(ts, undefined, "ser-tx-spend.ts", serializableTx)).filter((o) => o.ruleId === "db/toctou-double-spend")
     expect(serObs.length).toBe(1)
     expect(serObs[0]?.guardMode).toBe("SerializableTx")
 
@@ -189,7 +189,7 @@ describe("Database & Workflows framework plugin", () => {
       '  await pool.query("UPDATE wallets SET balance = balance - $1 WHERE id = $2 AND balance >= $1", [amount, id])',
       "}",
     ].join("\n")
-    const atomicObs = extractDbObligationsFromCodeFile(ts, undefined, "good-atomic.ts", goodAtomic).filter((o) => o.ruleId === "db/toctou-double-spend")
+    const atomicObs = (await extractDbObligationsFromCodeFile(ts, undefined, "good-atomic.ts", goodAtomic)).filter((o) => o.ruleId === "db/toctou-double-spend")
     const atomicProof = await verifyDbObligationsWithBayleaf(atomicObs)
     expect(atomicProof.findings).toEqual([])
     expect(atomicProof.proved).toHaveLength(1)
@@ -255,13 +255,13 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
   await prisma.user.update({ where: { id }, data: { verified: false } })
 }`
 
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "non-toctou.ts", nonToctou).filter((o) => o.ruleId === "db/toctou-double-spend")).toEqual([])
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "comment-spoof.ts", commentSpoof)[0]?.guardMode).toBe("Unguarded")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "read-committed.ts", readCommitted)[0]?.guardMode).toBe("Unguarded")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "const-opts.ts", constOptsSafe)[0]?.guardMode).toBe("SerializableTx")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "sql-comment.ts", sqlCommentSpoof)[0]?.guardMode).toBe("Unguarded")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "points.ts", pointsBug)[0]?.subject).toBe("points")
-    expect(extractDbObligationsFromCodeFile(ts, undefined, "helper.ts", helperBug)[0]?.guardMode).toBe("Unguarded")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "non-toctou.ts", nonToctou)).filter((o) => o.ruleId === "db/toctou-double-spend")).toEqual([])
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "comment-spoof.ts", commentSpoof))[0]?.guardMode).toBe("Unguarded")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "read-committed.ts", readCommitted))[0]?.guardMode).toBe("Unguarded")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "const-opts.ts", constOptsSafe))[0]?.guardMode).toBe("SerializableTx")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "sql-comment.ts", sqlCommentSpoof))[0]?.guardMode).toBe("Unguarded")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "points.ts", pointsBug))[0]?.subject).toBe("points")
+    expect((await extractDbObligationsFromCodeFile(ts, undefined, "helper.ts", helperBug))[0]?.guardMode).toBe("Unguarded")
 
     const out = await dbFrameworkPlugin.verify({
       codeFiles: [
@@ -290,7 +290,7 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
       "  await prisma.order.create({ data: { externalId: event.id } })",
       "}",
     ].join("\n")
-    const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-hook.ts", bad).filter((o) => o.ruleId === "db/webhook-non-idempotent")
+    const badObs = (await extractDbObligationsFromCodeFile(ts, undefined, "bad-hook.ts", bad)).filter((o) => o.ruleId === "db/webhook-non-idempotent")
     const badBatch = await verifyDbObligationsWithBayleaf(badObs)
     expect(badBatch.findings).toEqual([expect.objectContaining({ severity: "error", level: "smt-proved" })])
 
@@ -310,7 +310,7 @@ export async function unrelatedField(prisma: PrismaClient, id: string) {
       '  await pool.query("UPDATE orders SET paid = true WHERE id = $1", [job.id])',
       "}",
     ].join("\n")
-    const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-hook.ts", good).filter((o) => o.ruleId === "db/webhook-non-idempotent")
+    const goodObs = (await extractDbObligationsFromCodeFile(ts, undefined, "good-hook.ts", good)).filter((o) => o.ruleId === "db/webhook-non-idempotent")
     const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
     expect(safeBatch.findings).toEqual([])
     expect(safeBatch.proved).toHaveLength(2)
@@ -357,7 +357,7 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
       '  await redis.del("job:lock")',
       "}",
     ].join("\n")
-    const badObs = extractDbObligationsFromCodeFile(ts, undefined, "bad-lock.ts", bad).filter((o) => o.ruleId === "db/lock-unreleased")
+    const badObs = (await extractDbObligationsFromCodeFile(ts, undefined, "bad-lock.ts", bad)).filter((o) => o.ruleId === "db/lock-unreleased")
     const badBatch = await verifyDbObligationsWithBayleaf(badObs)
     expect(badBatch.findings).toEqual([expect.objectContaining({ severity: "error", level: "smt-proved" })])
 
@@ -372,7 +372,7 @@ export async function hookEqNull(stripe: Stripe, prisma: { processedEvent: { fin
       "  }",
       "}",
     ].join("\n")
-    const goodObs = extractDbObligationsFromCodeFile(ts, undefined, "good-lock.ts", good).filter((o) => o.ruleId === "db/lock-unreleased")
+    const goodObs = (await extractDbObligationsFromCodeFile(ts, undefined, "good-lock.ts", good)).filter((o) => o.ruleId === "db/lock-unreleased")
     const safeBatch = await verifyDbObligationsWithBayleaf(goodObs)
     expect(safeBatch.findings).toEqual([])
     expect(safeBatch.proved).toHaveLength(1)
@@ -540,7 +540,7 @@ export async function handleWebhookTryFinally(pool: Pool, event: { id: string })
     await pool.query("UPDATE accounts SET balance = balance + 100")
   }
 }`
-    const hookObs = extractDbObligationsFromCodeFile(ts, undefined, "r4-hooks.ts", webhookCode).filter((o) => o.ruleId === "db/webhook-non-idempotent")
+    const hookObs = (await extractDbObligationsFromCodeFile(ts, undefined, "r4-hooks.ts", webhookCode)).filter((o) => o.ruleId === "db/webhook-non-idempotent")
     const finallyModel = hookObs.find((o) => o.subject === "handleWebhookTryFinally")?.webhookModel
     expect(finallyModel?.paths.some((path) => path.events.some((event) => event.operation === "effect"))).toBe(true)
 

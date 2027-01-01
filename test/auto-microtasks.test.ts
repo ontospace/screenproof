@@ -23,7 +23,7 @@ const check = async (predictions: readonly (readonly [zero: boolean, body: strin
 }
 
 describe("FIFO promise reactions, adoption and await", () => {
-  test("uses queue order at each suspension, including work enqueued by a handler", () =>
+  test("uses queue order at each suspension, including work enqueued by a handler", async () =>
     check([
       [true, "let n=1; Promise.resolve().then(()=>{n=0});await 1;return 1/n"],
       [false, "let n=1; Promise.resolve().then(()=>{}).then(()=>{n=0});await 1;return 1/n"],
@@ -33,7 +33,7 @@ describe("FIFO promise reactions, adoption and await", () => {
       [false, "let n=1;Promise.resolve(0).then(x=>{n=x}).then(()=>{n=2});await Promise.resolve(0).then(()=>1);return 1/n"],
       [true, "let n=1;const p=Promise.resolve(0).then(v=>Promise.resolve(v));await p.then(x=>{n=x});return 1/n"],
     ]))
-  test("propagates throws, rejection handlers, finally, and promise identity", () =>
+  test("propagates throws, rejection handlers, finally, and promise identity", async () =>
     check([
       [true, "const v=await Promise.resolve(0).then(x=>x);return 1/v"],
       [false, "const v=await Promise.reject(0).catch(x=>x+2).finally(()=>0);return 1/v"],
@@ -44,7 +44,7 @@ describe("FIFO promise reactions, adoption and await", () => {
       [false, "const p=Promise.resolve(2);return 1/(p===Promise.resolve(2)?0:1)"],
       [true, "async function init(){return 0}const p=init();const v=await p;return 1/v"],
     ]))
-  test("settles finite promise groups in event order and reads results in input order", () =>
+  test("settles finite promise groups in event order and reads results in input order", async () =>
     check([
       [true, "const xs=await Promise.all([Promise.resolve(2).then(()=>0),1]);return 1/xs[0]"],
       [false, "const v=await Promise.race([Promise.resolve().then(()=>0),2]);return 1/v"],
@@ -52,7 +52,7 @@ describe("FIFO promise reactions, adoption and await", () => {
       [false, "const xs=await Promise.allSettled([Promise.reject(2),Promise.resolve(0)]);return 1/xs[0].reason"],
       [true, "let n=2;try{await Promise.all([1,Promise.reject(0)])}catch(e){n=e}return 1/n"],
     ]))
-  test("runs thenable assimilation and executor bodies with first-call-wins resolution", () =>
+  test("runs thenable assimilation and executor bodies with first-call-wins resolution", async () =>
     check([
       [true, "const p=new Promise((resolve,reject)=>{resolve(0);reject(2);throw 3});const n=await p;return 1/n"],
       [false, "const p=new Promise((r,j)=>{r(Promise.resolve(2));j(0)});const n=await p.catch(()=>0);return 1/n"],

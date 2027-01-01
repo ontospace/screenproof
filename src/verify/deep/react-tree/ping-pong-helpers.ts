@@ -156,7 +156,7 @@ const PRIMITIVE_STATIC_METHODS: Readonly<Record<string, ReadonlySet<string>>> = 
   i18n: new Set(["t"]),
 }
 
-const isPrimitiveReturnType = (ts: TsMod, typeNode: import("typescript").TypeNode | undefined): boolean => {
+const isPrimitiveReturnType = (ts: TsMod, typeNode: import("../../../lang/ts").TypeNode | undefined): boolean => {
   if (!typeNode) return false
   const k = typeNode.kind
   return (
@@ -172,7 +172,7 @@ const isPrimitiveReturnType = (ts: TsMod, typeNode: import("typescript").TypeNod
 }
 
 /** Check whether a call expression is provably primitive-valued or reference-preserving. */
-export const isNonFreshCall = (ts: TsMod, e: import("typescript").CallExpression, stores?: ReadonlySet<string>): boolean => {
+export const isNonFreshCall = (ts: TsMod, e: import("../../../lang/ts").CallExpression, stores?: ReadonlySet<string>): boolean => {
   if (ts.isIdentifier(e.expression)) {
     const name = e.expression.text
     if (PRIMITIVE_GLOBAL_FNS.has(name) || NON_FRESH_HOOKS.has(name)) return true
@@ -231,7 +231,7 @@ export const isFresh = (
   return false
 }
 
-const collectReturnExprs = (ts: TsMod, body: import("typescript").ConciseBody): TsExpr[] => {
+const collectReturnExprs = (ts: TsMod, body: import("../../../lang/ts").ConciseBody): TsExpr[] => {
   if (!ts.isBlock(body)) return [body]
   const out: TsExpr[] = []
   const visit = (n: TsNode): void => {
@@ -245,7 +245,7 @@ const collectReturnExprs = (ts: TsMod, body: import("typescript").ConciseBody): 
 
 export const isFreshInBody = (
   ts: TsMod,
-  body: import("typescript").ConciseBody,
+  body: import("../../../lang/ts").ConciseBody,
   freshHelpers: ReadonlySet<string>,
   identityHelpers?: ReadonlyMap<string, number>,
   nonFreshCalls?: ReadonlySet<string>
@@ -271,9 +271,14 @@ export const isFreshInBody = (
   return false
 }
 
-type FnEntry = { readonly name: string; readonly params: readonly string[]; readonly body: import("typescript").ConciseBody; readonly returnType?: import("typescript").TypeNode }
+type FnEntry = {
+  readonly name: string
+  readonly params: readonly string[]
+  readonly body: import("../../../lang/ts").ConciseBody
+  readonly returnType?: import("../../../lang/ts").TypeNode
+}
 
-const paramNames = (ts: TsMod, params: readonly import("typescript").ParameterDeclaration[]): string[] =>
+const paramNames = (ts: TsMod, params: readonly import("../../../lang/ts").ParameterDeclaration[]): string[] =>
   params.map((p) => (!p.dotDotDotToken && !p.initializer && ts.isIdentifier(p.name) ? p.name.text : ""))
 
 const collectFnEntries = (ts: TsMod, root: TsNode, shallowOnly: boolean): FnEntry[] => {
@@ -436,7 +441,7 @@ export const isStoreCall = (ts: TsMod, n: TsNode): boolean =>
 /** Return true when a nested function inside useEffect is an event/cleanup/named handler rather than an inline sync step. */
 export const isEffectHandlerFn = (
   ts: TsMod,
-  n: import("typescript").ArrowFunction | import("typescript").FunctionExpression | import("typescript").FunctionDeclaration
+  n: import("../../../lang/ts").ArrowFunction | import("../../../lang/ts").FunctionExpression | import("../../../lang/ts").FunctionDeclaration
 ): boolean => {
   const p = n.parent
   if (p === undefined) return false

@@ -1,14 +1,15 @@
+import { everyAsync, mapAsync } from "../../../lang/ts/async"
 import { readSmtModel, smtFloat64Bits, smtScalarText, smtString } from "../../smt-output"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
 import type { DataflowProgram } from "../../ts-dataflow"
 
 export type FinancialFunction =
-  | import("typescript").FunctionDeclaration
-  | import("typescript").ArrowFunction
-  | import("typescript").FunctionExpression
-  | import("typescript").MethodDeclaration
-type Symbol = import("typescript").Symbol
-type Type = import("typescript").Type
+  | import("../../../lang/ts").FunctionDeclaration
+  | import("../../../lang/ts").ArrowFunction
+  | import("../../../lang/ts").FunctionExpression
+  | import("../../../lang/ts").MethodDeclaration
+type Symbol = import("../../../lang/ts").Symbol
+type Type = import("../../../lang/ts").Type
 type Sort = "number" | "bigint" | "string" | "boolean"
 interface Scalar {
   readonly sort: Sort
@@ -104,9 +105,9 @@ const NUMBER_DECLS = [
        (ite (and (fp.isZero r) (fp.isNegative n)) (_ -zero 11 53) r))))`,
 ]
 
-export const knownGlobal = (prog: DataflowProgram, n: import("typescript").Identifier, name: string): boolean => {
+export const knownGlobal = async (prog: DataflowProgram, n: import("../../../lang/ts").Identifier, name: string): Promise<boolean> => {
   if (n.text !== name) return false
-  return !(prog.symbolOf(n)?.declarations ?? []).some((d) => d.getSourceFile() === n.getSourceFile())
+  return !((await prog.symbolOf(n))?.declarations ?? []).some((d) => d.getSourceFile() === n.getSourceFile())
 }
 
 export const createFinancialModel = (prog: DataflowProgram) => {
@@ -135,7 +136,7 @@ export const createFinancialModel = (prog: DataflowProgram) => {
     }
     return decoded.join(", ") || undefined
   }
-  const input = (key: string, label: string, type: Type, depth = 0): Value | undefined => {
+  const input = async (key: string, label: string, type: Type, depth = 0): Promise<Value | undefined> => {
     if (depth > 3) return undefined
     const mask = type.flags
     const sort: Sort | undefined =
@@ -153,70 +154,71 @@ export const createFinancialModel = (prog: DataflowProgram) => {
       inputs.set(id, { sort, label })
       return scalar(sort, sort === "number" ? `((_ to_fp 11 53) ${id})` : id)
     }
-    if (!(mask & ts.TypeFlags.Object) || checker.getIndexInfosOfType(type).length > 0 || type.getCallSignatures().length > 0) return undefined
+    if (!(mask & ts.TypeFlags.Object) || (await checker.getIndexInfosOfType(type)).length > 0 || (await type.getCallSignatures()).length > 0) return undefined
     const fields = new Map<string, Value>()
-    for (const [i, field] of checker.getPropertiesOfType(type).entries()) {
+    for (const [i, field] of (await checker.getPropertiesOfType(type)).entries()) {
       const decl = field.valueDeclaration ?? field.declarations?.[0]
       if (!decl || !ts.isPropertySignature(decl) || (field.flags & ts.SymbolFlags.Optional) !== 0) return undefined
-      const fieldValue = input(`${key}_${i}`, `${label}.${field.name}`, checker.getTypeOfSymbolAtLocation(field, decl), depth + 1)
+      const fieldValue = await input(`${key}_${i}`, `${label}.${field.name}`, await checker.getTypeOfSymbolAtLocation(field, decl), depth + 1)
       if (!fieldValue) return undefined
       fields.set(field.name, fieldValue)
     }
     return fields.size > 0 ? { sort: "record", fields, identity: key } : undefined
   }
 
-  const bind = (n: import("typescript").BindingName, value: Value, env: Map<Symbol, Value>): boolean => {
+  const bind = async (n: import("../../../lang/ts").BindingName, value: Value, env: Map<Symbol, Value>): Promise<boolean> => {
     if (ts.isIdentifier(n)) {
-      const key = prog.symbolOf(n)
+      const key = await prog.symbolOf(n)
       if (!key) return false
       env.set(key, value)
       return true
     }
     if (!ts.isObjectBindingPattern(n) || value.sort !== "record") return false
-    return n.elements.every((el) => {
+    return await everyAsync(n.elements, async (el) => {
       if (el.dotDotDotToken || el.initializer) return false
-      const name = el.propertyName ?? el.name
+      const name = el.propertyName ?? el.name!
       if (!ts.isIdentifier(name) && !ts.isStringLiteral(name)) return false
       const field = value.fields.get(name.text)
-      return field !== undefined && bind(el.name, field, env)
+      return field !== undefined && (await bind(el.name!, field, env))
     })
   }
 
-  const params = (fn: FinancialFunction): Value[] | undefined => {
+  const params = async (fn: FinancialFunction): Promise<Value[] | undefined> => {
     const values: Value[] = []
     for (const [i, p] of fn.parameters.entries()) {
       if (p.dotDotDotToken || p.questionToken || p.initializer) return undefined
-      const val = input(`${fn.pos}_${i}`, p.name.getText(), checker.getTypeAtLocation(p))
+      const val = await input(`${fn.pos}_${i}`, p.name.getText(), await checker.getTypeAtLocation(p))
       if (!val) return undefined
       values.push(val)
     }
     return values
   }
 
-  const lexical = (expr: import("typescript").Identifier, env: Env, depth: number): Value | undefined => {
-    const symbol = prog.symbolOf(expr)
+  const lexical = async (expr: import("../../../lang/ts").Identifier, env: Env, depth: number): Promise<Value | undefined> => {
+    const symbol = await prog.symbolOf(expr)
     if (symbol && env.has(symbol)) return env.get(symbol)
     const dec = symbol?.valueDeclaration
     if (dec && ts.isVariableDeclaration(dec) && dec.initializer && dec.getEnd() <= expr.getStart() && (dec.parent.flags & ts.NodeFlags.Const) !== 0)
-      return lower(dec.initializer, env, depth + 1)
+      return await lower(dec.initializer, env, depth + 1)
     if (dec && ts.isParameter(dec) && ts.isIdentifier(dec.name) && !dec.questionToken && !dec.initializer && !dec.dotDotDotToken) {
       const decl = dec.parent
-      return input(`${decl.pos}_${decl.parameters.indexOf(dec)}`, dec.name.text, checker.getTypeAtLocation(dec))
+      return await input(`${decl.pos}_${decl.parameters.indexOf(dec)}`, dec.name.text, await checker.getTypeAtLocation(dec))
     }
     if (dec && ts.isBindingElement(dec) && ts.isObjectBindingPattern(dec.parent) && ts.isParameter(dec.parent.parent)) {
       const p = dec.parent.parent
-      const record = !p.initializer && !p.dotDotDotToken ? input(`${p.parent.pos}_${p.parent.parameters.indexOf(p)}`, p.name.getText(), checker.getTypeAtLocation(p)) : undefined
-      const key = dec.propertyName ?? dec.name
+      const record =
+        !p.initializer && !p.dotDotDotToken ? await input(`${p.parent.pos}_${p.parent.parameters.indexOf(p)}`, p.name.getText(), await checker.getTypeAtLocation(p)) : undefined
+      const key = dec.propertyName ?? dec.name!
       if (record && record.sort === "record" && !dec.initializer && !dec.dotDotDotToken && ts.isIdentifier(key)) return record.fields.get(key.text)
     }
-    if (knownGlobal(prog, expr, "NaN")) return scalar("number", NAN)
-    if (knownGlobal(prog, expr, "Infinity")) return scalar("number", "(_ +oo 11 53)")
+    if (await knownGlobal(prog, expr, "NaN")) return scalar("number", NAN)
+    if (await knownGlobal(prog, expr, "Infinity")) return scalar("number", "(_ +oo 11 53)")
     return undefined
   }
 
-  const binary = (expr: import("typescript").BinaryExpression, env: Env, depth: number): Value | undefined => {
-    const left = lower(expr.left, env, depth + 1)
-    const right = lower(expr.right, env, depth + 1)
+  const binary = async (expr: import("../../../lang/ts").BinaryExpression, env: Env, depth: number): Promise<Value | undefined> => {
+    const left = await lower(expr.left, env, depth + 1)
+    const right = await lower(expr.right, env, depth + 1)
     if (!left || !right) return undefined
     const op = expr.operatorToken.getText()
     if (op === "===" || op === "!==") {
@@ -237,30 +239,30 @@ export const createFinancialModel = (prog: DataflowProgram) => {
     return undefined
   }
 
-  const lower = (raw: TsExpression, env: Env = new Map(), depth = 0): Value | undefined => {
+  const lower = async (raw: TsExpression, env: Env = new Map(), depth = 0): Promise<Value | undefined> => {
     if (depth > 64) return undefined
     const expr = unwrapExpr(ts, raw)
     if (ts.isNumericLiteral(expr)) return scalar("number", fp(Number(expr.text)))
     if (ts.isBigIntLiteral(expr)) return scalar("bigint", BigInt(expr.text.slice(0, -1)).toString())
     if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return scalar("string", jsString(expr.text))
     if (expr.kind === ts.SyntaxKind.TrueKeyword || expr.kind === ts.SyntaxKind.FalseKeyword) return scalar("boolean", expr.kind === ts.SyntaxKind.TrueKeyword ? "true" : "false")
-    if (ts.isIdentifier(expr)) return lexical(expr, env, depth)
-    if (ts.isBinaryExpression(expr)) return binary(expr, env, depth)
+    if (ts.isIdentifier(expr)) return await lexical(expr, env, depth)
+    if (ts.isBinaryExpression(expr)) return await binary(expr, env, depth)
     if (ts.isPrefixUnaryExpression(expr)) {
-      const operand = lower(expr.operand, env, depth + 1)
+      const operand = await lower(expr.operand, env, depth + 1)
       if (!operand) return undefined
       if (expr.operator === ts.SyntaxKind.ExclamationToken) return scalar("boolean", `(not ${truth(operand)})`)
       if (expr.operator === ts.SyntaxKind.MinusToken && operand.sort === "number") return scalar("number", `(fp.neg ${operand.term})`)
       if (expr.operator === ts.SyntaxKind.MinusToken && operand.sort === "bigint") return scalar("bigint", `(- ${operand.term})`)
     }
     if (ts.isConditionalExpression(expr)) {
-      const condition = lower(expr.condition, env, depth + 1)
-      const yes = lower(expr.whenTrue, env, depth + 1)
-      const no = lower(expr.whenFalse, env, depth + 1)
+      const condition = await lower(expr.condition, env, depth + 1)
+      const yes = await lower(expr.whenTrue, env, depth + 1)
+      const no = await lower(expr.whenFalse, env, depth + 1)
       return condition && yes && no ? choose(truth(condition), yes, no) : undefined
     }
     if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
-      const object = lower(expr.expression, env, depth + 1)
+      const object = await lower(expr.expression, env, depth + 1)
       const key = ts.isPropertyAccessExpression(expr) ? expr.name.text : ts.isStringLiteral(expr.argumentExpression) ? expr.argumentExpression.text : undefined
       return object?.sort === "record" && key !== undefined ? object.fields.get(key) : undefined
     }
@@ -268,7 +270,7 @@ export const createFinancialModel = (prog: DataflowProgram) => {
       const fields = new Map<string, Value>()
       for (const property of expr.properties) {
         if (ts.isSpreadAssignment(property)) {
-          const spread = lower(property.expression, env, depth + 1)
+          const spread = await lower(property.expression, env, depth + 1)
           if (spread?.sort !== "record") return undefined
           for (const [key, value] of spread.fields) fields.set(key, value)
           continue
@@ -276,7 +278,7 @@ export const createFinancialModel = (prog: DataflowProgram) => {
         if (!ts.isPropertyAssignment(property) && !ts.isShorthandPropertyAssignment(property)) return undefined
         const key = property.name
         if ((!ts.isIdentifier(key) && !ts.isStringLiteral(key)) || key.text === "__proto__") return undefined
-        const value = ts.isShorthandPropertyAssignment(property) ? shorthand(property, env, depth) : lower(property.initializer, env, depth + 1)
+        const value = ts.isShorthandPropertyAssignment(property) ? await shorthand(property, env, depth) : await lower(property.initializer, env, depth + 1)
         if (!value) return undefined
         fields.set(key.text, value)
       }
@@ -286,10 +288,10 @@ export const createFinancialModel = (prog: DataflowProgram) => {
       ts.isCallExpression(expr) &&
       ts.isPropertyAccessExpression(expr.expression) &&
       ts.isIdentifier(expr.expression.expression) &&
-      knownGlobal(prog, expr.expression.expression, "Math")
+      (await knownGlobal(prog, expr.expression.expression, "Math"))
     ) {
       const method = expr.expression.name.text
-      const values = expr.arguments.map((arg) => lower(arg, env, depth + 1))
+      const values = await mapAsync(expr.arguments, async (arg) => await lower(arg, env, depth + 1))
       if (!values.every((val): val is Scalar & { sort: "number" } => val?.sort === "number")) return undefined
       if (method === "max" || method === "min") {
         usedNumbers.add(method)
@@ -316,18 +318,18 @@ export const createFinancialModel = (prog: DataflowProgram) => {
     return undefined
   }
 
-  const shorthand = (p: import("typescript").ShorthandPropertyAssignment, env: Env, depth = 0): Value | undefined => {
-    const key = checker.getShorthandAssignmentValueSymbol(p)
+  const shorthand = async (p: import("../../../lang/ts").ShorthandPropertyAssignment, env: Env, depth = 0): Promise<Value | undefined> => {
+    const key = await checker.getShorthandAssignmentValueSymbol(p)
     if (!key) return undefined
     const value = env.get(key)
     if (value) return value
     const dec = key.valueDeclaration
-    if (dec && ts.isVariableDeclaration(dec) && dec.initializer && (dec.parent.flags & ts.NodeFlags.Const) !== 0) return lower(dec.initializer, env, depth + 1)
-    if (dec && ts.isParameter(dec) && ts.isIdentifier(dec.name)) return lexical(dec.name, env, depth)
+    if (dec && ts.isVariableDeclaration(dec) && dec.initializer && (dec.parent.flags & ts.NodeFlags.Const) !== 0) return await lower(dec.initializer, env, depth + 1)
+    if (dec && ts.isParameter(dec) && ts.isIdentifier(dec.name)) return await lexical(dec.name, env, depth)
     return undefined
   }
 
-  const fnValue = (fn: FinancialFunction, args: readonly Value[]): Value | undefined => {
+  const fnValue = async (fn: FinancialFunction, args: readonly Value[]): Promise<Value | undefined> => {
     if (
       !fn.body ||
       args.length !== fn.parameters.length ||
@@ -336,31 +338,31 @@ export const createFinancialModel = (prog: DataflowProgram) => {
     )
       return undefined
     const env = new Map<Symbol, Value>()
-    if (!fn.parameters.every((p, i) => bind(p.name, args[i]!, env))) return undefined
-    if (!ts.isBlock(fn.body)) return lower(fn.body, env)
+    if (!(await everyAsync(fn.parameters, async (p, i) => await bind(p.name, args[i]!, env)))) return undefined
+    if (!ts.isBlock(fn.body)) return await lower(fn.body, env)
     let fuel = 256
-    const exec = (stmts: readonly import("typescript").Statement[], state: Env): Value | undefined => {
+    const exec = async (stmts: readonly import("../../../lang/ts").Statement[], state: Env): Promise<Value | undefined> => {
       if (--fuel <= 0) return undefined
       const [stmt, ...rest] = stmts
       if (!stmt) return undefined
-      if (ts.isReturnStatement(stmt)) return stmt.expression ? lower(stmt.expression, state) : undefined
-      if (ts.isBlock(stmt)) return exec([...stmt.statements, ...rest], state)
+      if (ts.isReturnStatement(stmt)) return stmt.expression ? await lower(stmt.expression, state) : undefined
+      if (ts.isBlock(stmt)) return await exec([...stmt.statements, ...rest], state)
       if (ts.isIfStatement(stmt)) {
-        const condition = lower(stmt.expression, state)
+        const condition = await lower(stmt.expression, state)
         if (!condition) return undefined
         const guard = truth(condition)
-        if (guard === "true") return exec([stmt.thenStatement, ...rest], state)
-        const yes = guard === "false" ? undefined : exec([stmt.thenStatement, ...rest], state)
-        const no = exec(stmt.elseStatement ? [stmt.elseStatement, ...rest] : rest, state)
+        if (guard === "true") return await exec([stmt.thenStatement, ...rest], state)
+        const yes = guard === "false" ? undefined : await exec([stmt.thenStatement, ...rest], state)
+        const no = await exec(stmt.elseStatement ? [stmt.elseStatement, ...rest] : rest, state)
         return guard === "false" ? no : yes && no ? choose(guard, yes, no) : undefined
       }
       if (ts.isVariableStatement(stmt)) {
         const local = new Map(state)
         for (const d of stmt.declarationList.declarations) {
-          const value = d.initializer && lower(d.initializer, local)
-          if (!value || !bind(d.name, value, local)) return undefined
+          const value = d.initializer && (await lower(d.initializer, local))
+          if (!value || !(await bind(d.name, value, local))) return undefined
         }
-        return exec(rest, local)
+        return await exec(rest, local)
       }
       if (
         ts.isExpressionStatement(stmt) &&
@@ -368,15 +370,15 @@ export const createFinancialModel = (prog: DataflowProgram) => {
         stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isIdentifier(stmt.expression.left)
       ) {
-        const target = prog.symbolOf(stmt.expression.left)
-        const value = lower(stmt.expression.right, state)
+        const target = await prog.symbolOf(stmt.expression.left)
+        const value = await lower(stmt.expression.right, state)
         if (!target || !state.has(target) || !value) return undefined
-        return exec(rest, new Map([...state, [target, value]]))
+        return await exec(rest, new Map([...state, [target, value]]))
       }
-      if (ts.isEmptyStatement(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isFunctionDeclaration(stmt)) return exec(rest, state)
+      if (ts.isEmptyStatement(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isFunctionDeclaration(stmt)) return await exec(rest, state)
       return undefined
     }
-    return exec(fn.body.statements, env)
+    return await exec(fn.body.statements, env)
   }
   const numericSamples = (): string[] =>
     [...inputs].flatMap(([id, info]) =>
@@ -387,7 +389,7 @@ export const createFinancialModel = (prog: DataflowProgram) => {
   return { lower, shorthand, fnValue, params, declarations, modelText, numericSamples, hasInput: () => inputs.size > 0 }
 }
 
-export const owningFunction = (prog: DataflowProgram, n: TsNode): import("typescript").FunctionLikeDeclaration | undefined => {
-  for (let p = n.parent; p !== undefined; p = p.parent) if (prog.ts.isFunctionLike(p)) return p as import("typescript").FunctionLikeDeclaration
+export const owningFunction = (prog: DataflowProgram, n: TsNode): import("../../../lang/ts").FunctionLikeDeclaration | undefined => {
+  for (let p = n.parent; p !== undefined; p = p.parent) if (prog.ts.isFunctionLike(p)) return p as import("../../../lang/ts").FunctionLikeDeclaration
   return undefined
 }

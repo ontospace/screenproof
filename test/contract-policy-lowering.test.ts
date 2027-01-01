@@ -4,7 +4,8 @@ import { createVcCache } from "../src/verify/cache"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const check = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "policy.ts", resolveImports: false, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
+const check = async (code: string) =>
+  verifyTsModuleWithBayleaf(code, { ts, filePath: "policy.ts", resolveImports: false, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
 
 const proven = async (source: string, name: string) => {
   const proof = await check(source)

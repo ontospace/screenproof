@@ -14,44 +14,44 @@ const and = (left: IrExpr, right: IrExpr): IrExpr => ({ kind: "binop", op: "&&",
 
 /** Lower ToBoolean only at a JavaScript condition. Logical expressions in
  * value position can return an operand and must keep that value. */
-export const lowerJsCondition = (value: IrExpr, ctx: ExprLowerCtx): IrExpr => {
+export const lowerJsCondition = async (value: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr> => {
   if (value.kind === "binop" && (value.op === "&&" || value.op === "||")) {
-    return { ...value, left: lowerJsCondition(value.left, ctx), right: lowerJsCondition(value.right, ctx) }
+    return { ...value, left: await lowerJsCondition(value.left, ctx), right: await lowerJsCondition(value.right, ctx) }
   }
   if (value.kind === "null") return truth(false)
   if (value.kind === "int" || value.kind === "real") return truth(Boolean(value.kind === "int" && value.raw !== undefined ? BigInt(value.raw) : value.value))
   if (value.kind === "string") return truth(value.value.length !== 0)
   if (isUtf16Number(value, ctx)) return lowerUtf16Condition(value, ctx)
-  const convert = (current: IrExpr, irType: IrType): IrExpr => {
+  const convert = async (current: IrExpr, irType: IrType): Promise<IrExpr> => {
     const type = resolveTypeAlias(irType, ctx.typeDecls)
     const present = (v: IrExpr): IrExpr => ({ kind: "isVariant", target: observeOption(v, type, ctx), ctorName: "Some" })
-    const observed = (result: boolean): IrExpr => evaluateSourceOnce(current, ctx, "spBool", () => truth(result), type)
+    const observed = async (result: boolean): Promise<IrExpr> => await evaluateSourceOnce(current, ctx, "spBool", async () => truth(result), type)
     const dynamic = payloadTruth(current, type, ctx)
     if (dynamic) return dynamic
     if (type.kind === "option") {
-      const check = (input: IrExpr): IrExpr => {
+      const check = async (input: IrExpr): Promise<IrExpr> => {
         ctx.usePrelude("OptionIsSome")
         const present: IrExpr = { kind: "call", name: "OptionIsSome", args: [input] }
         const payload: IrExpr = { kind: "field", target: input, field: "value", unwrapOption: true }
-        return and(present, convert(payload, type.inner))
+        return and(present, await convert(payload, type.inner))
       }
-      if (current.kind === "var" || (current.kind === "field" && current.target.kind === "var")) return check(current)
+      if (current.kind === "var" || (current.kind === "field" && current.target.kind === "var")) return await check(current)
       const name = ctx.freshTemp?.("spBool") ?? "spBool_1"
-      return { kind: "let", name, value: current, body: check({ kind: "var", name }) }
+      return { kind: "let", name, value: current, body: await check({ kind: "var", name }) }
     }
-    if (type.kind === "literal") return type.value ? present(current) : observed(false)
+    if (type.kind === "literal") return type.value ? present(current) : await observed(false)
     if (type.kind === "prim") {
-      if (type.runtime === "bigint") return evaluateSourceOnce(current, ctx, "spBool", (v) => and(present(v), nonzero(v, true)), type)
+      if (type.runtime === "bigint") return await evaluateSourceOnce(current, ctx, "spBool", async (v) => and(present(v), nonzero(v, true)), type)
       if (type.name === "string")
-        return evaluateSourceOnce(current, ctx, "spBool", (v) => and(present(v), { kind: "binop", op: "!=", left: v, right: { kind: "string", value: "" } }), type)
-      if (type.name === "unit") return observed(false)
+        return await evaluateSourceOnce(current, ctx, "spBool", async (v) => and(present(v), { kind: "binop", op: "!=", left: v, right: { kind: "string", value: "" } }), type)
+      if (type.name === "unit") return await observed(false)
       if (type.name === "int" || type.name === "real" || type.name === "nat") {
         ctx.usePrelude("IsNaN")
-        return evaluateSourceOnce(
+        return await evaluateSourceOnce(
           current,
           ctx,
           "spBool",
-          (observed) =>
+          async (observed) =>
             and(
               present(observed),
               and(nonzero(observed, false), {
@@ -78,5 +78,5 @@ export const lowerJsCondition = (value: IrExpr, ctx: ExprLowerCtx): IrExpr => {
     }
     return current
   }
-  return convert(value, inferExprType(value, ctx))
+  return await convert(value, inferExprType(value, ctx))
 }

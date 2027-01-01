@@ -5,7 +5,7 @@ import type { Statechart } from "../src/check/statechart"
 
 const rule = "core/i18n-cldr"
 const config = { extends: [], rules: { [rule]: "error" } } as const
-const run = (files: Readonly<Record<string, string>>) => runPlugin(corePlugin, files, { config })
+const run = async (files: Readonly<Record<string, string>>) => runPlugin(corePlugin, files, { config })
 const claims = (report: VerificationReceipt) => report.proved.filter((claim) => claim.ruleId === rule)
 
 test("locale categories match the current ICU runtime across families and regions", () => {

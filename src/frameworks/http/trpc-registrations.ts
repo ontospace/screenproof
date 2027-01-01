@@ -1,6 +1,7 @@
 // Resolve tRPC built procedures by factory and method identity. Application procedure names
 // carry no authentication meaning.
-import type ts from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import type * as ts from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { constInitializer, declarationOf, moduleExportOf, resolveSourceFn } from "../server-flow/source"
@@ -9,40 +10,40 @@ import type { RegisteredRoute } from "./registrations"
 
 const SETUP_METHODS = new Set(["input", "output", "meta", "use"])
 
-const trpcFactory = (prog: DataflowProgram, expression: ts.Expression, seen = new Set<ts.Node>()): string | undefined => {
+const trpcFactory = async (prog: DataflowProgram, expression: ts.Expression, seen = new Set<ts.Node>()): Promise<string | undefined> => {
   const { ts } = prog
   const node = unwrapExpr(ts, expression)
   if (seen.has(node) || seen.size >= 16) return undefined
   seen.add(node)
-  const api = moduleExportOf(prog, node)
+  const api = await moduleExportOf(prog, node)
   if (api?.module === "@trpc/server" && api.name === "initTRPC") return siteOf(node)
   if (ts.isIdentifier(node)) {
-    const init = constInitializer(prog, declarationOf(prog, node))
-    return init === undefined ? undefined : trpcFactory(prog, init, seen)
+    const init = constInitializer(prog, await declarationOf(prog, node))
+    return init === undefined ? undefined : await trpcFactory(prog, init, seen)
   }
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !["create", "context", "meta"].includes(node.expression.name.text)) return undefined
-  const source = trpcFactory(prog, node.expression.expression, seen)
+  const source = await trpcFactory(prog, node.expression.expression, seen)
   if (source === undefined) return undefined
   return node.expression.name.text === "create" ? siteOf(node) : source
 }
 
 type Procedure = { readonly router: string; readonly middleware: readonly RegisteredRoute["middleware"][number][] }
 
-const procedureFor = (prog: DataflowProgram, expression: ts.Expression, seen = new Set<ts.Node>()): Procedure | undefined => {
+const procedureFor = async (prog: DataflowProgram, expression: ts.Expression, seen = new Set<ts.Node>()): Promise<Procedure | undefined> => {
   const { ts } = prog
   const node = unwrapExpr(ts, expression)
   if (seen.has(node) || seen.size >= 16) return undefined
   seen.add(node)
   if (ts.isIdentifier(node)) {
-    const init = constInitializer(prog, declarationOf(prog, node))
-    return init === undefined ? undefined : procedureFor(prog, init, seen)
+    const init = constInitializer(prog, await declarationOf(prog, node))
+    return init === undefined ? undefined : await procedureFor(prog, init, seen)
   }
   if (ts.isPropertyAccessExpression(node) && node.name.text === "procedure") {
-    const router = trpcFactory(prog, node.expression)
+    const router = await trpcFactory(prog, node.expression)
     return router === undefined ? undefined : { router, middleware: [] }
   }
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression) || !SETUP_METHODS.has(node.expression.name.text)) return undefined
-  const receiver = procedureFor(prog, node.expression.expression, seen)
+  const receiver = await procedureFor(prog, node.expression.expression, seen)
   const first = node.arguments[0]
   if (receiver === undefined || node.expression.name.text !== "use" || first === undefined) return receiver
   let candidate = first
@@ -50,25 +51,25 @@ const procedureFor = (prog: DataflowProgram, expression: ts.Expression, seen = n
     ts.isCallExpression(first) &&
     ts.isPropertyAccessExpression(first.expression) &&
     first.expression.name.text === "middleware" &&
-    trpcFactory(prog, first.expression.expression) !== undefined &&
+    (await trpcFactory(prog, first.expression.expression)) !== undefined &&
     first.arguments[0] !== undefined
   )
     candidate = first.arguments[0]
-  const fn = resolveSourceFn(prog, candidate)
+  const fn = await resolveSourceFn(prog, candidate)
   return { ...receiver, middleware: [...receiver.middleware, fn === undefined ? { expression: candidate } : { expression: candidate, fn }] }
 }
 
-export const collectTrpcRoutes = (prog: DataflowProgram, sf: ts.SourceFile): readonly RegisteredRoute[] => {
+export const collectTrpcRoutes = async (prog: DataflowProgram, sf: ts.SourceFile): Promise<readonly RegisteredRoute[]> => {
   const { ts } = prog
   const routes: RegisteredRoute[] = []
-  const visit = (n: ts.Node, uncertain: boolean): void => {
+  const visit = async (n: ts.Node, uncertain: boolean): Promise<void> => {
     if (isFunction(ts, n) || ts.isClassLike(n)) return
     const conditional = uncertain || ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isIterationStatement(n, false)
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "mutation" && n.arguments[0] !== undefined) {
-      const procedure = procedureFor(prog, n.expression.expression)
+      const procedure = await procedureFor(prog, n.expression.expression)
       if (procedure !== undefined) {
         const expression = n.arguments[0]
-        const fn = resolveSourceFn(prog, expression)
+        const fn = await resolveSourceFn(prog, expression)
         const owner = n.parent
         const name = ts.isVariableDeclaration(owner) || ts.isPropertyAssignment(owner) ? owner.name.getText() : "mutation"
         routes.push({
@@ -83,8 +84,8 @@ export const collectTrpcRoutes = (prog: DataflowProgram, sf: ts.SourceFile): rea
         })
       }
     }
-    ts.forEachChild(n, (child) => visit(child, conditional))
+    await forEachChildAsync(n, async (child) => await visit(child, conditional))
   }
-  visit(sf, false)
+  await visit(sf, false)
   return routes
 }

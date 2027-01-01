@@ -11,7 +11,7 @@ export const concreteValue = (v: Value): Scalar | string | null | undefined => {
   return v.kind === "string" ? v.text : undefined
 }
 
-export const symbolCell = (m: FloatModel, node: TsExpression | import("typescript").Identifier): string | undefined => m.prog.symbolId(node)
+export const symbolCell = async (m: FloatModel, node: TsExpression | import("../../lang/ts").Identifier): Promise<string | undefined> => await m.prog.symbolId(node)
 
 // Verification conditions need the path and domain, never the lowering heap.
 export const snapshotObligation = (s: FlowState): FlowState => ({

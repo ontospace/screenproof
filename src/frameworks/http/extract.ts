@@ -1,6 +1,5 @@
 // Lower actual HTTP registrations into response, caller identity, and middleware order obligations.
 import { lineOf, type TsModule, type TsSourceFile } from "../../verify/ast-utils"
-import { collectImportedProjectFiles } from "../../verify/auth-guard-analysis"
 import { dataflowNodeFor } from "../../verify/auth-guard-dataflow"
 import { createDataflowProgram, type DataflowFile } from "../../verify/ts-dataflow"
 import type { AuthFlowEvidence } from "../server-flow/auth-flow"
@@ -10,6 +9,7 @@ import { analyzeDoubleResponse } from "./extract-double-response"
 import { analyzeHttpAuth, analyzeStandaloneHttpAuth } from "./http-auth-flow"
 import { collectRegisteredRoutes, type HttpDialect } from "./registrations"
 import { collectTrpcRoutes } from "./trpc-registrations"
+import { collectImportedProjectFiles } from "../../verify/auth-guard-imports"
 
 export type HttpAstRuleId = "http/double-response" | "http/unauthenticated-mutation"
 export type HttpVerb = "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -59,19 +59,19 @@ const authObligation = (file: string, line: number, method: HttpVerb, symbol: st
   }
 }
 
-export const extractHttpAstObligations = (
+export const extractHttpAstObligations = async (
   ts: TsModule,
   sf: TsSourceFile,
   filePath: string,
   opts?: { readonly authFunctions?: readonly string[]; readonly projectFiles?: readonly DataflowFile[] }
-): readonly HttpAstObligation[] => {
+): Promise<readonly HttpAstObligation[]> => {
   const out: HttpAstObligation[] = []
-  const files = collectImportedProjectFiles(ts, filePath, sf.text, opts?.projectFiles)
-  const prog = files.length > 1 ? createDataflowProgram(ts, files) : dataflowNodeFor(ts, sf, sf).prog
+  const files = await collectImportedProjectFiles(ts, filePath, sf.text, opts?.projectFiles)
+  const prog = files.length > 1 ? await createDataflowProgram(ts, files) : (await dataflowNodeFor(ts, sf, sf)).prog
   const psf = prog.getSourceFile(filePath) ?? sf
   const config = new Set(opts?.authFunctions)
-  const registry = collectRegisteredRoutes(prog, psf)
-  for (const route of [...registry.routes, ...collectTrpcRoutes(prog, psf)]) {
+  const registry = await collectRegisteredRoutes(prog, psf)
+  for (const route of [...registry.routes, ...(await collectTrpcRoutes(prog, psf))]) {
     const label = route.dialect === "trpc" ? (route.path ?? "tRPC.mutation") : `${route.method.toUpperCase()} ${route.path ?? "<dynamic path>"}`
     if (route.handler.fn === undefined) {
       const at = lineOf(psf, route.call)
@@ -98,18 +98,18 @@ export const extractHttpAstObligations = (
         })
       continue
     }
-    const response = route.dialect === "trpc" ? undefined : analyzeDoubleResponse(prog, label, route)
+    const response = route.dialect === "trpc" ? undefined : await analyzeDoubleResponse(prog, label, route)
     if (response !== undefined) {
       const { flow, evidenceSite, ...details } = response
       out.push({ ruleId: "http/double-response", file: fileOfSite(filePath, evidenceSite), symbol: label, responseFlow: flow, ...details })
     }
     if (!MUTATING_METHODS.has(route.method)) continue
-    const auth = analyzeHttpAuth(prog, route, config)
+    const auth = await analyzeHttpAuth(prog, route, config)
     if (auth !== undefined) out.push(authObligation(filePath, lineOf(psf, route.call), VERB_MAP[route.method] ?? "POST", label, auth))
   }
   for (const node of psf.statements) {
     if (!(ts.isFunctionDeclaration(node) && isFunction(ts, node)) || node.body === undefined || !hasContractTag(prog, node, "screenproof-mutation-route")) continue
-    const auth = analyzeStandaloneHttpAuth(prog, node, config)
+    const auth = await analyzeStandaloneHttpAuth(prog, node, config)
     if (auth !== undefined) out.push(authObligation(filePath, lineOfNode(node), "POST", node.name?.text ?? "handler", auth))
   }
   for (const error of registry.expressErrors) {

@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { Site } from "./model"
 import { EventTargetValue } from "./events"
 import type { BrowserPromise, Value } from "./values"

@@ -52,7 +52,7 @@ export const eventKeys = (lineage: readonly EventHost[]): readonly string[] => {
 /** One native dispatch has one update queue. React DOM's delegated capture
  * and bubble listeners see distinct synthetic events with a shared native
  * target. The change/select plugins collect both orders in one dispatch. */
-export const dispatchReactEvent = (initial: RunState, lineage: readonly EventHost[], key: string, observeThrow = false): readonly Outcome<Value>[] => {
+export const dispatchReactEvent = async (initial: RunState, lineage: readonly EventHost[], key: string, observeThrow = false): Promise<readonly Outcome<Value>[]> => {
   const target = lineage.at(-1)
   if (!target) return []
   const type = typeFor(target.element, key)
@@ -65,7 +65,7 @@ export const dispatchReactEvent = (initial: RunState, lineage: readonly EventHos
   input.effectOwner = undefined
   input.dispatchTrace = []
   const disabled = disabledFor(target.element, type)
-  const dispatch = (state: RunState): readonly Outcome<Value>[] => {
+  const dispatch = async (state: RunState): Promise<readonly Outcome<Value>[]> => {
     const hosts = new Map(lineage.map((host) => [host, hostTarget(state, host)]))
     const receiver = hosts.get(target)!
     const split = !sharedSynthetic.has(type)
@@ -74,10 +74,10 @@ export const dispatchReactEvent = (initial: RunState, lineage: readonly EventHos
     for (const listener of entries) {
       const { owner, callback } = listener
       order = limitPaths(
-        chain(order, (s, delivery) => {
+        await chain(order, async (s, delivery) => {
           const stopped = eventField(s, delivery.event, "@stopped")
           if (stopped.kind === "literal" && stopped.value === true) return done(s, delivery)
-          const run = (next: RunState): readonly Outcome<Delivery>[] => {
+          const run = async (next: RunState): Promise<readonly Outcome<Delivery>[]> => {
             const phase = eventField(next, delivery.event, "eventPhase")
             const event =
               split && !listener.key.endsWith("Capture") && phase.kind === "literal" && phase.value === 1
@@ -91,7 +91,7 @@ export const dispatchReactEvent = (initial: RunState, lineage: readonly EventHos
               gap(next, owner.element.node, "An unresolved event listener may cancel propagation or queue an update.")
               return done(next, delivery)
             }
-            return invoke(owner.rt, next, owner.rt.global, owner.element.node, callback, [event]).map((result) => {
+            return (await invoke(owner.rt, next, owner.rt.global, owner.element.node, callback, [event])).map((result) => {
               result.state.heap.set(address, literal(null))
               // React reports a thrown listener separately and continues the
               // listener queue. State writes before the throw still participate.
@@ -108,14 +108,14 @@ export const dispatchReactEvent = (initial: RunState, lineage: readonly EventHos
             })
           }
           const blocked = owner === target ? undefined : disabledFor(owner.element, type)
-          return blocked ? chain(choose(s, blocked), (next, skip) => (skip ? done(next, delivery) : run(next))) : run(s)
+          return blocked ? await chain(choose(s, blocked), async (next, skip) => (skip ? done(next, delivery) : await run(next))) : await run(s)
         }),
         owner.element.node
       )
     }
-    return chain(order, (next, delivery) => (observeThrow && delivery.threw ? [{ kind: "throw", state: next, value: delivery.value }] : done(next, delivery.value)))
+    return await chain(order, async (next, delivery) => (observeThrow && delivery.threw ? [{ kind: "throw", state: next, value: delivery.value }] : done(next, delivery.value)))
   }
-  return disabled ? chain(choose(input, disabled), (s, skip) => (skip ? [] : dispatch(s))) : dispatch(input)
+  return disabled ? await chain(choose(input, disabled), async (s, skip) => (skip ? [] : await dispatch(s))) : await dispatch(input)
 }
 
 export const componentEvents = (rt: Runtime, state: RunState, root: Value) => {

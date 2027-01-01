@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration, Node, SourceFile, Type } from "typescript"
+import type { Expression, FunctionLikeDeclaration, Node, SourceFile, Type } from "../../lang/ts"
 import { asConstant, encode, not, TRUE, type Term, type Terms } from "../hydration/terms"
 import type { DataflowProgram } from "../ts-dataflow"
 
@@ -115,14 +115,19 @@ export const guard = (state: State, condition: Term): State | undefined => {
   return state.conditions.some((predicate) => encode(predicate) === key) ? state : { ...state, conditions: [...state.conditions, condition] }
 }
 
-export const select = <T>(state: State, test: Term | undefined, yes: (state: State) => Path<T>[], no: (state: State) => Path<T>[]): Path<T>[] => {
+export const select = async <T>(
+  state: State,
+  test: Term | undefined,
+  yes: (state: State) => Path<T>[] | Promise<Path<T>[]>,
+  no: (state: State) => Path<T>[] | Promise<Path<T>[]>
+): Promise<Path<T>[]> => {
   if (!test) {
     const unknown = { ...state, uncertain: state.uncertain ?? "A control condition depends on an unresolved runtime value." }
-    return [...yes(unknown), ...no(unknown)]
+    return [...(await yes(unknown)), ...(await no(unknown))]
   }
   const positive = guard(state, test)
   const negative = guard(state, not(test))
-  return [...(positive ? yes(positive) : []), ...(negative ? no(negative) : [])]
+  return [...(positive ? await yes(positive) : []), ...(negative ? await no(negative) : [])]
 }
 
 export const modelGap = (model: Model, node: Node, reason: string, state?: State): void => {

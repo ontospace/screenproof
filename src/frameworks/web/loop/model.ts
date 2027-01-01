@@ -1,4 +1,4 @@
-import type { Node, SourceFile } from "typescript"
+import type { Node, SourceFile } from "../../../lang/ts"
 
 export const RACE = "web/event-loop-task-race"
 export const DRIFT = "web/timer-throttle-drift"

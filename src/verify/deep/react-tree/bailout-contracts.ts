@@ -60,12 +60,12 @@ const renderAdjustment = async (fiber: Fiber, opts: ReactTreeDeepOptions, eviden
       )
       return
     }
-    for (const batch of applyBatch(rt, fork(s), false)) {
+    for (const batch of await applyBatch(rt, fork(s), false)) {
       if (batch.kind !== "done") {
         evidence.incomplete(RENDER, entry, rt.component.name, "The render-phase update queue did not complete.")
         continue
       }
-      for (const next of render(rt, batch.state, fiber.view.args, fiber.closure, true)) {
+      for (const next of await render(rt, batch.state, fiber.view.args, fiber.closure, true)) {
         if (next.kind === "done") await visit(next.state, pass + 1)
         else evidence.incomplete(RENDER, entry, rt.component.name, "A render-phase state adjustment interrupted rendering.")
       }
@@ -101,7 +101,7 @@ const noSideEffects = async (fiber: Fiber, opts: ReactTreeDeepOptions, evidence:
   }
   const providers = renderedElements(fiber.state, fiber.view.output).filter(isProvider)
   if (providers.length === 0 && first.every((row) => !isRef(row.address))) return
-  for (const repeated of render(rt, fork(fiber.state), fiber.view.args, fiber.closure)) {
+  for (const repeated of await render(rt, fork(fiber.state), fiber.view.args, fiber.closure)) {
     if (repeated.kind !== "done" || newGap(fiber.state, repeated.state) !== undefined) {
       for (const row of first.filter((item) => isRef(item.address))) evidence.incomplete(PURE, row.node, rt.component.name, "An identical Strict Mode render is unresolved.")
       for (const provider of providers) evidence.incomplete(PROVIDER, provider.node, rt.component.name, "A repeated provider render is unresolved.")
@@ -115,7 +115,7 @@ const noSideEffects = async (fiber: Fiber, opts: ReactTreeDeepOptions, evidence:
         continue
       }
       const [id] = JSON.parse(row.address) as [string, string]
-      if (privateSnapshot(rt, repeated.state, id, next.before, next.value)) {
+      if (await privateSnapshot(rt, repeated.state, id, next.before, next.value)) {
         evidence.safe(
           PURE,
           row.node,
@@ -189,11 +189,11 @@ const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: 
     host.hidden ? [] : [...host.node.props].flatMap(([attr, handler]) => (registeredEvent(host.node, attr) && isCallable(handler) ? [{ host, attr, handler }] : []))
   )
   if (handlers.length === 0) return
-  for (const mounted of mountTree(path)) {
+  for (const mounted of await mountTree(path)) {
     if (mounted.kind !== "done") continue
     for (const { host, attr, handler } of handlers) {
-      for (const start of withHostEvent(host, attr, handler, mounted.state)) {
-        const explored = exploreAsync(start, mounted.state, opts.signal)
+      for (const start of await withHostEvent(host, attr, handler, mounted.state)) {
+        const explored = await exploreAsync(start, mounted.state, opts.signal)
         for (const end of explored.outcomes) {
           for (const update of end.state.updates) {
             if (update.value.kind !== "function") continue
@@ -210,7 +210,7 @@ const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: 
   }
 }
 
-export const verifyBailoutContracts = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "identity-leak", [PURE, PROVIDER, RENDER, "react-memo-unsafe-comparator", "react-reducer-inplace-mutation-bailout"], async (source, evidence) => {
     await verifyUpdaterFrames(source.program, evidence, opts)
     for (const path of source.paths) {

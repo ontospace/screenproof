@@ -1,6 +1,6 @@
 // Real boundary CFG-to-SMT2 lowering and Z3 model witness extraction for tenant-purge state cells.
 import { readSmtModel, smtScalarText } from "../../smt-output"
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { lineOf } from "../../ast-utils"
 import { findResetInNode, hasDynamicStorageResetInNode, isLoopStatement, unwrapExpr, type TenantCellTarget, type TenantKeySite } from "./tenant-purge-paths"
 

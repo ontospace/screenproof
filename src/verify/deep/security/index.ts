@@ -1,5 +1,5 @@
 // Barrel and orchestrator for the deep security formal verification suite.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import type { ProofLevel, ReceiptClaim, TrustBoundaryItem, VerificationReceipt } from "../../../receipt"
 import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"

@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { collectionKey } from "./order-map-keys"
 import { numericOperand, optionalOperand } from "./order-option"
 import { instDecl, typeKey } from "./lower-type-shapes"
@@ -12,7 +13,7 @@ export interface NumericContext {
   readonly base: (t?: IrType) => IrType | undefined
   readonly physical: (t?: IrType) => Form
   readonly select: (t: IrType, v: Term) => IrExpr
-  readonly value: (e: IrExpr, expected?: IrType) => Term
+  readonly value: (e: IrExpr, expected?: IrType) => Promise<Term>
   readonly index: (value: Term) => IrExpr
 }
 
@@ -35,22 +36,22 @@ const fieldType = (ctx: NumericContext, owner: IrType | undefined, key: string, 
 
 const aggregate = (item: Term): IrExpr => (item.form === "other" ? item.expr : cannotEncode())
 type Composite = Extract<IrExpr, { kind: "field" | "record" | "recordUpdate" | "datatypeCtor" | "tuple" | "seq" | "set" | "map" | "tupleItem" | "index" | "indexUpdate" }>
-export const aggregateValue = (e: Composite, expected: IrType | undefined, ctx: NumericContext): Term => {
+export const aggregateValue = async (e: Composite, expected: IrType | undefined, ctx: NumericContext): Promise<Term> => {
   const { base, physical, select, value, index } = ctx
   const hint = base(expected)
-  const component = (t: IrType, v: IrExpr) => select(t, value(v, t))
+  const component = async (t: IrType, v: IrExpr) => select(t, await value(v, t))
   switch (e.kind) {
     case "field": {
-      const target = value(e.target)
+      const target = await value(e.target)
       const owner = base(target.type)
       const tag = owner && readDiscriminant(e.target, e.field, owner, ctx.decls)
-      if (tag) return value(tag)
+      if (tag) return await value(tag)
       const t = fieldType(ctx, target.type, e.field, e.unwrapOption)
       return term({ ...e, target: aggregate(target) }, physical(t), t)
     }
     case "record": {
       const t: IrType = hint?.kind === "named" && hint.name === e.typeName ? hint : { kind: "named", name: e.typeName }
-      const fields = e.fields.map((f) => ({ ...f, value: component(fieldType(ctx, t, f.name), f.value) }))
+      const fields = await mapAsync(e.fields, async (f) => ({ ...f, value: await component(fieldType(ctx, t, f.name), f.value) }))
       return term({ ...e, fields }, "other", t)
     }
     case "datatypeCtor": {
@@ -59,26 +60,26 @@ export const aggregateValue = (e: Composite, expected: IrType | undefined, ctx: 
         if (d?.kind !== "datatype") continue
         const variant = d.variants.find((v) => v.name === e.ctorName)
         if (!variant) continue
-        const args = e.args.map((field, i) => {
+        const args = await mapAsync(e.args, async (field, i) => {
           const t = variant.fields[i]
           if (!t || field.name !== t.name) return cannotEncode()
-          return { ...field, value: component(t.type, field.value) }
+          return { ...field, value: await component(t.type, field.value) }
         })
         return term({ ...e, args }, "other", hint ?? { kind: "named", name: d.name })
       }
       return cannotEncode()
     }
     case "recordUpdate": {
-      const item = value(e.base)
-      const updates = e.updates.map((f) => ({ ...f, value: component(fieldType(ctx, item.type, f.name), f.value) }))
+      const item = await value(e.base)
+      const updates = await mapAsync(e.updates, async (f) => ({ ...f, value: await component(fieldType(ctx, item.type, f.name), f.value) }))
       return term({ ...e, base: aggregate(item), updates }, "other", item.type)
     }
     case "seq":
     case "set": {
-      const elem = hint?.kind === e.kind ? hint.elem : e.elems[0] ? value(e.elems[0]).type : undefined
+      const elem = hint?.kind === e.kind ? hint.elem : e.elems[0] ? (await value(e.elems[0])).type : undefined
       if (!elem && e.elems.length > 0) return cannotEncode()
       return term(
-        { ...e, elems: e.elems.map((x) => (e.kind === "set" ? collectionKey(elem!, value(x, elem), ctx) : component(elem!, x))) },
+        { ...e, elems: await mapAsync(e.elems, async (x) => (e.kind === "set" ? collectionKey(elem!, await value(x, elem), ctx) : await component(elem!, x))) },
         "other",
         elem ? { kind: e.kind, elem } : undefined
       )
@@ -86,19 +87,26 @@ export const aggregateValue = (e: Composite, expected: IrType | undefined, ctx: 
     case "map": {
       const t = hint?.kind === "map" ? hint : undefined
       if (!t) return e.entries.length ? cannotEncode() : term(e)
-      return term({ ...e, entries: e.entries.map(({ key, value: v }) => ({ key: collectionKey(t.key, value(key, t.key), ctx), value: component(t.value, v) })) }, "other", t)
+      return term(
+        {
+          ...e,
+          entries: await mapAsync(e.entries, async ({ key, value: v }) => ({ key: collectionKey(t.key, await value(key, t.key), ctx), value: await component(t.value, v) })),
+        },
+        "other",
+        t
+      )
     }
     case "tuple": {
-      const types = e.elems.map((item, i) => (hint?.kind === "tuple" ? hint.elems[i] : undefined) ?? value(item).type ?? cannotEncode())
-      return term({ ...e, elems: e.elems.map((item, i) => component(types[i]!, item)) }, "other", { kind: "tuple", elems: types })
+      const types = await mapAsync(e.elems, async (item, i) => (hint?.kind === "tuple" ? hint.elems[i] : undefined) ?? (await value(item)).type ?? cannotEncode())
+      return term({ ...e, elems: await mapAsync(e.elems, async (item, i) => await component(types[i]!, item)) }, "other", { kind: "tuple", elems: types })
     }
     case "tupleItem": {
-      const target = value(e.target)
+      const target = await value(e.target)
       return term({ ...e, target: aggregate(target) }, physical(e.type), e.type)
     }
     case "indexUpdate":
     case "index": {
-      const target = value(e.target)
+      const target = await value(e.target)
       const t = base(target.type)
       const elem =
         t?.kind === "seq"
@@ -111,10 +119,10 @@ export const aggregateValue = (e: Composite, expected: IrType | undefined, ctx: 
                 ? t.elems[e.index.value]
                 : undefined
       if (!elem) return cannotEncode()
-      const key = t?.kind === "map" ? collectionKey(t.key, value(e.index, t.key), ctx) : index(value(e.index))
+      const key = t?.kind === "map" ? collectionKey(t.key, await value(e.index, t.key), ctx) : index(await value(e.index))
       return e.kind === "index"
         ? term({ ...e, target: aggregate(target), index: key }, physical(elem), elem)
-        : term({ ...e, target: aggregate(target), index: key, value: component(elem, e.value) }, "other", t)
+        : term({ ...e, target: aggregate(target), index: key, value: await component(elem, e.value) }, "other", t)
     }
   }
 }

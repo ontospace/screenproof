@@ -25,14 +25,14 @@ export type { SolidDetailKind, SolidExtractionResult, SolidObligation, SolidObli
 export const hasSolidImportCue = (code: string): boolean => SOLID_CUE_SUBSTRINGS.some((s) => code.includes(s))
 
 /** Extract SolidJS reactive owner and tracking obligations from a single parsed source file. */
-export const extractSolidFromSourceFile = (ts: TsModule, file: string, sf: TsSourceFile): SolidExtractionResult => {
+export const extractSolidFromSourceFile = async (ts: TsModule, file: string, sf: TsSourceFile): Promise<SolidExtractionResult> => {
   const { aliases, imports } = collectSolidImports(ts, sf)
   if (imports.length === 0) return { filesScanned: 0, obligations: [], imports: [] }
   const env = collectSignals(ts, sf, aliases)
   const ctx: ExtractCtx = { ts, sf, file, aliases, env, obligations: [], edges: [], counter: 0 }
-  const program = lowerReactiveProgram(ts, sf, "solid")
-  extractSolidPropModels(ctx, program)
-  for (const site of analyzeReactiveCycles(program)) {
+  const program = await lowerReactiveProgram(ts, sf, "solid")
+  await extractSolidPropModels(ctx, program)
+  for (const site of await analyzeReactiveCycles(program)) {
     const safe = site.decision.status === "proved"
     emit(
       ctx,

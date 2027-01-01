@@ -45,8 +45,8 @@ describe("static audit, invariant strength, and receipt generation", () => {
     }
   })
 
-  test("auditBundleSecurity flags leaked secret, javascript: URL, inline script, and missing CSP", () => {
-    const report = auditBundleSecurity([
+  test("auditBundleSecurity flags leaked secret, javascript: URL, inline script, and missing CSP", async () => {
+    const report = await auditBundleSecurity([
       { path: "index.html", content: `<html><body><script>alert(1)</script><a href="javascript:void(0)">x</a></body></html>` },
       { path: "app.js", content: `const k = "AKIA1234567890ABCDEF"` },
     ])

@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
@@ -31,12 +32,12 @@ describe("contract-parity across core rule modules", () => {
     expect(CORE_CONTRACT_FILES.length).toBe(14)
     for (const rel of CORE_CONTRACT_FILES) {
       const code = readFileSync(join(ROOT, rel), "utf8")
-      const parsed = parseContractLines(ts, code, rel)
+      const parsed = await parseContractLines(ts, code, rel)
       expect(parsed.directives.length).toBeGreaterThan(0)
       expect(parsed.findings.filter((f) => f.ruleId === "ts/contract-assume-forbidden")).toHaveLength(0)
 
-      const sf = ts.createSourceFile(rel, code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
-      const mod = lowerTsModule(ts, sf)
+      const sf = await parseSource(rel, code)
+      const mod = await lowerTsModule(ts, sf)
       const unread = mod.findings.filter((f) => f.ruleId === "ts/contract-unread-annotation")
       expect(unread, `Unexpected unread annotations in ${rel}: ${unread.map((u) => u.message).join("; ")}`).toHaveLength(0)
       expect(mod.functions.some((f) => f.hasContracts)).toBe(true)

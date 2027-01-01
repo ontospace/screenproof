@@ -1,4 +1,4 @@
-import type TS from "typescript"
+import type * as TS from "../../lang/ts"
 import { always, both, negate, never, searchCondition, type RouteCondition } from "../../check/routing/condition"
 import { lineOf } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
@@ -55,7 +55,7 @@ export type NativeCall = (
   args: readonly Datum[],
   state: FlowState,
   site: TS.CallExpression | TS.NewExpression
-) => readonly Outcome[] | undefined
+) => Promise<readonly Outcome[] | undefined>
 export type NativeRead = (base: Datum, key: string, state: FlowState, site: TS.Node) => Datum | undefined
 
 export interface FlowHooks {
@@ -70,8 +70,8 @@ export interface FlowRuntime {
   readonly hooks: FlowHooks
   readonly tests: Map<string, Test>
   readonly inputs: Map<string, Extract<Datum, { kind: "symbolic" }>>
-  readonly evaluate: (state: FlowState, expr: TS.Expression) => readonly Outcome[]
-  readonly invoke: (state: FlowState, fn: FunctionNode | Extract<Datum, { kind: "function" }>, args: readonly Datum[]) => readonly Outcome[]
+  readonly evaluate: (state: FlowState, expr: TS.Expression) => Promise<readonly Outcome[]>
+  readonly invoke: (state: FlowState, fn: FunctionNode | Extract<Datum, { kind: "function" }>, args: readonly Datum[]) => Promise<readonly Outcome[]>
   readonly input: (node: TS.Node, label: string, key?: string) => Extract<Datum, { kind: "symbolic" }>
   readonly activation: () => number
   readonly alloc: (state: FlowState, array: boolean, fields: Iterable<readonly [string, Datum]>) => Datum
@@ -216,9 +216,9 @@ const nearestVariable = (ts: typeof TS, node: TS.Node): TS.VariableDeclaration |
   return undefined
 }
 
-export const bindSlot = (rt: FlowRuntime, state: FlowState, node: TS.Identifier): string | undefined => {
-  const sym = rt.program.symbolOf(node)
-  const id = rt.program.symbolId(node)
+export const bindSlot = async (rt: FlowRuntime, state: FlowState, node: TS.Identifier): Promise<string | undefined> => {
+  const sym = await rt.program.symbolOf(node)
+  const id = await rt.program.symbolId(node)
   if (id === undefined) return undefined
   const { ts } = rt.program
   const declaration = sym?.valueDeclaration ?? sym?.declarations?.[0]

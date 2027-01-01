@@ -31,7 +31,7 @@ const fromDiagnostic = (code: CssRuleId, diagnostic: RuleDiagnostic, counterexam
 
 const cssAnalysis: Analysis = {
   phase: "extract",
-  run: (options): Promise<AnalysisReport> => {
+  run: async (options): Promise<AnalysisReport> => {
     const kinds = new Set((Object.keys(cssRuleIds) as CssRuleKind[]).filter((kind) => options.enabledRuleIds.has(cssRuleIds[kind])))
     if (kinds.size === 0 || !(appliesToCss(options.project) || (kinds.has("focus") && appliesToCssGeometry(options.project)))) return Promise.resolve(emptyAnalysis())
     const paths = [...new Set([...(options.allProjectPaths ?? []), ...options.project.files])]

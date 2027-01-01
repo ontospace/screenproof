@@ -1,3 +1,4 @@
+import { isTypeOnlyImport } from "../lang/ts/compat"
 import { defineCompilerPlugin } from "../kernel/analysis"
 import { isCodeRel, type TsModule, type TsSourceFile } from "../verify/ast-utils"
 import type { HydrationOptions, HydrationReport } from "../verify/hydration"
@@ -12,7 +13,7 @@ const serverEntry = (ts: TsModule, sf: TsSourceFile, ssr: boolean | undefined): 
   let native = false
   let server = false
   for (const statement of sf.statements) {
-    if (ts.isImportDeclaration(statement) && !statement.importClause?.isTypeOnly && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+    if (ts.isImportDeclaration(statement) && !isTypeOnlyImport(statement.importClause) && ts.isStringLiteralLike(statement.moduleSpecifier)) {
       const from = statement.moduleSpecifier.text
       if (from === "react-native" || from === "expo" || from.startsWith("expo-")) native = true
       if (from === "react-dom/server" || from.startsWith("react-server-dom") || from.startsWith("next/") || from.startsWith("@remix-run/")) server = true
@@ -60,7 +61,7 @@ export const makeRenderPlugin = (code: typeof hydration | typeof cost, verify: R
         },
       },
     ],
-    run: (input) => {
+    run: async (input) => {
       const settings = input.options?.get(code)
       const maxDomNodes = settings?.maxDomNodes
       const maxListLength = settings?.maxListLength

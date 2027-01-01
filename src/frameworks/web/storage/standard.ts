@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "./model"
 import type { Frame, Vm } from "./vm"
 import {
@@ -134,7 +134,7 @@ const encodeJson = (value: Value, node: Node, reads: Set<number>, path: Set<Reco
 const adopt = (vm: Vm, frame: Frame, promise: Future, next: Future, fn: Value, node: Node, original?: boolean): void => {
   next.dependencies = [promise]
   vm.schedule.observe(promise, (completion) => {
-    vm.schedule.microtask(frame.realm, "Run promise reaction", function* () {
+    vm.schedule.microtask(frame.realm, "Run promise reaction", async function* () {
       if (!vm.callable(fn) || (original !== undefined && completion.ok !== original)) {
         vm.schedule.settle(next, completion)
         return
@@ -155,7 +155,7 @@ const adopt = (vm: Vm, frame: Frame, promise: Future, next: Future, fn: Value, n
   })
 }
 
-const promiseCall = function* (vm: Vm, target: Builtin, args: readonly Value[], node: Node, frame: Frame, constructing: boolean): Run {
+const promiseCall = async function* (vm: Vm, target: Builtin, args: readonly Value[], node: Node, frame: Frame, constructing: boolean): Run {
   const promise = new Future()
   const first = args[0] ?? undef
   if (target.name === "Promise" && constructing) {
@@ -231,7 +231,7 @@ const promiseCall = function* (vm: Vm, target: Builtin, args: readonly Value[], 
 const resolverEffects = new WeakMap<Builtin, (value: Value) => void>()
 const boundFunctions = new WeakMap<Builtin, { readonly target: Value; readonly receiver: Value; readonly arguments: readonly Value[] }>()
 
-const arrayCall = function* (vm: Vm, target: Builtin, receiver: ListValue, args: readonly Value[], frame: Frame, node: Node): Run {
+const arrayCall = async function* (vm: Vm, target: Builtin, receiver: ListValue, args: readonly Value[], frame: Frame, node: Node): Run {
   const first = args[0] ?? undef
   const list = receiver.elements
   const method = target.name.slice("array.".length)
@@ -256,7 +256,7 @@ const arrayCall = function* (vm: Vm, target: Builtin, receiver: ListValue, args:
   return method === "map" ? new ListValue(result) : undef
 }
 
-export const standardCall = function* (vm: Vm, target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run {
+export const standardCall = async function* (vm: Vm, target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run {
   const name = target.name
   const first = args[0] ?? undef
   const second = args[1] ?? undef

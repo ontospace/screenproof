@@ -1,4 +1,4 @@
-import type { BinaryExpression, Expression, Node } from "typescript"
+import type { BinaryExpression, Expression, Node } from "../../../lang/ts"
 import { primitive, scalar, isScalar, identityEquals, readsOf, RecordValue, type Primitive, type Run, type Value } from "../storage/values"
 import type { Frame } from "../storage/vm"
 import { DRIFT, LoopOpaque, type Site } from "./model"
@@ -91,7 +91,7 @@ const primitiveOp = (op: string, left: Primitive, right: Primitive): Primitive =
   }
 }
 
-export const evaluateBinary = function* (vm: LoopVm, node: BinaryExpression, frame: Frame): Run {
+export const evaluateBinary = async function* (vm: LoopVm, node: BinaryExpression, frame: Frame): Run {
   vm.loop.tick()
   const op = node.operatorToken.getText()
   const left = yield* vm.eval(node.left, frame)

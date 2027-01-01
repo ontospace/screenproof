@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { runAutoProofs } from "../src/verify/auto-proof"
 
-const run = (code: string, path = "variants.ts") => runAutoProofs([{ path, code }])
+const run = async (code: string, path = "variants.ts") => runAutoProofs([{ path, code }])
 
 describe("auto-proof variants: t1-t8 exact probe cases", () => {
   test("catches t1-t6 and proves t7-t8 with zero false positives", async () => {

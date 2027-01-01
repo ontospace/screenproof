@@ -12,7 +12,7 @@ const isCatchCodeAccess = (ts: TsModule, raw: TsExpression, catchParam: string):
     ts.isPropertyAccessExpression(e) &&
     e.name.text === "code" &&
     ts.isIdentifier(unwrapExpr(ts, e.expression)) &&
-    (unwrapExpr(ts, e.expression) as import("typescript").Identifier).text === catchParam
+    (unwrapExpr(ts, e.expression) as import("../../lang/ts").Identifier).text === catchParam
   )
 }
 
@@ -30,22 +30,22 @@ const constLitVal = (ts: TsModule, raw: TsExpression): string | number | boolean
 const combineBool = (isAnd: boolean, l: boolean | undefined, r: boolean | undefined): boolean | undefined =>
   isAnd ? (l === false || r === false ? false : l && r ? true : undefined) : l || r ? true : l === false && r === false ? false : undefined
 
-const evalConstBool = (ctx: ExtractCtx, raw: TsExpression): boolean | undefined => {
+const evalConstBool = async (ctx: ExtractCtx, raw: TsExpression): Promise<boolean | undefined> => {
   const { ts } = ctx
   const e = unwrapExpr(ts, raw)
-  const known = ctx.prog?.isKnownConstantBool(e)
+  const known = await ctx.prog?.isKnownConstantBool(e)
   if (known !== undefined) return known
   const lit = constLitVal(ts, e)
   if (lit !== undefined) return Boolean(lit)
   if (ts.isIdentifier(e) && e.text === "undefined") return false
   if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
-    const inner = evalConstBool(ctx, e.operand)
+    const inner = await evalConstBool(ctx, e.operand)
     return inner === undefined ? undefined : !inner
   }
   if (!ts.isBinaryExpression(e)) return undefined
   const op = e.operatorToken.kind
   if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
-    return combineBool(op === ts.SyntaxKind.AmpersandAmpersandToken, evalConstBool(ctx, e.left), evalConstBool(ctx, e.right))
+    return combineBool(op === ts.SyntaxKind.AmpersandAmpersandToken, await evalConstBool(ctx, e.left), await evalConstBool(ctx, e.right))
   }
   const [lv, rv] = [constLitVal(ts, e.left), constLitVal(ts, e.right)]
   if (lv === undefined || rv === undefined) return undefined
@@ -53,28 +53,28 @@ const evalConstBool = (ctx: ExtractCtx, raw: TsExpression): boolean | undefined 
   return op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken ? lv !== rv : undefined
 }
 
-const matchCodeComparison = (ctx: ExtractCtx, raw: TsExpression, catchParam: string): { readonly code: string; readonly negated: boolean } | undefined => {
+const matchCodeComparison = async (ctx: ExtractCtx, raw: TsExpression, catchParam: string): Promise<{ readonly code: string; readonly negated: boolean } | undefined> => {
   const { ts } = ctx
   const e = unwrapExpr(ts, raw)
-  if (evalConstBool(ctx, e) === false) return undefined
+  if ((await evalConstBool(ctx, e)) === false) return undefined
   if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
-    const inner = matchCodeComparison(ctx, e.operand, catchParam)
+    const inner = await matchCodeComparison(ctx, e.operand, catchParam)
     return inner !== undefined ? { code: inner.code, negated: !inner.negated } : undefined
   }
   if (!ts.isBinaryExpression(e)) return undefined
   const op = e.operatorToken.kind
   if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
-    if (evalConstBool(ctx, e.left) === false || evalConstBool(ctx, e.right) === false) return undefined
-    const l = matchCodeComparison(ctx, e.left, catchParam)
+    if ((await evalConstBool(ctx, e.left)) === false || (await evalConstBool(ctx, e.right)) === false) return undefined
+    const l = await matchCodeComparison(ctx, e.left, catchParam)
     if (l !== undefined && !l.negated) return l
-    const r = matchCodeComparison(ctx, e.right, catchParam)
+    const r = await matchCodeComparison(ctx, e.right, catchParam)
     return r !== undefined && !r.negated ? r : undefined
   }
   if (op === ts.SyntaxKind.BarBarToken) {
-    if (evalConstBool(ctx, e.left) === true || evalConstBool(ctx, e.right) === true) return undefined
-    const l = matchCodeComparison(ctx, e.left, catchParam)
+    if ((await evalConstBool(ctx, e.left)) === true || (await evalConstBool(ctx, e.right)) === true) return undefined
+    const l = await matchCodeComparison(ctx, e.left, catchParam)
     if (l !== undefined && l.negated) return l
-    const r = matchCodeComparison(ctx, e.right, catchParam)
+    const r = await matchCodeComparison(ctx, e.right, catchParam)
     return r !== undefined && r.negated ? r : undefined
   }
   const isEq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken
@@ -84,12 +84,12 @@ const matchCodeComparison = (ctx: ExtractCtx, raw: TsExpression, catchParam: str
   return code !== undefined ? { code, negated: isNeq } : undefined
 }
 
-const stmtListOf = (ts: TsModule, stmt: import("typescript").Statement): readonly import("typescript").Statement[] => (ts.isBlock(stmt) ? stmt.statements : [stmt])
+const stmtListOf = (ts: TsModule, stmt: import("../../lang/ts").Statement): readonly import("../../lang/ts").Statement[] => (ts.isBlock(stmt) ? stmt.statements : [stmt])
 
-const hasRetryReadCall = (ctx: ExtractCtx, node: TsNode): boolean => {
+const hasRetryReadCall = async (ctx: ExtractCtx, node: TsNode): Promise<boolean> => {
   let found = false
-  walkLocal(ctx.ts, node, (n) => {
-    const p = parsePrismaCall(ctx, n)
+  await walkLocal(ctx.ts, node, async (n) => {
+    const p = await parsePrismaCall(ctx, n)
     if (p !== undefined && PRISMA_RETRY_READ_METHODS.has(p.method)) found = true
   })
   return found
@@ -110,21 +110,21 @@ const isNullCheckedIdent = (ts: TsModule, raw: TsExpression, name: string): bool
   return false
 }
 
-const stmtsReturnBoundVar = (ts: TsModule, stmts: readonly import("typescript").Statement[], name: string): boolean =>
+const stmtsReturnBoundVar = (ts: TsModule, stmts: readonly import("../../lang/ts").Statement[], name: string): boolean =>
   stmts.some(
     (s) =>
       ts.isReturnStatement(s) &&
       s.expression !== undefined &&
       ts.isIdentifier(unwrapExpr(ts, s.expression)) &&
-      (unwrapExpr(ts, s.expression) as import("typescript").Identifier).text === name
+      (unwrapExpr(ts, s.expression) as import("../../lang/ts").Identifier).text === name
   )
 
-const hasBoundRetryReturn = (ctx: ExtractCtx, stmts: readonly import("typescript").Statement[]): boolean => {
+const hasBoundRetryReturn = async (ctx: ExtractCtx, stmts: readonly import("../../lang/ts").Statement[]): Promise<boolean> => {
   const bound = new Set<string>()
   for (const s of stmts) {
     if (ctx.ts.isVariableStatement(s)) {
       for (const d of s.declarationList.declarations) {
-        if (ctx.ts.isIdentifier(d.name) && d.initializer !== undefined && hasRetryReadCall(ctx, d.initializer)) bound.add(d.name.text)
+        if (ctx.ts.isIdentifier(d.name) && d.initializer !== undefined && (await hasRetryReadCall(ctx, d.initializer))) bound.add(d.name.text)
       }
       continue
     }
@@ -137,34 +137,34 @@ const hasBoundRetryReturn = (ctx: ExtractCtx, stmts: readonly import("typescript
   return false
 }
 
-const classifyRecoveryStmts = (ctx: ExtractCtx, stmts: readonly import("typescript").Statement[]): CatchRecoveryAction => {
+const classifyRecoveryStmts = async (ctx: ExtractCtx, stmts: readonly import("../../lang/ts").Statement[]): Promise<CatchRecoveryAction> => {
   let sawRetry = false
   for (const s of stmts) {
     if (ctx.ts.isThrowStatement(s)) return "rethrow"
     if (ctx.ts.isReturnStatement(s)) return "return"
     if (ctx.ts.isContinueStatement(s)) return "continue"
     if (ctx.ts.isBlock(s)) {
-      const inner = classifyRecoveryStmts(ctx, s.statements)
+      const inner = await classifyRecoveryStmts(ctx, s.statements)
       if (inner === "retry-read") sawRetry = true
       else if (inner !== "none") return inner
       continue
     }
-    if (hasRetryReadCall(ctx, s)) sawRetry = true
+    if (await hasRetryReadCall(ctx, s)) sawRetry = true
   }
   return sawRetry ? "retry-read" : "none"
 }
 
-const stmtsAlwaysThrow = (ctx: ExtractCtx, stmts: readonly import("typescript").Statement[]): boolean => {
+const stmtsAlwaysThrow = async (ctx: ExtractCtx, stmts: readonly import("../../lang/ts").Statement[]): Promise<boolean> => {
   for (const s of stmts) {
     if (ctx.ts.isReturnStatement(s) || ctx.ts.isContinueStatement(s)) return false
     if (ctx.ts.isThrowStatement(s)) return true
-    if (ctx.ts.isBlock(s) && stmtsAlwaysThrow(ctx, s.statements)) return true
-    if (ctx.ts.isIfStatement(s) && evalConstBool(ctx, s.expression) === true && stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement))) return true
+    if (ctx.ts.isBlock(s) && (await stmtsAlwaysThrow(ctx, s.statements))) return true
+    if (ctx.ts.isIfStatement(s) && (await evalConstBool(ctx, s.expression)) === true && (await stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement)))) return true
     if (
       ctx.ts.isIfStatement(s) &&
       s.elseStatement !== undefined &&
-      stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement)) &&
-      stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.elseStatement))
+      (await stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement))) &&
+      (await stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.elseStatement)))
     ) {
       return true
     }
@@ -172,37 +172,37 @@ const stmtsAlwaysThrow = (ctx: ExtractCtx, stmts: readonly import("typescript").
   return false
 }
 
-const inspectCatchClause = (ctx: ExtractCtx, clause: import("typescript").CatchClause): PrismaCatchIr => {
+const inspectCatchClause = async (ctx: ExtractCtx, clause: import("../../lang/ts").CatchClause): Promise<PrismaCatchIr> => {
   const paramNode = clause.variableDeclaration?.name
   const catchParam = paramNode !== undefined && ctx.ts.isIdentifier(paramNode) ? paramNode.text : undefined
-  if (catchParam === undefined) return { present: true, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: stmtsAlwaysThrow(ctx, clause.block.statements) }
+  if (catchParam === undefined) return { present: true, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: await stmtsAlwaysThrow(ctx, clause.block.statements) }
   const stmts = clause.block.statements
   for (let i = 0; i < stmts.length; i += 1) {
     const s = stmts[i]!
     if (!ctx.ts.isIfStatement(s)) continue
-    const cmp = matchCodeComparison(ctx, s.expression, catchParam)
+    const cmp = await matchCodeComparison(ctx, s.expression, catchParam)
     if (cmp === undefined) continue
     if (!cmp.negated) {
       const thenStmts = stmtListOf(ctx.ts, s.thenStatement)
-      const action = classifyRecoveryStmts(ctx, thenStmts)
-      const recovered = action === "retry-read" && hasBoundRetryReturn(ctx, thenStmts)
-      const fallsThrough = !recovered && (action === "none" || action === "retry-read") && stmtsAlwaysThrow(ctx, stmts.slice(i + 1))
+      const action = await classifyRecoveryStmts(ctx, thenStmts)
+      const recovered = action === "retry-read" && (await hasBoundRetryReturn(ctx, thenStmts))
+      const fallsThrough = !recovered && (action === "none" || action === "retry-read") && (await stmtsAlwaysThrow(ctx, stmts.slice(i + 1)))
       return { present: true, catchParam, checksCodeEq: true, comparedCode: cmp.code, recoveryAction: action, fallsThroughToRethrow: fallsThrough }
     }
-    if (stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement))) {
+    if (await stmtsAlwaysThrow(ctx, stmtListOf(ctx.ts, s.thenStatement))) {
       const afterStmts = s.elseStatement !== undefined ? [...stmtListOf(ctx.ts, s.elseStatement), ...stmts.slice(i + 1)] : stmts.slice(i + 1)
-      const action = classifyRecoveryStmts(ctx, afterStmts)
+      const action = await classifyRecoveryStmts(ctx, afterStmts)
       return { present: true, catchParam, checksCodeEq: true, comparedCode: cmp.code, recoveryAction: action, fallsThroughToRethrow: action === "rethrow" }
     }
   }
-  return { present: true, catchParam, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: stmtsAlwaysThrow(ctx, stmts) }
+  return { present: true, catchParam, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: await stmtsAlwaysThrow(ctx, stmts) }
 }
 
 /** Inspect the nearest enclosing `try/catch` (within the same function) for a `.code === "P2002"` recovery guard. */
-export const extractEnclosingCatchIr = (ctx: ExtractCtx, node: TsNode): PrismaCatchIr => {
+export const extractEnclosingCatchIr = async (ctx: ExtractCtx, node: TsNode): Promise<PrismaCatchIr> => {
   let cur: TsNode | undefined = node.parent
   while (cur !== undefined && !isFn(ctx.ts, cur)) {
-    if (ctx.ts.isTryStatement(cur) && cur.catchClause !== undefined) return inspectCatchClause(ctx, cur.catchClause)
+    if (ctx.ts.isTryStatement(cur) && cur.catchClause !== undefined) return await inspectCatchClause(ctx, cur.catchClause)
     cur = cur.parent
   }
   return { present: false, checksCodeEq: false, recoveryAction: "none", fallsThroughToRethrow: false }
@@ -216,10 +216,10 @@ export const catchIrHandlesP2002 = (c: PrismaCatchIr): boolean =>
   (c.recoveryAction === "return" || c.recoveryAction === "retry-read" || c.recoveryAction === "continue")
 
 /** Check create-first `try { ... create(...) } catch (e) { ... }` sites that attempt P2002 handling or retry reads. */
-export const checkCreateFirstCatchRecovery = (ctx: ExtractCtx, createCall: PrismaCall): void => {
+export const checkCreateFirstCatchRecovery = async (ctx: ExtractCtx, createCall: PrismaCall): Promise<void> => {
   if (hasIgnoreComment(ctx, createCall.node)) return
   let cur: TsNode | undefined = createCall.node.parent
-  let tryNode: import("typescript").TryStatement | undefined
+  let tryNode: import("../../lang/ts").TryStatement | undefined
   while (cur !== undefined && !isFn(ctx.ts, cur)) {
     if (ctx.ts.isTryStatement(cur) && cur.catchClause !== undefined) {
       tryNode = cur
@@ -231,14 +231,14 @@ export const checkCreateFirstCatchRecovery = (ctx: ExtractCtx, createCall: Prism
   const catchBlock = tryNode.catchClause.block
   let hasP2002Lit = false
   let catchRead: PrismaCall | undefined
-  walkLocal(ctx.ts, catchBlock, (n) => {
+  await walkLocal(ctx.ts, catchBlock, async (n) => {
     if (ctx.ts.isStringLiteralLike(n) && n.text === "P2002") hasP2002Lit = true
-    const p = parsePrismaCall(ctx, n)
+    const p = await parsePrismaCall(ctx, n)
     if (catchRead === undefined && p !== undefined && p.model === createCall.model && PRISMA_RETRY_READ_METHODS.has(p.method)) catchRead = p
   })
   if (!hasP2002Lit && catchRead === undefined) return
-  const tx = enclosingTxInfo(ctx, createCall.node)
-  const catchInfo = inspectCatchClause(ctx, tryNode.catchClause)
+  const tx = await enclosingTxInfo(ctx, createCall.node)
+  const catchInfo = await inspectCatchClause(ctx, tryNode.catchClause)
   const raceIr: PrismaRaceIr = {
     model: createCall.model,
     findMethod: catchRead?.method ?? "create",
@@ -251,7 +251,7 @@ export const checkCreateFirstCatchRecovery = (ctx: ExtractCtx, createCall: Prism
     createUsesTxClient: tx.cbParam !== undefined && createCall.clientText === tx.cbParam,
     guardChecksAbsent: true,
     catchInfo,
-    plan: extractRacePlan(ctx, createCall),
+    plan: await extractRacePlan(ctx, createCall),
   }
   const safe = catchIrHandlesP2002(catchInfo)
   const mode = safe ? "UniqueConstraintRetry" : "UnguardedFindThenCreate"
@@ -268,9 +268,9 @@ export const checkCreateFirstCatchRecovery = (ctx: ExtractCtx, createCall: Prism
 }
 
 /** Emit a safe `prisma/find-then-create-race` obligation for an atomic Prisma `upsert()` call. */
-export const emitUpsertSafe = (ctx: ExtractCtx, pCall: PrismaCall): void => {
+export const emitUpsertSafe = async (ctx: ExtractCtx, pCall: PrismaCall): Promise<void> => {
   if (pCall.method !== "upsert" || hasIgnoreComment(ctx, pCall.node)) return
-  const tx = enclosingTxInfo(ctx, pCall.node)
+  const tx = await enclosingTxInfo(ctx, pCall.node)
   const raceIr: PrismaRaceIr = {
     model: pCall.model,
     findMethod: "upsert",
@@ -282,8 +282,8 @@ export const emitUpsertSafe = (ctx: ExtractCtx, pCall: PrismaCall): void => {
     findUsesTxClient: tx.cbParam !== undefined && pCall.clientText === tx.cbParam,
     createUsesTxClient: tx.cbParam !== undefined && pCall.clientText === tx.cbParam,
     guardChecksAbsent: true,
-    catchInfo: extractEnclosingCatchIr(ctx, pCall.node),
-    plan: extractRacePlan(ctx, pCall),
+    catchInfo: await extractEnclosingCatchIr(ctx, pCall.node),
+    plan: await extractRacePlan(ctx, pCall),
   }
   const msg = `Atomic upsert on "${pCall.model}" avoids find-then-create race.`
   pushOb(

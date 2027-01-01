@@ -1,3 +1,4 @@
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
 import { applyFunction, type Callable } from "./float-functions"
 import { invalidateShared, schedules } from "./float-reentry"
 import { opaqueEffects } from "./float-effects"
@@ -5,7 +6,7 @@ import { opaqueEffects } from "./float-effects"
 // promise does not enqueue a job until settlement. Subscribing to a settled
 // promise always queues, even when the handler is missing.
 import type { ExprHost } from "./float-expr"
-import { cloneFlow, OBJECT, UNDEF, value, type CallNode, type ExprFlow, type FloatModel, type FlowState, type Frame, type Value } from "./float-model"
+import { cloneFlow, OBJECT, UNDEF, value, type CallNode, type ExprFlow, type FloatModel, type FlowState, type Frame, type Value, textValue } from "./float-model"
 import { readIndexed } from "./float-array"
 import { constOf, literal } from "./float-terms"
 
@@ -62,22 +63,22 @@ const settle = (s: FlowState, id: number, result: Outcome) => {
   for (const reaction of record.pending) schedule(s, reaction, result)
 }
 
-const thenable = (s: FlowState, v: Value) => {
+const thenable = async (s: FlowState, v: Value) => {
   if (v.kind === "opaque") return true
   if (v.kind !== "ref") return false
   const obj = s.heap.get(v.id)
   if (!obj || obj.getters?.has("then") || obj.openFields || obj.computed?.length) return true
   if (obj.fields.has("then")) return ["fn", "opaque", "known-object"].includes(obj.fields.get("then")!.kind)
-  return obj.kind === "record" && obj.external && (!obj.type || !!obj.type.getProperty("then"))
+  return obj.kind === "record" && obj.external && (!obj.type || !!(await obj.type.getProperty("then")))
 }
 
 // Awaiting an already evaluated, non-thenable module still yields to
 // queued jobs. If a job enqueues more work while the host resolves the
 // import, the resulting ordering is outside this single replay schedule.
-export const awaitNamespace = (host: ExprHost, s: FlowState, ns: Value, call: CallNode, frame?: Frame): ExprFlow[] => {
+export const awaitNamespace = async (host: ExprHost, s: FlowState, ns: Value, call: CallNode, frame?: Frame): Promise<ExprFlow[]> => {
   const id = make(host.model, s)
   settle(s, id, fulfill(ns))
-  return suspend(host, s, asValue(id), call, frame).map((p) => {
+  return (await suspend(host, s, asValue(id), call, frame)).map((p) => {
     if (queue(p.state).tasks.length) p.state.gaps.add("nested jobs race the dynamic import continuation")
     return p
   })
@@ -85,30 +86,30 @@ export const awaitNamespace = (host: ExprHost, s: FlowState, ns: Value, call: Ca
 
 // Resolving with another native promise adopts its eventual outcome in an
 // assimilation job. Resolving with the promise itself rejects with TypeError.
-const resolve = (m: FloatModel, s: FlowState, id: number, item: Value, call: CallNode) => {
+const resolve = async (m: FloatModel, s: FlowState, id: number, item: Value, call: CallNode) => {
   if (item.kind === "promise") {
     if (item.id === id) settle(s, id, reject(OBJECT))
     else schedule(s, { kind: "defer", source: item.id, output: id }, fulfill(UNDEF))
-  } else if (thenable(s, item)) {
+  } else if (await thenable(s, item)) {
     const handler = ownThen(s, item)
     if (handler) {
       schedule(s, { kind: "assimilate", output: id, self: item, handler, call }, fulfill(UNDEF))
       return
     }
     s.gaps.add("thenable resolution requires its then method")
-    m.opaqueEffects(s, "thenable assimilation", [item], false)
+    await m.opaqueEffects(s, "thenable assimilation", [item], false)
   } else settle(s, id, fulfill(item))
 }
-export const settledPromise = (m: FloatModel, s: FlowState, item: Value, call: CallNode, rejected = false) => {
+export const settledPromise = async (m: FloatModel, s: FlowState, item: Value, call: CallNode, rejected = false) => {
   const id = make(m, s)
   if (rejected) settle(s, id, reject(item))
-  else resolve(m, s, id, item, call)
+  else await resolve(m, s, id, item, call)
   return asValue(id)
 }
-const adopt = (m: FloatModel, s: FlowState, v: Value, call: CallNode) => (v.kind === "promise" ? v.id : subscribeValue(m, s, v, call))
-const subscribeValue = (m: FloatModel, s: FlowState, v: Value, call: CallNode) => {
+const adopt = async (m: FloatModel, s: FlowState, v: Value, call: CallNode) => (v.kind === "promise" ? v.id : await subscribeValue(m, s, v, call))
+const subscribeValue = async (m: FloatModel, s: FlowState, v: Value, call: CallNode) => {
   const id = make(m, s)
-  resolve(m, s, id, v, call)
+  await resolve(m, s, id, v, call)
   return id
 }
 
@@ -149,7 +150,7 @@ const aggregate = (m: FloatModel, s: FlowState, op: Extract<Reaction, { kind: "a
   if (next.answers.size === g.size) finishGroup(m, s, next)
 }
 
-export const promiseCall = (m: FloatModel, s: FlowState, call: CallNode, kind: string, recv: Value | undefined, args: readonly Value[]): Value | undefined => {
+export const promiseCall = async (m: FloatModel, s: FlowState, call: CallNode, kind: string, recv: Value | undefined, args: readonly Value[]): Promise<Value | undefined> => {
   const v = args[0] ?? UNDEF
   if (kind === "queueMicrotask") {
     schedule(s, { kind: "microtask", handler: v, call }, fulfill(UNDEF))
@@ -162,8 +163,8 @@ export const promiseCall = (m: FloatModel, s: FlowState, call: CallNode, kind: s
     register(s, recv.id, kind === "finally" ? { ...invoke, always: v } : kind === "catch" ? { ...invoke, fail: v } : { ...invoke, ok: v, fail: args[1] ?? UNDEF })
     return asValue(output)
   }
-  if (kind === "resolve") return v.kind === "promise" ? v : settledPromise(m, s, v, call)
-  if (kind === "reject") return settledPromise(m, s, v, call, true)
+  if (kind === "resolve") return v.kind === "promise" ? v : await settledPromise(m, s, v, call)
+  if (kind === "reject") return await settledPromise(m, s, v, call, true)
   if (kind === "race" || kind === "all" || kind === "allSettled" || kind === "any") {
     const store = v.kind === "ref" ? s.heap.get(v.id) : undefined
     const n = store?.kind === "array" && store.length ? constOf(store.length) : undefined
@@ -171,18 +172,17 @@ export const promiseCall = (m: FloatModel, s: FlowState, call: CallNode, kind: s
     const output = make(m, s)
     const group = { kind, output, size: n, answers: new Map<number, Outcome>() } satisfies Group
     setGroup(s, group)
-    for (let i = 0; i < n; i++) register(s, adopt(m, s, readIndexed(m, s, v, literal(i)), call), { kind: "aggregate", group: output, index: i })
+    for (let i = 0; i < n; i++) register(s, await adopt(m, s, await readIndexed(m, s, v, literal(i)), call), { kind: "aggregate", group: output, index: i })
     if (!n && kind !== "race") finishGroup(m, s, group)
     return asValue(output)
   }
   return
 }
-import { textValue } from "./float-model"
 
-const processJob = (host: ExprHost, s: FlowState, task: Job, frame?: Frame): FlowState[] => {
+const processJob = async (host: ExprHost, s: FlowState, task: Job, frame?: Frame): Promise<FlowState[]> => {
   const { model: m } = host
   const { op, result } = task
-  if (op.kind === "assimilate") return executor(host, s, op.call, op.handler, op.output, frame, op.self)
+  if (op.kind === "assimilate") return await executor(host, s, op.call, op.handler, op.output, frame, op.self)
   if (op.kind === "forward") settle(s, op.output, result.rejected ? result : (op.restore ?? result))
   if (op.kind === "defer") register(s, op.source, { ...op, kind: "forward" })
   if (op.kind === "aggregate") aggregate(m, s, op, result)
@@ -190,21 +190,21 @@ const processJob = (host: ExprHost, s: FlowState, task: Job, frame?: Frame): Flo
     const handler = op.kind === "microtask" ? op.handler : (op.always ?? (result.rejected ? op.fail : op.ok))
     if (handler?.kind === "fn") {
       const args = op.kind === "microtask" || op.always ? [] : [result.item]
-      return applyFunction(host, handler, op.call, args, s, frame).map(({ state, value: v, thrown }) => {
+      return await mapAsync(await applyFunction(host, handler, op.call, args, s, frame), async ({ state, value: v, thrown }) => {
         if (op.kind === "handle") {
           if (thrown) settle(state, op.output, reject(v))
           else if (op.always) {
             const inner = make(m, state)
-            register(state, adopt(m, state, v, op.call), { kind: "forward", output: inner, restore: result })
-            resolve(m, state, op.output, asValue(inner), op.call)
-          } else resolve(m, state, op.output, v, op.call)
+            register(state, await adopt(m, state, v, op.call), { kind: "forward", output: inner, restore: result })
+            await resolve(m, state, op.output, asValue(inner), op.call)
+          } else await resolve(m, state, op.output, v, op.call)
         }
         return state
       })
     }
     if (handler?.kind === "opaque" || handler?.kind === "known-object") {
       s.gaps.add("unresolved microtask handler")
-      m.opaqueEffects(s, "microtask", [handler], false)
+      await m.opaqueEffects(s, "microtask", [handler], false)
     } else if (op.kind === "handle") settle(s, op.output, result)
   }
   return [s]
@@ -212,7 +212,7 @@ const processJob = (host: ExprHost, s: FlowState, task: Job, frame?: Frame): Flo
 
 // Stop at the continuation job. Jobs enqueued by earlier handlers can remain
 // pending across this await, and run only after the next suspension.
-const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false, arbitrary = false): ExprFlow[] => {
+const drain = async (host: ExprHost, s: FlowState, frame?: Frame, detached = false, arbitrary = false): Promise<ExprFlow[]> => {
   const m = host.model
   const todo = [s],
     exits: ExprFlow[] = []
@@ -233,26 +233,26 @@ const drain = (host: ExprHost, s: FlowState, frame?: Frame, detached = false, ar
     }
     if (task.op.kind === "resume") {
       exits.push({ state: current, value: task.result.item, ...(task.result.rejected ? { thrown: true as const } : {}) })
-    } else todo.push(...processJob(host, current, task, frame))
+    } else todo.push(...(await processJob(host, current, task, frame)))
   }
   return exits
 }
-export const finishJobs = (host: ExprHost, s: FlowState) => {
-  if (s.jobs?.tasks.length) drain(host, s, undefined, true, !host.model.replayingInput && !!host.model.sharedBindings.size)
+export const finishJobs = async (host: ExprHost, s: FlowState) => {
+  if (s.jobs?.tasks.length) await drain(host, s, undefined, true, !host.model.replayingInput && !!host.model.sharedBindings.size)
 }
 
-export const suspend = (host: ExprHost, s: FlowState, v: Value, call: CallNode, frame?: Frame): ExprFlow[] => {
+export const suspend = async (host: ExprHost, s: FlowState, v: Value, call: CallNode, frame?: Frame): Promise<ExprFlow[]> => {
   const m = host.model
   const local = v.kind === "promise" || !!ownThen(s, v)
-  if (local) register(s, adopt(m, s, v, call), { kind: "resume" })
+  if (local) register(s, await adopt(m, s, v, call), { kind: "resume" })
   else schedule(s, { kind: "resume" }, fulfill(v))
-  return schedules(host, s, call, frame, local || !thenable(s, v))
-    .flatMap(({ state, arbitrary }) => drain(host, state, frame, false, arbitrary))
-    .flatMap((p) => {
+  return await flatMapAsync(
+    await flatMapAsync(await schedules(host, s, call, frame, local || !(await thenable(s, v))), async ({ state, arbitrary }) => await drain(host, state, frame, false, arbitrary)),
+    async (p) => {
       const st = p.state
-      if (!m.replayingInput) opaqueEffects(m, st, "await", [], true, false, false)
-      else if (!local && thenable(st, v)) m.opaqueEffects(st, "external suspension", [], false)
-      if (local || !thenable(st, v)) return [p]
+      if (!m.replayingInput) await opaqueEffects(m, st, "await", [], true, false, false)
+      else if (!local && (await thenable(st, v))) await m.opaqueEffects(st, "external suspension", [], false)
+      if (local || !(await thenable(st, v))) return [p]
       const next = m.unknown("suspension value")
       if (st.jobs?.tasks.length) st.gaps.add("external suspension may reorder pending reactions")
       return st.catchDepth
@@ -261,7 +261,8 @@ export const suspend = (host: ExprHost, s: FlowState, v: Value, call: CallNode, 
             { state: cloneFlow(st), value: m.unknown("rejection"), thrown: true as const },
           ]
         : [{ state: st, value: next }]
-    })
+    }
+  )
 }
 
 const suspends = new WeakMap<import("./float-model").Fn, boolean>()
@@ -269,7 +270,7 @@ export const hasSuspension = (m: FloatModel, fn: import("./float-model").Fn) => 
   const cached = suspends.get(fn)
   if (cached !== undefined) return cached
   const { ts } = m
-  const scan = (node: import("typescript").Node): boolean => {
+  const scan = (node: import("../../lang/ts").Node): boolean => {
     if (ts.isFunctionLike(node)) return false
     if (ts.isAwaitExpression(node) || (ts.isForOfStatement(node) && node.awaitModifier)) return true
     return ts.forEachChild(node, scan) === true
@@ -283,20 +284,20 @@ export const hasSuspension = (m: FloatModel, fn: import("./float-model").Fn) => 
 // assimilating its argument. A later reject or executor throw must then be
 // ignored even when the adopted promise is still pending.
 type Settler = Extract<Value, { kind: "settler" }>
-export const callSettler = (m: FloatModel, s: FlowState, call: CallNode, fn: Settler, item: Value) => {
+export const callSettler = async (m: FloatModel, s: FlowState, call: CallNode, fn: Settler, item: Value) => {
   const q = queue(s)
   if (q.sealed.has(fn.token)) return
   s.jobs = { ...q, sealed: new Set(q.sealed).add(fn.token) }
   if (fn.reject) settle(s, fn.id, reject(item))
-  else resolve(m, s, fn.id, item, call)
+  else await resolve(m, s, fn.id, item, call)
 }
-const executor = (host: ExprHost, s: FlowState, call: CallNode, fn: Callable, id: number, frame?: Frame, self?: Value) => {
+const executor = async (host: ExprHost, s: FlowState, call: CallNode, fn: Callable, id: number, frame?: Frame, self?: Value) => {
   const m = host.model
   const token = m.nextPromise++
   const ok = value({ kind: "settler", token, id, reject: false })
   const fail = { ...ok, kind: "settler" as const, token, id, reject: true }
-  return applyFunction(host, fn, call, [ok, fail], s, frame, self).map((p) => {
-    if (p.thrown) callSettler(m, p.state, call, fail, p.value)
+  return await mapAsync(await applyFunction(host, fn, call, [ok, fail], s, frame, self), async (p) => {
+    if (p.thrown) await callSettler(m, p.state, call, fail, p.value)
     return p.state
   })
 }
@@ -308,14 +309,14 @@ const ownThen = (s: FlowState, item: Value) => {
   return f?.kind === "fn" ? f : undefined
 }
 
-export const newPromise = (host: ExprHost, s: FlowState, call: CallNode, body: Value, frame?: Frame): ExprFlow[] => {
+export const newPromise = async (host: ExprHost, s: FlowState, call: CallNode, body: Value, frame?: Frame): Promise<ExprFlow[]> => {
   const m = host.model
   if (body.kind === "opaque" || body.kind === "known-object") {
     s.gaps.add("promise executor is external")
-    m.opaqueEffects(s, "promise executor", [body], false)
+    await m.opaqueEffects(s, "promise executor", [body], false)
     return [{ state: s, value: m.unknown("promise executor result") }]
   }
   if (body.kind !== "fn") return [{ state: s, value: OBJECT, thrown: true }]
   const id = make(m, s)
-  return executor(host, s, call, body, id, frame).map((state) => ({ state, value: asValue(id) }))
+  return (await executor(host, s, call, body, id, frame)).map((state) => ({ state, value: asValue(id) }))
 }

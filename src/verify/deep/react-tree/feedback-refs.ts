@@ -15,7 +15,7 @@ export interface RefPlan {
 
 /** Refs and events share a host identity. Even an unchanged ref must
  * detach on deletion, while an unchanged host can receive another ref. */
-export const planRefs = (state: RunState, tree: TreePath, previous?: FeedbackState): readonly Outcome<RefPlan>[] => {
+export const planRefs = async (state: RunState, tree: TreePath, previous?: FeedbackState): Promise<readonly Outcome<RefPlan>[]> => {
   const wanted = new Map(tree.hosts.map((host) => [host.id, host]))
   const prior = new Map(previous?.tree.hosts.map((host) => [host.id, host]))
   let plans: readonly Outcome<RefPlan>[] = done(state, { keep: new Map(), connect: [], disconnect: [] })
@@ -27,19 +27,21 @@ export const planRefs = (state: RunState, tree: TreePath, previous?: FeedbackSta
     if (!ref && !attachment && !hostBinding(state, id)) continue
     const retained = old && next?.fiber.reused ? sameLineage(old.lineage, next.lineage) : literal(false)
     plans = limitPaths(
-      chain(plans, (path, plan) =>
-        chain(choose(path, retained), (chosen, kept) => {
-          if (!kept) clearHostBinding(chosen, id)
-          const same = kept && attachment && ref ? calc("same", concrete(ref), attachment.ref) : literal(false)
-          return chain(choose(chosen, same), (after, equal) => {
-            if (equal && attachment && next) return done(after, { ...plan, keep: new Map(plan.keep).set(id, { ...attachment, host: next, fiber: next.fiber }) })
-            return done(after, {
-              ...plan,
-              connect: ref && next ? [...plan.connect, next] : plan.connect,
-              disconnect: attachment ? [...plan.disconnect, attachment] : plan.disconnect,
+      await chain(
+        plans,
+        async (path, plan) =>
+          await chain(choose(path, retained), async (chosen, kept) => {
+            if (!kept) clearHostBinding(chosen, id)
+            const same = kept && attachment && ref ? calc("same", concrete(ref), attachment.ref) : literal(false)
+            return await chain(choose(chosen, same), async (after, equal) => {
+              if (equal && attachment && next) return done(after, { ...plan, keep: new Map(plan.keep).set(id, { ...attachment, host: next, fiber: next.fiber }) })
+              return done(after, {
+                ...plan,
+                connect: ref && next ? [...plan.connect, next] : plan.connect,
+                disconnect: attachment ? [...plan.disconnect, attachment] : plan.disconnect,
+              })
             })
           })
-        })
       ),
       next?.node.node ?? old!.node.node
     )

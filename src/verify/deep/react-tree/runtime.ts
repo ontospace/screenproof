@@ -154,10 +154,10 @@ const isContext = (v: Value | undefined): v is NonNullable<typeof v> & { kind: "
 export const apiName = (v: Value | undefined): string | undefined => (v?.kind === "api" ? v.name : undefined)
 export const calls = (events: readonly RuntimeEvent[] | undefined): Extract<RuntimeEvent, { kind: "call" }>[] => events?.flatMap((e) => (e.kind === "call" ? [e] : [])) ?? []
 
-export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = false, dirty?: ReadonlySet<string>): readonly Outcome<TreeParts>[] => {
+export const buildPath = async (origin: RootEnvironment, prior?: TreePath, settle = false, dirty?: ReadonlySet<string>): Promise<readonly Outcome<TreeParts>[]> => {
   let fuel = FIBERS
   const previous = new Map(prior?.fibers.map((fiber) => [fiber.id, fiber]))
-  const walkFiber = (
+  const walkFiber = async (
     runtime: Runtime,
     initial: RunState,
     closure: FnValue,
@@ -165,7 +165,7 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
     context: Ancestry,
     element?: Element,
     wrapper?: Fiber["wrapper"]
-  ): readonly Outcome<TreeParts>[] => {
+  ): Promise<readonly Outcome<TreeParts>[]> => {
     const rt = { ...runtime, instanceKey: context.at }
     if (context.depth >= DEPTH || fuel-- <= 0) {
       gap(initial, rt.component.node, `React tree exhausted its composition bound (${DEPTH} levels, ${FIBERS} component paths).`)
@@ -174,7 +174,7 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
     initial.contextValues = context.providers
     const old = previous.get(context.at)
     const matches = old !== undefined && old.closure.node === closure.node && (context.parent?.reused ?? true) ? sameLineage(old.lineage, context.lineage) : literal(false)
-    return chain(choose(initial, matches), (state, kept) => {
+    return await chain(choose(initial, matches), async (state, kept) => {
       const reused = kept && old !== undefined
       state.stateReducers = new Map(reused ? old.state.stateReducers : [])
       state.stateSlots = new Map(reused ? old.state.stateSlots : [])
@@ -183,7 +183,7 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
       state.memoSlots = new Map(reused ? old.state.memoSlots : [])
       state.updates = []
       const before = state.events?.length ?? 0
-      return chain(selectRender(rt, state, reused ? old : undefined, args, element, wrapper, dirty, context.parentRendered), (ready, mode) => {
+      return await chain(await selectRender(rt, state, reused ? old : undefined, args, element, wrapper, dirty, context.parentRendered), async (ready, mode) => {
         const retained = mode === "reuse-output" && old !== undefined
         const supplied = mode === "render-previous" && old ? old.view.args : args
         if (retained) {
@@ -193,19 +193,22 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
           ready.effects = [...old.state.effects]
           ready.view = old.view.output
         }
-        const settleRender = (s: RunState, view: Rendered, passes: number): readonly Outcome<Rendered>[] => {
+        const settleRender = async (s: RunState, view: Rendered, passes: number): Promise<readonly Outcome<Rendered>[]> => {
           if (!settle || s.updates.length === 0) return done(s, view)
           if (passes >= 25) {
             gap(s, rt.component.node, "Instance did not settle within React's render-phase update limit.")
             return done(s, view)
           }
           return limitPaths(
-            chain(applyBatch(rt, s, false), (next) => chain(render(rt, next, view.args, closure, true), (after, output) => settleRender(after, output, passes + 1))),
+            await chain(
+              await applyBatch(rt, s, false),
+              async (next) => await chain(await render(rt, next, view.args, closure, true), async (after, output) => await settleRender(after, output, passes + 1))
+            ),
             rt.component.node
           )
         }
-        const output = retained ? done(ready, old.view) : chain(render(rt, ready, supplied, closure), (rendered, view) => settleRender(rendered, view, 0))
-        return chain(output, (rendered, view) => {
+        const output = retained ? done(ready, old.view) : await chain(await render(rt, ready, supplied, closure), async (rendered, view) => await settleRender(rendered, view, 0))
+        return await chain(output, async (rendered, view) => {
           const fiber: Fiber = {
             rt,
             view,
@@ -223,9 +226,9 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
             reused,
             rendered: !retained,
           }
-          return chain(
-            walkValue(rendered, view.output, { ...context, parent: fiber, at: `${context.at}/out`, depth: context.depth + 1, parentRendered: !retained }),
-            (next, parts) =>
+          return await chain(
+            await walkValue(rendered, view.output, { ...context, parent: fiber, at: `${context.at}/out`, depth: context.depth + 1, parentRendered: !retained }),
+            async (next, parts) =>
               done(next, {
                 siblings: parts.siblings,
                 fibers: [fiber, ...parts.fibers],
@@ -238,26 +241,32 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
       })
     })
   }
-  const walkChildren = (state: RunState, children: readonly Value[], context: Ancestry, site: TsNode): readonly Outcome<TreeParts>[] => {
+  const walkChildren = async (state: RunState, children: readonly Value[], context: Ancestry, site: TsNode): Promise<readonly Outcome<TreeParts>[]> => {
     let paths: readonly Outcome<TreeParts>[] = done(state, EMPTY)
     for (const [index, child] of children.entries()) {
       paths = limitPaths(
-        chain(paths, (s, parts) =>
-          chain(placeChild(s, context.at, context.lineage, child, index, prior?.siblings ?? [], parts.siblings), (placed, { at, slot }) =>
-            chain(walkValue(placed, child, { ...context, at }), (next, found) => done(next, mergeParts(parts, slot ? { ...found, siblings: [slot, ...found.siblings] } : found)))
-          )
+        await chain(
+          paths,
+          async (s, parts) =>
+            await chain(
+              await placeChild(s, context.at, context.lineage, child, index, prior?.siblings ?? [], parts.siblings),
+              async (placed, { at, slot }) =>
+                await chain(await walkValue(placed, child, { ...context, at }), async (next, found) =>
+                  done(next, mergeParts(parts, slot ? { ...found, siblings: [slot, ...found.siblings] } : found))
+                )
+            )
         ),
         site
       )
     }
     return paths
   }
-  const walkValue = (state: RunState, raw: Value, context: Ancestry): readonly Outcome<TreeParts>[] => {
+  const walkValue = async (state: RunState, raw: Value, context: Ancestry): Promise<readonly Outcome<TreeParts>[]> => {
     const parent = context.parent
     if (parent === undefined) return done(state, EMPTY)
     const value = concrete(raw)
     const children = nodeValue(state, value)
-    if (children !== undefined) return walkChildren(state, children, context, parent.rt.component.node)
+    if (children !== undefined) return await walkChildren(state, children, context, parent.rt.component.node)
     if (value.kind === "list") {
       gap(state, parent.rt.component.node, "Mapped children have no finite component composition.", "react/provider-key-composition")
       return done(state, EMPTY)
@@ -274,11 +283,11 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
     if (isContext(provider)) {
       const contexts = new Map(context.providers)
       contexts.set(valueKey(provider), value.props.get("value") ?? literal(undefined))
-      return walkChildren(state, value.children, { ...context, providers: contexts }, value.node)
+      return await walkChildren(state, value.children, { ...context, providers: contexts }, value.node)
     }
     const fn = elementComponent(value)
     if (fn !== undefined)
-      return walkFiber(
+      return await walkFiber(
         { ...parent.rt, component: asComponent(fn, value.tag) },
         state,
         fn,
@@ -288,23 +297,24 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
         type?.kind === "component" ? type : undefined
       )
     if (name === "react:Suspense" || name === "host:ErrorBoundary") {
-      return walkChildren(state, value.children, { ...context, boundaries: [...context.boundaries, name] }, value.node)
+      return await walkChildren(state, value.children, { ...context, boundaries: [...context.boundaries, name] }, value.node)
     }
     if (name === "react:Activity") {
       const mode = concrete(value.props.get("mode") ?? literal("visible"))
-      return chain(choose(state, calc("===", mode, literal("hidden"))), (next, hidden) =>
-        walkChildren(next, value.children, { ...context, hidden: context.hidden || hidden }, value.node)
+      return await chain(
+        choose(state, calc("===", mode, literal("hidden"))),
+        async (next, hidden) => await walkChildren(next, value.children, { ...context, hidden: context.hidden || hidden }, value.node)
       )
     }
     if (name === "react:Fragment" || name === "react:StrictMode" || (type === undefined && value.tag === "Fragment"))
-      return walkChildren(state, value.children, context, value.node)
+      return await walkChildren(state, value.children, context, value.node)
     if (type?.kind !== "literal" || typeof type.value !== "string") {
       gap(state, value.node, `No render body for <${value.tag}> was supplied.`, "react/provider-key-composition")
       return done(state, EMPTY)
     }
     const eventPath = [...context.eventPath, { element: value, rt: parent.rt, id: context.at }]
     const host = { eventPath, node: value, lineage: context.lineage, fiber: parent, id: context.at, hidden: context.hidden, boundaries: context.boundaries }
-    return chain(walkChildren(state, value.children, { ...context, eventPath }, value.node), (next, parts) =>
+    return await chain(await walkChildren(state, value.children, { ...context, eventPath }, value.node), async (next, parts) =>
       done(next, {
         siblings: parts.siblings,
         fibers: parts.fibers,
@@ -314,7 +324,7 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
       })
     )
   }
-  return walkFiber(
+  return await walkFiber(
     origin.rt,
     fork(prior?.state ?? origin.state),
     origin.closure,
@@ -335,10 +345,10 @@ export const buildPath = (origin: RootEnvironment, prior?: TreePath, settle = fa
   )
 }
 
-export const rerenderTree = (origin: RootEnvironment, prior: TreePath, dirty: ReadonlySet<string>): readonly Outcome<TreePath>[] =>
-  chain(buildPath(origin, prior, true, dirty), (state, parts) => done(state, { ...parts, state, root: origin.rt, server: origin.server }))
+export const rerenderTree = async (origin: RootEnvironment, prior: TreePath, dirty: ReadonlySet<string>): Promise<readonly Outcome<TreePath>[]> =>
+  await chain(await buildPath(origin, prior, true, dirty), async (state, parts) => done(state, { ...parts, state, root: origin.rt, server: origin.server }))
 
-export const replayTree = (origin: RootEnvironment, replacements: ReadonlyMap<string, Value>, prior?: TreePath): readonly Outcome<TreePath>[] => {
+export const replayTree = async (origin: RootEnvironment, replacements: ReadonlyMap<string, Value>, prior?: TreePath): Promise<readonly Outcome<TreePath>[]> => {
   const original = origin.rt.adapter
   const runtime: Runtime = {
     ...origin.rt,
@@ -352,7 +362,7 @@ export const replayTree = (origin: RootEnvironment, replacements: ReadonlyMap<st
   }
   const previousProps = prior?.fibers[0]?.view.args
   const configured = { ...origin, rt: runtime, ...(previousProps ? { input: previousProps } : {}) }
-  return chain(buildPath(configured, prior, true), (state, parts) => done(state, { ...parts, root: runtime, server: origin.server, state }))
+  return await chain(await buildPath(configured, prior, true), async (state, parts) => done(state, { ...parts, root: runtime, server: origin.server, state }))
 }
 
 export { exportedFunctions, sharedSourceTree, symbolicArgs } from "./source-tree"

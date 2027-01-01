@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import { verifyEffectUi } from "../src/effect/ui-verifier"
 import { effectFrameworkPlugin } from "../src/frameworks/effect/plugin"
-import { verifyEffectSpecWithBayleaf } from "../src/frameworks/effect/compose"
+import {
+  verifyEffectSpecWithBayleaf,
+  verifyEffectCommandWithBayleaf,
+  verifyEffectInfiniteWithBayleaf,
+  verifyEffectQueryCacheKeyWithBayleaf,
+  verifyEffectStreamWithBayleaf,
+} from "../src/frameworks/effect/compose"
 import {
   detectExpoOfflineSyncInput,
   extractExpoDeepLinks,
@@ -11,12 +17,6 @@ import {
 } from "../src/frameworks/expo/compose"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { createVcCache } from "../src/verify/cache"
-import {
-  verifyEffectCommandWithBayleaf,
-  verifyEffectInfiniteWithBayleaf,
-  verifyEffectQueryCacheKeyWithBayleaf,
-  verifyEffectStreamWithBayleaf,
-} from "../src/frameworks/effect/compose"
 
 const GIBBERISH_RE = /DafnyDt!|poly!|\bv_\d+__|_module\.|\(define-fun|\$Is_|\$Heap|!val!|http:cmd\d/
 
@@ -24,22 +24,22 @@ const hasNativeBayleaf = findBayleafBinary() !== undefined
 const describeProofs = hasNativeBayleaf ? describe : describe.skip
 
 describe("framework-compose-multi (Effect, Expo)", () => {
-  test("Expo helpers resolve framework bindings and preserve hrefs without inventing a tab selector", () => {
+  test("Expo helpers resolve framework bindings and preserve hrefs without inventing a tab selector", async () => {
     const source = `import { router as nav } from "expo-router";
       const href = "/orders/42";
       nav.push(href); nav.replace("/profile?tab=1"); nav.back(); nav.dismissAll();`
-    const actions = extractExpoNavActions(source)
+    const actions = await extractExpoNavActions(source)
     expect(actions.map((action) => [action.kind, action.route])).toEqual([
       ["push", "/orders/42"],
       ["replace", "/profile?tab=1"],
       ["pop", undefined],
       ["reset", undefined],
     ])
-    expect(extractExpoDeepLinks(source, 2)).toEqual([])
-    expect(extractExpoNavActions('const router = { push() {} }; router.push("/ghost");')).toEqual([])
+    expect(await extractExpoDeepLinks(source, 2)).toEqual([])
+    expect(await extractExpoNavActions('const router = { push() {} }; router.push("/ghost");')).toEqual([])
     const unrelated = 'const offlineQueue = { enqueue() {}, retry() {} }; AsyncStorage.setItem("q", "1");'
-    expect(detectExpoOfflineSyncInput("app/settings.ts", unrelated)).toBeUndefined()
-    const modeled = detectExpoOfflineSyncInput(
+    expect(await detectExpoOfflineSyncInput("app/settings.ts", unrelated)).toBeUndefined()
+    const modeled = await detectExpoOfflineSyncInput(
       "app/send.ts",
       `
       import { useMutation } from "@tanstack/react-query";

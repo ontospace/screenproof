@@ -1,5 +1,6 @@
 // Convert a closed batch of primitive React state changes to functional updates.
-import type { CallExpression, Expression, Identifier, Node, Statement, Symbol } from "typescript"
+import { everyAsync } from "../lang/ts/async"
+import type { CallExpression, Expression, Identifier, Node, Statement, Symbol } from "../lang/ts"
 import { reactStateBinding, type StateBinding } from "./autofix-react-bindings"
 import { collectNodes, freshName, isBinding, only, replaceNode, uniqueAtSite, type FindingSite, type FixContext, type TextEdit } from "./autofix-ast"
 
@@ -26,7 +27,7 @@ const primitiveKind = (ctx: FixContext, value: Expression): PrimitiveState | und
   return node.kind === ctx.ts.SyntaxKind.TrueKeyword || node.kind === ctx.ts.SyntaxKind.FalseKeyword ? "boolean" : undefined
 }
 
-const relativeStateRead = (ctx: FixContext, value: Expression, symbol: Symbol, kind: PrimitiveState): Identifier | undefined => {
+const relativeStateRead = async (ctx: FixContext, value: Expression, symbol: Symbol, kind: PrimitiveState): Promise<Identifier | undefined> => {
   const { ts } = ctx
   const expr = unparen(ctx, value)
   let read: Expression | undefined
@@ -40,27 +41,27 @@ const relativeStateRead = (ctx: FixContext, value: Expression, symbol: Symbol, k
     read = expr.left
   if (read === undefined) return undefined
   read = unparen(ctx, read)
-  return ts.isIdentifier(read) && isBinding(ctx, read, symbol) ? read : undefined
+  return ts.isIdentifier(read) && (await isBinding(ctx, read, symbol)) ? read : undefined
 }
 
-const setsPrimitive = (ctx: FixContext, argument: Expression, state: StateBinding, kind: PrimitiveState): boolean => {
-  if (primitiveKind(ctx, argument) === kind || relativeStateRead(ctx, argument, state.stateSymbol, kind) !== undefined) return true
+const setsPrimitive = async (ctx: FixContext, argument: Expression, state: StateBinding, kind: PrimitiveState): Promise<boolean> => {
+  if (primitiveKind(ctx, argument) === kind || (await relativeStateRead(ctx, argument, state.stateSymbol, kind)) !== undefined) return true
   const node = unparen(ctx, argument)
   if (!ctx.ts.isArrowFunction(node) || ctx.ts.isBlock(node.body) || node.modifiers?.length) return false
   if (primitiveKind(ctx, node.body) === kind) return true
   const parameter = only(node.parameters)
   if (!parameter || !ctx.ts.isIdentifier(parameter.name) || parameter.initializer || parameter.dotDotDotToken) return false
-  const symbol = ctx.program.checker.getSymbolAtLocation(parameter.name)
-  return symbol !== undefined && relativeStateRead(ctx, node.body, symbol, kind) !== undefined
+  const symbol = await ctx.program.checker.getSymbolAtLocation(parameter.name)
+  return symbol !== undefined && (await relativeStateRead(ctx, node.body, symbol, kind)) !== undefined
 }
 
-const isClosedPrimitiveSlot = (ctx: FixContext, state: StateBinding, kind: PrimitiveState): boolean =>
-  collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier).every((id) => {
-    if (id === state.setter || !isBinding(ctx, id, state.setterSymbol)) return true
+const isClosedPrimitiveSlot = async (ctx: FixContext, state: StateBinding, kind: PrimitiveState): Promise<boolean> =>
+  await everyAsync(await collectNodes(ctx, ctx.sf, ctx.ts.isIdentifier), async (id) => {
+    if (id === state.setter || !(await isBinding(ctx, id, state.setterSymbol))) return true
     const parent = id.parent
     if (!ctx.ts.isCallExpression(parent) || parent.questionDotToken || parent.expression !== id) return false
     const argument = only(parent.arguments)
-    return argument !== undefined && setsPrimitive(ctx, argument, state, kind)
+    return argument !== undefined && (await setsPrimitive(ctx, argument, state, kind))
   })
 
 const isStatementSetter = (ctx: FixContext, node: Node): node is PrimitiveSetter =>
@@ -71,13 +72,13 @@ const isStatementSetter = (ctx: FixContext, node: Node): node is PrimitiveSetter
   node.parent.expression === node &&
   ctx.ts.isBlock(node.parent.parent)
 
-const adjacentUpdater = (ctx: FixContext, statement: Statement, state: StateBinding, kind: PrimitiveState, prev: string): TextEdit | undefined => {
+const adjacentUpdater = async (ctx: FixContext, statement: Statement, state: StateBinding, kind: PrimitiveState, prev: string): Promise<TextEdit | undefined> => {
   if (!ctx.ts.isExpressionStatement(statement) || !isStatementSetter(ctx, statement.expression)) return undefined
   const call = statement.expression
-  if (!isBinding(ctx, call.expression, state.setterSymbol)) return undefined
+  if (!(await isBinding(ctx, call.expression, state.setterSymbol))) return undefined
   const arg = only(call.arguments)
   if (arg === undefined) return undefined
-  const read = relativeStateRead(ctx, arg, state.stateSymbol, kind)
+  const read = await relativeStateRead(ctx, arg, state.stateSymbol, kind)
   if (read === undefined) return undefined
   const value = ctx.sf.text
   const prefix = value.slice(arg.getStart(ctx.sf), read.getStart(ctx.sf))
@@ -85,19 +86,23 @@ const adjacentUpdater = (ctx: FixContext, statement: Statement, state: StateBind
   return replaceNode(ctx, arg, `(${prev}) => ${prefix}${prev}${suffix}`)
 }
 
-export const fixLostUpdates = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const call = uniqueAtSite(ctx, site, (node): node is PrimitiveSetter => isStatementSetter(ctx, node) && reactStateBinding(ctx, node.expression) !== undefined)
+export const fixLostUpdates = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const call = await uniqueAtSite<PrimitiveSetter>(
+    ctx,
+    site,
+    async (node): Promise<boolean> => isStatementSetter(ctx, node) && (await reactStateBinding(ctx, node.expression)) !== undefined
+  )
   if (call === undefined) return []
-  const state = reactStateBinding(ctx, call.expression)
+  const state = await reactStateBinding(ctx, call.expression)
   const initial = state && only(state.initializer.arguments)
   const kind = initial && primitiveKind(ctx, initial)
-  if (!kind || !state || !isClosedPrimitiveSlot(ctx, state, kind)) return []
+  if (!kind || !state || !(await isClosedPrimitiveSlot(ctx, state, kind))) return []
   const block = call.parent.parent
   if (!ctx.ts.isBlock(block) || !ctx.ts.isExpressionStatement(call.parent)) return []
-  const previous = freshName(ctx, "prev")
+  const previous = await freshName(ctx, "prev")
   const edits: TextEdit[] = []
   for (let index = block.statements.indexOf(call.parent); index >= 0; index--) {
-    const edit = adjacentUpdater(ctx, block.statements[index]!, state, kind, previous)
+    const edit = await adjacentUpdater(ctx, block.statements[index]!, state, kind, previous)
     if (edit === undefined) break
     edits.unshift(edit)
   }

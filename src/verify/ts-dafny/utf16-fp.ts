@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { fpBinary } from "./native-float"
 import { term, type Term } from "./number-order"
 import type { IrBinOp, IrExpr } from "./types"
@@ -13,11 +14,11 @@ const TAGGED_COMPARISONS: Readonly<Partial<Record<string, IrBinOp>>> = {
  * Compare its integer part with the tagged payload, retaining the sign
  * of the discarded fraction and the distinction between NaN and a value.
  */
-export const floatUtf16Comparison = (name: string, args: readonly IrExpr[], value: (e: IrExpr) => Term): Term | undefined => {
+export const floatUtf16Comparison = async (name: string, args: readonly IrExpr[], value: (e: IrExpr) => Term | Promise<Term>): Promise<Term | undefined> => {
   const op = TAGGED_COMPARISONS[name]
   if (op === undefined || args.length !== 2) return undefined
   const wrapped = args.map((arg) => (arg.kind === "call" && arg.name === "SpUtf16NumberFromInt" ? arg.args[0] : undefined))
-  const values = wrapped.map((arg) => (arg === undefined ? undefined : value(arg)))
+  const values = await mapAsync(wrapped, async (arg) => (arg === undefined ? undefined : await value(arg)))
   const [left, right] = values
   const leftIsFloat = left?.form === "rank"
   const rightIsFloat = right?.form === "rank"
@@ -25,7 +26,7 @@ export const floatUtf16Comparison = (name: string, args: readonly IrExpr[], valu
   if (leftIsFloat && rightIsFloat) return fpBinary(op, left, right)
   const float = leftIsFloat ? left : right!
   const other = leftIsFloat ? right : left
-  const tagged: IrExpr = other === undefined ? value(args[leftIsFloat ? 1 : 0]!).expr : { kind: "call", name: "SpUtf16NumberFromInt", args: [other.expr] }
+  const tagged: IrExpr = other === undefined ? (await value(args[leftIsFloat ? 1 : 0]!)).expr : { kind: "call", name: "SpUtf16NumberFromInt", args: [other.expr] }
   return term({
     kind: "call",
     name: "SpUtf16FpRel",

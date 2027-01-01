@@ -1,8 +1,9 @@
 // Runtime values admitted by TypeScript primitive, literal and tuple types.
+import { mapAsync } from "../../lang/ts/async"
 import type { DataflowProgram } from "../ts-dataflow"
 import { cloneFlow, NULL, UNDEF, textValue, value, type FloatModel, type FlowState, type Value } from "./float-model"
 import { all, any, literal, term, ZERO } from "./float-terms"
-type TsType = import("typescript").Type
+type TsType = import("../../lang/ts").Type
 const primitiveOf = (ts: DataflowProgram["ts"], type: TsType): "number" | "bool" | "string" | undefined => {
   if ((type.flags & ts.TypeFlags.NumberLike) !== 0) return "number"
   if ((type.flags & ts.TypeFlags.BooleanLike) !== 0) return "bool"
@@ -10,7 +11,7 @@ const primitiveOf = (ts: DataflowProgram["ts"], type: TsType): "number" | "bool"
   return undefined
 }
 
-export const scalarInput = (m: FloatModel, s: FlowState, present: readonly TsType[], label: string, input: boolean): Value | undefined => {
+export const scalarInput = async (m: FloatModel, s: FlowState, present: readonly TsType[], label: string, input: boolean): Promise<Value | undefined> => {
   const first = present[0]!
   const prim = primitiveOf(m.ts, first)
   if (prim === undefined || !present.every((p) => primitiveOf(m.ts, p) === prim)) return
@@ -39,26 +40,31 @@ export const scalarInput = (m: FloatModel, s: FlowState, present: readonly TsTyp
     s.domains.push(any(present.map((p) => term("eq", variable, literal(p.value)))))
   }
   if (narrowed && prim === "bool" && present.length === 1) {
-    const flag = m.prog.checker.typeToString(first)
+    const flag = await m.prog.checker.typeToString(first)
     if (flag === "true" || flag === "false") return value({ kind: prim, scalar: literal(flag === "true") })
   }
   return value({ kind: prim, scalar: variable })
 }
 
-export const tupleShape = (m: FloatModel, type: TsType) => {
+export const tupleShape = async (m: FloatModel, type: TsType) => {
   const { checker } = m.prog
-  if (!checker.isTupleType(type)) return
-  const tuple = type as import("typescript").TupleTypeReference
-  const { minLength, fixedLength, elementFlags } = tuple.target
+  if (!(await checker.isTupleType(type))) return
+  const tuple = type
+  const { minLength, fixedLength, elementFlags } = tuple.tuple!
   const at = elementFlags.findIndex((f) => (f & m.ts.ElementFlags.Variable) !== 0)
   const maximum = at < 0 ? fixedLength : undefined
-  return { minimum: minLength, maximum, exact: maximum === minLength ? minLength : undefined, elements: checker.getTypeArguments(tuple).slice(0, at < 0 ? fixedLength : at) }
+  return {
+    minimum: minLength,
+    maximum,
+    exact: maximum === minLength ? minLength : undefined,
+    elements: (await checker.getTypeArguments(tuple)).slice(0, at < 0 ? fixedLength : at),
+  }
 }
 
 /** Primitive alternatives have distinct JavaScript conversions. Preserve
  * each carrier and its literal restrictions separately, so Number(x) can
  * use the input Float64 when x is numeric without assuming that it is. */
-export const primitiveChoices = (m: FloatModel, type: TsType, acceptsOmission: boolean) => {
+export const primitiveChoices = async (m: FloatModel, type: TsType, acceptsOmission: boolean) => {
   if (!type.isUnion() || m.runtimeCheck) return
   const groups = new Map<string, TsType[]>()
   let nullable = false
@@ -75,15 +81,15 @@ export const primitiveChoices = (m: FloatModel, type: TsType, acceptsOmission: b
     }
   }
   if (groups.size < 2) return
-  const partitions = [...groups.values()].map((members) => (s: FlowState, label: string) => scalarInput(m, s, members, label, true)!)
-  if (nullable) partitions.push(() => NULL)
-  if (optional) partitions.push(() => UNDEF)
+  const partitions = [...groups.values()].map((members) => async (s: FlowState, label: string) => (await scalarInput(m, s, members, label, true))!)
+  if (nullable) partitions.push(async () => NULL)
+  if (optional) partitions.push(async () => UNDEF)
   return {
     count: partitions.length,
-    split: (s: FlowState, label: string) =>
-      partitions.map((partition) => {
+    split: async (s: FlowState, label: string) =>
+      await mapAsync(partitions, async (partition) => {
         const state = cloneFlow(s)
-        return { state, item: partition(state, label) }
+        return { state, item: await partition(state, label) }
       }),
   }
 }

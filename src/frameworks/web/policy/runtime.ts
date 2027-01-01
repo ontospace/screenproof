@@ -1,5 +1,7 @@
+import { syntaxErrorsOf } from "../../../lang/ts"
+import { parseSource } from "../../../lang/ts/client"
 import { webError } from "./model"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { BrowserPromise, JavaScriptThrow, Native, RecordValue, asPrimitive, type Value } from "../nav/values"
 import { isCallable } from "../nav/vm"
@@ -27,11 +29,11 @@ const timerDelay = (value: Value, node: Node): number => {
 
 /** Only effect-free expressions run here. Dynamic scripts with bindings or
  * external effects need the document or direct-eval lexical environment. */
-const pureScript = (host: PolicyHost, source: string, at: Node): Value => {
+const pureScript = async (host: PolicyHost, source: string, at: Node): Promise<Value> => {
   if (source.length > 8192) throw new Boundary("The dynamic script exceeds the source projection bound.", at)
   const { ts } = host.vm
-  const file = ts.createSourceFile("policy-dynamic-script.js", source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS)
-  if ((file as typeof file & { readonly parseDiagnostics?: readonly unknown[] }).parseDiagnostics?.length) throw webError("SyntaxError")
+  const file = await parseSource("policy-dynamic-script.js", source)
+  if (syntaxErrorsOf(file).length) throw webError("SyntaxError")
   const arithmetic = new Set(["+", "-", "*", "/", "%", "**", "<", "<=", ">", ">=", "===", "!==", "&&", "||", "??", ","])
   const pure = (node: Node): boolean =>
     ts.isLiteralExpression(node) ||
@@ -47,7 +49,7 @@ const pureScript = (host: PolicyHost, source: string, at: Node): Value => {
   for (const stmt of file.statements) {
     if (ts.isEmptyStatement(stmt)) continue
     if (!ts.isExpressionStatement(stmt) || !pure(stmt.expression)) throw new Boundary("Executing this dynamic script needs a modeled lexical and host context.", at)
-    result = host.queue.synchronous(host.vm.eval(stmt.expression, host.vm.frame(file)), stmt)
+    result = await host.queue.synchronous(host.vm.eval(stmt.expression, host.vm.frame(file)), stmt)
   }
   return result
 }
@@ -60,7 +62,7 @@ export class Runtime {
   readonly promise: Native
 
   constructor(private readonly host: PolicyHost) {
-    this.promise = new Native("Promise", ([executor], node) => this.newPromise(executor, node))
+    this.promise = new Native("Promise", async ([executor], node) => await this.newPromise(executor, node))
   }
 
   apiResult(allowed: boolean, error: string, api: ActivationApi, node: Node): BrowserPromise {
@@ -70,7 +72,7 @@ export class Runtime {
     if (configured === undefined) this.pendingApi.set(result, { api, node })
     else {
       const delay = configured[decisions.select(configured.length, "declared platform completion delay")]!
-      queue.task("platform", delay, `${api} completion`, () => {
+      queue.task("platform", delay, `${api} completion`, async () => {
         queue.settle(result, allowed ? undefined : record("DOMException", { name: error }), !allowed)
       })
     }
@@ -83,7 +85,7 @@ export class Runtime {
     }
   }
 
-  private newPromise(executor: Value, node: Node): BrowserPromise {
+  private async newPromise(executor: Value, node: Node): Promise<BrowserPromise> {
     requiresNew(this.host, node)
     if (!isCallable(executor)) throw webError("TypeError")
     const promise = new BrowserPromise()
@@ -94,14 +96,14 @@ export class Runtime {
       this.host.queue.settle(promise, value, rejected)
     }
     try {
-      this.host.vm.invoke(
+      await this.host.vm.invoke(
         executor,
         [
-          new Native("Promise.resolve", ([value]) => {
+          new Native("Promise.resolve", async ([value]) => {
             finish(value, false)
             return undefined
           }),
-          new Native("Promise.reject", ([value]) => {
+          new Native("Promise.reject", async ([value]) => {
             finish(value, true)
             return undefined
           }),
@@ -117,12 +119,12 @@ export class Runtime {
 
   promiseMethod(key: string): Value {
     if (key === "resolve")
-      return new Native("Promise.resolve", ([value], _node, self) => {
+      return new Native("Promise.resolve", async ([value], _node, self) => {
         if (self !== this.promise) throw webError("TypeError")
         return this.host.queue.fulfilled(value)
       })
     if (key === "reject")
-      return new Native("Promise.reject", ([value], _node, self) => {
+      return new Native("Promise.reject", async ([value], _node, self) => {
         if (self !== this.promise) throw webError("TypeError")
         const promise = new BrowserPromise()
         this.host.queue.settle(promise, value, true)
@@ -131,7 +133,7 @@ export class Runtime {
     return undefined
   }
 
-  timer(key: string, [callback, rawDelay, ...args]: readonly Value[], node: Node): Value {
+  async timer(key: string, [callback, rawDelay, ...args]: readonly Value[], node: Node): Promise<Value> {
     const { queue, vm, options, decisions, dom } = this.host
     if (key === "clearTimeout" || key === "clearInterval") {
       const timer = this.intervals.get(Number(asPrimitive(callback, node)))
@@ -144,12 +146,12 @@ export class Runtime {
     }
     if (key === "queueMicrotask") {
       if (!isCallable(callback)) throw webError("TypeError")
-      queue.microtask(key, () => {
-        vm.invoke(callback, [], node)
+      queue.microtask(key, async () => {
+        await vm.invoke(callback, [], node)
       })
       return undefined
     }
-    const source = isCallable(callback) ? undefined : dom.root.trusted.apply(callback, "Script", key, node)
+    const source = isCallable(callback) ? undefined : await dom.root.trusted.apply(callback, "Script", key, node)
     const configured = options.activation.timerSlackMs
     if (configured === undefined) throw new Boundary("Declare timerSlackMs to check after a scheduled timer task.", node)
     const job = { handle: 0, cancelled: false }
@@ -165,13 +167,13 @@ export class Runtime {
         "timer",
         Math.max(floor, requested) + slack,
         `${key} ${id}`,
-        () => {
+        async () => {
           if (!repeat) this.intervals.delete(id)
           try {
             if (source !== undefined) {
               dom.root.trusted.compile(key, node)
-              pureScript(this.host, source, node)
-            } else vm.invoke(callback, args, node, dom.root.window)
+              await pureScript(this.host, source, node)
+            } else await vm.invoke(callback, args, node, dom.root.window)
           } finally {
             if (repeat && !job.cancelled) schedule(depth + 1)
           }
@@ -184,8 +186,8 @@ export class Runtime {
     return id
   }
 
-  eval(value: Value, node: Node): Value {
+  async eval(value: Value, node: Node): Promise<Value> {
     if (typeof value !== "string" && !(value instanceof RecordValue && value.type === "TrustedScript")) return value
-    return pureScript(this.host, this.host.dom.root.trusted.apply(value, "Script", "eval", node, true), node)
+    return await pureScript(this.host, await this.host.dom.root.trusted.apply(value, "Script", "eval", node, true), node)
   }
 }

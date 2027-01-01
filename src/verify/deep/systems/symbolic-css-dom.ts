@@ -4,9 +4,9 @@ import { componentValues, cssText, cssWords, isIdent, isSymbol, matchingEnd, top
 import { selectorMatches, specificityOf, type SymbolicRule } from "./symbolic-css-rules"
 import { applyCssProp, getFixedTrapReasons, getStackingReasons, TW_PROP_MAP, type StyleProps } from "./symbolic-css-style"
 
-type TsModule = typeof import("typescript")
-type TsSourceFile = import("typescript").SourceFile
-type TsNode = import("typescript").Node
+type TsModule = typeof import("../../../lang/ts")
+type TsSourceFile = import("../../../lang/ts").SourceFile
+type TsNode = import("../../../lang/ts").Node
 
 interface ElementSource {
   readonly tag: string
@@ -30,7 +30,7 @@ export interface DomNode extends ElementSource {
   readonly vars: ReadonlyMap<string, string>
 }
 
-const literal = (ts: TsModule, value: import("typescript").Expression): string | undefined => {
+const literal = (ts: TsModule, value: import("../../../lang/ts").Expression): string | undefined => {
   if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value) || ts.isNumericLiteral(value)) return value.text
   if (ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(value.operand)) return `-${value.operand.text}`
   return undefined

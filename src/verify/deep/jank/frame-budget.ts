@@ -96,7 +96,7 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
   const weights = problems.size === 0 ? exactWeights(model, budgetMs) : undefined
   if (ts && weights) {
     const input = opts.sourceFile?.text ?? source
-    const program = shared ?? browserProgram(ts, [{ path: fileName, code: input }])
+    const program = shared ?? (await browserProgram(ts, [{ path: fileName, code: input }]))
     const digest = computeDigest(JSON.stringify([fileName, input, maxItems, model, budgetMs]))
     const earliest = new Map<string, number>()
     const incompleteAt = new Map<string, number>()
@@ -109,7 +109,7 @@ export const analyzeFrameBudget = async (source: string, fileName = "module.ts",
         solverStatus = "timeout"
         break
       }
-      const schedule = runBrowserProgram(program, items, opts.signal)
+      const schedule = await runBrowserProgram(program, items, opts.signal)
       const paths = schedule.runs.flatMap((run) => frameTrace(run) ?? [])
       relevant ||= paths.length > 0
       const independent = !schedule.observedCardinality && schedule.issues.length === 0 && paths.every((p) => p.issues.length === 0)

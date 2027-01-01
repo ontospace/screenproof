@@ -107,7 +107,7 @@ const markOpen = (out: FloatResults, node: TsNode, location: ReturnType<typeof l
   }
 }
 
-type BoundaryReplay = (fn: Fn) => readonly Obligation[]
+type BoundaryReplay = (fn: Fn) => Promise<readonly Obligation[]>
 const reportObligations = async (
   m: FloatModel,
   out: FloatResults,
@@ -156,7 +156,7 @@ const reportObligations = async (
       if (first.frame && replay) {
         // Type declarations disappear at the boundary. A guard protecting a JS
         // caller can be reachable even though it is impossible for a typed caller.
-        const candidates = replay(first.frame).filter(
+        const candidates = (await replay(first.frame)).filter(
           (o) => o.node === node && o.unreachable && (o.property === first.property || (first.property === "statement reachability" && o.pathOnly))
         )
         if (!candidates.length) return
@@ -325,7 +325,7 @@ const reportTermination = (
 }
 
 export const reportFloatProgram = async (
-  { model: m, studies, groups, sources }: ReturnType<typeof import("./float-program").lowerProgram>,
+  { model: m, studies, groups, sources }: Awaited<ReturnType<typeof import("./float-program").lowerProgram>>,
   files: ReadonlyMap<TsSourceFile, string>
 ): Promise<AutoProofResult> => {
   const out = emptyResults()
@@ -400,16 +400,16 @@ export const reportFloatProgram = async (
   // only on a proof. A concrete counterexample always takes precedence.
   const local = new Map<TsNode, Obligation>()
   for (const file of files.keys())
-    for (const [node, obligation] of projectArrayOperations(m, file)) {
+    for (const [node, obligation] of await projectArrayOperations(m, file)) {
       local.set(node, obligation)
       const key = `${file.fileName}:${node.pos}:${obligation.code}:`
       if (!byNode.has(key)) byNode.set(key, [])
     }
   const checked = new Map<Fn, readonly Obligation[]>()
-  const replay: BoundaryReplay = (fn) => {
+  const replay: BoundaryReplay = async (fn) => {
     let seen = checked.get(fn)
     if (seen) return seen
-    const widened = lowerProgram(m.prog, sources, new Set(files.keys()), { ...m.opts, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]) }, fn)
+    const widened = await lowerProgram(m.prog, sources, new Set(files.keys()), { ...m.opts, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]) }, fn)
     seen = widened.model.obligations.filter((o) => !widened.model.incompleteSites.has(o.node) && !(o.property === "statement reachability" && widened.model.entered.has(o.node)))
     checked.set(fn, seen)
     return seen

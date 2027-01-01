@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration, Identifier, Node, Statement } from "typescript"
+import type { Expression, FunctionLikeDeclaration, Identifier, Node, Statement } from "../../../lang/ts"
 import type { Resume, Suspension } from "./model-check"
 import { ModelLimit, modelFuel } from "./model-check"
 import type { SourceModel } from "./source"
@@ -44,9 +44,9 @@ export class JsReturn {
 }
 
 export type Value = string | number | boolean | bigint | null | undefined | ObjectValue | Value[] | ApiValue | FunctionValue | UnknownValue | PromiseValue
-export type Eval<T = Value> = Generator<Suspension, T, Resume>
+export type Eval<T = Value> = AsyncGenerator<Suspension, T, Resume>
 
-export const evaluateResult = function* <T>(value: T | Eval<T>): Eval<T> {
+export const evaluateResult = async function* <T>(value: T | Eval<T>): Eval<T> {
   if (value !== null && typeof value === "object" && "next" in value && typeof value.next === "function") return yield* value as Eval<T>
   return value as T
 }

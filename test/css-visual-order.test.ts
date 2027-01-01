@@ -14,14 +14,14 @@ const bidi = "a11y/rtl-bidi"
 const cls = "performance/cls-zero"
 const snapshot = (files: Readonly<Record<string, string>>) => ({ rootDir: "/visual-layout-fixture", files: Object.keys(files), readFile: (file: string) => files[file] })
 const html = (css: string, dom: string, attrs = ""): string => `<!doctype html><html ${attrs}><head><style>body{margin:0}${css}</style></head><body>${dom}</body></html>`
-const audit = (rule: string, files: Readonly<Record<string, string>>, options: { readonly readingFlowSupported?: boolean } = {}) =>
+const audit = async (rule: string, files: Readonly<Record<string, string>>, options: { readonly readingFlowSupported?: boolean } = {}) =>
   runRules({
     target: "visual layout fixture",
     project: snapshot(files),
     config: defineConfig({ rules: { [rule]: ["error", options] } }),
     builtInPlugins: [a11yStrictPlugin, performancePlugin],
   })
-const inspect = (rule: string, files: Readonly<Record<string, string>>, scope: Partial<Parameters<typeof visualOrderAnalysis.run>[0]> = {}) =>
+const inspect = async (rule: string, files: Readonly<Record<string, string>>, scope: Partial<Parameters<typeof visualOrderAnalysis.run>[0]> = {}) =>
   visualOrderAnalysis.run({ project: snapshot(files), enabledRuleIds: new Set([rule]), ...scope })
 const found = <T extends { readonly severity: string }>(result: { readonly findings: readonly T[] }): T[] => result.findings.filter(({ severity }) => severity === "error")
 

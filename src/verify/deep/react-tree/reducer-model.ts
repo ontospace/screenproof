@@ -88,8 +88,8 @@ export const checkReducer = async (
       const input = fork(general)
       input.phase = "updater"
       input.fuel = 2500
-      const params = [start, ...symbolicArgs(rt, target, "arbitrary action").slice(1)]
-      const branches = invoke(rt, input, rt.global, node, target, params)
+      const params = [start, ...(await symbolicArgs(rt, target, "arbitrary action")).slice(1)]
+      const branches = await invoke(rt, input, rt.global, node, target, params)
       const steps = branches.flatMap((branch) => {
         if (branch.kind !== "done") return []
         const shape = exits(branch.state, branch.value)
@@ -133,8 +133,8 @@ export const checkReducer = async (
     const s = fork(initial)
     s.phase = "updater"
     s.fuel = 2500
-    const args = updater ? [input] : [input, ...symbolicArgs(rt, target, `action ${depth + 1}`).slice(1)]
-    for (const output of invoke(rt, s, rt.global, node, target, args)) {
+    const args = updater ? [input] : [input, ...(await symbolicArgs(rt, target, `action ${depth + 1}`)).slice(1)]
+    for (const output of await invoke(rt, s, rt.global, node, target, args)) {
       const gap = [...output.state.gaps].find(([key]) => !initial.gaps.has(key))
       if (output.kind !== "done" || gap !== undefined || output.value.kind === "promise") {
         evidence.incomplete(REDUCER, node, rt.component.name, gap?.[1].reason ?? "The reducer did not return a synchronous next state.")

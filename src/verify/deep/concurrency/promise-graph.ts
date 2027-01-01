@@ -1,4 +1,5 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import { filterAsync, flatMapAsync, mapAsync, someAsync } from "../../../lang/ts/async"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../ast-utils"
 import type { ConcurrencySmtOptions } from "./interleaving-z3"
@@ -74,45 +75,46 @@ const insideFinally = function (model: SourceModel, node: Node): boolean {
   return false
 }
 
-const zustandSetter = function (model: SourceModel, fn: FunctionLikeDeclaration): string | undefined {
+const zustandSetter = async function (model: SourceModel, fn: FunctionLikeDeclaration): Promise<string | undefined> {
   const { ts } = model
   for (const call of model.calls) {
-    if (model.api(call.expression) !== "zustand.create") continue
-    const factory = model.fn(call.arguments[0])
+    if ((await model.api(call.expression)) !== "zustand.create") continue
+    const factory = await model.fn(call.arguments[0])
     if (!factory || fn.pos <= factory.pos || fn.end > factory.end) continue
     const setter = factory.parameters[0]?.name
-    if (setter && ts.isIdentifier(setter)) return model.key(setter)
+    if (setter && ts.isIdentifier(setter)) return await model.key(setter)
   }
   return undefined
 }
 
-const candidateCodes = function (model: SourceModel, fn: FunctionLikeDeclaration): PromiseGraphFindingCode[] {
+const candidateCodes = async function (model: SourceModel, fn: FunctionLikeDeclaration): Promise<PromiseGraphFindingCode[]> {
   const { ts } = model
-  const ops = ownNodes(model, fn)
+  const ops = await ownNodes(model, fn)
   const calls = ops.filter(ts.isCallExpression)
   const chains = calls.filter((call) => ts.isPropertyAccessExpression(call.expression) && ["then", "catch", "finally"].includes(call.expression.name.text))
   if (!ops.some(ts.isAwaitExpression) && chains.length === 0) return []
   for (const chain of chains)
     for (const arg of chain.arguments) {
-      const cb = model.fn(arg)
-      if (cb) calls.push(...ownNodes(model, cb).filter(ts.isCallExpression))
+      const cb = await model.fn(arg)
+      if (cb) calls.push(...(await ownNodes(model, cb)).filter(ts.isCallExpression))
     }
-  const names = calls.flatMap((call) => {
-    const api = model.api(call.expression)
+  const names = await flatMapAsync(calls, async (call) => {
+    const api = await model.api(call.expression)
     if (api !== undefined) return [api]
-    const callee = model.expression(call.expression)
+    const callee = await model.expression(call.expression)
     if (ts.isIdentifier(callee)) return [callee.text]
     if (ts.isPropertyAccessExpression(callee)) return [callee.name.text]
     return []
   })
-  const localCall = calls.some((call) => model.fn(call.expression) !== undefined)
-  const writes = calls.some((call) => {
-    const sym = model.program.symbolOf(model.expression(call.expression))
+  const localCall = await someAsync(calls, async (call) => (await model.fn(call.expression)) !== undefined)
+  const writes = await someAsync(calls, async (call) => {
+    const sym = await model.program.symbolOf(await model.expression(call.expression))
     return sym?.declarations?.some((d) => ts.isBindingElement(d) && ts.isArrayBindingPattern(d.parent)) ?? false
   })
-  const knownSetter = names.some(setter) || writes || localCall || zustandSetter(model, fn) !== undefined
+  const knownSetter = names.some(setter) || writes || localCall || (await zustandSetter(model, fn)) !== undefined
   const hasCancellation =
-    fn.parameters.some((p) => p.type?.getText() === "AbortSignal") || model.nodes.some((n) => ts.isNewExpression(n) && model.api(n.expression) === "AbortController")
+    fn.parameters.some((p) => p.type?.getText() === "AbortSignal") ||
+    (await someAsync(model.nodes, async (n) => ts.isNewExpression(n) && (await model.api(n.expression)) === "AbortController"))
   const codes: PromiseGraphFindingCode[] = []
   if (knownSetter || ops.some((n) => ts.isBinaryExpression(n) && ts.isPropertyAccessExpression(n.left) && n.left.name.text === "current")) codes.push("stale-response-overwrite")
   if (knownSetter && (ops.some((op) => ts.isTryStatement(op) && op.finallyBlock) || chains.some((call) => call.expression.getText().endsWith(".finally"))))
@@ -134,12 +136,12 @@ interface Invocation {
 
 const invocation = (): Invocation => ({ signals: new Set(), loading: new Set(), pending: false, resumed: false, aborted: false })
 
-const scenario = function (model: SourceModel, fn: FunctionLikeDeclaration, booleans: ReadonlyMap<number, readonly [boolean, boolean]>) {
+const scenario = async function (model: SourceModel, fn: FunctionLikeDeclaration, booleans: ReadonlyMap<number, readonly [boolean, boolean]>) {
   const heap = runtimeHeap()
   const observations: Observation[] = []
   const runs = [invocation(), invocation()] as const
   const latest = new Map<string, { actor: number; value: Value }>()
-  const storeBinding = zustandSetter(model, fn)
+  const storeBinding = await zustandSetter(model, fn)
   const shared = new Map<number, ObjectValue>()
   const report = (code: PromiseGraphFindingCode, node: Node, actual: number, detail: string): void => {
     observations.push({ code, line: model.line(node), actual, limit: 0, message: MESSAGES[code], detail })
@@ -236,7 +238,7 @@ const scenario = function (model: SourceModel, fn: FunctionLikeDeclaration, bool
     return {
       name: `Request #${index + 1} starts${booleans.size ? ` (${[...booleans].map(([param, pair]) => `${fn.parameters[param]!.name.getText()}=${pair[index]}`).join(", ")})` : ""}`,
       initiallyEnabled: () => index === 0 || runs[0].pending || runs[0].resumed,
-      *run() {
+      async *run() {
         try {
           const result = yield* ctx.invoke(new FunctionValue(fn, ctx.ambientScope(fn)), args, fn)
           if (result instanceof PromiseValue) yield* ctx.wait(result, fn)
@@ -271,9 +273,9 @@ export const verifyPromiseGraph = async function (source: string, opts: PromiseG
   const ts = shared?.ts ?? (await loadTypeScript())
   if (!ts) for (const code of Object.keys(OBLIGATIONS) as PromiseGraphFindingCode[]) incomplete(evidence, fileName, code, 1, "TypeScript compiler is unavailable.")
   if (ts) {
-    const model = shared ?? sourceModel(ts, fileName, text)
-    for (const fn of model.functions.filter((node) => model.reachable(node))) {
-      const codes = candidateCodes(model, fn)
+    const model = shared ?? (await sourceModel(ts, fileName, text))
+    for (const fn of await filterAsync(model.functions, async (node) => await model.reachable(node))) {
+      const codes = await candidateCodes(model, fn)
       if (codes.length === 0) continue
       const booleanParameters = fn.parameters.map((p, i) => (p.type?.kind === ts.SyntaxKind.BooleanKeyword ? i : -1)).filter((i) => i !== -1)
       const inputs =
@@ -284,7 +286,7 @@ export const verifyPromiseGraph = async function (source: string, opts: PromiseG
               [new Map<number, readonly [boolean, boolean]>()]
             )
           : [new Map<number, readonly [boolean, boolean]>()]
-      const runs = inputs.map((input) => exploreSchedules(() => scenario(model, fn, input), opts.signal))
+      const runs = await mapAsync(inputs, async (input) => await exploreSchedules(async () => await scenario(model, fn, input), opts.signal))
       const run = {
         explored: runs.reduce((count, item) => count + item.explored, 0),
         snapshots: runs.flatMap((item) => item.snapshots).sort((a, b) => a.trace.length - b.trace.length),

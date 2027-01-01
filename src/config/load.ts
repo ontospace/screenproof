@@ -81,14 +81,6 @@ const isCloserSuggestion = (dist: number, bestDist: number): boolean => {
   return dist < bestDist
 }
 
-const clampTextOffset = (offset: number, length: number): number => {
-  //@ requires length >= 0 && length <= 9007199254740991
-  //@ ensures \result >= 0 && \result <= length
-  if (!(offset > 0)) return 0
-  if (offset >= length) return length
-  return offset
-}
-
 export interface LoadedConfig {
   readonly path: string | undefined
   readonly config: ScreenproofConfig
@@ -140,104 +132,11 @@ const formatUnknownSuggestion = (label: string, key: string, candidates: readonl
   return hint !== undefined ? `${prefix}Unknown ${label} "${key}" (did you mean "${hint}"?).` : `${prefix}Unknown ${label} "${key}".`
 }
 
-/** Strip `//` line comments, `/* *\/` block comments, and trailing commas outside JSON string literals. */
-export const stripJsonc = (source: string): string => {
-  let out = ""
-  let i = 0
-  let inString = false
-  while (i < source.length) {
-    const ch = source[i] ?? ""
-    const next = source.charAt(i + 1)
-    if (inString) {
-      out += ch
-      if (ch === "\\" && i + 1 < source.length) {
-        out += next
-        i += 2
-        continue
-      }
-      if (ch === '"') inString = false
-      i += 1
-      continue
-    }
-    if (ch === '"') {
-      inString = true
-      out += ch
-      i += 1
-      continue
-    }
-    if (ch === "/" && next === "/") {
-      i += 2
-      while (i < source.length && source[i] !== "\n") i += 1
-      continue
-    }
-    if (ch === "/" && next === "*") {
-      i += 2
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n"
-        i += 1
-      }
-      i += 2
-      continue
-    }
-    out += ch
-    i += 1
-  }
-  let cleaned = ""
-  inString = false
-  for (let j = 0; j < out.length; j += 1) {
-    const ch = out[j] ?? ""
-    if (inString) {
-      cleaned += ch
-      if (ch === "\\" && j + 1 < out.length) {
-        cleaned += out[j + 1] ?? ""
-        j += 1
-        continue
-      }
-      if (ch === '"') inString = false
-      continue
-    }
-    if (ch === '"') {
-      inString = true
-      cleaned += ch
-      continue
-    }
-    if (ch === ",") {
-      let k = j + 1
-      while (k < out.length && /\s/.test(out[k] ?? "")) k += 1
-      if (out[k] === "}" || out[k] === "]") continue
-    }
-    cleaned += ch
-  }
-  return cleaned
-}
-
-const lineColumnAt = (text: string, offset: number): { readonly line: number; readonly column: number } => {
-  let line = 1
-  let column = 1
-  const end = clampTextOffset(offset, text.length)
-  for (let i = 0; i < end; i += 1) {
-    if (text[i] === "\n") {
-      line += 1
-      column = 1
-    } else {
-      column += 1
-    }
-  }
-  return { line, column }
-}
-
-const parseJsoncFile = (filePath: string): unknown => {
-  const raw = readFileSync(filePath, "utf8")
-  const stripped = stripJsonc(raw)
-  try {
-    return JSON.parse(stripped) as unknown
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err)
-    const posMatch = /\bposition\s+(\d+)\b/i.exec(msg)
-    const loc = posMatch !== null ? lineColumnAt(stripped, Number(posMatch[1])) : undefined
-    const where = loc !== undefined ? `${filePath}:${loc.line}:${loc.column}` : filePath
-    throw new Error(`Invalid JSON/JSONC in ${where}: ${msg}`)
-  }
+const parseJsoncFile = async (filePath: string): Promise<unknown> => {
+  const { parseJsonc } = await import("../lang/ts")
+  const { config, error } = await parseJsonc(filePath, readFileSync(filePath, "utf8"))
+  if (error !== undefined) throw new Error(`Invalid JSON/JSONC in ${filePath}:${error}`)
+  return config
 }
 
 const validateRulesMap = (rules: unknown, scope: string, knownRules: readonly string[] | undefined, prefix: string, warnings: string[]): void => {
@@ -339,14 +238,11 @@ export const validateScreenproofConfig = (
 const isBunRuntime = (): boolean => typeof globalThis !== "undefined" && "Bun" in globalThis
 
 const loadTsViaTempFile = async (absPath: string): Promise<unknown> => {
-  const tsMod = await import("typescript")
+  const { ModuleKind, ScriptTarget, transpileModule } = await import("../lang/ts")
   const source = readFileSync(absPath, "utf8")
-  const transpiled = tsMod.transpileModule(source, {
-    fileName: absPath,
-    compilerOptions: { module: tsMod.ModuleKind.ESNext, target: tsMod.ScriptTarget.ES2022 },
-  })
+  const code = await transpileModule(source, absPath, { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 })
   const tmpPath = join(dirname(absPath), `.screenproof-cfg-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mjs`)
-  writeFileSync(tmpPath, transpiled.outputText, "utf8")
+  writeFileSync(tmpPath, code, "utf8")
   try {
     const mod = (await import(pathToFileURL(tmpPath).href)) as { default?: unknown }
     return mod.default ?? {}
@@ -383,7 +279,7 @@ export const loadScreenproofConfig = async (rootDir: string, options: LoadConfig
   if (options.noConfig === true) return { path: undefined, config: { extends: ["recommended"] }, warnings: [] }
   const target = options.configPath ? resolve(rootDir, options.configPath) : CONFIG_FILES.map((f) => join(rootDir, f)).find((p) => existsSync(p))
   if (target === undefined || !existsSync(target)) return { path: undefined, config: { extends: ["recommended"] }, warnings: [] }
-  const raw = /\.(?:json|jsonc)$/.test(target) ? parseJsoncFile(target) : await loadScriptConfig(target)
+  const raw = /\.(?:json|jsonc)$/.test(target) ? await parseJsoncFile(target) : await loadScriptConfig(target)
   const validated = validateScreenproofConfig(raw, {
     filePath: target,
     ...(options.knownRuleIds !== undefined ? { knownRuleIds: options.knownRuleIds } : {}),

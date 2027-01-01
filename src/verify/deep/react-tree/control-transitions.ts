@@ -9,20 +9,24 @@ import type { ReactTreeDeepOptions } from "./index"
 
 const CONTROL = "controlled-uncontrolled-transition"
 const FIELDS = new Set(["textarea", "input", "select"])
-const modes = (host: HostElement, state: RunState) => {
+const modes = async (host: HostElement, state: RunState) => {
   const { props, tag } = host.node
   const type = props.get("type") ?? UNDEFINED
   const check = tag === "input" ? calc("or", calc("===", type, literal("checkbox")), calc("===", type, literal("radio"))) : literal(false)
   const observed = (s: RunState, key: string) => choose(s, props.get(key) ?? UNDEFINED, "nullish")
-  return chain(choose(state, check), (a, isCheck) =>
-    chain(observed(a, "value"), (b, empty) =>
-      chain(observed(b, "checked"), (c, unset) =>
-        done(c, {
-          model: "FormInput(" + (isCheck ? "CheckField" : "ValueField") + ", " + (empty ? "Missing" : "Supplied") + ", " + (unset ? "Missing" : "Supplied") + ")",
-          mode: (isCheck ? unset : empty) ? "uncontrolled" : "controlled",
-        })
+  return await chain(
+    choose(state, check),
+    async (a, isCheck) =>
+      await chain(
+        observed(a, "value"),
+        async (b, empty) =>
+          await chain(observed(b, "checked"), async (c, unset) =>
+            done(c, {
+              model: "FormInput(" + (isCheck ? "CheckField" : "ValueField") + ", " + (empty ? "Missing" : "Supplied") + ", " + (unset ? "Missing" : "Supplied") + ")",
+              mode: (isCheck ? unset : empty) ? "uncontrolled" : "controlled",
+            })
+          )
       )
-    )
   )
 }
 
@@ -44,8 +48,10 @@ const compare = async (
     const target = moved && next.siblings.find((slot) => slot.id === moved.id)
     const movement = moved && target ? " Retained key " + describeValue(moved.key) + " moved from position " + moved.position + " to " + target.position + "." : ""
     const match = sameLineage(field.lineage, current.lineage)
-    const observations = chain(choose(fork(next.state), match), (state, retained) =>
-      !retained ? [] : chain(modes(field, state), (before, first) => chain(modes(current, before), (after, last) => done(after, { first, last })))
+    const observations = await chain(choose(fork(next.state), match), async (state, retained) =>
+      !retained
+        ? []
+        : await chain(await modes(field, state), async (before, first) => await chain(await modes(current, before), async (after, last) => done(after, { first, last })))
     )
     for (const pair of observations) {
       const rt = field.fiber.rt
@@ -91,11 +97,11 @@ export const checkControls = async (origin: RootEnvironment, tree: TreePath, opt
   const problems = new Set<string>()
   const graph = await visitUpdates(origin, tree, opts, {
     code: CONTROL,
-    close: (mounted, events) => proveEventInduction(origin, mounted, opts, CONTROL, events, fieldModes),
+    close: async (mounted, events) => proveEventInduction(origin, mounted, opts, CONTROL, events, fieldModes),
     onVisit: (path) => {
       for (const field of controls(path)) fields.set(field.node.node, field.fiber.rt.component.name)
     },
-    onCommit: (edge) => compare(edge.tree, controls(edge.tree), edge.next, edge.action, edge.witness, evidence, opts),
+    onCommit: async (edge) => compare(edge.tree, controls(edge.tree), edge.next, edge.action, edge.witness, evidence, opts),
     incomplete: (reason) => problems.add(reason),
   })
   if (graph && fields.size) evidence.receipts.push(graph.receipt, ...graph.certs)

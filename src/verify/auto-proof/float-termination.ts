@@ -3,12 +3,13 @@ import type { TsNode } from "../ast-utils"
 import { heapRanking } from "./float-heap"
 import { proveCounter, storageCandidates } from "./float-counter"
 import { controlTerms } from "./float-loop-state"
-import { connectedTerms, factsOf, invariantCandidates, rankingTargets, relevantLoop, symbolsIn, type Induction, type LoopStudy } from "./float-loop"
+import { factsOf, invariantCandidates, rankingTargets, relevantLoop, type Induction, type LoopStudy } from "./float-loop"
 import { recurrentCalls, replayableEdge } from "./float-cycles"
 import { nullish, type FloatModel, type FlowState, type Fn, type RecursiveEdge } from "./float-model"
 import type { RecGroup } from "./float-program"
 import { decideFloat, witnessText, type FpDecision } from "./float-solver"
 import { all, any, constOf, evalTerm, literal, not, term, TRUE, ZERO, type Term } from "./float-terms"
+import { connectedTerms, symbolsIn } from "./float-loop-terms"
 
 export interface TerminationResult {
   readonly node: TsNode
@@ -243,7 +244,7 @@ export const proveLoop = async (m: FloatModel, original: LoopStudy, dependents: 
     firstCanContinue ||= reachable.status !== "unsat"
     if (reachable.status === "unsat") firstDecision = reachable
     if (back.gaps.size > 0 || !back.concrete) continue
-    const equal = controlTerms(m, writes, initial, back)
+    const equal = await controlTerms(m, writes, initial, back)
     if (equal === undefined) continue
     const goal = all(equal)
     const repeated = await decideFloat(m.opts, RULE, factsOf(back, study.facts, [goal]), goal)
@@ -288,7 +289,7 @@ export const proveLoop = async (m: FloatModel, original: LoopStudy, dependents: 
   for (const partial of replayed === undefined ? study.prefix.slice(1) : []) {
     for (const back of partial.iteration.back) {
       if (!back.concrete || back.gaps.size > 0) continue
-      const equal = controlTerms(m, writes, partial.entry, back)
+      const equal = await controlTerms(m, writes, partial.entry, back)
       if (equal === undefined) continue
       const goal = all(equal)
       const repeated = await decideFloat(m.opts, RULE, factsOf(back, study.facts, [goal]), goal)

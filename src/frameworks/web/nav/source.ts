@@ -1,4 +1,7 @@
-import type { FunctionLikeDeclaration, Identifier, Node, SourceFile } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import { parseSource } from "../../../lang/ts/client"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { FunctionLikeDeclaration, Identifier, Node, SourceFile } from "../../../lang/ts"
 import type { DocumentElement } from "../../../extract/css/document"
 import type { SourceBatch } from "../../../standard/define"
 import { resolveLocalTsImport, unwrapExpr } from "../../../verify/ast-utils"
@@ -105,10 +108,10 @@ const syntaxCandidates = (program: DataflowProgram, source: SourceFile, site: (n
 }
 
 const reactHooks = new Set(["useEffect", "useLayoutEffect", "useState", "useRef", "useMemo", "useCallback"])
-const isReactHookCall = (program: DataflowProgram, expr: import("typescript").Expression): boolean => {
+const isReactHookCall = async (program: DataflowProgram, expr: import("../../../lang/ts").Expression): Promise<boolean> => {
   const { ts, checker } = program
   const reference = ts.isPropertyAccessExpression(expr) ? expr.expression : expr
-  const declaration = checker.getSymbolAtLocation(reference)?.declarations?.[0]
+  const declaration = (await checker.getSymbolAtLocation(reference))?.declarations?.[0]
   if (declaration === undefined) return false
   const imported = ts.isImportSpecifier(declaration)
     ? declaration.parent.parent.parent
@@ -122,61 +125,61 @@ const isReactHookCall = (program: DataflowProgram, expr: import("typescript").Ex
   return ts.isPropertyAccessExpression(expr) && reactHooks.has(expr.name.text)
 }
 
-const moduleHasJsx = (program: DataflowProgram, root: Node): boolean => {
+const moduleHasJsx = async (program: DataflowProgram, root: Node): Promise<boolean> => {
   const { ts } = program
   let found = false
-  const visit = (node: Node): void => {
+  const visit = async (node: Node): Promise<void> => {
     if (found) return
     if (ts.isJsxElement(node) || ts.isJsxFragment(node) || ts.isJsxSelfClosingElement(node)) found = true
-    else if (ts.isCallExpression(node) && isReactHookCall(program, node.expression)) found = true
-    else ts.forEachChild(node, visit)
+    else if (ts.isCallExpression(node) && (await isReactHookCall(program, node.expression))) found = true
+    else await forEachChildAsync(node, visit)
   }
-  visit(root)
+  await visit(root)
   return found
 }
 
-const rootsFor = (program: DataflowProgram, file: SourceFile, candidates: readonly Candidate[]): Root[] => {
+const rootsFor = async (program: DataflowProgram, file: SourceFile, candidates: readonly Candidate[]): Promise<Root[]> => {
   const { ts, checker } = program
-  const sourceSymbol = checker.getSymbolAtLocation(file)
+  const sourceSymbol = await checker.getSymbolAtLocation(file)
   if (sourceSymbol === undefined) return []
   const roots: Root[] = []
   const seen = new Set<Node>()
   const anchors = new Set<Node>()
   for (const { node } of candidates) for (let owner: Node | undefined = node; owner !== undefined; owner = owner.parent) anchors.add(owner)
   const callable = (node: Node): node is FunctionLikeDeclaration => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)
-  const reaches = (fn: Node): boolean => {
+  const reaches = async (fn: Node): Promise<boolean> => {
     const checked = new Set<Node>()
-    const has = (node: Node): boolean => {
+    const has = async (node: Node): Promise<boolean> => {
       if (checked.has(node)) return false
       checked.add(node)
       if (anchors.has(node)) return true
       if (ts.isCallExpression(node)) {
-        const target = program.resolveCalleeDecl(node)
-        if (target?.body !== undefined && has(target.body)) return true
+        const target = await program.resolveCalleeDecl(node)
+        if (target?.body !== undefined && (await has(target.body))) return true
       }
       if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-        const binding = program.symbolOf(node.tagName)?.valueDeclaration
+        const binding = (await program.symbolOf(node.tagName))?.valueDeclaration
         const declaration = binding && ts.isVariableDeclaration(binding) ? binding.initializer : binding
-        if (declaration && callable(declaration) && declaration.body && has(declaration.body)) return true
+        if (declaration && callable(declaration) && declaration.body && (await has(declaration.body))) return true
       }
       let found = false
-      ts.forEachChild(node, (child) => {
-        if (!found && has(child)) found = true
+      await forEachChildAsync(node, async (child) => {
+        if (!found && (await has(child))) found = true
       })
       return found
     }
-    return has(fn)
+    return await has(fn)
   }
-  for (const alias of checker.getExportsOfModule(sourceSymbol)) {
-    const symbol = (alias.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(alias) : alias
+  for (const alias of await checker.getExportsOfModule(sourceSymbol)) {
+    const symbol = (alias.flags & ts.SymbolFlags.Alias) !== 0 ? await checker.getAliasedSymbol(alias) : alias
     const decl = symbol.valueDeclaration ?? symbol.declarations?.[0]
     if (decl === undefined) continue
     const possible = ts.isVariableDeclaration(decl) ? decl.initializer : ts.isExportAssignment(decl) ? decl.expression : decl
     const fn = possible !== undefined && ts.isExpression(possible) ? unwrapExpr(ts, possible) : possible
-    if (fn === undefined || !callable(fn) || !fn.body || seen.has(fn) || !reaches(fn)) continue
+    if (fn === undefined || !callable(fn) || !fn.body || seen.has(fn) || !(await reaches(fn))) continue
     seen.add(fn)
     const name = ts.isVariableDeclaration(decl) || ts.isFunctionDeclaration(decl) ? decl.name : undefined
-    roots.push({ file: fn.getSourceFile(), node: fn, binding: name && ts.isIdentifier(name) ? name : undefined, component: moduleHasJsx(program, fn) })
+    roots.push({ file: fn.getSourceFile(), node: fn, binding: name && ts.isIdentifier(name) ? name : undefined, component: await moduleHasJsx(program, fn) })
   }
   return roots
 }
@@ -184,8 +187,8 @@ const rootsFor = (program: DataflowProgram, file: SourceFile, candidates: readon
 const hostFramework = new Set(["react"])
 const styles = (spec: string): boolean => spec.endsWith(".css") || spec.endsWith(".scss") || spec.endsWith(".sass")
 
-export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Project => {
-  const documentLayer = documentProject(ctx)
+export const sourceProject = async (ctx: SourceBatch, active: ReadonlySet<Rule>): Promise<Project> => {
+  const documentLayer = await documentProject(ctx)
   const { program, paths } = documentLayer
   const { ts } = program
   const locationByNode = new WeakMap<Node, Site>()
@@ -249,7 +252,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
               if (ts.isExportDeclaration(stmt)) return !stmt.isTypeOnly
               if (!ts.isImportDeclaration(stmt)) return false
               const clause = stmt.importClause
-              if (clause?.isTypeOnly) return false
+              if (isTypeOnlyImport(clause)) return false
               if (clause?.name || !clause?.namedBindings || !ts.isNamedImports(clause.namedBindings)) return true
               return clause.namedBindings.elements.some((element) => !element.isTypeOnly)
             })
@@ -266,7 +269,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
   for (const document of documentLayer.plans.filter((plan) => /\.html?$/i.test(plan.path))) {
     const graph = walk(document.scripts)
     for (const dependency of graph.dependencies) usedInDocument.add(dependency)
-    const context = graph.files.at(-1) ?? ts.createSourceFile(document.path, "", ts.ScriptTarget.ES2022, true)
+    const context = graph.files.at(-1) ?? (await parseSource(document.path, "", ".tsx"))
     const candidates = graph.files.flatMap(candidatesOf)
     for (const element of document.html?.elements ?? []) {
       if (element.tag !== "a" || !element.attributes.has("href") || !active.has(NAVIGATION)) continue
@@ -278,7 +281,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
       if (raw === undefined) continue
       // The HTML parser could not establish even the document tree. Preserve
       // the unresolved document only when a relevant browser API is present.
-      const diagnosticAst = ts.createSourceFile(document.path, raw, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TSX)
+      const diagnosticAst = await parseSource(document.path, raw, ".tsx")
       candidates.push(
         ...syntaxCandidates(program, diagnosticAst, (node) => {
           const start = node.getStart(diagnosticAst)
@@ -308,7 +311,7 @@ export const sourceProject = (ctx: SourceBatch, active: ReadonlySet<Rule>): Proj
     const graph = walk([path])
     const candidates = graph.files.flatMap(candidatesOf)
     if (candidates.length === 0) continue
-    const roots = rootsFor(program, context, candidates)
+    const roots = await rootsFor(program, context, candidates)
     if (imported.has(path) && roots.length === 0) continue
     plans.push({ ...graph, path, candidates, rules: new Set(candidates.map((candidate) => candidate.rule)), roots, document: undefined, context })
   }

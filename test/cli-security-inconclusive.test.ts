@@ -26,7 +26,10 @@ const emptyFeatures: ProjectFeatures = {
   isLibrary: false,
 }
 
-const runFinalize = (findings: readonly ReceiptFinding[], extraArgs: readonly string[] = []): { readonly exitCode: number; readonly receipt: VerificationReceipt } => {
+const runFinalize = async (
+  findings: readonly ReceiptFinding[],
+  extraArgs: readonly string[] = []
+): Promise<{ readonly exitCode: number; readonly receipt: VerificationReceipt }> => {
   const dir = makeTempDir()
   const cli = parseCliArgs(["check", dir, "--no-config", "--json", ...extraArgs])
   const chunks: string[] = []
@@ -61,7 +64,7 @@ const runFinalize = (findings: readonly ReceiptFinding[], extraArgs: readonly st
       callerAborted: false,
       startMs: performance.now(),
     }
-    exitCode = finalizeCheckRun(input)
+    exitCode = await finalizeCheckRun(input)
   } finally {
     process.stdout.write = origWrite
   }
@@ -108,25 +111,25 @@ describe("isSecurityInconclusive", () => {
 })
 
 describe("finalizeCheckRun security fail-closed exit policy", () => {
-  test("security inconclusive finding exits 3 with passed: false without --strict", () => {
+  test("security inconclusive finding exits 3 with passed: false without --strict", async () => {
     const finding: ReceiptFinding = {
       severity: "inconclusive",
       code: "nextjs/server-action-auth",
       location: "app/actions.ts:4",
       message: "Unrecognised auth guard source in Server Action.",
     }
-    const { exitCode, receipt } = runFinalize([finding])
+    const { exitCode, receipt } = await runFinalize([finding])
     expect(exitCode).toBe(EXIT_INCONCLUSIVE)
     expect(receipt.passed).toBe(false)
     expect(receipt.inconclusive).toBe(true)
 
-    const strictRes = runFinalize([finding], ["--strict"])
+    const strictRes = await runFinalize([finding], ["--strict"])
     expect(strictRes.exitCode).toBe(EXIT_INCONCLUSIVE)
     expect(strictRes.receipt.passed).toBe(false)
   })
 
-  test("deep/security/ prefixed inconclusive finding also fails closed without --strict", () => {
-    const { exitCode, receipt } = runFinalize([
+  test("deep/security/ prefixed inconclusive finding also fails closed without --strict", async () => {
+    const { exitCode, receipt } = await runFinalize([
       {
         severity: "inconclusive",
         code: "deep/security/tenant-purge/stale-async-write",
@@ -139,26 +142,26 @@ describe("finalizeCheckRun security fail-closed exit policy", () => {
     expect(receipt.inconclusive).toBe(true)
   })
 
-  test("non-security inconclusive finding (ts/contract-error) exits 0 without --strict and 3 with --strict", () => {
+  test("non-security inconclusive finding (ts/contract-error) exits 0 without --strict and 3 with --strict", async () => {
     const finding: ReceiptFinding = {
       severity: "inconclusive",
       code: "ts/contract-error",
       location: "src/math.ts:1",
       message: "Contract could not be lowered.",
     }
-    const normal = runFinalize([finding])
+    const normal = await runFinalize([finding])
     expect(normal.exitCode).toBe(EXIT_OK)
     expect(normal.receipt.passed).toBe(true)
     expect(normal.receipt.inconclusive).toBe(true)
 
-    const strict = runFinalize([finding], ["--strict"])
+    const strict = await runFinalize([finding], ["--strict"])
     expect(strict.exitCode).toBe(EXIT_INCONCLUSIVE)
     expect(strict.receipt.passed).toBe(true)
     expect(strict.receipt.inconclusive).toBe(true)
   })
 
-  test("core/parse-error still exits 1 without --strict, and hard errors override EXIT_INCONCLUSIVE", () => {
-    const parseErr = runFinalize([
+  test("core/parse-error still exits 1 without --strict, and hard errors override EXIT_INCONCLUSIVE", async () => {
+    const parseErr = await runFinalize([
       {
         severity: "inconclusive",
         code: "core/parse-error",
@@ -169,7 +172,7 @@ describe("finalizeCheckRun security fail-closed exit policy", () => {
     expect(parseErr.exitCode).toBe(EXIT_FAIL)
     expect(parseErr.receipt.passed).toBe(false)
 
-    const mixed = runFinalize([
+    const mixed = await runFinalize([
       { severity: "error", code: "react/lost-updates", location: "src/A.tsx:2", message: "Lost update." },
       { severity: "inconclusive", code: "nextjs/server-action-auth", location: "src/actions.ts:1", message: "Unknown guard." },
     ])

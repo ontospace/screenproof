@@ -16,9 +16,9 @@ const consentCancelSymmetryRule = defineRule({
   trustBoundary: "structural FSM distances declared in compliance.json; excludes natural-language persuasion",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.consentFsm === undefined && data.cancelFsm === undefined) continue
       const { result: report, receipt } = ctx.check.consent({
         ...(data.consentFsm !== undefined ? { consentFsm: data.consentFsm } : {}),
@@ -40,9 +40,9 @@ const prominenceParityRule = defineRule({
   trustBoundary: "declared CTA prominence metrics in compliance.json",
   needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.prominencePair === undefined) continue
       const { result: report, receipt } = ctx.check.prominence(data.prominencePair)
       for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
@@ -61,9 +61,9 @@ const preConsentSilenceRule = defineRule({
   trustBoundary: "declared pre-consent request/cookie lists and unchecked toggle checks",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.preConsentRequests === undefined && data.preConsentCookies === undefined && data.toggles === undefined) continue
       const { result: report, receipt } = ctx.check.consent({
         ...(data.preConsentRequests !== undefined ? { preConsentRequests: data.preConsentRequests } : {}),
@@ -86,9 +86,9 @@ const zeroDripPricingRule = defineRule({
   trustBoundary: "declared checkout pricing summaries in integer minor units",
   needs: ["interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /compliance\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<DarkPatternSpec>(ctx, /compliance\.json$/i, out)) {
       if (data.pricing === undefined) continue
       const { result: report, receipt } = ctx.check.pricing(data.pricing)
       for (const d of report.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
@@ -109,9 +109,9 @@ const criticalFieldNonClippingRule = defineRule({
   analysis: reflowAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToReflow(p) || hasAnyFile(p, (f) => /critical-fields\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly fields: readonly CriticalFieldSpec[]
       readonly viewport?: ViewportRange
       readonly textExpansionFactor?: number

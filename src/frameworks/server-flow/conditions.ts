@@ -1,5 +1,5 @@
 // Refine source paths with finite observational predicates over JavaScript input values.
-import type ts from "typescript"
+import type * as ts from "../../lang/ts"
 import { asEval, lineOfNode, lit, siteOf, stop, unwrapOptional, type Evaluation, type FlowState, type Test, type Value } from "./types"
 import { pushTest } from "./values"
 

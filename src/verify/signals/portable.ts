@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { decideSourceDependencyCycles, sourceDependencyModel, type SourceDependencyModel } from "./dependencies"
 import type { ReactiveDecisionOptions } from "../symbolic-reactive-evidence"
 import type { DataflowProgram } from "../ts-dataflow"
@@ -61,11 +62,11 @@ const labelIds = (program: ReactiveProgram): ReadonlyMap<string, string> => {
 const dependencyEvidence = new WeakMap<SignalGraph, { readonly model: SourceDependencyModel; readonly labels: ReadonlyMap<string, string> }>()
 const subject = (labels: ReadonlyMap<string, string>, id: string): string => labels.get(id) ?? id
 
-const initial = (program: ReactiveProgram, labels: ReadonlyMap<string, string>, issues: SignalFinding[]) => {
+const initial = async (program: ReactiveProgram, labels: ReadonlyMap<string, string>, issues: SignalFinding[]) => {
   const ctx = reactiveRuntime(program)
   for (const [id, c] of program.cells) {
     try {
-      ctx.values.set(id, evaluate(c.initial, ctx))
+      ctx.values.set(id, await evaluate(c.initial, ctx))
     } catch (e) {
       if (!(e instanceof OpaqueReactiveExecution)) throw e
       issues.push({ code: "signal-model-incomplete", severity: "inconclusive", nodeId: subject(labels, id), message: e.message })
@@ -74,7 +75,13 @@ const initial = (program: ReactiveProgram, labels: ReadonlyMap<string, string>, 
   return ctx.values
 }
 
-const computeWith = (program: ReactiveProgram, id: string, fn: ReactiveFunction, labels: ReadonlyMap<string, string>, values: Readonly<Record<string, unknown>>): unknown => {
+const computeWith = async (
+  program: ReactiveProgram,
+  id: string,
+  fn: ReactiveFunction,
+  labels: ReadonlyMap<string, string>,
+  values: Readonly<Record<string, unknown>>
+): Promise<unknown> => {
   const ctx = reactiveRuntime(program)
   for (const [internal, label] of labels) {
     if (!Object.hasOwn(values, label) || internal === id) continue
@@ -82,7 +89,7 @@ const computeWith = (program: ReactiveProgram, id: string, fn: ReactiveFunction,
     if (program.cells.has(internal)) ctx.values.set(internal, value)
     else ctx.derivedValues.set(internal, value)
   }
-  return executeReactiveFunction(ctx, fn, [])
+  return await executeReactiveFunction(ctx, fn, [])
 }
 
 const makeNodes = (
@@ -107,7 +114,7 @@ const makeNodes = (
       id: name,
       deps,
       ...(dynamicDeps.length > 0 ? { dynamicDeps } : {}),
-      ...(footprint.incomplete.length === 0 && footprint.writes.size === 0 ? { compute: (snapshot) => computeWith(program, id, fn, labels, snapshot) } : {}),
+      ...(footprint.incomplete.length === 0 && footprint.writes.size === 0 ? { compute: async (snapshot) => await computeWith(program, id, fn, labels, snapshot) } : {}),
     })
   }
   program.callbacks
@@ -138,36 +145,36 @@ const batchWrites = (name: string, labels: ReadonlyMap<string, string>, events: 
   return updates
 }
 
-const updateEntries = (program: ReactiveProgram): readonly { readonly name: string; readonly fn: ReactiveFunction }[] => {
+const updateEntries = async (program: ReactiveProgram): Promise<readonly { readonly name: string; readonly fn: ReactiveFunction }[]> => {
   const { ts, sf } = program.bindings
   const list: { name: string; fn: ReactiveFunction }[] = []
   for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) list.push({ name: stmt.name.text, fn: program.lower.lowerFunction(stmt) })
+    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) list.push({ name: stmt.name.text, fn: await program.lower.lowerFunction(stmt) })
     if (ts.isVariableStatement(stmt)) {
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer)))
-          list.push({ name: d.name.text, fn: program.lower.lowerFunction(d.initializer) })
+          list.push({ name: d.name.text, fn: await program.lower.lowerFunction(d.initializer) })
       }
     }
   }
   const top = sf.statements.filter((n) => ts.isExpressionStatement(n) && (!ts.isCallExpression(n.expression) || !program.callbacks.some((site) => site.node === n.expression)))
-  if (top.length > 0) list.push({ name: "<module>", fn: { params: [], body: top.flatMap(program.lower.statement) } })
+  if (top.length > 0) list.push({ name: "<module>", fn: { params: [], body: await flatMapAsync(top, program.lower.statement) } })
   return list
 }
 
-const collectUpdates = (
+const collectUpdates = async (
   program: ReactiveProgram,
   labels: ReadonlyMap<string, string>,
   values: ReadonlyMap<string, ReactiveValue>,
   issues: SignalFinding[]
-): readonly SignalUpdateBatch[] =>
-  updateEntries(program).flatMap(({ name, fn }) => {
+): Promise<readonly SignalUpdateBatch[]> =>
+  await flatMapAsync(await updateEntries(program), async ({ name, fn }) => {
     const access = reactiveFootprint(program, fn)
     if (access.writes.size === 0) return []
     const ctx = reactiveRuntime(program)
     for (const [k, v] of values) ctx.values.set(k, v)
     try {
-      executeReactiveFunction(ctx, fn, [])
+      await executeReactiveFunction(ctx, fn, [])
       if (ctx.events.some((event) => event.kind === "await")) throw new OpaqueReactiveExecution("Async source updates can cross flush epochs.")
     } catch (e) {
       if (!isReactiveThrow(e)) {
@@ -179,9 +186,9 @@ const collectUpdates = (
     return batchWrites(name, labels, ctx.events)
   })
 
-const discover = (ts: TsModule, sf: TsSourceFile, opts: SignalExtractOptions): ReactiveProgram | undefined => {
+const discover = async (ts: TsModule, sf: TsSourceFile, opts: SignalExtractOptions): Promise<ReactiveProgram | undefined> => {
   for (const [kind, names] of SHAPES) {
-    const p = lowerReactiveProgram(ts, sf, kind, false, opts.scheduler !== undefined ? names : undefined, opts.program)
+    const p = await lowerReactiveProgram(ts, sf, kind, false, opts.scheduler !== undefined ? names : undefined, opts.program)
     if (p.cells.size > 0 || p.callbacks.length > 0) return p
   }
   return undefined
@@ -193,24 +200,24 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
   if (ts === undefined) return empty(opts)
   const fileName = opts.fileName ?? opts.sourceFile?.fileName ?? "signals.ts"
   const supplied = opts.program?.getSourceFile(fileName) ?? opts.sourceFile
-  const sf = supplied?.text === source ? supplied : parseSourceFile(ts, fileName, source)
-  const program = discover(ts, sf, opts)
+  const sf = supplied?.text === source ? supplied : await parseSourceFile(ts, fileName, source)
+  const program = await discover(ts, sf, opts)
   if (!program) return empty(opts)
   const framework = program.bindings.framework as SupportedFramework
   const labels = labelIds(program)
   const issues: SignalFinding[] = []
-  const values = initial(program, labels, issues)
+  const values = await initial(program, labels, issues)
   const dependency = sourceDependencyModel(program)
   const nodes = makeNodes(program, labels, values, issues, dependency)
-  const extractedUpdates = opts.updates ?? collectUpdates(program, labels, values, issues)
+  const extractedUpdates = opts.updates ?? (await collectUpdates(program, labels, values, issues))
   const setterToSignal: Record<string, string> = {}
-  walkReactiveAst(ts, program.bindings.sf, (n: TsNode) => {
+  await walkReactiveAst(ts, program.bindings.sf, async (n: TsNode) => {
     if (!ts.isIdentifier(n)) return
-    const key = program.bindings.key(n)
+    const key = await program.bindings.key(n)
     const id = key !== undefined ? program.setters.get(key) : undefined
     if (id !== undefined) setterToSignal[n.text] = subject(labels, id)
   })
-  for (const cycle of analyzeReactiveCycles(program)) {
+  for (const cycle of await analyzeReactiveCycles(program)) {
     if (cycle.decision.status === "proved") continue
     issues.push({
       code: cycle.decision.status === "refuted" ? "signal-cycle" : "signal-model-incomplete",
@@ -233,7 +240,7 @@ export const extractSignalGraph = async (source: string, opts: SignalExtractOpti
 /** Analyze one lowered program with explicit signal graph traversal and scheduler replay. */
 export const verifySignalSource = async (source: string, opts: SignalExtractOptions = {}): Promise<{ readonly extracted: SignalExtractResult; readonly report: SignalReport }> => {
   const extracted = await extractSignalGraph(source, opts)
-  const report = verifySignalGraph(extracted.graph)
+  const report = await verifySignalGraph(extracted.graph)
   const evidence = dependencyEvidence.get(extracted.graph)
   const derivedCycles = report.findings.some((f) => f.code === "signal-cycle" || f.code === "dynamic-signal-cycle")
   const checkedCycles = evidence !== undefined && derivedCycles ? await decideSourceDependencyCycles(evidence.model, (key) => subject(evidence.labels, key), opts) : []

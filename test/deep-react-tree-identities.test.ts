@@ -7,7 +7,7 @@ const keys = "react-unstable-or-duplicate-key"
 const position = "react-index-key-stateful-list"
 const source = (body: string) => [{ path: "surface.tsx", code: `import {useState} from "react";${body}` }]
 test("state retention follows arbitrary prop names, direct keys and host keys", async () => {
-  const probe = (key: string) =>
+  const probe = async (key: string) =>
     verifyIdentityLeak(
       source(`
  function Draft({text}:{text:number}){const [label]=useState(text);return <span>{label}</span>}
@@ -54,7 +54,7 @@ test("a fixed literal and a guarded singleton cannot witness an invented reorder
   }
 }, 30000)
 test("an unrestricted mapping can collide beyond the first adjacent positions", async () => {
-  const probe = (expr: string) =>
+  const probe = async (expr: string) =>
     verifyReconcileHydration(
       source(`
  export function Options({rows}:{rows:{sku:number}[]}){

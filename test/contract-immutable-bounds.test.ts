@@ -3,7 +3,7 @@ import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 
 const native = findBayleafBinary() !== undefined
-const verify = (name: string, source: string) => verifyTsModuleWithBayleaf(source, { filePath: name + ".ts", backend: "native", timeoutMs: 4_000, resolveImports: false })
+const verify = async (name: string, source: string) => verifyTsModuleWithBayleaf(source, { filePath: name + ".ts", backend: "native", timeoutMs: 4_000, resolveImports: false })
 
 describe("number bounds from resolved immutable module bindings", () => {
   test.skipIf(!native)("proves exact arithmetic with an immutable computed stride", async () => {

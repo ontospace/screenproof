@@ -1,5 +1,6 @@
+import { forEachChildAsync } from "../../../lang/ts/async"
 import { errorObject, runtimeThrow } from "./errors"
-import type { Identifier, Node } from "typescript"
+import type { Identifier, Node } from "../../../lang/ts"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
 import { Boundary, type Decisions, type Site } from "../nav/model"
 import { jsonValue, ordinaryMember } from "../nav/primitives"
@@ -81,14 +82,14 @@ export class FetchHost {
 
   callable = isCallable
   method: NativeMethod = (receiver, name, action) =>
-    new Native(name, (args, site, self) => {
+    new Native(name, async (args, site, self) => {
       if (self !== receiver) throw runtimeThrow("TypeError")
-      return action(args, site)
+      return await action(args, site)
     })
 
-  field(value: Value, key: string, site: Node): Value {
+  async field(value: Value, key: string, site: Node): Promise<Value> {
     if (value == null || typeof value !== "object") return undefined
-    return this.vm.read(value, key, site)
+    return await this.vm.read(value, key, site)
   }
 
   string(value: Value, site: Node): string {
@@ -106,7 +107,7 @@ export class FetchHost {
     return receiver instanceof HeaderValue ? receiver.values.get(field) : null
   }
 
-  namespace(_node: Identifier): Value | undefined {
+  async namespace(_node: Identifier): Promise<Value | undefined> {
     return undefined
   }
 
@@ -115,15 +116,15 @@ export class FetchHost {
     throw new Boundary(`Runtime binding '${name}' is outside the local Fetch projection.`, node)
   }
 
-  read(receiver: Value, key: string, node: Node): Member {
+  async read(receiver: Value, key: string, node: Node): Promise<Member> {
     if (receiver instanceof BodyValue) this.network.statusInput(receiver, key, node)
     if (receiver === this.globalObject && key === "origin") return { value: new OriginPart(this.origins.location.url, this.origins.document) }
     if (Array.isArray(receiver) && this.publicHeap.has(receiver) && ["push", "unshift", "pop", "shift"].includes(key)) {
       const original = ordinaryMember(this.vm, receiver, key, node)?.value
       return {
-        value: this.method(receiver, key, (values, site) => {
+        value: this.method(receiver, key, async (values, site) => {
           const length = receiver.length
-          const result = this.vm.invoke(original, values, site, receiver)
+          const result = await this.vm.invoke(original, values, site, receiver)
           if (length !== receiver.length) {
             for (const value of values) this.expose(value, true)
             this.commit(values.length === 1 ? values[0] : undefined, site)
@@ -213,8 +214,8 @@ export class FetchHost {
     this.abort.commit(node, typeof value === "object" && value !== null ? this.lineage.get(value) : undefined)
   }
 
-  assign(node: Identifier, value: Value): void {
-    const id = this.program.symbolId(node)
+  async assign(node: Identifier, value: Value): Promise<void> {
+    const id = await this.program.symbolId(node)
     if (id !== undefined && this.publicCells.has(id)) {
       this.expose(value, true)
       this.commit(value, node)
@@ -235,24 +236,24 @@ export class FetchHost {
     if (value instanceof RecordValue && value.type === "Object") for (const item of value.fields.values()) this.expose(item, observable)
   }
 
-  private captureOwnedClosures(): void {
+  private async captureOwnedClosures(): Promise<void> {
     const ts = this.program.ts
     for (const [closure, observable] of this.retainedClosures) {
-      const capture = (node: Node): void => {
+      const capture = async (node: Node): Promise<void> => {
         if (ts.isIdentifier(node)) {
-          const key = this.program.symbolId(node)
+          const key = await this.program.symbolId(node)
           const cell = key === undefined ? undefined : closure.scope.cell(key)
           if (cell !== undefined && typeof cell.value !== "symbol") this.expose(cell.value, observable)
         }
-        ts.forEachChild(node, capture)
+        await forEachChildAsync(node, capture)
       }
-      if (closure.node.body !== undefined) capture(closure.node.body)
+      if (closure.node.body !== undefined) await capture(closure.node.body)
     }
   }
 
-  finishLifecycle(returned: Value): void {
+  async finishLifecycle(returned: Value): Promise<void> {
     this.expose(returned)
-    this.captureOwnedClosures()
+    await this.captureOwnedClosures()
     this.streams.finish(this.retained)
     this.abort.finishListeners(this.retained)
   }
@@ -271,11 +272,11 @@ export class FetchHost {
       for (const [key, value] of Object.entries(values)) record.fields.set(key, value)
       return record
     }
-    const native = (name: string, action: (args: readonly Value[], site: Node) => Value): Native => new Native(name, action)
-    const ctor = (name: string, action: (args: readonly Value[], site: Node) => Value, statics?: Record<string, Value>): void => {
-      const callable = new Native(name, (args, node) => {
+    const native = (name: string, action: (args: readonly Value[], site: Node) => Value | Promise<Value>): Native => new Native(name, action)
+    const ctor = (name: string, action: (args: readonly Value[], site: Node) => Value | Promise<Value>, statics?: Record<string, Value>): void => {
+      const callable = new Native(name, async (args, node) => {
         if (!this.program.ts.isNewExpression(node)) throw runtimeThrow("TypeError")
-        return action(args, node)
+        return await action(args, node)
       })
       add(name, callable)
       if (statics !== undefined) this.constructorProperties.set(callable, new Map(Object.entries(statics)))
@@ -287,102 +288,105 @@ export class FetchHost {
     add("location", this.origins.location)
     add(
       "fetch",
-      native("fetch", ([input, init], site) => this.network.fetch(input, init, site))
+      native("fetch", async ([input, init], site) => await this.network.fetch(input, init, site))
     )
-    ctor("Response", ([input, init], site) => this.network.response(input, init, site), {
-      json: native("Response.json", ([value, init], site) => this.network.response(value, init, site, true)),
-      error: native("Response.error", () => this.network.errorResponse()),
-      redirect: native("Response.redirect", ([url, status], site) => this.network.redirectResponse(url, status, site)),
+    ctor("Response", async ([input, init], site) => await this.network.response(input, init, site), {
+      json: native("Response.json", async ([value, init], site) => await this.network.response(value, init, site, true)),
+      error: native("Response.error", async () => this.network.errorResponse()),
+      redirect: native("Response.redirect", async ([url, status], site) => this.network.redirectResponse(url, status, site)),
     })
-    ctor("Request", ([input, init], site) => this.network.request(input, init, site))
-    ctor("Headers", ([init], site) => createHeaders(this, init, site))
-    ctor("ReadableStream", ([source, strategy], site) => this.streams.create(source, strategy, site))
-    ctor("AbortController", () => new ControllerValue(this.abort.signal()))
+    ctor("Request", async ([input, init], site) => await this.network.request(input, init, site))
+    ctor("Headers", async ([init], site) => createHeaders(this, init, site))
+    ctor("ReadableStream", async ([source, strategy], site) => await this.streams.create(source, strategy, site))
+    ctor("AbortController", async () => new ControllerValue(this.abort.signal()))
     ctor(
       "AbortSignal",
-      () => {
+      async () => {
         throw runtimeThrow("TypeError")
       },
       {
-        timeout: native("AbortSignal.timeout", ([ms], node) => this.abort.timeout(ms, node)),
-        any: native("AbortSignal.any", ([signals], node) => this.abort.any(signals, node)),
-        abort: native("AbortSignal.abort", ([reason], node) => {
+        timeout: native("AbortSignal.timeout", async ([ms], node) => this.abort.timeout(ms, node)),
+        any: native("AbortSignal.any", async ([signals], node) => await this.abort.any(signals, node)),
+        abort: native("AbortSignal.abort", async ([reason], node) => {
           const signal = this.abort.signal()
-          this.abort.abort(signal, reason, node)
+          await this.abort.abort(signal, reason, node)
           return signal
         }),
       }
     )
-    ctor("URL", ([input, base], site) => this.origins.url(input, base, site), {
-      createObjectURL: native("URL.createObjectURL", ([blob]) => {
+    ctor("URL", async ([input, base], site) => this.origins.url(input, base, site), {
+      createObjectURL: native("URL.createObjectURL", async ([blob]) => {
         if (!(blob instanceof BlobValue)) throw runtimeThrow("TypeError")
         const href = `blob:${this.origins.document.serialized}/screenproof-${this.id()}`
         this.origins.objectURLs.set(href, this.origins.document)
         return href
       }),
-      revokeObjectURL: native("URL.revokeObjectURL", ([value], node) => {
+      revokeObjectURL: native("URL.revokeObjectURL", async ([value], node) => {
         this.origins.objectURLs.delete(this.string(value, node))
         return undefined
       }),
     })
-    ctor("TextDecoder", ([encoding, options], site) => this.decoders.create(encoding, options, site))
-    ctor("TextEncoder", () => new RecordValue("TextEncoder"))
-    ctor("Blob", ([parts, options], site) => createBlob(this, parts, options, site))
-    ctor("Uint8Array", ([input, offset, size], site) => byteArray(this, input, offset, size, site), {
-      of: native("Uint8Array.of", (values, site) => byteArray(this, [...values], undefined, undefined, site)),
-      from: native("Uint8Array.from", ([values, mapper], site) => {
+    ctor("TextDecoder", async ([encoding, options], site) => await this.decoders.create(encoding, options, site))
+    ctor("TextEncoder", async () => new RecordValue("TextEncoder"))
+    ctor("Blob", async ([parts, options], site) => await createBlob(this, parts, options, site))
+    ctor("Uint8Array", async ([input, offset, size], site) => byteArray(this, input, offset, size, site), {
+      of: native("Uint8Array.of", async (values, site) => byteArray(this, [...values], undefined, undefined, site)),
+      from: native("Uint8Array.from", async ([values, mapper], site) => {
         if (mapper !== undefined) throw new Boundary("A Uint8Array.from mapper needs typed-array callback lowering.", site)
         return byteArray(this, values, undefined, undefined, site)
       }),
     })
-    ctor("ArrayBuffer", ([size], site) => {
+    ctor("ArrayBuffer", async ([size], site) => {
       const length = size === undefined ? 0 : this.number(size, site)
       if (!Number.isSafeInteger(length) || length < 0 || length > 65536) throw new Boundary("The ArrayBuffer length exceeds the finite byte domain.", site)
       const bytes = new ByteValue(new Uint8Array(length), undefined, true)
       this.byteBuffers.set(bytes.bytes.buffer, bytes)
       return bytes
     })
-    ctor("Promise", ([executor], site) => this.promise(executor, site), {
-      resolve: native("Promise.resolve", ([value]) => this.schedule.fulfilled(value)),
-      reject: native("Promise.reject", ([reason]) => {
+    ctor("Promise", async ([executor], site) => await this.promise(executor, site), {
+      resolve: native("Promise.resolve", async ([value]) => this.schedule.fulfilled(value)),
+      reject: native("Promise.reject", async ([reason]) => {
         const promise = new BrowserPromise()
         this.schedule.settle(promise, reason, true)
         return promise
       }),
-      all: native("Promise.all", ([items], site) => this.join(items, false, site)),
-      race: native("Promise.race", ([items], site) => this.join(items, true, site)),
+      all: native("Promise.all", async ([items], site) => this.join(items, false, site)),
+      race: native("Promise.race", async ([items], site) => this.join(items, true, site)),
     })
     add(
       "setTimeout",
-      native("setTimeout", ([callback, delay, ...args], site) => {
+      native("setTimeout", async ([callback, delay, ...args], site) => {
         if (!isCallable(callback)) throw new Boundary("The timer handler must be a projected callable.", site)
-        return this.schedule.task("timer", timerDelay(this.number(delay, site)), "setTimeout callback", () => {
-          this.vm.invoke(callback, args, site)
+        return this.schedule.task("timer", timerDelay(this.number(delay, site)), "setTimeout callback", async () => {
+          await this.vm.invoke(callback, args, site)
         })
       })
     )
     add(
       "clearTimeout",
-      native("clearTimeout", ([timer], site) => {
+      native("clearTimeout", async ([timer], site) => {
         this.schedule.cancel(this.number(timer, site))
         return undefined
       })
     )
     add(
       "queueMicrotask",
-      native("queueMicrotask", ([callback], site) => {
+      native("queueMicrotask", async ([callback], site) => {
         if (!isCallable(callback)) throw runtimeThrow("TypeError")
-        this.schedule.microtask("queueMicrotask callback", () => {
-          this.vm.invoke(callback, [], site)
+        this.schedule.microtask("queueMicrotask callback", async () => {
+          await this.vm.invoke(callback, [], site)
         })
         return undefined
       })
     )
-    add("console", plain({ log: native("console.log", () => undefined), warn: native("console.warn", () => undefined), error: native("console.error", () => undefined) }))
+    add(
+      "console",
+      plain({ log: native("console.log", async () => undefined), warn: native("console.warn", async () => undefined), error: native("console.error", async () => undefined) })
+    )
     add(
       "JSON",
       plain({
-        parse: native("JSON.parse", ([value, reviver], site) => {
+        parse: native("JSON.parse", async ([value, reviver], site) => {
           if (reviver !== undefined) throw new Boundary("A JSON reviver needs callback lowering.", site)
           try {
             return this.fromJSON(JSON.parse(this.string(value, site)), site)
@@ -391,25 +395,25 @@ export class FetchHost {
             throw error
           }
         }),
-        stringify: native("JSON.stringify", ([value, replacer, space], site) => {
+        stringify: native("JSON.stringify", async ([value, replacer, space], site) => {
           if (replacer != null || space !== undefined) throw new Boundary("The JSON serializer options are outside this Fetch projection.", site)
           return JSON.stringify(this.toJSON(value, site))
         }),
       })
     )
-    add("performance", plain({ now: native("performance.now", () => this.schedule.now) }))
-    add("Date", plain({ now: native("Date.now", () => this.schedule.now) }))
+    add("performance", plain({ now: native("performance.now", async () => this.schedule.now) }))
+    add("Date", plain({ now: native("Date.now", async () => this.schedule.now) }))
     for (const name of ["Error", "TypeError", "RangeError", "SyntaxError", "DOMException"]) {
       add(
         name,
-        native(name, ([message, label], site) =>
+        native(name, async ([message, label], site) =>
           errorObject(name === "DOMException" && label !== undefined ? this.string(label, site) : name, message === undefined ? "" : this.string(message, site), name)
         )
       )
     }
   }
 
-  private promise(executor: Value, site: Node): BrowserPromise {
+  private async promise(executor: Value, site: Node): Promise<BrowserPromise> {
     const pending = new BrowserPromise()
     let fired = false
     const settle = (value: Value, rejected: boolean): undefined => {
@@ -421,7 +425,7 @@ export class FetchHost {
     }
     if (!isCallable(executor)) throw runtimeThrow("TypeError")
     try {
-      this.vm.invoke(executor, [new Native("resolve", ([value]) => settle(value, false)), new Native("reject", ([value]) => settle(value, true))], site)
+      await this.vm.invoke(executor, [new Native("resolve", async ([value]) => settle(value, false)), new Native("reject", async ([value]) => settle(value, true))], site)
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
       settle(error.value, true)
@@ -437,7 +441,7 @@ export class FetchHost {
     if (!race && pending === 0) this.schedule.settle(result, values)
     for (const [index, value] of items.entries()) {
       const incoming = this.schedule.fulfilled(value)
-      this.schedule.wait(incoming, race ? "race resolution" : "all resolution", () => {
+      this.schedule.wait(incoming, race ? "race resolution" : "all resolution", async () => {
         if (race || incoming.state === "rejected") this.schedule.settle(result, incoming.value, incoming.state === "rejected")
         else {
           values[index] = incoming.value

@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { angularFrameworkPlugin } from "../src/frameworks/angular/plugin"
 import { verifyAngularBatchWithBayleaf } from "../src/frameworks/angular/compose"
 import { extractAngularObligationsFromAst } from "../src/frameworks/angular/extract"
@@ -25,7 +25,7 @@ const makeCtx = (codeFiles: readonly { readonly path: string; readonly code: str
   ...(backend !== undefined ? { bayleafBackend: backend } : {}),
 })
 
-const extract = (path: string, code: string) => extractAngularObligationsFromAst(ts, parseSourceFile(ts, path, code), path)
+const extract = async (path: string, code: string) => await extractAngularObligationsFromAst(ts, await parseSourceFile(ts, path, code), path)
 
 let registeredByTest = false
 
@@ -55,20 +55,20 @@ describe("Angular framework plugin", () => {
     ])
   })
 
-  test("fast cue rejects non-Angular code in <1ms and matches @angular imports", () => {
+  test("fast cue rejects non-Angular code in <1ms and matches @angular imports", async () => {
     const nonAngularCtx = makeCtx([{ path: "src/App.tsx", code: `import React from "react"; export const App = () => <div />` }])
     const start = performance.now()
-    const nonAngular = angularFrameworkPlugin.cue(nonAngularCtx)
+    const nonAngular = await angularFrameworkPlugin.cue(nonAngularCtx)
     const elapsed = performance.now() - start
     expect(nonAngular).toBe(false)
     expect(elapsed).toBeLessThan(1)
-    expect(angularFrameworkPlugin.cue(makeCtx([{ path: "src/app.component.ts", code: `import { Component } from "@angular/core"` }]))).toBe(true)
-    expect(angularFrameworkPlugin.cue(makeCtx([{ path: "src/http.ts", code: `import { HttpClient } from "@angular/common/http"` }]))).toBe(true)
+    expect(await angularFrameworkPlugin.cue(makeCtx([{ path: "src/app.component.ts", code: `import { Component } from "@angular/core"` }]))).toBe(true)
+    expect(await angularFrameworkPlugin.cue(makeCtx([{ path: "src/http.ts", code: `import { HttpClient } from "@angular/common/http"` }]))).toBe(true)
   })
 
-  test("extracts positive and negative cases for all 5 Angular rules", () => {
+  test("extracts positive and negative cases for all 5 Angular rules", async () => {
     // 1. Subscription leak vs safe cleanup
-    const subBad = extract(
+    const subBad = await extract(
       "sub-bad.ts",
       `import { Component } from "@angular/core"
        import { Observable } from "rxjs"
@@ -79,7 +79,7 @@ describe("Angular framework plugin", () => {
     )
     expect(subBad.obligations.some((o) => o.ruleId === "angular/subscription-lifecycle-leak" && !o.safe)).toBe(true)
 
-    const subGood = extract(
+    const subGood = await extract(
       "sub-good.ts",
       `import { Component } from "@angular/core"
        import { takeUntilDestroyed } from "@angular/core/rxjs-interop"
@@ -99,7 +99,7 @@ describe("Angular framework plugin", () => {
     expect(subGood.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").map((o) => o.safe)).toEqual([true])
 
     // 2. computed() impure write vs pure read
-    const compBad = extract(
+    const compBad = await extract(
       "comp-bad.ts",
       `import { computed, signal } from "@angular/core"
        const a = signal(0)
@@ -108,7 +108,7 @@ describe("Angular framework plugin", () => {
     )
     expect(compBad.obligations.some((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toBe(true)
 
-    const compGood = extract(
+    const compGood = await extract(
       "comp-good.ts",
       `import { computed, signal } from "@angular/core"
        const a = signal(0)
@@ -117,7 +117,7 @@ describe("Angular framework plugin", () => {
     expect(compGood.obligations.some((o) => o.ruleId === "angular/computed-impure-write" && o.safe)).toBe(true)
 
     // 3. effect() signal cycle vs untracked / guarded
-    const effBad = extract(
+    const effBad = await extract(
       "eff-bad.ts",
       `import { effect, signal } from "@angular/core"
        const count = signal(0)
@@ -125,7 +125,7 @@ describe("Angular framework plugin", () => {
     )
     expect(effBad.obligations.some((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toBe(true)
 
-    const effScc = extract(
+    const effScc = await extract(
       "eff-scc.ts",
       `import { effect, signal } from "@angular/core"
        const a = signal(0); const b = signal(0)
@@ -134,7 +134,7 @@ describe("Angular framework plugin", () => {
     )
     expect(effScc.obligations.filter((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe).length).toBe(2)
 
-    const effGood = extract(
+    const effGood = await extract(
       "eff-good.ts",
       `import { effect, signal, untracked } from "@angular/core"
        const count = signal(0)
@@ -144,7 +144,7 @@ describe("Angular framework plugin", () => {
     expect(effGood.obligations.filter((o) => o.ruleId === "angular/effect-signal-cycle").every((o) => o.safe)).toBe(true)
 
     // 4. OnPush in-place mutation vs new reference
-    const onPushBad = extract(
+    const onPushBad = await extract(
       "onpush-bad.ts",
       `import { ChangeDetectionStrategy, Component, Input, signal } from "@angular/core"
        @Component({ changeDetection: ChangeDetectionStrategy.OnPush, template: "" })
@@ -157,7 +157,7 @@ describe("Angular framework plugin", () => {
     )
     expect(onPushBad.obligations.filter((o) => o.ruleId === "angular/onpush-inplace-mutation-bailout" && !o.safe).length).toBe(2)
 
-    const onPushGood = extract(
+    const onPushGood = await extract(
       "onpush-good.ts",
       `import { ChangeDetectionStrategy, Component, signal } from "@angular/core"
        @Component({ changeDetection: ChangeDetectionStrategy.OnPush, template: "" })
@@ -169,7 +169,7 @@ describe("Angular framework plugin", () => {
     expect(onPushGood.obligations.some((o) => o.ruleId === "angular/onpush-inplace-mutation-bailout" && o.safe)).toBe(true)
 
     // 5. mergeMap state race vs switchMap / exhaustMap
-    const raceBad = extract(
+    const raceBad = await extract(
       "race-bad.ts",
       `import { Component } from "@angular/core"
        import { mergeMap, Observable } from "rxjs"
@@ -181,7 +181,7 @@ describe("Angular framework plugin", () => {
     )
     expect(raceBad.obligations.some((o) => o.ruleId === "angular/unbounded-mergemap-state-race" && !o.safe)).toBe(true)
 
-    const raceGood = extract(
+    const raceGood = await extract(
       "race-good.ts",
       `import { Component } from "@angular/core"
        import { switchMap, exhaustMap, Observable } from "rxjs"
@@ -258,8 +258,8 @@ describe("Angular framework plugin", () => {
     expect(res.proved.find((p) => p.ruleId === rule)?.property).toContain("stable.ts")
   })
 
-  test("eliminates real-world false positives while preserving true bugs", () => {
-    const fpSub = extract(
+  test("eliminates real-world false positives while preserving true bugs", async () => {
+    const fpSub = await extract(
       "fp-sub.ts",
       `import { Component, Injectable, inject } from "@angular/core"
        import { Router, NavigationEnd } from "@angular/router"
@@ -298,7 +298,7 @@ describe("Angular framework plugin", () => {
     )
     expect(fpSub.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak").some((o) => !o.safe)).toBe(true)
 
-    const trueSub = extract(
+    const trueSub = await extract(
       "true-sub.ts",
       `import { Component } from "@angular/core"
        @Component({ template: "" })
@@ -310,10 +310,9 @@ describe("Angular framework plugin", () => {
     )
     expect(trueSub.obligations.filter((o) => o.ruleId === "angular/subscription-lifecycle-leak" && !o.safe).length).toBe(1)
 
-    const fpComputed = extract(
+    const fpComputed = await extract(
       "fp-computed.ts",
-      `import { Component, computed, signal } from "@angular/core"
-       @Component({ template: "" })
+      `       @Component({ template: "" })
        class Cal {
          protected readonly _dateAdapter = injectDateAdapter()
          readonly focused = signal(new Date())
@@ -325,7 +324,7 @@ describe("Angular framework plugin", () => {
     )
     expect(fpComputed.obligations.filter((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toHaveLength(2)
 
-    const trueComputed = extract(
+    const trueComputed = await extract(
       "true-computed.ts",
       `import { Component, computed, model, untracked } from "@angular/core"
        @Component({ template: "" })
@@ -339,7 +338,7 @@ describe("Angular framework plugin", () => {
     )
     expect(trueComputed.obligations.filter((o) => o.ruleId === "angular/computed-impure-write" && !o.safe).length).toBe(1)
 
-    const fpEffect = extract(
+    const fpEffect = await extract(
       "fp-effect.ts",
       `import { Component, effect, signal } from "@angular/core"
        @Component({ template: "" })
@@ -371,7 +370,7 @@ describe("Angular framework plugin", () => {
     expect(fpEffect.obligations.filter((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toEqual([])
 
     const exampleCycle = readFileSync(resolve(REPO_ROOT, "examples/angular/OnPushSignalCycle.ts"), "utf8")
-    const cycleRes = extract("examples/angular/OnPushSignalCycle.ts", exampleCycle)
+    const cycleRes = await extract("examples/angular/OnPushSignalCycle.ts", exampleCycle)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/computed-impure-write" && !o.safe)).toBe(true)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/effect-signal-cycle" && !o.safe)).toBe(true)
     expect(cycleRes.obligations.some((o) => o.ruleId === "angular/onpush-inplace-mutation-bailout" && !o.safe)).toBe(true)
@@ -485,7 +484,6 @@ class Mixed {
   test("batched plugin verify runs under WASM backend", async () => {
     const code = `
 import { Component, computed, signal } from "@angular/core"
-import { Observable } from "rxjs"
 @Component({ template: "" })
 class Counter {
   count = signal(0)

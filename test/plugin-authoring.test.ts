@@ -28,8 +28,8 @@ const retry = (engine: Extract<SourceEngine, "z3" | "bayleaf">) =>
         title: "The initial delay must be positive.",
         engine,
         trustBoundary: "Exact safe-integer options on calls to the imported retry function.",
-        check({ calls, prove }) {
-          for (const call of calls({ from: "@acme/retry", name: "retry" })) prove(call, gt(call.integer(0, "baseMs"), 0))
+        async check({ calls, prove }) {
+          for (const call of await calls({ from: "@acme/retry", name: "retry" })) prove(call, gt(await call.integer(0, "baseMs"), 0))
         },
       }),
     ],
@@ -124,7 +124,7 @@ describe("compiler-backed authoring API", () => {
           engine,
           title: "strict bound",
           trustBoundary: "mathematical integers",
-          check(c) {
+          async check(c) {
             const n = variable("n")
             c.prove("x.ts:1", { assume: [ge(n, 2), lt(n, 1)], ensure: gt(n, 100) })
           },
@@ -140,10 +140,10 @@ describe("compiler-backed authoring API", () => {
     const project = await createSourceProject({ rootDir: ".", files: ["a.ts"], readFile: () => "async function f(x:boolean){if(x) return await g(); return 3}" })
     const fn = project.files[0]!.findFunctions()[0]!.node
     expect(project.getSourceFile("a.ts")).toBe(fn.getSourceFile())
-    const flow = project.flow(fn)
+    const flow = await project.flow(fn)
     expect(flow.graph.blocks.flatMap((b) => b.succs.map((s) => s.kind))).toContain("false")
     expect(flow.facts.reachable.has(flow.graph.entryId)).toBe(true)
-    expect(project.flow(fn)).toBe(flow)
+    expect(await project.flow(fn)).toBe(flow)
   })
 
   test("finite exploration owns state identity, cap, counterexample, and proof", async () => {
@@ -159,7 +159,7 @@ describe("compiler-backed authoring API", () => {
           title: "All counters below three",
           engine: "model-checker",
           trustBoundary: "reachable integers",
-          check({ check, expect }) {
+          async check({ check, expect }) {
             expect("counter.ts", check.explore(system(2)))
           },
         }),
@@ -178,7 +178,7 @@ describe("compiler-backed authoring API", () => {
           title: "Width fits",
           engine: "interval",
           trustBoundary: "rational widths",
-          check({ check, expect }) {
+          async check({ check, expect }) {
             expect(
               "box.ts",
               check.linear({
@@ -201,7 +201,7 @@ describe("compiler-backed authoring API", () => {
           trustBoundary: "none",
           defaultSeverity: "error",
           appliesTo: () => true,
-          run(ctx) {
+          async run(ctx) {
             ctx.modelChecker.record("made up", 1)
             return []
           },

@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Signals } from "./abort"
 import { AtomicWaits } from "./atomics"
 import { dispatch, EventTargetValue, eventCall, eventGet } from "./events"
@@ -63,7 +63,7 @@ export class Host implements HostHooks {
     this.schedule.task(realm, "Evaluate document scripts", "document-start", () => this.document(realm, plan, site, after))
   }
 
-  private *document(realm: Realm, plan: DocumentPlan, site: Node, after?: () => Run<void>): Run<void> {
+  private async *document(realm: Realm, plan: DocumentPlan, site: Node, after?: () => Run<void>): Run<void> {
     if (plan.incomplete !== undefined) throw new Opaque(site, plan.incomplete)
     const document = this.documentObject(realm)
     const deferred = plan.scripts.filter((script) => script.deferred)
@@ -75,7 +75,7 @@ export class Host implements HostHooks {
     else yield* this.finishDocument(realm, deferred, site, after)
   }
 
-  private *finishDocument(realm: Realm, scripts: DocumentPlan["scripts"], site: Node, after?: () => Run<void>): Run<void> {
+  private async *finishDocument(realm: Realm, scripts: DocumentPlan["scripts"], site: Node, after?: () => Run<void>): Run<void> {
     for (const script of scripts) yield* this.vm.module(script.path, realm, script.module)
     realm.initialized = true
     if (after !== undefined) yield* after()
@@ -102,7 +102,7 @@ export class Host implements HostHooks {
     return document
   }
 
-  private *readyEvents(realm: Realm, source: Node, name: string): Run<void> {
+  private async *readyEvents(realm: Realm, source: Node, name: string): Run<void> {
     const document = this.documentObject(realm)
     if (name === "load") document.properties.set("readyState", scalar("complete"))
     if (name === "DOMContentLoaded" && document.has(name)) {
@@ -112,7 +112,7 @@ export class Host implements HostHooks {
     if ((realm.global as EventTargetValue).has(name)) yield* this.documentEvent(realm, name, source, { target: document })
   }
 
-  private *documentEvent(realm: Realm, name: string, node: Node, fields: Readonly<Record<string, Value>> = {}): Run<void> {
+  private async *documentEvent(realm: Realm, name: string, node: Node, fields: Readonly<Record<string, Value>> = {}): Run<void> {
     const module = realm.modules.values().next().value
     if (module === undefined) return
     yield* dispatch(this.vm, realm.global as EventTargetValue, name, this.vm.frame(realm, module.scope), node, fields)
@@ -145,7 +145,7 @@ export class Host implements HostHooks {
     return unhandled
   }
 
-  *get(target: Value, key: string, node: Node, frame: Frame): Run<Value | Unhandled> {
+  async *get(target: Value, key: string, node: Node, frame: Frame): Run<Value | Unhandled> {
     const signal = this.signals.get(target, key)
     if (signal !== unhandled) return signal
     const fromMemory = yield* this.memory.get(target, key, node)
@@ -168,7 +168,7 @@ export class Host implements HostHooks {
     return unhandled
   }
 
-  *set(target: Value, key: string, value: Value, node: Node, frame: Frame): Run<boolean> {
+  async *set(target: Value, key: string, value: Value, node: Node, frame: Frame): Run<boolean> {
     if (key === "onload" && this.isDocumentTarget(target, frame.realm)) this.requireLoadTiming(frame.realm, node)
     if (yield* this.memory.set(target, key, value, node)) return true
     if (yield* this.storage.set(target, key, value, node, frame)) return true
@@ -178,7 +178,7 @@ export class Host implements HostHooks {
     return false
   }
 
-  *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run<Value | Unhandled> {
+  async *call(target: Builtin, args: readonly Value[], receiver: Value, node: Node, frame: Frame, constructing: boolean): Run<Value | Unhandled> {
     const vm = this.vm
     const name = target.name
     const signal = yield* this.signals.call(target, receiver, args, node, frame, vm, constructing)
@@ -240,7 +240,7 @@ export class Host implements HostHooks {
     }
     if (!vm.callable(first)) throw new Opaque(node, "Timer or microtask needs an ordinary callable, not dynamic code.")
     if (name === "queueMicrotask") {
-      this.schedule.microtask(realm, "Run queued microtask", function* () {
+      this.schedule.microtask(realm, "Run queued microtask", async function* () {
         yield* vm.invoke(first, [], undef, node, frame)
       })
       return undef
@@ -254,7 +254,7 @@ export class Host implements HostHooks {
       realm,
       "Run timer callback",
       "timer:" + timer.id,
-      function* () {
+      async function* () {
         if (timer.done) return
         timer.done = true
         yield* vm.invoke(first, args.slice(2), realm.global, node, frame)

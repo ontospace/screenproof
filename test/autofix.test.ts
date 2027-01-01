@@ -28,42 +28,42 @@ afterEach(() => {
 })
 
 describe("autofix file and finding boundaries", () => {
-  test("only proposes an edit at the reported site and preserves UTF-8, CRLF, permissions, and neighbors", () => {
+  test("only proposes an edit at the reported site and preserves UTF-8, CRLF, permissions, and neighbors", async () => {
     const original = '\ufeffexport const View = () => <>\r\n  <a target="_blank" rel={/* attribution */ "external"}>Café</a>\r\n  <a target="_blank">Other link</a>\r\n</>\r\n'
     const f = fixture(original)
     chmodSync(f.path, 0o740)
     const findings = [finding("security/noopener", `${f.file}:2`)]
     const checked = new Map([[f.file, original]])
-    const preview = applyAutofixes(findings, { baseDir: f.root, sources: checked, dryRun: true })
+    const preview = await applyAutofixes(findings, { baseDir: f.root, sources: checked, dryRun: true })
     const diff: AutofixDiff = preview.diffs[0]!
     expect(preview.appliedCount).toBe(1)
     expect(diff.before).toContain('rel={/* attribution */ "external"}')
     expect(diff.after).toContain('rel={/* attribution */ "external noopener"}')
     expect(f.read()).toBe(original)
-    const applied = applyAutofixes(findings, { baseDir: f.root, sources: checked })
+    const applied = await applyAutofixes(findings, { baseDir: f.root, sources: checked })
     expect(applied).toEqual(preview)
     expect(f.read()).toBe(original.replace('"external"', '"external noopener"'))
     expect(statSync(f.path).mode & 0o777).toBe(0o740)
-    expect(applyAutofixes(findings, { baseDir: f.root }).appliedCount).toBe(0)
+    expect((await applyAutofixes(findings, { baseDir: f.root })).appliedCount).toBe(0)
   })
 
-  test("requires an unambiguous line or a matching 1-based column", () => {
+  test("requires an unambiguous line or a matching 1-based column", async () => {
     const src = 'export const View = () => <><a target="_blank">A</a><a target="_blank">B</a></>'
     const f = fixture(src)
     const column = src.lastIndexOf("<a") + 1
     const opts = { baseDir: f.root }
-    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`)], opts).appliedCount).toBe(0)
-    expect(applyAutofixes([finding("security/noopener", `${f.file}:1:${column + 1}`, column)], opts).appliedCount).toBe(0)
-    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`, column)], opts).appliedCount).toBe(1)
+    expect((await applyAutofixes([finding("security/noopener", `${f.file}:1`)], opts)).appliedCount).toBe(0)
+    expect((await applyAutofixes([finding("security/noopener", `${f.file}:1:${column + 1}`, column)], opts)).appliedCount).toBe(0)
+    expect((await applyAutofixes([finding("security/noopener", `${f.file}:1`, column)], opts)).appliedCount).toBe(1)
     expect(f.read()).toBe(src.replace(">B</a>", ' rel="noopener">B</a>'))
   })
 
-  test("deduplicates aliases of the same path and merges same-line edits into a single patch hunk", () => {
+  test("deduplicates aliases of the same path and merges same-line edits into a single patch hunk", async () => {
     const src = 'const View = () => <><a target="_blank">A</a><a target="_blank">B</a></>'
     const f = fixture(src)
     const left = src.indexOf("<a") + 1
     const right = src.lastIndexOf("<a") + 1
-    const result = applyAutofixes(
+    const result = await applyAutofixes(
       [finding("security/noopener", `./${f.file}:1:${left}`), finding("jsx-audit/target-blank", `${f.path}:1:${left}`), finding("security/noopener", `${f.file}:1:${right}`)],
       { baseDir: f.root }
     )
@@ -74,25 +74,27 @@ describe("autofix file and finding boundaries", () => {
     expect(actual).toBe(`--- a/view.tsx\n+++ b/view.tsx\n@@ -1,1 +1,1 @@ [security/noopener]\n-${src}\n\\ No newline at end of file\n+${f.read()}\n\\ No newline at end of file\n`)
   })
 
-  test("declines invalid syntax, invalid locations, and inconclusive findings", () => {
+  test("declines invalid syntax, invalid locations, and inconclusive findings", async () => {
     const broken = fixture('const broken = (\nexport const View = () => <a target="_blank" />\n')
     const safe = fixture('const View = () => <a target="_blank" />\n')
-    expect(applyAutofixes([finding("security/noopener", `${broken.file}:2`)], { baseDir: broken.root }).appliedCount).toBe(0)
+    expect((await applyAutofixes([finding("security/noopener", `${broken.file}:2`)], { baseDir: broken.root })).appliedCount).toBe(0)
     const loc = finding("security/noopener", `${safe.file}:1`)
     expect(
-      applyAutofixes(
-        [
-          { ...loc, severity: "inconclusive" },
-          { ...loc, location: `${safe.file}:99999999999999999999` },
-          { ...loc, location: `https://fixture.example.test/${safe.file}:1` },
-          { ...loc, location: `${safe.file}:1:0` },
-        ],
-        { baseDir: safe.root }
+      (
+        await applyAutofixes(
+          [
+            { ...loc, severity: "inconclusive" },
+            { ...loc, location: `${safe.file}:99999999999999999999` },
+            { ...loc, location: `https://fixture.example.test/${safe.file}:1` },
+            { ...loc, location: `${safe.file}:1:0` },
+          ],
+          { baseDir: safe.root }
+        )
       ).appliedCount
     ).toBe(0)
   })
 
-  test("declines workspace escapes, symlinks, and hardlinks even when contents match", () => {
+  test("declines workspace escapes, symlinks, and hardlinks even when contents match", async () => {
     const src = 'const View = () => <a target="_blank">Open</a>'
     const local = fixture(src)
     const outside = fixture(src)
@@ -103,22 +105,24 @@ describe("autofix file and finding boundaries", () => {
     linkSync(outside.path, join(local.root, "hardlink.tsx"))
     const locations = [outside.path, "../view.tsx", "nested/../view.tsx", "external.tsx", "external/view.tsx", "alias.tsx", "hardlink.tsx"]
     expect(
-      applyAutofixes(
-        locations.map((name) => finding("security/noopener", `${name}:1`)),
-        { baseDir: local.root }
+      (
+        await applyAutofixes(
+          locations.map((name) => finding("security/noopener", `${name}:1`)),
+          { baseDir: local.root }
+        )
       ).appliedCount
     ).toBe(0)
     expect(local.read()).toBe(src)
     expect(outside.read()).toBe(src)
   })
 
-  test("checks that the source matches the analyzed snapshot and rechecks before rename", () => {
+  test("checks that the source matches the analyzed snapshot and rechecks before rename", async () => {
     const old = 'const View = () => <a target="_blank">Open</a>'
     const updated = old.replace("Open", "Updated by editor")
     const f = fixture(old)
     const items = [finding("security/noopener", `${f.file}:1`)]
-    expect(applyAutofixes(items, { baseDir: f.root, sources: new Map() }).appliedCount).toBe(0)
-    expect(applyAutofixes(items, { baseDir: f.root, sources: new Map([[f.file, updated]]) }).appliedCount).toBe(0)
+    expect((await applyAutofixes(items, { baseDir: f.root, sources: new Map() })).appliedCount).toBe(0)
+    expect((await applyAutofixes(items, { baseDir: f.root, sources: new Map([[f.file, updated]]) })).appliedCount).toBe(0)
     const editorDuringFix = {
       baseDir: f.root,
       sources: new Map([[f.file, old]]),
@@ -127,14 +131,14 @@ describe("autofix file and finding boundaries", () => {
         return []
       },
     }
-    expect(applyAutofixes(items, editorDuringFix).appliedCount).toBe(0)
+    expect((await applyAutofixes(items, editorDuringFix)).appliedCount).toBe(0)
     expect(f.read()).toBe(updated)
     expect(readdirSync(f.root)).toEqual([f.file])
   })
 
-  test("handles a literal leading-dot filename within the workspace", () => {
+  test("handles a literal leading-dot filename within the workspace", async () => {
     const f = fixture('const View = () => <a target="_blank">Open</a>', "..entry.tsx")
-    expect(applyAutofixes([finding("security/noopener", `${f.file}:1`)], { baseDir: f.root }).fixedFiles).toEqual(["..entry.tsx"])
+    expect((await applyAutofixes([finding("security/noopener", `${f.file}:1`)], { baseDir: f.root })).fixedFiles).toEqual(["..entry.tsx"])
   })
 })
 
@@ -168,18 +172,18 @@ describe("autofix plan composition", () => {
 })
 
 describe("legacy JSX finding codes", () => {
-  test("preserves submit semantics for a known native button parent", () => {
+  test("preserves submit semantics for a known native button parent", async () => {
     const f = fixture("export const View = () => <form>\n  <button>Send</button>\n  <button {...props}>Cancel</button>\n</form>\n")
     const items = [finding("a11y/missing-button-type", `${f.file}:2`), finding("a11y/missing-button-type", `${f.file}:3`)]
-    expect(applyAutofixes(items, { baseDir: f.root }).appliedCount).toBe(1)
+    expect((await applyAutofixes(items, { baseDir: f.root })).appliedCount).toBe(1)
     expect(f.read()).toContain('<button type="submit">Send</button>')
     expect(f.read()).toContain("<button {...props}>Cancel</button>")
-    expect(applyAutofixes(items, { baseDir: f.root }).appliedCount).toBe(0)
+    expect((await applyAutofixes(items, { baseDir: f.root })).appliedCount).toBe(0)
   })
 
-  test("does not claim a financial fix when a pricing policy is required", () => {
+  test("does not claim a financial fix when a pricing policy is required", async () => {
     const f = fixture("export const pricingTotal = (price: number, discount: number) => price - discount\n", "pricing.ts")
     expect(isAutofixableRule("deep/systems/financial-negative-total")).toBe(false)
-    expect(applyAutofixes([finding("deep/systems/financial-negative-total", `${f.file}:1`)], { baseDir: f.root }).appliedCount).toBe(0)
+    expect((await applyAutofixes([finding("deep/systems/financial-negative-total", `${f.file}:1`)], { baseDir: f.root })).appliedCount).toBe(0)
   })
 })

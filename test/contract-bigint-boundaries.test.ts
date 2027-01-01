@@ -4,7 +4,7 @@ import { createVcCache } from "../src/verify/cache"
 import { verifyTsModuleWithBayleaf, type TsDafnyVerifyResult } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const verify = (code: string, signal?: AbortSignal) =>
+const verify = async (code: string, signal?: AbortSignal) =>
   verifyTsModuleWithBayleaf(code, { ts, filePath: "unit.ts", backend: "native", resolveImports: false, timeoutMs: 15_000, cache: createVcCache(), signal })
 
 const verified = (result: TsDafnyVerifyResult, ...functions: string[]) => {

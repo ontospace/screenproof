@@ -23,7 +23,7 @@ describe("plugin kernel and EngineReceipt anti-spoofing", () => {
           trustBoundary: "finite model",
           needs: ["model-checker"],
           appliesTo: () => true,
-          run: (ctx) => {
+          run: async (ctx) => {
             ran.push("core/ok")
             ctx.check.explore({ initial: 0, next: (state: number) => [{ event: "tick", state: 1 - state }], invariant: (n: number) => n >= 0 && n < 2 })
             return []
@@ -39,7 +39,7 @@ describe("plugin kernel and EngineReceipt anti-spoofing", () => {
           trustBoundary: "palette",
           needs: [],
           appliesTo: () => true,
-          run: () => {
+          run: async () => {
             ran.push("a11y/policy")
             return []
           },
@@ -75,7 +75,7 @@ describe("plugin kernel and EngineReceipt anti-spoofing", () => {
           trustBoundary: "solver",
           needs: [],
           appliesTo: () => true,
-          run: () => [
+          run: async () => [
             {
               ruleId: "custom/spoof",
               severity: "error",

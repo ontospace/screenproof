@@ -3,7 +3,7 @@ import { analyzeFrameBudget, verifyJankDeep } from "../src/verify/deep/jank"
 
 describe("deep jank source semantics", () => {
   it("replays the loop-carried layout read and distinguishes break from continue", async () => {
-    const check = (exit: string) =>
+    const check = async (exit: string) =>
       verifyJankDeep(
         `
       function setup(rows: HTMLElement[]) {
@@ -46,7 +46,7 @@ describe("deep jank source semantics", () => {
   })
 
   it("keeps only reachable style flushes and follows exceptions and aliases in a frame", async () => {
-    const style = (preventing: string) =>
+    const style = async (preventing: string) =>
       verifyJankDeep(
         `
       function update(rows: HTMLElement[]) {
@@ -62,7 +62,7 @@ describe("deep jank source semantics", () => {
     const bad = await style("")
     expect(bad.layoutThrash.findings.find((f) => f.code === "forced-style-recalc-loop")?.cycleWitness).toContain("classList.add")
     expect((await style("return")).findings).toHaveLength(0)
-    const frame = (enabled: string) =>
+    const frame = async (enabled: string) =>
       verifyJankDeep(
         `
       function mount(node: HTMLElement) {
@@ -106,7 +106,7 @@ describe("deep jank source semantics", () => {
   })
 
   it("does not treat an awaited preventDefault or an aborted listener as synchronous cancellation", async () => {
-    const sample = (abort: string) =>
+    const sample = async (abort: string) =>
       verifyJankDeep(
         `
       function setup(element: HTMLElement) {
@@ -225,7 +225,7 @@ describe("deep jank source semantics", () => {
   })
 
   it("prunes infeasible fractional guards without assuming that numbers are integers", async () => {
-    const check = (rhs: string) =>
+    const check = async (rhs: string) =>
       verifyJankDeep(
         `
       function setup(input: number, target: HTMLElement) {

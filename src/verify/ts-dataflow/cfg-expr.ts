@@ -1,4 +1,5 @@
 // Shared CFG op types and expression/binding lowering helpers.
+import { mapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
 import type { DataflowProgram } from "./program"
 
@@ -62,7 +63,7 @@ const readPropChain = (prog: DataflowProgram, expr: TsExpression): { base: TsExp
   return { base: cur, propPath: rev.reverse(), hasDynamicIndex }
 }
 
-const isPromiseCombinatorCall = (prog: DataflowProgram, call: import("typescript").CallExpression): string | undefined => {
+const isPromiseCombinatorCall = async (prog: DataflowProgram, call: import("../../lang/ts").CallExpression): Promise<string | undefined> => {
   const { ts } = prog
   const callee = unwrapExpr(ts, call.expression)
   if (!ts.isPropertyAccessExpression(callee)) return undefined
@@ -70,11 +71,11 @@ const isPromiseCombinatorCall = (prog: DataflowProgram, call: import("typescript
   if (!PROMISE_COMBINATORS.has(name)) return undefined
   const obj = unwrapExpr(ts, callee.expression)
   if (ts.isIdentifier(obj) && obj.text === "Promise") return name
-  const sym = prog.symbolOf(obj)
+  const sym = await prog.symbolOf(obj)
   return sym && (sym.getName() === "Promise" || sym.getName() === "PromiseConstructor") ? name : undefined
 }
 
-const isStaticMethodCall = (prog: DataflowProgram, call: import("typescript").CallExpression, objName: string, methodName?: string): boolean => {
+const isStaticMethodCall = (prog: DataflowProgram, call: import("../../lang/ts").CallExpression, objName: string, methodName?: string): boolean => {
   const { ts } = prog
   const callee = unwrapExpr(ts, call.expression)
   if (!ts.isPropertyAccessExpression(callee)) return false
@@ -98,18 +99,18 @@ const literalInfo = (prog: DataflowProgram, expr: TsExpression | undefined): { l
 }
 
 /** Emit CFG def ops for identifier, object, and array binding patterns. */
-export const emitBindingDefs = (
+export const emitBindingDefs = async (
   prog: DataflowProgram,
-  name: import("typescript").BindingName,
+  name: import("../../lang/ts").BindingName,
   node: TsNode,
   expr: TsExpression | undefined,
   awaited: boolean,
   fromCall: boolean,
   target: CfgOp[]
-): void => {
+): Promise<void> => {
   const { ts } = prog
   if (ts.isIdentifier(name)) {
-    const symId = prog.symbolId(name) ?? `__local:${name.text}:${name.pos}`
+    const symId = (await prog.symbolId(name)) ?? `__local:${name.text}:${name.pos}`
     target.push({ kind: "def", symbolId: symId, name: name.text, node, expr, awaited, fromCall, ...literalInfo(prog, awaited ? undefined : expr) })
     return
   }
@@ -118,40 +119,40 @@ export const emitBindingDefs = (
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
         target.push({ kind: "unmodeled", node: el, reason: "computed destructuring key" })
       }
-      emitBindingDefs(prog, el.name, el, expr, awaited, fromCall, target)
+      await emitBindingDefs(prog, el.name!, el, expr, awaited, fromCall, target)
     }
     return
   }
   if (ts.isArrayBindingPattern(name)) {
     for (const el of name.elements) {
-      if (ts.isBindingElement(el)) emitBindingDefs(prog, el.name, el, expr, awaited, fromCall, target)
+      if (ts.isBindingElement(el)) await emitBindingDefs(prog, el.name!, el, expr, awaited, fromCall, target)
     }
   }
 }
 
-const emitDestructuringAssigns = (prog: DataflowProgram, lhs: TsExpression, rhs: TsExpression, awaited: boolean, fromCall: boolean, target: CfgOp[]): void => {
+const emitDestructuringAssigns = async (prog: DataflowProgram, lhs: TsExpression, rhs: TsExpression, awaited: boolean, fromCall: boolean, target: CfgOp[]): Promise<void> => {
   const { ts } = prog
   const u = unwrapExpr(ts, lhs)
   if (ts.isIdentifier(u)) {
-    const symId = prog.symbolId(u) ?? `__local:${u.text}:${u.pos}`
+    const symId = (await prog.symbolId(u)) ?? `__local:${u.text}:${u.pos}`
     target.push({ kind: "assign", symbolId: symId, name: u.text, node: lhs, expr: rhs, awaited, fromCall })
     return
   }
   if (ts.isArrayLiteralExpression(u)) {
     for (const el of u.elements) {
       if (ts.isOmittedExpression(el)) continue
-      emitDestructuringAssigns(prog, ts.isSpreadElement(el) ? el.expression : el, rhs, awaited, fromCall, target)
+      await emitDestructuringAssigns(prog, ts.isSpreadElement(el) ? el.expression : el, rhs, awaited, fromCall, target)
     }
     return
   }
   if (ts.isObjectLiteralExpression(u)) {
     for (const prop of u.properties) {
       if (ts.isShorthandPropertyAssignment(prop)) {
-        const symId = prog.symbolId(prop.name) ?? `__local:${prop.name.text}:${prop.name.pos}`
+        const symId = (await prog.symbolId(prop.name)) ?? `__local:${prop.name.text}:${prop.name.pos}`
         target.push({ kind: "assign", symbolId: symId, name: prop.name.text, node: prop, expr: rhs, awaited, fromCall })
       } else if (ts.isPropertyAssignment(prop)) {
         if (ts.isComputedPropertyName(prop.name)) target.push({ kind: "unmodeled", node: prop, reason: "computed destructuring assignment" })
-        emitDestructuringAssigns(prog, prop.initializer, rhs, awaited, fromCall, target)
+        await emitDestructuringAssigns(prog, prop.initializer, rhs, awaited, fromCall, target)
       } else if (ts.isSpreadAssignment(prop)) {
         target.push({ kind: "unmodeled", node: prop, reason: "spread assignment" })
       }
@@ -160,18 +161,18 @@ const emitDestructuringAssigns = (prog: DataflowProgram, lhs: TsExpression, rhs:
 }
 
 /** Lower an expression into sequential CFG ops while emitting explicit unmodeled ops on unsupported syntax. */
-export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: CfgOp[], awaited: boolean): { fromCall: boolean } => {
+export const collectExprOps = async (prog: DataflowProgram, expr: TsExpression, out: CfgOp[], awaited: boolean): Promise<{ fromCall: boolean }> => {
   const { ts } = prog
   const u = unwrapExpr(ts, expr)
-  if (ts.isAwaitExpression(u)) return collectExprOps(prog, u.expression, out, true)
+  if (ts.isAwaitExpression(u)) return await collectExprOps(prog, u.expression, out, true)
   if (ts.isCallExpression(u)) {
-    const comb = isPromiseCombinatorCall(prog, u)
+    const comb = await isPromiseCombinatorCall(prog, u)
     if (comb) {
       const first = u.arguments[0] ? unwrapExpr(ts, u.arguments[0]) : undefined
       if (first && ts.isArrayLiteralExpression(first)) {
-        const branches = first.elements.map((el) => {
+        const branches = await mapAsync(first.elements, async (el) => {
           const bOps: CfgOp[] = []
-          collectExprOps(prog, el, bOps, false)
+          await collectExprOps(prog, el, bOps, false)
           return bOps
         })
         out.push({ kind: "concurrent", node: u, branches })
@@ -197,7 +198,7 @@ export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: C
       const targetArg = u.arguments[0]
       if (targetArg) {
         const tu = unwrapExpr(ts, targetArg)
-        const tSym = prog.symbolId(tu)
+        const tSym = await prog.symbolId(tu)
         if (tSym) {
           out.push({ kind: "assign", symbolId: tSym, name: ts.isIdentifier(tu) ? tu.text : "target", node: u, expr: u, awaited, propPath: [], fromCall: true })
         }
@@ -207,23 +208,23 @@ export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: C
     }
     let targetSymbolId: string | undefined
     if (ts.isPropertyAccessExpression(calleeU)) {
-      targetSymbolId = prog.symbolId(unwrapExpr(ts, calleeU.expression))
+      targetSymbolId = await prog.symbolId(unwrapExpr(ts, calleeU.expression))
       if (MUTATING_METHODS.has(calleeU.name.text) && u.arguments.some((a) => ts.isSpreadElement(a))) {
         out.push({ kind: "unmodeled", node: u, reason: "spread-mutate call" })
       }
     }
     for (const a of u.arguments) {
       if (!ts.isArrowFunction(a) && !ts.isFunctionExpression(a)) {
-        collectExprOps(prog, ts.isSpreadElement(a) ? a.expression : a, out, false)
+        await collectExprOps(prog, ts.isSpreadElement(a) ? a.expression : a, out, false)
       }
     }
-    out.push({ kind: "call", node: u, calleeExpr: u.expression, calleeSymbolId: prog.symbolId(calleeU), args: u.arguments, awaited, targetSymbolId })
+    out.push({ kind: "call", node: u, calleeExpr: u.expression, calleeSymbolId: await prog.symbolId(calleeU), args: u.arguments, awaited, targetSymbolId })
     return { fromCall: true }
   }
   if (ts.isNewExpression(u)) {
     const ctor = unwrapExpr(ts, u.expression)
     if (ts.isIdentifier(ctor) && ctor.text === "Function") out.push({ kind: "unmodeled", node: u, reason: "dynamic Function constructor" })
-    for (const a of u.arguments ?? []) collectExprOps(prog, ts.isSpreadElement(a) ? a.expression : a, out, false)
+    for (const a of u.arguments ?? []) await collectExprOps(prog, ts.isSpreadElement(a) ? a.expression : a, out, false)
     return { fromCall: true }
   }
   if (ts.isDeleteExpression(u)) {
@@ -232,20 +233,20 @@ export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: C
   }
   if (ts.isYieldExpression(u)) {
     if (u.asteriskToken) out.push({ kind: "unmodeled", node: u, reason: "yield* delegation" })
-    if (u.expression) collectExprOps(prog, u.expression, out, false)
+    if (u.expression) await collectExprOps(prog, u.expression, out, false)
     return { fromCall: false }
   }
   if (ts.isBinaryExpression(u) && u.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && u.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-    const rhsInfo = collectExprOps(prog, u.right, out, false)
+    const rhsInfo = await collectExprOps(prog, u.right, out, false)
     const isCompound = u.operatorToken.kind !== ts.SyntaxKind.EqualsToken
     const rhsAwaited = ts.isAwaitExpression(unwrapExpr(ts, u.right))
     const lhsU = unwrapExpr(ts, u.left)
     if (ts.isArrayLiteralExpression(lhsU) || ts.isObjectLiteralExpression(lhsU)) {
-      emitDestructuringAssigns(prog, lhsU, u.right, rhsAwaited, rhsInfo.fromCall, out)
+      await emitDestructuringAssigns(prog, lhsU, u.right, rhsAwaited, rhsInfo.fromCall, out)
       return rhsInfo
     }
     const chain = readPropChain(prog, lhsU)
-    const baseSym = prog.symbolId(chain.base)
+    const baseSym = await prog.symbolId(chain.base)
     if (chain.hasDynamicIndex && !baseSym) {
       out.push({ kind: "unmodeled", node: u, reason: "dynamic element write on unknown base" })
       return rhsInfo
@@ -261,7 +262,7 @@ export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: C
   }
   if ((ts.isPrefixUnaryExpression(u) || ts.isPostfixUnaryExpression(u)) && (u.operator === ts.SyntaxKind.PlusPlusToken || u.operator === ts.SyntaxKind.MinusMinusToken)) {
     const chain = readPropChain(prog, u.operand)
-    const baseSym = prog.symbolId(chain.base)
+    const baseSym = await prog.symbolId(chain.base)
     if (baseSym) {
       const name = ts.isIdentifier(chain.base) ? chain.base.text : chain.base.getText()
       out.push({ kind: "assign", symbolId: baseSym, name, node: u, expr: u, awaited: false, propPath: chain.propPath.length > 0 ? chain.propPath : undefined, isCompound: true })
@@ -269,24 +270,24 @@ export const collectExprOps = (prog: DataflowProgram, expr: TsExpression, out: C
     return { fromCall: false }
   }
   if (ts.isBinaryExpression(u)) {
-    collectExprOps(prog, u.left, out, false)
-    collectExprOps(prog, u.right, out, false)
+    await collectExprOps(prog, u.left, out, false)
+    await collectExprOps(prog, u.right, out, false)
   } else if (ts.isConditionalExpression(u)) {
-    collectExprOps(prog, u.condition, out, false)
+    await collectExprOps(prog, u.condition, out, false)
   } else if (ts.isPropertyAccessExpression(u) || ts.isElementAccessExpression(u)) {
-    collectExprOps(prog, u.expression, out, false)
-    if (ts.isElementAccessExpression(u) && u.argumentExpression) collectExprOps(prog, u.argumentExpression, out, false)
+    await collectExprOps(prog, u.expression, out, false)
+    if (ts.isElementAccessExpression(u) && u.argumentExpression) await collectExprOps(prog, u.argumentExpression, out, false)
   } else if (ts.isArrayLiteralExpression(u)) {
-    for (const el of u.elements) collectExprOps(prog, ts.isSpreadElement(el) ? el.expression : el, out, false)
+    for (const el of u.elements) await collectExprOps(prog, ts.isSpreadElement(el) ? el.expression : el, out, false)
   } else if (ts.isObjectLiteralExpression(u)) {
     for (const p of u.properties) {
-      if (ts.isPropertyAssignment(p)) collectExprOps(prog, p.initializer, out, false)
-      else if (ts.isSpreadAssignment(p)) collectExprOps(prog, p.expression, out, false)
+      if (ts.isPropertyAssignment(p)) await collectExprOps(prog, p.initializer, out, false)
+      else if (ts.isSpreadAssignment(p)) await collectExprOps(prog, p.expression, out, false)
     }
   } else if (ts.isPrefixUnaryExpression(u)) {
-    return collectExprOps(prog, u.operand, out, false)
+    return await collectExprOps(prog, u.operand, out, false)
   } else if (ts.isTemplateExpression(u)) {
-    for (const span of u.templateSpans) collectExprOps(prog, span.expression, out, false)
+    for (const span of u.templateSpans) await collectExprOps(prog, span.expression, out, false)
   }
   return { fromCall: false }
 }

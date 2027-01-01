@@ -1,3 +1,4 @@
+import { filterAsync, flatMapAsync, mapAsync } from "../lang/ts/async"
 import { always, both, either, negate, type RouteCondition } from "../check/routing/condition"
 import { createFlowRuntime, runRoot } from "../frameworks/expo/source-flow"
 import { declarationValue, exported, loadSourceCompiler, resolveFunction } from "../frameworks/expo/source-bindings"
@@ -55,13 +56,13 @@ const layoutRuntime = (program: Parameters<typeof createFlowRuntime>[0]): FlowRu
       }
       return undefined
     },
-    call: (api, args, state, site) => {
+    call: async (api, args, state, site) => {
       if (api.names.length === 1 && api.names[0] === "useState" && api.module === "react") {
         return one(state, { kind: "symbolic", key: `useState:${site.getSourceFile().fileName}:${site.pos}`, label: site.getText() })
       }
       if (api.module === "react" && api.names[0] === "useMemo") {
         if (args[0]?.kind !== "function") return undefined
-        return runtime.invoke(state, args[0], [])
+        return await runtime.invoke(state, args[0], [])
       }
       return undefined
     },
@@ -102,8 +103,8 @@ interface Layout {
   readonly membership: (screen: string) => RouteCondition
 }
 
-const describeLayouts = (runtime: FlowRuntime, paths: readonly string[]): Layout[] =>
-  paths.flatMap((path) => {
+const describeLayouts = async (runtime: FlowRuntime, paths: readonly string[]): Promise<Layout[]> =>
+  await flatMapAsync(paths, async (path) => {
     const app = expoAppPath(path)
     if (app === undefined || app.stem.split("/").at(-1) !== "_layout") return []
     const variants = new Map<ExpoPlatform | undefined, string>([[undefined, path]])
@@ -124,12 +125,12 @@ const describeLayouts = (runtime: FlowRuntime, paths: readonly string[]): Layout
       if (platform !== undefined) return platformTest(platform)
       return both(...[...variants.keys()].flatMap((name) => (name === undefined ? [] : [negate(name === "native" ? native : platformTest(name))])))
     }
-    const renders = [...variants].flatMap(([platform, candidate]) => {
+    const renders = await flatMapAsync([...variants], async ([platform, candidate]) => {
       const sf = runtime.program.getSourceFile(candidate)
-      const fn = sf === undefined ? undefined : resolveFunction(runtime.program, declarationValue(runtime.program, exported(runtime.program, sf, "default")))
+      const fn = sf === undefined ? undefined : await resolveFunction(runtime.program, declarationValue(runtime.program, await exported(runtime.program, sf, "default")))
       const when = selected(platform)
       if (fn === undefined) return [{ when, known: undefined, screens: new Map<string, RouteCondition[]>() }]
-      return runRoot(runtime, fn).map(({ state, value }) => {
+      return (await runRoot(runtime, fn)).map(({ state, value }) => {
         const screens: ScreenConditions = new Map()
         const name = value.kind === "jsx" ? navigator(value.tag) : undefined
         const understood =
@@ -152,7 +153,7 @@ const describeLayouts = (runtime: FlowRuntime, paths: readonly string[]): Layout
 const belongs = (route: ExpoRouteMetadata, layout: Layout): boolean =>
   route.root === layout.root && layout.diskDirectory.length < route.disk.length && layout.diskDirectory.every((part, i) => route.disk[i] === part)
 
-const routeRedirect = (runtime: FlowRuntime, route: ExtractedRouteMeta, paths: readonly string[]): string | undefined => {
+const routeRedirect = async (runtime: FlowRuntime, route: ExtractedRouteMeta, paths: readonly string[]): Promise<string | undefined> => {
   const app = expoAppPath(route.file)
   const variants =
     app === undefined
@@ -165,11 +166,11 @@ const routeRedirect = (runtime: FlowRuntime, route: ExtractedRouteMeta, paths: r
             return suffix !== undefined && candidate?.root === app.root && candidate.stem.slice(0, -(suffix.length + 1)) === app.stem
           }),
         ]
-  const targets = variants.flatMap((path) => {
+  const targets = await flatMapAsync(variants, async (path) => {
     const sf = runtime.program.getSourceFile(path)
-    const fn = sf === undefined ? undefined : resolveFunction(runtime.program, declarationValue(runtime.program, exported(runtime.program, sf, "default")))
+    const fn = sf === undefined ? undefined : await resolveFunction(runtime.program, declarationValue(runtime.program, await exported(runtime.program, sf, "default")))
     if (fn === undefined) return [undefined]
-    return runRoot(runtime, fn).map(({ state, value }) => {
+    return (await runRoot(runtime, fn)).map(({ state, value }) => {
       if (state.issues.length > 0 || value.kind !== "jsx" || !isExpo(value.tag, "Redirect")) return undefined
       const href = value.props.get("href")
       if (href === undefined) return undefined
@@ -189,19 +190,19 @@ export const enrichExpoRoutes = async (entries: readonly ExtractedRouteMeta[], o
     const code = file.source ?? file.sourceFile?.text
     return code === undefined ? [] : [{ path: file.filePath, code }]
   })
-  const program = getOrCreateDataflowProgram(ts, files)
+  const program = await getOrCreateDataflowProgram(ts, files)
   const rt = layoutRuntime(program)
   const paths = [...new Set([...(options.filePaths ?? []), ...files.map((file) => file.path)])]
-  const layouts = describeLayouts(rt, paths)
+  const layouts = await describeLayouts(rt, paths)
   const nextName = (route: ExpoRouteMetadata, layout: Layout, next: Layout | undefined): string =>
     route.segments.slice(layout.diskDirectory.length, next?.diskDirectory.length).join("/")
   const ancestorsOf = (route: ExpoRouteMetadata): Layout[] => layouts.filter((layout) => belongs(route, layout)).sort((a, b) => a.diskDirectory.length - b.diskDirectory.length)
-  const visible = entries.filter((entry) => {
+  const visible = await filterAsync(entries, async (entry) => {
     if (entry.expo === undefined || entry.expo.api) return true
     const file = program.getSourceFile(entry.file)
     if (file === undefined) return true
-    const module = program.checker.getSymbolAtLocation(file)
-    const binding = module === undefined ? undefined : program.checker.getExportsOfModule(module).find((item) => item.name === "default")
+    const module = await program.checker.getSymbolAtLocation(file)
+    const binding = module === undefined ? undefined : (await program.checker.getExportsOfModule(module)).find((item) => item.name === "default")
     return (
       binding?.declarations?.some((decl) =>
         ts.isExportSpecifier(decl) ? !decl.isTypeOnly && !decl.parent.parent.isTypeOnly : !ts.isTypeAliasDeclaration(decl) && !ts.isInterfaceDeclaration(decl)
@@ -220,7 +221,7 @@ export const enrichExpoRoutes = async (entries: readonly ExtractedRouteMeta[], o
       tabs.set(layout, names)
     }
   }
-  return visible.map((entry) => {
+  return await mapAsync(visible, async (entry) => {
     if (entry.expo === undefined || entry.expo.api) return entry
     const route = entry.expo
     const ancestor = ancestorsOf(route)
@@ -229,7 +230,7 @@ export const enrichExpoRoutes = async (entries: readonly ExtractedRouteMeta[], o
       const names = tabs.get(layout)
       return names === undefined ? [] : [{ layout: layout.path, names: [...names] }]
     })
-    const redirectTo = routeRedirect(rt, entry, paths)
+    const redirectTo = await routeRedirect(rt, entry, paths)
     return {
       ...entry,
       ...(tabLayouts.length === 0 ? {} : { expo: { ...route, tabs: tabLayouts } }),

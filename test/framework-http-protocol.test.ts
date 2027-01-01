@@ -1,8 +1,9 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { buildHttpBatchModule } from "../src/frameworks/http/compose"
 import { extractHttpAstObligations } from "../src/frameworks/http/extract"
 import { httpFrameworkPlugin } from "../src/frameworks/http/plugin"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 
 const DOUBLE = "http/double-response"
 const file = "routes/toy.ts"
@@ -39,7 +40,7 @@ describe("HTTP response protocol", () => {
     expect(findings.filter((f) => f.severity === "inconclusive").map((f) => f.location)).toEqual([`${file}:13`])
     expect(out.proved.filter((p) => p.ruleId === DOUBLE).map((p) => [p.subject, p.level])).toEqual([["GET /safe", "smt-proved"]])
 
-    const obligations = extractHttpAstObligations(ts, ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true), file)
+    const obligations = await extractHttpAstObligations(ts, await parseSource(file, source), file)
     const dafny = buildHttpBatchModule("ResponseRoutes", obligations)
     expect(dafny).toContain("StepResp(state, SendAndEnd)")
     expect(dafny).toContain("assert SingleResponseSafe(state)")

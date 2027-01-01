@@ -5,7 +5,7 @@ import { runRules } from "../src/index"
 import { corePlugin } from "../src/plugins"
 
 const ID = "core/focus-trap"
-const verify = (entries: Readonly<Record<string, string>>, maxStates = 500) =>
+const verify = async (entries: Readonly<Record<string, string>>, maxStates = 500) =>
   runRules({
     project: { rootDir: ".", files: Object.keys(entries), readFile: (path) => entries[path] },
     target: "focus sources",

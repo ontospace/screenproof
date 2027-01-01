@@ -1,20 +1,21 @@
 // Dominance-backed epoch updates and function-local binding escape tests for tenant-purge verification.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { isNonEscapingLocal } from "../src/verify/deep/security/tenant-purge-dominance"
 import { collectBoundaryVarFacts } from "../src/verify/deep/security/tenant-purge-paths"
 import { verifyTenantPurge } from "../src/verify/deep/security/tenant-purge"
 import { findZ3Binary } from "../src/verify/smt"
 
 const hasZ3 = findZ3Binary() !== undefined
-const parseSf = (code: string): ts.SourceFile => ts.createSourceFile("src/epoch.ts", code, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS)
+const parseSf = async (code: string): Promise<ts.SourceFile> => await parseSource("src/epoch.ts", code)
 
-const factsFor = (code: string): ReturnType<typeof collectBoundaryVarFacts> => {
-  const sf = parseSf(code)
+const factsFor = async (code: string): Promise<Awaited<ReturnType<typeof collectBoundaryVarFacts>>> => {
+  const sf = await parseSf(code)
   const boundaries = sf.statements
     .filter((s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.body !== undefined && /switch/i.test(s.name?.text ?? ""))
     .map((s) => ({ statements: s.body!.statements, sourceFile: sf }))
-  return collectBoundaryVarFacts(ts, new Set(["gen"]), boundaries)
+  return await collectBoundaryVarFacts(ts, new Set(["gen"]), boundaries)
 }
 
 const epochLoad = `
@@ -27,15 +28,15 @@ const epochLoad = `
 `
 
 describe("tenant-purge dominance over boundary exits", () => {
-  test("epoch increment counts only when it dominates every normal exit", () => {
-    expect(factsFor("let gen = 0\nexport function switchTenant() { gen++ }").incremented.has("gen")).toBe(true)
-    expect(factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) { gen++ } else { gen += 1 } }").incremented.has("gen")).toBe(true)
-    expect(factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) gen++ }").incremented.has("gen")).toBe(false)
-    expect(factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) return; gen++ }").incremented.has("gen")).toBe(false)
-    expect(factsFor("let gen = 0\nexport function switchTenant() { if (true) return; gen++ }").incremented.has("gen")).toBe(false)
-    expect(factsFor("let gen = 0\nexport function switchTenant() { if (false) { gen++ } }").incremented.has("gen")).toBe(false)
-    expect(factsFor("let gen = 0\nexport function switchTenant(ks: string[]) { for (const k of ks) gen++ }").incremented.has("gen")).toBe(false)
-    expect(factsFor("let gen = 0\nexport function switchTenant() { let gen = 0; gen++ }").incremented.has("gen")).toBe(false)
+  test("epoch increment counts only when it dominates every normal exit", async () => {
+    expect((await factsFor("let gen = 0\nexport function switchTenant() { gen++ }")).incremented.has("gen")).toBe(true)
+    expect((await factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) { gen++ } else { gen += 1 } }")).incremented.has("gen")).toBe(true)
+    expect((await factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) gen++ }")).incremented.has("gen")).toBe(false)
+    expect((await factsFor("let gen = 0\nexport function switchTenant(x: boolean) { if (x) return; gen++ }")).incremented.has("gen")).toBe(false)
+    expect((await factsFor("let gen = 0\nexport function switchTenant() { if (true) return; gen++ }")).incremented.has("gen")).toBe(false)
+    expect((await factsFor("let gen = 0\nexport function switchTenant() { if (false) { gen++ } }")).incremented.has("gen")).toBe(false)
+    expect((await factsFor("let gen = 0\nexport function switchTenant(ks: string[]) { for (const k of ks) gen++ }")).incremented.has("gen")).toBe(false)
+    expect((await factsFor("let gen = 0\nexport function switchTenant() { let gen = 0; gen++ }")).incremented.has("gen")).toBe(false)
   })
 
   test("a dead-branch epoch bump leaves the async write unguarded", async () => {
@@ -58,8 +59,8 @@ describe("tenant-purge function-local bindings", () => {
     return hit!
   }
 
-  test("escape analysis separates per-call locals from stored or aliased bindings", () => {
-    const sf = parseSf(`
+  test("escape analysis separates per-call locals from stored or aliased bindings", async () => {
+    const sf = await parseSf(`
       self.addEventListener("fetch", (event: any) => { let cached: any; fetch(event.request).then((r) => { cached = r }) })
       export function makeIndex(items: any[]) { const m = new Map(); items.forEach((i) => { m.set(i.tenantId, i) }); return m }
       export function leak(items: any[]) { const m = new Map(); (globalThis as any).idx = m; m.set(items[0].tenantId, 1) }

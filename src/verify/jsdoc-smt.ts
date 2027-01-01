@@ -1,4 +1,5 @@
 // Z3 invariant compilation and Bayleaf Dafny CFG disposal verification for JSDoc contracts.
+import { parseSource } from "../lang/ts/client"
 import { readSmtModel, smtScalarText } from "./smt-output"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
 import { lineOf, unwrapExpr, type TsModule, type TsSourceFile } from "./ast-utils"
@@ -9,8 +10,8 @@ import { runZ3Smt2 } from "./smt"
 
 export type { CleanupObligation }
 
-type FnLike = import("typescript").FunctionLikeDeclarationBase
-type Expr = import("typescript").Expression
+type FnLike = import("../lang/ts").FunctionLikeDeclarationBase
+type Expr = import("../lang/ts").Expression
 
 export interface JsdocSmtCtx {
   readonly ts: TsModule
@@ -102,14 +103,14 @@ const exprToSmt = (ts: TsModule, expr: Expr, ctx: InvSortCtx, expected?: "Int" |
   return undefined
 }
 
-const singleReturnExpr = (ts: TsModule, block: import("typescript").Block): Expr | undefined => {
+const singleReturnExpr = (ts: TsModule, block: import("../lang/ts").Block): Expr | undefined => {
   const first = block.statements.length === 1 ? block.statements[0] : undefined
   return first !== undefined && ts.isReturnStatement(first) ? first.expression : undefined
 }
 const extractReturnExpr = (ts: TsModule, fnNode: FnLike): Expr | undefined =>
   fnNode.body === undefined ? undefined : ts.isBlock(fnNode.body) ? singleReturnExpr(ts, fnNode.body) : fnNode.body
-const parseInvariantPart = (ts: TsModule, src: string, ctx: InvSortCtx, expected?: "Int" | "Bool"): string | undefined => {
-  const stmt = ts.createSourceFile("__inv.ts", `const __v = (${src});`, ts.ScriptTarget.ES2024, true, ts.ScriptKind.TS).statements[0]
+const parseInvariantPart = async (ts: TsModule, src: string, ctx: InvSortCtx, expected?: "Int" | "Bool"): Promise<string | undefined> => {
+  const stmt = (await parseSource("__inv.ts", `const __v = (${src});`)).statements[0]
   const init = stmt !== undefined && ts.isVariableStatement(stmt) ? stmt.declarationList.declarations[0]?.initializer : undefined
   return init !== undefined ? exprToSmt(ts, init, ctx, expected) : undefined
 }
@@ -118,7 +119,7 @@ const buildInvariantSmt = (ctx: InvSortCtx, preSmt: string | undefined, retSmt: 
   const preLine = preSmt !== undefined ? `(assert ${preSmt})\n` : ""
   return `(set-logic QF_LIA)\n${decls}\n${preLine}(assert (= result ${retSmt}))\n(assert (not ${postSmt}))\n(check-sat)\n(get-model)\n`
 }
-const compileInvariantQuery = (ts: TsModule, invExpr: string, fnNode: FnLike): { readonly smt2: string } | { readonly reason: string } => {
+const compileInvariantQuery = async (ts: TsModule, invExpr: string, fnNode: FnLike): Promise<{ readonly smt2: string } | { readonly reason: string }> => {
   const retExpr = extractReturnExpr(ts, fnNode)
   const ctx: InvSortCtx = { vars: new Map() }
   const retSort = retExpr !== undefined ? inferSort(ts, retExpr, ctx) : "Int"
@@ -127,9 +128,9 @@ const compileInvariantQuery = (ts: TsModule, invExpr: string, fnNode: FnLike): {
   markSort(ctx, "result", retSort)
   const parts = invExpr.split("=>").map((s) => s.trim())
   if (parts.length > 2) return { reason: `unsupported nested implication in "${invExpr}"` }
-  const preSmt = parts.length === 2 ? parseInvariantPart(ts, parts[0] ?? "", ctx, "Bool") : undefined
+  const preSmt = parts.length === 2 ? await parseInvariantPart(ts, parts[0] ?? "", ctx, "Bool") : undefined
   if (parts.length === 2 && preSmt === undefined) return { reason: `precondition in "${invExpr}" is outside supported subset` }
-  const postSmt = parseInvariantPart(ts, parts[parts.length - 1] ?? "", ctx, "Bool")
+  const postSmt = await parseInvariantPart(ts, parts[parts.length - 1] ?? "", ctx, "Bool")
   if (postSmt === undefined) return { reason: `invariant "${invExpr}" is outside supported linear/boolean subset` }
   return { smt2: buildInvariantSmt(ctx, preSmt, retSmt, postSmt) }
 }
@@ -151,7 +152,7 @@ const pushTrust = (ctx: JsdocSmtCtx, sf: TsSourceFile, fnName: string, reason: s
 /** Verify one `@screenproof-invariant` expression on a single-return function via Z3 QF_LIA. */
 export const verifyJsdocInvariant = async (ctx: JsdocSmtCtx, sf: TsSourceFile, fnName: string, fnNode: FnLike, invExpr: string): Promise<void> => {
   if (ctx.skipSmt === true) return pushTrust(ctx, sf, fnName, `SMT skipped for @screenproof-invariant ${invExpr}.`, "Run without --skip-smt.")
-  const compiled = compileInvariantQuery(ctx.ts, invExpr, fnNode)
+  const compiled = await compileInvariantQuery(ctx.ts, invExpr, fnNode)
   if ("reason" in compiled) return pushTrust(ctx, sf, fnName, compiled.reason, "Simplify invariant to linear arithmetic or test at runtime.")
   ctx.coveredRuleIds.add("core/jsdoc-invariant-violation")
   const res = await runZ3Smt2(compiled.smt2, {

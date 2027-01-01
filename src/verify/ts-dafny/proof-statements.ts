@@ -3,12 +3,12 @@ import { parseContractExpr, type ExprLowerCtx } from "./lower-expr"
 import { rewriteContractExpr } from "./lower-expr-guards"
 import type { ContractDirective, IrStmt } from "./types"
 
-export const lowerProofStatements = (dirs: readonly ContractDirective[], parsed: ParsedContracts, ctx: ExprLowerCtx): IrStmt[] => {
+export const lowerProofStatements = async (dirs: readonly ContractDirective[], parsed: ParsedContracts, ctx: ExprLowerCtx): Promise<IrStmt[]> => {
   const out: IrStmt[] = []
   for (const d of dirs) {
     if (d.kind === "assert") {
       parsed.markRead([d])
-      out.push({ kind: "assert", expr: rewriteContractExpr(parseContractExpr(d.expr, ctx), ctx) })
+      out.push({ kind: "assert", expr: await rewriteContractExpr(await parseContractExpr(d.expr, ctx), ctx) })
     } else if (d.kind === "ghost") {
       parsed.markRead([d])
       // A ghost update can only assign an in-scope ghost. Never splice
@@ -20,7 +20,7 @@ export const lowerProofStatements = (dirs: readonly ContractDirective[], parsed:
         out.push({ kind: "assert", expr: { kind: "raw", code: "__Unlowerable__" } })
         continue
       }
-      const expr = rewriteContractExpr(parseContractExpr(binding[3]!, ctx), ctx)
+      const expr = await rewriteContractExpr(await parseContractExpr(binding[3]!, ctx), ctx)
       out.push({ kind: "ghost", declare, name, expr })
       if (declare) ctx.ghostBindings?.add(name)
     }

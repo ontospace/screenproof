@@ -1,5 +1,6 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import { basename, extname } from "node:path"
-import type TS from "typescript"
+import type * as TS from "../../lang/ts"
 import { both } from "../../check/routing/condition"
 import { getOrCreateDataflowProgram, type DataflowProgram } from "../../verify/ts-dataflow"
 import { cacheValue, identityTest, makeOfflineRuntime, type OfflineRuntime } from "./offline-runtime"
@@ -23,25 +24,25 @@ const cloned = (s: FlowState): FlowState => ({
   steps: { count: 0 },
 })
 
-const isOfflineCandidate = (program: DataflowProgram, sf: TS.SourceFile): boolean => {
+const isOfflineCandidate = async (program: DataflowProgram, sf: TS.SourceFile): Promise<boolean> => {
   const imports = sourceImports(program.ts, sf)
   if (imports.has(mutationModule) || imports.has(storageModule) || (sf.text.includes("fetch") && /idempotency-key/i.test(sf.text))) return true
   let found = false
-  const visit = (node: TS.Node): void => {
+  const visit = async (node: TS.Node): Promise<void> => {
     if (found) return
     if (program.ts.isIdentifier(node) && (program.ts.isImportSpecifier(node.parent) || program.ts.isImportClause(node.parent) || program.ts.isNamespaceImport(node.parent))) {
-      const spec = importBinding(program, node)?.module
+      const spec = (await importBinding(program, node))?.module
       if (spec === mutationModule || spec === storageModule) found = true
     }
-    program.ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(sf)
+  await visit(sf)
   return found
 }
 
-const invoke = (config: OfflineRuntime, s: FlowState, fn: Datum | undefined, args: readonly Datum[]): readonly Outcome[] => {
+const invoke = async (config: OfflineRuntime, s: FlowState, fn: Datum | undefined, args: readonly Datum[]): Promise<readonly Outcome[]> => {
   const start = cloned(s)
-  return fn?.kind === "function" ? config.runtime.invoke(start, fn, args) : [{ state: start, value: empty }]
+  return fn?.kind === "function" ? await config.runtime.invoke(start, fn, args) : [{ state: start, value: empty }]
 }
 
 const optimisticAppend = (state: FlowState, ev: FlowEvent): Datum | undefined => {
@@ -82,7 +83,7 @@ const snapshotUsedAfterWrite = (ev: FlowEvent, mutateEvents: readonly FlowEvent[
   return mutateEvents.slice(writeIndex + 1).some((event) => event.kind === "cache-read" && stringOf(event.values[0]) === key)
 }
 
-const queryRollback = (config: OfflineRuntime, s: FlowState, event: FlowEvent, variables: Datum, options: Datum, issues: string[]): OfflineObligation[] => {
+const queryRollback = async (config: OfflineRuntime, s: FlowState, event: FlowEvent, variables: Datum, options: Datum, issues: string[]): Promise<OfflineObligation[]> => {
   const optimistic = field(s, options, "onMutate")
   const onError = field(s, options, "onError")
   const onSettled = field(s, options, "onSettled")
@@ -92,17 +93,17 @@ const queryRollback = (config: OfflineRuntime, s: FlowState, event: FlowEvent, v
     return []
   }
   const mutationContext = config.runtime.input(event.node, "TanStack mutation context")
-  const begins = invoke(config, s, optimistic, [variables, mutationContext])
+  const begins = await invoke(config, s, optimistic, [variables, mutationContext])
   if (!includeIssues(issues, begins)) return []
   const obligations: OfflineRollback[] = []
   for (const begin of begins) {
     const patches = begin.state.events.filter((effect) => effect.kind === "cache-write")
     if (patches.length === 0) continue
     const failure = config.runtime.input(event.node, "mutation failure")
-    const rollbacks = invoke(config, begin.state, onError, [failure, variables, begin.value, mutationContext])
+    const rollbacks = await invoke(config, begin.state, onError, [failure, variables, begin.value, mutationContext])
     if (!includeIssues(issues, rollbacks)) continue
     for (const after of rollbacks) {
-      const settled = invoke(config, after.state, onSettled, [empty, failure, variables, begin.value, mutationContext])
+      const settled = await invoke(config, after.state, onSettled, [empty, failure, variables, begin.value, mutationContext])
       if (!includeIssues(issues, settled)) continue
       for (const end of settled) {
         for (const patch of patches) {
@@ -166,7 +167,7 @@ const retryConfigured = (retry: Datum | undefined): boolean | undefined => {
   return undefined
 }
 
-const queryRetry = (config: OfflineRuntime, s: FlowState, event: FlowEvent, variables: Datum, options: Datum, issues: string[]): OfflineObligation[] => {
+const queryRetry = async (config: OfflineRuntime, s: FlowState, event: FlowEvent, variables: Datum, options: Datum, issues: string[]): Promise<OfflineObligation[]> => {
   const retry = retryConfigured(field(s, options, "retry"))
   const mutator = field(s, options, "mutationFn")
   if (retry === false) return []
@@ -175,13 +176,13 @@ const queryRetry = (config: OfflineRuntime, s: FlowState, event: FlowEvent, vari
     return []
   }
   const context = config.runtime.input(event.node, "TanStack mutation context")
-  const first = invoke(config, s, mutator, [variables, context])
+  const first = await invoke(config, s, mutator, [variables, context])
   if (!includeIssues(issues, first)) return []
   const obligations: OfflineObligation[] = []
   for (const run of first) {
     const adoptedPromise = run.value.kind === "api" && run.value.module === "fetch" && !run.state.events.some((item) => item.kind === "request-success")
     if (run.state.pendingThrow === undefined && !adoptedPromise) continue
-    const retryRuns = invoke(config, run.state, mutator, [variables, context])
+    const retryRuns = await invoke(config, run.state, mutator, [variables, context])
     if (!includeIssues(issues, retryRuns)) continue
     for (const repeat of retryRuns) {
       const send = run.state.events.filter((item) => item.kind === "send-request")
@@ -211,7 +212,7 @@ const queryRetry = (config: OfflineRuntime, s: FlowState, event: FlowEvent, vari
   return obligations
 }
 
-const queryModels = (config: OfflineRuntime, runs: readonly Outcome[], issues: string[]): OfflineObligation[] => {
+const queryModels = async (config: OfflineRuntime, runs: readonly Outcome[], issues: string[]): Promise<OfflineObligation[]> => {
   const found: OfflineObligation[] = []
   for (const { state } of runs) {
     for (const ev of state.events.filter((event) => event.kind === "mutation")) {
@@ -222,7 +223,7 @@ const queryModels = (config: OfflineRuntime, runs: readonly Outcome[], issues: s
       }
       if (mutableOptions.every((name) => field(state, options, name) === undefined)) continue
       const variables = config.runtime.input(ev.node, "mutation variables")
-      found.push(...queryRollback(config, state, ev, variables, options, issues), ...queryRetry(config, state, ev, variables, options, issues))
+      found.push(...(await queryRollback(config, state, ev, variables, options, issues)), ...(await queryRetry(config, state, ev, variables, options, issues)))
     }
   }
   return found
@@ -350,15 +351,15 @@ const journalModels = (runs: readonly Outcome[], issues: string[]): OfflineOblig
   return obligations
 }
 
-export const extractOfflineModel = (program: DataflowProgram, path: string): ExpoOfflineSyncInput | undefined => {
+export const extractOfflineModel = async (program: DataflowProgram, path: string): Promise<ExpoOfflineSyncInput | undefined> => {
   const sf = program.getSourceFile(path)
-  if (sf === undefined || !isOfflineCandidate(program, sf)) return undefined
+  if (sf === undefined || !(await isOfflineCandidate(program, sf))) return undefined
   const config = makeOfflineRuntime(program)
   const { runtime } = config
   const issues: string[] = []
   const runs: Outcome[] = []
   const roots = topLevelFunctions(program, sf)
-  for (const module of executeStatements(
+  for (const module of await executeStatements(
     runtime,
     freshState(),
     sf.statements.filter((s) => !program.ts.isExportAssignment(s))
@@ -371,13 +372,13 @@ export const extractOfflineModel = (program: DataflowProgram, path: string): Exp
       const seed = cloned(module.state)
       const args = rootArgs(runtime, fn)
       for (const [index, param] of fn.parameters.entries()) {
-        const type = program.checker.getTypeAtLocation(param)
-        if (program.checker.isArrayType(type) || program.checker.isTupleType(type)) config.lists.add(keyOf(args[index]!))
+        const type = await program.checker.getTypeAtLocation(param)
+        if ((await program.checker.isArrayType(type)) || (await program.checker.isTupleType(type))) config.lists.add(keyOf(args[index]!))
       }
-      runs.push(...runtime.invoke(seed, fn, args))
+      runs.push(...(await runtime.invoke(seed, fn, args)))
     }
   }
-  const obligations = [...queryModels(config, runs, issues), ...journalModels(runs, issues), ...explicitRetryModels(config, runs, issues)]
+  const obligations = [...(await queryModels(config, runs, issues)), ...journalModels(runs, issues), ...explicitRetryModels(config, runs, issues)]
   const relevant = runs.some((run) => run.state.events.some((event) => event.kind === "mutation" || event.kind === "storage-write" || event.kind === "storage-read"))
   if (relevant) {
     for (const run of runs.filter((item) => item.state.events.some((event) => event.kind === "mutation"))) {
@@ -392,7 +393,7 @@ export const extractOfflineModel = (program: DataflowProgram, path: string): Exp
 const isExported = (ts: typeof TS, statement: TS.Node, fn: FunctionNode): boolean =>
   ts.isExportAssignment(fn.parent) || (ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true)
 
-export const detectExpoOfflineSyncInput = (filePath: string, code: string): ExpoOfflineSyncInput | undefined => {
+export const detectExpoOfflineSyncInput = async (filePath: string, code: string): Promise<ExpoOfflineSyncInput | undefined> => {
   const ts = loadSourceCompiler()
-  return ts === undefined ? undefined : extractOfflineModel(getOrCreateDataflowProgram(ts, [{ path: filePath, code }]), filePath)
+  return ts === undefined ? undefined : await extractOfflineModel(await getOrCreateDataflowProgram(ts, [{ path: filePath, code }]), filePath)
 }

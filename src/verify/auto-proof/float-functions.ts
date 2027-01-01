@@ -22,8 +22,8 @@ export const parameters = (ts: TsModule, fn: Fn) => {
   return first !== undefined && ts.isIdentifier(first) && first.text === "this" ? fn.parameters.slice(1) : fn.parameters
 }
 
-export const applyFunction = (host: ExprHost, f: Callable, node: CallNode, args: readonly Value[], s: FlowState, frame?: Frame, receiver?: Value) =>
-  host.invoke(
+export const applyFunction = async (host: ExprHost, f: Callable, node: CallNode, args: readonly Value[], s: FlowState, frame?: Frame, receiver?: Value) =>
+  await host.invoke(
     f.fn,
     node,
     f.binding ? [...f.binding.head, ...args] : args,

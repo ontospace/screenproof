@@ -5,7 +5,7 @@ import { eligibleIdentities, checkIdentity } from "./identity-model"
 const IDENTITY = "identity-leak-missing-key"
 const CONTROL = "controlled-uncontrolled-transition"
 
-export const verifyIdentityLeak = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyIdentityLeak = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "identity-leak", [IDENTITY, CONTROL], async (source, evidence) => {
     const seen = new Set<string>()
     for (const path of source.paths) {

@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { corePlugin, runPlugin } from "../src/authoring/index"
 import { verifyI18nCatalogs } from "../src/check/i18n/index"
 import { lowerI18nProgram } from "../src/extract/i18n"
 
 const rule = "core/i18n-cldr"
 const config = { extends: [], rules: { [rule]: "error" } } as const
-const verify = (files: Readonly<Record<string, string>>, maxStates?: number) =>
+const verify = async (files: Readonly<Record<string, string>>, maxStates?: number) =>
   runPlugin(corePlugin, files, { config: { ...config, ...(maxStates ? { engines: { maxStates } } : {}) } })
 
 const findingOf = (report: Awaited<ReturnType<typeof verify>>) => report.findings.filter((finding) => finding.code === rule)
@@ -74,7 +74,7 @@ describe("translation call lowering", () => {
     const witness = JSON.parse(failure!.counterexample!) as { keys: string[]; inputs: { kind: string }; path: string[] }
     expect(witness).toMatchObject({ keys: ["notice.done"], inputs: { kind: "done" } })
     expect(witness.path.some((branch) => branch.endsWith("true"))).toBe(true)
-    const js = ts.transpileModule(functionCode + "\nreturn render;", { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    const js = await ts.transpileModule(functionCode + "\nreturn render;", "sample.ts", { target: ts.ScriptTarget.ES2022 })
     const run = new Function("translate", js)((key: string) => key) as (kind: string) => string
     expect(run(witness.inputs.kind)).toBe(witness.keys[0]!)
     const heldOut = await verify({ ...files, "notice.ts": application.replace("alias.key = `notice.${kind}`", "alias.key = ['notice', kind].join('.')") })
@@ -123,7 +123,7 @@ describe("translation call lowering", () => {
     expect(witness.inputs.state).not.toBe("x")
     expect(witness.inputs.state).not.toBe("xx")
     expect(witness.keys).toContain(`panel.${witness.inputs.state}`)
-    const model = lowerI18nProgram({ ts, files: [{ path: "App.ts", code }] })
+    const model = await lowerI18nProgram({ ts, files: [{ path: "App.ts", code }] })
     expect(model.uses[0]?.symbolicKeys).toEqual([["panel.", { input: "state", excludes: ["x", "xx"] }]])
     const complete = await verify({ "App.ts": code, "locales/en.json": '{"fallback":"Fallback"}' })
     expect(findingOf(complete)).toEqual([])
@@ -151,7 +151,7 @@ describe("translation call lowering", () => {
     const report = await verify({ "view.ts": code, "messages/en.json": '{"left":"Left","right":"Right"}' })
     expect(findingOf(report)).toEqual([])
     expect(claimsOf(report)).toHaveLength(1)
-    const model = lowerI18nProgram({ ts, files: [{ path: "view.ts", code }] })
+    const model = await lowerI18nProgram({ ts, files: [{ path: "view.ts", code }] })
     expect(model.uses.map((use) => use.keys[0])).toEqual(["left", "left", "right"])
   })
 
@@ -180,7 +180,7 @@ describe("translation call lowering", () => {
     expect(claimsOf(capped)).toEqual([])
     const alreadyCancelled = new AbortController()
     alreadyCancelled.abort()
-    const cancelled = lowerI18nProgram({ ts, files: [{ path: "panel.ts", code }], signal: alreadyCancelled.signal })
+    const cancelled = await lowerI18nProgram({ ts, files: [{ path: "panel.ts", code }], signal: alreadyCancelled.signal })
     expect(cancelled.uses).toEqual([])
     expect(cancelled.open.map((open) => open.reason)).toEqual(["Translation analysis was cancelled."])
   })

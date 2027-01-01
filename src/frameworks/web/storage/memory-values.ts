@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque, type Site } from "./model"
 import type { Clock } from "./scheduler"
 import { ListValue, RecordValue, ScriptThrow, isScalar, primitive, raw, scalar, undef, type Value } from "./values"

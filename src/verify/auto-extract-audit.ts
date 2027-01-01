@@ -27,6 +27,6 @@ export interface AutoExtractAuditOptions {
 export const runAutoExtractAudit = async (opts: AutoExtractAuditOptions): Promise<FormalAuditResult> =>
   runAnalyses(
     [...EXTRACT_PLUGINS, ...frameworkAnalyses("extract")].flatMap((p) => p.rules),
-    { ...opts, astCache: opts.astCache ?? new Map<string, import("typescript").SourceFile>() },
+    { ...opts, astCache: opts.astCache ?? new Map<string, import("../lang/ts").SourceFile>() },
     "extract"
   )

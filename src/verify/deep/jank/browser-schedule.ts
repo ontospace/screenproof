@@ -1,6 +1,7 @@
+import { flatMapAsync } from "../../../lang/ts/async"
 import { lineOf, type TsNode } from "../../ast-utils"
-import { JSX_EVENTS, STANDARD_EVENTS } from "./execution"
 import { cloneState, isKind, isReference, isScalar, issue, putProperty, unknown, type Effect, type ExecutionContext, type State, type Value } from "./execution-values"
+import { JSX_EVENTS, STANDARD_EVENTS } from "./execution-context"
 
 type Call = Extract<Effect, { kind: "call" }>
 type Callback = Extract<Value, { kind: "function" }>
@@ -173,7 +174,7 @@ const queueAtBoundaries = (state: State): { readonly snapshots: Snapshot[]; read
   return { snapshots, issues }
 }
 
-const runPending = (ctx: ExecutionContext, snapshot: Snapshot, root: State = snapshot.ambient, accumulate = false): UiRun[] => {
+const runPending = async (ctx: ExecutionContext, snapshot: Snapshot, root: State = snapshot.ambient, accumulate = false): Promise<UiRun[]> => {
   const { pending } = snapshot
   const { heap } = root
   let { callback } = pending
@@ -191,24 +192,24 @@ const runPending = (ctx: ExecutionContext, snapshot: Snapshot, root: State = sna
     issue(next, `${pending.name} callback at line ${nodeLine(pending.origin)} cannot be resolved.`)
     return [{ ...info, state: next }]
   }
-  return ctx.execFunction(next, callback as Callback, pending.arguments).map((result) => {
+  return (await ctx.execFunction(next, callback as Callback, pending.arguments)).map((result) => {
     result.state.value = result.value
     return { ...info, state: result.state }
   })
 }
 
-const frameBatch = (ctx: ExecutionContext, snapshots: readonly Snapshot[]): UiRun[] => {
+const frameBatch = async (ctx: ExecutionContext, snapshots: readonly Snapshot[]): Promise<UiRun[]> => {
   const first = snapshots[0]
   if (first === undefined || snapshots.length < 2) return []
   let paths = [{ state: { ...cloneState(first.ambient), effects: [], steps: 0 } as State, count: 0 }]
   for (const snapshot of snapshots) {
-    paths = paths.flatMap((path) => {
+    paths = await flatMapAsync(paths, async (path) => {
       const cancelled = path.state.effects.some(
         (effect) => effect.kind === "call" && effect.api === "cancelAnimationFrame" && isReference(effect.args[0]) && effect.args[0].id === snapshot.pending.handle
       )
       if (cancelled) return [path]
       const firstEffect = path.state.effects.length
-      const results = runPending(ctx, snapshot, path.state, true)
+      const results = await runPending(ctx, snapshot, path.state, true)
       return results.map((run) => {
         if (run.state.effects.slice(firstEffect).some((effect) => effect.kind === "yield"))
           issue(run.state, "Frame batch includes an asynchronous callback with unresolved continuation order.")
@@ -231,17 +232,17 @@ const frameBatch = (ctx: ExecutionContext, snapshots: readonly Snapshot[]): UiRu
     }))
 }
 
-export const scheduleRuns = (ctx: ExecutionContext, roots: readonly State[]): Schedule => {
+export const scheduleRuns = async (ctx: ExecutionContext, roots: readonly State[]): Promise<Schedule> => {
   const runs: UiRun[] = []
   const issues = new Set<string>()
-  const collect = (root: State, seen: ReadonlySet<string>, depth: number): void => {
+  const collect = async (root: State, seen: ReadonlySet<string>, depth: number): Promise<void> => {
     const { snapshots, issues: schedulingIssues } = queueAtBoundaries(root)
     for (const message of schedulingIssues) issues.add(message)
     const frames = new Map<number, Snapshot[]>()
     for (const snapshot of snapshots) {
       if (snapshot.pending.kind === "raf" && !seen.has(effectKey(snapshot.pending))) frames.set(snapshot.group, [...(frames.get(snapshot.group) ?? []), snapshot])
     }
-    for (const batch of frames.values()) runs.push(...frameBatch(ctx, batch))
+    for (const batch of frames.values()) runs.push(...(await frameBatch(ctx, batch)))
     for (const snapshot of snapshots) {
       const key = effectKey(snapshot.pending)
       if (seen.has(key)) continue
@@ -249,16 +250,16 @@ export const scheduleRuns = (ctx: ExecutionContext, roots: readonly State[]): Sc
         issues.add("Browser task scheduling reached the trace bound.")
         return
       }
-      for (const run of runPending(ctx, snapshot)) {
+      for (const run of await runPending(ctx, snapshot)) {
         runs.push(run)
-        collect(run.state, new Set([...seen, key]), depth + 1)
+        await collect(run.state, new Set([...seen, key]), depth + 1)
       }
     }
   }
   for (const root of roots) {
     const render = root.effects.find((effect) => effect.kind === "jsx")
     runs.push(render ? { kind: "render", name: "JSX render", origin: render.node, state: root } : { kind: "function", name: "synchronous entry", origin: undefined, state: root })
-    collect(root, new Set(), 0)
+    await collect(root, new Set(), 0)
   }
   if (ctx.truncated) issues.add("Execution exceeded the path bound.")
   return { runs, issues: [...issues], observedCardinality: ctx.observedCardinality }

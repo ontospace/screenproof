@@ -13,7 +13,7 @@ import { missingProof, navigationRule, offlineRule, recordProof, type ExpoKernel
 import { loadSourceCompiler } from "./source-bindings"
 import { at } from "./source-values"
 
-const hasExpoCue = (ctx: FrameworkVerifyContext): boolean =>
+const hasExpoCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
   ctx.extractedRoutes?.some((route) => route.source === "expo-router") === true ||
   ctx.codeFiles.some((file) => /["'](?:expo-router|expo(?:\/|-)|react-native|@react-native-async-storage)/.test(file.code))
 
@@ -51,7 +51,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
     for (const id of [navigationRule, offlineRule].filter(enabled)) recordProof(unavailable("Expo", id, "TypeScript is unavailable for Expo source lowering."), findings, proved)
     return output
   }
-  const program = getOrCreateDataflowProgram(compiler, ctx.codeFiles)
+  const program = await getOrCreateDataflowProgram(compiler, ctx.codeFiles)
   const opts = makePluginComposeOpts(ctx, ctx.cache ?? createVcCache())
   const scoped = ctx.codeFiles.filter((file) => inScope(file.path, ctx.onlyFiles))
   const outcomes: ExpoKernelComposeResult[] = []
@@ -66,7 +66,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
         })
       ).entries
     for (const file of scoped) {
-      const input = extractSourceNavigation(program, file.path, routes)
+      const input = await extractSourceNavigation(program, file.path, routes)
       if (input.actions.length === 0 && input.issues.length === 0) continue
       for (const issue of input.issues) outcomes.push(unavailable(at(issue.node), navigationRule, issue.reason))
       if (input.actions.length === 0 || input.issues.length > 0) continue
@@ -82,7 +82,7 @@ const verifyExpo = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
   }
   if (enabled(offlineRule)) {
     for (const file of scoped) {
-      const model = extractOfflineModel(program, file.path)
+      const model = await extractOfflineModel(program, file.path)
       if (model === undefined) continue
       outcomes.push(ctx.skipSmt === true ? unavailable(file.path, offlineRule, "SMT verification is disabled.") : await verifyExpoOfflineSyncWithBayleaf(model, opts))
     }

@@ -1,5 +1,6 @@
 // Reset-call matching, key-site classification, Playwright/fetch detection, and AST helpers for tenant-purge verification.
-import type tsModule from "typescript"
+import { everyAsync } from "../../../lang/ts/async"
+import type * as tsModule from "../../../lang/ts"
 import { boundaryUpdateDominatesExits, type DominanceProgramCache } from "./tenant-purge-dominance"
 
 type TsModule = typeof tsModule
@@ -404,23 +405,23 @@ const stmtsDefinitelyUpdate = (ts: TsModule, stmts: readonly tsModule.Statement[
   return false
 }
 
-const updatesOnEveryExit = (ts: TsModule, b: BoundaryStmts, name: string, kind: "inc" | "assign", cache: DominanceProgramCache): boolean => {
+const updatesOnEveryExit = async (ts: TsModule, b: BoundaryStmts, name: string, kind: "inc" | "assign", cache: DominanceProgramCache): Promise<boolean> => {
   const matcher = kind === "inc" ? (t: TsModule, n: TsNode, v: string): boolean => incrementDeltaOf(t, n, v) !== undefined : isReassignExpr
   // The update counts only when it dominates every normal exit of the boundary CFG; dead or partial branches do not.
-  return boundaryUpdateDominatesExits(ts, b, name, matcher, cache) ?? stmtsDefinitelyUpdate(ts, b.statements, name, kind)
+  return (await boundaryUpdateDominatesExits(ts, b, name, matcher, cache)) ?? stmtsDefinitelyUpdate(ts, b.statements, name, kind)
 }
 
 type BoundaryStmts = { readonly statements: readonly tsModule.Statement[]; readonly sourceFile?: tsModule.SourceFile }
 
 /** Collect module-level `let` variables whose update dominates every normal exit of every boundary function, plus raw boundaries for CFG lowering. */
-export const collectBoundaryVarFacts = (ts: TsModule, moduleLets: ReadonlySet<string>, boundaries: readonly BoundaryStmts[]): BoundaryVarFacts => {
+export const collectBoundaryVarFacts = async (ts: TsModule, moduleLets: ReadonlySet<string>, boundaries: readonly BoundaryStmts[]): Promise<BoundaryVarFacts> => {
   const incremented = new Set<string>()
   const assigned = new Set<string>()
   const cache: DominanceProgramCache = new Map()
   if (boundaries.length > 0) {
     for (const name of moduleLets) {
-      if (boundaries.every((b) => updatesOnEveryExit(ts, b, name, "inc", cache))) incremented.add(name)
-      if (boundaries.every((b) => updatesOnEveryExit(ts, b, name, "assign", cache))) assigned.add(name)
+      if (await everyAsync(boundaries, async (b) => await updatesOnEveryExit(ts, b, name, "inc", cache))) incremented.add(name)
+      if (await everyAsync(boundaries, async (b) => await updatesOnEveryExit(ts, b, name, "assign", cache))) assigned.add(name)
     }
   }
   return { moduleLets, incremented, assigned, boundaryCount: boundaries.length, boundaries }

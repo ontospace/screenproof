@@ -1,5 +1,6 @@
+import { mapAsync } from "../../../lang/ts/async"
 import { performance } from "node:perf_hooks"
-import type { Node, ParameterDeclaration, Type } from "typescript"
+import type { Node, ParameterDeclaration, Type } from "../../../lang/ts"
 import type { SourceBatch } from "../../../standard/define"
 import { Bound } from "../storage/scheduler"
 import { Opaque } from "../storage/model"
@@ -27,24 +28,24 @@ export interface Exploration {
   readonly issues: readonly { readonly site: Site; readonly reason: string }[]
 }
 
-const literals = (project: LoopProject, type: Type): readonly Value[] | undefined => {
+const literals = async (project: LoopProject, type: Type): Promise<readonly Value[] | undefined> => {
   const { ts, checker } = project.df
   if (type.isUnion()) {
-    const members = type.types.map((entry) => literals(project, entry))
+    const members = await mapAsync(type.types, async (entry) => await literals(project, entry))
     return members.every((item) => item !== undefined) ? members.flatMap((item) => item!) : undefined
   }
   if (type.isNumberLiteral() || type.isStringLiteral()) return [scalar(type.value)]
-  if (type.flags & ts.TypeFlags.BooleanLiteral) return [scalar(checker.typeToString(type) === "true")]
+  if (type.flags & ts.TypeFlags.BooleanLiteral) return [scalar((await checker.typeToString(type)) === "true")]
   if (type.flags & ts.TypeFlags.Boolean) return [scalar(false), scalar(true)]
   if (type.flags & ts.TypeFlags.Null) return [scalar(null)]
   if (type.flags & ts.TypeFlags.Undefined) return [undef]
   return undefined
 }
 
-const parameterValue = (host: LoopHost, parameter: ParameterDeclaration, index: number): Value => {
+const parameterValue = async (host: LoopHost, parameter: ParameterDeclaration, index: number): Promise<Value> => {
   const { checker, ts } = host.project.df
   if (parameter.initializer !== undefined || parameter.questionToken !== undefined || parameter.dotDotDotToken !== undefined) return undef
-  const values = literals(host.project, checker.getTypeAtLocation(parameter.name))
+  const values = await literals(host.project, await checker.getTypeAtLocation(parameter.name))
   if (values !== undefined) return host.loop.choose(values, "input", "parameter " + index)
   const type = parameter.type
   if (type !== undefined && ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)) {
@@ -57,7 +58,7 @@ const parameterValue = (host: LoopHost, parameter: ParameterDeclaration, index: 
       Element: "div",
     }
     const tag = tags[type.typeName.text]
-    if (tag !== undefined && host.project.df.symbolOf(type.typeName) === undefined) {
+    if (tag !== undefined && (await host.project.df.symbolOf(type.typeName)) === undefined) {
       const element = host.tree.make(tag)
       host.tree.append(host.tree.body, element)
       return element
@@ -66,29 +67,29 @@ const parameterValue = (host: LoopHost, parameter: ParameterDeclaration, index: 
   return new Unknown("An external browser entry parameter lacks a supported finite input domain.")
 }
 
-const script = function* (host: LoopHost, anchor: Node): Run<void> {
+const script = async function* (host: LoopHost, anchor: Node): Run<void> {
   const { scene, realm, vm, events, loop, tree } = host
   tree.styleAnchor = anchor
   for (const input of scene.plan.scripts) {
     const source = host.project.df.getSourceFile(input.path)
     if (source === undefined) throw new Opaque(anchor, "A selected browser script is unavailable.")
     const diagnostic = host.project.df.program.getSyntacticDiagnostics(source)[0]
-    if (diagnostic !== undefined) throw new Opaque(source, "Browser script parsing failed: " + vm.ts.flattenDiagnosticMessageText(diagnostic.messageText, " "))
+    if (diagnostic !== undefined) throw new Opaque(source, "Browser script parsing failed: " + diagnostic.text)
     try {
       yield* vm.module(input.path, realm, input.module)
     } catch (error) {
       if (!(error instanceof ScriptThrow)) throw error
       loop.mark("uncaught script exception", vm.site(source), { name: error.name })
     }
-    loop.callbackCheckpoint(realm)
+    await loop.callbackCheckpoint(realm)
     if (loop.stopped) return
   }
   if (scene.entry !== undefined) {
     const source = host.project.df.getSourceFile(scene.entry)
-    const available = source === undefined ? [] : vm.exported(source, realm)
+    const available = source === undefined ? [] : await vm.exported(source, realm)
     const entry = loop.choose([undefined, ...available], "input", "library entry")
     if (entry !== undefined) {
-      const parameters = entry.value.node.parameters.map((param, index) => parameterValue(host, param, index))
+      const parameters = await mapAsync(entry.value.node.parameters, async (param, index) => await parameterValue(host, param, index))
       loop.mark("invoke exported browser entry", vm.site(entry.value.node), { export: entry.name })
       try {
         yield* vm.invoke(entry.value, parameters, undef, entry.value.node, events.frameFor(realm))
@@ -96,7 +97,7 @@ const script = function* (host: LoopHost, anchor: Node): Run<void> {
         if (!(error instanceof ScriptThrow)) throw error
         loop.mark("uncaught entry exception", vm.site(entry.value.node), { name: error.name })
       }
-      loop.callbackCheckpoint(realm)
+      await loop.callbackCheckpoint(realm)
       if (loop.stopped) return
     }
   }
@@ -107,7 +108,7 @@ const script = function* (host: LoopHost, anchor: Node): Run<void> {
       realm,
       "DomManipulation",
       "Complete document loading",
-      function* () {
+      async function* () {
         yield* events.dispatch(host.document, new LoopEvent("DOMContentLoaded", true, false, true), realm, true)
         host.ready = "complete"
         yield* events.dispatch(host.document, new LoopEvent("readystatechange", false, false, true), realm, true)
@@ -123,14 +124,14 @@ const script = function* (host: LoopHost, anchor: Node): Run<void> {
   })
 }
 
-export const replayBrowser = (
+export const replayBrowser = async (
   ctx: SourceBatch,
   project: LoopProject,
   scene: LoopScene,
   active: ReadonlySet<LoopRule>,
   selection: readonly Selection[],
   deadline?: number
-): BrowserRun => {
+): Promise<BrowserRun> => {
   const loop = new LoopSchedule(selection, 130, 96, scene.wallClock ? 1 : 8, ctx.opts.signal, deadline)
   const host = new LoopHost(project, scene, loop, active, (path) => ctx.opts.project.readFile(path))
   const anchor = scene.candidates[0]!.node
@@ -139,7 +140,7 @@ export const replayBrowser = (
   else {
     loop.enqueue(host.realm, "Script", "Initialize browser script", () => script(host, anchor), { site: host.vm.site(anchor) })
     try {
-      loop.drain()
+      await loop.drain()
       loop.requireReplayConsumed()
     } catch (error) {
       if (error instanceof LoopChoice) throw error
@@ -156,7 +157,7 @@ export const replayBrowser = (
   return { host, selection, inputs, ...(clocks === undefined ? {} : { clocks }), ...(incomplete === undefined ? {} : { incomplete }) }
 }
 
-export const explore = (ctx: SourceBatch, project: LoopProject, scene: LoopScene, active: ReadonlySet<LoopRule>, deadline?: number): Exploration => {
+export const explore = async (ctx: SourceBatch, project: LoopProject, scene: LoopScene, active: ReadonlySet<LoopRule>, deadline?: number): Promise<Exploration> => {
   const selected: Selection[][] = [[]]
   const completed: BrowserRun[] = []
   const issues = new Map<string, { site: Site; reason: string }>()
@@ -180,7 +181,7 @@ export const explore = (ctx: SourceBatch, project: LoopProject, scene: LoopScene
     }
     const prefix = selected[index]!
     try {
-      const run = replayBrowser(ctx, project, scene, active, prefix, deadline)
+      const run = await replayBrowser(ctx, project, scene, active, prefix, deadline)
       if (run.incomplete !== undefined) note(run.incomplete.reason, run.incomplete.site)
       if (run.clocks !== undefined) completed.push(run)
     } catch (error) {

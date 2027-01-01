@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { resolveTypeAlias } from "./lower-type-aliases"
@@ -5,11 +6,11 @@ import { hasScalarKeyEquality } from "./reference-shapes"
 import { liftReferenceOption } from "./reference-targets"
 import type { IrExpr } from "./types"
 
-export const lowerMapConstruction = (
-  expression: import("typescript").NewExpression,
+export const lowerMapConstruction = async (
+  expression: import("../../lang/ts").NewExpression,
   ctx: ExprLowerCtx,
-  lower: (expression: import("typescript").Expression, ctx: ExprLowerCtx) => IrExpr
-): IrExpr => {
+  lower: (expression: import("../../lang/ts").Expression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr> => {
   const expected = ctx.expectedType && resolveTypeAlias(ctx.expectedType, ctx.typeDecls)
   const type = expected?.kind === "map" && !expected.objectProperties ? expected : undefined
   const { ts } = ctx
@@ -22,15 +23,15 @@ export const lowerMapConstruction = (
       if (pairs.length === initial.elements.length && pairs.every((pair) => pair.elements.length === 2 && !pair.elements.some(ts.isSpreadElement))) {
         return {
           kind: "map",
-          entries: pairs.map((pair) => {
-            const key = lower(pair.elements[0]!, { ...ctx, expectedType: type?.key })
-            const value = lower(pair.elements[1]!, { ...ctx, expectedType: type?.value })
+          entries: await mapAsync(pairs, async (pair) => {
+            const key = await lower(pair.elements[0]!, { ...ctx, expectedType: type?.key })
+            const value = await lower(pair.elements[1]!, { ...ctx, expectedType: type?.value })
             return { key, value: type ? liftReferenceOption(value, type.value, ctx) : value }
           }),
         }
       }
     } else {
-      const source = lower(initial, { ...ctx, expectedType: undefined })
+      const source = await lower(initial, { ...ctx, expectedType: undefined })
       if (source.kind === "null") return { kind: "map", entries: [] }
       const map = resolveTypeAlias(inferExprType(source, ctx), ctx.typeDecls)
       if (map.kind === "map" && !map.objectProperties && hasScalarKeyEquality(map.key, ctx.typeDecls)) {

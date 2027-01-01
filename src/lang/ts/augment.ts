@@ -58,6 +58,6 @@ declare module "tsrs/ast" {
   }
   // A module symbol declares its source file.
   interface SourceFile {
-    readonly _declarationBrand: any
+    readonly _declarationBrand: ast.Declaration["_declarationBrand"]
   }
 }

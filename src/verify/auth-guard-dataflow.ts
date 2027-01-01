@@ -1,5 +1,6 @@
 // Auth-guard dominance over the shared ts-dataflow CFG: every write or exit sink must be dominated by an awaited auth guard on all paths.
-import type tsModule from "typescript"
+import { reduceAsync, someAsync } from "../lang/ts/async"
+import type * as tsModule from "../lang/ts"
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "./ast-utils"
 import {
   buildCfg,
@@ -34,7 +35,7 @@ import {
 export type { AuthCallInfo, AuthSourceKind } from "./auth-guard-conds"
 
 export interface AuthDataflowSpec {
-  readonly classifyCall: (call: tsModule.CallExpression) => AuthCallInfo
+  readonly classifyCall: (call: tsModule.CallExpression) => Promise<AuthCallInfo>
   /** Synchronous auth values that are not calls to auth sources (for example an `authorization` header read). */
   readonly classifyValue?: (expr: TsExpression) => AuthCallInfo | undefined
   readonly isSink: (node: TsNode) => boolean
@@ -69,8 +70,8 @@ export const posKey = (n: TsNode): string => `${n.pos}:${n.end}:${n.kind}`
 const programCache = createDataflowProgramCache(32)
 
 /** Checker-backed program for one source file plus the node in it at the same position as `node`. */
-export const dataflowNodeFor = <T extends TsNode>(ts: TsModule, sf: TsSourceFile, node: T): { readonly prog: DataflowProgram; readonly node: T | undefined } => {
-  const prog = programCache.get(ts, [{ path: sf.fileName, code: sf.text }])
+export const dataflowNodeFor = async <T extends TsNode>(ts: TsModule, sf: TsSourceFile, node: T): Promise<{ readonly prog: DataflowProgram; readonly node: T | undefined }> => {
+  const prog = await programCache.get(ts, [{ path: sf.fileName, code: sf.text }])
   const psf = prog.getSourceFile(sf.fileName)
   let hit: TsNode | undefined
   const visit = (n: TsNode): void => {
@@ -105,15 +106,15 @@ const isInsideFinally = (ts: TsModule, node: TsNode, fn: TsNode): boolean => {
   return false
 }
 
-const isInPrunedBranch = (prog: DataflowProgram, node: TsNode, fn: TsNode): boolean => {
+const isInPrunedBranch = async (prog: DataflowProgram, node: TsNode, fn: TsNode): Promise<boolean> => {
   const { ts } = prog
   for (let cur: TsNode = node; cur.parent !== undefined && cur !== fn; cur = cur.parent) {
     const p = cur.parent
     if (ts.isIfStatement(p)) {
-      const c = prog.isKnownConstantBool(p.expression)
+      const c = await prog.isKnownConstantBool(p.expression)
       if ((c === false && p.thenStatement === cur) || (c === true && p.elseStatement === cur)) return true
     } else if (ts.isConditionalExpression(p)) {
-      const c = prog.isKnownConstantBool(p.condition)
+      const c = await prog.isKnownConstantBool(p.condition)
       if ((c === false && p.whenTrue === cur) || (c === true && p.whenFalse === cur)) return true
     }
   }
@@ -153,16 +154,16 @@ const worst = (a: AuthVerdictStatus, b: AuthVerdictStatus): AuthVerdictStatus =>
   a === "error" || b === "error" ? "error" : a === "inconclusive" || b === "inconclusive" ? "inconclusive" : "proved"
 
 /** Analyze `fn` (a node of `prog`) and decide, per sink, whether a known auth guard dominates it on every path. */
-export const analyzeAuthFn = (
+export const analyzeAuthFn = async (
   prog: DataflowProgram,
   fn: tsModule.FunctionLikeDeclaration,
   spec: AuthDataflowSpec,
   mode: "ops" | "exits",
   expectedSinks: readonly TsNode[] = []
-): AuthFnAnalysis => {
+): Promise<AuthFnAnalysis> => {
   const { ts } = prog
-  const graph = buildCfg(prog, fn)
-  const df = runDataflow(prog, graph)
+  const graph = await buildCfg(prog, fn)
+  const df = await runDataflow(prog, graph)
   const guardCalls = new Set<string>()
   const guardConds = new Map<string, boolean>()
   const abruptEdges = new Set<CfgEdge>()
@@ -176,18 +177,18 @@ export const analyzeAuthFn = (
     }
   }
 
-  const resultStatus = (call: tsModule.CallExpression): "promise" | "sync" | "unresolved" => {
-    const t = prog.checker.getTypeAtLocation(call)
+  const resultStatus = async (call: tsModule.CallExpression): Promise<"promise" | "sync" | "unresolved"> => {
+    const t = await prog.checker.getTypeAtLocation(call)
     if ((t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return spec.isSyncCall?.(call) === true ? "sync" : "unresolved"
-    return prog.isPromiseType(t) ? "promise" : "sync"
+    return (await prog.isPromiseType(t)) ? "promise" : "sync"
   }
-  const unawaitedImpl = (call: tsModule.CallExpression, imp: AuthImpl): AuthImpl | undefined => {
-    const st = resultStatus(call)
+  const unawaitedImpl = async (call: tsModule.CallExpression, imp: AuthImpl): Promise<AuthImpl | undefined> => {
+    const st = await resultStatus(call)
     if (st === "promise") return undefined
     if (st === "sync" || imp.level === 0) return imp
     return { level: 1, labels: [`${call.expression.getText().replace(/\s+/g, "")} (result not awaited and its type is unresolved)`] }
   }
-  const valueAuth = (raw: TsExpression, fact: AuthFact, awaitedIn = false): AuthImpl | undefined => {
+  const valueAuth = async (raw: TsExpression, fact: AuthFact, awaitedIn = false): Promise<AuthImpl | undefined> => {
     let e = unwrapExpr(ts, raw)
     let awaited = awaitedIn
     while (ts.isAwaitExpression(e)) {
@@ -197,29 +198,29 @@ export const analyzeAuthFn = (
     const v = spec.classifyValue?.(e)
     if (v !== undefined && v.kind !== "non-auth") return implOf(v)
     if (!ts.isCallExpression(e)) return undefined
-    const info = spec.classifyCall(e)
+    const info = await spec.classifyCall(e)
     if (info.kind === "non-auth") return undefined
     void fact
-    return awaited ? implOf(info) : unawaitedImpl(e, implOf(info))
+    return awaited ? implOf(info) : await unawaitedImpl(e, implOf(info))
   }
-  const isAuthDefExpr = (expr: TsExpression | undefined, awaited: boolean): boolean => {
+  const isAuthDefExpr = async (expr: TsExpression | undefined, awaited: boolean): Promise<boolean> => {
     if (expr === undefined) return false
     const e = unwrapExpr(ts, expr)
     if (spec.classifyValue?.(e)?.kind === "known") return true
     const inner = ts.isAwaitExpression(e) ? unwrapExpr(ts, e.expression) : e
     if (spec.classifyValue?.(inner)?.kind === "known") return true
     if (!ts.isCallExpression(inner)) return false
-    const info = spec.classifyCall(inner)
+    const info = await spec.classifyCall(inner)
     if (info.kind === "non-auth") return false
-    return awaited || resultStatus(inner) === "sync"
+    return awaited || (await resultStatus(inner)) === "sync"
   }
   const hasNonReassignKill = (dfState: DataflowState, symId: string): boolean => {
     const kills = dfState.killed.get(symId)
     return kills !== undefined && kills.some((k) => !k.reason.startsWith("reassignment of "))
   }
   let curDfState: DataflowState | undefined
-  const symAuth = (node: TsNode, fact: AuthFact): SymAuth | undefined => {
-    const id = prog.symbolId(node)
+  const symAuth = async (node: TsNode, fact: AuthFact): Promise<SymAuth | undefined> => {
+    const id = await prog.symbolId(node)
     if (id === undefined) return undefined
     const hit = fact.syms.get(id)
     if (hit === undefined || curDfState === undefined) return hit
@@ -227,17 +228,17 @@ export const analyzeAuthFn = (
     if (!isUnmutatedAlias(curDfState, id) && hasNonReassignKill(curDfState, id)) return undefined
     // Enforce via shared data-flow that reaching call defs are awaited (or confirmed sync) auth sources.
     const defs = curDfState.defs.get(id)
-    if (defs !== undefined && defs.length > 0 && defs.some((d) => d.fromCall && (d.expr === undefined || !isAuthDefExpr(d.expr, d.awaited)))) {
-      if (!isAwaitedResultOf(curDfState, id, (d) => isAuthDefExpr(d.expr, true))) return undefined
+    if (defs !== undefined && defs.length > 0 && (await someAsync(defs, async (d) => d.fromCall && (d.expr === undefined || !(await isAuthDefExpr(d.expr, d.awaited)))))) {
+      if (!(await isAwaitedResultOf(curDfState, id, async (d) => await isAuthDefExpr(d.expr, true)))) return undefined
     }
     return hit
   }
-  const aliasAuth = (raw: TsExpression, fact: AuthFact): SymAuth | undefined => {
+  const aliasAuth = async (raw: TsExpression, fact: AuthFact): Promise<SymAuth | undefined> => {
     let cur = unwrapExpr(ts, raw)
     while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) cur = unwrapExpr(ts, cur.expression)
-    return ts.isIdentifier(cur) ? symAuth(cur, fact) : undefined
+    return ts.isIdentifier(cur) ? await symAuth(cur, fact) : undefined
   }
-  const env: CondEnv = { prog, valueAuth: (e, f) => valueAuth(e, f), symAuth }
+  const env: CondEnv = { prog, valueAuth: async (e, f) => await valueAuth(e, f), symAuth }
 
   const killOrigins = (fact: AuthFact, symbolId: string): AuthFact => {
     const hit = fact.syms.get(symbolId)
@@ -245,26 +246,26 @@ export const analyzeAuthFn = (
     const syms = new Map([...fact.syms].filter(([k, v]) => k !== symbolId && !v.origins.some((o) => origins.has(o))))
     return { ...fact, syms }
   }
-  const callTransfer = (fact: AuthFact, node: TsNode, awaited: boolean): AuthFact => {
+  const callTransfer = async (fact: AuthFact, node: TsNode, awaited: boolean): Promise<AuthFact> => {
     if (!ts.isCallExpression(node)) return fact
-    const never = (prog.checker.getTypeAtLocation(node).flags & ts.TypeFlags.Never) !== 0
+    const never = ((await prog.checker.getTypeAtLocation(node)).flags & ts.TypeFlags.Never) !== 0
     if (never || spec.isTerminatingCall?.(node) === true) return { ...fact, dead: true }
-    const info = spec.classifyCall(node)
+    const info = await spec.classifyCall(node)
     if (!info.throwing || info.kind === "non-auth") return fact
-    const imp = awaited ? implOf(info) : unawaitedImpl(node, implOf(info))
+    const imp = awaited ? implOf(info) : await unawaitedImpl(node, implOf(info))
     if (imp === undefined || imp.level === 0) return fact
     if (imp.level === 2) guardCalls.add(posKey(node))
     return raiseAuth(fact, imp)
   }
-  const opTransfer = (fact: AuthFact, op: CfgOp, forceAwaited: boolean): AuthFact => {
+  const opTransfer = async (fact: AuthFact, op: CfgOp, forceAwaited: boolean): Promise<AuthFact> => {
     if (fact.dead) return fact
     switch (op.kind) {
       case "def":
       case "assign": {
         if (op.kind === "assign" && op.propPath !== undefined) return killOrigins(fact, op.symbolId)
         const compound = op.kind === "assign" && op.isCompound === true
-        const direct = op.expr !== undefined && !compound ? valueAuth(op.expr, fact, op.awaited) : undefined
-        const alias = direct === undefined && op.expr !== undefined && !compound && !op.awaited ? aliasAuth(op.expr, fact) : undefined
+        const direct = op.expr !== undefined && !compound ? await valueAuth(op.expr, fact, op.awaited) : undefined
+        const alias = direct === undefined && op.expr !== undefined && !compound && !op.awaited ? await aliasAuth(op.expr, fact) : undefined
         const syms = new Map(fact.syms)
         if (direct !== undefined && direct.level > 0) syms.set(op.symbolId, { ...direct, origins: [posKey(op.node)] })
         else if (alias !== undefined) syms.set(op.symbolId, alias)
@@ -272,11 +273,11 @@ export const analyzeAuthFn = (
         return { ...fact, syms }
       }
       case "call":
-        return callTransfer(fact, op.node, op.awaited || forceAwaited)
+        return await callTransfer(fact, op.node, op.awaited || forceAwaited)
       case "concurrent": {
         const awaitedAll = combinatorOf(ts, op.node) === "all" && isAwaitedNode(ts, op.node)
         let cur = fact
-        for (const branch of op.branches) for (const bop of branch) cur = opTransfer(cur, bop, awaitedAll)
+        for (const branch of op.branches) for (const bop of branch) cur = await opTransfer(cur, bop, awaitedAll)
         if (awaitedAll) return cur
         return { ...fact, syms: new Map([...fact.syms].filter(([k, v]) => cur.syms.get(k) === v)) }
       }
@@ -284,18 +285,18 @@ export const analyzeAuthFn = (
         return fact
     }
   }
-  const transferOp = (fact: AuthFact, op: CfgOp, blockId: number, opIndex: number): AuthFact => {
-    curDfState = stateAtOp(prog, df, graph, blockId, opIndex)
-    return opTransfer(noteThrowPoint(fact, graph.blocks[blockId]?.inTry === true), op, false)
+  const transferOp = async (fact: AuthFact, op: CfgOp, blockId: number, opIndex: number): Promise<AuthFact> => {
+    curDfState = await stateAtOp(prog, df, graph, blockId, opIndex)
+    return await opTransfer(noteThrowPoint(fact, graph.blocks[blockId]?.inTry === true), op, false)
   }
-  const transferEdge = (fact: AuthFact, edge: CfgEdge): AuthFact => {
+  const transferEdge = async (fact: AuthFact, edge: CfgEdge): Promise<AuthFact> => {
     let f = edge.kind === "catch" ? catchEntryFact(fact) : fact
     if (abruptEdges.has(edge)) return { ...f, dead: true }
     if (f.dead || edge.assume === undefined) return f
     const fromId = edgeSource.get(edge)
     curDfState = fromId !== undefined ? df.outStates.get(fromId) : undefined
-    const imp = condImplies(env, edge.assume.condExpr, !edge.assume.negated, f)
-    if (imp.level === 2 && prog.isKnownConstantBool(edge.assume.condExpr) === undefined) guardConds.set(posKey(edge.assume.condExpr), !edge.assume.negated)
+    const imp = await condImplies(env, edge.assume.condExpr, !edge.assume.negated, f)
+    if (imp.level === 2 && (await prog.isKnownConstantBool(edge.assume.condExpr)) === undefined) guardConds.set(posKey(edge.assume.condExpr), !edge.assume.negated)
     f = raiseAuth(f, imp)
     return f
   }
@@ -303,13 +304,13 @@ export const analyzeAuthFn = (
   const sinks = collectSinks(ts, graph, spec, mode)
   const results: AuthSinkResult[] = []
   for (const s of sinks) {
-    const preSinkState = stateAtOp(prog, df, graph, s.blockId, s.opIndex)
-    const applyPrefix = (f: AuthFact): AuthFact => {
+    const preSinkState = await stateAtOp(prog, df, graph, s.blockId, s.opIndex)
+    const applyPrefix = async (f: AuthFact): Promise<AuthFact> => {
       curDfState = preSinkState
-      return s.prefix.reduce((acc, op) => opTransfer(acc, op, false), f)
+      return await reduceAsync(s.prefix, async (acc, op) => await opTransfer(acc, op, false), f)
     }
     let sinkFact: AuthFact | undefined
-    const r = queryFactDominates<AuthFact>({
+    const r = await queryFactDominates<AuthFact>({
       graph,
       sinkBlockId: s.blockId,
       sinkOpIndex: s.opIndex,
@@ -318,12 +319,12 @@ export const analyzeAuthFn = (
       transferEdge,
       join: joinAuthFacts,
       equals: authFactsEqual,
-      factHolds: (f) => {
-        const g = applyPrefix(f)
+      factHolds: async (f) => {
+        const g = await applyPrefix(f)
         return g.dead || g.level === 2
       },
-      killedBy: (f) => {
-        sinkFact = applyPrefix(f)
+      killedBy: async (f) => {
+        sinkFact = await applyPrefix(f)
         return sinkFact.level === 1 ? "unrecognized auth source" : "no auth guard"
       },
     })
@@ -341,7 +342,7 @@ export const analyzeAuthFn = (
   }
   const found = new Set(sinks.map((s) => posKey(s.node)))
   for (const n of expectedSinks) {
-    if (!found.has(posKey(n)) && !isInPrunedBranch(prog, n, fn)) {
+    if (!found.has(posKey(n)) && !(await isInPrunedBranch(prog, n, fn))) {
       results.push({ node: n, status: "inconclusive", unknownSources: [], reasons: ["write is not modelled in the control-flow graph"] })
     }
   }

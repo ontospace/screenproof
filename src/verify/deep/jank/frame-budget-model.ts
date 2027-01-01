@@ -3,7 +3,7 @@ import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../../rece
 import type { SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 
-type TsSourceFile = import("typescript").SourceFile
+type TsSourceFile = import("../../../lang/ts").SourceFile
 
 /** Configurable per-operation cost weights (milliseconds) for frame-budget projection. */
 export interface FrameCostModel {

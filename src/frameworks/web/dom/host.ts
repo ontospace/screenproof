@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { CssSite } from "../../../extract/css/syntax"
 import { type FocusRequest } from "./focus"
 import { DomOverlay } from "./overlay"
@@ -255,11 +255,11 @@ export class HostDom {
     return false
   }
 
-  call(native: Native, args: readonly Value[], site: CssSite, receiver: Value): { value: Value } | undefined {
+  async call(native: Native, args: readonly Value[], site: CssSite, receiver: Value): Promise<{ value: Value } | undefined> {
     const [category, op] = native.op.split(":")
     if (category === "node") {
       if (!(receiver instanceof DomNode)) throw new JsError("TypeError: an unbound DOM method has no compatible receiver.")
-      return { value: this.nodeCall(receiver, op!, args, site) }
+      return { value: await this.nodeCall(receiver, op!, args, site) }
     }
     if (category === "collection" && native.owner instanceof Collection) {
       if (!(receiver instanceof Collection)) throw new JsError("TypeError: an unbound collection method has no compatible receiver.")
@@ -270,7 +270,7 @@ export class HostDom {
         return { value: key.length === 0 ? null : (collection.values().find((item) => item.attrs.get("id") === key || item.attrs.get("name") === key) ?? null) }
       }
       if (op === "forEach") {
-        for (const [i, item] of collection.values().entries()) this.context.invoke(args[0], [item, i, collection], site)
+        for (const [i, item] of collection.values().entries()) await this.context.invoke(args[0], [item, i, collection], site)
         return { value: undefined }
       }
     }
@@ -302,7 +302,7 @@ export class HostDom {
     return undefined
   }
 
-  private nodeCall(target: DomNode, op: string, args: readonly Value[], site: CssSite): Value {
+  private async nodeCall(target: DomNode, op: string, args: readonly Value[], site: CssSite): Promise<Value> {
     const string = (index = 0) => expectString(args[index], site)
     const element = (index = 0) => expectNode(args[index], site)
     if (op === "createElement" && target.kind === "document") {
@@ -410,15 +410,15 @@ export class HostDom {
       const event = args[0]
       if (!(event instanceof DomEvent)) throw new Unsupported(site, "Cannot resolve the dispatched Event.")
       event.origin = target
-      return this.events.dispatch(event)
+      return await this.events.dispatch(event)
     }
     if (op === "click") {
       if (!(["button", "input", "select", "textarea"].includes(target.tag) && target.attrs.has("disabled"))) {
-        this.events.dispatch(new DomEvent("click", target, true, true, true))
+        await this.events.dispatch(new DomEvent("click", target, true, true, true))
       }
       return undefined
     }
-    return this.overlay.call(target, op, args, site)
+    return await this.overlay.call(target, op, args, site)
   }
 
   private classCall(target: DomNode, op: string, args: readonly Value[], site: CssSite): Value {

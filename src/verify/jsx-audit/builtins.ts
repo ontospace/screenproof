@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { Node } from "../../lang/ts"
 import { appendText, asConstant, collectTerms, literal, op } from "../hydration/terms"
 import { factoryElement } from "./elements"
 import type { Execution } from "./execution-types"
@@ -39,24 +40,24 @@ export const containsSites = (ex: Execution, node: Node): boolean => {
   return mentions.some((site) => site.pos >= node.pos && site.end <= node.end)
 }
 
-const runReact = (ex: Execution, state: State, name: string, args: readonly Value[], at: Node): Path[] | undefined => {
+const runReact = async (ex: Execution, state: State, name: string, args: readonly Value[], at: Node): Promise<Path[] | undefined> => {
   const first = args[0] ?? UNDEFINED
-  if (FACTORY.has(name)) return factoryElement(ex, state, args, at, name !== "react.createElement")
+  if (FACTORY.has(name)) return await factoryElement(ex, state, args, at, name !== "react.createElement")
   if (name === "react.memo" || name === "react.forwardRef" || name === "react.useCallback") return done(state, first)
   if (name === "react.lazy") return done(state, builtin("react.lazy.component", first))
   if (name === "react.lazy.component") return done(state, opaque("A lazy component needs its bound loader."))
-  if (name === "react.useMemo") return ex.invoke(state, first, [], at)
+  if (name === "react.useMemo") return await ex.invoke(state, first, [], at)
   if (name === "react.useState" || name === "react.useReducer") {
     const reducer = name === "react.useReducer"
     const possibleInit = reducer ? args[2] : first
     const initArg = reducer ? [args[1] ?? UNDEFINED] : []
-    const initialized = possibleInit?.kind === "function" ? ex.invoke(state, possibleInit, initArg, at) : done(state, reducer ? (args[1] ?? UNDEFINED) : first)
-    return initialized.flatMap((entry) => {
+    const initialized = possibleInit?.kind === "function" ? await ex.invoke(state, possibleInit, initArg, at) : done(state, reducer ? (args[1] ?? UNDEFINED) : first)
+    return await flatMapAsync(initialized, async (entry) => {
       if (entry.value.kind === "throw") return [entry]
       const { ts, checker } = ex.model.program
       const typed = ts.isCallExpression(at) ? at.typeArguments?.[0] : undefined
       let abstract: Path[] | undefined
-      if (typed) abstract = inputValue(ex.model, entry.state, checker.getTypeFromTypeNode(typed), `state@${at.getStart()}`)
+      if (typed) abstract = await inputValue(ex.model, entry.state, await checker.getTypeFromTypeNode(typed), `state@${at.getStart()}`)
       else if (entry.value.kind === "scalar" && entry.value.term.sort !== "Int") {
         const term = ex.model.terms.variable(entry.value.term.sort, `state@${at.getSourceFile().fileName}:${at.getStart()}`)
         abstract = done(entry.state, scalar(term))
@@ -85,17 +86,17 @@ const runReact = (ex: Execution, state: State, name: string, args: readonly Valu
     return done(state, UNDEFINED)
   }
   if (name === "react-dom.createRoot" || name === "react-dom.hydrateRoot") {
-    if (name === "react-dom.hydrateRoot" && args[1]) ex.render(state, args[1], at)
+    if (name === "react-dom.hydrateRoot" && args[1]) await ex.render(state, args[1], at)
     return done(state, builtin("react-dom.root"))
   }
   if (name === "react-dom.root.render" || name === "react-dom.render") {
-    ex.render(state, first, at)
+    await ex.render(state, first, at)
     return done(state, UNDEFINED)
   }
   return undefined
 }
 
-const runArray = (ex: Execution, state: State, method: string, receiver: Value | undefined, args: readonly Value[], at: Node): Path[] | undefined => {
+const runArray = async (ex: Execution, state: State, method: string, receiver: Value | undefined, args: readonly Value[], at: Node): Promise<Path[] | undefined> => {
   const array = receiver && readArray(state, receiver)
   if (!array || !receiver || receiver.kind !== "record" || array.length > 64) return undefined
   const callback = args[0] ?? UNDEFINED
@@ -104,25 +105,28 @@ const runArray = (ex: Execution, state: State, method: string, receiver: Value |
     candidates = bounded(
       ex.model,
       at,
-      candidates.flatMap((prior) => {
+      await flatMapAsync(candidates, async (prior) => {
         if (!Array.isArray(prior.value)) return [prior]
         const props = prior.state.heap.get(receiver.id)
         if (!props?.fields.has(String(index))) return method === "map" ? done(prior.state, [...prior.value, ARRAY_HOLE]) : [prior]
         const members = prior.value
         const current = props.fields.get(String(index))?.value ?? row
-        return ex.invoke(prior.state, callback, [current, scalar(literal(index)), receiver], at, args[1]).flatMap<Path<Value[] | Value>>((visit) => {
-          if (visit.value.kind === "throw") return [visit]
-          if (method === "forEach") return done(visit.state, members)
-          if (method === "filter")
-            return select(
-              visit.state,
-              truth(visit.value),
-              (yes) => done(yes, [...members, current]),
-              (no) => done(no, members)
-            )
-          const flattened = method === "flatMap" ? readArray(visit.state, visit.value) : undefined
-          return done(visit.state, [...members, ...(flattened ?? [visit.value])])
-        })
+        return await flatMapAsync(
+          await ex.invoke(prior.state, callback, [current, scalar(literal(index)), receiver], at, args[1]),
+          async (visit): Promise<Path<Value | Value[]>[]> => {
+            if (visit.value.kind === "throw") return [visit]
+            if (method === "forEach") return done(visit.state, members)
+            if (method === "filter")
+              return await select(
+                visit.state,
+                truth(visit.value),
+                async (yes) => done(yes, [...members, current]),
+                async (no) => done(no, members)
+              )
+            const flattened = method === "flatMap" ? readArray(visit.state, visit.value) : undefined
+            return done(visit.state, [...members, ...(flattened ?? [visit.value])])
+          }
+        )
       })
     )
   }
@@ -169,7 +173,7 @@ const closedJson = (state: State, value: Value, seen = new Set<number>()): unkno
   return props
 }
 
-const runObject = (ex: Execution, state: State, name: string, args: readonly Value[], at: Node): Path[] | undefined => {
+const runObject = async (ex: Execution, state: State, name: string, args: readonly Value[], at: Node): Promise<Path[] | undefined> => {
   const first = args[0] ?? UNDEFINED
   if (name === "Object.assign" && first.kind === "record") {
     let candidates = done<Props>(state, state.heap.get(first.id) ?? EMPTY_PROPS)
@@ -177,8 +181,8 @@ const runObject = (ex: Execution, state: State, name: string, args: readonly Val
       candidates = bounded(
         ex.model,
         at,
-        candidates.flatMap((prior) =>
-          spreadProps(ex, prior.state, source, at).map((spread) => {
+        await flatMapAsync(candidates, async (prior) =>
+          (await spreadProps(ex, prior.state, source, at)).map((spread) => {
             if (spread.value.fields.has("__proto__")) {
               const reason = "Object.assign may invoke the target's __proto__ setter."
               return path(unknownEffects(spread.state, reason), { ...EMPTY_PROPS, open: { node: at, value: opaque(reason) } })
@@ -192,7 +196,7 @@ const runObject = (ex: Execution, state: State, name: string, args: readonly Val
   }
   if (name === "Object.keys" || name === "Object.values" || name === "Object.entries") {
     if (nullish(first)) return done(state, thrown("Object enumeration requires a non-nullish value."))
-    return spreadProps(ex, state, first, at).map((item) => {
+    return (await spreadProps(ex, state, first, at)).map((item) => {
       const fields = item.value.fields
       if (item.value.open) return path(item.state, opaque("Cannot enumerate an open record."))
       const ordered = Object.keys(Object.fromEntries(fields))
@@ -223,13 +227,13 @@ const runObject = (ex: Execution, state: State, name: string, args: readonly Val
   return undefined
 }
 
-export const invokeBuiltin = (ex: Execution, state: State, target: Extract<Value, { kind: "builtin" }>, args: readonly Value[], at: Node): Path[] | undefined => {
+export const invokeBuiltin = async (ex: Execution, state: State, target: Extract<Value, { kind: "builtin" }>, args: readonly Value[], at: Node): Promise<Path[] | undefined> => {
   const { name, receiver } = target
   const first = args[0] ?? UNDEFINED
-  if (name.startsWith("react.") || name.startsWith("react-dom.") || name.startsWith("jsx-runtime.")) return runReact(ex, state, name, args, at)
-  if (name.startsWith("array.")) return runArray(ex, state, name.slice(6), receiver, args, at)
+  if (name.startsWith("react.") || name.startsWith("react-dom.") || name.startsWith("jsx-runtime.")) return await runReact(ex, state, name, args, at)
+  if (name.startsWith("array.")) return await runArray(ex, state, name.slice(6), receiver, args, at)
   if (name.startsWith("string.")) return runStringMethod(state, name.slice(7), receiver, args)
-  const object = runObject(ex, state, name, args, at)
+  const object = await runObject(ex, state, name, args, at)
   if (object) return object
   if (name === "String") {
     const converted = args.length > 0 ? jsString(first) : literal("")

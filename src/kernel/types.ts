@@ -87,7 +87,7 @@ export interface RuleContext {
   readonly signal?: AbortSignal
   readonly ast: (relPath: string) => unknown
   /** Parse a project source file into a cached TypeScript AST with ergonomic query helpers. */
-  readonly parseAst?: (relPath: string) => PluginAstFile | undefined
+  readonly parseAst?: (relPath: string) => Promise<PluginAstFile | undefined>
   readonly hir: (relPath: string) => unknown
   readonly viewIr: (relPath: string) => unknown
   readonly smt: {
@@ -181,7 +181,7 @@ export interface FrameworkPluginConfigEntry {
   readonly packages: readonly string[]
   readonly kernels: readonly { readonly id: string; readonly moduleName: string; readonly specPath?: string }[]
   readonly rules: readonly FrameworkRuleSpec[]
-  readonly cue: (ctx: never) => boolean
+  readonly cue: (ctx: never) => boolean | Promise<boolean>
   readonly verify: (ctx: never) => Promise<unknown>
 }
 

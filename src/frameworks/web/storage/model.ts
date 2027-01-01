@@ -1,4 +1,4 @@
-import type { Node, SourceFile } from "typescript"
+import type { Node, SourceFile } from "../../../lang/ts"
 
 export const RACE = "web/sab-data-race-tear"
 export const WAIT = "web/atomics-wait-wakeup-hazard"

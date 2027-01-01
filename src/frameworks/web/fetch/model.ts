@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { Site } from "../nav/model"
 import type { Native, Value } from "../nav/values"
 
@@ -46,5 +46,5 @@ export const ints = (values: Iterable<number>): string => seq([...values])
 export const units = (text: string): string => ints(Array.from({ length: text.length }, (_, i) => text.charCodeAt(i)))
 export const textCode = (text: string): string => ints(Array.from(text, (c) => c.codePointAt(0)!))
 export type Member = { readonly value: Value } | undefined
-export type NativeAction = (args: readonly Value[], site: Node) => Value
+export type NativeAction = (args: readonly Value[], site: Node) => Promise<Value>
 export type NativeMethod = (receiver: Value, name: string, action: NativeAction) => Native

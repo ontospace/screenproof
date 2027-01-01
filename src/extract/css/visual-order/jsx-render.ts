@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { Node } from "../../../lang/ts"
 import { collectTerms, evaluate, type Scalar, type Term } from "../../../verify/hydration/terms"
 import type { SourceExecution } from "../../../verify/jsx-audit/execution"
 import { bounded, type Element, type Path, type State, type Value } from "../../../verify/jsx-audit/model"
@@ -20,22 +21,24 @@ export class JsxLayoutGap extends Error {
 
 /** Expand the value returned by the render entry, including nested component
  * calls and fragments. Discarded JSX allocations are never mounted. */
-export const expandRender = (execution: SourceExecution, state: State, value: Value, at: Node, depth = 0): readonly Path<readonly Rendered[]>[] => {
+export const expandRender = async (execution: SourceExecution, state: State, value: Value, at: Node, depth = 0): Promise<readonly Path<readonly Rendered[]>[]> => {
   const gap = (at: Node, reason: string): Path<readonly Rendered[]>[] => [{ state, value: [{ kind: "gap", at, reason }] }]
   if (depth > 32) return gap(at, "JSX rendering exceeded 32 nested calls or child arrays.")
-  const sequence = (children: readonly Value[]): Path<readonly Rendered[]>[] => {
+  const sequence = async (children: readonly Value[]): Promise<Path<readonly Rendered[]>[]> => {
     let paths: Path<readonly Rendered[]>[] = [{ state, value: [] }]
     for (const child of children) {
       paths = bounded(
         execution.model,
         at,
-        paths.flatMap((prior) => expandRender(execution, prior.state, child, at, depth + 1).map((next) => ({ state: next.state, value: [...prior.value, ...next.value] })))
+        await flatMapAsync(paths, async (prior) =>
+          (await expandRender(execution, prior.state, child, at, depth + 1)).map((next) => ({ state: next.state, value: [...prior.value, ...next.value] }))
+        )
       )
     }
     return paths
   }
   const array = readArray(state, value)
-  if (array !== undefined) return sequence(array)
+  if (array !== undefined) return await sequence(array)
   switch (value.kind) {
     case "null":
     case "undefined":
@@ -45,7 +48,7 @@ export const expandRender = (execution: SourceExecution, state: State, value: Va
       return [{ state, value: value.term.sort === "Bool" ? [] : [{ kind: "text", value: value.term, at }] }]
     case "element": {
       const { target, props, node, children } = value
-      if (target.kind === "builtin" && target.name === "fragment") return sequence(children)
+      if (target.kind === "builtin" && target.name === "fragment") return await sequence(children)
       if (target.kind === "function") {
         const fields = new Map(props.fields)
         fields.delete("key")
@@ -53,11 +56,14 @@ export const expandRender = (execution: SourceExecution, state: State, value: Va
         return bounded(
           execution.model,
           node,
-          execution.invoke(args.state, target, [args.value], node).flatMap((result) => expandRender(execution, result.state, result.value, node, depth + 1))
+          await flatMapAsync(
+            await execution.invoke(args.state, target, [args.value], node),
+            async (result) => await expandRender(execution, result.state, result.value, node, depth + 1)
+          )
         )
       }
       if (target.kind !== "scalar" || target.term.sort !== "String") return gap(node, "The mounted component has an unresolved host tag or runtime implementation.")
-      return sequence(children).map((next) => ({ state: next.state, value: [{ kind: "element", element: value, children: next.value }] }))
+      return (await sequence(children)).map((next) => ({ state: next.state, value: [{ kind: "element", element: value, children: next.value }] }))
     }
     case "throw":
     case "opaque":

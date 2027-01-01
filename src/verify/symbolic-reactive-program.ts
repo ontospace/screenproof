@@ -84,7 +84,7 @@ export interface ReactiveCell {
 }
 
 export interface ReactiveCallback {
-  readonly node: import("typescript").CallExpression
+  readonly node: import("../lang/ts").CallExpression
   readonly fn: ReactiveFunction
   readonly kind: "watch" | "effect" | "derived"
   readonly nodeName: string
@@ -105,8 +105,8 @@ export interface ReactiveProgram {
   readonly outsideWrites: ReadonlySet<string>
   readonly shared: ReadonlyMap<string, Term>
   readonly external: ReadonlyMap<string, "boolean" | "number" | "string" | "unknown">
-  readId(expr: TsExpression): string | undefined
-  writeId(expr: TsExpression): string | undefined
+  readId(expr: TsExpression): Promise<string | undefined>
+  writeId(expr: TsExpression): Promise<string | undefined>
   lower: ReturnType<typeof import("./symbolic-reactive-lower").makeReactiveLowerer>
 }
 

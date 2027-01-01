@@ -1,16 +1,17 @@
-import type { Expression } from "typescript"
+import { mapAsync } from "../../lang/ts/async"
+import type { Expression } from "../../lang/ts"
 import { arrayElements, opPosition, type ExtractCtx, type ExtractRecurse } from "./extract-helpers"
 import type { EffectLayer, EffectStep } from "./ir"
 
-export const lowerLayer = (ctx: ExtractCtx, expression: Expression | undefined, recurse: ExtractRecurse): EffectLayer | undefined => {
+export const lowerLayer = async (ctx: ExtractCtx, expression: Expression | undefined, recurse: ExtractRecurse): Promise<EffectLayer | undefined> => {
   if (expression === undefined) return undefined
   const { ts } = ctx.bindings.program
-  const expr = ctx.bindings.constValue(expression)
+  const expr = await ctx.bindings.constValue(expression)
   if (ctx.resolving.has(expr)) return undefined
   if (!ts.isCallExpression(expr)) {
-    const elements = arrayElements(ctx, expr)
+    const elements = await arrayElements(ctx, expr)
     if (elements === undefined) return undefined
-    const layerList = elements.map((part) => lowerLayer({ ...ctx, resolving: new Set([...ctx.resolving, expr]) }, part, recurse))
+    const layerList = await mapAsync(elements, async (part) => await lowerLayer({ ...ctx, resolving: new Set([...ctx.resolving, expr]) }, part, recurse))
     if (layerList.some((l) => l === undefined)) return undefined
     const layers = layerList as EffectLayer[]
     return {
@@ -19,18 +20,18 @@ export const lowerLayer = (ctx: ExtractCtx, expression: Expression | undefined, 
     }
   }
   const next = { ...ctx, resolving: new Set([...ctx.resolving, expr]) }
-  const p = ctx.bindings.path(expr.expression)
+  const p = await ctx.bindings.path(expr.expression)
   const [first, second] = expr.arguments
   const pos = opPosition(expr, p ?? "Layer operation")
   if (p === "Context.empty") return { provides: [], steps: [] }
   if (p === "Context.make") {
-    const tag = ctx.bindings.tag(first)
+    const tag = await ctx.bindings.tag(first)
     return tag === undefined ? undefined : { provides: [tag], steps: [] }
   }
   if (p === "Context.add" || p === "Context.merge") {
-    const left = lowerLayer(next, first, recurse)
-    const tag = p === "Context.add" ? ctx.bindings.tag(second) : undefined
-    const right = tag !== undefined ? { provides: [tag], steps: [] } : p === "Context.merge" ? lowerLayer(next, second, recurse) : undefined
+    const left = await lowerLayer(next, first, recurse)
+    const tag = p === "Context.add" ? await ctx.bindings.tag(second) : undefined
+    const right = tag !== undefined ? { provides: [tag], steps: [] } : p === "Context.merge" ? await lowerLayer(next, second, recurse) : undefined
     return left === undefined || right === undefined
       ? undefined
       : {
@@ -40,47 +41,47 @@ export const lowerLayer = (ctx: ExtractCtx, expression: Expression | undefined, 
   }
   if (p === "Layer.succeed" || p === "Layer.sync" || p === "Layer.effect" || p === "Layer.scoped" || p === "Layer.effectContext" || p === "Layer.fromEffect") {
     if (first === undefined) return undefined
-    let tag = ctx.bindings.tag(first)
+    let tag = await ctx.bindings.tag(first)
     let implementation = second
     if (tag === undefined && p === "Layer.effectContext") return undefined
     if (tag === undefined && ts.isCallExpression(expr.expression)) {
-      tag = ctx.bindings.tag(expr.expression.arguments[0])
+      tag = await ctx.bindings.tag(expr.expression.arguments[0])
       implementation = first
     }
     if (tag === undefined || implementation === undefined) return undefined
-    if (p === "Layer.effect" || p === "Layer.scoped" || p === "Layer.fromEffect") return { provides: [tag], steps: recurse.effect(next, implementation) }
-    if (p === "Layer.sync") return { provides: [tag], steps: recurse.callback(next, implementation, "sync") }
+    if (p === "Layer.effect" || p === "Layer.scoped" || p === "Layer.fromEffect") return { provides: [tag], steps: await recurse.effect(next, implementation) }
+    if (p === "Layer.sync") return { provides: [tag], steps: await recurse.callback(next, implementation, "sync") }
     return { provides: [tag], steps: [] }
   }
   if (ts.isCallExpression(expr.expression)) {
-    const cp = ctx.bindings.path(expr.expression.expression)
+    const cp = await ctx.bindings.path(expr.expression.expression)
     if (cp === "Layer.succeed" || cp === "Layer.sync" || cp === "Layer.effect" || cp === "Layer.scoped") {
-      const tag = ctx.bindings.tag(expr.expression.arguments[0])
+      const tag = await ctx.bindings.tag(expr.expression.arguments[0])
       if (tag === undefined || first === undefined) return undefined
-      const steps = cp === "Layer.succeed" ? [] : cp === "Layer.sync" ? recurse.callback(next, first, "sync") : recurse.effect(next, first)
+      const steps = cp === "Layer.succeed" ? [] : cp === "Layer.sync" ? await recurse.callback(next, first, "sync") : await recurse.effect(next, first)
       return { provides: [tag], steps }
     }
   }
   if (p === "Layer.merge" || p === "Layer.mergeAll") {
-    const layers = expr.arguments.map((arg) => lowerLayer(next, arg, recurse))
+    const layers = await mapAsync(expr.arguments, async (arg) => await lowerLayer(next, arg, recurse))
     if (layers.some((item) => item === undefined)) return undefined
     const known = layers as EffectLayer[]
     return { provides: [...new Set(known.flatMap((l) => l.provides))], steps: [{ kind: "all", branches: known.map((l) => l.steps), concurrency: "unbounded", ...pos }] }
   }
   if (p === "Layer.provide" || p === "Layer.provideMerge") {
-    const main = lowerLayer(next, first, recurse)
-    const dependency = lowerLayer(next, second, recurse)
+    const main = await lowerLayer(next, first, recurse)
+    const dependency = await lowerLayer(next, second, recurse)
     if (main === undefined || dependency === undefined) return undefined
     return combineLayers(main, dependency, p === "Layer.provideMerge", pos)
   }
   if (ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === "pipe") {
-    let main = lowerLayer(next, expr.expression.expression, recurse)
+    let main = await lowerLayer(next, expr.expression.expression, recurse)
     for (const option of expr.arguments) {
       if (main === undefined) return undefined
-      const op = ctx.bindings.constValue(option)
+      const op = await ctx.bindings.constValue(option)
       if (!ts.isCallExpression(op)) return undefined
-      const method = ctx.bindings.path(op.expression)
-      const dependency = lowerLayer(next, op.arguments[0], recurse)
+      const method = await ctx.bindings.path(op.expression)
+      const dependency = await lowerLayer(next, op.arguments[0], recurse)
       if (dependency === undefined) return undefined
       if (method === "Layer.provide" || method === "Layer.provideMerge") main = combineLayers(main, dependency, method === "Layer.provideMerge", pos)
       else if (method === "Layer.merge") {

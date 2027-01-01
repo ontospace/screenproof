@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration, JsxOpeningLikeElement, Node, Symbol } from "typescript"
+import type { Expression, FunctionLikeDeclaration, JsxOpeningLikeElement, Node, Symbol } from "../../lang/ts"
 import { FOCUS_BODY } from "../../check/focus/lifecycle"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 
@@ -49,7 +49,7 @@ export interface NativeFunction {
   readonly signature?: string
   readonly requiresReceiver?: boolean
   readonly captures?: readonly Value[]
-  readonly invoke: (args: readonly Value[], at: Node, runtime: Runtime) => Value
+  readonly invoke: (args: readonly Value[], at: Node, runtime: Runtime) => Promise<Value>
 }
 export interface FocusEvent {
   readonly kind: "event"
@@ -201,7 +201,7 @@ export interface View {
   readonly bindings: Map<string, string>
   readonly refCallbacks: Map<string, { readonly value: Value; readonly at: Node }>
   readonly effects: Map<string, Effect>
-  readonly portals: (() => void)[]
+  readonly portals: (() => Promise<unknown>)[]
   readonly finalize: (() => void)[]
   readonly opaque: { readonly at: Node; readonly reason: string; readonly overlay?: string }[]
 }
@@ -261,17 +261,17 @@ export interface Runtime {
   readonly budget: { tick: () => void }
   readonly globals: Map<Symbol, Value>
   readonly initializing: Set<Symbol>
-  readonly evaluate: (expr: Expression, env: Environment) => Value
-  readonly call: (value: Value, args: readonly Value[], at: Node, instance?: string, method?: boolean) => Value
-  readonly member: (receiver: Value, key: string, at: Node) => Value
-  readonly moduleBinding: (node: Node, env: Environment) => Value
-  readonly queueState: (id: string, update: Value, at: Node) => void
-  readonly queueMicrotask: (callback: Value, at: Node) => void
-  readonly focus: (id: string) => void
-  readonly blur: (id: string, at: Node) => void
-  readonly open: (id: string, mode: DialogState["mode"], at: Node) => void
-  readonly close: (id: string, request: boolean, at: Node) => void
-  readonly listen: (listener: Listener, add: boolean, at: Node) => void
+  readonly evaluate: (expr: Expression, env: Environment) => Promise<Value>
+  readonly call: (value: Value, args: readonly Value[], at: Node, instance?: string, method?: boolean) => Promise<Value>
+  readonly member: (receiver: Value, key: string, at: Node) => Promise<Value>
+  readonly moduleBinding: (node: Node, env: Environment) => Promise<Value>
+  readonly queueState: (id: string, update: Value, at: Node) => Promise<unknown>
+  readonly queueMicrotask: (callback: Value, at: Node) => Promise<unknown>
+  readonly focus: (id: string) => Promise<unknown>
+  readonly blur: (id: string, at: Node) => Promise<unknown>
+  readonly open: (id: string, mode: DialogState["mode"], at: Node) => Promise<unknown>
+  readonly close: (id: string, request: boolean, at: Node) => Promise<unknown>
+  readonly listen: (listener: Listener, add: boolean, at: Node) => Promise<unknown>
 }
 
 export const eventFor = (target: string, key?: string, shiftKey?: boolean): FocusEvent => ({

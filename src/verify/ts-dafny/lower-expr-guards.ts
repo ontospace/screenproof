@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { payloadEquality } from "./lower-js-value"
 // Expression-level soundness guards for loose equality and cross-family `as` casts, and contract rewriting.
 import { observeOption } from "./source-evaluation"
@@ -44,11 +45,17 @@ const castFamily = (type: IrType, ctx: ExprLowerCtx): string | undefined => {
 }
 
 /** Check whether an `as` cast crosses incompatible type families (e.g. `string as number`, `x as unknown as number`). */
-export const checkCrossFamilyAsCast = (ts: TsModule, expr: import("typescript").AsExpression, loweredInner: IrExpr, ctx: ExprLowerCtx, env: TypeEnv | undefined): void => {
+export const checkCrossFamilyAsCast = async (
+  ts: TsModule,
+  expr: import("../../lang/ts").AsExpression,
+  loweredInner: IrExpr,
+  ctx: ExprLowerCtx,
+  env: TypeEnv | undefined
+): Promise<void> => {
   const dstNode = expr.type
   if (ts.isTypeReferenceNode(dstNode) && ts.isIdentifier(dstNode.typeName) && dstNode.typeName.text === "const") return
   if (dstNode.kind === ts.SyntaxKind.UnknownKeyword || dstNode.kind === ts.SyntaxKind.AnyKeyword) return
-  const dstIr = lowerTypeNode(
+  const dstIr = await lowerTypeNode(
     ts,
     dstNode,
     env ?? { decls: new Map(), opaqueTypes: new Set(), typeHints: new Map(), realVars: new Set(), stringLiteralUnions: new Set(), enums: new Map() },
@@ -134,64 +141,65 @@ export const lowerNullishEquality = (left: IrExpr, right: IrExpr, op: IrBinOp, s
   return op === "==" ? isAbsent : negate(isAbsent)
 }
 
-export const lowerNullishCoalesce = (left: IrExpr, fallback: () => IrExpr, ctx: ExprLowerCtx): IrExpr => {
-  if (left.kind === "null") return fallback()
+export const lowerNullishCoalesce = async (left: IrExpr, fallback: () => IrExpr | Promise<IrExpr>, ctx: ExprLowerCtx): Promise<IrExpr> => {
+  if (left.kind === "null") return await fallback()
   const type = resolveTypeAlias(inferExprType(left, ctx), ctx.typeDecls)
   const operand = observeOption(left, type, ctx)
-  const merge = (value: IrExpr): IrExpr => ({
+  const merge = async (value: IrExpr): Promise<IrExpr> => ({
     kind: "ternary",
     cond: { kind: "isVariant", target: value, ctorName: "Some" },
     thenExpr: { kind: "field", target: value, field: "value", unwrapOption: true },
-    elseExpr: fallback(),
+    elseExpr: await fallback(),
   })
-  if (operand.kind === "var") return merge(operand)
+  if (operand.kind === "var") return await merge(operand)
   const name = ctx.freshTemp?.("spNc") ?? "spNc_1"
-  return { kind: "let", name, value: operand, body: merge({ kind: "var", name }) }
+  return { kind: "let", name, value: operand, body: await merge({ kind: "var", name }) }
 }
 
-export const lowerConditionalValue = (
-  node: import("typescript").ConditionalExpression,
+export const lowerConditionalValue = async (
+  node: import("../../lang/ts").ConditionalExpression,
   ctx: ExprLowerCtx,
-  lower: (e: import("typescript").Expression, ctx: ExprLowerCtx) => IrExpr
-): IrExpr => {
-  const cond = lowerJsCondition(lower(node.condition, ctx), ctx)
+  lower: (e: import("../../lang/ts").Expression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr> => {
+  const cond = await lowerJsCondition(await lower(node.condition, ctx), ctx)
   const withGuard = (guard: IrExpr): ExprLowerCtx => {
     const paths = extractNotNullGuardPaths(guard)
     return paths.length ? { ...ctx, narrowedOptions: new Set([...(ctx.narrowedOptions ?? []), ...paths]) } : ctx
   }
   const otherwise = cond.kind === "unop" && cond.op === "!" ? withGuard(cond.expr) : ctx
-  return { kind: "ternary", cond, thenExpr: lower(node.whenTrue, withGuard(cond)), elseExpr: lower(node.whenFalse, otherwise) }
+  return { kind: "ternary", cond, thenExpr: await lower(node.whenTrue, withGuard(cond)), elseExpr: await lower(node.whenFalse, otherwise) }
 }
 
 /** Rewrite operators and field/discriminant checks inside a contract expression. */
-export const rewriteContractExpr = (e: IrExpr, ctx: ExprLowerCtx): IrExpr => {
+export const rewriteContractExpr = async (e: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr> => {
   switch (e.kind) {
     case "field": {
-      const target = rewriteContractExpr(e.target, ctx)
-      return e.access ? projectAccess(target, e.field, e.access === "optional", ctx) : { ...e, target }
+      const target = await rewriteContractExpr(e.target, ctx)
+      return e.access ? await projectAccess(target, e.field, e.access === "optional", ctx) : { ...e, target }
     }
     case "binop": {
-      const left = rewriteContractExpr(e.left, ctx)
-      const right = rewriteContractExpr(e.right, ctx)
+      const left = await rewriteContractExpr(e.left, ctx)
+      const right = await rewriteContractExpr(e.right, ctx)
       const disc = resolveDiscriminatedCheck(left, right, e.op, ctx)
       return lowerUtf16Binary(left, right, e.op, e.strict === true, ctx) ?? lowerNullishEquality(left, right, e.op, e.strict === true, ctx) ?? disc ?? { ...e, left, right }
     }
     case "unop": {
-      const expr = rewriteContractExpr(e.expr, ctx)
+      const expr = await rewriteContractExpr(e.expr, ctx)
       return { ...e, expr: e.op === "!" ? lowerUtf16Condition(expr, ctx) : expr }
     }
     case "ternary":
       return {
         ...e,
-        cond: lowerUtf16Condition(rewriteContractExpr(e.cond, ctx), ctx),
-        thenExpr: rewriteContractExpr(e.thenExpr, ctx),
-        elseExpr: rewriteContractExpr(e.elseExpr, ctx),
+        cond: lowerUtf16Condition(await rewriteContractExpr(e.cond, ctx), ctx),
+        thenExpr: await rewriteContractExpr(e.thenExpr, ctx),
+        elseExpr: await rewriteContractExpr(e.elseExpr, ctx),
       }
     case "call": {
-      if (e.name === "JsNullishCoalesce" && e.args.length === 2) return lowerNullishCoalesce(rewriteContractExpr(e.args[0]!, ctx), () => rewriteContractExpr(e.args[1]!, ctx), ctx)
-      const args = e.args.map((a) => rewriteContractExpr(a, ctx))
+      if (e.name === "JsNullishCoalesce" && e.args.length === 2)
+        return await lowerNullishCoalesce(await rewriteContractExpr(e.args[0]!, ctx), async () => await rewriteContractExpr(e.args[1]!, ctx), ctx)
+      const args = await mapAsync(e.args, async (a) => await rewriteContractExpr(a, ctx))
       if (e.parameterTypes !== undefined)
-        return lowerBoundCall(
+        return (await lowerBoundCall(
           {
             kind: "function",
             name: e.name,
@@ -202,33 +210,33 @@ export const rewriteContractExpr = (e: IrExpr, ctx: ExprLowerCtx): IrExpr => {
           args,
           ctx,
           e.typeArguments
-        )!
+        ))!
       return (
-        lowerDeferredUtf16(
+        (await lowerDeferredUtf16(
           e.name,
           args,
           ctx,
-          (target, method, parameters) => lowerMethodCall(target, method, parameters, ctx.usePrelude, ctx.varTypes, ctx),
-          (method, parameters) => lowerNumberStaticCall(method, parameters, ctx)
-        ) ?? { ...e, args }
+          async (target, method, parameters) => await lowerMethodCall(target, method, parameters, ctx.usePrelude, ctx.varTypes, ctx),
+          async (method, parameters) => await lowerNumberStaticCall(method, parameters, ctx)
+        )) ?? { ...e, args }
       )
     }
     case "index": {
-      const target = rewriteContractExpr(e.target, ctx)
-      const index = rewriteContractExpr(e.index, ctx)
-      return e.access ? projectAccess(target, index, e.access === "optional", ctx) : { ...e, target, index }
+      const target = await rewriteContractExpr(e.target, ctx)
+      const index = await rewriteContractExpr(e.index, ctx)
+      return e.access ? await projectAccess(target, index, e.access === "optional", ctx) : { ...e, target, index }
     }
     case "len":
-      return { ...e, target: rewriteContractExpr(e.target, ctx) }
+      return { ...e, target: await rewriteContractExpr(e.target, ctx) }
     case "old":
-      return { ...e, expr: rewriteContractExpr(e.expr, ctx) }
+      return { ...e, expr: await rewriteContractExpr(e.expr, ctx) }
     case "set":
     case "seq":
-      return { ...e, elems: e.elems.map((item) => rewriteContractExpr(item, ctx)) }
+      return { ...e, elems: await mapAsync(e.elems, async (item) => await rewriteContractExpr(item, ctx)) }
     case "quant": {
       const irVarTypes = new Map(ctx.irVarTypes)
       for (const v of e.vars) irVarTypes.set(v.name, v.type ?? { kind: "unknown" })
-      return { ...e, body: rewriteContractExpr(e.body, { ...ctx, irVarTypes }) }
+      return { ...e, body: await rewriteContractExpr(e.body, { ...ctx, irVarTypes }) }
     }
     default:
       return e

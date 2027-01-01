@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { fingerprint } from "./fingerprint"
 import { rankNextTick } from "./loop-ranking"
 import { TICK, RuntimeThrow, constructor, isRef, keyOf, seq, type Code, type Phase, type Ref, type Task, type Turn, type Value } from "./model"
@@ -44,10 +44,10 @@ export const asPromise = (r: Runtime, value: Value): Ref => {
 
 /** Advance an independent async continuation until completion or the next await.
  * The lexical generator is never cloned; schedule alternatives replay from entry. */
-const advance = (vm: Interpreter, code: Code<Value>, promise: Ref | undefined, into?: { readonly rejected: boolean; readonly value: Value }): Value => {
+const advance = async (vm: Interpreter, code: Code<Value>, promise: Ref | undefined, into?: { readonly rejected: boolean; readonly value: Value }): Promise<Value> => {
   const r = vm.runtime
   try {
-    const result = into?.rejected ? code.throw(new RuntimeThrow(into.value)) : code.next(into?.value)
+    const result = into?.rejected ? await code.throw(new RuntimeThrow(into.value)) : await code.next(into?.value)
     if (result.done) {
       if (promise !== undefined) settle(r, promise, "resolved", result.value)
       return result.value
@@ -58,7 +58,7 @@ const advance = (vm: Interpreter, code: Code<Value>, promise: Ref | undefined, i
     const stores = r.stores
     const intended = r.intended
     const request = r.request
-    const resume = r.internal("await continuation", [awaited, promise], (args) => advance(vm, code, promise, { rejected: args[0] === true, value: args[1] }))
+    const resume = r.internal("await continuation", [awaited, promise], async (args) => await advance(vm, code, promise, { rejected: args[0] === true, value: args[1] }))
     const enqueue = (after: typeof state): void => {
       const previous = r.request
       r.request = request
@@ -76,13 +76,13 @@ const advance = (vm: Interpreter, code: Code<Value>, promise: Ref | undefined, i
   }
 }
 
-export const startAsync = (vm: Interpreter, code: Code<Value>): Ref => {
+export const startAsync = async (vm: Interpreter, code: Code<Value>): Promise<Ref> => {
   const promise = newPromise(vm.runtime)
-  advance(vm, code, promise)
+  await advance(vm, code, promise)
   return promise
 }
 
-export const runCode = (vm: Interpreter, code: Code<Value>): Value => advance(vm, code, undefined)
+export const runCode = async (vm: Interpreter, code: Code<Value>): Promise<Value> => await advance(vm, code, undefined)
 
 export interface QueueResult {
   readonly idle: boolean
@@ -160,7 +160,7 @@ const finishTicks = (r: Runtime, episode: TickEpisode, endpoint: Turn, cycleStar
     )
 }
 
-export const drain = (vm: Interpreter, anchor: Node, esm: boolean, moduleInitialization?: Ref): QueueResult => {
+export const drain = async (vm: Interpreter, anchor: Node, esm: boolean, moduleInitialization?: Ref): Promise<QueueResult> => {
   const r = vm.runtime
   let microtasks = esm
   let batch: PhaseBatch | undefined
@@ -207,7 +207,7 @@ export const drain = (vm: Interpreter, anchor: Node, esm: boolean, moduleInitial
         }
       }
       const task = phase === "NextTick" ? selectTask(r, phase, batch) : undefined
-      if (task !== undefined && episode !== undefined && rankNextTick(r, task, [...episode.origins.values()])) {
+      if (task !== undefined && episode !== undefined && (await rankNextTick(r, task, [...episode.origins.values()]))) {
         for (const rule of r.enabled) if (rule !== TICK) r.issueRule(rule, anchor, "The next-tick ranking does not run the remaining host effects.")
       } else r.issue(anchor, "The Node queue did not drain within the task bound and no exact next-tick state recurred.")
       return { idle: false, complete: false }
@@ -250,7 +250,7 @@ export const drain = (vm: Interpreter, anchor: Node, esm: boolean, moduleInitial
     r.thisPhase = phase
     r.record(task.site, "run", { phase, task: task.id, request: task.request })
     try {
-      runCode(vm, vm.invoke(task.callback, task.args, undefined, task.site))
+      await runCode(vm, vm.invoke(task.callback, task.args, undefined, task.site))
     } catch (error) {
       if (!(error instanceof RuntimeThrow)) throw error
       const value = error.value

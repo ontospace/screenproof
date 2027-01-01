@@ -34,7 +34,7 @@ const runLocales = async (opts: AnalysisInput): Promise<AnalysisReport> => {
   })
   const model =
     ts && !opts.signal?.aborted
-      ? lowerI18nProgram({
+      ? await lowerI18nProgram({
           files: [...codeFiles, ...declarationFiles],
           ts,
           ...(opts.maxStates === undefined ? {} : { maxStates: opts.maxStates }),

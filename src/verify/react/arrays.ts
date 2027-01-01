@@ -1,8 +1,5 @@
-import { observe } from "./model"
-import type { TsNode } from "../ast-utils"
-import { arrayValue, knownArray, writeMember, typedInput, heapKey } from "./bindings"
-import { invoke } from "./calls"
 import {
+  observe,
   atom,
   chain,
   done,
@@ -20,11 +17,22 @@ import {
   type Runtime,
   type Value,
 } from "./model"
+import type { TsNode } from "../ast-utils"
+import { arrayValue, knownArray, writeMember, typedInput, heapKey } from "./bindings"
+import { invoke } from "./calls"
 import { calc, choose, concrete, knownSame, valueKey } from "./values"
 
 const ARRAY_METHODS = new Set(["map", "flatMap", "filter", "forEach", "push", "pop", "reverse", "sort", "slice", "concat", "at", "includes", "join", "some", "every", "find"])
 
-export const executeArrayCall = (rt: Runtime, s: RunState, f: Frame, n: TsNode, name: string, raw: Value, args: readonly Value[]): readonly Outcome<Value>[] | undefined => {
+export const executeArrayCall = async (
+  rt: Runtime,
+  s: RunState,
+  f: Frame,
+  n: TsNode,
+  name: string,
+  raw: Value,
+  args: readonly Value[]
+): Promise<readonly Outcome<Value>[] | undefined> => {
   if (!ARRAY_METHODS.has(name)) return undefined
   const array = knownArray(s, raw)
   const receiver = concrete(raw)
@@ -40,13 +48,13 @@ export const executeArrayCall = (rt: Runtime, s: RunState, f: Frame, n: TsNode, 
     const id = valueKey(receiver)
     const domain = receiver.kind === "atom" && receiver.origin === "opaque" ? "opaque" : "element"
     const param = cb.kind === "function" ? cb.node.parameters[0] : undefined
-    const item = param ? typedInput(rt, param.name, id + "::element", "list element", domain) : atom(id + "::element", "list element", domain)
+    const item = param ? await typedInput(rt, param.name, id + "::element", "list element", domain) : atom(id + "::element", "list element", domain)
     const index = atom(`${id}::index`, "array position", "index", "number")
     // All consumers of length see this same value, including guards that
     // occur before the mapper. No two distinct positions fit a singleton.
     const { ts, checker } = rt.program
-    const type = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) ? checker.getTypeAtLocation(n.expression.expression) : undefined
-    const tuple = type && checker.isTupleType(type) ? (type as import("typescript").TupleTypeReference).target : undefined
+    const type = ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) ? await checker.getTypeAtLocation(n.expression.expression) : undefined
+    const tuple = type?.tuple
     const fixed = tuple && !tuple.hasRestElement && tuple.minLength === tuple.fixedLength ? tuple.fixedLength : undefined
     const address = heapKey(receiver.id, "length")
     const length = s.heap.get(address) ?? (fixed === undefined ? atom(receiver.id + ".length", "array length", domain === "opaque" ? "opaque" : "input", "number") : literal(fixed))
@@ -59,7 +67,7 @@ export const executeArrayCall = (rt: Runtime, s: RunState, f: Frame, n: TsNode, 
     assume(s, calc(">=", length, literal(tuple?.minLength ?? 0)))
     assume(s, calc("<=", length, literal(tuple && !tuple.hasRestElement ? tuple.fixedLength : 0xffff_ffff)))
     assume(s, calc("!", calc("same", length, literal(-0))))
-    return chain(choose(s, calc(">", length, literal(0))), (state, present) => {
+    return await chain(choose(s, calc(">", length, literal(0))), async (state, present) => {
       if (!present)
         return done(
           state,
@@ -73,7 +81,7 @@ export const executeArrayCall = (rt: Runtime, s: RunState, f: Frame, n: TsNode, 
         )
       assume(state, calc("<", index, length))
       const before = [state.hooks.length, state.updates.length, state.resources.size, state.deferred.length]
-      return chain(invoke(rt, state, f, n, cb, [item, index, receiver]), (out, value): readonly Outcome<Value>[] => {
+      return await chain(await invoke(rt, state, f, n, cb, [item, index, receiver]), async (out, value): Promise<readonly Outcome<Value>[]> => {
         if (out.hooks.length !== before[0]) gap(out, n, "unbounded callback hook count", "react/hook-order")
         if (out.updates.length !== before[1]) {
           gap(out, n, "updates in an unbounded array traversal", "react/lost-updates")
@@ -93,30 +101,32 @@ export const executeArrayCall = (rt: Runtime, s: RunState, f: Frame, n: TsNode, 
   }
   if (name === "map" || name === "flatMap" || name === "forEach" || name === "filter" || name === "find" || name === "some" || name === "every") {
     if (name === "some" || name === "every" || name === "find") {
-      const step = (a: RunState, i: number): readonly Outcome<Value>[] => {
+      const step = async (a: RunState, i: number): Promise<readonly Outcome<Value>[]> => {
         const item = array[i]
         if (item === undefined) return done(a, name === "some" ? literal(false) : name === "every" ? literal(true) : UNDEFINED)
-        return chain(invoke(rt, a, f, n, cb, [item, literal(i), receiver]), (b, pred) =>
-          chain(choose(b, pred), (c, use) => {
-            if (use && name === "some") return done(c, literal(true))
-            if (!use && name === "every") return done(c, literal(false))
-            if (use && name === "find") return done(c, item)
-            return step(c, i + 1)
-          })
+        return await chain(
+          await invoke(rt, a, f, n, cb, [item, literal(i), receiver]),
+          async (b, pred) =>
+            await chain(choose(b, pred), async (c, use) => {
+              if (use && name === "some") return done(c, literal(true))
+              if (!use && name === "every") return done(c, literal(false))
+              if (use && name === "find") return done(c, item)
+              return await step(c, i + 1)
+            })
         )
       }
-      return step(s, 0)
+      return await step(s, 0)
     }
-    return chain(
-      sequence(s, array, (a, item, i): readonly Outcome<ListTrial>[] => {
+    return await chain(
+      await sequence(s, array, async (a, item, i): Promise<readonly Outcome<ListTrial>[]> => {
         const index = literal(i)
-        return chain(invoke(rt, a, f, n, cb, [item, index, receiver]), (b, value) =>
+        return await chain(await invoke(rt, a, f, n, cb, [item, index, receiver]), async (b, value) =>
           name === "filter"
-            ? chain(choose(b, value), (c, include) => done(c, { item, index, output: include ? item : UNDEFINED, choices: [...c.choices.values()] }))
+            ? await chain(choose(b, value), async (c, include) => done(c, { item, index, output: include ? item : UNDEFINED, choices: [...c.choices.values()] }))
             : done(b, { item, index, output: value, choices: [...b.choices.values()] })
         )
       }),
-      (a, trials) => {
+      async (a, trials) => {
         if (name === "map" || name === "flatMap") {
           const flat = name === "map" ? trials : trials.flatMap((trial) => (knownArray(a, trial.output) ?? [trial.output]).map((output) => ({ ...trial, output })))
           return done(a, { kind: "list", id: fresh(a, "list"), site: loc(n), trials: flat, materialized: flat.map((x) => x.output) })

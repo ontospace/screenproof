@@ -58,7 +58,7 @@ const symbolic = async (ctx: SourceBatch, row: SymbolicObservation): Promise<Dec
   if (model === undefined || !row.reach.eval(model) || row.condition.eval(model))
     return undecided("The binary64 countermodel could not be replayed against the lowered path and property.")
   const inputs = replayInputs(formula, model)
-  const witness = inputs === undefined ? undefined : row.replay(model)
+  const witness = inputs === undefined ? undefined : await row.replay(model)
   if (witness === undefined) return undecided("The binary64 countermodel did not reproduce a violation in the runtime projection.")
   return { status: "violated", level: "smt-proved", evidence: { ...evidence, inputs, witness }, receipt: proof.receipt }
 }
@@ -73,7 +73,7 @@ export const decide = async (ctx: SourceBatch, row: Result): Promise<Decision> =
   if (path !== "reachable") return undecided(path)
   if (row.kind === "symbolic") return symbolic(ctx, row)
   if (row.kind === "bounded") {
-    const witness = row.status === "violated" ? row.replay() : undefined
+    const witness = row.status === "violated" ? await row.replay() : undefined
     if (row.status === "violated" && witness === undefined) return undecided("The regular-pattern automaton finding did not replay.")
     const evidence = { ...row.evidence, engine: "model-checker", ...(witness === undefined ? {} : { witness }) }
     const queryDigest = computeDigest(JSON.stringify([row.rule, row.site, row.property, evidence]))
@@ -95,7 +95,7 @@ export const decide = async (ctx: SourceBatch, row: Result): Promise<Decision> =
     ...(opts.bayleafBackend === undefined ? {} : { backend: opts.bayleafBackend }),
   })
   if (result.status === "inconclusive") return undecided(result.reason)
-  const witness = result.status === "violated" ? row.replay() : undefined
+  const witness = result.status === "violated" ? await row.replay() : undefined
   if (result.status === "violated" && witness === undefined) return undecided("The kernel complement was proved, but a source-level replay of the counterexample was unavailable.")
   const evidence = { ...row.evidence, engine: "bayleaf", constraint: row.proposition, path: row.reach.smt, ...(witness === undefined ? {} : { witness }) }
   return { status: result.status, level: "smt-proved", evidence, receipt: result.receipt }

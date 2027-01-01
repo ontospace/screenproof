@@ -1,4 +1,5 @@
-import type { BindingName, Block, FunctionLikeDeclaration, Node, Statement, VariableDeclarationList } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { BindingName, Block, FunctionLikeDeclaration, Node, Statement, VariableDeclarationList } from "../../../lang/ts"
 import type { TsModule } from "../../../verify/ast-utils"
 import { emit } from "./emitter"
 import { Environment, RuntimeThrow, Uninitialized, isRef, isText, textOf, normal, type Code, type Flow, type Value } from "./model"
@@ -7,7 +8,7 @@ import { destroyStream } from "./streams"
 import type { Vm } from "./vm"
 
 const names = (vm: Vm, node: BindingName): readonly BindingName[] =>
-  vm.runtime.ts.isIdentifier(node) ? [node] : node.elements.flatMap((element) => (vm.runtime.ts.isBindingElement(element) ? names(vm, element.name) : []))
+  vm.runtime.ts.isIdentifier(node) ? [node] : node.elements.flatMap((element) => (vm.runtime.ts.isBindingElement(element) ? names(vm, element.name!) : []))
 
 export const strictDirective = (ts: TsModule, body: readonly Statement[]): boolean => {
   for (const statement of body) {
@@ -18,19 +19,19 @@ export const strictDirective = (ts: TsModule, body: readonly Statement[]): boole
   return false
 }
 
-export const declare = (vm: Vm, name: BindingName, env: Environment, value: Value | typeof Uninitialized, readOnly = false): void => {
+export const declare = async (vm: Vm, name: BindingName, env: Environment, value: Value | typeof Uninitialized, readOnly = false): Promise<void> => {
   for (const identifier of names(vm, name)) {
-    const key = vm.runtime.sourceBinding(identifier)
+    const key = await vm.runtime.sourceBinding(identifier)
     if (!env.values.has(key)) env.values.set(key, { value })
     if (readOnly) env.readOnly.add(key)
   }
 }
 
-export const bind = function* (vm: Vm, node: BindingName, env: Environment, value: Value): Code<void> {
+export const bind = async function* (vm: Vm, node: BindingName, env: Environment, value: Value): Code<void> {
   const r = vm.runtime
   const ts = r.ts
   if (ts.isIdentifier(node)) {
-    const key = r.sourceBinding(node)
+    const key = await r.sourceBinding(node)
     const slot = env.find(key)
     if (slot === undefined) env.values.set(key, { value })
     else slot.value = value
@@ -46,23 +47,24 @@ export const bind = function* (vm: Vm, node: BindingName, env: Environment, valu
       picked = r.alloc("array", { items: items.slice(index) })
     } else if (entry.dotDotDotToken !== undefined) return r.unsupported(entry, "Object rest requires a modeled property enumeration.")
     else {
-      const key = array ? String(index) : entry.propertyName === undefined ? entry.name.getText() : yield* vm.propertyName(entry.propertyName, env)
+      const key = array ? String(index) : entry.propertyName === undefined ? entry.name!.getText() : yield* vm.propertyName(entry.propertyName, env)
       picked = vm.get(value, key, entry)
     }
     if (picked === undefined && entry.initializer !== undefined) picked = yield* vm.expr(entry.initializer, env)
-    yield* bind(vm, entry.name, env, picked)
+    yield* bind(vm, entry.name!, env, picked)
   }
 }
 
-const ambient = (vm: Vm, stmt: import("typescript").VariableStatement): boolean => stmt.modifiers?.some((token) => token.kind === vm.runtime.ts.SyntaxKind.DeclareKeyword) ?? false
+const ambient = (vm: Vm, stmt: import("../../../lang/ts").VariableStatement): boolean =>
+  stmt.modifiers?.some((token) => token.kind === vm.runtime.ts.SyntaxKind.DeclareKeyword) ?? false
 
 const redeclarable = (vm: Vm, list: VariableDeclarationList): boolean => (list.flags & vm.runtime.ts.NodeFlags.BlockScoped) === 0
 
-export const hoist = (vm: Vm, stmts: readonly Statement[], env: Environment): void => {
+export const hoist = async (vm: Vm, stmts: readonly Statement[], env: Environment): Promise<void> => {
   const ts = vm.runtime.ts
   for (const stmt of stmts) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name !== undefined && stmt.body !== undefined) {
-      const key = vm.runtime.sourceBinding(stmt.name)
+      const key = await vm.runtime.sourceBinding(stmt.name)
       const existing = env.values.get(key)
       const fn = vm.runtime.closure(stmt, env)
       if (existing === undefined) env.values.set(key, { value: fn })
@@ -71,12 +73,12 @@ export const hoist = (vm: Vm, stmts: readonly Statement[], env: Environment): vo
       if (ambient(vm, stmt)) continue
       const declarations = stmt.declarationList
       if (!redeclarable(vm, declarations))
-        for (const declarator of declarations.declarations) declare(vm, declarator.name, env, Uninitialized, (declarations.flags & ts.NodeFlags.Const) !== 0)
-    } else if (ts.isClassDeclaration(stmt) && stmt.name !== undefined) declare(vm, stmt.name, env, Uninitialized)
+        for (const declarator of declarations.declarations) await declare(vm, declarator.name, env, Uninitialized, (declarations.flags & ts.NodeFlags.Const) !== 0)
+    } else if (ts.isClassDeclaration(stmt) && stmt.name !== undefined) await declare(vm, stmt.name, env, Uninitialized)
   }
 }
 
-const declarations = function* (vm: Vm, list: VariableDeclarationList, env: Environment): Code<void> {
+const declarations = async function* (vm: Vm, list: VariableDeclarationList, env: Environment): Code<void> {
   const r = vm.runtime
   if ((list.flags & r.ts.NodeFlags.Using) !== 0) return r.unsupported(list, "This resource disposal needs a modeled lifetime.")
   for (const entry of list.declarations) {
@@ -86,19 +88,19 @@ const declarations = function* (vm: Vm, list: VariableDeclarationList, env: Envi
 }
 
 /** Hoist function-scoped var into the function cell even across a branch. */
-export const hoistVar = (vm: Vm, block: Node, env: Environment): void => {
+export const hoistVar = async (vm: Vm, block: Node, env: Environment): Promise<void> => {
   const ts = vm.runtime.ts
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (node !== block && (ts.isFunctionLike(node) || ts.isClassLike(node))) return
     if (ts.isVariableStatement(node) && ambient(vm, node)) return
-    if (ts.isVariableDeclarationList(node) && redeclarable(vm, node)) for (const entry of node.declarations) declare(vm, entry.name, env, undefined)
-    ts.forEachChild(node, walk)
+    if (ts.isVariableDeclarationList(node) && redeclarable(vm, node)) for (const entry of node.declarations) await declare(vm, entry.name, env, undefined)
+    await forEachChildAsync(node, walk)
   }
-  walk(block)
+  await walk(block)
 }
 
-export const statements = function* (vm: Vm, stmts: readonly Statement[], env: Environment): Code<Flow> {
-  hoist(vm, stmts, env)
+export const statements = async function* (vm: Vm, stmts: readonly Statement[], env: Environment): Code<Flow> {
+  await hoist(vm, stmts, env)
   for (const statement of stmts) {
     const flow = yield* execute(vm, statement, env)
     if (flow.kind !== "normal") return flow
@@ -106,11 +108,11 @@ export const statements = function* (vm: Vm, stmts: readonly Statement[], env: E
   return normal
 }
 
-export const block = function* (vm: Vm, node: Block, env: Environment): Code<Flow> {
+export const block = async function* (vm: Vm, node: Block, env: Environment): Code<Flow> {
   return yield* statements(vm, node.statements, new Environment(env, env.receiver))
 }
 
-const executeTry = function* (vm: Vm, stmt: import("typescript").TryStatement, env: Environment): Code<Flow> {
+const executeTry = async function* (vm: Vm, stmt: import("../../../lang/ts").TryStatement, env: Environment): Code<Flow> {
   const r = vm.runtime
   let flow: Flow = normal
   let abrupt: RuntimeThrow | undefined
@@ -143,7 +145,7 @@ const executeTry = function* (vm: Vm, stmt: import("typescript").TryStatement, e
   return flow
 }
 
-const forOf = function* (vm: Vm, stmt: import("typescript").ForOfStatement, env: Environment): Code<Flow> {
+const forOf = async function* (vm: Vm, stmt: import("../../../lang/ts").ForOfStatement, env: Environment): Code<Flow> {
   const r = vm.runtime
   const ts = r.ts
   const iterable = yield* vm.expr(stmt.expression, env)
@@ -163,7 +165,7 @@ const forOf = function* (vm: Vm, stmt: import("typescript").ForOfStatement, env:
       if (ts.isVariableDeclarationList(stmt.initializer)) {
         const decl = stmt.initializer.declarations[0]
         if (decl === undefined) return r.unsupported(stmt, "The iteration binding is missing.")
-        if (!redeclarable(vm, stmt.initializer)) declare(vm, decl.name, loop, Uninitialized, (stmt.initializer.flags & ts.NodeFlags.Const) !== 0)
+        if (!redeclarable(vm, stmt.initializer)) await declare(vm, decl.name, loop, Uninitialized, (stmt.initializer.flags & ts.NodeFlags.Const) !== 0)
         yield* bind(vm, decl.name, loop, value)
       } else yield* vm.assign(stmt.initializer, env, value)
       const flow = yield* execute(vm, stmt.statement, loop)
@@ -183,13 +185,13 @@ const forOf = function* (vm: Vm, stmt: import("typescript").ForOfStatement, env:
   }
 }
 
-const forLoop = function* (vm: Vm, stmt: import("typescript").ForStatement, env: Environment): Code<Flow> {
+const forLoop = async function* (vm: Vm, stmt: import("../../../lang/ts").ForStatement, env: Environment): Code<Flow> {
   const ts = vm.runtime.ts
   let loop = new Environment(env, env.receiver)
   const lexical = stmt.initializer !== undefined && ts.isVariableDeclarationList(stmt.initializer) && !redeclarable(vm, stmt.initializer)
   if (stmt.initializer !== undefined) {
     if (ts.isVariableDeclarationList(stmt.initializer)) {
-      if (lexical) for (const entry of stmt.initializer.declarations) declare(vm, entry.name, loop, Uninitialized, (stmt.initializer.flags & ts.NodeFlags.Const) !== 0)
+      if (lexical) for (const entry of stmt.initializer.declarations) await declare(vm, entry.name, loop, Uninitialized, (stmt.initializer.flags & ts.NodeFlags.Const) !== 0)
       yield* declarations(vm, stmt.initializer, loop)
     } else yield* vm.expr(stmt.initializer, loop)
   }
@@ -209,7 +211,7 @@ const forLoop = function* (vm: Vm, stmt: import("typescript").ForStatement, env:
   return normal
 }
 
-const whileLoop = function* (vm: Vm, stmt: import("typescript").WhileStatement | import("typescript").DoStatement, env: Environment): Code<Flow> {
+const whileLoop = async function* (vm: Vm, stmt: import("../../../lang/ts").WhileStatement | import("../../../lang/ts").DoStatement, env: Environment): Code<Flow> {
   let first = vm.runtime.ts.isDoStatement(stmt)
   while (first || vm.runtime.bool(yield* vm.expr(stmt.expression, env))) {
     first = false
@@ -221,12 +223,12 @@ const whileLoop = function* (vm: Vm, stmt: import("typescript").WhileStatement |
   return normal
 }
 
-const switchFlow = function* (vm: Vm, stmt: import("typescript").SwitchStatement, env: Environment): Code<Flow> {
+const switchFlow = async function* (vm: Vm, stmt: import("../../../lang/ts").SwitchStatement, env: Environment): Code<Flow> {
   const { ts } = vm.runtime
   const checked = yield* vm.expr(stmt.expression, env)
   const local = new Environment(env, env.receiver)
   const clauses = stmt.caseBlock.clauses
-  hoist(
+  await hoist(
     vm,
     clauses.flatMap((clause) => [...clause.statements]),
     local
@@ -251,7 +253,7 @@ const switchFlow = function* (vm: Vm, stmt: import("typescript").SwitchStatement
   return normal
 }
 
-export const execute = function* (vm: Vm, stmt: Statement, env: Environment): Code<Flow> {
+export const execute = async function* (vm: Vm, stmt: Statement, env: Environment): Code<Flow> {
   const r = vm.runtime
   const ts = r.ts
   r.step(stmt)
@@ -284,11 +286,11 @@ export const execute = function* (vm: Vm, stmt: Statement, env: Environment): Co
   return normal
 }
 
-export const functionBody = function* (vm: Vm, decl: FunctionLikeDeclaration, env: Environment, args: readonly Value[]): Code<Value> {
+export const functionBody = async function* (vm: Vm, decl: FunctionLikeDeclaration, env: Environment, args: readonly Value[]): Code<Value> {
   const r = vm.runtime
   if (decl.body === undefined) return r.unsupported(decl, "A callable declaration has no executable body.")
   let index = 0
-  for (const param of decl.parameters) declare(vm, param.name, env, Uninitialized)
+  for (const param of decl.parameters) await declare(vm, param.name, env, Uninitialized)
   for (const param of decl.parameters) {
     if (r.ts.isIdentifier(param.name) && param.name.text === "this") continue
     let value = args[index++]
@@ -297,7 +299,7 @@ export const functionBody = function* (vm: Vm, decl: FunctionLikeDeclaration, en
     yield* bind(vm, param.name, env, value)
   }
   if (!r.ts.isBlock(decl.body)) return yield* vm.expr(decl.body, env)
-  hoistVar(vm, decl.body, env)
+  await hoistVar(vm, decl.body, env)
   const outcome = yield* statements(vm, decl.body.statements, env)
   return outcome.kind === "return" ? outcome.value : undefined
 }

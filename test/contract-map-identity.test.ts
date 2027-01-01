@@ -1,12 +1,13 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import type { TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 
 const native = findBayleafBinary() !== undefined
 const filePath = "src/map-identity.ts"
-const verify = (source: string, signal?: AbortSignal) => verifyTsModuleWithBayleaf(source, { ts, filePath, backend: "native", timeoutMs: 12_000, ...(signal ? { signal } : {}) })
+const verify = async (source: string, signal?: AbortSignal) =>
+  verifyTsModuleWithBayleaf(source, { ts, filePath, backend: "native", timeoutMs: 12_000, ...(signal ? { signal } : {}) })
 
 const proved = (result: TsDafnyVerifyResult, name: string): void => {
   expect(result.status, result.reason).toBe("verified")

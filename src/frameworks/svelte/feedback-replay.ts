@@ -8,7 +8,7 @@ const snapshot = (v: ReactiveValue): unknown => (isReactiveObject(v) ? [v.identi
 
 // A concrete input is useful only for refutation. Keep every unmodeled
 // prop unbound instead of silently filling it with undefined.
-const sampleProps = (p: ReactiveProgram) => {
+const sampleProps = async (p: ReactiveProgram) => {
   const {
     ts,
     sf,
@@ -20,12 +20,12 @@ const sampleProps = (p: ReactiveProgram) => {
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt)) continue
     for (const d of stmt.declarationList.declarations) {
-      if (!ts.isObjectBindingPattern(d.name) || !d.initializer || !ts.isCallExpression(d.initializer) || api(d.initializer.expression) !== "$props") continue
+      if (!ts.isObjectBindingPattern(d.name) || !d.initializer || !ts.isCallExpression(d.initializer) || (await api(d.initializer.expression)) !== "$props") continue
       for (const b of d.name.elements) {
-        if (!ts.isIdentifier(b.name) || b.dotDotDotToken || b.initializer) continue
-        const id = key(b.name)
+        if (!ts.isIdentifier(b.name!) || b.dotDotDotToken || b.initializer) continue
+        const id = await key(b.name!)
         if (!id) continue
-        const type = checker.getTypeAtLocation(b.name)
+        const type = await checker.getTypeAtLocation(b.name!)
         const alternatives = type.isUnion() ? type.types : [type]
         if (alternatives.some((t) => t.flags & ts.TypeFlags.String)) inputs.set(id, "input")
         else if (alternatives.some((t) => t.flags & ts.TypeFlags.Undefined)) inputs.set(id, undefined)
@@ -38,10 +38,10 @@ const sampleProps = (p: ReactiveProgram) => {
 // Replay the original statements. A changing field only schedules an
 // effect subscribed to that field on the same proxy. Reading the containing
 // reference or writing a raw object does not establish a field dependency.
-export const replayFeedback = (p: ReactiveProgram, fn: ReactiveFunction, access: ReactiveFootprint): CycleDecision | undefined => {
+export const replayFeedback = async (p: ReactiveProgram, fn: ReactiveFunction, access: ReactiveFootprint): Promise<CycleDecision | undefined> => {
   if (fn.async || access.hasAwait || access.operations.size) return
   const { ts, key } = p.bindings
-  const inputs = sampleProps(p)
+  const inputs = await sampleProps(p)
   const ctx = reactiveRuntime(p, inputs)
   const labels = new Map<string, string>()
   // Search this finite domain only for concrete witnesses. Arithmetic and
@@ -69,17 +69,17 @@ export const replayFeedback = (p: ReactiveProgram, fn: ReactiveFunction, access:
       obj.fields.set(field, value)
       if (id) ctx.events.push({ kind: "write", id, previous, value, changed: previous !== value })
     },
-    absent(n) {
+    async absent(n) {
       const source = p.lower.origins.get(n)
       if (!source || !ts.isCallExpression(source) || !source.questionDotToken || !ts.isIdentifier(source.expression)) return false
-      const id = key(source.expression)
+      const id = await key(source.expression)
       return id !== undefined && inputs.has(id) && inputs.get(id) === undefined
     },
   }
   try {
     for (const [id, c] of p.cells) {
       if (!access.reads.has(id) && !access.writes.has(id)) continue
-      ctx.values.set(id, evaluate(c.initial, ctx))
+      ctx.values.set(id, await evaluate(c.initial, ctx))
       const value = ctx.values.get(id)
       if (isReactiveObject(value)) for (const field of value.fields.values()) domain.add(field)
       else domain.add(value)
@@ -97,7 +97,7 @@ export const replayFeedback = (p: ReactiveProgram, fn: ReactiveFunction, access:
       }
       visited.add(state)
       ctx.events.length = 0
-      executeReactiveFunction(ctx, fn, [])
+      await executeReactiveFunction(ctx, fn, [])
       const reads = new Set<string>()
       let pending = false
       for (const e of ctx.events) {

@@ -1,6 +1,6 @@
 // Mutation tests verifying all 6 symbolic-reactive Dafny lowerings reflect real AST/CFG order and flip Bayleaf verdicts.
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildAngularBatchModule } from "../src/frameworks/angular/compose"
 import { buildSolidBatchModule } from "../src/frameworks/solid/compose"
 import { buildSvelteBatchModule } from "../src/frameworks/svelte/compose"
@@ -299,7 +299,7 @@ ${[
   }, 45_000)
 
   test("Vue end-to-end: cleanup guards after suspension block older requests only on their actual paths", async () => {
-    const check = (guardAfterWrite: boolean) => {
+    const check = async (guardAfterWrite: boolean) => {
       const guard = "if (controller.signal.aborted) return"
       const write = "shown.value = String(response.status)"
       const code = `import { ref, watch } from "vue"
@@ -311,10 +311,10 @@ watch(source, async (value, old, cleanup) => {
   const response = await fetch("/synthetic", { signal: controller.signal })
   ${guardAfterWrite ? write + "; " + guard : guard + "; " + write}
 })`
-      return extractVueObligationsFromCodeFile(ts, undefined, "Watch.ts", code)
+      return await extractVueObligationsFromCodeFile(ts, undefined, "Watch.ts", code)
     }
-    const good = await verifyVueObligationsWithBayleaf(check(false), { cache, timeoutMs: 25_000 })
-    const bad = await verifyVueObligationsWithBayleaf(check(true), { cache, timeoutMs: 25_000 })
+    const good = await verifyVueObligationsWithBayleaf(await check(false), { cache, timeoutMs: 25_000 })
+    const bad = await verifyVueObligationsWithBayleaf(await check(true), { cache, timeoutMs: 25_000 })
     const rule = "vue/watch-async-stale-race"
     expect(good.proved.find((p) => p.ruleId === rule)?.level).toBe("model-checked")
     expect(bad.findings.find((f) => f.code === rule)).toMatchObject({ severity: "error", level: "model-checked", counterexample: expect.stringContaining("newer run") })

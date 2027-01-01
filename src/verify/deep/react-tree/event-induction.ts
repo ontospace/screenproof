@@ -96,7 +96,7 @@ export const proveEventInduction = async (
   const state = fork(f.state)
   state.stateSlots.set(slot, arbitrary)
   const input = { ...start.tree, state: pre, fibers: start.tree.fibers.map((item) => (item === f ? { ...item, state } : item)) }
-  const outputs = rerenderTree(origin, input, new Set([f.id]))
+  const outputs = await rerenderTree(origin, input, new Set([f.id]))
   if (!outputs.length) return
   const steps: { facts: Choice[]; bad: Value; post?: Value }[] = []
   let enabled = 0
@@ -114,7 +114,7 @@ export const proveEventInduction = async (
     // New frame bindings are render-local. Start the callback trace after
     // the render so that writes to captured bindings remain distinguishable.
     const mounted = { state: { ...out.state, events: [] }, tree: out.value, effects: new Map() }
-    for (const { event } of events(mounted)) {
+    for await (const { event } of events(mounted)) {
       if (event.kind !== "done" || !clean(event.state) || !noSharedWrites(out.state, event.state)) return
       if (!event.state.updates.length) continue
       if (event.state.updates.some((u) => u.slot !== slot)) return
@@ -126,7 +126,7 @@ export const proveEventInduction = async (
       pending.stateLabels = new Map(owner.state.stateLabels)
       pending.memoSlots = new Map(owner.state.memoSlots)
       pending.refSlots = new Map(owner.state.refSlots)
-      const batch = applyBatch(owner.rt, pending, false)
+      const batch = await applyBatch(owner.rt, pending, false)
       if (!batch.length) return
       enabled++
       for (const result of batch) {

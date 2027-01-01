@@ -17,17 +17,17 @@ export const requiredReceiver = (receiver: IrExpr, ctx: ExprLowerCtx): IrExpr =>
 /** Place the entire remaining optional chain under the presence guard.
  * Only the receiver is evaluated on a short-circuit. Observe dense inputs
  * as well, so source replay can distinguish holes in the original arrays. */
-export const optionalReceiver = (receiver: IrExpr, ctx: ExprLowerCtx, use: (target: IrExpr, ctx: ExprLowerCtx) => IrExpr): IrExpr => {
+export const optionalReceiver = async (receiver: IrExpr, ctx: ExprLowerCtx, use: (target: IrExpr, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>): Promise<IrExpr> => {
   if (receiver.kind === "null") return { kind: "null", isUndefined: true }
   const owner = resolveTypeAlias(inferExprType(receiver, ctx), ctx.typeDecls)
   ctx.usePrelude("OptionIsSome")
-  return evaluateSourceOnce(
+  return await evaluateSourceOnce(
     receiver,
     ctx,
     "spReceiver",
-    (value) => {
+    async (value) => {
       const scope = value.kind === "var" ? { ...ctx, irVarTypes: new Map(ctx.irVarTypes).set(value.name, owner) } : ctx
-      const result = use(requiredReceiver(value, scope), scope)
+      const result = await use(requiredReceiver(value, scope), scope)
       return {
         kind: "ternary",
         cond: { kind: "call", name: "OptionIsSome", args: [observeOption(value, owner, scope)] },
@@ -42,15 +42,15 @@ export const optionalReceiver = (receiver: IrExpr, ctx: ExprLowerCtx, use: (targ
 /** Resolve a user property or index after lexical bindings and type aliases
  * are available. A required access to an Option emits its selector directly:
  * Bayleaf must prove the Some constructor on the path to that access. */
-export const projectAccess = (receiver: IrExpr, key: string | IrExpr, optional: boolean, ctx: ExprLowerCtx): IrExpr => {
+export const projectAccess = async (receiver: IrExpr, key: string | IrExpr, optional: boolean, ctx: ExprLowerCtx): Promise<IrExpr> => {
   const owner = resolveTypeAlias(inferExprType(receiver, ctx), ctx.typeDecls)
   if (optional && receiver.kind === "null") return { kind: "null", isUndefined: true }
   if (optional && owner.kind === "option" && receiver.kind !== "var" && receiver.kind !== "result") {
-    return evaluateSourceOnce(
+    return await evaluateSourceOnce(
       receiver,
       ctx,
       "spAccess",
-      (observed) =>
+      async (observed) =>
         projectObservedAccess(observed, key, optional, owner, {
           ...ctx,
           irVarTypes: observed.kind === "var" ? new Map(ctx.irVarTypes).set(observed.name, owner) : ctx.irVarTypes,
@@ -105,7 +105,7 @@ const projectObservedAccess = (receiver: IrExpr, key: string | IrExpr, optional:
 
 /** Reflect only properties covered by the plain-data record model. A field
  * that is outside a structural view can still exist on the JavaScript object. */
-export const ownRecordProperty = (receiver: IrExpr, key: IrExpr, ctx: ExprLowerCtx): IrExpr | undefined => {
+export const ownRecordProperty = async (receiver: IrExpr, key: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const target = requiredReceiver(receiver, ctx)
   const type = resolveTypeAlias(inferExprType(target, ctx), ctx.typeDecls)
   if (type.kind === "seq") {
@@ -122,5 +122,5 @@ export const ownRecordProperty = (receiver: IrExpr, key: IrExpr, ctx: ExprLowerC
   const decl = instDecl(type, ctx.typeDecls)
   if (decl?.kind !== "record" || !logicalFields(decl.fields).some((field) => field.name === key.value)) return undefined
   const flag = ownFlag(decl.fields, key.value)
-  return flag ? readOwnFlag(target, flag) : evaluateSourceOnce(target, ctx, "spOwnReceiver", () => owned, type)
+  return flag ? readOwnFlag(target, flag) : await evaluateSourceOnce(target, ctx, "spOwnReceiver", async () => owned, type)
 }

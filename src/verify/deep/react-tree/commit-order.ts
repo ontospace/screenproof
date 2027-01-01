@@ -187,10 +187,10 @@ const verifyOrder = async (path: TreePath, mount: CommitPath, evidence: DeepEvid
   }
 }
 
-export const verifyCommitOrder = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyCommitOrder = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "commit-order", [CHILD, ATTACH, PASSIVE, RENDER, FLUSH], async (source, evidence) => {
     for (const tree of source.paths) {
       if (tree.server && opts.renderEnvironment === "server") continue
-      for (const mount of mountTree(tree)) if (mount.kind === "done") await verifyOrder(tree, mount.value, evidence, opts)
+      for (const mount of await mountTree(tree)) if (mount.kind === "done") await verifyOrder(tree, mount.value, evidence, opts)
     }
   })

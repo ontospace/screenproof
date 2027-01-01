@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { ExprLowerCtx } from "./lower-expr"
 import {
   assert,
@@ -24,7 +25,7 @@ type ResultSlot = ReturnType<typeof createResultSlot>
 type CallFrame = { readonly output: ResultSlot; readonly type: IrType; readonly callee: string; readonly returns: { count: number; integers: boolean } }
 const unknown = { kind: "unknown" } as const
 
-const oldAtCallEntry = (expr: IrExpr): IrExpr => (expr.kind === "old" ? oldAtCallEntry(expr.expr) : mapOperands(expr, oldAtCallEntry))
+const oldAtCallEntry = async (expr: IrExpr): Promise<IrExpr> => (expr.kind === "old" ? await oldAtCallEntry(expr.expr) : await mapOperands(expr, oldAtCallEntry))
 
 export const pureBody = (statements: readonly IrStmt[], fresh: Fresh, account: () => boolean): IrExpr | undefined => {
   if (!account()) return undefined
@@ -66,30 +67,30 @@ class UnresolvedFrame {
   constructor(readonly reason: string) {}
 }
 
-export const expandReferenceCalls = (
+export const expandReferenceCalls = async (
   root: IrFunction,
   ctx: ExprLowerCtx,
   target: (name: string) => IrFunction | undefined,
   expanded: (name: string) => IrFunction | undefined,
   fresh: Fresh
-): { readonly fn: IrFunction; readonly reason?: string } => {
+): Promise<{ readonly fn: IrFunction; readonly reason?: string }> => {
   // A partial frame is never a valid fallback. Discard it at the first
   // unmodeled operation, before expanding the rest of the dependency DAG.
   try {
-    return expandCompleteFrame(root, ctx, target, expanded, fresh)
+    return await expandCompleteFrame(root, ctx, target, expanded, fresh)
   } catch (error) {
     if (error instanceof UnresolvedFrame) return { fn: root, reason: error.reason }
     throw error
   }
 }
 
-const expandCompleteFrame = (
+const expandCompleteFrame = async (
   root: IrFunction,
   ctx: ExprLowerCtx,
   target: (name: string) => IrFunction | undefined,
   expanded: (name: string) => IrFunction | undefined,
   fresh: Fresh
-): { readonly fn: IrFunction; readonly reason?: string } => {
+): Promise<{ readonly fn: IrFunction; readonly reason?: string }> => {
   const called = new Set<string>()
   const rootBindings = new Set(root.params.map((p) => p.name))
   visitStatements(root.body, (s) => {
@@ -118,8 +119,8 @@ const expandCompleteFrame = (
     target,
     expanded,
     fail,
-    frame: (call, callee, types, active) => runtimeCall(call, callee, types, active),
-    pure: (call, callee, types, active) => specCall(call, callee, types, active),
+    frame: async (call, callee, types, active) => await runtimeCall(call, callee, types, active),
+    pure: async (call, callee, types, active) => await specCall(call, callee, types, active),
     entersRuntimeFrame: () => {
       runtimeExpansion = true
     },
@@ -137,7 +138,7 @@ const expandCompleteFrame = (
     return account()
   }
 
-  const specialize = (callee: IrFunction, call: Call, types: CallTypes): IrFunction | undefined => {
+  const specialize = async (callee: IrFunction, call: Call, types: CallTypes): Promise<IrFunction | undefined> => {
     if (!callee.typeParams.length) return callee
     const bindings = callTypeBindings(
       callee.typeParams,
@@ -150,7 +151,7 @@ const expandCompleteFrame = (
       fail(`The call to "${callee.name}" does not establish a concrete reference type for every type argument.`)
       return undefined
     }
-    return instantiateReferenceFunction(callee, bindings)
+    return await instantiateReferenceFunction(callee, bindings)
   }
 
   const hasEffectfulCall = (expr: IrExpr): boolean => {
@@ -203,8 +204,8 @@ const expandCompleteFrame = (
     return expr
   }
 
-  const runtimeCall = (call: Call, source: IrFunction, types: CallTypes, active: ReadonlySet<string>): Evaluation => {
-    const callee = accepts(source, call, active) ? specialize(source, call, types) : undefined
+  const runtimeCall = async (call: Call, source: IrFunction, types: CallTypes, active: ReadonlySet<string>): Promise<Evaluation> => {
+    const callee = accepts(source, call, active) ? await specialize(source, call, types) : undefined
     if (!callee || !checkBody(callee, callee.body, false)) return { steps: [], value: call }
     const { names, vars } = input(call, callee, types)
     const output = createResultSlot(callee.returnType, fresh)
@@ -214,11 +215,13 @@ const expandCompleteFrame = (
     const division = callee.bigintArithmetic ? "bigint" : "number"
     const supplied: IrStmt[] = []
     for (const [i, param] of callee.params.entries()) {
-      const argument = model.runtime(call.args[i]!, types, active, param.type)
+      const argument = await model.runtime(call.args[i]!, types, active, param.type)
       const name = names.get(param.name)!
-      supplied.push(...argument.steps, local(name, param.type, model.coerce(argument.value, param.type, types), true))
+      supplied.push(...argument.steps, local(name, param.type, await model.coerce(argument.value, param.type, types), true))
     }
-    const requires = callee.requires.map((req) => assert(model.spec(checkCaptures(callee, renameCallExpr(oldAtCallEntry(req), names, fresh, division)), callTypes, callees)))
+    const requires = await mapAsync(callee.requires, async (req) =>
+      assert(await model.spec(checkCaptures(callee, await renameCallExpr(await oldAtCallEntry(req), names, fresh, division)), callTypes, callees))
+    )
     const oldParams = new Set<string>()
     visitStatements(callee.body, (s) => {
       for (const expr of ownExpressions(s))
@@ -238,12 +241,12 @@ const expandCompleteFrame = (
       callTypes.set(name, param.type)
       snapshots.push({ kind: "varDecl", name, type: param.type, init: variable(names.get(param.name)!), mutable: false, frozenReference: true })
     }
-    const body = renameCallBody(callee.body, names, fresh, division, oldNames)
+    const body = await renameCallBody(callee.body, names, fresh, division, oldNames)
     visitStatements(body, (statement) => {
       for (const expr of ownExpressions(statement)) checkCaptures(callee, expr)
     })
     const frame: CallFrame = { output, type: callee.returnType, callee: callee.name, returns: { count: 0, integers: true } }
-    const executed = statements(body, callTypes, callees, frame)
+    const executed = await statements(body, callTypes, callees, frame)
     if (output.slot && callee.returnType.kind === "prim" && callee.returnType.name === "int" && frame.returns.count && frame.returns.integers) {
       model.remember(output.slot, { ...callee.returnType, mathematical: true })
     }
@@ -255,42 +258,47 @@ const expandCompleteFrame = (
     }
   }
 
-  const specCall = (call: Call, source: IrFunction, types: CallTypes, active: ReadonlySet<string>): IrExpr => {
-    const callee = accepts(source, call, active) ? specialize(source, call, types) : undefined
+  const specCall = async (call: Call, source: IrFunction, types: CallTypes, active: ReadonlySet<string>): Promise<IrExpr> => {
+    const callee = accepts(source, call, active) ? await specialize(source, call, types) : undefined
     if (!callee || !checkBody(callee, callee.body, true)) return call
     const { names, vars } = input(call, callee, types)
     const division = callee.bigintArithmetic ? "bigint" : "number"
-    const body = callee.bodyExpr ? renameCallExpr(callee.bodyExpr, names, fresh, division) : pureBody(renameCallBody(callee.body, names, fresh, division), fresh, account)
+    const body = callee.bodyExpr
+      ? await renameCallExpr(callee.bodyExpr, names, fresh, division)
+      : pureBody(await renameCallBody(callee.body, names, fresh, division), fresh, account)
     if (!body) {
       fail(`Cannot evaluate the specification call to "${callee.name}" as a pure expression.`)
       return call
     }
     const callTypes = new Map([...types, ...vars])
     const callees = new Set(active).add(callee.dafnyName)
-    const requires = callee.requires.map((req) => model.spec(checkCaptures(callee, renameCallExpr(oldAtCallEntry(req), names, fresh, division)), callTypes, callees))
-    let result = model.coerce(model.spec(checkCaptures(callee, oldAtCallEntry(body)), callTypes, callees), callee.returnType, callTypes)
+    const requires = await mapAsync(
+      callee.requires,
+      async (req) => await model.spec(checkCaptures(callee, await renameCallExpr(await oldAtCallEntry(req), names, fresh, division)), callTypes, callees)
+    )
+    let result = await model.coerce(await model.spec(checkCaptures(callee, await oldAtCallEntry(body)), callTypes, callees), callee.returnType, callTypes)
     if (requires.length) result = { kind: "let", name: fresh("spCallCheck"), value: bool(true), checks: requires, body: result }
     for (let i = callee.params.length - 1; i >= 0; i--) {
       const param = callee.params[i]!
-      result = { kind: "let", name: names.get(param.name)!, bindingType: param.type, value: model.coerce(call.args[i]!, param.type, types), body: result }
+      result = { kind: "let", name: names.get(param.name)!, bindingType: param.type, value: await model.coerce(call.args[i]!, param.type, types), body: result }
     }
     called.add(callee.dafnyName)
     return result
   }
 
-  const mutation = (s: Extract<IrStmt, { kind: "assign" }>, types: CallTypes, active: ReadonlySet<string>): readonly IrStmt[] => {
+  const mutation = async (s: Extract<IrStmt, { kind: "assign" }>, types: CallTypes, active: ReadonlySet<string>): Promise<readonly IrStmt[]> => {
     const receiver = s.referenceTarget ?? variable(s.target)
-    const evaluated = model.runtime(receiver, types, active)
+    const evaluated = await model.runtime(receiver, types, active)
     const steps = [...evaluated.steps]
-    const saved = model.freeze(evaluated.value, model.typeOf(receiver, types), steps, types)
-    const value = substituteReceiver(s.value, receiver, saved)
+    const saved = await model.freeze(evaluated.value, model.typeOf(receiver, types), steps, types)
+    const value = await substituteReceiver(s.value, receiver, saved)
     // A field assignment reads the original receiver before evaluating its
     // right-hand side, but its other fields retain any writes made by that
     // expression. The saved receiver becomes the base for that final update.
     if (s.mutatesReference === "record-field" && value.kind === "recordUpdate") {
       const receiverType = model.shapeOf(model.typeOf(receiver, types))
       const fields = receiverType?.form.kind === "record" ? receiverType.form.fields : undefined
-      const written = model.ordered(
+      const written = await model.ordered(
         value.updates.map((u) => u.value),
         types,
         active,
@@ -301,21 +309,21 @@ const expandCompleteFrame = (
     }
     const type = model.resolve(model.typeOf(receiver, types))
     const expected = s.index ? (type.kind === "seq" ? [undefined, type.elem] : type.kind === "map" ? [type.key, type.value] : []) : []
-    const operands = model.ordered(s.index ? [s.index, value] : [value], types, active, expected)
+    const operands = await model.ordered(s.index ? [s.index, value] : [value], types, active, expected)
     return [...steps, ...operands.steps, { ...s, ...(s.index ? { index: operands.values[0]! } : {}), value: operands.values.at(-1)!, referenceTarget: saved }]
   }
 
-  const statements = (list: readonly IrStmt[], initialTypes: CallTypes, active: ReadonlySet<string>, frame?: CallFrame): readonly IrStmt[] => {
+  const statements = async (list: readonly IrStmt[], initialTypes: CallTypes, active: ReadonlySet<string>, frame?: CallFrame): Promise<readonly IrStmt[]> => {
     const types = new Map(initialTypes)
-    const from = (e: IrExpr, expected?: IrType) => model.runtime(e, types, active, expected)
-    const spec = (e: IrExpr) => model.spec(e, types, active)
-    const part = (stmts: readonly IrStmt[]) => statements(stmts, types, active, frame)
+    const from = async (e: IrExpr, expected?: IrType) => await model.runtime(e, types, active, expected)
+    const spec = async (e: IrExpr) => await model.spec(e, types, active)
+    const part = async (stmts: readonly IrStmt[]) => await statements(stmts, types, active, frame)
     const output: IrStmt[] = []
     for (const [index, s] of list.entries()) {
       if (!account()) return output
       switch (s.kind) {
         case "varDecl": {
-          const value = s.init && from(s.init, s.type)
+          const value = s.init && (await from(s.init, s.type))
           const type = s.type ?? (s.init ? model.typeOf(s.init, types) : unknown)
           if (value) output.push(...value.steps)
           output.push({ ...s, ...(value ? { init: value.value } : {}) })
@@ -325,18 +333,18 @@ const expandCompleteFrame = (
         }
         case "assign": {
           if (s.mutatesReference && ownExpressions(s).some(hasEffectfulCall)) {
-            output.push(...mutation(s, types, active))
+            output.push(...(await mutation(s, types, active)))
             break
           }
-          const value = from(s.value, types.get(s.target))
-          const index = s.index && from(s.index)
+          const value = await from(s.value, types.get(s.target))
+          const index = s.index && (await from(s.index))
           if (index && (index.steps.length || value.steps.length)) fail("Cannot order an effectful call within this indexed write.")
           output.push(...value.steps, { ...s, value: value.value, ...(index ? { index: index.value } : {}) })
           break
         }
         case "return": {
           const type = frame?.type ?? root.returnType
-          const value = s.value && from(s.value, type)
+          const value = s.value && (await from(s.value, type))
           if (value) output.push(...value.steps)
           if (!frame) {
             output.push(value ? { ...s, value: value.value } : s)
@@ -345,7 +353,7 @@ const expandCompleteFrame = (
           if (frame.output.slot) {
             frame.returns.count++
             frame.returns.integers &&= value !== undefined && model.exactInteger(value.value, types)
-            if (value) output.push(assignment(frame.output.slot, model.coerce(value.value, type, types)))
+            if (value) output.push(assignment(frame.output.slot, await model.coerce(value.value, type, types)))
             else if (model.resolve(type).kind === "option") output.push(assignment(frame.output.slot, { kind: "null" }))
             else fail(`A return in "${frame.callee}" has no value for its declared result.`)
           } else if (value && value.value.kind !== "null") {
@@ -355,22 +363,22 @@ const expandCompleteFrame = (
           return output
         }
         case "if": {
-          const condition = from(s.cond, booleanType)
-          output.push(...condition.steps, { ...s, cond: condition.value, thenBranch: part(s.thenBranch), ...(s.elseBranch ? { elseBranch: part(s.elseBranch) } : {}) })
+          const condition = await from(s.cond, booleanType)
+          output.push(...condition.steps, { ...s, cond: condition.value, thenBranch: await part(s.thenBranch), ...(s.elseBranch ? { elseBranch: await part(s.elseBranch) } : {}) })
           break
         }
         case "while": {
-          const condition = from(s.cond, booleanType)
-          const body = part(s.body)
-          const step = s.step && part(s.step)
+          const condition = await from(s.cond, booleanType)
+          const body = await part(s.body)
+          const step = s.step && (await part(s.step))
           const canReturn = frame && mayReturn(s)
           const ready = canReturn ? frame.output.ready : undefined
           const cond = condition.steps.length ? bool(true) : condition.value
           output.push({
             ...s,
             cond: ready ? frameCondition(ready, cond) : cond,
-            invariants: [...(ready ? [not(variable(ready))] : []), ...s.invariants.map(spec)],
-            decreases: s.decreases.map(spec),
+            invariants: [...(ready ? [not(variable(ready))] : []), ...(await mapAsync(s.invariants, spec))],
+            decreases: await mapAsync(s.decreases, spec),
             body: [
               ...(condition.steps.length ? [...condition.steps, { kind: "if" as const, cond: not(condition.value), thenBranch: [{ kind: "break" as const }] }] : []),
               ...body,
@@ -381,19 +389,19 @@ const expandCompleteFrame = (
           break
         }
         case "block":
-          output.push({ ...s, stmts: part(s.stmts) })
+          output.push({ ...s, stmts: await part(s.stmts) })
           break
         case "expr": {
-          const e = from(s.expr)
+          const e = await from(s.expr)
           output.push(...e.steps)
           if (e.steps.length === 0 || (e.value.kind !== "var" && e.value.kind !== "null")) output.push({ ...s, expr: e.value })
           break
         }
         case "assert":
-          output.push({ ...s, expr: spec(s.expr) })
+          output.push({ ...s, expr: await spec(s.expr) })
           break
         case "ghost":
-          output.push({ ...s, expr: spec(s.expr) })
+          output.push({ ...s, expr: await spec(s.expr) })
           if (s.declare) types.set(s.name, model.typeOf(s.expr, types))
           break
         case "havoc":
@@ -406,7 +414,7 @@ const expandCompleteFrame = (
           break
       }
       if (frame && mayReturn(s) && index + 1 < list.length) {
-        output.push({ kind: "if", cond: not(variable(frame.output.ready)), thenBranch: part(list.slice(index + 1)) })
+        output.push({ kind: "if", cond: not(variable(frame.output.ready)), thenBranch: await part(list.slice(index + 1)) })
         break
       }
     }
@@ -415,12 +423,12 @@ const expandCompleteFrame = (
 
   const types = new Map(root.params.map((param) => [param.name, param.type]))
   const active = new Set<string>([root.dafnyName])
-  const lowerSpec = (e: IrExpr) => model.spec(e, types, active)
-  const body = statements(root.body, types, active)
-  const requires = root.requires.map(lowerSpec)
-  const ensures = root.ensures.map(lowerSpec)
-  const decreases = root.decreases.map(lowerSpec)
-  const bodyExpr = root.bodyExpr && !runtimeExpansion ? lowerSpec(root.bodyExpr) : undefined
+  const lowerSpec = async (e: IrExpr) => await model.spec(e, types, active)
+  const body = await statements(root.body, types, active)
+  const requires = await mapAsync(root.requires, lowerSpec)
+  const ensures = await mapAsync(root.ensures, lowerSpec)
+  const decreases = await mapAsync(root.decreases, lowerSpec)
+  const bodyExpr = root.bodyExpr && !runtimeExpansion ? await lowerSpec(root.bodyExpr) : undefined
   if (!called.size && !runtimeExpansion) return { fn: root }
   const { bodyExpr: _unexpanded, ...base } = root
   const fn: IrFunction = {

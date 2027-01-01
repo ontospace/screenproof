@@ -149,7 +149,7 @@ const runFile = async (
   }
   if (code === undefined) return noResult(run, "invalid", "Cannot read TypeScript source.")
 
-  const sf = astCache.get(target.absolutePath, code)
+  const sf = await astCache.get(target.absolutePath, code)
   const directives = strictDirectiveIssues(ts, sf, target.filePath)
   const res = await verifyTsModuleWithBayleaf(code, {
     ts,

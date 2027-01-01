@@ -1,8 +1,9 @@
 // Paired positive/negative regression tests for cross-file auth guards, SSRF/path dataflow, and witness replay validation.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { extractHttpAstObligations } from "../src/frameworks/http/extract"
 import { extractHttpGuardObligations } from "../src/frameworks/http/guards"
 import { buildPathSmt, buildSsrfSmt, solveDynamicBasePathObs, solvePathObs, solveSsrfObs, type HttpGuardObligation } from "../src/frameworks/http/guards-smt"
@@ -12,7 +13,7 @@ import { extractNextjsObligations } from "../src/frameworks/nextjs/extract"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
 import type { SmtRunResult } from "../src/verify/smt"
 
-const parse = (file: string, code: string): ts.SourceFile => ts.createSourceFile(file, code, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS)
+const parse = async (file: string, code: string): Promise<ts.SourceFile> => await parseSource(file, code)
 const REPO_ROOT = resolve(import.meta.dir, "..")
 
 const fakeSat = (varName: string, value: string): SmtRunResult => ({
@@ -25,9 +26,9 @@ const fakeSat = (varName: string, value: string): SmtRunResult => ({
 })
 
 describe("auth guard cross-file CFG/dataflow regressions (items 1-5)", () => {
-  test("1. dead && false const binding in standalone Express handler is flagged; live guard passes", () => {
+  test("1. dead && false const binding in standalone Express handler is flagged; live guard passes", async () => {
     const buggy = `
-import type { Request, Response } from "express"
+import type { Request, Response, NextFunction } from "express"
 /** @screenproof-identity */ declare function verifySession(req: Request): Promise<{ id: string } | null>
 /** @screenproof-persistence */ declare const db: { tenant: { update(a: unknown): Promise<void> } }
 /** @screenproof-mutation-route */
@@ -40,8 +41,8 @@ export async function archiveItem(req: Request, res: Response) {
 }
 `
     const safe = buggy.replace("const blocked = !allowed && false", "const blocked = !allowed")
-    const badObs = extractHttpAstObligations(ts, parse("routes/bad.ts", buggy), "routes/bad.ts")
-    const goodObs = extractHttpAstObligations(ts, parse("routes/good.ts", safe), "routes/good.ts")
+    const badObs = await extractHttpAstObligations(ts, await parse("routes/bad.ts", buggy), "routes/bad.ts")
+    const goodObs = await extractHttpAstObligations(ts, await parse("routes/good.ts", safe), "routes/good.ts")
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
     expect(badObs[0]!.inconclusive).toBeUndefined()
@@ -49,7 +50,7 @@ export async function archiveItem(req: Request, res: Response) {
     expect(goodObs[0]!.safe).toBe(true)
   })
 
-  test("2. Promise.all race starting DB write concurrently with auth is flagged; sequential await passes", () => {
+  test("2. Promise.all race starting DB write concurrently with auth is flagged; sequential await passes", async () => {
     const buggy = `
 import type { Context } from "hono"
 /** @screenproof-identity */ declare function verifyToken(raw: string | undefined): Promise<{ id: string } | null>
@@ -63,7 +64,6 @@ export async function launchJob(c: Context) {
 }
 `
     const safe = `
-import type { Context } from "hono"
 /** @screenproof-identity */ declare function verifyToken(raw: string | undefined): Promise<{ id: string } | null>
 /** @screenproof-persistence */ declare const db: { job: { create(a: unknown): Promise<{ id: string }> } }
 /** @screenproof-mutation-route */
@@ -75,17 +75,16 @@ export async function launchJob(c: Context) {
   return c.json({ id: job.id }, 201)
 }
 `
-    const badObs = extractHttpAstObligations(ts, parse("routes/race.ts", buggy), "routes/race.ts")
-    const goodObs = extractHttpAstObligations(ts, parse("routes/seq.ts", safe), "routes/seq.ts")
+    const badObs = await extractHttpAstObligations(ts, await parse("routes/race.ts", buggy), "routes/race.ts")
+    const goodObs = await extractHttpAstObligations(ts, await parse("routes/seq.ts", safe), "routes/seq.ts")
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
     expect(goodObs.length).toBe(1)
     expect(goodObs[0]!.safe).toBe(true)
   })
 
-  test("3. swallowed try/catch around configured auth guard is flagged; early return in catch passes", () => {
+  test("3. swallowed try/catch around configured auth guard is flagged; early return in catch passes", async () => {
     const buggy = `
-import type { Request, Response } from "express"
 declare function enforceRole(req: Request, role: string): Promise<void>
 declare const logger: { warn(m: string): void }
 /** @screenproof-persistence */ declare const db: { flag: { update(a: unknown): Promise<void> } }
@@ -101,8 +100,8 @@ export async function flipFlag(req: Request, res: Response) {
 }
 `
     const safe = buggy.replace('logger.warn("ignored")', 'return res.status(403).json({ error: "forbidden" })')
-    const badObs = extractHttpAstObligations(ts, parse("routes/swallow.ts", buggy), "routes/swallow.ts", { authFunctions: ["enforceRole"] })
-    const goodObs = extractHttpAstObligations(ts, parse("routes/rethrow.ts", safe), "routes/rethrow.ts", { authFunctions: ["enforceRole"] })
+    const badObs = await extractHttpAstObligations(ts, await parse("routes/swallow.ts", buggy), "routes/swallow.ts", { authFunctions: ["enforceRole"] })
+    const goodObs = await extractHttpAstObligations(ts, await parse("routes/rethrow.ts", safe), "routes/rethrow.ts", { authFunctions: ["enforceRole"] })
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
     expect(goodObs.length).toBe(1)
@@ -113,7 +112,6 @@ export async function flipFlag(req: Request, res: Response) {
     const realMw = {
       path: "middleware/checkAdmin.ts",
       code: `
-import type { Request, Response, NextFunction } from "express"
 /** @screenproof-identity */ declare function verifyToken(t: string): Promise<{ role: string } | null>
 export async function checkAdmin(req: Request, res: Response, next: NextFunction) {
   const hdr = req.headers.authorization
@@ -127,7 +125,6 @@ export async function checkAdmin(req: Request, res: Response, next: NextFunction
     const noopMw = {
       path: "middleware/noopCheck.ts",
       code: `
-import type { Request, Response, NextFunction } from "express"
 export async function checkAdmin(_req: Request, _res: Response, next: NextFunction) {
   return next()
 }
@@ -219,14 +216,18 @@ export async function removeItem(id: string) {
     expect(safeRes.findings).toEqual([])
     expect(safeRes.proved.some((p) => p.ruleId === "nextjs/server-action-auth" && p.subject === "removeItem" && p.level === "smt-proved")).toBe(true)
 
-    const unkObs = extractNextjsObligations(ts, undefined, "app/items/actions.ts", actionFile("../../lib/unknownWrap").code, undefined, {
-      projectFiles: [unknownGuard],
-    }).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const unkObs = (
+      await extractNextjsObligations(ts, undefined, "app/items/actions.ts", actionFile("../../lib/unknownWrap").code, undefined, {
+        projectFiles: [unknownGuard],
+      })
+    ).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(unkObs[0]?.authVerdict).toBe("inconclusive")
 
-    const badObs = extractNextjsObligations(ts, undefined, "app/items/actions.ts", actionFile("../../lib/noopWrap").code, undefined, {
-      projectFiles: [noopGuard],
-    }).filter((o) => o.ruleId === "nextjs/server-action-auth")
+    const badObs = (
+      await extractNextjsObligations(ts, undefined, "app/items/actions.ts", actionFile("../../lib/noopWrap").code, undefined, {
+        projectFiles: [noopGuard],
+      })
+    ).filter((o) => o.ruleId === "nextjs/server-action-auth")
     expect(badObs[0]?.authVerdict).toBe("error")
   }, 30_000)
 })
@@ -234,7 +235,6 @@ export async function removeItem(id: string) {
 describe("SSRF, path traversal, and witness replay regressions (items 6-10)", () => {
   test("6. Set alias mutation via .toString() sink invalidates allowlist; immutable Set passes", async () => {
     const buggy = `
-import type { Request, Response } from "express"
 const ALLOWED = new Set<string>(["api.example.org"])
 export async function proxy(req: Request, res: Response) {
   const parsed = new URL(String(req.query.url ?? ""))
@@ -246,8 +246,8 @@ export async function proxy(req: Request, res: Response) {
 }
 `
     const safe = buggy.replace('const alias = ALLOWED\n  if (req.query.extra === "1") alias.add(parsed.hostname)\n', "")
-    const badObs = await extractHttpGuardObligations(ts, parse("proxy.ts", buggy), "proxy.ts", {})
-    const goodObs = await extractHttpGuardObligations(ts, parse("safe.ts", safe), "safe.ts", {})
+    const badObs = await extractHttpGuardObligations(ts, await parse("proxy.ts", buggy), "proxy.ts", {})
+    const goodObs = await extractHttpGuardObligations(ts, await parse("safe.ts", safe), "safe.ts", {})
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
     expect(validateSsrfWitness(badObs[0]!.counterexample ?? "", [])).toBe(true)
@@ -257,7 +257,6 @@ export async function proxy(req: Request, res: Response) {
 
   test("7. URL hostname rewrite after guard invalidates domination; unmodified URL passes", async () => {
     const buggy = `
-import type { Context } from "hono"
 export async function preview(c: Context) {
   const target = new URL(c.req.query("url") ?? "")
   if (target.protocol !== "https:" || target.hostname !== "cdn.example.org") return c.json({}, 403)
@@ -267,8 +266,8 @@ export async function preview(c: Context) {
 }
 `
     const safe = buggy.replace('const mirror = c.req.query("mirror")\n  if (mirror) target.hostname = mirror\n', "")
-    const badObs = await extractHttpGuardObligations(ts, parse("prev.ts", buggy), "prev.ts", {})
-    const goodObs = await extractHttpGuardObligations(ts, parse("prev-ok.ts", safe), "prev-ok.ts", {})
+    const badObs = await extractHttpGuardObligations(ts, await parse("prev.ts", buggy), "prev.ts", {})
+    const goodObs = await extractHttpGuardObligations(ts, await parse("prev-ok.ts", safe), "prev-ok.ts", {})
     expect(badObs.length).toBe(1)
     expect(badObs[0]!.safe).toBe(false)
     expect(goodObs.length).toBe(1)
@@ -277,7 +276,6 @@ export async function preview(c: Context) {
 
   test("8. dynamic attacker-controlled base path fails containment with replay-verified Z3 witness", async () => {
     const code = `
-import type { Request, Response } from "express"
 import { readFile } from "node:fs/promises"
 export async function readAsset(req: Request, res: Response) {
   const dir = String(req.query.dir ?? "/srv/assets")
@@ -287,7 +285,7 @@ export async function readAsset(req: Request, res: Response) {
   return res.status(200).send(await readFile(full, "utf8"))
 }
 `
-    const obs = await extractHttpGuardObligations(ts, parse("files.ts", code), "files.ts", {})
+    const obs = await extractHttpGuardObligations(ts, await parse("files.ts", code), "files.ts", {})
     expect(obs.length).toBe(1)
     expect(obs[0]!.safe).toBe(false)
     expect(obs[0]!.proofLevel).toBe("smt-proved")
@@ -298,8 +296,6 @@ export async function readAsset(req: Request, res: Response) {
 
   test("9. constant path.resolve('/srv/uploads') folds cleanly; relative path.resolve('uploads') stays inconclusive", async () => {
     const absCode = `
-import type { Request, Response } from "express"
-import { readFile } from "node:fs/promises"
 import path from "node:path"
 const ROOT = path.resolve("/srv/uploads")
 export async function dl(req: Request, res: Response) {
@@ -309,8 +305,8 @@ export async function dl(req: Request, res: Response) {
 }
 `
     const relCode = absCode.replace('path.resolve("/srv/uploads")', 'path.resolve("uploads")')
-    const absObs = await extractHttpGuardObligations(ts, parse("dl.ts", absCode), "dl.ts", {})
-    const relObs = await extractHttpGuardObligations(ts, parse("dl-rel.ts", relCode), "dl-rel.ts", {})
+    const absObs = await extractHttpGuardObligations(ts, await parse("dl.ts", absCode), "dl.ts", {})
+    const relObs = await extractHttpGuardObligations(ts, await parse("dl-rel.ts", relCode), "dl-rel.ts", {})
     expect(absObs.length).toBe(1)
     expect(absObs[0]!.safe).toBe(true)
     expect(relObs.length).toBe(1)

@@ -1,3 +1,4 @@
+import { mapAsync } from "../lang/ts/async"
 import type { SingleCallbackFixedPoint } from "./symbolic-reactive-fixed-point"
 import type { ProofLevel } from "../receipt"
 import type { ReactiveCallback, ReactiveProgram, ReactiveValue } from "./symbolic-reactive-program"
@@ -114,14 +115,14 @@ const sameObservation = (before: ReactiveValue, after: ReactiveValue, arraySourc
   return [...before.fields].every(([k, val]) => Object.is(val, after.fields.get(k)))
 }
 
-const initialState = (program: ReactiveProgram, nodes: readonly Node[], externals: ReadonlyMap<string, ReactiveValue>, forced: number | undefined): SearchState => {
+const initialState = async (program: ReactiveProgram, nodes: readonly Node[], externals: ReadonlyMap<string, ReactiveValue>, forced: number | undefined): Promise<SearchState> => {
   const ctx = reactiveRuntime(program, externals)
   const relevant = new Set(nodes.flatMap((n) => [...tracked(n), ...n.access.writes]))
   // Initialize declared cells in source order. Unused opaque initializers cannot
   // make the independent component inconclusive.
   for (const [id, c] of program.cells) {
     try {
-      ctx.values.set(id, evaluate(c.initial, ctx))
+      ctx.values.set(id, await evaluate(c.initial, ctx))
     } catch (e) {
       if (relevant.has(id)) throw e
     }
@@ -132,7 +133,7 @@ const initialState = (program: ReactiveProgram, nodes: readonly Node[], external
   for (const [i, n] of nodes.entries()) {
     if (n.site.source !== undefined) {
       resetRun(ctx, true)
-      const val = executeReactiveFunction(ctx, n.site.source, [])
+      const val = await executeReactiveFunction(ctx, n.site.source, [])
       if (ctx.events.some((event) => event.kind !== "read")) throw new OpaqueReactiveExecution("A Vue watch source performs a side effect")
       reads.push(readEvents(ctx.events))
       observations.push(n.site.immediate ? undefined : val)
@@ -158,7 +159,7 @@ const initialState = (program: ReactiveProgram, nodes: readonly Node[], external
 const switchOld = (value: ReactiveValue): ReactiveValue =>
   typeof value === "number" ? (value === 0 ? 1 : 0) : typeof value === "string" ? (value === "" ? "x" : "") : typeof value === "boolean" ? !value : undefined
 
-const step = (program: ReactiveProgram, nodes: readonly Node[], state: SearchState, at: number, externals: ReadonlyMap<string, ReactiveValue>): SearchState => {
+const step = async (program: ReactiveProgram, nodes: readonly Node[], state: SearchState, at: number, externals: ReadonlyMap<string, ReactiveValue>): Promise<SearchState> => {
   const n = nodes[at]!
   const ctx = reactiveRuntime(program, externals)
   for (const [id, v] of state.values) ctx.values.set(id, v)
@@ -171,7 +172,7 @@ const step = (program: ReactiveProgram, nodes: readonly Node[], state: SearchSta
   const counts = [...state.counts]
   counts[at] = (counts[at] ?? 0) + 1
   if (n.site.source !== undefined) {
-    const newVal = executeReactiveFunction(ctx, n.site.source, [])
+    const newVal = await executeReactiveFunction(ctx, n.site.source, [])
     if (ctx.events.some((event) => event.kind !== "read")) throw new OpaqueReactiveExecution("A Vue watch source performs a side effect")
     reads[at] = readEvents(ctx.events)
     const oldVal = isForced ? switchOld(newVal) : observations[at]
@@ -180,14 +181,14 @@ const step = (program: ReactiveProgram, nodes: readonly Node[], state: SearchSta
     resetRun(ctx, false)
     if (notify) {
       try {
-        executeReactiveFunction(ctx, n.site.fn, [newVal, oldVal])
+        await executeReactiveFunction(ctx, n.site.fn, [newVal, oldVal])
       } catch (err) {
         if (!isReactiveThrow(err)) throw err
       }
     }
   } else {
     try {
-      executeReactiveFunction(ctx, n.site.fn, [])
+      await executeReactiveFunction(ctx, n.site.fn, [])
     } catch (err) {
       if (!isReactiveThrow(err)) throw err
     }
@@ -233,12 +234,18 @@ const traceText = (state: SearchState, start: string): string => {
   return `${start}. ${state.trace.length} runs: ${trace.join(" → ")}.`
 }
 
-const search = (program: ReactiveProgram, nodes: readonly Node[], external: ReadonlyMap<string, ReactiveValue>, forced: number | undefined, ordered: boolean): CycleDecision => {
+const search = async (
+  program: ReactiveProgram,
+  nodes: readonly Node[],
+  external: ReadonlyMap<string, ReactiveValue>,
+  forced: number | undefined,
+  ordered: boolean
+): Promise<CycleDecision> => {
   const start = forced === undefined ? "After registration" : `After an external notification of watcher ${forced + 1} at its declared value`
   const active = new Set<string>()
   const done = new Map<string, number>()
   let explored = 0
-  const visit = (state: SearchState): CycleDecision | undefined => {
+  const visit = async (state: SearchState): Promise<CycleDecision | undefined> => {
     if (state.pending.length === 0) return undefined
     const key = stateKey(state, ordered)
     if (active.has(key)) return result("refuted", "model-checked", "A reachable reactive state repeats with pending work.", traceText(state, start))
@@ -258,7 +265,7 @@ const search = (program: ReactiveProgram, nodes: readonly Node[], external: Read
     for (const next of ordered ? state.pending.slice(0, 1) : state.pending) {
       let outcome: CycleDecision | undefined
       try {
-        outcome = visit(step(program, nodes, state, next, external))
+        outcome = await visit(await step(program, nodes, state, next, external))
       } catch (e) {
         if (!(e instanceof OpaqueReactiveExecution)) throw e
         outcome = result("unknown", "unverified", e.message)
@@ -271,14 +278,17 @@ const search = (program: ReactiveProgram, nodes: readonly Node[], external: Read
     return unknown
   }
   try {
-    return visit(initialState(program, nodes, external, forced)) ?? result("proved", "model-checked", `All ${explored} reachable callback states settle after the modeled trigger.`)
+    return (
+      (await visit(await initialState(program, nodes, external, forced))) ??
+      result("proved", "model-checked", `All ${explored} reachable callback states settle after the modeled trigger.`)
+    )
   } catch (e) {
     if (!(e instanceof OpaqueReactiveExecution)) throw e
     return result("unknown", "unverified", e.message)
   }
 }
 
-const analyzeComponent = (program: ReactiveProgram, nodes: readonly Node[]): CycleDecision => {
+const analyzeComponent = async (program: ReactiveProgram, nodes: readonly Node[]): Promise<CycleDecision> => {
   const inputs = [...program.external].filter(([id]) => !id.startsWith("comparator:"))
   const finite = inputs.filter(([, t]) => t === "boolean")
   const unboundedInputs = inputs.filter(([, t]) => t !== "boolean")
@@ -290,9 +300,9 @@ const analyzeComponent = (program: ReactiveProgram, nodes: readonly Node[]): Cyc
   for (let bits = 0; bits < 2 ** finite.length; bits++) {
     const values = new Map<string, ReactiveValue>(finite.map(([id], i) => [id, (bits & (1 << i)) !== 0]))
     for (const trigger of forced) {
-      const first = search(program, nodes, values, trigger, true)
+      const first = await search(program, nodes, values, trigger, true)
       if (first.status === "refuted") return first
-      const all = search(program, nodes, values, trigger, false)
+      const all = await search(program, nodes, values, trigger, false)
       if (all.status === "refuted") {
         pending ??= result("unknown", "unverified", "A callback order beyond the verified runtime scheduler can keep pending work.", all.counterexample)
       } else if (all.status === "unknown") pending ??= all
@@ -305,11 +315,11 @@ const analyzeComponent = (program: ReactiveProgram, nodes: readonly Node[]): Cyc
   return latest ?? result("unknown", "unverified", "No reactive transition was established.")
 }
 
-export const analyzeReactiveCycles = (program: ReactiveProgram): readonly ReactiveCycleSite[] => {
+export const analyzeReactiveCycles = async (program: ReactiveProgram): Promise<readonly ReactiveCycleSite[]> => {
   const nodes = program.callbacks.filter((site) => site.kind !== "derived").map((site) => accessFor(program, site))
   const edges = influences(nodes)
   const outcomeByComponent = new Map<string, CycleDecision>()
-  return nodes.map((node, i) => {
+  return await mapAsync(nodes, async (node, i) => {
     const ancestors = ancestorsOf(edges, i)
     const component = [...ancestors].filter((id) => id === i || reaches(edges, i, id)).sort((a, b) => a - b)
     const participates = reaches(edges, i, i)
@@ -323,10 +333,10 @@ export const analyzeReactiveCycles = (program: ReactiveProgram): readonly Reacti
       const prior = outcomeByComponent.get(key)
       decision =
         prior ??
-        analyzeComponent(
+        (await analyzeComponent(
           program,
           involved.map((index) => nodes[index]!)
-        )
+        ))
       if (prior === undefined) outcomeByComponent.set(key, decision)
       // Running only the setup value cannot justify paths from later inputs.
       if (decision.status === "proved" && unresolved.length && node.site.kind === "watch")

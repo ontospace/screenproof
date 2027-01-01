@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import type { TsNode } from "../ast-utils"
 import { value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 
@@ -5,41 +6,41 @@ import { value, type FloatModel, type FlowState, type Fn, type Value } from "./f
 // used in defaults and shorthand properties. Locals and parameter slots are
 // allocated anew by the called function. A same-name caller is not a capture.
 const freeReads = new WeakMap<Fn, ReadonlySet<string>>()
-export const capturedCells = (m: FloatModel, fn: Fn): ReadonlySet<string> => {
+export const capturedCells = async (m: FloatModel, fn: Fn): Promise<ReadonlySet<string>> => {
   const existing = freeReads.get(fn)
   if (existing) return existing
   const { ts, prog } = m
   const found = new Set<string>()
-  const walk = (n: TsNode): void => {
+  const walk = async (n: TsNode): Promise<void> => {
     if (ts.isTypeNode(n)) return
     if (ts.isIdentifier(n)) {
       if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) return
       let read: TsNode = n
       if (ts.isShorthandPropertyAssignment(n.parent)) {
-        const d = prog.checker.getShorthandAssignmentValueSymbol(n.parent)?.valueDeclaration
+        const d = (await prog.checker.getShorthandAssignmentValueSymbol(n.parent))?.valueDeclaration
         if (d && (ts.isVariableDeclaration(d) || ts.isParameter(d) || ts.isBindingElement(d) || ts.isFunctionDeclaration(d)) && d.name) read = d.name
       }
-      const symbol = prog.symbolOf(read)
+      const symbol = await prog.symbolOf(read)
       const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
       if (decl && decl.getSourceFile() === fn.getSourceFile() && decl.pos >= fn.pos && decl.end <= fn.end && decl !== fn) return
-      const key = prog.symbolId(read)
+      const key = await prog.symbolId(read)
       if (key !== undefined) found.add(key)
       return
     }
-    ts.forEachChild(n, walk)
+    await forEachChildAsync(n, walk)
   }
   for (const arg of fn.parameters) {
-    if (arg.initializer) walk(arg.initializer)
-    if (!ts.isIdentifier(arg.name)) walk(arg.name)
+    if (arg.initializer) await walk(arg.initializer)
+    if (!ts.isIdentifier(arg.name)) await walk(arg.name)
   }
-  if (fn.body) walk(fn.body)
+  if (fn.body) await walk(fn.body)
   freeReads.set(fn, found)
   return found
 }
 
-export const classCallableCaptures = (m: FloatModel, s: FlowState, fn: Fn): Value[] => {
+export const classCallableCaptures = async (m: FloatModel, s: FlowState, fn: Fn): Promise<Value[]> => {
   const result: Value[] = []
-  for (const name of capturedCells(m, fn)) {
+  for (const name of await capturedCells(m, fn)) {
     const v = s.cells.get(name)
     if (v && (v.kind === "fn" || v.kind === "ref")) result.push(v)
   }
@@ -48,7 +49,7 @@ export const classCallableCaptures = (m: FloatModel, s: FlowState, fn: Fn): Valu
 
 /** Trace identities that a captured value or aliased container can reach.
  * An array view owns a snapshot whose elements can still alias live objects. */
-export const classRefGraph = (s: FlowState, roots: Iterable<Value>, captures?: (fn: Fn) => Iterable<Value>): Set<number> => {
+export const classRefGraph = async (s: FlowState, roots: Iterable<Value>, captures?: (fn: Fn) => Iterable<Value> | Promise<Iterable<Value>>): Promise<Set<number>> => {
   const found = new Set<number>()
   const functions = new Set<Value>()
   const queue = [...roots]
@@ -59,7 +60,7 @@ export const classRefGraph = (s: FlowState, roots: Iterable<Value>, captures?: (
       functions.add(v)
       if (v.binding) queue.push(v.binding.receiver, ...v.binding.head)
       for (const cap of v.scope?.bindings.values() ?? []) if (cap !== null) queue.push(cap)
-      if (captures) for (const cap of captures(v.fn)) queue.push(cap)
+      if (captures) for (const cap of await captures(v.fn)) queue.push(cap)
     }
     if (v.kind !== "ref" || found.has(v.id)) continue
     found.add(v.id)

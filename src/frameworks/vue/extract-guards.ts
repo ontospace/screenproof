@@ -88,7 +88,7 @@ const vueParseCond = (ts: TsModule, e: TsExpression, neg: boolean, isRef: (name:
   if (a?.kind === "node") out.push({ lhs: a.name, op: neg ? "falsy" : "truthy" })
 }
 
-const vueExits = (ts: TsModule, s: import("typescript").Statement): boolean => {
+const vueExits = (ts: TsModule, s: import("../../lang/ts").Statement): boolean => {
   if (ts.isReturnStatement(s) || ts.isThrowStatement(s)) return true
   if (!ts.isBlock(s)) return false
   const last = s.statements[s.statements.length - 1]

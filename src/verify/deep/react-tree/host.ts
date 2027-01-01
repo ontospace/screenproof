@@ -139,19 +139,19 @@ export const deepReactHost: RuntimeAdapter = {
   iterate(state, target) {
     return entries(state, target)
   },
-  call(rt, state, frame, node, target, args) {
+  async call(rt, state, frame, node, target, args) {
     if (
       target.kind === "atom" &&
       rt.program.ts.isCallExpression(node) &&
-      rt.program.isPromiseType(node) &&
+      (await rt.program.isPromiseType(node)) &&
       args.every((v) => v.kind !== "setter" && v.kind !== "function" && v.kind !== "heap" && v.kind !== "api")
     )
       return done<Value>(state, { ...atom(fresh(state, "external promise"), target.label, "input", "object"), intrinsic: "external-promise" })
     if (target.kind !== "api") return undefined
     if (target.name === "global:Symbol") return done(state, api("symbol:local:" + fresh(state, "symbol")))
-    const request = requestCall(rt, state, frame, node, target, args)
+    const request = await requestCall(rt, state, frame, node, target, args)
     if (request) return request
-    const store = zustandCall(rt, state, frame, node, target, args)
+    const store = await zustandCall(rt, state, frame, node, target, args)
     if (store !== undefined) return store
     const collection = collectionHostCall(state, node, target.name, args, target.receiver)
     if (collection !== undefined) return collection
@@ -174,7 +174,7 @@ export const deepReactHost: RuntimeAdapter = {
     if (target.name === "host:mount" || target.name === "host:hydrateRoot" || target.name.startsWith("host:renderTo")) return done(state, UNDEFINED)
     if (target.name === "host:flushSync") {
       if (args[0] === undefined) return done(state, UNDEFINED)
-      return invoke(rt, state, frame, node, args[0], [])
+      return await invoke(rt, state, frame, node, args[0], [])
     }
     if (target.name === "react:memo" && args[0]?.kind === "function")
       return done(state, {
@@ -199,9 +199,9 @@ export const deepReactHost: RuntimeAdapter = {
       return done(state, arrayValue(state, [args[1] ?? UNDEFINED, { kind: "api", name: "host:action", receiver: payload, owner: rt.instanceKey ?? "" }, literal(false)]))
     }
     if (target.name === "host:action" && target.receiver !== undefined) {
-      const action = readMember(rt, state, target.receiver, "function", node)
-      const previous = readMember(rt, state, target.receiver, "state", node)
-      return invoke(rt, state, frame, node, action, [previous, ...args]).flatMap((out) => {
+      const action = await readMember(rt, state, target.receiver, "function", node)
+      const previous = await readMember(rt, state, target.receiver, "state", node)
+      return (await invoke(rt, state, frame, node, action, [previous, ...args])).flatMap((out) => {
         if (out.kind === "await") return [out]
         out.state.events?.push({
           kind: "action-result",
@@ -221,7 +221,7 @@ export const deepReactHost: RuntimeAdapter = {
       const scope = state.transitionScope
       state.transitionScope = node
       state.transitionOrigin = origin ?? node
-      return invoke(rt, state, frame, node, args[0], []).flatMap((result) => {
+      return (await invoke(rt, state, frame, node, args[0], [])).flatMap((result) => {
         result.state.transitionOrigin = origin
         result.state.transitionScope = scope
         if (result.kind === "await") return [result]
@@ -238,7 +238,7 @@ export const deepReactHost: RuntimeAdapter = {
       })
     }
     if (target.name.startsWith("map:") && target.receiver?.kind === "heap") {
-      return mapOperation(rt, state, node, target.receiver, target.name.slice(4), args)
+      return await mapOperation(rt, state, node, target.receiver, target.name.slice(4), args)
     }
     if (!target.name.startsWith("set:") || target.receiver === undefined) return undefined
     const receiver = target.receiver
@@ -247,7 +247,7 @@ export const deepReactHost: RuntimeAdapter = {
     const first = args[0] ?? UNDEFINED
     const method = target.name.slice("set:".length)
     if (method === "forEach") {
-      const visit = (s: RunState, seen: readonly Value[]): ReturnType<typeof invoke> => {
+      const visit = async (s: RunState, seen: readonly Value[]): Promise<Awaited<ReturnType<typeof invoke>>> => {
         const current = entries(s, receiver) ?? []
         const item = current.find((v) => !seen.some((x) => sameValueZero(v, x) === true))
         if (item === undefined) return done(s, UNDEFINED)
@@ -255,9 +255,9 @@ export const deepReactHost: RuntimeAdapter = {
           gap(s, node, "Set iteration exceeded 32 distinct entries.")
           return done(s, UNDEFINED)
         }
-        return chain(invoke(rt, s, frame, node, first, [item, item, receiver]), (a) => visit(a, [...seen, item]))
+        return await chain(await invoke(rt, s, frame, node, first, [item, item, receiver]), async (a) => await visit(a, [...seen, item]))
       }
-      return visit(state, [])
+      return await visit(state, [])
     }
     if (method === "values" || method === "keys") {
       gap(state, node, "An escaping Set iterator has no execution model.")

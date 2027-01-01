@@ -1,4 +1,5 @@
-import type { Identifier, PropertyName } from "typescript"
+import { flatMapAsync, mapAsync, reduceAsync } from "../../../lang/ts/async"
+import type { Identifier, PropertyName } from "../../../lang/ts"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../ast-utils"
 import { allocateArray, browserGlobal, executeBuiltin, expressionCut, ITERATORS, readProperty, writeProperty } from "./execution-browser"
 import {
@@ -42,60 +43,62 @@ export const branch = (state: State, test: ReturnType<typeof truth>): readonly {
     return constrained === undefined ? [] : [{ state: constrained, answer }]
   })
 
-const identifier = (ctx: ExecutionContext, state: State, node: Identifier): Value => {
+const identifier = async (ctx: ExecutionContext, state: State, node: Identifier): Promise<Value> => {
   const { ts, checker } = ctx.program
-  const key = symbolKey(ctx, node, node.text)
+  const key = await symbolKey(ctx, node, node.text)
   if (state.env.has(key)) return state.env.get(key)
-  const importDecl = checker.getSymbolAtLocation(node)?.declarations?.[0]
+  const importDecl = (await checker.getSymbolAtLocation(node))?.declarations?.[0]
   if (importDecl && (ts.isImportSpecifier(importDecl) || ts.isNamespaceImport(importDecl) || ts.isImportClause(importDecl))) {
     let root: TsNode = importDecl
     while (!ts.isImportDeclaration(root) && root.parent) root = root.parent
     if (ts.isImportDeclaration(root) && ts.isStringLiteral(root.moduleSpecifier) && root.moduleSpecifier.text === "react")
       return ts.isImportSpecifier(importDecl) ? browserGlobal(importDecl.propertyName?.text ?? importDecl.name.text) : browserGlobal("React")
   }
-  const declaration = ctx.program.symbolOf(node)?.valueDeclaration
+  const declaration = (await ctx.program.symbolOf(node))?.valueDeclaration
   if (declaration && isFunctionNode(ctx.program, declaration)) return callRef(declaration)
   if (!declaration || declaration.getSourceFile().fileName.includes("/__sp_dataflow_lib/")) return browserGlobal(node.text)
   return { kind: "external", id: key }
 }
 
-const evaluateList = (ctx: ExecutionContext, state: State, expressions: readonly TsExpression[]): ValueList[] =>
-  expressions.reduce<ValueList[]>(
-    (paths, expression) =>
+const evaluateList = async (ctx: ExecutionContext, state: State, expressions: readonly TsExpression[]): Promise<ValueList[]> =>
+  await reduceAsync<TsExpression, ValueList[]>(
+    expressions,
+    async (paths, expression) =>
       capPaths(
         ctx,
-        paths.flatMap(({ state: current, values }) => evaluate(ctx, current, expression).map((p) => ({ state: p.state, values: [...values, p.value] })))
+        await flatMapAsync(paths, async ({ state: current, values }) => (await evaluate(ctx, current, expression)).map((p) => ({ state: p.state, values: [...values, p.value] })))
       ),
     [{ state, values: [] }]
   )
 
-const nameOf = (ctx: ExecutionContext, state: State, name: PropertyName): Path[] => {
+const nameOf = async (ctx: ExecutionContext, state: State, name: PropertyName): Promise<Path[]> => {
   const { ts } = ctx.program
-  if (ts.isComputedPropertyName(name)) return evaluate(ctx, state, name.expression)
+  if (ts.isComputedPropertyName(name)) return await evaluate(ctx, state, name.expression)
   return [{ state, value: name.text }]
 }
 
-const evaluateObject = (ctx: ExecutionContext, state: State, node: import("typescript").ObjectLiteralExpression): Path[] => {
+const evaluateObject = async (ctx: ExecutionContext, state: State, node: import("../../../lang/ts").ObjectLiteralExpression): Promise<Path[]> => {
   const { ts } = ctx.program
   const receiver: Reference = { kind: "object", id: fresh(ctx, "object") }
-  const paths = node.properties.reduce<State[]>(
-    (states, property) =>
+  const paths = await reduceAsync(
+    node.properties,
+    async (states, property) =>
       capPaths(
         ctx,
-        states.flatMap((current) => {
+        await flatMapAsync(states, async (current) => {
           if (ts.isSpreadAssignment(property)) {
-            return evaluate(ctx, current, property.expression).map((p) => {
+            return (await evaluate(ctx, current, property.expression)).map((p) => {
               if (!isReference(p.value) || p.value.kind !== "object") issue(p.state, "Object spread source cannot be resolved.")
               else for (const [key, value] of p.state.heap.get(p.value.id) ?? []) putProperty(p.state, receiver, key, value)
               return p.state
             })
           }
           if (ts.isShorthandPropertyAssignment(property)) {
-            putProperty(current, receiver, property.name.text, identifier(ctx, current, property.name))
+            putProperty(current, receiver, property.name.text, await identifier(ctx, current, property.name))
             return [current]
           }
           if (ts.isMethodDeclaration(property) && isFunctionNode(ctx.program, property)) {
-            return nameOf(ctx, current, property.name).map((p) => {
+            return (await nameOf(ctx, current, property.name)).map((p) => {
               const key = keyOf(p.value)
               if (key !== undefined) putProperty(p.state, receiver, key, callRef(property))
               else issue(p.state, "Object method has an unresolved computed name.")
@@ -106,8 +109,8 @@ const evaluateObject = (ctx: ExecutionContext, state: State, node: import("types
             issue(current, "Object accessor cannot be lowered.")
             return [current]
           }
-          return nameOf(ctx, current, property.name).flatMap((name) =>
-            evaluate(ctx, name.state, property.initializer).map((p) => {
+          return await flatMapAsync(await nameOf(ctx, current, property.name), async (name) =>
+            (await evaluate(ctx, name.state, property.initializer)).map((p) => {
               const key = keyOf(name.value)
               if (key !== undefined) putProperty(p.state, receiver, key, p.value)
               else issue(p.state, "Object property has an unresolved computed name.")
@@ -121,43 +124,43 @@ const evaluateObject = (ctx: ExecutionContext, state: State, node: import("types
   return paths.map((next) => ({ state: next, value: receiver }))
 }
 
-const properties = (
+const properties = async (
   ctx: ExecutionContext,
   state: State,
-  node: import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression
-): { readonly state: State; readonly recv: Value; readonly key: string | undefined }[] => {
+  node: import("../../../lang/ts").PropertyAccessExpression | import("../../../lang/ts").ElementAccessExpression
+): Promise<{ readonly state: State; readonly recv: Value; readonly key: string | undefined }[]> => {
   const { ts } = ctx.program
-  return evaluate(ctx, state, node.expression).flatMap((p) => {
+  return await flatMapAsync(await evaluate(ctx, state, node.expression), async (p) => {
     const receivers = node.questionDotToken === undefined ? [{ state: p.state, answer: false }] : branch(p.state, nullish(p.value))
-    return receivers.flatMap(({ state: current, answer }) => {
+    return await flatMapAsync(receivers, async ({ state: current, answer }) => {
       if (answer) return [{ state: current, recv: undefined as Value, key: undefined }]
       if (ts.isPropertyAccessExpression(node)) return [{ state: current, recv: p.value, key: node.name.text }]
-      return evaluate(ctx, current, node.argumentExpression).map((key) => ({ state: key.state, recv: p.value, key: keyOf(key.value) }))
+      return (await evaluate(ctx, current, node.argumentExpression)).map((key) => ({ state: key.state, recv: p.value, key: keyOf(key.value) }))
     })
   })
 }
 
-type Target = { readonly state: State; readonly get: () => Value; readonly put: (state: State, value: Value) => void }
+type Target = { readonly state: State; readonly get: () => Promise<Value>; readonly put: (state: State, value: Value) => void }
 
-const targets = (ctx: ExecutionContext, state: State, expr: TsExpression): Target[] => {
+const targets = async (ctx: ExecutionContext, state: State, expr: TsExpression): Promise<Target[]> => {
   const { ts } = ctx.program
   const node = unwrapExpr(ts, expr)
   if (ts.isIdentifier(node)) {
-    const key = symbolKey(ctx, node, node.text)
-    return [{ state, get: () => identifier(ctx, state, node), put: (s, v) => s.env.set(key, v) }]
+    const key = await symbolKey(ctx, node, node.text)
+    return [{ state, get: async () => await identifier(ctx, state, node), put: (s, v) => s.env.set(key, v) }]
   }
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-    return properties(ctx, state, node).map((p) => {
+    return (await properties(ctx, state, node)).map((p) => {
       const { recv, key } = p
       if (key !== undefined && isReference(recv)) {
-        return { state: p.state, get: () => readProperty(ctx, p.state, node, recv, key), put: (s, v) => writeProperty(s, node, recv, key, v) }
+        return { state: p.state, get: async () => readProperty(ctx, p.state, node, recv, key), put: (s, v) => writeProperty(s, node, recv, key, v) }
       }
       issue(p.state, "Assignment receiver or property key is unresolved.")
-      return { state: p.state, get: () => unknown(fresh(ctx, "assignment")), put: () => {} }
+      return { state: p.state, get: async () => unknown(fresh(ctx, "assignment")), put: () => {} }
     })
   }
   issue(state, `Assignment form ${ts.SyntaxKind[node.kind]} cannot be lowered.`)
-  return [{ state, get: () => undefined, put: () => {} }]
+  return [{ state, get: async () => undefined, put: () => {} }]
 }
 
 const primitiveOperation = (ctx: ExecutionContext, kind: TsNode["kind"], left: Value, right: Value): Value => {
@@ -237,17 +240,17 @@ const primitiveOperation = (ctx: ExecutionContext, kind: TsNode["kind"], left: V
   }
 }
 
-const binary = (ctx: ExecutionContext, state: State, node: import("typescript").BinaryExpression): Path[] => {
+const binary = async (ctx: ExecutionContext, state: State, node: import("../../../lang/ts").BinaryExpression): Promise<Path[]> => {
   const k = ctx.program.ts.SyntaxKind
   const op = node.operatorToken.kind
   if (op >= k.FirstAssignment && op <= k.LastAssignment) {
-    return targets(ctx, state, node.left).flatMap((target) => {
-      const prior = op === k.EqualsToken ? undefined : target.get()
+    return await flatMapAsync(await targets(ctx, state, node.left), async (target) => {
+      const prior = op === k.EqualsToken ? undefined : await target.get()
       const logical = op === k.AmpersandAmpersandEqualsToken || op === k.BarBarEqualsToken || op === k.QuestionQuestionEqualsToken
       const assignTest = op === k.QuestionQuestionEqualsToken ? nullish(prior) : op === k.BarBarEqualsToken ? negate(truth(prior)) : truth(prior)
-      return (logical ? branch(target.state, assignTest) : [{ state: target.state, answer: true }]).flatMap((p) => {
+      return await flatMapAsync(logical ? branch(target.state, assignTest) : [{ state: target.state, answer: true }], async (p) => {
         if (!p.answer) return [{ state: p.state, value: prior }]
-        return evaluate(ctx, p.state, node.right).map((rhs) => {
+        return (await evaluate(ctx, p.state, node.right)).map((rhs) => {
           const value = logical || op === k.EqualsToken ? rhs.value : primitiveOperation(ctx, op, prior, rhs.value)
           if (rhs.state.completion === "normal") target.put(rhs.state, value)
           return { state: rhs.state, value }
@@ -255,49 +258,50 @@ const binary = (ctx: ExecutionContext, state: State, node: import("typescript").
       })
     })
   }
-  return evaluate(ctx, state, node.left).flatMap((left) => {
+  return await flatMapAsync(await evaluate(ctx, state, node.left), async (left) => {
     if (op === k.AmpersandAmpersandToken || op === k.BarBarToken || op === k.QuestionQuestionToken) {
       const test = op === k.QuestionQuestionToken ? nullish(left.value) : op === k.BarBarToken ? negate(truth(left.value)) : truth(left.value)
-      return branch(left.state, test).flatMap((p) => (p.answer ? evaluate(ctx, p.state, node.right) : [{ state: p.state, value: left.value }]))
+      return await flatMapAsync(branch(left.state, test), async (p) => (p.answer ? await evaluate(ctx, p.state, node.right) : [{ state: p.state, value: left.value }]))
     }
-    return evaluate(ctx, left.state, node.right).map((right) => ({ state: right.state, value: primitiveOperation(ctx, op, left.value, right.value) }))
+    return (await evaluate(ctx, left.state, node.right)).map((right) => ({ state: right.state, value: primitiveOperation(ctx, op, left.value, right.value) }))
   })
 }
 
-export const invoke = (ctx: ExecutionContext, state: State, node: TsNode, fn: Value, args: readonly Value[]): Path[] => {
+export const invoke = async (ctx: ExecutionContext, state: State, node: TsNode, fn: Value, args: readonly Value[]): Promise<Path[]> => {
   if (state.completion !== "normal") return [{ state, value: undefined }]
-  if (isKind(fn, "function")) return ctx.execFunction(state, fn, args)
+  if (isKind(fn, "function")) return await ctx.execFunction(state, fn, args)
   if (isKind(fn, "builtin")) {
-    if (fn.api.startsWith("array.") && ITERATORS.has(fn.api.slice(6))) return ctx.iterateCall(state, node, fn, args)
+    if (fn.api.startsWith("array.") && ITERATORS.has(fn.api.slice(6))) return await ctx.iterateCall(state, node, fn, args)
     return [{ state, value: executeBuiltin(ctx, state, node, fn, args) }]
   }
   issue(state, `Opaque call at line ${node.getSourceFile().getLineAndCharacterOfPosition(node.getStart()).line + 1}.`)
   return [{ state, value: { kind: "data", id: fresh(ctx, "opaque result") } }]
 }
 
-const call = (ctx: ExecutionContext, state: State, node: import("typescript").CallExpression | import("typescript").NewExpression): Path[] => {
+const call = async (ctx: ExecutionContext, state: State, node: import("../../../lang/ts").CallExpression | import("../../../lang/ts").NewExpression): Promise<Path[]> => {
   const optional = ctx.program.ts.isCallExpression(node) && node.questionDotToken !== undefined
-  return evaluate(ctx, state, node.expression).flatMap((callee) => {
+  return await flatMapAsync(await evaluate(ctx, state, node.expression), async (callee) => {
     const branches = optional ? branch(callee.state, nullish(callee.value)) : [{ state: callee.state, answer: false }]
-    return branches.flatMap((p) => {
+    return await flatMapAsync(branches, async (p) => {
       if (p.answer) return [{ state: p.state, value: undefined }]
       if (node.arguments?.some((arg) => ctx.program.ts.isSpreadElement(arg))) issue(p.state, "Spread call arguments cannot be lowered.")
-      return evaluateList(ctx, p.state, node.arguments ?? []).flatMap((args) => invoke(ctx, args.state, node, callee.value, args.values))
+      return await flatMapAsync(await evaluateList(ctx, p.state, node.arguments ?? []), async (args) => await invoke(ctx, args.state, node, callee.value, args.values))
     })
   })
 }
 
-const jsx = (ctx: ExecutionContext, state: State, node: import("typescript").JsxElement | import("typescript").JsxSelfClosingElement): Path[] => {
+const jsx = async (ctx: ExecutionContext, state: State, node: import("../../../lang/ts").JsxElement | import("../../../lang/ts").JsxSelfClosingElement): Promise<Path[]> => {
   const { ts } = ctx.program
   const opening = ts.isJsxElement(node) ? node.openingElement : node
   emit(state, opening, { kind: "jsx", property: "", value: undefined, heap: state.heap })
   const target: Reference | undefined = ts.isIdentifier(opening.tagName) && /^[a-z]/.test(opening.tagName.text) ? { kind: "dom", id: fresh(ctx, opening.tagName.text) } : undefined
   const props = opening.attributes.properties
-  const states = props.reduce<State[]>(
-    (paths, prop) =>
-      paths.flatMap((current) => {
+  const states = await reduceAsync(
+    props,
+    async (paths, prop) =>
+      await flatMapAsync(paths, async (current) => {
         if (ts.isJsxSpreadAttribute(prop)) {
-          return evaluate(ctx, current, prop.expression).map((p) => {
+          return (await evaluate(ctx, current, prop.expression)).map((p) => {
             if (!isReference(p.value) || p.value.kind !== "object") issue(p.state, "JSX spread attributes cannot be resolved.")
             else
               for (const [property, value] of p.state.heap.get(p.value.id) ?? [])
@@ -311,7 +315,7 @@ const jsx = (ctx: ExecutionContext, state: State, node: import("typescript").Jsx
             ? [{ state: current, value: true }]
             : ts.isJsxExpression(init) && init.expression === undefined
               ? [{ state: current, value: undefined }]
-              : evaluate(ctx, current, ts.isJsxExpression(init) ? init.expression! : init)
+              : await evaluate(ctx, current, ts.isJsxExpression(init) ? init.expression! : init)
         return evaluated.map((p) => {
           emit(p.state, prop, { kind: "jsx", property: prop.name.getText(), value: p.value, heap: p.state.heap, ...(target ? { target } : {}) })
           return p.state
@@ -319,50 +323,53 @@ const jsx = (ctx: ExecutionContext, state: State, node: import("typescript").Jsx
       }),
     [state]
   )
-  return states.flatMap((p) => {
+  return await flatMapAsync(states, async (p) => {
     const children = ts.isJsxElement(node)
       ? node.children.flatMap((child) => (ts.isJsxText(child) ? [] : ts.isJsxExpression(child) ? (child.expression === undefined ? [] : [child.expression]) : [child]))
       : []
-    return evaluateList(ctx, p, children).map((value) => ({ state: value.state, value: { kind: "object", id: fresh(ctx, "jsx") } }))
+    return (await evaluateList(ctx, p, children)).map((value) => ({ state: value.state, value: { kind: "object", id: fresh(ctx, "jsx") } }))
   })
 }
 
-export const evaluate = (ctx: ExecutionContext, state: State, raw: TsExpression): Path[] => {
+export const evaluate = async (ctx: ExecutionContext, state: State, raw: TsExpression): Promise<Path[]> => {
   if (state.completion !== "normal" || expressionCut(ctx, state)) return [{ state, value: undefined }]
   const { ts } = ctx.program
   const node = unwrapExpr(ts, raw)
   const k = ts.SyntaxKind
   const one = (value: Value): Path[] => [{ state, value }]
-  if (ts.isIdentifier(node)) return one(identifier(ctx, state, node))
+  if (ts.isIdentifier(node)) return one(await identifier(ctx, state, node))
   if (ts.isStringLiteralLike(node)) return one(node.text)
   if (ts.isNumericLiteral(node)) return one(Number(node.text))
   if (node.kind === k.TrueKeyword || node.kind === k.FalseKeyword) return one(node.kind === k.TrueKeyword)
   if (node.kind === k.NullKeyword) return one(null)
   if (isFunctionNode(ctx.program, node)) return one({ ...callRef(node), id: fresh(ctx, "function") })
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-    return properties(ctx, state, node).map((p) => {
+    return (await properties(ctx, state, node)).map((p) => {
       if (p.key !== undefined) return { state: p.state, value: readProperty(ctx, p.state, node, p.recv, p.key) }
       if (p.recv !== undefined) issue(p.state, "Computed member key cannot be resolved.")
       return { state: p.state, value: undefined }
     })
   }
-  if (ts.isCallExpression(node) || ts.isNewExpression(node)) return capPaths(ctx, call(ctx, state, node))
-  if (ts.isBinaryExpression(node)) return capPaths(ctx, binary(ctx, state, node))
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) return capPaths(ctx, await call(ctx, state, node))
+  if (ts.isBinaryExpression(node)) return capPaths(ctx, await binary(ctx, state, node))
   if (ts.isConditionalExpression(node)) {
     return capPaths(
       ctx,
-      evaluate(ctx, state, node.condition).flatMap((p) => branch(p.state, truth(p.value)).flatMap((b) => evaluate(ctx, b.state, b.answer ? node.whenTrue : node.whenFalse)))
+      await flatMapAsync(
+        await evaluate(ctx, state, node.condition),
+        async (p) => await flatMapAsync(branch(p.state, truth(p.value)), async (b) => await evaluate(ctx, b.state, b.answer ? node.whenTrue : node.whenFalse))
+      )
     )
   }
   if (ts.isAwaitExpression(node)) {
-    return evaluate(ctx, state, node.expression).map((p) => {
+    return (await evaluate(ctx, state, node.expression)).map((p) => {
       if (p.state.completion === "normal") emit(p.state, node, { kind: "yield", mayRunTask: !isScalar(p.value), ambient: cloneState(p.state) })
       return p
     })
   }
-  if (ts.isVoidExpression(node)) return evaluate(ctx, state, node.expression).map((p) => ({ state: p.state, value: undefined }))
+  if (ts.isVoidExpression(node)) return (await evaluate(ctx, state, node.expression)).map((p) => ({ state: p.state, value: undefined }))
   if (ts.isTypeOfExpression(node)) {
-    return evaluate(ctx, state, node.expression).map((p) => ({
+    return (await evaluate(ctx, state, node.expression)).map((p) => ({
       state: p.state,
       value: isScalar(p.value)
         ? typeof p.value
@@ -375,15 +382,15 @@ export const evaluate = (ctx: ExecutionContext, state: State, raw: TsExpression)
   }
   if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
     if (node.operator === k.PlusPlusToken || node.operator === k.MinusMinusToken) {
-      return targets(ctx, state, node.operand).map((target) => {
-        const old = target.get()
+      return await mapAsync(await targets(ctx, state, node.operand), async (target) => {
+        const old = await target.get()
         const numeric = isScalar(old) ? Number(old) : unknown(fresh(ctx, "coercion"), "number", false, true)
         const value = primitiveOperation(ctx, node.operator === k.PlusPlusToken ? k.PlusToken : k.MinusToken, numeric, 1)
         target.put(target.state, value)
         return { state: target.state, value: ts.isPostfixUnaryExpression(node) ? numeric : value }
       })
     }
-    return evaluate(ctx, state, node.operand).map((p) => {
+    return (await evaluate(ctx, state, node.operand)).map((p) => {
       if (node.operator === k.ExclamationToken) return { state: p.state, value: negate(truth(p.value)) }
       const numeric = isScalar(p.value) ? Number(p.value) : undefined
       return {
@@ -402,11 +409,12 @@ export const evaluate = (ctx: ExecutionContext, state: State, raw: TsExpression)
   if (ts.isArrayLiteralExpression(node)) {
     return capPaths(
       ctx,
-      node.elements.reduce<ValueList[]>(
-        (paths, element) =>
-          paths.flatMap((p) => {
+      await reduceAsync<TsExpression, ValueList[]>(
+        node.elements,
+        async (paths, element) =>
+          await flatMapAsync(paths, async (p) => {
             if (ts.isOmittedExpression(element)) return [{ state: p.state, values: [...p.values, undefined] }]
-            return evaluate(ctx, p.state, ts.isSpreadElement(element) ? element.expression : element).map((value) => {
+            return (await evaluate(ctx, p.state, ts.isSpreadElement(element) ? element.expression : element)).map((value) => {
               if (!ts.isSpreadElement(element)) return { state: value.state, values: [...p.values, value.value] }
               if (isReference(value.value) && value.value.kind === "array") {
                 const recv = value.value
@@ -421,12 +429,14 @@ export const evaluate = (ctx: ExecutionContext, state: State, raw: TsExpression)
       )
     ).map((p) => ({ state: p.state, value: allocateArray(ctx, p.state, p.values) }))
   }
-  if (ts.isObjectLiteralExpression(node)) return evaluateObject(ctx, state, node)
+  if (ts.isObjectLiteralExpression(node)) return await evaluateObject(ctx, state, node)
   if (ts.isTemplateExpression(node)) {
-    return evaluateList(
-      ctx,
-      state,
-      node.templateSpans.map((span) => span.expression)
+    return (
+      await evaluateList(
+        ctx,
+        state,
+        node.templateSpans.map((span) => span.expression)
+      )
     ).map((p) => ({
       state: p.state,
       value: p.values.every(isScalar)
@@ -434,10 +444,10 @@ export const evaluate = (ctx: ExecutionContext, state: State, raw: TsExpression)
         : unknown(fresh(ctx, "template"), "string"),
     }))
   }
-  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) return jsx(ctx, state, node)
+  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node)) return await jsx(ctx, state, node)
   if (ts.isJsxFragment(node)) {
     const children = node.children.flatMap((child) => (ts.isJsxText(child) ? [] : ts.isJsxExpression(child) ? (child.expression === undefined ? [] : [child.expression]) : [child]))
-    return evaluateList(ctx, state, children).map((p) => ({ state: p.state, value: { kind: "object", id: fresh(ctx, "jsx fragment") } }))
+    return (await evaluateList(ctx, state, children)).map((p) => ({ state: p.state, value: { kind: "object", id: fresh(ctx, "jsx fragment") } }))
   }
   issue(state, `Expression ${ts.SyntaxKind[node.kind]} cannot be lowered.`)
   return one(unknown(fresh(ctx, "expression"), "any", false, true))

@@ -1,5 +1,5 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { RecordValue, type Value } from "../nav/values"
 import { TEXT, type Member } from "./model"
 import { ByteValue, collectBytes } from "./streams"
@@ -39,11 +39,11 @@ export class Decoders {
   readonly byStream = new Map<number, Run>()
   constructor(readonly host: FetchHost) {}
 
-  create(label: Value, options: Value, site: Node): Value {
+  async create(label: Value, options: Value, site: Node): Promise<Value> {
     const { host } = this
     const encoding = host.string(label ?? "utf-8", site)
-    const fatal = host.vm.truth(host.field(options, "fatal", site), site)
-    const ignoreBOM = host.vm.truth(host.field(options, "ignoreBOM", site), site)
+    const fatal = host.vm.truth(await host.field(options, "fatal", site), site)
+    const ignoreBOM = host.vm.truth(await host.field(options, "ignoreBOM", site), site)
     try {
       return new DecoderValue(host.id(), new globalThis.TextDecoder(encoding, { fatal, ignoreBOM }))
     } catch (error) {
@@ -54,20 +54,20 @@ export class Decoders {
 
   read(receiver: Value, key: string): Member {
     if (!(receiver instanceof DecoderValue)) return undefined
-    if (key === "decode") return { value: this.host.method(receiver, key, ([input, options], site) => this.decode(receiver, input, options, site)) }
+    if (key === "decode") return { value: this.host.method(receiver, key, async ([input, options], site) => await this.decode(receiver, input, options, site)) }
     if (key === "encoding") return { value: receiver.native.encoding }
     if (key === "fatal") return { value: receiver.native.fatal }
     if (key === "ignoreBOM") return { value: receiver.native.ignoreBOM }
     return undefined
   }
 
-  private decode(decoder: DecoderValue, input: Value, options: Value, site: Node): Value {
+  private async decode(decoder: DecoderValue, input: Value, options: Value, site: Node): Promise<Value> {
     const { host } = this
     if (input !== undefined && !(input instanceof ByteValue)) throw runtimeThrow("TypeError")
     if (decoder.native.encoding !== "utf-8" && host.active.has(TEXT)) {
       host.issue(TEXT, site, "The stream-cut kernel supports UTF-8. This decoder uses a different encoding.")
     }
-    const stream = host.vm.truth(host.field(options, "stream", site), site)
+    const stream = host.vm.truth(await host.field(options, "stream", site), site)
     const nativeBytes = input?.bytes
     if (decoder.native.encoding === "utf-8") {
       const source = input?.source

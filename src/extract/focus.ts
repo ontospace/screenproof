@@ -18,7 +18,7 @@ export interface ExtractedFocusGraph {
 export interface ExtractFocusOptions {
   readonly filePath: string
   readonly source?: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../lang/ts").SourceFile
   readonly ts?: TsModule
   readonly projectFiles?: readonly DataflowFile[]
   readonly maxStates?: number
@@ -52,11 +52,11 @@ const graphFrom = (model: FocusLifecycleModel): FocusGraph => {
   return { initialFocusId: initial === undefined ? "" : name(initial), nodes, edges, lifecycle: model }
 }
 
-export const extractProjectFocusGraphs = (options: ExtractProjectFocusOptions): readonly ExtractedFocusGraph[] => {
+export const extractProjectFocusGraphs = async (options: ExtractProjectFocusOptions): Promise<readonly ExtractedFocusGraph[]> => {
   const { ts, files } = options
   if (options.selectedFiles.size === 0) return []
-  const program = getOrCreateDataflowProgram(ts, files)
-  const fileNames = new Map(
+  const program = await getOrCreateDataflowProgram(ts, files)
+  const fileNames = new Map<string, string>(
     files.flatMap((file) => {
       const source = program.getSourceFile(file.path)
       return source ? [[source.fileName, file.path] as const] : []
@@ -67,7 +67,7 @@ export const extractProjectFocusGraphs = (options: ExtractProjectFocusOptions): 
     const file = program.getSourceFile(name)
     return file ? [file] : []
   })
-  const entries = focusEntries(program, sourceFiles, selected)
+  const entries = await focusEntries(program, sourceFiles, selected)
   if (entries.length === 0) return []
   const sourceDigest = computeDigest(JSON.stringify([...files].sort((a, b) => a.path.localeCompare(b.path))))
   const maxStates = options.maxStates === undefined ? 1024 : Number.isSafeInteger(options.maxStates) && options.maxStates >= 0 ? options.maxStates : 0
@@ -75,7 +75,7 @@ export const extractProjectFocusGraphs = (options: ExtractProjectFocusOptions): 
   const deadline = Date.now() + timeoutMs
   const result: ExtractedFocusGraph[] = []
   for (const entry of entries) {
-    const lowered = exploreFocus(entry.renderers, { maxStates, deadline, signal: options.signal })
+    const lowered = await exploreFocus(entry.renderers, { maxStates, deadline, signal: options.signal })
     const sites = new Map(lowered.sites)
     if ([...lowered.initial, ...lowered.steps].some((step) => step.reason !== undefined)) {
       // A failed render can obscure a candidate's reachability. Preserve that incomplete obligation.
@@ -97,5 +97,5 @@ export const extractFocusGraphs = async (options: ExtractFocusOptions): Promise<
   const code = options.sourceFile?.text ?? options.source
   if (!ts || code === undefined) return []
   const files = [...(options.projectFiles ?? []).filter(({ path }) => path !== options.filePath), { path: options.filePath, code }]
-  return extractProjectFocusGraphs({ ...options, ts, files, selectedFiles: new Set([options.filePath]) })
+  return await extractProjectFocusGraphs({ ...options, ts, files, selectedFiles: new Set([options.filePath]) })
 }

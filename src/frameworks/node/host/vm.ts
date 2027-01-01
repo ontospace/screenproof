@@ -1,4 +1,4 @@
-import type { ExportAssignment, Expression, FunctionLikeDeclaration, NewExpression, Node, PropertyName } from "typescript"
+import type { ExportAssignment, Expression, FunctionLikeDeclaration, NewExpression, Node, PropertyName } from "../../../lang/ts"
 import { SYNTHETIC_LIB_PATH } from "../../../verify/ts-dataflow/lib-source"
 import { functionBody, iterationValues, strictDirective } from "./control"
 import { assign, expression } from "./expressions"
@@ -11,7 +11,7 @@ import type { Interpreter, Runtime } from "./runtime"
 export class Vm implements Interpreter {
   constructor(
     readonly runtime: Runtime,
-    readonly requireModule: (specifier: string, site: Node) => Value,
+    readonly requireModule: (specifier: string, site: Node) => Value | Promise<Value>,
     readonly defaultExport: (stmt: ExportAssignment, value: Value) => void
   ) {}
 
@@ -24,8 +24,8 @@ export class Vm implements Interpreter {
   iterable(value: Value, node: Node): readonly Value[] {
     return iterationValues(this, value, node)
   }
-  global(name: string, node: Node): { readonly found: boolean; readonly value: Value } {
-    const symbol = this.runtime.program.checker.getSymbolAtLocation(node)
+  async global(name: string, node: Node): Promise<{ readonly found: boolean; readonly value: Value }> {
+    const symbol = await this.runtime.program.checker.getSymbolAtLocation(node)
     const declarations = symbol?.declarations
     if (declarations !== undefined && declarations.some((d) => d.getSourceFile().fileName !== SYNTHETIC_LIB_PATH)) return { found: false, value: undefined }
     return globalValue(this, name, node)
@@ -41,7 +41,7 @@ export class Vm implements Interpreter {
     if (isText(value) && value.open) this.runtime.issue(node, "A computed property key uses a sampled string domain.")
     return textOf(value) ?? String(value)
   }
-  *propertyName(node: PropertyName, env: Environment): Code<string> {
+  async *propertyName(node: PropertyName, env: Environment): Code<string> {
     const r = this.runtime
     const ts = r.ts
     if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) return node.text
@@ -100,19 +100,19 @@ export class Vm implements Interpreter {
     if (property === "__proto__") return r.unsupported(node, "Prototype mutation needs a modeled prototype graph.")
     entry.fields.set(property, value)
   }
-  *construct(target: Value, args: readonly Value[], node: NewExpression): Code<Value> {
+  async *construct(target: Value, args: readonly Value[], node: NewExpression): Code<Value> {
     if (!callable(target)) throw new RuntimeThrow(this.runtime.error("The target is not a constructor"))
     if (target.kind !== "native") return this.runtime.unsupported(node, "A user constructor requires a modeled prototype and instance layout.")
     return yield* constructHost(this, target, args, node)
   }
-  *invoke(fn: Callable, args: readonly Value[], receiver: Value, source: Node, intent?: Stores): Code<Value> {
+  async *invoke(fn: Callable, args: readonly Value[], receiver: Value, source: Node, intent?: Stores): Code<Value> {
     const r = this.runtime
     r.step(source)
     if (fn.kind === "native") return yield* invokeHost(this, fn, args, receiver, source)
     if (fn.kind === "queued") return yield* this.invoke(fn.target, args, receiver, source, intent ?? fn.context)
     if (fn.kind === "internal") {
       r.patchLevel++
-      const result = fn.run(args, source)
+      const result = await fn.run(args, source)
       return isCode(result) ? yield* result : result
     }
     if (fn.kind === "bound") {
@@ -138,7 +138,7 @@ export class Vm implements Interpreter {
     const exact = arrow ? fn.env.receiverExact : strict || isRef(receiver) || callable(receiver)
     const env = new Environment(fn.env, arrow ? fn.env.receiver : receiver, strict, exact)
     if (r.ts.isFunctionExpression(decl) && decl.name !== undefined) {
-      const key = r.sourceBinding(decl.name)
+      const key = await r.sourceBinding(decl.name)
       env.values.set(key, { value: fn })
       env.readOnly.add(key)
     }
@@ -147,7 +147,7 @@ export class Vm implements Interpreter {
     const previous = r.intended
     r.intended = intent ?? new Map([...previous, ...fn.captured])
     try {
-      if (async) return startAsync(this, code)
+      if (async) return await startAsync(this, code)
       return yield* code
     } finally {
       r.intended = previous

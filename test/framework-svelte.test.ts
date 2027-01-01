@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { getFrameworkPlugin, registerFrameworkPlugin, unregisterFrameworkPlugin } from "../src/frameworks/registry"
 import { buildSvelteBatchModule, verifySvelteObligationsWithBayleaf } from "../src/frameworks/svelte/compose"
 import { extractSvelteObligations } from "../src/frameworks/svelte/extract"
@@ -82,7 +82,7 @@ describe("svelte/RunesKernel Dafny spec", () => {
 })
 
 describe("svelte SFC extractor", () => {
-  test("extracts <script module> and <script lang='ts'> with exact line offsets and skips comments", () => {
+  test("extracts <script module> and <script lang='ts'> with exact line offsets and skips comments", async () => {
     const sfc = [
       "<!-- <script>const ignored = $state(0)</script> -->",
       '<script module lang="ts">',
@@ -110,7 +110,7 @@ describe("svelte SFC extractor", () => {
     expect(blocks[1]!.startLine).toBe(6)
     expect(mapScriptLineToSfc(blocks[1]!, 6)).toBe(11)
 
-    const obligations = extractSvelteObligations(ts, "Counter.svelte", sfc)
+    const obligations = await extractSvelteObligations(ts, "Counter.svelte", sfc)
     const cycle = obligations.find((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")
     expect(cycle).toBeDefined()
     expect(cycle!.line).toBe(9)
@@ -118,9 +118,9 @@ describe("svelte SFC extractor", () => {
 })
 
 describe("svelte plugin cue", () => {
-  test("returns false quickly when no svelte files or runes exist", () => {
+  test("returns false quickly when no svelte files or runes exist", async () => {
     const started = performance.now()
-    const hit = svelteFrameworkPlugin.cue({
+    const hit = await svelteFrameworkPlugin.cue({
       codeFiles: [{ path: "src/app.ts", code: "export const add = (a: number, b: number) => a + b" }],
       tsxFiles: [],
       allProjectPaths: ["src/app.ts", "src/App.tsx"],
@@ -130,12 +130,12 @@ describe("svelte plugin cue", () => {
     expect(elapsed).toBeLessThan(20)
   })
 
-  test("returns true for .svelte, .svelte.ts, .svelte.js, and rune calls", () => {
-    expect(svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/Counter.svelte"] })).toBe(true)
-    expect(svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/store.svelte.ts"] })).toBe(true)
-    expect(svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/store.svelte.js"] })).toBe(true)
+  test("returns true for .svelte, .svelte.ts, .svelte.js, and rune calls", async () => {
+    expect(await svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/Counter.svelte"] })).toBe(true)
+    expect(await svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/store.svelte.ts"] })).toBe(true)
+    expect(await svelteFrameworkPlugin.cue({ codeFiles: [], tsxFiles: [], allProjectPaths: ["src/store.svelte.js"] })).toBe(true)
     expect(
-      svelteFrameworkPlugin.cue({
+      await svelteFrameworkPlugin.cue({
         codeFiles: [{ path: "src/mod.ts", code: "const count = $state(0)" }],
         tsxFiles: [],
         allProjectPaths: ["src/mod.ts"],
@@ -145,9 +145,9 @@ describe("svelte plugin cue", () => {
 })
 
 describe("svelte rune rules extraction", () => {
-  test("detects and passes svelte/effect-state-cycle (direct, derived, guarded, untrack, fixture)", () => {
+  test("detects and passes svelte/effect-state-cycle (direct, derived, guarded, untrack, fixture)", async () => {
     const exampleSrc = readFileSync(EXAMPLE_CYCLE_PATH, "utf8")
-    const exampleObs = extractSvelteObligations(ts, "examples/svelte/EffectCycle.svelte", exampleSrc)
+    const exampleObs = await extractSvelteObligations(ts, "examples/svelte/EffectCycle.svelte", exampleSrc)
     const exampleCycle = exampleObs.find((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")
     expect(exampleCycle).toBeDefined()
     expect(exampleCycle!.line).toBe(5)
@@ -159,7 +159,7 @@ describe("svelte rune rules extraction", () => {
         count = count + 1
       })
     `
-    const directObs = extractSvelteObligations(ts, "direct.svelte.ts", directBug)
+    const directObs = await extractSvelteObligations(ts, "direct.svelte.ts", directBug)
     expect(directObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(true)
 
     const guardedOk = `
@@ -170,7 +170,7 @@ describe("svelte rune rules extraction", () => {
         }
       })
     `
-    const guardedObs = extractSvelteObligations(ts, "guarded.svelte.ts", guardedOk)
+    const guardedObs = await extractSvelteObligations(ts, "guarded.svelte.ts", guardedOk)
     expect(guardedObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(false)
     expect(guardedObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "safe")).toBe(true)
 
@@ -182,7 +182,7 @@ describe("svelte rune rules extraction", () => {
         count = prev + 1
       })
     `
-    const untrackObs = extractSvelteObligations(ts, "untrack.svelte.ts", untrackOk)
+    const untrackObs = await extractSvelteObligations(ts, "untrack.svelte.ts", untrackOk)
     expect(untrackObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(false)
 
     const propAccessOk = `
@@ -192,7 +192,7 @@ describe("svelte rune rules extraction", () => {
         isOpen = sidebarUi.isOpen
       })
     `
-    const propAccessObs = extractSvelteObligations(ts, "prop-access.svelte.ts", propAccessOk)
+    const propAccessObs = await extractSvelteObligations(ts, "prop-access.svelte.ts", propAccessOk)
     expect(propAccessObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(false)
 
     const derivedPropOk = `
@@ -204,7 +204,7 @@ describe("svelte rune rules extraction", () => {
         count = 1
       })
     `
-    const derivedPropObs = extractSvelteObligations(ts, "derived-prop.svelte.ts", derivedPropOk)
+    const derivedPropObs = await extractSvelteObligations(ts, "derived-prop.svelte.ts", derivedPropOk)
     expect(derivedPropObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(false)
 
     const propKeyOk = `
@@ -214,7 +214,7 @@ describe("svelte rune rules extraction", () => {
         isOpen = obj.isOpen
       })
     `
-    const propKeyObs = extractSvelteObligations(ts, "prop-key.svelte.ts", propKeyOk)
+    const propKeyObs = await extractSvelteObligations(ts, "prop-key.svelte.ts", propKeyOk)
     expect(propKeyObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(false)
 
     const shorthandBug = `
@@ -224,7 +224,7 @@ describe("svelte rune rules extraction", () => {
         count += 1
       })
     `
-    const shorthandObs = extractSvelteObligations(ts, "shorthand.svelte.ts", shorthandBug)
+    const shorthandObs = await extractSvelteObligations(ts, "shorthand.svelte.ts", shorthandBug)
     expect(shorthandObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(true)
 
     const selfAssignBug = `
@@ -234,7 +234,7 @@ describe("svelte rune rules extraction", () => {
         pages = pages
       })
     `
-    const selfAssignObs = extractSvelteObligations(ts, "self-assign.svelte.ts", selfAssignBug)
+    const selfAssignObs = await extractSvelteObligations(ts, "self-assign.svelte.ts", selfAssignBug)
     expect(selfAssignObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(true)
 
     const falseGuardBug = `
@@ -246,11 +246,11 @@ describe("svelte rune rules extraction", () => {
         }
       })
     `
-    const falseGuardObs = extractSvelteObligations(ts, "false-guard.svelte.ts", falseGuardBug)
+    const falseGuardObs = await extractSvelteObligations(ts, "false-guard.svelte.ts", falseGuardBug)
     expect(falseGuardObs.some((o) => o.ruleId === "svelte/effect-state-cycle" && o.status === "violation")).toBe(true)
   })
 
-  test("detects and passes svelte/derived-impure-write", () => {
+  test("detects and passes svelte/derived-impure-write", async () => {
     const bad = `
       let count = $state(0)
       const total = $derived.by(() => {
@@ -258,7 +258,7 @@ describe("svelte rune rules extraction", () => {
         return count * 2
       })
     `
-    const badObs = extractSvelteObligations(ts, "bad-derived.svelte.ts", bad)
+    const badObs = await extractSvelteObligations(ts, "bad-derived.svelte.ts", bad)
     expect(badObs.some((o) => o.ruleId === "svelte/derived-impure-write" && o.status === "violation")).toBe(true)
 
     const good = `
@@ -267,7 +267,7 @@ describe("svelte rune rules extraction", () => {
         return () => { count += 1 }
       })
     `
-    const goodObs = extractSvelteObligations(ts, "good-derived.svelte.ts", good)
+    const goodObs = await extractSvelteObligations(ts, "good-derived.svelte.ts", good)
     expect(goodObs.some((o) => o.ruleId === "svelte/derived-impure-write" && o.status === "violation")).toBe(false)
     expect(goodObs.some((o) => o.ruleId === "svelte/derived-impure-write" && o.status === "safe")).toBe(true)
   })
@@ -283,7 +283,7 @@ describe("svelte rune rules extraction", () => {
       "dead.svelte": source.replace("if (data.ok)", "if (data.ok && !data.ok)"),
       "opaque.svelte": source.replace("if (data.ok)", "if (data.ok === 7)"),
     }
-    const verify = (skipSmt: boolean) =>
+    const verify = async (skipSmt: boolean) =>
       svelteFrameworkPlugin.verify({
         project: makeProject(files),
         codeFiles: [],
@@ -311,7 +311,7 @@ describe("svelte rune rules extraction", () => {
     expect(withoutSolver.proved.some((p) => p.property.includes("raw.svelte"))).toBe(false)
   })
 
-  test("detects and passes svelte/effect-async-tracking-loss", () => {
+  test("detects and passes svelte/effect-async-tracking-loss", async () => {
     const badRead = `
       let userId = $state(1)
       let filter = $state("all")
@@ -322,7 +322,7 @@ describe("svelte rune rules extraction", () => {
         })()
       })
     `
-    const badReadObs = extractSvelteObligations(ts, "async-read.svelte.ts", badRead)
+    const badReadObs = await extractSvelteObligations(ts, "async-read.svelte.ts", badRead)
     expect(badReadObs.some((o) => o.ruleId === "svelte/effect-async-tracking-loss" && o.status === "violation")).toBe(true)
 
     const badCleanup = `
@@ -332,7 +332,7 @@ describe("svelte rune rules extraction", () => {
         return () => console.log("late cleanup")
       })
     `
-    const badCleanupObs = extractSvelteObligations(ts, "async-cleanup.svelte.ts", badCleanup)
+    const badCleanupObs = await extractSvelteObligations(ts, "async-cleanup.svelte.ts", badCleanup)
     expect(badCleanupObs.some((o) => o.ruleId === "svelte/effect-async-tracking-loss" && o.status === "violation")).toBe(true)
 
     const good = `
@@ -344,7 +344,7 @@ describe("svelte rune rules extraction", () => {
         })()
       })
     `
-    const goodObs = extractSvelteObligations(ts, "async-ok.svelte.ts", good)
+    const goodObs = await extractSvelteObligations(ts, "async-ok.svelte.ts", good)
     expect(goodObs.some((o) => o.ruleId === "svelte/effect-async-tracking-loss" && o.status === "violation")).toBe(false)
     expect(goodObs.some((o) => o.ruleId === "svelte/effect-async-tracking-loss" && o.status === "safe")).toBe(true)
 
@@ -358,18 +358,18 @@ describe("svelte rune rules extraction", () => {
         })()
       })
     `
-    const propObs = extractSvelteObligations(ts, "async-prop-ok.svelte.ts", postAwaitPropOk)
+    const propObs = await extractSvelteObligations(ts, "async-prop-ok.svelte.ts", postAwaitPropOk)
     expect(propObs.some((o) => o.ruleId === "svelte/effect-async-tracking-loss" && o.status === "violation")).toBe(false)
   })
 
-  test("detects and passes svelte/state-raw-inplace-mutation", () => {
+  test("detects and passes svelte/state-raw-inplace-mutation", async () => {
     const bad = `
       let items = $state.raw<number[]>([1, 2])
       function add(x: number) {
         items.push(x)
       }
     `
-    const badObs = extractSvelteObligations(ts, "raw-bad.svelte.ts", bad)
+    const badObs = await extractSvelteObligations(ts, "raw-bad.svelte.ts", bad)
     expect(badObs.some((o) => o.ruleId === "svelte/state-raw-inplace-mutation" && o.status === "violation")).toBe(true)
 
     const good = `
@@ -378,18 +378,18 @@ describe("svelte rune rules extraction", () => {
         items = [...items, x]
       }
     `
-    const goodObs = extractSvelteObligations(ts, "raw-good.svelte.ts", good)
+    const goodObs = await extractSvelteObligations(ts, "raw-good.svelte.ts", good)
     expect(goodObs.some((o) => o.ruleId === "svelte/state-raw-inplace-mutation" && o.status === "violation")).toBe(false)
   })
 
-  test("detects and passes svelte/effect-missing-cleanup", () => {
+  test("detects and passes svelte/effect-missing-cleanup", async () => {
     const bad = `
       let tick = $state(0)
       $effect(() => {
         setInterval(() => { tick += 1 }, 1000)
       })
     `
-    const badObs = extractSvelteObligations(ts, "leak.svelte.ts", bad)
+    const badObs = await extractSvelteObligations(ts, "leak.svelte.ts", bad)
     expect(badObs.some((o) => o.ruleId === "svelte/effect-missing-cleanup" && o.status === "violation")).toBe(true)
 
     const good = `
@@ -399,7 +399,7 @@ describe("svelte rune rules extraction", () => {
         return () => clearInterval(id)
       })
     `
-    const goodObs = extractSvelteObligations(ts, "cleanup.svelte.ts", good)
+    const goodObs = await extractSvelteObligations(ts, "cleanup.svelte.ts", good)
     expect(goodObs.some((o) => o.ruleId === "svelte/effect-missing-cleanup" && o.status === "violation")).toBe(false)
     expect(goodObs.some((o) => o.ruleId === "svelte/effect-missing-cleanup" && o.status === "safe")).toBe(true)
 
@@ -411,7 +411,7 @@ describe("svelte rune rules extraction", () => {
         onDestroy(() => window.removeEventListener("resize", () => {}))
       })
     `
-    const onDestroyObs = extractSvelteObligations(ts, "ondestroy-leak.svelte.ts", onDestroyInsideEffect)
+    const onDestroyObs = await extractSvelteObligations(ts, "ondestroy-leak.svelte.ts", onDestroyInsideEffect)
     expect(onDestroyObs.some((o) => o.ruleId === "svelte/effect-missing-cleanup" && o.status === "violation")).toBe(true)
   })
 })
@@ -427,7 +427,7 @@ describe("svelte batched Bayleaf composition", () => {
       "  return () => clearInterval(id)",
       "})",
     ].join("\n")
-    const allObs = [...extractSvelteObligations(ts, "Bug.svelte", buggySfc), ...extractSvelteObligations(ts, "Safe.svelte.ts", safeModule)]
+    const allObs = [...(await extractSvelteObligations(ts, "Bug.svelte", buggySfc)), ...(await extractSvelteObligations(ts, "Safe.svelte.ts", safeModule))]
     const built = buildSvelteBatchModule(allObs)
     expect(built.source).not.toContain("method Check_")
 

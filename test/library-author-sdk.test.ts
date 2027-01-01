@@ -47,7 +47,7 @@ const makeDummyPlugin = (overrides: Partial<FrameworkPlugin> = {}): FrameworkPlu
       title: id,
       remediation: "Inspect the fixture.",
     })),
-    cue: () => true,
+    cue: async () => true,
     verify: async (ctx) => {
       const bad = ctx.codeFiles.filter((f) => f.code.includes("BAD_PATTERN"))
       const noisy = ctx.codeFiles.filter((f) => f.code.includes("RAW_NOISE"))
@@ -370,7 +370,7 @@ describe("contracts browser-safe conformance helpers", () => {
           remediation: "Fix it.",
         },
       ],
-      cue: () => true,
+      cue: async () => true,
       verify: async () => ({ findings: [], proved: [] }),
     })
     expect(minimal.apiVersion).toBe(1)

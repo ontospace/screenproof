@@ -56,7 +56,7 @@ export const defineSourceFramework = ({ groups, packages = [], cue, ...identity 
     packages,
     kernels: [...kernels.values()],
     rules,
-    cue: (ctx) => applies(ctx) && (cue?.(ctx) ?? true),
+    cue: async (ctx) => applies(ctx) && ((await cue?.(ctx)) ?? true),
     verify: async (ctx) => {
       const { options, enabledRuleIds: requested, ...base } = ctx
       const enabledRuleIds = new Set(rules.filter((r) => !requested || isSelected(r.id, requested)).map((r) => r.id))

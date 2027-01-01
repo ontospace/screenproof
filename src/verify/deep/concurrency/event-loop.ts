@@ -1,4 +1,5 @@
-import type { Expression, JsxOpeningLikeElement, Node, SourceFile } from "typescript"
+import { filterAsync, someAsync } from "../../../lang/ts/async"
+import type { Expression, JsxOpeningLikeElement, Node, SourceFile } from "../../../lang/ts"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../../receipt"
 import { loadTypeScript } from "../../ast-utils"
 import { blurScenario, handler, imeScenario, jsxOwner, portalScenario, shadowScenario, submitScenario, within } from "./event-model"
@@ -61,17 +62,22 @@ export const verifyEventLoop = async function (source: string, opts: EventLoopOp
   const ts = shared?.ts ?? (await loadTypeScript())
   if (!ts) for (const code of Object.keys(OBLIGATIONS) as EventLoopFindingCode[]) incomplete(evidence, fileName, code, 1, "TypeScript compiler is unavailable.")
   if (ts) {
-    const model = shared ?? sourceModel(ts, fileName, text)
-    const liveCalls = model.calls.filter(model.reachable)
-    const elements = model.nodes.filter((node): node is JsxOpeningLikeElement => ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)).filter(model.reachable)
-    const check = (code: EventLoopFindingCode, node: Node, create: () => Scenario, bound: string) =>
-      certify(evidence, exploreSchedules(create, opts.signal), { code, line: model.line(node), property: OBLIGATIONS[code], bound }, { fileName, source: text })
-    const hasCall = function (expr: Expression, pred: (name: string) => boolean, visited = new Set<Node>()): boolean {
-      const fn = model.fn(expr)
+    const model = shared ?? (await sourceModel(ts, fileName, text))
+    const liveCalls = await filterAsync(model.calls, model.reachable)
+    const elements = await filterAsync(
+      model.nodes.filter((node): node is JsxOpeningLikeElement => ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)),
+      model.reachable
+    )
+    const check = async (code: EventLoopFindingCode, node: Node, create: () => Scenario | Promise<Scenario>, bound: string) =>
+      certify(evidence, await exploreSchedules(create, opts.signal), { code, line: model.line(node), property: OBLIGATIONS[code], bound }, { fileName, source: text })
+    const hasCall = async function (expr: Expression, pred: (name: string) => boolean, visited = new Set<Node>()): Promise<boolean> {
+      const fn = await model.fn(expr)
       if (!fn || visited.has(fn)) return false
       visited.add(fn)
-      return ownNodes(model, fn).some(
-        (n) => ts!.isCallExpression(n) && (pred(model.api(n.expression) ?? n.expression.getText().split(".").at(-1) ?? "") || hasCall(n.expression, pred, visited))
+      return await someAsync(
+        await ownNodes(model, fn),
+        async (n) =>
+          ts!.isCallExpression(n) && (pred((await model.api(n.expression)) ?? n.expression.getText().split(".").at(-1) ?? "") || (await hasCall(n.expression, pred, visited)))
       )
     }
     const clickTargets = elements.filter((element) => handler(model, element, "onClick") !== undefined)
@@ -83,18 +89,18 @@ export const verifyEventLoop = async function (source: string, opts: EventLoopOp
       if (blur) {
         const owner = componentScope(model, element)
         for (const click of clickTargets.filter((n) => owner === componentScope(model, n))) {
-          check("blur-unmounts-click", element, () => blurScenario(model, element, click, blur), "Pointer down, focus transfer and one React commit")
+          await check("blur-unmounts-click", element, async () => await blurScenario(model, element, click, blur), "Pointer down, focus transfer and one React commit")
         }
       }
-      if (submit && hasCall(submit, isTransport))
-        check("double-submit-before-commit", submit, () => submitScenario(model, element, submit), "Two handler dispatches and represented commit ordering")
+      if (submit && (await hasCall(submit, isTransport)))
+        await check("double-submit-before-commit", submit, async () => await submitScenario(model, element, submit), "Two handler dispatches and represented commit ordering")
       if ((element.tagName.getText() === "input" || element.tagName.getText() === "textarea") && change && value) {
         for (const text of [" aAz ", "éß", "a\u0301"])
-          check("ime-uncomposition-guarded-input", change, () => imeScenario(model, element, change, value, text), `Composing text ${JSON.stringify(text)}`)
+          await check("ime-uncomposition-guarded-input", change, async () => await imeScenario(model, element, change, value, text), `Composing text ${JSON.stringify(text)}`)
       }
     }
     for (const call of liveCalls) {
-      const name = model.api(call.expression)
+      const name = await model.api(call.expression)
       if (name === "reactDOM.createPortal" && call.arguments[0]) {
         const root = call.arguments[0]
         const ancestors = clickTargets.filter((el) => within(call, jsxOwner(model, el))).sort((a, b) => b.pos - a.pos)
@@ -106,36 +112,36 @@ export const verifyEventLoop = async function (source: string, opts: EventLoopOp
           for (const target of leaves) {
             const inner = candidates.filter((el) => within(target, jsxOwner(model, el))).sort((a, b) => b.pos - a.pos)
             const handlers = inner.flatMap((el) => handler(model, el, "onClick") ?? [])
-            check("portal-synthetic-bubble", target, () => portalScenario(model, target, handlers, outerHandlers), "One click in a separate portal DOM container")
+            await check("portal-synthetic-bubble", target, async () => await portalScenario(model, target, handlers, outerHandlers), "One click in a separate portal DOM container")
           }
         }
       }
       if (
         (name === "react.useEffect" || name === "react.useLayoutEffect") &&
         call.arguments[0] &&
-        hasCall(call.arguments[0], navigation) &&
-        liveCalls.some((c) => model.api(c.expression) === "router.useSearchParams" || c.expression.getText() === "URLSearchParams")
+        (await hasCall(call.arguments[0], navigation)) &&
+        (await someAsync(liveCalls, async (c) => (await model.api(c.expression)) === "router.useSearchParams" || c.expression.getText() === "URLSearchParams"))
       ) {
-        check("url-sync-back-button-trap", call, () => historyScenario(model, call), "One route change and up to two Back navigations")
+        await check("url-sync-back-button-trap", call, async () => await historyScenario(model, call), "One route change and up to two Back navigations")
       }
       if (!ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== "addEventListener") continue
       const listener = call.arguments[1]
-      if (!listener || !model.fn(listener)) continue
-      const receiver = model.expression(call.expression.expression)
+      if (!listener || !(await model.fn(listener))) continue
+      const receiver = await model.expression(call.expression.expression)
       const inside = ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression) && receiver.expression.name.text === "attachShadow"
       const usesShadow = opts.usesShadowDom === true || liveCalls.some((site) => ts!.isPropertyAccessExpression(site.expression) && site.expression.name.text === "attachShadow")
       if (inside || usesShadow)
-        check(
+        await check(
           "shadow-dom-retargeting",
           listener,
-          () => shadowScenario(model, listener, !inside),
+          async () => await shadowScenario(model, listener, !inside),
           inside ? "Listener inside the originating shadow root" : "One composed event from inside an open root"
         )
     }
     if (opts.usesShadowDom === true) {
       for (const element of clickTargets) {
         const listener = handler(model, element, "onClick")!
-        check("shadow-dom-retargeting", listener, () => shadowScenario(model, listener, true), "One composed event from inside an open root")
+        await check("shadow-dom-retargeting", listener, async () => await shadowScenario(model, listener, true), "One composed event from inside an open root")
       }
     }
   }

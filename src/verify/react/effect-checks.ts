@@ -15,21 +15,21 @@ const JOB_LIMIT = 8
 
 const hasGap = (state: RunState, rule: string): boolean => [...state.gaps.values()].some((g) => g.rule === undefined || g.rule === rule)
 
-export const emulateTasks = (
+export const emulateTasks = async (
   initial: RunState,
   mode: "callback" | "after-unmount",
   include: (task: Deferred) => boolean,
-  each: (state: RunState, task?: Deferred) => void,
+  each: (state: RunState, task?: Deferred) => Promise<unknown>,
   onBound: () => void,
   maxJobs = JOB_LIMIT
-): void => {
+): Promise<void> => {
   const todo = [{ state: fork(initial), steps: 0 }]
   let examined = 0
   while (todo.length > 0 && examined++ < SCHEDULE_LIMIT) {
     const { state, steps } = todo.shift()!
     const active = state.deferred.filter((d) => activeDeferred(state, d) && include(d))
     if (active.length === 0) {
-      each(state)
+      await each(state)
       continue
     }
     if (steps === maxJobs) {
@@ -37,12 +37,12 @@ export const emulateTasks = (
       continue
     }
     for (const task of active) {
-      for (const result of withTask(state, task, mode)) {
+      for (const result of await withTask(state, task, mode)) {
         if (result.kind === "await") {
           onBound()
           continue
         }
-        each(result.state, task)
+        await each(result.state, task)
         todo.push({ state: result.state, steps: steps + 1 })
       }
     }
@@ -50,7 +50,7 @@ export const emulateTasks = (
   if (todo.length > 0) onBound()
 }
 
-export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, starts: readonly CommittedOutcome[]): void => {
+export const checkEffectsLifecycle = async (rt: Runtime, evidence: ReactEvidence, starts: readonly CommittedOutcome[]): Promise<void> => {
   const countedResources = new Set<string>()
   const countedTasks = new Set<string>()
   const inspectResources = (state: RunState, include: (resource: Resource) => boolean): void => {
@@ -74,13 +74,13 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
       )
     }
   }
-  const inspectDeferred = (after: RunState, include: (task: Deferred) => boolean, reset: string): void => {
+  const inspectDeferred = async (after: RunState, include: (task: Deferred) => boolean, reset: string): Promise<void> => {
     after.updates = []
-    emulateTasks(
+    await emulateTasks(
       after,
       "after-unmount",
       include,
-      (ended, task) => {
+      async (ended, task) => {
         evidence.gaps([ended], [RULE_ASYNC])
         if (task !== undefined) countedTasks.add(loc(task.node))
         const uses = ended.updates.filter((u) => u.phase === "after-unmount")
@@ -112,10 +112,10 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
       () => evidence.incomplete(RULE_ASYNC, `post-cleanup schedule exceeded ${JOB_LIMIT} continuations or ${SCHEDULE_LIMIT} paths`)
     )
   }
-  const checkUnmount = (start: CommittedOutcome, state: RunState): void => {
+  const checkUnmount = async (start: CommittedOutcome, state: RunState): Promise<void> => {
     for (const resource of state.resources.values()) countedResources.add(loc(resource.node))
     for (const task of state.deferred) countedTasks.add(loc(task.node))
-    for (const outcome of unmount(rt, fork(state), start.commit)) {
+    for (const outcome of await unmount(rt, fork(state), start.commit)) {
       if (outcome.kind === "await") {
         evidence.incomplete(RULE_STRICT, "cleanup suspended asynchronously")
         evidence.incomplete(RULE_ASYNC, "cleanup suspended asynchronously")
@@ -125,29 +125,29 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
       evidence.gaps([after], [RULE_ASYNC, RULE_STRICT])
       inspectResources(after, () => true)
       // unmount() has already added this transition to the schedule trace.
-      inspectDeferred(after, () => true, "cleanup")
+      await inspectDeferred(after, () => true, "cleanup")
     }
   }
   for (const start of starts) {
     if (start.state.retiredEffects.size > 0) {
       const old = fork(start.state)
       inspectResources(old, (r) => r.owner !== undefined && old.retiredEffects.has(r.owner))
-      inspectDeferred(old, (t) => t.owner !== undefined && old.retiredEffects.has(t.owner), "dependency change -> cleanup")
+      await inspectDeferred(old, (t) => t.owner !== undefined && old.retiredEffects.has(t.owner), "dependency change -> cleanup")
     }
-    checkUnmount(start, start.state)
+    await checkUnmount(start, start.state)
     if (start.state.deferred.length > 0) {
       const scheduled = new Set<string>()
-      emulateTasks(
+      await emulateTasks(
         start.state,
         "callback",
         () => true,
-        (active, task) => {
+        async (active, task) => {
           if (task === undefined && active.trace.length === 0) return
           const order = active.trace.join(" -> ")
           const key = `${order}:${[...active.choices].map(([k, v]) => `${k}=${v.positive}`).join(",")}`
           if (scheduled.has(key)) return
           scheduled.add(key)
-          checkUnmount(start, active)
+          await checkUnmount(start, active)
         },
         () => {
           evidence.incomplete(RULE_ASYNC, `cleanup interleavings exceeded ${JOB_LIMIT} continuations or ${SCHEDULE_LIMIT} paths`)
@@ -172,11 +172,11 @@ export const checkBatches = async (rt: Runtime, options: DecisionOptions, eviden
     const steps = state.dispatchTrace
     all.push({ state, turn: steps && steps.length > 1 ? "one React batch (" + steps.join(" -> ") + ")" : "one React batch" })
     if (state.deferred.length === 0) continue
-    emulateTasks(
+    await emulateTasks(
       state,
       "callback",
       (task) => task.causal,
-      (later, task) => {
+      async (later, task) => {
         if (task !== undefined) all.push({ state: fork(later), turn: later.trace.join(" -> ") })
       },
       () => {
@@ -198,7 +198,7 @@ export const checkBatches = async (rt: Runtime, options: DecisionOptions, eviden
     }
     const slots = new Set(updates.filter((u) => ownStateReads(u.value, u.slot)).map((u) => u.slot))
     if (slots.size === 0 || updates.length < 2) continue
-    for (const out of applyBatch(rt, fork(state), true)) {
+    for (const out of await applyBatch(rt, fork(state), true)) {
       if (out.kind !== "done") {
         evidence.incomplete(RULE_BATCH, "replacement or updater queue did not complete")
         continue

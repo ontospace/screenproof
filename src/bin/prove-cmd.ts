@@ -238,7 +238,7 @@ export const runProveCommand = async (cli: ParsedCli, callerSignal: AbortSignal)
       findings.filter((f) => f.severity === "warning").length,
       cli.maxWarnings
     )
-    emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs, baseDir: scan.rootDir })
+    await emitReceipt(cli, receipt, exitCode, { durationMs: performance.now() - startMs, baseDir: scan.rootDir })
     return exitCode
   } finally {
     deadline.cleanup()

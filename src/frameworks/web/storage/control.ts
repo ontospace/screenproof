@@ -1,17 +1,18 @@
-import type { BindingName, Block, Expression, Node, Statement, VariableDeclarationList } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { BindingName, Block, Expression, Node, Statement, VariableDeclarationList } from "../../../lang/ts"
 import { Opaque } from "./model"
 import { ListValue, LoopControl, RecordValue, Return, Scope, ScriptThrow, isScalar, prop, runAction, scalar, truth, undef, type Run, type Value } from "./values"
 import type { Frame, Vm } from "./vm"
 
-export const declarePattern = (vm: Vm, binding: BindingName, scope: Scope, constant: boolean, initial?: Value): void => {
-  if (vm.ts.isIdentifier(binding)) scope.declare(vm.key(binding), constant, initial)
-  else for (const entry of binding.elements) if (!vm.ts.isOmittedExpression(entry)) declarePattern(vm, entry.name, scope, constant, initial)
+export const declarePattern = async (vm: Vm, binding: BindingName, scope: Scope, constant: boolean, initial?: Value): Promise<void> => {
+  if (vm.ts.isIdentifier(binding)) scope.declare(await vm.key(binding), constant, initial)
+  else for (const entry of binding.elements) if (!vm.ts.isOmittedExpression(entry)) await declarePattern(vm, entry.name!, scope, constant, initial)
 }
 
-export const bind = function* (vm: Vm, name: BindingName, value: Value, frame: Frame, destination = frame.scope): Run<void> {
+export const bind = async function* (vm: Vm, name: BindingName, value: Value, frame: Frame, destination = frame.scope): Run<void> {
   const { ts } = vm
   if (ts.isIdentifier(name)) {
-    destination.initialize(vm.key(name), value)
+    destination.initialize(await vm.key(name), value)
     return
   }
   const object = ts.isObjectBindingPattern(name)
@@ -27,40 +28,40 @@ export const bind = function* (vm: Vm, name: BindingName, value: Value, frame: F
       } else if (!object && value instanceof ListValue) part = new ListValue(value.elements.slice(index))
       else throw new Opaque(entry, "Destructuring rest depends on an unresolved iterator or object shape.")
     } else {
-      const field = object ? yield* vm.property(entry.propertyName ?? entry.name, frame) : String(index)
+      const field = object ? yield* vm.property(entry.propertyName ?? entry.name!, frame) : String(index)
       used.add(field)
       part = yield* vm.get(value, field, entry, frame)
     }
-    yield* bind(vm, entry.name, isScalar(part) && part.raw === undefined && entry.initializer !== undefined ? yield* vm.eval(entry.initializer, frame) : part, frame, destination)
+    yield* bind(vm, entry.name!, isScalar(part) && part.raw === undefined && entry.initializer !== undefined ? yield* vm.eval(entry.initializer, frame) : part, frame, destination)
   }
 }
 
-export const prepare = (vm: Vm, statements: readonly Statement[], frame: Frame): void => {
+export const prepare = async (vm: Vm, statements: readonly Statement[], frame: Frame): Promise<void> => {
   const { ts } = vm
   for (const item of statements) {
     if (ts.isFunctionDeclaration(item) && item.name !== undefined && item.body !== undefined) {
-      const name = vm.key(item.name)
-      frame.scope.declare(name, false, vm.closure(item, frame))
+      const name = await vm.key(item.name)
+      frame.scope.declare(name, false, await vm.closure(item, frame))
     } else if (ts.isVariableStatement(item) && (item.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0) {
       const constant = (item.declarationList.flags & ts.NodeFlags.Const) !== 0
-      for (const binding of item.declarationList.declarations) declarePattern(vm, binding.name, frame.scope, constant)
+      for (const binding of item.declarationList.declarations) await declarePattern(vm, binding.name, frame.scope, constant)
     }
   }
 }
 
-export const prepareVars = (vm: Vm, body: Node, frame: Frame): void => {
+export const prepareVars = async (vm: Vm, body: Node, frame: Frame): Promise<void> => {
   const { ts } = vm
-  const walk = (node: Node): void => {
+  const walk = async (node: Node): Promise<void> => {
     if (node !== body && ts.isFunctionLike(node)) return
     if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
-      for (const binding of node.declarations) declarePattern(vm, binding.name, frame.vars, false, undef)
+      for (const binding of node.declarations) await declarePattern(vm, binding.name, frame.vars, false, undef)
     }
-    ts.forEachChild(node, walk)
+    await forEachChildAsync(node, walk)
   }
-  walk(body)
+  await walk(body)
 }
 
-const variables = function* (vm: Vm, list: VariableDeclarationList, frame: Frame): Run<void> {
+const variables = async function* (vm: Vm, list: VariableDeclarationList, frame: Frame): Run<void> {
   if ((list.flags & vm.ts.NodeFlags.Using) !== 0) throw new Opaque(list, "Resource disposal needs a separate host lifetime.")
   const vars = (list.flags & vm.ts.NodeFlags.BlockScoped) === 0
   for (const decl of list.declarations) {
@@ -69,13 +70,13 @@ const variables = function* (vm: Vm, list: VariableDeclarationList, frame: Frame
   }
 }
 
-export const block = function* (vm: Vm, body: Block, frame: Frame): Run<void> {
+export const block = async function* (vm: Vm, body: Block, frame: Frame): Run<void> {
   const inner = vm.scope(frame)
-  prepare(vm, body.statements, inner)
+  await prepare(vm, body.statements, inner)
   for (const item of body.statements) yield* statement(vm, item, inner)
 }
 
-const loopBody = function* (vm: Vm, body: Statement, frame: Frame): Run<boolean> {
+const loopBody = async function* (vm: Vm, body: Statement, frame: Frame): Run<boolean> {
   try {
     yield* statement(vm, body, frame)
     return true
@@ -85,14 +86,14 @@ const loopBody = function* (vm: Vm, body: Statement, frame: Frame): Run<boolean>
   }
 }
 
-const forLoop = function* (vm: Vm, item: import("typescript").ForStatement, frame: Frame): Run<void> {
+const forLoop = async function* (vm: Vm, item: import("../../../lang/ts").ForStatement, frame: Frame): Run<void> {
   const { ts } = vm
   let local = vm.scope(frame)
   const initialization = item.initializer
   const declared = initialization !== undefined && ts.isVariableDeclarationList(initialization) ? initialization : undefined
   const localBindings = declared !== undefined && (declared.flags & ts.NodeFlags.BlockScoped) !== 0
   if (declared !== undefined) {
-    if (localBindings) for (const declaration of declared.declarations) declarePattern(vm, declaration.name, local.scope, (declared.flags & ts.NodeFlags.Const) !== 0)
+    if (localBindings) for (const declaration of declared.declarations) await declarePattern(vm, declaration.name, local.scope, (declared.flags & ts.NodeFlags.Const) !== 0)
     yield* variables(vm, declared, local)
   } else if (initialization !== undefined) yield* vm.eval(initialization as Expression, local)
   while (true) {
@@ -108,7 +109,7 @@ const forLoop = function* (vm: Vm, item: import("typescript").ForStatement, fram
   }
 }
 
-export const statement = function* (vm: Vm, stmt: Statement, frame: Frame): Run<void> {
+export const statement = async function* (vm: Vm, stmt: Statement, frame: Frame): Run<void> {
   const { ts } = vm
   vm.schedule.tick()
   if (ts.isBlock(stmt)) yield* block(vm, stmt, frame)

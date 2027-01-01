@@ -3,7 +3,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 
 const dead = "ts/unreachable-or-assertion-fail"
 const div = "ts/div-by-zero"
-const inspect = (...lines: string[]) => runAutoProofs([{ path: "capture.ts", code: lines.join("\n") }], { enabledRuleIds: new Set([dead, div]) })
+const inspect = async (...lines: string[]) => runAutoProofs([{ path: "capture.ts", code: lines.join("\n") }], { enabledRuleIds: new Set([dead, div]) })
 
 test("ambient bindings distinguish an absent global from an ordinary uninitialized cell", async () => {
   const r = await inspect(

@@ -1,4 +1,4 @@
-import type { Node, ParameterDeclaration } from "typescript"
+import type { Node, ParameterDeclaration } from "../../../lang/ts"
 import { ModelLimit } from "./model-check"
 import { ApiValue, JsThrow, ObjectValue, PromiseValue, objectProperty, UNMODELED, UnknownValue, type RuntimeContext, type RuntimeHooks, type Value } from "./runtime-values"
 

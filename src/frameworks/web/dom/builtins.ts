@@ -1,4 +1,5 @@
-import type { Node } from "typescript"
+import { everyAsync, filterAsync, findAsync, forEachAsync, mapAsync, someAsync } from "../../../lang/ts/async"
+import type { Node } from "../../../lang/ts"
 import type { CssSite } from "../../../extract/css/syntax"
 import { DomNode, Unsupported } from "./model"
 import { DomEvent, Collection, Native, PendingPromise, RecordValue, expectNode, expectPrimitive, expectString, type Value } from "./values"
@@ -83,7 +84,7 @@ const snapshot = (vm: DomVm, values: Value[], collection: Collection): Value[] =
   return values
 }
 
-const array = (vm: DomVm, list: Value[], key: string, args: readonly Value[], site: CssSite): Value => {
+const array = async (vm: DomVm, list: Value[], key: string, args: readonly Value[], site: CssSite): Promise<Value> => {
   const index = (i: number) => (args[i] === undefined ? undefined : Number(expectPrimitive(args[i], site)))
   const edited = (): void => {
     if (vm.live.arrays.has(list)) vm.live.arrays.delete(list)
@@ -120,66 +121,67 @@ const array = (vm: DomVm, list: Value[], key: string, args: readonly Value[], si
     case "join":
       return list.map((item) => (item == null ? "" : expectString(item, site))).join(args[0] === undefined ? "," : expectString(args[0], site))
     case "forEach":
-      list.forEach((item, i) => vm.invoke(args[0], [item, i, list], site))
+      await forEachAsync(list, async (item, i) => await vm.invoke(args[0], [item, i, list], site))
       return undefined
     case "some":
-      return list.some((item, i) => Boolean(vm.invoke(args[0], [item, i, list], site)))
+      return await someAsync(list, async (item, i) => Boolean(await vm.invoke(args[0], [item, i, list], site)))
     case "every":
-      return list.every((item, i) => Boolean(vm.invoke(args[0], [item, i, list], site)))
+      return await everyAsync(list, async (item, i) => Boolean(await vm.invoke(args[0], [item, i, list], site)))
     case "find":
-      return list.find((item, i) => Boolean(vm.invoke(args[0], [item, i, list], site)))
+      return await findAsync(list, async (item, i) => Boolean(await vm.invoke(args[0], [item, i, list], site)))
     case "filter":
-      return list.filter((item, i) => Boolean(vm.invoke(args[0], [item, i, list], site)))
+      return await filterAsync(list, async (item, i) => Boolean(await vm.invoke(args[0], [item, i, list], site)))
     case "map":
-      return list.map((item, i) => vm.invoke(args[0], [item, i, list], site))
+      return await mapAsync(list, async (item, i) => await vm.invoke(args[0], [item, i, list], site))
     default:
       throw new Unsupported(site, `Array operation '${key}' is not modeled.`)
   }
 }
 
-const chain = (vm: DomVm, source: PendingPromise, kind: string, args: readonly Value[], site: CssSite): PendingPromise => {
+const chain = async (vm: DomVm, source: PendingPromise, kind: string, args: readonly Value[], site: CssSite): Promise<PendingPromise> => {
   const next = new PendingPromise(site)
   next.dependencies.add(source)
   for (const event of source.eventTypes) next.eventTypes.add(event)
-  vm.schedule.notify(source, (settled) => {
+  await vm.schedule.notify(source, async (settled) => {
     const failed = settled.status === "rejected"
     const callback = kind === "finally" ? args[0] : kind === "catch" ? (failed ? args[0] : undefined) : args[Number(failed)]
     if (callback == null) {
-      vm.schedule.resolve(next, settled.value, failed)
+      await vm.schedule.resolve(next, settled.value, failed)
       return
     }
     try {
-      const result = vm.invoke(callback, kind === "finally" ? [] : [settled.value], site)
+      const result = await vm.invoke(callback, kind === "finally" ? [] : [settled.value], site)
       if (kind === "finally") {
-        vm.schedule.notify(vm.asPromise(result, site), (cleanup) =>
-          vm.schedule.resolve(next, cleanup.status === "rejected" ? cleanup.value : settled.value, cleanup.status === "rejected" || failed)
+        await vm.schedule.notify(
+          await vm.asPromise(result, site),
+          async (cleanup) => await vm.schedule.resolve(next, cleanup.status === "rejected" ? cleanup.value : settled.value, cleanup.status === "rejected" || failed)
         )
-      } else vm.schedule.resolve(next, result)
+      } else await vm.schedule.resolve(next, result)
     } catch (error) {
-      vm.schedule.catchPromise(next, error)
+      await vm.schedule.catchPromise(next, error)
     }
   })
   return next
 }
 
-const promise = (vm: DomVm, op: string, args: readonly Value[], site: CssSite): PendingPromise => {
-  if (op === "resolve") return vm.asPromise(args[0], site)
+const promise = async (vm: DomVm, op: string, args: readonly Value[], site: CssSite): Promise<PendingPromise> => {
+  if (op === "resolve") return await vm.asPromise(args[0], site)
   const result = new PendingPromise(site)
   if (op === "reject") {
-    vm.schedule.resolve(result, args[0], true)
+    await vm.schedule.resolve(result, args[0], true)
     return result
   }
   const values = vm.iterable(args[0], site)
-  const promises = values.map((item) => vm.asPromise(item, site))
+  const promises = await mapAsync(values, async (item) => await vm.asPromise(item, site))
   for (const item of promises) result.dependencies.add(item)
-  if (promises.length === 0 && op !== "race") vm.schedule.resolve(result, [])
+  if (promises.length === 0 && op !== "race") await vm.schedule.resolve(result, [])
   let pending = promises.length
   const settledValues: Value[] = []
   for (const [i, item] of promises.entries()) {
-    vm.schedule.notify(item, (settled) => {
+    await vm.schedule.notify(item, async (settled) => {
       const failed = settled.status === "rejected"
       if (op === "race" || (op === "all" && failed)) {
-        vm.schedule.resolve(result, settled.value, failed)
+        await vm.schedule.resolve(result, settled.value, failed)
         return
       }
       settledValues[i] =
@@ -192,18 +194,18 @@ const promise = (vm: DomVm, op: string, args: readonly Value[], site: CssSite): 
               ])
             )
       pending -= 1
-      if (pending === 0) vm.schedule.resolve(result, settledValues)
+      if (pending === 0) await vm.schedule.resolve(result, settledValues)
     })
   }
   return result
 }
 
-export const standardCall = (vm: DomVm, callable: Native, args: readonly Value[], site: CssSite): Value => {
+export const standardCall = async (vm: DomVm, callable: Native, args: readonly Value[], site: CssSite): Promise<Value> => {
   const [kind, member] = callable.op.split(":")
-  if (kind === "promise" && callable.owner instanceof PendingPromise) return chain(vm, callable.owner, member!, args, site)
-  if (kind === "Promise" && member !== undefined) return promise(vm, member, args, site)
+  if (kind === "promise" && callable.owner instanceof PendingPromise) return await chain(vm, callable.owner, member!, args, site)
+  if (kind === "Promise" && member !== undefined) return await promise(vm, member, args, site)
   if (kind === "console") return undefined
-  if (kind === "array" && Array.isArray(callable.owner)) return array(vm, callable.owner, member!, args, site)
+  if (kind === "array" && Array.isArray(callable.owner)) return await array(vm, callable.owner, member!, args, site)
   if (kind === "string" && typeof callable.owner === "string") {
     const text = callable.owner
     const first = () => expectString(args[0], site)
@@ -233,7 +235,7 @@ export const standardCall = (vm: DomVm, callable: Native, args: readonly Value[]
     if (member === "from") {
       const input = args[0]
       const items = vm.iterable(input, site)
-      if (args[1] !== undefined) return items.map((item, i) => vm.invoke(args[1], [item, i], site))
+      if (args[1] !== undefined) return await mapAsync(items, async (item, i) => await vm.invoke(args[1], [item, i], site))
       return input instanceof Collection ? snapshot(vm, items, input) : items
     }
   }
@@ -291,7 +293,7 @@ export const standardCall = (vm: DomVm, callable: Native, args: readonly Value[]
     return undefined
   }
   if (kind === "queueMicrotask") {
-    vm.schedule.microtask(() => vm.invoke(args[0], [], site))
+    await vm.schedule.microtask(async () => await vm.invoke(args[0], [], site))
     return undefined
   }
   if (kind === "getComputedStyle") {
@@ -314,25 +316,25 @@ export const standardCall = (vm: DomVm, callable: Native, args: readonly Value[]
   throw new Unsupported(site, `Call to '${callable.op}' is outside the DOM model.`)
 }
 
-export const standardNew = (vm: DomVm, callable: Value, args: readonly Value[], site: CssSite): Value => {
+export const standardNew = async (vm: DomVm, callable: Value, args: readonly Value[], site: CssSite): Promise<Value> => {
   if (!(callable instanceof Native)) throw new Unsupported(site, "A user constructor needs object allocation and prototype semantics.")
   if (callable.op === "Promise") {
     const result = new PendingPromise(site)
     vm.schedule.constructing.push(result)
     try {
-      const resolve = new Native("resolve", undefined, ([value]) => {
-        vm.schedule.resolve(result, value)
+      const resolve = new Native("resolve", undefined, async ([value]) => {
+        await vm.schedule.resolve(result, value)
         return undefined
       })
-      const reject = new Native("reject", undefined, ([value]) => {
-        vm.schedule.resolve(result, value, true)
+      const reject = new Native("reject", undefined, async ([value]) => {
+        await vm.schedule.resolve(result, value, true)
         return undefined
       })
       vm.schedule.promiseCallbacks.set(resolve, result)
       vm.schedule.promiseCallbacks.set(reject, result)
-      vm.invoke(args[0], [resolve, reject], site)
+      await vm.invoke(args[0], [resolve, reject], site)
     } catch (error) {
-      vm.schedule.catchPromise(result, error)
+      await vm.schedule.catchPromise(result, error)
     } finally {
       vm.schedule.constructing.pop()
     }

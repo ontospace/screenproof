@@ -24,23 +24,23 @@ const anchorOf = (where: KeyPredicate, tenants: readonly string[]): { readonly f
   return undefined
 }
 
-export const lowerTenantModel = (ctx: ExtractCtx, call: PrismaCall, model: PrismaModelSchema): TenantModel | string => {
+export const lowerTenantModel = async (ctx: ExtractCtx, call: PrismaCall, model: PrismaModelSchema): Promise<TenantModel | string> => {
   const prog = ctx.prog
   if (prog === undefined) return "no type-checked program for Prisma WHERE"
   const optional = new Set<string>()
   try {
-    const arg = prismaObject(prog, call.node.arguments[0])
-    const lowerValue = (v: TsExpression): RaceKey => {
-      const key = prismaKey(prog, v)
+    const arg = await prismaObject(prog, call.node.arguments[0])
+    const lowerValue = async (v: TsExpression): Promise<RaceKey> => {
+      const key = await prismaKey(prog, v)
       if (key.kind === "binding") {
-        const t = prog.checker.getTypeAtLocation(unwrapExpr(ctx.ts, v))
+        const t = await prog.checker.getTypeAtLocation(unwrapExpr(ctx.ts, v))
         const types = t.isUnion() ? t.types : [t]
         const undefinedMask = ctx.ts.TypeFlags.Undefined | ctx.ts.TypeFlags.Void | ctx.ts.TypeFlags.Any | ctx.ts.TypeFlags.Unknown | ctx.ts.TypeFlags.TypeParameter
         if (types.some((type) => (type.flags & undefinedMask) !== 0)) optional.add(key.key)
       }
       return key
     }
-    const where = lookupPredicate(prog, arg.get("where"), lowerValue, model)
+    const where = await lookupPredicate(prog, arg.get("where"), lowerValue, model)
     const anchor = anchorOf(where, model.tenantFields)
     const ownerField = anchor?.field ?? model.tenantFields[0]!
     return { where, fields: [...new Set([ownerField, ...predicateFields(where)])], ownerField, ...(anchor !== undefined ? { anchor: anchor.value } : {}), optional }

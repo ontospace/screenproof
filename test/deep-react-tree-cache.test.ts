@@ -105,7 +105,7 @@ test("a fresh initial mount retry can discard uncommitted memo, callback and gen
 }, 30000)
 
 test("retry starts from the prefix at the actual suspended read", async () => {
-  const check = (early: boolean) =>
+  const check = async (early: boolean) =>
     verifyConcurrent(
       input(`${symbols}
     let saved
@@ -127,7 +127,7 @@ test("retry starts from the prefix at the actual suspended read", async () => {
 }, 30000)
 
 test("symbolic cache sizes and an exhausted state budget cannot certify a feedback loop", async () => {
-  const check = (size: string) =>
+  const check = async (size: string) =>
     verifyPingPong(
       input(`${symbols}
     import * as compiler from "react/compiler-runtime"

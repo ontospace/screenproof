@@ -3,7 +3,7 @@ import { runRules } from "../src/index"
 import { corePlugin } from "../src/plugins"
 
 const ID = "core/focus-trap"
-const verify = (code: string) =>
+const verify = async (code: string) =>
   runRules({
     target: "focus integration",
     project: { rootDir: ".", files: ["Dialog.tsx"], readFile: () => code },

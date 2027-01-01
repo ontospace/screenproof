@@ -22,15 +22,15 @@ const getController = (signal: Value | undefined): string | undefined =>
   signal?.kind === "api" && signal.name === "AbortSignal" && signal.receiver?.kind === "heap" ? signal.receiver.id : undefined
 const apiPhase = (s: RunState): boolean => s.phase === "setup" || s.phase === "callback" || s.phase === "after-unmount" || s.phase === "cleanup"
 
-const signalOf = (rt: Runtime, s: RunState, args: readonly Value[], optIndex: number, n: TsNode): string | undefined => {
+const signalOf = async (rt: Runtime, s: RunState, args: readonly Value[], optIndex: number, n: TsNode): Promise<string | undefined> => {
   const options = args[optIndex]
-  return options === undefined ? undefined : getController(readMember(rt, s, options, "signal", n))
+  return options === undefined ? undefined : getController(await readMember(rt, s, options, "signal", n))
 }
 
-const capture = (rt: Runtime, s: RunState, args: readonly Value[], n: TsNode): Value => {
+const capture = async (rt: Runtime, s: RunState, args: readonly Value[], n: TsNode): Promise<Value> => {
   const opts = concrete(args[2] ?? UNDEFINED)
   if (opts.kind === "literal" || opts.kind === "calc" || (opts.kind === "atom" && opts.type === "boolean")) return truth(opts)
-  return truth(readMember(rt, s, opts, "capture", n))
+  return truth(await readMember(rt, s, opts, "capture", n))
 }
 
 const acquire = (
@@ -68,19 +68,19 @@ const schedule = (rt: Runtime, s: RunState, f: Frame, n: TsNode, name: string, c
     ...(s.effectOwner !== undefined ? { owner: s.effectOwner } : {}),
     ...(resource !== undefined ? { resource } : {}),
     ...(s.transitionOrigin === undefined ? {} : { transitionOrigin: s.transitionOrigin }),
-    run: (after) => invoke(rt, after, f, n, callback, args, true),
+    run: async (after) => await invoke(rt, after, f, n, callback, args, true),
   })
 }
 
 /** Apply the closed resource protocol to a resolved receiver/handle and exact ordered arguments. */
-export const executeResourceCall = (
+export const executeResourceCall = async (
   rt: Runtime,
   s: RunState,
   f: Frame,
   n: TsNode,
   fn: Extract<Value, { kind: "api" }>,
   args: readonly Value[]
-): readonly Outcome<Value>[] | undefined => {
+): Promise<readonly Outcome<Value>[] | undefined> => {
   const name = fn.name.startsWith("global:") ? fn.name.slice("global:".length) : fn.name.startsWith("member:") ? fn.name.slice("member:".length) : undefined
   if (name === undefined) return undefined
   const recv = fn.receiver ?? UNDEFINED
@@ -90,13 +90,13 @@ export const executeResourceCall = (
     return done(s, UNDEFINED)
   }
   if (recv.kind === "api" && recv.name === "AbortSignal" && name === "throwIfAborted" && recv.receiver !== undefined) {
-    const aborted = concrete(readMember(rt, s, recv, "aborted", n))
+    const aborted = concrete(await readMember(rt, s, recv, "aborted", n))
     if (aborted.kind === "literal" && aborted.value === true) return [{ kind: "throw", state: s, value: literal("AbortError") }]
     return done(s, UNDEFINED)
   }
   if (fn.name === "global:fetch") {
     const result = atom(fresh(s, "fetch result"), "fetch response", "input")
-    const resource = apiPhase(s) ? acquire(s, n, name, "fetch", recv, args, signalOf(rt, s, args, 1, n)) : undefined
+    const resource = apiPhase(s) ? acquire(s, n, name, "fetch", recv, args, await signalOf(rt, s, args, 1, n)) : undefined
     return done(s, { kind: "promise", id: fresh(s, "promise"), result, ...(resource !== undefined ? { resource: resource.id } : {}) })
   }
   if (fn.name.startsWith("global:") && name in timers) {
@@ -136,10 +136,10 @@ export const executeResourceCall = (
     const dom = name === "addEventListener" && !native
     const handler = concrete(args[1] ?? UNDEFINED)
     if (dom && handler.kind === "literal" && handler.value == null) return done(s, UNDEFINED)
-    const controller = dom ? signalOf(rt, s, args, 2, n) : undefined
-    const resource = acquire(s, n, name, dom ? "listener" : "subscription", recv, args, controller, dom ? capture(rt, s, args, n) : undefined)
+    const controller = dom ? await signalOf(rt, s, args, 2, n) : undefined
+    const resource = acquire(s, n, name, dom ? "listener" : "subscription", recv, args, controller, dom ? await capture(rt, s, args, n) : undefined)
     if (controller !== undefined && rt.program.ts !== undefined) {
-      const aborted = concrete(readMember(rt, s, api("AbortSignal", { kind: "heap", id: controller, type: "controller" }), "aborted", n))
+      const aborted = concrete(await readMember(rt, s, api("AbortSignal", { kind: "heap", id: controller, type: "controller" }), "aborted", n))
       if (aborted.kind === "literal" && aborted.value === true) release(s, resource)
     }
     const cb = name === "subscribe" || name === "listen" ? args[0] : args[1]
@@ -156,15 +156,15 @@ export const executeResourceCall = (
     let paths = done<Value>(s, UNDEFINED)
     for (const record of s.resources.values()) {
       if (!record.active) continue
-      paths = chain(paths, (state) => {
+      paths = await chain(paths, async (state) => {
         const resource = state.resources.get(record.id)!
         const pass = () => done(state, UNDEFINED)
         if (knownSame(resource.receiver, recv) !== true) return pass()
         const sameEvent = knownSame(resource.args[0] ?? UNDEFINED, args[0] ?? UNDEFINED) === true
         const sameHandler = knownSame(resource.args[1] ?? UNDEFINED, args[1] ?? UNDEFINED) === true
         if (resource.api === paired && sameEvent && sameHandler && resource.capture !== undefined) {
-          const removed = capture(rt, state, args, n)
-          return chain(choose(state, calc("same", resource.capture, removed)), (branch, match) => {
+          const removed = await capture(rt, state, args, n)
+          return await chain(choose(state, calc("same", resource.capture, removed)), async (branch, match) => {
             if (match) release(branch, resource)
             return done(branch, UNDEFINED)
           })

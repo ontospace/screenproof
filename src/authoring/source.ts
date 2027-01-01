@@ -1,4 +1,4 @@
-import type ts from "typescript"
+import type * as ts from "../lang/ts"
 import type { ProjectSnapshot } from "../kernel/types"
 import { createPluginAstSync, type PluginAstFile } from "../plugins/ast"
 import { lineOf, loadTypeScript, type TsModule } from "../verify/ast-utils"
@@ -14,9 +14,9 @@ export interface SourceCall {
   readonly location: string
   readonly binding?: ImportBinding
   /** Read a positional argument, optionally descending into a record. */
-  readonly argument: (index: number, ...fields: readonly string[]) => ts.Expression | undefined
+  readonly argument: (index: number, ...fields: readonly string[]) => Promise<ts.Expression | undefined>
   /** Lower a JS safe-integer expression and preserve unsupported inputs. */
-  readonly integer: (index: number, ...fields: readonly string[]) => Integer
+  readonly integer: (index: number, ...fields: readonly string[]) => Promise<Integer>
 }
 
 export interface FunctionFlow {
@@ -27,12 +27,12 @@ export interface FunctionFlow {
 
 export interface SourceProject extends DataflowProgram {
   readonly files: readonly PluginAstFile[]
-  readonly binding: (expression: ts.Expression) => ImportBinding | undefined
-  readonly calls: (target?: ImportBinding) => readonly SourceCall[]
+  readonly binding: (expression: ts.Expression) => Promise<ImportBinding | undefined>
+  readonly calls: (target?: ImportBinding) => Promise<readonly SourceCall[]>
   readonly location: (node: ts.Node) => string
-  readonly flow: (fn: ts.FunctionLikeDeclaration) => FunctionFlow
+  readonly flow: (fn: ts.FunctionLikeDeclaration) => Promise<FunctionFlow>
   readonly hir: (file: PluginAstFile) => Promise<HirModule>
-  readonly integer: (expression: ts.Expression | undefined) => Integer
+  readonly integer: (expression: ts.Expression | undefined) => Promise<Integer>
   readonly issues: readonly { readonly path: string; readonly reason: string }[]
 }
 
@@ -50,7 +50,7 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
     issues.push({ path, reason: "Cannot read source." })
     return []
   })
-  const p = createDataflowProgram(ts, inputs)
+  const p = await createDataflowProgram(ts, inputs)
   const binding = createBindingResolver(p)
   const paths = new Map<ts.SourceFile, string>()
   const files: PluginAstFile[] = []
@@ -61,23 +61,26 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
       continue
     }
     paths.set(sf, path)
-    files.push(createPluginAstSync(ts, path, code, sf))
+    files.push(await createPluginAstSync(ts, path, code, sf))
   }
 
   const location = (node: ts.Node): string => {
     const sf = node.getSourceFile()
     return (paths.get(sf) ?? sf.fileName) + ":" + lineOf(sf, node)
   }
-  const indexCalls = (): SourceCall[] => {
+  const indexCalls = async (): Promise<readonly SourceCall[]> => {
     const out: SourceCall[] = []
     for (const file of files) {
+      const calls: ts.CallExpression[] = []
       file.visit((n) => {
-        if (!ts.isCallExpression(n)) return
-        const origin = binding(n.expression)
-        const argument = (index: number, ...fields: readonly string[]): ts.Expression | undefined => {
+        if (ts.isCallExpression(n)) calls.push(n)
+      })
+      for (const n of calls) {
+        const origin = await binding(n.expression)
+        const argument = async (index: number, ...fields: readonly string[]): Promise<ts.Expression | undefined> => {
           if (!Number.isSafeInteger(index) || index < 0 || index >= n.arguments.length) return undefined
           for (let i = 0; i <= index; i++) if (ts.isSpreadElement(n.arguments[i]!)) return undefined
-          return propertyValue(p, n.arguments[index], ...fields)
+          return await propertyValue(p, n.arguments[index], ...fields)
         }
         out.push({
           file,
@@ -85,13 +88,13 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
           location: location(n),
           ...(origin ? { binding: origin } : {}),
           argument,
-          integer: (index, ...fields) => lowerInteger(p, argument(index, ...fields)),
+          integer: async (index, ...fields) => await lowerInteger(p, await argument(index, ...fields)),
         })
-      })
+      }
     }
     return out
   }
-  let all: readonly SourceCall[] | undefined
+  let all: Promise<readonly SourceCall[]> | undefined
   const flowCache = new WeakMap<ts.FunctionLikeDeclaration, FunctionFlow>()
   const hirCache = new WeakMap<ts.SourceFile, Promise<HirModule>>()
   return {
@@ -100,20 +103,20 @@ export const createSourceProject = async (project: ProjectSnapshot, compiler?: T
     binding,
     location,
     issues,
-    integer: (e) => lowerInteger(p, e),
-    calls: (target) => {
-      all ??= indexCalls()
-      return target ? all.filter((c) => c.binding?.from === target.from && c.binding.name === target.name) : all
+    integer: async (e) => await lowerInteger(p, e),
+    calls: async (target) => {
+      const found = await (all ??= indexCalls())
+      return target ? found.filter((c) => c.binding?.from === target.from && c.binding.name === target.name) : found
     },
-    flow: (fn) => {
+    flow: async (fn) => {
       const hit = flowCache.get(fn)
       if (hit) return hit
-      const graph = buildCfg(p, fn)
-      const flow = { graph, loops: findLoops(graph), facts: runDataflow(p, graph) }
+      const graph = await buildCfg(p, fn)
+      const flow = { graph, loops: findLoops(graph), facts: await runDataflow(p, graph) }
       flowCache.set(fn, flow)
       return flow
     },
-    hir: (file) => {
+    hir: async (file) => {
       const hit = hirCache.get(file.sourceFile)
       if (hit) return hit
       const result = lowerTypeScriptToHir(file.code, file.path, file.sourceFile)

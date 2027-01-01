@@ -4,7 +4,7 @@ import { verifyEffectQueryCacheKeyWithBayleaf, verifyEffectStreamWithBayleaf } f
 import { findBayleafBinary } from "../src/verify/bayleaf"
 
 const path = "src/ui.ts"
-const verify = (code: string, extra = {}) =>
+const verify = async (code: string, extra = {}) =>
   effectFrameworkPlugin.verify({
     codeFiles: [{ path, code }],
     tsxFiles: [],

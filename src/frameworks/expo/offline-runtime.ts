@@ -1,5 +1,6 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { both, conditionTests, either, negate, type ConditionTest, type RouteCondition } from "../../check/routing/condition"
-import type TS from "typescript"
+import type * as TS from "../../lang/ts"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { createFlowRuntime } from "./source-flow"
 import { at, choose, empty, external, field, fields, keyOf, literal, one, opaque, stringOf, truth, type Datum, type FlowRuntime, type FlowState } from "./source-values"
@@ -72,7 +73,7 @@ export const makeOfflineRuntime = (program: DataflowProgram): OfflineRuntime => 
         ...(failure === undefined ? [] : one({ ...failure, pendingThrow: runtime.input(node, `${event} rejection`) }, empty)),
       ]
     },
-    call(api, args, state, node) {
+    async call(api, args, state, node) {
       const [name, id, method] = api.names
       if (api.module === queryLib && (name === "useQueryClient" || name === "QueryClient")) {
         return one(state, external("tanstack-client", "client", `${at(node)}:${node.pos}`))
@@ -96,7 +97,7 @@ export const makeOfflineRuntime = (program: DataflowProgram): OfflineRuntime => 
             { cache: choose(state, present), present: true },
             { cache: choose(state, negate(present)), present: false },
           ]
-          return branches.flatMap(({ cache, present: exists }) => {
+          return await flatMapAsync(branches, async ({ cache, present: exists }) => {
             if (cache === undefined) return []
             cache.locals.set(presenceSlot, literal(exists))
             if (method === "getQueryData") {
@@ -106,7 +107,7 @@ export const makeOfflineRuntime = (program: DataflowProgram): OfflineRuntime => 
             const updater = args[1]
             if (updater === undefined) return opaque(runtime, cache, node, "Missing TanStack cache updater")
             const current = exists ? external("tanstack-cache", "current", scoped) : empty
-            const outcomes = updater.kind === "function" ? runtime.invoke(cache, updater, [current]) : one(cache, updater)
+            const outcomes = updater.kind === "function" ? await runtime.invoke(cache, updater, [current]) : one(cache, updater)
             return outcomes.map((value) => {
               if (value.value.kind === "literal" && value.value.value === undefined) return value
               value.state.locals.set(presenceSlot, literal(true))
@@ -129,7 +130,7 @@ export const makeOfflineRuntime = (program: DataflowProgram): OfflineRuntime => 
             globalObjects: new Set(state.globalObjects),
             heap: new Map([...state.heap].map(([key, obj]) => [key, { ...obj, fields: new Map(obj.fields) }])),
           }
-          const outcomes = runtime.invoke(local, callback, [row])
+          const outcomes = await runtime.invoke(local, callback, [row])
           if (outcomes.some((outcome) => outcome.state.issues.length > 0 || outcome.state.events.length > 0)) {
             return opaque(runtime, state, node, "Cache filter callback has unsupported effects")
           }
@@ -178,7 +179,7 @@ export const makeOfflineRuntime = (program: DataflowProgram): OfflineRuntime => 
       if (api.module === "react" && (name === "useCallback" || name === "useMemo")) {
         const fn = args[0]
         if (fn?.kind !== "function") return undefined
-        return name === "useCallback" ? one(state, fn) : runtime.invoke(state, fn, [])
+        return name === "useCallback" ? one(state, fn) : await runtime.invoke(state, fn, [])
       }
       if (api.module === "fetch" && ["json", "text"].includes(id ?? "")) return one(state, runtime.input(node, node.getText()))
       if (api.module === "tanstack-mutation" && (id === "mutate" || id === "mutateAsync")) return one(state, empty)

@@ -289,7 +289,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     if (ts === undefined) unavailable(components[0]!, "The JSX compiler is unavailable, so the component DOM cannot be lowered.")
     else {
       const code = allPaths.filter(isCodeRel).flatMap((path) => read(path).map((entry) => ({ path, code: entry.source })))
-      const roots = lowerJsxDocuments(ts, code, available, {
+      const roots = await lowerJsxDocuments(ts, code, available, {
         maxStates: limit,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(input.onlyFiles === undefined ? {} : { onlyFiles: input.onlyFiles }),

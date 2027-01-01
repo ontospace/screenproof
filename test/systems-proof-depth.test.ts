@@ -105,7 +105,7 @@ describe("deep systems proof evidence", () => {
       const view = new Int16Array(alias)
       Atomics.store(view, 2, 17)
     }`
-    const run = (raw: string, peer: string) => verifySystemsDeep({ source: raw, fileName: "main.ts", resolveWorkerSource: () => ({ fileName: "worker.ts", source: peer }) })
+    const run = async (raw: string, peer: string) => verifySystemsDeep({ source: raw, fileName: "main.ts", resolveWorkerSource: () => ({ fileName: "worker.ts", source: peer }) })
     const bad = await run(source, worker)
     expect(bad.reports.resourceTypestate.findings.find((f) => f.code === "sab-non-atomic-shared-write")).toMatchObject({
       level: "model-checked",

@@ -1,4 +1,5 @@
-import type { Expression, JsxAttribute, JsxAttributes, JsxOpeningLikeElement, Node } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { Expression, JsxAttribute, JsxAttributes, JsxOpeningLikeElement, Node } from "../../../lang/ts"
 import { ModelLimit, type Actor, type Observation } from "./model-check"
 import { network, NETWORK_METHODS } from "./network"
 import { runtime } from "./runtime"
@@ -24,14 +25,14 @@ export interface HookBinding {
   readonly setter: string
   readonly initializer: Expression | undefined
 }
-export const hooksIn = function (model: SourceModel): HookBinding[] {
+export const hooksIn = async function (model: SourceModel): Promise<HookBinding[]> {
   const { ts } = model
-  return model.calls.flatMap((call) => {
-    const api = model.api(call.expression)
+  return await flatMapAsync(model.calls, async (call) => {
+    const api = await model.api(call.expression)
     if (api !== "react.useState" || !ts.isVariableDeclaration(call.parent) || !ts.isArrayBindingPattern(call.parent.name)) return []
     const [state, setter] = call.parent.name.elements
-    if (!state || !setter || !ts.isBindingElement(state) || !ts.isBindingElement(setter) || !ts.isIdentifier(state.name) || !ts.isIdentifier(setter.name)) return []
-    return [{ state: model.key(state.name), setter: `ReactState:${call.getStart()}`, initializer: call.arguments[0] }]
+    if (!state || !setter || !ts.isBindingElement(state) || !ts.isBindingElement(setter) || !ts.isIdentifier(state.name!) || !ts.isIdentifier(setter.name!)) return []
+    return [{ state: await model.key(state.name!), setter: `ReactState:${call.getStart()}`, initializer: call.arguments[0] }]
   })
 }
 
@@ -59,9 +60,9 @@ const record = function (out: Observation[], code: string, node: Node, model: So
   out.push({ code, line: model.line(node), actual, limit: 0, message, detail })
 }
 
-export const eventRuntime = function (model: SourceModel) {
+export const eventRuntime = async function (model: SourceModel) {
   const heap = runtimeHeap()
-  const bindings = hooksIn(model)
+  const bindings = await hooksIn(model)
   const state = new Map<string, Value>()
   const queued = new Map<string, Value>()
   const observations: Observation[] = []
@@ -95,7 +96,7 @@ export const eventRuntime = function (model: SourceModel) {
           if (["inner target", "shadow host"].includes(recv instanceof ObjectValue ? recv.type : "") && key === "matches") return new ApiValue("target.matches", recv)
           return net.read?.(recv, key, node, ctx) ?? UNMODELED
         },
-        *call(api, args, node, ctx) {
+        async *call(api, args, node, ctx) {
           const event = api.receiver instanceof ObjectValue && api.receiver.type === "UIEvent" ? api.receiver : currentEvent
           switch (api.name) {
             case "UIEvent.preventDefault":
@@ -149,7 +150,7 @@ export const eventRuntime = function (model: SourceModel) {
       actor
     )
   }
-  const send = function* (ctx: RuntimeContext, expression: Expression, event: ObjectValue): Eval {
+  const send = async function* (ctx: RuntimeContext, expression: Expression, event: ObjectValue): Eval {
     const old = currentEvent
     currentEvent = event
     try {
@@ -166,14 +167,14 @@ export const eventRuntime = function (model: SourceModel) {
       currentEvent = old
     }
   }
-  const sync = (ctx: RuntimeContext, expression: Expression, event: ObjectValue): void => {
+  const sync = async (ctx: RuntimeContext, expression: Expression, event: ObjectValue): Promise<void> => {
     // Browser dispatch visits the next listener without waiting for promises.
-    send(ctx, expression, event).next()
+    await send(ctx, expression, event).next()
   }
   return { create, observations, commit, send, sync, state }
 }
 
-const isMounted = function* (model: SourceModel, ctx: RuntimeContext, element: Node): Eval<boolean> {
+const isMounted = async function* (model: SourceModel, ctx: RuntimeContext, element: Node): Eval<boolean> {
   const { ts } = model
   let child = element
   for (let parent = element.parent; parent && !ts.isFunctionLike(parent); parent = parent.parent) {
@@ -189,8 +190,8 @@ const isMounted = function* (model: SourceModel, ctx: RuntimeContext, element: N
   return true
 }
 
-export const blurScenario = function (model: SourceModel, focus: JsxOpeningLikeElement, click: JsxOpeningLikeElement, blur: Expression) {
-  const ui = eventRuntime(model)
+export const blurScenario = async function (model: SourceModel, focus: JsxOpeningLikeElement, click: JsxOpeningLikeElement, blur: Expression) {
+  const ui = await eventRuntime(model)
   const ctx = ui.create(0)
   const down = handler(model, click, "onMouseDown") ?? handler(model, click, "onPointerDown")
   const event = browserEvent("pointerdown")
@@ -201,10 +202,10 @@ export const blurScenario = function (model: SourceModel, focus: JsxOpeningLikeE
     {
       name: "Pointer down on click target",
       channel: "tab",
-      *run() {
+      async *run() {
         mounted = yield* isMounted(model, ctx, jsxOwner(model, click))
         if (!mounted) return
-        if (down) ui.sync(ctx, down, event)
+        if (down) await ui.sync(ctx, down, event)
         clicked = true
       },
     },
@@ -212,10 +213,10 @@ export const blurScenario = function (model: SourceModel, focus: JsxOpeningLikeE
       name: "Focus moves before click",
       channel: "tab",
       initiallyEnabled: () => clicked,
-      run() {
+      async run() {
         if (event.properties.get("defaultPrevented") !== true) {
           const contains = within(jsxOwner(model, click), jsxOwner(model, focus))
-          ui.sync(ctx, blur, browserEvent("blur", { contains }))
+          await ui.sync(ctx, blur, browserEvent("blur", { contains }))
         }
         blurRan = true
       },
@@ -224,7 +225,7 @@ export const blurScenario = function (model: SourceModel, focus: JsxOpeningLikeE
       name: "React commits and browser dispatches click",
       channel: "tab",
       initiallyEnabled: () => blurRan,
-      *run() {
+      async *run() {
         ui.commit()
         const remains = yield* isMounted(model, ctx, jsxOwner(model, click))
         record(
@@ -242,8 +243,8 @@ export const blurScenario = function (model: SourceModel, focus: JsxOpeningLikeE
   return { actors, observations: ui.observations }
 }
 
-export const submitScenario = function (model: SourceModel, element: JsxOpeningLikeElement, submit: Expression) {
-  const ui = eventRuntime(model)
+export const submitScenario = async function (model: SourceModel, element: JsxOpeningLikeElement, submit: Expression) {
+  const ui = await eventRuntime(model)
   const posted = new Set<number>()
   const disabled = handler(model, element, "disabled")
   let firstDispatched = false
@@ -267,7 +268,7 @@ export const submitScenario = function (model: SourceModel, element: JsxOpeningL
       name: `Submit #${index + 1} dispatched`,
       channel: "tab",
       initiallyEnabled: () => index === 0 || (firstDispatched && !firstFinished),
-      *run() {
+      async *run() {
         if (disabled && truth(yield* ctx.evaluate(disabled, ctx.ambientScope(element)))) return
         if (index === 0) firstDispatched = true
         yield* ui.send(ctx, submit, browserEvent("submit"))
@@ -287,8 +288,8 @@ export const submitScenario = function (model: SourceModel, element: JsxOpeningL
   return { actors, observations: ui.observations }
 }
 
-export const portalScenario = function (model: SourceModel, origin: Node, inner: readonly Expression[], ancestors: readonly Expression[]) {
-  const ui = eventRuntime(model)
+export const portalScenario = async function (model: SourceModel, origin: Node, inner: readonly Expression[], ancestors: readonly Expression[]) {
+  const ui = await eventRuntime(model)
   const event = browserEvent("click", { contains: false })
   let effect = false
   const ctx = ui.create(0, undefined, undefined, () => {
@@ -298,9 +299,9 @@ export const portalScenario = function (model: SourceModel, origin: Node, inner:
     {
       name: "Click in the portal's separate DOM container",
       channel: "tab",
-      *run() {
+      async *run() {
         for (const local of inner) {
-          ui.sync(ctx, local, event)
+          await ui.sync(ctx, local, event)
           if (event.properties.get("stopped") === true) break
         }
         for (const ancestor of ancestors) {
@@ -308,7 +309,7 @@ export const portalScenario = function (model: SourceModel, origin: Node, inner:
           effect = false
           const fn = yield* ctx.evaluate(ancestor, ctx.ambientScope(ancestor))
           if (fn instanceof ApiValue) effect = true
-          else ui.sync(ctx, ancestor, event)
+          else await ui.sync(ctx, ancestor, event)
           if (effect) break
         }
         record(
@@ -326,8 +327,8 @@ export const portalScenario = function (model: SourceModel, origin: Node, inner:
   return { actors, observations: ui.observations }
 }
 
-export const shadowScenario = function (model: SourceModel, listener: Expression, outside: boolean) {
-  const ui = eventRuntime(model)
+export const shadowScenario = async function (model: SourceModel, listener: Expression, outside: boolean) {
+  const ui = await eventRuntime(model)
   const readProperties = new Set(["tagName", "nodeName", "id", "matches", "closest", "classList", "className"])
   const event = browserEvent("click", { retargeted: outside })
   let reads = 0
@@ -354,8 +355,8 @@ export const shadowScenario = function (model: SourceModel, listener: Expression
     {
       name: outside ? "Composed click crosses an open shadow boundary" : "Click is delivered inside its shadow root",
       channel: "tab",
-      run() {
-        ui.sync(ctx, listener, event)
+      async run() {
+        await ui.sync(ctx, listener, event)
         if (reads === 0)
           record(ui.observations, "shadow-dom-retargeting", listener, model, 0, "The listener does not read the retargeted element.", "No target property read was reached.")
       },
@@ -364,8 +365,8 @@ export const shadowScenario = function (model: SourceModel, listener: Expression
   return { actors, observations: ui.observations }
 }
 
-export const imeScenario = function (model: SourceModel, element: JsxOpeningLikeElement, change: Expression, value: Expression, text: string) {
-  const ui = eventRuntime(model)
+export const imeScenario = async function (model: SourceModel, element: JsxOpeningLikeElement, change: Expression, value: Expression, text: string) {
+  const ui = await eventRuntime(model)
   const ctx = ui.create(0)
   let active = false
   const begin = handler(model, element, "onCompositionStart")
@@ -373,8 +374,8 @@ export const imeScenario = function (model: SourceModel, element: JsxOpeningLike
     {
       name: "Composition starts",
       channel: "tab",
-      run() {
-        if (begin) ui.sync(ctx, begin, browserEvent("compositionstart", { composing: true, text }))
+      async run() {
+        if (begin) await ui.sync(ctx, begin, browserEvent("compositionstart", { composing: true, text }))
         ui.commit()
         active = true
       },
@@ -383,9 +384,9 @@ export const imeScenario = function (model: SourceModel, element: JsxOpeningLike
       name: "Controlled input change during composition",
       channel: "tab",
       initiallyEnabled: () => active,
-      *run() {
+      async *run() {
         const prior = yield* ctx.evaluate(value, ctx.ambientScope(value))
-        ui.sync(ctx, change, browserEvent("input", { composing: true, text }))
+        await ui.sync(ctx, change, browserEvent("input", { composing: true, text }))
         ui.commit()
         const next = yield* ctx.evaluate(value, ctx.ambientScope(value))
         const transforms = typeof next === "string" && next !== prior && next !== text

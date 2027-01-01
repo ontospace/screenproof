@@ -29,9 +29,9 @@ const statechartRule = defineRule({
   trustBoundary: "finite expanded statechart configurations",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /statechart\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<DeclaredChart>(ctx, /statechart\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<DeclaredChart>(ctx, /statechart\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.statechart(data)
       for (const f of report.findings) {
         out.push(
@@ -63,7 +63,7 @@ const layoutOverlapRule = defineRule({
   trustBoundary: "declarative layout box specifications",
   needs: ["smt", "interval"],
   appliesTo: (p) => hasAnyFile(p, (f) => /layout\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     type RawBox = Omit<LayoutBox, "x" | "y" | "width" | "height"> & {
       readonly x: number | LinearExpr
       readonly y: number | LinearExpr
@@ -71,7 +71,7 @@ const layoutOverlapRule = defineRule({
       readonly height: number | LinearExpr
     }
     const out: RuleDiagnostic[] = []
-    const specs = readMatchingJson<{
+    const specs = await readMatchingJson<{
       readonly boxes?: readonly RawBox[]
       readonly variables?: readonly LinearVar[]
       readonly extraConstraints?: readonly LinearConstraint[]
@@ -103,9 +103,9 @@ const viewSoundnessRule = defineRule({
   trustBoundary: "declarative ViewIR specifications",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /view(?:-ir)?\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<ViewSoundnessSpec>(ctx, /view(?:-ir)?\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<ViewSoundnessSpec>(ctx, /view(?:-ir)?\.json$/i, out)) {
       const { result, receipt } = ctx.check.view(data)
       for (const d of result.diagnostics) out.push({ ...d, receipt, ruleId: ctx.ruleId, location: `${path}:${d.location}` })
     }
@@ -125,9 +125,9 @@ const focusTrapRule = defineRule({
   analysis: compilerAnalysis({ phase: "extract", run: runFocusAnalysis }),
   explicitModels: true,
   appliesTo: (p) => hasAnyFile(p, (f) => /focus\.json$/i.test(f)) || hasAnyFile(p, isTsxFile),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<FocusGraph>(ctx, /focus\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<FocusGraph>(ctx, /focus\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.focus(data)
       for (const f of report.findings) {
         out.push(
@@ -157,9 +157,9 @@ const algebraLawsRule = defineRule({
   trustBoundary: "declared algebraic law suites",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /algebra\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<AlgebraLawSuite>(ctx, /algebra\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<AlgebraLawSuite>(ctx, /algebra\.json$/i, out)) {
       const { result: laws, receipt } = ctx.check.algebra(data)
       if (laws.checkedLaws === 0) out.push(makeDiag({ ctx, location: path, message: "No algebra law cases were supplied.", proofLevel: "unverified" }))
       for (const v of laws.violations) {
@@ -180,9 +180,9 @@ const sessionTypesRule = defineRule({
   trustBoundary: "declared session protocol JSON specs",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /protocol\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly roleA: SessionRole; readonly roleB: SessionRole }>(ctx, /protocol\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly roleA: SessionRole; readonly roleB: SessionRole }>(ctx, /protocol\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.protocol(data.roleA, data.roleB)
       for (const f of report.findings) {
         out.push(
@@ -212,9 +212,9 @@ const routingRule = defineRule({
   trustBoundary: "declared route tables",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /routes\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<RouteTable>(ctx, /routes\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<RouteTable>(ctx, /routes\.json$/i, out)) {
       const { result, receipt } = ctx.check.routes(data)
       for (const f of result.findings) {
         out.push(
@@ -244,10 +244,10 @@ const i18nCldrRule = defineRule({
     additionalProperties: false,
   },
   appliesTo: (p) => hasAnyFile(p, isI18nModel),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
     const modelCtx = { ...ctx, project: { ...ctx.project, files: ctx.project.files.filter(isI18nModel) } }
-    for (const { path, data } of readMatchingJson<I18nVerifyInput>(modelCtx, /i18n\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<I18nVerifyInput>(modelCtx, /i18n\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.locales({ ...data, maxChartConfigurations: data.maxChartConfigurations ?? ctx.engines.maxStates })
       for (const finding of report.findings) {
         out.push(
@@ -280,9 +280,9 @@ const timingDbmRule = defineRule({
   trustBoundary: "declared timed automata with bounded zones",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /timing\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly automaton: TimedAutomaton; readonly properties?: readonly TimingProperty[] }>(ctx, /timing\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly automaton: TimedAutomaton; readonly properties?: readonly TimingProperty[] }>(ctx, /timing\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.timed(data.automaton, data.properties ?? [])
       for (const f of report.findings) {
         out.push(
@@ -314,9 +314,9 @@ const plasticityRule = defineRule({
   trustBoundary: "declared multi-surface statechart specifications",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /plasticity\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly surfaceA: Statechart; readonly surfaceB: Statechart }>(ctx, /plasticity\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly surfaceA: Statechart; readonly surfaceB: Statechart }>(ctx, /plasticity\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.equivalence(data.surfaceA, data.surfaceB)
       if (!report.ok) {
         out.push(

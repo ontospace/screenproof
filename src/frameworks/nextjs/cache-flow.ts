@@ -1,5 +1,6 @@
 // Lower cache key expressions and the tenant inputs that can reach a cached result.
-import type ts from "typescript"
+import { forEachChildAsync, mapAsync, someAsync } from "../../lang/ts/async"
+import type * as ts from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { executeServerFunction } from "../server-flow/execute"
@@ -20,7 +21,7 @@ export interface SourceCacheModel {
   readonly keyParts: readonly StringPart[]
 }
 
-const nativeString = (prog: DataflowProgram, node: ts.Node): boolean => (prog.checker.getTypeAtLocation(node).flags & prog.ts.TypeFlags.String) !== 0
+const nativeString = async (prog: DataflowProgram, node: ts.Node): Promise<boolean> => ((await prog.checker.getTypeAtLocation(node)).flags & prog.ts.TypeFlags.String) !== 0
 
 const nameOf = (prog: DataflowProgram, decl: ts.Declaration): string | undefined => {
   const { ts } = prog
@@ -33,13 +34,13 @@ const nameOf = (prog: DataflowProgram, decl: ts.Declaration): string | undefined
   return undefined
 }
 
-const declarationInput = (prog: DataflowProgram, node: ts.Declaration): Input | undefined => {
+const declarationInput = async (prog: DataflowProgram, node: ts.Declaration): Promise<Input | undefined> => {
   const { ts } = prog
   const name = nameOf(prog, node)
   if (name === undefined) return undefined
   const declared = hasContractTag(prog, node, TENANT_TAG)
   if (!ts.isParameter(node) && !ts.isBindingElement(node) && !declared) return undefined
-  if (!declared && !nativeString(prog, node)) return undefined
+  if (!declared && !(await nativeString(prog, node))) return undefined
   return {
     kind: "input",
     id: siteOf(node),
@@ -67,27 +68,27 @@ const sourcesOf = (v: Value, state: FlowState, seen = new Set<string>()): readon
 
 const dedup = (input: readonly Input[]): readonly Input[] => [...new Map(input.map((value) => [value.id, value])).values()]
 
-const tenantCall = (prog: DataflowProgram, node: ts.CallExpression | ts.NewExpression): Input | undefined => {
-  const decl = declarationOf(prog, node.expression)
+const tenantCall = async (prog: DataflowProgram, node: ts.CallExpression | ts.NewExpression): Promise<Input | undefined> => {
+  const decl = await declarationOf(prog, node.expression)
   if (!hasContractTag(prog, decl, TENANT_TAG)) return undefined
   return { kind: "input", id: siteOf(node), label: node.expression.getText(), string: true, tenant: true }
 }
 
 const cacheSpec = (prog: DataflowProgram, fn: FlowFunction, captured: Map<string, Input>): ServerFlowSpec => ({
-  binding: (id) => {
-    const source = declarationOf(prog, id)
+  binding: async (id) => {
+    const source = await declarationOf(prog, id)
     if (source === undefined || within(source, fn)) return undefined
-    const input = declarationInput(prog, source)
+    const input = await declarationInput(prog, source)
     if (input !== undefined && enclosingFn(prog, source) !== undefined) captured.set(input.id, input)
     return input
   },
-  call: ({ node, callee, args, awaited }, state) => {
-    const declared = tenantCall(prog, node)
+  call: async ({ node, callee, args, awaited }, state) => {
+    const declared = await tenantCall(prog, node)
     if (declared !== undefined) {
-      if (awaited || !prog.ts.isCallExpression(node) || !prog.isPromiseType(node)) return [asEval(state, declared)]
+      if (awaited || !prog.ts.isCallExpression(node) || !(await prog.isPromiseType(node))) return [asEval(state, declared)]
       return [asEval(state, { kind: "promise", value: declared, rejected: false })]
     }
-    const api = moduleExportOf(prog, node.expression)
+    const api = await moduleExportOf(prog, node.expression)
     if (api?.module === "next/headers" && RUNTIME_HEADERS.has(api.name)) {
       return [asEval(stop(state, node, `${api.name}() depends on the current request and cannot be read inside a shared cache`))]
     }
@@ -100,89 +101,89 @@ const cacheSpec = (prog: DataflowProgram, fn: FlowFunction, captured: Map<string
   },
 })
 
-const keyExpression = (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): readonly StringPart[] | undefined => {
+const keyExpression = async (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): Promise<readonly StringPart[] | undefined> => {
   const { ts } = prog
   const e = unwrapExpr(ts, expr)
   if (seen.size >= 20 || seen.has(e)) return undefined
   const nextSeen = new Set(seen).add(e)
   if (ts.isStringLiteralLike(e)) return [e.text]
   if (ts.isIdentifier(e)) {
-    const decl = declarationOf(prog, e)
+    const decl = await declarationOf(prog, e)
     const init = constInitializer(prog, decl)
     if (init !== undefined) {
-      const inner = keyExpression(prog, init, nextSeen)
+      const inner = await keyExpression(prog, init, nextSeen)
       if (inner !== undefined) return inner
     }
-    const input = decl === undefined ? undefined : declarationInput(prog, decl)
+    const input = decl === undefined ? undefined : await declarationInput(prog, decl)
     return input === undefined ? undefined : [input]
   }
   if (ts.isTemplateExpression(e)) {
     const parts: StringPart[] = [e.head.text]
     for (const span of e.templateSpans) {
-      const inner = keyExpression(prog, span.expression, nextSeen)
+      const inner = await keyExpression(prog, span.expression, nextSeen)
       if (inner === undefined) return undefined
       parts.push(...inner, span.literal.text)
     }
     return parts
   }
   if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const l = keyExpression(prog, e.left, nextSeen)
-    const r = keyExpression(prog, e.right, nextSeen)
+    const l = await keyExpression(prog, e.left, nextSeen)
+    const r = await keyExpression(prog, e.right, nextSeen)
     return l === undefined || r === undefined ? undefined : [...l, ...r]
   }
   if (ts.isCallExpression(e)) {
-    const source = tenantCall(prog, e)
+    const source = await tenantCall(prog, e)
     return source === undefined ? undefined : [source]
   }
-  if (ts.isAwaitExpression(e)) return keyExpression(prog, e.expression, nextSeen)
+  if (ts.isAwaitExpression(e)) return await keyExpression(prog, e.expression, nextSeen)
   return undefined
 }
 
-const storedKeyArrayIsUnmutated = (prog: DataflowProgram, id: ts.Identifier, seen = new Set<string>()): boolean => {
+const storedKeyArrayIsUnmutated = async (prog: DataflowProgram, id: ts.Identifier, seen = new Set<string>()): Promise<boolean> => {
   const { ts } = prog
-  const symbol = prog.symbolId(id)
+  const symbol = await prog.symbolId(id)
   if (symbol === undefined || seen.size >= 12) return false
   if (seen.has(symbol)) return true
   seen.add(symbol)
   let unmutated = true
-  const visit = (node: ts.Node): void => {
+  const visit = async (node: ts.Node): Promise<void> => {
     if (!unmutated) return
-    if (ts.isIdentifier(node) && prog.symbolId(node) === symbol) {
+    if (ts.isIdentifier(node) && (await prog.symbolId(node)) === symbol) {
       let value: ts.Node = node
       while (value.parent !== undefined && (ts.isParenthesizedExpression(value.parent) || ts.isSatisfiesExpression(value.parent) || ts.isAsExpression(value.parent)))
         value = value.parent
       const parent = value.parent
       if (ts.isVariableDeclaration(parent) && parent.name === node) return
       if (ts.isVariableDeclaration(parent) && parent.initializer === value && ts.isIdentifier(parent.name) && constInitializer(prog, parent) !== undefined) {
-        unmutated = storedKeyArrayIsUnmutated(prog, parent.name, seen)
+        unmutated = await storedKeyArrayIsUnmutated(prog, parent.name, seen)
         return
       }
       if (ts.isCallExpression(parent) && parent.arguments[1] === value) {
-        const api = moduleExportOf(prog, parent.expression)
+        const api = await moduleExportOf(prog, parent.expression)
         if (api?.module === "next/cache" && api.name === "unstable_cache") return
       }
       unmutated = false
       return
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(id.getSourceFile())
+  await visit(id.getSourceFile())
   return unmutated
 }
 
-const readKeyParts = (prog: DataflowProgram, expr: ts.Expression | undefined, seen = new Set<ts.Node>()): readonly StringPart[] | undefined => {
+const readKeyParts = async (prog: DataflowProgram, expr: ts.Expression | undefined, seen = new Set<ts.Node>()): Promise<readonly StringPart[] | undefined> => {
   if (expr === undefined) return []
   const { ts } = prog
   const arg = unwrapExpr(ts, expr)
   if (seen.size >= 12 || seen.has(arg)) return undefined
   if (ts.isIdentifier(arg)) {
-    const init = constInitializer(prog, declarationOf(prog, arg))
-    return init === undefined || !storedKeyArrayIsUnmutated(prog, arg) ? undefined : readKeyParts(prog, init, new Set(seen).add(arg))
+    const init = constInitializer(prog, await declarationOf(prog, arg))
+    return init === undefined || !(await storedKeyArrayIsUnmutated(prog, arg)) ? undefined : await readKeyParts(prog, init, new Set(seen).add(arg))
   }
   if (!ts.isArrayLiteralExpression(arg)) return undefined
   const parts: StringPart[] = []
   for (const [index, element] of arg.elements.entries()) {
-    const next = keyExpression(prog, element)
+    const next = await keyExpression(prog, element)
     if (next === undefined) return undefined
     if (index > 0) parts.push(",")
     parts.push(...next)
@@ -205,21 +206,21 @@ const exported = (prog: DataflowProgram, fn: FlowFunction): boolean => {
   return ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true
 }
 
-const looksScoped = (prog: DataflowProgram, fn: FlowFunction): boolean => {
+const looksScoped = async (prog: DataflowProgram, fn: FlowFunction): Promise<boolean> => {
   if (fn.body === undefined) return false
   const { ts } = prog
   let seen = false
-  walkExecutable(ts, fn.body, (node) => {
+  await walkExecutable(ts, fn.body, async (node) => {
     if (ts.isIdentifier(node) && CONVENTIONAL_FIELDS.has(node.text)) seen = true
     if (ts.isCallExpression(node)) {
-      const api = moduleExportOf(prog, node.expression)
-      if ((api?.module === "next/headers" && RUNTIME_HEADERS.has(api.name)) || tenantCall(prog, node) !== undefined) seen = true
+      const api = await moduleExportOf(prog, node.expression)
+      if ((api?.module === "next/headers" && RUNTIME_HEADERS.has(api.name)) || (await tenantCall(prog, node)) !== undefined) seen = true
     }
   })
   return seen || fn.parameters.some((param) => hasContractTag(prog, param, TENANT_TAG))
 }
 
-const analyzeCache = (
+const analyzeCache = async (
   prog: DataflowProgram,
   file: string,
   node: ts.Node,
@@ -227,7 +228,7 @@ const analyzeCache = (
   label: string,
   mode: SourceCacheModel["mode"],
   keys?: ts.Expression
-): NextjsObligation | undefined => {
+): Promise<NextjsObligation | undefined> => {
   const base = { ruleId: "nextjs/cache-tenant-isolation" as const, file, line: lineOfNode(node), subject: label }
   const incomplete = (reason: string): NextjsObligation => ({
     ...base,
@@ -237,8 +238,11 @@ const analyzeCache = (
   })
   if (fn?.body === undefined) return incomplete("cache callback does not resolve to a source function")
   const captured = new Map<string, Input>()
-  const args = fn.parameters.map((param) => declarationInput(prog, param) ?? ({ kind: "input", id: siteOf(param), label: param.name.getText() } satisfies Input))
-  const flow = executeServerFunction(prog, fn, args, cacheSpec(prog, fn, captured))
+  const args = await mapAsync(
+    fn.parameters,
+    async (param) => (await declarationInput(prog, param)) ?? ({ kind: "input", id: siteOf(param), label: param.name.getText() } satisfies Input)
+  )
+  const flow = await executeServerFunction(prog, fn, args, cacheSpec(prog, fn, captured))
   const dependencies = dedup(
     flow.paths.flatMap((path) => {
       if (path.completion.kind !== "return") return []
@@ -248,14 +252,14 @@ const analyzeCache = (
     })
   )
   if (dependencies.length === 0) {
-    if (!looksScoped(prog, fn)) return undefined
+    if (!(await looksScoped(prog, fn))) return undefined
     if (flow.reasons.length > 0) return incomplete(flow.reasons.join("; "))
     // Convention-shaped expressions without a known declaration are candidates, not facts.
-    const declared = fn.parameters.some((p) => declarationInput(prog, p)?.tenant === true) || [...captured.values()].some((p) => p.tenant === true)
+    const declared = (await someAsync(fn.parameters, async (p) => (await declarationInput(prog, p))?.tenant === true)) || [...captured.values()].some((p) => p.tenant === true)
     return declared ? undefined : incomplete("the tenant-shaped value does not resolve to a modeled string input or declared tenant source")
   }
   if (flow.reasons.length > 0) return incomplete(flow.reasons.join("; "))
-  const keyParts = readKeyParts(prog, keys)
+  const keyParts = await readKeyParts(prog, keys)
   if (keyParts === undefined) return incomplete("keyParts is not a fixed array of supported string expressions")
   if (mode === "unstable_cache" && fn.parameters.length > 0 && keyParts.some((term) => typeof term !== "string")) {
     return incomplete("mixed dynamic keyParts and invocation arguments require a common serialization model")
@@ -277,28 +281,28 @@ const analyzeCache = (
   }
 }
 
-export const collectNextCache = (prog: DataflowProgram, sf: ts.SourceFile, file: string): readonly NextjsObligation[] => {
+export const collectNextCache = async (prog: DataflowProgram, sf: ts.SourceFile, file: string): Promise<readonly NextjsObligation[]> => {
   const { ts } = prog
   const fileDirective = directive(prog, sf.statements)
   const out: NextjsObligation[] = []
-  const visit = (node: ts.Node): void => {
+  const visit = async (node: ts.Node): Promise<void> => {
     if (ts.isCallExpression(node)) {
-      const api = moduleExportOf(prog, node.expression)
+      const api = await moduleExportOf(prog, node.expression)
       if (api?.module === "next/cache" && api.name === "unstable_cache") {
         const candidate = node.arguments[0]
-        const fn = candidate === undefined ? undefined : resolveSourceFn(prog, candidate)
-        const item = analyzeCache(prog, file, node, fn, fn?.name?.getText() ?? "unstable_cache", "unstable_cache", node.arguments[1])
+        const fn = candidate === undefined ? undefined : await resolveSourceFn(prog, candidate)
+        const item = await analyzeCache(prog, file, node, fn, fn?.name?.getText() ?? "unstable_cache", "unstable_cache", node.arguments[1])
         if (item !== undefined) out.push(item)
       }
     }
     if (isFunction(ts, node) && node.body !== undefined && ((ts.isBlock(node.body) && directive(prog, node.body.statements)) || (fileDirective && exported(prog, node)))) {
       const name = node.name?.getText() ?? (ts.isVariableDeclaration(node.parent) ? node.parent.name.getText() : "anonymous")
-      const item = analyzeCache(prog, file, node, node, name, "use cache")
+      const item = await analyzeCache(prog, file, node, node, name, "use cache")
       if (item !== undefined) out.push(item)
     }
-    ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(sf)
+  await visit(sf)
   return out
 }
 

@@ -1,7 +1,8 @@
+import { syntaxErrorsOf } from "../../lang/ts"
+import { parseSource } from "../../lang/ts/client"
 import { parseSrcset } from "srcset"
-import type { Expression } from "typescript"
-import { unwrapExpr, type TsModule } from "../ast-utils"
-import { loadTypeScriptSync } from "../autofix-ast"
+import type { Expression } from "../../lang/ts"
+import { unwrapExpr, type TsModule, loadTypeScript } from "../ast-utils"
 import { cssUrls, styleAttributeUrls, type AssetUrl } from "./css-urls"
 import { assetLocator, AuditResults } from "./findings"
 import { lowerHtml, type HtmlElement } from "./html"
@@ -73,7 +74,7 @@ const recordUrl = (results: AuditResults, location: Locator, offset: number, ori
   })
 }
 
-const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator): readonly AssetUrl[] => {
+const auditHtml = async (results: AuditResults, asset: BuiltAsset, location: Locator): Promise<readonly AssetUrl[]> => {
   const model = lowerHtml(asset.content)
   const headerCsp = Object.entries(asset.headers ?? {}).some(([name, value]) => name.toLowerCase() === "content-security-policy" && hasDirective(value))
   let metaCsp = false
@@ -117,7 +118,7 @@ const auditHtml = (results: AuditResults, asset: BuiltAsset, location: Locator):
             counterexample: `Active script with ${mime ? `type ${JSON.stringify(mime)}` : "default JavaScript type"} and no src attribute.`,
           })
           if (raw && (results.has("javascript-url") || results.has("leaked-secret"))) {
-            const strings = jsStrings(asset.path, asset.content.slice(raw.from, raw.to), raw.from)
+            const strings = await jsStrings(asset.path, asset.content.slice(raw.from, raw.to), raw.from)
             if (strings) textOperands.push(...strings)
             else {
               urlUnknown = true
@@ -212,13 +213,13 @@ const staticText = (ts: TsModule, expression: Expression, depth = 0): string | u
   return undefined
 }
 
-const jsStrings = (path: string, content: string, offset = 0): readonly AssetUrl[] | undefined => {
-  const ts = loadTypeScriptSync()
+const jsStrings = async (path: string, content: string, offset = 0): Promise<readonly AssetUrl[] | undefined> => {
+  const ts = await loadTypeScript()
   if (!ts) return undefined
-  const source = ts.createSourceFile(path, content, ts.ScriptTarget.ES2024, true, ts.ScriptKind.JS)
-  if ((source as typeof source & { readonly parseDiagnostics: readonly unknown[] }).parseDiagnostics.length) return undefined
+  const source = await parseSource(path, content, ".js")
+  if (syntaxErrorsOf(source).length) return undefined
   const strings: AssetUrl[] = []
-  const visit = (node: import("typescript").Node): void => {
+  const visit = (node: import("../../lang/ts").Node): void => {
     if (ts.isStringLiteralLike(node) || ts.isBinaryExpression(node) || ts.isTemplateExpression(node)) {
       const value = staticText(ts, node)
       if (value !== undefined) {
@@ -232,9 +233,9 @@ const jsStrings = (path: string, content: string, offset = 0): readonly AssetUrl
   return strings
 }
 
-const auditTextAsset = (results: AuditResults, asset: BuiltAsset, location: Locator, fileKind: "css" | "js"): readonly AssetUrl[] => {
+const auditTextAsset = async (results: AuditResults, asset: BuiltAsset, location: Locator, fileKind: "css" | "js"): Promise<readonly AssetUrl[]> => {
   const subject = { file: asset.path }
-  const values = fileKind === "css" ? cssUrls(asset.content) : jsStrings(asset.path, asset.content)
+  const values = fileKind === "css" ? cssUrls(asset.content) : await jsStrings(asset.path, asset.content)
   if (!values) {
     results.inconclusive(
       "javascript-url",
@@ -258,14 +259,14 @@ const auditTextAsset = (results: AuditResults, asset: BuiltAsset, location: Loca
 }
 
 /** Check asset token languages and the active HTML elements in each supplied asset. */
-export const auditBundleSecurity = (assets: readonly BuiltAsset[], enabledRuleIds?: ReadonlySet<string>): BundleSecurityReport => {
+export const auditBundleSecurity = async (assets: readonly BuiltAsset[], enabledRuleIds?: ReadonlySet<string>): Promise<BundleSecurityReport> => {
   const results = new AuditResults(enabledRuleIds)
   for (const asset of assets) {
     const ext = asset.path.slice(asset.path.lastIndexOf(".") + 1).toLowerCase()
     const location = assetLocator(asset.path, asset.content)
     let decoded: readonly AssetUrl[] = []
-    if (ext === "html" || ext === "htm") decoded = auditHtml(results, asset, location)
-    else if (ext === "css" || ext === "js" || ext === "mjs" || ext === "cjs") decoded = auditTextAsset(results, asset, location, ext === "css" ? "css" : "js")
+    if (ext === "html" || ext === "htm") decoded = await auditHtml(results, asset, location)
+    else if (ext === "css" || ext === "js" || ext === "mjs" || ext === "cjs") decoded = await auditTextAsset(results, asset, location, ext === "css" ? "css" : "js")
     if (!results.has("leaked-secret")) continue
     const matches = new Map(findSecretTokens(asset.content).map((match) => [match.name, match.offset]))
     for (const { value, offset } of decoded) {

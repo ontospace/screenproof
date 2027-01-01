@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { findChromiumBinary, launchBrowser } from "../src/browser"
 import { visualOrderAnalysis } from "../src/plugins/visual-order-analysis"
 
-const check = (rule: string, files: Readonly<Record<string, string>>) =>
+const check = async (rule: string, files: Readonly<Record<string, string>>) =>
   visualOrderAnalysis.run({
     project: { rootDir: "/browser-visual-fixture", files: Object.keys(files), readFile: (file) => files[file] },
     enabledRuleIds: new Set([rule]),

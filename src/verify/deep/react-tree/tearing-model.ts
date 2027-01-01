@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../../lang/ts/async"
 import { registeredEvent } from "../../react/host-events"
 import { computeDigest } from "../../../receipt"
 import { invoke } from "../../react/calls"
@@ -17,7 +18,7 @@ const WRITE_ACTIONS = 48
 type Read = { readonly fiber: Fiber; readonly address: string; readonly node: RuntimeEvent["node"]; readonly value: Value; readonly tracked: boolean }
 type TearQueries = Map<string, ReturnType<typeof runKernelObligations>>
 
-const storeReads = (fiber: Fiber, initial: RunState, global: ReadonlySet<string>): readonly Read[] => {
+const storeReads = async (fiber: Fiber, initial: RunState, global: ReadonlySet<string>): Promise<readonly Read[]> => {
   const shared = (key: string) => key.startsWith("0:") || (key.startsWith("[") && global.has((JSON.parse(key) as string[])[0]!))
   const tracked: Read[] = []
   for (const hook of calls(fiber.renderEvents)) {
@@ -26,7 +27,7 @@ const storeReads = (fiber: Fiber, initial: RunState, global: ReadonlySet<string>
     if (reader === undefined || !isCallable(reader)) continue
     const input = fork(initial)
     input.phase = "snapshot"
-    for (const output of invoke(fiber.rt, input, hook.frame, hook.node, reader, [])) {
+    for (const output of await invoke(fiber.rt, input, hook.frame, hook.node, reader, [])) {
       if (output.kind !== "done") continue
       for (const read of output.state.events?.slice(initial.events?.length ?? 0) ?? []) {
         if (read.kind === "read" && shared(read.address)) tracked.push({ fiber, address: read.address, node: hook.node, value: read.value, tracked: true })
@@ -69,34 +70,39 @@ export const checkTearing = async (tree: TreePath, evidence: DeepEvidence, opts:
   if (tree.fibers.length < 2) return
   const moduleRoots = [...tree.state.env].flatMap(([addr, value]) => (addr.startsWith("0:") ? [value] : []))
   const global = reachableHeap(tree.state, moduleRoots)
-  const readers = tree.fibers.filter((fiber) => !muted(fiber)).flatMap((fiber) => storeReads(fiber, tree.state, global))
+  const readers = await flatMapAsync(
+    tree.fibers.filter((fiber) => !muted(fiber)),
+    async (fiber) => await storeReads(fiber, tree.state, global)
+  )
   const linked = readers.flatMap((first, i) =>
     readers.slice(i + 1).flatMap((second) => (first.fiber !== second.fiber && first.address === second.address ? [{ first, second }] : []))
   )
   if (linked.length === 0) return
-  for (const mounted of mountTree(tree)) {
+  for (const mounted of await mountTree(tree)) {
     if (mounted.kind !== "done") continue
     const start = mounted.state
     const callbackActions = tree.hosts
       .filter((host) => !host.hidden)
       .flatMap((host) =>
-        [...host.node.props].flatMap(([kind, handler]) => (registeredEvent(host.node, kind) && isCallable(handler) ? [() => withHostEvent(host, kind, handler, start)] : []))
+        [...host.node.props].flatMap(([kind, handler]) =>
+          registeredEvent(host.node, kind) && isCallable(handler) ? [async () => await withHostEvent(host, kind, handler, start)] : []
+        )
       )
     const setups = calls(start.events?.slice(tree.state.events?.length ?? 0)).some((call) => call.target.kind === "setter" && call.transitionScope !== undefined)
-    const callbackTraces = callbackActions.slice(0, WRITE_ACTIONS).flatMap((run) => run())
+    const callbackTraces = await flatMapAsync(callbackActions.slice(0, WRITE_ACTIONS), async (run) => await run())
     const canYield =
       setups ||
       callbackTraces.some((out) => calls(out.state.events?.slice(start.events?.length ?? 0)).some((call) => call.target.kind === "setter" && call.transitionScope !== undefined))
     if (!canYield) continue
     const mountedFns = new Set(tree.fibers.map((fiber) => fiber.closure.node))
-    const writerFns = exportedFunctions(tree.root, fork(start)).filter((fn) => !mountedFns.has(fn.node))
+    const writerFns = (await exportedFunctions(tree.root, fork(start))).filter((fn) => !mountedFns.has(fn.node))
     const writers = [
       ...callbackTraces,
-      ...writerFns.slice(0, WRITE_ACTIONS).flatMap((fn) => {
+      ...(await flatMapAsync(writerFns.slice(0, WRITE_ACTIONS), async (fn) => {
         const ready = fork(start)
         ready.phase = "callback"
-        return invoke(tree.root, ready, tree.root.global, fn.node, fn, symbolicArgs(tree.root, fn, "store writer"))
-      }),
+        return await invoke(tree.root, ready, tree.root.global, fn.node, fn, await symbolicArgs(tree.root, fn, "store writer"))
+      })),
     ]
     if (writerFns.length > WRITE_ACTIONS || callbackActions.length > WRITE_ACTIONS)
       for (const { first } of linked) evidence.incomplete(TEARING, first.node, first.fiber.rt.component.name, "The external-store writer action budget was reached.")
@@ -109,14 +115,14 @@ export const checkTearing = async (tree: TreePath, evidence: DeepEvidence, opts:
         initial.memoSlots = new Map(second.fiber.state.memoSlots)
         initial.refSlots = new Map(second.fiber.state.refSlots)
         const begin = initial.events?.length ?? 0
-        for (const resumed of render(second.fiber.rt, initial, second.fiber.view.args, second.fiber.closure)) {
+        for (const resumed of await render(second.fiber.rt, initial, second.fiber.view.args, second.fiber.closure)) {
           const gaps = [...resumed.state.gaps].filter(([key]) => !start.gaps.has(key))
           if (resumed.kind !== "done" || gaps.length > 0) {
             evidence.incomplete(TEARING, first.node, first.fiber.rt.component.name, gaps[0]?.[1].reason ?? "The second consumer did not finish rendering.")
             continue
           }
           const snapshot: Fiber = { ...second.fiber, state: resumed.state, renderEvents: resumed.state.events?.slice(begin) ?? [] }
-          const next = storeReads(snapshot, resumed.state, global).find((read) => read.address === second.address && read.tracked === second.tracked)
+          const next = (await storeReads(snapshot, resumed.state, global)).find((read) => read.address === second.address && read.tracked === second.tracked)
           if (next === undefined || knownSame(first.value, next.value) === true) continue
           const feasible = await decide(first.fiber.rt, opts, TEARING, resumed.state, calc("!", calc("same", first.value, next.value)), evidence.receipts)
           if (feasible.status === "inconclusive") {

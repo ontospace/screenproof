@@ -57,13 +57,13 @@ const issue = (before: RunState, after: RunState) => {
   for (const [id, g] of after.gaps) if (!before.gaps.has(id) && (!g.rule || g.opaqueCall)) return g.reason
 }
 
-export const dispatches = function* (mounted: FeedbackState) {
+export const dispatches = async function* (mounted: FeedbackState) {
   for (const host of mounted.tree.hosts) {
     if (host.hidden) continue
     for (const key of eventKeys(host.eventPath)) {
       const id = host.node.props.get("id")
       const target = id?.kind === "literal" && typeof id.value === "string" ? " (#" + id.value + ")" : ""
-      for (const event of dispatchReactEvent(mounted.state, host.eventPath, key)) {
+      for (const event of await dispatchReactEvent(mounted.state, host.eventPath, key)) {
         const trace = event.state.dispatchTrace
         const detail = trace && trace.length > 1 ? trace.join(" -> ") : key
         yield { event, label: detail + target, target: host.id }
@@ -110,7 +110,7 @@ export const visitUpdates = async (origin: RootEnvironment, tree: TreePath, opts
   const advance = async (node: Node, start: FeedbackState, action?: string, target = "") => {
     const before = node.mounted
     const ready: FeedbackState[] = []
-    for (const result of tick(origin, start)) {
+    for (const result of await tick(origin, start)) {
       if (result.kind !== "done") {
         fail("The scheduled state update did not complete.")
         continue
@@ -146,7 +146,7 @@ export const visitUpdates = async (origin: RootEnvironment, tree: TreePath, opts
   }
   try {
     onVisit?.(tree)
-    for (const update of buildPath(origin, tree, true)) {
+    for (const update of await buildPath(origin, tree, true)) {
       if (update.kind !== "done") {
         fail("A prop update did not yield a committed tree.")
         continue
@@ -159,7 +159,7 @@ export const visitUpdates = async (origin: RootEnvironment, tree: TreePath, opts
       const next = { ...tree, ...update.value, state: update.state }
       await onCommit({ tree, next, action: "render again", witness: ["render again"] })
     }
-    for (const setup of runEffects(tree, new Map())) {
+    for (const setup of await runEffects(tree, new Map())) {
       if (setup.kind !== "done") {
         fail("A mounted effect did not complete.")
         continue
@@ -185,7 +185,7 @@ export const visitUpdates = async (origin: RootEnvironment, tree: TreePath, opts
             continue
           }
         }
-        for (const { event, label, target } of dispatches(ready)) {
+        for await (const { event, label, target } of dispatches(ready)) {
           if (event.kind !== "done") {
             fail("The event did not settle before the next render.")
             continue

@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { readCssDocument, type CssDocument, type DocumentElement } from "../../../extract/css/document"
 import { ElementValue } from "../nav/elements"
 import { EventTargetValue, EventValue } from "../nav/events"
@@ -123,7 +123,7 @@ export class PolicyTree {
     readonly site: SiteOf,
     readonly entry: Node,
     readonly events: EventSetter,
-    readonly dispatch: (target: EventTargetValue, event: EventValue, node: Node) => boolean,
+    readonly dispatch: (target: EventTargetValue, event: EventValue, node: Node) => boolean | Promise<boolean>,
     readonly activationApi: ActivationCall,
     readonly navigation: (target: Realm, href: string, node: Node) => void,
     markup?: CssDocument,
@@ -191,7 +191,7 @@ export class PolicyTree {
           this.events(
             this.root.window,
             "unload",
-            new Native("body unload content handler", () => {
+            new Native("body unload content handler", async () => {
               throw new Boundary("Executing an inline unload body needs HTML event-handler compilation.", node)
             }),
             node
@@ -215,9 +215,9 @@ export class PolicyTree {
     }
   }
 
-  mount(value: Value, target: Element = this.root.body): void {
+  async mount(value: Value, target: Element = this.root.body): Promise<void> {
     if (Array.isArray(value)) {
-      for (const child of value) this.mount(child, target)
+      for (const child of value) await this.mount(child, target)
       return
     }
     if (!(value instanceof VirtualElement)) return
@@ -227,12 +227,12 @@ export class PolicyTree {
       if (key === "key" || key === "children") continue
       if (key === "ref" || key === "dangerouslySetInnerHTML") throw new Boundary("React host refs and HTML injection need their framework update semantics.", value.node)
       if (key.startsWith("on") && readyEvents.has(key.slice(2).toLowerCase())) this.events(child, key.slice(2).toLowerCase(), attr, value.node)
-      else if (attr != null && typeof attr !== "boolean") this.attribute(child, key.toLowerCase(), attr, value.node)
+      else if (attr != null && typeof attr !== "boolean") await this.attribute(child, key.toLowerCase(), attr, value.node)
       else if (attr === true) child.attrs.set(key.toLowerCase(), "")
     }
     target.append(child)
     this.afterConnect(child, value.node)
-    for (const content of value.children) this.mount(content, child)
+    for (const content of value.children) await this.mount(content, child)
   }
 
   private startFrame(frame: Element, node: Node): Realm {
@@ -267,7 +267,7 @@ export class PolicyTree {
     if (local) frameCheck(this.sink, layer, this.options, location.href, frame.id, node)
     else if (this.options.requireOpaqueFrameOrigin || this.options.requireBlockedFrameScripts)
       this.sink.issue(SANDBOX, node, "The frame response's CSP sandbox flags are unavailable.")
-    this.vm().schedule.task("navigation", 0, `iframe navigation ${frame.id}`, () => {
+    this.vm().schedule.task("navigation", 0, `iframe navigation ${frame.id}`, async () => {
       if (!frame.connected || navigation !== frame.navigation) return
       const blob = location.protocol === "blob:" ? this.blob(location.href) : undefined
       if (location.protocol === "blob:" && blob === undefined) throw new Boundary("The local Blob document is unavailable or its object URL was revoked.", node)
@@ -284,7 +284,7 @@ export class PolicyTree {
       const nested = this.register(new Realm(this, policy, layer, location, origin, true, null, node, frame.frame?.window, parent))
       frame.frame = nested
       if (srcdoc !== undefined || blob !== undefined) this.fragment(nested.body, srcdoc ?? blob!, node, "replace", true)
-      this.dispatch(frame, new EventValue("load", false, false), node)
+      await this.dispatch(frame, new EventValue("load", false, false), node)
     })
   }
 
@@ -299,14 +299,14 @@ export class PolicyTree {
     for (const desc of target.children) if (desc instanceof Element) this.afterConnect(desc, node)
   }
 
-  protected attribute(target: Element, name: string, value: Value, node: Node): void {
+  protected async attribute(target: Element, name: string, value: Value, node: Node): Promise<void> {
     if (name.startsWith("on")) throw new Boundary("Inline event-handler compilation is outside this document projection.", node)
     const trusted = target.owner.trusted
     const text =
       target.tag === "script" && name === "src"
-        ? trusted.apply(value, "ScriptUrl", "HTMLScriptElement src", node)
+        ? await trusted.apply(value, "ScriptUrl", "HTMLScriptElement src", node)
         : target.tag === "iframe" && name === "srcdoc"
-          ? trusted.apply(value, "Html", "HTMLIFrameElement srcdoc", node)
+          ? await trusted.apply(value, "Html", "HTMLIFrameElement srcdoc", node)
           : markupValue(value, node)
     target.attrs.set(name, text)
     if (target.tag === "iframe" && (name === "src" || name === "srcdoc" || name === "sandbox")) target.sourceSite = node

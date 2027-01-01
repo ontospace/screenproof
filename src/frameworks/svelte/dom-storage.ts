@@ -3,7 +3,7 @@ import type { ReactiveProgram } from "../../verify/symbolic-reactive-program"
 
 /** State variables that hold a native element. `bindings` has the tag of each bind:this variable. A component
  * can supply a reactive object instead of a DOM node, so its variable has no tag. */
-export const domStorage = (program: ReactiveProgram, bindings: ReadonlyMap<string, string | undefined>): ReadonlyMap<string, string> => {
+export const domStorage = async (program: ReactiveProgram, bindings: ReadonlyMap<string, string | undefined>): Promise<ReadonlyMap<string, string>> => {
   const { ts, sf, key, api } = program.bindings
   const result = new Map<string, string>()
   if (!bindings.size) return result
@@ -12,8 +12,8 @@ export const domStorage = (program: ReactiveProgram, bindings: ReadonlyMap<strin
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt)) continue
     for (const d of stmt.declarationList.declarations) {
-      if (!ts.isIdentifier(d.name) || !d.initializer || !ts.isCallExpression(d.initializer) || api(d.initializer.expression) !== "$state") continue
-      const id = key(d.name),
+      if (!ts.isIdentifier(d.name) || !d.initializer || !ts.isCallExpression(d.initializer) || (await api(d.initializer.expression)) !== "$state") continue
+      const id = await key(d.name),
         tag = bindings.get(d.name.text)
       if (!id || !tag || reassigned.has(id)) continue
       const initial = program.cells.get(id)?.initial

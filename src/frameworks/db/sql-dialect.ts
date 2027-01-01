@@ -1,5 +1,7 @@
+import { heritageExpression } from "../../lang/ts"
 // SQL dialect of a database client, resolved from its bindings to the package import, and the constructs whose meaning
 // differs from PostgreSQL in that dialect.
+import { flatMapAsync, forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import type { SqlAst, SqlToken } from "../../lang/sql/parser"
@@ -30,24 +32,24 @@ export const bindPrismaProvider = (prog: DataflowProgram, provider: string | und
   prismaDialects.set(prog, PRISMA_PROVIDERS[provider ?? ""] ?? "unresolved")
 }
 
-type TypeNode = import("typescript").TypeNode
-type Declaration = import("typescript").Declaration
+type TypeNode = import("../../lang/ts").TypeNode
+type Declaration = import("../../lang/ts").Declaration
 
 const createResolver = (prog: DataflowProgram) => {
   const { ts } = prog
   const seen = new Set<TsNode>()
-  const first = (...reads: readonly (() => SqlDialect)[]): SqlDialect => {
+  const first = async (...reads: readonly (() => Promise<SqlDialect>)[]): Promise<SqlDialect> => {
     for (const read of reads) {
-      const dialect = read()
+      const dialect = await read()
       if (dialect !== "unresolved") return dialect
     }
     return "unresolved"
   }
   const agreed = (dialects: readonly SqlDialect[]): SqlDialect => (dialects.length > 0 && dialects.every((d) => d === dialects[0]) ? dialects[0]! : "unresolved")
 
-  const ofName = (name: TsNode): SqlDialect => {
+  const ofName = async (name: TsNode): Promise<SqlDialect> => {
     // The unaliased symbol keeps the import; the aliased one leads to a project declaration.
-    for (const declaration of prog.checker.getSymbolAtLocation(name)?.declarations ?? []) {
+    for (const declaration of (await prog.checker.getSymbolAtLocation(name))?.declarations ?? []) {
       for (let node: TsNode | undefined = declaration; node !== undefined; node = node.parent) {
         if (!ts.isImportDeclaration(node)) continue
         const specifier = ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : ""
@@ -56,42 +58,48 @@ const createResolver = (prog: DataflowProgram) => {
         if (known !== undefined) return known
       }
     }
-    const symbol = prog.symbolOf(name)
-    return agreed((symbol?.declarations ?? []).map(ofDeclaration))
+    const symbol = await prog.symbolOf(name)
+    return agreed(await mapAsync(symbol?.declarations ?? [], ofDeclaration))
   }
 
-  const ofType = (type: TypeNode): SqlDialect => {
-    if (ts.isUnionTypeNode(type)) return agreed(type.types.filter((part) => !ts.isLiteralTypeNode(part) && part.kind !== ts.SyntaxKind.UndefinedKeyword).map(ofType))
-    if (ts.isParenthesizedTypeNode(type)) return ofType(type.type)
-    const args = (types: readonly TypeNode[] | undefined) => () => agreed((types ?? []).map(ofType))
-    const rooted = (name: import("typescript").EntityName): SqlDialect => (ts.isIdentifier(name) ? ofName(name) : rooted(name.left))
-    if (ts.isTypeQueryNode(type)) return rooted(type.exprName)
-    return ts.isTypeReferenceNode(type) ? first(() => rooted(type.typeName), args(type.typeArguments)) : "unresolved"
+  const ofType = async (type: TypeNode): Promise<SqlDialect> => {
+    if (ts.isUnionTypeNode(type))
+      return agreed(
+        await mapAsync(
+          type.types.filter((part) => !ts.isLiteralTypeNode(part) && part.kind !== ts.SyntaxKind.UndefinedKeyword),
+          ofType
+        )
+      )
+    if (ts.isParenthesizedTypeNode(type)) return await ofType(type.type)
+    const args = (types: readonly TypeNode[] | undefined) => async () => agreed(await mapAsync(types ?? [], ofType))
+    const rooted = async (name: import("../../lang/ts").EntityName): Promise<SqlDialect> => (ts.isIdentifier(name) ? await ofName(name) : await rooted(name.left))
+    if (ts.isTypeQueryNode(type)) return await rooted(type.exprName)
+    return ts.isTypeReferenceNode(type) ? await first(async () => await rooted(type.typeName), args(type.typeArguments)) : "unresolved"
   }
 
-  const ofFunction = (fn: import("typescript").FunctionLikeDeclaration): SqlDialect => {
-    if (fn.type !== undefined) return ofType(fn.type)
+  const ofFunction = async (fn: import("../../lang/ts").FunctionLikeDeclaration): Promise<SqlDialect> => {
+    if (fn.type !== undefined) return await ofType(fn.type)
     if (fn.body === undefined) return "unresolved"
-    if (!ts.isBlock(fn.body)) return ofExpression(fn.body)
+    if (!ts.isBlock(fn.body)) return await ofExpression(fn.body)
     const results: SqlDialect[] = []
-    const visit = (node: TsNode): void => {
+    const visit = async (node: TsNode): Promise<void> => {
       if (ts.isFunctionLike(node)) return
-      if (ts.isReturnStatement(node) && node.expression !== undefined) results.push(ofExpression(node.expression))
-      ts.forEachChild(node, visit)
+      if (ts.isReturnStatement(node) && node.expression !== undefined) results.push(await ofExpression(node.expression))
+      await forEachChildAsync(node, visit)
     }
-    visit(fn.body)
+    await visit(fn.body)
     return agreed(results)
   }
 
   /** A callback parameter without a type, as in `db.transaction(async (tx) => ...)`, comes from the called client. */
-  const ofCallbackParameter = (parameter: import("typescript").ParameterDeclaration): SqlDialect => {
+  const ofCallbackParameter = async (parameter: import("../../lang/ts").ParameterDeclaration): Promise<SqlDialect> => {
     let call: TsNode = parameter.parent.parent
     while (ts.isParenthesizedExpression(call)) call = call.parent
     const access = ts.isCallExpression(call) ? accessOf(prog, call.expression) : undefined
-    return access !== undefined ? ofExpression(access.object) : "unresolved"
+    return access !== undefined ? await ofExpression(access.object) : "unresolved"
   }
 
-  const ofDeclaration = (declaration: Declaration): SqlDialect => {
+  const ofDeclaration = async (declaration: Declaration): Promise<SqlDialect> => {
     if (seen.has(declaration)) return "unresolved"
     seen.add(declaration)
     try {
@@ -99,56 +107,65 @@ const createResolver = (prog: DataflowProgram) => {
         let owner: TsNode = declaration
         while (ts.isBindingElement(owner) || ts.isObjectBindingPattern(owner) || ts.isArrayBindingPattern(owner)) owner = owner.parent
         // A destructured member belongs to its own property, which an opaque container does not identify.
-        return ts.isVariableDeclaration(owner) && owner.initializer !== undefined && owner.type === undefined ? ofExpression(owner.initializer) : "unresolved"
+        return ts.isVariableDeclaration(owner) && owner.initializer !== undefined && owner.type === undefined ? await ofExpression(owner.initializer) : "unresolved"
       }
-      if (ts.isParameter(declaration)) return declaration.type !== undefined ? ofType(declaration.type) : ofCallbackParameter(declaration)
+      if (ts.isParameter(declaration)) return declaration.type !== undefined ? await ofType(declaration.type) : await ofCallbackParameter(declaration)
       if (ts.isVariableDeclaration(declaration)) {
-        if (declaration.type !== undefined) return ofType(declaration.type)
+        if (declaration.type !== undefined) return await ofType(declaration.type)
         const fixed = ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0
-        return fixed && declaration.initializer !== undefined ? ofExpression(declaration.initializer) : "unresolved"
+        return fixed && declaration.initializer !== undefined ? await ofExpression(declaration.initializer) : "unresolved"
       }
       if (ts.isPropertyDeclaration(declaration) || ts.isPropertySignature(declaration)) {
-        if (declaration.type !== undefined) return ofType(declaration.type)
+        if (declaration.type !== undefined) return await ofType(declaration.type)
         const fixed = ts.isPropertyDeclaration(declaration) && declaration.modifiers?.some((m) => m.kind === ts.SyntaxKind.ReadonlyKeyword) === true
-        return fixed && declaration.initializer !== undefined ? ofExpression(declaration.initializer) : "unresolved"
+        return fixed && declaration.initializer !== undefined ? await ofExpression(declaration.initializer) : "unresolved"
       }
-      if (ts.isPropertyAssignment(declaration)) return ofExpression(declaration.initializer)
+      if (ts.isPropertyAssignment(declaration)) return await ofExpression(declaration.initializer)
       if (ts.isShorthandPropertyAssignment(declaration)) {
-        const value = prog.checker.getShorthandAssignmentValueSymbol(declaration)
-        return agreed((value?.declarations ?? []).map(ofDeclaration))
+        const value = await prog.checker.getShorthandAssignmentValueSymbol(declaration)
+        return agreed(await mapAsync(value?.declarations ?? [], ofDeclaration))
       }
-      if (ts.isTypeAliasDeclaration(declaration)) return ofType(declaration.type)
+      if (ts.isTypeAliasDeclaration(declaration)) return await ofType(declaration.type)
       if (ts.isInterfaceDeclaration(declaration) || ts.isClassDeclaration(declaration))
-        return agreed((declaration.heritageClauses ?? []).flatMap((clause) => clause.types.map((base) => ofExpression(base.expression))))
-      if (ts.isExportAssignment(declaration)) return ofExpression(declaration.expression)
-      return ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration) ? ofFunction(declaration) : "unresolved"
+        return agreed(
+          await flatMapAsync(
+            declaration.heritageClauses ?? [],
+            async (clause) =>
+              await mapAsync(clause.types, async (base) => {
+                const target = heritageExpression(base)
+                return await ofExpression(ts.isQualifiedName(target) ? target.right : target)
+              })
+          )
+        )
+      if (ts.isExportAssignment(declaration)) return await ofExpression(declaration.expression)
+      return ts.isFunctionDeclaration(declaration) || ts.isMethodDeclaration(declaration) ? await ofFunction(declaration) : "unresolved"
     } finally {
       seen.delete(declaration)
     }
   }
 
-  const ofExpression = (raw: TsExpression): SqlDialect => {
+  const ofExpression = async (raw: TsExpression): Promise<SqlDialect> => {
     const node = unwrapExpr(ts, raw)
-    if (ts.isAwaitExpression(node)) return ofExpression(node.expression)
-    if (ts.isIdentifier(node)) return ofName(node)
-    if (ts.isNewExpression(node)) return ofExpression(node.expression)
-    if (ts.isConditionalExpression(node)) return agreed([ofExpression(node.whenTrue), ofExpression(node.whenFalse)])
+    if (ts.isAwaitExpression(node)) return await ofExpression(node.expression)
+    if (ts.isIdentifier(node)) return await ofName(node)
+    if (ts.isNewExpression(node)) return await ofExpression(node.expression)
+    if (ts.isConditionalExpression(node)) return agreed([await ofExpression(node.whenTrue), await ofExpression(node.whenFalse)])
     if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || node.operatorToken.kind === ts.SyntaxKind.BarBarToken))
-      return agreed([ofExpression(node.left), ofExpression(node.right)])
+      return agreed([await ofExpression(node.left), await ofExpression(node.right)])
     if (ts.isCallExpression(node)) {
-      const target = prog.resolveCalleeDecl(node)
-      return first(
-        () => (target !== undefined ? ofFunction(target) : "unresolved"),
-        () => ofExpression(node.expression)
+      const target = await prog.resolveCalleeDecl(node)
+      return await first(
+        async () => (target !== undefined ? await ofFunction(target) : "unresolved"),
+        async () => await ofExpression(node.expression)
       )
     }
     if (ts.isPropertyAccessExpression(node)) {
       // A project declaration of the member decides. A member of a package value belongs to that package.
-      const declared = prog.checker.getSymbolAtLocation(node.name)?.declarations ?? []
-      return declared.length > 0 ? agreed(declared.map(ofDeclaration)) : ofExpression(node.expression)
+      const declared = (await prog.checker.getSymbolAtLocation(node.name))?.declarations ?? []
+      return declared.length > 0 ? agreed(await mapAsync(declared, ofDeclaration)) : await ofExpression(node.expression)
     }
     const access = accessOf(prog, node)
-    return access !== undefined ? ofExpression(access.object) : "unresolved"
+    return access !== undefined ? await ofExpression(access.object) : "unresolved"
   }
   return ofExpression
 }
@@ -156,11 +173,11 @@ const createResolver = (prog: DataflowProgram) => {
 const resolved = new WeakMap<TsNode, SqlDialect>()
 
 /** The dialect of the client that runs an SQL call or tagged template. */
-export const dialectOf = (prog: DataflowProgram, node: TsNode): SqlDialect => {
+export const dialectOf = async (prog: DataflowProgram, node: TsNode): Promise<SqlDialect> => {
   const hit = resolved.get(node)
   if (hit !== undefined) return hit
   const callee = prog.ts.isCallExpression(node) ? node.expression : prog.ts.isTaggedTemplateExpression(node) ? node.tag : undefined
-  const dialect = callee === undefined ? "unresolved" : createResolver(prog)(accessOf(prog, callee)?.object ?? callee)
+  const dialect = callee === undefined ? "unresolved" : await createResolver(prog)(accessOf(prog, callee)?.object ?? callee)
   resolved.set(node, dialect)
   return dialect
 }

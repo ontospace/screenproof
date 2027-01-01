@@ -1,4 +1,4 @@
-import type { BindingName, Expression, ForOfStatement, Identifier, Node, Statement } from "typescript"
+import type { BindingName, Expression, ForOfStatement, Identifier, Node, Statement } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
 import { SYNTHETIC_LIB_PATH } from "../../../verify/ts-dataflow/lib-source"
@@ -47,7 +47,7 @@ export class FetchVM extends VM {
     scope.set(node, { ...origin, time: ++this.clock })
   }
 
-  private *active<T>(frame: Frame, evaluation: Evaluation<T>): Evaluation<T> {
+  private async *active<T>(frame: Frame, evaluation: Evaluation<T>): Evaluation<T> {
     let value: Value
     let failure: { error: unknown } | undefined
     for (;;) {
@@ -55,7 +55,7 @@ export class FetchVM extends VM {
       this.live = frame
       let next
       try {
-        next = failure === undefined ? evaluation.next(value) : evaluation.throw(failure.error)
+        next = failure === undefined ? await evaluation.next(value) : await evaluation.throw(failure.error)
       } finally {
         this.live = saved
       }
@@ -69,7 +69,7 @@ export class FetchVM extends VM {
     }
   }
 
-  override *eval(node: Expression, frame: Frame): Evaluation {
+  override async *eval(node: Expression, frame: Frame): Evaluation {
     const start = this.clock
     const result = yield* this.active(frame, super.eval(node, frame))
     const expr = unwrapExpr(this.ts, node)
@@ -91,25 +91,25 @@ export class FetchVM extends VM {
     return datum.field === "body" ? value === null : value === datum.response.status
   }
 
-  override lookup(node: Identifier, frame: Frame): Value {
-    const symbol = this.program.symbolOf(node)
+  override async lookup(node: Identifier, frame: Frame): Promise<Value> {
+    const symbol = await this.program.symbolOf(node)
     const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
-    const cell = frame.scope.cell(this.key(node))
+    const cell = frame.scope.cell(await this.key(node))
     if (node.text === "origin" && (declaration === undefined || declaration.getSourceFile().fileName === SYNTHETIC_LIB_PATH) && cell === undefined)
       return new OriginPart(this.fetchHost.origins.location.url, this.fetchHost.origins.document)
-    const value = super.lookup(node, frame)
+    const value = await super.lookup(node, frame)
     const source = cell === undefined ? undefined : this.fieldCells.get(cell)
     if (source !== undefined && this.represented(source, value)) this.project(frame, node, source)
     return value
   }
 
-  override read(target: Value, key: string, node: Node): Value {
+  override async read(target: Value, key: string, node: Node): Promise<Value> {
     const frame = this.live
     if (frame !== undefined && target === null && key === "getReader" && (this.ts.isPropertyAccessExpression(node) || this.ts.isElementAccessExpression(node))) {
       const parent = this.at(frame, node.expression)
       if (parent?.field === "body") this.fetchHost.streams.reportStatus(parent.response, "getReader", node)
     }
-    const result = super.read(target, key, node)
+    const result = await super.read(target, key, node)
     if (frame !== undefined) {
       if (target instanceof BodyValue && target.role === "Response" && ((key === "body" && result === null) || key === "status")) {
         this.project(frame, node, { field: key, response: target })
@@ -132,7 +132,7 @@ export class FetchVM extends VM {
     this.fetchHost.streams.reportStatusComparison(mark.response, wanted, node)
   }
 
-  override *bind(name: BindingName, value: Value, frame: Frame, target = frame.scope): Evaluation<void> {
+  override async *bind(name: BindingName, value: Value, frame: Frame, target = frame.scope): Evaluation<void> {
     yield* this.active(frame, super.bind(name, value, frame, target))
     if (!this.ts.isIdentifier(name)) return
     const declaration = name.parent
@@ -142,18 +142,18 @@ export class FetchVM extends VM {
         : this.ts.isBindingElement(declaration)
           ? this.at(frame, declaration)
           : undefined
-    const cell = target.cell(this.key(name))
+    const cell = target.cell(await this.key(name))
     if (cell !== undefined) {
       if (source !== undefined && this.represented(source, value)) this.fieldCells.set(cell, source)
       else this.fieldCells.delete(cell)
     }
-    const id = this.program.symbolId(name)
+    const id = await this.program.symbolId(name)
     if (id !== undefined && this.fetchHost.publicCells.has(id)) this.fetchHost.expose(value, true)
   }
 
-  override *runStatement(node: Statement, frame: Frame): Evaluation<Flow> {
+  override async *runStatement(node: Statement, frame: Frame): Evaluation<Flow> {
     if (!this.ts.isForOfStatement(node) || node.awaitModifier === undefined) return yield* super.runStatement(node, frame)
-    this.step(node)
+    await this.step(node)
     const iterable = yield* this.eval(node.expression, frame)
     const streams = this.fetchHost.streams
     if (!this.ts.isVariableDeclarationList(node.initializer) || node.initializer.declarations.length !== 1)
@@ -163,7 +163,7 @@ export class FetchVM extends VM {
     const emit = (value: Value): Evaluation<Flow> => this.iterateItem(node, frame, decl.name, mode, value)
     if (Array.isArray(iterable) || typeof iterable === "string") {
       for (const item of iterable) {
-        this.step(node)
+        await this.step(node)
         const value = yield { promise: this.schedule.fulfilled(item), node }
         const completion = yield* emit(value)
         if (completion.kind === "break") return normal
@@ -171,11 +171,11 @@ export class FetchVM extends VM {
       }
       return normal
     }
-    const iterator = iterable instanceof StreamValue ? streams.iterator(iterable, false, node) : iterable
+    const iterator = iterable instanceof StreamValue ? await streams.iterator(iterable, false, node) : iterable
     if (!(iterator instanceof StreamIterator)) throw new Boundary("The for-await iterator is outside the modeled stream and finite collection types.", node)
     for (;;) {
-      this.step(node)
-      const next = yield { promise: streams.iteratorNext(iterator, node), node }
+      await this.step(node)
+      const next = yield { promise: await streams.iteratorNext(iterator, node), node }
       if (!(next instanceof RecordValue)) throw new Boundary("A stream iterator produced an invalid iteration record.", node)
       if (next.fields.get("done") === true) return normal
       let completion: Flow
@@ -184,32 +184,32 @@ export class FetchVM extends VM {
       } catch (error) {
         if (!(error instanceof JavaScriptThrow)) throw error
         try {
-          yield { promise: streams.iteratorReturn(iterator, undefined, node), node }
+          yield { promise: await streams.iteratorReturn(iterator, undefined, node), node }
         } catch (cleanup) {
           if (!(cleanup instanceof JavaScriptThrow)) throw cleanup
         }
         throw error
       }
       if (completion.kind === "break" || completion.kind === "return") {
-        yield { promise: streams.iteratorReturn(iterator, undefined, node), node }
+        yield { promise: await streams.iteratorReturn(iterator, undefined, node), node }
         return completion.kind === "break" ? normal : completion
       }
     }
   }
 
-  private *iterateItem(node: ForOfStatement, frame: Frame, name: BindingName, mode: "const" | "let" | "var", value: Value): Evaluation<Flow> {
+  private async *iterateItem(node: ForOfStatement, frame: Frame, name: BindingName, mode: "const" | "let" | "var", value: Value): Evaluation<Flow> {
     const loop = { ...frame, scope: new Scope(frame.scope) }
-    this.predeclare(name, loop.scope, mode)
+    await this.predeclare(name, loop.scope, mode)
     yield* this.bind(name, value, loop, mode === "var" ? loop.scope.varScope() : loop.scope)
     return yield* this.runStatement(node.statement, loop)
   }
 
-  override assign(node: Identifier, frame: Frame, value: Value): void {
-    super.assign(node, frame, value)
-    this.fetchHost.assign(node, value)
+  override async assign(node: Identifier, frame: Frame, value: Value): Promise<void> {
+    await super.assign(node, frame, value)
+    await this.fetchHost.assign(node, value)
     const parent = node.parent
     const source = this.ts.isBinaryExpression(parent) ? this.at(frame, parent.right) : undefined
-    const cell = frame.scope.cell(this.key(node))
+    const cell = frame.scope.cell(await this.key(node))
     if (cell !== undefined) {
       if (source !== undefined && this.represented(source, value)) this.fieldCells.set(cell, source)
       else this.fieldCells.delete(cell)

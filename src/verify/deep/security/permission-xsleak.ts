@@ -1,5 +1,6 @@
 // Cross-file RBAC permission dominance and XS-Leak information-flow verifier in Z3 QF_LIA.
-import type tsModule from "typescript"
+import { forEachAsync, someAsync } from "../../../lang/ts/async"
+import type * as tsModule from "../../../lang/ts"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
@@ -325,11 +326,15 @@ const checkXsLeaks = (ts: TsModule, src: PermissionSource, sf: TsSourceFile, che
   visit(sf)
 }
 
-const collectDeclaredPermissions = (ts: TsModule, sources: readonly PermissionSource[], getSf: (s: PermissionSource) => TsSourceFile): ReadonlySet<string> => {
+const collectDeclaredPermissions = async (
+  ts: TsModule,
+  sources: readonly PermissionSource[],
+  getSf: (s: PermissionSource) => TsSourceFile | Promise<TsSourceFile>
+): Promise<ReadonlySet<string>> => {
   const perms = new Set<string>()
   for (const src of sources) {
     if (!/(?:hasPermission|requirePermission|PERMISSIONS|ROLE_PERMISSIONS|checkPermission|rolePermissions)/i.test(src.code)) continue
-    const sf = getSf(src)
+    const sf = await getSf(src)
     const walk = (n: TsNode): void => {
       if (ts.isCallExpression(n) && /(?:haspermission|requirepermission|checkpermission)/i.test(n.expression.getText(sf))) {
         const arg0 = n.arguments[0]
@@ -414,19 +419,24 @@ const hasXsLeakCue = (c: string): boolean => /<iframe\b/.test(c) || (c.includes(
 export const verifyPermissionXsLeak = async (sources: readonly PermissionSource[], options: PermissionXsLeakOptions = {}): Promise<PermissionXsLeakReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const getSf = (src: PermissionSource): TsSourceFile => src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
-  const hasGlobal = sources.some(hasSsrCue) ? sources.filter((s) => CLIENT_GUARD_CUE_RE.test(s.code)).some((s) => hasClientGuardTag(ts, getSf(s))) : false
+  const getSf = async (src: PermissionSource): Promise<TsSourceFile> => src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code))
+  const hasGlobal = sources.some(hasSsrCue)
+    ? await someAsync(
+        sources.filter((s) => CLIENT_GUARD_CUE_RE.test(s.code)),
+        async (s) => hasClientGuardTag(ts, await getSf(s))
+      )
+    : false
   const checks: PendingCheck[] = []
   const endpointCalls: GuardedSite[] = []
-  sources.forEach((src) => {
+  await forEachAsync(sources, async (src) => {
     const [doSsr, doEnd, doXs] = [hasSsrCue(src), hasEndpointCue(src.code), hasXsLeakCue(src.code)]
     if (!doSsr && !doEnd && !doXs) return
-    const sf = getSf(src)
+    const sf = await getSf(src)
     if (doSsr) checkSsrGuards(ts, src, sf, hasGlobal, checks)
     if (doEnd) collectEndpointCalls(ts, src, sf, endpointCalls)
     if (doXs) checkXsLeaks(ts, src, sf, checks)
   })
-  const declaredPerms = collectDeclaredPermissions(ts, sources, getSf)
+  const declaredPerms = await collectDeclaredPermissions(ts, sources, getSf)
   buildCrossFileRbacChecks(endpointCalls, declaredPerms, checks)
   const findings: PermissionXsLeakFinding[] = []
   const proved: ReceiptClaim[] = []

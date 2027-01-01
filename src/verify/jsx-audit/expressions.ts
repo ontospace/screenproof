@@ -1,4 +1,5 @@
-import type { BinaryExpression, CallExpression, ElementAccessExpression, Expression, PropertyAccessExpression } from "typescript"
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
+import type { BinaryExpression, CallExpression, ElementAccessExpression, Expression, PropertyAccessExpression } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { appendText, literal } from "../hydration/terms"
 import { functionValue, readName } from "./bindings"
@@ -33,38 +34,38 @@ interface Access {
   readonly short?: true
 }
 
-const accessMember = (ex: Execution, state: State, node: Member): Path<Access>[] => {
+const accessMember = async (ex: Execution, state: State, node: Member): Promise<Path<Access>[]> => {
   const { ts } = ex.model.program
-  return ex.evaluate(state, node.expression).flatMap((receiver): Path<Access>[] => {
+  return await flatMapAsync(await ex.evaluate(state, node.expression), async (receiver): Promise<Path<Access>[]> => {
     if (receiver.value.kind === "throw") return done(receiver.state, { receiver: receiver.value })
-    const short = (next: State): Path<Access>[] => done(next, { receiver: receiver.value, short: true })
-    const access = (next: State): Path<Access>[] => {
+    const short = async (next: State): Promise<Path<Access>[]> => done(next, { receiver: receiver.value, short: true })
+    const access = async (next: State): Promise<Path<Access>[]> => {
       if (ts.isPropertyAccessExpression(node)) return done(next, { receiver: receiver.value, name: node.name.text })
-      return ex.evaluate(next, node.argumentExpression).map(({ state: after, value }) => {
+      return (await ex.evaluate(next, node.argumentExpression)).map(({ state: after, value }) => {
         if (value.kind === "throw") return path(after, { receiver: value })
         const name = knownInState(after, value)
         return path(after, { receiver: receiver.value, ...(name === undefined ? {} : { name: String(name) }) })
       })
     }
-    if (receiver.value.kind === "optional-short" || (node.questionDotToken && nullish(receiver.value))) return short(receiver.state)
-    return node.questionDotToken && receiver.value.kind === "opaque" ? select(receiver.state, undefined, short, access) : access(receiver.state)
+    if (receiver.value.kind === "optional-short" || (node.questionDotToken && nullish(receiver.value))) return await short(receiver.state)
+    return node.questionDotToken && receiver.value.kind === "opaque" ? await select(receiver.state, undefined, short, access) : await access(receiver.state)
   })
 }
 
-const memberValue = (ex: Execution, status: Path<Access>, node: Member): Path[] => {
+const memberValue = async (ex: Execution, status: Path<Access>, node: Member): Promise<Path[]> => {
   const { state, value } = status
   if (value.short) return done(state, OPTIONAL_SHORT)
   if (value.receiver.kind === "throw") return done(state, value.receiver)
-  return value.name === undefined ? done(state, opaque("A dynamic property key is unresolved.")) : readMember(ex, state, value.receiver, value.name, node)
+  return value.name === undefined ? done(state, opaque("A dynamic property key is unresolved.")) : await readMember(ex, state, value.receiver, value.name, node)
 }
 
-const elementsList = (ex: Execution, state: State, nodes: readonly Expression[], at: Expression): Path<Value[]>[] => {
+const elementsList = async (ex: Execution, state: State, nodes: readonly Expression[], at: Expression): Promise<Path<Value[]>[]> => {
   const { ts } = ex.model.program
-  return sequence(ex, done<Value[]>(state, []), nodes, at, (prior, node) => {
+  return await sequence(ex, done<Value[]>(state, []), nodes, at, async (prior, node) => {
     if (prior.value.some((value) => value.kind === "throw")) return [prior]
     if (ts.isOmittedExpression(node)) return done(prior.state, [...prior.value, ARRAY_HOLE])
     const spread = ts.isSpreadElement(node)
-    return ex.evaluate(prior.state, spread ? node.expression : node).map((entry) => {
+    return (await ex.evaluate(prior.state, spread ? node.expression : node)).map((entry) => {
       if (!spread || entry.value.kind === "throw") return path(entry.state, [...prior.value, entry.value])
       const exact = readArray(entry.state, entry.value)
       if (exact) return path(entry.state, [...prior.value, ...exact])
@@ -77,10 +78,10 @@ const elementsList = (ex: Execution, state: State, nodes: readonly Expression[],
   })
 }
 
-const call = (ex: Execution, state: State, node: CallExpression): Path[] => {
+const call = async (ex: Execution, state: State, node: CallExpression): Promise<Path[]> => {
   const { ts } = ex.model.program
   if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-    return elementsList(ex, state, node.arguments, node).map((args) => {
+    return (await elementsList(ex, state, node.arguments, node)).map((args) => {
       const failed = args.value.find((value) => value.kind === "throw")
       if (failed) return path(args.state, failed)
       const first = args.value[0] ?? UNDEFINED
@@ -89,20 +90,21 @@ const call = (ex: Execution, state: State, node: CallExpression): Path[] => {
       return path(args.state, opaque("The dynamic import's asynchronous namespace has no local execution model."))
     })
   }
-  const run = (next: State, callee: Value, receiver?: Value): Path[] => {
+  const run = async (next: State, callee: Value, receiver?: Value): Promise<Path[]> => {
     if (callee.kind === "throw") return done(next, callee)
     if (callee.kind === "optional-short" || (node.questionDotToken && nullish(callee))) return done(next, OPTIONAL_SHORT)
-    const execute = (active: State) => elementsList(ex, active, node.arguments, node).flatMap(({ state: ready, value }) => ex.invoke(ready, callee, value, node, receiver))
-    return node.questionDotToken && callee.kind === "opaque" ? select(next, undefined, (short) => done(short, OPTIONAL_SHORT), execute) : execute(next)
+    const execute = async (active: State) =>
+      await flatMapAsync(await elementsList(ex, active, node.arguments, node), async ({ state: ready, value }) => await ex.invoke(ready, callee, value, node, receiver))
+    return node.questionDotToken && callee.kind === "opaque" ? await select(next, undefined, async (short) => done(short, OPTIONAL_SHORT), execute) : await execute(next)
   }
   const target = unwrapExpr(ts, node.expression)
   if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-    return accessMember(ex, state, target).flatMap((access) => {
-      if (access.value.short) return run(access.state, target === node.expression && ts.isOptionalChain(node) ? OPTIONAL_SHORT : UNDEFINED)
-      return memberValue(ex, access, target).flatMap((callee) => run(callee.state, callee.value, access.value.receiver))
+    return await flatMapAsync(await accessMember(ex, state, target), async (access) => {
+      if (access.value.short) return await run(access.state, target === node.expression && ts.isOptionalChain(node) ? OPTIONAL_SHORT : UNDEFINED)
+      return await flatMapAsync(await memberValue(ex, access, target), async (callee) => await run(callee.state, callee.value, access.value.receiver))
     })
   }
-  return ex.evaluate(state, target).flatMap((callee) => run(callee.state, callee.value))
+  return await flatMapAsync(await ex.evaluate(state, target), async (callee) => await run(callee.state, callee.value))
 }
 
 const binaryToken = (ts: Execution["model"]["program"]["ts"], k: number): number | undefined => {
@@ -130,109 +132,118 @@ const binaryToken = (ts: Execution["model"]["program"]["ts"], k: number): number
   }
 }
 
-type Writer = (state: State, value: Value) => Path
+type Writer = (state: State, value: Value) => Promise<Path>
 
-const lvalue = (ex: Execution, state: State, target: Expression, read: boolean, run: (state: State, prior: Value, write: Writer) => Path[]): Path[] => {
+const lvalue = async (
+  ex: Execution,
+  state: State,
+  target: Expression,
+  read: boolean,
+  run: (state: State, prior: Value, write: Writer) => Path[] | Promise<Path[]>
+): Promise<Path[]> => {
   const { ts } = ex.model.program
   const node = unwrapExpr(ts, target)
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-    return accessMember(ex, state, node).flatMap((access) => {
-      const values = read ? memberValue(ex, access, node) : done(access.state, UNDEFINED)
-      return values.flatMap((initial) => run(initial.state, initial.value, (next, value) => writeMember(next, access.value.receiver, access.value.name, value, node)))
+    return await flatMapAsync(await accessMember(ex, state, node), async (access) => {
+      const values = read ? await memberValue(ex, access, node) : done(access.state, UNDEFINED)
+      return await flatMapAsync(
+        values,
+        async (initial) => await run(initial.state, initial.value, async (next, value) => writeMember(next, access.value.receiver, access.value.name, value, node))
+      )
     })
   }
   if (ts.isIdentifier(node)) {
-    const values = read ? readName(ex.model, state, node) : done(state, UNDEFINED)
-    return values.flatMap((initial) => run(initial.state, initial.value, (next, value) => writeName(ex, next, node, value)))
+    const values = read ? await readName(ex.model, state, node) : done(state, UNDEFINED)
+    return await flatMapAsync(values, async (initial) => await run(initial.state, initial.value, async (next, value) => await writeName(ex, next, node, value)))
   }
   modelGap(ex.model, node, "Destructuring assignment targets require an explicit binding transition.", state)
   return done({ ...state, uncertain: state.uncertain ?? "Destructuring assignment could alter bindings." }, opaque("Unresolved assignment target."))
 }
 
-const assignment = (ex: Execution, state: State, node: BinaryExpression): Path[] => {
+const assignment = async (ex: Execution, state: State, node: BinaryExpression): Promise<Path[]> => {
   const { ts } = ex.model.program
   const k = ts.SyntaxKind
   const token = node.operatorToken.kind
-  return lvalue(ex, state, node.left, token !== k.EqualsToken, (ready, old, write) => {
+  return await lvalue(ex, state, node.left, token !== k.EqualsToken, async (ready, old, write) => {
     if (old.kind === "throw") return done(ready, old)
-    const evaluateRight = (next: State, op?: number): Path[] =>
-      ex.evaluate(next, node.right).map((right) => {
+    const evaluateRight = async (next: State, op?: number): Promise<Path[]> =>
+      await mapAsync(await ex.evaluate(next, node.right), async (right) => {
         const value = right.value.kind === "throw" || op === undefined ? right.value : binary(ts, old, op, right.value)
-        return write(right.state, value)
+        return await write(right.state, value)
       })
-    if (token === k.EqualsToken) return evaluateRight(ready)
+    if (token === k.EqualsToken) return await evaluateRight(ready)
     if (token === k.QuestionQuestionEqualsToken) {
       return old.kind === "opaque"
-        ? select(
+        ? await select(
             ready,
             undefined,
-            (next) => evaluateRight(next),
-            (next) => done(next, old)
+            async (next) => await evaluateRight(next),
+            async (next) => done(next, old)
           )
         : nullish(old)
-          ? evaluateRight(ready)
+          ? await evaluateRight(ready)
           : done(ready, old)
     }
     if (token === k.BarBarEqualsToken || token === k.AmpersandAmpersandEqualsToken) {
       const positive = token === k.AmpersandAmpersandEqualsToken
-      return select(
+      return await select(
         ready,
         truth(old),
-        (yes) => (positive ? evaluateRight(yes) : done(yes, old)),
-        (no) => (positive ? done(no, old) : evaluateRight(no))
+        async (yes) => (positive ? await evaluateRight(yes) : done(yes, old)),
+        async (no) => (positive ? done(no, old) : await evaluateRight(no))
       )
     }
     const op = binaryToken(ts, token)
-    if (op !== undefined) return evaluateRight(ready, op)
-    return ex.evaluate(ready, node.right).map((right) => write(right.state, opaque("The compound assignment operator is unsupported.")))
+    if (op !== undefined) return await evaluateRight(ready, op)
+    return await mapAsync(await ex.evaluate(ready, node.right), async (right) => await write(right.state, opaque("The compound assignment operator is unsupported.")))
   })
 }
 
-const binaryExpression = (ex: Execution, state: State, node: BinaryExpression): Path[] => {
+const binaryExpression = async (ex: Execution, state: State, node: BinaryExpression): Promise<Path[]> => {
   const { ts } = ex.model.program
   const k = ts.SyntaxKind
   const token = node.operatorToken.kind
-  if (token >= k.FirstAssignment && token <= k.LastAssignment) return assignment(ex, state, node)
-  return ex.evaluate(state, node.left).flatMap(({ state: ready, value: left }) => {
+  if (token >= k.FirstAssignment && token <= k.LastAssignment) return await assignment(ex, state, node)
+  return await flatMapAsync(await ex.evaluate(state, node.left), async ({ state: ready, value: left }) => {
     if (left.kind === "throw") return done(ready, left)
-    if (token === k.CommaToken) return ex.evaluate(ready, node.right)
+    if (token === k.CommaToken) return await ex.evaluate(ready, node.right)
     if (token === k.QuestionQuestionToken) {
       return left.kind === "opaque"
-        ? select(
+        ? await select(
             ready,
             undefined,
-            (next) => done(next, left),
-            (next) => ex.evaluate(next, node.right)
+            async (next) => done(next, left),
+            async (next) => await ex.evaluate(next, node.right)
           )
         : nullish(left)
-          ? ex.evaluate(ready, node.right)
+          ? await ex.evaluate(ready, node.right)
           : done(ready, left)
     }
     if (token === k.AmpersandAmpersandToken || token === k.BarBarToken) {
       const and = token === k.AmpersandAmpersandToken
-      return select(
+      return await select(
         ready,
         truth(left),
-        (yes) => (and ? ex.evaluate(yes, node.right) : done(yes, left)),
-        (no) => (and ? done(no, left) : ex.evaluate(no, node.right))
+        async (yes) => (and ? await ex.evaluate(yes, node.right) : done(yes, left)),
+        async (no) => (and ? done(no, left) : await ex.evaluate(no, node.right))
       )
     }
-    return ex.evaluate(ready, node.right).map((right) => path(right.state, right.value.kind === "throw" ? right.value : binary(ts, left, token, right.value)))
+    return (await ex.evaluate(ready, node.right)).map((right) => path(right.state, right.value.kind === "throw" ? right.value : binary(ts, left, token, right.value)))
   })
 }
 
-const increment = (ex: Execution, state: State, operand: Expression, up: boolean, prefix: boolean): Path[] => {
+const increment = async (ex: Execution, state: State, operand: Expression, up: boolean, prefix: boolean): Promise<Path[]> => {
   const { ts } = ex.model.program
-  return lvalue(ex, state, operand, true, (ready, prior, write) => {
+  return await lvalue(ex, state, operand, true, async (ready, prior, write) => {
     if (prior.kind === "throw") return done(ready, prior)
     const numeric = unary(ts, ts.SyntaxKind.PlusToken, prior)
     const next = binary(ts, numeric, up ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken, scalar(literal(1)))
-    const changed = write(ready, next)
+    const changed = await write(ready, next)
     return [prefix || changed.value.kind === "throw" ? changed : path(changed.state, numeric)]
   })
 }
 
-export const evaluateExpression = (ex: Execution, state: State, expression: Expression): Path[] => {
+export const evaluateExpression = async (ex: Execution, state: State, expression: Expression): Promise<Path[]> => {
   const { ts } = ex.model.program
   const node = unwrapExpr(ts, expression)
   const k = ts.SyntaxKind
@@ -249,39 +260,40 @@ export const evaluateExpression = (ex: Execution, state: State, expression: Expr
     }
     return done(state, UNDEFINED)
   }
-  if (ts.isIdentifier(node)) return readName(ex.model, state, node)
+  if (ts.isIdentifier(node)) return await readName(ex.model, state, node)
   if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return [functionValue(state, node, state.frame)]
-  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) return jsxElement(ex, state, node)
-  if (ts.isObjectLiteralExpression(node)) return objectLiteral(ex, state, node)
+  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) return await jsxElement(ex, state, node)
+  if (ts.isObjectLiteralExpression(node)) return await objectLiteral(ex, state, node)
   if (ts.isArrayLiteralExpression(node))
-    return elementsList(ex, state, node.elements, node).map(({ state: next, value }) => {
+    return (await elementsList(ex, state, node.elements, node)).map(({ state: next, value }) => {
       const failed = value.find((entry) => entry.kind === "throw")
       return failed ? path(next, failed) : recordFromArray(next, value, node)
     })
-  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) return accessMember(ex, state, node).flatMap((access) => memberValue(ex, access, node))
+  if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+    return await flatMapAsync(await accessMember(ex, state, node), async (access) => await memberValue(ex, access, node))
   if (ts.isConditionalExpression(node))
-    return ex.evaluate(state, node.condition).flatMap((p) =>
+    return await flatMapAsync(await ex.evaluate(state, node.condition), async (p) =>
       p.value.kind === "throw"
         ? [p]
-        : select(
+        : await select(
             p.state,
             truth(p.value),
-            (yes) => ex.evaluate(yes, node.whenTrue),
-            (no) => ex.evaluate(no, node.whenFalse)
+            async (yes) => await ex.evaluate(yes, node.whenTrue),
+            async (no) => await ex.evaluate(no, node.whenFalse)
           )
     )
-  if (ts.isBinaryExpression(node)) return binaryExpression(ex, state, node)
-  if (ts.isCallExpression(node)) return call(ex, state, node)
+  if (ts.isBinaryExpression(node)) return await binaryExpression(ex, state, node)
+  if (ts.isCallExpression(node)) return await call(ex, state, node)
   if (ts.isTemplateExpression(node)) {
     let paths = done(state, scalar(literal(node.head.text)))
     for (const span of node.templateSpans) {
       paths = bounded(
         ex.model,
         span,
-        paths.flatMap((prior) =>
+        await flatMapAsync(paths, async (prior) =>
           prior.value.kind === "throw"
             ? [prior]
-            : ex.evaluate(prior.state, span.expression).map((entry) => {
+            : (await ex.evaluate(prior.state, span.expression)).map((entry) => {
                 if (entry.value.kind === "throw") return entry
                 const left = jsString(prior.value)
                 const right = jsString(entry.value)
@@ -296,17 +308,17 @@ export const evaluateExpression = (ex: Execution, state: State, expression: Expr
     return paths
   }
   if (ts.isTypeOfExpression(node))
-    return ex.evaluate(state, node.expression).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : typeofValue(entry.value)))
-  if (ts.isVoidExpression(node)) return ex.evaluate(state, node.expression).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : UNDEFINED))
-  if (ts.isPostfixUnaryExpression(node)) return increment(ex, state, node.operand, node.operator === k.PlusPlusToken, false)
+    return (await ex.evaluate(state, node.expression)).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : typeofValue(entry.value)))
+  if (ts.isVoidExpression(node)) return (await ex.evaluate(state, node.expression)).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : UNDEFINED))
+  if (ts.isPostfixUnaryExpression(node)) return await increment(ex, state, node.operand, node.operator === k.PlusPlusToken, false)
   if (ts.isPrefixUnaryExpression(node)) {
-    if (node.operator === k.PlusPlusToken || node.operator === k.MinusMinusToken) return increment(ex, state, node.operand, node.operator === k.PlusPlusToken, true)
-    return ex.evaluate(state, node.operand).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : unary(ts, node.operator, entry.value)))
+    if (node.operator === k.PlusPlusToken || node.operator === k.MinusMinusToken) return await increment(ex, state, node.operand, node.operator === k.PlusPlusToken, true)
+    return (await ex.evaluate(state, node.operand)).map((entry) => path(entry.state, entry.value.kind === "throw" ? entry.value : unary(ts, node.operator, entry.value)))
   }
   if (ts.isDeleteExpression(node)) {
     const target = unwrapExpr(ts, node.expression)
     if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-      return accessMember(ex, state, target).map((item) => {
+      return (await accessMember(ex, state, target)).map((item) => {
         const { receiver, name, short } = item.value
         if (short) return path(item.state, scalar(literal(true)))
         if (receiver.kind === "throw") return path(item.state, receiver)
@@ -323,7 +335,7 @@ export const evaluateExpression = (ex: Execution, state: State, expression: Expr
     }
   }
   if (ts.isAwaitExpression(node)) {
-    return ex.evaluate(state, node.expression).map((evaluated) => {
+    return (await ex.evaluate(state, node.expression)).map((evaluated) => {
       if (evaluated.value.kind === "throw") return evaluated
       const reason = "Async suspension can change shared values before this execution resumes."
       modelGap(ex.model, node, reason, evaluated.state)

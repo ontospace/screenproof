@@ -3,7 +3,7 @@ import { verifyEngineReceipt } from "../src/receipt"
 import { verifyRefsLifecycle, verifyCommitOrder } from "../src/verify/deep/react-tree"
 const stale = "react-cleanup-stale-ref-read"
 const handle = "react-imperative-handle-missing-deps"
-const refs = (body: string) =>
+const refs = async (body: string) =>
   verifyRefsLifecycle([
     {
       path: "mount.tsx",
@@ -41,7 +41,7 @@ test("a factory without dependencies can keep its handle stable", async () => {
 }, 30000)
 test("Map keys use SameValueZero and entry identity in the phase trace", async () => {
   const code = "commit-order-layout-reads-passive"
-  const program = (read: string, write: string) =>
+  const program = async (read: string, write: string) =>
     verifyCommitOrder([
       {
         path: "registry.tsx",

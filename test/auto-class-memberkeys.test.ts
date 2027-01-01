@@ -3,7 +3,7 @@ import { runAutoProofs, type AutoProofOptions } from "../src/verify/auto-proof"
 import { createVcCache } from "../src/verify/cache"
 
 const rule = "ts/div-by-zero"
-const verify = (files: Record<string, string>, opts: AutoProofOptions = {}) =>
+const verify = async (files: Record<string, string>, opts: AutoProofOptions = {}) =>
   runAutoProofs(
     Object.entries(files).map(([name, code]) => ({ path: `src/${name}.ts`, code })),
     { cache: createVcCache({ maxMemoryEntries: 128 }), enabledRuleIds: new Set([rule]), smtTimeoutMs: 3000, ...opts }

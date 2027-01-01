@@ -34,7 +34,7 @@ const angCmpOp = (ts: TsModule, k: number): ReactiveGuardOp | undefined => {
   return undefined
 }
 
-const angAtom = (ts: TsModule, e: import("typescript").Expression, aliases: ReadonlyMap<string, string>): ReactiveGuardRhs | undefined => {
+const angAtom = (ts: TsModule, e: import("../../lang/ts").Expression, aliases: ReadonlyMap<string, string>): ReactiveGuardRhs | undefined => {
   const u = unwrapExpr(ts, e)
   if (ts.isNumericLiteral(u) && Number.isInteger(Number(u.text))) return { kind: "int", value: Number(u.text) }
   if (ts.isPrefixUnaryExpression(u) && (u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.PlusToken)) {
@@ -54,7 +54,7 @@ const angAtom = (ts: TsModule, e: import("typescript").Expression, aliases: Read
   return id !== undefined ? { kind: "node", name: id } : undefined
 }
 
-const angParseCond = (ts: TsModule, e: import("typescript").Expression, neg: boolean, aliases: ReadonlyMap<string, string>, out: ReactiveGuard[]): void => {
+const angParseCond = (ts: TsModule, e: import("../../lang/ts").Expression, neg: boolean, aliases: ReadonlyMap<string, string>, out: ReactiveGuard[]): void => {
   const u = unwrapExpr(ts, e)
   if (ts.isPrefixUnaryExpression(u) && u.operator === ts.SyntaxKind.ExclamationToken) return angParseCond(ts, u.operand, !neg, aliases, out)
   if (ts.isBinaryExpression(u)) {
@@ -75,7 +75,7 @@ const angParseCond = (ts: TsModule, e: import("typescript").Expression, neg: boo
   if (a?.kind === "node") out.push({ lhs: a.name, op: neg ? "falsy" : "truthy" })
 }
 
-const angExits = (ts: TsModule, s: import("typescript").Statement): boolean => {
+const angExits = (ts: TsModule, s: import("../../lang/ts").Statement): boolean => {
   if (ts.isReturnStatement(s) || ts.isThrowStatement(s)) return true
   if (!ts.isBlock(s)) return false
   const last = s.statements[s.statements.length - 1]
@@ -104,7 +104,7 @@ export const extractAngGuard = (ts: TsModule, node: TsNode, stopAt: TsNode, alia
   return out
 }
 
-export const extractAngUpdate = (ts: TsModule, call: import("typescript").CallExpression, target: string, aliases: ReadonlyMap<string, string>): ReactiveUpdate | undefined => {
+export const extractAngUpdate = (ts: TsModule, call: import("../../lang/ts").CallExpression, target: string, aliases: ReadonlyMap<string, string>): ReactiveUpdate | undefined => {
   const arg0 = call.arguments[0]
   if (arg0 === undefined) return undefined
   let e = unwrapExpr(ts, arg0)
@@ -114,7 +114,7 @@ export const extractAngUpdate = (ts: TsModule, call: import("typescript").CallEx
     selfParam = p0 !== undefined && ts.isIdentifier(p0.name) ? p0.name.text : undefined
     e = unwrapExpr(ts, e.body)
   }
-  const isSelf = (x: import("typescript").Expression): boolean => {
+  const isSelf = (x: import("../../lang/ts").Expression): boolean => {
     const ux = unwrapExpr(ts, x)
     if (selfParam !== undefined && ts.isIdentifier(ux) && ux.text === selfParam) return true
     const a = angAtom(ts, ux, aliases)

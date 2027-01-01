@@ -11,12 +11,12 @@ const ASYNC_STEPS = 12
 const ASYNC_PATHS = 128
 
 /** Enumerate causal continuation schedules created by the evaluated entry action. */
-export const exploreAsync = (origin: Outcome<Value>, before: RunState, signal: AbortSignal | undefined): AsyncPaths => {
+export const exploreAsync = async (origin: Outcome<Value>, before: RunState, signal: AbortSignal | undefined): Promise<AsyncPaths> => {
   const originTasks = new Set(before.deferred)
   const outcomes: Outcome<Value>[] = []
   let incomplete = false
   let fuel = ASYNC_PATHS
-  const visit = (current: Outcome<Value>, steps: number): void => {
+  const visit = async (current: Outcome<Value>, steps: number): Promise<void> => {
     if (signal?.aborted === true || fuel-- <= 0) {
       incomplete = true
       return
@@ -29,12 +29,12 @@ export const exploreAsync = (origin: Outcome<Value>, before: RunState, signal: A
       return
     }
     for (const task of ready) {
-      const results = runTask(fork(current.state), task, "callback")
+      const results = await runTask(fork(current.state), task, "callback")
       if (results.length === 0) incomplete = true
-      for (const next of results) visit(next, steps + 1)
+      for (const next of results) await visit(next, steps + 1)
     }
   }
-  visit(origin, 0)
+  await visit(origin, 0)
   return { outcomes, incomplete }
 }
 

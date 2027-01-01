@@ -1,11 +1,11 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import type { TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 
 const native = findBayleafBinary() !== undefined
-const verify = (source: string, files: Record<string, string> = {}) =>
+const verify = async (source: string, files: Record<string, string> = {}) =>
   verifyTsModuleWithBayleaf(source, { ts, filePath: "src/main.ts", backend: "native", timeoutMs: 12_000, files: new Map(Object.entries(files)) })
 
 const proved = (result: TsDafnyVerifyResult, name: string): void => {

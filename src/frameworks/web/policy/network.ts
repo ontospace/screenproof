@@ -1,7 +1,7 @@
 import { webError } from "./model"
 import { URL } from "node:url"
 import { Buffer } from "node:buffer"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary, type Decisions } from "../nav/model"
 import type { Scheduler } from "../nav/schedule"
 import { EventTargetValue, EventValue } from "../nav/events"
@@ -99,7 +99,7 @@ export class Network {
     private readonly decisions: Decisions,
     private readonly options: PolicyOptions,
     private readonly lifecycle: Lifecycle,
-    private readonly event: (target: EventTargetValue, event: EventValue, node: Node) => void
+    private readonly event: (target: EventTargetValue, event: EventValue, node: Node) => Promise<unknown>
   ) {}
 
   private latency(node: Node): number {
@@ -123,7 +123,7 @@ export class Network {
     const status = this.options.bfcache.responseStatus ?? 200
     const delay = this.latency(node)
     const id = this.lifecycle.endpoint(url.href, node)
-    this.queue.task("network", delay, `fetch response ${id}`, () => {
+    this.queue.task("network", delay, `fetch response ${id}`, async () => {
       this.lifecycle.complete(url.href, id, status)
       this.queue.settle(result, new ResponseValue(status, new HeadersValue(undefined, node), undefined, url.href))
     })
@@ -157,11 +157,11 @@ export class Network {
     const id = this.lifecycle.socket(url.href, node)
     const socket = new SocketValue(url.href, id)
     this.sockets.set(id, socket)
-    this.queue.task("network", this.latency(node), `WebSocket open ${id}`, () => {
+    this.queue.task("network", this.latency(node), `WebSocket open ${id}`, async () => {
       if (socket.state !== 0) return
       socket.state = 1
       this.lifecycle.opened(id)
-      this.event(socket, new EventValue("open", false, false), node)
+      await this.event(socket, new EventValue("open", false, false), node)
     })
     return socket
   }
@@ -178,7 +178,7 @@ export class Network {
   read(receiver: Value, key: string, at: Node): { value: Value } | undefined {
     if (receiver instanceof HeadersValue && ["get", "set", "append", "has", "delete", "getSetCookie"].includes(key))
       return {
-        value: new Native(`Headers.${key}`, ([name, value], node, self) => {
+        value: new Native(`Headers.${key}`, async ([name, value], node, self) => {
           if (self !== receiver) throw webError("TypeError")
           if (key === "getSetCookie") return receiver.entries.get("set-cookie")?.slice() ?? []
           const [normalized] = headerParts(name, "", node)
@@ -196,7 +196,7 @@ export class Network {
       if (key === "headers") return { value: receiver.headers }
       if (key === "text" || key === "json")
         return {
-          value: new Native(`Response.${key}`, (_args, node, self) => {
+          value: new Native(`Response.${key}`, async (_args, node, self) => {
             if (self !== receiver) throw webError("TypeError")
             if (receiver.body === undefined) throw new Boundary("The response body is outside the local status and timing profile.", node)
             if (key === "json") throw new Boundary("Reading this synthetic JSON response is outside the resource lifecycle projection.", node)
@@ -210,7 +210,7 @@ export class Network {
       if (key === "url") return { value: receiver.url }
       if (key === "close")
         return {
-          value: new Native("WebSocket.close", ([code, reason], node, self) => {
+          value: new Native("WebSocket.close", async ([code, reason], node, self) => {
             if (self !== receiver) throw webError("TypeError")
             if (code !== undefined) {
               const numeric = Number(asPrimitive(code, node))
@@ -221,9 +221,9 @@ export class Network {
             if (receiver.state >= 2) return undefined
             receiver.state = 2
             this.lifecycle.close(receiver.connection)
-            this.queue.task("network", this.latency(at), `WebSocket close ${receiver.connection}`, () => {
+            this.queue.task("network", this.latency(at), `WebSocket close ${receiver.connection}`, async () => {
               receiver.state = 3
-              this.event(receiver, new EventValue("close", false, false), node)
+              await this.event(receiver, new EventValue("close", false, false), node)
             })
             return undefined
           }),

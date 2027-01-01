@@ -136,7 +136,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
         if (code === undefined && selected(path) && isTsxRel(path)) note(path, "JSX source is unavailable from the project snapshot.")
         return code === undefined ? [] : [{ path, code }]
       })
-      const entries = lowerJsxDocuments(ts, code, styleFiles, {
+      const entries = await lowerJsxDocuments(ts, code, styleFiles, {
         maxStates: cap,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
         ...(deadline === undefined ? {} : { deadline }),

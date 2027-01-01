@@ -1,5 +1,6 @@
 // Repair timer ownership and deferred setters in resolved React effects.
-import type { ArrowFunction, Block, CallExpression, Expression, FunctionExpression, Identifier, Node, Statement } from "typescript"
+import { everyAsync, filterAsync } from "../lang/ts/async"
+import type { ArrowFunction, Block, CallExpression, Expression, FunctionExpression, Identifier, Node, Statement } from "../lang/ts"
 import { unwrapExpr } from "./ast-utils"
 import { effectCallbackOf, hasOwnReturn, reactStateBinding, type EffectCallback } from "./autofix-react-bindings"
 import {
@@ -28,18 +29,24 @@ const allowedTimer = new Map([
   ["requestAnimationFrame", "cancelAnimationFrame"],
 ])
 
-const nativeTimer = (ctx: FixContext, call: CallExpression, body: Block): string | undefined => {
+const nativeTimer = async (ctx: FixContext, call: CallExpression, body: Block): Promise<string | undefined> => {
   if (call.questionDotToken !== undefined) return undefined
   const { ts } = ctx
   const api = call.expression
   if (ts.isIdentifier(api)) {
     const cleanup = allowedTimer.get(api.text)
-    return cleanup && isGlobalIdentifier(ctx, api, api.text) && globalNameIsAvailable(ctx, body, cleanup) && !hasMemberWrite(ctx, cleanup) ? cleanup : undefined
+    return cleanup && (await isGlobalIdentifier(ctx, api, api.text)) && (await globalNameIsAvailable(ctx, body, cleanup)) && !(await hasMemberWrite(ctx, cleanup))
+      ? cleanup
+      : undefined
   }
-  if (!ts.isPropertyAccessExpression(api) || api.questionDotToken || (!isGlobalIdentifier(ctx, api.expression, "window") && !isGlobalIdentifier(ctx, api.expression, "globalThis")))
+  if (
+    !ts.isPropertyAccessExpression(api) ||
+    api.questionDotToken ||
+    (!(await isGlobalIdentifier(ctx, api.expression, "window")) && !(await isGlobalIdentifier(ctx, api.expression, "globalThis")))
+  )
     return undefined
   const cleanup = allowedTimer.get(api.name.text)
-  return cleanup === undefined || hasMemberWrite(ctx, api.name.text) || hasMemberWrite(ctx, cleanup) ? undefined : `${api.expression.getText(ctx.sf)}.${cleanup}`
+  return cleanup === undefined || (await hasMemberWrite(ctx, api.name.text)) || (await hasMemberWrite(ctx, cleanup)) ? undefined : `${api.expression.getText(ctx.sf)}.${cleanup}`
 }
 
 interface Timer {
@@ -75,10 +82,10 @@ const listenerCapture = (ctx: FixContext, options: Expression | undefined): stri
   return capture ? ", true" : ""
 }
 
-const freshEffectListener = (ctx: FixContext, handler: Expression, body: Block): boolean => {
+const freshEffectListener = async (ctx: FixContext, handler: Expression, body: Block): Promise<boolean> => {
   const { ts } = ctx
   if (!ts.isIdentifier(handler)) return false
-  const symbol = ctx.program.checker.getSymbolAtLocation(handler)
+  const symbol = await ctx.program.checker.getSymbolAtLocation(handler)
   const decl = symbol?.valueDeclaration
   return (
     symbol !== undefined &&
@@ -89,30 +96,36 @@ const freshEffectListener = (ctx: FixContext, handler: Expression, body: Block):
     decl.parent.parent.parent === body &&
     decl.end < handler.getStart(ctx.sf) &&
     isInlineFunction(ts, decl.initializer) &&
-    collectNodes(ctx, ctx.sf, ts.isIdentifier).every((id) => id === decl.name || id === handler || !isBinding(ctx, id, symbol))
+    (await everyAsync(await collectNodes(ctx, ctx.sf, ts.isIdentifier), async (id) => id === decl.name || id === handler || !(await isBinding(ctx, id, symbol))))
   )
 }
 
-const listenerCleanup = (ctx: FixContext, call: CallExpression, body: Block): string | undefined => {
+const listenerCleanup = async (ctx: FixContext, call: CallExpression, body: Block): Promise<string | undefined> => {
   const { ts } = ctx
-  if (call.questionDotToken || call.arguments.length < 2 || call.arguments.length > 3 || hasMemberWrite(ctx, "addEventListener") || hasMemberWrite(ctx, "removeEventListener"))
+  if (
+    call.questionDotToken ||
+    call.arguments.length < 2 ||
+    call.arguments.length > 3 ||
+    (await hasMemberWrite(ctx, "addEventListener")) ||
+    (await hasMemberWrite(ctx, "removeEventListener"))
+  )
     return undefined
   const callee = call.expression
   const [type, handler, options] = call.arguments
-  if (!type || !ts.isStringLiteralLike(type) || !handler || !freshEffectListener(ctx, handler, body)) return undefined
+  if (!type || !ts.isStringLiteralLike(type) || !handler || !(await freshEffectListener(ctx, handler, body))) return undefined
   const capture = listenerCapture(ctx, options)
   if (capture === undefined) return undefined
   const args = `${type.getText(ctx.sf)}, ${handler.getText(ctx.sf)}${capture}`
-  if (isGlobalIdentifier(ctx, callee, "addEventListener") && globalNameIsAvailable(ctx, body, "removeEventListener")) return `removeEventListener(${args});`
+  if ((await isGlobalIdentifier(ctx, callee, "addEventListener")) && (await globalNameIsAvailable(ctx, body, "removeEventListener"))) return `removeEventListener(${args});`
   if (!ts.isPropertyAccessExpression(callee) || callee.questionDotToken || callee.name.text !== "addEventListener") return undefined
-  if (!isGlobalIdentifier(ctx, callee.expression, "window") && !isGlobalIdentifier(ctx, callee.expression, "document")) return undefined
+  if (!(await isGlobalIdentifier(ctx, callee.expression, "window")) && !(await isGlobalIdentifier(ctx, callee.expression, "document"))) return undefined
   return `${callee.expression.getText(ctx.sf)}.removeEventListener(${args});`
 }
 
-const effectAtResource = (ctx: FixContext, site: FindingSite): { readonly timer: Timer; readonly effect: EffectCallback } | undefined => {
+const effectAtResource = async (ctx: FixContext, site: FindingSite): Promise<{ readonly timer: Timer; readonly effect: EffectCallback } | undefined> => {
   const matches: { readonly timer: Timer; readonly effect: EffectCallback; readonly isLast: boolean }[] = []
-  for (const block of collectNodes(ctx, ctx.sf, ctx.ts.isBlock)) {
-    const effect = effectCallbackOf(ctx, block)
+  for (const block of await collectNodes(ctx, ctx.sf, ctx.ts.isBlock)) {
+    const effect = await effectCallbackOf(ctx, block)
     if (effect === undefined || hasOwnReturn(ctx, effect.body)) continue
     for (const stmt of block.statements) {
       const resource = timerAtStatement(ctx, stmt)
@@ -125,52 +138,52 @@ const effectAtResource = (ctx: FixContext, site: FindingSite): { readonly timer:
   return match?.isLast ? match : undefined
 }
 
-export const fixStrictModeIdempotency = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const target = effectAtResource(ctx, site)
+export const fixStrictModeIdempotency = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const target = await effectAtResource(ctx, site)
   if (!target) return []
   const { call, handle } = target.timer
   const { body } = target.effect
-  const cleanup = nativeTimer(ctx, call, body)
+  const cleanup = await nativeTimer(ctx, call, body)
   if (cleanup === undefined) {
     if (handle !== undefined) return []
-    const remove = listenerCleanup(ctx, call, body)
+    const remove = await listenerCleanup(ctx, call, body)
     return remove === undefined ? [] : [appendStatement(ctx, body, `return () => { ${remove} };`)]
   }
-  const id = handle?.getText(ctx.sf) ?? freshName(ctx, "timerId")
+  const id = handle?.getText(ctx.sf) ?? (await freshName(ctx, "timerId"))
   const edits = [appendStatement(ctx, body, `return () => { ${cleanup}(${id}); };`)]
   if (handle === undefined) edits.unshift(insert(call.getStart(ctx.sf), `const ${id} = `))
   return edits
 }
 
-const nativePromise = (ctx: FixContext, expression: Expression, seen = new Set<Node>()): boolean => {
+const nativePromise = async (ctx: FixContext, expression: Expression, seen = new Set<Node>()): Promise<boolean> => {
   const { ts } = ctx
   const value = unwrapExpr(ts, expression)
   if (seen.has(value)) return false
   seen.add(value)
   if (ts.isIdentifier(value)) {
-    const declaration = ctx.program.checker.getSymbolAtLocation(value)?.valueDeclaration
+    const declaration = (await ctx.program.checker.getSymbolAtLocation(value))?.valueDeclaration
     return (
       declaration !== undefined &&
       ts.isVariableDeclaration(declaration) &&
       (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
       declaration.initializer !== undefined &&
-      nativePromise(ctx, declaration.initializer, seen)
+      (await nativePromise(ctx, declaration.initializer, seen))
     )
   }
   if (!ts.isCallExpression(value) || value.questionDotToken !== undefined) return false
-  return isGlobalIdentifier(ctx, value.expression, "fetch") || nativePromiseMember(ctx, value.expression, seen)
+  return (await isGlobalIdentifier(ctx, value.expression, "fetch")) || (await nativePromiseMember(ctx, value.expression, seen))
 }
 
-const nativePromiseMember = (ctx: FixContext, expression: Expression, seen: Set<Node>): boolean => {
+const nativePromiseMember = async (ctx: FixContext, expression: Expression, seen: Set<Node>): Promise<boolean> => {
   if (!ctx.ts.isPropertyAccessExpression(expression) || expression.questionDotToken !== undefined) return false
-  if (hasMemberWrite(ctx, expression.name.text)) return false
+  if (await hasMemberWrite(ctx, expression.name.text)) return false
   if (["resolve", "reject", "all", "allSettled", "race", "any"].includes(expression.name.text)) {
-    return isGlobalIdentifier(ctx, expression.expression, "Promise")
+    return await isGlobalIdentifier(ctx, expression.expression, "Promise")
   }
-  return ["then", "catch", "finally"].includes(expression.name.text) && nativePromise(ctx, expression.expression, seen)
+  return ["then", "catch", "finally"].includes(expression.name.text) && (await nativePromise(ctx, expression.expression, seen))
 }
 
-const harmlessSetterArgument = (ctx: FixContext, callback: ArrowFunction | FunctionExpression, arg: Expression): boolean => {
+const harmlessSetterArgument = async (ctx: FixContext, callback: ArrowFunction | FunctionExpression, arg: Expression): Promise<boolean> => {
   const { ts } = ctx
   const value = unwrapExpr(ts, arg)
   if (
@@ -182,51 +195,54 @@ const harmlessSetterArgument = (ctx: FixContext, callback: ArrowFunction | Funct
   )
     return true
   if (!ts.isIdentifier(value)) return false
-  const declaration = ctx.program.checker.getSymbolAtLocation(value)?.valueDeclaration
+  const declaration = (await ctx.program.checker.getSymbolAtLocation(value))?.valueDeclaration
   return declaration !== undefined && ts.isParameter(declaration) && declaration.parent === callback
 }
 
-const setterCall = (ctx: FixContext, callback: ArrowFunction | FunctionExpression, node: Node): node is CallExpression => {
+const setterCall = async (ctx: FixContext, callback: ArrowFunction | FunctionExpression, node: Node): Promise<boolean> => {
   const { ts } = ctx
-  if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isIdentifier(node.expression) || !reactStateBinding(ctx, node.expression)) return false
+  if (!ts.isCallExpression(node) || node.questionDotToken || !ts.isIdentifier(node.expression) || !(await reactStateBinding(ctx, node.expression))) return false
   const arg = only(node.arguments)
-  return arg !== undefined && harmlessSetterArgument(ctx, callback, arg)
+  return arg !== undefined && (await harmlessSetterArgument(ctx, callback, arg))
 }
 
-const promiseSetterEdit = (ctx: FixContext, callback: Node, then: CallExpression, site: FindingSite, active: string): TextEdit | undefined => {
+const promiseSetterEdit = async (ctx: FixContext, callback: Node, then: CallExpression, site: FindingSite, active: string): Promise<TextEdit | undefined> => {
   const { ts } = ctx
-  if (ts.isIdentifier(callback) && atSite(ctx, then, site) && reactStateBinding(ctx, callback)) {
-    const item = freshName(ctx, "value")
+  if (ts.isIdentifier(callback) && atSite(ctx, then, site) && (await reactStateBinding(ctx, callback))) {
+    const item = await freshName(ctx, "value")
     return replaceNode(ctx, callback, `(${item}) => { if (${active}) { ${callback.getText(ctx.sf)}(${item}); } }`)
   }
   if (!isInlineFunction(ts, callback) || !isSynchronousCallback(ts, callback)) return undefined
   if (!ts.isBlock(callback.body)) {
     const expression = unwrapExpr(ts, callback.body)
-    if (!atSite(ctx, expression, site) || !setterCall(ctx, callback, expression)) return undefined
+    if (!atSite(ctx, expression, site) || !(await setterCall(ctx, callback, expression))) return undefined
     return replaceNode(ctx, callback.body, `{ if (${active}) { ${callback.body.getText(ctx.sf)}; } }`)
   }
   const statement = only(
-    callback.body.statements.filter((stmt) => ts.isExpressionStatement(stmt) && atSite(ctx, stmt.expression, site) && setterCall(ctx, callback, stmt.expression))
+    await filterAsync(
+      callback.body.statements,
+      async (stmt) => ts.isExpressionStatement(stmt) && atSite(ctx, stmt.expression, site) && (await setterCall(ctx, callback, stmt.expression))
+    )
   )
   if (statement === undefined) return undefined
   return replaceNode(ctx, statement, `if (${active}) { ${statement.getText(ctx.sf)} }`)
 }
 
-const thenOwner = (ctx: FixContext, node: CallExpression): EffectCallback | undefined => {
+const thenOwner = async (ctx: FixContext, node: CallExpression): Promise<EffectCallback | undefined> => {
   const { ts } = ctx
   if (
     !ts.isPropertyAccessExpression(node.expression) ||
     node.questionDotToken ||
     node.expression.questionDotToken ||
     node.expression.name.text !== "then" ||
-    hasMemberWrite(ctx, "then")
+    (await hasMemberWrite(ctx, "then"))
   )
     return undefined
-  if (!nativePromise(ctx, node.expression.expression)) return undefined
+  if (!(await nativePromise(ctx, node.expression.expression))) return undefined
   let current: Node = node
   while (ts.isPropertyAccessExpression(current.parent) || ts.isCallExpression(current.parent)) current = current.parent
   if (!ts.isExpressionStatement(current.parent)) return undefined
-  return effectCallbackOf(ctx, current.parent.parent)
+  return await effectCallbackOf(ctx, current.parent.parent)
 }
 
 const declareFlag = (ctx: FixContext, body: Block, flag: string): TextEdit | undefined => {
@@ -241,15 +257,15 @@ const declareFlag = (ctx: FixContext, body: Block, flag: string): TextEdit | und
   return insert(position, `${before}let ${flag} = true;${/\s/.test(ctx.sf.text[position] ?? "") ? "" : " "}`)
 }
 
-export const fixAsyncUnmountRace = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const flag = freshName(ctx, "screenproofActive")
+export const fixAsyncUnmountRace = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const flag = await freshName(ctx, "screenproofActive")
   const plans: TextEdit[][] = []
-  for (const call of collectNodes(ctx, ctx.sf, ctx.ts.isCallExpression)) {
+  for (const call of await collectNodes(ctx, ctx.sf, ctx.ts.isCallExpression)) {
     const callback = only(call.arguments)
     if (callback === undefined) continue
-    const effect = thenOwner(ctx, call)
+    const effect = await thenOwner(ctx, call)
     if (!effect || hasOwnReturn(ctx, effect.body)) continue
-    const guard = promiseSetterEdit(ctx, callback, call, site, flag)
+    const guard = await promiseSetterEdit(ctx, callback, call, site, flag)
     if (guard === undefined) continue
     const declaration = declareFlag(ctx, effect.body, flag)
     if (declaration !== undefined) {

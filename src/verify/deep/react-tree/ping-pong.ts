@@ -61,7 +61,7 @@ const checkFeedback = async (origin: RootEnvironment, installed: FeedbackState, 
       return
     }
     const states = key === undefined ? prior : new Map([...prior, [key, trace.length]])
-    for (const step of tick(origin, current)) {
+    for (const step of await tick(origin, current)) {
       if (step.kind !== "done") {
         evidence.incomplete(PING_PONG, subject, rt.component.name, "Effect or state-updater execution threw or suspended.")
         continue
@@ -87,7 +87,7 @@ const checkFeedback = async (origin: RootEnvironment, installed: FeedbackState, 
 }
 
 /** Explore the actual queued updates and effect generations of the composed React tree. */
-export const verifyPingPong = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
+export const verifyPingPong = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "ping-pong", [PING_PONG], async (source, evidence) => {
     for (const tree of source.paths) {
       const origin = source.roots.find((root) => root.rt === tree.root)
@@ -100,7 +100,7 @@ export const verifyPingPong = (files: readonly ReactTreeSourceFile[], opts: Reac
         evidence.incomplete(PING_PONG, origin.rt.component.node, origin.rt.component.name, "Ref attachment and imperative handles are outside this feedback transition model.")
         continue
       }
-      for (const result of runEffects(tree, new Map())) {
+      for (const result of await runEffects(tree, new Map())) {
         if (result.kind === "done") await checkFeedback(origin, result.value, opts, evidence)
         else evidence.incomplete(PING_PONG, origin.rt.component.node, origin.rt.component.name, "Initial feedback effect setup did not complete.")
       }

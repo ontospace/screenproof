@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { bool, concrete, fork, isKind, num, REGEXP, scalar, step, TEXT, unknown, type Model, type HeapObject, type Ref, type State, type Steps, type Value } from "./model"
 import { and, any, compare, constant, inputTerm, not, type Num } from "./numeric"
 import { codeUnits, sequence } from "./obligations"
@@ -66,7 +66,7 @@ export const sliceText = (model: Model, s: State, node: Node, mode: string, inpu
       ...base,
       proposition: `SlicePreservesPairs(${utf16(units)}, ${start}, ${end ?? units.length}, ${substring})`,
       evidence: { model: "UTF-16 code units and ECMAScript slice offsets", input, units, start, end, substring },
-      replay: () => replaySlice(input, start, end, substring),
+      replay: async () => replaySlice(input, start, end, substring),
     })
     return substring ? input.substring(first, last) : input.slice(first, last)
   }
@@ -78,14 +78,14 @@ export const sliceText = (model: Model, s: State, node: Node, mode: string, inpu
         ...base,
         proposition: `SlicePreservesPairs(${utf16(units)}, ${start}, ${end ?? units.length}, ${substring})`,
         evidence: { model: "UTF-16 code units", symbolicInput: input.name, start, end, substring, witnessLengthBound: 320 },
-        replay: () => (s.externals.has(`${input.id}:nonempty`) || s.externals.has(`${input.id}:numeric`) || s.externals.has(`${input.id}:length`) ? undefined : witness),
+        replay: async () => (s.externals.has(`${input.id}:nonempty`) || s.externals.has(`${input.id}:numeric`) || s.externals.has(`${input.id}:length`) ? undefined : witness),
       })
     } else
       model.emit(s, {
         ...base,
         proposition: `AllTextSlicePreservesPairs(${start}, ${end ?? 0}, ${substring}, ${end !== undefined})`,
         evidence: { model: "unit boundary relation for all input lengths", symbolicInput: input.name, start, end, substring },
-        replay: () => undefined,
+        replay: async () => undefined,
       })
     return unknown("The projected slice output still has unresolved contents.")
   }
@@ -166,7 +166,7 @@ const cost = (model: Model, state: State, site: Node, grammar: Grammar, source: 
       ...result,
       scope: "ambiguity of abstract derivations; engine optimizations and elapsed time are outside the model",
     },
-    replay: () => (replayAmbiguity(grammar, result) ? { class: result.class, origin: result.origin, synchronizedTransitions: result.transitionPairs } : undefined),
+    replay: async () => (replayAmbiguity(grammar, result) ? { class: result.class, origin: result.origin, synchronizedTransitions: result.transitionPairs } : undefined),
   })
   return result
 }
@@ -202,7 +202,7 @@ const symbolicCursor = (model: Model, s: State, site: Node, receiver: Ref, objec
     violation: "The reached cursor can change the RegExp result compared with a fresh match.",
     condition: property,
     evidence: { model: "ToLength partition over ordered RegExp endpoints", source, flags, text, endpoints: table, allocation: receiver.id },
-    replay: (w) => {
+    replay: async (w) => {
       if (!replaySafe) return undefined
       const raw = n.eval(w),
         before = finiteOffset(raw)
@@ -260,7 +260,7 @@ export const regexCall = (model: Model, s: State, site: Node, receiver: Value, r
       violation: "This RegExp use observes a non-fresh cursor.",
       proposition: `forall ends: seq<int> :: StableRegExpUse(RegExpState(${flags.includes("g")}, ${flags.includes("y")}, ${finiteOffset(initial)}), ends, ${returnsMatch})`,
       evidence: { model: "RegExpBuiltinExec cursor initialization", allocation: receiver.id, flags, lastIndex: initial, uses: projected.uses },
-      replay: () => undefined,
+      replay: async () => undefined,
     })
   if (s.overapproximation && isKind(arg, "text")) {
     if (stateful)
@@ -317,7 +317,7 @@ export const regexCall = (model: Model, s: State, site: Node, receiver: Value, r
           uses: projected.uses,
           trace: [...state.trace],
         },
-        replay: () => {
+        replay: async () => {
           if (native === undefined || !matched) return undefined
           const freshNative = nativeRegular(source, flags, text, 0).run
           if (!same(fresh, freshNative)) return undefined

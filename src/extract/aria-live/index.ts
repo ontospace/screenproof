@@ -54,7 +54,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
   if (!ts) return { ...emptyAnalysis(), findings: [incomplete(input.project.rootDir, "TypeScript is unavailable.")] }
   const candidates = new Set<string>()
   for (const { path, code } of tsxFiles) {
-    const sf = getCachedAst(ts, input.astCache, path, code)
+    const sf = await getCachedAst(ts, input.astCache, path, code)
     const visit = (n: TsNode): void => {
       // Only skip projects that cannot supply a live host. The client
       // interpreter resolves props, spreads, roles, visibility and children.
@@ -132,7 +132,7 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
       if (tree.server) continue
       const origin = source.roots.find((r) => tree.root === r.rt)
       if (!origin) continue
-      const result = schedules(origin, tree, policy, budget)
+      const result = await schedules(origin, tree, policy, budget)
       for (const why of result.gaps) {
         for (const site of result.sites) if (selected(site)) gap(site, why)
         if (!result.sites.size && why.includes("live-region") && selected(first)) gap(first, why)

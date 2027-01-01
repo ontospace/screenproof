@@ -1,4 +1,5 @@
 // Forward fixed-point reaching definitions, may-aliases, mutation kills, and fail-closed dominance queries.
+import { everyAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsNode } from "../ast-utils"
 import type { CfgEdge, CfgGraph, CfgOp } from "./cfg"
 import type { DataflowProgram } from "./program"
@@ -48,13 +49,13 @@ export interface DominanceQuery<F> {
   readonly sinkBlockId: number
   readonly sinkOpIndex?: number
   readonly initialFact: F
-  readonly transferOp: (fact: F, op: CfgOp, blockId: number, opIndex: number) => F
-  readonly transferEdge?: (fact: F, edge: CfgEdge) => F
+  readonly transferOp: (fact: F, op: CfgOp, blockId: number, opIndex: number) => Promise<F>
+  readonly transferEdge?: (fact: F, edge: CfgEdge) => Promise<F>
   readonly join: (a: F, b: F) => F
   readonly equals: (a: F, b: F) => boolean
-  readonly factHolds: (fact: F) => boolean
+  readonly factHolds: (fact: F) => Promise<boolean>
   readonly isUnmodeledRelevant?: (reason: string) => boolean
-  readonly killedBy?: (fact: F) => string | undefined
+  readonly killedBy?: (fact: F) => Promise<string | undefined>
 }
 
 export interface DominanceResult {
@@ -188,7 +189,7 @@ const statesEqual = (a: DataflowState, b: DataflowState): boolean => {
   return listMapEq(a.defs, b.defs, defKey) && listMapEq(a.killed, b.killed, killKey)
 }
 
-const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: CfgOp, blockId: number, opIndex: number): DataflowState => {
+const transferDataflowOp = async (prog: DataflowProgram, state: DataflowState, op: CfgOp, blockId: number, opIndex: number): Promise<DataflowState> => {
   const { ts } = prog
   switch (op.kind) {
     case "def": {
@@ -211,7 +212,7 @@ const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: Cfg
       let aliases = state.aliases
       if (op.expr && !op.awaited && !op.fromCall) {
         const rhs = unwrapExpr(ts, op.expr)
-        const targetSym = ts.isIdentifier(rhs) ? prog.symbolId(rhs) : undefined
+        const targetSym = ts.isIdentifier(rhs) ? await prog.symbolId(rhs) : undefined
         if (targetSym) aliases = addAliasLink(aliases, op.symbolId, targetSym)
       }
       return { ...state, defs, aliases }
@@ -238,7 +239,7 @@ const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: Cfg
       let aliases = op.isCompound ? next.aliases : removeAliasLinks(next.aliases, op.symbolId)
       if (!op.isCompound && !op.awaited && !op.fromCall) {
         const rhs = unwrapExpr(ts, op.expr)
-        const targetSym = ts.isIdentifier(rhs) ? prog.symbolId(rhs) : undefined
+        const targetSym = ts.isIdentifier(rhs) ? await prog.symbolId(rhs) : undefined
         if (targetSym) aliases = addAliasLink(aliases, op.symbolId, targetSym)
       }
       return { ...next, defs, aliases }
@@ -256,12 +257,12 @@ const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: Cfg
         }
       }
       if (ts.isCallExpression(op.node)) {
-        const calleeDecl = prog.resolveCalleeDecl(op.node)
+        const calleeDecl = await prog.resolveCalleeDecl(op.node)
         if (!calleeDecl || !calleeDecl.body) {
           for (const arg of op.args) {
             const argU = unwrapExpr(ts, ts.isSpreadElement(arg) ? arg.expression : arg)
-            const argSym = prog.symbolId(argU)
-            if (argSym && prog.isMutableCollection(argU)) {
+            const argSym = await prog.symbolId(argU)
+            if (argSym && (await prog.isMutableCollection(argU))) {
               next = recordKill(next, argSym, blockId, opIndex, "passed mutable collection to unknown function", op.node)
             }
           }
@@ -274,7 +275,7 @@ const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: Cfg
       for (const branch of op.branches) {
         let bs = state
         for (let i = 0; i < branch.length; i++) {
-          bs = transferDataflowOp(prog, bs, branch[i]!, blockId, opIndex)
+          bs = await transferDataflowOp(prog, bs, branch[i]!, blockId, opIndex)
         }
         merged = merged ? joinStates(merged, bs) : bs
       }
@@ -292,7 +293,7 @@ const transferDataflowOp = (prog: DataflowProgram, state: DataflowState, op: Cfg
 }
 
 /** Run forward fixed-point reaching-def, alias, mutation-kill, and unmodeled analysis over a CFG. */
-export const runDataflow = (prog: DataflowProgram, graph: CfgGraph): DataflowResult => {
+export const runDataflow = async (prog: DataflowProgram, graph: CfgGraph): Promise<DataflowResult> => {
   const inStates = new Map<number, DataflowState>()
   const outStates = new Map<number, DataflowState>()
   const reachable = new Set<number>()
@@ -312,7 +313,7 @@ export const runDataflow = (prog: DataflowProgram, graph: CfgGraph): DataflowRes
     const inS = inStates.get(bid) ?? emptyDataflowState()
     let cur = inS
     for (let i = 0; i < block.ops.length; i++) {
-      cur = transferDataflowOp(prog, cur, block.ops[i]!, bid, i)
+      cur = await transferDataflowOp(prog, cur, block.ops[i]!, bid, i)
     }
     const prevOut = outStates.get(bid)
     if (!prevOut || !statesEqual(prevOut, cur)) {
@@ -334,22 +335,22 @@ export const runDataflow = (prog: DataflowProgram, graph: CfgGraph): DataflowRes
 }
 
 /** Compute the data-flow state immediately BEFORE `opIndex` within `blockId`. */
-export const stateAtOp = (prog: DataflowProgram, df: DataflowResult, graph: CfgGraph, blockId: number, opIndex: number): DataflowState => {
+export const stateAtOp = async (prog: DataflowProgram, df: DataflowResult, graph: CfgGraph, blockId: number, opIndex: number): Promise<DataflowState> => {
   const block = graph.blocks[blockId]
   let cur = df.inStates.get(blockId) ?? emptyDataflowState()
   if (!block) return cur
   const limit = Math.min(opIndex, block.ops.length)
   for (let i = 0; i < limit; i++) {
-    cur = transferDataflowOp(prog, cur, block.ops[i]!, blockId, i)
+    cur = await transferDataflowOp(prog, cur, block.ops[i]!, blockId, i)
   }
   return cur
 }
 
 /** Check whether ALL reaching definitions of `symbolId` are awaited and satisfy `pred`. */
-export const isAwaitedResultOf = (state: DataflowState, symbolId: string, pred: (def: DefSite) => boolean): boolean => {
+export const isAwaitedResultOf = async (state: DataflowState, symbolId: string, pred: (def: DefSite) => boolean | Promise<boolean>): Promise<boolean> => {
   const defs = state.defs.get(symbolId)
   if (!defs || defs.length === 0) return false
-  return defs.every((d) => d.awaited && pred(d))
+  return await everyAsync(defs, async (d) => d.awaited && (await pred(d)))
 }
 
 /** Check whether neither `symbolId` nor any symbol in `mayAliases(state, symbolId)` has been mutated. */
@@ -372,7 +373,7 @@ const collectUnmodeledFromOp = (op: CfgOp, isRelevant: (r: string) => boolean, o
 }
 
 /** Fail-closed forward fixed-point dominance query across all reachable paths from entry to `sinkBlockId`. */
-export const queryFactDominates = <F>(query: DominanceQuery<F>): DominanceResult => {
+export const queryFactDominates = async <F>(query: DominanceQuery<F>): Promise<DominanceResult> => {
   const { graph, sinkBlockId, sinkOpIndex, initialFact, transferOp, transferEdge, join, equals, factHolds, killedBy } = query
   const isRelevant = query.isUnmodeledRelevant ?? (() => true)
   const inFacts = new Map<number, { value: F }>()
@@ -399,7 +400,7 @@ export const queryFactDominates = <F>(query: DominanceQuery<F>): DominanceResult
     const curUnmod = new Set<string>(inUnmod.get(bid) ?? [])
     for (let i = 0; i < block.ops.length; i++) {
       const op = block.ops[i]!
-      curFact = transferOp(curFact, op, bid, i)
+      curFact = await transferOp(curFact, op, bid, i)
       collectUnmodeledFromOp(op, isRelevant, curUnmod)
     }
     const prevOut = outFacts.get(bid)
@@ -409,7 +410,7 @@ export const queryFactDominates = <F>(query: DominanceQuery<F>): DominanceResult
       outFacts.set(bid, { value: curFact })
       outUnmod.set(bid, curUnmod)
       for (const e of block.succs) {
-        const edgeFact = transferEdge ? transferEdge(curFact, e) : curFact
+        const edgeFact = transferEdge ? await transferEdge(curFact, e) : curFact
         const prevSuccF = inFacts.get(e.to)
         const nextSuccF = !prevSuccF ? edgeFact : join(prevSuccF.value, edgeFact)
         const succU = inUnmod.get(e.to) ?? new Set<string>()
@@ -436,13 +437,13 @@ export const queryFactDominates = <F>(query: DominanceQuery<F>): DominanceResult
   const limit = sinkOpIndex !== undefined ? Math.min(sinkOpIndex, sinkBlock.ops.length) : 0
   for (let i = 0; i < limit; i++) {
     const op = sinkBlock.ops[i]!
-    factAtSink = transferOp(factAtSink, op, sinkBlockId, i)
+    factAtSink = await transferOp(factAtSink, op, sinkBlockId, i)
     collectUnmodeledFromOp(op, isRelevant, unmodAtSink)
   }
   const unmodeledReasons = [...unmodAtSink]
-  const holds = factHolds(factAtSink)
+  const holds = await factHolds(factAtSink)
   if (unmodeledReasons.length > 0) {
-    const kb = !holds && killedBy ? killedBy(factAtSink) : undefined
+    const kb = !holds && killedBy ? await killedBy(factAtSink) : undefined
     return { status: "inconclusive", unmodeledReasons, witnessBlockId: holds ? undefined : sinkBlockId, killedBy: kb }
   }
   if (!holds) {
@@ -450,12 +451,12 @@ export const queryFactDominates = <F>(query: DominanceQuery<F>): DominanceResult
     for (const p of sinkBlock.preds) {
       if (!reachable.has(p)) continue
       const pf = outFacts.get(p)
-      if (pf && !factHolds(pf.value)) {
+      if (pf && !(await factHolds(pf.value))) {
         witnessBlockId = p
         break
       }
     }
-    return { status: "refuted", unmodeledReasons: [], witnessBlockId, killedBy: killedBy?.(factAtSink) }
+    return { status: "refuted", unmodeledReasons: [], witnessBlockId, killedBy: await killedBy?.(factAtSink) }
   }
   return { status: "proved", unmodeledReasons: [] }
 }

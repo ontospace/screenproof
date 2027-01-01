@@ -1,4 +1,6 @@
-import type { FunctionLikeDeclaration, Node, ParameterDeclaration, SourceFile, Statement, Type } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { FunctionLikeDeclaration, Node, ParameterDeclaration, SourceFile, Statement, Type } from "../../../lang/ts"
 import { resolveLocalTsImport } from "../../../verify/ast-utils"
 import { invokeIntrinsic } from "./builtins"
 import { actualArgs, block, statements, unknownEntry } from "./control"
@@ -51,7 +53,7 @@ const canSuspend = (m: Model, body: Node): boolean => {
   return found
 }
 
-const callFunction = (e: Engine, callee: Fn, args: readonly Value[], receiver: Value, s: State, caller: Frame, site: Node): Steps => {
+const callFunction = async (e: Engine, callee: Fn, args: readonly Value[], receiver: Value, s: State, caller: Frame, site: Node): Promise<Steps> => {
   const { model } = e
   const d = callee.node
   if (d.body === undefined || d.asteriskToken !== undefined)
@@ -66,10 +68,10 @@ const callFunction = (e: Engine, callee: Fn, args: readonly Value[], receiver: V
     const promise = model.alloc(s, { kind: "promise", properties: noProperties, pending: true })
     return step(widen(s, "A detached async call can interleave with the current job after suspension."), promise)
   }
-  return actualArgs(e, d.parameters, args, { state: s, value: frame }).flatMap(({ state, value: target }) => {
+  return await flatMapAsync(await actualArgs(e, d.parameters, args, { state: s, value: frame }), async ({ state, value: target }) => {
     const output = model.ts.isBlock(body)
-      ? block(e, body, state, target)
-      : e.eval(body, state, target).map(({ state: after, value: v }) => ({
+      ? await block(e, body, state, target)
+      : (await e.eval(body, state, target)).map(({ state: after, value: v }) => ({
           state: after,
           value: { kind: isKind(v, "exception") ? ("throw" as const) : ("return" as const), value: isKind(v, "exception") ? v.value : v, origin: body },
         }))
@@ -86,13 +88,13 @@ const callFunction = (e: Engine, callee: Fn, args: readonly Value[], receiver: V
 export const engineFor = (model: Model): Engine => {
   const engine: Engine = {
     model,
-    eval: (node, state, frame) => evaluate(engine, node, state, frame),
+    eval: async (node, state, frame) => await evaluate(engine, node, state, frame),
     turn: advanceTurn,
-    awaitValue: (value, state, frame) => awaitProjected(engine, value, state, frame),
-    invoke: (callee, args, receiver, state, frame, site) => {
+    awaitValue: async (value, state, frame) => await awaitProjected(engine, value, state, frame),
+    invoke: async (callee, args, receiver, state, frame, site) => {
       model.tick()
-      if (isKind(callee, "function")) return callFunction(engine, callee, args, receiver, state, frame, site)
-      if (isKind(callee, "intrinsic")) return invokeIntrinsic(engine, callee, args, receiver, state, frame, site)
+      if (isKind(callee, "function")) return await callFunction(engine, callee, args, receiver, state, frame, site)
+      if (isKind(callee, "intrinsic")) return await invokeIntrinsic(engine, callee, args, receiver, state, frame, site)
       if (isKind(callee, "exception")) return step(state, callee)
       if (isKind(callee, "unknown")) {
         if (!frame.pure) for (const arg of args) observeNumber(model, state, site, arg)
@@ -149,7 +151,7 @@ const runtimeImports = (m: Model, source: SourceFile): string[] => {
   const { ts } = m
   return source.statements.flatMap((line) => {
     if (!ts.isImportDeclaration(line) && !ts.isExportDeclaration(line)) return []
-    if (ts.isImportDeclaration(line) && line.importClause?.isTypeOnly) return []
+    if (ts.isImportDeclaration(line) && isTypeOnlyImport(line.importClause)) return []
     if (ts.isExportDeclaration(line) && line.isTypeOnly) return []
     const specifier = line.moduleSpecifier
     return specifier !== undefined && ts.isStringLiteralLike(specifier) ? [specifier.text] : []
@@ -166,7 +168,7 @@ const dependencies = (m: Model, source: SourceFile): readonly SourceFile[] => {
   })
 }
 
-const initialize = (e: Engine, source: SourceFile, state: State, stack: ReadonlySet<SourceFile> = new Set()): Steps<undefined> => {
+const initialize = async (e: Engine, source: SourceFile, state: State, stack: ReadonlySet<SourceFile> = new Set()): Promise<Steps<undefined>> => {
   const { model } = e
   if (state.moduleFailed || state.initialized.has(source)) return step(state, undefined)
   if (stack.has(source)) return step(widen(state, "A cyclic module initialization needs a live-binding evaluation order."), undefined)
@@ -178,11 +180,11 @@ const initialize = (e: Engine, source: SourceFile, state: State, stack: Readonly
     (specifier) => (specifier.startsWith("./") || specifier.startsWith("../")) && !specifier.endsWith(".css") && resolveLocalTsImport(path, specifier, all) === undefined
   )
   let lanes: Steps<undefined> = step(missing === undefined ? state : widen(state, `Local module '${missing}' is unavailable for runtime initialization.`), undefined)
-  for (const dependency of dependencies(model, source)) lanes = lanes.flatMap(({ state: s }) => initialize(e, dependency, s, new Set([...stack, source])))
-  return lanes.flatMap(({ state: s }) =>
+  for (const dependency of dependencies(model, source)) lanes = await flatMapAsync(lanes, async ({ state: s }) => await initialize(e, dependency, s, new Set([...stack, source])))
+  return await flatMapAsync(lanes, async ({ state: s }) =>
     s.moduleFailed
       ? step(s, undefined)
-      : statements(e, source.statements, s, { env, anchor: source, depth: 0 }, source).map(({ state: after, value }) => {
+      : (await statements(e, source.statements, s, { env, anchor: source, depth: 0 }, source)).map(({ state: after, value }) => {
           after.initialized.add(source)
           return { state: value.kind === "throw" ? { ...after, moduleFailed: true } : after, value: undefined }
         })
@@ -194,10 +196,10 @@ interface Entry {
   readonly source: Node
   readonly sites: readonly Candidate[]
 }
-const nodeFromStatement = (m: Model, stmt: Statement, s: State, frame: Frame): Entry[] => {
+const nodeFromStatement = async (m: Model, stmt: Statement, s: State, frame: Frame): Promise<Entry[]> => {
   const { ts } = m
   if (ts.isFunctionDeclaration(stmt) && stmt.body !== undefined) {
-    const fn: Value = stmt.name === undefined ? { kind: "function", node: stmt, env: frame.env, arrow: false } : readIdentifier(m, stmt.name, s, frame)
+    const fn: Value = stmt.name === undefined ? { kind: "function", node: stmt, env: frame.env, arrow: false } : await readIdentifier(m, stmt.name, s, frame)
     return isKind(fn, "function") ? [{ callee: fn, source: stmt, sites: candidates(m, stmt.body) }] : []
   }
   if (ts.isExportAssignment(stmt) && (ts.isArrowFunction(stmt.expression) || ts.isFunctionExpression(stmt.expression))) {
@@ -205,48 +207,48 @@ const nodeFromStatement = (m: Model, stmt: Statement, s: State, frame: Frame): E
     return [{ callee: { kind: "function", node: expression, env: frame.env, arrow: ts.isArrowFunction(expression) }, source: stmt, sites: candidates(m, expression.body) }]
   }
   if (!ts.isVariableStatement(stmt)) return []
-  return stmt.declarationList.declarations.flatMap((declaration) => {
+  return await flatMapAsync(stmt.declarationList.declarations, async (declaration) => {
     if (!ts.isIdentifier(declaration.name)) return []
-    const fn = readIdentifier(m, declaration.name, s, frame)
+    const fn = await readIdentifier(m, declaration.name, s, frame)
     if (!isKind(fn, "function") || fn.node.body === undefined) return []
     return [{ callee: fn, source: declaration, sites: candidates(m, fn.node.body) }]
   })
 }
 
-const valueForType = (m: Model, type: Type, name: string): readonly Value[] => {
+const valueForType = async (m: Model, type: Type, name: string): Promise<readonly Value[]> => {
   const { checker, ts } = m.program
   const flags = ts.TypeFlags
-  if (type.isUnion()) return type.types.flatMap((member) => valueForType(m, member, name))
+  if (type.isUnion()) return await flatMapAsync(type.types, async (member) => await valueForType(m, member, name))
   if (type.isNumberLiteral()) return [num(type.value)]
   if (type.isStringLiteral()) return [type.value]
   if ((type.flags & flags.BigIntLike) !== 0) return [{ kind: "integer", term: inputTerm<bigint>({ id: `i${m.id()}`, name, sort: "integer" }) }]
   if ((type.flags & flags.NumberLike) !== 0) return [num(inputTerm<number>({ id: `f${m.id()}`, name, sort: "number" }))]
   if ((type.flags & flags.StringLike) !== 0) return [{ kind: "text", id: `u${m.id()}`, name }]
-  if ((type.flags & flags.BooleanLiteral) !== 0) return [bool(checker.typeToString(type) === "true")]
+  if ((type.flags & flags.BooleanLiteral) !== 0) return [bool((await checker.typeToString(type)) === "true")]
   if ((type.flags & flags.BooleanLike) !== 0) return [bool(inputTerm<boolean>({ id: `b${m.id()}`, name, sort: "bool" }))]
   if ((type.flags & flags.Null) !== 0) return [null]
   if ((type.flags & (flags.Undefined | flags.Void)) !== 0) return [undefined]
-  if (checker.isArrayType(type) || checker.isTupleType(type)) {
-    const elem = checker.getIndexTypeOfType(type, ts.IndexKind.Number)
+  if ((await checker.isArrayType(type)) || (await checker.isTupleType(type))) {
+    const elem = await checker.getIndexTypeOfType(type, ts.IndexKind.Number)
     if (elem !== undefined && (elem.flags & flags.NumberLike) !== 0) return [{ kind: "number-array", name }]
   }
   return [unknownEntry(name)]
 }
 
-const paramDomain = (m: Model, p: ParameterDeclaration): readonly Value[] => {
+const paramDomain = async (m: Model, p: ParameterDeclaration): Promise<readonly Value[]> => {
   const name = p.name.getText()
   const ts = m.ts
   if (ts.isIdentifier(p.name) && name === "this") return [undefined]
-  const type = m.program.checker.getTypeAtLocation(p.name)
-  const typed = valueForType(m, type, name)
+  const type = await m.program.checker.getTypeAtLocation(p.name)
+  const typed = await valueForType(m, type, name)
   if (p.initializer !== undefined || p.questionToken !== undefined) return [undefined, ...typed]
   return typed
 }
 
-const entryArgs = (m: Model, e: Entry): readonly (readonly Value[])[] => {
+const entryArgs = async (m: Model, e: Entry): Promise<readonly (readonly Value[])[]> => {
   let combinations: (readonly Value[])[] = [[]]
   for (const parameter of e.callee.node.parameters) {
-    const domain = paramDomain(m, parameter)
+    const domain = await paramDomain(m, parameter)
     if (combinations.length * domain.length > 100) throw new Error("The entry argument domains exceed 100 combinations.")
     combinations = combinations.flatMap((prefix) => domain.map((value) => [...prefix, value]))
   }
@@ -258,13 +260,13 @@ const markIncomplete = (model: Model, sites: readonly Candidate[], reason: strin
 }
 const normalizeEntryResult = (s: State, value: Value): Value => (isKind(value, "ref") && s.heap.get(value.id)?.kind === "promise" ? s.heap.get(value.id)?.promise : value)
 
-const exploreEntry = (engine: Engine, entry: Entry, initial: State, caller: Frame): Steps => {
+const exploreEntry = async (engine: Engine, entry: Entry, initial: State, caller: Frame): Promise<Steps> => {
   const { model } = engine
   try {
-    return entryArgs(model, entry).flatMap((args) => {
+    return await flatMapAsync(await entryArgs(model, entry), async (args) => {
       const s = fork(initial)
       s.trace.push(`call ${entry.source.getSourceFile().fileName}:${model.location(entry.source).line}`)
-      return engine.invoke(entry.callee, args, undefined, s, { ...caller, awaited: true }, entry.source).map(({ state, value }) => {
+      return (await engine.invoke(entry.callee, args, undefined, s, { ...caller, awaited: true }, entry.source)).map(({ state, value }) => {
         if (state.opaque !== undefined) markIncomplete(model, entry.sites, state.opaque)
         return { state, value: normalizeEntryResult(state, value) }
       })
@@ -285,7 +287,7 @@ const reachableCandidateFiles = (m: Model, source: SourceFile, entries: Readonly
   return found
 }
 
-export const exploreSources = (model: Model): void => {
+export const exploreSources = async (model: Model): Promise<void> => {
   const engine = engineFor(model)
   const catalog = new Map([...model.rootFiles].map(([source]) => [source, candidates(model, source)]))
   for (const [source, local] of catalog) {
@@ -295,10 +297,10 @@ export const exploreSources = (model: Model): void => {
     const caller: Frame = { env, anchor: source, depth: 0 }
     model.resetSteps()
     try {
-      for (const { state } of initialize(engine, source, newState())) {
+      for (const { state } of await initialize(engine, source, newState())) {
         if (state.opaque !== undefined) markIncomplete(model, local, state.opaque)
         if (state.moduleFailed) continue
-        const entries = source.statements.flatMap((stmt) => nodeFromStatement(model, stmt, state, caller))
+        const entries = await flatMapAsync(source.statements, async (stmt) => await nodeFromStatement(model, stmt, state, caller))
         const results: State[] = []
         const reportRepeat = (sites: readonly Candidate[], reason: string): void =>
           markIncomplete(
@@ -308,18 +310,18 @@ export const exploreSources = (model: Model): void => {
           )
         for (const entry of entries) {
           model.resetSteps()
-          const outputs = exploreEntry(engine, entry, state, caller)
+          const outputs = await exploreEntry(engine, entry, state, caller)
           results.push(...outputs.map((result) => result.state))
           for (const result of outputs) {
             if (isKind(result.value, "function") && result.value.node.body !== undefined) {
               const closure: Entry = { callee: result.value, source: result.value.node, sites: candidates(model, result.value.node.body) }
-              const first = exploreEntry(engine, closure, result.state, caller)
+              const first = await exploreEntry(engine, closure, result.state, caller)
               if (model.enabled.has(REGEXP) && closure.sites.some((site) => site.rule === REGEXP))
-                exploreReentry(
+                await exploreReentry(
                   engine,
                   {
                     environments: [closure.callee.env],
-                    call: (before) => exploreEntry(engine, closure, before, caller).map((outcome) => outcome.state),
+                    call: async (before) => (await exploreEntry(engine, closure, before, caller)).map((outcome) => outcome.state),
                     incomplete: (reason) => reportRepeat(closure.sites, reason),
                   },
                   caller,
@@ -329,11 +331,11 @@ export const exploreSources = (model: Model): void => {
           }
         }
         if (model.enabled.has(REGEXP) && projected.some((site) => site.rule === REGEXP))
-          exploreReentry(
+          await exploreReentry(
             engine,
             {
               environments: entries.map((entry) => entry.callee.env),
-              call: (before) => entries.flatMap((entry) => exploreEntry(engine, entry, before, caller).map((outcome) => outcome.state)),
+              call: async (before) => await flatMapAsync(entries, async (entry) => (await exploreEntry(engine, entry, before, caller)).map((outcome) => outcome.state)),
               incomplete: (reason) => reportRepeat(projected, reason),
             },
             caller,

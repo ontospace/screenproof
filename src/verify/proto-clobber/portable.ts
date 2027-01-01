@@ -1,4 +1,5 @@
 // P23 Prototype pollution guard dominance and DOM clobbering analyzer with deterministic fast path and zero hot-loop AST text clones.
+import { mapAsync } from "../../lang/ts/async"
 import type { EngineReceipt, ProofLevel } from "../../receipt"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "../ast-utils"
 import type { VcCache } from "../cache"
@@ -29,7 +30,6 @@ import {
   collectAllExcludedKeysFromCond,
   collectHasOwnPairs,
   collectSmtGuardClausesFromCond,
-  extractReplaceGuardClause,
   extractStringSetValues,
   isNumericExpr,
   isNumericTypeNode,
@@ -70,11 +70,12 @@ import {
   type BlockSave,
   type WalkEnv,
 } from "./local-scope"
+import { extractReplaceGuardClause } from "./replace-guards"
 
 export interface ProtoClobberSourceInput {
   readonly path: string
   readonly code: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../lang/ts").SourceFile
 }
 
 export interface ProtoClobberOptions {
@@ -128,7 +129,7 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
     map.set(key, cur)
   }
 
-  const parsedSources = sources.map((src) => ({ src, sf: src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code) }))
+  const parsedSources = await mapAsync(sources, async (src) => ({ src, sf: src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code)) }))
   const exportsByBase = new Map<string, ExportedProtoMeta>()
   for (const { src, sf } of parsedSources) {
     const base = src.path.replaceAll("\\", "/").replace(/\.(?:tsx|ts|mts|cts|jsx|js|mjs|cjs)$/, "")
@@ -140,13 +141,13 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
     const meta = collectModuleMeta(ts, sf, src.path, exportsByBase)
     const { safeContainerTypes, zodSafeProps, assignmentsByFn } = meta
 
-    const isSafeMemberExpr = (expr: import("typescript").Expression, env: WalkEnv): boolean => isSafeContainerExprFull(ts, sf, expr, env, meta)
+    const isSafeMemberExpr = (expr: import("../../lang/ts").Expression, env: WalkEnv): boolean => isSafeContainerExprFull(ts, sf, expr, env, meta)
     const isNumMember =
       (env: WalkEnv) =>
-      (e: import("typescript").Expression): boolean =>
+      (e: import("../../lang/ts").Expression): boolean =>
         isNumericMemberExpr(ts, e, env, meta)
 
-    const isKeySafeExpr = (keyExpr: import("typescript").Expression, env: WalkEnv): boolean => {
+    const isKeySafeExpr = (keyExpr: import("../../lang/ts").Expression, env: WalkEnv): boolean => {
       const inner = unwrapExpr(ts, keyExpr)
       const isNum = isNumMember(env)
       return (
@@ -157,17 +158,18 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
         isZodSafePropExpr(ts, keyExpr, zodSafeProps)
       )
     }
-    const inlineKey = (t: import("typescript").TypeNode | undefined): string | undefined =>
+    const inlineKey = (t: import("../../lang/ts").TypeNode | undefined): string | undefined =>
       registerInlineTypeLiteral(ts, sf, t, safeContainerTypes, meta.typeSafeProps, meta.typeNumericProps, meta.typeSafeElemProps)
 
     const walk = (
-      node: import("typescript").Node,
+      node: import("../../lang/ts").Node,
       env: WalkEnv,
-      enclosingScope: import("typescript").Node,
-      fnScope: import("typescript").Node,
+      enclosingScope: import("../../lang/ts").Node,
+      fnScope: import("../../lang/ts").Node,
       smtClauses: Map<string, string[]>
     ): void => {
-      const recurse = (child: import("typescript").Node, nextScope = enclosingScope, nextFn = fnScope, nextSmt = smtClauses): void => walk(child, env, nextScope, nextFn, nextSmt)
+      const recurse = (child: import("../../lang/ts").Node, nextScope = enclosingScope, nextFn = fnScope, nextSmt = smtClauses): void =>
+        walk(child, env, nextScope, nextFn, nextSmt)
 
       if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)) {
         const fnEnv = cloneFnWalkEnv(env)
@@ -225,13 +227,13 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
         ].filter((k): k is string => k !== undefined && !env.numericIds.has(k))
         const loopDecl = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined
         const shadowed = loopDecl !== undefined && ts.isIdentifier(loopDecl.name) && isDomGlobalName(loopDecl.name.text) && !env.shadowedGlobals.has(loopDecl.name.text)
-        if (shadowed) env.shadowedGlobals.add((loopDecl!.name as import("typescript").Identifier).text)
+        if (shadowed) env.shadowedGlobals.add((loopDecl!.name as import("../../lang/ts").Identifier).text)
         for (const k of addedNums) env.numericIds.add(k)
         for (const k of safeKeys) addExcluded(env.excludedByKey, k, DANGEROUS_KEY_SET)
         recurse(node.statement)
         for (const k of safeKeys) env.excludedByKey.delete(k)
         for (const k of addedNums) env.numericIds.delete(k)
-        if (shadowed) env.shadowedGlobals.delete((loopDecl!.name as import("typescript").Identifier).text)
+        if (shadowed) env.shadowedGlobals.delete((loopDecl!.name as import("../../lang/ts").Identifier).text)
         return
       }
 

@@ -5,11 +5,15 @@ import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-ali
 import { hasSlotPayload } from "./slot-layout"
 import type { IrExpr, IrType } from "./types"
 
-type Expression = import("typescript").Expression
+type Expression = import("../../lang/ts").Expression
 
 /** Lower the receiver as it is evaluated along the path to the mutation.
  * A required access to a nullable reference still has a Dafny Some obligation. */
-export const referenceReceiver = (source: Expression, ts: TsModule, ctx: ExprLowerCtx): { readonly name: string; readonly base: IrExpr; readonly type: IrType } | undefined => {
+export const referenceReceiver = async (
+  source: Expression,
+  ts: TsModule,
+  ctx: ExprLowerCtx
+): Promise<{ readonly name: string; readonly base: IrExpr; readonly type: IrType } | undefined> => {
   let root = source
   while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isParenthesizedExpression(root) || ts.isNonNullExpression(root)) {
     if ((ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) && root.questionDotToken) return undefined
@@ -17,7 +21,7 @@ export const referenceReceiver = (source: Expression, ts: TsModule, ctx: ExprLow
   }
   if (!ts.isIdentifier(root)) return undefined
   const name = ctx.localNameMap?.get(root.text) ?? root.text
-  const value = lowerTsExpr(source, ctx)
+  const value = await lowerTsExpr(source, ctx)
   const type = resolveTypeAlias(inferExprType(value, ctx), ctx.typeDecls)
   return type.kind === "option"
     ? { name, base: { kind: "field", target: value, field: "value", unwrapOption: true }, type: resolveTypeAlias(type.inner, ctx.typeDecls) }

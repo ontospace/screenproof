@@ -1,4 +1,4 @@
-import type { Expression, FunctionLikeDeclaration, Node } from "typescript"
+import type { Expression, FunctionLikeDeclaration, Node } from "../../lang/ts"
 import type { EffectBindings } from "./bindings"
 import { expressionProp } from "./bindings"
 import { safeDafnyIdent } from "../compose-helpers"
@@ -28,65 +28,65 @@ const BASIC_SCHEMA = new Set([
   "Schema.Literals",
 ])
 
-const schemaFields = (
+const schemaFields = async (
   bindings: EffectBindings,
   expression: Expression,
   prefix: readonly string[],
   seen = new Set<Expression>(),
   normalizeTop = true
-): readonly KeyField[] | undefined => {
+): Promise<readonly KeyField[] | undefined> => {
   const { ts } = bindings.program
-  const value = bindings.constValue(expression)
+  const value = await bindings.constValue(expression)
   if (seen.has(value)) return undefined
   seen.add(value)
-  const p = bindings.path(ts.isCallExpression(value) ? value.expression : value)
+  const p = await bindings.path(ts.isCallExpression(value) ? value.expression : value)
   if (p !== undefined && BASIC_SCHEMA.has(p)) return [{ path: prefix, encoding: "scalar" }]
   if (!ts.isCallExpression(value)) return undefined
   const arg = value.arguments[0]
-  if (p === "Schema.Struct" && arg !== undefined) return recordFields(bindings, arg, prefix, seen, normalizeTop)
+  if (p === "Schema.Struct" && arg !== undefined) return await recordFields(bindings, arg, prefix, seen, normalizeTop)
   if ((p === "Schema.optional" || p === "Schema.optionalKey") && arg !== undefined) {
-    const inner = bindings.constValue(arg)
-    if (ts.isCallExpression(inner) && bindings.path(inner.expression) === "Schema.NullOr" && inner.arguments[0] !== undefined) {
-      const nested = schemaFields(bindings, inner.arguments[0], prefix, new Set(seen), normalizeTop)
+    const inner = await bindings.constValue(arg)
+    if (ts.isCallExpression(inner) && (await bindings.path(inner.expression)) === "Schema.NullOr" && inner.arguments[0] !== undefined) {
+      const nested = await schemaFields(bindings, inner.arguments[0], prefix, new Set(seen), normalizeTop)
       return nested !== undefined && nested.length === 1
         ? [{ path: prefix, encoding: p === "Schema.optional" && (!normalizeTop || prefix.length > 1) ? "nullish" : "scalar" }]
         : undefined
     }
-    const nested = schemaFields(bindings, arg, prefix, new Set(seen), normalizeTop)
+    const nested = await schemaFields(bindings, arg, prefix, new Set(seen), normalizeTop)
     return nested?.length === 1 && nested[0]?.encoding === "scalar" ? nested : undefined
   }
   if (p === "Schema.NullOr" && arg !== undefined) {
-    const nested = schemaFields(bindings, arg, prefix, new Set(seen), normalizeTop)
+    const nested = await schemaFields(bindings, arg, prefix, new Set(seen), normalizeTop)
     return nested !== undefined && nested.length === 1 && nested[0]?.encoding === "scalar" ? nested : undefined
   }
   return undefined
 }
 
-const recordFields = (
+const recordFields = async (
   b: EffectBindings,
   expression: Expression,
   prefix: readonly string[],
   seen: ReadonlySet<Expression>,
   normalizeTop: boolean
-): readonly KeyField[] | undefined => {
-  const props = b.props(expression)
+): Promise<readonly KeyField[] | undefined> => {
+  const props = await b.props(expression)
   if (props === undefined) return undefined
   const fields: KeyField[] = []
   for (const name of [...props.keys()].sort()) {
     const value = expressionProp(b, props, name)
     if (value === undefined) return undefined
-    const inner = schemaFields(b, value, [...prefix, name], new Set(seen), normalizeTop)
+    const inner = await schemaFields(b, value, [...prefix, name], new Set(seen), normalizeTop)
     if (inner === undefined) return undefined
     fields.push(...inner)
   }
   return fields
 }
 
-export const extractQueryKey = (bindings: EffectBindings, def: EffectUiDefinition, normalizeTop = true): QueryKeyModel | undefined => {
+export const extractQueryKey = async (bindings: EffectBindings, def: EffectUiDefinition, normalizeTop = true): Promise<QueryKeyModel | undefined> => {
   if (def.options === undefined) return undefined
   const args = uiOption(bindings, def, "args")
   if (args === undefined) return { fields: [] }
-  const fields = recordFields(bindings, args, [], new Set(), normalizeTop) ?? schemaFields(bindings, args, [], new Set(), normalizeTop)
+  const fields = (await recordFields(bindings, args, [], new Set(), normalizeTop)) ?? (await schemaFields(bindings, args, [], new Set(), normalizeTop))
   return fields !== undefined && fields.length <= 32 ? { fields } : undefined
 }
 
@@ -100,12 +100,12 @@ const terminalValue = (bindings: EffectBindings, fn: FunctionLikeDeclaration): E
   return last.expression
 }
 
-const propertyPath = (bindings: EffectBindings, expression: Expression, parameter: Node): readonly string[] | undefined => {
+const propertyPath = async (bindings: EffectBindings, expression: Expression, parameter: Node): Promise<readonly string[] | undefined> => {
   const { ts } = bindings.program
-  const node = bindings.constValue(expression)
+  const node = await bindings.constValue(expression)
   if (ts.isIdentifier(node)) {
-    if (bindings.identity(node) === bindings.identity(parameter)) return []
-    const decl = bindings.program.symbolOf(node)?.declarations?.[0]
+    if ((await bindings.identity(node)) === (await bindings.identity(parameter))) return []
+    const decl = (await bindings.program.symbolOf(node))?.declarations?.[0]
     if (
       decl !== undefined &&
       ts.isBindingElement(decl) &&
@@ -114,18 +114,18 @@ const propertyPath = (bindings: EffectBindings, expression: Expression, paramete
       ts.isParameter(decl.parent.parent) &&
       decl.parent.parent.name === parameter
     ) {
-      const n = decl.propertyName ?? decl.name
+      const n = decl.propertyName ?? decl.name!
       return ts.isIdentifier(n) || ts.isStringLiteral(n) ? [n.text] : undefined
     }
     return undefined
   }
   if (ts.isPropertyAccessExpression(node) && node.questionDotToken === undefined) {
-    const base = propertyPath(bindings, node.expression, parameter)
+    const base = await propertyPath(bindings, node.expression, parameter)
     return base !== undefined ? [...base, node.name.text] : undefined
   }
   if (ts.isElementAccessExpression(node) && node.questionDotToken === undefined) {
-    const base = propertyPath(bindings, node.expression, parameter)
-    const key = bindings.key(node.argumentExpression)
+    const base = await propertyPath(bindings, node.expression, parameter)
+    const key = await bindings.key(node.argumentExpression)
     return base !== undefined && key !== undefined ? [...base, key] : undefined
   }
   return undefined
@@ -133,15 +133,15 @@ const propertyPath = (bindings: EffectBindings, expression: Expression, paramete
 
 // Query.items evaluates the real key callback on each item. For a pure projection,
 // the key is a stable function of that same snapshot, including repeated occurrences.
-export const extractPageKey = (bindings: EffectBindings, def: EffectUiDefinition): PageKeyModel | undefined => {
+export const extractPageKey = async (bindings: EffectBindings, def: EffectUiDefinition): Promise<PageKeyModel | undefined> => {
   const keyOption = def.options?.get("key")
   const { ts } = bindings.program
-  const fn = keyOption === undefined ? undefined : ts.isMethodDeclaration(keyOption) ? keyOption : bindings.functionOf(keyOption as Expression)
+  const fn = keyOption === undefined ? undefined : ts.isMethodDeclaration(keyOption) ? keyOption : await bindings.functionOf(keyOption as Expression)
   const param = fn?.parameters[0]?.name
   if (fn === undefined || param === undefined || fn.parameters.length !== 1) return undefined
   const result = terminalValue(bindings, fn)
   if (result === undefined) return undefined
-  const path = propertyPath(bindings, result, param)
+  const path = await propertyPath(bindings, result, param)
   return path !== undefined ? { identityPath: path } : undefined
 }
 

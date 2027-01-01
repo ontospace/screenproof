@@ -1,6 +1,7 @@
 // Bounded structured CFG interpreter for database workflows. Models supply
 // expression and branch transfer functions; this core preserves normal,
 // return and throw completions through catch, finally and continuations.
+import { flatMapAsync, mapAsync } from "../../lang/ts/async"
 import type { TsExpression, TsModule, TsNode } from "../../verify/ast-utils"
 
 export type FlowCompletion<V> = { readonly kind: "normal" } | { readonly kind: "return" | "throw"; readonly value: V } | { readonly kind: "unsupported"; readonly reason: string }
@@ -15,8 +16,8 @@ export interface FlowEvaluation<V, S> {
   readonly value: V
 }
 
-type Statement = import("typescript").Statement
-type BindingName = import("typescript").BindingName
+type Statement = import("../../lang/ts").Statement
+type BindingName = import("../../lang/ts").BindingName
 type FlowStmt =
   | { readonly kind: "eval"; readonly expr: TsExpression }
   | { readonly kind: "bind"; readonly name: BindingName; readonly init?: TsExpression }
@@ -32,9 +33,9 @@ type FlowStmt =
 
 export interface WorkflowModel<V, S> {
   readonly empty: V
-  readonly eval: (expr: TsExpression, state: FlowState<V, S>, awaited: boolean) => readonly FlowEvaluation<V, S>[]
+  readonly eval: (expr: TsExpression, state: FlowState<V, S>, awaited: boolean) => Promise<readonly FlowEvaluation<V, S>[]>
   readonly branch: (state: FlowState<V, S>, value: V, truthy: boolean) => FlowState<V, S> | undefined
-  readonly bind: (state: FlowState<V, S>, name: BindingName, value: V) => FlowState<V, S>
+  readonly bind: (state: FlowState<V, S>, name: BindingName, value: V) => Promise<FlowState<V, S>>
 }
 
 const lowerStatement = (ts: TsModule, stmt: Statement): readonly FlowStmt[] => {
@@ -76,53 +77,55 @@ const lowerStatement = (ts: TsModule, stmt: Statement): readonly FlowStmt[] => {
 
 const PATH_LIMIT = 64
 
-export const runWorkflow = <V, S>(ts: TsModule, model: WorkflowModel<V, S>, body: TsNode, initial: S): readonly FlowState<V, S>[] => {
+export const runWorkflow = async <V, S>(ts: TsModule, model: WorkflowModel<V, S>, body: TsNode, initial: S): Promise<readonly FlowState<V, S>[]> => {
   const entry: FlowState<V, S> = { store: initial, completion: { kind: "normal" } }
-  const evaluate = (state: FlowState<V, S>, expr: TsExpression | undefined): readonly FlowEvaluation<V, S>[] =>
-    expr !== undefined ? model.eval(expr, state, false) : [{ state, value: model.empty }]
+  const evaluate = async (state: FlowState<V, S>, expr: TsExpression | undefined): Promise<readonly FlowEvaluation<V, S>[]> =>
+    expr !== undefined ? await model.eval(expr, state, false) : [{ state, value: model.empty }]
   const normal = (state: FlowState<V, S>): FlowState<V, S> => ({ ...state, completion: { kind: "normal" } })
-  const sequence = (stmts: readonly FlowStmt[], start: readonly FlowState<V, S>[]): readonly FlowState<V, S>[] => {
+  const sequence = async (stmts: readonly FlowStmt[], start: readonly FlowState<V, S>[]): Promise<readonly FlowState<V, S>[]> => {
     let paths = start
     for (const stmt of stmts) {
-      paths = paths.flatMap((sp) => step(stmt, sp))
+      paths = await flatMapAsync(paths, async (sp) => await step(stmt, sp))
       if (paths.length > PATH_LIMIT) return [{ ...entry, completion: { kind: "unsupported", reason: "workflow path limit exceeded" } }]
     }
     return paths
   }
-  const step = (stmt: FlowStmt, state: FlowState<V, S>): readonly FlowState<V, S>[] => {
+  const step = async (stmt: FlowStmt, state: FlowState<V, S>): Promise<readonly FlowState<V, S>[]> => {
     if (state.completion.kind !== "normal") return [state]
     switch (stmt.kind) {
       case "eval":
-        return evaluate(state, stmt.expr).map((out) => out.state)
+        return (await evaluate(state, stmt.expr)).map((out) => out.state)
       case "bind":
-        return evaluate(state, stmt.init).map(({ state: next, value }) => (next.completion.kind === "normal" ? model.bind(next, stmt.name, value) : next))
+        return await mapAsync(await evaluate(state, stmt.init), async ({ state: next, value }) =>
+          next.completion.kind === "normal" ? await model.bind(next, stmt.name, value) : next
+        )
       case "return":
       case "throw":
-        return evaluate(state, stmt.expr).map(({ state: next, value }) => (next.completion.kind !== "normal" ? next : { ...next, completion: { kind: stmt.kind, value } }))
+        return (await evaluate(state, stmt.expr)).map(({ state: next, value }) => (next.completion.kind !== "normal" ? next : { ...next, completion: { kind: stmt.kind, value } }))
       case "branch":
-        return evaluate(state, stmt.cond).flatMap(({ state: next, value }) => {
+        return await flatMapAsync(await evaluate(state, stmt.cond), async ({ state: next, value }) => {
           if (next.completion.kind !== "normal") return [next]
           const yes = model.branch(next, value, true)
           const no = model.branch(next, value, false)
-          return [...(yes !== undefined ? sequence(stmt.yes, [yes]) : []), ...(no !== undefined ? sequence(stmt.no, [no]) : [])]
+          return [...(yes !== undefined ? await sequence(stmt.yes, [yes]) : []), ...(no !== undefined ? await sequence(stmt.no, [no]) : [])]
         })
       case "try": {
-        const afterTry = sequence(stmt.body, [state]).flatMap((next) => {
+        const afterTry = await flatMapAsync(await sequence(stmt.body, [state]), async (next) => {
           const catching = stmt.catching
           if (catching === undefined || next.completion.kind !== "throw") return [next]
-          const caught = catching.name === undefined ? normal(next) : model.bind(normal(next), catching.name, next.completion.value)
-          return sequence(catching.body, [caught])
+          const caught = catching.name === undefined ? normal(next) : await model.bind(normal(next), catching.name, next.completion.value)
+          return await sequence(catching.body, [caught])
         })
-        return afterTry.flatMap((next) =>
+        return await flatMapAsync(afterTry, async (next) =>
           next.completion.kind === "unsupported"
             ? [next]
-            : sequence(stmt.cleanup, [normal(next)]).map((after) => (after.completion.kind === "normal" ? { ...after, completion: next.completion } : after))
+            : (await sequence(stmt.cleanup, [normal(next)])).map((after) => (after.completion.kind === "normal" ? { ...after, completion: next.completion } : after))
         )
       }
       case "unsupported":
         return [{ ...state, completion: { kind: "unsupported", reason: stmt.reason } }]
     }
   }
-  if (ts.isBlock(body)) return sequence(lowerStatement(ts, body), [entry])
-  return ts.isExpression(body) ? step({ kind: "return", expr: body }, entry) : [{ ...entry, completion: { kind: "unsupported", reason: "workflow body is unavailable" } }]
+  if (ts.isBlock(body)) return await sequence(lowerStatement(ts, body), [entry])
+  return ts.isExpression(body) ? await step({ kind: "return", expr: body }, entry) : [{ ...entry, completion: { kind: "unsupported", reason: "workflow body is unavailable" } }]
 }

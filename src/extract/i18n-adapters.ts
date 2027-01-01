@@ -1,4 +1,4 @@
-import type * as ts from "typescript"
+import type * as ts from "../lang/ts"
 import type { I18nKeyTerm } from "../check/i18n/types"
 import { attributeOfModule, packageBinding } from "./i18n-binding"
 import {
@@ -45,7 +45,7 @@ const STRING_METHODS = new Set([
 ])
 const INHERITED_NAMES = new Set(["__proto__", "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"])
 
-export const prop = (ctx: Context, state: State, value: Value, name: string): Value => {
+export const prop = async (ctx: Context, state: State, value: Value, name: string): Promise<Value> => {
   if (hasKind(value, "selector")) {
     const selected = state.selectors.get(value.id)
     if (!selected || (value.version !== 0 && value.version !== selected.version)) return opaque("i18next selector accesses a revoked proxy")
@@ -53,7 +53,7 @@ export const prop = (ctx: Context, state: State, value: Value, name: string): Va
     state.selectors.set(value.id, { version, segments: [...selected.segments, name] })
     return { kind: "selector", id: value.id, version }
   }
-  if (hasKind(value, "module")) return attributeOfModule(ctx, state, value.symbol, name)
+  if (hasKind(value, "module")) return await attributeOfModule(ctx, state, value.symbol, name)
   if (hasKind(value, "ref")) {
     const data = state.heap.get(value.id)
     if (!data) return opaque("object identity escaped the tracked heap")
@@ -109,7 +109,8 @@ const strings = (state: State, input: Value): string[] | undefined => {
   return list?.every((item): item is string => typeof item === "string") ? list : undefined
 }
 
-const strOption = (ctx: Context, state: State, options: Value, name: string): Value => (options === undefined ? undefined : concrete(state, prop(ctx, state, options, name)))
+const strOption = async (ctx: Context, state: State, options: Value, name: string): Promise<Value> =>
+  options === undefined ? undefined : concrete(state, await prop(ctx, state, options, name))
 
 const makeTranslator = (
   ctx: Context,
@@ -142,25 +143,25 @@ const makeTranslator = (
   }
 }
 
-const translationOptions = (ctx: Context, state: State, translator: Translator, options: Value) => {
+const translationOptions = async (ctx: Context, state: State, translator: Translator, options: Value) => {
   const instance = translator.instance ?? 0
   const config = state.configurations.get(instance)
   if (hasKind(config, "opaque")) return undefined
-  const configuredNamespace = strOption(ctx, state, config, "defaultNS")
-  const namespaces = strings(state, strOption(ctx, state, options, "ns")) ?? (options === undefined ? [] : undefined)
-  const fallbackNamespaces = strings(state, strOption(ctx, state, config, "fallbackNS") === false ? undefined : strOption(ctx, state, config, "fallbackNS"))
-  const defaultNamespaces = strings(state, configuredNamespace === false ? undefined : (configuredNamespace ?? strOption(ctx, state, config, "ns")))
-  const localeValue = strOption(ctx, state, options, "lngs") ?? strOption(ctx, state, options, "lng")
+  const configuredNamespace = await strOption(ctx, state, config, "defaultNS")
+  const namespaces = strings(state, await strOption(ctx, state, options, "ns")) ?? (options === undefined ? [] : undefined)
+  const fallbackNamespaces = strings(state, (await strOption(ctx, state, config, "fallbackNS")) === false ? undefined : await strOption(ctx, state, config, "fallbackNS"))
+  const defaultNamespaces = strings(state, configuredNamespace === false ? undefined : (configuredNamespace ?? (await strOption(ctx, state, config, "ns"))))
+  const localeValue = (await strOption(ctx, state, options, "lngs")) ?? (await strOption(ctx, state, options, "lng"))
   const locales = strings(state, localeValue)
-  const rawPrefix = strOption(ctx, state, options, "keyPrefix")
-  const nsSeparator = strOption(ctx, state, options, "nsSeparator") ?? strOption(ctx, state, config, "nsSeparator") ?? ":"
-  const explicitKeySeparator = strOption(ctx, state, options, "keySeparator") ?? strOption(ctx, state, config, "keySeparator")
-  const explicitNsSeparator = strOption(ctx, state, options, "nsSeparator") ?? strOption(ctx, state, config, "nsSeparator")
+  const rawPrefix = await strOption(ctx, state, options, "keyPrefix")
+  const nsSeparator = (await strOption(ctx, state, options, "nsSeparator")) ?? (await strOption(ctx, state, config, "nsSeparator")) ?? ":"
+  const explicitKeySeparator = (await strOption(ctx, state, options, "keySeparator")) ?? (await strOption(ctx, state, config, "keySeparator"))
+  const explicitNsSeparator = (await strOption(ctx, state, options, "nsSeparator")) ?? (await strOption(ctx, state, config, "nsSeparator"))
   const keySeparator = explicitKeySeparator ?? "."
-  const configuredNs = strings(state, strOption(ctx, state, config, "ns")) ?? []
-  const context = strOption(ctx, state, options, "context")
-  const contextSeparator = strOption(ctx, state, config, "contextSeparator") ?? "_"
-  const returnObjects = strOption(ctx, state, options, "returnObjects") ?? strOption(ctx, state, config, "returnObjects")
+  const configuredNs = strings(state, await strOption(ctx, state, config, "ns")) ?? []
+  const context = await strOption(ctx, state, options, "context")
+  const contextSeparator = (await strOption(ctx, state, config, "contextSeparator")) ?? "_"
+  const returnObjects = (await strOption(ctx, state, options, "returnObjects")) ?? (await strOption(ctx, state, config, "returnObjects"))
   if (
     !namespaces ||
     !fallbackNamespaces ||
@@ -194,7 +195,7 @@ const translationOptions = (ctx: Context, state: State, translator: Translator, 
   }
 }
 
-const i18nextKeyTerms = (parts: readonly StringPart[], options: NonNullable<ReturnType<typeof translationOptions>>): readonly (readonly StringPart[])[] => {
+const i18nextKeyTerms = (parts: readonly StringPart[], options: NonNullable<Awaited<ReturnType<typeof translationOptions>>>): readonly (readonly StringPart[])[] => {
   const { nsSeparator, keySeparator, context, namespaces, fallbackNamespaces, prefix } = options
   const separator = keySeparator || "."
   const qualified = prefix ? [`${prefix}${separator}`, ...parts] : parts
@@ -230,17 +231,17 @@ const i18nextKeyTerms = (parts: readonly StringPart[], options: NonNullable<Retu
 
 const translationCallOptions = (args: readonly Value[]): Value => (typeof args[1] === "string" ? args[2] : args[1] === null ? undefined : args[1])
 
-export const selectorKey = (ctx: Context, state: State, translator: Translator, value: Value, args: readonly Value[]): Value => {
+export const selectorKey = async (ctx: Context, state: State, translator: Translator, value: Value, args: readonly Value[]): Promise<Value> => {
   if (!hasKind(value, "selector")) return opaque("selector did not return a translation resource path")
   const selected = state.selectors.get(value.id)
   if (!selected || (value.version !== 0 && selected.version !== value.version)) return opaque("selector returned a revoked translation resource path")
   const config = state.configurations.get(translator.instance ?? 0)
   const options = translationCallOptions(args)
-  const explicit = strings(state, strOption(ctx, state, options, "ns")) ?? []
+  const explicit = strings(state, await strOption(ctx, state, options, "ns")) ?? []
   const scope = explicit.length ? explicit : (translator.selectorNamespaces ?? translator.namespaces)
-  const strict = strOption(ctx, state, options, "enableSelector") === "strict" || strOption(ctx, state, config, "enableSelector") === "strict"
-  const keySeparator = strOption(ctx, state, options, "keySeparator") || strOption(ctx, state, config, "keySeparator") || "."
-  const nsSeparator = strOption(ctx, state, options, "nsSeparator") ?? strOption(ctx, state, config, "nsSeparator") ?? ":"
+  const strict = (await strOption(ctx, state, options, "enableSelector")) === "strict" || (await strOption(ctx, state, config, "enableSelector")) === "strict"
+  const keySeparator = (await strOption(ctx, state, options, "keySeparator")) || (await strOption(ctx, state, config, "keySeparator")) || "."
+  const nsSeparator = (await strOption(ctx, state, options, "nsSeparator")) ?? (await strOption(ctx, state, config, "nsSeparator")) ?? ":"
   if (typeof keySeparator !== "string" || (typeof nsSeparator !== "string" && nsSeparator !== false)) return opaque("selector separators are unresolved")
   const [first, ...tail] = selected.segments
   if (first && tail.length && nsSeparator && (strict ? scope : scope.slice(1)).includes(first)) return first + nsSeparator + tail.join(keySeparator)
@@ -258,7 +259,7 @@ export const nextIntlHas = (state: State, translator: Translator, key: Value): V
   return { kind: "condition", formula: { kind: "catalog", guard: { term, ...(locale !== undefined ? { locale } : {}) } } }
 }
 
-const recordTranslation = (ctx: Context, state: State, node: ts.Node, translator: Translator, args: readonly Value[], callee: string): void => {
+const recordTranslation = async (ctx: Context, state: State, node: ts.Node, translator: Translator, args: readonly Value[], callee: string): Promise<void> => {
   if (!ctx.execution.activeFiles.has(node.getSourceFile())) return
   const site = { ...position(ctx, node), callee }
   if (translator.reason) {
@@ -266,10 +267,10 @@ const recordTranslation = (ctx: Context, state: State, node: ts.Node, translator
     return
   }
   if (translator.api === "i18next" && (args[0] === null || args[0] === undefined)) return
-  const raw = translator.api === "react-intl" ? prop(ctx, state, args[0], "id") : args[0]
+  const raw = translator.api === "react-intl" ? await prop(ctx, state, args[0], "id") : args[0]
   const keys = translator.api === "i18next" ? (listOf(state, raw) ?? [raw]) : [raw]
   const passedOptions = translationCallOptions(args)
-  const options = translator.api === "i18next" ? translationOptions(ctx, state, translator, passedOptions) : undefined
+  const options = translator.api === "i18next" ? await translationOptions(ctx, state, translator, passedOptions) : undefined
   if (translator.api === "i18next" && !options) {
     markOpen(ctx, node, "Cannot resolve the i18next locale, namespace, prefix, key separators or object-return options.", callee)
     return
@@ -305,10 +306,10 @@ const recordTranslation = (ctx: Context, state: State, node: ts.Node, translator
     else symbolic.push(lowerKeyTerm(state, term))
   }
   const locales = options?.locales ?? translator.locales
-  const countValue = strOption(ctx, state, passedOptions, "count")
-  const ordinal = strOption(ctx, state, passedOptions, "ordinal")
+  const countValue = await strOption(ctx, state, passedOptions, "count")
+  const ordinal = await strOption(ctx, state, passedOptions, "ordinal")
   const config = state.configurations.get(translator.instance ?? 0)
-  const returnEmptyString = strOption(ctx, state, passedOptions, "returnEmptyString") ?? strOption(ctx, state, config, "returnEmptyString")
+  const returnEmptyString = (await strOption(ctx, state, passedOptions, "returnEmptyString")) ?? (await strOption(ctx, state, config, "returnEmptyString"))
   const pluralOptions =
     translator.api === "i18next"
       ? {
@@ -333,18 +334,25 @@ const recordTranslation = (ctx: Context, state: State, node: ts.Node, translator
   if (!earlier || (earlier.provisional && !use.provisional)) ctx.execution.uses.set(identity, use)
 }
 
-export const callTranslation = (ctx: Context, state: State, node: ts.Node, value: Translator, args: readonly Value[], callee: string): Value => {
-  recordTranslation(ctx, state, node, value, args, callee)
+export const callTranslation = async (ctx: Context, state: State, node: ts.Node, value: Translator, args: readonly Value[], callee: string): Promise<Value> => {
+  await recordTranslation(ctx, state, node, value, args, callee)
   return opaque("translation text depends on the runtime locale")
 }
 
 const makeI18nextInstance = (id: number): Adapter => ({ kind: "adapter", packageName: "i18next", name: "instance", instance: id })
 
-export const callI18nAdapter = (ctx: Context, state: State, node: ts.Node, adapter: Adapter, args: readonly Value[], callee: string): Value | { readonly kind: "unhandled" } => {
+export const callI18nAdapter = async (
+  ctx: Context,
+  state: State,
+  node: ts.Node,
+  adapter: Adapter,
+  args: readonly Value[],
+  callee: string
+): Promise<Value | { readonly kind: "unhandled" }> => {
   const { packageName, name, instance } = adapter
-  if (packageName === "ambient" && name === "t") return callTranslation(ctx, state, node, makeTranslator(ctx, state, "ambient"), args, callee)
+  if (packageName === "ambient" && name === "t") return await callTranslation(ctx, state, node, makeTranslator(ctx, state, "ambient"), args, callee)
   if (packageName === "i18next") {
-    if (name === "t") return callTranslation(ctx, state, node, makeTranslator(ctx, state, "i18next", undefined, undefined, undefined, true, instance), args, callee)
+    if (name === "t") return await callTranslation(ctx, state, node, makeTranslator(ctx, state, "i18next", undefined, undefined, undefined, true, instance), args, callee)
     if (name === "getFixedT") return makeTranslator(ctx, state, "i18next", args[1], args[2], args[0], true, instance)
     if (name === "createInstance" || name === "cloneInstance") {
       const id = ctx.execution.nextId++
@@ -360,16 +368,16 @@ export const callI18nAdapter = (ctx: Context, state: State, node: ts.Node, adapt
   }
   if (packageName === "react-i18next" && name === "useTranslation") {
     const translationOptionsValue = args[1]
-    const fixed = prop(ctx, state, translationOptionsValue, "i18n")
+    const fixed = await prop(ctx, state, translationOptionsValue, "i18n")
     const instanceId = hasKind(fixed, "adapter") && fixed.packageName === "i18next" ? (fixed.instance ?? 0) : 0
     const automatic = makeTranslator(
       ctx,
       state,
       "i18next",
       args[0],
-      prop(ctx, state, translationOptionsValue, "keyPrefix"),
-      prop(ctx, state, translationOptionsValue, "lng"),
-      prop(ctx, state, translationOptionsValue, "nsMode") === "fallback",
+      await prop(ctx, state, translationOptionsValue, "keyPrefix"),
+      await prop(ctx, state, translationOptionsValue, "lng"),
+      (await prop(ctx, state, translationOptionsValue, "nsMode")) === "fallback",
       instanceId
     )
     const t = { ...automatic, selectorNamespaces: strings(state, args[0]) }
@@ -384,7 +392,7 @@ export const callI18nAdapter = (ctx: Context, state: State, node: ts.Node, adapt
   if ((packageName === "next-intl" || packageName === "next-intl/server") && (name === "useTranslations" || name === "getTranslations")) {
     const input = args[0]
     const options = hasKind(input, "ref") ? input : undefined
-    const translator = makeTranslator(ctx, state, "next-intl", options ? prop(ctx, state, options, "namespace") : input, undefined, prop(ctx, state, options, "locale"))
+    const translator = makeTranslator(ctx, state, "next-intl", options ? await prop(ctx, state, options, "namespace") : input, undefined, await prop(ctx, state, options, "locale"))
     return name === "getTranslations" ? { kind: "promise", value: translator } : translator
   }
   if (packageName === "react-intl") {

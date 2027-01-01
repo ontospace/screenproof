@@ -51,15 +51,15 @@ export interface EmitReceiptMeta extends AgentFormatMeta {
 }
 
 /** Emit receipt to stdout honoring `--format`, `--json`, `--agent`, `--quiet`, and `--verbose`. */
-export const emitReceipt = (cli: ParsedCli, receipt: VerificationReceipt, exitCode: number, meta: EmitReceiptMeta = {}): void => {
+export const emitReceipt = async (cli: ParsedCli, receipt: VerificationReceipt, exitCode: number, meta: EmitReceiptMeta = {}): Promise<void> => {
   writeReceiptFile(cli.receipt, receipt)
   if (cli.agent) {
-    process.stdout.write(formatAgentReceipt(receipt, exitCode, meta))
+    process.stdout.write(await formatAgentReceipt(receipt, exitCode, meta))
     return
   }
   const format: OutputFormat = cli.json ? "json" : (cli.format ?? "pretty")
   process.stdout.write(
-    formatReceiptOutput(receipt, {
+    await formatReceiptOutput(receipt, {
       format,
       quiet: cli.quiet,
       verbose: cli.verbose,

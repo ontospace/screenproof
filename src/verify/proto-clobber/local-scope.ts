@@ -6,11 +6,11 @@ import { DANGEROUS_KEY_SET, isNumericTypeNode, isSafeArrayOrMapType } from "./gu
 export { unwrapExpr }
 
 export const getInterfaceNumericProps = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  members: import("typescript").NodeArray<import("typescript").TypeElement>
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  members: import("../../lang/ts").NodeArray<import("../../lang/ts").TypeElement>
 ): Set<string> => {
-  const nums = members.filter((m): m is import("typescript").PropertySignature => ts.isPropertySignature(m) && isNumericTypeNode(ts, m.type))
+  const nums = members.filter((m): m is import("../../lang/ts").PropertySignature => ts.isPropertySignature(m) && isNumericTypeNode(ts, m.type))
   return new Set(nums.map((m) => (ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))))
 }
 
@@ -46,7 +46,7 @@ export interface GuardHelperInfo {
   readonly safeReturnFields: readonly string[]
 }
 
-export const extractRegexExecCaptureSafeProto = (ts: typeof import("typescript"), rawInit: import("typescript").Expression): number[] => {
+export const extractRegexExecCaptureSafeProto = (ts: typeof import("../../lang/ts"), rawInit: import("../../lang/ts").Expression): number[] => {
   const init = unwrapExpr(ts, rawInit)
   if (!ts.isCallExpression(init) || !ts.isPropertyAccessExpression(init.expression) || init.expression.name.text !== "exec") return []
   const re = unwrapExpr(ts, init.expression.expression)
@@ -201,25 +201,25 @@ export const clearLocalIdState = (env: WalkEnv, id: string): void => {
   env.constSafeKeys.delete(id)
 }
 
-export const isLiteralDangerousKey = (ts: typeof import("typescript"), e: import("typescript").Expression): boolean => {
+export const isLiteralDangerousKey = (ts: typeof import("../../lang/ts"), e: import("../../lang/ts").Expression): boolean => {
   const inner = unwrapExpr(ts, e)
   return (
     (inner.kind === ts.SyntaxKind.StringLiteral || inner.kind === ts.SyntaxKind.NoSubstitutionTemplateLiteral) &&
-    DANGEROUS_KEY_SET.has((inner as import("typescript").StringLiteral).text)
+    DANGEROUS_KEY_SET.has((inner as import("../../lang/ts").StringLiteral).text)
   )
 }
 
 export const getInterfaceSafeProps = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  members: import("typescript").NodeArray<import("typescript").TypeElement>,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  members: import("../../lang/ts").NodeArray<import("../../lang/ts").TypeElement>,
   safeAliases?: ReadonlySet<string>
 ): Set<string> => {
-  const safe = members.filter((m): m is import("typescript").PropertySignature => ts.isPropertySignature(m) && isSafeArrayOrMapType(ts, m.type, safeAliases))
+  const safe = members.filter((m): m is import("../../lang/ts").PropertySignature => ts.isPropertySignature(m) && isSafeArrayOrMapType(ts, m.type, safeAliases))
   return new Set(safe.map((m) => (ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf))))
 }
 
-export const getForLoopNumericVar = (ts: typeof import("typescript"), stmt: import("typescript").ForStatement): string | undefined => {
+export const getForLoopNumericVar = (ts: typeof import("../../lang/ts"), stmt: import("../../lang/ts").ForStatement): string | undefined => {
   if (stmt.initializer === undefined || !ts.isVariableDeclarationList(stmt.initializer) || stmt.incrementor === undefined) return undefined
   const decl = stmt.initializer.declarations[0]
   if (decl === undefined || !ts.isIdentifier(decl.name)) return undefined
@@ -230,7 +230,7 @@ export const getForLoopNumericVar = (ts: typeof import("typescript"), stmt: impo
   return undefined
 }
 
-export const getLocalRecordLoopKeys = (ts: typeof import("typescript"), stmt: import("typescript").ForOfStatement, localLiteralRecords: ReadonlySet<string>): string[] => {
+export const getLocalRecordLoopKeys = (ts: typeof import("../../lang/ts"), stmt: import("../../lang/ts").ForOfStatement, localLiteralRecords: ReadonlySet<string>): string[] => {
   if (!ts.isCallExpression(stmt.expression) || !ts.isPropertyAccessExpression(stmt.expression.expression) || !ts.isVariableDeclarationList(stmt.initializer)) return []
   const recv = stmt.expression.expression.expression
   const method = stmt.expression.expression.name.text
@@ -252,9 +252,9 @@ export const getLocalRecordLoopKeys = (ts: typeof import("typescript"), stmt: im
     ts.isArrayBindingPattern(decl.name) &&
     decl.name.elements[0] &&
     ts.isBindingElement(decl.name.elements[0]) &&
-    ts.isIdentifier(decl.name.elements[0].name)
+    ts.isIdentifier(decl.name.elements[0].name!)
   )
-    return [decl.name.elements[0].name.text]
+    return [decl.name.elements[0].name!.text]
   return []
 }
 
@@ -278,12 +278,12 @@ export const addExcluded = (map: Map<string, Set<string>>, key: string, items: R
   map.set(key, cur)
 }
 
-export const isAssignmentOp = (ts: typeof import("typescript"), kind: import("typescript").SyntaxKind): boolean =>
+export const isAssignmentOp = (ts: typeof import("../../lang/ts"), kind: import("../../lang/ts").SyntaxKind): boolean =>
   kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment
 
-export const isLocalPlainInit = (ts: typeof import("typescript"), e: import("typescript").Expression): boolean => ts.isObjectLiteralExpression(unwrapExpr(ts, e))
+export const isLocalPlainInit = (ts: typeof import("../../lang/ts"), e: import("../../lang/ts").Expression): boolean => ts.isObjectLiteralExpression(unwrapExpr(ts, e))
 
-export const isLocalMapGet = (ts: typeof import("typescript"), e: import("typescript").Expression, localMaps: ReadonlySet<string>): boolean => {
+export const isLocalMapGet = (ts: typeof import("../../lang/ts"), e: import("../../lang/ts").Expression, localMaps: ReadonlySet<string>): boolean => {
   const i = unwrapExpr(ts, e)
   return (
     ts.isCallExpression(i) &&
@@ -296,13 +296,13 @@ export const isLocalMapGet = (ts: typeof import("typescript"), e: import("typesc
 
 const MAP_SAFE_METHODS = new Set(["get", "has", "delete", "clear", "keys", "values", "entries", "forEach", "size"])
 
-const nonFreshMapIdsCache = new WeakMap<import("typescript").Node, Set<string>>()
+const nonFreshMapIdsCache = new WeakMap<import("../../lang/ts").Node, Set<string>>()
 
-export const isFreshObjectMapInScope = (ts: typeof import("typescript"), scope: import("typescript").Node, mapName: string): boolean => {
+export const isFreshObjectMapInScope = (ts: typeof import("../../lang/ts"), scope: import("../../lang/ts").Node, mapName: string): boolean => {
   let bad = nonFreshMapIdsCache.get(scope)
   if (bad === undefined) {
     bad = new Set<string>()
-    const scan = (n: import("typescript").Node): void => {
+    const scan = (n: import("../../lang/ts").Node): void => {
       if (ts.isIdentifier(n) && !bad!.has(n.text) && n.parent !== undefined && !(ts.isVariableDeclaration(n.parent) && n.parent.name === n)) {
         const p = n.parent
         let safe = false
@@ -325,7 +325,7 @@ export const isFreshObjectMapInScope = (ts: typeof import("typescript"), scope: 
   return !bad.has(mapName)
 }
 
-export const isEmptyNewMap = (ts: typeof import("typescript"), e: import("typescript").Expression): boolean => {
+export const isEmptyNewMap = (ts: typeof import("../../lang/ts"), e: import("../../lang/ts").Expression): boolean => {
   const i = unwrapExpr(ts, e)
   return ts.isNewExpression(i) && ts.isIdentifier(i.expression) && i.expression.text === "Map" && (i.arguments?.length ?? 0) === 0
 }
@@ -345,9 +345,9 @@ export const restoreMap = <V>(target: Map<string, V>, saved: ReadonlyMap<string,
 }
 
 export const forEachAssignedIdInRange = (
-  assignmentsByFn: ReadonlyMap<import("typescript").Node, readonly { readonly pos: number; readonly name: string }[]>,
-  fnScope: import("typescript").Node,
-  target: import("typescript").Node,
+  assignmentsByFn: ReadonlyMap<import("../../lang/ts").Node, readonly { readonly pos: number; readonly name: string }[]>,
+  fnScope: import("../../lang/ts").Node,
+  target: import("../../lang/ts").Node,
   cb: (id: string) => void
 ): void => {
   const list = assignmentsByFn.get(fnScope)
@@ -365,8 +365,8 @@ export const forEachAssignedIdInRange = (
 }
 
 export const recordFnAssignment = (
-  assignmentsByFn: Map<import("typescript").Node, { readonly pos: number; readonly name: string }[]>,
-  fnScope: import("typescript").Node,
+  assignmentsByFn: Map<import("../../lang/ts").Node, { readonly pos: number; readonly name: string }[]>,
+  fnScope: import("../../lang/ts").Node,
   pos: number,
   name: string
 ): void => {
@@ -378,10 +378,10 @@ export const recordFnAssignment = (
   list.push({ pos, name })
 }
 
-export const getCallCalleeTail = (ts: typeof import("typescript"), expr: import("typescript").Expression): string =>
+export const getCallCalleeTail = (ts: typeof import("../../lang/ts"), expr: import("../../lang/ts").Expression): string =>
   ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text : ""
 
-export const isNodeInSensitiveSink = (ts: typeof import("typescript"), node: import("typescript").Node, sinks: ReadonlySet<string>): boolean => {
+export const isNodeInSensitiveSink = (ts: typeof import("../../lang/ts"), node: import("../../lang/ts").Node, sinks: ReadonlySet<string>): boolean => {
   const p = node.parent
   if (p === undefined) return false
   if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && p.right === node) {
@@ -395,17 +395,17 @@ export const isNodeInSensitiveSink = (ts: typeof import("typescript"), node: imp
 
 /** Propagate numeric, safe-container, and inline-object prop types for identifier or destructured object parameters. */
 export const applyParamTypes = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  p: import("typescript").ParameterDeclaration,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  p: import("../../lang/ts").ParameterDeclaration,
   fnEnv: WalkEnv,
   safeContainerTypes: ReadonlySet<string>,
-  registerInline: (t: import("typescript").TypeNode | undefined) => string | undefined,
-  isNumericArr: (t: import("typescript").TypeNode | undefined) => boolean,
-  isSafeKeyT: (t: import("typescript").TypeNode | undefined) => boolean,
-  isSymT: (t: import("typescript").TypeNode | undefined) => boolean,
-  isRefArr: (t: import("typescript").TypeNode | undefined) => boolean,
-  isSafeKeyArr: (t: import("typescript").TypeNode | undefined) => boolean,
+  registerInline: (t: import("../../lang/ts").TypeNode | undefined) => string | undefined,
+  isNumericArr: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isSafeKeyT: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isSymT: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isRefArr: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isSafeKeyArr: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
   isDomGlobal: (name: string) => boolean
 ): void => {
   if (!ts.isIdentifier(p.name)) {
@@ -440,24 +440,24 @@ export const applyParamTypes = (
 
 /** Propagate numeric, safe-container, and inline-object prop types for destructured object parameters. */
 export const applyDestructuredParamTypes = (
-  ts: typeof import("typescript"),
-  sf: import("typescript").SourceFile,
-  p: import("typescript").ParameterDeclaration,
+  ts: typeof import("../../lang/ts"),
+  sf: import("../../lang/ts").SourceFile,
+  p: import("../../lang/ts").ParameterDeclaration,
   fnEnv: WalkEnv,
   safeContainerTypes: ReadonlySet<string>,
-  registerInline: (t: import("typescript").TypeNode | undefined) => string | undefined,
-  isNumericArr: (t: import("typescript").TypeNode | undefined) => boolean,
-  isSafeKeyT: (t: import("typescript").TypeNode | undefined) => boolean,
-  isSymT: (t: import("typescript").TypeNode | undefined) => boolean
+  registerInline: (t: import("../../lang/ts").TypeNode | undefined) => string | undefined,
+  isNumericArr: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isSafeKeyT: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isSymT: (t: import("../../lang/ts").TypeNode | undefined) => boolean
 ): void => {
   if (!ts.isObjectBindingPattern(p.name) || p.type === undefined || !ts.isTypeLiteralNode(p.type)) return
-  const propTypes = new Map<string, import("typescript").TypeNode>()
+  const propTypes = new Map<string, import("../../lang/ts").TypeNode>()
   for (const m of p.type.members) {
     if (ts.isPropertySignature(m) && m.type !== undefined) propTypes.set(ts.isIdentifier(m.name) ? m.name.text : m.name.getText(sf), m.type)
   }
   for (const el of p.name.elements) {
-    if (!ts.isIdentifier(el.name)) continue
-    const bname = el.name.text
+    if (!ts.isIdentifier(el.name!)) continue
+    const bname = el.name!.text
     const pname = el.propertyName !== undefined && ts.isIdentifier(el.propertyName) ? el.propertyName.text : bname
     const pt = propTypes.get(pname)
     if (pt === undefined) continue

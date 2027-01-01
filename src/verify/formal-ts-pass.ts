@@ -1,4 +1,5 @@
 // Orchestrates JSDoc consumer contracts, native //@ ts-dafny verification, and zero-annotation auto-proofs.
+import { mapAsync } from "../lang/ts/async"
 import { existsSync, readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import type { ProjectSnapshot } from "../kernel/types"
@@ -18,7 +19,7 @@ export interface FormalTsPassInput {
   readonly project: ProjectSnapshot
   readonly codeFiles: readonly { readonly path: string; readonly code: string }[]
   readonly astCache: SharedAstCache
-  readonly getAst: (path: string, code: string) => TsSourceFile
+  readonly getAst: (path: string, code: string) => Promise<TsSourceFile>
   readonly onlyFiles?: ReadonlySet<string>
   readonly enabledRuleIds?: ReadonlySet<string>
   readonly skipSmt?: boolean
@@ -42,17 +43,14 @@ export const runFormalTsContractAndAutoPasses = async (input: FormalTsPassInput)
   const nativeContractsEnabled = enabledRuleIds === undefined || [...enabledRuleIds].some((id) => id.startsWith("ts/contract-") || id === "ts/trust-boundary")
 
   if (jsdocEnabled && codeFiles.some((f) => hasJsdocContractCue(f.code))) {
-    const jsdocReport = await verifyJsdocContracts(
-      codeFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-      {
-        rootDir: project.rootDir,
-        astCache,
-        skipSmt: input.skipSmt === true,
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.cache !== undefined ? { cache: input.cache } : {}),
-        ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      }
-    )
+    const jsdocReport = await verifyJsdocContracts(await mapAsync(codeFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), {
+      rootDir: project.rootDir,
+      astCache,
+      skipSmt: input.skipSmt === true,
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      ...(input.cache !== undefined ? { cache: input.cache } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    })
     for (const jf of jsdocReport.findings) {
       if (!shouldIncludeFile(stripLoc(jf.location), onlyFiles)) continue
       findings.push({

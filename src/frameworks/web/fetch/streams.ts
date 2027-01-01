@@ -1,6 +1,6 @@
 import { errorObject, runtimeThrow } from "./errors"
 import { statusJsonPrefix } from "./status"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { BrowserPromise, JavaScriptThrow, RecordValue, type Value } from "../nav/values"
 import { BODY, LOCK, STATUS, term, seq, type Member } from "./model"
@@ -33,40 +33,40 @@ export class Streams {
   readonly sources = new Map<number, StreamValue>()
   constructor(readonly host: FetchHost) {}
 
-  makeClosed(chunks: readonly Value[], sourceId?: number): StreamValue {
+  async makeClosed(chunks: readonly Value[], sourceId?: number): Promise<StreamValue> {
     const stream = new StreamValue(this.host.id(), undefined, 0, new StreamController(false), true)
     this.sources.set(stream.id, stream)
-    for (const value of chunks) this.enqueue(stream, value, undefined, sourceId)
+    for (const value of chunks) await this.enqueue(stream, value, undefined, sourceId)
     this.close(stream)
     return stream
   }
 
-  makeBody(body: Value, site: Node): StreamValue | null {
+  async makeBody(body: Value, site: Node): Promise<StreamValue | null> {
     if (body == null) return null
     if (body instanceof StreamValue) return body
-    if (body instanceof ByteValue) return this.makeClosed([new ByteValue(body.bytes.slice())])
-    if (body instanceof BlobValue) return this.makeClosed([new ByteValue(body.bytes)])
-    if (typeof body === "string") return this.makeClosed([new ByteValue(new globalThis.TextEncoder().encode(body))])
+    if (body instanceof ByteValue) return await this.makeClosed([new ByteValue(body.bytes.slice())])
+    if (body instanceof BlobValue) return await this.makeClosed([new ByteValue(body.bytes)])
+    if (typeof body === "string") return await this.makeClosed([new ByteValue(new globalThis.TextEncoder().encode(body))])
     throw new Boundary("This BodyInit conversion is outside the supported Fetch projection.", site)
   }
 
-  create(source: Value, strategy: Value, site: Node): StreamValue {
+  async create(source: Value, strategy: Value, site: Node): Promise<StreamValue> {
     const { host } = this
-    const type = host.field(source, "type", site)
+    const type = await host.field(source, "type", site)
     if (type !== undefined && type !== "bytes") throw new Boundary("The ReadableStream source type could not be projected.", site)
     const byteStream = type === "bytes"
-    const highWaterMark = host.field(strategy, "highWaterMark", site) ?? (byteStream ? 0 : 1)
-    if (typeof highWaterMark !== "number" || !Number.isFinite(highWaterMark) || highWaterMark < 0 || host.field(strategy, "size", site) !== undefined)
+    const highWaterMark = (await host.field(strategy, "highWaterMark", site)) ?? (byteStream ? 0 : 1)
+    if (typeof highWaterMark !== "number" || !Number.isFinite(highWaterMark) || highWaterMark < 0 || (await host.field(strategy, "size", site)) !== undefined)
       throw new Boundary("The stream queuing strategy is outside the supported size and range.", site)
     const stream = new StreamValue(host.id(), source, highWaterMark, new StreamController(byteStream), false)
     this.sources.set(stream.id, stream)
-    const start = host.field(source, "start", site)
+    const start = await host.field(source, "start", site)
     stream.starting = true
-    const startup = host.schedule.fulfilled(start === undefined ? undefined : host.vm.invoke(start, [stream.controller], site, source))
-    host.schedule.wait(startup, "readable stream start", () => {
+    const startup = host.schedule.fulfilled(start === undefined ? undefined : await host.vm.invoke(start, [stream.controller], site, source))
+    host.schedule.wait(startup, "readable stream start", async () => {
       stream.starting = false
       if (startup.state === "rejected") this.fail(stream, startup.value)
-      else this.pump(stream, site)
+      else await this.pump(stream, site)
     })
     return stream
   }
@@ -76,31 +76,33 @@ export class Streams {
     if (receiver instanceof BodyValue) return this.bodyMember(receiver, key)
     if (receiver instanceof StreamValue) {
       if (key === "locked") return { value: receiver.reader !== undefined }
-      if (key === "getReader") return { value: m(receiver, key, ([options], node) => this.acquire(receiver, options, node)) }
-      if (key === "cancel") return { value: m(receiver, key, ([reason], node) => this.cancel(receiver, null, reason, node)) }
+      if (key === "getReader") return { value: m(receiver, key, async ([options], node) => await this.acquire(receiver, options, node)) }
+      if (key === "cancel") return { value: m(receiver, key, async ([reason], node) => await this.cancel(receiver, null, reason, node)) }
       if (key === "values")
-        return { value: m(receiver, key, ([options], node) => this.iterator(receiver, this.host.vm.truth(this.host.field(options, "preventCancel", node), node), node)) }
+        return {
+          value: m(receiver, key, async ([options], node) => await this.iterator(receiver, this.host.vm.truth(await this.host.field(options, "preventCancel", node), node), node)),
+        }
     }
     if (receiver instanceof StreamIterator) {
-      if (key === "next") return { value: m(receiver, key, (_args, node) => this.iteratorNext(receiver, node)) }
-      if (key === "return") return { value: m(receiver, key, ([value], node) => this.iteratorReturn(receiver, value, node)) }
+      if (key === "next") return { value: m(receiver, key, async (_args, node) => await this.iteratorNext(receiver, node)) }
+      if (key === "return") return { value: m(receiver, key, async ([value], node) => await this.iteratorReturn(receiver, value, node)) }
     }
     if (receiver instanceof ReaderValue) {
       if (key === "closed") return { value: receiver.closedResult }
       if (key === "read")
         return {
-          value: m(receiver, key, (_args, node) => {
+          value: m(receiver, key, async (_args, node) => {
             if (receiver.mode === "byob") throw new Boundary("BYOB read buffer filling is outside this projection.", node)
-            return this.next(receiver.stream, receiver, node)
+            return await this.next(receiver.stream, receiver, node)
           }),
         }
-      if (key === "cancel") return { value: m(receiver, key, ([reason], node) => this.cancel(receiver.stream, receiver, reason, node)) }
-      if (key === "releaseLock") return { value: m(receiver, key, () => this.release(receiver)) }
+      if (key === "cancel") return { value: m(receiver, key, async ([reason], node) => await this.cancel(receiver.stream, receiver, reason, node)) }
+      if (key === "releaseLock") return { value: m(receiver, key, async () => this.release(receiver)) }
     }
     if (receiver instanceof StreamController) {
-      if (key === "enqueue") return { value: m(receiver, key, ([chunk], node) => this.enqueue(receiver.stream, chunk, node)) }
-      if (key === "close") return { value: m(receiver, key, () => this.close(receiver.stream)) }
-      if (key === "error") return { value: m(receiver, key, ([reason]) => this.fail(receiver.stream, reason)) }
+      if (key === "enqueue") return { value: m(receiver, key, async ([chunk], node) => await this.enqueue(receiver.stream, chunk, node)) }
+      if (key === "close") return { value: m(receiver, key, async () => this.close(receiver.stream)) }
+      if (key === "error") return { value: m(receiver, key, async ([reason]) => this.fail(receiver.stream, reason)) }
       if (key === "desiredSize") return { value: receiver.stream.failed ? null : receiver.stream.closed ? 0 : receiver.stream.highWaterMark - receiver.stream.chunks.length }
     }
     return undefined
@@ -137,13 +139,13 @@ export class Streams {
       case "arrayBuffer":
       case "bytes":
       case "clone":
-        return { value: host.method(body, key, (_args, node) => this.bodyUse(body, key, node)) }
+        return { value: host.method(body, key, async (_args, node) => await this.bodyUse(body, key, node)) }
       default:
         return undefined
     }
   }
 
-  private bodyUse(body: BodyValue, method: BodyMethod, site: Node): Value {
+  private async bodyUse(body: BodyValue, method: BodyMethod, site: Node): Promise<Value> {
     const stream = body.stream
     const locked = stream?.reader !== undefined
     const owner = stream?.reader instanceof ReaderValue ? stream.reader.id : locked ? -1 : 0
@@ -169,9 +171,9 @@ export class Streams {
         if (!stream.closing || stream.failed) throw new Boundary("Cloning a live producer requires modeling tee and backpressure.", site)
         stream.reader = "internal"
         stream.actions.push({ op: "InternalLock", stream: stream.id })
-        body.stream = this.makeClosed(stream.chunks)
+        body.stream = await this.makeClosed(stream.chunks)
       }
-      return this.host.network.clone(body, stream === null ? null : this.makeClosed(stream.chunks), site)
+      return await this.host.network.clone(body, stream === null ? null : await this.makeClosed(stream.chunks), site)
     }
     if (body.role === "Response") this.reportStatus(body, method, site)
     const { schedule } = this.host
@@ -192,24 +194,24 @@ export class Streams {
     stream.touched = true
     stream.reader = "internal"
     const pieces: Uint8Array[] = []
-    const finish = (job: () => void): void => {
+    const finish = (job: () => Promise<unknown>): void => {
       schedule.task("fetch", 0, "complete Fetch body consumption", job)
     }
-    const consume = (): void => {
-      const next = this.next(stream, null, site)
-      schedule.wait(next, "consume body stream", () => {
-        if (next.state === "rejected") finish(() => schedule.settle(result, next.value, true))
-        else if (next.value instanceof RecordValue && next.value.fields.get("done") === true) finish(() => convert(collectBytes(pieces)))
+    const consume = async (): Promise<void> => {
+      const next = await this.next(stream, null, site)
+      schedule.wait(next, "consume body stream", async () => {
+        if (next.state === "rejected") finish(async () => schedule.settle(result, next.value, true))
+        else if (next.value instanceof RecordValue && next.value.fields.get("done") === true) finish(async () => convert(collectBytes(pieces)))
         else {
           const chunk = next.value instanceof RecordValue ? next.value.fields.get("value") : undefined
           if (chunk instanceof ByteValue) {
             pieces.push(chunk.bytes.slice())
-            consume()
-          } else finish(() => schedule.settle(result, errorObject("TypeError"), true))
+            await consume()
+          } else finish(async () => schedule.settle(result, errorObject("TypeError"), true))
         }
       })
     }
-    consume()
+    await consume()
     return result
   }
 
@@ -275,9 +277,9 @@ export class Streams {
     }
   }
 
-  private acquire(stream: StreamValue, options: Value, site: Node): ReaderValue {
+  private async acquire(stream: StreamValue, options: Value, site: Node): Promise<ReaderValue> {
     if (stream.reader !== undefined) throw typeError()
-    const mode = this.host.field(options, "mode", site)
+    const mode = await this.host.field(options, "mode", site)
     if (mode !== undefined && mode !== "byob") throw typeError()
     if (mode === "byob" && !stream.controller.byteStream) throw typeError()
     const reader = new ReaderValue(stream, this.host.id(), site, mode ?? "default")
@@ -298,7 +300,7 @@ export class Streams {
     return undefined
   }
 
-  private next(stream: StreamValue, reader: ReaderValue | null, site: Node): BrowserPromise {
+  private async next(stream: StreamValue, reader: ReaderValue | null, site: Node): Promise<BrowserPromise> {
     const { schedule } = this.host
     if (reader !== null && stream.reader !== reader) return rejected(this.host, errorObject("TypeError"))
     if (reader !== null) stream.actions.push({ op: "Read", reader: reader.id, stream: stream.id })
@@ -308,16 +310,16 @@ export class Streams {
     if (stream.chunks.length > 0) {
       const value = stream.chunks.shift()
       if (stream.closing && stream.chunks.length === 0) this.end(stream)
-      else this.pump(stream, site)
+      else await this.pump(stream, site)
       return schedule.fulfilled(record(false, value))
     }
     const promise = new BrowserPromise()
     stream.reads.push({ promise, reader })
-    this.pump(stream, site)
+    await this.pump(stream, site)
     return promise
   }
 
-  private enqueue(stream: StreamValue, input: Value, site?: Node, sourceId = stream.id): undefined {
+  private async enqueue(stream: StreamValue, input: Value, site?: Node, sourceId = stream.id): Promise<undefined> {
     if (stream.closed || stream.closing || stream.failed) throw typeError()
     let value = input instanceof ByteValue && !input.bufferOnly ? new ByteValue(input.bytes, sourceId) : input
     if (stream.controller.byteStream) {
@@ -330,7 +332,7 @@ export class Streams {
     const demand = stream.reads.shift()
     if (demand !== undefined) this.host.schedule.settle(demand.promise, record(false, value))
     else stream.chunks.push(value)
-    if (site !== undefined) this.pump(stream, site)
+    if (site !== undefined) await this.pump(stream, site)
     return undefined
   }
 
@@ -357,34 +359,34 @@ export class Streams {
     return undefined
   }
 
-  private pump(stream: StreamValue, site: Node): void {
+  private async pump(stream: StreamValue, site: Node): Promise<void> {
     if (stream.starting || stream.closed || stream.closing || stream.failed || (stream.reads.length === 0 && stream.highWaterMark <= stream.chunks.length)) return
     if (stream.pulling) {
       stream.pullAgain = true
       return
     }
-    const pull = this.host.field(stream.source, "pull", site)
+    const pull = await this.host.field(stream.source, "pull", site)
     if (pull === undefined) return
     stream.pulling = true
     let result: BrowserPromise
     try {
-      result = this.host.schedule.fulfilled(this.host.vm.invoke(pull, [stream.controller], site, stream.source))
+      result = this.host.schedule.fulfilled(await this.host.vm.invoke(pull, [stream.controller], site, stream.source))
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
       this.fail(stream, error.value)
       return
     }
-    this.host.schedule.wait(result, "readable stream pull", () => {
+    this.host.schedule.wait(result, "readable stream pull", async () => {
       stream.pulling = false
       if (result.state === "rejected") this.fail(stream, result.value)
       else if (stream.pullAgain) {
         stream.pullAgain = false
-        this.pump(stream, site)
+        await this.pump(stream, site)
       }
     })
   }
 
-  private cancel(stream: StreamValue, reader: ReaderValue | null, reason: Value, site: Node): BrowserPromise {
+  private async cancel(stream: StreamValue, reader: ReaderValue | null, reason: Value, site: Node): Promise<BrowserPromise> {
     const { host } = this
     if (reader === null ? stream.reader !== undefined : stream.reader !== reader) return rejected(host, errorObject("TypeError"))
     if (reader !== null) stream.actions.push({ op: "Cancel", reader: reader.id, stream: stream.id })
@@ -395,12 +397,14 @@ export class Streams {
     stream.cancelled = true
     stream.chunks.length = 0
     this.end(stream)
-    const cancel = host.field(stream.source, "cancel", site)
+    const cancel = await host.field(stream.source, "cancel", site)
     if (cancel === undefined) return host.schedule.fulfilled(undefined)
     try {
-      const before = host.schedule.fulfilled(host.vm.invoke(cancel, [reason], site, stream.source))
+      const before = host.schedule.fulfilled(await host.vm.invoke(cancel, [reason], site, stream.source))
       const result = new BrowserPromise()
-      host.schedule.wait(before, "cancel readable stream", () => host.schedule.settle(result, before.state === "rejected" ? before.value : undefined, before.state === "rejected"))
+      host.schedule.wait(before, "cancel readable stream", async () =>
+        host.schedule.settle(result, before.state === "rejected" ? before.value : undefined, before.state === "rejected")
+      )
       return result
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
@@ -408,19 +412,19 @@ export class Streams {
     }
   }
 
-  iterator(stream: StreamValue, preventCancel: boolean, site: Node): StreamIterator {
-    return new StreamIterator(this.acquire(stream, undefined, site), preventCancel)
+  async iterator(stream: StreamValue, preventCancel: boolean, site: Node): Promise<StreamIterator> {
+    return new StreamIterator(await this.acquire(stream, undefined, site), preventCancel)
   }
 
-  iteratorNext(iterator: StreamIterator, site: Node): BrowserPromise {
+  async iteratorNext(iterator: StreamIterator, site: Node): Promise<BrowserPromise> {
     const { schedule } = this.host
     if (iterator.done) return schedule.fulfilled(record(true))
     if (iterator.running) throw new Boundary("Two simultaneous stream iterator calls require serialized iterator requests.", site)
     const { reader } = iterator
-    const next = this.next(reader.stream, reader, site)
+    const next = await this.next(reader.stream, reader, site)
     const result = new BrowserPromise()
     iterator.running = true
-    schedule.wait(next, "stream iterator next", () => {
+    schedule.wait(next, "stream iterator next", async () => {
       iterator.running = false
       if (next.state === "rejected" || (next.value instanceof RecordValue && next.value.fields.get("done") === true)) {
         iterator.done = true
@@ -431,16 +435,16 @@ export class Streams {
     return result
   }
 
-  iteratorReturn(iterator: StreamIterator, value: Value, site: Node): BrowserPromise {
+  async iteratorReturn(iterator: StreamIterator, value: Value, site: Node): Promise<BrowserPromise> {
     const { schedule } = this.host
     if (iterator.done) return schedule.fulfilled(record(true, value))
     if (iterator.running) throw new Boundary("Closing a stream iterator with a pending next request needs iterator queue lowering.", site)
     iterator.done = true
     const { reader } = iterator
-    const cancellation = iterator.preventCancel ? schedule.fulfilled(undefined) : this.cancel(reader.stream, reader, value, site)
+    const cancellation = iterator.preventCancel ? schedule.fulfilled(undefined) : await this.cancel(reader.stream, reader, value, site)
     this.release(reader)
     const result = new BrowserPromise()
-    schedule.wait(cancellation, "stream iterator return", () => {
+    schedule.wait(cancellation, "stream iterator return", async () => {
       schedule.settle(result, cancellation.state === "rejected" ? cancellation.value : record(true, value), cancellation.state === "rejected")
     })
     return result

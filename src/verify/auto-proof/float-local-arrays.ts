@@ -2,7 +2,8 @@
 // forward interpretation: branches join length intervals, an alias/escape
 // kills the private heap, and arbitrary effects kill borrowed presence facts.
 // It does not need to enumerate any of the caller's paths or execute its I/O.
-import type { ElementAccessExpression, Expression, Identifier, Statement, Symbol as Binding } from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import type { ElementAccessExpression, Expression, Identifier, Statement, Symbol as Binding } from "../../lang/ts"
 import { unwrapExpr, type TsNode, type TsSourceFile } from "../ast-utils"
 import { hasIndex } from "./float-array"
 import { readElement, writeIndex } from "./float-collections"
@@ -43,7 +44,7 @@ const lengthTerm = (m: FloatModel, size: Extent, facts: Term[]) => {
 // Use the same heap transformer and indexed reads as full symbolic execution.
 // The old element store is unconstrained. An arbitrary probe must not find
 // a property between the old end and the slot that was just inserted.
-const store = (m: FloatModel, node: ElementAccessExpression, size: Extent, key: number | "end"): Obligation | undefined => {
+const store = async (m: FloatModel, node: ElementAccessExpression, size: Extent, key: number | "end"): Promise<Obligation | undefined> => {
   const state = emptyFlow()
   state.concrete = false
   const before = lengthTerm(m, size, state.facts)
@@ -51,7 +52,7 @@ const store = (m: FloatModel, node: ElementAccessExpression, size: Extent, key: 
   const ref = m.allocate(state, "array", node.expression.getText(), { length: before, dense: literal(false), epoch: 1 })
   if (ref.kind !== "ref") return
   const array = state.heap.edit(ref.id)
-  if (writeIndex(m, state, array, index, m.unknown("stored value")) !== TRUE || !array.length) return
+  if ((await writeIndex(m, state, array, index, m.unknown("stored value"))) !== TRUE || !array.length) return
   const expected = key === "end" ? term("plus", before, literal(1)) : term("max", before, literal(key + 1))
   const probe = m.fresh("intervening property", "Float64", true)
   state.facts.push(validLength(probe))
@@ -68,25 +69,25 @@ const store = (m: FloatModel, node: ElementAccessExpression, size: Extent, key: 
   }
 }
 
-const guardedRead = (m: FloatModel, node: ElementAccessExpression, keys: readonly number[], index: number): Obligation | undefined => {
+const guardedRead = async (m: FloatModel, node: ElementAccessExpression, keys: readonly number[], index: number): Promise<Obligation | undefined> => {
   const state = emptyFlow()
   state.concrete = false
   const length = m.fresh("array length on entry to the guard", "Float64", true)
   state.facts.push(validLength(length))
   const ref = m.allocate(state, "array", node.expression.getText(), { length, dense: literal(false), epoch: 1 })
   for (const key of keys) {
-    const paths = membership(m, state, num(literal(key)), ref)
+    const paths = await membership(m, state, num(literal(key)), ref)
     if (paths.length !== 1 || paths[0]!.thrown || paths[0]!.state !== state) return
     state.facts.push(truthOf(paths[0]!.value))
   }
   const start = m.obligations.length
-  readElement(m, state, node, ref, num(literal(index)))
+  await readElement(m, state, node, ref, num(literal(index)))
   const [obligation] = m.obligations.splice(start)
   if (!obligation?.bad) return
   return { ...obligation, property: "After HasProperty succeeds on the same array version, " + obligation.property }
 }
 
-export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsNode, Obligation> => {
+export const projectArrayOperations = async (m: FloatModel, sf: TsSourceFile): Promise<Map<TsNode, Obligation>> => {
   const plans = new Map<TsNode, Obligation>()
   if (m.opts.enabledRuleIds && !m.opts.enabledRuleIds.has("ts/bounds-out-of-range")) return plans
   const { ts, prog } = m
@@ -95,9 +96,9 @@ export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsN
   const captured = new Set<Binding>()
   const owners = new Map<Binding, TsNode>()
   const uses: [Binding, TsNode][] = []
-  const sym = (id: Identifier) => (ts.isShorthandPropertyAssignment(id.parent) ? prog.checker.getShorthandAssignmentValueSymbol(id.parent) : prog.symbolOf(id))
+  const sym = async (id: Identifier) => (ts.isShorthandPropertyAssignment(id.parent) ? await prog.checker.getShorthandAssignmentValueSymbol(id.parent) : await prog.symbolOf(id))
   let dynamic = false
-  const scan = (n: TsNode, owner: TsNode): void => {
+  const scan = async (n: TsNode, owner: TsNode): Promise<void> => {
     if (ts.isTypeNode(n) || dynamic) return
     if ((ts.isCallExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === "eval") || ts.isWithStatement(n)) {
       dynamic = true
@@ -115,37 +116,37 @@ export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsN
       ts.isVariableDeclarationList(n.parent) &&
       (n.parent.flags & ts.NodeFlags.Const) !== 0
     ) {
-      const k = sym(n.name)
+      const k = await sym(n.name)
       if (k && k.declarations?.length === 1) {
         candidates.add(k)
         owners.set(k, owner)
       }
     }
     if (ts.isIdentifier(n)) {
-      const k = sym(n)
+      const k = await sym(n)
       if (k) uses.push([k, owner])
     }
-    ts.forEachChild(n, (c) => scan(c, owner))
+    await forEachChildAsync(n, async (c) => await scan(c, owner))
   }
-  scan(sf, sf)
+  await scan(sf, sf)
   if (dynamic || !candidates.size) return plans
   for (const [key, owner] of uses) if (owners.has(key) && owners.get(key) !== owner) captured.add(key)
-  const forget = (n: TsNode, s: Region) => {
+  const forget = async (n: TsNode, s: Region) => {
     s.guards.clear()
     if (!s.local.size) return
-    const visit = (child: TsNode): void => {
+    const visit = async (child: TsNode): Promise<void> => {
       if (ts.isTypeNode(child)) return
       if (ts.isIdentifier(child)) {
-        const k = sym(child)
+        const k = await sym(child)
         if (k) s.local.delete(k)
       }
-      ts.forEachChild(child, visit)
+      await forEachChildAsync(child, visit)
     }
-    visit(n)
+    await visit(n)
   }
-  const variable = (expr: Expression) => {
+  const variable = async (expr: Expression) => {
     const n = unwrapExpr(ts, expr)
-    return ts.isIdentifier(n) ? sym(n) : undefined
+    return ts.isIdentifier(n) ? await sym(n) : undefined
   }
   const index = (expr: Expression) => {
     const n = unwrapExpr(ts, expr)
@@ -156,19 +157,19 @@ export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsN
   const record = (node: TsNode, op: Obligation | undefined) => {
     if (op) plans.set(node, op)
   }
-  const execute = (n: Statement, s: Region): void => {
+  const execute = async (n: Statement, s: Region): Promise<void> => {
     if (ts.isBlock(n)) {
-      for (const sub of n.statements) execute(sub, s)
+      for (const sub of n.statements) await execute(sub, s)
       return
     }
     if (ts.isVariableStatement(n)) {
       for (const d of n.declarationList.declarations) {
         if (!d.initializer || !ts.isIdentifier(d.name)) {
-          forget(d, s)
+          await forget(d, s)
           continue
         }
-        forget(d.initializer, s)
-        const k = sym(d.name)
+        await forget(d.initializer, s)
+        const k = await sym(d.name)
         const array = unwrapExpr(ts, d.initializer)
         if (!k || !candidates.has(k) || captured.has(k) || !ts.isArrayLiteralExpression(array) || array.elements.some(ts.isSpreadElement)) continue
         const count = array.elements.length
@@ -180,14 +181,14 @@ export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsN
       const guard = unwrapExpr(ts, n.expression)
       const base = ts.isBinaryExpression(guard) && guard.operatorToken.kind === ts.SyntaxKind.InKeyword ? guard : undefined
       const key = base && index(base.left)
-      const id = base && variable(base.right)
-      const type = id && base && prog.checker.getTypeAtLocation(unwrapExpr(ts, base.right))
-      const known = type && (prog.checker.isArrayType(type) || prog.checker.isTupleType(type))
-      if (!known || key === undefined) forget(guard, s)
+      const id = base && (await variable(base.right))
+      const type = id && base && (await prog.checker.getTypeAtLocation(unwrapExpr(ts, base.right)))
+      const known = type && ((await prog.checker.isArrayType(type)) || (await prog.checker.isTupleType(type)))
+      if (!known || key === undefined) await forget(guard, s)
       const other = copy(s)
       if (known && id && key !== undefined) s.guards.set(id, [...(s.guards.get(id) ?? []), key])
-      execute(n.thenStatement, s)
-      if (n.elseStatement) execute(n.elseStatement, other)
+      await execute(n.thenStatement, s)
+      if (n.elseStatement) await execute(n.elseStatement, other)
       merge(s, other)
       return
     }
@@ -195,37 +196,37 @@ export const projectArrayOperations = (m: FloatModel, sf: TsSourceFile): Map<TsN
     if (assignment && ts.isBinaryExpression(assignment) && assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const dst = unwrapExpr(ts, assignment.left)
       if (ts.isElementAccessExpression(dst)) {
-        const id = variable(dst.expression)
+        const id = await variable(dst.expression)
         const size = id && s.local.get(id)
         const arg = unwrapExpr(ts, dst.argumentExpression)
-        const offset = index(arg) ?? (ts.isPropertyAccessExpression(arg) && arg.name.text === "length" && variable(arg.expression) === id ? "end" : undefined)
+        const offset = index(arg) ?? (ts.isPropertyAccessExpression(arg) && arg.name.text === "length" && (await variable(arg.expression)) === id ? "end" : undefined)
         if (id && size && offset !== undefined) {
           const src = unwrapExpr(ts, assignment.right)
           if (ts.isElementAccessExpression(src)) {
-            const ref = variable(src.expression)
+            const ref = await variable(src.expression)
             const keys = ref && s.guards.get(ref)
             const i = index(src.argumentExpression)
-            if (keys?.length && i !== undefined) record(src, guardedRead(m, src, keys, i))
+            if (keys?.length && i !== undefined) record(src, await guardedRead(m, src, keys, i))
           }
-          forget(src, s)
+          await forget(src, s)
           if (!s.local.has(id)) return
           if (offset === "end" && size.max === 0xffff_ffff) {
             s.local.delete(id)
             return
           }
-          record(dst, store(m, dst, size, offset))
+          record(dst, await store(m, dst, size, offset))
           const grow = (n: number) => (offset === "end" ? n + 1 : Math.max(n, offset + 1))
           s.local.set(id, { min: grow(size.min), max: grow(size.max) })
           return
         }
       }
     }
-    forget(n, s)
+    await forget(n, s)
   }
   for (const statements of roots) {
     if (m.opts.signal?.aborted) break
     const s: Region = { local: new Map(), guards: new Map() }
-    for (const stmt of statements) execute(stmt, s)
+    for (const stmt of statements) await execute(stmt, s)
   }
   return plans
 }

@@ -52,7 +52,7 @@ test("an HTML document policy uses the intersection of the enforced name sets", 
   const config = { extends: [], rules: { [code]: "error" } } as const
   const meta = (content: string) => '<meta http-equiv="Content-Security-Policy" content="' + content + '">'
   for (const plugin of [securityStrictPlugin, standardPlugin("security-strict")]) {
-    const invoke = (head: string) => runPlugin(plugin, { "index.html": "<html><head>" + head + "</head><body></body></html>" }, { config })
+    const invoke = async (head: string) => runPlugin(plugin, { "index.html": "<html><head>" + head + "</head><body></body></html>" }, { config })
     const ok = await invoke(meta(req))
     expect(ok.findings).toEqual([])
     expect(ok.proved).toContainEqual(expect.objectContaining({ ruleId: code }))

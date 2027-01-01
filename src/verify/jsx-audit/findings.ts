@@ -1,4 +1,4 @@
-import type { Node, SourceFile } from "typescript"
+import type { Node, SourceFile } from "../../lang/ts"
 import type { ReceiptClaim, TrustBoundaryItem } from "../../receipt"
 import type { AuditCode, AuditEvidence, AuditIssue, AuditLevel, AuditSite } from "./types"
 

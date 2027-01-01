@@ -58,24 +58,24 @@ export const PRISMA_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
 
 const hasSchemaCue = (ctx: FrameworkVerifyContext): boolean => ctx.allProjectPaths.some((p) => isPrismaSchemaPath(p))
 
-const hasPrismaCue = (ctx: FrameworkVerifyContext): boolean => hasSchemaCue(ctx) || ctx.codeFiles.some((f) => isPrismaCodeInScope(f, ctx.onlyFiles))
+const hasPrismaCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => hasSchemaCue(ctx) || ctx.codeFiles.some((f) => isPrismaCodeInScope(f, ctx.onlyFiles))
 
-const collectPrismaObligations = (
+const collectPrismaObligations = async (
   ctx: FrameworkVerifyContext,
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   schema: PrismaSchemaInfo | undefined,
   extractCode: typeof import("./extract").extractPrismaObligationsFromCodeFile,
   createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
-): PrismaObligation[] => {
+): Promise<PrismaObligation[]> => {
   const out: PrismaObligation[] = []
   const inScopeFiles = ctx.codeFiles.filter((file) => isPrismaCodeInScope(file, ctx.onlyFiles))
   if (inScopeFiles.length === 0) return out
-  const prog = createProgram(
+  const prog = await createProgram(
     ts,
     ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
   )
   for (const f of inScopeFiles) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog))
+    out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, schema, f.sourceFile, prog)))
   }
   return out
 }
@@ -112,7 +112,7 @@ const verifyPrisma = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
   const { extractPrismaObligationsFromCodeFile } = await import("./extract")
   const { createDataflowProgram } = await import("../../verify/ts-dataflow")
   const schema = load.status === "valid" ? load.schema : undefined
-  const obligations = collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile, createDataflowProgram).filter(
+  const obligations = (await collectPrismaObligations(ctx, ts, schema, extractPrismaObligationsFromCodeFile, createDataflowProgram)).filter(
     (ob) => enabled(ob.ruleId) && !blocked.includes(ob.ruleId)
   )
   if (obligations.length === 0) return withSchema(emptyVerifyOutput())

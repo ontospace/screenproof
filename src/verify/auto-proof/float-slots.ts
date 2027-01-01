@@ -34,9 +34,9 @@ const congruence = (state: FlowState, id: number): void => {
   }
 }
 
-export const slotCases = (m: FloatModel, s: FlowState, read: () => Value): ExprFlow[] => {
+export const slotCases = async (m: FloatModel, s: FlowState, read: () => Value | Promise<Value>): Promise<ExprFlow[]> => {
   const start = m.nextRef
-  const v = read()
+  const v = await read()
   const paths = [{ state: s, value: v }]
   if (v.kind !== "ref" || v.id < start) return paths
   const slot = s.heap.get(v.id)
@@ -46,8 +46,8 @@ export const slotCases = (m: FloatModel, s: FlowState, read: () => Value): ExprF
     if (id >= start || !other.input || other.archived || !other.type) continue
     if (other.kind !== slot.kind && slot.kind !== "record") continue
     if (slot.kind === "array" && other.typedArrayKind !== slot.typedArrayKind) continue
-    if (!checker.isTypeAssignableTo(other.type, slot.type)) {
-      if (checker.isTypeAssignableTo(slot.type, other.type)) s.gaps.add("array slot alias needs intersected field types")
+    if (!(await checker.isTypeAssignableTo(other.type, slot.type))) {
+      if (await checker.isTypeAssignableTo(slot.type, other.type)) s.gaps.add("array slot alias needs intersected field types")
       continue
     }
     if (paths.length >= 16 || s.notes.length >= 16) {

@@ -18,7 +18,7 @@ export interface PendingProtoSmt {
 
 const seenFindingKeys = new WeakMap<ProtoClobberFinding[], Set<string>>()
 
-const pushDedup = (findings: ProtoClobberFinding[], sf: import("typescript").SourceFile, pos: number, f: ProtoClobberFinding): void => {
+const pushDedup = (findings: ProtoClobberFinding[], sf: import("../../lang/ts").SourceFile, pos: number, f: ProtoClobberFinding): void => {
   let seen = seenFindingKeys.get(findings)
   if (seen === undefined) {
     seen = new Set<string>()
@@ -32,7 +32,7 @@ const pushDedup = (findings: ProtoClobberFinding[], sf: import("typescript").Sou
 }
 
 const recordWriteOrQueue = (
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   pos: number,
   objText: string,
   keyText: string,
@@ -63,15 +63,15 @@ const recordWriteOrQueue = (
   })
 }
 
-const isLocalPlainWriteOk = (ts: TsModule, target: import("typescript").Expression, keyExpr: import("typescript").Expression, env: WalkEnv): boolean =>
+const isLocalPlainWriteOk = (ts: TsModule, target: import("../../lang/ts").Expression, keyExpr: import("../../lang/ts").Expression, env: WalkEnv): boolean =>
   [ts.isIdentifier(target), env.localPlain.has(ts.isIdentifier(target) ? target.text : ""), !isLiteralDangerousKey(ts, keyExpr)].every(Boolean)
 
 const isWriteTargetGuarded = (
   ts: TsModule,
-  left: import("typescript").ElementAccessExpression,
+  left: import("../../lang/ts").ElementAccessExpression,
   env: WalkEnv,
-  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
-  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean
+  isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean
 ): boolean => {
   const keyExpr = left.argumentExpression
   if (keyExpr === undefined) return true
@@ -81,8 +81,8 @@ const isWriteTargetGuarded = (
 
 const isProtoWriteCandidate = (
   ts: TsModule,
-  node: import("typescript").Node
-): node is import("typescript").BinaryExpression & { readonly left: import("typescript").ElementAccessExpression } =>
+  node: import("../../lang/ts").Node
+): node is import("../../lang/ts").BinaryExpression & { readonly left: import("../../lang/ts").ElementAccessExpression } =>
   [
     ts.isBinaryExpression(node),
     ts.isBinaryExpression(node) && isAssignmentOp(ts, node.operatorToken.kind),
@@ -101,14 +101,14 @@ const getExcludedForKey = (env: WalkEnv, keyText: string): ReadonlySet<string> =
 /** Check dynamic element-access writes for dominating prototype-pollution guards or queue for Z3 `QF_S`. */
 export const checkProtoWriteNode = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   filePath: string,
-  node: import("typescript").Node,
+  node: import("../../lang/ts").Node,
   env: WalkEnv,
   smtClauses: ReadonlyMap<string, readonly string[]>,
   smtEnabled: boolean,
-  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
-  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
   pendingSmt: PendingProtoSmt[],
   findings: ProtoClobberFinding[]
 ): boolean => {
@@ -136,10 +136,13 @@ export const checkProtoWriteNode = (
 
 const EVAL_CALLEES = new Set(["eval", "Function"])
 
-const isEvalCall = (ts: TsModule, node: import("typescript").Node): node is import("typescript").CallExpression & { readonly expression: import("typescript").Identifier } =>
+const isEvalCall = (
+  ts: TsModule,
+  node: import("../../lang/ts").Node
+): node is import("../../lang/ts").CallExpression & { readonly expression: import("../../lang/ts").Identifier } =>
   ts.isCallExpression(node) && ts.isIdentifier(node.expression) && EVAL_CALLEES.has(node.expression.text)
 
-const checkEvalNode = (ts: TsModule, sf: import("typescript").SourceFile, filePath: string, node: import("typescript").Node, findings: ProtoClobberFinding[]): void => {
+const checkEvalNode = (ts: TsModule, sf: import("../../lang/ts").SourceFile, filePath: string, node: import("../../lang/ts").Node, findings: ProtoClobberFinding[]): void => {
   if (!isEvalCall(ts, node)) return
   findings.push({
     code: "proto-escape-inconclusive",
@@ -155,14 +158,14 @@ const isClobberTarget = (recv: string, prop: string, env: WalkEnv): boolean => {
   return isDomGlobalName(recv) && !env.shadowedGlobals.has(recv) && !isSafeDomGlobalRead(recv, prop)
 }
 
-const isDirectAssignmentLhs = (ts: TsModule, node: import("typescript").Node): boolean =>
+const isDirectAssignmentLhs = (ts: TsModule, node: import("../../lang/ts").Node): boolean =>
   node.parent !== undefined && ts.isBinaryExpression(node.parent) && isAssignmentOp(ts, node.parent.operatorToken.kind) && node.parent.left === node
 
 const checkDomClobberNode = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   filePath: string,
-  node: import("typescript").Node,
+  node: import("../../lang/ts").Node,
   env: WalkEnv,
   findings: ProtoClobberFinding[]
 ): void => {
@@ -181,25 +184,25 @@ const checkDomClobberNode = (
   })
 }
 
-const isIfCondNode = (ts: TsModule, p: import("typescript").Node | undefined, node: import("typescript").Node): boolean =>
+const isIfCondNode = (ts: TsModule, p: import("../../lang/ts").Node | undefined, node: import("../../lang/ts").Node): boolean =>
   p !== undefined && ts.isIfStatement(p) && p.expression === node
 
-const isSinkArgNode = (ts: TsModule, p: import("typescript").Node | undefined, node: import("typescript").Node): boolean =>
+const isSinkArgNode = (ts: TsModule, p: import("../../lang/ts").Node | undefined, node: import("../../lang/ts").Node): boolean =>
   p !== undefined &&
   ts.isCallExpression(p) &&
-  [SENSITIVE_SINKS.has(getCallCalleeTail(ts, p.expression)), p.arguments.includes(node as import("typescript").Expression)].every(Boolean)
+  [SENSITIVE_SINKS.has(getCallCalleeTail(ts, p.expression)), p.arguments.includes(node as import("../../lang/ts").Expression)].every(Boolean)
 
-const isSensitiveReadContext = (ts: TsModule, node: import("typescript").ElementAccessExpression): { readonly hit: boolean; readonly inSink: boolean } => {
+const isSensitiveReadContext = (ts: TsModule, node: import("../../lang/ts").ElementAccessExpression): { readonly hit: boolean; readonly inSink: boolean } => {
   const inSink = isSinkArgNode(ts, node.parent, node)
   return { hit: isIfCondNode(ts, node.parent, node) || inSink, inSink }
 }
 
 const isReadSkipped = (
   ts: TsModule,
-  node: import("typescript").ElementAccessExpression,
+  node: import("../../lang/ts").ElementAccessExpression,
   env: WalkEnv,
-  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
-  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean
+  isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean
 ): boolean => [isEnvMapTarget(ts, node.expression), isKeySafeExpr(node.argumentExpression!, env), isSafeMemberExpr(node.expression, env)].some(Boolean)
 
 const isReadProtected = (objText: string, keyText: string, env: WalkEnv, inSink: boolean): boolean => {
@@ -209,12 +212,12 @@ const isReadProtected = (objText: string, keyText: string, env: WalkEnv, inSink:
 
 const checkSensitiveReadNode = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   filePath: string,
-  node: import("typescript").Node,
+  node: import("../../lang/ts").Node,
   env: WalkEnv,
-  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
-  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
   findings: ProtoClobberFinding[]
 ): void => {
   if (!ts.isElementAccessExpression(node) || node.argumentExpression === undefined) return
@@ -234,12 +237,12 @@ const checkSensitiveReadNode = (
 /** Check `eval`/`Function` escapes, DOM global clobbering, and unguarded sensitive dynamic reads for one AST node. */
 export const checkProtoReadAndEscapeNode = (
   ts: TsModule,
-  sf: import("typescript").SourceFile,
+  sf: import("../../lang/ts").SourceFile,
   filePath: string,
-  node: import("typescript").Node,
+  node: import("../../lang/ts").Node,
   env: WalkEnv,
-  isKeySafeExpr: (keyExpr: import("typescript").Expression, env: WalkEnv) => boolean,
-  isSafeMemberExpr: (expr: import("typescript").Expression, env: WalkEnv) => boolean,
+  isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
+  isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
   findings: ProtoClobberFinding[]
 ): void => {
   checkEvalNode(ts, sf, filePath, node, findings)

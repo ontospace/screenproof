@@ -43,7 +43,7 @@ export function useStream(): () => void {
     const bad = {
       path: "bad.ts",
       code: `
-import { useStream } from "./lib"
+import { useStream, useStream as sub } from "./lib"
 export function leak() {
   useStream()
   const unsub = useStream()
@@ -54,7 +54,6 @@ export function leak() {
     const good = {
       path: "good.ts",
       code: `
-import { useStream as sub } from "./lib"
 export function safeReact() {
   useEffect(() => {
     return sub()

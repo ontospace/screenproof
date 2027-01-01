@@ -1,5 +1,6 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
-import * as ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { checkContrast } from "../src/check/color/contrast"
 import { verifyFocusGraph } from "../src/check/focus/verify"
 import { verifyI18nCatalogs } from "../src/check/i18n/verify"
@@ -78,7 +79,7 @@ describe("extract/reducers", () => {
         },
       })
     `
-    const sf = ts.createSourceFile("machine.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const sf = await parseSource("machine.ts", source)
     const extracted = await extractReducers({ filePath: "machine.ts", sourceFile: sf, ts })
     expect(extracted.length).toBe(1)
     expect(extracted[0]?.source).toBe("xstate")
@@ -371,7 +372,6 @@ describe("extract/effect-ui", () => {
   })
 
   it("extractTiming handles pre-parsed SourceFiles with setParentNodes=false without crashing", async () => {
-    const ts = await import("typescript")
     const source = `
       export function poll(retryCount: number, controller: AbortController) {
         if (retryCount < 3) {
@@ -380,7 +380,7 @@ describe("extract/effect-ui", () => {
         return fetch("/api", { signal: controller.signal })
       }
     `
-    const sf = ts.createSourceFile("poll.ts", source, ts.ScriptTarget.ES2024, false, ts.ScriptKind.TS)
+    const sf = await parseSource("poll.ts", source)
     const res = await extractTiming({ filePath: "poll.ts", source, ts, sourceFile: sf })
     expect(Array.isArray(res.automata)).toBe(true)
   })

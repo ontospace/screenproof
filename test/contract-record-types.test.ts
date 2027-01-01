@@ -1,11 +1,12 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
 const filePath = "contract-records.ts"
-const compile = (code: string) => lowerTsModule(ts, ts.createSourceFile(filePath, code, ts.ScriptTarget.ESNext, true))
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath, resolveImports: false, timeoutMs: 10000, backend: "native" })
+const compile = async (code: string) => await lowerTsModule(ts, await parseSource(filePath, code))
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath, resolveImports: false, timeoutMs: 10000, backend: "native" })
 
 const transition = String.raw`
   type Idle = { state: "idle" }
@@ -46,7 +47,7 @@ const range = String.raw`
 
 describe("structural contract types", () => {
   it("chooses the contextual union and checks both outcomes of a nullable transition", async () => {
-    const ir = compile(transition)
+    const ir = await compile(transition)
     expect(ir.functions.find((fn) => fn.name === "move")?.returnType).toMatchObject({ kind: "option", absence: "null", inner: { kind: "named", name: "Link" } })
     expect(ir.findings).toEqual([])
     const safe = await verify(transition)

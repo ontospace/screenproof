@@ -1,14 +1,5 @@
-import { observe } from "./model"
-import type { TsNode } from "../ast-utils"
-import { stringMember } from "./strings"
-import { executeArrayCall } from "./arrays"
-import { arrayValue, heapAlloc, HOOKS, isHookName, knownArray, readMember, writeMember } from "./bindings"
-import { executeFunction, scheduleAwait } from "./execute"
-import { propertyEntries } from "./expressions"
-import { executeHook } from "./hooks"
-import { eventMethod } from "./host-events"
-import { compilerCache } from "./compiler-cache"
 import {
+  observe,
   api,
   atom,
   chain,
@@ -28,6 +19,15 @@ import {
   type Unary,
   type Value,
 } from "./model"
+import type { TsNode } from "../ast-utils"
+import { stringMember } from "./strings"
+import { executeArrayCall } from "./arrays"
+import { arrayValue, heapAlloc, HOOKS, isHookName, knownArray, readMember, writeMember } from "./bindings"
+import { executeFunction, scheduleAwait } from "./execute"
+import { propertyEntries } from "./expressions"
+import { executeHook } from "./hooks"
+import { eventMethod } from "./host-events"
+import { compilerCache } from "./compiler-cache"
 import { settle } from "./promises"
 import { executeResourceCall, executeResourceCleanup } from "./resources"
 import { calc, concrete, choose } from "./values"
@@ -45,7 +45,7 @@ const PURE_MATH: Readonly<Record<string, Unary>> = {
   "global:String": "string",
 }
 
-export const invoke = (rt: Runtime, s: RunState, f: Frame, n: TsNode, target: Value, args: readonly Value[], scheduled = false): readonly Outcome<Value>[] => {
+export const invoke = async (rt: Runtime, s: RunState, f: Frame, n: TsNode, target: Value, args: readonly Value[], scheduled = false): Promise<readonly Outcome<Value>[]> => {
   const actual = concrete(target)
   s.events?.push({
     kind: "call",
@@ -60,13 +60,13 @@ export const invoke = (rt: Runtime, s: RunState, f: Frame, n: TsNode, target: Va
     ...(s.transitionOrigin === undefined ? {} : { transitionOrigin: s.transitionOrigin }),
     ...(s.transitionScope === undefined ? {} : { transitionScope: s.transitionScope }),
   })
-  const adapted = rt.adapter?.call?.(rt, s, f, n, actual, args)
+  const adapted = await rt.adapter?.call?.(rt, s, f, n, actual, args)
   if (adapted !== undefined) return adapted
   if (actual.kind === "function" || actual.kind === "component") {
     const fn = actual.kind === "component" ? actual.fn : actual
     const { ts } = rt.program
     const async = ts.canHaveModifiers(fn.node) && ts.getModifiers(fn.node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) === true
-    const outs = executeFunction(rt, s, fn, args, n, (f.depth ?? 0) + 1)
+    const outs = await executeFunction(rt, s, fn, args, n, (f.depth ?? 0) + 1)
     if (!async) return outs
     return outs.flatMap((out) => {
       const id = fresh(out.state, "async promise")
@@ -92,7 +92,7 @@ export const invoke = (rt: Runtime, s: RunState, f: Frame, n: TsNode, target: Va
     return done(s, UNDEFINED)
   }
   if (actual.kind === "resource") return executeResourceCleanup(s, actual)
-  if (actual.kind === "api") return executeApi(rt, s, f, n, actual, args)
+  if (actual.kind === "api") return await executeApi(rt, s, f, n, actual, args)
   if (actual.kind === "literal") return [{ kind: "throw", state: s, value: literal("Called a non-function") }]
   return opaqueCall(s, n, actual, args)
 }
@@ -123,7 +123,7 @@ const opaqueCall = (s: RunState, n: TsNode, target: Value, args: readonly Value[
   return done(s, atom(fresh(s, loc(n)), description, "opaque"))
 }
 
-const reactElement = (rt: Runtime, s: RunState, n: TsNode, args: readonly Value[], automatic = false): readonly Outcome<Value>[] => {
+const reactElement = async (rt: Runtime, s: RunState, n: TsNode, args: readonly Value[], automatic = false): Promise<readonly Outcome<Value>[]> => {
   const type = args[0] ?? UNDEFINED
   const opts = args[1]
   const props = opts === undefined ? [] : propertyEntries(s, opts)
@@ -160,7 +160,7 @@ const reactElement = (rt: Runtime, s: RunState, n: TsNode, args: readonly Value[
   // A defined key from the props object wins over the positional argument.
   const positional = args[2] ?? UNDEFINED
   const property = mapped.get("key") ?? UNDEFINED
-  return chain(choose(s, calc("===", property, UNDEFINED)), (next, absent) => {
+  return await chain(choose(s, calc("===", property, UNDEFINED)), async (next, absent) => {
     const key = absent ? positional : property
     const raw = concrete(key)
     const fields = new Map(mapped)
@@ -170,14 +170,14 @@ const reactElement = (rt: Runtime, s: RunState, n: TsNode, args: readonly Value[
   })
 }
 
-const executeApi = (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Extract<Value, { kind: "api" }>, args: readonly Value[]): readonly Outcome<Value>[] => {
+const executeApi = async (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Extract<Value, { kind: "api" }>, args: readonly Value[]): Promise<readonly Outcome<Value>[]> => {
   const { name } = fn
   const first = args[0] ?? UNDEFINED
   if (name.startsWith("event:")) {
     const event = eventMethod(s, fn)
     if (event) return event
   }
-  if (name.startsWith("jsx:")) return reactElement(rt, s, n, args, true)
+  if (name.startsWith("jsx:")) return await reactElement(rt, s, n, args, true)
   if (name === "compiler:c") return done(s, compilerCache(s, n, first))
   if (name === "global:Symbol.for") {
     const key = concrete(first)
@@ -185,12 +185,12 @@ const executeApi = (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Extract<V
   }
   if (name.startsWith("react:")) {
     const react = name.slice("react:".length)
-    if (HOOKS.has(react) || isHookName(react)) return executeHook(rt, s, f, n, react, args)
+    if (HOOKS.has(react) || isHookName(react)) return await executeHook(rt, s, f, n, react, args)
     if (react === "createContext") return done(s, heapAlloc(s, "context", [["defaultValue", first]]))
     if (react === "memo" || react === "forwardRef") return done(s, first)
     if (react === "lazy") return done(s, api("React.lazy", first))
-    if (react === "createElement") return reactElement(rt, s, n, args)
-    if (react === "startTransition") return invoke(rt, s, f, n, first, [])
+    if (react === "createElement") return await reactElement(rt, s, n, args)
+    if (react === "startTransition") return await invoke(rt, s, f, n, first, [])
   }
   if (name === "global:Object.is") return done(s, calc("same", first, args[1] ?? UNDEFINED))
   if (name === "global:Object.assign") {
@@ -216,16 +216,13 @@ const executeApi = (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Extract<V
   }
   if (name === "global:Array.from") {
     const values = knownArray(s, first)
-    const length = concrete(readMember(rt, s, first, "length", n))
+    const length = concrete(await readMember(rt, s, first, "length", n))
     if (values === undefined && (length.kind !== "literal" || typeof length.value !== "number" || !Number.isSafeInteger(length.value) || length.value < 0 || length.value > 32))
       return done(s, opaque(s, n, "Array.from source"))
     const elements = values ?? Array.from({ length: (length as { readonly value: number }).value }, () => UNDEFINED)
     const cb = args[1]
     if (cb === undefined) return done(s, arrayValue(s, elements))
-    return chain(
-      sequence(s, elements, (a, value, i) => invoke(rt, a, f, n, cb, [value, literal(i)])),
-      (a, out) => done(a, arrayValue(a, out))
-    )
+    return await chain(await sequence(s, elements, async (a, value, i) => await invoke(rt, a, f, n, cb, [value, literal(i)])), async (a, out) => done(a, arrayValue(a, out)))
   }
   if (name === "global:Promise.resolve" || name === "global:Promise.reject") {
     if (first.kind === "promise" && name === "global:Promise.resolve") return done(s, first)
@@ -238,20 +235,20 @@ const executeApi = (rt: Runtime, s: RunState, f: Frame, n: TsNode, fn: Extract<V
   if (name.startsWith("member:") && fn.receiver !== undefined) {
     const text = stringMember(s, fn.receiver, name.slice("member:".length), args)
     if (text) return done(s, text)
-    const out = executeArrayCall(rt, s, f, n, name.slice("member:".length), fn.receiver, args)
+    const out = await executeArrayCall(rt, s, f, n, name.slice("member:".length), fn.receiver, args)
     if (out !== undefined) return out
   }
-  const modeled = executeResourceCall(rt, s, f, n, fn, args)
+  const modeled = await executeResourceCall(rt, s, f, n, fn, args)
   if (modeled !== undefined) return modeled
   return opaqueCall(s, n, fn, args)
 }
 
-export const constructValue = (rt: Runtime, s: RunState, n: TsNode, fn: Value, args: readonly Value[]): readonly Outcome<Value>[] => {
+export const constructValue = async (rt: Runtime, s: RunState, n: TsNode, fn: Value, args: readonly Value[]): Promise<readonly Outcome<Value>[]> => {
   const adapted = rt.adapter?.construct?.(rt, s, n, fn, args)
   if (adapted !== undefined) return adapted
   if (fn.kind === "api") {
     if (fn.name === "global:AbortController") return done(s, heapAlloc(s, "controller", [["aborted", literal(false)]]))
-    if (fn.name === "global:Array") return executeApi(rt, s, rt.global, n, fn, args)
+    if (fn.name === "global:Array") return await executeApi(rt, s, rt.global, n, fn, args)
     if (["global:Map", "global:Set", "global:Object", "global:Date"].includes(fn.name)) return done(s, heapAlloc(s, "object"))
   }
   gap(s, n, "constructor body is unresolved")

@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { ExprLowerCtx } from "./lower-expr"
 import type { TsExpression } from "../ast-utils"
 import { inferExprType } from "./lower-expr-types"
@@ -15,7 +16,7 @@ import type { IrExpr, IrRecordProperty, IrType } from "./types"
 
 /** A structural view is not an allocation. Bind the argument once so the
  * reference model can project both fields and their identity metadata. */
-export const asRecordView = (arg: IrExpr, expected: IrType | undefined, ctx: ExprLowerCtx): IrExpr => {
+export const asRecordView = async (arg: IrExpr, expected: IrType | undefined, ctx: ExprLowerCtx): Promise<IrExpr> => {
   if (!expected || !ctx.typeEnv || !ctx.freshTemp) return arg
   const target = resolveTypeAlias(expected, ctx.typeDecls)
   if (target.kind !== "named") return arg
@@ -23,7 +24,7 @@ export const asRecordView = (arg: IrExpr, expected: IrType | undefined, ctx: Exp
   if (typeKey(resolveTypeAlias(source, ctx.typeDecls)) === typeKey(target)) return arg
   const decl = instDecl(target, ctx.typeDecls)
   const actual = instDecl(source, ctx.typeDecls)
-  if (decl?.kind !== "record" || actual?.kind !== "record" || !typeCovers(source, target, ctx.typeEnv)) return arg
+  if (decl?.kind !== "record" || actual?.kind !== "record" || !(await typeCovers(source, target, ctx.typeEnv))) return arg
   const name = ctx.freshTemp("spView")
   const fields = logicalFields(decl.fields).map((f) => f.name)
   const read: IrExpr = { kind: "var", name }
@@ -55,18 +56,18 @@ export const asRecordView = (arg: IrExpr, expected: IrType | undefined, ctx: Exp
 }
 
 /** Project the present payload of an Option while preserving both absence tags. */
-export const projectCallArgument = (arg: IrExpr, type: IrType, ctx: ExprLowerCtx): IrExpr => {
+export const projectCallArgument = async (arg: IrExpr, type: IrType, ctx: ExprLowerCtx): Promise<IrExpr> => {
   const expected = resolveTypeAlias(type, ctx.typeDecls, true)
   const actual = resolveTypeAlias(inferExprType(arg, ctx), ctx.typeDecls, true)
-  const project = (value: IrExpr, target: IrType, context: ExprLowerCtx) => projectUtf16Value(asRecordView(value, target, context), target, context)
-  if (expected.kind !== "option") return project(arg, expected, ctx)
-  if (actual.kind !== "option") return liftReferenceOption(project(arg, expected.inner, ctx), type, ctx)
+  const project = async (value: IrExpr, target: IrType, context: ExprLowerCtx) => projectUtf16Value(await asRecordView(value, target, context), target, context)
+  if (expected.kind !== "option") return await project(arg, expected, ctx)
+  if (actual.kind !== "option") return liftReferenceOption(await project(arg, expected.inner, ctx), type, ctx)
   if (actual.absentOnly || typeKey(resolveTypeAlias(actual.inner, ctx.typeDecls)) === typeKey(resolveTypeAlias(expected.inner, ctx.typeDecls))) return arg
   if (!ctx.freshTemp) return arg
   const name = ctx.freshTemp("spCallOption")
   const owner: IrExpr = { kind: "var", name }
   const context = { ...ctx, irVarTypes: new Map(ctx.irVarTypes).set(name, actual) }
-  const value = project({ kind: "field", target: owner, field: "value", unwrapOption: true }, expected.inner, context)
+  const value = await project({ kind: "field", target: owner, field: "value", unwrapOption: true }, expected.inner, context)
   return {
     kind: "let",
     name,
@@ -91,7 +92,7 @@ const withOptionalArguments = (ref: Extract<ModuleValue, { kind: "function" }>, 
   return missing?.length && missing.every(Boolean) ? [...args, ...missing.map((): IrExpr => ({ kind: "null", isUndefined: true }))] : args
 }
 
-export const lowerBoundCall = (ref: ModuleValue, args: readonly IrExpr[], ctx: ExprLowerCtx, explicit?: readonly IrType[]): IrExpr | undefined => {
+export const lowerBoundCall = async (ref: ModuleValue, args: readonly IrExpr[], ctx: ExprLowerCtx, explicit?: readonly IrType[]): Promise<IrExpr | undefined> => {
   if (ref.kind !== "function") return undefined
   const supplied = withOptionalArguments(ref, args)
   const typeParams = ref.typeParameters ?? []
@@ -111,26 +112,26 @@ export const lowerBoundCall = (ref: ModuleValue, args: readonly IrExpr[], ctx: E
     name: ref.name,
     ...(typeArguments ? { typeArguments } : {}),
     ...(bindings && ref.returnType ? { returnType: substituteType(ref.returnType, bindings) } : {}),
-    args: supplied.map((arg, i) => {
+    args: await mapAsync(supplied, async (arg, i) => {
       const type = parameters[i]
-      return type ? projectCallArgument(arg, type, ctx) : arg
+      return type ? await projectCallArgument(arg, type, ctx) : arg
     }),
   }
 }
 
-export const lowerBoundTsCall = (
+export const lowerBoundTsCall = async (
   ref: Extract<ModuleValue, { kind: "function" }>,
-  node: import("typescript").CallExpression,
+  node: import("../../lang/ts").CallExpression,
   ctx: ExprLowerCtx,
-  lower: (expr: TsExpression, ctx: ExprLowerCtx) => IrExpr
-): IrExpr => {
+  lower: (expr: TsExpression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
+): Promise<IrExpr> => {
   const env = ctx.typeEnv
-  const explicit = env && node.typeArguments?.map((type) => lowerTypeNode(ctx.ts, type, env, ctx.realMode))
+  const explicit = env && node.typeArguments && (await mapAsync(node.typeArguments, async (type) => await lowerTypeNode(ctx.ts, type, env, ctx.realMode)))
   const params = ref.typeParameters ?? []
   const bindings = explicit && callTypeBindings(params, ref.parameters, [], ctx.typeDecls, explicit)
   const parameterTypes = bindings ? ref.parameters.map((type) => substituteType(type, bindings)) : ref.parameters
-  const args = node.arguments.map((arg, i) => lower(arg, { ...ctx, expectedType: parameterTypes[i] }))
-  return lowerBoundCall(ref, args, ctx, explicit)!
+  const args = await mapAsync(node.arguments, async (arg, i) => await lower(arg, { ...ctx, expectedType: parameterTypes[i] }))
+  return (await lowerBoundCall(ref, args, ctx, explicit))!
 }
 
 export const boundContractCall = (ref: ModuleValue | undefined, args: readonly IrExpr[]): IrExpr | undefined =>

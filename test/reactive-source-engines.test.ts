@@ -6,7 +6,7 @@ import type { FrameworkPlugin } from "../src/frameworks/types"
 import { vueFrameworkPlugin } from "../src/frameworks/vue/plugin"
 import { verifySignalSource } from "../src/verify/signals/index"
 
-const prove = (plugin: FrameworkPlugin, path: string, text: string, rules: readonly string[], options: { skipSmt?: boolean; signal?: AbortSignal } = {}) =>
+const prove = async (plugin: FrameworkPlugin, path: string, text: string, rules: readonly string[], options: { skipSmt?: boolean; signal?: AbortSignal } = {}) =>
   plugin.verify({
     allProjectPaths: [path],
     codeFiles: [{ path, code: text }],

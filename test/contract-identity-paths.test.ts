@@ -3,7 +3,7 @@ import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 
 const native = findBayleafBinary() !== undefined
-const verify = (name: string, source: string, signal?: AbortSignal) =>
+const verify = async (name: string, source: string, signal?: AbortSignal) =>
   verifyTsModuleWithBayleaf(source, { filePath: `${name}.ts`, backend: "native", timeoutMs: 8_000, resolveImports: false, signal })
 
 describe("heap updates across guarded object and array paths", () => {

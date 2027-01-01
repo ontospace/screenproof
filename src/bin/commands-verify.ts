@@ -69,7 +69,7 @@ interface PhaseRunInput {
 
 const runAnalysisPhases = async (input: PhaseRunInput) => {
   const { cli, scan, snapshot, effectiveConfig, skips, solverTimeoutMs, chart, resolvedMachines, onlyFiles, vcCache, signal } = input
-  const sharedAstCache = new Map<string, import("typescript").SourceFile>()
+  const sharedAstCache = new Map<string, import("../lang/ts").SourceFile>()
   const activePrefixes = DEEP_RULES.filter((p) => hasEnabledDeepPrefix(p, effectiveConfig.rules ?? {}, input.ruleSeverityMap))
   const otherDeep = new Set(
     getFrameworkPlugins("deep")
@@ -124,7 +124,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
     astCache: sharedAstCache,
     ...(onlyFiles ? { onlyFiles } : {}),
   }
-  const extractTask = () =>
+  const extractTask = async () =>
     skips.extract
       ? Promise.resolve(EMPTY_AUDIT)
       : runAutoExtractAudit({
@@ -141,7 +141,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
           ...authOpts,
           ...(onlyFiles ? { onlyFiles } : {}),
         })
-  const deepTask = () =>
+  const deepTask = async () =>
     skips.deep
       ? Promise.resolve(EMPTY_AUDIT)
       : runDeepAudit({
@@ -159,7 +159,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
     skips.fuzz || signal.aborted
       ? Promise.resolve(EMPTY_RECEIPT_PARTS)
       : fuzz.runMachines({ project: snapshot, runs, seed, twice: cli.twice, ...(onlyFiles ? { onlyFiles } : {}), signal })
-  const runUnsharded = () =>
+  const runUnsharded = async () =>
     Promise.all([verifyProject(baseVerifyOpts), skips.formal ? Promise.resolve(EMPTY_AUDIT) : runFormalVerifiers(formalOpts), extractTask(), deepTask(), fuzzTask()])
   if (!useShards) return runUnsharded()
   const [sh, proj, glob] = await Promise.all([
@@ -438,7 +438,7 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
       }
 
       const coverage = scanCoverage(scan.files, scan.exclusions, onlyFiles)
-      return finalizeCheckRun({
+      return await finalizeCheckRun({
         sources,
         cli,
         target,
@@ -486,5 +486,5 @@ export const runCheckCommand = async (cli: ParsedCli, callerSignal: AbortSignal)
   const absTarget = resolve(cli.positionals[0] ?? ".")
   const rootDir = resolveTargetDir(absTarget, existsSync(absTarget) && statSync(absTarget).isFile())
   const vcCache = resolveCache(cli, rootDir)
-  return runWatchLoop({ rootDir, signal: callerSignal, onRun: () => runCheckOnce(cli, callerSignal, vcCache) })
+  return runWatchLoop({ rootDir, signal: callerSignal, onRun: async () => runCheckOnce(cli, callerSignal, vcCache) })
 }

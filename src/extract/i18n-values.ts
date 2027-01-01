@@ -1,4 +1,5 @@
-import type * as ts from "typescript"
+import { flatMapAsync } from "../lang/ts/async"
+import type * as ts from "../lang/ts"
 import { legacyProperty } from "./i18n-binding"
 import {
   allocate,
@@ -28,25 +29,19 @@ const markInput = (state: State, name: string, value: Value): Step => {
   return { state, value }
 }
 
-export const typedInput = (ctx: Context, state: State, node: ts.Node, name: string, type: ts.Type, depth = 0): Step[] => {
+export const typedInput = async (ctx: Context, state: State, node: ts.Node, name: string, type: ts.Type, depth = 0): Promise<Step[]> => {
   const { ts: api, checker } = ctx.execution.program
   if (depth > MAX_TYPED_INPUT_DEPTH) return [{ state, value: opaque(`type nesting for "${name}" exceeds ${MAX_TYPED_INPUT_DEPTH}`) }]
   if (type.flags & api.TypeFlags.Never) return []
-  if (type.flags & api.TypeFlags.StringLiteral) return [markInput(state, name, (type as ts.StringLiteralType).value)]
-  if (type.flags & api.TypeFlags.NumberLiteral) return [markInput(state, name, (type as ts.NumberLiteralType).value)]
+  if (type.flags & api.TypeFlags.StringLiteral) return [markInput(state, name, type.value as string)]
+  if (type.flags & api.TypeFlags.NumberLiteral) return [markInput(state, name, type.value as number)]
   if (type.flags & api.TypeFlags.BigIntLiteral) {
-    const literal = (type as ts.BigIntLiteralType).value
-    return [markInput(state, name, BigInt(`${literal.negative ? "-" : ""}${literal.base10Value}`))]
+    return [markInput(state, name, type.value as bigint)]
   }
-  if (type.flags & api.TypeFlags.BooleanLiteral) return [markInput(state, name, checker.typeToString(type) === "true")]
+  if (type.flags & api.TypeFlags.BooleanLiteral) return [markInput(state, name, (await checker.typeToString(type)) === "true")]
   if (type.flags & api.TypeFlags.Null) return [markInput(state, name, null)]
   if (type.flags & (api.TypeFlags.Undefined | api.TypeFlags.Void)) return [markInput(state, name, undefined)]
-  if (type.isUnion())
-    return cap(
-      ctx,
-      node,
-      type.types.flatMap((part) => typedInput(ctx, fork(state), node, name, part, depth + 1))
-    )
+  if (type.isUnion()) return cap(ctx, node, await flatMapAsync(type.types, async (part) => await typedInput(ctx, fork(state), node, name, part, depth + 1)))
   if (type.flags & api.TypeFlags.Boolean) return [markInput(fork(state), name, true), markInput(fork(state), name, false)]
   const unboundedString = (world: State): Step => {
     world.constraints.set(name, { excludes: new Set() })
@@ -71,40 +66,40 @@ export const typedInput = (ctx: Context, state: State, node: ts.Node, name: stri
     ])
   }
   if (type.isTypeParameter()) {
-    const constraint = checker.getBaseConstraintOfType(type)
-    if (constraint && constraint !== type) return typedInput(ctx, state, node, name, constraint, depth + 1)
+    const constraint = await checker.getBaseConstraintOfType(type)
+    if (constraint && constraint !== type) return await typedInput(ctx, state, node, name, constraint, depth + 1)
   }
 
-  if (checker.isTupleType(type)) {
-    const tuple = type as ts.TupleTypeReference
-    const common = checker.getTypeArguments(tuple)
-    if (tuple.target.elementFlags.every((flag) => flag === api.ElementFlags.Required)) {
+  if (await checker.isTupleType(type)) {
+    const tuple = type
+    const common = await checker.getTypeArguments(tuple)
+    if (tuple.tuple!.elementFlags.every((flag) => flag === api.ElementFlags.Required)) {
       let variants: { state: State; values: Value[] }[] = [{ state, values: [] }]
       for (const [index, field] of common.entries()) {
         variants = cap(
           ctx,
           node,
-          variants.flatMap((entry) =>
-            typedInput(ctx, entry.state, node, `${name}.${index}`, field, depth + 1).map((item) => ({ state: item.state, values: [...entry.values, item.value] }))
+          await flatMapAsync(variants, async (entry) =>
+            (await typedInput(ctx, entry.state, node, `${name}.${index}`, field, depth + 1)).map((item) => ({ state: item.state, values: [...entry.values, item.value] }))
           )
         )
       }
       return variants.map((entry) => ({ state: entry.state, value: arrayOf(ctx, entry.state, entry.values) }))
     }
   }
-  if (type.flags & api.TypeFlags.Object && !checker.isArrayType(type) && !type.getCallSignatures().length) {
-    const properties = checker.getPropertiesOfType(type)
-    if (properties.length <= MAX_TYPED_OBJECT_PROPERTIES && checker.getIndexInfosOfType(type).length === 0) {
+  if (type.flags & api.TypeFlags.Object && !(await checker.isArrayType(type)) && !(await type.getCallSignatures()).length) {
+    const properties = await checker.getPropertiesOfType(type)
+    if (properties.length <= MAX_TYPED_OBJECT_PROPERTIES && (await checker.getIndexInfosOfType(type)).length === 0) {
       let variants: { state: State; fields: Map<string, Value> }[] = [{ state, fields: new Map() }]
       for (const field of properties) {
         const member = field.valueDeclaration ?? field.declarations?.[0]
         const legacy = legacyProperty(ctx, field.getName())
-        const fieldType = member ? checker.getTypeOfSymbolAtLocation(field, member) : checker.getTypeOfSymbol(field)
+        const fieldType = member ? await checker.getTypeOfSymbolAtLocation(field, member) : await checker.getTypeOfSymbol(field)
         variants = cap(
           ctx,
           node,
-          variants.flatMap((entry) => {
-            const values = legacy ? [{ state: entry.state, value: legacy }] : typedInput(ctx, entry.state, node, `${name}.${field.getName()}`, fieldType, depth + 1)
+          await flatMapAsync(variants, async (entry) => {
+            const values = legacy ? [{ state: entry.state, value: legacy }] : await typedInput(ctx, entry.state, node, `${name}.${field.getName()}`, fieldType, depth + 1)
             return values.map((item) => ({ state: item.state, fields: new Map([...entry.fields, [field.getName(), item.value]]) }))
           })
         )
@@ -112,7 +107,7 @@ export const typedInput = (ctx: Context, state: State, node: ts.Node, name: stri
       return variants.map((entry) => ({ state: entry.state, value: allocate(ctx, entry.state, entry.fields, undefined, `undeclared field of external argument "${name}"`) }))
     }
   }
-  return [{ state, value: opaque(`external input "${name}" has unsupported type ${checker.typeToString(type)}`) }]
+  return [{ state, value: opaque(`external input "${name}" has unsupported type ${await checker.typeToString(type)}`) }]
 }
 
 const abstractPlus = (state: State, left: Value, right: Value): Value => {

@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { lineOf } from "../../../verify/ast-utils"
 import { evaluate } from "../../../verify/hydration/terms"
 import type { Element, State, Value } from "../../../verify/jsx-audit/model"

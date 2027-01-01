@@ -1,4 +1,5 @@
 // Inter-component React tree deep verification: identity-leak, concurrent rendering, and umbrella API.
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, test } from "bun:test"
 import { loadTypeScript } from "../src/verify/hir"
 import { verifyConcurrent, verifyIdentityLeak, verifyReactTreeDeep } from "../src/verify/deep/react-tree/index"
@@ -36,7 +37,7 @@ export const ProfileTabs = ({ userId }: {userId: string}) => {
       {
         path: "NotesEditor.tsx",
         code: `
-import { useState } from "react"
+import { useState, useOptimistic, use, Suspense } from "react"
 export const NotesEditor = ({ initialNote }: {initialNote: string}) => {
   const [note, setNote] = useState(initialNote)
   return <textarea value={note} onChange={(e) => setNote(e.target.value)} />
@@ -75,7 +76,6 @@ export const ProfileTabs = ({ userId }: {userId: string}) => <NotesEditor initia
       {
         path: "NotesEditor.tsx",
         code: `
-import { useState } from "react"
 export const NotesEditor = ({ initialNote }: {initialNote: string}) => {
   const [note, setNote] = useState(initialNote)
   return <textarea value={note} onChange={(e) => setNote(e.target.value)} />
@@ -204,7 +204,6 @@ describe("deep react-tree: concurrent rendering", () => {
       {
         path: "TodoList.tsx",
         code: `
-import {useOptimistic} from "react"
 type Item = {id:string,n:number}
 export const TodoList = ({ items }:{items:Item[]}) => {
   const [opt, addOpt] = useOptimistic(items, (state:Item[], action:{index:number; next:Item}) =>
@@ -227,7 +226,6 @@ export const TodoList = ({ items }:{items:Item[]}) => {
       {
         path: "TodoList.tsx",
         code: `
-import {useOptimistic} from "react"
 type Item = {id:string,n:number}
 export const TodoList = ({ items }:{items:Item[]}) => {
   const [opt, addOpt] = useOptimistic(items, (state:Item[], action:{id:string; next:Item}) =>
@@ -252,7 +250,6 @@ export const TodoList = ({ items }:{items:Item[]}) => {
       {
         path: "Profile.tsx",
         code: `
-import { use } from "react"
 declare function fetchUser(id: string): Promise<{name: string}>
 export const Profile = ({ id }: {id: string}) => {
   const data = use(fetchUser(id))
@@ -271,8 +268,7 @@ export const Profile = ({ id }: {id: string}) => {
       {
         path: "App.tsx",
         code: `
-import { Suspense } from "react"
-import { ErrorBoundary } from "react-error-boundary"
+import { ErrorBoundary, ErrorBoundary as CanvasErrorBoundary } from "react-error-boundary"
 import { Profile } from "./Profile"
 export const App = ({ userPromise }: {userPromise: Promise<{name: string}>}) => (
   <ErrorBoundary fallback={null}>
@@ -286,7 +282,6 @@ export const App = ({ userPromise }: {userPromise: Promise<{name: string}>}) => 
       {
         path: "Profile.tsx",
         code: `
-import { use } from "react"
 export const Profile = ({ userPromise }: {userPromise: Promise<{name: string}>}) => {
   const data = use(userPromise)
   return <div>{data.name}</div>
@@ -383,7 +378,6 @@ export function loadLibrary(): Promise<string> {
         path: "src/experiments/spectral-sort/Game.tsx",
         code: `
 import React, { memo } from "react"
-import { ErrorBoundary as CanvasErrorBoundary } from "react-error-boundary"
 import { loadLibrary } from "./scene/library.ts"
 function Scene() {
   const lib = React.use(loadLibrary())
@@ -417,8 +411,6 @@ describe("deep react-tree: umbrella verifyReactTreeDeep + cached AST", () => {
     const ts = await loadTypeScript()
     expect(ts).toBeDefined()
     const code = `
-import { Suspense } from "react"
-import { ErrorBoundary } from "react-error-boundary"
 export const App = ({ userPromise }: {userPromise: Promise<{name: string}>}) => (
   <ErrorBoundary fallback={null}>
     <Suspense fallback={null}>
@@ -426,13 +418,12 @@ export const App = ({ userPromise }: {userPromise: Promise<{name: string}>}) => 
     </Suspense>
   </ErrorBoundary>
 )
-import { use } from "react"
 export const Profile = ({ userPromise }: {userPromise: Promise<{name: string}>}) => {
   const data = use(userPromise)
   return <div>{data.name}</div>
 }
 `
-    const sf = ts!.createSourceFile("App.tsx", code, ts!.ScriptTarget.ES2024, true, ts!.ScriptKind.TSX)
+    const sf = await parseSource("App.tsx", code)
     const report = await verifyReactTreeDeep([{ path: "App.tsx", code, sourceFile: sf }])
     expect(report.ok).toBe(true)
     expect(report.findings).toHaveLength(0)

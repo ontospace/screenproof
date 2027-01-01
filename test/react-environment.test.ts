@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { verifyReactComponent } from "../src/verify/react"
-const run = (body: string) => verifyReactComponent(body, { fileName: "Widget.tsx" })
+const run = async (body: string) => verifyReactComponent(body, { fileName: "Widget.tsx" })
 const order = async (program: string) => (await run(program)).findings.filter((f) => f.code.startsWith("hook-slot"))
 const widget = (body: string) => `export function Widget({ready,n,m}:{ready:boolean,n:number,m:number}){
  ${body}

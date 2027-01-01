@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { orderQuantifier } from "./order-quantifiers"
 import { JS_VALUE_PRELUDE } from "./js-value-model"
 import { safeIntegerInput, scalarConversion } from "./order-bigint"
@@ -78,20 +79,20 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     if (physical(t) === "rank") return optionalOperand(v, { base, physical })?.payload.expr ?? rank(v)
     return as(physical(t), v)
   }
-  const build = (fn: IrFunction): Compiled => {
+  const build = async (fn: IrFunction): Promise<Compiled> => {
     const done = built.get(fn.dafnyName)
     if (done) return done
     if (busy.has(fn.dafnyName) || fn.isExtern || fn.typeParams.length) return cannotEncode()
     busy.add(fn.dafnyName)
     try {
-      const compiled = translate(fn)
+      const compiled = await translate(fn)
       built.set(fn.dafnyName, compiled)
       return compiled
     } finally {
       busy.delete(fn.dafnyName)
     }
   }
-  const translate = (fn: IrFunction): Compiled => {
+  const translate = async (fn: IrFunction): Promise<Compiled> => {
     const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
     let used = fp || mixed || guard.needs(fn)
     // A helper inlined for alias tracking still has its own checked body.
@@ -99,7 +100,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     for (const name of fn.expandedCalls ?? []) {
       const helper = available.get(name)
       if (!helper) return cannotEncode()
-      used = build(helper).used || used
+      used = (await build(helper)).used || used
     }
     let result: Binding | undefined = fn.integerResult
       ? { type: fn.returnType, form: "integer" }
@@ -113,16 +114,16 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     const vars = new Map<string, Binding>(fn.params.map((p, i) => [p.name, { form: paramForms[i]!, type: p.type }]))
     for (const p of fn.postStateOutputs ?? []) vars.set(p.name, { type: p.type, form: physical(p.type) })
     if (fn.resultIdentity && fn.resultIdentityType) vars.set(fn.resultIdentity, { type: fn.resultIdentityType, form: physical(fn.resultIdentityType) })
-    const scoped = (name: string, b: Binding, f: () => Term) => {
+    const scoped = async (name: string, b: Binding, f: () => Term | Promise<Term>) => {
       const prev = vars.get(name)
       vars.set(name, b)
-      const term = f()
+      const term = await f()
       if (prev) vars.set(name, prev)
       else vars.delete(name)
       return term
     }
-    const context: NumericContext = { fp, decls, base, physical, index, select, value: (e, hint) => value(e, hint) }
-    const value = (e: IrExpr, expected?: IrType): Term => {
+    const context: NumericContext = { fp, decls, base, physical, index, select, value: async (e, hint) => await value(e, hint) }
+    const value = async (e: IrExpr, expected?: IrType): Promise<Term> => {
       switch (e.kind) {
         case "int":
           if (e.raw !== undefined) return term(e, "bigint", { kind: "prim", name: "int", runtime: "bigint" })
@@ -142,15 +143,15 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           const local = vars.get(e.name)
           if (local) return term(e, local.form, local.type)
           const c = constants.get(e.name)
-          if (c) return value(c)
+          if (c) return await value(c)
           return cannotEncode()
         }
         case "old": {
-          const child = value(e.expr)
+          const child = await value(e.expr)
           return term({ ...e, expr: child.expr }, child.form, child.type)
         }
         case "len":
-          return num({ ...e, target: raw(value(e.target)) })
+          return num({ ...e, target: raw(await value(e.target)) })
         case "field":
         case "record":
         case "recordUpdate":
@@ -162,30 +163,30 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
         case "tupleItem":
         case "indexUpdate":
         case "index":
-          return aggregateValue(e, expected, context)
+          return await aggregateValue(e, expected, context)
         case "seqInit": {
-          const len = index(value(e.len))
-          return scoped(e.name, { form: "integer", type: PRIM_INT }, () => {
-            const guard = expression(e.guard)
-            const body = select(e.elemType, value(e.body, e.elemType))
+          const len = index(await value(e.len))
+          return await scoped(e.name, { form: "integer", type: PRIM_INT }, async () => {
+            const guard = await expression(e.guard)
+            const body = select(e.elemType, await value(e.body, e.elemType))
             return term({ ...e, len, body, guard, elemType: typed(e.elemType, physical(e.elemType)) }, "other", { kind: "seq", elem: e.elemType })
           })
         }
         case "mapInit": {
-          const target = raw(value(e.target))
+          const target = raw(await value(e.target))
           const keyForm = physical(e.keyType)
-          return scoped(e.name, { form: keyForm, type: e.keyType }, () => {
-            const body = select(e.valueType, value(e.body, e.valueType))
+          return await scoped(e.name, { form: keyForm, type: e.keyType }, async () => {
+            const body = select(e.valueType, await value(e.body, e.valueType))
             const keyType = typed(e.keyType, keyForm)
             const valueType = typed(e.valueType, physical(e.valueType))
             return term({ ...e, target, body, keyType, valueType }, "other", { kind: "map", key: e.keyType, value: e.valueType })
           })
         }
         case "let": {
-          const init = value(e.value, e.bindingType)
-          const body = scoped(e.name, e.bindingType ? { ...init, type: e.bindingType } : init, () => {
-            const checks = e.checks?.map(expression)
-            const mapped = value(e.body, expected)
+          const init = await value(e.value, e.bindingType)
+          const body = await scoped(e.name, e.bindingType ? { ...init, type: e.bindingType } : init, async () => {
+            const checks = e.checks && (await mapAsync(e.checks, expression))
+            const mapped = await value(e.body, expected)
             return term(
               { ...e, ...(e.bindingType ? { bindingType: typed(e.bindingType, init.form) } : {}), value: init.expr, body: mapped.expr, ...(checks ? { checks } : {}) },
               mapped.form,
@@ -195,14 +196,14 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return body
         }
         case "isVariant": {
-          const target = value(e.target)
+          const target = await value(e.target)
           if (["None", "Some", "Null"].includes(e.ctorName) && base(target.type)?.kind !== "option") return cannotEncode()
           return bool({ ...e, target: raw(target) })
         }
         case "quant":
-          return orderQuantifier(e, context, scoped, guard.numberIn)
+          return await orderQuantifier(e, context, scoped, guard.numberIn)
         case "unop": {
-          const operand = value(e.expr)
+          const operand = await value(e.expr)
           const arg = e.op === "-" ? numericOperand(operand, context, literal) : operand
           if (arg.form === "rank") {
             used = true
@@ -211,11 +212,11 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term({ ...e, expr: arg.expr }, e.op === "-" ? arg.form : "other", arg.type)
         }
         case "binop": {
-          const operand = (node: IrExpr) => (numericOps.has(e.op) ? numericOperand(value(node), context, literal) : value(node))
-          const l = operand(e.left)
-          const collection = collectionOperation(e, l, context)
+          const operand = async (node: IrExpr) => (numericOps.has(e.op) ? numericOperand(await value(node), context, literal) : await value(node))
+          const l = await operand(e.left)
+          const collection = await collectionOperation(e, l, context)
           if (collection) return collection
-          const r = operand(e.right)
+          const r = await operand(e.right)
           const optionalComparison = compareOptionalNumbers(e.op, l, r, context, compare, literal)
           if (optionalComparison) {
             used = true
@@ -260,9 +261,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term(expr, "other", l.type)
         }
         case "ternary": {
-          const cond = raw(value(e.cond)),
-            t = value(e.thenExpr, expected),
-            f = value(e.elseExpr, expected)
+          const cond = raw(await value(e.cond)),
+            t = await value(e.thenExpr, expected),
+            f = await value(e.elseExpr, expected)
           const optional = optionBranches(cond, t, f, base(expected), context)
           if (optional) return optional
           if (t.form === "rank" || f.form === "rank") {
@@ -273,10 +274,10 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return term({ ...e, cond, thenExpr: t.expr, elseExpr: f.expr }, t.form, t.type ?? f.type)
         }
         case "call": {
-          const floatComparison = fp ? floatUtf16Comparison(e.name, e.args, value) : undefined
+          const floatComparison = fp ? await floatUtf16Comparison(e.name, e.args, value) : undefined
           if (floatComparison !== undefined) return floatComparison
           const extrema = e.name === "MathMin" || e.name === "MathMax"
-          const args = e.args.map((arg) => (extrema ? numericOperand(value(arg), context, literal) : value(arg)))
+          const args = await mapAsync(e.args, async (arg) => (extrema ? numericOperand(await value(arg), context, literal) : await value(arg)))
           const predicate = args.length === 1 && optionalPredicate(e.name, args[0]!, context, unary)
           if (predicate) {
             used = true
@@ -285,7 +286,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           if (e.ownSlotTest && args.length === 2) return bool({ ...e, args: [raw(args[0]!), index(args[1]!)] })
           const callee = available.get(e.name)
           if (callee) {
-            const sig: Signature = callee === fn && result ? { paramForms, result, used } : build(callee)
+            const sig: Signature = callee === fn && result ? { paramForms, result, used } : await build(callee)
             if (args.length !== sig.paramForms.length) return cannotEncode()
             used ||= sig.used || sig.paramForms.includes("rank")
             const passed = args.map((v, i) => as(sig.paramForms[i]!, v))
@@ -366,17 +367,17 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           return cannotEncode()
       }
     }
-    const expression = (e: IrExpr) => raw(value(e))
-    const measure = (e: IrExpr): IrExpr => {
-      const v = value(e)
+    const expression = async (e: IrExpr) => raw(await value(e))
+    const measure = async (e: IrExpr): Promise<IrExpr> => {
+      const v = await value(e)
       // The order embedding is strictly increasing on finite numbers.
       // Do not use the unsigned bits of a float, or round away a step.
       if (!fp && v.form === "rank") return { kind: "call", name: "SpOrderMeasure", args: [v.expr] }
       return raw(v)
     }
     const returns = new Map<IrStmt, Term>()
-    const statements = (body: readonly IrStmt[]): IrStmt[] =>
-      body.map((s): IrStmt => {
+    const statements = async (body: readonly IrStmt[]): Promise<IrStmt[]> =>
+      await mapAsync(body, async (s): Promise<IrStmt> => {
         switch (s.kind) {
           case "varDecl":
           case "ghost": {
@@ -391,7 +392,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
               vars.set(s.name, { type: declared, form })
               return { ...s, type: typed(declared, form) }
             }
-            const v = value(init, declared)
+            const v = await value(init, declared)
             vars.set(s.name, declared ? { ...v, type: declared } : v)
             return s.kind === "ghost" ? { ...s, expr: v.expr } : { ...s, init: v.expr, ...(declared ? { type: typed(declared, v.form) } : {}) }
           }
@@ -399,34 +400,34 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             if (s.index || s.mutatesReference) return cannotEncode()
             const target = vars.get(s.target)
             if (!target) return cannotEncode()
-            const v = value(s.value, target.type)
+            const v = await value(s.value, target.type)
             return { ...s, value: target.type && base(target.type)?.kind === "option" ? select(target.type, v) : as(target.form, v) }
           }
           case "block":
-            return { ...s, stmts: statements(s.stmts) }
+            return { ...s, stmts: await statements(s.stmts) }
           case "if":
-            return { ...s, cond: expression(s.cond), thenBranch: statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: statements(s.elseBranch) } : {}) }
+            return { ...s, cond: await expression(s.cond), thenBranch: await statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: await statements(s.elseBranch) } : {}) }
           case "while":
             return {
               ...s,
-              cond: expression(s.cond),
-              body: statements(s.body),
-              invariants: withSlotObligations(s.invariants.map(expression)),
-              decreases: s.decreases.map(measure),
-              ...(s.step ? { step: statements(s.step) } : {}),
+              cond: await expression(s.cond),
+              body: await statements(s.body),
+              invariants: withSlotObligations(await mapAsync(s.invariants, expression)),
+              decreases: await mapAsync(s.decreases, measure),
+              ...(s.step ? { step: await statements(s.step) } : {}),
             }
           case "return": {
             if (!s.value) return s
-            const v = value(s.value, fn.returnType)
+            const v = await value(s.value, fn.returnType)
             // Reference shadows can repeat the bindings used by a spread.
             // Keep payload locals in FP64 but identity tokens mathematical.
-            const resultStmt = fp && s.identity ? { ...s, identity: value(s.identity, fn.resultIdentityType).expr } : s
+            const resultStmt = fp && s.identity ? { ...s, identity: (await value(s.identity, fn.resultIdentityType)).expr } : s
             returns.set(resultStmt, v)
             return resultStmt
           }
           case "expr":
           case "assert":
-            return { ...s, expr: expression(s.expr) }
+            return { ...s, expr: await expression(s.expr) }
           case "continue":
           case "break":
             return s
@@ -434,9 +435,9 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return cannotEncode()
         }
       })
-    const requires = fn.requires.map(expression)
-    const body = statements(fn.body)
-    const bodyValue = fn.bodyExpr ? value(fn.bodyExpr, fn.returnType) : undefined
+    const requires = await mapAsync(fn.requires, expression)
+    const body = await statements(fn.body)
+    const bodyValue = fn.bodyExpr ? await value(fn.bodyExpr, fn.returnType) : undefined
     const terms = [...returns.values(), ...(bodyValue ? [bodyValue] : [])]
     const optionResult = base(fn.returnType)?.kind === "option"
     const form = optionResult ? "other" : terms.some((t) => t.form === "rank") ? "rank" : (terms[0]?.form ?? "other")
@@ -464,16 +465,16 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
       requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context)), ...requires],
       body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
-      ensures: withSlotObligations(fn.ensures.map(expression)),
-      decreases: fn.decreases.map(measure),
+      ensures: withSlotObligations(await mapAsync(fn.ensures, expression)),
+      decreases: await mapAsync(fn.decreases, measure),
       ...(bodyValue ? { bodyExpr: finalizeValue(bodyValue) } : {}),
     }
-    const output = used ? specializeExact(mapped) : mapped
+    const output = used ? await specializeExact(mapped) : mapped
     return { fn: checkedArithmetic ? withResultEquation(output) : output, result, paramForms, used }
   }
-  const lower = (fn: IrFunction): IrFunction | undefined => {
+  const lower = async (fn: IrFunction): Promise<IrFunction | undefined> => {
     try {
-      const compiled = build(fn)
+      const compiled = await build(fn)
       return compiled.used ? compiled.fn : undefined
     } catch (error) {
       if (error instanceof RangeError) return undefined

@@ -128,7 +128,7 @@ describe("library mode suppression", () => {
 })
 
 describe("upgraded --agent JSON and pretty header", () => {
-  test("emits truncatedCount, summaryByRule over all findings, remediation, fixable, codeFrame, and nextCommands", () => {
+  test("emits truncatedCount, summaryByRule over all findings, remediation, fixable, codeFrame, and nextCommands", async () => {
     const dir = makeTempDir()
     writeFileSync(join(dir, "Btn.tsx"), "const a = 1\nexport const Btn = () => <button>Go</button>\nconst b = 2\n", "utf8")
     const findings: ReceiptFinding[] = Array.from({ length: 25 }, (_, i) => ({
@@ -138,7 +138,7 @@ describe("upgraded --agent JSON and pretty header", () => {
       message: `Issue ${i}`,
     }))
     const receipt = createReceipt({ target: dir, proved: [], trustBoundary: [], findings })
-    const out = JSON.parse(formatAgentReceiptOutput(receipt, 1, { baseDir: dir, mode: "library", detectedFrameworks: ["react"] })) as {
+    const out = JSON.parse(await formatAgentReceiptOutput(receipt, 1, { baseDir: dir, mode: "library", detectedFrameworks: ["react"] })) as {
       truncatedCount: number
       findingCount: number
       summaryByRule: Record<string, number>
@@ -161,7 +161,7 @@ describe("upgraded --agent JSON and pretty header", () => {
     expect(out.nextCommands.some((c) => c.includes("--fix"))).toBe(false)
     expect(out.nextCommands.some((c) => c.includes("Btn.tsx --agent"))).toBe(true)
 
-    const pretty = formatPrettyReceipt(receipt, findings.slice(0, 1), { baseDir: dir, color: false, detectedFrameworks: ["react"], mode: "library" })
+    const pretty = await formatPrettyReceipt(receipt, findings.slice(0, 1), { baseDir: dir, color: false, detectedFrameworks: ["react"], mode: "library" })
     expect(pretty).toContain("frameworks: react")
     expect(pretty).toContain("mode: library")
     expect(pretty).not.toContain("Run with --fix")

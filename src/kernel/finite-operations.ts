@@ -52,7 +52,7 @@ export const finiteOperations = (model: FiniteRun) => ({
     const result = verifyI18nCatalogs(input)
     return model(["locales", input, result.localeProfiles], result, result.checkedObligations)
   },
-  signals: (input: Parameters<typeof verifySignalGraph>[0]) => model(["signals", input], verifySignalGraph(input), input.nodes.length),
+  signals: async (input: Parameters<typeof verifySignalGraph>[0]) => model(["signals", input], await verifySignalGraph(input), input.nodes.length),
   frames: (input: Parameters<typeof verifyMonotonicPrefixFrames>[0]) => model(["frames", input], verifyMonotonicPrefixFrames(input), Math.max(0, input.length - 1)),
   headers: (input: Parameters<typeof verifyHeaderPolicies>[0]) => model(["headers", input], verifyHeaderPolicies(input), input.length),
   messages: (input: Parameters<typeof checkOutboundPostMessage>[0]) => model(["messages", input], checkOutboundPostMessage(input), input.length),

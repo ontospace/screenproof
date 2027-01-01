@@ -129,19 +129,19 @@ export type MethodLowerFn = (
   args: readonly IrExpr[],
   usePrelude: (helper: string) => void,
   varTypes: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown"> | undefined
-) => IrExpr | undefined
+) => Promise<IrExpr | undefined>
 
 export interface ContractExprCtx {
   readonly usePrelude: (helper: string) => void
   readonly varTypes?: ReadonlyMap<string, "int" | "real" | "bool" | "string" | "seq" | "set" | "map" | "unknown">
   readonly allowBareResult?: boolean
   readonly lowerMethod?: MethodLowerFn
-  readonly lowerIntrinsic?: (name: string, member: string | undefined, args: readonly IrExpr[]) => IrExpr | undefined
-  readonly lowerConstant?: (name: string, member?: string) => IrExpr | undefined
+  readonly lowerIntrinsic?: (name: string, member: string | undefined, args: readonly IrExpr[]) => Promise<IrExpr | undefined>
+  readonly lowerConstant?: (name: string, member?: string) => Promise<IrExpr | undefined>
 }
 
 /** Parse a LemmaScript/Dafny contract expression string into an `IrExpr`. */
-const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
+const parseExpression = async (src: string, ctx: ContractExprCtx): Promise<IrExpr> => {
   const toks = tokenizeContract(src)
   let pos = 0
   const boundVars = new Set<string>()
@@ -159,92 +159,92 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
     if (!eatOp(op)) throw new SyntaxError("Missing " + op)
   }
 
-  const parseIff = (): IrExpr => {
-    let left = parseImp()
-    while (eatOp("<==>")) left = { kind: "binop", op: "<==>", left, right: parseImp() }
+  const parseIff = async (): Promise<IrExpr> => {
+    let left = await parseImp()
+    while (eatOp("<==>")) left = { kind: "binop", op: "<==>", left, right: await parseImp() }
     return left
   }
-  const parseImp = (): IrExpr => {
-    const left = parseTernary()
-    if (eatOp("==>")) return { kind: "binop", op: "==>", left, right: parseImp() }
+  const parseImp = async (): Promise<IrExpr> => {
+    const left = await parseTernary()
+    if (eatOp("==>")) return { kind: "binop", op: "==>", left, right: await parseImp() }
     return left
   }
-  const parseTernary = (): IrExpr => {
-    let cond = parseOr()
-    while (eatOp("??")) cond = { kind: "call", name: "JsNullishCoalesce", args: [cond, parseOr()] }
+  const parseTernary = async (): Promise<IrExpr> => {
+    let cond = await parseOr()
+    while (eatOp("??")) cond = { kind: "call", name: "JsNullishCoalesce", args: [cond, await parseOr()] }
     if (eatOp("?")) {
-      const thenExpr = parseIff()
+      const thenExpr = await parseIff()
       expectOp(":")
-      const elseExpr = parseIff()
+      const elseExpr = await parseIff()
       return { kind: "ternary", cond, thenExpr, elseExpr }
     }
     return cond
   }
-  const parseOr = (): IrExpr => {
-    let left = parseAnd()
-    while (eatOp("||")) left = { kind: "binop", op: "||", left, right: parseAnd() }
+  const parseOr = async (): Promise<IrExpr> => {
+    let left = await parseAnd()
+    while (eatOp("||")) left = { kind: "binop", op: "||", left, right: await parseAnd() }
     return left
   }
-  const parseAnd = (): IrExpr => {
-    let left = parseEq()
-    while (eatOp("&&")) left = { kind: "binop", op: "&&", left, right: parseEq() }
+  const parseAnd = async (): Promise<IrExpr> => {
+    let left = await parseEq()
+    while (eatOp("&&")) left = { kind: "binop", op: "&&", left, right: await parseEq() }
     return left
   }
-  const parseEq = (): IrExpr => {
-    let left = parseRel()
+  const parseEq = async (): Promise<IrExpr> => {
+    let left = await parseRel()
     while (peek().kind === "op" && ["==", "===", "!=", "!=="].includes(peek().text)) {
       const token = next().text
-      left = { kind: "binop", op: token.startsWith("!") ? "!=" : "==", left, right: parseRel(), strict: token.length === 3 }
+      left = { kind: "binop", op: token.startsWith("!") ? "!=" : "==", left, right: await parseRel(), strict: token.length === 3 }
     }
     return left
   }
-  const parseRel = (): IrExpr => {
-    let left = parseAdd()
+  const parseRel = async (): Promise<IrExpr> => {
+    let left = await parseAdd()
     while (true) {
-      if (eatOp("<")) left = { kind: "binop", op: "<", left, right: parseAdd() }
-      else if (eatOp("<=")) left = { kind: "binop", op: "<=", left, right: parseAdd() }
-      else if (eatOp(">")) left = { kind: "binop", op: ">", left, right: parseAdd() }
-      else if (eatOp(">=")) left = { kind: "binop", op: ">=", left, right: parseAdd() }
+      if (eatOp("<")) left = { kind: "binop", op: "<", left, right: await parseAdd() }
+      else if (eatOp("<=")) left = { kind: "binop", op: "<=", left, right: await parseAdd() }
+      else if (eatOp(">")) left = { kind: "binop", op: ">", left, right: await parseAdd() }
+      else if (eatOp(">=")) left = { kind: "binop", op: ">=", left, right: await parseAdd() }
       else if (peek().kind === "id" && peek().text === "in") {
         next()
-        left = { kind: "binop", op: "in", left, right: parseAdd() }
+        left = { kind: "binop", op: "in", left, right: await parseAdd() }
       } else if (peek().kind === "op" && peek().text === "!" && toks[pos + 1]?.text === "in") {
         next()
         next()
-        left = { kind: "binop", op: "!in", left, right: parseAdd() }
+        left = { kind: "binop", op: "!in", left, right: await parseAdd() }
       } else break
     }
     return left
   }
-  const parseAdd = (): IrExpr => {
-    let left = parseMul()
+  const parseAdd = async (): Promise<IrExpr> => {
+    let left = await parseMul()
     while (true) {
-      if (eatOp("+")) left = { kind: "binop", op: "+", left, right: parseMul() }
-      else if (eatOp("-")) left = { kind: "binop", op: "-", left, right: parseMul() }
+      if (eatOp("+")) left = { kind: "binop", op: "+", left, right: await parseMul() }
+      else if (eatOp("-")) left = { kind: "binop", op: "-", left, right: await parseMul() }
       else break
     }
     return left
   }
-  const parseMul = (): IrExpr => {
-    let left = parseUnary()
+  const parseMul = async (): Promise<IrExpr> => {
+    let left = await parseUnary()
     while (true) {
-      if (eatOp("*")) left = { kind: "binop", op: "*", left, right: parseUnary() }
-      else if (eatOp("/")) left = { kind: "binop", op: "/", left, right: parseUnary() }
-      else if (eatOp("%")) left = { kind: "binop", op: "%", left, right: parseUnary() }
+      if (eatOp("*")) left = { kind: "binop", op: "*", left, right: await parseUnary() }
+      else if (eatOp("/")) left = { kind: "binop", op: "/", left, right: await parseUnary() }
+      else if (eatOp("%")) left = { kind: "binop", op: "%", left, right: await parseUnary() }
       else break
     }
     return left
   }
-  const parseUnary = (): IrExpr => {
-    if (eatOp("!")) return { kind: "unop", op: "!", expr: parseUnary() }
-    if (eatOp("-")) return { kind: "unop", op: "-", expr: parseUnary() }
-    return parsePow()
+  const parseUnary = async (): Promise<IrExpr> => {
+    if (eatOp("!")) return { kind: "unop", op: "!", expr: await parseUnary() }
+    if (eatOp("-")) return { kind: "unop", op: "-", expr: await parseUnary() }
+    return await parsePow()
   }
-  const parsePow = (): IrExpr => {
-    const base = parsePostfix()
+  const parsePow = async (): Promise<IrExpr> => {
+    const base = await parsePostfix()
     if (eatOp("**")) {
       ctx.usePrelude("IntPow")
-      return { kind: "call", name: "IntPow", args: [base, parseUnary()] }
+      return { kind: "call", name: "IntPow", args: [base, await parseUnary()] }
     }
     return base
   }
@@ -257,14 +257,14 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
     if (/^[a-zA-Z][a-zA-Z0-9_]*$/.test(trimmed)) return { kind: "named", name: trimmed }
     throw new SyntaxError("Unsupported quantifier type")
   }
-  const withBoundVars = (vars: readonly { name: string }[], fn: () => IrExpr): IrExpr => {
+  const withBoundVars = async (vars: readonly { name: string }[], fn: () => IrExpr | Promise<IrExpr>): Promise<IrExpr> => {
     const added = vars.map((v) => v.name).filter((n) => !boundVars.has(n))
     for (const n of added) boundVars.add(n)
-    const body = fn()
+    const body = await fn()
     for (const n of added) boundVars.delete(n)
     return body
   }
-  const parseQuant = (q: "forall" | "exists"): IrExpr => {
+  const parseQuant = async (q: "forall" | "exists"): Promise<IrExpr> => {
     if (eatOp("(")) {
       const vars: { name: string; type?: import("./types").IrType }[] = []
       while (peek().kind === "id") {
@@ -286,7 +286,7 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
       }
       if (vars.length === 0) throw new SyntaxError("Missing quantifier binder")
       const qVars = vars
-      const body = withBoundVars(qVars, parseIff)
+      const body = await withBoundVars(qVars, parseIff)
       expectOp(")")
       return { kind: "quant", quantifier: q, vars: qVars, body }
     }
@@ -304,19 +304,19 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
     }
     if (vars.length === 0) throw new SyntaxError("Missing quantifier binder")
     expectOp("::")
-    return { kind: "quant", quantifier: q, vars, body: withBoundVars(vars, parseIff) }
+    return { kind: "quant", quantifier: q, vars, body: await withBoundVars(vars, parseIff) }
   }
-  const parseArgs = (): IrExpr[] => {
+  const parseArgs = async (): Promise<IrExpr[]> => {
     const args: IrExpr[] = []
     if (!eatOp(")")) {
       do {
-        args.push(parseIff())
+        args.push(await parseIff())
       } while (eatOp(","))
       expectOp(")")
     }
     return args
   }
-  const parsePrimary = (): IrExpr => {
+  const parsePrimary = async (): Promise<IrExpr> => {
     const tok = peek()
     if (tok.kind === "num") {
       next()
@@ -334,7 +334,7 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
     }
     if (tok.kind === "op" && tok.text === "(") {
       next()
-      const inner = parseIff()
+      const inner = await parseIff()
       expectOp(")")
       return inner
     }
@@ -343,7 +343,7 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
       const elems: IrExpr[] = []
       if (!eatOp("]")) {
         do {
-          elems.push(parseIff())
+          elems.push(await parseIff())
         } while (eatOp(","))
         expectOp("]")
       }
@@ -354,7 +354,7 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
       const elems: IrExpr[] = []
       if (!eatOp("}")) {
         do {
-          elems.push(parseIff())
+          elems.push(await parseIff())
         } while (eatOp(","))
         expectOp("}")
       }
@@ -362,7 +362,7 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
     }
     if (tok.kind === "op" && tok.text === "|") {
       next()
-      const inner = parseIff()
+      const inner = await parseIff()
       expectOp("|")
       return { kind: "len", target: inner }
     }
@@ -374,15 +374,15 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
       if (tok.text === "false") return { kind: "bool", value: false }
       if (tok.text === "null") return { kind: "null", isUndefined: false }
       if (tok.text === "undefined") return { kind: "null", isUndefined: true }
-      if (tok.text === "forall" || tok.text === "exists") return parseQuant(tok.text)
+      if (tok.text === "forall" || tok.text === "exists") return await parseQuant(tok.text)
       if (tok.text === "old" && eatOp("(")) {
-        const inner = parseIff()
+        const inner = await parseIff()
         expectOp(")")
         return { kind: "old", expr: inner }
       }
       if (eatOp("(")) {
-        const args = parseArgs()
-        const intrinsic = boundVars.has(tok.text) ? undefined : ctx.lowerIntrinsic?.(tok.text, undefined, args)
+        const args = await parseArgs()
+        const intrinsic = boundVars.has(tok.text) ? undefined : await ctx.lowerIntrinsic?.(tok.text, undefined, args)
         return intrinsic ?? { kind: "call", name: tok.text, args }
       }
       return { kind: "var", name: tok.text }
@@ -392,18 +392,18 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
   // Resolve the base before constructing a field, element or method. Once
   // wrapped in a postfix expression a free variable no longer matches here.
   const isLocal = (name: string) => boundVars.has(name) || ctx.varTypes?.has(name)
-  const resolveBase = (e: IrExpr): IrExpr => (e.kind === "var" && !isLocal(e.name) ? (ctx.lowerConstant?.(e.name) ?? e) : e)
-  const intrinsicMethod = (receiver: IrExpr, prop: string, args: readonly IrExpr[]): IrExpr | undefined => {
+  const resolveBase = async (e: IrExpr): Promise<IrExpr> => (e.kind === "var" && !isLocal(e.name) ? ((await ctx.lowerConstant?.(e.name)) ?? e) : e)
+  const intrinsicMethod = async (receiver: IrExpr, prop: string, args: readonly IrExpr[]): Promise<IrExpr | undefined> => {
     if (receiver.kind !== "var" || isLocal(receiver.name)) return undefined
-    if (ctx.lowerIntrinsic) return ctx.lowerIntrinsic(receiver.name, prop, args)
+    if (ctx.lowerIntrinsic) return await ctx.lowerIntrinsic(receiver.name, prop, args)
     if (receiver.name !== "Number" || ctx.varTypes?.has(receiver.name) || args.length !== 1) return undefined
     const name = NUMBER_PREDICATES[prop]
     if (typeof name !== "string") return undefined
     if (name === "IsSafeInt") ctx.usePrelude(name)
     return { kind: "call", name, args }
   }
-  const parsePostfix = (): IrExpr => {
-    let expr = parsePrimary()
+  const parsePostfix = async (): Promise<IrExpr> => {
+    let expr = await parsePrimary()
     while (true) {
       // A TypeScript non-null assertion has no runtime effect. Leave
       // the separate "! in" operator for the relational parser.
@@ -418,48 +418,48 @@ const parseExpression = (src: string, ctx: ContractExprCtx): IrExpr => {
         const prop = next().text
         if (eatOp("(")) {
           if (optional) throw new SyntaxError("Optional method calls need a conditional receiver")
-          const args = parseArgs()
-          const builtin = intrinsicMethod(expr, prop, args)
+          const args = await parseArgs()
+          const builtin = await intrinsicMethod(expr, prop, args)
           if (builtin !== undefined) {
             expr = builtin
             continue
           }
-          expr = resolveBase(expr)
-          const lowered = ctx.lowerMethod?.(expr, prop, args, ctx.usePrelude, ctx.varTypes)
+          expr = await resolveBase(expr)
+          const lowered = await ctx.lowerMethod?.(expr, prop, args, ctx.usePrelude, ctx.varTypes)
           if (lowered !== undefined) {
             expr = lowered
           } else {
             expr = { kind: "call", name: prop, args: [expr, ...args] }
           }
         } else {
-          const builtin = expr.kind === "var" && !isLocal(expr.name) ? ctx.lowerConstant?.(expr.name, prop) : undefined
-          expr = builtin ?? { kind: "field", target: resolveBase(expr), field: prop, access }
+          const builtin = expr.kind === "var" && !isLocal(expr.name) ? await ctx.lowerConstant?.(expr.name, prop) : undefined
+          expr = builtin ?? { kind: "field", target: await resolveBase(expr), field: prop, access }
         }
       } else if (eatOp("[")) {
-        const idx = parseIff()
+        const idx = await parseIff()
         expectOp("]")
         if (eatOp("(")) {
           if (optional || idx.kind !== "string") throw new SyntaxError("Computed contract calls need a fixed method name")
-          const args = parseArgs()
-          const builtin = intrinsicMethod(expr, idx.value, args)
-          expr = resolveBase(expr)
-          expr = builtin ?? ctx.lowerMethod?.(expr, idx.value, args, ctx.usePrelude, ctx.varTypes) ?? { kind: "call", name: idx.value, args: [expr, ...args] }
+          const args = await parseArgs()
+          const builtin = await intrinsicMethod(expr, idx.value, args)
+          expr = await resolveBase(expr)
+          expr = builtin ?? (await ctx.lowerMethod?.(expr, idx.value, args, ctx.usePrelude, ctx.varTypes)) ?? { kind: "call", name: idx.value, args: [expr, ...args] }
         } else {
-          expr = { kind: "index", target: resolveBase(expr), index: idx, access }
+          expr = { kind: "index", target: await resolveBase(expr), index: idx, access }
         }
       } else break
     }
-    return resolveBase(expr)
+    return await resolveBase(expr)
   }
-  const parsed = parseIff()
+  const parsed = await parseIff()
   if (peek().kind !== "eof") throw new SyntaxError("Unexpected token in contract")
   return parsed
 }
 
 /** Never prove a prefix of the property or turn a missing expression into true. */
-export const parseContractExpr = (src: string, ctx: ContractExprCtx): IrExpr => {
+export const parseContractExpr = async (src: string, ctx: ContractExprCtx): Promise<IrExpr> => {
   try {
-    return parseExpression(src, ctx)
+    return await parseExpression(src, ctx)
   } catch (e) {
     if (!(e instanceof SyntaxError)) throw e
     return { kind: "raw", code: "/* unparsed contract */ __Unlowerable__" }

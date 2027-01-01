@@ -26,7 +26,7 @@ import type { EngineCheckResult, ProjectSnapshot, RuleContext, RuleDiagnostic, S
 export interface EngineProviders {
   readonly signal?: AbortSignal
   readonly ast?: (relPath: string, source: string) => unknown
-  readonly parseAst?: (relPath: string, source: string) => PluginAstFile | undefined
+  readonly parseAst?: (relPath: string, source: string) => Promise<PluginAstFile | undefined>
   readonly ts?: TsModule
   readonly astCache?: SharedAstCache
   readonly hir?: (relPath: string, source: string) => unknown
@@ -88,7 +88,7 @@ const enforceProofReceipt = (rule: ScreenproofRule, diag: RuleDiagnostic, trustB
 
 const createContextCache = (project: ProjectSnapshot, providers: EngineProviders, defaultTimeoutMs: number | undefined, preloadedTs: TsModule | undefined) => {
   const astCache = new Map<string, unknown>()
-  const parsedAstCache = new Map<string, { readonly code: string; readonly file: PluginAstFile }>()
+  const parsedAstCache = new Map<string, { readonly code: string; readonly file: Promise<PluginAstFile | undefined> }>()
   const sharedTsAstCache = providers.astCache ?? (preloadedTs !== undefined ? createAstCache(preloadedTs) : undefined)
   const hirCache = new Map<string, unknown>()
   const viewCache = new Map<string, unknown>()
@@ -102,18 +102,18 @@ const createContextCache = (project: ProjectSnapshot, providers: EngineProviders
     cache.set(rel, parsed)
     return parsed
   }
-  const parseAst = (rel: string): PluginAstFile | undefined => {
+  const parseAst = async (rel: string): Promise<PluginAstFile | undefined> => {
     const src = project.readFile(rel)
     if (src === undefined) return undefined
     const hit = parsedAstCache.get(rel)
-    if (hit !== undefined && hit.code === src) return hit.file
+    if (hit !== undefined && hit.code === src) return await hit.file
     const parsed = providers.parseAst
       ? providers.parseAst(rel, src)
       : preloadedTs !== undefined
         ? createPluginAstSync(preloadedTs, rel, src, undefined, sharedTsAstCache)
         : undefined
-    if (parsed !== undefined) parsedAstCache.set(rel, { code: src, file: parsed })
-    return parsed
+    if (parsed !== undefined) parsedAstCache.set(rel, { code: src, file: Promise.resolve(parsed) })
+    return await parsed
   }
   const runSmt = (smt2: string, opts?: SmtCheckOptions): Promise<Omit<EngineCheckResult, "receipt">> => {
     const resolvedTimeout = opts?.timeoutMs ?? defaultTimeoutMs
@@ -229,9 +229,9 @@ const buildRuleContext = (
     ast: (rel) => readIr("ast", rel, cache.ast),
     ...(cache.hasParseAst
       ? {
-          parseAst: (rel: string) => {
+          parseAst: async (rel: string) => {
             checkNeed("ast")
-            return cache.parseAst(rel)
+            return await cache.parseAst(rel)
           },
         }
       : {}),

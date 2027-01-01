@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const check = (code: string) =>
+const check = async (code: string) =>
   verifyTsModuleWithBayleaf(code, {
     filePath: "counter.ts",
     resolveImports: false,

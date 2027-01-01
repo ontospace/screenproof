@@ -10,7 +10,7 @@ export function read(ticket: Ticket): string | undefined {
 }
 `
 
-const verify = (code: string) =>
+const verify = async (code: string) =>
   verifyTsModuleWithBayleaf(code, {
     filePath: "optional-field-access.ts",
     backend: "native",

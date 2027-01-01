@@ -41,7 +41,7 @@ describe("framework plugins", () => {
           remediation: "Use toRefs(props).",
         },
       ],
-      cue: (ctx) => ctx.codeFiles.some((f) => f.code.includes("defineProps")),
+      cue: async (ctx) => ctx.codeFiles.some((f) => f.code.includes("defineProps")),
       verify: async (ctx) => ({
         findings: [
           {

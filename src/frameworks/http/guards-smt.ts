@@ -1,6 +1,6 @@
 // Z3 QF_S query builders and memoized witness synthesis helpers for HTTP SSRF and path traversal guards.
 import { readSmtString } from "../../verify/smt-output"
-import type tsM from "typescript"
+import type * as tsM from "../../lang/ts"
 import type { ProofLevel } from "../../receipt"
 import { unwrapExpr, type TsExpression, type TsModule } from "../../verify/ast-utils"
 import type { VcCache } from "../../verify/cache"
@@ -349,11 +349,11 @@ export interface AllowlistInfo {
 
 /** Symbol-aware resolution hooks used by guard condition matchers. */
 export interface GuardResolver {
-  readonly keyOf: (node: TsExpression) => string | undefined
-  readonly constStr: (node: TsExpression) => string | undefined
-  readonly allowlist?: (node: TsExpression) => AllowlistInfo | undefined
-  readonly isStandard?: (node: TsExpression, name: "URL" | "Set") => boolean
-  readonly isParsedUrl?: (node: TsExpression) => boolean
+  readonly keyOf: (node: TsExpression) => Promise<string | undefined>
+  readonly constStr: (node: TsExpression) => Promise<string | undefined>
+  readonly allowlist?: (node: TsExpression) => Promise<AllowlistInfo | undefined>
+  readonly isStandard?: (node: TsExpression, name: "URL" | "Set") => Promise<boolean>
+  readonly isParsedUrl?: (node: TsExpression) => Promise<boolean>
 }
 
 const HOSTNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/
@@ -363,11 +363,11 @@ const isStrLitLike = (ts: TsModule, e: tsM.Node | undefined): e is tsM.StringLit
 
 /** Resolver keyed by identifier text that only trusts inline string literals. */
 export const syntacticResolver = (ts: TsModule): GuardResolver => ({
-  keyOf: (n) => {
+  keyOf: async (n) => {
     const e = unwrapExpr(ts, n)
     return ts.isIdentifier(e) ? e.text : undefined
   },
-  constStr: (n) => {
+  constStr: async (n) => {
     const e = unwrapExpr(ts, n)
     return isStrLitLike(ts, e) ? e.text : undefined
   },
@@ -382,11 +382,11 @@ export const isValidAllowlistEntry = (val: string, kind: "hostname" | "origin"):
   return m[2] === undefined || Number(m[2]) <= 65535
 }
 
-const arrayEntries = (ts: TsModule, arr: tsM.ArrayLiteralExpression, r: GuardResolver): readonly string[] | undefined => {
+const arrayEntries = async (ts: TsModule, arr: tsM.ArrayLiteralExpression, r: GuardResolver): Promise<readonly string[] | undefined> => {
   const out: string[] = []
   for (const elem of arr.elements) {
     if (ts.isSpreadElement(elem) || ts.isOmittedExpression(elem)) return undefined
-    const str = r.constStr(elem)
+    const str = await r.constStr(elem)
     if (str === undefined) return undefined
     out.push(str)
   }
@@ -394,27 +394,27 @@ const arrayEntries = (ts: TsModule, arr: tsM.ArrayLiteralExpression, r: GuardRes
 }
 
 /** Extract a constant Set or Array allowlist from an inline initializer or a resolver-bound reference. */
-export const extractAllowlistInit = (ts: TsModule, raw: TsExpression, r: GuardResolver): AllowlistInfo | undefined => {
+export const extractAllowlistInit = async (ts: TsModule, raw: TsExpression, r: GuardResolver): Promise<AllowlistInfo | undefined> => {
   const e = unwrapExpr(ts, raw)
   if (ts.isArrayLiteralExpression(e)) {
-    const entries = arrayEntries(ts, e, r)
+    const entries = await arrayEntries(ts, e, r)
     return entries !== undefined ? { kind: "array", entries, keys: [] } : undefined
   }
-  if (ts.isNewExpression(e) && (r.isStandard?.(e.expression, "Set") ?? (ts.isIdentifier(e.expression) && e.expression.text === "Set")) && e.arguments?.length === 1) {
+  if (ts.isNewExpression(e) && ((await r.isStandard?.(e.expression, "Set")) ?? (ts.isIdentifier(e.expression) && e.expression.text === "Set")) && e.arguments?.length === 1) {
     const arg = unwrapExpr(ts, e.arguments[0]!)
     if (ts.isArrayLiteralExpression(arg)) {
-      const entries = arrayEntries(ts, arg, r)
+      const entries = await arrayEntries(ts, arg, r)
       return entries !== undefined ? { kind: "set", entries, keys: [] } : undefined
     }
-    const ref = r.allowlist?.(arg)
+    const ref = await r.allowlist?.(arg)
     return ref !== undefined ? { kind: "set", entries: ref.entries, keys: ref.keys } : undefined
   }
-  return r.allowlist?.(e)
+  return await r.allowlist?.(e)
 }
 
-const isNewUrlExpr = (ts: TsModule, raw: TsExpression, r: GuardResolver): raw is tsM.NewExpression => {
+const isNewUrlExpr = async (ts: TsModule, raw: TsExpression, r: GuardResolver): Promise<boolean> => {
   const e = unwrapExpr(ts, raw)
-  return ts.isNewExpression(e) && (r.isStandard?.(e.expression, "URL") ?? (ts.isIdentifier(e.expression) && e.expression.text === "URL"))
+  return ts.isNewExpression(e) && ((await r.isStandard?.(e.expression, "URL")) ?? (ts.isIdentifier(e.expression) && e.expression.text === "URL"))
 }
 
 const rootNodeOf = (ts: TsModule, raw: TsExpression): TsExpression | undefined => {
@@ -423,20 +423,20 @@ const rootNodeOf = (ts: TsModule, raw: TsExpression): TsExpression | undefined =
   return ts.isPropertyAccessExpression(e) ? rootNodeOf(ts, e.expression) : undefined
 }
 
-const originAccessOfExpr = (ts: TsModule, raw: TsExpression, r: GuardResolver): { readonly target: string; readonly kind: "hostname" | "origin" } | undefined => {
+const originAccessOfExpr = async (ts: TsModule, raw: TsExpression, r: GuardResolver): Promise<{ readonly target: string; readonly kind: "hostname" | "origin" } | undefined> => {
   const e = unwrapExpr(ts, raw)
   if (!ts.isPropertyAccessExpression(e) || (e.name.text !== "origin" && e.name.text !== "hostname")) return undefined
   const kind = e.name.text
   const obj = unwrapExpr(ts, e.expression)
-  if (isNewUrlExpr(ts, obj, r)) {
+  if (ts.isNewExpression(obj) && (await isNewUrlExpr(ts, obj, r))) {
     if (obj.arguments?.length !== 1) return undefined
     const arg0 = obj.arguments?.[0]
-    const key = arg0 !== undefined ? r.keyOf(arg0) : undefined
+    const key = arg0 !== undefined ? await r.keyOf(arg0) : undefined
     return key !== undefined ? { target: key, kind } : undefined
   }
-  if (r.isParsedUrl !== undefined && !r.isParsedUrl(obj)) return undefined
+  if (r.isParsedUrl !== undefined && !(await r.isParsedUrl(obj))) return undefined
   const root = rootNodeOf(ts, obj)
-  const key = root !== undefined ? r.keyOf(root) : undefined
+  const key = root !== undefined ? await r.keyOf(root) : undefined
   return key !== undefined ? { target: key, kind } : undefined
 }
 
@@ -446,34 +446,34 @@ const originOpPolarity = (ts: TsModule, op: tsM.SyntaxKind): boolean | undefined
   return undefined
 }
 
-const isTrustedOriginConst = (raw: TsExpression, kind: "hostname" | "origin", r: GuardResolver): boolean => {
-  const val = r.constStr(raw)
+const isTrustedOriginConst = async (raw: TsExpression, kind: "hostname" | "origin", r: GuardResolver): Promise<boolean> => {
+  const val = await r.constStr(raw)
   return val !== undefined && isValidAllowlistEntry(val, kind)
 }
 
 /** Return the URL key proven equal to a trusted constant origin/hostname under branch polarity `invert`. */
-export const matchSafeOriginTarget = (ts: TsModule, cond: TsExpression, invert: boolean, r: GuardResolver = syntacticResolver(ts)): string | undefined => {
+export const matchSafeOriginTarget = async (ts: TsModule, cond: TsExpression, invert: boolean, r: GuardResolver = syntacticResolver(ts)): Promise<string | undefined> => {
   if (!ts.isBinaryExpression(cond)) return undefined
   const opIsEq = originOpPolarity(ts, cond.operatorToken.kind)
   if (opIsEq === undefined || opIsEq === invert) return undefined
-  const lhs = originAccessOfExpr(ts, cond.left, r)
-  if (lhs !== undefined && isTrustedOriginConst(cond.right, lhs.kind, r)) return lhs.target
-  const rhs = originAccessOfExpr(ts, cond.right, r)
-  return rhs !== undefined && isTrustedOriginConst(cond.left, rhs.kind, r) ? rhs.target : undefined
+  const lhs = await originAccessOfExpr(ts, cond.left, r)
+  if (lhs !== undefined && (await isTrustedOriginConst(cond.right, lhs.kind, r))) return lhs.target
+  const rhs = await originAccessOfExpr(ts, cond.right, r)
+  return rhs !== undefined && (await isTrustedOriginConst(cond.left, rhs.kind, r)) ? rhs.target : undefined
 }
 
 /** Return the URL key and allowlist proven by a positive `Set.has` / `Array.includes` hostname or origin check. */
-export const matchSafeOriginAllowlistCall = (
+export const matchSafeOriginAllowlistCall = async (
   ts: TsModule,
   call: tsM.CallExpression,
   invert: boolean,
   r: GuardResolver
-): { readonly target: string; readonly info: AllowlistInfo } | undefined => {
+): Promise<{ readonly target: string; readonly info: AllowlistInfo } | undefined> => {
   if (invert || !ts.isPropertyAccessExpression(call.expression) || call.arguments.length !== 1) return undefined
   const method = call.expression.name.text
   if (method !== "has" && method !== "includes") return undefined
-  const access = originAccessOfExpr(ts, call.arguments[0]!, r)
-  const info = access !== undefined ? extractAllowlistInit(ts, call.expression.expression, r) : undefined
+  const access = await originAccessOfExpr(ts, call.arguments[0]!, r)
+  const info = access !== undefined ? await extractAllowlistInit(ts, call.expression.expression, r) : undefined
   if (access === undefined || info === undefined) return undefined
   if ((method === "has") !== (info.kind === "set")) return undefined
   return info.entries.every((e) => isValidAllowlistEntry(e, access.kind)) ? { target: access.target, info } : undefined

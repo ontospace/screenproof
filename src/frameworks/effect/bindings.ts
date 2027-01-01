@@ -1,4 +1,6 @@
-import type { Expression, FunctionLikeDeclaration, Identifier, Node, ObjectLiteralExpression, SourceFile, VariableDeclaration } from "typescript"
+import { heritageExpression } from "../../lang/ts"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type { Expression, FunctionLikeDeclaration, Identifier, Node, ObjectLiteralExpression, SourceFile, VariableDeclaration } from "../../lang/ts"
 import { unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 
@@ -8,15 +10,15 @@ export const isEffectModule = (name: string): boolean => name === "effect" || na
 export interface EffectBindings {
   readonly program: DataflowProgram
   readonly hasImport: (file: SourceFile) => boolean
-  readonly path: (expression: Expression | undefined) => string | undefined
-  readonly identity: (node: Node) => string | undefined
-  readonly bindingIdentity: (expression: Expression) => string | undefined
-  readonly constValue: (expression: Expression) => Expression
-  readonly declaredBeforeUse: (node: Identifier) => boolean
-  readonly functionOf: (expression: Expression) => FunctionLikeDeclaration | undefined
-  readonly tag: (expression: Expression | undefined) => string | undefined
-  readonly props: (expression: Expression | undefined) => ReadonlyMap<string, Expression | FunctionLikeDeclaration> | undefined
-  readonly key: (expression: Expression | undefined) => string | undefined
+  readonly path: (expression: Expression | undefined) => Promise<string | undefined>
+  readonly identity: (node: Node) => Promise<string | undefined>
+  readonly bindingIdentity: (expression: Expression) => Promise<string | undefined>
+  readonly constValue: (expression: Expression) => Promise<Expression>
+  readonly declaredBeforeUse: (node: Identifier) => Promise<boolean>
+  readonly functionOf: (expression: Expression) => Promise<FunctionLikeDeclaration | undefined>
+  readonly tag: (expression: Expression | undefined) => Promise<string | undefined>
+  readonly props: (expression: Expression | undefined) => Promise<ReadonlyMap<string, Expression | FunctionLikeDeclaration> | undefined>
+  readonly key: (expression: Expression | undefined) => Promise<string | undefined>
 }
 
 export const createEffectBindings = (program: DataflowProgram): EffectBindings => {
@@ -35,46 +37,46 @@ export const createEffectBindings = (program: DataflowProgram): EffectBindings =
     const canonical = isUiModule(module) ? `UI.${submodule}` : module.startsWith("effect/") ? submodule : `${module}::`
     return name === undefined || name === "default" ? canonical : `${canonical}.${name}`
   }
-  const declaration = (node: Node): Node | undefined => {
-    const sym = program.symbolOf(node)
+  const declaration = async (node: Node): Promise<Node | undefined> => {
+    const sym = await program.symbolOf(node)
     return sym?.valueDeclaration ?? sym?.declarations?.[0]
   }
   const constInitializer = (d: Node | undefined): Expression | undefined =>
     d !== undefined && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && (d.parent.flags & ts.NodeFlags.Const) !== 0 ? d.initializer : undefined
-  const declaredBeforeUse = (node: Identifier): boolean => {
-    const d = declaration(node)
+  const declaredBeforeUse = async (node: Identifier): Promise<boolean> => {
+    const d = await declaration(node)
     return d === undefined || d.getSourceFile() !== node.getSourceFile() || !ts.isVariableDeclaration(d) || d.end <= node.pos
   }
-  const pathOf = (expression: Expression | undefined, seen: Set<Node>): string | undefined => {
+  const pathOf = async (expression: Expression | undefined, seen: Set<Node>): Promise<string | undefined> => {
     if (expression === undefined) return undefined
     const expr = unwrapExpr(ts, expression)
     if (seen.has(expr)) return undefined
     seen.add(expr)
     if (ts.isIdentifier(expr)) {
-      const d = declaration(expr)
-      if (d === undefined || !declaredBeforeUse(expr)) return undefined
-      if (ts.isImportSpecifier(d) && !d.isTypeOnly && !d.parent.parent.isTypeOnly) {
+      const d = await declaration(expr)
+      if (d === undefined || !(await declaredBeforeUse(expr))) return undefined
+      if (ts.isImportSpecifier(d) && !d.isTypeOnly && !isTypeOnlyImport(d.parent.parent)) {
         const module = moduleName(d)
         return module !== undefined ? baseOfImport(module, (d.propertyName ?? d.name).text) : undefined
       }
-      if (ts.isNamespaceImport(d) || (ts.isImportClause(d) && !d.isTypeOnly)) {
-        if (ts.isNamespaceImport(d) && d.parent.isTypeOnly) return undefined
+      if (ts.isNamespaceImport(d) || (ts.isImportClause(d) && !isTypeOnlyImport(d))) {
+        if (ts.isNamespaceImport(d) && isTypeOnlyImport(d.parent)) return undefined
         const module = moduleName(d)
         return module !== undefined ? baseOfImport(module) : undefined
       }
-      if (ts.isBindingElement(d) && ts.isIdentifier(d.name) && !d.dotDotDotToken && d.initializer === undefined && ts.isVariableDeclaration(d.parent.parent)) {
-        const n = d.propertyName ?? d.name
+      if (ts.isBindingElement(d) && ts.isIdentifier(d.name!) && !d.dotDotDotToken && d.initializer === undefined && ts.isVariableDeclaration(d.parent.parent)) {
+        const n = d.propertyName ?? d.name!
         const key = ts.isIdentifier(n) || ts.isStringLiteral(n) ? n.text : undefined
-        const base = pathOf(constInitializer(d.parent.parent), seen)
+        const base = await pathOf(constInitializer(d.parent.parent), seen)
         return member(base, key)
       }
-      return pathOf(constInitializer(d), seen)
+      return await pathOf(constInitializer(d), seen)
     }
     if (ts.isPropertyAccessExpression(expr) && expr.questionDotToken === undefined) {
-      return member(pathOf(expr.expression, seen), expr.name.text)
+      return member(await pathOf(expr.expression, seen), expr.name.text)
     }
     if (ts.isElementAccessExpression(expr) && expr.questionDotToken === undefined && ts.isStringLiteral(expr.argumentExpression)) {
-      return member(pathOf(expr.expression, seen), expr.argumentExpression.text)
+      return member(await pathOf(expr.expression, seen), expr.argumentExpression.text)
     }
     return undefined
   }
@@ -84,67 +86,67 @@ export const createEffectBindings = (program: DataflowProgram): EffectBindings =
     if (base === "effect-ui::") return `UI.${key}`
     return `${base}.${key}`
   }
-  const path = (expr: Expression | undefined): string | undefined => pathOf(expr, new Set())
-  const constValue = (expression: Expression): Expression => {
+  const path = async (expr: Expression | undefined): Promise<string | undefined> => await pathOf(expr, new Set())
+  const constValue = async (expression: Expression): Promise<Expression> => {
     const seen = new Set<Expression>()
     let expr = unwrapExpr(ts, expression)
-    while (ts.isIdentifier(expr) && declaredBeforeUse(expr) && !seen.has(expr)) {
+    while (ts.isIdentifier(expr) && (await declaredBeforeUse(expr)) && !seen.has(expr)) {
       seen.add(expr)
-      const next = constInitializer(declaration(expr))
+      const next = constInitializer(await declaration(expr))
       if (next === undefined) break
       expr = unwrapExpr(ts, next)
     }
     return expr
   }
-  const bindingIdentity = (expression: Expression): string | undefined => {
+  const bindingIdentity = async (expression: Expression): Promise<string | undefined> => {
     const seen = new Set<Expression>()
     let expr = unwrapExpr(ts, expression)
-    while (ts.isIdentifier(expr) && declaredBeforeUse(expr) && !seen.has(expr)) {
+    while (ts.isIdentifier(expr) && (await declaredBeforeUse(expr)) && !seen.has(expr)) {
       seen.add(expr)
-      const next = constInitializer(declaration(expr))
+      const next = constInitializer(await declaration(expr))
       const value = next === undefined ? undefined : unwrapExpr(ts, next)
-      if (value === undefined || !ts.isIdentifier(value)) return program.symbolId(expr)
+      if (value === undefined || !ts.isIdentifier(value)) return await program.symbolId(expr)
       expr = value
     }
     return undefined
   }
-  const key = (expression: Expression | undefined): string | undefined => {
+  const key = async (expression: Expression | undefined): Promise<string | undefined> => {
     if (expression === undefined) return undefined
-    const v = constValue(expression)
+    const v = await constValue(expression)
     return ts.isStringLiteralLike(v) ? v.text : undefined
   }
-  const ctorKey = (expr: Expression): string | undefined => {
+  const ctorKey = async (expr: Expression): Promise<string | undefined> => {
     const call = unwrapExpr(ts, expr)
     if (!ts.isCallExpression(call)) return undefined
     const inner = unwrapExpr(ts, call.expression)
-    const p = ts.isCallExpression(inner) ? path(inner.expression) : path(inner)
+    const p = ts.isCallExpression(inner) ? await path(inner.expression) : await path(inner)
     if (p !== "Context.Tag" && p !== "Context.GenericTag" && p !== "Context.Service") return undefined
-    return key(call.arguments[0])
+    return await key(call.arguments[0])
   }
-  const tag = (expr: Expression | undefined): string | undefined => {
+  const tag = async (expr: Expression | undefined): Promise<string | undefined> => {
     if (expr === undefined) return undefined
-    const v = constValue(expr)
-    if (ts.isCallExpression(v)) return ctorKey(v)
+    const v = await constValue(expr)
+    if (ts.isCallExpression(v)) return await ctorKey(v)
     if (!ts.isIdentifier(v) && !ts.isPropertyAccessExpression(v)) return undefined
-    const d = declaration(v)
+    const d = await declaration(v)
     if (d !== undefined && (ts.isClassDeclaration(d) || ts.isClassExpression(d))) {
       for (const h of d.heritageClauses ?? []) {
         if (h.token !== ts.SyntaxKind.ExtendsKeyword) continue
         for (const t of h.types) {
-          const k = ctorKey(t.expression)
+          const k = await ctorKey(heritageExpression(t) as Expression)
           if (k !== undefined) return k
         }
       }
     }
     return undefined
   }
-  const functionOf = (expression: Expression): FunctionLikeDeclaration | undefined => {
-    const v = constValue(expression)
+  const functionOf = async (expression: Expression): Promise<FunctionLikeDeclaration | undefined> => {
+    const v = await constValue(expression)
     if (ts.isFunctionExpression(v) || ts.isArrowFunction(v)) return v
-    const d = declaration(v)
+    const d = await declaration(v)
     return d !== undefined && ts.isFunctionDeclaration(d) && d.body !== undefined ? d : undefined
   }
-  const props = (expression: Expression | undefined): ReadonlyMap<string, Expression | FunctionLikeDeclaration> | undefined => {
+  const props = async (expression: Expression | undefined): Promise<ReadonlyMap<string, Expression | FunctionLikeDeclaration> | undefined> => {
     if (expression === undefined) return undefined
     const obj = unwrapExpr(ts, expression)
     if (!ts.isObjectLiteralExpression(obj)) return undefined
@@ -156,7 +158,7 @@ export const createEffectBindings = (program: DataflowProgram): EffectBindings =
       if (k === undefined || k === "__proto__") return undefined
       if (ts.isPropertyAssignment(p)) entries.set(k, p.initializer)
       else if (ts.isShorthandPropertyAssignment(p)) {
-        const value = checker.getShorthandAssignmentValueSymbol(p)
+        const value = await checker.getShorthandAssignmentValueSymbol(p)
         const d = value?.valueDeclaration
         const v = constInitializer(d as VariableDeclaration | undefined)
         if (v === undefined) return undefined
@@ -166,7 +168,7 @@ export const createEffectBindings = (program: DataflowProgram): EffectBindings =
     return entries
   }
   const hasImport = (file: SourceFile): boolean =>
-    file.statements.some((s) => ts.isImportDeclaration(s) && !s.importClause?.isTypeOnly && ts.isStringLiteral(s.moduleSpecifier) && isEffectModule(s.moduleSpecifier.text))
+    file.statements.some((s) => ts.isImportDeclaration(s) && !isTypeOnlyImport(s.importClause) && ts.isStringLiteral(s.moduleSpecifier) && isEffectModule(s.moduleSpecifier.text))
   return { program, hasImport, path, identity: program.symbolId, bindingIdentity, constValue, declaredBeforeUse, functionOf, tag, props, key }
 }
 

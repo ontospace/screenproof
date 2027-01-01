@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 import { Opaque } from "./model"
 
 export type Primitive = number | bigint | string | boolean | null | undefined
@@ -144,9 +144,10 @@ export class LoopControl {
 }
 
 export type Effect = { readonly kind: "pause" } | { readonly kind: "wait" | "block"; readonly future: Future }
-export type Run<T = Value> = Generator<Effect, T, Value>
+export type Run<T = Value> = AsyncGenerator<Effect, T, Value>
 
-export const runAction = function* <T>(result: T | Run<T>): Run<T> {
+export const runAction = async function* <T>(pending: T | Promise<T> | Run<T>): Run<T> {
+  const result = await pending
   if (typeof result === "object" && result !== null && "next" in result && typeof result.next === "function") return yield* result as Run<T>
   return result as T
 }

@@ -1,5 +1,5 @@
 import { errorObject, runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { BrowserPromise, JavaScriptThrow, ParsedURL, type Value } from "../nav/values"
 import { CORS, type Member } from "./model"
@@ -58,47 +58,47 @@ export class Network {
   readonly uncertain = new Set<BodyValue>()
   constructor(readonly host: FetchHost) {}
 
-  request(input: Value, init: Value, site: Node): RequestValue {
+  async request(input: Value, init: Value, site: Node): Promise<RequestValue> {
     const { host } = this
     const prior = input instanceof RequestValue ? input : undefined
     const url = prior?.destination ?? host.origins.url(input, host.config.base.href, site)
     if (url.url!.username || url.url!.password) throw reqError()
-    const field = (key: string): Value => host.field(init, key, site)
-    const mode = enumeration(field("mode"), ["cors", "no-cors", "same-origin"], prior?.mode ?? "cors")
-    const credentials = enumeration(field("credentials"), ["omit", "same-origin", "include"], prior?.credentials ?? "same-origin")
-    const redirect = enumeration(field("redirect"), ["follow", "error", "manual"], prior?.redirect ?? "follow")
-    const requested = host.string(field("method") ?? prior?.method ?? "GET", site)
+    const field = async (key: string): Promise<Value> => await host.field(init, key, site)
+    const mode = enumeration(await field("mode"), ["cors", "no-cors", "same-origin"], prior?.mode ?? "cors")
+    const credentials = enumeration(await field("credentials"), ["omit", "same-origin", "include"], prior?.credentials ?? "same-origin")
+    const redirect = enumeration(await field("redirect"), ["follow", "error", "manual"], prior?.redirect ?? "follow")
+    const requested = host.string((await field("method")) ?? prior?.method ?? "GET", site)
     const uppercase = requested.toUpperCase()
     if (requested.length === 0 || [...requested].some((ch) => !methodCharacters.includes(ch)) || forbiddenMethods.has(uppercase)) throw reqError()
     const rawMethod = normalizedMethods.has(uppercase) ? uppercase : requested
     if (mode === "no-cors" && !simple.has(rawMethod)) throw reqError()
-    const header = createHeaders(host, field("headers") ?? prior?.requestHeaders, site, mode === "no-cors" ? "request-no-cors" : "request")
-    const inputBody = field("body")
+    const header = createHeaders(host, (await field("headers")) ?? prior?.requestHeaders, site, mode === "no-cors" ? "request-no-cors" : "request")
+    const inputBody = await field("body")
     if (inputBody != null && (rawMethod === "GET" || rawMethod === "HEAD")) throw reqError()
-    let stream = host.streams.makeBody(inputBody, site)
+    let stream = await host.streams.makeBody(inputBody, site)
     if (stream === null && prior?.stream != null) {
       if (prior.stream.touched || prior.stream.reader !== undefined) throw reqError()
       if (!prior.stream.predetermined) throw new Boundary("Transferring a live Request body requires stream proxy semantics.", site)
       prior.stream.reader = "internal"
       prior.stream.actions.push({ op: "Transfer", stream: prior.stream.id })
       prior.stream.touched = true
-      stream = host.streams.makeClosed(prior.stream.chunks)
+      stream = await host.streams.makeClosed(prior.stream.chunks)
     }
-    const source = field("signal") ?? prior?.signal
+    const source = (await field("signal")) ?? prior?.signal
     if (source !== undefined && !(source instanceof SignalValue)) throw reqError()
-    const signal = source === undefined ? host.abort.signal() : host.abort.dependent([source], site)
+    const signal = source === undefined ? host.abort.signal() : await host.abort.dependent([source], site)
     const request = new RequestValue(host.id(), stream, url, header, rawMethod, mode, credentials, redirect, signal)
-    if (source !== undefined) this.signalSource.set(request, prior !== undefined && field("signal") === undefined ? (this.signalSource.get(prior) ?? source) : source)
+    if (source !== undefined) this.signalSource.set(request, prior !== undefined && (await field("signal")) === undefined ? (this.signalSource.get(prior) ?? source) : source)
     return request
   }
 
   private readonly signalSource = new WeakMap<RequestValue, SignalValue>()
 
-  response(input: Value, init: Value, site: Node, json = false): BodyValue {
+  async response(input: Value, init: Value, site: Node, json = false): Promise<BodyValue> {
     const { host } = this
-    const status = host.field(init, "status", site) ?? 200
+    const status = (await host.field(init, "status", site)) ?? 200
     if (typeof status !== "number" || !Number.isInteger(status) || status < 200 || status > 599) throw runtimeThrow("RangeError")
-    const headers = createHeaders(host, host.field(init, "headers", site), site, "response")
+    const headers = createHeaders(host, await host.field(init, "headers", site), site, "response")
     let body = input
     if (json) {
       const source = host.toJSON(input, site)
@@ -106,15 +106,15 @@ export class Network {
       if (body === undefined) throw reqError()
       if (!headers.values.has("content-type")) headers.values.set("content-type", "application/json")
     } else if (typeof body === "string" && !headers.values.has("content-type")) headers.values.set("content-type", "text/plain;charset=UTF-8")
-    const stream = host.streams.makeBody(body, site)
+    const stream = await host.streams.makeBody(body, site)
     if (stream !== null && noBody.has(status)) throw reqError()
     if (stream?.touched || stream?.reader !== undefined) throw reqError()
-    const statusText = host.string(host.field(init, "statusText", site) ?? "", site)
+    const statusText = host.string((await host.field(init, "statusText", site)) ?? "", site)
     if ([...statusText].some((ch) => ch.charCodeAt(0) > 255 || (ch.charCodeAt(0) < 32 && ch !== "\t") || ch.charCodeAt(0) === 127)) throw reqError()
     return new BodyValue(host.id(), "Response", stream, status, "Default", "", headers, false, undefined, statusText)
   }
 
-  clone(body: BodyValue, stream: BodyValue["stream"], site: Node): BodyValue {
+  async clone(body: BodyValue, stream: BodyValue["stream"], site: Node): Promise<BodyValue> {
     const { host } = this
     const fields = body.headers instanceof HeaderValue ? new HeaderValue(new globalThis.Headers(body.headers.values), body.headers.guard) : body.headers
     if (body instanceof RequestValue) {
@@ -127,7 +127,7 @@ export class Network {
         body.mode,
         body.credentials,
         body.redirect,
-        host.abort.dependent([body.signal!], site)
+        await host.abort.dependent([body.signal!], site)
       )
       const signal = this.signalSource.get(body)
       if (signal !== undefined) this.signalSource.set(copy, signal)
@@ -161,12 +161,12 @@ export class Network {
     return undefined
   }
 
-  fetch(input: Value, options: Value, site: Node): BrowserPromise {
+  async fetch(input: Value, options: Value, site: Node): Promise<BrowserPromise> {
     const { host } = this
     const result = new BrowserPromise()
     let request: RequestValue
     try {
-      request = this.request(input, options, site)
+      request = await this.request(input, options, site)
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
       host.schedule.settle(result, error.value, true)
@@ -231,7 +231,7 @@ export class Network {
       : requester
 
     const exchangeResponse = (): void => {
-      host.schedule.task("fetch", route.delayMs, `Fetch response ${key}`, () => {
+      host.schedule.task("fetch", route.delayMs, `Fetch response ${key}`, async () => {
         if (request.signal!.stamp !== undefined) return
         if (route.networkError) {
           settle(undefined)
@@ -270,7 +270,7 @@ export class Network {
             return
           }
           if (request.redirect === "manual") {
-            settle(this.filtered(request, "OpaqueRedirect", url, route, past.length, method))
+            settle(await this.filtered(request, "OpaqueRedirect", url, route, past.length, method))
             return
           }
           let target: URL
@@ -300,7 +300,7 @@ export class Network {
           this.exchange(request, target, headers, destinationMethod, filter, existing, site, settle)
           return
         }
-        const response = this.filtered(request, filter, url, route, past.length, method)
+        const response = await this.filtered(request, filter, url, route, past.length, method)
         if (!data && served === undefined && filter !== "Opaque") this.uncertain.add(response)
         settle(response)
       })
@@ -312,7 +312,7 @@ export class Network {
     }
     const preflight = route.preflight
     if (preflight === undefined) throw new Boundary("This cross-origin exchange needs an associated cold CORS preflight response.", site)
-    host.schedule.task("fetch", preflight.delayMs, `Fetch preflight ${key}`, () => {
+    host.schedule.task("fetch", preflight.delayMs, `Fetch preflight ${key}`, async () => {
       if (request.signal!.stamp !== undefined) return
       const safe = preflightProjection(
         host,
@@ -337,7 +337,7 @@ export class Network {
     })
   }
 
-  private filtered(request: RequestValue, filter: Filter, url: URL, route: ResponseInput, redirected: number, method: string): BodyValue {
+  private async filtered(request: RequestValue, filter: Filter, url: URL, route: ResponseInput, redirected: number, method: string): Promise<BodyValue> {
     const { host } = this
     const hidden = filter === "Opaque" || filter === "OpaqueRedirect"
     const native = new globalThis.Headers()
@@ -349,7 +349,7 @@ export class Network {
         if (filter === "Basic" || wildcard || exposed.has(name) || expose.has(name)) native.set(name, value)
       }
     }
-    const stream = hidden || method === "HEAD" || noBody.has(route.status) ? null : host.streams.makeClosed((route.chunks ?? []).map((bytes) => new ByteValue(bytes)))
+    const stream = hidden || method === "HEAD" || noBody.has(route.status) ? null : await host.streams.makeClosed((route.chunks ?? []).map((bytes) => new ByteValue(bytes)))
     return new BodyValue(
       host.id(),
       "Response",

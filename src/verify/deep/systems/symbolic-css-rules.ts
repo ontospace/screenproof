@@ -1,6 +1,14 @@
 // Supported stylesheet rules, media conditions, and lengths as SMT terms.
-import type { MediaCondition as TypedCondition, MediaFeatureComparison, MediaFeatureValue, MediaQuery, SelectorComponent } from "lightningcss"
-import type { CalcFor_DimensionPercentageFor_LengthValue, CalcFor_Length, DimensionPercentageFor_LengthValue } from "lightningcss"
+import type {
+  MediaCondition as TypedCondition,
+  MediaFeatureComparison,
+  MediaFeatureValue,
+  MediaQuery,
+  SelectorComponent,
+  CalcFor_DimensionPercentageFor_LengthValue,
+  CalcFor_Length,
+  DimensionPercentageFor_LengthValue,
+} from "lightningcss"
 import { typedValue } from "../../../lang/css/declaration"
 import { shortestSingle, singlePrecisionSafe } from "../../../lang/css/exact"
 import { authoredNumbers, typedNumbers, type AuthoredNumbers } from "../../../lang/css/math"

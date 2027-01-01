@@ -1,4 +1,5 @@
-import type { BindingName, Expression, Node, ObjectLiteralExpression, PropertyName } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { BindingName, Expression, Node, ObjectLiteralExpression, PropertyName } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { literal, op } from "../hydration/terms"
 import { bindingSlot, functionValue, readExport, readName } from "./bindings"
@@ -38,9 +39,9 @@ export const allocateRecord = (state: State, props: Props, arrayLength?: number)
 const KNOWN_PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"])
 const ARRAY_METHODS = new Set(["map", "flatMap", "filter", "forEach"])
 
-export const readMember = (ex: Execution, state: State, receiver: Value, name: string, at: Node): Path[] => {
+export const readMember = async (ex: Execution, state: State, receiver: Value, name: string, at: Node): Promise<Path[]> => {
   if (receiver.kind === "throw" || receiver.kind === "opaque") return done(state, receiver)
-  if (receiver.kind === "input-record") return readInputField(ex.model, state, receiver, name, at)
+  if (receiver.kind === "input-record") return await readInputField(ex.model, state, receiver, name, at)
   if (receiver.kind === "record") {
     const record = state.heap.get(receiver.id)
     const field = record && ownField(record, name)
@@ -54,7 +55,7 @@ export const readMember = (ex: Execution, state: State, receiver: Value, name: s
   if (receiver.kind === "builtin") {
     if (receiver.name.startsWith("module:")) {
       const source = ex.model.program.getSourceFile(receiver.name.slice(7))
-      if (source) return readExport(ex.model, state, source, name)
+      if (source) return await readExport(ex.model, state, source, name)
     }
     if (
       receiver.name === "react" ||
@@ -88,7 +89,7 @@ export const readMember = (ex: Execution, state: State, receiver: Value, name: s
   return done(state, opaque(`Property ${name} is outside the modeled value shape.`))
 }
 
-export const spreadProps = (ex: Execution, state: State, value: Value, at: Node): Path<Props>[] => {
+export const spreadProps = async (ex: Execution, state: State, value: Value, at: Node): Promise<Path<Props>[]> => {
   if (nullish(value)) return done(state, EMPTY_PROPS)
   if (value.kind === "record") {
     const props = state.heap.get(value.id) ?? EMPTY_PROPS
@@ -98,7 +99,7 @@ export const spreadProps = (ex: Execution, state: State, value: Value, at: Node)
     }
     return done(state, props)
   }
-  if (value.kind === "input-record") return readInputProps(ex.model, state, value, at)
+  if (value.kind === "input-record") return await readInputProps(ex.model, state, value, at)
   if (value.kind === "scalar") {
     const raw = constant(value)
     if (typeof raw === "string") {
@@ -111,12 +112,12 @@ export const spreadProps = (ex: Execution, state: State, value: Value, at: Node)
   return done(state, { ...EMPTY_PROPS, open: { node: at, value: opaque(value.kind === "opaque" ? value.reason : "Spread operand has an unresolved enumerable shape.") } })
 }
 
-export const attrName = (ex: Execution, state: State, name: PropertyName): Path<string | undefined>[] => {
+export const attrName = async (ex: Execution, state: State, name: PropertyName): Promise<Path<string | undefined>[]> => {
   const { ts } = ex.model.program
   if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return done(state, name.text)
   if (ts.isNumericLiteral(name)) return done(state, String(Number(name.text)))
   if (ts.isComputedPropertyName(name)) {
-    return ex.evaluate(state, name.expression).map(({ state: next, value }) => {
+    return (await ex.evaluate(state, name.expression)).map(({ state: next, value }) => {
       const raw = knownInState(next, value)
       return path(next, nullish(value) ? (value.kind === "null" ? "null" : "undefined") : raw === undefined ? undefined : String(raw))
     })
@@ -126,27 +127,25 @@ export const attrName = (ex: Execution, state: State, name: PropertyName): Path<
 
 const unknownFields = (props: Props, at: Node, reason: string): Props => copyFields(props, { ...EMPTY_PROPS, open: { node: at, value: opaque(reason) } }, at)
 
-export const objectLiteral = (ex: Execution, state: State, node: ObjectLiteralExpression): Path[] => {
+export const objectLiteral = async (ex: Execution, state: State, node: ObjectLiteralExpression): Promise<Path[]> => {
   const { ts } = ex.model.program
   let paths = done<Props | Value>(state, EMPTY_PROPS)
   for (const property of node.properties) {
     paths = bounded(
       ex.model,
       property,
-      paths.flatMap((prior) => {
+      await flatMapAsync(paths, async (prior) => {
         if ("kind" in prior.value) return [prior]
         const shape = prior.value
         if (ts.isSpreadAssignment(property)) {
-          return ex
-            .evaluate(prior.state, property.expression)
-            .flatMap<Path<Props | Value>>((read) =>
-              read.value.kind === "throw"
-                ? [path(read.state, read.value)]
-                : spreadProps(ex, read.state, read.value, property).map((spread) => path(spread.state, copyFields(shape, spread.value, property)))
-            )
+          return await flatMapAsync(await ex.evaluate(prior.state, property.expression), async (read): Promise<Path<Props | Extract<Value, { kind: "throw" }>>[]> =>
+            read.value.kind === "throw"
+              ? [path(read.state, read.value)]
+              : (await spreadProps(ex, read.state, read.value, property)).map((spread) => path(spread.state, copyFields(shape, spread.value, property)))
+          )
         }
         if (!property.name) return done(prior.state, unknownFields(shape, property, "Object property has no resolved key."))
-        return attrName(ex, prior.state, property.name).flatMap((key) => {
+        return await flatMapAsync(await attrName(ex, prior.state, property.name), async (key) => {
           if (ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) {
             return done(
               key.state,
@@ -163,9 +162,9 @@ export const objectLiteral = (ex: Execution, state: State, node: ObjectLiteralEx
             )
           }
           const values = ts.isShorthandPropertyAssignment(property)
-            ? readName(ex.model, key.state, property.name, true)
+            ? await readName(ex.model, key.state, property.name, true)
             : ts.isPropertyAssignment(property)
-              ? ex.evaluate(key.state, property.initializer)
+              ? await ex.evaluate(key.state, property.initializer)
               : ts.isMethodDeclaration(property)
                 ? [functionValue(key.state, property, key.state.frame)]
                 : done(key.state, opaque("Unsupported object property."))
@@ -218,24 +217,24 @@ export const writeMember = (state: State, receiver: Value, name: string | undefi
   return path(unknownEffects(state, "A write to an unresolved or externally supplied object may change later reads."), value)
 }
 
-export const writeName = (ex: Execution, state: State, target: Expression, value: Value): Path => {
+export const writeName = async (ex: Execution, state: State, target: Expression, value: Value): Promise<Path> => {
   const { ts } = ex.model.program
   const node = unwrapExpr(ts, target)
   if (value.kind === "throw") return path(state, value)
   if (!ts.isIdentifier(node)) return path({ ...state, uncertain: state.uncertain ?? "The assignment target is not a modeled single binding." }, value)
-  const key = bindingSlot(ex.model, state, node)
-  const declaration = ex.model.program.symbolOf(node)?.valueDeclaration
+  const key = await bindingSlot(ex.model, state, node)
+  const declaration = (await ex.model.program.symbolOf(node))?.valueDeclaration
   if (declaration && ts.isVariableDeclaration(declaration) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0)
     return path(state, thrown("Cannot assign to a constant binding."))
   if (!key) return path({ ...state, uncertain: state.uncertain ?? `The assignment to ${node.text} has no resolved binding.` }, value)
   return path(slot(state, key, value), value)
 }
 
-export const bindPattern = (ex: Execution, state: State, binding: BindingName, value: Value): Path[] => {
+export const bindPattern = async (ex: Execution, state: State, binding: BindingName, value: Value): Promise<Path[]> => {
   const { ts } = ex.model.program
   if (value.kind === "throw") return done(state, value)
   if (ts.isIdentifier(binding)) {
-    const key = bindingSlot(ex.model, state, binding)
+    const key = await bindingSlot(ex.model, state, binding)
     return done(key ? slot(state, key, value) : { ...state, uncertain: state.uncertain ?? `No storage slot for ${binding.text}.` }, UNDEFINED)
   }
   if (nullish(value)) return done(state, thrown("Cannot destructure a nullish value."))
@@ -246,7 +245,7 @@ export const bindPattern = (ex: Execution, state: State, binding: BindingName, v
     paths = bounded(
       ex.model,
       element,
-      paths.flatMap((prior) => {
+      await flatMapAsync(paths, async (prior) => {
         if (prior.value.outcome.kind === "throw") return [prior]
         const consumed = prior.value.consumed
         const save = (step: Path, keys = consumed): Path<BindingProgress> => path(step.state, { outcome: step.value, ...(keys ? { consumed: keys } : {}) })
@@ -254,34 +253,34 @@ export const bindPattern = (ex: Execution, state: State, binding: BindingName, v
           if (ts.isArrayBindingPattern(binding)) {
             const all = readArray(prior.state, value)
             const rest = all ? recordFromArray(prior.state, all.slice(index), element) : path(prior.state, opaque("Destructuring rest requires a modeled array."))
-            return bindPattern(ex, rest.state, element.name, rest.value).map((step) => save(step))
+            return (await bindPattern(ex, rest.state, element.name!, rest.value)).map((step) => save(step))
           }
-          if (!consumed) return bindPattern(ex, prior.state, element.name, opaque("Destructured rest follows an unresolved computed key.")).map((step) => save(step))
-          return spreadProps(ex, prior.state, value, element).flatMap((item) => {
+          if (!consumed) return (await bindPattern(ex, prior.state, element.name!, opaque("Destructured rest follows an unresolved computed key."))).map((step) => save(step))
+          return await flatMapAsync(await spreadProps(ex, prior.state, value, element), async (item) => {
             const shape = {
               ...item.value,
               fields: new Map([...item.value.fields].filter(([name]) => !consumed.has(name))),
               absent: new Set([...(item.value.absent ?? []), ...consumed]),
             }
             const rest = allocateRecord(item.state, shape)
-            return bindPattern(ex, rest.state, element.name, rest.value).map((step) => save(step))
+            return (await bindPattern(ex, rest.state, element.name!, rest.value)).map((step) => save(step))
           })
         }
-        const prop = element.propertyName ?? element.name
+        const prop = element.propertyName ?? element.name!
         const keys = ts.isArrayBindingPattern(binding)
           ? done(prior.state, String(index))
           : ts.isIdentifier(prop) || ts.isStringLiteralLike(prop) || ts.isNumericLiteral(prop)
             ? done(prior.state, prop.text)
             : ts.isComputedPropertyName(prop)
-              ? attrName(ex, prior.state, prop)
+              ? await attrName(ex, prior.state, prop)
               : done(prior.state, undefined)
-        return keys.flatMap((key) => {
+        return await flatMapAsync(keys, async (key) => {
           if (key.value === undefined)
-            return bindPattern(ex, key.state, element.name, opaque("Destructuring key is unresolved.")).map((step) => path(step.state, { outcome: step.value }))
+            return (await bindPattern(ex, key.state, element.name!, opaque("Destructuring key is unresolved."))).map((step) => path(step.state, { outcome: step.value }))
           const keys = consumed ? new Set(consumed).add(key.value) : undefined
-          return readMember(ex, key.state, value, key.value, element).flatMap((read) => {
-            const values = read.value.kind === "undefined" && element.initializer ? ex.evaluate(read.state, element.initializer) : [read]
-            return values.flatMap((item) => bindPattern(ex, item.state, element.name, item.value).map((step) => save(step, keys)))
+          return await flatMapAsync(await readMember(ex, key.state, value, key.value, element), async (read) => {
+            const values = read.value.kind === "undefined" && element.initializer ? await ex.evaluate(read.state, element.initializer) : [read]
+            return await flatMapAsync(values, async (item) => (await bindPattern(ex, item.state, element.name!, item.value)).map((step) => save(step, keys)))
           })
         })
       })

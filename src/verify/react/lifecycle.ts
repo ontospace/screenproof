@@ -1,3 +1,4 @@
+import { mapAsync, reduceAsync } from "../../lang/ts/async"
 import type { TsNode } from "../ast-utils"
 import { functionValue, readMember, typedInput } from "./bindings"
 import { invoke } from "./calls"
@@ -44,24 +45,24 @@ export interface CommittedOutcome {
 }
 
 import { sliceModule } from "./module-slice"
-export const initialize = (rt: Runtime): readonly Outcome<void>[] => {
+export const initialize = async (rt: Runtime): Promise<readonly Outcome<void>[]> => {
   const file = rt.component.node.getSourceFile()
   const state = createState()
   state.work = { remaining: rt.options.maxStateCells ?? 1_000_000, signal: rt.options.signal }
-  return initializeModule(rt, state, file, sliceModule(rt, file, [rt.component], "rootComponent" in rt.options))
+  return await initializeModule(rt, state, file, await sliceModule(rt, file, [rt.component], "rootComponent" in rt.options))
 }
 
-export const componentArguments = (rt: Runtime, revisionId: number): readonly Value[] =>
-  rt.component.fn.parameters.map((param, i) => {
+export const componentArguments = async (rt: Runtime, revisionId: number): Promise<readonly Value[]> =>
+  await mapAsync(rt.component.fn.parameters, async (param, i) => {
     const { ts, checker } = rt.program
-    const type = checker.getTypeAtLocation(param.name)
+    const type = await checker.getTypeAtLocation(param.name)
     const missing = param.type !== undefined && (type.flags & ts.TypeFlags.Any) !== 0 && ts.isTypeReferenceNode(param.type)
     const label = ts.isIdentifier(param.name) ? param.name.text : "props"
     const revision = revisionId === 0 ? "" : `next${revisionId}:`
-    return typedInput(rt, param.name, `${revision}props:${loc(rt.component.node)}:${i}`, revision + label, missing ? "opaque" : "reactive")
+    return await typedInput(rt, param.name, `${revision}props:${loc(rt.component.node)}:${i}`, revision + label, missing ? "opaque" : "reactive")
   })
 
-export const render = (rt: Runtime, s: RunState, args?: readonly Value[], closure?: FnValue, resume = false): readonly Outcome<Rendered>[] => {
+export const render = async (rt: Runtime, s: RunState, args?: readonly Value[], closure?: FnValue, resume = false): Promise<readonly Outcome<Rendered>[]> => {
   if (s.inputRevision !== undefined) {
     s.priorRender = { hooks: s.hooks, effects: s.effects, ...(s.view ? { view: s.view } : {}) }
     if (args === undefined) s.inputRevision++
@@ -79,8 +80,8 @@ export const render = (rt: Runtime, s: RunState, args?: readonly Value[], closur
   s.refWrites = []
   s.observed = []
   s.fuel = 2500
-  const parameters = args ?? componentArguments(rt, s.inputRevision)
-  return chain(executeFunction(rt, s, closure ?? functionValue(s, rt.component.fn, rt.global, rt.component.name), parameters), (a, output) => {
+  const parameters = args ?? (await componentArguments(rt, s.inputRevision))
+  return await chain(await executeFunction(rt, s, closure ?? functionValue(s, rt.component.fn, rt.global, rt.component.name), parameters), async (a, output) => {
     a.view = output
     return done(a, { output, args: parameters })
   })
@@ -90,34 +91,31 @@ export const render = (rt: Runtime, s: RunState, args?: readonly Value[], closur
 // before throwing. Render-phase updates retry before any effects commit,
 // including updates whose next value is Object.is-equal to the old state.
 export const RERENDER_LIMIT = 25
-export const renderUntilCommit = (rt: Runtime, s: RunState, args?: readonly Value[], attempt = 0): readonly Outcome<Rendered>[] => {
-  return chain(render(rt, s, args, undefined, attempt > 0), (current, view) => {
+export const renderUntilCommit = async (rt: Runtime, s: RunState, args?: readonly Value[], attempt = 0): Promise<readonly Outcome<Rendered>[]> => {
+  return await chain(await render(rt, s, args, undefined, attempt > 0), async (current, view) => {
     const pending = current.updates.find((u) => u.phase === "render" || u.phase === "memo")
     if (!pending) return done(current, view)
     if (attempt >= RERENDER_LIMIT) {
       rt.onRenderLimit?.(current, pending)
       return []
     }
-    return limitPaths(
-      chain(applyBatch(rt, current, false), (next) => renderUntilCommit(rt, next, view.args, attempt + 1)),
-      pending.node
-    )
+    return limitPaths(await chain(await applyBatch(rt, current, false), async (next) => await renderUntilCommit(rt, next, view.args, attempt + 1)), pending.node)
   })
 }
 
-const cleanupEffect = (rt: Runtime, s: RunState, row: Installed): readonly Outcome<Value>[] => {
+const cleanupEffect = async (rt: Runtime, s: RunState, row: Installed): Promise<readonly Outcome<Value>[]> => {
   s.phase = "cleanup"
   s.effectOwner = row.owner
   s.retiredEffects.add(row.owner)
   if (row.cleanup.kind === "literal" && row.cleanup.value === undefined) return done(s, UNDEFINED)
-  return invoke(rt, s, row.effect.frame, row.effect.node, row.cleanup, [])
+  return await invoke(rt, s, row.effect.frame, row.effect.node, row.cleanup, [])
 }
 
-const setup = (rt: Runtime, s: RunState, effect: HookEffect, owner: string): readonly Outcome<Value>[] => {
+const setup = async (rt: Runtime, s: RunState, effect: HookEffect, owner: string): Promise<readonly Outcome<Value>[]> => {
   s.phase = "setup"
   s.effectOwner = owner
-  const results = invoke(rt, s, effect.frame, effect.node, effect.callback, [])
-  return chain(results, (a, cleanup) => {
+  const results = await invoke(rt, s, effect.frame, effect.node, effect.callback, [])
+  return await chain(results, async (a, cleanup) => {
     if (cleanup.kind === "literal" && cleanup.value === undefined) return done(a, cleanup)
     if (cleanup.kind === "function" || cleanup.kind === "api" || cleanup.kind === "resource") return done(a, cleanup)
     if (cleanup.kind === "promise") gap(a, effect.node, "an async effect returns a promise instead of a cleanup", "react/strict-mode-idempotency")
@@ -126,14 +124,14 @@ const setup = (rt: Runtime, s: RunState, effect: HookEffect, owner: string): rea
   })
 }
 
-export const commit = (rt: Runtime, s: RunState, rendered: Rendered, prior: ReadonlyMap<string, Installed> = new Map()): readonly Outcome<Committed>[] => {
+export const commit = async (rt: Runtime, s: RunState, rendered: Rendered, prior: ReadonlyMap<string, Installed> = new Map()): Promise<readonly Outcome<Committed>[]> => {
   const effects = s.effects.filter((e) => e.role === "effect")
-  const collect = (a: RunState, row: HookEffect) => {
+  const collect = async (a: RunState, row: HookEffect) => {
     const before = prior.get(row.slot)
-    const unchanged = before?.effect.deps !== undefined && row.deps !== undefined ? depsMatch(a, before.effect.deps, row.deps) : done(a, false)
-    return chain(unchanged, (b, keep) => done(b, { row, before, keep }))
+    const unchanged = before?.effect.deps !== undefined && row.deps !== undefined ? await depsMatch(a, before.effect.deps, row.deps) : done(a, false)
+    return await chain(unchanged, async (b, keep) => done(b, { row, before, keep }))
   }
-  return chain(sequence(s, effects, collect), (a, rows) => {
+  return await chain(await sequence(s, effects, collect), async (a, rows) => {
     const installed = new Map(rows.flatMap((e) => (e.keep && e.before !== undefined ? [[e.row.slot, e.before] as const] : [])))
     let paths = done(a, installed)
     const desired = new Set(effects.map((e) => e.slot))
@@ -143,39 +141,32 @@ export const commit = (rt: Runtime, s: RunState, rendered: Rendered, prior: Read
       const displaced = [...removed.filter((e) => e.effect.timing === timing), ...active.flatMap((e) => (e.before === undefined ? [] : [e.before]))]
       // React disposes changed effects of a phase before starting their replacements.
       for (const old of displaced)
-        paths = limitPaths(
-          chain(paths, (b, current) => chain(cleanupEffect(rt, b, old), (c) => done(c, current))),
-          old.effect.node
-        )
+        paths = limitPaths(await chain(paths, async (b, current) => await chain(await cleanupEffect(rt, b, old), async (c) => done(c, current))), old.effect.node)
       for (const { row } of active)
         paths = limitPaths(
-          chain(paths, (b, current) => {
+          await chain(paths, async (b, current) => {
             const owner = fresh(b, row.slot)
-            return chain(setup(rt, b, row, owner), (c, cleanup) => done(c, new Map([...current, [row.slot, { effect: row, cleanup, owner }]])))
+            return await chain(await setup(rt, b, row, owner), async (c, cleanup) => done(c, new Map([...current, [row.slot, { effect: row, cleanup, owner }]])))
           }),
           row.node
         )
     }
-    return chain(paths, (b, next) => {
+    return await chain(paths, async (b, next) => {
       b.effectOwner = undefined
       return done(b, { ...rendered, installed: next })
     })
   })
 }
 
-export const unmount = (rt: Runtime, s: RunState, c: Committed): readonly Outcome<Value>[] => {
+export const unmount = async (rt: Runtime, s: RunState, c: Committed): Promise<readonly Outcome<Value>[]> => {
   s.phase = "cleanup"
   s.trace.push("unmount")
   let paths = done(s, UNDEFINED)
-  for (const effect of c.installed.values())
-    paths = limitPaths(
-      chain(paths, (a) => cleanupEffect(rt, a, effect)),
-      effect.effect.node
-    )
+  for (const effect of c.installed.values()) paths = limitPaths(await chain(paths, async (a) => await cleanupEffect(rt, a, effect)), effect.effect.node)
   return paths
 }
 
-export const runTask = (s: RunState, task: Deferred, phase: "callback" | "after-unmount"): readonly Outcome<Value>[] => {
+export const runTask = async (s: RunState, task: Deferred, phase: "callback" | "after-unmount"): Promise<readonly Outcome<Value>[]> => {
   const index = s.deferred.indexOf(task)
   if (index >= 0) s.deferred.splice(index, 1)
   if (!activeDeferred(s, task)) return done(s, UNDEFINED)
@@ -191,7 +182,7 @@ export const runTask = (s: RunState, task: Deferred, phase: "callback" | "after-
   })
   s.trace.push(`${task.description} resumes at ${loc(task.node)}`)
   finishOneShot(s, task)
-  return task.run(s).flatMap((out) => {
+  return (await task.run(s)).flatMap((out) => {
     if (out.kind === "await") {
       scheduleAwait(out.state, out)
       return done(out.state, UNDEFINED)
@@ -206,7 +197,7 @@ export interface BatchResult {
 }
 
 /** Apply React's ordered replacement/updater queue. The second queue replay changes only stale value updates. */
-export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRenderUpdates = false): readonly Outcome<BatchResult>[] => {
+export const applyBatch = async (rt: Runtime, s: RunState, compare: boolean, dropRenderUpdates = false): Promise<readonly Outcome<BatchResult>[]> => {
   s.phase = "updater"
   const updates = s.updates.filter((u) => !dropRenderUpdates || u.phase !== "render")
   s.updates = []
@@ -216,35 +207,40 @@ export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRende
   for (const update of updates) {
     last.set(update.slot, update.node)
     paths = limitPaths(
-      chain(paths, (a, sequential) => {
+      await chain(paths, async (a, sequential) => {
         const prev = a.stateSlots.get(update.slot) ?? UNDEFINED
         const hypothesis = sequential.get(update.slot) ?? UNDEFINED
         const next = concrete(update.value)
         const reducer = a.stateReducers.get(update.slot)
         const actual =
           reducer !== undefined
-            ? invoke(rt, a, rt.global, update.node, reducer, [prev, next])
+            ? await invoke(rt, a, rt.global, update.node, reducer, [prev, next])
             : next.kind === "function" || next.kind === "api"
-              ? invoke(rt, a, rt.global, update.node, next, [prev])
+              ? await invoke(rt, a, rt.global, update.node, next, [prev])
               : done(a, next)
-        return chain(actual, (b, actualValue) => {
+        return await chain(actual, async (b, actualValue) => {
           b.stateSlots.set(update.slot, concrete(actualValue))
           if (!compare) return done(b, sequential)
           const simulation = fork(b)
           const alternative =
             reducer !== undefined
-              ? invoke(rt, simulation, rt.global, update.node, reducer, [hypothesis, next])
+              ? await invoke(rt, simulation, rt.global, update.node, reducer, [hypothesis, next])
               : next.kind === "function" || next.kind === "api"
                 ? knownSame(prev, hypothesis) === true
                   ? done(simulation, actualValue)
-                  : invoke(rt, simulation, rt.global, update.node, next, [hypothesis])
+                  : await invoke(rt, simulation, rt.global, update.node, next, [hypothesis])
                 : done(
                     simulation,
                     concrete(
-                      substitute(update.value, update.slot, hypothesis, (source, path) => path.reduce((base, key) => readMember(rt, simulation, base, key, update.node), source))
+                      await substitute(
+                        update.value,
+                        update.slot,
+                        hypothesis,
+                        async (source, path) => await reduceAsync(path, async (base, key) => await readMember(rt, simulation, base, key, update.node), source)
+                      )
                     )
                   )
-          return chain(alternative, (c, altValue) => {
+          return await chain(alternative, async (c, altValue) => {
             const merged = fork(b)
             const changedHeap = [...b.heap].some(([key, value]) => c.heap.get(key) !== value)
             const changedEnv = [...b.env].some(([key, value]) => c.env.get(key) !== value)
@@ -261,17 +257,21 @@ export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRende
       update.node
     )
   }
-  return chain(paths, (a, sequential) => {
+  return await chain(paths, async (a, sequential) => {
     let differences = done(a, [] as readonly string[])
     for (const [slot, site] of last) {
       differences = limitPaths(
-        chain(differences, (b, changed) =>
-          chain(choose(b, calc("same", before.get(slot) ?? UNDEFINED, b.stateSlots.get(slot) ?? UNDEFINED)), (c, same) => done(c, same ? changed : [...changed, slot]))
+        await chain(
+          differences,
+          async (b, changed) =>
+            await chain(choose(b, calc("same", before.get(slot) ?? UNDEFINED, b.stateSlots.get(slot) ?? UNDEFINED)), async (c, same) =>
+              done(c, same ? changed : [...changed, slot])
+            )
         ),
         site
       )
     }
-    return chain(differences, (b, changed) =>
+    return await chain(differences, async (b, changed) =>
       done(b, {
         changed,
         comparisons: compare
@@ -286,6 +286,6 @@ export const applyBatch = (rt: Runtime, s: RunState, compare: boolean, dropRende
   })
 }
 
-export const withTask = (state: RunState, task: Deferred, phase: "callback" | "after-unmount") => runTask(fork(state), task, phase)
+export const withTask = async (state: RunState, task: Deferred, phase: "callback" | "after-unmount") => await runTask(fork(state), task, phase)
 export const eventInput = (node: TsNode): Value => atom(`event:${loc(node)}`, "event argument", "input")
-export const refProbe = (rt: Runtime, s: RunState, ref: Value, n: TsNode): Value => readMember(rt, s, ref, "current", n)
+export const refProbe = async (rt: Runtime, s: RunState, ref: Value, n: TsNode): Promise<Value> => await readMember(rt, s, ref, "current", n)

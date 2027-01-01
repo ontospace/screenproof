@@ -1,3 +1,4 @@
+import { filterAsync, flatMapAsync, mapAsync } from "../../lang/ts/async"
 import { snapshotObligation } from "./float-values"
 import { demand, observe } from "./float-demand"
 import { effectiveLength, loopSource, typedIterator } from "./float-enumeration"
@@ -12,6 +13,7 @@ import { scanWrites, widenLoop, type TrackedValue } from "./float-loop-state"
 import { normal, runDeclarations, runStatement, summarizeMissing, type LoopNode, type StatementHost } from "./float-stmt"
 import { any, constOf, literal, not, ONE, term, ZERO, type Term } from "./float-terms"
 import type { JsPropertyKey } from "./float-symbols"
+import { symbolsIn, connectedTerms } from "./float-loop-terms"
 
 interface Iteration {
   readonly taken: readonly FlowState[]
@@ -30,7 +32,7 @@ export interface LoopStudy {
   readonly nested: readonly LoopFacts[]
   readonly cursor?: string
   readonly tracked: readonly TrackedValue[]
-  readonly writes: ReturnType<typeof scanWrites>
+  readonly writes: Awaited<ReturnType<typeof scanWrites>>
   readonly frame?: Frame
 }
 
@@ -57,25 +59,25 @@ const induction = ({ initial, facts, step, tracked, writes }: LoopStudy): Induct
 interface Iterator {
   readonly source: Value
   readonly cell: string
-  readonly declaration: import("typescript").VariableDeclaration | undefined
-  readonly target: import("typescript").Identifier | undefined
+  readonly declaration: import("../../lang/ts").VariableDeclaration | undefined
+  readonly target: import("../../lang/ts").Identifier | undefined
 }
 
-const advance = (host: ExprHost, state: FlowState, incrementor: import("typescript").Expression | undefined, frame?: Frame): Flow[] => {
+const advance = async (host: ExprHost, state: FlowState, incrementor: import("../../lang/ts").Expression | undefined, frame?: Frame): Promise<Flow[]> => {
   return incrementor === undefined
     ? [normal(state)]
-    : evaluate(host, incrementor, state, frame).map((r) => (r.thrown ? { state: r.state, completion: "throw", value: r.value } : normal(r.state)))
+    : (await evaluate(host, incrementor, state, frame)).map((r) => (r.thrown ? { state: r.state, completion: "throw", value: r.value } : normal(r.state)))
 }
 
-const iterate = (host: StatementHost, loop: LoopNode, input: FlowState, frame?: Frame, label?: string, iterator?: Iterator): Iteration => {
+const iterate = async (host: StatementHost, loop: LoopNode, input: FlowState, frame?: Frame, label?: string, iterator?: Iterator): Promise<Iteration> => {
   const m = host.model
   const { ts } = m
   const taken: FlowState[] = []
   const back: FlowState[] = []
   const exits: Flow[] = []
-  const afterBody = (head: FlowState): void => {
+  const afterBody = async (head: FlowState): Promise<void> => {
     taken.push(cloneFlow(head))
-    for (const path of runStatement(host, loop.statement, head, frame)) {
+    for (const path of await runStatement(host, loop.statement, head, frame)) {
       const completion = path.completion
       if (completion === "break" && (path.label === undefined || label === path.label)) {
         exits.push(normal(path.state))
@@ -86,7 +88,7 @@ const iterate = (host: StatementHost, loop: LoopNode, input: FlowState, frame?: 
         continue
       }
       if (ts.isDoStatement(loop)) {
-        for (const tested of evaluate(host, loop.expression, path.state, frame)) {
+        for (const tested of await evaluate(host, loop.expression, path.state, frame)) {
           if (tested.thrown) {
             exits.push({ state: tested.state, completion: "throw", value: tested.value })
             continue
@@ -103,7 +105,7 @@ const iterate = (host: StatementHost, loop: LoopNode, input: FlowState, frame?: 
         if (i?.kind === "number") path.state.cells.set(iterator.cell, num(term("plus", i.scalar, ONE)))
         else path.state.gaps.add("array iteration cursor is unmodelled")
       }
-      for (const updated of advance(host, path.state, ts.isForStatement(loop) ? loop.incrementor : undefined, frame)) {
+      for (const updated of await advance(host, path.state, ts.isForStatement(loop) ? loop.incrementor : undefined, frame)) {
         if (updated.completion === "next") back.push(updated.state)
         else exits.push(updated)
       }
@@ -121,39 +123,39 @@ const iterate = (host: StatementHost, loop: LoopNode, input: FlowState, frame?: 
     if (constOf(guard) !== true) exits.push(normal(fork(input, not(guard))))
     if (constOf(guard) !== false) {
       const entered = fork(input, guard)
-      const items = slotCases(m, entered, () => readIndexed(m, entered, iterator.source, index.scalar))
+      const items = await slotCases(m, entered, async () => await readIndexed(m, entered, iterator.source, index.scalar))
       const name = iterator.declaration?.name ?? iterator.target
       if (name !== undefined) {
         for (const item of items)
-          for (const bound of bindPattern(host, item.state, name, item.value, frame)) {
+          for (const bound of await bindPattern(host, item.state, name, item.value, frame)) {
             if (bound.thrown) exits.push({ state: bound.state, completion: "throw", value: bound.value })
-            else afterBody(bound.state)
+            else await afterBody(bound.state)
           }
       } else {
         entered.gaps.add("for-of binding target is unmodelled")
-        afterBody(entered)
+        await afterBody(entered)
       }
     }
     return { taken, back, exits }
   }
 
   const expression = ts.isForStatement(loop) ? loop.condition : ts.isWhileStatement(loop) ? loop.expression : undefined
-  if (expression === undefined) afterBody(input)
+  if (expression === undefined) await afterBody(input)
   else {
-    for (const tested of evaluate(host, expression, input, frame)) {
+    for (const tested of await evaluate(host, expression, input, frame)) {
       if (tested.thrown) {
         exits.push({ state: tested.state, completion: "throw", value: tested.value })
         continue
       }
       const test = truthOf(observe(tested.value))
       if (constOf(test) !== true) exits.push(normal(fork(tested.state, not(test))))
-      if (constOf(test) !== false) afterBody(fork(tested.state, test))
+      if (constOf(test) !== false) await afterBody(fork(tested.state, test))
     }
   }
   return { taken, back, exits }
 }
 
-const lowerLoopAt = (host: StatementHost, studies: LoopStudy[], node: LoopNode, state: FlowState, frame?: Frame, label?: string, iterator?: Iterator): Flow[] => {
+const lowerLoopAt = async (host: StatementHost, studies: LoopStudy[], node: LoopNode, state: FlowState, frame?: Frame, label?: string, iterator?: Iterator): Promise<Flow[]> => {
   const m = host.model
   m.loopCount++
   if (!m.canStep(state)) {
@@ -177,18 +179,29 @@ const lowerLoopAt = (host: StatementHost, studies: LoopStudy[], node: LoopNode, 
         exits.push(normal(current))
         break
       }
-      const result = iterate(host, node, current, frame, label, iterator)
+      const result = await iterate(host, node, current, frame, label, iterator)
       exits.push(...result.exits)
       work.push(...result.back)
     }
     return exits
   }
-  return loopStores(m, node, cloneFlow(state), host.lexical?.scope ?? frame?.scope).flatMap((initial) => lowerLoopStore(host, studies, node, initial, frame, label, iterator))
+  return await flatMapAsync(
+    await loopStores(m, node, cloneFlow(state), host.lexical?.scope ?? frame?.scope),
+    async (initial) => await lowerLoopStore(host, studies, node, initial, frame, label, iterator)
+  )
 }
 
-const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNode, initial: FlowState, frame?: Frame, label?: string, iterator?: Iterator): Flow[] => {
+const lowerLoopStore = async (
+  host: StatementHost,
+  studies: LoopStudy[],
+  node: LoopNode,
+  initial: FlowState,
+  frame?: Frame,
+  label?: string,
+  iterator?: Iterator
+): Promise<Flow[]> => {
   const m = host.model
-  const writes = scanWrites(m, node, initial, host.lexical?.scope ?? frame?.scope)
+  const writes = await scanWrites(m, node, initial, host.lexical?.scope ?? frame?.scope)
   if (iterator !== undefined) {
     writes.cells.add(iterator.cell)
     writes.control.add(iterator.cell)
@@ -197,7 +210,7 @@ const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNod
   // the guard, body and update, including an inner loop with no exit.
   // Such a loop leaves no continuation carrying its facts back to us.
   const nestedStart = studies.length
-  const first = iterate(host, node, cloneFlow(initial), frame, label, iterator)
+  const first = await iterate(host, node, cloneFlow(initial), frame, label, iterator)
   const prefix = [{ entry: initial, iteration: first }]
   let pending = [...first.back]
   const knownLength = [...initial.heap.values()].some((o) => typeof constOf(o.length) === "number")
@@ -228,18 +241,18 @@ const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNod
   }
   const exactLimit = m.pathLimit < 16 || m.loopCount >= 90 ? 1 : knownLength ? 4 : 2
   for (let depth = 1; (depth < exactLimit || (depth < 24 && concreteCounter(pending))) && pending.length > 0 && pending.length <= 3; depth++) {
-    const next = pending.map((entry) => ({ entry, iteration: iterate(host, node, cloneFlow(entry), frame, label, iterator) }))
+    const next = await mapAsync(pending, async (entry) => ({ entry, iteration: await iterate(host, node, cloneFlow(entry), frame, label, iterator) }))
     prefix.push(...next)
     pending = next.flatMap((p) => p.iteration.back)
   }
   // A split in the final body can leave many stores but no more elements.
   // Use each store's current length (the body may have resized the array).
   if (iterator)
-    pending = pending.filter((entry) => {
+    pending = await filterAsync(pending, async (entry) => {
       const cursor = entry.cells.get(iterator.cell)
       const length = effectiveLength(entry, iterator.source)
       if (cursor?.kind !== "number" || length === undefined || constOf(term("lt", cursor.scalar, length)) !== false) return true
-      prefix.push({ entry, iteration: iterate(host, node, cloneFlow(entry), frame, label, iterator) })
+      prefix.push({ entry, iteration: await iterate(host, node, cloneFlow(entry), frame, label, iterator) })
       return false
     })
   const facts: LoopFacts = { accepted: [], proved: false }
@@ -268,7 +281,7 @@ const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNod
   if (prefixComplete) step = { taken: [], back: [], exits: [] }
   else {
     widened.state.loopFacts.push(facts)
-    step = iterate(host, node, widened.state, frame, label, iterator)
+    step = await iterate(host, node, widened.state, frame, label, iterator)
     for (const continued of step.back)
       for (const edit of continued.edits.slice(initial.edits.length)) {
         if (initial.heap.get(edit.id)?.kind === "record" && !writes.objects.has(edit.id) && !writes.recordFields.get(edit.id)?.has(edit.key))
@@ -303,18 +316,18 @@ const lowerLoopStore = (host: StatementHost, studies: LoopStudy[], node: LoopNod
   return [...firstExits.filter((e) => e.state.concrete), ...laterExits]
 }
 
-export const lowerLoop = (host: StatementHost, studies: LoopStudy[], node: LoopNode, state: FlowState, frame?: Frame, label?: string): Flow[] => {
+export const lowerLoop = async (host: StatementHost, studies: LoopStudy[], node: LoopNode, state: FlowState, frame?: Frame, label?: string): Promise<Flow[]> => {
   const m = host.model
   const { ts } = m
   if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
-    return evaluate(host, node.expression, state, frame).flatMap((s): Flow[] => {
+    return await flatMapAsync(await evaluate(host, node.expression, state, frame), async (s): Promise<Flow[]> => {
       if (s.thrown) return [{ state: s.state, completion: "throw", value: s.value }]
       const raw = ts.isForInStatement(node) ? s.value : demand(s.state, s.value)
       const missing = ts.isForInStatement(node) ? literal(false) : nullish(raw)
       const thrown: Flow[] = constOf(missing) === false ? [] : [{ state: fork(s.state, missing), completion: "throw", value: OBJECT }]
       if (constOf(missing) === true) return thrown
       if (thrown.length) s.state.facts.push(not(missing))
-      const input = ts.isForInStatement(node) ? raw : typedIterator(m, s.state, node.expression, raw)
+      const input = ts.isForInStatement(node) ? raw : await typedIterator(m, s.state, node.expression, raw)
       const source = loopSource(m, s.state, input, ts.isForInStatement(node), node.expression.getText())
       if ((ts.isForOfStatement(node) && node.awaitModifier !== undefined) || lengthsOf(source, s.state) === undefined) {
         const why = "iterator protocol is unmodelled"
@@ -324,66 +337,33 @@ export const lowerLoop = (host: StatementHost, studies: LoopStudy[], node: LoopN
         return [
           ...thrown,
           normal(cloneFlow(uncertain)),
-          ...runStatement(host, node.statement, uncertain, frame).map((out) => (out.completion === "break" || out.completion === "continue" ? normal(out.state) : out)),
+          ...(await runStatement(host, node.statement, uncertain, frame)).map((out) => (out.completion === "break" || out.completion === "continue" ? normal(out.state) : out)),
         ]
       }
       const cell = `iterator:${node.pos}:iteration index`
       const declaration = ts.isVariableDeclarationList(node.initializer) ? node.initializer.declarations[0] : undefined
       const target = ts.isIdentifier(node.initializer) ? node.initializer : undefined
       s.state.cells.set(cell, num(ZERO))
-      return [...thrown, ...lowerLoopAt(host, studies, node, s.state, frame, label, { source, cell, declaration, target })]
+      return [...thrown, ...(await lowerLoopAt(host, studies, node, s.state, frame, label, { source, cell, declaration, target }))]
     })
   }
   if (ts.isForStatement(node) && node.initializer !== undefined) {
     const init = node.initializer
-    const paths = ts.isVariableDeclarationList(init) ? runDeclarations(host, init.declarations, state, frame) : advance(host, state, init, frame)
-    return paths.flatMap((p) => (p.completion === "next" ? lowerLoopAt(host, studies, node, p.state, frame, label) : [p]))
+    const paths = ts.isVariableDeclarationList(init) ? await runDeclarations(host, init.declarations, state, frame) : await advance(host, state, init, frame)
+    return await flatMapAsync(paths, async (p) => (p.completion === "next" ? await lowerLoopAt(host, studies, node, p.state, frame, label) : [p]))
   }
-  return lowerLoopAt(host, studies, node, state, frame, label)
-}
-
-export const symbolsIn = (all: readonly Term[]): Set<string> => {
-  const seen = new Set<Term>()
-  const symbols = new Set<string>()
-  const visit = (t: Term): void => {
-    if (seen.has(t)) return
-    seen.add(t)
-    if (t.kind === "symbol") symbols.add(t.id)
-    else if (t.kind === "op") for (const c of t.args) visit(c)
-  }
-  for (const t of all) visit(t)
-  return symbols
+  return await lowerLoopAt(host, studies, node, state, frame, label)
 }
 
 // The same immutable domain constraints appear in many forked snapshots.
 // Keep their symbol dependencies with the term, without retaining old paths.
 const domainSymbols = new WeakMap<Term, ReadonlySet<string>>()
-const symbolsOf = (t: Term): ReadonlySet<string> => {
+export const symbolsOf = (t: Term): ReadonlySet<string> => {
   const cached = domainSymbols.get(t)
   if (cached !== undefined) return cached
   const result = symbolsIn([t])
   domainSymbols.set(t, result)
   return result
-}
-
-export const connectedTerms = (terms: Iterable<Term>, used: Set<string>): readonly Term[] => {
-  const domains = Array.from(terms, (term) => ({ term, ids: symbolsOf(term) }))
-  const chosen = new Set<Term>()
-  let changed = true
-  while (changed) {
-    changed = false
-    for (const { term, ids } of domains) {
-      if (chosen.has(term)) continue
-      for (const id of ids) {
-        if (!used.has(id)) continue
-        chosen.add(term)
-        for (const dependent of ids) used.add(dependent)
-        changed = true
-        break
-      }
-    }
-  }
-  return [...chosen]
 }
 
 export const factsOf = (s: FlowState, omit?: LoopFacts, target: readonly Term[] = []): readonly Term[] => {

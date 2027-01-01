@@ -1,5 +1,6 @@
 // Lower registered response receivers and middleware continuations into the HTTP kernel protocol.
-import type ts from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type * as ts from "../../lang/ts"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { describePath, emitServerFlowMethod } from "../server-flow/evidence"
 import { executeServerEntry, invokeFunction } from "../server-flow/execute"
@@ -72,10 +73,10 @@ const hostRead = (receiver: Extract<Value, { kind: "host" }>, prop: string): Val
 
 interface PipelinePolicy {
   readonly spec: ServerFlowSpec
-  readonly verifiesMiddleware: (expr: ts.Expression) => boolean
+  readonly verifiesMiddleware: (expr: ts.Expression) => Promise<boolean>
 }
 
-const tailContinuation = (mod: typeof import("typescript"), call: ts.Node): boolean => {
+const tailContinuation = (mod: typeof import("../../lang/ts"), call: ts.Node): boolean => {
   let node = call
   while (node.parent !== undefined) {
     const parent = node.parent
@@ -88,7 +89,7 @@ const tailContinuation = (mod: typeof import("typescript"), call: ts.Node): bool
   return false
 }
 
-export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, policy?: PipelinePolicy): ServerFlow => {
+export const runHttpPipeline = async (prog: DataflowProgram, route: RegisteredRoute, policy?: PipelinePolicy): Promise<ServerFlow> => {
   const handlers = [...route.middleware, route.handler]
   const request = host("request", "request")
   const response = host("response", "response")
@@ -107,33 +108,33 @@ export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, p
     if (route.dialect === "fastify" && FASTIFY_CHAIN.has(method)) return [asEval(state, receiver)]
     return undefined
   }
-  const stage = (ctx: FlowContext, state: FlowState, index: number, site: ts.Node, awaitStage: boolean): readonly Evaluation[] => {
+  const stage = async (ctx: FlowContext, state: FlowState, index: number, site: ts.Node, awaitStage: boolean): Promise<readonly Evaluation[]> => {
     const target = handlers[index]
     if (target === undefined) return [asEval(stop(state, site, "next() escapes the modeled handler pipeline"))]
     if (target.fn === undefined) {
-      if (index === handlers.length - 1 || policy?.verifiesMiddleware(target.expression) !== true) {
+      if (index === handlers.length - 1 || (await policy?.verifiesMiddleware(target.expression)) !== true) {
         return [asEval(stop(state, site, "registered middleware or handler cannot be resolved"))]
       }
       const choice = freshInput(target.expression, state, `${target.expression.getText()} accepts the caller`, true)
-      return truth(choice, state, target.expression).flatMap((choiceResult) => {
+      return await flatMapAsync(truth(choice, state, target.expression), async (choiceResult) => {
         if (!isTrue(choiceResult.value)) return [asEval(choiceResult.state)]
         const verified = event(choiceResult.state, "identity-verified", target.expression, "declared middleware verifies caller identity before dispatch")
-        return stage(ctx, verified, index + 1, site, awaitStage)
+        return await stage(ctx, verified, index + 1, site, awaitStage)
       })
     }
-    const calls = invokeFunction(ctx, state, target.fn, args(index), site, awaitStage)
+    const calls = await invokeFunction(ctx, state, target.fn, args(index), site, awaitStage)
     const autoNext = route.dialect === "fastify" && index < handlers.length - 1 && target.fn.parameters.length < 3
     if (!autoNext) return calls
-    return calls.flatMap((out) => {
+    return await flatMapAsync(calls, async (out) => {
       if (out.state.completion.kind !== "normal" || out.state.events.some((e) => e.kind === "response-attempt")) return [out]
       if (out.value.kind === "promise" && out.value.rejected) return [out]
-      return stage(ctx, out.state, index + 1, site, true)
+      return await stage(ctx, out.state, index + 1, site, true)
     })
   }
-  const continuePipeline = (ctx: FlowContext, call: Call, state: FlowState, index: number): readonly Evaluation[] => {
+  const continuePipeline = async (ctx: FlowContext, call: Call, state: FlowState, index: number): Promise<readonly Evaluation[]> => {
     if (call.args.length !== 0 || !ctx.prog.ts.isCallExpression(call.node)) return [asEval(stop(state, call.node, "route/error continuation is outside the modeled pipeline"))]
     const continued = event(state, "http-next", call.node, "dispatch the next registered handler")
-    const nested = stage(ctx, continued, index + 1, call.node, call.awaited || tailContinuation(ctx.prog.ts, call.node))
+    const nested = await stage(ctx, continued, index + 1, call.node, call.awaited || tailContinuation(ctx.prog.ts, call.node))
     if (route.dialect !== "express") return nested
     return nested.map((result) => {
       if (result.state.completion.kind === "incomplete") return result
@@ -142,7 +143,7 @@ export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, p
     })
   }
   const spec: ServerFlowSpec = {
-    member: (receiver, name, state, node) => {
+    member: async (receiver, name, state, node) => {
       if (receiver.kind !== "host") return undefined
       if (receiver.role === "trpc-options") {
         if (name === "next") return host("next", receiver.id)
@@ -153,11 +154,11 @@ export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, p
         return lit(state.events.some((e) => e.kind === "response-attempt" || (name === "headersSent" && e.kind === "headers-started")))
       }
       const value = hostRead(receiver, name)
-      return value === undefined || policy === undefined ? value : (declaredMemberIdentity(prog, node, value) ?? value)
+      return value === undefined || policy === undefined ? value : ((await declaredMemberIdentity(prog, node, value)) ?? value)
     },
-    call: (call, state, ctx) => {
+    call: async (call, state, ctx) => {
       const callee = call.callee
-      if (callee.kind === "host" && callee.role === "next") return continuePipeline(ctx, call, state, Number(callee.id))
+      if (callee.kind === "host" && callee.role === "next") return await continuePipeline(ctx, call, state, Number(callee.id))
       if (callee.kind !== "member" || callee.receiver.kind !== "host") return undefined
       const receiver = callee.receiver
       if (receiver.role === "response") {
@@ -202,8 +203,10 @@ export const runHttpPipeline = (prog: DataflowProgram, route: RegisteredRoute, p
     },
   }
   const model = policy === undefined ? spec : combineServerSpecs(spec, policy.spec)
-  return executeServerEntry(prog, model, (ctx, start) =>
-    stage(ctx, start, 0, route.call, true).map((out) => (out.state.completion.kind === "normal" ? { ...out.state, completion: { kind: "return", value: out.value } } : out.state))
+  return await executeServerEntry(prog, model, async (ctx, start) =>
+    (await stage(ctx, start, 0, route.call, true)).map((out) =>
+      out.state.completion.kind === "normal" ? { ...out.state, completion: { kind: "return", value: out.value } } : out.state
+    )
   )
 }
 
@@ -242,12 +245,12 @@ export const emitDoubleResponseMethod = (name: string, flow: ServerFlow): string
     ]
   })
 
-export const analyzeDoubleResponse = (prog: DataflowProgram, label: string, route: RegisteredRoute): DoubleResponseResult | undefined => {
+export const analyzeDoubleResponse = async (prog: DataflowProgram, label: string, route: RegisteredRoute): Promise<DoubleResponseResult | undefined> => {
   const handler = route.handler.fn
   if (handler === undefined || handler.body === undefined) return undefined
   const chain = [...route.middleware, route.handler]
   const fns = chain.flatMap(({ fn }) => (fn === undefined ? [] : [fn]))
-  const flow = runHttpPipeline(prog, route)
+  const flow = await runHttpPipeline(prog, route)
   const violating = flow.paths.find((p) => attemptEvents(p).length >= 2)
   const locations = responseLocations(flow)
   const uncertain = [...flow.reasons, ...(route.registrationUncertainty === undefined ? [] : [route.registrationUncertainty])]

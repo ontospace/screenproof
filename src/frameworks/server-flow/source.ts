@@ -1,5 +1,7 @@
 // Bind framework APIs and source functions by TypeScript declaration identity.
-import type ts from "typescript"
+import { forEachChildAsync } from "../../lang/ts/async"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
+import type * as ts from "../../lang/ts"
 import { resolveLocalTsImport, unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { isFunction, lit, siteOf, type FlowFunction, type Value } from "./types"
@@ -12,18 +14,18 @@ interface ModuleExport {
   readonly name: string
 }
 
-export const declarationOf = (prog: DataflowProgram, id: ts.Node): ts.Declaration | undefined => {
+export const declarationOf = async (prog: DataflowProgram, id: ts.Node): Promise<ts.Declaration | undefined> => {
   const { ts } = prog
   const shorthand = ts.isIdentifier(id) && ts.isShorthandPropertyAssignment(id.parent) && id.parent.name === id
-  const symbol = shorthand ? prog.checker.getShorthandAssignmentValueSymbol(id.parent) : prog.symbolOf(id)
+  const symbol = shorthand ? await prog.checker.getShorthandAssignmentValueSymbol(id.parent) : await prog.symbolOf(id)
   return symbol?.valueDeclaration ?? symbol?.declarations?.[0]
 }
 
-export const lexicalId = (prog: DataflowProgram, id: ts.Identifier): string | undefined => {
-  if (!prog.ts.isShorthandPropertyAssignment(id.parent) || id.parent.name !== id) return prog.symbolId(id)
-  const decl = declarationOf(prog, id)
+export const lexicalId = async (prog: DataflowProgram, id: ts.Identifier): Promise<string | undefined> => {
+  if (!prog.ts.isShorthandPropertyAssignment(id.parent) || id.parent.name !== id) return await prog.symbolId(id)
+  const decl = await declarationOf(prog, id)
   const name = decl === undefined || !("name" in decl) ? undefined : decl.name
-  return name !== undefined && prog.ts.isIdentifier(name as ts.Node) ? prog.symbolId(name as ts.Node) : undefined
+  return name !== undefined && prog.ts.isIdentifier(name as ts.Node) ? await prog.symbolId(name as ts.Node) : undefined
 }
 
 export const constInitializer = (prog: DataflowProgram, decl: ts.Node | undefined): ts.Expression | undefined => {
@@ -32,7 +34,7 @@ export const constInitializer = (prog: DataflowProgram, decl: ts.Node | undefine
   return (decl.parent.flags & ts.NodeFlags.Const) !== 0 ? decl.initializer : undefined
 }
 
-const moduleOfImport = (ts: typeof import("typescript"), node: ts.Node): string | undefined => {
+const moduleOfImport = (ts: typeof import("../../lang/ts"), node: ts.Node): string | undefined => {
   for (let cur: ts.Node | undefined = node; cur !== undefined; cur = cur.parent) {
     if (ts.isImportDeclaration(cur)) return ts.isStringLiteral(cur.moduleSpecifier) ? cur.moduleSpecifier.text : undefined
     if (ts.isSourceFile(cur)) return undefined
@@ -40,42 +42,42 @@ const moduleOfImport = (ts: typeof import("typescript"), node: ts.Node): string 
   return undefined
 }
 
-const directImport = (prog: DataflowProgram, id: ts.Identifier): ModuleExport | undefined => {
+const directImport = async (prog: DataflowProgram, id: ts.Identifier): Promise<ModuleExport | undefined> => {
   const { ts } = prog
-  const decl = prog.checker.getSymbolAtLocation(id)?.declarations?.[0]
+  const decl = (await prog.checker.getSymbolAtLocation(id))?.declarations?.[0]
   if (decl === undefined) return undefined
   const module = moduleOfImport(ts, decl)
   if (module === undefined) return undefined
-  if (ts.isImportSpecifier(decl) && !decl.isTypeOnly && !decl.parent.parent.isTypeOnly) return { module, name: decl.propertyName?.text ?? decl.name.text }
-  if (ts.isImportClause(decl) && !decl.isTypeOnly) return { module, name: "default" }
-  if (ts.isNamespaceImport(decl) && !decl.parent.isTypeOnly) return { module, name: "*" }
+  if (ts.isImportSpecifier(decl) && !decl.isTypeOnly && !isTypeOnlyImport(decl.parent.parent)) return { module, name: decl.propertyName?.text ?? decl.name.text }
+  if (ts.isImportClause(decl) && !isTypeOnlyImport(decl)) return { module, name: "default" }
+  if (ts.isNamespaceImport(decl) && !isTypeOnlyImport(decl.parent)) return { module, name: "*" }
   return undefined
 }
 
-export const moduleExportOf = (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): ModuleExport | undefined => {
+export const moduleExportOf = async (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): Promise<ModuleExport | undefined> => {
   const { ts } = prog
   const node = unwrapExpr(ts, expr)
   if (seen.has(node) || seen.size >= 12) return undefined
   seen.add(node)
   if (ts.isIdentifier(node)) {
-    const direct = directImport(prog, node)
+    const direct = await directImport(prog, node)
     if (direct !== undefined) {
       if (!direct.module.startsWith(".")) return direct
-      const exportSource = declarationOf(prog, node)
+      const exportSource = await declarationOf(prog, node)
       const localValue = constInitializer(prog, exportSource)
       const alias =
         exportSource !== undefined && prog.ts.isImportSpecifier(exportSource)
-          ? moduleExportOf(prog, exportSource.name, seen)
+          ? await moduleExportOf(prog, exportSource.name, seen)
           : localValue !== undefined
-            ? moduleExportOf(prog, localValue, seen)
+            ? await moduleExportOf(prog, localValue, seen)
             : undefined
-      return alias ?? reexportOf(prog, node.getSourceFile(), direct, seen) ?? direct
+      return alias ?? (await reexportOf(prog, node.getSourceFile(), direct, seen)) ?? direct
     }
-    const init = constInitializer(prog, declarationOf(prog, node))
-    return init === undefined ? undefined : moduleExportOf(prog, init, seen)
+    const init = constInitializer(prog, await declarationOf(prog, node))
+    return init === undefined ? undefined : await moduleExportOf(prog, init, seen)
   }
   if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-    const receiver = moduleExportOf(prog, node.expression, seen)
+    const receiver = await moduleExportOf(prog, node.expression, seen)
     const name = ts.isPropertyAccessExpression(node) ? node.name.text : staticMemberName(prog, node.argumentExpression)
     if (receiver === undefined || name === undefined) return undefined
     return receiver.name === "*" || (receiver.name === "default" && externalNamespaceMember(receiver.module, name)) ? { module: receiver.module, name } : undefined
@@ -84,7 +86,7 @@ export const moduleExportOf = (prog: DataflowProgram, expr: ts.Expression, seen 
     ts.isCallExpression(node) &&
     ts.isIdentifier(node.expression) &&
     node.expression.text === "require" &&
-    declarationOf(prog, node.expression) === undefined &&
+    (await declarationOf(prog, node.expression)) === undefined &&
     node.arguments.length === 1 &&
     ts.isStringLiteral(node.arguments[0]!)
   ) {
@@ -93,7 +95,7 @@ export const moduleExportOf = (prog: DataflowProgram, expr: ts.Expression, seen 
   return undefined
 }
 
-const reexportOf = (prog: DataflowProgram, from: ts.SourceFile, target: ModuleExport, seen: Set<ts.Node>): ModuleExport | undefined => {
+const reexportOf = async (prog: DataflowProgram, from: ts.SourceFile, target: ModuleExport, seen: Set<ts.Node>): Promise<ModuleExport | undefined> => {
   if (seen.size >= 12 || target.name === "*") return undefined
   const { ts } = prog
   const files = new Set(prog.program.getSourceFiles().map((f) => f.fileName.replace(/^\//, "")))
@@ -108,24 +110,24 @@ const reexportOf = (prog: DataflowProgram, from: ts.SourceFile, target: ModuleEx
     const original = part.propertyName ?? part.name
     if (stmt.moduleSpecifier !== undefined && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const next = { module: stmt.moduleSpecifier.text, name: original.text }
-      return next.module.startsWith(".") ? reexportOf(prog, file, next, seen) : next
+      return next.module.startsWith(".") ? await reexportOf(prog, file, next, seen) : next
     }
-    const local = prog.checker.getExportSpecifierLocalTargetSymbol(part)?.declarations?.[0]
-    if (local !== undefined && ts.isImportSpecifier(local)) return moduleExportOf(prog, local.name, seen)
+    const local = (await prog.checker.getExportSpecifierLocalTargetSymbol(part))?.declarations?.[0]
+    if (local !== undefined && ts.isImportSpecifier(local)) return await moduleExportOf(prog, local.name, seen)
   }
   return undefined
 }
 
-export const resolveSourceFn = (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): FlowFunction | undefined => {
+export const resolveSourceFn = async (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): Promise<FlowFunction | undefined> => {
   const { ts } = prog
   const node = unwrapExpr(ts, expr)
   if (seen.has(node) || seen.size >= 12) return undefined
   seen.add(node)
   if (isFunction(ts, node)) return node
-  const decl = declarationOf(prog, node)
+  const decl = await declarationOf(prog, node)
   if (decl !== undefined && isFunction(ts, decl) && decl.body !== undefined) return decl
   const init = constInitializer(prog, decl)
-  return init === undefined ? undefined : resolveSourceFn(prog, init, seen)
+  return init === undefined ? undefined : await resolveSourceFn(prog, init, seen)
 }
 
 export const staticMemberName = (prog: DataflowProgram, node: ts.Expression): string | undefined => {
@@ -148,13 +150,13 @@ export const valueOfLiteral = (prog: DataflowProgram, node: ts.Expression): Valu
 
 export const functionValue = (node: FlowFunction): Value => ({ kind: "function", node, id: siteOf(node) })
 
-export const walkExecutable = (ts: typeof import("typescript"), root: ts.Node, visit: (node: ts.Node) => void): void => {
-  const walk = (node: ts.Node): void => {
+export const walkExecutable = async (ts: typeof import("../../lang/ts"), root: ts.Node, visit: (node: ts.Node) => Promise<unknown>): Promise<void> => {
+  const walk = async (node: ts.Node): Promise<void> => {
     if (node !== root && (isFunction(ts, node) || ts.isClassLike(node))) return
-    visit(node)
-    ts.forEachChild(node, walk)
+    await visit(node)
+    await forEachChildAsync(node, walk)
   }
-  walk(root)
+  await walk(root)
 }
 
 /** Check a declared contract tag, including a variable statement that owns this declaration. */

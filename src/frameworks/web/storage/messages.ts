@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { EventTargetValue, dispatch } from "./events"
 import { Opaque, TRANSFER } from "./model"
 import type { Memory } from "./memory"
@@ -137,7 +137,7 @@ export class Messages {
       worker,
       "Evaluate dedicated worker script",
       "worker-start",
-      function* () {
+      async function* () {
         if (handle.terminated) return
         yield* vm.module(path, worker, module)
         worker.initialized = true
@@ -159,7 +159,7 @@ export class Messages {
         realm,
         "Evaluate shared worker script",
         "worker-start",
-        function* () {
+        async function* () {
           yield* vm.module(path, realm, module)
           realm.initialized = true
         },
@@ -174,7 +174,7 @@ export class Messages {
       realm,
       "Connect client to shared worker",
       "worker-connect",
-      function* () {
+      async function* () {
         const event = { ports: new ListValue([worker]), source: worker, data: scalar("") }
         yield* dispatch(vm, realm.global as EventTargetValue, "connect", vm.frame(realm, frame.scope), node, event)
       },
@@ -225,7 +225,7 @@ export class Messages {
     return detached ? scalar(null) : next.global
   }
 
-  *call(target: Builtin, receiver: Value, args: readonly Value[], node: Node, frame: Frame, vm: Vm): Run<Value | Unhandled> {
+  async *call(target: Builtin, receiver: Value, args: readonly Value[], node: Node, frame: Frame, vm: Vm): Run<Value | Unhandled> {
     const name = target.name
     if (name === "structuredClone" || name === "global.structuredClone") {
       const options = args[1] ?? undef
@@ -308,7 +308,7 @@ export class Messages {
       realm,
       "Dispatch posted message",
       queue,
-      function* () {
+      async function* () {
         if (suppress()) return
         yield* dispatch(vm, endpoint, clone.rejected ? "messageerror" : "message", vm.frame(realm, frame.scope), node, {
           data: clone.value,

@@ -1,3 +1,4 @@
+import { forEachChildAsync } from "../../lang/ts/async"
 import { parameters } from "./float-functions"
 // Solve a cycle over call-frame inputs. Each segment is a path in the
 // lowered function. The successor's parameters must equal the evaluated
@@ -16,7 +17,7 @@ export interface CallCycle {
   readonly trace: string
 }
 
-const name = (fn: Fn) => fn.name?.getText() ?? ("name" in fn.parent ? (fn.parent.name as import("typescript").Node | undefined)?.getText() : undefined) ?? "callback"
+const name = (fn: Fn) => fn.name?.getText() ?? ("name" in fn.parent ? (fn.parent.name as import("../../lang/ts").Node | undefined)?.getText() : undefined) ?? "callback"
 
 const agree = (source: Value, target: Value, from: RecursiveEdge, sharedHeap: boolean): Term | undefined => {
   if (source.kind === "ref" || target.kind === "ref") {
@@ -31,15 +32,15 @@ const agree = (source: Value, target: Value, from: RecursiveEdge, sharedHeap: bo
   return equalValues(source, target, "same")
 }
 
-const lengthOnly = (m: FloatModel, fn: Fn, i: number): boolean => {
+const lengthOnly = async (m: FloatModel, fn: Fn, i: number): Promise<boolean> => {
   const { ts } = m
   const p = parameters(ts, fn)[i]
   if (p === undefined || !ts.isIdentifier(p.name)) return false
-  const id = m.prog.symbolId(p.name)
+  const id = await m.prog.symbolId(p.name)
   let only = true
-  const scan = (n: TsNode): void => {
+  const scan = async (n: TsNode): Promise<void> => {
     if (!only || ts.isFunctionLike(n)) return
-    if (ts.isIdentifier(n) && m.prog.symbolId(n) === id) {
+    if (ts.isIdentifier(n) && (await m.prog.symbolId(n)) === id) {
       const expr = n.parent
       if (
         !ts.isPropertyAccessExpression(expr) ||
@@ -48,10 +49,10 @@ const lengthOnly = (m: FloatModel, fn: Fn, i: number): boolean => {
       )
         only = false
     }
-    ts.forEachChild(n, scan)
+    await forEachChildAsync(n, scan)
   }
   if (fn.body === undefined) return false
-  scan(fn.body)
+  await scan(fn.body)
   return only
 }
 
@@ -93,7 +94,7 @@ const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): P
       const outLength = edge.afterLengths[j],
         inLength = next.beforeLengths[j]
       const before = next.before[j]!
-      if (outLength !== undefined && inLength !== undefined && lengthOnly(model, next.from, j)) {
+      if (outLength !== undefined && inLength !== undefined && (await lengthOnly(model, next.from, j))) {
         joins.push(not(nullish(arg)), not(nullish(before)), term("same", outLength, inLength))
         continue
       }

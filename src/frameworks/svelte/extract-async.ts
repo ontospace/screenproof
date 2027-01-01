@@ -2,10 +2,10 @@
 import type { AsyncBoundaryOp } from "../../verify/symbolic-reactive"
 import { collectSvelteAsyncBranches, isReadIdent } from "./extract-checks"
 
-type TS = typeof import("typescript")
-type N = import("typescript").Node
-type Expr = import("typescript").Expression
-type FnNode = import("typescript").ArrowFunction | import("typescript").FunctionExpression | import("typescript").FunctionDeclaration
+type TS = typeof import("../../lang/ts")
+type N = import("../../lang/ts").Node
+type Expr = import("../../lang/ts").Expression
+type FnNode = import("../../lang/ts").ArrowFunction | import("../../lang/ts").FunctionExpression | import("../../lang/ts").FunctionDeclaration
 
 interface AsyncScanResult {
   awaitLine: number | undefined
@@ -36,7 +36,7 @@ export interface SvelteAsyncContext {
   readonly ts: TS
   readonly getLine: (node: N) => number
   readonly isFn: (ts: TS, node: N) => node is FnNode
-  readonly isAsyncFn: (ts: TS, fn: import("typescript").FunctionLikeDeclarationBase) => boolean
+  readonly isAsyncFn: (ts: TS, fn: import("../../lang/ts").FunctionLikeDeclarationBase) => boolean
   readonly isUntrack: (ts: TS, node: N) => boolean
   readonly isReactive: (name: string) => boolean
   readonly pushOb: (ob: AsyncObligationInput) => void
@@ -163,12 +163,12 @@ const reportAsyncScan = (ctx: SvelteAsyncContext, scan: AsyncScanResult, effectL
   })
 }
 
-const scanAsyncTarget = (ctx: SvelteAsyncContext, target: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void => {
+const scanAsyncTarget = (ctx: SvelteAsyncContext, target: import("../../lang/ts").FunctionLikeDeclarationBase, effectLine: number): void => {
   if (target.body !== undefined) reportAsyncScan(ctx, scanAsyncBody(ctx, target.body), effectLine, target.body)
 }
 
 /** Check an async `$effect` callback or nested async IIFE for post-await rune reads or cleanup returns. */
-export const checkSvelteEffectAsync = (ctx: SvelteAsyncContext, fn: import("typescript").FunctionLikeDeclarationBase, effectLine: number): void => {
+export const checkSvelteEffectAsync = (ctx: SvelteAsyncContext, fn: import("../../lang/ts").FunctionLikeDeclarationBase, effectLine: number): void => {
   if (fn.body === undefined) return
   const targets = ctx.isAsyncFn(ctx.ts, fn) ? [fn] : findAsyncIifes(ctx, fn.body)
   for (const target of targets) scanAsyncTarget(ctx, target, effectLine)

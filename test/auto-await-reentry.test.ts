@@ -4,7 +4,7 @@ import { replayBranchInputs } from "../src/verify/auto-proof/float-replay"
 
 const path = "src/turns.ts"
 const dead = "ts/unreachable-or-assertion-fail"
-const inspect = (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([dead]), explainBranches: true })
+const inspect = async (code: string) => runAutoProofs([{ path, code }], { enabledRuleIds: new Set([dead]), explainBranches: true })
 const shared = `let value=0
 export function overwrite(x:number){ value=x }
 export async function monitor(v:number){

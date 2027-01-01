@@ -27,7 +27,7 @@ export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFun
   for (const root of roots) {
     if (opts.signal?.aborted || !worthTrying(root)) continue
     compiler ??= createOrderCompiler(mod, false, true)
-    const lowered = compiler.lower(root)
+    const lowered = await compiler.lower(root)
     if (!lowered) continue
     const [proof] = await verifyNativeBatches(compiler.compiledModule(), [lowered], opts)
     // A failed precondition here is a limitation of this encoding, not a

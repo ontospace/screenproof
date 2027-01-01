@@ -82,7 +82,7 @@ test("a count, a report or a self-reported verdict cannot prove a property", asy
       needs: ["model-checker", "interval"],
       proofLevel,
       appliesTo: () => true,
-      run(ctx) {
+      async run(ctx) {
         ctx.markChecked?.(40)
         return []
       },
@@ -91,7 +91,7 @@ test("a count, a report or a self-reported verdict cannot prove a property", asy
     expect(observed.proved).toEqual([])
     const fabricated = defineRule({
       ...rule,
-      run(ctx) {
+      async run(ctx) {
         const receipt = ctx.modelChecker.record("fake", 100, "refuted")
         return [{ ruleId: id, severity: "error", proofLevel, location: "page.ts", message: "fake", receipt }]
       },
@@ -106,7 +106,7 @@ test("replacing a built-in framework does not inherit its evidence or change the
   const replacement: FrameworkPlugin = {
     ...prior,
     rules: [{ ...base, pack: "web", severity: "error", remediation: "Check the stack." }],
-    cue: () => true,
+    cue: async () => true,
     verify: async () => ({ ...emptyAnalysis(), proved: [claim] }),
   }
   const active = await activateDiscoveredPlugins(".", { autoDiscoverPlugins: false, frameworkPlugins: [replacement] })

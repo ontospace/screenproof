@@ -1,7 +1,7 @@
 // Helpers for TS-to-Dafny statement lowering (reserved names, mixed-IO detection, imperative feature scan).
 import type { TsModule, TsNode } from "./../ast-utils"
 
-type FnNode = import("typescript").FunctionDeclaration | import("typescript").ArrowFunction | import("typescript").FunctionExpression
+type FnNode = import("../../lang/ts").FunctionDeclaration | import("../../lang/ts").ArrowFunction | import("../../lang/ts").FunctionExpression
 
 const IO_CALL_RE = /^(?:fetch|require|setTimeout|setInterval|queueMicrotask|console\.\w+|fs\.\w+|process\.\w+|Date\.now|Math\.random|crypto\.\w+|document\.\w+|window\.\w+)$/
 
@@ -199,7 +199,7 @@ export const detectImperativeFeatures = (
 }
 
 /** Check whether a `try { T } finally { F }` statement is provably throw-free and override-free. */
-export const isSafeTryFinally = (ts: TsModule, stmt: import("typescript").TryStatement, knownFns: ReadonlySet<string>, throwingFns: ReadonlySet<string>): boolean => {
+export const isSafeTryFinally = (ts: TsModule, stmt: import("../../lang/ts").TryStatement, knownFns: ReadonlySet<string>, throwingFns: ReadonlySet<string>): boolean => {
   if (stmt.catchClause !== undefined || stmt.finallyBlock === undefined) return false
   let unsafeTry = false
   let returnCount = 0
@@ -251,9 +251,9 @@ export const isSafeTryFinally = (ts: TsModule, stmt: import("typescript").TrySta
 
 const INT_MATH_METHODS = new Set(["floor", "ceil", "trunc", "round"])
 
-const isIntMathExpr = (ts: TsModule, expr: import("typescript").Expression | undefined): boolean => {
+const isIntMathExpr = (ts: TsModule, expr: import("../../lang/ts").Expression | undefined): boolean => {
   if (expr === undefined) return false
-  let cur: import("typescript").Expression = expr
+  let cur: import("../../lang/ts").Expression = expr
   while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)) cur = cur.expression
   return (
     ts.isCallExpression(cur) &&
@@ -267,7 +267,7 @@ const isIntMathExpr = (ts: TsModule, expr: import("typescript").Expression | und
 /** Return true when every return expression of a function body is a top-level `Math.floor`/`ceil`/`trunc`/`round` call. */
 export const allReturnsAreIntMath = (ts: TsModule, body: TsNode | undefined): boolean => {
   if (body === undefined) return false
-  if (!ts.isBlock(body)) return isIntMathExpr(ts, body as import("typescript").Expression)
+  if (!ts.isBlock(body)) return isIntMathExpr(ts, body as import("../../lang/ts").Expression)
   let count = 0
   let allInt = true
   const visit = (n: TsNode): void => {

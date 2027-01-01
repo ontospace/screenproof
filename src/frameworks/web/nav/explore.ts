@@ -1,4 +1,5 @@
-import type { Node, Type } from "typescript"
+import { mapAsync } from "../../../lang/ts/async"
+import type { Node, Type } from "../../../lang/ts"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import { BrowserHost } from "./browser"
 import { BLOB, Boundary, Branch, Decisions, FORM, HISTORY, NAVIGATION, location, type Issue, type Observation, type Rule } from "./model"
@@ -13,12 +14,12 @@ interface Inputs {
   readonly bindings: Readonly<Record<string, string>>
 }
 
-const argument = (host: BrowserHost, type: Type, name: string, node: Node, inputs: Inputs, depth = 0): Value => {
+const argument = async (host: BrowserHost, type: Type, name: string, node: Node, inputs: Inputs, depth = 0): Promise<Value> => {
   const ts = host.program.ts
   if (type.isUnion()) {
     const supported = type.types.filter((part) => (part.flags & ts.TypeFlags.Never) === 0)
     if (supported.length === 0 || supported.length > 16) throw new Boundary("This entry input has an empty or oversized union domain.", node)
-    return argument(host, supported[host.decisions.select(supported.length, `input union ${name}`)]!, name, node, inputs, depth)
+    return await argument(host, supported[host.decisions.select(supported.length, `input union ${name}`)]!, name, node, inputs, depth)
   }
   if (type.isStringLiteral() || type.isNumberLiteral()) {
     inputs.recorded.set(name, type.value)
@@ -26,7 +27,7 @@ const argument = (host: BrowserHost, type: Type, name: string, node: Node, input
   }
   const flags = type.flags
   if ((flags & ts.TypeFlags.BooleanLiteral) !== 0) {
-    const value = host.program.checker.typeToString(type) === "true"
+    const value = (await host.program.checker.typeToString(type)) === "true"
     inputs.recorded.set(name, value)
     return value
   }
@@ -43,7 +44,13 @@ const argument = (host: BrowserHost, type: Type, name: string, node: Node, input
     inputs.recorded.set(name, value)
     return value
   }
-  if (ts.isParameter(node) && node.type && ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName) && host.program.symbolOf(node.type.typeName) === undefined) {
+  if (
+    ts.isParameter(node) &&
+    node.type &&
+    ts.isTypeReferenceNode(node.type) &&
+    ts.isIdentifier(node.type.typeName) &&
+    (await host.program.symbolOf(node.type.typeName)) === undefined
+  ) {
     const role = node.type.typeName.text
     if (role === "Blob") {
       inputs.recorded.set(name, { contract: "browser Blob" })
@@ -56,47 +63,47 @@ const argument = (host: BrowserHost, type: Type, name: string, node: Node, input
       return element
     }
   }
-  if ((flags & ts.TypeFlags.Object) !== 0 && depth < 3 && type.getCallSignatures().length === 0 && !host.program.checker.isArrayType(type)) {
-    const fields = host.program.checker.getPropertiesOfType(type)
-    if (fields.length > 12 || host.program.checker.getIndexInfosOfType(type).length !== 0) throw new Boundary("The entry record has an unbounded property set.", node)
+  if ((flags & ts.TypeFlags.Object) !== 0 && depth < 3 && (await type.getCallSignatures()).length === 0 && !(await host.program.checker.isArrayType(type))) {
+    const fields = await host.program.checker.getPropertiesOfType(type)
+    if (fields.length > 12 || (await host.program.checker.getIndexInfosOfType(type)).length !== 0) throw new Boundary("The entry record has an unbounded property set.", node)
     const value = new RecordValue()
     for (const field of fields) {
       const owner = field.valueDeclaration ?? field.declarations?.[0]
       if (owner === undefined) throw new Boundary("The entry record has an unresolved property declaration.", node)
       if ((field.flags & ts.SymbolFlags.Optional) !== 0 && host.decisions.select(2, `optional property ${name}.${field.name}`) === 0) continue
-      value.fields.set(field.name, argument(host, host.program.checker.getTypeOfSymbolAtLocation(field, owner), `${name}.${field.name}`, node, inputs, depth + 1))
+      value.fields.set(field.name, await argument(host, await host.program.checker.getTypeOfSymbolAtLocation(field, owner), `${name}.${field.name}`, node, inputs, depth + 1))
     }
     return value
   }
   throw new Boundary(`Entry input '${name}' has no finite or symbolic browser projection.`, node)
 }
 
-const enter = (host: BrowserHost, root: Root, inputs: Inputs): void => {
+const enter = async (host: BrowserHost, root: Root, inputs: Inputs): Promise<void> => {
   const { ts, checker } = host.program
-  const args = root.node.parameters.map((param) => {
+  const args = await mapAsync(root.node.parameters, async (param) => {
     const name = param.name.getText()
     if (param.dotDotDotToken) throw new Boundary("An unrestricted rest parameter is outside the entry input domain.", param)
     if (param.initializer !== undefined && host.decisions.select(2, `default parameter ${name}`) === 0) return undefined
-    if (param.type === undefined && param.initializer !== undefined) return argument(host, checker.getTypeAtLocation(param.name), name, param, inputs)
+    if (param.type === undefined && param.initializer !== undefined) return await argument(host, await checker.getTypeAtLocation(param.name), name, param, inputs)
     if (param.type === undefined) {
       if (root.component && ts.isIdentifier(param.name)) return new RecordValue()
       throw new Boundary(`Entry input '${name}' needs a declared runtime domain.`, param)
     }
-    return argument(host, checker.getTypeAtLocation(param.name), name, param, inputs)
+    return await argument(host, await checker.getTypeAtLocation(param.name), name, param, inputs)
   })
-  const callable = root.binding === undefined ? host.vm.callable(root.node) : host.vm.lookup(root.binding, host.vm.frame(root.file))
-  if (root.component) host.render.mount(callable, args, root.node)
+  const callable = root.binding === undefined ? host.vm.callable(root.node) : await host.vm.lookup(root.binding, host.vm.frame(root.file))
+  if (root.component) await host.render.mount(callable, args, root.node)
   else {
-    const result = host.vm.invoke(callable, args, root.node)
-    const publish = (value: Value): void => {
+    const result = await host.vm.invoke(callable, args, root.node)
+    const publish = async (value: Value): Promise<void> => {
       host.blob.transfer(value)
-      host.dom.mount(value)
+      await host.dom.mount(value)
     }
     if (result instanceof BrowserPromise)
-      host.queue.wait(result, "published entry result", () => {
-        if (result.state === "fulfilled") publish(result.value)
+      host.queue.wait(result, "published entry result", async () => {
+        if (result.state === "fulfilled") await publish(result.value)
       })
-    else publish(result)
+    else await publish(result)
   }
 }
 
@@ -136,7 +143,7 @@ const scopedRows = (host: BrowserHost, plan: Plan, root: Root | undefined, input
   }))
 }
 
-const pathsFor = (
+const pathsFor = async (
   project: Project,
   plan: Plan,
   opts: AnalysisInput,
@@ -145,7 +152,7 @@ const pathsFor = (
   predecessor: boolean,
   sample?: string,
   bindings: Readonly<Record<string, string>> = {}
-): Exploration => {
+): Promise<Exploration> => {
   const rows: Observation[] = []
   const issues: Issue[] = []
   const work: number[][] = [[]]
@@ -165,21 +172,21 @@ const pathsFor = (
     try {
       if (plan.document?.html) host.dom.loadMarkup(plan.document.html, plan.context, (element) => project.markupSite(plan.document!, element))
       for (const source of plan.files) {
-        const installed = host.vm.module(source)
-        if (installed.state === "pending") host.queue.drain()
+        const installed = await host.vm.module(source)
+        if (installed.state === "pending") await host.queue.drain()
         if (installed.state === "pending") throw new Boundary("A top-level module is waiting for an unmodeled completion.", source)
         if (installed.state === "rejected") throw new Boundary("Top-level source evaluation threw before the browser entry became active.", source)
       }
       try {
-        if (root) enter(host, root, inputs)
+        if (root) await enter(host, root, inputs)
       } catch (error) {
         if (!(error instanceof JavaScriptThrow)) throw error
       }
       host.userTasks()
-      host.queue.onIdle("collect asynchronously registered user handlers", () => host.userTasks())
+      host.queue.onIdle("collect asynchronously registered user handlers", async () => host.userTasks())
       host.backTasks()
-      host.queue.drain()
-      host.cleanup()
+      await host.queue.drain()
+      await host.cleanup()
       host.finish()
       rows.push(...scopedRows(host, plan, root, inputs, false))
       if (sample === undefined) issues.push(...host.issues)
@@ -204,7 +211,7 @@ const pathsFor = (
   return { rows, issues }
 }
 
-export const explorePlan = (project: Project, plan: Plan, opts: AnalysisInput, route: RouteOptions): Exploration => {
+export const explorePlan = async (project: Project, plan: Plan, opts: AnalysisInput, route: RouteOptions): Promise<Exploration> => {
   const rows: Observation[] = []
   const issues: Issue[] = []
   if (opts.skipSmt || opts.skipProve) {
@@ -227,7 +234,7 @@ export const explorePlan = (project: Project, plan: Plan, opts: AnalysisInput, r
   const seeds = plan.rules.has(HISTORY) ? [false, true] : [false]
   for (const root of roots) {
     for (const predecessor of seeds) {
-      const result = pathsFor(project, plan, opts, route, root, predecessor)
+      const result = await pathsFor(project, plan, opts, route, root, predecessor)
       rows.push(...result.rows)
       issues.push(...result.issues)
     }
@@ -235,14 +242,14 @@ export const explorePlan = (project: Project, plan: Plan, opts: AnalysisInput, r
   return { rows, issues }
 }
 
-export const replayPlan = (
+export const replayPlan = async (
   project: Project,
   plan: Plan,
   opts: AnalysisInput,
   route: RouteOptions,
   assignments: readonly Readonly<Record<string, string>>[],
   entries: ReadonlySet<string>
-): readonly Observation[] => {
+): Promise<readonly Observation[]> => {
   if (route.policy === undefined || !plan.rules.has(NAVIGATION)) return []
   const rows: Observation[] = []
   for (const root of [undefined, ...plan.roots.slice(0, 24)]) {
@@ -250,7 +257,9 @@ export const replayPlan = (
     for (const sample of routeSamples(route)) {
       if (opts.signal?.aborted) return rows
       for (const bindings of assignments) {
-        rows.push(...pathsFor(project, plan, opts, route, root, false, sample, bindings).rows.filter((observation) => observation.rule === NAVIGATION && !observation.symbolic))
+        rows.push(
+          ...(await pathsFor(project, plan, opts, route, root, false, sample, bindings)).rows.filter((observation) => observation.rule === NAVIGATION && !observation.symbolic)
+        )
       }
     }
   }

@@ -1,4 +1,5 @@
 // CFG-backed DB TOCTOU extraction: read -> must-hold check -> write triples lowered from ts-dataflow symbols, callee summaries, and SQL.
+import { flatMapAsync, forEachAsync, someAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { buildCfg, createDataflowProgram, queryFactDominates, type CfgGraph, type DataflowProgram } from "../../verify/ts-dataflow"
 import {
@@ -64,7 +65,7 @@ const sameNode = <T extends TsNode>(ts: TsModule, root: TsNode | undefined, targ
   return hit
 }
 
-const txWrap = (an: ToctouAnalysis, fn: FnDecl, receiver: string | undefined): TxState => {
+const txWrap = async (an: ToctouAnalysis, fn: FnDecl, receiver: string | undefined): Promise<TxState> => {
   const { ts } = an.prog
   let p: TsNode | undefined = fn.parent
   while (p !== undefined && ts.isParenthesizedExpression(p)) p = p.parent
@@ -76,10 +77,10 @@ const txWrap = (an: ToctouAnalysis, fn: FnDecl, receiver: string | undefined): T
     firstParam === undefined ||
     !ts.isIdentifier(firstParam) ||
     receiver === undefined ||
-    stableAccess(an.prog, firstParam) !== receiver
+    (await stableAccess(an.prog, firstParam)) !== receiver
   )
     return { ser: false }
-  return { epoch: p.getStart(), ser: p.arguments.slice(1).some((a) => isSerializableOptsExpr(ts, a, p, an.prog)) }
+  return { epoch: p.getStart(), ser: await someAsync(p.arguments.slice(1), async (a) => await isSerializableOptsExpr(ts, a, p, an.prog)) }
 }
 
 const conflictOf = (a: TxState, b: TxState): Pick<TxState, "conflict"> => {
@@ -87,26 +88,26 @@ const conflictOf = (a: TxState, b: TxState): Pick<TxState, "conflict"> => {
   return conflict !== undefined ? { conflict } : {}
 }
 
-const txStateAt = (
+const txStateAt = async (
   an: ToctouAnalysis,
   cfg: CfgGraph,
   fn: FnDecl,
   receiver: string | undefined,
   blockId: number,
   opIndex: number
-): TxState & { readonly unmodeled: readonly string[] } => {
+): Promise<TxState & { readonly unmodeled: readonly string[] }> => {
   const { ts } = an.prog
   let captured: TxState | undefined
   if (receiver === undefined) return { ser: false, unmodeled: [] }
-  const res = queryFactDominates<TxState>({
+  const res = await queryFactDominates<TxState>({
     graph: cfg,
     sinkBlockId: blockId,
     sinkOpIndex: opIndex,
-    initialFact: txWrap(an, fn, receiver),
-    transferOp: (f, op) => {
-      if (op.kind !== "call" || !op.awaited || !ts.isCallExpression(op.node) || identityOfReceiver(an, op.node, false) !== receiver) return f
+    initialFact: await txWrap(an, fn, receiver),
+    transferOp: async (f, op) => {
+      if (op.kind !== "call" || !op.awaited || !ts.isCallExpression(op.node) || (await identityOfReceiver(an, op.node, false)) !== receiver) return f
       const name = calleeName(ts, op.node) ?? ""
-      const sql = sqlOperationsOf(ts, op.node, dialectOf(an.prog, op.node)).find(({ call }) => call.node === op.node)?.lowering
+      const sql = sqlOperationsOf(ts, op.node, await dialectOf(an.prog, op.node)).find(({ call }) => call.node === op.node)?.lowering
       if (sql?.status === "unsupported" && sql.ambiguous === true && !sql.selects && sql.writes.length === 0)
         return { ...(f.epoch !== undefined && !sql.control ? { epoch: f.epoch } : {}), ser: false, conflict: sql.reason }
       // Rejected text and unmodeled commands can end the transaction, so they drop the isolation fact.
@@ -118,7 +119,7 @@ const txStateAt = (
     },
     join: (a, b) => (a.epoch === b.epoch && a.epoch !== undefined ? { epoch: a.epoch, ser: a.ser && b.ser, ...conflictOf(a, b) } : { ser: false, ...conflictOf(a, b) }),
     equals: (a, b) => a.epoch === b.epoch && a.ser === b.ser && a.conflict === b.conflict,
-    factHolds: (f) => {
+    factHolds: async (f) => {
       captured = f
       return true
     },
@@ -127,7 +128,7 @@ const txStateAt = (
   return { ...(state ?? { ser: false }), unmodeled: [...res.unmodeledReasons, ...(state?.conflict !== undefined ? [state.conflict] : [])] }
 }
 
-const readReceiver = (an: ToctouAnalysis, read: ReadVar): string | undefined => {
+const readReceiver = async (an: ToctouAnalysis, read: ReadVar): Promise<string | undefined> => {
   const last = an.callChain(read.node).at(-1)?.call
   if (last === undefined) return undefined
   const { ts } = an.prog
@@ -136,14 +137,14 @@ const readReceiver = (an: ToctouAnalysis, read: ReadVar): string | undefined => 
   const base = unwrapExpr(ts, expr.expression)
   const recv =
     read.sqlCalls.length === 0 && ts.isPropertyAccessExpression(base) && !an.callChain(read.node).some((link) => link.name === "from") ? unwrapExpr(ts, base.expression) : base
-  const id = ts.isIdentifier(recv) ? an.prog.symbolId(recv) : undefined
+  const id = ts.isIdentifier(recv) ? await an.prog.symbolId(recv) : undefined
   const target = id !== undefined ? read.substitutions?.get(id) : undefined
-  return isPooledReceiver(an.prog, target ?? recv) ? nodeKey(read.site) : stableAccess(an.prog, target ?? recv)
+  return (await isPooledReceiver(an.prog, target ?? recv)) ? nodeKey(read.site) : await stableAccess(an.prog, target ?? recv)
 }
 
 const comparison = (op: ToctouCmpOp): SqlComparison => (op === "==" || op === "===" ? "=" : op === "!==" ? "!=" : op)
 
-const lowerRelation = (
+const lowerRelation = async (
   an: ToctouAnalysis,
   rf: { readonly read: ReadVar; readonly field: string },
   vars: ReadonlyMap<string, ReadVar>,
@@ -156,17 +157,17 @@ const lowerRelation = (
   graph: CfgGraph,
   site: WriteSite,
   requireAtom: boolean
-): RelationalSpend => {
+): Promise<RelationalSpend> => {
   const ctx = { an, reads: vars, read: rf.read }
   if (other.path.length > 0) throw new UnmodeledRow("comparison uses an unresolved helper parameter property")
   const observed = { kind: "observed" as const, column: rf.field }
-  const rhs = rowTerm(ctx, other.node)
+  const rhs = await rowTerm(ctx, other.node)
   const actual = compare(comparison(op), observed, rhs)
   const chosen: RowPredicate = atom.negated ? { kind: "not", inner: actual } : actual
-  const route = lowerRouteGuard(ctx, routesToWrite(graph, site.blockId, site.opIndex))
+  const route = await lowerRouteGuard(ctx, routesToWrite(graph, site.blockId, site.opIndex))
   const check: RowPredicate = requireAtom ? { kind: "and", left: chosen, right: route } : route
-  const readWhere = lowerReadWhere({ ...ctx, substitutions: rf.read.substitutions })
-  const update = lowerRowUpdate(ctx, hit, rf.field)
+  const readWhere = await lowerReadWhere({ ...ctx, substitutions: rf.read.substitutions })
+  const update = await lowerRowUpdate(ctx, hit, rf.field)
   const write = update.assignments.find(([field]) => field === rf.field)?.[1]
   if (write === undefined) throw new UnmodeledRow("resource deletion has no quantity update")
   const addition = write.kind === "arithmetic" && write.op === "+"
@@ -185,15 +186,15 @@ const lowerRelation = (
   }
 }
 
-const numLit = (an: ToctouAnalysis, e: TsExpression): number | undefined => {
+const numLit = async (an: ToctouAnalysis, e: TsExpression): Promise<number | undefined> => {
   const { ts } = an.prog
-  const v = an.constValue(e)
+  const v = await an.constValue(e)
   if (ts.isNumericLiteral(v)) return Number(v.text)
   return ts.isPrefixUnaryExpression(v) && v.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(v.operand) ? -Number(v.operand.text) : undefined
 }
-const isNonNumLit = (an: ToctouAnalysis, e: TsExpression): boolean => {
+const isNonNumLit = async (an: ToctouAnalysis, e: TsExpression): Promise<boolean> => {
   const { ts } = an.prog
-  const v = an.constValue(e)
+  const v = await an.constValue(e)
   const k = v.kind
   return (
     ts.isStringLiteralLike(v) ||
@@ -204,11 +205,12 @@ const isNonNumLit = (an: ToctouAnalysis, e: TsExpression): boolean => {
   )
 }
 const isOrdOp = (op: ToctouCmpOp): boolean => op === "<" || op === "<=" || op === ">" || op === ">="
-const validRhs = (an: ToctouAnalysis, t: Term, op: ToctouCmpOp): boolean => t.kind === "expr" && !isNonNumLit(an, t.node) && (isOrdOp(op) || numLit(an, t.node) !== undefined)
+const validRhs = async (an: ToctouAnalysis, t: Term, op: ToctouCmpOp): Promise<boolean> =>
+  t.kind === "expr" && !(await isNonNumLit(an, t.node)) && (isOrdOp(op) || (await numLit(an, t.node)) !== undefined)
 
-const operandKey = (an: ToctouAnalysis, e: TsExpression): string => {
+const operandKey = async (an: ToctouAnalysis, e: TsExpression): Promise<string> => {
   const { ts } = an.prog
-  const sym = an.rootSymbol(e)
+  const sym = await an.rootSymbol(e)
   let cur = unwrapExpr(ts, e)
   const path: string[] = []
   while (ts.isPropertyAccessExpression(cur)) {
@@ -217,15 +219,15 @@ const operandKey = (an: ToctouAnalysis, e: TsExpression): string => {
   }
   return sym !== undefined ? `sym:${sym}${path.length > 0 ? `.${path.join(".")}` : ""}` : `expr:${unwrapExpr(ts, e).getText()}`
 }
-const toOperand = (an: ToctouAnalysis, vars: ReadonlyMap<string, ReadVar>, read: ReadVar, e: TsExpression, path: readonly string[] = []): ToctouOperand => {
+const toOperand = async (an: ToctouAnalysis, vars: ReadonlyMap<string, ReadVar>, read: ReadVar, e: TsExpression, path: readonly string[] = []): Promise<ToctouOperand> => {
   const { ts } = an.prog
-  const lit = path.length === 0 ? numLit(an, e) : undefined
+  const lit = path.length === 0 ? await numLit(an, e) : undefined
   if (lit !== undefined) return { kind: "literal", value: lit }
   const u = unwrapExpr(ts, e)
-  const rf = an.readFieldOf({ kind: "expr", node: u, path }, vars)
+  const rf = await an.readFieldOf({ kind: "expr", node: u, path }, vars)
   if (rf !== undefined && rf.read.symbolId === read.symbolId) return { kind: "field", name: rf.field }
   const base = ts.isIdentifier(u) ? u.text : u.getText()
-  return { kind: "param", name: [base, ...path].join("."), key: [operandKey(an, u), ...path].join(".") }
+  return { kind: "param", name: [base, ...path].join("."), key: [await operandKey(an, u), ...path].join(".") }
 }
 
 const pickMode = (f: ToctouFacts, atomic: boolean): DbGuardMode =>
@@ -250,18 +252,18 @@ interface WriteSite {
   readonly opIndex: number
   readonly hit: WriteHit
 }
-const collectWrites = (an: ToctouAnalysis, cfg: CfgGraph): readonly WriteSite[] => {
+const collectWrites = async (an: ToctouAnalysis, cfg: CfgGraph): Promise<readonly WriteSite[]> => {
   const out: WriteSite[] = []
   for (const b of cfg.blocks) {
-    b.ops.forEach((op, i) => {
-      const hit = op.kind === "call" && an.prog.ts.isCallExpression(op.node) ? an.classifyWrite(op.node) : undefined
+    await forEachAsync(b.ops, async (op, i) => {
+      const hit = op.kind === "call" && an.prog.ts.isCallExpression(op.node) ? await an.classifyWrite(op.node) : undefined
       if (hit !== undefined) out.push({ blockId: b.id, opIndex: i, hit })
     })
   }
   return out.sort((a, b) => a.hit.node.pos - b.hit.node.pos)
 }
 
-const matchAtom = (
+const matchAtom = async (
   an: ToctouAnalysis,
   cfg: CfgGraph,
   fn: FnDecl,
@@ -270,36 +272,36 @@ const matchAtom = (
   atom: Atom & { readonly kind: "cmp" },
   unmodeled: readonly string[],
   requireAtom: boolean
-): ToctouMatch | undefined => {
+): Promise<ToctouMatch | undefined> => {
   for (const [side, other, op] of [
     [atom.lhs, atom.rhs, atom.op],
     [atom.rhs, atom.lhs, flipOp(atom.op)],
   ] as const) {
-    const rf = an.readFieldOf(side, vars)
-    if (rf === undefined || !validRhs(an, other, op) || other.kind !== "expr") continue
+    const rf = await an.readFieldOf(side, vars)
+    if (rf === undefined || !(await validRhs(an, other, op)) || other.kind !== "expr") continue
     if (rf.read.model !== "" && site.hit.model !== "" && rf.read.model !== site.hit.model) continue
-    const ctx: WriteFactCtx = { an, opnd: (e) => toOperand(an, vars, rf.read, e) }
-    const wi = extractWrite(ctx, site.hit, rf.field)
+    const ctx: WriteFactCtx = { an, opnd: async (e) => await toOperand(an, vars, rf.read, e) }
+    const wi = await extractWrite(ctx, site.hit, rf.field)
     if (!wi.matched) continue
-    const whereGuard = extractWhereGuard(ctx, site.hit, rf.field)
-    const receiver = readReceiver(an, rf.read)
-    const writeReceiver = identityOfReceiver(an, site.hit.node, site.hit.sqlCalls.length === 0 && !an.callChain(site.hit.node).some((link) => link.name === "set"))
+    const whereGuard = await extractWhereGuard(ctx, site.hit, rf.field)
+    const receiver = await readReceiver(an, rf.read)
+    const writeReceiver = await identityOfReceiver(an, site.hit.node, site.hit.sqlCalls.length === 0 && !an.callChain(site.hit.node).some((link) => link.name === "set"))
     const actualRead = cfg.blocks
       .flatMap((b) => b.ops.map((op, i) => ({ op, blockId: b.id, opIndex: i })))
       .find(({ op: entry }) => entry.kind === "call" && entry.node === rf.read.site)
-    const txRead = txStateAt(an, cfg, fn, receiver, actualRead?.blockId ?? rf.read.blockId, actualRead?.opIndex ?? rf.read.opIndex)
-    const txWrite = txStateAt(an, cfg, fn, writeReceiver, site.blockId, site.opIndex)
+    const txRead = await txStateAt(an, cfg, fn, receiver, actualRead?.blockId ?? rf.read.blockId, actualRead?.opIndex ?? rf.read.opIndex)
+    const txWrite = await txStateAt(an, cfg, fn, writeReceiver, site.blockId, site.opIndex)
     const sameTransaction = receiver !== undefined && receiver === writeReceiver && txRead.epoch !== undefined && txRead.epoch === txWrite.epoch
     const lockRead = sameTransaction && rf.read.lock
     const serializable = sameTransaction && txRead.ser
     const reasons = new Set([...unmodeled, ...txRead.unmodeled, ...txWrite.unmodeled])
-    const lockConflict = lockRead && rf.read.sqlCalls.length > 0 ? rowLockConflict(dialectOf(an.prog, rf.read.node)) : undefined
+    const lockConflict = lockRead && rf.read.sqlCalls.length > 0 ? rowLockConflict(await dialectOf(an.prog, rf.read.node)) : undefined
     if (lockConflict !== undefined) reasons.add(lockConflict)
-    if (sameTransaction && dialectOf(an.prog, site.hit.node) === "sqlite")
+    if (sameTransaction && (await dialectOf(an.prog, site.hit.node)) === "sqlite")
       reasons.add("SQLite transactions are serializable without row locks, and the model uses PostgreSQL isolation")
     let relation: RelationalSpend | undefined
     try {
-      relation = lowerRelation(an, rf, vars, site.hit, atom, other, op, lockRead, serializable, cfg, site, requireAtom)
+      relation = await lowerRelation(an, rf, vars, site.hit, atom, other, op, lockRead, serializable, cfg, site, requireAtom)
       if (actualRead?.op.kind === "call" && !actualRead.op.awaited) reasons.add("database read result is not awaited")
     } catch (error) {
       if (!(error instanceof UnmodeledRow)) throw error
@@ -308,7 +310,7 @@ const matchAtom = (
     const facts: ToctouFacts = {
       readField: rf.field,
       checkOp: op,
-      checkRhs: toOperand(an, vars, rf.read, other.node, other.path),
+      checkRhs: await toOperand(an, vars, rf.read, other.node, other.path),
       checkNegated: atom.negated,
       ...(wi.writeOp !== undefined ? { writeOp: wi.writeOp } : {}),
       ...(wi.writeOperand !== undefined ? { writeOperand: wi.writeOperand } : {}),
@@ -316,7 +318,7 @@ const matchAtom = (
       hasRowLockSqlLiteral: lockRead,
       hasSerializableTx: serializable,
       ...(relation !== undefined ? { relation } : {}),
-      hasOptimisticVersionWhere: hasOptimisticCas(ctx, site.hit),
+      hasOptimisticVersionWhere: await hasOptimisticCas(ctx, site.hit),
     }
     return {
       field: rf.field,
@@ -330,29 +332,30 @@ const matchAtom = (
 }
 
 /** Find a read -> must-hold compare(field) -> write(same model & field) TOCTOU triple in `fn` using the shared ts-dataflow CFG. */
-export const findToctouMatches = (ts: TsModule, sf: TsSourceFile, fn: FnDecl, isCtrl: (c: CallNode) => boolean, prog?: DataflowProgram): readonly ToctouMatch[] => {
-  const p = prog ?? createDataflowProgram(ts, [{ path: sf.fileName, code: sf.text }])
+export const findToctouMatches = async (ts: TsModule, sf: TsSourceFile, fn: FnDecl, isCtrl: (c: CallNode) => boolean, prog?: DataflowProgram): Promise<readonly ToctouMatch[]> => {
+  const p = prog ?? (await createDataflowProgram(ts, [{ path: sf.fileName, code: sf.text }]))
   const fnP = prog !== undefined ? fn : sameNode(ts, p.getSourceFile(sf.fileName), fn)
   if (fnP?.body === undefined) return []
   const an = createToctouAnalysis(p, isCtrl)
-  const cfg = buildCfg(p, fnP)
-  const vars = an.readVars(cfg)
+  const cfg = await buildCfg(p, fnP)
+  const vars = await an.readVars(cfg)
   if (vars.size === 0) return []
   const matches: ToctouMatch[] = []
-  for (const site of collectWrites(an, cfg)) {
-    const mf = an.mustFactsAt(cfg, site.blockId, site.opIndex)
+  for (const site of await collectWrites(an, cfg)) {
+    const mf = await an.mustFactsAt(cfg, site.blockId, site.opIndex)
     if (mf === undefined) continue
     for (const atom of mf.atoms) {
       if (atom.kind !== "cmp") continue
-      const m = matchAtom(an, cfg, fnP, vars, site, atom, mf.unmodeled, true)
+      const m = await matchAtom(an, cfg, fnP, vars, site, atom, mf.unmodeled, true)
       if (m !== undefined && !matches.some((other) => other.writeNode === m.writeNode && other.field === m.field)) matches.push(m)
     }
     try {
-      const candidates = routesToWrite(cfg, site.blockId, site.opIndex).flatMap((route) =>
-        route.conditions.flatMap((condition) => comparisonCandidates(an, condition.condExpr, condition.negated))
+      const candidates = await flatMapAsync(
+        routesToWrite(cfg, site.blockId, site.opIndex),
+        async (route) => await flatMapAsync(route.conditions, async (condition) => await comparisonCandidates(an, condition.condExpr, condition.negated))
       )
       for (const candidate of candidates) {
-        const match = matchAtom(an, cfg, fnP, vars, site, candidate, mf.unmodeled, false)
+        const match = await matchAtom(an, cfg, fnP, vars, site, candidate, mf.unmodeled, false)
         if (match !== undefined && !matches.some((previous) => previous.writeNode === match.writeNode && previous.field === match.field)) matches.push(match)
       }
     } catch (error) {
@@ -362,5 +365,5 @@ export const findToctouMatches = (ts: TsModule, sf: TsSourceFile, fn: FnDecl, is
   return matches
 }
 
-export const findToctouMatch = (ts: TsModule, sf: TsSourceFile, fn: FnDecl, isCtrl: (c: CallNode) => boolean, prog?: DataflowProgram): ToctouMatch | undefined =>
-  findToctouMatches(ts, sf, fn, isCtrl, prog)[0]
+export const findToctouMatch = async (ts: TsModule, sf: TsSourceFile, fn: FnDecl, isCtrl: (c: CallNode) => boolean, prog?: DataflowProgram): Promise<ToctouMatch | undefined> =>
+  (await findToctouMatches(ts, sf, fn, isCtrl, prog))[0]

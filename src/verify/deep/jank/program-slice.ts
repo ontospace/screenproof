@@ -1,11 +1,12 @@
 // Backward slice for execution. Candidate selection never establishes safety.
 // Keep value dependencies (including imported implementations) and top-level
 // operations on those values. Retain the original call sites and evaluation order.
-import type { Statement } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { Statement } from "../../../lang/ts"
 import type { TsModule, TsNode, TsSourceFile } from "../../ast-utils"
 import type { DataflowProgram } from "../../ts-dataflow"
-import { JSX_EVENTS, STANDARD_EVENTS } from "./execution"
 import { DOM_MUT_METHODS, DOM_MUT_PROPS, LAYOUT_READ_METHODS, LAYOUT_READ_PROPS } from "./layout-thrash-smt"
+import { JSX_EVENTS, STANDARD_EVENTS } from "./execution-context"
 
 const HOT = new Set(["requestAnimationFrame", "useLayoutEffect", "addEventListener", ...JSX_EVENTS.keys()])
 // No check can fire on a write alone. Keep invalidations on the dependency
@@ -29,7 +30,7 @@ const top = (ts: TsModule, node: TsNode | undefined): Statement | undefined => {
   return ts.isStatement(current) ? current : undefined
 }
 
-const describe = (program: DataflowProgram, statement: Statement): Unit => {
+const describe = async (program: DataflowProgram, statement: Statement): Promise<Unit> => {
   const hit = cache.get(statement)
   if (hit) return hit
   const { ts } = program
@@ -38,7 +39,7 @@ const describe = (program: DataflowProgram, statement: Statement): Unit => {
     if (APIS.has(name)) unit.browser = true
     if (HOT.has(name)) unit.hot = true
   }
-  const scan = (node: TsNode, depth: number): void => {
+  const scan = async (node: TsNode, depth: number): Promise<void> => {
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && /^(?:(?:HTML|SVG)\w*Element|Element|Window|Document|EventTarget)$/.test(node.typeName.text))
       unit.host = true
     if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return
@@ -59,29 +60,29 @@ const describe = (program: DataflowProgram, statement: Statement): Unit => {
       if (namedApi && APIS.has(name)) {
         const call = property ? parent.parent : parent
         const event = ts.isCallExpression(call) ? call.arguments[0] : undefined
-        const decl = program.symbolOf(node)?.valueDeclaration
+        const decl = (await program.symbolOf(node))?.valueDeclaration
         const dataField = decl && (ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) && !decl.getSourceFile().isDeclarationFile
         const ignoredEvent = name === "addEventListener" && event && ts.isStringLiteralLike(event) && !STANDARD_EVENTS.has(event.text)
         if (!dataField && !ignoredEvent) anchor(name)
       }
       if (ts.isPropertyAssignment(parent) && parent.name === node && name === "willChange") anchor(name)
-      if (!property || (ts.isIdentifier(parent.expression) && program.symbolOf(parent.expression)?.declarations?.some((d) => ts.isSourceFile(d)))) {
-        let symbol = program.symbolOf(node)
-        if (ts.isShorthandPropertyAssignment(parent)) symbol = program.checker.getShorthandAssignmentValueSymbol(parent) ?? symbol
+      if (!property || (ts.isIdentifier(parent.expression) && (await program.symbolOf(parent.expression))?.declarations?.some((d) => ts.isSourceFile(d)))) {
+        let symbol = await program.symbolOf(node)
+        if (ts.isShorthandPropertyAssignment(parent)) symbol = (await program.checker.getShorthandAssignmentValueSymbol(parent)) ?? symbol
         const decl = top(ts, symbol?.valueDeclaration)
         if (decl && decl !== statement) {
           unit.uses.add(decl)
           if (depth === 0 && !ts.isImportDeclaration(statement) && !ts.isVariableStatement(statement)) unit.writes.add(decl)
         }
-        const spec = program.checker.getSymbolAtLocation(node)?.declarations?.[0]
+        const spec = (await program.checker.getSymbolAtLocation(node))?.declarations?.[0]
         if (spec && ts.isImportSpecifier(spec)) anchor(spec.propertyName?.text ?? spec.name.text)
         if (!symbol?.valueDeclaration && (name === "requestAnimationFrame" || name === "getComputedStyle" || name === "useLayoutEffect")) anchor(name)
       }
     }
     const next = ts.isFunctionLike(node) ? depth + 1 : depth
-    ts.forEachChild(node, (child) => scan(child, next))
+    await forEachChildAsync(node, async (child) => await scan(child, next))
   }
-  scan(statement, 0)
+  await scan(statement, 0)
   cache.set(statement, unit)
   return unit
 }
@@ -91,7 +92,7 @@ export interface StatementSlice {
   readonly browser: boolean
   readonly hot: boolean
 }
-export const sliceProgram = (program: DataflowProgram, files: readonly TsSourceFile[], roots: readonly TsSourceFile[]): StatementSlice => {
+export const sliceProgram = async (program: DataflowProgram, files: readonly TsSourceFile[], roots: readonly TsSourceFile[]): Promise<StatementSlice> => {
   const rootSet = new Set(roots)
   const included = new Set(files)
   const reachable = new Map<Statement, Unit>()
@@ -107,14 +108,14 @@ export const sliceProgram = (program: DataflowProgram, files: readonly TsSourceF
     if (rootSet.has(file)) continue
     for (const stmt of file.statements) {
       if (program.ts.isFunctionDeclaration(stmt)) continue
-      const unit = describe(program, stmt)
+      const unit = await describe(program, stmt)
       for (const target of unit.writes) add(updates, target, stmt)
     }
   }
   while (pending.length) {
     const statement = pending.pop()!
     if (reachable.has(statement) || !included.has(statement.getSourceFile())) continue
-    const unit = describe(program, statement)
+    const unit = await describe(program, statement)
     reachable.set(statement, unit)
     for (const use of unit.uses) {
       add(dependents, use, statement)
@@ -148,7 +149,7 @@ export const sliceProgram = (program: DataflowProgram, files: readonly TsSourceF
     const statement = pending.pop()!
     if (selected.has(statement) || !included.has(statement.getSourceFile())) continue
     selected.add(statement)
-    for (const used of describe(program, statement).uses) pending.push(used)
+    for (const used of (await describe(program, statement)).uses) pending.push(used)
     for (const writer of updates.get(statement) ?? []) pending.push(writer)
   }
   return { selected, browser, hot }

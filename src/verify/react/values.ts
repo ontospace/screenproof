@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import type { Choice, Operator, Primitive, RunState, Value } from "./model"
 import { done, fork, literal } from "./model"
 
@@ -177,9 +178,9 @@ export const compute = (op: Operator, args: readonly Value[]): Value | undefined
 export const calc = (op: Operator, ...args: Value[]): Value => compute(op, args) ?? { kind: "calc", op, args }
 export const ownStateReads = (value: Value, slot: string): boolean =>
   (value.kind === "state-read" && value.slot === slot) || (value.kind === "calc" && value.args.some((v) => ownStateReads(v, slot)))
-export const substitute = (value: Value, slot: string, current: Value, readPath: (base: Value, path: readonly string[]) => Value): Value => {
-  if (value.kind === "state-read") return value.slot === slot ? readPath(current, value.path ?? []) : value
-  if (value.kind === "calc") return calc(value.op, ...value.args.map((a) => substitute(a, slot, current, readPath)))
+export const substitute = async (value: Value, slot: string, current: Value, readPath: (base: Value, path: readonly string[]) => Value | Promise<Value>): Promise<Value> => {
+  if (value.kind === "state-read") return value.slot === slot ? await readPath(current, value.path ?? []) : value
+  if (value.kind === "calc") return calc(value.op, ...(await mapAsync(value.args, async (a) => await substitute(a, slot, current, readPath))))
   return value
 }
 

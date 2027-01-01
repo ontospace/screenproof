@@ -1,4 +1,5 @@
-import type { Expression, Identifier, Node, Statement } from "typescript"
+import { flatMapAsync } from "../../../lang/ts/async"
+import type { Expression, Identifier, Node, Statement } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import { TICK, Uninitialized, isRef, keyOf, type FunctionValue, type Task, type Value } from "./model"
 import type { Runtime } from "./runtime"
@@ -29,7 +30,7 @@ const fork = (state: Path, guard: string): Path => ({
  * transitions. The supported body cannot call out, touch shared state, or
  * leave non-tail work. TickRank is checked universally over the reachable
  * interval; every intermediate has a separate IEEE-754 exactness obligation. */
-export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): boolean => {
+export const rankNextTick = async (r: Runtime, task: Task, sites: readonly Node[]): Promise<boolean> => {
   if (task.callback.kind !== "closure" || task.args.length !== 1 || !Number.isSafeInteger(task.args[0])) return false
   const callback = task.callback
   const initial = task.args[0]
@@ -47,21 +48,21 @@ export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): bo
   if ((ts.getCombinedModifierFlags(callback.node) & ts.ModifierFlags.Async) !== 0 || ("asteriskToken" in callback.node && callback.node.asteriskToken !== undefined)) return false
 
   const k = ts.SyntaxKind
-  const localKey = (node: Identifier): string => r.sourceBinding(node)
-  const outer = (node: Identifier): Value => {
-    const slot = callback.env.find(localKey(node))
-    if (slot === undefined && node.text === "process" && r.program.checker.getSymbolAtLocation(node) === undefined) return r.resources.get("module namespace:process")
+  const localKey = async (node: Identifier): Promise<string> => await r.sourceBinding(node)
+  const outer = async (node: Identifier): Promise<Value> => {
+    const slot = callback.env.find(await localKey(node))
+    if (slot === undefined && node.text === "process" && (await r.program.checker.getSymbolAtLocation(node)) === undefined) return r.resources.get("module namespace:process")
     if (slot === undefined || slot.value === Uninitialized) return reject()
     return slot.value
   }
-  const alias = (raw: Expression): Value => {
+  const alias = async (raw: Expression): Promise<Value> => {
     const expr = unwrapExpr(ts, raw)
     if (ts.isIdentifier(expr)) {
-      if (ts.isFunctionExpression(callback.node) && callback.node.name !== undefined && localKey(expr) === localKey(callback.node.name)) return callback
-      return outer(expr)
+      if (ts.isFunctionExpression(callback.node) && callback.node.name !== undefined && (await localKey(expr)) === (await localKey(callback.node.name))) return callback
+      return await outer(expr)
     }
     if (ts.isPropertyAccessExpression(expr)) {
-      const target = alias(expr.expression)
+      const target = await alias(expr.expression)
       if (isRef(target)) {
         const entry = r.object(target)
         if (entry.fields.has(expr.name.text)) return entry.fields.get(expr.name.text)
@@ -78,8 +79,8 @@ export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): bo
     state.exact.push("SafeInteger(" + value + ")")
     return value
   }
-  const update = (state: Path, name: Identifier, op: string, value: string): { before: string; after: string } => {
-    const key = localKey(name)
+  const update = async (state: Path, name: Identifier, op: string, value: string): Promise<{ before: string; after: string }> => {
+    const key = await localKey(name)
     const before = state.locals.get(key)
     if (before === undefined || state.readOnly.has(key)) return reject()
     const after = remember(state, "(" + before + op + value + ")")
@@ -87,34 +88,35 @@ export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): bo
     return { before, after }
   }
 
-  const number = (raw: Expression, state: Path): string => {
+  const number = async (raw: Expression, state: Path): Promise<string> => {
     const expr = unwrapExpr(ts, raw)
     if (ts.isNumericLiteral(expr)) {
       const value = Number(expr.text)
       return Number.isSafeInteger(value) ? String(value) : reject()
     }
     if (ts.isIdentifier(expr)) {
-      const local = state.locals.get(localKey(expr))
+      const local = state.locals.get(await localKey(expr))
       if (local !== undefined) return local
-      const value = outer(expr)
+      const value = await outer(expr)
       return typeof value === "number" && Number.isSafeInteger(value) ? String(value) : reject()
     }
     if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr)) {
-      if (expr.operator === k.MinusToken) return remember(state, "(-" + number(expr.operand, state) + ")")
+      if (expr.operator === k.MinusToken) return remember(state, "(-" + (await number(expr.operand, state)) + ")")
       if ((expr.operator === k.PlusPlusToken || expr.operator === k.MinusMinusToken) && ts.isIdentifier(expr.operand)) {
-        const changed = update(state, expr.operand, expr.operator === k.PlusPlusToken ? "+" : "-", "1")
+        const changed = await update(state, expr.operand, expr.operator === k.PlusPlusToken ? "+" : "-", "1")
         return ts.isPostfixUnaryExpression(expr) ? changed.before : changed.after
       }
       return reject()
     }
     if (ts.isBinaryExpression(expr)) {
       const op = expr.operatorToken.kind
-      if (op === k.PlusToken || op === k.MinusToken) return remember(state, "(" + number(expr.left, state) + (op === k.PlusToken ? "+" : "-") + number(expr.right, state) + ")")
+      if (op === k.PlusToken || op === k.MinusToken)
+        return remember(state, "(" + (await number(expr.left, state)) + (op === k.PlusToken ? "+" : "-") + (await number(expr.right, state)) + ")")
       if (ts.isIdentifier(expr.left) && (op === k.EqualsToken || op === k.PlusEqualsToken || op === k.MinusEqualsToken)) {
-        const key = localKey(expr.left)
+        const key = await localKey(expr.left)
         const before = state.locals.get(key)
         if (before === undefined || state.readOnly.has(key)) return reject()
-        const right = number(expr.right, state)
+        const right = await number(expr.right, state)
         const after = op === k.EqualsToken ? right : remember(state, "(" + before + (op === k.PlusEqualsToken ? "+" : "-") + right + ")")
         state.locals.set(key, after)
         return after
@@ -123,10 +125,10 @@ export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): bo
     return reject()
   }
 
-  const condition = (raw: Expression, state: Path): string => {
+  const condition = async (raw: Expression, state: Path): Promise<string> => {
     const expr = unwrapExpr(ts, raw)
     if (expr.kind === k.TrueKeyword || expr.kind === k.FalseKeyword) return expr.kind === k.TrueKeyword ? "true" : "false"
-    if (ts.isPrefixUnaryExpression(expr) && expr.operator === k.ExclamationToken) return "!(" + condition(expr.operand, state) + ")"
+    if (ts.isPrefixUnaryExpression(expr) && expr.operator === k.ExclamationToken) return "!(" + (await condition(expr.operand, state)) + ")"
     if (ts.isBinaryExpression(expr)) {
       const op = new Map([
         [k.LessThanToken, "<"],
@@ -136,59 +138,59 @@ export const rankNextTick = (r: Runtime, task: Task, sites: readonly Node[]): bo
         [k.EqualsEqualsEqualsToken, "=="],
         [k.ExclamationEqualsEqualsToken, "!="],
       ]).get(expr.operatorToken.kind)
-      if (op !== undefined) return "(" + number(expr.left, state) + op + number(expr.right, state) + ")"
+      if (op !== undefined) return "(" + (await number(expr.left, state)) + op + (await number(expr.right, state)) + ")"
     }
-    return "(" + number(expr, state) + "!=0)"
+    return "(" + (await number(expr, state)) + "!=0)"
   }
 
-  const action = (raw: Expression, state: Path): void => {
+  const action = async (raw: Expression, state: Path): Promise<void> => {
     const expr = unwrapExpr(ts, raw)
     if (!ts.isCallExpression(expr)) {
-      number(expr, state)
+      await number(expr, state)
       return
     }
     if (expr.questionDotToken !== undefined || state.successor !== undefined || expr.arguments.length !== 2) return reject()
-    const api = alias(expr.expression)
-    const target = alias(expr.arguments[0]!)
+    const api = await alias(expr.expression)
+    const target = await alias(expr.arguments[0]!)
     if (api !== r.native("process", "nextTick") || !sameCallback(target, callback)) return reject()
-    state.successor = number(expr.arguments[1]!, state)
+    state.successor = await number(expr.arguments[1]!, state)
   }
 
-  const statement = (stmt: Statement, state: Path): Path[] => {
+  const statement = async (stmt: Statement, state: Path): Promise<Path[]> => {
     if (state.returned || ts.isEmptyStatement(stmt)) return [state]
-    if (ts.isBlock(stmt)) return statements(stmt.statements, [state])
+    if (ts.isBlock(stmt)) return await statements(stmt.statements, [state])
     if (ts.isIfStatement(stmt)) {
-      const test = condition(stmt.expression, state)
+      const test = await condition(stmt.expression, state)
       return [
-        ...statement(stmt.thenStatement, fork(state, test)),
-        ...(stmt.elseStatement === undefined ? [fork(state, "!(" + test + ")")] : statement(stmt.elseStatement, fork(state, "!(" + test + ")"))),
+        ...(await statement(stmt.thenStatement, fork(state, test))),
+        ...(stmt.elseStatement === undefined ? [fork(state, "!(" + test + ")")] : await statement(stmt.elseStatement, fork(state, "!(" + test + ")"))),
       ]
     }
     if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        if (decl.initializer === undefined || !ts.isIdentifier(decl.name) || state.locals.has(localKey(decl.name))) return reject()
-        state.locals.set(localKey(decl.name), number(decl.initializer, state))
-        if ((stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) state.readOnly.add(localKey(decl.name))
+        if (decl.initializer === undefined || !ts.isIdentifier(decl.name) || state.locals.has(await localKey(decl.name))) return reject()
+        state.locals.set(await localKey(decl.name), await number(decl.initializer, state))
+        if ((stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) state.readOnly.add(await localKey(decl.name))
       }
-    } else if (ts.isExpressionStatement(stmt)) action(stmt.expression, state)
+    } else if (ts.isExpressionStatement(stmt)) await action(stmt.expression, state)
     else if (ts.isReturnStatement(stmt)) {
-      if (stmt.expression !== undefined) action(stmt.expression, state)
+      if (stmt.expression !== undefined) await action(stmt.expression, state)
       state.returned = true
     } else return reject()
     return [state]
   }
-  const statements = (items: readonly Statement[], entry: readonly Path[]): Path[] => {
+  const statements = async (items: readonly Statement[], entry: readonly Path[]): Promise<Path[]> => {
     let paths = [...entry]
     for (const item of items) {
       if (paths.length > 32) return reject()
-      paths = paths.flatMap((path) => statement(item, path))
+      paths = await flatMapAsync(paths, async (path) => await statement(item, path))
     }
     return paths
   }
 
   try {
-    const state: Path = { guards: [], locals: new Map([[localKey(parameter.name), "remaining"]]), exact: [], readOnly: new Set(), returned: false }
-    const paths = ts.isBlock(body) ? statements(body.statements, [state]) : (action(body, state), [state])
+    const state: Path = { guards: [], locals: new Map([[await localKey(parameter.name), "remaining"]]), exact: [], readOnly: new Set(), returned: false }
+    const paths = ts.isBlock(body) ? await statements(body.statements, [state]) : (await action(body, state), [state])
     if (!paths.some((path) => path.successor !== undefined)) return false
     const implications = paths.map((path) => {
       const obligations = [...path.exact]

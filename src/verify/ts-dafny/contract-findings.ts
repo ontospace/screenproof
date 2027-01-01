@@ -43,11 +43,11 @@ const humanizeContractExpr = (text: string): string =>
 
 /** Test feasibility in the original parameter domains. A satisfying point
  * in the order abstraction may live between two adjacent Float64 values. */
-export const sourceWitness = (mod: IrModule, root: IrFunction): readonly Value[] | undefined => {
+export const sourceWitness = async (mod: IrModule, root: IrFunction): Promise<readonly Value[] | undefined> => {
   const fn = mod.sourceFunctions?.get(root.dafnyName)
   if (!fn) return undefined
   const machine = createReplay(mod)
-  for (const input of replayInputs(mod, fn)) {
+  for (const input of await replayInputs(mod, fn)) {
     if (machine.exhausted()) break
     try {
       if (machine.attempt(fn, structuredClone(input), true) === undefined) return input
@@ -58,11 +58,11 @@ export const sourceWitness = (mod: IrModule, root: IrFunction): readonly Value[]
   return undefined
 }
 
-export const hasSourceWitness = (mod: IrModule, root: IrFunction): boolean => sourceWitness(mod, root) !== undefined
+export const hasSourceWitness = async (mod: IrModule, root: IrFunction): Promise<boolean> => (await sourceWitness(mod, root)) !== undefined
 
 /** A failed VC can reflect a weak invariant or a missing extensionality
  * lemma. Replay an actual input before calling it a contract violation. */
-const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkResult = false): TranslatedCounterexample | undefined => {
+const replay = async (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkResult = false): Promise<TranslatedCounterexample | undefined> => {
   const failure = m?.failures ?? []
   const post = checkResult || failure.some((f) => f.includes("postcondition could not be proved"))
   const assertion = failure.some((f) => f.includes("assertion might not hold") || f.includes("assertion could not be proved"))
@@ -71,7 +71,7 @@ const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkRe
   const definedness = !m || failure.some((f) => /destructor|discriminator|must be (?:of type )?Some|does not have the field|might not be a Some/.test(f))
   if (!post && !assertion && !invariant && !requirement && !definedness) return
   const machine = createReplay(mod)
-  for (const input of replayInputs(mod, fn, m?.counterexample)) {
+  for (const input of await replayInputs(mod, fn, m?.counterexample)) {
     if (machine.exhausted()) return
     // A product can reuse a value in two slots. Try distinct allocations as
     // well as the shared reference, keeping aliases within each value.
@@ -127,10 +127,10 @@ const replay = (mod: IrModule, fn: IrFunction, m?: BayleafMemberOutcome, checkRe
 
 /** A source execution can refute a definedness or explicit result
  * obligation. A search without a witness never authorizes a proof. */
-export const replaySourceFailure = (mod: IrModule, root: IrFunction, checkResult = false): ContractFinding | undefined => {
+export const replaySourceFailure = async (mod: IrModule, root: IrFunction, checkResult = false): Promise<ContractFinding | undefined> => {
   const fn = mod.sourceFunctions?.get(root.dafnyName)
   if (!fn) return undefined
-  const witness = replay(mod, fn, undefined, checkResult)
+  const witness = await replay(mod, fn, undefined, checkResult)
   if (!witness) return undefined
   return {
     ruleId: "ts/contract-violation",
@@ -145,11 +145,11 @@ export const replaySourceFailure = (mod: IrModule, root: IrFunction, checkResult
   }
 }
 
-export const translateCounterexamples = (
+export const translateCounterexamples = async (
   members: readonly BayleafMemberOutcome[],
   memberMap: ReadonlyMap<string, MemberMeta>,
   mod: IrModule
-): readonly TranslatedCounterexample[] => {
+): Promise<readonly TranslatedCounterexample[]> => {
   const byMember = new Map<string, TranslatedCounterexample>()
   for (const m of members) {
     if (m.outcome !== "Errors") continue
@@ -157,7 +157,7 @@ export const translateCounterexamples = (
     if (byMember.get(name)?.replayed) continue
     const info = memberMap.get(m.name) ?? memberMap.get(name)
     const fn = mod.sourceFunctions?.get(name)
-    const witness = info && fn && mod.functions.some((f) => f.dafnyName === name) ? replay(mod, fn, m) : undefined
+    const witness = info && fn && mod.functions.some((f) => f.dafnyName === name) ? await replay(mod, fn, m) : undefined
     if (witness) {
       byMember.set(name, witness)
       continue

@@ -1,11 +1,11 @@
 import { describe, expect, it } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const native = findBayleafBinary() !== undefined
 const filePath = "src/loop-provenance.ts"
-const verify = (source: string) => verifyTsModuleWithBayleaf(source, { ts, filePath, backend: "native", timeoutMs: 12_000 })
+const verify = async (source: string) => verifyTsModuleWithBayleaf(source, { ts, filePath, backend: "native", timeoutMs: 12_000 })
 
 const source = (copy: string, active: string, dense = true) => String.raw`
   interface Item { active: boolean; flags?: boolean[] }

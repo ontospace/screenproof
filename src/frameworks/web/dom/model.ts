@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { DocumentElement } from "../../../extract/css/document"
 import type { MediaEnvironment } from "../../../extract/css/media"
 import type { CssSource, CssSite } from "../../../extract/css/syntax"

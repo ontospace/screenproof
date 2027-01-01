@@ -44,7 +44,7 @@ export const splitString = (receiver: IrExpr, separator: IrExpr | undefined, ctx
   return hasSlotPayload(expected.elem) ? asOptions(lifted, expected.elem.inner, ctx) : lifted
 }
 
-const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLowerCtx, visited: ReadonlySet<string>): IrExpr | undefined => {
+const renderItems = async (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLowerCtx, visited: ReadonlySet<string>): Promise<IrExpr | undefined> => {
   const keyType = typeKey(elem)
   if (visited.has(keyType)) return
   ctx.readArraySlot?.(elem)
@@ -56,10 +56,10 @@ const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLower
     const index = ctx.freshTemp?.("spJoinIndex") ?? "spJoinIndex"
     const key: IrExpr = { kind: "var", name: index }
     let supported = true
-    const mapped = evaluateSourceOnce(items, ctx, "spJoinInput", (value) => {
+    const mapped = await evaluateSourceOnce(items, ctx, "spJoinInput", async (value) => {
       const slot: IrExpr = { kind: "index", target: value, index: key }
       const nested: IrExpr = elem.kind === "option" ? { kind: "field", target: slot, field: "value", unwrapOption: true } : slot
-      const part = renderItems(nested, resolveTypeAlias(payload.elem, ctx.typeDecls), literal(","), ctx, new Set([...visited, keyType]))
+      const part = await renderItems(nested, resolveTypeAlias(payload.elem, ctx.typeDecls), literal(","), ctx, new Set([...visited, keyType]))
       if (!part) {
         supported = false
         return value
@@ -83,7 +83,7 @@ const renderItems = (receiver: IrExpr, elem: IrType, sep: IrExpr, ctx: ExprLower
   return { kind: "call", name: helper, args: [items, sep], sourceMethod: "join" }
 }
 
-export const joinArray = (receiver: IrExpr, separator: IrExpr | undefined, ctx: ExprLowerCtx): IrExpr | undefined => {
+export const joinArray = async (receiver: IrExpr, separator: IrExpr | undefined, ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const owner = resolveTypeAlias(inferExprType(receiver, ctx), ctx.typeDecls)
   const elem = owner.kind === "seq" ? resolveTypeAlias(owner.elem, ctx.typeDecls) : { kind: "unknown" as const }
   let sep = !separator || separator.kind === "null" ? literal(separator?.isUndefined === false ? "null" : ",") : separator
@@ -92,5 +92,5 @@ export const joinArray = (receiver: IrExpr, separator: IrExpr | undefined, ctx: 
     ctx.usePrelude("SpJoinSeparator")
     sep = { kind: "call", name: "SpJoinSeparator", args: [sep], returnType: PRIM_STRING }
   }
-  return renderItems(receiver, elem, sep, ctx, new Set())
+  return await renderItems(receiver, elem, sep, ctx, new Set())
 }

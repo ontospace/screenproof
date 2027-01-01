@@ -4,15 +4,15 @@ import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { prismaFrameworkPlugin } from "../src/frameworks/prisma/plugin"
 import { runAutoProofs } from "../src/verify/auto-proof"
 
-const verifyDb = (files: readonly { readonly path: string; readonly code: string }[]) => {
+const verifyDb = async (files: readonly { readonly path: string; readonly code: string }[]) => {
   const ctx = { codeFiles: files, tsxFiles: [], allProjectPaths: files.map((f) => f.path), timeoutMs: 15_000 }
-  expect(dbFrameworkPlugin.cue(ctx)).toBe(true)
+  expect(await dbFrameworkPlugin.cue(ctx)).toBe(true)
   return dbFrameworkPlugin.verify(ctx)
 }
 
-const verifyPrisma = (files: readonly { readonly path: string; readonly code: string }[]) => {
+const verifyPrisma = async (files: readonly { readonly path: string; readonly code: string }[]) => {
   const ctx = { codeFiles: files, tsxFiles: [], allProjectPaths: files.map((f) => f.path), timeoutMs: 15_000 }
-  expect(prismaFrameworkPlugin.cue(ctx)).toBe(true)
+  expect(await prismaFrameworkPlugin.cue(ctx)).toBe(true)
   return prismaFrameworkPlugin.verify(ctx)
 }
 
@@ -245,9 +245,9 @@ export async function withdrawSafely(accountId: string, amount: number) {
     expect(txLock.proved.some((p) => p.ruleId === "prisma/tx-client-escape" && p.level === "smt-proved")).toBe(true)
   }, 45_000)
 
-  test("7. non-DB UI code stays out of DB cue", () => {
+  test("7. non-DB UI code stays out of DB cue", async () => {
     expect(
-      dbFrameworkPlugin.cue({
+      await dbFrameworkPlugin.cue({
         codeFiles: [{ path: "src/components/List.tsx", code: 'import { useState } from "react"\nexport function List() { return document.querySelector(".item") }' }],
         tsxFiles: [],
         allProjectPaths: ["src/components/List.tsx"],

@@ -1,5 +1,5 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { ParamsValue } from "../nav/primitives"
 import { ParsedURL, RecordValue, URLPart, type Value } from "../nav/values"
@@ -86,12 +86,12 @@ export class Origins {
       if (key === "href" || key === "pathname" || key === "search" || key === "hash" || key === "hostname" || key === "port" || key === "protocol" || key === "host")
         return { value: url[key] }
       if (key === "searchParams") return { value: new ParamsValue(new globalThis.URLSearchParams(url.search)) }
-      if (key === "toString" || key === "toJSON") return { value: host.method(receiver, key, () => url.href) }
+      if (key === "toString" || key === "toJSON") return { value: host.method(receiver, key, async () => url.href) }
     }
     if (receiver instanceof OriginPart) {
       if (key === "length") return { value: receiver.origin.serialized.length }
-      if (key === "toString" || key === "valueOf") return { value: host.method(receiver, key, () => receiver) }
-      if (key === "startsWith") return { value: host.method(receiver, key, ([prefix], node) => receiver.origin.serialized.startsWith(host.string(prefix, node))) }
+      if (key === "toString" || key === "valueOf") return { value: host.method(receiver, key, async () => receiver) }
+      if (key === "startsWith") return { value: host.method(receiver, key, async ([prefix], node) => receiver.origin.serialized.startsWith(host.string(prefix, node))) }
     }
     return undefined
   }

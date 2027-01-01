@@ -26,7 +26,7 @@ const defaults: Readonly<Record<Rule, Readonly<Record<string, unknown>>>> = {
   [BFCACHE]: { restore: true, unloadBlocksBfcache: true, webSocketBlocksBfcache: false, socketNeedsReconnect: true },
 }
 
-const run = (
+const run = async (
   rule: Rule,
   source: string | Readonly<Record<string, string>>,
   configuration: Readonly<Record<string, unknown>> = {},

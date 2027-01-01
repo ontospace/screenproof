@@ -130,8 +130,8 @@ const optionalAgentMeta = (receipt: VerificationReceipt, meta: AgentFormatMeta) 
 })
 
 /** Format enriched structured JSON output designed for coding agents (`--agent`). */
-export const formatAgentReceiptOutput = (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): string => {
-  if (!meta.suppressFixHint && !meta.fixableKeys) meta = { ...meta, fixableKeys: plannedKeys(receipt.findings, meta.baseDir) }
+export const formatAgentReceiptOutput = async (receipt: VerificationReceipt, exitCode: number, meta: AgentFormatMeta = {}): Promise<string> => {
+  if (!meta.suppressFixHint && !meta.fixableKeys) meta = { ...meta, fixableKeys: await plannedKeys(receipt.findings, meta.baseDir) }
   const baseDir = meta.baseDir ?? process.cwd()
   const cache = new Map<string, readonly string[] | null>()
   const violations = receipt.findings.filter((f) => f.severity !== "inconclusive")

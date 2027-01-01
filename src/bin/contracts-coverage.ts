@@ -36,7 +36,7 @@ export const checkContractCoverage = async (
     try {
       const source = await readFile(path, { encoding: "utf8", signal })
       if (!source.includes("//@") && !source.includes("@screenproof-")) return
-      const parsed = parseContracts(ts, getCachedAst(ts, astCache, path, source))
+      const parsed = parseContracts(ts, await getCachedAst(ts, astCache, path, source))
       const marker = parsed.directives.find((directive) => coveredDirectives.has(directive.kind)) ?? parsed.findings[0]
       if (marker !== undefined)
         issues.push({

@@ -44,7 +44,7 @@ describe("Expo Router source model", () => {
           <Nav.Protected guard={!signedIn}><Nav.Screen name="(sign-in)"/></Nav.Protected></Nav>;
       }
     `
-    const get = (source: string) => extractRoutes({ filePaths: paths, files: [{ filePath: paths[0]!, source }] })
+    const get = async (source: string) => extractRoutes({ filePaths: paths, files: [{ filePath: paths[0]!, source }] })
     const good = await get(layout)
     expect(good.entries.filter((entry) => entry.pattern === "/")).toHaveLength(2)
     expect(good.entries.every((entry) => entry.activeWhen !== undefined)).toBe(true)
@@ -68,7 +68,7 @@ describe("Expo Router source model", () => {
         <Stack.Protected guard={${main}}><Stack.Screen name="(main)/index" /></Stack.Protected>
       </Stack>;
     `
-    const read = (web: string) =>
+    const read = async (web: string) =>
       extractRoutes({
         filePaths: paths,
         files: [
@@ -97,7 +97,7 @@ describe("Expo Router source model", () => {
       }
     `
     const file = "app/index.tsx"
-    const verify = (body: string) => expoFrameworkPlugin.verify(makeContext({ [file]: body }, navigationRule, browserRoutes))
+    const verify = async (body: string) => expoFrameworkPlugin.verify(makeContext({ [file]: body }, navigationRule, browserRoutes))
     const good = await verify(source)
     expect(good.findings).toEqual([])
     expect(good.proved).toMatchObject([{ ruleId: navigationRule, subject: file, level: "smt-proved" }])
@@ -146,7 +146,7 @@ describe("Expo Router source model", () => {
         return null;
       }
     `
-    const verify = (body: string) =>
+    const verify = async (body: string) =>
       expoFrameworkPlugin.verify(
         makeContext(
           {
@@ -206,7 +206,7 @@ describe("Expo offline mutation source model", () => {
       });
     }
   `
-  const verify = (body: string) => expoFrameworkPlugin.verify(makeContext({ [file]: body }, offlineRule, browserRoutes))
+  const verify = async (body: string) => expoFrameworkPlugin.verify(makeContext({ [file]: body }, offlineRule, browserRoutes))
 
   test("solves the rollback transformer from the callbacks and replays a snapshot loss", async () => {
     const good = await verify(cart)

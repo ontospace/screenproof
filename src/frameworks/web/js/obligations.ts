@@ -1,5 +1,5 @@
 import { exactIntegerText } from "./exact-integer"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { concrete, isKind, LIFECYCLE, NAN, scalar, type Model, type State, type Value } from "./model"
 import { constant, isNaN, not, printNumber, type Num } from "./numeric"
 
@@ -33,7 +33,7 @@ export const observePrecision = (model: Model, state: State, node: Node, n: Num)
     violation: "This conversion changes an integer when JavaScript rounds it to binary64.",
     proposition: `PreciseInteger(${exact}, ${jsnum(rounded)}, ${represented})`,
     evidence: { model: "binary64 integer conversion", exact: String(exact), rounded: printNumber(rounded), represented: String(represented) },
-    replay: () =>
+    replay: async () =>
       Object.is(n.eval(new Map()), rounded) && (!Number.isFinite(rounded) || BigInt(rounded) !== exact)
         ? { integer: String(exact), binary64: printNumber(rounded), represented: String(represented) }
         : undefined,
@@ -59,14 +59,14 @@ export const observeNumber = (model: Model, state: State, node: Node, value: Val
       ...subject,
       kind: "ground",
       proposition: `GuardRejectsNaN(${jsnum(n.literal)})`,
-      replay: () => (Number.isNaN(n.literal) ? { value: "NaN", path: state.path.smt } : undefined),
+      replay: async () => (Number.isNaN(n.literal) ? { value: "NaN", path: state.path.smt } : undefined),
     })
   else
     model.emit(state, {
       ...subject,
       kind: "symbolic",
       condition: not(isNaN(n)),
-      replay: (w) => (Number.isNaN(n.eval(w)) ? { value: "NaN", path: state.path.smt } : undefined),
+      replay: async (w) => (Number.isNaN(n.eval(w)) ? { value: "NaN", path: state.path.smt } : undefined),
     })
 }
 
@@ -93,7 +93,7 @@ export const weakAccess = (model: Model, state: State, node: Node, value: Value,
       trace: [...state.trace],
       optional,
     },
-    replay: () =>
+    replay: async () =>
       missing !== undefined && !optional && missing.turn > missing.pinTurn
         ? { collected: missing.target, beforeRead: missing.turn, nativeMissingValue: String(undefined) }
         : undefined,
@@ -114,7 +114,7 @@ export const resourceAccess = (model: Model, state: State, node: Node, value: Va
     violation: "This access can use a resource after its using scope discharged the disposer.",
     proposition: `ResourceAlive({${disposed.join(", ")}}, ${value.id})`,
     evidence: { model: "using resource identity and lexical lifetime", target: value.id, registeredAt: resource.site, disposed, trace: [...state.trace] },
-    replay: () => (resource.disposed ? { target: value.id, disposerAlreadyCalled: true } : undefined),
+    replay: async () => (resource.disposed ? { target: value.id, disposerAlreadyCalled: true } : undefined),
   })
 }
 

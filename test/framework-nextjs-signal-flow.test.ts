@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { buildNextjsBatchModule } from "../src/frameworks/nextjs/compose"
 import { extractNextjsObligations } from "../src/frameworks/nextjs/extract"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 
 const SIGNAL = "nextjs/redirect-swallowed"
 const file = "app/toy.ts"
@@ -40,7 +40,7 @@ describe("Next.js signal delivery", () => {
       ["redirect", 9, "smt-proved"],
       ["notFound", 10, "smt-proved"],
     ])
-    const dafny = buildNextjsBatchModule("SourceSignals", extractNextjsObligations(ts, undefined, file, source))
+    const dafny = buildNextjsBatchModule("SourceSignals", await extractNextjsObligations(ts, undefined, file, source))
     expect(dafny).toContain("StepSourceSignal(sig, RaisedSourceSignal")
     expect(dafny).toContain("assert SourceSignalPreserved")
     expect(dafny).toContain("FinishSourceThrow")

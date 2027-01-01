@@ -1,3 +1,4 @@
+import { forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import { JS_VALUE_SYMBOLS } from "./js-value-model"
 import { unwrapExpr, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import { parseContracts } from "./contracts"
@@ -66,7 +67,14 @@ const bindingNode = (ts: TsModule, fn: FnNode): TsNode => {
 /** Build lexical scopes before lowering. The worklist initially contains the
  * entry module only. A resolved call schedules its implementation, including
  * its pre/postconditions, at most once, even on cyclic import graphs. */
-export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: readonly TsSourceFile[], bindings?: ImportBindings, slotValues = false, materializeSlots = false) => {
+export const createModuleContext = async (
+  ts: TsModule,
+  main: TsSourceFile,
+  extra: readonly TsSourceFile[],
+  bindings?: ImportBindings,
+  slotValues = false,
+  materializeSlots = false
+) => {
   const env = createTypeEnv()
   env.slotValues = slotValues
   env.materializeSlots = materializeSlots
@@ -87,20 +95,20 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
     allocatedTypes.add(name)
     return name
   }
-  for (const sf of sources) registerTypeDecls(ts, sf, env)
-  env.resolveName = (node, raw) => {
+  for (const sf of sources) await registerTypeDecls(ts, sf, env)
+  env.resolveName = async (node, raw) => {
     const sf = typeReferenceSource(node, env)
-    const site = symbols.typeDeclaration(sf, raw, typeReferenceScope(node, env))
+    const site = await symbols.typeDeclaration(sf, raw, typeReferenceScope(node, env))
     const resolved = site && types.get(site)
     if (resolved) return resolved
     // An unbound name must never resolve to an unrelated imported declaration.
     if (allocatedTypes.has(toDafnyIdent(raw))) return "spUnbound_" + toDafnyIdent(raw)
     return undefined
   }
-  const scopes = sources.map((sf, index) => {
+  const scopes = await mapAsync(sources, async (sf, index) => {
     const parsed = parseContracts(ts, sf)
     const findings: ContractFinding[] = [...parsed.findings]
-    const annotations = configureTypeAnnotations(ts, sf, parsed, env, findings)
+    const annotations = await configureTypeAnnotations(ts, sf, parsed, env, findings)
     const entries = collectFnEntries(ts, sf, parsed)
     const throwingFns = collectThrowingFunctions(
       ts,
@@ -111,44 +119,45 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
     const knownFns = new Set(fnNameMap.keys())
     return { sf, parsed, findings, annotations, entries, throwingFns, fnNameMap, knownFns, prefix }
   })
-  env.resolveExternalType = externalTypeModels(sources, bindings, symbols, env)
+  env.resolveExternalType = await externalTypeModels(sources, bindings, symbols, env)
   const functionBindings = new Set(scopes.flatMap(({ entries }) => entries.map(({ fn }) => declarationKey(bindingNode(ts, fn)))))
   const writtenFunctions = new Set<string>()
-  const markWrite = (target: import("typescript").Expression): void => {
+  const markWrite = async (target: import("../../lang/ts").Expression): Promise<void> => {
     const e = unwrapExpr(ts, target)
     if (ts.isIdentifier(e)) {
-      const site = symbols.expression(e)
+      const site = await symbols.expression(e)
       if (site && functionBindings.has(site)) writtenFunctions.add(site)
     } else if (ts.isArrayLiteralExpression(e)) {
-      for (const element of e.elements) markWrite(ts.isSpreadElement(element) ? element.expression : element)
+      for (const element of e.elements) await markWrite(ts.isSpreadElement(element) ? element.expression : element)
     } else if (ts.isObjectLiteralExpression(e)) {
       for (const field of e.properties) {
-        if (ts.isPropertyAssignment(field)) markWrite(field.initializer)
-        else if (ts.isShorthandPropertyAssignment(field)) markWrite(field.name)
-        else if (ts.isSpreadAssignment(field)) markWrite(field.expression)
+        if (ts.isPropertyAssignment(field)) await markWrite(field.initializer)
+        else if (ts.isShorthandPropertyAssignment(field)) await markWrite(field.name)
+        else if (ts.isSpreadAssignment(field)) await markWrite(field.expression)
       }
     } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      markWrite(e.left)
+      await markWrite(e.left)
     }
   }
-  const visitWrites = (node: TsNode): void => {
-    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) markWrite(node.left)
+  const visitWrites = async (node: TsNode): Promise<void> => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+      await markWrite(node.left)
     if (
       (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
       (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
     )
-      markWrite(node.operand)
-    if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) markWrite(node.initializer)
-    ts.forEachChild(node, visitWrites)
+      await markWrite(node.operand)
+    if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) await markWrite(node.initializer)
+    await forEachChildAsync(node, visitWrites)
   }
-  for (const source of sources) visitWrites(source)
-  resolveTypeDecls(env)
-  const mutableEnums = env.enums.size > 0 ? mutableEnumObjects(ts, sources, symbols.enumObject) : new Set<string>()
-  for (const scope of scopes) scope.annotations.validate()
-  const returnType = (fn: FnNode, real: boolean) => (fn.type ? lowerTypeNode(ts, fn.type, env, real) : symbols.returnType(fn, real))
+  for (const source of sources) await visitWrites(source)
+  await resolveTypeDecls(env)
+  const mutableEnums = env.enums.size > 0 ? await mutableEnumObjects(ts, sources, symbols.enumObject) : new Set<string>()
+  for (const scope of scopes) await scope.annotations.validate()
+  const returnType = async (fn: FnNode, real: boolean) => (fn.type ? await lowerTypeNode(ts, fn.type, env, real) : await symbols.returnType(fn, real))
   const fnReturnTypes = new Map<string, IrType>()
   const consts: IrConst[] = []
-  const values = new Map<string, () => ModuleValue>()
+  const values = new Map<string, () => Promise<ModuleValue>>()
   type Scope = (typeof scopes)[number]
   type Task = { scope: Scope; entry: Scope["entries"][number]; dafnyName: string }
   const work: Task[] = []
@@ -168,16 +177,16 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
     } while (sourceNames.has(name))
     return name
   }
-  const schedule = (task: Task) => {
+  const schedule = async (task: Task) => {
     const { fn } = task.entry
     if (scheduled.has(fn)) return
     scheduled.add(fn)
-    fnReturnTypes.set(task.dafnyName, returnType(fn, false))
+    fnReturnTypes.set(task.dafnyName, await returnType(fn, false))
     work.push(task)
   }
   for (const scope of scopes) {
     const { sf, entries, fnNameMap } = scope
-    const constants = new Map(lowerConstants(ts, sf, scope.annotations.variable, symbols.expression).map((c) => [c.name, c]))
+    const constants = new Map((await lowerConstants(ts, sf, scope.annotations.variable, symbols.expression)).map((c) => [c.name, c]))
     for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
       for (const decl of stmt.declarationList.declarations) {
@@ -189,32 +198,32 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
         const name = constName()
         if (sf === main) declaredConstants.add(c.name)
         consts.push({ ...c, name })
-        values.set(declarationKey(decl), () => ({ kind: "constant", name }))
+        values.set(declarationKey(decl), async () => ({ kind: "constant", name }))
       }
     }
     for (const entry of entries) {
       const fn = entry.fn
       const dafnyName = fnNameMap.get(entry.name)!
       const task = { scope, entry, dafnyName }
-      if (sf === main) schedule(task)
+      if (sf === main) await schedule(task)
       const key = declarationKey(bindingNode(ts, fn))
       let cached: ModuleValue | undefined
-      values.set(key, () => {
-        schedule(task)
+      values.set(key, async () => {
+        await schedule(task)
         return (cached ??= {
           kind: "function",
           name: dafnyName,
-          parameters: fn.parameters.map((p) => {
-            const type = lowerTypeNode(ts, p.type, env)
+          parameters: await mapAsync(fn.parameters, async (p) => {
+            const type = await lowerTypeNode(ts, p.type, env)
             return p.questionToken ? allowUndefined(type, env.decls) : type
           }),
           ...(fn.parameters.some((p) => p.questionToken) ? { optional: fn.parameters.map((p) => p.questionToken !== undefined) } : {}),
-          ...(fn.typeParameters?.length ? { typeParameters: fn.typeParameters.map((p) => p.name.text), returnType: returnType(fn, false) } : {}),
+          ...(fn.typeParameters?.length ? { typeParameters: fn.typeParameters.map((p) => p.name.text), returnType: await returnType(fn, false) } : {}),
         })
       })
     }
   }
-  const lookup = (site: string | undefined) => (site === undefined ? undefined : values.get(site)?.())
+  const lookup = async (site: string | undefined) => (site === undefined ? undefined : await values.get(site)?.())
   const enumValue = (site: EnumMemberSite | undefined): ModuleValue | undefined => {
     if (!site) return undefined
     const name = types.get(site.declaration)
@@ -234,8 +243,8 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
     constTypes: new Map(consts.map((c) => [c.name, c.type])),
     constNames: new Set([...declaredConstants, ...consts.map((c) => c.name)]),
     functionMayRebind: (fn: FnNode) => writtenFunctions.has(declarationKey(bindingNode(ts, fn))),
-    resolveValue: (node: import("typescript").Expression) => enumValue(symbols.enumMember(node)) ?? lookup(symbols.expression(node)),
-    resolveContractValue: (fn: FnNode, name: string, member?: string) =>
-      (member ? enumValue(symbols.enumContract(fn, name, member)) : undefined) ?? lookup(symbols.contract(fn, name, member)),
+    resolveValue: async (node: import("../../lang/ts").Expression) => enumValue(await symbols.enumMember(node)) ?? (await lookup(await symbols.expression(node))),
+    resolveContractValue: async (fn: FnNode, name: string, member?: string) =>
+      (member ? enumValue(await symbols.enumContract(fn, name, member)) : undefined) ?? (await lookup(await symbols.contract(fn, name, member))),
   }
 }

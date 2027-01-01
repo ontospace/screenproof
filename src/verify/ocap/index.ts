@@ -1,13 +1,15 @@
 // P25 transitive whole-module-graph oCap capability confinement analyzer.
+import { isTypeOnlyImport } from "../../lang/ts/compat"
 import type { ProofLevel } from "../../receipt"
 import { getCachedAst, lineOf, loadTypeScript, resolveLocalTsImport, type SharedAstCache, type TsModule } from "../ast-utils"
+import { GLOBAL_AUTHORITIES, MODULE_AUTHORITIES, CHAINED_AMBIENT_PROPS, isChainedAmbientProp, GLOBAL_ROOTS } from "./authorities"
 
 export type CapabilityKind = "network" | "storage" | "code-exec" | "cookies" | "navigation" | "clipboard" | "geolocation" | "crypto" | "fs" | "process" | "env"
 
 export interface ModuleSource {
   readonly path: string
   readonly code: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../lang/ts").SourceFile
 }
 
 export interface CapabilityManifest {
@@ -35,67 +37,9 @@ export interface OcapReport {
   readonly findings: readonly OcapFinding[]
 }
 
-const GLOBAL_AUTHORITIES: Readonly<Record<string, CapabilityKind>> = {
-  fetch: "network",
-  XMLHttpRequest: "network",
-  WebSocket: "network",
-  EventSource: "network",
-  sendBeacon: "network",
-  localStorage: "storage",
-  sessionStorage: "storage",
-  indexedDB: "storage",
-  eval: "code-exec",
-  Function: "code-exec",
-  open: "navigation",
-  cookie: "cookies",
-  clipboard: "clipboard",
-  geolocation: "geolocation",
-  subtle: "crypto",
-  env: "env",
-}
-
-const MODULE_AUTHORITIES: Readonly<Record<string, CapabilityKind>> = {
-  fs: "fs",
-  "node:fs": "fs",
-  "fs/promises": "fs",
-  "node:fs/promises": "fs",
-  child_process: "process",
-  "node:child_process": "process",
-  process: "process",
-  "node:process": "process",
-  worker_threads: "process",
-  "node:worker_threads": "process",
-  vm: "code-exec",
-  "node:vm": "code-exec",
-  net: "network",
-  "node:net": "network",
-  http: "network",
-  "node:http": "network",
-  https: "network",
-  "node:https": "network",
-  tls: "network",
-  "node:tls": "network",
-  dns: "network",
-  "node:dns": "network",
-  "dns/promises": "network",
-  "node:dns/promises": "network",
-  dgram: "network",
-  "node:dgram": "network",
-}
-
-const CHAINED_AMBIENT_PROPS: Readonly<Record<string, ReadonlySet<string>>> = {
-  document: new Set(["cookie"]),
-  navigator: new Set(["sendBeacon", "clipboard", "geolocation"]),
-  process: new Set(["env"]),
-  crypto: new Set(["subtle"]),
-}
-const isChainedAmbientProp = (recv: string, prop: string): boolean => CHAINED_AMBIENT_PROPS[recv]?.has(prop) === true
-
-const GLOBAL_ROOTS = new Set(["globalThis", "window", "self", "global"])
-
 const normalizePath = (p: string): string => p.replace(/\\/g, "/").replace(/^\.\//, "")
 
-const evalConstString = (ts: TsModule, expr: import("typescript").Expression): string | undefined => {
+const evalConstString = (ts: TsModule, expr: import("../../lang/ts").Expression): string | undefined => {
   if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text
   if (ts.isParenthesizedExpression(expr)) return evalConstString(ts, expr.expression)
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
@@ -172,11 +116,11 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
     const mod = moduleMap.get(curPath)
     if (mod === undefined) continue
     const chain = chainMap.get(curPath) ?? [curPath]
-    const sf = mod.sourceFile ?? getCachedAst(ts, manifest.astCache, curPath, mod.code)
+    const sf = mod.sourceFile ?? (await getCachedAst(ts, manifest.astCache, curPath, mod.code))
 
     // Track aliases of globalThis / window / self / global
     const globalAliases = new Set<string>(GLOBAL_ROOTS)
-    const isGlobalRootExpr = (expr: import("typescript").Expression): boolean => {
+    const isGlobalRootExpr = (expr: import("../../lang/ts").Expression): boolean => {
       if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
         return isGlobalRootExpr(expr.expression)
       }
@@ -186,7 +130,7 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
       }
       return false
     }
-    const unwrapGlobalReceiver = (expr: import("typescript").Expression): string => {
+    const unwrapGlobalReceiver = (expr: import("../../lang/ts").Expression): string => {
       if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) || ts.isNonNullExpression(expr)) {
         return unwrapGlobalReceiver(expr.expression)
       }
@@ -196,12 +140,12 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
       }
       return ""
     }
-    const collectAliases = (node: import("typescript").Node): void => {
+    const collectAliases = (node: import("../../lang/ts").Node): void => {
       if (ts.isVariableDeclaration(node) && node.initializer !== undefined && isGlobalRootExpr(node.initializer)) {
         if (ts.isIdentifier(node.name)) globalAliases.add(node.name.text)
         else if (ts.isObjectBindingPattern(node.name)) {
           for (const el of node.name.elements) {
-            if (el.dotDotDotToken !== undefined && ts.isIdentifier(el.name)) globalAliases.add(el.name.text)
+            if (el.dotDotDotToken !== undefined && ts.isIdentifier(el.name!)) globalAliases.add(el.name!.text)
           }
         }
       }
@@ -232,9 +176,9 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
       }
     }
 
-    const inspect = (node: import("typescript").Node): void => {
+    const inspect = (node: import("../../lang/ts").Node): void => {
       // Static imports & re-exports (including barrel `export * from`)
-      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && !node.importClause?.isTypeOnly) {
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && !isTypeOnlyImport(node.importClause)) {
         enqueueSpec(node.moduleSpecifier.text, node.getStart(sf))
       } else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined && ts.isStringLiteral(node.moduleSpecifier) && !node.isTypeOnly) {
         enqueueSpec(node.moduleSpecifier.text, node.getStart(sf))
@@ -291,8 +235,8 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
             ? ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
               ? el.propertyName.text
               : undefined
-            : ts.isIdentifier(el.name)
-              ? el.name.text
+            : ts.isIdentifier(el.name!)
+              ? el.name!.text
               : undefined
           if (propName === undefined) {
             findings.push({
@@ -340,7 +284,7 @@ export const verifyOcapConfinement = async (modules: readonly ModuleSource[], en
 
       // Constructor-chain escape: [].constructor.constructor(...), ({})["constructor"]["constructor"](...)
       if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
-        const getMemberKey = (m: import("typescript").PropertyAccessExpression | import("typescript").ElementAccessExpression): string | undefined => {
+        const getMemberKey = (m: import("../../lang/ts").PropertyAccessExpression | import("../../lang/ts").ElementAccessExpression): string | undefined => {
           if (ts.isPropertyAccessExpression(m)) return m.name.text
           return m.argumentExpression !== undefined ? evalConstString(ts, m.argumentExpression) : undefined
         }

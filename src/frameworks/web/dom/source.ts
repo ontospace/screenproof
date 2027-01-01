@@ -1,4 +1,5 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 import { resolveCssPath } from "../../../extract/css/paths"
 import { readCssDocument } from "../../../extract/css/document"
 import { isCodeRel, resolveLocalTsImport } from "../../../verify/ast-utils"
@@ -66,7 +67,7 @@ export const moduleImports = (program: DataflowProgram, source: SourceFile): str
   const { ts } = program
   return source.statements.flatMap((node) => {
     if (!ts.isImportDeclaration(node) && !ts.isExportDeclaration(node)) return []
-    if (ts.isImportDeclaration(node) && node.importClause?.isTypeOnly) return []
+    if (ts.isImportDeclaration(node) && isTypeOnlyImport(node.importClause)) return []
     if (ts.isExportDeclaration(node) && node.isTypeOnly) return []
     const spec = node.moduleSpecifier
     return spec !== undefined && ts.isStringLiteralLike(spec) ? [spec.text] : []
@@ -95,7 +96,7 @@ const styleRulesFor = (paths: readonly string[], program: DataflowProgram, allPa
   return [...imported.values()]
 }
 
-export const lowerProject = (ctx: SourceBatch): ProjectModel => {
+export const lowerProject = async (ctx: SourceBatch): Promise<ProjectModel> => {
   const sources = new Map(ctx.cssFiles.map(({ path, content }) => [path, { filePath: path, source: content }] as const))
   const code = [...ctx.codeFiles]
   const inlinePaths = new Map<string, string>()
@@ -186,7 +187,7 @@ export const lowerProject = (ctx: SourceBatch): ProjectModel => {
       assumptions: ["Parsed HTML in document order", "local script entry points and loaded author styles"],
     })
   }
-  const program = getOrCreateDataflowProgram(ctx.ts, inlinePaths.size === 0 ? ctx.codeFiles : code)
+  const program = await getOrCreateDataflowProgram(ctx.ts, inlinePaths.size === 0 ? ctx.codeFiles : code)
   const paths = new Set(code.map(({ path }) => path))
   const coveredScripts = new Set<string>()
   const scriptRules = (entries: readonly string[]): { rules: Set<DomRule>; modulePaths: Set<string> } => {

@@ -1,5 +1,5 @@
 // JSX repairs backed by the reported intrinsic and its exact attributes.
-import type { JsxAttribute, JsxElement, JsxOpeningElement, JsxSelfClosingElement, Node, StringLiteral, NoSubstitutionTemplateLiteral } from "typescript"
+import type { JsxAttribute, JsxElement, JsxOpeningElement, JsxSelfClosingElement, Node, StringLiteral, NoSubstitutionTemplateLiteral } from "../lang/ts"
 import {
   atSite,
   collectNodes,
@@ -51,17 +51,17 @@ const staticAttr = (ctx: FixContext, attr: JsxAttribute): StringLiteral | NoSubs
   return ctx.ts.isStringLiteral(init.expression) || ctx.ts.isNoSubstitutionTemplateLiteral(init.expression) ? init.expression : undefined
 }
 
-const uniqueTagAt = (ctx: FixContext, site: FindingSite, name: string): JsxOpen | undefined =>
+const uniqueTagAt = async (ctx: FixContext, site: FindingSite, name: string): Promise<JsxOpen | undefined> =>
   only(
-    collectNodes(ctx, ctx.sf, (node): node is JsxOpen => isJsxOpen(ctx, node) && tagName(ctx, node) === name).filter((open) => {
+    (await collectNodes(ctx, ctx.sf, (node): node is JsxOpen => isJsxOpen(ctx, node) && tagName(ctx, node) === name)).filter((open) => {
       if (atSite(ctx, open, site)) return true
       return open.attributes.properties.some((attr) => ctx.ts.isJsxAttribute(attr) && attrName(ctx, attr) === (name === "a" ? "target" : "type") && atSite(ctx, attr, site))
     })
   )
 
 /** Prevent opener access without adding a new referrer policy. */
-export const fixTargetBlank = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const open = uniqueTagAt(ctx, site, "a")
+export const fixTargetBlank = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const open = await uniqueTagAt(ctx, site, "a")
   if (open === undefined || jsxAncestor(ctx, open, nonHtml)) return []
   const attrs = jsxAttrs(ctx, open)
   const target = attrs?.get("target")
@@ -80,8 +80,8 @@ const specialButtonParents = new Set(["select", "svg", "math"])
 const buttonCommands = ["type", "command", "commandfor", "commandFor", "popovertarget", "popoverTarget", "is"]
 
 /** Make the default form behavior explicit without disabling submission. */
-export const fixMissingButtonType = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const button = uniqueTagAt(ctx, site, "button")
+export const fixMissingButtonType = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const button = await uniqueTagAt(ctx, site, "button")
   if (button === undefined || jsxAncestor(ctx, button, specialButtonParents)) return []
   const element = ctx.ts.isJsxOpeningElement(button) ? button.parent : button
   const parent = element.parent
@@ -91,8 +91,8 @@ export const fixMissingButtonType = (ctx: FixContext, site: FindingSite): TextEd
   return [insert(button.tagName.end, ' type="submit"')]
 }
 
-const attributeAt = (ctx: FixContext, site: FindingSite, name: string): JsxAttribute | undefined =>
-  uniqueAtSite(ctx, site, (node): node is JsxAttribute => ctx.ts.isJsxAttribute(node) && attrName(ctx, node) === name)
+const attributeAt = async (ctx: FixContext, site: FindingSite, name: string): Promise<JsxAttribute | undefined> =>
+  await uniqueAtSite(ctx, site, (node): node is JsxAttribute => ctx.ts.isJsxAttribute(node) && attrName(ctx, node) === name)
 
 const parentOpen = (ctx: FixContext, attr: JsxAttribute): JsxOpen | undefined => (isJsxOpen(ctx, attr.parent.parent) ? attr.parent.parent : undefined)
 
@@ -125,8 +125,8 @@ const removeAttribute = (ctx: FixContext, attr: JsxAttribute): TextEdit => {
 }
 
 /** Render known plain text as a JSX child, preserving the decoded string and existing props. */
-export const fixPlainTextHtml = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const attr = attributeAt(ctx, site, "dangerouslySetInnerHTML")
+export const fixPlainTextHtml = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const attr = await attributeAt(ctx, site, "dangerouslySetInnerHTML")
   if (attr === undefined) return []
   const open = parentOpen(ctx, attr)
   if (open === undefined || !isTextContainer(ctx, open)) return []
@@ -161,19 +161,19 @@ const hasInteractiveAncestor = (ctx: FixContext, node: Node): boolean => {
   return false
 }
 
-const clickWithoutEvent = (ctx: FixContext, expression: import("typescript").Expression): boolean => {
+const clickWithoutEvent = async (ctx: FixContext, expression: import("../lang/ts").Expression): Promise<boolean> => {
   const { ts } = ctx
   let handler: Node = unwrapExpr(ts, expression)
   if (ts.isIdentifier(handler)) {
-    const symbol = ctx.program.checker.getSymbolAtLocation(handler)
+    const symbol = await ctx.program.checker.getSymbolAtLocation(handler)
     const decl = symbol?.valueDeclaration
-    if (symbol !== undefined && decl !== undefined && ts.isFunctionDeclaration(decl) && isUnassignedBinding(ctx, symbol)) handler = decl
+    if (symbol !== undefined && decl !== undefined && ts.isFunctionDeclaration(decl) && (await isUnassignedBinding(ctx, symbol))) handler = decl
     else if (decl !== undefined && ts.isVariableDeclaration(decl) && (decl.parent.flags & ts.NodeFlags.Const) !== 0 && decl.initializer) {
       handler = unwrapExpr(ts, decl.initializer)
     }
   }
   if ((!ts.isFunctionDeclaration(handler) && !isInlineFunction(ts, handler)) || handler.parameters.length !== 0 || !handler.body) return false
-  return !collectNodes(ctx, handler.body, ts.isIdentifier).some((node) => node.text === "arguments" || node.text === "event")
+  return !(await collectNodes(ctx, handler.body, ts.isIdentifier)).some((node) => node.text === "arguments" || node.text === "event")
 }
 
 const keyboardActivation = (ctx: FixContext, attr: JsxAttribute): string => {
@@ -192,12 +192,12 @@ const keyboardActivation = (ctx: FixContext, attr: JsxAttribute): string => {
 }
 
 /** Give a text-only click control a focus stop and keyboard activation. */
-export const fixNonControlClick = (ctx: FixContext, site: FindingSite): TextEdit[] => {
-  const attr = attributeAt(ctx, site, "onClick")
+export const fixNonControlClick = async (ctx: FixContext, site: FindingSite): Promise<TextEdit[]> => {
+  const attr = await attributeAt(ctx, site, "onClick")
   if (attr === undefined || attr.initializer === undefined || !ctx.ts.isJsxExpression(attr.initializer) || attr.initializer.expression === undefined) return []
   const open = parentOpen(ctx, attr)
   if (!open || !ctx.ts.isJsxOpeningElement(open) || !isTextContainer(ctx, open)) return []
-  if (!clickWithoutEvent(ctx, attr.initializer.expression) || hasInteractiveAncestor(ctx, open.parent)) return []
+  if (!(await clickWithoutEvent(ctx, attr.initializer.expression)) || hasInteractiveAncestor(ctx, open.parent)) return []
   const attrs = jsxAttrs(ctx, open)
   if (!attrs || [...attrs.keys()].some((name) => !keyboardControlAttrs.has(name))) return []
   const children = open.parent.children

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { beforeAll, describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { dbFrameworkPlugin } from "../src/frameworks/db/plugin"
 import { extractDbObligationsFromCodeFile } from "../src/frameworks/db/extract"
 import { initialName, inputName, ROW_COUNT } from "../src/frameworks/db/toctou-execution"
@@ -13,7 +13,7 @@ import { loadSqlParser } from "../src/lang/sql/parser"
 
 const RUN_MS = 30_000
 const source = (path: string, code: string) => ({ path, code })
-const check = (plugin: FrameworkPlugin, rule: string, codeFiles: FrameworkVerifyContext["codeFiles"], signal?: AbortSignal) =>
+const check = async (plugin: FrameworkPlugin, rule: string, codeFiles: FrameworkVerifyContext["codeFiles"], signal?: AbortSignal) =>
   plugin.verify({ codeFiles, tsxFiles: [], allProjectPaths: codeFiles.map((f) => f.path), enabledRuleIds: new Set([rule]), timeoutMs: 12_000, signal })
 
 const schema = source(
@@ -57,7 +57,7 @@ describe("Database and Prisma source lowering with real solvers", () => {
       expect(out.findings.find((f) => f.location.startsWith("nested.ts"))).toMatchObject({ code: rule, severity: "error", level: "smt-proved" })
       expect(out.findings.find((f) => f.location.startsWith("unknown.ts"))).toMatchObject({ code: rule, severity: "inconclusive" })
       expect(out.proved).toEqual([expect.objectContaining({ ruleId: rule, subject: "balance", file: "safe.ts", level: "smt-proved" })])
-      const ob = extractDbObligationsFromCodeFile(ts, undefined, "unsafe.ts", makeSpend(sql)).find((item) => item.ruleId === rule)!
+      const ob = (await extractDbObligationsFromCodeFile(ts, undefined, "unsafe.ts", makeSpend(sql))).find((item) => item.ruleId === rule)!
       const query = buildSpendQuery(ob.toctouFacts!.relation!)
       expect(query.violation).toContain("(distinct read_A write_A read_B write_B)")
       expect(query.violation).toContain("(or ")

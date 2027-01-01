@@ -3,7 +3,7 @@ import { runAutoProofs } from "../src/verify/auto-proof"
 
 const unreachable = "ts/unreachable-or-assertion-fail"
 const division = "ts/div-by-zero"
-const inspect = (code: string) =>
+const inspect = async (code: string) =>
   runAutoProofs([{ path: "entry.ts", code }], {
     enabledRuleIds: new Set([unreachable, division]),
     smtTimeoutMs: 4000,

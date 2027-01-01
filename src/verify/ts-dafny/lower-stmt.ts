@@ -1,4 +1,5 @@
 // Lowers TypeScript functions, statements, loops, and mixed-IO modules to Dafny IR.
+import { mapAsync } from "../../lang/ts/async"
 import { lineOf, type TsModule, type TsSourceFile } from "./../ast-utils"
 import { extractPureReturn } from "./fp-control"
 import { specializeLiteralFlatMaps, type FlatMapProjection } from "./literal-flat-map"
@@ -27,15 +28,15 @@ import { createUtf16IndexCertification } from "./utf16-integers"
 const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
-export const lowerTsModule = (
+export const lowerTsModule = async (
   ts: TsModule,
   main: TsSourceFile,
   extraFiles: readonly TsSourceFile[] = [],
   bindings?: ImportBindings,
   slotValues = false,
   materializeSlots = false
-): IrModule => {
-  const moduleContext = createModuleContext(ts, main, extraFiles, bindings, slotValues, materializeSlots)
+): Promise<IrModule> => {
+  const moduleContext = await createModuleContext(ts, main, extraFiles, bindings, slotValues, materializeSlots)
   const { env, intrinsics, consts, constTypes, constNames, fnReturnTypes, root } = moduleContext
   const constantBounds = constantIntegerBounds(consts)
   const stringIndexBindings = (bindings: Iterable<readonly [string, IrType]>, result: IrType): ReadonlySet<string> => {
@@ -150,9 +151,9 @@ export const lowerTsModule = (
     const paramNameMap = new Map<string, string>()
     const rawParamNames = new Set<string>()
     const allocLocal = createLocalAllocator()
-    const destructuredSpecs: { readonly paramName: string; readonly paramType: IrType; readonly pattern: import("typescript").ObjectBindingPattern }[] = []
+    const destructuredSpecs: { readonly paramName: string; readonly paramType: IrType; readonly pattern: import("../../lang/ts").ObjectBindingPattern }[] = []
     const observation = contractDirs.length && contractDirs.every((d) => d.kind === "ensures") ? observationSite(ts, fn) : undefined
-    const params: IrParam[] = fn.parameters.map((p) => {
+    const params: IrParam[] = await mapAsync(fn.parameters, async (p) => {
       const rawName = ts.isIdentifier(p.name) ? p.name.text : tempGen()
       rawParamNames.add(rawName)
       const pName = allocLocal(rawName)
@@ -160,23 +161,23 @@ export const lowerTsModule = (
         paramNameMap.set(rawName, pName)
         destructuredMap.set(rawName, { kind: "var", name: pName })
       }
-      const baseType = p.type ? lowerTypeNode(ts, p.type, env, fnReal && p.type.kind === ts.SyntaxKind.NumberKeyword) : defaultParameter(ts, p)
-      const finalType = observationParam(ts, p, resolveTypeAlias(annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true), observation, env)
+      const baseType = p.type ? await lowerTypeNode(ts, p.type, env, fnReal && p.type.kind === ts.SyntaxKind.NumberKeyword) : defaultParameter(ts, p)
+      const finalType = await observationParam(ts, p, resolveTypeAlias(await annotations.parameter(p, rawName, baseType, typeDirs), env.decls, true), observation, env)
       if (ts.isObjectBindingPattern(p.name)) {
         destructuredSpecs.push({ paramName: pName, paramType: finalType, pattern: p.name })
       }
       return { name: pName, type: p.questionToken !== undefined ? allowUndefined(finalType, env.decls) : finalType }
     })
-    const inferredReturn = moduleContext.returnType(fn, fnReal && !allReturnsAreIntMath(ts, fn.body))
-    const returnType = resolveTypeAlias(annotations.result(fn, inferredReturn, typeDirs), env.decls, true)
+    const inferredReturn = await moduleContext.returnType(fn, fnReal && !allReturnsAreIntMath(ts, fn.body))
+    const returnType = resolveTypeAlias(await annotations.result(fn, inferredReturn, typeDirs), env.decls, true)
     const varTypes = new Map(params.map((p) => [p.name, irTypeToClass(p.type)]))
     const irVarTypes = new Map(params.map((p) => [p.name, p.type]))
     const fnTrust: TrustBoundaryNote[] = []
-    const unresolvedParameter = (p: import("typescript").ParameterDeclaration): boolean => {
+    const unresolvedParameter = (p: import("../../lang/ts").ParameterDeclaration): boolean => {
       if (p.initializer || p.dotDotDotToken) return true
       if (ts.isIdentifier(p.name)) return false
       if (!ts.isObjectBindingPattern(p.name)) return true
-      return p.name.elements.some((el) => el.dotDotDotToken || !ts.isIdentifier(el.name) || (el.propertyName && !ts.isIdentifier(el.propertyName)))
+      return p.name.elements.some((el) => el.dotDotDotToken || !ts.isIdentifier(el.name!) || (el.propertyName && !ts.isIdentifier(el.propertyName)))
     }
     if (moduleContext.functionMayRebind(fn)) {
       const note: TrustBoundaryNote = {
@@ -220,9 +221,9 @@ export const lowerTsModule = (
       resultType: returnType,
       variableTypeHint: annotations.variable,
       resolveValue: moduleContext.resolveValue,
-      resolveContractValue: (key, member) => moduleContext.resolveContractValue(fn, key, member),
+      resolveContractValue: async (key, member) => await moduleContext.resolveContractValue(fn, key, member),
       resolveIntrinsic: intrinsics.resolve,
-      resolveContractIntrinsic: (name, member) => intrinsics.resolveContract(fn, name, member),
+      resolveContractIntrinsic: async (name, member) => await intrinsics.resolveContract(fn, name, member),
       isIntrinsicAliasDeclaration: intrinsics.isAliasDeclaration,
       referenceMutationSites,
       registerHelper: (h, sourceBody) => {
@@ -244,15 +245,15 @@ export const lowerTsModule = (
 
     for (const spec of destructuredSpecs) {
       for (const el of spec.pattern.elements) {
-        if (!ts.isIdentifier(el.name)) continue
-        const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text
-        const localEl = allocLocal(el.name.text)
+        if (!ts.isIdentifier(el.name!)) continue
+        const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name!.text
+        const localEl = allocLocal(el.name!.text)
         const rawAccess: IrExpr = { kind: "field", target: { kind: "var", name: spec.paramName }, field: prop }
         const fieldType = resolveRecordFieldType(spec.paramType, prop, env)
-        const rawDefault = el.initializer !== undefined ? substExprDeep(lowerTsExpr(el.initializer, exprCtx), destructuredMap) : undefined
+        const rawDefault = el.initializer !== undefined ? substExprDeep(await lowerTsExpr(el.initializer, exprCtx), destructuredMap) : undefined
         const { expr: access, type: resolvedType } = lowerObjectBindingInit(rawAccess, fieldType, rawDefault, exprCtx)
-        if (localEl !== el.name.text) paramNameMap.set(el.name.text, localEl)
-        destructuredMap.set(el.name.text, access)
+        if (localEl !== el.name!.text) paramNameMap.set(el.name!.text, localEl)
+        destructuredMap.set(el.name!.text, access)
         destructuredDecls.push({ kind: "varDecl", name: localEl, init: access, mutable: false })
         if (resolvedType !== undefined && resolvedType.kind !== "unknown") {
           irVarTypes.set(localEl, resolvedType)
@@ -261,18 +262,22 @@ export const lowerTsModule = (
       }
     }
     const bodyExprCtx: ExprLowerCtx = paramNameMap.size > 0 ? { ...exprCtx, localNameMap: paramNameMap } : exprCtx
-    const literalReqs = collectLiteralUnionRequires(params, env, tempGen)
-    const substExpr = (e: IrExpr): IrExpr => rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx)
+    const literalReqs = await collectLiteralUnionRequires(params, env, tempGen)
+    const substExpr = async (e: IrExpr): Promise<IrExpr> => await rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx)
     const reqDirs = contractDirs.filter((d) => d.kind === "requires")
-    const reqs = [...literalReqs, ...reqDirs.map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))]
+    const reqs = [...literalReqs, ...(await mapAsync(reqDirs, async (d) => await substExpr(await parseContractExpr(d.expr, exprCtx))))]
     const ensDirs = contractDirs.filter((d) => d.kind === "ensures")
     const ensExprCtx: ExprLowerCtx =
       !rawParamNames.has("result") && !destructuredMap.has("result") && !constNames.has("result") && !knownFns.has("result") ? { ...exprCtx, allowBareResult: true } : exprCtx
-    const enss = [...modelTypeRefinements({ kind: "result" }, returnType, env, tempGen)]
-    const lowerEnsures = (rewrite: (e: IrExpr) => IrExpr) => enss.push(...ensDirs.map((d) => rewrite(parseContractExpr(d.expr, ensExprCtx))))
-    if (!observation?.bound) lowerEnsures(substExpr)
+    const enss = [...(await modelTypeRefinements({ kind: "result" }, returnType, env, tempGen))]
+    const lowerEnsures = async (rewrite: (e: IrExpr) => IrExpr | Promise<IrExpr>) =>
+      enss.push(...(await mapAsync(ensDirs, async (d) => await rewrite(await parseContractExpr(d.expr, ensExprCtx)))))
+    if (!observation?.bound) await lowerEnsures(substExpr)
     const ensuresText = ensDirs.map((d) => d.expr)
-    const decs = contractDirs.filter((d) => d.kind === "decreases").map((d) => substExpr(parseContractExpr(d.expr, exprCtx)))
+    const decs = await mapAsync(
+      contractDirs.filter((d) => d.kind === "decreases"),
+      async (d) => await substExpr(await parseContractExpr(d.expr, exprCtx))
+    )
 
     const bodyNode = fn.body
     if (bodyNode === undefined) {
@@ -290,10 +295,10 @@ export const lowerTsModule = (
       (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
 
     const rawBody: readonly IrStmt[] = ts.isBlock(bodyNode)
-      ? lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
-      : [{ kind: "return", value: projectUtf16Value(lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
+      ? await lowerStmt(bodyNode, ts, parsed, bodyExprCtx, tempGen, env, throwingFns, intrinsics.sourceBinding)
+      : [{ kind: "return", value: projectUtf16Value(await lowerTsExpr(bodyNode, bodyExprCtx), returnType, bodyExprCtx) }]
     const body: readonly IrStmt[] = destructuredDecls.length > 0 ? [...destructuredDecls, ...rawBody] : rawBody
-    if (observation?.bound) lowerEnsures(bindObservation(bodyExprCtx, body, substExpr))
+    if (observation?.bound) await lowerEnsures(bindObservation(bodyExprCtx, body, substExpr))
     const bodyExpr: IrExpr | undefined = !isMethod ? extractPureBodyExpr(rawBody) : undefined
 
     utf16StringBindings.set(dafnyName, stringIndexBindings(irVarTypes, returnType))
@@ -364,7 +369,7 @@ export const lowerTsModule = (
       filePath: sf.fileName,
       hasContracts: ownsContract && (contractDirs.length > 0 || proofBody || directives.some((d) => d.kind === "verify")),
       ...(explicitReal ? { explicitReal: true } : {}),
-      ...(!observation?.bound && inertDefaultBindings(ts, fn, params, moduleContext.resolveValue, consts) ? { inertDefaultBindings: true as const } : {}),
+      ...(!observation?.bound && (await inertDefaultBindings(ts, fn, params, moduleContext.resolveValue, consts)) ? { inertDefaultBindings: true as const } : {}),
       ...(observation?.bound || fn.parameters.some(unresolvedParameter) ? { unresolvedCallParameters: true } : {}),
       trustNotes: fnTrust,
       usesPrelude: preludeSet.size > 0,
@@ -388,7 +393,7 @@ export const lowerTsModule = (
   }
   const indexedFunctions = functions.map(withIndexCertification)
   const indexedHelpers = helperFunctions.map(withIndexCertification)
-  const referenceFunctions = lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes)
+  const referenceFunctions = await lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes)
   const recursiveNotes = recursiveTypeBoundaries(referenceFunctions, env)
   trustNotes.push(...recursiveNotes.values())
   const loweredFunctions = referenceFunctions.map((fn) => {

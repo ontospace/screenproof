@@ -392,8 +392,8 @@ describe("P2-6 noninterference single-pass rename", () => {
 })
 
 describe("P2-7 signals always evaluate invariants after settle", () => {
-  test("evaluates invariants on single unbatched write and batched push-naive update", () => {
-    const singleEpoch = verifySignalGraph({
+  test("evaluates invariants on single unbatched write and batched push-naive update", async () => {
+    const singleEpoch = await verifySignalGraph({
       scheduler: "push-pull-epoch",
       nodes: [
         { id: "min", kind: "source", initialValue: 0 },
@@ -405,7 +405,7 @@ describe("P2-7 signals always evaluate invariants after settle", () => {
     expect(singleEpoch.ok).toBe(false)
     expect(singleEpoch.findings.some((f) => f.code === "unbatched-invariant-violation")).toBe(true)
 
-    const batchedNaive = verifySignalGraph({
+    const batchedNaive = await verifySignalGraph({
       scheduler: "push-naive",
       nodes: [
         { id: "min", kind: "source", initialValue: 0 },

@@ -1,4 +1,4 @@
-import type { Node, SourceFile } from "typescript"
+import type { Node, SourceFile } from "../../lang/ts"
 import { resolveLocalTsImport, type TsModule } from "../ast-utils"
 import { asConstant, collectTerms, equal, evaluate, literal, op, or, type Term } from "../hydration/terms"
 import { exceedsBranchBudget } from "../audit-rules"

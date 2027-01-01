@@ -22,7 +22,7 @@ export type VueSymbolicMeta =
   | { readonly kind: "async-boundary"; readonly branches: readonly AsyncBoundaryBranchSpec[] }
   | { readonly kind: "purity"; readonly branches: readonly PurityBranchSpec[] }
 
-type PropLike = import("typescript").ObjectLiteralElementLike
+type PropLike = import("../../lang/ts").ObjectLiteralElementLike
 
 const TRACKED_CALLEES = new Set(["computed", "watch", "watchEffect", "watchPostEffect", "watchSyncEffect"])
 
@@ -60,7 +60,7 @@ export const isInsideReactiveCallback = (
   return false
 }
 
-const propAssignFnBody = (ts: TsModule, prop: PropLike, isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration): TsNode | undefined => {
+const propAssignFnBody = (ts: TsModule, prop: PropLike, isFn: (ts: TsModule, n: TsNode) => n is import("../../lang/ts").FunctionLikeDeclaration): TsNode | undefined => {
   if (!ts.isPropertyAssignment(prop)) return undefined
   const inner = unwrapExpr(ts, prop.initializer)
   return isFn(ts, inner) ? inner.body : undefined
@@ -70,7 +70,7 @@ const getterFromProp = (
   ts: TsModule,
   sf: TsSourceFile,
   prop: PropLike,
-  isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration
+  isFn: (ts: TsModule, n: TsNode) => n is import("../../lang/ts").FunctionLikeDeclaration
 ): TsNode | undefined => {
   if (prop.name?.getText(sf) !== "get") return undefined
   return ts.isMethodDeclaration(prop) ? prop.body : propAssignFnBody(ts, prop, isFn)
@@ -79,8 +79,8 @@ const getterFromProp = (
 const findObjGetter = (
   ts: TsModule,
   sf: TsSourceFile,
-  obj: import("typescript").ObjectLiteralExpression,
-  isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration
+  obj: import("../../lang/ts").ObjectLiteralExpression,
+  isFn: (ts: TsModule, n: TsNode) => n is import("../../lang/ts").FunctionLikeDeclaration
 ): TsNode | undefined => {
   for (const p of obj.properties) {
     const body = getterFromProp(ts, sf, p, isFn)
@@ -94,7 +94,7 @@ export const findVueComputedGetter = (
   ts: TsModule,
   sf: TsSourceFile,
   arg: TsExpression,
-  isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration
+  isFn: (ts: TsModule, n: TsNode) => n is import("../../lang/ts").FunctionLikeDeclaration
 ): TsNode | undefined => {
   const inner = unwrapExpr(ts, arg)
   if (isFn(ts, inner)) return inner.body
@@ -115,7 +115,7 @@ const branchSpec = (label: string, ws: readonly { readonly target: string; reado
 const collectSwitchBranches = (
   ts: TsModule,
   sf: TsSourceFile,
-  sw: import("typescript").SwitchStatement,
+  sw: import("../../lang/ts").SwitchStatement,
   collectWrites: (root: TsNode) => readonly { readonly target: string; readonly node: TsNode }[],
   out: PurityBranchSpec[]
 ): void => {
@@ -128,7 +128,7 @@ const collectSwitchBranches = (
 
 const collectTryBranches = (
   ts: TsModule,
-  tr: import("typescript").TryStatement,
+  tr: import("../../lang/ts").TryStatement,
   collectWrites: (root: TsNode) => readonly { readonly target: string; readonly node: TsNode }[],
   out: PurityBranchSpec[]
 ): void => {
@@ -245,8 +245,8 @@ export const collectVueAsyncBranches = (
 export const inspectVueComputedCall = (
   ts: TsModule,
   sf: TsSourceFile,
-  call: import("typescript").CallExpression,
-  isFn: (ts: TsModule, n: TsNode) => n is import("typescript").FunctionLikeDeclaration,
+  call: import("../../lang/ts").CallExpression,
+  isFn: (ts: TsModule, n: TsNode) => n is import("../../lang/ts").FunctionLikeDeclaration,
   collectWrites: (root: TsNode) => readonly { readonly target: string; readonly node: TsNode }[],
   pushOb: (ruleId: VueObligation["ruleId"], node: TsNode, subject: string, safe: boolean, message: string, counterexample?: string, symbolic?: VueSymbolicMeta) => void
 ): void => {

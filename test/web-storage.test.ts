@@ -6,7 +6,7 @@ import { verifyEngineReceipt } from "../src/receipt"
 import { sourceBatch } from "../src/standard/define"
 
 const execute = sourceBatch("test-web-storage", storageRules, "source", runStorage).rules[0]!.analysis!.run
-const run = (rule: StorageRule, source: string | Readonly<Record<string, string>>, opts: Partial<AnalysisInput> = {}): Promise<AnalysisReport> => {
+const run = async (rule: StorageRule, source: string | Readonly<Record<string, string>>, opts: Partial<AnalysisInput> = {}): Promise<AnalysisReport> => {
   const files = typeof source === "string" ? { "main.ts": source } : source
   return execute({
     project: { rootDir: "/web-storage-fixture", files: Object.keys(files), readFile: (path) => files[path] },

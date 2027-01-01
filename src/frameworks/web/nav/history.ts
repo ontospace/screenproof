@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import { Boundary, HISTORY, location, seq, term, type Issue, type Observation, type Site } from "./model"
 import type { Scheduler } from "./schedule"
@@ -120,7 +120,7 @@ export class History {
     return this.state ?? null
   }
 
-  go(delta: number, dispatch: (state: Value, serial: number) => void, external = false): void {
+  async go(delta: number, dispatch: (state: Value, serial: number) => Promise<unknown>, external = false): Promise<void> {
     if (delta === 0) throw new Boundary("Reload needs a new document lifecycle.")
     const target = this.cursor + delta
     if (target < 0 || target >= this.entries.length) return
@@ -133,7 +133,7 @@ export class History {
     this.cursor = target
     this.state = state
     if (external && delta < 0) this.backEvents.push({ before, end, serial, start: pos + 1 })
-    this.schedule.within({ popstate: serial }, () => dispatch(state, serial))
+    await this.schedule.within({ popstate: serial }, async () => await dispatch(state, serial))
   }
 
   write(kind: "Push" | "Replace", stateValue: Value, href: string | undefined, node: Node): void {

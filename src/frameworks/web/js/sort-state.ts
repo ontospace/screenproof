@@ -1,11 +1,12 @@
-import type { Node } from "typescript"
+import { mapAsync } from "../../../lang/ts/async"
+import type { Node } from "../../../lang/ts"
 import { fork, isKind, num, SORT, type Engine, type Fn, type Frame, type Ref, type State } from "./model"
 import { printNumber, type Num } from "./numeric"
 import { jsnum, sequence } from "./obligations"
 import { toNumber } from "./operators"
 import { persistentSignature } from "./reentry"
 
-export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: Node, receiver: Ref, values: readonly Num[], comparator: Fn): void => {
+export const sortEffects = async (engine: Engine, initial: State, frame: Frame, site: Node, receiver: Ref, values: readonly Num[], comparator: Fn): Promise<void> => {
   const { model } = engine
   const shape = (state: State): string | undefined => {
     const elements = state.heap.get(receiver.id)?.elements
@@ -16,8 +17,8 @@ export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: 
     readonly value: number
     readonly state: State
   }
-  const run = (s: State, x: Num, y: Num): ComparisonStep | undefined => {
-    const paths = engine.invoke(comparator, [num(x), num(y)], undefined, fork(s), { ...frame, pure: true }, site)
+  const run = async (s: State, x: Num, y: Num): Promise<ComparisonStep | undefined> => {
+    const paths = await engine.invoke(comparator, [num(x), num(y)], undefined, fork(s), { ...frame, pure: true }, site)
     if (paths.length !== 1) return undefined
     const result = paths[0]!
     if (result.state.opaque !== undefined || isKind(result.value, "exception")) return undefined
@@ -26,7 +27,7 @@ export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: 
     return undefined
   }
   const domain = values.flatMap((a) => values.map((b) => ({ a, b })))
-  const baseline = domain.map(({ a, b }) => run(initial, a, b)?.value)
+  const baseline = await mapAsync(domain, async ({ a, b }) => (await run(initial, a, b))?.value)
   if (baseline.some((v) => v === undefined)) {
     model.issue(SORT, site, "The effectful comparator has a symbolic or incomplete result on its numeric domain.")
     return
@@ -46,7 +47,7 @@ export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: 
     violation: "The comparator fails a strict weak order law before any previous comparator calls.",
     proposition: [...laws].join(" && "),
     evidence: { model: "initial effectful comparator domain", firstResults: baseline.map((v) => printNumber(v!)) },
-    replay: () => {
+    replay: async () => {
       for (const a of values)
         for (const b of values)
           for (const c of values) {
@@ -73,7 +74,7 @@ export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: 
     const { state, comparisons } = pending[i]!
     const before = shape(state)
     for (const [index, { a, b }] of domain.entries()) {
-      const observed = run(state, a, b)
+      const observed = await run(state, a, b)
       const after = observed === undefined ? undefined : shape(observed.state)
       if (observed === undefined || before === undefined || after === undefined) {
         model.issue(SORT, site, "A comparator transition changes the sort receiver or result outside the projected numeric domain.")
@@ -83,12 +84,12 @@ export const sortEffects = (engine: Engine, initial: State, frame: Frame, site: 
         right = b.literal!,
         expected = baseline[index]!
       const now = [...comparisons, [left, right] as const]
-      const witness = (): Readonly<Record<string, unknown>> | undefined => {
+      const witness = async (): Promise<Readonly<Record<string, unknown>> | undefined> => {
         let replay = initial
         for (const [x, y] of now) {
           const p = values.find((v) => Object.is(v.literal, x)),
             q = values.find((v) => Object.is(v.literal, y))
-          const step = p === undefined || q === undefined ? undefined : run(replay, p, q)
+          const step = p === undefined || q === undefined ? undefined : await run(replay, p, q)
           if (step === undefined) return undefined
           replay = step.state
         }

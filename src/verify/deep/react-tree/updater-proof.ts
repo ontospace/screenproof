@@ -41,7 +41,7 @@ const firstStep = (p: DataflowProgram, site: SetterCall) => {
 }
 
 export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvidence, opts: ReactTreeDeepOptions) => {
-  for (const site of setterCalls(p)) {
+  for (const site of await setterCalls(p)) {
     if (opts.signal?.aborted) return
     const { call, closure, name, target } = site
     const node = firstStep(p, site)
@@ -61,7 +61,7 @@ export const verifyUpdaterFrames = async (p: DataflowProgram, evidence: DeepEvid
       )
       continue
     }
-    const frame = updaterFrame(p, closure)
+    const frame = await updaterFrame(p, closure)
     if (frame.open || !frame.exits.length || frame.exits.some((e) => !e.fresh && e.changed)) continue
     const subject = name + " updater"
     const result = await decideKernel({

@@ -1,3 +1,4 @@
+import { flatMapAsync } from "../../lang/ts/async"
 import { unwrapExpr, type TsExpression } from "../ast-utils"
 import { childrenOf } from "./ir-children"
 import { discriminantValue } from "./lower-discriminant"
@@ -24,12 +25,12 @@ const missing: IrExpr = { kind: "null", isUndefined: true }
 
 /** A constructor represents the allocation in source. A spread copies field
  * values and evaluates its operand once, retaining any nested reference values. */
-export const lowerRecordExpression = (
-  expr: import("typescript").ObjectLiteralExpression,
+export const lowerRecordExpression = async (
+  expr: import("../../lang/ts").ObjectLiteralExpression,
   ctx: ExprLowerCtx,
-  lower: (e: TsExpression, c: ExprLowerCtx) => IrExpr,
+  lower: (e: TsExpression, c: ExprLowerCtx) => IrExpr | Promise<IrExpr>,
   infer: Infer
-): IrExpr => {
+): Promise<IrExpr> => {
   const { ts, typeEnv } = ctx
   const expected = resolveTypeAlias(ctx.expectedType ?? UNKNOWN_TYPE, ctx.typeDecls)
   const target = expected.kind === "option" ? resolveTypeAlias(expected.inner, ctx.typeDecls) : expected
@@ -73,7 +74,7 @@ export const lowerRecordExpression = (
   let spreadType: Extract<IrType, { kind: "named" }> | undefined
   for (const [position, prop] of expr.properties.entries()) {
     if (ts.isSpreadAssignment(prop)) {
-      const value = lower(prop.expression, { ...ctx, expectedType: undefined })
+      const value = await lower(prop.expression, { ...ctx, expectedType: undefined })
       const type = resolveTypeAlias(infer(value, ctx), ctx.typeDecls)
       const payload = type.kind === "option" ? resolveTypeAlias(type.inner, ctx.typeDecls) : type
       const base = instDecl(payload, ctx.typeDecls)
@@ -106,7 +107,7 @@ export const lowerRecordExpression = (
     if (!hasSpread && slots.has(name)) return problem(`The object literal repeats the property "${name}".`)
     const expectedType = expectedFields?.find((f) => f.name === name)?.type
     const propCtx = { ...ctx, expectedType }
-    const value = lower(ts.isPropertyAssignment(prop) ? prop.initializer : prop.name, propCtx)
+    const value = await lower(ts.isPropertyAssignment(prop) ? prop.initializer : prop.name, propCtx)
     const type = infer(value, propCtx)
     // A literal tag is compile-time constructor data. Its evaluator has no effects.
     const retain = value.kind === "string" || value.kind === "int" || value.kind === "real" || value.kind === "bool" || value.kind === "null"
@@ -125,7 +126,7 @@ export const lowerRecordExpression = (
     }
   }
 
-  const constructFields = (fields: readonly IrField[], except?: string): Fields | string => {
+  const constructFields = async (fields: readonly IrField[], except?: string): Promise<Fields | string> => {
     const logical = logicalFields(fields)
     const extra = [...slots.keys()].find((key) => key !== except && !logical.some((field) => field.name === key))
     if (extra !== undefined && !hasSpread) return `unexpected property "${extra}"`
@@ -142,7 +143,7 @@ export const lowerRecordExpression = (
       }
       const supplied = slots.get(field.name)
       if (supplied === undefined && !field.optional) return `missing required property "${field.name}"`
-      const fieldValue = supplied === undefined ? { value: missing, check: false } : modelRecordField(supplied, field.type, ctx, infer)
+      const fieldValue = supplied === undefined ? { value: missing, check: false } : await modelRecordField(supplied, field.type, ctx, infer)
       if (fieldValue === undefined) return `property "${field.name}" has model type ${formatIrType(supplied!.type)}, expected ${formatIrType(field.type)}`
       if (fieldValue.check) refine.push(field)
       if (!field.optional && supplied && supplied.owned !== owned) presenceChecks.push(supplied.owned)
@@ -152,38 +153,38 @@ export const lowerRecordExpression = (
   }
   const withEvaluations = (result: IrExpr): IrExpr =>
     evaluations.reduceRight<IrExpr>((body, { name, value, type }) => ({ kind: "let", name, value, ...(type.kind === "unknown" ? {} : { bindingType: type }), body }), result)
-  const constructed = (value: IrExpr, type: IrType, fields: Fields): IrExpr => {
+  const constructed = async (value: IrExpr, type: IrType, fields: Fields): Promise<IrExpr> => {
     if (!typeEnv || !ctx.freshTemp || !(fields.refine.length || fields.presenceChecks.length)) return withEvaluations(value)
     const name = ctx.freshTemp("spRecordCheck")
     const body: IrExpr = { kind: "var", name }
     const checks = [
       ...fields.presenceChecks,
-      ...fields.refine.flatMap((field) => modelTypeRefinements({ kind: "field", target: body, field: field.name }, field.type, typeEnv, ctx.freshTemp)),
+      ...(await flatMapAsync(fields.refine, async (field) => await modelTypeRefinements({ kind: "field", target: body, field: field.name }, field.type, typeEnv, ctx.freshTemp))),
     ]
     return withEvaluations(checks.length ? { kind: "let", name, value, bindingType: type, checks, body } : value)
   }
 
   if (decl?.kind === "datatype" && decl.tagField !== undefined) {
     const source = slots.get(decl.tagField)
-    const finite = source === undefined || typeEnv === undefined ? undefined : finiteTypeValues(source.type, typeEnv)
+    const finite = source === undefined || typeEnv === undefined ? undefined : await finiteTypeValues(source.type, typeEnv)
     const literalTag = source === undefined ? undefined : discriminantValue(source.value)
     const tag = literalTag ?? (finite?.length === 1 ? finite[0] : undefined)
     const variant = decl.variants.find((v) => v.tag === tag)
     if (variant === undefined) return problem(`The object literal does not establish a constructor of "${decl.name}".`)
-    const args = constructFields(variant.fields, decl.tagField)
+    const args = await constructFields(variant.fields, decl.tagField)
     if (typeof args === "string") return problem(`The object literal fields conflict with constructor "${variant.name}": ${args}.`)
     // Preserve checks and evaluation of computed discriminants even though
     // Dafny records their value in the constructor instead of a field.
     if (literalTag === undefined && source !== undefined && !hasSpread) capture(source.value, source.type)
-    return constructed({ kind: "datatypeCtor", ctorName: variant.name, args: args.args }, target, args)
+    return await constructed({ kind: "datatypeCtor", ctorName: variant.name, args: args.args }, target, args)
   }
 
   const record = decl?.kind === "record" ? decl : spreadType === undefined ? undefined : instDecl(spreadType, ctx.typeDecls)
   if (record?.kind === "record") {
-    const fields = constructFields(record.fields)
+    const fields = await constructFields(record.fields)
     return typeof fields === "string"
       ? problem(`The object literal fields conflict with record "${record.name}": ${fields}.`)
-      : constructed({ kind: "record", typeName: record.name, fields: fields.args }, decl?.kind === "record" ? target : spreadType!, fields)
+      : await constructed({ kind: "record", typeName: record.name, fields: fields.args }, decl?.kind === "record" ? target : spreadType!, fields)
   }
 
   if (typeEnv === undefined) return problem("The object literal needs a type environment to register its fields.")
@@ -193,8 +194,8 @@ export const lowerRecordExpression = (
   const fresh = internRecord(fields, typeEnv, typeParamNames(ts, expr))
   const inferred = instDecl(fresh, ctx.typeDecls)
   if (inferred?.kind !== "record") return problem("Cannot register the inferred record type.")
-  const modeled = constructFields(inferred.fields)
+  const modeled = await constructFields(inferred.fields)
   return typeof modeled === "string"
     ? problem(`The inferred object literal cannot be constructed: ${modeled}.`)
-    : constructed({ kind: "record", typeName: inferred.name, fields: modeled.args }, fresh, modeled)
+    : await constructed({ kind: "record", typeName: inferred.name, fields: modeled.args }, fresh, modeled)
 }

@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 
 export const TICK = "node/nexttick-io-starvation"
 export const EMITTER = "node/eventemitter-unhandled-error"
@@ -80,7 +80,7 @@ export interface Internal {
   readonly id: number
   readonly name: string
   readonly captures: readonly Value[]
-  readonly run: (args: readonly Value[], node: Node) => Code<Value> | Value
+  readonly run: (args: readonly Value[], node: Node) => Code<Value> | Value | Promise<Value>
 }
 export interface QueuedCallback {
   readonly kind: "queued"
@@ -127,7 +127,7 @@ export interface Suspension {
   readonly node: Node
 }
 
-export type Code<T> = Generator<Suspension, T, Value>
+export type Code<T> = AsyncGenerator<Suspension, T, Value>
 export const isCode = (result: Value | Code<Value>): result is Code<Value> => result !== null && typeof result === "object" && "next" in result
 export type Stores = ReadonlyMap<number, Value>
 

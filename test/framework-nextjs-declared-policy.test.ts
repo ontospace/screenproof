@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { buildNextjsBatchModule } from "../src/frameworks/nextjs/compose"
 import { extractNextjsObligations } from "../src/frameworks/nextjs/extract"
 import { nextjsFrameworkPlugin } from "../src/frameworks/nextjs/plugin"
@@ -48,7 +48,7 @@ const cache = [
   "export const unsupported = (/** @screenproof-tenant */ scope: string) => hold(async () => ({ scope }), [scope.toLowerCase()])",
 ].join("\n")
 
-const verify = (...entries: readonly { readonly path: string; readonly code: string }[]) =>
+const verify = async (...entries: readonly { readonly path: string; readonly code: string }[]) =>
   nextjsFrameworkPlugin.verify({ codeFiles: entries, tsxFiles: [], allProjectPaths: entries.map((e) => e.path), bayleafBackend: "native", timeoutMs: 15_000 })
 
 describe("Next.js declared source contracts", () => {
@@ -64,7 +64,7 @@ describe("Next.js declared source contracts", () => {
     expect(invalid.map((f) => f.location)).toEqual(["app/actions.ts:8", "app/actions.ts:10", "app/actions.ts:12", "app/toy/route.ts:4"])
     expect(invalid.every((f) => f.level === "smt-proved" && f.counterexample?.includes("without verified caller identity"))).toBe(true)
     expect(result.findings.filter((f) => f.severity === "inconclusive").map((f) => f.location)).toEqual(["app/actions.ts:9"])
-    const dafny = buildNextjsBatchModule("DeclaredAuth", extractNextjsObligations(ts, undefined, "app/actions.ts", actions))
+    const dafny = buildNextjsBatchModule("DeclaredAuth", await extractNextjsObligations(ts, undefined, "app/actions.ts", actions))
     expect(dafny).toContain("SourcePersistentWrite")
     expect(dafny).toContain("forall candidate: nat")
   }, 25_000)
@@ -80,7 +80,7 @@ describe("Next.js declared source contracts", () => {
       [tenant, "app/caches.ts:14", "inconclusive", undefined],
     ])
     expect(result.findings[0]?.counterexample).toContain("section")
-    const dafny = buildNextjsBatchModule("TenantKey", extractNextjsObligations(ts, undefined, "app/caches.ts", cache))
+    const dafny = buildNextjsBatchModule("TenantKey", await extractNextjsObligations(ts, undefined, "app/caches.ts", cache))
     expect(dafny).toContain("SourceCacheKey")
     expect(dafny).toContain("CacheKeyPreservesTenant")
     expect(dafny).toContain("[107, 101, 121, 45] +")

@@ -1,17 +1,18 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { findBayleafBinary } from "../src/verify/bayleaf"
 import { emitTsModuleDafny, lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const BAYLEAF = findBayleafBinary()
-const verify = (code: string, name: string) => verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 20_000 })
-const emitCode = (code: string, name: string): { readonly dfy: string; readonly hasContracts: boolean } => {
-  const sf = ts.createSourceFile(`${name}.ts`, code, ts.ScriptTarget.Latest, true)
-  const mod = lowerTsModule(ts, sf)
+const verify = async (code: string, name: string) => verifyTsModuleWithBayleaf(code, { filePath: `${name}.ts`, resolveImports: false, timeoutMs: 20_000 })
+const emitCode = async (code: string, name: string): Promise<{ readonly dfy: string; readonly hasContracts: boolean }> => {
+  const sf = await parseSource(`${name}.ts`, code)
+  const mod = await lowerTsModule(ts, sf)
   return { dfy: emitTsModuleDafny(mod).dfySource, hasContracts: mod.functions.some((f) => f.hasContracts) }
 }
 const runBayleafRaw = (dfy: string): string => {
@@ -44,8 +45,8 @@ export const quietWindowAllows = ({ lastHapticAt, now, windowMs = DEFAULT_QUIET_
 }
 `
 
-  it("guards optional destructured defaults with .Some? in both body and ensures", () => {
-    const { dfy } = emitCode(QUIET_WINDOW_SRC, "quiet_window_guard")
+  it("guards optional destructured defaults with .Some? in both body and ensures", async () => {
+    const { dfy } = await emitCode(QUIET_WINDOW_SRC, "quiet_window_guard")
     const constant = dfy.match(/const (spConst_\d+): int := 200/)?.[1]
     expect(constant).toBeDefined()
     expect(dfy.split("if sp_1.windowMs.Some? then sp_1.windowMs.value else " + constant).length).toBeGreaterThanOrEqual(4)
@@ -99,7 +100,7 @@ export const quietWindowBad = ({ lastHapticAt, windowMs = DEFAULT_QUIET_WINDOW_M
     expect(bad.status).toBe("sat")
   })
 
-  it("guards optional defaults in local const destructuring and earlier-field default references", () => {
+  it("guards optional defaults in local const destructuring and earlier-field default references", async () => {
     const localSrc = `
 export interface Cfg {
   base: number
@@ -111,7 +112,7 @@ export function effectiveLimit(cfg: Cfg): number {
   return limit > base ? limit : base
 }
 `
-    const { dfy } = emitCode(localSrc, "local_destructure_default")
+    const { dfy } = await emitCode(localSrc, "local_destructure_default")
     expect(dfy).toContain(".limit.Some? then")
     if (BAYLEAF !== undefined) {
       expect(runBayleafRaw(dfy)).toContain("0 errors")
@@ -141,7 +142,7 @@ export function flushTransition(state: FlushState, event: FlushEvent): FlushStat
 `
 
   it("emits requires domain preconditions for string literal union aliases and verifies flushTransition", async () => {
-    const { dfy } = emitCode(FLUSH_SRC, "flush_state_emit")
+    const { dfy } = await emitCode(FLUSH_SRC, "flush_state_emit")
     expect(dfy).toContain('((state == "idle") || (state == "running")) || (state == "again")')
     expect(dfy).toContain('(event == "request") || (event == "end")')
     if (BAYLEAF === undefined) return
@@ -166,7 +167,7 @@ export function flushBad(event: FlushEvent): string {
   })
 
   it("handles inline, nullable, and numeric literal unions without marking contract-free fns as hasContracts", async () => {
-    const plain = emitCode(`export function pick(mode: "a" | "b"): number { return mode === "a" ? 1 : 2 }`, "inline_plain")
+    const plain = await emitCode(`export function pick(mode: "a" | "b"): number { return mode === "a" ? 1 : 2 }`, "inline_plain")
     expect(plain.hasContracts).toBe(false)
     expect(plain.dfy).toContain('(mode == "a") || (mode == "b")')
 
@@ -220,7 +221,7 @@ export function humanizeMini(raw: string): string {
   return out;
 }
 `
-    const { dfy } = emitCode(src, "humanize_mini")
+    const { dfy } = await emitCode(src, "humanize_mini")
     expect(dfy).toContain("var i_2: int := 0;")
     expect(dfy).toContain("invariant ((0 <= i_2) && (i_2 <= |words|))")
     expect(dfy).toContain("decreases (|words| - i_2)")
@@ -249,7 +250,7 @@ export function twoScopes(xs: number[]): number {
   return sum;
 }
 `
-    const { dfy } = emitCode(src, "loop_assert_rename")
+    const { dfy } = await emitCode(src, "loop_assert_rename")
     expect(dfy).toContain("assert (i_2 < |xs|);")
     if (BAYLEAF === undefined) return
     const res = await verify(src, "loop_assert_rename_ok")
@@ -267,16 +268,16 @@ export const distinctProposals = (decisions: readonly ProposalRef[]): boolean =>
 };
 `
 
-  it("emits constructive SeqToSet without assume or axiom and only when needed", () => {
-    const { dfy } = emitCode(DISTINCT_SRC, "distinct_proposals_emit")
+  it("emits constructive SeqToSet without assume or axiom and only when needed", async () => {
+    const { dfy } = await emitCode(DISTINCT_SRC, "distinct_proposals_emit")
     expect(dfy).toContain("function SeqToSet<T(==)>")
     expect(dfy).not.toContain("assume")
     expect(dfy).not.toContain("{:axiom}")
 
-    const unused = emitCode(`//@ ensures \\result == 1\nexport function one(): number { return 1 }`, "no_seq_to_set")
+    const unused = await emitCode(`//@ ensures \\result == 1\nexport function one(): number { return 1 }`, "no_seq_to_set")
     expect(unused.dfy).not.toContain("SeqToSet")
 
-    const setCopy = emitCode(`export function copySet(s: Set<number>): number { return new Set(s).size }`, "set_copy")
+    const setCopy = await emitCode(`export function copySet(s: Set<number>): number { return new Set(s).size }`, "set_copy")
     expect(setCopy.dfy).not.toContain("SeqToSet")
   })
 

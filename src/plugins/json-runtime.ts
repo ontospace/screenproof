@@ -32,7 +32,7 @@ export const jsonRuntimePlugin = defineCompilerPlugin({
     const settings = input.options?.get(JSON_RUNTIME)
     return verifySources(input, JSON_RUNTIME, async (source, { program, findings, proved, boundary }) => {
       if (!candidate(source)) return
-      const result = checkJsonFile(program, source.path, {
+      const result = await checkJsonFile(program, source.path, {
         stringSources: names(settings?.stringSources),
         stringPrinters: names(settings?.stringPrinters),
         maxStates: input.maxStates,

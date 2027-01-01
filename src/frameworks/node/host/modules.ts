@@ -1,4 +1,5 @@
-import type { Node, SourceFile, Statement } from "typescript"
+import { isTypeOnlyImport } from "../../../lang/ts/compat"
+import type { Node, SourceFile, Statement } from "../../../lang/ts"
 import { resolveLocalTsImport } from "../../../verify/ast-utils"
 import { hoist, hoistVar, statements, strictDirective } from "./control"
 import { builtinModule, hostNamespace, namespaceMember } from "./host"
@@ -13,7 +14,7 @@ export interface Source {
   readonly esm: boolean
 }
 
-const modified = (r: Runtime, node: Statement, kind: import("typescript").SyntaxKind): boolean =>
+const modified = (r: Runtime, node: Statement, kind: import("../../../lang/ts").SyntaxKind): boolean =>
   r.ts.canHaveModifiers(node) && (r.ts.getModifiers(node)?.some((token) => token.kind === kind) ?? false)
 const named = (r: Runtime, node: Statement): boolean => modified(r, node, r.ts.SyntaxKind.ExportKeyword)
 const isDefault = (r: Runtime, node: Statement): boolean => modified(r, node, r.ts.SyntaxKind.DefaultKeyword)
@@ -39,7 +40,7 @@ export class Modules {
     this.paths = new Set(sources.keys())
     this.vm = new Vm(
       r,
-      (specifier, node) => this.require(specifier, node),
+      async (specifier, node) => await this.require(specifier, node),
       (stmt, value) => {
         const module = this.owner(stmt)
         if (stmt.isExportEquals) r.object(module.cjs).fields.set("exports", value)
@@ -55,7 +56,7 @@ export class Modules {
     return record
   }
 
-  reserve(source: Source): ModuleRecord {
+  async reserve(source: Source): Promise<ModuleRecord> {
     const old = this.modules.get(source.path)
     if (old !== undefined) return old
     const r = this.r
@@ -71,19 +72,19 @@ export class Modules {
       env.values.set("global:__filename", { value: "/screenproof-project/" + source.path })
       env.values.set("global:__dirname", { value: "/screenproof-project/" + source.path.split("/").slice(0, -1).join("/") })
     }
-    hoistVar(this.vm, source.ast, env)
-    hoist(this.vm, source.ast.statements, env)
+    await hoistVar(this.vm, source.ast, env)
+    await hoist(this.vm, source.ast.statements, env)
     for (const stmt of source.ast.statements) {
       if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) exports.set("default", { value: Uninitialized })
       else if (named(r, stmt)) {
         if (ts.isFunctionDeclaration(stmt) && stmt.body !== undefined) {
           const name = stmt.name
           if (name === undefined) exports.set("default", { value: r.closure(stmt, env) })
-          else exports.set(isDefault(r, stmt) ? "default" : name.text, env.find(r.sourceBinding(name))!)
+          else exports.set(isDefault(r, stmt) ? "default" : name.text, env.find(await r.sourceBinding(name))!)
         } else if (ts.isVariableStatement(stmt)) {
           for (const decl of stmt.declarationList.declarations)
             if (ts.isIdentifier(decl.name)) {
-              const cell = env.find(r.sourceBinding(decl.name))
+              const cell = env.find(await r.sourceBinding(decl.name))
               if (cell !== undefined) exports.set(decl.name.text, cell)
             }
         }
@@ -103,7 +104,7 @@ export class Modules {
     return rel === undefined ? undefined : this.sources.get(rel)
   }
 
-  private require(specifier: string, node: Node): Value {
+  private async require(specifier: string, node: Node): Promise<Value> {
     const owner = this.owner(node)
     if (owner.source.esm) return this.r.unsupported(node, "Bare require is unavailable in this ES module profile.")
     const native = builtinModule(specifier)
@@ -111,9 +112,9 @@ export class Modules {
     const source = this.target(owner.source, specifier)
     if (source === undefined) return this.r.unsupported(node, "The required module '" + specifier + "' has no source projection.")
     if (source.esm) return this.r.unsupported(node, "CommonJS require of an ES module needs the synchronous ES evaluation contract.")
-    const current = this.reserve(source)
+    const current = await this.reserve(source)
     if (!this.evaluating.has(source.path)) {
-      runCode(this.vm, this.initialize(source))
+      await runCode(this.vm, this.initialize(source))
       if (!this.r.initialized.has(source.path)) return this.r.unsupported(node, "A CommonJS module suspended during require.")
     }
     return this.r.object(current.cjs).fields.get("exports")
@@ -130,16 +131,16 @@ export class Modules {
     return this.r.unsupported(node, "The local module has no runtime export named '" + name + "'.")
   }
 
-  private bindImport(record: ModuleRecord, node: Node, cell: Cell): void {
-    const key = this.r.sourceBinding(node)
+  private async bindImport(record: ModuleRecord, node: Node, cell: Cell): Promise<void> {
+    const key = await this.r.sourceBinding(node)
     record.env.values.set(key, cell)
     record.env.readOnly.add(key)
   }
 
-  *initialize(source: Source): Code<Value> {
+  async *initialize(source: Source): Code<Value> {
     const r = this.r
     const { ts } = r
-    const record = this.reserve(source)
+    const record = await this.reserve(source)
     if (r.initialized.has(source.path)) return undefined
     if (this.evaluating.has(source.path)) return r.unsupported(source.ast, "Cyclic ES module evaluation needs a resolved initialization order.")
     this.evaluating.add(source.path)
@@ -150,12 +151,12 @@ export class Modules {
           if (line.isTypeOnly) continue
           const expression = ts.isExternalModuleReference(line.moduleReference) ? line.moduleReference.expression : undefined
           if (expression === undefined || !ts.isStringLiteralLike(expression)) return r.unsupported(line, "This import assignment needs a resolved CommonJS reference.")
-          this.bindImport(record, line.name, { value: this.require(expression.text, line) })
+          await this.bindImport(record, line.name, { value: await this.require(expression.text, line) })
           continue
         }
         if (
           ts.isImportDeclaration(line) &&
-          (line.importClause?.isTypeOnly ||
+          (isTypeOnlyImport(line.importClause) ||
             (line.importClause?.name === undefined &&
               line.importClause?.namedBindings !== undefined &&
               ts.isNamedImports(line.importClause.namedBindings) &&
@@ -177,7 +178,7 @@ export class Modules {
           } else {
             const dependency = this.target(source, text)
             if (dependency === undefined) return r.unsupported(line, "The imported module '" + text + "' has no source projection.")
-            const child = this.reserve(dependency)
+            const child = await this.reserve(dependency)
             yield* this.initialize(dependency)
             namespace = child.namespace
             importMember = (name) => this.member(child, name, line)
@@ -185,12 +186,12 @@ export class Modules {
         }
         if (ts.isImportDeclaration(line)) {
           const clause = line.importClause
-          if (clause?.name !== undefined) this.bindImport(record, clause.name, importMember!("default"))
+          if (clause?.name !== undefined) await this.bindImport(record, clause.name, importMember!("default"))
           const bindings = clause?.namedBindings
-          if (bindings !== undefined && ts.isNamespaceImport(bindings)) this.bindImport(record, bindings.name, { value: namespace })
+          if (bindings !== undefined && ts.isNamespaceImport(bindings)) await this.bindImport(record, bindings.name, { value: namespace })
           else if (bindings !== undefined)
             for (const element of bindings.elements) {
-              if (!element.isTypeOnly) this.bindImport(record, element.name, importMember!(element.propertyName?.text ?? element.name.text))
+              if (!element.isTypeOnly) await this.bindImport(record, element.name, importMember!(element.propertyName?.text ?? element.name.text))
             }
         } else if (line.exportClause !== undefined) {
           if (ts.isNamespaceExport(line.exportClause)) record.exports.set(line.exportClause.name.text, { value: namespace })
@@ -198,10 +199,10 @@ export class Modules {
             for (const item of line.exportClause.elements) {
               if (item.isTypeOnly) continue
               const local = item.propertyName ?? item.name
-              const target = r.program.checker.getExportSpecifierLocalTargetSymbol(item)
+              const target = await r.program.checker.getExportSpecifierLocalTargetSymbol(item)
               const declaration = target?.valueDeclaration ?? target?.declarations?.[0]
               const name = declaration === undefined ? local : ((declaration as { name?: Node }).name ?? local)
-              const cell = importMember?.(local.text) ?? record.env.find(r.sourceBinding(name))
+              const cell = importMember?.(local.text) ?? record.env.find(await r.sourceBinding(name))
               if (cell !== undefined) record.exports.set(item.name.text, cell)
               else r.issue(item, "The local export binding is not resolved.")
             }
@@ -219,8 +220,8 @@ export class Modules {
     }
   }
 
-  entry(source: Source, name: string): Value {
-    const record = this.reserve(source)
+  async entry(source: Source, name: string): Promise<Value> {
+    const record = await this.reserve(source)
     const exported = record.exports.get(name)?.value
     if (exported !== undefined && exported !== Uninitialized) return exported
     const module = this.r.object(record.cjs).fields.get("exports")

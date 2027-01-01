@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { readCssDocument, type CssDocument, type DocumentElement } from "../../../extract/css/document"
 import { matchDocumentSelector, parseSelectorList, selectorHasKnownSyntax } from "../../../extract/css/selectors"
 import { Opaque } from "../storage/model"
@@ -169,7 +169,7 @@ export class LoopTree {
     )
   }
 
-  *focus(next: LoopElement | undefined, native = false): Run<void> {
+  async *focus(next: LoopElement | undefined, native = false): Run<void> {
     if (next !== undefined && !this.canFocus(next)) return
     const previous = this.focusTarget
     if (previous === next) return

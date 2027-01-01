@@ -24,7 +24,7 @@ export const presets: { readonly [K in PresetName]: K } = {
 /** Define a typed Screenproof rule usable by built-in packs and custom plugins. */
 export const defineRule = <TOptions = Readonly<Record<string, unknown>>>(rule: ScreenproofRule<TOptions>): ScreenproofRule => ({
   ...rule,
-  run: (ctx, options) => rule.run(ctx, options as TOptions),
+  run: async (ctx, options) => await rule.run(ctx, options as TOptions),
 })
 
 /** Define a named Screenproof plugin containing declarative rules. */

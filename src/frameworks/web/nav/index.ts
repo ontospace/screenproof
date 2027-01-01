@@ -92,7 +92,7 @@ const reportIssue = (ctx: SourceBatch, issue: Issue): void => {
 export const runNav = async (ctx: SourceBatch): Promise<void> => {
   const active = new Set(navRules.filter((entry) => ctx.opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as Rule))
   if (active.size === 0) return
-  const project = sourceProject(ctx, active)
+  const project = await sourceProject(ctx, active)
   if (project.plans.length === 0) return
   const route = readRouteOptions(ctx.opts)
   const source = computeDigest(
@@ -108,7 +108,7 @@ export const runNav = async (ctx: SourceBatch): Promise<void> => {
   const issues: Issue[] = []
   const incomplete = new Set<string>()
   for (const plan of project.plans) {
-    const result = explorePlan(project, plan, ctx.opts, route)
+    const result = await explorePlan(project, plan, ctx.opts, route)
     issues.push(...result.issues)
     const blocked = new Set(result.issues.map((issue) => issue.rule))
     for (const row of result.rows) {
@@ -163,7 +163,7 @@ export const runNav = async (ctx: SourceBatch): Promise<void> => {
       const replays = new Map<string, Observation>()
       for (const plan of project.plans) {
         if (plan.path !== first.site.file && !plan.dependencies.has(first.site.file)) continue
-        for (const candidate of replayPlan(project, plan, ctx.opts, route, [...assignments.values()], entries)) {
+        for (const candidate of await replayPlan(project, plan, ctx.opts, route, [...assignments.values()], entries)) {
           if (groupKey(candidate) === key) replays.set(candidate.proposition, candidate)
         }
       }

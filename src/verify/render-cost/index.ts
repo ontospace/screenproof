@@ -5,7 +5,7 @@ export { verifyRenderCostBudget } from "./budget"
 export type { RenderCostBudgetSpec } from "./budget"
 export type { RenderCostFinding, RenderCostFindingCode, RenderCostReport, RenderCostSourceOptions } from "./portable"
 
-export const verifyRenderCostSource = (source: string, opts: RenderCostSourceOptions = {}): Promise<RenderCostReport> => {
+export const verifyRenderCostSource = async (source: string, opts: RenderCostSourceOptions = {}): Promise<RenderCostReport> => {
   const budget = opts.budget
   const options =
     budget?.solverBackend === "bayleaf" && budget.bayleafPath === undefined && process.env.BAYLEAF_PATH

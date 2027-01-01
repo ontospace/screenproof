@@ -1,5 +1,5 @@
 // JavaScript completion records and observations shared by the server framework models.
-import type ts from "typescript"
+import type * as ts from "../../lang/ts"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 
 export type Scalar = undefined | null | boolean | string | number | bigint
@@ -82,9 +82,9 @@ export interface Call {
 
 export interface ServerFlowSpec {
   readonly unknownIdentity?: boolean
-  readonly binding?: (id: ts.Identifier) => Value | undefined
-  readonly member?: (receiver: Value, name: string, state: FlowState, node: ts.Node) => Value | undefined
-  readonly call?: (call: Call, state: FlowState, ctx: FlowContext) => readonly Evaluation[] | undefined
+  readonly binding?: (id: ts.Identifier) => Promise<Value | undefined>
+  readonly member?: (receiver: Value, name: string, state: FlowState, node: ts.Node) => Promise<Value | undefined>
+  readonly call?: (call: Call, state: FlowState, ctx: FlowContext) => Promise<readonly Evaluation[] | undefined>
 }
 
 export interface FlowContext {
@@ -121,7 +121,7 @@ export const asEval = (state: FlowState, value: Value = UNDEFINED): Evaluation =
 
 export const setBinding = (state: FlowState, id: string, value: Value): FlowState => ({ ...state, bindings: new Map(state.bindings).set(id, value) })
 
-export const isFunction = (ts: typeof import("typescript"), node: ts.Node): node is FlowFunction =>
+export const isFunction = (ts: typeof import("../../lang/ts"), node: ts.Node): node is FlowFunction =>
   ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)
 
 export const fileOfSite = (entry: string, site: string): string => {

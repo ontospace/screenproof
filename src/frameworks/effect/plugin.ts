@@ -81,9 +81,9 @@ const reportPipeline = (out: Output, model: EffectPipeline, opts: EffectComposeO
 }
 
 const reportCommand = async (out: Output, b: EffectBindings, def: EffectUiDefinition, location: string, opts: EffectComposeOptions): Promise<void> => {
-  const mode = extractCommandMode(b, def)
-  const expected = commandIntent(b, def)
-  const gate = mode !== undefined ? extractCommandGate(b, def.node.getSourceFile(), def) : undefined
+  const mode = await extractCommandMode(b, def)
+  const expected = await commandIntent(b, def)
+  const gate = mode !== undefined ? await extractCommandGate(b, def.node.getSourceFile(), def) : undefined
   const modes = expected !== undefined ? [expected] : gate === undefined || mode?.mode !== "concurrent" ? [] : ["drop" as const, "exhaust" as const]
   if (mode === undefined)
     incomplete(
@@ -138,7 +138,7 @@ const reportStream = async (
   const settings = configured !== null && typeof configured === "object" ? (configured as Readonly<Record<string, unknown>>) : undefined
   const disconnected = ctx.options?.effectDisconnectedTag ?? settings?.effectDisconnectedTag
   const revoked = ctx.options?.effectRevokedTag ?? settings?.effectRevokedTag
-  const model = extractStreamLifecycle(bindings, def, {
+  const model = await extractStreamLifecycle(bindings, def, {
     ...(typeof disconnected === "string" ? { disconnected } : {}),
     ...(typeof revoked === "string" ? { revoked } : {}),
   })
@@ -187,7 +187,7 @@ const reportStream = async (
 }
 
 const reportQuery = async (out: Output, b: EffectBindings, def: EffectUiDefinition, location: string, opts: EffectComposeOptions): Promise<void> => {
-  const encoding = extractQueryKey(b, def)
+  const encoding = await extractQueryKey(b, def)
   const rules = def.kind === "infinite" ? [QUERY_KEY, INFINITE_EPOCH, INFINITE_RACE] : [QUERY_KEY]
   if (encoding === undefined) incomplete(out, rules, location, "The query argument Schema has an unsupported codec or shape.")
   const query: EffectQueryInput | undefined =
@@ -229,9 +229,9 @@ const reportQuery = async (out: Output, b: EffectBindings, def: EffectUiDefiniti
     if (out.isEnabled(INFINITE_EPOCH)) reportKernel(out, await verifyEffectInfiniteWithBayleaf(query, opts), location)
   }
   if (!out.isEnabled(INFINITE_DEDUPE)) return
-  const key = extractPageKey(b, def)
+  const key = await extractPageKey(b, def)
   if (key === undefined) {
-    const duplicate = repeatedPageWitness(b, def)
+    const duplicate = await repeatedPageWitness(b, def)
     if (duplicate !== undefined)
       addFinding(out, {
         code: INFINITE_DEDUPE,
@@ -264,7 +264,7 @@ const reportQuery = async (out: Output, b: EffectBindings, def: EffectUiDefiniti
   )
 }
 
-const hasEffectCue = (ctx: FrameworkVerifyContext): boolean =>
+const hasEffectCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
   ctx.project?.frameworks?.includes("effect") === true ||
   [...ctx.codeFiles, ...ctx.tsxFiles].some((file) => /["'](?:effect(?:\/[^"']*)?|@effect\/[^"']+|@ontoapp\/effect\/ui)["']/.test(file.code))
 
@@ -290,7 +290,7 @@ const verifyEffect = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
     return out
   }
   const files = [...new Map([...ctx.codeFiles, ...ctx.tsxFiles].map((file) => [file.path, file])).values()]
-  const program = createDataflowProgram(ts, files)
+  const program = await createDataflowProgram(ts, files)
   const bindings = createEffectBindings(program)
   const opts: EffectComposeOptions = { ...makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()), ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}) }
   let ui = false
@@ -298,15 +298,15 @@ const verifyEffect = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerif
     if (!inScope(file.path, ctx.onlyFiles)) continue
     const sf = program.getSourceFile(file.path)
     if (sf === undefined) continue
-    for (const pipeline of extractFilePipelines(bindings, sf, file.path)) reportPipeline(out, pipeline, opts)
-    for (const def of extractUiDefinitions(bindings, sf)) {
+    for (const pipeline of await extractFilePipelines(bindings, sf, file.path)) reportPipeline(out, pipeline, opts)
+    for (const def of await extractUiDefinitions(bindings, sf)) {
       ui = true
       const location = `${file.path}:${def.line}`
       if (def.kind === "command") await reportCommand(out, bindings, def, location, opts)
       else if (def.kind === "stream") await reportStream(out, bindings, def, location, opts, ctx)
       else await reportQuery(out, bindings, def, location, opts)
       if (def.kind === "command" && def.implementation !== undefined) {
-        const steps = lowerEffectCallback(rootContext(bindings, sf), def.implementation, "effect")
+        const steps = await lowerEffectCallback(rootContext(bindings, sf), def.implementation, "effect")
         reportPipeline(
           out,
           { id: def.id, kind: "command", file: file.path, line: def.line, hasRunBoundary: false, steps, unsupportedOperators: collectUnsupportedOperators(steps) },

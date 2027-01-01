@@ -1,5 +1,5 @@
 import { exactIntegerText } from "./exact-integer"
-import type { SyntaxKind } from "typescript"
+import type { SyntaxKind } from "../../../lang/ts"
 import { bool, concrete, intrinsic, isKind, nullish, num, scalar, unknown, type Model, type State, type Value } from "./model"
 import {
   and,

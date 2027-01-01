@@ -1,4 +1,5 @@
-import type { CallExpression, Expression } from "typescript"
+import { everyAsync, mapAsync } from "../../lang/ts/async"
+import type { CallExpression, Expression } from "../../lang/ts"
 import { expressionProp } from "./bindings"
 import {
   arrayElements,
@@ -17,20 +18,20 @@ import type { EffectStep } from "./ir"
 
 const childForks = new Set(["Effect.fork", "Effect.forkChild", "Effect.forkScoped", "Effect.forkDaemon", "Effect.forkDetach"])
 
-export const extractOperator = (
+export const extractOperator = async (
   ctx: ExtractCtx,
   call: CallExpression,
   path: string | undefined,
   target: string | undefined,
   piped: readonly EffectStep[] | undefined,
   recurse: ExtractRecurse
-): readonly EffectStep[] | undefined => {
+): Promise<readonly EffectStep[] | undefined> => {
   const { ts } = ctx.bindings.program
   const p = path ?? call.expression.getText()
   const pos = opPosition(call, p)
   const arg = (i: number) => call.arguments[i]
   const data = (i: number) => arg(piped !== undefined ? i : i + 1)
-  const base = () => piped ?? recurse.effect(ctx, arg(0))
+  const base = async () => piped ?? (await recurse.effect(ctx, arg(0)))
   const unknown = (reason: string): readonly EffectStep[] => [opaqueStep(call, `${p}(${reason})`)]
   const named = target === undefined ? {} : { name: target }
   if (childForks.has(p)) {
@@ -42,31 +43,31 @@ export const extractOperator = (
         ...(target !== undefined ? { target } : {}),
         scoped: p === "Effect.forkScoped",
         daemon: p === "Effect.forkDaemon" || p === "Effect.forkDetach",
-        inner: base(),
+        inner: await base(),
         ...pos,
       },
     ]
   }
   if (p === "Effect.forkIn") {
-    const scopeHandle = refIdentity(ctx, data(0))
+    const scopeHandle = await refIdentity(ctx, data(0))
     if (scopeHandle === undefined || data(1) !== undefined) return unknown("unresolved or configured target scope")
-    return [{ kind: "fork", ...(target !== undefined ? { target } : {}), scoped: true, daemon: false, scopeHandle, inner: base(), ...pos }]
+    return [{ kind: "fork", ...(target !== undefined ? { target } : {}), scoped: true, daemon: false, scopeHandle, inner: await base(), ...pos }]
   }
   if (p === "Fiber.interrupt" || p === "Fiber.join" || p === "Fiber.await") {
-    const id = refIdentity(ctx, arg(0))
+    const id = await refIdentity(ctx, arg(0))
     return id === undefined
       ? unknown("unresolved fiber")
       : [{ kind: p === "Fiber.interrupt" ? "interrupt" : "join", target: id, ...(p === "Fiber.await" ? { awaitOnly: true } : {}), ...pos }]
   }
   if (p === "Effect.acquireRelease" || p === "Effect.acquireUseRelease") {
-    const acquire = base()
-    const release = recurse.callback(ctx, data(p === "Effect.acquireUseRelease" ? 1 : 0), "effect")
+    const acquire = await base()
+    const release = await recurse.callback(ctx, data(p === "Effect.acquireUseRelease" ? 1 : 0), "effect")
     const resource = `acquisition@${call.getSourceFile().fileName}:${call.pos}`
     const config = p === "Effect.acquireRelease" ? data(1) : data(2)
-    const props = ctx.bindings.props(config)
+    const props = await ctx.bindings.props(config)
     const interruptible = expressionProp(ctx.bindings, props, "interruptible")
     if (config !== undefined && (props === undefined || [...props.keys()].some((key) => key !== "interruptible"))) return unknown("unresolved acquisition options")
-    const flag = interruptible === undefined ? undefined : literalGuard(ctx, interruptible)
+    const flag = interruptible === undefined ? undefined : await literalGuard(ctx, interruptible)
     if (interruptible !== undefined && flag?.kind !== "literal") return unknown("dynamic acquisition interruptibility")
     const acquisition: EffectStep = {
       kind: "acquireRelease",
@@ -78,38 +79,40 @@ export const extractOperator = (
       ...(flag?.kind === "literal" ? { interruptibleAcquire: flag.value } : {}),
     }
     if (p === "Effect.acquireRelease") return [acquisition]
-    return [{ kind: "scoped", inner: [acquisition, ...recurse.callback(ctx, data(0), "effect")], ...pos }]
+    return [{ kind: "scoped", inner: [acquisition, ...(await recurse.callback(ctx, data(0), "effect"))], ...pos }]
   }
   if (p === "Scope.addFinalizer") {
-    const scopeHandle = refIdentity(ctx, arg(0))
+    const scopeHandle = await refIdentity(ctx, arg(0))
     if (scopeHandle === undefined) return unknown("unresolved explicit finalizer Scope")
-    return [{ kind: "addFinalizer", scopeHandle, finalizer: recurse.effect(ctx, arg(1)), ...pos }]
+    return [{ kind: "addFinalizer", scopeHandle, finalizer: await recurse.effect(ctx, arg(1)), ...pos }]
   }
   if (p === "Effect.ensuring" || p === "Effect.onInterrupt" || p === "Effect.addFinalizer") {
     const finalizer =
-      p === "Effect.onInterrupt" || p === "Effect.addFinalizer" ? recurse.callback(ctx, p === "Effect.addFinalizer" ? arg(0) : data(0), "effect") : recurse.effect(ctx, data(0))
+      p === "Effect.onInterrupt" || p === "Effect.addFinalizer"
+        ? await recurse.callback(ctx, p === "Effect.addFinalizer" ? arg(0) : data(0), "effect")
+        : await recurse.effect(ctx, data(0))
     if (p === "Effect.addFinalizer") return [{ kind: "addFinalizer", finalizer, ...pos }]
-    return [{ kind: p === "Effect.ensuring" ? "ensuring" : "onInterrupt", inner: base(), finalizer, ...pos }]
+    return [{ kind: p === "Effect.ensuring" ? "ensuring" : "onInterrupt", inner: await base(), finalizer, ...pos }]
   }
   if (p === "Effect.makeSemaphore" || p === "Semaphore.make" || p === "Semaphore.unsafeMake" || p === "Semaphore.makeUnsafe") {
-    const permits = integer(ctx, arg(0))
+    const permits = await integer(ctx, arg(0))
     return permits !== undefined ? [{ kind: "semaphoreMake", permits, ...named, ...pos }] : unknown("dynamic permits")
   }
-  const callee = ctx.bindings.constValue(call.expression)
+  const callee = await ctx.bindings.constValue(call.expression)
   const applying = ts.isCallExpression(callee) ? callee : piped !== undefined ? call : undefined
   if (applying !== undefined) {
     const method = receiverAndMethod(ctx, applying)
     if (method?.method === "withPermits" || method?.method === "withPermit") {
-      const name = refIdentity(ctx, method.receiver)
-      const permits = method.method === "withPermit" ? 1 : integer(ctx, applying.arguments[0], 1)
+      const name = await refIdentity(ctx, method.receiver)
+      const permits = method.method === "withPermit" ? 1 : await integer(ctx, applying.arguments[0], 1)
       return permits !== undefined && name !== undefined
-        ? [{ kind: "semaphoreWithPermits", permits, name, inner: piped ?? recurse.effect(ctx, arg(0)), ...opPosition(call, `Semaphore.${method.method}`) }]
+        ? [{ kind: "semaphoreWithPermits", permits, name, inner: piped ?? (await recurse.effect(ctx, arg(0))), ...opPosition(call, `Semaphore.${method.method}`) }]
         : unknown("unresolved semaphore or permits")
     }
   }
   if (p === "Queue.bounded" || p === "Queue.sliding" || p === "Queue.dropping" || p === "Queue.unbounded" || p === "Queue.make") {
     const strategy = p === "Queue.unbounded" ? "unbounded" : p === "Queue.dropping" ? "dropping" : p === "Queue.sliding" ? "sliding" : "bounded"
-    const cap = integer(ctx, arg(0), 1)
+    const cap = await integer(ctx, arg(0), 1)
     return strategy === "unbounded"
       ? [{ kind: "queueMake", strategy, ...named, ...pos }]
       : cap !== undefined && p !== "Queue.make"
@@ -117,37 +120,38 @@ export const extractOperator = (
         : unknown("dynamic queue strategy or capacity")
   }
   if (p === "Queue.offer" || p === "Queue.take" || p === "Queue.shutdown") {
-    const name = refIdentity(ctx, arg(0))
+    const name = await refIdentity(ctx, arg(0))
     return name === undefined ? unknown("unresolved queue") : [{ kind: "queueOp", action: p === "Queue.offer" ? "offer" : p === "Queue.take" ? "take" : "shutdown", name, ...pos }]
   }
   if (p === "Deferred.make") return [{ kind: "deferredMake", ...named, ...pos }]
   if (p === "Deferred.succeed" || p === "Deferred.fail" || p === "Deferred.await" || p === "Deferred.interrupt") {
-    const name = refIdentity(ctx, arg(0))
+    const name = await refIdentity(ctx, arg(0))
     const action = p === "Deferred.succeed" ? "succeed" : p === "Deferred.fail" ? "fail" : p === "Deferred.await" ? "await" : "interrupt"
-    const errorTag = itemError(ctx, arg(1))
+    const errorTag = await itemError(ctx, arg(1))
     return name === undefined ? unknown("unresolved deferred") : [{ kind: "deferredOp", name, action, ...(errorTag !== undefined ? { errorTag } : {}), ...pos }]
   }
-  if (p === "Ref.make") return [{ kind: "refMake", primitive: primitiveLiteral(ctx, arg(0)), ...named, ...pos }]
+  if (p === "Ref.make") return [{ kind: "refMake", primitive: await primitiveLiteral(ctx, arg(0)), ...named, ...pos }]
   if (p === "Ref.get" || p === "Ref.set" || p === "Ref.update" || p === "Ref.modify" || p === "Ref.getAndUpdate" || p === "Ref.updateAndGet") {
-    const name = refIdentity(ctx, arg(0))
+    const name = await refIdentity(ctx, arg(0))
     if (name === undefined) return unknown("unresolved Ref")
     const action = p === "Ref.get" ? "get" : p === "Ref.set" ? "set" : p === "Ref.modify" ? "modify" : "update"
     const assigned = arg(1)
-    const snapshotExpression = assigned === undefined || action !== "set" ? undefined : snapshotPrimitiveExpression(ctx, assigned)
-    const reads = snapshotExpression ?? (assigned === undefined || action !== "set" ? [] : snapshotReads(ctx, assigned))
-    if (action === "set" && assigned !== undefined && snapshotExpression === undefined && !simpleValue(ctx, assigned)) {
+    const snapshotExpression = assigned === undefined || action !== "set" ? undefined : await snapshotPrimitiveExpression(ctx, assigned)
+    const reads = snapshotExpression ?? (assigned === undefined || action !== "set" ? [] : await snapshotReads(ctx, assigned))
+    if (action === "set" && assigned !== undefined && snapshotExpression === undefined && !(await simpleValue(ctx, assigned))) {
       return unknown("opaque Ref.set expression")
     }
-    let writesPrimitive = action === "set" && (snapshotExpression !== undefined || primitiveLiteral(ctx, assigned))
+    let writesPrimitive = action === "set" && (snapshotExpression !== undefined || (await primitiveLiteral(ctx, assigned)))
     if (action === "update" || action === "modify") {
       const callback = arg(1)
-      const fn = callback === undefined ? undefined : ctx.bindings.functionOf(callback)
-      if (fn?.body === undefined || ts.isBlock(fn.body) || !simpleValue(ctx, fn.body)) return unknown("opaque Ref callback")
-      const actual = ctx.bindings.constValue(fn.body)
+      const fn = callback === undefined ? undefined : await ctx.bindings.functionOf(callback)
+      if (fn?.body === undefined || ts.isBlock(fn.body) || !(await simpleValue(ctx, fn.body))) return unknown("opaque Ref callback")
+      const actual = await ctx.bindings.constValue(fn.body)
       const result = action === "modify" && ts.isArrayLiteralExpression(actual) ? actual.elements[1] : actual
       const parameter = fn.parameters[0]?.name
-      const same = result !== undefined && parameter !== undefined && ts.isIdentifier(result) && ctx.bindings.identity(result) === ctx.bindings.identity(parameter)
-      writesPrimitive = same || primitiveLiteral(ctx, result) || (result !== undefined && ts.isBinaryExpression(result) && binaryPrimitiveTypes.has(result.operatorToken.getText()))
+      const same = result !== undefined && parameter !== undefined && ts.isIdentifier(result) && (await ctx.bindings.identity(result)) === (await ctx.bindings.identity(parameter))
+      writesPrimitive =
+        same || (await primitiveLiteral(ctx, result)) || (result !== undefined && ts.isBinaryExpression(result) && binaryPrimitiveTypes.has(result.operatorToken.getText()))
     }
     return [
       {
@@ -165,62 +169,68 @@ export const extractOperator = (
   }
   if (p === "Effect.race" || p === "Effect.raceFirst" || p === "Effect.raceAll" || p === "Effect.all") {
     const all = p === "Effect.all"
-    const list = all || p === "Effect.raceAll" ? arrayElements(ctx, arg(0)) : [...call.arguments]
-    const conc = all ? concurrency(ctx, arg(1)) : "unbounded"
-    const options = arg(1) === undefined ? undefined : ctx.bindings.props(arg(1))
+    const list = all || p === "Effect.raceAll" ? await arrayElements(ctx, arg(0)) : [...call.arguments]
+    const conc = all ? await concurrency(ctx, arg(1)) : "unbounded"
+    const options = arg(1) === undefined ? undefined : await ctx.bindings.props(arg(1))
     if (list === undefined || conc === undefined || (all && options !== undefined && [...options.keys()].some((k) => k !== "concurrency")))
       return unknown("opaque branches, concurrency, or result mode")
     return [
-      { kind: all ? "all" : "race", branches: list.map((expr) => recurse.effect(ctx, expr)), concurrency: conc, settle: p === "Effect.raceFirst" ? "first" : "success", ...pos },
+      {
+        kind: all ? "all" : "race",
+        branches: await mapAsync(list, async (expr) => await recurse.effect(ctx, expr)),
+        concurrency: conc,
+        settle: p === "Effect.raceFirst" ? "first" : "success",
+        ...pos,
+      },
     ]
   }
   if (p === "Effect.flatMap" || p === "Effect.andThen" || p === "Effect.tap" || p === "Effect.map" || p === "Effect.as") {
-    if (p === "Effect.as") return base()
+    if (p === "Effect.as") return await base()
     if (p === "Effect.map") {
       const callback = data(0)
-      const fn = callback === undefined ? undefined : ctx.bindings.functionOf(callback)
-      return fn?.body !== undefined && !ts.isBlock(fn.body) && simpleValue(ctx, fn.body) ? base() : [...base(), ...unknown("opaque map callback")]
+      const fn = callback === undefined ? undefined : await ctx.bindings.functionOf(callback)
+      return fn?.body !== undefined && !ts.isBlock(fn.body) && (await simpleValue(ctx, fn.body)) ? await base() : [...(await base()), ...unknown("opaque map callback")]
     }
     const callback = data(0)
-    const input = base()
+    const input = await base()
     const last = input.at(-1)
-    const fn = callback === undefined ? undefined : ctx.bindings.functionOf(callback)
+    const fn = callback === undefined ? undefined : await ctx.bindings.functionOf(callback)
     const param = fn?.parameters[0]?.name
-    const id = param === undefined ? undefined : ctx.bindings.identity(param)
+    const id = param === undefined ? undefined : await ctx.bindings.identity(param)
     const next =
       id !== undefined && last?.kind === "effectValue" && last.booleanResult !== undefined
         ? { ...ctx, guardValues: new Map([...(ctx.guardValues ?? []), [id, last.booleanResult]]) }
         : ctx
-    const more = callback !== undefined && fn === undefined && p === "Effect.andThen" ? recurse.effect(ctx, callback) : recurse.callback(next, callback, "effect")
+    const more = callback !== undefined && fn === undefined && p === "Effect.andThen" ? await recurse.effect(ctx, callback) : await recurse.callback(next, callback, "effect")
     return [...input, ...more]
   }
   if (p === "Effect.catchTag" || p === "Effect.catchTags" || p === "Effect.catchAll" || p === "Effect.catch") {
-    return handler(ctx, call, base(), piped !== undefined, p, recurse)
+    return await handler(ctx, call, await base(), piped !== undefined, p, recurse)
   }
   if (p === "Effect.fail") {
-    const tag = itemError(ctx, arg(0))
+    const tag = await itemError(ctx, arg(0))
     return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...pos }]
   }
   if (p === "Effect.service" || p === "Effect.contextWithService") {
-    const tag = ctx.bindings.tag(arg(0))
+    const tag = await ctx.bindings.tag(arg(0))
     return tag !== undefined && p === "Effect.service" ? [{ kind: "serviceRequire", service: tag, ...pos }] : unknown("unresolved service lookup")
   }
-  if (p === "Effect.sync") return recurse.callback(ctx, arg(0), "sync")
-  if (p === "Effect.suspend") return recurse.callback(ctx, arg(0), "effect")
+  if (p === "Effect.sync") return await recurse.callback(ctx, arg(0), "sync")
+  if (p === "Effect.suspend") return await recurse.callback(ctx, arg(0), "effect")
   if (p === "Effect.succeed" || p === "Effect.void" || p === "Effect.unit" || p === "Effect.yieldNow") {
     const input = arg(0)
-    const bool = input === undefined ? undefined : literalGuard(ctx, input)
-    return input === undefined || simpleValue(ctx, input)
+    const bool = input === undefined ? undefined : await literalGuard(ctx, input)
+    return input === undefined || (await simpleValue(ctx, input))
       ? [{ kind: "effectValue", ...(bool !== undefined ? { booleanResult: bool } : {}), ...pos }]
       : unknown("opaque eager expression")
   }
   return undefined
 }
 
-const primitiveLiteral = (ctx: ExtractCtx, input: Expression | undefined): boolean => {
+const primitiveLiteral = async (ctx: ExtractCtx, input: Expression | undefined): Promise<boolean> => {
   if (input === undefined) return false
   const { ts } = ctx.bindings.program
-  const value = ctx.bindings.constValue(input)
+  const value = await ctx.bindings.constValue(input)
   return (
     ts.isNumericLiteral(value) ||
     ts.isStringLiteralLike(value) ||
@@ -232,15 +242,15 @@ const primitiveLiteral = (ctx: ExtractCtx, input: Expression | undefined): boole
 
 const binaryPrimitiveTypes = new Set(["+", "-", "*", "/", "%", "**", "&", "|", "^", ">>>", "<<", ">>", "===", "!==", "<", ">", "<=", ">="])
 
-const snapshotReads = (ctx: ExtractCtx, expression: Expression, seen = new Set<Expression>()): readonly string[] => {
+const snapshotReads = async (ctx: ExtractCtx, expression: Expression, seen = new Set<Expression>()): Promise<readonly string[]> => {
   const { ts } = ctx.bindings.program
-  const v = ctx.bindings.constValue(expression)
+  const v = await ctx.bindings.constValue(expression)
   if (seen.has(expression)) return []
   seen.add(expression)
-  const ref = ts.isIdentifier(expression) ? ctx.bindings.bindingIdentity(expression) : undefined
+  const ref = ts.isIdentifier(expression) ? await ctx.bindings.bindingIdentity(expression) : undefined
   if (ref !== undefined && ctx.reads.has(ref)) return [ref]
   if (ts.isBinaryExpression(v) && binaryPrimitiveTypes.has(v.operatorToken.getText())) {
-    return [...new Set([...snapshotReads(ctx, v.left, new Set(seen)), ...snapshotReads(ctx, v.right, new Set(seen))])]
+    return [...new Set([...(await snapshotReads(ctx, v.left, new Set(seen))), ...(await snapshotReads(ctx, v.right, new Set(seen)))])]
   }
   return []
 }
@@ -249,22 +259,22 @@ const snapshotReads = (ctx: ExtractCtx, expression: Expression, seen = new Set<E
  * Validate the JS expression skeleton. The interpreter separately checks that
  * every reaching Ref snapshot actually contains a primitive before applying it.
  */
-export const snapshotPrimitiveExpression = (ctx: ExtractCtx, expression: Expression, seen = new Set<Expression>()): readonly string[] | undefined => {
+export const snapshotPrimitiveExpression = async (ctx: ExtractCtx, expression: Expression, seen = new Set<Expression>()): Promise<readonly string[] | undefined> => {
   const { ts } = ctx.bindings.program
   if (seen.has(expression)) return undefined
   seen.add(expression)
-  const ref = ts.isIdentifier(expression) ? ctx.bindings.bindingIdentity(expression) : undefined
+  const ref = ts.isIdentifier(expression) ? await ctx.bindings.bindingIdentity(expression) : undefined
   if (ref !== undefined && ctx.reads.has(ref)) return [ref]
-  const v = ctx.bindings.constValue(expression)
-  if (!ts.isBinaryExpression(v) || !binaryPrimitiveTypes.has(v.operatorToken.getText())) return primitiveLiteral(ctx, v) ? [] : undefined
-  const left = snapshotPrimitiveExpression(ctx, v.left, new Set(seen))
-  const right = snapshotPrimitiveExpression(ctx, v.right, new Set(seen))
+  const v = await ctx.bindings.constValue(expression)
+  if (!ts.isBinaryExpression(v) || !binaryPrimitiveTypes.has(v.operatorToken.getText())) return (await primitiveLiteral(ctx, v)) ? [] : undefined
+  const left = await snapshotPrimitiveExpression(ctx, v.left, new Set(seen))
+  const right = await snapshotPrimitiveExpression(ctx, v.right, new Set(seen))
   return left === undefined || right === undefined ? undefined : [...new Set([...left, ...right])]
 }
 
-export const simpleValue = (ctx: ExtractCtx, expression: Expression): boolean => {
+export const simpleValue = async (ctx: ExtractCtx, expression: Expression): Promise<boolean> => {
   const { ts, checker } = ctx.bindings.program
-  const expr = ctx.bindings.constValue(expression)
+  const expr = await ctx.bindings.constValue(expression)
   if (
     ts.isLiteralExpression(expr) ||
     ts.isIdentifier(expr) ||
@@ -274,65 +284,72 @@ export const simpleValue = (ctx: ExtractCtx, expression: Expression): boolean =>
   )
     return true
   if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
-    const owner = ctx.bindings.constValue(expr.expression.expression)
+    const owner = await ctx.bindings.constValue(expr.expression.expression)
     return (
       ts.isCallExpression(owner) &&
-      ctx.bindings.path(owner.expression) === "UI.UiSchema.TaggedEnum" &&
-      ctx.bindings.props(owner.arguments[0])?.has(expr.expression.name.text) === true &&
-      expr.arguments.every((part) => simpleValue(ctx, part))
+      (await ctx.bindings.path(owner.expression)) === "UI.UiSchema.TaggedEnum" &&
+      (await ctx.bindings.props(owner.arguments[0]))?.has(expr.expression.name.text) === true &&
+      (await everyAsync(expr.arguments, async (part) => await simpleValue(ctx, part)))
     )
   }
   if (ts.isBinaryExpression(expr)) {
     const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike
     return (
-      (checker.getTypeAtLocation(expr.left).flags & flags) !== 0 &&
-      (checker.getTypeAtLocation(expr.right).flags & flags) !== 0 &&
+      ((await checker.getTypeAtLocation(expr.left)).flags & flags) !== 0 &&
+      ((await checker.getTypeAtLocation(expr.right)).flags & flags) !== 0 &&
       expr.operatorToken.kind >= ts.SyntaxKind.FirstBinaryOperator &&
       expr.operatorToken.kind < ts.SyntaxKind.FirstAssignment &&
-      simpleValue(ctx, expr.left) &&
-      simpleValue(ctx, expr.right)
+      (await simpleValue(ctx, expr.left)) &&
+      (await simpleValue(ctx, expr.right))
     )
   }
-  if (ts.isObjectLiteralExpression(expr)) return expr.properties.every((p) => ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && simpleValue(ctx, p.initializer))
-  if (ts.isArrayLiteralExpression(expr)) return expr.elements.every((e) => !ts.isSpreadElement(e) && simpleValue(ctx, e))
+  if (ts.isObjectLiteralExpression(expr))
+    return await everyAsync(expr.properties, async (p) => ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && (await simpleValue(ctx, p.initializer)))
+  if (ts.isArrayLiteralExpression(expr)) return await everyAsync(expr.elements, async (e) => !ts.isSpreadElement(e) && (await simpleValue(ctx, e)))
   return false
 }
 
-const handler = (ctx: ExtractCtx, call: CallExpression, inner: readonly EffectStep[], piped: boolean, p: string, recurse: ExtractRecurse): readonly EffectStep[] => {
+const handler = async (ctx: ExtractCtx, call: CallExpression, inner: readonly EffectStep[], piped: boolean, p: string, recurse: ExtractRecurse): Promise<readonly EffectStep[]> => {
   const i = piped ? 0 : 1
   const pos = opPosition(call, p)
   if (p.endsWith(".catchTags")) {
-    const props = ctx.bindings.props(call.arguments[i])
+    const props = await ctx.bindings.props(call.arguments[i])
     if (props === undefined || props.has("orElse")) return [opaqueStep(call, `${p}(dynamic handlers)`)]
-    return [{ kind: "recover", inner, handlers: [...props].map(([tag, fn]) => ({ tag, steps: recurse.callback(ctx, fn, "effect") })), ...pos }]
+    return [{ kind: "recover", inner, handlers: await mapAsync([...props], async ([tag, fn]) => ({ tag, steps: await recurse.callback(ctx, fn, "effect") })), ...pos }]
   }
   if (p.endsWith(".catchTag")) {
-    const tag = ctx.bindings.key(call.arguments[i])
-    const tags = tag !== undefined ? [tag] : arrayElements(ctx, call.arguments[i])?.map(ctx.bindings.key)
+    const tag = await ctx.bindings.key(call.arguments[i])
+    const members = tag === undefined ? await arrayElements(ctx, call.arguments[i]) : undefined
+    const tags = tag !== undefined ? [tag] : members && (await mapAsync(members, ctx.bindings.key))
     if (tags === undefined || tags.some((t) => t === undefined)) return [opaqueStep(call, `${p}(dynamic tags)`)]
     return [
-      { kind: "recover", inner, handlers: tags.map((t) => ({ ...(t !== undefined ? { tag: t } : {}), steps: recurse.callback(ctx, call.arguments[i + 1], "effect") })), ...pos },
+      {
+        kind: "recover",
+        inner,
+        handlers: await mapAsync(tags, async (t) => ({ ...(t !== undefined ? { tag: t } : {}), steps: await recurse.callback(ctx, call.arguments[i + 1], "effect") })),
+        ...pos,
+      },
     ]
   }
-  return [{ kind: "recover", inner, handlers: [{ steps: recurse.callback(ctx, call.arguments[i], "effect") }], ...pos }]
+  return [{ kind: "recover", inner, handlers: [{ steps: await recurse.callback(ctx, call.arguments[i], "effect") }], ...pos }]
 }
 
-export const extractStreamOperator = (
+export const extractStreamOperator = async (
   ctx: ExtractCtx,
   call: CallExpression,
   p: string,
   piped: readonly EffectStep[] | undefined,
   recurse: ExtractRecurse
-): readonly EffectStep[] => {
+): Promise<readonly EffectStep[]> => {
   const { ts } = ctx.bindings.program
   const method = p.slice("Stream.".length)
   const pos = opPosition(call, p)
   const data = (i: number) => call.arguments[piped !== undefined ? i : i + 1]
-  const source = () => piped ?? recurse.effect(ctx, call.arguments[0])
+  const source = async () => piped ?? (await recurse.effect(ctx, call.arguments[0]))
   const unknown = (reason: string): readonly EffectStep[] => [opaqueStep(call, `${p}(${reason})`)]
   if (method === "fromIterable" || method === "fromArray" || method === "make") {
-    const values = method === "make" ? call.arguments : arrayElements(ctx, call.arguments[0])
-    return values !== undefined && values.every((value) => simpleValue(ctx, value))
+    const values = method === "make" ? call.arguments : await arrayElements(ctx, call.arguments[0])
+    return values !== undefined && (await everyAsync(values, async (value) => await simpleValue(ctx, value)))
       ? [{ kind: "streamSource", sourceKind: "iterable", count: values.length, ...pos }]
       : unknown("unresolved iterator or eager elements")
   }
@@ -342,33 +359,33 @@ export const extractStreamOperator = (
         kind: "streamSource",
         sourceKind: "effect",
         count: method === "fromEffectDrain" ? 0 : 1,
-        inner: method === "succeed" ? [] : recurse.effect(ctx, call.arguments[0]),
+        inner: method === "succeed" ? [] : await recurse.effect(ctx, call.arguments[0]),
         ...pos,
       },
     ]
   }
   if (method === "fromEventListener" || method === "fromReadableStream" || method === "fromPubSub" || method === "fromQueue") {
     const kind = method === "fromEventListener" ? "eventListener" : method === "fromReadableStream" ? "readableStream" : method === "fromPubSub" ? "pubSub" : "queue"
-    const options = ctx.bindings.props(call.arguments[2])
-    const cap = integer(ctx, expressionProp(ctx.bindings, options, "bufferSize"), 1)
+    const options = await ctx.bindings.props(call.arguments[2])
+    const cap = await integer(ctx, expressionProp(ctx.bindings, options, "bufferSize"), 1)
     if (kind === "eventListener" && call.arguments[0] === undefined) return unknown("missing EventTarget")
     return [{ kind: "streamSource", sourceKind: kind, ...(cap !== undefined ? { capacity: cap } : {}), mayFail: kind === "readableStream", ...pos }]
   }
   if (method === "async" || method === "asyncScoped" || method === "asyncEffect" || method === "asyncPush" || method === "callback") {
     const fn = call.arguments[0]
-    const resolved = fn === undefined ? undefined : ctx.bindings.functionOf(fn)
+    const resolved = fn === undefined ? undefined : await ctx.bindings.functionOf(fn)
     const empty = resolved?.body !== undefined && ts.isBlock(resolved.body) && resolved.body.statements.length === 0
-    const inner = empty ? [] : method === "async" ? recurse.callback(ctx, fn, "sync") : recurse.callback(ctx, fn, "effect")
+    const inner = empty ? [] : method === "async" ? await recurse.callback(ctx, fn, "sync") : await recurse.callback(ctx, fn, "effect")
     return [{ kind: "streamSource", sourceKind: "async", inner, ...pos }]
   }
   if (method === "buffer" || method === "bufferUnbounded" || method === "bufferSliding" || method === "bufferDropping") {
     const option = data(0)
-    const props = ctx.bindings.props(option)
+    const props = await ctx.bindings.props(option)
     const raw = expressionProp(ctx.bindings, props, "capacity")
-    const strategyValue = ctx.bindings.key(expressionProp(ctx.bindings, props, "strategy"))
-    const cap = integer(ctx, raw ?? option, 1)
+    const strategyValue = await ctx.bindings.key(expressionProp(ctx.bindings, props, "strategy"))
+    const cap = await integer(ctx, raw ?? option, 1)
     const strategy =
-      method === "bufferUnbounded" || ctx.bindings.key(raw) === "unbounded"
+      method === "bufferUnbounded" || (await ctx.bindings.key(raw)) === "unbounded"
         ? "unbounded"
         : method === "bufferSliding" || strategyValue === "sliding"
           ? "sliding"
@@ -376,57 +393,65 @@ export const extractStreamOperator = (
             ? "dropping"
             : "bounded"
     if (strategy !== "unbounded" && cap === undefined) return unknown("dynamic buffer capacity")
-    return [...source(), { kind: "streamBuffer", strategy, ...(cap !== undefined ? { capacity: cap } : {}), ...pos }]
+    return [...(await source()), { kind: "streamBuffer", strategy, ...(cap !== undefined ? { capacity: cap } : {}), ...pos }]
   }
-  if (method === "ensuring") return [{ kind: "ensuring", inner: source(), finalizer: recurse.effect(ctx, data(0)), ...pos }]
-  if (method === "finalizer") return [{ kind: "addFinalizer", finalizer: recurse.effect(ctx, call.arguments[0]), ...pos }]
+  if (method === "ensuring") return [{ kind: "ensuring", inner: await source(), finalizer: await recurse.effect(ctx, data(0)), ...pos }]
+  if (method === "finalizer") return [{ kind: "addFinalizer", finalizer: await recurse.effect(ctx, call.arguments[0]), ...pos }]
   if (method === "acquireRelease")
     return [
       {
         kind: "acquireRelease",
         resource: `stream-resource:${call.pos}`,
         hasRelease: true,
-        acquire: recurse.effect(ctx, call.arguments[0]),
-        release: recurse.callback(ctx, call.arguments[1], "effect"),
+        acquire: await recurse.effect(ctx, call.arguments[0]),
+        release: await recurse.callback(ctx, call.arguments[1], "effect"),
         ...pos,
       },
     ]
-  if (method === "interruptWhen") return [...source(), { kind: "streamInterruptWhen", inner: recurse.effect(ctx, data(0)), ...pos }]
+  if (method === "interruptWhen") return [...(await source()), { kind: "streamInterruptWhen", inner: await recurse.effect(ctx, data(0)), ...pos }]
   if (method === "runDrain" || method === "runCollect" || method === "runForEach" || method === "runForEachScoped") {
-    const consumer = method === "runForEach" || method === "runForEachScoped" ? recurse.callback(ctx, data(0), "effect") : undefined
+    const consumer = method === "runForEach" || method === "runForEachScoped" ? await recurse.callback(ctx, data(0), "effect") : undefined
     return [
       {
         kind: "streamRun",
         mode: method === "runDrain" ? "drain" : method === "runCollect" ? "collect" : "forEach",
-        stream: source(),
+        stream: await source(),
         ...(consumer !== undefined ? { consumer } : {}),
         ...pos,
       },
     ]
   }
   if (method === "switchMap" || method === "flatMap" || method === "mapEffect") {
-    const parallel = concurrency(ctx, data(1))
+    const parallel = await concurrency(ctx, data(1))
     if (parallel === undefined) return unknown("dynamic mapping concurrency")
     return [
-      ...source(),
-      { kind: method === "switchMap" ? "switchMap" : method === "flatMap" ? "flatMap" : "map", inner: recurse.callback(ctx, data(0), "effect"), concurrency: parallel, ...pos },
+      ...(await source()),
+      {
+        kind: method === "switchMap" ? "switchMap" : method === "flatMap" ? "flatMap" : "map",
+        inner: await recurse.callback(ctx, data(0), "effect"),
+        concurrency: parallel,
+        ...pos,
+      },
     ]
   }
   if (method === "map" || method === "filter") {
     const arg = data(0)
-    const fn = arg === undefined ? undefined : ctx.bindings.functionOf(arg)
-    if (fn?.body === undefined || ts.isBlock(fn.body) || !simpleValue(ctx, fn.body)) return [...source(), ...unknown("opaque JavaScript transform")]
-    const pred = literalGuard(ctx, fn.body)
-    return method === "map" ? source() : [...source(), { kind: "streamTransform", transform: "filter", ...(pred?.kind === "literal" ? { retain: pred.value } : {}), ...pos }]
+    const fn = arg === undefined ? undefined : await ctx.bindings.functionOf(arg)
+    if (fn?.body === undefined || ts.isBlock(fn.body) || !(await simpleValue(ctx, fn.body))) return [...(await source()), ...unknown("opaque JavaScript transform")]
+    const pred = await literalGuard(ctx, fn.body)
+    return method === "map"
+      ? await source()
+      : [...(await source()), { kind: "streamTransform", transform: "filter", ...(pred?.kind === "literal" ? { retain: pred.value } : {}), ...pos }]
   }
   if (method === "take") {
-    const limit = integer(ctx, data(0))
-    return limit === undefined ? unknown("dynamic take limit") : [...source(), { kind: "streamTransform", transform: "take", limit, ...pos }]
+    const limit = await integer(ctx, data(0))
+    return limit === undefined ? unknown("dynamic take limit") : [...(await source()), { kind: "streamTransform", transform: "take", limit, ...pos }]
   }
-  if (method === "changes") return [...source(), { kind: "streamTransform", transform: "changes", ...pos }]
-  if (method === "catchAll" || method === "catch" || method === "catchTag" || method === "catchTags") return handler(ctx, call, source(), piped !== undefined, p, recurse)
+  if (method === "changes") return [...(await source()), { kind: "streamTransform", transform: "changes", ...pos }]
+  if (method === "catchAll" || method === "catch" || method === "catchTag" || method === "catchTags")
+    return await handler(ctx, call, await source(), piped !== undefined, p, recurse)
   if (method === "fail") {
-    const tag = itemError(ctx, call.arguments[0])
+    const tag = await itemError(ctx, call.arguments[0])
     return [{ kind: "fail", ...(tag !== undefined ? { tag } : {}), ...pos }]
   }
   return unknown("unsupported Stream operator")

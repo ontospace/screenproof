@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { SignalValue } from "./abort"
 import { LOCK, Opaque, seq, siteOf, type Projection } from "./model"
 import type { Scheduler } from "./scheduler"
@@ -141,7 +141,7 @@ export class WebLocks {
     this.schedule.task(request.frame.realm, "Run Web Lock callback", "lock-callback", () => this.invoke(request, vm, resource))
   }
 
-  private *invoke(request: LockRequest, vm: Vm, resource: Value): Run<void> {
+  private async *invoke(request: LockRequest, vm: Vm, resource: Value): Run<void> {
     if (request.signal?.reason !== undefined) {
       this.release(request, { ok: false, error: new ScriptThrow(request.signal.reason) }, vm)
       return

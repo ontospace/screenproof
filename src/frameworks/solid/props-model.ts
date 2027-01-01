@@ -1,9 +1,10 @@
+import { flatMapAsync, forEachChildAsync, someAsync } from "../../lang/ts/async"
 import { lineOf, unwrapExpr, type TsNode } from "../../verify/ast-utils"
 import { walkReactiveAst } from "../../verify/symbolic-reactive-bindings"
 import type { ReactiveProgram } from "../../verify/symbolic-reactive-program"
 import { emit, type ExtractCtx, type SolidPropsOp } from "./extract-helpers"
 
-type Fn = import("typescript").FunctionLikeDeclaration
+type Fn = import("../../lang/ts").FunctionLikeDeclaration
 
 const containsView = (program: ReactiveProgram, fn: Fn): boolean => {
   const { ts } = program.bindings
@@ -26,26 +27,26 @@ const functionName = (program: ReactiveProgram, fn: Fn): string | undefined => {
 
 const component = (program: ReactiveProgram, fn: Fn): boolean => fn.body !== undefined && functionName(program, fn) !== undefined && containsView(program, fn)
 
-export const extractSolidPropModels = (ctx: ExtractCtx, program: ReactiveProgram): void => {
+export const extractSolidPropModels = async (ctx: ExtractCtx, program: ReactiveProgram): Promise<void> => {
   const { ts, sf, api, callback, constant, key } = program.bindings
   const trackedCallbacks = new Set(
-    program.callbacks.flatMap((s) => {
-      const fn = callback(s.node.arguments[0])
+    await flatMapAsync(program.callbacks, async (s) => {
+      const fn = await callback(s.node.arguments[0])
       return fn !== undefined ? [fn] : []
     })
   )
-  const inspect = (fn: Fn): void => {
+  const inspect = async (fn: Fn): Promise<void> => {
     const name = functionName(program, fn)!
     const param = fn.parameters[0]?.name
-    const root = param && ts.isIdentifier(param) ? key(param) : undefined
-    const readPropSource = (input: import("typescript").Expression, seen = new Set<TsNode>()): boolean => {
+    const root = param && ts.isIdentifier(param) ? await key(param) : undefined
+    const readPropSource = async (input: import("../../lang/ts").Expression, seen = new Set<TsNode>()): Promise<boolean> => {
       const e = unwrapExpr(ts, input)
       if (seen.has(e)) return false
       seen.add(e)
-      if (root !== undefined && key(e) === root) return true
-      const c = constant(e)
-      if (c !== undefined) return readPropSource(c, seen)
-      return ts.isCallExpression(e) && api(e.expression) === "mergeProps" && e.arguments.some((arg) => readPropSource(arg, seen))
+      if (root !== undefined && (await key(e)) === root) return true
+      const c = await constant(e)
+      if (c !== undefined) return await readPropSource(c, seen)
+      return ts.isCallExpression(e) && (await api(e.expression)) === "mergeProps" && (await someAsync(e.arguments, async (arg) => await readPropSource(arg, seen)))
     }
     let captured = false
     const live: SolidPropsOp[] = []
@@ -67,59 +68,59 @@ export const extractSolidPropModels = (ctx: ExtractCtx, program: ReactiveProgram
       )
     }
     if (param !== undefined && ts.isObjectBindingPattern(param)) {
-      for (const member of param.elements) record(member, { access: "DestructuredParam", site: "TopLevelBody" }, member.name.getText(sf))
+      for (const member of param.elements) record(member, { access: "DestructuredParam", site: "TopLevelBody" }, member.name!.getText(sf))
     }
-    const visit = (node: TsNode, tracking: boolean): void => {
+    const visit = async (node: TsNode, tracking: boolean): Promise<void> => {
       if (ts.isTypeNode(node)) return
       if (ts.isIfStatement(node)) {
-        visit(node.expression, tracking)
-        const exact = program.bindings.program.isKnownConstantBool(node.expression)
-        if (exact !== false) visit(node.thenStatement, tracking)
-        if (exact !== true && node.elseStatement !== undefined) visit(node.elseStatement, tracking)
+        await visit(node.expression, tracking)
+        const exact = await program.bindings.program.isKnownConstantBool(node.expression)
+        if (exact !== false) await visit(node.thenStatement, tracking)
+        if (exact !== true && node.elseStatement !== undefined) await visit(node.elseStatement, tracking)
         return
       }
       if (ts.isBlock(node)) {
         for (const child of node.statements) {
-          visit(child, tracking)
+          await visit(child, tracking)
           if (ts.isReturnStatement(child) || ts.isThrowStatement(child)) break
         }
         return
       }
       if (ts.isFunctionLike(node)) {
         const nested = node as Fn
-        if (trackedCallbacks.has(nested) && nested.body !== undefined) visit(nested.body, true)
+        if (trackedCallbacks.has(nested) && nested.body !== undefined) await visit(nested.body, true)
         return
       }
       const site = tracking || ts.isJsxExpression(node) ? "ReactiveTracking" : "TopLevelBody"
-      if (ts.isVariableDeclaration(node) && node.initializer !== undefined && ts.isObjectBindingPattern(node.name) && readPropSource(node.initializer)) {
-        for (const member of node.name.elements) record(member, { access: site === "ReactiveTracking" ? "TrackedPropAccess" : "DestructuredParam", site }, member.name.getText(sf))
+      if (ts.isVariableDeclaration(node) && node.initializer !== undefined && ts.isObjectBindingPattern(node.name) && (await readPropSource(node.initializer))) {
+        for (const member of node.name.elements) record(member, { access: site === "ReactiveTracking" ? "TrackedPropAccess" : "DestructuredParam", site }, member.name!.getText(sf))
       }
-      if (ts.isCallExpression(node) && program.readId(node) !== undefined) {
+      if (ts.isCallExpression(node) && (await program.readId(node)) !== undefined) {
         record(node, { access: site === "ReactiveTracking" ? "TrackedSignalRead" : "TopLevelSignalRead", site }, node.expression.getText(sf))
       }
-      if (ts.isPropertyAccessExpression(node) && site === "ReactiveTracking" && readPropSource(node.expression)) {
+      if (ts.isPropertyAccessExpression(node) && site === "ReactiveTracking" && (await readPropSource(node.expression))) {
         record(node, { access: "TrackedPropAccess", site }, node.name.text)
       }
-      if (ts.isCallExpression(node) && !trackedCallbacks.has(callback(node.expression) as Fn)) {
-        const fn = callback(node.expression)
+      if (ts.isCallExpression(node) && !trackedCallbacks.has((await callback(node.expression)) as Fn)) {
+        const fn = await callback(node.expression)
         if (
           fn !== undefined &&
           fn.body !== undefined &&
           fn.body.getStart(sf) >= (node.parent?.getStart(sf) ?? 0) &&
           (ts.isArrowFunction(node.expression) || ts.isFunctionExpression(node.expression))
         ) {
-          visit(fn.body, tracking)
+          await visit(fn.body, tracking)
         }
       }
-      ts.forEachChild(node, (child) => visit(child, site === "ReactiveTracking"))
+      await forEachChildAsync(node, async (child) => await visit(child, site === "ReactiveTracking"))
     }
-    if (fn.body !== undefined) visit(fn.body, false)
+    if (fn.body !== undefined) await visit(fn.body, false)
     if (!captured && live.length > 0)
       emit(ctx, "solid/props-destructure-reactivity-loss", true, lineOf(sf, fn), name, "tracked-access", `"${name}" reads the bound sources during reactive evaluation.`, {
         propsOps: live,
       })
   }
-  walkReactiveAst(ts, sf, (n) => {
-    if (ts.isFunctionLike(n) && component(program, n as Fn)) inspect(n as Fn)
+  await walkReactiveAst(ts, sf, async (n) => {
+    if (ts.isFunctionLike(n) && component(program, n as Fn)) await inspect(n as Fn)
   })
 }

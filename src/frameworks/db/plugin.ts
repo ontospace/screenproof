@@ -53,25 +53,25 @@ export const DB_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
   },
 ]
 
-const hasDbCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => isDbFileInScope(f, ctx.onlyFiles))
+const hasDbCue = async (ctx: FrameworkVerifyContext): Promise<boolean> => ctx.codeFiles.some((f) => isDbFileInScope(f, ctx.onlyFiles))
 
-const collectDbObligations = (
+const collectDbObligations = async (
   ctx: FrameworkVerifyContext,
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   extractCode: typeof import("./extract").extractDbObligationsFromCodeFile,
   createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram,
   prismaProvider: string | undefined
-): DbObligation[] => {
+): Promise<DbObligation[]> => {
   const out: DbObligation[] = []
   const inScope = ctx.codeFiles.filter((file) => isDbFileInScope(file, ctx.onlyFiles))
   if (inScope.length === 0) return out
-  const prog = createProgram(
+  const prog = await createProgram(
     ts,
     ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
   )
   bindPrismaProvider(prog, prismaProvider)
   for (const f of inScope) {
-    out.push(...extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile, prog))
+    out.push(...(await extractCode(ts, ctx.astCache, f.path, f.code, f.sourceFile, prog)))
   }
   return out
 }
@@ -93,7 +93,7 @@ const verifyDb = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOut
   const { loadSqlParser } = await import("../../lang/sql/parser")
   const { createDataflowProgram } = await import("../../verify/ts-dataflow")
   if (ctx.codeFiles.some((file) => isDbFileInScope(file, ctx.onlyFiles))) await loadSqlParser()
-  const obligations = collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile, createDataflowProgram, await prismaProviderOf(ctx)).filter(
+  const obligations = (await collectDbObligations(ctx, ts, extractDbObligationsFromCodeFile, createDataflowProgram, await prismaProviderOf(ctx))).filter(
     (ob) => ctx.enabledRuleIds?.has(ob.ruleId) ?? true
   )
   if (obligations.length === 0) return emptyVerifyOutput()

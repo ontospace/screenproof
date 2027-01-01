@@ -1,5 +1,5 @@
 // RSC & Server Action cache-invalidation (Z3 QF_SLIA), Flight taint-reachability (Z3 QF_LIA), authority, and idempotency verifier.
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 import { createReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { getCachedAst, lineOf, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import { collectLocalAuthFns, hasDominatingAuthGuard, type LocalAuthFnMap } from "../../auth-guard-analysis"
@@ -147,14 +147,14 @@ const extractTagsFromNode = (ts: TsModule, sf: TsSourceFile, node: TsNode) => {
 const isRscWriteNode = (ts: TsModule, sf: TsSourceFile, node: TsNode): boolean =>
   ts.isCallExpression(node) && /\b(?:prisma|db|tx)\.[a-zA-Z_][\w]*\.(?:create|update|delete|upsert)|\bdb\.(?:insert|update|delete)/.test(node.getText(sf))
 
-const hasAuthDominanceBeforeWrite = (ts: TsModule, sf: TsSourceFile, body: tsModule.Block, localFns: LocalAuthFnMap): boolean =>
-  hasDominatingAuthGuard(ts, sf, body, localFns, (n) => isRscWriteNode(ts, sf, n))
+const hasAuthDominanceBeforeWrite = async (ts: TsModule, sf: TsSourceFile, body: tsModule.Block, localFns: LocalAuthFnMap): Promise<boolean> =>
+  await hasDominatingAuthGuard(ts, sf, body, localFns, (n) => isRscWriteNode(ts, sf, n))
 
-const collectClientComponents = (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Set<string> => {
+const collectClientComponents = async (ts: TsModule, sources: readonly RscSource[], astCache: SharedAstCache | undefined): Promise<Set<string>> => {
   const names = new Set<string>()
   for (const src of sources) {
     if (!USE_CLIENT_RE.test(src.code)) continue
-    const sf = src.sourceFile ?? getCachedAst(ts, astCache, src.path, src.code)
+    const sf = src.sourceFile ?? (await getCachedAst(ts, astCache, src.path, src.code))
     if (!hasDirective(ts, sf.statements, "use client")) continue
     for (const stmt of sf.statements) {
       if (!(ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))) continue
@@ -172,9 +172,9 @@ const collectClientComponents = (ts: TsModule, sources: readonly RscSource[], as
 export const verifyRscBoundary = async (sources: readonly RscSource[], options: RscBoundaryOptions = {}): Promise<RscBoundaryReport> => {
   const ts = await loadTypeScript()
   if (!ts) return { ok: true, proofLevel: "static-ir-proved", cachedReads: [], mutations: [], findings: [], proved: [], receipts: [], trustBoundary: [] }
-  const clientComponents = collectClientComponents(ts, sources, options.astCache)
+  const clientComponents = await collectClientComponents(ts, sources, options.astCache)
   const clientTagRe = clientComponents.size > 0 && clientComponents.size <= 300 ? new RegExp(`<\\s*(?:${[...clientComponents].map(escapeRe).join("|")})\\b`) : undefined
-  const helpers = clientComponents.size > 0 ? collectServerHelpers(ts, sources, options.astCache) : new Map<string, HelperFlow>()
+  const helpers = clientComponents.size > 0 ? await collectServerHelpers(ts, sources, options.astCache) : new Map<string, HelperFlow>()
   const cachedReads: CachedReadSite[] = [],
     mutations: ServerMutationSite[] = [],
     findings: RscBoundaryFinding[] = [],
@@ -186,7 +186,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
     const needsRsc = RSC_CUE_RE.test(src.code)
     const needsFlight = clientComponents.size > 0 && !USE_CLIENT_RE.test(src.code) && (clientTagRe !== undefined ? clientTagRe.test(src.code) : src.code.includes("<"))
     if (!needsRsc && !needsFlight) continue
-    const sf = src.sourceFile ?? getCachedAst(ts, options.astCache, src.path, src.code)
+    const sf = src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code))
     if (needsFlight && !hasDirective(ts, sf.statements, "use client")) {
       const { graph, sinks } = buildFlightTaintGraph(ts, src, sf, clientComponents, helpers)
       for (const sinkId of sinks) {
@@ -217,7 +217,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
     const fileServer = hasDirective(ts, sf.statements, "use server"),
       fileCache = hasDirective(ts, sf.statements, "use cache"),
       localFns = collectLocalAuthFns(ts, sf)
-    const inspectFn = (name: string, body: tsModule.Block, exported: boolean, node: TsNode): void => {
+    const inspectFn = async (name: string, body: tsModule.Block, exported: boolean, node: TsNode): Promise<void> => {
       const orm = extractOrmTables(ts, sf, body),
         tags = extractTagsFromNode(ts, sf, body),
         loc = `${src.path}:${lineOf(sf, node)}`
@@ -225,7 +225,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
         cachedReads.push({ location: loc, fnName: name, tables: orm.reads, tags: tags.cacheTags })
       if (!(((fileServer || hasDirective(ts, body.statements, "use server")) && exported) || (exported && /^(?:POST|PUT|PATCH|DELETE)$/.test(name))) || orm.writes.length === 0)
         return
-      const hasAuth = hasAuthDominanceBeforeWrite(ts, sf, body, localFns),
+      const hasAuth = await hasAuthDominanceBeforeWrite(ts, sf, body, localFns),
         hasTenant = TENANT_SCOPE_RE.test(body.getText(sf)),
         hasIdemp = IDEMPOTENCY_RE.test(body.getText(sf))
       mutations.push({
@@ -266,12 +266,12 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
     }
     for (const stmt of sf.statements) {
       const exported = ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
-      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) inspectFn(stmt.name.text, stmt.body, exported, stmt)
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) await inspectFn(stmt.name.text, stmt.body, exported, stmt)
       if (ts.isVariableStatement(stmt))
         for (const d of stmt.declarationList.declarations) {
           if (!ts.isIdentifier(d.name) || !d.initializer) continue
           if ((ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer)) && ts.isBlock(d.initializer.body))
-            inspectFn(d.name.text, d.initializer.body, exported, d)
+            await inspectFn(d.name.text, d.initializer.body, exported, d)
           else if (ts.isCallExpression(d.initializer) && d.initializer.expression.getText(sf) === "unstable_cache") {
             const orm = extractOrmTables(ts, sf, d.initializer),
               tags = extractTagsFromNode(ts, sf, d.initializer)

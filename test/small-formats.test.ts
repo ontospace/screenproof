@@ -190,7 +190,7 @@ describe("frame policy of a response", () => {
 describe("Trusted Types in HTML documents", () => {
   test("a comma in a meta element does not start a second policy", async () => {
     const code = "security/trusted-types"
-    const run = (...contents: string[]) =>
+    const run = async (...contents: string[]) =>
       runPlugin(
         securityStrictPlugin,
         { "index.html": `<html><head>${contents.map((content) => `<meta http-equiv="Content-Security-Policy" content="${content}">`).join("")}</head><body></body></html>` },
@@ -226,7 +226,7 @@ describe("Expo route catalogue", () => {
   }, 60_000)
 
   test("file names keep their text, and a catch-all needs a segment", async () => {
-    const push = (route: string) => {
+    const push = async (route: string) => {
       const files: Record<string, string> = {
         "app/_layout.tsx": 'import { Stack } from "expo-router"; export default () => <Stack />',
         "app/c#.tsx": "export default () => null",

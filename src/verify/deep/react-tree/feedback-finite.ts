@@ -33,7 +33,7 @@ export const finiteFeedback = async (root: RootEnvironment, initial: FeedbackSta
     if (old !== undefined) break
     if (id >= 54) return false
     ids.set(key, id)
-    const steps = tick(root, state)
+    const steps = await tick(root, state)
     const step = steps[0]
     if (steps.length !== 1 || step?.kind !== "done" || step.state.gaps.size || step.state.choices.size) return false
     if (!step.value.next) break

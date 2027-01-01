@@ -48,18 +48,18 @@ export const assignEnv = (scope: HtmlScope, name: string, val: HtmlState, condit
 
 export const DEFAULT_SANITIZERS = new Set(["DOMPurify.sanitize", "dompurify.sanitize", "sanitizeHtml", "xss", "sanitizeUrl"])
 
-export const calleeText = (ts: TsModule, expr: import("typescript").Expression): string => {
+export const calleeText = (ts: TsModule, expr: import("../../lang/ts").Expression): string => {
   if (ts.isIdentifier(expr)) return expr.text
   if (ts.isPropertyAccessExpression(expr)) return `${calleeText(ts, expr.expression)}.${expr.name.text}`
   return ""
 }
 
-export const isCreateDomPurifyCall = (ts: TsModule, expr: import("typescript").Expression): boolean =>
+export const isCreateDomPurifyCall = (ts: TsModule, expr: import("../../lang/ts").Expression): boolean =>
   ts.isCallExpression(expr) && (calleeText(ts, expr.expression) === "createDOMPurify" || calleeText(ts, expr.expression) === "dompurify")
 
-export const isConstantSafeString = (ts: TsModule, expr: import("typescript").Expression): boolean => ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)
+export const isConstantSafeString = (ts: TsModule, expr: import("../../lang/ts").Expression): boolean => ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)
 
-export const isIdentityCallback = (ts: TsModule, rawFn: import("typescript").Expression): boolean => {
+export const isIdentityCallback = (ts: TsModule, rawFn: import("../../lang/ts").Expression): boolean => {
   const fn = unwrapExpr(ts, rawFn)
   if (ts.isIdentifier(fn) && fn.text === "String") return true
   if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false
@@ -67,10 +67,10 @@ export const isIdentityCallback = (ts: TsModule, rawFn: import("typescript").Exp
   if (param === undefined || !ts.isIdentifier(param.name)) return false
   const pname = param.name.text
 
-  const isEmptyStr = (e: import("typescript").Expression | undefined): boolean =>
+  const isEmptyStr = (e: import("../../lang/ts").Expression | undefined): boolean =>
     e !== undefined && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) && e.text === ""
 
-  const returnsParam = (rawExpr: import("typescript").Expression): boolean => {
+  const returnsParam = (rawExpr: import("../../lang/ts").Expression): boolean => {
     const expr = unwrapExpr(ts, rawExpr)
     if (ts.isIdentifier(expr)) return expr.text === pname
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {

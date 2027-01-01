@@ -1,12 +1,12 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { RecordValue, type Value } from "../nav/values"
 import { BlobValue, ByteValue } from "./streams"
 import type { FetchHost } from "./host"
 import type { Member } from "./model"
 
-export const createBlob = (host: FetchHost, parts: Value, options: Value, site: Node): BlobValue => {
+export const createBlob = async (host: FetchHost, parts: Value, options: Value, site: Node): Promise<BlobValue> => {
   if (parts !== undefined && !Array.isArray(parts)) throw new Boundary("Blob parts must be a finite array.", site)
   const chunks = (parts ?? []).map((part) => (part instanceof ByteValue || part instanceof BlobValue ? part.bytes : new globalThis.TextEncoder().encode(host.string(part, site))))
   const bytes = new Uint8Array(chunks.reduce((size, data) => size + data.length, 0))
@@ -15,7 +15,7 @@ export const createBlob = (host: FetchHost, parts: Value, options: Value, site: 
     bytes.set(chunk, offset)
     offset += chunk.length
   }
-  return new BlobValue(bytes, host.string(host.field(options, "type", site) ?? "", site).toLowerCase())
+  return new BlobValue(bytes, host.string((await host.field(options, "type", site)) ?? "", site).toLowerCase())
 }
 
 export const byteArray = (host: FetchHost, input: Value, offset: Value, length: Value, site: Node): ByteValue => {
@@ -39,13 +39,13 @@ export const byteArray = (host: FetchHost, input: Value, offset: Value, length: 
 export const binaryMember = (host: FetchHost, receiver: Value, key: string, site: Node): Member => {
   if (receiver instanceof RecordValue && receiver.type === "TextEncoder") {
     if (key === "encoding") return { value: "utf-8" }
-    if (key === "encode") return { value: host.method(receiver, key, ([value], node) => new ByteValue(new globalThis.TextEncoder().encode(host.string(value ?? "", node)))) }
+    if (key === "encode") return { value: host.method(receiver, key, async ([value], node) => new ByteValue(new globalThis.TextEncoder().encode(host.string(value ?? "", node)))) }
   }
   if (receiver instanceof BlobValue) {
     if (key === "size") return { value: receiver.bytes.length }
     if (key === "type") return { value: receiver.mediaType }
-    if (key === "text") return { value: host.method(receiver, key, () => host.schedule.fulfilled(new globalThis.TextDecoder().decode(receiver.bytes))) }
-    if (key === "arrayBuffer") return { value: host.method(receiver, key, () => host.schedule.fulfilled(new ByteValue(receiver.bytes.slice(), undefined, true))) }
+    if (key === "text") return { value: host.method(receiver, key, async () => host.schedule.fulfilled(new globalThis.TextDecoder().decode(receiver.bytes))) }
+    if (key === "arrayBuffer") return { value: host.method(receiver, key, async () => host.schedule.fulfilled(new ByteValue(receiver.bytes.slice(), undefined, true))) }
   }
   if (!(receiver instanceof ByteValue)) return undefined
   if (key === "byteLength" || (!receiver.bufferOnly && key === "length")) return { value: receiver.bytes.length }
@@ -60,7 +60,7 @@ export const binaryMember = (host: FetchHost, receiver: Value, key: string, site
   }
   if (key === "slice" || (!receiver.bufferOnly && key === "subarray"))
     return {
-      value: host.method(receiver, key, ([start, end], node) => {
+      value: host.method(receiver, key, async ([start, end], node) => {
         const from = start === undefined ? 0 : host.number(start, node)
         const to = end === undefined ? undefined : host.number(end, node)
         const result = key === "slice" ? receiver.bytes.slice(from, to) : receiver.bytes.subarray(from, to)

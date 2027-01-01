@@ -1,5 +1,5 @@
 import { URL } from "node:url"
-import type { Identifier, Node } from "typescript"
+import type { Identifier, Node } from "../../../lang/ts"
 import type { CssDocument } from "../../../extract/css/document"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
@@ -104,15 +104,15 @@ export class PolicyHost implements Host, PolicySink {
       site,
       anchor,
       (target, key, callback, node) => this.setListener(target, key, callback, node),
-      (target, event, node) => this.events.dispatch(target, event, node),
+      async (target, event, node) => await this.events.dispatch(target, event, node),
       (target, api, node) => this.elementApi(target, api, node),
       (target, url, node) => this.navigate(target, url, node),
       markup,
       (id) => this.blobs.get(id)
     )
     this.runtime = new Runtime(this)
-    this.network = new Network(this.queue, decisions, options, this.lifecycle, (target, event, node) => {
-      this.events.dispatch(target, event, node)
+    this.network = new Network(this.queue, decisions, options, this.lifecycle, async (target, event, node) => {
+      await this.events.dispatch(target, event, node)
     })
     installGlobals(this)
   }
@@ -177,9 +177,9 @@ export class PolicyHost implements Host, PolicySink {
     throw new Boundary(`The external binding '${name}' is outside the local Web policy projection.`, node)
   }
 
-  namespace(node: Identifier): Value | undefined {
+  async namespace(node: Identifier): Promise<Value | undefined> {
     const { ts, checker } = this.program
-    const declaration = checker.getSymbolAtLocation(node)?.declarations?.[0]
+    const declaration = (await checker.getSymbolAtLocation(node))?.declarations?.[0]
     if (declaration === undefined || !ts.isNamespaceImport(declaration)) return undefined
     const imported = declaration.parent.parent
     if (!ts.isImportDeclaration(imported) || !ts.isStringLiteralLike(imported.moduleSpecifier)) return undefined
@@ -249,12 +249,12 @@ export class PolicyHost implements Host, PolicySink {
     let controller: RecordValue
     controller = record("AbortController", {
       signal: value,
-      abort: new Native("AbortController.abort", ([reason], at, self) => {
+      abort: new Native("AbortController.abort", async ([reason], at, self) => {
         if (self !== controller) throw webError("TypeError")
         if (!value.aborted) {
           value.aborted = true
           value.fields.set("reason", reason)
-          this.events.dispatch(value, new EventValue("abort", false, false), at)
+          await this.events.dispatch(value, new EventValue("abort", false, false), at)
         }
         return undefined
       }),
@@ -262,9 +262,9 @@ export class PolicyHost implements Host, PolicySink {
     return controller
   }
 
-  eventCall(receiver: Value, key: string, args: readonly Value[], node: Node): Value {
+  async eventCall(receiver: Value, key: string, args: readonly Value[], node: Node): Promise<Value> {
     if (!(receiver instanceof EventTargetValue)) throw webError("TypeError")
-    const result = this.events.invoke(receiver, key, args, node)
+    const result = await this.events.invoke(receiver, key, args, node)
     if (args[0] === "unload" && this.dom.realms.has(receiver)) this.lifecycle.syncUnload(receiver, node)
     return result
   }
@@ -364,17 +364,17 @@ export class PolicyHost implements Host, PolicySink {
     return undefined
   }
 
-  read(receiver: Value, key: string, node: Node): { value: Value } | undefined {
+  async read(receiver: Value, key: string, node: Node): Promise<{ value: Value } | undefined> {
     if (receiver instanceof EventValue) return this.events.read(receiver, key)
     if (receiver instanceof EventTargetValue) {
       if (receiver.fields.has(key)) return { value: receiver.fields.get(key) }
       const window = this.readWindow(receiver, key, node)
       if (window !== undefined) return window
-      if (eventMethods.has(key)) return { value: this.nativeMember(receiver, key, () => new Native(key, (args, at, self) => this.eventCall(self, key, args, at))) }
+      if (eventMethods.has(key)) return { value: this.nativeMember(receiver, key, () => new Native(key, async (args, at, self) => await this.eventCall(self, key, args, at))) }
       const event = key.startsWith("on") ? key.slice(2) : ""
       if (readyEvents.has(event)) return { value: this.dom.eventTarget(receiver, key).fields.get(key) ?? null }
     }
-    if (receiver instanceof LocalModule) return { value: this.moduleMember(receiver, key, node) }
+    if (receiver instanceof LocalModule) return { value: await this.moduleMember(receiver, key, node) }
     if (receiver instanceof EventSignal && key === "aborted") return { value: receiver.aborted }
     const location = receiver instanceof RecordValue ? this.dom.locations.get(receiver) : undefined
     if (location || receiver === this.dom.topLocation) {
@@ -385,7 +385,7 @@ export class PolicyHost implements Host, PolicySink {
       }
       if (key === "assign" || key === "replace")
         return {
-          value: new Native(`Location.${key}`, ([href], at, self) => {
+          value: new Native(`Location.${key}`, async ([href], at, self) => {
             if (self !== receiver) throw webError("TypeError")
             if (location) this.navigate(location, String(asPrimitive(href, at)), at)
             else this.topNavigate(this.dom.root, String(asPrimitive(href, at)), at)
@@ -402,7 +402,7 @@ export class PolicyHost implements Host, PolicySink {
     return this.dom.read(receiver, key, node) ?? this.network.read(receiver, key, node) ?? staticMember(this, receiver, key, node)
   }
 
-  write(receiver: Value, key: string, value: Value, node: Node): boolean {
+  async write(receiver: Value, key: string, value: Value, node: Node): Promise<boolean> {
     if (key === "href" && receiver === this.dom.topLocation && this.dom.top !== this.dom.root.window) {
       this.topNavigate(this.dom.root, String(asPrimitive(value, node)), node)
       return true
@@ -422,59 +422,59 @@ export class PolicyHost implements Host, PolicySink {
       else receiver.fields.set(key, value)
       return true
     }
-    return this.dom.write(receiver, key, value, node)
+    return await this.dom.write(receiver, key, value, node)
   }
 
-  private moduleMember(module: LocalModule, key: string, node: Node): Value {
+  private async moduleMember(module: LocalModule, key: string, node: Node): Promise<Value> {
     const file = this.program.getSourceFile(module.path)
-    const symbol = file === undefined ? undefined : this.program.checker.getSymbolAtLocation(file)
-    const binding = symbol === undefined ? undefined : this.program.checker.getExportsOfModule(symbol).find((entry) => entry.getName() === key)
+    const symbol = file === undefined ? undefined : await this.program.checker.getSymbolAtLocation(file)
+    const binding = symbol === undefined ? undefined : (await this.program.checker.getExportsOfModule(symbol)).find((entry) => entry.getName() === key)
     if (binding === undefined) return undefined
-    const resolved = (binding.flags & this.vm.ts.SymbolFlags.Alias) !== 0 ? this.program.checker.getAliasedSymbol(binding) : binding
+    const resolved = (binding.flags & this.vm.ts.SymbolFlags.Alias) !== 0 ? await this.program.checker.getAliasedSymbol(binding) : binding
     const declaration = resolved.valueDeclaration
     if (declaration && "name" in declaration) {
       const name = declaration.name as Node
-      if (this.vm.ts.isIdentifier(name)) return this.vm.lookup(name, this.vm.frame(declaration.getSourceFile()))
+      if (this.vm.ts.isIdentifier(name)) return await this.vm.lookup(name, this.vm.frame(declaration.getSourceFile()))
     }
     throw new Boundary("The local module export lacks a modeled runtime binding.", node)
   }
 
-  inputEvents(): void {
+  async inputEvents(): Promise<void> {
     for (const input of this.options.activation.inputs) {
       const target = this.dom.idTarget(input.target)
       if (target === undefined) throw new Boundary(`The declared input target '${input.target}' is unavailable.`, this.anchor)
-      this.queue.task("user", input.delayMs, `trusted ${input.type} at ${input.target}`, () => {
+      this.queue.task("user", input.delayMs, `trusted ${input.type} at ${input.target}`, async () => {
         if (input.activation) this.grant(`trusted input preceding ${input.type} at ${input.target}`)
         const event = new EventValue(input.type, true, true)
         event.fields.set("isTrusted", true)
-        this.events.dispatch(target, event, this.anchor)
+        await this.events.dispatch(target, event, this.anchor)
       })
-      this.queue.drain()
+      await this.queue.drain()
     }
   }
 
-  pageShow(persisted: boolean): void {
+  async pageShow(persisted: boolean): Promise<void> {
     const event = new EventValue("pageshow", false, false)
     event.fields.set("persisted", persisted)
     event.fields.set("isTrusted", true)
-    this.events.dispatch(this.dom.root.window, event, this.anchor)
+    await this.events.dispatch(this.dom.root.window, event, this.anchor)
   }
 
-  finishLifecycle(): void {
+  async finishLifecycle(): Promise<void> {
     const recover = this.lifecycle.leaving()
     if (!this.options.bfcache.restore) return
     const hide = new EventValue("pagehide", false, false)
     hide.fields.set("persisted", recover)
     hide.fields.set("isTrusted", true)
-    this.events.dispatch(this.dom.root.window, hide, this.anchor)
-    this.queue.drain()
+    await this.events.dispatch(this.dom.root.window, hide, this.anchor)
+    await this.queue.drain()
     if (recover) {
-      this.queue.task("navigation", this.options.bfcache.awayMs ?? 0, "BFCache reactivation", () => {
+      this.queue.task("navigation", this.options.bfcache.awayMs ?? 0, "BFCache reactivation", async () => {
         this.network.applySocketRestoration()
         this.lifecycle.restore()
-        this.pageShow(true)
+        await this.pageShow(true)
       })
-      this.queue.drain()
+      await this.queue.drain()
       this.lifecycle.finish()
     }
   }

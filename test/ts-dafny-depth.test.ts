@@ -5,7 +5,7 @@ import { findExecutableOnPath } from "../src/verify/smt"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 import type { TsDafnyVerifyOptions, TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 
-const verify = (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
+const verify = async (name: string, code: string, options: TsDafnyVerifyOptions = {}) =>
   verifyTsModuleWithBayleaf(code, {
     filePath: `${name}.ts`,
     timeoutMs: 12_000,

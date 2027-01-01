@@ -1,6 +1,6 @@
 // Paired positive/negative regression tests for reactive cycle, effect termination, Vue prop mutation, and Solid symbolic clamp verification.
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import { verifySolidObligationsWithBayleaf } from "../src/frameworks/solid/compose"
 import { extractSolidFromSourceFile } from "../src/frameworks/solid/extract"
 import { verifyVueObligationsWithBayleaf } from "../src/frameworks/vue/compose"
@@ -219,7 +219,7 @@ export function useSyncBanner(props: { config: SyncConfig }) {
   });
   return { observedRevision };
 }`
-    const obs = extractVueObligationsFromCodeFile(ts, undefined, "useSyncBanner.ts", code)
+    const obs = await extractVueObligationsFromCodeFile(ts, undefined, "useSyncBanner.ts", code)
     const cyc = obs.filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(cyc.length).toBe(1)
     expect(cyc[0]!.safe).toBe(true)
@@ -236,7 +236,7 @@ export function useAssign(props: { config: { rev: number } }) {
     Object.assign(props.config, { rev: props.config.rev + 1 });
   });
 }`
-    const assignObs = extractVueObligationsFromCodeFile(ts, undefined, "assign.ts", assignCode).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
+    const assignObs = (await extractVueObligationsFromCodeFile(ts, undefined, "assign.ts", assignCode)).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(assignObs.some((o) => !o.safe)).toBe(true)
 
     const disjointCode = `
@@ -246,7 +246,7 @@ export function useDisjoint(props: { sourceId: string; cache: { lastId: string }
     props.cache.lastId = props.sourceId;
   });
 }`
-    const disjointObs = extractVueObligationsFromCodeFile(ts, undefined, "disjoint.ts", disjointCode).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
+    const disjointObs = (await extractVueObligationsFromCodeFile(ts, undefined, "disjoint.ts", disjointCode)).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(disjointObs.every((o) => o.safe)).toBe(true)
   })
 
@@ -262,7 +262,7 @@ export function useOpaque(props: { config: { revision: number } }) {
     }
   });
 }`
-    const obs = extractVueObligationsFromCodeFile(ts, undefined, "opaque.ts", code).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
+    const obs = (await extractVueObligationsFromCodeFile(ts, undefined, "opaque.ts", code)).filter((o) => o.ruleId === "vue/watch-cycle-divergence")
     expect(obs.length).toBe(1)
     const rep = await verifyVueObligationsWithBayleaf(obs, { timeoutMs: 15_000 })
     expect(rep.findings.some((f) => f.severity === "inconclusive" && f.code === "vue/watch-cycle-divergence")).toBe(true)
@@ -410,7 +410,7 @@ export function VolumeSlider(props: { total: number }) {
   });
   return <span>{level()} / {props.total}</span>;
 }`
-    const safeExt = extractSolidFromSourceFile(ts, "VolumeSlider.tsx", parseSourceFile(ts, "VolumeSlider.tsx", safeCode))
+    const safeExt = await extractSolidFromSourceFile(ts, "VolumeSlider.tsx", await parseSourceFile(ts, "VolumeSlider.tsx", safeCode))
     const safeRep = await verifySolidObligationsWithBayleaf(safeExt.obligations, { timeoutMs: 20_000 })
     expect(safeRep.ok).toBe(true)
     expect(safeRep.findings).toHaveLength(0)
@@ -428,7 +428,7 @@ export function BadSlider(props: { total: number }) {
   });
   return <span>{level()}</span>;
 }`
-    const badExt = extractSolidFromSourceFile(ts, "BadSlider.tsx", parseSourceFile(ts, "BadSlider.tsx", badIncCode))
+    const badExt = await extractSolidFromSourceFile(ts, "BadSlider.tsx", await parseSourceFile(ts, "BadSlider.tsx", badIncCode))
     const badRep = await verifySolidObligationsWithBayleaf(badExt.obligations, { timeoutMs: 20_000 })
     expect(badRep.ok).toBe(false)
     expect(badRep.findings.some((f) => f.code === "solid/effect-signal-cycle" && f.severity === "inconclusive" && f.level === "unverified")).toBe(true)
@@ -446,7 +446,7 @@ export function MutBound(props: { total: number }) {
   });
   return <span>{level()}</span>;
 }`
-    const mutExt = extractSolidFromSourceFile(ts, "MutBound.tsx", parseSourceFile(ts, "MutBound.tsx", badMutCode))
+    const mutExt = await extractSolidFromSourceFile(ts, "MutBound.tsx", await parseSourceFile(ts, "MutBound.tsx", badMutCode))
     const mutRep = await verifySolidObligationsWithBayleaf(mutExt.obligations, { timeoutMs: 20_000 })
     expect(mutRep.ok).toBe(false)
     expect(mutRep.findings.some((f) => f.code === "solid/effect-signal-cycle" && (f.severity === "error" || f.severity === "inconclusive"))).toBe(true)

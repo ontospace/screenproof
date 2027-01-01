@@ -1,6 +1,6 @@
 // Guard predicate lowering and Z3 QF_LIA SMT builders for RBAC dominance and XS-Leak checks.
 import { readSmtModel, smtInteger } from "../../smt-output"
-import type tsModule from "typescript"
+import type * as tsModule from "../../../lang/ts"
 
 export type TsModule = typeof tsModule
 export type TsNode = tsModule.Node

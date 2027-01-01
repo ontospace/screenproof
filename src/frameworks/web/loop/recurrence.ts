@@ -1,4 +1,5 @@
-import type { Identifier, Node } from "typescript"
+import { forEachChildAsync } from "../../../lang/ts/async"
+import type { Identifier, Node } from "../../../lang/ts"
 import { unwrapExpr } from "../../../verify/ast-utils"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
 import { siteOf, type Site } from "./model"
@@ -31,7 +32,7 @@ const isNumberLiteral = (df: DataflowProgram, node: Node): boolean => {
   )
 }
 
-const selfUpdate = (df: DataflowProgram, item: Identifier, key: string): { readonly statement: Node; readonly operation: string } | undefined => {
+const selfUpdate = async (df: DataflowProgram, item: Identifier, key: string): Promise<{ readonly statement: Node; readonly operation: string } | undefined> => {
   const { ts } = df
   const parent = item.parent
   if (
@@ -46,11 +47,11 @@ const selfUpdate = (df: DataflowProgram, item: Identifier, key: string): { reado
     return { statement: parent, operation: operator }
   const outer = ts.isExpressionStatement(parent.parent) ? parent : ts.isBinaryExpression(parent.parent) ? parent.parent : undefined
   if (outer === undefined || !ts.isExpressionStatement(outer.parent) || outer.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return undefined
-  if (!ts.isIdentifier(outer.left) || df.symbolId(outer.left) !== key) return undefined
+  if (!ts.isIdentifier(outer.left) || (await df.symbolId(outer.left)) !== key) return undefined
   const rhs = unwrapExpr(ts, outer.right)
   if (!ts.isBinaryExpression(rhs) || !arithmetic.has(rhs.operatorToken.getText())) return undefined
-  if (ts.isIdentifier(rhs.left) && df.symbolId(rhs.left) === key && isNumberLiteral(df, rhs.right)) return { statement: outer, operation: rhs.operatorToken.getText() }
-  if (ts.isIdentifier(rhs.right) && df.symbolId(rhs.right) === key && isNumberLiteral(df, rhs.left)) return { statement: outer, operation: rhs.operatorToken.getText() }
+  if (ts.isIdentifier(rhs.left) && (await df.symbolId(rhs.left)) === key && isNumberLiteral(df, rhs.right)) return { statement: outer, operation: rhs.operatorToken.getText() }
+  if (ts.isIdentifier(rhs.right) && (await df.symbolId(rhs.right)) === key && isNumberLiteral(df, rhs.left)) return { statement: outer, operation: rhs.operatorToken.getText() }
   return undefined
 }
 
@@ -60,11 +61,11 @@ const selfUpdate = (df: DataflowProgram, item: Identifier, key: string): { reado
  * capture through an export, dynamic use, or non-number assignment retains
  * the full cell in the normal lasso state.
  */
-export const closedNumberSlots = (df: DataflowProgram, paths: ReadonlySet<string>, inline: ReadonlyMap<string, string>): ReadonlyMap<string, ClosedNumberSlot> => {
+export const closedNumberSlots = async (df: DataflowProgram, paths: ReadonlySet<string>, inline: ReadonlyMap<string, string>): Promise<ReadonlyMap<string, ClosedNumberSlot>> => {
   const { ts } = df
   const roots = [...paths].flatMap((path) => df.getSourceFile(path) ?? [])
   const candidates = new Map<string, Candidate>()
-  const find = (node: Node): void => {
+  const find = async (node: Node): Promise<void> => {
     if (
       ts.isVariableDeclaration(node) &&
       ts.isIdentifier(node.name) &&
@@ -74,19 +75,19 @@ export const closedNumberSlots = (df: DataflowProgram, paths: ReadonlySet<string
     ) {
       const statement = node.parent.parent
       const exposed = ts.canHaveModifiers(statement) && ts.getModifiers(statement)?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
-      const symbol = df.symbolId(node.name)
+      const symbol = await df.symbolId(node.name)
       if (!exposed && symbol !== undefined) candidates.set(symbol, { symbol, name: node.name, updates: [], escapes: false })
     }
-    ts.forEachChild(node, find)
+    await forEachChildAsync(node, find)
   }
-  for (const root of roots) find(root)
-  const check = (node: Node): void => {
+  for (const root of roots) await find(root)
+  const check = async (node: Node): Promise<void> => {
     if (ts.isIdentifier(node)) {
-      const short = ts.isShorthandPropertyAssignment(node.parent) ? df.checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration : undefined
-      const key = short !== undefined && "name" in short ? df.symbolId(short.name as Node) : df.symbolId(node)
+      const short = ts.isShorthandPropertyAssignment(node.parent) ? (await df.checker.getShorthandAssignmentValueSymbol(node.parent))?.valueDeclaration : undefined
+      const key = short !== undefined && "name" in short ? await df.symbolId(short.name as Node) : await df.symbolId(node)
       const candidate = key === undefined ? undefined : candidates.get(key)
       if (candidate !== undefined && candidate.name !== node && !candidate.escapes) {
-        const update = selfUpdate(df, node, candidate.symbol)
+        const update = await selfUpdate(df, node, candidate.symbol)
         if (update === undefined) candidate.escapes = true
         else {
           const site = siteOf(update.statement, inline)
@@ -95,9 +96,9 @@ export const closedNumberSlots = (df: DataflowProgram, paths: ReadonlySet<string
         }
       }
     }
-    ts.forEachChild(node, check)
+    await forEachChildAsync(node, check)
   }
-  for (const root of roots) check(root)
+  for (const root of roots) await check(root)
   return new Map(
     [...candidates.values()]
       .filter((item) => !item.escapes && item.updates.length > 0)

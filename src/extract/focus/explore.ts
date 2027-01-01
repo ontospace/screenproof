@@ -1,3 +1,4 @@
+import { forEachAsync } from "../../lang/ts/async"
 import { FOCUS_BODY, FOCUS_BROWSER, type FocusLifecycleState, type FocusLifecycleStep } from "../../check/focus/lifecycle"
 import { FocusCommit, emptySnapshot, type Renderer, type Snapshot } from "./commit"
 import { active, isInside } from "./dom"
@@ -53,7 +54,7 @@ const reason = (error: unknown): string => {
   throw error
 }
 
-export const exploreFocus = (renderers: readonly { readonly source: Renderer; readonly label: string }[], options: ExploreOptions): FocusExploration => {
+export const exploreFocus = async (renderers: readonly { readonly source: Renderer; readonly label: string }[], options: ExploreOptions): Promise<FocusExploration> => {
   const initial: FocusLifecycleStep[] = []
   const states: FocusLifecycleState[] = []
   const steps: FocusLifecycleStep[] = []
@@ -72,11 +73,11 @@ export const exploreFocus = (renderers: readonly { readonly source: Renderer; re
     queue.push({ snapshot, id, source, variant })
     return id
   }
-  renderers.forEach(({ source, label }, variant) => {
+  await forEachAsync(renderers, async ({ source, label }, variant) => {
     const step: FocusLifecycleStep = { from: -1, event: label, action: "initial" }
     try {
       const commit = new FocusCommit(source, emptySnapshot(), fuel(options))
-      initial.push({ ...step, to: enqueue(commit.settle(true), source, variant) })
+      initial.push({ ...step, to: enqueue(await commit.settle(true), source, variant) })
     } catch (error) {
       initial.push({ ...step, reason: reason(error) })
     }
@@ -104,11 +105,11 @@ export const exploreFocus = (renderers: readonly { readonly source: Renderer; re
       const edge: FocusLifecycleStep = { from: id, event: action.event, action: action.action }
       try {
         const draft = new FocusCommit(source, snapshot, fuel(options))
-        perform(draft.runtime("event"), draft.listeners, action, source.at, () => {
-          draft.settle()
+        await perform(draft.runtime("event"), draft.listeners, action, source.at, async () => {
+          await draft.settle()
           return draft.runtime("event")
         })
-        const next = draft.settle()
+        const next = await draft.settle()
         const intermediate = draft.focusMoves.length > 1 ? draft.focusMoves.slice(0, -1).map((move) => observable(move, -1)) : undefined
         steps.push({ ...edge, to: enqueue(next, source, variant), ...(intermediate ? { intermediate } : {}) })
       } catch (error) {

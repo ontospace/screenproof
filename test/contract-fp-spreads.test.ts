@@ -1,3 +1,4 @@
+import { parseSource } from "../src/lang/ts/client"
 import { verifyNativeBatches } from "../src/verify/ts-dafny/native-batch"
 import { createOrderCompiler } from "../src/verify/ts-dafny/order-module"
 import { expect, it } from "bun:test"
@@ -6,7 +7,8 @@ import { createVcCache } from "../src/verify/cache"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const ts = (await loadTypeScript())!
-const check = (code: string) => verifyTsModuleWithBayleaf(code, { ts, filePath: "policy.ts", resolveImports: false, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
+const check = async (code: string) =>
+  verifyTsModuleWithBayleaf(code, { ts, filePath: "policy.ts", resolveImports: false, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
 
 const rejected = async (source: string, name: string) => {
   const got = await check(source)
@@ -45,9 +47,9 @@ it("checks the FP64 spread identity and every selected value directly in Bayleaf
   return {...r, x:null}
  }`
   const native = async (code: string) => {
-    const module = lowerTsModule(ts, ts.createSourceFile("select.ts", code, ts.ScriptTarget.ESNext, true))
+    const module = await lowerTsModule(ts, await parseSource("select.ts", code))
     const fp = createOrderCompiler(module, true)
-    const fn = fp.lower(module.functions.find((f) => f.name === "select")!)
+    const fn = await fp.lower(module.functions.find((f) => f.name === "select")!)
     expect(fn).toBeDefined()
     const [result] = await verifyNativeBatches(fp.compiledModule(), [fn!], { filePath: "select.ts", ts, backend: "native", timeoutMs: 20_000, cache: createVcCache() })
     return result!

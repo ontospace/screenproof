@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
 const filePath = "counters.ts"
-const check = (code: string, signal?: AbortSignal) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, timeoutMs: 12000, signal })
+const check = async (code: string, signal?: AbortSignal) => verifyTsModuleWithBayleaf(code, { filePath, resolveImports: false, timeoutMs: 12000, signal })
 
 const count = String.raw`
   //@ ensures \result <= xs.length

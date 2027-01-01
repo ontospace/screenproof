@@ -1,6 +1,7 @@
 // Route integral expressions through the cheap exactness lemma when interval
 // propagation predicts they fit a binary64 mantissa. Every such replacement
 // carries its own checked precondition. The estimates are never assumptions.
+import { mapAsync } from "../../lang/ts/async"
 import { mapOperands } from "./reference-call-ir"
 import { assignedIn } from "./utf16-integers"
 import type { IrExpr, IrFunction, IrStmt } from "./types"
@@ -91,10 +92,10 @@ const roundBinade = (n: IrExpr, [lo, hi]: Bounds): IrExpr | undefined => {
 
 const translate = (facts: Facts) => {
   const seen = new Map<IrExpr, IrExpr>()
-  const map = (expr: IrExpr): IrExpr => {
+  const map = async (expr: IrExpr): Promise<IrExpr> => {
     const prior = seen.get(expr)
     if (prior) return prior
-    const e = mapOperands(expr, map)
+    const e = await mapOperands(expr, map)
     let out = e
     if (e.kind === "call" && e.name === "SpIntegralNumber" && e.args[0]) {
       const range = interval(e.args[0], facts)
@@ -106,9 +107,9 @@ const translate = (facts: Facts) => {
   return map
 }
 
-const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
+const block = async (list: readonly IrStmt[], facts: Facts): Promise<IrStmt[]> => {
   const env = new Map(facts)
-  return list.map((s): IrStmt => {
+  return await mapAsync(list, async (s): Promise<IrStmt> => {
     const rewrite = translate(env)
     switch (s.kind) {
       case "ghost":
@@ -118,12 +119,12 @@ const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
           env.delete(s.name)
           return s
         }
-        const value = rewrite(init)
+        const value = await rewrite(init)
         env.set(s.name, interval(value, env))
         return s.kind === "ghost" ? { ...s, expr: value } : { ...s, init: value }
       }
       case "assign": {
-        const value = rewrite(s.value)
+        const value = await rewrite(s.value)
         if (!s.mutatesReference && !s.index) env.set(s.target, interval(value, env))
         else env.delete(s.target)
         return { ...s, value }
@@ -132,16 +133,16 @@ const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
         env.delete(s.target)
         return s
       case "block": {
-        const stmts = block(s.stmts, env)
+        const stmts = await block(s.stmts, env)
         for (const x of assignedIn(stmts)) env.delete(x)
         return { ...s, stmts }
       }
       case "if": {
-        const cond = rewrite(s.cond)
+        const cond = await rewrite(s.cond)
         const yes = new Map(env)
         learn(cond, yes)
-        const thenBranch = block(s.thenBranch, yes)
-        const elseBranch = s.elseBranch && block(s.elseBranch, env)
+        const thenBranch = await block(s.thenBranch, yes)
+        const elseBranch = s.elseBranch && (await block(s.elseBranch, env))
         for (const x of assignedIn([s])) env.delete(x)
         return { ...s, cond, thenBranch, ...(elseBranch ? { elseBranch } : {}) }
       }
@@ -150,19 +151,19 @@ const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
         const head = new Map(env)
         for (const invariant of s.invariants) learn(invariant, head)
         const map = translate(head)
-        const cond = map(s.cond)
-        const invariants = s.invariants.map(map)
-        const decreases = s.decreases.map(map)
+        const cond = await map(s.cond)
+        const invariants = await mapAsync(s.invariants, map)
+        const decreases = await mapAsync(s.decreases, map)
         learn(cond, head)
-        const body = block(s.body, head)
+        const body = await block(s.body, head)
         for (const x of assignedIn(body)) head.delete(x)
-        return { ...s, cond, body, invariants, decreases, ...(s.step ? { step: block(s.step, head) } : {}) }
+        return { ...s, cond, body, invariants, decreases, ...(s.step ? { step: await block(s.step, head) } : {}) }
       }
       case "assert":
       case "expr":
-        return { ...s, expr: rewrite(s.expr) }
+        return { ...s, expr: await rewrite(s.expr) }
       case "return":
-        return s.value ? { ...s, value: rewrite(s.value) } : s
+        return s.value ? { ...s, value: await rewrite(s.value) } : s
       case "break":
       case "continue":
         return s
@@ -170,11 +171,17 @@ const block = (list: readonly IrStmt[], facts: Facts): IrStmt[] => {
   })
 }
 
-export const specializeExact = (fn: IrFunction): IrFunction => {
+export const specializeExact = async (fn: IrFunction): Promise<IrFunction> => {
   const env = new Map<string, Bounds>()
   for (const requirement of fn.requires) learn(requirement, env)
   const map = translate(env)
-  return { ...fn, body: block(fn.body, env), ensures: fn.ensures.map(map), decreases: fn.decreases.map(map), ...(fn.bodyExpr ? { bodyExpr: map(fn.bodyExpr) } : {}) }
+  return {
+    ...fn,
+    body: await block(fn.body, env),
+    ensures: await mapAsync(fn.ensures, map),
+    decreases: await mapAsync(fn.decreases, map),
+    ...(fn.bodyExpr ? { bodyExpr: await map(fn.bodyExpr) } : {}),
+  }
 }
 
 // Checking a postcondition's arithmetic must use the returned value, not an

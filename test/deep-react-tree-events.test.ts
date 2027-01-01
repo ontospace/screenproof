@@ -1,10 +1,10 @@
 import { test, expect } from "bun:test"
-import { verifyReconcileHydration, verifySyncStore, verifyBailoutContracts } from "../src/verify/deep/react-tree"
+import { verifyReconcileHydration, verifySyncStore, verifyBailoutContracts, verifyCommitOrder } from "../src/verify/deep/react-tree"
 
 const flush = "react-flush-sync-reentry"
 const silent = "react-sync-store-silent-mutation"
 test("a nested event flush is idle, but a nested layout flush is reentrant", async () => {
-  const render = (body: string) =>
+  const render = async (body: string) =>
     verifyReconcileHydration([
       {
         path: "events.tsx",
@@ -24,7 +24,7 @@ test("a nested event flush is idle, but a nested layout flush is reentrant", asy
 }, 20000)
 
 test("DOM registration, disabled state, aliases, event type and dispatch guards all constrain a writer", async () => {
-  const read = (markup: string) =>
+  const read = async (markup: string) =>
     verifySyncStore([
       {
         path: "events.tsx",
@@ -56,7 +56,7 @@ test("DOM registration, disabled state, aliases, event type and dispatch guards 
 }, 30000)
 
 test("an inductive shape may contain aliased records and cycles, but a changing hidden cell defeats induction", async () => {
-  const probe = (reduce: string) =>
+  const probe = async (reduce: string) =>
     verifyBailoutContracts([
       {
         path: "graph.tsx",
@@ -76,10 +76,9 @@ test("an inductive shape may contain aliased records and cycles, but a changing 
   expect(bad.findings).toContainEqual(expect.objectContaining({ severity: "error", counterexample: expect.stringContaining("Action 5") }))
 }, 30000)
 
-import { verifyCommitOrder } from "../src/verify/deep/react-tree"
 test("attachment order covers both host refs and imperative factories", async () => {
   const code = "commit-order-layout-reads-unattached-ref"
-  const probe = (content: string) =>
+  const probe = async (content: string) =>
     verifyCommitOrder([
       {
         path: "attachment.tsx",

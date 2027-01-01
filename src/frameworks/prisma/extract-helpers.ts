@@ -1,4 +1,5 @@
 // Shared types, constants, AST helpers, and transaction-escape checks for Prisma obligation extraction.
+import { forEachChildAsync, someAsync } from "../../lang/ts/async"
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { isSerializableOptsExpr } from "../db/toctou-extract"
@@ -68,12 +69,12 @@ export interface PrismaObligation {
   readonly projectionKind?: ProjectionKind
 }
 
-export type FnNode = import("typescript").FunctionLikeDeclaration
-export type CallNode = import("typescript").CallExpression
-export type ObjNode = import("typescript").ObjectLiteralExpression
-export type PropNode = import("typescript").ObjectLiteralElementLike
-export type PatNode = import("typescript").ObjectBindingPattern
-type PropAccess = import("typescript").PropertyAccessExpression
+export type FnNode = import("../../lang/ts").FunctionLikeDeclaration
+export type CallNode = import("../../lang/ts").CallExpression
+export type ObjNode = import("../../lang/ts").ObjectLiteralExpression
+export type PropNode = import("../../lang/ts").ObjectLiteralElementLike
+export type PatNode = import("../../lang/ts").ObjectBindingPattern
+type PropAccess = import("../../lang/ts").PropertyAccessExpression
 export type ExtractCtx = {
   readonly ts: TsModule
   readonly sf: TsSourceFile
@@ -119,7 +120,7 @@ export const objPropExpr = (ts: TsModule, obj: ObjNode, key: string): TsExpressi
   return prop === undefined ? undefined : propInitExpr(ts, prop)
 }
 export const hasSpreadProp = (ts: TsModule, obj: ObjNode): boolean => obj.properties.some((p) => ts.isSpreadAssignment(p))
-export const isKeywordKind = (expr: TsExpression | undefined, kind: import("typescript").SyntaxKind): boolean => expr !== undefined && expr.kind === kind
+export const isKeywordKind = (expr: TsExpression | undefined, kind: import("../../lang/ts").SyntaxKind): boolean => expr !== undefined && expr.kind === kind
 
 export const hasIgnoreComment = (ctx: ExtractCtx, node: TsNode): boolean => {
   const { ts, sf } = ctx
@@ -131,29 +132,29 @@ export const hasIgnoreComment = (ctx: ExtractCtx, node: TsNode): boolean => {
   return false
 }
 export const eitherIgnored = (ctx: ExtractCtx, a: TsNode, b: TsNode): boolean => hasIgnoreComment(ctx, a) || hasIgnoreComment(ctx, b)
-export const findAncestor = (node: TsNode, pred: (n: TsNode) => boolean): TsNode | undefined => {
+export const findAncestor = async (node: TsNode, pred: (n: TsNode) => boolean | Promise<boolean>): Promise<TsNode | undefined> => {
   let cur: TsNode | undefined = node.parent
   while (cur !== undefined) {
-    if (pred(cur)) return cur
+    if (await pred(cur)) return cur
     cur = cur.parent
   }
   return undefined
 }
 export const hasTenantBypass = (ctx: ExtractCtx, node: TsNode): boolean => hasIgnoreComment(ctx, node)
-export const walkLocal = (ts: TsModule, root: TsNode, visit: (n: TsNode) => void): void => {
-  const step = (n: TsNode): void => {
+export const walkLocal = async (ts: TsModule, root: TsNode, visit: (n: TsNode) => Promise<unknown>): Promise<void> => {
+  const step = async (n: TsNode): Promise<void> => {
     if (n !== root && isFn(ts, n)) return
-    visit(n)
-    ts.forEachChild(n, step)
+    await visit(n)
+    await forEachChildAsync(n, step)
   }
-  step(root)
+  await step(root)
 }
 
 const asPropAccess = (ts: TsModule, expr: TsExpression, re: RegExp): PropAccess | undefined => {
   const inner = unwrapExpr(ts, expr)
   return ts.isPropertyAccessExpression(inner) && re.test(inner.name.text) ? inner : undefined
 }
-export const parsePrismaCall = (ctx: ExtractCtx, node: TsNode): PrismaCall | undefined => {
+export const parsePrismaCall = async (ctx: ExtractCtx, node: TsNode): Promise<PrismaCall | undefined> => {
   if (!ctx.ts.isCallExpression(node)) return undefined
   if (ctx.prog === undefined) {
     const expr = asPropAccess(ctx.ts, node.expression, PRISMA_MODEL_METHOD_RE)
@@ -165,13 +166,13 @@ export const parsePrismaCall = (ctx: ExtractCtx, node: TsNode): PrismaCall | und
   const prog = ctx.prog
   const member = accessOf(prog, node.expression)
   if (member === undefined || !PRISMA_MODEL_METHOD_RE.test(member.key)) return undefined
-  const follow = (raw: TsExpression, seen = new Set<TsExpression>()): TsExpression => {
+  const follow = async (raw: TsExpression, seen = new Set<TsExpression>()): Promise<TsExpression> => {
     const expr = unwrapExpr(ctx.ts, raw)
     if (!ctx.ts.isIdentifier(expr) || seen.has(expr)) return expr
-    const it = constInitializer(prog, expr)
-    return it !== undefined ? follow(it, new Set([...seen, expr])) : expr
+    const it = await constInitializer(prog, expr)
+    return it !== undefined ? await follow(it, new Set([...seen, expr])) : expr
   }
-  const delegate = accessOf(prog, follow(member.object))
+  const delegate = accessOf(prog, await follow(member.object))
   return delegate !== undefined && !delegate.key.startsWith("$")
     ? { node, receiver: delegate.object, clientText: normText(ctx, delegate.object), model: delegate.key, method: member.key }
     : undefined
@@ -230,8 +231,8 @@ export interface EnclosingTxInfo {
   readonly callerKey?: string
 }
 
-export const enclosingTxInfo = (ctx: ExtractCtx, node: TsNode): EnclosingTxInfo => {
-  const hit = findAncestor(node, (cur) => {
+export const enclosingTxInfo = async (ctx: ExtractCtx, node: TsNode): Promise<EnclosingTxInfo> => {
+  const hit = await findAncestor(node, async (cur) => {
     if (!isFn(ctx.ts, cur) || cur.parent === undefined) return false
     const tx = isTxCall(ctx, cur.parent)
     return tx !== undefined && tx.cb === cur
@@ -241,10 +242,10 @@ export const enclosingTxInfo = (ctx: ExtractCtx, node: TsNode): EnclosingTxInfo 
   if (tx === undefined) return { inTransaction: false, txIsolation: "none" }
   const param = tx.cb.parameters[0]?.name
   const expression = unwrapExpr(ctx.ts, tx.call.expression)
-  const callbackKey = ctx.prog !== undefined && param !== undefined && ctx.ts.isIdentifier(param) ? stableAccess(ctx.prog, param) : undefined
-  const callerKey = ctx.prog !== undefined && ctx.ts.isPropertyAccessExpression(expression) ? stableAccess(ctx.prog, expression.expression) : undefined
+  const callbackKey = ctx.prog !== undefined && param !== undefined && ctx.ts.isIdentifier(param) ? await stableAccess(ctx.prog, param) : undefined
+  const callerKey = ctx.prog !== undefined && ctx.ts.isPropertyAccessExpression(expression) ? await stableAccess(ctx.prog, expression.expression) : undefined
   const fields = { inTransaction: true, cbParam: tx.cbParam, callbackKey, callerKey }
-  if (tx.call.arguments.slice(1).some((a) => isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))) {
+  if (await someAsync(tx.call.arguments.slice(1), async (a) => await isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))) {
     return { ...fields, txIsolation: "Serializable" }
   }
   for (const arg of tx.call.arguments.slice(1)) {
@@ -254,13 +255,14 @@ export const enclosingTxInfo = (ctx: ExtractCtx, node: TsNode): EnclosingTxInfo 
   return { ...fields, txIsolation: "default" }
 }
 
-const isSerializableTxCbNode = (ctx: ExtractCtx, cur: TsNode): boolean => {
+const isSerializableTxCbNode = async (ctx: ExtractCtx, cur: TsNode): Promise<boolean> => {
   if (!isFn(ctx.ts, cur) || cur.parent === undefined) return false
   const tx = isTxCall(ctx, cur.parent)
   if (tx === undefined || tx.cb !== cur) return false
-  return tx.call.arguments.slice(1).some((a) => isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))
+  return await someAsync(tx.call.arguments.slice(1), async (a) => await isSerializableOptsExpr(ctx.ts, a, tx.call, ctx.prog))
 }
-export const isInTxCallback = (ctx: ExtractCtx, node: TsNode): boolean => findAncestor(node, (cur) => isSerializableTxCbNode(ctx, cur)) !== undefined
+export const isInTxCallback = async (ctx: ExtractCtx, node: TsNode): Promise<boolean> =>
+  (await findAncestor(node, async (cur) => await isSerializableTxCbNode(ctx, cur))) !== undefined
 
 const resolveObjArg = (ctx: ExtractCtx, raw: TsExpression | undefined): ObjNode | undefined => {
   if (raw === undefined) return undefined
@@ -273,21 +275,21 @@ export const extractCallSubKeys = (ctx: ExtractCtx, call: CallNode, prop: "where
   const obj = a0 !== undefined ? resolveObjArg(ctx, objPropExpr(ctx.ts, a0, prop)) : undefined
   return obj !== undefined ? obj.properties.map((p) => propKeyName(ctx.ts, p)).filter((k): k is string => k !== undefined) : []
 }
-export const checkTxClientEscape = (ctx: ExtractCtx, call: CallNode): void => {
+export const checkTxClientEscape = async (ctx: ExtractCtx, call: CallNode): Promise<void> => {
   const tx = isTxCall(ctx, call)
   const prog = ctx.prog
   if (tx === undefined || prog === undefined) return
   const name = tx.cb.parameters[0]?.name
   const member = unwrapExpr(ctx.ts, call.expression)
-  const callback = name !== undefined && ctx.ts.isIdentifier(name) ? stableAccess(prog, name) : undefined
-  const outer = ctx.ts.isPropertyAccessExpression(member) ? stableAccess(prog, member.expression) : undefined
+  const callback = name !== undefined && ctx.ts.isIdentifier(name) ? await stableAccess(prog, name) : undefined
+  const outer = ctx.ts.isPropertyAccessExpression(member) ? await stableAccess(prog, member.expression) : undefined
   if (callback === undefined || outer === undefined) return
-  const flow = lowerProjectionFlow(ctx, tx.cb, { callback, outer })
+  const flow = await lowerProjectionFlow(ctx, tx.cb, { callback, outer })
   if (flow === undefined) return
   const ops = new Map(flow.paths.flatMap((p) => p.operations).map((op) => [op.site, op]))
   const outerOps = [...ops.values()].filter((op) => op.client !== callback)
   for (const op of outerOps) {
-    const anchor = findAnchor(ctx, tx.cb, op.site) ?? call
+    const anchor = (await findAnchor(ctx, tx.cb, op.site)) ?? call
     if (hasIgnoreComment(ctx, anchor)) continue
     pushOb(
       ctx,
@@ -319,9 +321,9 @@ export const checkTxClientEscape = (ctx: ExtractCtx, call: CallNode): void => {
   }
 }
 
-const findAnchor = (ctx: ExtractCtx, scope: TsNode, at: string): TsNode | undefined => {
+const findAnchor = async (ctx: ExtractCtx, scope: TsNode, at: string): Promise<TsNode | undefined> => {
   let node: TsNode | undefined
-  walkLocal(ctx.ts, scope, (n) => {
+  await walkLocal(ctx.ts, scope, async (n) => {
     if (`${n.getSourceFile().fileName}:${n.getStart()}:${n.getEnd()}` === at) node = n
   })
   return node
@@ -340,11 +342,11 @@ export const exprMentionsIdent = (ts: TsModule, root: TsNode, ident: string): bo
 const isIdentVarDecl = (
   ts: TsModule,
   n: TsNode
-): n is import("typescript").VariableDeclaration & { readonly name: import("typescript").Identifier; readonly initializer: TsExpression } =>
+): n is import("../../lang/ts").VariableDeclaration & { readonly name: import("../../lang/ts").Identifier; readonly initializer: TsExpression } =>
   ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined
-export const findVarBinding = (ctx: ExtractCtx, node: TsNode, filter: (p: PrismaCall) => boolean): FindBinding | undefined => {
+export const findVarBinding = async (ctx: ExtractCtx, node: TsNode, filter: (p: PrismaCall) => boolean): Promise<FindBinding | undefined> => {
   if (!isIdentVarDecl(ctx.ts, node)) return undefined
-  const call = parsePrismaCall(ctx, unwrapAll(ctx.ts, node.initializer))
+  const call = await parsePrismaCall(ctx, unwrapAll(ctx.ts, node.initializer))
   return call !== undefined && filter(call) ? { varName: node.name.text, call, pos: node.getStart(ctx.sf) } : undefined
 }
 export const resolveModelCall = (ctx: ExtractCtx, call: PrismaCall): ModelCall | undefined => {

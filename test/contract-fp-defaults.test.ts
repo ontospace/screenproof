@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { createVcCache } from "../src/verify/cache"
 import { lowerTsModule, verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 const ts = (await loadTypeScript())!
-const run = (source: string, signal?: AbortSignal) =>
+const run = async (source: string, signal?: AbortSignal) =>
   verifyTsModuleWithBayleaf(source, { ts, filePath: "offset.ts", backend: "native", cache: createVcCache(), resolveImports: false, timeoutMs: 16_000, signal })
 const additive = String.raw`
  const offset=5 * 60
@@ -37,9 +38,9 @@ it("preserves signed zero, infinities and NaN when the enclosure alone is insuff
   expect(bad.status).toBe("sat")
   expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "add", replayed: true, confirmedObligation: true }))
 }, 45_000)
-it("does not treat a call, write or rest binding as an inert primitive default", () => {
+it("does not treat a call, write or rest binding as an inert primitive default", async () => {
   for (const param of ["y:number=read()", "y:number=(x=7)", "...y:number[]"]) {
-    const program = lowerTsModule(ts, ts.createSourceFile("params.ts", additive.replace("y:number=offset", param), ts.ScriptTarget.ESNext, true))
+    const program = await lowerTsModule(ts, await parseSource("params.ts", additive.replace("y:number=offset", param)))
     const root = program.functions.find((f) => f.name === "total")!
     expect(root.unresolvedCallParameters).toBe(true)
     expect(root.inertDefaultBindings).toBeUndefined()

@@ -6,9 +6,9 @@ import { hasAnyFile, makeDiag, readMatchingJson } from "./shared"
 
 const appliesToAgentic = (p: ProjectSnapshot): boolean => p.capabilities?.aiBoundary === true || hasAnyFile(p, (f) => /agent-trace\.json$/i.test(f))
 
-const runTraceCodes = (ruleId: string, ctx: RuleContext, property: Parameters<RuleContext["check"]["agentTrace"]>[1]): readonly RuleDiagnostic[] => {
+const runTraceCodes = async (ruleId: string, ctx: RuleContext, property: Parameters<RuleContext["check"]["agentTrace"]>[1]): Promise<readonly RuleDiagnostic[]> => {
   const out: RuleDiagnostic[] = []
-  for (const { path, data } of readMatchingJson<AgentTraceInput>(ctx, /agent-trace\.json$/i, out)) {
+  for (const { path, data } of await readMatchingJson<AgentTraceInput>(ctx, /agent-trace\.json$/i, out)) {
     if (property === "dual-lattice-ifc" && !data.flows.length) continue
     if (property === "monotonic-privilege" && !data.events.some((e) => e.kind === "privilege-change")) continue
     if (property === "hitl-toctou" && !data.events.some((e) => e.kind === "action-exec" && e.privileged)) continue
@@ -40,7 +40,7 @@ const dualLatticeIfcRule = defineRule({
   trustBoundary: "agent trace artifacts, flows, and declared endorsement/declassification policies",
   needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "dual-lattice-ifc"),
+  run: async (ctx) => await runTraceCodes(ctx.ruleId, ctx, "dual-lattice-ifc"),
 })
 
 const hitlToctouRule = defineRule({
@@ -53,7 +53,7 @@ const hitlToctouRule = defineRule({
   trustBoundary: "agent trace HITL approval and privileged action execution events",
   needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "hitl-toctou"),
+  run: async (ctx) => await runTraceCodes(ctx.ruleId, ctx, "hitl-toctou"),
 })
 
 const monotonicPrivilegeRule = defineRule({
@@ -66,7 +66,7 @@ const monotonicPrivilegeRule = defineRule({
   trustBoundary: "agent trace privilege change events",
   needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "monotonic-privilege"),
+  run: async (ctx) => await runTraceCodes(ctx.ruleId, ctx, "monotonic-privilege"),
 })
 
 const citationGroundingRule = defineRule({
@@ -79,7 +79,7 @@ const citationGroundingRule = defineRule({
   trustBoundary: "exact source ID and substring quote checks over agent trace documents",
   needs: ["model-checker"],
   appliesTo: appliesToAgentic,
-  run: (ctx) => runTraceCodes(ctx.ruleId, ctx, "citation-grounding"),
+  run: async (ctx) => await runTraceCodes(ctx.ruleId, ctx, "citation-grounding"),
 })
 
 /** Opt-in agentic AI UI safety policy plugin pack (`presets.agentic`). */

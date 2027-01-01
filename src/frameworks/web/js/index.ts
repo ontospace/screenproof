@@ -78,8 +78,8 @@ const orderedEvidence = (rows: readonly Result[]): Result[] =>
 export const runJs = async (ctx: SourceBatch): Promise<void> => {
   const enabled = new Set(jsRules.filter((entry) => ctx.opts.enabledRuleIds.has(entry.id)).map((entry) => entry.id as Rule))
   if (enabled.size === 0) return
-  const model = new Model(ctx, enabled)
-  exploreSources(model)
+  const model = await Model.create(ctx, enabled)
+  await exploreSources(model)
   const bySubject = new Map<string, Result[]>()
   for (const row of model.rows) {
     const key = subjectKey(row)

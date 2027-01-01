@@ -7,7 +7,7 @@ import { missingSystemEvidence } from "./evidence"
 import { collectCssAtoms, extractJsxTrees, lowerStyleTree, parentsOf, type DomNode } from "./symbolic-css-dom"
 import { lengthToSmt, parseSmtReal, readSymbolicRules } from "./symbolic-css-rules"
 
-type TsSourceFile = import("typescript").SourceFile
+type TsSourceFile = import("../../../lang/ts").SourceFile
 
 export interface SymbolicCssInput {
   readonly source: string
@@ -177,7 +177,7 @@ export const verifySymbolicCss = async (input: SymbolicCssInput): Promise<Symbol
     for (const code of CODES) problem(code, 1, "TypeScript source parser is unavailable.")
     return result()
   }
-  const sf = input.sourceFile ?? getCachedAst(ts, input.astCache, fileName, input.source)
+  const sf = input.sourceFile ?? (await getCachedAst(ts, input.astCache, fileName, input.source))
   const trees = extractJsxTrees(ts, sf)
   if (trees.length === 0) return result()
   if (input.signal?.aborted) {

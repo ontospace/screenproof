@@ -55,7 +55,8 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
   },
 ]
 
-const hasHttpCue = (ctx: FrameworkVerifyContext): boolean => ctx.codeFiles.some((f) => hasHttpImportCue(f.code)) && ctx.codeFiles.some((f) => isHttpCandidate(f, ctx.onlyFiles))
+const hasHttpCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
+  ctx.codeFiles.some((f) => hasHttpImportCue(f.code)) && ctx.codeFiles.some((f) => isHttpCandidate(f, ctx.onlyFiles))
 
 const makeGuardOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./guards").HttpGuardOptions => ({
   cache,
@@ -66,7 +67,7 @@ const makeGuardOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/
 })
 
 const extractFileObligations = async (
-  ts: typeof import("typescript"),
+  ts: typeof import("../../lang/ts"),
   f: FrameworkSourceFile,
   ctx: FrameworkVerifyContext,
   cache: import("../../verify/cache").VcCache,
@@ -77,9 +78,9 @@ const extractFileObligations = async (
     import("./extract"),
     import("./guards"),
   ])
-  const sf = f.sourceFile ?? getCachedAst(ts, ctx.astCache, f.path, f.code)
+  const sf = f.sourceFile ?? (await getCachedAst(ts, ctx.astCache, f.path, f.code))
   const authFunctions = readAuthFunctions(ctx)
-  const astObs = extractHttpAstObligations(ts, sf, f.path, { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles })
+  const astObs = await extractHttpAstObligations(ts, sf, f.path, { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles })
   const guardObs = hasHttpImportCue(f.code) ? await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache)) : []
   return [...astObs, ...guardObs].filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
 }
@@ -91,11 +92,11 @@ const verifyHttp = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyO
     import("./compose"),
   ])
   const ts = await loadTypeScript()
-  if (ts === undefined || !hasHttpCue(ctx)) return emptyVerifyOutput()
+  if (ts === undefined || !(await hasHttpCue(ctx))) return emptyVerifyOutput()
   const cache = ctx.cache ?? createVcCache()
   const projectFiles = ctx.codeFiles.map((f) => ({ path: f.path, code: f.code }))
   const targets = ctx.codeFiles.filter((f) => isHttpCandidate(f, ctx.onlyFiles))
-  const perFile = await Promise.all(targets.map((f) => extractFileObligations(ts, f, ctx, cache, projectFiles)))
+  const perFile = await Promise.all(targets.map(async (f) => extractFileObligations(ts, f, ctx, cache, projectFiles)))
   const obligations = perFile.flat()
   if (obligations.length === 0) return emptyVerifyOutput()
   const batch = await verifyHttpObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, cache))

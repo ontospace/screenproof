@@ -1,5 +1,6 @@
+import { flatMapAsync, forEachChildAsync } from "../../lang/ts/async"
 import { URL } from "node:url"
-import type TS from "typescript"
+import type * as TS from "../../lang/ts"
 import { type RouteCondition } from "../../check/routing/condition"
 import type { ExtractedRouteMeta } from "../../extract/routes"
 import { expoAppPath, expoPlatformSuffix } from "../../extract/routes-expo"
@@ -72,7 +73,7 @@ const concreteHref = (state: FlowState, href: Datum | undefined, origin: string 
   return invalid ? undefined : absoluteHref(substituted, origin, relativeToDirectory)
 }
 
-const observeJsx = (runtime: FlowRuntime, state: FlowState, node: Datum, origin: string | undefined, depth = 0): readonly FlowState[] => {
+const observeJsx = async (runtime: FlowRuntime, state: FlowState, node: Datum, origin: string | undefined, depth = 0): Promise<readonly FlowState[]> => {
   if (node.kind !== "jsx" || depth > 12) return [state]
   const isLink = node.tag.kind === "api" && node.tag.module === "expo-router" && ["Link", "Redirect"].includes(node.tag.names[0] ?? "")
   if (isLink) {
@@ -83,9 +84,9 @@ const observeJsx = (runtime: FlowRuntime, state: FlowState, node: Datum, origin:
   for (const [prop, handler] of node.props) {
     if (!prop.startsWith("on") || handler.kind !== "function") continue
     const fresh = { ...state, events: [], issues: [...state.issues], locals: new Map(state.locals), globalObjects: new Set(state.globalObjects), heap: new Map(state.heap) }
-    for (const outcome of runtime.invoke(fresh, handler, rootArgs(runtime, handler.node))) callbackResults.push(outcome.state)
+    for (const outcome of await runtime.invoke(fresh, handler, rootArgs(runtime, handler.node))) callbackResults.push(outcome.state)
   }
-  return [state, ...callbackResults, ...node.children.flatMap((child) => observeJsx(runtime, state, child, origin, depth + 1))]
+  return [state, ...callbackResults, ...(await flatMapAsync(node.children, async (child) => await observeJsx(runtime, state, child, origin, depth + 1)))]
 }
 
 const allowedHook = (callee: Datum, args: readonly Datum[]): boolean =>
@@ -96,7 +97,7 @@ const allowedHook = (callee: Datum, args: readonly Datum[]): boolean =>
 
 const createRuntime = (program: DataflowProgram, origin: string | undefined): FlowRuntime => {
   const runtime = createFlowRuntime(program, {
-    call(api, args, state, node) {
+    async call(api, args, state, node) {
       const action = api.module === "expo-router" && api.names[0] === "router" ? navMethods.get(api.names[1] ?? "") : undefined
       if (action !== undefined) {
         const route = action === "pop" || action === "reset" ? undefined : concreteHref(state, args[0], origin, args[1])
@@ -136,7 +137,7 @@ const createRuntime = (program: DataflowProgram, origin: string | undefined): Fl
         const callback = args[0]
         if (callback?.kind !== "function") return undefined
         if (api.names[0] === "useCallback") return one(state, callback)
-        return runtime.invoke(state, callback, []).map((outcome) => (api.names[0] === "useMemo" ? outcome : { state: outcome.state, value: empty }))
+        return (await runtime.invoke(state, callback, [])).map((outcome) => (api.names[0] === "useMemo" ? outcome : { state: outcome.state, value: empty }))
       }
       return undefined
     },
@@ -147,36 +148,36 @@ const createRuntime = (program: DataflowProgram, origin: string | undefined): Fl
 
 const expoModules = new Set(["expo-router", "@react-navigation/native", "@react-navigation/native-stack", "@react-navigation/bottom-tabs"])
 
-const includesExpoApi = (program: DataflowProgram, file: TS.SourceFile): boolean => {
+const includesExpoApi = async (program: DataflowProgram, file: TS.SourceFile): Promise<boolean> => {
   const collected = sourceImports(program.ts, file)
   if ([...collected].some((name) => expoModules.has(name))) return true
   // Check actual import bindings, including barrel re-exports.
   let relevant = false
-  const visit = (node: TS.Node): void => {
+  const visit = async (node: TS.Node): Promise<void> => {
     if (relevant) return
     if (program.ts.isIdentifier(node) && (program.ts.isImportSpecifier(node.parent) || program.ts.isImportClause(node.parent))) {
-      const api = importBinding(program, node)
+      const api = await importBinding(program, node)
       if (api !== undefined && expoModules.has(api.module)) {
         relevant = true
         return
       }
       const { checker, ts } = program
-      const sym = checker.getSymbolAtLocation(node)
-      const def = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? checker.getAliasedSymbol(sym).declarations?.[0] : undefined
+      const sym = await checker.getSymbolAtLocation(node)
+      const def = sym !== undefined && (sym.flags & ts.SymbolFlags.Alias) !== 0 ? (await checker.getAliasedSymbol(sym)).declarations?.[0] : undefined
       if (def !== undefined) {
         const src = def.getSourceFile()
         relevant = [...sourceImports(ts, src)].some((name) => expoModules.has(name))
       }
     }
-    program.ts.forEachChild(node, visit)
+    await forEachChildAsync(node, visit)
   }
-  visit(file)
+  await visit(file)
   return relevant
 }
 
-export const extractSourceNavigation = (program: DataflowProgram, path: string, routes: readonly ExtractedRouteMeta[]): ExpoSourceNavigation => {
+export const extractSourceNavigation = async (program: DataflowProgram, path: string, routes: readonly ExtractedRouteMeta[]): Promise<ExpoSourceNavigation> => {
   const sf = program.getSourceFile(path)
-  if (sf === undefined || !includesExpoApi(program, sf)) return { actions: [], issues: [] }
+  if (sf === undefined || !(await includesExpoApi(program, sf))) return { actions: [], issues: [] }
   const { ts } = program
   const sourcePath = expoAppPath(path)
   const platform = sourcePath === undefined ? undefined : expoPlatformSuffix(sourcePath.stem)
@@ -193,12 +194,12 @@ export const extractSourceNavigation = (program: DataflowProgram, path: string, 
   const registered = tabLayouts.size === 1 ? tabLayouts.values().next().value : undefined
   const runtime = createRuntime(program, origin)
   const direct = new Set(topLevelFunctions(program, sf))
-  const defaultExport = resolveFunction(program, declarationValue(program, exported(program, sf, "default")))
+  const defaultExport = await resolveFunction(program, declarationValue(program, await exported(program, sf, "default")))
   if (defaultExport !== undefined) direct.add(defaultExport)
   const runs: FlowState[] = []
   // Array shape or registration alone is not a proof. Execute module statements and
   // exported entries, with event callbacks evaluated under their render path.
-  for (const module of executeStatements(
+  for (const module of await executeStatements(
     runtime,
     freshState(),
     sf.statements.filter((s) => !ts.isExportAssignment(s))
@@ -217,7 +218,7 @@ export const extractSourceNavigation = (program: DataflowProgram, path: string, 
         globalObjects: new Set(module.state.globalObjects),
         heap: new Map([...module.state.heap].map(([id, obj]) => [id, { ...obj, fields: new Map(obj.fields) }])),
       }
-      for (const out of runtime.invoke(state, fn, rootArgs(runtime, fn))) runs.push(...observeJsx(runtime, out.state, out.value, origin))
+      for (const out of await runtime.invoke(state, fn, rootArgs(runtime, fn))) runs.push(...(await observeJsx(runtime, out.state, out.value, origin)))
     }
   }
   const actions = new Map<string, ExpoActionPath>()

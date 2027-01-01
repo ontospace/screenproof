@@ -40,7 +40,7 @@ export interface PluginRunOptions extends VerifyProvidersOptions {
 
 /** Run only the supplied plugins, using the same rules and providers as the CLI.
  * A record is an in-memory project. No fixture code or config file is imported. */
-export const runPlugin = (
+export const runPlugin = async (
   plugin: ScreenproofPlugin | readonly ScreenproofPlugin[],
   input: ProjectSnapshot | Readonly<Record<string, string>>,
   options: PluginRunOptions = {}

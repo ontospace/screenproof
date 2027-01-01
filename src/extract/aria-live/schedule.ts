@@ -77,13 +77,13 @@ const issues = (s: RunState) => {
   return undefined
 }
 
-export const schedules = (origin: RootEnvironment, tree: TreePath, policy: AriaLivePolicy, budget: Budget) => {
+export const schedules = async (origin: RootEnvironment, tree: TreePath, policy: AriaLivePolicy, budget: Budget) => {
   const samples: Sample[] = [],
     gaps = new Set<string>(),
     sites = new Set<string>()
   const frame = observe(tree, empty(), 0)
   const pending: Schedule[] = []
-  for (const start of runEffects(tree, new Map())) {
+  for (const start of await runEffects(tree, new Map())) {
     if (start.kind !== "done") {
       gaps.add("A mounted effect did not settle.")
       continue
@@ -123,7 +123,7 @@ export const schedules = (origin: RootEnvironment, tree: TreePath, policy: AriaL
       continue
     }
     if (state.updates.length) {
-      for (const outcome of tick(origin, s.view)) {
+      for (const outcome of await tick(origin, s.view)) {
         if (outcome.kind !== "done" || !outcome.value.next) {
           gaps.add("A state update did not commit.")
           continue
@@ -149,7 +149,7 @@ export const schedules = (origin: RootEnvironment, tree: TreePath, policy: AriaL
         for (const h of s.view.tree.hosts)
           for (const [name, cb] of h.node.props) {
             if (!registeredEvent(h.node, name) || !isCallable(cb)) continue
-            for (const action of withHostEvent(h, name, cb, state)) {
+            for (const action of await withHostEvent(h, name, cb, state)) {
               if (action.kind !== "done") {
                 gaps.add("An event callback did not finish.")
                 continue
@@ -165,7 +165,7 @@ export const schedules = (origin: RootEnvironment, tree: TreePath, policy: AriaL
       continue
     }
     deadlines.delete(selected)
-    for (const outcome of withTask(fork(state), selected, "callback")) {
+    for (const outcome of await withTask(fork(state), selected, "callback")) {
       if (outcome.kind !== "done") {
         gaps.add("A callback did not return normally.")
         continue

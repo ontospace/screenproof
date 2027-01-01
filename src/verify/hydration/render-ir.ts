@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node, Type } from "typescript"
+import type { FunctionLikeDeclaration, Node, Type } from "../../lang/ts"
 import type { DataflowProgram } from "../ts-dataflow"
 import { asConstant, not, type Origin, type Term, type Terms } from "./terms"
 
@@ -149,15 +149,15 @@ export const addGuard = (state: RenderState, condition: Term): RenderState | und
   return known === true ? state : { ...state, guards: [...state.guards, condition] }
 }
 
-export const select = <T>(
+export const select = async <T>(
   state: RenderState,
   condition: Term,
-  yes: (state: RenderState) => readonly Branch<T>[],
-  no: (state: RenderState) => readonly Branch<T>[]
-): Branch<T>[] => {
+  yes: (state: RenderState) => readonly Branch<T>[] | Promise<readonly Branch<T>[]>,
+  no: (state: RenderState) => readonly Branch<T>[] | Promise<readonly Branch<T>[]>
+): Promise<Branch<T>[]> => {
   const positive = addGuard(state, condition)
   const negative = addGuard(state, not(condition))
-  return [...(positive ? yes(positive) : []), ...(negative ? no(negative) : [])]
+  return [...(positive ? await yes(positive) : []), ...(negative ? await no(negative) : [])]
 }
 
 export const writeMember = (state: RenderState, ref: string, name: string, value: Value): RenderState => ({

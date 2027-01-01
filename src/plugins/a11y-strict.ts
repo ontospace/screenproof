@@ -56,9 +56,9 @@ const focusNotObscuredRule = defineRule({
   analysis: cssSourceAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToCssGeometry(p) || hasAnyFile(p, (f) => /focus-obscured\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<FocusNotObscuredSpec>(ctx, /focus-obscured\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<FocusNotObscuredSpec>(ctx, /focus-obscured\.json$/i, out)) {
       const { result: res, receipt } = ctx.check.focusObscured(data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
@@ -88,10 +88,10 @@ const contrastRule = defineRule<{ readonly mode?: "wcag21" | "apca"; readonly mi
   analysis: cssSourceAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToCss(p) || hasAnyFile(p, (f) => /contrast\.json$/i.test(f)),
-  run: (ctx, options) => {
+  run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
     const includeApca = options.mode === "apca"
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly pairs?: readonly { readonly id: string; readonly foreground: ColorInput; readonly background: ColorInput; readonly isLargeText?: boolean }[]
       readonly cvdPairs?: readonly CvdStatePair[]
     }>(ctx, /contrast\.json$/i, out)) {
@@ -129,9 +129,9 @@ const readingFlowRule = defineRule<{ readonly readingFlowSupported?: boolean }>(
   explicitModels: true,
   optionsSchema: { type: "object", properties: { readingFlowSupported: { type: "boolean" } }, additionalProperties: false },
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /reading-flow\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx, /reading-flow\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly items: readonly VisualOrderItem[] }>(ctx, /reading-flow\.json$/i, out)) {
       if (!Array.isArray(data.items)) continue
       const { result: res, receipt } = ctx.check.focusOrder(data.items)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: path + ":" + d.location, receipt })
@@ -165,9 +165,9 @@ const ariaLiveAntiStormRule = defineRule<AriaLivePolicy>({
   },
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /aria-live\.json$/i.test(f) || isTsxFile(f)),
-  run: (ctx, options) => {
+  run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly events?: readonly AriaLiveEvent[]
       readonly automaton?: AriaLiveAutomaton
       readonly regionId?: string
@@ -211,9 +211,9 @@ const motionFlashRule = defineRule({
   analysis: cssSourceAnalysis,
   explicitModels: true,
   appliesTo: (p) => hasAnyFile(p, (f) => /motion\.json$/i.test(f) || isCssFile(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<MotionAnimationSpec>(ctx, /motion\.json$/i, out)) {
       const { result: res, receipt } = ctx.check.motion(data)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })
     }
@@ -233,9 +233,9 @@ const rtlBidiRule = defineRule({
   analysis: visualOrderAnalysis,
   explicitModels: true,
   appliesTo: (p) => appliesToVisualOrder(p) || hasAnyFile(p, (f) => /rtl\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx, /rtl\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<{ readonly pairs: readonly RtlMirrorPair[]; readonly viewportWidth?: number }>(ctx, /rtl\.json$/i, out)) {
       if (!Array.isArray(data.pairs)) continue
       const { result: res, receipt } = ctx.check.rtlMirror(data.pairs, data.viewportWidth ?? 1024)
       for (const d of res.diagnostics) out.push({ ...d, ruleId: ctx.ruleId, location: `${path}:${d.location}`, receipt })

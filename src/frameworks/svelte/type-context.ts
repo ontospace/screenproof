@@ -1,8 +1,10 @@
+import { parseJsonc, parseSource } from "../../lang/ts"
+import { isTypeOnlyImport } from "../../lang/ts/compat"
 import { resolveLocalTsImport, type TsModule, type TsSourceFile } from "../../verify/ast-utils"
 import { createDataflowProgram, type DataflowFile, type DataflowProgram } from "../../verify/ts-dataflow"
 import type { FrameworkVerifyContext } from "../types"
 
-export type SvelteTypeContext = (source: TsSourceFile) => DataflowProgram | undefined
+export type SvelteTypeContext = (source: TsSourceFile) => Promise<DataflowProgram | undefined>
 
 interface Manifest {
   name?: string
@@ -16,17 +18,17 @@ interface Manifest {
 // Build a type graph from the supplied project snapshot only. A workspace
 // package may declare its emitted .d.ts entry before the build exists. In
 // that case invert its explicit TypeScript rootDir/outDir mapping.
-export const svelteTypeContext = (ts: TsModule, ctx: FrameworkVerifyContext): SvelteTypeContext => {
+export const svelteTypeContext = async (ts: TsModule, ctx: FrameworkVerifyContext): Promise<SvelteTypeContext> => {
   const project = ctx.project
-  if (!project) return () => undefined
+  if (!project) return async () => undefined
   const files = new Set(project.files)
   const metadata = new Map<string, Manifest>()
   for (const file of files) {
     if (file !== "package.json" && !file.endsWith("/package.json")) continue
     const content = project.readFile(file)
     if (content === undefined) continue
-    const parsed = ts.parseConfigFileTextToJson(file, content)
-    if (!parsed.error && parsed.config && typeof parsed.config === "object") metadata.set(file.slice(0, -"package.json".length), parsed.config)
+    const parsed = await parseJsonc(file, content)
+    if (parsed.error === undefined && parsed.config && typeof parsed.config === "object") metadata.set(file.slice(0, -"package.json".length), parsed.config as Manifest)
   }
   const packages = new Map<string, string | undefined>()
   for (const [dir, entry] of metadata) {
@@ -45,7 +47,7 @@ export const svelteTypeContext = (ts: TsModule, ctx: FrameworkVerifyContext): Sv
     }
     const config = dir + "tsconfig.json"
     if (!files.has(config) || !declaration.endsWith(".d.ts")) continue
-    const options = ts.parseConfigFileTextToJson(config, project.readFile(config) ?? "").config as Manifest | undefined
+    const options = (await parseJsonc(config, project.readFile(config) ?? "")).config as Manifest | undefined
     const o = options?.compilerOptions
     if (!o?.declaration || typeof o.rootDir !== "string" || typeof o.outDir !== "string") continue
     const out = o.outDir.replace(/^\.\//, "").replace(/\/$/, "") + "/"
@@ -62,9 +64,9 @@ export const svelteTypeContext = (ts: TsModule, ctx: FrameworkVerifyContext): Sv
     if (typeof version === "string" && version.startsWith("workspace:")) return packages.get(name)
     return
   }
-  return (source) => {
+  return async (source) => {
     const inputs = new Map<string, DataflowFile>()
-    const include = (path: string, code: string, modules: readonly string[]) => {
+    const include = async (path: string, code: string, modules: readonly string[]) => {
       const imports = new Map<string, string>()
       inputs.set(path, { path, code, imports })
       for (const name of modules) {
@@ -73,10 +75,10 @@ export const svelteTypeContext = (ts: TsModule, ctx: FrameworkVerifyContext): Sv
         if (!inputs.has(target)) {
           const text = project.readFile(target)
           if (text === undefined) continue
-          include(
+          await include(
             target,
             text,
-            ts.preProcessFile(text, true, true).importedFiles.map((f) => f.fileName)
+            (await parseSource(target, text)).imports.filter(ts.isStringLiteralLike).map((name) => name.text)
           )
         }
         imports.set(name, target)
@@ -86,9 +88,9 @@ export const svelteTypeContext = (ts: TsModule, ctx: FrameworkVerifyContext): Sv
       if (!ts.isImportDeclaration(s) || !ts.isStringLiteral(s.moduleSpecifier)) return []
       const clause = s.importClause
       const names = clause?.namedBindings
-      return clause?.isTypeOnly || (names && ts.isNamedImports(names) && names.elements.some((e) => e.isTypeOnly)) ? [s.moduleSpecifier.text] : []
+      return isTypeOnlyImport(clause) || (names && ts.isNamedImports(names) && names.elements.some((e) => e.isTypeOnly)) ? [s.moduleSpecifier.text] : []
     })
-    include(source.fileName, source.text, modules)
-    return inputs.size > 1 ? createDataflowProgram(ts, [...inputs.values()]) : undefined
+    await include(source.fileName, source.text, modules)
+    return inputs.size > 1 ? await createDataflowProgram(ts, [...inputs.values()]) : undefined
   }
 }

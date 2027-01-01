@@ -1,3 +1,4 @@
+import { everyAsync } from "../../../lang/ts/async"
 import { performance } from "node:perf_hooks"
 import type { SourceBatch } from "../../../standard/define"
 import type { RuleCatalogEntry } from "../../../standard/metadata"
@@ -81,7 +82,7 @@ export const runLoop = async (ctx: SourceBatch): Promise<void> => {
   const { opts } = ctx
   const enabled = new Set(loopRules.filter(({ id }) => opts.enabledRuleIds.has(id)).map(({ id }) => id as LoopRule))
   if (enabled.size === 0) return
-  const project = lowerProject(ctx)
+  const project = await lowerProject(ctx)
   const sourceDigest = computeDigest(JSON.stringify(project.digestInput))
   const issues = new Map<string, Issue>()
   const reported = new Set<string>()
@@ -113,7 +114,7 @@ export const runLoop = async (ctx: SourceBatch): Promise<void> => {
       continue
     }
     const perSceneDeadline = opts.timeoutMs === undefined ? undefined : performance.now() + opts.timeoutMs
-    const result = explore(ctx, project, scene, active, perSceneDeadline)
+    const result = await explore(ctx, project, scene, active, perSceneDeadline)
     for (const { site, reason } of result.issues) for (const id of active) note(site, id, reason)
     if (active.has(DRIFT)) for (const run of result.runs) for (const gap of run.host.vm.clockGaps) note(gap.site, DRIFT, gap.reason)
     const rows = obligations(result.runs, active)
@@ -155,9 +156,9 @@ export const runLoop = async (ctx: SourceBatch): Promise<void> => {
       continue
     }
     if (row.violationExpected) {
-      const checked = row.runs.every((run) => {
+      const checked = await everyAsync(row.runs, async (run) => {
         const deadline = opts.timeoutMs === undefined ? undefined : performance.now() + opts.timeoutMs
-        const replay = replayBrowser(ctx, project, scene, active, run.selection, deadline)
+        const replay = await replayBrowser(ctx, project, scene, active, run.selection, deadline)
         return replay.clocks !== undefined && digestRun(replay) === digestRun(run)
       })
       if (!checked) {

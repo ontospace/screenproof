@@ -77,8 +77,8 @@ export const checkIdentity = async (origin: RootEnvironment, fiber: Fiber, subje
     right = change("after")
   const second = new Map([[subject.id, right]])
   const distinct = calc("!", calc("same", left, right))
-  const histories = replayTree(origin, new Map([[subject.id, left]]))
-  const fresh = replayTree(origin, second)
+  const histories = await replayTree(origin, new Map([[subject.id, left]]))
+  const fresh = await replayTree(origin, second)
   for (const old of histories) {
     if (opts.signal?.aborted) {
       incomplete("The component update was cancelled.")
@@ -92,7 +92,7 @@ export const checkIdentity = async (origin: RootEnvironment, fiber: Fiber, subje
     if (!previous) continue
     const before = display(previous)
     if (!before.some((v) => atomLeaves(v).some((a) => a.id === left.id))) continue
-    for (const next of replayTree(origin, second, old.value)) {
+    for (const next of await replayTree(origin, second, old.value)) {
       if (next.kind !== "done" || !cleanReplay(origin, next.value)) {
         incomplete("The component update has unresolved operations.")
         continue

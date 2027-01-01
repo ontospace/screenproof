@@ -1,4 +1,5 @@
-import type { Expression, Node, ParameterDeclaration, SourceFile } from "typescript"
+import { flatMapAsync } from "../../lang/ts/async"
+import type { Expression, Node, ParameterDeclaration, SourceFile } from "../../lang/ts"
 import { encode, Terms } from "../hydration/terms"
 import type { DataflowProgram } from "../ts-dataflow"
 import { bindingSlot, moduleFrame, readDeclaration, readExport, readName } from "./bindings"
@@ -92,7 +93,7 @@ export class SourceExecution implements Execution {
     return initialState(this.model, file)
   }
 
-  evaluate(state: State, node: Expression): Path[] {
+  async evaluate(state: State, node: Expression): Promise<Path[]> {
     if (this.model.signal?.aborted || ++this.model.steps > this.model.maxSteps) {
       const reason = this.model.signal?.aborted ? "Source execution was cancelled." : `Execution exceeded the ${this.model.maxSteps}-step bound.`
       if (!this.capped) modelGap(this.model, node, reason, state)
@@ -102,11 +103,11 @@ export class SourceExecution implements Execution {
     const { ts } = this.model.program
     const parent = node.parent
     const continues = parent !== undefined && ts.isOptionalChain(parent) && parent.expression === node
-    const paths = evaluateExpression(this, state, node)
+    const paths = await evaluateExpression(this, state, node)
     return bounded(this.model, node, continues ? paths : paths.map((next) => (next.value.kind === "optional-short" ? path(next.state, UNDEFINED) : next)))
   }
 
-  load(state: State, file: SourceFile): Path[] {
+  async load(state: State, file: SourceFile): Promise<Path[]> {
     if (state.modules.has(file.fileName)) return done(state, UNDEFINED)
     const original = state.frame
     const frame = moduleFrame(this.model, file)
@@ -116,23 +117,19 @@ export class SourceExecution implements Execution {
     for (const imported of importsOf(ts, file)) {
       const target = localSource(this.model, file, imported.specifier)
       if (target)
-        paths = bounded(
-          this.model,
-          imported.at,
-          paths.flatMap((entry) => (entry.value.kind === "throw" ? [entry] : this.load(entry.state, target)))
-        )
+        paths = bounded(this.model, imported.at, await flatMapAsync(paths, async (entry) => (entry.value.kind === "throw" ? [entry] : await this.load(entry.state, target))))
     }
     for (const node of file.statements) {
       paths = bounded(
         this.model,
         node,
-        paths.flatMap((entry) => {
+        await flatMapAsync(paths, async (entry) => {
           if (entry.value.kind === "throw") return [entry]
           if (ts.isExportAssignment(node))
-            return this.evaluate(entry.state, node.expression).map((value) =>
+            return (await this.evaluate(entry.state, node.expression)).map((value) =>
               value.value.kind === "throw" ? value : path(slot(value.state, `export:${file.fileName}:${node.pos}`, value.value), UNDEFINED)
             )
-          return statement(this, entry.state, node).map((result) => {
+          return (await statement(this, entry.state, node)).map((result) => {
             const status = result.value
             if (status.kind === "next") return path(result.state, UNDEFINED)
             if (status.kind === "throw") return path(result.state, status.value.kind === "throw" ? status.value : thrown("A module initializer throws."))
@@ -161,16 +158,16 @@ export class SourceExecution implements Execution {
     return [...done(uncertainty, opaque(reason)), ...done(uncertainty, thrown(`Unmodeled call can throw: ${reason}`))]
   }
 
-  private parameter(state: State, parameter: ParameterDeclaration, value: Value): Path[] {
-    const start = value.kind === "undefined" && parameter.initializer ? this.evaluate(state, parameter.initializer) : done(state, value)
-    return start.flatMap((entry) => bindPattern(this, entry.state, parameter.name, entry.value))
+  private async parameter(state: State, parameter: ParameterDeclaration, value: Value): Promise<Path[]> {
+    const start = value.kind === "undefined" && parameter.initializer ? await this.evaluate(state, parameter.initializer) : done(state, value)
+    return await flatMapAsync(start, async (entry) => await bindPattern(this, entry.state, parameter.name, entry.value))
   }
 
-  invoke(state: State, callee: Value, args: readonly Value[], at: Node, receiver?: Value): Path[] {
+  async invoke(state: State, callee: Value, args: readonly Value[], at: Node, receiver?: Value): Promise<Path[]> {
     const failed = args.find((value) => value.kind === "throw")
     if (failed) return done(state, failed)
     if (callee.kind === "throw") return done(state, callee)
-    if (callee.kind === "builtin") return invokeBuiltin(this, state, callee, args, at) ?? this.unmodeledCall(state, callee, args, at, receiver)
+    if (callee.kind === "builtin") return (await invokeBuiltin(this, state, callee, args, at)) ?? this.unmodeledCall(state, callee, args, at, receiver)
     if (callee.kind === "opaque" || callee.kind === "input-record") return this.unmodeledCall(state, callee, args, at, receiver)
     if (callee.kind !== "function") return done(state, thrown("Call target is not a function."))
     const { fn } = callee
@@ -184,7 +181,7 @@ export class SourceExecution implements Execution {
     let start = { ...state, frame, nextId: state.nextId + 1 }
     if (receiver && !ts.isArrowFunction(fn)) start = { ...start, slots: new Map(start.slots).set(`this:${frame.id}`, receiver) }
     if (ts.isFunctionExpression(fn) && fn.name) {
-      const key = bindingSlot(this.model, start, fn.name)
+      const key = await bindingSlot(this.model, start, fn.name)
       if (key) start = { ...start, slots: new Map(start.slots).set(key, callee) }
     }
     let bound = done(start, UNDEFINED)
@@ -192,13 +189,13 @@ export class SourceExecution implements Execution {
       bound = bounded(
         this.model,
         parameter,
-        bound.flatMap((prior) => {
+        await flatMapAsync(bound, async (prior) => {
           if (prior.value.kind === "throw") return [prior]
           if (parameter.dotDotDotToken) {
             const rest = recordFromArray(prior.state, args.slice(i), parameter)
-            return bindPattern(this, rest.state, parameter.name, rest.value)
+            return await bindPattern(this, rest.state, parameter.name, rest.value)
           }
-          return this.parameter(prior.state, parameter, args[i] ?? UNDEFINED)
+          return await this.parameter(prior.state, parameter, args[i] ?? UNDEFINED)
         })
       )
     }
@@ -206,10 +203,10 @@ export class SourceExecution implements Execution {
     const outputs = bounded(
       this.model,
       at,
-      bound.flatMap((parameters) => {
+      await flatMapAsync(bound, async (parameters) => {
         if (parameters.value.kind === "throw") return [parameters]
-        if (!ts.isBlock(body)) return this.evaluate(parameters.state, body)
-        return statements(this, parameters.state, body.statements).map((end) => this.completeFunction(end))
+        if (!ts.isBlock(body)) return await this.evaluate(parameters.state, body)
+        return (await statements(this, parameters.state, body.statements)).map((end) => this.completeFunction(end))
       })
     )
     if (ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async) {
@@ -227,21 +224,21 @@ export class SourceExecution implements Execution {
     return path(state, UNDEFINED)
   }
 
-  entryArguments(state: State, target: Extract<Value, { kind: "function" }>, round = 0): Path<Value[]>[] {
+  async entryArguments(state: State, target: Extract<Value, { kind: "function" }>, round = 0): Promise<Path<Value[]>[]> {
     const fn = target.fn
     const { checker } = this.model.program
     let paths = done<Value[]>(state, [])
     for (const [i, parameter] of fn.parameters.entries()) {
-      const type = checker.getTypeAtLocation(parameter)
+      const type = await checker.getTypeAtLocation(parameter)
       const label = `argument ${i + 1} (${parameter.name.getText()}) at ${parameter.getSourceFile().fileName}:${parameter.getStart()} call ${round + 1}`
       paths = bounded(
         this.model,
         parameter,
-        paths.flatMap((prior) => {
-          const declared = (current: State) => inputValue(this.model, current, type, label)
+        await flatMapAsync(paths, async (prior) => {
+          const declared = async (current: State) => await inputValue(this.model, current, type, label)
           const items = parameter.initializer
-            ? select(prior.state, this.model.terms.variable("Bool", `${label} omitted`), (yes) => done(yes, UNDEFINED), declared)
-            : declared(prior.state)
+            ? await select(prior.state, this.model.terms.variable("Bool", `${label} omitted`), async (yes) => done(yes, UNDEFINED), declared)
+            : await declared(prior.state)
           return items.map((item) => path(item.state, [...prior.value, item.value]))
         })
       )
@@ -249,14 +246,14 @@ export class SourceExecution implements Execution {
     return paths
   }
 
-  render(state: State, value: Value, at: Node, depth = 0): void {
+  async render(state: State, value: Value, at: Node, depth = 0): Promise<void> {
     if (depth > MAX_CALL_DEPTH) {
       modelGap(this.model, at, `Component expansion exceeded ${MAX_CALL_DEPTH} levels.`, state)
       return
     }
     const array = readArray(state, value)
     if (array) {
-      for (const item of array) this.render(state, item, at, depth + 1)
+      for (const item of array) await this.render(state, item, at, depth + 1)
       return
     }
     if (value.kind !== "element") return
@@ -265,70 +262,70 @@ export class SourceExecution implements Execution {
       const fields = new Map(props.fields)
       fields.delete("key")
       const actual = allocateRecord(state, { ...props, fields })
-      for (const child of this.invoke(actual.state, target, [actual.value], node)) this.render(child.state, child.value, node, depth + 1)
+      for (const child of await this.invoke(actual.state, target, [actual.value], node)) await this.render(child.state, child.value, node, depth + 1)
       return
     }
     if (target.kind === "builtin" && target.name === "react.lazy.component" && target.receiver) {
-      this.invoke(state, target.receiver, [], node)
+      await this.invoke(state, target.receiver, [], node)
       return
     }
     for (const [name, field] of props.fields) {
       if (!name.startsWith("on") || field.value.kind !== "function" || !containsSites(this, field.value.fn)) continue
-      for (const entry of this.entryArguments(state, field.value)) this.invoke(entry.state, field.value, entry.value, field.node)
+      for (const entry of await this.entryArguments(state, field.value)) await this.invoke(entry.state, field.value, entry.value, field.node)
     }
-    for (const child of value.children) this.render(state, child, node, depth + 1)
+    for (const child of value.children) await this.render(state, child, node, depth + 1)
   }
 
-  private publicEntries(state: State, file: SourceFile): Path[] {
+  private async publicEntries(state: State, file: SourceFile): Promise<Path[]> {
     const { ts } = this.model.program
-    const entries = exportSymbols(this.model, file).flatMap(({ name }) => readExport(this.model, state, file, name))
+    const entries = await flatMapAsync(await exportSymbols(this.model, file), async ({ name }) => await readExport(this.model, state, file, name))
     if (!ts.isExternalModule(file)) {
       for (const stmt of file.statements) {
-        if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) entries.push(...readDeclaration(this.model, state, stmt, stmt))
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) entries.push(...(await readDeclaration(this.model, state, stmt, stmt)))
         if (!ts.isVariableStatement(stmt)) continue
         for (const declaration of stmt.declarationList.declarations) {
-          if (ts.isIdentifier(declaration.name)) entries.push(...readName(this.model, state, declaration.name))
+          if (ts.isIdentifier(declaration.name)) entries.push(...(await readName(this.model, state, declaration.name)))
         }
       }
     }
     return entries
   }
 
-  private callPublicEntries(state: State, file: SourceFile, round: number): Path[] {
-    const exports = this.publicEntries(state, file)
+  private async callPublicEntries(state: State, file: SourceFile, round: number): Promise<Path[]> {
+    const exports = await this.publicEntries(state, file)
     for (const dependency of mutableDependencies(this.model, state)) {
       const source = this.model.program.getSourceFile(dependency)
-      if (source) exports.push(...this.publicEntries(state, source))
+      if (source) exports.push(...(await this.publicEntries(state, source)))
     }
     const functions = new Set<string>()
     const records = new Set<number>()
     const returned: Path[] = []
-    const visit = (entry: Path, receiver?: Value): void => {
+    const visit = async (entry: Path, receiver?: Value): Promise<void> => {
       const target = entry.value
       if (target.kind === "function") {
         if (!target.fn.body || functions.has(target.id)) return
         functions.add(target.id)
-        for (const args of this.entryArguments(entry.state, target, round)) {
+        for (const args of await this.entryArguments(entry.state, target, round)) {
           const frame = { ...args.state, entryTrace: [...args.state.entryTrace, subjectAt(sourceLocation(target.fn))] }
-          for (const result of this.invoke(frame, target, args.value, target.fn, receiver)) {
-            this.render(result.state, result.value, target.fn)
+          for (const result of await this.invoke(frame, target, args.value, target.fn, receiver)) {
+            await this.render(result.state, result.value, target.fn)
             returned.push(result)
           }
         }
-      } else if (target.kind === "element") this.render(entry.state, target, target.node)
+      } else if (target.kind === "element") await this.render(entry.state, target, target.node)
       else if (target.kind === "builtin" && target.name === "react.lazy.component" && target.receiver?.kind === "function") {
-        returned.push(...this.invoke(entry.state, target.receiver, [], target.receiver.fn))
+        returned.push(...(await this.invoke(entry.state, target.receiver, [], target.receiver.fn)))
       } else if (target.kind === "record" && !records.has(target.id)) {
         records.add(target.id)
-        for (const field of entry.state.heap.get(target.id)?.fields.values() ?? []) visit(path(entry.state, field.value), target)
+        for (const field of entry.state.heap.get(target.id)?.fields.values() ?? []) await visit(path(entry.state, field.value), target)
       }
     }
-    for (const entry of exports) visit(entry)
+    for (const entry of exports) await visit(entry)
     return returned
   }
 
-  auditRoot(file: SourceFile): void {
-    const roots = this.load(this.start(file), file)
+  async auditRoot(file: SourceFile): Promise<void> {
+    const roots = await this.load(this.start(file), file)
     for (const loaded of roots) {
       if (loaded.value.kind === "throw") {
         if (loaded.value.reason.startsWith("Module initialization could not")) modelGap(this.model, file, loaded.value.reason, loaded.state)
@@ -343,7 +340,7 @@ export class SourceExecution implements Execution {
           const prior = JSON.stringify([before, current.conditions.map(encode)])
           if (visited.has(prior)) continue
           visited.add(prior)
-          candidates.push(...this.callPublicEntries(current, file, round).filter((after) => sharedProjection(after.state) !== before))
+          candidates.push(...(await this.callPublicEntries(current, file, round)).filter((after) => sharedProjection(after.state) !== before))
         }
         active = bounded(this.model, file, candidates).map((result) => result.state)
       }

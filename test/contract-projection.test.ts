@@ -1,9 +1,10 @@
+import { parseSource } from "../src/lang/ts/client"
 import { describe, expect, it } from "bun:test"
 import { loadTypeScript } from "../src/verify/ast-utils"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 import { lowerConstants } from "../src/verify/ts-dafny/module-constants"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "projection.ts", resolveImports: false, timeoutMs: 15000 })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "projection.ts", resolveImports: false, timeoutMs: 15000 })
 
 describe("source and contract projections", () => {
   it("uses runtime primitive values and closed bindings for module constants", async () => {
@@ -26,7 +27,7 @@ describe("source and contract projections", () => {
       }
     `
     const ts = (await loadTypeScript())!
-    const values = lowerConstants(ts, ts.createSourceFile("projection.ts", code, ts.ScriptTarget.ESNext, true))
+    const values = await lowerConstants(ts, await parseSource("projection.ts", code))
     expect(values.map((v) => v.name)).toEqual(["HOURS", "MS", "WINDOW", "LABEL", "ROUND"])
     expect(values.at(-1)?.value).toEqual({ kind: "int", value: 0 })
     const good = await verify(code)

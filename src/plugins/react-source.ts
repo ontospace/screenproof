@@ -44,7 +44,7 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
       })),
     }
   const { codeFiles: files, missing } = sourceIndex(input)
-  const program = getOrCreateDataflowProgram(ts, files)
+  const program = await getOrCreateDataflowProgram(ts, files)
   for (const location of missing)
     for (const code of enabledRuleIds)
       findings.push({ code, location, message: "The project source was unavailable during React lowering.", severity: "inconclusive", level: "unverified" })
@@ -94,7 +94,7 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
     const mounts =
       typeof configured === "string"
         ? [{ root: configured, file: input.entry ?? project.rootDir }]
-        : findMountedRoots(
+        : await findMountedRoots(
             program,
             files.map((f) => f.path)
           )
@@ -128,5 +128,5 @@ export const makeReactPlugin = (api: ReactApi, portable: boolean) =>
       pack: "react",
       ...(id === provider ? { optionsSchema: { type: "object", properties: { rootComponent: { type: "string" } }, additionalProperties: false } } : {}),
     })),
-    run: (input) => verify(input, api, portable),
+    run: async (input) => verify(input, api, portable),
   })

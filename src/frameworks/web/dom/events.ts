@@ -63,7 +63,7 @@ export class DomEvents {
     if (match !== undefined) match.removed = true
   }
 
-  dispatch(event: DomEvent): boolean {
+  async dispatch(event: DomEvent): Promise<boolean> {
     if (this.active.has(event)) throw new Unsupported(event.origin.site, "An event cannot be dispatched again while its dispatch is active.")
     const members = eventParents(event.origin, event.composed)
     const id = ++this.nextDispatch
@@ -72,15 +72,15 @@ export class DomEvents {
     try {
       const capture = [...members].reverse()
       for (const receiver of capture) {
-        this.deliver(id, event, members, receiver, true)
+        await this.deliver(id, event, members, receiver, true)
         if (event.stopped && receiver !== event.origin) return !event.defaultPrevented
         if (event.immediate) return !event.defaultPrevented
       }
-      this.deliver(id, event, members, event.origin, false)
+      await this.deliver(id, event, members, event.origin, false)
       if (!event.stopped)
         for (const receiver of members.slice(1)) {
           const isHost = members[members.indexOf(receiver) - 1]?.kind === "shadow"
-          if (event.bubbles || isHost) this.deliver(id, event, members, receiver, false)
+          if (event.bubbles || isHost) await this.deliver(id, event, members, receiver, false)
           if (event.stopped) break
         }
       return !event.defaultPrevented
@@ -123,7 +123,7 @@ export class DomEvents {
     return containsHost(left, right) || containsHost(right, left)
   }
 
-  private deliver(id: number, event: DomEvent, members: readonly DomNode[], receiver: DomNode, capture: boolean): void {
+  private async deliver(id: number, event: DomEvent, members: readonly DomNode[], receiver: DomNode, capture: boolean): Promise<void> {
     const index = members.indexOf(receiver)
     const shadowRoots = members.slice(0, index).filter((item) => item.kind === "shadow")
     const hosts = shadowRoots.flatMap((root) => (root.host === undefined ? [] : [root.host]))
@@ -142,7 +142,7 @@ export class DomEvents {
       const observations = { boundary: [] as BoundaryObservation[], readsComposedPath: false }
       if (relevant) this.observed.set(event, observations)
       try {
-        this.context.invoke(item.callback, [event], item.site, receiver)
+        await this.context.invoke(item.callback, [event], item.site, receiver)
       } catch (error) {
         if (!(error instanceof JsError)) throw error
       } finally {

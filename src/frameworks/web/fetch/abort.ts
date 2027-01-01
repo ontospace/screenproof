@@ -1,5 +1,5 @@
 import { runtimeThrow } from "./errors"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Boundary } from "../nav/model"
 import { JavaScriptThrow, RecordValue, type Value } from "../nav/values"
 import { ABORT, seq, term, type Member } from "./model"
@@ -87,12 +87,12 @@ export class AbortModel {
     return signal
   }
 
-  dependent(parts: readonly SignalValue[], site: Node): SignalValue {
+  async dependent(parts: readonly SignalValue[], site: Node): Promise<SignalValue> {
     const source = [...new Set(parts.flatMap((signal) => (signal.dependent ? signal.origins : [signal])))]
     if (source.length > 32) throw new Boundary("The source signal graph exceeds 32 roots.", site)
     const signal = this.signal(source, true)
     const already = parts.find((part) => part.stamp !== undefined)
-    if (already !== undefined) this.abort(signal, already.reason, site)
+    if (already !== undefined) await this.abort(signal, already.reason, site)
     else for (const root of source) root.dependencies.add(signal)
     return signal
   }
@@ -105,20 +105,20 @@ export class AbortModel {
     const signal = this.signal()
     const reason = new RecordValue("DOMException")
     reason.fields.set("name", "TimeoutError")
-    this.host.schedule.task("abort-timeout", delay, `abort timeout signal ${signal.id}`, () => this.abort(signal, reason, site))
+    this.host.schedule.task("abort-timeout", delay, `abort timeout signal ${signal.id}`, async () => await this.abort(signal, reason, site))
     return signal
   }
 
-  any(input: Value, site: Node): SignalValue {
+  async any(input: Value, site: Node): Promise<SignalValue> {
     if (!Array.isArray(input) || !input.every((value) => value instanceof SignalValue)) throw runtimeThrow("TypeError")
-    return this.dependent(input, site)
+    return await this.dependent(input, site)
   }
 
   read(receiver: Value, key: string): Member {
     const { host } = this
     if (receiver instanceof AbortEventValue && (key === "stopPropagation" || key === "stopImmediatePropagation")) {
       return {
-        value: host.method(receiver, key, () => {
+        value: host.method(receiver, key, async () => {
           receiver.stop = true
           if (key === "stopImmediatePropagation") receiver.immediate = true
           return undefined
@@ -127,26 +127,26 @@ export class AbortModel {
     }
     if (receiver instanceof ControllerValue) {
       if (key === "signal") return { value: receiver.signal }
-      if (key === "abort") return { value: host.method(receiver, key, ([reason], site) => this.abort(receiver.signal, reason, site)) }
+      if (key === "abort") return { value: host.method(receiver, key, async ([reason], site) => await this.abort(receiver.signal, reason, site)) }
     }
     if (!(receiver instanceof SignalValue)) return undefined
     if (key === "aborted") return { value: receiver.stamp !== undefined }
     if (key === "reason") return { value: receiver.reason }
     if (key === "throwIfAborted")
       return {
-        value: host.method(receiver, key, () => {
+        value: host.method(receiver, key, async () => {
           if (receiver.stamp !== undefined) throw new JavaScriptThrow(receiver.reason, "AbortError")
           return undefined
         }),
       }
     if (key === "addEventListener" || key === "removeEventListener")
       return {
-        value: host.method(receiver, key, ([event, callback, options], site) => this.listen(receiver, key, event, callback, options, site)),
+        value: host.method(receiver, key, async ([event, callback, options], site) => await this.listen(receiver, key, event, callback, options, site)),
       }
     return undefined
   }
 
-  abort(signal: SignalValue, reason: Value, site: Node): undefined {
+  async abort(signal: SignalValue, reason: Value, site: Node): Promise<undefined> {
     if (signal.stamp !== undefined) return undefined
     let actual = reason
     if (actual === undefined) {
@@ -169,7 +169,7 @@ export class AbortModel {
         const snapshot = entry.listeners.slice()
         for (const listener of snapshot) {
           if (event.immediate) break
-          if (listener.capture === capture && entry.listeners.includes(listener)) this.fire(listener, event, site)
+          if (listener.capture === capture && entry.listeners.includes(listener)) await this.fire(listener, event, site)
         }
       }
       event.fields.set("currentTarget", null)
@@ -177,21 +177,21 @@ export class AbortModel {
     return undefined
   }
 
-  private listen(target: SignalValue, op: string, event: Value, callback: Value, options: Value, site: Node): undefined {
+  private async listen(target: SignalValue, op: string, event: Value, callback: Value, options: Value, site: Node): Promise<undefined> {
     const { host } = this
     if (event !== "abort" || callback == null) return undefined
     if (typeof callback !== "object") throw runtimeThrow("TypeError")
-    const capture = typeof options === "boolean" ? options : host.vm.truth(host.field(options, "capture", site), site)
+    const capture = typeof options === "boolean" ? options : host.vm.truth(await host.field(options, "capture", site), site)
     const current = target.listeners.find((handler) => handler.callback === callback && handler.capture === capture)
     if (op === "removeEventListener") {
       if (current !== undefined) this.remove(current)
       return undefined
     }
     if (current !== undefined) return undefined
-    const removal = host.field(options, "signal", site)
+    const removal = await host.field(options, "signal", site)
     if (removal != null && !(removal instanceof SignalValue)) throw runtimeThrow("TypeError")
     if (removal?.stamp !== undefined) return undefined
-    const once = host.vm.truth(host.field(options, "once", site), site)
+    const once = host.vm.truth(await host.field(options, "once", site), site)
     const cleanup = removal === undefined || removal === null ? undefined : () => removal.algorithms.delete(abortRemove)
     const handler: Handler = { node: site, callback, id: host.identity(callback), target, once, capture, cleanup }
     const abortRemove = (): void => this.remove(handler)
@@ -210,13 +210,13 @@ export class AbortModel {
     handler.target.events.push({ op: "Remove", handler })
   }
 
-  private fire(handler: Handler, event: AbortEventValue, site: Node): void {
+  private async fire(handler: Handler, event: AbortEventValue, site: Node): Promise<void> {
     const { target } = handler
     if (handler.once) this.remove(handler)
     target.events.push({ op: "Invoke", handler })
-    const callback = this.host.callable(handler.callback) ? handler.callback : this.host.vm.read(handler.callback, "handleEvent", site)
+    const callback = this.host.callable(handler.callback) ? handler.callback : await this.host.vm.read(handler.callback, "handleEvent", site)
     try {
-      this.host.vm.invoke(callback, [event], handler.node, this.host.callable(handler.callback) ? target : handler.callback)
+      await this.host.vm.invoke(callback, [event], handler.node, this.host.callable(handler.callback) ? target : handler.callback)
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
     }

@@ -1,5 +1,5 @@
 import { URL, URLSearchParams } from "node:url"
-import type { Identifier, Node } from "typescript"
+import type { Identifier, Node } from "../../../lang/ts"
 import type { AnalysisInput } from "../../../kernel/analysis"
 import type { DataflowProgram } from "../../../verify/ts-dataflow"
 import { BlobStore, BlobValue } from "./blob"
@@ -92,9 +92,9 @@ export class BrowserHost implements Host {
     throw new Boundary(`The external binding '${name}' is not in the modeled browser environment.`, node)
   }
 
-  namespace(node: Identifier): Value | undefined {
+  async namespace(node: Identifier): Promise<Value | undefined> {
     const { ts, checker } = this.program
-    const symbol = checker.getSymbolAtLocation(node)
+    const symbol = await checker.getSymbolAtLocation(node)
     const decl = symbol?.declarations?.[0]
     if (decl === undefined) return undefined
     const imported = ts.isImportSpecifier(decl) ? decl.parent.parent.parent : ts.isNamespaceImport(decl) ? decl.parent.parent : ts.isImportClause(decl) ? decl.parent : undefined
@@ -133,63 +133,63 @@ export class BrowserHost implements Host {
       location: this.location,
       document: this.dom.document,
       origin: new URL(this.history.href).origin,
-      fetch: new Native("fetch", (args, node) => this.dom.resources.fetch(args, node)),
-      open: new Native("window.open", ([url], node) => {
+      fetch: new Native("fetch", async (args, node) => this.dom.resources.fetch(args, node)),
+      open: new Native("window.open", async ([url], node) => {
         if (url !== undefined && url !== "") this.route(url, "window.open", node)
         return null
       }),
-      Image: new Native("Image", (_args, node) => {
+      Image: new Native("Image", async (_args, node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         return this.dom.element("img", this.site(node), node)
       }),
-      Blob: new Native("Blob", ([parts], node) => {
+      Blob: new Native("Blob", async ([parts], node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         if (parts !== undefined && (!Array.isArray(parts) || parts.some((part) => !(part instanceof BlobValue) && typeof part === "object" && part !== null)))
           throw new Boundary("Blob parts need a modeled iterable without object coercions.", node)
         return new BlobValue()
       }),
-      URL: new Native("URL", (args, node) => {
+      URL: new Native("URL", async (args, node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         const url = this.parseURL(args, node)
         if (url === undefined) throw new JavaScriptThrow(undefined, "TypeError")
         return url
       }),
-      URLSearchParams: new Native("URLSearchParams", ([input], node) => {
+      URLSearchParams: new Native("URLSearchParams", async ([input], node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         if (input instanceof ParamsValue) return input.clone()
         if (input instanceof QueryString) return new ParamsValue(new URLSearchParams(), input.parameter)
         return new ParamsValue(new URLSearchParams(input === undefined ? "" : this.navigation.text(input, node)))
       }),
-      Set: new Native("Set", ([values], node) => {
+      Set: new Native("Set", async ([values], node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         if (values !== undefined && values !== null && !Array.isArray(values) && typeof values !== "string") throw new Boundary("Set construction needs a modeled iterable.", node)
         return new SetValue(values == null ? [] : typeof values === "string" ? Array.from(values) : values)
       }),
-      Promise: new Native("Promise", ([executor], node) => this.newPromise(executor, node)),
-      BlobEvent: new Native("BlobEvent", (_args, node) => {
+      Promise: new Native("Promise", async ([executor], node) => await this.newPromise(executor, node)),
+      BlobEvent: new Native("BlobEvent", async (_args, node) => {
         throw new Boundary("BlobEvent construction is outside this page projection.", node)
       }),
-      Event: new Native("Event", (args, node) => this.newEvent(args, node)),
-      SubmitEvent: new Native("SubmitEvent", (args, node) => this.newEvent(args, node)),
-      MouseEvent: new Native("MouseEvent", (args, node) => this.newEvent(args, node)),
-      PopStateEvent: new Native("PopStateEvent", (args, node) => this.newEvent(args, node)),
-      AbortController: new Native("AbortController", (_args, node) => {
+      Event: new Native("Event", async (args, node) => this.newEvent(args, node)),
+      SubmitEvent: new Native("SubmitEvent", async (args, node) => this.newEvent(args, node)),
+      MouseEvent: new Native("MouseEvent", async (args, node) => this.newEvent(args, node)),
+      PopStateEvent: new Native("PopStateEvent", async (args, node) => this.newEvent(args, node)),
+      AbortController: new Native("AbortController", async (_args, node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         const signal = new EventSignal()
         return functionObject("AbortController", {
           signal,
-          abort: new Native("AbortController.abort", ([reason], at) => {
+          abort: new Native("AbortController.abort", async ([reason], at) => {
             if (signal.aborted) return undefined
             signal.fields.set("reason", reason)
             signal.aborted = true
             for (const subscriber of signal.subscribers) subscriber()
             signal.subscribers.clear()
-            this.dom.events.dispatch(signal, new EventValue("abort", false, false), at)
+            await this.dom.events.dispatch(signal, new EventValue("abort", false, false), at)
             return undefined
           }),
         })
       }),
-      Request: new Native("Request", (args, node) => {
+      Request: new Native("Request", async (args, node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         return this.dom.resources.request(args, node)
       }),
@@ -203,18 +203,18 @@ export class BrowserHost implements Host {
       Element: functionObject("Element constructor", {}),
       HTMLAnchorElement: functionObject("HTMLAnchorElement constructor", {}),
       HTMLImageElement: functionObject("HTMLImageElement constructor", {}),
-      FormData: new Native("FormData", (_args, node) => {
+      FormData: new Native("FormData", async (_args, node) => {
         if (!this.vm.ts.isNewExpression(node)) throw new JavaScriptThrow(undefined, "TypeError")
         return new RecordValue("FormData")
       }),
-      String: new Native("String", ([input], node) => (input === undefined ? "" : this.navigation.text(input, node))),
-      Boolean: new Native("Boolean", ([input]) => Boolean(input)),
-      Number: new Native("Number", ([input], node) => (input === undefined ? 0 : Number(asPrimitive(input, node)))),
-      Error: new Native("Error", ([message], node) => functionObject("Error", { message: message === undefined ? "" : this.navigation.text(message, node), name: "Error" })),
-      Object: functionObject("Object", { is: new Native("Object.is", ([a, b], node) => this.compare(a, b, node) ?? Object.is(a, b)) }),
-      Array: functionObject("Array", { isArray: new Native("Array.isArray", ([array]) => Array.isArray(array)) }),
+      String: new Native("String", async ([input], node) => (input === undefined ? "" : this.navigation.text(input, node))),
+      Boolean: new Native("Boolean", async ([input]) => Boolean(input)),
+      Number: new Native("Number", async ([input], node) => (input === undefined ? 0 : Number(asPrimitive(input, node)))),
+      Error: new Native("Error", async ([message], node) => functionObject("Error", { message: message === undefined ? "" : this.navigation.text(message, node), name: "Error" })),
+      Object: functionObject("Object", { is: new Native("Object.is", async ([a, b], node) => this.compare(a, b, node) ?? Object.is(a, b)) }),
+      Array: functionObject("Array", { isArray: new Native("Array.isArray", async ([array]) => Array.isArray(array)) }),
       JSON: functionObject("JSON", {
-        stringify: new Native("JSON.stringify", ([value, replacer, space], node) => {
+        stringify: new Native("JSON.stringify", async ([value, replacer, space], node) => {
           if (replacer !== undefined && replacer !== null) throw new Boundary("JSON replacer behavior has no browser lowering.", node)
           try {
             return JSON.stringify(jsonValue(value, node), undefined, typeof space === "string" || typeof space === "number" ? space : undefined)
@@ -224,33 +224,33 @@ export class BrowserHost implements Host {
           }
         }),
       }),
-      Date: functionObject("Date", { now: new Native("Date.now", () => this.queue.now) }),
-      performance: functionObject("Performance", { now: new Native("performance.now", () => this.queue.now) }),
-      console: functionObject("Console", Object.fromEntries(["log", "warn", "info", "error", "debug"].map((name) => [name, new Native(`console.${name}`, () => undefined)]))),
+      Date: functionObject("Date", { now: new Native("Date.now", async () => this.queue.now) }),
+      performance: functionObject("Performance", { now: new Native("performance.now", async () => this.queue.now) }),
+      console: functionObject("Console", Object.fromEntries(["log", "warn", "info", "error", "debug"].map((name) => [name, new Native(`console.${name}`, async () => undefined)]))),
     }
     for (const [name, value] of Object.entries(entries)) this.globalValues.set(name, value)
-    for (const key of timers) this.globalValues.set(key, new Native(key, (args, node) => this.timer(key, args, node)))
-    for (const key of globalEvents) this.globalValues.set(key, new Native(key, (args, node) => this.dom.events.invoke(this.dom.window, key, args, node)))
+    for (const key of timers) this.globalValues.set(key, new Native(key, async (args, node) => this.timer(key, args, node)))
+    for (const key of globalEvents) this.globalValues.set(key, new Native(key, async (args, node) => await this.dom.events.invoke(this.dom.window, key, args, node)))
     this.urlMembers.set(
       "createObjectURL",
-      new Native("URL.createObjectURL", ([value], node) => {
+      new Native("URL.createObjectURL", async ([value], node) => {
         if (!(value instanceof BlobValue) && !(value instanceof RecordValue && value.type === "FetchedBlob")) throw new JavaScriptThrow(undefined, "TypeError")
         return this.blob.create(this.site(node), this.queue.now)
       })
     )
     this.urlMembers.set(
       "revokeObjectURL",
-      new Native("URL.revokeObjectURL", ([value], node) => {
+      new Native("URL.revokeObjectURL", async ([value], node) => {
         this.blob.revoke(this.navigation.text(value, node), this.site(node), this.queue.now)
         return undefined
       })
     )
-    this.urlMembers.set("canParse", new Native("URL.canParse", (args, node) => this.parseURL(args, node) !== undefined))
-    this.urlMembers.set("parse", new Native("URL.parse", (args, node) => this.parseURL(args, node) ?? null))
-    this.promiseMembers.set("resolve", new Native("Promise.resolve", ([value]) => this.queue.fulfilled(value)))
+    this.urlMembers.set("canParse", new Native("URL.canParse", async (args, node) => this.parseURL(args, node) !== undefined))
+    this.urlMembers.set("parse", new Native("URL.parse", async (args, node) => this.parseURL(args, node) ?? null))
+    this.promiseMembers.set("resolve", new Native("Promise.resolve", async ([value]) => this.queue.fulfilled(value)))
     this.promiseMembers.set(
       "reject",
-      new Native("Promise.reject", ([value]) => {
+      new Native("Promise.reject", async ([value]) => {
         const promise = new BrowserPromise()
         this.queue.settle(promise, value, true)
         return promise
@@ -270,7 +270,7 @@ export class BrowserHost implements Host {
     return this.navigation.parse(args[0], base, node)
   }
 
-  private newPromise(executor: Value, node: Node): BrowserPromise {
+  private async newPromise(executor: Value, node: Node): Promise<BrowserPromise> {
     if (!this.vm.ts.isNewExpression(node) || !isCallable(executor)) throw new JavaScriptThrow(undefined, "TypeError")
     const result = new BrowserPromise()
     let complete = false
@@ -279,16 +279,16 @@ export class BrowserHost implements Host {
       complete = true
       this.queue.settle(result, value, rejected)
     }
-    const resolve = new Native("promise resolve", ([value]) => {
+    const resolve = new Native("promise resolve", async ([value]) => {
       settle(value, false)
       return undefined
     })
-    const reject = new Native("promise reject", ([value]) => {
+    const reject = new Native("promise reject", async ([value]) => {
       settle(value, true)
       return undefined
     })
     try {
-      this.vm.invoke(executor, [resolve, reject], node)
+      await this.vm.invoke(executor, [resolve, reject], node)
     } catch (error) {
       if (!(error instanceof JavaScriptThrow)) throw error
       settle(error.value, true)
@@ -313,11 +313,11 @@ export class BrowserHost implements Host {
     }
     if (!isCallable(callback)) throw new Boundary("A timer or microtask needs a resolved callback.", node)
     if (key === "queueMicrotask") {
-      this.queue.microtask("queueMicrotask callback", () => this.vm.invoke(callback, [], node))
+      this.queue.microtask("queueMicrotask callback", async () => await this.vm.invoke(callback, [], node))
       return undefined
     }
-    if (key === "requestAnimationFrame") return this.queue.task("frame", 16, "animation frame", () => this.vm.invoke(callback, [this.queue.now], node, this.dom.window))
-    return this.queue.task("timer", clockDelay(delay, node), "timer callback", () => this.vm.invoke(callback, args.slice(2), node, this.dom.window))
+    if (key === "requestAnimationFrame") return this.queue.task("frame", 16, "animation frame", async () => await this.vm.invoke(callback, [this.queue.now], node, this.dom.window))
+    return this.queue.task("timer", clockDelay(delay, node), "timer callback", async () => await this.vm.invoke(callback, args.slice(2), node, this.dom.window))
   }
 
   private route(value: Value, channel: string, node: Node): void {
@@ -327,13 +327,13 @@ export class BrowserHost implements Host {
     if (this.navigation.parse(value, base, node) === undefined) throw new JavaScriptThrow(undefined, "SyntaxError")
   }
 
-  read(receiver: Value, key: string, node: Node): { value: Value } | undefined {
+  async read(receiver: Value, key: string, node: Node): Promise<{ value: Value } | undefined> {
     if (receiver === this.historyObject) {
       if (key === "length") return { value: this.history.length }
       if (key === "state") return { value: this.history.currentState }
       if (key === "pushState" || key === "replaceState")
         return {
-          value: new Native(`history.${key}`, (args, at, self) => {
+          value: new Native(`history.${key}`, async (args, at, self) => {
             if (self !== receiver || args.length < 2) throw new JavaScriptThrow(undefined, "TypeError")
             const href = args[2] === undefined || args[2] === null ? undefined : this.navigation.text(args[2], at)
             this.history.write(key === "pushState" ? "Push" : "Replace", args[0], href, at)
@@ -342,10 +342,10 @@ export class BrowserHost implements Host {
         }
       if (key === "back" || key === "forward" || key === "go")
         return {
-          value: new Native(`history.${key}`, ([delta], at, self) => {
+          value: new Native(`history.${key}`, async ([delta], at, self) => {
             if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
             const n = key === "back" ? -1 : key === "forward" ? 1 : Math.trunc(Number(asPrimitive(delta, at)) || 0)
-            this.queue.task("history", 0, `programmatic history traversal ${n}`, () => this.history.go(n, this.dispatchPopstate(at)), {})
+            this.queue.task("history", 0, `programmatic history traversal ${n}`, async () => await this.history.go(n, this.dispatchPopstate(at)), {})
             return undefined
           }),
         }
@@ -362,18 +362,18 @@ export class BrowserHost implements Host {
       }
       if (key === "assign" || key === "replace")
         return {
-          value: new Native(`location.${key}`, ([value], site, self) => {
+          value: new Native(`location.${key}`, async ([value], site, self) => {
             if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
             this.route(value, `location.${key}`, site)
             return undefined
           }),
         }
-      if (key === "toString") return { value: new Native("location.toString", () => this.history.href) }
+      if (key === "toString") return { value: new Native("location.toString", async () => this.history.href) }
     }
     if (receiver instanceof ParsedURL) {
       if (key === "toString" || key === "toJSON")
         return {
-          value: new Native(`URL.${key}`, (_args, at, self) => {
+          value: new Native(`URL.${key}`, async (_args, at, self) => {
             if (self !== receiver) throw new JavaScriptThrow(undefined, "TypeError")
             return this.navigation.read(receiver, "href", at)
           }),
@@ -399,7 +399,7 @@ export class BrowserHost implements Host {
     return this.dom.resources.read(receiver, key, node) ?? this.dom.get(receiver, key, node)
   }
 
-  write(receiver: Value, key: string, value: Value, node: Node): boolean {
+  async write(receiver: Value, key: string, value: Value, node: Node): Promise<boolean> {
     if (receiver instanceof ParsedURL) {
       this.navigation.write(receiver, key, value, node)
       return true
@@ -428,11 +428,11 @@ export class BrowserHost implements Host {
     return value
   }
 
-  private dispatchPopstate(node: Node): (state: Value) => void {
-    return (state) => {
+  private dispatchPopstate(node: Node): (state: Value) => Promise<unknown> {
+    return async (state) => {
       const event = new EventValue("popstate", false, false)
       event.fields.set("state", state)
-      this.dom.events.dispatch(this.dom.window, event, node)
+      await this.dom.events.dispatch(this.dom.window, event, node)
     }
   }
 
@@ -442,10 +442,10 @@ export class BrowserHost implements Host {
 
   backTasks(): void {
     if (!this.enabled.has(HISTORY)) return
-    const back = (): void => this.history.go(-1, this.dispatchPopstate(this.entry), true)
-    const first = (): void => {
+    const back = async (): Promise<void> => await this.history.go(-1, this.dispatchPopstate(this.entry), true)
+    const first = async (): Promise<void> => {
       if (!this.dom.window.listens("popstate")) return
-      back()
+      await back()
       if (this.decisions.select(2, "Back cadence relative to the handler's queued work") === 0) this.queue.task("user", 0, "second Back traversal", back, {})
       else this.queue.onIdle("second Back after pending browser jobs", back)
     }
@@ -453,10 +453,10 @@ export class BrowserHost implements Host {
     else this.queue.onIdle("first Back after registration", first)
   }
 
-  cleanup(): void {
-    this.render.cleanup()
-    if (this.dom.window.listens("pagehide")) this.dom.events.dispatch(this.dom.window, new EventValue("pagehide", false, false), this.entry)
-    this.queue.drain()
+  async cleanup(): Promise<void> {
+    await this.render.cleanup()
+    if (this.dom.window.listens("pagehide")) await this.dom.events.dispatch(this.dom.window, new EventValue("pagehide", false, false), this.entry)
+    await this.queue.drain()
   }
 
   finish(): void {

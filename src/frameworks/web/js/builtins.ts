@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { writeMember } from "./expressions"
 import { stringify } from "./json"
 import { dateParse, weakDeref } from "./lifecycle"
@@ -54,8 +54,8 @@ const fromJson = (engine: Engine, s: State, raw: unknown, depth = 0): Value => {
   return fromScalar(raw)
 }
 
-const arrayCall = (e: Engine, s: State, f: Frame, node: Node, name: string, receiver: Value, args: readonly Value[]): Steps => {
-  if (name === "sort" || name === "toSorted") return sortCall(e, s, f, node, receiver, args[0], name === "toSorted")
+const arrayCall = async (e: Engine, s: State, f: Frame, node: Node, name: string, receiver: Value, args: readonly Value[]): Promise<Steps> => {
+  if (name === "sort" || name === "toSorted") return await sortCall(e, s, f, node, receiver, args[0], name === "toSorted")
   const object = isKind(receiver, "ref") ? s.heap.get(receiver.id) : undefined
   if (!isKind(receiver, "ref") || object?.elements === undefined) return step(s, unknown("The array allocation is unresolved."))
   const items = [...object.elements]
@@ -116,12 +116,12 @@ const collections = (e: Engine, s: State, name: string, receiver: Value, args: r
   return step(s, name === "delete" ? bool(index >= 0) : name === "clear" ? undefined : receiver)
 }
 
-export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Value[], receiver: Value, s: State, f: Frame, node: Node): Steps => {
+export const invokeIntrinsic = async (e: Engine, callee: Intrinsic, args: readonly Value[], receiver: Value, s: State, f: Frame, node: Node): Promise<Steps> => {
   const { model } = e
   const { name } = callee
   const base = name.startsWith("settle.") ? callee.receiver : receiver
   const first = args[0]
-  if (name === "JSON.stringify") return stringify(e, s, f, node, args)
+  if (name === "JSON.stringify") return await stringify(e, s, f, node, args)
   if (name === "JSON.parse" && typeof first === "string" && args[1] === undefined && first.length < 12000) {
     try {
       return step(s, fromJson(e, s, JSON.parse(first)))
@@ -143,7 +143,7 @@ export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Val
         violation: "The binary64 conversion can round a reached 64-bit integer.",
         condition: precise64BitInteger(first.term),
         evidence: { model: "exact 64-bit integer lanes and binary64 significand spacing", source: first.term.smt },
-        replay: (witness) => {
+        replay: async (witness) => {
           const integer = first.term.eval(witness),
             rounded = Number(integer)
           return BigInt(rounded) === integer ? undefined : { integer: String(integer), rounded, represented: String(BigInt(rounded)) }
@@ -207,7 +207,7 @@ export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Val
   if (name === "regexp.test" || name === "regexp.exec") {
     const override = name === "regexp.test" && isKind(base, "ref") ? s.heap.get(base.id)?.properties.get("exec") : undefined
     if (isKind(override, "function") || isKind(override, "intrinsic"))
-      return e.invoke(override, [toText(first)], base, s, f, node).map(({ state, value }) => ({
+      return (await e.invoke(override, [toText(first)], base, s, f, node)).map(({ state, value }) => ({
         state,
         value: isKind(value, "exception")
           ? value
@@ -226,7 +226,7 @@ export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Val
     s.pins.set(first.id, s.turn)
     return step(s, model.alloc(s, { kind: "weak", properties: noProperties, target: first.id }))
   }
-  if (name === "new Promise") return newPromise(e, s, f, first, node)
+  if (name === "new Promise") return await newPromise(e, s, f, first, node)
   if (name === "settle.resolve" || name === "settle.reject") return settlePromise(e, s, base, first, name === "settle.reject")
   if (name === "setTimeout" || name === "clearTimeout" || name === "queueMicrotask") return enqueue(e, s, name, args, node)
   if (name === "Promise.resolve" || name === "Promise.reject") {
@@ -244,7 +244,7 @@ export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Val
     )
   }
   if (name.startsWith("map.") || name.startsWith("set.")) return collections(e, s, name.slice(4), base, args)
-  if (name.startsWith("array.")) return arrayCall(e, s, f, node, name.slice(6), base, args)
+  if (name.startsWith("array.")) return await arrayCall(e, s, f, node, name.slice(6), base, args)
   if (name.startsWith("string.")) return step(s, stringCall(model, s, node, name.slice(7), base, args))
   if (name === "Array.isArray") return step(s, bool(isKind(first, "number-array") || (isKind(first, "ref") && s.heap.get(first.id)?.kind === "array")))
   if (name === "Array.of") return step(s, model.alloc(s, { kind: "array", properties: noProperties, elements: args }))
@@ -291,7 +291,7 @@ export const invokeIntrinsic = (e: Engine, callee: Intrinsic, args: readonly Val
         ]),
       })
     )
-  if (name === "function.call") return e.invoke(base, args.slice(1), first, s, f, node)
+  if (name === "function.call") return await e.invoke(base, args.slice(1), first, s, f, node)
   if (name.startsWith("console.")) {
     if (!f.pure) for (const arg of args) observeNumber(model, s, node, arg)
     return step(s, undefined)

@@ -2,7 +2,6 @@ import type { ProofLevel, TrustBoundaryItem } from "../../../receipt"
 import { lineOf, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import type { VcCache } from "../../cache"
 import { siteId, type UiRun } from "./browser-schedule"
-import { LAYOUT_ITEM_BOUND } from "./execution"
 import { describeFacts, type Effect } from "./execution-values"
 import {
   classifyLayoutRead,
@@ -16,17 +15,18 @@ import {
   type ThrashContext,
 } from "./layout-thrash-smt"
 import { browserProgram, runBrowserProgram, type BrowserProgram } from "./source-model"
+import { LAYOUT_ITEM_BOUND } from "./execution-context"
 
 export { classifyLayoutRead, classifyLayoutWrite, joinPipelineState, type LayoutThrashFinding, type PipelineState, type ThrashContext }
 
 export interface LayoutThrashModuleInput {
   readonly source: string
   readonly fileName: string
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../../lang/ts").SourceFile
   readonly astCache?: SharedAstCache
 }
 export interface LayoutThrashOptions {
-  readonly sourceFile?: import("typescript").SourceFile
+  readonly sourceFile?: import("../../../lang/ts").SourceFile
   readonly astCache?: SharedAstCache
   readonly peerModules?: readonly LayoutThrashModuleInput[]
   readonly z3Path?: string
@@ -198,12 +198,12 @@ export const analyzeLayoutThrashModules = async (
   else {
     const model =
       shared ??
-      browserProgram(
+      (await browserProgram(
         ts,
         modules.map((module) => ({ path: module.fileName, code: module.sourceFile?.text ?? module.source }))
-      )
+      ))
     for (let items = 0; model.hasCandidates && items <= LAYOUT_ITEM_BOUND; items++) {
-      const schedule = runBrowserProgram(model, items, opts.signal)
+      const schedule = await runBrowserProgram(model, items, opts.signal)
       for (const run of schedule.runs) {
         if (!analyzeRun(run, found, loops, model.paths, items)) continue
         relevant = true
@@ -228,5 +228,5 @@ export const analyzeLayoutThrashModules = async (
   }
 }
 
-export const analyzeLayoutThrash = (source: string, fileName = "module.ts", opts: LayoutThrashOptions = {}, shared?: BrowserProgram): Promise<LayoutThrashReport> =>
+export const analyzeLayoutThrash = async (source: string, fileName = "module.ts", opts: LayoutThrashOptions = {}, shared?: BrowserProgram): Promise<LayoutThrashReport> =>
   analyzeLayoutThrashModules([{ source, fileName, ...(opts.sourceFile ? { sourceFile: opts.sourceFile } : {}) }, ...(opts.peerModules ?? [])], opts, shared)

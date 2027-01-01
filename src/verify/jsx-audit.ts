@@ -1,6 +1,7 @@
+import { syntaxErrorsOf } from "../lang/ts"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
-import type { SourceFile } from "typescript"
+import type { SourceFile } from "../lang/ts"
 import { getCachedAst, loadTypeScript, type SharedAstCache } from "./ast-utils"
 import { DecisionEngine, type DecisionOptions } from "./jsx-audit/decision"
 import { gapTouchesSites, makeModel, propagateAuditRoots, SourceExecution } from "./jsx-audit/execution"
@@ -11,7 +12,6 @@ import { collectSites, hasFactorySeed } from "./jsx-audit/source-index"
 import { ELEMENT_RULES, SOURCE_RULES, type AuditEvidence, type AuditIssue } from "./jsx-audit/types"
 import { createDataflowProgram, type DataflowFile } from "./ts-dataflow"
 
-export { scanImportSpecifiersLinear } from "./import-scan"
 export { auditBundleSecurity } from "./jsx-audit/assets"
 export type { AuditIssue, BuiltAsset, BundleSecurityReport } from "./jsx-audit/types"
 
@@ -71,7 +71,7 @@ const read = (root: string, file: string, reader: JsxAuditOptions["readFile"]): 
   }
 }
 
-const parseErrors = (source: SourceFile) => (source as SourceFile & { readonly parseDiagnostics?: readonly import("typescript").DiagnosticWithLocation[] }).parseDiagnostics ?? []
+const parseErrors = (source: SourceFile) => syntaxErrorsOf(source)
 
 const incompleteFile = (results: AuditResults, options: JsxAuditOptions, file: string, reason: string) => {
   for (const rule of SOURCE_RULES) {
@@ -122,10 +122,10 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
       incompleteFile(results, options, file, "Cannot read source in the JSX audit snapshot.")
       continue
     }
-    const source = getCachedAst(ts, options.astCache, file, code)
+    const source = await getCachedAst(ts, options.astCache, file, code)
     const error = parseErrors(source)[0]
     if (error) {
-      incompleteFile(results, options, file, `Cannot lower malformed TypeScript: ${ts.flattenDiagnosticMessageText(error.messageText, " ")}`)
+      incompleteFile(results, options, file, `Cannot lower malformed TypeScript: ${error.text}`)
       continue
     }
     parsed.push(source)
@@ -139,7 +139,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   const engine = new DecisionEngine(options)
   let model: ReturnType<typeof makeModel> | undefined
   if (needsModel && !options.signal?.aborted) {
-    const program = createDataflowProgram(ts, data)
+    const program = await createDataflowProgram(ts, data)
     const boundSources = list.flatMap((file) => {
       const source = program.getSourceFile(file)
       return source ? [source] : []
@@ -151,7 +151,7 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
         incompleteFile(results, options, sourceLocation(file).file, "JSX source inspection was cancelled.")
         break
       }
-      execution.auditRoot(file)
+      await execution.auditRoot(file)
     }
     if (elementsEnabled) {
       await checkElements(model, engine, results)

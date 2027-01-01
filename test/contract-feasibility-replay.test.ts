@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny"
 
-const verify = (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "feasibility-replay.ts", backend: "native", timeoutMs: 10_000, resolveImports: false })
+const verify = async (code: string) => verifyTsModuleWithBayleaf(code, { filePath: "feasibility-replay.ts", backend: "native", timeoutMs: 10_000, resolveImports: false })
 
 const phases = String.raw`
 type Phase = { kind: "idle" } | { kind: "payload"; x: number; y: number } | { kind: "fired" } | { kind: "released" };

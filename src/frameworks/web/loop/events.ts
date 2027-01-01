@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { Opaque } from "../storage/model"
 import { Closure, RecordValue, Scope, ScriptThrow, isScalar, truth, undef, type Realm, type Run, type Value } from "../storage/values"
 import type { Frame } from "../storage/vm"
@@ -91,7 +91,7 @@ export class LoopEvents {
     return ancestors
   }
 
-  private *visit(target: LoopTarget, event: LoopEvent, capture: boolean, phase: number, realm: Realm, native: boolean): Run<void> {
+  private async *visit(target: LoopTarget, event: LoopEvent, capture: boolean, phase: number, realm: Realm, native: boolean): Run<void> {
     if (event.stopped || this.vm.loop.stopped) return
     const listeners = [...target.listeners]
     event.current = target
@@ -102,7 +102,7 @@ export class LoopEvents {
       if (listener.once) listener.removed = true
       event.passive = listener.passive
       const { vm, protectedRoots } = this
-      yield* vm.loop.withCause("Handle " + event.event, listener.site, listener.registrar, function* () {
+      yield* vm.loop.withCause("Handle " + event.event, listener.site, listener.registrar, async function* () {
         if (listener.protected) protectedRoots.push({ site: listener.site, cause: vm.loop.cause, event: event.event, target: target.id })
         vm.loop.mark("invoke " + event.event + " listener", listener.site, { receiver: target.id, eventTarget: event.target?.id, phase, capture })
         const frame = vm.frame(realm, new Scope())
@@ -114,12 +114,12 @@ export class LoopEvents {
           if (!(error instanceof ScriptThrow)) throw error
           vm.loop.mark("event listener threw", listener.site, { name: error.name })
         }
-        if (native) vm.loop.callbackCheckpoint(realm)
+        if (native) await vm.loop.callbackCheckpoint(realm)
       })
     }
   }
 
-  *dispatch(target: LoopTarget, event: LoopEvent, realm: Realm, native = false): Run<boolean> {
+  async *dispatch(target: LoopTarget, event: LoopEvent, realm: Realm, native = false): Run<boolean> {
     if (event.dispatching || event.event === "") throw new ScriptThrow(undefined, "InvalidStateError", "The event cannot be dispatched.")
     event.target = target
     event.dispatching = true

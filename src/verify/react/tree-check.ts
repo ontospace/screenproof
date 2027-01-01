@@ -20,7 +20,7 @@ const providerValue = (raw: Value | undefined): Value | undefined => {
 
 const consumerName = (raw: Value): string => (raw.kind === "atom" ? raw.label : describeValue(raw))
 
-export const checkTree = (root: Runtime, components: readonly Component[], evidence: ReactEvidence): void => {
+export const checkTree = async (root: Runtime, components: readonly Component[], evidence: ReactEvidence): Promise<void> => {
   const byFn = new Map(components.map((c) => [c.fn, c]))
   const byName = new Map<string, Component | undefined>()
   for (const c of components) byName.set(c.name, byName.has(c.name) ? undefined : c)
@@ -38,7 +38,7 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
     return undefined
   }
 
-  const walk = (rt: Runtime, s: RunState, input: readonly Value[] | undefined, providers: ReadonlyMap<string, Value>, ancestry: readonly Component[]): void => {
+  const walk = async (rt: Runtime, s: RunState, input: readonly Value[] | undefined, providers: ReadonlyMap<string, Value>, ancestry: readonly Component[]): Promise<void> => {
     if (paths++ >= TREE_PATHS) {
       dynamic(rt, rt.component.node, `Rendered tree exceeded ${TREE_PATHS} composition paths.`)
       return
@@ -54,7 +54,7 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
     s.refSlots = new Map()
     s.memoSlots = new Map()
     s.updates = []
-    for (const result of render(rt, s, input)) {
+    for (const result of await render(rt, s, input)) {
       const state = result.state
       evidence.gaps([state], [RULE])
       let providerFault = false
@@ -65,7 +65,7 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
         const context = concrete(consumer.context)
         if (context.kind === "heap" && context.type === "context") {
           if (result.kind !== "throw") continue
-          const fallback = concrete(readMember(rt, state, context, "defaultValue", consumer.node))
+          const fallback = concrete(await readMember(rt, state, context, "defaultValue", consumer.node))
           const nullish = fallback.kind === "literal" && (fallback.value === null || fallback.value === undefined)
           if (!state.contextFaults.has(key) && !(nullish && state.contextControls.has(key))) continue
           providerFault = true
@@ -94,15 +94,15 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
         if (!providerFault) dynamic(rt, rt.component.node, "A component did not return a complete rendered tree.")
         continue
       }
-      const visit = (raw: Value, active: ReadonlyMap<string, Value>): void => {
+      const visit = async (raw: Value, active: ReadonlyMap<string, Value>): Promise<void> => {
         const node = concrete(raw)
         if (node.kind === "list") {
-          for (const trial of node.trials) visit(trial.output, active)
+          for (const trial of node.trials) await visit(trial.output, active)
           return
         }
         if (node.kind === "heap") {
           const children = knownArray(state, node)
-          if (children !== undefined) for (const child of children) visit(child, active)
+          if (children !== undefined) for (const child of children) await visit(child, active)
           return
         }
         if (node.kind === "atom" && (node.label.endsWith(".children") || node.label === "children" || node.origin === "opaque")) {
@@ -114,17 +114,17 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
         const provider = providerValue(type)
         if (provider !== undefined) {
           const inside = new Map(active).set(valueKey(provider), node.props.get("value") ?? UNDEFINED)
-          for (const child of node.children) visit(child, inside)
+          for (const child of node.children) await visit(child, inside)
           return
         }
         const childState = fork(state)
         let component = componentFor(node)
         if (type?.kind === "api" && type.name === "React.lazy") {
           const loader = type.receiver
-          const resolved = loader === undefined ? undefined : invoke(rt, childState, rt.global, node.node, loader, [])
+          const resolved = loader === undefined ? undefined : await invoke(rt, childState, rt.global, node.node, loader, [])
           const imported =
             resolved?.length === 1 && resolved[0]?.kind === "done" && resolved[0].value.kind === "promise"
-              ? readMember(rt, resolved[0].state, resolved[0].value.result, "default", node.node)
+              ? await readMember(rt, resolved[0].state, resolved[0].value.result, "default", node.node)
               : undefined
           if (imported?.kind !== "function") {
             dynamic(rt, node.node, `Lazy component ${node.tag} is not present in the composed source model.`)
@@ -139,7 +139,7 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
           if (visibleChildren.length > 1)
             values.push(["children", heapAlloc(childState, "array", [["length", literal(visibleChildren.length)], ...visibleChildren.map((v, i) => [String(i), v] as const)])])
           const props = heapAlloc(childState, "object", values)
-          walk({ ...rt, component }, childState, [props], active, chain)
+          await walk({ ...rt, component }, childState, [props], active, chain)
           return
         }
         if (
@@ -169,15 +169,15 @@ export const checkTree = (root: Runtime, components: readonly Component[], evide
               )
             seen.add(key)
           }
-          visit(child, active)
+          await visit(child, active)
         }
       }
-      visit(result.value.output, providers)
+      await visit(result.value.output, providers)
     }
   }
 
-  for (const s of initialize(root)) {
-    if (s.kind === "done") walk(root, s.state, undefined, new Map(), [])
+  for (const s of await initialize(root)) {
+    if (s.kind === "done") await walk(root, s.state, undefined, new Map(), [])
     else dynamic(root, root.component.node, "Module setup did not finish before composition.")
   }
 }

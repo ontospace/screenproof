@@ -121,9 +121,9 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
       issue(entry.site, subject, "Verification was cancelled.")
       continue
     }
-    const initial = executeRender(context, entry)
+    const initial = await executeRender(context, entry)
     const rerender = { ...context, pass: "update" } as const
-    const update = executeRender(rerender, entry)
+    const update = await executeRender(rerender, entry)
     if (!initial.length || !update.length) {
       issue(entry.site, subject, "No full initial render and rerender paths were lowered.")
       continue
@@ -188,7 +188,7 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
     } else {
       for (const before of initial) {
         for (const after of update) {
-          for (const obligation of identityObligations(rerender, before, after, entry.node)) {
+          for (const obligation of await identityObligations(rerender, before, after, entry.node)) {
             const decision = await decide(COST_RULE_ID, obligation.conditions, obligation.violation, decisionOptions)
             remember(subject, decision)
             if (decision.status === "unknown") issue(obligation.site, subject, decision.reason)

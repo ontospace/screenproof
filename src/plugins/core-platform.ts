@@ -27,9 +27,9 @@ const postMessageSandboxRule = defineRule({
   explicitModels: true,
   optionsSchema: { type: "object", properties: { allowedOrigins: { type: "array" } }, additionalProperties: false },
   appliesTo: (p) => hasAnyFile(p, (f) => isCodeFile(f) || isHtmlFile(f) || /postmessage\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{ readonly outbound?: readonly OutboundPostMessageCall[]; readonly iframes?: readonly IframeSpec[] }>(
+    for (const { path, data } of await readMatchingJson<{ readonly outbound?: readonly OutboundPostMessageCall[]; readonly iframes?: readonly IframeSpec[] }>(
       ctx,
       /postmessage\.json$/i,
       out
@@ -76,9 +76,9 @@ const sanitizerSafetyRule = defineRule({
   analysis: portableHost.sinks,
   explicitModels: true,
   appliesTo: (p) => hasAnyFile(p, (f) => isCodeFile(f) || isHtmlFile(f) || /sanitizer\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SanitizerSpec>(ctx, /sanitizer\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<SanitizerSpec>(ctx, /sanitizer\.json$/i, out)) {
       const { result, receipt } = ctx.check.transducer(data)
       for (const f of result.findings) {
         out.push({
@@ -105,10 +105,10 @@ const signalGraphRule = defineRule({
   trustBoundary: "declared signal graphs and computed/signal source files",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /signals\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SignalGraph>(ctx, /signals\.json$/i, out)) {
-      const { result: report, receipt } = ctx.check.signals(data)
+    for (const { path, data } of await readMatchingJson<SignalGraph>(ctx, /signals\.json$/i, out)) {
+      const { result: report, receipt } = await ctx.check.signals(data)
       for (const f of report.findings) {
         out.push(makeDiag({ ctx, receipt, location: `${path}:${f.nodeId ?? f.code}`, message: f.message, proofLevel: report.proofLevel }))
       }
@@ -135,9 +135,9 @@ const streamingCrashFreeRule = defineRule({
   trustBoundary: "declared SSE abort FSMs and streaming consumers",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /stream\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<SseFsmSpec>(ctx, /stream\.json$/i, out)) {
+    for (const { path, data } of await readMatchingJson<SseFsmSpec>(ctx, /stream\.json$/i, out)) {
       const { result: report, receipt } = ctx.check.stream(data)
       for (const f of report.findings) {
         out.push(makeDiag({ ctx, receipt, location: `${path}:${f.location}`, message: f.message, proofLevel: "model-checked" }))
@@ -157,9 +157,9 @@ const storageLensesRule = defineRule({
   trustBoundary: "storage lens migration specs",
   needs: ["model-checker"],
   appliesTo: (p) => hasAnyFile(p, (f) => /lenses\.json$/i.test(f)),
-  run: (ctx) => {
+  run: async (ctx) => {
     const out: RuleDiagnostic[] = []
-    for (const { path, data } of readMatchingJson<{
+    for (const { path, data } of await readMatchingJson<{
       readonly get?: readonly string[]
       readonly sources?: readonly Record<string, unknown>[]
       readonly views?: readonly Record<string, unknown>[]

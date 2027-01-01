@@ -52,7 +52,7 @@ const proveReferenceWitness = async (mod: IrModule, fn: IrFunction, opts: TsDafn
   ])
   let name = "spWitness_" + fn.dafnyName
   while (existing.has(name)) name += "_"
-  const witness = referenceWitness(mod, fn, name)
+  const witness = await referenceWitness(mod, fn, name)
   if (!witness) return false
   const { dfySource } = emitTsModuleDafny(witness, { treeShake: true })
   if (UNLOWERED_DFY_RE.test(dfySource)) return false
@@ -126,7 +126,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     const fnsWithReq: IrFunction[] = []
     for (const fn of nativeFns) {
       if (!fn.requires.length) continue
-      const inhabited = mod.orderedNumbers ? hasSourceWitness(activeMod, fn) : hasPreconditionWitness(fn) || (await proveReferenceWitness(activeMod, fn, opts))
+      const inhabited = mod.orderedNumbers ? await hasSourceWitness(activeMod, fn) : hasPreconditionWitness(fn) || (await proveReferenceWitness(activeMod, fn, opts))
       if (!inhabited) fnsWithReq.push(fn)
     }
     if (fnsWithReq.length > 0) {
@@ -230,7 +230,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
       skipVacuityCheck: opts.skipVacuityCheck === true,
     })
   }
-  const counterexamples = res.members.some((m) => m.outcome === "Errors") ? translateCounterexamples(res.members, activeEmitted.memberMap, activeMod) : []
+  const counterexamples = res.members.some((m) => m.outcome === "Errors") ? await translateCounterexamples(res.members, activeEmitted.memberMap, activeMod) : []
   const checkedMembers = new Map<string, (typeof res.members)[number][]>()
   for (const member of res.members) {
     const name = member.name.startsWith(`${activeMod.name}.`) ? member.name.slice(activeMod.name.length + 1) : member.name

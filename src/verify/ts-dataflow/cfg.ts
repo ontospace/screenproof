@@ -53,7 +53,7 @@ interface TryTarget {
 }
 
 /** Build an explicit basic-block CFG for a function, method, or arrow declaration body. */
-export const buildCfg = (prog: DataflowProgram, fn: import("typescript").FunctionLikeDeclaration): CfgGraph => {
+export const buildCfg = async (prog: DataflowProgram, fn: import("../../lang/ts").FunctionLikeDeclaration): Promise<CfgGraph> => {
   const { ts } = prog
   const blocks: CfgBlock[] = []
   const loopStack: LoopTarget[] = []
@@ -105,23 +105,23 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
     return exit.id
   }
 
-  const lowerExprStmt = (expr: TsExpression, curId: number): number => {
+  const lowerExprStmt = async (expr: TsExpression, curId: number): Promise<number> => {
     const u = unwrapExpr(ts, expr)
     if (ts.isConditionalExpression(u)) {
-      collectExprOps(prog, u.condition, blocks[curId]!.ops, false)
-      const c = prog.isKnownConstantBool(u.condition)
+      await collectExprOps(prog, u.condition, blocks[curId]!.ops, false)
+      const c = await prog.isKnownConstantBool(u.condition)
       const merge = newBlock()
       if (c !== false) {
         const tb = newBlock()
         tb.ops.push({ kind: "assume", node: u.condition, condExpr: u.condition, negated: false })
         addEdge(curId, tb.id, "true", { condExpr: u.condition, negated: false })
-        addEdge(lowerExprStmt(u.whenTrue, tb.id), merge.id, "seq")
+        addEdge(await lowerExprStmt(u.whenTrue, tb.id), merge.id, "seq")
       }
       if (c !== true) {
         const fb = newBlock()
         fb.ops.push({ kind: "assume", node: u.condition, condExpr: u.condition, negated: true })
         addEdge(curId, fb.id, "false", { condExpr: u.condition, negated: true })
-        addEdge(lowerExprStmt(u.whenFalse, fb.id), merge.id, "seq")
+        addEdge(await lowerExprStmt(u.whenFalse, fb.id), merge.id, "seq")
       }
       return merge.id
     }
@@ -131,27 +131,27 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
         u.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
         u.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
     ) {
-      collectExprOps(prog, u.left, blocks[curId]!.ops, false)
+      await collectExprOps(prog, u.left, blocks[curId]!.ops, false)
       const isAnd = u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
       const merge = newBlock()
       const rhs = newBlock()
       rhs.ops.push({ kind: "assume", node: u.left, condExpr: u.left, negated: !isAnd })
       addEdge(curId, rhs.id, isAnd ? "true" : "false", { condExpr: u.left, negated: !isAnd })
-      addEdge(lowerExprStmt(u.right, rhs.id), merge.id, "seq")
+      addEdge(await lowerExprStmt(u.right, rhs.id), merge.id, "seq")
       addEdge(curId, merge.id, isAnd ? "false" : "true", { condExpr: u.left, negated: isAnd })
       return merge.id
     }
-    collectExprOps(prog, expr, blocks[curId]!.ops, false)
+    await collectExprOps(prog, expr, blocks[curId]!.ops, false)
     return curId
   }
 
-  const lowerStmt = (stmt: TsStatement, curId: number, label?: string): number | undefined => {
-    if (ts.isLabeledStatement(stmt)) return lowerStmt(stmt.statement, curId, stmt.label.text)
+  const lowerStmt = async (stmt: TsStatement, curId: number, label?: string): Promise<number | undefined> => {
+    if (ts.isLabeledStatement(stmt)) return await lowerStmt(stmt.statement, curId, stmt.label.text)
     if (ts.isBlock(stmt)) {
       let c: number | undefined = curId
       for (const s of stmt.statements) {
         if (c === undefined) break
-        c = lowerStmt(s, c)
+        c = await lowerStmt(s, c)
       }
       return c
     }
@@ -161,23 +161,23 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
     if (ts.isVariableStatement(stmt)) {
       const ops = blocks[curId]!.ops
       for (const decl of stmt.declarationList.declarations) {
-        const info = decl.initializer ? collectExprOps(prog, decl.initializer, ops, false) : { fromCall: false }
+        const info = decl.initializer ? await collectExprOps(prog, decl.initializer, ops, false) : { fromCall: false }
         const awaited = decl.initializer ? ts.isAwaitExpression(unwrapExpr(ts, decl.initializer)) : false
-        emitBindingDefs(prog, decl.name, decl, decl.initializer, awaited, info.fromCall, ops)
+        await emitBindingDefs(prog, decl.name, decl, decl.initializer, awaited, info.fromCall, ops)
       }
       return curId
     }
-    if (ts.isExpressionStatement(stmt)) return lowerExprStmt(stmt.expression, curId)
+    if (ts.isExpressionStatement(stmt)) return await lowerExprStmt(stmt.expression, curId)
     if (ts.isReturnStatement(stmt)) {
       const ops = blocks[curId]!.ops
-      if (stmt.expression) collectExprOps(prog, stmt.expression, ops, false)
+      if (stmt.expression) await collectExprOps(prog, stmt.expression, ops, false)
       ops.push({ kind: "return", node: stmt, expr: stmt.expression })
       routeThroughFinally(curId, "return")
       return undefined
     }
     if (ts.isThrowStatement(stmt)) {
       const ops = blocks[curId]!.ops
-      collectExprOps(prog, stmt.expression, ops, false)
+      await collectExprOps(prog, stmt.expression, ops, false)
       ops.push({ kind: "throw", node: stmt, expr: stmt.expression })
       const active = tryStack[tryStack.length - 1]
       if (active?.catchId !== undefined) addEdge(curId, active.catchId, "catch")
@@ -197,14 +197,14 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       return undefined
     }
     if (ts.isIfStatement(stmt)) {
-      collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
-      const c = prog.isKnownConstantBool(stmt.expression)
+      await collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
+      const c = await prog.isKnownConstantBool(stmt.expression)
       const merge = newBlock()
       if (c !== false) {
         const tb = newBlock()
         tb.ops.push({ kind: "assume", node: stmt.expression, condExpr: stmt.expression, negated: false })
         addEdge(curId, tb.id, "true", { condExpr: stmt.expression, negated: false })
-        const thenEnd = lowerStmt(stmt.thenStatement, tb.id)
+        const thenEnd = await lowerStmt(stmt.thenStatement, tb.id)
         if (thenEnd !== undefined) addEdge(thenEnd, merge.id, "seq")
       }
       if (c !== true) {
@@ -212,7 +212,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
           const fb = newBlock()
           fb.ops.push({ kind: "assume", node: stmt.expression, condExpr: stmt.expression, negated: true })
           addEdge(curId, fb.id, "false", { condExpr: stmt.expression, negated: true })
-          const elseEnd = lowerStmt(stmt.elseStatement, fb.id)
+          const elseEnd = await lowerStmt(stmt.elseStatement, fb.id)
           if (elseEnd !== undefined) addEdge(elseEnd, merge.id, "seq")
         } else {
           addEdge(curId, merge.id, "false", { condExpr: stmt.expression, negated: true })
@@ -221,7 +221,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       return merge.preds.length > 0 ? merge.id : undefined
     }
     if (ts.isSwitchStatement(stmt)) {
-      collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
+      await collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
       const merge = newBlock()
       loopStack.push({ label, breakId: merge.id })
       let prevBodyEnd: number | undefined
@@ -233,7 +233,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
         if (ts.isCaseClause(clause)) {
           const tb = newBlock()
           addEdge(testId, tb.id, "false")
-          collectExprOps(prog, clause.expression, tb.ops, false)
+          await collectExprOps(prog, clause.expression, tb.ops, false)
           addEdge(tb.id, body.id, "true", { condExpr: clause.expression, negated: false })
           testId = tb.id
         } else {
@@ -243,7 +243,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
         let c: number | undefined = body.id
         for (const s of clause.statements) {
           if (c === undefined) break
-          c = lowerStmt(s, c)
+          c = await lowerStmt(s, c)
         }
         prevBodyEnd = c
       }
@@ -256,14 +256,14 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       if (ts.isForStatement(stmt) && stmt.initializer) {
         if (ts.isVariableDeclarationList(stmt.initializer)) {
           for (const d of stmt.initializer.declarations) {
-            if (d.initializer) collectExprOps(prog, d.initializer, blocks[curId]!.ops, false)
-            emitBindingDefs(prog, d.name, d, d.initializer, false, false, blocks[curId]!.ops)
+            if (d.initializer) await collectExprOps(prog, d.initializer, blocks[curId]!.ops, false)
+            await emitBindingDefs(prog, d.name, d, d.initializer, false, false, blocks[curId]!.ops)
           }
         } else {
-          collectExprOps(prog, stmt.initializer, blocks[curId]!.ops, false)
+          await collectExprOps(prog, stmt.initializer, blocks[curId]!.ops, false)
         }
       } else if (ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) {
-        collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
+        await collectExprOps(prog, stmt.expression, blocks[curId]!.ops, false)
       }
       const exit = newBlock()
       loopDepth++
@@ -271,12 +271,12 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       addEdge(curId, header.id, "seq")
       const guard = ts.isWhileStatement(stmt) ? stmt.expression : ts.isForStatement(stmt) ? stmt.condition : undefined
       loopGuards.set(header.id, guard)
-      if (guard) collectExprOps(prog, guard, header.ops, false)
+      if (guard) await collectExprOps(prog, guard, header.ops, false)
       if ((ts.isForOfStatement(stmt) || ts.isForInStatement(stmt)) && ts.isVariableDeclarationList(stmt.initializer)) {
         const isAwait = ts.isForOfStatement(stmt) && Boolean(stmt.awaitModifier)
-        for (const d of stmt.initializer.declarations) emitBindingDefs(prog, d.name, d, stmt.expression, isAwait, false, header.ops)
+        for (const d of stmt.initializer.declarations) await emitBindingDefs(prog, d.name, d, stmt.expression, isAwait, false, header.ops)
       }
-      const c = guard ? prog.isKnownConstantBool(guard) : undefined
+      const c = guard ? await prog.isKnownConstantBool(guard) : undefined
       const incrId = ts.isForStatement(stmt) && stmt.incrementor ? newBlock().id : undefined
       loopStack.push({ label, breakId: exit.id, continueId: incrId ?? header.id })
       if (c !== false) {
@@ -287,10 +287,10 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
         } else {
           addEdge(header.id, body.id, "true")
         }
-        const bodyEnd = lowerStmt(stmt.statement, body.id)
+        const bodyEnd = await lowerStmt(stmt.statement, body.id)
         if (incrId !== undefined) {
           if (bodyEnd !== undefined) addEdge(bodyEnd, incrId, "seq")
-          if (ts.isForStatement(stmt) && stmt.incrementor) collectExprOps(prog, stmt.incrementor, blocks[incrId]!.ops, false)
+          if (ts.isForStatement(stmt) && stmt.incrementor) await collectExprOps(prog, stmt.incrementor, blocks[incrId]!.ops, false)
           addEdge(incrId, header.id, "back")
         } else if (bodyEnd !== undefined) {
           addEdge(bodyEnd, header.id, "back")
@@ -309,10 +309,10 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       addEdge(curId, body.id, "seq")
       loopGuards.set(body.id, stmt.expression)
       loopStack.push({ label, breakId: exit.id, continueId: condBlock.id })
-      const bodyEnd = lowerStmt(stmt.statement, body.id)
+      const bodyEnd = await lowerStmt(stmt.statement, body.id)
       if (bodyEnd !== undefined) addEdge(bodyEnd, condBlock.id, "seq")
-      collectExprOps(prog, stmt.expression, condBlock.ops, false)
-      const c = prog.isKnownConstantBool(stmt.expression)
+      await collectExprOps(prog, stmt.expression, condBlock.ops, false)
+      const c = await prog.isKnownConstantBool(stmt.expression)
       if (c !== false) addEdge(condBlock.id, body.id, "back", { condExpr: stmt.expression, negated: false })
       if (c !== true) addEdge(condBlock.id, exit.id, "false", { condExpr: stmt.expression, negated: true })
       loopStack.pop()
@@ -327,7 +327,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       tryStack.push({ catchId: catchBlock?.id, finallyId: finallyBlock?.id })
       const tryEntry = newBlock()
       addEdge(curId, tryEntry.id, "seq")
-      const tryEnd = lowerStmt(stmt.tryBlock, tryEntry.id)
+      const tryEnd = await lowerStmt(stmt.tryBlock, tryEntry.id)
       connectTryTargets(tryEntry.id)
       if (tryEnd !== undefined && tryEnd !== tryEntry.id) connectTryTargets(tryEnd)
       tryStack.pop()
@@ -335,15 +335,15 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
       if (tryEnd !== undefined) addEdge(tryEnd, afterTry, finallyBlock ? "finally" : "seq")
       if (catchBlock && stmt.catchClause) {
         if (stmt.catchClause.variableDeclaration) {
-          emitBindingDefs(prog, stmt.catchClause.variableDeclaration.name, stmt.catchClause.variableDeclaration, undefined, false, false, catchBlock.ops)
+          await emitBindingDefs(prog, stmt.catchClause.variableDeclaration.name, stmt.catchClause.variableDeclaration, undefined, false, false, catchBlock.ops)
         }
         if (finallyBlock) tryStack.push({ finallyId: finallyBlock.id })
-        const catchEnd = lowerStmt(stmt.catchClause.block, catchBlock.id)
+        const catchEnd = await lowerStmt(stmt.catchClause.block, catchBlock.id)
         if (finallyBlock) tryStack.pop()
         if (catchEnd !== undefined) addEdge(catchEnd, afterTry, finallyBlock ? "finally" : "seq")
       }
       if (finallyBlock && stmt.finallyBlock) {
-        const finEnd = lowerStmt(stmt.finallyBlock, finallyBlock.id)
+        const finEnd = await lowerStmt(stmt.finallyBlock, finallyBlock.id)
         if (finEnd !== undefined) addEdge(finEnd, merge.id, "seq")
       }
       tryDepth--
@@ -351,7 +351,7 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
     }
     if (ts.isWithStatement(stmt)) {
       blocks[curId]!.ops.push({ kind: "unmodeled", node: stmt, reason: "with statement" })
-      return lowerStmt(stmt.statement, curId)
+      return await lowerStmt(stmt.statement, curId)
     }
     blocks[curId]!.ops.push({ kind: "unmodeled", node: stmt, reason: `unsupported statement ${ts.SyntaxKind[stmt.kind]}` })
     return curId
@@ -361,9 +361,9 @@ export const buildCfg = (prog: DataflowProgram, fn: import("typescript").Functio
   if (fn.body) {
     let endId: number | undefined
     if (ts.isBlock(fn.body)) {
-      endId = lowerStmt(fn.body, entry.id)
+      endId = await lowerStmt(fn.body, entry.id)
     } else {
-      collectExprOps(prog, fn.body, entry.ops, false)
+      await collectExprOps(prog, fn.body, entry.ops, false)
       entry.ops.push({ kind: "return", node: fn.body, expr: fn.body })
       addEdge(entry.id, newBlock({ isExit: true }).id, "seq")
     }

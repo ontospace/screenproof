@@ -1,3 +1,4 @@
+import { mapAsync } from "../../lang/ts/async"
 import { childrenOf } from "./ir-children"
 import { collectExprsFromStmts } from "./lower-soundness-helpers"
 import { variable } from "./reference-shapes"
@@ -5,7 +6,7 @@ import type { IrExpr, IrFunction, IrStmt } from "./types"
 
 /** Visit direct operands in evaluation order. Binders and short-circuiting
  * nodes are handled by the caller when they introduce a new scope or path. */
-export const mapOperands = (e: IrExpr, map: (part: IrExpr) => IrExpr): IrExpr => {
+export const mapOperands = async (e: IrExpr, map: (part: IrExpr) => IrExpr | Promise<IrExpr>): Promise<IrExpr> => {
   switch (e.kind) {
     case "var":
     case "int":
@@ -17,43 +18,43 @@ export const mapOperands = (e: IrExpr, map: (part: IrExpr) => IrExpr): IrExpr =>
     case "raw":
       return e
     case "binop":
-      return { ...e, left: map(e.left), right: map(e.right) }
+      return { ...e, left: await map(e.left), right: await map(e.right) }
     case "unop":
     case "old":
-      return { ...e, expr: map(e.expr) }
+      return { ...e, expr: await map(e.expr) }
     case "ternary":
-      return { ...e, cond: map(e.cond), thenExpr: map(e.thenExpr), elseExpr: map(e.elseExpr) }
+      return { ...e, cond: await map(e.cond), thenExpr: await map(e.thenExpr), elseExpr: await map(e.elseExpr) }
     case "field":
     case "len":
     case "tupleItem":
     case "isVariant":
-      return { ...e, target: map(e.target) }
+      return { ...e, target: await map(e.target) }
     case "index":
-      return { ...e, target: map(e.target), index: map(e.index) }
+      return { ...e, target: await map(e.target), index: await map(e.index) }
     case "indexUpdate":
-      return { ...e, target: map(e.target), index: map(e.index), value: map(e.value) }
+      return { ...e, target: await map(e.target), index: await map(e.index), value: await map(e.value) }
     case "let":
-      return { ...e, value: map(e.value), ...(e.checks ? { checks: e.checks.map(map) } : {}), body: map(e.body) }
+      return { ...e, value: await map(e.value), ...(e.checks ? { checks: await mapAsync(e.checks, map) } : {}), body: await map(e.body) }
     case "seqInit":
-      return { ...e, len: map(e.len), guard: map(e.guard), body: map(e.body) }
+      return { ...e, len: await map(e.len), guard: await map(e.guard), body: await map(e.body) }
     case "mapInit":
-      return { ...e, target: map(e.target), body: map(e.body) }
+      return { ...e, target: await map(e.target), body: await map(e.body) }
     case "quant":
-      return { ...e, body: map(e.body) }
+      return { ...e, body: await map(e.body) }
     case "call":
-      return { ...e, args: e.args.map(map) }
+      return { ...e, args: await mapAsync(e.args, map) }
     case "seq":
     case "tuple":
     case "set":
-      return { ...e, elems: e.elems.map(map) }
+      return { ...e, elems: await mapAsync(e.elems, map) }
     case "map":
-      return { ...e, entries: e.entries.map(({ key, value }) => ({ key: map(key), value: map(value) })) }
+      return { ...e, entries: await mapAsync(e.entries, async ({ key, value }) => ({ key: await map(key), value: await map(value) })) }
     case "record":
-      return { ...e, fields: e.fields.map((f) => ({ ...f, value: map(f.value) })) }
+      return { ...e, fields: await mapAsync(e.fields, async (f) => ({ ...f, value: await map(f.value) })) }
     case "recordUpdate":
-      return { ...e, base: map(e.base), updates: e.updates.map((u) => ({ ...u, value: map(u.value) })) }
+      return { ...e, base: await map(e.base), updates: await mapAsync(e.updates, async (u) => ({ ...u, value: await map(u.value) })) }
     case "datatypeCtor":
-      return { ...e, args: e.args.map((a) => ({ ...a, value: map(a.value) })) }
+      return { ...e, args: await mapAsync(e.args, async (a) => ({ ...a, value: await map(a.value) })) }
   }
 }
 
@@ -62,21 +63,27 @@ type Fresh = (prefix: string) => string
 type Replace = { readonly from: IrExpr; readonly to: IrExpr }
 const renamed = (name: string, names: Names): string => names.get(name) ?? name
 
-export const renameCallExpr = (e: IrExpr, names: Names, fresh: Fresh, division?: "number" | "bigint", replace?: Replace, oldNames?: Names): IrExpr => {
+export const renameCallExpr = async (e: IrExpr, names: Names, fresh: Fresh, division?: "number" | "bigint", replace?: Replace, oldNames?: Names): Promise<IrExpr> => {
   if (replace && e === replace.from) return replace.to
-  const visit = (part: IrExpr, locals = names, entry = oldNames) => renameCallExpr(part, locals, fresh, division, replace, entry)
-  if (e.kind === "old" && oldNames) return visit(e.expr, oldNames)
+  const visit = async (part: IrExpr, locals = names, entry = oldNames) => await renameCallExpr(part, locals, fresh, division, replace, entry)
+  if (e.kind === "old" && oldNames) return await visit(e.expr, oldNames)
   if (e.kind === "var") return variable(renamed(e.name, names))
   if (e.kind === "mapInit") {
     const name = fresh("spCallLocal")
-    return { ...e, name, target: visit(e.target), body: visit(e.body, new Map(names).set(e.name, name)) }
+    return { ...e, name, target: await visit(e.target), body: await visit(e.body, new Map(names).set(e.name, name)) }
   }
   if (e.kind === "let" || e.kind === "seqInit") {
     const name = fresh("spCallLocal")
     const scoped = new Map(names).set(e.name, name)
     return e.kind === "let"
-      ? { ...e, name, value: visit(e.value), ...(e.checks ? { checks: e.checks.map((check) => visit(check, scoped)) } : {}), body: visit(e.body, scoped) }
-      : { ...e, name, len: visit(e.len), guard: visit(e.guard, scoped), body: visit(e.body, scoped) }
+      ? {
+          ...e,
+          name,
+          value: await visit(e.value),
+          ...(e.checks ? { checks: await mapAsync(e.checks, async (check) => await visit(check, scoped)) } : {}),
+          body: await visit(e.body, scoped),
+        }
+      : { ...e, name, len: await visit(e.len), guard: await visit(e.guard, scoped), body: await visit(e.body, scoped) }
   }
   if (e.kind === "quant") {
     const scoped = new Map(names)
@@ -87,62 +94,62 @@ export const renameCallExpr = (e: IrExpr, names: Names, fresh: Fresh, division?:
       atEntry?.set(binding.name, name)
       return { ...binding, name }
     })
-    return { ...e, vars, body: visit(e.body, scoped, atEntry) }
+    return { ...e, vars, body: await visit(e.body, scoped, atEntry) }
   }
-  if (e.kind === "binop" && e.op === "/" && division) return { ...e, left: visit(e.left), right: visit(e.right), division: e.division ?? division }
-  return mapOperands(e, (part) => visit(part))
+  if (e.kind === "binop" && e.op === "/" && division) return { ...e, left: await visit(e.left), right: await visit(e.right), division: e.division ?? division }
+  return await mapOperands(e, async (part) => await visit(part))
 }
 
-export const renameCallBody = (list: readonly IrStmt[], initial: Names, fresh: Fresh, division: "number" | "bigint", oldNames?: Names): readonly IrStmt[] => {
+export const renameCallBody = async (list: readonly IrStmt[], initial: Names, fresh: Fresh, division: "number" | "bigint", oldNames?: Names): Promise<readonly IrStmt[]> => {
   const names = new Map(initial)
-  const visit = (e: IrExpr) => renameCallExpr(e, names, fresh, division, undefined, oldNames)
-  const body = (b: readonly IrStmt[]) => renameCallBody(b, names, fresh, division, oldNames)
+  const visit = async (e: IrExpr) => await renameCallExpr(e, names, fresh, division, undefined, oldNames)
+  const body = async (b: readonly IrStmt[]) => await renameCallBody(b, names, fresh, division, oldNames)
   const declare = (raw: string): string => {
     const name = fresh("spCallLocal")
     names.set(raw, name)
     return name
   }
-  return list.map((s) => {
+  return await mapAsync(list, async (s) => {
     switch (s.kind) {
       case "varDecl": {
-        const init = s.init && visit(s.init)
+        const init = s.init && (await visit(s.init))
         return { ...s, name: declare(s.name), ...(init ? { init } : {}) }
       }
       case "ghost": {
-        const expr = visit(s.expr)
+        const expr = await visit(s.expr)
         return { ...s, name: s.declare ? declare(s.name) : renamed(s.name, names), expr }
       }
       case "havoc":
         return { ...s, target: declare(s.target) }
       case "assign": {
-        const receiver = s.referenceTarget && visit(s.referenceTarget)
+        const receiver = s.referenceTarget && (await visit(s.referenceTarget))
         const replace = s.referenceTarget && receiver ? { from: s.referenceTarget, to: receiver } : undefined
         return {
           ...s,
           target: renamed(s.target, names),
-          value: renameCallExpr(s.value, names, fresh, division, replace, oldNames),
-          ...(s.index ? { index: visit(s.index) } : {}),
+          value: await renameCallExpr(s.value, names, fresh, division, replace, oldNames),
+          ...(s.index ? { index: await visit(s.index) } : {}),
           ...(receiver ? { referenceTarget: receiver } : {}),
         }
       }
       case "assert":
       case "expr":
-        return { ...s, expr: visit(s.expr) }
+        return { ...s, expr: await visit(s.expr) }
       case "return":
-        return s.value ? { ...s, value: visit(s.value) } : s
+        return s.value ? { ...s, value: await visit(s.value) } : s
       case "if":
-        return { ...s, cond: visit(s.cond), thenBranch: body(s.thenBranch), ...(s.elseBranch ? { elseBranch: body(s.elseBranch) } : {}) }
+        return { ...s, cond: await visit(s.cond), thenBranch: await body(s.thenBranch), ...(s.elseBranch ? { elseBranch: await body(s.elseBranch) } : {}) }
       case "while":
         return {
           ...s,
-          cond: visit(s.cond),
-          invariants: s.invariants.map(visit),
-          decreases: s.decreases.map(visit),
-          body: body(s.body),
-          ...(s.step ? { step: body(s.step) } : {}),
+          cond: await visit(s.cond),
+          invariants: await mapAsync(s.invariants, visit),
+          decreases: await mapAsync(s.decreases, visit),
+          body: await body(s.body),
+          ...(s.step ? { step: await body(s.step) } : {}),
         }
       case "block":
-        return { ...s, stmts: body(s.stmts) }
+        return { ...s, stmts: await body(s.stmts) }
       case "break":
       case "continue":
         return s

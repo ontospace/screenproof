@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration, Node, SourceFile } from "typescript"
+import type { FunctionLikeDeclaration, Node, SourceFile } from "../../../lang/ts"
 import { buildCfg, type CfgOp, type DataflowProgram } from "../../../verify/ts-dataflow"
 import { VM, type Host } from "../nav/vm"
 import type { Scheduler } from "../nav/schedule"
@@ -20,7 +20,7 @@ interface Checkpoint {
 
 const cache = new WeakMap<DataflowProgram, WeakMap<Owner, ReadonlyMap<Node, Operation[]>>>()
 
-const operations = (program: DataflowProgram, owner: Owner): ReadonlyMap<Node, Operation[]> => {
+const operations = async (program: DataflowProgram, owner: Owner): Promise<ReadonlyMap<Node, Operation[]>> => {
   const { ts } = program
   const graphs = cache.get(program) ?? new WeakMap<Owner, ReadonlyMap<Node, Operation[]>>()
   cache.set(program, graphs)
@@ -29,7 +29,7 @@ const operations = (program: DataflowProgram, owner: Owner): ReadonlyMap<Node, O
   const root = ts.isSourceFile(owner)
     ? ts.factory.createFunctionExpression(undefined, undefined, undefined, undefined, [], undefined, ts.factory.createBlock(owner.statements))
     : owner
-  const graph = buildCfg(program, root)
+  const graph = await buildCfg(program, root)
   const indexed = new Map<Node, Operation[]>()
   const index = (block: number, ops: readonly CfgOp[]): void => {
     for (const operation of ops) {
@@ -54,13 +54,13 @@ export class PolicyVM extends VM {
     super(program, schedule, host, site, 9000)
   }
 
-  override step(node: Node): void {
-    super.step(node)
+  override async step(node: Node): Promise<void> {
+    await super.step(node)
     let parent: Node | undefined = node
     while (parent && !this.ts.isSourceFile(parent) && !this.ts.isFunctionLike(parent)) parent = parent.parent
     if (parent === undefined) return
     const owner = parent as Owner
-    const entries = operations(this.program, owner).get(node)
+    const entries = (await operations(this.program, owner)).get(node)
     if (entries === undefined) return
     for (const { block, kind } of entries) {
       // A source node can describe both CFG assumptions. The actual branch

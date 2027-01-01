@@ -1,4 +1,4 @@
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { STATUS, term, units } from "./model"
 import type { FetchHost } from "./host"
 import type { BodyValue } from "./stream-values"

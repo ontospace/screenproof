@@ -2,7 +2,8 @@
 // graph with separate ordinary and abrupt exits. The abstract store is the
 // portion reachable from the prior state. Its frame is preserved until a
 // possibly aliasing write or call. A fresh return cannot cause a bailout.
-import type { Expression, Statement, Node, ReturnStatement, FunctionLikeDeclaration } from "typescript"
+import { reduceAsync } from "../../../lang/ts/async"
+import type { Expression, Statement, Node, ReturnStatement, FunctionLikeDeclaration } from "../../../lang/ts"
 import type { DataflowProgram } from "../../ts-dataflow"
 import { updaterEffects } from "./updater-effects"
 import { unwrapExpr } from "../../ast-utils"
@@ -15,42 +16,45 @@ type Op =
 export type Exit = { node: Node; guard?: Node; fresh: boolean; changed: boolean }
 export type Frame = { exits: Exit[]; open: boolean }
 
-const lower = (p: DataflowProgram, fn: FunctionLikeDeclaration): Op => {
+const lower = async (p: DataflowProgram, fn: FunctionLikeDeclaration): Promise<Op> => {
   const { ts } = p
   const { evaluate: changes, declarations } = updaterEffects(p)
   const step = (possible: boolean, next: Op): Op => ({ kind: "step", changes: possible, next })
-  const returned = (node: ReturnStatement | Expression, raw: Expression | undefined, guard?: Node): Op => {
+  const returned = async (node: ReturnStatement | Expression, raw: Expression | undefined, guard?: Node): Promise<Op> => {
     const e = raw && unwrapExpr(ts, raw)
     if (e && ts.isConditionalExpression(e))
-      return step(changes(e.condition), { kind: "fork", choices: [returned(node, e.whenTrue, guard ?? e.condition), returned(node, e.whenFalse, guard ?? e.condition)] })
+      return step(await changes(e.condition), {
+        kind: "fork",
+        choices: [await returned(node, e.whenTrue, guard ?? e.condition), await returned(node, e.whenFalse, guard ?? e.condition)],
+      })
     return {
       kind: "return",
       fresh: !!e && (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e) || ts.isFunctionExpression(e) || ts.isArrowFunction(e)),
-      changes: !!e && changes(e),
+      changes: !!e && (await changes(e)),
       node,
       guard,
     }
   }
-  const statement = (s: Statement, next: Op, guard?: Node): Op => {
-    if (ts.isBlock(s)) return s.statements.reduceRight<Op>((tail, part) => statement(part, tail, guard), next)
+  const statement = async (s: Statement, next: Op, guard?: Node): Promise<Op> => {
+    if (ts.isBlock(s)) return await reduceAsync<Statement, Op>(s.statements.toReversed(), async (tail, part) => await statement(part, tail, guard), next)
     if (ts.isIfStatement(s))
-      return step(changes(s.expression), {
+      return step(await changes(s.expression), {
         kind: "fork",
-        choices: [statement(s.thenStatement, next, s.expression), s.elseStatement ? statement(s.elseStatement, next, s.expression) : next],
+        choices: [await statement(s.thenStatement, next, s.expression), s.elseStatement ? await statement(s.elseStatement, next, s.expression) : next],
       })
-    if (ts.isReturnStatement(s)) return returned(s, s.expression, guard)
+    if (ts.isReturnStatement(s)) return await returned(s, s.expression, guard)
     if (ts.isThrowStatement(s)) return { kind: "throw" }
-    if (ts.isExpressionStatement(s)) return step(changes(s.expression), next)
-    if (ts.isVariableStatement(s)) return step(declarations(s), next)
+    if (ts.isExpressionStatement(s)) return step(await changes(s.expression), next)
+    if (ts.isVariableStatement(s)) return step(await declarations(s), next)
     if (ts.isEmptyStatement(s)) return next
     return { kind: "open" }
   }
-  return fn.body ? (ts.isBlock(fn.body) ? statement(fn.body, { kind: "fallthrough" }) : returned(fn.body, fn.body)) : { kind: "open" }
+  return fn.body ? (ts.isBlock(fn.body) ? await statement(fn.body, { kind: "fallthrough" }) : await returned(fn.body, fn.body)) : { kind: "open" }
 }
 
-export const updaterFrame = (p: DataflowProgram, fn: FunctionLikeDeclaration): Frame => {
+export const updaterFrame = async (p: DataflowProgram, fn: FunctionLikeDeclaration): Promise<Frame> => {
   const seen = new Map<Op, boolean>()
-  const work: [Op, boolean][] = [[lower(p, fn), false]]
+  const work: [Op, boolean][] = [[await lower(p, fn), false]]
   const result: Frame = { exits: [], open: false }
   for (let i = 0; i < work.length; i++) {
     const [op, dirty] = work[i]!

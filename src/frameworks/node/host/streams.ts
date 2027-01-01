@@ -1,5 +1,5 @@
 import { TextEncoder } from "node:util"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { attach, emit, emitter, targetEmitter } from "./emitter"
 import { RuntimeThrow, STREAM, callable, constructor, isRef, isText, seq, textOf, type Code, type EmitterState, type FlowOp, type Ref, type StreamState, type Value } from "./model"
 import { describe } from "./runtime"
@@ -99,7 +99,7 @@ export const destroyStream = (vm: Vm, ref: Ref, error: Value, node: Node): Ref =
     r.pipeOps.push({ kind: "DestinationDestroyed", destination: ref.id, error: r.identity(error) })
     r.record(node, "destroy with error", { stream: ref.id, error: describe(error) })
   }
-  const forward = r.internal("internal stream close", [ref, error], function* () {
+  const forward = r.internal("internal stream close", [ref, error], async function* () {
     if (error !== undefined && error !== null) yield* emit(vm, ref, "error", [error], node)
     yield* emit(vm, ref, "close", [], node)
     for (const link of [...resource.pipeLinks, ...resource.incoming]) {
@@ -112,7 +112,7 @@ export const destroyStream = (vm: Vm, ref: Ref, error: Value, node: Node): Ref =
   return ref
 }
 
-const finish = function* (vm: Vm, ref: Ref, node: Node): Code<void> {
+const finish = async function* (vm: Vm, ref: Ref, node: Node): Code<void> {
   const r = vm.runtime
   const state = stateOf(vm, ref, node)
   const object = r.object(ref).emitter!
@@ -130,7 +130,7 @@ const finish = function* (vm: Vm, ref: Ref, node: Node): Code<void> {
 
 const scheduleFinish = (vm: Vm, ref: Ref, callback: Value, node: Node): void => {
   const r = vm.runtime
-  const op = r.internal("internal after write", [ref, callback], function* () {
+  const op = r.internal("internal after write", [ref, callback], async function* () {
     yield* finish(vm, ref, node)
     if (callable(callback)) yield* vm.invoke(callback, [], undefined, node)
     return undefined
@@ -138,7 +138,7 @@ const scheduleFinish = (vm: Vm, ref: Ref, callback: Value, node: Node): void => 
   r.enqueue("NextTick", op, [], node)
 }
 
-export const flush = function* (vm: Vm, ref: Ref): Code<void> {
+export const flush = async function* (vm: Vm, ref: Ref): Code<void> {
   const r = vm.runtime
   const object = r.object(ref)
   const state = object.stream!
@@ -150,7 +150,7 @@ export const flush = function* (vm: Vm, ref: Ref): Code<void> {
   state.writing = true
   let sync = true
   let used = false
-  const done = r.internal("internal write completion", [ref, callback, chunk], function* (args) {
+  const done = r.internal("internal write completion", [ref, callback, chunk], async function* (args) {
     if (used) return destroyStream(vm, ref, r.error("Callback called multiple times", "ERR_MULTIPLE_CALLBACK"), node)
     used = true
     state.writing = false
@@ -159,7 +159,7 @@ export const flush = function* (vm: Vm, ref: Ref): Code<void> {
     state.operations.push({ kind: "Complete", bytes: size })
     r.record(node, "write completed", { stream: ref.id, bytes: size, buffered: state.buffered })
     if (args[0] !== undefined && args[0] !== null) {
-      const failed = r.internal("internal failed write", [ref, callback, args[0]], function* () {
+      const failed = r.internal("internal failed write", [ref, callback, args[0]], async function* () {
         if (callable(callback)) yield* vm.invoke(callback, [args[0]], undefined, node)
         destroyStream(vm, ref, args[0], node)
         return undefined
@@ -179,7 +179,7 @@ export const flush = function* (vm: Vm, ref: Ref): Code<void> {
   const transport = object.emitter!.transport
   if (transport === "Transform" || transport === "PassThrough") {
     const readBefore = state.readLength
-    const transformed = r.internal("internal transform result", [ref, done], function* (args) {
+    const transformed = r.internal("internal transform result", [ref, done], async function* (args) {
       if (args[0] !== undefined && args[0] !== null) return yield* vm.invoke(done, [args[0]], undefined, node)
       if (args[1] !== undefined && args[1] !== null) readPush(vm, ref, args[1], node)
       if (state.readDone) r.enqueue("NextTick", done, [], node)
@@ -200,7 +200,7 @@ export const flush = function* (vm: Vm, ref: Ref): Code<void> {
   sync = false
 }
 
-export const write = function* (vm: Vm, ref: Ref, value: Value, encoding: Value, callback: Value, node: Node, report = true): Code<boolean> {
+export const write = async function* (vm: Vm, ref: Ref, value: Value, encoding: Value, callback: Value, node: Node, report = true): Code<boolean> {
   const r = vm.runtime
   const object = r.object(ref)
   const state = stateOf(vm, ref, node)
@@ -232,7 +232,7 @@ export const write = function* (vm: Vm, ref: Ref, value: Value, encoding: Value,
   return room && !object.emitter!.destroyed
 }
 
-export const endStream = function* (vm: Vm, ref: Ref, args: readonly Value[], node: Node): Code<Ref> {
+export const endStream = async function* (vm: Vm, ref: Ref, args: readonly Value[], node: Node): Code<Ref> {
   const state = stateOf(vm, ref, node)
   const callback = args.find(callable)
   const chunk = args[0]
@@ -270,7 +270,7 @@ export const resume = (vm: Vm, ref: Ref, node: Node): Ref => {
   state.flowing = true
   if (state.flushing) return ref
   state.flushing = true
-  const callback = r.internal("internal readable flow", [ref], function* () {
+  const callback = r.internal("internal readable flow", [ref], async function* () {
     const alive = (): boolean => !r.object(ref).emitter!.destroyed && state.flowing && !state.flowBlocked
     try {
       while (alive()) {
@@ -312,7 +312,7 @@ export const resume = (vm: Vm, ref: Ref, node: Node): Ref => {
 
 export const streamMethods = new Set(["write", "end", "destroy", "push", "resume", "pause", "connect"])
 
-export const invokeStream = function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
+export const invokeStream = async function* (vm: Vm, ref: Ref, method: string, args: readonly Value[], node: Node): Code<Value> {
   const r = vm.runtime
   const target = targetEmitter(r, ref, node)
   if (method === "destroy") return destroyStream(vm, target, args[0], node)
@@ -332,7 +332,7 @@ export const invokeStream = function* (vm: Vm, ref: Ref, method: string, args: r
     case "connect": {
       const callback = args.find(callable)
       if (callback !== undefined) yield* attach(vm, target, "connect", callback, node, true, false, true)
-      const open = r.internal("internal socket connect", [target], function* () {
+      const open = r.internal("internal socket connect", [target], async function* () {
         if (r.object(target).emitter!.destroyed) return undefined
         if (r.choose("socket connect completion", 2) === 1) {
           const error = r.error("connect ECONNREFUSED", "ECONNREFUSED")

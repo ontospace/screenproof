@@ -1,4 +1,6 @@
-import type * as ts from "typescript"
+import { flatMapAsync, forEachChildAsync } from "../lang/ts/async"
+import { isTypeOnlyImport } from "../lang/ts/compat"
+import type * as ts from "../lang/ts"
 import type { I18nKeyUse, I18nOpenObligation } from "../check/i18n/types"
 import type { TsModule } from "../verify/ast-utils"
 import { createDataflowProgram, type DataflowFile, type DataflowProgram } from "../verify/ts-dataflow/index"
@@ -32,7 +34,7 @@ interface ModuleInfo {
 const AMBIENT_NAMES = new Set(["t", "i18n", "i18next", "intl"])
 const I18N_MODULE_NAME = /(?:^|[/@])(?:i18n|localization|translations?)(?:$|\/)/i
 
-const discoverModules = (prog: DataflowProgram, files: readonly ts.SourceFile[], legacy: boolean): Map<ts.SourceFile, ModuleInfo> => {
+const discoverModules = async (prog: DataflowProgram, files: readonly ts.SourceFile[], legacy: boolean): Promise<Map<ts.SourceFile, ModuleInfo>> => {
   const { ts: api, checker } = prog
   const moduleSet = new Set(files)
   const result = new Map<ts.SourceFile, ModuleInfo>()
@@ -40,24 +42,25 @@ const discoverModules = (prog: DataflowProgram, files: readonly ts.SourceFile[],
     const dependencies = new Set<ts.SourceFile>()
     let direct = legacy && !file.isDeclarationFile
     for (const statement of file.statements) {
-      if (api.isImportDeclaration(statement) && statement.importClause?.isTypeOnly) continue
+      if (api.isImportDeclaration(statement) && isTypeOnlyImport(statement.importClause)) continue
       if (api.isExportDeclaration(statement) && statement.isTypeOnly) continue
       if (api.isImportDeclaration(statement) || api.isExportDeclaration(statement)) {
         const spec = statement.moduleSpecifier
         if (!spec || !api.isStringLiteralLike(spec)) continue
-        const dependency = checker.getSymbolAtLocation(spec)?.declarations?.find(api.isSourceFile)
+        const dependency = (await checker.getSymbolAtLocation(spec))?.declarations?.find(api.isSourceFile)
         if (dependency && moduleSet.has(dependency)) dependencies.add(dependency)
         else if (translationPackage(spec.text) || I18N_MODULE_NAME.test(spec.text)) direct = true
       }
     }
-    const visit = (node: ts.Node): void => {
+    const visit = async (node: ts.Node): Promise<void> => {
       if (direct) return
       if (api.isCallExpression(node)) {
         const { expression, arguments: args } = node
         if (
           args[0] &&
           api.isStringLiteralLike(args[0]) &&
-          (expression.kind === api.SyntaxKind.ImportKeyword || (api.isIdentifier(expression) && expression.text === "require" && !checker.getSymbolAtLocation(expression))) &&
+          (expression.kind === api.SyntaxKind.ImportKeyword ||
+            (api.isIdentifier(expression) && expression.text === "require" && !(await checker.getSymbolAtLocation(expression)))) &&
           translationPackage(args[0].text)
         )
           direct = true
@@ -68,24 +71,24 @@ const discoverModules = (prog: DataflowProgram, files: readonly ts.SourceFile[],
           (api.isCallExpression(parent) && parent.expression === node) ||
           ((api.isPropertyAccessExpression(parent) || api.isElementAccessExpression(parent)) && parent.expression === node)
         ) {
-          const symbol = checker.getSymbolAtLocation(node)
+          const symbol = await checker.getSymbolAtLocation(node)
           const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0]
           if (!decl || decl.getSourceFile().isDeclarationFile || (api.getCombinedModifierFlags(decl as ts.Declaration) & api.ModifierFlags.Ambient) !== 0) direct = true
         }
       }
-      api.forEachChild(node, visit)
+      await forEachChildAsync(node, visit)
     }
-    if (!direct && !file.isDeclarationFile) visit(file)
+    if (!direct && !file.isDeclarationFile) await visit(file)
     result.set(file, { dependencies: [...dependencies], direct, external: api.isExternalModule(file) })
   }
   return result
 }
 
-const initialize = (
+const initialize = async (
   execution: Execution,
   modules: ReadonlyMap<ts.SourceFile, ModuleInfo>,
   root: ts.SourceFile
-): { readonly rows: readonly Completion[]; readonly order: readonly ts.SourceFile[] } => {
+): Promise<{ readonly rows: readonly Completion[]; readonly order: readonly ts.SourceFile[] }> => {
   const pending = new Set<ts.SourceFile>()
   const done = new Set<ts.SourceFile>()
   const order: ts.SourceFile[] = []
@@ -107,28 +110,24 @@ const initialize = (
   for (const file of order) {
     const ctx = { execution, env: execution.modules.get(file)!, depth: 0 }
     for (const diagnostic of execution.program.program.getSyntacticDiagnostics(file)) {
-      markOpen(ctx, file, `TypeScript could not parse source in the translation module: ${execution.program.ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}.`)
+      markOpen(ctx, file, `TypeScript could not parse source in the translation module: ${diagnostic.text}.`)
     }
-    rows = cap(
-      ctx,
-      file,
-      rows.flatMap((row) => (row.kind === "next" ? executeSourceFile(ctx, row.state) : [row]))
-    )
+    rows = cap(ctx, file, await flatMapAsync(rows, async (row) => (row.kind === "next" ? await executeSourceFile(ctx, row.state) : [row])))
     if (execution.exhausted || rows.every((row) => row.kind !== "next")) break
   }
   return { rows, order }
 }
 
 /** Lower project modules and execute finite translation-key paths over lexical cells and an alias-aware heap. */
-export const lowerI18nProgram = (options: I18nProgramOptions): LoweredI18nProgram => {
-  const prog = createDataflowProgram(options.ts, options.files)
+export const lowerI18nProgram = async (options: I18nProgramOptions): Promise<LoweredI18nProgram> => {
+  const prog = await createDataflowProgram(options.ts, options.files)
   const paths = new Map<ts.SourceFile, string>()
   for (const input of options.files) {
     const file = prog.getSourceFile(input.path)
     if (file) paths.set(file, input.path)
   }
   const legacy = options.legacy ?? false
-  const modules = discoverModules(prog, [...paths.keys()], legacy)
+  const modules = await discoverModules(prog, [...paths.keys()], legacy)
   const involved = new Set([...modules].filter(([, info]) => info.direct).map(([file]) => file))
   let changed = true
   while (changed) {
@@ -165,10 +164,10 @@ export const lowerI18nProgram = (options: I18nProgramOptions): LoweredI18nProgra
       markOpen(ctx, file, "Translation analysis was cancelled.")
       break
     }
-    const { rows, order } = initialize(execution, modules, file)
+    const { rows, order } = await initialize(execution, modules, file)
     for (const row of rows) {
       if (row.kind !== "next" || execution.exhausted) continue
-      exploreI18nEntries(ctx, row.state, file, order, (source) => modules.get(source)?.external ?? true)
+      await exploreI18nEntries(ctx, row.state, file, order, (source) => modules.get(source)?.external ?? true)
     }
     steps += execution.steps
   }

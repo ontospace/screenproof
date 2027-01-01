@@ -8,7 +8,7 @@ import { runAutoExtractAudit } from "../src/verify/auto-extract-audit"
 import { verifySystemsDeep } from "../src/verify/deep/systems/index"
 
 const rule = "a11y/contrast"
-const audit = (css: string) =>
+const audit = async (css: string) =>
   runAutoExtractAudit({
     project: { rootDir: "/screenproof-css-fixture", files: ["paint.css"], readFile: () => css },
     enabledRuleIds: new Set([rule]),

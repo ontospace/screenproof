@@ -33,7 +33,7 @@ export const runFocusAnalysis = async (opts: AnalysisInput): Promise<AnalysisRep
     if (selectedFiles.has(file))
       findings.push({ code: FOCUS_RULE_ID, severity: "inconclusive", level: "unverified", location: file, message: "Dialog focus source is unavailable in the project snapshot." })
   }
-  const graphs = extractProjectFocusGraphs({ files: codeFiles, selectedFiles, ts, maxStates: opts.maxStates, timeoutMs: opts.timeoutMs, signal: opts.signal })
+  const graphs = await extractProjectFocusGraphs({ files: codeFiles, selectedFiles, ts, maxStates: opts.maxStates, timeoutMs: opts.timeoutMs, signal: opts.signal })
   if (graphs.length === 0 && findings.length === 0) return report
   coveredRuleIds.add(FOCUS_RULE_ID)
   trustBoundary.push({

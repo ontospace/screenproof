@@ -2,7 +2,7 @@ import { test, expect } from "bun:test"
 import { verifyReconcileHydration } from "../src/verify/deep/react-tree/reconcile-hydration"
 
 const code = "react-flight-non-serializable-prop"
-const render = (attrs: string, setup = "", children = "") =>
+const render = async (attrs: string, setup = "", children = "") =>
   verifyReconcileHydration([
     { path: "Widget.tsx", code: '"use client";export function Widget(props:Record<string,unknown>){return <div/>}' },
     { path: "Server.tsx", code: `import {Widget} from "./Widget";export function Server(){${setup}return <Widget ${attrs}>${children}</Widget>}` },

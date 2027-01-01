@@ -1,3 +1,4 @@
+import { mapAsync } from "../lang/ts/async"
 import type { Atom, ReactiveFunction, ReactiveObject, ReactiveProgram, ReactiveStatement, ReactiveValue, Term } from "./symbolic-reactive-program"
 import { binary, intrinsic, unary } from "./symbolic-reactive-primitives"
 
@@ -26,9 +27,9 @@ export interface ReactiveRuntime {
   properties?: {
     readonly read: (object: ReactiveObject, key: string) => void
     readonly write: (object: ReactiveObject, key: string, value: ReactiveValue) => void
-    readonly absent: (term: Term) => boolean
+    readonly absent: (term: Term) => Promise<boolean>
   }
-  deferredRequest?: (name: string, args: readonly ReactiveValue[]) => ReactiveValue
+  deferredRequest?: (name: string, args: readonly ReactiveValue[]) => Promise<ReactiveValue>
   externalLimit?: (value: number, limit: ReactiveObject) => boolean
   readonly externals: ReadonlyMap<string, ReactiveValue>
   readonly events: ReactiveEvent[]
@@ -115,12 +116,12 @@ const assign = (id: string, cell: boolean, value: ReactiveValue, ctx: ReactiveRu
   return value
 }
 
-const evaluateBinary = (term: Extract<Term, { kind: "binary" }>, ctx: ReactiveRuntime, frame: Frame): ReactiveValue => {
-  const a = evaluate(term.left, ctx, frame)
-  if (term.op === "&&") return a ? evaluate(term.right, ctx, frame) : a
-  if (term.op === "||") return a ? a : evaluate(term.right, ctx, frame)
-  if (term.op === "??") return a ?? evaluate(term.right, ctx, frame)
-  const b = evaluate(term.right, ctx, frame)
+const evaluateBinary = async (term: Extract<Term, { kind: "binary" }>, ctx: ReactiveRuntime, frame: Frame): Promise<ReactiveValue> => {
+  const a = await evaluate(term.left, ctx, frame)
+  if (term.op === "&&") return a ? await evaluate(term.right, ctx, frame) : a
+  if (term.op === "||") return a ? a : await evaluate(term.right, ctx, frame)
+  if (term.op === "??") return a ?? (await evaluate(term.right, ctx, frame))
+  const b = await evaluate(term.right, ctx, frame)
   if (term.op === ",") return b
   if (term.op === "<" && typeof a === "number" && isReactiveObject(b) && ctx.externalLimit) return ctx.externalLimit(a, b)
   if (term.op === "===" || term.op === "!==") return term.op === "===" ? a === b : a !== b
@@ -128,11 +129,11 @@ const evaluateBinary = (term: Extract<Term, { kind: "binary" }>, ctx: ReactiveRu
   return binary(term.op, primitive(a), primitive(b))
 }
 
-const record = (term: Extract<Term, { kind: "record" }>, ctx: ReactiveRuntime, frame: Frame): ReactiveValue => {
+const record = async (term: Extract<Term, { kind: "record" }>, ctx: ReactiveRuntime, frame: Frame): Promise<ReactiveValue> => {
   const fields = new Map<string, ReactiveValue>()
   let length = 0
   for (const field of term.fields) {
-    const value = evaluate(field.value, ctx, frame)
+    const value = await evaluate(field.value, ctx, frame)
     if (!field.spread) fields.set(term.array ? String(length++) : field.key, value)
     else if (isReactiveObject(value)) {
       if (term.array && !value.array) throw new OpaqueReactiveExecution("Spread of a value with unknown iterator")
@@ -148,7 +149,7 @@ const record = (term: Extract<Term, { kind: "record" }>, ctx: ReactiveRuntime, f
   return makeRecord(ctx, fields, term.array)
 }
 
-export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { locals: new Map() }): ReactiveValue => {
+export const evaluate = async (term: Term, ctx: ReactiveRuntime, frame: Frame = { locals: new Map() }): Promise<ReactiveValue> => {
   consume(ctx)
   switch (term.kind) {
     case "literal":
@@ -170,30 +171,30 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
       if (!fn || ctx.evaluating.has(term.id)) throw new OpaqueReactiveExecution("Recursive or inaccessible derivation")
       ctx.evaluating.add(term.id)
       try {
-        return executeReactiveFunction(ctx, fn, [])
+        return await executeReactiveFunction(ctx, fn, [])
       } finally {
         ctx.evaluating.delete(term.id)
       }
     }
     case "unary": {
-      const value = evaluate(term.value, ctx, frame)
+      const value = await evaluate(term.value, ctx, frame)
       if (term.op === "!") return !value
       if (term.op === "typeof") return typeof value
       if (term.op === "void") return undefined
       return unary(term.op, primitive(value))
     }
     case "binary":
-      return evaluateBinary(term, ctx, frame)
+      return await evaluateBinary(term, ctx, frame)
     case "choose":
-      return evaluate(evaluate(term.test, ctx, frame) ? term.yes : term.no, ctx, frame)
+      return await evaluate((await evaluate(term.test, ctx, frame)) ? term.yes : term.no, ctx, frame)
     case "assign":
       if (term.shared && ctx.deferredRequest && ctx.shared.has(term.id)) {
-        const v = evaluate(term.value, ctx, frame)
+        const v = await evaluate(term.value, ctx, frame)
         ctx.shared.set(term.id, v)
         return v
       }
       if (term.shared) throw new OpaqueReactiveExecution("Write of shared mutable state across callbacks")
-      return assign(term.id, term.signal, evaluate(term.value, ctx, frame), ctx, frame)
+      return assign(term.id, term.signal, await evaluate(term.value, ctx, frame), ctx, frame)
     case "increment": {
       if (term.shared && ctx.deferredRequest && ctx.shared.has(term.id)) {
         const previous = Number(primitive(ctx.shared.get(term.id)))
@@ -213,13 +214,10 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
     case "operation": {
       if (term.operation === "external-await") {
         if (!ctx.deferredRequest) throw new OpaqueReactiveExecution("External request has no modeled result")
-        return ctx.deferredRequest(
-          term.name,
-          term.args.map((arg) => evaluate(arg, ctx, frame))
-        )
+        return await ctx.deferredRequest(term.name, await mapAsync(term.args, async (arg) => await evaluate(arg, ctx, frame)))
       }
       if (term.operation === "either") {
-        const value = term.args.map((arg) => evaluate(arg, ctx, frame))[0]
+        const value = (await mapAsync(term.args, async (arg) => await evaluate(arg, ctx, frame)))[0]
         if (term.name === "Either.isLeft" || term.name === "Either.isRight") {
           if (!isReactiveObject(value)) throw new OpaqueReactiveExecution("Unknown Either argument")
           return value.fields.get("_tag") === (term.name === "Either.isLeft" ? "Left" : "Right")
@@ -239,12 +237,12 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
         if (cb?.kind !== "closure") throw new OpaqueReactiveExecution("Batch callback did not resolve")
         ctx.events.push({ kind: "begin-batch" })
         try {
-          return executeReactiveFunction(ctx, cb.fn, [], frame)
+          return await executeReactiveFunction(ctx, cb.fn, [], frame)
         } finally {
           ctx.events.push({ kind: "end-batch" })
         }
       }
-      for (const arg of term.args) if (arg.kind !== "closure") evaluate(arg, ctx, frame)
+      for (const arg of term.args) if (arg.kind !== "closure") await evaluate(arg, ctx, frame)
       if (term.operation === "rxjs") throw new OpaqueReactiveExecution("RxJS scheduling lies outside a synchronous signal flush")
       if (term.operation === "defer" || term.operation === "fetch" || term.operation === "controller" || term.operation === "response-text" || term.operation === "abort") {
         throw new OpaqueReactiveExecution(`Async operation ${term.name} can suspend this flush`)
@@ -253,16 +251,16 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
     }
     case "mutate":
       if (ctx.properties && term.op === "=" && term.args.length === 2) {
-        const object = evaluate(term.receiver, ctx, frame)
-        const key = String(primitive(evaluate(term.args[0]!, ctx, frame)))
-        const value = evaluate(term.args[1]!, ctx, frame)
+        const object = await evaluate(term.receiver, ctx, frame)
+        const key = String(primitive(await evaluate(term.args[0]!, ctx, frame)))
+        const value = await evaluate(term.args[1]!, ctx, frame)
         if (!isReactiveObject(object)) throw new OpaqueReactiveExecution("Non-object receiver in property replay")
         ctx.properties.write(object, key, value)
         return value
       }
       if (ctx.deferredRequest && term.op === "push-spread") {
-        const dst = evaluate(term.receiver, ctx, frame)
-        const src = evaluate(term.args[0]!, ctx, frame)
+        const dst = await evaluate(term.receiver, ctx, frame)
+        const src = await evaluate(term.args[0]!, ctx, frame)
         if (isReactiveObject(dst) && dst.array && dst.fields instanceof Map && isReactiveObject(src) && src.array) {
           let length = Number(dst.fields.get("length"))
           const added = Number(src.fields.get("length"))
@@ -275,11 +273,11 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
       }
       throw new OpaqueReactiveExecution("Heap mutation can affect reactive tracking outside the primitive cell model")
     case "record":
-      return record(term, ctx, frame)
+      return await record(term, ctx, frame)
     case "property": {
-      const base = evaluate(term.object, ctx, frame)
+      const base = await evaluate(term.object, ctx, frame)
       if (term.optional && base == null) return undefined
-      const key = String(primitive(evaluate(term.key, ctx, frame)))
+      const key = String(primitive(await evaluate(term.key, ctx, frame)))
       if (isReactiveObject(base) && base.fields.has(key)) {
         ctx.properties?.read(base, key)
         return base.fields.get(key)
@@ -289,14 +287,9 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
       throw new OpaqueReactiveExecution(`Property ${key} is not a known own property`)
     }
     case "call":
-      return executeReactiveFunction(
-        ctx,
-        term.fn,
-        term.args.map((arg) => evaluate(arg, ctx, frame)),
-        frame
-      )
+      return await executeReactiveFunction(ctx, term.fn, await mapAsync(term.args, async (arg) => await evaluate(arg, ctx, frame)), frame)
     case "intrinsic": {
-      const args = term.args.map((arg) => evaluate(arg, ctx, frame))
+      const args = await mapAsync(term.args, async (arg) => await evaluate(arg, ctx, frame))
       if (term.name === "encodeURIComponent") {
         const value = primitive(args[0])
         try {
@@ -315,20 +308,20 @@ export const evaluate = (term: Term, ctx: ReactiveRuntime, frame: Frame = { loca
       const previous = ctx.tracking
       ctx.tracking = false
       try {
-        return evaluate(term.value, ctx, frame)
+        return await evaluate(term.value, ctx, frame)
       } finally {
         ctx.tracking = previous
       }
     }
     case "await": {
-      const v = evaluate(term.value, ctx, frame)
+      const v = await evaluate(term.value, ctx, frame)
       ctx.events.push({ kind: "await" })
       ctx.tracking = false
       return v
     }
     case "opaque": {
-      if (ctx.properties?.absent(term)) return undefined
-      for (const arg of term.args ?? []) evaluate(arg, ctx, frame)
+      if (await ctx.properties?.absent(term)) return undefined
+      for (const arg of term.args ?? []) await evaluate(arg, ctx, frame)
       throw new OpaqueReactiveExecution(term.reason)
     }
   }
@@ -338,15 +331,15 @@ interface Returned {
   readonly value: ReactiveValue
   readonly exitLoop?: true
 }
-const executeBlock = (body: readonly ReactiveStatement[], ctx: ReactiveRuntime, frame: Frame): Returned | undefined => {
+const executeBlock = async (body: readonly ReactiveStatement[], ctx: ReactiveRuntime, frame: Frame): Promise<Returned | undefined> => {
   for (const s of body) {
     if (s.kind === "break") return { value: undefined, exitLoop: true }
     if (s.kind === "if") {
-      const val = executeBlock(evaluate(s.test, ctx, frame) ? s.yes : s.no, ctx, frame)
+      const val = await executeBlock((await evaluate(s.test, ctx, frame)) ? s.yes : s.no, ctx, frame)
       if (val) return val
     } else if (s.kind === "loop") {
-      while (evaluate(s.test, ctx, frame)) {
-        const val = executeBlock(s.body, ctx, frame) ?? executeBlock(s.after, ctx, frame)
+      while (await evaluate(s.test, ctx, frame)) {
+        const val = (await executeBlock(s.body, ctx, frame)) ?? (await executeBlock(s.after, ctx, frame))
         if (val?.exitLoop) break
         if (val !== undefined) return val
       }
@@ -354,13 +347,13 @@ const executeBlock = (body: readonly ReactiveStatement[], ctx: ReactiveRuntime, 
       let pending: Returned | undefined
       let failure: { error: unknown } | undefined
       try {
-        pending = executeBlock(s.body, ctx, frame)
+        pending = await executeBlock(s.body, ctx, frame)
       } catch (error) {
         if (!(error instanceof ReactiveThrow) || s.catchBody === undefined) failure = { error }
         else {
           if (s.catchId !== undefined) frame.locals.set(s.catchId, error.value)
           try {
-            pending = executeBlock(s.catchBody, ctx, frame)
+            pending = await executeBlock(s.catchBody, ctx, frame)
           } catch (failureInCatch) {
             failure = { error: failureInCatch }
           }
@@ -368,13 +361,13 @@ const executeBlock = (body: readonly ReactiveStatement[], ctx: ReactiveRuntime, 
       }
       if (failure?.error instanceof OpaqueReactiveExecution) throw failure.error
       if (s.finallyBody !== undefined) {
-        const final = executeBlock(s.finallyBody, ctx, frame)
+        const final = await executeBlock(s.finallyBody, ctx, frame)
         if (final !== undefined) return final
       }
       if (failure !== undefined) throw failure.error
       if (pending !== undefined) return pending
     } else {
-      const v = evaluate(s.value, ctx, frame)
+      const v = await evaluate(s.value, ctx, frame)
       if (s.kind === "local") frame.locals.set(s.id, v)
       if (s.kind === "throw") throw new ReactiveThrow(v)
       if (s.kind === "return") return { value: v }
@@ -383,9 +376,9 @@ const executeBlock = (body: readonly ReactiveStatement[], ctx: ReactiveRuntime, 
   return undefined
 }
 
-export const executeReactiveFunction = (ctx: ReactiveRuntime, fn: ReactiveFunction, args: readonly ReactiveValue[], parent?: Frame): ReactiveValue => {
+export const executeReactiveFunction = async (ctx: ReactiveRuntime, fn: ReactiveFunction, args: readonly ReactiveValue[], parent?: Frame): Promise<ReactiveValue> => {
   const frame: Frame = { locals: new Map(fn.params.map((id, i) => [id, args[i]])), ...(parent !== undefined ? { parent } : {}) }
-  return executeBlock(fn.body, ctx, frame)?.value
+  return (await executeBlock(fn.body, ctx, frame))?.value
 }
 
 export const isReactiveThrow = (error: unknown): boolean => error instanceof ReactiveThrow

@@ -1,4 +1,4 @@
-import type { FunctionLikeDeclaration } from "typescript"
+import type { FunctionLikeDeclaration } from "../../../lang/ts"
 import type { TsExpression, TsNode } from "../../ast-utils"
 import type { DataflowProgram } from "../../ts-dataflow"
 
@@ -81,8 +81,8 @@ export interface ExecutionContext {
   truncated: boolean
   work: number
   observedCardinality: boolean
-  readonly iterateCall: (state: State, node: TsNode, callee: Extract<Value, { kind: "builtin" }>, args: readonly Value[]) => Path[]
-  readonly execFunction: (state: State, fn: Extract<Value, { kind: "function" }>, args: readonly Value[]) => Path[]
+  readonly iterateCall: (state: State, node: TsNode, callee: Extract<Value, { kind: "builtin" }>, args: readonly Value[]) => Promise<Path[]>
+  readonly execFunction: (state: State, fn: Extract<Value, { kind: "function" }>, args: readonly Value[]) => Promise<Path[]>
 }
 
 export const isScalar = (value: Value): value is Scalar => value === null || typeof value !== "object"
@@ -219,4 +219,4 @@ export const describeFacts = (state: State): string =>
     })
     .join(", ")
 export const keyOf = (value: Value): string | undefined => (typeof value === "string" || typeof value === "number" ? String(value) : undefined)
-export const symbolKey = (ctx: ExecutionContext, expr: TsExpression | TsNode, fallback: string): string => ctx.program.symbolId(expr) ?? `global:${fallback}`
+export const symbolKey = async (ctx: ExecutionContext, expr: TsExpression | TsNode, fallback: string): Promise<string> => (await ctx.program.symbolId(expr)) ?? `global:${fallback}`

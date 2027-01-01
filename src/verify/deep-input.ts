@@ -1,3 +1,4 @@
+import { isTypeOnlyImport } from "../lang/ts/compat"
 import type { ProjectSnapshot } from "../kernel/types"
 import { isCodeRel, isCssRel, resolveLocalTsImport, type TsModule, type TsSourceFile } from "./ast-utils"
 
@@ -19,8 +20,8 @@ export const resolveDeepInputs = (
   ts: TsModule,
   project: ProjectSnapshot,
   allPaths: readonly string[],
-  getAst: (file: string, code: string) => TsSourceFile
-): ((entry: string) => Inputs) => {
+  getAst: (file: string, code: string) => TsSourceFile | Promise<TsSourceFile>
+): ((entry: string) => Promise<Inputs>) => {
   const available = new Set(allPaths)
   const modules = new Map<string, ModuleSource>()
   const resolved = new Map<string, Inputs>()
@@ -30,7 +31,7 @@ export const resolveDeepInputs = (
     if (hit) return hit
     const links: string[] = []
     for (const node of sourceFile.statements) {
-      if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteralLike(node.moduleSpecifier)) {
+      if (ts.isImportDeclaration(node) && !isTypeOnlyImport(node.importClause) && ts.isStringLiteralLike(node.moduleSpecifier)) {
         links.push(node.moduleSpecifier.text)
       }
       if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
@@ -41,7 +42,7 @@ export const resolveDeepInputs = (
     return links
   }
 
-  return (entry) => {
+  return async (entry) => {
     const cached = resolved.get(entry)
     if (cached) return cached
     const seen = new Set<string>()
@@ -67,7 +68,7 @@ export const resolveDeepInputs = (
         continue
       }
       if (!isCodeRel(fileName) || fileName.endsWith(".d.ts")) continue
-      const mod = modules.get(fileName) ?? { fileName, source, sourceFile: getAst(fileName, source) }
+      const mod = modules.get(fileName) ?? { fileName, source, sourceFile: await getAst(fileName, source) }
       modules.set(fileName, mod)
       if (fileName !== entry) work.push({ path: fileName, finish: mod })
       const links = dependencies(fileName, mod.sourceFile)

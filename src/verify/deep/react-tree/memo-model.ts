@@ -51,13 +51,13 @@ const numberValue = (raw: Value): boolean => {
   return v.kind === "calc" && ["+", "-", "*", "/", "%", "ceil", "floor", "trunc", "abs"].includes(v.op) && v.args.every(numberValue)
 }
 
-const textDiff = (state: RunState, first: Value, second: Value) => {
+const textDiff = async (state: RunState, first: Value, second: Value) => {
   const a = concrete(first)
   const b = concrete(second)
   if (knownSame(a, b) === true) return done(state, literal(false))
   if (a.kind === "literal" && b.kind === "literal") return done(state, literal(String(a.value) !== String(b.value)))
   if (!numberValue(a) || !numberValue(b)) return done(state, calc("!", calc("same", calc("string", a), calc("string", b))))
-  return chain(choose(state, calc("same", a, literal(NaN))), (s, isNan) => done(s, isNan ? calc("!", calc("same", b, literal(NaN))) : calc("!==", a, b)))
+  return await chain(choose(state, calc("same", a, literal(NaN))), async (s, isNan) => done(s, isNan ? calc("!", calc("same", b, literal(NaN))) : calc("!==", a, b)))
 }
 
 /** Object.is assumptions justify congruence of deterministic JS operations, including the zero sign. */
@@ -105,20 +105,20 @@ export const checkMemo = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
   }
   const param = rt.component.fn.parameters[0]
   if (param === undefined) return
-  const type = rt.program.checker.getTypeAtLocation(param.name)
+  const type = await rt.program.checker.getTypeAtLocation(param.name)
   const input = fork(fiber.state)
   input.stateSlots = new Map()
   input.refSlots = new Map()
   input.memoSlots = new Map()
   input.updates = []
-  const previous = propShapes(rt, input, type, param, "previous props", 0)
+  const previous = await propShapes(rt, input, type, param, "previous props", 0)
   if (previous === undefined) {
     evidence.incomplete(MEMO, site, rt.component.name, "Memo inputs exceed the model for bounded plain typed records.")
     return
   }
   let size = 0
   for (const a of previous) {
-    const incoming = propShapes(rt, a.state, type, param, "next props", 0)
+    const incoming = await propShapes(rt, a.state, type, param, "next props", 0)
     if (incoming === undefined) {
       evidence.incomplete(MEMO, site, rt.component.name, "Next memo inputs have unresolved types.")
       return
@@ -130,7 +130,7 @@ export const checkMemo = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
       }
       const state = fork(b.state)
       state.phase = "render"
-      for (const compared of invoke(rt, state, rt.global, site, comparator, [a.value, b.value])) {
+      for (const compared of await invoke(rt, state, rt.global, site, comparator, [a.value, b.value])) {
         const newGap = [...compared.state.gaps].find(([key]) => !b.state.gaps.has(key))?.[1].reason
         if (compared.kind === "throw") {
           await evidence.obligation(rt, opts, MEMO, site, compared.state, literal(true), "", (inputs) => ({
@@ -148,8 +148,9 @@ export const checkMemo = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
           // Only accepted pairs can skip a render. A rejected pair does not
           // establish any part of the implication for the accepted domain.
           if (!choice.value) continue
-          const outputs = chain(render(rt, choice.state, [a.value], fiber.closure), (before, old) =>
-            chain(render(rt, before, [b.value], fiber.closure), (after, next) => done(after, [old, next] as const))
+          const outputs = await chain(
+            await render(rt, choice.state, [a.value], fiber.closure),
+            async (before, old) => await chain(await render(rt, before, [b.value], fiber.closure), async (after, next) => done(after, [old, next] as const))
           )
           for (const rendered of outputs) {
             if (rendered.kind !== "done") {
@@ -175,14 +176,14 @@ export const checkMemo = async (fiber: Fiber, evidence: DeepEvidence, opts: Reac
               const y = nextBy.get(item)
               const left = x === undefined ? undefined : substituteIdentical(rendered.state, x.value)
               const right = y === undefined ? undefined : substituteIdentical(rendered.state, y.value)
-              comparisons = chain(comparisons, (current, prior) => {
+              comparisons = await chain(comparisons, async (current, prior) => {
                 const diff =
                   left === undefined || right === undefined
                     ? done(current, literal(true))
                     : x?.text === true && y?.text === true
-                      ? textDiff(current, left, right)
+                      ? await textDiff(current, left, right)
                       : done(current, calc("!", calc("same", left, right)))
-                return chain(diff, (state, test) => done<readonly Change[]>(state, [...prior, { name: item, test }]))
+                return await chain(diff, async (state, test) => done<readonly Change[]>(state, [...prior, { name: item, test }]))
               })
               if (comparisons.length > 256) {
                 evidence.incomplete(MEMO, site, rt.component.name, "The host projection has more than 256 numeric text partitions.")

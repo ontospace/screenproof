@@ -1,4 +1,4 @@
-import type ts from "typescript"
+import type * as ts from "../lang/ts"
 import { defineRule } from "../kernel/define"
 import type { ProofOperations } from "../kernel/operations"
 import type { EngineCheckResult, RuleContext, RuleDiagnostic, ScreenproofRule, SmtCheckOptions } from "../kernel/types"
@@ -32,7 +32,7 @@ export type SourceContext<E extends SourceEngine> = SourceBase &
 export interface SourceRuleInput<E extends SourceEngine, Options>
   extends Pick<ScreenproofRule, "id" | "title" | "trustBoundary" | "optionsSchema">, Partial<Pick<ScreenproofRule, "category" | "preset" | "defaultSeverity" | "appliesTo">> {
   readonly engine: E
-  readonly check: (source: SourceContext<E>, options: Options) => void | Promise<void>
+  readonly check: (source: SourceContext<E>, options: Options) => Promise<void | Promise<void>>
 }
 
 const levels: Readonly<Record<SourceEngine, ProofLevel>> = { z3: "smt-proved", bayleaf: "smt-proved", interval: "interval-proved", "model-checker": "model-checked" }
@@ -67,7 +67,7 @@ const solve = async (ctx: RuleContext, engine: "z3" | "bayleaf", goal: Obligatio
 const checkSource = async <E extends SourceEngine, Options>(ctx: RuleContext, rule: SourceRuleInput<E, Options>, options: Options): Promise<readonly RuleDiagnostic[]> => {
   const output: RuleDiagnostic[] = []
   const tasks: (() => Promise<void>)[] = []
-  const initialize = () => createSourceProject(ctx.project)
+  const initialize = async () => createSourceProject(ctx.project)
   const source = await (ctx.memo?.("screenproof:typed-source", initialize) ?? initialize())
   const at = (site: Site) => (typeof site === "string" ? site : "location" in site ? site.location : source.location(site))
   const unsupported = (site: Site, message: string) => {
@@ -134,5 +134,5 @@ export const defineSourceRule = <E extends SourceEngine, Options = Readonly<Reco
     needs: ["ast", input.engine === "z3" ? "smt" : input.engine],
     ...(input.optionsSchema ? { optionsSchema: input.optionsSchema } : {}),
     appliesTo: input.appliesTo ?? ((project) => project.files.some(isSourcePath)),
-    run: (context, options) => checkSource(context, input, options),
+    run: async (context, options) => checkSource(context, input, options),
   })

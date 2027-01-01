@@ -6,9 +6,9 @@ import { runZ3Smt2 } from "../../smt"
 import { cancelableScroll, nodeLine, siteId, type UiRun } from "./browser-schedule"
 import { isLayerHint, lowerCss, type AnimationTarget, type LayerTarget } from "./compositor-css"
 import { classifyCompositorProperty, type CompositorFinding } from "./compositor-animation-model"
-import { LAYOUT_ITEM_BOUND } from "./execution"
 import { describeFacts, isReference, isScalar, type Effect, type Heap, type Value } from "./execution-values"
 import { browserProgram, runBrowserProgram, type BrowserProgram } from "./source-model"
+import { LAYOUT_ITEM_BOUND } from "./execution-context"
 
 export { classifyCompositorProperty, type CompositorFinding, type CompositorFindingCode, type CompositorTier } from "./compositor-animation-model"
 
@@ -252,10 +252,10 @@ export const analyzeCompositorAnimations = async (
     const ts = await loadTypeScript()
     if (!ts) incomplete.add("TypeScript is unavailable.")
     else {
-      const model = shared ?? browserProgram(ts, [{ path: fileName, code: opts.sourceFile?.text ?? source }])
+      const model = shared ?? (await browserProgram(ts, [{ path: fileName, code: opts.sourceFile?.text ?? source }]))
       const counts = layerItemCounts(maxItems)
       for (const count of model.hasCandidates ? counts : []) {
-        const schedule = runBrowserProgram(model, count, opts.signal)
+        const schedule = await runBrowserProgram(model, count, opts.signal)
         schedule.issues.forEach((message) => incomplete.add(message))
         for (const run of schedule.runs) {
           const unresolvedGuard = run.state.issues.filter((reason) => reason.startsWith("Guard depends on an opaque value"))

@@ -33,7 +33,7 @@ const markup = (width: number, loaded = true): string =>
   #cost { width: ${width}px; overflow: hidden; white-space: nowrap; }
   </style></head><body><div id="cost" data-screenproof-critical="price">AWAW</div></body></html>`
 
-const check = (source: string) =>
+const check = async (source: string) =>
   runAutoExtractAudit({
     project: { rootDir: "/font-fixture", files: ["font.html"], readFile: () => source },
     enabledRuleIds: new Set([criticalRule]),

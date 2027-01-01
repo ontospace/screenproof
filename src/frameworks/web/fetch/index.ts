@@ -120,7 +120,7 @@ export const runFetch = async (ctx: SourceBatch): Promise<void> => {
   const { opts } = ctx
   const active = new Set(fetchRules.filter(({ id }) => opts.enabledRuleIds.has(id)).map(({ id }) => id as FetchRule))
   if (active.size === 0) return
-  const project = lowerProject(ctx, active)
+  const project = await lowerProject(ctx, active)
   if (project.plans.length === 0) return
   const issues: Issue[] = []
   const groups = new Map<string, Group>()
@@ -135,7 +135,7 @@ export const runFetch = async (ctx: SourceBatch): Promise<void> => {
       issues.push(...candidateIssues(project, error.message))
     }
     if (config !== undefined) {
-      const lowered = explore(project, config)
+      const lowered = await explore(project, config)
       issues.push(...lowered.issues)
       for (const row of lowered.rows) {
         const key = keyFor(row)

@@ -1,5 +1,6 @@
+import { mapAsync } from "../src/lang/ts/async"
 import { describe, expect, test } from "bun:test"
-import ts from "typescript"
+import * as ts from "../src/lang/ts"
 import {
   buildCfg,
   createDataflowProgram,
@@ -81,7 +82,7 @@ const callNamed =
     op.kind === "call" && ts.isIdentifier(op.calleeExpr) && op.calleeExpr.text === name
 
 describe("ts-dataflow program", () => {
-  test("assigns distinct symbolIds to shadowed variables", () => {
+  test("assigns distinct symbolIds to shadowed variables", async () => {
     const code = `
       function f(x: number) {
         const a = x
@@ -92,10 +93,10 @@ describe("ts-dataflow program", () => {
         }
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "shadow.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "shadow.ts", code }])
     const sf = prog.getSourceFile("shadow.ts")!
     const xs = findAllIdentifiers(sf, "x")
-    const ids = xs.map((id) => prog.symbolId(id))
+    const ids = await mapAsync(xs, async (id) => await prog.symbolId(id))
     expect(ids.length).toBe(4)
     expect(ids[0]).toBeDefined()
     expect(ids[0]).toBe(ids[1])
@@ -104,7 +105,7 @@ describe("ts-dataflow program", () => {
     expect(ids[0]).not.toBe(ids[2])
   })
 
-  test("detects Promise<T> vs awaited result standalone with zero node_modules", () => {
+  test("detects Promise<T> vs awaited result standalone with zero node_modules", async () => {
     const code = `
       declare function getSession(): Promise<{ userId: string } | null>
       async function handler() {
@@ -114,7 +115,7 @@ describe("ts-dataflow program", () => {
         return { raw, awaited, combined }
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "auth.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "auth.ts", code }])
     const sf = prog.getSourceFile("auth.ts")!
     const decls = new Map<string, ts.VariableDeclaration>()
     const visit = (n: ts.Node): void => {
@@ -122,12 +123,12 @@ describe("ts-dataflow program", () => {
       ts.forEachChild(n, visit)
     }
     visit(sf)
-    expect(prog.isPromiseType(decls.get("raw")!.initializer!)).toBe(true)
-    expect(prog.isPromiseType(decls.get("awaited")!.initializer!)).toBe(false)
-    expect(prog.isPromiseType(decls.get("combined")!.initializer!)).toBe(true)
+    expect(await prog.isPromiseType(decls.get("raw")!.initializer!)).toBe(true)
+    expect(await prog.isPromiseType(decls.get("awaited")!.initializer!)).toBe(false)
+    expect(await prog.isPromiseType(decls.get("combined")!.initializer!)).toBe(true)
   })
 
-  test("detects numeric types, mutable collections, and TSX files", () => {
+  test("detects numeric types, mutable collections, and TSX files", async () => {
     const code = `
       export function View() {
         const n = 42
@@ -141,7 +142,7 @@ describe("ts-dataflow program", () => {
         return <div>{n}{s}{roObj.a}{mutArr.length}{roArr.length}{mutSet.size}{roSet.size}{mutObj.a}</div>
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "view.tsx", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "view.tsx", code }])
     const sf = prog.getSourceFile("view.tsx")!
     const decls = new Map<string, ts.Identifier>()
     const visit = (n: ts.Node): void => {
@@ -149,17 +150,17 @@ describe("ts-dataflow program", () => {
       ts.forEachChild(n, visit)
     }
     visit(sf)
-    expect(prog.isNumericType(decls.get("n")!)).toBe(true)
-    expect(prog.isNumericType(decls.get("s")!)).toBe(false)
-    expect(prog.isMutableCollection(decls.get("mutSet")!)).toBe(true)
-    expect(prog.isMutableCollection(decls.get("roSet")!)).toBe(false)
-    expect(prog.isMutableCollection(decls.get("mutArr")!)).toBe(true)
-    expect(prog.isMutableCollection(decls.get("roArr")!)).toBe(false)
-    expect(prog.isMutableCollection(decls.get("mutObj")!)).toBe(true)
-    expect(prog.isMutableCollection(decls.get("roObj")!)).toBe(false)
+    expect(await prog.isNumericType(decls.get("n")!)).toBe(true)
+    expect(await prog.isNumericType(decls.get("s")!)).toBe(false)
+    expect(await prog.isMutableCollection(decls.get("mutSet")!)).toBe(true)
+    expect(await prog.isMutableCollection(decls.get("roSet")!)).toBe(false)
+    expect(await prog.isMutableCollection(decls.get("mutArr")!)).toBe(true)
+    expect(await prog.isMutableCollection(decls.get("roArr")!)).toBe(false)
+    expect(await prog.isMutableCollection(decls.get("mutObj")!)).toBe(true)
+    expect(await prog.isMutableCollection(decls.get("roObj")!)).toBe(false)
   })
 
-  test("resolves cross-file callee declarations and shares symbolId across imports", () => {
+  test("resolves cross-file callee declarations and shares symbolId across imports", async () => {
     const files: DataflowFile[] = [
       { path: "src/auth.ts", code: `export async function requireUser() { return { id: "u1" } }` },
       {
@@ -172,19 +173,19 @@ describe("ts-dataflow program", () => {
         `,
       },
     ]
-    const prog = createDataflowProgram(ts, files)
+    const prog = await createDataflowProgram(ts, files)
     const sfAuth = prog.getSourceFile("src/auth.ts")!
     const sfItem = prog.getSourceFile("src/routes/item.ts")!
     const call = findFirstCall(sfItem, "requireUser")
-    const decl = prog.resolveCalleeDecl(call)
+    const decl = await prog.resolveCalleeDecl(call)
     expect(decl).toBeDefined()
-    expect(decl!.getSourceFile().fileName).toBe("/src/auth.ts")
+    expect<string>(decl!.getSourceFile().fileName).toBe("/src/auth.ts")
     const defFn = findFn(prog, "src/auth.ts", "requireUser")
-    expect(prog.symbolId(call.expression)).toBe(prog.symbolId((defFn as ts.FunctionDeclaration).name!))
-    expect(sfAuth.fileName).toBe("/src/auth.ts")
+    expect(await prog.symbolId(call.expression)).toBe(await prog.symbolId((defFn as ts.FunctionDeclaration).name!))
+    expect<string>(sfAuth.fileName).toBe("/src/auth.ts")
   })
 
-  test("evaluates constant boolean expressions including short-circuiting", () => {
+  test("evaluates constant boolean expressions including short-circuiting", async () => {
     const code = `
       function f(auth: boolean) {
         const cFalse = false
@@ -198,7 +199,7 @@ describe("ts-dataflow program", () => {
         return [a, b, c, d, e, g, h]
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "bool.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "bool.ts", code }])
     const sf = prog.getSourceFile("bool.ts")!
     const decls = new Map<string, ts.Expression>()
     const visit = (n: ts.Node): void => {
@@ -206,27 +207,27 @@ describe("ts-dataflow program", () => {
       ts.forEachChild(n, visit)
     }
     visit(sf)
-    expect(prog.isKnownConstantBool(decls.get("a")!)).toBe(false)
-    expect(prog.isKnownConstantBool(decls.get("b")!)).toBe(false)
-    expect(prog.isKnownConstantBool(decls.get("c")!)).toBe(true)
-    expect(prog.isKnownConstantBool(decls.get("d")!)).toBe(true)
-    expect(prog.isKnownConstantBool(decls.get("e")!)).toBe(true)
-    expect(prog.isKnownConstantBool(decls.get("g")!)).toBe(false)
-    expect(prog.isKnownConstantBool(decls.get("h")!)).toBeUndefined()
+    expect(await prog.isKnownConstantBool(decls.get("a")!)).toBe(false)
+    expect(await prog.isKnownConstantBool(decls.get("b")!)).toBe(false)
+    expect(await prog.isKnownConstantBool(decls.get("c")!)).toBe(true)
+    expect(await prog.isKnownConstantBool(decls.get("d")!)).toBe(true)
+    expect(await prog.isKnownConstantBool(decls.get("e")!)).toBe(true)
+    expect(await prog.isKnownConstantBool(decls.get("g")!)).toBe(false)
+    expect(await prog.isKnownConstantBool(decls.get("h")!)).toBeUndefined()
   })
 
-  test("reuses DataflowProgram via WeakMap and LRU caches", () => {
+  test("reuses DataflowProgram via WeakMap and LRU caches", async () => {
     const files: DataflowFile[] = [{ path: "a.ts", code: "export const x = 1" }]
-    const p1 = getOrCreateDataflowProgram(ts, files)
-    const p2 = getOrCreateDataflowProgram(ts, files)
+    const p1 = await getOrCreateDataflowProgram(ts, files)
+    const p2 = await getOrCreateDataflowProgram(ts, files)
     expect(p1).toBe(p2)
 
     const cache = createDataflowProgramCache(1)
-    const c1 = cache.get(ts, [{ path: "a.ts", code: "export const x = 1" }])
-    const c2 = cache.get(ts, [{ path: "a.ts", code: "export const x = 1" }])
+    const c1 = await cache.get(ts, [{ path: "a.ts", code: "export const x = 1" }])
+    const c2 = await cache.get(ts, [{ path: "a.ts", code: "export const x = 1" }])
     expect(c1).toBe(c2)
     expect(cache.size()).toBe(1)
-    cache.get(ts, [{ path: "b.ts", code: "export const y = 2" }])
+    await cache.get(ts, [{ path: "b.ts", code: "export const y = 2" }])
     expect(cache.size()).toBe(1)
     cache.clear()
     expect(cache.size()).toBe(0)
@@ -234,7 +235,7 @@ describe("ts-dataflow program", () => {
 })
 
 describe("ts-dataflow CFG & loops", () => {
-  test("models Promise.all/allSettled/race/any as concurrent where no branch dominates another", () => {
+  test("models Promise.all/allSettled/race/any as concurrent where no branch dominates another", async () => {
     const code = `
       declare function auth(): Promise<boolean>
       declare function write(): Promise<void>
@@ -245,8 +246,8 @@ describe("ts-dataflow CFG & loops", () => {
         await Promise.any([auth(), write()])
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "conc.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "conc.ts", "handler"))
+    const prog = await createDataflowProgram(ts, [{ path: "conc.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "conc.ts", "handler"))
     const concOps = graph.blocks.flatMap((b) => b.ops).filter((op) => op.kind === "concurrent")
     expect(concOps.length).toBe(4)
     for (const op of concOps) {
@@ -255,19 +256,19 @@ describe("ts-dataflow CFG & loops", () => {
       expect(op.branches[0]!.some(callNamed("auth"))).toBe(true)
       expect(op.branches[1]!.some(callNamed("write"))).toBe(true)
     }
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: graph.exitIds[0]!,
       initialFact: false,
-      transferOp: (fact, op) => (op.kind === "call" && ts.isIdentifier(op.calleeExpr) && op.calleeExpr.text === "auth" ? true : fact),
+      transferOp: async (fact, op) => (op.kind === "call" && ts.isIdentifier(op.calleeExpr) && op.calleeExpr.text === "auth" ? true : fact),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (f) => f,
+      factHolds: async (f) => f,
     })
     expect(res.status).toBe("refuted")
   })
 
-  test("prunes dead constant branch so if (auth && false) return 401 does not guard next()", () => {
+  test("prunes dead constant branch so if (auth && false) return 401 does not guard next()", async () => {
     const code = `
       declare function next(): void
       function handler(auth: boolean) {
@@ -277,26 +278,26 @@ describe("ts-dataflow CFG & loops", () => {
         next()
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "dead.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "dead.ts", "handler"))
+    const prog = await createDataflowProgram(ts, [{ path: "dead.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "dead.ts", "handler"))
     const nextLoc = findBlockWithOp(graph, callNamed("next"))
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: nextLoc.blockId,
       sinkOpIndex: nextLoc.opIndex,
       initialFact: false,
-      transferOp: (fact, op) => (op.kind === "return" ? true : fact),
-      transferEdge: (fact, e) => (e.assume && !e.assume.negated && e.assume.condExpr.getText() === "auth && false" ? true : fact),
+      transferOp: async (fact, op) => (op.kind === "return" ? true : fact),
+      transferEdge: async (fact, e) => (e.assume && !e.assume.negated && e.assume.condExpr.getText() === "auth && false" ? true : fact),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (f) => f,
+      factHolds: async (f) => f,
     })
     expect(res.status).toBe("refuted")
     const entry = graph.blocks[graph.entryId]!
     expect(entry.succs.some((e) => e.kind === "true")).toBe(false)
   })
 
-  test("nested guard inside if (auth) does not dominate next()", () => {
+  test("nested guard inside if (auth) does not dominate next()", async () => {
     const code = `
       declare function next(): void
       function handler(auth: boolean) {
@@ -306,24 +307,24 @@ describe("ts-dataflow CFG & loops", () => {
         next()
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "nested.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "nested.ts", "handler"))
+    const prog = await createDataflowProgram(ts, [{ path: "nested.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "nested.ts", "handler"))
     const nextLoc = findBlockWithOp(graph, callNamed("next"))
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: nextLoc.blockId,
       sinkOpIndex: nextLoc.opIndex,
       initialFact: false,
-      transferOp: (fact, op) => (op.kind === "assume" && op.condExpr.getText() === "!auth" && op.negated ? true : fact),
+      transferOp: async (fact, op) => (op.kind === "assume" && op.condExpr.getText() === "!auth" && op.negated ? true : fact),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (f) => f,
+      factHolds: async (f) => f,
     })
     expect(res.status).toBe("refuted")
     expect(res.witnessBlockId).toBeDefined()
   })
 
-  test("extracts natural loops for for, while, and do-while", () => {
+  test("extracts natural loops for for, while, and do-while", async () => {
     const code = `
       function loops(n: number) {
         let sum = 0
@@ -339,8 +340,8 @@ describe("ts-dataflow CFG & loops", () => {
         return sum
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "loops.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "loops.ts", "loops"))
+    const prog = await createDataflowProgram(ts, [{ path: "loops.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "loops.ts", "loops"))
     const loops = findLoops(graph)
     expect(loops.length).toBe(3)
     const guards = loops.map((l) => l.guardExpr?.getText())
@@ -353,7 +354,7 @@ describe("ts-dataflow CFG & loops", () => {
     }
   })
 
-  test("emits explicit unmodeled ops for unsupported constructs", () => {
+  test("emits explicit unmodeled ops for unsupported constructs", async () => {
     const code = `
       function unmod(x: any, items: number[]) {
         eval("1")
@@ -367,8 +368,8 @@ describe("ts-dataflow CFG & loops", () => {
         yield* xs
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "unmod.ts", code }])
-    const g1 = buildCfg(prog, findFn(prog, "unmod.ts", "unmod"))
+    const prog = await createDataflowProgram(ts, [{ path: "unmod.ts", code }])
+    const g1 = await buildCfg(prog, findFn(prog, "unmod.ts", "unmod"))
     const reasons1 = g1.blocks
       .flatMap((b) => b.ops)
       .filter((op) => op.kind === "unmodeled")
@@ -380,7 +381,7 @@ describe("ts-dataflow CFG & loops", () => {
     expect(reasons1).toContain("spread-mutate call")
     expect(reasons1).toContain("dynamic element write on unknown base")
 
-    const g2 = buildCfg(prog, findFn(prog, "unmod.ts", "gen"))
+    const g2 = await buildCfg(prog, findFn(prog, "unmod.ts", "gen"))
     const reasons2 = g2.blocks
       .flatMap((b) => b.ops)
       .filter((op) => op.kind === "unmodeled")
@@ -390,7 +391,7 @@ describe("ts-dataflow CFG & loops", () => {
 })
 
 describe("ts-dataflow facts & dominance", () => {
-  test("reassignment kills reaching awaited auth definition", () => {
+  test("reassignment kills reaching awaited auth definition", async () => {
     const code = `
       declare function getSession(): Promise<{ userId: string }>
       declare function sink(s: { userId: string }): void
@@ -400,18 +401,18 @@ describe("ts-dataflow facts & dominance", () => {
         sink(s)
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "reassign.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "reassign.ts", code }])
     const fn = findFn(prog, "reassign.ts", "handler")
-    const graph = buildCfg(prog, fn)
-    const df = runDataflow(prog, graph)
+    const graph = await buildCfg(prog, fn)
+    const df = await runDataflow(prog, graph)
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const state = stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
-    const sSym = prog.symbolId(findAllIdentifiers(fn, "s")[0]!)!
-    expect(isAwaitedResultOf(state, sSym, (d) => d.fromCall)).toBe(false)
+    const state = await stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
+    const sSym = (await prog.symbolId(findAllIdentifiers(fn, "s")[0]!))!
+    expect(await isAwaitedResultOf(state, sSym, async (d) => d.fromCall)).toBe(false)
     expect(isUnmutatedAlias(state, sSym)).toBe(false)
   })
 
-  test("preserves awaited auth definition when never overwritten", () => {
+  test("preserves awaited auth definition when never overwritten", async () => {
     const code = `
       declare function getSession(): Promise<{ userId: string }>
       declare function sink(s: { userId: string }): void
@@ -420,18 +421,18 @@ describe("ts-dataflow facts & dominance", () => {
         sink(s)
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "ok.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "ok.ts", code }])
     const fn = findFn(prog, "ok.ts", "handler")
-    const graph = buildCfg(prog, fn)
-    const df = runDataflow(prog, graph)
+    const graph = await buildCfg(prog, fn)
+    const df = await runDataflow(prog, graph)
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const state = stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
-    const sSym = prog.symbolId(findAllIdentifiers(fn, "s")[0]!)!
-    expect(isAwaitedResultOf(state, sSym, (d) => d.fromCall)).toBe(true)
+    const state = await stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
+    const sSym = (await prog.symbolId(findAllIdentifiers(fn, "s")[0]!))!
+    expect(await isAwaitedResultOf(state, sSym, async (d) => d.fromCall)).toBe(true)
     expect(isUnmutatedAlias(state, sSym)).toBe(true)
   })
 
-  test("alias mutation kills both alias and original symbol facts", () => {
+  test("alias mutation kills both alias and original symbol facts", async () => {
     const code = `
       declare function sink(s: Set<string>): void
       function handler() {
@@ -441,20 +442,20 @@ describe("ts-dataflow facts & dominance", () => {
         sink(ALLOWED)
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "alias.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "alias.ts", code }])
     const fn = findFn(prog, "alias.ts", "handler")
-    const graph = buildCfg(prog, fn)
-    const df = runDataflow(prog, graph)
+    const graph = await buildCfg(prog, fn)
+    const df = await runDataflow(prog, graph)
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const state = stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
-    const allowedSym = prog.symbolId(findAllIdentifiers(fn, "ALLOWED")[0]!)!
-    const aliasSym = prog.symbolId(findAllIdentifiers(fn, "alias")[0]!)!
+    const state = await stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
+    const allowedSym = (await prog.symbolId(findAllIdentifiers(fn, "ALLOWED")[0]!))!
+    const aliasSym = (await prog.symbolId(findAllIdentifiers(fn, "alias")[0]!))!
     expect(mayAliases(state, allowedSym).has(aliasSym)).toBe(true)
     expect(isUnmutatedAlias(state, allowedSym)).toBe(false)
     expect(isUnmutatedAlias(state, aliasSym)).toBe(false)
   })
 
-  test("property write u.host = other kills u's validated fact", () => {
+  test("property write u.host = other kills u's validated fact", async () => {
     const code = `
       declare function fetchUrl(u: URL): void
       function handler(other: string) {
@@ -463,17 +464,17 @@ describe("ts-dataflow facts & dominance", () => {
         fetchUrl(u)
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "url.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "url.ts", code }])
     const fn = findFn(prog, "url.ts", "handler")
-    const graph = buildCfg(prog, fn)
-    const df = runDataflow(prog, graph)
+    const graph = await buildCfg(prog, fn)
+    const df = await runDataflow(prog, graph)
     const sinkLoc = findBlockWithOp(graph, callNamed("fetchUrl"))
-    const state = stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
-    const uSym = prog.symbolId(findAllIdentifiers(fn, "u")[0]!)!
+    const state = await stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
+    const uSym = (await prog.symbolId(findAllIdentifiers(fn, "u")[0]!))!
     expect(isUnmutatedAlias(state, uSym)).toBe(false)
   })
 
-  test("passing mutable collection to unknown external function kills its unmutated fact", () => {
+  test("passing mutable collection to unknown external function kills its unmutated fact", async () => {
     const code = `
       declare function unknownFn(s: Set<string>): void
       declare function sink(s: Set<string>): void
@@ -483,17 +484,17 @@ describe("ts-dataflow facts & dominance", () => {
         sink(allowed)
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "ext.ts", code }])
+    const prog = await createDataflowProgram(ts, [{ path: "ext.ts", code }])
     const fn = findFn(prog, "ext.ts", "handler")
-    const graph = buildCfg(prog, fn)
-    const df = runDataflow(prog, graph)
+    const graph = await buildCfg(prog, fn)
+    const df = await runDataflow(prog, graph)
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const state = stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
-    const sym = prog.symbolId(findAllIdentifiers(fn, "allowed")[0]!)!
+    const state = await stateAtOp(prog, df, graph, sinkLoc.blockId, sinkLoc.opIndex)
+    const sym = (await prog.symbolId(findAllIdentifiers(fn, "allowed")[0]!))!
     expect(isUnmutatedAlias(state, sym)).toBe(false)
   })
 
-  test("queryFactDominates returns inconclusive (never proved) when unmodeled op lies on path", () => {
+  test("queryFactDominates returns inconclusive (never proved) when unmodeled op lies on path", async () => {
     const code = `
       declare function auth(): void
       declare function sink(): void
@@ -503,24 +504,24 @@ describe("ts-dataflow facts & dominance", () => {
         sink()
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "inc.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "inc.ts", "handler"))
+    const prog = await createDataflowProgram(ts, [{ path: "inc.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "inc.ts", "handler"))
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: sinkLoc.blockId,
       sinkOpIndex: sinkLoc.opIndex,
       initialFact: false,
-      transferOp: (fact, op) => (callNamed("auth")(op) ? true : fact),
+      transferOp: async (fact, op) => (callNamed("auth")(op) ? true : fact),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (f) => f,
+      factHolds: async (f) => f,
     })
     expect(res.status).toBe("inconclusive")
     expect(res.unmodeledReasons).toContain("eval call")
   })
 
-  test("queryFactDominates returns proved when guard dominates all paths with zero unmodeled ops", () => {
+  test("queryFactDominates returns proved when guard dominates all paths with zero unmodeled ops", async () => {
     const code = `
       declare function auth(): void
       declare function sink(): void
@@ -533,18 +534,18 @@ describe("ts-dataflow facts & dominance", () => {
         sink()
       }
     `
-    const prog = createDataflowProgram(ts, [{ path: "proved.ts", code }])
-    const graph = buildCfg(prog, findFn(prog, "proved.ts", "handler"))
+    const prog = await createDataflowProgram(ts, [{ path: "proved.ts", code }])
+    const graph = await buildCfg(prog, findFn(prog, "proved.ts", "handler"))
     const sinkLoc = findBlockWithOp(graph, callNamed("sink"))
-    const res = queryFactDominates<boolean>({
+    const res = await queryFactDominates<boolean>({
       graph,
       sinkBlockId: sinkLoc.blockId,
       sinkOpIndex: sinkLoc.opIndex,
       initialFact: false,
-      transferOp: (fact, op) => (callNamed("auth")(op) ? true : fact),
+      transferOp: async (fact, op) => (callNamed("auth")(op) ? true : fact),
       join: (a, b) => a && b,
       equals: (a, b) => a === b,
-      factHolds: (f) => f,
+      factHolds: async (f) => f,
     })
     expect(res.status).toBe("proved")
     expect(res.unmodeledReasons).toEqual([])

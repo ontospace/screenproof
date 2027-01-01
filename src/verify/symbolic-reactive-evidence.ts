@@ -244,7 +244,7 @@ export const decideReactiveObligation = async (obligation: object, ruleId: strin
   const check = getReactiveCheck(obligation)
   if (check === undefined) return undefined
   if (check.kind === "watch-race" && !check.watchEffect) {
-    const issue = currentTickWrites(check.program, check.fn) ?? deferredWatchDecision(check.program, check.fn)
+    const issue = currentTickWrites(check.program, check.fn) ?? (await deferredWatchDecision(check.program, check.fn))
     if (issue) return issue
   }
   const property =

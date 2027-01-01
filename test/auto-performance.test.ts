@@ -5,7 +5,7 @@ import { DomainHistory } from "../src/verify/auto-proof/float-domain-history"
 import { keyOfTerm, literal, term, type Term } from "../src/verify/auto-proof/float-terms"
 
 const division = "ts/div-by-zero"
-const run = (sources: Readonly<Record<string, string>>, smtTimeoutMs = 500) =>
+const run = async (sources: Readonly<Record<string, string>>, smtTimeoutMs = 500) =>
   runAutoProofs(
     Object.entries(sources).map(([name, code]) => ({ path: `src/${name}.ts`, code })),
     { enabledRuleIds: new Set([division]), smtTimeoutMs }

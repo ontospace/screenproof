@@ -52,7 +52,12 @@ const sameKey = (a: Value, b: Value): Term | undefined => {
 
 const differentAllocation = (a: Value, b: Value): boolean => "ref" in a && "ref" in b && a.ref !== b.ref && (fresh(a) || fresh(b))
 
-export const identityObligations = (ctx: RenderContext, before: Branch<MountResult>, after: Branch<MountResult>, entry: import("typescript").Node): IdentityObligation[] => {
+export const identityObligations = async (
+  ctx: RenderContext,
+  before: Branch<MountResult>,
+  after: Branch<MountResult>,
+  entry: import("../../lang/ts").Node
+): Promise<IdentityObligation[]> => {
   const decisions: IdentityObligation[] = []
   const ex = new Execution(ctx)
   const left = observed(before)
@@ -91,8 +96,8 @@ export const identityObligations = (ctx: RenderContext, before: Branch<MountResu
         const prev: Value = { tag: "object", ref: identity.value + "/prev", fields: x.props }
         const curr: Value = { tag: "object", ref: identity.value + "/next", fields: y.props }
         const stable: Value = { tag: "object", ref: identity.value + "/stable", fields: new Map(y.props).set(prop, old) }
-        const actual = ex.invoke(identity.state, x.compare, [prev, curr], entry)
-        const substituted = ex.invoke(identity.state, x.compare, [prev, stable], entry)
+        const actual = await ex.invoke(identity.state, x.compare, [prev, curr], entry)
+        const substituted = await ex.invoke(identity.state, x.compare, [prev, stable], entry)
         for (const result of actual) {
           for (const fixed of substituted) {
             const changed = conditionOf(result.value)

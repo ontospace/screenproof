@@ -2,7 +2,7 @@ import { chain, done, fork, literal, type Outcome, type RunState, type Value } f
 import { atomLeaves, concrete, hasOpaque, knownSame } from "../../react/values"
 import { reachableHeap } from "./reducer-model"
 
-export type ReadSnapshot = (s: RunState) => readonly Outcome<Value>[]
+export type ReadSnapshot = (s: RunState) => Promise<readonly Outcome<Value>[]>
 type Point = { readonly state: RunState; readonly value: Value }
 type Pair = readonly [Point, Point]
 type Four = readonly [Point, Point, Point, Point]
@@ -12,14 +12,16 @@ export interface Comparison {
   readonly next: Value
 }
 
-const pair = (state: RunState, read: ReadSnapshot): readonly Outcome<Pair>[] =>
-  chain(read(state), (first, a) =>
-    chain(read(first), (second, b) =>
-      done(second, [
-        { state: first, value: a },
-        { state: second, value: b },
-      ] as const)
-    )
+const pair = async (state: RunState, read: ReadSnapshot): Promise<readonly Outcome<Pair>[]> =>
+  await chain(
+    await read(state),
+    async (first, a) =>
+      await chain(await read(first), async (second, b) =>
+        done(second, [
+          { state: first, value: a },
+          { state: second, value: b },
+        ] as const)
+      )
   )
 
 export const pureRead = (base: RunState, after: RunState): boolean => {
@@ -39,13 +41,13 @@ export const pureRead = (base: RunState, after: RunState): boolean => {
 // The only intervention is a change of store. Keep the writer's path condition
 // in both worlds, thread the selector's choices through all four reads, and
 // allocate disjoint identities for local objects in every call.
-export const pairedSnapshots = (prior: RunState, terminal: RunState, read: ReadSnapshot): readonly Outcome<Four>[] =>
-  chain(pair(prior, read), (left, a) => {
+export const pairedSnapshots = async (prior: RunState, terminal: RunState, read: ReadSnapshot): Promise<readonly Outcome<Four>[]> =>
+  await chain(await pair(prior, read), async (left, a) => {
     const right = fork(terminal)
     right.choices = new Map(left.choices)
     right.nextId = left.nextId
     right.gaps = new Map(left.gaps)
-    return chain(pair(right, read), (end, b) => done(end, [...a, ...b] as const))
+    return await chain(await pair(right, read), async (end, b) => done(end, [...a, ...b] as const))
   })
 
 export const observeHeapWrites = (state: RunState, snapshot: Value, after: RunState, addresses: ReadonlySet<string>): ReadonlySet<string> => {

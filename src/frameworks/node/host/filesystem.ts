@@ -1,6 +1,6 @@
 import { TextDecoder, TextEncoder } from "node:util"
 import { posix as path } from "node:path"
-import type { Node } from "typescript"
+import type { Node } from "../../../lang/ts"
 import { emit } from "./emitter"
 import { FILE, RuntimeThrow, callable, constructor, isRef, isText, seq, textOf, type Ref, type Value } from "./model"
 import { describe, type Runtime } from "./runtime"
@@ -246,7 +246,7 @@ export const filesystem = (vm: Vm, namespace: string, method: string, args: read
   if (!promises && !callable(cb)) return r.unsupported(node, "The filesystem callback has no resolved callable.")
   const promise = promises ? newPromise(r) : undefined
   const input = promises ? args : args.slice(0, -1)
-  const complete = r.internal("internal filesystem completion", [...args, promise], function* () {
+  const complete = r.internal("internal filesystem completion", [...args, promise], async function* () {
     const result = perform(vm, op, input, node, promises)
     if (promise !== undefined) {
       settle(r, promise, result.error === undefined ? "resolved" : "rejected", result.error ?? result.data)
@@ -284,7 +284,7 @@ const fileStream = (vm: Vm, op: string, args: readonly Value[], node: Node): Ref
     const writeChunk = r.internal("internal filesystem stream write", [], (values) => {
       const cb = values[2]
       if (!callable(cb)) return r.unsupported(node, "The file stream has no write completion callback.")
-      const finished = r.internal("internal file chunk result", [values[0], cb, fd], function* () {
+      const finished = r.internal("internal file chunk result", [values[0], cb, fd], async function* () {
         const selected = perform(vm, "writeFile", [fd, values[0]], node, false)
         yield* vm.invoke(cb, [selected.error], undefined, node)
         return undefined
@@ -295,7 +295,7 @@ const fileStream = (vm: Vm, op: string, args: readonly Value[], node: Node): Ref
     r.object(tuning).fields.set("write", writeChunk)
   }
   const stream = newStream(vm, reading ? "ReadStream" : "WriteStream", tuning, node, undefined, file)
-  const complete = r.internal("internal file stream open", [stream, ...args], function* () {
+  const complete = r.internal("internal file stream open", [stream, ...args], async function* () {
     const result = perform(vm, "open", [args[0], objectOption(vm, options, "flags", node) ?? (reading ? "r" : "w")], node, false)
     if (result.error !== undefined) {
       destroyStream(vm, stream, result.error, node)

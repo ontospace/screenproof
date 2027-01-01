@@ -4,7 +4,7 @@ import type { TsDafnyVerifyResult } from "../src/verify/ts-dafny/types"
 import { verifyTsModuleWithBayleaf } from "../src/verify/ts-dafny/verify"
 
 const native = findBayleafBinary() !== undefined
-const verify = (name: string, source: string) => verifyTsModuleWithBayleaf(source, { filePath: `${name}.ts`, backend: "native", timeoutMs: 8_000, resolveImports: false })
+const verify = async (name: string, source: string) => verifyTsModuleWithBayleaf(source, { filePath: `${name}.ts`, backend: "native", timeoutMs: 8_000, resolveImports: false })
 
 const proved = (result: TsDafnyVerifyResult, name: string): void => {
   expect(result.status, result.reason).toBe("verified")

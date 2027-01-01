@@ -1,11 +1,11 @@
 // Barrel entrypoint combining formal static jank verifiers and live CDP browser jank oracle.
 import { createReceipt, type EngineReceipt, type ProofLevel, type ReceiptClaim, type ReceiptFinding, type TrustBoundaryItem, type VerificationReceipt } from "../../../receipt"
 import { loadTypeScript } from "../../ast-utils"
-import { LAYOUT_ITEM_BOUND } from "./execution"
 import { browserProgram } from "./source-model"
 import { analyzeCompositorAnimations, layerItemCounts, type CompositorAnimationOptions, type CompositorAnimationReport, type CompositorFinding } from "./compositor-animation"
 import { analyzeFrameBudget, type FrameBudgetFinding, type FrameBudgetOptions, type FrameBudgetReport } from "./frame-budget"
 import { analyzeLayoutThrash, type LayoutThrashFinding, type LayoutThrashOptions, type LayoutThrashReport } from "./layout-thrash"
+import { LAYOUT_ITEM_BOUND } from "./execution-context"
 
 /** Union of all static jank verification findings. */
 export type JankDeepFinding = LayoutThrashFinding | CompositorFinding | FrameBudgetFinding
@@ -38,7 +38,7 @@ export const verifyJankModule = async (source: string, fileName: string, opts: J
   const model =
     ts === undefined
       ? undefined
-      : browserProgram(
+      : await browserProgram(
           ts,
           [
             { path: fileName, code: opts.sourceFile?.text ?? source },

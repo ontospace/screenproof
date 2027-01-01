@@ -1,5 +1,6 @@
 // Source plugins share the compiler snapshot. Each group owns the checks
 // listed in its definition and can be run independently.
+import { mapAsync } from "../lang/ts/async"
 import { batch, packs, rules, sourceBatch } from "./define"
 import { verifyAgentUiSource } from "../verify/agent-ui/index"
 import { hostAnalyses } from "../plugins/host-analysis"
@@ -34,10 +35,7 @@ export const agentInterface = sourceBatch("agentInterface", packs("agentic"), "p
   if ([...enabledRuleIds].some((id) => id.startsWith("agentic/"))) {
     const agentFiles = codeFiles.filter((f) => shouldIncludeFile(f.path, onlyFiles) && AGENT_UI_CUE_RE.test(f.code))
     if (agentFiles.length > 0) {
-      const report = await verifyAgentUiSource(
-        agentFiles.map((f) => ({ ...f, sourceFile: getAst(f.path, f.code) })),
-        { astCache }
-      )
+      const report = await verifyAgentUiSource(await mapAsync(agentFiles, async (f) => ({ ...f, sourceFile: await getAst(f.path, f.code) })), { astCache })
       if (report.extractedApprovals > 0 || report.extractedExecutions > 0 || report.findings.length > 0) {
         for (const f of report.findings) {
           const ruleId = f.code.includes("privilege")
