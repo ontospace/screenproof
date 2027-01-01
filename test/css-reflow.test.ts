@@ -43,6 +43,30 @@ const witnessOf = (finding: { readonly counterexample?: string; readonly meta?: 
 }
 
 describe("CSS document reflow and clipping proof", () => {
+  test("distinguishes a min-width media condition from an element minimum at 320px", async () => {
+    const check = (css: string) =>
+      runRules({
+        target: "minimum width fixture",
+        project: project({ "index.html": html(css, '<main id="card"></main>') }),
+        config: defineConfig({ rules: { [reflowRule]: "error" } }),
+        builtInPlugins: [a11yStrictPlugin],
+      })
+    const at = (width: number) => `@media (min-width: ${width}px) { #card { width: 480px } }`
+
+    for (const css of [at(1100), at(321)]) {
+      const safe = await check(css)
+      expect(safe.findings).toEqual([])
+      expect(safe.proved).toContainEqual(expect.objectContaining({ ruleId: reflowRule, level: "interval-proved", subject: "index.html:6 (#card)" }))
+    }
+
+    for (const css of ["#card { min-width: 1100px }", at(320)]) {
+      const overflow = await check(css)
+      expect(overflow.proved).not.toContainEqual(expect.objectContaining({ ruleId: reflowRule, subject: "index.html:6 (#card)" }))
+      expect(overflow.findings).toMatchObject([{ code: reflowRule, severity: "error", level: "interval-proved", location: "index.html:6 (#card)" }])
+      expect(witnessOf(overflow.findings[0]!)).toMatchObject({ viewport: { vw: "320" }, target: "#card", container: "the viewport" })
+    }
+  })
+
   test("checks author layout at 320px, including incoming rules at the exact media threshold", async () => {
     const style = `@media (width <= 320px) {
       #check { width: min(400px, 100%); padding-inline: 12px; box-sizing: border-box; }
