@@ -115,6 +115,19 @@ const tupleShape = ({ readonly, fixedLength, elementFlags }: Omit<TupleShape, "m
   hasRestElement: elementFlags.some((flag) => (flag & ElementFlags.Variable) !== 0),
 })
 
+/** Keep each answer. A program never changes, and a request to the compiler process costs far more than a lookup. */
+const remember = <K extends WeakKey, V>(ask: (key: K) => Promise<V>): ((key: K) => Promise<V>) => {
+  const answers = new WeakMap<K, Promise<V>>()
+  return (key) => {
+    const known = answers.get(key)
+    if (known !== undefined) return known
+    const answer = ask(key)
+    answers.set(key, answer)
+    answer.catch(() => answers.delete(key))
+    return answer
+  }
+}
+
 export class TypeChecker {
   private readonly symbols = new WeakMap<RemoteSymbol, Promise<Symbol>>()
   private readonly types = new Map<number, Promise<Type>>()
@@ -274,36 +287,36 @@ export class TypeChecker {
     return raw === undefined ? undefined : await this.signature(raw)
   }
 
-  async getSymbolAtLocation(node: ast.Node): Promise<Maybe<Symbol>> {
+  readonly getSymbolAtLocation = remember(async (node: ast.Node): Promise<Maybe<Symbol>> => {
     return this.maybeSymbol(await this.remote.getSymbolAtLocation(this.own(node)))
-  }
-  async getTypeAtLocation(node: ast.Node): Promise<Type> {
+  })
+  readonly getTypeAtLocation = remember(async (node: ast.Node): Promise<Type> => {
     return this.type(await this.remote.getTypeAtLocation(this.own(node)))
-  }
-  async getShorthandAssignmentValueSymbol(node: ast.Node): Promise<Maybe<Symbol>> {
+  })
+  readonly getShorthandAssignmentValueSymbol = remember(async (node: ast.Node): Promise<Maybe<Symbol>> => {
     return this.maybeSymbol(await this.remote.getShorthandAssignmentValueSymbol(this.own(node)))
-  }
-  async getExportSpecifierLocalTargetSymbol(node: ast.ExportSpecifier | ast.Identifier): Promise<Maybe<Symbol>> {
+  })
+  readonly getExportSpecifierLocalTargetSymbol = remember(async (node: ast.ExportSpecifier | ast.Identifier): Promise<Maybe<Symbol>> => {
     return this.maybeSymbol(await this.remote.getExportSpecifierLocalTargetSymbol(this.own(node)))
-  }
-  async getAliasedSymbol(symbol: Symbol): Promise<Symbol> {
+  })
+  readonly getAliasedSymbol = remember(async (symbol: Symbol): Promise<Symbol> => {
     return this.symbol(await this.remote.getAliasedSymbol(remoteSymbol(symbol)))
-  }
-  async getImmediateAliasedSymbol(symbol: Symbol): Promise<Maybe<Symbol>> {
+  })
+  readonly getImmediateAliasedSymbol = remember(async (symbol: Symbol): Promise<Maybe<Symbol>> => {
     return this.maybeSymbol(await this.remote.getImmediateAliasedSymbol(remoteSymbol(symbol)))
-  }
-  async getExportsOfModule(symbol: Symbol): Promise<readonly Symbol[]> {
+  })
+  readonly getExportsOfModule = remember(async (symbol: Symbol): Promise<readonly Symbol[]> => {
     return this.allSymbols(await this.remote.getExportsOfModule(remoteSymbol(symbol)))
-  }
-  async getTypeOfSymbol(symbol: Symbol): Promise<Type> {
+  })
+  readonly getTypeOfSymbol = remember(async (symbol: Symbol): Promise<Type> => {
     return this.type(await this.remote.getTypeOfSymbol(remoteSymbol(symbol)))
-  }
+  })
   async getTypeOfSymbolAtLocation(symbol: Symbol, node: ast.Node): Promise<Type> {
     return this.type(await this.remote.getTypeOfSymbolAtLocation(remoteSymbol(symbol), this.own(node)))
   }
-  async getTypeFromTypeNode(node: ast.TypeNode): Promise<Type> {
+  readonly getTypeFromTypeNode = remember(async (node: ast.TypeNode): Promise<Type> => {
     return this.type(await this.remote.getTypeFromTypeNode(this.own(node)))
-  }
+  })
   async typeToString(type: Type, enclosing?: ast.Node): Promise<string> {
     return this.remote.typeToString(remoteType(type), enclosing && this.own(enclosing))
   }
@@ -322,7 +335,7 @@ export class TypeChecker {
   getPropertyOfType(type: Type, name: string): Promise<Maybe<Symbol>> {
     return type.getProperty(name)
   }
-  async getIndexInfosOfType(type: Type): Promise<readonly IndexInfo[]> {
+  readonly getIndexInfosOfType = remember(async (type: Type): Promise<readonly IndexInfo[]> => {
     const infos: readonly RemoteIndexInfo[] = await this.remote.getIndexInfosOfType(remoteType(type))
     return Promise.all(
       infos.map(async (info) => {
@@ -330,26 +343,26 @@ export class TypeChecker {
         return { keyType, type: valueType, isReadonly: info.isReadonly }
       })
     )
-  }
+  })
   getIndexTypeOfType(type: Type, kind: number): Promise<Maybe<Type>> {
     return kind === IndexKind.Number ? type.getNumberIndexType() : type.getStringIndexType()
   }
-  async getTypeArguments(type: Type): Promise<readonly Type[]> {
+  readonly getTypeArguments = remember(async (type: Type): Promise<readonly Type[]> => {
     const raw = remoteType(type)
     return raw.isTypeReference() ? this.allTypes(await this.remote.getTypeArguments(raw)) : []
-  }
-  async getAwaitedType(type: Type): Promise<Maybe<Type>> {
+  })
+  readonly getAwaitedType = remember(async (type: Type): Promise<Maybe<Type>> => {
     return this.maybeType(await this.remote.getAwaitedType(remoteType(type)))
-  }
-  async getNonNullableType(type: Type): Promise<Type> {
+  })
+  readonly getNonNullableType = remember(async (type: Type): Promise<Type> => {
     return type.getNonNullableType()
-  }
-  async getResolvedSignature(node: ast.CallLikeExpression): Promise<Maybe<Signature>> {
+  })
+  readonly getResolvedSignature = remember(async (node: ast.CallLikeExpression): Promise<Maybe<Signature>> => {
     return this.maybeSignature(await this.remote.getResolvedSignature(this.own(node)))
-  }
-  async getSignatureFromDeclaration(node: ast.SignatureDeclaration): Promise<Maybe<Signature>> {
+  })
+  readonly getSignatureFromDeclaration = remember(async (node: ast.SignatureDeclaration): Promise<Maybe<Signature>> => {
     return this.maybeSignature(await this.remote.getSignatureFromDeclaration(this.own(node)))
-  }
+  })
   getSignaturesOfType(type: Type, kind: number): Promise<readonly Signature[]> {
     return kind === SignatureKind.Call ? type.getCallSignatures() : type.getConstructSignatures()
   }
@@ -359,9 +372,9 @@ export class TypeChecker {
   async resolveName(name: string, location: ast.Node | undefined, meaning: SymbolFlags, excludeGlobals: boolean): Promise<Maybe<Symbol>> {
     return this.maybeSymbol(await this.remote.resolveName(name, meaning, location && this.own(location), excludeGlobals))
   }
-  async getConstantValue(node: ast.EnumMember | ast.PropertyAccessExpression | ast.ElementAccessExpression): Promise<string | number | undefined> {
+  readonly getConstantValue = remember(async (node: ast.EnumMember | ast.PropertyAccessExpression | ast.ElementAccessExpression): Promise<string | number | undefined> => {
     return this.remote.getConstantValue(this.own(node))
-  }
+  })
   async getStringType(): Promise<Type> {
     return this.type(await this.remote.getStringType())
   }
@@ -371,9 +384,9 @@ export class TypeChecker {
   async getBigIntType(): Promise<Type> {
     return this.type(await this.remote.getBigIntType())
   }
-  async getBaseConstraintOfType(type: Type): Promise<Maybe<Type>> {
+  readonly getBaseConstraintOfType = remember(async (type: Type): Promise<Maybe<Type>> => {
     return this.maybeType(await this.remote.getBaseConstraintOfType(remoteType(type)))
-  }
+  })
   async getUndefinedType(): Promise<Type> {
     return this.type(await this.remote.getUndefinedType())
   }

@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 import * as ast from "tsrs/ast"
 import * as lang from "../src/lang/ts"
 import { isTypeOnlyImport, questionTokenOf } from "../src/lang/ts/compat"
-import { closeCompiler, createProgram, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
+import { closeCompiler, createProgram, parseSource, parseSources, syntaxErrorsOf } from "../src/lang/ts/client"
 
 afterAll(closeCompiler)
 const options = { target: 9, module: 99, moduleResolution: 100, strictNullChecks: true, noLib: true, allowJs: true, noEmit: true } as const
@@ -106,4 +106,23 @@ test("heritage elements, and JSX text keep their TypeScript 5 meaning", async ()
   expect(bases).toEqual(["f(x)", "C", "n.J"])
   const emitted = await lang.transpileModule("const v = <div>a &amp;\n  b</div>", "t.tsx", { jsx: lang.JsxEmit.React, jsxFactory: "el", target: lang.ScriptTarget.ES2022 })
   expect(emitted).toContain('"a & b"')
+})
+
+test("a parsed file keeps the relative path of its caller", async () => {
+  const file = await parseSource("deep/a.ts", "export const a = 1")
+  expect<string>(file.fileName).toBe("deep/a.ts")
+  expect<string>(file.statements[0]!.getSourceFile().fileName).toBe("deep/a.ts")
+})
+
+test("a repeated question does not reach the compiler process again", async () => {
+  const program = await createProgram([{ path: "/a.ts", code: "const a = 1; export const b = a" }], options)
+  const names: ast.Node[] = []
+  const visit = (node: ast.Node): void => {
+    if (lang.isIdentifier(node)) names.push(node)
+    node.forEachChild(visit)
+  }
+  visit(program.getSourceFile("/a.ts")!)
+  const first = program.checker.getSymbolAtLocation(names[0]!)
+  expect(program.checker.getSymbolAtLocation(names[0]!)).toBe(first)
+  expect(await program.checker.getSymbolAtLocation(names.at(-1)!)).toBe((await first)!)
 })

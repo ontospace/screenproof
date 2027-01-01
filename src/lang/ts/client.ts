@@ -143,6 +143,8 @@ export const parseSources = async (sources: readonly SourceInput[]): Promise<Rea
   if (sources.length === 0) return new Map()
   const opened = await open(sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
   await opened.snapshot.dispose()
+  // The server makes paths absolute. Reports use the path that the caller gave.
+  for (const [path, file] of opened.files) Object.defineProperty(file, "fileName", { value: path, enumerable: true })
   return opened.files
 }
 
