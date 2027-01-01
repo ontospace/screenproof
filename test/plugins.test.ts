@@ -8,6 +8,7 @@ import {
   agenticPlugin,
   compliancePlugin,
   corePlugin,
+  cssPlugin,
   listAllRules,
   performancePlugin,
   reactPlugin,
@@ -26,8 +27,8 @@ const makeProject = (files: Readonly<Record<string, string>>, flags: Partial<Pro
 })
 
 describe("first-party declarative plugin packs", () => {
-  test("exports all 7 packs with unique rule IDs and expected presets", () => {
-    expect(ALL_BUILTIN_PLUGINS).toEqual([corePlugin, reactPlugin, a11yStrictPlugin, securityStrictPlugin, compliancePlugin, agenticPlugin, performancePlugin])
+  test("exports all 8 packs with unique rule IDs and expected presets", () => {
+    expect(ALL_BUILTIN_PLUGINS).toEqual([corePlugin, reactPlugin, a11yStrictPlugin, securityStrictPlugin, compliancePlugin, agenticPlugin, performancePlugin, cssPlugin])
     const rules = listAllRules()
     expect(rules.length).toBeGreaterThanOrEqual(45)
     const ids = rules.map((r) => r.id)

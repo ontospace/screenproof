@@ -16,6 +16,7 @@ import { verifyRenderCostSource } from "../verify/render-cost/index"
 import { makeRenderPlugin } from "../plugins/render-source"
 import { makeSignalPlugin } from "../plugins/signal-source"
 import { jsonRuntimePlugin } from "../plugins/json-runtime"
+import { makeCssPlugin } from "../plugins/css"
 
 export const hydration = makeRenderPlugin("core/hydration-proof", verifyHydration, false)
 export const renderCost = makeRenderPlugin("performance/dom-cardinality", verifyRenderCostSource, false)
@@ -110,4 +111,19 @@ export const typescript = sourceBatch(
   }
 )
 
-export const FORMAL_PLUGINS = [reactAnalysis, origins, objects, sinks, taint, capabilities, hydration, signals, renderCost, agentInterface, machines, typescript, jsonRuntimePlugin]
+export const FORMAL_PLUGINS = [
+  reactAnalysis,
+  origins,
+  objects,
+  sinks,
+  taint,
+  capabilities,
+  hydration,
+  signals,
+  renderCost,
+  agentInterface,
+  machines,
+  typescript,
+  jsonRuntimePlugin,
+  makeCssPlugin(runZ3Smt2),
+]

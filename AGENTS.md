@@ -63,7 +63,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 
 ### Key paths
 
-- `src/plugins/` — Built-in rule packs (7 packs).
+- `src/plugins/` — Built-in rule packs (8 packs).
 - `src/check/` — Portable checkers (`statechart/`, `layout/`, `focus/`, `color/`, `i18n/`, `routing/`, `protocol/`, `sanitizer/`, `headers/`, and more). `src/check/statechart/` is canonical; `src/statechart/` only re-exports it.
 - `src/verify/` — Node/Bun verifiers, AST-to-HIR lowering, Dafny emission, Bayleaf/Z3 providers, shared AST utilities ([`ast-utils.ts`](./src/verify/ast-utils.ts)), and `verifyProject`.
 - `src/verify/deep/` — 5 deep verification suites (`react-tree/`, `concurrency/`, `security/`, `systems/`, `jank/`) plus live CDP CEGAR ([`cegar.ts`](./src/verify/deep/cegar.ts)).
