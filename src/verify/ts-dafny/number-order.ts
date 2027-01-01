@@ -59,6 +59,18 @@ export const orderedComparison = (op: IrBinOp, x: Term, y: Term): Term => {
   return term(op === "!=" ? not(positive) : positive)
 }
 
+// This partial translation is usable only when the backend also proves the
+// conversions and the exactness of the operation at every reachable use.
+const checkedComparison = (op: IrBinOp, x: Term, y: Term): Term => {
+  if (op !== "+" && op !== "-" && op !== "*") return orderedComparison(op, x, y)
+  const asInt = (v: Term): IrExpr => {
+    if (v.form === "integer") return v.expr
+    if (v.form === "rank") return { kind: "call", name: "SpBigIntOfRank", args: [v.expr] }
+    return cannotEncode()
+  }
+  return term({ kind: "call", name: "SpExactNumber", args: [bin(op, asInt(x), asInt(y))] }, "integer", { kind: "prim", name: "int" })
+}
+
 export const orderedUnary = (op: string, x: Term): Term => {
   const a = rank(x)
   const present = ordered(x)
@@ -106,3 +118,5 @@ export const orderedUtf16Arguments = (name: string, args: readonly Term[]): read
     }
   })
 }
+
+export const orderOperators = { rank, literal: encodeNumber, compare: orderedComparison, checked: checkedComparison, unary: orderedUnary, extremum: orderedExtremum }

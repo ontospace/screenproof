@@ -3,14 +3,14 @@ import { JS_VALUE_PRELUDE } from "./js-value-model"
 import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
 import { withSlotObligations } from "./slot-invariants"
-import { specializeExact } from "./order-exact"
+import { specializeExact, withResultEquation } from "./order-exact"
 import { inferCounterBounds } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
 import { aggregateCall, aggregateValue, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
 import { nativeFloatDecl, nativeFloatType, nativeValueType, fpBinary, fpConstant, fpUnary, fpExtremum, fpSameValue, fpValue } from "./native-float"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
-import { cannotEncode, encodeNumber, orderedComparison, orderedExtremum, orderedUnary, orderedUtf16Arguments, rank as orderRank, term, type Form, type Term } from "./number-order"
+import { cannotEncode, term, type Form, type Term, orderOperators, orderedUtf16Arguments } from "./number-order"
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
 import { floatUtf16Arguments, floatUtf16Comparison } from "./utf16-fp"
 import { UTF16_RETURN_TYPES } from "./utf16-model"
@@ -34,12 +34,12 @@ const bool = (expr: IrExpr): Term => term(expr, "other", PRIM_BOOL)
 /** Translate a dependency closure as a unit. Unsupported arithmetic must go
  * to the Float64 solver. Arithmetic on array indices remains mathematical
  * integer arithmetic, separated from the ordered elements they select. */
-export const createOrderCompiler = (mod: IrModule, fp = false) => {
-  const rank = fp ? fpValue : orderRank
-  const literal = fp ? fpConstant : encodeNumber
-  const compare = fp ? fpBinary : orderedComparison
-  const unary = fp ? fpUnary : orderedUnary
-  const extremum = fp ? fpExtremum : orderedExtremum
+export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic = false) => {
+  const rank = fp ? fpValue : orderOperators.rank
+  const literal = fp ? fpConstant : orderOperators.literal
+  const compare = fp ? fpBinary : checkedArithmetic ? orderOperators.checked : orderOperators.compare
+  const unary = fp ? fpUnary : orderOperators.unary
+  const extremum = fp ? fpExtremum : orderOperators.extremum
   const typed = (t: IrType, form: Form): IrType => (fp ? nativeValueType(t, form) : t)
   const as = (expected: Form, v: Term): IrExpr => {
     if (expected === "rank") return rank(v)
@@ -298,6 +298,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false) => {
             return num({ kind: "call", name: "SpSafeSquare", args: [args[0].expr] })
           const projection = aggregateCall(e, args, context)
           if (projection) return projection
+          if (!fp && e.name === "JsSameValue") return cannotEncode()
           if (fp && e.name === "JsSameValue" && args.length === 2) return optionalNumericEquality(args[0]!, args[1]!, context, true, fpSameValue) ?? fpSameValue(args[0]!, args[1]!)
           if (e.name === "SpUtf16IndexInput" && args.length === 1) {
             const input = args[0]!
@@ -467,7 +468,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false) => {
       decreases: fn.decreases.map(measure),
       ...(bodyValue ? { bodyExpr: finalizeValue(bodyValue) } : {}),
     }
-    return { fn: used ? specializeExact(mapped) : mapped, result, paramForms, used }
+    const output = used ? specializeExact(mapped) : mapped
+    return { fn: checkedArithmetic ? withResultEquation(output) : output, result, paramForms, used }
   }
   const lower = (fn: IrFunction): IrFunction | undefined => {
     try {

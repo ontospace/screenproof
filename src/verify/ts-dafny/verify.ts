@@ -1,3 +1,4 @@
+import { verifyGuardedIntegers } from "./guarded-integers"
 import { proveArrayCoverage } from "./slot-domain"
 import { observesMaterializedSlots } from "./slot-materialization"
 import { createOrderCompiler } from "./order-module"
@@ -225,10 +226,16 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       slotAttempts.push(probe)
       slotProbed.add(name)
     }
-  const floatFns = plan
+  const candidates = plan
     .filter(({ fn }) => !slotProbed.has(fn.dafnyName))
     .filter(({ fn, notes }) => uncoveredNumbers.has(fn.dafnyName) || (notes.length > 0 && notes.every((note) => note.kind === "float-semantics")))
-    .map(({ fn }) => fn)
+  const guarded = await verifyGuardedIntegers(
+    mod,
+    candidates.filter(({ notes }) => notes.every((n) => n.kind === "float-semantics" && !n.check)).map(({ fn }) => fn),
+    opts
+  )
+  for (const name of guarded.accepted) loweredOrders.add(name)
+  const floatFns = candidates.filter(({ fn }) => !guarded.accepted.has(fn.dafnyName)).map(({ fn }) => fn)
   const attempts = [...slotAttempts, ...(await probeFloat64Contracts(floatFns, probeOptions))]
   const fp = attempts.filter((attempt) => {
     if (attempt.verdict !== "inconclusive" || opts.signal?.aborted) return true
@@ -277,6 +284,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   }
   const orderedMod = order.compiledModule()
   const batches = [
+    ...guarded.batches,
     ...(await verifyNativeBatches(mod, nativeFns, opts)),
     ...(await verifyNativeBatches(orderedMod, orderedFns, opts)),
     ...(await verifyNativeBatches(ieee.compiledModule(), ieeeFns, opts)),

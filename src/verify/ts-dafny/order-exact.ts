@@ -135,3 +135,13 @@ export const specializeExact = (fn: IrFunction): IrFunction => {
   const map = translate(env)
   return { ...fn, body: block(fn.body, env), ensures: fn.ensures.map(map), decreases: fn.decreases.map(map), ...(fn.bodyExpr ? { bodyExpr: map(fn.bodyExpr) } : {}) }
 }
+
+// Checking a postcondition's arithmetic must use the returned value, not an
+// arbitrary member of the return type. Prove the defining equation first,
+// including the definedness conditions in the body itself. This equation is
+// an additional obligation, never a precondition on the caller.
+export const withResultEquation = (fn: IrFunction): IrFunction => {
+  if (!fn.bodyExpr || fn.isRecursive || fn.isMethod || fn.isExtern || !fn.ensuresText?.length) return fn
+  const equation: IrExpr = { kind: "binop", op: "==", left: { kind: "result" }, right: fn.bodyExpr }
+  return { ...fn, ensures: [equation, ...fn.ensures] }
+}
