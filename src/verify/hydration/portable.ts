@@ -4,7 +4,7 @@ import { sourceSite } from "./render-ir"
 // P28 initial hydration parity by relational execution of the same program.
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
 import { compareMounts, type Comparison, type Difference } from "./compare"
-import { decide, formatAssignment, type Decision, type DecisionOptions } from "./decision"
+import { renderDecider, formatAssignment, type Decision, type DecisionOptions } from "./decision"
 import { nestingEdges } from "./nesting"
 import type { RenderContext, Site } from "./render-ir"
 import { entrySubject, executeRender, prepareRender, type ProjectRenderOptions, type RenderInconclusive, type RenderProof } from "./render-source"
@@ -124,8 +124,16 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
     findingKeys.add(key)
     ;(finding.suppressed ? suppressedFindings : findings).push(finding)
   }
+  const seenQueries = new Map<string, Set<Decision["status"]>>()
   const remember = (subject: string, decision: Decision, complete = true): void => {
-    if (decision.query) queries.push({ subject, query: decision.query, result: complete ? decision.status : "unknown" })
+    if (decision.query) {
+      const result = complete ? decision.status : "unknown"
+      const outcomes = seenQueries.get(decision.query) ?? new Set<Decision["status"]>()
+      if (outcomes.has(result)) return
+      outcomes.add(result)
+      seenQueries.set(decision.query, outcomes)
+      queries.push({ subject, query: decision.query, result })
+    }
     if (!complete) return
     if (decision.status !== "unknown" && decision.receipt) receipts.push(decision.receipt)
     if (decision.status !== "unknown" && decision.level === "smt-proved") proofLevel = "smt-proved"
@@ -138,7 +146,7 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
   if (prepared && projectOutput && !opts.signal?.aborted) proved.push(...deferredClockClaims(prepared.program, prepared.entries, ruleId, file, prepared.inputDigest))
   for (const entry of prepared?.entries ?? []) {
     const subject = entrySubject(file, entry.name)
-    const decisionOptions = { ...opts, provenance: `${prepared!.inputDigest} ${subject}` }
+    const decide = renderDecider(ruleId, { ...opts, provenance: `${prepared!.inputDigest} ${subject}` })
     const startIssues = inconclusive.length
     const startFindings = findings.length
     const startQueries = queries.length
@@ -173,7 +181,7 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
     }
     for (const render of [...ssr, ...csr]) {
       for (const edge of nestingEdges(render)) {
-        const decided = await decide(ruleId, edge.conditions, TRUE, decisionOptions)
+        const decided = await decide(edge.conditions, TRUE)
         remember(subject, decided)
         if (decided.status === "unknown") addIssue(edge.site, subject, decided.reason)
         if (decided.status === "sat")
@@ -206,7 +214,7 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
             complete = false
             continue
           }
-          const decision = await decide(ruleId, problem.conditions, TRUE, decisionOptions)
+          const decision = await decide(problem.conditions, TRUE)
           remember(subject, decision)
           if (decision.status !== "unsat" || problem.reason.includes("limit exceeded")) {
             complete = false
@@ -238,10 +246,11 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
               continue
             }
             const aligned = matchOtherSources(diff, cause)
-            const decision = await decide(ruleId, [...diff.conditions, ...aligned], diff.term, {
-              ...decisionOptions,
-              ...(diff.repeat ? { replay: (assignment) => replayDifference(server.value, client.value, entry.site, assignment, diff.suppressed) } : {}),
-            })
+            const decision = await decide(
+              [...diff.conditions, ...aligned],
+              diff.term,
+              diff.repeat ? (assignment) => replayDifference(server.value, client.value, entry.site, assignment, diff.suppressed) : undefined
+            )
             remember(subject, decision, complete)
             firstRenderComparison ??= decision.query
             if (decision.status === "unknown") {
@@ -272,10 +281,11 @@ export const analyzeHydration = async (ruleId: RenderRule, source: string, opts:
           }
           if (!decidedDrift && causes.length > 1) {
             // A mismatch may require independent sources to change together.
-            const combined = await decide(ruleId, diff.conditions, diff.term, {
-              ...decisionOptions,
-              ...(diff.repeat ? { replay: (assignment) => replayDifference(server.value, client.value, entry.site, assignment, diff.suppressed) } : {}),
-            })
+            const combined = await decide(
+              diff.conditions,
+              diff.term,
+              diff.repeat ? (assignment) => replayDifference(server.value, client.value, entry.site, assignment, diff.suppressed) : undefined
+            )
             remember(subject, combined, complete)
             firstRenderComparison ??= combined.query
             if (combined.status === "unknown") addIssue(diff.site, subject, combined.reason)

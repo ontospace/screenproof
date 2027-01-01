@@ -117,60 +117,72 @@ const sampleModel = (variables: readonly Variable[], valid: (values: ReadonlyMap
   return undefined
 }
 
-export const decide = async (ruleId: string, conditions: readonly Term[], violation: Term, opts: DecisionOptions): Promise<Decision> => {
-  if (opts.signal?.aborted) return { status: "unknown", reason: "Verification was cancelled." }
-  if (asConstant(violation) === false || conditions.some((condition) => asConstant(condition) === false)) return { status: "unsat", level: "static-ir-proved" }
-  const { variables, operations } = collectTerms([...conditions, violation])
-  const assumptions = [...variables.flatMap(domainConditions), ...conditions].filter((condition) => asConstant(condition) !== true)
-  const valid = (assignment: ReadonlyMap<string, Scalar>): boolean =>
-    variables.every((variable) => variable.accepts === undefined || variable.accepts(assignment.get(variable.id)!)) &&
-    assumptions.every((condition) => evaluate(condition, assignment) === true) &&
-    evaluate(violation, assignment) === true &&
-    (opts.replay?.(assignment) ?? true)
-  if (!variables.length && valid(new Map())) return { status: "sat", level: "static-ir-proved", assignment: new Map() }
-  if (opts.skipSmt || !opts.runZ3Smt2) {
-    const assignment = sampleModel(variables, valid)
-    return assignment
-      ? { status: "sat", level: "bounded-model-checked", assignment }
-      : { status: "unknown", reason: "SMT was skipped and bounded replay did not decide this render obligation." }
-  }
-
-  const logic = "ALL"
-  const header = [
-    `(set-logic ${logic})`,
-    ...(opts.provenance ? [`; ${opts.provenance.replace(/[\r\n]/g, " ")}`] : []),
-    ...new Set(
-      operations
-        .filter((o) => o.code === "number_as_text" || o.code.startsWith("uf_"))
-        .map((o) => `(declare-fun ${o.code} (${o.args.map((arg) => encodeSort(arg.sort)).join(" ")}) ${encodeSort(o.sort)})`)
-    ),
-    ...variables.flatMap((v) => [`; ${v.world ? `env_${v.world}.` : ""}${v.label.replace(/[\r\n]/g, " ")}`, `(declare-const ${v.id} ${encodeSort(v.sort)})`]),
-    ...assumptions.map((condition) => `(assert ${encode(condition)})`),
-  ]
-  const assertionCount = assumptions.length + 1
-  const query = [...header, `(assert ${encode(violation)})`, "(check-sat)", "(get-model)", ""].join("\n")
-  const solved = await opts.runZ3Smt2(query, { ...opts, ruleId, logic, skipVacuityCheck: true })
-  if ((solved.status === "sat" || solved.status === "unsat") && solved.assertionCount !== assertionCount) {
-    return { status: "unknown", reason: "The solver did not check the full render obligation.", query }
-  }
-  if (solved.status === "sat" || solved.status === "unsat") {
-    const authenticated = verifyEngineReceipt(solved.receipt, ruleId, ["smt"])
-    if (
-      !authenticated.ok ||
-      authenticated.meta.queryDigest !== computeDigest(query) ||
-      authenticated.meta.assertionCount !== assertionCount ||
-      authenticated.meta.status !== solved.status
-    ) {
-      return { status: "unknown", reason: "The solver decision lacks evidence bound to this render query.", query }
+// Reuse only solver evidence for byte-identical queries from this entry.
+// Two mounted subtrees can share a formula but have different JS replays.
+// Never share an assignment, a replay result, or an inconclusive answer.
+export const renderDecider = (ruleId: string, options: Omit<DecisionOptions, "replay">) => {
+  const evidence = new Map<string, SmtRunResult>()
+  return async (conditions: readonly Term[], violation: Term, replay?: DecisionOptions["replay"]): Promise<Decision> => {
+    const opts: DecisionOptions = replay ? { ...options, replay } : options
+    if (opts.signal?.aborted) return { status: "unknown", reason: "Verification was cancelled." }
+    if (asConstant(violation) === false || conditions.some((condition) => asConstant(condition) === false)) return { status: "unsat", level: "static-ir-proved" }
+    const { variables, operations } = collectTerms([...conditions, violation])
+    const assumptions = [...variables.flatMap(domainConditions), ...conditions].filter((condition) => asConstant(condition) !== true)
+    const valid = (assignment: ReadonlyMap<string, Scalar>): boolean =>
+      variables.every((variable) => variable.accepts === undefined || variable.accepts(assignment.get(variable.id)!)) &&
+      assumptions.every((condition) => evaluate(condition, assignment) === true) &&
+      evaluate(violation, assignment) === true &&
+      (opts.replay?.(assignment) ?? true)
+    if (!variables.length && valid(new Map())) return { status: "sat", level: "static-ir-proved", assignment: new Map() }
+    if (opts.skipSmt || !opts.runZ3Smt2) {
+      const assignment = sampleModel(variables, valid)
+      return assignment
+        ? { status: "sat", level: "bounded-model-checked", assignment }
+        : { status: "unknown", reason: "SMT was skipped and bounded replay did not decide this render obligation." }
     }
-    const receipt = solved.receipt!
-    if (solved.status === "unsat") return { status: "unsat", level: "smt-proved", query, receipt }
-    const model = solved.model && modelValues(variables, solved.model)
-    const assignment = model && valid(model) ? model : sampleModel(variables, valid)
-    if (assignment) return { status: "sat", level: "smt-proved", assignment, query, receipt }
-    return { status: "unknown", reason: "The SMT assignment did not replay through the JavaScript render model.", query }
+
+    const logic = "ALL"
+    const header = [
+      `(set-logic ${logic})`,
+      ...(opts.provenance ? [`; ${opts.provenance.replace(/[\r\n]/g, " ")}`] : []),
+      ...new Set(
+        operations
+          .filter((o) => o.code === "number_as_text" || o.code.startsWith("uf_"))
+          .map((o) => `(declare-fun ${o.code} (${o.args.map((arg) => encodeSort(arg.sort)).join(" ")}) ${encodeSort(o.sort)})`)
+      ),
+      ...variables.flatMap((v) => [`; ${v.world ? `env_${v.world}.` : ""}${v.label.replace(/[\r\n]/g, " ")}`, `(declare-const ${v.id} ${encodeSort(v.sort)})`]),
+      ...assumptions.map((condition) => `(assert ${encode(condition)})`),
+    ]
+    const assertionCount = assumptions.length + 1
+    const query = [...header, `(assert ${encode(violation)})`, "(check-sat)", "(get-model)", ""].join("\n")
+    const previous = evidence.get(query)
+    const solved = previous ?? (await opts.runZ3Smt2(query, { ...opts, ruleId, logic, skipVacuityCheck: true }))
+    if ((solved.status === "sat" || solved.status === "unsat") && solved.assertionCount !== assertionCount) {
+      return { status: "unknown", reason: "The solver did not check the full render obligation.", query }
+    }
+    if (solved.status === "sat" || solved.status === "unsat") {
+      const authenticated = verifyEngineReceipt(solved.receipt, ruleId, ["smt"])
+      if (
+        !authenticated.ok ||
+        authenticated.meta.queryDigest !== computeDigest(query) ||
+        authenticated.meta.assertionCount !== assertionCount ||
+        authenticated.meta.status !== solved.status
+      ) {
+        return { status: "unknown", reason: "The solver decision lacks evidence bound to this render query.", query }
+      }
+      if (!previous) {
+        if (evidence.size >= 1024) evidence.delete(evidence.keys().next().value!)
+        evidence.set(query, solved)
+      }
+      const receipt = solved.receipt!
+      if (solved.status === "unsat") return { status: "unsat", level: "smt-proved", query, receipt }
+      const model = solved.model && modelValues(variables, solved.model)
+      const assignment = model && valid(model) ? model : sampleModel(variables, valid)
+      if (assignment) return { status: "sat", level: "smt-proved", assignment, query, receipt }
+      return { status: "unknown", reason: "The SMT assignment did not replay through the JavaScript render model.", query }
+    }
+    return { status: "unknown", reason: solved.reason ?? `Render SMT status: ${solved.status}.`, query }
   }
-  return { status: "unknown", reason: solved.reason ?? `Render SMT status: ${solved.status}.`, query }
 }
 
 export const formatAssignment = (root: Term, assignment: ReadonlyMap<string, Scalar>): string =>
