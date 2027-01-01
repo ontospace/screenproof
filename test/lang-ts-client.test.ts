@@ -175,3 +175,19 @@ test("a boolean type has the members true and false by name", async () => {
   const type = await program.checker.getTypeAtLocation((program.getSourceFile("/a.ts")!.statements[1] as ast.ExpressionStatement).expression)
   expect(type.isUnion() && type.types.map((member) => member.intrinsicName)).toEqual(["false", "true"])
 })
+
+test("equal files in two programs have trees, symbols and names of their own", async () => {
+  const sources = [
+    { path: "/a.ts", code: 'import * as all from "./b"; export const use = all' },
+    { path: "/b.ts", code: "export const b = 1" },
+  ]
+  const [one, two] = await Promise.all([createProgram(sources, options), createProgram(sources, options)])
+  const [first, second] = [one.getSourceFile("/b.ts")!, two.getSourceFile("/b.ts")!]
+  expect(first).not.toBe(second)
+  expect(await parseSource("/b.ts", sources[1]!.code)).not.toBe(first)
+  const symbol = await one.checker.getSymbolAtLocation(first)
+  expect(symbol?.name).toBe('"/b"')
+  expect(symbol).not.toBe(await two.checker.getSymbolAtLocation(second))
+  const use = (one.getSourceFile("/a.ts")!.statements[1] as ast.VariableStatement).declarationList.declarations[0]!.name
+  expect(await one.checker.typeToString(await one.checker.getTypeAtLocation(use))).toBe('typeof import("/b")')
+})

@@ -137,7 +137,9 @@ export class TypeChecker {
   constructor(
     private readonly remote: RemoteChecker,
     private readonly project: RemoteProject,
-    private readonly files: ReadonlyMap<string, ast.SourceFile>
+    private readonly files: ReadonlyMap<string, ast.SourceFile>,
+    /** Replace server paths in text with the paths of the caller. */
+    private readonly text: (text: string) => string
   ) {}
 
   /** The node of this program that matches `node`. Another tree of the same path and text has the same shape. */
@@ -175,14 +177,15 @@ export class TypeChecker {
     const declarations = found.length === 0 ? undefined : found
     const table = async (entries: ReadonlyMap<unknown, RemoteSymbol>): Promise<ReadonlyMap<string, Symbol>> =>
       new Map(await Promise.all([...entries].map(async ([name, symbol]) => [String(name), await this.symbol(symbol)] as const)))
+    const name = this.text(raw.name)
     const symbol: Symbol = {
       id: raw.id,
-      name: raw.name,
-      escapedName: String(raw.escapedName),
+      name,
+      escapedName: this.text(String(raw.escapedName)),
       flags: raw.flags,
       declarations,
       valueDeclaration: value,
-      getName: () => raw.name,
+      getName: () => name,
       getFlags: () => raw.flags,
       getDeclarations: () => declarations,
       getParent: async () => this.maybeSymbol(await raw.getParent()),
@@ -319,7 +322,7 @@ export class TypeChecker {
     return this.type(await this.remote.getTypeFromTypeNode(this.own(node)))
   })
   async typeToString(type: Type, enclosing?: ast.Node): Promise<string> {
-    return this.remote.typeToString(remoteType(type), enclosing && this.own(enclosing))
+    return this.text(await this.remote.typeToString(remoteType(type), enclosing && this.own(enclosing)))
   }
   async isArrayType(type: Type): Promise<boolean> {
     return this.remote.isArrayType(remoteType(type))

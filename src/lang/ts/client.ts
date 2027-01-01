@@ -109,14 +109,29 @@ export const transpileModule = async (code: string, fileName: string, compilerOp
   return (await api.transpileModule(code, { fileName, compilerOptions })).outputText
 }
 
-// The server reads the language from the extension, makes paths absolute, and shares one
-// tree between equal inputs. A name that the server would change gets a name of its own,
-// so a tree that reports another name is never the tree of a real path.
+// The server reads the language from the extension and shares one tree between equal
+// inputs. Two projects can hold equal files with different meanings, so each batch gets a
+// root directory of its own, and no tree or symbol belongs to two programs.
+let batches = 0
+const newRoot = (): string => `/__sp${(++batches).toString(36)}`
 const compiled = /\.(?:[cm]?[jt]s|[jt]sx|json)$/i
-const compilerPath = (path: string, as: SourceInput["as"] = ".ts"): string => {
-  const rooted = path.startsWith("/") ? path : `/__sp_relative__/${path.replaceAll("../", "__up__/")}`
+const compilerPath = (root: string, path: string, as: SourceInput["as"] = ".ts"): string => {
+  const rooted = path.startsWith("/") ? root + path : `${root}/-/${path.replaceAll("../", "__up__/")}`
   return compiled.test(path) ? rooted : `${rooted}.__sp${as}`
 }
+/** Give the names that the caller used in text from the server. */
+const callerText =
+  (root: string) =>
+  (text: string): string =>
+    text.includes(root)
+      ? text
+          .replaceAll(`${root}/-/`, "")
+          .replaceAll(root, "")
+          .replaceAll(/\.__sp(?:\.[jt]sx?)?/g, "")
+          .replaceAll("__up__/", "../")
+      : text
+
+const rename = (item: ast.SourceFile | Diagnostic, path: string): void => void Object.defineProperty(item, "fileName", { value: path, enumerable: true, configurable: true })
 
 const errorsByFile = new WeakMap<ast.SourceFile, readonly Diagnostic[]>()
 /** Syntax errors of a file that this module parsed. */
@@ -133,13 +148,17 @@ interface Opened {
   readonly errors: readonly Diagnostic[]
 }
 
-const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOptions, options?: CreateProgramOptions): Promise<Opened> => {
+const open = async (root: string, sources: readonly SourceInput[], compilerOptions: CompilerOptions, options?: CreateProgramOptions): Promise<Opened> => {
   const { api, createFileSystem } = await compilerApi()
   const snapshot = await api.createSnapshot({
-    fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(path, as), code] as const)),
+    fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(root, path, as), code] as const)),
     // TypeScript 7 switches `strict` on by default. Callers name the checks that they want.
     createPrograms: [
-      { rootFiles: sources.map(({ path, as }) => compilerPath(path, as)), compilerOptions: { strict: false, ...compilerOptions }, ...(options === undefined ? {} : { options }) },
+      {
+        rootFiles: sources.map(({ path, as }) => compilerPath(root, path, as)),
+        compilerOptions: { strict: false, ...compilerOptions },
+        ...(options === undefined ? {} : { options }),
+      },
     ],
   })
   try {
@@ -148,16 +167,18 @@ const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOp
       program.getSyntacticDiagnostics(),
       Promise.all(
         sources.map(async ({ path, as }) => {
-          const file = await program.getSourceFile(compilerPath(path, as))
+          const file = await program.getSourceFile(compilerPath(root, path, as))
           if (file === undefined) throw new Error(`tsrs did not return a tree for ${path}`)
-          if (file.fileName !== path) Object.defineProperty(file, "fileName", { value: path, enumerable: true, configurable: true })
+          rename(file, path)
           return [path, file] as const
         })
       ),
     ])
     const byPath = new Map(files)
     const grouped = Map.groupBy(errors, (error) => String(error.fileName))
-    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(compilerPath(path, as)) ?? [])
+    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(compilerPath(root, path, as)) ?? [])
+    const text = callerText(root)
+    for (const error of errors) if (error.fileName !== undefined) rename(error, text(error.fileName))
     return { snapshot, program, files: byPath, errors }
   } catch (error) {
     await snapshot.dispose()
@@ -168,7 +189,7 @@ const open = async (sources: readonly SourceInput[], compilerOptions: CompilerOp
 /** Parse many files with one request. The trees stay valid after the snapshot is released. */
 export const parseSources = async (sources: readonly SourceInput[]): Promise<ReadonlyMap<string, ast.SourceFile>> => {
   if (sources.length === 0) return new Map()
-  const opened = await open(sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
+  const opened = await open(newRoot(), sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
   await opened.snapshot.dispose()
   return opened.files
 }
@@ -184,6 +205,8 @@ const abandoned = new FinalizationRegistry<Snapshot>((snapshot) => {
 /** Create a type-checked program from in-memory files. `edges` replaces resolution when it is present. */
 export const createProgram = async (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
   const { api } = await compilerApi()
+  const root = newRoot()
+  const text = callerText(root)
   const resolver =
     edges === undefined
       ? undefined
@@ -192,22 +215,26 @@ export const createProgram = async (sources: readonly SourceInput[], options: Co
             fallback: "unresolved",
             entries: [...new Map(edges.map((edge) => [`${edge.directory}\0${edge.specifier}`, edge])).values()].map(({ directory, specifier, target }) => ({
               moduleName: specifier,
-              containingDirectory: directory,
-              result: { resolvedFileName: compilerPath(target) },
+              containingDirectory: directory === "/" ? root : root + directory,
+              result: { resolvedFileName: compilerPath(root, target) },
             })),
           },
         })
   try {
-    const opened = await open(sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
+    const opened = await open(root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
     const project = opened.program.getProject()
-    const checker = new TypeChecker(project.checker, project, opened.files)
+    const checker = new TypeChecker(project.checker, project, opened.files, text)
     abandoned.register(checker, opened.snapshot)
     return {
       checker,
       getSourceFile: (path) => opened.files.get(path),
       getSourceFiles: () => [...opened.files.values()],
       getSyntacticDiagnostics: (file) => (file === undefined ? opened.errors : syntaxErrorsOf(file)),
-      getSemanticDiagnostics: () => opened.program.getSemanticDiagnostics(),
+      getSemanticDiagnostics: async () => {
+        const errors = await opened.program.getSemanticDiagnostics()
+        for (const error of errors) if (error.fileName?.startsWith(root)) rename(error, text(error.fileName))
+        return errors
+      },
       dispose: () => opened.snapshot.dispose(),
     }
   } finally {
