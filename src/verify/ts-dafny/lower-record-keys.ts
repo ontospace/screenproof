@@ -2,11 +2,10 @@ import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import { resolveTypeAlias } from "./lower-type-aliases"
 import { PRIM_STRING } from "./lower-types"
+import { keySequence } from "./record-key-order"
 import { requiredReceiver } from "./projection"
 import { arraySlotType } from "./slot-layout"
 import type { IrExpr, IrType } from "./types"
-
-export const keySequence = { kind: "seq", elem: PRIM_STRING } as const
 
 /** Keys creates a fresh, dense array. Preserve the array slot representation
  * selected for the rest of this compilation, including nested options. */

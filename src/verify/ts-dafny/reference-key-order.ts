@@ -1,8 +1,8 @@
 import { functionExpressions, visitDistinctExpressions } from "./reference-call-ir"
+import { enumerateKeys, keySequence } from "./record-key-order"
 import { sameView, metadataOf, seq, slotOf, tagOf, type ReferenceShape, type Snapshot } from "./reference-shapes"
-import type { IrExpr, IrFunction, IrType } from "./types"
+import type { IrExpr, IrFunction } from "./types"
 
-const strings: IrType = { kind: "seq", elem: { kind: "prim", name: "string" } }
 type Read = (e: IrExpr) => IrExpr
 type Own = (e: IrExpr) => Snapshot | undefined
 
@@ -31,7 +31,7 @@ export const observesKeyOrder = (fn: IrFunction): boolean => {
   return false
 }
 
-const change = (name: "SpInsertKey" | "SpDeleteKey", keys: IrExpr, key: IrExpr): IrExpr => ({ kind: "call", name, args: [keys, key], returnType: strings })
+const change = (name: "SpInsertKey" | "SpDeleteKey", keys: IrExpr, key: IrExpr): IrExpr => ({ kind: "call", name, args: [keys, key], returnType: keySequence })
 const snapshotKeys = (ref: Snapshot | undefined): IrExpr | undefined =>
   ref && !ref.shape.option && ref.shape.orderSlot ? slotOf(ref.shape, ref.metadata, ref.shape.orderSlot) : undefined
 
@@ -48,7 +48,7 @@ export const readKeySnapshot = (expr: Extract<IrExpr, { kind: "call" }>, own: Ow
 }
 
 const initialOrder = (expr: IrExpr, own: Own, read: Read): IrExpr | undefined => {
-  if (expr.kind === "map") return expr.entries.reduce<IrExpr>((keys, pair) => change("SpInsertKey", keys, read(pair.key)), seq([]))
+  if (expr.kind === "map") return enumerateKeys(expr.entries.map((pair) => read(pair.key)))
   if (expr.kind === "call" && (expr.name === "MapCopy" || expr.name === "SpFromEntries") && expr.args[0]) return snapshotKeys(own(expr.args[0]))
   return
 }

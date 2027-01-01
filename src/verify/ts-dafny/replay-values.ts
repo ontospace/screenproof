@@ -55,6 +55,11 @@ export const replayBinary = (op: IrBinOp, a: Value, b: Value, strict: boolean): 
     return op === "!=" ? !same : same
   }
   if (op === "in" || op === "!in") {
+    // This is IR membership. Source-level JS "in" on a dictionary also
+    // searches prototypes, so lower-expr rejects that separate operation.
+    if (typeof a === "string" && b && typeof b === "object" && !(b instanceof Map) && !(b instanceof Set) && !Array.isArray(b)) {
+      return (op === "in") === Object.prototype.propertyIsEnumerable.call(b, a)
+    }
     const has =
       b instanceof Set || b instanceof Map ? b.has(a) : Array.isArray(b) ? array(b).includes(a) : typeof b === "string" && typeof a === "string" ? b.includes(a) : noReplay()
     return op === "in" ? has : !has

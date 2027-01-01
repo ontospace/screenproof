@@ -30,7 +30,10 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   const assignmentSites = collectAssignments(fn.body)
   const tracksMutation = assignmentSites.some((s) => s.mutatesReference !== undefined)
   const rebindings = new Set(assignmentSites.filter((s) => s.mutatesReference === undefined && s.index === undefined).map((s) => s.target))
-  let usesIdentity = tracksMutation
+  // Enumerating a receiver needs its shadow, but does not itself compare
+  // references. Keep the full alias premises for actual identity tests.
+  const trackKeyOrder = observesKeyOrder(fn)
+  let usesIdentity = tracksMutation || trackKeyOrder
   let observesReferenceIdentity = false
   let resultObserved = false
   let unsupported: string | undefined
@@ -84,7 +87,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
   let entry: Scope = { refs: new Map(), types: new Map(fn.params.map((p) => [p.name, p.type])), entryOnly: true }
   const ex = referenceExpressions({
     ctx,
-    trackKeyOrder: observesKeyOrder(fn),
+    trackKeyOrder,
     returnType: fn.returnType,
     resultName: resultIdentity,
     entry: () => entry,

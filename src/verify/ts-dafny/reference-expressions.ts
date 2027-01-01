@@ -427,7 +427,6 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
       }
       case "call": {
         if (expr.name === "SpObjectKeys") {
-          hooks.observe()
           return readKeySnapshot(expr, (arg) => own(arg, scope, spec), from, fail)
         }
         const unresolved = unresolvedSetSpread(expr.name)
