@@ -1,7 +1,7 @@
 import { ProjectionValues } from "./projection-values"
 import { workFrame } from "./commit-composition"
 import { registeredEvent } from "../../react/host-events"
-import { runTreePass } from "./pass"
+import { checksRule, runTreePass } from "./pass"
 import type { RunState, RuntimeEvent } from "../../react/model"
 import { isCallable, mountTree, unmountTree, withHostEvent } from "./commit-runtime"
 import { type DeepEvidence, withInputs } from "./evidence"
@@ -13,6 +13,10 @@ import { checkKeys } from "./key-model"
 import type { ReconcileQueries } from "./reconcile-composition"
 import { apiName, calls, type Fiber, type TreePath } from "./runtime"
 
+const HYDRATION = "react-hydration-nondeterministic-render"
+const KEY = "react-unstable-or-duplicate-key"
+const INDEX = "react-index-key-stateful-list"
+const FLIGHT = "react-flight-non-serializable-prop"
 const FLUSH = "react-flush-sync-reentry"
 const ACTIVITY = "react-activity-hidden-effect-assumption"
 
@@ -104,24 +108,19 @@ const activityTransitions = async (paths: readonly TreePath[], evidence: DeepEvi
 }
 
 export const verifyReconcileHydration = (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
-  runTreePass(
-    files,
-    opts,
-    "identity-leak",
-    [FLUSH, ACTIVITY, "react-unstable-or-duplicate-key", "react-index-key-stateful-list", "react-flight-non-serializable-prop", "react-hydration-nondeterministic-render"],
-    async (source, evidence) => {
-      const queries: ReconcileQueries = new Map()
+  runTreePass(files, opts, "identity-leak", [FLUSH, ACTIVITY, KEY, INDEX, FLIGHT, HYDRATION], async (source, evidence) => {
+    const queries: ReconcileQueries = new Map()
 
-      for (const path of source.paths) {
-        for (const fiber of path.fibers) await checkKeys(fiber, evidence, opts)
-        await checkFlight(path, evidence, opts, queries)
-        await checkFlush(path, evidence, opts)
-      }
-      await checkHydrationRoots(source.roots, evidence, opts)
-      await activityTransitions(source.paths, evidence, opts)
-      for (const path of source.paths) {
-        const origin = source.roots.find((root) => root.rt === path.root)
-        if (origin) await checkClosedMoves(origin, path, evidence, opts)
-      }
+    for (const path of source.paths) {
+      if (checksRule(opts, KEY) || checksRule(opts, INDEX)) for (const fiber of path.fibers) await checkKeys(fiber, evidence, opts)
+      if (checksRule(opts, FLIGHT)) await checkFlight(path, evidence, opts, queries)
+      if (checksRule(opts, FLUSH)) await checkFlush(path, evidence, opts)
     }
-  )
+    if (checksRule(opts, HYDRATION)) await checkHydrationRoots(source.roots, evidence, opts)
+    if (checksRule(opts, ACTIVITY)) await activityTransitions(source.paths, evidence, opts)
+    if (!checksRule(opts, INDEX)) return
+    for (const path of source.paths) {
+      const origin = source.roots.find((root) => root.rt === path.root)
+      if (origin) await checkClosedMoves(origin, path, evidence, opts)
+    }
+  })

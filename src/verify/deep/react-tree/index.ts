@@ -1,4 +1,5 @@
 // Barrel entrypoint composing all inter-component React tree & concurrent rendering deep verifiers.
+import { isSelected } from "../../../kernel/analysis"
 import { createAstCache, loadTypeScript, type SharedAstCache } from "../../ast-utils"
 import { createVcCache, type VcCache } from "../../cache"
 import type { EngineReceipt, ProofLevel, ReceiptClaim, TrustBoundaryItem } from "../../../receipt"
@@ -24,6 +25,8 @@ export interface ReactTreeSourceFile {
 
 /** Shared options for deep React-tree verification passes. */
 export interface ReactTreeDeepOptions {
+  /** Qualified rule ids or plugin groups. Keep the full component graph for every selected check. */
+  readonly enabledRuleIds?: ReadonlySet<string>
   readonly z3Path?: string
   readonly timeoutMs?: number
   /** Shared state-cell bound per root within one verifier. */
@@ -198,10 +201,11 @@ export const verifyReactTreeDeep = async (files: readonly ReactTreeSourceFile[],
   const sharedOpts = withSharedOpts(opts, resolveAstCache(opts, ts))
   const checks = opts.reactTreeGroup === "a" ? groupA : opts.reactTreeGroup === "b" ? groupB : [...groupA, ...groupB]
   const results = await Promise.all(checks.map((check) => check(files, sharedOpts)))
-  const findings = results.flatMap((r) => r.findings)
-  const proved = results.flatMap((r) => r.proved)
+  const selected = (id: string) => !opts.enabledRuleIds || isSelected(id, opts.enabledRuleIds)
+  const findings = results.flatMap((r) => r.findings).filter((f) => selected("deep/react/" + f.code))
+  const proved = results.flatMap((r) => r.proved).filter((p) => p.ruleId !== undefined && selected(p.ruleId))
   const receipts = results.flatMap((r) => r.receipts)
-  const checked = mergeChecks(results.map((r) => r.checked ?? []))
+  const checked = mergeChecks(results.map((r) => r.checked ?? [])).filter((c) => selected(c.ruleId))
   return {
     ok: !findings.some((f) => f.severity === "error"),
     proofLevel: reportLevelOf(checked),
