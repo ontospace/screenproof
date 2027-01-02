@@ -5,7 +5,7 @@ import { libraryTrials } from "./float-library-trials"
 import { inputTrials } from "./float-input-trials"
 import { symbolCell, type FloatModel, type Fn, type Obligation } from "./float-model"
 import { directEntry } from "./float-functions"
-import { lowerReplay } from "./float-program"
+import { lowerReplay, type ReplayEntry } from "./float-program"
 import { auditBranchSites } from "./float-reachability"
 import type { BranchEvidence } from "./types"
 
@@ -15,14 +15,11 @@ const ruleId = "ts/unreachable-or-assertion-fail"
  * A single reached arm leaves the other side open. No evidence about
  * another obligation, even at this source position, transfers here. */
 export const openGuard = (paths: readonly Obligation[]) =>
-  paths.length > 0 &&
+  // A complete sibling can share the same guard with a predecessor
+  // blocked by an import. Both still ask the same existential question.
+  paths.some((o) => !o.unreachable || o.state.unresolvedImports !== undefined) &&
   paths.every(
-    (o) =>
-      o.branchGuard &&
-      o.node === paths[0]!.node &&
-      o.code === ruleId &&
-      o.unreachable === paths[0]!.unreachable &&
-      (o.unreachable ? o.bad !== undefined && o.state.unresolvedImports !== undefined : o.why !== undefined)
+    (o) => o.branchGuard && o.node === paths[0]!.node && o.code === ruleId && o.unreachable === paths[0]!.unreachable && (o.unreachable ? o.bad !== undefined : o.why !== undefined)
   )
 export const checkedPair = (paths: readonly Obligation[], pair?: readonly BranchEvidence[]): ReceiptClaim | undefined => {
   if (!pair?.length || !openGuard(paths)) return
@@ -89,16 +86,24 @@ export const explainWithInputs = async (m: FloatModel, sources: readonly TsSourc
       const targets = new Set([...possible].map((n) => audit.get(n)![0]!.location))
       if (!targets.size) continue
       const opts = { ...m.opts, explainBranches: targets, enabledRuleIds: new Set([ruleId]) }
-      for (const trials of [inputTrials(m, fn, name), libraryTrials(m, fn, name, sources)]) {
+      for (const trials of [inputTrials(m, fn, name), ...libraryTrials(m, fn, name, sources)]) {
         if (![...possible].some((n) => missing.has(n))) break
+        let retained: ReplayEntry["retained"]
         for await (const trial of trials) {
           if (m.opts.signal?.aborted) return audit
           const { call } = trial
           let ready = false
-          const model = await lowerReplay(m.prog, sources, trial.library ? withTrialLibrary(opts, trial.library) : opts, {
+          const options = trial.library ? withTrialLibrary(opts, trial.library) : opts
+          const issue = new Set<string>()
+          let eligible = true
+          let prior: import("./float-model").FlowState | undefined
+          const entry: ReplayEntry = {
             fn,
             async prepare(replay, s) {
               const live = s.cells.get(cell)
+              if (prior || !directEntry(m.ts, live, fn) || s.unresolvedImports || s.gaps.has("module initialization throws on every modeled path")) eligible = false
+              prior = s
+              for (const gap of s.gaps) issue.add(gap)
               if (!directEntry(m.ts, live, fn) || s.gaps.size || !s.concrete || s.effects) {
                 s.gaps.add("the selected export is unavailable at startup")
                 return
@@ -113,7 +118,12 @@ export const explainWithInputs = async (m: FloatModel, sources: readonly TsSourc
               s.notes.push(call)
               return args
             },
-          })
+          }
+          let model = await lowerReplay(m.prog, sources, options, { ...entry, retained })
+          if (!ready && !retained && trial.library === "xlsx" && eligible && prior && issue.size && !m.opts.signal?.aborted) {
+            retained = { prior, reason: (model.exhausted ? "startup budget exhausted; " : "") + [...issue][0] }
+            model = await lowerReplay(m.prog, sources, options, { ...entry, retained })
+          }
           if (!ready) break
           trial.expand?.(model)
           for (const [node, pair] of await auditBranchSites(model, files)) {

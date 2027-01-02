@@ -1,6 +1,7 @@
 import type { TsSourceFile } from "../ast-utils"
 import type { FloatModel, Fn } from "./float-model"
 import { captureCases, materialize, type BranchInput } from "./float-replay"
+import { sheetInputs } from "./float-sheet-inputs"
 import { schemaInputs } from "./float-schema-inputs"
 import type { InputTrial } from "./float-input-trials"
 import type { TrialLibrary } from "./float-input-library"
@@ -14,8 +15,15 @@ const trial = (library: TrialLibrary, fn: Fn, exportName: string, args: readonly
     observe: () => {},
   }
 }
-export const libraryTrials = async function* (m: FloatModel, fn: Fn, name: string, sources: readonly TsSourceFile[]) {
-  if (sources.some((sf) => sf.imports.some((ref) => m.ts.isStringLiteralLike(ref) && ref.text === "zod" && !m.prog.resolveSourceFile(sf.fileName, ref.text)))) {
-    for await (const args of schemaInputs(m, fn)) yield trial("zod", fn, name, args)
+// Keep each set of runtime bindings in its own replay environment.
+// A blocked startup or a retained store under one library's assumptions
+// cannot justify, or prevent, a trial using another library.
+export const libraryTrials = function* (m: FloatModel, fn: Fn, name: string, sources: readonly TsSourceFile[]) {
+  const inputs = async function* (library: TrialLibrary, cases: AsyncIterable<readonly BranchInput[]>) {
+    for await (const args of cases) yield trial(library, fn, name, args)
   }
+  const imports = (pkg: string) =>
+    sources.some((sf) => sf.imports.some((ref) => m.ts.isStringLiteralLike(ref) && ref.text === pkg && !m.prog.resolveSourceFile(sf.fileName, ref.text)))
+  if (imports("xlsx")) yield inputs("xlsx", sheetInputs(m, fn, sources))
+  if (imports("zod")) yield inputs("zod", schemaInputs(m, fn))
 }

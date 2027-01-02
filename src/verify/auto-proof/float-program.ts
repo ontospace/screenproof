@@ -45,6 +45,7 @@ import {
 import { hoistFunctions, runStatements, type StatementHost } from "./float-stmt"
 import { unfoldCalls, type RecursiveContext } from "./float-unfold"
 import { symbolConstructor } from "./float-symbols"
+import { retainedEntry } from "./float-retained-entry"
 import { projectStartup } from "./float-startup"
 import type { AutoProofOptions } from "./types"
 // Re-lower an exhausted graph once with smaller path partitions and a fresh module store.
@@ -54,7 +55,12 @@ export const lowerProgram = async (prog: DataflowProgram, allFiles: readonly TsS
   first = undefined
   return await lowerGraph(prog, allFiles, files, opts, runtimeRoot, true)
 }
-export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => Promise<readonly Value[] | undefined> }
+export type ReplayEntry = {
+  readonly retained?: import("./float-retained-store").Retention
+  readonly exits?: Flow[]
+  readonly fn: Fn
+  readonly prepare: (model: FloatModel, s: FlowState) => Promise<readonly Value[] | undefined>
+}
 export const lowerReplay = async (prog: DataflowProgram, sources: readonly TsSourceFile[], opts: AutoProofOptions, entry: ReplayEntry) =>
   (await lowerGraph(prog, sources, new Set(sources), opts, undefined, false, entry)).model
 const lowerGraph = async (
@@ -265,15 +271,20 @@ const lowerGraph = async (
   // Initialize module bindings before checking exported entry points.
   let modules: FlowState[] = [moduleState]
   const deferred = deferredFiles(prog, allFiles)
-  for (const sf of allFiles) {
-    if (opts.signal?.aborted) break
-    if (deferred.has(sf)) continue
-    m.steps = m.loopCount = 0
-    const loaded = isCommonJs(ts, sf)
-      ? (await flatMapAsync(modules, async (s) => await loadCommonJs(host, sf, s))).filter((p) => !p.thrown)
-      : (await runModule(host, sf, modules)).filter((p) => p.completion === "next")
-    modules = loaded.map((p) => p.state)
-  }
+  if (replay?.retained) {
+    const post = await retainedEntry(host, allFiles, replay.fn, moduleState, replay.retained)
+    if (!post) return { model: m, studies, groups, sources: allFiles }
+    modules = [post]
+  } else
+    for (const sf of allFiles) {
+      if (opts.signal?.aborted) break
+      if (deferred.has(sf)) continue
+      m.steps = m.loopCount = 0
+      const loaded = isCommonJs(ts, sf)
+        ? (await flatMapAsync(modules, async (s) => await loadCommonJs(host, sf, s))).filter((p) => !p.thrown)
+        : (await runModule(host, sf, modules)).filter((p) => p.completion === "next")
+      modules = loaded.map((p) => p.state)
+    }
   if (!modules.length && !opts.signal?.aborted) {
     // No modeled path completes startup. Keep every function in the report.
     moduleState.gaps.add("module initialization throws on every modeled path")

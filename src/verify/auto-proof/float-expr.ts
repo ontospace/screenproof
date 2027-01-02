@@ -17,6 +17,7 @@ import { slotCases } from "./float-slots"
 // Expression evaluation is ordered. Each branch carries its store and short-circuit guard.
 import type { TsExpression } from "../ast-utils"
 import { spreadLiteral } from "./float-spread"
+import { sheetTrial } from "./float-input-library"
 import { objectProperty } from "./float-object-intrinsics"
 import { readObjectField } from "./float-alias"
 import { assertNonNull, readElement, readIndexed } from "./float-collections"
@@ -359,6 +360,7 @@ export const evaluate = async (host: ExprHost, node: TsExpression, s: FlowState,
     if (key !== undefined && s.startupProjection?.has(key)) return await one(s, missingStartupBinding(m, s, node.text))
     if (node.text === "undefined" && (await liveBuiltin(m, node, "undefined"))) return await one(s, UNDEF)
     if (await isSymbolGlobal(m, node)) return await one(s, s.startupProjection ? missingStartupBinding(m, s, node.text) : symbolConstructor(m, s))
+    if (node.text === "Intl" && sheetTrial(m) && (await liveBuiltin(m, node, "Intl"))) return await one(s, value({ kind: "known-object", library: "Intl" }))
     const global = await bindKnownGlobals(m, node)
     if (global !== undefined) return await one(s, global)
     if (s.startupProjection) return await one(s, missingStartupBinding(m, s, node.text))

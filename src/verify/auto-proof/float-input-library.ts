@@ -1,14 +1,15 @@
 // Library semantics are available to generated concrete calls only.
 // The dependency is an explicit premise of that call. Ordinary symbolic
 // analysis and user-supplied replay never see a replacement import.
+import { localeResult, sheetResult } from "./float-sheet-values"
 import { isTypeOnlyImport } from "../../lang/ts/compat"
 import type { Declaration } from "../../lang/ts"
 import type { AutoProofOptions } from "./types"
 import { value, type FloatModel, type FlowState, type Value } from "./float-model"
 import type { JsPropertyKey } from "./float-symbols"
 
-export type TrialLibrary = "zod"
-type Binding = "zod" | "schema"
+export type TrialLibrary = "zod" | "xlsx"
+type Binding = "zod" | "schema" | "xlsx" | "utils" | "Intl"
 type SchemaKind = "number" | "string" | "array" | "other"
 export type LibraryValue = { readonly library?: Binding; readonly libraryMethod?: string; readonly schemaKind?: SchemaKind }
 const enabled = new WeakMap<AutoProofOptions, TrialLibrary>()
@@ -17,6 +18,7 @@ export const withTrialLibrary = (opts: AutoProofOptions, lib: TrialLibrary) => {
   enabled.set(next, lib)
   return next
 }
+export const sheetTrial = (m: FloatModel) => m.replayingInput && enabled.get(m.opts) === "xlsx"
 const label = "This result assumes that "
 export const importPremises = (m: FloatModel, s: FlowState) => {
   if (!enabled.has(m.opts)) return
@@ -30,6 +32,11 @@ export const libraryImport = (m: FloatModel, s: FlowState, spec: string, decl: D
   const sf = decl.getSourceFile()
   const { line, character } = sf.getLineAndCharacterOfPosition(decl.getStart(sf))
   const location = sf.fileName + ":" + (line + 1) + ":" + (character + 1)
+  if (spec === "xlsx" && t.isNamespaceImport(decl) && !isTypeOnlyImport(decl.parent)) {
+    const assumption = label + "xlsx at " + location + " provides SheetJS 0.20 dense A1 worksheets, standard range decoding and cached text conversion without mutation."
+    if (!s.notes.includes(assumption)) s.notes.push(assumption)
+    return value({ kind: "known-object", library: "xlsx" })
+  }
   if (spec === "zod" && t.isImportSpecifier(decl) && !decl.isTypeOnly && !isTypeOnlyImport(decl.parent.parent) && (decl.propertyName ?? decl.name).text === "z") {
     const assumption =
       label +
@@ -45,6 +52,9 @@ const modifiers = new Set(["nullable", "optional", "nullish", "default", "descri
 // Wrapping a number or string changes its available methods. In particular,
 // nullable() and transform() do not retain the numeric checks.
 const supports = (v: LibraryValue, key: string) => {
+  if (v.library === "xlsx") return false
+  if (v.library === "Intl") return key === "getCanonicalLocales"
+  if (v.library === "utils") return key === "format_cell" || key === "decode_range" || key === "sheet_to_json"
   if (v.library === "zod") return factories.has(key)
   if (key === "int") return v.schemaKind === "number"
   if (key === "max") return v.schemaKind === "number" || v.schemaKind === "array" || v.schemaKind === "string"
@@ -53,6 +63,7 @@ const supports = (v: LibraryValue, key: string) => {
 export const libraryProperty = (s: FlowState, v: LibraryValue, key: JsPropertyKey): Value | undefined => {
   const name = v.library
   if (!name) return
+  if (name === "xlsx" && key === "utils") return value({ kind: "known-object", library: "utils" })
   if (!v.libraryMethod && typeof key === "string" && supports(v, key))
     return value({ kind: "known-object", callable: true, library: name, libraryMethod: key, schemaKind: v.schemaKind })
   s.gaps.add("unmodelled library property " + name + "." + String(key))
@@ -80,6 +91,12 @@ const validCall = (s: FlowState, method: string, args: readonly Value[]) => {
   }
 }
 export const libraryResult = (m: FloatModel, s: FlowState, target: LibraryValue, args: readonly Value[]): Value => {
+  if (target.library === "utils" || target.library === "Intl" || target.library === "xlsx") {
+    const result = target.libraryMethod && (target.library === "Intl" ? localeResult(m, s, args) : sheetResult(m, s, target.libraryMethod, args))
+    if (result) return result
+    s.gaps.add("unsupported arguments to " + target.library + "." + target.libraryMethod)
+    return m.unknown("unavailable library result")
+  }
   // A constructor produces a fresh schema, not an instance of its data
   // type. No parse, transform, catch or user refinement is assumed here.
   if (m.replayStarted || !target.libraryMethod || !validCall(s, target.libraryMethod, args)) {
