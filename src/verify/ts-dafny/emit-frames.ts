@@ -1,0 +1,188 @@
+import { bindFrame, type FrameCapture as Capture } from "./frame-bindings"
+import { withEmitBindings, type EmitCtx } from "./emit-scope"
+import { collectExprsFromStmts } from "./lower-soundness-helpers"
+import { formatIrType } from "./lower-types"
+import { mapOperands, visitStatements, visitDistinctExpressions } from "./reference-call-ir"
+import type { IrExpr, IrStmt, IrModule, IrFunction, IrType, IrCallFrame } from "./types"
+
+type Block = Extract<IrStmt, { kind: "block" }>
+type Render = (e: IrExpr, ctx: EmitCtx) => string
+type Statements = (s: IrStmt, indent: string, ctx: EmitCtx, real: boolean, unit: boolean) => readonly string[]
+const variable = (name: string): IrExpr => ({ kind: "var", name })
+
+// Only lexical blocks with normal exits can become methods. Reading and
+// returning every changed outer binding keeps alias propagation, ghost IDs
+// and definite assignment in the original inlined program.
+const capture = (block: Block, frame: IrCallFrame, ctx: EmitCtx): Capture | undefined => {
+  const locals = new Set<string>(),
+    reads = new Map<string, IrType>(),
+    writes = new Set<string>()
+  let valid = true
+  const use = (name: string) => {
+    if (locals.has(name)) return
+    const t = ctx.varTypes.get(name)
+    if (t) reads.set(name, t)
+    else if (!ctx.env.constTypes.has(name)) valid = false
+  }
+  visitStatements(block.stmts, (s) => {
+    if (s.kind === "varDecl") {
+      if (ctx.varTypes.has(s.name)) valid = false
+      locals.add(s.name)
+    } else if (s.kind === "assign") {
+      if (!locals.has(s.target)) {
+        if (!ctx.varTypes.has(s.target)) valid = false
+        use(s.target)
+        writes.add(s.target)
+      }
+    } else if (!["if", "assert", "block", "expr"].includes(s.kind)) valid = false
+  })
+  for (const name of frame.args) use(name)
+  for (const e of collectExprsFromStmts(block.stmts))
+    visitDistinctExpressions(e, (part) => {
+      if (part.kind === "raw" || part.kind === "old" || part.kind === "result") valid = false
+      if (part.kind === "var" && ctx.varTypes.has(part.name)) use(part.name)
+    })
+  if (!valid || !writes.has(frame.ready) || !writes.has(frame.slot)) return undefined
+  return { reads, writes, locals }
+}
+
+// The contract is only a proposal. The new method verifies this exact
+// block for all inputs satisfying its requires. The caller must establish
+// every requires at the point after evaluating the arguments.
+const contract = (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Capture, entry: Map<string, string>, render: Render) => {
+  const inputs = new Map<string, string>(),
+    post = new Map<string, string>()
+  const requires = new Set<string>(),
+    ensures = new Set<string>()
+  const hidden = new Set<string>()
+  for (const [k, p] of fn.params.entries()) {
+    const name = frame.args[k]
+    if (!name) {
+      hidden.add(p.name)
+      continue
+    }
+    inputs.set(p.name, entry.get(name)!)
+    post.set(p.name, name)
+  }
+  const names = new Map(inputs)
+  for (const p of fn.postStateOutputs ?? []) {
+    const after = p.sourceParameter && post.get(p.sourceParameter)
+    if (after) names.set(p.name, after)
+    else hidden.add(p.name)
+  }
+  const translate = (expr: IrExpr, bindings: Map<string, string>) => {
+    let valid = true
+    const subst = (node: IrExpr): IrExpr => {
+      if (node.kind === "result") return variable(frame.slot)
+      if (node.kind === "old" || node.kind === "raw") valid = false
+      if (node.kind === "var") {
+        if (hidden.has(node.name)) valid = false
+        const name = bindings.get(node.name)
+        if (name) return variable(name)
+      }
+      return mapOperands(node, subst)
+    }
+    const claim = subst(expr)
+    return valid ? render(claim, ctx) : undefined
+  }
+  requires.add(`!${entry.get(frame.ready)}`)
+  ensures.add(frame.ready)
+  for (const clause of fn.requires) {
+    const check = translate(clause, inputs)
+    if (check) requires.add(check)
+  }
+  for (const clause of fn.ensures) {
+    const check = translate(clause, names)
+    if (check) ensures.add(check)
+  }
+  const result = fn.returnType
+  const decl = result.kind === "named" ? ctx.env.typeDecls.get(result.name) : undefined
+  if (decl?.kind !== "record") return undefined
+  const likeResult = (t: IrType) => formatIrType(t) === formatIrType(result)
+  const same = fn.params.find((p) => inputs.has(p.name) && likeResult(p.type))
+  if (!same) return undefined
+  // Preserve unrelated fields of each captured argument. Even the frame
+  // equations and the output shape are separate checked postconditions.
+  const maps = decl.fields.filter((f) => f.type.kind === "map")
+  for (const name of c.writes) {
+    const type = c.reads.get(name)!
+    if (!likeResult(type)) continue
+    const before = entry.get(name)!
+    if (name !== frame.slot) {
+      const fields = maps.map((f) => `${f.name} := ${name}.${f.name}`)
+      ensures.add(`${name} == ${before}${fields.length ? `.(${fields.join(", ")})` : ""}`)
+    }
+    for (const clause of fn.requires) {
+      const length = clause.kind === "binop" && clause.op === "<=" && clause.left.kind === "len" && clause.right.kind === "int"
+      if (!length && (clause.kind !== "quant" || !clause.elementRefinement)) continue
+      let uses = false
+      visitDistinctExpressions(clause, (e) => {
+        if (e.kind === "var" && e.name === same.name) uses = true
+      })
+      if (!uses) continue
+      const after = translate(clause, new Map([[same.name, name]]))
+      const prior = translate(clause, new Map([[same.name, before]]))
+      if (after && prior) ensures.add(name === frame.slot ? after : `${prior} ==> ${after}`)
+    }
+  }
+  return [...Array.from(requires, (r) => `    requires ${r}`), ...Array.from(ensures, (e) => `    ensures ${e}`)]
+}
+
+export const extractFrames = (mod: IrModule, reserved: Set<string>, declarations: string[], members: Set<string>) => {
+  let serial = 0
+  const checked = new Map<string, string>()
+  return (block: Block, ctx: EmitCtx, render: Render, statements: Statements): string | undefined => {
+    const frame = block.frame
+    if (!frame || ctx.inFrame) return undefined
+    const fn = mod.proofFrames?.get(frame.callee)
+    if (!fn || !fn.isMethod || fn.resultIdentity || fn.typeParams.length || !fn.expandedCalls?.some((callee) => mod.proofFrames?.get(callee)?.expandedCalls?.length))
+      return undefined
+    const original = capture(block, frame, ctx)
+    if (!original) return undefined
+    const bound = bindFrame(frame, block.stmts, original, reserved, !!ctx.bigintArithmetic)
+    const c = bound.mapped
+    const fresh = (prefix: string) => {
+      let name = prefix
+      while (c.locals.has(name) || reserved.has(name) || ctx.varTypes.has(name)) name += "_"
+      return name
+    }
+    const entry = new Map<string, string>()
+    const vars = [...c.reads].map(([key, type]) => {
+      const input = c.writes.has(key) ? fresh("spEntry_" + key) : key
+      entry.set(key, input)
+      return { name: input, type }
+    })
+    const outputsAsLocals = [...c.reads].map(([name, type]) => ({ name, type }))
+    const local = { ...withEmitBindings(ctx, [...vars, ...outputsAsLocals]), inFrame: true as const, realNames: new Set(ctx.realNames) }
+    const clauses = contract(bound.frame, fn, local, c, entry, render)
+    if (!clauses) return undefined
+    const params = vars.map((v) => `${v.name}: ${formatIrType(v.type)}`)
+    const outputs = [...c.writes].map((key) => `${key}: ${formatIrType(c.reads.get(key)!)}`)
+    const body = bound.code.flatMap((s) => statements(s, "    ", local, false, true))
+
+    const initial = [...c.writes].map((key) => `    ${key} := ${entry.get(key)};`)
+    const signature = [`(${params.join(", ")}) returns (${outputs.join(", ")})`, ...clauses, "  {", ...initial, ...body, "  }"].join("\n")
+    let name = checked.get(signature)
+    if (!name) {
+      name = fresh("SpCheckedFrame" + ++serial)
+      checked.set(signature, name)
+      members.add(name)
+      reserved.add(name)
+      declarations.push(`  method ${name}${signature}`)
+    }
+    if (ctx.varTypes.has(name)) return undefined
+    return `${bound.lhs} := ${name}(${bound.args});`
+  }
+}
+
+// A single caller may depend on several checked method bodies. The first
+// program contains every emitted declaration except that caller. The second
+// checks the caller against those same declarations in the original program.
+// Keep the whole-program path for any other layout.
+export const frameProofParts = (prefix: readonly string[], body: readonly string[], roots: ReadonlyMap<string, readonly [number, number]>, members?: ReadonlySet<string>) => {
+  if (!members?.size) return {}
+  if (roots.size !== 1) return { frameMembers: members }
+  const [root, [start, end]] = [...roots][0]!
+  const source = [...prefix, ...body.slice(0, start), ...body.slice(end), "}", ""].join("\n")
+  return { frameMembers: members, frameDependency: { root, source } }
+}

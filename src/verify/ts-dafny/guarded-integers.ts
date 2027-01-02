@@ -75,7 +75,7 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
     if (compiled) candidates.push(compiled)
   }
   const covered = new Set<string>()
-  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, (mod, stage, options) => certifiedSubset(mod, stage, options, covered))
+  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
   for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
   return [
     ...ranked,
@@ -111,6 +111,12 @@ const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[],
       covered.add(rootId(only))
       return batches
     }
+  }
+  // A checked summary may omit a fact its caller needs. Preserve the
+  // original inline encoding as the precise alternative in that case.
+  if (mod.proofFrames && !opts.signal?.aborted && batches.some((b) => b.usedFrames && (b.status === "unknown" || b.status === "error"))) {
+    const { proofFrames: _previous, ...inline } = mod
+    return certifiedSubset(inline, candidates, opts, covered)
   }
   const checked = new Set(batches.flatMap((batch) => batch.verifiedRootIds))
   const subset = candidates.filter((fn) => checked.has(rootId(fn)))

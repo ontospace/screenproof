@@ -5,6 +5,7 @@ import { checkDafnyVacuity } from "../vacuity"
 import { translateCounterexamples, hasSourceWitness } from "./contract-findings"
 import { emitTsModuleDafny, UNLOWERED_DFY_RE } from "./emit"
 import { hasPreconditionWitness } from "./precondition-witness"
+import { proveEmitted } from "./frame-proof"
 import { referenceWitness } from "./reference-witness"
 import { treeShakeIrModule } from "./tree-shake"
 import type { ContractFinding, IrFunction, IrModule, TsDafnyVerifyOptions, TsDafnyVerifyResult } from "./types"
@@ -13,7 +14,7 @@ import { scrubDafnyTempPaths } from "./verify-helpers"
 // Display names can repeat across imported declarations. Keep the source
 // and resolved member identity until all proof alternatives are combined.
 export const rootId = (fn: Pick<IrFunction, "filePath" | "line" | "dafnyName">): string => JSON.stringify([fn.filePath, fn.line, fn.dafnyName])
-export type NativeBatch = TsDafnyVerifyResult & { readonly verifiedRootIds: readonly string[] }
+export type NativeBatch = TsDafnyVerifyResult & { readonly verifiedRootIds: readonly string[]; readonly usedFrames?: true }
 
 const chooseRoots = (mod: IrModule, roots: readonly IrFunction[]): IrModule => {
   const active = new Set(roots)
@@ -201,7 +202,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
   const seeds = opts.seeds && opts.seeds.length > 0 ? opts.seeds : [0]
   let lastRes: Awaited<ReturnType<typeof proveDafnyWithBayleaf>> | undefined
   for (const seed of seeds) {
-    lastRes = await proveDafnyWithBayleaf(activeEmitted.dfySource, {
+    lastRes = await proveEmitted(activeEmitted, {
       fileName: `${activeMod.name}.dfy`,
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       seed,
@@ -221,7 +222,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
 
   let res = lastRes!
   if (res.status === "sat" && res.members.length === 0) {
-    res = await proveDafnyWithBayleaf(activeEmitted.dfySource, {
+    res = await proveEmitted(activeEmitted, {
       fileName: `${activeMod.name}.dfy`,
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
       seed: seeds[0] ?? 0,
@@ -244,7 +245,12 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     if (entries !== undefined) entries.push(member)
     else checkedMembers.set(name, [member])
   }
+  const framesChecked = [...(activeEmitted.frameMembers ?? [])].every((name) => {
+    const members = checkedMembers.get(name)
+    return members?.some((m) => m.kind === "correctness") && members.every((m) => m.outcome === "Correct")
+  })
   const verifiedRoots = nativeFns.filter((fn) => {
+    if (!framesChecked) return false
     const own = checkedMembers.get(fn.dafnyName)
     if (own === undefined || !own.every((m) => m.outcome === "Correct")) return false
     if (res.status === "verified") return true
@@ -323,6 +329,7 @@ const verifyBatch = async (mod: IrModule, nativeFns: readonly IrFunction[], opts
     ...(res.backendUsed !== undefined ? { backendUsed: res.backendUsed } : {}),
     verifiedCount,
     verifiedFunctions,
+    ...(activeEmitted.frameMembers ? { usedFrames: true as const } : {}),
     verifiedRootIds: verifiedRoots.map(rootId),
     failedCount,
     members: res.members,

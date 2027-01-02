@@ -1,4 +1,5 @@
 import { withEmitBindings, type EmitCtx } from "./emit-scope"
+import { extractFrames } from "./emit-frames"
 import { formatIrType, resolveTypeAlias } from "./lower-types"
 import { mapOperands } from "./reference-call-ir"
 import type { IrExpr, IrModule, IrType } from "./types"
@@ -27,6 +28,7 @@ export const refinementPredicates = (mod: IrModule) => {
   const reserved = new Set([...mod.types, ...mod.consts].map((t) => t.name))
   for (const fn of [...mod.functions, ...(mod.helperFunctions ?? [])]) reserved.add(fn.dafnyName)
   const declarations: string[] = []
+  const members = new Set<string>()
   const known = new Map<string, string>()
   let next = 0
   const factor = (quant: Quantifier, ctx: EmitCtx, infer: Infer, render: Render): string | undefined => {
@@ -69,5 +71,5 @@ export const refinementPredicates = (mod: IrModule) => {
     if (ctx.varTypes.has(name)) return undefined
     return `${name}(${render(target, ctx)})`
   }
-  return { factor, declarations }
+  return { factor, declarations, members, extract: extractFrames(mod, reserved, declarations, members) }
 }

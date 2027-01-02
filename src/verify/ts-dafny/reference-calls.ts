@@ -249,11 +249,16 @@ const expandCompleteFrame = (
     }
     called.add(callee.dafnyName)
     runtimeExpansion = true
+    const code = [...requires, ...snapshots, ...executed]
+    const boundary: IrStmt[] =
+      output.slot && active.size === 1 && callee.ensuresText?.length
+        ? [{ kind: "block", stmts: code, frame: { callee: callee.dafnyName, args: callee.params.map((p) => names.get(p.name)!), slot: output.slot, ready: output.ready } }]
+        : code
     return {
       steps: [
         ...output.steps,
-        { kind: "block", stmts: [...supplied, ...requires, ...snapshots, ...executed] },
-        ...(output.slot ? [{ kind: "assert" as const, expr: variable(output.ready), ...(active.size === 1 ? { frameComplete: true as const } : {}) }] : []),
+        { kind: "block", stmts: [...supplied, ...boundary] },
+        ...(output.slot ? [{ kind: "assert" as const, expr: variable(output.ready), frameDepth: active.size }] : []),
       ],
       value: output.value,
     }

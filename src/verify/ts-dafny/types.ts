@@ -128,7 +128,7 @@ export type IrArrayEdit = {
 export type IrRecordProperty = { readonly name: string; readonly value: IrExpr; readonly ownKey?: string }
 
 export type IrExpr =
-  | { readonly kind: "int"; readonly value: number; readonly raw?: string }
+  | { readonly kind: "int"; readonly value: number; readonly raw?: string; readonly allocationTag?: true }
   | { readonly kind: "real"; readonly value: number; readonly raw?: string; readonly binary64?: true }
   | { readonly kind: "bool"; readonly value: boolean }
   | { readonly kind: "string"; readonly value: string }
@@ -234,8 +234,8 @@ export type IrStmt =
   | { readonly kind: "return"; readonly value?: IrExpr; readonly identity?: IrExpr }
   | { readonly kind: "break" }
   | { readonly kind: "continue" }
-  | { readonly kind: "assert"; readonly expr: IrExpr; readonly errorMessage?: string; readonly frameComplete?: true }
-  | { readonly kind: "block"; readonly stmts: readonly IrStmt[] }
+  | { readonly kind: "assert"; readonly expr: IrExpr; readonly errorMessage?: string; readonly frameDepth?: number }
+  | { readonly kind: "block"; readonly stmts: readonly IrStmt[]; readonly frame?: IrCallFrame }
   | { readonly kind: "expr"; readonly expr: IrExpr }
   | { readonly kind: "ghost"; readonly name: string; readonly declare: boolean; readonly expr: IrExpr }
   | { readonly kind: "havoc"; readonly target: string; readonly type?: IrType }
@@ -243,6 +243,14 @@ export type IrStmt =
 export interface IrParam {
   readonly name: string
   readonly type: IrType
+  readonly sourceParameter?: string
+}
+
+export interface IrCallFrame {
+  readonly callee: string
+  readonly args: readonly string[]
+  readonly slot: string
+  readonly ready: string
 }
 
 export interface IrConst {
@@ -310,6 +318,8 @@ export interface IrModule {
   /** Source expressions still refer to constants inlined by the numeric compiler. */
   readonly sourceConsts?: readonly IrConst[]
   readonly orderedNumbers?: boolean
+  /** Earlier checked callees, available as candidates for local frame contracts. */
+  readonly proofFrames?: ReadonlyMap<string, IrFunction>
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly findings: readonly ContractFinding[]
   readonly options: Readonly<Record<string, string>>
@@ -320,6 +330,8 @@ export interface IrModule {
 
 export interface EmitDafnyResult {
   readonly dfySource: string
+  readonly frameDependency?: { readonly root: string; readonly source: string }
+  readonly frameMembers?: ReadonlySet<string>
   readonly memberMap: ReadonlyMap<
     string,
     {

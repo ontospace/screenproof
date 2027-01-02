@@ -6,20 +6,12 @@ import { preservedSnapshots, referenceDefinedness } from "./reference-definednes
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
 import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
+import { collectAssignments, referenceLastUse } from "./reference-last-use"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
 import { absentMetadata, allocationId, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrParam, IrStmt, IrType } from "./types"
-
-const collectAssignments = (stmts: readonly IrStmt[]): Extract<IrStmt, { kind: "assign" }>[] =>
-  stmts.flatMap((s) => {
-    if (s.kind === "assign") return [s]
-    if (s.kind === "if") return [...collectAssignments(s.thenBranch), ...collectAssignments(s.elseBranch ?? [])]
-    if (s.kind === "block") return collectAssignments(s.stmts)
-    if (s.kind === "while") return [...collectAssignments(s.body), ...collectAssignments(s.step ?? [])]
-    return []
-  })
 
 const usesOutsideOld = (e: IrExpr, name: string): boolean => (e.kind === "var" ? e.name === name : e.kind !== "old" && childrenOf(e).some((child) => usesOutsideOld(child, name)))
 
@@ -28,6 +20,7 @@ const assign = (target: string, value: IrExpr): IrStmt => ({ kind: "assign", tar
 
 export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { readonly fn: IrFunction; readonly reason?: string } => {
   const assignmentSites = collectAssignments(fn.body)
+  const deadView = referenceLastUse(fn)
   const tracksMutation = assignmentSites.some((s) => s.mutatesReference !== undefined)
   const rebindings = new Set(assignmentSites.filter((s) => s.mutatesReference === undefined && s.index === undefined).map((s) => s.target))
   // Enumerating a receiver needs its shadow, but does not itself compare
@@ -76,7 +69,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
       nextStaticId += 1
       // Entry objects use nonnegative IDs. Preserve distinct absence IDs and
       // reserve negative odd IDs for repeated runtime allocations.
-      id = integer(-2 * (nextStaticId + 1))
+      id = { kind: "int", value: -2 * (nextStaticId + 1), allocationTag: true }
     }
     activeEvaluation.ids.set(expr, id)
     return id
@@ -144,7 +137,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
     if (rebound) bodyEntry = bindScope(bodyEntry, fresh(), type, observer)
     const dataOut = fresh()
     const metaOut = fresh()
-    postStateOutputs.push({ name: dataOut, type }, { name: metaOut, type: ref.shape.metadata })
+    postStateOutputs.push({ name: dataOut, type, sourceParameter: source }, { name: metaOut, type: ref.shape.metadata })
     postAssignments.push(assign(dataOut, observer.value), assign(metaOut, observer.metadata))
     if (observer.value.kind === "var") frames.set(observer.value.name, { kind: "binop", op: "==", left: variable(dataOut), right: ref.value, snapshotEquality: true })
     postEntry = bindScope(postEntry, source, type, { ...ref, value: variable(dataOut), metadata: variable(metaOut) })
@@ -276,6 +269,7 @@ export const lowerReferenceIdentity = (fn: IrFunction, ctx: ExprLowerCtx): { rea
           errorMessage: "The mutated reference may alias another live view with an incompatible payload type.",
         })
       }
+      if (deadView(s, name)) continue
       if (delta.value && ref.value.kind === "var") {
         const saved = fresh()
         out.push(local(saved, scope.types.get(name)!, whenReady(delta.value, ref.value)))

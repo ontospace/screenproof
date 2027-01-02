@@ -10,6 +10,7 @@ export interface EmitTypeEnv {
 }
 
 export interface EmitCtx {
+  readonly inFrame?: true
   readonly bigintArithmetic?: boolean
   readonly realNames: ReadonlySet<string>
   readonly stringNames: ReadonlySet<string>

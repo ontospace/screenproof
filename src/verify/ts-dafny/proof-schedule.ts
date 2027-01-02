@@ -39,9 +39,10 @@ export const proofStages = (roots: readonly IrFunction[]): IrFunction[][] => {
 // Receipts are combined by the enclosing verifier. Reuse only a completed
 // check of this exact resolved member in this immutable numeric/heap model.
 // The IR walker still follows any real calls, including those inside specs.
-export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions, check: Check) => {
+export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions, check: Check, modular = false) => {
   const results: NativeBatch[] = []
   const certified = new Set<string>()
+  const frames = new Map<string, IrFunction>()
   for (const stage of proofStages(roots)) {
     if (opts.signal?.aborted) break
     const active = new Set(stage)
@@ -51,11 +52,23 @@ export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[
       if (active.has(fn)) current.push(body)
       return body
     })
-    const batches = await check({ ...mod, functions }, current, opts)
+    // A single forwarding call benefits from its caller's exact arguments.
+    // Summaries are useful when subsequent frames depend on earlier ones.
+    const direct: string[] = []
+    if (modular && stage.length === 1)
+      visitStatements(stage[0]!.body, (stmt) => {
+        if (stmt.kind === "block" && stmt.frame) direct.push(stmt.frame.callee)
+      })
+    const summarize = direct.length > 1 && direct.some((name) => frames.get(name)?.expandedCalls?.some((key) => frames.get(key)?.expandedCalls?.length))
+    const batches = await check({ ...mod, functions, ...(summarize ? { proofFrames: new Map(frames) } : {}) }, current, opts)
     results.push(...batches)
     for (const batch of batches) {
       if (batch.status !== "verified" || !batch.receipt || batch.failedCount || batch.findings.length || batch.counterexamples.length) continue
-      for (const fn of current) if (batch.verifiedRootIds.includes(rootId(fn))) certified.add(fn.dafnyName)
+      for (const fn of stage)
+        if (batch.verifiedRootIds.includes(rootId(fn))) {
+          certified.add(fn.dafnyName)
+          frames.set(fn.dafnyName, fn)
+        }
     }
   }
   return results
