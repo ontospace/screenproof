@@ -160,6 +160,7 @@ const inferRanking = async (rt: Runtime, opts: DecisionOptions, checkpoint: Comm
 interface Work extends CommittedOutcome {
   readonly depth: number
   readonly tasks: number
+  readonly microtask?: boolean
   readonly trail: readonly string[]
   readonly lastSlot?: string
 }
@@ -194,7 +195,7 @@ export const checkTermination = async (
   while (queue.length > 0 && calls++ < MAX_PATHS && rt.options.signal?.aborted !== true) {
     const work = queue.shift()!
     const a = work.state
-    const site = a.updates[0]?.node ?? work.commit.installed.values().next().value?.effect.node ?? rt.component.node
+    const batch = a.updates
     if (!cleanGap(a)) unresolved ??= "part of the render or effect transition is outside the modeled fragment"
     if (a.updates.length === 0) {
       const tasks = a.deferred.filter((t) => t.causal && activeDeferred(a, t))
@@ -208,8 +209,14 @@ export const checkTermination = async (
       }
       for (const task of tasks)
         for (const b of withTask(a, task, "callback")) {
-          if (b.kind === "done" || b.kind === "throw") queue.push({ ...work, state: b.state, tasks: work.tasks + 1 })
-          else unresolved ??= "unresolved asynchronous continuation"
+          if (b.kind !== "done" && b.kind !== "throw") {
+            unresolved ??= "unresolved asynchronous continuation"
+            continue
+          }
+          // A timer supplies a new host event. Its first batch starts a
+          // fresh root. Microtasks stay in the current causal chain.
+          if (task.resource && a.resources.get(task.resource)?.family === "timer") queue.push({ state: b.state, commit: work.commit, depth: -1, trail: [], tasks: work.tasks + 1 })
+          else queue.push({ ...work, state: b.state, tasks: work.tasks + 1, microtask: true })
         }
       continue
     }
@@ -235,12 +242,10 @@ export const checkTermination = async (
         if (result.level !== undefined) {
           ranked = result
           receipts.push(...result.receipts)
-          continue
+          // A ranking proves eventual convergence, but a finite cascade
+          // can still exceed the renderer's nested update limit first.
         }
-        if (result.reason !== undefined) {
-          unresolved ??= result.reason
-          continue
-        }
+        if (result.reason !== undefined) unresolved ??= result.reason
       }
       if (work.depth + 1 > UPDATE_BUDGET) {
         const facts = [...state.choices.values()]
@@ -251,16 +256,20 @@ export const checkTermination = async (
         }
         const input = replay.inputs.length === 0 ? "" : `; inputs ${replay.inputs}`
         const prefix = trail.slice(0, max + 1)
-        failed ??= { witness: `${prefix.join(" -> ")}${input}`, cycle: value.changed.map((key) => state.stateLabels.get(key) ?? key) }
+        const site = batch.find((update) => update.slot === lastSlot)?.node ?? rt.component.node
+        const current = { witness: `${prefix.join(" -> ")}${input}`, cycle: value.changed.map((key) => state.stateLabels.get(key) ?? key) }
+        failed ??= current
         evidence.add(
           finding(
             rt,
             site,
             "effect-infinite-loop",
             "error",
-            `React exceeded the ${UPDATE_BUDGET}-update cascade budget. The first ${max} steps of the ${work.depth + 1}-step replay are shown.`,
+            work.microtask
+              ? `Effect and microtask feedback exceeded ${UPDATE_BUDGET} updates without a new host event. The first ${max} steps of the ${work.depth + 1}-step replay are shown.`
+              : `React exceeded the ${UPDATE_BUDGET}-update cascade budget. The first ${max} steps of the ${work.depth + 1}-step replay are shown.`,
             "bounded-model-checked",
-            failed.witness
+            current.witness
           )
         )
         continue
@@ -277,7 +286,7 @@ export const checkTermination = async (
             continue
           }
           commits.push({ state: fork(installed.state), commit: installed.value })
-          queue.push({ state: installed.state, commit: installed.value, depth: work.depth + 1, tasks: 0, trail, lastSlot })
+          queue.push({ state: installed.state, commit: installed.value, depth: work.depth + 1, tasks: 0, ...(work.microtask ? { microtask: true } : {}), trail, lastSlot })
         }
       }
     }
