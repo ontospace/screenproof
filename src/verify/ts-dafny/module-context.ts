@@ -12,6 +12,7 @@ import { collectFnEntries, type FnNode } from "./lower-stmt-decls"
 import { collectThrowingFunctions, createLocalAllocator, dafnySafeName } from "./lower-stmt-helpers"
 import { toDafnyIdent } from "./lower-type-shapes"
 import { createTypeEnv, lowerTypeNode, registerTypeDecls, resolveTypeDecls, typeReferenceSource, typeReferenceScope, type EnumMemberInfo } from "./lower-types"
+import { findConstInit } from "./lower-type-query"
 import { lowerConstants } from "./module-constants"
 import { mutableEnumObjects } from "./module-enum-reads"
 import { externalTypeModels } from "./module-external-types"
@@ -98,6 +99,24 @@ export const createModuleContext = async (
     allocatedTypes.add(name)
     return name
   }
+  const sourceByPath = new Map<string, TsSourceFile>(sources.map((s) => [s.fileName, s]))
+  env.resolveConstInit = (sf, name) => {
+    const edges = bindings?.get(sf.fileName)
+    if (!edges) return undefined
+    for (const stmt of sf.statements) {
+      if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
+      const named = stmt.importClause?.namedBindings
+      if (!named || !ts.isNamedImports(named)) continue
+      const hit = named.elements.find((el) => el.name.text === name)
+      if (!hit) continue
+      const targetPath = edges.get(stmt.moduleSpecifier.text)
+      const targetSf = targetPath ? sourceByPath.get(targetPath) : undefined
+      if (!targetSf) return undefined
+      const expr = findConstInit(ts, targetSf, (hit.propertyName ?? hit.name).text)
+      return expr ? { sf: targetSf, expr } : undefined
+    }
+    return undefined
+  }
   for (const sf of sources) await registerTypeDecls(ts, sf, env)
   env.resolveName = async (node, raw) => {
     const sf = typeReferenceSource(node, env)
@@ -124,6 +143,23 @@ export const createModuleContext = async (
     return { sf, parsed, findings, annotations, entries, throwingFns, unresolvedThrows: throwingFns, abrupt: new Set<FnNode>(), fnNameMap, knownFns, prefix }
   })
   env.resolveExternalType = await externalTypeModels(sources, bindings, symbols, env)
+  // Inherit `//@ declare-type` shapes from directly imported modules when this file has no local declaration.
+  for (const scope of scopes) {
+    const direct = new Set(bindings?.get(scope.sf.fileName)?.values() ?? [])
+    const existing = env.annotationNames?.get(scope.sf)
+    if (!existing || direct.size === 0) continue
+    const merged = new Map(existing)
+    let changed = false
+    for (const dep of scopes) {
+      if (dep.sf === scope.sf || !direct.has(dep.sf.fileName)) continue
+      for (const [raw, dafnyName] of env.annotationNames?.get(dep.sf) ?? []) {
+        if (merged.has(raw) || (await symbols.typeDeclaration(scope.sf, raw)) !== undefined) continue
+        merged.set(raw, dafnyName)
+        changed = true
+      }
+    }
+    if (changed) env.annotationNames?.set(scope.sf, merged)
+  }
   const functionBindings = new Set(scopes.flatMap(({ entries }) => entries.map(({ fn }) => declarationKey(bindingNode(ts, fn)))))
   for (const sf of sources) for (const stmt of sf.statements) if (ts.isClassDeclaration(stmt)) functionBindings.add(declarationKey(stmt))
   const writtenFunctions = new Set<string>()

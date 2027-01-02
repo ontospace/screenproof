@@ -292,6 +292,8 @@ export interface IrFunction {
   readonly params: readonly IrParam[]
   readonly returnType: IrType
   readonly typeParams: readonly string[]
+  /** Type parameters constrained strictly to `string` or `boolean` (no object identity or NaN/-0). */
+  readonly primitiveTypeParams?: ReadonlySet<string>
   readonly bigintArithmetic?: boolean
   /** Generated integer result, including recursive index searches. */
   readonly integerResult?: true

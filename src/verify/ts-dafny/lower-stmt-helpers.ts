@@ -76,9 +76,44 @@ const DAFNY_RESERVED = new Set([
   "is",
 ])
 
+export const UTF16_INDEX_REASON = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
+
+/** Collect names bound to string types (including `\result`) for UTF-16 index certification. */
+export const collectStringIndexBindings = (
+  bindings: Iterable<readonly [string, import("./types").IrType]>,
+  result: import("./types").IrType,
+  resolve: (t: import("./types").IrType) => import("./types").IrType
+): ReadonlySet<string> => {
+  const names = new Set<string>()
+  const add = (name: string, value: import("./types").IrType): void => {
+    const type = resolve(value)
+    if (type.kind === "prim" && type.name === "string") names.add(name)
+  }
+  for (const [name, value] of bindings) add(name, value)
+  add("\\result", result)
+  return names
+}
+
+/** Append unread findings, upgrading severity to error when `unread-annotations error` is enabled. */
+export const appendUnreadFindings = (findings: import("./types").ContractFinding[], unread: readonly import("./types").ContractFinding[], asError: boolean): void => {
+  findings.push(...unread)
+  if (!asError) return
+  for (let i = 0; i < findings.length; i++) if (findings[i]!.ruleId === "ts/contract-unread-annotation") findings[i] = { ...findings[i]!, severity: "error" }
+}
+
+/** Collect type parameter names strictly constrained to `string` or `boolean`. */
+export const primitiveTypeParamsOf = (ts: TsModule, fn: FnNode): ReadonlySet<string> | undefined => {
+  const prim = (fn.typeParameters ?? []).filter((tp) => tp.constraint?.kind === ts.SyntaxKind.StringKeyword || tp.constraint?.kind === ts.SyntaxKind.BooleanKeyword)
+  return prim.length > 0 ? new Set(prim.map((tp) => tp.name.text)) : undefined
+}
+
+/** Injectively escape `$` into `dollar_` so `$type`, `_type`, and `dollar_type` never collide. */
+export const escapeDafnyDollar = (name: string): string =>
+  name.includes("$") || name.includes("dollar") ? name.replaceAll("dollar", "dollardollar").replaceAll("$", "dollar_") : name
+
 /** Map a TypeScript identifier to a collision-free Dafny identifier. */
 export const dafnySafeName = (name: string): string => {
-  const cleaned = name.replace(/[^A-Za-z0-9_]/g, "_")
+  const cleaned = escapeDafnyDollar(name).replace(/[^A-Za-z0-9_]/g, "_")
   return DAFNY_RESERVED.has(cleaned) ? `${cleaned}_` : cleaned
 }
 

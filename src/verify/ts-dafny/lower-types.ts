@@ -41,6 +41,7 @@ export interface TypeEnv {
   readonly localTypeNames?: Set<string>
   resolveName?: (node: TypeReference, rawName: string) => Promise<string | undefined>
   resolveExternalType?: (source: TsSourceFile, rawName: string, scope: TsNode) => Promise<string | undefined>
+  resolveConstInit?: (sf: TsSourceFile, name: string) => { readonly sf: TsSourceFile; readonly expr: import("../../lang/ts").Expression } | undefined
   opaqueBigInt?: (node: import("../../lang/ts").TypeAliasDeclaration) => Promise<boolean>
   readonly opaqueBigInts?: Set<string>
   resolveBrand?: (node: TsNode) => Promise<string | undefined>
@@ -295,7 +296,7 @@ const indexedType = async (ts: TsModule, node: import("../../lang/ts").IndexedAc
   if (ts.isTypeQueryNode(query) && node.indexType.kind === ts.SyntaxKind.NumberKeyword) {
     const value = queriedConst(ts, query, env)
     if (value === undefined || !ts.isArrayLiteralExpression(value)) return UNKNOWN_TYPE
-    const values = constArrayLiterals(ts, typeReferenceSource(query, env), value)
+    const values = constArrayLiterals(ts, typeReferenceSource(query, env), value, new Set(), env.resolveConstInit)
     return values !== undefined ? lowerFinite(values, env, preferReal) : UNKNOWN_TYPE
   }
   const base = await lowerTypeNode(ts, node.objectType, env, preferReal)
@@ -342,6 +343,8 @@ export const lowerTypeNode = async (ts: TsModule, node: TypeNode | undefined, en
       return undefinedType
     case ts.SyntaxKind.NullKeyword:
       return nullType
+    case ts.SyntaxKind.TypePredicate:
+      return PRIM_BOOL
   }
   if (ts.isFunctionTypeNode(node)) return await predicateType(ts, node, env)
   // JSDoc `number=` and `!number` add no value. The parameter itself records the optional part.

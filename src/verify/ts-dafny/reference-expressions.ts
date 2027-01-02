@@ -45,6 +45,7 @@ export const bindScope = (scope: Scope, name: string, type: IrType, reference?: 
 type ExpressionHooks = {
   readonly ctx: ExprLowerCtx
   readonly trackKeyOrder?: boolean
+  readonly primitiveTypeParams?: ReadonlySet<string>
   readonly returnType: IrType
   readonly resultName: string
   readonly entry: () => Scope
@@ -65,7 +66,7 @@ const unknown = { kind: "unknown" } as const
 
 export const referenceExpressions = (hooks: ExpressionHooks) => {
   const { ctx, returnType, resultName, allocation, fail } = hooks
-  const { shapeOf, resolve, maybeUnmodeled } = createReferenceShapes(ctx.typeDecls, hooks.trackKeyOrder)
+  const { shapeOf, resolve, maybeUnmodeled } = createReferenceShapes(ctx.typeDecls, hooks.trackKeyOrder, hooks.primitiveTypeParams)
   let inElementMetadata = false
   const mapValueReads = new Set<string>()
   const orderReads = new Set<string>()
@@ -165,9 +166,8 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
 
   const own = (expr: IrExpr, scope: Scope, spec: boolean): Snapshot | undefined => {
     const shape = shapeFor(expr, scope)
-    if (!shape) return undefined
-    const shadow = meta(expr, shape, scope, spec)
-    if (!shadow) return undefined
+    const shadow = shape && meta(expr, shape, scope, spec)
+    if (!shape || !shadow) return undefined
     const source = origin(expr, scope)
     return { shape, metadata: shadow, value: read(expr, scope, spec), ...(source ? { origin: source } : {}) }
   }

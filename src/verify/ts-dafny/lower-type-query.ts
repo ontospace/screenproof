@@ -1,17 +1,21 @@
 import type { TsModule } from "../ast-utils"
 import { typeReferenceScope, typeReferenceSource, type TypeEnv } from "./lower-types"
 
-const findConstInit = (ts: TsModule, sf: import("../ast-utils").TsSourceFile, name: string): import("../../lang/ts").Expression | undefined => {
+export const findConstInit = (ts: TsModule, sf: import("../ast-utils").TsSourceFile, name: string): import("../../lang/ts").Expression | undefined => {
   let value: import("../../lang/ts").Expression | undefined
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt) || (stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue
     for (const d of stmt.declarationList.declarations) {
       if (!ts.isIdentifier(d.name) || d.name.text !== name || d.initializer === undefined || d.type !== undefined) continue
       let init = d.initializer
-      while (ts.isParenthesizedExpression(init)) init = init.expression
-      if (!ts.isAsExpression(init) || !ts.isTypeReferenceNode(init.type) || !ts.isIdentifier(init.type.typeName) || init.type.typeName.text !== "const") continue
+      while (ts.isParenthesizedExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression
+      if (ts.isAsExpression(init) && ts.isTypeReferenceNode(init.type) && ts.isIdentifier(init.type.typeName) && init.type.typeName.text === "const") {
+        init = init.expression
+      } else if (!ts.isStringLiteral(init) && !ts.isNoSubstitutionTemplateLiteral(init) && !ts.isNumericLiteral(init)) {
+        continue
+      }
       if (value !== undefined) return undefined
-      value = init.expression
+      value = init
     }
   }
   return value
@@ -37,28 +41,47 @@ export const constLiteral = (ts: TsModule, node: import("../../lang/ts").Express
   return undefined
 }
 
-/** Expand a same-file `as const` array literal, following spreads of other
- * same-file `as const` arrays with cycle detection. */
+/** Expand a same-file or imported `as const` array literal, following spreads
+ * and literal identifier bindings with cycle detection. */
 export const constArrayLiterals = (
   ts: TsModule,
   sf: import("../ast-utils").TsSourceFile,
   array: import("../../lang/ts").ArrayLiteralExpression,
-  seen: ReadonlySet<string> = new Set()
+  seen: ReadonlySet<string> = new Set(),
+  resolveConst?: TypeEnv["resolveConstInit"]
 ): (string | number | boolean)[] | undefined => {
+  const lookup = (name: string): { readonly sf: import("../ast-utils").TsSourceFile; readonly expr: import("../../lang/ts").Expression } | undefined => {
+    const local = findConstInit(ts, sf, name)
+    if (local !== undefined) return { sf, expr: local }
+    return resolveConst?.(sf, name)
+  }
   const out: (string | number | boolean)[] = []
   for (const elem of array.elements) {
     if (ts.isSpreadElement(elem)) {
-      if (!ts.isIdentifier(elem.expression) || seen.has(elem.expression.text)) return undefined
-      const nested = findConstInit(ts, sf, elem.expression.text)
-      if (!nested || !ts.isArrayLiteralExpression(nested)) return undefined
-      const expanded = constArrayLiterals(ts, sf, nested, new Set([...seen, elem.expression.text]))
+      if (!ts.isIdentifier(elem.expression)) return undefined
+      const key = `${sf.fileName}#${elem.expression.text}`
+      if (seen.has(key)) return undefined
+      const nested = lookup(elem.expression.text)
+      if (!nested || !ts.isArrayLiteralExpression(nested.expr)) return undefined
+      const expanded = constArrayLiterals(ts, nested.sf, nested.expr, new Set([...seen, key]), resolveConst)
       if (!expanded) return undefined
       out.push(...expanded)
       continue
     }
     const lit = constLiteral(ts, elem)
-    if (lit === undefined) return undefined
-    out.push(lit)
+    if (lit !== undefined) {
+      out.push(lit)
+      continue
+    }
+    if (ts.isIdentifier(elem)) {
+      const resolved = lookup(elem.text)
+      const val = resolved ? constLiteral(ts, resolved.expr) : undefined
+      if (val !== undefined) {
+        out.push(val)
+        continue
+      }
+    }
+    return undefined
   }
   return out
 }

@@ -1,11 +1,12 @@
 import type { TsModule, TsNode } from "../ast-utils"
+import { escapeDafnyDollar } from "./lower-stmt-helpers"
 import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
 import type { TypeEnv } from "./lower-types"
 import { fieldLayouts } from "./record-own-properties"
 import type { IrField, IrType, IrTypeDecl } from "./types"
 
 export const toDafnyIdent = (name: string): string => {
-  const cleaned = name.replace(/[^A-Za-z0-9_]/g, "_")
+  const cleaned = escapeDafnyDollar(name).replace(/[^A-Za-z0-9_]/g, "_")
   return cleaned.length === 0 ? "T" : /^[0-9]/.test(cleaned) ? `T_${cleaned}` : cleaned
 }
 

@@ -254,7 +254,7 @@ const parseExpression = async (src: string, ctx: ContractExprCtx): Promise<IrExp
       return { kind: "prim", name: trimmed }
     }
     if (trimmed === "number") return { kind: "prim", name: "int" }
-    if (/^[a-zA-Z][a-zA-Z0-9_]*$/.test(trimmed)) return { kind: "named", name: trimmed }
+    if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(trimmed)) return { kind: "named", name: trimmed }
     throw new SyntaxError("Unsupported quantifier type")
   }
   const withBoundVars = async (vars: readonly { name: string }[], fn: () => IrExpr | Promise<IrExpr>): Promise<IrExpr> => {

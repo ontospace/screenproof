@@ -46,6 +46,7 @@ export const referenceCallExpressions = ({ ctx, fn, fresh, fail, target, expande
   // Reuse the same payload type selection as identity and mutation lowering.
   const ex = referenceExpressions({
     ctx,
+    ...(fn.primitiveTypeParams ? { primitiveTypeParams: fn.primitiveTypeParams } : {}),
     returnType: fn.returnType,
     resultName: "",
     entry: () => ({ refs: new Map(), types: new Map(fn.params.map((p) => [p.name, p.type])) }),

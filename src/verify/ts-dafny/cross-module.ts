@@ -1,6 +1,7 @@
 // Resolve imports using TypeScript's extension substitution, paths and JSONC parser.
 // The same graph drives the checker and lowering, including synthetic file maps.
 import { escapingModules, hasExportsObject, hasStableExports, requireSpecifiers } from "./commonjs-exports"
+import { entryNeededImports, exportNeededImports } from "./demand-closure"
 import { isJavaScript } from "./untyped-params"
 import { workspaceResolver } from "./workspace-import"
 import { readFileSync } from "node:fs"
@@ -16,6 +17,7 @@ export interface CrossModuleOptions {
   readonly readFile?: (absPath: string) => string | undefined
   readonly astCache?: SharedAstCache
   readonly maxDepth?: number
+  readonly demandDriven?: boolean
 }
 
 export type ImportBindings = ReadonlyMap<string, ReadonlyMap<string, string>>
@@ -86,28 +88,56 @@ export const resolveCrossModuleUnit = async (opts: CrossModuleOptions): Promise<
     const entry = await getCachedAst(ts, astCache, entryPath, entryCode)
     const visited = new Set<string>([resolve(entryPath)])
     const dependencies: TsSourceFile[] = []
-    const unresolvedImports: string[] = []
+    const unresolvedSet = new Set<string>()
     const bindings = new Map<string, Map<string, string>>()
-    const queue = [{ sf: entry, depth: 0 }]
+    const requested = new Map<string, Set<string>>()
+    const processedExports = new Map<string, Set<string>>()
+    const queue: { sf: TsSourceFile; depth: number; exports?: ReadonlySet<string> }[] = [{ sf: entry, depth: 0 }]
     // JavaScript files whose exports can have more than one value have no source to inline.
     const scripts = new Set<string>()
     const unstable = new Set<string>()
     let anyModule = false
-    for (const { sf, depth } of queue) {
-      const edges = new Map<string, string>()
-      bindings.set(sf.fileName, edges)
+    const recordRequest = (abs: string, exports: ReadonlySet<string> | undefined): boolean => {
+      if (!opts.demandDriven || !exports) return false
+      const prev = processedExports.get(abs) ?? new Set<string>()
+      let added = false
+      if (exports.has("*")) {
+        if (!prev.has("*")) {
+          prev.add("*")
+          added = true
+        }
+      } else {
+        for (const e of exports) {
+          if (!prev.has("*") && !prev.has(e)) {
+            prev.add(e)
+            added = true
+          }
+        }
+      }
+      processedExports.set(abs, prev)
+      return added
+    }
+    for (const { sf, depth, exports } of queue) {
+      let edges = bindings.get(sf.fileName)
+      if (!edges) {
+        edges = new Map<string, string>()
+        bindings.set(sf.fileName, edges)
+      }
       if (opts.maxDepth !== undefined && depth >= opts.maxDepth) continue
       const required = requireSpecifiers(ts, sf)
       const escapes = escapingModules(ts, sf)
-      anyModule ||= isJavaScript(sf) && escapes.all
+      const fallBackAll = isJavaScript(sf) && escapes.all
+      anyModule ||= fallBackAll
+      const demand = opts.demandDriven && !fallBackAll ? (sf === entry ? entryNeededImports(ts, sf) : exportNeededImports(ts, sf, exports ?? new Set(["*"]))) : undefined
       const imported = sf.statements.flatMap((stmt) => {
         if (!ts.isImportDeclaration(stmt) && !ts.isExportDeclaration(stmt)) return []
         return stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) ? [stmt.moduleSpecifier.text] : []
       })
-      for (const spec of [...imported, ...required]) {
+      const specifiers = demand ? [...demand.keys()] : [...new Set([...imported, ...required])]
+      for (const spec of specifiers) {
         const hit = await resolver.getModule(sf.fileName, spec)
         if (hit === undefined) {
-          if (spec.startsWith(".") || spec.startsWith("@") || spec.startsWith("~/")) unresolvedImports.push(spec)
+          if (spec.startsWith(".") || spec.startsWith("@") || spec.startsWith("~/")) unresolvedSet.add(spec)
           continue
         }
         const child = await getCachedAst(ts, astCache, hit.path, hit.code)
@@ -115,19 +145,28 @@ export const resolveCrossModuleUnit = async (opts: CrossModuleOptions): Promise<
         if (script) scripts.add(hit.path)
         if (script && (escapes.specifiers.has(spec) || !hasStableExports(ts, child))) unstable.add(hit.path)
         edges.set(spec, hit.path)
-        if (visited.has(resolve(hit.path))) continue
-        visited.add(resolve(hit.path))
+        const abs = resolve(hit.path)
+        const needed = demand?.get(spec)
+        if (visited.has(abs)) {
+          if (recordRequest(abs, needed)) queue.push({ sf: child, depth: depth + 1, ...(needed ? { exports: needed } : {}) })
+          continue
+        }
+        visited.add(abs)
         dependencies.push(child)
-        queue.push({ sf: child, depth: depth + 1 })
+        if (needed) recordRequest(abs, needed)
+        const reqSet = requested.get(abs) ?? new Set<string>()
+        for (const e of needed ?? []) reqSet.add(e)
+        requested.set(abs, reqSet)
+        queue.push({ sf: child, depth: depth + 1, ...(needed ? { exports: needed } : {}) })
       }
     }
     for (const edges of bindings.values())
       for (const [spec, path] of edges) {
         if (!unstable.has(path) && !(anyModule && scripts.has(path))) continue
         edges.delete(spec)
-        unresolvedImports.push(spec)
+        unresolvedSet.add(spec)
       }
-    return { entry, dependencies, unresolvedImports, bindings }
+    return { entry, dependencies, unresolvedImports: [...unresolvedSet], bindings }
   } finally {
     await resolver.dispose()
   }

@@ -265,7 +265,7 @@ export const UTF16_PRELUDE: Readonly<Record<string, { readonly deps: readonly st
   },
   StrLastIndexOfAt: {
     deps: ["StrSearchMatch"],
-    code: `function {:fuel 2} StrLastIndexOfAt(s: string, needle: string, start: int): (found: int)
+    code: `function {:opaque} {:isolate_assertions} StrLastIndexOfAt(s: string, needle: string, start: int): (found: int)
   requires start <= |s|
   ensures found == -1 || (0 <= found <= start && found + |needle| <= |s|)
   ensures found >= 0 ==> StrSearchMatch(s, needle, found)

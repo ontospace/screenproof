@@ -122,11 +122,12 @@ const noCollectionReads = (type: IrType, decls: ReadonlyMap<string, IrTypeDecl>)
   return closed(type)
 }
 
-export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | undefined, trackKeyOrder = false) => {
+export const createReferenceShapes = (decls: ReadonlyMap<string, IrTypeDecl> | undefined, trackKeyOrder = false, primitiveTypeParams?: ReadonlySet<string>) => {
   const resolve = (type: IrType): IrType => resolveTypeAlias(type, decls)
   const maybeUnmodeled = (type: IrType): boolean => {
     const value = resolve(type)
     if (value.kind === "option") return !value.absentOnly && maybeUnmodeled(value.inner)
+    if (value.kind === "named" && primitiveTypeParams?.has(value.name)) return false
     return value.kind !== "prim" && value.kind !== "literal"
   }
 

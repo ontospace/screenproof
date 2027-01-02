@@ -16,7 +16,18 @@ import { inferExprType } from "./lower-expr-types"
 import { recursiveTypeBoundaries } from "./lower-recursive-types"
 import { collectLiteralUnionRequires, lowerObjectBindingInit, modelTypeRefinements, resolveRecordFieldType } from "./lower-stmt-decls"
 import { collectExprsFromStmts, arrayElementReads, detectAliasedMutation, detectFloatIntSoundnessIssues, detectParamMutation, substExprDeep } from "./lower-soundness"
-import { allReturnsAreIntMath, createLocalAllocator, detectImperativeFeatures, detectMixedIo, hasAsyncModifier, moduleNameFromPath } from "./lower-stmt-helpers"
+import {
+  allReturnsAreIntMath,
+  appendUnreadFindings,
+  collectStringIndexBindings,
+  createLocalAllocator,
+  UTF16_INDEX_REASON,
+  detectImperativeFeatures,
+  detectMixedIo,
+  hasAsyncModifier,
+  moduleNameFromPath,
+  primitiveTypeParamsOf,
+} from "./lower-stmt-helpers"
 import { acceptsUndefined, defaultParameter, inertDefaultBindings } from "./parameter-defaults"
 import { isJavaScript, missingTypeReason, scalarResult, typeofGuards } from "./untyped-params"
 import { allowUndefined, irTypeToClass, lowerTypeNode, resolveTypeAlias, subtreeHasFloatLiteral } from "./lower-types"
@@ -27,8 +38,6 @@ import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, IrType, TrustBounda
 import { numericDomain } from "./numeric-domain"
 import { createUtf16IndexCertification } from "./utf16-integers"
 import { exceptionalDomain, lowerCompletions } from "./exceptional-completions"
-
-const utf16IndexReason = "The UTF-16 index or code operand can receive a Number outside the established safe-integer domain."
 
 /** Lower a TypeScript `SourceFile` (plus optional imported helper files) into an `IrModule`. */
 export const lowerTsModule = async (
@@ -42,16 +51,7 @@ export const lowerTsModule = async (
   const moduleContext = await createModuleContext(ts, main, extraFiles, bindings, slotValues, materializeSlots)
   const { env, intrinsics, consts, constTypes, constNames, fnReturnTypes, root } = moduleContext
   const constantBounds = constantIntegerBounds(consts)
-  const stringIndexBindings = (bindings: Iterable<readonly [string, IrType]>, result: IrType): ReadonlySet<string> => {
-    const names = new Set<string>()
-    const add = (name: string, value: IrType): void => {
-      const type = resolveTypeAlias(value, env.decls)
-      if (type.kind === "prim" && type.name === "string") names.add(name)
-    }
-    for (const [name, value] of bindings) add(name, value)
-    add("\\result", result)
-    return names
-  }
+  const stringIndexBindings = (b: Iterable<readonly [string, IrType]>, r: IrType): ReadonlySet<string> => collectStringIndexBindings(b, r, (v) => resolveTypeAlias(v, env.decls))
   const { findings, parsed: rootParsed } = root
   const trustNotes: TrustBoundaryNote[] = []
   const options: Record<string, string> = {}
@@ -343,13 +343,8 @@ export const lowerTsModule = async (
     const proofBody = parsed.forStatementInline(bodyNode).some((d) => d.kind === "assert" || d.kind === "invariant" || d.kind === "decreases" || d.kind === "ghost")
     const features = detectImperativeFeatures(ts, bodyNode, name)
     if (features.hasTry) deferredCleanup.add(dafnyName)
-    const isMethod =
-      proofBody ||
-      destructuredDecls.length > 0 ||
-      features.hasLoop ||
-      features.hasMutation ||
-      features.hasTry ||
-      (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s)))
+    const pureBlock = !proofBody && !destructuredDecls.length && !features.hasLoop && !features.hasMutation && !features.hasTry
+    const isMethod = !pureBlock || (ts.isBlock(bodyNode) && bodyNode.statements.some((s) => !ts.isReturnStatement(s) && !ts.isIfStatement(s) && !ts.isSwitchStatement(s)))
 
     const rawBody: readonly IrStmt[] = abruptOnly
       ? [{ kind: "return", value: { kind: "null", isUndefined: true } }]
@@ -420,7 +415,9 @@ export const lowerTsModule = async (
           ? "Use one throws-iff clause with a pure input predicate and at least one postcondition."
           : "A may-throw clause needs one input-only predicate and one ensures implication with a pure input guard.",
       })
+    const primTps = primitiveTypeParamsOf(ts, fn)
     const semantics: IrFunction = {
+      ...(primTps ? { primitiveTypeParams: primTps } : {}),
       ...(abruptOnly ? { abruptOnly: true as const } : {}),
       ...(exceptional ? { exceptional } : {}),
       ...(reads.length ? { arrayElementReads: reads } : {}),
@@ -456,13 +453,13 @@ export const lowerTsModule = async (
     functions.push(specializeLiteralFlatMaps(semantics, flatMaps))
   }
 
-  findings.push(...rootParsed.getUnreadFindings(main.fileName))
+  appendUnreadFindings(findings, rootParsed.getUnreadFindings(main.fileName), options["unread-annotations"] === "error")
   const certifyIndexInputs = createUtf16IndexCertification(sourceFunctions, utf16StringBindings)
   const withIndexCertification = (fn: IrFunction): IrFunction => {
     const uncertifiedUtf16Inputs = certifyIndexInputs(fn)
     if (uncertifiedUtf16Inputs.size === 0) return fn
     const { name, dafnyName, line, filePath } = fn
-    const note: TrustBoundaryNote = { name, dafnyName, line, filePath, kind: "utf16-index", reason: utf16IndexReason }
+    const note: TrustBoundaryNote = { name, dafnyName, line, filePath, kind: "utf16-index", reason: UTF16_INDEX_REASON }
     trustNotes.push(note)
     const checked = { ...fn, uncertifiedUtf16Inputs, isPure: false, trustNotes: [...fn.trustNotes, note] }
     sourceFunctions.set(dafnyName, { ...sourceFunctions.get(dafnyName)!, uncertifiedUtf16Inputs, isPure: false, trustNotes: checked.trustNotes })

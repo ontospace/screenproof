@@ -3,6 +3,7 @@ import { lowerExprStmt, lowerIncrement } from "./lower-control"
 import { lowerTsExpr, type ExprLowerCtx } from "./lower-expr"
 import { lowerNullishEquality } from "./lower-expr-guards"
 import { inferExprType } from "./lower-expr-types"
+import { finiteTypeValues } from "./lower-types"
 import { resolveTypeAlias } from "./lower-types"
 import { lowerUtf16Binary } from "./lower-utf16"
 import { forkFlow, pendingCondition, unsupportedStatement, type FlowScope } from "./statement-transfers"
@@ -79,6 +80,71 @@ const strictEqual = (left: IrExpr, right: IrExpr, ctx: ExprLowerCtx): IrExpr => 
   return { kind: "binop", op: "==", strict: true, left, right }
 }
 
+const isSimpleLiteral = (e: IrExpr): e is Extract<IrExpr, { kind: "string" | "int" | "real" | "bool" | "null" }> =>
+  e.kind === "string" || e.kind === "bool" || e.kind === "null" || (e.kind === "int" && e.raw === undefined) || (e.kind === "real" && !e.binary64)
+
+const literalKey = (e: Extract<IrExpr, { kind: "string" | "int" | "real" | "bool" | "null" }>): string =>
+  e.kind === "null" ? (e.isUndefined === false ? "null" : "undefined") : `${typeof e.value}:${String(e.value)}`
+
+/** Lower a side-effect-free exhaustive `switch` with no non-empty fallthrough into a pure `return` ternary. */
+const tryLowerPureSwitch = async (stmt: Switch, ctx: ExprLowerCtx): Promise<readonly IrStmt[] | undefined> => {
+  const { ts } = ctx
+  const discNode = unwrapExpr(ts, stmt.expression)
+  if (!ts.isIdentifier(discNode)) return undefined
+  const discExpr = await lowerTsExpr(discNode, ctx)
+  if (discExpr.kind !== "var") return undefined
+  const discType = inferExprType(discExpr, ctx)
+
+  const groups: { readonly conds: IrExpr[]; readonly isDefault: boolean; readonly expr: IrExpr }[] = []
+  let pendingConds: IrExpr[] = []
+  let pendingDefault = false
+  const covered = new Set<string>()
+  let hasDefault = false
+
+  for (const clause of stmt.caseBlock.clauses) {
+    if (ts.isCaseClause(clause)) {
+      const val = await lowerTsExpr(clause.expression, ctx)
+      if (!isSimpleLiteral(val)) return undefined
+      covered.add(literalKey(val))
+      pendingConds.push(strictEqual(discExpr, val, ctx))
+    } else {
+      hasDefault = true
+      pendingDefault = true
+    }
+    if (clause.statements.length === 0) continue
+    if (clause.statements.length !== 1) return undefined
+    const only = clause.statements[0]!
+    if (!ts.isReturnStatement(only) || !only.expression) return undefined
+    const retVal = await lowerTsExpr(only.expression, ctx)
+    groups.push({ conds: pendingConds, isDefault: pendingDefault, expr: retVal })
+    pendingConds = []
+    pendingDefault = false
+  }
+  if (pendingConds.length > 0 || pendingDefault || groups.length === 0) return undefined
+
+  if (!hasDefault) {
+    if (!ctx.typeEnv) return undefined
+    const finite = await finiteTypeValues(discType, ctx.typeEnv)
+    if (!finite || finite.length === 0) return undefined
+    for (const lit of finite) {
+      const key = lit === null ? "null" : lit === undefined ? "undefined" : `${typeof lit}:${String(lit)}`
+      if (!covered.has(key)) return undefined
+    }
+  }
+
+  const defaultIdx = groups.findIndex((g) => g.isDefault)
+  const fallback = defaultIdx >= 0 ? groups[defaultIdx]!.expr : groups[groups.length - 1]!.expr
+  const branches = defaultIdx >= 0 ? groups.filter((_, i) => i !== defaultIdx) : groups.slice(0, -1)
+  let expr: IrExpr = fallback
+  for (let i = branches.length - 1; i >= 0; i--) {
+    const conds = branches[i]!.conds
+    if (conds.length === 0) continue
+    const cond = conds.reduce((a, b): IrExpr => ({ kind: "binop", op: "||", left: a, right: b }))
+    expr = { kind: "ternary", cond, thenExpr: branches[i]!.expr, elseExpr: expr }
+  }
+  return [{ kind: "return", value: expr }]
+}
+
 /** Evaluate the discriminant once, then find the first matching selector.
  * The default is a fallback entry, independent of its position. The body
  * executes each reached clause once, without evaluating its selector again. */
@@ -90,6 +156,8 @@ export const lowerSwitchStmt = async (
   lowerClause: (clause: Clause, scope: FlowScope, bindings: SwitchBindings) => readonly IrStmt[] | Promise<readonly IrStmt[]>,
   symbolOf: SwitchSymbol
 ): Promise<readonly IrStmt[]> => {
+  const pure = await tryLowerPureSwitch(stmt, ctx)
+  if (pure !== undefined) return pure
   const bindings = await prepareSwitchBindings(stmt.caseBlock.clauses, ctx, fresh, symbolOf)
   if (typeof bindings === "string") return [unsupportedStatement(stmt, ctx, bindings)]
   const { ts } = ctx

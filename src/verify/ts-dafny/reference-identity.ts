@@ -81,6 +81,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const ex = referenceExpressions({
     ctx,
     trackKeyOrder,
+    ...(fn.primitiveTypeParams ? { primitiveTypeParams: fn.primitiveTypeParams } : {}),
     returnType: fn.returnType,
     resultName: resultIdentity,
     entry: () => entry,
