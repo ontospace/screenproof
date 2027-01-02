@@ -4,7 +4,7 @@ import { unwrapExpr, type TsNode, type TsStatement } from "../ast-utils"
 import { arrayValue, knownArray, lexicalFrame, memberKey, nextLexical, readMember, writeName } from "./bindings"
 import { evaluate } from "./expressions"
 import { moduleDefaultKey } from "./imports"
-import { promisePossibilities, settle } from "./promises"
+import { delayedInput, promisePossibilities, settle } from "./promises"
 import { chain, done, fork, gap, literal, opaque, sequence, UNDEFINED, type FnValue, type Frame, type Outcome, type RunState, type Runtime, type Value } from "./model"
 import { calc, choose, concrete, truth } from "./values"
 
@@ -301,6 +301,7 @@ export const scheduleAwait = (state: RunState, suspended: Extract<Outcome<Value>
   state.deferred.push({
     node: suspended.node,
     description: "await",
+    ...delayedInput(state, promise),
     causal: true,
     ...(state.effectOwner !== undefined ? { owner: state.effectOwner } : {}),
     ...(state.transitionOrigin === undefined ? {} : { transitionOrigin: state.transitionOrigin }),

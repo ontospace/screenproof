@@ -108,7 +108,7 @@ export const renderUntilCommit = (rt: Runtime, s: RunState, args?: readonly Valu
 const cleanupEffect = (rt: Runtime, s: RunState, row: Installed): readonly Outcome<Value>[] => {
   s.phase = "cleanup"
   s.effectOwner = row.owner
-  s.retiredEffects.add(row.owner)
+  s.retiredEffects.set(row.owner, row.effect.slot)
   if (row.cleanup.kind === "literal" && row.cleanup.value === undefined) return done(s, UNDEFINED)
   return invoke(rt, s, row.effect.frame, row.effect.node, row.cleanup, [])
 }

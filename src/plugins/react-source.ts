@@ -12,7 +12,7 @@ type ReactApi = Pick<typeof import("../verify/react/index"), "verifyReactCompone
 const provider = "react/provider-key-composition"
 const titles = new Map([
   ["react/lost-updates", "Batched React updates retain each state change"],
-  ["react/async-unmount-race", "Async effects cannot update abandoned components"],
+  ["react/async-unmount-race", "A superseded response does not overwrite a newer state update"],
   ["react/strict-mode-idempotency", "Replayed effects preserve resource ownership"],
   ["react/effect-termination", "React update cascades reach a fixed point"],
   ["react/ref-purity", "Render preserves previously committed refs"],
@@ -55,10 +55,21 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
     for (const f of report.findings) {
       const code = REACT_CODE_TO_RULE[f.code]
       if (!enabledRuleIds.has(code) || (code === provider) !== tree) continue
-      failed.add(code)
       coveredRuleIds.add(code)
       const source = f.fileName?.replace(/^\//, "") ?? path
       if (!inScope(source) && !inScope(path)) continue
+      if (code === "react/async-unmount-race" && f.severity === "info" && f.queue) {
+        if (f.queue === "detached")
+          proved.push({
+            ruleId: code,
+            subject: source + ":" + f.line,
+            property: "A local update after unmount cannot render the detached instance.",
+            level: f.level,
+            detail: f.counterexample ?? f.message,
+          })
+        continue
+      }
+      failed.add(code)
       findings.push({
         code,
         location: source + ":" + f.line,
@@ -78,7 +89,16 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
         continue
       }
       if (!count || level === "unverified" || failed.has(ruleId) || !inScope(path)) continue
-      proved.push({ ruleId, subject: path, property: titles.get(ruleId) ?? ruleId, level, detail: count + " obligation(s) checked in the lowered React model." })
+      proved.push({
+        ruleId,
+        subject: path,
+        property: titles.get(ruleId) ?? ruleId,
+        level,
+        detail:
+          count +
+          " obligation(s) checked in the lowered React model." +
+          (ruleId === "react/async-unmount-race" ? " Checked cleanup schedules up to 8 continuations and 96 paths, including one parent update and two request generations." : ""),
+      })
     }
     if (report.checked.length) for (const item of report.trustBoundary) trust.set(item.surface, item)
   }

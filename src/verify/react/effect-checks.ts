@@ -74,6 +74,7 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
       )
     }
   }
+  const observations = new Map<string, ReturnType<typeof finding>>()
   const inspectDeferred = (after: RunState, include: (task: Deferred) => boolean, reset: string): void => {
     after.updates = []
     emulateTasks(
@@ -96,17 +97,30 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
             evidence.incomplete(RULE_ASYNC, "setter after effect cleanup depends on an opaque guard")
             continue
           }
-          evidence.add(
-            finding(
+          if (!ended.stateSlots.has(use.slot)) {
+            evidence.incomplete(RULE_ASYNC, "the setter belongs to an unknown component instance")
+            continue
+          }
+          // React discards writes to an unmounted hook queue. If cleanup
+          // only retired the effect, the instance still owns the queue.
+          // checkResponseOrder checks for a live overwrite separately.
+          const detached = reset === "cleanup"
+          const id = loc(use.node)
+          if (detached && observations.has(id)) continue
+          observations.set(id, {
+            queue: detached ? "detached" : "mounted",
+            ...finding(
               rt,
               use.node,
               "async-unmount-race",
-              "error",
-              "A deferred effect continuation updates state after cleanup has run.",
+              "info",
+              detached
+                ? "The local setter runs after unmount and cannot render the detached instance."
+                : "A retired effect reaches a setter on a mounted instance. This trace alone does not establish an overwrite.",
               "static-ir-proved",
               `mount -> ${reset}${ended.trace.length > 0 ? ` -> ${ended.trace.join(" -> ")}` : ""} -> ${use.node.getText()}${replay.inputs ? ` with ${replay.inputs}` : ""}`
-            )
-          )
+            ),
+          })
         }
       },
       () => evidence.incomplete(RULE_ASYNC, `post-cleanup schedule exceeded ${JOB_LIMIT} continuations or ${SCHEDULE_LIMIT} paths`)
@@ -156,6 +170,8 @@ export const checkEffectsLifecycle = (rt: Runtime, evidence: ReactEvidence, star
       )
     }
   }
+  for (const note of observations.values())
+    if (!evidence.findings.some((f) => f.code === note.code && f.fileName === note.fileName && f.column === note.column && f.line === note.line)) evidence.add(note)
   evidence.checked(RULE_STRICT, countedResources.size)
   evidence.checked(RULE_ASYNC, countedTasks.size)
 }

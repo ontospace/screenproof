@@ -2,7 +2,7 @@ import { arrayValue, heapAlloc, heapKey, HOOKS, knownArray, readMember, writeMem
 import { invoke } from "../../react/calls"
 import { api, opaque, atom, chain, done, fresh, gap, literal, UNDEFINED, type RunState, type RuntimeAdapter, type Value } from "../../react/model"
 import { calc, concrete, valueKey } from "../../react/values"
-import { requestMember, requestCall } from "./request-host"
+import { requestMember, requestCall } from "../../react/request-host"
 import { constructMap, mapEntries, mapOperation, sameValueZero } from "./map-host"
 import { collectionHostCall } from "./collection-host"
 import { zustandCall, zustandMember } from "./zustand-model"
