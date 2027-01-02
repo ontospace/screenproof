@@ -1,5 +1,6 @@
 import { rootId, verifyNativeBatches, type NativeBatch } from "./native-batch"
 import { checkSignedRefutation } from "./checked-refutation"
+import { replaySourceFailure } from "./contract-findings"
 import { createOrderCompiler } from "./order-module"
 import { verifyScheduled } from "./proof-schedule"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
@@ -47,12 +48,17 @@ const signedCandidate = (fn: IrFunction): boolean => {
   let safe = false
   let indexed = false
   let inductive = false
+  let transfer = false
   visitStatements(fn.body, (s) => {
     if (s.kind === "while" && s.invariants.length) inductive = true
+    if (s.kind === "varDecl" && s.effects?.length) transfer = true
   })
   // An invariant is a proof obligation even on a helper with no ensures.
   // Apply the exact same checked conversions on entry and on every edge.
   if (!inductive && !fn.ensuresText?.length) return false
+  // The checked cursor belongs to the recursive method. A caller can use
+  // the same signed-order proof without repeating its body or guards.
+  if (transfer) return true
   for (const part of functionExpressions(fn)) {
     visitDistinctExpressions(part, (e) => {
       if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
@@ -80,8 +86,49 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
   const covered = new Set<string>()
   const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, async (mod, stage, options) => certifiedSubset(mod, stage, options, covered), true)
   for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
+  // A direct method can fail one of its own recursive edges. Before the
+  // full floating-point fallback, look for an actual source execution in
+  // each unproved caller. A witness refutes only that caller's execution.
+  const refutations: NativeBatch[] = []
+  for (const fn of candidates) {
+    if (opts.signal?.aborted || covered.has(rootId(fn))) continue
+    let callsMethod = false
+    visitStatements(fn.body, (s) => {
+      if (s.kind === "varDecl" && s.effects?.length) callsMethod = true
+    })
+    if (!callsMethod) continue
+    const start = Date.now()
+    const failure = await replaySourceFailure(source, fn)
+    if (!failure || opts.signal?.aborted) continue
+    covered.add(rootId(fn))
+    refutations.push({
+      filePath: fn.filePath,
+      status: "sat",
+      verifiedCount: 0,
+      verifiedFunctions: [],
+      verifiedRootIds: [],
+      failedCount: 1,
+      members: [],
+      findings: [failure],
+      trustBoundary: [],
+      dfySource: "",
+      durationMs: Date.now() - start,
+      counterexamples: [
+        {
+          functionName: fn.name,
+          line: fn.line,
+          filePath: fn.filePath,
+          replayed: true,
+          confirmedObligation: true,
+          message: failure.message,
+          ...(failure.counterexample ? { bindings: failure.counterexample } : {}),
+        },
+      ],
+    })
+  }
   return [
     ...ranked,
+    ...refutations,
     ...(await verifyScheduled(
       floats,
       roots.filter((fn) => !covered.has(rootId(fn))),

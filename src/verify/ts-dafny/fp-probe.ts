@@ -61,24 +61,26 @@ const refuted = (fn: IrFunction, witness: FpWitness, solverModel: boolean): FpPr
   const index = failure.kind === "postcondition" ? failure.index : undefined
   const ensures = index === undefined ? undefined : fn.ensuresText?.[index]
   const property =
-    failure.kind === "cycle" || failure.kind === "progress"
-      ? "loop progress"
-      : failure.kind === "invariant"
-        ? `loop invariant ${failure.clause?.expr ?? ""}`.trim() +
-          (failure.iteration === undefined
-            ? ""
-            : failure.iteration === 0
-              ? " on loop entry"
-              : " after " + failure.iteration + (failure.iteration === 1 ? " loop iteration" : " loop iterations"))
-        : failure.kind === "assertion"
-          ? "source assertion"
-          : failure.kind === "precondition"
-            ? `precondition of ${failure.callee ?? "called function"}${failure.requirement === undefined ? "" : ` (${failure.requirement})`}`
-            : failure.kind === "definedness"
-              ? (failure.detail ?? "access through a nullish value")
-              : ensures === undefined
-                ? "postcondition"
-                : `ensures ${ensures}`
+    failure.kind === "recursive-progress"
+      ? `decreases clause in ${failure.callee}`
+      : failure.kind === "cycle" || failure.kind === "progress"
+        ? "loop progress"
+        : failure.kind === "invariant"
+          ? `loop invariant ${failure.clause?.expr ?? ""}`.trim() +
+            (failure.iteration === undefined
+              ? ""
+              : failure.iteration === 0
+                ? " on loop entry"
+                : " after " + failure.iteration + (failure.iteration === 1 ? " loop iteration" : " loop iterations"))
+          : failure.kind === "assertion"
+            ? "source assertion"
+            : failure.kind === "precondition"
+              ? `precondition of ${failure.callee ?? "called function"}${failure.requirement === undefined ? "" : ` (${failure.requirement})`}`
+              : failure.kind === "definedness"
+                ? (failure.detail ?? "access through a nullish value")
+                : ensures === undefined
+                  ? "postcondition"
+                  : `ensures ${ensures}`
   const message = `Contract violated in ${fn.name} under IEEE-754 Float64 semantics: ${property}${bindingText ? ` (${bindingText})` : ""}`
   return {
     ...subject(fn),
@@ -93,7 +95,7 @@ const refuted = (fn: IrFunction, witness: FpWitness, solverModel: boolean): FpPr
       ruleId: "ts/contract-violation",
       severity: "error",
       message,
-      level: solverModel ? "smt-proved" : "property-checked",
+      level: solverModel && failure.kind !== "recursive-progress" ? "smt-proved" : "property-checked",
       counterexample: bindingText,
     },
   }

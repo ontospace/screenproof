@@ -79,7 +79,8 @@ const replay = async (
   const requirement = failure.some((f) => f.includes("precondition"))
   const invariant = failure.some((f) => f.includes("invariant"))
   const definedness = !m || failure.some((f) => /destructor|discriminator|must be (?:of type )?Some|does not have the field|might not be a Some/.test(f))
-  if (!post && !assertion && !invariant && !requirement && !definedness) return
+  const progress = !m || failure.some((f) => f.includes("decreases"))
+  if (!post && !assertion && !invariant && !requirement && !definedness && !progress) return
   const machine = createReplay(mod)
   for (const input of await replayInputs(mod, fn, m?.counterexample)) {
     if (machine.exhausted()) return
@@ -95,7 +96,16 @@ const replay = async (
         // A preflight failure must identify an explicit source clause.
         // Domain refinements are separately checked by the heap solver.
         if (checkResult && failed.kind === "postcondition" && !fn.ensuresText?.[failed.index ?? -1]) continue
-        const confirmed = { assertion, postcondition: post, invariant, precondition: requirement || assertion, cycle: false, progress: false, definedness }
+        const confirmed = {
+          assertion,
+          postcondition: post,
+          invariant,
+          precondition: requirement || assertion,
+          cycle: false,
+          progress: false,
+          "recursive-progress": progress,
+          definedness,
+        }
         if (!confirmed[failed.kind] && !(post && failed.uncaught)) continue
         const bindings = displayArguments(
           fn.params.map((p) => p.name),
@@ -104,19 +114,21 @@ const replay = async (
         if (failed.kind === "postcondition" && !(fn.returnType.kind === "prim" && fn.returnType.name === "unit")) bindings.push("result = " + displayValue(failed.value))
         const text = failed.index !== undefined ? fn.ensuresText?.[failed.index] : undefined
         const obligation =
-          failed.kind === "definedness"
-            ? (failed.detail ?? "undefined operation")
-            : failed.kind === "precondition"
-              ? failed.callee + " requires " + (failed.requirement ? humanizeContractExpr(failed.requirement) : "precondition " + ((failed.index ?? 0) + 1))
-              : failed.kind === "invariant" && failed.clause
-                ? "invariant " +
-                  humanizeContractExpr(failed.clause.expr) +
-                  (failed.iteration === 0 ? " on loop entry" : " after " + failed.iteration + (failed.iteration === 1 ? " loop iteration" : " loop iterations"))
-                : failed.kind === "assertion"
-                  ? "assertion" + (failed.callee ? " in " + failed.callee : "")
-                  : text
-                    ? "ensures " + humanizeContractExpr(text)
-                    : "return type refinement"
+          failed.kind === "recursive-progress"
+            ? `recursive decreases in ${failed.callee} did not decrease (${failed.before?.[0]} to ${failed.after?.[0]})`
+            : failed.kind === "definedness"
+              ? (failed.detail ?? "undefined operation")
+              : failed.kind === "precondition"
+                ? failed.callee + " requires " + (failed.requirement ? humanizeContractExpr(failed.requirement) : "precondition " + ((failed.index ?? 0) + 1))
+                : failed.kind === "invariant" && failed.clause
+                  ? "invariant " +
+                    humanizeContractExpr(failed.clause.expr) +
+                    (failed.iteration === 0 ? " on loop entry" : " after " + failed.iteration + (failed.iteration === 1 ? " loop iteration" : " loop iterations"))
+                  : failed.kind === "assertion"
+                    ? "assertion" + (failed.callee ? " in " + failed.callee : "")
+                    : text
+                      ? "ensures " + humanizeContractExpr(text)
+                      : "return type refinement"
         if (failed.kind === "postcondition" && failed.index !== undefined) capture?.({ values: saved, clause: failed.index })
         return {
           functionName: fn.name,

@@ -408,8 +408,10 @@ const verifyModule = async (code: string, opts: TsDafnyVerifyOptions, startedAt:
   const firstCe = counterexamples[0]?.message
   const failedCount = fpCounterexamples.length + batches.reduce((n, b) => n + b.failedCount, 0)
   const unresolved = verifiedCount !== contractFns.length || findings.length > 0 || batches.some((b) => b.status !== "verified")
-  const status: TsDafnyVerifyResult["status"] =
-    failedCount > 0 ? "sat" : !unresolved ? "verified" : (batches.find((b) => b.status === "timeout" || b.status === "unavailable")?.status ?? "unknown")
+  // Cancellation can stop the numeric scheduler before it starts a native
+  // batch. Keep any concrete failures, but report the interrupted query.
+  const interrupted = batches.find((b) => b.status === "timeout" || b.status === "unavailable")?.status ?? (opts.signal?.aborted ? "timeout" : "unknown")
+  const status: TsDafnyVerifyResult["status"] = failedCount > 0 ? "sat" : !unresolved ? "verified" : interrupted
   const fallbackReason = [...attempts, ...slotMisses.values()].find((a) => a.verdict === "inconclusive" && !verified.has(rootId(a)))?.reason
   const explanation = findings[0]?.message ?? batches.find((b) => b.status !== "verified")?.reason
   const reason =

@@ -58,7 +58,7 @@ export const witnessReplay = (program: FpProgram, mod: IrModule) => {
         if (failure === undefined) return undefined
         let inputs = bindings
         try {
-          const shorter = program.inputs.trimSuffixes(inputs)
+          const shorter = failure.kind === "recursive-progress" ? (sampleFloatBindings(program, (b) => b, inputs, 1) ?? inputs) : program.inputs.trimSuffixes(inputs)
           if (shorter !== inputs) {
             const other = machine.attempt(fn, program.inputs.reconstruct(shorter), false, true, true)
             if (
@@ -82,6 +82,7 @@ export const witnessReplay = (program: FpProgram, mod: IrModule) => {
         if (failure.kind === "progress" && failure.before !== undefined && failure.after !== undefined) {
           text.push(`declared rank ${show([...failure.before])} -> ${show([...failure.after])} at back edge ${failure.iteration}`)
         }
+        if (failure.kind === "recursive-progress") text.push(`declared rank ${failure.before?.[0]} -> ${failure.after?.[0]} at recursive call`)
         if (failure.kind === "cycle") text.push(`loop head repeats at iterations ${failure.previousIteration} and ${failure.iteration}`)
         return { bindingText: text.join(", "), failure }
       } catch {

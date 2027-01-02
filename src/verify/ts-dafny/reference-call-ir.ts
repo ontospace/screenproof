@@ -197,3 +197,24 @@ export const visitStatements = (stmts: readonly IrStmt[], visit: (s: IrStmt) => 
     }
   }
 }
+
+export const ownExpressions = (s: IrStmt): readonly IrExpr[] => {
+  switch (s.kind) {
+    case "varDecl":
+      return s.init ? [s.init] : []
+    case "assign":
+      return [...(s.referenceTarget ? [s.referenceTarget] : []), ...(s.index ? [s.index] : []), s.value]
+    case "return":
+      return s.value ? [s.value] : []
+    case "if":
+      return [s.cond]
+    case "while":
+      return [s.cond, ...s.invariants, ...s.decreases]
+    case "expr":
+    case "assert":
+    case "ghost":
+      return [s.expr]
+    default:
+      return []
+  }
+}

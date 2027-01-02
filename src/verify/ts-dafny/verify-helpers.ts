@@ -1,15 +1,23 @@
 // Transitive trust-boundary propagation and balanced-delimiter Dafny signature extraction for ts-dafny verification.
 import { childrenOf } from "./ir-children"
-import type { IrExpr, IrFunction, IrModule, IrStmt, TrustBoundaryNote } from "./types"
+import { typeKey } from "./lower-type-shapes"
+import type { IrExpr, IrFunction, IrModule, IrParam, IrStmt, TrustBoundaryNote } from "./types"
 
-const collectCallsFromExpr = (e: IrExpr, out: Set<string>): void => {
-  if (e.kind === "call") out.add(e.name)
+// All occurrences must transfer the same typed outputs. A call nested in a
+// larger expression cannot inherit another occurrence's heap transfer.
+type CallSites = Map<string, string | undefined>
+const signature = (outputs?: readonly IrParam[]) => (outputs?.length ? JSON.stringify(outputs.map((p) => typeKey(p.type))) : undefined)
+const collectCallsFromExpr = (e: IrExpr, out: CallSites, outputs?: readonly IrParam[]): void => {
+  if (e.kind === "call") {
+    const effect = signature(outputs)
+    out.set(e.name, !out.has(e.name) || out.get(e.name) === effect ? effect : undefined)
+  }
   for (const child of childrenOf(e)) collectCallsFromExpr(child, out)
 }
 
-const collectCallsFromStmts = (stmts: readonly IrStmt[], out: Set<string>): void => {
+const collectCallsFromStmts = (stmts: readonly IrStmt[], out: CallSites): void => {
   for (const s of stmts) {
-    if (s.kind === "varDecl" && s.init !== undefined) collectCallsFromExpr(s.init, out)
+    if (s.kind === "varDecl" && s.init !== undefined) collectCallsFromExpr(s.init, out, s.effects)
     else if (s.kind === "assign") {
       if (s.referenceTarget !== undefined) collectCallsFromExpr(s.referenceTarget, out)
       if (s.index !== undefined) collectCallsFromExpr(s.index, out)
@@ -70,14 +78,15 @@ export const collectTransitiveTrustNotes = (mod: IrModule, contractFns: readonly
         const dependency = lowered?.ensures.length ? lowered : (original ?? lowered)
         if (dependency !== undefined) queue.push(dependency)
       }
-      const calls = new Set<string>()
+      const calls: CallSites = new Map()
       for (const e of [...fn.requires, ...fn.ensures, ...fn.decreases]) collectCallsFromExpr(e, calls)
       if (fn.bodyExpr !== undefined) collectCallsFromExpr(fn.bodyExpr, calls)
       collectCallsFromStmts(fn.body, calls)
-      for (const calleeName of calls) {
+      for (const [calleeName, effects] of calls) {
         const callee = byDafny.get(calleeName) ?? byName.get(calleeName)
         if (callee !== undefined) {
-          if (callee.hasReferenceModel && fn === (byDafny.get(fn.dafnyName) ?? fn)) {
+          const transfer = fn.hasReferenceModel && callee.dafnyName === calleeName && callee.recursiveMap && effects && effects === signature(callee.postStateOutputs)
+          if (callee.hasReferenceModel && !transfer && fn === (byDafny.get(fn.dafnyName) ?? fn)) {
             addNote({
               name: fn.name,
               filePath: fn.filePath,

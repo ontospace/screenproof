@@ -211,13 +211,15 @@ export type IrStmt =
       readonly mutable: boolean
       readonly ready?: string
       readonly frozenReference?: true
+      /** A method also returns the state of each reference supplied at entry. */
+      readonly effects?: readonly IrParam[]
     }
   | {
       readonly kind: "assign"
       readonly target: string
       readonly value: IrExpr
       readonly index?: IrExpr
-      readonly mutatesReference?: "array-write" | "array-edit" | "record-field" | "map-write" | "map-edit" | "set-edit"
+      readonly mutatesReference?: "array-write" | "array-edit" | "record-field" | "map-write" | "map-edit" | "map-effect" | "set-edit"
       readonly referenceTarget?: IrExpr
       /** Original collection mutation for edits lowered as a local value assignment. */
       readonly collectionEdit?: "set-edit" | "map-edit"
@@ -243,7 +245,7 @@ export type IrStmt =
   | { readonly kind: "block"; readonly stmts: readonly IrStmt[]; readonly frame?: IrCallFrame }
   | { readonly kind: "expr"; readonly expr: IrExpr }
   | { readonly kind: "ghost"; readonly name: string; readonly declare: boolean; readonly expr: IrExpr }
-  | { readonly kind: "havoc"; readonly target: string; readonly type?: IrType }
+  | { readonly kind: "havoc"; readonly target: string; readonly type?: IrType; readonly referenceMetadata?: true }
 
 export interface IrParam {
   readonly name: string
@@ -283,6 +285,8 @@ export interface IrFunction {
   readonly isPure: boolean
   readonly isExtern: boolean
   readonly isRecursive: boolean
+  /** One mutable scalar Map reachable from a state record and an explicit numeric measure. */
+  readonly recursiveMap?: { readonly owner: string; readonly map: string; readonly cursor: string }
   readonly requires: readonly IrExpr[]
   readonly requiresText?: readonly string[]
   readonly ensures: readonly IrExpr[]

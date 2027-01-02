@@ -5,6 +5,7 @@ import type { ExprLowerCtx } from "./lower-expr"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { expandReferenceCalls } from "./reference-calls"
 import { lowerReferenceIdentity } from "./reference-identity"
+import { withRecursiveFrame } from "./recursive-map-frame"
 import { createReferenceShapes } from "./reference-shapes"
 import { proveScalarCongruence } from "./scalar-congruence"
 import type { IrFunction, TrustBoundaryNote } from "./types"
@@ -12,12 +13,13 @@ import type { IrFunction, TrustBoundaryNote } from "./types"
 /** Once lexical module resolution has found the bodies, close the set of
  * callers whose source needs to preserve identities across a boundary. */
 export const lowerReferenceCalls = async (
-  functions: readonly IrFunction[],
+  input: readonly IrFunction[],
   contexts: ReadonlyMap<string, ExprLowerCtx>,
   trustNotes: TrustBoundaryNote[],
   inputRefinements: ReadonlyMap<string, number>,
   helpers: readonly IrFunction[]
 ): Promise<IrFunction[]> => {
+  const functions = input.map((fn) => withRecursiveFrame(fn, contexts.get(fn.dafnyName)!))
   const originals = new Map(functions.map((fn) => [fn.dafnyName, fn]))
   const shapes = createReferenceShapes(functions[0] ? contexts.get(functions[0].dafnyName)?.typeDecls : undefined)
   const used = new Set(originals.keys())

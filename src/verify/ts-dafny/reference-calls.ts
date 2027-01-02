@@ -15,9 +15,10 @@ import {
   type CallTypes,
   type Evaluation,
 } from "./reference-call-expressions"
-import { functionExpressions, mapOperands, renameCallBody, renameCallExpr, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
+import { functionExpressions, mapOperands, ownExpressions, renameCallBody, renameCallExpr, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { callTypeBindings, instantiateReferenceFunction, opaqueKeyProjection } from "./reference-call-types"
 import { choose, variable } from "./reference-shapes"
+import { mapInvocation } from "./recursive-map-frame"
 import type { IrExpr, IrFunction, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
 type Fresh = (prefix: string) => string
@@ -126,8 +127,8 @@ const expandCompleteFrame = async (
     },
   })
 
-  const accepts = (callee: IrFunction, call: Call, active: ReadonlySet<string>): boolean => {
-    if (active.has(callee.dafnyName)) fail(`The reference call to "${callee.name}" enters a recursive call cycle. Termination must cover cyclic JavaScript values.`)
+  const accepts = (callee: IrFunction, call: Call, active: ReadonlySet<string>, self = false): boolean => {
+    if (active.has(callee.dafnyName) && !self) fail(`The reference call to "${callee.name}" enters a recursive call cycle. Termination must cover cyclic JavaScript values.`)
     // Numeric obligations follow expandedCalls into the proof plan. The
     // inlined operations must be translated in the chosen numeric domain.
     if (callee.isExtern || callee.trustNotes.some((note) => !["float-semantics", "mixed-numeric", "utf16-index"].includes(note.kind)))
@@ -205,7 +206,9 @@ const expandCompleteFrame = async (
   }
 
   const runtimeCall = async (call: Call, source: IrFunction, types: CallTypes, active: ReadonlySet<string>): Promise<Evaluation> => {
-    const callee = accepts(source, call, active) ? await specialize(source, call, types) : undefined
+    const self = !!source.recursiveMap && root.dafnyName === source.dafnyName && active.size === 1
+    if (root.recursiveMap && source.recursiveMap && !self) fail("Mutually recursive Map effects require a shared ranking proof.")
+    const callee = accepts(source, call, active, self) ? await specialize(source, call, types) : undefined
     if (!callee || !checkBody(callee, callee.body, false)) return { steps: [], value: call }
     const { names, vars } = input(call, callee, types)
     const output = createResultSlot(callee.returnType, fresh)
@@ -218,6 +221,12 @@ const expandCompleteFrame = async (
       const argument = await model.runtime(call.args[i]!, types, active, param.type)
       const name = names.get(param.name)!
       supplied.push(...argument.steps, local(name, param.type, await model.coerce(argument.value, param.type, types), true))
+    }
+    if (callee.recursiveMap && output.slot) {
+      runtimeExpansion = true
+      const invocation = mapInvocation(callee, names, fresh, model.shapeOf, supplied, output.slot, self)
+      if (invocation) return invocation
+      throw new UnresolvedFrame("The recursive method has no identity for its mutable input.")
     }
     const requires = await mapAsync(callee.requires, async (req) =>
       assert(await model.spec(checkCaptures(callee, await renameCallExpr(await oldAtCallEntry(req), names, fresh, division)), callTypes, callees))
@@ -469,25 +478,4 @@ const expandCompleteFrame = async (
     trust.push(note)
   }
   return { fn: { ...fn, trustNotes: trust, isPure: trust.length === 0 } }
-}
-
-const ownExpressions = (s: IrStmt): readonly IrExpr[] => {
-  switch (s.kind) {
-    case "varDecl":
-      return s.init ? [s.init] : []
-    case "assign":
-      return [...(s.referenceTarget ? [s.referenceTarget] : []), ...(s.index ? [s.index] : []), s.value]
-    case "return":
-      return s.value ? [s.value] : []
-    case "if":
-      return [s.cond]
-    case "while":
-      return [s.cond, ...s.invariants, ...s.decreases]
-    case "expr":
-    case "assert":
-    case "ghost":
-      return [s.expr]
-    default:
-      return []
-  }
 }

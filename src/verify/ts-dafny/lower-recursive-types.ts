@@ -130,7 +130,7 @@ export const recursiveTypeBoundaries = (functions: readonly IrFunction[], env: T
     const reason =
       empty !== undefined
         ? `Recursive type "${empty}" has no finite Dafny inhabitant. JavaScript can construct it with a cycle.`
-        : recursiveCall(fn.dafnyName)
+        : recursiveCall(fn.dafnyName) && !(fn.recursiveMap && fn.hasReferenceModel && fn.postStateOutputs?.length)
           ? "Recursive execution over these reference-bearing types needs a termination argument that includes cyclic JavaScript values."
           : undefined
     if (reason !== undefined) notes.set(fn.dafnyName, { name: fn.name, kind: "unsupported-stmt", reason, line: fn.line, filePath: fn.filePath })

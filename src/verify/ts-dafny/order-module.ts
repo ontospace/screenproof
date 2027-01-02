@@ -91,7 +91,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     }
     let result: Binding | undefined = fn.integerResult
       ? { type: fn.returnType, form: "integer" }
-      : fn.isRecursive && (fn.returnType.kind === "seq" || (fn.returnType.kind === "prim" && (fn.returnType.name === "bool" || fn.returnType.name === "string")))
+      : fn.isRecursive && (fn.recursiveMap || fn.returnType.kind === "seq" || (fn.returnType.kind === "prim" && (fn.returnType.name === "bool" || fn.returnType.name === "string")))
         ? { type: fn.returnType, form: "other" }
         : undefined
     if (fn.isRecursive && !result && physical(fn.returnType) === "bigint") result = { type: fn.returnType, form: "bigint" }
@@ -345,7 +345,12 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       // Both the cursor conversion and the exact difference are checked.
       if ((signedZero || fp) && e.kind === "binop" && e.op === "-" && e.left.kind === "len") {
         const cursor = await value(e.right)
-        if (cursor.form === "rank") return { kind: "call", name: "SpExactNumber", args: [{ ...e, left: await expression(e.left), right: index(cursor) }] }
+        if (cursor.form === "rank") {
+          const exact: IrExpr = { kind: "call", name: "SpExactNumber", args: [{ ...e, left: await expression(e.left), right: index(cursor) }] }
+          if (fn.recursiveMap && fn.decreases.includes(e))
+            return { kind: "ternary", cond: await expression({ kind: "call", name: "IsSafeInt", args: [e.right] }), thenExpr: exact, elseExpr: { kind: "int", value: 0 } }
+          return exact
+        }
       }
       const v = await value(e)
       // The order embedding is strictly increasing on finite numbers.
@@ -372,7 +377,13 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             }
             const v = await value(init, declared)
             vars.set(s.name, declared ? { ...v, type: declared } : v)
-            return s.kind === "ghost" ? { ...s, expr: v.expr } : { ...s, init: v.expr, ...(declared ? { type: typed(declared, v.form) } : {}) }
+            if (s.kind === "ghost") return { ...s, expr: v.expr }
+            const effects = s.effects?.map((p) => {
+              const form = physical(p.type)
+              vars.set(p.name, { type: p.type, form })
+              return { ...p, type: typed(p.type, form) }
+            })
+            return { ...s, init: v.expr, ...(effects ? { effects } : {}), ...(declared ? { type: typed(declared, v.form) } : {}) }
           }
           case "assign": {
             if (s.index || s.mutatesReference) return cannotEncode()
@@ -413,6 +424,10 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           case "break":
             return s
           case "havoc":
+            if (s.referenceMetadata && s.type) {
+              vars.set(s.target, { type: s.type, form: physical(s.type) })
+              return s
+            }
             return cannotEncode()
         }
       })

@@ -296,10 +296,11 @@ const emitStmt = async (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: bool
     case "varDecl": {
       const ty = s.type !== undefined ? `: ${formatIrType(s.type)}` : ""
       const initExpr = s.init !== undefined && s.type?.kind === "option" ? wrapOpt(s.init, ctx) : s.init
+      const effects = s.effects?.map((p) => `, ${p.name}: ${formatIrType(p.type)}`).join("") ?? ""
       const out =
         initExpr === undefined
           ? [`${indent}var ${s.name}${ty}${s.ready ? " :| true" : ""};`]
-          : [`${indent}var ${s.name}${ty} := ${await emitExpr(initExpr, ctx, s.type?.kind === "prim" && s.type.name === "real")};`]
+          : [`${indent}var ${s.name}${ty}${effects} := ${await emitExpr(initExpr, ctx, s.type?.kind === "prim" && s.type.name === "real")};`]
       const inferred = s.type ?? (s.init !== undefined ? inferIrType(s.init, ctx) : undefined)
       const strings = ctx.stringNames as Set<string>
       const varTypes = ctx.varTypes as Map<string, IrType>
@@ -307,6 +308,7 @@ const emitStmt = async (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: bool
       else strings.delete(s.name)
       if (inferred !== undefined) varTypes.set(s.name, inferred)
       else varTypes.delete(s.name)
+      for (const p of s.effects ?? []) varTypes.set(p.name, p.type)
       return out
     }
     case "assign": {

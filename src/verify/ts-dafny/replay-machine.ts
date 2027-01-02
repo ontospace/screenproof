@@ -7,7 +7,7 @@ import type { ContractDirective, IrExpr, IrFunction, IrModule, IrRecordProperty,
 
 type Flow = { kind: "return"; value: Value } | { kind: "continue" | "break" | "assertion" } | { kind: "invariant"; clause: ContractDirective; iteration: number }
 export interface Refutation {
-  readonly kind: "postcondition" | "assertion" | "invariant" | "precondition" | "cycle" | "progress" | "definedness"
+  readonly kind: "postcondition" | "assertion" | "invariant" | "precondition" | "cycle" | "progress" | "recursive-progress" | "definedness"
   readonly detail?: string
   readonly uncaught?: true
   readonly before?: readonly number[]
@@ -49,6 +49,7 @@ const indexInto = (target: Value, index: Value): Value => {
 /** Execute only the typed IR, independently of the solver's assignments to
  * outputs or ghost variables. Never regard exhausting a budget as a verdict. */
 export const createReplay = (mod: IrModule) => {
+  const recursiveFrames = new Set(mod.functions.filter((f) => f.recursiveMap && f.hasReferenceModel).map((f) => f.dafnyName))
   const functions = new Map([...mod.functions, ...(mod.helperFunctions ?? [])].map((f) => [f.dafnyName, mod.sourceFunctions?.get(f.dafnyName) ?? f]))
   for (const [name, source] of mod.sourceFunctions ?? []) functions.set(name, source)
   const savedState = new WeakMap<IrFunction, boolean>()
@@ -74,12 +75,13 @@ export const createReplay = (mod: IrModule) => {
     const tick = () => {
       if (--steps < 0 || --remaining < 0) noReplay()
     }
-    const call = (fn: IrFunction, args: Value[], depth: number): { value: Value; failure?: Refutation } => {
+    const call = (fn: IrFunction, args: Value[], depth: number, previous?: number): { value: Value; failure?: Refutation } => {
       if (depth > 64 || args.length !== fn.params.length || fn.isExtern) return noReplay()
       tick()
       const bindings: Scope = new Map(fn.params.map((p, i) => [p.name, args[i]]))
       const initial = new Map(bindings)
       let output: Value
+      let distance: number | undefined
       let returned = false
       const before = needsHistory(fn) ? snapshot(initial) : undefined
       const receiver = (value: Value, operation: string): Value => {
@@ -180,7 +182,8 @@ export const createReplay = (mod: IrModule) => {
                 values[1] = equivalentKey(values[0], values[1])
               return replayBuiltin(e.name, values)
             }
-            const result = call(helper, values, depth + 1)
+            const sameDeclaration = helper.dafnyName === fn.dafnyName && helper.filePath === fn.filePath && helper.line === fn.line
+            const result = call(helper, values, depth + 1, sameDeclaration ? distance : undefined)
             if (!result.failure) return result.value
             if (!domainEstablished) return noReplay()
             throw new FailedCall({ ...result.failure, callee: helper.name })
@@ -389,6 +392,13 @@ export const createReplay = (mod: IrModule) => {
       if (depth === 0 && feasibilityOnly) {
         if (fn.exceptional && !truth(evalExpr(fn.exceptional.normal, initial))) return noReplay()
         return { value: undefined }
+      }
+      // Compare the source expressions after the actual argument evaluation
+      // and preconditions. The caller's value was saved at method entry,
+      // before its body could mutate anything through an alias.
+      if (domainEstablished && recursiveFrames.has(fn.dafnyName) && fn.decreases.length === 1) {
+        distance = numeric(evalExpr(fn.decreases[0]!))
+        if (previous !== undefined && !(distance < previous)) throw new FailedCall({ kind: "recursive-progress", callee: fn.name, before: [previous], after: [distance] })
       }
       if (fn.abruptOnly) throw new AbruptCompletion(fn.name)
       const execute = () => (fn.body.length || !fn.bodyExpr ? run(fn.body) : { kind: "return" as const, value: evalExpr(fn.bodyExpr) })

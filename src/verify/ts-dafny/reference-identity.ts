@@ -2,7 +2,8 @@
 import { mapAsync } from "../../lang/ts/async"
 import { finishLoopFrames, loopObservers, loopRecordFrames, type LoopTags } from "./reference-loop-frames"
 import { insertPostconditionChecks } from "./postcondition-map"
-import { childrenOf } from "./ir-children"
+import { checkedMapEffects } from "./recursive-map-frame"
+import { prepareReferenceViews } from "./reference-views"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
 import { preservedSnapshots, referenceDefinedness } from "./reference-definedness"
@@ -14,8 +15,6 @@ import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-inv
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { absentMetadata, allocationId, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrParam, IrStmt, IrType } from "./types"
-
-const usesOutsideOld = (e: IrExpr, name: string): boolean => (e.kind === "var" ? e.name === name : e.kind !== "old" && childrenOf(e).some((child) => usesOutsideOld(child, name)))
 
 const local = (name: string, type: IrType, init: IrExpr, mutable = false): IrStmt => ({ kind: "varDecl", name, type, init, mutable })
 const assign = (target: string, value: IrExpr): IrStmt => ({ kind: "assign", target, value })
@@ -110,41 +109,17 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
     extraParams.push({ name, type: shape.metadata })
     entry = bindScope(entry, param.name, param.type, { shape, value: variable(param.name), metadata: variable(name), origin: "entry" })
   }
-  entryPristine = !tracksMutation || writesOnlyFreshRoots(fn.body, entry, rebindings, ex)
+  entryPristine = !fn.recursiveMap && (!tracksMutation || writesOnlyFreshRoots(fn.body, entry, rebindings, ex))
 
-  const bodyPrelude: IrStmt[] = []
-  const postStateOutputs: IrParam[] = []
-  const postAssignments: IrStmt[] = []
-  const frames = new Map<string, IrExpr>()
-  const immutableEntryShadows = new Set(extraParams.map((param) => param.name))
-  let bodyEntry: Scope = { ...entry, entryOnly: false }
-  let postEntry: Scope = { ...entry, entryOnly: false }
-
-  const copyView = (ref: Snapshot, type: IrType): Snapshot => {
-    const data = fresh()
-    const metadata = fresh()
-    bodyPrelude.push(local(data, type, ref.value, true), local(metadata, ref.shape.metadata, ref.metadata, true))
-    return { ...ref, value: variable(data), metadata: variable(metadata) }
-  }
-  for (const [source, ref] of entry.refs) {
-    if ((!tracksMutation || entryPristine) && !rebindings.has(source)) continue
-    const type = entry.types.get(source)!
-    const rebound = rebindings.has(source)
-    const copy = copyView(ref, type)
-    const { origin: _origin, ...unknownOrigin } = copy
-    bodyEntry = bindScope(bodyEntry, source, type, rebound ? unknownOrigin : copy)
-    if (!tracksMutation || entryPristine || !fn.ensures.some((e) => usesOutsideOld(e, source))) continue
-    // A parameter rebind changes the local slot. The caller still owns the
-    // object supplied at entry, whose later heap updates a contract can see.
-    const observer = rebound ? copyView(ref, type) : copy
-    if (rebound) bodyEntry = bindScope(bodyEntry, fresh(), type, observer)
-    const dataOut = fresh()
-    const metaOut = fresh()
-    postStateOutputs.push({ name: dataOut, type, sourceParameter: source }, { name: metaOut, type: ref.shape.metadata })
-    postAssignments.push(assign(dataOut, observer.value), assign(metaOut, observer.metadata))
-    if (observer.value.kind === "var") frames.set(observer.value.name, { kind: "binop", op: "==", left: variable(dataOut), right: ref.value, snapshotEquality: true })
-    postEntry = bindScope(postEntry, source, type, { ...ref, value: variable(dataOut), metadata: variable(metaOut) })
-  }
+  const { bodyPrelude, postStateOutputs, postAssignments, frames, immutableEntryShadows, bodyEntry, postEntry } = prepareReferenceViews(
+    fn,
+    extraParams,
+    entry,
+    rebindings,
+    tracksMutation,
+    entryPristine,
+    fresh
+  )
 
   const requires = await mapAsync(fn.requires, async (e) => await evaluate(async () => ex.read(e, entry, true)))
   const outputTypes = new Map(postEntry.types)
@@ -208,6 +183,8 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
           const child = ex.meta(s.value, edge.shape, scope, false)
           if (child) next = { kind: "indexUpdate", target: items, index: key, value: child }
         }
+      } else if (s.mutatesReference === "map-effect" && !edge && !shape.orderSlot) {
+        next = value
       } else if (s.mutatesReference === "map-edit" && s.value.kind === "map" && s.value.entries.length === 0) {
         next = value
       } else if (s.mutatesReference === "map-edit" && s.value.kind === "binop" && s.value.op === "-") {
@@ -314,6 +291,13 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
             const shape = ex.shapeOf(type)
             const init = s.init === undefined ? undefined : from(s.init)
             result.push({ ...s, ...(shape ? { type } : {}), ...(init ? { init } : {}), mutable: s.mutable || (tracksMutation && shape !== undefined && !s.frozenReference) })
+            if (shape && s.effects) {
+              const name = fresh()
+              result.push({ kind: "havoc", target: name, type: shape.metadata, referenceMetadata: true })
+              for (const p of s.effects) scope = bindScope(scope, p.name, p.type)
+              scope = bindScope(scope, s.name, type, { shape, value: variable(s.name), metadata: variable(name) })
+              return
+            }
             if (shape && s.ready) {
               // A framed helper result has a readiness test even when the
               // caller only reads its value. Keep a prospective shadow for
@@ -466,7 +450,10 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   }
 
   const loweredBody = await lowerList(fn.body, bodyEntry)
-  if (!usesIdentity) return { fn }
+  const owner = fn.recursiveMap?.owner
+  if (owner && (!valueMaps || observesReferenceIdentity || rebindings.has(owner) || !postStateOutputs.some((p) => p.sourceParameter === owner)))
+    fail("A recursive frame can transfer only a scalar Map without observing reference identity.")
+  if (!usesIdentity && !fn.recursiveMap) return { fn }
   if (readsExternalReference && writesEntryHeap) fail("A module reference may observe an in-place change to an input object.")
   if (unsupported !== undefined) return { fn, reason: unsupported }
   const valueLoopFrames = finishLoopFrames(loopTags, [...bodyPrelude, ...loweredBody], [...entry.refs.values()], dynamicTags, valueMaps && !observesReferenceIdentity)
@@ -475,15 +462,16 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
   const input = trackKeyOrder && !observesReferenceIdentity && entryPristine ? { mapValueReads: ex.mapValueReads, orderReads: ex.orderReads } : true
+  const effects = await checkedMapEffects(fn, postStateOutputs, ctx, fresh)
   return {
     fn: {
       ...original,
       isMethod: true,
       ...(valueLoopFrames ? { valueLoopFrames: true } : {}),
-      params: [...fn.params, ...extraParams],
+      params: fn.recursiveMap ? fn.params : [...fn.params, ...extraParams],
       // Unobserved aliases are arbitrary, retaining every concrete input.
-      requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
-      ...insertPostconditionChecks(fn, loweredEnsures, checks, preservedSnapshots(frames, loweredBody)),
+      requires: fn.recursiveMap ? requires : [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
+      ...insertPostconditionChecks(fn, loweredEnsures, checks, [...effects, ...preservedSnapshots(frames, loweredBody)]),
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],
       hasReferenceModel: true,
