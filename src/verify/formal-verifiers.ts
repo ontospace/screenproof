@@ -31,6 +31,8 @@ export interface FormalAuditOptions {
   readonly onlyFiles?: ReadonlySet<string>
   /** Optional shared AST cache across formal, auto-extract, and deep auditors. */
   readonly astCache?: SharedAstCache
+  readonly allProjectPaths?: readonly string[]
+  readonly capHit?: "max-files" | "max-duration"
   /** Restrict execution to `"per-file"` or `"global"` passes for multi-core sharding (default `"all"`). */
   readonly options?: ReadonlyMap<string, Readonly<Record<string, unknown>>>
   readonly passMode?: "all" | "per-file" | "global"

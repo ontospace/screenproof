@@ -30,6 +30,7 @@ export interface ShardDispatchOptions {
   readonly fuzzSeed?: number
   readonly fuzzTwice?: boolean
   readonly onlyFiles?: ReadonlySet<string>
+  readonly capHit?: "max-files" | "max-duration"
   readonly cacheDir?: string
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
@@ -261,6 +262,7 @@ const buildShardBaseFields = (opts: ShardDispatchOptions) => ({
   ...opt("fuzzSeed", opts.fuzzSeed),
   ...opt("fuzzTwice", opts.fuzzTwice),
   ...opt("onlyFiles", opts.onlyFiles !== undefined ? [...opts.onlyFiles] : undefined),
+  ...opt("capHit", opts.capHit),
   ...opt("cacheDir", opts.cacheDir),
   ...opt("timeoutMs", opts.timeoutMs),
 })

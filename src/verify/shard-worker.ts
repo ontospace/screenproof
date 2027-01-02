@@ -253,7 +253,7 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
             ...opt("onlyFiles", onlyFiles),
             ...opt("allProjectPaths", input.allProjectPaths),
             ...opt("capHit", input.capHit),
-          } as Parameters<typeof runFormalVerifiers>[0]),
+          }),
       deepEnabledRuleIds.size === 0
         ? Promise.resolve(EMPTY_AUDIT)
         : runDeepAudit({

@@ -46,7 +46,10 @@ const collectEmittedDeepCodes = async (): Promise<Map<string, string>> => {
         raw !== "commit-order-never" &&
         raw !== "react-tree/identity-leak-2safety" &&
         raw !== "react-tree/optimistic-commutativity" &&
-        !(rel === "react-tree/dispatch-ownership.ts" && (raw === "react-state" || raw === "react-router" || raw === "react-router-dom"))
+        !(
+          (rel === "react-tree/dispatch-ownership.ts" && (raw === "react-state" || raw === "react-router" || raw === "react-router-dom")) ||
+          (rel === "react-tree/updater-proof.ts" && raw === "react-state")
+        )
       )
         emitted.set(prefix + raw, rel)
     }

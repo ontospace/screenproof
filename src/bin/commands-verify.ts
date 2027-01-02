@@ -124,6 +124,8 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
     ...(cli.checkMutations ? { checkMutations: true } : {}),
     signal,
     astCache: sharedAstCache,
+    allProjectPaths: scan.files,
+    ...(scan.capHit && scan.capHit !== "cancelled" ? { capHit: scan.capHit } : {}),
     ...(onlyFiles ? { onlyFiles } : {}),
   }
   const extractTask = async () =>
@@ -184,6 +186,7 @@ const runAnalysisPhases = async (input: PhaseRunInput) => {
       fuzzSeed: seed,
       fuzzTwice: cli.twice,
       ...(onlyFiles ? { onlyFiles } : {}),
+      ...(scan.capHit && scan.capHit !== "cancelled" ? { capHit: scan.capHit } : {}),
       ...(vcCacheDir !== undefined ? { cacheDir: vcCacheDir } : {}),
       ...(solverTimeoutMs !== undefined ? { timeoutMs: solverTimeoutMs } : {}),
       signal,
