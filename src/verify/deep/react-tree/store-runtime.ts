@@ -10,10 +10,11 @@ import { lowerMembershipCycle, callbackKind, publications, type Inventory } from
 import { ProjectionValues } from "./projection-values"
 import { reachableHeap } from "./reducer-model"
 import { invoke } from "../../react/calls"
-import { chain, describeValue, done, fork, UNDEFINED, type Frame, type Outcome, type RunState, type Value } from "../../react/model"
+import { chain, describeValue, done, fork, line, UNDEFINED, type Frame, type Outcome, type Resource, type RunState, type Value } from "../../react/model"
 import { calc, hasOpaque, knownSame, valueKey } from "../../react/values"
 import type { ReactTreeCheckResult, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
 import { ASYNC_BOUND, exploreAsync } from "./async-paths"
+import { nativeEvent, nativeListener } from "./native-events"
 
 const SNAPSHOT = "react-sync-store-unstable-snapshot"
 const SUBSCRIBE = "react-sync-store-subscribe-leak"
@@ -214,26 +215,34 @@ const checkMutation = async (
   from: Value,
   reader: Value,
   addresses: AddressSet,
-  subject: StoreHook["node"]
+  source: StoreHook["node"],
+  native?: Resource
 ): Promise<void> => {
   const { evidence, fiber, opts } = ctx
   const ts = fiber.rt.program.ts
-  const label = ts.isFunctionDeclaration(subject)
-    ? subject.name?.text
-    : (ts.isArrowFunction(subject) || ts.isFunctionExpression(subject)) && ts.isVariableDeclaration(subject.parent) && ts.isIdentifier(subject.parent.name)
-      ? subject.parent.name.text
+  const label = ts.isFunctionDeclaration(source)
+    ? source.name?.text
+    : (ts.isArrowFunction(source) || ts.isFunctionExpression(source)) && ts.isVariableDeclaration(source.parent) && ts.isIdentifier(source.parent.name)
+      ? source.parent.name.text
       : undefined
-  const writer = label === undefined ? fiber.rt : { ...fiber.rt, component: { ...fiber.rt.component, name: label } }
+  const subject = native ? ctx.hook.node : source
+  const writer = native || label === undefined ? fiber.rt : { ...fiber.rt, component: { ...fiber.rt.component, name: label } }
   const events = after.state.events?.slice(before.events?.length ?? 0) ?? []
   const trace = publications(events, observeHeapWrites(before, from, after.state, addresses), listener)
   const last = trace.last
-  if (!last) return
   const gaps = gapsSince(before, after.state)
+  if (!last) {
+    if (native && (gaps.length > 0 || after.kind === "await"))
+      evidence.incomplete(NOTIFY, subject, writer.component.name, gaps[0] ?? "The native event writer did not complete synchronously.")
+    return
+  }
   if (gaps.length > 0 || after.kind === "await") {
     evidence.incomplete(NOTIFY, subject, writer.component.name, gaps[0] ?? "The writer awaits work beyond the synchronous store model.")
     return
   }
-  const detail = "A writer either delivers the final publication to the mounted listener or preserves its last observed snapshot."
+  const detail =
+    "A writer either delivers the final publication to the mounted listener or preserves its last observed snapshot." +
+    (native ? " One native event reaches the listener installed at " + sourcePath(native.node) + ":" + line(native.node) + "." : "")
   const description =
     (start: Value, next: Value, field = "") =>
     (inputs: string, model: ReadonlyMap<string, Value> = new Map()) => ({
@@ -243,8 +252,10 @@ const checkMutation = async (
         inputs
       ),
     })
+  const projection = (proposition: string) =>
+    native ? { proposition, invariant: "One modeled native dispatch preserves the mounted external-store snapshot or notifies its consumer." } : proposition
   if (trace.delivered) {
-    await evidence.project(writer, opts, NOTIFY, subject, after.state, "react/ExternalStore", trace.clean, detail, description(last.before, last.value))
+    await evidence.project(writer, opts, NOTIFY, subject, after.state, "react/ExternalStore", projection(trace.clean), detail, description(last.before, last.value))
     return
   }
   const observed = fork(after.state)
@@ -260,7 +271,8 @@ const checkMutation = async (
     for (const { path, prior, next } of comparisons) {
       if (knownSame(prior, next) === undefined)
         await evidence.obligation(writer, opts, NOTIFY, subject, outcome.state, calc("!", calc("same", prior, next)), detail, description(prior, next, path))
-      else await evidence.project(writer, opts, NOTIFY, subject, outcome.state, "react/ExternalStore", trace.current(prior, next), detail, description(prior, next, path))
+      else
+        await evidence.project(writer, opts, NOTIFY, subject, outcome.state, "react/ExternalStore", projection(trace.current(prior, next)), detail, description(prior, next, path))
     }
     if ((partial || !comparisons.length) && !evidence.refuted(NOTIFY, subject, writer.component.name))
       evidence.incomplete(
@@ -281,6 +293,17 @@ const checkWriters = async (ctx: StoreContext, path: TreePath, initial: RunState
     }
     const addresses = selectorAddresses(initial, snapshot.state)
     const state = snapshot.state
+    for (const resource of state.resources.values()) {
+      if (!nativeListener(resource)) continue
+      const handler = resource.args[1]
+      if (handler?.kind !== "function") continue
+      const first = fork(state)
+      const events = nativeEvent(first, resource)
+      if (!events) continue
+      for (const event of events)
+        for (const result of await invokeMutation(ctx, first, handler, [event], resource.node, fiber.rt.global))
+          await checkMutation(ctx, first, result, listener, snapshot.value, reader, addresses, handler.node, resource)
+    }
     const components = new Set(path.fibers.map((f) => f.rt.component.fn))
     const exports = (await exportedFunctions(fiber.rt, fork(state))).filter((fn) => !components.has(fn.node))
     const eventHandlers = path.hosts.flatMap((host) => (host.hidden ? [] : eventKeys(host.eventPath).map((key) => ({ host, key }))))

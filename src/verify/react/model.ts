@@ -78,7 +78,21 @@ export type Value =
       readonly kind: "heap"
       readonly id: string
       readonly type: "object" | "array" | "ref" | "context" | "controller"
-      readonly intrinsic?: "HostElement" | "Response" | "Error" | "Set" | "Map" | "WeakMap" | "WeakSet" | "Date" | "RegExp" | "Binary" | "CompilerCache" | "SyntheticEvent"
+      readonly intrinsic?:
+        | "HostElement"
+        | "Response"
+        | "Error"
+        | "Set"
+        | "Map"
+        | "WeakMap"
+        | "WeakSet"
+        | "Date"
+        | "RegExp"
+        | "Binary"
+        | "CompilerCache"
+        | "SyntheticEvent"
+        | "NativeDragEvent"
+        | "NativeDataTransfer"
     }
   | { readonly kind: "api"; readonly name: string; readonly receiver?: Value; readonly owner?: string }
   | { readonly kind: "setter"; readonly slot: string }

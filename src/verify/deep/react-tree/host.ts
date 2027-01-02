@@ -5,6 +5,7 @@ import { calc, concrete, valueKey } from "../../react/values"
 import { requestMember, requestCall } from "../../react/request-host"
 import { constructMap, mapEntries, mapOperation, sameValueZero } from "./map-host"
 import { collectionHostCall } from "./collection-host"
+import { nativeEventCall, nativeEventMember } from "./native-events"
 import { zustandCall, zustandMember } from "./zustand-model"
 
 const SET_MEMBERS = "@@screenproof/SetData"
@@ -51,6 +52,8 @@ export const deepReactHost: RuntimeAdapter = {
     return undefined
   },
   member(_rt, state, target, key, node) {
+    const event = nativeEventMember(state, node, target, key)
+    if (event !== undefined) return event
     const request = requestMember(_rt, state, target, key, node)
     if (request) return request
     const storeMember = zustandMember(target, key)
@@ -149,6 +152,8 @@ export const deepReactHost: RuntimeAdapter = {
       return done<Value>(state, { ...atom(fresh(state, "external promise"), target.label, "input", "object"), intrinsic: "external-promise", producer: node })
     if (target.kind !== "api") return undefined
     if (target.name === "global:Symbol") return done(state, api("symbol:local:" + fresh(state, "symbol")))
+    const event = nativeEventCall(state, node, target, args)
+    if (event !== undefined) return event
     const request = await requestCall(rt, state, frame, node, target, args)
     if (request) return request
     const store = await zustandCall(rt, state, frame, node, target, args)

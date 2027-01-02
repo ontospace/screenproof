@@ -103,3 +103,68 @@ test("attachment order covers both host refs and imperative factories", async ()
   expect(ok.findings.filter((f) => f.code === code)).toEqual([])
   expect(ok.proved.filter((f) => f.ruleId === "deep/react/" + code && f.level === "smt-proved")).toHaveLength(2)
 }, 20000)
+
+test("native drag dispatch follows the captured snapshot cell and exact consumer identity", async () => {
+  const ruleId = "deep/react/" + silent
+  const run = (notify: string, property = "types", name = "dragged") =>
+    verifySyncStore(
+      [
+        {
+          path: "Drag.tsx",
+          code: `
+import { useSyncExternalStore as watch } from "react"
+let ${name} = false
+const listeners = new Set<() => void>()
+const onDrag = (event: DragEvent) => {
+  if (!Array.from(event.dataTransfer?.${property} ?? []).includes("Files")) return
+  ${name} = true
+  window.removeEventListener("dragenter", onDrag)
+  ${notify}
+}
+function subscribe(listener: () => void) {
+  if (!${name} && !listeners.size) window.addEventListener("dragenter", onDrag)
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+    if (!listeners.size) window.removeEventListener("dragenter", onDrag)
+  }
+}
+const read = () => ${name}
+export function Screen() {
+  const ${name} = watch(subscribe, read)
+  return <span>{String(${name})}</span>
+}
+`,
+        },
+      ],
+      { enabledRuleIds: new Set([ruleId]) }
+    )
+
+  const deliver = "const current = listeners; current.forEach((notify) => notify())"
+  const good = await run(deliver, "types", "arrived")
+  expect(good.proved).toContainEqual(
+    expect.objectContaining({ ruleId, level: "smt-proved", subject: "Screen (Drag.tsx:21)", property: expect.stringContaining("One modeled native dispatch") })
+  )
+  expect(good.findings.filter((f) => f.code === silent)).toHaveLength(0)
+  expect(good.receipts).toContainEqual(expect.objectContaining({ ruleId, engine: "bayleaf", projection: "holds" }))
+
+  const bad = await run("new Set<() => void>().forEach((notify) => notify())")
+  expect(bad.proved.filter((p) => p.ruleId === ruleId)).toHaveLength(0)
+  expect(bad.findings).toContainEqual(
+    expect.objectContaining({
+      code: silent,
+      component: "Screen",
+      line: 21,
+      level: "smt-proved",
+      severity: "error",
+      counterexample: expect.stringContaining("dragenter dataTransfer.types contains Files=true"),
+    })
+  )
+  expect(bad.receipts).toContainEqual(expect.objectContaining({ ruleId, engine: "bayleaf", projection: "violated" }))
+
+  const unresolved = await run(deliver, "files")
+  expect(unresolved.proved.filter((p) => p.ruleId === ruleId)).toHaveLength(0)
+  expect(unresolved.findings).toContainEqual(
+    expect.objectContaining({ code: silent, severity: "inconclusive", message: expect.stringContaining("native drag event property files has no model") })
+  )
+}, 30000)

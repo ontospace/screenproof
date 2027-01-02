@@ -50,6 +50,14 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
       findings.push({ code, location, message: "The project source was unavailable during React lowering.", severity: "inconclusive", level: "unverified" })
   const options = { ...input, program, skipSmt: portable || input.skipSmt === true }
   const inScope = (path: string) => !input.onlyFiles || input.onlyFiles.has(path)
+  if (!options.skipSmt && !input.skipProve && enabledRuleIds.has("react/strict-mode-idempotency")) {
+    const { checkSubscriptionProjections } = await import("../verify/react/subscription-check")
+    const projected = await checkSubscriptionProjections(program, files, input)
+    findings.push(...projected.findings)
+    proved.push(...projected.proved)
+    for (const id of projected.coveredRuleIds) coveredRuleIds.add(id)
+    for (const item of projected.trustBoundary) trust.set(item.surface, item)
+  }
   const consume = (report: ReactVerificationReport | ReactTreeReport, path: string, tree: boolean) => {
     const failed = new Set<string>()
     for (const f of report.findings) {
