@@ -1,3 +1,4 @@
+import { bindingLifetimes } from "./binding-lifetime"
 import { unwrapExpr, type TsExpression, type TsNode } from "../../verify/ast-utils"
 import { walkReactiveAst } from "../../verify/symbolic-reactive-bindings"
 import type { ReactiveProgram } from "../../verify/symbolic-reactive-program"
@@ -30,34 +31,15 @@ const resolveSource = (program: ReactiveProgram, expression: TsExpression, seen 
   return undefined
 }
 
-const insideReevaluation = (program: ReactiveProgram, node: TsNode): boolean => {
-  const { ts, callback } = program.bindings
-  const tracked = new Set(
-    program.callbacks.flatMap((site) => {
-      const expr = site.node.arguments[0]
-      const fn = callback(expr)
-      if (fn !== undefined) return [fn]
-      if (site.kind === "derived" && expr !== undefined && ts.isObjectLiteralExpression(expr)) {
-        const getter = expr.properties.find((p) => p.name?.getText() === "get")
-        if (getter !== undefined && ts.isMethodDeclaration(getter)) return [getter]
-        if (getter !== undefined && ts.isPropertyAssignment(getter)) return [callback(getter.initializer)].flatMap((f) => (f !== undefined ? [f] : []))
-      }
-      return []
-    })
-  )
-  for (let n = node.parent; n !== undefined; n = n.parent) {
-    if (ts.isFunctionLike(n)) return tracked.has(n as import("typescript").FunctionLikeDeclaration)
-  }
-  return false
-}
-
 export const extractVueDestructure = (program: ReactiveProgram, file: string, offset: number): readonly VueObligation[] => {
   const { ts, sf } = program.bindings
   const out: VueObligation[] = []
+  let lifetimes: ReturnType<typeof bindingLifetimes> | undefined
   walkReactiveAst(ts, sf, (n) => {
     if (!ts.isVariableDeclaration(n) || !ts.isObjectBindingPattern(n.name) || n.initializer === undefined) return
     const binding = resolveSource(program, n.initializer)
-    if (binding === undefined || (!binding.usesRefHelper && insideReevaluation(program, n))) return
+    if (binding === undefined) return
+    lifetimes ??= bindingLifetimes(program)
     for (const element of n.name.elements) {
       if (
         !ts.isIdentifier(element.name) ||
@@ -67,14 +49,15 @@ export const extractVueDestructure = (program: ReactiveProgram, file: string, of
       )
         continue
       const read = element.propertyName?.getText(sf) ?? element.name.text
+      const lifetime = lifetimes(element)
       out.push({
         ruleId: "vue/reactive-destructure-loss",
         file,
         line: sf.getLineAndCharacterOfPosition(element.getStart()).line + offset + 1,
         subject: element.name.text,
-        safe: binding.usesRefHelper,
+        safe: binding.usesRefHelper || lifetime !== "retained",
         message: binding.usesRefHelper ? `The bound ref observes later replacements of "${read}".` : `Destructuring "${read}" captures its value at initialization.`,
-        symbolic: { kind: "destructure", steps: [binding] },
+        symbolic: { kind: "destructure", lifetime, steps: [binding] },
       })
     }
   })

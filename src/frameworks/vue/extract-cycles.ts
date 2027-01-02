@@ -1,6 +1,7 @@
 // Cycle-detection and computed-purity helpers for Vue 3 reactivity extraction.
 import { unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import { type AsyncBoundaryBranchSpec, type AsyncBoundaryOp, type AsyncRaceStep, type PurityBranchSpec, type PurityOp, type ReactiveEdge } from "../../verify/symbolic-reactive"
+import type { BindingLifetime } from "./binding-lifetime"
 import type { VueObligation } from "./extract"
 
 export interface VueDestructureStep {
@@ -9,7 +10,7 @@ export interface VueDestructureStep {
 }
 
 export type VueSymbolicMeta =
-  | { readonly kind: "destructure"; readonly steps: readonly VueDestructureStep[] }
+  | { readonly kind: "destructure"; readonly lifetime?: BindingLifetime; readonly steps: readonly VueDestructureStep[] }
   | { readonly kind: "cycle"; readonly nodes: readonly string[]; readonly edges: readonly ReactiveEdge[]; readonly guards: readonly string[] }
   | {
       readonly kind: "async-race"
