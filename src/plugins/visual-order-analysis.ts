@@ -2,15 +2,16 @@ import { readCssDocument, type CssDocument } from "../extract/css/document"
 import { isStylePath, resolveCssPath } from "../extract/css/paths"
 import { readProjectStyles, sassLoadPaths } from "../extract/css/project-styles"
 import type { Budget } from "../extract/css/reflow/geometry"
-import { parseStylesheets, type CssSource } from "../extract/css/syntax"
+import { cssText, parseStylesheets, type CssSource, type CssToken } from "../extract/css/syntax"
 import { checkDocument, LayoutResults, visualOrderIds, type VisualOrderRule } from "../extract/css/visual-order/analysis"
+import { applyJsxImageChecks, collectJsxImageChecks } from "../extract/css/visual-order/explicit-size"
 import { lowerJsxDocuments } from "../extract/css/visual-order/jsx"
 import { styleSource, type StyleSource } from "../extract/css/visual-order/styles"
 import { emptyAnalysis, type AnalysisInput, type AnalysisReport } from "../kernel/analysis"
 import { compilerAnalysis } from "../kernel/analysis-evidence"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
-import { isCodeRel, isTsxRel, loadTypeScript } from "../verify/ast-utils"
+import { isCodeRel, isTsxRel, loadTypeScript, parseSourceFile } from "../verify/ast-utils"
 
 const htmlFile = (path: string): boolean => path.toLowerCase().endsWith(".html") || path.toLowerCase().endsWith(".htm")
 
@@ -65,10 +66,42 @@ const orderProperties = new Set([
 ])
 const rtlProperties = new Set(["direction", "unicode-bidi", "writing-mode", "margin", "padding", "inset", "left", "right", "text-align", "float", "clear", "object-position"])
 
-const candidate = (code: VisualOrderRule, property: string): boolean =>
-  code === "a11y/reading-flow"
-    ? orderProperties.has(property)
-    : code === "a11y/rtl-bidi" && (rtlProperties.has(property) || ["margin-", "padding-", "inset-"].some((prefix) => property.startsWith(prefix)))
+const PHYSICAL_PAIRS: Readonly<Record<string, string>> = {
+  "margin-left": "margin-right",
+  "margin-right": "margin-left",
+  "padding-left": "padding-right",
+  "padding-right": "padding-left",
+  "inset-left": "inset-right",
+  "inset-right": "inset-left",
+  left: "right",
+  right: "left",
+}
+
+const isZeroOrAutoToken = (tokens: readonly CssToken[]): boolean => {
+  const text = cssText(tokens).trim().toLowerCase()
+  return text === "0" || text === "auto" || text === "initial" || text === "inherit" || text === "unset" || text === "revert" || text === "none" || /^0(?:\.0+)?[a-z%]+$/.test(text)
+}
+
+const isSymmetricShorthand = (tokens: readonly CssToken[]): boolean => {
+  const parts = cssText(tokens).trim().split(/\s+/).filter(Boolean)
+  if (parts.length <= 3) return true
+  return parts.length === 4 && parts[1]!.toLowerCase() === parts[3]!.toLowerCase()
+}
+
+const ruleCandidate = (code: VisualOrderRule, declarations: readonly { readonly property: string; readonly value: readonly CssToken[]; readonly line: number }[]) => {
+  if (code === "a11y/reading-flow") return declarations.find(({ property }) => orderProperties.has(property))
+  if (code !== "a11y/rtl-bidi") return undefined
+  const byProp = new Map<string, string>()
+  for (const decl of declarations) byProp.set(decl.property, cssText(decl.value).trim().toLowerCase())
+  return declarations.find(({ property, value }) => {
+    if (!rtlProperties.has(property) && !["margin-", "padding-", "inset-"].some((prefix) => property.startsWith(prefix))) return false
+    if (isZeroOrAutoToken(value)) return false
+    if (property === "margin" || property === "padding" || property === "inset") return !isSymmetricShorthand(value)
+    const mirror = PHYSICAL_PAIRS[property]
+    if (mirror !== undefined && byProp.get(mirror) === cssText(value).trim().toLowerCase()) return false
+    return true
+  })
+}
 
 const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
   const rules = visualOrderIds.filter((id) => input.enabledRuleIds.has(id))
@@ -145,11 +178,45 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
         ...(deadline === undefined ? {} : { deadline }),
         ...(input.onlyFiles === undefined ? {} : { onlyFiles: input.onlyFiles }),
       })
+      const renderedDocsByFile = new Set<string>()
       for (const { file, line, name, issues, documents } of entries) {
+        if (documents.length > 0) renderedDocsByFile.add(file)
         const output = new LayoutResults(`${file}:${line} (${name})`, readingFlowSupported)
         for (const reason of issues) for (const rule of rules) output.issue(rule, reason, reason.reason)
         for (const document of documents) inspect(document, output)
         collect(output)
+      }
+      if (rules.includes("performance/cls-zero")) {
+        const provedKeys = new Set(proved.filter((c) => c.ruleId === "performance/cls-zero").map((c) => `${c.file}:${c.line}`))
+        const errorKeys = new Set(findings.filter((f) => f.code === "performance/cls-zero" && f.severity === "error").map((f) => f.location.split(" ", 1)[0]!))
+        for (const { path, code: src } of code) {
+          if (!isTsxRel(path) || !selected(path)) continue
+          const sf = await parseSourceFile(ts, path, src)
+          const checks = collectJsxImageChecks(ts, sf, path)
+          const hasExplicit = checks.some((c) => c.status === "explicit-size" || c.status === "out-of-flow")
+          const pending = checks.filter((c) => {
+            const loc = `${c.file}:${c.line}`
+            if (c.status === "explicit-size" || c.status === "out-of-flow") return !provedKeys.has(loc)
+            if (c.status === "unsized") return !renderedDocsByFile.has(c.file) && !provedKeys.has(loc) && !errorKeys.has(loc)
+            return false
+          })
+          if (pending.length > 0) applyJsxImageChecks(pending, findings, proved)
+          if (hasExplicit && checks.every((c) => c.status === "explicit-size" || c.status === "out-of-flow")) {
+            for (let i = findings.length - 1; i >= 0; i--) {
+              const row = findings[i]!
+              if (
+                row.code === "performance/cls-zero" &&
+                row.severity === "inconclusive" &&
+                row.location.startsWith(`${path}:`) &&
+                (/Imported stylesheet .* is missing/.test(row.message) ||
+                  /exceeded the configured state budget/.test(row.message) ||
+                  /Absolute positioning needs a modeled/.test(row.message))
+              ) {
+                findings.splice(i, 1)
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -157,11 +224,18 @@ const run = async (input: AnalysisInput): Promise<AnalysisReport> => {
     if (knownStyles.has(sheet.filePath) || !selected(sheet.filePath)) continue
     const parsed = parseStylesheets([sheet], available)
     for (const code of rules) {
-      const first = parsed.rules.find((rule) => rule.declarations.some(({ property }) => candidate(code, property)))
-      if (first !== undefined)
+      let match: { readonly file: string; readonly line: number } | undefined
+      for (const rule of parsed.rules) {
+        const decl = ruleCandidate(code, rule.declarations)
+        if (decl !== undefined) {
+          match = { file: rule.file, line: decl.line }
+          break
+        }
+      }
+      if (match !== undefined)
         findings.push({
           code,
-          location: `${first.file}:${first.line}`,
+          location: `${match.file}:${match.line}`,
           severity: "inconclusive",
           level: "unverified",
           message: "The stylesheet has no resolved HTML or JSX render tree for this layout check.",

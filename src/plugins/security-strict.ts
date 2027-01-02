@@ -108,7 +108,7 @@ const cssExfilRule = defineRule({
   appliesTo: appliesToCss,
   run: async (ctx, options) => {
     const out: RuleDiagnostic[] = []
-    const policy: CssExfilPolicy = { hasUntrustedCss: true }
+    const policy: CssExfilPolicy = { hasUntrustedCss: true, allowSafeDataImages: true, allowRelativeUrls: true, allowLocalImports: true }
     const loadPaths = sassLoadPaths(new Map([[ctx.ruleId, { ...options }]]), [ctx.ruleId])
     const styles = await readProjectStyles(ctx.project, ctx.project.files, {
       components: true,
@@ -127,8 +127,9 @@ const cssExfilRule = defineRule({
       const path = filePath.split("?")[0]!
       const report = verifyCssExfilSurface(source, policy)
       for (const f of report.findings) {
-        if (f.severity === "inconclusive") unread(path, f.message)
-        else out.push(makeDiag({ ctx, location: path, message: f.message, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" }))
+        const location = f.line !== undefined ? `${path}:${f.line}` : path
+        if (f.severity === "inconclusive") unread(location, f.message)
+        else out.push(makeDiag({ ctx, location, message: f.message, proofLevel: "static-ir-proved", severity: f.severity === "error" ? "error" : "warn" }))
       }
     }
     return out

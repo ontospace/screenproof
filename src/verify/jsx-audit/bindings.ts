@@ -114,7 +114,7 @@ const ambient = (name: string): Value | undefined => {
   if (name === "undefined") return UNDEFINED
   if (name === "NaN" || name === "Infinity") return scalar(literal(name === "NaN" ? NaN : Infinity))
   if (name === "React") return builtin("react")
-  if (["String", "Boolean", "Number", "Object", "Array", "JSON", "Math"].includes(name)) return builtin(name)
+  if (["String", "Boolean", "Number", "Object", "Array", "JSON", "Math", "URL", "Set", "Map"].includes(name)) return builtin(name)
   return undefined
 }
 

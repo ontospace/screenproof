@@ -89,9 +89,12 @@ describe("FP-3 regressions", () => {
     )
     expect(res.findings).toEqual([])
 
-    const unsafe = await verifyProtoClobber([{ path: "src/bad.ts", code: `export const set = (obj: Record<string, unknown>, userKey: string) => { obj[userKey] = 1 }` }], {
-      skipSmt: true,
-    })
+    const unsafe = await verifyProtoClobber(
+      [{ path: "src/bad.ts", code: `export const set = (obj: Record<string, unknown>, userKey: string) => { obj[userKey] = { polluted: true } }` }],
+      {
+        skipSmt: true,
+      }
+    )
     expect(unsafe.findings.some((f) => f.code === "unguarded-proto-write")).toBe(true)
   })
 

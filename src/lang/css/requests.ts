@@ -30,9 +30,18 @@ export interface CssFontSource extends CssRange {
   readonly limited: boolean
 }
 
+export interface CssImport extends CssRange {
+  /** Parsed target URL or bare package specifier, when statically present. */
+  readonly target?: string
+  /** True when written with `url(...)` notation rather than a bare string. */
+  readonly isUrl: boolean
+  /** True when the prelude contains a substitution function or escape in its target. */
+  readonly dynamic: boolean
+}
+
 export interface CssRequests {
   readonly attributes: readonly CssAttribute[]
-  readonly imports: readonly CssRange[]
+  readonly imports: readonly CssImport[]
   readonly fonts: readonly CssFontSource[]
   readonly requests: readonly CssRequest[]
   /** Text that the parser cannot read and that can hold a selector or a request. */
@@ -87,7 +96,7 @@ const readRequest = (source: string, node: CssNode): CssRequest | undefined => {
 /** Find each request of a stylesheet. An unclosed block or URL at the end of the text is complete, as in a browser. */
 export const readCssRequests = (source: string): CssRequests => {
   const attributes: CssAttribute[] = []
-  const imports: CssRange[] = []
+  const imports: CssImport[] = []
   const fonts: CssFontSource[] = []
   const requests: CssRequest[] = []
   const unread: CssRange[] = []
@@ -110,7 +119,28 @@ export const readCssRequests = (source: string): CssRequests => {
         if (node.type === "Atrule" && node !== root) {
           const name = ident.decode(node.name).toLowerCase()
           if (name === "import") {
-            imports.push(range(node))
+            let target: string | undefined
+            let isUrl = false
+            let dynamic = false
+            if (node.prelude !== null) {
+              walk(node.prelude, {
+                enter(child: CssNode) {
+                  if (target === undefined && child.type === "String") {
+                    target = child.value
+                  } else if (target === undefined && child.type === "Url") {
+                    target = child.value
+                    isUrl = true
+                  } else {
+                    const fn = functionName(child)
+                    if (fn !== undefined && substitutions.has(fn)) dynamic = true
+                  }
+                  return undefined
+                },
+              })
+            }
+            const base = range(node)
+            const escaped = source.slice(base.start, base.end).includes("\\")
+            imports.push({ ...base, ...(target !== undefined ? { target } : {}), isUrl, dynamic: dynamic || escaped })
             return this.skip
           }
           // A namespace is a name, and @-moz-document compares the address of the page.

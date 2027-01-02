@@ -231,6 +231,15 @@ export const invokeBuiltin = async (ex: Execution, state: State, target: Extract
   const { name, receiver } = target
   const first = args[0] ?? UNDEFINED
   if (name.startsWith("react.") || name.startsWith("react-dom.") || name.startsWith("jsx-runtime.")) return await runReact(ex, state, name, args, at)
+  if (name === "set.has") {
+    const items = target.receiver && readArray(state, target.receiver)
+    if (!items) return done(state, opaque("Set contents are unresolved."))
+    const key = constant(first)
+    if (key === undefined) return done(state, opaque("Set lookup key is dynamic."))
+    const constants = items.map(constant)
+    if (constants.every((item) => item !== undefined)) return done(state, scalar(literal(constants.includes(key))))
+    return done(state, opaque("Set contains unresolved values."))
+  }
   if (name.startsWith("array.")) return await runArray(ex, state, name.slice(6), receiver, args, at)
   if (name.startsWith("string.")) return runStringMethod(state, name.slice(7), receiver, args)
   const object = await runObject(ex, state, name, args, at)

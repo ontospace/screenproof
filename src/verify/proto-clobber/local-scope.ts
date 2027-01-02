@@ -1,5 +1,6 @@
 // Local container tracking and scoped state-restore helpers for P23 prototype pollution analysis.
 
+import { isTypeOnlyImport } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { DANGEROUS_KEY_SET, isNumericTypeNode, isSafeArrayOrMapType } from "./guards"
 import { groupsExcluding } from "./regex-smt"
@@ -374,6 +375,33 @@ export const isNodeInSensitiveSink = (ts: typeof import("../../lang/ts"), node: 
   return Boolean(ts.isJsxExpression(p) && p.parent && ts.isJsxAttribute(p.parent) && ts.isIdentifier(p.parent.name) && sinks.has(p.parent.name.text))
 }
 
+export const shadowImportGlobals = (
+  ts: typeof import("../../lang/ts"),
+  node: import("../../lang/ts").ImportDeclaration,
+  shadowed: Set<string>,
+  isDomGlobal: (name: string) => boolean
+): void => {
+  const ic = node.importClause
+  if (!ic || isTypeOnlyImport(ic)) return
+  if (ic.name && isDomGlobal(ic.name.text)) shadowed.add(ic.name.text)
+  const nb = ic.namedBindings
+  if (nb && ts.isNamespaceImport(nb) && isDomGlobal(nb.name.text)) shadowed.add(nb.name.text)
+  if (nb && ts.isNamedImports(nb)) for (const el of nb.elements) if (!el.isTypeOnly && isDomGlobal(el.name.text)) shadowed.add(el.name.text)
+}
+
+export const shadowBindingGlobals = (
+  ts: typeof import("../../lang/ts"),
+  name: import("../../lang/ts").BindingName,
+  shadowed: Set<string>,
+  isDomGlobal: (name: string) => boolean
+): void => {
+  if (ts.isIdentifier(name)) {
+    if (isDomGlobal(name.text)) shadowed.add(name.text)
+    return
+  }
+  for (const el of name.elements) if (ts.isBindingElement(el)) shadowBindingGlobals(ts, el.name, shadowed, isDomGlobal)
+}
+
 /** Propagate numeric, safe-container, and inline-object prop types for identifier or destructured object parameters. */
 export const applyParamTypes = (
   ts: typeof import("../../lang/ts"),
@@ -390,7 +418,7 @@ export const applyParamTypes = (
   isDomGlobal: (name: string) => boolean
 ): void => {
   if (!ts.isIdentifier(p.name)) {
-    applyDestructuredParamTypes(ts, sf, p, fnEnv, safeContainerTypes, registerInline, isNumericArr, isSafeKeyT, isSymT)
+    applyDestructuredParamTypes(ts, sf, p, fnEnv, safeContainerTypes, registerInline, isNumericArr, isSafeKeyT, isSymT, isDomGlobal)
     return
   }
   const pname = p.name.text
@@ -429,8 +457,19 @@ export const applyDestructuredParamTypes = (
   registerInline: (t: import("../../lang/ts").TypeNode | undefined) => string | undefined,
   isNumericArr: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
   isSafeKeyT: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
-  isSymT: (t: import("../../lang/ts").TypeNode | undefined) => boolean
+  isSymT: (t: import("../../lang/ts").TypeNode | undefined) => boolean,
+  isDomGlobal: (name: string) => boolean = () => false
 ): void => {
+  const shadowBinding = (name: import("../../lang/ts").BindingName): void => {
+    if (ts.isIdentifier(name)) {
+      if (isDomGlobal(name.text)) fnEnv.shadowedGlobals.add(name.text)
+    } else {
+      for (const el of name.elements) {
+        if (ts.isBindingElement(el)) shadowBinding(el.name)
+      }
+    }
+  }
+  shadowBinding(p.name)
   if (!ts.isObjectBindingPattern(p.name) || p.type === undefined || !ts.isTypeLiteralNode(p.type)) return
   const propTypes = new Map<string, import("../../lang/ts").TypeNode>()
   for (const m of p.type.members) {

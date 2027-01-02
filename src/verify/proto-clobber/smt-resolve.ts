@@ -63,20 +63,223 @@ const recordWriteOrQueue = (
   })
 }
 
+const PRIMITIVE_CTORS = new Set(["String", "Number", "Boolean", "Symbol", "BigInt"])
+const SAFE_CONST_LITERAL_DISALLOW = new Set(["__proto__", "constructor", "prototype"])
+
+const buildPrimitiveBinaryOps = (ts: TsModule): ReadonlySet<import("../../lang/ts").SyntaxKind> => {
+  const k = ts.SyntaxKind
+  return new Set([
+    k.LessThanToken,
+    k.LessThanEqualsToken,
+    k.GreaterThanToken,
+    k.GreaterThanEqualsToken,
+    k.EqualsEqualsToken,
+    k.ExclamationEqualsToken,
+    k.EqualsEqualsEqualsToken,
+    k.ExclamationEqualsEqualsToken,
+    k.MinusToken,
+    k.AsteriskToken,
+    k.SlashToken,
+    k.PercentToken,
+    k.AsteriskAsteriskToken,
+    k.LessThanLessThanToken,
+    k.GreaterThanGreaterThanToken,
+    k.GreaterThanGreaterThanGreaterThanToken,
+    k.AmpersandToken,
+    k.BarToken,
+    k.CaretToken,
+  ])
+}
+
+const bindingContainsName = (ts: TsModule, binding: import("../../lang/ts").BindingName, name: string): boolean => {
+  if (ts.isIdentifier(binding)) return binding.text === name
+  return binding.elements.some((el) => ts.isBindingElement(el) && bindingContainsName(ts, el.name, name))
+}
+
+const findVarDeclInStatements = (ts: TsModule, stmts: readonly import("../../lang/ts").Statement[], name: string): import("../../lang/ts").VariableDeclaration | undefined => {
+  for (const stmt of stmts) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === name) return decl
+      }
+    }
+  }
+  return undefined
+}
+
+const hasDeclInStatements = (ts: TsModule, stmts: readonly import("../../lang/ts").Statement[], name: string): boolean => {
+  for (const stmt of stmts) {
+    if (ts.isImportDeclaration(stmt) && stmt.importClause) {
+      if (stmt.importClause.name?.text === name) return true
+      const nb = stmt.importClause.namedBindings
+      if (nb && ts.isNamespaceImport(nb) && nb.name.text === name) return true
+      if (nb && ts.isNamedImports(nb) && nb.elements.some((el) => el.name.text === name)) return true
+    } else if (ts.isVariableStatement(stmt)) {
+      if (stmt.declarationList.declarations.some((d) => bindingContainsName(ts, d.name, name))) return true
+    } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name?.text === name) {
+      return true
+    }
+  }
+  return false
+}
+
+const isBindingShadowed = (ts: TsModule, siteNode: import("../../lang/ts").Node, name: string): boolean => {
+  for (let cur: import("../../lang/ts").Node | undefined = siteNode; cur !== undefined; cur = cur.parent) {
+    if (ts.isBlock(cur) && hasDeclInStatements(ts, cur.statements, name)) return true
+    if (ts.isSourceFile(cur) && hasDeclInStatements(ts, cur.statements, name)) return true
+    if (ts.isFunctionLike(cur)) {
+      if (cur.parameters.some((p) => ts.isParameter(p) && bindingContainsName(ts, p.name, name))) return true
+      if ((ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) && cur.name?.text === name) return true
+    }
+    if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingContainsName(ts, cur.variableDeclaration.name, name)) return true
+    if ((ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur)) && cur.initializer && ts.isVariableDeclarationList(cur.initializer)) {
+      if (cur.initializer.declarations.some((d) => bindingContainsName(ts, d.name, name))) return true
+    }
+  }
+  return false
+}
+
+const findLexicalVarDecl = (
+  ts: TsModule,
+  siteNode: import("../../lang/ts").Node,
+  name: string
+): { decl?: import("../../lang/ts").VariableDeclaration; scope: import("../../lang/ts").Node } => {
+  let rootScope: import("../../lang/ts").Node = siteNode
+  for (let cur: import("../../lang/ts").Node | undefined = siteNode; cur !== undefined; cur = cur.parent) {
+    rootScope = cur
+    if (ts.isBlock(cur)) {
+      const found = findVarDeclInStatements(ts, cur.statements, name)
+      if (found) return { decl: found, scope: cur }
+    } else if (ts.isSourceFile(cur)) {
+      const found = findVarDeclInStatements(ts, cur.statements, name)
+      if (found) return { decl: found, scope: cur }
+    } else if (ts.isFunctionLike(cur)) {
+      if (cur.parameters.some((p) => ts.isParameter(p) && bindingContainsName(ts, p.name, name))) return { scope: cur }
+    } else if (ts.isCatchClause(cur) && cur.variableDeclaration && bindingContainsName(ts, cur.variableDeclaration.name, name)) {
+      return { scope: cur }
+    }
+  }
+  return { scope: rootScope }
+}
+
+const isReassignedInScope = (ts: TsModule, scope: import("../../lang/ts").Node, name: string): boolean => {
+  let hit = false
+  const visit = (n: import("../../lang/ts").Node): void => {
+    if (hit) return
+    if (ts.isBinaryExpression(n) && isAssignmentOp(ts, n.operatorToken.kind) && ts.isIdentifier(n.left) && n.left.text === name) {
+      hit = true
+      return
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(scope)
+  return hit
+}
+
+const isNonProtoInitExpr = (ts: TsModule, raw: import("../../lang/ts").Expression, siteNode: import("../../lang/ts").Node, env: WalkEnv, seen: Set<string>): boolean => {
+  const expr = unwrapExpr(ts, raw)
+  if (ts.isObjectLiteralExpression(expr)) return true
+  if (ts.isConditionalExpression(expr)) {
+    return isNonProtoInitExpr(ts, expr.whenTrue, siteNode, env, seen) && isNonProtoInitExpr(ts, expr.whenFalse, siteNode, env, seen)
+  }
+  if (ts.isBinaryExpression(expr) && (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || expr.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+    return isNonProtoInitExpr(ts, expr.left, siteNode, env, seen) && isNonProtoInitExpr(ts, expr.right, siteNode, env, seen)
+  }
+  if (ts.isElementAccessExpression(expr) && expr.argumentExpression !== undefined) {
+    const key = unwrapExpr(ts, expr.argumentExpression)
+    if (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) return !SAFE_CONST_LITERAL_DISALLOW.has(key.text)
+    if (ts.isIdentifier(key) && env.constSafeKeys.has(key.text)) return true
+    return false
+  }
+  if (ts.isIdentifier(expr)) {
+    if (expr.text === "prototype" || seen.has(expr.text)) return false
+    seen.add(expr.text)
+    const { decl, scope } = findLexicalVarDecl(ts, siteNode, expr.text)
+    if (!decl || !decl.initializer || isReassignedInScope(ts, scope, expr.text)) return false
+    return isNonProtoInitExpr(ts, decl.initializer, decl, env, seen)
+  }
+  return false
+}
+
+const isDefinitelyNonProtoLocalTarget = (ts: TsModule, target: import("../../lang/ts").Expression, siteNode: import("../../lang/ts").Node, env: WalkEnv): boolean => {
+  if (!ts.isIdentifier(target)) return false
+  const { decl, scope } = findLexicalVarDecl(ts, siteNode, target.text)
+  if (!decl || !decl.initializer || isReassignedInScope(ts, scope, target.text)) return false
+  return isNonProtoInitExpr(ts, decl.initializer, decl, env, new Set([target.text]))
+}
+
+const isDefinitelyPrimitiveExpr = (ts: TsModule, raw: import("../../lang/ts").Expression, siteNode: import("../../lang/ts").Node, env: WalkEnv): boolean => {
+  const expr = unwrapExpr(ts, raw)
+  if (
+    ts.isNumericLiteral(expr) ||
+    ts.isStringLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isTemplateExpression(expr) ||
+    ts.isBigIntLiteral(expr) ||
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.UndefinedKeyword ||
+    ts.isVoidExpression(expr) ||
+    ts.isTypeOfExpression(expr)
+  ) {
+    return true
+  }
+  if (ts.isIdentifier(expr) && (expr.text === "undefined" || env.numericIds.has(expr.text))) return true
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return (
+      expr.operator === ts.SyntaxKind.ExclamationToken ||
+      expr.operator === ts.SyntaxKind.PlusToken ||
+      expr.operator === ts.SyntaxKind.MinusToken ||
+      expr.operator === ts.SyntaxKind.TildeToken
+    )
+  }
+  if (ts.isBinaryExpression(expr)) {
+    const k = expr.operatorToken.kind
+    if (buildPrimitiveBinaryOps(ts).has(k)) return true
+    if (k === ts.SyntaxKind.AmpersandAmpersandToken || k === ts.SyntaxKind.BarBarToken) {
+      return isDefinitelyPrimitiveExpr(ts, expr.left, siteNode, env) && isDefinitelyPrimitiveExpr(ts, expr.right, siteNode, env)
+    }
+  }
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && PRIMITIVE_CTORS.has(expr.expression.text)) {
+    return !isBindingShadowed(ts, siteNode, expr.expression.text)
+  }
+  return false
+}
+
 const isLocalPlainWriteOk = (ts: TsModule, target: import("../../lang/ts").Expression, keyExpr: import("../../lang/ts").Expression, env: WalkEnv): boolean =>
   [ts.isIdentifier(target), env.localPlain.has(ts.isIdentifier(target) ? target.text : ""), !isLiteralDangerousKey(ts, keyExpr)].every(Boolean)
 
 const isWriteTargetGuarded = (
   ts: TsModule,
-  left: import("../../lang/ts").ElementAccessExpression,
+  node: import("../../lang/ts").BinaryExpression & { readonly left: import("../../lang/ts").ElementAccessExpression },
   env: WalkEnv,
   isKeySafeExpr: (keyExpr: import("../../lang/ts").Expression, env: WalkEnv) => boolean,
   isSafeMemberExpr: (expr: import("../../lang/ts").Expression, env: WalkEnv) => boolean
 ): boolean => {
+  const { left } = node
   const keyExpr = left.argumentExpression
   if (keyExpr === undefined) return true
   const target = unwrapExpr(ts, left.expression)
-  return [isEnvMapTarget(ts, target), isKeySafeExpr(keyExpr, env), isSafeMemberExpr(target, env), isLocalPlainWriteOk(ts, target, keyExpr, env)].some(Boolean)
+  const singleLevelPrimitive =
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    !isLiteralDangerousKey(ts, keyExpr) &&
+    isDefinitelyNonProtoLocalTarget(ts, target, node, env) &&
+    isDefinitelyPrimitiveExpr(ts, node.right, node, env)
+  const isUnaryNumericIndex = (e: import("../../lang/ts").Expression): boolean => {
+    const inner = unwrapExpr(ts, e)
+    return (
+      (ts.isPostfixUnaryExpression(inner) || ts.isPrefixUnaryExpression(inner)) &&
+      (inner.operator === ts.SyntaxKind.PlusPlusToken || inner.operator === ts.SyntaxKind.MinusMinusToken)
+    )
+  }
+  return [
+    isEnvMapTarget(ts, target),
+    isKeySafeExpr(keyExpr, env),
+    isUnaryNumericIndex(keyExpr),
+    isSafeMemberExpr(target, env),
+    isLocalPlainWriteOk(ts, target, keyExpr, env),
+    singleLevelPrimitive,
+  ].some(Boolean)
 }
 
 const isProtoWriteCandidate = (
@@ -89,13 +292,14 @@ const isProtoWriteCandidate = (
     ts.isBinaryExpression(node) && ts.isElementAccessExpression(node.left),
   ].every(Boolean)
 
-const getExcludedForKey = (env: WalkEnv, keyText: string): ReadonlySet<string> => {
+const getExcludedForKey = (ts: TsModule, env: WalkEnv, keyExpr: import("../../lang/ts").Expression, keyText: string): ReadonlySet<string> => {
   const exact = env.excludedByKey.get(keyText)
   const bareKey = keyText.replace(/!$/, "")
   const bare = bareKey !== keyText ? env.excludedByKey.get(bareKey) : undefined
-  if (exact === undefined) return bare ?? EMPTY_STRING_SET
-  if (bare === undefined) return exact
-  return new Set([...exact, ...bare])
+  const unwrapped = unwrapExpr(ts, keyExpr)
+  const unwrappedSet = ts.isIdentifier(unwrapped) ? env.excludedByKey.get(unwrapped.text) : undefined
+  const merged = new Set<string>([...(exact ?? []), ...(bare ?? []), ...(unwrappedSet ?? [])])
+  return merged.size > 0 ? merged : EMPTY_STRING_SET
 }
 
 /** Check dynamic element-access writes for dominating prototype-pollution guards or queue for Z3 `QF_S`. */
@@ -113,10 +317,10 @@ export const checkProtoWriteNode = (
   findings: ProtoClobberFinding[]
 ): boolean => {
   if (!isProtoWriteCandidate(ts, node)) return false
-  if (isWriteTargetGuarded(ts, node.left, env, isKeySafeExpr, isSafeMemberExpr)) return true
+  if (isWriteTargetGuarded(ts, node, env, isKeySafeExpr, isSafeMemberExpr)) return true
   const keyExpr = node.left.argumentExpression!
   const [objText, keyText] = [node.left.expression.getText(sf), keyExpr.getText(sf)]
-  const excluded = getExcludedForKey(env, keyText)
+  const excluded = getExcludedForKey(ts, env, keyExpr, keyText)
   if (blocksAllDangerousKeys(excluded)) return true
   recordWriteOrQueue(
     sf,

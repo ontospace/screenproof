@@ -7,10 +7,29 @@ import { knownInState } from "./operators"
 import { ELEMENT_RULES, type AuditLevel, type ElementRule } from "./types"
 
 const URL_ATTRS = ["href", "src", "action", "formAction"]
-const CLICK_ATTRS = ["onClick", "onDoubleClick", "onPress"]
+const CLICK_ATTRS = ["onClick"]
 const KEY_ATTRS = ["onKeyDown", "onKeyUp", "onKeyPress"]
 const TAGS = ["button", "a", "input", "select", "textarea", "summary", "option", "label", "dialog", "ion-button"]
-const ROLES = ["button", "link", "menuitem", "tab", "option", "checkbox", "radio", "switch", "gridcell", "treeitem", "combobox", "listbox", "textbox", "slider"]
+const ROLES = [
+  "button",
+  "link",
+  "menuitem",
+  "tab",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "gridcell",
+  "treeitem",
+  "combobox",
+  "listbox",
+  "textbox",
+  "slider",
+  "presentation",
+  "none",
+]
+const BUBBLE_STOP_METHODS = new Set(["stopPropagation", "preventDefault", "stopImmediatePropagation"])
+const NATIVE_WRAPPER_TAGS = new Set(["a", "button"])
 
 const PROPERTIES: Record<ElementRule, string> = {
   "non-control-click": "An emitted click handler has an allowed host tag, interactive role, or callable keyboard handler",
@@ -54,7 +73,114 @@ const callable = (field: Field | undefined): boolean | undefined => {
   return field?.value.kind === "function" || field?.value.kind === "builtin"
 }
 
-const click = (state: State, element: Element): readonly Check[] => {
+const isBubbleStopCall = (ts: typeof import("../../lang/ts"), expr: import("../../lang/ts").Expression, eventParam: string | undefined): boolean => {
+  const inner = ts.isParenthesizedExpression(expr) ? expr.expression : expr
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+    return isBubbleStopCall(ts, inner.left, eventParam) && isBubbleStopCall(ts, inner.right, eventParam)
+  }
+  if (!ts.isCallExpression(inner) || inner.arguments.length !== 0) return false
+  const callee = inner.expression
+  if (!ts.isPropertyAccessExpression(callee) || !BUBBLE_STOP_METHODS.has(callee.name.text)) return false
+  if (eventParam === undefined) return false
+  const recv = callee.expression
+  if (ts.isIdentifier(recv)) return recv.text === eventParam
+  return ts.isPropertyAccessExpression(recv) && recv.name.text === "nativeEvent" && ts.isIdentifier(recv.expression) && recv.expression.text === eventParam
+}
+
+const isPureCond = (ts: typeof import("../../lang/ts"), expr: import("../../lang/ts").Expression): boolean => {
+  const k = ts.SyntaxKind
+  if (ts.isParenthesizedExpression(expr)) return isPureCond(ts, expr.expression)
+  if (
+    ts.isIdentifier(expr) ||
+    ts.isStringLiteral(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    expr.kind === k.TrueKeyword ||
+    expr.kind === k.FalseKeyword ||
+    expr.kind === k.NullKeyword
+  ) {
+    return true
+  }
+  if (ts.isPropertyAccessExpression(expr)) return isPureCond(ts, expr.expression)
+  if (ts.isPrefixUnaryExpression(expr)) {
+    return (
+      (expr.operator === k.ExclamationToken || expr.operator === k.PlusToken || expr.operator === k.MinusToken || expr.operator === k.TildeToken) && isPureCond(ts, expr.operand)
+    )
+  }
+  if (ts.isTypeOfExpression(expr)) return isPureCond(ts, expr.expression)
+  if (ts.isBinaryExpression(expr)) {
+    const pureOps = new Set([
+      k.EqualsEqualsEqualsToken,
+      k.ExclamationEqualsEqualsToken,
+      k.EqualsEqualsToken,
+      k.ExclamationEqualsToken,
+      k.LessThanToken,
+      k.LessThanEqualsToken,
+      k.GreaterThanToken,
+      k.GreaterThanEqualsToken,
+      k.AmpersandAmpersandToken,
+      k.BarBarToken,
+      k.QuestionQuestionToken,
+    ])
+    return pureOps.has(expr.operatorToken.kind) && isPureCond(ts, expr.left) && isPureCond(ts, expr.right)
+  }
+  return false
+}
+
+const isBubbleStopStmt = (ts: typeof import("../../lang/ts"), stmt: import("../../lang/ts").Statement, eventParam: string | undefined): boolean => {
+  if (ts.isExpressionStatement(stmt)) return isBubbleStopCall(ts, stmt.expression, eventParam)
+  if (ts.isBlock(stmt)) return stmt.statements.every((s) => isBubbleStopStmt(ts, s, eventParam))
+  if (ts.isReturnStatement(stmt)) return stmt.expression === undefined || isBubbleStopCall(ts, stmt.expression, eventParam)
+  if (ts.isIfStatement(stmt)) {
+    return isPureCond(ts, stmt.expression) && isBubbleStopStmt(ts, stmt.thenStatement, eventParam) && (!stmt.elseStatement || isBubbleStopStmt(ts, stmt.elseStatement, eventParam))
+  }
+  return false
+}
+
+const isPureBubbleStopper = (ts: typeof import("../../lang/ts"), field: Field | undefined): boolean => {
+  if (!field || field.value.kind !== "function") return false
+  const fn = field.value.fn
+  if (!fn.body) return false
+  const firstParam = fn.parameters[0]
+  const eventParam = firstParam && ts.isIdentifier(firstParam.name) ? firstParam.name.text : undefined
+  if (eventParam === undefined) return false
+  if (ts.isBlock(fn.body)) return fn.body.statements.length > 0 && fn.body.statements.every((s) => isBubbleStopStmt(ts, s, eventParam))
+  return isBubbleStopCall(ts, fn.body, eventParam)
+}
+
+const sameHandlerValue = (a: Value | undefined, b: Value | undefined): boolean => {
+  if (!a || !b || a.kind !== b.kind) return false
+  if (a.kind === "function" && b.kind === "function") return a.id === b.id
+  if (a.kind === "builtin" && b.kind === "builtin") return a.name === b.name && a.receiver === b.receiver
+  return false
+}
+
+const wrapsSameNativeHandler = (state: State, element: Element, wrapperClick: Field | undefined): boolean => {
+  if (!wrapperClick) return false
+  const meaningful: Value[] = []
+  const collect = (items: readonly Value[]): void => {
+    for (const child of items) {
+      if (child.kind === "null" || child.kind === "undefined") continue
+      if (child.kind === "scalar" && typeof constant(child) === "string" && String(constant(child)).trim() === "") continue
+      if (child.kind === "element" && child.target.kind === "builtin" && child.target.name === "fragment") {
+        collect(child.children)
+        continue
+      }
+      meaningful.push(child)
+    }
+  }
+  collect(element.children)
+  if (meaningful.length !== 1) return false
+  const only = meaningful[0]!
+  if (only.kind !== "element") return false
+  const tag = knownInState(state, only.target)
+  if (typeof tag !== "string" || !NATIVE_WRAPPER_TAGS.has(tag.toLowerCase())) return false
+  const childClick = ownField(only.props, "onClick")
+  return sameHandlerValue(wrapperClick.value, childClick?.value)
+}
+
+const click = (ts: typeof import("../../lang/ts"), state: State, element: Element): readonly Check[] => {
   const { props, target } = element
   const host = target.kind === "opaque" ? undefined : target.kind === "scalar" && target.term.sort === "String"
   const names = CLICK_ATTRS.filter((name) => ownField(props, name) !== undefined)
@@ -63,17 +189,19 @@ const click = (state: State, element: Element): readonly Check[] => {
   const native = valueIn(state, target, TAGS, true)
   const role = valueIn(state, ownField(props, "role")?.value, ROLES)
   const keyboard = KEY_ATTRS.map((name) => callable(ownField(props, name)))
-  const allowed = or(...(keyboard.includes(true) ? [TRUE] : []), ...(native ? [native] : []), ...(role ? [role] : []))
+  const baseAllowed = or(...(keyboard.includes(true) ? [TRUE] : []), ...(native ? [native] : []), ...(role ? [role] : []))
   return names.map((name) => {
     const field = ownField(props, name)!
     const attached = callable(field)
     const end = typeof known === "string" ? ` <${known}>` : ""
     const message = `Click handler attached to non-interactive element${end}. Use <button> or <a>.`
-    if (attached === false) return { field, name, message, violation: FALSE }
-    if (attached === undefined || host === undefined || native === undefined || role === undefined || (keyboard.includes(undefined) && !keyboard.includes(true))) {
-      return { field, name, message, violation: not(allowed), unknown: "The emitted click handler, host tag, role, or keyboard behavior is unresolved." }
+    if (attached === false || isPureBubbleStopper(ts, field) || wrapsSameNativeHandler(state, element, field)) {
+      return { field, name, message, violation: FALSE }
     }
-    return { field, name, message, violation: not(allowed) }
+    if (attached === undefined || host === undefined || native === undefined || role === undefined || (keyboard.includes(undefined) && !keyboard.includes(true))) {
+      return { field, name, message, violation: not(baseAllowed), unknown: "The emitted click handler, host tag, role, or keyboard behavior is unresolved." }
+    }
+    return { field, name, message, violation: not(baseAllowed) }
   })
 }
 
@@ -119,10 +247,10 @@ const urls = (element: Element): readonly Check[] =>
     return [{ field, name, message, unknown: `The emitted ${name} value or its URL string coercion is unresolved.` }]
   })
 
-const checksFor = (rule: ElementRule, entry: Path<Element>): readonly Check[] => {
+const checksFor = (ts: typeof import("../../lang/ts"), rule: ElementRule, entry: Path<Element>): readonly Check[] => {
   switch (rule) {
     case "non-control-click":
-      return click(entry.state, entry.value)
+      return click(ts, entry.state, entry.value)
     case "dangerous-html":
       return html(entry.state, entry.value)
     case "javascript-url":
@@ -169,7 +297,7 @@ export const checkElements = async (model: Model, engine: DecisionEngine, result
       let hasConcreteReach = false
       let level: CheckedLevel = "static-ir-proved"
       for (const entry of emitted) {
-        const checks = checksFor(rule, entry)
+        const checks = checksFor(ts, rule, entry)
         if (checks.length === 0 && !(entry.state.effectsUnknown && uncertainProps)) continue
         const reached = await engine.decide(entry.state.conditions)
         if (reached.status === "unsat") continue

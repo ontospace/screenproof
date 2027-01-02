@@ -11,8 +11,12 @@ export interface CssExfilPolicy {
   readonly exposedDomAttributes?: readonly string[]
   /** Allow fragment-only local `url(#id)` references. */
   readonly allowLocalFragmentUrls?: boolean
-  /** Allow safe raster `data:image/(png|jpeg|webp|gif);base64,...` URLs (never SVG). */
+  /** Allow static `data:image/*` URLs (SVGs only when free of `<script>` and external URLs). */
   readonly allowSafeDataImages?: boolean
+  /** Allow local relative asset paths (no URL scheme and not protocol-relative `//`). */
+  readonly allowRelativeUrls?: boolean
+  /** Allow bare package `@import` specifiers (e.g. `@import "tailwindcss"`) and local relative `@import`s. */
+  readonly allowLocalImports?: boolean
 }
 
 export type CssExfilFindingCode =
@@ -60,11 +64,71 @@ const DEFAULT_SENSITIVE_ATTRS: readonly string[] = [
 
 const SENSITIVE_NAME_RE = /(?:secret|token|csrf|nonce|password|api[-_]?key|ssn|pii|session|auth)/i
 
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i
+const W3C_XMLNS_RE =
+  /\bxmlns(?::[a-zA-Z0-9_-]+)?\s*=\s*(?:"http:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink|XML\/1998\/namespace)"|'http:\/\/www\.w3\.org\/(?:2000\/svg|1999\/xlink|XML\/1998\/namespace)')/gi
+
+const isRelativeAssetUrl = (target: string): boolean => !target.startsWith("//") && !URL_SCHEME_RE.test(target)
+
+const isSafeSvgPayload = (rawPayload: string, isBase64: boolean): boolean => {
+  let decoded: string
+  try {
+    if (isBase64) {
+      const binary = globalThis.atob(rawPayload.replace(/\s+/g, ""))
+      const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0))
+      decoded = new globalThis.TextDecoder("utf-8").decode(bytes)
+    } else {
+      decoded = rawPayload
+      const maxPasses = 6
+      let converged = false
+      for (let i = 0; i < maxPasses; i++) {
+        const next = decodeURIComponent(decoded)
+        if (next === decoded) {
+          converged = true
+          break
+        }
+        decoded = next
+      }
+      if (!converged) return false
+    }
+  } catch {
+    return false
+  }
+  if (/<\s*(?:script|foreignobject)\b/i.test(decoded)) return false
+  if (/(?:javascript|vbscript)\s*:/i.test(decoded)) return false
+  if (/&#/.test(decoded)) return false
+  const withoutXmlns = decoded.replace(W3C_XMLNS_RE, "")
+  if (/(?:https?:\/\/|\/\/[a-z0-9.-]+)/i.test(withoutXmlns)) return false
+  return true
+}
+
+const isSafeDataImageUrl = (target: string): boolean => {
+  const comma = target.indexOf(",")
+  if (comma === -1) return false
+  const header = target.slice(0, comma).trim()
+  const payload = target.slice(comma + 1)
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif|avif|bmp|x-icon|vnd\.microsoft\.icon);base64$/i.test(header)) {
+    return /^[a-z0-9+/=\s]+$/i.test(payload)
+  }
+  const svgMatch = /^data:image\/svg\+xml(?:;(?:utf8|[a-z0-9-]+=[a-z0-9-]+))*(;base64)?$/i.exec(header)
+  if (svgMatch !== null) return isSafeSvgPayload(payload, svgMatch[1] !== undefined)
+  return false
+}
+
 const isSafeUrl = (raw: string, policy: CssExfilPolicy): boolean => {
   const target = raw.trim()
   if (target.length === 0) return true
   if (policy.allowLocalFragmentUrls !== false && target.startsWith("#")) return true
-  return policy.allowSafeDataImages === true && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(target)
+  if (policy.allowSafeDataImages === true && isSafeDataImageUrl(target)) return true
+  if (policy.allowRelativeUrls === true && isRelativeAssetUrl(target)) return true
+  return false
+}
+
+const isSafeImportTarget = (at: { readonly target?: string; readonly dynamic: boolean }): boolean => {
+  if (at.dynamic || at.target === undefined) return false
+  const target = at.target.trim()
+  if (target.length === 0) return false
+  return isRelativeAssetUrl(target)
 }
 
 const isSensitiveAttr = (attrName: string, sensitiveSet: ReadonlySet<string>): boolean => {
@@ -135,6 +199,7 @@ export const verifyCssExfilSurface = (css: string, policy: CssExfilPolicy): CssE
       report("sensitive-attribute-selector", attribute, `CSS selector matches sensitive attribute "${attribute.name}" (potential CSS value exfiltration oracle).`)
 
   for (const at of surface.imports) {
+    if (policy.allowLocalImports === true && isSafeImportTarget(at)) continue
     report("external-import", at, "Dynamic CSS contains an @import directive capable of external fetch/exfiltration.")
     cut(at)
   }

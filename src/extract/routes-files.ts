@@ -44,7 +44,7 @@ const candidate = (file: string, source?: Module): Candidate | undefined => {
   const match = routeFile(file)
   if (!match) return undefined
   const directory = match.root
-  if (/(?:^|\/)(?:\.worktrees|\.git|node_modules|android\/app|ios)\//.test(directory + "/")) return undefined
+  if (/(?:^|\/)(?:\.worktrees|\.git|node_modules|android\/app|ios|__fixtures__|__tests__|fixtures?|examples?|templates?)\//i.test(directory + "/")) return undefined
   const disk = match.stem.split("/")
   return { file, directory, project: routeProject(directory), kind: match.kind, disk, name: disk.at(-1)!, source }
 }
@@ -69,6 +69,18 @@ const rootsOf = (paths: readonly string[], modules: ReadonlyMap<string, Module>)
       return config ? [config[1] ?? "."] : []
     })
   )
+  const expoConfigured = new Set(
+    paths.flatMap((path) => {
+      const config = /^(?:(.*)\/)?(?:app\.json|app\.config\.[cm]?[jt]s)$/.exec(path)
+      return config ? [config[1] ?? "."] : []
+    })
+  )
+  const expoImportedProjects = new Set<string>()
+  for (const [file, mod] of modules) {
+    if (!hasModule(mod, "expo-router")) continue
+    const parts = file.split("/")
+    for (let i = 0; i < parts.length; i++) expoImportedProjects.add(i === 0 ? "." : parts.slice(0, i).join("/"))
+  }
   const roots = [...Map.groupBy(candidates, (f) => f.directory).values()].map((files): Root => {
     const { directory, project, kind } = files[0]!
     const hasLayout = files.some((f) => (f.name === "_layout" && f.disk.length === 1) || f.name.endsWith("+api") || hasModule(f.source, "expo-router"))
@@ -86,9 +98,8 @@ const rootsOf = (paths: readonly string[], modules: ReadonlyMap<string, Module>)
       kind === "app" &&
       (hasLayout ||
         (!next &&
-          files.some((f) => {
-            return f.name === "index" && f.source?.page !== false && f.disk.slice(0, -1).every((segment) => segment.startsWith("("))
-          })))
+          (expoConfigured.has(project) || expoImportedProjects.has(project)) &&
+          files.some((f) => f.name === "index" && f.source?.page !== false && f.disk.slice(0, -1).every((segment) => segment.startsWith("(")))))
     return { directory, project, kind, files, expo, next: next && !expo }
   })
   const nextProjects = new Set(roots.filter((r) => r.next).map((r) => r.project))

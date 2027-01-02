@@ -60,7 +60,7 @@ export const hasProtoClobberCue = async (c: string, filePath = "cue.ts"): Promis
   c.includes("__proto__") || c.includes("Object.assign") || (await hasDynamicElementWrite(c, filePath))
 
 export const AGENT_UI_CUE_RE =
-  /\b(?:executeTool|runAction|deleteAccount|sendEmail|transferFunds|executeSql|runShell|writeFile|deployAction|requestApproval|confirmAction|hitlApprove|approveAction|setPrivilege|escalatePrivilege|postExternal)\b|\b(?:callLlm|fetchWeb|searchRag|readWebPage|scrapeUrl|getUntrusted|readSecret|getApiKey|getCredentials|loadPrivateKey)/
+  /\b(?:executeTool|runAction|deployAction|requestApproval|confirmAction|hitlApprove|approveAction|setPrivilege|escalatePrivilege)\b|\b(?:callLlm|fetchWeb|searchRag|readWebPage|scrapeUrl|getUntrusted)|from\s+["'](?:openai|@openai\/agents|@anthropic-ai\/sdk|ai|@ai-sdk\/|langchain|@langchain\/|@modelcontextprotocol\/sdk|@google\/generative-ai|@google\/genai|llamaindex|mastra)/
 
 export const TAINT_CUE_RE =
   /(?:console\.(?:log|info|debug|warn|error|trace|dir)|localStorage|sessionStorage|Sentry|analytics|mixpanel|amplitude|posthog|gtag|sendBeacon|location\.(?:assign|replace)|history\.(?:pushState|replaceState)|searchParams\.(?:set|append)|\bfetch\s*\(|axios|\.send\s*\(|target\.value|@screenproof-declassify|@taint|secret|apikey|api_key|privatekey|private_key|password|passwd|pwd|cvv|cvc|creditcard|cardnumber|token|bearer|jwt|authorization|email|\bssn\b|socialsecurity|taxid|nationalid|phone|mobile|telephone|\bdob\b|dateofbirth|birthdate|birthday|address|passport|driverslicense|iban|bankaccount|\bpii\b)/i

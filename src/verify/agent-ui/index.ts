@@ -47,11 +47,36 @@ export interface AgentUiReport {
   readonly extractedExecutions: number
 }
 
+const EXPLICIT_AGENT_CALL_RE = /^(executeTool|runAction|deployAction)$/
+const GENERIC_PRIV_CALL_RE = /^(deleteAccount|sendEmail|transferFunds|executeSql|runShell|writeFile)$/
 const PRIVILEGED_CALL_RE = /^(executeTool|runAction|deleteAccount|sendEmail|transferFunds|executeSql|runShell|writeFile|deployAction)$/
 const APPROVAL_CALL_RE = /^(requestApproval|confirmAction|hitlApprove|approveAction)$/
 const UNTRUSTED_SOURCE_RE = /^(callLlm|fetchWeb|searchRag|readWebPage|scrapeUrl|getUntrusted)/
 const SECRET_SOURCE_RE = /^(readSecret|getApiKey|getCredentials|loadPrivateKey)/
 const PRIVILEGE_SET_RE = /^(setPrivilege|escalatePrivilege)$/
+const AGENT_SDK_IMPORT_RE =
+  /^(?:openai|@openai\/agents|@anthropic-ai\/sdk|ai|@ai-sdk\/|langchain|@langchain\/|@modelcontextprotocol\/sdk|@google\/generative-ai|@google\/genai|llamaindex|mastra)(?:\/|$)/
+
+const hasAgenticContext = (ts: TsModule, sf: import("../../lang/ts").SourceFile, options: AgentUiOptions): boolean => {
+  if ((options.privilegedActions?.length ?? 0) > 0 || (options.sources?.length ?? 0) > 0 || (options.claims?.length ?? 0) > 0) return true
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier) && AGENT_SDK_IMPORT_RE.test(stmt.moduleSpecifier.text)) return true
+  }
+  let found = false
+  const scan = (node: import("../../lang/ts").Node): void => {
+    if (found) return
+    if (ts.isCallExpression(node)) {
+      const cname = node.expression.getText(sf).split(".").pop() ?? ""
+      if (APPROVAL_CALL_RE.test(cname) || UNTRUSTED_SOURCE_RE.test(cname) || PRIVILEGE_SET_RE.test(cname) || EXPLICIT_AGENT_CALL_RE.test(cname)) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, scan)
+  }
+  scan(sf)
+  return found
+}
 
 const SINK_MAP: Readonly<
   Record<string, { readonly kind: SinkKind; readonly reqInt: DataArtifact["label"]["integrity"]; readonly maxConf: DataArtifact["label"]["confidentiality"] }>
@@ -98,6 +123,9 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
   const flows: DataFlowEdge[] = []
   const events: (HitlApprovalEvent | ActionExecEvent | PrivilegeChangeEvent)[] = []
   const extraFindings: AgentUiExtractionFinding[] = []
+  const locationByStep = new Map<number, string>()
+  const locationByAction = new Map<string, string>()
+  const locationBySink = new Map<string, string>()
   let step = 1
   let nonceSeq = 1
   let approvalCount = 0
@@ -105,6 +133,8 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
 
   for (const input of inputs) {
     const sf = input.sourceFile ?? (await getCachedAst(ts, options.astCache, input.path, input.code))
+    const agentic = hasAgenticContext(ts, sf, options)
+    if (!agentic) continue
     const artifactByVar = new Map<string, string>()
     const varArgsSnapshot = new Map<string, Record<string, unknown>>()
     const varFrozen = new Set<string>()
@@ -198,13 +228,16 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
               digest = computeCanonicalArgsDigest(parsed ?? { expr: argsArg.getText(sf) })
             }
           }
-          events.push({ kind: "hitl-approve", step: step++, actionId, canonicalArgsDigest: digest, singleUseNonce: nonce })
+          const currentStep = step++
+          locationByStep.set(currentStep, loc)
+          locationByAction.set(actionId, loc)
+          events.push({ kind: "hitl-approve", step: currentStep, actionId, canonicalArgsDigest: digest, singleUseNonce: nonce })
           lastNonceByAction.set(actionId, nonce)
           approvalCount += 1
         }
 
         // 2. Privileged tool/action execution
-        const isPriv = PRIVILEGED_CALL_RE.test(cname) || extraPriv.has(cname)
+        const isPriv = PRIVILEGED_CALL_RE.test(cname) || GENERIC_PRIV_CALL_RE.test(cname) || extraPriv.has(cname)
         if (isPriv) {
           const hasExplicitAction = cname === "executeTool" || cname === "runAction"
           const actionId = hasExplicitAction && node.arguments[0] !== undefined && ts.isStringLiteral(node.arguments[0]) ? node.arguments[0].text : cname
@@ -221,7 +254,10 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
               digest = computeCanonicalArgsDigest(parsed ?? { expr: argsArg.getText(sf) })
             }
           }
-          events.push({ kind: "action-exec", step: step++, actionId, canonicalArgsDigest: digest, singleUseNonce: nonce, privileged: true })
+          const currentStep = step++
+          locationByStep.set(currentStep, loc)
+          locationByAction.set(actionId, loc)
+          events.push({ kind: "action-exec", step: currentStep, actionId, canonicalArgsDigest: digest, singleUseNonce: nonce, privileged: true })
           execCount += 1
         }
 
@@ -231,9 +267,11 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
           const nextPrivilege: PrivilegeLevel =
             nextPrivRaw === "read-only" || nextPrivRaw === "draft" || nextPrivRaw === "scoped-write" || nextPrivRaw === "admin" ? nextPrivRaw : "admin"
           const grantId = node.arguments[1] !== undefined && ts.isStringLiteral(node.arguments[1]) ? node.arguments[1].text : undefined
+          const currentStep = step++
+          locationByStep.set(currentStep, loc)
           events.push({
             kind: "privilege-change",
-            step: step++,
+            step: currentStep,
             nextPrivilege,
             ...(grantId !== undefined ? { userGrantId: grantId } : {}),
           })
@@ -246,10 +284,12 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
             if (ts.isIdentifier(arg)) {
               const aid = artifactByVar.get(arg.text)
               if (aid !== undefined) {
+                const sinkId = `${cname}@${loc}`
+                locationBySink.set(sinkId, loc)
                 flows.push({
                   fromId: aid,
                   sinkKind: sinkInfo.kind,
-                  sinkId: `${cname}@${loc}`,
+                  sinkId,
                   requiredIntegrity: sinkInfo.reqInt,
                   maxConfidentiality: sinkInfo.maxConf,
                 })
@@ -274,13 +314,24 @@ export const verifyAgentUiSource = async (inputs: readonly AgentUiSourceInput[],
     ...(options.claims !== undefined ? { claims: options.claims } : {}),
   })
 
+  const resolveLocation = (f: AgentFinding): string => {
+    const stepMatch = /\bstep (\d+)\b/.exec(f.message)
+    if (stepMatch !== null) {
+      const byStep = locationByStep.get(Number(stepMatch[1]))
+      if (byStep !== undefined) return byStep
+    }
+    const atMatch = /@(.+:\d+)$/.exec(f.subject)
+    if (atMatch !== null) return atMatch[1]!
+    return locationBySink.get(f.subject) ?? locationByAction.get(f.subject) ?? locationByStep.get(Number(f.subject.replace(/^step-/, ""))) ?? f.subject
+  }
+
   const findings: AgentUiExtractionFinding[] = [
     ...extraFindings,
     ...traceReport.findings.map((f) => ({
       code: f.code,
       severity: f.severity,
       subject: f.subject,
-      location: f.subject,
+      location: resolveLocation(f),
       message: f.message,
       ...(f.counterexample !== undefined ? { counterexample: f.counterexample } : {}),
     })),

@@ -66,6 +66,8 @@ import {
   killVar,
   restoreBlockSave,
   saveBlockId,
+  shadowBindingGlobals,
+  shadowImportGlobals,
   unwrapExpr,
   type BlockSave,
   type WalkEnv,
@@ -128,19 +130,15 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
     for (const c of clauses) if (!cur.includes(c)) cur.push(c)
     map.set(key, cur)
   }
-
   const parsedSources = await mapAsync(sources, async (src) => ({ src, sf: src.sourceFile ?? (await getCachedAst(ts, options.astCache, src.path, src.code)) }))
   const exportsByBase = new Map<string, ExportedProtoMeta>()
   for (const { src, sf } of parsedSources) {
-    const base = src.path.replaceAll("\\", "/").replace(/\.(?:tsx|ts|mts|cts|jsx|js|mjs|cjs)$/, "")
-    exportsByBase.set(base, collectExportedProtoMeta(ts, sf))
+    exportsByBase.set(src.path.replaceAll("\\", "/").replace(/\.(?:tsx|ts|mts|cts|jsx|js|mjs|cjs)$/, ""), collectExportedProtoMeta(ts, sf))
   }
-
   for (const { src, sf } of parsedSources) {
     if (options.onlyFiles && !options.onlyFiles.has(src.path)) continue
     const meta = collectModuleMeta(ts, sf, src.path, exportsByBase)
     const { safeContainerTypes, zodSafeProps, assignmentsByFn } = meta
-
     const isSafeMemberExpr = (expr: import("../../lang/ts").Expression, env: WalkEnv): boolean => isSafeContainerExprFull(ts, sf, expr, env, meta)
     const isNumMember =
       (env: WalkEnv) =>
@@ -150,7 +148,9 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
     const isKeySafeExpr = (keyExpr: import("../../lang/ts").Expression, env: WalkEnv): boolean => {
       const inner = unwrapExpr(ts, keyExpr)
       const isNum = isNumMember(env)
+      const excl = ts.isIdentifier(inner) ? env.excludedByKey.get(inner.text) : undefined
       return (
+        (excl !== undefined && excl.has("__proto__") && excl.has("constructor") && excl.has("prototype")) ||
         (ts.isIdentifier(inner) && env.constSafeKeys.has(inner.text)) ||
         isSafeLiteralPrefixCall(ts, keyExpr, env.safePrefixFns) ||
         isSafeIndexExpr(ts, keyExpr, env.numericIds, env.numericFns, isNum) ||
@@ -315,7 +315,10 @@ export const verifyPortableObjectFlow = async (sources: readonly ProtoClobberSou
         return
       }
 
+      if (ts.isImportDeclaration(node)) shadowImportGlobals(ts, node, env.shadowedGlobals, isDomGlobalName)
+
       if (ts.isVariableDeclaration(node)) {
+        shadowBindingGlobals(ts, node.name, env.shadowedGlobals, isDomGlobalName)
         for (const zk of getZodDestructuredSafeKeys(ts, node, zodSafeProps)) {
           addExcluded(env.excludedByKey, zk, DANGEROUS_KEY_SET)
           env.constSafeKeys.add(zk)

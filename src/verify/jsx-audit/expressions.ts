@@ -1,5 +1,5 @@
 import { flatMapAsync, mapAsync } from "../../lang/ts/async"
-import type { BinaryExpression, CallExpression, ElementAccessExpression, Expression, PropertyAccessExpression } from "../../lang/ts"
+import type { BinaryExpression, CallExpression, ElementAccessExpression, Expression, NewExpression, Node, PropertyAccessExpression } from "../../lang/ts"
 import { unwrapExpr } from "../ast-utils"
 import { appendText, literal } from "../hydration/terms"
 import { functionValue, readName } from "./bindings"
@@ -8,6 +8,7 @@ import type { Execution } from "./execution-types"
 import {
   ARRAY_HOLE,
   bounded,
+  builtin,
   done,
   heap,
   modelGap,
@@ -18,9 +19,13 @@ import {
   path,
   scalar,
   select,
+  setField,
+  thrown,
   UNDEFINED,
+  EMPTY_PROPS,
   type Frame,
   type Path,
+  type Props,
   type State,
   type Value,
 } from "./model"
@@ -76,6 +81,80 @@ const elementsList = async (ex: Execution, state: State, nodes: readonly Express
       return path({ ...entry.state, uncertain: entry.state.uncertain ?? reason }, [...prior.value, opaque(reason)])
     })
   })
+}
+
+const urlFields = (parsed: URL, at: Node): Props => {
+  let props = EMPTY_PROPS
+  const entries: readonly (readonly [string, string])[] = [
+    ["href", parsed.href],
+    ["origin", parsed.origin],
+    ["protocol", parsed.protocol],
+    ["host", parsed.host],
+    ["hostname", parsed.hostname],
+    ["port", parsed.port],
+    ["pathname", parsed.pathname],
+    ["search", parsed.search],
+    ["hash", parsed.hash],
+  ]
+  for (const [k, v] of entries) props = setField(props, k, scalar(literal(v)), at)
+  return props
+}
+
+const opaqueUrlFields = (at: Node): Props => {
+  let props = EMPTY_PROPS
+  for (const k of ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {
+    props = setField(props, k, opaque("URL component depends on a dynamic input string."), at)
+  }
+  return props
+}
+
+const runNew = async (ex: Execution, state: State, node: NewExpression): Promise<Path[] | undefined> => {
+  const { ts } = ex.model.program
+  const target = unwrapExpr(ts, node.expression)
+  if (!ts.isIdentifier(target)) return undefined
+  const name = target.text
+  if (name === "URL") {
+    const argPaths = await elementsList(ex, state, node.arguments ?? [], node)
+    return argPaths.map((args) => {
+      const failed = args.value.find((v) => v.kind === "throw")
+      if (failed) return path(args.state, failed)
+      const first = args.value[0]
+      const second = args.value[1]
+      const raw = first !== undefined ? knownInState(args.state, first) : undefined
+      const base = second !== undefined ? knownInState(args.state, second) : undefined
+      if (typeof raw === "string" && (second === undefined || typeof base === "string")) {
+        try {
+          const parsed = typeof base === "string" ? new URL(raw, base) : new URL(raw)
+          const id = args.state.nextId
+          return path(heap({ ...args.state, nextId: id + 1 }, id, urlFields(parsed, node)), { kind: "record", id })
+        } catch {
+          return path(args.state, thrown("Invalid URL"))
+        }
+      }
+      const id = args.state.nextId
+      return path(heap({ ...args.state, nextId: id + 1 }, id, opaqueUrlFields(node)), { kind: "record", id })
+    })
+  }
+  if (name === "Set") {
+    const argPaths = await elementsList(ex, state, node.arguments ?? [], node)
+    return argPaths.map((args) => {
+      const failed = args.value.find((v) => v.kind === "throw")
+      if (failed) return path(args.state, failed)
+      const first = args.value[0]
+      const items = first ? readArray(args.state, first) : []
+      const hasFn = builtin("set.has", first)
+      const props = setField(EMPTY_PROPS, "has", hasFn, node)
+      const known = items !== undefined
+      const nextProps = known ? props : { ...props, open: { value: opaque("Set contents are unresolved."), node } }
+      const id = args.state.nextId
+      return path(heap({ ...args.state, nextId: id + 1 }, id, nextProps), { kind: "record", id })
+    })
+  }
+  if (name === "Map") {
+    const id = state.nextId
+    return [path(heap({ ...state, nextId: id + 1 }, id, EMPTY_PROPS), { kind: "record", id })]
+  }
+  return undefined
 }
 
 const call = async (ex: Execution, state: State, node: CallExpression): Promise<Path[]> => {
@@ -284,6 +363,10 @@ export const evaluateExpression = async (ex: Execution, state: State, expression
     )
   if (ts.isBinaryExpression(node)) return await binaryExpression(ex, state, node)
   if (ts.isCallExpression(node)) return await call(ex, state, node)
+  if (ts.isNewExpression(node)) {
+    const created = await runNew(ex, state, node)
+    if (created) return created
+  }
   if (ts.isTemplateExpression(node)) {
     let paths = done(state, scalar(literal(node.head.text)))
     for (const span of node.templateSpans) {

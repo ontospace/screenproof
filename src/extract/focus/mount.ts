@@ -329,6 +329,10 @@ const radixPart = async (rt: Runtime, item: ElementValue, part: FocusLibraryPart
     else await mountHost(rt, item, tag, parent, address)
     return
   }
+  if (part.part === "Positioner") {
+    await mountChildren(rt, item.children, parent, `${address}:positioner`)
+    return
+  }
   throw new FocusUnsupported(item.at, `Radix '${part.part}' is outside the supported focus parts.`)
 }
 
@@ -425,6 +429,10 @@ const mount = async (rt: Runtime, value: Value, parent: Parent, address: string)
       break
     case "icon":
       await mountHost(rt, { ...value, children: [] }, "svg", parent, address)
+      break
+    case "popover":
+      // Non-modal popovers do not trap focus or demand a modal return target.
+      await mountChildren(rt, value.children, parent, `${address}:popover`)
       break
     case "radix":
     case "alert":

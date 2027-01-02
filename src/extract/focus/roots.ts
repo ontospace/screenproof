@@ -103,6 +103,7 @@ const hostCandidate = async (program: DataflowProgram, element: JsxOpeningLikeEl
   const binding = await origin(program, tag)
   if (!binding) return false
   const part = libraryPart(binding)
+  if (part?.family === "popover") return false
   if (part?.family === "radix" || part?.family === "alert") return part.part === "Content"
   if (part?.family === "native") return part.part === "Modal"
   if (part?.family === "headless") return part.part === "Root"
