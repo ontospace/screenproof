@@ -59,15 +59,29 @@ const procedureFor = async (prog: DataflowProgram, expression: ts.Expression, se
   return { ...receiver, middleware: [...receiver.middleware, fn === undefined ? { expression: candidate } : { expression: candidate, fn }] }
 }
 
+const isTrpcRouterFactory = async (prog: DataflowProgram, expr: ts.Expression, seen = new Set<ts.Node>()): Promise<boolean> => {
+  const { ts } = prog
+  const node = unwrapExpr(ts, expr)
+  if (seen.has(node) || seen.size >= 16) return false
+  seen.add(node)
+  if (ts.isIdentifier(node)) {
+    const init = constInitializer(prog, await declarationOf(prog, node))
+    return init !== undefined && (await isTrpcRouterFactory(prog, init, seen))
+  }
+  return ts.isPropertyAccessExpression(node) && node.name.text === "router" && (await trpcFactory(prog, node.expression)) !== undefined
+}
+
 export const collectTrpcRoutes = async (prog: DataflowProgram, sf: ts.SourceFile): Promise<readonly RegisteredRoute[]> => {
   const { ts } = prog
   const routes: RegisteredRoute[] = []
+  const seenCalls = new Set<ts.CallExpression>()
   const visit = async (n: ts.Node, uncertain: boolean): Promise<void> => {
     if (isFunction(ts, n) || ts.isClassLike(n)) return
     const conditional = uncertain || ts.isIfStatement(n) || ts.isConditionalExpression(n) || ts.isIterationStatement(n, false)
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "mutation" && n.arguments[0] !== undefined) {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "mutation" && n.arguments[0] !== undefined && !seenCalls.has(n)) {
       const procedure = await procedureFor(prog, n.expression.expression)
       if (procedure !== undefined) {
+        seenCalls.add(n)
         const expression = n.arguments[0]
         const fn = await resolveSourceFn(prog, expression)
         const owner = n.parent
@@ -82,6 +96,15 @@ export const collectTrpcRoutes = async (prog: DataflowProgram, sf: ts.SourceFile
           middleware: procedure.middleware,
           ...(conditional ? { registrationUncertainty: "procedure construction is control-dependent" } : {}),
         })
+      }
+    }
+    if (ts.isCallExpression(n) && (await isTrpcRouterFactory(prog, n.expression)) && n.arguments[0] !== undefined) {
+      const arg = unwrapExpr(ts, n.arguments[0])
+      if (ts.isObjectLiteralExpression(arg)) {
+        for (const prop of arg.properties) {
+          if (ts.isPropertyAssignment(prop)) await visit(prop.initializer, conditional)
+        }
+        return
       }
     }
     await forEachChildAsync(n, async (child) => await visit(child, conditional))

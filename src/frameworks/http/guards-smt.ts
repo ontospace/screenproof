@@ -38,9 +38,15 @@ export const extractSmtModelVar = readSmtString
 
 const extractTrustedHost = (guards: readonly WeakStringGuard[]): string | undefined => extractTrustedHosts(guards)[0]
 
-// RFC 3986 printable ASCII authority characters (prefer readable hostname/userinfo chars; exclude uppercase to avoid case-aliasing trusted host).
-const AUTH_CHAR_RE = '(re.union (re.range "-" ".") (re.range "0" "9") (re.range "@" "@") (re.range "_" "_") (re.range "a" "z"))'
-const AUTH_EDGE_RE = '(re.union (re.range "0" "9") (re.range "a" "z"))'
+// RFC 3986 printable ASCII authority characters (exclude uppercase to avoid case-aliasing trusted host).
+const ALNUM_RE = '(re.union (re.range "0" "9") (re.range "a" "z"))'
+const LABEL_RE = `(re.union ${ALNUM_RE} (re.++ ${ALNUM_RE} (re.* (re.union ${ALNUM_RE} (str.to_re "-"))) ${ALNUM_RE}))`
+const TLD_RE = '(re.++ (re.range "a" "z") (re.+ (re.range "a" "z")))'
+const DIGITS_RE = '(re.+ (re.range "0" "9"))'
+const DOTTED_HOST_RE = `(re.++ (re.+ (re.++ ${LABEL_RE} (str.to_re "."))) ${TLD_RE})`
+const IPV4_HOST_RE = `(re.++ ${DIGITS_RE} (str.to_re ".") ${DIGITS_RE} (str.to_re ".") ${DIGITS_RE} (str.to_re ".") ${DIGITS_RE})`
+const USERINFO_RE = `(re.union (str.to_re "") (re.++ (re.+ (re.union ${ALNUM_RE} (str.to_re "-") (str.to_re ".") (str.to_re "_"))) (str.to_re "@")))`
+const PORT_RE = `(re.union (str.to_re "") (re.++ (str.to_re ":") ${DIGITS_RE}))`
 const REST_RE = '(re.union (str.to_re "") (re.++ (re.union (str.to_re "/") (str.to_re "?") (str.to_re "#")) (re.* (re.range "!" "~"))))'
 
 const excludedAuthoritiesRe = (hosts: readonly string[]): string => {
@@ -66,7 +72,9 @@ export const buildSsrfSmt = (guards: readonly WeakStringGuard[]): string => {
   const scheme = isHttp ? "http://" : "https://"
   const hosts = extractTrustedHosts(guards)
   const trustedHosts = hosts.length > 0 ? hosts : ["trusted.example"]
-  const urlRe = `(re.++ (str.to_re "${scheme}") (re.diff (re.++ ${AUTH_EDGE_RE} (re.* ${AUTH_CHAR_RE}) ${AUTH_EDGE_RE}) ${excludedAuthoritiesRe(trustedHosts)}) ${REST_RE})`
+  const hostRe = `(re.diff (re.union ${DOTTED_HOST_RE} ${IPV4_HOST_RE}) ${excludedAuthoritiesRe(trustedHosts)})`
+  const authRe = `(re.++ ${USERINFO_RE} ${hostRe} ${PORT_RE})`
+  const urlRe = `(re.++ (str.to_re "${scheme}") ${authRe} ${REST_RE})`
   const targetRe = guards.length === 0 ? urlRe : `(re.inter ${urlRe} ${guards.map(guardRegexSmt).join(" ")})`
   return ["(set-logic QF_S)", "(declare-const u String)", `(assert (str.in_re u ${targetRe}))`, "(check-sat)", "(get-model)"].join("\n")
 }

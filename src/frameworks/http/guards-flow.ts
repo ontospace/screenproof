@@ -19,6 +19,7 @@ import {
   type MutationKill,
 } from "../../verify/ts-dataflow"
 import { immutableParsedUrl, matchIdentities, pathModuleBinding, standardConstructor } from "./guard-identity"
+import { applyArgCallEffect, findArgCalls, type ArgCallEffect } from "./guard-helpers"
 import { extractAllowlistInit, matchSafeOriginAllowlistCall, matchSafeOriginTarget, type AllowlistInfo, type GuardResolver, type WeakStringGuard } from "./guards-smt"
 
 const SEP = "\u0001"
@@ -401,7 +402,8 @@ export const querySinkFact = async (
   sinkNode: TsNode,
   subjKey: string | undefined,
   kind: SinkKind,
-  isBenignCall: (n: TsNode) => boolean | Promise<boolean>
+  isBenignCall: (n: TsNode) => boolean | Promise<boolean>,
+  onArgCall?: (call: tsM.CallExpression, argIndex: number) => Promise<ArgCallEffect>
 ): Promise<SinkVerdict> => {
   const at = locateOp(flow, sinkNode)
   if (at === undefined) return { status: "inconclusive", reasons: ["sink not located on a reachable CFG path"], weak: [], defs: [] }
@@ -422,14 +424,28 @@ export const querySinkFact = async (
     }
     return add.size === 0 ? fact : { must: new Set([...fact.must, ...add]), esc: fact.esc }
   }
+  const argCallMemo = new Map<string, ArgCallEffect>()
   const transferOp = async (fact: FlowFact, op: CfgOp, bid: number, i: number): Promise<FlowFact> => {
     const kills = await filterAsync(flow.killsAt.get(`${bid}:${i}`) ?? [], async (k) => k.reason !== ESCAPE_REASON || !(await isBenignCall(k.node)))
-    if (kills.length === 0 && op.kind !== "def") return fact
     const dead = new Set(kills.map((k) => k.symbolId))
     if (op.kind === "def") dead.add(op.symbolId)
     const esc = new Map(fact.esc)
     for (const k of kills) if (k.reason === ESCAPE_REASON && !esc.has(k.symbolId)) esc.set(k.symbolId, k.reason)
-    return { must: new Set([...fact.must].filter((f) => !dead.has(subjOf(f)))), esc }
+    let next: FlowFact = kills.length === 0 && op.kind !== "def" ? fact : { must: new Set([...fact.must].filter((f) => !dead.has(subjOf(f)))), esc }
+    if (kind === "ssrf" && onArgCall !== undefined) {
+      for (const call of findArgCalls(ctx.prog.ts, op, sinkNode)) {
+        for (let aIdx = 0; aIdx < call.arguments.length; aIdx++) {
+          const arg = unwrapExpr(ctx.prog.ts, call.arguments[aIdx]!)
+          const argId = ctx.prog.ts.isIdentifier(arg) ? await ctx.prog.symbolId(arg) : undefined
+          if (argId === undefined || !aliases.has(argId)) continue
+          const memoKey = `${call.pos}:${aIdx}`
+          let effect = argCallMemo.get(memoKey)
+          if (effect === undefined) argCallMemo.set(memoKey, (effect = await onArgCall(call, aIdx)))
+          next = applyArgCallEffect(next, argId, effect)
+        }
+      }
+    }
+    return next
   }
   let atSink: FlowFact | undefined
   const res = await queryFactDominates<FlowFact>({

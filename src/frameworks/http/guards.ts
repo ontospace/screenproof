@@ -4,6 +4,8 @@ import type * as tsM from "../../lang/ts"
 import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../../verify/ast-utils"
 import type { SmtRunResult } from "../../verify/smt"
 import { getOrCreateDataflowProgram, type DataflowFile, type DataflowProgram } from "../../verify/ts-dataflow"
+import { resolveSourceFn } from "../server-flow/source"
+import { analyzeGuardHelperCall, isHttpRequestParam, type HelperAnalysisEnv } from "./guard-helpers"
 import {
   analyzeFunctionFlow,
   makeCollectionTrust,
@@ -17,17 +19,20 @@ import {
 } from "./guards-flow"
 import { isDeclaredFileOperation, isDeclaredOutbound, standardFunction } from "./guard-identity"
 import { collectRegisteredRoutes } from "./registrations"
-import { solveDynamicBasePathObs, solvePathObs, solveSsrfObs, type HttpGuardObligation, type HttpGuardOptions, type HttpGuardRuleId } from "./guards-smt"
+import { collectTrpcRoutes } from "./trpc-registrations"
+import { collectImportedProjectFiles } from "../../verify/auth-guard-imports"
+import { solveDynamicBasePathObs, solvePathObs, solveSsrfObs, type HttpGuardObligation, type HttpGuardOptions as BaseHttpGuardOptions, type HttpGuardRuleId } from "./guards-smt"
 
-export type { HttpGuardObligation, HttpGuardOptions, HttpGuardRuleId }
+export interface HttpGuardOptions extends BaseHttpGuardOptions {
+  readonly projectFiles?: readonly DataflowFile[]
+}
 
-const REQUEST_ROOTS = new Set(["req", "request", "ctx", "c"])
+export type { HttpGuardObligation, HttpGuardRuleId }
+
 const REQUEST_PROPS = new Set(["query", "params", "body", "headers", "url", "originalUrl", "path", "searchParams"])
-const REQ_PARAM_RE = /(?:url|target|endpoint|callback|redirect|dest|file|filepath|filename|path|slug)$/i
 const HTTP_SINKS = new Set(["fetch", "got", "axios"])
 const AXIOS_METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "request"])
 const FS_SINKS = new Set(["readFile", "readFileSync", "createReadStream", "writeFile", "writeFileSync", "sendFile", "open"])
-const ROUTE_METHODS = new Set(["get", "post", "put", "patch", "delete", "all", "use", "route"])
 const STR_WRAPS = new Set(["String", "decodeURIComponent", "decodeURI", "encodeURIComponent", "encodeURI"])
 const TAINT_METHODS = new Set([
   "toString",
@@ -52,6 +57,8 @@ interface Ctx {
   readonly sf: TsSourceFile
   readonly filePath: string
   readonly flowCtx: GuardFlowCtx
+  readonly helperEnv: HelperAnalysisEnv
+  readonly requestIds: Set<string>
   readonly tainted: Set<string>
   readonly responseIds: ReadonlySet<string>
   readonly memo: Map<string, SmtRunResult>
@@ -78,15 +85,34 @@ const isFnLike = (ts: TsModule, n: TsNode): n is tsM.FunctionLikeDeclaration =>
   ts.isGetAccessorDeclaration(n) ||
   ts.isSetAccessorDeclaration(n)
 
-const isRequestSourceCall = (ts: TsModule, e: tsM.CallExpression): boolean => {
+const isRequestSourceCall = async (c: Ctx, e: tsM.CallExpression): Promise<boolean> => {
+  const { ts } = c
   if (!ts.isPropertyAccessExpression(e.expression)) return false
-  const text = e.expression.getText()
-  return /\bc\.req\.(?:query|param|header|json|text)$/.test(text) || (e.expression.name.text === "get" && e.expression.expression.getText().includes("searchParams"))
+  const recv = unwrapExpr(ts, e.expression.expression)
+  if (e.expression.name.text === "get" && ts.isPropertyAccessExpression(recv) && recv.name.text === "searchParams") {
+    return (await isRequestRootExpr(c, recv.expression)) || (await isTainted(c, recv.expression))
+  }
+  const method = e.expression.name.text
+  if (
+    (method === "query" || method === "param" || method === "header" || method === "json" || method === "text" || method === "valid") &&
+    ts.isPropertyAccessExpression(recv) &&
+    recv.name.text === "req"
+  ) {
+    return await isRequestRootExpr(c, recv.expression)
+  }
+  return false
+}
+
+const isRequestRootExpr = async (c: Ctx, raw: TsExpression): Promise<boolean> => {
+  const id = rootIdentNode(c.ts, raw)
+  if (id === undefined) return false
+  const symId = await c.prog.symbolId(id)
+  return symId !== undefined && c.requestIds.has(symId)
 }
 
 const isTaintedCall = async (c: Ctx, e: tsM.CallExpression): Promise<boolean> => {
   const { ts } = c
-  if (isRequestSourceCall(ts, e)) return true
+  if (await isRequestSourceCall(c, e)) return true
   const callee = unwrapExpr(ts, e.expression)
   const arg0 = e.arguments[0]
   if (ts.isIdentifier(callee) && STR_WRAPS.has(callee.text)) return arg0 !== undefined && (await isTainted(c, arg0))
@@ -106,8 +132,8 @@ const isTainted = async (c: Ctx, raw: TsExpression): Promise<boolean> => {
   const { ts } = c
   const e = unwrapExpr(ts, raw)
   if (ts.isIdentifier(e)) return c.tainted.has((await c.prog.symbolId(e)) ?? "")
-  if (ts.isPropertyAccessExpression(e)) return (REQUEST_ROOTS.has(rootName(ts, e.expression)) && REQUEST_PROPS.has(e.name.text)) || (await isTainted(c, e.expression))
-  if (ts.isElementAccessExpression(e)) return (REQUEST_ROOTS.has(rootName(ts, e.expression)) && e.expression.getText().includes(".")) || (await isTainted(c, e.expression))
+  if (ts.isPropertyAccessExpression(e)) return (REQUEST_PROPS.has(e.name.text) && (await isRequestRootExpr(c, e.expression))) || (await isTainted(c, e.expression))
+  if (ts.isElementAccessExpression(e)) return (await isRequestRootExpr(c, e.expression)) || (await isTainted(c, e.expression))
   if (ts.isCallExpression(e)) return await isTaintedCall(c, e)
   if (ts.isNewExpression(e)) return ts.isIdentifier(e.expression) && e.expression.text === "URL" && e.arguments?.[0] !== undefined && (await isTainted(c, e.arguments[0]))
   if (ts.isAwaitExpression(e)) return await isTainted(c, e.expression)
@@ -116,40 +142,51 @@ const isTainted = async (c: Ctx, raw: TsExpression): Promise<boolean> => {
   return ts.isTemplateExpression(e) ? await someAsync(e.templateSpans, async (s) => await isTainted(c, s.expression)) : false
 }
 
-const isHandlerArg = (ts: TsModule, a: TsExpression): a is tsM.ArrowFunction | tsM.FunctionExpression => ts.isArrowFunction(a) || ts.isFunctionExpression(a)
-
-const collectHandlers = (ts: TsModule, sf: TsSourceFile): ReadonlySet<TsNode> => {
-  const out = new Set<TsNode>()
-  const visit = (n: TsNode): void => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ROUTE_METHODS.has(n.expression.name.text)) {
-      for (const a of n.arguments) if (isHandlerArg(ts, a)) out.add(a)
-    }
-    if (ts.isFunctionDeclaration(n) && n.body !== undefined) out.add(n)
-    ts.forEachChild(n, visit)
-  }
-  visit(sf)
-  return out
-}
-
-const seedTaint = async (c: Ctx, handlers: ReadonlySet<TsNode>): Promise<void> => {
+const seedTaint = async (c: Ctx, routeHandlers: ReadonlySet<TsNode>, allFns: readonly tsM.FunctionLikeDeclaration[]): Promise<void> => {
   const { ts, prog } = c
-  for (const h of handlers) {
+  for (const h of routeHandlers) {
     if (!isFnLike(ts, h)) continue
-    for (const p of h.parameters) {
-      const id = ts.isIdentifier(p.name) && (REQUEST_ROOTS.has(p.name.text) || REQ_PARAM_RE.test(p.name.text)) ? await prog.symbolId(p.name) : undefined
-      if (id !== undefined) c.tainted.add(id)
+    const reqParam = h.parameters[0]
+    const id = reqParam !== undefined && ts.isIdentifier(reqParam.name) ? await prog.symbolId(reqParam.name) : undefined
+    if (id !== undefined) {
+      c.requestIds.add(id)
+      c.tainted.add(id)
+    }
+  }
+  for (const fn of allFns) {
+    for (const p of fn.parameters) {
+      if (ts.isIdentifier(p.name) && (await isHttpRequestParam(prog, p))) {
+        const id = await prog.symbolId(p.name)
+        if (id !== undefined) {
+          c.requestIds.add(id)
+          c.tainted.add(id)
+        }
+      }
     }
   }
   const flows: (readonly [TsNode, TsExpression])[] = []
+  const calls: tsM.CallExpression[] = []
   const visit = (n: TsNode): void => {
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer !== undefined) flows.push([n.name, n.initializer])
     if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(unwrapExpr(ts, n.left))) flows.push([unwrapExpr(ts, n.left), n.right])
+    if (ts.isCallExpression(n)) calls.push(n)
     ts.forEachChild(n, visit)
   }
   visit(c.sf)
+  const localFnSet = new Set<TsNode>(allFns)
+  const callEdges: (readonly [TsNode, TsExpression])[] = []
+  for (const call of calls) {
+    const resolved = await resolveSourceFn(prog, call.expression)
+    if (resolved === undefined || !localFnSet.has(resolved)) continue
+    for (let i = 0; i < call.arguments.length; i++) {
+      const param = resolved.parameters[i]
+      if (param !== undefined && ts.isIdentifier(param.name)) callEdges.push([param.name, call.arguments[i]!])
+    }
+  }
+  const allEdges = [...flows, ...callEdges]
   for (let changed = true, round = 0; changed && round < 32; round++) {
     changed = false
-    for (const [lhs, rhs] of flows) {
+    for (const [lhs, rhs] of allEdges) {
       const id = await prog.symbolId(lhs)
       if (id !== undefined && !c.tainted.has(id) && (await isTainted(c, rhs))) {
         c.tainted.add(id)
@@ -196,7 +233,15 @@ const inconclusiveOb = (c: Ctx, ruleId: HttpGuardRuleId, line: number, symbol: s
 }
 
 const verdictFor = async (c: Ctx, flow: FunctionFlow, call: tsM.CallExpression, arg: TsExpression, kind: "ssrf" | "path"): Promise<SinkVerdict> =>
-  await querySinkFact(c.flowCtx, flow, call, await subjectKey(c, arg), kind, async (n) => await isBenignCall(c, n))
+  await querySinkFact(
+    c.flowCtx,
+    flow,
+    call,
+    await subjectKey(c, arg),
+    kind,
+    async (n) => await isBenignCall(c, n),
+    kind === "ssrf" ? async (helperCall, argIdx) => await analyzeGuardHelperCall(c.helperEnv, helperCall, argIdx) : undefined
+  )
 
 const checkSsrf = async (c: Ctx, flow: FunctionFlow, call: tsM.CallExpression, arg: TsExpression): Promise<void> => {
   if (c.opts.enabledRuleIds !== undefined && !c.opts.enabledRuleIds.has("http/ssrf-url-bypass")) return
@@ -358,28 +403,52 @@ const dataflowFilesFor = (sf: TsSourceFile, filePath: string): readonly Dataflow
 
 /** Extract and Z3 QF_S verify SSRF URL and path traversal guard obligations for one source file. */
 export const extractHttpGuardObligations = async (ts: TsModule, sf: TsSourceFile, filePath: string, opts: HttpGuardOptions = {}): Promise<readonly HttpGuardObligation[]> => {
-  const prog = await getOrCreateDataflowProgram(ts, dataflowFilesFor(sf, filePath))
+  const files = opts.projectFiles !== undefined ? await collectImportedProjectFiles(ts, filePath, sf.text, opts.projectFiles) : []
+  const prog = await getOrCreateDataflowProgram(ts, files.length > 1 ? files : dataflowFilesFor(sf, filePath))
   const psf = prog.getSourceFile(filePath)
   if (psf === undefined) return []
-  const trust = await makeCollectionTrust(prog, psf)
-  const flowCtx: GuardFlowCtx = { prog, sf: psf, resolver: makeGuardResolver(prog), trustedCollection: async (k) => await trust(flowCtx, k) }
+  const trustByFile = new Map<TsSourceFile, (ctx: GuardFlowCtx, key: string) => Promise<boolean>>()
+  const trustFor = async (file: TsSourceFile, key: string): Promise<boolean> => {
+    let fn = trustByFile.get(file)
+    if (fn === undefined) {
+      fn = await makeCollectionTrust(prog, file)
+      trustByFile.set(file, fn)
+    }
+    return await fn({ prog, sf: file, resolver, trustedCollection: async (k) => await trustFor(file, k) }, key)
+  }
+  const resolver = makeGuardResolver(prog)
+  const flowCtx: GuardFlowCtx = { prog, sf: psf, resolver, trustedCollection: async (k) => await trustFor(psf, k) }
+  const helperEnv: HelperAnalysisEnv = {
+    prog,
+    resolver,
+    analyzeFlow: async (fn) => await analyzeFunctionFlow(prog, fn),
+    trustedCollection: async (file, key) => await trustFor(file, key),
+    isBenignCall: async (n) => await isBenignCall(c, n),
+    visiting: new Set(),
+  }
   const responses = new Set<string>()
-  for (const route of (await collectRegisteredRoutes(prog, psf)).routes) {
-    if (route.dialect !== "express") continue
+  const routeHandlers = new Set<TsNode>()
+  const registry = await collectRegisteredRoutes(prog, psf)
+  for (const route of registry.routes) {
     for (const handler of [route.handler, ...route.middleware]) {
+      if (handler.fn !== undefined) routeHandlers.add(handler.fn)
+      if (route.dialect !== "express") continue
       const param = handler.fn?.parameters[1]
       const id = param !== undefined && prog.ts.isIdentifier(param.name) ? await prog.symbolId(param.name) : undefined
       if (id !== undefined) responses.add(id)
     }
   }
-  const c: Ctx = { prog, ts: prog.ts, sf: psf, filePath, flowCtx, tainted: new Set(), responseIds: responses, memo: new Map(), opts, out: [] }
-  await seedTaint(c, collectHandlers(c.ts, psf))
+  for (const route of await collectTrpcRoutes(prog, psf)) {
+    if (route.handler.fn !== undefined) routeHandlers.add(route.handler.fn)
+  }
+  const c: Ctx = { prog, ts: prog.ts, sf: psf, filePath, flowCtx, helperEnv, requestIds: new Set(), tainted: new Set(), responseIds: responses, memo: new Map(), opts, out: [] }
   const fns: tsM.FunctionLikeDeclaration[] = []
   const visit = (n: TsNode): void => {
     if (isFnLike(c.ts, n) && n.body !== undefined) fns.push(n)
     c.ts.forEachChild(n, visit)
   }
   visit(psf)
+  await seedTaint(c, routeHandlers, fns)
   for (const fn of fns) await checkFunction(c, fn)
   return c.out
 }

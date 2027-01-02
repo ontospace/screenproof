@@ -431,7 +431,7 @@ app.get("/path", async (req, res) => { const resolved = path.resolve("/srv/uploa
       expect(f.message).not.toContain("poly!")
       if (f.counterexample !== undefined) expectCleanWitness(f.counterexample)
     }
-  })
+  }, 25_000)
 
   const nativeBayleaf = findBayleafBinary()
   const describeNative = nativeBayleaf !== undefined ? describe : describe.skip

@@ -4,7 +4,7 @@ import type { FrameworkPlugin, FrameworkRuleSpec, FrameworkSourceFile, Framework
 import { hasHttpImportCue, type HttpAstObligation } from "./extract"
 import type { HttpGuardObligation } from "./guards"
 
-const ROUTE_CUE = /\b(?:get|head|options|post|put|patch|delete|all|use|route|mutation|addHook)\s*\(/
+const ROUTE_CUE = /\b(?:get|head|options|post|put|patch|delete|all|use|route|openapi|mutation|addHook|trpcServer)\s*\(/
 const isHttpCandidate = (f: FrameworkSourceFile, onlyFiles: ReadonlySet<string> | undefined): boolean =>
   inScope(f.path, onlyFiles) && (hasHttpImportCue(f.code) || ROUTE_CUE.test(f.code))
 
@@ -58,8 +58,13 @@ export const HTTP_CATALOG_RULES: readonly FrameworkRuleSpec[] = [
 const hasHttpCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
   ctx.codeFiles.some((f) => hasHttpImportCue(f.code)) && ctx.codeFiles.some((f) => isHttpCandidate(f, ctx.onlyFiles))
 
-const makeGuardOpts = (ctx: FrameworkVerifyContext, cache: import("../../verify/cache").VcCache): import("./guards").HttpGuardOptions => ({
+const makeGuardOpts = (
+  ctx: FrameworkVerifyContext,
+  cache: import("../../verify/cache").VcCache,
+  projectFiles: readonly { readonly path: string; readonly code: string }[]
+): import("./guards").HttpGuardOptions => ({
   cache,
+  projectFiles,
   ...(ctx.enabledRuleIds !== undefined ? { enabledRuleIds: ctx.enabledRuleIds } : {}),
   ...(ctx.skipSmt !== undefined ? { skipSmt: ctx.skipSmt } : {}),
   ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
@@ -81,7 +86,7 @@ const extractFileObligations = async (
   const sf = f.sourceFile ?? (await getCachedAst(ts, ctx.astCache, f.path, f.code))
   const authFunctions = readAuthFunctions(ctx)
   const astObs = await extractHttpAstObligations(ts, sf, f.path, { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles })
-  const guardObs = hasHttpImportCue(f.code) ? await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache)) : []
+  const guardObs = hasHttpImportCue(f.code) ? await extractHttpGuardObligations(ts, sf, f.path, makeGuardOpts(ctx, cache, projectFiles)) : []
   return [...astObs, ...guardObs].filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
 }
 

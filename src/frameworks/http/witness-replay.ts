@@ -58,6 +58,14 @@ export const extractTrustedOrigins = (guards: readonly WeakStringGuard[]): reado
   return [...origins]
 }
 
+const isNonDegenerateHost = (hostname: string): boolean => {
+  if (hostname === "localhost") return true
+  if (hostname.startsWith("[") && hostname.endsWith("]")) return hostname.length > 2 && /^[0-9a-f:.]+$/i.test(hostname.slice(1, -1))
+  if (hostname.includes(":")) return true
+  if (!hostname.includes(".") || hostname.startsWith(".") || hostname.endsWith(".") || hostname.includes("..")) return false
+  return hostname.split(".").every((label) => label.length > 0 && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
+}
+
 /** Replay a candidate SSRF URL witness against weak guards and RFC 3986 / WHATWG URL parsing. */
 export const validateSsrfWitness = (witness: string, guards: readonly WeakStringGuard[]): boolean => {
   if (witness.length === 0 || hasCtrlOrSpace(witness)) return false
@@ -70,7 +78,7 @@ export const validateSsrfWitness = (witness: string, guards: readonly WeakString
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false
   const hostname = parsed.hostname.toLowerCase()
-  if (hostname.length === 0) return false
+  if (hostname.length === 0 || !isNonDegenerateHost(hostname)) return false
   for (const trusted of extractTrustedHosts(guards)) {
     if (hostname === trusted) return false
   }

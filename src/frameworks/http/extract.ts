@@ -32,7 +32,8 @@ export interface HttpAstObligation {
   readonly incompleteReason?: string
 }
 
-const HTTP_IMPORT_RE = /["'](?:express|fastify|hono|koa|koa-router|@koa\/router|@trpc\/server)(?:\/[^"']*)?["']/
+const HTTP_IMPORT_RE =
+  /["'](?:express|fastify|fastify-plugin|@fastify\/type-provider-typebox|hono|@hono\/zod-openapi|@hono\/trpc-server|koa|koa-router|@koa\/router|@trpc\/server)(?:\/[^"']*)?["']/
 const MUTATING_METHODS = new Set(["post", "put", "patch", "delete", "all"])
 const VERB_MAP: Readonly<Record<string, HttpVerb>> = { get: "GET", head: "HEAD", options: "OPTIONS", post: "POST", put: "PUT", patch: "PATCH", delete: "DELETE" }
 

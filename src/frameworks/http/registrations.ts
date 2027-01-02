@@ -6,6 +6,7 @@ import { resolveLocalTsImport, unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { constInitializer, declarationOf, moduleExportOf, resolveSourceFn, staticMemberName } from "../server-flow/source"
 import { isFunction, siteOf, type FlowFunction } from "../server-flow/types"
+import { importedTypeOf } from "./guard-helpers"
 
 export type HttpDialect = "express" | "fastify" | "hono" | "koa" | "trpc"
 const ROUTE_METHODS = new Set(["get", "head", "options", "post", "put", "patch", "delete", "all"])
@@ -34,17 +35,52 @@ export interface RegisteredRoute {
   readonly registrationUncertainty?: string
 }
 
+export interface TrpcMount {
+  readonly call: ts.CallExpression
+  readonly prefix: string | undefined
+  readonly routerExpr: ts.Expression
+}
+
 export interface RouteRegistry {
   readonly routes: readonly RegisteredRoute[]
   readonly expressErrors: readonly { readonly routerId: string; readonly call: ts.CallExpression }[]
+  readonly trpcMounts?: readonly TrpcMount[]
+}
+
+const FASTIFY_PLUGIN_TYPES: Readonly<Record<string, ReadonlySet<string>>> = {
+  fastify: new Set(["FastifyPluginAsync", "FastifyPluginCallback"]),
+  "@fastify/type-provider-typebox": new Set(["FastifyPluginAsyncTypebox", "FastifyPluginCallbackTypebox"]),
 }
 
 const importedDialect = (module: string, name: string, construct: boolean): HttpDialect | undefined => {
   if (module === "express" && !construct && (name === "default" || name === "*" || name === "Router")) return "express"
   if (module === "fastify" && !construct && (name === "default" || name === "*" || name === "fastify")) return "fastify"
   if ((module === "hono" || module.startsWith("hono/")) && construct && name === "Hono") return "hono"
+  if (module === "@hono/zod-openapi" && construct && name === "OpenAPIHono") return "hono"
   if (KOA_ROUTERS.has(module) && construct && (name === "default" || name === "*")) return "koa"
   return undefined
+}
+
+const isFastifyTypeRef = async (prog: DataflowProgram, typeNode: ts.TypeNode | undefined, kinds: Readonly<Record<string, ReadonlySet<string>>>): Promise<boolean> => {
+  const { ts } = prog
+  if (typeNode === undefined) return false
+  if (ts.isParenthesizedTypeNode(typeNode)) return await isFastifyTypeRef(prog, typeNode.type, kinds)
+  if (!ts.isTypeReferenceNode(typeNode) || !ts.isIdentifier(typeNode.typeName)) return false
+  const api = (await moduleExportOf(prog, typeNode.typeName)) ?? (await importedTypeOf(prog, typeNode.typeName))
+  return api !== undefined && kinds[api.module]?.has(api.name) === true
+}
+
+const isFastifyPluginFn = async (prog: DataflowProgram, node: ts.Node): Promise<boolean> => {
+  const { ts } = prog
+  if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node) && !ts.isFunctionDeclaration(node)) return false
+  const firstParam = node.parameters[0]
+  if (firstParam !== undefined && (await isFastifyTypeRef(prog, firstParam.type, { fastify: new Set(["FastifyInstance"]) }))) return true
+  const parent = node.parent
+  if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.initializer === node && (await isFastifyTypeRef(prog, parent.type, FASTIFY_PLUGIN_TYPES))) return true
+  if (parent !== undefined && (ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) && parent.expression === node) {
+    if (await isFastifyTypeRef(prog, parent.type, FASTIFY_PLUGIN_TYPES)) return true
+  }
+  return false
 }
 
 const stringValue = async (prog: DataflowProgram, expr: ts.Expression | undefined, seen = new Set<ts.Node>()): Promise<string | undefined> => {
@@ -65,14 +101,17 @@ const callMember = (prog: DataflowProgram, expr: ts.Expression): { readonly recv
   return name !== undefined && (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) ? { recv: callee.expression, name } : undefined
 }
 
-const routerFor = async (prog: DataflowProgram, raw: ts.Expression, seen = new Set<ts.Node>()): Promise<Router | undefined> => {
+const routerFor = async (prog: DataflowProgram, raw: ts.Expression, pluginRouters: ReadonlyMap<string, Router>, seen = new Set<ts.Node>()): Promise<Router | undefined> => {
   const { ts } = prog
   const expr = unwrapExpr(ts, raw)
   if (seen.has(expr) || seen.size >= 12) return undefined
   seen.add(expr)
   if (ts.isIdentifier(expr)) {
+    const symId = await prog.symbolId(expr)
+    const plugged = symId !== undefined ? pluginRouters.get(symId) : undefined
+    if (plugged !== undefined) return plugged
     const init = constInitializer(prog, await declarationOf(prog, expr))
-    return init === undefined ? undefined : await routerFor(prog, init, seen)
+    return init === undefined ? undefined : await routerFor(prog, init, pluginRouters, seen)
   }
   if (!ts.isCallExpression(expr) && !ts.isNewExpression(expr)) return undefined
   const api = await moduleExportOf(prog, expr.expression)
@@ -85,7 +124,7 @@ const routerFor = async (prog: DataflowProgram, raw: ts.Expression, seen = new S
   }
   const member = callMember(prog, expr.expression)
   if (member === undefined || !ts.isCallExpression(expr)) return undefined
-  const router = await routerFor(prog, member.recv, seen)
+  const router = await routerFor(prog, member.recv, pluginRouters, seen)
   if (router?.dialect === "express" && member.name === "route") {
     const path = await stringValue(prog, expr.arguments[0])
     return path === undefined ? undefined : { ...router, chainedPath: path }
@@ -144,6 +183,8 @@ export const collectRegisteredRoutes = async (prog: DataflowProgram, sf: ts.Sour
   const { ts } = prog
   const routes: RegisteredRoute[] = []
   const expressErrors: RouteRegistry["expressErrors"][number][] = []
+  const trpcMounts: TrpcMount[] = []
+  const pluginRouters = new Map<string, Router>()
   const uses = new Map<string, RegisteredMiddleware[]>()
   const caseModes = new Map<string, boolean | undefined>()
   const putUse = (router: Router, prefix: string | undefined, args: readonly HandlerArg[], conditional: boolean): void => {
@@ -178,9 +219,27 @@ export const collectRegisteredRoutes = async (prog: DataflowProgram, sf: ts.Sour
   const register = async (call: ts.CallExpression, conditional: boolean): Promise<void> => {
     const member = callMember(prog, call.expression)
     if (member === undefined) return
-    const router = await routerFor(prog, member.recv)
+    const router = await routerFor(prog, member.recv, pluginRouters)
     if (router === undefined) return
     const first = call.arguments[0]
+    if (router.dialect === "hono" && member.name === "openapi" && first !== undefined && call.arguments[1] !== undefined) {
+      const routeDef = unwrapExpr(ts, first)
+      const resolvedDef = ts.isIdentifier(routeDef) ? constInitializer(prog, await declarationOf(prog, routeDef)) : routeDef
+      const defExpr = resolvedDef !== undefined ? unwrapExpr(ts, resolvedDef) : undefined
+      if (defExpr !== undefined && ts.isCallExpression(defExpr)) {
+        const api = await moduleExportOf(prog, defExpr.expression)
+        if (api?.module === "@hono/zod-openapi" && api.name === "createRoute") {
+          const cfg = properties(prog, defExpr.arguments[0])
+          const method = (await stringValue(prog, cfg?.get("method")))?.toLowerCase()
+          const path = await stringValue(prog, cfg?.get("path"))
+          const mwExpr = cfg?.get("middleware")
+          const mwArgs = mwExpr !== undefined ? await handlerArgs(prog, [mwExpr]) : []
+          const handler = await handlerArgs(prog, [call.arguments[1]])
+          if (method !== undefined && ROUTE_METHODS.has(method)) route(call, router, method, path, [...mwArgs, ...handler], conditional)
+        }
+      }
+      return
+    }
     if (router.dialect === "express" && ["enable", "disable", "set"].includes(member.name) && (await stringValue(prog, first)) === "case sensitive routing") {
       const value = call.arguments[1]
       caseModes.set(
@@ -193,7 +252,21 @@ export const collectRegisteredRoutes = async (prog: DataflowProgram, sf: ts.Sour
       const path = await stringValue(prog, first)
       const omitted = first !== undefined && ((await resolveSourceFn(prog, first)) !== undefined || (ts.isIdentifier(first) && (await declarationOf(prog, first)) === undefined))
       const hasPath = path !== undefined || (!omitted && first !== undefined && (ts.isRegularExpressionLiteral(first) || call.arguments.length > 1))
-      const args = await handlerArgs(prog, call.arguments.slice(hasPath ? 1 : 0))
+      const rawSlice = call.arguments.slice(hasPath ? 1 : 0)
+      const middlewareSlice: ts.Expression[] = []
+      for (const rawArg of rawSlice) {
+        const arg = unwrapExpr(ts, rawArg)
+        if (router.dialect === "hono" && ts.isCallExpression(arg)) {
+          const api = await moduleExportOf(prog, arg.expression)
+          if (api?.module === "@hono/trpc-server" && api.name === "trpcServer") {
+            const routerExpr = properties(prog, arg.arguments[0])?.get("router")
+            if (routerExpr !== undefined && call.getSourceFile() === sf) trpcMounts.push({ call, prefix: path, routerExpr })
+            continue
+          }
+        }
+        middlewareSlice.push(rawArg)
+      }
+      const args = await handlerArgs(prog, middlewareSlice)
       if (call.getSourceFile() === sf && router.dialect === "express" && args.some((a) => a.fn?.parameters.length === 4)) expressErrors.push({ routerId: router.id, call })
       const nonErrorHandlers = router.dialect === "express" ? args.filter((a) => a.fn?.parameters.length !== 4) : args
       if (nonErrorHandlers.length > 0) putUse(router, hasPath ? (router.dialect === "hono" && path === "*" ? "/" : path) : "/", nonErrorHandlers, conditional)
@@ -235,17 +308,30 @@ export const collectRegisteredRoutes = async (prog: DataflowProgram, sf: ts.Sour
     }
     route(call, router, member.name, router.chainedPath ?? (await stringValue(prog, first)), [...fastifyHooks, ...(await handlerArgs(prog, args))], conditional)
   }
-  const visit = async (node: ts.Node, conditional: boolean): Promise<void> => {
-    if (isFunction(ts, node) || ts.isClassLike(node)) return
+  const visit = async (node: ts.Node, conditional: boolean, insidePlugin = false): Promise<void> => {
+    if (ts.isClassLike(node)) return
+    if (isFunction(ts, node)) {
+      if (insidePlugin) return
+      if (await isFastifyPluginFn(prog, node)) {
+        const param = (node as ts.FunctionLikeDeclaration).parameters[0]
+        const paramId = param !== undefined && ts.isIdentifier(param.name) ? await prog.symbolId(param.name) : undefined
+        const body = (node as ts.FunctionLikeDeclaration).body
+        if (paramId !== undefined && body !== undefined) {
+          pluginRouters.set(paramId, { dialect: "fastify", id: siteOf(param!) })
+          await visit(body, conditional, true)
+        }
+      }
+      return
+    }
     if (ts.isIfStatement(node)) {
       const fixed = await prog.isKnownConstantBool(node.expression)
-      await visit(node.expression, conditional)
-      if (fixed !== false) await visit(node.thenStatement, conditional || fixed === undefined)
-      if (fixed !== true && node.elseStatement !== undefined) await visit(node.elseStatement, conditional || fixed === undefined)
+      await visit(node.expression, conditional, insidePlugin)
+      if (fixed !== false) await visit(node.thenStatement, conditional || fixed === undefined, insidePlugin)
+      if (fixed !== true && node.elseStatement !== undefined) await visit(node.elseStatement, conditional || fixed === undefined, insidePlugin)
       return
     }
     const uncertain = conditional || ts.isIterationStatement(node, false) || ts.isTryStatement(node) || ts.isSwitchStatement(node) || ts.isConditionalExpression(node)
-    await forEachChildAsync(node, async (child) => await visit(child, uncertain))
+    await forEachChildAsync(node, async (child) => await visit(child, uncertain, insidePlugin))
     if (ts.isCallExpression(node)) await register(node, uncertain)
   }
   const files = new Set(prog.program.getSourceFiles().map((file) => file.fileName.replace(/^\//, "")))
@@ -271,5 +357,5 @@ export const collectRegisteredRoutes = async (prog: DataflowProgram, sf: ts.Sour
     await visit(file, cyclic)
   }
   await initialize(sf)
-  return { routes, expressErrors }
+  return { routes, expressErrors, trpcMounts }
 }
