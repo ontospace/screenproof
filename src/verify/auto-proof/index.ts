@@ -1,4 +1,5 @@
 // Public entry point for zero-annotation TypeScript proofs.
+import { CompilerAbortedError } from "../../lang/ts/client"
 import { isCodeRel, loadTypeScript, type TsSourceFile } from "../ast-utils"
 import { resolvePoolConcurrency } from "../pool"
 import { createVcCache } from "../cache"
@@ -37,7 +38,28 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
   if (opts.signal?.aborted)
     return { ...none, trustBoundary: [{ surface: "auto-proof:cancelled", reason: "Auto-proof was cancelled during module resolution.", mitigation: "Run auto-proof again." }] }
   const chosen = linked?.files ?? batch
-  const program = await getOrCreateDataflowProgram(ts, chosen)
+  const cancelledResult = (reason: string): AutoProofResult => ({
+    ...none,
+    findings: AUTO_PROOF_RULE_IDS.filter((id) => !opts.enabledRuleIds || opts.enabledRuleIds.has(id)).map((code) => ({
+      code,
+      location: chosen[0]?.path ?? ".",
+      severity: "inconclusive" as const,
+      level: "unverified" as const,
+      message: reason,
+    })),
+    trustBoundary: [{ surface: "auto-proof:cancelled", reason, mitigation: "Run auto-proof again." }],
+  })
+  let program: Awaited<ReturnType<typeof getOrCreateDataflowProgram>>
+  try {
+    program = await getOrCreateDataflowProgram(ts, chosen, {
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.astCache ? { astCache: opts.astCache } : {}),
+    })
+  } catch (error) {
+    if (!(error instanceof CompilerAbortedError)) throw error
+    return cancelledResult("Auto-proof was cancelled during dataflow program lowering.")
+  }
+  if (opts.signal?.aborted) return cancelledResult("Auto-proof was cancelled after dataflow program lowering.")
   const all: TsSourceFile[] = []
   const paths = new Map<TsSourceFile, string>()
   for (const f of chosen) {

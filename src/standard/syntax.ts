@@ -1,5 +1,5 @@
 import { analysisFailure } from "../kernel/analysis-isolation"
-import { CompilerLostError, syntaxErrorsOf } from "../lang/ts"
+import { CompilerAbortedError, CompilerLostError, syntaxErrorsOf } from "../lang/ts"
 import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
 import type { ReceiptFinding } from "../receipt"
 import { getCachedAst, loadTypeScript } from "../verify/ast-utils"
@@ -122,8 +122,22 @@ export const syntax = Object.assign(batch("syntax", definitions, "syntax", synta
     try {
       return await syntaxPass({ ...input, enabledRuleIds })
     } catch (error) {
-      if (!(error instanceof CompilerLostError)) throw error
-      const lost = definitions.filter(({ id }) => enabledRuleIds.has(id)).map(({ id }) => analysisFailure(id, input.project.rootDir, error))
+      if (!(error instanceof CompilerLostError) && !(error instanceof CompilerAbortedError)) throw error
+      const cancelled = error instanceof CompilerAbortedError || input.signal?.aborted === true
+      const lost = definitions
+        .filter(({ id }) => enabledRuleIds.has(id))
+        .map(({ id }) =>
+          cancelled
+            ? {
+                code: id,
+                location: input.project.rootDir,
+                severity: "inconclusive" as const,
+                level: "unverified" as const,
+                message: "Analysis was cancelled before completion.",
+                meta: { analysisFailure: true },
+              }
+            : analysisFailure(id, input.project.rootDir, error)
+        )
       return { findings: lost, proved: [], trustBoundary: [], coveredRuleIds: new Set() }
     }
   },

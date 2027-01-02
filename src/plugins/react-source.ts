@@ -1,6 +1,7 @@
 import { defineCompilerPlugin, emptyAnalysis, type AnalysisInput, type AnalysisReport } from "../kernel/analysis"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
+import { CompilerAbortedError } from "../lang/ts/client"
 import { isCodeRel, isTsxRel, loadTypeScript } from "../verify/ast-utils"
 import { REACT_CODE_TO_RULE } from "../verify/formal-cues"
 import type { ReactTreeReport, ReactVerificationReport } from "../verify/react/types"
@@ -46,7 +47,36 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
       })),
     }
   const { codeFiles: files, missing } = sourceIndex(input)
-  const program = await getOrCreateDataflowProgram(ts, files)
+  if (input.signal?.aborted)
+    return {
+      ...emptyAnalysis(),
+      findings: [...enabledRuleIds].map((code) => ({
+        code,
+        location: project.rootDir,
+        message: "React analysis was cancelled before lowering.",
+        severity: "inconclusive" as const,
+        level: "unverified" as const,
+      })),
+    }
+  let program: Awaited<ReturnType<typeof getOrCreateDataflowProgram>>
+  try {
+    program = await getOrCreateDataflowProgram(ts, files, {
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.astCache ? { astCache: input.astCache } : {}),
+    })
+  } catch (error) {
+    if (!(error instanceof CompilerAbortedError)) throw error
+    return {
+      ...emptyAnalysis(),
+      findings: [...enabledRuleIds].map((code) => ({
+        code,
+        location: project.rootDir,
+        message: "React analysis was cancelled during dataflow program lowering.",
+        severity: "inconclusive" as const,
+        level: "unverified" as const,
+      })),
+    }
+  }
   for (const location of missing)
     for (const code of enabledRuleIds)
       findings.push({ code, location, message: "The project source was unavailable during React lowering.", severity: "inconclusive", level: "unverified" })
@@ -111,31 +141,58 @@ const verify = async (input: AnalysisInput, api: ReactApi, portable: boolean): P
     }
     if (report.checked.length) for (const item of report.trustBoundary) trust.set(item.surface, item)
   }
-  if ([...enabledRuleIds].some((id) => id !== provider))
+  const componentRules = [...enabledRuleIds].filter((id) => id !== provider)
+  if (componentRules.length > 0)
     for (const f of files) {
-      if (!inScope(f.path) || input.signal?.aborted) continue
+      if (input.signal?.aborted) {
+        for (const code of componentRules)
+          findings.push({ code, location: f.path, message: "React analysis was cancelled before all components were checked.", severity: "inconclusive", level: "unverified" })
+        break
+      }
+      if (!inScope(f.path)) continue
       if (!isTsxRel(f.path) && !/react|preact|\buse[A-Z]/.test(f.code)) continue
       const result = await api.verifyReactComponent(f.code, { ...options, fileName: f.path })
       consume(result, f.path, false)
     }
   if (enabledRuleIds.has(provider)) {
-    const configured = input.options?.get(provider)?.["rootComponent"]
-    const mounts =
-      typeof configured === "string"
-        ? [{ root: configured, file: input.entry ?? project.rootDir }]
-        : await findMountedRoots(
-            program,
-            files.map((f) => f.path)
-          )
-    const components = files.map((f) => ({ fileName: f.path, source: f.code, name: f.path }))
-    const seen = new Set<string>()
-    for (const { root, file } of mounts) {
-      if (seen.has(root) || input.signal?.aborted) continue
-      seen.add(root)
-      const tree = await api.verifyReactTree({ ...options, compositionOnly: true, components, rootComponent: root })
-      consume(tree, file, true)
+    if (input.signal?.aborted) {
+      findings.push({
+        code: provider,
+        location: project.rootDir,
+        message: "React provider analysis was cancelled before mounted roots were checked.",
+        severity: "inconclusive",
+        level: "unverified",
+      })
+    } else {
+      const configured = input.options?.get(provider)?.["rootComponent"]
+      const mounts =
+        typeof configured === "string"
+          ? [{ root: configured, file: input.entry ?? project.rootDir }]
+          : await findMountedRoots(
+              program,
+              files.map((f) => f.path)
+            )
+      const components = files.map((f) => ({ fileName: f.path, source: f.code, name: f.path }))
+      const seen = new Set<string>()
+      for (const { root, file } of mounts) {
+        if (input.signal?.aborted) {
+          findings.push({
+            code: provider,
+            location: file,
+            message: "React provider analysis was cancelled before all mounted roots were checked.",
+            severity: "inconclusive",
+            level: "unverified",
+          })
+          break
+        }
+        if (seen.has(root)) continue
+        seen.add(root)
+        const tree = await api.verifyReactTree({ ...options, compositionOnly: true, components, rootComponent: root })
+        consume(tree, file, true)
+      }
     }
   }
+  for (const f of findings) if (f.severity === "inconclusive") coveredRuleIds.delete(f.code)
   return { findings, proved, coveredRuleIds, trustBoundary: [...trust.values()] }
 }
 

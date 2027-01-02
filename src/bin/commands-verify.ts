@@ -1,4 +1,5 @@
 // Unified verification CLI commands (check, prove) with step opt-outs, auto-fuzz, optional crawl, autofix, baselines, and VC cache.
+import { CompilerAbortedError, closeCompiler } from "../lang/ts/client"
 import { scanExtensions } from "../kernel/project-sources"
 import { existsSync, statSync } from "node:fs"
 import { resolve } from "node:path"
@@ -237,6 +238,9 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
   const { loaded, chart, baselineSet } = inputs
 
   const deadline = createDeadlineSignal(callerSignal, cli.maxDuration)
+  const onDeadlineAbort = (): void => void closeCompiler().catch(() => undefined)
+  if (deadline.signal.aborted) onDeadlineAbort()
+  else deadline.signal.addEventListener("abort", onDeadlineAbort, { once: true })
   try {
     const discovered = await activateDiscoveredPlugins(resolveTargetDir(absTarget, isSingleFile), resolveEffectiveConfig(loaded.config, cli.profile))
     try {
@@ -362,83 +366,70 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
                 ...(chart !== undefined ? { statechart: chart } : {}),
                 signal: deadline.signal,
               })
-        const [[projectRes, formalRes, extractRes, deepRes, fuzzRes], crawlRes, standaloneProveRes] = await Promise.all([
-          runAnalysisPhases(phaseInput),
-          crawlTask(),
-          runStandaloneProveTask(phaseInput),
-        ])
-        if (standaloneProveRes.cancelled || crawlRes?.status === "cancelled") return EXIT_CANCELLED
-        if (crawlRes?.status === "skipped-needs-chromium") crawlMissingChromium = isStrict(cli) || cli.strictLayout || cli.engine === "chromium"
-        if (crawlRes?.status === "completed")
-          crawlHtml = { engine: crawlRes.engine, geometry: crawlRes.geometry, ...(crawlRes.crawl !== undefined ? { crawl: crawlRes.crawl } : {}) }
-
-        const { receipt: rawReceipt } = projectRes
-        runnerInconclusive = projectRes.inconclusive
-        const coveredRules = new Set([...formalRes.coveredRuleIds, ...extractRes.coveredRuleIds, ...deepRes.coveredRuleIds])
-        const offIds = ruleSelection.active ? resolvedPlans.filter((p) => !ruleSelection.selectedRuleIds.has(p.rule.id)).map((p) => p.rule.id) : []
-        const offOverrides = Object.fromEntries(offIds.map((id) => [id, "off" as const]))
-        const pluginReceipt =
-          skips.plugins || deadline.signal.aborted
-            ? EMPTY_RECEIPT_PARTS
-            : await runRules({
-                target,
-                project: snapshot,
-                coveredSourceRuleIds: coveredRules,
-                config: {
-                  ...effectiveConfig,
-                  rules: { ...effectiveConfig.rules, ...turnOn, ...offOverrides },
-                  ...(solverTimeoutMs !== undefined ? { engines: { ...effectiveConfig.engines, smtTimeoutMs: solverTimeoutMs } } : {}),
-                },
-                builtInPlugins: portableModels,
-                providers: createVerifyProviders({ ...(vcCache !== undefined ? { cache: vcCache } : {}), signal: deadline.signal }),
-              })
-
-        const crawlFindings = crawlRes ? crawlRes.findings : []
-        const crawlProved = crawlRes?.status === "completed" ? crawlRes.proved : []
-        const crawlTrust = crawlRes?.status === "completed" ? crawlRes.trustBoundary : []
-
-        findings = applyConfigSeverities(
-          [
-            ...formalRes.findings,
-            ...extractRes.findings,
-            ...deepRes.findings,
-            ...pluginReceipt.findings,
-            ...fuzzRes.findings,
-            ...standaloneProveRes.findings,
-            ...crawlFindings,
-            ...rawReceipt.findings,
-          ],
-          effectiveConfig,
-          ruleSeverityMap
-        )
-        proved = [
-          ...formalRes.proved,
-          ...extractRes.proved,
-          ...deepRes.proved,
-          ...pluginReceipt.proved,
-          ...fuzzRes.proved,
-          ...standaloneProveRes.proved,
-          ...crawlProved,
-          ...rawReceipt.proved,
-        ]
-        trustBoundary = [
-          ...formalRes.trustBoundary,
-          ...extractRes.trustBoundary,
-          ...deepRes.trustBoundary,
-          ...pluginReceipt.trustBoundary,
-          ...fuzzRes.trustBoundary,
-          ...crawlTrust,
-          ...rawReceipt.trustBoundary,
-        ]
-        if (
-          reuse &&
-          !scan.exclusions.readFailures.size &&
-          !deadline.signal.aborted &&
-          !callerSignal.aborted &&
-          !findings.some((f) => f.meta?.analysisFailure) &&
-          reuse.unchanged()
-        ) {
-          writeAnalysisCache(reuse.dir, reuse.key, { findings, proved, trustBoundary, runnerInconclusive })
+        try {
+          const [[projectRes, formalRes, extractRes, deepRes, fuzzRes], crawlRes, standaloneProveRes] = await Promise.all([
+            runAnalysisPhases(phaseInput),
+            crawlTask(),
+            runStandaloneProveTask(phaseInput),
+          ])
+          if (standaloneProveRes.cancelled || crawlRes?.status === "cancelled") return EXIT_CANCELLED
+          if (crawlRes?.status === "skipped-needs-chromium") crawlMissingChromium = isStrict(cli) || cli.strictLayout || cli.engine === "chromium"
+          if (crawlRes?.status === "completed")
+            crawlHtml = { engine: crawlRes.engine, geometry: crawlRes.geometry, ...(crawlRes.crawl !== undefined ? { crawl: crawlRes.crawl } : {}) }
+          const { receipt: rawReceipt } = projectRes
+          runnerInconclusive = projectRes.inconclusive
+          const coveredRules = new Set([...formalRes.coveredRuleIds, ...extractRes.coveredRuleIds, ...deepRes.coveredRuleIds])
+          const offIds = ruleSelection.active ? resolvedPlans.filter((p) => !ruleSelection.selectedRuleIds.has(p.rule.id)).map((p) => p.rule.id) : []
+          const offOverrides = Object.fromEntries(offIds.map((id) => [id, "off" as const]))
+          const pluginReceipt =
+            skips.plugins || deadline.signal.aborted
+              ? EMPTY_RECEIPT_PARTS
+              : await runRules({
+                  target,
+                  project: snapshot,
+                  coveredSourceRuleIds: coveredRules,
+                  config: {
+                    ...effectiveConfig,
+                    rules: { ...effectiveConfig.rules, ...turnOn, ...offOverrides },
+                    ...(solverTimeoutMs !== undefined ? { engines: { ...effectiveConfig.engines, smtTimeoutMs: solverTimeoutMs } } : {}),
+                  },
+                  builtInPlugins: portableModels,
+                  providers: createVerifyProviders({ ...(vcCache !== undefined ? { cache: vcCache } : {}), signal: deadline.signal }),
+                })
+          const crawlPart = crawlRes?.status === "completed" ? crawlRes : { findings: crawlRes?.findings ?? [], proved: [], trustBoundary: [] }
+          const parts = [formalRes, extractRes, deepRes, pluginReceipt, fuzzRes, { ...standaloneProveRes, trustBoundary: [] }, crawlPart, rawReceipt]
+          findings = applyConfigSeverities(
+            parts.flatMap((p) => p.findings),
+            effectiveConfig,
+            ruleSeverityMap
+          )
+          proved = parts.flatMap((p) => p.proved)
+          trustBoundary = parts.flatMap((p) => p.trustBoundary)
+          if (
+            reuse &&
+            !scan.exclusions.readFailures.size &&
+            !deadline.signal.aborted &&
+            !callerSignal.aborted &&
+            !findings.some((f) => f.meta?.analysisFailure) &&
+            reuse.unchanged()
+          ) {
+            writeAnalysisCache(reuse.dir, reuse.key, { findings, proved, trustBoundary, runnerInconclusive })
+          }
+        } catch (error) {
+          if (!(error instanceof CompilerAbortedError)) throw error
+          findings = [
+            {
+              code: deadline.didTimeout() ? "cap/max-duration" : "core/cancelled",
+              location: scan.rootDir,
+              severity: "inconclusive",
+              level: "unverified",
+              message: "Analysis was cancelled before completion.",
+              meta: { analysisFailure: true },
+            },
+          ]
+          proved = []
+          trustBoundary = []
+          runnerInconclusive = true
         }
       }
 
@@ -474,6 +465,7 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
       discovered.cleanup()
     }
   } finally {
+    deadline.signal.removeEventListener("abort", onDeadlineAbort)
     deadline.cleanup()
   }
 }

@@ -6,8 +6,19 @@ export { isBindingElement, isExternalModule, isOmittedExpression } from "./compa
 export type { BindingElement } from "./compat"
 export type { IndexInfo, Signature, Symbol, Type } from "./checker"
 export { TypeChecker } from "./checker"
-export { CompilerLostError, closeCompiler, compilerApi, compilerVersion, createProgram, parseSource, parseSources, syntaxErrorsOf, transpileModule } from "./client"
-export type { CompilerOptions, CompilerProgram, Diagnostic, ImportEdge, SourceInput } from "./client"
+export {
+  CompilerAbortedError,
+  CompilerLostError,
+  closeCompiler,
+  compilerApi,
+  compilerVersion,
+  createProgram,
+  parseSource,
+  parseSources,
+  syntaxErrorsOf,
+  transpileModule,
+} from "./client"
+export type { CompilerOptions, CompilerProgram, Diagnostic, ImportEdge, ParseSourcesOptions, SourceInput } from "./client"
 export { createModuleHost, parseJsonc } from "./resolve"
 export type { ModuleHost, ResolvedModule } from "./resolve"
 export { version } from "tsrs"

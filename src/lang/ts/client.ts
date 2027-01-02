@@ -55,6 +55,25 @@ export class CompilerLostError extends Error {
   override readonly name = "CompilerLostError"
 }
 
+/** A compiler request was cancelled by the caller's AbortSignal before completion. */
+export class CompilerAbortedError extends Error {
+  override readonly name = "CompilerAbortedError"
+}
+
+export interface ParseSourcesOptions {
+  readonly signal?: AbortSignal
+  readonly skipDiagnostics?: boolean
+}
+
+const GET_SOURCE_FILE_CHUNK = 128
+
+const throwIfAborted = (signal: AbortSignal | undefined): void => {
+  if (signal?.aborted) throw new CompilerAbortedError("The TypeScript compiler request was cancelled.", { cause: signal.reason })
+}
+
+const asAbortedIfSignal = (error: unknown, signal: AbortSignal | undefined): unknown =>
+  signal?.aborted && error instanceof CompilerLostError ? new CompilerAbortedError("The TypeScript compiler request was cancelled.", { cause: error }) : error
+
 const LOST_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_STREAM_WRITE_AFTER_END", "ERR_STREAM_DESTROYED"])
 const DEFAULT_CLOSE_GRACE_MS = 250
 
@@ -336,8 +355,11 @@ const open = async (
   sources: readonly SourceInput[],
   compilerOptions: CompilerOptions,
   options?: CreateProgramOptions,
-  physical: (path: string, as?: SourceInput["as"]) => string = (path, as) => compilerPath(root, path, as)
+  physical: (path: string, as?: SourceInput["as"]) => string = (path, as) => compilerPath(root, path, as),
+  control?: ParseSourcesOptions
 ): Promise<Opened> => {
+  const signal = control?.signal
+  throwIfAborted(signal)
   const snapshot = await api.createSnapshot({
     fileSystem: createFileSystem(sources.map(({ path, code, as }) => [physical(path, as), code] as const)),
     createPrograms: [
@@ -349,40 +371,57 @@ const open = async (
     ],
   })
   try {
+    throwIfAborted(signal)
     const program = snapshot.operation.createdPrograms[0] as RemoteProgram
-    const [errors, files] = await Promise.all([
-      program.getSyntacticDiagnostics(),
-      Promise.all(
-        sources.map(async ({ path, as }) => {
+    const errors: readonly Diagnostic[] = control?.skipDiagnostics ? [] : await program.getSyntacticDiagnostics()
+    throwIfAborted(signal)
+    const files: (readonly [string, ast.SourceFile])[] = []
+    for (let i = 0; i < sources.length; i += GET_SOURCE_FILE_CHUNK) {
+      throwIfAborted(signal)
+      const chunk = sources.slice(i, i + GET_SOURCE_FILE_CHUNK)
+      const parsed = await Promise.all(
+        chunk.map(async ({ path, as }) => {
           const file = await program.getSourceFile(physical(path, as))
           if (file === undefined) throw new Error(`tsrs did not return a tree for ${path}`)
           installBodyGetterFix(file)
           rename(file, path)
           return [path, file] as const
         })
-      ),
-    ])
+      )
+      for (const entry of parsed) files.push(entry)
+    }
+    throwIfAborted(signal)
     const byPath = new Map(files)
-    const grouped = Map.groupBy(errors, (error) => String(error.fileName))
-    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(physical(path, as)) ?? [])
-    const text = callerText(root)
-    for (const error of errors) if (error.fileName !== undefined) rename(error, text(error.fileName))
+    if (!control?.skipDiagnostics) {
+      const grouped = Map.groupBy(errors, (error) => String(error.fileName))
+      for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(physical(path, as)) ?? [])
+      const text = callerText(root)
+      for (const error of errors) if (error.fileName !== undefined) rename(error, text(error.fileName))
+    }
     return { snapshot, program, files: byPath, errors }
   } catch (error) {
     // After a lost server this fails too, and the first error is the useful one.
     await snapshot.dispose().catch(() => undefined)
-    throw error
+    throw asAbortedIfSignal(error, signal)
   }
 }
 
 /** Parse many files with one request. The trees stay valid after the snapshot is released. */
-export const parseSources = async (sources: readonly SourceInput[]): Promise<ReadonlyMap<string, ast.SourceFile>> => {
+export const parseSources = async (sources: readonly SourceInput[], opts?: ParseSourcesOptions): Promise<ReadonlyMap<string, ast.SourceFile>> => {
+  throwIfAborted(opts?.signal)
   if (sources.length === 0) return new Map()
-  return await onServer(async (server) => {
-    const opened = await open(server, newRoot(), sources, { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 })
-    await opened.snapshot.dispose()
-    return opened.files
-  })
+  const parseOpts = { noLib: true, noResolve: true, allowJs: true, noEmit: true, jsx: 1, target: 99, module: 99 } as const
+  try {
+    return await onServer(async (server) => {
+      throwIfAborted(opts?.signal)
+      const opened = await open(server, newRoot(), sources, parseOpts, undefined, undefined, opts)
+      await opened.snapshot.dispose()
+      throwIfAborted(opts?.signal)
+      return opened.files
+    })
+  } catch (error) {
+    throw asAbortedIfSignal(error, opts?.signal)
+  }
 }
 
 /** Parse one file. The extension of `path` selects the language, and `as` selects it for code from another file type. */
@@ -394,24 +433,30 @@ const abandoned = new FinalizationRegistry<Snapshot>((snapshot) => {
 })
 
 /** Create a type-checked program from in-memory files. `edges` replaces resolution when it is present. */
-export const createProgram = (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> =>
-  onServer((server) => programOn(server, sources, options, edges))
+export const createProgram = async (sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[], signal?: AbortSignal): Promise<CompilerProgram> => {
+  throwIfAborted(signal)
+  try {
+    return await onServer((server) => programOn(server, sources, options, edges, signal))
+  } catch (error) {
+    throw asAbortedIfSignal(error, signal)
+  }
+}
 
-const programOn = async (server: Loaded, sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
+const programOn = async (
+  server: Loaded,
+  sources: readonly SourceInput[],
+  options: CompilerOptions,
+  edges?: readonly ImportEdge[],
+  signal?: AbortSignal
+): Promise<CompilerProgram> => {
+  throwIfAborted(signal)
   const root = newRoot()
   const text = callerText(root)
   const layout = edges === undefined ? undefined : importLayout(root, sources, edges)
-  const resolver =
-    layout === undefined
-      ? undefined
-      : await server.api.createModuleResolver(options, {
-          moduleResolutions: {
-            fallback: "unresolved",
-            entries: layout.entries,
-          },
-        })
+  const resolver = layout === undefined ? undefined : await server.api.createModuleResolver(options, { moduleResolutions: { fallback: "unresolved", entries: layout.entries } })
   try {
-    const opened = await open(server, root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver }, layout?.physical)
+    throwIfAborted(signal)
+    const opened = await open(server, root, sources, options, resolver ? { moduleResolver: resolver } : undefined, layout?.physical, signal ? { signal } : undefined)
     const project = opened.program.getProject()
     const checker = new TypeChecker(project.checker, project, opened.files, text)
     abandoned.register(checker, opened.snapshot)

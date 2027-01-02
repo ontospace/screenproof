@@ -2,6 +2,7 @@ import { analysisFailure } from "../kernel/analysis-isolation"
 import type { AnalysisInput, AnalysisReport } from "../kernel/analysis"
 import { sourceIndex } from "../kernel/sources"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
+import { CompilerAbortedError } from "../lang/ts"
 import { loadTypeScript } from "../verify/ast-utils"
 import { getOrCreateDataflowProgram, type DataflowFile, type DataflowProgram } from "../verify/ts-dataflow"
 
@@ -28,7 +29,21 @@ export const verifySources = async (
   else {
     const { codeFiles: projectFiles, missing } = sourceIndex(input)
     for (const location of missing) incomplete(location, "Source unavailable during lowering.")
-    const program = await getOrCreateDataflowProgram(ts, projectFiles)
+    if (input.signal?.aborted) {
+      incomplete(input.project.rootDir, "Analysis was cancelled before lowering.")
+      return { findings, proved, coveredRuleIds, trustBoundary: [...boundary.values()] }
+    }
+    let program: DataflowProgram
+    try {
+      program = await getOrCreateDataflowProgram(ts, projectFiles, {
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.astCache ? { astCache: input.astCache } : {}),
+      })
+    } catch (error) {
+      if (!(error instanceof CompilerAbortedError)) throw error
+      incomplete(input.project.rootDir, "Analysis was cancelled during dataflow program lowering.")
+      return { findings, proved, coveredRuleIds, trustBoundary: [...boundary.values()] }
+    }
     for (const file of projectFiles) {
       if (input.onlyFiles && !input.onlyFiles.has(file.path)) continue
       if (input.signal?.aborted) {

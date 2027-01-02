@@ -1,5 +1,6 @@
 // Compatibility entrypoint. The CLI, worker and public SDK share these implementations.
-import { runAnalyses, mergeAnalyses } from "../kernel/analysis"
+import { isSelected, runAnalyses, mergeAnalyses } from "../kernel/analysis"
+import { ruleApplies } from "../kernel/project-sources"
 import { FORMAL_PLUGINS } from "../standard/formal"
 import type { ProjectSnapshot } from "../kernel/types"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../receipt"
@@ -40,6 +41,21 @@ export const runFormalVerifiers = async (opts: FormalAuditOptions): Promise<Form
   const input = { ...opts, astCache: opts.astCache ?? new Map<string, import("../lang/ts").SourceFile>() }
   const results: FormalAuditResult[] = []
   if (opts.passMode !== "global") results.push(await runAnalyses(rules, input, "source"))
-  if (opts.passMode !== "per-file") results.push(await runAnalyses(rules, input, "project"))
+  if (opts.passMode !== "per-file") {
+    if (opts.signal?.aborted) {
+      const findings: ReceiptFinding[] = rules
+        .filter((r) => r.analysis?.phase === "project" && isSelected(r.id, opts.enabledRuleIds) && ruleApplies(r, opts.project))
+        .map((r) => ({
+          code: r.id,
+          location: opts.project.rootDir,
+          severity: "inconclusive",
+          level: "unverified",
+          message: "Analysis was cancelled before project verification.",
+        }))
+      results.push({ findings, proved: [], trustBoundary: [], coveredRuleIds: new Set() })
+    } else {
+      results.push(await runAnalyses(rules, input, "project"))
+    }
+  }
   return mergeAnalyses(results)
 }

@@ -1,8 +1,34 @@
 // Shared in-memory TypeScript-checker program with compact synthetic lib for standalone data-flow analysis.
 import { everyAsync, someAsync } from "../../lang/ts/async"
-import { createProgram, parseSources, type ImportEdge } from "../../lang/ts"
-import { resolveLocalTsImport, unwrapExpr, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
+import { CompilerAbortedError, createProgram, parseSources, type ImportEdge } from "../../lang/ts"
+import { resolveLocalTsImport, unwrapExpr, type SharedAstCache, type TsExpression, type TsModule, type TsNode, type TsSourceFile } from "../ast-utils"
 import { SYNTHETIC_LIB, SYNTHETIC_LIB_PATH } from "./lib-source"
+
+export interface DataflowProgramOptions {
+  readonly signal?: AbortSignal
+  readonly astCache?: SharedAstCache
+}
+
+const throwIfAborted = (signal: AbortSignal | undefined): void => {
+  if (signal?.aborted) throw new CompilerAbortedError("Dataflow program creation was cancelled.", { cause: signal.reason })
+}
+
+const lookupCachedAst = async (cache: SharedAstCache | undefined, rawPath: string, normPath: string, code: string): Promise<TsSourceFile | undefined> => {
+  if (cache === undefined) return undefined
+  if (cache instanceof Map) {
+    const hit = cache.get(rawPath) ?? (normPath !== rawPath ? cache.get(normPath) : undefined)
+    return hit !== undefined && hit.text === code ? hit : undefined
+  }
+  if (cache.has(rawPath, code)) {
+    const hit = await cache.get(rawPath, code)
+    if (hit.text === code) return hit
+  }
+  if (normPath !== rawPath && cache.has(normPath, code)) {
+    const hit = await cache.get(normPath, code)
+    if (hit.text === code) return hit
+  }
+  return undefined
+}
 
 export interface DataflowFile {
   readonly path: string
@@ -28,7 +54,7 @@ export interface DataflowProgram {
 }
 
 export interface DataflowProgramCache {
-  readonly get: (ts: TsModule, files: readonly DataflowFile[]) => Promise<DataflowProgram>
+  readonly get: (ts: TsModule, files: readonly DataflowFile[], opts?: DataflowProgramOptions) => Promise<DataflowProgram>
   readonly clear: () => void
   readonly size: () => number
 }
@@ -141,14 +167,17 @@ const isMutableCollectionInner = async (
 }
 
 /** Build an in-memory TypeScript Program backed by the compact synthetic ambient lib. */
-export const createDataflowProgram = async (ts: TsModule, files: readonly DataflowFile[]): Promise<DataflowProgram> => {
+export const createDataflowProgram = async (ts: TsModule, files: readonly DataflowFile[], opts?: DataflowProgramOptions): Promise<DataflowProgram> => {
+  throwIfAborted(opts?.signal)
   const fileMap = new Map<string, string>([[SYNTHETIC_LIB_PATH, SYNTHETIC_LIB]])
+  const rawPaths = new Map<string, string>()
   const imports = new Map<string, ReadonlyMap<string, string>>()
   const relSet = new Set<string>()
   const rootNames: string[] = [SYNTHETIC_LIB_PATH]
   for (const f of files) {
     const norm = normalizePath(f.path)
     fileMap.set(norm, f.code)
+    rawPaths.set(norm, f.path)
     if (f.imports !== undefined) imports.set(norm, f.imports)
     relSet.add(stripLeadingSlash(norm))
     rootNames.push(norm)
@@ -173,13 +202,35 @@ export const createDataflowProgram = async (ts: TsModule, files: readonly Datafl
 
   const sources = [...fileMap].map(([path, code]) => ({ path, code }))
   const edges: ImportEdge[] = []
-  for (const [path, file] of await parseSources(sources)) {
+  const collectEdges = (path: string, file: TsSourceFile): void => {
     for (const specifier of new Set(file.imports.filter(ts.isStringLiteralLike).map((node) => node.text))) {
       const hit = sourcePath(path, specifier)
       if (hit) edges.push({ importer: path, specifier, target: normalizePath(hit) })
     }
   }
-  const program = await createProgram(sources, options, edges)
+  const uncached: { path: string; code: string }[] = []
+  for (const [path, code] of fileMap) {
+    if (path === SYNTHETIC_LIB_PATH) continue
+    throwIfAborted(opts?.signal)
+    const cached = await lookupCachedAst(opts?.astCache, rawPaths.get(path) ?? path, path, code)
+    if (cached !== undefined) collectEdges(path, cached)
+    else uncached.push({ path, code })
+  }
+  throwIfAborted(opts?.signal)
+  if (uncached.length > 0) {
+    const parsed = await parseSources(uncached, {
+      ...(opts?.signal === undefined ? {} : { signal: opts.signal }),
+      skipDiagnostics: true,
+    })
+    throwIfAborted(opts?.signal)
+    for (const [path, file] of parsed) collectEdges(path, file)
+  }
+  throwIfAborted(opts?.signal)
+  const program = await createProgram(sources, options, edges, opts?.signal)
+  if (opts?.signal?.aborted) {
+    await program.dispose().catch(() => undefined)
+    throwIfAborted(opts.signal)
+  }
   const { checker } = program
   const symIds = new WeakMap<import("../../lang/ts").Symbol, string>()
   let nextSyntheticId = 1
@@ -320,7 +371,8 @@ const filesKey = (files: readonly DataflowFile[]): string =>
 export const createDataflowProgramCache = (maxEntries = 16): DataflowProgramCache => {
   const entries = new Map<string, Promise<DataflowProgram>>()
   return {
-    get: async (ts, files) => {
+    get: async (ts, files, opts) => {
+      throwIfAborted(opts?.signal)
       const key = filesKey(files)
       const hit = entries.get(key)
       if (hit) {
@@ -328,9 +380,11 @@ export const createDataflowProgramCache = (maxEntries = 16): DataflowProgramCach
         entries.set(key, hit)
         return hit
       }
-      const prog = createDataflowProgram(ts, files)
+      const prog = createDataflowProgram(ts, files, opts)
       entries.set(key, prog)
-      prog.catch(() => entries.delete(key))
+      prog.catch(() => {
+        if (entries.get(key) === prog) entries.delete(key)
+      })
       if (entries.size > maxEntries) {
         const oldest = entries.keys().next().value
         if (oldest !== undefined) entries.delete(oldest)
@@ -347,11 +401,14 @@ export const createDataflowProgramCache = (maxEntries = 16): DataflowProgramCach
 const weakBatchCache = new WeakMap<readonly DataflowFile[], Promise<DataflowProgram>>()
 
 /** Reuse a DataflowProgram for an identical immutable batch array reference. */
-export const getOrCreateDataflowProgram = async (ts: TsModule, files: readonly DataflowFile[]): Promise<DataflowProgram> => {
+export const getOrCreateDataflowProgram = async (ts: TsModule, files: readonly DataflowFile[], opts?: DataflowProgramOptions): Promise<DataflowProgram> => {
+  throwIfAborted(opts?.signal)
   const hit = weakBatchCache.get(files)
   if (hit) return hit
-  const prog = createDataflowProgram(ts, files)
+  const prog = createDataflowProgram(ts, files, opts)
   weakBatchCache.set(files, prog)
-  prog.catch(() => weakBatchCache.delete(files))
+  prog.catch(() => {
+    if (weakBatchCache.get(files) === prog) weakBatchCache.delete(files)
+  })
   return prog
 }

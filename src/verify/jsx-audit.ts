@@ -1,4 +1,4 @@
-import { syntaxErrorsOf } from "../lang/ts"
+import { CompilerAbortedError, syntaxErrorsOf } from "../lang/ts"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import type { SourceFile } from "../lang/ts"
@@ -139,35 +139,48 @@ export const auditJsxDirectory = async (dir: string, options: JsxAuditOptions = 
   const engine = new DecisionEngine(options)
   let model: ReturnType<typeof makeModel> | undefined
   if (needsModel && !options.signal?.aborted) {
-    const program = await createDataflowProgram(ts, data)
-    const boundSources = list.flatMap((file) => {
-      const source = program.getSourceFile(file)
-      return source ? [source] : []
-    })
-    model = makeModel(program, boundSources, files, options, importsEnabled)
-    const execution = new SourceExecution(model)
-    for (const file of propagateAuditRoots(model, boundSources)) {
-      if (options.signal?.aborted) {
-        incompleteFile(results, options, sourceLocation(file).file, "JSX source inspection was cancelled.")
-        break
-      }
-      await execution.auditRoot(file)
+    let program: Awaited<ReturnType<typeof createDataflowProgram>> | undefined
+    try {
+      program = await createDataflowProgram(ts, data, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.astCache ? { astCache: options.astCache } : {}),
+      })
+    } catch (error) {
+      if (!(error instanceof CompilerAbortedError)) throw error
+      incompleteFile(results, options, list[0] ?? root, "JSX source inspection was cancelled.")
     }
-    if (elementsEnabled) {
-      await checkElements(model, engine, results)
-      for (const gap of model.observed.gaps) {
-        if (!gapTouchesSites(gap, model.candidates)) continue
-        if (gap.state && (await engine.decide(gap.state.conditions)).status === "unsat") continue
-        for (const rule of ELEMENT_RULES) results.inconclusive(rule, sourceLocation(gap.node), gap.reason)
+    if (program !== undefined) {
+      const boundSources = list.flatMap((file) => {
+        const source = program.getSourceFile(file)
+        return source ? [source] : []
+      })
+      model = makeModel(program, boundSources, files, options, importsEnabled)
+      const execution = new SourceExecution(model)
+      for (const file of propagateAuditRoots(model, boundSources)) {
+        if (options.signal?.aborted) {
+          incompleteFile(results, options, sourceLocation(file).file, "JSX source inspection was cancelled.")
+          break
+        }
+        await execution.auditRoot(file)
       }
-      if (model.observed.elements.size > 0 || model.observed.gaps.length > 0)
-        results.boundary({
-          surface: "JSX factory and prop model",
-          reason:
-            "The model executes module initialization, declared callable entries, and reachable local calls under their modeled input types and React factory semantics. It explores effective own props before mounting and bounds paths, calls, loops, instruction count, and changing shared-state call schedules.",
-          mitigation: "Provide the full source snapshot and plain-record component inputs. Verify browser behavior, event scheduling, and external components separately.",
-        })
+      if (elementsEnabled) {
+        await checkElements(model, engine, results)
+        for (const gap of model.observed.gaps) {
+          if (!gapTouchesSites(gap, model.candidates)) continue
+          if (gap.state && (await engine.decide(gap.state.conditions)).status === "unsat") continue
+          for (const rule of ELEMENT_RULES) results.inconclusive(rule, sourceLocation(gap.node), gap.reason)
+        }
+        if (model.observed.elements.size > 0 || model.observed.gaps.length > 0)
+          results.boundary({
+            surface: "JSX factory and prop model",
+            reason:
+              "The model executes module initialization, declared callable entries, and reachable local calls under their modeled input types and React factory semantics. It explores effective own props before mounting and bounds paths, calls, loops, instruction count, and changing shared-state call schedules.",
+            mitigation: "Provide the full source snapshot and plain-record component inputs. Verify browser behavior, event scheduling, and external components separately.",
+          })
+      }
     }
+  } else if (needsModel && options.signal?.aborted) {
+    incompleteFile(results, options, list[0] ?? root, "JSX source inspection was cancelled.")
   }
   const reachability = await checkModules(ts, parsed, files, model, engine, results, { ...options, ...(entry === undefined ? {} : { entry }) })
   return { ...reachability, ok: results.ok, filesScanned: data.length, issues: results.issues, ...results.evidence() }
