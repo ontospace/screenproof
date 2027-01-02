@@ -4,7 +4,8 @@ import { functionExpressions, mapOperands, visitDistinctExpressions, visitStatem
 import type { ContractDirective, IrConst, IrExpr, IrFunction, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
 /** The domain must denote inputs, independent of the returned value or
- * heap at exit. Keep the fragment total: no calls, indexing or division. */
+ * heap at exit. Only allow total operations on known primitive
+ * inputs. Number arithmetic includes non-finite results and signed zero. */
 type InputKind = "number" | "string" | "bool"
 const inputKind = (expr: IrExpr, params: readonly IrParam[]): InputKind | undefined => {
   const check = (e: IrExpr) => inputKind(e, params)
@@ -25,6 +26,7 @@ const inputKind = (expr: IrExpr, params: readonly IrParam[]): InputKind | undefi
     case "call": {
       if (expr.args.length !== 1) return
       const arg = expr.args[0]!
+      if (["MathFloor", "MathCeil", "MathAbs"].includes(expr.name)) return check(arg) === "number" ? "number" : undefined
       if (expr.name === "OptionIsSome") return param(arg)?.kind === "option" ? "bool" : undefined
       return ["IsFinite", "IsNaN", "IsSafeInt", "IsInteger"].includes(expr.name) && check(arg) === "number" ? "bool" : undefined
     }
@@ -41,12 +43,13 @@ const inputKind = (expr: IrExpr, params: readonly IrParam[]): InputKind | undefi
     case "len":
       return check(expr.target) === "string" ? "number" : undefined
     case "unop":
-      return expr.op === "!" && check(expr.expr) === "bool" ? "bool" : undefined
+      return expr.op === "!" ? (check(expr.expr) === "bool" ? "bool" : undefined) : expr.op === "-" && check(expr.expr) === "number" ? "number" : undefined
     case "binop": {
       const left = check(expr.left)
       if (!left || left !== check(expr.right)) return
       if (["==", "!="].includes(expr.op)) return "bool"
       if (left === "bool" && ["&&", "||"].includes(expr.op)) return "bool"
+      if (left === "number" && ["+", "-", "*", "/", "%"].includes(expr.op)) return "number"
       if (left === "number" && ["<", "<=", ">", ">="].includes(expr.op)) return "bool"
       return
     }

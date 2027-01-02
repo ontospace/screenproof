@@ -3,6 +3,8 @@ import { computeDigest } from "../../receipt"
 import type { VcCache } from "../cache"
 import { readFloatBindings } from "../float-bindings"
 import { runZ3Smt2, type SmtRunResult } from "../smt"
+import { orderEnclosure } from "./fp-order-enclosure"
+import type { Scalar } from "./fp-inputs"
 import type { FpObligation } from "./fp-induction"
 import { FpProgram, FpProgramLimit } from "./fp-program"
 import { utf16Term } from "./fp-utf16"
@@ -126,15 +128,36 @@ const limitsOf = (opts: FpProbeOptions) => {
   }
 }
 
+const pinInputs = (program: FpProgram, exact: FpProgram, values: ReadonlyMap<string, Scalar>) => {
+  const pins: FpBool[] = []
+  for (const [key, { term }] of exact.inputs.slots) {
+    const source = program.inputs.slots.get(key)
+    if (!source) continue
+    const value = values.get(source.term.text)
+    const literal =
+      term.kind === "utf16" && typeof value === "string"
+        ? utf16Term(value)
+        : term.kind === "num" && typeof value === "number"
+          ? numberLiteral(value).text
+          : term.kind === "bool" && typeof value === "boolean"
+            ? String(value)
+            : undefined
+    if (literal !== undefined) pins.push({ kind: "bool", text: `(= ${term.text} ${literal})` })
+  }
+  return pins
+}
+
 const makeQuery =
   (opts: FpProbeOptions, limits: ReturnType<typeof limitsOf>) =>
   async (program: FpProgram, assertions: readonly FpBool[], model = true, budget?: number, enclose = false): Promise<QueryEvidence> => {
-    const script = program.terms.script(assertions, model, enclose)
+    const original = program.terms.script(assertions, model, enclose)
+    const order = enclose && program.terms.enclosures.grid.hasSplit ? orderEnclosure(original, program.terms.enclosures.grid) : undefined
+    const script = order ?? original
     const timeoutMs = Math.min(budget ?? Number.POSITIVE_INFINITY, limits.remaining())
     if (limits.stop()) throw new FpProgramLimit(limits.reason())
     const result = await runZ3Smt2(script, {
       seed: opts.seed ?? 0,
-      logic: program.terms.logic,
+      logic: order ? "QF_UFLIA" : program.terms.logic,
       ruleId: "ts-dafny/fp-probe",
       skipVacuityCheck: true,
       timeoutMs,
@@ -259,7 +282,7 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
   // A concrete, independently replayed violation can avoid an expensive
   // floating-point query. All proofs and normal refutations use the engine.
   if (
-    (program.loops.length === 0 || [...program.inputs.slots.values()].some(({ term }) => term.kind === "utf16")) &&
+    (program.loops.length === 0 || program.terms.enclosures.grid.hasSplit || [...program.inputs.slots.values()].some(({ term }) => term.kind === "utf16")) &&
     ((program.inlinedCalls > 0 && program.terms.enclosures.bounds.size !== 0) ||
       [...program.root.requires, ...program.root.ensures, ...collectExprsFromStmts(program.root.body)].some(expensive))
   ) {
@@ -271,7 +294,7 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
         return witness ? { witness, values: new Map(values) } : undefined
       },
       undefined,
-      2048,
+      program.terms.enclosures.grid.hasSplit ? 128 : 2048,
       limits.stop
     )
     if (candidate && !limits.stop()) {
@@ -291,21 +314,7 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
       }
       const violations = exact.obligations.filter((o) => matchesObligation(fn, candidate.witness, [o]))
       if (violations.length && limits.remaining() > 100) {
-        const pins: FpBool[] = []
-        for (const [key, { term }] of exact.inputs.slots) {
-          const source = program.inputs.slots.get(key)
-          if (!source) continue
-          const value = candidate.values.get(source.term.text)
-          const literal =
-            term.kind === "utf16" && typeof value === "string"
-              ? utf16Term(value)
-              : term.kind === "num" && typeof value === "number"
-                ? numberLiteral(value).text
-                : term.kind === "bool" && typeof value === "boolean"
-                  ? String(value)
-                  : undefined
-          if (literal !== undefined) pins.push({ kind: "bool", text: `(= ${term.text} ${literal})` })
-        }
+        const pins = pinInputs(program, exact, candidate.values)
         const constraints = [exact.precondition, ...pins, exact.terms.or(...violations.map((o) => o.violation))]
         const check = await query(exact, constraints, true, Math.min(1200, Math.floor(limits.remaining() / 4)))
         if (check.result.status === "sat") {
@@ -331,7 +340,15 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
     evidence.push(proof)
   }
 
-  const feasibility = await query(program, [program.normalDomain])
+  // A normal return can involve division even before the first statement.
+  // Let the exact solver check one concrete input before asking it to
+  // synthesize one. A failed guess says nothing about domain emptiness.
+  const trial =
+    root.exceptional && program.terms.enclosures.bounds.size
+      ? sampleFloatBindings(program, (values) => (replay.feasible(values) ? new Map(values) : undefined), undefined, 96, limits.stop)
+      : undefined
+  const pinned = trial ? await query(program, [program.normalDomain, ...pinInputs(program, program, trial)], true, Math.min(500, Math.floor(limits.remaining() / 5))) : undefined
+  const feasibility = pinned?.result.status === "sat" ? pinned : await query(program, [program.normalDomain])
   if (feasibility.result.status === "unsat")
     return inconclusive(fn, root.exceptional ? "vacuous contract rejected: no normal completion domain." : "vacuous contract rejected: preconditions are unsatisfiable.")
   if (feasibility.result.status !== "sat") return inconclusive(fn, errorReason(feasibility.result, "precondition satisfiability check"))
@@ -387,7 +404,12 @@ const verifyFloat64 = async (fn: IrFunction, mod: IrModule, opts: FpProbeOptions
     let proved: QueryEvidence | undefined
     let failure: string | undefined
     for (const rank of loop.alternatives) {
-      const attempt = await query(program, [...settings.assumptions, program.terms.or(...rank.failures)])
+      const goals = [...settings.assumptions, program.terms.or(...rank.failures)]
+      const bound =
+        program.terms.enclosures.grid.hasSplit && limits.remaining() > 250
+          ? await query(program, goals, false, Math.min(1500, Math.floor(limits.remaining() / 3)), true)
+          : undefined
+      const attempt = bound?.result.status === "unsat" ? bound : await query(program, goals)
       if (attempt.result.status === "unsat") {
         proved = attempt
         break

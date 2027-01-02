@@ -208,6 +208,7 @@ export class FpTerms {
       ...[...this.textInputs].flatMap(([text, decl]) => (needed.has(text) || !this.lengths.has(text) ? [decl] : [])),
       ...live.reverse(),
       ...(enclose ? this.enclosures.monotone.relations(needed) : []),
+      ...(enclose ? this.enclosures.grid.relations(needed) : []),
       ...[...this.lengths].flatMap(([text, length]) => (needed.has(text) ? ["(assert (= " + length + " (seq.len " + text + ")))"] : [])),
       ...this.domain.map((term) => `(assert ${term.text})`),
       ...assertions.map((term) => `(assert ${term.text})`),

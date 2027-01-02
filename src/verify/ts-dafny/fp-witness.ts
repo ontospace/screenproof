@@ -213,6 +213,17 @@ export const sampleFloatBindings = <T>(
       }
     }
   }
+  // Vary a positive coordinate around a positive baseline. A zero
+  // denominator or lower endpoint can otherwise hide the whole loop.
+  if (program.terms.enclosures.grid.hasSplit && numeric.length > 1) {
+    for (const [i, slot] of slots.entries()) {
+      if (slot.term.kind !== "num") continue
+      for (const n of [2, 3, 0.5, Number.MAX_SAFE_INTEGER]) {
+        const result = attempt((j) => (slots[j]!.term.kind === "num" ? (j === i ? n : 1) : seeds[j]!))
+        if (result !== undefined) return result
+      }
+    }
+  }
   for (const value of [...hot, ...pool]) {
     const diagonal = attempt((index) => (slots[index]!.term.kind === "num" && slots[index]!.aspect !== ".length" ? value : seeds[index]!))
     if (diagonal !== undefined) return diagonal

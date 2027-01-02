@@ -1,4 +1,5 @@
 import { encodeFloat64Smt as fp, fpPredicate } from "./fp-numeric"
+import { FpGrid } from "./fp-grid"
 import { FpMonotone } from "./fp-monotone"
 import type { FpNum } from "./fp-terms"
 
@@ -15,6 +16,7 @@ export class FpEnclosures {
   private readonly products = new Map<string, readonly [FpNum, FpNum]>()
   readonly bounds = new Map<string, string>()
   readonly monotone = new FpMonotone()
+  readonly grid = new FpGrid()
   summary(name: string): string | undefined {
     const basic = this.bounds.get(name)
     return basic && [basic, ...this.monotone.bounds(name)].join("\n")
@@ -24,6 +26,7 @@ export class FpEnclosures {
     const b = y?.text
     const z = result.text
     if (this.bounds.has(z)) return
+    this.grid.track(op, x, y, z)
     const clauses: string[] = this.monotone.track(op, x, y, z)
     if (op === "/" && b) {
       // A finite numerator divided by a strictly positive denominator
@@ -76,6 +79,7 @@ export class FpEnclosures {
       // Both rounds preserve nonnegative order through positive
       // infinity. Only floor is a lower bound for negative inputs.
       clauses.push(rule(le(zero, a), range(z, a)))
+      clauses.push(rule(finite(a), finite(z)))
       if (op === "MathFloor") clauses.push(rule(`(not (fp.isNaN ${a}))`, le(z, a)))
     } else if (op === "MathRound") {
       clauses.push(rule(`(and ${finite(a)} ${le(zero, a)})`, `(and ${le(zero, z)} ${fpPredicate.IsInteger!.smt(z)})`))
