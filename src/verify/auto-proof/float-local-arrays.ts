@@ -1,3 +1,4 @@
+import { projectFolds } from "./float-fold-obligations"
 // Intraprocedural projection of unescaped array stores. This is a separate
 // forward interpretation: branches join length intervals, an alias/escape
 // kills the private heap, and arbitrary effects kill borrowed presence facts.
@@ -88,7 +89,7 @@ const guardedRead = async (m: FloatModel, node: ElementAccessExpression, keys: r
 }
 
 export const projectArrayOperations = async (m: FloatModel, sf: TsSourceFile): Promise<Map<TsNode, Obligation>> => {
-  const plans = new Map<TsNode, Obligation>()
+  const plans = await projectFolds(m, sf)
   if (m.opts.enabledRuleIds && !m.opts.enabledRuleIds.has("ts/bounds-out-of-range")) return plans
   const { ts, prog } = m
   const roots: (readonly Statement[])[] = []

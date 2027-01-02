@@ -110,8 +110,8 @@ export interface ExprFlow {
   readonly value: Value
   readonly thrown?: true
 }
-
 export interface Obligation {
+  readonly supportingEvidence?: readonly import("./float-solver").FpDecision[]
   readonly lookup?: import("./float-demand").Lookup
   readonly node: TsNode
   readonly code: AutoProofRuleId

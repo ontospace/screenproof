@@ -164,7 +164,7 @@ const reportObligations = async (
   let reachable = false
   let undecidedReachability: string | undefined
   let why: string | undefined
-  const discharged: FpDecision[] = []
+  const discharged: FpDecision[] = [...(first.supportingEvidence ?? [])]
   for (const o of allPaths) {
     // A caller-site projection can only contribute a replayed violation.
     // Once a predecessor is open the remaining abstract states cannot
