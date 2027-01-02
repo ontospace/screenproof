@@ -132,6 +132,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const loweredOrders = new Set<string>()
   const uncoveredNumbers = new Set<string>()
   const sourceFailures: ContractFinding[] = []
+  const identityFailures = new Map<string, ContractFinding>()
   for (const { fn, notes } of plan) {
     const returnsArray = fn.returnType.kind === "seq"
     const iterative = fn.body.some((stmt) => stmt.kind === "while")
@@ -174,6 +175,13 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
         // invariants in the inductive proof.
         const failure = !opts.signal?.aborted && replaySourceFailure(mod, fn, returnsArray && !iterative)
         if (failure) {
+          // An identity comparison observes both the contents and the
+          // returned allocation. Check the aliasing VC and keep the replay
+          // as a fallback when Bayleaf cannot reconstruct a witness.
+          if (returnsArray && fn.resultIdentity && queueHeap()) {
+            identityFailures.set(rootId(fn), failure)
+            continue
+          }
           sourceFailures.push(failure)
           loweredOrders.add(fn.dafnyName)
           slotProbed.add(fn.dafnyName)
@@ -296,6 +304,14 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   if (sparse && sparseIeee && sparseFloats.length) batches.push(...(await verifyFloatBatches(sparse, sparseIeee.compiledModule(), sparseFloats, opts)))
   // A concrete refutation always wins, even if a separate abstraction
   // proves the contract. Keep the native explanation if it found it too.
+  for (const failure of identityFailures.values()) {
+    if (
+      !batches.some((batch) =>
+        batch.counterexamples.some((ce) => ce.replayed && ce.filePath === failure.filePath && ce.functionName === failure.functionName && ce.line === failure.line)
+      )
+    )
+      fpFindings.push(failure)
+  }
   for (const [name, probe] of slotMisses) {
     if (!slotProbed.has(name) || probe.verdict !== "refuted" || !probe.finding) continue
     if (
@@ -319,6 +335,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const findings = [...priorFindings, ...batches.flatMap((b) => b.findings)]
   const roots = new Map(contractFns.map((fn) => [rootId(fn), fn]))
   const verified = new Set([...fpProved.map(rootId), ...batches.flatMap((b) => b.verifiedRootIds)])
+  for (const id of identityFailures.keys()) verified.delete(id)
   for (const attempt of [...fp, ...slotMisses.values()]) if (attempt.verdict === "refuted") verified.delete(rootId(attempt))
   const verifiedRoots = [...verified].flatMap((id) => roots.get(id) ?? [])
   const verifiedFunctions = verifiedRoots.map((fn) => fn.name)
