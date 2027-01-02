@@ -1,5 +1,5 @@
 import type { Expression, FunctionLikeDeclaration, Identifier, Node, Statement } from "../../../lang/ts"
-import type { Resume, Suspension } from "./model-check"
+import type { Actor, Resume, Suspension } from "./model-check"
 import { ModelLimit, modelFuel } from "./model-check"
 import type { SourceModel } from "./source"
 
@@ -71,6 +71,7 @@ export interface RuntimeHooks {
   readonly read?: (recv: Value, property: string, node: Node, ctx: RuntimeContext) => Value | typeof UNMODELED
   readonly write?: (recv: Value, property: string, value: Value, node: Node, ctx: RuntimeContext) => void
   readonly await?: (value: Value, node: Node, ctx: RuntimeContext) => void
+  readonly detach?: (value: PromiseValue, node: Node, ctx: RuntimeContext) => void
 }
 
 export const UNMODELED = Symbol("unmodeled operation")
@@ -145,4 +146,101 @@ export interface RuntimeContext {
   readonly wait: (value: Value, node: Node) => Eval
   readonly lookup: (node: Identifier, scope: Scope) => Eval
   readonly ambientScope: (node: Node) => Scope
+}
+
+export interface DetachedQueue {
+  readonly entries: Array<{ readonly value: PromiseValue; readonly node: Node }>
+  readonly active: boolean[]
+  readonly done: boolean[]
+  spawned: number
+  bodyDone: boolean
+  abortReported: boolean
+  readonly busy: () => boolean
+  readonly enqueue: (value: PromiseValue, node: Node) => void
+  readonly mount: (
+    index: number,
+    name: string,
+    runFn: () => Eval,
+    ctx: RuntimeContext,
+    node: Node,
+    opts: { readonly enabled: () => boolean; readonly isAborted: () => boolean; readonly onDone: () => void; readonly onAbort: (node: Node, unhandled: boolean) => void }
+  ) => { readonly main: Actor; readonly detached: Actor[] }
+}
+
+export const createDetachedQueue = (slots = 4, maxChains = 16): DetachedQueue => {
+  const entries: Array<{ readonly value: PromiseValue; readonly node: Node }> = []
+  const active = Array<boolean>(slots).fill(false)
+  const done = Array<boolean>(slots).fill(false)
+  const busy = () => entries.length > 0 || active.some(Boolean)
+  const nextSlot = () => active.findIndex((isActive, i) => !isActive && !done[i])
+  const queue: DetachedQueue = {
+    entries,
+    active,
+    done,
+    spawned: 0,
+    bodyDone: false,
+    abortReported: false,
+    busy,
+    enqueue(value, node) {
+      if (++queue.spawned > maxChains) throw new ModelLimit(`Detached Promise chain exceeded the ${maxChains}-chain limit.`)
+      entries.push({ value, node })
+    },
+    mount(index, name, runFn, ctx, node, opts) {
+      const finish = () => {
+        if (!queue.bodyDone || busy()) return
+        opts.onDone()
+        if (opts.isAborted() && !queue.abortReported) {
+          queue.abortReported = true
+          opts.onAbort(node, false)
+        }
+      }
+      const reject = (site: Node) => {
+        if (!opts.isAborted()) return
+        queue.abortReported = true
+        opts.onAbort(site, true)
+      }
+      const main: Actor = {
+        name,
+        initiallyEnabled: opts.enabled,
+        async *run() {
+          try {
+            const result = yield* runFn()
+            queue.bodyDone = true
+            if (result instanceof PromiseValue) yield* ctx.wait(result, node)
+          } catch (error) {
+            if (!(error instanceof JsThrow)) throw error
+            reject(node)
+          } finally {
+            queue.bodyDone = true
+            finish()
+          }
+        },
+      }
+      const detached = Array.from({ length: slots }, (_, slot) => ({
+        name: `Request #${index + 1} detached microtask #${slot + 1}`,
+        initiallyEnabled: () => queue.bodyDone && entries.length > 0 && nextSlot() === slot,
+        async *run() {
+          active[slot] = true
+          try {
+            while (entries.length > 0) {
+              const entry = entries.shift()!
+              try {
+                yield* ctx.wait(entry.value, entry.node)
+              } catch (error) {
+                if (!(error instanceof JsThrow)) throw error
+                reject(entry.node)
+              }
+              if (entries.length > 0 && nextSlot() !== -1) break
+            }
+          } finally {
+            active[slot] = false
+            done[slot] = true
+            finish()
+          }
+        },
+      }))
+      return { main, detached }
+    },
+  }
+  return queue
 }

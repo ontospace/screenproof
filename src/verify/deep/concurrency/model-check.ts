@@ -193,8 +193,9 @@ export const exploreSchedules = async function (create: () => Scenario | Promise
           else issues.add(`Schedule exploration reached the ${MAX_STATES}-state limit.`)
         }
     } catch (error) {
-      if (!(error instanceof ModelLimit)) throw error
-      issues.add(error.message)
+      if (error instanceof ModelLimit) issues.add(error.message)
+      else if (typeof error === "object" && error !== null && error.constructor?.name === "JsThrow") issues.add("Unhandled runtime exception escaped the modeled schedule.")
+      else throw error
     }
     if (scenario && scenario.observations.length > 0) snapshots.push({ trace, observations: scenario.observations })
   }

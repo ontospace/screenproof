@@ -415,7 +415,10 @@ export const runtime = function (model: SourceModel, heap: RuntimeHeap, hooks: R
       for (const v of s.declarationList.declarations) yield* bind(v.name, v.initializer ? yield* evaluate(v.initializer, scope, thisValue) : undefined, scope)
     } else if (ts.isExpressionStatement(s)) {
       const value = yield* evaluate(s.expression, scope, thisValue)
-      if (value instanceof PromiseValue && value.chain) limit(s, "Detached Promise chain needs a separate microtask lifetime")
+      if (value instanceof PromiseValue && value.chain) {
+        if (hooks.detach) hooks.detach(value, s, ctx)
+        else limit(s, "Detached Promise chain needs a separate microtask lifetime")
+      }
     } else if (ts.isReturnStatement(s)) throw new JsReturn(s.expression ? yield* evaluate(s.expression, scope, thisValue) : undefined)
     else if (ts.isThrowStatement(s)) throw new JsThrow(yield* evaluate(s.expression, scope, thisValue))
     else if (ts.isIfStatement(s)) {

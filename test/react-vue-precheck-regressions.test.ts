@@ -635,4 +635,111 @@ describe("react/vue precheck regressions", () => {
       expect(hits.every((h) => h.level === "static-ir-proved")).toBe(true)
     })
   })
+
+  describe("Issue 3: mount-only self-induced state vs external writers and repeating callbacks", () => {
+    const opts = { enabledRuleIds: new Set(["react/effect-termination"]) }
+
+    test("clears non-repeating self-only mount-effect state read while keeping external writers and repeating callbacks flagged", async () => {
+      const selfOnly = `
+        import { useEffect, useState } from "react"
+        import { fetchStatus } from "./api"
+        export function InitialLoad() {
+          const [status, setStatus] = useState("")
+          const [locked, setLocked] = useState(false)
+          useEffect(() => {
+            async function load() {
+              const data = await fetchStatus()
+              setStatus(data.state)
+              if (status === "" && data.state !== "stable") {
+                setLocked(true)
+              }
+            }
+            void load()
+          }, [])
+          return <div>{status}:{locked}</div>
+        }
+      `
+      const externalWrite = `
+        import { useEffect, useState } from "react"
+        import { fetchStatus } from "./api"
+        export function ExternalWrite() {
+          const [status, setStatus] = useState("")
+          useEffect(() => {
+            async function load() {
+              const data = await fetchStatus()
+              setStatus(data.state)
+              if (status === "" && data.state !== "stable") {
+                console.log("first")
+              }
+            }
+            void load()
+          }, [])
+          return <button onClick={() => setStatus("manual")}>{status}</button>
+        }
+      `
+      const escapedSetter = `
+        import { useEffect, useState } from "react"
+        import { fetchStatus, registerReset } from "./api"
+        export function EscapedSetter() {
+          const [status, setStatus] = useState("")
+          registerReset(setStatus)
+          useEffect(() => {
+            async function load() {
+              const data = await fetchStatus()
+              setStatus(data.state)
+              if (status === "" && data.state !== "stable") {
+                console.log("first")
+              }
+            }
+            void load()
+          }, [])
+          return <div>{status}</div>
+        }
+      `
+      const intervalRead = `
+        import { useEffect, useState } from "react"
+        export function IntervalCounter() {
+          const [count, setCount] = useState(0)
+          useEffect(() => {
+            const id = setInterval(() => {
+              setCount(count + 1)
+              console.log(count)
+            }, 1000)
+            return () => clearInterval(id)
+          }, [])
+          return <div>{count}</div>
+        }
+      `
+      const intervalHelper = `
+        import { useEffect, useState } from "react"
+        export function IntervalHelper() {
+          const [count, setCount] = useState(0)
+          useEffect(() => {
+            const tick = () => {
+              setCount(count + 1)
+              console.log(count)
+            }
+            const id = setInterval(tick, 1000)
+            return () => clearInterval(id)
+          }, [])
+          return <div>{count}</div>
+        }
+      `
+
+      const selfRes = await verifyReactComponent(selfOnly, { fileName: "self-only.tsx", ...opts })
+      expect(selfRes.findings.filter((f) => f.code === "missing-effect-dep")).toHaveLength(0)
+
+      const extRes = await verifyReactComponent(externalWrite, { fileName: "ext-write.tsx", ...opts })
+      expect(extRes.findings.some((f) => f.code === "missing-effect-dep" && f.severity === "error" && f.message.includes('"status"'))).toBe(true)
+
+      const escRes = await verifyReactComponent(escapedSetter, { fileName: "esc-setter.tsx", ...opts })
+      expect(escRes.findings.some((f) => f.code === "missing-effect-dep" && f.severity === "error" && f.message.includes('"status"'))).toBe(true)
+
+      const intRes = await verifyReactComponent(intervalRead, { fileName: "interval-read.tsx", ...opts })
+      expect(intRes.findings.some((f) => f.code === "missing-effect-dep" && f.severity === "error" && f.message.includes('"count"'))).toBe(true)
+
+      const helperRes = await verifyReactComponent(intervalHelper, { fileName: "interval-helper.tsx", ...opts })
+      expect(helperRes.findings.some((f) => f.code === "missing-effect-dep" && f.severity === "error" && f.message.includes('"count"'))).toBe(true)
+    }, 30000)
+  })
 })

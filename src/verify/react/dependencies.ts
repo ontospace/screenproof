@@ -5,10 +5,198 @@ import { resultReads } from "./result-reads"
 import { findPathWitness, replayValue, type ReactEvidence } from "./evidence"
 import { decideFloatPaths, type DecisionOptions } from "./fp"
 import { eventInput } from "./lifecycle"
-import { describeValue, finding, fork, loc, type ReadEvent, type Choice, type HookEffect, type RunState, type Runtime, type Value } from "./model"
+import { describeValue, finding, fork, loc, type Deferred, type Fn, type ReadEvent, type Choice, type HookEffect, type RunState, type Runtime, type Value } from "./model"
 import { calc, concrete, hasOpaque, knownSame, valueKey } from "./values"
 import { emulateTasks } from "./effect-checks"
 const RULE_DEPS = "react/effect-termination" as const
+const REPEATING_APIS = new Set(["setInterval", "requestAnimationFrame", "addEventListener", "addListener", "on", "subscribe", "listen", "watch", "observe"])
+
+const isRepeatingTask = (s: RunState, task: Deferred | undefined): boolean => {
+  if (!task) return false
+  if (REPEATING_APIS.has(task.description)) return true
+  if (!task.resource) return false
+  const res = s.resources.get(task.resource)
+  return !res || REPEATING_APIS.has(res.api) || res.family === "listener" || res.family === "subscription"
+}
+
+const isRepeatingCallName = (ts: Runtime["program"]["ts"], callee: TsNode): boolean => {
+  if (ts.isIdentifier(callee)) return REPEATING_APIS.has(callee.text)
+  if (ts.isPropertyAccessExpression(callee)) return REPEATING_APIS.has(callee.name.text)
+  return false
+}
+
+const parseSiteSpan = (fileName: string, site: string): readonly [number, number] | undefined => {
+  if (!site.startsWith(fileName + ":")) return undefined
+  const m = /^(\d+):(\d+):/.exec(site.slice(fileName.length + 1))
+  return m ? [Number(m[1]), Number(m[2])] : undefined
+}
+
+const isSelfOnlyMountStateRead = async (
+  rt: Runtime,
+  state: RunState,
+  effect: HookEffect,
+  observed: Extract<Value, { readonly kind: "state-read" }>,
+  repeating: boolean,
+  readSite: string
+): Promise<boolean> => {
+  if (repeating || effect.callback.kind !== "function") return false
+  const { ts } = rt.program
+  const hook = state.hooks.find((h) => h.slot === observed.slot)
+  if (!hook || !ts.isCallExpression(hook.node) || !ts.isVariableDeclaration(hook.node.parent) || !ts.isArrayBindingPattern(hook.node.parent.name)) return false
+  const setterEl = hook.node.parent.name.elements[1]
+  if (!setterEl || !ts.isBindingElement(setterEl) || !ts.isIdentifier(setterEl.name)) return false
+  const setterId = setterEl.name
+  const setterSym = await rt.program.symbolOf(setterId)
+  if (!setterSym) return false
+
+  // Resolve local function definitions inside the component body by symbol.
+  const localFns = new Map<unknown, { readonly node: Fn; readonly decl: TsNode }>()
+  const collectLocalFns = async (n: TsNode): Promise<void> => {
+    if (ts.isFunctionDeclaration(n) && n.name) {
+      const sym = await rt.program.symbolOf(n.name)
+      if (sym) localFns.set(sym, { node: n, decl: n.name })
+    } else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))) {
+      const sym = await rt.program.symbolOf(n.name)
+      if (sym) localFns.set(sym, { node: n.initializer, decl: n.name })
+    }
+    const children: TsNode[] = []
+    ts.forEachChild(n, (c) => {
+      children.push(c)
+    })
+    for (const c of children) await collectLocalFns(c)
+  }
+  await collectLocalFns(rt.component.fn)
+
+  // BFS from effect.callback.node to collect all AST nodes reachable inside the mount effect subtree,
+  // plus any repeating callback bodies (and functions transitively called from them or cyclic helpers).
+  const mountNodes = new Set<TsNode>()
+  const repeatingFns = new Set<Fn>()
+  const edges = new Map<Fn, Set<Fn>>()
+  const helperSyms = new Set<unknown>()
+  const worklist: Array<{ readonly fn: Fn; readonly repeating: boolean }> = [{ fn: effect.callback.node, repeating: false }]
+  const visitedRepeat = new Set<Fn>()
+  const visitedNormal = new Set<Fn>()
+
+  while (worklist.length > 0) {
+    const item = worklist.shift()!
+    const seen = item.repeating ? visitedRepeat : visitedNormal
+    if (seen.has(item.fn)) continue
+    seen.add(item.fn)
+    if (item.repeating) repeatingFns.add(item.fn)
+    const walk = async (n: TsNode, inRepeat: boolean): Promise<void> => {
+      mountNodes.add(n)
+      if (ts.isCallExpression(n)) {
+        const rep = inRepeat || isRepeatingCallName(ts, n.expression)
+        if (rep && n.arguments[0] && (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))) {
+          repeatingFns.add(n.arguments[0])
+          worklist.push({ fn: n.arguments[0], repeating: true })
+        }
+        const cbIdx = isRepeatingCallName(ts, n.expression) ? 1 : -1
+        if (cbIdx > 0 && n.arguments[cbIdx] && (ts.isArrowFunction(n.arguments[cbIdx]!) || ts.isFunctionExpression(n.arguments[cbIdx]!))) {
+          const cb = n.arguments[cbIdx]! as Fn
+          repeatingFns.add(cb)
+          worklist.push({ fn: cb, repeating: true })
+        }
+        if (ts.isIdentifier(n.expression)) {
+          const sym = await rt.program.symbolOf(n.expression)
+          const target = sym ? localFns.get(sym) : undefined
+          if (target) {
+            helperSyms.add(sym)
+            const out = edges.get(item.fn) ?? new Set<Fn>()
+            out.add(target.node)
+            edges.set(item.fn, out)
+            worklist.push({ fn: target.node, repeating: inRepeat })
+          }
+        }
+        const isTimer = ts.isIdentifier(n.expression) && n.expression.text === "setTimeout"
+        if (isRepeatingCallName(ts, n.expression) || isTimer) {
+          for (const arg of n.arguments) {
+            if (!ts.isIdentifier(arg)) continue
+            const sym = await rt.program.symbolOf(arg)
+            const target = sym ? localFns.get(sym) : undefined
+            if (!target) continue
+            helperSyms.add(sym)
+            const out = edges.get(item.fn) ?? new Set<Fn>()
+            out.add(target.node)
+            edges.set(item.fn, out)
+            worklist.push({ fn: target.node, repeating: inRepeat || isRepeatingCallName(ts, n.expression) })
+          }
+        }
+      }
+      if (ts.isFunctionLikeDeclaration(n) && n !== item.fn) {
+        if (inRepeat) repeatingFns.add(n)
+        const children: TsNode[] = []
+        ts.forEachChild(n, (c) => {
+          children.push(c)
+        })
+        for (const c of children) await walk(c, inRepeat)
+        return
+      }
+      const children: TsNode[] = []
+      ts.forEachChild(n, (c) => {
+        children.push(c)
+      })
+      for (const c of children) await walk(c, inRepeat)
+    }
+    if (item.fn.body) await walk(item.fn.body, item.repeating)
+  }
+
+  // Mark any helper in a call-graph cycle as repeating (can execute again after writing the slot).
+  const onStack = new Set<Fn>()
+  const visitedCycle = new Set<Fn>()
+  const findCycles = (fn: Fn, stack: Fn[]): void => {
+    if (onStack.has(fn)) {
+      const start = stack.indexOf(fn)
+      for (let i = start; i < stack.length; i++) repeatingFns.add(stack[i]!)
+      return
+    }
+    if (visitedCycle.has(fn)) return
+    visitedCycle.add(fn)
+    onStack.add(fn)
+    stack.push(fn)
+    for (const next of edges.get(fn) ?? []) findCycles(next, stack)
+    stack.pop()
+    onStack.delete(fn)
+  }
+  findCycles(effect.callback.node, [])
+
+  // Guardrail 3(b): reject if the read site falls inside any repeating callback/cycle.
+  const span = parseSiteSpan(rt.component.node.getSourceFile().fileName, readSite)
+  if (!span) return false
+  const [pos, end] = span
+  for (const rfn of repeatingFns) {
+    if (pos >= rfn.pos && end <= rfn.end) return false
+  }
+
+  // Guardrail 3(a): every reference to setterSym (or any mount-effect helper reaching setterSym)
+  // must lie strictly inside mountNodes, and setterSym must only appear as a direct call callee (never escape).
+  let ok = true
+  const checkRefs = async (n: TsNode): Promise<void> => {
+    if (!ok) return
+    if (ts.isIdentifier(n) && n !== setterId) {
+      const sym = await rt.program.symbolOf(n)
+      if (sym === setterSym) {
+        if (!mountNodes.has(n) || !ts.isCallExpression(n.parent) || n.parent.expression !== n) {
+          ok = false
+          return
+        }
+      } else if (sym && helperSyms.has(sym)) {
+        const decl = localFns.get(sym)?.decl
+        if (n !== decl && !mountNodes.has(n)) {
+          ok = false
+          return
+        }
+      }
+    }
+    const children: TsNode[] = []
+    ts.forEachChild(n, (c) => {
+      children.push(c)
+    })
+    for (const c of children) await checkRefs(c)
+  }
+  await checkRefs(rt.component.fn)
+  return ok
+}
 
 const reactiveLeaves = (v: Value): readonly Value[] => {
   if (v.kind === "atom") return v.origin === "reactive" ? [v] : []
@@ -46,6 +234,7 @@ interface Observation {
   readonly channel: string
   readonly reads: readonly ReadEvent[]
   readonly choices: readonly Choice[]
+  readonly repeating: boolean
 }
 
 // Run the callback saved by React and the new closure on separate copies of
@@ -58,8 +247,8 @@ const observations = async (rt: Runtime, evidence: ReactEvidence, state: RunStat
   s.updates = []
   s.deferred = []
   const observations: Observation[] = []
-  const save = (channel: string, current: RunState, reads: readonly ReadEvent[]) => {
-    observations.push({ channel, reads: [...reads], choices: [...current.choices.values()] })
+  const save = (channel: string, current: RunState, reads: readonly ReadEvent[], repeating = false) => {
+    observations.push({ channel, reads: [...reads], choices: [...current.choices.values()], repeating })
   }
   const args = effect.role === "callback" && effect.callback.kind === "function" ? effect.callback.node.parameters.map((n) => eventInput(n)) : []
   for (const row of await invoke(rt, s, effect.frame, effect.node, effect.callback, args)) {
@@ -79,7 +268,7 @@ const observations = async (rt: Runtime, evidence: ReactEvidence, state: RunStat
         "callback",
         () => true,
         async (result, task) => {
-          if (task) save("task:" + loc(task.node), result, result.observed)
+          if (task) save("task:" + loc(task.node), result, result.observed, isRepeatingTask(result, task))
         },
         () => evidence.incomplete(RULE_DEPS, "hook dependency analysis exceeded its async schedule bound")
       )
@@ -141,7 +330,7 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
       // two new results and erase the original ref or mutable field read.
       if (effect.role !== "effect" && !effect.reused) continue
       const oldTrace: Observation[] = effect.reused?.captured
-        ? [{ channel: "invoke", reads: effect.reused.captured, choices: [...state.choices.values()] }]
+        ? [{ channel: "invoke", reads: effect.reused.captured, choices: [...state.choices.values()], repeating: false }]
         : await observations(rt, evidence, state, effect.reused ? { ...before, callback: effect.reused.value } : before)
       const newTrace = await observations(rt, evidence, state, effect)
       if (oldTrace.length * newTrace.length > 2048) {
@@ -168,6 +357,14 @@ export const checkDependencies = async (rt: Runtime, evidence: ReactEvidence, pa
               const label = observed.kind === "state-read" ? (state.stateLabels.get(observed.slot) ?? `state at ${observed.slot}`) : describeValue(observed)
               const id = effect.slot + ":" + label
               if (reported.has(id) || [...intent.ignore].some((name) => name !== "" && (label === name || label.startsWith(name + ".")))) continue
+              if (
+                effect.role === "effect" &&
+                oldDeps.length === 0 &&
+                newDeps.length === 0 &&
+                observed.kind === "state-read" &&
+                (await isSelfOnlyMountStateRead(rt, state, effect, observed, a.repeating || b.repeating, left.site))
+              )
+                continue
               const goals: Choice[] = [...stable, { test: calc("same", value, next), positive: false }]
               if (changed && leaves.length && (observed !== value || changed !== next)) goals.push({ test: calc("same", observed, changed), positive: false })
               if ([...guard, ...goals].some((g) => hasOpaque(g.test))) {

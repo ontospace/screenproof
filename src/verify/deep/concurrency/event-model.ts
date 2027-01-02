@@ -6,6 +6,65 @@ import { runtime } from "./runtime"
 import { ApiValue, JsThrow, ObjectValue, objectProperty, runtimeHeap, truth, UNMODELED, type Eval, type RuntimeContext, type Value } from "./runtime-values"
 import type { SourceModel } from "./source"
 
+const throwLimit = function (error: unknown, model: SourceModel, node: Node, label: string): never {
+  if (!(error instanceof JsThrow)) throw error
+  const name = objectProperty(error.value, "name") ?? (error.value instanceof ObjectValue ? error.value.type : String(error.value))
+  throw new ModelLimit(`Cannot evaluate ${label} at line ${model.line(node)}: threw ${String(name)}.`)
+}
+
+const evalOrLimit = async function* (model: SourceModel, ctx: RuntimeContext, expr: Expression, label: string): Eval {
+  try {
+    return yield* ctx.evaluate(expr, ctx.ambientScope(expr))
+  } catch (error) {
+    return throwLimit(error, model, expr, label)
+  }
+}
+
+const alwaysExits = function (ts: SourceModel["ts"], stmt: Node): boolean {
+  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+  if (ts.isBlock(stmt)) return stmt.statements.some((s) => alwaysExits(ts, s))
+  if (ts.isIfStatement(stmt)) return Boolean(stmt.elseStatement && alwaysExits(ts, stmt.thenStatement) && alwaysExits(ts, stmt.elseStatement))
+  return false
+}
+
+const collectConditionReads = function (ts: SourceModel["ts"], root: Node): { readonly ids: Set<string>; readonly heap: boolean } {
+  const ids = new Set<string>()
+  let heap = false
+  const visit = (n: Node): void => {
+    if (ts.isIdentifier(n)) {
+      if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) return
+      ids.add(n.text)
+      return
+    }
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isCallExpression(n)) heap = true
+    ts.forEachChild(n, visit)
+  }
+  visit(root)
+  return { ids, heap }
+}
+
+const mutatesCondition = function (ts: SourceModel["ts"], stmt: Node, reads: { readonly ids: Set<string>; readonly heap: boolean }): boolean {
+  let dirty = false
+  const K = ts.SyntaxKind
+  const touches = (target: Node) =>
+    (ts.isIdentifier(target) && reads.ids.has(target.text)) || (reads.heap && (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)))
+  const visit = (n: Node): void => {
+    if (dirty) return
+    if (
+      (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && reads.ids.has(n.name.text)) ||
+      (ts.isBinaryExpression(n) && n.operatorToken.kind >= K.FirstAssignment && n.operatorToken.kind <= K.LastAssignment && touches(n.left)) ||
+      ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === K.PlusPlusToken || n.operator === K.MinusMinusToken) && touches(n.operand)) ||
+      (reads.heap && (ts.isCallExpression(n) || ts.isDeleteExpression(n)))
+    ) {
+      dirty = true
+      return
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(stmt)
+  return dirty
+}
+
 export const attribute = function (model: SourceModel, attributes: JsxAttributes, name: string): JsxAttribute | undefined {
   return attributes.properties.find((p): p is JsxAttribute => model.ts.isJsxAttribute(p) && p.name.getText() === name)
 }
@@ -179,11 +238,31 @@ const isMounted = async function* (model: SourceModel, ctx: RuntimeContext, elem
   let child = element
   for (let parent = element.parent; parent && !ts.isFunctionLike(parent); parent = parent.parent) {
     if (ts.isConditionalExpression(parent) && (child === parent.whenTrue || child === parent.whenFalse)) {
-      const branch = truth(yield* ctx.evaluate(parent.condition, ctx.ambientScope(parent)))
+      const branch = truth(yield* evalOrLimit(model, ctx, parent.condition, "mount condition"))
       if (branch !== (child === parent.whenTrue)) return false
     }
     if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && child === parent.right) {
-      if (!truth(yield* ctx.evaluate(parent.left, ctx.ambientScope(parent)))) return false
+      if (!truth(yield* evalOrLimit(model, ctx, parent.left, "mount guard"))) return false
+    }
+    if (ts.isIfStatement(parent) && (child === parent.thenStatement || child === parent.elseStatement)) {
+      const branch = truth(yield* evalOrLimit(model, ctx, parent.expression, "mount branch guard"))
+      if (branch !== (child === parent.thenStatement)) return false
+    }
+    if (ts.isBlock(parent)) {
+      const idx = parent.statements.indexOf(child as import("../../../lang/ts").Statement)
+      for (let i = 0; i < idx; i++) {
+        const stmt = parent.statements[i]!
+        if (!ts.isIfStatement(stmt)) continue
+        const exitOnTrue = alwaysExits(ts, stmt.thenStatement) && !stmt.elseStatement
+        const exitOnFalse = Boolean(stmt.elseStatement && alwaysExits(ts, stmt.elseStatement))
+        if (!exitOnTrue && !exitOnFalse) continue
+        const reads = collectConditionReads(ts, stmt.expression)
+        const between = parent.statements.slice(i + 1, idx)
+        if (between.some((s) => mutatesCondition(ts, s, reads))) continue
+        if (exitOnFalse && mutatesCondition(ts, stmt.thenStatement, reads)) continue
+        const val = truth(yield* evalOrLimit(model, ctx, stmt.expression, "early-return mount guard"))
+        if (exitOnTrue ? val : !val) return false
+      }
     }
     child = parent
   }
@@ -269,7 +348,7 @@ export const submitScenario = async function (model: SourceModel, element: JsxOp
       channel: "tab",
       initiallyEnabled: () => index === 0 || (firstDispatched && !firstFinished),
       async *run() {
-        if (disabled && truth(yield* ctx.evaluate(disabled, ctx.ambientScope(element)))) return
+        if (disabled && truth(yield* evalOrLimit(model, ctx, disabled, "disabled prop"))) return
         if (index === 0) firstDispatched = true
         yield* ui.send(ctx, submit, browserEvent("submit"))
         if (index === 0) firstFinished = true
@@ -307,7 +386,7 @@ export const portalScenario = async function (model: SourceModel, origin: Node, 
         for (const ancestor of ancestors) {
           if (event.properties.get("stopped") === true) break
           effect = false
-          const fn = yield* ctx.evaluate(ancestor, ctx.ambientScope(ancestor))
+          const fn = yield* evalOrLimit(model, ctx, ancestor, "ancestor handler")
           if (fn instanceof ApiValue) effect = true
           else await ui.sync(ctx, ancestor, event)
           if (effect) break
@@ -385,10 +464,11 @@ export const imeScenario = async function (model: SourceModel, element: JsxOpeni
       channel: "tab",
       initiallyEnabled: () => active,
       async *run() {
-        const prior = yield* ctx.evaluate(value, ctx.ambientScope(value))
+        if (!(yield* isMounted(model, ctx, jsxOwner(model, element)))) return
+        const prior = yield* evalOrLimit(model, ctx, value, "controlled value")
         await ui.sync(ctx, change, browserEvent("input", { composing: true, text }))
         ui.commit()
-        const next = yield* ctx.evaluate(value, ctx.ambientScope(value))
+        const next = yield* evalOrLimit(model, ctx, value, "controlled value")
         const transforms = typeof next === "string" && next !== prior && next !== text
         record(
           ui.observations,

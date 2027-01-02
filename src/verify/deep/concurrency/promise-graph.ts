@@ -6,7 +6,18 @@ import type { ConcurrencySmtOptions } from "./interleaving-z3"
 import { certify, emptyEvidence, exploreSchedules, incomplete, observedLevel, type Actor, type ModelFinding, type Observation } from "./model-check"
 import { abortError, isTransport, network, parameter, ResponseValue, Signal } from "./network"
 import { runtime } from "./runtime"
-import { ApiValue, EXPLICIT_UNDEFINED, FunctionValue, JsThrow, ObjectValue, PromiseValue, runtimeHeap, UNMODELED, type RuntimeHooks, type Value } from "./runtime-values"
+import {
+  ApiValue,
+  createDetachedQueue,
+  EXPLICIT_UNDEFINED,
+  FunctionValue,
+  ObjectValue,
+  PromiseValue,
+  runtimeHeap,
+  UNMODELED,
+  type RuntimeHooks,
+  type Value,
+} from "./runtime-values"
 import { isBody, ownNodes, sourceModel, type SourceModel } from "./source"
 import {
   getPropDefaultValue,
@@ -129,16 +140,15 @@ const candidateCodes = async function (model: SourceModel, fn: FunctionLikeDecla
   return codes
 }
 
-interface Invocation {
-  readonly signals: Set<Signal>
-  readonly loading: Set<string>
-  readonly preRequest: Map<string, Value>
-  pending: boolean
-  resumed: boolean
-  aborted: boolean
-}
-
-const invocation = (): Invocation => ({ signals: new Set(), loading: new Set(), preRequest: new Map(), pending: false, resumed: false, aborted: false })
+const invocation = () => ({
+  signals: new Set<Signal>(),
+  loading: new Set<string>(),
+  preRequest: new Map<string, Value>(),
+  detached: createDetachedQueue(),
+  pending: false,
+  resumed: false,
+  aborted: false,
+})
 
 const responseActorOf = (value: Value): number | undefined => {
   if (value instanceof ResponseValue) return value.origin
@@ -196,6 +206,7 @@ const scenario = async function (
   const report = (code: PromiseGraphFindingCode, node: Node, actual: number, detail: string): void => {
     observations.push({ code, line: model.line(node), actual, limit: 0, message: MESSAGES[code], detail })
   }
+  const detachedActors: Actor[] = []
   const actors: Actor[] = runs.map((run, index) => {
     const peer = runs[index === 0 ? 1 : 0]
     const net = network({
@@ -329,6 +340,10 @@ const scenario = async function (
       await() {
         run.resumed = true
       },
+      detach(value, node) {
+        run.pending = true
+        run.detached.enqueue(value, node)
+      },
     }
     const ctx = runtime(model, heap, contextHooks, index)
     const args = fn.parameters.map((p, i) => {
@@ -346,23 +361,25 @@ const scenario = async function (
       if (value instanceof Signal) run.signals.add(value)
       return value
     })
-    return {
-      name: `Request #${index + 1} starts${booleans.size ? ` (${[...booleans].map(([param, pair]) => `${fn.parameters[param]!.name.getText()}=${pair[index]}`).join(", ")})` : ""}`,
-      initiallyEnabled: () => index === 0 || runs[0].pending || runs[0].resumed,
-      async *run() {
-        try {
-          const result = yield* ctx.invoke(new FunctionValue(fn, ctx.ambientScope(fn)), args, fn)
-          if (result instanceof PromiseValue) yield* ctx.wait(result, fn)
-          if (run.aborted) report("unhandled-abort-error", fn, 0, "The aborted request exits without publishing UI error state.")
-        } catch (error) {
-          if (!(error instanceof JsThrow)) throw error
-          if (run.aborted) report("unhandled-abort-error", fn, 1, "The aborted request rejects without a handler.")
-        } finally {
-          run.pending = false
-        }
+    const label = `Request #${index + 1} starts${booleans.size ? ` (${[...booleans].map(([param, pair]) => `${fn.parameters[param]!.name.getText()}=${pair[index]}`).join(", ")})` : ""}`
+    const mounted = run.detached.mount(index, label, () => ctx.invoke(new FunctionValue(fn, ctx.ambientScope(fn)), args, fn), ctx, fn, {
+      enabled: () => index === 0 || runs[0].pending || runs[0].resumed,
+      isAborted: () => run.aborted,
+      onDone: () => {
+        run.pending = false
       },
-    }
+      onAbort: (site, unhandled) =>
+        report(
+          "unhandled-abort-error",
+          site,
+          Number(unhandled),
+          unhandled ? "The aborted request rejects without a handler." : "The aborted request exits without publishing UI error state."
+        ),
+    })
+    detachedActors.push(...mounted.detached)
+    return mounted.main
   })
+  actors.push(...detachedActors)
   for (const [index, run] of runs.entries()) {
     const externalSignal = [...run.signals].find((signal) => signal.externallyControlled)
     if (externalSignal)

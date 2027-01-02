@@ -186,6 +186,109 @@ describe("deep/concurrency/promise-graph", () => {
     const buggyRes = await verifyPromiseGraph(realStoreWrite)
     expect(buggyRes.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(3)
   })
+
+  test("models detached Promise chains: catches stale overwrite, nested chains, interleavings, sync order, and unhandled abort", async () => {
+    const detachedBuggy = `
+      import { useEffect, useState } from "react"
+      export function Modal({ countMatches }: { countMatches: (p: string) => Promise<number> }) {
+        const [previewCount, setPreviewCount] = useState<number | null>(null)
+        const [previewLoading, setPreviewLoading] = useState(false)
+        useEffect(() => {
+          setPreviewLoading(true)
+          const handle = setTimeout(() => {
+            countMatches("q")
+              .then((n) => setPreviewCount(n))
+              .catch(() => setPreviewCount(null))
+              .finally(() => setPreviewLoading(false))
+          }, 400)
+          return () => clearTimeout(handle)
+        }, [countMatches])
+        return <div>{previewLoading ? "..." : previewCount}</div>
+      }
+    `
+    const bad = await verifyPromiseGraph(detachedBuggy, { fileName: "modal.tsx" })
+    const hit = bad.findings.find((f) => f.code === "stale-response-overwrite" && f.severity === "error")
+    expect(hit).toMatchObject({ code: "stale-response-overwrite", severity: "error", level: "bounded-model-checked" })
+    expect(bad.incomplete.filter((f) => f.code === "deep/concurrency/stale-response-overwrite")).toHaveLength(0)
+
+    const detachedSafe = `
+      import { useState } from "react"
+      export function SafeSearch() {
+        const [data, setData] = useState<string>("")
+        const reqIdRef = useRef(0)
+        const run = (q: string) => {
+          const reqId = ++reqIdRef.current
+          fetch("/api?q=" + q).then((res) => {
+            if (reqId === reqIdRef.current) setData(res)
+          })
+        }
+        return <div>{data}</div>
+      }
+    `
+    const safeRes = await verifyPromiseGraph(detachedSafe, { fileName: "safe-search.tsx" })
+    expect(safeRes.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(0)
+    expect(safeRes.incomplete.filter((f) => f.code === "deep/concurrency/stale-response-overwrite")).toHaveLength(0)
+
+    const nestedDetached = `
+      import { useState } from "react"
+      export function Nested() {
+        const [data, setData] = useState<string>("")
+        const run = (q: string) => {
+          fetch("/a?q=" + q).then(() => {
+            fetch("/b?q=" + q).then((res) => setData(res))
+          })
+        }
+        return <div>{data}</div>
+      }
+    `
+    const nestedRes = await verifyPromiseGraph(nestedDetached, { fileName: "nested.tsx" })
+    expect(nestedRes.findings.some((f) => f.code === "stale-response-overwrite" && f.severity === "error" && f.level === "bounded-model-checked")).toBe(true)
+
+    const syncOrder = `
+      import { useState } from "react"
+      export function SyncOrder() {
+        const [data, setData] = useState<string>("")
+        const run = (q: string) => {
+          let skipped = false
+          fetch("/api?q=" + q).then((res) => {
+            if (!skipped) setData(res)
+          })
+          skipped = true
+        }
+        return <div>{data}</div>
+      }
+    `
+    const orderRes = await verifyPromiseGraph(syncOrder, { fileName: "sync-order.tsx" })
+    expect(orderRes.findings.filter((f) => f.code === "stale-response-overwrite")).toHaveLength(0)
+
+    const unhandledAbort = `
+      const run = () => {
+        const ac = new AbortController()
+        ac.abort()
+        fetch("/api", { signal: ac.signal }).then((res) => setData(res))
+      }
+    `
+    const abortRes = await verifyPromiseGraph(unhandledAbort, { fileName: "abort.tsx" })
+    expect(abortRes.findings.some((f) => f.code === "unhandled-abort-error" && f.severity === "error")).toBe(true)
+  }, 30000)
+
+  test("interleaves multiple detached Promise chains spawned in the same turn", async () => {
+    const multiDetached = `
+      import { useState } from "react"
+      export function Multi() {
+        const [data, setData] = useState<string>("")
+        const run = (q: string) => {
+          fetch("/first?q=" + q).then((res) => setData(res))
+          fetch("/second?q=" + q).then((res) => setData(res))
+        }
+        return <div>{data}</div>
+      }
+    `
+    const res = await verifyPromiseGraph(multiDetached, { fileName: "multi-detached.tsx" })
+    expect(res.findings.some((f) => f.code === "stale-response-overwrite" && f.severity === "error" && f.level === "bounded-model-checked")).toBe(true)
+    expect(res.incomplete.some((f) => f.message.includes("Detached Promise chain"))).toBe(false)
+    for (const item of res.incomplete) expect(item.message).toContain("1800-state limit")
+  }, 30000)
 })
 
 describe("deep/concurrency/sw-multitab", () => {
