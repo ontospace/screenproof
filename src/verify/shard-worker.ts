@@ -10,6 +10,7 @@ import { createVcCache } from "./cache"
 import { runDeepAudit } from "./deep-audit"
 import { runFormalVerifiers } from "./formal-verifiers"
 import { syntax } from "../standard/syntax"
+import { closeCompiler } from "../lang/ts/client"
 import { shutdownSmtPool } from "./smt"
 
 export interface WorkerExtractPayload {
@@ -281,6 +282,7 @@ const runJob = async (input: ShardWorkerInput): Promise<ShardWorkerOutput> => {
     }
   } finally {
     shutdownSmtPool()
+    await closeCompiler().catch(() => undefined)
   }
 }
 

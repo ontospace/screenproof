@@ -2,7 +2,7 @@
 // through callbacks. Every host has its own path prefix, and the callbacks use it to find the right reader.
 import type { API, ModuleResolver, RawCompilerOptions, ResolveModuleNameResult } from "tsrs/async"
 import { nodeBuiltin } from "../host"
-import { holdHostWhilePending } from "./client"
+import { closeApiBounded, holdHostWhilePending, isApiLost } from "./client"
 
 export type ResolvedModule = NonNullable<ResolveModuleNameResult["resolvedModule"]>
 type Read = (path: string) => string | undefined
@@ -45,7 +45,9 @@ const start = async (): Promise<API> => {
   return api
 }
 
-const running = (): Promise<API> => {
+const running = async (): Promise<API> => {
+  const current = server
+  if (current !== undefined && isApiLost(await current) && server === current) server = undefined
   server ??= start().catch((error: unknown) => {
     server = undefined
     throw error
@@ -57,7 +59,7 @@ export const closeResolver = async (): Promise<void> => {
   const current = server
   server = undefined
   readers.clear()
-  if (current !== undefined) await (await current).close()
+  if (current !== undefined) await closeApiBounded(await current)
 }
 
 /** Parse JSON with comments and trailing commas. An error starts with its line and column. */

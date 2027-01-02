@@ -2,6 +2,7 @@
 import type * as ast from "tsrs/ast"
 import type { API, CreateProgramOptions, Diagnostic, Program as RemoteProgram, RawCompilerOptions, Snapshot } from "tsrs/async"
 import { TypeChecker } from "./checker"
+import { installBodyGetterFix } from "./compat"
 import { closeResolver } from "./resolve"
 
 export type CompilerOptions = RawCompilerOptions
@@ -33,11 +34,20 @@ interface Refable {
   readonly unref?: () => void
 }
 type Send = (...args: readonly unknown[]) => Promise<unknown>
+interface KillableProcess extends Refable {
+  readonly stdin?: (Refable & { readonly end?: () => void }) | null
+  readonly stdout?: Refable | null
+  readonly exitCode?: number | null
+  readonly signalCode?: NodeJS.Signals | null
+  readonly kill?: (signal?: NodeJS.Signals | number) => boolean
+  readonly once?: (event: "exit", listener: () => void) => unknown
+  readonly off?: (event: "exit", listener: () => void) => unknown
+}
 interface ClientInternals {
   readonly failure?: Error
   apiRequest: Send
   apiRequestBinary: Send
-  readonly process?: Refable & { readonly stdin?: Refable | null; readonly stdout?: Refable | null }
+  readonly process?: KillableProcess
 }
 
 /** The compiler process ended during a request. The request has no answer, so no result can rest on it. */
@@ -45,25 +55,123 @@ export class CompilerLostError extends Error {
   override readonly name = "CompilerLostError"
 }
 
+const LOST_ERROR_CODES = new Set(["EPIPE", "ECONNRESET", "ERR_STREAM_WRITE_AFTER_END", "ERR_STREAM_DESTROYED"])
+const DEFAULT_CLOSE_GRACE_MS = 250
+
 // A write to a stopped server can fail before the client sees that the server closed the connection.
 const stopped = new WeakSet<ClientInternals>()
-const hasStopped = (client: ClientInternals): boolean => client.failure !== undefined || stopped.has(client)
+// Clients explicitly closed by closeCompiler() must not respawn a replacement during shutdown.
+const closingClients = new WeakSet<ClientInternals>()
+const knownProcesses = new WeakMap<ClientInternals, KillableProcess>()
+const activeChildren = new Set<KillableProcess>()
+let exitHookInstalled = false
+
+const installExitHook = (): void => {
+  const proc = (globalThis as { readonly process?: { readonly once?: (event: "exit", listener: () => void) => unknown } }).process
+  if (exitHookInstalled || proc === undefined || typeof proc.once !== "function") return
+  exitHookInstalled = true
+  proc.once("exit", () => {
+    for (const child of activeChildren) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill?.("SIGKILL")
+        } catch {
+          // Process may have already exited.
+        }
+      }
+    }
+    activeChildren.clear()
+  })
+}
+
+const rememberProcess = (client: ClientInternals): KillableProcess | undefined => {
+  const child = client.process
+  if (child === undefined) return knownProcesses.get(client)
+  if (knownProcesses.get(client) !== child) {
+    knownProcesses.set(client, child)
+    activeChildren.add(child)
+    installExitHook()
+    child.once?.("exit", () => {
+      activeChildren.delete(child)
+    })
+  }
+  return child
+}
+
+const hasStopped = (client: ClientInternals): boolean => client.failure !== undefined || stopped.has(client) || closingClients.has(client)
+const clientOf = (api: API): ClientInternals => (api as unknown as { readonly client: ClientInternals }).client
+
+/** Return true when `api` was intentionally closed (must not trigger transparent respawn). */
+export const isApiClosing = (api: API): boolean => closingClients.has(clientOf(api))
+
+/** Return true when `api` has lost its connection or been stopped. */
+export const isApiLost = (api: API): boolean => hasStopped(clientOf(api))
+
+/** Close a tsrs API server gracefully, then SIGKILL if its child ignores stdin EOF past `graceMs`. */
+export const closeApiBounded = async (api: API, graceMs = DEFAULT_CLOSE_GRACE_MS): Promise<void> => {
+  const client = clientOf(api)
+  closingClients.add(client)
+  stopped.add(client)
+  const child = rememberProcess(client)
+  await Promise.resolve()
+    .then(() => api.close())
+    .catch(() => undefined)
+  if (child === undefined || child.exitCode !== null || child.signalCode !== null) {
+    if (child !== undefined) activeChildren.delete(child)
+    return
+  }
+  await new Promise<void>((resolve) => {
+    let done = false
+    const finish = (): void => {
+      if (done) return
+      done = true
+      globalThis.clearTimeout(timer)
+      child.off?.("exit", finish)
+      resolve()
+    }
+    const timer = globalThis.setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill?.("SIGKILL")
+        } catch {
+          // Process may have already exited.
+        }
+      }
+      activeChildren.delete(child)
+      finish()
+    }, graceMs)
+    timer.unref?.()
+    child.once?.("exit", finish)
+    // Re-check after subscribing in case it exited between checks.
+    if (child.exitCode !== null || child.signalCode !== null) {
+      activeChildren.delete(child)
+      finish()
+    }
+  })
+}
+
+const isLostError = (error: unknown): boolean => {
+  const code = (error as { readonly code?: unknown } | undefined)?.code
+  return typeof code === "string" && LOST_ERROR_CODES.has(code)
+}
 
 /** The server must not keep an idle host alive, and the host must not exit while a request is pending. */
 export const holdHostWhilePending = (api: API): void => {
-  const { client } = api as unknown as { readonly client: ClientInternals }
+  const client = clientOf(api)
   let pending = 0
   const each = (act: "ref" | "unref"): void => {
-    const child = client.process
+    const child = rememberProcess(client)
     for (const handle of [child, child?.stdin, child?.stdout]) handle?.[act]?.()
   }
   const wrap = (send: Send): Send => {
     return async (...args) => {
       if (pending++ === 0) each("ref")
       try {
-        return await send.apply(client, [...args])
+        const result = await send.apply(client, [...args])
+        rememberProcess(client)
+        return result
       } catch (error) {
-        if ((error as { readonly code?: unknown } | undefined)?.code === "EPIPE") stopped.add(client)
+        if (isLostError(error)) stopped.add(client)
         if (!hasStopped(client)) throw error
         throw new CompilerLostError(`The TypeScript compiler stopped. ${client.failure?.message ?? String(error)}`, { cause: error })
       } finally {
@@ -80,6 +188,7 @@ interface Loaded {
   readonly createFileSystem: typeof import("tsrs/fs").createFileSystem
 }
 let loaded: Promise<Loaded> | undefined
+const resolvedApis = new WeakMap<Promise<Loaded>, API>()
 
 const load = async (): Promise<Loaded> => {
   const [{ API }, { createFileSystem }] = await Promise.all([import("tsrs/async"), import("tsrs/fs")])
@@ -88,26 +197,35 @@ const load = async (): Promise<Loaded> => {
   return { api, createFileSystem }
 }
 
-const isLost = ({ api }: Loaded): boolean => hasStopped((api as unknown as { readonly client: ClientInternals }).client)
+const isLost = ({ api }: Loaded): boolean => isApiLost(api)
 
 /** Start the server on first use. After a failed start or a lost server, the next call starts a new one. */
 export const compilerApi = async (): Promise<Loaded> => {
   const current = loaded
   if (current !== undefined && isLost(await current) && loaded === current) loaded = undefined
-  loaded ??= load().catch((error: unknown) => {
-    loaded = undefined
-    throw error
-  })
+  if (loaded === undefined) {
+    const next = load().then(
+      (server) => {
+        resolvedApis.set(next, server.api)
+        return server
+      },
+      (error: unknown) => {
+        if (loaded === next) loaded = undefined
+        throw error
+      }
+    )
+    loaded = next
+  }
   return loaded
 }
 
-/** Run a request that holds all its inputs. When the server is lost during the request, run it once more on a new server. */
+/** Run a request that holds all its inputs. When the server dies unexpectedly, run it once more on a new server. */
 const onServer = async <T>(request: (server: Loaded) => Promise<T>): Promise<T> => {
   const server = await compilerApi()
   try {
     return await request(server)
   } catch (error) {
-    if (!(error instanceof CompilerLostError)) throw error
+    if (!(error instanceof CompilerLostError) || isApiClosing(server.api)) throw error
     return await request(await compilerApi())
   }
 }
@@ -121,7 +239,14 @@ export const compilerVersion = async (): Promise<string> => {
 export const closeCompiler = async (): Promise<void> => {
   const current = loaded
   loaded = undefined
-  await Promise.all([current?.then(({ api }) => api.close()), closeResolver()])
+  // Mark closing synchronously before awaiting so concurrent onServer calls never respawn during teardown.
+  const api = current !== undefined ? resolvedApis.get(current) : undefined
+  if (api !== undefined) {
+    const client = clientOf(api)
+    closingClients.add(client)
+    stopped.add(client)
+  }
+  await Promise.all([current?.then(({ api: serverApi }) => closeApiBounded(serverApi)), closeResolver()])
 }
 
 /** TypeScript 7 switches `strict` on by default. Callers name the checks that they want. */
@@ -231,6 +356,7 @@ const open = async (
         sources.map(async ({ path, as }) => {
           const file = await program.getSourceFile(physical(path, as))
           if (file === undefined) throw new Error(`tsrs did not return a tree for ${path}`)
+          installBodyGetterFix(file)
           rename(file, path)
           return [path, file] as const
         })

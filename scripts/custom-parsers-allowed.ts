@@ -12,6 +12,41 @@ export const ALLOWED_SCANNERS: readonly AllowedScanner[] = [
     ["src/verify/ts-dafny/contract-expr.ts", "unescapeChar", "the `//@` contract grammar"],
     ["src/verify/ts-dafny/contracts.ts", "parseJsdocComment", "the `@screenproof-*` directives of the contract grammar"],
     ["src/verify/smt-output.ts", "scanSmtTokens", "the one reader for SMT-LIB solver output"],
+    [
+      "src/verify/dafny-strip-comments.ts",
+      "stripDafnyComments",
+      "strips Dafny comments and literals for the synchronous vacuity pre-check; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
+    [
+      "src/verify/vacuity-dafny.ts",
+      "isClosingGenericAngle",
+      "checks Dafny generic angle brackets in the synchronous vacuity pre-check; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
+    ["src/verify/vacuity-dafny.ts", "isNonBodyOpenBrace", "distinguishes Dafny attribute/collection braces from body braces; @ontoapp/bayleaf exports no Dafny lexer or AST"],
+    [
+      "src/verify/vacuity-dafny.ts",
+      "skipBalancedBraces",
+      "skips balanced Dafny attribute/collection braces in the synchronous vacuity pre-check; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
+    ["src/verify/vacuity-dafny.ts", "extractDeclHeader", "extracts Dafny declaration/loop headers before the body brace; @ontoapp/bayleaf exports no Dafny lexer or AST"],
+    ["src/verify/vacuity-dafny.ts", "findBodylessLemmaOrMethod", "detects bodyless Dafny lemmas/methods/ensures declarations; @ontoapp/bayleaf exports no Dafny lexer or AST"],
+    ["src/verify/vacuity-dafny.ts", "unwrapParens", "strips balanced outer parentheses in Dafny vacuity expressions; @ontoapp/bayleaf exports no Dafny lexer or AST"],
+    ["src/verify/vacuity-dafny.ts", "splitTopOp", "splits top-level Dafny boolean/comparison operators in vacuity expressions; @ontoapp/bayleaf exports no Dafny lexer or AST"],
+    [
+      "src/verify/vacuity-dafny.ts",
+      "checkMemberVacuity",
+      "checks Dafny member headers for contradictory requires or tautological ensures; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
+    [
+      "src/verify/vacuity-dafny.ts",
+      "loopObligations",
+      "counts substantive Dafny loop invariants in the synchronous vacuity pre-check; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
+    [
+      "src/verify/vacuity-dafny.ts",
+      "checkDafnyVacuity",
+      "counts Dafny ensures/assert/invariant obligations in the synchronous vacuity pre-check; @ontoapp/bayleaf exports no Dafny lexer or AST",
+    ],
     ["src/verify/jsx-audit/languages.ts", "javascriptSchemePrefix", "the automaton for the javascript: URL scheme, which also builds the SMT language"],
     ["src/check/sanitizer/alphabet.ts", "alphabetPartition", "the character alphabet of the sanitizer automata"]
   ),

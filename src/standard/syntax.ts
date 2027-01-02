@@ -7,13 +7,26 @@ import { auditBundleSecurity, auditJsxDirectory, type AuditIssue } from "../veri
 import { SOURCE_RULES } from "../verify/jsx-audit/types"
 import { batch, packs, rules } from "./define"
 
-const parseDiagnostics = async ({ project, astCache, onlyFiles }: Pick<AnalysisInput, "project" | "astCache" | "onlyFiles">, findings: ReceiptFinding[]): Promise<void> => {
+const parseDiagnostics = async (
+  { project, astCache, onlyFiles, signal }: Pick<AnalysisInput, "project" | "astCache" | "onlyFiles" | "signal">,
+  findings: ReceiptFinding[]
+): Promise<void> => {
   const ts = await loadTypeScript()
   if (!ts) {
     findings.push({ severity: "inconclusive", code: "core/parse-error", location: project.rootDir, message: "The TypeScript parser is unavailable.", level: "unverified" })
     return
   }
   for (const file of project.files) {
+    if (signal?.aborted) {
+      findings.push({
+        severity: "inconclusive",
+        code: "core/parse-error",
+        location: project.rootDir,
+        message: "Parse check was cancelled before all files were scanned.",
+        level: "unverified",
+      })
+      return
+    }
     if (!/\.[cm]?[jt]sx?$/.test(file) || (onlyFiles && !onlyFiles.has(file))) continue
     const source = project.readFile(file)
     if (source === undefined) {
@@ -21,6 +34,16 @@ const parseDiagnostics = async ({ project, astCache, onlyFiles }: Pick<AnalysisI
       continue
     }
     const sf = await getCachedAst(ts, astCache, file, source)
+    if (signal?.aborted) {
+      findings.push({
+        severity: "inconclusive",
+        code: "core/parse-error",
+        location: project.rootDir,
+        message: "Parse check was cancelled before all files were scanned.",
+        level: "unverified",
+      })
+      return
+    }
     const first = syntaxErrorsOf(sf)[0]
     if (!first) continue
     const { line, character } = sf.getLineAndCharacterOfPosition(first.pos)

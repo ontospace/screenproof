@@ -1,3 +1,4 @@
+import { closeCompiler } from "../lang/ts/client"
 import { hasUnsettledSolverTasks } from "../verify/native-task"
 
 const drain = (stream: NodeJS.WritableStream) =>
@@ -9,6 +10,7 @@ const drain = (stream: NodeJS.WritableStream) =>
 // command's true exit code if a native request cannot finish cancelling.
 export const finishCommand = async (code: number): Promise<void> => {
   process.exitCode = code
+  await closeCompiler().catch(() => undefined)
   if (!hasUnsettledSolverTasks()) return
   await Promise.all([drain(process.stdout), drain(process.stderr)])
   if (!hasUnsettledSolverTasks()) return

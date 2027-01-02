@@ -266,7 +266,7 @@ export const verifyRscBoundary = async (sources: readonly RscSource[], options: 
     }
     for (const stmt of sf.statements) {
       const exported = ts.canHaveModifiers(stmt) && (ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false)
-      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) await inspectFn(stmt.name.text, stmt.body, exported, stmt)
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && ts.isBlock(stmt.body)) await inspectFn(stmt.name.text, stmt.body, exported, stmt)
       if (ts.isVariableStatement(stmt))
         for (const d of stmt.declarationList.declarations) {
           if (!ts.isIdentifier(d.name) || !d.initializer) continue

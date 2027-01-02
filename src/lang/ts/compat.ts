@@ -68,3 +68,66 @@ export const heritageExpression = (element: ast.HeritageClauseElement): ast.Expr
 
 /** The tsrs version is a type guard, which makes the file `never` when the answer is no. */
 export const isExternalModule = (file: ast.SourceFile): boolean => ast.isExternalModule(file)
+
+const BLOCK_BODY_KINDS = new Set<ast.SyntaxKind>([
+  ast.SyntaxKind.FunctionDeclaration,
+  ast.SyntaxKind.MethodDeclaration,
+  ast.SyntaxKind.GetAccessor,
+  ast.SyntaxKind.SetAccessor,
+  ast.SyntaxKind.Constructor,
+  ast.SyntaxKind.FunctionExpression,
+])
+
+const isTypeLikeKind = (kind: ast.SyntaxKind): boolean => kind >= ast.SyntaxKind.FirstTypeNode && kind <= ast.SyntaxKind.LastTypeNode
+
+const patchedBodyPrototypes = new WeakSet<object>()
+
+const findBlockChild = (node: ast.Node): ast.Node | undefined => {
+  let found: ast.Node | undefined
+  node.forEachChild((child) => {
+    if (found === undefined && child.kind === ast.SyntaxKind.Block) found = child
+  })
+  return found
+}
+
+const findArrowBodyChild = (node: ast.Node): ast.Node | undefined => {
+  let seenArrow = false
+  let found: ast.Node | undefined
+  node.forEachChild((child) => {
+    if (found !== undefined) return
+    if (seenArrow) found = child
+    else if (child.kind === ast.SyntaxKind.EqualsGreaterThanToken) seenArrow = true
+  })
+  return found
+}
+
+/**
+ * In tsrs@7.1.2, a leading JSDoc `@type {T}` in JS/JSX inserts the type node before a
+ * function-like declaration's body, shifting `RemoteNode.prototype.body` onto that type
+ * node (or onto `=>` for arrows). Recover the real body child once on the prototype.
+ */
+export const installBodyGetterFix = (sourceFile: ast.SourceFile): void => {
+  const sample = sourceFile.statements[0] ?? sourceFile
+  let proto: object | null = Object.getPrototypeOf(sample)
+  while (proto !== null) {
+    const desc = Object.getOwnPropertyDescriptor(proto, "body")
+    if (desc !== undefined) {
+      if (patchedBodyPrototypes.has(proto) || desc.get === undefined || !desc.configurable) return
+      const originalGet = desc.get
+      Object.defineProperty(proto, "body", {
+        ...desc,
+        get(this: ast.Node): unknown {
+          const raw = originalGet.call(this) as ast.Node | undefined
+          if (raw === undefined) return undefined
+          const kind = this.kind
+          if (BLOCK_BODY_KINDS.has(kind)) return raw.kind === ast.SyntaxKind.Block ? raw : findBlockChild(this)
+          if (kind === ast.SyntaxKind.ArrowFunction) return raw.kind === ast.SyntaxKind.EqualsGreaterThanToken || isTypeLikeKind(raw.kind) ? findArrowBodyChild(this) : raw
+          return raw
+        },
+      })
+      patchedBodyPrototypes.add(proto)
+      return
+    }
+    proto = Object.getPrototypeOf(proto)
+  }
+}
