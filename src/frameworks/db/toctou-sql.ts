@@ -114,8 +114,8 @@ const sqlArgList = (ts: TsModule, call: import("../../lang/ts").CallExpression):
   return []
 }
 
-const tplSqlCall = (t: import("../../lang/ts").TemplateLiteral, node: TsNode, isFragment: boolean): SqlCall =>
-  "head" in t
+const tplSqlCall = (ts: TsModule, t: import("../../lang/ts").TemplateLiteral, node: TsNode, isFragment: boolean): SqlCall =>
+  ts.isTemplateExpression(t)
     ? {
         sql: `${t.head.text}${t.templateSpans.map((s, i) => `$${i + 1}${s.literal.text}`).join("")}`,
         holes: t.templateSpans.length,
@@ -130,14 +130,14 @@ export const extractSqlCalls = (ts: TsModule, root: TsNode): readonly SqlCall[] 
   const out: SqlCall[] = []
   walkLocal(ts, root, (n) => {
     if (ts.isTaggedTemplateExpression(n) && isSqlTag(ts, n.tag)) {
-      out.push(tplSqlCall(n.template, n, isFragmentTag(ts, n.tag)))
+      out.push(tplSqlCall(ts, n.template, n, isFragmentTag(ts, n.tag)))
       return
     }
     if (!ts.isCallExpression(n) || !SQL_METHODS.has(calleeName(ts, n) ?? "") || n.arguments[0] === undefined) return
     const e = resolveConstExpr(ts, n.arguments[0], n)
     const isFrag = calleeName(ts, n) === "sql" || calleeName(ts, n) === "raw"
     if (isStrLit(ts, e)) out.push({ sql: e.text, params: sqlArgList(ts, n), node: n, isFragment: isFrag })
-    else if (ts.isTemplateExpression(e)) out.push(tplSqlCall(e, n, isFrag))
+    else if (ts.isTemplateExpression(e)) out.push(tplSqlCall(ts, e, n, isFrag))
   })
   return out
 }

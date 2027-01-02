@@ -1,3 +1,4 @@
+import { SYNTHETIC_LIB_PATH } from "../../verify/ts-dataflow/lib-source"
 import { heritageExpression } from "../../lang/ts"
 import type { CallExpression, Expression, FunctionLikeDeclaration, Node, SourceFile } from "../../lang/ts"
 import type { EffectBindings } from "./bindings"
@@ -108,6 +109,56 @@ const stringLiteralFromTypeNode = (ctx: ExtractCtx, typeNode: Node | undefined):
   return typeNode !== undefined && ts.isLiteralTypeNode(typeNode) && ts.isStringLiteralLike(typeNode.literal) ? typeNode.literal.text : undefined
 }
 
+const typeNodeHasTagParam = (ts: ExtractCtx["bindings"]["program"]["ts"], node: Node | undefined, tagTypeParam: string): boolean => {
+  if (node === undefined) return false
+  if (ts.isTypeLiteralNode(node)) {
+    return node.members.some(
+      (m) =>
+        ts.isPropertySignature(m) &&
+        m.name !== undefined &&
+        (ts.isIdentifier(m.name) || ts.isStringLiteralLike(m.name)) &&
+        m.name.text === "_tag" &&
+        m.type !== undefined &&
+        ts.isTypeReferenceNode(m.type) &&
+        ts.isIdentifier(m.type.typeName) &&
+        m.type.typeName.text === tagTypeParam
+    )
+  }
+  if (ts.isIntersectionTypeNode(node)) return node.types.some((t) => typeNodeHasTagParam(ts, t, tagTypeParam))
+  if (ts.isParenthesizedTypeNode(node)) return typeNodeHasTagParam(ts, node.type, tagTypeParam)
+  return false
+}
+
+const isTaggedFactorySignature = (ts: ExtractCtx["bindings"]["program"]["ts"], fnType: Node | undefined): boolean => {
+  if (fnType === undefined || !ts.isFunctionTypeNode(fnType) || !fnType.typeParameters?.length || fnType.parameters.length < 1) return false
+  const tagParam = fnType.parameters[0]!
+  const tagTypeParam = fnType.typeParameters[0]!.name.text
+  if (tagParam.type === undefined || !ts.isTypeReferenceNode(tagParam.type) || !ts.isIdentifier(tagParam.type.typeName) || tagParam.type.typeName.text !== tagTypeParam) {
+    return false
+  }
+  const inner = fnType.type
+  return ts.isConstructorTypeNode(inner) && typeNodeHasTagParam(ts, inner.type, tagTypeParam)
+}
+
+const isTaggedFactoryDecl = async (ctx: ExtractCtx, ctor: Node): Promise<boolean> => {
+  const { ts } = ctx.bindings.program
+  const sym = await ctx.bindings.program.symbolOf(ctor)
+  const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+  if (decl === undefined) return false
+  if (ts.isVariableDeclaration(decl)) {
+    if (isTaggedFactorySignature(ts, decl.type)) return true
+    const init = decl.initializer
+    if (init !== undefined && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && init.typeParameters?.length && init.parameters.length >= 1) {
+      const tagTypeParam = init.typeParameters[0]!.name.text
+      const paramType = init.parameters[0]!.type
+      if (paramType !== undefined && ts.isTypeReferenceNode(paramType) && ts.isIdentifier(paramType.typeName) && paramType.typeName.text === tagTypeParam) {
+        return init.type !== undefined && ts.isConstructorTypeNode(init.type) && typeNodeHasTagParam(ts, init.type.type, tagTypeParam)
+      }
+    }
+  }
+  return false
+}
+
 const classTagFromDecl = async (ctx: ExtractCtx, decl: Node | undefined, seen = new Set<Node>()): Promise<string | undefined> => {
   const { ts } = ctx.bindings.program
   if (decl === undefined || seen.has(decl) || (!ts.isClassDeclaration(decl) && !ts.isClassExpression(decl))) return undefined
@@ -117,8 +168,9 @@ const classTagFromDecl = async (ctx: ExtractCtx, decl: Node | undefined, seen = 
     for (const base of heritage.types.map(heritageExpression)) {
       if (ts.isCallExpression(base)) {
         const ctor = base.expression
-        const p = await ctx.bindings.path(ts.isCallExpression(ctor) ? ctor.expression : ctor)
-        if (p !== undefined && taggedBasePaths.has(p)) {
+        const target = ts.isCallExpression(ctor) ? ctor.expression : ctor
+        const p = await ctx.bindings.path(target)
+        if ((p !== undefined && taggedBasePaths.has(p)) || (await isTaggedFactoryDecl(ctx, target))) {
           const tag = await ctx.bindings.key(base.arguments[0])
           if (tag !== undefined) return tag
         }
@@ -185,13 +237,16 @@ export const declaredEffectErrorTag = async (ctx: ExtractCtx, fn: FunctionLikeDe
   return await tagFromType(ctx, errorType)
 }
 
-const hasUnresolvedImportedBase = async (ctx: ExtractCtx, decl: Node | undefined): Promise<boolean> => {
+const hasUnresolvedImportedBase = async (ctx: ExtractCtx, decl: Node | undefined, seen = new Set<Node>()): Promise<boolean> => {
   const { ts } = ctx.bindings.program
-  if (decl === undefined || (!ts.isClassDeclaration(decl) && !ts.isClassExpression(decl))) return false
+  if (decl === undefined || seen.has(decl) || (!ts.isClassDeclaration(decl) && !ts.isClassExpression(decl))) return false
+  seen.add(decl)
   for (const heritage of decl.heritageClauses ?? []) {
     if (heritage.token !== ts.SyntaxKind.ExtendsKeyword) continue
     for (const typeNode of heritage.types) {
-      let cur: Node = heritageExpression(typeNode)
+      const rawBase = heritageExpression(typeNode)
+      const isCallBase = ts.isCallExpression(rawBase)
+      let cur: Node = rawBase
       while (
         ts.isCallExpression(cur) ||
         ts.isPropertyAccessExpression(cur) ||
@@ -206,9 +261,106 @@ const hasUnresolvedImportedBase = async (ctx: ExtractCtx, decl: Node | undefined
       const baseSym = await ctx.bindings.program.symbolOf(cur)
       const baseDecl = baseSym?.valueDeclaration ?? baseSym?.declarations?.[0]
       if (baseDecl !== undefined && (ts.isImportSpecifier(baseDecl) || ts.isNamespaceImport(baseDecl) || ts.isImportClause(baseDecl))) return true
+      if (baseDecl !== undefined && ts.isSourceFile(baseDecl) && isCallBase) return true
+      if (baseDecl !== undefined && (ts.isClassDeclaration(baseDecl) || ts.isClassExpression(baseDecl)) && (await hasUnresolvedImportedBase(ctx, baseDecl, seen))) return true
     }
   }
   return false
+}
+
+const isSyntheticLibNode = (decl: Node | undefined): boolean => decl?.getSourceFile()?.fileName === SYNTHETIC_LIB_PATH
+
+const isConcreteUntaggedExpr = async (ctx: ExtractCtx, expression: Expression): Promise<boolean> => {
+  const { ts } = ctx.bindings.program
+  const expr = await ctx.bindings.constValue(expression)
+  if (
+    ts.isStringLiteralLike(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr) ||
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(expr) && expr.text === "undefined") ||
+    ts.isTemplateExpression(expr)
+  ) {
+    return true
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return expr.properties.every((p) => {
+      if (ts.isSpreadAssignment(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) return false
+      const key = ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name) || ts.isNumericLiteral(p.name) ? p.name.text : undefined
+      return key !== undefined && key !== "_tag"
+    })
+  }
+  if (ts.isNewExpression(expr)) {
+    const sym = await ctx.bindings.program.symbolOf(expr.expression)
+    const decl = sym?.valueDeclaration ?? sym?.declarations?.[0]
+    if (isSyntheticLibNode(decl)) return true
+    if (decl !== undefined && (ts.isClassDeclaration(decl) || ts.isClassExpression(decl))) {
+      return (await classTagFromDecl(ctx, decl)) === undefined && !(await hasUnresolvedImportedBase(ctx, decl))
+    }
+  }
+  return false
+}
+
+const collectReturnExprs = (ts: ExtractCtx["bindings"]["program"]["ts"], node: Node): readonly Expression[] | undefined => {
+  const returns: Expression[] = []
+  let opaque = false
+  const definitelyReturns = (stmt: Node): boolean => {
+    if (ts.isReturnStatement(stmt)) return true
+    if (ts.isBlock(stmt)) return stmt.statements.some(definitelyReturns)
+    if (ts.isIfStatement(stmt)) return stmt.elseStatement !== undefined && definitelyReturns(stmt.thenStatement) && definitelyReturns(stmt.elseStatement)
+    return false
+  }
+  const walk = (n: Node): void => {
+    if (opaque) return
+    if (n !== node && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n) || ts.isMethodDeclaration(n))) return
+    if (ts.isThrowStatement(n)) {
+      opaque = true
+      return
+    }
+    if (ts.isReturnStatement(n)) {
+      if (n.expression === undefined) {
+        opaque = true
+        return
+      }
+      returns.push(n.expression)
+      return
+    }
+    ts.forEachChild(n, walk)
+  }
+  if (!ts.isBlock(node)) return [node as Expression]
+  walk(node)
+  if (opaque || returns.length === 0 || !definitelyReturns(node)) return undefined
+  return returns
+}
+
+const describeErrorExpr = async (ctx: ExtractCtx, expr: Expression): Promise<string> => {
+  const { ts } = ctx.bindings.program
+  if (ts.isCallExpression(expr)) return (await ctx.bindings.path(expr.expression)) ?? expr.expression.getText()
+  return (await ctx.bindings.path(expr)) ?? expr.getText()
+}
+
+export const resolveStreamSourceError = async (ctx: ExtractCtx, onError: Expression | FunctionLikeDeclaration | undefined): Promise<ErrorTagInfo> => {
+  const fallback: ErrorTagInfo = { unresolvedExternalError: "Stream.fromReadableStream onError" }
+  if (onError === undefined) return fallback
+  const { ts } = ctx.bindings.program
+  const fn = ts.isMethodDeclaration(onError) ? onError : ts.isExpression(onError) ? await ctx.bindings.functionOf(onError) : undefined
+  if (fn?.body === undefined) return fallback
+  const returns = collectReturnExprs(ts, fn.body)
+  if (returns === undefined) return fallback
+  const tags = new Set<string>()
+  let sawUntagged = false
+  for (const ret of returns) {
+    const info = await resolveErrorTag(ctx, ret)
+    if (info.unresolvedExternalError !== undefined) return { unresolvedExternalError: info.unresolvedExternalError }
+    if (info.tag !== undefined) tags.add(info.tag)
+    else if (await isConcreteUntaggedExpr(ctx, ret)) sawUntagged = true
+    else return { unresolvedExternalError: await describeErrorExpr(ctx, ret) }
+  }
+  if (tags.size === 1 && !sawUntagged) return { tag: [...tags][0]! }
+  if (tags.size === 0 && sawUntagged) return {}
+  return fallback
 }
 
 export const resolveErrorTag = async (ctx: ExtractCtx, expression: Expression | undefined): Promise<ErrorTagInfo> => {

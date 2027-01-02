@@ -75,6 +75,7 @@ export type EffectStep = Position &
         readonly count?: number
         readonly inner?: readonly EffectStep[]
         readonly mayFail?: boolean
+        readonly failError?: { readonly tag?: string; readonly unresolvedExternalError?: string }
       }
     | { readonly kind: "streamBuffer"; readonly strategy: "bounded" | "sliding" | "dropping" | "unbounded"; readonly capacity?: number }
     | { readonly kind: "streamInterruptWhen"; readonly inner?: readonly EffectStep[] }

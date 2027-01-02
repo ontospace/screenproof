@@ -499,4 +499,72 @@ class Counter {
     expect(out.proved.some((p) => p.ruleId === "angular/computed-impure-write" && p.level === "model-checked")).toBe(true)
     expect(out.findings.every((f) => f.level === "smt-proved" || f.level === "model-checked")).toBe(true)
   }, 60_000)
+
+  test("models RxJS take/first completion semantics soundly without false positives or false proofs", async () => {
+    const code = `
+import { Component, DestroyRef } from "@angular/core"
+import { takeUntilDestroyed } from "@angular/core/rxjs-interop"
+import { BehaviorSubject, Observable, ReplaySubject, Subject, first, interval, of, switchMap, take } from "rxjs"
+
+@Component({ template: "" })
+class TakeSemantics {
+  constructor(private readonly store: { playlistId$: Observable<string> }, private readonly destroyRef: DestroyRef) {}
+
+  syncOf() { of(1, 2).pipe(take(1)).subscribe(() => {}) }
+  zeroExternal() { this.store.playlistId$.pipe(take(0)).subscribe(() => {}) }
+  negSubject() { const s$ = new Subject<number>(); s$.pipe(take(-1)).subscribe(() => {}) }
+  behaviorOne() { const b$ = new BehaviorSubject(1); b$.pipe(take(1)).subscribe(() => {}) }
+  behaviorFirst() { const b$ = new BehaviorSubject(1); b$.pipe(first()).subscribe(() => {}) }
+  externalTakeWithDestroy() { this.store.playlistId$.pipe(take(1), takeUntilDestroyed(this.destroyRef)).subscribe(() => {}) }
+
+  behaviorTwo() { const b$ = new BehaviorSubject(1); b$.pipe(take(2)).subscribe(() => {}) }
+  replayOne() { const r$ = new ReplaySubject<number>(1); r$.pipe(take(1)).subscribe(() => {}) }
+  subjectOne() { const s$ = new Subject<number>(); s$.pipe(take(1)).subscribe(() => {}) }
+  subjectFirst() { const s$ = new Subject<number>(); s$.pipe(first()).subscribe(() => {}) }
+  intervalOne() { interval(100).pipe(take(1)).subscribe(() => {}) }
+  subjectInfinity() { const s$ = new Subject<number>(); s$.pipe(take(Infinity)).subscribe(() => {}) }
+  behaviorInfinity() { const b$ = new BehaviorSubject(1); b$.pipe(take(Infinity)).subscribe(() => {}) }
+  flattenedBehavior() { const b$ = new BehaviorSubject(1); b$.pipe(switchMap(() => of(2)), take(1)).subscribe(() => {}) }
+
+  dynamicCount(n: number) { const s$ = new Subject<number>(); s$.pipe(take(n)).subscribe(() => {}) }
+  nanCount() { const s$ = new Subject<number>(); s$.pipe(take(NaN)).subscribe(() => {}) }
+  firstPredicate() { const b$ = new BehaviorSubject(1); b$.pipe(first((x: number) => x > 0)).subscribe(() => {}) }
+  externalTakeOne() { this.store.playlistId$.pipe(take(1)).subscribe(() => {}) }
+  shadowedTake() {
+    const take = (_n: number) => (s: Observable<number>) => s
+    const s$ = new Subject<number>()
+    s$.pipe(take(1)).subscribe(() => {})
+  }
+}
+`
+    const out = await angularFrameworkPlugin.verify(makeCtx([{ path: "src/take.component.ts", code }], "wasm"))
+    const lineOf = (needle: string) => code.split("\n").findIndex((l) => l.includes(needle)) + 1
+    const byMethod = (needle: string) => {
+      const line = lineOf(needle)
+      const findings = out.findings.filter((f) => f.code === "angular/subscription-lifecycle-leak" && f.location.endsWith(`:${line}`))
+      const proved = out.proved.filter((p) => p.ruleId === "angular/subscription-lifecycle-leak" && p.property.includes(`:${line} `))
+      return { findings, proved }
+    }
+    for (const m of ["syncOf()", "zeroExternal()", "negSubject()", "behaviorOne()", "behaviorFirst()", "externalTakeWithDestroy()"]) {
+      const r = byMethod(m)
+      expect(r.findings, m).toEqual([])
+      expect(r.proved.length, m).toBeGreaterThan(0)
+    }
+    for (const m of ["behaviorTwo()", "replayOne()", "subjectOne()", "subjectFirst()", "intervalOne()", "subjectInfinity()", "behaviorInfinity()", "flattenedBehavior()"]) {
+      const r = byMethod(m)
+      expect(
+        r.findings.map((f) => f.severity),
+        m
+      ).toEqual(["error"])
+      expect(r.proved, m).toEqual([])
+    }
+    for (const m of ["dynamicCount(", "nanCount()", "firstPredicate()", "externalTakeOne()", "shadowedTake()"]) {
+      const r = byMethod(m)
+      expect(r.proved, m).toEqual([])
+      expect(
+        r.findings.map((f) => f.severity),
+        m
+      ).toEqual(["inconclusive"])
+    }
+  }, 60_000)
 })

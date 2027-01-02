@@ -25,6 +25,15 @@ export const evaluateFrame = (state: MachineState, task: Task, frame: Frame): re
     case "recover": {
       const error = task.exit
       if (error?.kind === "failed") {
+        if (error.unresolvedExternalError !== undefined) {
+          const catchAll = frame.handlers.find((h) => h.tag === undefined)
+          if (catchAll !== undefined) {
+            task.exit = null
+            push(task, ...catchAll.steps)
+            return [{ state }]
+          }
+          return [{ state, unknown: `Cannot decide tagged recovery for unresolved error ${error.unresolvedExternalError}.` }]
+        }
         const handler = frame.handlers.find((h) => h.tag === error.tag || h.tag === undefined)
         if (handler !== undefined) {
           task.exit = null

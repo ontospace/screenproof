@@ -13,6 +13,7 @@ import {
   receiverAndMethod,
   refIdentity,
   resolveErrorTag,
+  resolveStreamSourceError,
   type ExtractCtx,
   type ExtractRecurse,
 } from "./extract-helpers"
@@ -372,7 +373,16 @@ export const extractStreamOperator = async (
     const options = await ctx.bindings.props(call.arguments[2])
     const cap = await integer(ctx, expressionProp(ctx.bindings, options, "bufferSize"), 1)
     if (kind === "eventListener" && call.arguments[0] === undefined) return unknown("missing EventTarget")
-    return [{ kind: "streamSource", sourceKind: kind, ...(cap !== undefined ? { capacity: cap } : {}), mayFail: kind === "readableStream", ...pos }]
+    const failError = kind === "readableStream" ? await resolveStreamSourceError(ctx, (await ctx.bindings.props(call.arguments[0]))?.get("onError")) : undefined
+    return [
+      {
+        kind: "streamSource",
+        sourceKind: kind,
+        ...(cap !== undefined ? { capacity: cap } : {}),
+        ...(kind === "readableStream" ? { mayFail: true, ...(failError !== undefined ? { failError } : {}) } : {}),
+        ...pos,
+      },
+    ]
   }
   if (method === "async" || method === "asyncScoped" || method === "asyncEffect" || method === "asyncPush" || method === "callback") {
     const fn = call.arguments[0]

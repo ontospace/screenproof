@@ -625,4 +625,35 @@ export async function handleWebhookTryFinally(pool: Pool, event: { id: string })
       expect(res.backendUsed).toBe("native")
     }, 45_000)
   })
+
+  test("handles no-substitution and interpolated SQL tagged templates without tsrs t.head.text crash", async () => {
+    const code = `
+      import { sql } from "drizzle-orm"
+      export async function runTemplates(db: { execute: (q: unknown) => Promise<unknown> }, id: string) {
+        const staticQuery = sql\`SELECT 1 AS ok\`
+        await db.execute(staticQuery)
+        const dynamicQuery = sql\`SELECT id FROM accounts WHERE id = \${id}\`
+        await db.execute(dynamicQuery)
+      }
+    `
+    const out = await dbFrameworkPlugin.verify({
+      codeFiles: [{ path: "src/templates.ts", code }],
+      tsxFiles: [],
+      allProjectPaths: ["src/templates.ts"],
+      skipSmt: true,
+    })
+    expect(out.findings.some((f) => f.meta?.analysisFailure === true || f.message.includes("t.head.text"))).toBe(false)
+    const { extractSqlCalls } = await import("../src/frameworks/db/toctou-sql")
+    const { loadTypeScript } = await import("../src/verify/ast-utils")
+    const ts = (await loadTypeScript())!
+    const { createDataflowProgram } = await import("../src/verify/ts-dataflow")
+    const prog = await createDataflowProgram(ts, [{ path: "src/templates.ts", code }])
+    const sf = prog.getSourceFile("src/templates.ts")!
+    const fn = sf.statements.find((s) => ts.isFunctionDeclaration(s))!
+    const calls = extractSqlCalls(ts, fn)
+    expect(calls.map((c) => ({ sql: c.sql, holes: c.holes ?? 0, params: c.params.length }))).toEqual([
+      { sql: "SELECT 1 AS ok", holes: 0, params: 0 },
+      { sql: "SELECT id FROM accounts WHERE id = $1", holes: 1, params: 1 },
+    ])
+  })
 })

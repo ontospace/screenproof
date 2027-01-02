@@ -415,6 +415,138 @@ const chOpaqueFail = (ch: unknown) => Stream.fail({ _tag: "UpErr" }).pipe(Stream
       ["chOpaqueFail", "Typed failure UpErr escapes the Effect."],
     ])
   })
+
+  test("resolves monorepo relative Data.TaggedError, preserves plain cross-file untagged errors, and guards catchTag on unresolved errors", async () => {
+    const files = [
+      {
+        path: "packages/effect/src/Data.ts",
+        code: `export declare const TaggedError: <Tag extends string>(tag: Tag) => new <A extends Record<string, any> = {}>(args?: A) => Error & { readonly _tag: Tag } & Readonly<A>`,
+      },
+      {
+        path: "packages/effect/src/sql/Migrator.ts",
+        code: `import * as Data from "../Data.ts"
+export class MigrationError extends Data.TaggedError("MigrationError")<{ readonly message: string }> {}`,
+      },
+      {
+        path: "packages/sql/src/plain.ts",
+        code: `export class PlainBase extends Error {}`,
+      },
+      {
+        path: "packages/sql/src/PgMigrator.ts",
+        code: `import { Effect } from "effect"
+import * as Migrator from "../../effect/src/sql/Migrator"
+import * as OpaqueErr from "effect/crypto/CryptoError"
+import { PlainBase } from "./plain"
+
+class SubPlain extends PlainBase {}
+
+export const unsupported = (reason: string) => Effect.fail(new Migrator.MigrationError({ message: reason }))
+export const runMigrator = Effect.runPromise(Effect.fail(new Migrator.MigrationError({ message: "bad" })))
+export const runMigratorCaught = Effect.runPromise(Effect.fail(new Migrator.MigrationError({ message: "bad" })).pipe(Effect.catchTag("MigrationError", () => Effect.void)))
+export const badSubPlain = (msg: string) => Effect.fail(new SubPlain(msg))
+export const extCatchTag = Effect.runPromise(Effect.fail(new OpaqueErr.CryptoError({ reason: "x" })).pipe(Effect.catchTag("CryptoError", () => Effect.void)))
+export const extCatchAll = Effect.runPromise(Effect.fail(new OpaqueErr.CryptoError({ reason: "x" })).pipe(Effect.catchAll(() => Effect.void)))`,
+      },
+    ]
+    const out = await effectFrameworkPlugin.verify({
+      codeFiles: files,
+      tsxFiles: [],
+      allProjectPaths: files.map((f) => f.path),
+      onlyFiles: new Set(["packages/sql/src/PgMigrator.ts"]),
+    })
+    expect(out.findings.some((f) => f.meta?.subject === "unsupported")).toBe(false)
+    expect(claim(out, effectRule, "runMigratorCaught")).toBe(true)
+    expect(claim(out, effectRule, "extCatchAll")).toBe(true)
+    expect(out.findings.some((f) => f.meta?.subject === "extCatchTag" && f.severity === "error")).toBe(false)
+    expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("CryptoError"))).toBe(true)
+    const errors = out.findings.filter((f) => f.code === effectRule && f.severity === "error")
+    expect(errors.map((f) => [f.meta?.subject, f.message])).toEqual([
+      ["runMigrator", "Typed failure MigrationError escapes the Effect."],
+      ["badSubPlain", "Typed failure (untagged failure) escapes the Effect."],
+    ])
+  })
+
+  test("lowers Stream.fromReadableStream onError soundly without fabricating untagged failure errors", async () => {
+    const out = await verify(`
+import { Data, Effect, Stream } from "effect"
+import * as Multipart from "effect/http/Multipart"
+
+class ReadError extends Data.TaggedError("ReadError")<{ readonly cause: unknown }> {}
+declare const makeStream: () => ReadableStream<string>
+
+export const extFactoryStream = (source: Request) =>
+  Stream.fromReadableStream({
+    evaluate: () => source.body ?? new ReadableStream(),
+    onError: (cause) => Multipart.MultipartError.fromReason("InternalError", cause),
+  })
+
+export const taggedCaught = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => new ReadError({ cause }),
+}).pipe(Stream.catchTag("ReadError", () => Stream.empty), Stream.runDrain)
+
+export const taggedUncaught = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => new ReadError({ cause }),
+}).pipe(Stream.runDrain)
+
+export const blockTaggedUncaught = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => {
+    if (cause) return new ReadError({ cause })
+    return new ReadError({ cause: "none" })
+  },
+}).pipe(Stream.runDrain)
+
+export const blockMixedOpaque = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => {
+    if (cause) return new ReadError({ cause })
+    return "untagged"
+  },
+}).pipe(Stream.runDrain)
+
+export const blockFallthrough = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => {
+    if (cause) return new ReadError({ cause })
+  },
+}).pipe(Stream.runDrain)
+
+export const blockThrow = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: (cause) => {
+    throw cause
+  },
+}).pipe(Stream.runDrain)
+
+export const untaggedConcise = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: () => "boom",
+}).pipe(Stream.runDrain)
+
+export const untaggedBlock = Stream.fromReadableStream({
+  evaluate: makeStream,
+  onError: () => {
+    return new Error("boom")
+  },
+}).pipe(Stream.runDrain)
+`)
+    for (const name of ["extFactoryStream", "blockMixedOpaque", "blockFallthrough", "blockThrow"]) {
+      expect(out.findings.some((f) => f.meta?.subject === name && f.severity === "error")).toBe(false)
+      expect(out.findings.some((f) => f.meta?.subject === name && f.severity === "warning")).toBe(false)
+      expect(out.proved.some((p) => p.subject.endsWith(` ${name}`))).toBe(false)
+    }
+    expect(out.findings.some((f) => f.severity === "inconclusive" && f.message.includes("Multipart.MultipartError.fromReason"))).toBe(true)
+    expect(claim(out, streamRule, "taggedCaught")).toBe(true)
+    const errors = out.findings.filter((f) => f.code === streamRule && f.severity === "error")
+    expect(errors.map((f) => [f.meta?.subject, f.message])).toEqual([
+      ["taggedUncaught", "Typed failure ReadError escapes the Effect."],
+      ["blockTaggedUncaught", "Typed failure ReadError escapes the Effect."],
+      ["untaggedConcise", "Typed failure (untagged failure) escapes the Effect."],
+      ["untaggedBlock", "Typed failure (untagged failure) escapes the Effect."],
+    ])
+  })
 })
 
 const solver = findBayleafBinary() !== undefined ? describe : describe.skip

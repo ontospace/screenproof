@@ -230,10 +230,11 @@ export const runEffectModel = (pipeline: EffectPipeline, options: { readonly tim
         } else if (errorHelperFail?.unresolvedExternalError !== undefined) {
           checks.delete("errors-handled")
           incomplete.add(`Error class definition for ${errorHelperFail.unresolvedExternalError} is unavailable to resolve _tag.`)
+        } else if (root.exit.unresolvedExternalError !== undefined) {
+          incomplete.add(`Error tag for ${root.exit.unresolvedExternalError} is unavailable to determine whether the failure is handled.`)
         } else {
           checks.add("errors-handled")
-          const displayTag = root.exit.unresolvedExternalError ?? root.exit.tag
-          record(state, { check: "errors-handled", line: pipeline.line, message: `Typed failure ${displayTag} escapes the Effect.` })
+          record(state, { check: "errors-handled", line: pipeline.line, message: `Typed failure ${root.exit.tag} escapes the Effect.` })
         }
       }
       for (const [resource, count] of Object.entries(state.resources)) {

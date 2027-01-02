@@ -27,12 +27,14 @@ const sourceWork = (step: Extract<EffectStep, { kind: "streamSource" }>): Stream
       ...pos,
     })
   }
-  if (step.mayFail === true)
+  if (step.mayFail === true) {
+    const failStep: EffectStep = step.failError !== undefined ? { kind: "fail", ...step.failError, ...pos } : { kind: "fail", unresolvedExternalError: step.op, ...pos }
     setup.push({
       kind: "choice",
-      alternatives: [[], [{ kind: "fail", ...pos }]],
+      alternatives: [[], [failStep]],
       ...pos,
     })
+  }
   const pulls = step.count !== undefined && step.count <= MAX_STREAM_ELEMENTS ? Array.from({ length: step.count }, () => []) : undefined
   return {
     steps: setup,
