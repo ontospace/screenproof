@@ -84,3 +84,41 @@ test("a resolved implementation, cancelled work or disabled rule cannot gain a s
     expect(result.termination.status).not.toBe("fail")
   }
 })
+
+test("stable provider inputs cannot force a negative comparator on successively changed records", async () => {
+  const source = `import {useEffect,useState} from "react"
+ import {equal as compare} from "./comparison"
+ export function Panel({size}:{size:number}){
+   const [state,set]=useState({size:0})
+   useEffect(()=>{
+     const next={...state,size}
+     if(!compare(state,next)) set(next)
+   },[state,size])
+   return <p>{state.size}</p>
+ }`
+  const unresolved = await verifyReactComponent(source, settings)
+  expect(unresolved.termination.status).toBe("inconclusive")
+  expect(unresolved.effectScenarios?.length ?? 0).toBe(0)
+  const local = source.replace('import {equal as compare} from "./comparison"', "function compare(a,b){return a.size===b.size}")
+  const solved = await verifyReactEffectScenario(local, { component: "Panel", name: "size change", props: { size: 9 }, imports: [] })
+  expect(solved.termination).toMatchObject({ status: "proved", reason: "fixed-point" })
+  const broken = await verifyReactEffectScenario(local.replace("a.size===b.size", "a===b"), { component: "Panel", name: "size change", props: { size: 9 }, imports: [] })
+  expect(broken.termination).toMatchObject({ status: "fail", depth: 53 })
+})
+test("automatic environments stay inside literal prop domains", async () => {
+  const source = `import {useEffect,useState} from "react"
+ import {useGate} from "store"
+ export function Panel({mode}:{mode:"start"|"stop"}){
+   const [count,set]=useState(0)
+   const gate=useGate()
+   useEffect(()=>{
+     if(mode==="blocked" && gate.active)set(x=>x+1)
+   },[count,mode,gate])
+   return <p>{count}</p>
+ }`
+  const first = await verifyReactComponent(source, settings)
+  expect(first.effectScenarios?.length ?? 0).toBe(0)
+  const allowed = await verifyReactComponent(source.replace('"start"|"stop"', '"start"|"blocked"'), settings)
+  expect(allowed.effectScenarios?.[0]?.props).toEqual({ mode: "blocked" })
+  expect(allowed.termination).toMatchObject({ status: "fail", depth: 53 })
+})

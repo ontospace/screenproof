@@ -2,7 +2,7 @@
 // must execute the original module from mount through every update.
 import type { BindingElement, Expression, FunctionLikeDeclaration, Node, ParameterDeclaration } from "typescript"
 import { unwrapExpr } from "../ast-utils"
-import { importInfo, inputType, REACT_FAMILY } from "./bindings"
+import { importInfo, inputType, isHookName, REACT_FAMILY } from "./bindings"
 import type { Atom, Runtime } from "./model"
 
 export interface Shape {
@@ -11,6 +11,8 @@ export interface Shape {
   readonly label: string
   type?: Atom["type"]
   active?: boolean
+  helper?: boolean
+  domain?: ReadonlySet<string>
   tuple?: boolean
   spread?: boolean
   result?: Shape
@@ -35,6 +37,7 @@ const member = (base: Shape | undefined, name: string): Shape | undefined => {
   let shape = base.fields.get(name)
   if (!shape) {
     shape = cell(base.label + "." + name)
+    if (base.helper) shape.helper = !isHookName(name)
     base.fields.set(name, shape)
   }
   return shape
@@ -68,6 +71,7 @@ export const externalInputs = (rt: Runtime): RequestSpace => {
     let entry = space.imports.get(id)
     if (!entry) {
       entry = { ...spec, cell: cell(spec.name === "*" ? spec.from : spec.name) }
+      entry.cell.helper = !isHookName(spec.name)
       space.imports.set(id, entry)
     }
     return entry.cell
@@ -162,6 +166,11 @@ export const externalInputs = (rt: Runtime): RequestSpace => {
     nodes.set(e, undefined)
     const out = derive(e)
     if (out && (!out.type || out.type === "unknown")) out.type = inputType(rt, e)
+    if (out && !out.domain) {
+      const t = p.checker.getTypeAtLocation(e)
+      const options = t.isUnion() ? t.types : [t]
+      if (options.every((v) => v.isStringLiteral())) out.domain = new Set(options.map((v) => v.value))
+    }
     nodes.set(e, out)
     return out
   }

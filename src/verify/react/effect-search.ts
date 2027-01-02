@@ -76,6 +76,7 @@ const materialize = (space: RequestSpace, component: string, seed: Seed): ReactE
       const value = build(s.result)
       if (registration?.capture === s) return new ReactProvider(value, { capture: { channel: "request", argument: 0, property: registration.property } })
       if (registration?.receiver.fields.get("mutate") === s) return new ReactProvider(value, { deliver: { channel: "request", args: [build(registration.argument)] } })
+      if (s.helper && (space.tests.has(s.result) || s.result.fields.size || s.result.choices.size || s.result.tuple)) return new ReactProvider(value, { constantArguments: true })
       return new ReactProvider(value)
     }
     if (s.tuple) {
@@ -86,7 +87,8 @@ const materialize = (space: RequestSpace, component: string, seed: Seed): ReactE
       })
     }
     if (s.fields.size || s.type === "object" || s.spread || s === space.props) return Object.fromEntries([...s.fields].map(([k, v]) => [k, build(v)]))
-    if (seed.label !== undefined && s.choices.has(seed.label)) return seed.label
+    if (s.domain) return seed.label !== undefined && s.domain.has(seed.label) ? seed.label : s.domain.values().next().value
+    if (seed.label !== undefined && s.choices.has(seed.label) && (!s.type || s.type === "string" || s.type === "unknown")) return seed.label
     if (s.type === "string") return "a"
     if (s.type === "number") return 1
     if (s.type === "function") return new ReactProvider()
@@ -114,7 +116,7 @@ const seeds = function* (space: RequestSpace): Generator<Seed> {
   const visit = (s: Shape): void => {
     if (seen.has(s)) return
     seen.add(s)
-    for (const value of s.choices) labels.add(value)
+    for (const value of s.choices) if (!s.domain || s.domain.has(value)) labels.add(value)
     if (s.result) visit(s.result)
     for (const child of s.fields.values()) visit(child)
   }

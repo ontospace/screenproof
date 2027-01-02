@@ -1,7 +1,7 @@
-import { api, done, fork, gap, literal, UNDEFINED, type Primitive, type RunState, type Runtime, type RuntimeAdapter, type Value } from "./model"
+import { api, ReactExplorationLimit, done, fork, gap, literal, UNDEFINED, type Primitive, type RunState, type Runtime, type RuntimeAdapter, type Value } from "./model"
 import { heapAlloc, heapKey, readMember, REACT_FAMILY } from "./bindings"
 import { invoke } from "./calls"
-import { concrete } from "./values"
+import { concrete, valueKey } from "./values"
 
 /** A finite input heap. Reusing a record or a provider preserves its identity. */
 export type ReactInput = Primitive | ReactProvider | readonly ReactInput[] | { readonly [property: string]: ReactInput }
@@ -9,6 +9,8 @@ export type ReactInput = Primitive | ReactProvider | readonly ReactInput[] | { r
 /** Save an argument passed to a provider or deliver a response to a saved callback.
  * Registrations belong to the path on which they ran. They do not execute at render time. */
 export interface ReactDelivery {
+  /** Only model a helper result for a single tuple of primitive arguments. */
+  readonly constantArguments?: boolean
   readonly capture?: { readonly channel: string; readonly argument: number; readonly property: string }
   readonly deliver?: { readonly channel: string; readonly args: readonly ReactInput[] }
 }
@@ -32,6 +34,7 @@ export interface ReactEffectScenario {
 }
 
 interface Method {
+  readonly constantArguments: boolean
   readonly result: Value
   readonly capture: ReactDelivery["capture"]
   readonly deliver: { readonly channel: string; readonly args: readonly Value[] } | undefined
@@ -51,6 +54,7 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       allocated.set(input, value)
       const delivery = input.actions?.deliver
       methods.set(id, {
+        constantArguments: input.actions?.constantArguments === true,
         result: materialize(input.result),
         capture: input.actions?.capture,
         deliver: delivery && { channel: delivery.channel, args: delivery.args.map(materialize) },
@@ -78,6 +82,19 @@ export const effectEnvironment = (state: RunState, scenario: ReactEffectScenario
       if (target.kind !== "api") return
       const method = methods.get(target.name)
       if (!method) return
+      // A stable host snapshot does not let us invent a constant answer
+      // to an unknown computation over a changing object or state cell.
+      // Scope the constraint to the current path, including its forks.
+      if (method.constantArguments) {
+        const values = args.map(concrete)
+        const key = "provider-arguments:" + target.name
+        const signature = JSON.stringify(values.map(valueKey))
+        const old = s.env.get(key)
+        if (values.some((v) => v.kind !== "literal") || (old && (old.kind !== "literal" || old.value !== signature))) {
+          throw new ReactExplorationLimit("The external helper depends on mutable or changing arguments.")
+        }
+        s.env.set(key, literal(signature))
+      }
       const { capture, deliver, result } = method
       if (capture) {
         const argument = args[capture.argument] ?? UNDEFINED
