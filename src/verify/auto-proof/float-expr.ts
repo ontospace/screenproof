@@ -1,3 +1,4 @@
+import { rawTemplate } from "./float-templates"
 import { withSpread, type Applied } from "./float-arguments"
 import { typedWidths } from "./float-types"
 import { readBinding } from "./float-ambient"
@@ -270,6 +271,10 @@ export const evaluate = (host: ExprHost, node: TsExpression, s: FlowState, frame
       if (cls) return one(s, value({ kind: "ref", id: cls.definition.id }))
     }
     return one(s, frame && !ts.isArrowFunction(frame.fn) ? UNDEF : m.unknown("new.target"))
+  }
+  if (ts.isTaggedTemplateExpression(node)) {
+    const tagged = rawTemplate(host, node, s, frame)
+    if (tagged) return tagged
   }
   if (ts.isTemplateExpression(node)) {
     let paths = one(s, textValue(node.head.text))

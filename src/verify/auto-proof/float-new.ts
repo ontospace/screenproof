@@ -1,3 +1,4 @@
+import { constructPattern } from "./float-templates"
 // Evaluate the constructor and its arguments before entering the allocated instance.
 import type { NewExpression } from "typescript"
 import { unwrapExpr } from "../ast-utils"
@@ -47,6 +48,13 @@ export const lowerNew = (host: ExprHost, node: NewExpression, s: FlowState, fram
       if (constOf(nullish(target)) === true || target.kind === "bool" || target.kind === "number" || target.kind === "string" || target.kind === "symbol")
         return [{ state: out.state, value: OBJECT, thrown: true }]
       if (ts.isIdentifier(callee) && liveBuiltin(m, callee, callee.text)) {
+        if (callee.text === "RegExp") {
+          const binding = m.prog.symbolId(callee)
+          if (!binding || (!at.cells.has(binding) && !at.startupProjection?.has(binding))) {
+            const pattern = constructPattern(out.state, out.values)
+            if (pattern) return pattern
+          }
+        }
         // The one-number constructor clips a time value without consulting
         // the system clock, parser or local time zone. Other overloads
         // remain on the opaque constructor path.
