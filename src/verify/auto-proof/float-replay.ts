@@ -4,6 +4,8 @@ import { bool, equalValues, type Flow, NULL, num, textValue, UNDEF, type FloatMo
 import { lowerReplay } from "./float-program"
 import { auditBranches } from "./float-reachability"
 import { entryGraphs } from "./float-scope"
+import { namespaceField } from "./float-class-exports"
+import { directEntry } from "./float-functions"
 import { factsOf } from "./float-loop"
 import { beginQueries, decideFloat } from "./float-solver"
 import { constOf, literal, TRUE } from "./float-terms"
@@ -149,7 +151,15 @@ export const replayBranchInputs = async (
     if (!file) throw new TypeError("Unknown branch entry file: " + input.file)
     const fn = resolveEntry(program, file, input.exportName)
     const exits: Flow[] = []
-    const model = lowerReplay(program, link(file), options, { exits, fn, prepare: (m, s) => materialize(m, s, input.args) })
+    const module = program.checker.getSymbolAtLocation(file)!
+    const model = lowerReplay(program, link(file), options, {
+      exits,
+      fn,
+      prepare(m, s) {
+        if (!directEntry(ts, namespaceField(m, s, module, input.exportName), fn)) return
+        return materialize(m, s, input.args)
+      },
+    })
     const calls = await recursiveCalls(model, paths)
     const completion = await classifyCompletion(model, exits)
     const evidence = await auditBranches(model, paths)

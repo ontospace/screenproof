@@ -2,6 +2,7 @@ import type { ReceiptClaim } from "../../receipt"
 import type { TsNode, TsSourceFile } from "../ast-utils"
 import { inputTrials } from "./float-input-trials"
 import { symbolCell, type FloatModel, type Fn, type Obligation } from "./float-model"
+import { directEntry } from "./float-functions"
 import { lowerReplay } from "./float-program"
 import { auditBranchSites } from "./float-reachability"
 import type { BranchEvidence } from "./types"
@@ -85,14 +86,14 @@ export const explainWithInputs = async (m: FloatModel, sources: readonly TsSourc
           fn,
           prepare(replay, s) {
             const live = s.cells.get(cell)
-            if (live?.kind !== "fn" || live.fn !== fn || live.binding || s.gaps.size || !s.concrete || s.effects) {
+            if (!directEntry(m.ts, live, fn) || s.gaps.size || !s.concrete || s.effects) {
               s.gaps.add("the selected export is unavailable at startup")
-              return []
+              return
             }
             const args = trial.prepare(replay, s)
             if (!args) {
               s.gaps.add("the trial does not bind the declared input")
-              return []
+              return
             }
             ready = true
             replay.compareInput = trial.observe

@@ -57,7 +57,7 @@ export const lowerProgram = (prog: DataflowProgram, allFiles: readonly TsSourceF
   return lowerGraph(prog, allFiles, files, opts, runtimeRoot, true)
 }
 
-export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => readonly Value[] }
+export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => readonly Value[] | undefined }
 export const lowerReplay = (prog: DataflowProgram, sources: readonly TsSourceFile[], opts: AutoProofOptions, entry: ReplayEntry) =>
   lowerGraph(prog, sources, new Set(sources), opts, undefined, false, entry).model
 
@@ -316,7 +316,13 @@ const lowerGraph = (
     for (const s of modules) {
       if (opts.signal?.aborted) break
       m.steps = m.loopCount = 0
-      const returned = execute(replay.fn, replay.prepare(m, s), s, undefined, true)
+      const prepared = replay.prepare(m, s)
+      if (!prepared) {
+        s.gaps.add("the selected invocation is unavailable")
+        replay.exits?.push({ state: s, completion: "next" })
+        continue
+      }
+      const returned = execute(replay.fn, prepared, s, undefined, true)
       replay.exits?.push(...returned)
     }
     return { model: m, studies, groups, sources: allFiles }

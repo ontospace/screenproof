@@ -1,4 +1,5 @@
 import type { Fn, Value, FlowState, CallNode, Frame } from "./float-model"
+import { UNDEF } from "./float-model"
 import type { ExprHost } from "./float-expr"
 import type { TsModule } from "../ast-utils"
 import type { ClassScope } from "./float-class-scope"
@@ -21,6 +22,12 @@ export const parameters = (ts: TsModule, fn: Fn) => {
   const first = fn.parameters[0]?.name
   return first !== undefined && ts.isIdentifier(first) && first.text === "this" ? fn.parameters.slice(1) : fn.parameters
 }
+
+// Direct ES module calls use undefined as this. A top-level arrow
+// captures the same receiver. Bound argument lists and replacement
+// functions require their own invocation, even at the same export.
+export const directEntry = (ts: TsModule, live: Value | undefined, fn: Fn) =>
+  live?.kind === "fn" && live.fn === fn && (!live.binding || (ts.isArrowFunction(fn) && !live.binding.head.length && live.binding.receiver === UNDEF))
 
 export const applyFunction = (host: ExprHost, f: Callable, node: CallNode, args: readonly Value[], s: FlowState, frame?: Frame, receiver?: Value) =>
   host.invoke(

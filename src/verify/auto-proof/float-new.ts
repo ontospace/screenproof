@@ -48,6 +48,11 @@ export const lowerNew = (host: ExprHost, node: NewExpression, s: FlowState, fram
       if (constOf(nullish(target)) === true || target.kind === "bool" || target.kind === "number" || target.kind === "string" || target.kind === "symbol")
         return [{ state: out.state, value: OBJECT, thrown: true }]
       if (ts.isIdentifier(callee) && liveBuiltin(m, callee, callee.text)) {
+        // With no arguments the standard decoder allocates a fresh UTF-8
+        // decoder. Its internal slots are not enumerable record fields.
+        // Leave its prototype operations opaque pending a stream model.
+        if (m.replayingInput && callee.text === "TextDecoder" && !out.values.length && !m.prog.symbolOf(callee))
+          return one(out.state, m.allocate(out.state, "record", node.getText(), { openFields: true }))
         if (callee.text === "RegExp") {
           const binding = m.prog.symbolId(callee)
           if (!binding || (!at.cells.has(binding) && !at.startupProjection?.has(binding))) {
