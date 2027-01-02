@@ -176,7 +176,7 @@ export const createDataflowProgram = async (ts: TsModule, files: readonly Datafl
   for (const [path, file] of await parseSources(sources)) {
     for (const specifier of new Set(file.imports.filter(ts.isStringLiteralLike).map((node) => node.text))) {
       const hit = sourcePath(path, specifier)
-      if (hit) edges.push({ directory: path.slice(0, path.lastIndexOf("/")) || "/", specifier, target: normalizePath(hit) })
+      if (hit) edges.push({ importer: path, specifier, target: normalizePath(hit) })
     }
   }
   const program = await createProgram(sources, options, edges)

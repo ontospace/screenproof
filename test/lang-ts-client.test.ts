@@ -212,3 +212,44 @@ test("a request runs again on a new server when the server is lost", async () =>
   const program = await createProgram([{ path: "/b.ts", code: "export const b = 1" }], options)
   expect(program.getSourceFile("/b.ts")?.statements).toHaveLength(1)
 })
+
+test("same-directory files can disagree about a package without changing each other's binding", async () => {
+  const code = "import { x } from 'pkg'; export const y=x"
+  const sources = [
+    { path: "/src/a.ts", code },
+    { path: "/src/b.ts", code },
+    { path: "/src/unmapped.ts", code },
+    { path: "/src/other.ts", code: "import { y } from './b'; export const z=y" },
+    { path: "/one.ts", code: "export const x=1" },
+    { path: "/two.ts", code: "export const x=2" },
+  ]
+  const edges = [
+    { importer: "/src/a.ts", specifier: "pkg", target: "/one.ts" },
+    { importer: "/src/b.ts", specifier: "pkg", target: "/two.ts" },
+    { importer: "/src/other.ts", specifier: "./b", target: "/src/b.ts" },
+  ]
+  for (const order of [edges, edges.toReversed()]) {
+    const p = await createProgram(sources, options, order)
+    try {
+      const read = async (path: string) => {
+        const file = p.getSourceFile(path)!
+        expect(String(file.fileName)).toBe(path)
+        const name = initializer(file, 1).name
+        return p.checker.typeToString(await p.checker.getTypeAtLocation(name))
+      }
+      expect(await read("/src/a.ts")).toBe("1")
+      expect(await read("/src/b.ts")).toBe("2")
+      expect(await read("/src/other.ts")).toBe("2")
+      expect(await read("/src/unmapped.ts")).toBe("any")
+      const diagnostics = await p.getSemanticDiagnostics()
+      expect(diagnostics.filter((d) => d.code === 2307).map((d) => String(d.fileName))).toEqual(["/src/unmapped.ts"])
+    } finally {
+      await p.dispose()
+    }
+  }
+})
+
+test("two conflicting targets for one import are not resolved by insertion order", async () => {
+  const a = { importer: "/a.ts", specifier: "pkg", target: "/one.ts" }
+  await expect(createProgram([{ path: "/a.ts", code: "import 'pkg'" }], options, [a, { ...a, target: "/two.ts" }])).rejects.toThrow("Conflicting import targets")
+})

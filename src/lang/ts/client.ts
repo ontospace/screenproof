@@ -15,11 +15,7 @@ export interface SourceInput {
 }
 
 /** One import edge that the caller already resolved. */
-export interface ImportEdge {
-  readonly directory: string
-  readonly specifier: string
-  readonly target: string
-}
+export type ImportEdge = { readonly specifier: string; readonly target: string } & ({ readonly importer: string } | { readonly directory: string })
 
 export interface CompilerProgram {
   readonly checker: TypeChecker
@@ -146,16 +142,51 @@ const compilerPath = (root: string, path: string, as: SourceInput["as"] = ".ts")
   return compiled.test(path) ? rooted : `${rooted}.__sp${as}`
 }
 /** Give the names that the caller used in text from the server. */
-const callerText =
-  (root: string) =>
-  (text: string): string =>
+const callerText = (root: string) => {
+  const scope = new RegExp(root + "_file[0-9]+(?=/)", "g")
+  return (text: string): string =>
     text.includes(root)
       ? text
+          .replaceAll(scope, root)
           .replaceAll(`${root}/-/`, "")
           .replaceAll(root, "")
           .replaceAll(/\.__sp(?:\.[jt]sx?)?/g, "")
           .replaceAll("__up__/", "../")
       : text
+}
+
+// The compiler caches module names per containing directory. Two files in
+// the same source directory can have different caller-resolved import maps.
+// Put each explicitly mapped file in a private virtual directory, including
+// all incoming edges to that file. Keep the original path on the source tree.
+const importLayout = (root: string, sources: readonly SourceInput[], edges: readonly ImportEdge[]) => {
+  const perFile = new Map<string, Map<string, string>>()
+  const perDir = new Map<string, Map<string, string>>()
+  for (const edge of edges) {
+    const file = "importer" in edge
+    const byOwner = file ? perFile : perDir
+    const owner = file ? edge.importer : edge.directory
+    const entries = byOwner.get(owner) ?? new Map<string, string>()
+    const old = entries.get(edge.specifier)
+    if (old !== undefined && old !== edge.target) throw new TypeError("Conflicting import targets for " + edge.specifier + " in " + owner)
+    entries.set(edge.specifier, edge.target)
+    byOwner.set(owner, entries)
+  }
+  const paths = new Map(sources.map(({ path, as }, i) => [path, compilerPath(perFile.has(path) ? root + "_file" + i : root, path, as)]))
+  const physical = (path: string) => paths.get(path) ?? compilerPath(root, path)
+  const entries = new Map<string, { moduleName: string; containingDirectory: string; result: { resolvedFileName: string } }>()
+  for (const { path } of sources) {
+    const file = physical(path)
+    const containingDirectory = file.slice(0, file.lastIndexOf("/"))
+    const directory = path.slice(0, Math.max(0, path.lastIndexOf("/"))) || "/"
+    for (const imports of [perDir.get(directory), perFile.get(path)]) {
+      if (!imports) continue
+      for (const [moduleName, target] of imports)
+        entries.set(containingDirectory + "\0" + moduleName, { moduleName, containingDirectory, result: { resolvedFileName: physical(target) } })
+    }
+  }
+  return { physical, entries: [...entries.values()] }
+}
 
 const rename = (item: ast.SourceFile | Diagnostic, path: string): void => void Object.defineProperty(item, "fileName", { value: path, enumerable: true, configurable: true })
 
@@ -179,13 +210,14 @@ const open = async (
   root: string,
   sources: readonly SourceInput[],
   compilerOptions: CompilerOptions,
-  options?: CreateProgramOptions
+  options?: CreateProgramOptions,
+  physical: (path: string, as?: SourceInput["as"]) => string = (path, as) => compilerPath(root, path, as)
 ): Promise<Opened> => {
   const snapshot = await api.createSnapshot({
-    fileSystem: createFileSystem(sources.map(({ path, code, as }) => [compilerPath(root, path, as), code] as const)),
+    fileSystem: createFileSystem(sources.map(({ path, code, as }) => [physical(path, as), code] as const)),
     createPrograms: [
       {
-        rootFiles: sources.map(({ path, as }) => compilerPath(root, path, as)),
+        rootFiles: sources.map(({ path, as }) => physical(path, as)),
         compilerOptions: withOldDefaults(compilerOptions),
         ...(options === undefined ? {} : { options }),
       },
@@ -197,7 +229,7 @@ const open = async (
       program.getSyntacticDiagnostics(),
       Promise.all(
         sources.map(async ({ path, as }) => {
-          const file = await program.getSourceFile(compilerPath(root, path, as))
+          const file = await program.getSourceFile(physical(path, as))
           if (file === undefined) throw new Error(`tsrs did not return a tree for ${path}`)
           rename(file, path)
           return [path, file] as const
@@ -206,7 +238,7 @@ const open = async (
     ])
     const byPath = new Map(files)
     const grouped = Map.groupBy(errors, (error) => String(error.fileName))
-    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(compilerPath(root, path, as)) ?? [])
+    for (const { path, as } of sources) errorsByFile.set(byPath.get(path)!, grouped.get(physical(path, as)) ?? [])
     const text = callerText(root)
     for (const error of errors) if (error.fileName !== undefined) rename(error, text(error.fileName))
     return { snapshot, program, files: byPath, errors }
@@ -242,21 +274,18 @@ export const createProgram = (sources: readonly SourceInput[], options: Compiler
 const programOn = async (server: Loaded, sources: readonly SourceInput[], options: CompilerOptions, edges?: readonly ImportEdge[]): Promise<CompilerProgram> => {
   const root = newRoot()
   const text = callerText(root)
+  const layout = edges === undefined ? undefined : importLayout(root, sources, edges)
   const resolver =
-    edges === undefined
+    layout === undefined
       ? undefined
       : await server.api.createModuleResolver(options, {
           moduleResolutions: {
             fallback: "unresolved",
-            entries: [...new Map(edges.map((edge) => [`${edge.directory}\0${edge.specifier}`, edge])).values()].map(({ directory, specifier, target }) => ({
-              moduleName: specifier,
-              containingDirectory: directory === "/" ? root : root + directory,
-              result: { resolvedFileName: compilerPath(root, target) },
-            })),
+            entries: layout.entries,
           },
         })
   try {
-    const opened = await open(server, root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver })
+    const opened = await open(server, root, sources, options, resolver === undefined ? undefined : { moduleResolver: resolver }, layout?.physical)
     const project = opened.program.getProject()
     const checker = new TypeChecker(project.checker, project, opened.files, text)
     abandoned.register(checker, opened.snapshot)
