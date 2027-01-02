@@ -4,7 +4,7 @@ import { safeIntegerInput, scalarConversion } from "./order-bigint"
 import { numericOperand, optionalOperand, optionalPredicate, optionBranches } from "./order-option"
 import { withSlotObligations } from "./slot-invariants"
 import { specializeExact, withResultEquation } from "./order-exact"
-import { inferCounterBounds } from "./order-loop-induction"
+import { inferCounterBounds, withRankMeasure } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
 import { aggregateCall, aggregateValue, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
@@ -400,8 +400,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             return { ...s, stmts: statements(s.stmts) }
           case "if":
             return { ...s, cond: expression(s.cond), thenBranch: statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: statements(s.elseBranch) } : {}) }
-          case "while":
-            return {
+          case "while": {
+            const loop = {
               ...s,
               cond: expression(s.cond),
               body: statements(s.body),
@@ -409,6 +409,8 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
               decreases: s.decreases.map(measure),
               ...(s.step ? { step: statements(s.step) } : {}),
             }
+            return signedZero ? withRankMeasure(loop) : loop
+          }
           case "return": {
             if (!s.value) return s
             const v = value(s.value, fn.returnType)

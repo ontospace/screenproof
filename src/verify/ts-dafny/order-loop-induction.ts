@@ -4,6 +4,20 @@ import type { IrExpr, IrStmt } from "./types"
 import type { Range } from "./utf16-affine"
 
 type Loop = Extract<IrStmt, { kind: "while" }>
+
+// A ranked Number comparison is guarded by explicit NaN tests. Dafny's
+// default inference cannot always see the order beneath those conjunctions.
+// Distance in the integer embedding is a candidate measure only. Prove its
+// lower bound and strict progress on the actual (possibly rounded) updates.
+export const withRankMeasure = (loop: Loop): Loop => {
+  if (loop.decreases.length || loop.explicitDecreases || loop.cond.kind !== "binop" || loop.cond.op !== "&&") return loop
+  const order = loop.cond.right
+  if (order.kind !== "binop" || (order.op !== "<" && order.op !== ">")) return loop
+  const rank = (e: IrExpr) => e.kind === "call" && e.name === "SpZeroRank"
+  if (!rank(order.left) && !rank(order.right)) return loop
+  const distance = order.op === "<" ? bin("-", order.right, order.left) : bin("-", order.left, order.right)
+  return { ...loop, decreases: [distance] }
+}
 // A missing key means no write, null means an untracked write, and an
 // absent map means this edge cannot return to the head of the loop.
 type Deltas = ReadonlyMap<string, Range | null>

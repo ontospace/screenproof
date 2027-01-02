@@ -74,8 +74,9 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
     const compiled = compiler.lower(fn)
     if (compiled) candidates.push(compiled)
   }
-  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, certifiedSubset)
-  const covered = new Set(ranked.flatMap((batch) => batch.verifiedRootIds))
+  const covered = new Set<string>()
+  const ranked = await verifyScheduled(compiler.compiledModule(), candidates, opts, (mod, stage, options) => certifiedSubset(mod, stage, options, covered))
+  for (const batch of ranked) for (const id of batch.verifiedRootIds) covered.add(id)
   return [
     ...ranked,
     ...(await verifyScheduled(
@@ -90,13 +91,32 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
 // A failed conversion in one root must not force unrelated roots onto
 // the Float64 path. Recheck the smaller closure to obtain its own receipt.
 // Partial member results only schedule work, never certify a root.
-const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[], opts: TsDafnyVerifyOptions): Promise<readonly NativeBatch[]> => {
+const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[], opts: TsDafnyVerifyOptions, covered: Set<string>): Promise<readonly NativeBatch[]> => {
   const batches = await verifyNativeBatches(mod, candidates, opts)
+  // An abstract countermodel alone proves nothing about the source. A
+  // confirmed concrete execution of that very member refutes its contract
+  // in either numeric encoding. Never reuse a failure in a dependency.
+  const [only] = candidates
+  const [batch] = batches
+  if (only && candidates.length === 1 && batches.length === 1 && batch?.status === "sat" && !batch.verifiedCount && batch.failedCount === 1 && batch.findings.length === 1) {
+    const [witness] = batch.counterexamples
+    if (
+      witness?.confirmedObligation &&
+      witness.replayed &&
+      witness.functionName === only.name &&
+      witness.filePath === only.filePath &&
+      witness.line === only.line &&
+      batch.members.some((m) => m.outcome === "Errors" && m.name === mod.name + "." + only.dafnyName)
+    ) {
+      covered.add(rootId(only))
+      return batches
+    }
+  }
   const checked = new Set(batches.flatMap((batch) => batch.verifiedRootIds))
   const subset = candidates.filter((fn) => checked.has(rootId(fn)))
   if (subset.length === candidates.length) {
     const complete = batches.every((batch) => batch.status === "verified" && batch.receipt && !batch.failedCount && !batch.findings.length && !batch.counterexamples.length)
     return complete && checked.size === candidates.length ? batches : []
   }
-  return !opts.signal?.aborted && subset.length ? certifiedSubset(mod, subset, opts) : []
+  return !opts.signal?.aborted && subset.length ? certifiedSubset(mod, subset, opts, covered) : []
 }
