@@ -20,7 +20,7 @@ export const withTrialLibrary = (opts: AutoProofOptions, lib: TrialLibrary) => {
 }
 export const sheetTrial = (m: FloatModel) => m.replayingInput && enabled.get(m.opts) === "xlsx"
 const label = "This result assumes that "
-export const importPremises = (m: FloatModel, s: FlowState) => {
+export const importPremises = (m: FloatModel, s: Pick<FlowState, "notes">) => {
   if (!enabled.has(m.opts)) return
   const items = s.notes.filter((n) => n.startsWith(label))
   if (items.length) return items

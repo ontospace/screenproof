@@ -1,3 +1,4 @@
+import { DomainHistory } from "./float-domain-history"
 import { type Term } from "./float-terms"
 import { symbolsOf } from "./float-loop"
 
@@ -15,13 +16,20 @@ export const symbolsIn = (all: readonly Term[]): Set<string> => {
 }
 
 export const connectedTerms = (terms: Iterable<Term>, used: Set<string>): readonly Term[] => {
-  const domains = Array.from(terms, (term) => ({ term, ids: symbolsOf(term) }))
+  const domains = terms instanceof DomainHistory ? [...terms.entries()] : [...terms]
   const chosen = new Set<Term>()
   let changed = true
   while (changed) {
     changed = false
-    for (const { term, ids } of domains) {
+    for (const term of domains) {
+      if (term.kind === "length-domain") {
+        // Select at the original position on this fixed-point pass.
+        // Another domain can make this symbol live on the next pass.
+        if (used.has(term.length.id)) chosen.add(term.expand())
+        continue
+      }
       if (chosen.has(term)) continue
+      const ids = symbolsOf(term)
       for (const id of ids) {
         if (!used.has(id)) continue
         chosen.add(term)

@@ -3,7 +3,8 @@ import { invalidateShared } from "./float-reentry"
 import { capturedCells, classRefGraph } from "./float-class-graph"
 import { value, type FloatModel, type FlowState, type Fn, type Value } from "./float-model"
 import { TRUE } from "./float-terms"
-import { lengthDomain } from "./float-types"
+import { StoreSelection } from "./float-store"
+import type { Cell } from "./float-cells"
 import type { StoredObject } from "./float-heap-store"
 
 interface EscapePlan {
@@ -15,13 +16,37 @@ interface EscapePlan {
 // Cache only symbol dependencies. Cell contents must be read from the
 // current branch even if it inherited the same set of retained handlers.
 const retained = new WeakMap<ReadonlySet<Fn>, EscapePlan>()
+// A bare function already in the plan has no additional edges. Bound
+// receivers, partial arguments and captured scopes are per-value edges,
+// even if their target function has already contributed its free names.
+const isRoot = (v: Cell, plan: EscapePlan | undefined): v is Value => v.kind === "ref" || (v.kind === "fn" && (!!v.binding || !!v.scope || !plan?.fns.has(v.fn)))
+const selectors = new WeakMap<EscapePlan, (s: FlowState) => readonly Value[]>()
+const selectedRoots = (plan: EscapePlan, s: FlowState): readonly Value[] => {
+  const cached = selectors.get(plan)
+  if (cached) return cached(s)
+  const order = new Map<string, number>()
+  for (const key of plan.reads) order.set(key, order.size)
+  const selection = new StoreSelection<string, Cell>((key, v) => order.has(key) && isRoot(v, plan))
+  const select = (state: FlowState) => {
+    const roots: Value[] = []
+    const cells = state.cells.raw.selected(selection)
+    // Heap traversal order fixes the allocation order of fresh names.
+    const keys = [...cells.keys()].sort((a, b) => order.get(a)! - order.get(b)!)
+    for (const key of keys) {
+      const cell = cells.get(key)!
+      if (cell.kind !== "deferred") roots.push(cell)
+    }
+    return roots
+  }
+  selectors.set(plan, select)
+  return select(s)
+}
 const captureGraph = async (m: FloatModel, s: FlowState, roots: Value[]) => {
   const initial = retained.get(s.escapedFns)
   let work: EscapePlan | undefined
-  const lexical = s.escapedFns.size > 8 ? s.cells.snapshot() : s.cells
   const collect = (key: string, values: Value[]) => {
-    const v = lexical.get(key)
-    if (v && (v.kind === "fn" || v.kind === "ref")) values.push(v)
+    const v = s.cells.raw.get(key)
+    if (v && isRoot(v, work ?? initial)) values.push(v)
   }
   const expand = async (fn: Fn): Promise<Value[]> => {
     if ((work ?? initial)?.fns.has(fn)) return []
@@ -44,7 +69,8 @@ const captureGraph = async (m: FloatModel, s: FlowState, roots: Value[]) => {
     }
     return values
   }
-  if (initial) for (const key of initial.reads) collect(key, roots)
+  if (initial && initial.reads.size > 8) for (const cell of selectedRoots(initial, s)) roots.push(cell)
+  else if (initial) for (const key of initial.reads) collect(key, roots)
   else for (const fn of s.escapedFns) for (const v of await expand(fn)) roots.push(v)
   const reachable = await classRefGraph(s, roots, expand)
   const plan: EscapePlan | undefined = work ?? initial
@@ -104,29 +130,26 @@ export const opaqueEffects = async (
   s.effects++
   s.heap.invalidateObservations()
   const { reachable, written } = await effectTargets(m, s, callbacks, reachableOnly)
-  for (const key of written ?? []) if (s.cells.has(key)) s.cells.set(key, m.unknown(`captured variable ${key.split(":").at(-1)} after ${reason}`))
+  for (const key of written ?? []) if (s.cells.has(key)) s.cells.invalidate(m, key, "captured", reason)
   let escaped: Set<number> | undefined
   for (const id of reachable) {
     const prior = s.heap.get(id)
     if (!prior || prior.archived) continue
     if (!s.escapedRefs.has(id)) (escaped ??= new Set(s.escapedRefs)).add(id)
     if (!writable(prior)) continue
-    const object = s.heap.edit(id)
+    const object = s.heap.clearStorage(id)
     if (object.classObject) object.classInvalidated = true
     delete object.view
     delete object.enumeration
-    object.fields.clear()
     delete object.computed
     delete object.getters
-    object.entries.clear()
-    object.indexes.length = 0
     object.epoch++
     delete object.cardinality
     object.mapCleared = false
     if (object.kind === "array") {
       object.dense = object.typedArrayKind ? TRUE : m.fresh(`${object.label} is dense after ${reason}`, "Bool", allowWitness && object.input)
       object.length = m.fresh(`${object.label}.length after ${reason}`, "Float64", allowWitness && object.input)
-      s.domains.push(lengthDomain(object.length, object.typedArrayLimit))
+      s.domains.pushLength(object.length, object.typedArrayLimit)
     }
   }
   if (escaped) s.escapedRefs = escaped

@@ -2,9 +2,10 @@
 // union for the rest. A discarded binding is always an unknown value,
 // never undefined or the value of a representative execution.
 import { cloneFlow, value, UNDEF, type Flow, type FlowState, type FloatModel, type Value } from "./float-model"
+import { emptyStorage, type StoredObject } from "./float-heap-store"
+import { contentsOf } from "./float-cells"
 import { sameStore } from "./float-join"
 import { any, literal, term, type Term } from "./float-terms"
-import { lengthDomain } from "./float-types"
 import { DomainHistory } from "./float-domain-history"
 import type { JsPropertyKey } from "./float-symbols"
 
@@ -112,77 +113,117 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
     delete state.jobs
     state.gaps.add("several pending reaction queues at this join")
   }
-  const changed = new Set<string>()
-  let shared = true
-  for (const branch of states) {
-    const keys = head.state.cells.changesFrom(branch.cells)
-    if (keys === undefined) {
-      shared = false
-      break
-    }
-    for (const key of keys) changed.add(key)
+  const changedCells = new Set<string>()
+  const shared = states.every((branch) => head.state.cells.raw.changesFrom(branch.cells.raw, changedCells) !== undefined)
+  const stores = states.map((s) => (shared ? s.cells.raw : s.cells.raw.snapshot()))
+  if (!shared) {
+    // Compaction can disconnect parent pointers. Include every binding
+    // in first-occurrence order, not only the last sparse update.
+    changedCells.clear()
+    for (const store of stores) for (const key of store.keys()) changedCells.add(key)
   }
-  const cells = shared ? changed : new Set(states.flatMap((s) => [...s.cells.keys()]))
-  for (const k of cells) {
-    const values = states.map((s) => s.cells.get(k))
-    if (values.every((v) => v === undefined)) continue
-    state.cells.set(k, union(m, state, k, values))
-  }
-  const changedObjects = new Set<number>()
-  let sharedHeap = true
-  for (const branch of states) {
-    const ids = head.state.heap.changesFrom(branch.heap)
-    if (ids === undefined) {
-      sharedHeap = false
-      break
+  for (const k of changedCells) {
+    const first = stores[0]!.get(k)
+    let changed = false,
+      missing = !first,
+      deferred = first?.kind === "deferred"
+    for (let i = 1; i < stores.length; i++) {
+      const cell = stores[i]!.get(k)
+      if (cell === first) continue
+      changed = true
+      if (!cell) missing = true
+      if (cell?.kind !== "deferred") deferred = false
     }
-    for (const id of ids) changedObjects.add(id)
-  }
-  const objects = sharedHeap ? changedObjects : [...head.state.heap].map(([id]) => id)
-  for (const id of objects) {
-    const store = state.heap.get(id)
-    if (store === undefined) continue
-    const versions = states.map((s) => s.heap.get(id))
-    if (versions.every((o) => o && sameStore(store, o))) continue
-    if (!versions.every((o) => o !== undefined)) {
-      state.heap.delete(id)
-      continue
-    }
-    if (versions.some((o) => o.getters?.size)) state.gaps.add("conditional accessors on a joined object")
-    const fields = new Map<JsPropertyKey, Value>()
-    for (const key of new Set(versions.flatMap((o) => [...o.fields.keys()])))
-      fields.set(
-        key,
+    if (!changed) continue
+    if (missing) state.cells.invalidate(m, k, "missing")
+    // Distinct deferred writes always have distinct presence symbols.
+    // A mixed group can share one through a value copy: use normal union.
+    else if (deferred) state.cells.invalidate(m, k, "joined")
+    else
+      state.cells.set(
+        k,
         union(
           m,
           state,
-          store.label + "." + String(key),
-          versions.map((o) => (o.computed ? undefined : o.fields.get(key)))
+          k,
+          stores.map((store) => contentsOf(store.get(k)!))
         )
       )
+  }
+  const changedObjects = new Set<number>()
+  const sharedHeap = states.every((branch) => head.state.heap.changesFrom(branch.heap, changedObjects) !== undefined)
+  const objects = sharedHeap ? changedObjects : [...head.state.heap].map(([id]) => id)
+  // Widen each object once. Most calls invalidate entire stores,
+  // leaving no fields or entries to visit. Gather the join metadata in
+  // one pass, preserving order and the original term unions below.
+  const versions: StoredObject[] = []
+  for (const id of objects) {
+    const store = state.heap.get(id)
+    if (store === undefined) continue
+    versions.length = 0
+    let equal = true,
+      frozen = true,
+      dense = true,
+      sized = true,
+      accessors = false,
+      hasFields = false,
+      unknown = false,
+      epoch = store.epoch
+    for (const s of states) {
+      const o = s.heap.get(id)
+      if (!o) break
+      versions.push(o)
+      equal &&= sameStore(store, o)
+      frozen &&= !!o.frozen
+      sized &&= o.cardinality !== undefined
+      dense &&= o.dense === store.dense
+      accessors ||= !!o.getters?.size
+      hasFields ||= o.fields.size > 0
+      unknown ||= !!o.classUnknownFields
+      epoch = Math.max(epoch, o.epoch)
+    }
+    if (versions.length !== states.length) {
+      state.heap.delete(id)
+      continue
+    }
+    if (equal) continue
+    if (accessors) state.gaps.add("conditional accessors on a joined object")
+    const fields = hasFields ? new Map<JsPropertyKey, Value>() : undefined
+    if (fields)
+      for (const key of new Set(versions.flatMap((o) => [...o.fields.keys()])))
+        fields.set(
+          key,
+          union(
+            m,
+            state,
+            store.label + "." + String(key),
+            versions.map((o) => (o.computed ? undefined : o.fields.get(key)))
+          )
+        )
     const fresh = {
       ...store,
       ...(store.classObject &&
       versions.some((o) => o.classInvalidated || o.classObject !== store.classObject || o.classMembers !== store.classMembers || o.classUnknownFields !== store.classUnknownFields)
         ? { classInvalidated: true }
         : {}),
-      ...(versions.some((o) => o.classUnknownFields) ? { classUnknownFields: [...new Set(versions.flatMap((o) => o.classUnknownFields ?? []))] } : {}),
-      epoch: Math.max(...versions.map((o) => o.epoch)) + 1,
-      fields,
-      entries: new Map(),
-      indexes: [],
+      ...(unknown ? { classUnknownFields: [...new Set(versions.flatMap((o) => o.classUnknownFields ?? []))] } : {}),
+      epoch: epoch + 1,
+      ...emptyStorage,
+      ...(fields ? { fields } : {}),
       openFields: true,
       mapCleared: false,
       written: true,
-      dense: termUnion(
-        m,
-        state,
-        "joined density",
-        versions.map((o) => o.dense)
-      ),
-      frozen: versions.every((o) => o.frozen),
+      dense: dense
+        ? store.dense
+        : termUnion(
+            m,
+            state,
+            "joined density",
+            versions.map((o) => o.dense)
+          ),
+      frozen,
     }
-    if (versions.every((o) => o.cardinality !== undefined))
+    if (sized)
       fresh.cardinality = termUnion(
         m,
         state,
@@ -200,7 +241,7 @@ const summarize = (m: FloatModel, paths: readonly Flow[]): Flow => {
         store.label + ".length",
         versions.map((o) => o.length!)
       )
-      state.domains.push(lengthDomain(fresh.length, fresh.typedArrayLimit))
+      state.domains.pushLength(fresh.length, fresh.typedArrayLimit)
     }
     state.heap.set(id, fresh)
   }

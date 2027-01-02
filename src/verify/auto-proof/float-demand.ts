@@ -1,13 +1,13 @@
 // Indexed lookup is total in JavaScript. Keep the original index/length and
 // carry it through value flow. A check for absence observes the result. A use
 // requiring an element must prove the original bounds under its *use* path.
-import type { FlowState, Obligation, Value } from "./float-model"
+import type { ConditionState, FlowState, Obligation, Value } from "./float-model"
 import { all, not, TRUE, type Term } from "./float-terms"
-import { snapshotObligation } from "./float-values"
+import { snapshotCondition } from "./float-values"
 
 export interface Lookup {
   observed: boolean
-  uses: FlowState[]
+  uses: ConditionState[]
 }
 export interface Origin {
   lookup: Lookup
@@ -30,7 +30,7 @@ export const observe = (v: Value): Value => {
 export const demand = (s: FlowState, v: Value): Value => {
   if (v.reads)
     for (const { lookup, guard } of v.reads) {
-      const state = snapshotObligation(s)
+      const state = snapshotCondition(s)
       if (guard !== TRUE) state.facts.push(guard)
       lookup.uses.push(state)
     }
@@ -42,7 +42,7 @@ export const demands = (o: Obligation): readonly Obligation[] => {
   const { uses, observed } = o.lookup
   if (!uses.length) return observed ? [] : [o]
   return uses.map((use) => {
-    const state = snapshotObligation(use)
+    const state = snapshotCondition(use)
     // Uses in closures may cross a function or induction boundary. Retain
     // the read's reachability, input domain and any unresolved effects.
     state.concrete &&= o.state.concrete
@@ -52,8 +52,7 @@ export const demands = (o: Obligation): readonly Obligation[] => {
       if (k === "loopFacts") state.loopFacts.push(...o.state.loopFacts.filter((f) => !prior.has(f)))
       else state[k].push(...o.state[k].filter((f) => !prior.has(f)))
     }
-    const prior = new Set(use.domains)
-    for (const term of o.state.domains) if (!prior.has(term)) state.domains.push(term)
+    state.domains.includeMissing(o.state.domains)
     return { ...o, state, property: `whenever the element is required, ${o.property}` }
   })
 }

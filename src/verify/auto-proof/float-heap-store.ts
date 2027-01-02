@@ -8,6 +8,15 @@ export type StoredObject = Omit<Readonly<ObjectState>, "fields" | "entries" | "i
   readonly indexes: ReadonlyArray<Readonly<ObjectState["indexes"][number]>>
 }
 
+// These versions are read-only. edit() always copies all three
+// containers before a write to a shared version, even if no fork
+// occurred since an effect cleared it.
+export const emptyStorage: Pick<StoredObject, "fields" | "entries" | "indexes"> = {
+  fields: new Map(),
+  entries: new Map(),
+  indexes: [],
+}
+
 export class FlowHeap {
   readonly #objects: ForkStore<number, StoredObject>
   readonly #owned = new Set<number>()
@@ -74,10 +83,27 @@ export class FlowHeap {
     this.#owned.add(id)
     return local
   }
-  changesFrom(other: FlowHeap): Set<number> | undefined {
+  // Do not copy fields or Map entries just to clear those copies.
+  // An owned version may still have a live write handle, so in that
+  // case clear its containers in place as usual.
+  clearStorage(id: number): Omit<ObjectState, "fields" | "entries" | "indexes"> {
+    this.invalidateObservations()
+    const current = this.#objects.get(id)!
+    if (this.#owned.has(id)) {
+      const local = current as ObjectState
+      local.fields.clear()
+      local.entries.clear()
+      local.indexes.length = 0
+      return local
+    }
+    const local = { ...current, ...emptyStorage }
+    this.#objects.set(id, local)
+    return local
+  }
+  changesFrom(other: FlowHeap, into?: Set<number>): Set<number> | undefined {
     // Unsnapshotted objects are owned by just one branch. Forking
     // revokes that ownership before their versions become shared.
-    return this.#objects.changesFrom(other.#objects)
+    return this.#objects.changesFrom(other.#objects, into)
   }
   [Symbol.iterator](): MapIterator<[number, StoredObject]> {
     return this.#objects.entries()

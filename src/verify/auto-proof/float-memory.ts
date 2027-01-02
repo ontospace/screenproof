@@ -1,11 +1,11 @@
 import type { FlowState } from "./float-model"
-import { ForkStore } from "./float-store"
+import { CellStore } from "./float-cells"
 import { FlowHeap } from "./float-heap-store"
 import { DomainHistory } from "./float-domain-history"
 import { constOf, type Term } from "./float-terms"
 export const emptyFlow = (): FlowState => ({
   edits: [],
-  cells: new ForkStore(),
+  cells: new CellStore(),
   heap: new FlowHeap(),
   facts: [],
   domains: new DomainHistory(),

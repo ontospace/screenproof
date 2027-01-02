@@ -22,7 +22,7 @@ export const moduleWrites = async (m: FloatModel, files: readonly TsSourceFile[]
 }
 
 export const invalidateShared = (m: FloatModel, s: FlowState): void => {
-  for (const key of m.sharedBindings) if (s.cells.has(key)) s.cells.set(key, m.unknown("live module binding after reentry: " + key.split(":").at(-1)))
+  for (const key of m.sharedBindings) if (s.cells.has(key)) s.cells.invalidate(m, key, "shared")
 }
 
 // Direct write exports are candidate concrete interleavings. Run their

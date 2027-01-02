@@ -1,8 +1,8 @@
 import { observe } from "./float-demand"
-import { ForkStore } from "./float-store"
+import { CellStore } from "./float-cells"
 import { FlowHeap } from "./float-heap-store"
 import type { TsExpression } from "../ast-utils"
-import { textValue, selectValue, nullish, type Value, type FlowState, type FloatModel } from "./float-model"
+import { textValue, selectValue, nullish, type Value, type FlowState, type FloatModel, type ConditionState } from "./float-model"
 import { constOf, type Scalar } from "./float-terms"
 import { excludesType } from "./float-untyped"
 export const concreteValue = (v: Value): Scalar | string | null | undefined => {
@@ -26,19 +26,31 @@ export const symbolCell = async (m: FloatModel, node: TsExpression | import("../
   return await prog.symbolId(node)
 }
 
-// Verification conditions need the path and domain, never the lowering heap.
-export const snapshotObligation = (s: FlowState): FlowState => ({
-  ...s,
-  cells: new ForkStore(),
-  heap: new FlowHeap(),
-  edits: [],
-  escapedFns: new Set(),
-  escapedRefs: new Set(),
+// Do not allocate empty activation stores per lookup or obligation.
+// Preserve path-local diagnostics, unresolved imports and the live
+// induction objects, whose accepted facts may be completed later.
+export const snapshotCondition = (s: ConditionState): ConditionState => ({
+  concrete: s.concrete,
+  effects: s.effects,
+  unresolvedImports: s.unresolvedImports,
+  startupProjection: s.startupProjection,
   facts: [...s.facts],
   domains: s.domains.fork(),
   notes: [...s.notes],
   gaps: new Set(s.gaps),
   loopFacts: [...s.loopFacts],
+})
+
+// Projected induction relations still supply FlowState objects as keys to
+// the tracked-value getters. Those states own independent empty stores.
+export const snapshotObligation = (s: FlowState): FlowState => ({
+  ...s,
+  ...snapshotCondition(s),
+  cells: new CellStore(),
+  heap: new FlowHeap(),
+  edits: [],
+  escapedFns: new Set(),
+  escapedRefs: new Set(),
 })
 
 // A typeof expression is total even on undefined. Keep its cases in the

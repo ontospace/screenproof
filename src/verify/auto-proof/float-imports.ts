@@ -36,7 +36,7 @@ export const noteImport = async (m: FloatModel, s: FlowState, node: Identifier):
   if (m.replayingInput) s.gaps.add(reason)
 }
 
-export const importReason = (s: FlowState, reason: string | undefined) => {
+export const importReason = (s: Pick<FlowState, "unresolvedImports">, reason: string | undefined) => {
   if (!s.unresolvedImports) return reason
   return [...new Set([...(reason ? [reason] : []), ...s.unresolvedImports])].join(". ")
 }

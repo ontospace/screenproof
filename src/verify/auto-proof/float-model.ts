@@ -1,10 +1,11 @@
+import { symbolAt, unknownValue, type CellStore } from "./float-cells"
 import { retainsSnapshot } from "./float-obligations"
 // State shared by the structured JavaScript control-flow lowering and the FP decision procedures.
 import { opaqueEffects } from "./float-effects"
 import { modelField } from "./float-property-store"
 import type { JsPropertyKey } from "./float-symbols"
 import { scalarInput, tupleShape } from "./float-domains"
-import { snapshotObligation } from "./float-values"
+import { snapshotCondition } from "./float-values"
 import type { TsNode } from "../ast-utils"
 import type { DataflowProgram } from "../ts-dataflow"
 import { all, any, choose, constOf, FALSE, literal, not, term, TRUE, ZERO, termIdentity, type Term } from "./float-terms"
@@ -81,7 +82,7 @@ export interface LoopFacts {
 export interface FlowState {
   jobs?: import("./float-promises").Queue
   readonly edits: import("./float-heap").HeapEdit[]
-  readonly cells: import("./float-store").ForkStore<string, Value>
+  readonly cells: CellStore
   readonly heap: import("./float-heap-store").FlowHeap
   readonly facts: Term[]
   readonly domains: import("./float-domain-history").DomainHistory
@@ -111,12 +112,15 @@ export interface ExprFlow {
   readonly value: Value
   readonly thrown?: true
 }
+// A condition is queried in its own path context. It cannot execute a
+// statement, inspect the heap or drive a pending job.
+export type ConditionState = Pick<FlowState, "concrete" | "effects" | "facts" | "domains" | "notes" | "gaps" | "loopFacts" | "unresolvedImports" | "startupProjection">
 export interface Obligation {
   readonly supportingEvidence?: readonly import("./float-solver").FpDecision[]
   readonly lookup?: import("./float-demand").Lookup
   readonly node: TsNode
   readonly code: AutoProofRuleId
-  readonly state: FlowState
+  readonly state: ConditionState
   readonly bad?: Term
   readonly unreachable?: true
   readonly branchGuard?: true
@@ -358,14 +362,10 @@ export class FloatModel {
     return this.prog.ts
   }
   fresh(label: string, sort: Term["sort"], input: boolean): Term {
-    return { kind: "symbol", sort, id: `spv_${this.nextValue++}`, label, input }
+    return symbolAt(this.nextValue++, label, sort, input)
   }
   unknown(reason: string, input = false): Value {
-    return value(
-      { kind: "opaque", truth: this.fresh(`${reason} truthy`, "Bool", input), reason },
-      this.fresh(`${reason} is null`, "Bool", input),
-      this.fresh(`${reason} is undefined`, "Bool", input)
-    )
+    return unknownValue(this, reason, input)
   }
   allocate(s: FlowState, kind: RefKind, label: string, props: Partial<ObjectState> = {}): Value {
     const id = this.nextRef++
@@ -471,7 +471,7 @@ export class FloatModel {
     if (!retainsSnapshot(this, spec)) return
     this.obligations.push({
       ...spec,
-      state: snapshotObligation(s),
+      state: snapshotCondition(s),
       ...(frame !== undefined ? { frame: frame.fn, secondary: frame.secondary } : {}),
     })
   }

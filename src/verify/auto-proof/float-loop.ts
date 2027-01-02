@@ -366,7 +366,7 @@ export const symbolsOf = (t: Term): ReadonlySet<string> => {
   return result
 }
 
-export const factsOf = (s: FlowState, omit?: LoopFacts, target: readonly Term[] = []): readonly Term[] => {
+export const factsOf = (s: Pick<FlowState, "facts" | "domains" | "loopFacts">, omit?: LoopFacts, target: readonly Term[] = []): readonly Term[] => {
   const facts = [...s.facts, ...s.loopFacts.filter((f) => f !== omit).flatMap((f) => f.accepted)]
   const used = symbolsIn([...facts, ...target])
   return used.size === 0 ? facts : [...facts, ...connectedTerms(s.domains, used)]

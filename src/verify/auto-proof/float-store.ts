@@ -24,11 +24,43 @@ const latestWrites = <K, V>(head: Layer<K, V>): ReadonlyMap<K, Change<V>> => {
   return latest
 }
 
+// Project a fixed, pure predicate over the current entries. A sealed
+// layer has the same selected bindings at every use. Reapply each fork's
+// writes (including tombstones) before returning its selection. Order is
+// deliberately unspecified, since the caller supplies the dependency order.
+export class StoreSelection<K, V extends object> {
+  readonly #known = new WeakMap<Layer<K, V>, ReadonlyMap<K, V>>()
+  constructor(readonly keep: (key: K, value: V) => boolean) {}
+  #apply(prior: ReadonlyMap<K, V>, changes: ReadonlyMap<K, Change<V>>): ReadonlyMap<K, V> {
+    let next: Map<K, V> | undefined
+    for (const [key, entry] of changes) {
+      if (entry === deleted || !this.keep(key, entry)) {
+        if (prior.has(key)) (next ??= new Map(prior)).delete(key)
+      } else if (prior.get(key) !== entry) (next ??= new Map(prior)).set(key, entry)
+    }
+    return next ?? prior
+  }
+  #sealed(layer: Layer<K, V>): ReadonlyMap<K, V> {
+    const known = this.#known.get(layer)
+    if (known) return known
+    const selected = this.#apply(layer.parent ? this.#sealed(layer.parent) : new Map(), layer.changes)
+    this.#known.set(layer, selected)
+    return selected
+  }
+  read(parent: Layer<K, V> | undefined, writes: ReadonlyMap<K, Change<V>>): ReadonlyMap<K, V> {
+    return this.#apply(parent ? this.#sealed(parent) : new Map(), writes)
+  }
+}
+
 export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
   #parent: Layer<K, V> | undefined
   #changes = new Map<K, Change<V>>()
   #reinserted: Set<K> | undefined
   #size = 0
+
+  selected(view: StoreSelection<K, V>): ReadonlyMap<K, V> {
+    return view.read(this.#parent, this.#changes)
+  }
 
   get size(): number {
     return this.#size
@@ -124,8 +156,10 @@ export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
   }
 
   // Undefined means the two stores have no shared ancestor to compare.
-  changesFrom(other: ForkStore<K, V>): Set<K> | undefined {
-    if (this === other) return new Set()
+  // Accumulating directly in the caller's set preserves first-write
+  // order when a join visits more than two related branches.
+  changesFrom(other: ForkStore<K, V>, changed = new Set<K>()): Set<K> | undefined {
+    if (this === other) return changed
     // Advance the deeper branch to the same depth, then walk both
     // parent links in lockstep. Different immutable bases cannot join.
     let common = this.#parent
@@ -138,7 +172,6 @@ export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
       peer = peer.parent
     }
     if (common === undefined) return undefined
-    const changed = new Set<K>()
     for (const store of [this, other]) {
       const tail: Layer<K, V>[] = []
       for (let p = store.#parent; p && p !== common; p = p.parent) tail.push(p)
