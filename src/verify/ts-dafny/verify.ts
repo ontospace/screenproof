@@ -11,7 +11,7 @@ import { replaySourceFailure, sanitizeTrustNotes } from "./contract-findings"
 import { resolveCrossModuleUnit } from "./cross-module"
 import { emitTsModuleDafny } from "./emit"
 import { probeFloat64Contracts } from "./fp-probe"
-import { verifyNativeBatches } from "./native-batch"
+import { rootId, verifyNativeBatches } from "./native-batch"
 import { lowerTsModule } from "./lower-stmt"
 import type { ContractFinding, TsDafnyVerifyOptions, TsDafnyVerifyResult } from "./types"
 import { collectTransitiveTrustNotes, scrubDafnyTempPaths } from "./verify-helpers"
@@ -242,7 +242,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const attempts = [...slotAttempts, ...(await probeFloat64Contracts(floatFns, probeOptions))]
   const fp = attempts.filter((attempt) => {
     if (attempt.verdict !== "inconclusive" || opts.signal?.aborted) return true
-    const fn = floatFns.find((candidate) => candidate.name === attempt.functionName && candidate.line === attempt.line)
+    const fn = floatFns.find((candidate) => rootId(candidate) === rootId(attempt))
     if (!fn || plan.some((entry) => entry.fn === fn && entry.notes.some((note) => note.check === "array-presence"))) return true
     const ordered = order.lower(fn)
     if (ordered) orderedFns.push(ordered)
@@ -256,11 +256,9 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   })
   for (const { fn, notes } of plan) {
     if (!notes.some((n) => n.kind === "utf16-index")) continue
-    if (fp.some((attempt) => attempt.functionName === fn.name && attempt.filePath === fn.filePath && attempt.line === fn.line && attempt.verdict !== "inconclusive"))
-      loweredOrders.add(fn.dafnyName)
+    if (fp.some((attempt) => rootId(attempt) === rootId(fn) && attempt.verdict !== "inconclusive")) loweredOrders.add(fn.dafnyName)
   }
   const fpProved = fp.filter((outcome) => outcome.verdict === "proved")
-  const fpProvedNames = new Set(fpProved.map((outcome) => outcome.functionName))
   const fpFindings = sourceFailures.concat(fp.flatMap((outcome) => (outcome.finding === undefined ? [] : [outcome.finding])))
   const uncovered = plan.filter(({ fn, notes }) => !loweredOrders.has(fn.dafnyName) && notes.some((note) => note.kind !== "float-semantics"))
   const trustFindings = uncovered.map(({ fn, notes }): ContractFinding => ({
@@ -273,7 +271,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
     functionName: fn.name,
   }))
   for (const fn of floatFns) {
-    if (!attempts.some((f) => f.functionName === fn.name && f.line === fn.line)) {
+    if (!attempts.some((f) => rootId(f) === rootId(fn))) {
       fpFindings.push({
         ruleId: "ts/contract-error",
         severity: "inconclusive",
@@ -300,7 +298,11 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   // proves the contract. Keep the native explanation if it found it too.
   for (const [name, probe] of slotMisses) {
     if (!slotProbed.has(name) || probe.verdict !== "refuted" || !probe.finding) continue
-    if (fpFindings.includes(probe.finding) || batches.some((batch) => batch.counterexamples.some((ce) => ce.functionName === probe.functionName && ce.replayed))) continue
+    if (
+      fpFindings.includes(probe.finding) ||
+      batches.some((batch) => batch.counterexamples.some((ce) => ce.filePath === probe.filePath && ce.functionName === probe.functionName && ce.replayed))
+    )
+      continue
     fpFindings.push(probe.finding)
   }
   const priorFindings = [...mod.findings, ...fpFindings, ...trustFindings]
@@ -315,7 +317,11 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
       message: finding.message,
     }))
   const findings = [...priorFindings, ...batches.flatMap((b) => b.findings)]
-  const verifiedFunctions = [...fpProvedNames, ...batches.flatMap((b) => b.verifiedFunctions ?? [])].filter((name) => !fpCounterexamples.some((ce) => ce.functionName === name))
+  const roots = new Map(contractFns.map((fn) => [rootId(fn), fn]))
+  const verified = new Set([...fpProved.map(rootId), ...batches.flatMap((b) => b.verifiedRootIds)])
+  for (const attempt of [...fp, ...slotMisses.values()]) if (attempt.verdict === "refuted") verified.delete(rootId(attempt))
+  const verifiedRoots = [...verified].flatMap((id) => roots.get(id) ?? [])
+  const verifiedFunctions = verifiedRoots.map((fn) => fn.name)
   const verifiedCount = verifiedFunctions.length
   const counterexamples = [...fpCounterexamples, ...batches.flatMap((b) => b.counterexamples)]
   const firstCe = counterexamples[0]?.message
@@ -323,7 +329,7 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
   const unresolved = verifiedCount !== contractFns.length || findings.length > 0 || batches.some((b) => b.status !== "verified")
   const status: TsDafnyVerifyResult["status"] =
     failedCount > 0 ? "sat" : !unresolved ? "verified" : (batches.find((b) => b.status === "timeout" || b.status === "unavailable")?.status ?? "unknown")
-  const fallbackReason = [...attempts, ...slotMisses.values()].find((a) => a.verdict === "inconclusive" && !verifiedFunctions.includes(a.functionName))?.reason
+  const fallbackReason = [...attempts, ...slotMisses.values()].find((a) => a.verdict === "inconclusive" && !verified.has(rootId(a)))?.reason
   const explanation = findings[0]?.message ?? batches.find((b) => b.status !== "verified")?.reason
   const reason =
     firstCe ??
@@ -348,7 +354,13 @@ export const verifyTsModuleWithBayleaf = async (code: string, opts: TsDafnyVerif
             assertionCount: proofs.reduce((count, p) => count + (p.assertionCount ?? 0), 0),
           })
   const trustBoundary = sanitizeTrustNotes(
-    mod.trustNotes.filter((note) => !((note.kind === "float-semantics" || note.kind === "utf16-index" || note.kind === "mixed-numeric") && verifiedFunctions.includes(note.name)))
+    mod.trustNotes.filter(
+      (note) =>
+        !(
+          (note.kind === "float-semantics" || note.kind === "utf16-index" || note.kind === "mixed-numeric") &&
+          verifiedRoots.some((fn) => fn.filePath === note.filePath && fn.name === note.name && (!note.dafnyName || fn.dafnyName === note.dafnyName))
+        )
+    )
   )
   return {
     filePath,

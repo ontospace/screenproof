@@ -441,14 +441,16 @@ const reachableRefutation = async (
   }
 }
 
-export const probeFloat64Contracts = async (fns: readonly IrFunction[], opts: FpProbeOptions = {}): Promise<readonly FpProbeOutcome[]> => {
-  const outcomes: FpProbeOutcome[] = []
+type CheckedProbe = FpProbeOutcome & { readonly dafnyName: string }
+
+export const probeFloat64Contracts = async (fns: readonly IrFunction[], opts: FpProbeOptions = {}): Promise<readonly CheckedProbe[]> => {
+  const outcomes: CheckedProbe[] = []
   for (const fn of fns) {
     try {
-      outcomes.push(await verifyFloat64(fn, getModule(fn, opts), opts))
+      outcomes.push({ ...(await verifyFloat64(fn, getModule(fn, opts), opts)), dafnyName: fn.dafnyName })
     } catch (error) {
       if (!(error instanceof FpProgramLimit)) throw error
-      outcomes.push(inconclusive(fn, error.message))
+      outcomes.push({ ...inconclusive(fn, error.message), dafnyName: fn.dafnyName })
     }
   }
   return outcomes
