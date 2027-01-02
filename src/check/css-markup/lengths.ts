@@ -1,6 +1,6 @@
 // Typed CSS lengths as linear terms over the viewport.
 import { typedValue, type PropertyName } from "../../lang/css/declaration"
-import { cssText, type CssToken } from "../../lang/css/tokens"
+import { cssText } from "../../lang/css/tokens"
 import { decimal } from "../css/environment"
 import type { Chain } from "./ancestry"
 import { and, everywhere, never, or } from "./match"

@@ -2,7 +2,7 @@
 import { mock } from "bun:test"
 
 const real = { ...(await import("tsrs/async")) }
-mock.module("tsrs/async", () => ({
+await mock.module("tsrs/async", () => ({
   ...real,
   API: class {
     constructor() {
