@@ -22,11 +22,21 @@ const wordBounds = (t: Term): Bounds | undefined => {
   return { lo: Math.floor(-(2 ** 31) / scale), hi: Math.floor((2 ** 31 - 1) / scale) }
 }
 
-export const encodeIntegerFragment = (
-  inputs: readonly Term[],
-  targetTerm: Term
-): { readonly script: string; readonly exact: boolean; readonly logic: "QF_LIA" | "QF_NIA" } | undefined => {
-  const { facts, goal, changed } = projectGuardedNumbers(inputs, targetTerm)
+export const encodeIntegerFragment = (inputs: readonly Term[], targetTerm: Term) => {
+  const projection = projectGuardedNumbers(inputs, targetTerm)
+  const direct = encodeProjection(projection)
+  if (direct || !projection.arithmeticGuard) return direct
+  // A prior operation may round or overflow before a new integer guard.
+  // Abstract its *result* under that guard. This drops equations, so a
+  // satisfying assignment requires replay in the original Float64 model.
+  return encodeProjection(projectGuardedNumbers(inputs, targetTerm, true))
+}
+
+const encodeProjection = ({
+  facts,
+  goal,
+  changed,
+}: ReturnType<typeof projectGuardedNumbers>): { readonly script: string; readonly exact: boolean; readonly logic: "QF_LIA" | "QF_NIA" } | undefined => {
   let nonlinear = false
   const known = new Map<string, { lo: number; hi: number; integral: boolean }>()
   const symbols = new Map<string, Symbol>()

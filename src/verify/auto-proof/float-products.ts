@@ -5,7 +5,8 @@ import { constOf, type Term } from "./float-terms"
 // an integer projection use a fresh value for that join, retaining every
 // direct guard about it. This loses the relation to its arms. SAT must
 // still be validated on the original DAG.
-export const projectGuardedNumbers = (facts: readonly Term[], goal: Term) => {
+export const projectGuardedNumbers = (facts: readonly Term[], goal: Term, abstractArithmetic = false) => {
+  let arithmeticGuard = false
   const yes = new Set<Term>(),
     no = new Set<Term>()
   const aliases = new Map<Term, Term>()
@@ -17,8 +18,12 @@ export const projectGuardedNumbers = (facts: readonly Term[], goal: Term) => {
     const [a] = node.args
     if (node.op === "not") inspect(a!, !wanted)
     if (node.op === (wanted ? "and" : "or")) for (const t of node.args) inspect(t, wanted)
-    if (wanted && (node.op === "integer" || node.op === "safe") && a?.kind === "op" && a.op === "chooseNum" && !aliases.has(a)) {
-      aliases.set(a, { kind: "symbol", sort: "Float64", id: "numericJoin" + aliases.size, label: "conditional value", input: false })
+    if (wanted && (node.op === "integer" || node.op === "safe") && a?.kind === "op" && !aliases.has(a)) {
+      if (a.op !== "chooseNum") {
+        arithmeticGuard = true
+        if (!abstractArithmetic) return
+      }
+      aliases.set(a, { kind: "symbol", sort: "Float64", id: "numericJoin" + aliases.size, label: "guarded result", input: false })
     }
   }
   for (const fact of facts) inspect(fact, true)
@@ -46,7 +51,7 @@ export const projectGuardedNumbers = (facts: readonly Term[], goal: Term) => {
   }
   const constraints = facts.map(transfer),
     test = transfer(goal)
-  return { facts: constraints, goal: test, changed }
+  return { facts: constraints, goal: test, changed, arithmeticGuard }
 }
 
 // A positive bound on an integer product below 2^53 is also a bound

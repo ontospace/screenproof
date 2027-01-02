@@ -60,7 +60,7 @@ const lengthOnly = async (m: FloatModel, fn: Fn, i: number): Promise<boolean> =>
 // allocation when all roots and all pre-existing stores are unchanged
 // and only primitive arguments cross the edge. Keep tracked writes to
 // every pre-existing object and decline any escape or receiver transfer.
-const privateFrameWrites = (edges: readonly RecursiveEdge[], stableRecords = false): boolean => {
+const privateFrameWrites = (model: FloatModel, edges: readonly RecursiveEdge[], stableRecords = false): boolean => {
   const first = edges[0]
   if (edges.length !== 1 || !first || first.to !== first.from || first.receiver || first.sourceReceiver || first.scope || first.sourceScope) return false
   const { entry, state } = first
@@ -79,7 +79,7 @@ const privateFrameWrites = (edges: readonly RecursiveEdge[], stableRecords = fal
     if (
       before.kind !== "fn" ||
       after?.kind !== "fn" ||
-      before.fn !== first.from ||
+      (before.fn !== first.from && !(model.ts.isFunctionDeclaration(before.fn) && model.ts.isSourceFile(before.fn.parent))) ||
       after.fn !== before.fn ||
       before.binding !== after.binding ||
       before.scope !== after.scope ||
@@ -100,10 +100,35 @@ const privateFrameWrites = (edges: readonly RecursiveEdge[], stableRecords = fal
   return true
 }
 
+// Match evalTerm after non-input symbols have been removed. A possible
+// witness has to make each guard true with those symbols absent. A
+// decisive short circuit can recover a definite value from one side.
+const replayCandidate = (terms: readonly Term[]) => {
+  const memo = [new Map<Term, boolean>(), new Map<Term, boolean>()] as const
+  const possible = (t: Term, want: boolean): boolean => {
+    if (t.kind === "literal") return typeof t.value === "number" || t.value === want
+    if (t.kind === "symbol") return t.input
+    const cache = memo[want ? 1 : 0],
+      prior = cache.get(t)
+    if (prior !== undefined) return prior
+    const [a, b, c] = t.args
+    let result: boolean
+    if (t.op === "not") result = possible(a!, !want)
+    else if (t.op === "or" || t.op === "and") {
+      const strict = (t.op === "and") === want
+      result = strict ? t.args.every((x) => possible(x, want)) : t.args.some((x) => possible(x, want))
+    } else if (t.op === "chooseBool" || t.op === "chooseNum") result = (possible(a!, true) && possible(b!, want)) || (possible(a!, false) && possible(c!, want))
+    else result = t.args.every((x) => possible(x, true) || possible(x, false))
+    cache.set(t, result)
+    return result
+  }
+  return terms.every((t) => possible(t, true))
+}
+
 const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): Promise<CallCycle | undefined> => {
   const joins: Term[] = []
   const sharedHeap = edges.every((e, i) => i === 0 || e.previous === edges[i - 1])
-  if (edges.some((e) => e.entry.edits.length !== e.state.edits.length) && !privateFrameWrites(edges)) {
+  if (edges.some((e) => e.entry.edits.length !== e.state.edits.length) && !privateFrameWrites(model, edges)) {
     if (!sharedHeap) return
     const same = sameRecordStore(edges[0]!.entry, edges.at(-1)!.state)
     if (same === undefined) return
@@ -118,7 +143,7 @@ const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): P
     model.ts.isFunctionDeclaration(first.from) &&
     model.ts.isSourceFile(first.from.parent) &&
     first.args.some((a) => a.kind === "ref") &&
-    privateFrameWrites(edges, true)
+    privateFrameWrites(model, edges, true)
   const captures = new Map<string, Value>()
   for (const edge of edges) {
     for (const [symbol, v] of edge.captured) {
@@ -159,6 +184,7 @@ const solveCycle = async (model: FloatModel, edges: readonly RecursiveEdge[]): P
   }
   const goal = all(joins)
   const facts = edges.flatMap((e) => factsOf(e.state, undefined, [goal]))
+  if (!replayCandidate([...facts, goal])) return
   const decision = await decideFloat(model.opts, "ts/non-termination", facts, goal)
   if (decision.status !== "sat") return
   const path = [...edges.map((e) => name(e.from)), name(edges[0]!.from)].join(" -> ")
