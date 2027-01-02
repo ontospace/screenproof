@@ -1,5 +1,6 @@
 // Universal inductive rankings and replayed recurrent transitions, using the same numeric model as safety.
 import type { TsNode } from "../ast-utils"
+import { calendarLoop } from "./float-calendar"
 import { heapRanking } from "./float-heap"
 import { proveCounter, storageCandidates } from "./float-counter"
 import { controlTerms } from "./float-loop-state"
@@ -208,6 +209,14 @@ export const proveLoopSafety = async (m: FloatModel, original: Induction, depend
 }
 
 export const proveLoop = async (m: FloatModel, original: LoopStudy, dependents: readonly import("./float-model").Obligation[]): Promise<TerminationResult> => {
+  const result = await wholeLoop(m, original, dependents)
+  // A cut-point ranking over all admissible calendar states is
+  // independent of feasibility of the prefix before the allocation.
+  if (result.verdict !== "inconclusive") return result
+  return (await calendarLoop(m, original.node)) ?? result
+}
+
+const wholeLoop = async (m: FloatModel, original: LoopStudy, dependents: readonly import("./float-model").Obligation[]): Promise<TerminationResult> => {
   const entryGap = original.initial.gaps.values().next().value
   if (entryGap !== undefined) return verdict(original.node, "inconclusive", entryGap)
   const study = relevantLoop(original, dependents)
