@@ -196,7 +196,7 @@ export class FpTerms {
     for (let i = this.definitions.length - 2; i >= 0; i -= 2) {
       const name = `fpt_${i / 2}`
       if (!needed.has(name)) continue
-      const equation = (enclose ? this.enclosures.bounds.get(name) : undefined) ?? this.definitions[i + 1]!
+      const equation = (enclose ? this.enclosures.summary(name) : undefined) ?? this.definitions[i + 1]!
       visit(equation)
       live.push(equation, this.definitions[i]!)
     }
@@ -207,6 +207,7 @@ export class FpTerms {
       // model must not replace a solver-selected positive length.
       ...[...this.textInputs].flatMap(([text, decl]) => (needed.has(text) || !this.lengths.has(text) ? [decl] : [])),
       ...live.reverse(),
+      ...(enclose ? this.enclosures.monotone.relations(needed) : []),
       ...[...this.lengths].flatMap(([text, length]) => (needed.has(text) ? ["(assert (= " + length + " (seq.len " + text + ")))"] : [])),
       ...this.domain.map((term) => `(assert ${term.text})`),
       ...assertions.map((term) => `(assert ${term.text})`),

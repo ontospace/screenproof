@@ -64,7 +64,10 @@ export class FpProgram {
       const exit = returned[i]!
       result = this.terms.select(exit.under, exit.value, result)
     }
-    const post = { ...scope, result }
+    // The body has returned. A postcondition may invoke that same function
+    // at a different input. Start a new call stack so this checks the new
+    // preconditions and evaluates the body instead of assuming its contract.
+    const post: FpScope = { ...scope, result, stack: [] }
     for (const [i, clause] of root.ensures.entries()) {
       const text = root.ensuresText?.[i - (root.ensures.length - (root.ensuresText?.length ?? 0))]
       const holds = this.bool(clause, post, reached)
@@ -133,7 +136,7 @@ export class FpProgram {
       return UNKNOWN
     }
     const vars = new Map(fn.params.map((p, index) => [p.name, values[index]!]))
-    const scope: FpScope = { vars, initial: vars, stack: [...stack, name] }
+    const scope: FpScope = { vars, initial: vars, stack: [...stack, name], inCall: true }
     const path = this.requires(fn, scope, under, true)
     const entry: Flow = { scope, under: path, flow: "normal" }
     const exits = this.exits(fn, entry)
@@ -220,7 +223,7 @@ export class FpProgram {
       }
       case "while":
         if (this.reachLimit !== undefined) return this.unroll(stmt, path, this.reachLimit)
-        if (path.scope.stack.length > 1) {
+        if (path.scope.inCall) {
           this.check("unsupported", path.under, FALSE, "a loop inside an inlined helper needs a relational call summary")
           return []
         }

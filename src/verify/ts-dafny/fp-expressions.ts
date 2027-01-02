@@ -10,6 +10,7 @@ export interface FpScope {
   readonly initial: FpEnv
   readonly result?: FpValue
   readonly stack: readonly string[]
+  readonly inCall?: true
 }
 type FpInvoke = (name: string, args: readonly FpValue[], under: FpBool, stack: readonly string[]) => FpValue | undefined
 type FpUnsupported = (under: FpBool, reason: string) => void
@@ -97,6 +98,7 @@ export class FpExpressions {
   }
 
   compare(op: OrderOp, a: FpNum, b: FpNum): FpBool {
+    this.terms.enclosures.monotone.compare(op, a, b)
     if (a.natural && b.literal === 0 && (op === ">=" || op === "<")) return boolLiteral(op === ">=")
     if (b.natural && a.literal === 0 && (op === "<=" || op === ">")) return boolLiteral(op === "<=")
     const order = compareOrdinal(op, a, b)

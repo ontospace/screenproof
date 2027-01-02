@@ -1,4 +1,5 @@
 import { encodeFloat64Smt as fp, fpPredicate } from "./fp-numeric"
+import { FpMonotone } from "./fp-monotone"
 import type { FpNum } from "./fp-terms"
 
 const zero = fp(0)
@@ -13,11 +14,17 @@ const rule = (when: string, consequent: string) => `(assert (=> ${when} ${conseq
 export class FpEnclosures {
   private readonly products = new Map<string, readonly [FpNum, FpNum]>()
   readonly bounds = new Map<string, string>()
+  readonly monotone = new FpMonotone()
+  summary(name: string): string | undefined {
+    const basic = this.bounds.get(name)
+    return basic && [basic, ...this.monotone.bounds(name)].join("\n")
+  }
   track(op: string, x: FpNum, y: FpNum | undefined, result: FpNum): void {
     const a = x.text
     const b = y?.text
     const z = result.text
-    const clauses: string[] = []
+    if (this.bounds.has(z)) return
+    const clauses: string[] = this.monotone.track(op, x, y, z)
     if (op === "*" && y && b) {
       this.products.set(z, [x, y])
       for (const [lhs, rhs] of [
