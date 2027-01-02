@@ -223,6 +223,8 @@ export type IrStmt =
   | {
       readonly kind: "while"
       readonly cond: IrExpr
+      /** A return from this expanded body sets the flag and exits the loop. */
+      readonly frameReady?: string
       readonly invariants: readonly IrExpr[]
       /** Source invariants follow any compiler-generated bounds in the same order. */
       readonly invariantClauses?: readonly ContractDirective[]
@@ -296,6 +298,8 @@ export interface IrFunction {
   readonly missingType?: string
   /** Original calls replaced by their source frames. Contracts on these callees remain separate proof obligations. */
   readonly expandedCalls?: readonly string[]
+  /** Expanded loops need no identity hypotheses on a preceding call's outputs. */
+  readonly valueLoopFrames?: true
   /** The source parameter list needs JavaScript binding semantics beyond positional assignment. */
   readonly unresolvedCallParameters?: boolean
   /** A pure primitive default can be quantified by the root proof only. */

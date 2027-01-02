@@ -44,6 +44,11 @@ const capture = (block: Block, frame: IrCallFrame, ctx: EmitCtx): Capture | unde
       if (part.kind === "var" && ctx.varTypes.has(part.name)) use(part.name)
     })
   if (!valid || !writes.has(frame.ready) || !writes.has(frame.slot)) return undefined
+  // The method contract speaks about the arguments and result. A write
+  // through a separate live Map view must keep its conditional alias
+  // update in this caller. A summary would havoc the view with no
+  // equation relating its contents to the corresponding argument.
+  for (const name of writes) if (reads.get(name)?.kind === "map" && !frame.args.includes(name)) return undefined
   return { reads, writes, locals }
 }
 
@@ -132,9 +137,18 @@ const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Cap
 export const extractFrames = (mod: IrModule, reserved: Set<string>, methods: Map<string, string>) => {
   let serial = 0
   const checked = new Map<string, string>()
+  // Retained dependencies are verified first, without any synthetic
+  // methods. Only the requested root may invoke a proposed summary.
+  const roots = new Set<IrCallFrame>()
+  if (mod.proofFrames)
+    for (const fn of mod.functions)
+      if (fn.hasContracts)
+        visitStatements(fn.body, (s) => {
+          if (s.kind === "block" && s.frame) roots.add(s.frame)
+        })
   return async (block: Block, ctx: EmitCtx, render: Render, statements: Statements): Promise<string | undefined> => {
     const frame = block.frame
-    if (!frame || ctx.inFrame) return undefined
+    if (!frame || ctx.inFrame || !roots.has(frame)) return undefined
     const fn = mod.proofFrames?.get(frame.callee)
     if (!fn || !fn.isMethod || fn.resultIdentity || fn.typeParams.length || !fn.expandedCalls?.some((callee) => mod.proofFrames?.get(callee)?.expandedCalls?.length))
       return undefined

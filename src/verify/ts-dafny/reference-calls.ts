@@ -386,6 +386,7 @@ const expandCompleteFrame = async (
           output.push({
             ...s,
             cond: ready ? frameCondition(ready, cond) : cond,
+            ...(ready ? { frameReady: ready } : {}),
             invariants: [...(ready ? [not(variable(ready))] : []), ...(await mapAsync(s.invariants, spec))],
             decreases: await mapAsync(s.decreases, spec),
             body: [

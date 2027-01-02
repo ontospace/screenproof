@@ -9,7 +9,7 @@ import { specializeExact, withResultEquation } from "./order-exact"
 import { inferCounterBounds, withRankMeasure } from "./order-loop-induction"
 import { createNumberDomainGuard } from "./number-domain-guard"
 import { collectionOperation } from "./order-map-keys"
-import { aggregateCall, aggregateValue, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
+import { aggregateCall, aggregateValue, carriedRecordBounds, runtimeLengthBound, compareOptionalNumbers, optionalNumericEquality, type NumericContext } from "./order-collections"
 import { nativeFloatDecl, nativeFloatType, nativeValueType } from "./native-float"
 import { numericForm, numericMode, numericRank, signedIndex, signedPostconditions } from "./order-signed"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_STRING, resolveTypeAlias } from "./lower-types"
@@ -17,10 +17,7 @@ import { cannotEncode, term, type Form, type Term, orderedUtf16Arguments } from 
 import type { IrExpr, IrFunction, IrModule, IrStmt, IrType } from "./types"
 import { floatUtf16Arguments, numericUtf16Comparison } from "./utf16-fp"
 import { UTF16_RETURN_TYPES } from "./utf16-model"
-interface Binding {
-  readonly form: Form
-  readonly type?: IrType
-}
+type Binding = { readonly form: Form; readonly type?: IrType }
 interface Signature {
   readonly paramForms: readonly Form[]
   readonly result: Binding
@@ -406,11 +403,12 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           case "if":
             return { ...s, cond: await expression(s.cond), thenBranch: await statements(s.thenBranch), ...(s.elseBranch ? { elseBranch: await statements(s.elseBranch) } : {}) }
           case "while": {
+            const bounds = signedZero && fn.valueLoopFrames ? carriedRecordBounds(s.body, vars, context) : []
             const loop = {
               ...s,
               cond: await expression(s.cond),
               body: await statements(s.body),
-              invariants: withSlotObligations(await mapAsync(s.invariants, expression)),
+              invariants: [...bounds, ...withSlotObligations(await mapAsync(s.invariants, expression))],
               decreases: await mapAsync(s.decreases, measure),
               ...(s.step ? { step: await statements(s.step) } : {}),
             }

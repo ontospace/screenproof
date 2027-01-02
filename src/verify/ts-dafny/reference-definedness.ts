@@ -49,6 +49,10 @@ const definedness = (expression: IrExpr, types?: { typeOf: (e: IrExpr) => IrType
       return [...child(expr.cond), ...onPath(expr.cond, child(expr.thenExpr)), ...onPath(not(expr.cond), child(expr.elseExpr))]
     }
     if (expr.kind === "quant") {
+      // A generated element refinement quantifies under its own domain
+      // guard. Its selectors are checked by Dafny in the original clause.
+      // Do not emit a second forall for each access under that same guard.
+      if (expr.elementRefinement && types) return []
       const scope = new Map(locals)
       for (const binding of expr.vars) scope.set(binding.name, binding.type ?? { kind: "unknown" })
       return visit(expr.body, scope).map((body) => ({ ...expr, quantifier: "forall", body }))

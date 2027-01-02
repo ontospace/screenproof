@@ -71,9 +71,9 @@ export const modelTypeRefinements = async (
     // A TypeScript element type constrains own values, not missing properties.
     // Keep the numeric range in the guard for exact bounded replay.
     const range = resolved.kind === "seq" ? bin("&&", guard, { kind: "call", name: "SpOwnSlot", ownSlotTest: true, args: [target, item] }) : guard
-    // Quantifying the same key once avoids duplicating each enclosing
-    // dictionary domain for every leaf in a nested record type.
-    const properties = resolved.kind === "map" && checks.length ? [checks.reduce((a, b) => bin("&&", a, b))] : checks
+    // Quantify an occupied slot once. Conjoin its payload checks under
+    // the same domain, including any guards for nested optional fields.
+    const properties = checks.length ? [checks.reduce((a, b) => bin("&&", a, b))] : checks
     return properties.map((check): IrExpr => ({ kind: "quant", elementRefinement: true, quantifier: "forall", vars: [{ name, type: binder }], body: bin("==>", range, check) }))
   }
   if (resolved.kind !== "named" || seen.has(resolved.name)) return []

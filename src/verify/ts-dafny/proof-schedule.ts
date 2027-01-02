@@ -42,7 +42,10 @@ export const proofStages = (roots: readonly IrFunction[]): IrFunction[][] => {
 export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions, check: Check, modular = false) => {
   const results: NativeBatch[] = []
   const certified = new Set<string>()
-  const frames = new Map<string, IrFunction>()
+  // A callee can be a root in another numeric or sparse-array model.
+  // Its declaration here supplies a proposed contract only. Until this
+  // model checks it, keep the declaration in the actual proof closure.
+  const frames = new Map(mod.functions.map((fn) => [fn.dafnyName, fn]))
   for (const stage of proofStages(roots)) {
     if (opts.signal?.aborted) break
     const active = new Set(stage)
@@ -54,25 +57,21 @@ export const verifyScheduled = async (mod: IrModule, roots: readonly IrFunction[
     })
     // A single forwarding call benefits from its caller's exact arguments.
     // Summaries are useful when subsequent frames depend on earlier ones.
-    // Inlined loops retain their exact incoming alias metadata, including
-    // fresh reference IDs from earlier allocations on the same path.
+    // Identity-sensitive loops need the precise incoming metadata. Value
+    // loops can instead establish their claims for arbitrary shadow IDs.
     let throughLoop = false
     const direct: string[] = []
     if (modular && stage.length === 1)
       visitStatements(stage[0]!.body, (stmt) => {
-        if (stmt.kind === "while") throughLoop = true
+        if (stmt.kind === "while" && !stage[0]!.valueLoopFrames) throughLoop = true
         if (stmt.kind === "block" && stmt.frame) direct.push(stmt.frame.callee)
       })
     const summarize = !throughLoop && direct.length > 1 && direct.some((name) => frames.get(name)?.expandedCalls?.some((key) => frames.get(key)?.expandedCalls?.length))
-    const batches = await check({ ...mod, functions, ...(summarize ? { proofFrames: new Map(frames) } : {}) }, current, opts)
+    const batches = await check({ ...mod, functions, ...(summarize ? { proofFrames: frames } : {}) }, current, opts)
     results.push(...batches)
     for (const batch of batches) {
       if (batch.status !== "verified" || !batch.receipt || batch.failedCount || batch.findings.length || batch.counterexamples.length) continue
-      for (const fn of stage)
-        if (batch.verifiedRootIds.includes(rootId(fn))) {
-          certified.add(fn.dafnyName)
-          frames.set(fn.dafnyName, fn)
-        }
+      for (const fn of stage) if (batch.verifiedRootIds.includes(rootId(fn))) certified.add(fn.dafnyName)
     }
   }
   return results

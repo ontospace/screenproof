@@ -5,7 +5,8 @@ import { instDecl, typeKey } from "./lower-type-shapes"
 import { PRIM_BOOL, PRIM_INT, PRIM_STRING } from "./lower-types"
 import { bin, cannotEncode, NUMBER_ORDER_NAN, term, type Form, type Term } from "./number-order"
 import { readDiscriminant } from "./lower-discriminant"
-import type { IrBinOp, IrExpr, IrType, IrTypeDecl } from "./types"
+import { checkedInputViews } from "./reference-last-use"
+import type { IrBinOp, IrExpr, IrStmt, IrType, IrTypeDecl } from "./types"
 
 export interface NumericContext {
   readonly recordReads: Set<string>
@@ -297,6 +298,16 @@ export const runtimeLengthBound = (name: string, type: IrType | undefined, conte
   const root: IrExpr = { kind: "var", name }
   return type ? visit(root, type, new Set()) : []
 }
+
+// A record passed to another checked method after leaving a loop must
+// still meet that method's length domain. Prove the bounds as invariants
+// on carried arguments, excluding temporaries declared inside the body.
+export const carriedRecordBounds = (body: readonly IrStmt[], vars: ReadonlyMap<string, { readonly type?: IrType }>, context: NumericContext) =>
+  [...checkedInputViews(body)].flatMap((name) => {
+    const type = context.base(vars.get(name)?.type)
+    if (type?.kind !== "named" || context.decls.get(type.name)?.kind !== "record") return []
+    return runtimeLengthBound(name, type, context)
+  })
 
 export const boundQuantifier = (e: Extract<IrExpr, { kind: "quant" }>, body: IrExpr, context: NumericContext): Extract<IrExpr, { kind: "quant" }> => {
   const op = e.quantifier === "forall" ? "==>" : "&&"

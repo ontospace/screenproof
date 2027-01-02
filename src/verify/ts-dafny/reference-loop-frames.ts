@@ -1,7 +1,42 @@
 import { collectExprsFromStmts } from "./lower-soundness-helpers"
 import { visitDistinctExpressions, visitStatements } from "./reference-call-ir"
+import type { ReferenceTagSite } from "./reference-invariants"
+import { referenceTagProvenance } from "./reference-provenance"
 import { variable, field, type Snapshot } from "./reference-shapes"
 import type { IrStmt, IrExpr } from "./types"
+
+export interface LoopTags {
+  readonly sites: readonly ReferenceTagSite[]
+  readonly invariants: IrExpr[]
+  readonly afterShape: number
+  readonly metadataCount: number
+  readonly inFrame: boolean
+}
+
+// Identity can be observed after a loop. Decide which inferred hypotheses
+// to generate only after lowering the complete body and all its contracts.
+export const finishLoopFrames = (loops: readonly LoopTags[], body: readonly IrStmt[], entry: readonly Snapshot[], dynamicTags: ReadonlySet<string>, valueMaps: boolean) => {
+  if (!loops.length) return false
+  if (valueMaps && loops.every((loop) => loop.inFrame)) {
+    // The primitive map edits still update each live view under its
+    // symbolic alias test. No comparison, key enumeration or separation
+    // proof needs the provenance of a fresh record. Let the loop range
+    // over arbitrary shadow IDs. Keep all payload and source invariants.
+    for (const loop of loops) loop.invariants.splice(0, loop.metadataCount)
+    return true
+  }
+  const tags = loops.flatMap((loop) => loop.sites.map((site) => site.tag))
+  if (!tags.length) return false
+  const classify = referenceTagProvenance(body, entry, tags, dynamicTags)
+  for (const loop of loops) {
+    const conditions = loop.sites.flatMap((site) => {
+      const property = classify(site.tag)
+      return property ? [site.constrain(property)] : []
+    })
+    loop.invariants.splice(loop.afterShape, 0, ...conditions)
+  }
+  return false
+}
 
 // A Map write can update one field of each aliased record. Retain the
 // remainder of that record through loop havoc by checking a frame
