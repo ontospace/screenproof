@@ -42,18 +42,28 @@ export const sameRecordStore = (before: FlowState, after: FlowState): Term | und
   return all(same)
 }
 
+// This is the exact storage side condition for the structural ranking.
+// Once an activation finishes, the changed slots (including their prior
+// values) suffice. An unavailable transition must block the candidate.
+export const rankingEdits = (entry: FlowState, end: FlowState): readonly HeapEdit[] | undefined => {
+  if (end.gaps.size || entry.effects !== end.effects) return
+  const edits = difference(entry, end)
+  if (!edits.length || edits.some((e) => !end.heap.get(e.id)?.input)) return
+  for (const [id, object] of end.heap) if (!object.input && object.kind === "record" && !entry.heap.has(id)) return
+  return edits
+}
+type ClosedTransition = Pick<Transition, "premises"> & { readonly edits: ReturnType<typeof rankingEdits> }
+
 /** Each edge must remove at least one present field and must not restore
  * a missing field. This proves descent even when the linked graph cycles.
  * Newly constructed records or effects can enlarge the heap, so decline
  * this particular ranking unless its domain is closed under the step. */
-export const heapRanking = async (m: FloatModel, steps: readonly Transition[]): Promise<{ key: string; decision: FpDecision } | undefined> => {
+export const heapRanking = async (m: FloatModel, steps: readonly (Transition | ClosedTransition)[]): Promise<{ key: string; decision: FpDecision } | undefined> => {
   if (!steps.length) return
   const changes: (readonly HeapEdit[])[] = []
-  for (const { entry, end } of steps) {
-    if (end.gaps.size || entry.effects !== end.effects) return
-    for (const [id, object] of end.heap) if (!object.input && object.kind === "record" && !entry.heap.has(id)) return
-    const edits = difference(entry, end)
-    if (!edits.length || edits.some((e) => !end.heap.get(e.id)?.input)) return
+  for (const step of steps) {
+    const edits = "edits" in step ? step.edits : rankingEdits(step.entry, step.end)
+    if (!edits) return
     changes.push(edits)
   }
   for (const key of new Set(changes[0]!.map((e) => e.key))) {

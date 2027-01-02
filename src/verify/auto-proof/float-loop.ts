@@ -33,7 +33,7 @@ export interface LoopStudy {
   readonly cursor?: string
   readonly tracked: readonly TrackedValue[]
   readonly writes: Awaited<ReturnType<typeof scanWrites>>
-  readonly frame?: Frame
+  readonly rankingEdits?: readonly ReturnType<typeof import("./float-heap").rankingEdits>[]
 }
 
 export type Induction = Pick<LoopStudy, "initial" | "facts" | "tracked" | "writes"> & { readonly step: Pick<Iteration, "back" | "exits"> }
@@ -301,7 +301,6 @@ const lowerLoopStore = async (
     nested: studies.slice(nestedStart).map((child) => child.facts),
     tracked: widened.tracked,
     writes,
-    ...(frame !== undefined ? { frame } : {}),
   }
   if (m.opts.enabledRuleIds?.has("ts/non-termination") ?? true) studies.push(study)
   else if (step.back.length && !initial.gaps.size && !writes.reasons.size && widened.tracked.length) m.safetyLoops.push(induction(study))

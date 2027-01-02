@@ -331,7 +331,10 @@ const wholeLoop = async (m: FloatModel, original: LoopStudy, dependents: readonl
   }
   const heap = await heapRanking(
     m,
-    step.back.map((end) => ({ entry: study.head, end, premises: (t) => factsOf(end, undefined, [t]) }))
+    step.back.map((end, i) => ({
+      ...(study.rankingEdits ? { edits: study.rankingEdits[i] } : { entry: study.head, end }),
+      premises: (t: Term) => factsOf(end, undefined, [t]),
+    }))
   )
   if (heap) {
     study.facts.proved = true

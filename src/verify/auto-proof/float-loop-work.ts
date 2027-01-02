@@ -1,3 +1,4 @@
+import { projectRanking } from "./float-loop-projection"
 import type { TsSourceFile } from "../ast-utils"
 import { induction, lowerLoop, type Induction, type LoopStudy } from "./float-loop"
 import type { StatementHost } from "./float-stmt"
@@ -42,5 +43,15 @@ export const loopWork = (files: ReadonlySet<TsSourceFile>) => {
       if (--depth === 0 && batch.length) finish()
     }
   }
-  return { studies, lower }
+  // A loop exit can flow into later statements and returned closures.
+  // Project after the enclosing entry and its continuations finish,
+  // never while a path can still receive more facts or writes.
+  let sealed = 0
+  const seal = () => {
+    for (; sealed < studies.length; sealed++) {
+      const work = studies[sealed]!
+      if (work.kind === "ranking" && !("gap" in work.study)) work.study = projectRanking(work.study)
+    }
+  }
+  return { studies, lower, seal }
 }

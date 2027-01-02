@@ -87,7 +87,7 @@ const lowerGraph = async (
   const groupOf = new Map(groups.flatMap((g) => g.functions.map((f) => [f, g] as const)))
   const plan = await entryPlan(m, files, roots, groupOf)
   for (const fn of replay ? all : plan.privateCalls.keys()) m.directHelpers.add(fn)
-  const { studies, lower } = loopWork(files)
+  const { studies, lower, seal } = loopWork(files)
   const moduleState = emptyFlow()
   await hoistNamespaces(m, moduleState, allFiles)
   m.hasCommonJs = allFiles.some((sf) => isCommonJs(ts, sf))
@@ -345,6 +345,7 @@ const lowerGraph = async (
     const flush = async () => {
       if (collect && !restart()) for (const path of finished) await collect(path.state)
       finished.length = 0
+      seal()
     }
     const activeClasses = new Set<number>()
     const enterReturned = async (fn: Fn, state: FlowState, receiver?: Value, head?: readonly Value[], scope?: ClassScope) => {
@@ -480,6 +481,7 @@ const lowerGraph = async (
   for (const module of modules) if (!module.gaps.size) await runEntries(module, module, unvisited, false)
   if (projected) await runEntries(projected, projected, unvisited, false)
   if (!restart()) await unfoldCalls(m, groups, contexts, execute, rootArguments)
+  seal()
   if (opts.enabledRuleIds && !opts.enabledRuleIds.has("ts/non-termination")) m.recursion.length = 0
   return { model: m, studies, groups, sources: allFiles }
 }
