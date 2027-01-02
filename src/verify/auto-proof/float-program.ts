@@ -1,3 +1,4 @@
+import { forwardsResult } from "./float-tail"
 import { projectCall } from "./float-obligations"
 import { flatMapAsync, mapAsync, someAsync } from "../../lang/ts/async"
 import { entryPlan } from "./float-entries"
@@ -174,7 +175,8 @@ const lowerGraph = async (
         s.concrete = false
         return await one(s, m.unknown("recursive result"))
       }
-      if ((frame?.depth ?? 0) >= 6) {
+      const forward = frame !== undefined && !groupOf.has(frame.fn) && !groupOf.has(callee) && (await forwardsResult(m, s, frame, call, callee))
+      if (!forward && (frame?.depth ?? 0) >= 6) {
         s.gaps.add("interprocedural call depth exhausted")
         await m.opaqueEffects(s, "call depth limit", args, false)
         return await one(s, m.unknown("call depth limit"))
@@ -193,7 +195,7 @@ const lowerGraph = async (
       const enclosing = m.projectingCall
       m.projectingCall = selected || enclosing
       plan.enter(call, callee)
-      const paths = compress(m, joinPaths(await execute(callee, args, s, frame, true, receiver, packed, scope, call)))
+      const paths = compress(m, joinPaths(await execute(callee, args, s, frame, true, receiver, packed, scope, call, forward)))
       m.projectingCall = enclosing
       if (selected) projectCall(m, call, before, enclosing)
       if (asynchronously) return await mapAsync(paths, async (p) => ({ state: p.state, value: await settledPromise(m, p.state, p.value ?? UNDEF, call, p.completion === "throw") }))
@@ -214,7 +216,8 @@ const lowerGraph = async (
     receiver?: Value,
     packed = false,
     scope?: ClassScope,
-    invocation?: CallNode
+    invocation?: CallNode,
+    forward = false
   ): Promise<Flow[]> => {
     if (fn.body === undefined || !m.canStep(s)) return [{ state: s, completion: "next", value: m.unknown("function body unavailable") }]
     used.add(fn)
@@ -233,7 +236,7 @@ const lowerGraph = async (
       params: args,
       lengths: args.map((a) => lengthsOf(a, input)),
       stack: [...(parent?.stack ?? []), fn],
-      depth: (parent?.depth ?? -1) + 1,
+      depth: forward && parent ? parent.depth : (parent?.depth ?? -1) + 1,
       secondary,
       captured: input.cells.fork(),
       ...(m.compareInput && invocation ? { invocation } : {}),
