@@ -3,8 +3,12 @@ import { initializePath, invokePath } from "./symbolic-reactive-paths"
 import { pathValue, unknown, type PathValue } from "./symbolic-reactive-path-values"
 import type { ReactiveFunction, ReactiveProgram } from "./symbolic-reactive-program"
 
-const completedAwait = (v: PathValue, s: PathState, overlapped: boolean): readonly Flow[] => {
-  if (v.kind === "unknown") return [unresolved(s, "Awaited promise may run outside the model")]
+const completedAwait = (v: PathValue, s: PathState, overlapped: boolean, allowOpaque = false): readonly Flow[] => {
+  if (v.kind === "unknown") {
+    if (!allowOpaque) return [unresolved(s, "Awaited promise may run outside the model")]
+    s.unknown.push("Awaited promise resolves outside the model")
+    return [{ state: s, value: v }]
+  }
   const value = v.kind === "promise" ? v.value : v
   const resolved: Flow = { state: s, value }
   if (v.kind !== "promise" || (v.controller === undefined && value.kind !== "response")) return [resolved]
@@ -28,9 +32,10 @@ const resumeAfterReplacement = (m: PathModel, fn: ReactiveFunction, args: readon
       s.suspended = false
       const later = invokePath(m, s, fn, args)
       return later.flatMap((entry) => {
+        if (entry.completion === "stop" && !entry.state.suspended) return [entry]
         entry.state.stale = true
         entry.state.suspended = true
-        return completedAwait(awaited, entry.state, true)
+        return completedAwait(awaited, entry.state, true, m.allowOpaqueAwait === true)
       })
     })
   } finally {
@@ -46,13 +51,13 @@ const argumentsFor = (m: PathModel, fn: ReactiveFunction, effect: boolean, label
     const type = fn.paramTypes?.[i]
     return type === "number" || type === "boolean"
       ? symbol(m, `${label}:${p}`, type === "number" ? "Float64" : "Bool", `${label} ${p.split(":").at(-1) ?? p}`)
-      : unknown(`Opaque ${label} watcher input`)
+      : { kind: "unknown" as const, valueId: `${label}:${p}`, reason: `Opaque ${label} watcher input` }
   })
 }
 
 /** Explore the two-request overlap at every real suspension of the original callback. */
 export const vueWatchRacePaths = (program: ReactiveProgram, fn: ReactiveFunction, effect: boolean): readonly Flow[] => {
-  const model: PathModel = { program, nextId: 1, operations: 0, symbols: new Map(), arbitrarySignals: true }
+  const model: PathModel = { program, nextId: 1, operations: 0, symbols: new Map(), arbitrarySignals: true, allowOpaqueAwait: true }
   const earlier = argumentsFor(model, fn, effect, "earlier")
   const later = argumentsFor(model, fn, effect, "newer")
   const entry = initializePath(model)
@@ -65,7 +70,7 @@ export const vueWatchRacePaths = (program: ReactiveProgram, fn: ReactiveFunction
     if (input?.kind === "literal" || input?.kind === "record") entry.signals.set(id, unknown("Watcher source can change after registration"))
   }
   model.onAwait = (value, state) => {
-    const serial = completedAwait(value, state, false)
+    const serial = completedAwait(value, state, false, model.allowOpaqueAwait === true)
     if (state.stale) return serial
     return [...serial, ...resumeAfterReplacement(model, fn, later, state, value)]
   }

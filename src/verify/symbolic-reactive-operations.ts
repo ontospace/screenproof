@@ -71,7 +71,8 @@ export const reactiveOperationOf = async (ctx: ReactiveBindings, call: Call): Pr
       }
     if (e.name.text === "subscribe" || e.name.text === "unsubscribe") return { operation: "rxjs", name: e.name.text, args: [e.expression, ...call.arguments] }
     if (e.name.text === "close" || e.name.text === "disconnect") return { operation: "release", name: e.name.text, args: [e.expression, ...call.arguments] }
-    if (e.name.text === "resolve" && (await ctx.builtin(e.expression, "Promise"))) return { operation: "promise", name: "resolve", args: call.arguments }
+    if ((e.name.text === "resolve" || e.name.text === "all") && (await ctx.builtin(e.expression, "Promise")))
+      return { operation: "promise", name: e.name.text, args: call.arguments }
     if (e.name.text === "abort") return { operation: "abort", name: e.name.text, args: [e.expression, ...call.arguments] }
     if (e.name.text === "text" || e.name.text === "json") return { operation: "response-text", name: e.name.text, args: [e.expression, ...call.arguments] }
   }

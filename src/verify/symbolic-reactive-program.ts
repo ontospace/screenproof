@@ -29,6 +29,9 @@ export type LifecycleOperation =
   | "response-text"
   | "external-await"
   | "either"
+  | "array-map"
+  | "array-reduce"
+  | "prototype"
 export type Term =
   | { readonly kind: "literal"; readonly value: Atom }
   | { readonly kind: "slot" | "signal" | "derive" | "shared"; readonly id: string }
@@ -41,16 +44,33 @@ export type Term =
   | { readonly kind: "closure"; readonly fn: ReactiveFunction }
   | { readonly kind: "operation"; readonly operation: LifecycleOperation; readonly name: string; readonly args: readonly Term[] }
   | { readonly kind: "mutate"; readonly receiver: Term; readonly op: string; readonly args: readonly Term[] }
-  | { readonly kind: "record"; readonly fields: readonly { readonly key: string; readonly value: Term; readonly spread?: boolean }[]; readonly array: boolean }
+  | {
+      readonly kind: "record"
+      readonly fields: readonly { readonly key: string; readonly value: Term; readonly spread?: boolean; readonly hole?: boolean }[]
+      readonly array: boolean
+    }
   | { readonly kind: "property"; readonly optional?: boolean; readonly object: Term; readonly key: Term }
   | { readonly kind: "await" | "untrack"; readonly value: Term }
   | { readonly kind: "call"; readonly fn: ReactiveFunction; readonly args: readonly Term[] }
   | {
       readonly kind: "intrinsic"
-      readonly name: "Object.is" | "Number.isNaN" | "Number.isFinite" | "Math.abs" | "Math.round" | "Math.min" | "Math.max" | "Boolean" | "Number" | "String" | "encodeURIComponent"
+      readonly name:
+        | "Object.is"
+        | "Object.getPrototypeOf"
+        | "Array.isArray"
+        | "Number.isNaN"
+        | "Number.isFinite"
+        | "Math.abs"
+        | "Math.round"
+        | "Math.min"
+        | "Math.max"
+        | "Boolean"
+        | "Number"
+        | "String"
+        | "encodeURIComponent"
       readonly args: readonly Term[]
     }
-  | { readonly kind: "opaque"; readonly reason: string; readonly args?: readonly Term[] }
+  | { readonly kind: "opaque"; readonly reason: string; readonly args?: readonly Term[]; readonly isCall?: boolean }
 
 export type ReactiveStatement =
   | { readonly kind: "break" }

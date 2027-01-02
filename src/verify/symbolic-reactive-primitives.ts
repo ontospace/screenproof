@@ -77,6 +77,8 @@ export const intrinsic = (name: string, args: readonly Atom[]): Atom => {
   switch (name) {
     case "Object.is":
       return Object.is(args[0], args[1])
+    case "Array.isArray":
+      return Array.isArray(args[0])
     case "Number.isNaN":
       return Number.isNaN(args[0])
     case "Number.isFinite":

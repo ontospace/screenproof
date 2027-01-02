@@ -93,6 +93,10 @@ export const reactiveFootprint = (
           const fn = n.args[0]
           if (fn?.kind === "closure") block(fn.fn.body, tracked)
         }
+        if (n.operation === "array-map" || n.operation === "array-reduce") {
+          const fn = n.args[1]
+          if (fn?.kind === "closure") block(fn.fn.body, tracked)
+        }
         break
       }
       case "mutate":

@@ -129,10 +129,20 @@ const evaluateBinary = async (term: Extract<Term, { kind: "binary" }>, ctx: Reac
   return binary(term.op, primitive(a), primitive(b))
 }
 
+const OBJECT_PROTOTYPE: ReactiveObject = { identity: -1, fields: new Map(), array: false }
+const ARRAY_PROTOTYPE: ReactiveObject = { identity: -2, fields: new Map(), array: false }
+const STRING_PROTOTYPE: ReactiveObject = { identity: -3, fields: new Map(), array: false }
+const NUMBER_PROTOTYPE: ReactiveObject = { identity: -4, fields: new Map(), array: false }
+const BOOLEAN_PROTOTYPE: ReactiveObject = { identity: -5, fields: new Map(), array: false }
+
 const record = async (term: Extract<Term, { kind: "record" }>, ctx: ReactiveRuntime, frame: Frame): Promise<ReactiveValue> => {
   const fields = new Map<string, ReactiveValue>()
   let length = 0
   for (const field of term.fields) {
+    if (field.hole && term.array) {
+      length++
+      continue
+    }
     const value = await evaluate(field.value, ctx, frame)
     if (!field.spread) fields.set(term.array ? String(length++) : field.key, value)
     else if (isReactiveObject(value)) {
@@ -242,6 +252,35 @@ export const evaluate = async (term: Term, ctx: ReactiveRuntime, frame: Frame = 
           ctx.events.push({ kind: "end-batch" })
         }
       }
+      if (term.operation === "prototype") {
+        return term.name === "Array" ? ARRAY_PROTOTYPE : OBJECT_PROTOTYPE
+      }
+      if (term.operation === "array-map" || term.operation === "array-reduce") {
+        const isMap = term.operation === "array-map"
+        if (term.args.length > (isMap ? 2 : 3)) throw new OpaqueReactiveExecution("Array method with extra arguments is not modeled")
+        const receiver = await evaluate(term.args[0]!, ctx, frame)
+        const cb = term.args[1]
+        if (!isReactiveObject(receiver) || !receiver.array) throw new OpaqueReactiveExecution(`Receiver of .${term.name} is not a modeled array`)
+        if (cb?.kind !== "closure") throw new OpaqueReactiveExecution(`Array .${term.name} callback is not resolved`)
+        const length = Number(receiver.fields.get("length"))
+        if (!Number.isSafeInteger(length) || length < 0 || length > 64) throw new OpaqueReactiveExecution(`Array .${term.name} length exceeds bound`)
+        const hasInit = !isMap && term.args.length >= 3
+        if (!isMap && !hasInit && length === 0) throw new ReactiveThrow("TypeError: Reduce of empty array with no initial value")
+        let acc: ReactiveValue = hasInit ? await evaluate(term.args[2]!, ctx, frame) : receiver.fields.get("0")
+        const out = new Map<string, ReactiveValue>()
+        for (let i = !isMap && !hasInit ? 1 : 0; i < length; i++) {
+          const key = String(i)
+          if (!receiver.fields.has(key)) continue
+          const elem = receiver.fields.get(key)
+          const callArgs = isMap ? [elem, i, receiver] : [acc, elem, i, receiver]
+          const res = await executeReactiveFunction(ctx, cb.fn, callArgs, frame)
+          if (isMap) out.set(key, res)
+          else acc = res
+        }
+        if (!isMap) return acc
+        out.set("length", length)
+        return makeRecord(ctx, out, true)
+      }
       for (const arg of term.args) if (arg.kind !== "closure") await evaluate(arg, ctx, frame)
       if (term.operation === "rxjs") throw new OpaqueReactiveExecution("RxJS scheduling lies outside a synchronous signal flush")
       if (term.operation === "defer" || term.operation === "fetch" || term.operation === "controller" || term.operation === "response-text" || term.operation === "abort") {
@@ -299,6 +338,16 @@ export const evaluate = async (term: Term, ctx: ReactiveRuntime, frame: Frame = 
         }
       }
       if (term.name === "Object.is") return Object.is(args[0], args[1])
+      if (term.name === "Array.isArray") return isReactiveObject(args[0]) && args[0].array
+      if (term.name === "Object.getPrototypeOf") {
+        const val = args[0]
+        if (val == null) throw new ReactiveThrow("TypeError: Cannot convert undefined or null to object")
+        if (isReactiveObject(val)) return val.array ? ARRAY_PROTOTYPE : OBJECT_PROTOTYPE
+        if (typeof val === "string") return STRING_PROTOTYPE
+        if (typeof val === "number") return NUMBER_PROTOTYPE
+        if (typeof val === "boolean") return BOOLEAN_PROTOTYPE
+        throw new OpaqueReactiveExecution("Unsupported Object.getPrototypeOf operand")
+      }
       if (term.name === "Boolean") return Boolean(args[0])
       if (term.name === "Number.isNaN") return typeof args[0] === "number" && Number.isNaN(args[0])
       if (term.name === "Number.isFinite") return typeof args[0] === "number" && Number.isFinite(args[0])

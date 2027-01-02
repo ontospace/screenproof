@@ -20,10 +20,12 @@ interface LoweringHost {
 
 const BINARY = new Set<string>(["+", "-", "*", "/", "%", "**", "<", "<=", ">", ">=", "===", "!==", "==", "!=", "&&", "||", "??", "&", "|", "^", "<<", ">>", ">>>", ","])
 const INTRINSICS = new Map<string, ReadonlySet<string>>([
-  ["Object", new Set(["is"])],
+  ["Object", new Set(["is", "getPrototypeOf"])],
+  ["Array", new Set(["isArray"])],
   ["Number", new Set(["isNaN", "isFinite"])],
   ["Math", new Set(["abs", "min", "max", "round"])],
 ])
+const PURE_CALLBACK_BUILTINS = new Set<string>(["encodeURIComponent", "Boolean", "Number", "String"])
 const ARRAY_MUTATORS = new Set(["push", "pop", "shift", "unshift", "reverse", "splice", "sort", "fill", "copyWithin"])
 const UNTRACK = new Set(["untrack", "untracked", "pauseTracking"])
 
@@ -184,7 +186,7 @@ export const makeReactiveLowerer = (host: LoweringHost) => {
   const lowerCall = async (call: Call): Promise<Term> => {
     const unresolved = async (what: string) => {
       const callee = unwrapExpr(ts, call.expression)
-      const result = opaque(reason(call, what), await mapAsync(call.arguments, expression))
+      const result: Term = { kind: "opaque", reason: reason(call, what), args: await mapAsync(call.arguments, expression), isCall: true }
       if (bindings.framework === "svelte" && ts.isPropertyAccessExpression(callee)) receivers.set(result, await expression(callee.expression))
       return result
     }
@@ -225,6 +227,25 @@ export const makeReactiveLowerer = (host: LoweringHost) => {
         return { kind: "mutate", receiver: await expression(e.expression), op: "push-spread", args: [await expression(arg.expression)] }
       return { kind: "mutate", receiver: await expression(e.expression), op: e.name.text, args: await mapAsync(call.arguments, expression) }
     }
+    if (ts.isPropertyAccessExpression(e) && (e.name.text === "map" || e.name.text === "reduce")) {
+      const lowerIterArg = async (arg: TsExpression, index: number): Promise<Term> => {
+        const u = unwrapExpr(ts, arg)
+        if (index === 0 && ts.isIdentifier(u) && PURE_CALLBACK_BUILTINS.has(u.text) && (await bindings.builtin(u, u.text))) {
+          const p = `__builtin_arg@${u.pos}`
+          return {
+            kind: "closure",
+            fn: {
+              params: [p],
+              body: [{ kind: "return", value: { kind: "intrinsic", name: u.text as Extract<Term, { kind: "intrinsic" }>["name"], args: [{ kind: "slot", id: p }] } }],
+            },
+          }
+        }
+        return await expression(arg)
+      }
+      const receiver = await expression(e.expression)
+      const iterArgs = await mapAsync(call.arguments, lowerIterArg)
+      return { kind: "operation", operation: e.name.text === "map" ? "array-map" : "array-reduce", name: e.name.text, args: [receiver, ...iterArgs] }
+    }
     const operation = await reactiveOperationOf(bindings, call)
     if (operation !== undefined) return { kind: "operation", operation: operation.operation, name: operation.name, args: await mapAsync(operation.args, expression) }
     const fn = await bindings.callback(e)
@@ -263,6 +284,7 @@ export const makeReactiveLowerer = (host: LoweringHost) => {
           key: String(i),
           value: ts.isSpreadElement(n) ? await expression(n.expression) : ts.isOmittedExpression(n) ? atom(undefined) : await expression(n),
           ...(ts.isSpreadElement(n) ? { spread: true } : {}),
+          ...(ts.isOmittedExpression(n) ? { hole: true } : {}),
         })),
       }
     const fields: Extract<Term, { kind: "record" }>["fields"][number][] = []
@@ -342,8 +364,15 @@ export const makeReactiveLowerer = (host: LoweringHost) => {
     }
     if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
       if (n.questionDotToken !== undefined) {
-        if (ts.isElementAccessExpression(n)) return opaque(reason(n, "Optional computed property access"))
-        return { kind: "property", optional: true, object: await expression(n.expression), key: atom(n.name.text) }
+        const key = ts.isElementAccessExpression(n) ? await expression(n.argumentExpression) : atom(n.name.text)
+        return { kind: "property", optional: true, object: await expression(n.expression), key }
+      }
+      if (
+        ts.isPropertyAccessExpression(n) &&
+        n.name.text === "prototype" &&
+        ((await bindings.builtin(n.expression, "Object")) || (await bindings.builtin(n.expression, "Array")))
+      ) {
+        return { kind: "operation", operation: "prototype", name: (unwrapExpr(ts, n.expression) as import("../lang/ts").Identifier).text, args: [] }
       }
       if (ts.isPropertyAccessExpression(n) && (await bindings.builtin(n.expression, "Number"))) {
         switch (n.name.text) {

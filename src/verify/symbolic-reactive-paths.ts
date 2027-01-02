@@ -13,9 +13,23 @@ import {
   scalar,
   truthy,
   unknown,
+  valueNullish,
   type PathFrame,
   type PathValue,
+  type ValueEnv,
 } from "./symbolic-reactive-path-values"
+
+const envOf = (m: PathModel, s: PathState): ValueEnv => ({ symbols: m.symbols, state: s })
+
+const hasControlArg = (args: readonly PathValue[], heap: PathState["heap"], seen = new Set<number>()): boolean =>
+  args.some((arg) => {
+    if (arg.kind === "closure" || arg.kind === "cleanup-argument" || arg.kind === "signal" || arg.kind === "controller") return true
+    if (arg.kind === "record" && !seen.has(arg.id)) {
+      seen.add(arg.id)
+      return hasControlArg([...(heap.get(arg.id) ?? arg.fields).values()], heap, seen)
+    }
+    return false
+  })
 
 const PATH_LIMIT = 256
 const OP_LIMIT = 40_000
@@ -45,8 +59,8 @@ const addressOfSlot = (s: PathState, frame: PathFrame, id: string): string | und
   return undefined
 }
 
-const select = (v: PathValue, s: PathState, yes: (s: PathState) => readonly Flow[], no: (s: PathState) => readonly Flow[]): readonly Flow[] => {
-  const test = truthy(v)
+const select = (v: PathValue, s: PathState, yes: (s: PathState) => readonly Flow[], no: (s: PathState) => readonly Flow[], m?: PathModel): readonly Flow[] => {
+  const test = truthy(v, m !== undefined ? envOf(m, s) : undefined)
   if (test === undefined) return [unresolved(s, v.kind === "unknown" ? v.reason : "Branch predicate is not modeled")]
   // Retain the equations for each symbolic arm. A write under an
   // inconsistent interval still needs an UNSAT decision in decideIssues.
@@ -69,7 +83,7 @@ const writeValue = (m: PathModel, s: PathState, frame: PathFrame, id: string, si
     if (!s.signals.has(id)) return unresolved(s, "Signal write targets unmodeled storage")
     const previous = s.signals.get(id)!
     const mode = m.program.cells.get(id)?.mode
-    const same = mode === "always" ? undefined : compareIdentity(previous, v, mode === "strict")
+    const same = mode === "always" ? undefined : compareIdentity(previous, v, mode === "strict", envOf(m, s))
     if (v.kind === "record" && previous.kind === "record" && constOf(same) === false) s.events.push({ kind: "notify", target: id, object: v.id })
     if (constOf(same) !== true) {
       const assigned =
@@ -96,13 +110,20 @@ const evaluateBinary = (n: Extract<Term, { kind: "binary" }>, m: PathModel, s: P
     if (r.completion !== undefined) return [r]
     const rhs = (branch: PathState) => evalPath(n.right, m, branch, f)
     const lhs = (branch: PathState) => [next(branch, r.value)]
-    if (n.op === "&&") return select(r.value, r.state, rhs, lhs)
-    if (n.op === "||") return select(r.value, r.state, lhs, rhs)
+    if (n.op === "&&") return select(r.value, r.state, rhs, lhs, m)
+    if (n.op === "||") return select(r.value, r.state, lhs, rhs, m)
     if (n.op === "??") {
-      if (r.value.kind === "unknown") return [unresolved(r.state, r.value.reason)]
+      if (r.value.kind === "unknown") {
+        if (r.value.stringId !== undefined) return [r]
+        if (r.value.valueId !== undefined) {
+          const isNullish = valueNullish(envOf(m, r.state), r.value.valueId, false)
+          return select(scalar(isNullish), r.state, rhs, lhs, m)
+        }
+        return [unresolved(r.state, r.value.reason)]
+      }
       return r.value.kind === "literal" && r.value.value == null ? rhs(r.state) : [r]
     }
-    return rhs(r.state).map((b) => (b.completion !== undefined ? b : next(b.state, pathBinary(n.op, r.value, b.value))))
+    return rhs(r.state).map((b) => (b.completion !== undefined ? b : next(b.state, pathBinary(n.op, r.value, b.value, envOf(m, b.state)))))
   })
 
 const buildRecord = (n: Extract<Term, { kind: "record" }>, args: readonly PathValue[], m: PathModel, state: PathState): readonly Flow[] => {
@@ -110,6 +131,10 @@ const buildRecord = (n: Extract<Term, { kind: "record" }>, args: readonly PathVa
   let length = 0
   for (const [i, field] of n.fields.entries()) {
     const val = args[i]!
+    if (field.hole && n.array) {
+      length++
+      continue
+    }
     if (!field.spread) fields.set(n.array ? String(length++) : field.key, val)
     else if (val.kind === "record" && (!n.array || val.array)) {
       for (const [k, item] of state.heap.get(val.id) ?? val.fields) if (k !== "length" || !val.array) fields.set(n.array ? String(length++) : k, item)
@@ -157,7 +182,7 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
       return fn !== undefined ? invokePath(m, s, fn, [], frame) : [unresolved(s, "Unresolved derived callback")]
     }
     case "unary":
-      return evalPath(n.value, m, s, frame).map((r) => (r.completion !== undefined ? r : next(r.state, pathUnary(n.op, r.value))))
+      return evalPath(n.value, m, s, frame).map((r) => (r.completion !== undefined ? r : next(r.state, pathUnary(n.op, r.value, envOf(m, r.state)))))
     case "binary":
       return evaluateBinary(n, m, s, frame)
     case "choose":
@@ -168,7 +193,8 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
               r.value,
               r.state,
               (st) => evalPath(n.yes, m, st, frame),
-              (st) => evalPath(n.no, m, st, frame)
+              (st) => evalPath(n.no, m, st, frame),
+              m
             )
       )
     case "assign":
@@ -193,6 +219,16 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
         const base = args[0]!
         if (base.kind === "literal" && base.value == null)
           return n.optional ? [next(st)] : [{ state: st, completion: "throw", value: unknown("Property access on null or undefined") }]
+        if (n.optional && base.kind === "unknown" && base.valueId !== undefined && base.stringId === undefined) {
+          const isNullish = valueNullish(envOf(m, st), base.valueId, false)
+          return select(
+            scalar(isNullish),
+            st,
+            (sNull) => [next(sNull)],
+            (sVal) => [next(sVal, reactivePathProperty(m, base, args[1]!, sVal))],
+            m
+          )
+        }
         return [next(st, reactivePathProperty(m, base, args[1]!, st))]
       })
     case "mutate":
@@ -225,7 +261,21 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
       return [next(s, { kind: "closure", token: m.nextId++, fn: n.fn, frame })]
     case "intrinsic":
       return expressionList(n.args, m, s, frame, (st, args) => {
-        if (n.name !== "encodeURIComponent") return [next(st, pathIntrinsic(n.name, args))]
+        if (n.name === "Object.getPrototypeOf") {
+          const target = args[0] ?? pathValue(undefined)
+          if (target.kind === "literal" && target.value == null) return [{ state: st, completion: "throw", value: unknown("TypeError") }]
+          if (target.kind === "unknown" && target.valueId !== undefined && target.stringId === undefined && target.typeofOf === undefined) {
+            const isNullish = valueNullish(envOf(m, st), target.valueId, false)
+            return select(
+              scalar(isNullish),
+              st,
+              (sNull) => [{ state: sNull, completion: "throw", value: unknown("TypeError") }],
+              (sVal) => [next(sVal, pathIntrinsic(n.name, args, envOf(m, sVal)))],
+              m
+            )
+          }
+        }
+        if (n.name !== "encodeURIComponent") return [next(st, pathIntrinsic(n.name, args, envOf(m, st)))]
         const arg = args[0] ?? pathValue(undefined)
         const value = constantValue(arg)
         const malformed = (state: PathState): readonly Flow[] => [{ state, completion: "throw", value: unknown("URIError") }]
@@ -238,7 +288,7 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
         }
         if (arg.kind !== "unknown" || arg.stringId === undefined) return [unresolved(st, "Unmodeled URI coercion")]
         const valid = symbol(m, `utf16:${arg.stringId}`, "Bool", "well-formed UTF-16 input")
-        return select(valid, st, (state) => [next(state, unknown("Encoded URI component"))], malformed)
+        return select(valid, st, (state) => [next(state, unknown("Encoded URI component"))], malformed, m)
       })
     case "untrack": {
       const was = s.trackingDisabled
@@ -251,7 +301,13 @@ const evalPath = (n: Term, m: PathModel, s: PathState, frame: PathFrame): readon
     case "operation":
       return expressionList(n.args, m, s, frame, (st, args) => applyReactivePathOperation(m, n, args, st, (st, fn, params, parent) => invokePath(m, st, fn, params, parent)))
     case "opaque":
-      return expressionList(n.args ?? [], m, s, frame, (st) => [unresolved(st, n.reason)])
+      return expressionList(n.args ?? [], m, s, frame, (st, args) => {
+        if (m.allowOpaqueAwait && n.isCall && !hasControlArg(args, st.heap)) {
+          st.unknown.push(n.reason)
+          return [next(st, unknown(n.reason))]
+        }
+        return [unresolved(st, n.reason)]
+      })
   }
 }
 
@@ -282,7 +338,8 @@ const execLoop = (n: Extract<ReactiveStatement, { kind: "loop" }>, m: PathModel,
                 execBlock([...n.body, ...n.after], m, st, f).flatMap((b) =>
                   b.completion === "break" ? [next(b.state)] : b.completion !== undefined ? [b] : execLoop(n, m, b.state, f, i + 1)
                 ),
-              (st) => [next(st)]
+              (st) => [next(st)],
+              m
             )
       )
 
@@ -314,7 +371,8 @@ const execStatement = (n: ReactiveStatement, m: PathModel, s: PathState, f: Path
               r.value,
               r.state,
               (st) => execBlock(n.yes, m, st, f),
-              (st) => execBlock(n.no, m, st, f)
+              (st) => execBlock(n.no, m, st, f),
+              m
             )
       )
     case "loop":
@@ -361,7 +419,8 @@ export const initializePath = (m: PathModel): PathState => {
     let value = out.length === 1 && out[0]?.completion === undefined ? out[0]!.value : unknown(`No scalar initial value for ${cell.subject}`)
     if (m.arbitrarySignals && value.kind === "scalar") value = symbol(m, `cell:${id}`, value.term.sort, cell.subject)
     else if (m.arbitrarySignals && value.kind === "literal" && typeof value.value === "string")
-      value = { kind: "unknown", stringId: id, reason: `Symbolic string signal ${cell.subject}` }
+      value = { kind: "unknown", stringId: id, valueId: id, reason: `Symbolic string signal ${cell.subject}` }
+    else if (m.arbitrarySignals && value.kind === "record" && value.array) value = { ...value, mutableLength: true }
     s.signals.set(id, value)
   }
   return s

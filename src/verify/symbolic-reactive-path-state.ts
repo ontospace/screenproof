@@ -16,7 +16,8 @@ export type PathEvent =
   | { readonly kind: "stale-write"; readonly target: string }
 
 export interface PathState {
-  readonly facts: readonly Term[]
+  readonly facts: Term[]
+  readonly axiomKeys: Set<string>
   readonly heap: Map<number, ReadonlyMap<string, PathValue>>
   readonly shared: Map<string, PathValue>
   readonly slots: Map<string, PathValue>
@@ -45,6 +46,7 @@ export interface PathModel {
   readonly arbitrarySignals: boolean
   angularOwner?: boolean
   directDeriveReads?: boolean
+  allowOpaqueAwait?: boolean
   nextId: number
   operations: number
   onAwait?: (value: PathValue, state: PathState) => readonly Flow[]
@@ -52,6 +54,7 @@ export interface PathModel {
 
 export const newPath = (): PathState => ({
   facts: [],
+  axiomKeys: new Set(),
   heap: new Map(),
   shared: new Map(),
   slots: new Map(),
@@ -71,9 +74,10 @@ export const newPath = (): PathState => ({
   stale: false,
   depth: 0,
 })
-export const copyPath = (s: PathState, facts = s.facts): PathState => ({
+export const copyPath = (s: PathState, facts: readonly Term[] = s.facts): PathState => ({
   ...s,
-  facts,
+  facts: [...facts],
+  axiomKeys: new Set(s.axiomKeys),
   heap: new Map(s.heap),
   shared: new Map(s.shared),
   slots: new Map(s.slots),
@@ -98,8 +102,10 @@ export const symbol = (m: PathModel, id: string, sort: "Bool" | "Float64", label
 }
 export const externalValue = (m: PathModel, id: string): PathValue => {
   const type = m.program.external.get(id)
-  if (type === "number" || type === "boolean") return symbol(m, id, type === "number" ? "Float64" : "Bool", id.split(":").at(-1) ?? id)
-  return unknown("Read of an unmodeled external input")
+  const label = id.split(":").at(-1) ?? id
+  if (type === "number" || type === "boolean") return symbol(m, id, type === "number" ? "Float64" : "Bool", label)
+  if (type === "string") return { kind: "unknown", stringId: id, valueId: id, reason: `Symbolic string input ${label}` }
+  return { kind: "unknown", valueId: id, reason: "Read of an unmodeled external input" }
 }
 export const unresolved = (state: PathState, reason: string): Flow => {
   state.unknown.push(reason)

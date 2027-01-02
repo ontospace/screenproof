@@ -40,6 +40,7 @@ export const getReactiveCheck = (obligation: object): ReactiveCheck | undefined 
 interface Issue {
   readonly facts: readonly Term[]
   readonly message: string
+  readonly assumptions?: readonly string[]
 }
 export interface ReactivePathEvidence {
   readonly paths: readonly Flow[]
@@ -94,7 +95,7 @@ export const modeledArguments = (m: PathModel, fn: ReactiveFunction) =>
     if (type === "destroy-ref") return { kind: "destroy-ref", id: 0 }
     return type === "boolean" || type === "number"
       ? symbol(m, `arg:${p}`, type === "boolean" ? "Bool" : "Float64", p.split(":").at(-1) ?? p)
-      : { kind: "unknown" as const, reason: "Opaque callback argument" }
+      : { kind: "unknown" as const, valueId: `arg:${p}`, reason: "Opaque callback argument" }
   })
 
 const runPaths = (check: ReactiveCheck): readonly Flow[] => {
@@ -162,7 +163,10 @@ export const collectReactivePathEvidence = (check: ReactiveCheck, paths: readonl
   for (const { state, value } of paths) {
     const asyncReturnedCleanup = check.kind === "async-boundary" && check.program.bindings.framework === "svelte" && check.fn.async === true && value.kind === "closure"
     const message = asyncReturnedCleanup ? "An async effect returns a Promise rather than registering a synchronous cleanup function." : issueAt(check, state)
-    if (message !== undefined) violations.push({ facts: state.facts, message })
+    if (message !== undefined) {
+      const assumptions = check.kind === "watch-race" && state.unknown.length > 0 ? [...new Set(state.unknown)] : undefined
+      violations.push({ facts: state.facts, message, ...(assumptions !== undefined ? { assumptions } : {}) })
+    }
     for (const reason of state.unknown) incomplete.push({ facts: state.facts, message: reason })
   }
   return { paths, violations, incomplete }
@@ -206,11 +210,12 @@ export const decideReactiveEvidence = async (evidence: ReactivePathEvidence, rul
   if (evidence.paths.length === 0) return { status: "unknown", level: "unverified", detail: "No executable entry path was established." }
   const bad = await decideIssues(evidence.violations, ruleId, opts)
   if (bad.status === "sat" && bad.issue !== undefined) {
+    const assumed = bad.issue.assumptions?.length ? ` (assuming external call(s) resolve: ${bad.issue.assumptions.join("; ")})` : ""
     return {
       status: "refuted",
       level: bad.level,
-      detail: bad.issue.message,
-      counterexample: bad.model === undefined ? bad.issue.message : `${bad.model}. ${bad.issue.message}`,
+      detail: `${bad.issue.message}${assumed}`,
+      counterexample: `${bad.model === undefined ? bad.issue.message : `${bad.model}. ${bad.issue.message}`}${assumed}`,
     }
   }
   if (bad.status === "unknown") return { status: "unknown", level: "unverified", detail: "The solver did not decide the violation path or replay its witness." }
