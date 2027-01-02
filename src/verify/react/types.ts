@@ -63,6 +63,8 @@ export type EffectTerminationLattice =
   | { readonly status: "inconclusive"; readonly reason: "unresolved-cycle"; readonly level: "bounded-model-checked" | "unverified"; readonly cycle: readonly string[] }
 
 export interface ReactVerifyOptions {
+  /** A rule subset may skip searches for disabled properties. */
+  readonly enabledRuleIds?: ReadonlySet<string>
   readonly fileName?: string
   readonly hookSummaries?: Readonly<Record<string, HookSummary>>
   readonly z3Path?: string
@@ -84,6 +86,8 @@ export interface ReactRuleCheck {
 }
 
 export interface ReactVerificationReport {
+  /** Conditional counterexamples, directly replayable with verifyReactEffectScenario. */
+  readonly effectScenarios?: readonly import("./effect-environment").ReactEffectScenario[]
   readonly ok: boolean
   readonly inconclusive: boolean
   readonly component: string

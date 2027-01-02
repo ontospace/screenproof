@@ -271,6 +271,8 @@ export interface Component {
 }
 
 export interface Runtime {
+  /** Shared across all candidate environments for a component. */
+  readonly work?: RunState["work"]
   readonly captureDependencies?: true
   readonly program: DataflowProgram
   readonly options: ReactVerifyOptions

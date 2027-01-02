@@ -63,7 +63,7 @@ const GLOBALS = new Set([
 const REACT_EXPORTS = new Set([...HOOKS, "createContext", "memo", "forwardRef", "lazy", "Fragment", "Suspense", "StrictMode", "createElement"])
 export const isHookName = (name: string): boolean => /^use[A-Z][\w$]*$/.test(name)
 
-const importInfo = (rt: Runtime, decl: TsNode): { readonly from: string; readonly name: string } | undefined => {
+export const importInfo = (rt: Runtime, decl: TsNode): { readonly from: string; readonly name: string } | undefined => {
   const { ts } = rt.program
   let node: TsNode = decl
   while (node.parent !== undefined && !ts.isSourceFile(node.parent) && !ts.isImportDeclaration(node)) node = node.parent

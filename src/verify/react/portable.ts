@@ -10,6 +10,7 @@ import { applyBatch, commit, initialize, renderUntilCommit as render, RERENDER_L
 import { hasOpaque } from "./values"
 import { finding, fork, type Component, type Outcome, type RunState, type Runtime, type Value } from "./model"
 import { checkHooks, checkRefs, checkSnapshots, compareReturnedLists, hasMaterializedList, eventRuns, visitListOutput } from "./render-checks"
+import { searchEffectWitness, describeScenario } from "./effect-search"
 import { checkTermination } from "./termination"
 import { checkTree } from "./tree-check"
 import type { EffectTerminationLattice, ReactRuleCheck, ReactTreeOptions, ReactTreeReport, ReactVerificationReport, ReactVerifyOptions } from "./types"
@@ -84,12 +85,42 @@ const runtime = (program: DataflowProgram, component: Component, options: ReactV
 })
 
 import { ReactExplorationLimit } from "./model"
-const componentReport = async (rt: Runtime, opts: Options) => {
+const componentReport = async (base: Runtime, opts: Options): Promise<ReactVerificationReport> => {
+  // Honour an explicit caller budget across the ordinary traversal and
+  // any subsequent searches for a concrete environment.
+  const rt = opts.maxStateCells === undefined ? base : { ...base, work: { remaining: opts.maxStateCells, signal: opts.signal } }
+  let ordinary: ReactVerificationReport
   try {
-    return await exploreComponent(rt, opts)
+    ordinary = await exploreComponent(rt, opts)
   } catch (err) {
-    if (err instanceof ReactExplorationLimit) return emptyReport(rt.component.name, true, err.message)
-    throw err
+    if (!(err instanceof ReactExplorationLimit)) throw err
+    ordinary = emptyReport(rt.component.name, true, err.message)
+  }
+  if (ordinary.termination.status === "fail") return ordinary
+  const witness = await searchEffectWitness(rt, opts)
+  if (!witness) return ordinary
+  const { scenario, report } = witness
+  const ruleId = "react/effect-termination"
+  const checked = mergeChecks([ordinary.checked, [{ ruleId, count: 1, level: "bounded-model-checked" }]])
+  const assumptions = describeScenario(scenario)
+  const findings = report.findings.filter((f) => f.code === "effect-infinite-loop").map((f) => ({ ...f, counterexample: [f.counterexample, assumptions].join("\n") }))
+  return {
+    ...ordinary,
+    ok: false,
+    checked,
+    proofLevel: reportLevel(checked),
+    termination: report.termination,
+    effectScenarios: [scenario],
+    findings: [...ordinary.findings, ...findings],
+    receipts: [...ordinary.receipts, ...report.receipts],
+    trustBoundary: [
+      ...ordinary.trustBoundary,
+      {
+        surface: "External values for " + rt.component.name + " in " + rt.component.node.getSourceFile().fileName,
+        reason: "The counterexample requires " + scenario.name + ". External provider behavior is an explicit assumption.",
+        mitigation: "Replay the attached environment with verifyReactEffectScenario and check provider contracts.",
+      },
+    ],
   }
 }
 const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVerificationReport> => {
@@ -265,7 +296,8 @@ export const verifyReactComponent = async (source: string, opts: ReactComponentA
     checked,
     findings: reports.flatMap((r) => r.findings),
     receipts: reports.flatMap((r) => r.receipts),
-    trustBoundary: DEFAULT_REACT_TRUST_BOUNDARY,
+    effectScenarios: reports.flatMap((r) => r.effectScenarios ?? []),
+    trustBoundary: [...new Map(reports.flatMap((r) => r.trustBoundary.map((b) => [b.surface, b] as const))).values()],
   }
 }
 
