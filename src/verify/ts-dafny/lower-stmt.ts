@@ -361,7 +361,7 @@ export const lowerTsModule = async (
     }
     const exceptionDirs = contractDirs.filter((d) => d.kind === "may-throw" || d.kind === "throws-iff")
     const exceptional = exceptionDirs.length
-      ? exceptionalDomain(exceptionDirs, params, ensuresText, enss, await substExpr(await parseContractExpr(exceptionDirs[0]!.expr, exprCtx)))
+      ? exceptionalDomain(exceptionDirs, params, ensuresText, enss, await substExpr(await parseContractExpr(exceptionDirs[0]!.expr, exprCtx)), consts)
       : undefined
     const allBodyExprs = [...collectExprsFromStmts(rawBody), ...(exceptional ? [exceptional.allowed] : [])]
     const resolvedBody = bodyExpr ?? extractPureReturn(body)

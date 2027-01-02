@@ -1,7 +1,7 @@
 import { mapAsync } from "../../lang/ts/async"
 import { collectExprsFromStmts } from "./lower-soundness-helpers"
 import { functionExpressions, mapOperands, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
-import type { ContractDirective, IrExpr, IrFunction, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
+import type { ContractDirective, IrConst, IrExpr, IrFunction, IrParam, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
 /** The domain must denote inputs, independent of the returned value or
  * heap at exit. Keep the fragment total: no calls, indexing or division. */
@@ -61,15 +61,19 @@ export const exceptionalDomain = (
   params: readonly IrParam[],
   ensuresText: readonly string[],
   ensures: readonly IrExpr[],
-  allowed: IrExpr
+  allowed: IrExpr,
+  constants: readonly IrConst[]
 ): IrFunction["exceptional"] => {
+  // Closed scalar bindings have already been folded and renamed by
+  // declaration identity. They are immutable across every completion.
+  const inputs = [...params, ...constants.filter((c) => c.type.kind === "prim")]
   if (dirs.length === 1 && dirs[0]!.kind === "throws-iff") {
-    if (!ensuresText.length || !inputExpression(allowed, params)) return
+    if (!ensuresText.length || !inputExpression(allowed, inputs)) return
     return { allowed, normal: { kind: "unop", op: "!", expr: allowed }, text: dirs[0]!.expr, exact: true }
   }
   const post = ensures.at(-1)
   if (dirs.length !== 1 || ensuresText.length !== 1 || post?.kind !== "binop" || post.op !== "==>") return
-  if (!inputExpression(allowed, params) || !inputExpression(post.left, params)) return
+  if (!inputExpression(allowed, inputs) || !inputExpression(post.left, inputs)) return
   let nested = false
   visitDistinctExpressions(post.right, (e) => {
     if (e.kind === "binop" && e.op === "==>") nested = true

@@ -94,3 +94,35 @@ for (const [label, program] of [
     expect(r.exceptionalCompletions).toBeUndefined()
   })
 }
+
+it("binds a closed scalar in an exception predicate, including a distinct shadowed parameter", async () => {
+  const source = String.raw`const max = 2 * 50
+export function limited(value: number): number {
+ //@ throws-iff Number.isNaN(value) || value > max
+ //@ ensures \result === value
+ if (Number.isNaN(value) || value > max) throw new RangeError("large")
+ return value
+}
+export function shadow(max: number): number {
+ //@ throws-iff Number.isNaN(max) || max > 0
+ //@ ensures \result === max
+ if (Number.isNaN(max) || max > 0) throw new RangeError("positive")
+ return max
+}`
+  const valid = await check(source)
+  expect(valid.status, valid.reason).toBe("verified")
+  expect(valid.verifiedFunctions).toEqual(["limited", "shadow"])
+  const fault = await check(source.replace("|| value > max) throw", "|| value >= max) throw"))
+  expect(fault.status, fault.reason).toBe("sat")
+  expect(fault.findings[0]?.counterexample).toBeTruthy()
+  const missingGuard = await check(source.replaceAll("Number.isNaN(value) || ", ""))
+  expect(missingGuard.status, missingGuard.reason).toBe("sat")
+  expect(missingGuard.findings[0]?.message).toContain("result === value")
+})
+
+it("keeps mutable module values out of exception domains", async () => {
+  const changed = "let max = 100\n" + exact.replaceAll("!Number.isFinite(value)", "value > max").replace(" //@ ensures Number.isFinite(\\result)\n", "")
+  const r = await check(changed)
+  expect(r.status).toBe("unknown")
+  expect(r.verifiedFunctions).toEqual([])
+})
