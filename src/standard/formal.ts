@@ -14,16 +14,24 @@ import * as reactApi from "../verify/react/index"
 import { checkSubscriptionProjections } from "../verify/react/subscription-check"
 import { verifyRenderCostSource } from "../verify/render-cost/index"
 
-import { makeRenderPlugin } from "../plugins/render-source"
+import { makeRenderCostPlugin, makeRenderPlugin } from "../plugins/render-source"
 import { makeSignalPlugin } from "../plugins/signal-source"
 import { jsonRuntimePlugin } from "../plugins/json-runtime"
 import { makeCssPlugin } from "../plugins/css"
 import { makeCssMarkupPlugin } from "../plugins/css-markup"
 
+const FAST_REACT_MAX_STATE_CELLS = 50_000
+const boundedReactApi = {
+  ...reactApi,
+  verifyReactComponent: (source: string, opts?: Parameters<typeof reactApi.verifyReactComponent>[1]) =>
+    reactApi.verifyReactComponent(source, opts?.skipSmt === true && opts.maxStateCells === undefined ? { ...opts, maxStateCells: FAST_REACT_MAX_STATE_CELLS } : opts),
+  checkSubscriptionProjections,
+}
+
 export const hydration = makeRenderPlugin("core/hydration-proof", verifyHydration, false)
-export const renderCost = makeRenderPlugin("performance/dom-cardinality", verifyRenderCostSource, false)
+export const renderCost = makeRenderCostPlugin(verifyRenderCostSource, false)
 export const signals = makeSignalPlugin(runZ3Smt2)
-export const reactAnalysis = makeReactPlugin({ ...reactApi, checkSubscriptionProjections }, false)
+export const reactAnalysis = makeReactPlugin(boundedReactApi, false)
 
 const host = hostAnalyses(runZ3Smt2)
 export const origins = batch("origins", rules("core/postmessage-sandbox"), host.origins.phase, host.origins.run)

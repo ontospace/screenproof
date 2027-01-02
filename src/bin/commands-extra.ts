@@ -53,7 +53,7 @@ export const runFuzzCommand = async (cli: ParsedCli): Promise<number> => {
   })
   if (!res.ok) {
     process.stderr.write(`${res.error}\n`)
-    return EXIT_USAGE
+    return res.kind === "runtime" ? EXIT_FAIL : EXIT_USAGE
   }
   const receipt = createReceipt({ target: file, proved: res.proved, findings: res.findings, engine: "native" })
   const exitCode = res.findings.length === 0 ? EXIT_OK : EXIT_FAIL

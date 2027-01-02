@@ -28,7 +28,7 @@ export interface FuzzMachineOptions {
 /** Result of fuzzing a single UI machine module file. */
 export type FuzzFileResult =
   | { readonly ok: true; readonly findings: readonly ReceiptFinding[]; readonly proved: readonly ReceiptClaim[] }
-  | { readonly ok: false; readonly error: string }
+  | { readonly ok: false; readonly kind: "usage" | "runtime"; readonly error: string }
 
 /** Result of auto-discovering and fuzzing UI machine modules across a project snapshot. */
 export interface AutoFuzzAuditResult {
@@ -46,7 +46,9 @@ export const isFuzzableMachineSource = (source: string): boolean =>
   hasFuzzCues(source) && EXPORT_INIT_RE.test(source) && EXPORT_UPDATE_RE.test(source) && EXPORT_GEN_RE.test(source)
 
 const extractGenerators = (mod: Partial<FuzzableModule>): readonly MessageGenerator<unknown>[] | undefined => {
-  if (Array.isArray(mod.messageGenerators) && mod.messageGenerators.length > 0) return mod.messageGenerators
+  if (Array.isArray(mod.messageGenerators) && mod.messageGenerators.length > 0 && mod.messageGenerators.every((g) => typeof g === "function")) {
+    return mod.messageGenerators
+  }
   if (typeof mod.generateMessage === "function") return [mod.generateMessage]
   const samples = mod.sampleMessages
   if (Array.isArray(samples) && samples.length > 0) return [(nextInt) => samples[nextInt(samples.length)]]
@@ -59,14 +61,14 @@ export const fuzzMachineFile = async (absPath: string, displayPath: string, opts
   try {
     mod = (await import(pathToFileURL(absPath).href)) as Partial<FuzzableModule>
   } catch (err: unknown) {
-    return { ok: false, error: `Failed to import ${displayPath}: ${err instanceof Error ? err.message : String(err)}` }
+    return { ok: false, kind: "usage", error: `Failed to import ${displayPath}: ${err instanceof Error ? err.message : String(err)}` }
   }
   if (typeof mod.init !== "function" || typeof mod.update !== "function") {
-    return { ok: false, error: `Module ${displayPath} must export init() and update(state, msg).` }
+    return { ok: false, kind: "usage", error: `Module ${displayPath} must export init() and update(state, msg).` }
   }
   const generators = extractGenerators(mod)
   if (generators === undefined) {
-    return { ok: false, error: `Module ${displayPath} must export messageGenerators[], generateMessage(nextInt), or non-empty sampleMessages[].` }
+    return { ok: false, kind: "usage", error: `Module ${displayPath} must export messageGenerators[], generateMessage(nextInt), or non-empty sampleMessages[].` }
   }
   let report
   try {
@@ -76,7 +78,7 @@ export const fuzzMachineFile = async (absPath: string, displayPath: string, opts
       twice: opts.twice,
     })
   } catch (err: unknown) {
-    return { ok: false, error: `Fuzzing ${displayPath} threw: ${err instanceof Error ? err.message : String(err)}` }
+    return { ok: false, kind: "runtime", error: `Fuzzing ${displayPath} threw: ${err instanceof Error ? err.message : String(err)}` }
   }
   const findings: ReceiptFinding[] = report.ok
     ? []

@@ -20,7 +20,7 @@ Shorthand `screenproof src/` omits `check`. With npm, replace `bunx` with `npx`.
 | `check [PATH]`                        | Unified pass over all enabled engines and optional `--crawl` URL                            |
 | `init [PATH]`                         | Detect stack/mode and write `screenproof.config.json`                                       |
 | `guard [PATH]`                        | Emit zero-dep `*.guarded.ts` runtime precondition validators (`--out`, `--mode throw\|log`) |
-| `rules [--profile P] [--preset NAME]` | List all 335 catalog rule IDs, optionally filtered by profile or preset                     |
+| `rules [--profile P] [--preset NAME]` | List all 336 catalog rule IDs, optionally filtered by profile or preset                     |
 | `explain <rule-id>`                   | Print proof level, severity, summary, and remediation                                       |
 | `skill [topic]`                       | Print read-only agent guidance (`screenproof skill prisma`, etc.)                           |
 | `replay <token>`                      | Validate and decode an `sp1_...` counterexample replay token                                |

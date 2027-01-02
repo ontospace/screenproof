@@ -140,6 +140,65 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     const a = lum(fg), b = lum(bg);
     return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
   };
+  const effectiveTextCss = (style) => {
+    const webkitFill = style.webkitTextFillColor || (style.getPropertyValue ? style.getPropertyValue("-webkit-text-fill-color") : "");
+    return webkitFill && webkitFill !== "currentcolor" ? webkitFill : style.color;
+  };
+  const overlapFraction = (a, b) => {
+    const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+    const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+    const area = a.width * a.height;
+    return area > 0 ? (ix * iy) / area : 0;
+  };
+  const hasDirectText = (node) => {
+    for (let c = node.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 3 && (c.nodeValue || "").trim().length > 0) return true;
+    }
+    return false;
+  };
+  const backingEditorContrast = (el, elRect) => {
+    if (el.tagName !== "TEXTAREA" && el.tagName !== "INPUT") return null;
+    const parent = el.parentElement;
+    if (!parent) return null;
+    const candidates = parent.querySelectorAll("pre, code");
+    let worst = null;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const layer = candidates[i];
+      if (layer === el || el.contains(layer) || layer.contains(el)) continue;
+      if ((layer.textContent || "").trim().length === 0) continue;
+      const lr = layer.getBoundingClientRect();
+      if (lr.width <= 0 || lr.height <= 0 || overlapFraction(elRect, lr) < 0.5) continue;
+      const layerStyle = getComputedStyle(layer);
+      if (layerStyle.display === "none" || layerStyle.visibility === "hidden" || Number(layerStyle.opacity) === 0) continue;
+      const nodes = [layer, ...layer.querySelectorAll("*")];
+      for (let j = 0; j < nodes.length; j += 1) {
+        const node = nodes[j];
+        if (!hasDirectText(node)) continue;
+        const ns = getComputedStyle(node);
+        if (ns.display === "none" || ns.visibility === "hidden" || Number(ns.opacity) === 0) continue;
+        const nr = node.getBoundingClientRect();
+        if (nr.width <= 0 || nr.height <= 0) continue;
+        const fgCss = effectiveTextCss(ns);
+        const rawFg = parseCssColor(fgCss);
+        if (!rawFg || rawFg[3] <= 0.01) continue;
+        const nbg = effectiveBg(node);
+        const nfg = rawFg[3] < 0.99 ? compositeOver(rawFg, nbg) : rawFg;
+        const h = Math.floor(ratio(nfg, nbg) * 100);
+        const fontSize = parseFloat(ns.fontSize) || 14;
+        const weight = parseInt(ns.fontWeight, 10) || 400;
+        const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && weight >= 700);
+        if (!worst || h < worst.hundredths) {
+          worst = {
+            hundredths: h,
+            isLargeText,
+            foregroundCss: fgCss,
+            backgroundCss: ns.backgroundColor && ns.backgroundColor !== "rgba(0, 0, 0, 0)" ? ns.backgroundColor : layerStyle.backgroundColor,
+          };
+        }
+      }
+    }
+    return worst;
+  };
   const savedX = window.scrollX, savedY = window.scrollY;
   const measured = [];
   const els = document.querySelectorAll('button, a[href], input, select, textarea, [role="button"]');
@@ -150,12 +209,15 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
     const initialRect = el.getBoundingClientRect();
     if (initialRect.width <= 0 || initialRect.height <= 0) return;
     const bg = effectiveBg(el);
-    const rawFg = parseCssColor(style.color) || [0, 0, 0, 1];
+    const fgCss = effectiveTextCss(style);
+    const parsedFg = parseCssColor(fgCss);
+    const rawFg = fgCss === "transparent" ? [0, 0, 0, 0] : parsedFg || [0, 0, 0, 1];
+    const overlay = rawFg[3] <= 0.01 ? backingEditorContrast(el, initialRect) : null;
     const fg = rawFg[3] < 0.99 ? compositeOver(rawFg, bg) : rawFg;
     const fontSize = parseFloat(style.fontSize) || 14;
     const weight = parseInt(style.fontWeight, 10) || 400;
-    const isLargeText = fontSize >= 24 || (fontSize >= 18.66 && weight >= 700);
-    const hundredths = Math.floor(ratio(fg, bg) * 100);
+    const isLargeText = overlay ? overlay.isLargeText : fontSize >= 24 || (fontSize >= 18.66 && weight >= 700);
+    const hundredths = overlay ? overlay.hundredths : Math.floor(ratio(fg, bg) * 100);
     const id = el.getAttribute("data-onto-action") || el.getAttribute("data-action") || el.id || (el.tagName.toLowerCase() + "[" + idx + "]");
     measured.push({
       el,
@@ -169,8 +231,8 @@ const buildCollectSnapshotScript = (scrollIntoView: boolean): string => `(() => 
       contrastRatio: hundredths / 100,
       contrastRatioHundredths: hundredths,
       isLargeText,
-      foregroundCss: style.color,
-      backgroundCss: style.backgroundColor,
+      foregroundCss: overlay ? overlay.foregroundCss : fgCss,
+      backgroundCss: overlay ? overlay.backgroundCss : style.backgroundColor,
     });
   });
   // Pass 2: run occlusion hit-tests, scrolling only controls whose center lies outside the viewport.

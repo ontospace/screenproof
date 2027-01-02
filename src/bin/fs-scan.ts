@@ -1,6 +1,6 @@
 // Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs"
-import { dirname, join, relative, resolve } from "node:path"
+import { dirname, join, parse as parsePath, relative, resolve, sep } from "node:path"
 import { collectAncestorMatchers, parseGitignoreFile, parseLocalMatchers, isIgnored, type IgnoreMatcher } from "./scan-ignore"
 import { emptyExclusions, indexedPaths, type ScanExclusions } from "./scan-coverage"
 import {
@@ -161,6 +161,76 @@ export const scanProjectFiles = (
   visit(abs, "", rootMatchers, true)
   files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   return { rootDir: abs, files, capHit, exclusions }
+}
+
+const commonAncestorDir = (dirs: readonly string[]): string => {
+  const first = dirs[0]
+  if (first === undefined) return process.cwd()
+  const root = parsePath(first).root
+  let prefix = first.split(sep).filter(Boolean)
+  for (let i = 1; i < dirs.length; i += 1) {
+    const dir = dirs[i]!
+    if (parsePath(dir).root !== root) return root
+    const parts = dir.split(sep).filter(Boolean)
+    let j = 0
+    while (j < prefix.length && j < parts.length && prefix[j] === parts[j]) j += 1
+    prefix = prefix.slice(0, j)
+  }
+  return prefix.length === 0 ? root : `${root}${prefix.join(sep)}`
+}
+
+/** Return the common base directory for one or more CLI target paths (using parent directory for files). */
+export const resolveCommonTargetDir = (targets: readonly string[]): string => {
+  const dirs = targets.map((t) => {
+    const abs = resolve(t)
+    const st = existsSync(abs) ? statSync(abs, { throwIfNoEntry: false }) : undefined
+    return st?.isFile() ? dirname(abs) : abs
+  })
+  return commonAncestorDir(dirs)
+}
+
+/** Scan one or more file/directory target paths into a single deduplicated `ScanResult` rooted at their common ancestor. */
+export const scanProjectTargets = (targets: readonly string[], options: Parameters<typeof scanProjectFiles>[1] = {}): ScanResult => {
+  if (targets.length === 0) return scanProjectFiles(".", options)
+  if (targets.length === 1) return scanProjectFiles(targets[0]!, options)
+  const resolved = targets.map((t) => {
+    const abs = resolve(t)
+    if (!existsSync(abs)) throw new Error(`Path does not exist: ${t}`)
+    const st = statSync(abs)
+    return { abs, dir: st.isFile() ? dirname(abs) : abs }
+  })
+  const rootDir = commonAncestorDir(resolved.map((r) => r.dir))
+  const seen = new Set<string>()
+  const exclusions = emptyExclusions()
+  const deadline = options.maxDurationMs !== undefined ? Date.now() + options.maxDurationMs : undefined
+  let capHit: ScanResult["capHit"]
+  const toRootRel = (subRoot: string, rel: string): string => relative(rootDir, resolve(subRoot, rel)).replaceAll("\\", "/")
+
+  for (const item of resolved) {
+    if (capHit !== undefined) break
+    const remainingMax = options.maxFiles !== undefined ? options.maxFiles - seen.size : undefined
+    if (remainingMax !== undefined && remainingMax <= 0) {
+      capHit = "max-files"
+      break
+    }
+    const remainingMs = deadline !== undefined ? Math.max(0, deadline - Date.now()) : undefined
+    const sub = scanProjectFiles(item.abs, {
+      ...options,
+      ...(remainingMax !== undefined ? { maxFiles: remainingMax } : {}),
+      ...(remainingMs !== undefined ? { maxDurationMs: remainingMs } : {}),
+      ...(options.ignore ? { ignore: (rel) => options.ignore!(toRootRel(item.dir, rel)) } : {}),
+    })
+    for (const rel of sub.files) seen.add(toRootRel(sub.rootDir, rel))
+    for (const d of sub.exclusions.directories) exclusions.directories.push({ path: toRootRel(sub.rootDir, d.path), reason: d.reason })
+    exclusions.files.gitignore += sub.exclusions.files.gitignore
+    exclusions.files.test += sub.exclusions.files.test
+    exclusions.files.generated += sub.exclusions.files.generated
+    exclusions.files.config += sub.exclusions.files.config
+    for (const [path, msg] of sub.exclusions.readFailures) exclusions.readFailures.set(toRootRel(sub.rootDir, path), msg)
+    if (sub.capHit !== undefined && capHit === undefined) capHit = sub.capHit
+  }
+  const files = [...seen].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  return { rootDir, files, capHit, exclusions }
 }
 
 export interface ProjectFeatures {

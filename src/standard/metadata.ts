@@ -87,6 +87,7 @@ const RULE_REMEDIATION: Readonly<Record<string, string>> = {
   "css/scheme-contrast": "Set the text color and the background color together in each color scheme.",
   "css/undefined-font": "Add an `@font-face` rule, correct the family name, or use `font-display: optional` to prevent a shift.",
   "performance/dom-cardinality": "Virtualize long lists (> 1,000 rows) to keep rendered DOM node counts bounded.",
+  "performance/render-identity": "Memoize context provider values and memoized component props with useMemo/useCallback or hoist static objects/functions to module scope.",
 }
 
 const inferNeeds = (pack: string, proofLevel: ProofLevel, declared: readonly string[]): readonly string[] => {

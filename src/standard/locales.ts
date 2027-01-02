@@ -16,6 +16,18 @@ const runLocales = async (opts: AnalysisInput): Promise<AnalysisReport> => {
   if (!localeFiles.length && !missing.some(detectLocaleFromPath) && !opts.project.capabilities?.i18n && !codeFiles.some((file) => PACKAGE_CUE.test(file.code))) {
     return emptyAnalysis()
   }
+  if (!localeFiles.length && !missing.some(detectLocaleFromPath) && !opts.project.capabilities?.i18n && opts.project.files.length === 1 && codeFiles.length === 1) {
+    return {
+      ...emptyAnalysis(),
+      trustBoundary: [
+        {
+          surface: "i18n:single-file",
+          reason: `Single-file scan of "${codeFiles[0]!.path}" does not include sibling locale catalogs; skipped catalog completeness checks.`,
+          mitigation: "Run `screenproof check` on the project directory containing your locale JSON files.",
+        },
+      ],
+    }
+  }
   const options = opts.options?.get(I18N_RULE_ID)
   const preferred = typeof options?.sourceLocale === "string" ? options.sourceLocale : undefined
   const allowHtmlKeys = Array.isArray(options?.allowHtmlKeys) ? options.allowHtmlKeys.filter((key): key is string => typeof key === "string") : []

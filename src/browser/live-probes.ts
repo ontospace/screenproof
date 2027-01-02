@@ -96,7 +96,7 @@ export const auditFocusNotObscured = async (page: BrowserPageLike): Promise<Focu
         let rect = el.getBoundingClientRect();
         const offViewport = rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth;
         if (offViewport && typeof el.scrollIntoView === "function") {
-          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
           rect = el.getBoundingClientRect();
         }
         const cx = rect.left + rect.width / 2;
@@ -106,7 +106,7 @@ export const auditFocusNotObscured = async (page: BrowserPageLike): Promise<Focu
           obscured.push(el.getAttribute("data-action") || el.id || (el.tagName.toLowerCase() + "[" + idx + "]"));
         }
       });
-      if (typeof window.scrollTo === "function") window.scrollTo(savedX, savedY);
+      if (typeof window.scrollTo === "function") window.scrollTo({ left: savedX, top: savedY, behavior: "instant" });
       return { ok: obscured.length === 0, checkedCount: checked, obscuredSelectors: obscured };
     })()`
   )

@@ -142,20 +142,54 @@ export const runCrawlProbe = async (opts: CrawlProbeOptions): Promise<CrawlProbe
     await runBrowserProbe(
       "cls-paired-state",
       async () => {
+        const beforeScroll = await launched.page.evaluate<{ x: number; y: number }>(`({ x: window.scrollX, y: window.scrollY })`)
+        let afterScroll = beforeScroll
         const cls = await auditClsPairedState(
           launched.page,
           async () => {
-            await launched.page.evaluate<void>(`window.scrollBy(0, 120); window.scrollBy(0, -120);`)
+            afterScroll = await launched.page.evaluate<{ x: number; y: number }>(
+              `(() => { const sx = window.scrollX, sy = window.scrollY; window.scrollTo({ left: sx, top: sy + 120, behavior: "instant" }); window.scrollTo({ left: sx, top: sy, behavior: "instant" }); return { x: window.scrollX, y: window.scrollY }; })()`
+            )
           },
           ["main", "header", "nav"]
         )
-        if (!cls.ok) {
-          findings.push({
-            severity: "error",
-            code: "browser/cls-shift",
-            location: url,
-            message: `Paired state transition shifted layout (cls=${cls.cumulativeLayoutShift.toFixed(3)}).`,
+        if (!cls.observerSupported) {
+          trustBoundary.push({
+            surface: "browser/layout-shift",
+            reason: `Engine "${launched.engine}" does not support PerformanceObserver(layout-shift) (blood-browser gap #1086); only DOM box deltas were checked.`,
+            mitigation: "Run with --engine chromium for full LayoutShift CLS measurement.",
           })
+        }
+        const scrollRestored = Math.abs(afterScroll.x - beforeScroll.x) <= 0.5 && Math.abs(afterScroll.y - beforeScroll.y) <= 0.5
+        if (!cls.ok) {
+          if (cls.cumulativeLayoutShift > 0.001) {
+            findings.push({
+              severity: "error",
+              code: "browser/cls-shift",
+              location: url,
+              message: `Paired state transition shifted layout (cls=${cls.cumulativeLayoutShift.toFixed(3)}).`,
+            })
+          } else if (!scrollRestored) {
+            trustBoundary.push({
+              surface: "browser/cls-paired-state",
+              reason: `Scroll probe did not return to (${beforeScroll.x}, ${beforeScroll.y}) (landed at (${afterScroll.x}, ${afterScroll.y})); skipping box-delta comparison.`,
+              mitigation: "Run with --engine chromium or inspect smooth-scroll/overflow rules on the page.",
+            })
+          } else if (cls.shiftedIds.length > 0) {
+            const deltas = cls.pairs
+              .filter((p) => cls.shiftedIds.includes(p.id))
+              .map(
+                (p) =>
+                  `${p.id} (dx=${(p.after.x - p.before.x).toFixed(1)}, dy=${(p.after.y - p.before.y).toFixed(1)}, dw=${(p.after.width - p.before.width).toFixed(1)}, dh=${(p.after.height - p.before.height).toFixed(1)})`
+              )
+              .join(", ")
+            findings.push({
+              severity: "error",
+              code: "browser/cls-shift",
+              location: url,
+              message: `Paired state transition moved element boxes: ${deltas}.`,
+            })
+          }
         }
       },
       trustBoundary

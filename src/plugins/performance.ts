@@ -1,5 +1,5 @@
 import { visualOrderAnalysis, appliesToVisualOrder } from "./visual-order-analysis"
-import { makeRenderPlugin } from "./render-source"
+import { makeRenderCostPlugin } from "./render-source"
 import { verifyRenderCostSource } from "../verify/render-cost/portable"
 // Built-in performancePlugin pack (category policy, preset performance) covering P17, P30b, and P32.
 import { type ClsBoxPair } from "../check/layout/index"
@@ -63,11 +63,11 @@ const streamingMonotonicityRule = defineRule({
   },
 })
 
-const domCardinalityRule = makeRenderPlugin("performance/dom-cardinality", verifyRenderCostSource, true).rules[0]!
+const renderCostRules = makeRenderCostPlugin(verifyRenderCostSource, true).rules
 
 /** Opt-in performance policy plugin pack (`presets.performance`). */
 export const performancePlugin = definePlugin({
   name: "@ontoapp/screenproof/performance",
   version: "1.0.0",
-  rules: [clsZeroRule, streamingMonotonicityRule, domCardinalityRule],
+  rules: [clsZeroRule, streamingMonotonicityRule, ...renderCostRules],
 })

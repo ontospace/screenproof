@@ -35,7 +35,7 @@ import { createDeadlineSignal, hasEnabledDeepPrefix } from "./commands-doctor"
 import { isStrict } from "./commands-extra"
 import { browser, fuzz } from "../standard/runtime"
 import { scanCoverage, scanFailures } from "./scan-coverage"
-import { buildProjectSnapshot, detectProjectFeatures, scanProjectFiles } from "./fs-scan"
+import { buildProjectSnapshot, detectProjectFeatures, resolveCommonTargetDir, scanProjectTargets } from "./fs-scan"
 import { getStandardPlugins, portableModels } from "../standard/index"
 import { findMachineCandidates, proveCandidateMachines, resolveCache, runProveCommand } from "./prove-cmd"
 import { runWatchLoop } from "./watch-cmd"
@@ -53,7 +53,7 @@ interface PhaseRunInput {
   readonly target: string
   readonly absTarget: string
   readonly isSingleFile: boolean
-  readonly scan: ReturnType<typeof scanProjectFiles>
+  readonly scan: ReturnType<typeof scanProjectTargets>
   readonly snapshot: ReturnType<typeof buildProjectSnapshot>
   readonly effectiveConfig: ReturnType<typeof resolveEffectiveConfig>
   readonly ruleSeverityMap: Map<string, "off" | "warn" | "error">
@@ -227,10 +227,12 @@ const runStandaloneProveTask = async (input: PhaseRunInput) => {
 
 const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcCache?: VcCache): Promise<number> => {
   const startMs = performance.now()
-  const target = cli.positionals[0] ?? "."
-  const absTarget = resolve(target)
-  const isSingleFile = existsSync(absTarget) && statSync(absTarget).isFile()
-  const inputs = await loadCheckInputs(cli, resolveTargetDir(absTarget, isSingleFile))
+  const targets = cli.positionals.length > 0 ? cli.positionals : ["."]
+  const target = targets.length === 1 ? targets[0]! : targets.join(", ")
+  const absTarget = resolve(targets[0]!)
+  const isSingleFile = targets.length === 1 && existsSync(absTarget) && statSync(absTarget).isFile()
+  const configDir = targets.length === 1 ? resolveTargetDir(absTarget, isSingleFile) : resolveCommonTargetDir(targets)
+  const inputs = await loadCheckInputs(cli, configDir)
   if (!inputs.ok) {
     process.stderr.write(inputs.error)
     return EXIT_USAGE
@@ -242,10 +244,10 @@ const runCheckPass = async (cli: ParsedCli, callerSignal: AbortSignal, sharedVcC
   if (deadline.signal.aborted) onDeadlineAbort()
   else deadline.signal.addEventListener("abort", onDeadlineAbort, { once: true })
   try {
-    const discovered = await activateDiscoveredPlugins(resolveTargetDir(absTarget, isSingleFile), resolveEffectiveConfig(loaded.config, cli.profile))
+    const discovered = await activateDiscoveredPlugins(configDir, resolveEffectiveConfig(loaded.config, cli.profile))
     try {
       const ignorePatterns = loaded.config.ignore ?? []
-      const scan = scanProjectFiles(absTarget, {
+      const scan = scanProjectTargets(targets, {
         ignore: (rel) => ignorePatterns.some((pat) => matchGlob(pat, rel)),
         ...(cli.maxFiles !== undefined ? { maxFiles: cli.maxFiles } : {}),
         ...(cli.maxDuration !== undefined ? { maxDurationMs: cli.maxDuration } : {}),
@@ -480,8 +482,8 @@ const runCheckOnce = async (cli: ParsedCli, signal: AbortSignal, cache?: VcCache
 /** Run unified `screenproof check [PATH]` across all enabled steps, optional `--crawl <url>`, and `--watch`. */
 export const runCheckCommand = async (cli: ParsedCli, callerSignal: AbortSignal): Promise<number> => {
   if (!cli.watch) return runCheckOnce(cli, callerSignal)
-  const absTarget = resolve(cli.positionals[0] ?? ".")
-  const rootDir = resolveTargetDir(absTarget, existsSync(absTarget) && statSync(absTarget).isFile())
+  const targets = cli.positionals.length > 0 ? cli.positionals : ["."]
+  const rootDir = resolveCommonTargetDir(targets)
   const vcCache = resolveCache(cli, rootDir)
   return runWatchLoop({ rootDir, signal: callerSignal, onRun: async () => runCheckOnce(cli, callerSignal, vcCache) })
 }
