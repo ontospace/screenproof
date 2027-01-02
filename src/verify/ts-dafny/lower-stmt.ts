@@ -82,6 +82,7 @@ export const lowerTsModule = async (
   }
 
   const functions: IrFunction[] = []
+  const inputRefinements = new Map<string, number>()
   const sourceFunctions = new Map<string, IrFunction>()
   const flatMaps = new WeakMap<IrExpr, FlatMapProjection>()
   const referenceContexts = new Map<string, ExprLowerCtx>()
@@ -116,7 +117,7 @@ export const lowerTsModule = async (
       trustNotes.push({ name, dafnyName, reason: "Skipped via //@ skip directive.", line, filePath: sf.fileName, kind: "skip" })
       continue
     }
-    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? detectMixedIo(ts, fn.body, throwingFns) : undefined
+    const ioReason = hasAsyncModifier(ts, fn) ? "async function" : fn.body !== undefined ? await detectMixedIo(ts, fn.body, throwingFns, intrinsics.resolve) : undefined
     if (externDir !== undefined) {
       markBodyDirectivesRead()
       trustNotes.push({ name, dafnyName, reason: externDir.reason ?? "marked //@ extern", line, filePath: sf.fileName, kind: "extern" })
@@ -279,6 +280,7 @@ export const lowerTsModule = async (
     }
     const bodyExprCtx: ExprLowerCtx = paramNameMap.size > 0 ? { ...exprCtx, localNameMap: paramNameMap } : exprCtx
     const literalReqs = await collectLiteralUnionRequires(params, env, tempGen)
+    inputRefinements.set(dafnyName, literalReqs.length)
     const substExpr = async (e: IrExpr): Promise<IrExpr> => await rewriteContractExpr(substExprDeep(e, destructuredMap), exprCtx)
     const reqDirs = guards.remaining((key) => inputTypes.get(key))
     const missingType = missingTypeReason(
@@ -418,7 +420,7 @@ export const lowerTsModule = async (
   }
   const indexedFunctions = functions.map(withIndexCertification)
   const indexedHelpers = helperFunctions.map(withIndexCertification)
-  const referenceFunctions = await lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes)
+  const referenceFunctions = await lowerReferenceCalls(indexedFunctions, referenceContexts, trustNotes, inputRefinements, indexedHelpers)
   const recursiveNotes = recursiveTypeBoundaries(referenceFunctions, env)
   trustNotes.push(...recursiveNotes.values())
   const loweredFunctions = referenceFunctions.map((fn) => {

@@ -79,10 +79,12 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     if (physical(t) === "rank") return optionalOperand(v, { base, physical })?.payload.expr ?? rank(v)
     return as(physical(t), v)
   }
-  const build = async (fn: IrFunction): Promise<Compiled> => {
+  const build = async (fn: IrFunction, expanded = false): Promise<Compiled> => {
+    // Expanded calls keep their generic obligations alongside concrete bodies.
+    if (fn.typeParams.length && !expanded) return cannotEncode()
     const done = built.get(fn.dafnyName)
     if (done) return done
-    if (busy.has(fn.dafnyName) || fn.isExtern || fn.typeParams.length) return cannotEncode()
+    if (busy.has(fn.dafnyName) || fn.isExtern) return cannotEncode()
     busy.add(fn.dafnyName)
     try {
       const compiled = await translate(fn)
@@ -95,12 +97,11 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
   const translate = async (fn: IrFunction): Promise<Compiled> => {
     const mixed = fn.trustNotes.some((n) => n.kind === "mixed-numeric")
     let used = fp || mixed || guard.needs(fn)
-    // A helper inlined for alias tracking still has its own checked body.
-    // Lower that obligation with the same numeric and collection domains.
+    // Check every inlined helper in the same numeric and collection domains.
     for (const name of fn.expandedCalls ?? []) {
       const helper = available.get(name)
       if (!helper) return cannotEncode()
-      used = (await build(helper)).used || used
+      used = (await build(helper, true)).used || used
     }
     let result: Binding | undefined = fn.integerResult
       ? { type: fn.returnType, form: "integer" }
@@ -122,7 +123,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       else vars.delete(name)
       return term
     }
-    const context: NumericContext = { fp, decls, base, physical, index, select, value: async (e, hint) => await value(e, hint) }
+    const context: NumericContext = { fp, decls, base, physical, index, select, recordReads: new Set(), value: async (e, hint) => await value(e, hint) }
     const value = async (e: IrExpr, expected?: IrType): Promise<Term> => {
       switch (e.kind) {
         case "int":
@@ -216,7 +217,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
           const l = await operand(e.left)
           const collection = await collectionOperation(e, l, context)
           if (collection) return collection
-          const r = await operand(e.right)
+          const r = (e.op === "==" || e.op === "!=") && l.type?.kind === "tuple" ? await value(e.right, l.type) : await operand(e.right)
           const optionalComparison = compareOptionalNumbers(e.op, l, r, context, compare, literal)
           if (optionalComparison) {
             used = true
@@ -254,7 +255,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
             }
             // Mathematical IDs never flow into user arithmetic. For actual
             // Number operands even a pair of safe integers can lose precision.
-            if ((l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
+            if (e.referenceId || (l.type?.kind === "prim" && l.type.mathematical) || (r.type?.kind === "prim" && r.type.mathematical)) return num(expr)
             return num({ kind: "call", name: "SpIntegralNumber", args: [expr] })
           }
           if (l.form !== "other" || r.form !== "other") return cannotEncode()
@@ -436,6 +437,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
         }
       })
     const requires = await mapAsync(fn.requires, expression)
+    context.recordReads.clear()
     const body = await statements(fn.body)
     const bodyValue = fn.bodyExpr ? await value(fn.bodyExpr, fn.returnType) : undefined
     const terms = [...returns.values(), ...(bodyValue ? [bodyValue] : [])]
@@ -463,7 +465,7 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
       params: fn.params.map((p, i) => ({ ...p, type: typed(p.type, paramForms[i]!) })),
       returnType: typed(fn.returnType, form),
       ...(fp && fn.postStateOutputs ? { postStateOutputs: fn.postStateOutputs.map((p) => ({ ...p, type: nativeFloatType(p.type) })) } : {}),
-      requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context)), ...requires],
+      requires: [...fn.params.flatMap((p) => runtimeLengthBound(p.name, base(p.type), context, context.recordReads)), ...requires],
       body: inferCounterBounds(body.map(finalize), new Set([...vars.keys(), ...constants.keys(), ...available.keys()])),
       ensures: withSlotObligations(await mapAsync(fn.ensures, expression)),
       decreases: await mapAsync(fn.decreases, measure),

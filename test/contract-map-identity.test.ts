@@ -333,14 +333,37 @@ describe("reference paths through Map values", () => {
       `
       const result = await verify(source("-1"))
       proved(result, "last")
-      expect(result.dfySource).toContain("SeqAtOption")
-      expect(result.dfySource).not.toContain("Option<Option<Cell>>")
+      // The input carries a slot and a nullable payload. Get projects the
+      // slot away before .at returns the single payload option.
+      expect(result.dfySource).toContain("rows: seq<Option<Option<Cell>>>")
+      expect(result.dfySource).toContain("var choice: Option<Cell> := SeqAtOption(SpReadSlots(rows), -1);")
       violated(await verify(source("0")), "last", "rows = [")
       const rows = [undefined, null]
       expect(rows.at(-1)).toBeNull()
       expect(rows.at(0)).toBeUndefined()
     },
     35_000
+  )
+
+  it.skipIf(!native)(
+    "checks a hole and a present undefined through the same relative lookup",
+    async () => {
+      const source = String.raw`interface Cell { active: boolean }
+        //@ requires rows.length === 1 && rows.at(-1) === undefined
+        //@ ensures \result === Object.hasOwn(rows, 0)
+        function found(rows: (Cell | null | undefined)[]): boolean { return rows.indexOf(undefined) === 0 }`
+      proved(await verify(source), "found")
+      const present = await verify(source.replace("=== Object.hasOwn(rows, 0)", "=== false"))
+      const absent = await verify(source.replace("=== Object.hasOwn(rows, 0)", "=== true"))
+      violated(present, "found", "rows = [undefined]")
+      violated(absent, "found", "new Array(1)")
+      for (const failure of [present, absent]) expect(failure.counterexamples[0]).toMatchObject({ replayed: true, confirmedObligation: true })
+      const own = [undefined],
+        hole = new Array<undefined>(1)
+      expect([own.at(-1), hole.at(-1)]).toEqual([undefined, undefined])
+      expect([own.indexOf(undefined), hole.indexOf(undefined)]).toEqual([0, -1])
+    },
+    35000
   )
 
   it.skipIf(!native)(

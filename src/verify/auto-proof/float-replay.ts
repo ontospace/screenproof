@@ -140,7 +140,7 @@ export const replayBranchInputs = async (
     const sf = program.getSourceFile(file.path)
     if (sf) paths.set(sf, file.path)
   }
-  const link = await entryGraphs(program, [...paths.keys()])
+  const link = entryGraphs(program, [...paths.keys()])
   const options = beginQueries({ ...opts, enabledRuleIds: new Set(["ts/unreachable-or-assertion-fail"]), explainBranches: opts.explainBranches ?? true })
   const traces: BranchTrace[] = []
   for (const [caseIndex, input] of cases.entries()) {
@@ -149,7 +149,7 @@ export const replayBranchInputs = async (
     if (!file) throw new TypeError("Unknown branch entry file: " + input.file)
     const fn = await resolveEntry(program, file, input.exportName)
     const exits: Flow[] = []
-    const model = await lowerReplay(program, link(file), options, { exits, fn, prepare: (m, s) => materialize(m, s, input.args) })
+    const model = await lowerReplay(program, await link(file), options, { exits, fn, prepare: async (m, s) => materialize(m, s, input.args) })
     const calls = await recursiveCalls(model, paths)
     const completion = await classifyCompletion(model, exits)
     const evidence = await auditBranches(model, paths)

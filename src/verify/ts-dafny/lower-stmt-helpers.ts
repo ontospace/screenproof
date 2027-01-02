@@ -1,5 +1,7 @@
 // Helpers for TS-to-Dafny statement lowering (reserved names, mixed-IO detection, imperative feature scan).
-import type { TsModule, TsNode } from "./../ast-utils"
+import { forEachChildAsync } from "../../lang/ts/async"
+import type { TsExpression, TsModule, TsNode } from "./../ast-utils"
+import type { IntrinsicRef } from "./intrinsic-bindings"
 
 type FnNode = import("../../lang/ts").FunctionDeclaration | import("../../lang/ts").ArrowFunction | import("../../lang/ts").FunctionExpression
 
@@ -105,11 +107,27 @@ export const moduleNameFromPath = (filePath: string): string => {
   return `SP_${safe}`
 }
 
+type ResolveIntrinsic = (expression: TsExpression) => Promise<IntrinsicRef | undefined>
+/** Literal method and accessor bodies do not run during Object.keys.
+ * Their computed property names still run at construction time. */
+const enumeratedMember = async (ts: TsModule, n: TsNode, resolve: ResolveIntrinsic | undefined): Promise<TsNode | undefined> => {
+  if (!resolve || !(ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n) || ts.isMethodDeclaration(n))) return
+  if (!n.parent || !ts.isObjectLiteralExpression(n.parent)) return
+  let object: TsExpression = n.parent
+  while (object.parent && ts.isParenthesizedExpression(object.parent)) object = object.parent
+  const call = object.parent
+  if (!call || !ts.isCallExpression(call) || call.arguments.length !== 1 || call.arguments[0] !== object) return
+  const target = await resolve(call.expression)
+  return target?.owner === "Object" && target.member === "keys" ? n.name : undefined
+}
+
 /** Detect await, I/O calls, throws, or calls to known-throwing helpers that mark a function as outside the pure subset. */
-export const detectMixedIo = (ts: TsModule, node: TsNode, throwingFns?: ReadonlySet<string>): string | undefined => {
+export const detectMixedIo = async (ts: TsModule, node: TsNode, throwingFns?: ReadonlySet<string>, resolve?: ResolveIntrinsic): Promise<string | undefined> => {
   let hit: string | undefined
-  const visit = (n: TsNode): void => {
+  const visit = async (n: TsNode): Promise<void> => {
     if (hit !== undefined) return
+    const member = await enumeratedMember(ts, n, resolve)
+    if (member) return await visit(member)
     if (ts.isAwaitExpression(n)) {
       hit = "await expression"
       return
@@ -129,26 +147,32 @@ export const detectMixedIo = (ts: TsModule, node: TsNode, throwingFns?: Readonly
       hit = "throw statement"
       return
     }
-    ts.forEachChild(n, visit)
+    await forEachChildAsync(n, visit)
   }
-  visit(node)
+  await visit(node)
   return hit
 }
 
 /** Collect names of functions in a module that may throw (directly or transitively via calls). */
-export const collectThrowingFunctions = (ts: TsModule, entries: readonly { readonly name: string; readonly body: TsNode | undefined }[]): ReadonlySet<string> => {
+export const collectThrowingFunctions = async (
+  ts: TsModule,
+  entries: readonly { readonly name: string; readonly body: TsNode | undefined }[],
+  resolve?: ResolveIntrinsic
+): Promise<ReadonlySet<string>> => {
   const throwing = new Set<string>()
   const callsByFn = new Map<string, Set<string>>()
   for (const e of entries) {
     if (e.body === undefined) continue
     let directThrow = false
     const calls = new Set<string>()
-    const visit = (n: TsNode): void => {
+    const visit = async (n: TsNode): Promise<void> => {
+      const member = await enumeratedMember(ts, n, resolve)
+      if (member) return await visit(member)
       if (ts.isThrowStatement(n)) directThrow = true
       if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) calls.add(n.expression.text)
-      ts.forEachChild(n, visit)
+      await forEachChildAsync(n, visit)
     }
-    visit(e.body)
+    await visit(e.body)
     if (directThrow) throwing.add(e.name)
     callsByFn.set(e.name, calls)
   }

@@ -1,5 +1,5 @@
-import { loadTypeScript } from "../../verify/ast-utils"
-import { extractRoutes, qualifiedRoute, type ExtractedRouteMeta } from "../../extract/routes"
+import { extractRoutes, type ExtractedRouteMeta } from "../../extract/routes"
+import { routeProject } from "../../extract/routes-root"
 import type { ReceiptClaim, ReceiptFinding, TrustBoundaryItem } from "../../receipt"
 import { createVcCache } from "../../verify/cache"
 import { getOrCreateDataflowProgram } from "../../verify/ts-dataflow"
@@ -8,9 +8,11 @@ import { expoRules } from "../rule-definitions"
 import type { FrameworkPlugin, FrameworkVerifyContext, FrameworkVerifyOutput } from "../types"
 import { verifyExpoNavigationWithBayleaf, verifyExpoOfflineSyncWithBayleaf } from "./compose"
 import type { ExpoKnownRoute } from "./navigation-compose"
+import type { ParsedSegment } from "../../check/routing/segments"
 import { extractSourceNavigation } from "./navigation-extract"
 import { extractOfflineModel } from "./offline-extract"
 import { missingProof, navigationRule, offlineRule, recordProof, type ExpoKernelComposeResult } from "./proof"
+import { loadTypeScript } from "../../verify/ast-utils"
 import { at } from "./source-values"
 
 const hasExpoCue = async (ctx: FrameworkVerifyContext): Promise<boolean> =>
@@ -24,17 +26,36 @@ const unavailable = (subject: string, ruleId: string, reason: string): ExpoKerne
   return missingProof({ kernelId, property, ruleId, subject }, nav ? "ExpoNavigationLifecycle" : "ExpoOfflineSync", reason)
 }
 
+const expoSegment = (part: string, disk: string | undefined): ParsedSegment => {
+  if (part === "*" || part === "*+") return { kind: "wildcard", required: part === "*+" || disk?.startsWith("[...") === true }
+  if (part.startsWith("(") && part.endsWith(")")) return { kind: "group", value: part }
+  if (part.startsWith(":")) return { kind: "param", name: part.slice(1).replace(/\?$/, ""), optional: part.endsWith("?") }
+  return { kind: "static", value: part, optional: false, sensitive: true }
+}
+
 const catalogueFor = (path: string, routes: readonly ExtractedRouteMeta[]): ExpoKnownRoute[] | undefined => {
   const groups = new Map<string, ExpoKnownRoute[]>()
   for (const route of routes) {
     if (route.source !== "expo-router" || route.expo?.api === true) continue
     const root = route.expo?.root ?? ""
     const catalogue = groups.get(root) ?? []
-    catalogue.push(route.expo === undefined ? route : { pattern: `/${route.expo.qualified.join("/")}`, segments: qualifiedRoute(route.expo) })
+    if (route.expo === undefined) {
+      catalogue.push(route.pattern)
+    } else {
+      const segments = route.expo.qualified.map((part, index) => expoSegment(part, route.expo?.segments[index]))
+      const pattern = `/${route.expo.qualified.map((part, index) => (part === "*" && route.expo?.segments[index]?.startsWith("[...") ? "*+" : part)).join("/")}`
+      catalogue.push({ pattern, segments })
+    }
     groups.set(root, catalogue)
   }
-  if (groups.size <= 1) return [...(groups.values().next().value ?? [])]
-  const enclosing = [...groups.keys()].filter((root) => (root.endsWith("/app") ? path.startsWith(root.slice(0, -3)) : root === "app")).sort((a, b) => b.length - a.length)
+  if (groups.size === 0) return []
+  const file = path.replaceAll("\\", "/").replace(/^\.\//, "")
+  const enclosing = [...groups.keys()]
+    .filter((root) => {
+      const project = routeProject(root)
+      return project === "." || file.startsWith(project + "/")
+    })
+    .sort((a, b) => routeProject(b).length - routeProject(a).length)
   return enclosing[0] === undefined ? undefined : groups.get(enclosing[0])
 }
 

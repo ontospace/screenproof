@@ -1,4 +1,4 @@
-import { runTreePass } from "./pass"
+import { checksRule, runTreePass } from "./pass"
 import type { runKernelObligations } from "./bayleaf-lower"
 import { checkConcurrentUse } from "./concurrent-promises"
 import type { ReactTreeCheckResult, ReactTreeDeepOptions, ReactTreeSourceFile } from "./index"
@@ -22,10 +22,11 @@ export const verifyConcurrent = async (files: readonly ReactTreeSourceFile[], op
 
       for (const path of source.paths) {
         for (const fiber of path.fibers) {
-          await checkConcurrentUse(fiber, evidence, opts)
-          await checkOptimistic(fiber, evidence, opts)
+          if (["concurrent-use-promise-livelock", "concurrent-use-missing-suspense", "concurrent-use-missing-error-boundary"].some((id) => checksRule(opts, id)))
+            await checkConcurrentUse(fiber, evidence, opts)
+          if (checksRule(opts, "concurrent-optimistic-rollback-clobber")) await checkOptimistic(fiber, evidence, opts)
         }
-        await checkTearing(path, evidence, opts, queries)
+        if (checksRule(opts, "concurrent-store-tearing")) await checkTearing(path, evidence, opts, queries)
       }
     }
   )

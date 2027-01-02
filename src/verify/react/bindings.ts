@@ -1,4 +1,5 @@
 import { mapAsync } from "../../lang/ts/async"
+import { sampleRef } from "./ref-presence"
 import type * as TypeScript from "../../lang/ts"
 import { unwrapExpr, type TsNode, type TsSourceFile } from "../ast-utils"
 import { SYNTHETIC_LIB_PATH } from "../ts-dataflow/lib-source"
@@ -281,7 +282,8 @@ export const readMember = async (rt: Runtime, s: RunState, src: Value, key: stri
   if (adapted !== undefined) return adapted
   if (v.kind === "heap") {
     if (v.type === "ref" && key === "current") s.refReads.add(v.id)
-    const own = s.heap.get(heapKey(v.id, key))
+    const stored = s.heap.get(heapKey(v.id, key))
+    const own = v.type === "ref" && key === "current" ? sampleRef(s, stored ?? UNDEFINED) : stored
     s.events?.push({ kind: "read", address: heapKey(v.id, key), value: own ?? UNDEFINED, node, phase: s.phase })
     if (own !== undefined) return own
     if (v.intrinsic === "SyntheticEvent" || v.intrinsic === "HostElement") return await typedInput(rt, node, v.id + "." + key, key, "input")

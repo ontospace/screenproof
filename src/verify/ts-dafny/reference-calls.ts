@@ -16,7 +16,7 @@ import {
   type Evaluation,
 } from "./reference-call-expressions"
 import { functionExpressions, mapOperands, renameCallBody, renameCallExpr, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
-import { callTypeBindings, instantiateReferenceFunction } from "./reference-call-types"
+import { callTypeBindings, instantiateReferenceFunction, opaqueKeyProjection } from "./reference-call-types"
 import { choose, variable } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrStmt, IrType, TrustBoundaryNote } from "./types"
 
@@ -147,7 +147,7 @@ const expandCompleteFrame = async (
       ctx.typeDecls,
       call.typeArguments
     )
-    if (!bindings || [...bindings.values()].some((t) => t.kind === "unknown" || (t.kind === "named" && root.typeParams.includes(t.name)))) {
+    if (!bindings || [...bindings.values()].some((t) => t.kind === "unknown" || (t.kind === "named" && root.typeParams.includes(t.name) && !opaqueKeyProjection(callee)))) {
       fail(`The call to "${callee.name}" does not establish a concrete reference type for every type argument.`)
       return undefined
     }

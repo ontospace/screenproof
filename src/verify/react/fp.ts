@@ -206,12 +206,12 @@ const decideScalars = async (
   }
   const subject = rt.component.node.getSourceFile()
   const sourceDigest = computeDigest(subject.text)
-  const query = (script: string) =>
+  const query = (script: string, logic = encoding.logic) =>
     run(
       `; React TS source digest ${sourceDigest}; component ${rt.component.node.pos}:${rt.component.node.end}
 ${script}`,
       {
-        logic: "QF_FP",
+        logic,
         ruleId: rule,
         ...(rt.options.z3Path !== undefined ? { z3Path: rt.options.z3Path } : {}),
         timeoutMs: rt.options.timeoutMs ?? 2500,
@@ -224,7 +224,8 @@ ${script}`,
     // a contradictory assertion. Do not count a reachability check as a
     // solver proof of that postcondition.
     if (constOf(feasibility) === true) return { status: "unsat" }
-    const path = await query(encodeTerms([], feasibility).script())
+    const feasible = encodeTerms([], feasibility)
+    const path = await query(feasible.script(), feasible.logic)
     if (path.status === "sat") return { status: "unsat" }
     if (path.status === "unsat") return { status: "unsat", infeasible: true }
     return { status: "inconclusive", reason: path.reason ?? "Path feasibility was undecided." }
@@ -239,7 +240,7 @@ ${script}`,
   if ((result.status === "unknown" || result.status === "unsat") && known.length > 0 && constOf(feasibility) === undefined) {
     const path = encodeTerms([], feasibility)
     if (path.symbols.size > 0) {
-      const feasible = await query(path.script())
+      const feasible = await query(path.script(), path.logic)
       if (feasible.status !== "sat" && feasible.status !== "unsat") return { status: "inconclusive", reason: feasible.reason ?? "Path feasibility was undecided." }
       if (feasible.status === "unsat") return { status: "unsat", infeasible: true, ...(feasible.receipt ? { receipt: feasible.receipt } : {}) }
     }

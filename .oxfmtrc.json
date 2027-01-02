@@ -7,5 +7,25 @@
   "singleQuote": false,
   "trailingComma": "es5",
   "sortPackageJson": false,
-  "ignorePatterns": ["*.lock", "*.lockb", "**/dist/**", "**/coverage/**", "**/*.tsbuildinfo", ".cache", ".lemmascript", ".screenproof-cache"]
+  "ignorePatterns": [
+    "*.lock",
+    "*.lockb",
+    "**/dist/**",
+    "**/dist-types/**",
+    "**/build/**",
+    "**/coverage/**",
+    "**/.next/**",
+    "**/.vercel/**",
+    "**/.wrangler/**",
+    "**/next-env.d.ts",
+    "**/*.tsbuildinfo",
+    ".claude/plans",
+    ".claude/worktrees",
+    ".worktrees",
+    ".cache",
+    ".screenproof-reports",
+    ".agents/.skills-cache",
+    ".lemmascript",
+    ".screenproof-cache"
+  ]
 }

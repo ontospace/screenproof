@@ -205,7 +205,14 @@ export const propagateHeapWrite = (peer: Snapshot, write: HeapWrite, fresh: () =
       }))
       return {
         ...(child.value ? { value: map(child.value, form.value) } : {}),
-        ...(child.metadata ? { metadata: metadataOf(shape, tagOf(shape, metadata), [map(child.metadata, edge.shape.metadata)]) } : {}),
+        ...(child.metadata
+          ? {
+              metadata: metadataOf(shape, tagOf(shape, metadata), [
+                map(child.metadata, edge.shape.metadata),
+                ...(shape.orderSlot ? [slotOf(shape, metadata, shape.orderSlot)] : []),
+              ]),
+            }
+          : {}),
         ...(disjoint?.length ? { disjoint } : {}),
       }
     }

@@ -8,6 +8,7 @@ import { readDiscriminant } from "./lower-discriminant"
 import type { IrBinOp, IrExpr, IrType, IrTypeDecl } from "./types"
 
 export interface NumericContext {
+  readonly recordReads: Set<string>
   readonly decls: ReadonlyMap<string, IrTypeDecl>
   readonly fp: boolean
   readonly base: (t?: IrType) => IrType | undefined
@@ -108,6 +109,7 @@ export const aggregateValue = async (e: Composite, expected: IrType | undefined,
     case "index": {
       const target = await value(e.target)
       const t = base(target.type)
+      if (t?.kind === "map" && t.objectProperties) ctx.recordReads.add(typeKey(t))
       const elem =
         t?.kind === "seq"
           ? t.elem
@@ -131,6 +133,9 @@ type Call = Extract<IrExpr, { kind: "call" }>
 export const aggregateCall = (e: Call, args: readonly Term[], ctx: NumericContext): Term | undefined => {
   const [subject, key, from] = args
   const t = ctx.base(subject?.type)
+  if (e.returnType && ["SpKeySnapshot", "SpObjectKeys", "SpLiteralKeys", "SpFromEntries", "SpInsertKey", "SpDeleteKey"].includes(e.name)) {
+    return term({ ...e, args: args.map(aggregate) }, "other", e.returnType)
+  }
   if (
     subject &&
     e.returnType &&
@@ -227,18 +232,18 @@ export const optionalNumericEquality = (left: Term, right: Term, ctx: NumericCon
 /** The logical sequence sort also contains lengths unavailable to a JS
  * caller. Apply the same input domain to a bound variable and a parameter.
  * This keeps quantified calls to length-sensitive helpers well-formed. */
-export const runtimeLengthBound = (name: string, type: IrType | undefined, context: NumericContext): IrExpr[] => {
+export const runtimeLengthBound = (name: string, type: IrType | undefined, context: NumericContext, recordReads?: ReadonlySet<string>): IrExpr[] => {
   const int = (value: number): IrExpr => ({ kind: "int", value })
   const bound = (target: IrExpr, limit: number): IrExpr => bin("<=", { kind: "len", target }, int(limit))
   let serial = 0
-  const visit = (target: IrExpr, child: IrType, path: ReadonlySet<string>): IrExpr[] => {
+  const visit = (target: IrExpr, child: IrType, path: ReadonlySet<string>, arraysOnly = false): IrExpr[] => {
     if (child.kind === "named" && path.has(child.name)) return []
     const nested = child.kind === "named" ? new Set([...path, child.name]) : path
     const t = context.base(child)
-    if (t?.kind === "prim" && t.name === "string") return [bound(target, Number.MAX_SAFE_INTEGER)]
+    if (t?.kind === "prim" && t.name === "string" && !arraysOnly) return [bound(target, Number.MAX_SAFE_INTEGER)]
     if (t?.kind === "option") {
       const guard: IrExpr = { kind: "isVariant", target, ctorName: "Some" }
-      return visit({ kind: "field", target, field: "value", unwrapOption: true }, t.inner, nested).map((fact) => bin("==>", guard, fact))
+      return visit({ kind: "field", target, field: "value", unwrapOption: true }, t.inner, nested, arraysOnly).map((fact) => bin("==>", guard, fact))
     }
     if (t?.kind === "seq") {
       // Every present nested array has the same ECMAScript length
@@ -246,7 +251,7 @@ export const runtimeLengthBound = (name: string, type: IrType | undefined, conte
       const key = `${name}_spIndex${++serial}`
       const index: IrExpr = { kind: "var", name: key }
       const guard = bin("&&", bin("<=", int(0), index), bin("<", index, { kind: "len", target }))
-      const facts = visit({ kind: "index", target, index }, t.elem, nested)
+      const facts = visit({ kind: "index", target, index }, t.elem, nested, arraysOnly)
       return [
         bound(target, 0xffffffff),
         ...facts.map((fact): IrExpr => ({
@@ -257,11 +262,34 @@ export const runtimeLengthBound = (name: string, type: IrType | undefined, conte
         })),
       ]
     }
-    if (t?.kind === "tuple") return t.elems.flatMap((elem, position) => visit({ kind: "tupleItem", target, position, type: elem }, elem, nested))
+    if (t?.kind === "map" && t.objectProperties && recordReads?.has(typeKey(t))) {
+      // Bind array lengths to the ECMAScript domain under own dictionary
+      // keys. Leave string lengths below the dictionary unconstrained to
+      // avoid quantifying over every entry of arrays of text.
+      const keyType = context.base(t.key)
+      if (keyType?.kind !== "prim" || keyType.name !== "string") return []
+      const key = `${name}_spKey${++serial}`
+      const index: IrExpr = { kind: "var", name: key }
+      const facts = visit({ kind: "index", target, index }, t.value, nested, true)
+      if (!facts.length) return []
+      return [
+        {
+          kind: "quant",
+          quantifier: "forall",
+          vars: [{ name: key, type: PRIM_STRING }],
+          body: bin(
+            "==>",
+            bin("in", index, target),
+            facts.reduce((a, b) => bin("&&", a, b))
+          ),
+        },
+      ]
+    }
+    if (t?.kind === "tuple") return t.elems.flatMap((elem, position) => visit({ kind: "tupleItem", target, position, type: elem }, elem, nested, arraysOnly))
     if (t?.kind === "named" && !path.has(t.name)) {
       const decl = instDecl(t, context.decls)
       const next = new Set([...nested, t.name])
-      if (decl?.kind === "record") return decl.fields.flatMap((field) => visit({ kind: "field", target, field: field.name }, field.type, next))
+      if (decl?.kind === "record") return decl.fields.flatMap((field) => visit({ kind: "field", target, field: field.name }, field.type, next, arraysOnly))
     }
     return []
   }

@@ -50,9 +50,10 @@ const checkArm = async (m: FloatModel, site: Site, paths: readonly Obligation[],
   return { ...base, status: "unreachable", level: digests.size ? "smt-proved" : "static-ir-proved", queryDigests: [...digests] }
 }
 
-export const auditBranches = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>): Promise<BranchEvidence[]> => {
+export const auditBranchSites = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>, open?: ReadonlySet<TsNode>) => {
+  const evidence = new Map<TsNode, BranchEvidence[]>()
   const requested = m.opts.explainBranches
-  if (!requested) return []
+  if (!requested && !open?.size) return evidence
   const sites = new Map<TsNode, { site: Site; paths: Obligation[] }>()
   for (const o of m.obligations) {
     if (!o.branchGuard) continue
@@ -61,18 +62,21 @@ export const auditBranches = async (m: FloatModel, files: ReadonlyMap<TsSourceFi
     if (!file) continue
     const pos = sf.getLineAndCharacterOfPosition(o.node.getStart(sf))
     const location = file + ":" + (pos.line + 1)
-    if (requested !== true && !requested.has(location)) continue
+    if (requested !== true && !requested?.has(location) && !open?.has(o.node)) continue
     const group = sites.get(o.node) ?? { site: { location, column: pos.character + 1, condition: o.node.getText(sf) }, paths: [] }
     group.paths.push(o)
     sites.set(o.node, group)
   }
-  const evidence: BranchEvidence[] = []
   for (const [node, { site, paths }] of sites) {
     if (m.opts.signal?.aborted) break
     let gap = m.incompleteSites.has(node) ? (paths.find((o) => o.why)?.why ?? "incomplete predecessor coverage") : undefined
     for (let n: TsNode | undefined = node; n; n = n.parent) if (m.ts.isClassLike(n)) gap ??= m.classGaps.get(n)
     paths.sort((a, b) => Number(b.state.concrete) - Number(a.state.concrete))
-    for (const arm of ["then", "else"] as const) evidence.push(await checkArm(m, site, paths, arm, gap))
+    const pair: BranchEvidence[] = []
+    for (const arm of ["then", "else"] as const) pair.push(await checkArm(m, site, paths, arm, gap))
+    evidence.set(node, pair)
   }
   return evidence
 }
+
+export const auditBranches = async (m: FloatModel, files: ReadonlyMap<TsSourceFile, string>): Promise<BranchEvidence[]> => [...(await auditBranchSites(m, files)).values()].flat()

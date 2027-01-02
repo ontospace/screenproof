@@ -130,6 +130,8 @@ export const readProperty = async (host: ExprHost, s: FlowState, receiver: Value
   if (special !== undefined) return special
   const record = receiver.kind === "ref" ? s.heap.get(receiver.id) : undefined
   if (receiver.kind === "ref" && record?.kind === "record") {
+    if (record.dateValue !== undefined && record.epoch === 0 && !record.written && !record.computed && name === "getTime")
+      return await one(s, value({ kind: "known-object", callable: true, dateTime: true }))
     const member = await declaredAccessor(host.model, s, receiver, name)
     if (member?.unknown) return await one(s, host.model.unknown("unresolved getter"))
     if (member) return member.get ? [...(await host.invoke(member.get, node, [], s, frame, receiver))] : await one(s, UNDEF)

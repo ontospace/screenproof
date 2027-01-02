@@ -36,7 +36,7 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     if (opts.onlyFiles === undefined || opts.onlyFiles.has(f.path)) paths.set(sf, f.path)
   }
   if (paths.size === 0) return none
-  const link = await entryGraphs(program, all)
+  const link = entryGraphs(program, all)
   const shared = beginQueries({ ...opts, cache: opts.cache ?? createVcCache({ maxMemoryEntries: 1024 }) })
   const findings: AutoProofResult["findings"][number][] = []
   const proved: AutoProofResult["proved"][number][] = []
@@ -51,7 +51,7 @@ export const runAutoProofs = async (files: readonly AutoProofFile[], opts: AutoP
     for (let i = next++; i < entries.length && !opts.signal?.aborted; i = next++) {
       const [sf, path] = entries[i]!
       const start = performance.now()
-      const lowered = await lowerProgram(program, link(sf), new Set([sf]), shared)
+      const lowered = await lowerProgram(program, await link(sf), new Set([sf]), shared)
       const mid = performance.now()
       const result = await reportFloatProgram(lowered, new Map([[sf, path]]))
       reports[i] = result

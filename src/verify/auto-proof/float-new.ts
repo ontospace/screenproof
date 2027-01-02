@@ -50,6 +50,14 @@ export const lowerNew = async (host: ExprHost, node: NewExpression, s: FlowState
         if (constOf(nullish(target)) === true || target.kind === "bool" || target.kind === "number" || target.kind === "string" || target.kind === "symbol")
           return [{ state: out.state, value: OBJECT, thrown: true }]
         if (ts.isIdentifier(callee) && (await liveBuiltin(m, callee, callee.text))) {
+          // The one-number constructor clips a time value without consulting
+          // the system clock, parser or local time zone. Other overloads
+          // remain on the opaque constructor path.
+          if (m.replayingInput && callee.text === "Date" && out.values.length === 1) {
+            const first = out.values[0]!
+            const epoch = first.kind === "number" && constOf(nullish(first)) === false ? constOf(first.scalar) : undefined
+            if (typeof epoch === "number") return await one(out.state, m.allocate(out.state, "record", node.getText(), { dateValue: new Date(epoch).getTime(), openFields: true }))
+          }
           if (callee.text === "Promise") return await newPromise(host, out.state, node, out.values[0] ?? UNDEF, frame)
           if (isAllocationName(callee.text)) {
             const allocated = allocateArray(m, out.state, node, callee.text, out.values, frame)

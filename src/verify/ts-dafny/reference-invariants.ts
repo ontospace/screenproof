@@ -26,6 +26,7 @@ import {
 import type { IrExpr, IrType } from "./types"
 
 type Binder = { readonly name: string; readonly type: IrType }
+type InputDomain = true | { readonly mapValueReads: ReadonlySet<string>; readonly orderReads: ReadonlySet<string> }
 
 type QuantifiedSite = {
   readonly snapshot: Snapshot
@@ -76,7 +77,7 @@ const inspect = (
   bindings: readonly Binder[],
   guards: readonly IrExpr[],
   fresh: () => string,
-  input: boolean,
+  input: false | InputDomain,
   conditions: IrExpr[],
   sites: QuantifiedSite[],
   allocationFloor?: IrExpr
@@ -94,6 +95,10 @@ const inspect = (
   }
 
   const present = shape.option ? [...guards, presentGuard] : guards
+  if (shape.orderSlot && (typeof input !== "object" || input.orderReads.has(shape.key))) {
+    const keys = slotOf(shape, metadata, shape.orderSlot)
+    conditions.push(forall(bindings, present, { kind: "call", name: "SpKeySnapshot", args: [unwrapped, keys], returnType: { kind: "prim", name: "bool" } }))
+  }
   if (allocationFloor) {
     const dynamic = binary("&&", binary("<", tag, nullId), binary("!=", binary("%", tag, integer(2)), integer(0)))
     conditions.push(forall(bindings, [...present, dynamic], binary(">=", tag, allocationFloor)))
@@ -145,6 +150,10 @@ const inspect = (
     const name = fresh()
     const key = variable(name)
     conditions.push(forall(bindings, present, binary("==", field(items, "Keys"), field(unwrapped, "Keys"))))
+    // Enumeration observes the key order and domain. If no value identity
+    // is read, quantify over arbitrary child shadows. This is a stronger
+    // obligation and leaves every source value refinement in place.
+    if (typeof input === "object" && shape.orderSlot && !input.mapValueReads.has(shape.key)) return
     inspect(
       { shape: form.edge.shape, value: index(unwrapped, key), metadata: index(items, key) },
       [...bindings, { name, type: form.key }],
@@ -162,13 +171,13 @@ export const referenceShapeInvariants = (
   snapshots: readonly Snapshot[],
   fresh: () => string,
   options: {
-    readonly input?: true
+    readonly input?: InputDomain
     readonly aliasRelations?: boolean
     readonly allocationFloor?: IrExpr | undefined
     readonly tagSites?: ReferenceTagSite[]
   } = {}
 ): IrExpr[] => {
-  const { input = false, aliasRelations = input, allocationFloor, tagSites } = options
+  const { input = false, aliasRelations = input === true, allocationFloor, tagSites } = options
   const out: IrExpr[] = []
   const left: QuantifiedSite[] = []
   for (const snapshot of snapshots) inspect(snapshot, [], snapshot.ready ? [variable(snapshot.ready)] : [], fresh, input, out, left, allocationFloor)

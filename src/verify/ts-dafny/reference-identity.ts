@@ -6,10 +6,11 @@ import { modelTypeRefinements } from "./lower-type-refinements"
 import { referenceDefinedness } from "./reference-definedness"
 import { bindScope, referenceExpressions, type Scope } from "./reference-expressions"
 import { propagateHeapWrite } from "./reference-heap"
+import { observesKeyOrder, updateMapMetadata } from "./reference-key-order"
 import { referenceShapeInvariants, type ReferenceTagSite } from "./reference-invariants"
 import { writesOnlyFreshRoots } from "./reference-origins"
 import { referenceTagProvenance } from "./reference-provenance"
-import { absentMetadata, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
+import { absentMetadata, allocationId, binary, choose, integer, intType, metadataOf, sameView, slotOf, tagOf, undefinedId, variable, type Snapshot } from "./reference-shapes"
 import type { IrExpr, IrFunction, IrParam, IrStmt, IrType } from "./types"
 
 const collectAssignments = (stmts: readonly IrStmt[]): Extract<IrStmt, { kind: "assign" }>[] =>
@@ -30,7 +31,10 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const assignmentSites = collectAssignments(fn.body)
   const tracksMutation = assignmentSites.some((s) => s.mutatesReference !== undefined)
   const rebindings = new Set(assignmentSites.filter((s) => s.mutatesReference === undefined && s.index === undefined).map((s) => s.target))
-  let usesIdentity = tracksMutation
+  // Enumerating a receiver needs its shadow, but does not itself compare
+  // references. Keep the full alias premises for actual identity tests.
+  const trackKeyOrder = observesKeyOrder(fn)
+  let usesIdentity = tracksMutation || trackKeyOrder
   let observesReferenceIdentity = false
   let resultObserved = false
   let unsupported: string | undefined
@@ -48,6 +52,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const resultIdentity = fresh()
   const allocationCounter = fresh()
   const dynamicTags = new Set<string>()
+  const existingAtAllocation = new WeakMap<IrExpr, Scope["refs"]>()
   type Evaluation = { readonly ids: WeakMap<IrExpr, IrExpr>; readonly statements?: IrStmt[] }
   let activeEvaluation: Evaluation = { ids: new WeakMap() }
   const evaluate = async <T>(produce: () => T | Promise<T>, statements?: IrStmt[]): Promise<T> => {
@@ -66,10 +71,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
       loopAllocations = true
       const name = fresh()
       dynamicTags.add(name)
-      out.push(
-        assign(allocationCounter, binary("-", variable(allocationCounter), integer(1))),
-        local(name, intType, binary("-", binary("*", integer(2), variable(allocationCounter)), integer(1)))
-      )
+      out.push(assign(allocationCounter, binary("-", variable(allocationCounter), integer(1))), local(name, intType, allocationId(allocationCounter)))
       id = variable(name)
     } else {
       nextStaticId += 1
@@ -84,6 +86,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   let entry: Scope = { refs: new Map(), types: new Map(fn.params.map((p) => [p.name, p.type])), entryOnly: true }
   const ex = referenceExpressions({
     ctx,
+    trackKeyOrder,
     returnType: fn.returnType,
     resultName: resultIdentity,
     entry: () => entry,
@@ -112,7 +115,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
     extraParams.push({ name, type: shape.metadata })
     entry = bindScope(entry, param.name, param.type, { shape, value: variable(param.name), metadata: variable(name), origin: "entry" })
   }
-  entryPristine = tracksMutation && writesOnlyFreshRoots(fn.body, entry, rebindings, ex)
+  entryPristine = !tracksMutation || writesOnlyFreshRoots(fn.body, entry, rebindings, ex)
 
   const bodyPrelude: IrStmt[] = []
   const postStateOutputs: IrParam[] = []
@@ -215,10 +218,8 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
         fail("The Map edit has no model for its changed key domain.")
         return
       }
-      if (edge) {
-        if (!next) fail("The Map edit cannot preserve the identities of stored values.")
-        else metadata = metadataOf(shape, tagOf(shape, metadata), [next])
-      }
+      if (edge && !next) fail("The Map edit cannot preserve the identities of stored values.")
+      else metadata = updateMapMetadata(shape, metadata, value, edge && next ? [next] : [], fail)
     } else if (form.kind === "record" && s.value.kind === "recordUpdate") {
       const updates = new Map(s.value.updates.map((u) => [u.name, u.value]))
       fields = s.value.updates.filter((update) => update.ownKey === undefined).map((update) => update.name)
@@ -251,6 +252,20 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
     const assignments: IrStmt[] = []
     for (const [name, ref] of scope.refs) {
       if (ref.frozen || (entryPristine && ref.origin === "entry")) continue
+      // Avoid havocing older flat arrays at loop heads by proving separation.
+      // Nested views, rebindings and later aliases keep the full update.
+      if (
+        loopDepth &&
+        form.kind === "array" &&
+        !form.edge &&
+        sameView(ref.shape, shape) &&
+        !rebindings.has(name) &&
+        existingAtAllocation.get(receiver.metadata)?.get(name) === ref
+      ) {
+        const disjoint = binary("!=", tagOf(ref.shape, ref.metadata), tagOf(shape, receiver.metadata))
+        out.push({ kind: "assert", expr: ref.ready ? binary("==>", variable(ref.ready), disjoint) : disjoint })
+        continue
+      }
       const delta = propagateHeapWrite(ref, { receiver, updated, ...(fields ? { fields } : {}) }, fresh, fail)
       const whenReady = (next: IrExpr, prior: IrExpr) => (ref.ready ? choose(variable(ref.ready), next, prior) : next)
       for (const check of delta.disjoint ?? []) {
@@ -322,10 +337,12 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
             const name = fresh()
             result.push(local(name, shape.metadata, metadata, s.mutable || (tracksMutation && !s.frozenReference)))
             const origin = rebindings.has(s.name) ? undefined : ex.origin(s.init, scope)
+            const shadow = variable(name)
+            if (origin === "fresh" && metadata.kind === "int" && metadata.value < -2) existingAtAllocation.set(shadow, scope.refs)
             scope = bindScope(scope, s.name, type, {
               shape,
               value: variable(s.name),
-              metadata: variable(name),
+              metadata: shadow,
               ...(origin ? { origin } : {}),
               ...(s.frozenReference ? { frozen: true as const } : {}),
             })
@@ -398,7 +415,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
             const body = await lowerList(s.body, scope)
             const step = s.step === undefined ? undefined : await lowerList(s.step, scope)
             loopDepth -= 1
-            const allocationFloor = loopAllocations ? binary("-", binary("*", integer(2), variable(allocationCounter)), integer(1)) : undefined
+            const allocationFloor = loopAllocations ? allocationId(allocationCounter) : undefined
             const written = new Set([...collectAssignments(body), ...collectAssignments(step ?? [])].map((write) => write.target))
             const writtenVar = (expr: IrExpr) => expr.kind === "var" && written.has(expr.name)
             // Dafny retains the state of locals outside the loop's write set.
@@ -460,15 +477,14 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const ensures = loweredEnsures.flatMap((expr) => [...referenceDefinedness(expr, (part) => ex.typeOf(part, outputScope), ex.resolve), expr])
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
+  const input = trackKeyOrder && !observesReferenceIdentity && entryPristine ? { mapValueReads: ex.mapValueReads, orderReads: ex.orderReads } : true
   return {
     fn: {
       ...original,
       isMethod: true,
       params: [...fn.params, ...extraParams],
-      // Tag and shape constraints still cover all concrete inputs. If source
-      // code never compares identities, checking the mutation over arbitrary
-      // well-shaped entry views can avoid quantified alias premises.
-      requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input: true, aliasRelations: observesReferenceIdentity }), ...requires],
+      // Unobserved aliases are arbitrary, retaining every concrete input.
+      requires: [...referenceShapeInvariants([...entry.refs.values()], fresh, { input, aliasRelations: observesReferenceIdentity }), ...requires],
       ensures,
       decreases,
       body: [...(loopAllocations ? [local(allocationCounter, intType, integer(-2), true)] : []), ...bodyPrelude, ...loweredBody, ...(voidResult ? postAssignments : [])],

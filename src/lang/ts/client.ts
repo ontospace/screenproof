@@ -23,6 +23,7 @@ export interface ImportEdge {
 
 export interface CompilerProgram {
   readonly checker: TypeChecker
+  readonly getCompilerOptions: () => CompilerOptions
   readonly getSourceFile: (path: string) => ast.SourceFile | undefined
   readonly getSourceFiles: () => readonly ast.SourceFile[]
   readonly getSyntacticDiagnostics: (file?: ast.SourceFile) => readonly Diagnostic[]
@@ -261,6 +262,7 @@ const programOn = async (server: Loaded, sources: readonly SourceInput[], option
     abandoned.register(checker, opened.snapshot)
     return {
       checker,
+      getCompilerOptions: () => options,
       getSourceFile: (path) => opened.files.get(path),
       getSourceFiles: () => [...opened.files.values()],
       getSyntacticDiagnostics: (file) => (file === undefined ? opened.errors : syntaxErrorsOf(file)),

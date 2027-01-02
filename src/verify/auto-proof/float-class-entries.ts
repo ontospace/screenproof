@@ -11,7 +11,7 @@ import {
   type ClassDefinition,
   type ClassField,
 } from "./float-classes"
-import { ClassHistory } from "./float-class-history"
+import { ClassHistory, replayableExit } from "./float-class-history"
 import type { ClassScope } from "./float-class-scope"
 import type { Callable } from "./float-functions"
 import { cloneFlow, fork, nullish, num, UNDEF, type ExprFlow, type FloatModel, type Flow, type FlowState, type Fn, type Value } from "./float-model"
@@ -246,7 +246,7 @@ export const visitClass = async (
           async (p) => await execute(fn, p.args, p.state, entry.self, entry.fn.scope)
         )
         for (const out of outcomes) {
-          if (out.state.concrete && history.differs(next, out.state)) out.state.notes.push(`caller previously called ${fn.name?.getText() ?? "the class member"}`)
+          if (replayableExit(next, out.state) && history.differs(next, out.state)) out.state.notes.push(`caller previously called ${fn.name?.getText() ?? "the class member"}`)
           if (out.value && out.completion === "return" && !ts.isSetAccessorDeclaration(fn)) {
             const type = await (await m.prog.checker.getSignatureFromDeclaration(fn))?.getReturnType()
             await history.expose(out.state, out.value, await readonlyArrayType(m, type))
@@ -313,7 +313,7 @@ export const visitClass = async (
       for (const next of await transitions(current, i === 0)) {
         history.transfer(current, next.state)
         visited.push(next)
-        if (i === 0 && history.differs(current, next.state) && frontier.length < limit && next.state.concrete && !next.state.gaps.size) frontier.push(next.state)
+        if (i === 0 && frontier.length < limit && replayableExit(current, next.state) && history.differs(current, next.state)) frontier.push(next.state)
       }
     }
     if (!history.widened) return visited

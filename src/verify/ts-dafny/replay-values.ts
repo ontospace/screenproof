@@ -55,6 +55,11 @@ export const replayBinary = (op: IrBinOp, a: Value, b: Value, strict: boolean): 
     return op === "!=" ? !same : same
   }
   if (op === "in" || op === "!in") {
+    // This is IR membership. Source-level JS "in" on a dictionary also
+    // searches prototypes, so lower-expr rejects that separate operation.
+    if (typeof a === "string" && b && typeof b === "object" && !(b instanceof Map) && !(b instanceof Set) && !Array.isArray(b)) {
+      return (op === "in") === Object.prototype.propertyIsEnumerable.call(b, a)
+    }
     const has =
       b instanceof Set || b instanceof Map ? b.has(a) : Array.isArray(b) ? array(b).includes(a) : typeof b === "string" && typeof a === "string" ? b.includes(a) : noReplay()
     return op === "in" ? has : !has
@@ -191,6 +196,12 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return a instanceof Map ? a.get(b) : noReplay()
     case "MapCopy":
       return a instanceof Map ? new Map(a) : noReplay()
+    case "SpFromEntries":
+      return a instanceof Map && [...a.keys()].every((k) => typeof k === "string") ? Object.fromEntries(a as Map<string, Value>) : noReplay()
+    case "SpObjectKeys":
+      return Object.keys(row(a))
+    case "SpInsertKey":
+      return Object.keys(Object.fromEntries([...array(a).map((k) => [text(k), true]), [text(b), true]]))
     case "SetCopy":
       return a instanceof Set ? new Set(a) : noReplay()
     case "SeqDrop":
@@ -199,6 +210,7 @@ export const replayBuiltin = (name: string, args: readonly Value[]): Value => {
       return array(a).slice(0, Math.max(0, numeric(b)))
     case "SeqAppendJs":
       return replayBinary("+", array(a), array(b), true)
+    case "SpLiteralKeys":
     case "SeqCopy":
       return array(a).slice()
     case "SeqToSet":

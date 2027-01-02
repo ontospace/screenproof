@@ -1,8 +1,8 @@
 import type { EngineReceipt, ProofLevel, TrustBoundaryItem } from "../../receipt"
-import { decide, formatAssignment, type Decision, type DecisionOptions } from "../hydration/decision"
+import { renderDecider, formatAssignment, type Decision, type DecisionOptions } from "../hydration/decision"
 import type { RenderContext, Site } from "../hydration/render-ir"
 import { entrySubject, executeRender, prepareRender, type ProjectRenderOptions, type RenderInconclusive, type RenderProof } from "../hydration/render-source"
-import { and, integerAtLeast, integerGreater, literal, Terms, TRUE } from "../hydration/terms"
+import { and, type Term, integerAtLeast, integerGreater, literal, Terms, TRUE } from "../hydration/terms"
 import type { RenderCostBudgetSpec } from "./budget"
 import { COST_RULE_ID, validCount } from "./policy"
 import { renderCostCases, replayCost } from "./cardinality"
@@ -79,8 +79,16 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
     issueKeys.add(id)
     inconclusive.push({ ruleId: COST_RULE_ID, file: site.file, line: site.line, subject, reason })
   }
+  const seenQueries = new Map<string, Set<Decision["status"]>>()
   const remember = (subject: string, decision: Decision): void => {
-    if (decision.query) queries.push({ subject, result: decision.status, query: decision.query })
+    if (decision.query) {
+      const result = decision.status
+      const outcomes = seenQueries.get(decision.query) ?? new Set<Decision["status"]>()
+      if (outcomes.has(result)) return
+      outcomes.add(result)
+      seenQueries.set(decision.query, outcomes)
+      queries.push({ subject, query: decision.query, result })
+    }
     if (decision.status !== "unknown" && decision.receipt) receipts.push(decision.receipt)
     if (decision.status !== "unknown" && decision.level === "smt-proved") proofLevel = "smt-proved"
     else if (decision.status !== "unknown" && decision.level === "bounded-model-checked" && proofLevel === "static-ir-proved") proofLevel = "bounded-model-checked"
@@ -102,7 +110,7 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
   for (const entry of prepared?.entries ?? []) {
     if (!validBudget) break
     const subject = entrySubject(fileName, entry.name)
-    const decisionOptions = { ...engineOptions, provenance: `${prepared!.inputDigest} ${subject}` }
+    const decide = renderDecider(COST_RULE_ID, { ...engineOptions, provenance: `${prepared!.inputDigest} ${subject}` })
     const beforeIssues = inconclusive.length
     const beforeFindings = findings.length
     const beforeQueries = queries.length
@@ -116,6 +124,11 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
       pureHelpers: new Set(),
       maxPaths: opts.maxPaths ?? 96,
       ...(budget ? { maxArrayLength: budget.maxListLength } : {}),
+      onPathLimit: (site, reason) => issue(site, subject, reason),
+    }
+    if (!Number.isSafeInteger(context.maxPaths) || context.maxPaths < 1) {
+      issue(entry.site, subject, "The render path limit must be a positive safe integer.")
+      continue
     }
     if (engineOptions.signal?.aborted) {
       issue(entry.site, subject, "Verification was cancelled.")
@@ -131,10 +144,24 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
     for (const tree of initial) {
       for (const costs of renderCostCases(tree)) {
         let complete = true
+        const paths = new Map<readonly Term[] | undefined, Decision>()
         for (const reason of costs.reasons) {
-          const reachable = await decide(COST_RULE_ID, [...costs.conditions, ...(reason.conditions ?? [])], TRUE, decisionOptions)
-          remember(subject, reachable)
-          if (reachable.status !== "unsat" || reason.reason.includes("limit exceeded")) {
+          // Without a numerical or fan-out obligation, reachability has
+          // just one consumer: whether to record this gap at this site.
+          // A different path may still prove a violation of either cost.
+          if (!budget && !costs.fanOut.length && issueKeys.has(`${subject}:${reason.site.key}:${reason.reason}`)) continue
+          if (reason.reason.includes("limit exceeded")) {
+            complete = false
+            issue(reason.site, subject, reason.reason)
+            continue
+          }
+          let reachable = paths.get(reason.conditions)
+          if (!reachable) {
+            reachable = await decide([...costs.conditions, ...(reason.conditions ?? [])], TRUE)
+            paths.set(reason.conditions, reachable)
+            remember(subject, reachable)
+          }
+          if (reachable.status !== "unsat") {
             complete = false
             issue(reason.site, subject, reason.reason)
           }
@@ -142,10 +169,7 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
         if (!complete) continue
         if (budget !== undefined) {
           const violation = integerGreater(costs.count, literal(BigInt(budget.maxDomNodes)))
-          const decision = await decide(COST_RULE_ID, costs.conditions, violation, {
-            ...decisionOptions,
-            replay: (assignment) => (replayCost(tree.value.nodes, assignment)?.count ?? 0n) > BigInt(budget.maxDomNodes),
-          })
+          const decision = await decide(costs.conditions, violation, (assignment) => (replayCost(tree.value.nodes, assignment)?.count ?? 0n) > BigInt(budget.maxDomNodes))
           remember(subject, decision)
           if (decision.status === "unknown") issue(entry.site, subject, decision.reason)
           if (decision.status === "sat" && decision.assignment) {
@@ -162,10 +186,11 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
         }
         for (const finding of costs.fanOut) {
           const enough = finding.repeat.map((repeat) => integerAtLeast(repeat.source.length, literal(2n)))
-          const decision = await decide(COST_RULE_ID, costs.conditions, and(...enough, integerAtLeast(costs.count, literal(1n))), {
-            ...decisionOptions,
-            replay: (assignment) => replayCost(tree.value.nodes, assignment)?.multiplicative === true,
-          })
+          const decision = await decide(
+            costs.conditions,
+            and(...enough, integerAtLeast(costs.count, literal(1n))),
+            (assignment) => replayCost(tree.value.nodes, assignment)?.multiplicative === true
+          )
           remember(subject, decision)
           if (decision.status === "unknown") issue(finding.site, subject, decision.reason)
           if (decision.status === "sat" && decision.assignment) {
@@ -189,7 +214,7 @@ export const verifyRenderCostSource = async (source: string, opts: RenderCostSou
       for (const before of initial) {
         for (const after of update) {
           for (const obligation of await identityObligations(rerender, before, after, entry.node)) {
-            const decision = await decide(COST_RULE_ID, obligation.conditions, obligation.violation, decisionOptions)
+            const decision = await decide(obligation.conditions, obligation.violation)
             remember(subject, decision)
             if (decision.status === "unknown") issue(obligation.site, subject, decision.reason)
             if (decision.status !== "sat") continue

@@ -1,4 +1,5 @@
 import { childrenOf } from "./ir-children"
+import { checkKeyOperands, mapMetadataSlots, observeOrder, readKeySnapshot } from "./reference-key-order"
 import type { ExprLowerCtx } from "./lower-expr"
 import { inferExprType } from "./lower-expr-types"
 import {
@@ -43,6 +44,7 @@ export const bindScope = (scope: Scope, name: string, type: IrType, reference?: 
 
 type ExpressionHooks = {
   readonly ctx: ExprLowerCtx
+  readonly trackKeyOrder?: boolean
   readonly returnType: IrType
   readonly resultName: string
   readonly entry: () => Scope
@@ -56,15 +58,17 @@ type ExpressionHooks = {
 }
 const sequenceCopies = new Set(["SeqCopy", "SeqSlice", "SeqTake", "SeqDrop", "SeqReverse"])
 const sequenceConcat = new Set(["SeqAppendJs", "SeqConcat"])
-const freshSequences = new Set(["StrSplit", "StrSplitMaybe", "SpWrapSlots", "SeqConcat", ...sequenceCopies])
+const freshSequences = new Set(["StrSplit", "StrSplitMaybe", "SpWrapSlots", "SpLiteralKeys", "SeqConcat", ...sequenceCopies])
 const referenceSearch = new Set(["SeqIncludes", "SeqIncludesFrom", "SeqIndexOf", "SeqIndexOfClamp", "SeqLastIndexOf", "SeqLastIndexOfAt", "SeqLastIndexOfClamp"])
 const compare = new Set(["==", "!="])
 const unknown = { kind: "unknown" } as const
 
 export const referenceExpressions = (hooks: ExpressionHooks) => {
   const { ctx, returnType, resultName, allocation, fail } = hooks
-  const { shapeOf, resolve, maybeUnmodeled } = createReferenceShapes(ctx.typeDecls)
+  const { shapeOf, resolve, maybeUnmodeled } = createReferenceShapes(ctx.typeDecls, hooks.trackKeyOrder)
   let inElementMetadata = false
+  const mapValueReads = new Set<string>()
+  const orderReads = new Set<string>()
   const typeOf = (expr: IrExpr, scope: Scope): IrType => {
     if (expr.kind === "let" && expr.structuralView) return expr.structuralView.target
     if (expr.kind === "tupleItem") return expr.type
@@ -105,7 +109,8 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
     expr.kind === "record" ||
     expr.kind === "recordUpdate" ||
     expr.kind === "datatypeCtor" ||
-    (expr.kind === "call" && (["MapCopy", "SetCopy", "SeqToSet"].includes(expr.name) || freshSequences.has(expr.name) || /^sp(?:Filter|FlatMap)_\d+$/.test(expr.name))) ||
+    (expr.kind === "call" &&
+      (["MapCopy", "SpObjectKeys", "SpFromEntries", "SetCopy", "SeqToSet"].includes(expr.name) || freshSequences.has(expr.name) || /^sp(?:Filter|FlatMap)_\d+$/.test(expr.name))) ||
     (expr.kind === "binop" && expr.op === "+" && resolve(typeOf(expr, scope)).kind === "seq")
 
   const origin = (expr: IrExpr, scope: Scope): Snapshot["origin"] => {
@@ -271,6 +276,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
           return index(slotOf(from.shape, from.metadata, form.edge.slot), read(expr.index, scope, spec))
         }
         if (form.kind === "map" && form.edge && expr.kind === "index" && sameView(form.edge.shape, expected)) {
+          mapValueReads.add(from.shape.key)
           return index(slotOf(from.shape, from.metadata, form.edge.slot), read(expr.index, scope, spec))
         }
         const pos = expr.kind === "tupleItem" ? expr.position : expr.index.kind === "int" ? expr.index.value : undefined
@@ -297,6 +303,7 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
         if ((expr.name === "MapGet" || expr.name === "MapGetOption") && expr.args.length === 2 && expected.option) {
           const owner = own(expr.args[0]!, scope, spec)
           if (!owner || owner.shape.option || owner.shape.form.kind !== "map") return undefined
+          mapValueReads.add(owner.shape.key)
           const edge = owner.shape.form.edge
           if (!edge || !sameView(edge.shape, expected) || (edge.shape.option !== undefined) !== (expr.name === "MapGetOption")) return undefined
           const key = read(expr.args[1]!, scope, spec)
@@ -315,20 +322,17 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
     const form = expected.form
     let children: (IrExpr | undefined)[] = []
     if (form.kind === "array" && form.edge) children = [sequenceSlots(expr, expected, scope, spec)]
-    if (form.kind === "map" && form.edge) {
-      const edge = form.edge
-      if (expr.kind === "call" && expr.name === "MapCopy" && expr.args[0]) {
-        const base = own(expr.args[0], scope, spec)
-        if (!base || base.shape.option || !sameView(base.shape, expected)) return undefined
-        children = [slotOf(base.shape, base.metadata, edge.slot)]
-      } else if (expr.kind === "map") {
-        const entries = expr.entries.map(({ key, value }) => {
-          const identity = meta(value, edge.shape, scope, spec)
-          return identity ? { key: read(key, scope, spec), value: identity } : undefined
-        })
-        if (entries.some((entry) => !entry)) return undefined
-        children = [{ kind: "map", entries: entries.filter((entry) => entry !== undefined) }]
-      } else return undefined
+    if (form.kind === "map") {
+      const owner = observeOrder((arg) => own(arg, scope, spec), orderReads)
+      const slots = mapMetadataSlots(
+        expr,
+        expected,
+        owner,
+        (arg) => read(arg, scope, spec),
+        (arg, shape) => meta(arg, shape, scope, spec)
+      )
+      if (!slots) return undefined
+      children = slots
     }
     if (form.kind === "tuple" && form.edges.length) {
       children = form.edges.map((edge) => (expr.kind === "tuple" && expr.elems[edge.position] ? meta(expr.elems[edge.position]!, edge.shape, scope, spec) : undefined))
@@ -379,17 +383,18 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
             const rs = r ?? (isAllocated(expr.right, scope) ? l : undefined)
             const a = ls ? meta(expr.left, ls, scope, spec) : undefined
             const b = rs ? meta(expr.right, rs, scope, spec) : undefined
+            const compareTags = (x: IrExpr, y: IrExpr) => checkKeyOperands(left, right, binary(expr.op, x, y), hooks.fresh)
             if (ls && rs && a && b) {
               hooks.observe()
-              return binary(expr.op, tagOf(ls, a), tagOf(rs, b))
+              return compareTags(tagOf(ls, a), tagOf(rs, b))
             }
             if (expr.left.kind === "null" && rs && b) {
               hooks.observe()
-              return binary(expr.op, expr.left.isUndefined === false ? nullId : undefinedId, tagOf(rs, b))
+              return compareTags(expr.left.isUndefined === false ? nullId : undefinedId, tagOf(rs, b))
             }
             if (expr.right.kind === "null" && ls && a) {
               hooks.observe()
-              return binary(expr.op, tagOf(ls, a), expr.right.isUndefined === false ? nullId : undefinedId)
+              return compareTags(tagOf(ls, a), expr.right.isUndefined === false ? nullId : undefinedId)
             }
             if (expr.left.kind !== "null" && expr.right.kind !== "null") {
               hooks.observe()
@@ -425,6 +430,10 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
         return { ...expr, len: from(expr.len), guard: read(expr.guard, inner, spec), body: read(expr.body, inner, spec) }
       }
       case "call": {
+        if (expr.name === "SpObjectKeys") {
+          const owner = observeOrder((arg) => own(arg, scope, spec), orderReads)
+          return readKeySnapshot(expr, owner, from, fail)
+        }
         const unresolved = unresolvedSetSpread(expr.name)
         if (unresolved) {
           hooks.observe()
@@ -486,5 +495,5 @@ export const referenceExpressions = (hooks: ExpressionHooks) => {
     isAllocated(expr, scope) ||
     ((expr.kind === "ternary" || (expr.kind === "call" && expr.name === "Some")) && childrenOf(expr).some((arg) => concealedReference(arg, scope)))
 
-  return { typeOf, shapeOf, shapeFor, resolve, origin, own, meta, read, sequenceSlots, concealedReference, maybeUnmodeled }
+  return { typeOf, shapeOf, shapeFor, resolve, origin, own, meta, read, sequenceSlots, concealedReference, maybeUnmodeled, mapValueReads, orderReads }
 }

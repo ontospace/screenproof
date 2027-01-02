@@ -1,6 +1,5 @@
 import { always, searchCondition, type RouteCondition } from "../../check/routing/condition"
-import { optionalVariants, splitPattern } from "../../check/routing/segments"
-import type { RouteSegment } from "../../check/routing/types"
+import { optionalVariants, splitPattern, type ParsedSegment } from "../../check/routing/segments"
 import { safeDafnyIdent, type FrameworkComposeOptions } from "../compose-helpers"
 import { routeGuardDafny } from "./guard-dafny"
 import { composeProof, dafnyString, missingProof, navigationRule, type ExpoKernelComposeResult, type FrameworkObligation } from "./proof"
@@ -22,7 +21,7 @@ export interface ExpoNavActionSpec {
 }
 
 /** A route pattern, or the segments that an extractor read from file names. */
-export type ExpoKnownRoute = string | { readonly pattern: string; readonly segments: readonly RouteSegment[] }
+export type ExpoKnownRoute = string | { readonly pattern: string; readonly segments: readonly ParsedSegment[] }
 
 export interface ExpoNavGraphInput {
   readonly name: string
@@ -45,7 +44,7 @@ const splitParts = (path: string): string[] =>
     .split("/")
     .filter((part) => part !== "")
 const isGroup = (part: string): boolean => part.startsWith("(") && part.endsWith(")")
-const patternPart = (segment: RouteSegment): PatternPart => {
+const patternPart = (segment: ParsedSegment): PatternPart => {
   if (segment.kind === "group") return { kind: "group", value: segment.value }
   if (segment.kind === "wildcard") return { kind: "rest", optional: segment.required !== true }
   if (segment.kind === "param") return { kind: "parameter" }
@@ -99,7 +98,7 @@ export const verifyExpoNavigationWithBayleaf = async (input: ExpoNavGraphInput, 
   if (allActions.length > 200 || input.knownRoutes.length > 600) return absent("The route catalogue or action set exceeds the navigation solver budget.")
   const routes = input.knownRoutes.map((route) => (typeof route === "string" ? splitPattern(route) : route.segments))
   if (routes.some((segments) => segments.length > 24)) return absent("A registered Expo path exceeds the supported 24 segments.")
-  const variants = (segments: readonly RouteSegment[]): number => 2 ** segments.filter((segment) => "optional" in segment && segment.optional === true).length
+  const variants = (segments: readonly ParsedSegment[]): number => 2 ** segments.filter((segment) => "optional" in segment && segment.optional === true).length
   if (routes.reduce((total, segments) => total + variants(segments), 0) > 600) return absent("The optional route segments exceed the navigation solver budget.")
   let patterns: PatternPart[][]
   try {

@@ -1,7 +1,6 @@
 import { ALL_BUILTIN_PLUGINS } from "../plugins/index"
 import { locales } from "./locales"
 export { locales }
-import { verifyRouteTable } from "../check/routing/index"
 import { computeDigest, mintEngineReceipt } from "../receipt"
 import { checkDeclaredChart } from "../check/statechart/report"
 import { verifySseAbortFsm } from "../check/stream/index"
@@ -9,7 +8,7 @@ import { verifyTimedAutomaton } from "../check/timing/index"
 import { extractReducers, extractTiming } from "../extract/index"
 import { shouldIncludeFile as inScope } from "../verify/formal-ts-pass"
 import { rules, sourceBatch } from "./define"
-import { routesOf } from "./routing"
+import { analyzeRoutes } from "./routing"
 export const statecharts = sourceBatch("statecharts", rules("core/statechart"), "extract", async (ctx) => {
   const { opts, ts, getAst, codeFiles, findings, proved, coveredRuleIds } = ctx
   const { enabledRuleIds, onlyFiles } = opts
@@ -52,35 +51,7 @@ export const statecharts = sourceBatch("statecharts", rules("core/statechart"), 
   }
 })
 
-export const routes = sourceBatch("routes", rules("core/routing"), "extract", async (ctx) => {
-  const { opts, codeFiles, findings, proved, coveredRuleIds } = ctx
-  const { enabledRuleIds } = opts
-  // 2. React Router / Next.js / Expo Router -> RouteTable
-  if (enabledRuleIds.has("core/routing") && codeFiles.length > 0) {
-    const res = await routesOf(ctx)
-    if (res.routeTable.routes.length > 0) {
-      coveredRuleIds.add("core/routing")
-      const report = verifyRouteTable(res.routeTable)
-      for (const rf of report.findings) {
-        findings.push({
-          severity: rf.severity === "error" ? "error" : "warning",
-          code: "core/routing",
-          location: rf.routeId,
-          message: rf.message,
-          level: "static-ir-proved",
-        })
-      }
-      if (report.ok) {
-        proved.push({
-          subject: "core/routing",
-          property: `Route table uniqueness & reachability (${res.routeTable.routes.length} routes)`,
-          level: "static-ir-proved",
-          detail: "Extracted via src/extract/routes.",
-        })
-      }
-    }
-  }
-})
+export const routes = sourceBatch("routes", rules("core/routing"), "extract", analyzeRoutes)
 
 export const timers = sourceBatch("timers", rules("core/timing-dbm", "core/streaming-crash-free"), "extract", async (ctx) => {
   const { opts, ts, getAst, codeFiles, findings, coveredRuleIds } = ctx

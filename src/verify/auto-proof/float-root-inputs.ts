@@ -8,6 +8,7 @@ import { cloneFlow, symbolCell, value, type FloatModel, type FlowState, type Fn,
 import { constOf } from "./float-terms"
 import { symbolReceiver } from "./float-symbols"
 import { allKinds, inJavaScript, isUntyped, numberOrOther } from "./float-untyped"
+import { constantTable } from "./float-constant-table"
 
 export const rootArguments = async (m: FloatModel, fn: Fn, entry: FlowState, head: readonly Value[] = []): Promise<{ state: FlowState; args: Value[] }[]> => {
   let entries: { state: FlowState; args: Value[] }[] = [{ state: entry, args: [] }]
@@ -101,6 +102,7 @@ const usesReceiver = (ts: FloatModel["ts"], fn: Fn): boolean => {
 export const externallyMutableBindings = async (m: FloatModel, functions: readonly Fn[], snapshot: FlowState): Promise<Set<number>> => {
   const { ts } = m
   const out = new Set<number>()
+  const reads = new Map<number, boolean>()
   const refOf = async (expr: TsExpression, seen = new Set<TsNode>()): Promise<number | undefined> => {
     const n = unwrapExpr(ts, expr)
     if (seen.has(n) || !ts.isIdentifier(n)) return undefined
@@ -124,7 +126,13 @@ export const externallyMutableBindings = async (m: FloatModel, functions: readon
         (((await liveBuiltin(m, callee.expression, "Object")) && ["keys", "getOwnPropertyNames", "getOwnPropertySymbols"].includes(callee.name.text)) ||
           ((await liveBuiltin(m, callee.expression, "Reflect")) && callee.name.text === "ownKeys"))
       if (!isConsole && !readKeys) {
-        for (const arg of n.arguments ?? []) await note(arg)
+        for (const arg of n.arguments ?? []) {
+          const id = await refOf(arg)
+          if (id === undefined || snapshot.heap.get(id)?.frozen) continue
+          const stable = reads.get(id) ?? (await constantTable(m, snapshot, arg, id))
+          reads.set(id, stable)
+          if (!stable) out.add(id)
+        }
         if (ts.isPropertyAccessExpression(callee) && !/^(?:slice|at|indexOf|lastIndexOf|has|get|join|includes|keys|values|entries)$/.test(callee.name.text)) {
           const id = await refOf(callee.expression)
           const method = id !== undefined && symbolReceiver(snapshot, id) ? snapshot.heap.get(id)?.fields.get(callee.name.text) : undefined

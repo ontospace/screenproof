@@ -54,6 +54,8 @@ export const lowerMethodCall = async (
   ctx?: ExprLowerCtx
 ): Promise<IrExpr | undefined> => {
   const payload = ctx ? requiredReceiver(receiver, ctx) : receiver
+  const type = ctx && resolveTypeAlias(inferExprType(payload, ctx), ctx.typeDecls)
+  if (type?.kind === "map" && type.objectProperties) return undefined
   const target = ctx ? prepareSearch(payload, method, args[0], ctx) : payload
   const call = await lowerOnPayload(target, method, args, usePrelude, varTypes, ctx)
   return call?.kind === "call" && call.args[0] === target ? { ...call, sourceMethod: method } : call

@@ -103,6 +103,13 @@ export interface PathWitness {
   readonly assignments: ReadonlyMap<string, Value>
 }
 
+export const replayValue = (v: Value, assignments: ReadonlyMap<string, Value>): Value => {
+  if (v.kind === "atom") return assignments.get(v.id) ?? v
+  if (v.kind === "state-read" || v.kind === "context-read") return replayValue(v.current, assignments)
+  if (v.kind === "calc") return calc(v.op, ...v.args.map((arg) => replayValue(arg, assignments)))
+  return v
+}
+
 /** Replay a path under concrete ECMAScript scalar assignments. Finite search refutes, never certifies absence. */
 export const findPathWitness = (choices: Iterable<Choice>, goals: readonly Choice[] = []): PathWitness | undefined => {
   const predicates = [...choices, ...goals]
@@ -110,7 +117,7 @@ export const findPathWitness = (choices: Iterable<Choice>, goals: readonly Choic
   const literals = new Map<string, Value>()
   const collect = (v: Value): void => {
     if (v.kind === "calc") for (const arg of v.args) collect(arg)
-    else if (v.kind === "state-read") collect(v.current)
+    else if (v.kind === "state-read" || v.kind === "context-read") collect(v.current)
     else if (v.kind === "atom") symbols.set(v.id, v)
     else if (v.kind === "literal") {
       literals.set(valueKey(v), v)
@@ -123,12 +130,7 @@ export const findPathWitness = (choices: Iterable<Choice>, goals: readonly Choic
   }
   for (const p of predicates) collect(p.test)
   const assignments = new Map<string, Value>()
-  const residual = (v: Value): Value => {
-    if (v.kind === "atom") return assignments.get(v.id) ?? v
-    if (v.kind === "state-read") return residual(v.current)
-    if (v.kind === "calc") return calc(v.op, ...v.args.map(residual))
-    return v
-  }
+  const residual = (v: Value) => replayValue(v, assignments)
   const vars = [...symbols.values()]
   let fuel = 4500
   const enumerate = (i: number): boolean => {

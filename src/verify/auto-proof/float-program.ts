@@ -9,14 +9,15 @@ import { demand, observe } from "./float-demand"
 import { activationCells, constantCall, visitReturns } from "./float-exports"
 import { classInputNeedsHistory, classOwnerOf, classResultPermitsAbsence, visitClass } from "./float-class-entries"
 import { classModuleHistory } from "./float-class-module"
-import type { ClassHistory } from "./float-class-history"
+import { independentClasses } from "./float-class-effects"
 import { hoistNamespaces, moduleClassValues } from "./float-class-exports"
 import { deferredFiles, hoistCommonJs, isCommonJs, loadCommonJs, runModule } from "./float-commonjs"
+import type { ClassHistory } from "./float-class-history"
 import type { ClassScope } from "./float-class-scope"
 import { bindPattern } from "./float-binding"
 import type { TsSourceFile } from "../ast-utils"
 import { functionsIn, callGraph, type RecGroup } from "./float-call-graph"
-export type { RecGroup } from "./float-call-graph"
+export type { RecGroup }
 import type { DataflowProgram } from "../ts-dataflow"
 import { compress } from "./float-summary"
 import { joinPaths } from "./float-join"
@@ -32,6 +33,7 @@ import {
   THIS_CELL,
   UNDEF,
   value,
+  type CallNode,
   type ExprFlow,
   type Flow,
   type FlowState,
@@ -46,7 +48,6 @@ import { symbolConstructor } from "./float-symbols"
 import { projectStartup } from "./float-startup"
 import type { AutoProofOptions } from "./types"
 import { classParameterProperties } from "./float-class-parameters"
-
 // Re-lower an exhausted graph once with smaller path partitions.
 // Start from a fresh module store: joining evidence
 // from partial and complete executions would mix distinct symbol spaces.
@@ -56,11 +57,9 @@ export const lowerProgram = async (prog: DataflowProgram, allFiles: readonly TsS
   first = undefined
   return await lowerGraph(prog, allFiles, files, opts, runtimeRoot, true)
 }
-
-export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => readonly Value[] }
+export type ReplayEntry = { readonly exits?: Flow[]; readonly fn: Fn; readonly prepare: (model: FloatModel, s: FlowState) => Promise<readonly Value[]> }
 export const lowerReplay = async (prog: DataflowProgram, sources: readonly TsSourceFile[], opts: AutoProofOptions, entry: ReplayEntry) =>
   (await lowerGraph(prog, sources, new Set(sources), opts, undefined, false, entry)).model
-
 const lowerGraph = async (
   prog: DataflowProgram,
   allFiles: readonly TsSourceFile[],
@@ -70,7 +69,8 @@ const lowerGraph = async (
   compact = false,
   replay?: ReplayEntry
 ): Promise<{ model: FloatModel; studies: LoopStudy[]; groups: RecGroup[]; sources: readonly TsSourceFile[] }> => {
-  const m = new FloatModel(prog, opts, runtimeRoot !== undefined)
+  const local = opts.enabledRuleIds?.size === 1 && opts.enabledRuleIds.has("ts/unreachable-or-assertion-fail")
+  const m = new FloatModel(prog, opts, runtimeRoot !== undefined, local && files.size < allFiles.length ? files : undefined)
   m.compactPaths = compact
   // The first pass will be discarded on exhaustion. Do not retain heaps,
   // recursive edges or call the solver for another entry on this pass.
@@ -154,7 +154,7 @@ const lowerGraph = async (
           const locals = await activationCells(m, callee)
           const entering = cloneFlow(s)
           for (const name of locals) entering.cells.delete(name)
-          const calls = await execute(callee, args, entering, frame, true, receiver, packed, scope)
+          const calls = await execute(callee, args, entering, frame, true, receiver, packed, scope, call)
           activeCalls.delete(key)
           if (calls.length && calls.every((p) => !p.state.gaps.size)) m.inlinedEdges.add(edge)
           return calls.map((p) => {
@@ -180,13 +180,13 @@ const lowerGraph = async (
       if (detached && hasSuspension(m, callee)) {
         const isolated = cloneFlow(s)
         isolated.concrete = false
-        await execute(callee, args, isolated, frame, true, receiver, packed, scope)
+        await execute(callee, args, isolated, frame, true, receiver, packed, scope, call)
         await m.opaqueEffects(s, "unawaited async call", [...args, value({ kind: "fn", fn: callee })], false)
         return await one(s, m.unknown("unawaited async result"))
       }
       const before = m.obligations.length
       plan.enter(call, callee)
-      const paths = compress(m, joinPaths(await execute(callee, args, s, frame, true, receiver, packed, scope)))
+      const paths = compress(m, joinPaths(await execute(callee, args, s, frame, true, receiver, packed, scope, call)))
       const more = m.obligations.slice(before).filter((o) => o.code === "ts/div-by-zero" || o.code === "ts/bounds-out-of-range")
       for (const o of more) {
         if (o.callerOnly || o.node.getSourceFile() === call.getSourceFile()) continue
@@ -209,7 +209,8 @@ const lowerGraph = async (
     secondary = false,
     receiver?: Value,
     packed = false,
-    scope?: ClassScope
+    scope?: ClassScope,
+    invocation?: CallNode
   ): Promise<Flow[]> => {
     if (fn.body === undefined || !m.canStep(s)) return [{ state: s, completion: "next", value: m.unknown("function body unavailable") }]
     used.add(fn)
@@ -231,6 +232,7 @@ const lowerGraph = async (
       depth: (parent?.depth ?? -1) + 1,
       secondary,
       captured: input.cells.fork(),
+      ...(m.compareInput && invocation ? { invocation } : {}),
       ...(ownReceiver !== undefined ? { receiver: ownReceiver } : {}),
       ...(scope !== undefined ? { scope } : {}),
     }
@@ -313,20 +315,47 @@ const lowerGraph = async (
     for (const s of modules) {
       if (opts.signal?.aborted) break
       m.steps = m.loopCount = 0
-      const returned = await execute(replay.fn, replay.prepare(m, s), s, undefined, true)
+      const returned = await execute(replay.fn, await replay.prepare(m, s), s, undefined, true)
       replay.exits?.push(...returned)
     }
     return { model: m, studies, groups, sources: allFiles }
   }
   const written = new Set([...m.writes.values()].flatMap((ids) => [...ids]))
+  // assignedCells includes bases of property writes. Changing the
+  // elements of a const typed array cannot replace its binding.
+  const immutable = new Set<string>()
+  for (const sf of allFiles)
+    for (const stmt of sf.statements) {
+      if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isNewExpression(decl.initializer)) continue
+        const id = await symbolCell(m, decl.name)
+        if (id && written.has(id)) immutable.add(id)
+      }
+    }
   const rootSet = new Set(roots)
   const incompleteRoots = new Set<Fn>()
   const mutableBindings = new WeakMap<FlowState, Set<number>>()
+  const independent = new WeakMap<FlowState, ReadonlySet<number>>()
   const classReplay = runtimeRoot !== undefined && classOwnerOf(m, runtimeRoot) !== undefined
-  const runEntries = async (module: FlowState, snapshot: FlowState, entries: readonly Fn[], exportedClasses: boolean, history?: ClassHistory): Promise<readonly Flow[]> => {
+  const runEntries = async (
+    module: FlowState,
+    snapshot: FlowState,
+    entries: readonly Fn[],
+    exportedClasses: boolean,
+    history?: ClassHistory,
+    collect?: (s: FlowState) => Promise<unknown>
+  ): Promise<void> => {
     const mutable = mutableBindings.get(module) ?? (await externallyMutableBindings(m, all, module))
     mutableBindings.set(module, mutable)
     const finished: Flow[] = []
+    // A nested return can visit further callables on the same paths.
+    // After the whole public entry finishes, only its module transitions
+    // and any concrete replay stores need to outlive the entry.
+    const flush = async () => {
+      if (collect && !restart()) for (const path of finished) await collect(path.state)
+      finished.length = 0
+    }
     const activeClasses = new Set<number>()
     const enterReturned = async (fn: Fn, state: FlowState, receiver?: Value, head?: readonly Value[], scope?: ClassScope) => {
       const outcomes = await flatMapAsync(
@@ -401,6 +430,10 @@ const lowerGraph = async (
       initial.escapedRefs = sharedRefs
       for (const id of written) {
         if (!history?.tracksBinding(id) && initial.cells.has(id) && initial.cells.get(id)?.kind !== "fn") {
+          const current = initial.cells.get(id)
+          // Retain identity only after widening the mutable store, including
+          // its length. A detached view can have length zero.
+          if (immutable.has(id) && current?.kind === "ref" && mutable.has(current.id) && !history?.tracksRef(current.id) && initial.heap.get(current.id)?.typedArrayKind) continue
           initial.cells.set(id, m.unknown(`mutable module or captured binding ${id.split(":").at(-1)}`))
         }
       }
@@ -415,6 +448,7 @@ const lowerGraph = async (
       else incompleteRoots.add(fn)
       if (incompleteRoots.has(fn)) m.roots.delete(fn)
       else m.roots.add(fn)
+      await flush()
     }
     // A startup gap is inherited by every branch of this store. Such a
     // store can supply incomplete diagnostics at the selected class
@@ -423,11 +457,13 @@ const lowerGraph = async (
     if (exportedClasses && !restart())
       for (const sf of module.gaps.size ? files : allFiles) {
         for (const cls of await moduleClassValues(m, snapshot, sf)) {
+          if (restart()) return
+          if (!files.has(sf) && cls.kind === "ref" && independent.get(module)?.has(cls.id)) continue
           m.steps = m.loopCount = 0
           await expose(cls, snapshot, [])
+          await flush()
         }
       }
-    return finished
   }
   if (runtimeRoot !== undefined && !classReplay) {
     const incomplete = modules.filter((mod) => mod.gaps.size)
@@ -439,8 +475,13 @@ const lowerGraph = async (
     return { model: m, studies, groups, sources: allFiles }
   }
   for (const module of modules) {
+    if (restart()) break
     if (module.gaps.size) await runEntries(module, module, [], true)
-    else await classModuleHistory(host, module, async (s, history) => await runEntries(module, s, plan.order, true, history))
+    else {
+      const hidden = await independentClasses(m, module, files, allFiles)
+      independent.set(module, hidden)
+      await classModuleHistory(host, module, hidden.size > 0, async (s, history, collect) => await runEntries(module, s, plan.order, true, history, collect))
+    }
   }
   if (restart()) return { model: m, studies, groups, sources: allFiles }
   const incomplete = modules.filter((module) => module.gaps.size > 0)

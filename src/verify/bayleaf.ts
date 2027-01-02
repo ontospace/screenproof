@@ -439,15 +439,15 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
     nodeTag ??
     (nativeBin !== undefined ? getBayleafVersion(opts.bayleafPath) : `bayleaf-wasm-${(await loadBayleafWasm())?.version() ?? "unavailable"}+z3-${getZ3Version(opts.z3Path)}`)
   const cacheKey = { solverVersionTag: chosenTag, logic: "DAFNY", timeoutMs, seed, queryDigest, rlimit: 0, skipVacuityCheck: opts.skipVacuityCheck === true }
-  const cached = opts.cache?.get(cacheKey)
-  if (
-    cached !== undefined &&
-    (cached.status === "verified" || cached.status === "sat") &&
-    cached.members !== undefined &&
-    cached.members.length > 0 &&
-    coversMembers(cached.members, opts.memberPrefixes ?? []) &&
-    (cached.status === "verified" ? cached.members.every((m) => m.outcome === "Correct") && (cached.assertionCount ?? 0) > 0 : cached.members.some((m) => m.outcome === "Errors"))
-  ) {
+  const readCache = (solverVersionTag: string): BayleafRunResult | undefined => {
+    const cached = opts.cache?.get({ ...cacheKey, solverVersionTag })
+    const valid =
+      cached !== undefined &&
+      (cached.status === "verified" || cached.status === "sat") &&
+      !!cached.members?.length &&
+      coversMembers(cached.members, opts.memberPrefixes ?? []) &&
+      (cached.status === "verified" ? cached.members.every((m) => m.outcome === "Correct") && (cached.assertionCount ?? 0) > 0 : cached.members.some((m) => m.outcome === "Errors"))
+    if (!valid) return undefined
     const assertionCount = cached.assertionCount ?? 0
     const receipt = mintBayleafReceipt(ruleId, cached.status, queryDigest, assertionCount)
     return {
@@ -456,15 +456,19 @@ export const proveDafnyWithBayleaf = async (dfySource: string, opts: BayleafRunO
       cached: true,
       durationMs: Date.now() - startedAt,
       assertionCount,
-      solverVersionTag: chosenTag,
+      solverVersionTag,
       ...(cached.backend === "native" || cached.backend === "wasm" ? { backendUsed: cached.backend } : {}),
       ...(cached.counterexample !== undefined ? { counterexample: cached.counterexample } : {}),
       ...(cached.reason !== undefined ? { reason: cached.reason } : {}),
       ...(receipt !== undefined ? { receipt } : {}),
     }
   }
+  const hit = readCache(chosenTag)
+  if (hit !== undefined) return hit
   const nodeRes = nodeEligible ? await runNodeBayleaf(dfySource, opts) : undefined
   const fallbackBin = nodeRes !== undefined || backend === "wasm" ? undefined : (nativeBin ?? findBayleafBinary(opts.bayleafPath))
+  const fallbackHit = nodeRes === undefined && fallbackBin !== undefined ? readCache(getBayleafVersion(fallbackBin)) : undefined
+  if (fallbackHit !== undefined) return fallbackHit
   const res =
     nodeRes ??
     (fallbackBin !== undefined

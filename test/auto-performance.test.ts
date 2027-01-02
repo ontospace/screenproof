@@ -180,6 +180,43 @@ test("keeps store values and insertion order when sharing, deleting and compacti
   expect(sibling.size).toBe(2)
 })
 
+test("sealed point lookups retain tombstones and sibling deltas through deep forks", () => {
+  const keys = Array.from({ length: 39 }, (_, i) => "binding" + i)
+  const root = new ForkStore<string, object>()
+  const expected = new Map<string, object>()
+  for (const k of keys) {
+    const v = { k }
+    root.set(k, v)
+    expected.set(k, v)
+  }
+  let current = root.fork()
+  for (let i = 0; i < 69; i++) {
+    const sibling = current.fork()
+    const prior = new Map(expected)
+    const deleted = keys[i % keys.length]!
+    const changed = keys[(i + 5) % keys.length]!
+    const value = { i }
+    current.delete(deleted)
+    expected.delete(deleted)
+    current.set(changed, value)
+    expected.set(changed, value)
+    const next = current.fork()
+    for (const k of keys) expect(next.get(k)).toBe(expected.get(k))
+    expect([...next]).toEqual([...expected])
+    expect([...sibling]).toEqual([...prior])
+    const other = keys[(i + 2) % keys.length]!
+    sibling.set(other, { sibling: true })
+    expect(next.get(other)).toBe(expected.get(other))
+    const delta = next.changesFrom(sibling)
+    if (delta) {
+      for (const k of keys) if (next.get(k) !== sibling.get(k)) expect(delta.has(k)).toBe(true)
+    }
+    current = next
+  }
+  expect(current.changesFrom(root)).toBeUndefined()
+  expect(root.size).toBe(keys.length)
+})
+
 test("uses compact symbolic Map keys and preserves signed zero inside them", async () => {
   const x: Term = { kind: "symbol", sort: "Float64", id: "spv_0", label: "x", input: true }
   expect(keyOfTerm(term("divide", x, literal(0)))).not.toBe(keyOfTerm(term("divide", x, literal(-0))))

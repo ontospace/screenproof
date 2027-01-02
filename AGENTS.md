@@ -34,7 +34,7 @@ Formal verification for the rest of us. Guide for coding agents working in this 
 - Formatter: `oxfmt` (`bun run format`, `bun run format:check`).
 - Linter: `oxlint` (`bun run lint`, type-aware, warnings denied).
 - Type checker: `tsrs` (`bun run typecheck`).
-- Git hooks: `hk` (`hk.pkl`) runs `bun scripts/pre-commit.ts` on commit and `bun install --frozen-lockfile` after merge.
+- Run `mise install` and `bun install` to install the Git hooks in `hk.pkl`. Before a commit, hk formats staged files with oxfmt and runs type-aware oxlint with warnings denied. It also checks file sizes and source extensions. After a merge, hk runs `bun install --frozen-lockfile`.
 
 ### Commands
 

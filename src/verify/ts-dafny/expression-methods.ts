@@ -1,7 +1,7 @@
 import { resolveTypeAlias } from "./lower-type-aliases"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { pureBody } from "./reference-calls"
-import type { IrExpr, IrFunction, IrType, IrTypeDecl } from "./types"
+import type { IrExpr, IrFunction, IrStmt, IrType, IrTypeDecl } from "./types"
 
 /** A total, unconditional result equality supplies a candidate function
  * definition for a scalar loop or switch. Dafny must prove the function
@@ -83,5 +83,27 @@ export const lowerExpressionMethods = (functions: readonly IrFunction[], fresh: 
     methods(bodyExpr, (callee) => required.add(callee))
     byName.set(name, { ...fn, isMethod: false, bodyExpr })
   }
-  return functions.map((fn) => byName.get(fn.dafnyName)!)
+  // A loop-based predicate can have a partial contract, leaving no total
+  // function definition. Evaluate a direct condition once at its original
+  // control-flow site. The method body and every precondition still check.
+  const branchCalls = (statements: readonly IrStmt[]): IrStmt[] =>
+    statements.flatMap((s): IrStmt[] => {
+      if (s.kind === "block") return [{ ...s, stmts: branchCalls(s.stmts) }]
+      if (s.kind === "while") return [{ ...s, body: branchCalls(s.body), ...(s.step ? { step: branchCalls(s.step) } : {}) }]
+      if (s.kind !== "if") return [s]
+      const branch = { ...s, thenBranch: branchCalls(s.thenBranch), ...(s.elseBranch ? { elseBranch: branchCalls(s.elseBranch) } : {}) }
+      const fn = s.cond.kind === "call" && byName.get(s.cond.name)
+      if (!fn || !fn.isMethod || fn.byMethod || fn.hasReferenceModel || fn.resultIdentity || fn.postStateOutputs?.length || fn.params.some((p) => !scalar(p.type))) return [branch]
+      const t = resolveTypeAlias(fn.returnType, decls)
+      if (t.kind !== "prim" || t.name !== "bool") return [branch]
+      const name = fresh("spPredicate")
+      return [
+        { kind: "varDecl", name, type: t, mutable: false, init: s.cond },
+        { ...branch, cond: { kind: "var", name } },
+      ]
+    })
+  return functions.map((entry) => {
+    const fn = byName.get(entry.dafnyName)!
+    return fn.isMethod && required.size ? { ...fn, body: branchCalls(fn.body) } : fn
+  })
 }

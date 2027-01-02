@@ -1,8 +1,33 @@
 import { mapAsync } from "../../lang/ts/async"
 import { resolveTypeAlias, substituteType, typeBindings } from "./lower-type-aliases"
 import { typeKey } from "./lower-type-shapes"
-import { mapOperands } from "./reference-call-ir"
+import { functionExpressions, mapOperands } from "./reference-call-ir"
+import { childrenOf } from "./ir-children"
 import type { IrExpr, IrFunction, IrStmt, IrType, IrTypeDecl } from "./types"
+
+/** A generic payload can remain abstract across a pure key projection. An
+ * indexed read, an escaping alias or a call that might inspect the values
+ * still requires the concrete reference shape. Examine every use, including
+ * preconditions and nested operations, before instantiating the frame. */
+export const opaqueKeyProjection = (fn: IrFunction): boolean => {
+  if (!fn.isPure || !fn.params.length) return false
+  const inputs = new Set<string>()
+  for (const { name, type } of fn.params) {
+    if (type.kind !== "map" || type.key.kind !== "prim" || type.key.name !== "string" || type.value.kind !== "named" || !fn.typeParams.includes(type.value.name)) return false
+    inputs.add(name)
+  }
+  const valid = (expr: IrExpr, acceptsMap = false): boolean => {
+    if (expr.kind === "var" && inputs.has(expr.name)) return acceptsMap
+    if (expr.kind === "call" && expr.name === "SpObjectKeys") return expr.args.every((arg) => valid(arg, true))
+    if (expr.kind === "call" && expr.name === "SpFromEntries") return acceptsMap && expr.args.every((arg) => valid(arg, true))
+    if (expr.kind === "len") return valid(expr.target, true)
+    if (expr.kind === "old") return valid(expr.expr, acceptsMap)
+    return childrenOf(expr).every((arg) => valid(arg))
+  }
+  // Converting a Map transports the payload verbatim into the result.
+  const carries = fn.returnType.kind === "map" && fn.returnType.objectProperties
+  return functionExpressions(fn).every((expr) => valid(expr, !!carries && expr.kind === "call" && expr.name === "SpFromEntries"))
+}
 
 /** Match the typed argument views against the helper's generic parameters.
  * Keep a binding only when each occurrence determines the same payload shape.

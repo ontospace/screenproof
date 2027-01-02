@@ -1,3 +1,4 @@
+import { isSelected } from "../../../kernel/analysis"
 import { ReactExplorationLimit, type RunState } from "../../react/model"
 import { entryScope } from "./entry-scope"
 import { DeepEvidence } from "./evidence"
@@ -42,6 +43,8 @@ const consumerView = (tree: SourceTree, opts: ReactTreeDeepOptions): SourceTree 
   return { ...tree, paths, roots: tree.roots.map((root) => ({ ...root, state: withBudget(root.rt, root.state) })) }
 }
 
+export const checksRule = (opts: ReactTreeDeepOptions, code: string): boolean => opts.enabledRuleIds === undefined || isSelected("deep/react/" + code, opts.enabledRuleIds)
+
 export const runTreePass = async (
   files: readonly ReactTreeSourceFile[],
   opts: ReactTreeDeepOptions,
@@ -51,6 +54,7 @@ export const runTreePass = async (
   project?: (source: SourceTree) => SourceTree | Promise<SourceTree>
 ) => {
   const evidence = new DeepEvidence(check)
+  if (!rules.some((code) => checksRule(opts, code))) return evidence.report()
   const shared = await sharedSourceTree(files, opts)
   if (!shared) return evidence.report()
   try {

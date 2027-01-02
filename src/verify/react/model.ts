@@ -66,7 +66,7 @@ export interface Element {
 }
 
 export type Value =
-  | { readonly kind: "literal"; readonly value: Primitive; readonly slot?: { readonly array: string; readonly cell: number } }
+  | { readonly kind: "literal"; readonly value: Primitive; readonly refSample?: true; readonly slot?: { readonly array: string; readonly cell: number } }
   | Atom
   | Calc
   | FnValue
@@ -121,7 +121,15 @@ export interface SetterEvent {
   readonly phase: Phase
   readonly owner?: string
 }
+export interface MemoEntry {
+  readonly value: Value
+  readonly deps: readonly Value[]
+  readonly captured?: readonly ReadEvent[]
+}
 export interface HookEffect {
+  readonly reused?: MemoEntry
+  readonly atMemo?: Pick<RunState, "env" | "heap">
+
   readonly node: TsNode
   readonly slot: string
   readonly callback: Value
@@ -180,7 +188,7 @@ export interface RefSlot {
 /** Execution events recorded only for callers that request the source trace. */
 export type RuntimeEvent = { readonly node: TsNode; readonly phase: Phase; readonly transitionOrigin?: TsNode; readonly transitionScope?: TsNode } & (
   | { readonly kind: "call"; readonly target: Value; readonly args: readonly Value[]; readonly frame: Frame; readonly suspension?: RunState }
-  | { readonly kind: "read"; readonly address: string; readonly value: Value }
+  | { readonly kind: "read"; readonly address: string; readonly value: Value; readonly presence?: true }
   | { readonly kind: "write"; readonly address: string; readonly value: Value; readonly before: Value }
   | { readonly kind: "map-entry"; readonly operation: "lookup" | "assign"; readonly receiver: string; readonly key: Value; readonly value: Value; readonly before: Value }
   | { readonly kind: "resume" }
@@ -245,7 +253,7 @@ export interface ModelState {
   stateSlots: Map<string, Value>
   stateLabels: Map<string, string>
   refSlots: Map<string, Value>
-  memoSlots: Map<string, { readonly value: Value; readonly deps: readonly Value[] }>
+  memoSlots: Map<string, MemoEntry>
   compilerCacheIndex: number
   resumeRender: boolean
   trace: string[]
@@ -263,6 +271,7 @@ export interface Component {
 }
 
 export interface Runtime {
+  readonly captureDependencies?: true
   readonly program: DataflowProgram
   readonly options: ReactVerifyOptions
   readonly onRenderLimit?: (state: RunState, update: SetterEvent) => void

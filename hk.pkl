@@ -5,7 +5,7 @@ hooks {
     stash = "none"
     stage = false
     steps {
-      ["gates"] {
+      ["format-lint-and-check"] {
         check = "bun scripts/pre-commit.ts"
       }
     }

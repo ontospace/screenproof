@@ -147,6 +147,7 @@ export const createReplay = (mod: IrModule) => {
           case "call": {
             const helper = functions.get(e.name)
             const values = e.args.map((arg, i) => (i === 0 && e.sourceMethod ? receiver(val(arg), "." + e.sourceMethod + "()") : val(arg)))
+            if (e.name === "SpObjectKeys" || e.name === "SpFromEntries") receiver(values[0], e.name === "SpObjectKeys" ? "Object.keys" : "Object.fromEntries")
             if (e.materializeHoles) values[0] = [...array(receiver(values[0], "array iteration"))]
             if (e.ownSlotTest) {
               const [items, key] = values

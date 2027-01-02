@@ -301,18 +301,18 @@ describe("route segments", () => {
   test("extracted routes carry the segments of their pattern", () => {
     const { routeTable } = extractFileSystemRoutes(["app/(shop)/items/[id]/page.tsx", "app/docs/[...slug]/page.tsx", "app/@modal/about/page.tsx"])
     expect(routeTable.routes.map(({ pattern, segments }) => [pattern, segments])).toEqual([
-      ["/about", [{ kind: "static", value: "about" }]],
+      ["/about", [{ kind: "static", value: "about", optional: false, sensitive: true }]],
       [
         "/items/:id",
         [
-          { kind: "static", value: "items" },
+          { kind: "static", value: "items", optional: false, sensitive: true },
           { kind: "param", name: "id", optional: false },
         ],
       ],
       [
-        "/docs/*",
+        "/docs/*+",
         [
-          { kind: "static", value: "docs" },
+          { kind: "static", value: "docs", optional: false, sensitive: true },
           { kind: "wildcard", required: true },
         ],
       ],
@@ -320,7 +320,7 @@ describe("route segments", () => {
   })
 
   test("supplied segments decide the match, and a pattern string still works", () => {
-    const literal = { routes: [{ id: "x", pattern: "/:id", segments: [{ kind: "static", value: ":id" }] }] } as const
+    const literal = { routes: [{ id: "x", pattern: "/:id", segments: [{ kind: "static", value: ":id", optional: false, sensitive: false }] }] } as const
     expect(parseRoute(literal, "/42")).toBeUndefined()
     expect(parseRoute({ routes: [{ id: "x", pattern: "/:id" }] }, "/42")?.params).toEqual({ id: "42" })
   })

@@ -8,6 +8,10 @@ import type { JsPropertyKey } from "./float-symbols"
 type Sort = "number" | "bool" | "unknown"
 type Slot = { readonly sort: Sort; readonly literals?: readonly Value[]; readonly nonzero?: boolean }
 type Ref = Extract<Value, { kind: "ref" }>
+// An unknown call can throw or diverge before the advertised write.
+// Offer that transfer to the invariant, but only an effect-complete
+// execution can witness the prefix of a later public call.
+export const replayableExit = (start: FlowState, exit: FlowState) => exit.concrete && !exit.gaps.size && start.effects === exit.effects
 const scalar = (v?: Value): Sort => (v && (v.kind === "number" || v.kind === "bool") && constOf(nullish(v)) === false ? v.kind : "unknown")
 const constant = (v: Value) => (v.kind === "number" || v.kind === "bool" ? constOf(v.scalar) : undefined)
 const promote = (a: Slot, b: Slot): Slot => {
@@ -50,22 +54,25 @@ export class ClassHistory {
   readonly #fields = new Map<number, Map<JsPropertyKey, Slot>>()
   readonly #stores = new Set<number>()
   readonly #persistent: Set<number>
-  readonly #bindings: readonly string[]
+  readonly #bindings: ReadonlySet<string>
   #revision = 0
 
   static async create(initial: FlowState, self: Ref, moduleBindings?: ReadonlySet<string>): Promise<ClassHistory> {
     const shared = moduleBindings ? [...initial.heap].flatMap(([id, object]) => (object.classObject ? [value({ kind: "ref", id })] : [])) : []
     const roots = [...initial.cells].flatMap(([key, item]) => (!moduleBindings || moduleBindings.has(key) ? [item] : []))
     roots.push(...shared)
+    // Foreign code can hold the object itself, even if initialization
+    // overwrites all its fields before the first exported call.
+    if (moduleBindings) for (const id of initial.escapedRefs) roots.push(value({ kind: "ref", id }))
     const persistent = await classRefGraph(initial, [self, ...roots])
-    const bindings = [...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && persistent.has(v.id)) ? [key] : []))
+    const bindings = new Set([...initial.cells].flatMap(([key, v]) => (!moduleBindings || moduleBindings.has(key) || (v.kind === "ref" && persistent.has(v.id)) ? [key] : [])))
     return new ClassHistory(initial, self, persistent, bindings)
   }
   private constructor(
     readonly initial: FlowState,
     readonly self: Ref,
     persistent: Set<number>,
-    bindings: readonly string[]
+    bindings: ReadonlySet<string>
   ) {
     this.#persistent = persistent
     this.#bindings = bindings
@@ -76,7 +83,7 @@ export class ClassHistory {
   }
 
   tracksBinding(cell: string): boolean {
-    return this.#bindings.includes(cell)
+    return this.#bindings.has(cell)
   }
 
   mutable(field: ClassField, owner: Ref, assigned: Value) {
@@ -117,9 +124,24 @@ export class ClassHistory {
     return this.#revision
   }
 
+  /** An opaque write creates an unknown cell or increments the heap
+   * version. These are precisely the two top cases in transfer. Join
+   * them directly instead of cloning and comparing a discarded heap. */
+  interfere({ cells, stores }: { cells: ReadonlySet<string>; stores: ReadonlySet<number> }): void {
+    let changed = false
+    for (const key of cells) if (this.#bindings.has(key)) changed = remember(this.#cells, key, { sort: "unknown" }) || changed
+    for (const id of stores)
+      if (this.#persistent.has(id) && !this.#stores.has(id)) {
+        this.#stores.add(id)
+        changed = true
+      }
+    if (changed) this.#revision++
+  }
+
   differs(from: FlowState, to: FlowState): boolean {
-    for (const key of this.#bindings) if (from.cells.get(key) !== to.cells.get(key)) return true
-    for (const id of this.#persistent) {
+    for (const key of from.cells.changesFrom(to.cells) ?? this.#bindings) if (this.#bindings.has(key) && from.cells.get(key) !== to.cells.get(key)) return true
+    for (const id of from.heap.changesFrom(to.heap) ?? this.#persistent) {
+      if (!this.#persistent.has(id)) continue
       const before = from.heap.get(id)
       const after = to.heap.get(id)
       if (before !== after && (!before || !after || !sameStore(before, after))) return true
@@ -129,13 +151,16 @@ export class ClassHistory {
 
   transfer(from: FlowState, to: FlowState): boolean {
     let changed = false
-    for (const key of this.#bindings) {
+    // Fork deltas include both sides of a branch, including deletions.
+    // If compaction detached a snapshot, compare the full retained store.
+    for (const key of from.cells.changesFrom(to.cells) ?? this.#bindings) {
+      if (!this.#bindings.has(key)) continue
       const before = from.cells.get(key)
       const next = to.cells.get(key)
       if (before !== next) changed = remember(this.#cells, key, changes(from, to, before, next)) || changed
     }
-    for (const id of this.#persistent) {
-      if (this.#stores.has(id)) continue
+    for (const id of from.heap.changesFrom(to.heap) ?? this.#persistent) {
+      if (!this.#persistent.has(id) || this.#stores.has(id)) continue
       const before = from.heap.get(id)
       const next = to.heap.get(id)
       if (before === next || (before && next && sameStore(before, next))) continue

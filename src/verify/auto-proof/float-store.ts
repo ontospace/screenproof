@@ -8,6 +8,20 @@ interface Layer<K, V> {
   readonly reinserted: ReadonlySet<K> | undefined
   readonly depth: number
   readonly base: ReadonlyMap<K, V>
+  readonly updates: number
+  misses: number
+  // This layer and all its ancestors are immutable. A point lookup
+  // index never supplies enumeration order or replaces the change log.
+  indexed?: ReadonlyMap<K, Change<V>>
+}
+
+const latestWrites = <K, V>(head: Layer<K, V>): ReadonlyMap<K, Change<V>> => {
+  const latest = new Map<K, Change<V>>()
+  for (let next: Layer<K, V> | undefined = head; next?.parent; next = next.parent) {
+    for (const [key, val] of next.indexed ?? next.changes) if (!latest.has(key)) latest.set(key, val)
+    if (next.indexed) break
+  }
+  return latest
 }
 
 export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
@@ -23,11 +37,29 @@ export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
   get(key: K): V | undefined {
     const changed = this.#changes.get(key)
     if (changed !== undefined) return changed === deleted ? undefined : changed
-    for (let layer = this.#parent; layer; layer = layer.parent) {
-      const prior = layer.changes.get(key)
-      if (prior !== undefined) return prior === deleted ? undefined : prior
+    const head = this.#parent
+    if (!head) return
+    // Native integer keys in the object heap are already cheap probes.
+    // Avoid building another Map per fork for these transient stores.
+    if (typeof key !== "string") {
+      for (let layer: Layer<K, V> | undefined = head; layer; layer = layer.parent) {
+        const prior = layer.changes.get(key)
+        if (prior !== undefined) return prior === deleted ? undefined : prior
+      }
+      return
     }
-    return undefined
+    // Charge construction against past parent-map probes. Short-lived
+    // lexical forks keep the sparse log until a repeated read pays for
+    // indexing it. Siblings share only sealed parent state.
+    if (!head.indexed && head.depth > 2 && head.misses >= head.updates) head.indexed = latestWrites(head)
+    let layer = head
+    for (; layer.parent; layer = layer.parent) {
+      const prior = (layer.indexed ?? layer.changes).get(key)
+      if (prior !== undefined) return prior === deleted ? undefined : prior
+      if (layer.indexed) break
+    }
+    if (layer !== head) head.misses += head.depth - layer.depth
+    return head.base.get(key)
   }
 
   has(key: K): boolean {
@@ -79,6 +111,8 @@ export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
         base: this.#parent?.base ?? (this.#changes as Map<K, V>),
         reinserted: this.#reinserted,
         depth: (this.#parent?.depth ?? 0) + 1,
+        updates: this.#parent ? this.#parent.updates + this.#changes.size : 0,
+        misses: 0,
       }
       this.#changes = new Map()
       this.#reinserted = undefined
@@ -92,10 +126,17 @@ export class ForkStore<K, V extends object> implements ReadonlyMap<K, V> {
   // Undefined means the two stores have no shared ancestor to compare.
   changesFrom(other: ForkStore<K, V>): Set<K> | undefined {
     if (this === other) return new Set()
-    const parents = new Set<Layer<K, V>>()
-    for (let p = this.#parent; p; p = p.parent) parents.add(p)
-    let common = other.#parent
-    while (common && !parents.has(common)) common = common.parent
+    // Advance the deeper branch to the same depth, then walk both
+    // parent links in lockstep. Different immutable bases cannot join.
+    let common = this.#parent
+    let peer = other.#parent
+    if (!common || !peer || common.base !== peer.base) return undefined
+    while (common.depth > peer.depth) common = common.parent!
+    while (peer.depth > common.depth) peer = peer.parent!
+    while (common !== peer && common && peer) {
+      common = common.parent
+      peer = peer.parent
+    }
     if (common === undefined) return undefined
     const changed = new Set<K>()
     for (const store of [this, other]) {

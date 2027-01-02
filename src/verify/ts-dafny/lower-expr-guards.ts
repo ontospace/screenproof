@@ -26,7 +26,7 @@ const irTypeFamily = (t: IrType): string | undefined => {
     case "set":
       return "set"
     case "map":
-      return "map"
+      return t.objectProperties ? "record" : "map"
     case "option":
       return "option"
     case "literal":
@@ -162,12 +162,18 @@ export const lowerConditionalValue = async (
   lower: (e: import("../../lang/ts").Expression, ctx: ExprLowerCtx) => IrExpr | Promise<IrExpr>
 ): Promise<IrExpr> => {
   const cond = await lowerJsCondition(await lower(node.condition, ctx), ctx)
-  const withGuard = (guard: IrExpr): ExprLowerCtx => {
-    const paths = extractNotNullGuardPaths(guard)
+  // A false disjunction evaluates both sides to false. Carry only facts
+  // entailed by the chosen branch. The selector remains a checked access.
+  const presentPaths = (guard: IrExpr, holds: boolean): readonly string[] => {
+    if (guard.kind === "unop" && guard.op === "!") return presentPaths(guard.expr, !holds)
+    if (guard.kind === "binop" && guard.op === (holds ? "&&" : "||")) return [...presentPaths(guard.left, holds), ...presentPaths(guard.right, holds)]
+    return holds ? extractNotNullGuardPaths(guard) : []
+  }
+  const withGuard = (holds: boolean): ExprLowerCtx => {
+    const paths = presentPaths(cond, holds)
     return paths.length ? { ...ctx, narrowedOptions: new Set([...(ctx.narrowedOptions ?? []), ...paths]) } : ctx
   }
-  const otherwise = cond.kind === "unop" && cond.op === "!" ? withGuard(cond.expr) : ctx
-  return { kind: "ternary", cond, thenExpr: await lower(node.whenTrue, withGuard(cond)), elseExpr: await lower(node.whenFalse, otherwise) }
+  return { kind: "ternary", cond, thenExpr: await lower(node.whenTrue, withGuard(true)), elseExpr: await lower(node.whenFalse, withGuard(false)) }
 }
 
 /** Rewrite operators and field/discriminant checks inside a contract expression. */

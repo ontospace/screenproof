@@ -25,7 +25,7 @@ type Payload =
   | { readonly kind: "promise"; readonly id: number }
   | { readonly kind: "regex"; readonly source: string; readonly flags: string }
   | { readonly kind: "iterator"; readonly length: Term; readonly sample: Value; readonly snapshot?: Value }
-  | { readonly kind: "known-object"; readonly callable?: boolean; readonly symbolMethod?: "for" | "keyFor"; readonly defaultHasInstance?: true }
+  | { readonly kind: "known-object"; readonly callable?: boolean; readonly symbolMethod?: "for" | "keyFor"; readonly defaultHasInstance?: true; readonly dateTime?: true }
   | { readonly kind: "opaque"; readonly truth: Term; readonly reason: string }
   | { readonly kind: "nil" }
 
@@ -46,6 +46,7 @@ export type ObjectState = {
   readonly additionalTypes?: readonly TsType[]
   readonly typedArrayLimit?: number
   readonly typedArrayKind?: string
+  readonly dateValue?: number
   enumeration?: import("./float-enumeration").Enumeration
   live?: { id: number; epoch: number }
   readonly isSet?: boolean
@@ -156,6 +157,7 @@ export interface RecursiveEdge {
   readonly captured: ReadonlyMap<string, Value>
 }
 export interface Frame {
+  readonly invocation?: CallNode
   readonly entry: FlowState
   readonly fn: Fn
   readonly params: readonly Value[]
@@ -300,7 +302,7 @@ const selectPayload = (guard: Term, yes: Value, no: Value): Value | undefined =>
   return undefined
 }
 
-const STEP_LIMIT = 18_000
+export const STEP_LIMIT = 18_000
 export class FloatModel {
   readonly prog: DataflowProgram
   readonly opts: AutoProofOptions
@@ -312,6 +314,7 @@ export class FloatModel {
   readonly runtimeCheck: boolean
   replayingInput = false
   replayStarted = false
+  compareInput?: (node: TsNode, op: string, a: Value, b: Value, result: Value, caller?: CallNode) => void
   readonly incompleteSites = new WeakSet<TsNode>()
   readonly classGaps = new Map<import("../../lang/ts").ClassLikeDeclaration, string>()
   readonly entered = new WeakSet<TsNode>()
@@ -336,7 +339,12 @@ export class FloatModel {
   hasClasses = false
   hasCommonJs = false
 
-  constructor(prog: DataflowProgram, opts: AutoProofOptions, runtimeCheck = false) {
+  constructor(
+    prog: DataflowProgram,
+    opts: AutoProofOptions,
+    runtimeCheck = false,
+    readonly reachabilityFiles?: ReadonlySet<import("../ast-utils").TsSourceFile>
+  ) {
     this.runtimeCheck = runtimeCheck
     this.prog = prog
     this.opts = opts
@@ -456,6 +464,11 @@ export class FloatModel {
   offer(s: FlowState, spec: ObSpec, frame?: Frame): void {
     if (frame?.secondary && spec.unreachable === true && !this.directHelpers.has(frame.fn)) return
     if (this.opts.enabledRuleIds !== undefined && !this.opts.enabledRuleIds.has(spec.code)) return
+    // Preserve the transfer, including calls back into the selected files.
+    // In a reachability-only run neither loopDemand nor reportFloatProgram
+    // consumes a foreign guard snapshot. Numeric caller obligations and
+    // termination dependents use their original, wider collection below.
+    if (this.reachabilityFiles && !this.reachabilityFiles.has(spec.node.getSourceFile())) return
     this.obligations.push({
       ...spec,
       state: snapshotObligation(s),

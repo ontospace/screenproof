@@ -1,6 +1,6 @@
 import { loopDemand } from "./float-safety-plan"
 import { projectArrayOperations } from "./float-local-arrays"
-import { auditBranches } from "./float-reachability"
+import { checkedPair, explainWithInputs, openGuard } from "./float-input-witness"
 import { demands } from "./float-demand"
 import { availableParallelism } from "node:os"
 // Report a site once. Positive proof claims require all modeled paths to discharge the same obligation.
@@ -438,6 +438,26 @@ export const reportFloatProgram = async (
     }
   }
   await Promise.all(Array.from({ length: Math.min(4, availableParallelism(), sites.length) }, solveSites))
+  // Replay only when a reachability diagnostic remains open or the
+  // caller asked to inspect the branch. Other properties keep their
+  // independent results, including gaps at the very same source line.
+  const open = new Map<TsNode, number>()
+  for (const [i, result] of completed.entries()) {
+    if (!result || result.findings.length !== 1 || result.findings[0]?.severity !== "inconclusive" || result.proved.length) continue
+    const paths = sites[i]![1]
+    if (openGuard(paths)) open.set(paths[0]!.node, i)
+  }
+  const evidence = m.opts.explainBranches || open.size ? await explainWithInputs(m, sources, files, m.opts.explainBranches ? undefined : new Set(open.keys())) : undefined
+  if (evidence)
+    for (const [node, i] of open) {
+      const claim = checkedPair(sites[i]![1], evidence.get(node))
+      if (claim) {
+        const result = emptyResults()
+        result.proved.push(claim)
+        result.coveredRuleIds.add("ts/unreachable-or-assertion-fail")
+        completed[i] = result
+      }
+    }
   for (const result of completed) {
     if (!result) continue
     out.findings.push(...result.findings)
@@ -460,5 +480,5 @@ export const reportFloatProgram = async (
       reason: "Auto-proof was cancelled before all obligations ran.",
       mitigation: "Run the analysis again without cancellation.",
     })
-  return m.opts.explainBranches ? { ...out, branches: await auditBranches(m, files) } : out
+  return m.opts.explainBranches && evidence ? { ...out, branches: [...evidence.values()].flat() } : out
 }

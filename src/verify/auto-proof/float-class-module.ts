@@ -1,7 +1,8 @@
 import { forEachChildAsync } from "../../lang/ts/async"
-import { ClassHistory } from "./float-class-history"
+import { ClassHistory, replayableExit } from "./float-class-history"
+import { externalWrites } from "./float-effects"
 import { markClassMissing } from "./float-class-entries"
-import { cloneFlow, symbolCell, value, type FloatModel, type Flow, type FlowState } from "./float-model"
+import { cloneFlow, symbolCell, value, type FloatModel, type FlowState } from "./float-model"
 import type { StatementHost } from "./float-stmt"
 import type { TsNode } from "../ast-utils"
 
@@ -26,7 +27,8 @@ const sharedBindings = async (m: FloatModel, s: FlowState, classes: readonly TsN
 /** Module-level singleton classes can be shared by unrelated public calls.
  * Replaying one proven write and closing later transfers gives both a
  * witnessable prefix and coverage for arbitrarily many calls. */
-export const classModuleHistory = async (host: StatementHost, module: FlowState, entries: (s: FlowState, history?: ClassHistory) => readonly Flow[] | Promise<readonly Flow[]>) => {
+type Entries = (s: FlowState, history?: ClassHistory, collect?: (exit: FlowState) => Promise<unknown>) => Promise<unknown>
+export const classModuleHistory = async (host: StatementHost, module: FlowState, projected: boolean, entries: Entries) => {
   const { model: m } = host
   const known = [...module.heap].filter(([, o]) => o.classObject !== undefined)
   const root = known[0]?.[0]
@@ -40,19 +42,41 @@ export const classModuleHistory = async (host: StatementHost, module: FlowState,
     known.map(([, store]) => store.classObject!.definition.node)
   )
   const history = await ClassHistory.create(module, value({ kind: "ref", id: root }) as Extract<ReturnType<typeof value>, { kind: "ref" }>, bindings)
-  const initial = await entries(cloneFlow(module), history)
-  let replayed = 0
-  for (const path of initial) {
-    history.transfer(module, path.state)
-    if (replayed >= 4 || !path.state.concrete || path.state.gaps.size > 0 || !history.differs(module, path.state)) continue
-    replayed++
-    for (const next of await entries(cloneFlow(path.state), history)) history.transfer(path.state, next.state)
+  // Disjoint module cells do not imply disjoint environments. Calls to
+  // foreign code can still invoke retained callbacks and modify objects
+  // that escaped at startup or in an earlier entry. Include the abstract
+  // interference step in the fixed point, never in the witness prefix.
+  const environment = async (source: FlowState) => {
+    if (!(source.escapedRefs.size || source.escapedFns.size || (projected && source.heap.externalIds().size))) return
+    history.interfere(await externalWrites(m, source))
+  }
+  const transfer = async (source: FlowState, next: FlowState) => {
+    history.transfer(source, next)
+    if (next.escapedRefs !== source.escapedRefs || next.escapedFns !== source.escapedFns) await environment(next)
+  }
+  await environment(module)
+  // Transfer joins into the next abstract head. It never changes the
+  // current head, so an exit can join as soon as its entry completes.
+  // Keep exactly the same concrete prefixes in traversal order.
+  const replay: FlowState[] = []
+  await entries(cloneFlow(module), history, async (exit) => {
+    await transfer(module, exit)
+    if (replay.length < 4 && replayableExit(module, exit) && history.differs(module, exit)) replay.push(exit)
+  })
+  const discarded = () => m.opts.signal?.aborted || (m.exhausted && !m.compactPaths)
+  for (const state of replay) {
+    if (discarded()) return
+    await entries(cloneFlow(state), history, async (next) => await transfer(state, next))
   }
   if (!history.widened) return
   for (let i = 0; i < 4; i++) {
-    if (m.opts.signal?.aborted) return
+    if (discarded()) return
     const revision = history.revision
-    for (const head of history.heads(m)) for (const path of await entries(head, history)) history.transfer(head, path.state)
+    for (const head of history.heads(m)) {
+      if (discarded()) return
+      await environment(head)
+      await entries(head, history, async (next) => await transfer(head, next))
+    }
     if (revision === history.revision) return
   }
   for (const [, store] of known)

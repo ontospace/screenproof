@@ -190,7 +190,13 @@ export const replayInputs = async (mod: IrModule, fn: IrFunction, raw?: string):
         values = [new Set<Value>(), ...(await down(type.elem)).slice(0, 8).map((v) => new Set([v]))]
         break
       case "map": {
-        if (type.objectProperties) break
+        if (type.objectProperties) {
+          const keys = (await down(type.key)).filter((key): key is string => typeof key === "string")
+          const items = await down(type.value)
+          values = [{}, ...Array.from(products([keys, items], 32), ([k, v]) => Object.fromEntries([[k, v]]))]
+          if (items.length && keys.length > 1) values.push(Object.fromEntries(keys.map((k) => [k, items[0]])))
+          break
+        }
         const keys = (await down(type.key)).slice(0, 16)
         const items = (await down(type.value)).slice(0, 12)
         const pairs = products([keys, items], 32)

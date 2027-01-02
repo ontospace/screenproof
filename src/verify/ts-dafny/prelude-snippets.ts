@@ -1,4 +1,5 @@
 import { JS_VALUE_PRELUDE } from "./js-value-model"
+import { RECORD_KEY_PRELUDE } from "./record-key-model"
 // Self-contained helpers for the TypeScript model. Bayleaf checks the emitted definitions with the module.
 import { lowerCaseDefinition, upperCaseDefinition, UTF16_CASE_DECODER } from "./case-conversion"
 import { NUMBER_ORDER_INFINITY, NUMBER_ORDER_UNIT, NUMBER_ORDER_NAN, numberOrderCode } from "./number-order"
@@ -7,6 +8,7 @@ import { INTEGER_FLOAT_PRELUDE } from "./number-rounding"
 import { UTF16_PRELUDE } from "./utf16-model"
 export const PRELUDE_SNIPPETS: Readonly<Record<string, { readonly deps: readonly string[]; readonly code: string }>> = {
   ...JS_VALUE_PRELUDE,
+  ...RECORD_KEY_PRELUDE,
   ...UTF16_PRELUDE,
   ...INTEGER_FLOAT_PRELUDE,
   ...NATIVE_FLOAT_PRELUDE,

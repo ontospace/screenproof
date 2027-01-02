@@ -2,6 +2,7 @@ import { mapAsync } from "../../lang/ts/async"
 import { invokeObservation, type Observation } from "./lower-observation"
 import type { FlatMapProjection } from "./literal-flat-map"
 import { callbackContext, conditionalArrayCallback } from "./lower-array-presence"
+import { indexedOrBlock, lowerMappedCallback } from "./lower-array-callback"
 import { liftReferenceOption } from "./reference-targets"
 import { lowerJsCondition } from "./lower-js-condition"
 import { ownRecordProperty, projectAccess, requiredReceiver } from "./projection"
@@ -20,6 +21,8 @@ import { inferExprType, isMapExpr, isOptionExpr, isSetExpr, lowerArrayIsArray, l
 import { lowerMathCall, lowerMethodArguments, lowerMethodCall, lowerNumberStaticCall, lowerSameValueCall, lowerStringConversion } from "./lower-methods"
 import { lowerReferenceArrayEdit } from "./lower-reference-array-edit"
 import { lowerMapConstruction } from "./lower-reference-map"
+import { literalOwnKeys } from "./lower-key-literals"
+import { lowerRecordOperation } from "./lower-record-keys"
 import { lowerScalarSetCopy } from "./lower-reference-set"
 import { extractNotNullGuardPaths, substExprDeep } from "./lower-soundness"
 import { PRIM_BIGINT, PRIM_INT, resolveTypeAlias, type TypeEnv } from "./lower-types"
@@ -138,15 +141,9 @@ const lowerArrayHigherOrder = async (node: import("../../lang/ts").CallExpressio
   return conditionalArrayCallback(method, target, paramName, k, inBounds, bodyIr, child, input)
 }
 
-const isFreshArrayCopy = (ts: TsModule, obj: TsExpression): boolean => {
-  if (ts.isArrayLiteralExpression(obj)) return true
-  if (ts.isCallExpression(obj) && ts.isPropertyAccessExpression(obj.expression)) {
-    const m = obj.expression.name.text
-    return m === "slice" || m === "concat" || m === "filter" || m === "map" || m === "flatMap" || m === "toReversed"
-  }
-  return false
-}
-
+const isFreshArrayCopy = (ts: TsModule, obj: TsExpression): boolean =>
+  ts.isArrayLiteralExpression(obj) ||
+  (ts.isCallExpression(obj) && ts.isPropertyAccessExpression(obj.expression) && ["slice", "concat", "filter", "map", "flatMap", "toReversed"].includes(obj.expression.name.text))
 const lowerIntrinsicCall = async (ref: IntrinsicRef, args: readonly IrExpr[], ctx: ExprLowerCtx): Promise<IrExpr | undefined> => {
   const { owner, member } = ref
   if ((owner === "BigInt" || owner === "Number") && member === undefined && args.length === 1) {
@@ -160,25 +157,26 @@ const lowerIntrinsicCall = async (ref: IntrinsicRef, args: readonly IrExpr[], ct
   if (owner === "Number" && member !== undefined) return await lowerNumberStaticCall(member, args, ctx)
   if (owner === "Object" && member === "is") return (args.length === 2 ? lowerUtf16SameValue(args[0]!, args[1]!, ctx) : undefined) ?? lowerSameValueCall(args)
   if (owner === "Object" && member === "hasOwn" && args.length === 2) return await ownRecordProperty(args[0]!, args[1]!, ctx)
+  if (owner === "Object" && args.length === 1 && (member === "keys" || member === "fromEntries")) return lowerRecordOperation(member, args[0]!, ctx)
   if (owner === "Array" && member === "isArray" && args.length === 1) return await lowerArrayIsArray(args[0]!, ctx)
   return undefined
 }
-
 const lowerIntrinsicConstant = (ref: IntrinsicRef | undefined): IrExpr | undefined => {
   if (ref === undefined) return undefined
   if (ref.owner === "undefined" && ref.member === undefined) return { kind: "null", isUndefined: true }
   const value = intrinsicNumber(ref)
-  if (value === undefined) return undefined
-  return Number.isSafeInteger(value) ? { kind: "int", value } : { kind: "real", value, raw: String(value) }
+  return value === undefined ? undefined : Number.isSafeInteger(value) ? { kind: "int", value } : { kind: "real", value, raw: String(value) }
 }
-
 const lowerMemberCall = async (node: import("../../lang/ts").CallExpression, obj: TsExpression, method: string, target: IrExpr, ctx: ExprLowerCtx): Promise<IrExpr> => {
   const operandCtx = { ...ctx, expectedType: undefined }
   if (["every", "some", "map", "filter", "reduce", "find", "findIndex", "flatMap"].includes(method)) {
     const receiver = requiredReceiver(target, ctx)
     const array = resolveTypeAlias(inferExprType(receiver, operandCtx), ctx.typeDecls)
     ctx.readArraySlot?.(array.kind === "seq" ? array.elem : { kind: "unknown" })
-    const ho = await lowerArrayHigherOrder(node, method, receiver, operandCtx)
+    const ho =
+      method === "map" && indexedOrBlock(node.arguments[0], ctx)
+        ? await lowerMappedCallback(node, receiver, ctx, lowerTsExpr)
+        : await lowerArrayHigherOrder(node, method, receiver, operandCtx)
     if (ho !== undefined) return ho
   } else {
     const args = await lowerMethodArguments(method, target, node.arguments, operandCtx, lowerTsExpr)
@@ -205,6 +203,10 @@ const lowerCallExpr = async (node: import("../../lang/ts").CallExpression, ctx: 
   if (ctx.observation?.bound && ctx.observation.call === node) return invokeObservation(ctx, await lowerTsExpr(node.arguments[0]!, operandCtx))
   const intrinsic = await ctx.resolveIntrinsic?.(node.expression)
   if (intrinsic !== undefined) {
+    if (intrinsic.owner === "Object" && intrinsic.member === "keys" && node.arguments.length === 1) {
+      const literal = await literalOwnKeys(node.arguments[0]!, operandCtx, lowerTsExpr)
+      if (literal) return literal
+    }
     const args = await mapAsync(node.arguments, async (a) => await lowerTsExpr(a, operandCtx))
     const lowered = await lowerIntrinsicCall(intrinsic, args, ctx)
     if (lowered !== undefined) return lowered
@@ -379,8 +381,8 @@ export const lowerTsExpr = async (expr: TsExpression, ctx: ExprLowerCtx): Promis
       const leftIr = await lowerTsExpr(expr.left, ctx)
       const rightIr = await lowerTsExpr(expr.right, ctx)
       if (op === "in") {
-        const rt = inferExprType(rightIr, ctx)
-        if (rt.kind !== "set" && rt.kind !== "map" && !isMapExpr(rightIr, ctx) && !isSetExpr(rightIr, ctx)) {
+        const rt = resolveTypeAlias(inferExprType(rightIr, ctx), ctx.typeDecls)
+        if (rt.kind === "map" ? rt.objectProperties : rt.kind !== "set" && !isMapExpr(rightIr, ctx) && !isSetExpr(rightIr, ctx)) {
           ctx.addTrustNote({
             name: expr.getText().slice(0, 40),
             reason: 'JS "in" operator checks property keys, not array/seq values; only Set/Map membership can be soundly lowered.',

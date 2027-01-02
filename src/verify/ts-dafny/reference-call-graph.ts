@@ -1,5 +1,6 @@
 import { mapAsync } from "../../lang/ts/async"
 import { lowerExpressionMethods } from "./expression-methods"
+import { projectKeyInputs } from "./key-input-projection"
 import type { ExprLowerCtx } from "./lower-expr"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import { expandReferenceCalls } from "./reference-calls"
@@ -13,7 +14,9 @@ import type { IrFunction, TrustBoundaryNote } from "./types"
 export const lowerReferenceCalls = async (
   functions: readonly IrFunction[],
   contexts: ReadonlyMap<string, ExprLowerCtx>,
-  trustNotes: TrustBoundaryNote[]
+  trustNotes: TrustBoundaryNote[],
+  inputRefinements: ReadonlyMap<string, number>,
+  helpers: readonly IrFunction[]
 ): Promise<IrFunction[]> => {
   const originals = new Map(functions.map((fn) => [fn.dafnyName, fn]))
   const shapes = createReferenceShapes(functions[0] ? contexts.get(functions[0].dafnyName)?.typeDecls : undefined)
@@ -48,6 +51,12 @@ export const lowerReferenceCalls = async (
         if (part.kind === "quant") for (const binding of part.vars) used.add(binding.name)
       })
   }
+  const referenced = new Set(callers.keys())
+  for (const helper of helpers)
+    for (const expr of functionExpressions(helper))
+      visitDistinctExpressions(expr, (e) => {
+        if (e.kind === "call") referenced.add(e.name)
+      })
   let sequence = 0
   const fresh = (prefix: string): string => {
     let name: string
@@ -94,11 +103,15 @@ export const lowerReferenceCalls = async (
   const composedFunctions = await mapAsync(functions, async (fn) => {
     const ctx = context(fn)
     const preview = previews.get(fn.dafnyName)!
-    if (!localArrayEdits.has(fn.dafnyName) && ![...(calls.get(fn.dafnyName) ?? [])].some((name) => selected.has(name))) return finish(preview, "unsupported-stmt")
+    const lower = async (candidate: IrFunction): Promise<IrFunction> => {
+      const root = referenced.has(fn.dafnyName) ? candidate : await projectKeyInputs(candidate, ctx, inputRefinements.get(fn.dafnyName), fresh)
+      return finish(root === fn ? preview : await lowerReferenceIdentity(root, ctx), "unsupported-stmt")
+    }
+    if (!localArrayEdits.has(fn.dafnyName) && ![...(calls.get(fn.dafnyName) ?? [])].some((name) => selected.has(name))) return await lower(fn)
     const composed = await expandReferenceCalls(proveScalarCongruence(fn, ctx, find), ctx, find, expand, fresh)
     if (composed.reason !== undefined) return finish(composed, "unlowerable-call")
     for (const note of composed.fn.trustNotes) if (!fn.trustNotes.includes(note)) trustNotes.push(note)
-    return finish(composed.fn === fn ? preview : await lowerReferenceIdentity(composed.fn, ctx), "unsupported-stmt")
+    return await lower(composed.fn)
   })
   return lowerExpressionMethods(composedFunctions, fresh, functions[0] && contexts.get(functions[0].dafnyName)?.typeDecls)
 }

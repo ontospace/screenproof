@@ -47,7 +47,10 @@ export const finiteOperations = (model: FiniteRun) => ({
     const result = checkAlgebraLaws(input)
     return model(["algebra", input, result], result, result.checkedLaws)
   },
-  routes: (input: Parameters<typeof verifyRouteTable>[0]) => model(["routes", input], verifyRouteTable(input), input.routes.length),
+  routes: (input: Parameters<typeof verifyRouteTable>[0]) => {
+    const result = verifyRouteTable(input)
+    return model(["routes", input], result, result.stateCount)
+  },
   locales: (input: Parameters<typeof verifyI18nCatalogs>[0]) => {
     const result = verifyI18nCatalogs(input)
     return model(["locales", input, result.localeProfiles], result, result.checkedObligations)

@@ -112,9 +112,10 @@ export const createModuleContext = async (
     const findings: ContractFinding[] = [...parsed.findings]
     const annotations = await configureTypeAnnotations(ts, sf, parsed, env, findings)
     const entries = collectFnEntries(ts, sf, parsed)
-    const throwingFns = collectThrowingFunctions(
+    const throwingFns = await collectThrowingFunctions(
       ts,
-      entries.map((e) => ({ name: e.name, body: e.fn.body }))
+      entries.map((e) => ({ name: e.name, body: e.fn.body })),
+      intrinsics.resolve
     )
     const prefix = index === 0 ? "" : "spImport" + index + "_"
     const fnNameMap = new Map(entries.map((e) => [e.name, fresh(prefix + e.name)]))

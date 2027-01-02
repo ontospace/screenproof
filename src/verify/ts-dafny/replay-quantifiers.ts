@@ -34,7 +34,11 @@ const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, b
   }
   search(guard)
   const passiveProjection = (e: IrExpr): boolean =>
-    e.kind === "var" || e.kind === "result" || (e.kind === "field" && passiveProjection(e.target)) || (e.kind === "old" && passiveProjection(e.expr))
+    e.kind === "var" ||
+    e.kind === "result" ||
+    (e.kind === "field" && passiveProjection(e.target)) ||
+    (e.kind === "old" && passiveProjection(e.expr)) ||
+    (element && e.kind === "index" && e.index.kind === "var" && passiveProjection(e.target))
   const range = (name: string, env: Scope): Iterable<Value> => {
     for (const domain of domains) {
       if (domain.left.kind !== "var" || domain.left.name !== name || !passiveProjection(domain.right)) continue
@@ -42,6 +46,10 @@ const replayFiniteKeys = (variables: Quant["vars"], guard: IrExpr | undefined, b
         const collection = evaluate(domain.right, env)
         if (collection instanceof Map && collection.size < 8192) return collection.keys()
         if (collection instanceof Set && collection.size < 8192) return collection.values()
+        // Model-generated record refinements quantify over exactly the own
+        // enumerable strings, including entries whose value is undefined.
+        if (element && collection && typeof collection === "object" && !(collection instanceof Map) && !(collection instanceof Set) && !Array.isArray(collection))
+          return Object.keys(collection)
       } catch {
         continue
       }

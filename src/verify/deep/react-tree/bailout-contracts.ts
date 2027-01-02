@@ -1,6 +1,6 @@
 import { verifyUpdaterFrames } from "./updater-proof"
 import { registeredEvent } from "../../react/host-events"
-import { runTreePass } from "./pass"
+import { checksRule, runTreePass } from "./pass"
 import { privateSnapshot } from "../../react/ref-projection"
 import { applyBatch, render } from "../../react/lifecycle"
 import { describeValue, fork, literal, type RunState, type RuntimeEvent } from "../../react/model"
@@ -212,14 +212,15 @@ const checkEventUpdaters = async (path: TreePath, evidence: DeepEvidence, opts: 
 
 export const verifyBailoutContracts = async (files: readonly ReactTreeSourceFile[], opts: ReactTreeDeepOptions = {}): Promise<ReactTreeCheckResult> =>
   runTreePass(files, opts, "identity-leak", [PURE, PROVIDER, RENDER, "react-memo-unsafe-comparator", "react-reducer-inplace-mutation-bailout"], async (source, evidence) => {
-    await verifyUpdaterFrames(source.program, evidence, opts)
+    const reducers = checksRule(opts, "react-reducer-inplace-mutation-bailout")
+    if (reducers) await verifyUpdaterFrames(source.program, evidence, opts)
     for (const path of source.paths) {
       for (const fiber of path.fibers) {
-        await checkHooks(fiber, evidence, opts)
-        await renderAdjustment(fiber, opts, evidence)
-        await noSideEffects(fiber, opts, evidence)
-        await checkMemo(fiber, evidence, opts)
+        if (reducers) await checkHooks(fiber, evidence, opts)
+        if (checksRule(opts, RENDER)) await renderAdjustment(fiber, opts, evidence)
+        if (checksRule(opts, PURE) || checksRule(opts, PROVIDER)) await noSideEffects(fiber, opts, evidence)
+        if (checksRule(opts, "react-memo-unsafe-comparator")) await checkMemo(fiber, evidence, opts)
       }
-      await checkEventUpdaters(path, evidence, opts)
+      if (reducers) await checkEventUpdaters(path, evidence, opts)
     }
   })

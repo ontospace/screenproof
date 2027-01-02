@@ -1,4 +1,5 @@
 import { sourceWitness } from "./contract-findings"
+import { observesKeyOrder } from "./reference-key-order"
 import { instDecl } from "./lower-type-shapes"
 import { owned, ownProperty, unowned } from "./record-own-properties"
 import { absentMetadata, call, createReferenceShapes, integer, metadataOf, nullId, seq, undefinedId, type ReferenceShape } from "./reference-shapes"
@@ -21,7 +22,9 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
   if (!values) return undefined
 
   const declarations = new Map(mod.types.map((decl) => [decl.name, decl]))
-  const { resolve, shapeOf } = createReferenceShapes(declarations)
+  const { resolve, shapeOf } = createReferenceShapes(declarations, observesKeyOrder(fn))
+  const mapEntries = (value: Value): [Value, Value][] | undefined =>
+    value instanceof Map ? [...value] : value && typeof value === "object" && !(value instanceof Set) && !Array.isArray(value) ? Object.entries(value) : undefined
   const missing = (value: null | undefined): IrExpr => ({ kind: "null", isUndefined: value === undefined })
   const all = <T>(items: readonly (T | undefined)[]): readonly T[] | undefined => (items.every((item): item is T => item !== undefined) ? items : undefined)
 
@@ -72,9 +75,11 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
       }
       return undefined
     }
-    if (value instanceof Map && t.kind === "map" && !t.objectProperties) {
+    if (t.kind === "map" && value instanceof Map !== !!t.objectProperties) {
+      const pairs = mapEntries(value)
+      if (!pairs) return undefined
       const entries = all(
-        Array.from(value, ([key, item]) => {
+        pairs.map(([key, item]) => {
           const k = encode(key, t.key)
           const v = encode(item, t.value)
           return k && v ? { key: k, value: v } : undefined
@@ -122,9 +127,11 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
       const items = all(Array.from(value, (item) => shadow(item, form.edge!.shape)))
       if (!items) return undefined
       children = [seq(items)]
-    } else if (form.kind === "map" && form.edge && value instanceof Map) {
+    } else if (form.kind === "map" && form.edge) {
+      const pairs = mapEntries(value)
+      if (!pairs) return undefined
       const entries = all(
-        Array.from(value, ([key, item]) => {
+        pairs.map(([key, item]) => {
           const k = encode(key, form.key)
           const v = shadow(item, form.edge!.shape)
           return k && v ? { key: k, value: v } : undefined
@@ -132,6 +139,12 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
       )
       if (!entries) return undefined
       children = [{ kind: "map", entries }]
+    }
+    if (shape.orderSlot) {
+      const pairs = mapEntries(value)
+      if (!pairs || pairs.some(([key]) => typeof key !== "string")) return undefined
+      const keys = Object.keys(Object.fromEntries(pairs as [string, Value][]))
+      children = [...children, seq(keys.map((value) => ({ kind: "string", value })))]
     }
     const slots = all(children)
     return slots && slots.length === shape.slots.length ? metadataOf(shape, integer(id), slots) : undefined
@@ -141,10 +154,14 @@ export const referenceWitness = async (mod: IrModule, fn: IrFunction, name: stri
   const metadataArgs: IrExpr[] = []
   for (const [i, param] of source.params.entries()) {
     const value = values[i]
-    const payload = encode(value, param.type)
+    // Candidates satisfy the full source type. Encode the fields of the
+    // lowered parameter, including any projection of an entry record.
+    const wire = fn.params[i]
+    if (!wire || wire.name !== param.name) return undefined
+    const payload = encode(value, wire.type)
     if (!payload) return undefined
     payloadArgs.push(payload)
-    const shape = shapeOf(param.type)
+    const shape = shapeOf(wire.type)
     if (shape) {
       const metadata = shadow(value, shape)
       if (!metadata) return undefined

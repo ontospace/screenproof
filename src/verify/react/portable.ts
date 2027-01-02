@@ -97,6 +97,7 @@ const exploreComponent = async (base: Runtime, opts: Options): Promise<ReactVeri
   const renderLoops: EffectTerminationLattice[] = []
   const rt: Runtime = {
     ...base,
+    captureDependencies: true,
     onRenderLimit: (state, update) => {
       const guards = [...state.choices.values()]
       const witness = findPathWitness(guards)

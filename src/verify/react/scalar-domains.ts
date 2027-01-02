@@ -1,7 +1,6 @@
 import { all, any, literal, not, term, type Scalar, type Term } from "../auto-proof/float-terms"
-import { isV4Uuid } from "./evidence"
+import { isV4Uuid, replayValue } from "./evidence"
 import { literal as js, type Atom, type Choice, type Value } from "./model"
-import { calc, concrete } from "./values"
 
 // String equality needs one representative for each literal, plus one fresh
 // value per input (they can all differ). UUID inputs may alias arbitrary
@@ -82,12 +81,7 @@ export class ScalarDomains {
   }
 }
 
-export const replayValue = (v: Value, assignments: ReadonlyMap<string, Value>): Value => {
-  const value = concrete(v)
-  if (value.kind === "atom") return assignments.get(value.id) ?? value
-  if (value.kind === "calc") return calc(value.op, ...value.args.map((arg) => replayValue(arg, assignments)))
-  return value
-}
+export { replayValue }
 
 export const replayPredicates = (predicates: readonly Choice[], assignments: ReadonlyMap<string, Value>): boolean =>
   predicates.every(({ test, positive }) => {

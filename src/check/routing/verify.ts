@@ -1,333 +1,211 @@
-// P7 declarative RouteTable verifier (shadowing, ambiguity, auth-gate reachability, redirect allowlist, round-trip).
-import { always, both, searchCondition } from "./condition"
-import { isRouteReportClean, sameSegmentCount, shadowsEarlier } from "./rules"
-import { optionalVariants, publicSegments, routeSegments, splitPattern } from "./segments"
-import type { ParsedRoute, RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteSegment, RouteTable } from "./types"
+// P7 route language, dispatch, auth, redirect and round-trip checks.
+import { always, both, negate, never, type RouteCondition } from "./condition"
+import { active, checkDispatch, possible } from "./dispatch"
+import { byOwner, ownerKey } from "./machine"
+import { formatRoute, matchingRoutes, parseRoute } from "./paths"
+import { isRouteReportClean } from "./rules"
+import type { RoundTripCase, RoundTripReport, RouteEntry, RouteFinding, RouteReport, RouteTable } from "./types"
 
-type Segment = RouteSegment
+export { parseRoute, formatRoute }
 
-const splitPath = (raw: string): string[] => {
-  const clean = raw.split("?")[0]?.split("#")[0] ?? raw
-  return clean.split("/").filter((s) => s.length > 0)
+interface Redirect {
+  readonly to: RouteEntry
+  readonly when: RouteCondition
 }
 
-const matchVariant = (segments: readonly Segment[], pathParts: readonly string[]): Record<string, string> | undefined => {
-  const params: Record<string, string> = {}
-  for (const [i, seg] of segments.entries()) {
-    if (seg.kind === "wildcard") {
-      params["*"] = pathParts.slice(i).map(decodeURIComponent).join("/")
-      return params
-    }
-    const part = pathParts[i]
-    if (part === undefined) return undefined
-    if (seg.kind === "param") params[seg.name] = decodeURIComponent(part)
-    else if (part !== seg.value) return undefined
-  }
-  return segments.length === pathParts.length ? params : undefined
-}
-
-const matchSegments = (segments: readonly Segment[], pathParts: readonly string[]): Record<string, string> | undefined => {
-  for (const variant of optionalVariants(segments)) {
-    const params = matchVariant(variant, pathParts)
-    if (params !== undefined) return params
-  }
-  return undefined
-}
-
-const isRouteGroup = (part: string): boolean => part.startsWith("(") && part.endsWith(")")
-
-const qualifiedSegments = (segments: readonly Segment[], pathParts: readonly string[]): readonly Segment[] | undefined => {
-  let index = 0
-  for (const segment of segments) {
-    const actual = pathParts[index]
-    if (segment.kind === "group") {
-      if (actual !== undefined && isRouteGroup(actual)) {
-        if (actual !== segment.value) return undefined
-        index += 1
-      }
-    } else if (segment.kind === "wildcard") {
-      if (pathParts.slice(index).some(isRouteGroup)) return undefined
-      index = pathParts.length
-    } else if (actual !== undefined) {
-      if (isRouteGroup(actual)) return undefined
-      index += 1
-    }
-  }
-  if (pathParts.slice(index).some(isRouteGroup)) return undefined
-  return segments.filter((segment) => segment.kind !== "group")
-}
-
-/** Parse a concrete URL path against a `RouteTable` in declaration order. */
-export const parseRoute = (table: RouteTable, path: string): ParsedRoute | undefined => {
-  const parts = splitPath(path)
-  for (const route of table.routes) {
-    const qualified = route.qualifiedPattern !== undefined && parts.some(isRouteGroup)
-    const segments = qualified ? qualifiedSegments(route.qualifiedSegments ?? splitPattern(route.qualifiedPattern!), parts) : routeSegments(route)
-    if (segments === undefined) continue
-    const params = matchSegments(segments, qualified ? parts.filter((part) => !isRouteGroup(part)) : parts)
-    if (params !== undefined) return { routeId: route.id, pattern: route.pattern, params }
-  }
-  return undefined
-}
-
-/** Format a route pattern with concrete parameter values. */
-export const formatRoute = (pattern: string, params: Readonly<Record<string, string>>): string => formatSegments(publicSegments(pattern), pattern, params)
-
-const formatSegments = (segs: readonly Segment[], pattern: string, params: Readonly<Record<string, string>>): string => {
-  if (segs.length === 0) return "/"
-  const out: string[] = []
-  for (const seg of segs) {
-    if (seg.kind === "static" || seg.kind === "group") out.push(seg.value)
-    else if (seg.kind === "wildcard") {
-      const val = params["*"] ?? ""
-      if (val.length > 0) out.push(...val.split("/").map(encodeURIComponent))
-    } else {
-      const val = params[seg.name]
-      if (val === undefined) {
-        if (!seg.optional) throw new Error(`Missing required route param ":${seg.name}" for pattern "${pattern}".`)
-      } else {
-        out.push(encodeURIComponent(val))
-      }
-    }
-  }
-  return `/${out.join("/")}`
-}
-
-const variantsOverlap = (a: readonly Segment[], b: readonly Segment[]): boolean => {
-  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-    const sa = a[i]
-    const sb = b[i]
-    if (sa?.kind === "wildcard" || sb?.kind === "wildcard") return true
-    if (sa === undefined || sb === undefined) return false
-    if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
-  }
-  return true
-}
-
-const patternsOverlap = (a: readonly Segment[], b: readonly Segment[]): boolean => {
-  const others = optionalVariants(b)
-  return optionalVariants(a).some((variant) => others.some((other) => variantsOverlap(variant, other)))
-}
-
-const variantSubsumes = (earlier: readonly Segment[], later: readonly Segment[]): boolean => {
-  for (let i = 0; i < Math.max(earlier.length, later.length); i += 1) {
-    const se = earlier[i]
-    const sl = later[i]
-    if (se?.kind === "wildcard") return true
-    if (se === undefined || sl === undefined || sl.kind === "wildcard") return false
-    if (se.kind === "static" && (sl.kind !== "static" || sl.value !== se.value)) return false
-  }
-  return true
-}
-
-const subsumes = (earlier: readonly Segment[], later: readonly Segment[]): boolean => {
-  const covers = optionalVariants(earlier)
-  return optionalVariants(later).every((variant) => covers.some((cover) => variantSubsumes(cover, variant)))
-}
-
-const isOptional = (segment: Segment): boolean => "optional" in segment && segment.optional === true
-
-const isExactSameShape = (a: readonly Segment[], b: readonly Segment[]): boolean => {
-  if (!sameSegmentCount(a.length, b.length)) return false
-  for (let i = 0; i < a.length; i += 1) {
-    const sa = a[i]
-    const sb = b[i]
-    if (sa === undefined || sb === undefined) return false
-    if (sa.kind !== sb.kind || isOptional(sa) !== isOptional(sb)) return false
-    if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
-  }
-  return true
-}
-
-const isExternalUrl = (target: string): boolean => /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.startsWith("//")
-
-const checkRedirectTarget = (
+const checkTarget = (
   route: RouteEntry,
   target: string,
   kind: "redirectTo" | "authRedirect",
-  routeById: ReadonlyMap<string, RouteEntry>,
+  byId: ReadonlyMap<string, RouteEntry>,
   table: RouteTable,
-  findings: RouteFinding[]
-): void => {
+  findings: RouteFinding[],
+  reachable: RouteCondition = active(route)
+): Redirect[] => {
+  const routeId = route.id
   if (target.toLowerCase().startsWith("javascript:") || target.toLowerCase().startsWith("data:")) {
-    findings.push({
-      severity: "error",
-      code: "disallowed-redirect",
-      routeId: route.id,
-      message: `Route "${route.id}" ${kind} uses unsafe scheme "${target}".`,
-    })
-    return
+    findings.push({ severity: "error", code: "disallowed-redirect", routeId, message: `Route "${route.id}" ${kind} uses unsafe scheme "${target}".` })
+    return []
   }
-  if (isExternalUrl(target)) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.startsWith("//")) {
     const allowed = table.allowedRedirectOrigins ?? []
-    const ok = allowed.some((origin) => target === origin || target.startsWith(`${origin}/`) || target.startsWith(`${origin}?`))
-    if (!ok) {
+    if (!allowed.some((origin) => target === origin || target.startsWith(`${origin}/`) || target.startsWith(`${origin}?`))) {
       findings.push({
         severity: "error",
         code: "disallowed-redirect",
-        routeId: route.id,
+        routeId,
         message: `Route "${route.id}" ${kind} "${target}" is not in allowedRedirectOrigins.`,
       })
     }
-    return
+    return []
   }
-  // Internal target: either a routeId or a path matching an existing route.
-  const matched = routeById.has(target) ? undefined : parseRoute(table, target)
-  const targetRoute = routeById.get(target) ?? (matched !== undefined ? routeById.get(matched.routeId) : undefined)
-  if (targetRoute === undefined) {
+
+  const direct = byId.get(target)
+  const candidates = direct ? [direct] : matchingRoutes(table, target).map((hit) => hit.route)
+  const edges: Redirect[] = []
+  let free = reachable
+  for (const to of candidates) {
+    const when = both(free, active(to))
+    free = both(free, negate(active(to)))
+    if (!possible(when)) continue
+    edges.push({ to, when })
+    if (kind === "authRedirect" && to.requiresAuth) {
+      findings.push({
+        severity: "error",
+        code: "protected-auth-target",
+        routeId,
+        relatedRouteId: to.id,
+        message: `Protected route "${route.id}" authRedirect targets "${to.id}" which also requires auth.`,
+      })
+    }
+  }
+  if (possible(free)) {
     findings.push({
       severity: "error",
       code: "dangling-redirect",
-      routeId: route.id,
-      message: `Route "${route.id}" ${kind} "${target}" does not match any declared route.`,
-    })
-    return
-  }
-  if (kind === "authRedirect" && targetRoute.requiresAuth === true) {
-    findings.push({
-      severity: "error",
-      code: "protected-auth-target",
-      routeId: route.id,
-      message: `Protected route "${route.id}" authRedirect targets "${targetRoute.id}" which also requires auth.`,
+      routeId,
+      witness: target,
+      message: `Route "${route.id}" ${kind} "${target}" does not match an active route in this router.`,
     })
   }
+  return edges
 }
 
-const isFileSystemRoute = (route: RouteEntry): boolean => route.id.startsWith("nextjs-app:") || route.id.startsWith("nextjs-pages:") || route.id.startsWith("expo-router:")
-
-const segmentSpecificity = (seg: Segment): number => {
-  if (seg.kind === "param") return seg.optional ? 1 : 2
-  return seg.kind === "wildcard" ? 0 : 3
-}
-
-/** Return true when two file-system routes differ at their first non-equal segment by specificity (static > param > wildcard). */
-const hasClearFsPrecedence = (a: readonly Segment[], b: readonly Segment[]): boolean => {
-  const limit = Math.min(a.length, b.length)
-  for (let i = 0; i < limit; i += 1) {
-    const sa = a[i]
-    const sb = b[i]
-    if (sa === undefined || sb === undefined) return false
-    const ra = segmentSpecificity(sa)
-    const rb = segmentSpecificity(sb)
-    if (ra !== rb) return true
-    if (sa.kind === "static" && sb.kind === "static" && sa.value !== sb.value) return false
-  }
-  return false
-}
-
-/** Verify P7 declarative RouteTable for ambiguity, shadowing, auth-gate reachability, redirect allowlist, and cycles. */
-export const verifyRouteTable = (table: RouteTable): RouteReport => {
-  const findings: RouteFinding[] = []
-  const routeById = new Map<string, RouteEntry>()
-  const parsed = table.routes.map((r) => ({ route: r, segs: routeSegments(r) }))
-
-  for (const r of table.routes) {
-    if (routeById.has(r.id)) {
-      findings.push({ severity: "error", code: "duplicate-route", routeId: r.id, message: `Duplicate route id "${r.id}".` })
-    }
-    routeById.set(r.id, r)
-  }
-
-  // Pairwise shadowing / ambiguity analysis.
-  for (let i = 0; i < parsed.length; i += 1) {
-    const a = parsed[i]
-    if (a === undefined) continue
-    for (let j = i + 1; j < parsed.length; j += 1) {
-      const b = parsed[j]
-      if (b === undefined) continue
-      if (!shadowsEarlier(i, j)) continue
-      if (isFileSystemRoute(a.route) && isFileSystemRoute(b.route) && hasClearFsPrecedence(a.segs, b.segs)) continue
-      if (
-        (a.route.activeWhen !== undefined || b.route.activeWhen !== undefined) &&
-        searchCondition(both(a.route.activeWhen ?? always, b.route.activeWhen ?? always)).status === "unsat"
-      )
-        continue
-      if (isExactSameShape(a.segs, b.segs)) {
-        findings.push({
-          severity: "error",
-          code: "duplicate-route",
-          routeId: b.route.id,
-          message: `Route "${b.route.id}" (${b.route.pattern}) duplicates earlier route "${a.route.id}" (${a.route.pattern}).`,
-        })
-      } else if (subsumes(a.segs, b.segs)) {
-        findings.push({
-          severity: "error",
-          code: "route-shadowed",
-          routeId: b.route.id,
-          message: `Route "${b.route.id}" (${b.route.pattern}) is completely shadowed by earlier route "${a.route.id}" (${a.route.pattern}).`,
-        })
-      } else if (patternsOverlap(a.segs, b.segs)) {
-        findings.push({
-          severity: "warning",
-          code: "route-ambiguous",
-          routeId: b.route.id,
-          message: `Route "${b.route.id}" (${b.route.pattern}) overlaps earlier route "${a.route.id}" (${a.route.pattern}); order-dependent match.`,
-        })
-      }
+const cycleFrom = (route: RouteEntry, graph: ReadonlyMap<RouteEntry, Redirect[]>): RouteEntry | undefined => {
+  const stack = [{ node: route, seen: new Set<RouteEntry>(), guard: always }]
+  while (stack.length > 0) {
+    const { node, seen, guard } = stack.pop()!
+    if (seen.has(node)) return node
+    const next = new Set(seen).add(node)
+    for (const edge of graph.get(node) ?? []) {
+      const when = both(guard, edge.when)
+      if (possible(when)) stack.push({ node: edge.to, seen: next, guard: when })
     }
   }
+  return undefined
+}
 
-  // Auth-gate reachability & redirect allowlist.
-  const redirectGraph = new Map<string, string>()
+const verifyOwner = (table: RouteTable) => {
+  const { winners, findings, stateCount } = checkDispatch(table.routes)
+  const byId = new Map<string, RouteEntry>()
+  for (const route of table.routes) {
+    if (byId.has(route.id)) {
+      findings.push({ severity: "error", code: "duplicate-route", routeId: route.id, message: `Duplicate route id "${route.id}".` })
+    }
+    byId.set(route.id, route)
+  }
+
+  const redirects = new Map<RouteEntry, Redirect[]>()
   for (const route of table.routes) {
     if (route.redirectTo !== undefined) {
-      checkRedirectTarget(route, route.redirectTo, "redirectTo", routeById, table, findings)
-      const dest = routeById.get(route.redirectTo)?.id ?? parseRoute(table, route.redirectTo)?.routeId
-      if (dest !== undefined) redirectGraph.set(route.id, dest)
+      const edges = checkTarget(route, route.redirectTo, "redirectTo", byId, table, findings, winners.get(route) ?? never)
+      if (edges.length) redirects.set(route, edges)
     }
-    if (route.requiresAuth === true) {
+    if (route.requiresAuth) {
       const authTarget = route.authRedirect ?? table.loginRouteId
       if (authTarget === undefined) {
-        findings.push({
-          severity: "error",
-          code: "unreachable-auth-gate",
-          routeId: route.id,
-          message: `Protected route "${route.id}" has no authRedirect or table loginRouteId.`,
-        })
-      } else {
-        checkRedirectTarget(route, authTarget, "authRedirect", routeById, table, findings)
-      }
+        findings.push({ severity: "error", code: "unreachable-auth-gate", routeId: route.id, message: `Protected route "${route.id}" has no authRedirect or table loginRouteId.` })
+      } else checkTarget(route, authTarget, "authRedirect", byId, table, findings)
     }
   }
-
-  // Redirect cycle check.
-  for (const route of table.routes) {
-    const seen = new Set<string>([route.id])
-    let cur = redirectGraph.get(route.id)
-    while (cur !== undefined) {
-      if (seen.has(cur)) {
-        findings.push({
-          severity: "error",
-          code: "redirect-cycle",
-          routeId: route.id,
-          message: `Redirect cycle detected starting at "${route.id}" through "${cur}".`,
-        })
-        break
-      }
-      seen.add(cur)
-      cur = redirectGraph.get(cur)
+  for (const route of redirects.keys()) {
+    const cycle = cycleFrom(route, redirects)
+    if (cycle) {
+      findings.push({
+        severity: "error",
+        code: "redirect-cycle",
+        routeId: route.id,
+        relatedRouteId: cycle.id,
+        message: `Redirect cycle detected starting at "${route.id}" through "${cycle.id}".`,
+      })
     }
   }
+  return { findings, stateCount }
+}
 
-  const errorCount = findings.filter((f) => f.severity === "error").length
-  return { ok: isRouteReportClean(errorCount), findings }
+const registrationIssues = (table: RouteTable): RouteFinding[] =>
+  (table.issues ?? []).map((issue) => ({
+    severity: "inconclusive",
+    code: "incomplete-router",
+    routeId: issue.line === undefined ? issue.file : `${issue.file}:${issue.line}`,
+    message: issue.reason,
+  }))
+
+/** Verify each entry point independently, including redirect resolution. */
+export const verifyRouteTable = (table: RouteTable): RouteReport => {
+  const findings = registrationIssues(table)
+  const inconclusive = findings.length > 0
+  const affected = new Set(table.issues?.map((issue) => ownerKey(issue.owner)))
+  let stateCount = 0
+  for (const routes of byOwner(table.routes)) {
+    const report = verifyOwner({ ...table, routes })
+    const incomplete = affected.has(ownerKey()) || affected.has(ownerKey(routes[0]!.owner))
+    stateCount += report.stateCount
+    for (const finding of report.findings) {
+      findings.push(
+        incomplete
+          ? {
+              ...finding,
+              severity: "inconclusive",
+              message: `Only the known registrations were checked. ${finding.message}${finding.code === "redirect-cycle" ? " Another route can change this redirect." : ""}`,
+            }
+          : finding
+      )
+    }
+  }
+  return {
+    ok: !inconclusive && isRouteReportClean(findings.filter((f) => f.severity === "error").length),
+    inconclusive,
+    findings,
+    stateCount,
+  }
 }
 
 /** Property helper confirming `parse(format(route, params)) == { routeId, params }`. */
 export const verifyRouteRoundTrip = (table: RouteTable, cases: readonly RoundTripCase[]): RoundTripReport => {
   const findings: RouteFinding[] = []
-  const routeById = new Map<string, RouteEntry>()
-  for (const r of table.routes) routeById.set(r.id, r)
+  const byId = Map.groupBy(table.routes, (route) => route.id)
+  const scopes = Map.groupBy(table.routes, (route) => ownerKey(route.owner))
+  let checkedCount = 0
 
   for (const c of cases) {
-    const route = routeById.get(c.routeId)
+    const candidates = byId.get(c.routeId) ?? []
+    const owners = new Set(candidates.map((r) => ownerKey(r.owner)))
+    if (!c.owner && owners.size > 1) {
+      findings.push({
+        severity: "inconclusive",
+        code: "ambiguous-route-owner",
+        routeId: c.routeId,
+        message: `Multiple routers declare "${c.routeId}". Specify the owner for this round trip.`,
+      })
+      continue
+    }
+    const owner = c.owner ?? candidates[0]?.owner
+    const key = ownerKey(owner)
+    const missing = table.issues?.filter((i) => !i.owner || ownerKey(i.owner) === key || (!c.owner && !candidates.length))
+    if (missing?.length) {
+      findings.push({
+        severity: "inconclusive",
+        code: "incomplete-router",
+        routeId: c.routeId,
+        message: `Could not check "${c.routeId}". ${missing.map((issue) => issue.reason).join(" ")}`,
+      })
+      continue
+    }
+    checkedCount++
+    const matching = candidates.filter((r) => ownerKey(r.owner) === key)
+    if (matching.length > 1) {
+      findings.push({ severity: "error", code: "duplicate-route", routeId: c.routeId, message: `Duplicate route id "${c.routeId}" in the selected router.` })
+      continue
+    }
+    const [route] = matching
     if (route === undefined) {
       findings.push({ severity: "error", code: "round-trip-mismatch", routeId: c.routeId, message: `Unknown route "${c.routeId}".` })
       continue
     }
     let formatted: string
     try {
-      formatted = formatSegments(routeSegments(route), route.pattern, c.params)
+      formatted = formatRoute(route.pattern, c.params)
     } catch (err) {
       findings.push({
         severity: "error",
@@ -337,7 +215,7 @@ export const verifyRouteRoundTrip = (table: RouteTable, cases: readonly RoundTri
       })
       continue
     }
-    const parsed = parseRoute(table, formatted)
+    const parsed = parseRoute({ routes: scopes.get(key)! }, formatted, owner, active(route))
     if (parsed === undefined || parsed.routeId !== c.routeId) {
       findings.push({
         severity: "error",
@@ -361,7 +239,8 @@ export const verifyRouteRoundTrip = (table: RouteTable, cases: readonly RoundTri
 
   return {
     ok: isRouteReportClean(findings.length),
-    checkedCount: cases.length,
+    inconclusive: checkedCount !== cases.length,
+    checkedCount,
     findings,
   }
 }

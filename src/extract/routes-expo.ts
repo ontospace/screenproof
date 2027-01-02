@@ -1,11 +1,12 @@
-import { loadTypeScript } from "../verify/ast-utils"
 import { filterAsync, flatMapAsync, mapAsync } from "../lang/ts/async"
 import { always, both, either, negate, type RouteCondition } from "../check/routing/condition"
 import { createFlowRuntime, runRoot } from "../frameworks/expo/source-flow"
+import { loadTypeScript } from "../verify/ast-utils"
 import { declarationValue, exported, resolveFunction } from "../frameworks/expo/source-bindings"
 import { field, one, stringOf, truth, type Datum, type FlowRuntime, type FlowState } from "../frameworks/expo/source-values"
 import { getOrCreateDataflowProgram } from "../verify/ts-dataflow"
 import type { ExtractedRouteMeta, ExtractRoutesOptions } from "./routes"
+import { routeFile } from "./routes-root"
 
 export interface ExpoRouteMetadata {
   readonly root: string
@@ -17,8 +18,8 @@ export interface ExpoRouteMetadata {
 }
 
 export const expoAppPath = (path: string): { readonly root: string; readonly stem: string } | undefined => {
-  const match = /^((?:.*\/)?app)\/(.+)\.(?:tsx?|jsx?|mdx)$/.exec(path.replaceAll("\\", "/"))
-  return match === null ? undefined : { root: match[1]!, stem: match[2]! }
+  const file = routeFile(path)
+  return file?.kind === "app" ? file : undefined
 }
 
 type ExpoPlatform = "ios" | "android" | "web" | "native"
@@ -206,7 +207,9 @@ export const enrichExpoRoutes = async (entries: readonly ExtractedRouteMeta[], o
     const binding = module === undefined ? undefined : (await program.checker.getExportsOfModule(module)).find((item) => item.name === "default")
     return (
       binding?.declarations?.some((decl) =>
-        ts.isExportSpecifier(decl) ? !decl.isTypeOnly && !decl.parent.parent.isTypeOnly : !ts.isTypeAliasDeclaration(decl) && !ts.isInterfaceDeclaration(decl)
+        ts.isExportSpecifier(decl)
+          ? !decl.isTypeOnly && !(ts.isExportDeclaration(decl.parent.parent) && decl.parent.parent.isTypeOnly)
+          : !ts.isTypeAliasDeclaration(decl) && !ts.isInterfaceDeclaration(decl)
       ) === true
     )
   })

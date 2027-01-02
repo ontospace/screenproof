@@ -23,6 +23,7 @@ import {
 } from "./float-model"
 import { all, any, choose, constOf, FALSE, keyOfTerm, literal, not, ONE, term, TRUE, validIndex, ZERO, type Term } from "./float-terms"
 export { keyOfTerm } from "./float-terms"
+const closedStoreLimit = 128
 
 export type View = { readonly source: Value } & (
   | { readonly kind: "insert"; readonly start: Term; readonly count: Term; readonly removed: Term; readonly sequence: Value }
@@ -100,7 +101,36 @@ const viewAt = async (m: FloatModel, s: FlowState, view: View, index: Term, dept
     const right = await readIndexed(m, s, view.right, term("minus", index, view.cut), depth + 1)
     return constOf(first) === false ? right : select(m, first, await original(index), right)
   }
-  if (view.kind === "typed-copy") return convertElement(m, view.target, await original(index))
+  if (view.kind === "typed-copy") {
+    // The copy covers its complete numeric range. Select only actual
+    // converted entries there. The enclosing readIndexed still returns
+    // undefined for an absent or fractional index.
+    const table = view.source.kind === "ref" ? s.heap.get(view.source.id) : undefined
+    const size = constOf(table?.length)
+    if (
+      constOf(index) === undefined &&
+      table?.archived &&
+      !table.external &&
+      !table.view &&
+      !table.epoch &&
+      !table.openFields &&
+      typeof size === "number" &&
+      size > 0 &&
+      size <= closedStoreLimit &&
+      size <= table.fields.size
+    ) {
+      let datum: Value | undefined
+      for (let i = 0; i < size; i++) {
+        const source = table.fields.get(String(i))
+        if (!source || source.kind !== "number" || typeof constOf(source.scalar) !== "number" || constOf(nullish(source)) !== false)
+          return convertElement(m, view.target, await original(index))
+        const n = convertElement(m, view.target, source)
+        datum = datum ? select(m, term("eq", index, literal(i)), n, datum) : n
+      }
+      if (datum) return datum
+    }
+    return convertElement(m, view.target, await original(index))
+  }
   if (view.kind === "slice" || view.kind === "subarray") return await original(term("plus", view.start, index))
   if (view.kind === "reverse") {
     const offset = view.start ? term("minus", index, view.start) : index
@@ -169,7 +199,7 @@ const elementAt = async (m: FloatModel, s: FlowState, id: number, o: StoredObjec
     o.element === undefined &&
     typeof size === "number" &&
     size > 0 &&
-    size <= 128 &&
+    size <= closedStoreLimit &&
     size <= o.fields.size &&
     Array.from({ length: size }, (_, i) => String(i)).every((k) => o.fields.has(k))
   ) {
