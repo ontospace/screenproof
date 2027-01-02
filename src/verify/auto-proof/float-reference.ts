@@ -99,8 +99,8 @@ export const reference = async (host: ExprHost, s: FlowState, expr: TsExpression
                       ? await step(await host.invoke(member.set, n, [rhs], end, frame, receiver), async (at) => await one(at, rhs))
                       : [{ state: end, value: OBJECT, thrown: true as const }]
                 }
-                if (receiver.kind === "ref" && object?.kind === "record" && key === "__proto__" && !object.fields.has(key)) {
-                  end.gaps.add("record prototype replacement is unmodelled")
+                if (receiver.kind === "ref" && (object?.kind === "record" || object?.kind === "array") && key === "__proto__" && !object.fields.has(key)) {
+                  end.gaps.add(object.kind + " prototype replacement is unmodelled")
                   end.heap.edit(receiver.id).openFields = true
                   return await one(end, rhs)
                 }

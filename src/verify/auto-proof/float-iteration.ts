@@ -1,7 +1,6 @@
 // Array callbacks share the caller's store. An exact prefix is followed by
 // an arbitrary remaining iteration, with a separate proof obligation for
 // the latter. A short-circuiting predicate can cut off that suffix.
-import { mapAsync } from "../../lang/ts/async"
 import { applyFunction, type Callable } from "./float-functions"
 import type { CallExpression } from "../../lang/ts"
 import { hasIndex, readIndexed } from "./float-array"
@@ -9,9 +8,9 @@ import { widenPriorVisits } from "./float-iteration-effects"
 import { observeGroup } from "./float-collections"
 import { one, step, type ExprHost } from "./float-expr"
 import { bool, fork, lengthsOf, num, OBJECT, truthOf, UNDEF, value, type ExprFlow, type FlowState, type Frame, type Value } from "./float-model"
-import { all, choose, constOf, literal, not, ONE, term, TRUE, validIndex, validLength, type Term } from "./float-terms"
+import { all, choose, constOf, FALSE, literal, not, ONE, term, TRUE, validIndex, validLength, type Term } from "./float-terms"
 
-type Cursor = { state: FlowState; values: Value[]; acc?: Value }
+type Cursor = { state: FlowState; values: Value[]; acc?: Value; holes?: readonly number[]; unknownTail?: true }
 export const iterates = new Set(["find", "findLast", "findIndex", "findLastIndex", "some", "every", "map", "forEach", "filter", "reduce", "reduceRight", "flatMap"])
 
 export const runIteration = async (
@@ -42,7 +41,14 @@ export const runIteration = async (
     else if (fold) done.push(c.acc ? { state: c.state, value: c.acc } : { state: c.state, value: OBJECT, thrown: true })
     else if (method === "map" || method === "filter" || method === "flatMap") {
       const fields = new Map(c.values.map((x, i) => [String(i), x]))
-      done.push({ state: c.state, value: m.allocate(c.state, "array", name, { fields, length: literal(fields.size) }) })
+      if (c.unknownTail) {
+        const length = m.fresh(name + " length", "Float64", false)
+        c.state.domains.push(validLength(length), term("ge", length, literal(c.values.length)))
+        done.push({ state: c.state, value: m.allocate(c.state, "array", name, { fields, length, openFields: true, sample: m.unknown("flatMap remaining elements") }) })
+        return
+      }
+      const sparse = c.holes?.length ? { dense: FALSE, holes: c.holes } : {}
+      done.push({ state: c.state, value: m.allocate(c.state, "array", name, { fields, length: literal(fields.size), ...sparse }) })
     } else done.push({ state: c.state, value: search ? num(-1) : method === "every" || method === "some" ? bool(method === "every") : UNDEF })
   }
   const call = async (cursor: Cursor, i: Term, element: Value): Promise<ExprFlow[]> => {
@@ -64,7 +70,10 @@ export const runIteration = async (
       )
     }
     const params = fold ? [acc ?? m.unknown("accumulator"), element, num(i), recv] : [element, num(i), recv]
-    return await step(linked, async (entered) => await applyFunction(host, fn, node, params, entered, frame, fold ? undefined : args[1]))
+    return await step(linked, async (entered) => {
+      const local = frame && (await host.iterationBody?.(fn, node, params, entered, frame))
+      return local ?? (await applyFunction(host, fn, node, params, entered, frame, fold ? undefined : args[1]))
+    })
   }
 
   const suffix = async (cursor: Cursor, k: number) => {
@@ -98,7 +107,13 @@ export const runIteration = async (
       state.concrete = false
     }
     if (!total && cases.some((c) => c.thrown)) state.concrete = false
-    const product = (length: Term, sample: Value) => m.allocate(state, "array", name, { length, sample, openFields: true, fields: new Map(values.map((v, i) => [String(i), v])) })
+    const product = (length: Term, sample: Value) => {
+      const sparse =
+        method === "map" && (!candidate || cursor.holes?.length)
+          ? { dense: FALSE, slots: { end: values.length, present: new Set(values.flatMap((_, i) => (cursor.holes?.includes(i) ? [] : [i]))) } }
+          : {}
+      return m.allocate(state, "array", name, { length, sample, openFields: true, fields: new Map(values.map((v, i) => [String(i), v])), ...sparse })
+    }
     if (method === "map") {
       const current = cases.length === 1 && total ? cases[0]!.value : undefined
       const unknown = m.unknown(name + " mapped element")
@@ -140,7 +155,10 @@ export const runIteration = async (
         continue
       }
       const has = find || search ? TRUE : hasIndex(m, st, recv, index)
-      if (constOf(has) !== true) next.push({ ...c, state: fork(st, not(has)), values: method === "map" ? [...c.values, UNDEF] : c.values })
+      if (constOf(has) !== true) {
+        const gap = method === "map" ? { values: [...c.values, UNDEF], holes: [...(c.holes ?? []), k] } : {}
+        next.push({ ...c, state: fork(st, not(has)), ...gap })
+      }
       if (constOf(has) === false) continue
       const entered = constOf(has) === true ? st : fork(st, has)
       const item = await readIndexed(m, entered, recv, index)
@@ -158,18 +176,38 @@ export const runIteration = async (
         if (fold) next.push({ state, values: c.values, acc: ret })
         else if (method === "map") advance(state, [...c.values, ret])
         else if (method === "flatMap") {
+          // Once the expansion is unknown only the exact prefix remains
+          // available. Continue visiting later input slots for their effects.
+          if (c.unknownTail) {
+            advance(state)
+            continue
+          }
           const nested = ret.kind === "ref" ? state.heap.get(ret.id) : undefined
-          if (nested?.kind === "array" && nested.length) {
+          if (nested?.kind === "array" && !nested.typedArrayKind && nested.length) {
             const n = constOf(nested.length)
-            if (typeof n === "number" && n <= 32 && constOf(nested.dense) === true)
-              advance(state, [...c.values, ...(await mapAsync(Array.from({ length: n }), async (_, j) => await readIndexed(m, state, ret, literal(j))))])
-            else {
+            if (typeof n === "number" && n <= 32) {
+              const expanded = [...c.values]
+              let unknown = false
+              for (let j = 0; j < n; j++) {
+                const index = literal(j)
+                const present = constOf(hasIndex(m, state, ret, index))
+                if (present === true) expanded.push(await readIndexed(m, state, ret, index))
+                else if (present !== false) {
+                  unknown = true
+                  break
+                }
+              }
+              if (unknown) {
+                state.gaps.add("variable flatMap expansion")
+                next.push({ state, values: expanded, unknownTail: true })
+              } else advance(state, expanded)
+            } else {
               state.gaps.add("variable flatMap expansion")
-              advance(state)
+              next.push({ ...c, state, unknownTail: true })
             }
           } else if (ret.kind === "opaque") {
             state.gaps.add("unknown flatMap output shape")
-            advance(state)
+            next.push({ ...c, state, unknownTail: true })
           } else advance(state, [...c.values, ret])
         } else if (method === "filter" || early) {
           const hit = method === "every" ? not(truthOf(ret)) : truthOf(ret)

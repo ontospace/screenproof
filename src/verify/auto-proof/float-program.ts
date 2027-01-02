@@ -1,7 +1,8 @@
 import { flatMapAsync, mapAsync, someAsync } from "../../lang/ts/async"
 import { entryPlan } from "./float-entries"
 import { moduleWrites } from "./float-reentry"
-import { parameters } from "./float-functions"
+import { runFunctionBody } from "./float-function-body"
+import { lowerIterationBody } from "./float-iteration-body"
 import { externallyMutableBindings, rootArguments } from "./float-root-inputs"
 import { finishJobs, settledPromise, hasSuspension } from "./float-promises"
 import { demand, observe } from "./float-demand"
@@ -14,14 +15,13 @@ import { hoistNamespaces, moduleClassValues } from "./float-class-exports"
 import { deferredFiles, hoistCommonJs, isCommonJs, loadCommonJs, runModule } from "./float-commonjs"
 import type { ClassHistory } from "./float-class-history"
 import type { ClassScope } from "./float-class-scope"
-import { bindPattern } from "./float-binding"
 import type { TsSourceFile } from "../ast-utils"
 import { functionsIn, callGraph, type RecGroup } from "./float-call-graph"
 export type { RecGroup }
 import type { DataflowProgram } from "../ts-dataflow"
 import { compress } from "./float-summary"
 import { joinPaths } from "./float-join"
-import { choosePath, evaluate, one, step } from "./float-expr"
+import { one } from "./float-expr"
 import { lowerLoop, type LoopStudy } from "./float-loop"
 import {
   cloneFlow,
@@ -34,7 +34,6 @@ import {
   UNDEF,
   value,
   type CallNode,
-  type ExprFlow,
   type Flow,
   type FlowState,
   type Fn,
@@ -43,11 +42,9 @@ import {
 } from "./float-model"
 import { hoistFunctions, runStatements, type StatementHost } from "./float-stmt"
 import { unfoldCalls, type RecursiveContext } from "./float-unfold"
-import { FALSE, literal } from "./float-terms"
 import { symbolConstructor } from "./float-symbols"
 import { projectStartup } from "./float-startup"
 import type { AutoProofOptions } from "./types"
-import { classParameterProperties } from "./float-class-parameters"
 // Re-lower an exhausted graph once with smaller path partitions and a fresh module store.
 export const lowerProgram = async (prog: DataflowProgram, allFiles: readonly TsSourceFile[], files: ReadonlySet<TsSourceFile>, opts: AutoProofOptions, runtimeRoot?: Fn) => {
   let first: Awaited<ReturnType<typeof lowerGraph>> | undefined = await lowerGraph(prog, allFiles, files, opts, runtimeRoot)
@@ -107,6 +104,13 @@ const lowerGraph = async (
         value: p.completion === "throw" ? (p.value ?? UNDEF) : lexical.receiver,
         ...(p.completion === "throw" ? { thrown: true as const } : {}),
       }))
+    },
+    iterationBody: async (callback, call, args, state, parent) => {
+      if (groupOf.has(callback.fn)) return
+      return await lowerIterationBody(host, callback, call, args, state, parent, () => {
+        used.add(callback.fn)
+        plan.enter(call, callback.fn)
+      })
     },
     invoke: async (callee, call, args, s, frame, receiver, packed, scope) => {
       m.reachedCalls.add(call)
@@ -234,41 +238,7 @@ const lowerGraph = async (
       ...(ownReceiver !== undefined ? { receiver: ownReceiver } : {}),
       ...(scope !== undefined ? { scope } : {}),
     }
-    if (fn.name !== undefined && ts.isIdentifier(fn.name) && (!input.startupProjection || ts.isFunctionExpression(fn))) {
-      const id = await symbolCell(m, fn.name)
-      if (id !== undefined) input.cells.set(id, value({ kind: "fn", fn }))
-    }
-    let states: ExprFlow[] = [{ state: input, value: UNDEF }]
-    for (const [i, p] of parameters(ts, fn).entries()) {
-      states = await flatMapAsync(states, async (path): Promise<ExprFlow[]> => {
-        if (path.thrown) return [path]
-        const arg = args[i] ?? UNDEF
-        const initial = p.initializer
-        const assign = async (state: FlowState, item: Value) => await bindPattern(host, state, p.name, item, frame)
-        if (p.dotDotDotToken !== undefined) {
-          // A root rest parameter is an arbitrary array. Inlined calls have
-          // the actual argument sequence, including its concrete arity.
-          if (!secondary || packed) return await assign(path.state, arg)
-          const fields = new Map(args.slice(i).map((a, index) => [String(index), a]))
-          return await assign(path.state, m.allocate(path.state, "array", p.name.getText(), { fields, length: literal(fields.size) }))
-        }
-        if (initial === undefined) return await assign(path.state, arg)
-        return await choosePath(
-          path.state,
-          observe(arg).undef,
-          async (st) => await step(await evaluate(host, initial, st, frame), assign),
-          async (st) => await assign(st, value(arg, arg.nil, FALSE))
-        )
-      })
-    }
-    const body = fn.body
-    const exits = await flatMapAsync(states, async (st): Promise<Flow[]> => {
-      if (st.thrown) return [{ state: st.state, completion: "throw", value: st.value }]
-      if (ts.isConstructorDeclaration(fn) && !(ownReceiver?.kind === "ref" && st.state.heap.get(ownReceiver.id)?.classObject?.definition.errorInit))
-        await classParameterProperties(m, st.state, fn, ownReceiver)
-      if (ts.isBlock(body)) return await runStatements(host, body.statements, st.state, frame)
-      return (await evaluate(host, body, st.state, frame)).map((p) => ({ state: p.state, completion: p.thrown ? "throw" : "return", value: p.value }))
-    })
+    const exits = await runFunctionBody(host, input, frame, packed)
     if (!secondary) {
       const optionalResult = await classResultPermitsAbsence(m, fn)
       for (const exit of exits) {

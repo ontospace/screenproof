@@ -189,6 +189,7 @@ const elementAt = async (m: FloatModel, s: FlowState, id: number, o: StoredObjec
   const exact = constOf(index)
   const key = typeof exact === "number" ? String(exact) : undefined
   if (key !== undefined && o.fields.has(key)) return o.fields.get(key)!
+  if (o.epoch === 0 && o.slots && typeof exact === "number" && exact < o.slots.end) return UNDEF
   // An array can have named properties at every epoch. Only a closed
   // initial store can use its numeric fields as an exhaustive enumeration.
   const size = constOf(o.length)
@@ -276,7 +277,12 @@ export const readIndexed = async (m: FloatModel, s: FlowState, recv: Value, inde
   // A standard typed array has an element for every valid index. Use the
   // current modeled length above, including zero for a detached view.
   // Neither this rule nor a write assumes a previous length still holds.
-  const defined = o.typedArrayKind || o.view || o.epoch === 0 ? TRUE : any([o.dense, m.fresh(o.label + " element is present", "Bool", false)])
+  const defined =
+    o.slots && !o.view && o.epoch === 0
+      ? hasIndex(m, s, recv, index)
+      : o.typedArrayKind || o.view || o.epoch === 0
+        ? TRUE
+        : any([o.dense, m.fresh(o.label + " element is present", "Bool", false)])
   const present = all([valid, defined])
   return value(result, all([present, result.nil]), any([not(present), result.undef]))
 }
@@ -291,6 +297,12 @@ export const hasIndex = (m: FloatModel, s: FlowState, recv: Value, index: Term, 
   const v = o.view
   if (!v) {
     if (o.epoch !== 0) return all([valid, any([o.dense, m.fresh("slot exists", "Bool", false)])])
+    if (o.slots) {
+      const i = constOf(index)
+      if (typeof i === "number" && i < o.slots.end) return all([valid, literal(o.slots.present.has(i))])
+      const hit = any([...o.slots.present].map((k) => term("eq", index, literal(k))))
+      return all([valid, choose(term("lt", index, literal(o.slots.end)), hit, m.fresh("array slot exists", "Bool", false))])
+    }
     if (o.holes) return all([valid, ...o.holes.map((h) => not(term("eq", index, literal(h))))])
     return all([valid, o.dense])
   }

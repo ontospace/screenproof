@@ -49,7 +49,7 @@ const knownFields = (m: FloatModel, s: FlowState, v: Value): Map<JsPropertyKey, 
   if (!store || store.external || store.openFields || store.computed || store.epoch || store.getters?.size) return
   if (store.kind === "array") {
     const n = constOf(store.length)
-    if (typeof n !== "number" || n > 256 || store.view || store.fields.size < n) return
+    if (typeof n !== "number" || n > 256 || store.view || (store.fields.size < n && store.slots?.end !== n)) return
   }
   if (store.classObject) {
     if (store.classInvalidated || store.classOpenDispatch || store.classObject.definition.reason || store.classObject.definition.unknownKeys.length) return

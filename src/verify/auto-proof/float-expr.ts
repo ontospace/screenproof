@@ -62,6 +62,13 @@ export interface ExprHost {
   readonly staticBlock?: (node: import("../../lang/ts").ClassStaticBlockDeclaration, state: FlowState, lexical: ClassLexical, frame?: Frame) => Promise<readonly ExprFlow[]>
   /** Run a CommonJS file on its first `require`, and give its exports. */
   readonly load: (file: import("../ast-utils").TsSourceFile, state: FlowState) => Promise<readonly ExprFlow[]>
+  readonly iterationBody?: (
+    callback: import("./float-functions").Callable,
+    site: import("../../lang/ts").CallExpression,
+    args: readonly Value[],
+    state: FlowState,
+    parent: Frame
+  ) => Promise<readonly ExprFlow[] | undefined>
   readonly invoke: (
     callee: Fn,
     call: import("./float-model").CallNode,

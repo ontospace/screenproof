@@ -9,7 +9,7 @@ import { namespaceField } from "./float-class-exports"
 import { directEntry } from "./float-functions"
 import { factsOf } from "./float-loop"
 import { beginQueries, decideFloat } from "./float-solver"
-import { constOf, literal, TRUE } from "./float-terms"
+import { constOf, FALSE, literal, TRUE } from "./float-terms"
 import type { AutoProofFile, AutoProofOptions, BranchEvidence } from "./types"
 
 export type BranchInput = undefined | null | boolean | number | string | readonly BranchInput[] | { readonly [key: string]: BranchInput }
@@ -83,6 +83,8 @@ const classifyCompletion = async (model: FloatModel, exits: readonly Flow[]): Pr
   return outcomes.has("return") ? "returned" : outcomes.has("throw") ? "threw" : "inconclusive"
 }
 
+const arrayIndex = (key: string) => String(Number(key)) === key && Number.isInteger(Number(key)) && Number(key) >= 0 && Number(key) < 0xffff_ffff
+
 const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) => {
   const allocated = new Map<object, Value>()
   const encoding: unknown[] = []
@@ -100,6 +102,14 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
     if (typeof item === "string") return textValue(item)
     if (typeof item === "number") return num(item)
     const array = Array.isArray(item)
+    if (
+      array &&
+      (Object.getPrototypeOf(item) !== Array.prototype ||
+        Object.getPrototypeOf(Array.prototype) !== Object.prototype ||
+        [Array.prototype, Object.prototype].some((proto) => Object.getOwnPropertyNames(proto).some(arrayIndex)))
+    )
+      throw new TypeError("Branch inputs require ordinary arrays without inherited indexed properties")
+    if (array && !Object.getOwnPropertyDescriptor(item, "length")?.writable) throw new TypeError("Branch inputs require writable array lengths")
     if (typeof item !== "object" || Object.getPrototypeOf(item) !== (array ? Array.prototype : Object.prototype))
       throw new TypeError("Branch inputs require plain objects, arrays or scalar values")
     const old = allocated.get(item)
@@ -109,20 +119,20 @@ const materialize = (m: FloatModel, s: FlowState, args: readonly BranchInput[]) 
     }
     ids.set(item, slot++)
     encoding.push([array ? "array" : "record", array ? item.length : null])
-    const target = array ? m.allocate(s, "array", "replay array", { length: literal(item.length) }) : m.allocate(s, "record", "replay object")
+    const keys = Reflect.ownKeys(item)
+    const present = array ? new Set(keys.flatMap((key) => (typeof key === "string" && arrayIndex(key) ? [Number(key)] : []))) : undefined
+    const sparse = array && present && present.size !== item.length ? { dense: FALSE, slots: { end: item.length, present } } : {}
+    const target = array ? m.allocate(s, "array", "replay array", { length: literal(item.length), ...sparse }) : m.allocate(s, "record", "replay object")
     allocated.set(item, target)
     if (target.kind !== "ref") throw new Error("Missing replay store")
     const fields = s.heap.edit(target.id).fields
-    for (const key of Reflect.ownKeys(item)) {
+    for (const key of keys) {
       if (array && key === "length") continue
       const prop = Object.getOwnPropertyDescriptor(item, key)
       if (typeof key !== "string" || !prop?.enumerable || !("value" in prop) || !prop.writable || !prop.configurable)
         throw new TypeError("Branch inputs require ordinary enumerable data properties")
       encoding.push(["key", key])
       fields.set(key, lower(prop.value))
-    }
-    if (array) {
-      for (let i = 0; i < item.length; i++) if (!fields.has(String(i))) throw new TypeError("Branch inputs require dense arrays")
     }
     encoding.push(["end"])
     return target

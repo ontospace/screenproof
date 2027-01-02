@@ -53,6 +53,7 @@ export type ObjectState = {
   readonly tuple?: readonly TsType[]
   readonly element?: TsType
   readonly holes?: readonly number[]
+  readonly slots?: { readonly end: number; readonly present: ReadonlySet<number> }
   readonly archived?: boolean
   openFields?: boolean
   getters?: ReadonlyMap<JsPropertyKey, Fn>
@@ -451,8 +452,7 @@ export class FloatModel {
       const elt = (await checker.getTypeArguments(first))[isSet ? 0 : 1]
       return value(this.allocate(s, "map", label, { isSet, external: input, input, type: first, ...(elt === undefined ? {} : { element: elt }) }), nil, undef)
     }
-    // Empty and still-generic mapped types describe many possible runtime
-    // kinds, including arrays and callable objects.
+    // Generic and empty mapped types can include arrays and functions.
     if (!(await first.getProperties()).length && !(await checker.getIndexInfosOfType(first)).length && !(await first.getConstructSignatures()).length)
       return value(this.unknown(label), nil, undef)
     const record = value(this.allocate(s, "record", label, { external: input, input, type: first }), nil, undef)
@@ -480,8 +480,7 @@ export class FloatModel {
     if (this.replayingInput) s.gaps.add("replay reached an unmodelled effect: " + reason)
     await opaqueEffects(this, s, reason, callbacks, allowWitness, reachableOnly)
   }
-  // Spend most of a large entry's budget on covering the remaining
-  // statements, rather than replaying a growing tree of concrete prefixes.
+  // Reserve capacity for later statements as the tree of concrete prefixes grows.
   get pathLimit(): number {
     if (!this.compactPaths) return 16
     const spent = this.steps / STEP_LIMIT

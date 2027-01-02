@@ -26,6 +26,8 @@ import { allocateArray, callPrimitive, isAllocationName, liveBuiltin } from "./f
 import { callSymbol, nonNullSymbol, type JsPropertyKey } from "./float-symbols"
 import { not } from "./float-terms"
 
+const nonCallable = (v: Value | undefined) => !v || v.kind === "nil" || v.kind === "string" || v.kind === "bool" || v.kind === "number" || v.kind === "symbol"
+
 const resolvedLocal = async (host: ExprHost, node: import("../../lang/ts").CallExpression, v: Value) => {
   if (v.kind === "fn") return v.fn
   // Resolve hoisted declarations and direct imports. A variable or property read may
@@ -79,6 +81,9 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
   const member = ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr) ? expr : undefined
   const receiver = member?.expression
   const scope = host.lexical?.scope ?? frame?.scope
+  // Select the intrinsic when reading the receiver. An argument can replace
+  // the method before the call, and an own property can hide the intrinsic.
+  const arrayIteration = value({ kind: "known-object", callable: true })
 
   const perform = async (s: FlowState, target: Value, recv?: Value, method?: string): Promise<ExprFlow[]> =>
     await flatMapAsync(await argumentsOf(host, node.arguments, s, frame), async (r): Promise<ExprFlow[]> => {
@@ -256,9 +261,15 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
             async (err) => [{ state: err, value: OBJECT, thrown: true }]
           )
         }
-        if (first && iterates.has(method) && recv.kind === "ref" && st.heap.get(recv.id)?.kind === "array" && lengthsOf(recv, st)) {
-          if (first.kind === "fn") return await runIteration(host, node, recv, method, first, r.values, st, readOnlyCallback(host, first), frame)
-          await m.opaqueEffects(st, method + " callback", [recv, first], false)
+        if (iterates.has(method) && recv.kind === "ref" && st.heap.get(recv.id)?.kind === "array" && lengthsOf(recv, st)) {
+          if (nonCallable(target) || (target === arrayIteration && nonCallable(first))) return [{ state: st, value: OBJECT, thrown: true }]
+          const species = ["map", "filter", "flatMap"].includes(method) && st.heap.get(recv.id)?.fields.has("constructor")
+          if (target === arrayIteration && first?.kind === "fn" && !species)
+            return await runIteration(host, node, recv, method, first, r.values, st, readOnlyCallback(host, first), frame)
+          const reason = species ? "custom array species" : method + " callback or method"
+          st.gaps.add(reason + " is unmodelled")
+          await m.opaqueEffects(st, reason, [recv, target, ...r.values], false)
+          return await one(st, m.unknown(reason))
         } else if (method === "sort" && first && !readOnlyCallback(host, first)) {
           await m.opaqueEffects(st, "sort comparator", [recv, first], false)
         }
@@ -301,7 +312,7 @@ export const lowerCall = async (host: ExprHost, node: import("../../lang/ts").Ca
           // Prototype lookup must not insert a method into the element map.
           const found =
             !privateName && base && (base.kind === "array" || base.kind === "map")
-              ? await one(at, base.fields.get(method) ?? OBJECT)
+              ? await one(at, base.fields.get(method) ?? (base.kind === "array" && typeof method === "string" && iterates.has(method) ? arrayIteration : OBJECT))
               : await readProperty(host, at, recv, method, member, frame, privateName)
           return await step(found, async (ready, fn) => await invokeTarget(ready, fn, recv, typeof method === "string" ? method : undefined))
         }
