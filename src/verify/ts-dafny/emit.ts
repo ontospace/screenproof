@@ -3,6 +3,7 @@ import { escapeDafnyUtf16 as escapeDafnyString } from "./case-conversion"
 import { memberMeta } from "./contract-findings"
 import { emitTypeDecl, expandPrelude } from "./emit-declarations"
 import { appendEmitHelpers } from "./emit-helpers"
+import { refinementPredicates } from "./emit-refinements"
 import { isStringIrType, withEmitBindings, type EmitCtx, type EmitTypeEnv } from "./emit-scope"
 import { modelFieldType, readDiscriminant } from "./lower-discriminant"
 import { dafnySafeName } from "./lower-stmt-helpers"
@@ -273,6 +274,8 @@ const emitExpr = (e: IrExpr, ctx: EmitCtx, coerceReal = false): string => {
     case "isVariant":
       return `${emitExpr(e.target, ctx)}.${e.ctorName}?`
     case "quant": {
+      const factored = ctx.env.refinements?.factor(e, ctx, inferIrType, emitExpr)
+      if (factored) return factored
       const bodyCtx = withEmitBindings(ctx, e.vars)
       const vars = e.vars.map((v) => (v.type !== undefined ? `${v.name}: ${formatIrType(v.type)}` : v.name)).join(", ")
       return `(${e.quantifier} ${vars} :: ${emitExpr(e.body, bodyCtx)})`
@@ -321,8 +324,12 @@ const emitStmt = (s: IrStmt, indent: string, ctx: EmitCtx, retIsReal: boolean, i
       return [`${indent}break;`]
     case "continue":
       return [...loopStep.flatMap((st) => emitStmt(st, indent, ctx, retIsReal, isVoid)), `${indent}continue;`]
-    case "assert":
-      return [`${indent}assert ${s.errorMessage ? `{:error ${escapeDafnyString(s.errorMessage)}} ` : ""}${emitExpr(s.expr, ctx)};`]
+    case "assert": {
+      // Check the prefix through each completed outer frame independently.
+      // Dafny carries all preceding path conditions into the next query.
+      const split = ctx.env.refinements && s.frameComplete ? "{:split_here} " : ""
+      return [`${indent}assert ${split}${s.errorMessage ? `{:error ${escapeDafnyString(s.errorMessage)}} ` : ""}${emitExpr(s.expr, ctx)};`]
+    }
     case "ghost":
       return [`${indent}${s.declare ? "ghost var " : ""}${s.name} := ${emitExpr(s.expr, ctx)};`]
     case "havoc": {
@@ -422,6 +429,9 @@ export const emitTsModuleDafny = (rawMod: IrModule, opts: EmitDafnyOptions = {})
   const shaken = opts.treeShake === true && rawMod.functions.some((f) => f.hasContracts)
   const mod = shaken ? treeShakeIrModule(rawMod) : rawMod
   const typeEnv: EmitTypeEnv = {
+    ...(mod.orderedNumbers && mod.functions.some((fn) => fn.expandedCalls !== undefined) && !mod.functions.some((fn) => fn.typeParams.length)
+      ? { refinements: refinementPredicates(mod) }
+      : {}),
     typeDecls: new Map(mod.types.map((t) => [t.name, t])),
     fnReturnTypes: new Map([...(mod.helperFunctions ?? []), ...mod.functions].map((f) => [f.dafnyName, f.returnType])),
     constTypes: new Map(mod.consts.map((c) => [c.name, c.type])),
@@ -467,6 +477,7 @@ export const emitTsModuleDafny = (rawMod: IrModule, opts: EmitDafnyOptions = {})
     bodyLines.push(...fnLines)
     bodyLines.push("")
   }
+  if (typeEnv.refinements) bodyLines.push(...typeEnv.refinements.declarations)
   const bodyJoined = bodyLines.join("\n")
   for (const name of Object.keys(PRELUDE_SNIPPETS)) {
     if (bodyJoined.includes(`${name}(`) || new RegExp(`\\b${name}\\b`).test(bodyJoined)) neededHelpers.add(name)

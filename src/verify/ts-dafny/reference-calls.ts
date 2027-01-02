@@ -250,7 +250,11 @@ const expandCompleteFrame = (
     called.add(callee.dafnyName)
     runtimeExpansion = true
     return {
-      steps: [...output.steps, { kind: "block", stmts: [...supplied, ...requires, ...snapshots, ...executed] }, ...(output.slot ? [assert(variable(output.ready))] : [])],
+      steps: [
+        ...output.steps,
+        { kind: "block", stmts: [...supplied, ...requires, ...snapshots, ...executed] },
+        ...(output.slot ? [{ kind: "assert" as const, expr: variable(output.ready), ...(active.size === 1 ? { frameComplete: true as const } : {}) }] : []),
+      ],
       value: output.value,
     }
   }

@@ -234,7 +234,7 @@ export type IrStmt =
   | { readonly kind: "return"; readonly value?: IrExpr; readonly identity?: IrExpr }
   | { readonly kind: "break" }
   | { readonly kind: "continue" }
-  | { readonly kind: "assert"; readonly expr: IrExpr; readonly errorMessage?: string }
+  | { readonly kind: "assert"; readonly expr: IrExpr; readonly errorMessage?: string; readonly frameComplete?: true }
   | { readonly kind: "block"; readonly stmts: readonly IrStmt[] }
   | { readonly kind: "expr"; readonly expr: IrExpr }
   | { readonly kind: "ghost"; readonly name: string; readonly declare: boolean; readonly expr: IrExpr }
