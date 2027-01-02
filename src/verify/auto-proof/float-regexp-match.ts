@@ -8,14 +8,24 @@ type Step =
   | { kind: "test"; atom: RegExp; next: Step }
   | { kind: "start" | "end" | "word" | "nonword"; next: Step }
   | { kind: "save"; slot: number; next: Step }
+  | { kind: "clear"; from: number; until: number; next: Step }
   | { kind: "split"; primary: Step; fallback: Step }
-type Thread = { at: Step; marks: readonly number[] }
+type Registers = readonly (number | undefined)[]
+type Thread = { at: Step; marks: Registers }
 export interface Match {
   readonly index: number
   readonly indices?: readonly (readonly [number, number] | undefined)[]
   readonly fields: readonly (string | undefined)[]
 }
 const parser = new RegExpParser({ ecmaVersion: 2025 })
+
+const patternBudget = 128
+
+const consumes = (part: AST.Element): boolean => {
+  if (part.type === "Group" || part.type === "CapturingGroup") return part.alternatives.every((a) => a.elements.some(consumes))
+  if (part.type === "Quantifier") return part.min > 0 && consumes(part.element)
+  return part.type === "Character" || part.type === "CharacterSet" || part.type === "CharacterClass"
+}
 
 const compile = (source: string, flags: string) => {
   const root = parser.parsePattern(source, 0, source.length, parser.parseFlags(flags))
@@ -33,7 +43,11 @@ const compile = (source: string, flags: string) => {
     }
     return start!
   }
+  // Count emitted elements as well as source units. Nested repetitions
+  // can expand multiplicatively, even when the source is very short.
+  let remaining = patternBudget
   const emit = (part: AST.Element, next: Step): Step => {
+    if (--remaining < 0) throw Error("Expanded RegExp exceeds pattern budget")
     switch (part.type) {
       case "Character":
       case "CharacterSet":
@@ -54,17 +68,37 @@ const compile = (source: string, flags: string) => {
         break
       case "Quantifier": {
         const child = part.element
-        // Repeated captures require clearing all enclosed group registers
-        // on each attempt. Support a group only as a nonempty optional part.
-        if (child.type === "CapturingGroup" || child.type === "Group") {
-          if (part.max !== 1 || !child.alternatives.every((a) => a.elements.some((e) => e.type === "Character" || e.type === "CharacterSet" || e.type === "CharacterClass"))) break
-        } else if (child.type !== "Character" && child.type !== "CharacterSet" && child.type !== "CharacterClass") break
-        if (part.min > 1 || (part.max !== 1 && part.max !== Infinity)) break
+        // RepeatMatcher suppresses an optional iteration that consumed
+        // nothing. A nullable body needs a progress test at its back edge.
+        if (!consumes(child)) break
+        const enclosed = [...groups].filter(([g]) => g.start >= child.start && g.end <= child.end)
+        // Group numbers are contiguous in a subtree. Clear only the
+        // registers in this repetition, on the taken path. Exiting retains
+        // the last successful captures, even if a later attempt failed.
+        const iteration = (suffix: Step): Step => {
+          const entry = emit(child, suffix)
+          if (part.max <= 1 || !enclosed.length) return entry
+          return { kind: "clear", from: 2 * enclosed[0]![1], until: 2 * (enclosed.at(-1)![1] + 1), next: entry }
+        }
+        if (Number.isFinite(part.max)) {
+          if (part.max > remaining) break
+          // Build right to left. An optional iteration can either take
+          // the whole remaining suffix or exit the repetition entirely.
+          let cursor = next
+          for (let count = part.max; count > 0; count--) {
+            const take = iteration(cursor)
+            cursor = count <= part.min ? take : { kind: "split", primary: part.greedy ? take : next, fallback: part.greedy ? next : take }
+          }
+          return cursor
+        }
+        if (Math.max(1, part.min) > remaining) break
         const fork: Extract<Step, { kind: "split" }> = { kind: "split", primary: next, fallback: next }
-        const take = emit(child, part.max === 1 ? next : fork)
+        const take = iteration(fork)
         if (part.greedy) fork.primary = take
         else fork.fallback = take
-        return part.min === 1 ? take : fork
+        let cursor: Step = part.min === 0 ? fork : take
+        for (let count = 1; count < part.min; count++) cursor = iteration(cursor)
+        return cursor
       }
     }
     throw Error("Unsupported RegExp transition")
@@ -75,7 +109,7 @@ const compile = (source: string, flags: string) => {
 const lineBreak = (ch: string | undefined) => ch !== undefined && /[\n\r\u2028\u2029]/.test(ch)
 
 export const concreteMatch = (text: string, source: string, flags: string): Match | null | undefined => {
-  if (source.length > 128 || /[^dimsu]/.test(flags)) return
+  if (source.length > patternBudget || /[^dimsu]/.test(flags)) return
   let program: ReturnType<typeof compile>
   try {
     program = compile(source, flags.replace("d", ""))
@@ -83,7 +117,7 @@ export const concreteMatch = (text: string, source: string, flags: string): Matc
     return
   }
   let pending: Thread[] = []
-  let result: readonly number[] | undefined
+  let result: Registers | undefined
   const unicode = flags.includes("u")
   const multiline = flags.includes("m")
   const wordAtom = unicode && flags.includes("i") ? /\w/iu : /\w/
@@ -115,9 +149,10 @@ export const concreteMatch = (text: string, source: string, flags: string): Matc
         if (current !== undefined && at.atom.test(current)) pending.push({ at: at.next, marks })
       } else if (at.kind === "split") {
         stack.push({ at: at.fallback, marks }, { at: at.primary, marks })
-      } else if (at.kind === "save") {
+      } else if (at.kind === "save" || at.kind === "clear") {
         const saved = marks.slice()
-        saved[at.slot] = i
+        if (at.kind === "clear") saved.fill(undefined, at.from, at.until)
+        else saved[at.slot] = i
         stack.push({ at: at.next, marks: saved })
       } else {
         const boundary =

@@ -19,15 +19,36 @@ test("stateless capture priority agrees with JavaScript on concrete UTF-16 input
     /(.+)(.)/s,
     /\bc\b/,
     /(?:b|a)*x/,
+    /(a)+/,
   ]
-  const texts = ["", "aaA", "ba", "c ", "A", "English (default) ", "Alpha (beta) (gamma)", "😀\n", "a\uD83E\uDC00", "[a.b]", "-.5", "-0.5", "1", "false", "[x]", "[]"]
-  for (const expression of patterns.slice(0, -1))
+  const texts = [
+    "aaa",
+    "aaax",
+    "babx",
+    "",
+    "aaA",
+    "ba",
+    "c ",
+    "A",
+    "English (default) ",
+    "Alpha (beta) (gamma)",
+    "😀\n",
+    "a\uD83E\uDC00",
+    "[a.b]",
+    "-.5",
+    "-0.5",
+    "1",
+    "false",
+    "[x]",
+    "[]",
+  ]
+  for (const expression of patterns)
     for (const text of texts) {
       const reference = expression.exec(text)
       expect(concreteMatch(text, expression.source, expression.flags)).toEqual(reference ? { index: reference.index, fields: Array.from(reference) } : null)
     }
-  // Preserve uncertainty for stateful expressions, backreferences, and repeating groups.
-  for (const re of [/x/g, /x/y, /(a)\1/, /(a)+/, patterns.at(-1)!]) expect(concreteMatch("aaa", re.source, re.flags)).toBeUndefined()
+  // Preserve uncertainty for stateful expressions, backreferences, and nullable repeated groups.
+  for (const re of [/x/g, /x/y, /(a)\1/, /(a?)+/, /(?:b|a?)*x/]) expect(concreteMatch("aaa", re.source, re.flags)).toBeUndefined()
 })
 test("a segment parser updates the remaining string before it checks exhaustion", async () => {
   const code = String.raw`export function segments(text:string) {
