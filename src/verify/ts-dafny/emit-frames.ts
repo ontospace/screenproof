@@ -38,6 +38,8 @@ const capture = (block: Block, frame: IrCallFrame, ctx: EmitCtx): Capture | unde
     } else if (!["if", "assert", "block", "expr"].includes(s.kind)) valid = false
   })
   for (const name of frame.args) use(name)
+  const alias = frame.mapAlias
+  if (alias) for (const name of [alias.owner, alias.ownerId, alias.input, alias.inputId, alias.resultId]) use(name)
   for (const e of collectExprsFromStmts(block.stmts))
     visitDistinctExpressions(e, (part) => {
       if (part.kind === "raw" || part.kind === "old" || part.kind === "result") valid = false
@@ -93,6 +95,17 @@ const contract = async (frame: IrCallFrame, fn: IrFunction, ctx: EmitCtx, c: Cap
   }
   requires.add(`!${entry.get(frame.ready)}`)
   ensures.add(frame.ready)
+  // If two views of the original Map agree before the helper, check their
+  // agreement after it. Both the result identity and payload are obligations.
+  const alias = frame.mapAlias
+  if (alias) {
+    const { owner, ownerId, input, inputId, resultId, position, field } = alias
+    ensures.add(`${resultId}.${position} == ${entry.get(inputId)}.${position}`)
+    ensures.add(`${frame.slot}.${field} == ${input}.${field}`)
+    const same = `${entry.get(ownerId)}.${position} == ${entry.get(inputId)}.${position}`
+    const prior = `${entry.get(owner)}.${field} == ${entry.get(input)}.${field}`
+    ensures.add(`${same} && ${prior} ==> ${owner}.${field} == ${input}.${field}`)
+  }
   for (const clause of fn.requires) {
     const check = await translate(clause, inputs)
     if (check) requires.add(check)

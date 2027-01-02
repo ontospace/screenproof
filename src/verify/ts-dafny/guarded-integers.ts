@@ -6,11 +6,22 @@ import { verifyScheduled } from "./proof-schedule"
 import { functionExpressions, visitDistinctExpressions, visitStatements } from "./reference-call-ir"
 import type { IrFunction, IrModule, TsDafnyVerifyOptions } from "./types"
 
+const transferredCalls = (fn: IrFunction) => {
+  const targets = new Set<string>()
+  visitStatements(fn.body, (s) => {
+    if (s.kind === "varDecl" && s.mapResult && s.effects?.length && s.init?.kind === "call") targets.add(s.init.name)
+  })
+  return targets
+}
+
 // This IR scan only schedules an alternative proof. A guard may be on the
 // wrong branch or test an unrelated value. Bayleaf must establish exact
 // arithmetic on every reachable path before we can use this translation.
 const worthTrying = (fn: IrFunction): boolean => {
   if (!fn.ensuresText?.length) return false
+  // The checked operation may be in the called body. Try the complete
+  // dependency proof before a scalar probe that cannot model the mutation.
+  if (transferredCalls(fn).size) return true
   let checksInteger = false
   let arithmetic = false
   for (const expr of functionExpressions(fn)) {
@@ -26,19 +37,39 @@ const worthTrying = (fn: IrFunction): boolean => {
 export const verifyGuardedIntegers = async (mod: IrModule, roots: readonly IrFunction[], opts: TsDafnyVerifyOptions) => {
   const accepted = new Set<string>()
   const batches: NativeBatch[] = []
+  const groups = new Map<string, IrFunction[]>()
   let compiler: ReturnType<typeof createOrderCompiler> | undefined
   for (const root of roots) {
     if (opts.signal?.aborted || !worthTrying(root)) continue
     compiler ??= createOrderCompiler(mod, false, true)
     const lowered = await compiler.lower(root)
     if (!lowered) continue
-    const [proof] = await verifyNativeBatches(compiler.compiledModule(), [lowered], opts)
-    // A failed precondition here is a limitation of this encoding, not a
-    // source error. Preserve the full IEEE path for every unproved root.
-    if (proof?.status !== "verified" || !proof.receipt || proof.verifiedCount !== 1 || !proof.verifiedRootIds.includes(rootId(root))) continue
-    if (proof.failedCount || proof.findings.length || proof.counterexamples.length) continue
-    accepted.add(root.dafnyName)
-    batches.push(proof)
+    // A recursive declaration is already in every consumer's closure. Check
+    // its direct consumers together, without grouping unrelated declarations.
+    const calls = transferredCalls(lowered)
+    const key = calls.size === 1 && !lowered.expandedCalls?.length ? [...calls][0]! : lowered.dafnyName
+    const group = groups.get(key) ?? []
+    group.push(lowered)
+    groups.set(key, group)
+  }
+  for (const group of groups.values()) {
+    if (opts.signal?.aborted) break
+    const names = new Map(group.map((fn) => [rootId(fn), fn.dafnyName]))
+    // A failed conversion only invalidates this encoding. Keep the IEEE
+    // fallback and the precise source replay for every remaining root.
+    for (const proof of await certifiedSubset(compiler!.compiledModule(), group, opts, new Set(), false)) {
+      if (
+        proof.status !== "verified" ||
+        !proof.receipt ||
+        proof.verifiedCount !== proof.verifiedRootIds.length ||
+        proof.failedCount ||
+        proof.findings.length ||
+        proof.counterexamples.length
+      )
+        continue
+      for (const id of proof.verifiedRootIds) if (names.has(id)) accepted.add(names.get(id)!)
+      batches.push(proof)
+    }
   }
   return { accepted, batches }
 }
@@ -48,17 +79,15 @@ const signedCandidate = (fn: IrFunction): boolean => {
   let safe = false
   let indexed = false
   let inductive = false
-  let transfer = false
   visitStatements(fn.body, (s) => {
     if (s.kind === "while" && s.invariants.length) inductive = true
-    if (s.kind === "varDecl" && s.effects?.length) transfer = true
   })
   // An invariant is a proof obligation even on a helper with no ensures.
   // Apply the exact same checked conversions on entry and on every edge.
   if (!inductive && !fn.ensuresText?.length) return false
   // The checked cursor belongs to the recursive method. A caller can use
   // the same signed-order proof without repeating its body or guards.
-  if (transfer) return true
+  if (transferredCalls(fn).size) return true
   for (const part of functionExpressions(fn)) {
     visitDistinctExpressions(part, (e) => {
       if (e.kind === "call" && e.name === "JsSameValue") sameValue = true
@@ -92,11 +121,7 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
   const refutations: NativeBatch[] = []
   for (const fn of candidates) {
     if (opts.signal?.aborted || covered.has(rootId(fn))) continue
-    let callsMethod = false
-    visitStatements(fn.body, (s) => {
-      if (s.kind === "varDecl" && s.effects?.length) callsMethod = true
-    })
-    if (!callsMethod) continue
+    if (!transferredCalls(fn).size) continue
     const start = Date.now()
     const failure = await replaySourceFailure(source, fn)
     if (!failure || opts.signal?.aborted) continue
@@ -141,8 +166,14 @@ export const verifyFloatBatches = async (source: IrModule, floats: IrModule, roo
 // A failed conversion in one root must not force unrelated roots onto
 // the Float64 path. Recheck the smaller closure to obtain its own receipt.
 // Partial member results only schedule work, never certify a root.
-const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[], opts: TsDafnyVerifyOptions, covered: Set<string>): Promise<readonly NativeBatch[]> => {
-  if (candidates.length === 1) {
+const certifiedSubset = async (
+  mod: IrModule,
+  candidates: readonly IrFunction[],
+  opts: TsDafnyVerifyOptions,
+  covered: Set<string>,
+  refute = true
+): Promise<readonly NativeBatch[]> => {
+  if (refute && candidates.length === 1) {
     const root = candidates[0]!
     const refuted = await checkSignedRefutation(mod, root, opts)
     if (refuted) {
@@ -156,7 +187,16 @@ const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[],
   // in either numeric encoding. Never reuse a failure in a dependency.
   const [only] = candidates
   const [batch] = batches
-  if (only && candidates.length === 1 && batches.length === 1 && batch?.status === "sat" && !batch.verifiedCount && batch.failedCount === 1 && batch.findings.length === 1) {
+  if (
+    refute &&
+    only &&
+    candidates.length === 1 &&
+    batches.length === 1 &&
+    batch?.status === "sat" &&
+    !batch.verifiedCount &&
+    batch.failedCount === 1 &&
+    batch.findings.length === 1
+  ) {
     const [witness] = batch.counterexamples
     // Loop witnesses point to the invariant clause, which can be several
     // lines below the declaration. Identify the failed member by its fully
@@ -178,7 +218,7 @@ const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[],
   // original inline encoding as the precise alternative in that case.
   if (mod.proofFrames && !opts.signal?.aborted && batches.some((b) => b.usedFrames && (b.status === "unknown" || b.status === "error"))) {
     const { proofFrames: _previous, ...inline } = mod
-    return certifiedSubset(inline, candidates, opts, covered)
+    return certifiedSubset(inline, candidates, opts, covered, refute)
   }
   const checked = new Set(batches.flatMap((batch) => batch.verifiedRootIds))
   const subset = candidates.filter((fn) => checked.has(rootId(fn)))
@@ -186,5 +226,5 @@ const certifiedSubset = async (mod: IrModule, candidates: readonly IrFunction[],
     const complete = batches.every((batch) => batch.status === "verified" && batch.receipt && !batch.failedCount && !batch.findings.length && !batch.counterexamples.length)
     return complete && checked.size === candidates.length ? batches : []
   }
-  return !opts.signal?.aborted && subset.length ? certifiedSubset(mod, subset, opts, covered) : []
+  return !opts.signal?.aborted && subset.length ? certifiedSubset(mod, subset, opts, covered, refute) : []
 }

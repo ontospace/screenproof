@@ -175,6 +175,8 @@ export type IrExpr =
       readonly typeArguments?: readonly IrType[]
       readonly returnType?: IrType
       readonly arrayEdit?: IrArrayEdit
+      /** An instance method whose contract receiver still has source names. */
+      readonly pendingMethod?: true
       /** Source method lookup must complete before evaluating any arguments. */
       readonly sourceMethod?: string
       /** Spread and toReversed visit every index, unlike slice and concat. */
@@ -213,6 +215,8 @@ export type IrStmt =
       readonly frozenReference?: true
       /** A method also returns the state of each reference supplied at entry. */
       readonly effects?: readonly IrParam[]
+      /** Connect a returned Map to the receiver using the checked post-state. */
+      readonly mapResult?: { readonly field: string; readonly receiver: string; readonly postMetadata: string }
     }
   | {
       readonly kind: "assign"
@@ -258,6 +262,16 @@ export interface IrCallFrame {
   readonly args: readonly string[]
   readonly slot: string
   readonly ready: string
+  /** Propose checked postconditions for the recursive owner's scalar Map. */
+  readonly mapAlias?: {
+    readonly field: string
+    readonly position: number
+    readonly owner: string
+    readonly ownerId: string
+    readonly input: string
+    readonly inputId: string
+    readonly resultId: string
+  }
 }
 
 export interface IrConst {

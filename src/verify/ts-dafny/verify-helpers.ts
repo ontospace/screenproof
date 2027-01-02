@@ -85,7 +85,11 @@ export const collectTransitiveTrustNotes = (mod: IrModule, contractFns: readonly
       for (const [calleeName, effects] of calls) {
         const callee = byDafny.get(calleeName) ?? byName.get(calleeName)
         if (callee !== undefined) {
-          const transfer = fn.hasReferenceModel && callee.dafnyName === calleeName && callee.recursiveMap && effects && effects === signature(callee.postStateOutputs)
+          const outputs =
+            callee.resultIdentityType && callee.resultIdentity && callee.postStateOutputs
+              ? [{ name: callee.resultIdentity, type: callee.resultIdentityType }, ...callee.postStateOutputs]
+              : undefined
+          const transfer = fn.hasReferenceModel && callee.dafnyName === calleeName && callee.recursiveMap && effects && outputs && effects === signature(outputs)
           if (callee.hasReferenceModel && !transfer && fn === (byDafny.get(fn.dafnyName) ?? fn)) {
             addNote({
               name: fn.name,

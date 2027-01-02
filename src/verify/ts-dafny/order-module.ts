@@ -343,12 +343,14 @@ export const createOrderCompiler = (mod: IrModule, fp = false, checkedArithmetic
     const expression = async (e: IrExpr) => raw(await value(e))
     const measure = async (e: IrExpr): Promise<IrExpr> => {
       // Both the cursor conversion and the exact difference are checked.
-      if ((signedZero || fp) && e.kind === "binop" && e.op === "-" && e.left.kind === "len") {
+      const frame = fn.recursiveMap && fn.decreases.includes(e)
+      if ((signedZero || fp || (checkedArithmetic && frame)) && e.kind === "binop" && e.op === "-" && e.left.kind === "len") {
         const cursor = await value(e.right)
         if (cursor.form === "rank") {
-          const exact: IrExpr = { kind: "call", name: "SpExactNumber", args: [{ ...e, left: await expression(e.left), right: index(cursor) }] }
-          if (fn.recursiveMap && fn.decreases.includes(e))
-            return { kind: "ternary", cond: await expression({ kind: "call", name: "IsSafeInt", args: [e.right] }), thenExpr: exact, elseExpr: { kind: "int", value: 0 } }
+          const exact: IrExpr = checkedArithmetic
+            ? await expression(e)
+            : { kind: "call", name: "SpExactNumber", args: [{ ...e, left: await expression(e.left), right: index(cursor) }] }
+          if (frame) return { kind: "ternary", cond: await expression({ kind: "call", name: "IsSafeInt", args: [e.right] }), thenExpr: exact, elseExpr: { kind: "int", value: 0 } }
           return exact
         }
       }

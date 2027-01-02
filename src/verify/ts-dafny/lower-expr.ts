@@ -475,10 +475,10 @@ export const parseContractExpr = async (src: string, ctx: ExprLowerCtx): Promise
     usePrelude: ctx.usePrelude,
     ...(ctx.varTypes !== undefined ? { varTypes: ctx.varTypes } : {}),
     ...(ctx.allowBareResult ? { allowBareResult: true } : {}),
-    lowerMethod: async (target, method, args, usePrelude, varTypes) =>
+    lowerMethod: async (target, method, args) =>
       isUtf16Method(method) || isUtf16SearchMethod(method) || isUtf16ClampedMethod(method) || ["slice", "join", "split", "trim"].includes(method)
         ? deferUtf16(method, [target, ...args])
-        : await lowerMethodCall(target, method, args, usePrelude, varTypes, ctx),
+        : { kind: "call", name: method, pendingMethod: true, args: [target, ...args] },
     lowerIntrinsic: async (name, member, args) => {
       const ref = await ctx.resolveContractIntrinsic?.(name, member)
       if (ref?.member !== undefined && (ref.owner === "Number" || (ref.owner === "String" && ref.member === "fromCharCode") || (ref.owner === "Object" && ref.member === "is"))) {

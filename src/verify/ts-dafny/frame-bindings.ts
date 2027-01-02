@@ -23,7 +23,16 @@ export const bindFrame = async (frame: IrCallFrame, stmts: readonly IrStmt[], ca
   }
   const names = new Map([...reads.keys()].map((key) => [key, fresh()]))
   const param = (name: string) => names.get(name)!
-  const rename: IrCallFrame = { ...frame, args: frame.args.map(param), slot: param(frame.slot), ready: param(frame.ready) }
+  const alias = frame.mapAlias
+  const mapAlias = alias && {
+    ...alias,
+    owner: param(alias.owner),
+    ownerId: param(alias.ownerId),
+    input: param(alias.input),
+    inputId: param(alias.inputId),
+    resultId: param(alias.resultId),
+  }
+  const rename: IrCallFrame = { ...frame, args: frame.args.map(param), slot: param(frame.slot), ready: param(frame.ready), ...(mapAlias ? { mapAlias } : {}) }
   const mapped: FrameCapture = { reads: new Map([...reads].map(([k, t]) => [param(k), t])), writes: new Set([...writes].map(param)), locals: new Set() }
   const ids = new Map<number, string>()
   const lift = async (expr: IrExpr): Promise<IrExpr> => {

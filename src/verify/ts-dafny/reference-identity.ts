@@ -2,7 +2,7 @@
 import { mapAsync } from "../../lang/ts/async"
 import { finishLoopFrames, loopObservers, loopRecordFrames, type LoopTags } from "./reference-loop-frames"
 import { insertPostconditionChecks } from "./postcondition-map"
-import { checkedMapEffects } from "./recursive-map-frame"
+import { checkedMapEffects, loopMapAliases, mapFrameAlias, returnedMapMetadata } from "./recursive-map-frame"
 import { prepareReferenceViews } from "./reference-views"
 import type { ExprLowerCtx } from "./lower-expr"
 import { modelTypeRefinements } from "./lower-type-refinements"
@@ -267,7 +267,8 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   }
 
   const returnShape = ex.shapeOf(fn.returnType)
-  const resultShape = resultObserved ? returnShape : undefined
+  const recursiveOwner = fn.recursiveMap && bodyEntry.refs.get(fn.recursiveMap.owner)
+  const resultShape = resultObserved || fn.recursiveMap ? returnShape : undefined
   const projectReturn = (value: IrExpr, scope: Scope): IrExpr => {
     const source = ex.shapeFor(value, scope)
     if (!returnShape || returnShape.option || !source?.option || !sameView(source, returnShape)) return value
@@ -292,8 +293,11 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
             const init = s.init === undefined ? undefined : from(s.init)
             result.push({ ...s, ...(shape ? { type } : {}), ...(init ? { init } : {}), mutable: s.mutable || (tracksMutation && shape !== undefined && !s.frozenReference) })
             if (shape && s.effects) {
+              const arbitrary = fresh()
+              const metadata = returnedMapMetadata(s, shape, s.mapResult && scope.refs.get(s.mapResult.receiver), variable(arbitrary))
+              if (!metadata) return fail("Cannot connect the recursive result to the receiver's post-state.")
               const name = fresh()
-              result.push({ kind: "havoc", target: name, type: shape.metadata, referenceMetadata: true })
+              result.push({ kind: "havoc", target: arbitrary, type: shape.metadata, referenceMetadata: true }, local(name, shape.metadata, metadata, true))
               for (const p of s.effects) scope = bindScope(scope, p.name, p.type)
               scope = bindScope(scope, s.name, type, { shape, value: variable(s.name), metadata: variable(name) })
               return
@@ -371,7 +375,8 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
               ...(s.elseBranch !== undefined ? { elseBranch: await lowerList(s.elseBranch, scope) } : {}),
             })
           } else if (s.kind === "block") {
-            result.push({ ...s, stmts: await lowerList(s.stmts, scope) })
+            const frame = s.frame && mapFrameAlias(recursiveOwner, fn.recursiveMap?.map, s.frame, scope.refs)
+            result.push({ ...s, ...(frame ? { frame } : {}), stmts: await lowerList(s.stmts, scope) })
           } else if (s.kind === "expr" || s.kind === "assert") {
             result.push({ ...s, expr: from(s.expr, s.kind === "assert") })
           } else if (s.kind === "ghost") {
@@ -432,6 +437,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
               }
             }
             if (fn.expandedCalls?.length) loopRecordFrames([...body, ...(step ?? [])], scope.refs.values(), fresh, result, shapeInvariants)
+            loopMapAliases(recursiveOwner, fn.recursiveMap?.map, scope.refs.values(), writtenVar, fresh, result, shapeInvariants)
             const loweredInvariants = [...shapeInvariants, ...invariants]
             loopTags.push({ sites, invariants: loweredInvariants, afterShape: shapeInvariants.length, metadataCount, inFrame: !!s.frameReady })
             result.push({ ...s, cond, invariants: loweredInvariants, decreases, body, ...(step ? { step } : {}) })
@@ -462,7 +468,7 @@ export const lowerReferenceIdentity = async (fn: IrFunction, ctx: ExprLowerCtx):
   const { bodyExpr: _bodyExpr, ...original } = fn
   const voidResult = fn.returnType.kind === "prim" && fn.returnType.name === "unit"
   const input = trackKeyOrder && !observesReferenceIdentity && entryPristine ? { mapValueReads: ex.mapValueReads, orderReads: ex.orderReads } : true
-  const effects = await checkedMapEffects(fn, postStateOutputs, ctx, fresh)
+  const effects = await checkedMapEffects(fn, postStateOutputs, ctx, fresh, resultShape, resultIdentity)
   return {
     fn: {
       ...original,

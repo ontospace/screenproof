@@ -201,6 +201,14 @@ export const rewriteContractExpr = async (e: IrExpr, ctx: ExprLowerCtx): Promise
         elseExpr: await rewriteContractExpr(e.elseExpr, ctx),
       }
     case "call": {
+      // Resolve the method after lexical renaming and binding quantified and
+      // destructured variables. A missing receiver type cannot be replaced
+      // with an unrelated free function that has the same name.
+      if (e.pendingMethod) {
+        const [receiver, ...args] = await mapAsync(e.args, async (a) => await rewriteContractExpr(a, ctx))
+        const resolved = receiver && (await lowerMethodCall(receiver, e.name, args, ctx.usePrelude, ctx.varTypes, ctx))
+        return resolved ?? { kind: "raw", code: "/* unlowerable contract receiver */ __Unlowerable__" }
+      }
       if (e.name === "JsNullishCoalesce" && e.args.length === 2)
         return await lowerNullishCoalesce(await rewriteContractExpr(e.args[0]!, ctx), async () => await rewriteContractExpr(e.args[1]!, ctx), ctx)
       const args = await mapAsync(e.args, async (a) => await rewriteContractExpr(a, ctx))

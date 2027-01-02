@@ -144,3 +144,107 @@ it("does not grant a recursive Map proof to an interrupted query or a method wit
   expect(extra.receipt).toBeUndefined()
   expect(extra.findings).toContainEqual(expect.objectContaining({ functionName: "walk", filePath, severity: "inconclusive", message: expect.stringContaining("recursive frame") }))
 })
+
+const viaReturn = source.replace('assert before.get(state.index) === "visited"', 'assert result.tags.get(state.index) === "visited"')
+
+it("proves the returned Map retains the post-state through renamed cursor and helper bindings", async () => {
+  const renamed = viaReturn.replaceAll("walk", "advance").replaceAll("observe", "probe").replaceAll("index", "position").replaceAll("tags", "colors")
+  const proof = await check(renamed)
+  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
+  expect(proof.verifiedFunctions?.toSorted()).toEqual(["advance", "probe"])
+  expect(proof.receipt).toMatchObject({ engine: "bayleaf", status: "verified" })
+  expect(proof.dfySource).toMatch(/ensures \(result\.colors == spRef_\d+\.colors\)/)
+  expect(proof.dfySource).toMatch(/if \(spResultShadow_\d+\.1 == spShadow_\d+\.1\) then spRef_\d+\.1/)
+})
+
+const callerFailure = async (code: string, message: string, level: string) => {
+  const bad = await check(code)
+  expect(bad.status, JSON.stringify(bad.findings)).toBe("sat")
+  expect(bad.verifiedFunctions).toEqual(["walk"])
+  expect(bad.receipt).toBeUndefined()
+  expect(bad.findings).toEqual([
+    expect.objectContaining({
+      functionName: "observe",
+      filePath,
+      line: 15,
+      ruleId: "ts/contract-violation",
+      level,
+      message: expect.stringContaining(message),
+      counterexample: 'data = [""], state.index = 0',
+    }),
+  ])
+  expect(bad.counterexamples).toContainEqual(expect.objectContaining({ functionName: "observe", line: 15, replayed: true, confirmedObligation: true }))
+}
+
+it("rejects a false read via the returned Map while retaining the recursive proof", async () => {
+  const changed = viaReturn.replace('assert result.tags.get(state.index) === "visited"', 'assert result.tags.get(state.index) === "wrong"')
+  await callerFailure(changed, "source assertion", "smt-proved")
+  const { before } = await replay(changed, 0)
+  expect(before.get(0)).toBe("visited")
+})
+
+const viaWrite = source
+  .replace('  //@ assert before.get(state.index) === "visited"', '  result.tags.set(state.index, "updated")\n  //@ assert before.get(state.index) === "updated"')
+  .replace('  //@ ensures state.tags.get(state.index) === "visited"\n  const before', "  const before")
+
+it("propagates a write on the returned Map back to the input alias", async () => {
+  const proof = await check(viaWrite)
+  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
+  expect(proof.verifiedFunctions?.toSorted()).toEqual(["observe", "walk"])
+  expect(proof.receipt).toMatchObject({ engine: "bayleaf", status: "verified" })
+  const { before } = await replay(viaWrite, 0)
+  expect(before.get(0)).toBe("updated")
+})
+
+it("refutes a stale input read after a write on the returned Map", async () => {
+  const changed = viaWrite.replace('assert before.get(state.index) === "updated"', 'assert before.get(state.index) === "visited"')
+  await callerFailure(changed, "source assertion", "property-checked")
+  const { before } = await replay(changed, 0)
+  expect(before.get(0)).toBe("updated")
+})
+
+const byIdentity = source.replace('assert before.get(state.index) === "visited"', "assert result.tags === before")
+
+it("certifies the returned Map identity independently of its contents", async () => {
+  const proof = await check(byIdentity)
+  expect(proof.status, JSON.stringify(proof.findings)).toBe("verified")
+  expect(proof.verifiedFunctions?.toSorted()).toEqual(["observe", "walk"])
+  expect(proof.receipt).toMatchObject({ engine: "bayleaf", status: "verified" })
+})
+
+it("a fresh Map with the same entries cannot meet a returned alias claim", async () => {
+  const distinct = byIdentity.replace("return end", "return {...end, tags:new Map(state.tags)}")
+  await callerFailure(distinct, "source assertion", "smt-proved")
+  const js = await ts.transpileModule(distinct.replace("export function observe", "function observe"), filePath, { target: ts.ScriptTarget.ESNext })
+  const tags = new Map<number, string>()
+  const returned: unknown = new Function("tags", `${js}\nreturn walk([""],{index:0,tags}).tags`)(tags)
+  expect(returned).toEqual(tags)
+  expect(returned).not.toBe(tags)
+})
+
+it("checks the recursive precondition on a consumer call even when the result is discarded", async () => {
+  const changed =
+    source.slice(0, source.indexOf("  //@ ensures state.tags.get", source.indexOf("export function observe"))) +
+    `  const result = walk(data,{...state, index:data.length+1})
+  return state.index
+}`
+  await callerFailure(changed, "precondition of walk", "smt-proved")
+  const { result, before } = await replay(changed, 0)
+  expect(result).toBe(0)
+  expect([...before]).toEqual([[2, "visited"]])
+})
+
+it("rejects hidden maps, an observed reference identity, and owner rebinding for both roots", async () => {
+  for (const [code, reason] of [
+    [source.replace("type Cursor = {", "interface Nested { hidden:Map<number,string> }\ntype Cursor = { nested:Nested,"), "recursive call cycle"],
+    [source.replace("let end = state", "let end = state\n  if (state.tags === state.tags) end = state"), "observing reference identity"],
+    [source.replace("state.tags.set", "state = {...state, tags:new Map<number,string>()}; state.tags.set"), "unresolved identity"],
+  ] as const) {
+    const attempt = await check(code)
+    expect(attempt.status, JSON.stringify(attempt.findings)).toBe("unknown")
+    expect(attempt.verifiedCount).toBe(0)
+    expect(attempt.receipt).toBeUndefined()
+    for (const name of ["walk", "observe"])
+      expect(attempt.findings).toContainEqual(expect.objectContaining({ functionName: name, filePath, severity: "inconclusive", message: expect.stringContaining(reason) }))
+  }
+})
