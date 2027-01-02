@@ -26,14 +26,30 @@ export const numericForm = (type: IrType | undefined, fp: boolean): Form => {
 const encode = (value: number): Term => (Object.is(value, -0) ? term(negative, "rank", PRIM_INT) : orderOperators.literal(value))
 
 const checked = (op: IrBinOp, left: Term, right: Term): Term => {
+  const l = numericRank(left)
+  const r = numericRank(right)
   // A nonzero integral offset cannot produce negative zero. The conversion
   // and the exact result range are proof obligations on the active path.
   if (op === "+" || op === "-") {
-    const offset = (v: Term) => v.form === "integer" && v.expr.kind === "int" && Number.isSafeInteger(v.expr.value) && v.expr.value !== 0
-    if (!offset(left) && !offset(right)) return cannotEncode()
-    return orderOperators.checked(op, numericRank(left), numericRank(right))
+    const offset = (v: Term) => (v.form === "integer" && v.expr.kind === "int" && Number.isSafeInteger(v.expr.value) ? v.expr.value : 0)
+    const a = offset(left)
+    const b = offset(right)
+    if (!a && !b) return cannotEncode()
+    const result = orderOperators.checked(op, l, r)
+    if (b) return { ...result, displacement: { base: l, increasing: op === "+" ? b > 0 : b < 0 } }
+    return op === "+" ? { ...result, displacement: { base: r, increasing: a > 0 } } : result
   }
-  return orderOperators.compare(op, numericRank(left), numericRank(right))
+  const exact = orderOperators.compare(op, l, r)
+  const shifted = l.displacement ?? r.displacement
+  if (!shifted || (op !== "<" && op !== "<=" && op !== ">" && op !== ">=")) return exact
+  // Rounded addition is monotone. For d > 0, y <= x implies y <= x+d,
+  // and y > x+d implies y > x. Both comparisons are false for NaN.
+  // Test the unshifted operands first, and prove the conversion and exact
+  // range only when the comparison can depend on the sum.
+  const unshifted = l.displacement ? orderOperators.compare(op, shifted.base, r) : orderOperators.compare(op, l, shifted.base)
+  const greater = op === ">" || op === ">="
+  const sufficient = shifted.increasing === (l.displacement ? greater : !greater)
+  return term(bin(sufficient ? "||" : "&&", unshifted.expr, exact.expr))
 }
 const unary = (name: string, t: Term): Term => {
   if (name === "MathTrunc") return cannotEncode()
