@@ -105,31 +105,33 @@ const withImports = (f: FrameworkSourceFile): { readonly path: string; readonly 
 const collectObligations = async (
   ctx: FrameworkVerifyContext,
   ts: typeof import("../../lang/ts"),
-  extract: typeof import("./extract").extractNextjsObligations
+  extract: typeof import("./extract").extractNextjsObligations,
+  createProgram: typeof import("../../verify/ts-dataflow").createDataflowProgram
 ): Promise<NextjsObligation[]> => {
   const allFiles = uniqueSourceFiles(ctx)
+  const candidates = allFiles.filter((f) => fileHasCue(f, ctx.onlyFiles) || (inScope(f.path, ctx.onlyFiles) && NEXTJS_IMPORT_CUE.test(f.code)))
+  if (candidates.length === 0) return []
   const authFunctions = readAuthFunctions(ctx)
   const projectFiles = [...allFiles, ...(ctx.externalWorkspaceFiles ?? [])].map(withImports)
   const authOpts = { ...(authFunctions !== undefined ? { authFunctions } : {}), projectFiles }
-  const extracted = (
-    await flatMapAsync(
-      allFiles.filter((f) => fileHasCue(f, ctx.onlyFiles) || (inScope(f.path, ctx.onlyFiles) && NEXTJS_IMPORT_CUE.test(f.code))),
-      async (f) => await extract(ts, ctx.astCache, f.path, f.code, f.sourceFile, authOpts)
-    )
-  ).filter((ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId))
+  const sharedProg = await createProgram(ts, projectFiles)
+  const extracted = (await flatMapAsync(candidates, async (f) => await extract(ts, ctx.astCache, f.path, f.code, f.sourceFile, authOpts, sharedProg))).filter(
+    (ob) => ctx.enabledRuleIds === undefined || ctx.enabledRuleIds.has(ob.ruleId)
+  )
   return combineSignalSites(extracted)
 }
 
 const verifyNextjs = async (ctx: FrameworkVerifyContext): Promise<FrameworkVerifyOutput> => {
-  const [{ loadTypeScript }, { createVcCache }, { extractNextjsObligations }, { verifyNextjsObligationsWithBayleaf }] = await Promise.all([
+  const [{ loadTypeScript }, { createVcCache }, { extractNextjsObligations }, { verifyNextjsObligationsWithBayleaf }, { createDataflowProgram }] = await Promise.all([
     import("../../verify/ast-utils"),
     import("../../verify/cache"),
     import("./extract"),
     import("./compose"),
+    import("../../verify/ts-dataflow"),
   ])
   const ts = await loadTypeScript()
   if (ts === undefined || !(await hasAnyNextjsCue(ctx))) return emptyVerifyOutput()
-  const obligations = await collectObligations(ctx, ts, extractNextjsObligations)
+  const obligations = await collectObligations(ctx, ts, extractNextjsObligations, createDataflowProgram)
   if (obligations.length === 0) return emptyVerifyOutput()
   const batch = await verifyNextjsObligationsWithBayleaf(obligations, makePluginComposeOpts(ctx, ctx.cache ?? createVcCache()))
   return { findings: batch.findings, proved: batch.proved, coveredRuleIds: batch.coveredRuleIds, trustBoundary: [] }

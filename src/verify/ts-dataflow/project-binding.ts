@@ -133,7 +133,14 @@ export const resolveProjectModules = async <T extends DataflowFile & { readonly 
   const prefix = opts.surfacePrefix ?? "module-resolver"
   const sources = new Map(files.map((f) => [pathOf(f.path), f.code]))
   const externalSources = new Map<string, string>()
-  const snapshot = (key: string) => (isSafePath(key) ? read(key) : undefined)
+  const snapCache = new Map<string, string | undefined>()
+  const snapshot = (key: string) => {
+    if (!isSafePath(key)) return undefined
+    if (snapCache.has(key)) return snapCache.get(key)
+    const val = read(key)
+    snapCache.set(key, val)
+    return val
+  }
   const { metadata, packages, roots } = collectMetadata(
     files.map((f) => f.path),
     snapshot,
@@ -159,6 +166,24 @@ export const resolveProjectModules = async <T extends DataflowFile & { readonly 
     if (!isSafePath(path)) return undefined
     const mapping = emitted.get(path)
     return memory.get(name) ?? readSourceOrExternal(path) ?? (mapping ? readSourceOrExternal(mapping.source) : undefined)
+  }
+  const hasDirContent = (dir: string): boolean => {
+    const pfx = dir === "." ? "" : dir + "/"
+    for (const k of sources.keys()) if (!pfx || k.startsWith(pfx)) return true
+    for (const k of externalSources.keys()) if (!pfx || k.startsWith(pfx)) return true
+    for (const k of emitted.keys()) if (!pfx || k.startsWith(pfx)) return true
+    return false
+  }
+  const hasDirectCandidate = (dir: string, suffix: string): boolean => {
+    if (!suffix) return hasDirContent(dir)
+    const sub = suffix.replace(/^\/+/, "")
+    if (snapshot(join(dir, sub, "package.json")) !== undefined) return hasDirContent(dir)
+    const stem = join(dir, sub).replace(/\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i, "")
+    const matches = (k: string) => k === stem || k.startsWith(stem + ".") || k.startsWith(stem + "/")
+    for (const k of sources.keys()) if (matches(k)) return true
+    for (const k of externalSources.keys()) if (matches(k)) return true
+    for (const k of emitted.keys()) if (matches(k)) return true
+    return false
   }
   const locate = workspaceResolver(contents, memory, false)
   const saved = new Map<string, Promise<string | undefined>>()
@@ -235,6 +260,10 @@ export const resolveProjectModules = async <T extends DataflowFile & { readonly 
     let output: string
     if (entry !== undefined) output = join(dir, entry)
     else {
+      // `locate` only reads from `sources`, `externalSources`, and `emitted` via `contents`.
+      // Skip spawning a TypeScript module host when no candidate file can exist in the target package.
+      const reachable = pkg.exports !== undefined ? hasDirContent(dir) : hasDirectCandidate(dir, suffix)
+      if (!reachable) return undefined
       let pending = saved.get(key)
       if (!pending) saved.set(key, (pending = locate(resolve(base, from), replacement)))
       const path = await pending

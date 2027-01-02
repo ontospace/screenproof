@@ -51,23 +51,31 @@ const pushUniqueTrust = (target: TrustBoundaryItem[], items: readonly TrustBound
 
 export const asAnalysisPlugin = (plugin: FrameworkPlugin) =>
   sourceBatch(plugin.id, plugin.rules.map(fromRuleSpec), plugin.phase, async (ctx) => {
-    const { opts, astCache, ts } = ctx
+    const { opts, codeFiles, tsxFiles, astCache, ts } = ctx
     const { options: ruleOptions, authFunctions, ...runtime } = opts
     const options = { ...(authFunctions?.length ? { authFunctions } : {}), ...(ruleOptions ? { rules: ruleOptions } : {}) }
-    const linked = await importsOf(ctx)
-    const input: InternalFrameworkVerifyContext = {
+    const baseInput: InternalFrameworkVerifyContext = {
       ...runtime,
-      codeFiles: linked.ctx.codeFiles,
-      tsxFiles: linked.ctx.tsxFiles,
-      ...(linked.ctx.externalWorkspaceFiles !== undefined ? { externalWorkspaceFiles: linked.ctx.externalWorkspaceFiles } : {}),
+      codeFiles,
+      tsxFiles,
       astCache,
       options,
       allProjectPaths: opts.allProjectPaths ?? opts.project.files,
       cache: opts.cache ?? createVcCache(),
       ...(plugin.phase === "extract" && (plugin.id === "expo" || plugin.kernels.length === 0) ? { extractedRoutes: (await routesOf(ctx)).entries } : {}),
     }
-    const enriched = withFrameworkParseAst(input, ts)
-    if (!(await plugin.cue(enriched))) return
+    // Check cue before resolving workspace/tsconfig imports; no framework cue inspects imports or externalWorkspaceFiles.
+    if (!(await plugin.cue(withFrameworkParseAst(baseInput, ts)))) return
+    const linked = await importsOf(ctx)
+    const enriched = withFrameworkParseAst(
+      {
+        ...baseInput,
+        codeFiles: linked.ctx.codeFiles,
+        tsxFiles: linked.ctx.tsxFiles,
+        ...(linked.ctx.externalWorkspaceFiles !== undefined ? { externalWorkspaceFiles: linked.ctx.externalWorkspaceFiles } : {}),
+      },
+      ts
+    )
     if (linked.boundaries.length > 0 && !emittedImportBoundaries.has(ctx.codeFiles)) {
       emittedImportBoundaries.add(ctx.codeFiles)
       pushUniqueTrust(ctx.trustBoundary, linked.boundaries)

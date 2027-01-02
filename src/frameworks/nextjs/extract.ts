@@ -105,13 +105,22 @@ export const extractNextjsObligations = async (
   filePath: string,
   code: string,
   existingSf?: TsSourceFile,
-  authOpts?: NextjsAuthOptions
+  authOpts?: NextjsAuthOptions,
+  sharedProg?: DataflowProgram
 ): Promise<readonly NextjsObligation[]> => {
   if (!hasNextjsCue(filePath, code) && (authOpts?.projectFiles === undefined || !NEXTJS_IMPORT_CUE.test(code))) return []
-  const ast = existingSf ?? (await getCachedAst(ts, astCache, filePath, code))
-  const files = await collectImportedProjectFiles(ts, filePath, ast.text, authOpts?.projectFiles)
-  const prog = files.length > 1 ? await createDataflowProgram(ts, files) : (await dataflowNodeFor(ts, ast, ast)).prog
-  const sf = prog.getSourceFile(filePath) ?? ast
+  const progSf = sharedProg?.getSourceFile(filePath)
+  let prog: DataflowProgram
+  let sf: TsSourceFile
+  if (sharedProg !== undefined && progSf !== undefined && progSf.text === code) {
+    prog = sharedProg
+    sf = progSf
+  } else {
+    const ast = existingSf ?? (await getCachedAst(ts, astCache, filePath, code))
+    const files = await collectImportedProjectFiles(ts, filePath, ast.text, authOpts?.projectFiles, 4, astCache)
+    prog = files.length > 1 ? await createDataflowProgram(ts, files) : (await dataflowNodeFor(ts, ast, ast)).prog
+    sf = prog.getSourceFile(filePath) ?? ast
+  }
   const obs: NextjsObligation[] = []
   const exports = await exportBindings(prog, sf)
   const fileServer = directive(ts, sf.statements, "use server")

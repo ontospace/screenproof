@@ -186,15 +186,20 @@ export const attachFrameworkImports = async (
   const prefix = wsReader?.snapshotPrefix ?? ""
   const toRepo = (p: string): string => (prefix ? `${prefix}/${stripRel(p)}` : stripRel(p))
   const fromRepo = (p: string): string => (prefix && p.startsWith(prefix + "/") ? p.slice(prefix.length + 1) : p)
-  const repoFiles = files.map((f) =>
-    prefix
-      ? { path: toRepo(f.path), code: f.code, ...(f.imports !== undefined ? { imports: f.imports } : {}) }
-      : { path: f.path, code: f.code, ...(f.sourceFile ? { sourceFile: f.sourceFile } : {}), ...(f.imports !== undefined ? { imports: f.imports } : {}) }
-  )
+  const repoFiles = files.map((f) => ({
+    path: toRepo(f.path),
+    code: f.code,
+    ...(f.sourceFile ? { sourceFile: f.sourceFile } : {}),
+    ...(f.imports !== undefined ? { imports: f.imports } : {}),
+  }))
+  const readCache = new Map<string, string | undefined>()
   const read = (repoPath: string): string | undefined => {
+    if (readCache.has(repoPath)) return readCache.get(repoPath)
     const inSnap = !prefix || repoPath.startsWith(prefix + "/")
     const snap = inSnap ? ctx.project!.readFile(fromRepo(repoPath)) : undefined
-    return snap !== undefined ? snap : wsReader?.readMetadata(repoPath)
+    const val = snap !== undefined ? snap : wsReader?.readMetadata(repoPath)
+    readCache.set(repoPath, val)
+    return val
   }
   const extraPackageManifests = wsReader
     ? discoverWorkspaceManifests(
@@ -203,8 +208,31 @@ export const attachFrameworkImports = async (
         wsReader.readWorkspaceManifests
       )
     : undefined
+  const prefixedCache =
+    ctx.astCache === undefined || !prefix
+      ? ctx.astCache
+      : ctx.astCache instanceof Map
+        ? {
+            get: async (p: string, code: string) => {
+              const orig = fromRepo(p)
+              const hit = (ctx.astCache as Map<string, import("../verify/ast-utils").TsSourceFile>).get(orig)
+              if (hit !== undefined && hit.text === code) return hit
+              const sf = await ts.parseSource(orig, code)
+              ;(ctx.astCache as Map<string, import("../verify/ast-utils").TsSourceFile>).set(orig, sf)
+              return sf
+            },
+            has: (p: string, code: string) => (ctx.astCache as Map<string, import("../verify/ast-utils").TsSourceFile>).get(fromRepo(p))?.text === code,
+            clear: () => (ctx.astCache as Map<string, import("../verify/ast-utils").TsSourceFile>).clear(),
+            size: () => (ctx.astCache as Map<string, import("../verify/ast-utils").TsSourceFile>).size,
+          }
+        : {
+            get: (p: string, code: string) => (ctx.astCache as Exclude<typeof ctx.astCache, Map<string, unknown> | undefined>).get(fromRepo(p), code),
+            has: (p: string, code: string) => (ctx.astCache as Exclude<typeof ctx.astCache, Map<string, unknown> | undefined>).has(fromRepo(p), code),
+            clear: () => (ctx.astCache as Exclude<typeof ctx.astCache, Map<string, unknown> | undefined>).clear(),
+            size: () => (ctx.astCache as Exclude<typeof ctx.astCache, Map<string, unknown> | undefined>).size(),
+          }
   const linked = await resolveProjectModules(ts, repoFiles, read, {
-    ...(ctx.astCache !== undefined ? { cache: ctx.astCache } : {}),
+    ...(prefixedCache !== undefined ? { cache: prefixedCache } : {}),
     ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
     ...(extraPackageManifests && extraPackageManifests.size > 0 ? { extraPackageManifests } : {}),
     ...(wsReader ? { readExternalWorkspaceSource: wsReader.readWorkspaceSource } : {}),

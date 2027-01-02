@@ -1,6 +1,7 @@
 // Next.js control signals are exception objects. Preserve their allocation identity through JavaScript unwinding.
 import { flatMapAsync, forEachChildAsync, mapAsync } from "../../lang/ts/async"
 import type * as ts from "../../lang/ts"
+import { unwrapExpr } from "../../verify/ast-utils"
 import type { DataflowProgram } from "../../verify/ts-dataflow"
 import { describePath, emitServerFlowMethod, thrownAtBoundary } from "../server-flow/evidence"
 import { executeServerFunction } from "../server-flow/execute"
@@ -113,16 +114,81 @@ const params = (prog: DataflowProgram, fn: Root): readonly Value[] => {
   }))
 }
 
-export const collectNextSignals = async (prog: DataflowProgram, sf: ts.SourceFile, file: string): Promise<readonly NextjsObligation[]> => {
+interface SignalCandidate {
+  readonly site: ts.CallExpression
+  readonly owner: Root
+  readonly sig: { readonly name: string; readonly kind: NextjsSignalKind }
+}
+
+interface SignalGraph {
+  readonly candidates: readonly SignalCandidate[]
+  readonly callers: ReadonlyMap<FlowFunction, ReadonlySet<Root>>
+  readonly flowCache: Map<Root, ServerFlow>
+}
+
+const signalGraphs = new WeakMap<DataflowProgram, Promise<SignalGraph>>()
+
+const reverseImporters = (prog: DataflowProgram, sourceFiles: readonly ts.SourceFile[]): Map<ts.SourceFile, Set<ts.SourceFile>> => {
   const { ts } = prog
-  const candidates: { readonly site: ts.CallExpression; readonly owner: Root; readonly sig: { readonly name: string; readonly kind: NextjsSignalKind } }[] = []
+  const rev = new Map<ts.SourceFile, Set<ts.SourceFile>>()
+  for (const sf of sourceFiles) {
+    for (const spec of sf.imports) {
+      if (!ts.isStringLiteralLike(spec)) continue
+      const target = prog.resolveSourceFile(sf.fileName, spec.text)
+      if (target === undefined) continue
+      const set = rev.get(target) ?? new Set<ts.SourceFile>()
+      set.add(sf)
+      rev.set(target, set)
+    }
+  }
+  return rev
+}
+
+const backwardReachable = (seeds: readonly ts.SourceFile[], rev: ReadonlyMap<ts.SourceFile, ReadonlySet<ts.SourceFile>>): Set<ts.SourceFile> => {
+  const visited = new Set<ts.SourceFile>()
+  const queue = [...seeds]
+  while (queue.length > 0) {
+    const cur = queue.pop()!
+    if (visited.has(cur)) continue
+    visited.add(cur)
+    for (const imp of rev.get(cur) ?? []) if (!visited.has(imp)) queue.push(imp)
+  }
+  return visited
+}
+
+const isResolvableFnArg = (ts: typeof import("../../lang/ts"), arg: ts.Expression): boolean => {
+  const n = unwrapExpr(ts, arg)
+  return isFunction(ts, n) || ts.isIdentifier(n) || ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)
+}
+
+const buildSignalGraph = async (prog: DataflowProgram): Promise<SignalGraph> => {
+  const { ts } = prog
+  const candidates: SignalCandidate[] = []
   const callers = new Map<FlowFunction, Set<Root>>()
-  const visit = async (n: ts.Node, owner: Root): Promise<void> => {
+  const sourceFiles = prog.program.getSourceFiles().filter((s) => !s.isDeclarationFile)
+  const rev = reverseImporters(prog, sourceFiles)
+  const navSeeds = sourceFiles.filter((sf) => sf.imports.some((spec) => ts.isStringLiteralLike(spec) && spec.text === "next/navigation"))
+  const canReachNav = backwardReachable(navSeeds, rev)
+  if (canReachNav.size === 0) return { candidates, callers, flowCache: new Map() }
+  const findCandidates = async (n: ts.Node, owner: Root): Promise<void> => {
     const scope = isFunction(ts, n) ? n : owner
-    if (ts.isCallExpression(n)) {
+    if (ts.isCallExpression(n) && (isResolvableFnArg(ts, n.expression) || ts.isCallExpression(unwrapExpr(ts, n.expression)))) {
       const sig = await importedNextSignal(prog, n)
       if (sig !== undefined) candidates.push({ site: n, owner: scope, sig })
+    }
+    await forEachChildAsync(n, async (child) => await findCandidates(child, scope))
+  }
+  for (const source of canReachNav) await findCandidates(source, source)
+  if (candidates.length === 0) return { candidates, callers, flowCache: new Map() }
+  const canReachCandidates = backwardReachable(
+    candidates.map((c) => c.site.getSourceFile()),
+    rev
+  )
+  const findCallers = async (n: ts.Node, owner: Root): Promise<void> => {
+    const scope = isFunction(ts, n) ? n : owner
+    if (ts.isCallExpression(n)) {
       for (const arg of [n.expression, ...n.arguments]) {
+        if (!isResolvableFnArg(ts, arg)) continue
         const called = await resolveSourceFn(prog, arg)
         if (called !== undefined) {
           const parents = callers.get(called) ?? new Set<Root>()
@@ -131,18 +197,32 @@ export const collectNextSignals = async (prog: DataflowProgram, sf: ts.SourceFil
         }
       }
     }
-    await forEachChildAsync(n, async (child) => await visit(child, scope))
+    await forEachChildAsync(n, async (child) => await findCallers(child, scope))
   }
-  for (const source of prog.program.getSourceFiles()) {
-    if (!source.isDeclarationFile) await visit(source, source)
-  }
+  for (const source of canReachCandidates) await findCallers(source, source)
+  return { candidates, callers, flowCache: new Map() }
+}
+
+const getSignalGraph = (prog: DataflowProgram): Promise<SignalGraph> => {
+  const cached = signalGraphs.get(prog)
+  if (cached !== undefined) return cached
+  const pending = buildSignalGraph(prog)
+  signalGraphs.set(prog, pending)
+  pending.catch(() => {
+    if (signalGraphs.get(prog) === pending) signalGraphs.delete(prog)
+  })
+  return pending
+}
+
+export const collectNextSignals = async (prog: DataflowProgram, sf: ts.SourceFile, file: string): Promise<readonly NextjsObligation[]> => {
+  const { candidates, callers, flowCache } = await getSignalGraph(prog)
+  if (candidates.length === 0) return []
   const spec = signalServerSpec(prog)
-  const cached = new Map<Root, ServerFlow>()
   const flowFor = async (root: Root): Promise<ServerFlow> => {
-    const prior = cached.get(root)
+    const prior = flowCache.get(root)
     if (prior !== undefined) return prior
     const flow = await executeServerFunction(prog, root, params(prog, root), spec)
-    cached.set(root, flow)
+    flowCache.set(root, flow)
     return flow
   }
   return await flatMapAsync(candidates, async ({ site, owner, sig }) => {

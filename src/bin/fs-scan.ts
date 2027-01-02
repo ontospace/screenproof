@@ -1,30 +1,21 @@
 // Zero-Bun .gitignore-aware file scanner with nested ignores, size caps, max-files, max-duration, and AbortSignal caps.
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
-import picomatch from "picomatch"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs"
+import { dirname, join, relative, resolve } from "node:path"
 import { collectAncestorMatchers, parseGitignoreFile, parseLocalMatchers, isIgnored, type IgnoreMatcher } from "./scan-ignore"
 import { emptyExclusions, indexedPaths, type ScanExclusions } from "./scan-coverage"
+import {
+  ALWAYS_SKIP_DIRS,
+  createWorkspaceContextReader,
+  DEFAULT_MAX_FILE_BYTES,
+  filterAncestorDepsByImports,
+  readAncestorDeps,
+  readDirSafe,
+  type WorkspaceContextReader,
+} from "./scan-workspace"
 import { extensionOf } from "../lang/registry"
 import type { ProjectCapabilities, ProjectSnapshot } from "../kernel/types"
 
-export const ALWAYS_SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  ".screenproof-cache",
-  ".lemmascript",
-  ".cache",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vercel",
-  ".expo",
-  ".claude",
-  ".agents",
-  ".cursor",
-  ".codex",
-  ".gemini",
-])
+export { ALWAYS_SKIP_DIRS, createWorkspaceContextReader, type WorkspaceContextReader }
 const SOURCE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|css|s[ac]ss|html?|svg|prisma)$/i
 export const SKIP_FILE_RE = /\.(?:d\.ts|d\.mts|d\.cts|min\.js|min\.mjs|min\.cjs)$/i
 const SKIP_TEST_DIRS = new Set(["test", "tests", "__tests__", "e2e", "fixtures", "__fixtures__", "mock", "mocks", "__mocks__"])
@@ -57,7 +48,6 @@ const SPEC_JSON_RE =
   /(?:^|[./-])(?:statechart|layout|view|view-ir|focus|focus-obscured|contrast|reading-flow|aria-live|motion|rtl|algebra|protocol|routes|i18n|timing|plasticity|agent-trace|compliance|critical-fields|postmessage|sanitizer|signals|stream|stream-frames|lenses|cls|clickjacking|headers)\.json$/i
 const isScannableFile = (rel: string, name: string, extra: ReadonlySet<string> | undefined): boolean =>
   !SKIP_FILE_RE.test(name) && (SOURCE_EXT_RE.test(name) || extra?.has(extensionOf(name)) === true || isLocaleJsonFile(rel) || SPEC_JSON_RE.test(name))
-const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 export interface ScanResult {
   readonly rootDir: string
@@ -186,160 +176,56 @@ interface PackageMeta {
   readonly typings?: unknown
   readonly main?: unknown
   readonly isPrivate: boolean
+  readonly exists: boolean
 }
 
 const HTTP_SERVER_DEPS = ["express", "fastify", "hono", "koa", "elysia", "@nestjs/core", "@hono/node-server", "@trpc/server"] as const
 const DB_DEPS = ["prisma", "@prisma/client", "drizzle-orm", "pg", "mysql2", "better-sqlite3", "mongoose", "kysely", "@libsql/client", "typeorm", "sequelize"] as const
+const AI_DEPS = ["ai", "@anthropic-ai/sdk", "openai", "@ai-sdk/react"] as const
 const ASTRO_CONFIG_FILES = ["astro.config.mjs", "astro.config.ts", "astro.config.js", "astro.config.mts"] as const
 const REACT_IMPORT_RE = /(?:from\s+["'](?:react|react-dom)(?:\/[^"']*)?["']|require\(\s*["'](?:react|react-dom)(?:\/[^"']*)?["']\s*\))/
 const EXPO_IMPORT_RE =
   /(?:from\s+["'](?:expo-router|expo(?:\/|-)|react-native|@react-native-async-storage)|require\(\s*["'](?:expo-router|expo(?:\/|-)|react-native|@react-native-async-storage))/
 const TSX_FILE_RE = /\.(?:tsx|jsx)$/i
 const SCRIPT_IMPORT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
-const WORKSPACE_META_NAMES = new Set(["package.json", "pnpm-workspace.yaml", "tsconfig.json"])
-const findGitContext = (startDir: string): { readonly repoRoot: string; readonly realRoot: string } | undefined => {
-  for (let dir = resolve(startDir); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, ".git"))) {
-      try {
-        return { repoRoot: dir, realRoot: realpathSync(dir) }
-      } catch {
-        return undefined
-      }
-    }
-    if (dirname(dir) === dir) return undefined
-  }
-}
-const isInsideDir = (root: string, target: string): boolean => {
-  const rel = relative(root, target)
-  return rel === "" || (!rel.startsWith(".." + sep) && rel !== ".." && !isAbsolute(rel))
-}
-const isSafeRel = (p: string): boolean =>
-  !p.includes(":") &&
-  p
-    .replaceAll("\\", "/")
-    .split("/")
-    .every((s) => s.length > 0 && s !== "." && s !== ".." && s.toLowerCase() !== "node_modules")
-const readDirSafe = (dir: string) => {
-  try {
-    return readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return []
-  }
-}
-const readBoundedSafe = (repoRoot: string, realRoot: string, relPath: string, maxBytes: number): string | undefined => {
-  if (!isSafeRel(relPath)) return undefined
-  const abs = resolve(repoRoot, relPath)
-  try {
-    const st = statSync(abs, { throwIfNoEntry: false })
-    return st?.isFile() && st.size <= maxBytes && isInsideDir(realRoot, realpathSync(abs)) ? readFileSync(abs, "utf8") : undefined
-  } catch {
-    return undefined
-  }
-}
-const readAncestorDeps = (rootDir: string): Record<string, string> => {
-  const absRoot = resolve(rootDir)
-  const ctx = findGitContext(absRoot)
-  if (!ctx || ctx.repoRoot === absRoot) return {}
-  const merged: Record<string, string> = {}
-  for (let dir = dirname(absRoot); isInsideDir(ctx.repoRoot, dir); dir = dirname(dir)) {
-    const text = readBoundedSafe(ctx.repoRoot, ctx.realRoot, relative(ctx.repoRoot, join(dir, "package.json")).replaceAll("\\", "/"), DEFAULT_MAX_FILE_BYTES)
-    if (text) {
-      try {
-        const parsed = JSON.parse(text) as { readonly dependencies?: Record<string, string>; readonly devDependencies?: Record<string, string> }
-        Object.assign(merged, parsed.dependencies, parsed.devDependencies)
-      } catch {
-        /* ignore malformed ancestor manifest */
-      }
-    }
-    if (dir === ctx.repoRoot || dirname(dir) === dir) break
-  }
-  return merged
-}
-export interface WorkspaceContextReader {
-  readonly repoRoot: string
-  readonly snapshotPrefix: string
-  readonly readMetadata: (repoRelPath: string) => string | undefined
-  readonly readWorkspaceManifests: (patterns: readonly string[]) => ReadonlyMap<string, string>
-  readonly readWorkspaceSource: (repoRelPath: string) => string | undefined
-  readonly accessedMetadata: () => readonly string[]
-  readonly accessedSiblings: () => readonly string[]
-}
-/** Create a `.git`-bounded reader for ancestor metadata and declared workspace sibling package sources. */
-export const createWorkspaceContextReader = (rootDir: string, options: { readonly maxFileBytes?: number } = {}): WorkspaceContextReader | undefined => {
-  const absRoot = resolve(rootDir)
-  const ctx = findGitContext(absRoot)
-  if (!ctx) return undefined
-  const { repoRoot, realRoot } = ctx
-  const maxBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
-  const snapshotPrefix = relative(repoRoot, absRoot).replaceAll("\\", "/")
-  const metaRead = new Set<string>()
-  const siblingRead = new Set<string>()
-  const track = (relPath: string, ok: boolean, set: Set<string>): string | undefined => {
-    const text = ok ? readBoundedSafe(repoRoot, realRoot, relPath, maxBytes) : undefined
-    if (text !== undefined && snapshotPrefix && !relPath.startsWith(snapshotPrefix + "/")) set.add(relPath)
-    return text
-  }
-  return {
-    repoRoot,
-    snapshotPrefix,
-    readMetadata: (relPath) => track(relPath, WORKSPACE_META_NAMES.has(basename(relPath)), metaRead),
-    readWorkspaceSource: (relPath) => track(relPath, SCRIPT_IMPORT_RE.test(relPath), siblingRead),
-    accessedMetadata: () => [...metaRead],
-    accessedSiblings: () => [...siblingRead],
-    readWorkspaceManifests: (patterns) => {
-      const out = new Map<string, string>()
-      const pos = patterns.filter((p) => !p.startsWith("!")).map((p) => picomatch(p))
-      const neg = patterns.filter((p) => p.startsWith("!")).map((p) => picomatch(p.slice(1)))
-      const record = (dirRel: string) => {
-        if (!dirRel || !pos.some((t) => t(dirRel)) || neg.some((t) => t(dirRel))) return
-        const text = readBoundedSafe(repoRoot, realRoot, `${dirRel}/package.json`, maxBytes)
-        if (text !== undefined) out.set(`${dirRel}/package.json`, text)
-      }
-      for (const pat of patterns.filter((p) => !p.startsWith("!"))) {
-        if (!isSafeRel(pat.replace(/\*/g, "x"))) continue
-        if (!pat.includes("*")) {
-          record(pat)
-          continue
-        }
-        const parts = pat.split("/")
-        const firstGlob = parts.findIndex((p) => p.includes("*"))
-        const baseRel = parts.slice(0, firstGlob).join("/")
-        const walk = (absDir: string, relDir: string, depth: number) => {
-          if (depth > 4) return
-          for (const e of readDirSafe(absDir)) {
-            if (!e.isDirectory() || ALWAYS_SKIP_DIRS.has(e.name) || e.name.startsWith(".")) continue
-            const nextRel = relDir ? `${relDir}/${e.name}` : e.name
-            record(nextRel)
-            if (parts[firstGlob]?.includes("**") || depth < parts.length - firstGlob - 1) walk(join(absDir, e.name), nextRel, depth + 1)
-          }
-        }
-        walk(baseRel ? resolve(repoRoot, baseRel) : repoRoot, baseRel, 0)
-      }
-      return out
-    },
-  }
-}
 
 const readPackageMeta = (rootDir: string): PackageMeta => {
   const pkgPath = join(rootDir, "package.json")
-  if (!existsSync(pkgPath)) return { deps: {}, isPrivate: false }
+  if (!existsSync(pkgPath)) return { deps: {}, isPrivate: false, exists: false }
   try {
     const p = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>
+    const rec = (v: unknown) => v as Record<string, string> | undefined
     return {
-      deps: { ...(p.dependencies as Record<string, string> | undefined), ...(p.devDependencies as Record<string, string> | undefined) },
+      deps: { ...rec(p.peerDependencies), ...rec(p.devDependencies), ...rec(p.dependencies) },
       exports: p.exports,
       types: p.types,
       typings: p.typings,
       main: p.main,
       isPrivate: p.private === true,
+      exists: true,
     }
   } catch {
-    return { deps: {}, isPrivate: false }
+    return { deps: {}, isPrivate: false, exists: true }
   }
 }
 
 const SSR_DEPS = ["next", "remix", "@remix-run/react", "nuxt", "@sveltejs/kit"] as const
 const APP_FRAMEWORK_DEPS = ["next", "nuxt", "remix", "@remix-run/react", "astro", "expo", "@sveltejs/kit"] as const
+const TRACKED_ANCESTOR_DEPS = new Set([
+  ...HTTP_SERVER_DEPS,
+  ...DB_DEPS,
+  ...SSR_DEPS,
+  ...APP_FRAMEWORK_DEPS,
+  ...AI_DEPS,
+  "react",
+  "react-dom",
+  "vue",
+  "svelte",
+  "solid-js",
+  "@angular/core",
+  "effect",
+  "react-native",
+])
 const LINT_CONFIG_FILES = ["eslint.config.js", "eslint.config.mjs", "eslint.config.ts", "oxlint.config.ts", ".oxlintrc.json"] as const
 
 const fileMatches = (absPath: string, re: RegExp): boolean => {
@@ -427,7 +313,8 @@ export const listDetectedFrameworks = (features: ProjectFeatures): readonly stri
 /** Detect framework and lint preset markers read-only from `package.json` and lint config files. */
 export const detectProjectFeatures = (rootDir: string, files: readonly string[] = []): ProjectFeatures => {
   const pkg = readPackageMeta(rootDir)
-  const deps = { ...readAncestorDeps(rootDir), ...pkg.deps }
+  const ancestorDeps = readAncestorDeps(rootDir)
+  const deps = { ...(pkg.exists ? filterAncestorDepsByImports(rootDir, files, ancestorDeps, pkg.deps, TRACKED_ANCESTOR_DEPS) : ancestorDeps), ...pkg.deps }
   const fwDeps = { ...readNestedWorkspaceDeps(rootDir), ...deps }
   const hasVue = "vue" in deps || files.some((f) => /\.vue$/i.test(f))
   const hasSvelte = "svelte" in deps || files.some((f) => /\.svelte$/i.test(f))
@@ -456,7 +343,7 @@ export const detectProjectFeatures = (rootDir: string, files: readonly string[] 
     capabilities: {
       ssr: detectHasSsr(rootDir, deps),
       i18n: files.some((f) => isLocaleJsonFile(f)),
-      aiBoundary: hasAnyDep(deps, ["ai", "@anthropic-ai/sdk", "openai", "@ai-sdk/react"]),
+      aiBoundary: hasAnyDep(deps, AI_DEPS),
       lintPreset: hasLintPresetMarker(rootDir),
     },
   }
