@@ -35,12 +35,13 @@ export const ensureValueAxioms = (env: ValueEnv, id: string, knownString = false
   const needVal = !state.axiomKeys.has(`val:${id}`)
   const needStr = knownString && !state.axiomKeys.has(`str:${id}`)
   if (!needVal && !needStr) return
-  const tag = envSymbol(env, `typeof:${id}`, "Float64", `typeof ${id.split(":").at(-1) ?? id}`)
-  const isNull = envSymbol(env, `isNull:${id}`, "Bool", `${id.split(":").at(-1) ?? id} === null`)
-  const isUndefined = envSymbol(env, `isUndefined:${id}`, "Bool", `${id.split(":").at(-1) ?? id} === undefined`)
-  const nullish = envSymbol(env, `nullish:${id}`, "Bool", `${id.split(":").at(-1) ?? id} == null`)
-  const isArray = envSymbol(env, `isArray:${id}`, "Bool", `Array.isArray(${id.split(":").at(-1) ?? id})`)
-  const truth = envSymbol(env, knownString ? `nonEmpty:${id}` : `truth:${id}`, "Bool", `${id.split(":").at(-1) ?? id} is truthy`)
+  const label = id.split(":").at(-1) ?? id
+  const tag = envSymbol(env, `typeof:${id}`, "Float64", `typeof ${label}`)
+  const isNull = envSymbol(env, `isNull:${id}`, "Bool", `${label} === null`)
+  const isUndefined = envSymbol(env, `isUndefined:${id}`, "Bool", `${label} === undefined`)
+  const nullish = envSymbol(env, `nullish:${id}`, "Bool", `${label} == null`)
+  const isArray = envSymbol(env, `isArray:${id}`, "Bool", `Array.isArray(${label})`)
+  const truth = envSymbol(env, `truth:${id}`, "Bool", `${label} is truthy`)
   if (needVal) {
     state.axiomKeys.add(`val:${id}`)
     state.facts.push(
@@ -50,13 +51,51 @@ export const ensureValueAxioms = (env: ValueEnv, id: string, knownString = false
       iff(nullish, any([isNull, isUndefined])),
       implies(isArray, all([term("same", tag, literal(1)), not(nullish)])),
       implies(truth, not(nullish)),
-      implies(isArray, truth)
+      implies(isArray, truth),
+      implies(all([term("same", tag, literal(1)), not(isNull)]), truth),
+      implies(term("same", tag, literal(5)), truth),
+      implies(term("same", tag, literal(7)), truth)
     )
   }
   if (needStr) {
     state.axiomKeys.add(`str:${id}`)
     state.facts.push(term("same", tag, literal(4)), not(nullish), not(isArray))
+    const emptyKey = `lit:${id.length}:${id}:str:""`
+    const emptySym = env.symbols.get(emptyKey)
+    if (emptySym !== undefined && state.axiomKeys.has(emptyKey)) state.facts.push(iff(emptySym, not(truth)))
   }
+}
+
+const primitiveLiteralKey = (value: boolean | number | string): string => {
+  if (typeof value === "boolean") return `bool:${value}`
+  if (typeof value === "string") return `str:${JSON.stringify(value)}`
+  return `num:${Object.is(value, -0) ? "-0" : Number.isNaN(value) ? "NaN" : String(value)}`
+}
+
+const litSameSymbol = (env: ValueEnv, id: string, value: boolean | number | string, knownString: boolean): Term => {
+  ensureValueAxioms(env, id, knownString)
+  const label = id.split(":").at(-1) ?? id
+  const k = primitiveLiteralKey(value)
+  const fullKey = `lit:${id.length}:${id}:${k}`
+  const display = typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)
+  const sym = envSymbol(env, fullKey, "Bool", `${label} is ${display}`)
+  const state = env.state
+  if (state !== undefined && !state.axiomKeys.has(fullKey)) {
+    const prefix = `lit:${id.length}:${id}:`
+    for (const existing of state.axiomKeys) {
+      if (!existing.startsWith(prefix)) continue
+      const prev = env.symbols.get(existing)
+      if (prev !== undefined) state.facts.push(not(all([sym, prev])))
+    }
+    state.axiomKeys.add(fullKey)
+    const tag = envSymbol(env, `typeof:${id}`, "Float64", `typeof ${label}`)
+    const truth = envSymbol(env, `truth:${id}`, "Bool", `${label} is truthy`)
+    const tagIdx = typeof value === "boolean" ? 2 : typeof value === "number" ? 3 : 4
+    state.facts.push(implies(sym, term("same", tag, literal(tagIdx))), implies(sym, value ? truth : not(truth)))
+    if (value === "" && state.axiomKeys.has(`str:${id}`)) state.facts.push(iff(sym, not(truth)))
+    if (typeof value === "boolean") state.facts.push(implies(term("same", tag, literal(2)), iff(value ? truth : not(truth), sym)))
+  }
+  return sym
 }
 
 export const valueNullish = (env: ValueEnv, id: string, knownString = false): Term => {
@@ -120,7 +159,7 @@ export const truthy = (v: PathValue, env?: ValueEnv): Term | undefined => {
     if (v.truthTest !== undefined) return v.truthTest
     if (env !== undefined && v.stringId !== undefined) {
       ensureValueAxioms(env, v.stringId, true)
-      return envSymbol(env, `nonEmpty:${v.stringId}`, "Bool", `${v.stringId.split(":").at(-1) ?? v.stringId} is non-empty`)
+      return envSymbol(env, `truth:${v.stringId}`, "Bool", `${v.stringId.split(":").at(-1) ?? v.stringId} is truthy`)
     }
     if (env !== undefined && v.valueId !== undefined) {
       ensureValueAxioms(env, v.valueId, false)
@@ -201,12 +240,24 @@ export const compareIdentity = (a: PathValue, b: PathValue, jsStrict: boolean, e
       ensureValueAxioms(env, id, false)
       return envSymbol(env, other.value === null ? `isNull:${id}` : `isUndefined:${id}`, "Bool")
     }
+    const primLitEq = (u: Extract<PathValue, { kind: "unknown" }>, other: PathValue): Term | undefined => {
+      if (env.state === undefined) return undefined
+      const id = u.valueId ?? u.stringId
+      if (id === undefined || u.typeofOf !== undefined) return undefined
+      const c = constantValue(other)
+      if (c === undefined || c.value === null || c.value === undefined) return undefined
+      const isStr = u.stringId !== undefined
+      if (isStr && typeof c.value !== "string") return literal(false)
+      if (jsStrict && typeof c.value === "number" && Number.isNaN(c.value)) return literal(false)
+      if (jsStrict && typeof c.value === "number" && c.value === 0) return any([litSameSymbol(env, id, 0, isStr), litSameSymbol(env, id, -0, isStr)])
+      return litSameSymbol(env, id, c.value, isStr)
+    }
     if (a.kind === "unknown") {
-      const r = typeofEq(a, b) ?? nullishLitEq(a, b)
+      const r = typeofEq(a, b) ?? nullishLitEq(a, b) ?? primLitEq(a, b)
       if (r !== undefined) return r
     }
     if (b.kind === "unknown") {
-      const r = typeofEq(b, a) ?? nullishLitEq(b, a)
+      const r = typeofEq(b, a) ?? nullishLitEq(b, a) ?? primLitEq(b, a)
       if (r !== undefined) return r
     }
   }

@@ -11,7 +11,7 @@ import { decideReactiveEvidence, decideReactiveObligation, collectReactivePathEv
 import { parseSourceFile } from "../src/verify/ast-utils"
 import { lowerReactiveProgram } from "../src/verify/symbolic-reactive-source"
 import { evaluate, reactiveRuntime } from "../src/verify/symbolic-reactive-runtime"
-import { pathBinary, pathIntrinsic, pathUnary, pathValue, valueNullish, type ValueEnv } from "../src/verify/symbolic-reactive-path-values"
+import { ensureValueAxioms, pathBinary, pathIntrinsic, pathUnary, pathValue, truthy, valueNullish, type ValueEnv } from "../src/verify/symbolic-reactive-path-values"
 
 const makeProject = (files: Readonly<Record<string, string>>, frameworks?: readonly string[]): ProjectSnapshot => ({
   rootDir: "/tmp/symbolic-reactive-crossfile",
@@ -353,5 +353,135 @@ describe("Task 2 & Guardrails 4/5: .map/.reduce, Array.isArray, Object.getProtot
     void getReactiveCheck
     void decideReactiveObligation
     void any
+  }, 30_000)
+})
+
+describe("JS truthiness, primitive equality, and boolean/string completeness in Z3", () => {
+  test("all JS falsy literals exclude truthiness and allow negation; bigint allows both", async () => {
+    const falsyValues: readonly (boolean | number | string | null | undefined)[] = [false, 0, -0, "", null, undefined, NaN]
+    for (const val of falsyValues) {
+      const env = makeEnv()
+      const x = { kind: "unknown" as const, valueId: "arg:x", reason: "param x" }
+      const eq = pathIntrinsic("Object.is", [x, pathValue(val)], env)
+      const isT = truthy(x, env)
+      const isF = pathUnary("!", x, env)
+      expect(eq.kind).toBe("scalar")
+      expect(isT).toBeDefined()
+      expect(isF.kind).toBe("scalar")
+      if (eq.kind !== "scalar" || isT === undefined || isF.kind !== "scalar") throw new Error("expected scalar")
+      expect((await runZ3Bool(env, all([eq.term, isT]))).status).toBe("unsat")
+      expect((await runZ3Bool(env, all([eq.term, isF.term]))).status).toBe("sat")
+    }
+    const env = makeEnv()
+    const b = { kind: "unknown" as const, valueId: "arg:b", reason: "param b" }
+    const isBigInt = pathBinary("===", pathUnary("typeof", b, env), pathValue("bigint"), env)
+    const isT = truthy(b, env)
+    const isF = pathUnary("!", b, env)
+    if (isBigInt.kind !== "scalar" || isT === undefined || isF.kind !== "scalar") throw new Error("expected scalar")
+    expect((await runZ3Bool(env, all([isBigInt.term, isF.term]))).status).toBe("sat")
+    expect((await runZ3Bool(env, all([isBigInt.term, isT]))).status).toBe("sat")
+  }, 30_000)
+
+  test("non-null objects, symbols, and functions are always truthy", async () => {
+    const env = makeEnv()
+    const x = { kind: "unknown" as const, valueId: "arg:x", reason: "param x" }
+    const isObj = pathBinary("===", pathUnary("typeof", x, env), pathValue("object"), env)
+    const notNull = pathBinary("!==", x, pathValue(null), env)
+    const isSym = pathBinary("===", pathUnary("typeof", x, env), pathValue("symbol"), env)
+    const isFn = pathBinary("===", pathUnary("typeof", x, env), pathValue("function"), env)
+    const isF = pathUnary("!", x, env)
+    if (isObj.kind !== "scalar" || notNull.kind !== "scalar" || isSym.kind !== "scalar" || isFn.kind !== "scalar" || isF.kind !== "scalar") {
+      throw new Error("expected scalar")
+    }
+    expect((await runZ3Bool(env, all([isObj.term, notNull.term, isF.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([isSym.term, isF.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([isFn.term, isF.term]))).status).toBe("unsat")
+  }, 30_000)
+
+  test("primitive strict equality vs Object.is preserves +0/-0, NaN, and mutual exclusion", async () => {
+    const env = makeEnv()
+    const x = { kind: "unknown" as const, valueId: "arg:x", reason: "param x" }
+    const eqPersonal = pathBinary("===", x, pathValue("personal"), env)
+    const eqOther = pathBinary("===", x, pathValue("other"), env)
+    const isF = pathUnary("!", x, env)
+    const eqPos0 = pathBinary("===", x, pathValue(0), env)
+    const eqNeg0 = pathBinary("===", x, pathValue(-0), env)
+    const isPos0 = pathIntrinsic("Object.is", [x, pathValue(0)], env)
+    const isNeg0 = pathIntrinsic("Object.is", [x, pathValue(-0)], env)
+    const eqNaN = pathBinary("===", x, pathValue(NaN), env)
+    const isNaN = pathIntrinsic("Object.is", [x, pathValue(NaN)], env)
+    if (
+      eqPersonal.kind !== "scalar" ||
+      eqOther.kind !== "scalar" ||
+      isF.kind !== "scalar" ||
+      eqPos0.kind !== "scalar" ||
+      eqNeg0.kind !== "scalar" ||
+      isPos0.kind !== "scalar" ||
+      isNeg0.kind !== "scalar" ||
+      eqNaN.kind !== "scalar" ||
+      isNaN.kind !== "scalar"
+    ) {
+      throw new Error("expected scalar")
+    }
+    expect(eqNaN.term).toEqual({ kind: "literal", sort: "Bool", value: false })
+    expect((await runZ3Bool(env, all([eqPersonal.term, isF.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([eqPersonal.term, eqOther.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([eqPos0.term, eqNeg0.term]))).status).toBe("sat")
+    expect((await runZ3Bool(env, all([isPos0.term, isNeg0.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([isNaN.term, not(isF.term)]))).status).toBe("unsat")
+  }, 30_000)
+
+  test("knownString biconditional with empty string holds in both axiom call orders", async () => {
+    // Order 1: unknown value first, then knownString
+    const env1 = makeEnv()
+    const id1 = "arg:s1"
+    ensureValueAxioms(env1, id1, false)
+    const s1 = { kind: "unknown" as const, valueId: id1, stringId: id1, reason: "string s1" }
+    const isEmpty1 = pathBinary("===", s1, pathValue(""), env1)
+    const isT1 = truthy(s1, env1)
+    const isF1 = pathUnary("!", s1, env1)
+    const nonStr1 = pathBinary("===", s1, pathValue(0), env1)
+    if (isEmpty1.kind !== "scalar" || isT1 === undefined || isF1.kind !== "scalar" || nonStr1.kind !== "scalar") throw new Error("expected scalar")
+    expect(nonStr1.term).toEqual({ kind: "literal", sort: "Bool", value: false })
+    expect((await runZ3Bool(env1, all([isT1, isEmpty1.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env1, all([isF1.term, not(isEmpty1.term)]))).status).toBe("unsat")
+
+    // Order 2: litSame("") before knownString axiom
+    const env2 = makeEnv()
+    const id2 = "arg:s2"
+    const v2 = { kind: "unknown" as const, valueId: id2, reason: "val s2" }
+    const isEmpty2 = pathBinary("===", v2, pathValue(""), env2)
+    ensureValueAxioms(env2, id2, true)
+    const s2 = { kind: "unknown" as const, valueId: id2, stringId: id2, reason: "string s2" }
+    const isT2 = truthy(s2, env2)
+    const isF2 = pathUnary("!", s2, env2)
+    if (isEmpty2.kind !== "scalar" || isT2 === undefined || isF2.kind !== "scalar") throw new Error("expected scalar")
+    expect((await runZ3Bool(env2, all([isT2, isEmpty2.term]))).status).toBe("unsat")
+    expect((await runZ3Bool(env2, all([isF2.term, not(isEmpty2.term)]))).status).toBe("unsat")
+  }, 30_000)
+
+  test("boolean typeof completeness: typeof b === 'boolean' && !b proves b === false", async () => {
+    const env = makeEnv()
+    const b = { kind: "unknown" as const, valueId: "arg:b", reason: "param b" }
+    const isBool = pathBinary("===", pathUnary("typeof", b, env), pathValue("boolean"), env)
+    const eqTrue = pathBinary("===", b, pathValue(true), env)
+    const eqFalse = pathBinary("===", b, pathValue(false), env)
+    const isT = truthy(b, env)
+    const isF = pathUnary("!", b, env)
+    if (isBool.kind !== "scalar" || eqTrue.kind !== "scalar" || eqFalse.kind !== "scalar" || isT === undefined || isF.kind !== "scalar") {
+      throw new Error("expected scalar")
+    }
+    expect((await runZ3Bool(env, all([isBool.term, isF.term, not(eqFalse.term)]))).status).toBe("unsat")
+    expect((await runZ3Bool(env, all([isBool.term, isT, not(eqTrue.term)]))).status).toBe("unsat")
+  }, 30_000)
+
+  test("length-framed literal keys do not collide across prefix-related valueIds", async () => {
+    const env = makeEnv()
+    const x = { kind: "unknown" as const, valueId: "arg:x", reason: "param x" }
+    const y = { kind: "unknown" as const, valueId: "arg:x:prop", reason: "param x.prop" }
+    const eqX = pathBinary("===", x, pathValue("a"), env)
+    const eqY = pathBinary("===", y, pathValue("a"), env)
+    if (eqX.kind !== "scalar" || eqY.kind !== "scalar") throw new Error("expected scalar")
+    expect((await runZ3Bool(env, all([eqX.term, eqY.term]))).status).toBe("sat")
   }, 30_000)
 })

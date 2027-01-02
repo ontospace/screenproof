@@ -67,7 +67,9 @@ export const vueWatchRacePaths = (program: ReactiveProgram, fn: ReactiveFunction
     const input = entry.signals.get(id)
     // Registration may start with no selection. A later invocation must not
     // inherit a permanent null, undefined, or empty collection from setup.
-    if (input?.kind === "literal" || input?.kind === "record") entry.signals.set(id, unknown("Watcher source can change after registration"))
+    if (input?.kind === "literal" || input?.kind === "record") {
+      entry.signals.set(id, { kind: "unknown", valueId: id, reason: "Watcher source can change after registration" })
+    }
   }
   model.onAwait = (value, state) => {
     const serial = completedAwait(value, state, false, model.allowOpaqueAwait === true)

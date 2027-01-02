@@ -179,7 +179,7 @@ export const deferredWatchDecision = async (program: ReactiveProgram, fn: Reacti
   if (source?.kind !== "return" || source.value.kind !== "signal" || !program.cells.get(source.value.id)?.stringInputs) return undefined
   const access = reactiveFootprint(program, fn)
   if (!access.operations.has("external-await") || !access.operations.has("either") || fn.params.length > 2) return undefined
-  if ([...access.operations].some((op) => op !== "external-await" && op !== "either")) return undefined
+  if ([...access.operations].some((op) => op !== "external-await" && op !== "either" && op !== "array-map" && op !== "array-reduce")) return undefined
   const traces = new Set<string>()
   const fields = payloadFields(program)
   const assumptions = new Set<string>()

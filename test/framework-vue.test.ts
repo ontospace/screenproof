@@ -365,6 +365,174 @@ describe("Vue 3 framework plugin", () => {
     expect(out.proved.every((p) => p.ruleId !== undefined && (p.level === "smt-proved" || p.level === "model-checked"))).toBe(true)
   }, 45_000)
 
+  test("watch-async-stale-race catches undefined-initialized ref with negation, equality branch, and .map()", async () => {
+    const buggy = [
+      '<script setup lang="ts">',
+      'import { ref, watch } from "vue"',
+      "declare const localItems: { value: { name: string }[] }",
+      "const selectedId = ref<string | undefined>(undefined)",
+      "const loading = ref(false)",
+      "const rows = ref<{ id: string; title: string }[]>([])",
+      "watch(",
+      "  selectedId,",
+      "  async () => {",
+      "    if (!selectedId.value) {",
+      "      rows.value = []",
+      "      return",
+      "    }",
+      '    if (selectedId.value === "personal") {',
+      "      rows.value = localItems.value.map((item, idx) => ({ id: `${idx}`, title: item.name }))",
+      "      return",
+      "    }",
+      "    loading.value = true",
+      "    const res = await fetch(`/api/items/${selectedId.value}`)",
+      "    const data = await res.json()",
+      "    rows.value = data",
+      "    loading.value = false",
+      "  },",
+      "  { immediate: true }",
+      ")",
+      "</script>",
+      "<template><div>{{ loading }} {{ rows.length }}</div></template>",
+    ].join("\n")
+
+    const renamed = buggy.replaceAll("selectedId", "activeGroup").replaceAll("loading", "isFetching").replaceAll("rows", "entries").replaceAll("localItems", "cachedGroups")
+
+    const safe = [
+      '<script setup lang="ts">',
+      'import { ref, watch } from "vue"',
+      "declare const localItems: { value: { name: string }[] }",
+      "const selectedId = ref<string | undefined>(undefined)",
+      "const loading = ref(false)",
+      "const rows = ref<{ id: string; title: string }[]>([])",
+      "watch(",
+      "  selectedId,",
+      "  async (_next, _prev, onCleanup) => {",
+      "    let cancelled = false",
+      "    onCleanup(() => {",
+      "      cancelled = true",
+      "    })",
+      "    if (!selectedId.value) {",
+      "      rows.value = []",
+      "      return",
+      "    }",
+      '    if (selectedId.value === "personal") {',
+      "      rows.value = localItems.value.map((item, idx) => ({ id: `${idx}`, title: item.name }))",
+      "      return",
+      "    }",
+      "    loading.value = true",
+      "    const res = await fetch(`/api/items/${selectedId.value}`)",
+      "    if (cancelled) return",
+      "    const data = await res.json()",
+      "    if (cancelled) return",
+      "    rows.value = data",
+      "    loading.value = false",
+      "  },",
+      "  { immediate: true }",
+      ")",
+      "</script>",
+      "<template><div>{{ loading }} {{ rows.length }}</div></template>",
+    ].join("\n")
+
+    const run = async (name: string, src: string) =>
+      await vueFrameworkPlugin.verify({
+        project: makeProject({ [`src/${name}`]: src }),
+        codeFiles: [],
+        tsxFiles: [],
+        allProjectPaths: [`src/${name}`],
+        timeoutMs: 15_000,
+      })
+
+    const buggyOut = await run("BuggySelect.vue", buggy)
+    const buggyRace = buggyOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")
+    expect(buggyRace.length).toBe(1)
+    expect(buggyRace[0]?.severity).toBe("error")
+    expect(buggyRace[0]?.level).toBe("smt-proved")
+
+    const renamedOut = await run("RenamedSelect.vue", renamed)
+    const renamedRace = renamedOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")
+    expect(renamedRace.length).toBe(1)
+    expect(renamedRace[0]?.severity).toBe("error")
+    expect(renamedRace[0]?.level).toBe("smt-proved")
+
+    const safeOut = await run("SafeSelect.vue", safe)
+    expect(safeOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")).toEqual([])
+    expect(safeOut.proved.some((p) => p.ruleId === "vue/watch-async-stale-race" && p.level === "model-checked")).toBe(true)
+  }, 60_000)
+
+  test("watch-async-stale-race deferred Either model keeps .map() sibling branch supported", async () => {
+    const base = (guarded: boolean, prefix: string) =>
+      [
+        '<script setup lang="ts">',
+        'import { ref, watch } from "vue"',
+        'import * as E from "fp-ts/Either"',
+        'import { runQuery } from "./api"',
+        "declare const localItems: { value: { name: string }[] }",
+        `const ${prefix}Id = ref<string | undefined>(undefined)`,
+        `const ${prefix}Loading = ref(false)`,
+        `const ${prefix}Rows = ref<{ id: string; title: string }[]>([])`,
+        "let seq = 0",
+        "const fetchRows = async (id: string) => {",
+        "  const res = await runQuery({ id })",
+        "  if (E.isLeft(res)) return E.left(res.left)",
+        "  return E.right(res.right.items)",
+        "}",
+        "watch(",
+        `  ${prefix}Id,`,
+        "  async () => {",
+        guarded ? "    const run = ++seq" : "",
+        `    if (!${prefix}Id.value) {`,
+        `      ${prefix}Rows.value = []`,
+        "      return",
+        "    }",
+        `    if (${prefix}Id.value === "personal") {`,
+        `      ${prefix}Rows.value = localItems.value.map((item, idx) => ({ id: String(idx), title: item.name }))`,
+        "      return",
+        "    }",
+        `    ${prefix}Loading.value = true`,
+        `    const res = await fetchRows(${prefix}Id.value)`,
+        guarded ? "    if (run !== seq) return" : "",
+        "    if (E.isLeft(res)) {",
+        `      ${prefix}Loading.value = false`,
+        "      return",
+        "    }",
+        `    ${prefix}Rows.value = res.right`,
+        `    ${prefix}Loading.value = false`,
+        "  },",
+        "  { immediate: true }",
+        ")",
+        "</script>",
+        `<template><div>{{ ${prefix}Loading }} {{ ${prefix}Rows.length }}</div></template>`,
+      ]
+        .filter((line) => line !== "")
+        .join("\n")
+
+    const run = async (name: string, src: string) =>
+      await vueFrameworkPlugin.verify({
+        project: makeProject({ [`src/${name}`]: src }),
+        codeFiles: [],
+        tsxFiles: [],
+        allProjectPaths: [`src/${name}`],
+        timeoutMs: 15_000,
+      })
+
+    const buggyOut = await run("EitherBuggy.vue", base(false, "sel"))
+    const buggyRace = buggyOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")
+    expect(buggyRace.length).toBe(1)
+    expect(buggyRace[0]?.severity).toBe("error")
+    expect(buggyRace[0]?.level).toBe("bounded-model-checked")
+
+    const renamedOut = await run("EitherRenamed.vue", base(false, "grp"))
+    const renamedRace = renamedOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")
+    expect(renamedRace.length).toBe(1)
+    expect(renamedRace[0]?.severity).toBe("error")
+    expect(renamedRace[0]?.level).toBe("bounded-model-checked")
+
+    const safeOut = await run("EitherSafe.vue", base(true, "sel"))
+    expect(safeOut.findings.filter((f) => f.code === "vue/watch-async-stale-race")).toEqual([])
+    expect(safeOut.proved.some((p) => p.ruleId === "vue/watch-async-stale-race" && p.level === "bounded-model-checked")).toBe(true)
+  }, 60_000)
+
   const nativeBayleaf = findBayleafBinary()
   const describeNative = nativeBayleaf !== undefined ? describe : describe.skip
 
