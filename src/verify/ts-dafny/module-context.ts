@@ -178,7 +178,7 @@ export const createModuleContext = (ts: TsModule, main: TsSourceFile, extra: rea
   }
   for (const scope of scopes) {
     const { sf, entries, fnNameMap } = scope
-    const constants = new Map(lowerConstants(ts, sf, scope.annotations.variable, symbols.expression).map((c) => [c.name, c]))
+    const constants = new Map(lowerConstants(ts, sf, scope.annotations.variable, symbols.expression, intrinsics.resolve).map((c) => [c.name, c]))
     for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
       for (const decl of stmt.declarationList.declarations) {

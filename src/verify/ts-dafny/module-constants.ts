@@ -2,6 +2,7 @@ import { lineOf, unwrapExpr, type TsExpression, type TsModule, type TsSourceFile
 import { runtimeValueType } from "./lower-record-expression"
 import { PRIM_BIGINT, PRIM_BOOL, PRIM_INT, PRIM_REAL, PRIM_STRING } from "./lower-types"
 import { immutableSequences } from "./module-sequences"
+import type { IntrinsicRef } from "./intrinsic-bindings"
 import type { IrConst, IrType } from "./types"
 
 type Constant = string | boolean | number | bigint
@@ -123,11 +124,12 @@ export const lowerConstants = (
   ts: TsModule,
   sf: TsSourceFile,
   hint?: (declaration: import("typescript").VariableDeclaration, value: IrType) => IrType | undefined,
-  binding?: (e: TsExpression) => string | undefined
+  binding?: (e: TsExpression) => string | undefined,
+  intrinsic?: (e: TsExpression) => IntrinsicRef | undefined
 ): IrConst[] => {
   const scope = new Map<string, Constant>()
   const result: IrConst[] = []
-  const sequences = binding && immutableSequences(ts, sf, binding)
+  const sequences = binding && immutableSequences(ts, sf, binding, intrinsic)
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt) || !(stmt.declarationList.flags & ts.NodeFlags.Const)) continue
     for (const d of stmt.declarationList.declarations) {

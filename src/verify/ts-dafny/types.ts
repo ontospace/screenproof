@@ -307,6 +307,8 @@ export interface IrModule {
   readonly sourceFunctions?: ReadonlyMap<string, IrFunction>
   /** Parameter domains before Number fields are translated to solver carriers. */
   readonly sourceTypes?: readonly IrTypeDecl[]
+  /** Source expressions still refer to constants inlined by the numeric compiler. */
+  readonly sourceConsts?: readonly IrConst[]
   readonly orderedNumbers?: boolean
   readonly trustNotes: readonly TrustBoundaryNote[]
   readonly findings: readonly ContractFinding[]
