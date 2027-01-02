@@ -106,18 +106,21 @@ export class DeepEvidence {
 
   safe(code: string, node: TsNode, component: string, level: ProofLevel, detail: string, property?: string): void {
     const site = this.site(code, node, component)
+    site.localModel = false
     site.level = site.level === undefined ? level : weakestLevel(site.level, level)
     if (!site.detail) site.detail = detail
     else if (detail && !site.detail.includes(detail)) site.detail += " " + detail
     if (property !== undefined) site.property = property
   }
 
-  // A universal property of an updater body does not assume a render
-  // entry or a particular starting state. Tree limits still appear in the
-  // aggregate rule coverage. A refutation or a local gap still wins.
+  // Keep a conditional invariant separate from path coverage. A local
+  // refutation or gap still wins. Tree limits still apply to mixed claims
+  // and to aggregate rule coverage.
   invariant(code: string, node: TsNode, subject: string, level: ProofLevel, detail: string, property: string): void {
+    const site = this.site(code, node, subject)
+    const independent = site.level === undefined || (site.localModel === true && site.property === property)
     this.safe(code, node, subject, level, detail, property)
-    this.site(code, node, subject).localModel = true
+    site.localModel = independent
   }
 
   /** Attach execution coverage only to a claim that has its own proof. */
@@ -158,7 +161,7 @@ export class DeepEvidence {
     node: TsNode,
     state: RunState,
     kernelId: KernelQuery["kernelId"],
-    proposition: string,
+    query: string | { readonly proposition: string; readonly invariant: string },
     detail: string,
     describe: (inputs: string) => FindingText
   ): Promise<void> {
@@ -171,6 +174,7 @@ export class DeepEvidence {
       return
     }
     if (feasible.status !== "violation") return
+    const proposition = typeof query === "string" ? query : query.proposition
     const source = loc(node) + ":" + node.getText()
     const key = JSON.stringify([code, kernelId, source, proposition])
     let pending = this.projections.get(key)
@@ -193,8 +197,9 @@ export class DeepEvidence {
       return
     }
     if (!this.receipts.includes(decision.receipt)) this.receipts.push(decision.receipt)
-    if (decision.status === "holds") this.safe(code, node, component, "smt-proved", detail)
-    else this.violation(code, node, component, "smt-proved", describe(feasible.witness))
+    if (decision.status === "violated") this.violation(code, node, component, "smt-proved", describe(feasible.witness))
+    else if (typeof query === "string") this.safe(code, node, component, "smt-proved", detail)
+    else this.invariant(code, node, component, "smt-proved", detail, query.invariant)
   }
 
   async obligation(

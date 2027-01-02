@@ -128,7 +128,29 @@ export const checkConcurrentUse = async (fiber: Fiber, evidence: DeepEvidence, o
         evidence.incomplete(LIVELOCK, site.node, label, "The thenable identity depends on an opaque expression.")
         continue
       }
-      const external = [first, second].some((v) => v.kind === "atom" && v.intrinsic === "external-promise")
+      const producers = [first, second].flatMap((v) => (v.kind === "atom" && v.intrinsic === "external-promise" ? [v] : []))
+      if (producers.length && valueKey(first) !== valueKey(second)) {
+        // An opaque call is assigned a symbolic result, not a proof of
+        // allocation. Check both possible alias relations at this slot.
+        for (const value of producers) {
+          evidence.incomplete(LIVELOCK, value.producer ?? site.node, label, "The producer implementation is unavailable. Whether it allocates another promise on retry is unknown.")
+        }
+        await evidence.project(
+          rt,
+          opts,
+          LIVELOCK,
+          site.node,
+          match.suspension,
+          KERNEL,
+          {
+            proposition: `RetryRegardlessOfIdentity(${before}, ${after}, ${i})`,
+            invariant: "A same-task retry which reaches the same ordinal thenable slot observes its original settlement independently of producer identity.",
+          },
+          `After the original thenable settles, a same-task retry at slot ${i + 1} observes its value or rejection for any promise the producer supplies. This assumes the retry reaches that slot.`,
+          (inputs) => ({ message: "A replacement promise can suspend a settled retry slot.", counterexample: withInputs("React.use at slot " + (i + 1), inputs) })
+        )
+        continue
+      }
       await evidence.project(
         rt,
         opts,
@@ -136,14 +158,12 @@ export const checkConcurrentUse = async (fiber: Fiber, evidence: DeepEvidence, o
         site.node,
         match.suspension,
         KERNEL,
-        "RetrySlot(" + before + ", " + after + ", " + i + ") == SameThenable",
+        `SettledRetryProgress(${before}, ${after}, ${i}) && RetrySlot(${before}, ${after}, ${i}) == SameThenable`,
         "A fresh retry after initial suspension supplies the same thenable identity at the same ordinal read slot, even after discarding uncommitted caches.",
         (inputs) => ({
-          ...(external ? { severity: "warning" as const } : {}),
-          message: external ? "The external producer's return type permits a fresh promise on a render retry." : "The same-input retry supplies a new promise to React.use.",
+          message: "The same-input retry supplies a new promise to React.use.",
           counterexample: withInputs(
-            (external ? "With a new Promise per external invocation, " : "") +
-              `slot ${i + 1} receives ${describeValue(first)} -> restart before commit -> receives a different ${describeValue(second)}. React can reuse the original thenable and discard the new work.`,
+            `slot ${i + 1} receives ${describeValue(first)} -> restart before commit -> receives a different ${describeValue(second)}. React can reuse the original thenable and discard the new work.`,
             inputs
           ),
         })

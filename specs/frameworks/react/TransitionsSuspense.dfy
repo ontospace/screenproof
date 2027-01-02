@@ -308,6 +308,36 @@ module ReactTransitionsSuspense {
   {
   }
 
+  // A retry uses the first thenable recorded at this ordinal. A second
+  // pending allocation cannot re-suspend a settled slot in the same task.
+  function RetryRead(prev: seq<nat>, offered: seq<nat>, slot: nat, prior: UseEvent, other: UseEvent): UseEvent
+    requires slot < |prev| && slot < |offered|
+  {
+    var chosen := match RetrySlot(prev, offered, slot) {
+      case SameThenable => offered[slot]
+      case ReplacedThenable(original, _) => original
+      case MissingSlot => offered[slot]
+    };
+    if chosen == prev[slot] then prior else other
+  }
+
+  predicate SettledRetryProgress(prev: seq<nat>, offered: seq<nat>, slot: nat)
+  {
+    slot < |prev| && slot < |offered| &&
+    RetryRead(prev, offered, slot, UseValue, WaitForThenable) == UseValue &&
+    RetryRead(prev, offered, slot, UseRejection, WaitForThenable) == UseRejection
+  }
+
+  // Prefixes come from the two executed renders. Producer identity is
+  // unknown, so quantify over both identities at the corresponding slot.
+  ghost predicate RetryRegardlessOfIdentity(prev: seq<nat>, offered: seq<nat>, slot: nat)
+  {
+    slot < |prev| && slot < |offered| &&
+    (forall first: nat, replacement: nat
+      {:trigger SettledRetryProgress(prev[slot := first], offered[slot := replacement], slot)} ::
+      SettledRetryProgress(prev[slot := first], offered[slot := replacement], slot))
+  }
+
   // A write after suspension needs a new synchronous transition scope.
   predicate WritesInScope(steps: seq<AsyncStep>, active: bool)
     decreases |steps|

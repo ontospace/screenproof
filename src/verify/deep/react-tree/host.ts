@@ -146,7 +146,7 @@ export const deepReactHost: RuntimeAdapter = {
       rt.program.isPromiseType(node) &&
       args.every((v) => v.kind !== "setter" && v.kind !== "function" && v.kind !== "heap" && v.kind !== "api")
     )
-      return done<Value>(state, { ...atom(fresh(state, "external promise"), target.label, "input", "object"), intrinsic: "external-promise" })
+      return done<Value>(state, { ...atom(fresh(state, "external promise"), target.label, "input", "object"), intrinsic: "external-promise", producer: node })
     if (target.kind !== "api") return undefined
     if (target.name === "global:Symbol") return done(state, api("symbol:local:" + fresh(state, "symbol")))
     const request = requestCall(rt, state, frame, node, target, args)
